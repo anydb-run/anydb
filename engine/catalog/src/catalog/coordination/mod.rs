@@ -257,7 +257,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<T>> {
     check_ttl(ttl_ms)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;
     let current_raw = txn.get(key, deadline).await?;
@@ -284,7 +284,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<T>> {
     check_ttl(ttl_ms)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;
     let current_raw = txn.get(key, deadline).await?;
@@ -312,7 +312,7 @@ impl<B: KvStore> Catalog<B> {
     lease_epoch: Option<u64>,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let current_raw = txn.get(key, deadline).await?;
     let Some(current) = current_raw.as_deref().map(T::decode).transpose()? else {
@@ -430,7 +430,7 @@ impl<B: KvStore> Catalog<B> {
     if safe_ts == 0 {
       return Ok(None);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;
     let lease_key = gc_lease_key(keyspace_id);
@@ -484,7 +484,7 @@ impl<B: KvStore> Catalog<B> {
   pub async fn bump_node_generation(&self, node_id: u64, budget: TimeoutBudget) -> Result<u64> {
     let key = GcLease::node_generation_key(node_id);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let raw = txn.get(&key, deadline).await?;
       let current = raw
@@ -612,7 +612,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<NodeLease>> {
     check_ttl(ttl_ms)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let key = node_lease_key(template.node_id.get());
     let txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;

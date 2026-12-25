@@ -92,20 +92,35 @@ fn overlay_delta_respects_retargeted_immutable_index_layout() -> TestResult {
 fn store_rejects_malformed_primary_keys_and_caches_valid_layout() -> TestResult {
   let mut empty = base_meta();
   empty.constraint_li.push(pk_constraint(Vec::new()));
-  assert!(TableStore::new(empty, ColId::new(1)).is_err());
+  assert!(matches!(
+    TableStore::new(empty, ColId::new(1)),
+    Err(anydb_store::Error::Catalog(
+      anydb_catalog::Error::InvalidTable { .. }
+    ))
+  ));
 
   let mut missing = base_meta();
   missing
     .constraint_li
     .push(pk_constraint(vec![ColId::new(3)]));
-  assert!(TableStore::new(missing, ColId::new(1)).is_err());
+  assert!(matches!(
+    TableStore::new(missing, ColId::new(1)),
+    Err(anydb_store::Error::Catalog(
+      anydb_catalog::Error::InvalidTable { .. }
+    ))
+  ));
 
   let mut dropped = base_meta();
   dropped.column_li[0].dropped = true;
   dropped
     .constraint_li
     .push(pk_constraint(vec![ColId::new(1)]));
-  assert!(TableStore::new(dropped, ColId::new(2)).is_err());
+  assert!(matches!(
+    TableStore::new(dropped, ColId::new(2)),
+    Err(anydb_store::Error::Catalog(
+      anydb_catalog::Error::InvalidTable { .. }
+    ))
+  ));
 
   let mut int_pk = base_meta();
   int_pk

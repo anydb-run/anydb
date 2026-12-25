@@ -1,16 +1,15 @@
 //! Lossless topology snapshot carrying slot table, replacement chain, and tombstone watermark.
 
-use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_cluster::MemberInfo;
+use anydb_spi_type::{Epoch, ShardId, TopoVer};
 use icode::{Decode, Encode};
 use memento_hash::NodeRingSnapshot;
 
 use crate::{
   error::{TopoErr, TopoResult},
   types::{
-    OwnerOverride, WireEndpoint, WireLocality, WireOverride, from_wire_endpoint_li,
-    from_wire_locality, from_wire_override, state_from_u8, state_to_u8, to_wire_endpoint_li,
-    to_wire_locality, to_wire_override,
+    OwnerOverride, WireMember, WireOverride, from_wire_override, member_from_wire, member_to_wire,
+    to_wire_override,
   },
 };
 
@@ -47,16 +46,9 @@ pub struct TopoSnapshot {
 }
 
 #[derive(Encode, Decode)]
-struct WireMember {
-  id: u64,
-  incarnation: u64,
-  locality: WireLocality,
-  endpoint_li: Vec<WireEndpoint>,
-  state: u8,
-  roles: u16,
-  ready_roles: u16,
+struct WireSnapshotMember {
+  member: WireMember,
   ver: u64,
-  last_seen_ms: u64,
 }
 
 #[derive(Encode, Decode)]
@@ -80,7 +72,7 @@ struct WireTopoSnapshot {
   ver: u64,
   tombstone_gc_ver: u64,
   ring: Option<NodeRingSnapshot>,
-  member_li: Vec<WireMember>,
+  member_li: Vec<WireSnapshotMember>,
   shard_override_li: Vec<(u64, WireOverride, u64)>,
   shard_tombstone_li: Vec<(u64, u64, u64)>,
   prefix_override_li: Vec<WirePrefixOverride>,
@@ -101,16 +93,9 @@ impl TopoSnapshot {
       member_li: self
         .member_li
         .iter()
-        .map(|m| WireMember {
-          id: m.id.0,
-          incarnation: m.incarnation,
-          locality: to_wire_locality(m.locality),
-          endpoint_li: to_wire_endpoint_li(&m.endpoint_li),
-          state: state_to_u8(m.state),
-          roles: m.roles.raw(),
-          ready_roles: m.ready_roles.raw(),
+        .map(|m| WireSnapshotMember {
+          member: member_to_wire(m),
           ver: m.ver.0,
-          last_seen_ms: m.last_seen_ms.0,
         })
         .collect(),
       shard_override_li: self
@@ -159,18 +144,8 @@ impl TopoSnapshot {
       return Err(TopoErr::Codec("unsupported snapshot version"));
     }
     let mut member_li = Vec::with_capacity(wire.member_li.len());
-    for m in wire.member_li {
-      member_li.push(MemberInfo {
-        id: NodeId(m.id),
-        incarnation: m.incarnation,
-        locality: from_wire_locality(m.locality)?,
-        endpoint_li: from_wire_endpoint_li(m.endpoint_li)?,
-        state: state_from_u8(m.state)?,
-        roles: NodeRoleMask::from_raw(m.roles),
-        ready_roles: NodeRoleMask::from_raw(m.ready_roles),
-        ver: TopoVer(m.ver),
-        last_seen_ms: DeadlineMs(m.last_seen_ms),
-      });
+    for item in wire.member_li {
+      member_li.push(member_from_wire(item.member, TopoVer(item.ver))?);
     }
     let mut shard_override_li = Vec::with_capacity(wire.shard_override_li.len());
     for (s, o, v) in wire.shard_override_li {

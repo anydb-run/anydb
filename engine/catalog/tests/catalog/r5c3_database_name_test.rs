@@ -67,13 +67,12 @@ fn concurrent_register_same_name_allows_only_one_winner() -> TestResult {
     )
     .await;
 
-    let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
-    assert_eq!(ok_cnt, 1, "exactly one concurrent creator must win");
-    let err = res_a
-      .err()
-      .or_else(|| res_b.err())
-      .ok_or("expected loser")?;
-    assert!(matches!(err, Error::DatabaseExists { .. }));
+    match (res_a, res_b) {
+      (Ok(_), Err(err)) | (Err(err), Ok(_)) => {
+        assert!(matches!(err, Error::DatabaseExists { .. }));
+      }
+      other => return Err(format!("expected one winner and one loser, got {other:?}").into()),
+    }
 
     // A second org can still create the exact same name concurrently.
     let other_org = OrgId::new(12);
@@ -151,11 +150,12 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
       .await
       .expect_err("rename collision must fail");
     assert!(matches!(conflict, Error::DatabaseExists { .. }));
-    assert!(
+    assert_eq!(
       catalog
         .get_database_by_name(org, "dbone", budget)
         .await?
-        .is_some()
+        .map(|meta| meta.db_id),
+      Some(DatabaseId::new(10))
     );
 
     // Renaming to a free name moves the unique key and releases the old one.
@@ -219,7 +219,7 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
     let aborted = catalog
       .register_database_named_ts(org, &db_meta(40, "DbThree"), "dbthree", None, budget)
       .await;
-    assert!(aborted.is_err());
+    assert!(matches!(aborted, Err(Error::Kv(KvErr::Unavailable(_)))));
     assert!(
       catalog
         .get_raw(&db_key(org.get(), 40), budget)

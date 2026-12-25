@@ -71,14 +71,16 @@ fn r14k4_legacy_tag_0x03_is_rejected_on_all_paths() -> TestResult {
         value: legacy_body.clone(),
       };
       assert!(matches!(spec.decode(&legacy), Err(Error::CorruptEntry(_))));
-      assert!(spec.value_is_strict_unique(&legacy.value).is_err());
+      assert!(matches!(
+        spec.value_is_strict_unique(&legacy.value),
+        Err(Error::CorruptEntry(_))
+      ));
       let mut k = Vec::new();
       let mut v = Vec::new();
-      assert!(
-        spec
-          .decode_covering_bytes_into(&legacy.key, &legacy.value, (&[0], &[0]), &mut k, &mut v)
-          .is_err()
-      );
+      assert!(matches!(
+        spec.decode_covering_bytes_into(&legacy.key, &legacy.value, (&[0], &[0]), &mut k, &mut v),
+        Err(Error::CorruptEntry(_))
+      ));
     }
   }
   Ok(())
@@ -120,19 +122,23 @@ fn r14k4_flipped_byte_never_reinterprets_handle_kind_and_bounds_are_checked() ->
       key: common_entry.key.clone(),
       value: bad_val,
     };
-    assert!(common_spec.decode(&bad).is_err());
-    assert!(common_spec.value_is_strict_unique(&bad.value).is_err());
-    assert!(
-      common_spec
-        .decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[0]), &mut k, &mut v)
-        .is_err()
-    );
+    assert!(matches!(
+      common_spec.decode(&bad),
+      Err(Error::CorruptEntry(_))
+    ));
+    assert!(matches!(
+      common_spec.value_is_strict_unique(&bad.value),
+      Err(Error::CorruptEntry(_))
+    ));
+    assert!(matches!(
+      common_spec.decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[0]), &mut k, &mut v),
+      Err(Error::CorruptEntry(_))
+    ));
   }
-  assert!(
-    common_spec
-      .entry(&row, &Handle::Common(Vec::new()))
-      .is_err()
-  );
+  assert!(matches!(
+    common_spec.entry(&row, &Handle::Common(Vec::new())),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }
 
@@ -207,18 +213,20 @@ fn r14k5_bidirectional_handle_tail_presence_is_enforced() -> TestResult {
         key: demoted.key[..stripped_len].to_vec(),
         value: strict_val,
       };
-      assert!(distinct.decode(&missing_tail).is_err());
-      assert!(
-        distinct
-          .decode_covering_bytes_into(
-            &missing_tail.key,
-            &missing_tail.value,
-            (&[0], &[]),
-            &mut k,
-            &mut v,
-          )
-          .is_err()
-      );
+      assert!(matches!(
+        distinct.decode(&missing_tail),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
+      assert!(matches!(
+        distinct.decode_covering_bytes_into(
+          &missing_tail.key,
+          &missing_tail.value,
+          (&[0], &[]),
+          &mut k,
+          &mut v,
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
 
       // (unique=true, any_null=false) rejects an extra tail.
       let strict = distinct
@@ -230,18 +238,20 @@ fn r14k5_bidirectional_handle_tail_presence_is_enforced() -> TestResult {
         key: extra_key,
         value: demoted.value.clone(),
       };
-      assert!(distinct.decode(&extra_tail).is_err());
-      assert!(
-        distinct
-          .decode_covering_bytes_into(
-            &extra_tail.key,
-            &extra_tail.value,
-            (&[0], &[]),
-            &mut k,
-            &mut v,
-          )
-          .is_err()
-      );
+      assert!(matches!(
+        distinct.decode(&extra_tail),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
+      assert!(matches!(
+        distinct.decode_covering_bytes_into(
+          &extra_tail.key,
+          &extra_tail.value,
+          (&[0], &[]),
+          &mut k,
+          &mut v,
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
 
       // (unique=true, any_null=true, nulls_not_distinct=true) rejects an extra tail.
       let nnd = make_spec(true, true, handle_kind, include.clone());
@@ -252,18 +262,20 @@ fn r14k5_bidirectional_handle_tail_presence_is_enforced() -> TestResult {
         key: nnd_extra_key,
         value: demoted.value.clone(),
       };
-      assert!(nnd.decode(&nnd_extra).is_err());
-      assert!(
-        nnd
-          .decode_covering_bytes_into(
-            &nnd_extra.key,
-            &nnd_extra.value,
-            (&[0], &[]),
-            &mut k,
-            &mut v,
-          )
-          .is_err()
-      );
+      assert!(matches!(
+        nnd.decode(&nnd_extra),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
+      assert!(matches!(
+        nnd.decode_covering_bytes_into(
+          &nnd_extra.key,
+          &nnd_extra.value,
+          (&[0], &[]),
+          &mut k,
+          &mut v,
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
 
       // Non-unique rejects a missing tail.
       let plain = make_spec(false, false, handle_kind, include);
@@ -274,18 +286,20 @@ fn r14k5_bidirectional_handle_tail_presence_is_enforced() -> TestResult {
         key: plain_entry.key[..plain_entry.key.len() - handle.index_tail_len()].to_vec(),
         value: plain_entry.value,
       };
-      assert!(plain.decode(&plain_missing).is_err());
-      assert!(
-        plain
-          .decode_covering_bytes_into(
-            &plain_missing.key,
-            &plain_missing.value,
-            (&[0], &[]),
-            &mut k,
-            &mut v,
-          )
-          .is_err()
-      );
+      assert!(matches!(
+        plain.decode(&plain_missing),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
+      assert!(matches!(
+        plain.decode_covering_bytes_into(
+          &plain_missing.key,
+          &plain_missing.value,
+          (&[0], &[]),
+          &mut k,
+          &mut v,
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ));
     }
   }
   Ok(())
@@ -335,9 +349,16 @@ fn r14k12_key_only_covering_scan_validates_all_include_cols_and_sentinels() -> T
 
   for bad_value in bad_payload_li {
     assert!(
-      plain_spec
-        .decode_covering_bytes_into(&plain_entry.key, &bad_value, (&[0], &[]), &mut k, &mut v)
-        .is_err(),
+      matches!(
+        plain_spec.decode_covering_bytes_into(
+          &plain_entry.key,
+          &bad_value,
+          (&[0], &[]),
+          &mut k,
+          &mut v
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "expected corrupt include error for {bad_value:?}"
     );
   }
@@ -355,7 +376,10 @@ fn r14k12_key_only_covering_scan_validates_all_include_cols_and_sentinels() -> T
     bad.extend_from_slice(&5_i64.to_be_bytes());
     bad.extend_from_slice(&inc_a);
     bad.push(sentinel);
-    assert!(unique_spec.value_is_strict_unique(&bad).is_err());
+    assert!(matches!(
+      unique_spec.value_is_strict_unique(&bad),
+      Err(Error::CorruptEntry(_) | Error::Tuple(_))
+    ));
   }
   Ok(())
 }

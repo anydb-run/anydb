@@ -188,9 +188,27 @@ fn concurrent_schedulers_claim_once_and_propagate_error_sink_failure() {
       }
     })
     .await;
-    let won_a = res_a.unwrap().is_some();
-    let won_b = res_b.unwrap().is_some();
-    assert_ne!(won_a, won_b, "exactly one scheduler must win the claim");
+    match (res_a.unwrap(), res_b.unwrap()) {
+      (Some(lease), None) => {
+        assert_eq!(lease.tenant_id, tenant);
+        assert_eq!(lease.job_id, job_id);
+        assert_eq!(lease.fire_sec, 120);
+        assert_eq!(lease.owner_node, NodeId::new(101));
+        assert_eq!(lease.owner_epoch, Epoch::new(3));
+        assert_eq!(lease.attempt, 1);
+      }
+      (None, Some(lease)) => {
+        assert_eq!(lease.tenant_id, tenant);
+        assert_eq!(lease.job_id, job_id);
+        assert_eq!(lease.fire_sec, 120);
+        assert_eq!(lease.owner_node, NodeId::new(202));
+        assert_eq!(lease.owner_epoch, Epoch::new(3));
+        assert_eq!(lease.attempt, 1);
+      }
+      (both_a, both_b) => {
+        panic!("exactly one scheduler must win the claim, got a={both_a:?} b={both_b:?}")
+      }
+    }
 
     // ErrorSink failure must propagate rather than be silently dropped, and allow takeover after lease.
     let failing_job_id = JobId::new(8).unwrap();

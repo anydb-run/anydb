@@ -81,16 +81,25 @@ fn r9k17_extended_numeric_survives_and_stays_out_of_the_compact_path() -> TestRe
     // Marker 82 is outside the 1..=81 compact precision range.
     assert_eq!(raw[0], 82, "{text}");
     assert_eq!(decode_decimal(&raw)?, value, "{text}");
-    assert!(decode_numeric(&raw).is_err(), "{text}");
+    assert!(
+      matches!(decode_numeric(&raw), Err(Error::Decimal)),
+      "{text}"
+    );
     let mut compact = Vec::new();
     assert!(
-      encode_decimal(text.as_bytes(), &mut compact).is_err(),
+      matches!(
+        encode_decimal(text.as_bytes(), &mut compact),
+        Err(Error::Decimal)
+      ),
       "{text}"
     );
 
     let mut truncated = raw.clone();
     truncated.pop();
-    assert!(decode_decimal(&truncated).is_err(), "{text}");
+    assert!(
+      matches!(decode_decimal(&truncated), Err(Error::Decimal)),
+      "{text}"
+    );
   }
 
   // Values inside the TiKV MyDecimal domain keep the exact compact bytes.

@@ -66,7 +66,10 @@ impl<B: KvStore> Catalog<B> {
     let mut reserved_extent: Option<PhysExtent> = None;
     let mut attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(budget).map_err(E::from)?;
+      let deadline = budget
+        .effective_deadline_checked()
+        .map_err(Error::from)
+        .map_err(E::from)?;
       let txn = self.begin_txn(budget).await.map_err(E::from)?;
       let Some(raw) = txn
         .get(&db_row_key, deadline)
@@ -165,7 +168,7 @@ impl<B: KvStore> Catalog<B> {
           .await?;
       }
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let drop_start_ts = hlc_to_tso_u64(txn.start_ts())?;
     if present {
@@ -256,7 +259,7 @@ impl<B: KvStore> Catalog<B> {
     let (begin, end) = range;
     let mut attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let present = txn.get(fence_key, deadline).await?.is_some();
       if present != expect_present {
@@ -388,7 +391,7 @@ impl<B: KvStore> Catalog<B> {
       org_policy,
     } = req;
     reject_reserved_db(db_id)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let db_row_key = db_key(org_id.get(), db_id.get());
     let norm_key = db_norm_key(org_id.get(), db_id.get());
     let txn = self.begin_txn(budget).await?;
@@ -434,7 +437,7 @@ impl<B: KvStore> Catalog<B> {
   ) -> Result<()> {
     reject_reserved_db(meta.db_id)?;
     validate_db_policy(meta, org_policy)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let db_row_key = db_key(org_id.get(), meta.db_id.get());
     let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
     let txn = self.begin_txn(budget).await?;
@@ -485,7 +488,7 @@ impl<B: KvStore> Catalog<B> {
       new_normalized_name,
       has_norm_row,
     } = req;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let db_row_key = db_key(org_id.get(), meta.db_id.get());
     let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
     let mut mutation_li =

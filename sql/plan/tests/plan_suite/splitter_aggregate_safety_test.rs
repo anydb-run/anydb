@@ -444,7 +444,11 @@ fn integer_sum_and_avg_push_with_an_exact_decimal_partial_state() -> Result<(), 
       .ok_or(Error::InvalidPlan("missing aggregate"))?;
     let analysis = analyze_aggregate(&plan.as_ref(), agg, &[]);
     assert!(analysis.pushable, "{func:?} must push exactly");
-    assert!(analysis.partial.is_some(), "{func:?}");
+    let expected_partial = match func {
+      AggFunc::Avg => PartialAggKind::Avg,
+      other => PartialAggKind::Plain(other),
+    };
+    assert_eq!(analysis.partial, Some(expected_partial), "{func:?}");
     let split = split_plan(&plan, SplitterCtx::default())?;
     assert!(has_partial_agg(&split), "{func:?} must push");
     assert!(split.has_local(|local| matches!(local, LocalExec::FinalAgg)));

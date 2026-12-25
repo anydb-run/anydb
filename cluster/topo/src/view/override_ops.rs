@@ -9,27 +9,6 @@ use crate::{
 };
 
 impl TopoView {
-  /// Sets a shard-level override enforcing that `entry.epoch` advances past current shard epoch.
-  fn set_shard_override_at_epoch(
-    &mut self,
-    shard: ShardId,
-    entry: OwnerOverride,
-  ) -> TopoResult<TopoDelta> {
-    if let Some(cur) = self.shard_max_epoch_get(shard)
-      && entry.epoch <= cur
-    {
-      return Err(TopoErr::StaleEpoch {
-        current: cur,
-        incoming: entry.epoch,
-      });
-    }
-    let delta = TopoDelta {
-      ver: self.next_ver(),
-      op_li: vec![TopoOp::SetShardOverride { shard, entry }],
-    };
-    self.commit_local_delta(delta)
-  }
-
   /// Sets a shard-level override enforcing that `self.ver == expected_ver` and `entry.epoch` advances past current shard epoch.
   pub fn set_shard_override_at_ver(
     &mut self,
@@ -43,7 +22,19 @@ impl TopoView {
         incoming: expected_ver,
       });
     }
-    self.set_shard_override_at_epoch(shard, entry)
+    if let Some(cur) = self.shard_max_epoch_get(shard)
+      && entry.epoch <= cur
+    {
+      return Err(TopoErr::StaleEpoch {
+        current: cur,
+        incoming: entry.epoch,
+      });
+    }
+    let delta = TopoDelta {
+      ver: self.next_ver(),
+      op_li: vec![TopoOp::SetShardOverride { shard, entry }],
+    };
+    self.commit_local_delta(delta)
   }
 
   /// Clears a shard-level override only when the current topology version matches `expected_ver`.
@@ -68,15 +59,22 @@ impl TopoView {
     self.commit_local_delta(delta)
   }
 
-  /// Sets a hot key-prefix override enforcing non-empty prefix and strictly advancing `target_shard` epoch.
-  fn set_prefix_override_at_epoch(
+  /// Sets a hot key-prefix override enforcing `self.ver == expected_ver` and advancing `target_shard` epoch.
+  pub fn set_prefix_override_at_ver(
     &mut self,
     prefix: Vec<u8>,
     target_shard: ShardId,
     entry: OwnerOverride,
+    expected_ver: TopoVer,
   ) -> TopoResult<TopoDelta> {
     if prefix.is_empty() {
       return Err(TopoErr::EmptyPrefix);
+    }
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
     }
     if let Some(cur) = self.prefix_override_watermark(&prefix, target_shard)
       && entry.epoch <= cur
@@ -95,26 +93,6 @@ impl TopoView {
       }],
     };
     self.commit_local_delta(delta)
-  }
-
-  /// Sets a hot key-prefix override enforcing `self.ver == expected_ver` and advancing `target_shard` epoch.
-  pub fn set_prefix_override_at_ver(
-    &mut self,
-    prefix: Vec<u8>,
-    target_shard: ShardId,
-    entry: OwnerOverride,
-    expected_ver: TopoVer,
-  ) -> TopoResult<TopoDelta> {
-    if prefix.is_empty() {
-      return Err(TopoErr::EmptyPrefix);
-    }
-    if self.ver != expected_ver {
-      return Err(TopoErr::StaleVer {
-        current: self.ver,
-        incoming: expected_ver,
-      });
-    }
-    self.set_prefix_override_at_epoch(prefix, target_shard, entry)
   }
 
   /// Clears a hot key-prefix override only when the current topology version matches `expected_ver`.
@@ -233,7 +211,16 @@ impl TopoView {
     if self.prefix_override.is_empty() {
       return None;
     }
-    // Coalesce index rebuilds across snapshot installs and batches.
+    if self.prefix_override.len() == 1 {
+      let (prefix, rec) = self.prefix_override.first_key_value()?;
+      return (!rec.entry.is_expired(now_ms) && key.starts_with(prefix)).then_some((
+        rec.target_shard,
+        rec.entry.owner,
+        rec.entry.epoch,
+      ));
+    }
+    // `PrefixIndex` only supports bulk `FromIterator` construction, so mutations invalidate
+    // `OnceCell` lazily and coalesce contiguous batch updates into a single read-side rebuild.
     let index = self.prefix_index.get_or_init(|| {
       self
         .prefix_override

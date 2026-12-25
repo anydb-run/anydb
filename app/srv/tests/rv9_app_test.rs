@@ -94,9 +94,12 @@ fn rv9_03_lease_sweeper_stays_timerless_with_active_conns_and_zero_grace() {
 
   // While 1 pending grace scope remains, the 5s GRACE_SWEEP_STEP timer IS armed.
   let step_pending = exec.poll_step(64).expect("poll step pending");
+  let pending_deadline = step_pending
+    .next_user_deadline_ns
+    .expect("pending grace rows must arm the 5s sweep timer");
   assert!(
-    step_pending.next_user_deadline_ns.is_some(),
-    "pending grace rows must arm the 5s sweep timer"
+    (36_000_000_000..=36_100_000_000).contains(&pending_deadline),
+    "unexpected 5s sweep timer deadline: {pending_deadline}"
   );
 
   // Advance 5 seconds so the second grace row flushes and drains pending_grace to 0.
@@ -693,9 +696,12 @@ fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
   assert_eq!(host.pending_grace_cnt(), 1);
 
   let step_grace = exec.poll_step(64).expect("poll grace armed");
+  let grace_deadline = step_grace
+    .next_user_deadline_ns
+    .expect("real LeasePlaneHost must wake on enqueue and arm grace sweep timer");
   assert!(
-    step_grace.next_user_deadline_ns.is_some(),
-    "real LeasePlaneHost must wake on enqueue and arm grace sweep timer"
+    (31_200_000_000..=31_350_000_000).contains(&grace_deadline),
+    "unexpected 250ms grace sweep timer deadline: {grace_deadline}"
   );
   assert_eq!(host.pending_grace_cnt(), 1);
   assert_eq!(host.lease_cnt(), 1);

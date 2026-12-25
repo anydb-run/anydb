@@ -6,7 +6,7 @@ use std::error;
 use anydb_base::{
   DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
 };
-use anydb_catalog::{Catalog, TableKey, db_key, schema_diff_key};
+use anydb_catalog::{Catalog, Error, TableKey, db_key, schema_diff_key};
 use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
@@ -56,7 +56,10 @@ fn catalog_metadata_create_and_drop_conserve_bytes() -> TestResult {
     catalog.put_raw(&diff_key, &[7_u8; 16], budget).await?;
     assert!(ctx.is_empty());
     let reserved = TableKey::new(org_id, db_id, SchemaId::new(1), TableId::new(1));
-    assert!(catalog.register_oid(1, reserved, budget).await.is_err());
+    assert!(matches!(
+      catalog.register_oid(1, reserved, budget).await,
+      Err(Error::ReservedOid { oid: 1 })
+    ));
     assert!(ctx.is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -76,7 +79,7 @@ fn catalog_without_metering_keeps_no_metadata_context() -> TestResult {
     let budget = TimeoutBudget::empty();
     catalog.put_raw(&key, &[1_u8; 32], budget).await?;
     assert!(catalog.meta_usage().is_none());
-    assert!(catalog.get_raw(&key, budget).await?.is_some());
+    assert_eq!(catalog.get_raw(&key, budget).await?, Some(vec![1_u8; 32]));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

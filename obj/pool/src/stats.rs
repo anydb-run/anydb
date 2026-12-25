@@ -9,14 +9,14 @@ use std::{
   time::Duration,
 };
 
-use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use hio_exec::sleep;
 use ihash::HashMap;
 
 use crate::{
   catalog::{EntryKind, OBJ_ENTRY_PREFIX, PersistedAuxStats, PersistedObjEntry, stats_aux_key},
   cluster::{ClusterState, PoolCluster},
-  error::PoolResult,
+  error::{PoolErr, PoolResult},
   hedged::join_all_concurrent,
   types::{PoolStorageStats, entry_storage_metrics},
 };
@@ -24,6 +24,7 @@ use crate::{
 const RECONCILE_META_BATCH: usize = 32;
 const STATS_FLUSH_BATCH_OPS: u32 = 64;
 const RESTART_VER_STRIDE: u64 = 1_000_000;
+const VER_EPOCH_KEY: &str = "sys/pool/ver/epoch";
 
 #[derive(Default)]
 struct KeyGate {
@@ -345,6 +346,48 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       self.flush_storage_stats().await?;
     }
     Ok(())
+  }
+
+  pub(crate) async fn recover_open_state(&self, advance_node_epoch: bool) -> PoolResult<()> {
+    self.load_storage_stats_checkpoint().await?;
+    if !advance_node_epoch {
+      return Ok(());
+    }
+    let meta = self.state.borrow().meta_store.clone();
+    let epoch_key = ObjKey::parse(VER_EPOCH_KEY)?;
+    for _ in 0..64 {
+      let (next_epoch, cond) = match meta.get(&epoch_key).await {
+        Ok(obj) => {
+          let raw: [u8; 8] = obj.data.as_slice().try_into().map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: 8,
+              actual: obj.data.len() as u32,
+            })
+          })?;
+          let cur = u64::from_le_bytes(raw);
+          (
+            cur.saturating_add(1),
+            PutCond::if_version(obj.meta.version).with_codec(CodecKind::Raw),
+          )
+        }
+        Err(ObjErr::NotFound) => (1, PutCond::if_absent().with_codec(CodecKind::Raw)),
+        Err(err) => return Err(err.into()),
+      };
+      match meta.put(&epoch_key, &next_epoch.to_le_bytes(), cond).await {
+        Ok(meta_obj) => {
+          let floor = next_epoch
+            .saturating_mul(RESTART_VER_STRIDE)
+            .saturating_add(1)
+            .max(meta_obj.version.saturating_add(1));
+          let mut st = self.state.borrow_mut();
+          st.next_ver = st.next_ver.max(floor);
+          return Ok(());
+        }
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+        Err(err) => return Err(err.into()),
+      }
+    }
+    Err(PoolErr::Obj(ObjErr::Backend("ver epoch cas limit".into())))
   }
 
   /// Recovers storage telemetry and monotonic version watermark in `O(1)` from `stats_aux_key()`.

@@ -5,7 +5,7 @@
 mod oracle_support;
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
-use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_expr::{Error, ExprId, ExprNode, FuncId};
 use oracle_support::{eval_args, eval_expr, text_of};
 
 /// Builds `TO_CHAR(<date or timestamp>, format)` around one value node.
@@ -560,12 +560,15 @@ fn numeric_formats_keep_arbitrary_precision_and_reject_garbage() {
   );
 
   // Characters the mask cannot explain are rejected, not silently dropped.
-  assert!(
+  assert!(matches!(
     eval_args(
       FuncId::OracleToNumber,
       &[ExprNode::Text("12x34"), ExprNode::Text("9999")],
-    )
-    .is_err()
-  );
-  assert!(eval_args(FuncId::OracleToNumber, &[ExprNode::Text("12..34")]).is_err());
+    ),
+    Err(Error::InvalidText(_))
+  ));
+  assert!(matches!(
+    eval_args(FuncId::OracleToNumber, &[ExprNode::Text("12..34")]),
+    Err(Error::InvalidText(_))
+  ));
 }

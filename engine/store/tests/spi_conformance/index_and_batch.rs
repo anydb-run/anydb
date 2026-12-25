@@ -353,8 +353,15 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
       vec![(ColId::new(2), OwnedDatum::Text("a@b.c".into()))]
     );
 
-    let handles =
-      RelIndex::lookup(&engine, &txn, table, UNIQUE_IDX_ID, &[Datum::Text("a@b.c")]).await?;
+    let handles = RelIndex::lookup(
+      &engine,
+      &txn,
+      table,
+      &shard,
+      UNIQUE_IDX_ID,
+      &[Datum::Text("a@b.c")],
+    )
+    .await?;
     assert_eq!(handles, vec![h1.clone()]);
 
     let r1 = RelAutoId::fetch_range(&engine, &mut txn, table, ColId::new(1), 6).await?;

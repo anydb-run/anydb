@@ -114,10 +114,11 @@ fn node_seq_key_lives_under_index_prefix_not_global_autoid() -> TestResult {
 
     let seq_key = spec.seq_key()?;
     assert!(seq_key.starts_with(&spec.base_prefix()?));
-    assert!(
-      kv.get(&seq_key, None, None).await?.is_some(),
-      "sequence watermark must live under the index prefix"
-    );
+    let seq_raw = kv
+      .get(&seq_key, None, None)
+      .await?
+      .expect("sequence watermark must live under the index prefix");
+    assert!(!seq_raw.is_empty());
 
     let legacy_key = autoid_key(
       0,

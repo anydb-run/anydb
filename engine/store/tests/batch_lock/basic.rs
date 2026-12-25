@@ -24,7 +24,13 @@ fn batch_get_for_update_locks_and_returns_committed_rows() -> TestResult {
       .batch_get_for_update(&key_li, LockStrength::Update, LockWait::Block)
       .await?;
     assert_eq!(value_li.len(), 2);
-    assert!(value_li.iter().all(Option::is_some));
+    for (idx, (id, name)) in [(1, "alpha"), (2, "beta")].iter().enumerate() {
+      let raw = value_li[idx]
+        .as_deref()
+        .ok_or(Error::Unsupported("locked row must be returned"))?;
+      let aad = anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_li[idx]);
+      assert_eq!(store.decode(raw, &projection(), aad)?, row(*id, name));
+    }
     for key in &key_li {
       assert_key_locked(&cluster, key, true).await?;
       assert_eq!(txn.first_locked_depth(key), Some(0));
@@ -86,7 +92,14 @@ fn batch_get_for_update_skips_a_locked_key() -> TestResult {
       )
       .await?;
     assert!(value_li[0].is_none(), "the owned key must be skipped");
-    assert!(value_li[1].is_some(), "the free key must be locked");
+    let free_raw = value_li[1]
+      .as_deref()
+      .ok_or(Error::Unsupported("the free key must be locked"))?;
+    let free_aad = anydb_tuple::RowKeyAad::new(reader.keyspace_id(), &key_2);
+    assert_eq!(
+      store.decode(free_raw, &projection(), free_aad)?,
+      row(2, "beta")
+    );
     assert_eq!(reader.first_locked_depth(&key_2), Some(0));
     assert_eq!(reader.first_locked_depth(&key_1), None);
     reader.rollback().await?;
@@ -162,7 +175,28 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
       .await?;
     assert_eq!(value_li.len(), 3);
     assert_eq!(value_li[0], value_li[1]);
-    assert!(value_li[0].is_some() && value_li[2].is_some());
+    let raw_1 = value_li[0]
+      .as_deref()
+      .ok_or(Error::Unsupported("missing row 1"))?;
+    let raw_2 = value_li[2]
+      .as_deref()
+      .ok_or(Error::Unsupported("missing row 2"))?;
+    assert_eq!(
+      store.decode(
+        raw_1,
+        &projection(),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_1),
+      )?,
+      row(1, "alpha")
+    );
+    assert_eq!(
+      store.decode(
+        raw_2,
+        &projection(),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_2),
+      )?,
+      row(2, "beta")
+    );
     assert_eq!(cluster.store().active_lock_cnt(), 2);
     txn.rollback().await?;
 
@@ -205,8 +239,18 @@ fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
       .await?;
     assert_eq!(value_li.len(), 4);
     assert!(value_li[0].is_none() && value_li[1].is_none());
-    assert!(value_li[2].is_some() && value_li[3].is_some());
     assert_eq!(value_li[2], value_li[3]);
+    let raw_2 = value_li[2]
+      .as_deref()
+      .ok_or(Error::Unsupported("missing row 2"))?;
+    assert_eq!(
+      store.decode(
+        raw_2,
+        &projection(),
+        anydb_tuple::RowKeyAad::new(reader.keyspace_id(), &key_2),
+      )?,
+      row(2, "beta")
+    );
     assert_eq!(cluster.store().active_lock_cnt(), 2);
     reader.rollback().await?;
     owner.rollback().await?;

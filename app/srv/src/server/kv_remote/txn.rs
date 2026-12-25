@@ -419,13 +419,20 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
         .await
       {
         Ok(resp) => {
-          let lock_ts = HlcTs::new(resp.lock_ms, resp.lock_log);
+          // Only exclusive locks anchor a post-lock write-conflict baseline; shared locks must
+          // preserve the transaction's snapshot `start_ts` (RL3_01).
+          let lock_ts =
+            (mode == LockMode::Exclusive).then(|| HlcTs::new(resp.lock_ms, resp.lock_log));
           for k in batch_key_li {
             if !self.held_lock_map.contains_key(&k) {
               newly_locked_li.push((k.clone(), meta));
             }
-            self.held_lock_map.insert(k.clone(), meta);
-            self.lock_ts_map.insert(k, lock_ts);
+            if let Some(ts) = lock_ts {
+              self.held_lock_map.insert(k.clone(), meta);
+              self.lock_ts_map.insert(k, ts);
+            } else {
+              self.held_lock_map.insert(k, meta);
+            }
           }
         }
         Err(err) => {

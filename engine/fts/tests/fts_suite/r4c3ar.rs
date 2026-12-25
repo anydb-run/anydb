@@ -3,6 +3,7 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
+  codec::decode_chunk,
   error::Error as GinError,
   gin::{ShardedGin, write::generation_of},
   key::{CHUNK_DOC_CNT, GinConfig},
@@ -89,11 +90,14 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
     assert!(report.done);
     let alpha_key = gin.key().chunk_key("alpha", 0)?;
     let mut store = KvGinStore::new(&mut txn);
-    assert!(
-      store
-        .get(&alpha_key, TimeoutBudget::empty())
-        .await?
-        .is_some()
+    let chunk_raw = store
+      .get(&alpha_key, TimeoutBudget::empty())
+      .await?
+      .ok_or("compacted chunk for alpha must exist")?;
+    assert_eq!(
+      decode_chunk(&chunk_raw)?.iter().collect::<Vec<_>>(),
+      [u32::try_from(doc_id)?],
+      "compacted chunk must store the live doc id"
     );
     Ok(())
   })
@@ -260,10 +264,13 @@ fn span_stays_inside_its_own_tag_range() -> Result<(), TestError> {
   let delta_end = gin.key().delta_range().end;
   let delta_limit = delta_span.end.as_deref().ok_or("delta span has no bound")?;
   assert!(Some(delta_limit) <= delta_end.as_deref());
-  assert!(
-    gin.key().delta_prefix_span("alpha").end.is_some(),
-    "every delta prefix keeps a finite bound"
-  );
+  let alpha_delta = gin.key().delta_prefix_span("alpha");
+  let alpha_limit = alpha_delta
+    .end
+    .as_deref()
+    .ok_or("delta prefix span must keep a finite bound")?;
+  assert!(alpha_delta.begin.as_slice() < alpha_limit);
+  assert!(Some(alpha_limit) <= delta_end.as_deref());
   Ok(())
 }
 

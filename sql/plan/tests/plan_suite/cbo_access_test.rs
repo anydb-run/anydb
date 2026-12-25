@@ -84,7 +84,10 @@ fn a_covering_index_is_chosen_as_index_only() {
   let probe = probe(&pred_li, &projection, 0.5, 0.0);
   let (path, choice, _) = select_access_path(&snapshot.meta, &probe);
   assert_eq!(path, AccessPath::IndexOnly);
-  assert!(choice.is_some());
+  assert_eq!(
+    choice.map(|choice| choice.index.index_id),
+    Some(IndexId::new(12))
+  );
 }
 
 #[test]

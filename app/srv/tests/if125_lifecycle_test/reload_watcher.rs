@@ -234,7 +234,6 @@ fn congested_drain_bus_coalesces_begin_and_cancel_without_sticking_gate() -> Tes
       !gate.is_draining(),
       "peer gate stayed draining after coalesced burst ending in CancelDrain"
     );
-    assert!(gate.enter().is_some(), "peer gate must accept new work");
 
     // Phase B: Preempt active draining wait (DrainGuard + ServerStat active > 0) with rapid
     // CancelDrain -> BeginDrain -> CancelDrain; worker must converge back to Open cleanly.

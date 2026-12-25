@@ -103,16 +103,20 @@ fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
       .await?;
 
     let key = TableKey::new(ORG, DB, SCHEMA, TABLE);
-    assert!(
+    assert_eq!(
       catalog
         .get_table_rc(ORG, DB, SCHEMA, TABLE, budget)
         .await?
-        .is_some()
+        .map(|meta| (meta.table_id, meta.name.clone())),
+      Some((TABLE, "orders".to_owned()))
     );
     catalog
       .cache()
       .name_remember(ORG.get(), DB.get(), SCHEMA.get(), "orders", TABLE);
-    assert!(catalog.cache().get(key).is_some());
+    assert_eq!(
+      catalog.cache().get(key).map(|meta| meta.table_id),
+      Some(TABLE)
+    );
     assert_eq!(
       catalog
         .cache()

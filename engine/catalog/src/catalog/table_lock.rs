@@ -249,7 +249,7 @@ impl<B: KvStore> Catalog<B> {
     self.drain_table_lock_pending_scope(scope, budget).await?;
     let mut cas_attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let start_ts = hlc_to_tso_u64(txn.start_ts())?;
       let now_ms = tso_physical_ms(start_ts);
@@ -406,7 +406,7 @@ impl<B: KvStore> Catalog<B> {
     epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let owner_id = holder.owner_id;
     let key = table_lock_holder_key(scope, holder, mode, epoch);
     let txn = self.begin_txn(budget).await?;
@@ -516,7 +516,7 @@ impl<B: KvStore> Catalog<B> {
     let end = prefix_end(&prefix).ok_or(Error::CorruptKey)?;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     self.drain_table_lock_pending_scope(scope, budget).await?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;
     let guard_raw = txn.get(&guard_key, deadline).await?;
@@ -587,7 +587,7 @@ impl<B: KvStore> Catalog<B> {
     let end = prefix_end(&prefix).ok_or(Error::CorruptKey)?;
     let mut cas_attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let guard_raw = txn.get(&guard_key, deadline).await?;
       let guard = decode_guard(guard_raw.as_deref())?;

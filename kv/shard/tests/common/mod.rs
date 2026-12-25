@@ -142,6 +142,10 @@ impl ObjStore for FaultObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -296,7 +300,7 @@ pub fn set_isolated(
   }
 }
 
-pub async fn make_mgr_with_driver<O: ObjStore + Clone>(
+pub async fn make_mgr_with_driver<O: ObjStore + Clone + 'static>(
   tag: &str,
   driver: Rc<PlatDriver>,
   node: NodeId,
@@ -317,7 +321,7 @@ pub async fn make_mgr_with_driver<O: ObjStore + Clone>(
   (dir, mgr)
 }
 
-pub async fn make_mgr<O: ObjStore + Clone>(
+pub async fn make_mgr<O: ObjStore + Clone + 'static>(
   tag: &str,
   node: NodeId,
   ttl_ms: u64,
@@ -334,13 +338,16 @@ where
 {
   let now_ns = try_now_ns().expect("active hio executor clock");
   let dl_ns = now_ns.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
-  let res = timeout_at(Deadline::Ns(dl_ns), async {
+  let Err(_) = timeout_at(Deadline::Ns(dl_ns), async {
     while !pred() {
       sleep(poll).await;
     }
   })
-  .await;
-  assert!(res.is_ok(), "{msg}");
+  .await
+  else {
+    return;
+  };
+  panic!("{msg}");
 }
 
 pub struct ClusterLeaseHarness {
@@ -390,7 +397,7 @@ impl ClusterLeaseHarness {
     wire_witnesses(&self.nodes, &self.ring_members);
   }
 
-  pub async fn make_client<O: ObjStore + Clone>(
+  pub async fn make_client<O: ObjStore + Clone + 'static>(
     &mut self,
     tag: &str,
     node_idx: usize,

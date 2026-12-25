@@ -77,6 +77,10 @@ fn rv5_03_shard_overrides_skip_member_rebuild_and_clear_updates_max_epoch() {
   assert_eq!(after.ver, cur_ver);
   assert_eq!(after.member_li.len(), 1000);
   assert!(Rc::ptr_eq(&after, &view.cluster_topo()));
+  assert!(
+    Rc::ptr_eq(&before.member_li, &after.member_li),
+    "pure shard overrides must reuse shared Rc<[MemberInfo]> without cloning members"
+  );
 
   // ClearShardOverride must preserve shard_max_epoch even after compact_tombstones.
   let clear_delta = view.clear_shard_override(ShardId(7), cur_ver).unwrap();

@@ -37,6 +37,13 @@ pub trait ObjStore {
   /// Deletes `key`, returning `true` when an entry was removed.
   fn delete(&self, key: &ObjKey) -> impl Future<Output = ObjResult<bool>>;
 
+  /// Deletes `key` atomically only when its current live version equals `expected_version`.
+  fn delete_if_version(
+    &self,
+    key: &ObjKey,
+    expected_version: u64,
+  ) -> impl Future<Output = ObjResult<bool>>;
+
   /// Returns one lexicographically ordered page matching `req` strictly after `req.start_after`.
   fn list_page(&self, req: &ListPageReq) -> impl Future<Output = ObjResult<ListPage>>;
 

@@ -172,13 +172,15 @@ async fn if175_handoff_stops_old_node_from_polling_or_claiming() {
 
   let new_ready = new_outbox.poll_ready(1_000, 16).await.expect("new poll");
   assert_eq!(new_ready.len(), 1);
-  assert!(
-    new_outbox
-      .claim(&new_ready[0], 1_000, 5_000)
-      .await
-      .expect("new claim")
-      .is_some()
-  );
+  assert_eq!(new_ready[0].event.event_id, item.event.event_id);
+  let claimed = new_outbox
+    .claim(&new_ready[0], 1_000, 5_000)
+    .await
+    .expect("new claim")
+    .expect("new node claims promoted item");
+  assert_eq!(claimed.event_id, item.event.event_id);
+  assert_eq!(claimed.origin_tenant_id, item.event.origin_tenant_id);
+  assert_eq!(claimed.next_attempt_ms, 6_000);
 }
 
 #[hio::test]
@@ -500,13 +502,17 @@ async fn if175_owner_node_filtering_and_heap_limit_truncation_order() {
       .expect("cross claim")
       .is_none()
   );
-  assert!(
-    outbox_n1
-      .claim(&n1_items[0], 5000, 5000)
-      .await
-      .expect("own claim")
-      .is_some()
+  let own_claimed = outbox_n1
+    .claim(&n1_items[0], 5000, 5000)
+    .await
+    .expect("own claim")
+    .expect("node1 claims own partition item");
+  assert_eq!(own_claimed.event_id, n1_items[0].event.event_id);
+  assert_eq!(
+    own_claimed.origin_tenant_id,
+    n1_items[0].event.origin_tenant_id
   );
+  assert_eq!(own_claimed.next_attempt_ms, 10_000);
 
   // 2. BinaryHeap truncation across > PAGE_SIZE (4096) rows and (next_attempt_ms, event_id, tenant_id) ties.
   let kv2 = MemKvStore::new();

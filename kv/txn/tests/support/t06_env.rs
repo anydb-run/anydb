@@ -153,6 +153,9 @@ impl ObjStore for PauseWalObj {
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
   }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -161,7 +164,7 @@ impl ObjStore for PauseWalObj {
   }
 }
 
-pub async fn open_store<O: ObjStore + Clone>(
+pub async fn open_store<O: ObjStore + Clone + 'static>(
   dir: &Path,
   shard_cnt: u64,
   epoch: u64,

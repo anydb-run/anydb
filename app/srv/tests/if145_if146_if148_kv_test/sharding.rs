@@ -19,7 +19,7 @@ use anydb_srv::{
 };
 use hio::time::sleep;
 use hio_chan::mpmc;
-use hio_rpc::CallOpts;
+use hio_rpc::{CallOpts, RpcErr};
 
 use crate::common::{
   DataNodeSpec, admin_token, compact_cfg, data_cfg, free_peer_block, http_post_json, http_req,
@@ -396,8 +396,8 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
           .await
       });
       assert!(
-        replay_old.is_err(),
-        "replay to drained old node must be rejected: {replay_old:?}"
+        matches!(replay_old, Err(RpcErr::Status { .. })),
+        "replay to drained old node must return RPC status error: {replay_old:?}"
       );
       let ok_acq = shard_ctrl_rpc(
         pd1,

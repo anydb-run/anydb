@@ -705,20 +705,20 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
     cache
   }
 
-  /// Fetches an exact block with default [`CacheHint::Normal`], returning zero-copy `Rc<[u8]>`.
-  pub async fn fetch_block_rc(&self, obj_key: &[u8], key: BlockKey) -> HybridResult<Rc<[u8]>> {
+  /// Fetches an exact block with default [`CacheHint::Normal`], returning zero-copy [`CacheBytes`].
+  pub async fn fetch_block_rc(&self, obj_key: &[u8], key: BlockKey) -> HybridResult<CacheBytes> {
     self
       .fetch_block_rc_with(obj_key, key, CacheHint::Normal)
       .await
   }
 
-  /// Fetches an exact block with an explicit [`CacheHint`], returning zero-copy `Rc<[u8]>`.
+  /// Fetches an exact block with an explicit [`CacheHint`], returning zero-copy [`CacheBytes`].
   pub async fn fetch_block_rc_with(
     &self,
     obj_key: &[u8],
     key: BlockKey,
     hint: CacheHint,
-  ) -> HybridResult<Rc<[u8]>> {
+  ) -> HybridResult<CacheBytes> {
     self
       .get_or_load_with(key, hint, || async {
         self
@@ -730,7 +730,6 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
           .map_err(|err| HybridLoadErr::Other(err.to_string().into()))
       })
       .await
-      .map(|bytes| bytes.to_rc())
       .map_err(|err| HybridErr::Loader(err.to_string().into()))
   }
 }

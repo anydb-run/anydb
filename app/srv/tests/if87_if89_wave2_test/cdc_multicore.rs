@@ -16,7 +16,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{LeaseSpi, NodeRoleMask};
 use anydb_spi_kv::{
-  CdcCursor, CdcEvent, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcEvent, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::{
@@ -405,12 +405,20 @@ fn if121_multicore_multishard_same_ts_4097_and_repeated_expired_cursor() {
     );
     let mut cur = CdcCursor::ZERO;
     for _ in 0..3 {
-      assert!(remote.poll_cdc(cur, 10, None).await.is_err());
+      let err = remote.poll_cdc(cur, 10, None).await;
+      assert!(
+        matches!(&err, Err(KvErr::Internal(msg)) if msg.contains("cdc cursor")),
+        "expected expired CDC cursor error at ZERO, got {err:?}"
+      );
       assert_eq!(cur, CdcCursor::ZERO);
     }
     cur = head_cur;
     for _ in 0..3 {
-      assert!(remote.poll_cdc(cur, 10, None).await.is_err());
+      let err = remote.poll_cdc(cur, 10, None).await;
+      assert!(
+        matches!(&err, Err(KvErr::Internal(msg)) if msg.contains("cdc cursor")),
+        "expected expired CDC cursor error at head_cur, got {err:?}"
+      );
       assert_eq!(cur, head_cur);
     }
     stop.trigger();

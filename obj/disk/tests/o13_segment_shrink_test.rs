@@ -113,20 +113,17 @@ fn o13_compression_passthrough_seal_and_filter_lookup() {
     let sealed_id = store.seal_active_segment().await.unwrap();
     assert_eq!(sealed_id, 0);
     assert_eq!(store.active_seg_id(), 1);
-    assert!(
-      store
-        .lookup_sealed_segment(0, &k_lz4)
-        .await
-        .unwrap()
-        .is_some()
-    );
-    assert!(
-      store
-        .lookup_sealed_segment(0, &k_noise)
-        .await
-        .unwrap()
-        .is_some()
-    );
+    let off_lz4 = store
+      .lookup_sealed_segment(0, &k_lz4)
+      .await
+      .unwrap()
+      .expect("k_lz4 must be indexed in sealed segment 0");
+    let off_noise = store
+      .lookup_sealed_segment(0, &k_noise)
+      .await
+      .unwrap()
+      .expect("k_noise must be indexed in sealed segment 0");
+    assert_ne!(off_lz4, off_noise);
     let missing = ObjKey::parse("tier/definitely-absent").unwrap();
     assert_eq!(
       store.lookup_sealed_segment(0, &missing).await.unwrap(),

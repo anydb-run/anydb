@@ -1,15 +1,12 @@
 //! Physical extent GC task queuing.
 
-use anydb_base::{OrgId, PhysExtent, TimeoutBudget};
+use anydb_base::{OrgId, PhysExtent, TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{CatalogMutation, gc_task_open_key};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use log::warn;
 
 use super::DdlExecutor;
-use crate::{
-  error::{Result, budget_deadline, hlc_to_tso_u64},
-  gc::GcTask,
-};
+use crate::{error::Result, gc::GcTask};
 
 impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Durably queues one `SYS_GC_TASK` for every non-empty physical extent.
@@ -19,7 +16,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     extent_li: &[PhysExtent],
     budget: TimeoutBudget,
   ) -> Result<Vec<u64>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut task_id_li = Vec::with_capacity(extent_li.len());
     for extent in extent_li {
       if extent.is_empty() {
@@ -30,7 +27,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         Ok(ts) => ts,
         Err(err) => {
           let _ = txn.rollback().await;
-          return Err(err);
+          return Err(err.into());
         }
       };
       let task_id = match self.next_task_id(start_ts, budget).await {

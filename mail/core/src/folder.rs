@@ -186,9 +186,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       Datum::Uint4(query.parent_id),
       Datum::Text(query.name_norm),
     ];
+    let shard = ShardKey::from_u64(query.tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(txn, MailFolderRecord::TABLE, FOLDER_IDX_NAME, &key_li)
+      .lookup(
+        txn,
+        MailFolderRecord::TABLE,
+        &shard,
+        FOLDER_IDX_NAME,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let mut decoded = MailFolderRecordKey::decode(handle.as_slice())?;
@@ -470,9 +477,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       Datum::Uint4(parent_id),
       Datum::Text(name_norm.as_str()),
     ];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, MailFolderRecord::TABLE, FOLDER_IDX_NAME, &key_li)
+      .lookup(
+        &txn,
+        MailFolderRecord::TABLE,
+        &shard,
+        FOLDER_IDX_NAME,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let mut decoded = MailFolderRecordKey::decode(handle.as_slice())?;

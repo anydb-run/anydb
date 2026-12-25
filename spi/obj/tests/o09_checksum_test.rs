@@ -24,8 +24,10 @@ fn standard_vectors_and_algorithm_tags() {
     ));
   }
 
-  assert!(c32.verify(STD_VEC).is_ok());
-  assert!(c32c.verify(STD_VEC).is_ok());
+  let () = c32.verify(STD_VEC).expect("crc32 standard vector verifies");
+  let () = c32c
+    .verify(STD_VEC)
+    .expect("crc32c standard vector verifies");
 
   // Swapping algorithm tags must always fail.
   let swapped_32_as_32c = Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32);

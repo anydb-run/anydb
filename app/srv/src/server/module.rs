@@ -26,6 +26,8 @@ use sd_reload::DrainGate;
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::error::Error;
+#[cfg(feature = "mail_send")]
+use crate::server::admin_uds::AdminMailInitCfg;
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::service::{self, PreloadedServices, PreloadedSpawnOpt};
 use crate::{
@@ -158,6 +160,13 @@ impl RealModuleListener {
   pub fn with_preloaded(mut self, preloaded: PreloadedServices) -> Self {
     self.preloaded = Some(preloaded);
     self
+  }
+
+  /// Returns `AdminMailInitCfg` derived from preloaded `dns.nt` / `mail.nt` configs.
+  #[cfg(feature = "mail_send")]
+  #[must_use]
+  pub fn admin_mail_init_cfg<O>(&self, obj: Option<O>) -> AdminMailInitCfg<O> {
+    service::admin_mail_init_from_preloaded(self.preloaded.as_ref(), obj)
   }
 
   #[cfg(any(feature = "dns", feature = "mail_send"))]

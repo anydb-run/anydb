@@ -19,7 +19,7 @@ use ordkey::{next_key, prefix_end};
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},
-  error::{Error, Result, budget_deadline, timeout_err},
+  error::{Error, Result, timeout_err},
   key::{
     CatalogNameKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_DB,
     SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_SCHEMA, SYS_META_VIEW,
@@ -73,7 +73,7 @@ pub async fn scan_range_page<B: KvStore>(
   limit: u32,
   budget: TimeoutBudget,
 ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let row_limit = limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX) as usize;
   let range = KeyRange::forward(begin, end, row_limit);
   let kv_li = backend
@@ -100,7 +100,7 @@ pub(crate) async fn scan_txn_pairs<T: KvTxn>(
   end: &[u8],
   budget: TimeoutBudget,
 ) -> Result<Vec<RawPair>> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let kv_li = txn
     .scan(
       &KeyRange::forward(begin.to_vec(), end.to_vec(), usize::MAX),
@@ -317,7 +317,7 @@ impl<B: KvStore> Catalog<B> {
 
   /// Opens a new storage transaction under `budget`.
   pub(crate) async fn begin_txn(&self, budget: TimeoutBudget) -> Result<B::Txn> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     Ok(self.backend.begin(deadline).await?)
   }
 
@@ -334,13 +334,13 @@ impl<B: KvStore> Catalog<B> {
 
   /// Reads one logical key at the latest committed state.
   pub async fn get_raw(&self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     Ok(self.backend.get(key, None, deadline).await?)
   }
 
   /// Reads one logical key at an existing snapshot.
   async fn get_at(&self, key: &[u8], ts: u64, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     Ok(
       self
         .backend
@@ -401,7 +401,10 @@ impl<B: KvStore> Catalog<B> {
     loop {
       // A conflict retry must consume the caller's deadline instead of
       // issuing another round trip after the statement already expired.
-      let deadline = budget_deadline(budget).map_err(E::from)?;
+      let deadline = budget
+        .effective_deadline_checked()
+        .map_err(Error::from)
+        .map_err(E::from)?;
       let txn = self.begin_txn(budget).await.map_err(E::from)?;
       let current = txn
         .get(key, deadline)
@@ -449,7 +452,7 @@ impl<B: KvStore> Catalog<B> {
     mutation_li: Vec<CatalogMutation>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let delta_li = if self.meta_usage.is_some() {
       let tracked_li: Vec<(usize, &[u8])> = mutation_li
         .iter()
@@ -578,7 +581,7 @@ impl<B: KvStore> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let schema_row = schema_key(org_id.get(), db_id.get(), schema_id.get());
     txn
       .lock_keys(

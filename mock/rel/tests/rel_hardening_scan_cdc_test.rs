@@ -84,13 +84,13 @@ fn rv23_02_large_overlay_btree_range_order_and_bounds() {
 
     // Lookup inside uncommitted 10k overlay finds the exact matching handles.
     let target_hits = engine
-      .lookup(&txn, table, idx_tag, &[Datum::Text("target")])
+      .lookup(&txn, table, &shard, idx_tag, &[Datum::Text("target")])
       .await
       .expect("lookup target");
     assert_eq!(target_hits, vec![Handle::from_i64(5_000)]);
 
     let shared_hits = engine
-      .lookup(&txn, table, idx_tag, &[Datum::Text("shared")])
+      .lookup(&txn, table, &shard, idx_tag, &[Datum::Text("shared")])
       .await
       .expect("lookup shared");
     assert_eq!(shared_hits, vec![h_base_keep]);
@@ -240,7 +240,13 @@ fn rv33_02_unique_range_includes_nulls_and_rollback_does_not_leak_shards() {
     // Same uncommitted transaction still sees its staged shard before rollback.
     assert_eq!(
       engine
-        .lookup(&rb_txn, table, idx_email, &[Datum::Text("ghost@ex.io")])
+        .lookup(
+          &rb_txn,
+          table,
+          &rolled_back_shard,
+          idx_email,
+          &[Datum::Text("ghost@ex.io")]
+        )
         .await
         .expect("uncommitted lookup"),
       vec![h_rb.clone()]
@@ -265,7 +271,13 @@ fn rv33_02_unique_range_includes_nulls_and_rollback_does_not_leak_shards() {
     .expect("null-inclusive unique range conformance");
     assert!(
       engine
-        .lookup(&rtxn, table, idx_email, &[Datum::Text("ghost@ex.io")])
+        .lookup(
+          &rtxn,
+          table,
+          &rolled_back_shard,
+          idx_email,
+          &[Datum::Text("ghost@ex.io")]
+        )
         .await
         .expect("post-rollback lookup")
         .is_empty()
@@ -273,7 +285,7 @@ fn rv33_02_unique_range_includes_nulls_and_rollback_does_not_leak_shards() {
     rtxn.rollback().await.expect("rb read");
 
     // Uncommitted new-shard write inserted cleanly in a separate check via KV scan after rollback:
-    // verify KV has zero keys for rolled_back_shard and table_shard_map was not polluted.
+    // verify KV has zero keys for rolled_back_shard and rolled-back writes did not leak.
     let mut rb_prefix = vec![b's', 8];
     rb_prefix.extend_from_slice(&999_u64.to_be_bytes());
     let mut rb_end = rb_prefix.clone();
@@ -466,21 +478,33 @@ fn rl3_03_streaming_scan_and_skip_unchanged_index_updates() {
       .expect("begin verify");
     assert!(
       engine
-        .lookup(&qtxn, table, idx_email, &[Datum::Text("m00000@ex.io")])
+        .lookup(
+          &qtxn,
+          table,
+          &shard,
+          idx_email,
+          &[Datum::Text("m00000@ex.io")]
+        )
         .await
         .expect("old email gone")
         .is_empty()
     );
     assert_eq!(
       engine
-        .lookup(&qtxn, table, idx_email, &[Datum::Text("renamed@ex.io")])
+        .lookup(
+          &qtxn,
+          table,
+          &shard,
+          idx_email,
+          &[Datum::Text("renamed@ex.io")]
+        )
         .await
         .expect("new email found"),
       vec![h0.clone()]
     );
     assert!(
       engine
-        .lookup(&qtxn, table, idx_tag, &[Datum::Text("common")])
+        .lookup(&qtxn, table, &shard, idx_tag, &[Datum::Text("common")])
         .await
         .expect("unchanged tag still indexed")
         .contains(&h0)

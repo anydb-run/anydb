@@ -4,9 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{Catalog, NodeLease, SchemaVer, node_lease_key, schema_ver_key};
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, SchemaEpoch};
 use hio::MockRuntime;
 use hio_exec::sleep;
 
@@ -153,8 +153,8 @@ fn barrier_waits_for_database_b_commit_ts_despite_high_version_database_a() -> T
     let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
     let blocked = executor.schema_barrier(fence, short, &abort).await;
     assert!(
-      blocked.is_err(),
-      "a high version of database A must never release database B's barrier"
+      matches!(blocked, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      "a high version of database A must never release database B's barrier, got {blocked:?}"
     );
     // Reporting the applied control timestamp releases it immediately.
     let converged = NodeLease {

@@ -172,6 +172,10 @@ impl ObjStore for CountingObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
@@ -503,8 +507,14 @@ async fn sf11_split_wal_partial_persist_preserves_seq_and_blocks_ghost_writes() 
     })
   };
 
-  assert!(h1.await.unwrap().is_err());
-  assert!(h2.await.unwrap().is_err());
+  assert!(matches!(
+    h1.await.unwrap(),
+    Err(LsmErr::Obj(ref msg)) if msg.contains("injected wal put failure")
+  ));
+  assert!(matches!(
+    h2.await.unwrap(),
+    Err(LsmErr::Obj(ref msg)) if msg.contains("injected wal put failure")
+  ));
   assert_eq!(e1.durable_wal_seq(), 1);
   assert_eq!(e1.next_seq(), 2);
   assert_eq!(e1.get(b"pre").await.unwrap(), Some(b"v1".to_vec()));
@@ -678,7 +688,12 @@ async fn rv55_03_leader_cancel_preserves_durable_wal_prefix_and_prevents_seq_ove
       }
       sleep(Duration::from_millis(1)).await;
     }
-    assert!(obj.state.borrow().wal_gate_waker.is_some());
+    let _ = obj
+      .state
+      .borrow()
+      .wal_gate_waker
+      .as_ref()
+      .expect("seg2 writer must register GateFut waker");
     assert_eq!(obj.wal_puts(), 2);
     // Dropping `pinned` cancels the group-commit leader AFTER seg1 persisted but BEFORE seg2 completed.
   }

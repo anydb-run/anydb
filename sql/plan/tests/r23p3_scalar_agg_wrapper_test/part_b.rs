@@ -615,7 +615,8 @@ fn rl8_02_inner_overflow_prone_ops_do_not_decorrelate() -> TestResult {
     )?;
     assert!(OptimizerPipeline::decorrelate(&mut ok_plan));
     assert_no_subquery_slots(&ok_plan);
-    assert!(find_left_join(&ok_plan, ok_plan.root()).is_some());
+    let left_join = find_left_join(&ok_plan, ok_plan.root()).expect("left join");
+    assert_eq!(left_join.kind, JoinKind::Left);
   }
 
   Ok(())

@@ -577,6 +577,9 @@ impl ObjStore for CountingMemObj {
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
   }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     self.inner.range_read(key, range).await
   }

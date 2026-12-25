@@ -25,7 +25,7 @@ use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
   SafePointPlane, validate_task,
 };
-use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations};
+use crate::error::{Error, Result, commit_ddl_mutations};
 
 /// Largest SQL range retired as ordinary MVCC tombstones instead of a range
 /// deletion. Above this bound a range is assumed to span many extents.
@@ -148,7 +148,7 @@ struct DrainCtx<'a, B: KvStore> {
 impl<B: KvStore> DrainCtx<'_, B> {
   /// Snapshots one page of a GC task range.
   async fn scan(&self, begin: Vec<u8>, end: Vec<u8>) -> Result<Vec<KvPair>> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     self
       .backend
       .scan(
@@ -229,7 +229,7 @@ impl GcQueue {
     let scan_keyspace = keyspace.id().get();
     Self::verify_stamp(backend, scan_keyspace, stamp, budget).await?;
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let probe_txn = backend.begin(deadline).await?;
     let hlc_ts = probe_txn.start_ts();
     let _ = probe_txn.rollback().await;
@@ -498,7 +498,7 @@ impl GcQueue {
         "drop timestamp is still protected by safe point",
       ));
     }
-    let deadline = budget_deadline(retire.budget)?;
+    let deadline = retire.budget.effective_deadline_checked()?;
     for (start, end) in &retire.task.range_li {
       if retire.abort.is_aborted() {
         return Err(Error::Timeout(TimeoutKind::Statement));
@@ -536,7 +536,7 @@ impl GcQueue {
     ) {
       return Ok(false);
     }
-    let deadline = budget_deadline(retire.budget)?;
+    let deadline = retire.budget.effective_deadline_checked()?;
     let pair_li = retire
       .backend
       .scan(

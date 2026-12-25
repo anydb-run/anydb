@@ -5,7 +5,7 @@ use std::path::Path;
 use anydb_net::PID_NODE_MASK;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
-  DaemonCfg,
+  DaemonCfg, Error as SrvError,
   config::{self, FileCfg, configure_cmd},
   server::cluster_node_id,
 };
@@ -48,7 +48,7 @@ fn default_is_documented_value() {
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
   // DEFAULT_USAGE_FLUSH_MS in engine/runtime is the single source.
   assert_eq!(cfg.engine.usage_flush_interval_ms, 120_000);
-  assert!(cfg.engine.data_dir.is_none());
+  assert_eq!(cfg.engine.data_dir, None);
   assert!(cfg.engine.peer_endpoint_li.is_empty());
 }
 
@@ -112,42 +112,46 @@ fn cli_overrides_file_and_file_overrides_default() {
 
 #[test]
 fn autoid_accepts_only_the_singular_key() {
-  let plural = serde_nt::from_str::<FileCfg>("autoid:\n  max_entries: 99\n");
-  assert!(plural.is_err(), "the plural key must be rejected");
+  let plural = serde_nt::from_str::<FileCfg>("autoid:\n  max_entries: 99\n")
+    .expect_err("the plural key must be rejected");
+  assert!(plural.to_string().contains("max_entries"), "{plural}");
   let singular: FileCfg = serde_nt::from_str("autoid:\n  max_entry: 99\n").expect("singular key");
   assert_eq!(singular.autoid.expect("singular").max_entry, Some(99));
 }
 
 #[test]
 fn invalid_value_is_reported() {
+  let tls_err = config::build_cfg(
+    &matches(&["anydb", "--tls-mode", "sometimes"]),
+    FileCfg::default(),
+  )
+  .expect_err("invalid tls mode must fail");
   assert!(
-    config::build_cfg(
-      &matches(&["anydb", "--tls-mode", "sometimes"]),
-      FileCfg::default()
-    )
-    .is_err()
+    matches!(&tls_err, SrvError::Invalid(msg) if msg.contains("tls")),
+    "{tls_err}"
   );
+
+  let addr_err = config::build_cfg(
+    &matches(&["anydb", "--pg-plain-listen", "not-an-address"]),
+    FileCfg::default(),
+  )
+  .expect_err("invalid address must fail");
   assert!(
-    config::build_cfg(
-      &matches(&["anydb", "--pg-plain-listen", "not-an-address"]),
-      FileCfg::default()
-    )
-    .is_err()
+    matches!(&addr_err, SrvError::Invalid(msg) if msg.contains("address") || msg.contains("pg-plain-listen")),
+    "{addr_err}"
   );
 }
 
 #[test]
 fn explicit_keyspace_id_option_is_gone() {
-  assert!(
-    serde_nt::from_str::<FileCfg>("keyspace_id: 7\n").is_err(),
-    "the .nt file must reject the removed keyspace_id key"
-  );
-  assert!(
-    configure_cmd(Command::new("anydbd"))
-      .try_get_matches_from(["anydbd", "--keyspace-id", "7"])
-      .is_err(),
-    "the CLI must reject the removed --keyspace-id option"
-  );
+  let nt_err = serde_nt::from_str::<FileCfg>("keyspace_id: 7\n")
+    .expect_err("the .nt file must reject the removed keyspace_id key");
+  assert!(nt_err.to_string().contains("keyspace_id"), "{nt_err}");
+
+  let cli_err = configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd", "--keyspace-id", "7"])
+    .expect_err("the CLI must reject the removed --keyspace-id option");
+  assert!(cli_err.to_string().contains("--keyspace-id"), "{cli_err}");
 }
 
 #[test]
@@ -270,15 +274,16 @@ fn per_engine_cli_flags_override_the_file_section() {
 
 #[test]
 fn keyspace_prefix_is_the_only_keyspace_source() {
+  let legacy_nt = serde_nt::from_str::<FileCfg>("keyspace: legacy\n")
+    .expect_err("the legacy top-level keyspace must be rejected");
+  assert!(legacy_nt.to_string().contains("keyspace"), "{legacy_nt}");
+
+  let legacy_cli = configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd", "--keyspace", "legacy"])
+    .expect_err("the singular --keyspace alias must be rejected");
   assert!(
-    serde_nt::from_str::<FileCfg>("keyspace: legacy\n").is_err(),
-    "the legacy top-level keyspace must be rejected"
-  );
-  assert!(
-    configure_cmd(Command::new("anydbd"))
-      .try_get_matches_from(["anydbd", "--keyspace", "legacy"])
-      .is_err(),
-    "the singular --keyspace alias must be rejected"
+    legacy_cli.to_string().contains("--keyspace"),
+    "{legacy_cli}"
   );
 
   let cfg = config::build_cfg(
@@ -338,9 +343,11 @@ fn engine_listener_precedence_is_cli_then_file() {
     "127.0.0.1:35432"
   );
 
+  let top_listen_err = serde_nt::from_str::<FileCfg>("plain_listen: 127.0.0.1:15432\n")
+    .expect_err("the PostgreSQL listener belongs in the pg section, not the top level");
   assert!(
-    serde_nt::from_str::<FileCfg>("plain_listen: 127.0.0.1:15432\n").is_err(),
-    "the PostgreSQL listener belongs in the pg section, not the top level"
+    top_listen_err.to_string().contains("plain_listen"),
+    "{top_listen_err}"
   );
 }
 
@@ -352,35 +359,44 @@ fn duplicate_listener_port_is_rejected() {
      valkey:\n  enabled: true\n  plain_listen: 127.0.0.1:15432\n",
   )
   .expect("duplicate listener");
-  assert!(config::build_cfg(&matches(&["anydbd"]), file).is_err());
+  let err = config::build_cfg(&matches(&["anydbd"]), file).expect_err("duplicate port must fail");
+  assert!(
+    matches!(&err, SrvError::Invalid(msg) if msg.contains("15432")),
+    "{err}"
+  );
 }
 
 #[cfg(feature = "role-sql")]
 #[test]
 fn tls_listener_requires_material_and_a_tls_mode() {
+  let no_mat = config::build_cfg(
+    &matches(&["anydbd", "--pg-tls-listen", "127.0.0.1:15433"]),
+    FileCfg::default(),
+  )
+  .expect_err("tls listener without material must fail");
   assert!(
-    config::build_cfg(
-      &matches(&["anydbd", "--pg-tls-listen", "127.0.0.1:15433"]),
-      FileCfg::default(),
-    )
-    .is_err()
+    matches!(&no_mat, SrvError::Invalid(msg) if msg.contains("tls")),
+    "{no_mat}"
   );
+
+  let disabled_err = config::build_cfg(
+    &matches(&[
+      "anydbd",
+      "--tls-mode",
+      "disabled",
+      "--tls-cert",
+      "server.crt",
+      "--tls-key",
+      "server.key",
+      "--pg-tls-listen",
+      "127.0.0.1:15433",
+    ]),
+    FileCfg::default(),
+  )
+  .expect_err("tls listener with disabled mode must fail");
   assert!(
-    config::build_cfg(
-      &matches(&[
-        "anydbd",
-        "--tls-mode",
-        "disabled",
-        "--tls-cert",
-        "server.crt",
-        "--tls-key",
-        "server.key",
-        "--pg-tls-listen",
-        "127.0.0.1:15433",
-      ]),
-      FileCfg::default(),
-    )
-    .is_err()
+    matches!(&disabled_err, SrvError::Invalid(msg) if msg.contains("tls")),
+    "{disabled_err}"
   );
   let cfg = config::build_cfg(
     &matches(&[
@@ -424,9 +440,16 @@ fn cluster_node_id_preserves_the_full_id_and_requires_a_wire_projection() {
   for id in [1, PID_NODE_MASK, u32::MAX] {
     assert_eq!(cluster_node_id(&node_cfg(Some(id))).expect("valid id"), id);
   }
-  assert!(cluster_node_id(&node_cfg(Some(0))).is_err());
+  let zero_err = cluster_node_id(&node_cfg(Some(0))).expect_err("zero node_id must fail");
+  assert!(
+    matches!(&zero_err, SrvError::Invalid(msg) if msg.contains("pid projection")),
+    "{zero_err}"
+  );
   let err = cluster_node_id(&node_cfg(Some(PID_NODE_MASK + 1))).expect_err("empty projection");
-  assert!(err.to_string().contains("pid projection"), "{err}");
+  assert!(
+    matches!(&err, SrvError::Invalid(msg) if msg.contains("pid projection")),
+    "{err}"
+  );
 
   let sampled = cluster_node_id(&node_cfg(None)).expect("sampled node id");
   assert_ne!(sampled & PID_NODE_MASK, 0);
@@ -466,12 +489,10 @@ fn csv_list_is_trimmed() {
 #[test]
 fn legacy_cli_aliases_are_rejected() {
   for alias in ["--keyspace", "--autoid-max-entries"] {
-    assert!(
-      configure_cmd(Command::new("anydbd"))
-        .try_get_matches_from(["anydbd", alias, "64"])
-        .is_err(),
-      "the `{alias}` alias must be rejected"
-    );
+    let err = configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(["anydbd", alias, "64"])
+      .expect_err("legacy alias must be rejected");
+    assert!(err.to_string().contains(alias), "{alias}: {err}");
   }
 }
 
@@ -514,9 +535,11 @@ fn valkey_section_keeps_its_store_keys_and_singular_spelling() {
   assert_eq!(cfg.valkey.inline_value_max_byte, 2_048);
   assert_eq!(cfg.valkey.gc_batch_size, 128);
 
+  let plural_err = serde_nt::from_str::<FileCfg>("valkey:\n  inline_value_max_bytes: 4096\n")
+    .expect_err("the plural inline value bound must be rejected");
   assert!(
-    serde_nt::from_str::<FileCfg>("valkey:\n  inline_value_max_bytes: 4096\n").is_err(),
-    "the plural inline value bound must be rejected"
+    plural_err.to_string().contains("inline_value_max_bytes"),
+    "{plural_err}"
   );
 }
 
@@ -551,22 +574,20 @@ fn single_node_defaults_to_empty_peer_endpoints() {
 
 #[test]
 fn unknown_keys_are_rejected_in_every_section() {
-  for text in [
-    "unknown_top: 1\n",
-    "pg:\n  unknown_engine: 1\n",
-    "mariadb:\n  unknown_engine: 1\n",
-    "oracle:\n  unknown_engine: 1\n",
-    "valkey:\n  unknown_store: 1\n",
-    "storage:\n  unknown_client: 1\n",
-    "tikv:\n  enable_region_bucket: false\n",
-    "autoid:\n  unknown_cache: 1\n",
-    "usage:\n  unknown_flush: 1\n",
-    "cold_store:\n  unknown_store: 1\n",
+  for (text, key) in [
+    ("unknown_top: 1\n", "unknown_top"),
+    ("pg:\n  unknown_engine: 1\n", "unknown_engine"),
+    ("mariadb:\n  unknown_engine: 1\n", "unknown_engine"),
+    ("oracle:\n  unknown_engine: 1\n", "unknown_engine"),
+    ("valkey:\n  unknown_store: 1\n", "unknown_store"),
+    ("storage:\n  unknown_client: 1\n", "unknown_client"),
+    ("tikv:\n  enable_region_bucket: false\n", "tikv"),
+    ("autoid:\n  unknown_cache: 1\n", "unknown_cache"),
+    ("usage:\n  unknown_flush: 1\n", "unknown_flush"),
+    ("cold_store:\n  unknown_store: 1\n", "unknown_store"),
   ] {
-    assert!(
-      serde_nt::from_str::<FileCfg>(text).is_err(),
-      "unknown key must be rejected: {text:?}"
-    );
+    let err = serde_nt::from_str::<FileCfg>(text).expect_err("unknown key must be rejected");
+    assert!(err.to_string().contains(key), "{text:?}: {err}");
   }
 }
 
@@ -609,39 +630,45 @@ fn resource_groups_resolve_from_cli_file_and_defaults() {
 
 #[test]
 fn unusable_resource_groups_are_rejected_at_startup() {
+  let default_err = config::build_cfg(
+    &matches(&["anydbd", "--resource-group-external", "default"]),
+    FileCfg::default(),
+  )
+  .expect_err("default group must be rejected");
   assert!(
-    config::build_cfg(
-      &matches(&["anydbd", "--resource-group-external", "default"]),
-      FileCfg::default()
-    )
-    .is_err()
+    matches!(&default_err, SrvError::Invalid(msg) if msg.contains("resource_group")),
+    "{default_err}"
   );
+
+  let dup_err = config::build_cfg(
+    &matches(&[
+      "anydbd",
+      "--resource-group-external",
+      "shared",
+      "--resource-group-internal",
+      "shared",
+    ]),
+    FileCfg::default(),
+  )
+  .expect_err("identical groups must be rejected");
   assert!(
-    config::build_cfg(
-      &matches(&[
-        "anydbd",
-        "--resource-group-external",
-        "shared",
-        "--resource-group-internal",
-        "shared",
-      ]),
-      FileCfg::default()
-    )
-    .is_err()
+    matches!(&dup_err, SrvError::Invalid(msg) if msg.contains("resource_group")),
+    "{dup_err}"
   );
 }
 
 #[test]
 fn client_style_resource_group_override_is_rejected() {
+  let nt_err = serde_nt::from_str::<FileCfg>("resource_group: client_pick\n")
+    .expect_err("a generic resource group field must not reach the server configuration");
+  assert!(nt_err.to_string().contains("resource_group"), "{nt_err}");
+
+  let cli_err = configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd", "--resource-group", "client_pick"])
+    .expect_err("only the server-side external/internal groups are configurable");
   assert!(
-    serde_nt::from_str::<FileCfg>("resource_group: client_pick\n").is_err(),
-    "a generic resource group field must not reach the server configuration"
-  );
-  assert!(
-    configure_cmd(Command::new("anydbd"))
-      .try_get_matches_from(["anydbd", "--resource-group", "client_pick"])
-      .is_err(),
-    "only the server-side external/internal groups are configurable"
+    cli_err.to_string().contains("--resource-group"),
+    "{cli_err}"
   );
 }
 

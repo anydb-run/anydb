@@ -59,7 +59,7 @@ impl MemTopoRouter {
       shard_max_epoch: HashMap::new(),
       cached_topo: Rc::new(ClusterTopo {
         ver: TopoVer(0),
-        member_li: Vec::new(),
+        member_li: Rc::from([]),
       }),
     })
   }
@@ -72,25 +72,26 @@ impl MemTopoRouter {
     Ok(ShardId(bucket))
   }
 
-  fn rebuild_cached_topo(&mut self) {
-    let mut member_li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
-    member_li.sort_unstable_by_key(|member| member.id);
-    self.routable_data_li.clear();
-    self.routable_data_li.extend(
-      member_li
-        .iter()
-        .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
-        .map(|member| member.id),
-    );
+  fn bump_ver(&mut self, member_changed: bool) -> TopoVer {
+    self.topo_ver = TopoVer(self.topo_ver.0.saturating_add(1));
+    let member_li = if member_changed {
+      let mut list: Vec<MemberInfo> = self.member_map.values().cloned().collect();
+      list.sort_unstable_by_key(|member| member.id);
+      self.routable_data_li.clear();
+      self.routable_data_li.extend(
+        list
+          .iter()
+          .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
+          .map(|member| member.id),
+      );
+      Rc::from(list)
+    } else {
+      Rc::clone(&self.cached_topo.member_li)
+    };
     self.cached_topo = Rc::new(ClusterTopo {
       ver: self.topo_ver,
       member_li,
     });
-  }
-
-  fn bump_ver(&mut self) -> TopoVer {
-    self.topo_ver = TopoVer(self.topo_ver.0.saturating_add(1));
-    self.rebuild_cached_topo();
     self.topo_ver
   }
 
@@ -249,7 +250,7 @@ impl TopoMutationSpi for MemTopoRouter {
             last_seen_ms: now_ms,
           },
         );
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(true))
       }
       MemberCmd::UpdateEndpoints {
         node_id,
@@ -293,7 +294,7 @@ impl TopoMutationSpi for MemTopoRouter {
         info.endpoint_li = endpoint_li;
         info.ver = next_ver;
         info.last_seen_ms = now_ms;
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(true))
       }
       MemberCmd::Activate {
         node_id,
@@ -329,7 +330,7 @@ impl TopoMutationSpi for MemTopoRouter {
         info.ready_roles = ready_roles;
         info.ver = next_ver;
         info.last_seen_ms = now_ms;
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(true))
       }
       MemberCmd::BeginDrain {
         node_id,
@@ -359,7 +360,7 @@ impl TopoMutationSpi for MemTopoRouter {
         info.ready_roles = NodeRoleMask::EMPTY;
         info.ver = next_ver;
         info.last_seen_ms = now_ms;
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(true))
       }
       MemberCmd::MarkDown {
         node_id,
@@ -389,7 +390,7 @@ impl TopoMutationSpi for MemTopoRouter {
         info.ready_roles = NodeRoleMask::EMPTY;
         info.ver = next_ver;
         info.last_seen_ms = now_ms;
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(true))
       }
     }
   }
@@ -502,7 +503,7 @@ impl RouteOverrideSpi for MemTopoRouter {
         .prefix_override_li
         .insert(idx, (prefix.to_vec(), entry)),
     }
-    Ok(self.bump_ver())
+    Ok(self.bump_ver(false))
   }
 
   fn set_shard_override(
@@ -522,7 +523,7 @@ impl RouteOverrideSpi for MemTopoRouter {
         expire_ms: lease.expire_ms,
       },
     );
-    Ok(self.bump_ver())
+    Ok(self.bump_ver(false))
   }
 
   fn clear_override(
@@ -555,13 +556,13 @@ impl RouteOverrideSpi for MemTopoRouter {
           .entry(removed.target_shard)
           .and_modify(|ep| *ep = (*ep).max(removed.epoch))
           .or_insert(removed.epoch);
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(false))
       }
       OverrideTarget::Shard(shard) => {
         if self.shard_override_map.remove(&shard).is_none() {
           return Err(DriverErr::NotFound("shard override not found".into()));
         }
-        Ok(self.bump_ver())
+        Ok(self.bump_ver(false))
       }
     }
   }

@@ -58,9 +58,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Option<HostIpRecord>> {
     let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
     let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(host_name)];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, HostIpRecord::TABLE, HOST_IP_IDX_NAME, &key_li)
+      .lookup(&txn, HostIpRecord::TABLE, &shard, HOST_IP_IDX_NAME, &key_li)
       .await?;
     for handle in handle_li {
       let decoded = HostIpRecordKey::decode(handle.as_slice())?;
@@ -156,9 +157,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Option<IpPoolRecord>> {
     let txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
     let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(pool_name)];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, IpPoolRecord::TABLE, IP_POOL_IDX_NAME, &key_li)
+      .lookup(&txn, IpPoolRecord::TABLE, &shard, IP_POOL_IDX_NAME, &key_li)
       .await?;
     for handle in handle_li {
       let decoded = IpPoolRecordKey::decode(handle.as_slice())?;

@@ -180,17 +180,17 @@ fn if104_stale_compacted_job_does_not_block_newer_baseline_and_leaves_gc_protect
       .unwrap();
     assert_eq!(sweep.deleted_sst_li, vec![SstId(11)]);
     assert_eq!(sweep.kept_cnt, 1);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(11)).unwrap())
-        .await
-        .is_err()
-    );
-    assert!(
+    assert!(matches!(
+      obj.head(&sst_obj_key(scope, SstId(11)).unwrap()).await,
+      Err(ObjErr::NotFound)
+    ));
+    assert_eq!(
       obj
         .head(&sst_obj_key(scope, SstId(12)).unwrap())
         .await
-        .is_ok()
+        .unwrap()
+        .size_byte,
+      sst_bytes.len() as u64
     );
     let _ = job_a;
   });
@@ -235,6 +235,10 @@ impl ObjStore for FaultyWritebackObj {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -414,12 +418,10 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       .unwrap();
     assert!(pre_catchup_gc.deleted_sst_li.is_empty());
     assert_eq!(pre_catchup_gc.kept_cnt, 1);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(20)).unwrap())
-        .await
-        .is_ok()
-    );
+    let key20 = sst_obj_key(scope, SstId(20)).unwrap();
+    let meta20 = obj.head(&key20).await.unwrap();
+    assert_eq!(meta20.key, key20);
+    assert!(meta20.size_byte > 0);
 
     // Round 2 catches up metadata idempotently without re-advancing manifest or discarding job_p.
     let mv = Rc::clone(&ext_manifest_ver);

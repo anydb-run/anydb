@@ -4,7 +4,7 @@
 use std::{borrow::Cow, error, iter};
 
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum};
-use anydb_index::{Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row, ScalarValue};
+use anydb_index::{Error, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row, ScalarValue};
 use anydb_tuple::{
   BYTEA_TAG, CLUSTERED_VALUE_HEAD, KeyDatum, MIN_COMMON_HANDLE_LEN, VectorFloat32Ref, encode_key,
   encode_value,
@@ -91,15 +91,25 @@ fn r14k6_short_common_handle_rejected_across_all_paths() -> TestResult {
       key: valid_entry.key.clone(),
       value: forged,
     };
-    assert!(spec.decode(&bad).is_err(), "decode accepted len={len}");
     assert!(
-      spec.value_is_strict_unique(&bad.value).is_err(),
+      matches!(
+        spec.decode(&bad),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
+      "decode accepted len={len}"
+    );
+    assert!(
+      matches!(
+        spec.value_is_strict_unique(&bad.value),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "unique probe accepted len={len}"
     );
     assert!(
-      spec
-        .decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[]), &mut k, &mut v)
-        .is_err(),
+      matches!(
+        spec.decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[]), &mut k, &mut v),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "covering decode accepted len={len}"
     );
   }
@@ -115,13 +125,18 @@ fn r14k6_short_common_handle_rejected_across_all_paths() -> TestResult {
       key: valid_entry.key.clone(),
       value: bad_val,
     };
-    assert!(spec.decode(&bad).is_err());
-    assert!(spec.value_is_strict_unique(&bad.value).is_err());
-    assert!(
-      spec
-        .decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[]), &mut k, &mut v)
-        .is_err()
-    );
+    assert!(matches!(
+      spec.decode(&bad),
+      Err(Error::CorruptEntry(_) | Error::Tuple(_))
+    ));
+    assert!(matches!(
+      spec.value_is_strict_unique(&bad.value),
+      Err(Error::CorruptEntry(_) | Error::Tuple(_))
+    ));
+    assert!(matches!(
+      spec.decode_covering_bytes_into(&bad.key, &bad.value, (&[0], &[]), &mut k, &mut v),
+      Err(Error::CorruptEntry(_) | Error::Tuple(_))
+    ));
   }
   Ok(())
 }
@@ -154,18 +169,26 @@ fn r14k11_key_position_rejects_value_tags_and_sentinels() -> TestResult {
       key,
       value: vec![0x01],
     };
-    assert!(spec.decode(&entry).is_err(), "decode accepted {bad_col:?}");
+    assert!(
+      matches!(
+        spec.decode(&entry),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
+      "decode accepted {bad_col:?}"
+    );
     // Rejected both when decoded (pos 0) and when skipped (only pos 1 needed).
     assert!(
-      spec
-        .decode_covering_bytes_into(&entry.key, &entry.value, (&[0], &[]), &mut k, &mut v)
-        .is_err(),
+      matches!(
+        spec.decode_covering_bytes_into(&entry.key, &entry.value, (&[0], &[]), &mut k, &mut v),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "covering decode accepted {bad_col:?}"
     );
     assert!(
-      spec
-        .decode_covering_bytes_into(&entry.key, &entry.value, (&[1], &[]), &mut k, &mut v)
-        .is_err(),
+      matches!(
+        spec.decode_covering_bytes_into(&entry.key, &entry.value, (&[1], &[]), &mut k, &mut v),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "covering skip accepted {bad_col:?}"
     );
   }
@@ -176,18 +199,20 @@ fn r14k11_key_position_rejects_value_tags_and_sentinels() -> TestResult {
     key: min_key,
     value: vec![0x01],
   };
-  assert!(spec.decode(&min_entry).is_err());
-  assert!(
-    spec
-      .decode_covering_bytes_into(
-        &min_entry.key,
-        &min_entry.value,
-        (&[0], &[]),
-        &mut k,
-        &mut v
-      )
-      .is_err()
-  );
+  assert!(matches!(
+    spec.decode(&min_entry),
+    Err(Error::CorruptEntry(_) | Error::Tuple(_))
+  ));
+  assert!(matches!(
+    spec.decode_covering_bytes_into(
+      &min_entry.key,
+      &min_entry.value,
+      (&[0], &[]),
+      &mut k,
+      &mut v
+    ),
+    Err(Error::CorruptEntry(_) | Error::Tuple(_))
+  ));
   Ok(())
 }
 
@@ -228,32 +253,37 @@ fn r14k11_value_position_rejects_key_tags_and_sentinels() -> TestResult {
       value: plain_val,
     };
     assert!(
-      plain_spec.decode(&bad_entry).is_err(),
+      matches!(
+        plain_spec.decode(&bad_entry),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "decode accepted {bad_col:?}"
     );
     // Rejected both when decoded (pos 0) and when skipped (only pos 1 needed).
     assert!(
-      plain_spec
-        .decode_covering_bytes_into(
+      matches!(
+        plain_spec.decode_covering_bytes_into(
           &bad_entry.key,
           &bad_entry.value,
           (&[0], &[0]),
           &mut k,
           &mut v
-        )
-        .is_err(),
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "covering decode accepted {bad_col:?}"
     );
     assert!(
-      plain_spec
-        .decode_covering_bytes_into(
+      matches!(
+        plain_spec.decode_covering_bytes_into(
           &bad_entry.key,
           &bad_entry.value,
           (&[0], &[1]),
           &mut k,
           &mut v
-        )
-        .is_err(),
+        ),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "covering skip accepted {bad_col:?}"
     );
 
@@ -262,7 +292,10 @@ fn r14k11_value_position_rejects_key_tags_and_sentinels() -> TestResult {
     unique_val.extend_from_slice(&bad_col);
     unique_val.extend_from_slice(&inc1);
     assert!(
-      unique_spec.value_is_strict_unique(&unique_val).is_err(),
+      matches!(
+        unique_spec.value_is_strict_unique(&unique_val),
+        Err(Error::CorruptEntry(_) | Error::Tuple(_))
+      ),
       "unique probe accepted {bad_col:?}"
     );
   }

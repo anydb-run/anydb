@@ -1,15 +1,13 @@
 //! Structured errors for the catalog layer.
 
 use core::result;
-use std::time::Instant;
 
 use anydb_base::{
   OrgId, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TimeoutBudget, TimeoutKind,
+  SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TimeoutKind,
 };
 use anydb_spi_kv::KvErr;
-use anydb_spi_type::DeadlineMs;
 use thiserror::Error;
 
 const SQLSTATE_DUPLICATE_DATABASE: &str = "42P04";
@@ -173,13 +171,6 @@ pub enum Error {
   /// The shared wire codec rejected a value.
   #[error(transparent)]
   Wire(#[from] anydb_base::Error),
-}
-
-/// Checks `budget` and returns its logical deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(Error::from)
 }
 
 /// Wraps one expired deadline kind as a catalog error.

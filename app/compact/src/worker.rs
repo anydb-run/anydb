@@ -8,7 +8,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_compact_worker::{LoopCfg, discover_scope_li, run_worker_loop};
+use anydb_kv_compact_worker::{GcLoopCfg, LoopCfg, discover_scope_li, run_worker_and_gc_loop};
 use anydb_obj_server::PeerObjClient;
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{
@@ -90,6 +90,10 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.0.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.0.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -245,8 +249,13 @@ where
 
   on_ready();
   info!(
-    "anydb-compactd started node={} max_job_cnt={} poll_ms={} heartbeat_ms={} lease_timeout_ms={}",
-    cfg.node_id, cfg.max_job_cnt, cfg.poll_ms, cfg.heartbeat_ms, cfg.lease_timeout_ms
+    "anydb-compactd started node={} max_job_cnt={} poll_ms={} heartbeat_ms={} lease_timeout_ms={} gc_grace_ms={}",
+    cfg.node_id,
+    cfg.max_job_cnt,
+    cfg.poll_ms,
+    cfg.heartbeat_ms,
+    cfg.lease_timeout_ms,
+    cfg.gc_grace_ms
   );
 
   let loop_cfg = LoopCfg {
@@ -258,6 +267,10 @@ where
     max_job_cnt: cfg.max_job_cnt,
     bottommost_level: cfg.bottommost_level,
   };
+  let gc_cfg = GcLoopCfg {
+    grace_ms: cfg.gc_grace_ms,
+    sweep_interval_ms: 0,
+  };
 
-  Ok(run_worker_loop(obj, &loop_cfg, stop_fut).await?)
+  Ok(run_worker_and_gc_loop(obj, &loop_cfg, gc_cfg, stop_fut).await?)
 }

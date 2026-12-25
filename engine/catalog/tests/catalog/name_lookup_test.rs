@@ -134,11 +134,12 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .table_exists_by_name(org_id, db_id, s1, "Orders", budget)
         .await?
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_table_by_name(org_id, db_id, s1, "Orders", budget)
         .await?
-        .is_some()
+        .map(|(meta, _)| meta.table_id),
+      Some(t1)
     );
     assert!(
       !catalog
@@ -246,13 +247,14 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .meta_object_exists_by_name(MetaKind::View, (org_id, db_id, s1), "V_Summary", budget)
         .await?
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_db_named_meta_object(CatalogNameKind::Extension, org_id, db_id, "pg_trgm", budget)
         .await?
-        .is_some()
+        .map(|obj| obj.object_id),
+      Some(201)
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_named_meta_object(
           CatalogNameKind::Policy,
@@ -261,7 +263,8 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
           budget,
         )
         .await?
-        .is_some()
+        .map(|obj| obj.object_id),
+      Some(202)
     );
     assert!(
       catalog

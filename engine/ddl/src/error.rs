@@ -1,7 +1,6 @@
 //! Structured errors for the DDL executor.
 
 use core::result;
-use std::time::Instant;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
@@ -15,33 +14,12 @@ use anydb_catalog::{
 };
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::{KvErr, KvStore};
-use anydb_spi_type::DeadlineMs;
 use anydb_store::Error as StoreError;
 use hipstr::HipStr;
-use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
-
-/// Checks `budget` and returns its effective logical deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(|err| match err {
-      anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
-      other => Error::from(other),
-    })
-}
-
-pub(crate) use anydb_base::tso_to_hlc_u64;
-
-/// Projects an [`HlcTs`] into a 64-bit `Tso` timestamp in the DDL error domain
-/// for `executor` paths that cannot be edited under the current avoidance boundary.
-#[inline]
-pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
-  Ok(anydb_base::hlc_to_tso_u64(ts)?)
-}
 
 /// Converts a catalog failure while keeping inline `Kv` and `Timeout` variants.
 pub(crate) fn from_catalog_err(err: CatalogError) -> Error {
@@ -324,8 +302,17 @@ boxed_from! {
   anydb_cdc::Error => Cdc,
   FtsError => Fts,
   CatalogError => Catalog,
-  anydb_base::Error => Base,
   anydb_index::Error => Index,
+}
+
+impl From<anydb_base::Error> for Error {
+  #[inline]
+  fn from(err: anydb_base::Error) -> Self {
+    match err {
+      anydb_base::Error::Timeout(kind) => Self::Timeout(kind),
+      other => Self::Base(Box::new(other)),
+    }
+  }
 }
 
 impl Error {

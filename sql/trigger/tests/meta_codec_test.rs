@@ -1,6 +1,7 @@
 //! Canonical trigger metadata value layout.
 
-use anydb_base::{ColId, TableId};
+use anydb_base::{ColId, Error as BaseError, TableId};
+use anydb_catalog::Error as CatalogError;
 use anydb_trigger::{Enable, EventSet, Level, Timing, TransitionName, TriggerMeta};
 
 fn trigger() -> TriggerMeta {
@@ -50,17 +51,32 @@ fn trigger_meta_round_trips() {
 
 #[test]
 fn trigger_meta_rejects_bad_input() {
-  assert!(TriggerMeta::decode(b"XXXX").is_err());
+  assert!(matches!(
+    TriggerMeta::decode(b"XXXX"),
+    Err(CatalogError::CorruptValue)
+  ));
   let raw = trigger().encode().expect("encode");
   let mut legacy = raw.clone();
   legacy[3] = b'1';
-  assert!(TriggerMeta::decode(&legacy).is_err());
-  assert!(TriggerMeta::decode(&raw[..raw.len() - 1]).is_err());
+  assert!(matches!(
+    TriggerMeta::decode(&legacy),
+    Err(CatalogError::CorruptValue)
+  ));
+  assert!(matches!(
+    TriggerMeta::decode(&raw[..raw.len() - 1]),
+    Err(CatalogError::Wire(BaseError::Codec("wire truncated")))
+  ));
   let mut trailing = raw.clone();
   trailing.push(0);
-  assert!(TriggerMeta::decode(&trailing).is_err());
+  assert!(matches!(
+    TriggerMeta::decode(&trailing),
+    Err(CatalogError::CorruptValue)
+  ));
   let mut bad_event = raw.clone();
   // TGM2 (4) + oid (8) + name len (4) + name + timing (1) + level (1) = event_bits offset.
   bad_event[4 + 8 + 4 + "audit_update".len() + 2] = 0x80;
-  assert!(TriggerMeta::decode(&bad_event).is_err());
+  assert!(matches!(
+    TriggerMeta::decode(&bad_event),
+    Err(CatalogError::CorruptValue)
+  ));
 }

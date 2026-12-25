@@ -7,8 +7,8 @@ use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta, table_boundary};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{
-  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds, ssi_table_range,
-  ssi_write_key,
+  Error as StoreError, IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix,
+  ssi_range_bounds, ssi_table_range, ssi_write_key,
 };
 use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;
@@ -91,7 +91,7 @@ fn disjoint_row_range_scans_have_no_false_serialization_conflict() -> TestResult
         "delete-far" => {
           assert!(store.delete(&mut writer, &Handle::Int(1500)).await?);
         }
-        _ => unreachable!(),
+        other => panic!("unexpected op {other}"),
       }
       writer.commit().await?;
       reader.commit().await?;
@@ -135,7 +135,7 @@ fn intersecting_row_range_writes_trigger_40001() -> TestResult {
         "delete-inside" => {
           assert!(store.delete(&mut writer, &Handle::Int(7)).await?);
         }
-        _ => unreachable!(),
+        other => panic!("unexpected op {other}"),
       }
       writer.commit().await?;
 
@@ -468,7 +468,10 @@ fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
       phys_table_id: 4096,
     };
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    assert!(reader.scan(&first_begin, &first_end, 16).await.is_err());
+    assert!(matches!(
+      reader.scan(&first_begin, &first_end, 16).await,
+      Err(StoreError::Unsupported(_))
+    ));
     reader.rollback().await?;
 
     let mut reader = begin(&cluster, cfg.clone()).await?;

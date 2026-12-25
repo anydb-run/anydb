@@ -3,7 +3,7 @@
 use core::ops::{BitAnd, BitOr, Not};
 
 use anydb_fts::{doc_set::DocSet, key::CHUNK_DOC_CNT};
-use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
+use anydb_fts_core::{TsConfig, TsError, TsQuery, TsVector, ts_rank};
 
 #[test]
 fn english_tokenizer_keeps_position_gaps_over_stopwords() {
@@ -88,7 +88,10 @@ fn tsvector_wire_roundtrip_and_text_form() {
     "text form must round-trip: {text}"
   );
 
-  assert!(TsVector::decode(&[0xFF]).is_err());
+  assert_eq!(
+    TsVector::decode(&[0xFF]),
+    Err(TsError::Corrupt("unsupported tsvector version"))
+  );
 }
 
 #[test]

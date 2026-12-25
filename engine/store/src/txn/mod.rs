@@ -41,7 +41,7 @@ use types::{
   TxnMode, TxnOutcome, TxnStateTag,
 };
 
-use crate::error::{Error, Result, budget_deadline, undetermined_err};
+use crate::error::{Error, Result, undetermined_err};
 
 /// One inline savepoint usage entry: depth and raw usage delta.
 type UsageEntry = (u32, RawUsageDelta);
@@ -92,7 +92,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Starts a transaction over one KV backend using an optional explicit `start_ts`.
   pub async fn begin_with_start_ts(backend: B, cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
-    let deadline = budget_deadline(cfg.budget)?;
+    let deadline = cfg.budget.effective_deadline_checked()?;
     let mut txn = backend.begin(deadline).await?;
     txn.set_txn_source(cfg.txn_source & 0xFF);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
@@ -146,7 +146,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Allocates a fresh monotonic timestamp from the backend clock.
   pub(super) async fn fresh_ts(&self) -> Result<u64> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let probe = self.backend.begin(deadline).await?;
     let ts = hlc_to_tso_u64(probe.start_ts())?;
     let _ = probe.rollback().await;
@@ -596,11 +596,11 @@ impl<B: KvStore> SqlTxn<B> {
       }
       return Err(err);
     }
-    let deadline = match budget_deadline(self.budget) {
+    let deadline = match self.budget.effective_deadline_checked() {
       Ok(deadline) => deadline,
       Err(err) => {
         self.lifecycle = TxnLifecycle::Failed;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let Some(txn) = self.txn.take() else {
@@ -693,7 +693,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let mut txn = self.backend.begin(deadline).await?;
     txn.set_txn_source(self.txn_source & 0xFF);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;

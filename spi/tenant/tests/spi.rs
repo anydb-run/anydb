@@ -210,25 +210,21 @@ fn engine_hub_registration_bound_matches_mask_range() {
     Err(Error::EngineNotRegistered)
   );
 
-  assert!(
-    hub
-      .validate_resource_name(EngineId::new(32), "e32-ok")
-      .is_ok()
+  assert_eq!(
+    hub.validate_resource_name(EngineId::new(32), "e32-ok"),
+    Ok(())
   );
-  assert!(
-    hub
-      .validate_resource_name(EngineId::new(32), "e63-ok")
-      .is_err()
+  assert_eq!(
+    hub.validate_resource_name(EngineId::new(32), "e63-ok"),
+    Err(Error::InvalidResourceName("e63-ok".into()))
   );
-  assert!(
-    hub
-      .validate_resource_name(EngineId::new(63), "e63-ok")
-      .is_ok()
+  assert_eq!(
+    hub.validate_resource_name(EngineId::new(63), "e63-ok"),
+    Ok(())
   );
-  assert!(
-    hub
-      .validate_resource_name(EngineId::new(63), "e32-ok")
-      .is_err()
+  assert_eq!(
+    hub.validate_resource_name(EngineId::new(63), "e32-ok"),
+    Err(Error::InvalidResourceName("e32-ok".into()))
   );
   assert_eq!(
     hub.parse_config(EngineId::new(32), b"a"),

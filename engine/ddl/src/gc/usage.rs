@@ -12,7 +12,7 @@ use anydb_store::KvRelTable;
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
+use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Fixed rows read by one asynchronous accounting page.
 pub(super) const USAGE_SCAN_PAGE: u32 = 1_024;
@@ -81,7 +81,7 @@ pub(super) async fn step_usage_task<B: KvStore>(
   } else {
     None
   };
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let page = backend
     .scan(
       &KeyRange::forward(start.clone(), end.clone(), USAGE_SCAN_PAGE as usize),
@@ -172,7 +172,7 @@ async fn commit_usage_step<B: KvStore>(
   delta: Option<UsageDeltaSpec>,
   budget: TimeoutBudget,
 ) -> Result<bool> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let txn = backend.begin(deadline).await?;
   let mut mutation_li = Vec::with_capacity(3);
   mutation_li.push(task_mut);

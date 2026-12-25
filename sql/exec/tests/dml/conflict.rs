@@ -70,12 +70,11 @@ fn analyze_publishes_column_and_table_stats() -> TestResult {
     let resp = analyze.last_resp().ok_or("missing response")?;
     assert_eq!(resp.row_cnt, 3);
     assert_eq!(resp.column_li[0].ndv, 2);
-    assert!(resp.column_li[0].sketch.is_some());
+    let sketch = resp.column_li[0].sketch.as_ref().ok_or("missing sketch")?;
+    assert!(sketch.ndv() >= 2);
 
-    let org_id = OrgId::new(1);
-    let db_id = DatabaseId::new(2);
-    let key = stats_key(org_id, db_id, 1024, 2);
-    let table_key = stats_key(org_id, db_id, 1024, TABLE_STAT_COL);
+    let key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, 2);
+    let table_key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, TABLE_STAT_COL);
     let mut expected_byte = 0_i64;
     let raw = {
       let mut txn = txn.lock().await;

@@ -11,8 +11,9 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::join_all_concurrent,
+  io::loc_to_meta,
   stats::EntryMetrics,
-  types::POOL_ALG_EC_SIMD,
+  types::{ObjLocator, POOL_ALG_EC_SIMD},
 };
 
 const LIST_META_BATCH: usize = 32;
@@ -42,7 +43,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             continue;
           }
           if cur_ver == meta_ver {
-            let _ = meta.delete(&ekey).await?;
+            let _ = meta.delete_if_version(&ekey, cur_ver).await?;
           }
         }
         return Ok(false);
@@ -60,6 +61,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let allocated = existing
           .loc
           .version
+          .max(meta_ver)
           .max(st.next_ver.saturating_sub(1))
           .saturating_add(1);
         st.next_ver = allocated.saturating_add(1);
@@ -89,12 +91,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         )
         .await
       {
-        Ok(_tomb_meta) => {
-          self
-            .state
-            .borrow_mut()
-            .record_entry_delete(EntryMetrics::from_entry(&existing));
-          let _ = meta.delete(&ekey).await?;
+        Ok(tomb_meta) => {
+          {
+            let mut st = self.state.borrow_mut();
+            st.next_ver = st.next_ver.max(tomb_meta.version.saturating_add(1));
+            st.record_entry_delete(EntryMetrics::from_entry(&existing));
+          }
+          let _ = meta.delete_if_version(&ekey, tomb_meta.version).await?;
           drop(_key_guard);
           self.flush_aux_if_dirty().await?;
           return Ok(true);
@@ -129,6 +132,23 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub async fn fence_epoch_async(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
     let meta = self.state.borrow().meta_store.clone();
     Ok(meta.fence_epoch(scope, epoch).await?)
+  }
+
+  /// Reads the latest committed locator for `key` directly from the persistent catalog.
+  pub async fn locator_async(&self, key: &ObjKey) -> PoolResult<Option<ObjLocator>> {
+    Ok(match self.load_latest_entry(key).await? {
+      Some(entry) if entry.kind == EntryKind::Live => Some(entry.loc),
+      _ => None,
+    })
+  }
+
+  /// Reads metadata for the latest committed version of `key`.
+  pub async fn head_ec(&self, key: &ObjKey) -> PoolResult<ObjMeta> {
+    let loc = self
+      .locator_async(key)
+      .await?
+      .ok_or(PoolErr::Obj(ObjErr::NotFound))?;
+    Ok(loc_to_meta(key.clone(), loc))
   }
 
   /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.
@@ -244,6 +264,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     Box::pin(self.delete_ec(key)).await.map_err(ObjErr::from)
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match Box::pin(self.delete_ec_if_version(key, Some(expected_version))).await {
+      Ok(deleted) => Ok(deleted),
+      Err(PoolErr::VersionConflict { .. }) => Ok(false),
+      Err(err) => Err(ObjErr::from(err)),
+    }
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

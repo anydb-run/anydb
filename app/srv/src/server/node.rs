@@ -1,6 +1,6 @@
 //! Unified per-core storage, consensus, routing, S3, and compaction assembly (`P02` + `P03`).
 
-#[cfg(feature = "role-cron")]
+#[cfg(any(feature = "role-cron", feature = "role-s3"))]
 use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(feature = "role-compact")]
@@ -22,6 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anydb_kv_compact_worker::{LoopCfg, run_worker_loop};
 #[cfg(any(feature = "role-s3", feature = "role-compact", feature = "role-cron"))]
 use anydb_net::Shutdown;
+#[cfg(feature = "role-s3")]
+use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway};
 #[cfg(feature = "role-cron")]
 use anydb_spi_cron::CronTarget;
 #[cfg(any(
@@ -225,8 +227,11 @@ pub fn spawn_s3_gateway(
     return Ok(Vec::new());
   }
   let listen_addr = cfg
-    .node
-    .s3_listen
+    .dir_services
+    .s3
+    .as_ref()
+    .and_then(|s3| s3.listen)
+    .or(cfg.node.s3_listen)
     .ok_or_else(|| Error::Invalid(String::from("role-s3 requires s3_listen address")))?;
   let kv_backend = kv.cloned().ok_or_else(|| {
     Error::Invalid(String::from(
@@ -238,14 +243,17 @@ pub fn spawn_s3_gateway(
       "role-s3 gateway requires local role-obj or remote obj_peer_li",
     ))
   })?;
-  let bound = anydb_s3_gateway::bind_s3_gateway(
-    listen_addr,
-    kv_backend,
-    obj_store,
-    anydb_s3_gateway::S3GatewayCfg::default(),
-    stop.clone(),
-  )
-  .map_err(|err| Error::Server(format!("failed to bind S3 gateway on {listen_addr}: {err}")))?;
+  let mut gw_cfg = S3GatewayCfg {
+    drain_timeout: Duration::from_millis(cfg.shutdown_grace_ms.max(500)),
+    ..S3GatewayCfg::default()
+  };
+  if let Some(ref s3_mod) = cfg.dir_services.s3
+    && let Some(domain) = s3_mod.virtual_host_domain_li.first()
+  {
+    gw_cfg.base_domain = Some(domain.clone());
+  }
+  let bound = bind_s3_gateway(listen_addr, kv_backend, obj_store, gw_cfg, stop.clone())
+    .map_err(|err| Error::Server(format!("failed to bind S3 gateway on {listen_addr}: {err}")))?;
   let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
     bound
       .serve()

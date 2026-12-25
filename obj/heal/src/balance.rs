@@ -20,9 +20,9 @@ use crate::{
   },
 };
 
-struct HeadCheckedSrc<'a, S>(&'a S);
+struct VersionCheckedSrc<'a, S>(&'a S);
 
-impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
+impl<S: ObjStore> ObjStore for VersionCheckedSrc<'_, S> {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.0.put(key, data, cond).await
   }
@@ -43,6 +43,10 @@ impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
     self.0.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.0.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.0.list_page(req).await
   }
@@ -52,17 +56,9 @@ impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
   }
 }
 
-impl<S: ObjStore> ConditionalDeleteStore for HeadCheckedSrc<'_, S> {
+impl<S: ObjStore> ConditionalDeleteStore for VersionCheckedSrc<'_, S> {
   async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    let cur = match self.0.head(key).await {
-      Ok(meta) => meta,
-      Err(ObjErr::NotFound) => return Ok(false),
-      Err(err) => return Err(err),
-    };
-    if !meta_matches(&cur, expected) {
-      return Ok(false);
-    }
-    self.0.delete(key).await
+    self.0.delete_if_version(key, expected.version).await
   }
 }
 
@@ -210,14 +206,14 @@ impl PoolRebalancer {
     Self { cfg }
   }
 
-  /// Convenience wrapper using head-checked conditional deletion and no external switch journal.
+  /// Convenience wrapper using atomic version-conditional deletion and no external switch journal.
   pub async fn rebalance_prefix<S: ObjStore, D: ObjStore>(
     &self,
     src: &S,
     dst: &D,
     prefix: &str,
   ) -> HealResult<RebalanceStats> {
-    let checked = HeadCheckedSrc(src);
+    let checked = VersionCheckedSrc(src);
     self
       .rebalance_prefix_checked(&checked, dst, &NoopLocatorSwitch, prefix)
       .await

@@ -17,7 +17,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_net::Shutdown;
-use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_spi_type::{EngineId, TenantId};
 #[cfg(feature = "role-s3")]
@@ -294,7 +294,15 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
     let (srv_obj, srv_handles) = boot_node_obj(&srv_cfg, srv_roles, 0, &srv_stop)
       .await
       .expect("boot srv");
-    assert!(srv_obj.is_some());
+    let srv_store = srv_obj.expect("server NodeObjStore");
+    let _ = srv_store
+      .put(
+        &ObjKey::parse("srv/liveness").expect("liveness key"),
+        b"alive",
+        PutCond::overwrite(),
+      )
+      .await
+      .expect("server obj store must be writable");
 
     let (cli_obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &srv_stop)
       .await
@@ -359,15 +367,15 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
       )
       .await;
     assert!(
-      write_err.is_err(),
-      "stopped remote ObjRpcServer must surface explicit error"
+      matches!(write_err, Err(ObjErr::Backend(_))),
+      "stopped remote ObjRpcServer must surface explicit backend error: {write_err:?}"
     );
     let deploy_err = svc
       .deploy_json(deploy_body("should_fail").as_bytes(), 2_000)
       .await;
     assert!(
-      deploy_err.is_err(),
-      "WorkerDeployService must propagate object backend failure"
+      matches!(deploy_err, Err(anydb_worker_deploy::DeployErr::Obj(_))),
+      "WorkerDeployService must propagate object backend failure: {deploy_err:?}"
     );
   });
 

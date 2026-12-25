@@ -7,7 +7,7 @@ use anydb_base::{
 fn indexed_jsonb_round_trip_lookup_and_contains() {
   let raw = br#"{"z": 2, "a": 1, "a": 10, "arr": [true, null, "hi", {"nested": 42}]}"#;
   let doc = JsonbDoc::from_json_bytes(raw).unwrap();
-  assert!(JsonbRef::from_bytes(doc.as_bytes()).is_some());
+  assert_eq!(JsonbRef::from_bytes(doc.as_bytes()), Some(doc.as_ref()));
   let jb: JsonbRef<'_> = doc.as_ref();
   assert_eq!(jb.kind(), JsonbKind::Object);
   assert_eq!(jb.object_len(), Some(3));

@@ -139,8 +139,17 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
 
     let public = spec.clone().with_state(IndexState::Public);
     assert!(Maintainer::new(&public).is_visible());
-    let insert = Maintainer::new(&public).on_insert(&row_li[0].0, &row_li[0].1)?;
-    assert!(insert.is_some());
+    let insert = Maintainer::new(&public)
+      .on_insert(&row_li[0].0, &row_li[0].1)?
+      .ok_or(Error::CorruptEntry("missing insert mutation"))?;
+    assert_eq!(
+      insert.key,
+      spec
+        .entry(&row_li[0].0, &row_li[0].1)?
+        .ok_or(Error::CorruptEntry("missing entry"))?
+        .key
+    );
+    assert!(insert.value.is_some_and(|v| !v.is_empty()));
     let delete = Maintainer::new(&public)
       .on_delete(&row_li[0].0, &row_li[0].1)?
       .ok_or(Error::CorruptEntry("missing delete mutation"))?;
@@ -168,20 +177,18 @@ fn backfill_batch_rejects_duplicate_and_unique_conflicts() -> TestResult {
       .ok_or(Error::InvalidSpec("duplicate key was accepted"))?;
     assert!(matches!(&err, Error::UniqueViolation(_)));
     assert_eq!(err.sqlstate(), anydb_base::SQLSTATE_UNIQUE_VIOLATION);
-    assert!(
-      write_reorg_batch(&kv, &duplicate_li, &plain, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      write_reorg_batch(&kv, &duplicate_li, &plain, TimeoutBudget::empty()).await,
+      Err(Error::InvalidSpec(_))
+    ));
 
     let first_li = vec![KvMutation::put(b"idx-b".to_vec(), b"b".to_vec())];
     write_reorg_batch(&kv, &first_li, &plain, TimeoutBudget::empty()).await?;
     let second_li = vec![KvMutation::put(b"idx-b".to_vec(), b"c".to_vec())];
-    assert!(
-      write_reorg_batch(&kv, &second_li, &unique, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      write_reorg_batch(&kv, &second_li, &unique, TimeoutBudget::empty()).await,
+      Err(Error::Kv(_))
+    ));
     Ok::<(), Error>(())
   })?;
   Ok(())

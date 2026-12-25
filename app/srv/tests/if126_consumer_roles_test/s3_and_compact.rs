@@ -209,7 +209,14 @@ fn if126_role_s3_single_feature_remote_obj_kv_and_readiness_check() {
     let (kv_opt, kv_hs) = boot_node_kv(&cfg_ok, roles, 9, 0, obj_opt, &stop)
       .await
       .expect("remote kv");
-    assert!(kv_opt.is_some());
+    let kv_store = kv_opt.expect("remote kv");
+    assert_eq!(
+      kv_store
+        .get(b"if126:s3-probe", None, None)
+        .await
+        .expect("remote kv get"),
+      None
+    );
     stop.trigger();
     for h in kv_hs {
       let _ = h.await;
@@ -285,7 +292,7 @@ fn if126_role_s3_single_feature_remote_obj_kv_and_readiness_check() {
   assert_eq!(cross_st, 404);
   assert!(
     from_utf8(&cross_body)
-      .unwrap_or("")
+      .expect("utf8 error body")
       .contains("NoSuchBucket")
   );
   assert_eq!(

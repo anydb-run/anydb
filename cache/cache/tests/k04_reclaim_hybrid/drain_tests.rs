@@ -57,14 +57,12 @@ fn lazy_tombstone_remove_skips_invalidated_queued_writes() {
         "invalidated queued key {i} must not hit disk"
       );
     }
-    assert!(
-      cache
-        .get_cached_bytes(mk_key(7, 1500 * 128, 128), CacheHint::Normal)
-        .await
-        .expect("lookup live")
-        .is_some(),
-      "non-invalidated queued key must be flushed to disk"
-    );
+    let live = cache
+      .get_cached_bytes(mk_key(7, 1500 * 128, 128), CacheHint::Normal)
+      .await
+      .expect("lookup live")
+      .expect("non-invalidated queued key must be flushed to disk");
+    assert_eq!(live.as_slice(), &[0_u8; 128][..]);
   });
 }
 
@@ -157,19 +155,23 @@ fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
 
     IoGate::set_permits(&driver.write_gate, None);
     let _ = cache.try_drain_writes().await.expect("drain remaining");
-    assert!(
+    assert_eq!(
       cache
         .get_cached_bytes(k0, CacheHint::Normal)
         .await
         .expect("k0")
-        .is_some()
+        .expect("k0 cached")
+        .as_slice(),
+      &[0x10_u8; 128][..]
     );
-    assert!(
+    assert_eq!(
       cache
         .get_cached_bytes(k2, CacheHint::Normal)
         .await
         .expect("k2")
-        .is_some()
+        .expect("k2 cached")
+        .as_slice(),
+      &[0x50_u8; 128][..]
     );
     assert!(
       cache
@@ -257,12 +259,14 @@ fn remove_during_inflight_preserves_queued_bytes_budget() {
         .expect("ka")
         .is_none()
     );
-    assert!(
+    assert_eq!(
       cache
         .get_cached_bytes(kb, CacheHint::Normal)
         .await
         .expect("kb")
-        .is_some()
+        .expect("kb cached")
+        .as_slice(),
+      &[0x22_u8; 4096][..]
     );
     assert!(
       cache
@@ -357,19 +361,23 @@ fn inflight_items_are_not_double_counted_against_max_items() {
 
     IoGate::set_permits(&driver.write_gate, None);
     let _ = drain_fut.await.expect("drain");
-    assert!(
+    assert_eq!(
       cache
         .get_cached_bytes(k3, CacheHint::Normal)
         .await
         .expect("k3")
-        .is_some()
+        .expect("k3 cached")
+        .as_slice(),
+      &[3_u8; 128][..]
     );
-    assert!(
+    assert_eq!(
       cache
         .get_cached_bytes(k4, CacheHint::Normal)
         .await
         .expect("k4")
-        .is_some()
+        .expect("k4 cached")
+        .as_slice(),
+      &[4_u8; 128][..]
     );
     assert!(
       cache

@@ -4,8 +4,8 @@ use core::mem::size_of;
 
 use anydb_base::{Datum, SqlType, WireReader, WireWriter};
 use anydb_expr::{
-  CompareClass, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, RoutineId, class_compatible,
-  comparison_class, eval_row, scalar_supported,
+  CompareClass, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, RoutineId,
+  class_compatible, comparison_class, eval_row, scalar_supported,
 };
 
 fn eval<'a>(node_li: &'a [ExprNode], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
@@ -119,7 +119,10 @@ fn udf_hook_evaluates_leaf_and_call_nodes() -> Result<()> {
 fn missing_udf_hook_is_an_error() {
   let id = RoutineId::new(7).expect("routine");
   let ctx = EvalCtx::new(&[], &[]);
-  assert!(eval(&[ExprNode::SqlUdf(id)], &ctx).is_err());
+  assert!(matches!(
+    eval(&[ExprNode::SqlUdf(id)], &ctx),
+    Err(Error::InvalidArgument("no SQL UDF callback is installed"))
+  ));
 }
 
 #[test]

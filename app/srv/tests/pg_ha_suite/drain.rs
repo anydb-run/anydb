@@ -42,9 +42,13 @@ fn graceful_drain_reports_503_and_peer_keeps_data() -> TestResult {
       );
       cluster.a.stop.trigger();
       sleep(Duration::from_millis(100)).await;
+      let err = Wire::connect(&cluster.a)
+        .await
+        .err()
+        .expect("a draining peer must refuse new handshakes");
       assert!(
-        Wire::connect(&cluster.a).await.is_err(),
-        "a draining peer must refuse new handshakes"
+        !err.is_empty(),
+        "draining peer handshake refusal must return a diagnostic error"
       );
       let mut client_b = connect(&cluster.b).await?;
       assert_eq!(

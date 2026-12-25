@@ -1,25 +1,24 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
+use core::str::from_utf8;
+
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass,
 };
 use anydb_spi_type::Epoch;
 
-/// Magic header identifying an encoded `wal_rep` slot record.
-const SLOT_MAGIC: [u8; 4] = *b"WREP";
-/// On-replica slot encoding format version.
-const SLOT_VERSION: u16 = 1;
-/// Header length: magic(4) + version(2) + flags(1) + reserved(1).
-const SLOT_HEADER_LEN: usize = 8;
+/// Compact 1-byte header: bit flags for present slots (no redundant WREP shell or outer CRC).
+const SLOT_HEADER_LEN: usize = 1;
 /// Fixed encoded byte length of one [`StateEntry`].
 const ENTRY_LEN: usize = 55;
-/// Trailing CRC32C length.
-const CRC_LEN: usize = 4;
+/// Maximum stack buffer size needed to encode any [`SlotState`].
+pub(crate) const MAX_SLOT_BYTES: usize = SLOT_HEADER_LEN + ENTRY_LEN * 2;
 
 const FLAG_COMMITTED: u8 = 1 << 0;
 const FLAG_PREPARED: u8 = 1 << 1;
 
 const META_PREFIX: &str = "m/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Totally ordered unique version stamp assigned to each logical write or delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -82,20 +81,19 @@ impl StateEntry {
     }
   }
 
-  fn encode_into(self, out: &mut Vec<u8>) {
-    out.extend_from_slice(&self.ver.epoch.0.to_le_bytes());
-    out.extend_from_slice(&self.ver.seq.to_le_bytes());
-    out.extend_from_slice(&self.ver.writer_id.to_le_bytes());
-    out.extend_from_slice(&self.ver.attempt_seq.to_le_bytes());
-    out.push(self.kind as u8);
-    out.push(self.checksum.alg.tag());
-    out.extend_from_slice(&self.checksum.value.to_le_bytes());
-    out.extend_from_slice(&self.size_byte.to_le_bytes());
-    out.extend_from_slice(&self.etag.to_le_bytes());
-    let flags = (self.codec.tag() & 0x03)
+  fn encode_into(self, dst: &mut [u8]) {
+    dst[0..8].copy_from_slice(&self.ver.epoch.0.to_le_bytes());
+    dst[8..16].copy_from_slice(&self.ver.seq.to_le_bytes());
+    dst[16..24].copy_from_slice(&self.ver.writer_id.to_le_bytes());
+    dst[24..32].copy_from_slice(&self.ver.attempt_seq.to_le_bytes());
+    dst[32] = self.kind as u8;
+    dst[33] = self.checksum.alg.tag();
+    dst[34..38].copy_from_slice(&self.checksum.value.to_le_bytes());
+    dst[38..46].copy_from_slice(&self.size_byte.to_le_bytes());
+    dst[46..54].copy_from_slice(&self.etag.to_le_bytes());
+    dst[54] = (self.codec.tag() & 0x03)
       | ((self.stream_class.tag() & 0x03) << 2)
       | (u8::from(self.high_entropy_hint) << 4);
-    out.push(flags);
   }
 
   fn decode(bytes: &[u8]) -> ObjResult<Self> {
@@ -203,90 +201,57 @@ impl SlotState {
     self
   }
 
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode_into(&self, out: &mut [u8; MAX_SLOT_BYTES]) -> usize {
     let mut flags = 0_u8;
-    if self.committed.is_some() {
-      flags |= FLAG_COMMITTED;
-    }
-    if self.prepared.is_some() {
-      flags |= FLAG_PREPARED;
-    }
-    let body_cap = SLOT_HEADER_LEN
-      + usize::from(self.committed.is_some()) * ENTRY_LEN
-      + usize::from(self.prepared.is_some()) * ENTRY_LEN;
-    let mut out = Vec::with_capacity(body_cap + CRC_LEN);
-    out.extend_from_slice(&SLOT_MAGIC);
-    out.extend_from_slice(&SLOT_VERSION.to_le_bytes());
-    out.push(flags);
-    out.push(0);
+    let mut off = SLOT_HEADER_LEN;
     if let Some(c) = self.committed {
-      c.encode_into(&mut out);
+      flags |= FLAG_COMMITTED;
+      c.encode_into(&mut out[off..off + ENTRY_LEN]);
+      off += ENTRY_LEN;
     }
     if let Some(p) = self.prepared {
-      p.encode_into(&mut out);
+      flags |= FLAG_PREPARED;
+      p.encode_into(&mut out[off..off + ENTRY_LEN]);
+      off += ENTRY_LEN;
     }
-    let crc = Checksum::crc32c(&out).value;
-    out.extend_from_slice(&crc.to_le_bytes());
-    out
+    out[0] = flags;
+    off
   }
 
   pub(crate) fn decode(raw: &[u8]) -> ObjResult<Self> {
-    if raw.len() < SLOT_HEADER_LEN + CRC_LEN {
+    if raw.is_empty() {
       return Err(ObjErr::Corrupt {
-        expected: (SLOT_HEADER_LEN + CRC_LEN) as u32,
-        actual: raw.len() as u32,
+        expected: SLOT_HEADER_LEN as u32,
+        actual: 0,
       });
     }
-    let body_end = raw.len() - CRC_LEN;
-    let body = &raw[..body_end];
-    let want_crc = u32::from_le_bytes([
-      raw[body_end],
-      raw[body_end + 1],
-      raw[body_end + 2],
-      raw[body_end + 3],
-    ]);
-    Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(body)?;
-    if body[0..4] != SLOT_MAGIC {
-      return Err(ObjErr::Corrupt {
-        expected: u32::from_le_bytes(SLOT_MAGIC),
-        actual: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
-      });
-    }
-    let version = u16::from_le_bytes([body[4], body[5]]);
-    if version != SLOT_VERSION {
-      return Err(ObjErr::Corrupt {
-        expected: u32::from(SLOT_VERSION),
-        actual: u32::from(version),
-      });
-    }
-    let flags = body[6];
-    let reserved = body[7];
-    if reserved != 0 || (flags & !(FLAG_COMMITTED | FLAG_PREPARED)) != 0 {
+    let flags = raw[0];
+    if (flags & !(FLAG_COMMITTED | FLAG_PREPARED)) != 0 {
       return Err(ObjErr::Corrupt {
         expected: 0,
-        actual: u32::from(flags) | (u32::from(reserved) << 8),
+        actual: u32::from(flags),
       });
     }
     let has_c = (flags & FLAG_COMMITTED) != 0;
     let has_p = (flags & FLAG_PREPARED) != 0;
     let expected_len =
       SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
-    if body.len() != expected_len {
+    if raw.len() != expected_len {
       return Err(ObjErr::Corrupt {
         expected: expected_len as u32,
-        actual: body.len() as u32,
+        actual: raw.len() as u32,
       });
     }
     let mut off = SLOT_HEADER_LEN;
     let committed = if has_c {
-      let entry = StateEntry::decode(&body[off..off + ENTRY_LEN])?;
+      let entry = StateEntry::decode(&raw[off..off + ENTRY_LEN])?;
       off += ENTRY_LEN;
       Some(entry)
     } else {
       None
     };
     let prepared = if has_p {
-      Some(StateEntry::decode(&body[off..off + ENTRY_LEN])?)
+      Some(StateEntry::decode(&raw[off..off + ENTRY_LEN])?)
     } else {
       None
     };
@@ -313,15 +278,68 @@ pub(crate) fn strip_meta_key(raw: &str) -> Option<&str> {
   raw.strip_prefix(META_PREFIX)
 }
 
-/// Builds the immutable version-bound payload blob key `d/{epoch}/{seq}/{writer}/{attempt}/{key}`.
+#[inline]
+fn min_le_len(v: u64) -> usize {
+  (64_u32.saturating_sub(v.leading_zeros()) as usize).div_ceil(8)
+}
+
+fn encode_compact_ver(ver: WriteVer) -> ([u8; 46], usize) {
+  let vals = [ver.epoch.0, ver.seq, ver.writer_id, ver.attempt_seq];
+  let w0 = min_le_len(vals[0]);
+  let w1 = min_le_len(vals[1]);
+  let w2 = min_le_len(vals[2]);
+  let w3 = min_le_len(vals[3]);
+
+  let mut raw = [0_u8; 34];
+  raw[0] = (w0 as u8) | ((w1 as u8) << 4);
+  raw[1] = (w2 as u8) | ((w3 as u8) << 4);
+  let mut pos = 2_usize;
+  for (val, w) in vals.into_iter().zip([w0, w1, w2, w3]) {
+    let le = val.to_le_bytes();
+    raw[pos..pos + w].copy_from_slice(&le[..w]);
+    pos += w;
+  }
+
+  let mut out = [0_u8; 46];
+  let mut oi = 0_usize;
+  let mut ri = 0_usize;
+  while ri + 3 <= pos {
+    let b0 = raw[ri];
+    let b1 = raw[ri + 1];
+    let b2 = raw[ri + 2];
+    out[oi] = B64_URL[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_URL[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+    out[oi + 2] = B64_URL[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))];
+    out[oi + 3] = B64_URL[usize::from(b2 & 0x3F)];
+    ri += 3;
+    oi += 4;
+  }
+  let rem = pos - ri;
+  if rem == 1 {
+    let b0 = raw[ri];
+    out[oi] = B64_URL[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_URL[usize::from((b0 & 0x03) << 4)];
+    oi += 2;
+  } else if rem == 2 {
+    let b0 = raw[ri];
+    let b1 = raw[ri + 1];
+    out[oi] = B64_URL[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_URL[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+    out[oi + 2] = B64_URL[usize::from((b1 & 0x0F) << 2)];
+    oi += 3;
+  }
+  (out, oi)
+}
+
+/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{key}`.
 pub(crate) fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
-  let raw = format!(
-    "d/{:016x}/{:016x}/{:016x}/{:016x}/{}",
-    ver.epoch.0,
-    ver.seq,
-    ver.writer_id,
-    ver.attempt_seq,
-    key.as_str()
-  );
+  let (tok, tok_len) = encode_compact_ver(ver);
+  let mut raw = String::with_capacity(3 + tok_len + key.as_str().len());
+  raw.push_str("d/");
+  if let Ok(tok_str) = from_utf8(&tok[..tok_len]) {
+    raw.push_str(tok_str);
+  }
+  raw.push('/');
+  raw.push_str(key.as_str());
   ObjKey::parse(&raw)
 }

@@ -309,7 +309,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     .await
     {
       Either::Left(res) => res?.expect("multi-column project chunk"),
-      Either::Right(()) => unreachable!(),
+      Either::Right(()) => panic!("timer branch unexpectedly finished before executor"),
     };
     assert_eq!(multi_chunk.row_len(), 2);
     assert_eq!(multi_chunk.owned(0, 0), Some(OwnedDatum::Bool(true)));
@@ -331,7 +331,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     .await
     {
       Either::Left(res) => res?.expect("project chunk"),
-      Either::Right(()) => unreachable!(),
+      Either::Right(()) => panic!("timer branch unexpectedly finished before executor"),
     };
     assert_eq!(chunk.row_len(), 1);
     assert!(locked.get());
@@ -350,7 +350,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     .await
     {
       Either::Left(res) => res?.expect("values chunk"),
-      Either::Right(()) => unreachable!(),
+      Either::Right(()) => panic!("timer branch unexpectedly finished before executor"),
     };
     assert_eq!(chunk.row_len(), 1);
     assert!(locked.get());
@@ -391,7 +391,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     .await
     {
       Either::Left(res) => res.expect_err("must cancel"),
-      Either::Right(()) => unreachable!(),
+      Either::Right(()) => panic!("timer branch unexpectedly finished before executor"),
     };
     assert_eq!(err.sqlstate(), "57014");
     Ok(())

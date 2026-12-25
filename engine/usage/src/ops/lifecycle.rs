@@ -15,9 +15,7 @@ use crate::{
   Error, KvUsageStore, Result,
   cancel::ensure_live,
   key::{GRANULARITY_LIFETIME, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, usage_rollup_key},
-  kv::{
-    CasAttempt, budget_deadline, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas,
-  },
+  kv::{CasAttempt, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas},
   summary::{DbSummary, OrgSpaceSummary, UserSpaceSummary, apply_signed_count},
 };
 
@@ -117,7 +115,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     let backend = self.client(target)?;
     retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = backend
         .begin(deadline)
         .await
@@ -205,7 +203,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     let backend = self.client(target)?;
     retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = backend
         .begin(deadline)
         .await
@@ -333,7 +331,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     let backend = self.client(target)?;
     retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = backend
         .begin(deadline)
         .await

@@ -1,6 +1,6 @@
 //! Calendar arithmetic, LIKE ESCAPE and variadic string/math built-ins.
 
-use anydb_base::{Datum, SqlInterval, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
 use anydb_expr::{BinaryOp, Error, ExprId, ExprNode, FuncId};
 
 use crate::{
@@ -256,7 +256,10 @@ fn non_positive_year_text_is_rejected() {
     for to in type_li {
       let node_li = [ExprNode::Text(text), cast(0, to)];
       assert!(
-        eval(&node_li, &[], ExprId(1)).is_err(),
+        matches!(
+          eval(&node_li, &[], ExprId(1)),
+          Err(Error::NumericInvalid("invalid timestamp text"))
+        ),
         "{text} must not cast to {to:?}"
       );
     }
@@ -270,10 +273,18 @@ fn non_positive_year_text_is_rejected() {
   ];
   for (text, to) in ok_li {
     let node_li = [ExprNode::Text(text), cast(0, to)];
-    assert!(
-      eval(&node_li, &[], ExprId(1)).is_ok(),
-      "{text} must cast to {to:?}"
-    );
+    let evaluated = eval(&node_li, &[], ExprId(1)).expect("valid 0001 timestamp cast");
+    match to {
+      SqlType::Timestamp => assert!(matches!(evaluated, OwnedDatum::Timestamp(_))),
+      SqlType::TimestampArray => {
+        let OwnedDatum::Array(arr) = evaluated else {
+          panic!("expected timestamp array, got {evaluated:?}");
+        };
+        assert_eq!(arr.as_ref().elem_type(), SqlType::Timestamp);
+        assert_eq!(arr.as_ref().len(), 1);
+      }
+      other => panic!("unexpected type {other:?}"),
+    }
   }
 }
 

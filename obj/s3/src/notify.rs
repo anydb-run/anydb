@@ -7,7 +7,7 @@ use anydb_rel_sys::{
   ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
 };
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
-use anydb_spi_rel::{RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::{RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
 use anydb_spi_tenant::{AuthSession, EventInput, EventScope, TriggerCtx};
 use anydb_spi_type::{
   ColId, Datum, EngineId, EngineMask, IndexId, TenantId, normalize_fn_module_path,
@@ -146,10 +146,12 @@ where
     Datum::Uint2(EngineId::S3.get()),
     Datum::Text(bucket),
   ];
+  let shard = ShardKey::from_u64(tenant_id.get());
   let handle_li = rel
     .lookup(
       txn,
       ResourceRow::TABLE,
+      &shard,
       RESOURCE_IDX_TENANT_NS_ENGINE_NAME,
       &key_li,
     )
@@ -278,12 +280,14 @@ async fn lookup_tenant_trigger_rules<R: RelIndex, T: RelTxn>(
   owner: TenantId,
 ) -> Result<Vec<TriggerRuleRecord>> {
   let mut out = Vec::new();
+  let shard = ShardKey::from_u64(owner.get());
   for enabled in [true, false] {
     let key_li = [Datum::Uint8(owner.get()), Datum::Bool(enabled)];
     let handle_li = rel
       .lookup(
         txn,
         TriggerRuleRecord::TABLE,
+        &shard,
         TRIGGER_RULE_IDX_TENANT_ENABLED,
         &key_li,
       )

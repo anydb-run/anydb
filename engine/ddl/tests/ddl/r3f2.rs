@@ -6,10 +6,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_cdc::CdcChange;
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, SchemaEpoch};
 use hio::MockRuntime;
 use hio_exec::sleep;
 
@@ -224,12 +224,12 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
     );
     let mid = 80 + (commit_ts - 80) / 2;
     let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
+    let mid_res = executor
+      .schema_barrier(barrier_fence(mid), short, &abort_token())
+      .await;
     assert!(
-      executor
-        .schema_barrier(barrier_fence(mid), short, &abort_token())
-        .await
-        .is_err(),
-      "a later local commit must never satisfy an earlier change's barrier"
+      matches!(mid_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      "a later local commit must never satisfy an earlier change's barrier, got {mid_res:?}"
     );
     // Only full consumption of the earlier change releases its barrier.
     consumed.set(mid);
@@ -240,12 +240,12 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
     // The commit proof itself was scoped to the committing wait and did not
     // persist as the node watermark.
     let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
+    let tail_res = executor
+      .schema_barrier(barrier_fence(commit_ts), short, &abort_token())
+      .await;
     assert!(
-      executor
-        .schema_barrier(barrier_fence(commit_ts), short, &abort_token())
-        .await
-        .is_err(),
-      "an uncommitted fence must wait for consumed progress"
+      matches!(tail_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      "an uncommitted fence must wait for consumed progress, got {tail_res:?}"
     );
     Ok(())
   })
@@ -292,12 +292,12 @@ fn local_live_watermark_below_fence_keeps_the_barrier_closed() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
       .with_local_watermark(1, |_| Some(1));
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(30)), None, None);
+    let lag_res = executor
+      .schema_barrier(barrier_fence(5), budget, &abort_token())
+      .await;
     assert!(
-      executor
-        .schema_barrier(barrier_fence(5), budget, &abort_token())
-        .await
-        .is_err(),
-      "a lagging local core must still block even when the durable lease is ahead"
+      matches!(lag_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      "a lagging local core must still block even when the durable lease is ahead, got {lag_res:?}"
     );
     Ok(())
   })

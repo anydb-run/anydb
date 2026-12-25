@@ -1,6 +1,6 @@
 //! Per-core shard lease renewal and non-blocking coalesced acquisition.
 
-use core::{pin::pin, result::Result as CoreResult, time::Duration};
+use core::{cell::OnceCell, pin::pin, result::Result as CoreResult, time::Duration};
 use std::{collections::BTreeMap, net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_net::Shutdown;
@@ -8,12 +8,14 @@ use anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio::{Either, select, time::sleep, try_spawn_local_in};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_sync::Semaphore;
+use hio_sync::{AbortSource, Notify, Semaphore};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
   super::{
     bootstrap::ListenerHandle,
+    engine_hub::{ShardRecoveryArgs, recover_shard_resources},
+    kv_adapter::RemoteKvStore,
     node_kv::{
       AcquireErr, AcquireLeaseOpts, CoreLeaseCmd, DEFAULT_LEASE_TTL_MS, KvNodeMesh,
       acquire_lease_bounded,
@@ -35,6 +37,8 @@ pub struct LeaseRenewArgs<L> {
   pub grant_li: BTreeMap<u64, LeaseGrant>,
   pub lease_client: L,
   pub renew_seed_li: Vec<SocketAddr>,
+  pub kv_store_cell: Rc<OnceCell<RemoteKvStore>>,
+  pub kv_store_ready: Rc<Notify>,
 }
 
 #[derive(Clone, Copy)]
@@ -217,11 +221,48 @@ struct LeaseLoopState<L> {
   topo_sync_tx: Option<MAsyncTx<mpmc::Ring<TopoSyncMsg>>>,
   inflight_acq: AcqWaiterMap,
   shard_gen: HashMap<u64, u64>,
+  kv_store_cell: Rc<OnceCell<RemoteKvStore>>,
+  kv_store_ready: Rc<Notify>,
+  recovery_tasks: HashMap<u64, (AbortSource, ListenerHandle)>,
 }
 
 const DEFAULT_ACQUIRE_BUDGET: Duration = Duration::from_millis(10_000);
 
 impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
+  fn spawn_shard_recovery(&mut self, shard_id: u64) {
+    self.abort_shard_recovery(shard_id);
+    let abort_src = AbortSource::new();
+    let args = ShardRecoveryArgs {
+      shard_id,
+      core_idx: self.core_idx,
+      mgr: Rc::clone(&self.mgr),
+      kv_cell: Rc::clone(&self.kv_store_cell),
+      kv_ready: Rc::clone(&self.kv_store_ready),
+      stop: self.stop.clone(),
+      abort: abort_src.token(),
+    };
+    match try_spawn_local_in(BACKGROUND_GROUP, async move {
+      recover_shard_resources(args).await;
+      Ok(())
+    }) {
+      Ok(handle) => {
+        self.recovery_tasks.insert(shard_id, (abort_src, handle));
+      }
+      Err(err) => {
+        log::warn!(
+          "shard {shard_id} core {} failed to spawn resource recovery task: {err}",
+          self.core_idx
+        );
+      }
+    }
+  }
+
+  fn abort_shard_recovery(&mut self, shard_id: u64) {
+    if let Some((abort_src, _handle)) = self.recovery_tasks.remove(&shard_id) {
+      abort_src.abort();
+    }
+  }
+
   async fn handle_acq_done(&mut self, msg: AcqDoneMsg) {
     let Some(waiters) = self.inflight_acq.remove(&msg.shard_id) else {
       return;
@@ -241,6 +282,7 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
           if self.next_renew_at.is_none() {
             self.next_renew_at = Some(Instant::now() + self.renew_step);
           }
+          self.spawn_shard_recovery(msg.shard_id);
           Ok(ep)
         } else {
           self.mesh.remove_shard_owner(msg.shard_id).await;
@@ -278,32 +320,35 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
                 grant.epoch.0
               )))
             }
-            Some(grant) => match self.lease_client.revoke(grant).await {
-              Ok(())
-              | Err(
-                DriverErr::LeaseExpired | DriverErr::StaleEpoch { .. } | DriverErr::NotFound(_),
-              ) => {
-                let g = self.shard_gen.entry(shard_id).or_insert(0);
-                *g = g.saturating_add(1);
-                self.active_grant_li.remove(&shard_id);
-                self.mesh.mark_shard_drained(shard_id).await;
-                sync_grant_topo(
-                  &mut self.seed_cache,
-                  TopoSyncCtx {
-                    seed_li: &self.renew_seed_li,
-                    core_idx: self.core_idx,
-                    topo: &self.mesh.topo,
-                  },
-                  (shard_id, self.spi_node.0, grant.epoch.0),
-                  true,
-                )
-                .await
-                .map(|()| grant.epoch.0)
+            Some(grant) => {
+              self.abort_shard_recovery(shard_id);
+              match self.lease_client.revoke(grant).await {
+                Ok(())
+                | Err(
+                  DriverErr::LeaseExpired | DriverErr::StaleEpoch { .. } | DriverErr::NotFound(_),
+                ) => {
+                  let g = self.shard_gen.entry(shard_id).or_insert(0);
+                  *g = g.saturating_add(1);
+                  self.active_grant_li.remove(&shard_id);
+                  self.mesh.mark_shard_drained(shard_id).await;
+                  sync_grant_topo(
+                    &mut self.seed_cache,
+                    TopoSyncCtx {
+                      seed_li: &self.renew_seed_li,
+                      core_idx: self.core_idx,
+                      topo: &self.mesh.topo,
+                    },
+                    (shard_id, self.spi_node.0, grant.epoch.0),
+                    true,
+                  )
+                  .await
+                  .map(|()| grant.epoch.0)
+                }
+                Err(err) => Err(Error::Server(format!(
+                  "shard `{shard_id}` revoke failed: {err}"
+                ))),
               }
-              Err(err) => Err(Error::Server(format!(
-                "shard `{shard_id}` revoke failed: {err}"
-              ))),
-            },
+            }
             None => Err(Error::Invalid(format!(
               "shard {shard_id} not held on core {}",
               self.core_idx
@@ -479,6 +524,8 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
     grant_li,
     lease_client,
     renew_seed_li,
+    kv_store_cell,
+    kv_store_ready,
   } = args;
   let ctrl_rx = mesh.ctrl_rx_li[core_idx].clone();
   let orphan_h = if core_idx == 0 {
@@ -542,7 +589,14 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
       topo_sync_tx,
       inflight_acq: AcqWaiterMap::new(),
       shard_gen: HashMap::new(),
+      kv_store_cell,
+      kv_store_ready,
+      recovery_tasks: HashMap::new(),
     };
+    let startup_shards: Vec<u64> = state.active_grant_li.keys().copied().collect();
+    for sid in startup_shards {
+      state.spawn_shard_recovery(sid);
+    }
 
     loop {
       let do_renew = if state.next_renew_at.is_some_and(|dl| Instant::now() >= dl) {
@@ -631,6 +685,7 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
             }
             Err(ref err) if is_terminal_lease_err(err) => {
               consec_no_quorum = 0;
+              state.abort_shard_recovery(sid);
               let g = state.shard_gen.entry(sid).or_insert(0);
               *g = g.saturating_add(1);
               state.active_grant_li.remove(&sid);
@@ -689,6 +744,10 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
       }
     }
     state.seed_cache.clear();
+    for (_, (abort_src, handle)) in state.recovery_tasks.drain() {
+      abort_src.abort();
+      let _ = handle.await;
+    }
     drop(state.topo_sync_tx.take());
     if let Some(h) = topo_sync_h {
       let _ = h.await;

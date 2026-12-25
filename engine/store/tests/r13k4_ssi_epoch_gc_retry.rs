@@ -441,17 +441,15 @@ fn paged_sweep_clears_256_keys_per_page_and_preserves_tail_until_cursor() -> Tes
 
     let (first_deleted, next) = gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?;
     assert_eq!(first_deleted, 256);
-    assert!(next.is_some());
+    let cursor = next.ok_or("first page must emit a continuation cursor")?;
+    assert!(!cursor.is_empty());
     assert_eq!(state.commit_log.borrow().len(), 1);
     assert!(raw_get(&client, &key_li[0]).await?.is_none());
-    assert!(
-      raw_get(&client, &key_li[(total - 1) as usize])
-        .await?
-        .is_some(),
-      "remaining keys wait for the next GC cycle"
-    );
+    let tail_val = raw_get(&client, &key_li[(total - 1) as usize])
+      .await?
+      .ok_or("remaining keys wait for the next GC cycle")?;
+    assert!(!tail_val.is_empty());
 
-    let cursor = next.unwrap_or_default();
     let (second_deleted, next) = gc
       .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await?;

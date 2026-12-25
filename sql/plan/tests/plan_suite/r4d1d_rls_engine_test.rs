@@ -10,7 +10,7 @@
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySet, PolicyState, SecurityMode, TableSnapshot, evaluate_policy,
-  rls::{Cmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
+  rls::{Cmd, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
   select_using_policy,
 };
 use anydb_sql_ir::PolicyCommand;
@@ -296,9 +296,16 @@ fn insert_check_branches_agree_in_both_worlds() {
   applied.sort_unstable();
   assert_eq!(applied, [ALL_READ, INSERT_CHECK, CHECK_ONLY_ALL]);
 
-  assert!(plan.enforce_check(&full_row()).is_ok());
+  assert_eq!(plan.enforce_check(&full_row()), Ok(()));
   let bad = RlsRow::new();
-  assert!(plan.enforce_check(&bad).is_err());
+  let err = plan
+    .enforce_check(&bad)
+    .expect_err("empty row must fail missing predicate");
+  assert!(matches!(
+    err,
+    RlsError::MissingPredicate(ref name) if name.as_ref() == "p_all"
+  ));
+  assert_eq!(err.sqlstate(), "42501");
 }
 
 #[test]
@@ -318,11 +325,18 @@ fn update_reads_the_select_fence_in_both_worlds() {
   assert_eq!(applied, [ALL_READ, ANALYST_SELECT, CHECK_ONLY_ALL]);
 
   // The `ALL` policy's `USING` fallback also guards the update write.
-  assert!(plan.enforce(Cmd::Update, &full_row()).is_ok());
+  assert_eq!(plan.enforce(Cmd::Update, &full_row()), Ok(()));
   let bad = RlsRow::new()
     .with_pred("p_all", false)
     .with_pred("p_analyst", false);
-  assert!(plan.enforce(Cmd::Update, &bad).is_err());
+  let err = plan
+    .enforce(Cmd::Update, &bad)
+    .expect_err("denied row without check predicate must fail");
+  assert!(matches!(
+    err,
+    RlsError::MissingPredicate(ref name) if name.as_ref() == "c_only"
+  ));
+  assert_eq!(err.sqlstate(), "42501");
 }
 
 #[test]

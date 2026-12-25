@@ -56,6 +56,10 @@ impl ObjStore for CountingMetaStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     if req.prefix.as_ref().starts_with("sys/pool/obj/") {
       self.obj_list_cnt.set(self.obj_list_cnt.get() + 1);

@@ -294,22 +294,22 @@ fn kv_hnsw_index_flush_and_search() -> TestResult {
 
 #[test]
 fn kv_hnsw_reject_invalid_layout() -> TestResult {
-  assert!(
+  assert!(matches!(
     KvHnsw {
       phys_table_id: 1,
       index_id: IndexId::new(1),
     }
-    .validate()
-    .is_err()
-  );
-  assert!(
+    .validate(),
+    Err(Error::InvalidSpec(_))
+  ));
+  assert!(matches!(
     KvHnsw {
       phys_table_id: 4096,
       index_id: IndexId::new(u64::MAX),
     }
-    .validate()
-    .is_err()
-  );
+    .validate(),
+    Err(Error::IdOverflow)
+  ));
   Ok(())
 }
 
@@ -343,9 +343,18 @@ fn batch_put_and_enqueue_becomes_searchable_after_flush() -> TestResult {
       1,
       "a batch must commit its vectors and queue rows in one transaction"
     );
-    for node in 0..vectors.len() as u64 {
-      assert!(kv.get(&spec.vector_key(node)?, None, None).await?.is_some());
-      assert!(kv.get(&spec.delta_key(node)?, None, None).await?.is_some());
+    for (idx, expected_vec) in vectors.iter().enumerate() {
+      let node = idx as u64;
+      let vec_raw = kv
+        .get(&spec.vector_key(node)?, None, None)
+        .await?
+        .expect("batch put must persist vector row");
+      assert_eq!(decode_vector(&vec_raw)?, *expected_vec);
+      let delta_raw = kv
+        .get(&spec.delta_key(node)?, None, None)
+        .await?
+        .expect("batch enqueue must persist delta row");
+      assert!(!delta_raw.is_empty());
     }
     assert_eq!(index.delta_len(), 3);
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 3);

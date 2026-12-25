@@ -30,9 +30,11 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
   let mut cfg = base_cfg(&dir);
   cfg.engine.data_dir = None;
   cfg.node.enabled_role_li = vec![NodeRole::Compact];
+  let role_err = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])
+    .expect_err("compact without kv_peer_li/obj_peer_li must fail role validation");
   assert!(
-    validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).is_err(),
-    "compact without kv_peer_li/obj_peer_li must fail role validation"
+    matches!(&role_err, anydb_srv::Error::Invalid(msg) if msg.contains("compact")),
+    "{role_err}"
   );
 
   let mut consumer_roles = validate_node_roles(
@@ -54,19 +56,25 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
   let runtime = hio::Runtime::new().expect("rt");
   runtime.block_on(async {
     let stop = Shutdown::new();
+    let obj_err = boot_node_obj(&cfg, consumer_roles, 0, &stop)
+      .await
+      .err()
+      .expect("compact without obj_peer_li must refuse readiness");
     assert!(
-      boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(),
-      "compact without obj_peer_li must refuse readiness"
+      matches!(&obj_err, anydb_srv::Error::Invalid(msg) if msg.contains("obj_peer_li")),
+      "{obj_err}"
     );
     assert!(
       !dir.join("obj-core-0").exists(),
       "consumer must create 0 local obj dirs"
     );
+    let kv_err = boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
+      .await
+      .err()
+      .expect("compact without kv_peer_li must refuse readiness");
     assert!(
-      boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
-        .await
-        .is_err(),
-      "compact without kv_peer_li must refuse readiness"
+      matches!(&kv_err, anydb_srv::Error::Invalid(msg) if msg.contains("kv_peer_li")),
+      "{kv_err}"
     );
   });
 
@@ -77,19 +85,25 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
     validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("compact roles");
   runtime.block_on(async {
     let stop = Shutdown::new();
+    let obj_err = boot_node_obj(&cfg, consumer_roles, 0, &stop)
+      .await
+      .err()
+      .expect("unreachable obj_peer_li must refuse readiness");
     assert!(
-      boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(),
-      "unreachable obj_peer_li must refuse readiness"
+      !matches!(&obj_err, anydb_srv::Error::Invalid(_)),
+      "unreachable obj_peer_li should surface connection error, got {obj_err}"
     );
     assert!(
       !dir.join("obj-core-0").exists(),
       "unreachable obj_peer_li must create 0 local dirs"
     );
+    let kv_err = boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
+      .await
+      .err()
+      .expect("unreachable kv_peer_li must refuse readiness");
     assert!(
-      boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
-        .await
-        .is_err(),
-      "unreachable kv_peer_li must refuse readiness"
+      !matches!(&kv_err, anydb_srv::Error::Invalid(_)),
+      "unreachable kv_peer_li should surface connection error, got {kv_err}"
     );
   });
   let _ = fs::remove_dir_all(&dir);
@@ -233,16 +247,24 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
 fn if134_cancel_server_cnt_counts_uds_once_and_caps_at_64() {
   assert_eq!(cancel_server_cnt(33, false, true, true), 0);
   assert_eq!(cancel_server_cnt(33, true, false, true), 34);
-  assert!(check_cancel_core_cnt(34).is_ok());
+  check_cancel_core_cnt(34).expect("34 cancel cores fits PID limit");
   assert_eq!(cancel_server_cnt(31, true, true, true), 63);
   assert_eq!(cancel_server_cnt(64, true, false, false), 64);
-  assert!(check_cancel_core_cnt(64).is_ok());
+  check_cancel_core_cnt(64).expect("64 cancel cores fits PID limit");
   let over = cancel_server_cnt(64, true, false, true);
   assert_eq!(over, 65);
-  assert!(check_cancel_core_cnt(over).is_err());
+  let over_err = check_cancel_core_cnt(over).expect_err("65 cancel cores must exceed limit");
+  assert!(
+    matches!(&over_err, anydb_srv::Error::Server(msg) if msg.contains("65 listeners")),
+    "{over_err}"
+  );
   let tls_over = cancel_server_cnt(33, true, true, true);
   assert_eq!(tls_over, 67);
-  assert!(check_cancel_core_cnt(tls_over).is_err());
+  let tls_err = check_cancel_core_cnt(tls_over).expect_err("67 cancel cores must exceed limit");
+  assert!(
+    matches!(&tls_err, anydb_srv::Error::Server(msg) if msg.contains("67 listeners")),
+    "{tls_err}"
+  );
 }
 
 #[test]

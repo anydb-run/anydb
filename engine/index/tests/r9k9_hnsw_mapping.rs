@@ -319,8 +319,16 @@ fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
       Some(handle_raw.as_slice())
     );
     assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
-    assert!(kv.get(&spec.vector_key(node)?, None, None).await?.is_some());
-    assert!(kv.get(&spec.delta_key(node)?, None, None).await?.is_some());
+    let vec_raw = kv
+      .get(&spec.vector_key(node)?, None, None)
+      .await?
+      .expect("vector row must exist");
+    assert!(!vec_raw.is_empty());
+    let delta_raw = kv
+      .get(&spec.delta_key(node)?, None, None)
+      .await?
+      .expect("delta row must exist");
+    assert!(!delta_raw.is_empty());
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -369,31 +377,27 @@ fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
       1,
       "mapping, vector and delta must commit in one transaction"
     );
-    assert!(
-      raw_kv
-        .get(&handle_key(&spec, node)?, None, None)
-        .await?
-        .is_some(),
+    assert_eq!(
+      raw_kv.get(&handle_key(&spec, node)?, None, None).await?,
+      Some(handle.encode_handle()),
       "the reinsert did not restore its forward mapping"
     );
-    assert!(
+    assert_eq!(
       raw_kv
         .get(&reverse_key(&spec, &handle)?, None, None)
-        .await?
-        .is_some()
+        .await?,
+      Some(node.to_be_bytes().to_vec())
     );
-    assert!(
-      raw_kv
-        .get(&spec.vector_key(node)?, None, None)
-        .await?
-        .is_some()
-    );
-    assert!(
-      raw_kv
-        .get(&spec.delta_key(node)?, None, None)
-        .await?
-        .is_some()
-    );
+    let vec_raw = raw_kv
+      .get(&spec.vector_key(node)?, None, None)
+      .await?
+      .expect("reinsert must write vector row");
+    assert!(!vec_raw.is_empty());
+    let delta_raw = raw_kv
+      .get(&spec.delta_key(node)?, None, None)
+      .await?
+      .expect("reinsert must enqueue delta row");
+    assert!(!delta_raw.is_empty());
 
     while index.flush_delta(16, budget).await? > 0 {}
     assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));

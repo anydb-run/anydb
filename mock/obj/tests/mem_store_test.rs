@@ -308,7 +308,16 @@ fn paginated_listing_matches_reference_across_page_sizes() {
           assert!(page.next_cursor.is_none());
           break;
         }
-        assert!(page.next_cursor.is_some());
+        let last_key = page
+          .item_li
+          .last()
+          .expect("truncated page has at least one item")
+          .key
+          .as_str();
+        assert_eq!(
+          page.next_cursor.as_ref().map(|c| c.as_str()),
+          Some(last_key)
+        );
         cursor = page.next_cursor;
       }
       assert_eq!(collected, expected, "page_size={page_size}");

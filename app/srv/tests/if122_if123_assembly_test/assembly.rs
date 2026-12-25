@@ -253,10 +253,7 @@ fn if122_sql_plus_cron_without_workerd_claims_enqueues_and_rejects_unexecutable_
     .spawn(move || run_topology_until_unpinned(sql_cfg, sql_rx))
     .expect("spawn sql+cron");
   wait_healthz(sql_admin);
-  assert!(
-    TcpStream::connect(pg_listen).is_ok(),
-    "PG listener must be active on sql+cron node"
-  );
+  let _ = TcpStream::connect(pg_listen).expect("PG listener must be active on sql+cron node");
 
   hio::Runtime::new().expect("rt sample").block_on(async {
     let stop = Shutdown::new();
@@ -475,10 +472,9 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
         .spawn(move || run_generic_topology_until_unpinned(w_cfg, w_rx))
         .expect("spawn pure worker");
       wait_healthz(w_admin);
-      assert!(
-        TcpStream::connect(unused_pg).is_err(),
-        "pure worker node must open 0 PG listeners"
-      );
+      let err =
+        TcpStream::connect(unused_pg).expect_err("pure worker node must open 0 PG listeners");
+      assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
 
       let deploy_resp = deploy_worker_http(w_admin, &worker_bundle_json(7, "[]"));
       assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
@@ -569,13 +565,12 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
 
       drop(w_stop);
       w_h.join().unwrap().unwrap();
-      assert!(
-        http_req(
-          w_admin,
-          "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-        )
-        .is_err()
-      );
+      let err = http_req(
+        w_admin,
+        "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+      )
+      .expect_err("admin HTTP listener must stop after shutdown");
+      assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
 
       drop(st_stop);
       st_h.join().unwrap().unwrap();
@@ -625,7 +620,7 @@ fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() {
         .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
         .expect("spawn colocated sql+cron+worker");
       wait_healthz(admin);
-      assert!(TcpStream::connect(pg_listen).is_ok());
+      let _ = TcpStream::connect(pg_listen).expect("PG listener must bind on unified node");
 
       deploy_worker_http(admin, &worker_bundle_json(7, "[]"));
 

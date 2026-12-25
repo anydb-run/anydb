@@ -81,7 +81,11 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
         })
         .await
         .expect("send");
-      assert!(rx.recv().await.expect("reply").is_ok());
+      let epoch = rx.recv().await.expect("reply").expect("shard acquire");
+      assert!(
+        epoch > 0,
+        "acquired shard epoch must be positive, got {epoch}"
+      );
       sleep(Duration::from_millis(125)).await;
     }
 

@@ -82,6 +82,11 @@ fn caller_extensions_and_enum_bindings_share_one_trailer() -> TestResult {
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded.column_li[1].enum_type_oid, Some(40_002));
   assert_eq!(decoded_ext.pg().map(|ext| ext.toast_rel_id), Some(12));
-  assert!(decoded_ext.enum_oid().is_some());
+  assert_eq!(
+    decoded_ext.enum_oid(),
+    Some(&EnumOidExt {
+      entry_li: vec![(ColId::new(2), 40_002)],
+    })
+  );
   Ok(())
 }

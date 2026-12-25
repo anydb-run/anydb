@@ -12,7 +12,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let kind = meta_kind_for_name(name_kind);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -71,7 +71,7 @@ impl<B: KvStore> Catalog<B> {
     table_id: Option<u64>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let key = meta_object_key(
       id.kind.table_id(),
@@ -106,7 +106,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let kind = meta_kind_for_name(name_kind);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -167,7 +167,7 @@ impl<B: KvStore> Catalog<B> {
     if old_schema_id == meta.schema_id {
       return self.put_db_named_meta_object(name_kind, meta, budget).await;
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -240,7 +240,7 @@ impl<B: KvStore> Catalog<B> {
     id: MetaObjectKey,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let key = meta_object_key(
       id.kind.table_id(),
@@ -315,7 +315,7 @@ impl<B: KvStore> Catalog<B> {
   ) -> Result<Option<MetaObject>> {
     let kind = meta_kind_for_name(name_kind);
     let (org_id, db_id, schema_id) = scope;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(
       org_id.get(),
@@ -351,7 +351,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<MetaObject>> {
     let kind = meta_kind_for_name(name_kind);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(org_id.get(), db_id.get(), 0, name_kind, name);
     let Some(val_raw) = txn.get(&name_key, deadline).await? else {

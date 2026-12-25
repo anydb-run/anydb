@@ -288,7 +288,12 @@ fn emptied_selection_reuses_appended_row() -> TestResult {
 #[test]
 fn zero_width_select_rejects_out_of_range() -> TestResult {
   let chunk = DataChunk::with_row_cnt(Vec::new(), 3)?;
-  assert!(chunk.select(&[3]).is_err());
+  assert!(matches!(
+    chunk.select(&[3]),
+    Err(anydb_exec::Error::Invalid(
+      "chunk select index is out of range"
+    ))
+  ));
   let out = chunk.select(&[0, 2])?;
   assert_eq!(out.row_len(), 2);
   assert_eq!(out.col_len(), 0);
@@ -336,12 +341,14 @@ fn selection_accessor_reports_physical_layout() -> TestResult {
 #[test]
 fn set_col_ty_rejects_width_and_type_mismatch() -> TestResult {
   let mut chunk = DataChunk::from_column(vec![SqlType::Int8], vec![vec![OwnedDatum::Int8(1)]])?;
-  assert!(
-    chunk
-      .set_col_ty(vec![SqlType::Int8, SqlType::Int8])
-      .is_err()
-  );
-  assert!(chunk.set_col_ty(vec![SqlType::Text]).is_err());
+  assert!(matches!(
+    chunk.set_col_ty(vec![SqlType::Int8, SqlType::Int8]),
+    Err(anydb_exec::Error::RowWidth)
+  ));
+  assert!(matches!(
+    chunk.set_col_ty(vec![SqlType::Text]),
+    Err(anydb_exec::Error::ChunkSchemaMismatch(_))
+  ));
   chunk.set_col_ty(vec![SqlType::Int8])?;
   assert_eq!(chunk.col_ty(), [SqlType::Int8]);
   Ok(())
@@ -428,7 +435,6 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
     col_li.push(val);
   }
   let mut chunk = DataChunk::from_column(vec![SqlType::Numeric], vec![col_li.clone()])?;
-  assert!(chunk.decimal_lane(0).is_some());
   assert_eq!(
     chunk.decimal_lane(0).map(<[SqlDecimal]>::len),
     Some(row_cnt)
@@ -455,7 +461,7 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
   }
 
   let selected = chunk.select(&[4, 2, 64, 1, 0, 3])?;
-  assert!(selected.decimal_lane(0).is_some());
+  assert_eq!(selected.decimal_lane(0).map(<[SqlDecimal]>::len), Some(6));
   assert_eq!(
     selected
       .row_iter()
@@ -481,19 +487,22 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
   )?;
   let mut dst = dense.clone();
   dst.append(&dense)?;
-  assert!(dst.decimal_lane(0).is_some());
+  assert_eq!(dst.decimal_lane(0).map(<[SqlDecimal]>::len), Some(4));
   assert_eq!(dst.row_len(), 4);
   assert_eq!(dst.owned(3, 0), Some(OwnedDatum::Numeric(big.clone())));
 
   dst.append(&selected)?;
-  assert!(dst.decimal_lane(0).is_some());
+  assert_eq!(dst.decimal_lane(0).map(<[SqlDecimal]>::len), Some(10));
   assert_eq!(dst.row_len(), 10);
   assert_eq!(dst.owned(6, 0), Some(OwnedDatum::Null));
   assert_eq!(dst.owned(7, 0), Some(OwnedDatum::Numeric(big)));
 
   let head = chunk.split_off_front(66)?.ok_or("head missing")?;
-  assert!(head.decimal_lane(0).is_some());
-  assert!(chunk.decimal_lane(0).is_some());
+  assert_eq!(head.decimal_lane(0).map(<[SqlDecimal]>::len), Some(66));
+  assert_eq!(
+    chunk.decimal_lane(0).map(<[SqlDecimal]>::len),
+    Some(row_cnt - 66)
+  );
   assert_eq!(head.owned(63, 0), Some(OwnedDatum::Null));
   assert_eq!(head.owned(64, 0), Some(OwnedDatum::Null));
   assert_eq!(head.owned(65, 0), Some(OwnedDatum::Null));
@@ -508,11 +517,17 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
       OwnedDatum::Numeric(SqlDecimal::from(3_i64)),
     ]],
   )?;
-  assert!(sparse.decimal64_lane(0).is_some());
+  assert_eq!(
+    sparse.decimal64_lane(0).map(|(vals, _)| vals),
+    Some([1_i64, 2, 3].as_slice())
+  );
   sparse.select_mask(&[0b101])?;
   let mut out = DataChunk::new(vec![SqlType::Money]);
   out.append(&sparse)?;
-  assert!(out.decimal64_lane(0).is_some());
+  assert_eq!(
+    out.decimal64_lane(0).map(|(vals, _)| vals),
+    Some([1_i64, 3].as_slice())
+  );
   assert_eq!(
     out.row_iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
     vec![

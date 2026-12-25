@@ -5,9 +5,8 @@ use std::{cmp::Ordering, ops::Bound};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_rel::{
   CdcMode, Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, RelTxn, ShardKey,
-  TableMeta,
 };
-use anydb_spi_type::{ColId, Datum, IndexId, TableId, TenantId, Tso};
+use anydb_spi_type::{ColId, Datum, IndexId, TableId, Tso};
 use ordkey::next_key;
 
 use super::{
@@ -36,25 +35,6 @@ fn autoid_key(table: TableId, col: ColId) -> Vec<u8> {
   key.extend_from_slice(&table.get().to_be_bytes());
   key.extend_from_slice(&col.get().to_be_bytes());
   key
-}
-
-fn resolve_lookup_shard(
-  meta: &TableMeta,
-  idx_col_li: &[ColId],
-  key_li: &[Datum<'_>],
-  tenant: TenantId,
-) -> ShardKey {
-  if !meta.is_colocated() {
-    return ShardKey::empty();
-  }
-  if meta.shard_by.len() == 1 && idx_col_li.first() == Some(&meta.shard_by[0]) {
-    match key_li.first() {
-      Some(Datum::Uint8(v)) => return ShardKey::from_u64(*v),
-      Some(Datum::Int8(v)) if *v >= 0 => return ShardKey::from_u64(*v as u64),
-      _ => {}
-    }
-  }
-  ShardKey::from_u64(tenant.get())
 }
 
 impl<S: KvStore + Clone> KvRelEngine<S> {
@@ -221,6 +201,11 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     let mut key_bytes = Vec::new();
     try_encode_spi_key_col(key_li, &mut key_bytes)?;
     let colocated = meta.is_colocated();
+    if colocated && shard.is_empty() {
+      return Err(RelErr::TypeMismatch(Box::from(
+        "colocated index lookup requires non-empty shard key",
+      )));
+    }
     if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
       let ukey = unique_index_key(colocated, shard.as_slice(), table, index, &key_bytes)?;
       let mut out = Vec::new();
@@ -280,25 +265,11 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
     &self,
     txn: &T,
     table: TableId,
+    shard: &ShardKey,
     index: IndexId,
     key_li: &[Datum<'_>],
   ) -> RelResult<Vec<Handle>> {
-    let shard = {
-      let state = self.state.borrow();
-      let meta = state.table_meta(table)?;
-      let idx_meta = meta
-        .index(index)
-        .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
-      resolve_lookup_shard(
-        &meta,
-        &idx_meta.key_col_li,
-        key_li,
-        txn.schema_fence().tenant,
-      )
-    };
-    self
-      .lookup_in_shard(txn, table, &shard, index, key_li)
-      .await
+    self.lookup_in_shard(txn, table, shard, index, key_li).await
   }
 
   async fn range<T: RelTxn>(

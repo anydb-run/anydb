@@ -12,7 +12,7 @@ use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane,
   gc_prefix_upper,
 };
-use crate::error::{Result, budget_deadline};
+use crate::error::Result;
 
 impl GcQueue {
   /// Oldest active transaction start timestamp across live nodes.
@@ -25,7 +25,7 @@ impl GcQueue {
     backend: &B,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = backend.begin(deadline).await?;
     let ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
@@ -101,7 +101,7 @@ impl GcQueue {
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
     let keyspace_id = stamp.keyspace_id;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let round_txn = backend.begin(deadline).await?;
     let round_ts = hlc_to_tso_u64(round_txn.start_ts());
     let _ = round_txn.rollback().await;
@@ -225,7 +225,7 @@ impl GcQueue {
     let stamp = policy.stamp;
     let keyspace_id = keyspace.id().get();
     Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let now_txn = backend.begin(deadline).await?;
     let now_ts = hlc_to_tso_u64(now_txn.start_ts());
     let _ = now_txn.rollback().await;

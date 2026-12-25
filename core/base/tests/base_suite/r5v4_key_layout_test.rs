@@ -1,5 +1,5 @@
 use anydb_base::{
-  OrgId, SYS_VALKEY_DOMAIN_PREFIX, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN,
+  Error, OrgId, SYS_VALKEY_DOMAIN_PREFIX, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN,
   VALKEY_META_PREFIX_LEN, VALKEY_PREFIX, VALKEY_SEARCH_META_TAG, VALKEY_SPACE_ADMIN,
   VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, VALKEY_SUB_PREFIX_LEN, VALKEY_VERSION_START_LEN,
   ValkeyDbHead, ValkeyDestroyScope, ValkeyDomain, ValkeyKeyKind, parse_valkey_data_key,
@@ -207,7 +207,12 @@ fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
   let (max_o_start, max_o_end) = valkey_org_bounds(OrgId::new(u64::MAX));
   assert_eq!(valkey_key_domain(&max_o_start), Some(ValkeyDomain::Data));
   assert!(!(control >= max_o_start && control < max_o_end));
-  assert!(validate_valkey_destroy_range(&control, b"SYS_VALKEY_DROP_TT").is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&control, b"SYS_VALKEY_DROP_TT"),
+    Err(Error::Scope(
+      "valkey destroy range does not target data domain"
+    ))
+  ));
 
   let oid = OrgId::new(10);
   let (o_start, o_end) = valkey_org_bounds(oid);
@@ -250,15 +255,33 @@ fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
 
   // Reject cross-generation / cross-org / mutated bounds.
   let (_, next_g_end) = valkey_gen_range(oid, 6);
-  assert!(validate_valkey_destroy_range(&g_start, &next_g_end).is_err());
-  assert!(validate_valkey_destroy_range(&o_start, &valkey_org_bounds(OrgId::new(11)).1).is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&g_start, &next_g_end),
+    Err(Error::Scope(
+      "valkey range is not the exact half-open interval"
+    ))
+  ));
+  assert!(matches!(
+    validate_valkey_destroy_range(&o_start, &valkey_org_bounds(OrgId::new(11)).1),
+    Err(Error::Scope(
+      "valkey range is not the exact half-open interval"
+    ))
+  ));
   let (zero_o_start, zero_o_end) = valkey_org_bounds(OrgId::new(0));
-  assert!(validate_valkey_destroy_range(&zero_o_start, &zero_o_end).is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&zero_o_start, &zero_o_end),
+    Err(Error::Scope("valkey range uses the reserved org"))
+  ));
   let (meta_start, meta_end) = (
     valkey_meta_prefix(oid, 5, 0, 1),
     valkey_meta_end(oid, 5, 0, 1),
   );
-  assert!(validate_valkey_destroy_range(&meta_start, &meta_end).is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&meta_start, &meta_end),
+    Err(Error::Scope(
+      "valkey range does not name an org, generation, database, or version"
+    ))
+  ));
 
   let admin_head = ValkeyDbHead::new(oid, VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN, 0);
   let admin_meta = valkey_meta_key(admin_head, [7; 8], b"group");
@@ -274,13 +297,22 @@ fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
   );
   assert!(!(admin_meta >= g_start && admin_meta < g_end));
   let (admin_gen_start, admin_gen_end) = valkey_gen_range(oid, VALKEY_ADMIN_ORG_GEN);
-  assert!(validate_valkey_destroy_range(&admin_gen_start, &admin_gen_end).is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&admin_gen_start, &admin_gen_end),
+    Err(Error::Scope("valkey range targets admin generation"))
+  ));
   let (admin_db_start, admin_db_end) =
     valkey_db_bounds(oid, VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN, 0);
-  assert!(validate_valkey_destroy_range(&admin_db_start, &admin_db_end).is_err());
+  assert!(matches!(
+    validate_valkey_destroy_range(&admin_db_start, &admin_db_end),
+    Err(Error::Scope("valkey range targets admin generation"))
+  ));
   let (admin_v_start, admin_v_end) =
     valkey_version_bounds(oid, VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN, 0, 12);
-  assert!(parse_valkey_destroy_scope(&admin_v_start, &admin_v_end).is_err());
+  assert!(matches!(
+    parse_valkey_destroy_scope(&admin_v_start, &admin_v_end),
+    Err(Error::Scope("valkey range targets admin generation"))
+  ));
 }
 
 #[test]
@@ -289,37 +321,91 @@ fn destroy_scope_rejects_admin_space_and_generation_on_every_interval() {
   let normal_gen = 5;
 
   let (admin_g_start, admin_g_end) = valkey_gen_range(oid, VALKEY_ADMIN_ORG_GEN);
-  assert!(parse_valkey_destroy_scope(&admin_g_start, &admin_g_end).is_err());
+  assert!(matches!(
+    parse_valkey_destroy_scope(&admin_g_start, &admin_g_end),
+    Err(Error::Scope("valkey range targets admin generation"))
+  ));
   let (normal_g_start, normal_g_end) = valkey_gen_range(oid, normal_gen);
-  assert!(parse_valkey_destroy_scope(&normal_g_start, &normal_g_end).is_ok());
+  assert_eq!(
+    parse_valkey_destroy_scope(&normal_g_start, &normal_g_end).unwrap(),
+    ValkeyDestroyScope::OrgGen {
+      org_id: oid,
+      org_gen: normal_gen,
+    }
+  );
 
-  for (org_gen, space) in [
-    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_IDENTITY),
-    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ROTATION),
-    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN),
-    (normal_gen, VALKEY_SPACE_ADMIN),
+  for (org_gen, space, want) in [
+    (
+      VALKEY_ADMIN_ORG_GEN,
+      VALKEY_SPACE_IDENTITY,
+      "valkey range targets admin generation",
+    ),
+    (
+      VALKEY_ADMIN_ORG_GEN,
+      VALKEY_SPACE_ROTATION,
+      "valkey range targets admin generation",
+    ),
+    (
+      VALKEY_ADMIN_ORG_GEN,
+      VALKEY_SPACE_ADMIN,
+      "valkey range targets admin generation",
+    ),
+    (
+      normal_gen,
+      VALKEY_SPACE_ADMIN,
+      "valkey range targets non-business space",
+    ),
   ] {
     let (db_start, db_end) = valkey_db_bounds(oid, org_gen, space, 77);
     assert!(
-      parse_valkey_destroy_scope(&db_start, &db_end).is_err(),
+      matches!(
+        parse_valkey_destroy_scope(&db_start, &db_end),
+        Err(Error::Scope(msg)) if msg == want
+      ),
       "db gen {org_gen} space {space}"
     );
     let (ver_start, ver_end) = valkey_version_bounds(oid, org_gen, space, 77, 12);
     assert!(
-      parse_valkey_destroy_scope(&ver_start, &ver_end).is_err(),
+      matches!(
+        parse_valkey_destroy_scope(&ver_start, &ver_end),
+        Err(Error::Scope(msg)) if msg == want
+      ),
       "version gen {org_gen} space {space}"
     );
   }
 
   for space in [VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION] {
     let (db_start, db_end) = valkey_db_bounds(oid, normal_gen, space, 77);
-    assert!(parse_valkey_destroy_scope(&db_start, &db_end).is_ok());
+    assert_eq!(
+      parse_valkey_destroy_scope(&db_start, &db_end).unwrap(),
+      ValkeyDestroyScope::Db {
+        org_id: oid,
+        org_gen: normal_gen,
+        space,
+        db_id: 77,
+      }
+    );
     let (ver_start, ver_end) = valkey_version_bounds(oid, normal_gen, space, 77, 12);
-    assert!(parse_valkey_destroy_scope(&ver_start, &ver_end).is_ok());
+    assert_eq!(
+      parse_valkey_destroy_scope(&ver_start, &ver_end).unwrap(),
+      ValkeyDestroyScope::Version {
+        org_id: oid,
+        org_gen: normal_gen,
+        space,
+        db_id: 77,
+        version: 12,
+      }
+    );
   }
 
   let (org_start, org_end) = valkey_org_bounds(oid);
-  assert!(parse_valkey_destroy_scope(&org_start, &org_end).is_ok());
+  assert_eq!(
+    parse_valkey_destroy_scope(&org_start, &org_end).unwrap(),
+    ValkeyDestroyScope::Org { org_id: oid }
+  );
   let (zero_org_start, zero_org_end) = valkey_org_bounds(OrgId::new(0));
-  assert!(parse_valkey_destroy_scope(&zero_org_start, &zero_org_end).is_err());
+  assert!(matches!(
+    parse_valkey_destroy_scope(&zero_org_start, &zero_org_end),
+    Err(Error::Scope("valkey range uses the reserved org"))
+  ));
 }

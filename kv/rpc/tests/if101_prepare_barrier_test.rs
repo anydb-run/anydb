@@ -313,8 +313,8 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     }
     let commit_res = commit_task.await.unwrap();
     assert!(
-      commit_res.is_err(),
-      "round {round} primary must NOT commit after secondary was aborted"
+      matches!(commit_res, Err(KvRpcErr::Conflict)),
+      "round {round} primary must NOT commit after secondary was aborted, got {commit_res:?}"
     );
     assert_eq!(reader.get_at(&k_p, hlc.now().unwrap()).await.unwrap(), None);
     assert_eq!(reader.get_at(&k_s, hlc.now().unwrap()).await.unwrap(), None);

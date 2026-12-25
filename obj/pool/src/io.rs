@@ -356,7 +356,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let prev_live = existing.as_ref().filter(|(e, _)| e.kind == EntryKind::Live);
     let prev_logical_ver = prev_live.map_or(0, |(e, _)| e.loc.version);
     let prev_live_metrics = prev_live.map(|(e, _)| EntryMetrics::from_entry(e));
-    let prev_any_ver = existing.as_ref().map_or(0, |(e, _)| e.loc.version);
+    let prev_any_ver = existing
+      .as_ref()
+      .map_or(0, |(e, mv)| e.loc.version.max(*mv));
 
     let ekey_match = match cond.match_cond {
       PutMatch::Overwrite => match existing {
@@ -530,6 +532,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let _key_guard = key_locks.acquire(key.as_str()).await;
     let mut cur_match = input.ekey_match;
     let mut prev_live_metrics = input.prev_live_metrics;
+    let committed_meta_ver;
     loop {
       let pub_cond = PutCond {
         fence: input.cond.fence.clone(),
@@ -539,7 +542,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         stream_class: input.cond.stream_class,
       };
       match meta.put(&ekey, &encoded, pub_cond).await {
-        Ok(_) => break,
+        Ok(meta_obj) => {
+          committed_meta_ver = meta_obj.version;
+          break;
+        }
         Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. })
           if matches!(input.cond.match_cond, PutMatch::Overwrite) =>
         {
@@ -605,6 +611,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
     {
       let mut st = self.state.borrow_mut();
+      st.next_ver = st.next_ver.max(committed_meta_ver.saturating_add(1));
       if let Some(needle_bytes) = input.pack_needle_bytes {
         st.record_pack_put(prev_live_metrics, loc.orig_len, needle_bytes);
       } else {
@@ -777,22 +784,5 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         },
       )
       .await
-  }
-
-  /// Reads the latest committed locator for `key` directly from the persistent catalog.
-  pub async fn locator_async(&self, key: &ObjKey) -> PoolResult<Option<ObjLocator>> {
-    Ok(match self.load_latest_entry(key).await? {
-      Some(entry) if entry.kind == EntryKind::Live => Some(entry.loc),
-      _ => None,
-    })
-  }
-
-  /// Reads metadata for the latest committed version of `key`.
-  pub async fn head_ec(&self, key: &ObjKey) -> PoolResult<ObjMeta> {
-    let loc = self
-      .locator_async(key)
-      .await?
-      .ok_or(PoolErr::Obj(ObjErr::NotFound))?;
-    Ok(loc_to_meta(key.clone(), loc))
   }
 }

@@ -392,7 +392,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     } else {
       end_key.min(full.end)
     };
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control

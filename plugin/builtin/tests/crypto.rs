@@ -582,9 +582,18 @@ fn uuid_and_pgcrypto_plugin_are_usable_together() {
   registry
     .install_builtin("uuid-ossp", None, None, false, false)
     .unwrap();
+  use anydb_spi_type::SqlType;
   let _host = LocalPluginCallCtx::default();
-  assert!(registry.resolve_func("digest", 2).is_some());
-  assert!(registry.resolve_func("uuid_generate_v5", 2).is_some());
+  assert_eq!(
+    registry.resolve_func("digest", 2).map(|f| f.ret_ty),
+    Some(SqlType::Bytea)
+  );
+  assert_eq!(
+    registry
+      .resolve_func("uuid_generate_v5", 2)
+      .map(|f| f.ret_ty),
+    Some(SqlType::Uuid)
+  );
 }
 
 #[cfg(feature = "uuid_ossp")]

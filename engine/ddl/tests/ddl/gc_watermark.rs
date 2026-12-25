@@ -33,10 +33,13 @@ fn cross_database_gc_tasks_do_not_collide() -> TestResult {
     let out_a = executor.truncate_table(&meta_a, budget).await?;
     let out_b = executor.drop_table(&meta_b, budget).await?;
 
-    assert!(out_a.gc_task_id.is_some());
-    assert!(out_b.gc_task_id.is_some());
-    assert_ne!(out_a.gc_task_id, out_b.gc_task_id);
-    assert_eq!(executor.gc_pending_li(budget).await?.len(), 2);
+    let task_a = out_a.gc_task_id.expect("truncate must emit gc_task_id");
+    let task_b = out_b.gc_task_id.expect("drop must emit gc_task_id");
+    assert_ne!(task_a, task_b);
+    let pending = executor.gc_pending_li(budget).await?;
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|t| t.task_id == task_a));
+    assert!(pending.iter().any(|t| t.task_id == task_b));
     Ok(())
   })
 }

@@ -57,7 +57,10 @@ fn bytea_escape_and_format_builtin() {
   );
 
   let node_li = [ExprNode::Int4(0), call(FuncId::Chr, &[ExprId(0)])];
-  assert!(eval(&node_li, &[ExprId(0)], ExprId(1)).is_err());
+  assert!(matches!(
+    eval(&node_li, &[ExprId(0)], ExprId(1)),
+    Err(Error::NumericInvalid("null character not permitted"))
+  ));
 }
 
 #[test]

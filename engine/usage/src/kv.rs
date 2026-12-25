@@ -17,7 +17,7 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_rel::{RelKey, RelRow};
-use anydb_spi_type::{DeadlineMs, EngineId, KeyBuf, TableId};
+use anydb_spi_type::{EngineId, KeyBuf, TableId};
 use anydb_store::KvRelEngine;
 use hio_exec::yield_now;
 use hio_sync::AbortToken;
@@ -101,16 +101,6 @@ pub(crate) const fn is_cas_conflict(err: &KvErr) -> bool {
   )
 }
 
-/// Checks `budget` and returns its effective logical deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(|err| match err {
-      anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
-      other => Error::Base(other),
-    })
-}
-
 /// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` in `budget` when available.
 pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
   if matches!(err, KvErr::LockTimeout)
@@ -123,7 +113,7 @@ pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
 
 /// Reads a consistent snapshot timestamp from `backend` without committing writes.
 pub(crate) async fn snapshot_ts<B: KvStore>(backend: &B, budget: TimeoutBudget) -> Result<HlcTs> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let txn = backend
     .begin(deadline)
     .await
@@ -155,7 +145,7 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
       TxnOp::Delete => txn.delete(item.key)?,
     }
   }
-  let deadline = match budget.effective_deadline_ms(Instant::now()) {
+  let deadline = match budget.effective_deadline_checked() {
     Ok(deadline) => deadline,
     Err(_) => {
       let _ = txn.rollback().await;
@@ -172,7 +162,7 @@ pub(crate) async fn commit_mutation_li<B: KvStore>(
   mutation_li: Vec<TxnMutation>,
   budget: TimeoutBudget,
 ) -> CoreResult<HlcTs, KvErr> {
-  let deadline = match budget.effective_deadline_ms(Instant::now()) {
+  let deadline = match budget.effective_deadline_checked() {
     Ok(deadline) => deadline,
     Err(_) => return Err(KvErr::LockTimeout),
   };
@@ -327,7 +317,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         let end = end.clone();
         async move {
           ensure_live(budget, abort)?;
-          let deadline = budget_deadline(budget)?;
+          let deadline = budget.effective_deadline_checked()?;
           let txn = cold_fut(|| backend.begin(deadline))
             .await
             .map_err(|err| map_kv_err(err, budget))?;
@@ -391,7 +381,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
           if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
             break;
           }
-          let deadline = budget_deadline(budget)?;
+          let deadline = budget.effective_deadline_checked()?;
           let scan_range = SpiKeyRange::forward(cursor.clone(), end.clone(), SCAN_PAGE_CNT);
           let pair_li = cold_fut(|| backend.scan(&scan_range, Some(ts), deadline))
             .await

@@ -104,6 +104,10 @@ impl ObjStore for TrackingObj {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     if req.prefix.as_ref() == "compactions/" {
       self
@@ -202,12 +206,10 @@ fn os3_03_safegc_prevents_toctou_and_protects_committed_outputs() {
     );
     assert!(!report.deleted_sst_li.contains(&SstId(99)));
     assert_eq!(report.kept_cnt, 1);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(99)).unwrap())
-        .await
-        .is_ok()
-    );
+    let key99 = sst_obj_key(scope, SstId(99)).unwrap();
+    let meta99 = obj.head(&key99).await.unwrap();
+    assert_eq!(meta99.key, key99);
+    assert!(meta99.size_byte > 0);
   });
 }
 
@@ -259,17 +261,17 @@ fn os3_03_safegc_protects_unregistered_inflight_sst_past_10x_grace_window() {
 
     assert_eq!(report.deleted_sst_li, vec![SstId(50)]);
     assert_eq!(report.kept_cnt, 1);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(50)).unwrap())
-        .await
-        .is_err()
-    );
-    assert!(
+    assert!(matches!(
+      obj.head(&sst_obj_key(scope, SstId(50)).unwrap()).await,
+      Err(ObjErr::NotFound)
+    ));
+    assert_eq!(
       obj
         .head(&sst_obj_key(scope, SstId(120)).unwrap())
         .await
-        .is_ok()
+        .unwrap()
+        .size_byte,
+      sst.len() as u64
     );
   });
 }

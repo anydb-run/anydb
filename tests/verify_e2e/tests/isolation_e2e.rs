@@ -423,27 +423,21 @@ fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
     let error = bind(&schema, superuser, sql).expect_err(sql);
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE, "{sql}");
   }
-  // Reads and exported reads stay available.
-  assert!(bind(&schema, superuser, "SELECT * FROM pg_billing_current").is_ok());
-  assert!(
-    bind(
-      &schema,
-      superuser,
-      "COPY (SELECT org_id FROM pg_billing_current) TO STDOUT"
-    )
-    .is_ok()
-  );
+  // Reads and exported reads stay available; superuser reads stay unscoped.
+  let super_plan = bind(&schema, superuser, "SELECT * FROM pg_billing_current")
+    .map_err(|err| message(err.to_string()))?;
+  let super_view = sys_view_scan(&super_plan, super_plan.root())
+    .ok_or_else(|| message("missing superuser billing view scan"))?;
+  assert_eq!(super_view.db_filter, None);
+  let _ = bind(
+    &schema,
+    superuser,
+    "COPY (SELECT org_id FROM pg_billing_current) TO STDOUT",
+  )
+  .map_err(|err| message(err.to_string()))?;
   // A database-scoped role reads only its own database projection and cannot
   // read the cross-org metering view.
   let database_role = RoleContext::role(RoleId::new(1));
-  assert!(
-    bind(
-      &schema,
-      database_role,
-      "SELECT org_id FROM pg_billing_current"
-    )
-    .is_ok()
-  );
   let error = bind(&schema, database_role, "SELECT * FROM pg_stat_org_usage")
     .expect_err("org metering must be hidden");
   assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);

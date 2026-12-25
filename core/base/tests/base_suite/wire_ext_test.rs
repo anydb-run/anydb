@@ -1,6 +1,6 @@
 //! Extended wire primitives: narrow integers, option helpers, bounds and version.
 
-use anydb_base::{EnvelopeReader, EnvelopeWriter, TimeoutCeiling, WireReader, WireWriter};
+use anydb_base::{EnvelopeReader, EnvelopeWriter, Error, TimeoutCeiling, WireReader, WireWriter};
 
 #[test]
 fn narrow_integers_booleans_and_floats_round_trip() {
@@ -47,11 +47,20 @@ fn narrow_integers_booleans_and_floats_round_trip() {
 #[test]
 fn malformed_presence_and_boolean_tags_are_rejected() {
   let mut reader = WireReader::new(&[2]);
-  assert!(reader.bool().is_err());
+  assert!(matches!(
+    reader.bool(),
+    Err(Error::Codec("wire boolean tag"))
+  ));
   let mut reader = WireReader::new(&[2]);
-  assert!(reader.opt_u8().is_err());
+  assert!(matches!(
+    reader.opt_u8(),
+    Err(Error::Codec("wire optional tag"))
+  ));
   let mut reader = WireReader::new(&[1]);
-  assert!(reader.opt_str().is_err());
+  assert!(matches!(
+    reader.opt_str(),
+    Err(Error::Codec("wire truncated"))
+  ));
 }
 
 #[test]
@@ -60,14 +69,20 @@ fn bounded_length_rejects_an_oversized_prefix() {
   writer.u32(64);
   writer.buf.extend_from_slice(&[0_u8; 64]);
   let mut reader = WireReader::new(&writer.buf);
-  assert!(reader.bounded_len(8).is_err());
+  assert!(matches!(
+    reader.bounded_len(8),
+    Err(Error::Codec("wire length bound"))
+  ));
 
   let mut reader = WireReader::new(&writer.buf);
   assert_eq!(reader.bounded_len(64).expect("bound"), 64);
   assert_eq!(reader.take(64).expect("payload").len(), 64);
 
   let mut reader = WireReader::new(&writer.buf);
-  assert!(reader.raw_bounded(8).is_err());
+  assert!(matches!(
+    reader.raw_bounded(8),
+    Err(Error::Codec("wire length bound"))
+  ));
   let mut reader = WireReader::new(&writer.buf);
   assert_eq!(reader.raw_bounded(64).expect("payload").len(), 64);
 }
@@ -78,8 +93,11 @@ fn envelope_expect_ver_rejects_other_versions() {
   writer.core().expect("core").u32(7);
   let bytes = writer.finish().expect("finish");
   let reader = EnvelopeReader::parse(&bytes).expect("parse");
-  assert!(reader.expect_ver(3).is_ok());
-  assert!(reader.expect_ver(4).is_err());
+  reader.expect_ver(3).expect("matching envelope version");
+  assert!(matches!(
+    reader.expect_ver(4),
+    Err(Error::Codec("wire version"))
+  ));
 }
 
 #[test]

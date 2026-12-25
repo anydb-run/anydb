@@ -13,7 +13,7 @@ use anydb_kv_shard::lease_rpc::{
   LeaseRpcResp, LeaseViewReq, M_LEASE_VIEW, SVC_LEASE, WireLeaseView,
 };
 use anydb_net::Shutdown;
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{EngineId, NodeId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
@@ -543,7 +543,10 @@ fn rv39_03_dual_core_dispatch_not_held_does_not_wipe_sibling_owner() {
             .await
             .expect("send drain1");
           let _ = drx.recv().await.expect("recv drain1").expect("drain1 ok");
-          assert!(kv.get(&s1_key, None, None).await.is_err());
+          assert!(matches!(
+            kv.get(&s1_key, None, None).await,
+            Err(KvErr::StaleEpoch { .. })
+          ));
 
           let (atx, arx) = mpmc::one_async();
           mesh

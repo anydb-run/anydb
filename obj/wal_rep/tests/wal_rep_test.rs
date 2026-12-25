@@ -21,21 +21,27 @@ fn make_group() -> WalRepStore<MemObjStore> {
 
 #[test]
 fn rejects_invalid_replica_topology() {
-  assert!(
-    WalRepStore::new(vec![
-      ReplicaNode::new("r0", MemObjStore::new()),
-      ReplicaNode::new("r1", MemObjStore::new()),
-    ])
-    .is_err()
-  );
-  assert!(
-    WalRepStore::new(vec![
-      ReplicaNode::new("r0", MemObjStore::new()),
-      ReplicaNode::new("r0", MemObjStore::new()),
-      ReplicaNode::new("r2", MemObjStore::new()),
-    ])
-    .is_err()
-  );
+  let even_err = WalRepStore::new(vec![
+    ReplicaNode::new("r0", MemObjStore::new()),
+    ReplicaNode::new("r1", MemObjStore::new()),
+  ])
+  .err()
+  .unwrap();
+  assert!(matches!(
+    even_err,
+    ObjErr::Backend(ref msg) if msg.contains("odd and >= 3")
+  ));
+  let dup_err = WalRepStore::new(vec![
+    ReplicaNode::new("r0", MemObjStore::new()),
+    ReplicaNode::new("r0", MemObjStore::new()),
+    ReplicaNode::new("r2", MemObjStore::new()),
+  ])
+  .err()
+  .unwrap();
+  assert!(matches!(
+    dup_err,
+    ObjErr::Backend(ref msg) if msg.contains("duplicate or empty replica id")
+  ));
 }
 
 #[test]
@@ -155,6 +161,10 @@ impl ObjStore for TrackReplica {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -400,26 +410,34 @@ async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
     .list_page(&ListPageReq::prefix("d/", 64))
     .await
     .unwrap();
-  let keys: Vec<&str> = page.item_li.iter().map(|m| m.key.as_str()).collect();
-  assert!(
-    keys
-      .iter()
-      .any(|k| k.contains("/0000000000000001/0000000000000000/r2l5_08/writer-seq"))
+  let mut keys: Vec<&str> = page.item_li.iter().map(|m| m.key.as_str()).collect();
+  keys.sort_unstable();
+  keys.dedup();
+  assert_eq!(
+    keys.len(),
+    4,
+    "expected 4 distinct compact blob keys across (writer_id, attempt_seq): {keys:?}"
   );
-  assert!(
-    keys
-      .iter()
-      .any(|k| k.contains("/0000000000000001/0000000000000001/r2l5_08/writer-seq"))
-  );
-  assert!(
-    keys
-      .iter()
-      .any(|k| k.contains("/0000000000000002/0000000000000000/r2l5_08/writer-seq"))
-  );
-  assert!(
-    keys
-      .iter()
-      .any(|k| k.contains("/0000000000000002/0000000000000001/r2l5_08/writer-seq"))
+  let mut payloads = Vec::with_capacity(4);
+  for meta in &page.item_li {
+    let k = meta.key.as_str();
+    assert!(k.starts_with("d/") && k.ends_with("/r2l5_08/writer-seq"));
+    let prefix_len = k.len() - "r2l5_08/writer-seq".len();
+    assert!(
+      prefix_len <= 16,
+      "compact blob_key prefix exceeded 16B: {k} (len={prefix_len})"
+    );
+    payloads.push(backing[0].get(&meta.key).await.unwrap().data);
+  }
+  payloads.sort();
+  assert_eq!(
+    payloads,
+    vec![
+      b"w1-a0".to_vec(),
+      b"w1-a1".to_vec(),
+      b"w2-a0".to_vec(),
+      b"w2-a1".to_vec(),
+    ]
   );
   assert_eq!(w1.get(&key).await.unwrap().data, b"w2-a1");
 }

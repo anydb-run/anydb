@@ -81,19 +81,13 @@ fn ready_wake_fires_after_a_batch_reaches_the_ring() -> TestResult {
     );
     let mut feed = BackgroundCdcFeed::from_pipeline(pipeline);
     let wake = feed.ready_wake();
-    assert!(
-      timeout(Duration::from_millis(20), wake.notified())
-        .await
-        .is_err(),
-      "an idle poller must not signal readiness"
-    );
+    let Err(_) = timeout(Duration::from_millis(20), wake.notified()).await else {
+      return Err("an idle poller must not signal readiness".into());
+    };
     gate.notify_one();
-    assert!(
-      timeout(Duration::from_secs(1), wake.notified())
-        .await
-        .is_ok(),
-      "the poller must signal readiness after queueing a batch"
-    );
+    timeout(Duration::from_secs(1), wake.notified())
+      .await
+      .map_err(|_| "the poller must signal readiness after queueing a batch")?;
     match feed.next().await {
       Ok(Some(batch)) => assert!(batch.is_empty()),
       Ok(None) => return Err("the queued batch was dropped".into()),
@@ -118,18 +112,12 @@ fn catalog_feed_drops_idle_empty_batches() -> TestResult {
     );
     let wake = Rc::new(Notify::new());
     let mut feed = BackgroundCdcFeed::from_pipeline_ready_only(pipeline, Rc::clone(&wake));
-    assert!(
-      timeout(Duration::from_millis(40), wake.notified())
-        .await
-        .is_err(),
-      "an idle poll must not wake the catalog core"
-    );
-    assert!(
-      timeout(Duration::from_millis(40), feed.next())
-        .await
-        .is_err(),
-      "an idle poll must not reach the catalog core"
-    );
+    let Err(_) = timeout(Duration::from_millis(40), wake.notified()).await else {
+      return Err("an idle poll must not wake the catalog core".into());
+    };
+    let Err(_) = timeout(Duration::from_millis(40), feed.next()).await else {
+      return Err("an idle poll must not reach the catalog core".into());
+    };
     Ok(())
   }))
 }

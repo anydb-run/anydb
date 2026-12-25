@@ -485,18 +485,15 @@ fn in_txn_abort_and_savepoint_rollback_leave_zero_residual_for_same_name_rebuild
     let committed = load_table(&kv, ORG_ID, DB_ID, SCHEMA_ID, 12, TimeoutBudget::empty())
       .await?
       .ok_or("table missing")?;
-    assert!(committed.index(IndexId::new(121)).is_some());
+    let rebuilt_idx = committed
+      .index(IndexId::new(121))
+      .expect("rebuilt index 121 must be published");
+    assert_eq!(rebuilt_idx.state, IndexState::Public);
     assert!(committed.index(index_id).is_none());
     let read_store = TableStore::new(committed.clone(), ColId::new(1))?;
     let mut reader = SqlTxn::begin(kv.clone(), SqlTxnCfg::new()).await?;
     let entries = read_store
-      .scan_index(
-        &mut reader,
-        committed.index(IndexId::new(121)).ok_or("missing idx")?,
-        (None, None),
-        10,
-        false,
-      )
+      .scan_index(&mut reader, rebuilt_idx, (None, None), 10, false)
       .await?;
     reader.rollback().await?;
     assert_eq!(entries.len(), 2);

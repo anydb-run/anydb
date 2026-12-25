@@ -118,7 +118,7 @@ fn valkey_task_carries_its_physical_space_and_generation() {
     version: 7,
   };
   let bad = GcTask::valkey(4, 1, 1_000, bad_target, Vec::new());
-  assert!(bad.encode().is_err());
+  assert!(matches!(bad.encode(), Err(DdlError::InvalidJob(_))));
 }
 
 #[test]

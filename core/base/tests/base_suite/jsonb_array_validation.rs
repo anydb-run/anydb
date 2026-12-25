@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, JsonbDoc, SqlArrayRef, SqlType};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlArrayRef, SqlType};
 
 /// Builds a one-dimensional varlen `jsonb[]` buffer from element bytes.
 fn packed_jsonb_array(item_li: &[Option<&[u8]>]) -> Vec<u8> {
@@ -17,9 +17,10 @@ fn packed_jsonb_array(item_li: &[Option<&[u8]>]) -> Vec<u8> {
   if has_null {
     let mut bitmap = vec![0_u8; len.div_ceil(8)];
     for (idx, item) in item_li.iter().enumerate() {
-      if item.is_some() {
-        bitmap[idx / 8] |= 1 << (idx % 8);
+      if item.is_none() {
+        continue;
       }
+      bitmap[idx / 8] |= 1 << (idx % 8);
     }
     raw.extend_from_slice(&bitmap);
   }
@@ -45,7 +46,7 @@ fn valid_jsonb_element_passes_entry_validation() {
   let array = SqlArrayRef::from_bytes(&raw).expect("valid jsonb array");
   assert_eq!(array.len(), 2);
   assert!(matches!(array.get_datum(0), Some(Datum::Jsonb(_))));
-  assert!(array.get_owned(1).is_some());
+  assert_eq!(array.get_owned(1), Some(OwnedDatum::Jsonb(right)));
   assert_eq!(array.cmp(&array), Ordering::Equal);
 }
 

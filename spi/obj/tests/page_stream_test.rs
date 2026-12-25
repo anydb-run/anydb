@@ -8,10 +8,14 @@ use anydb_spi_type::Epoch;
 fn stream_init_and_get_req_validate_bounds() {
   let key = ObjKey::parse("stream/item.bin").unwrap();
   let put_init = StreamPutInit::new(key.clone(), PutCond::overwrite());
-  assert!(put_init.validate().is_ok());
+  let () = put_init
+    .validate()
+    .expect("default StreamPutInit must validate");
 
   let get_req = StreamGetReq::new(key);
-  assert!(get_req.validate().is_ok());
+  let () = get_req
+    .validate()
+    .expect("default StreamGetReq must validate");
 
   for bad_chunk in [0, MAX_SMALL_OBJ_BYTE + 1] {
     let mut bad_put = put_init.clone();

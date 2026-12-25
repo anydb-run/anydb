@@ -255,10 +255,12 @@ fn decode_segment_sorted(
   Ok(Rc::from(out))
 }
 
-async fn refresh_shard_intents<O: ObjStore, D: FsExtDriver>(
+async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   cache: &RefCell<ShardWalCdcCache>,
   meta: &WalWindowMeta,
+  sealed_segs: &[(u64, anydb_spi_obj::ObjKey)],
+  newly_read_segs: &BTreeMap<u64, (u64, Rc<[WalRecord]>)>,
   tail_rec_li: &[WalRecord],
   last_wal_seq: u64,
 ) -> Result<(), CdcPollErr> {
@@ -281,40 +283,47 @@ async fn refresh_shard_intents<O: ObjStore, D: FsExtDriver>(
   }
 
   let intent_seq = cache.borrow().intent_seq;
-  if !meta.sealed_seg_li.is_empty() {
-    let mut missing_segs = Vec::new();
-    {
-      let c = cache.borrow();
-      for (first_seq, obj_key) in &meta.sealed_seg_li {
-        let maybe_after = c
-          .seg_map
-          .get(first_seq)
-          .is_none_or(|s| s.last_seq > intent_seq);
-        if maybe_after {
-          missing_segs.push((*first_seq, obj_key.clone()));
-        }
+  if !newly_read_segs.is_empty() {
+    let mut c = cache.borrow_mut();
+    for (_, rec_li) in newly_read_segs.values() {
+      c.apply_intent_records(rec_li)?;
+    }
+  }
+  let mut missing_segs = Vec::new();
+  {
+    let c = cache.borrow();
+    for (first_seq, obj_key) in sealed_segs {
+      if newly_read_segs.contains_key(first_seq) {
+        continue;
+      }
+      let maybe_after = c
+        .seg_map
+        .get(first_seq)
+        .is_none_or(|s| s.last_seq > intent_seq);
+      if maybe_after {
+        missing_segs.push((*first_seq, obj_key.clone()));
       }
     }
-    for (first_seq, obj_key) in missing_segs {
-      let Some(rec_li) = engine
-        .read_wal_segment(first_seq, &obj_key)
+  }
+  for (first_seq, obj_key) in missing_segs {
+    let Some(rec_li) = engine
+      .read_wal_segment(first_seq, &obj_key)
+      .await
+      .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
+    else {
+      let intent_li = scan_intents_in_range(engine, b"", b"")
         .await
-        .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
-      else {
-        let intent_li = scan_intents_in_range(engine, b"", b"")
-          .await
-          .map_err(CdcPollErr::Kv)?;
-        let mut c = cache.borrow_mut();
-        c.active_intents.clear();
-        for (k, r) in intent_li {
-          c.active_intents.insert(k, r.start_ts);
-        }
-        c.intent_seq = last_wal_seq;
-        c.intents_seeded = true;
-        return Ok(());
-      };
-      cache.borrow_mut().apply_intent_records(&rec_li)?;
-    }
+        .map_err(CdcPollErr::Kv)?;
+      let mut c = cache.borrow_mut();
+      c.active_intents.clear();
+      for (k, r) in intent_li {
+        c.active_intents.insert(k, r.start_ts);
+      }
+      c.intent_seq = last_wal_seq;
+      c.intents_seeded = true;
+      return Ok(());
+    };
+    cache.borrow_mut().apply_intent_records(&rec_li)?;
   }
   let mut c = cache.borrow_mut();
   c.apply_intent_records(tail_rec_li)?;
@@ -356,7 +365,17 @@ pub(crate) async fn compute_shard_resolved_bound_cached<O: ObjStore, D: FsExtDri
       .unwrap_or(meta.durable_wal_seq);
     (Vec::new(), last_seq)
   };
-  refresh_shard_intents(engine, cache, &meta, &tail_li, last_seq).await?;
+  let empty_read = BTreeMap::new();
+  sync_shard_intents(
+    engine,
+    cache,
+    &meta,
+    &meta.sealed_seg_li,
+    &empty_read,
+    &tail_li,
+    last_seq,
+  )
+  .await?;
   let min_intent_ts = cache.borrow().min_intent_ts();
   let min_in_flight = engine
     .min_in_flight_commit_ts()
@@ -494,48 +513,20 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
     .or(last_tail_seq)
     .unwrap_or(0);
 
-  let need_seed_intents = {
-    let c = cache.borrow();
-    !c.intents_seeded || c.intent_seq < meta.min_retained_seq.saturating_sub(1)
-  };
-  if need_seed_intents {
-    let intent_li = scan_intents_in_range(engine, b"", b"")
-      .await
-      .map_err(CdcPollErr::Kv)?;
-    let mut c = cache.borrow_mut();
-    c.active_intents.clear();
-    for (k, r) in intent_li {
-      c.active_intents.insert(k, r.start_ts);
-    }
-    c.intent_seq = last_wal_seq;
-    c.intents_seeded = true;
-  } else {
-    let intent_seq = cache.borrow().intent_seq;
-    if !newly_read_segs.is_empty() {
-      let mut c = cache.borrow_mut();
-      for (_, rec_li) in newly_read_segs.values() {
-        c.apply_intent_records(rec_li)?;
-      }
-    }
-    // Backfill any sealed segment not in `newly_read_segs` if `intent_seq` is behind its `last_seq`.
-    let lag_segs: Vec<(u64, _)> = seg_summaries
-      .iter()
-      .filter(|(s, _)| s.last_seq > intent_seq && !newly_read_segs.contains_key(&s.first_seq))
-      .map(|(s, idx)| (s.first_seq, meta.sealed_seg_li[*idx].1.clone()))
-      .collect();
-    for (first_seq, obj_key) in lag_segs {
-      if let Some(rec_li) = engine
-        .read_wal_segment(first_seq, &obj_key)
-        .await
-        .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
-      {
-        cache.borrow_mut().apply_intent_records(&rec_li)?;
-      }
-    }
-    let mut c = cache.borrow_mut();
-    c.apply_intent_records(&tail_rec_li)?;
-    c.apply_intent_records(&meta.pending_li)?;
-  }
+  let live_sealed: Vec<(u64, _)> = seg_summaries
+    .iter()
+    .map(|(_, idx)| meta.sealed_seg_li[*idx].clone())
+    .collect();
+  sync_shard_intents(
+    engine,
+    cache,
+    &meta,
+    &live_sealed,
+    &newly_read_segs,
+    &tail_rec_li,
+    last_wal_seq,
+  )
+  .await?;
 
   let min_in_flight = engine
     .min_in_flight_commit_ts()

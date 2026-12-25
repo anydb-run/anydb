@@ -12,7 +12,7 @@ use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
 use crate::{
-  error::{Error, Result, budget_deadline, map_catalog_err},
+  error::{Error, Result, map_catalog_err},
   key::Handle,
   row::RowView,
   spec::IndexSpec,
@@ -188,7 +188,7 @@ pub async fn write_reorg_batch<B: KvStore>(
   if mutation_li.is_empty() {
     return Ok(0);
   }
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let txn = backend.begin(deadline).await?;
   write_reorg_batch_txn(backend, txn, mutation_li, spec, budget).await
 }

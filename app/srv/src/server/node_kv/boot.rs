@@ -5,17 +5,18 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use {
-  anydb_cache_hybrid::{HybridCache, open_region_cache},
+  anydb_cache_hybrid::{HybridAdmit, HybridCache, TinyLfuAdmission, open_region_cache},
   anydb_cluster_route::ClusterRouter,
   anydb_cluster_topo::{TopoSnapshot, TopoView},
   anydb_kv_rpc::KvRpcClient,
   anydb_kv_shard::{HotCfg, RemoteLeaseClient, ShardMgr},
   anydb_spi_cluster::{LeaseGrant, NodeRoleMask},
   anydb_spi_type::{Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId},
-  core::time::Duration,
-  hio::{Either, select},
-  hio_cache::{AlwaysAdmit, HybridCfg, RegionCfg},
+  core::{cell::OnceCell, time::Duration},
+  hio::{Either, select, try_spawn_local_in},
+  hio_cache::{HybridCfg, RegionCfg},
   hio_chan::mpmc,
+  hio_sync::Notify,
   ihash::{HashSet, HashSetExt},
   std::{
     collections::BTreeMap,
@@ -49,6 +50,7 @@ use super::super::{
     allocate_incarnation_from_seeds, announce_to_seeds, bind_client_ep_for, sync_peer_pool,
     target_for_kv_client,
   },
+  sched::BACKGROUND_GROUP,
 };
 use super::{
   super::{
@@ -64,6 +66,15 @@ use crate::{
   error::{Error, Result},
   role::ResolvedRoles,
 };
+
+#[cfg(feature = "role-kv")]
+const DEFAULT_CACHE_WRITE_BPS: u64 = 128 * 1024 * 1024;
+#[cfg(feature = "role-kv")]
+const DEFAULT_CACHE_WRITE_BURST_BYTE: u64 = 16 * 1024 * 1024;
+#[cfg(feature = "role-kv")]
+const TYPICAL_SST_BLOCK_BYTE: u64 = 8 * 1024;
+#[cfg(feature = "role-kv")]
+const MIN_EXPECTED_BLOCKS: u64 = 256;
 
 #[cfg(feature = "role-kv")]
 fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> {
@@ -469,11 +480,27 @@ pub async fn boot_node_kv_with_mesh(
       let region = open_region_cache(hio::current_driver(), region_cfg)
         .await
         .map_err(|err| Error::Server(format!("region cache open failed: {err}")))?;
+      let expected_blocks =
+        usize::try_from((zone_bytes / TYPICAL_SST_BLOCK_BYTE).max(MIN_EXPECTED_BLOCKS))
+          .unwrap_or(usize::MAX);
       let cache = HybridCache::with_cfg(
-        HybridCfg::new(dram_cap),
+        HybridCfg::new(dram_cap)
+          .with_write_throttle(DEFAULT_CACHE_WRITE_BPS, DEFAULT_CACHE_WRITE_BURST_BYTE),
         region,
         obj_store.clone(),
-        AlwaysAdmit,
+        HybridAdmit::from(TinyLfuAdmission::new(expected_blocks)),
+      );
+      let close_cache = cache.clone();
+      let close_stop = stop.clone();
+      handles.push(
+        try_spawn_local_in(BACKGROUND_GROUP, async move {
+          close_stop.wait().await;
+          if let Err(err) = close_cache.close().await {
+            log::warn!("hybrid cache shutdown close failed: {err}");
+          }
+          Ok(())
+        })
+        .map_err(|err| Error::Server(format!("failed to spawn cache shutdown drain: {err}")))?,
       );
       let mgr = Rc::new(
         ShardMgr::new(
@@ -581,6 +608,8 @@ pub async fn boot_node_kv_with_mesh(
         )?);
       }
 
+      let kv_store_cell = Rc::new(OnceCell::new());
+      let kv_store_ready = Rc::new(Notify::new());
       handles.push(spawn_lease_renew_loop(
         LeaseRenewArgs {
           core_idx,
@@ -590,6 +619,8 @@ pub async fn boot_node_kv_with_mesh(
           grant_li: grant_li.clone(),
           lease_client,
           renew_seed_li: plan.topo_seed_li.clone(),
+          kv_store_cell: Rc::clone(&kv_store_cell),
+          kv_store_ready: Rc::clone(&kv_store_ready),
         },
         stop,
       )?);
@@ -710,6 +741,8 @@ pub async fn boot_node_kv_with_mesh(
         );
       }
       let store = RemoteKvStore::new(client)?;
+      let _ = kv_store_cell.set(store.clone());
+      kv_store_ready.notify_one();
       return Ok((Some(NodeKvBackend::remote(store)), handles));
     }
   }

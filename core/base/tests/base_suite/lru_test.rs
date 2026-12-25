@@ -129,11 +129,10 @@ fn reclaim_hook_survives_construction_and_drop() {
 #[test]
 fn reclaim_hook_registers_inside_a_runtime() -> io::Result<()> {
   let rt = MockRuntime::new()?;
-  let registered = rt.block_on(async { BoundedLru::<u32, u32>::with_reclaim(4).is_ok() });
-  assert!(
-    registered,
-    "a running executor must accept the reclaim hook"
-  );
+  let lru = rt
+    .block_on(async { BoundedLru::<u32, u32>::with_reclaim(4) })
+    .expect("a running executor must accept the reclaim hook");
+  assert_eq!(lru.capacity(), 4);
   Ok(())
 }
 

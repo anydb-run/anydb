@@ -9,13 +9,14 @@ use std::{
 };
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
+use anydb_mock_rel::conformance;
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal,
+  WriteItem,
 };
 use anydb_spi_rel::{
-  ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, IndexRange, PutMode, RelIndex, RelTxn,
-  RowBytes, ShardKey, TableKind, TableMeta,
+  ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, IndexRange, PutMode, RelErr, RelIndex,
+  RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, DeadlineMs, Epoch, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer,
@@ -67,89 +68,8 @@ impl TelemetryKv {
   }
 }
 
-struct TelemetryTxn {
-  inner: MemKvTxn,
-}
-
-impl KvTxn for TelemetryTxn {
-  fn start_ts(&self) -> HlcTs {
-    self.inner.start_ts()
-  }
-
-  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, deadline).await
-  }
-
-  async fn batch_get(
-    &self,
-    key_li: &[&[u8]],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, deadline).await
-  }
-
-  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    self.inner.scan(range, deadline).await
-  }
-
-  async fn scan_into(
-    &self,
-    range: &KeyRange,
-    batch: &mut KvBatch,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<ScanStatus> {
-    self.inner.scan_into(range, batch, deadline).await
-  }
-
-  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
-    self.inner.put(key, val)
-  }
-
-  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.inner.put_cond(key, val, cond)
-  }
-
-  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
-    self.inner.delete(key)
-  }
-
-  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.inner.delete_cond(key, cond)
-  }
-
-  fn set_txn_source(&mut self, txn_source: u64) {
-    self.inner.set_txn_source(txn_source);
-  }
-
-  async fn lock_keys(
-    &mut self,
-    key_li: &[&[u8]],
-    mode: LockMode,
-    wait: LockWaitPolicy,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<()> {
-    self.inner.lock_keys(key_li, mode, wait, deadline).await
-  }
-
-  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
-    self.inner.unlock_keys(key_li).await
-  }
-
-  async fn commit(
-    self,
-    fence_li: &[ShardFence],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<CommitRes> {
-    self.inner.commit(fence_li, deadline).await
-  }
-
-  async fn rollback(self) -> KvResult<()> {
-    self.inner.rollback().await
-  }
-}
-
 impl KvStore for TelemetryKv {
-  type Txn = TelemetryTxn;
+  type Txn = MemKvTxn;
 
   fn epoch(&self) -> Epoch {
     self.inner.epoch()
@@ -237,9 +157,7 @@ impl KvStore for TelemetryKv {
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    Ok(TelemetryTxn {
-      inner: self.inner.begin(deadline).await?,
-    })
+    self.inner.begin(deadline).await
   }
 }
 
@@ -326,6 +244,28 @@ fn handle_i64(id: i64) -> Handle {
   Handle::from_i64(id)
 }
 
+async fn put_row<T: RelTxn>(
+  txn: &mut T,
+  shard: &ShardKey,
+  tenant: u64,
+  id: i64,
+  email: Option<&str>,
+  code: Option<&str>,
+  tag: &str,
+  mode: PutMode,
+) -> TestResult {
+  let row = build_row(tenant, id, email, code, tag)?;
+  txn
+    .put(
+      TBL_ID,
+      shard,
+      RowBytes::new(handle_i64(id).as_slice(), &row),
+      mode,
+    )
+    .await?;
+  Ok(())
+}
+
 #[test]
 fn rv26_02_unique_range_bounds_and_nullable_merge() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -346,15 +286,7 @@ fn rv26_02_unique_range_bounds_and_nullable_merge() -> TestResult {
       (5_i64, None, Some("c5")),
       (6_i64, None, Some("c6")),
     ] {
-      let row = build_row(7, id, email, code, "t")?;
-      txn
-        .put(
-          TBL_ID,
-          &shard,
-          RowBytes::new(handle_i64(id).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      put_row(&mut txn, &shard, 7, id, email, code, "t", PutMode::Insert).await?;
     }
     txn.commit().await?;
 
@@ -427,15 +359,17 @@ fn rv26_02_range_limit_bounds_kv_scan_over_ten_thousand_rows() -> TestResult {
     for id in 0..10_000_i64 {
       let email = format!("user-{id:05}@ex.io");
       let code = format!("c-{id:05}");
-      let row = build_row(9, id, Some(&email), Some(&code), "hot")?;
-      wtxn
-        .put(
-          TBL_ID,
-          &shard,
-          RowBytes::new(handle_i64(id).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      put_row(
+        &mut wtxn,
+        &shard,
+        9,
+        id,
+        Some(&email),
+        Some(&code),
+        "hot",
+        PutMode::Insert,
+      )
+      .await?;
     }
     wtxn.commit().await?;
 
@@ -498,15 +432,17 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
       let shard = ShardKey::from_u64(t);
       let email = format!("owner-{t}@ex.io");
       let code = format!("code-{t}");
-      let row = build_row(t, t as i64, Some(&email), Some(&code), "dup")?;
-      wtxn
-        .put(
-          TBL_ID,
-          &shard,
-          RowBytes::new(handle_i64(t as i64).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      put_row(
+        &mut wtxn,
+        &shard,
+        t,
+        t as i64,
+        Some(&email),
+        Some(&code),
+        "dup",
+        PutMode::Insert,
+      )
+      .await?;
     }
     wtxn.commit().await?;
 
@@ -518,15 +454,17 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
     for seq in 10_000..11_100_i64 {
       let email = format!("t42-{seq}@ex.io");
       let code = format!("c42-{seq}");
-      let row = build_row(42, seq, Some(&email), Some(&code), "dup")?;
-      bulk
-        .put(
-          TBL_ID,
-          &shard42,
-          RowBytes::new(handle_i64(seq).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      put_row(
+        &mut bulk,
+        &shard42,
+        42,
+        seq,
+        Some(&email),
+        Some(&code),
+        "dup",
+        PutMode::Insert,
+      )
+      .await?;
     }
     bulk.commit().await?;
 
@@ -537,44 +475,57 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
 
     let tenant42 = TenantId::new(42).ok_or("non-zero tenant")?;
     let rtxn = restarted.begin(tenant42, DB_ID, SCHEMA_ID, TBL_ID).await?;
+    let shard1 = ShardKey::from_u64(1);
+    let telemetry = || {
+      let s = kv.stats();
+      (s.get_cnt, s.scan_cnt)
+    };
+    conformance::verify_rel_index_explicit_shard_lookup(
+      &rtxn,
+      &restarted,
+      &conformance::ExplicitShardLookupTarget {
+        table: TBL_ID,
+        unique_idx: IDX_EMAIL,
+        target_shard: &shard42,
+        other_shard: &shard1,
+        target_datum: Datum::Text("owner-42@ex.io"),
+        expected_handle: &handle_i64(42),
+      },
+      Some(&telemetry),
+    )
+    .await
+    .map_err(String::from)?;
 
     kv.reset();
-    let email_hits = RelIndex::lookup(
+    let explicit_hits = RelIndex::lookup(
       &restarted,
       &rtxn,
       TBL_ID,
+      &shard42,
       IDX_EMAIL,
-      &[Datum::Text("owner-42@ex.io")],
+      &[Datum::Text("owner-99@ex.io")],
     )
     .await?;
-    assert_eq!(email_hits, vec![handle_i64(42)]);
-    assert_eq!(kv.stats().get_cnt, 1);
-    assert_eq!(kv.stats().scan_cnt, 0);
-
-    kv.reset();
-    let explicit_hits = restarted
-      .lookup_in_shard(
-        &rtxn,
-        TBL_ID,
-        &shard42,
-        IDX_EMAIL,
-        &[Datum::Text("owner-99@ex.io")],
-      )
-      .await?;
     assert!(explicit_hits.is_empty());
     assert_eq!(kv.stats().get_cnt, 1);
 
     // Paged non-unique lookup in shard 42 returns 1,101 rows with bounded <= 1,024 scan pages.
     kv.reset();
-    let tag_hits = restarted
-      .lookup_in_shard(&rtxn, TBL_ID, &shard42, IDX_TAG, &[Datum::Text("dup")])
-      .await?;
+    let tag_hits = RelIndex::lookup(
+      &restarted,
+      &rtxn,
+      TBL_ID,
+      &shard42,
+      IDX_TAG,
+      &[Datum::Text("dup")],
+    )
+    .await?;
     assert_eq!(tag_hits.len(), 1_101);
     assert_eq!(kv.stats().scan_cnt, 2);
     assert_eq!(kv.stats().max_scan_limit, 1_024);
     rtxn.rollback().await?;
 
-    // `TenantId::ROOT` can still resolve shard when leading indexed column matches `shard_by`.
+    // Explicit `shard42` resolves `IDX_SHARD_TAG` even when session tenant is `TenantId::ROOT`.
     let root_txn = restarted
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)
       .await?;
@@ -583,6 +534,7 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
       &restarted,
       &root_txn,
       TBL_ID,
+      &shard42,
       IDX_SHARD_TAG,
       &[Datum::Uint8(42), Datum::Text("dup")],
     )
@@ -596,24 +548,12 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
       &restarted,
       &root_txn,
       TBL_ID,
+      &shard1,
       IDX_EMAIL,
       &[Datum::Text("owner-1@ex.io")],
     )
     .await?;
     assert_eq!(own_root_hits, vec![handle_i64(1)]);
-    assert_eq!(kv.stats().get_cnt, 1);
-    assert_eq!(kv.stats().scan_cnt, 0);
-
-    kv.reset();
-    let cross_tenant_hits = RelIndex::lookup(
-      &restarted,
-      &root_txn,
-      TBL_ID,
-      IDX_EMAIL,
-      &[Datum::Text("owner-42@ex.io")],
-    )
-    .await?;
-    assert!(cross_tenant_hits.is_empty());
     assert_eq!(kv.stats().get_cnt, 1);
     assert_eq!(kv.stats().scan_cnt, 0);
     root_txn.rollback().await?;
@@ -643,15 +583,17 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
       (50_i64, "t_05", "u50@ex.io"),
     ] {
       let code = format!("c_{id}");
-      let row = build_row(7, id, Some(email), Some(&code), tag)?;
-      seed
-        .put(
-          TBL_ID,
-          &shard,
-          RowBytes::new(handle_i64(id).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      put_row(
+        &mut seed,
+        &shard,
+        7,
+        id,
+        Some(email),
+        Some(&code),
+        tag,
+        PutMode::Insert,
+      )
+      .await?;
     }
     seed.commit().await?;
 
@@ -662,62 +604,66 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
       let bulk_tag = format!("z_bulk_{i:05}");
       let bulk_email = format!("z_bulk_{i:05}@ex.io");
       let bulk_code = format!("c_bulk_{i:05}");
-      let row = build_row(
+      put_row(
+        &mut txn,
+        &shard,
         7,
         100_000 + i,
         Some(&bulk_email),
         Some(&bulk_code),
         &bulk_tag,
-      )?;
-      txn
-        .put(
-          TBL_ID,
-          &shard,
-          RowBytes::new(handle_i64(100_000 + i).as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+        PutMode::Insert,
+      )
+      .await?;
     }
 
     // Delete committed t_02 (20), insert t_01b (15) and t_03b (35),
     // and update committed id=30 email from "u30@ex.io" -> "u30_new@ex.io" while inserting "u30@ex.io" -> 330.
     txn.delete(TBL_ID, &shard, &handle_i64(20)).await?;
-    let row15 = build_row(7, 15, Some("u15@ex.io"), Some("c_15"), "t_01b")?;
-    txn
-      .put(
-        TBL_ID,
-        &shard,
-        RowBytes::new(handle_i64(15).as_slice(), &row15),
-        PutMode::Insert,
-      )
-      .await?;
-    let row35 = build_row(7, 35, Some("u35_b@ex.io"), Some("c_35"), "t_03b")?;
-    txn
-      .put(
-        TBL_ID,
-        &shard,
-        RowBytes::new(handle_i64(35).as_slice(), &row35),
-        PutMode::Insert,
-      )
-      .await?;
-    let row30_upd = build_row(7, 30, Some("u99_new@ex.io"), Some("c_30"), "t_03")?;
-    txn
-      .put(
-        TBL_ID,
-        &shard,
-        RowBytes::new(handle_i64(30).as_slice(), &row30_upd),
-        PutMode::Upsert,
-      )
-      .await?;
-    let row330 = build_row(7, 330, Some("u30@ex.io"), Some("c_330"), "a_outside")?;
-    txn
-      .put(
-        TBL_ID,
-        &shard,
-        RowBytes::new(handle_i64(330).as_slice(), &row330),
-        PutMode::Insert,
-      )
-      .await?;
+    put_row(
+      &mut txn,
+      &shard,
+      7,
+      15,
+      Some("u15@ex.io"),
+      Some("c_15"),
+      "t_01b",
+      PutMode::Insert,
+    )
+    .await?;
+    put_row(
+      &mut txn,
+      &shard,
+      7,
+      35,
+      Some("u35_b@ex.io"),
+      Some("c_35"),
+      "t_03b",
+      PutMode::Insert,
+    )
+    .await?;
+    put_row(
+      &mut txn,
+      &shard,
+      7,
+      30,
+      Some("u99_new@ex.io"),
+      Some("c_30"),
+      "t_03",
+      PutMode::Upsert,
+    )
+    .await?;
+    put_row(
+      &mut txn,
+      &shard,
+      7,
+      330,
+      Some("u30@ex.io"),
+      Some("c_330"),
+      "a_outside",
+      PutMode::Insert,
+    )
+    .await?;
 
     // Verify exact forward, reverse, limit, overwrite, and empty/inverted range semantics.
     let fwd = RelIndex::range(
@@ -798,7 +744,7 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
     assert_eq!(email_overwrite, vec![handle_i64(330)]);
 
     // Inverted bounds (start > end) must return Err(InvalidRange) cleanly without BTreeMap::range panicking.
-    let inverted = RelIndex::range(
+    let err = RelIndex::range(
       &engine,
       &txn,
       TBL_ID,
@@ -811,14 +757,14 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
         limit: 8,
       },
     )
-    .await;
-    assert!(inverted.is_err());
+    .await
+    .err()
+    .ok_or("expected InvalidRange")?;
+    assert!(matches!(err, RelErr::Kv(kv) if matches!(*kv, KvErr::InvalidRange)));
 
     // Measure 1,000 range lookups on unrelated empty/small bands with 10,000 overlay entries.
-    let start_key = encode_text_key("t_00");
-    let end_key = encode_text_key("t_99");
-    let empty_start = encode_text_key("c_00");
-    let empty_end = encode_text_key("d_00");
+    let (start_key, end_key) = (encode_text_key("t_00"), encode_text_key("t_99"));
+    let (empty_start, empty_end) = (encode_text_key("c_00"), encode_text_key("d_00"));
     let started = Instant::now();
     for i in 0..1_000_usize {
       let (s, e, expected_len) = if i % 2 == 0 {

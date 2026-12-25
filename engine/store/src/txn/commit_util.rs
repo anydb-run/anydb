@@ -7,7 +7,7 @@ use anydb_catalog::{
 use anydb_spi_kv::{KvErr, KvStore};
 
 use super::types::TxnLifecycle;
-use crate::error::{Error, budget_deadline};
+use crate::error::Error;
 
 /// Marks an in-flight commit as undetermined if dropped before `commit` returns.
 pub(super) struct CommitAttemptGuard<'a> {
@@ -45,12 +45,9 @@ pub(super) async fn check_schema_fence_batch<B: KvStore>(
   fence_li: &[SchemaFence],
   budget: TimeoutBudget,
 ) -> CatalogResult<()> {
-  let deadline = budget_deadline(budget).map_err(|err| match err {
-    Error::Catalog(c) => c,
-    Error::Base(b) => CatalogError::Wire(b),
-    Error::Kv(k) => CatalogError::Kv(k),
-    other => CatalogError::Kv(KvErr::Internal(other.to_string().into())),
-  })?;
+  let deadline = budget
+    .effective_deadline_checked()
+    .map_err(CatalogError::Wire)?;
   let key_li: Vec<Vec<u8>> = fence_li
     .iter()
     .map(|fence| {

@@ -344,7 +344,10 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
   let mut reused_buf = Vec::new();
   let mut builder = RowBuilder::new(&mut reused_buf);
   let fail_row = FailingEncodeRow { id: 5 };
-  assert!(fail_row.encode(&mut builder).is_err());
+  assert_eq!(
+    fail_row.encode(&mut builder),
+    Err(RelErr::Type(Box::new(TypeErr::Overflow)))
+  );
   assert!(builder.is_empty());
   sample.encode(&mut builder).expect("encode after failure");
   assert_eq!(reused_buf, independent_buf);

@@ -129,17 +129,37 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
     let mut holder = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let got = holder
       .get_for_update_row(&k1, LockStrength::Update, LockWait::Block)
-      .await?;
-    assert!(got.is_some());
+      .await?
+      .ok_or("k1 locked row missing")?;
+    assert_eq!(
+      store.decode(
+        &got,
+        &[ColId::new(1), ColId::new(2)],
+        anydb_tuple::RowKeyAad::new(holder.keyspace_id(), &k1),
+      )?,
+      row_val(1, "one")
+    );
     assert_eq!(cluster.store().active_lock_cnt(), 1);
 
     let mut skipper = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let skip_li = skipper
-      .batch_get_for_update_row_li(&[k1, k2], LockStrength::Update, LockWait::SkipLocked)
+      .batch_get_for_update_row_li(
+        &[k1, k2.clone()],
+        LockStrength::Update,
+        LockWait::SkipLocked,
+      )
       .await?;
     assert_eq!(skip_li.len(), 2);
     assert!(skip_li[0].is_none());
-    assert!(skip_li[1].is_some());
+    let k2_raw = skip_li[1].as_deref().ok_or("k2 locked row missing")?;
+    assert_eq!(
+      store.decode(
+        k2_raw,
+        &[ColId::new(1), ColId::new(2)],
+        anydb_tuple::RowKeyAad::new(skipper.keyspace_id(), &k2),
+      )?,
+      row_val(2, "two")
+    );
     assert_eq!(cluster.store().active_lock_cnt(), 2);
 
     skipper.rollback().await?;

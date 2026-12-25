@@ -20,8 +20,8 @@ pub(crate) const NODE_LEASE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 #[doc(hidden)]
 pub use org_destroy_resume::{
   GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, ORG_DESTROY_RESUME_BACKOFF_MAX,
-  ORG_DESTROY_RESUME_BACKOFF_MIN, next_gc_idle_delay, resume_org_destroy_loop,
-  spawn_gc_recovery_task, spawn_org_destroy_resume_task,
+  ORG_DESTROY_RESUME_BACKOFF_MIN, OrgDestroyResumeGuard, next_gc_idle_delay,
+  resume_org_destroy_loop, spawn_gc_recovery_task, spawn_org_destroy_resume_task,
 };
 pub use serve::serve_instance;
 pub(crate) use serve::serve_with_plugin_set;

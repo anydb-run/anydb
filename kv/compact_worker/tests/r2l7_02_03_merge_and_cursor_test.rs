@@ -12,7 +12,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactErr, CompactScheduler, CompactionJobState, CompactionManifestFence, SstId,
 };
-use anydb_spi_obj::{ObjStore, PutCond};
+use anydb_spi_obj::{ObjErr, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, ShardId};
 use hio::Runtime;
 use sst_decode::decode_sst;
@@ -86,10 +86,10 @@ fn r2l7_02_missing_input_level_li_rejects_with_invalid_input_without_writing_out
     let err = worker.run_once(200).await.unwrap_err();
     assert!(matches!(err, CompactErr::InvalidInput(_)));
     assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(50)).unwrap())
-        .await
-        .is_err(),
+      matches!(
+        obj.head(&sst_obj_key(scope, SstId(50)).unwrap()).await,
+        Err(ObjErr::NotFound)
+      ),
       "rejected merge must not write an output SST"
     );
     let st = store.load_state().await.unwrap();

@@ -287,7 +287,7 @@ async fn bucket_notification_register_replaces_and_clears_idempotently() {
 async fn bucket_notification_register_uses_tenant_index_and_batches_auto_id() {
   use std::cell::{Cell, RefCell};
 
-  use anydb_spi_rel::{Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex};
+  use anydb_spi_rel::{Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, ShardKey};
   use anydb_spi_type::{ColId, Datum, IndexId, TableId};
 
   struct CountingEngine<'a> {
@@ -303,10 +303,11 @@ async fn bucket_notification_register_uses_tenant_index_and_batches_auto_id() {
       &self,
       txn: &T,
       table: TableId,
+      shard: &ShardKey,
       index: IndexId,
       key_li: &[Datum<'_>],
     ) -> Result<Vec<Handle>, RelErr> {
-      let handles = self.inner.lookup(txn, table, index, key_li).await?;
+      let handles = self.inner.lookup(txn, table, shard, index, key_li).await?;
       if table == TriggerRuleRecord::TABLE {
         self
           .trigger_lookup_calls

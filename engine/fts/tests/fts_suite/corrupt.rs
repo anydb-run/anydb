@@ -164,8 +164,9 @@ fn compaction_keeps_a_corrupt_delta_row_and_reports_it() -> Result<(), TestError
       .await
       .expect_err("compaction must not drop a corrupt delta row");
     assert!(matches!(err, GinError::CorruptRow(_)));
-    assert!(
-      store.get(&key, TimeoutBudget::empty()).await?.is_some(),
+    assert_eq!(
+      store.get(&key, TimeoutBudget::empty()).await?.as_deref(),
+      Some(&[1u8][..]),
       "the corrupt row must stay visible for repair"
     );
     Ok::<(), TestError>(())

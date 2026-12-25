@@ -69,6 +69,10 @@ impl ObjStore for ReadCounterObj {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
@@ -134,7 +138,10 @@ fn sf09_aflt_chunk_table_is_zero_alloc_and_rejects_corruption() {
   // Tamper chunk offset slot in table -> must be rejected by decode().
   let mut bad = filter_raw.clone();
   bad[12] ^= 0x01;
-  assert!(SstFilterRef::decode(&bad).is_err());
+  assert!(matches!(
+    SstFilterRef::decode(&bad),
+    Err(FormatErr::CorruptCrc { .. })
+  ));
 }
 
 #[hio::test]

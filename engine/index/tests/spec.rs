@@ -122,7 +122,10 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
   let large = row(b"b", 11, "y");
   let become_visible = maintainer.on_update(&small, &Handle::Int(5), &large, &Handle::Int(11))?;
   assert_eq!(become_visible.len(), 1);
-  assert!(become_visible[0].value.is_some());
+  assert_eq!(
+    become_visible[0].value,
+    spec.entry(&large, &Handle::Int(11))?.map(|e| e.value)
+  );
   let become_hidden = maintainer.on_update(&large, &Handle::Int(11), &small, &Handle::Int(5))?;
   assert_eq!(become_hidden.len(), 1);
   assert!(become_hidden[0].value.is_none());
@@ -329,7 +332,10 @@ fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
 
   meta.key_attr_li = vec![IndexKeyAttr::new("c", ""), IndexKeyAttr::new("d", "")];
   assert!(
-    IndexSpec::from_meta(OrgId::new(1), 4096, &meta, None, None).is_err(),
+    matches!(
+      IndexSpec::from_meta(OrgId::new(1), 4096, &meta, None, None),
+      Err(IndexError::InvalidSpec(_))
+    ),
     "misaligned key attributes were accepted"
   );
 
@@ -350,7 +356,10 @@ fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
     vec![ColId::new(1)],
   )?;
   assert!(
-    IndexSpec::from_meta(OrgId::new(1), 4096, &expr_meta, None, Some(expr)).is_err(),
+    matches!(
+      IndexSpec::from_meta(OrgId::new(1), 4096, &expr_meta, None, Some(expr)),
+      Err(IndexError::InvalidSpec(_))
+    ),
     "expression index accepted key attributes"
   );
   Ok(())

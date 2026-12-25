@@ -168,9 +168,10 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       Datum::Uint8(tenant_id.get()),
       Datum::Text(zone_norm.as_str()),
     ];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, ZoneRecord::TABLE, ZONE_IDX_NAME, &key_li)
+      .lookup(&txn, ZoneRecord::TABLE, &shard, ZONE_IDX_NAME, &key_li)
       .await?;
     let shard = ShardKey::from_u64(tenant_id.get());
     for handle in handle_li {
@@ -218,12 +219,18 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       GlobalNameRow::remove(&mut txn, &gkey).await?;
     }
     let record_key_li = [Datum::Uint8(tenant_id.get()), Datum::Uint8(zone_id)];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_ZONE, &record_key_li)
+      .lookup(
+        &txn,
+        RecordRecord::TABLE,
+        &shard,
+        RECORD_IDX_ZONE,
+        &record_key_li,
+      )
       .await?;
     if handle_li.is_empty() {
-      let shard = ShardKey::from_u64(tenant_id.get());
       for record in self.scan_shard_rows::<RecordRecord>(&txn, &shard).await? {
         if record.zone_id == zone_id {
           let full_key = RecordRecordKey {
@@ -323,6 +330,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
   ) -> Result<Vec<RecordRecord>> {
     let owner_norm = dns_wire::normalize_name(raw_owner)?;
     let txn = self.begin_for(tenant_id, RecordRecord::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = match rtype {
       Some(code) => {
         let key_li = [
@@ -333,7 +341,13 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         ];
         self
           .rel
-          .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_OWNER_RTYPE, &key_li)
+          .lookup(
+            &txn,
+            RecordRecord::TABLE,
+            &shard,
+            RECORD_IDX_OWNER_RTYPE,
+            &key_li,
+          )
           .await?
       }
       None => {
@@ -344,13 +358,12 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         ];
         self
           .rel
-          .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_OWNER, &key_li)
+          .lookup(&txn, RecordRecord::TABLE, &shard, RECORD_IDX_OWNER, &key_li)
           .await?
       }
     };
     let mut out = Vec::with_capacity(handle_li.len());
     if handle_li.is_empty() {
-      let shard = ShardKey::from_u64(tenant_id.get());
       for record in self.scan_shard_rows::<RecordRecord>(&txn, &shard).await? {
         if record.zone_id == zone_id
           && record.owner_norm == owner_norm

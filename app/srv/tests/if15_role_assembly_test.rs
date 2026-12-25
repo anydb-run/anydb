@@ -311,7 +311,9 @@ fn if15_dual_core_dns_only_ignores_poisoned_mail_config() {
   seed_remote_dns(kv_addr);
 
   dns_query_a(dns_port, &["a", "example", "test"], [192, 0, 2, 15]);
-  assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, unused_mail_port)).is_ok());
+  let mail_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, unused_mail_port))
+    .expect("unused mail port must remain unbound");
+  drop(mail_probe);
 
   drop(stop_tx);
   h.join().unwrap().unwrap();
@@ -344,7 +346,9 @@ fn if15_dual_core_mail_only_ignores_poisoned_dns_config() {
   let (_kv_addr, _obj_addr, stop_tx, h) = start_dual_core_node(cfg);
 
   check_smtp_greeting(smtp_port);
-  assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, unused_dns_port)).is_ok());
+  let dns_probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, unused_dns_port))
+    .expect("unused dns port must remain unbound");
+  drop(dns_probe);
 
   drop(stop_tx);
   h.join().unwrap().unwrap();

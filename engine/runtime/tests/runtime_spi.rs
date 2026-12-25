@@ -11,7 +11,7 @@ use anydb_catalog::db_key;
 use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
-  BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet,
+  BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet, Error as RuntimeError,
   runtime::{advance_gc, delete_gc_barrier, set_gc_barrier, slot_li},
 };
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -110,7 +110,10 @@ fn runtime_assembles_keyspaces_stores_and_safe_points() -> TestResult {
       },
     )
     .await;
-    assert!(res.is_err(), "non-positive gc ttl must be rejected");
+    assert!(
+      matches!(res, Err(RuntimeError::Config(ref msg)) if msg.contains("gc ttl")),
+      "non-positive gc ttl must be rejected with Config error, got {res:?}"
+    );
     Ok(())
   }))
 }

@@ -104,7 +104,7 @@ async fn async_wal_sync_wal_recovery_and_epoch_fence() {
 
   // Async batch write persisted on explicit flush_wal.
   engine1.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
-  assert!(engine1.flush_wal().await.unwrap().is_some());
+  assert_eq!(engine1.flush_wal().await.unwrap(), Some(2));
 
   // SyncWal write persisted immediately.
   engine1

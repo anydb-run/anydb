@@ -4,7 +4,8 @@ use std::{cell::Cell, error, rc::Rc, time::Duration};
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
-  AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, advisory_lock_key,
+  AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, Error, LockMode, LockReq,
+  advisory_lock_key,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{
@@ -386,13 +387,14 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
     assert!(acquired);
     assert!(manager.session_holds(org_id, db_id, 2));
     assert_eq!(manager.held_cnt(), 1);
-    assert!(
-      manager
-        .catalog()
-        .get_advisory_lock(org_id, db_id, id, budget)
-        .await?
-        .is_some(),
-      "the release must not delete the lease of a later acquisition"
+    let held = manager
+      .catalog()
+      .get_advisory_lock(org_id, db_id, id, budget)
+      .await?
+      .ok_or("the release must not delete the lease of a later acquisition")?;
+    assert_eq!(
+      (held.owner_id, held.kind, held.lock_id),
+      (manager.owner_id(), id.kind, id.value)
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -450,13 +452,14 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
     assert!(!armed.get(), "flush_pending must hit the gate");
     assert!(acquired);
     assert!(manager.session_holds(org_id, db_id, 2));
-    assert!(
-      manager
-        .catalog()
-        .get_advisory_lock(org_id, db_id, id, budget)
-        .await?
-        .is_some(),
-      "flush_pending must not delete the newly acquired durable lease"
+    let held = manager
+      .catalog()
+      .get_advisory_lock(org_id, db_id, id, budget)
+      .await?
+      .ok_or("flush_pending must not delete the newly acquired durable lease")?;
+    assert_eq!(
+      (held.owner_id, held.kind, held.lock_id),
+      (manager.owner_id(), id.kind, id.value)
     );
     assert!(
       !peer
@@ -526,13 +529,14 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
         .is_none(),
       "key_one disconnect release must complete"
     );
-    assert!(
-      manager
-        .catalog()
-        .get_advisory_lock(org_id, db_id, key_two, budget)
-        .await?
-        .is_some(),
-      "key_two must hold its fresh durable lease"
+    let held = manager
+      .catalog()
+      .get_advisory_lock(org_id, db_id, key_two, budget)
+      .await?
+      .ok_or("key_two must hold its fresh durable lease")?;
+    assert_eq!(
+      (held.owner_id, held.kind, held.lock_id),
+      (manager.owner_id(), key_two.kind, key_two.value)
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -554,20 +558,24 @@ fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
     assert!(manager.try_acquire(req, budget).await?);
 
     fail_cnt.set(1);
-    assert!(manager.release(req, budget).await.is_err());
+    assert!(matches!(
+      manager.release(req, budget).await,
+      Err(Error::Kv(KvErr::Unavailable(_)))
+    ));
     assert_eq!(
       manager.held_cnt(),
       1,
       "a failed remote release must keep the local lease so renewal continues"
     );
     assert!(manager.session_holds(org_id, db_id, 1));
-    assert!(
-      manager
-        .catalog()
-        .get_advisory_lock(org_id, db_id, id, budget)
-        .await?
-        .is_some(),
-      "the durable lease survives a failed release"
+    let held = manager
+      .catalog()
+      .get_advisory_lock(org_id, db_id, id, budget)
+      .await?
+      .ok_or("the durable lease survives a failed release")?;
+    assert_eq!(
+      (held.owner_id, held.kind, held.lock_id),
+      (manager.owner_id(), id.kind, id.value)
     );
 
     assert!(manager.release(req, budget).await?);
@@ -610,26 +618,36 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
 
     // The first remote release fails; the second must still be attempted.
     fail_cnt.set(1);
-    assert!(manager.release_all(org_id, db_id, 1, budget).await.is_err());
+    assert!(matches!(
+      manager.release_all(org_id, db_id, 1, budget).await,
+      Err(Error::Kv(KvErr::Unavailable(_)))
+    ));
     assert_eq!(
       manager.held_cnt(),
       1,
       "the failed key keeps its handle while the other key is released"
     );
-    let mut durable = 0_u32;
+    let mut kept = Vec::new();
     for id in [key_a, key_b] {
-      if manager
+      if let Some(held) = manager
         .catalog()
         .get_advisory_lock(org_id, db_id, id, budget)
         .await?
-        .is_some()
       {
-        durable = durable.saturating_add(1);
+        assert_eq!(
+          (held.owner_id, held.kind, held.lock_id),
+          (manager.owner_id(), id.kind, id.value)
+        );
+        kept.push(id);
       }
     }
-    assert_eq!(durable, 1, "exactly the failed key keeps its durable lease");
+    assert_eq!(
+      kept.len(),
+      1,
+      "exactly the failed key keeps its durable lease"
+    );
 
-    assert!(manager.release_all(org_id, db_id, 1, budget).await.is_ok());
+    manager.release_all(org_id, db_id, 1, budget).await?;
     assert_eq!(manager.held_cnt(), 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

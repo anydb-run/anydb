@@ -14,7 +14,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactErr, CompactScheduler, CompactionJobState, GcWatermark, PublishedManifestProof, SstId,
 };
-use anydb_spi_obj::{ObjStore, PutCond};
+use anydb_spi_obj::{ObjErr, ObjStore, PutCond};
 use sst_decode::decode_sst;
 use sst_encode::{SstEntry, encode_sst};
 
@@ -252,18 +252,14 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       .unwrap();
     assert_eq!(report.deleted_sst_li, vec![SstId(9)]);
     assert_eq!(report.kept_cnt, 2);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(1)).unwrap())
-        .await
-        .is_ok()
-    );
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(9)).unwrap())
-        .await
-        .is_err()
-    );
+    let key1 = sst_obj_key(scope, SstId(1)).unwrap();
+    let meta1 = obj.head(&key1).await.unwrap();
+    assert_eq!(meta1.key, key1);
+    assert!(meta1.size_byte > 0);
+    assert!(matches!(
+      obj.head(&sst_obj_key(scope, SstId(9)).unwrap()).await,
+      Err(ObjErr::NotFound)
+    ));
   });
 }
 

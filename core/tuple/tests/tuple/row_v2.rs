@@ -248,8 +248,22 @@ fn rejects_any_single_bit_flip_across_entire_frame() -> TestResult {
         let mut corrupt = frame.clone();
         corrupt[byte_idx] ^= 1 << bit;
         assert!(
-          RowV2::parse(&corrupt, aad).is_err(),
-          "bit {bit} at byte {byte_idx} (len {}) was not rejected",
+          matches!(
+            RowV2::parse(&corrupt, aad),
+            Err(
+              Error::RowVersion(..)
+                | Error::RowFlag(_)
+                | Error::InvalidLength { .. }
+                | Error::InvalidColumnId(_)
+                | Error::ColumnIdTooLarge(..)
+                | Error::ColumnOrder(_)
+                | Error::ChecksumLength(_)
+                | Error::ChecksumHeader(_)
+                | Error::ChecksumMismatch { .. }
+                | Error::UnexpectedEof(_)
+            )
+          ),
+          "bit {bit} at byte {byte_idx} (len {}) was not rejected with structural/checksum error",
           frame.len()
         );
       }

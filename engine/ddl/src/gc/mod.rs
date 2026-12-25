@@ -22,9 +22,7 @@ use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use ordkey::{next_key, prefix_end};
 
-use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations,
-};
+use crate::error::{Error, Result, commit_ddl_mutations, commit_ddl_txn_mutations};
 
 mod advance;
 mod drain;
@@ -286,7 +284,7 @@ impl GcQueue {
     backend: &B,
     budget: TimeoutBudget,
   ) -> Result<Vec<GcTask>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     // One transaction pins every page of the listing to the same snapshot, so
     // a task committed between two pages cannot be skipped by the cursor.
     let txn = backend.begin(deadline).await?;
@@ -408,7 +406,7 @@ impl GcQueue {
     let open_key = gc_task_open_key(keyspace_id, task.org_id, task.task_id);
     let done_key = gc_task_done_key(keyspace_id, task.org_id, task.task_id);
     let lookup_final_key = gc_task_key(keyspace_id, task.drop_ts, task.org_id, task.task_id);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = backend.begin(deadline).await?;
     let mut raw_li = match txn
       .batch_get(
@@ -494,7 +492,7 @@ impl GcQueue {
     observed_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<GcTask> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = backend.begin(deadline).await?;
     let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,

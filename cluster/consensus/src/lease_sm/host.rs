@@ -242,7 +242,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       self_id: SpiNodeId(witness.self_id().0),
       witness,
       lease_sm: LeaseStateMachine::new(),
-      origin_ns: try_now_ns().ok(),
+      origin_ns: None,
       ticket_li: HashMap::new(),
       early_outcomes: VecDeque::new(),
       in_flight_propose: 0,
@@ -367,6 +367,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
             break;
           }
           self.topo_sink.on_config_changed(slot);
+        }
+        ConsensusEvent::Skip { slot } => {
+          if let Err(err) = self.lease_sm.apply_skip_slot(slot) {
+            self.corrupt_err = Some(err);
+            break;
+          }
         }
         ConsensusEvent::Commit(entry) => {
           let key = SpiValueKey {

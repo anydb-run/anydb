@@ -8,6 +8,7 @@ use std::{
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_srv::{
+  Error as SrvError,
   role::{CompiledRoleMask, validate_node_roles},
   server::{
     node::boot_node_obj,
@@ -368,7 +369,13 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
           &stop,
         )
         .await;
-        assert!(res.is_err(), "port conflict must fail KV boot");
+        assert!(
+          matches!(
+            res,
+            Err(SrvError::Io(_) | SrvError::Hio(_) | SrvError::Server(_))
+          ),
+          "port conflict must fail KV boot with bind/server error, got {res:?}"
+        );
         stop.trigger();
         for h in obj_store.1 {
           let _ = h.await;
@@ -380,11 +387,10 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
         validate_node_roles(&chk_cfg, CompiledRoleMask::current(), &[]).expect("chk roles");
       hio::Runtime::new().expect("rt 157chk").block_on(async {
         let stop = Shutdown::new();
+        let chk_res = boot_node_kv(&chk_cfg, chk_roles, 97, 0, None, &stop).await;
         assert!(
-          boot_node_kv(&chk_cfg, chk_roles, 97, 0, None, &stop)
-            .await
-            .is_err(),
-          "failed node 20 must never appear active in witness DATA ring"
+          matches!(chk_res, Err(SrvError::Server(_) | SrvError::Kv(_))),
+          "failed node 20 must never appear active in witness DATA ring, got {chk_res:?}"
         );
         stop.trigger();
       });
@@ -422,7 +428,13 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
           &stop,
         )
         .await;
-        assert!(res.is_err(), "unreachable seed must fail KV boot");
+        assert!(
+          matches!(
+            res,
+            Err(SrvError::Server(_) | SrvError::Hio(_) | SrvError::Io(_))
+          ),
+          "unreachable seed must fail KV boot with server/transport error, got {res:?}"
+        );
         stop.trigger();
         for h in obj_store.1 {
           let _ = h.await;

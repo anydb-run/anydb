@@ -1,8 +1,9 @@
 use std::{path::Path, rc::Rc};
 
+use hio_buf::AlignedBuf;
 use hio_cache::{
-  AlwaysAdmit, BlockKey, BlockKind, CacheHint, DiskCacheErr, HybridCache, HybridCfg, RecoverMode,
-  RegionCache, RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
+  AlwaysAdmit, BlockKey, BlockKind, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg,
+  RecoverMode, RegionCache, RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 use hio_mock::MockDriver;
@@ -60,7 +61,7 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
     let b2 = f2.await.expect("f2 join").expect("b2");
     assert_eq!(&*b1, &payload[0..4096]);
     assert!(
-      Rc::ptr_eq(&b1, &b2),
+      CacheBytes::ptr_eq(&b1, &b2),
       "singleflight followers must share Rc allocation"
     );
     assert_eq!(cache.stats().obj_fetch, 1);
@@ -70,7 +71,7 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
 
     // Zero-copy S3Fifo memory hit returns exact same Rc allocation.
     let hit = cache.fetch_block_rc(b"sst/1", k1).await.expect("mem hit");
-    assert!(Rc::ptr_eq(&b1, &hit));
+    assert!(CacheBytes::ptr_eq(&b1, &hit));
     assert_eq!(cache.stats().mem_hit, 1);
 
     // LowBypass skips both memory and disk tiers without evicting MetaHigh k1.
@@ -423,4 +424,32 @@ fn r2l6_05_throttle_allows_bounded_debt_at_zero_ns_and_computes_retry_ms() {
     retry_ms >= 900,
     "expected ~1000ms debt payback wait, got {retry_ms}"
   );
+}
+
+#[test]
+fn os4_04_aligned_cache_bytes_fetch_is_zero_copy() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/os4_04_aligned_zero_copy", 2, 16 * 1024)
+        .with_direct(false)
+        .with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open");
+    let loader = MemLoader::new(vec![0_u8; 4096], false);
+    let cache = HybridCache::new(16 * 1024, disk, loader);
+    let key = mk_key(404, 0, 4096);
+    let abuf = Rc::new(AlignedBuf::from_slice(&vec![0xab_u8; 4096]));
+    let expected_ptr = abuf.as_ptr();
+    let expected_handle = CacheBytes::Aligned(Rc::clone(&abuf));
+    cache.insert_admitted_bytes(key, CacheBytes::Aligned(abuf), CacheHint::Normal);
+
+    let got = cache.fetch_block_rc(b"obj", key).await.expect("mem hit");
+    assert!(CacheBytes::ptr_eq(&expected_handle, &got));
+    assert_eq!(got.as_ptr(), expected_ptr);
+    assert_eq!(&*got, &[0xab_u8; 4096]);
+  });
 }

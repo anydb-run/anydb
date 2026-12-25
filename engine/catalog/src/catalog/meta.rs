@@ -100,7 +100,7 @@ impl<B: KvStore> Catalog<B> {
     cond: Option<WriteCond>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -176,7 +176,7 @@ impl<B: KvStore> Catalog<B> {
     if old_schema_id == meta.schema_id {
       return self.put_meta_object(kind, meta, budget).await;
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -346,7 +346,7 @@ impl<B: KvStore> Catalog<B> {
     let Some(nk) = direct_name_kind(id.kind) else {
       return self.delete_raw_li(&[key], budget).await;
     };
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let mut mutation_li = vec![CatalogMutation::delete(&key)];
     if let Some(old_raw) = txn.get(&key, deadline).await? {

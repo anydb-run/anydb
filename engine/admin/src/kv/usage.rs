@@ -422,7 +422,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       if !end.is_empty() && cursor >= end {
         break;
       }
-      let deadline = Self::budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let pair_li = self
         .control
         .scan(
@@ -527,7 +527,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       if !end.is_empty() && cursor >= end {
         break;
       }
-      let deadline = Self::budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let pair_li = self
         .control
         .scan(

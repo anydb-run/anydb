@@ -32,7 +32,7 @@ use anydb_srv::{
 use hio::{current_net_core, spawn_local, time::sleep};
 use hio_chan::mpmc;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
-use hio_rpc::{CallOpts, RpcClient};
+use hio_rpc::{CallOpts, RpcClient, RpcErr};
 
 use crate::common::{
   RoleCfgOpts, WireSyncTuple, admin_token, assert_witness_members_unchanged, free_peer_block,
@@ -351,9 +351,21 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
 
       // Connection isolation on same NodeId(11) + same socket p11: old_conn_11 fails, new_conn_11 works.
       let old_conn_get = old_conn_11.unary_with_opts::<_, KvGetResp>(SVC_KV, M_GET, &KvGetReq { shard_id: target_sid, epoch: Some(old_epoch), key: k_target.clone() }, CallOpts::default().with_timeout(Duration::from_millis(800))).await;
-      assert!(old_conn_get.is_err(), "old connection must fail after rejoin: {old_conn_get:?}");
+      assert!(
+        matches!(
+          old_conn_get,
+          Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Timeout)
+        ),
+        "old connection must fail after rejoin: {old_conn_get:?}"
+      );
       let old_conn_topo = old_conn_11.unary_with_opts::<_, WireSyncTuple>(SVC_TOPO, M_TOPO_SNAPSHOT, &(0_u64, 0_u64), CallOpts::default().with_timeout(Duration::from_millis(800))).await;
-      assert!(old_conn_topo.is_err(), "old topo connection must fail after rejoin: {old_conn_topo:?}");
+      assert!(
+        matches!(
+          old_conn_topo,
+          Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Timeout)
+        ),
+        "old topo connection must fail after rejoin: {old_conn_topo:?}"
+      );
 
       let new_ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 23))).expect("new ep");
       let new_conn_11 = RpcClient::new(new_ep.connect(p11).await.expect("new conn 11"));

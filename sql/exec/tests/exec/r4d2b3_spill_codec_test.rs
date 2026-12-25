@@ -63,10 +63,16 @@ fn round_trip_keeps_text_bytea_vector_and_numeric() {
     SqlType::Numeric,
   ];
   let chunk = DataChunk::from_row_iter(col_ty.to_vec(), row_li.clone()).expect("chunk builds");
-  assert!(chunk.decimal_lane(3).is_some());
+  assert_eq!(
+    chunk.decimal_lane(3).map(<[SqlDecimal]>::len),
+    Some(row_li.len())
+  );
   let raw = encode_chunk_range(&col_ty, &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let back = decode_chunk(&col_ty, &raw, row_li.len()).expect("decoding succeeds");
-  assert!(back.decimal_lane(3).is_some());
+  assert_eq!(
+    back.decimal_lane(3).map(<[SqlDecimal]>::len),
+    Some(row_li.len())
+  );
   assert_eq!(back.row_iter().collect::<Vec<_>>(), row_li);
 }
 
@@ -85,7 +91,8 @@ fn trailing_byte_after_the_last_row_is_rejected() {
   };
   assert_eq!(reason, "trailing bytes after the last row");
   // The unpadded payload still decodes, so the check only rejects residue.
-  assert!(decode_chunk(&[SqlType::Int8], &raw, row_li.len()).is_ok());
+  let decoded = decode_chunk(&[SqlType::Int8], &raw, row_li.len()).expect("unpadded");
+  assert_eq!(decoded.row_iter().collect::<Vec<_>>(), row_li);
 }
 
 #[test]
@@ -95,7 +102,10 @@ fn truncated_payload_is_rejected() {
   let raw =
     encode_chunk_range(&[SqlType::Text], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let cut = &raw[..raw.len() - 1];
-  assert!(decode_chunk(&[SqlType::Text], cut, row_li.len()).is_err());
+  assert!(matches!(
+    decode_chunk(&[SqlType::Text], cut, row_li.len()),
+    Err(Error::CorruptSpill(_))
+  ));
 }
 
 #[test]
@@ -106,7 +116,10 @@ fn header_row_count_above_the_payload_is_rejected() {
     encode_chunk_range(&[SqlType::Int8], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   // Overwrite the header row count from one to two.
   raw[4..8].copy_from_slice(&2u32.to_le_bytes());
-  assert!(decode_chunk(&[SqlType::Int8], &raw, 2).is_err());
+  assert!(matches!(
+    decode_chunk(&[SqlType::Int8], &raw, 2),
+    Err(Error::CorruptSpill(_))
+  ));
 }
 
 #[test]
@@ -116,7 +129,10 @@ fn vector_dimension_overrunning_the_payload_is_rejected() {
   let mut body = vec![2u8]; // TAG_VECTOR
   body.extend_from_slice(&4u32.to_le_bytes());
   let raw = raw_with(1, 1, &body);
-  assert!(decode_chunk(&[SqlType::Vector], &raw, 1).is_err());
+  assert!(matches!(
+    decode_chunk(&[SqlType::Vector], &raw, 1),
+    Err(Error::CorruptSpill(_))
+  ));
 }
 
 #[test]

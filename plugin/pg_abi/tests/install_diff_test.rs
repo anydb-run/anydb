@@ -144,8 +144,18 @@ fn dropping_a_native_extension_removes_every_recorded_overload() {
       require_li: Vec::new(),
     })
     .expect("record installed extension");
-  assert!(registry.resolve_func("poly", 1).is_some());
-  assert!(registry.resolve_func("poly", 2).is_some());
+  assert_eq!(
+    registry
+      .resolve_func("poly", 1)
+      .map(|f| f.arg_ty_li.as_ref()),
+    Some(&[SqlType::Text][..])
+  );
+  assert_eq!(
+    registry
+      .resolve_func("poly", 2)
+      .map(|f| f.arg_ty_li.as_ref()),
+    Some(&[SqlType::Int4, SqlType::Int4][..])
+  );
 
   registry
     .drop_extension("poly_ext", false)

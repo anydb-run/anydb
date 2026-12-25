@@ -36,11 +36,11 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     let removed = state_entry_at(&kv, &spec)
       .await?
       .ok_or(Error::CorruptEntry("missing graph entry"))?;
-    assert!(
-      kv.get(&spec.vector_key(removed)?, None, None)
-        .await?
-        .is_some()
-    );
+    let removed_vec = kv
+      .get(&spec.vector_key(removed)?, None, None)
+      .await?
+      .expect("removed entry must have vector row before tombstone");
+    assert!(!removed_vec.is_empty());
 
     index
       .mark_tombstone(removed, TimeoutBudget::empty())
@@ -61,9 +61,10 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     let leftover = pair_li.iter().any(|pair| pair.key.ends_with(&node_bytes));
     assert!(!leftover, "tombstoned node rows were not cleaned");
 
-    let entry = state_entry_at(&kv, &spec).await?;
-    assert_ne!(entry, Some(removed));
-    assert!(entry.is_some(), "entry was not migrated to a live node");
+    let entry = state_entry_at(&kv, &spec)
+      .await?
+      .expect("entry was not migrated to a live node");
+    assert_ne!(entry, removed);
 
     let found = index
       .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())

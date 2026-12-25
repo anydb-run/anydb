@@ -557,3 +557,6 @@ fn correlated_quantified_any_all_scans_inner_once_with_3vl() -> TestResult {
 
 #[path = "r7d20_decorrelate/scalar_agg.rs"]
 mod scalar_agg;
+
+#[path = "r7d20_decorrelate/scalar_agg_overflow.rs"]
+mod scalar_agg_overflow;

@@ -112,6 +112,13 @@ impl<S: ObjStore, P: ObjStore> ObjStore for SlotStore<S, P> {
     }
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self {
+      Self::Drive(s) => s.delete_if_version(key, expected_version).await,
+      Self::Pool(p) => p.delete_if_version(key, expected_version).await,
+    }
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     match self {
       Self::Drive(s) => s.list_page(req).await,

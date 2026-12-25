@@ -1,7 +1,7 @@
 //! Per-core execution loop for non-PostgreSQL server topologies.
 
 use core::{result::Result as CoreResult, time::Duration};
-use std::{path::PathBuf, rc::Rc};
+use std::rc::Rc;
 
 use anydb_net::Shutdown;
 use anydb_runtime::RuntimeMetric;
@@ -21,7 +21,7 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   reload::{ReloadHandle, arm_reload_watcher, spawn_core_drain_agent},
-  role::{ResolvedRoles, install_raw_dev_cache},
+  role::{RawDevCache, ResolvedRoles},
   server::{
     admin_uds::BootGate,
     bootstrap::{
@@ -42,7 +42,7 @@ pub(super) struct GenericCoreArgs {
   pub(super) node_id: u32,
   pub(super) coord: CoreCoordRoute,
   pub(super) external_rx: MAsyncRx<mpmc::Null>,
-  pub(super) raw_dev_cache: Vec<(PathBuf, bool)>,
+  pub(super) raw_dev_cache: RawDevCache,
   pub(super) mesh: MeshHandle,
   pub(super) preloaded: ServicePreload,
 }
@@ -93,7 +93,6 @@ pub(super) async fn drive_generic_core(
       "cron role requested without role-cron compiled",
     ));
   }
-  install_raw_dev_cache(&raw_dev_cache);
   let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()))
     .with_worker_cnt(actual_cnt);
   let scope = Rc::new(ModuleScope::new());
@@ -152,7 +151,8 @@ pub(super) async fn drive_generic_core(
       core_idx: ctx.core_idx,
       stop: &stop,
     };
-    let node_obj = ObjHandle::boot(core_boot, &mut handle_li).await?;
+    let node_obj =
+      ObjHandle::boot_with_cache(core_boot, Some(&raw_dev_cache), &mut handle_li).await?;
     mesh.boot_witness(core_boot, &mut handle_li).await?;
     let node_kv = KvHandle::boot(core_boot, &node_obj, &mesh, &mut handle_li).await?;
 
@@ -161,7 +161,14 @@ pub(super) async fn drive_generic_core(
       false
     } else if ctx.core_idx == 0 {
       let ok = node_kv
-        .wait_bootstrap(&worker_cfg, &boot_gate, &stop, reload_handle.as_ref())
+        .wait_bootstrap(
+          &worker_cfg,
+          &boot_gate,
+          &stop,
+          reload_handle.as_ref(),
+          &node_obj,
+          &preloaded,
+        )
         .await?;
       broadcast_boot(&boot_tx_li, ok);
       ok

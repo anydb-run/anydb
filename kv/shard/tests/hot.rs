@@ -1,4 +1,4 @@
-use anydb_kv_shard::{HotCfg, HotTracker};
+use anydb_kv_shard::{HotCfg, HotTracker, ShardErr};
 
 #[test]
 fn winner_matches_rank_across_expiry_and_tie() {
@@ -67,18 +67,24 @@ fn random_prefix_flood_stays_strictly_bounded() {
 
 #[test]
 fn zero_window_or_prefix_len_is_rejected() {
+  let err_win = HotTracker::try_new(HotCfg {
+    window_ms: 0,
+    ..HotCfg::default()
+  })
+  .err()
+  .expect("zero window_ms must fail");
   assert!(
-    HotTracker::try_new(HotCfg {
-      window_ms: 0,
-      ..HotCfg::default()
-    })
-    .is_err()
+    matches!(err_win, ShardErr::InvalidCfg(ref msg) if msg.contains("window_ms")),
+    "unexpected error for window_ms=0: {err_win:?}"
   );
+  let err_prefix = HotTracker::try_new(HotCfg {
+    prefix_len: 0,
+    ..HotCfg::default()
+  })
+  .err()
+  .expect("zero prefix_len must fail");
   assert!(
-    HotTracker::try_new(HotCfg {
-      prefix_len: 0,
-      ..HotCfg::default()
-    })
-    .is_err()
+    matches!(err_prefix, ShardErr::InvalidCfg(ref msg) if msg.contains("prefix_len")),
+    "unexpected error for prefix_len=0: {err_prefix:?}"
   );
 }

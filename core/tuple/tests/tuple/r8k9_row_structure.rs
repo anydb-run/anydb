@@ -117,7 +117,13 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   ));
   let mut bad_end = encoded;
   bad_end[13..15].copy_from_slice(&2_u16.to_le_bytes());
-  assert!(RowV2::parse(&bad_end, aad).is_err());
+  assert!(matches!(
+    RowV2::parse(&bad_end, aad),
+    Err(Error::InvalidLength {
+      kind: "row payload",
+      ..
+    })
+  ));
 
   // Big plain row regressing offset: header(6) | three u32 ids |
   // three u32 offsets | values.

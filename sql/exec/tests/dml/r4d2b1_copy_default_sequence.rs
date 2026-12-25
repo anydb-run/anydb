@@ -135,7 +135,13 @@ fn copy_from_binary_bytea_octal_escape_round_trip() -> TestResult {
 
     // A text column keeps the strict validation.
     let rejected = parse_copy(b"\\377\n", CopyFormat::Text, &[SqlType::Text]);
-    assert!(rejected.is_err(), "text fields still reject invalid UTF-8");
+    assert!(
+      matches!(
+        rejected,
+        Err(anydb_exec::Error::Invalid("COPY payload is not UTF-8"))
+      ),
+      "text fields still reject invalid UTF-8"
+    );
 
     // The executor path stores the binary payload end to end.
     let cluster = MockKvCluster::new();

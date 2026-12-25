@@ -18,6 +18,7 @@ use crate::{
 
 pub mod admin_uds;
 pub mod bootstrap;
+pub mod engine_hub;
 mod generic;
 pub(crate) mod hook;
 #[cfg(any(

@@ -5,10 +5,11 @@ use std::error;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
-  Catalog, CatalogNameKind, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, MetaObjectKey,
-  db_name_key, meta_name_key,
+  Catalog, CatalogNameKind, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject,
+  MetaObjectKey, db_name_key, is_cas_conflict, meta_name_key,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvErr;
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
@@ -102,12 +103,18 @@ fn r10k19_concurrent_database_create_same_name_has_one_winner() -> TestResult {
       cat_b.register_database(org_id, &meta_b, None, budget),
     )
     .await;
-    assert_eq!(
-      usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
-      1,
-      "exactly one concurrent database creator must win"
-    );
-    let winner_id = if res_a.is_ok() { 2_u64 } else { 3_u64 };
+    let winner_id = match (res_a, res_b) {
+      (Ok(()), Err(Error::DatabaseExists { .. })) => 2_u64,
+      (Err(Error::DatabaseExists { .. }), Ok(())) => 3_u64,
+      (left, right) => {
+        return Err(
+          format!(
+            "expected one database winner and DatabaseExists loser, got {left:?} / {right:?}"
+          )
+          .into(),
+        );
+      }
+    };
     assert_eq!(
       cat_a
         .get_raw(&db_name_key(org_id.get(), "app"), budget)
@@ -162,8 +169,14 @@ fn r10k19_seeded_database_public_name_key_resists_duplicate_schema() -> TestResu
     )
     .await;
     assert!(
-      res_a.is_err() && res_b.is_err(),
-      "seeded public schema name must reject every concurrent duplicate"
+      matches!(
+        (&res_a, &res_b),
+        (
+          Err(Error::Kv(KvErr::AlreadyExists)),
+          Err(Error::Kv(KvErr::AlreadyExists))
+        )
+      ),
+      "seeded public schema name must reject every concurrent duplicate: {res_a:?} / {res_b:?}"
     );
     assert_eq!(
       cat_a
@@ -207,12 +220,16 @@ fn r10k19_concurrent_schema_create_same_name_has_one_winner() -> TestResult {
       cat_b.register_schema(&schema_b, budget),
     )
     .await;
-    assert_eq!(
-      usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
-      1,
-      "exactly one concurrent schema creator must win"
-    );
-    let winner_id = if res_a.is_ok() { 3_u64 } else { 4_u64 };
+    let winner_id = match (res_a, res_b) {
+      (Ok(()), Err(Error::Kv(err))) if is_cas_conflict(&err) => 3_u64,
+      (Err(Error::Kv(err)), Ok(())) if is_cas_conflict(&err) => 4_u64,
+      (left, right) => {
+        return Err(
+          format!("expected one schema creator winner and one CAS loser, got {left:?} / {right:?}")
+            .into(),
+        );
+      }
+    };
     let loser_id = if winner_id == 3 { 4_u64 } else { 3_u64 };
     assert_eq!(
       cat_a
@@ -271,15 +288,15 @@ fn r10k19_concurrent_schema_rename_same_target_has_one_winner() -> TestResult {
       cat_b.update_schema(&rename_b, budget),
     )
     .await;
-    assert_eq!(
-      usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
-      1,
-      "exactly one concurrent schema rename must win the target name"
-    );
-    let (winner_id, winner_old, loser_id, loser_old) = if res_a.is_ok() {
-      (3_u64, "s1", 4_u64, "s2")
-    } else {
-      (4_u64, "s2", 3_u64, "s1")
+    let (winner_id, winner_old, loser_id, loser_old) = match (res_a, res_b) {
+      (Ok(()), Err(Error::Kv(err))) if is_cas_conflict(&err) => (3_u64, "s1", 4_u64, "s2"),
+      (Err(Error::Kv(err)), Ok(())) if is_cas_conflict(&err) => (4_u64, "s2", 3_u64, "s1"),
+      (left, right) => {
+        return Err(
+          format!("expected one schema rename winner and one CAS loser, got {left:?} / {right:?}")
+            .into(),
+        );
+      }
     };
     assert_eq!(
       cat_a
@@ -360,16 +377,18 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
       .put_named_meta_object(CatalogNameKind::Routine, "f", &routine, None, budget)
       .await?;
     assert!(
-      catalog
-        .put_named_meta_object(
-          CatalogNameKind::Routine,
-          "f",
-          &object_meta(org_id, db_id, schema_id, 8, "f"),
-          None,
-          budget,
-        )
-        .await
-        .is_err(),
+      matches!(
+        catalog
+          .put_named_meta_object(
+            CatalogNameKind::Routine,
+            "f",
+            &object_meta(org_id, db_id, schema_id, 8, "f"),
+            None,
+            budget,
+          )
+          .await,
+        Err(Error::Kv(KvErr::AlreadyExists))
+      ),
       "named metadata create must reject a duplicate index name"
     );
     assert_eq!(
@@ -393,16 +412,18 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
       .put_named_meta_object(CatalogNameKind::Routine, "g", &other, None, budget)
       .await?;
     assert!(
-      catalog
-        .put_named_meta_object(
-          CatalogNameKind::Routine,
-          "f",
-          &object_meta(org_id, db_id, schema_id, 9, "f"),
-          None,
-          budget,
-        )
-        .await
-        .is_err(),
+      matches!(
+        catalog
+          .put_named_meta_object(
+            CatalogNameKind::Routine,
+            "f",
+            &object_meta(org_id, db_id, schema_id, 9, "f"),
+            None,
+            budget,
+          )
+          .await,
+        Err(Error::Kv(KvErr::AlreadyExists))
+      ),
       "named metadata rename must reject a target owned by another object"
     );
     assert_eq!(
@@ -417,7 +438,7 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
         .map(|meta| meta.object_id),
       Some(9)
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_raw(
           &meta_name_key(
@@ -429,8 +450,8 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
           ),
           budget,
         )
-        .await?
-        .is_some()
+        .await?,
+      Some(7_u64.to_be_bytes().to_vec())
     );
 
     catalog
@@ -500,10 +521,16 @@ fn r10k19_concurrent_schema_drop_and_view_move_keep_name_and_rows_consistent() -
       cat_b.move_meta_object(MetaKind::View, src_schema, &moved, budget),
     )
     .await;
-    assert!(
-      drop_res.is_ok() || move_res.is_ok(),
-      "one racing catalog writer must make progress"
-    );
+    let move_won = match (drop_res, move_res) {
+      (Ok(()), Ok(())) => true,
+      (Err(Error::Kv(err)), Ok(())) if is_cas_conflict(&err) => true,
+      (Ok(()), Err(Error::SchemaNotFound { .. } | Error::Kv(_))) => false,
+      (left, right) => {
+        return Err(
+          format!("unexpected schema-drop vs move race outcome: {left:?} / {right:?}").into(),
+        );
+      }
+    };
     assert!(
       cat_a
         .get_view(org_id, db_id, src_schema, 7, budget)
@@ -539,7 +566,7 @@ fn r10k19_concurrent_schema_drop_and_view_move_keep_name_and_rows_consistent() -
         budget,
       )
       .await?;
-    if move_res.is_ok() {
+    if move_won {
       assert_eq!(dst_name, Some(7_u64.to_be_bytes().to_vec()));
       assert_eq!(
         cat_a
@@ -595,10 +622,16 @@ fn r10k19_db_named_move_requires_existing_name_and_survives_concurrent_delete() 
       cat_b.move_db_named_meta_object(CatalogNameKind::Extension, src_schema, &moved, budget),
     )
     .await;
-    assert!(
-      delete_res.is_ok() || move_res.is_ok(),
-      "one racing database-scoped writer must make progress"
-    );
+    let move_won = match (delete_res, move_res) {
+      (Ok(()), Ok(())) => true,
+      (Err(Error::Kv(err)), Ok(())) if is_cas_conflict(&err) => true,
+      (Ok(()), Err(Error::Kv(err))) if is_cas_conflict(&err) => false,
+      (left, right) => {
+        return Err(
+          format!("unexpected db-named delete vs move race outcome: {left:?} / {right:?}").into(),
+        );
+      }
+    };
     let name_raw = cat_a
       .get_raw(
         &meta_name_key(
@@ -611,7 +644,7 @@ fn r10k19_db_named_move_requires_existing_name_and_survives_concurrent_delete() 
         budget,
       )
       .await?;
-    if move_res.is_ok() {
+    if move_won {
       let mut want = [0_u8; 16];
       want[..8].copy_from_slice(&dst_schema.get().to_be_bytes());
       want[8..].copy_from_slice(&10_u64.to_be_bytes());
@@ -639,10 +672,12 @@ fn r10k19_db_named_move_requires_existing_name_and_survives_concurrent_delete() 
 
     // A stale second move from the old schema cannot overwrite the destination.
     assert!(
-      cat_a
-        .move_db_named_meta_object(CatalogNameKind::Extension, src_schema, &moved, budget)
-        .await
-        .is_err(),
+      matches!(
+        cat_a
+          .move_db_named_meta_object(CatalogNameKind::Extension, src_schema, &moved, budget)
+          .await,
+        Err(Error::Kv(KvErr::KeyNotFound))
+      ),
       "stale source move must fail"
     );
     Ok(())

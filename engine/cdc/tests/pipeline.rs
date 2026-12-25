@@ -300,11 +300,10 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
       Err(Error::Sql(SqlErr::ReplFail(_)))
     ));
     assert_eq!(pipeline.spill_cnt(), 1);
+    let emitted = pipeline.emit(&mut sink, TimeoutBudget::empty()).await?;
     assert!(
-      pipeline
-        .emit(&mut sink, TimeoutBudget::empty())
-        .await?
-        .is_some()
+      matches!(emitted, Some((ts, None)) if ts > Tso::ZERO),
+      "retry after sink error must emit batch with positive tso: {emitted:?}"
     );
     assert_eq!(pipeline.spill_cnt(), 0);
     assert_eq!(sink.key_li, vec![key]);

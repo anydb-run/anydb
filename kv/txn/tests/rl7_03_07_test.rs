@@ -12,9 +12,10 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::{
-  IntentOp, IntentRecord, LsmKvStore, PessAcquireCtx, PessLockClock, PessLockMgr, PessTryAcquire,
-  PrepareItem, PrepareReq, encode_intent_key, encode_intent_record, find_blocking_intent_in_window,
-  participant_prepare, scan_intents_page,
+  IntentOp, IntentReadAction, IntentRecord, LsmKvStore, PessAcquireCtx, PessLockClock, PessLockMgr,
+  PessTryAcquire, PrepareItem, PrepareReq, check_intent_for_read, encode_intent_key,
+  encode_intent_record, find_blocking_intent_in_window, participant_commit, participant_prepare,
+  participant_prepare_with_gate, scan_intents_page,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteOp};
@@ -215,6 +216,121 @@ async fn rl7_03_lsm_kv_store_scan_ignores_tail_locks_and_bounds_intent_pages() {
 }
 
 #[hio::test]
+async fn rl7_07_isolated_key_gates_do_not_block_independent_stores_on_same_shard_id() {
+  let now_ms = Rc::new(Cell::new(1_000));
+  let (dir_a, store_a) = open_store("gate-iso-a", 1, Rc::clone(&now_ms)).await;
+  let (dir_b, store_b) = open_store("gate-iso-b", 1, Rc::clone(&now_ms)).await;
+
+  let shard_id = store_a.shard(0).unwrap().shard_id();
+  assert_eq!(shard_id, store_b.shard(0).unwrap().shard_id());
+
+  // Hold exclusive key gate on `store_a` for `shared_key`.
+  let _guard_a = store_a
+    .key_gates()
+    .acquire_key_gate_li(shard_id, &[b"shared_key".to_vec()])
+    .await;
+
+  // `store_b` on the exact same thread and shard_id must acquire its own gate & commit without blocking.
+  let fence_b = store_b.shard_fence(b"shared_key").unwrap();
+  let mut txn_b = store_b.begin(None).await.unwrap();
+  txn_b
+    .put(b"shared_key".to_vec(), b"val_b".to_vec())
+    .unwrap();
+  txn_b.commit(&[fence_b], None).await.unwrap();
+  assert_eq!(
+    store_b.get(b"shared_key", None, None).await.unwrap(),
+    Some(b"val_b".to_vec())
+  );
+
+  drop(_guard_a);
+  drop(store_a);
+  drop(store_b);
+  let _ = fs::remove_dir_all(&dir_a);
+  let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[hio::test]
+async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
+  let now_ms = Rc::new(Cell::new(1_000));
+  let (dir, store) = open_store("sf12-compact", 1, Rc::clone(&now_ms)).await;
+  let shard = store.shard(0).unwrap().clone();
+  let clock = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now_ms)), 5_000).unwrap());
+
+  let start_ts = clock.now().unwrap();
+  let primary_key = b"primary_route_key_0123456789abcdef".to_vec();
+  participant_prepare(
+    &shard,
+    &clock,
+    PrepareReq {
+      txn_id: 901,
+      start_ts,
+      primary_key: primary_key.clone(),
+      is_primary: false,
+      lock_ttl_ms: 5_000,
+      item_li: vec![
+        PrepareItem {
+          key: b"sec_k1".to_vec(),
+          op: WriteOp::Put(b"v1".to_vec()),
+          cond: WriteCond::None,
+          txn_source: 0,
+          conflict_ts: start_ts,
+        },
+        PrepareItem {
+          key: b"sec_k2".to_vec(),
+          op: WriteOp::Put(b"v2".to_vec()),
+          cond: WriteCond::None,
+          txn_source: 0,
+          conflict_ts: start_ts,
+        },
+      ],
+    },
+  )
+  .await
+  .unwrap();
+
+  // Stored intent value must be compact (40B fixed header + 2B val, zero duplicated primary_key).
+  let raw_intent = shard
+    .get(&encode_intent_key(b"sec_k1"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(raw_intent.len(), 40 + 2);
+
+  // `check_intent_for_read` and `scan_intents_page` still recover the full `primary_key` from `TxnRecord`.
+  let read_ts = clock.now().unwrap();
+  let IntentReadAction::Resolve(resolved) = check_intent_for_read(&shard, b"sec_k1", read_ts)
+    .await
+    .unwrap()
+  else {
+    panic!("expected Resolve intent");
+  };
+  assert_eq!(resolved.primary_key, primary_key);
+  let (page, has_more) = scan_intents_page(&shard, b"sec_k", b"sec_z", false, 8)
+    .await
+    .unwrap();
+  assert!(!has_more);
+  assert_eq!(page.len(), 2);
+  assert_eq!(page[0].1.primary_key, primary_key);
+  assert_eq!(page[1].1.primary_key, primary_key);
+
+  let commit_ts = clock.now().unwrap();
+  participant_commit(&shard, &clock, 901, start_ts, commit_ts)
+    .await
+    .unwrap();
+  assert_eq!(
+    store.get(b"sec_k1", Some(commit_ts), None).await.unwrap(),
+    Some(b"v1".to_vec())
+  );
+  assert_eq!(
+    store.get(b"sec_k2", Some(commit_ts), None).await.unwrap(),
+    Some(b"v2".to_vec())
+  );
+
+  drop(store);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
 async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expired_locks() {
   let now_ms = Rc::new(Cell::new(1_000));
   let (dir, store) = open_store("key-gate", 1, Rc::clone(&now_ms)).await;
@@ -234,10 +350,11 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
     let commit_ts2 = HlcTs::new(start_ts.physical_ms + 1, start_ts.logical + 1);
     let shard2 = shard.clone();
     let clock2 = Rc::clone(&clock);
+    let gate2 = store.key_gates().clone();
     let key2 = key.clone();
     let f1 = spawn_local(async move { t1.commit(&[fence], None).await });
     let f2 = spawn_local(async move {
-      PrepareReq::single_commit(
+      PrepareReq::single_commit_with_gate(
         &shard2,
         &clock2,
         start_ts,
@@ -249,6 +366,7 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
           txn_source: 0,
           conflict_ts: start_ts,
         }],
+        &gate2,
       )
       .await
     });
@@ -277,10 +395,11 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
 
     let shard2 = shard.clone();
     let clock2 = Rc::clone(&clock);
+    let gate2 = store.key_gates().clone();
     let key2 = key.clone();
     let f1 = spawn_local(async move { t1.commit(&[fence], None).await });
     let f2 = spawn_local(async move {
-      participant_prepare(
+      participant_prepare_with_gate(
         &shard2,
         &clock2,
         PrepareReq {
@@ -297,6 +416,7 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
             conflict_ts: start_ts,
           }],
         },
+        &gate2,
       )
       .await
     });
@@ -343,6 +463,121 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
     .try_reserve_exclusive_sorted(2, &[b"ttl_key".to_vec()], b"ttl_key")
     .unwrap();
   assert_eq!(lock_mgr.active_lock_cnt(), 1);
+
+  drop(store);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn rl7_07_isolated_key_gates_do_not_block_independent_stores_on_same_shard_id() {
+  let now_ms = Rc::new(Cell::new(1_000));
+  let (dir_a, store_a) = open_store("gate-iso-a", 1, Rc::clone(&now_ms)).await;
+  let (dir_b, store_b) = open_store("gate-iso-b", 1, Rc::clone(&now_ms)).await;
+
+  let shard_id = store_a.shard(0).unwrap().shard_id();
+  assert_eq!(shard_id, store_b.shard(0).unwrap().shard_id());
+
+  // Hold exclusive key gate on `store_a` for `shared_key`.
+  let _guard_a = store_a
+    .key_gates()
+    .acquire_key_gate_li(shard_id, &[b"shared_key".to_vec()])
+    .await;
+
+  // `store_b` on the exact same thread and shard_id must acquire its own gate & commit without blocking.
+  let fence_b = store_b.shard_fence(b"shared_key").unwrap();
+  let mut txn_b = store_b.begin(None).await.unwrap();
+  txn_b
+    .put(b"shared_key".to_vec(), b"val_b".to_vec())
+    .unwrap();
+  txn_b.commit(&[fence_b], None).await.unwrap();
+  assert_eq!(
+    store_b.get(b"shared_key", None, None).await.unwrap(),
+    Some(b"val_b".to_vec())
+  );
+
+  drop(_guard_a);
+  drop(store_a);
+  drop(store_b);
+  let _ = fs::remove_dir_all(&dir_a);
+  let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[hio::test]
+async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
+  let now_ms = Rc::new(Cell::new(1_000));
+  let (dir, store) = open_store("sf12-compact", 1, Rc::clone(&now_ms)).await;
+  let shard = store.shard(0).unwrap().clone();
+  let clock = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now_ms)), 5_000).unwrap());
+
+  let start_ts = clock.now().unwrap();
+  let primary_key = b"primary_route_key_0123456789abcdef".to_vec();
+  participant_prepare(
+    &shard,
+    &clock,
+    PrepareReq {
+      txn_id: 901,
+      start_ts,
+      primary_key: primary_key.clone(),
+      is_primary: false,
+      lock_ttl_ms: 5_000,
+      item_li: vec![
+        PrepareItem {
+          key: b"sec_k1".to_vec(),
+          op: WriteOp::Put(b"v1".to_vec()),
+          cond: WriteCond::None,
+          txn_source: 0,
+          conflict_ts: start_ts,
+        },
+        PrepareItem {
+          key: b"sec_k2".to_vec(),
+          op: WriteOp::Put(b"v2".to_vec()),
+          cond: WriteCond::None,
+          txn_source: 0,
+          conflict_ts: start_ts,
+        },
+      ],
+    },
+  )
+  .await
+  .unwrap();
+
+  // Stored intent value must be compact (40B fixed header + 2B val, zero duplicated primary_key).
+  let raw_intent = shard
+    .get(&encode_intent_key(b"sec_k1"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(raw_intent.len(), 40 + 2);
+
+  // `check_intent_for_read` and `scan_intents_page` still recover the full `primary_key` from `TxnRecord`.
+  let read_ts = clock.now().unwrap();
+  let IntentReadAction::Resolve(resolved) = check_intent_for_read(&shard, b"sec_k1", read_ts)
+    .await
+    .unwrap()
+  else {
+    panic!("expected Resolve intent");
+  };
+  assert_eq!(resolved.primary_key, primary_key);
+  let (page, has_more) = scan_intents_page(&shard, b"sec_k", b"sec_z", false, 8)
+    .await
+    .unwrap();
+  assert!(!has_more);
+  assert_eq!(page.len(), 2);
+  assert_eq!(page[0].1.primary_key, primary_key);
+  assert_eq!(page[1].1.primary_key, primary_key);
+
+  let commit_ts = clock.now().unwrap();
+  participant_commit(&shard, &clock, 901, start_ts, commit_ts)
+    .await
+    .unwrap();
+  assert_eq!(
+    store.get(b"sec_k1", Some(commit_ts), None).await.unwrap(),
+    Some(b"v1".to_vec())
+  );
+  assert_eq!(
+    store.get(b"sec_k2", Some(commit_ts), None).await.unwrap(),
+    Some(b"v2".to_vec())
+  );
 
   drop(store);
   let _ = fs::remove_dir_all(&dir);

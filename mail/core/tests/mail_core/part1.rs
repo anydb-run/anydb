@@ -321,12 +321,13 @@ fn ancestor_management_and_cascade_release_global_domain_index() {
       .await
       .expect("cascade purge");
     assert!(removed >= 3);
-    assert!(
+    assert_eq!(
       plane
         .get_domain(retiring, domain3.domain_id)
         .await
         .expect("get")
-        .is_none()
+        .map(|d| d.domain_id),
+      None
     );
     let next = tenant(6);
     let (domain4, _) = plane
@@ -595,12 +596,24 @@ fn routes_outbox_infra_and_system_table_projection() {
       .add_pool_member(tenant_id, &member)
       .await
       .expect("member");
-    assert!(
-      plane
-        .get_pool_member(tenant_id, pool.pool_id, 1, 4, &[198, 51, 100, 10])
-        .await
-        .expect("get member")
-        .is_some()
+    let loaded_member = plane
+      .get_pool_member(tenant_id, pool.pool_id, 1, 4, &[198, 51, 100, 10])
+      .await
+      .expect("get member")
+      .expect("member exists");
+    assert_eq!(
+      (
+        loaded_member.pool_id,
+        loaded_member.host_id,
+        loaded_member.weight,
+        loaded_member.enabled
+      ),
+      (
+        member.pool_id,
+        member.host_id,
+        member.weight,
+        member.enabled
+      )
     );
     let prefix = v6pool::Prefix64::from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0]);
     let lease = plane
@@ -617,22 +630,39 @@ fn routes_outbox_infra_and_system_table_projection() {
       .expect("lease");
     assert_eq!(loaded_lease.ipv6_addr, lease.ipv6_addr);
     assert_eq!(MAIL_SCHEMA_LI.len(), 23);
-    assert!(
+    assert_eq!(
       plane
         .rel()
         .static_schema(sys_table_id::MAIL_CNAME_BASE)
-        .is_some()
+        .expect("MAIL_CNAME_BASE schema registered")
+        .table_id,
+      sys_table_id::MAIL_CNAME_BASE
     );
     for table_raw in 32u64..=52 {
       let table = TableId::new(table_raw);
-      assert!(plane.rel().static_schema(table).is_some());
+      assert_eq!(
+        plane
+          .rel()
+          .static_schema(table)
+          .expect("mail table schema registered")
+          .table_id,
+        table
+      );
     }
-    assert!(
+    assert_eq!(
       plane
         .rel()
         .static_schema(sys_table_id::MAIL_ALLOC)
-        .is_some()
+        .expect("MAIL_ALLOC schema registered")
+        .table_id,
+      sys_table_id::MAIL_ALLOC
     );
-    assert!(plane.rel().static_schema(sys_table_id::PRINCIPAL).is_none());
+    assert_eq!(
+      plane
+        .rel()
+        .static_schema(sys_table_id::PRINCIPAL)
+        .map(|s| s.table_id),
+      None
+    );
   });
 }

@@ -1,6 +1,6 @@
 //! Shared bracketed vector text parsing.
 
-use anydb_base::{VectorBracket, parse_vector_text};
+use anydb_base::{Error, VectorBracket, parse_vector_text};
 
 #[test]
 fn square_brackets_parse_and_normalize_negative_zero() {
@@ -11,7 +11,10 @@ fn square_brackets_parse_and_normalize_negative_zero() {
 
 #[test]
 fn round_brackets_are_mariadb_only() {
-  assert!(parse_vector_text("(1, 2)", VectorBracket::Square).is_err());
+  assert!(matches!(
+    parse_vector_text("(1, 2)", VectorBracket::Square),
+    Err(Error::InvalidParameter("vector literal must be bracketed"))
+  ));
   assert_eq!(
     parse_vector_text("(1, 2)", VectorBracket::SquareOrRound).expect("vector"),
     [1.0, 2.0]
@@ -25,7 +28,18 @@ fn empty_and_malformed_literals_are_rejected_or_empty() {
       .expect("empty vector")
       .is_empty()
   );
-  for raw in ["1, 2", "[1, two]", "[NaN]", "[inf]"] {
-    assert!(parse_vector_text(raw, VectorBracket::SquareOrRound).is_err());
+  assert!(matches!(
+    parse_vector_text("1, 2", VectorBracket::SquareOrRound),
+    Err(Error::InvalidParameter("vector literal must be bracketed"))
+  ));
+  assert!(matches!(
+    parse_vector_text("[1, two]", VectorBracket::SquareOrRound),
+    Err(Error::InvalidParameter("vector element is not a number"))
+  ));
+  for raw in ["[NaN]", "[inf]"] {
+    assert!(matches!(
+      parse_vector_text(raw, VectorBracket::SquareOrRound),
+      Err(Error::NumericNotFinite)
+    ));
   }
 }

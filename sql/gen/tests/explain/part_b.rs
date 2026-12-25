@@ -11,7 +11,7 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
-use sonic_rs::JsonContainerTrait;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use super::{explain_option, sample_plan};
 
@@ -240,7 +240,15 @@ fn iterative_explain_renders_max_allowed_depth_and_sibling_reuse() {
   )
   .expect("shared json");
   let parsed: sonic_rs::Value = sonic_rs::from_str(&json).expect("valid shared json");
-  assert!(parsed.as_array().is_some());
+  let entries = parsed.as_array().expect("shared json array");
+  assert_eq!(entries.len(), 1);
+  assert_eq!(
+    entries[0]
+      .get("Plan")
+      .and_then(|plan| plan.get("Node Type"))
+      .and_then(|v| v.as_str()),
+    Some("Join")
+  );
 }
 
 #[test]

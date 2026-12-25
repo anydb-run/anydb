@@ -192,14 +192,19 @@ fn repeated_insert_of_same_key_retires_old_bytes() {
   assert_eq!(cache.size_bytes(), single.size_bytes());
 
   // Repeating the same insert never accumulates stale charges.
+  let mut last_small = literal_plan(128);
   for _ in 0..8 {
-    cache.insert(key("p"), literal_plan(128));
+    last_small = literal_plan(128);
+    cache.insert(key("p"), Rc::clone(&last_small));
   }
   let mut smallest =
     PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   smallest.insert(key("p"), literal_plan(128));
   assert_eq!(cache.size_bytes(), smallest.size_bytes());
-  assert!(cache.get(&key("p")).is_some());
+  assert!(Rc::ptr_eq(
+    &cache.get(&key("p")).expect("p hit"),
+    &last_small
+  ));
 }
 
 #[test]
@@ -215,8 +220,12 @@ fn oversized_literal_plan_respects_byte_budget() {
     PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes).expect("new_bytes");
   cache.insert(key("b"), literal_plan(4096));
   assert_eq!(cache.len(), 1);
-  cache.insert(key("c"), literal_plan(4096));
+  let c_plan = literal_plan(4096);
+  cache.insert(key("c"), Rc::clone(&c_plan));
   assert_eq!(cache.len(), 1);
-  assert!(cache.get(&key("c")).is_some(), "the newest plan survives");
+  assert!(Rc::ptr_eq(
+    &cache.get(&key("c")).expect("the newest plan survives"),
+    &c_plan
+  ));
   assert!(cache.get(&key("b")).is_none(), "the budget trims the tail");
 }

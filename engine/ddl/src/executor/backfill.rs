@@ -3,7 +3,7 @@
 use core::future::{Future, ready};
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind, hlc_to_tso_u64};
 use anydb_catalog::CatalogMutation;
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_store::{TableStore, encode_row_xmin};
@@ -15,7 +15,7 @@ use super::{
   BackfillJob, BackfillRange, DdlCall, DdlExecutor, is_retryable_write, safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64},
+  error::{Error, Result, commit_ddl_txn_mutations},
   gc::{NoSafePoint, SafePointPlane},
   job::{DdlJob, active_key},
 };
@@ -113,7 +113,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     let mut barrier = match safe_point {
       Some(safe_point) => {
-        let deadline = budget_deadline(budget)?;
+        let deadline = budget.effective_deadline_checked()?;
         let probe = self.backend().begin(deadline).await?;
         let start_ts = hlc_to_tso_u64(probe.start_ts());
         let _ = probe.rollback().await;
@@ -181,7 +181,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           if let Some(barrier) = barrier.as_mut() {
             barrier.renew_if_due()?;
           }
-          let deadline = budget_deadline(budget)?;
+          let deadline = budget.effective_deadline_checked()?;
           let txn = self.backend().begin(deadline).await?;
           let used = effective;
           let pair_li = match txn
@@ -351,7 +351,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   ) -> Result<Option<DdlJob>> {
     let shard = self.queue.shard_of(org_id);
     let key = active_key(shard, job_id, org_id);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let raw = self.backend().get(&key, None, deadline).await?;
     match raw {
       Some(bytes) => Ok(Some(DdlJob::decode(&bytes)?)),
@@ -363,7 +363,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   async fn save_add_column_job_point(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
     let shard = self.queue.shard_of(job.org_id);
     let key = active_key(shard, job.job_id, job.org_id);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend().begin(deadline).await?;
     let encoded = match job.encode() {
       Ok(raw) => raw,

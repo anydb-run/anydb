@@ -1,7 +1,7 @@
 //! Relative logical key vectors aligned with TiKV `table.rs`.
 
 use anydb_tuple::{
-  CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN,
+  CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, Error, KeyBuf, MIN_COMMON_HANDLE_LEN,
   decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
   encode_index_key, encode_memcmp, push_record_prefix,
 };
@@ -82,11 +82,23 @@ fn clustered_index_value_layout() -> TestResult {
   // Declared lengths 0, 1, 2, 3 are rejected on both encode and decode.
   for len in 0..MIN_COMMON_HANDLE_LEN {
     let short = vec![0xAA_u8; len];
-    assert!(encode_common_handle_index_value(&short).is_err());
+    assert!(matches!(
+      encode_common_handle_index_value(&short),
+      Err(Error::InvalidLength {
+        kind: "clustered index value",
+        ..
+      })
+    ));
     let mut forged = CLUSTERED_VALUE_HEAD.to_vec();
     forged.extend_from_slice(&(len as u16).to_be_bytes());
     forged.extend_from_slice(&short);
-    assert!(decode_common_handle_index_value(&forged).is_err());
+    assert!(matches!(
+      decode_common_handle_index_value(&forged),
+      Err(Error::InvalidLength {
+        kind: "common handle",
+        ..
+      })
+    ));
   }
 
   // Max representable length (u16::MAX) round-trips; overflow fails on encode.
@@ -97,19 +109,46 @@ fn clustered_index_value_layout() -> TestResult {
     max_handle.as_slice()
   );
   let overflow = vec![0x5A_u8; usize::from(u16::MAX) + 1];
-  assert!(encode_common_handle_index_value(&overflow).is_err());
+  assert!(matches!(
+    encode_common_handle_index_value(&overflow),
+    Err(Error::InvalidLength {
+      kind: "common handle",
+      ..
+    })
+  ));
 
   // Bad header bytes, short header, truncated body and trailing bytes are rejected.
   for idx in 0..CLUSTERED_VALUE_HEAD.len() {
     let mut bad_head = min_val.clone();
     bad_head[idx] ^= 0x01;
-    assert!(decode_common_handle_index_value(&bad_head).is_err());
+    assert!(matches!(
+      decode_common_handle_index_value(&bad_head),
+      Err(Error::InvalidTag(_) | Error::InvalidLength { .. })
+    ));
   }
-  assert!(decode_common_handle_index_value(&min_val[..CLUSTERED_VALUE_HEAD_LEN - 1]).is_err());
-  assert!(decode_common_handle_index_value(&min_val[..min_val.len() - 1]).is_err());
+  assert!(matches!(
+    decode_common_handle_index_value(&min_val[..CLUSTERED_VALUE_HEAD_LEN - 1]),
+    Err(Error::InvalidLength {
+      kind: "clustered index value",
+      ..
+    })
+  ));
+  assert!(matches!(
+    decode_common_handle_index_value(&min_val[..min_val.len() - 1]),
+    Err(Error::InvalidLength {
+      kind: "clustered index value",
+      ..
+    })
+  ));
   let mut trailing = min_val.clone();
   trailing.push(0xFF);
-  assert!(decode_common_handle_index_value(&trailing).is_err());
+  assert!(matches!(
+    decode_common_handle_index_value(&trailing),
+    Err(Error::InvalidLength {
+      kind: "clustered index value",
+      ..
+    })
+  ));
   Ok(())
 }
 

@@ -10,7 +10,7 @@ use super::{
   validate::{RangeEpochSet, validate_range_epochs},
 };
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   scope::{decode_epoch, encode_epoch, row_range, ssi_table_range, table_ddl_fence_key},
 };
 
@@ -67,7 +67,7 @@ impl<K: KvStore> SqlTxn<K> {
     let fence_key = table_ddl_fence_key(phys_table_id);
     let already_exclusive = self.held_lock_shared(&fence_key) == Some(false);
     if !already_exclusive {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       match self
         .active_txn_mut()?
         .lock_keys(
@@ -198,7 +198,7 @@ impl<K: KvStore> SqlTxn<K> {
       .map(|&phys| table_ddl_fence_key(phys))
       .collect();
     let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     match self
       .active_txn_mut()?
       .lock_keys(&ref_li, LockMode::Shared, LockWaitPolicy::NoWait, deadline)
@@ -290,7 +290,7 @@ async fn verify_committed_rows_unchanged<K: KvStore>(
     if !end.is_empty() && cursor >= end {
       break;
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let kv_range = KeyRange::forward(cursor.as_slice(), end.as_slice(), DDL_ROW_VERIFY_PAGE);
     let at_scan = backend.scan(&kv_range, Some(scan_hlc), deadline).await?;
     let at_latest = backend.scan(&kv_range, None, deadline).await?;

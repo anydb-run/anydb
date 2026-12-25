@@ -41,5 +41,8 @@ fn same_key_cancellation_leaves_one_successor() {
       assert!(successor.replace(guard).is_none());
     }
   }
-  assert!(successor.is_some());
+  let guard = successor.expect("one successor must win");
+  assert!(flight.is_leader(&key));
+  drop(guard);
+  assert!(!flight.is_leader(&key));
 }

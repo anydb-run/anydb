@@ -137,7 +137,15 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     .with_event_notify(wnodes[1].event_notify())
     .with_quorum_timeout(Duration::from_millis(300));
     // Drain recovered snapshot immediately upon reboot so full ttl_ms countdown starts at reboot time.
-    assert!(c_b2.authoritative_view(shard).unwrap().is_some());
+    let recovered_view = c_b2
+      .authoritative_view(shard)
+      .unwrap()
+      .expect("rebooted witness must expose recovered lease view");
+    assert_eq!(recovered_view.fenced_epoch, g_a1.epoch);
+    assert_eq!(
+      recovered_view.serviceable.map(|s| (s.owner, s.epoch)),
+      Some((NodeId(1), g_a1.epoch))
+    );
 
     // Advance 400ms after snapshot restore (< 500ms full ttl_ms): still 0 takeovers!
     clock_a.set(clock_a.get() + 400);

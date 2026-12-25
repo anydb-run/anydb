@@ -264,8 +264,32 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
           epoch
         };
         let second_key = table_lock_holder_key(scope, first, second_mode, second_epoch);
-        assert!(catalog.get_raw(&first_key, budget).await?.is_some());
-        assert!(catalog.get_raw(&second_key, budget).await?.is_some());
+        let first_raw = catalog
+          .get_raw(&first_key, budget)
+          .await?
+          .expect("first holder row must exist");
+        assert_eq!(
+          TableLockHolder::decode(&first_raw)?,
+          TableLockHolder {
+            owner_id: first.owner_id,
+            owner_kind: LeaseOwnerKind::Opaque,
+            mode: first_mode,
+            epoch: first_epoch,
+          }
+        );
+        let second_raw = catalog
+          .get_raw(&second_key, budget)
+          .await?
+          .expect("second holder row must exist");
+        assert_eq!(
+          TableLockHolder::decode(&second_raw)?,
+          TableLockHolder {
+            owner_id: first.owner_id,
+            owner_kind: LeaseOwnerKind::Opaque,
+            mode: second_mode,
+            epoch: second_epoch,
+          }
+        );
         let expected_guard = (1_u16 << first_mode) | (1_u16 << second_mode);
         let guard_raw = catalog
           .get_raw(&guard_key, budget)
@@ -314,7 +338,19 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
           assert!(catalog.get_raw(&guard_key, budget).await?.is_none());
         } else {
           assert!(catalog.get_raw(&first_key, budget).await?.is_none());
-          assert!(catalog.get_raw(&second_key, budget).await?.is_some());
+          let second_raw = catalog
+            .get_raw(&second_key, budget)
+            .await?
+            .expect("second holder row must remain");
+          assert_eq!(
+            TableLockHolder::decode(&second_raw)?,
+            TableLockHolder {
+              owner_id: first.owner_id,
+              owner_kind: LeaseOwnerKind::Opaque,
+              mode: second_mode,
+              epoch: second_epoch,
+            }
+          );
           let guard_raw = catalog
             .get_raw(&guard_key, budget)
             .await?

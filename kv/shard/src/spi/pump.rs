@@ -262,6 +262,15 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
               return Err(err);
             }
           }
+          ConsensusEvent::Skip { slot } => {
+            if let Err(err) = sm.apply_skip_slot(slot) {
+              *self.corrupt_err.borrow_mut() = Some(err.clone());
+              drop(tickets);
+              drop(sm);
+              self.wake_all_tickets();
+              return Err(err);
+            }
+          }
           ConsensusEvent::Commit(entry) => {
             let cmd = match decode_cmd(&entry.payload) {
               Ok(c) => c,

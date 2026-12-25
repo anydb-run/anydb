@@ -85,10 +85,10 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
       .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     for key in &key_li {
-      assert!(
-        raw_get(&client, key).await?.is_some(),
-        "setup must persist one epoch key per written row"
-      );
+      let val = raw_get(&client, key)
+        .await?
+        .ok_or("setup must persist one epoch key per written row")?;
+      assert!(!val.is_empty());
     }
 
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -96,10 +96,10 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let (early_deleted, _) = gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(early_watermark)).await?;
     assert_eq!(early_deleted, 0);
     for key in &key_li {
-      assert!(
-        raw_get(&client, key).await?.is_some(),
-        "a key changed after the watermark must survive a sweep"
-      );
+      let val = raw_get(&client, key)
+        .await?
+        .ok_or("a key changed after the watermark must survive a sweep")?;
+      assert!(!val.is_empty());
     }
 
     early_reader.rollback().await?;
@@ -148,7 +148,10 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
       );
 
       let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
-      assert!(raw_get(&client, &old_key).await?.is_some());
+      let val = raw_get(&client, &old_key)
+        .await?
+        .ok_or("expected initial ssi epoch key")?;
+      assert!(!val.is_empty());
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       // Reclaim historical epochs while the reader is still in flight.
       let (deleted, _) = gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
@@ -166,7 +169,7 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
         "delete" => {
           assert!(store.delete(&mut writer, &Handle::Int(7)).await?);
         }
-        _ => unreachable!(),
+        other => panic!("unexpected op {other}"),
       }
       writer.commit().await?;
 
@@ -213,10 +216,10 @@ fn r9k14_keys_newer_than_active_watermark_are_kept_and_still_conflict() -> TestR
     let (deleted, _) = gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
     assert_eq!(deleted, 1);
     assert!(raw_get(&client, &old_key).await?.is_none());
-    assert!(
-      raw_get(&client, &new_key).await?.is_some(),
-      "a key changed after the oldest active snapshot must not be collected"
-    );
+    let kept_val = raw_get(&client, &new_key)
+      .await?
+      .ok_or("a key changed after the oldest active snapshot must not be collected")?;
+    assert!(!kept_val.is_empty());
 
     let err = reader
       .commit()
@@ -306,7 +309,7 @@ fn r10k12_gc_still_detects_concurrent_predicate_write() -> TestResult {
               .update(&mut writer, &Handle::Int(5), &row(5, "five-new"))
               .await?;
           }
-          _ => unreachable!(),
+          other => panic!("unexpected op {other}"),
         }
         writer.commit().await?;
 

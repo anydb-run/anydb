@@ -116,7 +116,12 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
   let last = corrupt.len() - 10;
   corrupt[last] ^= 0xFF;
   let err = decode_row(&corrupt, &[ColId::new(1)], &meta, aad).err();
-  assert!(err.is_some());
+  assert!(matches!(
+    err,
+    Some(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. }
+    ))
+  ));
   Ok(())
 }
 
@@ -186,7 +191,10 @@ fn partial_projection_authenticates_frame_without_decoding_other_columns() -> Te
   let projected = decode_row(&raw, &[ColId::new(1)], &meta, aad)?;
   assert_eq!(projected, vec![(ColId::new(1), OwnedDatum::Int8(42))]);
   // Asking for the invalid text column still reports the corrupt payload.
-  assert!(decode_row(&raw, &[ColId::new(2)], &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&raw, &[ColId::new(2)], &meta, aad),
+    Err(anydb_store::Error::CorruptRow("text payload"))
+  ));
   let vector = decode_row(&raw, &[ColId::new(4)], &meta, aad)?;
   assert_eq!(
     vector,
@@ -229,7 +237,10 @@ fn float_v2_payload_requires_eight_byte_width() -> TestResult {
   let aad = test_aad();
   let mut raw = vec![0_u8; 9];
   encode_row_layout_xmin(&[RowFieldLen::new(1, Some(raw.len()))], &mut raw, 0, aad)?;
-  assert!(decode_row(&raw, &[ColId::new(1)], &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&raw, &[ColId::new(1)], &meta, aad),
+    Err(anydb_store::Error::CorruptRow("float v2 payload"))
+  ));
   Ok(())
 }
 
@@ -373,7 +384,10 @@ fn corrupt_integer_width_is_rejected_instead_of_truncated() -> TestResult {
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "x", SqlType::Int1)];
   let aad = test_aad();
   let raw = encode_row(&[(ColId::new(1), OwnedDatum::Int2(300))], aad)?;
-  assert!(decode_row(&raw, &[ColId::new(1)], &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&raw, &[ColId::new(1)], &meta, aad),
+    Err(anydb_store::Error::CorruptRow("int1 out of range"))
+  ));
   Ok(())
 }
 
@@ -381,7 +395,10 @@ fn corrupt_integer_width_is_rejected_instead_of_truncated() -> TestResult {
 fn decode_epoch_rejects_corrupt_width() -> TestResult {
   assert_eq!(anydb_store::decode_epoch(None)?, 0);
   assert_eq!(anydb_store::decode_epoch(Some(&7_u64.to_be_bytes()))?, 7);
-  assert!(anydb_store::decode_epoch(Some(&[1, 2, 3])).is_err());
+  assert!(matches!(
+    anydb_store::decode_epoch(Some(&[1, 2, 3])),
+    Err(anydb_store::Error::CorruptRow("SSI epoch width"))
+  ));
   Ok(())
 }
 

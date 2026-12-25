@@ -163,12 +163,12 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     deployer.deploy(bad_crc, &payload_li, 1_700_000_002).await,
     Err(DeployErr::ChunkMismatch(_))
   ));
-  assert!(
+  assert!(matches!(
     deployer
       .load_chunk(7, "ops", &deployed.etag, "../evil.js")
-      .await
-      .is_err()
-  );
+      .await,
+    Err(DeployErr::ChunkMismatch(ref msg)) if msg.contains("../evil.js")
+  ));
 
   // Re-deploying with two crons reconciles cleanly (replaces old job).
   let mut v2 = manifest;
@@ -486,6 +486,10 @@ impl ObjStore for FailObjStore {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

@@ -6,8 +6,9 @@ use std::io::Error as IoError;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
-  Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
-  commit_mutation_li, is_cas_conflict, schema_diff_key, schema_publish_li, schema_ver_key,
+  Catalog, Error as CatalogError, SchemaDiff, SchemaDiffKind, SchemaPublishReq, SchemaVer,
+  SchemaVerState, commit_mutation_li, is_cas_conflict, schema_diff_key, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use hio::MockRuntime;
@@ -175,11 +176,26 @@ fn schema_publish_li_rejects_same_version_write() -> TestResult {
         .version,
       2
     );
-    assert!(
-      catalog
-        .get_raw(&schema_diff_key(ORG_A, DB_A, 1), budget)
-        .await?
-        .is_some()
+    let diff_raw = catalog
+      .get_raw(&schema_diff_key(ORG_A, DB_A, 1), budget)
+      .await?
+      .ok_or("first schema diff row must exist")?;
+    let diff = SchemaDiff::decode(&diff_raw)?;
+    assert_eq!(
+      (
+        diff.version,
+        diff.kind,
+        diff.org_id,
+        diff.db_id,
+        diff.schema_id,
+      ),
+      (
+        1,
+        SchemaDiffKind::Alter,
+        OrgId::new(ORG_A),
+        DatabaseId::new(DB_A),
+        SchemaId::new(SCHEMA),
+      )
     );
     assert_eq!(cluster.scan_call_cnt(), 0);
     Ok(())
@@ -277,8 +293,6 @@ fn first_publish_race_on_one_database_allows_one_winner() -> TestResult {
       ),
     )
     .await;
-    let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
-    assert_eq!(ok_cnt, 1, "only one racing first-writer may win");
     let err = match (res_a, res_b) {
       (Ok(()), Err(err)) | (Err(err), Ok(())) => err,
       _ => return Err("expected one winner and one CAS loser".into()),
@@ -314,8 +328,8 @@ fn failed_first_publish_leaves_rows_absent_and_retries_cleanly() -> TestResult {
     cluster.inject_commit_error(KvErr::Unavailable("injected commit failure".into()));
     let failed = commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await;
     assert!(
-      failed.is_err(),
-      "injected prewrite failure must abort first publish"
+      matches!(failed, Err(KvErr::Unavailable(_))),
+      "injected prewrite failure must abort first publish: {failed:?}"
     );
 
     // Every key planned by the aborted publish must remain absent.

@@ -66,11 +66,21 @@ fn roundtrip_and_reconstruct_profiles() {
 
 #[test]
 fn invalid_profiles_rejected() {
-  assert!(EcProfile::new(0, 2, 64).is_err());
-  assert!(EcProfile::new(4, 0, 64).is_err());
-  assert!(EcProfile::new(200, 60, 200).is_err());
-  assert!(EcProfile::new(4, 2, 65).is_err());
-  assert!(EcProfile::new(4, 2, 32).is_err());
+  for (data_cnt, parity_cnt, stripe_byte) in [
+    (0, 2, 64),
+    (4, 0, 64),
+    (200, 60, 200),
+    (4, 2, 65),
+    (4, 2, 32),
+  ] {
+    assert!(
+      matches!(
+        EcProfile::new(data_cnt, parity_cnt, stripe_byte),
+        Err(EcErr::InvalidProfile)
+      ),
+      "profile ({data_cnt}, {parity_cnt}, {stripe_byte}) must fail with InvalidProfile"
+    );
+  }
 }
 
 #[test]
@@ -128,12 +138,13 @@ fn reconstruct_data_only_skips_absent_parity_and_unused_tail_data() {
   // Case 1: 1 data + 1 parity missing -> data recovered, parity remains None.
   let orig = make_data(900);
   let shards = codec.encode(&orig).unwrap();
+  let orig_shard_1 = shards[1].clone();
   let mut mixed: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
   mixed[1] = None;
   mixed[4] = None;
   let recovered = codec.reconstruct_data_only(&mut mixed, orig.len()).unwrap();
   assert_eq!(recovered, orig);
-  assert!(mixed[1].is_some());
+  assert_eq!(mixed[1].as_deref(), Some(orig_shard_1.as_slice()));
   assert!(
     mixed[4].is_none(),
     "read-only recovery must not allocate parity shard"

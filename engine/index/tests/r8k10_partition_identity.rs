@@ -95,7 +95,10 @@ fn r8k10_legacy_global_frame_is_rejected_without_guessing() -> TestResult {
       value: legacy.clone(),
     };
     assert!(matches!(spec.decode(&framed), Err(Error::CorruptEntry(_))));
-    assert!(spec.value_is_strict_unique(&legacy).is_err());
+    assert!(matches!(
+      spec.value_is_strict_unique(&legacy),
+      Err(Error::CorruptEntry(_))
+    ));
   }
   // A local non-unique entry still decodes its own key and handle.
   let entry = base.entry(&row, &Handle::Int(5))?.ok_or("missing entry")?;

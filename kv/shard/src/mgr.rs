@@ -79,7 +79,7 @@ pub struct ShardMgr<O, D, C = HybridCache<O, D>> {
   clock_ms: Option<Rc<Cell<u64>>>,
 }
 
-impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D, HybridCache<O, D>> {
+impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardMgr<O, D, HybridCache<O, D>> {
   /// Creates a shard manager owned by `self_node` backed by [`HybridCache`].
   pub fn new(
     self_node: NodeId,
@@ -92,7 +92,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D, HybridCache<O, D>> {
   }
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
+impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static> ShardMgr<O, D, C> {
   /// Creates a shard manager owned by `self_node` backed by any [`BlockCache`].
   pub fn new_with_cache(
     self_node: NodeId,
@@ -117,6 +117,30 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     })
   }
 
+  pub(crate) async fn open_shard_engine(
+    &self,
+    shard_id: ShardId,
+    epoch: Epoch,
+  ) -> ShardResult<LsmEngine<O, D, C>> {
+    let mut cfg = LsmCfg::new(shard_id.0, epoch);
+    cfg.memtable_max_byte = self.memtable_max_byte;
+    cfg.block_size_byte = self.block_size_byte;
+    let engine = LsmEngine::open_with_cache(cfg, self.obj.clone(), self.cache.clone())
+      .await
+      .map_err(|e| match e {
+        LsmErr::Fenced { expected, actual } => ShardErr::Fenced {
+          shard: shard_id,
+          expected,
+          actual,
+        },
+        other => ShardErr::Lsm(other),
+      })?;
+    engine.enable_bg_wal_flusher();
+    Ok(engine)
+  }
+}
+
+impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// Attaches an explicit logical millisecond clock for deterministic lease verification.
   #[must_use]
   pub fn with_clock_ms(mut self, clock_ms: Rc<Cell<u64>>) -> Self {
@@ -132,26 +156,6 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     }
     hio_exec::try_now_ms()
       .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
-  }
-
-  pub(crate) async fn open_shard_engine(
-    &self,
-    shard_id: ShardId,
-    epoch: Epoch,
-  ) -> ShardResult<LsmEngine<O, D, C>> {
-    let mut cfg = LsmCfg::new(shard_id.0, epoch);
-    cfg.memtable_max_byte = self.memtable_max_byte;
-    cfg.block_size_byte = self.block_size_byte;
-    LsmEngine::open_with_cache(cfg, self.obj.clone(), self.cache.clone())
-      .await
-      .map_err(|e| match e {
-        LsmErr::Fenced { expected, actual } => ShardErr::Fenced {
-          shard: shard_id,
-          expected,
-          actual,
-        },
-        other => ShardErr::Lsm(other),
-      })
   }
 
   pub(crate) fn commit_held_shard(

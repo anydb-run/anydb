@@ -9,6 +9,8 @@ use hio_cache::{
 };
 use hio_trait::FsExtDriver;
 
+use crate::admit::HybridAdmit;
+
 /// Opens a [`RegionCache`] bound to the caller-supplied `driver`.
 pub async fn open_region_cache<D: FsExtDriver>(
   driver: Rc<D>,
@@ -34,7 +36,7 @@ impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
 
 /// Per-core `!Send` two-tier cache over `ObjStore` with zero-copy `AlignedBuf`
 /// ownership and unified [`anydb_spi_cache::BlockCache`] singleflight support.
-pub struct HybridCache<O, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
+pub struct HybridCache<O, D: FsExtDriver, A: AdmissionPicker = HybridAdmit> {
   pub(crate) inner: HioHybridCache<ObjRangeLoader<O>, D, A>,
 }
 
@@ -47,11 +49,16 @@ impl<O, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<O, D, A> {
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D, AlwaysAdmit> {
+impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D, HybridAdmit> {
   /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`
-  /// with static zero-vtable `AlwaysAdmit` admission.
+  /// with static zero-vtable [`HybridAdmit::Always`] default admission.
   pub fn new(mem_max_byte: usize, disk: RegionCache<D>, obj: O) -> Self {
-    Self::with_cfg(HybridCfg::new(mem_max_byte), disk, obj, AlwaysAdmit)
+    Self::with_cfg(
+      HybridCfg::new(mem_max_byte),
+      disk,
+      obj,
+      HybridAdmit::Always(AlwaysAdmit),
+    )
   }
 }
 

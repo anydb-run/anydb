@@ -26,7 +26,7 @@ use crate::{
 
 struct StreamPipe {
   base_idx: usize,
-  chunks: VecDeque<Vec<u8>>,
+  chunks: VecDeque<Rc<[u8]>>,
   cursors: Vec<usize>,
   done: Vec<bool>,
   dropped: Vec<bool>,
@@ -113,10 +113,10 @@ impl StreamPipe {
   }
 }
 
-fn pipe_next_chunk(
+fn pipe_next_shared_chunk(
   pipe: Rc<RefCell<StreamPipe>>,
   idx: usize,
-) -> impl Future<Output = ObjResult<Option<Vec<u8>>>> {
+) -> impl Future<Output = ObjResult<Option<Rc<[u8]>>>> {
   poll_fn(move |cx| {
     let mut p = pipe.borrow_mut();
     if p.dropped[idx] {
@@ -132,7 +132,7 @@ fn pipe_next_chunk(
       )));
     }
     let rel = want - p.base_idx;
-    if let Some(chunk) = p.chunks.get(rel).cloned() {
+    if let Some(chunk) = p.chunks.get(rel).map(Rc::clone) {
       p.cursors[idx] = want + 1;
       let _ = p.try_evict();
       return Poll::Ready(Ok(Some(chunk)));
@@ -143,6 +143,16 @@ fn pipe_next_chunk(
     p.wakers[idx] = Some(cx.waker().clone());
     Poll::Pending
   })
+}
+
+async fn pipe_next_chunk(pipe: Rc<RefCell<StreamPipe>>, idx: usize) -> ObjResult<Option<Vec<u8>>> {
+  // Zero-copy `Rc<[u8]>` fanout across `StreamPipe`; `ObjStreamStore::put_stream`
+  // currently requires owned `Vec<u8>` at the `spi/obj` trait boundary.
+  Ok(
+    pipe_next_shared_chunk(pipe, idx)
+      .await?
+      .map(|chunk| chunk.to_vec()),
+  )
 }
 
 fn verify_replica_meta(meta: &ObjMeta, final_checksum: Checksum, total_bytes: u64) -> bool {
@@ -495,7 +505,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
                   total_bytes += chunk.len() as u64;
                   etag_acc = etag_acc.rotate_left(7) ^ hash64(&chunk);
                   let mut p = pipe.borrow_mut();
-                  p.chunks.push_back(chunk);
+                  p.chunks.push_back(Rc::from(chunk));
                   p.wake_all();
                 }
                 Ok(None) => {

@@ -31,7 +31,7 @@ pub fn next_dir(tag: &str) -> PathBuf {
   dir
 }
 
-pub async fn open_lsm<O: ObjStore + Clone>(
+pub async fn open_lsm<O: ObjStore + Clone + 'static>(
   dir: &Path,
   shard_id: u64,
   epoch: u64,

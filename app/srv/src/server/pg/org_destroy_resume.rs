@@ -42,40 +42,60 @@ pub const GC_RECOVERY_IDLE_MAX: Duration = Duration::from_secs(60);
 /// In-memory summary poll interval for a worker that is not the GC leader.
 const GC_LEASE_SUMMARY_POLL: Duration = Duration::from_millis(200);
 
-thread_local! {
-  /// Whether this worker thread already owns a running resume task.
-  static RESUME_ACTIVE: Cell<bool> = const { Cell::new(false) };
+/// Per-worker explicit ownership flag preventing duplicate tenant-retire resume tasks.
+#[derive(Clone, Default)]
+pub struct OrgDestroyResumeGuard {
+  active: Rc<Cell<bool>>,
 }
 
-/// Releases the per-thread resume ownership when a task exits or is dropped.
-struct ActiveGuard;
+impl OrgDestroyResumeGuard {
+  /// Creates an unclaimed guard for one worker runtime.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
 
-impl Drop for ActiveGuard {
-  fn drop(&mut self) {
-    RESUME_ACTIVE.with(|active| active.set(false));
+  /// Returns whether a resume task is currently claimed on this guard.
+  #[must_use]
+  pub fn is_active(&self) -> bool {
+    self.active.get()
+  }
+
+  fn claim(&self) -> Option<ActiveGuard> {
+    if self.active.get() {
+      return None;
+    }
+    self.active.set(true);
+    Some(ActiveGuard {
+      active: Rc::clone(&self.active),
+    })
   }
 }
 
-/// Spawns one background tenant-retire resume task per worker thread.
+/// Releases explicit resume ownership when the background task exits or fails to spawn.
+struct ActiveGuard {
+  active: Rc<Cell<bool>>,
+}
+
+impl Drop for ActiveGuard {
+  fn drop(&mut self) {
+    self.active.set(false);
+  }
+}
+
+/// Spawns one background tenant-retire resume task guarded by `resume_guard`.
 pub fn spawn_org_destroy_resume_task<B>(
   plane: TenantPlane<B>,
   engine: Option<Rc<EngineCtx<B>>>,
   stop: &Shutdown,
-) where
+  resume_guard: &OrgDestroyResumeGuard,
+) -> bool
+where
   B: KvStore + Clone + 'static,
 {
-  let claimed = RESUME_ACTIVE.with(|active| {
-    if active.get() {
-      false
-    } else {
-      active.set(true);
-      true
-    }
-  });
-  if !claimed {
-    return;
-  }
-  let guard = ActiveGuard;
+  let Some(guard) = resume_guard.claim() else {
+    return false;
+  };
   let stop = stop.clone();
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let _guard = guard;
@@ -89,7 +109,9 @@ pub fn spawn_org_destroy_resume_task<B>(
     .await;
   }) {
     log::debug!("tenant retire resume task could not start: {err}");
+    return false;
   }
+  true
 }
 
 /// Spawns the node-wide GC-holder recovery driver on the first worker core.

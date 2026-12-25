@@ -34,10 +34,7 @@ use crate::service::PreloadedServices;
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
-  role::{
-    CompiledRoleMask, ResolvedRoles, install_raw_dev_cache, snapshot_raw_dev_cache,
-    validate_node_roles,
-  },
+  role::{CompiledRoleMask, RawDevCache, ResolvedRoles, validate_node_roles},
   server::{
     bootstrap::{ListenerHandle, await_listener_li, spawn_stop_bridge},
     generic::{
@@ -47,6 +44,7 @@ use crate::{
     kv_adapter::NodeKvBackend,
     node,
     node_kv::{KvNodeMesh, NodeKvBootOpts},
+    node_obj::{boot_node_obj_with_cache, core_io_ctx_cfg_for_core_with_cache},
     pg::sched::BACKGROUND_GROUP,
   },
 };
@@ -101,9 +99,11 @@ pub(super) async fn boot_pg_core_backend(
   node_id: u32,
   core_idx: usize,
   mesh: &KvNodeMesh,
+  raw_cache: &RawDevCache,
   stop: &Shutdown,
 ) -> Result<(NodeKvBackend, Vec<ListenerHandle>)> {
-  let (node_obj, mut handle_li) = node::boot_node_obj(cfg, roles, core_idx, stop).await?;
+  let (node_obj, mut handle_li) =
+    boot_node_obj_with_cache(cfg, roles, core_idx, stop, Some(raw_cache)).await?;
   #[cfg(feature = "role-consensus")]
   if let Some(witness_handle) = node::boot_node_witness_with_relay(
     cfg,
@@ -206,7 +206,7 @@ fn topology_until_impl(
   stop_rx: MAsyncRx<mpmc::Null>,
   pinned_os: bool,
 ) -> Result<()> {
-  let raw_dev_cache = snapshot_raw_dev_cache();
+  let raw_dev_cache = RawDevCache::preload(&cfg.node.nvme_li);
   let node_id = cluster_node_id(&cfg)?;
   let orig_mask = module.mask();
   let effective_mask = ModuleServiceMask {
@@ -235,7 +235,8 @@ fn topology_until_impl(
     .as_ref()
     .map_or_else(|| engine_cfg.core_cnt().max(2), Vec::len);
   let worker_cnt = total_cores.saturating_sub(1);
-  let io_cfg = node::core_io_ctx_cfg_for_core(&cfg, 0, total_cores, roles);
+  let io_cfg =
+    core_io_ctx_cfg_for_core_with_cache(&cfg, 0, total_cores, roles, Some(&raw_dev_cache));
 
   let pg_enabled = cfg.engine_cfg(EngineId::PG).is_some_and(|cfg| cfg.enabled);
   let tls_enabled = pg_enabled
@@ -307,7 +308,6 @@ fn topology_until_impl(
         .checked_sub(1)
         .and_then(|i| core_boot_tx_slots.get(i).cloned());
       async move {
-        install_raw_dev_cache(&raw_cache);
         let core_stop = Shutdown::new();
         let c_rx = match c_rx {
           Ok(rx) => rx,
@@ -347,17 +347,18 @@ fn topology_until_impl(
             &stop_tx_all,
           );
         }
-        let (kv_backend, extra_handles) =
-          boot_pg_core_backend(&d_cfg, roles, node_id, core_idx, &core_mesh, &core_stop)
-            .await
-            .map_err(|err| {
-              if !core_stop.hit() {
-                log::error!("anydbd: core {core_idx} backend boot failed: {err}");
-              }
-              core_stop.trigger();
-              send_stop_all(&stop_tx_all, false);
-              anydb_pg_engine::Error::Runtime(Box::new(err.to_string()))
-            })?;
+        let (kv_backend, extra_handles) = boot_pg_core_backend(
+          &d_cfg, roles, node_id, core_idx, &core_mesh, &raw_cache, &core_stop,
+        )
+        .await
+        .map_err(|err| {
+          if !core_stop.hit() {
+            log::error!("anydbd: core {core_idx} backend boot failed: {err}");
+          }
+          core_stop.trigger();
+          send_stop_all(&stop_tx_all, false);
+          anydb_pg_engine::Error::Runtime(Box::new(err.to_string()))
+        })?;
         let engine_ctx = EngineCtx::from_backend(kv_backend, &e_cfg).inspect_err(|err| {
           if !core_stop.hit() {
             log::error!("anydbd: core {core_idx} engine init failed: {err}");

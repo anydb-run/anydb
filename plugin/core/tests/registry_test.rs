@@ -5,7 +5,9 @@ use anydb_plugin_core::{
   PluginRegistry, PluginSet,
   array::{SqlArray, SqlArrayRef},
   crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
+  err_sqlstate,
   jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
+  sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost,
@@ -156,7 +158,10 @@ fn scope_isolation_and_delta_rollback() {
 fn local_call_ctx_and_func_invoke() {
   let mut guc_map: HashMap<ExtName, String> = HashMap::new();
   let mut ctx = LocalPluginCallCtx::new(&mut guc_map);
-  assert!(ctx.exec_sql("SELECT 1", true, 1).is_err());
+  let sql_err = ctx
+    .exec_sql("SELECT 1", true, 1)
+    .expect_err("local call ctx must reject SPI SQL");
+  assert_eq!(err_sqlstate(&sql_err), SQLSTATE_FEATURE_NOT_SUPPORTED);
 
   let def = PluginFuncDef::static_scalar(
     "base_add",

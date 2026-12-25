@@ -268,31 +268,29 @@ fn acquire_recovers_self_expired_same_and_opposite_modes() -> TestResult {
     };
 
     // Acquire exclusive row, let it expire, then re-acquire the same mode.
-    assert!(
-      catalog
-        .acquire_advisory_holder((ORG_ID, DB_ID), template, false, TTL_MS, budget)
-        .await?
-        .is_some()
-    );
+    let initial = catalog
+      .acquire_advisory_holder((ORG_ID, DB_ID), template, false, TTL_MS, budget)
+      .await?
+      .expect("initial exclusive lock must succeed");
+    assert_eq!(initial.owner_id, owner_id);
+    assert_eq!(initial.lock_id, id.value);
     client.advance_physical_ms(TTL_MS + 1_000);
     let recovered = catalog
       .acquire_advisory_holder((ORG_ID, DB_ID), template, false, TTL_MS, budget)
-      .await?;
-    assert!(
-      recovered.is_some(),
-      "self-expired same-mode holder must be overwritten via IfPresent"
-    );
+      .await?
+      .expect("self-expired same-mode holder must be overwritten via IfPresent");
+    assert_eq!(recovered.owner_id, owner_id);
+    assert!(recovered.expire_ts_ms > initial.expire_ts_ms);
 
     // Let the exclusive row expire again, then acquire shared mode: the stale
     // opposite-mode row of the same owner must be removed atomically.
     client.advance_physical_ms(TTL_MS + 1_000);
     let shared = catalog
       .acquire_advisory_holder((ORG_ID, DB_ID), template, true, TTL_MS, budget)
-      .await?;
-    assert!(
-      shared.is_some(),
-      "acquiring shared must succeed after self exclusive row expired"
-    );
+      .await?
+      .expect("acquiring shared must succeed after self exclusive row expired");
+    assert_eq!(shared.owner_id, owner_id);
+    assert!(shared.expire_ts_ms > recovered.expire_ts_ms);
     let pair_li = scan_advisory_all(&client, budget).await?;
     assert_eq!(
       pair_li.len(),

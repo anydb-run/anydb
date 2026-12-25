@@ -22,7 +22,7 @@ use anydb_spi_compact::{
   CompactErr, CompactResult, CompactScheduler, CompactionJobState, CompactionManifestFence, SstId,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
 use hio::{Runtime, spawn_local, time::sleep};
@@ -54,6 +54,10 @@ impl ObjStore for CountingObj {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -168,18 +172,18 @@ fn r2l7_04_safe_gc_takes_min_cutoff_across_live_and_rec_next_sst_id() {
       .unwrap();
     assert_eq!(report.deleted_sst_li, vec![SstId(70)]);
     assert_eq!(report.kept_cnt, 1);
-    assert!(
+    assert_eq!(
       obj
         .head(&sst_obj_key(scope, SstId(85)).unwrap())
         .await
-        .is_ok()
+        .unwrap()
+        .size_byte,
+      sample_sst(b"k", 85).len() as u64
     );
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(70)).unwrap())
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      obj.head(&sst_obj_key(scope, SstId(70)).unwrap()).await,
+      Err(ObjErr::NotFound)
+    ));
   });
 }
 
@@ -234,11 +238,13 @@ fn r2l7_04_safe_gc_protects_reserved_in_flight_output_sst_before_upload_complete
       .unwrap();
     assert!(report.deleted_sst_li.is_empty());
     assert_eq!(report.kept_cnt, 1);
-    assert!(
+    assert_eq!(
       obj
         .head(&sst_obj_key(scope, SstId(79)).unwrap())
         .await
-        .is_ok()
+        .unwrap()
+        .size_byte,
+      sample_sst(b"k", 79).len() as u64
     );
   });
 }

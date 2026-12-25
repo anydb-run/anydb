@@ -168,7 +168,11 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   let env_li = emitter.envelope_li();
   assert_eq!(env_li.len(), 2);
   assert!(env_li[1].truncated);
-  assert!(env_li[1].locator.is_some());
+  let mut expected_loc = Vec::with_capacity(24);
+  expected_loc.extend_from_slice(&tenant.get().to_be_bytes());
+  expected_loc.extend_from_slice(&101_u64.to_be_bytes());
+  expected_loc.extend_from_slice(&2_u64.to_be_bytes());
+  assert_eq!(env_li[1].locator.as_deref(), Some(expected_loc.as_slice()));
   assert_eq!(env_li[1].inline_payload.len(), MAX_INLINE_PAYLOAD_BYTE);
 
   // Exceeding rule max_depth writes transactional error row and continues matching looser rules.

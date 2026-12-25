@@ -121,6 +121,10 @@ impl ObjStore for SpyMemStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -159,19 +163,6 @@ impl ConditionalDeleteStore for SpyMemStore {
     if self.hooks.delete_always_conflict.get() {
       return Ok(false);
     }
-    let cur = match self.inner.head(key).await {
-      Ok(m) => m,
-      Err(ObjErr::NotFound) => return Ok(false),
-      Err(err) => return Err(err),
-    };
-    if cur.version != expected.version
-      || cur.epoch != expected.epoch
-      || cur.etag != expected.etag
-      || cur.checksum != expected.checksum
-      || cur.size_byte != expected.size_byte
-    {
-      return Ok(false);
-    }
-    self.inner.delete(key).await
+    self.inner.delete_if_version(key, expected.version).await
   }
 }

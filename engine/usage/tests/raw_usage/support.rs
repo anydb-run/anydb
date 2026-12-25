@@ -9,7 +9,10 @@ use anydb_base::{
   DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_rel_sys::{UsagePubRow, UsageRollupRow};
+use anydb_rel_sys::{
+  USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA, UsagePubRow,
+  UsageRollupRow,
+};
 use anydb_spi_type::EngineId;
 use anydb_usage::{
   GRANULARITY_LIFETIME, KvUsageStore, LocalMetaUsageMap, LocalUsageMap, Result, SUBJECT_DB,
@@ -199,7 +202,10 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
     raw_delta_from_row(&decoded_delta),
     RawUsageDelta::new(5, 7, -128).with_io_byte(1_024, 2_048)
   );
-  assert!(parse_colocated_usage_key(delta_key.as_slice()).is_some());
+  assert_eq!(
+    parse_colocated_usage_key(delta_key.as_slice()),
+    Some((11, USAGE_DELTA_SCHEMA.table_id, b'r'))
+  );
 
   let meta_key = usage_meta_delta_key(11, 22, 3, 99, 44);
   let meta_row_val = meta_delta_to_row(11, 22, 3, 99, 44, MetaUsageDelta::new(4_096, 0, 0, 3));
@@ -209,7 +215,10 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
     meta_delta_from_row(&decoded_meta),
     MetaUsageDelta::new(4_096, 0, 0, 3)
   );
-  assert!(parse_colocated_usage_key(meta_key.as_slice()).is_some());
+  assert_eq!(
+    parse_colocated_usage_key(meta_key.as_slice()),
+    Some((11, USAGE_META_DELTA_SCHEMA.table_id, b'r'))
+  );
 
   let rollup_key = usage_rollup_key(
     1,
@@ -239,7 +248,10 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
   )
   .expect("valid rollup row");
   assert_eq!(decoded_rollup, rollup_row);
-  assert!(parse_colocated_usage_key(rollup_key.as_slice()).is_some());
+  assert_eq!(
+    parse_colocated_usage_key(rollup_key.as_slice()),
+    Some((1, USAGE_ROLLUP_SCHEMA.table_id, b'r'))
+  );
 
   let pub_key = usage_pub_key(1, 202601, EngineId::PG.get(), SUBJECT_TENANT, 1);
   let pub_row = UsagePubRow {
@@ -259,7 +271,10 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
   )
   .expect("valid pub row");
   assert_eq!(decoded_pub, pub_row);
-  assert!(parse_colocated_usage_key(pub_key.as_slice()).is_some());
+  assert_eq!(
+    parse_colocated_usage_key(pub_key.as_slice()),
+    Some((1, USAGE_PUB_SCHEMA.table_id, b'r'))
+  );
 }
 
 #[test]

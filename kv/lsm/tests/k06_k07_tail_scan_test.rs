@@ -1,5 +1,5 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::BTreeMap,
   env, fs, process,
   rc::Rc,
@@ -8,14 +8,18 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::MIN_BLOCK_SIZE;
-use anydb_kv_lsm::{CacheHint, LsmCfg, LsmEngine, ScanOpts};
+use anydb_kv_lsm::{CacheHint, LsmCfg, LsmEngine, LsmErr, ScanOpts};
 use anydb_mock_cache::MockHybridCache;
 use anydb_mock_obj::MemObjStore;
+use anydb_spi_cache::{
+  AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheResult, CacheStat,
+};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
-use hio::PlatDriver;
+use hio::{PlatDriver, spawn_local, yield_now};
+use hio_buf::AlignedBuf;
 use hio_cache::RegionCfg;
 
 type ReadLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;
@@ -25,6 +29,7 @@ type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
 struct CountingObjStore {
   inner: MemObjStore,
   range_reads: ReadLog,
+  yield_range_read: Rc<Cell<bool>>,
 }
 
 impl CountingObjStore {
@@ -48,6 +53,9 @@ impl ObjStore for CountingObjStore {
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     self.range_reads.borrow_mut().push((key.to_string(), range));
+    if self.yield_range_read.get() {
+      yield_now().await;
+    }
     self.inner.range_read(key, range).await
   }
 
@@ -57,6 +65,10 @@ impl ObjStore for CountingObjStore {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -416,4 +428,128 @@ async fn k07_low_bypass_scan_writes_zero_disk_cache_bytes() {
   assert_eq!(after.disk_write_bytes, before.disk_write_bytes);
 
   let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn os4_02_concurrent_cold_get_coalesces_64k_tail_read() {
+  let obj = CountingObjStore::default();
+  let mut cfg = LsmCfg::new(75, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.memtable_max_byte = 64 * 1024;
+
+  let lsm: LsmEngine<CountingObjStore, PlatDriver, MockHybridCache> =
+    LsmEngine::open_with_cache(cfg, obj.clone(), MockHybridCache::default())
+      .await
+      .unwrap();
+
+  for i in 0..150_u32 {
+    let k = format!("row:{i:05}");
+    let v = format!("value-{i:05}-padding-0123456789");
+    lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
+  }
+  let sst = lsm.flush().await.unwrap().unwrap();
+  assert!(sst.size_byte <= 64 * 1024);
+
+  obj.clear_reads();
+  obj.yield_range_read.set(true);
+
+  let mut tasks = Vec::with_capacity(16);
+  for _ in 0..16 {
+    let eng = lsm.clone();
+    tasks.push(spawn_local(async move { eng.get(b"row:00042").await }));
+  }
+  for t in tasks {
+    let got = t.await.unwrap().unwrap();
+    assert_eq!(
+      got.as_deref(),
+      Some(b"value-00042-padding-0123456789".as_slice())
+    );
+  }
+
+  let reads = obj.reads();
+  let tail_reads = reads
+    .iter()
+    .filter(|(_, r)| r.off == 0 && u64::from(r.len) == sst.size_byte)
+    .count();
+  assert_eq!(
+    tail_reads, 1,
+    "16 concurrent cold gets must coalesce tail window into 1 range_read, reads={reads:?}"
+  );
+  assert_eq!(
+    reads.len(),
+    2,
+    "expected 1 coalesced tail read + 1 coalesced data block read, got {reads:?}"
+  );
+}
+
+#[hio::test]
+async fn os4_04_tail_cache_put_error_propagates_without_swallowing() {
+  struct FailPutCache {
+    inner: MockHybridCache,
+  }
+
+  impl BlockCache for FailPutCache {
+    type Block = <MockHybridCache as BlockCache>::Block;
+
+    async fn get(&self, key: BlockKey) -> CacheResult<Option<Self::Block>> {
+      self.inner.get(key).await
+    }
+
+    async fn get_or_load<L: BlockLoader>(
+      &self,
+      key: BlockKey,
+      loader: &L,
+      hint: CacheHint,
+    ) -> CacheResult<Self::Block> {
+      self.inner.get_or_load(key, loader, hint).await
+    }
+
+    fn put(
+      &self,
+      _key: BlockKey,
+      _data: AlignedBuf,
+      _hint: CacheHint,
+    ) -> CacheResult<AdmitDecision> {
+      Err(CacheErr::Internal(Box::from("simulated tail put error")))
+    }
+
+    fn invalidate(&self, key: BlockKey) -> CacheResult<bool> {
+      self.inner.invalidate(key)
+    }
+
+    fn stat(&self) -> CacheStat {
+      self.inner.stat()
+    }
+  }
+
+  let obj = CountingObjStore::default();
+  let mut cfg = LsmCfg::new(76, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.memtable_max_byte = 64 * 1024;
+
+  let lsm = LsmEngine::open_with_cache(
+    cfg,
+    obj,
+    FailPutCache {
+      inner: MockHybridCache::default(),
+    },
+  )
+  .await
+  .unwrap();
+
+  for i in 0..40_u32 {
+    let k = format!("row:{i:05}");
+    let v = format!("value-{i:05}-padding-0123456789");
+    lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
+  }
+  lsm.flush().await.unwrap().unwrap();
+
+  let err = lsm
+    .get(b"row:00010")
+    .await
+    .expect_err("tail section put error must propagate");
+  assert!(
+    matches!(err, LsmErr::Cache(ref msg) if msg.contains("simulated tail put error")),
+    "unexpected err: {err:?}"
+  );
 }

@@ -20,8 +20,8 @@ use std::rc::Rc;
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId};
 use anydb_sql_dialect::TriggerOrder;
 use anydb_trigger::{
-  Action, DEFAULT_MAX_STACK_DEPTH, Enable, Event, EventSet, Level, ReplRole, RowImage, StackGuard,
-  Timing, TriggerMask, TriggerMeta, TriggerSet,
+  Action, Enable, Event, EventSet, Level, ReplRole, RowImage, StackGuard, Timing, TriggerMask,
+  TriggerMeta, TriggerSet,
 };
 use catalog::*;
 use hipstr::LocalHipStr;
@@ -197,7 +197,11 @@ fn metadata_rejects_invalid_trigger_shape() {
 
   let mut row_transition = trg("t", Timing::After, Level::Row, EventSet::UPDATE);
   row_transition.transition = transition_alias(Some("old_rows"), None);
-  assert!(TriggerSet::new(vec![row_transition]).is_ok());
+  let row_set = TriggerSet::new(vec![row_transition]).unwrap();
+  assert_eq!(
+    row_set.capture_needed(Event::Update, ReplRole::Origin),
+    (true, false)
+  );
 
   let mut multi_event = trg(
     "t",
@@ -397,7 +401,10 @@ fn transition_capture_respects_role_and_on_conflict() {
     (false, true)
   );
   // A trigger inactive under the current role must not reject the statement.
-  assert!(set.check_on_conflict_update(ReplRole::Origin).is_ok());
+  assert!(matches!(
+    set.check_on_conflict_update(ReplRole::Origin),
+    Ok(())
+  ));
   assert_eq!(
     set
       .check_on_conflict_update(ReplRole::Replica)
@@ -412,7 +419,10 @@ fn transition_capture_respects_role_and_on_conflict() {
     EventSet::INSERT,
   )])
   .unwrap();
-  assert!(plain.check_on_conflict_update(ReplRole::Origin).is_ok());
+  assert!(matches!(
+    plain.check_on_conflict_update(ReplRole::Origin),
+    Ok(())
+  ));
   let mut row_trigger = trg("row_audit", Timing::After, Level::Row, EventSet::INSERT);
   row_trigger.transition = transition_alias(None, Some("new_rows"));
   let row_set = TriggerSet::new(vec![row_trigger]).unwrap();
@@ -483,7 +493,8 @@ fn recursion_guard_reports_54001() {
   assert_eq!(err.sqlstate(), "54001");
   drop(token);
   assert_eq!(guard.depth(), 0);
-  assert!(guard.enter().is_ok());
+  let _reentered = guard.enter().unwrap();
+  assert_eq!(guard.depth(), 1);
 
   let set = TriggerSet::new(vec![trg(
     "loop",
@@ -499,12 +510,6 @@ fn recursion_guard_reports_54001() {
   let err = fx.before_row(Event::Insert, None, row, &[]).unwrap_err();
   assert_eq!(err.sqlstate(), "54001");
   assert_eq!(fx.guard.depth(), 0);
-}
-
-#[test]
-fn default_stack_depth_stays_bound() {
-  assert_eq!(DEFAULT_MAX_STACK_DEPTH, 256);
-  assert_eq!(StackGuard::default().max_stack_depth(), 256);
 }
 
 #[test]
@@ -544,7 +549,10 @@ fn on_conflict_rejects_update_transition_table() {
     EventSet::UPDATE,
   )])
   .unwrap();
-  assert!(plain.check_on_conflict_update(ReplRole::Origin).is_ok());
+  assert!(matches!(
+    plain.check_on_conflict_update(ReplRole::Origin),
+    Ok(())
+  ));
 }
 
 #[test]

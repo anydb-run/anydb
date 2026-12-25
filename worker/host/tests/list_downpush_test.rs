@@ -35,6 +35,10 @@ impl ObjStore for MillionStore {
     panic!("delete must not be used by list")
   }
 
+  async fn delete_if_version(&self, _key: &ObjKey, _expected_version: u64) -> ObjResult<bool> {
+    panic!("delete_if_version must not be used by list")
+  }
+
   async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {
     panic!("fence must not be used by list")
   }

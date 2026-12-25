@@ -150,6 +150,10 @@ impl ObjStore for CtrlObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -239,8 +243,9 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
       obj.release_wal_pause();
       let r1 = h1.await.unwrap();
       let r2 = h2.await.unwrap();
-      assert!(
-        !(r1.is_ok() && r2.is_ok()),
+      assert_eq!(
+        r2,
+        Err(KvErr::Conflict),
         "dual-success conflict in round {round}"
       );
 

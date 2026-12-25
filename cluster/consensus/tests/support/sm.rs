@@ -29,7 +29,9 @@ impl TestStateMachine {
             entry.slot.0
           );
         }
-        ConsensusEvent::ConfigChanged { .. } | ConsensusEvent::ProposalDropped { .. } => {}
+        ConsensusEvent::ConfigChanged { .. }
+        | ConsensusEvent::Skip { .. }
+        | ConsensusEvent::ProposalDropped { .. } => {}
       }
     }
   }

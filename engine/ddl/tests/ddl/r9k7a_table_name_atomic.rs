@@ -2,8 +2,8 @@
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, CatalogNameKind, TableKey, meta_name_key, meta_name_schema_prefix};
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
-use anydb_spi_kv::{KeyRange, KvPair, KvStore};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, load_table};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 
@@ -57,9 +57,10 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     // A concurrent duplicate name cannot overwrite the existing table.
     let mut dup = table_meta(1, 41, 8193);
     dup.name = "orders".into();
+    let dup_res = executor.create_table(&dup, budget).await;
     assert!(
-      executor.create_table(&dup, budget).await.is_err(),
-      "duplicate table name must fail"
+      matches!(dup_res, Err(DdlError::Kv(KvErr::AlreadyExists))),
+      "duplicate table name must fail with AlreadyExists, got {dup_res:?}"
     );
     assert!(
       load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 41, budget)
@@ -121,16 +122,15 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
         budget,
       )
       .await?;
+    let drop_res = executor.drop_table(&next, budget).await;
     assert!(
-      executor.drop_table(&next, budget).await.is_err(),
-      "drop without the name key must fail"
+      matches!(drop_res, Err(DdlError::Kv(KvErr::KeyNotFound))),
+      "drop without the name key must fail with KeyNotFound, got {drop_res:?}"
     );
-    assert!(
-      load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 42, budget)
-        .await?
-        .is_some(),
-      "failed drop must leave the descriptor intact"
-    );
+    let kept = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 42, budget)
+      .await?
+      .expect("failed drop must leave the descriptor intact");
+    assert_eq!(kept.phys_table_id, next.phys_table_id);
     Ok(())
   })
 }
@@ -175,11 +175,10 @@ fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
         .await?,
       Some(winner.to_be_bytes().to_vec())
     );
-    assert!(
-      load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, winner, budget)
-        .await?
-        .is_some()
-    );
+    let winner_meta = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, winner, budget)
+      .await?
+      .expect("winner table descriptor must exist");
+    assert_eq!(winner_meta.name.as_str(), "race");
     assert!(
       load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, loser, budget)
         .await?

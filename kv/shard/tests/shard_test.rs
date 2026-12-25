@@ -16,7 +16,9 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{
   ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, LeaseSpi, ProposalTicket, Slot,
 };
+use anydb_spi_obj::{ListPageReq, ObjStore};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use hio::yield_now;
 use hio_cache::RegionCfg;
 
 struct AutoPumpDriver {
@@ -248,5 +250,65 @@ async fn hot_prefix_detection_and_split_plan_generation() {
       .is_none()
   );
 
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn os3_05_open_shard_enables_bg_wal_flusher_without_manual_flush() {
+  let obj = MemObjStore::new();
+  let clock_ms = Rc::new(Cell::new(100));
+  let (dir, mgr) = make_mgr(
+    "bg-wal",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    HotCfg::default(),
+  )
+  .await;
+
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let mut cli = ShardLeaseClient::new(
+    Rc::clone(&mgr),
+    AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster.driver(NodeId(1)).unwrap(),
+    },
+  )
+  .with_quorum_timeout(Duration::from_millis(80));
+
+  let shard = ShardId(9);
+  let _grant = cli.acquire(shard).await.unwrap();
+  let eng = mgr.engine(shard, 100).unwrap();
+
+  // Default LsmCfg `wal_group_max_bytes` is 64 KiB; 64 x 1 KiB puts cross the threshold once.
+  let val = vec![b'w'; 1024];
+  for i in 0_u32..64 {
+    let key = format!("bg_wal_{i:04}").into_bytes();
+    let _ = eng.put(key, val.clone()).await.unwrap();
+  }
+  // Background flusher runs asynchronously rather than inline-stalling the write batch.
+  assert_eq!(eng.async_loss_window().durable_seq, 0);
+
+  for _ in 0..32 {
+    yield_now().await;
+    if eng.durable_wal_seq() >= 64 {
+      break;
+    }
+  }
+  assert!(
+    eng.durable_wal_seq() >= 64,
+    "expected background WAL flusher to persist seq >= 64 without manual flush_wal, got {}",
+    eng.durable_wal_seq()
+  );
+  let wal_page = obj
+    .list_page(&ListPageReq::prefix("shard/9/wal/", 32))
+    .await
+    .unwrap();
+  assert!(
+    !wal_page.item_li.is_empty(),
+    "expected persisted WAL objects under shard/9/wal/"
+  );
+
+  mgr.drain_shard(shard).await.unwrap();
   let _ = fs::remove_dir_all(&dir);
 }

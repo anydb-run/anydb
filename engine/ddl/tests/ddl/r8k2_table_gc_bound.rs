@@ -4,8 +4,8 @@ use anydb_base::{ColId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogMutation, TableMeta, commit_mutation_li, gc_task_key};
 use anydb_cdc::tso_to_hlc;
 use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcBound, GcQueue, GcRoute, load_table, table_range,
-  validate_range,
+  DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GcBound, GcQueue, GcRoute, load_table,
+  table_range, validate_range,
 };
 use anydb_index::Handle;
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -92,29 +92,29 @@ async fn truncate_case(count: i64) -> TestResult {
   let old_physical = codec.pack_key(&old_key);
   let adj_physical = codec.pack_key(&adj_key);
   let snapshot_ts = cluster.tso_one().await?;
-  assert!(
-    cluster
-      .get_value(&old_physical, snapshot_ts)
-      .await?
-      .is_some(),
-    "old snapshot must see the table before truncation"
-  );
+  let old_snap_val = cluster
+    .get_value(&old_physical, snapshot_ts)
+    .await?
+    .expect("old snapshot must see the table before truncation");
+  assert!(!old_snap_val.is_empty());
 
   let outcome = executor.truncate_table(&old_meta, budget).await?;
   let updated = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
     .await?
     .ok_or("missing truncated table")?;
   assert_ne!(updated.phys_table_id, 4351);
-  assert!(
-    cluster
-      .get_value(&old_physical, snapshot_ts)
-      .await?
-      .is_some(),
+  assert_eq!(
+    cluster.get_value(&old_physical, snapshot_ts).await?,
+    Some(old_snap_val.clone()),
     "the old snapshot must stay readable until GC runs"
   );
   let new_key = fill_rows(&cluster, &updated, 2).await?;
   let new_physical = codec.pack_key(&new_key);
-  assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
+  let new_val = cluster
+    .get_value(&new_physical, u64::MAX)
+    .await?
+    .expect("new truncated table row must exist");
+  assert!(!new_val.is_empty());
 
   let abort = abort_token();
   let early = advance_gc(
@@ -125,7 +125,10 @@ async fn truncate_case(count: i64) -> TestResult {
   )
   .await?;
   assert_eq!(drain_after_restart(&cluster, &codec, early).await?, 0);
-  assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
+  assert_eq!(
+    cluster.get_value(&old_physical, u64::MAX).await?,
+    Some(old_snap_val)
+  );
   assert!(cluster.destroy_li().is_empty());
 
   let safe = advance_gc(&cluster, &codec, outcome.commit_ts, &abort).await?;
@@ -147,9 +150,16 @@ async fn truncate_case(count: i64) -> TestResult {
   }
   assert!(!table_visible(&cluster, &codec, 4351, u64::MAX).await?);
   assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_none());
-  assert!(cluster.get_value(&adj_physical, u64::MAX).await?.is_some());
+  let adj_val = cluster
+    .get_value(&adj_physical, u64::MAX)
+    .await?
+    .expect("adjacent table row must survive");
+  assert!(!adj_val.is_empty());
   assert!(table_visible(&cluster, &codec, 4352, u64::MAX).await?);
-  assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
+  assert_eq!(
+    cluster.get_value(&new_physical, u64::MAX).await?,
+    Some(new_val)
+  );
   assert!(table_visible(&cluster, &codec, updated.phys_table_id, u64::MAX).await?);
   let kv = backend(&cluster)?;
   let check_queue = GcQueue::new();
@@ -183,25 +193,27 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   let old_physical = codec.pack_key(&old_key);
   let adj_physical = codec.pack_key(&adj_key);
   let snapshot_ts = cluster.tso_one().await?;
-  assert!(
-    cluster
-      .get_value(&old_physical, snapshot_ts)
-      .await?
-      .is_some()
-  );
+  let old_snap_val = cluster
+    .get_value(&old_physical, snapshot_ts)
+    .await?
+    .expect("old snapshot must see dropped table");
+  assert!(!old_snap_val.is_empty());
 
   let drop = executor.drop_table(&old_meta, budget).await?;
-  assert!(drop.gc_task_id.is_some());
+  let drop_task_id = drop.gc_task_id.expect("drop_table must emit gc_task_id");
+  assert_ne!(drop_task_id, 0);
   let new_meta = table_meta(1, 10, 4472);
   executor.create_table(&new_meta, budget).await?;
   let new_key = fill_rows(&cluster, &new_meta, 2).await?;
   let new_physical = codec.pack_key(&new_key);
-  assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
-  assert!(
-    cluster
-      .get_value(&old_physical, snapshot_ts)
-      .await?
-      .is_some(),
+  let new_val = cluster
+    .get_value(&new_physical, u64::MAX)
+    .await?
+    .expect("recreated table row must exist");
+  assert!(!new_val.is_empty());
+  assert_eq!(
+    cluster.get_value(&old_physical, snapshot_ts).await?,
+    Some(old_snap_val),
     "the old snapshot must stay readable until the drop task drains"
   );
 
@@ -219,9 +231,16 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   }
   assert!(!table_visible(&cluster, &codec, 4351, u64::MAX).await?);
   assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_none());
-  assert!(cluster.get_value(&adj_physical, u64::MAX).await?.is_some());
+  let adj_val = cluster
+    .get_value(&adj_physical, u64::MAX)
+    .await?
+    .expect("adjacent table row must survive drop");
+  assert!(!adj_val.is_empty());
   assert!(table_visible(&cluster, &codec, 4352, u64::MAX).await?);
-  assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
+  assert_eq!(
+    cluster.get_value(&new_physical, u64::MAX).await?,
+    Some(new_val)
+  );
   assert!(table_visible(&cluster, &codec, 4472, u64::MAX).await?);
   let loaded = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
     .await?
@@ -257,17 +276,21 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let ts = cluster.tso_one().await?;
     let (start, end) = table_range(4351);
     let truncated = prefix_end(&start).ok_or("trailing 0xFF has no prefix_end")?;
-    assert!(validate_range(&start, &truncated, 4096).is_err());
-    assert!(validate_range(&start, b"u", 4096).is_err());
+    assert!(matches!(
+      validate_range(&start, &truncated, 4096),
+      Err(DdlError::UnsafeRange(_))
+    ));
+    assert!(matches!(
+      validate_range(&start, b"u", 4096),
+      Err(DdlError::UnsafeRange(_))
+    ));
 
     let mut tampered = table_gc_task(99, 4351, ts);
     tampered.range_li = vec![(start, end), (table_range(4350).0, truncated)];
-    assert!(
-      GcQueue::new()
-        .persist(&codec, &kv, &tampered, budget)
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      GcQueue::new().persist(&codec, &kv, &tampered, budget).await,
+      Err(DdlError::UnsafeRange(_))
+    ));
 
     let raw_key = gc_task_key(codec.id().get(), ts, tampered.org_id, tampered.task_id);
     commit_mutation_li(
@@ -283,7 +306,10 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
       cluster.destroy_li().is_empty(),
       "preflight must reject the tampered task before any range destroy leaves"
     );
-    assert!(cluster.get_value(&physical, u64::MAX).await?.is_some());
+    assert_eq!(
+      cluster.get_value(&physical, u64::MAX).await?,
+      Some(b"kept".to_vec())
+    );
     Ok(())
   })
 }

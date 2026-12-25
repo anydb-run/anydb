@@ -329,6 +329,15 @@ pub struct EngineHub<H> {
   chain: H,
 }
 
+impl EngineHub<EngineEnd> {
+  /// Creates an empty engine hub with no registered adapters.
+  #[inline]
+  #[must_use]
+  pub const fn empty() -> Self {
+    Self { chain: EngineEnd }
+  }
+}
+
 impl<A: EngineAdapterSpi> EngineHub<EngineLink<A, EngineEnd>> {
   /// Creates a hub from the first adapter, failing at compile time if `ENGINE_ID >= 64`.
   #[inline]

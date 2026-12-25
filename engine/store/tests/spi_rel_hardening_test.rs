@@ -586,12 +586,27 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
       .expect("row present");
     assert_eq!(loaded.email, "b@ex.io");
     assert!(
-      RelIndex::lookup(&engine, &txn, TBL_ID, IDX_EMAIL, &[Datum::Text("a@ex.io")])
-        .await?
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &txn,
+        TBL_ID,
+        &shard,
+        IDX_EMAIL,
+        &[Datum::Text("a@ex.io")],
+      )
+      .await?
+      .is_empty()
     );
     assert_eq!(
-      RelIndex::lookup(&engine, &txn, TBL_ID, IDX_EMAIL, &[Datum::Text("b@ex.io")]).await?,
+      RelIndex::lookup(
+        &engine,
+        &txn,
+        TBL_ID,
+        &shard,
+        IDX_EMAIL,
+        &[Datum::Text("b@ex.io")],
+      )
+      .await?,
       vec![row1.key().to_handle()]
     );
     txn.commit().await?;

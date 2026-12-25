@@ -118,8 +118,14 @@ fn sql_type_and_value_ordering() {
   let v4_b = InetAddr::v4([10, 0, 0, 1], 16).expect("valid v4");
   let v4_c = InetAddr::v4([10, 0, 0, 9], 24).expect("valid v4");
   let v6_a = InetAddr::v6([0; 16], 64).expect("valid v6");
-  assert!(InetAddr::v4([10, 0, 0, 1], 33).is_err());
-  assert!(InetAddr::v6([0; 16], 129).is_err());
+  assert!(matches!(
+    InetAddr::v4([10, 0, 0, 1], 33),
+    Err(TypeErr::InvalidValue(_))
+  ));
+  assert!(matches!(
+    InetAddr::v6([0; 16], 129),
+    Err(TypeErr::InvalidValue(_))
+  ));
   // Common prefix of /16 and /24 is /16 (`10.0`), equal; shorter prefix (/16) sorts first.
   assert_eq!(v4_b.cmp_pg(v4_a), Ordering::Less);
   // Equal prefix & mask length compare full address.
@@ -345,11 +351,23 @@ fn keyspace_id_layout_and_codec_contracts() {
 
   let last = KeyspaceId::new(MAX_KEYSPACE_ID).expect("max 24-bit id");
   assert_eq!(last.api_v2_upper_bound().as_slice(), b"y");
-  assert!(KeyspaceId::new(MAX_KEYSPACE_ID + 1).is_err());
+  assert!(matches!(
+    KeyspaceId::new(MAX_KEYSPACE_ID + 1),
+    Err(TypeErr::InvalidId(_))
+  ));
 
-  assert!(KeyspaceLayout::new("").is_err());
-  assert!(KeyspaceLayout::new("bad/prefix").is_err());
-  assert!(KeyspaceLayout::new("abcdefghijklm").is_err());
+  assert!(matches!(
+    KeyspaceLayout::new(""),
+    Err(TypeErr::InvalidValue(_))
+  ));
+  assert!(matches!(
+    KeyspaceLayout::new("bad/prefix"),
+    Err(TypeErr::InvalidValue(_))
+  ));
+  assert!(matches!(
+    KeyspaceLayout::new("abcdefghijklm"),
+    Err(TypeErr::InvalidValue(_))
+  ));
   let layout = KeyspaceLayout::new("abcdefghijkl").expect("valid prefix");
   assert_eq!(&*layout.sys_name(), "abcdefghijkl_sys");
   assert_eq!(
@@ -376,13 +394,16 @@ fn keyspace_id_layout_and_codec_contracts() {
   assert_eq!(codec.try_strip_key(&packed), Some(b"tbl_1".as_slice()));
 
   let other = KeyspaceCodec::from_id(KeyspaceId::new(43).expect("valid")).pack_key(b"tbl_1");
-  assert!(codec.strip_key(&other).is_err());
+  assert!(matches!(
+    codec.strip_key(&other),
+    Err(TypeErr::InvalidValue(_))
+  ));
   assert_eq!(codec.try_strip_key(&other), None);
 
   let (s1, e1) = codec.pack_range(b"a", b"");
   assert_eq!(s1, codec.pack_key(b"a"));
   assert_eq!(e1, codec.end_key());
-  assert!(codec.validate_physical_range(&s1, &e1).is_ok());
+  assert_eq!(codec.validate_physical_range(&s1, &e1), Ok(()));
 
   assert_eq!(
     colocation_shard_slice(b"plain").expect("non-colocated"),
@@ -397,9 +418,12 @@ fn keyspace_id_layout_and_codec_contracts() {
     colocation_shard_slice(b"s\x04ten1_row_999").expect("colocated same shard"),
     b"ten1"
   );
-  assert!(colocation_shard_slice(b"s").is_err());
-  assert!(colocation_shard_slice(b"s\x00abc").is_err());
-  assert!(colocation_shard_slice(b"s\x05abc").is_err());
+  assert_eq!(colocation_shard_slice(b"s"), Err(TypeErr::Truncated));
+  assert!(matches!(
+    colocation_shard_slice(b"s\x00abc"),
+    Err(TypeErr::InvalidValue(_))
+  ));
+  assert_eq!(colocation_shard_slice(b"s\x05abc"), Err(TypeErr::Truncated));
 }
 
 #[test]
@@ -417,7 +441,10 @@ fn fn_module_path_validation_and_normalization() {
     "a\x7fb",
   ] {
     assert!(
-      anydb_spi_type::normalize_fn_module_path(bad).is_err(),
+      matches!(
+        anydb_spi_type::normalize_fn_module_path(bad),
+        Err(TypeErr::InvalidValue(_))
+      ),
       "expected invalid path rejection for `{bad:?}`"
     );
   }

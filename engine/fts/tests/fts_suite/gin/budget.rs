@@ -48,15 +48,16 @@ fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestErr
     }
     // The complement streams document rows, so a tombstoned document must no
     // longer appear even though its posting deltas only mark it dead.
+    let removed_doc = indexed_li[1].0;
     let removed = delete(&gin, &mut txn, &handle(2)).await?;
-    assert!(removed.is_some());
+    assert_eq!(removed, Some(removed_doc));
     let hit_li = search(
       &gin,
       &mut txn,
       &TsQuery::Not(Box::new(TsQuery::lexeme("alpha"))),
     )
     .await?;
-    assert!(!hit_li.contains(&removed.ok_or("missing removed doc")?));
+    assert!(!hit_li.contains(&removed_doc));
     Ok::<(), TestError>(())
   })?;
   Ok(())

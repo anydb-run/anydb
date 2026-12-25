@@ -7,11 +7,12 @@ use anydb_base::{
   TimeoutCeiling,
 };
 use anydb_catalog::{
-  Catalog, CatalogNameKind, ColumnMeta, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject,
-  ReplicaIdentity, TableExtList, TableMeta, meta_name_key, meta_name_schema_prefix,
+  Catalog, CatalogNameKind, ColumnMeta, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject,
+  ReplicaIdentity, TableExtList, TableMeta, is_cas_conflict, meta_name_key,
+  meta_name_schema_prefix,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 
@@ -150,10 +151,12 @@ fn r9k7a_move_rename_keeps_source_name_range_clean_and_rejects_collision() -> Te
     conflict.schema_id = dst_schema;
     conflict.name = "taken".into();
     assert!(
-      catalog
-        .move_table_with_ext(src_schema, &conflict, 2, &TableExtList::default(), budget)
-        .await
-        .is_err(),
+      matches!(
+        catalog
+          .move_table_with_ext(src_schema, &conflict, 2, &TableExtList::default(), budget)
+          .await,
+        Err(Error::Kv(KvErr::AlreadyExists))
+      ),
       "destination name collision must fail"
     );
     assert_eq!(
@@ -236,10 +239,12 @@ fn r9k7a_meta_object_name_writes_reject_collision_without_overwrite() -> TestRes
 
     catalog.put_view(&view(7, "v1"), budget).await?;
     assert!(
-      catalog
-        .register_meta_object(MetaKind::View, &view(8, "v1"), budget)
-        .await
-        .is_err(),
+      matches!(
+        catalog
+          .register_meta_object(MetaKind::View, &view(8, "v1"), budget)
+          .await,
+        Err(Error::Kv(KvErr::AlreadyExists))
+      ),
       "duplicate object name must fail"
     );
     assert_eq!(
@@ -260,7 +265,10 @@ fn r9k7a_meta_object_name_writes_reject_collision_without_overwrite() -> TestRes
 
     catalog.put_view(&view(9, "v2"), budget).await?;
     assert!(
-      catalog.put_view(&view(9, "v1"), budget).await.is_err(),
+      matches!(
+        catalog.put_view(&view(9, "v1"), budget).await,
+        Err(Error::Kv(KvErr::AlreadyExists))
+      ),
       "rename onto an existing name must fail"
     );
     assert_eq!(
@@ -357,9 +365,15 @@ fn r9k7a_concurrent_register_same_table_name_has_one_winner() -> TestResult {
       cat_b.register_table(&meta_b, 1, budget),
     )
     .await;
-    let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
-    assert_eq!(ok_cnt, 1, "exactly one concurrent creator must win");
-    let winner_id = if res_a.is_ok() { 4_u64 } else { 5_u64 };
+    let winner_id = match (res_a, res_b) {
+      (Ok(()), Err(Error::Kv(err))) if is_cas_conflict(&err) => 4_u64,
+      (Err(Error::Kv(err)), Ok(())) if is_cas_conflict(&err) => 5_u64,
+      (left, right) => {
+        return Err(
+          format!("expected one winner and one CAS loser, got {left:?} / {right:?}").into(),
+        );
+      }
+    };
 
     assert_eq!(
       cat_a

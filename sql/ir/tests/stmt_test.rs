@@ -210,7 +210,10 @@ fn update_and_delete_share_assignment_shape() {
   };
 
   assert_eq!(update.set_li.len(), 1);
-  assert!(update.where_clause.is_some());
+  assert_eq!(
+    update.where_clause.as_deref(),
+    Some(&equal(column("id"), IrExpr::Int(7)))
+  );
   assert!(delete.returning_li.is_empty());
   match delete.where_clause.as_deref() {
     Some(IrExpr::InList { item_li, .. }) => assert_eq!(item_li.len(), 2),

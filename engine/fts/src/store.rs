@@ -5,10 +5,10 @@
 //! [`KvGinStore`] is the production adapter over one [`SqlTxn`].
 
 use core::future::Future;
-use std::{collections::BTreeMap, time::Instant, vec::IntoIter};
+use std::{collections::BTreeMap, vec::IntoIter};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
-use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::{SqlTxn, sidecar_object_byte};
 use ordkey::next_key;
@@ -394,11 +394,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
 /// base error into the GIN error type.
 #[inline]
 pub(crate) fn check_budget(budget: TimeoutBudget) -> Result<()> {
-  budget.check(Instant::now()).map_err(|err| match err {
-    AnydbBaseError::Timeout(kind) => Error::Timeout(kind),
-    // `TimeoutBudget::check` reports expired deadlines only.
-    _ => Error::Timeout(TimeoutKind::Statement),
-  })
+  budget.check_now().map_err(Error::from)
 }
 
 /// A page cursor owns no transaction borrow, so two ranges can be merged

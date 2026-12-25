@@ -8,7 +8,8 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease, advisory_owner_raw, node_lease_key};
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_ddl::{
-  GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet, table_range,
+  Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet,
+  table_range,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -351,7 +352,10 @@ fn gc_advance_and_drain_recovers_after_transient_delete_error() -> TestResult {
         },
       )
       .await;
-    assert!(first_err.is_err());
+    assert!(
+      matches!(first_err, Err(DdlError::Kv(KvErr::Unavailable(_)))),
+      "expected injected KvErr::Unavailable, got {first_err:?}"
+    );
     assert_eq!(safe_points.gc_bound(ks)?.gc_safe_point, first_sp);
     assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
 

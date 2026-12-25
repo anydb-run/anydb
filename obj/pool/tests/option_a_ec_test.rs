@@ -64,6 +64,10 @@ impl ObjStore for LocalDiskSlot {
     self.0.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.0.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.0.list_page(req).await
   }
@@ -113,6 +117,10 @@ impl ObjStore for RemoteDriveClient {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.0.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.0.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

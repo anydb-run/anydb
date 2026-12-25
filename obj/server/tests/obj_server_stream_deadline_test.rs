@@ -249,6 +249,10 @@ async fn streaming_client_times_out_on_stalled_server_and_invalidates_conn() {
       self.inner.delete(key).await
     }
 
+    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+      self.inner.delete_if_version(key, expected_version).await
+    }
+
     async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
       self.inner.fence_epoch(scope, epoch).await
     }

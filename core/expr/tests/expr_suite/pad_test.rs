@@ -1,7 +1,7 @@
 //! `lpad`/`rpad` byte accounting for multi-character fill strings.
 
 use anydb_base::Datum;
-use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
+use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
 
 #[test]
 fn pad_multi_char_fill_respects_limit() -> Result<()> {
@@ -43,7 +43,10 @@ fn pad_multi_char_fill_respects_limit() -> Result<()> {
     },
   ];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(eval_row(&ir, ExprId(3), &ctx).is_err());
+  assert!(matches!(
+    eval_row(&ir, ExprId(3), &ctx),
+    Err(Error::InvalidArgument("pad result is too large"))
+  ));
 
   let node_li = [
     ExprNode::Text("x"),
@@ -55,6 +58,9 @@ fn pad_multi_char_fill_respects_limit() -> Result<()> {
     },
   ];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(eval_row(&ir, ExprId(3), &ctx).is_err());
+  assert!(matches!(
+    eval_row(&ir, ExprId(3), &ctx),
+    Err(Error::InvalidArgument("pad result is too large"))
+  ));
   Ok(())
 }

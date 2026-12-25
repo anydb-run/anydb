@@ -158,11 +158,17 @@ fn phys_extent_domain_stays_strictly_below_2_to_30_while_64bit_table_encodes_cle
     assert!(extent.start_phys_id >= FIRST_USER_PHYS_TABLE_ID);
     assert!(extent.end_phys_id <= PHYS_EXTENT_BAND_END);
     assert_eq!(extent.end_phys_id, PHYS_EXTENT_BAND_END);
-    assert!(node.next_phys_extent(0, budget).await.is_err());
+    assert!(matches!(
+      node.next_phys_extent(0, budget).await,
+      Err(AutoIdErr::Overflow { max }) if max == PHYS_EXTENT_BAND_END - 1
+    ));
 
     // Restarting must keep the extent domain fenced instead of wrapping.
     let restarted = allocator(store)?;
-    assert!(restarted.next_phys_extent(0, budget).await.is_err());
+    assert!(matches!(
+      restarted.next_phys_extent(0, budget).await,
+      Err(AutoIdErr::Overflow { max }) if max == PHYS_EXTENT_BAND_END - 1
+    ));
 
     // Key codec and catalog boundaries preserve ordering and uniqueness across
     // 31-bit, 32-bit, and 63-bit positive `i64` physical table identifiers.

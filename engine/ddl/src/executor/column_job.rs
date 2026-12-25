@@ -2,7 +2,7 @@
 //! lookup/abort/batch-publish helpers.
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{ColId, TimeoutBudget};
+use anydb_base::{ColId, TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{
   CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key,
 };
@@ -16,7 +16,7 @@ use super::{
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   job::{DdlJob, DdlJobState, DdlKind, TableLease, active_key, add_col_ptr_key},
 };
 
@@ -28,7 +28,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     meta: &TableMeta,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let res = self
       .active_add_column_job_in_txn(&txn, meta, deadline)
@@ -158,13 +158,13 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .await?
       .ok_or(Error::LeaseLost)?;
     let outcome = async {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
         Ok(ts) => ts,
         Err(err) => {
           let _ = txn.rollback().await;
-          return Err(err);
+          return Err(err.into());
         }
       };
       let prep: Result<_> = async {
@@ -282,7 +282,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     job_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let key = active_key(shard, job_id, meta.org_id.get());
     match self.backend.get(&key, None, deadline).await? {
       Some(bytes) => {
@@ -355,7 +355,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     abort: &AbortToken,
     lease: &TableLease<'_, B>,
   ) -> Result<DropColumnReport> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let start_ts = hlc_to_tso_u64(txn.start_ts());
     let current = self.read_current_in_txn(&txn, meta, budget).await;

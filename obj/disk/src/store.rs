@@ -621,6 +621,56 @@ impl<V: VolStore> DiskObjStore<V> {
       stream_class: cond.stream_class,
     })
   }
+
+  async fn commit_wal_record_locked(&self, rec: CommitRecord, update_fence: bool) -> ObjResult<()> {
+    let cur_wal_len = self.catalog.borrow().synced_wal_len;
+    let new_wal_len = self
+      .wal_writer
+      .lock()
+      .await
+      .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+      .await?;
+    let need_checkpoint = {
+      let mut state = self.catalog.borrow_mut();
+      if update_fence {
+        let mut cache = self.fence_cache.borrow_mut();
+        apply_wal_record(&mut state, rec, Some(&mut cache))?;
+      } else {
+        apply_wal_record(&mut state, rec, None)?;
+      }
+      state.synced_wal_len = new_wal_len;
+      state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
+        || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
+    };
+    if need_checkpoint {
+      Box::pin(self.checkpoint_catalog_locked()).await?;
+    }
+    Ok(())
+  }
+
+  async fn delete_inner(&self, key: &ObjKey, expected_version: Option<u64>) -> ObjResult<bool> {
+    let _guard = self.acquire_write_lock_and_refresh().await?;
+
+    let Some(entry) = self.lookup_live_entry_locked(key).await? else {
+      return Ok(false);
+    };
+    if expected_version.is_some_and(|want| entry.obj_gen != want) {
+      return Ok(false);
+    }
+
+    let next_lsn = self.catalog.borrow().next_lsn.saturating_add(1);
+    let rec = CommitRecord {
+      lsn: next_lsn,
+      fence_scope: None,
+      fence_epoch: 0,
+      op: CommitOp::Tombstone {
+        key: key.as_str().to_owned(),
+        epoch: entry.epoch.0,
+      },
+    };
+    self.commit_wal_record_locked(rec, false).await?;
+    Ok(true)
+  }
 }
 
 impl<V: VolStore> ObjStore for DiskObjStore<V> {
@@ -688,45 +738,11 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Box::pin(async {
-      let _guard = self.acquire_write_lock_and_refresh().await?;
+    Box::pin(self.delete_inner(key, None)).await
+  }
 
-      let Some(entry) = self.lookup_live_entry_locked(key).await? else {
-        return Ok(false);
-      };
-
-      let (next_lsn, cur_wal_len) = {
-        let s = self.catalog.borrow();
-        (s.next_lsn.saturating_add(1), s.synced_wal_len)
-      };
-      let rec = CommitRecord {
-        lsn: next_lsn,
-        fence_scope: None,
-        fence_epoch: 0,
-        op: CommitOp::Tombstone {
-          key: key.as_str().to_owned(),
-          epoch: entry.epoch.0,
-        },
-      };
-      let new_wal_len = self
-        .wal_writer
-        .lock()
-        .await
-        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
-        .await?;
-      let need_checkpoint = {
-        let mut state = self.catalog.borrow_mut();
-        apply_wal_record(&mut state, rec, None)?;
-        state.synced_wal_len = new_wal_len;
-        state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
-          || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
-      };
-      if need_checkpoint {
-        Box::pin(self.checkpoint_catalog_locked()).await?;
-      }
-      Ok(true)
-    })
-    .await
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    Box::pin(self.delete_inner(key, Some(expected_version))).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -750,10 +766,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
           actual: epoch,
         });
       }
-      let (next_lsn, cur_wal_len) = {
-        let state = self.catalog.borrow();
-        (state.next_lsn.saturating_add(1), state.synced_wal_len)
-      };
+      let next_lsn = self.catalog.borrow().next_lsn.saturating_add(1);
       let rec = CommitRecord {
         lsn: next_lsn,
         fence_scope: Some(scope.to_owned()),
@@ -763,23 +776,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
           epoch: epoch.0,
         },
       };
-      let new_wal_len = self
-        .wal_writer
-        .lock()
-        .await
-        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
-        .await?;
-      let need_checkpoint = {
-        let mut state = self.catalog.borrow_mut();
-        let mut cache = self.fence_cache.borrow_mut();
-        apply_wal_record(&mut state, rec, Some(&mut cache))?;
-        state.synced_wal_len = new_wal_len;
-        state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
-          || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
-      };
-      if need_checkpoint {
-        Box::pin(self.checkpoint_catalog_locked()).await?;
-      }
+      self.commit_wal_record_locked(rec, true).await?;
       Ok(epoch)
     })
     .await

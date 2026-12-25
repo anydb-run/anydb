@@ -194,11 +194,11 @@ fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
         .await?
         .is_none()
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_trigger(org_id, db_id, dst_schema, 203, budget)
-        .await?
-        .is_some()
+        .await?,
+      Some(third.clone())
     );
 
     catalog

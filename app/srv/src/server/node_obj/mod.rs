@@ -24,7 +24,7 @@ use {
     node::service_peer_addr,
     obj_adapter::{LocalDiskObj, LocalObjTarget},
   },
-  crate::role::is_raw_dev_path,
+  crate::role::{RawDevCache, is_raw_dev_path},
   anydb_obj_disk::{DiskCfg, DiskObjStore, probe_raw_drive_li},
   anydb_obj_server::PoolSlotHandle,
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore},
@@ -77,7 +77,10 @@ struct RawDriveSpec {
 }
 
 #[cfg(feature = "role-obj")]
-fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>> {
+fn resolve_raw_drive_specs(
+  cfg: &DaemonCfg,
+  raw_cache: &RawDevCache,
+) -> Result<Option<Vec<RawDriveSpec>>> {
   let raw_li = if cfg.node.nvme_li.is_empty() {
     let probed = probe_raw_drive_li();
     if probed.is_empty() {
@@ -88,7 +91,7 @@ fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>>
     .node
     .nvme_li
     .iter()
-    .any(|nvme| is_raw_dev_path(&nvme.path))
+    .any(|nvme| raw_cache.is_raw_dev_path(&nvme.path))
   {
     cfg
       .node
@@ -124,25 +127,33 @@ fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>>
 }
 
 #[cfg(feature = "role-obj")]
-fn is_raw_layout(cfg: &DaemonCfg) -> Option<usize> {
+fn is_raw_layout(cfg: &DaemonCfg, raw_cache: &RawDevCache) -> Option<usize> {
   if cfg.node.nvme_li.is_empty() {
     let cnt = probe_raw_drive_li().len();
     (cnt > 0).then_some(cnt)
-  } else if cfg.node.nvme_li.iter().any(|d| is_raw_dev_path(&d.path)) {
+  } else if cfg
+    .node
+    .nvme_li
+    .iter()
+    .any(|d| raw_cache.is_raw_dev_path(&d.path))
+  {
     Some(cfg.node.nvme_li.len())
   } else {
     None
   }
 }
 
-/// Computes per-core [`CoreIoCtxCfg`] from the actual mounted NVMe subset on `core_idx` (`IF135`).
+/// Computes per-core [`CoreIoCtxCfg`] using explicit [`RawDevCache`] (`IF135`).
 #[must_use]
-pub fn core_io_ctx_cfg_for_core(
+pub fn core_io_ctx_cfg_for_core_with_cache(
   cfg: &DaemonCfg,
   core_idx: usize,
   total_cores: usize,
   roles: ResolvedRoles,
+  raw_cache: Option<&RawDevCache>,
 ) -> CoreIoCtxCfg {
+  #[cfg(not(feature = "role-obj"))]
+  let _ = raw_cache;
   let mut out = CoreIoCtxCfg::new();
   let cores = total_cores.max(1);
   if !roles.uses_local_disk() {
@@ -161,7 +172,10 @@ pub fn core_io_ctx_cfg_for_core(
     return out;
   }
   #[cfg(feature = "role-obj")]
-  if let Some(raw_cnt) = is_raw_layout(cfg) {
+  if let Some(raw_cnt) = raw_cache.map_or_else(
+    || is_raw_layout(cfg, &RawDevCache::default()),
+    |c| is_raw_layout(cfg, c),
+  ) {
     if core_idx == 0 {
       let sum = cfg
         .node
@@ -230,6 +244,17 @@ pub fn core_io_ctx_cfg_for_core(
   out
 }
 
+/// Computes per-core [`CoreIoCtxCfg`] from the actual mounted NVMe subset on `core_idx` (`IF135`).
+#[must_use]
+pub fn core_io_ctx_cfg_for_core(
+  cfg: &DaemonCfg,
+  core_idx: usize,
+  total_cores: usize,
+  roles: ResolvedRoles,
+) -> CoreIoCtxCfg {
+  core_io_ctx_cfg_for_core_with_cache(cfg, core_idx, total_cores, roles, None)
+}
+
 #[cfg(feature = "role-obj")]
 async fn ensure_no_persisted_ec_pool(primary: &LocalDiskObj) -> Result<()> {
   for raw in [POOL_LAYOUT_KEY, "m/sys/node/pool_layout"] {
@@ -252,11 +277,12 @@ async fn ensure_no_persisted_ec_pool(primary: &LocalDiskObj) -> Result<()> {
 async fn open_core0_drive_li(
   cfg: &DaemonCfg,
   raw_specs: Option<Vec<RawDriveSpec>>,
+  raw_cache: &RawDevCache,
 ) -> Result<Vec<LocalDiskObj>> {
   if let Some(specs) = raw_specs {
     let mut drive_li = Vec::with_capacity(specs.len());
     for RawDriveSpec { meta_dir, dev_path } in specs {
-      let disk = if is_raw_dev_path(&dev_path) {
+      let disk = if raw_cache.is_raw_dev_path(&dev_path) {
         DiskObjStore::open_raw(DiskCfg::new(meta_dir), &dev_path).await
       } else {
         DiskObjStore::open(DiskCfg::new(meta_dir)).await
@@ -315,7 +341,8 @@ fn requires_obj_backend(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool {
   roles.kv || roles.s3 || roles.compact || (roles.mail && cfg.conf_dir.join("mail.nt").exists())
 }
 
-/// Opens per-core local `DiskObjStore` / `PoolCluster` (or connects remote `PeerObjClient`) (`P02` + `IF126` + `IF131` + `IF184` + `IF187`).
+/// Opens per-core local `DiskObjStore` / `PoolCluster` using explicit [`RawDevCache`]
+/// (`P02` + `IF126` + `IF131` + `IF184` + `IF187`).
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -325,27 +352,36 @@ fn requires_obj_backend(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool {
   feature = "role-compact",
   feature = "mail_send"
 ))]
-pub async fn boot_node_obj(
+pub async fn boot_node_obj_with_cache(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
   core_idx: usize,
   stop: &Shutdown,
+  raw_cache: Option<&RawDevCache>,
 ) -> Result<(Option<NodeObjStore>, Vec<ListenerHandle>)> {
   let mut handles = Vec::new();
   if roles.obj {
     #[cfg(feature = "role-obj")]
     {
+      let fallback_cache;
+      let cache = match raw_cache {
+        Some(cache) => cache,
+        None => {
+          fallback_cache = RawDevCache::default();
+          &fallback_cache
+        }
+      };
       let ec_cfg = cfg
         .node
         .nvme_li
         .first()
         .filter(|d| d.ec_m > 0)
         .map(|d| (d.ec_k, d.ec_m));
-      let raw_specs = resolve_raw_drive_specs(cfg)?;
+      let raw_specs = resolve_raw_drive_specs(cfg, cache)?;
       let is_raw = raw_specs.is_some();
 
       if core_idx == 0 {
-        let drive_li = open_core0_drive_li(cfg, raw_specs).await?;
+        let drive_li = open_core0_drive_li(cfg, raw_specs, cache).await?;
         let primary = drive_li
           .first()
           .cloned()
@@ -464,6 +500,25 @@ pub async fn boot_node_obj(
     )));
   }
 
-  let _ = (cfg, core_idx, stop);
+  let _ = (cfg, core_idx, stop, raw_cache);
   Ok((None, handles))
+}
+
+/// Opens per-core local `DiskObjStore` / `PoolCluster` (or connects remote `PeerObjClient`) (`P02` + `IF126` + `IF131` + `IF184` + `IF187`).
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
+pub async fn boot_node_obj(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  core_idx: usize,
+  stop: &Shutdown,
+) -> Result<(Option<NodeObjStore>, Vec<ListenerHandle>)> {
+  boot_node_obj_with_cache(cfg, roles, core_idx, stop, None).await
 }

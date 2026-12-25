@@ -1,62 +1,29 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+mod common;
 
 use anydb_mock_rel::{
   MemRelEngine, conformance, decode_row, encode_key_col, encode_row, shard_prefix_of,
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PutMode, RelAutoId,
-  RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange, ShardKey,
-  TableKind, TableMeta,
+  CdcBuf, ColumnMeta, DatabaseMeta, Handle, IndexKind, IndexMeta, PutMode, RelAutoId, RelCdc,
+  RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange, ShardKey, TableMeta,
 };
 use anydb_spi_type::{
-  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType,
-  TableId, TenantId,
+  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SqlType, TableId,
+  TenantId,
 };
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("mock future unexpectedly returned Pending"),
-  }
-}
+use common::block_on;
 
 fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
-  let mut email_idx = IndexMeta::new(IndexId::new(1), "idx_email", vec![ColId::new(2)]);
-  email_idx.unique = true;
-  let tag_idx = IndexMeta::new(IndexId::new(2), "idx_tag", vec![ColId::new(3)]);
-  let fts_idx = IndexMeta::new(IndexId::new(3), "idx_bio_fts", vec![ColId::new(4)])
-    .with_kind(IndexKind::Gin { raw: Vec::new() });
-
-  TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id,
-    name: "account".into(),
-    kind: TableKind::User,
-    version: SchemaVer::new(1),
-    handle: HandleLayout::IntPk(ColId::new(1)),
-    shard_by,
-    colocation_group: None,
-    column_li: vec![
-      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
-      ColumnMeta::new(ColId::new(2), "email", SqlType::Text),
-      ColumnMeta::new(ColId::new(3), "tag", SqlType::Text),
-      ColumnMeta::new(ColId::new(4), "bio", SqlType::Text),
-    ],
-    index_li: vec![email_idx, tag_idx, fts_idx],
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
+  let mut meta = common::user_table_meta(table_id, shard_by);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(4), "bio", SqlType::Text));
+  meta.index_li.push(
+    IndexMeta::new(IndexId::new(3), "idx_bio_fts", vec![ColId::new(4)])
+      .with_kind(IndexKind::Gin { raw: Vec::new() }),
+  );
+  meta
 }
 
 #[test]
@@ -215,6 +182,7 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         &engine,
         &rtxn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("old@example.com")]
       )
@@ -227,6 +195,7 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         &engine,
         &rtxn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("new@example.com")]
       )
@@ -235,15 +204,29 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       vec![h1.clone()]
     );
     assert!(
-      RelIndex::lookup(&engine, &rtxn, table, idx_tag, &[Datum::Text("alpha")])
-        .await
-        .expect("lookup old tag")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &rtxn,
+        table,
+        &shard,
+        idx_tag,
+        &[Datum::Text("alpha")]
+      )
+      .await
+      .expect("lookup old tag")
+      .is_empty()
     );
     assert_eq!(
-      RelIndex::lookup(&engine, &rtxn, table, idx_tag, &[Datum::Text("beta")])
-        .await
-        .expect("lookup new tag"),
+      RelIndex::lookup(
+        &engine,
+        &rtxn,
+        table,
+        &shard,
+        idx_tag,
+        &[Datum::Text("beta")]
+      )
+      .await
+      .expect("lookup new tag"),
       vec![h1.clone()]
     );
     rtxn.rollback().await.expect("rollback read");
@@ -282,6 +265,7 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         &engine,
         &check_txn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("ghost@example.com")]
       )
@@ -294,6 +278,7 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         &engine,
         &check_txn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("new@example.com")]
       )
@@ -328,6 +313,7 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         &engine,
         &final_txn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("new@example.com")]
       )
@@ -336,10 +322,17 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       .is_empty()
     );
     assert!(
-      RelIndex::lookup(&engine, &final_txn, table, idx_tag, &[Datum::Text("beta")])
-        .await
-        .expect("tag orphan")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &final_txn,
+        table,
+        &shard,
+        idx_tag,
+        &[Datum::Text("beta")]
+      )
+      .await
+      .expect("tag orphan")
+      .is_empty()
     );
     final_txn.rollback().await.expect("end final");
   });
@@ -681,5 +674,52 @@ fn rel_conformance_suite() {
     .await
     .unwrap();
     idx_txn.rollback().await.unwrap();
+
+    // Verify explicit shard lookup on a restarted reader without any in-memory write history.
+    let mut seed_txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    let h_tenant = Handle::new(99i64.to_be_bytes());
+    let tenant_row = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(99)),
+      (ColId::new(2), OwnedDatum::Text("tenant@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag99".into())),
+      (ColId::new(4), OwnedDatum::Text("tenant bio".into())),
+    ])
+    .expect("encode tenant row");
+    seed_txn
+      .put(
+        table_id,
+        &shard_b,
+        RowBytes::new(h_tenant.as_slice(), &tenant_row),
+        PutMode::Insert,
+      )
+      .await
+      .unwrap();
+    seed_txn.commit().await.unwrap();
+
+    let restarted = MemRelEngine::with_kv(engine.kv().clone());
+    restarted.register_table(user_table_meta(table_id, vec![ColId::new(1)]));
+    let rtxn = restarted
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    conformance::verify_rel_index_explicit_shard_lookup(
+      &rtxn,
+      &restarted,
+      &conformance::ExplicitShardLookupTarget {
+        table: table_id,
+        unique_idx: IndexId::new(1),
+        target_shard: &shard_b,
+        other_shard: &shard_a,
+        target_datum: Datum::Text("tenant@b.test"),
+        expected_handle: &h_tenant,
+      },
+      None,
+    )
+    .await
+    .unwrap();
+    rtxn.rollback().await.unwrap();
   });
 }

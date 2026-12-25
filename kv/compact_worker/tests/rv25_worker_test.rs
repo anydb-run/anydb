@@ -95,6 +95,10 @@ impl ObjStore for FaultyObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     if self.fail_list.get() {
       return Err(ObjErr::Io(Box::new(Error::other(

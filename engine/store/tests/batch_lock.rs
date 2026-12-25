@@ -188,7 +188,7 @@ async fn assert_key_locked(cluster: &MockKvCluster, key: &[u8], expected: bool) 
   if expected {
     assert!(matches!(res, Err(Error::LockUnavailable(_))), "{res:?}");
   } else {
-    assert!(res.is_ok(), "{res:?}");
+    assert!(matches!(res, Ok(ref locks) if locks.len() == 1), "{res:?}");
   }
   Ok(())
 }

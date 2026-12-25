@@ -10,7 +10,10 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_plan::{
   ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
   ir::BoundValue,
-  opt::{PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx, factor_or_predicates},
+  opt::{
+    PushdownPlan, PushdownSplitter, RuntimeFilterKind, ScanPushdown, SplitterCtx,
+    factor_or_predicates,
+  },
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
@@ -389,7 +392,13 @@ fn static_in_hint_follows_or_chain_limit_and_estimated_cardinality() -> TestResu
   let f128 = build_in_list(&mut p128, 1, 128, false)?;
   p128.root = push_scan(&mut p128, 1, 2, Some(0), Some(f128))?;
   let res128 = split_plan(&p128, hint_li.clone(), None)?;
-  assert!(res128.runtime_filter.is_some());
+  let rf128 = res128
+    .runtime_filter
+    .as_ref()
+    .expect("128-item IN list must push runtime filter");
+  assert_eq!(rf128.kind, RuntimeFilterKind::StaticIn);
+  assert_eq!(rf128.build_row_cnt, 128);
+  assert!(rf128.filter.is_some());
 
   // PK IN list with 64 ranges: large table keeps discrete range pruning,
   // small estimated cardinality switches to Bloom pushdown.
@@ -401,7 +410,13 @@ fn static_in_hint_follows_or_chain_limit_and_estimated_cardinality() -> TestResu
   assert!(big.runtime_filter.is_none());
 
   let small = split_plan(&p64, hint_li.clone(), Some(100))?;
-  assert!(small.runtime_filter.is_some());
+  let rf_small = small
+    .runtime_filter
+    .as_ref()
+    .expect("small table PK IN list switches to Bloom pushdown");
+  assert_eq!(rf_small.kind, RuntimeFilterKind::StaticIn);
+  assert_eq!(rf_small.build_row_cnt, 64);
+  assert!(rf_small.filter.is_some());
 
   let unknown = split_plan(&p64, hint_li.clone(), None)?;
   assert_eq!(unknown.range_li.len(), 64);

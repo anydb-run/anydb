@@ -1,6 +1,6 @@
 //! Length-prefixed wire writer and bounds-checked reader.
 
-use anydb_base::{WireReader, WireWriter};
+use anydb_base::{Error, WireReader, WireWriter};
 
 #[test]
 fn writer_reader_round_trip() {
@@ -37,10 +37,13 @@ fn truncation_and_bad_tags_are_rejected() {
   writer.raw(b"abc").unwrap();
   let truncated = &writer.buf[..4];
   let mut reader = WireReader::new(truncated);
-  assert!(reader.raw().is_err());
+  assert!(matches!(reader.raw(), Err(Error::Codec("wire truncated"))));
 
   let mut reader = WireReader::new(&[2]);
-  assert!(reader.opt_raw().is_err());
+  assert!(matches!(
+    reader.opt_raw(),
+    Err(Error::Codec("wire optional tag"))
+  ));
 }
 
 #[test]

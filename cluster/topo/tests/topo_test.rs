@@ -612,15 +612,21 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
       now_ms: DeadlineMs(6),
     })
     .unwrap();
+  let update_res = view.apply_member_cmd(MemberCmd::UpdateEndpoints {
+    node_id: NodeId(11),
+    incarnation: 1,
+    endpoint_li: ep(13, 9000),
+    expected_ver: v6,
+    now_ms: DeadlineMs(7),
+  });
   assert!(
-    view
-      .apply_member_cmd(MemberCmd::UpdateEndpoints {
-        node_id: NodeId(11),
-        incarnation: 1,
-        endpoint_li: ep(13, 9000),
-        expected_ver: v6,
-        now_ms: DeadlineMs(7),
+    matches!(
+      update_res,
+      Err(TopoErr::InvalidTransition {
+        from: MemberState::Down,
+        ..
       })
-      .is_err()
+    ),
+    "updating endpoints on a down member must fail with InvalidTransition, got {update_res:?}"
   );
 }

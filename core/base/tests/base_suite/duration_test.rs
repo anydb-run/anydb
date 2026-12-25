@@ -1,6 +1,6 @@
 //! Shared duration literal parsing.
 
-use anydb_base::parse_duration_ms;
+use anydb_base::{Error, parse_duration_ms};
 
 #[test]
 fn integer_and_fractional_units_are_supported() {
@@ -19,10 +19,17 @@ fn integer_and_fractional_units_are_supported() {
 
 #[test]
 fn invalid_and_overflowing_literals_are_rejected() {
-  assert!(parse_duration_ms("").is_err());
-  assert!(parse_duration_ms("ms").is_err());
-  assert!(parse_duration_ms("-1s").is_err());
-  assert!(parse_duration_ms("1x").is_err());
-  assert!(parse_duration_ms("1.2.3s").is_err());
-  assert!(parse_duration_ms("18446744073709551615d").is_err());
+  for (raw, want) in [
+    ("", "empty duration"),
+    ("ms", "invalid duration"),
+    ("-1s", "invalid duration"),
+    ("1x", "unknown duration suffix"),
+    ("1.2.3s", "invalid duration"),
+    ("18446744073709551615d", "duration overflows milliseconds"),
+  ] {
+    assert!(
+      matches!(parse_duration_ms(raw), Err(Error::InvalidParameter(msg)) if msg == want),
+      "literal {raw:?}"
+    );
+  }
 }

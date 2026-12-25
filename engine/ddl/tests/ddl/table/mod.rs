@@ -19,7 +19,7 @@ use anydb_ddl::{
 };
 use anydb_index::Handle;
 use anydb_spi_kv::{CdcCursor, CdcSource, KvErr};
-use anydb_spi_type::{KeyspaceCodec, KeyspaceId};
+use anydb_spi_type::{KeyspaceCodec, KeyspaceId, TypeErr};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -62,7 +62,10 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
     )
     .await?
     .ok_or("table is missing")?;
-    assert!(loaded.column(ColId::new(3)).is_some());
+    let added = loaded
+      .column(ColId::new(3))
+      .expect("altered table must expose added column 3");
+    assert_eq!(added.col_id, ColId::new(3));
     assert_eq!(loaded.table_version, 2);
 
     let mut moved = altered;
@@ -84,20 +87,38 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
   assert_eq!(end, vec![b'u']);
   let (start, end) = table_range(4096);
   assert!(start < end);
-  assert!(validate_range(&start, &end, 4096).is_ok());
+  validate_range(&start, &end, 4096)?;
   let reserved = table_range(4095);
-  assert!(validate_range(&reserved.0, &reserved.1, 4096).is_err());
-  assert!(validate_range(&end, &start, 4096).is_err());
+  assert!(matches!(
+    validate_range(&reserved.0, &reserved.1, 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
+  assert!(matches!(
+    validate_range(&end, &start, 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
   let mut bad = start.clone();
   bad[0] = b'x';
-  assert!(validate_range(&bad, &end, 4096).is_err());
-  assert!(validate_range(&start, b"v", 4096).is_err());
+  assert!(matches!(
+    validate_range(&bad, &end, 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
+  assert!(matches!(
+    validate_range(&start, b"v", 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
   let extent = extent_range(4096, 4160);
-  assert!(validate_range(&extent.0, &extent.1, 4096).is_ok());
+  validate_range(&extent.0, &extent.1, 4096)?;
   let wide = extent_range(4096, 4416);
-  assert!(validate_range(&wide.0, &wide.1, 4096).is_err());
+  assert!(matches!(
+    validate_range(&wide.0, &wide.1, 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
   let partial = extent_range(4096, 4161);
-  assert!(validate_range(&partial.0, &partial.1, 4096).is_err());
+  assert!(matches!(
+    validate_range(&partial.0, &partial.1, 4096),
+    Err(DdlError::UnsafeRange(_))
+  ));
   Ok(())
 }
 
@@ -121,10 +142,8 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
   for id in id_li {
     let (start, end) = table_range(id);
     assert!(start < end, "empty table range for {id}");
-    assert!(
-      validate_range(&start, &end, id).is_ok(),
-      "producer range rejected for {id}"
-    );
+    validate_range(&start, &end, id)
+      .map_err(|err| format!("producer range rejected for {id}: {err}"))?;
     let (physical_start, physical_end) = codec.pack_range(&start, &end);
     codec
       .validate_physical_range(&physical_start, &physical_end)
@@ -133,27 +152,35 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
   let (start_4350, _) = table_range(4350);
   let (_, end_4352) = table_range(4351);
   assert!(
-    validate_range(&start_4350, &end_4352, 4350).is_err(),
+    matches!(
+      validate_range(&start_4350, &end_4352, 4350),
+      Err(DdlError::UnsafeRange(_))
+    ),
     "a bound skipping the next table must fail"
   );
   let (start_4351, _) = table_range(4351);
   let truncated_end = prefix_end(&start_4351).ok_or("trailing 0xFF has no prefix_end")?;
   assert_ne!(truncated_end, table_range(4351).1);
   assert!(
-    validate_range(&start_4351, &truncated_end, 4351).is_err(),
+    matches!(
+      validate_range(&start_4351, &truncated_end, 4351),
+      Err(DdlError::UnsafeRange(_))
+    ),
     "the historical truncated end must be rejected"
   );
   let physical_4351 = codec.pack_key(&start_4351);
   assert!(
-    codec
-      .validate_physical_range(&physical_4351, &physical_4351)
-      .is_err(),
+    matches!(
+      codec.validate_physical_range(&physical_4351, &physical_4351),
+      Err(TypeErr::InvalidValue(_))
+    ),
     "empty physical bounds must be rejected"
   );
   assert!(
-    codec
-      .validate_physical_range(codec.end_key(), codec.end_key())
-      .is_err(),
+    matches!(
+      codec.validate_physical_range(codec.end_key(), codec.end_key()),
+      Err(TypeErr::InvalidValue(_))
+    ),
     "out-of-keyspace bounds must be rejected"
   );
   Ok(())
@@ -217,16 +244,14 @@ fn sharded_queue_lets_org_progress_independently() -> TestResult {
     queue.archive(&next_a, &lease_a, budget).await?;
     drop(lease_a);
 
-    assert!(
-      load_table(&backend(&cluster)?, org_b, DB_ID, SCHEMA_ID, 11, budget)
-        .await?
-        .is_some()
-    );
-    assert!(
-      load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
-        .await?
-        .is_some()
-    );
+    let loaded_b = load_table(&backend(&cluster)?, org_b, DB_ID, SCHEMA_ID, 11, budget)
+      .await?
+      .expect("org_b table 11 must exist");
+    assert_eq!(loaded_b.phys_table_id, meta_b.phys_table_id);
+    let loaded_a = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
+      .await?
+      .expect("org 1 table 10 must exist");
+    assert_eq!(loaded_a.phys_table_id, meta_a.phys_table_id);
     assert!(queue.next(shard_a, budget).await?.is_none());
     assert!(queue.next(shard_b, budget).await?.is_none());
     Ok(())
@@ -432,18 +457,17 @@ fn schema_version_cas_conflict_retries() -> TestResult {
     let executor = DdlExecutor::new(store, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = table_meta(1, 15, 5120);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    assert!(
-      load_table(
-        &backend(&cluster)?,
-        1,
-        DB_ID,
-        SCHEMA_ID,
-        15,
-        TimeoutBudget::empty()
-      )
-      .await?
-      .is_some()
-    );
+    let loaded = load_table(
+      &backend(&cluster)?,
+      1,
+      DB_ID,
+      SCHEMA_ID,
+      15,
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .expect("created table 15 must exist");
+    assert_eq!(loaded.phys_table_id, meta.phys_table_id);
     Ok(())
   })
 }

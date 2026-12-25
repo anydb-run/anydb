@@ -6,6 +6,6 @@ mod admit;
 mod hybrid;
 mod spi;
 
-pub use admit::{DEFAULT_MIN_ADMIT_FREQ, TinyLfuAdmission};
+pub use admit::{DEFAULT_MIN_ADMIT_FREQ, HybridAdmit, TinyLfuAdmission};
 pub use hybrid::{HybridCache, open_region_cache};
 pub use spi::HybridBlock;

@@ -15,18 +15,10 @@ use sd_reload::DrainGate;
 use super::ModuleServiceMask;
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::{DeployRx, deploy_channel};
+#[cfg(feature = "mail_send")]
+use crate::server::admin_uds::AdminMailInitCfg;
 #[cfg(feature = "role-compact")]
 use crate::server::node::spawn_compact_worker;
-#[cfg(any(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-compact",
-  feature = "mail_send"
-))]
-use crate::server::{node::boot_node_obj, obj_adapter::NodeObjStore};
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -37,7 +29,20 @@ use crate::{
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::{
   error::Error,
-  service::{PreloadedServices, validate_startup_for},
+  service::{self, PreloadedServices, validate_startup_for},
+};
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
+use crate::{
+  role::RawDevCache,
+  server::{node_obj::boot_node_obj_with_cache, obj_adapter::NodeObjStore},
 };
 
 /// Validates standalone non-SQL protocol configuration when no KV backend is active.
@@ -78,6 +83,11 @@ impl ServicePreload {
       let _ = (cfg, mask);
       Ok(Self {})
     }
+  }
+
+  #[cfg(feature = "mail_send")]
+  pub(super) fn admin_mail_init_cfg<O>(&self, obj: Option<O>) -> AdminMailInitCfg<O> {
+    service::admin_mail_init_from_preloaded(Some(&self.inner), obj)
   }
 }
 
@@ -141,8 +151,9 @@ pub(super) struct ObjHandle {
 }
 
 impl ObjHandle {
-  pub(super) async fn boot(
+  pub(super) async fn boot_with_cache(
     ctx: CoreBootCtx<'_>,
+    raw_cache: Option<&RawDevCache>,
     handle_li: &mut Vec<ListenerHandle>,
   ) -> Result<Self> {
     #[cfg(any(
@@ -155,7 +166,8 @@ impl ObjHandle {
       feature = "mail_send"
     ))]
     {
-      let (obj, obj_handles) = boot_node_obj(ctx.cfg, ctx.roles, ctx.core_idx, ctx.stop).await?;
+      let (obj, obj_handles) =
+        boot_node_obj_with_cache(ctx.cfg, ctx.roles, ctx.core_idx, ctx.stop, raw_cache).await?;
       handle_li.extend(obj_handles);
       Ok(Self { inner: obj })
     }
@@ -169,7 +181,7 @@ impl ObjHandle {
       feature = "mail_send"
     )))]
     {
-      let _ = (ctx, handle_li);
+      let _ = (ctx, raw_cache, handle_li);
       Ok(Self {})
     }
   }
@@ -228,8 +240,12 @@ mod kv_imp {
   use super::super::worker::spawn_generic_worker_loop;
   use super::{
     super::{ModuleCoreCtx, RealModuleListener},
-    AdminDeployHandle, CoreBootCtx, KvServiceArgs, ObjHandle,
+    AdminDeployHandle, CoreBootCtx, KvServiceArgs, ObjHandle, ServicePreload,
   };
+  #[cfg(not(feature = "mail_send"))]
+  use crate::server::admin_uds::spawn_admin_uds_task;
+  #[cfg(feature = "mail_send")]
+  use crate::server::admin_uds::spawn_admin_uds_task_with_mail;
   use crate::{
     admin::http::AdminState,
     config::DaemonCfg,
@@ -237,9 +253,7 @@ mod kv_imp {
     reload::ReloadHandle,
     role::ResolvedRoles,
     server::{
-      admin_uds::{
-        BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher,
-      },
+      admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
       bootstrap::ListenerHandle,
       kv_adapter::NodeKvBackend,
       node,
@@ -351,6 +365,8 @@ mod kv_imp {
       boot_gate: &BootGate,
       stop: &Shutdown,
       reload_handle: Option<&ReloadHandle>,
+      obj: &ObjHandle,
+      preloaded: &ServicePreload,
     ) -> Result<bool> {
       if let Some(kv_backend) = self.backend.as_ref() {
         let plane = Rc::new(
@@ -358,6 +374,17 @@ mod kv_imp {
             .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?,
         );
         if let Some(admin_uds_path) = cfg.admin_uds.clone() {
+          #[cfg(feature = "mail_send")]
+          spawn_admin_uds_task_with_mail(
+            Rc::clone(&plane),
+            admin_uds_path,
+            cfg.node_key.clone(),
+            boot_gate.clone(),
+            stop,
+            preloaded.admin_mail_init_cfg(obj.inner.clone()),
+          )
+          .await?;
+          #[cfg(not(feature = "mail_send"))]
           spawn_admin_uds_task(
             Rc::clone(&plane),
             admin_uds_path,
@@ -367,6 +394,8 @@ mod kv_imp {
           )
           .await?;
         }
+        #[cfg(not(feature = "mail_send"))]
+        let _ = (obj, preloaded);
         spawn_bootstrap_poll_watcher(&plane, boot_gate, stop)?;
         match ensure_startup_bootstrap_wait(&plane, cfg.node.consensus_peer_li.len() > 1, stop)
           .await
@@ -531,7 +560,7 @@ mod kv_imp {
 mod kv_imp {
   use anydb_net::Shutdown;
 
-  use super::{CoreBootCtx, KvServiceArgs, ObjHandle};
+  use super::{CoreBootCtx, KvServiceArgs, ObjHandle, ServicePreload};
   #[cfg(feature = "role-consensus")]
   use crate::server::{node, node_witness::WitnessRelayMesh};
   use crate::{
@@ -630,7 +659,10 @@ mod kv_imp {
       boot_gate: &BootGate,
       stop: &Shutdown,
       reload_handle: Option<&ReloadHandle>,
+      obj: &ObjHandle,
+      preloaded: &ServicePreload,
     ) -> Result<bool> {
+      let _ = (obj, preloaded);
       boot_gate.mark_ready();
       if let Some(rh) = reload_handle {
         rh.notify_pre_init_if_needed(cfg.admin_uds.is_some(), boot_gate.is_ready(), stop);

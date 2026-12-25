@@ -141,13 +141,13 @@ fn epoch_invalidation_blocks_stale_hits_after_100k_evictions() {
     assert_eq!(server.auth_stats().cache_miss_cnt, 1);
 
     // Hit cache before invalidation.
-    assert!(
-      server
-        .authenticate("mail.example.com", "alice@example.com", b"pass-v1")
-        .await
-        .expect("auth")
-        .is_some()
-    );
+    let cached = server
+      .authenticate("mail.example.com", "alice@example.com", b"pass-v1")
+      .await
+      .expect("auth")
+      .expect("cached principal");
+    assert_eq!(cached.account_id, account.account_id);
+    assert_eq!(cached.principal_id, Some(9));
     assert_eq!(server.auth_stats().cache_hit_cnt, 1);
 
     // Change password and invalidate target account, then flood 100,000 other
@@ -170,13 +170,13 @@ fn epoch_invalidation_blocks_stale_hits_after_100k_evictions() {
         .expect("old pw")
         .is_none()
     );
-    assert!(
-      server
-        .authenticate("mail.example.com", "alice@example.com", b"pass-v2")
-        .await
-        .expect("new pw")
-        .is_some()
-    );
+    let updated = server
+      .authenticate("mail.example.com", "alice@example.com", b"pass-v2")
+      .await
+      .expect("new pw")
+      .expect("new principal");
+    assert_eq!(updated.account_id, account.account_id);
+    assert_eq!(updated.principal_id, Some(9));
   });
 }
 
@@ -236,13 +236,13 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
     let mut server =
       MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter)
         .expect("valid test mail server");
-    assert!(
-      server
-        .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
-        .await
-        .expect("auth a")
-        .is_some()
-    );
+    let auth_a = server
+      .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
+      .await
+      .expect("auth a")
+      .expect("principal a");
+    assert_eq!(auth_a.mailbox, "alice@alpha.example");
+    assert_eq!(auth_a.principal_id, Some(11));
     assert_eq!(server.auth_stats().kdf_cnt, 1);
 
     // Tenant B triggers 10,000 invalidations overflowing AUTH_EPOCH_CAP (4096).
@@ -251,13 +251,13 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
     }
 
     // Tenant A's positive auth cache MUST remain intact (zero cross-tenant eviction wipe).
-    assert!(
-      server
-        .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
-        .await
-        .expect("cached a")
-        .is_some()
-    );
+    let cached_a = server
+      .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
+      .await
+      .expect("cached a")
+      .expect("cached principal a");
+    assert_eq!(cached_a.account_id, auth_a.account_id);
+    assert_eq!(cached_a.mailbox, "alice@alpha.example");
     assert_eq!(server.auth_stats().cache_hit_cnt, 1);
     assert_eq!(server.auth_stats().kdf_cnt, 1);
 

@@ -309,7 +309,11 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
     .with_sys_host(Rc::clone(&host))
     .with_max_row(Some(DEFAULT_CHUNK_ROW_CNT));
 
-    assert!(exec.pull_portal(&mut ctx).await?.is_some());
+    let initial_chunk = exec
+      .pull_portal(&mut ctx)
+      .await?
+      .ok_or("initial portal pull must return rows")?;
+    assert_eq!(initial_chunk.row_len(), DEFAULT_CHUNK_ROW_CNT);
     assert!(SyncCheckpoint::current().is_none());
     assert!(exec.pull_portal(&mut ctx).await?.is_none());
     assert!(ctx.suspended, "the portal must suspend at max_row");
@@ -331,7 +335,11 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
     ctx.abort = Some(resume_source.token());
     ctx.resume(Some(DEFAULT_CHUNK_ROW_CNT));
 
-    assert!(exec.pull_portal(&mut ctx).await?.is_some());
+    let resumed_chunk = exec
+      .pull_portal(&mut ctx)
+      .await?
+      .ok_or("resumed portal pull must return rows")?;
+    assert_eq!(resumed_chunk.row_len(), DEFAULT_CHUNK_ROW_CNT);
     assert!(
       take_snapshot().is_none(),
       "draining the suspended buffer must not evaluate new rows"

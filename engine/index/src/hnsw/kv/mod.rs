@@ -21,7 +21,7 @@ use ordkey::{next_key, prefix_end};
 type RowPair = (Vec<u8>, Vec<u8>);
 
 use crate::{
-  error::{Error, Result, budget_deadline, map_catalog_err},
+  error::{Error, Result, map_catalog_err},
   hnsw::{
     codec::{
       ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, HnswState, KvHnsw, META_TAG, REVERSE_TAG,
@@ -357,7 +357,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Vec<Option<Vec<u8>>>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     let value_li = self.backend.batch_get(&key_ref_li, ts, deadline).await?;
     self.observe_get(key_li, &value_li);
@@ -544,7 +544,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     limit: u32,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let deadline = budget_deadline(ctx.budget)?;
+    let deadline = ctx.budget.effective_deadline_checked()?;
     let limit_n = usize::try_from(limit).unwrap_or(usize::MAX);
     let pair_li = self
       .backend

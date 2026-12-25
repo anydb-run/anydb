@@ -270,34 +270,56 @@ fn varint_golden() -> TestResult {
 fn decimal_and_json_reject_trailing_or_short_payload() {
   let decimal = [1_u8, 0, 129, 0];
   let mut out = Vec::new();
-  assert!(encode_key(&KeyDatum::Decimal(&decimal), &mut out).is_err());
+  assert!(matches!(
+    encode_key(&KeyDatum::Decimal(&decimal), &mut out),
+    Err(Error::Decimal)
+  ));
 
   let json = [0x04_u8, 0x01, 0x00];
   out.clear();
-  assert!(encode_key(&KeyDatum::Json(&json), &mut out).is_err());
+  assert!(matches!(
+    encode_key(&KeyDatum::Json(&json), &mut out),
+    Err(Error::Json)
+  ));
 
   let short_object = [0x01_u8, 0, 0, 0, 0, 4, 0, 0, 0];
   out.clear();
-  assert!(encode_key(&KeyDatum::Json(&short_object), &mut out).is_err());
+  assert!(matches!(
+    encode_key(&KeyDatum::Json(&short_object), &mut out),
+    Err(Error::Json)
+  ));
 }
 
 #[test]
 fn invalid_tag_is_rejected() {
   let mut cursor = [0x7F_u8].as_slice();
-  assert!(decode_key(&mut cursor).is_err());
+  assert!(matches!(
+    decode_key(&mut cursor),
+    Err(Error::InvalidTag(0x7F))
+  ));
 }
 
 #[test]
 fn decode_rejects_truncated_and_malformed_frame() {
-  let bad_li = [
+  let bad_eof_li = [
     &[BYTEA_TAG, 1, 2, 3][..],
     &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
-    &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..],
   ];
-  for bad in bad_li {
+  for bad in bad_eof_li {
     let mut cursor = bad;
-    assert!(decode_key(&mut cursor).is_err(), "{bad:?}");
+    assert!(
+      matches!(
+        decode_key(&mut cursor),
+        Err(Error::UnexpectedEof("memcomparable bytes"))
+      ),
+      "{bad:?}"
+    );
   }
+  let mut pad_cursor = &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..];
+  assert!(matches!(
+    decode_key(&mut pad_cursor),
+    Err(Error::KeyPadding(0x00))
+  ));
 }
 
 #[test]
@@ -323,7 +345,7 @@ fn varint_rejects_overflow_beyond_u64() -> TestResult {
   encoded.push(VAR_INT_TAG);
   encoded.extend_from_slice(&raw);
   let mut cursor = encoded.as_slice();
-  assert!(decode_value(&mut cursor).is_err());
+  assert!(matches!(decode_value(&mut cursor), Err(Error::VarInt)));
 
   raw[9] = 0x01;
   encoded.truncate(1);
@@ -338,7 +360,10 @@ fn varint_rejects_overflow_beyond_u64() -> TestResult {
 fn decimal_rejects_zero_and_oversized_precision() {
   for raw in [&[0_u8, 0][..], &[82_u8, 0][..]] {
     let mut out = Vec::new();
-    assert!(encode_key(&KeyDatum::Decimal(raw), &mut out).is_err());
+    assert!(matches!(
+      encode_key(&KeyDatum::Decimal(raw), &mut out),
+      Err(Error::Decimal)
+    ));
   }
 }
 

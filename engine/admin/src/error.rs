@@ -82,3 +82,13 @@ pub enum Error {
 
 /// Result alias for control-plane operations.
 pub type Result<T> = result::Result<T, Error>;
+
+impl From<anydb_base::Error> for Error {
+  #[inline]
+  fn from(err: anydb_base::Error) -> Self {
+    match err {
+      anydb_base::Error::Timeout(kind) => Self::Timeout(kind),
+      _ => Self::Timeout(TimeoutKind::Statement),
+    }
+  }
+}

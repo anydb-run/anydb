@@ -219,7 +219,10 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
       meta: &meta,
       col_slot_by_id: &[],
     };
-    assert!(decode_row_projected(&corrupt_empty, &[], ctx, aad).is_err());
+    assert!(matches!(
+      decode_row_projected(&corrupt_empty, &[], ctx, aad),
+      Err(Error::Tuple(_))
+    ));
 
     // Two-phase selective PreparedRow decode matches full decode.
     let proj = [ColId::new(1), ColId::new(2)];
@@ -235,12 +238,14 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     let mut corrupt = raw.clone();
     let last = corrupt.len() - 10;
     corrupt[last] ^= 0xFF;
-    assert!(decode_row_projected(&corrupt, &proj, ctx, aad).is_err());
-    assert!(
-      default_store
-        .decode_projected(&corrupt, &proj, aad)
-        .is_err()
-    );
+    assert!(matches!(
+      decode_row_projected(&corrupt, &proj, ctx, aad),
+      Err(Error::Tuple(anydb_tuple::Error::ChecksumMismatch { .. }))
+    ));
+    assert!(matches!(
+      default_store.decode_projected(&corrupt, &proj, aad),
+      Err(Error::Tuple(anydb_tuple::Error::ChecksumMismatch { .. }))
+    ));
 
     // Roundtrip scan_projected_row_li against MockKvCluster overlay + snapshot.
     let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
@@ -286,7 +291,10 @@ fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
     ));
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    assert!(store.insert(&mut txn, &Handle::Int(1), &row_a()).is_err());
+    assert!(matches!(
+      store.insert(&mut txn, &Handle::Int(1), &row_a()),
+      Err(Error::Index(anydb_index::Error::MissingColumn(col))) if col == ColId::new(99)
+    ));
     assert!(txn.overlay().is_none_or(|overlay| overlay.is_empty()));
     assert!(txn.usage_pending().is_zero());
     txn.rollback().await?;
@@ -355,8 +363,11 @@ fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
   index.state = IndexState::WriteReorg;
   let prepared = store.prepare_backfill(&index)?;
   let row = Row::from_field_li(row_a());
-  let write = Maintainer::new(&prepared).backfill(&row, &Handle::Int(1))?;
-  assert!(write.is_some());
+  let write = Maintainer::new(&prepared)
+    .backfill(&row, &Handle::Int(1))?
+    .ok_or("backfill must emit an index write")?;
+  assert!(!write.key.is_empty());
+  assert!(write.value.is_some());
   assert_eq!(prepared.state, IndexState::WriteReorg);
   Ok(())
 }

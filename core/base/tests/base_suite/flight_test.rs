@@ -19,6 +19,10 @@ fn one_leader_per_key_and_drop_releases_followers() {
 
   drop(lead);
   assert!(!flight.is_leader(&key));
-  assert!(flight.enter(key.clone()).is_some());
+  let reacquired = flight
+    .enter(key.clone())
+    .expect("dropped leader releases key");
+  assert!(flight.is_leader(&key));
+  drop(reacquired);
   drop(other);
 }

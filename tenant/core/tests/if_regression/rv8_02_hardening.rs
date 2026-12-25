@@ -189,14 +189,18 @@ fn rv8_02_hundred_thousand_loads_bound_per_core_caches_and_fail_closed_on_evicti
     // load_tenant populates meta_cache without populating gate_cache:
     // cached_gate_if_present stays None while cached_gate fails closed until load_gate runs.
     let cold_probe = TenantId::new(base).expect("cold_probe");
-    assert!(
+    assert_eq!(
       plane
         .load_tenant(cold_probe)
         .await
         .expect("load cold")
-        .is_some()
+        .map(|m| m.tenant_id),
+      Some(cold_probe.get())
     );
-    assert!(plane.cached_tenant(cold_probe).is_some());
+    assert_eq!(
+      plane.cached_tenant(cold_probe).map(|m| m.tenant_id),
+      Some(cold_probe.get())
+    );
     assert!(plane.cached_gate_if_present(cold_probe).is_none());
     assert!(plane.cached_gate(cold_probe).blocks_engine(EngineId::PG));
     assert!(

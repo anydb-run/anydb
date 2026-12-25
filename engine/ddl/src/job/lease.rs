@@ -16,7 +16,7 @@ use anydb_spi_type::DeadlineMs;
 use ihash::HashSet;
 
 use super::{DdlQueue, ShardLease};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
+use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Unified in-memory representation of a durable shard or table lease row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +176,7 @@ impl<B: KvStore> DdlQueue<B> {
     budget: TimeoutBudget,
   ) -> Result<(B::Txn, Vec<u8>, u64, Option<LeaseRecord>)> {
     let key = S::key(slot);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let res: Result<(u64, Option<LeaseRecord>)> = async {
       let now_ms = tso_physical_ms(hlc_to_tso_u64(txn.start_ts())?);
@@ -262,7 +262,7 @@ impl<B: KvStore> DdlQueue<B> {
       return Err(Error::LeaseLost);
     }
     let key = S::key(held.slot);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let now_ms = tso_physical_ms(ts);
     let observed = self
       .read_lease_record_in_txn::<S>(txn, &key, deadline)

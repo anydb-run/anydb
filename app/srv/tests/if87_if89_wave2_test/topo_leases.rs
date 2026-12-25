@@ -557,7 +557,14 @@ fn if89_stale_conn_evicted_on_incarnation_change_and_rejected_snapshot() {
     assert!(cli.install_snapshot(&s2).expect("s2"));
     sync_peer_pool(&cli, &cli_ep, NodeId(99), &tr, &s2).await;
     assert!(!cli.has_peer(NodeId(1)) && cli.has_peer(NodeId(2)));
-    assert!(cli.get(b"k", 0).await.is_err() && h_old.get() == 1);
+    let get_err = cli.get(b"k", 0).await;
+    assert!(
+      matches!(
+        get_err,
+        Err(KvErr::Unavailable(_)) | Err(KvErr::Internal(_))
+      ) && h_old.get() == 1,
+      "evicted peer must fail get without dispatching to old conn: {get_err:?}"
+    );
     // 2. Interleave delayed stale reconcile with active v3 switch: stale dial must not replace v3.
     let (c_a, e_a, tr_a, s1_a) = (
       Rc::clone(&cli),

@@ -218,12 +218,12 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
     let delete_li = Rc::new(RefCell::new(Vec::new()));
 
     let mut txn = begin(&cluster).await?;
-    {
+    let expected_doc = {
       let mut store = CondProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       gin
         .insert_text(&mut store, &alloc, write(), &shared, "alpha")
-        .await?;
-    }
+        .await?
+    };
     txn.commit().await?;
     assert_eq!(
       put_li.borrow().as_slice(),
@@ -251,7 +251,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
       let removed = gin
         .delete_at(&mut store, &shared, 0, TimeoutBudget::empty())
         .await?;
-      assert!(removed.is_some());
+      assert_eq!(removed, Some(expected_doc));
     }
     txn.commit().await?;
     assert_eq!(

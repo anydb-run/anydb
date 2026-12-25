@@ -256,8 +256,11 @@ fn parallel_agg_full_channel_early_drop_and_concurrent_abort_do_not_deadlock() -
       let mut early_ctx =
         TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut early_exec = make_agg();
-      let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
-      assert!(first_chunk.is_some());
+      let first_chunk = early_exec
+        .next_chunk(&mut early_ctx)
+        .await?
+        .ok_or("expected first early agg chunk")?;
+      assert!(first_chunk.row_len() > 0);
     }
 
     // 2. Concurrent abort triggered on a separate local task while full channel runs.
@@ -324,8 +327,11 @@ fn parallel_hash_join_full_channel_early_drop_and_concurrent_abort_do_not_deadlo
       let mut early_ctx =
         TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut early_exec = build_join_child(&build, &probe);
-      let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
-      assert!(first_chunk.is_some());
+      let first_chunk = early_exec
+        .next_chunk(&mut early_ctx)
+        .await?
+        .ok_or("expected first early join chunk")?;
+      assert!(first_chunk.row_len() > 0);
     }
 
     // 2. Concurrent abort while workers fan out full reply batches.

@@ -411,12 +411,11 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
       .await?
       .ok_or(Error::CorruptEntry("a live graph lost its entry"))?;
     assert_ne!(entry, 0, "entry still names a deleted node");
-    assert!(
-      kv.get(&spec.vector_key(entry)?, None, None)
-        .await?
-        .is_some(),
-      "entry {entry} has no live vector row"
-    );
+    let entry_vec = kv
+      .get(&spec.vector_key(entry)?, None, None)
+      .await?
+      .expect("entry vector row must exist");
+    assert!(!entry_vec.is_empty());
     assert!(
       kv.get(&spec.adjacency_key(entry)?, None, None)
         .await?

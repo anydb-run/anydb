@@ -444,12 +444,13 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
       .retire_resource(&hub, &s1, rec.resource_id, false)
       .await
       .expect("retry retire succeeds");
-    assert!(
+    assert_eq!(
       plane
         .get_resource(t1, rec_gen2.resource_id)
         .await
         .expect("gen 2 active")
-        .is_some()
+        .map(|r| (r.resource_id, r.incarnation)),
+      Some((rec_gen2.resource_id, 2))
     );
   });
 }

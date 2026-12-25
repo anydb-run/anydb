@@ -264,11 +264,13 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
   });
   obj.wait_paused().await;
 
-  let min_inflight = store.shard(1).unwrap().min_in_flight_commit_ts();
-  assert!(
-    min_inflight.is_some(),
-    "CommitTsGuard must be registered while commit awaits WAL"
-  );
+  let (ms, log) = store
+    .shard(1)
+    .unwrap()
+    .min_in_flight_commit_ts()
+    .expect("CommitTsGuard must be registered while commit awaits WAL");
+  let inflight_ts = HlcTs::new(ms, log);
+  assert!(inflight_ts > ts_head);
 
   // Commit on shard 0 at a later timestamp while shard 1's commit is paused.
   let ts_later = store
@@ -283,8 +285,7 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
     )
     .await
     .unwrap();
-  let (ms, log) = min_inflight.unwrap();
-  assert!(ts_later > HlcTs::new(ms, log));
+  assert!(ts_later > inflight_ts);
 
   // While CommitTsGuard is active, shard 0's later commit is held back without cursor advancement.
   let held = store.poll_cdc(head_cur, 10, None).await.unwrap();

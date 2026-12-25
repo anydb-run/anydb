@@ -78,13 +78,31 @@ fn r8p4_descriptor_orders_pk_and_rejects_invalid_references() -> TestResult {
 
   let mut dropped = keyed.clone();
   dropped.column_li[0].dropped = true;
-  assert!(dropped.pk_col_li().is_err(), "dropped PK column must fail");
+  assert!(
+    matches!(
+      dropped.pk_col_li(),
+      Err(anydb_catalog::Error::InvalidTable { .. })
+    ),
+    "dropped PK column must fail"
+  );
 
   let missing = table_meta(vec![int_col()], vec![pk_constraint(vec![ColId::new(9)])]);
-  assert!(missing.pk_col_li().is_err(), "missing PK column must fail");
+  assert!(
+    matches!(
+      missing.pk_col_li(),
+      Err(anydb_catalog::Error::InvalidTable { .. })
+    ),
+    "missing PK column must fail"
+  );
 
   let empty = table_meta(vec![int_col()], vec![pk_constraint(Vec::new())]);
-  assert!(empty.pk_col_li().is_err(), "empty PK constraint must fail");
+  assert!(
+    matches!(
+      empty.pk_col_li(),
+      Err(anydb_catalog::Error::InvalidTable { .. })
+    ),
+    "empty PK constraint must fail"
+  );
 
   let keyless = table_meta(vec![int_col()], Vec::new());
   assert_eq!(keyless.pk_col_li()?, None);
@@ -193,19 +211,36 @@ fn r8p4_invalid_keys_fail_instead_of_allocating_none() -> TestResult {
 
   let null = OwnedDatum::Null;
   let text = OwnedDatum::Text("x".into());
-  assert!(encode_pk_handle_ordered(&keyed, &[&null, &text]).is_err());
-  assert!(
-    encode_pk_handle_for_col_li(&keyed, &[ColId::new(1), ColId::new(2)], &[&text, &text]).is_err()
-  );
-  assert!(encode_pk_handle_row(&keyed, &[(ColId::new(1), OwnedDatum::Int8(1))]).is_err());
-  assert!(encode_pk_handle_for_col_li(&keyed, &[ColId::new(9)], &[&text]).is_err());
+  assert!(matches!(
+    encode_pk_handle_ordered(&keyed, &[&null, &text]),
+    Err(anydb_exec::Error::Invalid("row has no primary key"))
+  ));
+  assert!(matches!(
+    encode_pk_handle_for_col_li(&keyed, &[ColId::new(1), ColId::new(2)], &[&text, &text]),
+    Err(anydb_exec::Error::Invalid("unsupported primary key type"))
+  ));
+  assert!(matches!(
+    encode_pk_handle_row(&keyed, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+    Err(anydb_exec::Error::Invalid(
+      "primary key column is missing from the row"
+    ))
+  ));
+  assert!(matches!(
+    encode_pk_handle_for_col_li(&keyed, &[ColId::new(9)], &[&text]),
+    Err(anydb_exec::Error::Invalid(
+      "primary key column is missing from the table"
+    ))
+  ));
 
   let unsupported = table_meta(
     vec![ColumnMeta::new(ColId::new(1), "p", SqlType::Point)],
     vec![pk_constraint(vec![ColId::new(1)])],
   );
   let point = OwnedDatum::Text("(1,2)".into());
-  assert!(encode_pk_handle_ordered(&unsupported, &[&point]).is_err());
+  assert!(matches!(
+    encode_pk_handle_ordered(&unsupported, &[&point]),
+    Err(anydb_exec::Error::Invalid("unsupported primary key type"))
+  ));
 
   let keyless = table_meta(vec![int_col()], Vec::new());
   assert_eq!(encode_pk_handle_ordered(&keyless, &[])?, None);

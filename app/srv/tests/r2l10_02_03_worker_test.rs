@@ -70,7 +70,15 @@ fn r2l10_03_generic_worker_host_revokes_dropped_bindings_and_bounds_tenants() {
       .put("token.txt", b"s3cr3t", ObjPutOpt::default())
       .await
       .expect("put secret");
-    assert!(host.obj_binding("PUBLIC").is_ok());
+    let public_put = host
+      .obj_binding("PUBLIC")
+      .expect("PUBLIC binding must be available in v1")
+      .put("ro.txt", b"x", ObjPutOpt::default())
+      .await;
+    assert!(
+      matches!(&public_put, Err(WorkerErr::EgressDenied(_))),
+      "read-only PUBLIC binding must deny write: {public_put:?}"
+    );
     assert_eq!(host.active_binding_cnt(), 2);
 
     host
@@ -88,9 +96,19 @@ fn r2l10_03_generic_worker_host_revokes_dropped_bindings_and_bounds_tenants() {
 
     assert!(matches!(
       host.obj_binding("SECRETS"),
-      Err(WorkerErr::Obj(_))
+      Err(WorkerErr::Obj(msg)) if msg.contains("SECRETS")
     ));
-    assert!(host.obj_binding("PUBLIC").is_ok());
+    assert!(
+      matches!(
+        host
+          .obj_binding("PUBLIC")
+          .expect("PUBLIC binding in v2")
+          .put("ro.txt", b"x", ObjPutOpt::default())
+          .await,
+        Err(WorkerErr::EgressDenied(_))
+      ),
+      "PUBLIC binding in v2 must remain read-only"
+    );
     assert_eq!(host.active_binding_cnt(), 1);
 
     for raw_tid in 2_u64..=10_001_u64 {
@@ -118,8 +136,16 @@ fn r2l10_03_generic_worker_host_revokes_dropped_bindings_and_bounds_tenants() {
     }
 
     assert_eq!(host.active_binding_cnt(), 2);
-    assert!(matches!(host.obj_binding("PUBLIC"), Err(WorkerErr::Obj(_))));
-    assert!(host.obj_binding("ONLY_LATEST").is_ok());
+    assert!(matches!(
+      host.obj_binding("PUBLIC"),
+      Err(WorkerErr::Obj(msg)) if msg.contains("PUBLIC")
+    ));
+    host
+      .obj_binding("ONLY_LATEST")
+      .expect("ONLY_LATEST binding must remain active for latest tenant")
+      .put("latest.txt", b"ok", ObjPutOpt::default())
+      .await
+      .expect("put latest");
   });
 }
 

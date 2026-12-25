@@ -213,17 +213,31 @@ fn shared_advisory_holders_coexist_and_block_exclusive() -> TestResult {
       kind: id.kind,
       lock_id: id.value,
     };
-    assert!(
-      catalog
-        .acquire_advisory_holder((1, 2), template(owner_a), true, 60_000, budget)
-        .await?
-        .is_some()
+    let held_a = catalog
+      .acquire_advisory_holder((1, 2), template(owner_a), true, 60_000, budget)
+      .await?
+      .ok_or("shared holder a must acquire")?;
+    assert_eq!(
+      (
+        held_a.owner_id,
+        held_a.owner_kind,
+        held_a.kind,
+        held_a.lock_id
+      ),
+      (owner_a, LeaseOwnerKind::Node, id.kind, id.value)
     );
-    assert!(
-      catalog
-        .acquire_advisory_holder((1, 2), template(owner_b), true, 60_000, budget)
-        .await?
-        .is_some()
+    let held_b = catalog
+      .acquire_advisory_holder((1, 2), template(owner_b), true, 60_000, budget)
+      .await?
+      .ok_or("shared holder b must acquire")?;
+    assert_eq!(
+      (
+        held_b.owner_id,
+        held_b.owner_kind,
+        held_b.kind,
+        held_b.lock_id
+      ),
+      (owner_b, LeaseOwnerKind::Node, id.kind, id.value)
     );
     assert!(
       catalog
@@ -245,11 +259,18 @@ fn shared_advisory_holders_coexist_and_block_exclusive() -> TestResult {
         .release_advisory_holder((1, 2, id), owner_b, true, budget)
         .await?
     );
-    assert!(
-      catalog
-        .acquire_advisory_holder((1, 2), template(owner_c), false, 60_000, budget)
-        .await?
-        .is_some()
+    let held_c = catalog
+      .acquire_advisory_holder((1, 2), template(owner_c), false, 60_000, budget)
+      .await?
+      .ok_or("exclusive holder c must acquire once shared holders release")?;
+    assert_eq!(
+      (
+        held_c.owner_id,
+        held_c.owner_kind,
+        held_c.kind,
+        held_c.lock_id
+      ),
+      (owner_c, LeaseOwnerKind::Node, id.kind, id.value)
     );
     assert!(
       catalog

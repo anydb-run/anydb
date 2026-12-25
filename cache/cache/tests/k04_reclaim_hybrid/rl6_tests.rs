@@ -137,14 +137,12 @@ fn os4_02_low_bypass_leader_upgrades_when_normal_follower_coalesces() {
     assert_eq!(a.as_slice(), b.as_slice());
     assert_eq!(loader.calls.get(), 1);
     assert_eq!(cache.stats().bypass_cnt, 0);
-    assert!(
-      cache
-        .get_cached_bytes(k, CacheHint::Normal)
-        .await
-        .expect("cached")
-        .is_some(),
-      "Normal follower must upgrade LowBypass flight to cache loaded bytes"
-    );
+    let cached = cache
+      .get_cached_bytes(k, CacheHint::Normal)
+      .await
+      .expect("cached")
+      .expect("Normal follower must upgrade LowBypass flight to cache loaded bytes");
+    assert_eq!(cached.as_slice(), a.as_slice());
   });
 }
 

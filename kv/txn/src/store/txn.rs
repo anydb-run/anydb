@@ -17,7 +17,8 @@ use super::{
 };
 use crate::participant::{
   IntentReadAction, PrepareItem, PrepareReq, SingleCommitSpec, TxnStatus, check_intent_for_read,
-  participant_abort, participant_commit, participant_prepare, participant_status,
+  participant_abort_with_gate, participant_commit_with_gate, participant_prepare_with_gate,
+  participant_status,
 };
 
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
@@ -168,6 +169,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       let res = PrepareReq::single_commit_with_observer(
         shard,
         &self.store.shared.clock,
+        Some(&self.store.shared.key_gates),
         SingleCommitSpec {
           start_ts: self.start_ts,
           commit_ts,
@@ -241,8 +243,13 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
             shard_delta.record_op(&item.key, &item.op, prev);
           }
         }
-        let res =
-          participant_prepare(&store.shared.shard_li[shard_idx], &store.shared.clock, req).await;
+        let res = participant_prepare_with_gate(
+          &store.shared.shard_li[shard_idx],
+          &store.shared.clock,
+          req,
+          &store.shared.key_gates,
+        )
+        .await;
         res.map(|_| (shard_idx, shard_delta))
       });
     }
@@ -287,12 +294,13 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       .now()
       .map_err(|err| KvErr::Internal(err.to_string().into()))?;
     let mut final_commit_ts = commit_ts;
-    if let Err(err) = participant_commit(
+    if let Err(err) = participant_commit_with_gate(
       &self.store.shared.shard_li[primary_shard],
       &self.store.shared.clock,
       self.txn_id,
       self.start_ts,
       commit_ts,
+      &self.store.shared.key_gates,
     )
     .await
     {
@@ -317,11 +325,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
             return Err(err);
           }
           Ok(TxnStatus::Pending { .. } | TxnStatus::Unknown) => {
-            match participant_abort(
+            match participant_abort_with_gate(
               &self.store.shared.shard_li[primary_shard],
               self.txn_id,
               self.start_ts,
               &primary_key,
+              &self.store.shared.key_gates,
             )
             .await
             {
@@ -395,12 +404,13 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       let txn_id = self.txn_id;
       let start_ts = self.start_ts;
       sec_fut_li.push(async move {
-        participant_commit(
+        participant_commit_with_gate(
           &store.shared.shard_li[shard_idx],
           &store.shared.clock,
           txn_id,
           start_ts,
           final_commit_ts,
+          &store.shared.key_gates,
         )
         .await
       });
@@ -425,11 +435,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     prepared_li: &[usize],
     primary_key: &[u8],
   ) {
-    match participant_abort(
+    match participant_abort_with_gate(
       &self.store.shared.shard_li[primary_shard],
       self.txn_id,
       self.start_ts,
       primary_key,
+      &self.store.shared.key_gates,
     )
     .await
     {
@@ -474,11 +485,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       .copied()
       .filter(|&shard_idx| shard_idx != primary_shard)
       .map(|shard_idx| {
-        participant_abort(
+        participant_abort_with_gate(
           &self.store.shared.shard_li[shard_idx],
           self.txn_id,
           self.start_ts,
           primary_key,
+          &self.store.shared.key_gates,
         )
       })
       .collect();

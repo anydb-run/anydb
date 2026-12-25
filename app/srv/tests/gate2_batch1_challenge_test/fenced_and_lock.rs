@@ -146,10 +146,16 @@ fn gate2_single_witness_fenced_rejects_lease_and_topo_immediately() {
 
     // Direct TAG_TOPO propose on fenced witness must also reject immediately.
     let t1 = Instant::now();
-    let topo_res = witness.propose(vec![TAG_TOPO, 1, 2, 3]).await;
+    let topo_err = witness
+      .propose(vec![TAG_TOPO, 1, 2, 3])
+      .await
+      .expect_err("fenced witness must reject TAG_TOPO propose");
     assert!(
-      topo_res.is_err(),
-      "fenced witness must reject TAG_TOPO propose"
+      matches!(
+        topo_err,
+        anydb_cluster_consensus::DriverErr::Fenced | anydb_cluster_consensus::DriverErr::Closed
+      ),
+      "unexpected fenced witness error: {topo_err:?}"
     );
     assert!(
       t1.elapsed() < Duration::from_millis(500),

@@ -17,7 +17,8 @@ use ihash::{HashMap, HashMapExt};
 
 use super::LsmKvStore;
 use crate::participant::{
-  IntentRecord, TxnDecision, TxnStatus, participant_abort, participant_status, participant_unlock,
+  IntentRecord, TxnDecision, TxnStatus, participant_abort_with_gate, participant_status,
+  participant_unlock_with_gate,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,52 +57,115 @@ impl Drop for GatePermit {
   }
 }
 
+/// Explicit per-store serialization gate manager isolating transactions and `(shard, key)` ops.
+#[derive(Clone, Default)]
+pub struct KeyGateMgr {
+  map: Rc<RefCell<GateMap>>,
+}
+
+impl KeyGateMgr {
+  /// Creates an empty isolated per-core gate manager.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      map: Rc::new(RefCell::new(HashMap::new())),
+    }
+  }
+
+  async fn acquire(&self, key: GateKey) -> GatePermit {
+    let map = Rc::clone(&self.map);
+    let sem = {
+      let mut m = map.borrow_mut();
+      Rc::clone(
+        m.entry(key.clone())
+          .or_insert_with(|| Rc::new(Semaphore::new(1))),
+      )
+    };
+    if let Ok(permit) = sem.acquire(1).await {
+      permit.forget();
+    }
+    GatePermit {
+      map,
+      key,
+      sem: Some(sem),
+    }
+  }
+
+  pub(crate) async fn acquire_txn_gate(
+    &self,
+    shard_id: u64,
+    txn_id: u64,
+    start_ts: HlcTs,
+  ) -> GatePermit {
+    self
+      .acquire(GateKey::Txn {
+        shard_id,
+        txn_id,
+        start_ms: start_ts.physical_ms,
+        start_log: start_ts.logical,
+      })
+      .await
+  }
+
+  /// Acquires exclusive `(shard_id, key)` serialization gates in sorted key order.
+  pub async fn acquire_key_gate_li(
+    &self,
+    shard_id: u64,
+    sorted_key_li: &[Vec<u8>],
+  ) -> Vec<GatePermit> {
+    let mut guard_li = Vec::with_capacity(sorted_key_li.len());
+    for key in sorted_key_li {
+      guard_li.push(
+        self
+          .acquire(GateKey::Key {
+            shard_id,
+            key: key.clone(),
+          })
+          .await,
+      );
+    }
+    guard_li
+  }
+}
+
 thread_local! {
-  static GATE_MAP: Rc<RefCell<GateMap>> = Rc::new(RefCell::new(HashMap::new()));
+  // Transitional fallback only for legacy un-gated free functions called by external crates
+  // until `ShardKvStore` (`kv/rpc`) passes its own `KeyGateMgr` in Stage C.
+  static LEGACY_GATE_MGR: KeyGateMgr = KeyGateMgr::new();
 }
 
-async fn acquire_gate(key: GateKey) -> GatePermit {
-  let (map, sem) = GATE_MAP.with(|map| {
-    let mut m = map.borrow_mut();
-    let sem = Rc::clone(
-      m.entry(key.clone())
-        .or_insert_with(|| Rc::new(Semaphore::new(1))),
-    );
-    (Rc::clone(map), sem)
-  });
-  if let Ok(permit) = sem.acquire(1).await {
-    permit.forget();
-  }
-  GatePermit {
-    map,
-    key,
-    sem: Some(sem),
+pub(crate) async fn acquire_txn_gate(
+  gate: Option<&KeyGateMgr>,
+  shard_id: u64,
+  txn_id: u64,
+  start_ts: HlcTs,
+) -> GatePermit {
+  match gate {
+    Some(g) => g.acquire_txn_gate(shard_id, txn_id, start_ts).await,
+    None => {
+      let g = LEGACY_GATE_MGR.with(KeyGateMgr::clone);
+      g.acquire_txn_gate(shard_id, txn_id, start_ts).await
+    }
   }
 }
 
-pub(crate) async fn acquire_txn_gate(shard_id: u64, txn_id: u64, start_ts: HlcTs) -> GatePermit {
-  acquire_gate(GateKey::Txn {
-    shard_id,
-    txn_id,
-    start_ms: start_ts.physical_ms,
-    start_log: start_ts.logical,
-  })
-  .await
+pub(crate) async fn acquire_key_gate_li_in(
+  gate: Option<&KeyGateMgr>,
+  shard_id: u64,
+  sorted_key_li: &[Vec<u8>],
+) -> Vec<GatePermit> {
+  match gate {
+    Some(g) => g.acquire_key_gate_li(shard_id, sorted_key_li).await,
+    None => {
+      let g = LEGACY_GATE_MGR.with(KeyGateMgr::clone);
+      g.acquire_key_gate_li(shard_id, sorted_key_li).await
+    }
+  }
 }
 
 /// Acquires per-core exclusive `(shard_id, key)` serialization gates in sorted key order.
 pub async fn acquire_key_gate_li(shard_id: u64, sorted_key_li: &[Vec<u8>]) -> Vec<GatePermit> {
-  let mut guard_li = Vec::with_capacity(sorted_key_li.len());
-  for key in sorted_key_li {
-    guard_li.push(
-      acquire_gate(GateKey::Key {
-        shard_id,
-        key: key.clone(),
-      })
-      .await,
-    );
-  }
-  guard_li
+  acquire_key_gate_li_in(None, shard_id, sorted_key_li).await
 }
 
 /// Polls a batch of `!Send` local futures concurrently to completion without requiring `'static`.
@@ -144,13 +208,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     intent: &IntentRecord,
     decision: TxnDecision,
   ) -> KvResult<()> {
-    participant_unlock(
+    participant_unlock_with_gate(
       &self.shared.shard_li[shard_idx],
       &self.shared.clock,
       intent.txn_id,
       intent.start_ts,
       &[key.to_vec()],
       Some(decision),
+      &self.shared.key_gates,
     )
     .await
   }
@@ -162,11 +227,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     key: &[u8],
     intent: &IntentRecord,
   ) -> KvResult<()> {
-    match participant_abort(
+    match participant_abort_with_gate(
       &self.shared.shard_li[primary_shard],
       intent.txn_id,
       intent.start_ts,
       &intent.primary_key,
+      &self.shared.key_gates,
     )
     .await
     {

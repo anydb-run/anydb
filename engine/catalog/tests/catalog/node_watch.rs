@@ -100,8 +100,12 @@ fn watch_rejects_an_after_image_for_another_node() {
 
 #[test]
 fn live_cancel_signal_drops_an_expired_row() {
-  let raw = cancel_signal(100).encode();
-  assert!(decode_live_cancel_signal(&raw, 99).expect("live").is_some());
+  let expected = cancel_signal(100);
+  let raw = expected.encode();
+  assert_eq!(
+    decode_live_cancel_signal(&raw, 99).expect("live"),
+    Some(expected)
+  );
   assert!(
     decode_live_cancel_signal(&raw, 100)
       .expect("expired")

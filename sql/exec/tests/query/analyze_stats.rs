@@ -67,11 +67,17 @@ fn round_trip_preserves_minimum_hashes_and_binary_keys() -> TestResult {
   payload.column_li[0].mcv_li.push((vec![0xff, 0, 1], 4));
   let mut bytes = encode_sample(payload.table_id, payload.row_cnt, &payload.column_li);
   for n in 0..bytes.len() {
-    assert!(decode_analyze_resp(&bytes[..n]).is_err());
+    assert!(matches!(
+      decode_analyze_resp(&bytes[..n]),
+      Err(anydb_plan::Error::InvalidPlan(_))
+    ));
   }
   assert_eq!(decode_analyze_resp(&bytes)?, payload);
   bytes.push(0);
-  assert!(decode_analyze_resp(&bytes).is_err());
+  assert!(matches!(
+    decode_analyze_resp(&bytes),
+    Err(anydb_plan::Error::InvalidPlan("trailing SYS_STATS bytes"))
+  ));
   Ok(())
 }
 
@@ -81,10 +87,16 @@ fn wrong_schema_or_partial_sketch_fails() {
   let a = index_resp(4, 0, &[1], &[], 1., 2.);
   let mut b = a.clone();
   b.column_li[0].column_id = 3;
-  assert!(merge_analyze_responses(&plan, vec![a.clone(), b]).is_err());
+  assert!(matches!(
+    merge_analyze_responses(&plan, vec![a.clone(), b]),
+    Err(anydb_exec::Error::Analyze("inconsistent partition column"))
+  ));
   let mut b = a.clone();
   b.column_li[0].sketch = None;
-  assert!(merge_analyze_responses(&plan, vec![a, b]).is_err());
+  assert!(matches!(
+    merge_analyze_responses(&plan, vec![a, b]),
+    Err(anydb_exec::Error::Analyze("inconsistent partition sketch"))
+  ));
 }
 
 #[test]
@@ -200,7 +212,12 @@ fn column_responses_merge_histograms_and_ndv_across_partitions() -> TestResult {
   assert_eq!(resp.column_li[0].column_id, 1);
   assert_eq!(resp.column_li[0].row_cnt, 13);
   assert_eq!(resp.column_li[0].ndv, 13);
-  assert!(resp.column_li[0].histogram.is_some());
+  let hist = resp.column_li[0]
+    .histogram
+    .as_ref()
+    .ok_or("missing col 1 histogram")?;
+  assert_eq!(hist.total(), 13);
+  assert!(!hist.bucket_li().is_empty());
   assert_eq!(resp.column_li[1].column_id, 2);
   assert_eq!(resp.column_li[1].ndv, 3);
   assert_eq!(resp.column_li[1].mcv_li[0].0, b"a");
@@ -210,7 +227,10 @@ fn column_responses_merge_histograms_and_ndv_across_partitions() -> TestResult {
 #[test]
 fn merge_rejects_empty_response_list() {
   let plan = AnalyzePlan::column(1024, vec![ColId::new(1)], NonZeroU32::new(100).unwrap());
-  assert!(merge_analyze_responses(&plan, Vec::new()).is_err());
+  assert!(matches!(
+    merge_analyze_responses(&plan, Vec::new()),
+    Err(anydb_exec::Error::Analyze("empty partition list"))
+  ));
 }
 
 #[test]
@@ -218,7 +238,12 @@ fn old_formats_are_rejected() {
   let mut raw = encode_sample(1, 0, &[]);
   for version in 1..=4 {
     raw[4] = version;
-    assert!(decode_analyze_resp(&raw).is_err());
+    assert!(matches!(
+      decode_analyze_resp(&raw),
+      Err(anydb_plan::Error::InvalidPlan(
+        "unsupported SYS_STATS format"
+      ))
+    ));
   }
 }
 
@@ -248,7 +273,12 @@ fn merged_distributions_use_all_weights_and_reject_wrong_totals() -> TestResult 
     assert_eq!(sketch.total(), 110);
     assert_eq!(sketch.estimate(&1_f64.to_be_bytes()), 109);
     col.null_cnt = 1;
-    assert!(decode_analyze_resp(&encode_sample(1024, 110, &merged.column_li)).is_err());
+    assert!(matches!(
+      decode_analyze_resp(&encode_sample(1024, 110, &merged.column_li)),
+      Err(anydb_plan::Error::InvalidPlan(
+        "invalid SYS_STATS row counts"
+      ))
+    ));
   }
   Ok(())
 }
@@ -281,6 +311,9 @@ fn merge_ordered_samples_before_top_selection_and_compaction() -> TestResult {
     counts: vec![(b"z".to_vec(), 10), (b"a".to_vec(), 120)],
     error: 0,
   };
-  assert!(decode_analyze_resp(&encode_sample(1024, 130, &bad.column_li)).is_err());
+  assert!(matches!(
+    decode_analyze_resp(&encode_sample(1024, 130, &bad.column_li)),
+    Err(anydb_plan::Error::InvalidPlan("incomplete ordered sample"))
+  ));
   Ok(())
 }

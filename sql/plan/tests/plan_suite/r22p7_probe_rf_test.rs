@@ -5,7 +5,9 @@ use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_plan::{
   PlanIr, PlanNode, ProjectItem, ScanNode,
-  opt::{PushdownSplitter, SplitterCtx, splitter::supports_probe_runtime_filter},
+  opt::{
+    PushdownSplitter, RuntimeFilterKind, SplitterCtx, splitter::supports_probe_runtime_filter,
+  },
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -134,9 +136,13 @@ fn splitter_keeps_runtime_filter_when_filter_sits_above_project() -> Result<(), 
     ..SplitterCtx::default()
   };
   let pushdown = PushdownSplitter::<PgDialect>::new(PlanIr::as_ref(&plan), ctx).split(top_id)?;
-  assert!(
-    pushdown.runtime_filter.is_some(),
-    "static IN filter below Project must survive an above filter"
-  );
+  let rf = pushdown
+    .runtime_filter
+    .as_ref()
+    .expect("static IN filter below Project must survive an above filter");
+  assert_eq!(rf.kind, RuntimeFilterKind::StaticIn);
+  assert_eq!(rf.sql_type, SqlType::Int8);
+  assert_eq!(rf.build_row_cnt, 128);
+  assert!(rf.filter.is_some());
   Ok(())
 }

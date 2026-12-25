@@ -21,7 +21,10 @@ use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 use sd_reload::DrainGate;
 
-use crate::runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_wall_ms};
+use crate::{
+  gc::{ScopeGcTracker, sweep_discovered_scopes},
+  runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_wall_ms},
+};
 
 const PROBE_PREFIX: &str = "compactions/";
 const MAX_BACKOFF_MS: u64 = 5_000;
@@ -334,6 +337,65 @@ fn clear_scope_backoff(track_map: &mut HashMap<String, ScopeTrack>, scope: &str,
   track.epoch = epoch;
   track.backoff_ms = 0;
   track.next_retry_ms = 0;
+}
+
+/// Configuration enabling periodic watermark-safe orphan SST GC alongside the worker loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcLoopCfg {
+  /// Minimum orphan age in milliseconds after leaving active Manifest/compactions before deletion.
+  pub grace_ms: u64,
+  /// Interval in milliseconds between background scope GC sweeps (`0` derives from `grace_ms`).
+  pub sweep_interval_ms: u64,
+}
+
+/// Runs [`run_worker_loop`] concurrently with a periodic watermark-safe [`crate::SafeGc`] sweep loop
+/// over discovered Manifest-backed scopes until `stop_fut` resolves.
+pub async fn run_worker_and_gc_loop<O, S>(
+  obj: O,
+  cfg: &LoopCfg,
+  gc_cfg: GcLoopCfg,
+  stop_fut: S,
+) -> CompactResult<S::Output>
+where
+  O: ObjStore + Clone + 'static,
+  S: Future,
+{
+  let sweep_ms = if gc_cfg.sweep_interval_ms > 0 {
+    gc_cfg.sweep_interval_ms
+  } else {
+    (gc_cfg.grace_ms / 2).clamp(250, 30_000)
+  };
+  let gc_stopped = Rc::new(Cell::new(false));
+  let gc_wake = Rc::new(Notify::new());
+  let gc_obj = obj.clone();
+  let stopped_c = Rc::clone(&gc_stopped);
+  let wake_c = Rc::clone(&gc_wake);
+  let gc_handle = spawn_local(async move {
+    let mut tracker = ScopeGcTracker::default();
+    loop {
+      if stopped_c.get() {
+        break;
+      }
+      match select(sleep(Duration::from_millis(sweep_ms)), wake_c.notified()).await {
+        Either::Left(()) => {}
+        Either::Right(()) => {
+          if stopped_c.get() {
+            break;
+          }
+        }
+      }
+      if stopped_c.get() {
+        break;
+      }
+      let _ = sweep_discovered_scopes(&gc_obj, now_mono_ms(), gc_cfg.grace_ms, &mut tracker).await;
+    }
+  });
+
+  let worker_res = run_worker_loop(obj, cfg, stop_fut).await;
+  gc_stopped.set(true);
+  gc_wake.notify_one();
+  let _ = gc_handle.await;
+  worker_res
 }
 
 /// Runs the unified multi-scope async compaction worker loop until `stop_fut` resolves.

@@ -396,7 +396,18 @@ fn if37_continuous_write_online_drain_and_higher_incarnation_rejoin() -> TestRes
           .get(format!("if37/row/{row_id}").as_bytes(), None, None)
           .await
           .map_err(|err| message(err.to_string()))?;
-        assert!(got.is_some(), "missing committed key for row {row_id}");
+        let expected = match row_id {
+          1..=6 => b"inc1".as_slice(),
+          7 => b"inc1-last".as_slice(),
+          8..=12 => b"inc1-surv".as_slice(),
+          13..=16 => b"inc2".as_slice(),
+          other => panic!("unexpected committed row_id {other}"),
+        };
+        assert_eq!(
+          got.as_deref(),
+          Some(expected),
+          "missing or mismatched committed value for row {row_id}"
+        );
       }
       assert!(h.step_li.len() >= 5);
       Ok(())

@@ -114,6 +114,10 @@ impl ObjStore for HookStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(
     &self,
     req: &anydb_spi_obj::ListPageReq,

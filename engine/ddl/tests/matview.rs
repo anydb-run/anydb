@@ -67,14 +67,16 @@ fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   assert_eq!(host.swap_log[0].old_phys_table_id, 500);
   assert_eq!(host.swap_log[0].new_phys_table_id, 501);
   assert_eq!(*host.destroyed_li.borrow(), vec![500]);
+  let same_err = block_on(refresh_full(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("refresh_full to same phys_table_id must fail");
   assert!(
-    block_on(refresh_full(
-      &mut host,
-      &mut view,
-      501,
-      TimeoutBudget::empty()
-    ))
-    .is_err()
+    matches!(same_err, Error::InvalidMatView(_)),
+    "expected InvalidMatView, got {same_err:?}"
   );
   Ok(())
 }
@@ -296,7 +298,10 @@ fn unpopulated_or_unsuitably_indexed_view_is_rejected() -> TestResult {
 
   let mut view = build_view(500);
   view.unique_index_li[0].expression = true;
-  assert!(validate_concurrent(&view).is_err());
+  assert!(matches!(
+    validate_concurrent(&view),
+    Err(Error::NoSuitableUniqueIndex(_))
+  ));
   Ok(())
 }
 

@@ -188,7 +188,12 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
         .unwrap(),
       AdmitDecision::Admit
     );
-    assert!(tlfu_cache.get(k_hot).await.unwrap().is_some());
+    let hot_got = tlfu_cache
+      .get(k_hot)
+      .await
+      .unwrap()
+      .expect("admitted hot block must exist");
+    assert_eq!(hot_got.as_ref(), &[0x22_u8; 4096]);
 
     // 3. Real WriteThrough throttling returns AdmitDecision::Throttled.
     let dir_th = temp_dir("anydb-hybrid-spi", "if138-throttle");

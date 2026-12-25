@@ -67,7 +67,8 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       .await
       .expect("get r1")
       .expect("r1 active");
-    assert!(r1_loaded.credential_id.is_some());
+    assert_eq!(r1_loaded.resource_id, r1.resource_id);
+    assert!(r1_loaded.credential_id.expect("r1 credential id") > 0);
     assert_eq!(
       plane
         .resource_by_name(tid, "ns", EngineId::S3.get(), "lost-ack")
@@ -112,7 +113,8 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       .await
       .expect("get r2")
       .expect("r2 active");
-    assert!(r2_loaded.credential_id.is_some());
+    assert_eq!(r2_loaded.resource_id, r2.resource_id);
+    assert!(r2_loaded.credential_id.expect("r2 credential id") > 0);
 
     // Scenario 3: Publish fails AND cleanup retire fails ->
     // record MUST be claimed as RESOURCE_RETIRING before retire was called,
@@ -345,8 +347,14 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
       .expect("idempotent replay returns Ok");
 
     // Unrelated prepared tenant B and active tenant C remain untouched until explicitly finished.
-    assert!(plane.load_tenant(b).await.expect("b").is_some());
-    assert!(plane.load_tenant(c).await.expect("c").is_some());
+    assert_eq!(
+      plane.load_tenant(b).await.expect("b").map(|m| m.tenant_id),
+      Some(b.get())
+    );
+    assert_eq!(
+      plane.load_tenant(c).await.expect("c").map(|m| m.tenant_id),
+      Some(c.get())
+    );
     plane
       .finish_tenant_destroy(b, tok_b, None)
       .await
@@ -466,7 +474,14 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].resource_id, r_pg.resource_id);
     assert_ne!(r_s3.resource_id, r_pg.resource_id);
-    assert!(plane.load_tenant(leaf).await.expect("leaf kept").is_some());
+    assert_eq!(
+      plane
+        .load_tenant(leaf)
+        .await
+        .expect("leaf kept")
+        .map(|m| m.tenant_id),
+      Some(leaf.get())
+    );
     assert!(matches!(
       plane.retire_step().await,
       Err(Error::Spi(SpiError::EngineNotRegistered))
@@ -530,12 +545,13 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
       0
     );
     assert_eq!(s3_adapter.resource_cnt(), 1);
-    assert!(
+    assert_eq!(
       restarted
         .load_tenant(reborn)
         .await
         .expect("reborn intact")
-        .is_some()
+        .map(|m| m.tenant_id),
+      Some(reborn.get())
     );
   });
 }

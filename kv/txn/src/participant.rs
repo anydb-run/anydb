@@ -6,9 +6,11 @@ use anydb_spi_kv::{CommitRes, KeyVersion, KvErr, KvResult, WriteCond, WriteOp};
 use anydb_spi_obj::ObjStore;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcErr, HlcTs, WallClock};
+use ihash::{HashMap, HashMapExt};
 
 pub use crate::participant_resolve::{
-  participant_abort, participant_commit, participant_status, participant_unlock,
+  participant_abort, participant_abort_with_gate, participant_commit, participant_commit_with_gate,
+  participant_status, participant_unlock, participant_unlock_with_gate,
 };
 use crate::{
   mvcc::{
@@ -17,9 +19,9 @@ use crate::{
     encode_user_end, encode_user_prefix,
   },
   participant_codec::{
-    decode_intent_record, decode_txn_record, encode_intent_record, encode_txn_record,
+    decode_intent_record_with_flag, encode_intent_from_write_op, encode_txn_record,
   },
-  store::{acquire_key_gate_li, acquire_txn_gate},
+  store::{KeyGateMgr, acquire_key_gate_li_in, acquire_txn_gate},
 };
 
 /// Operation stored inside a durable 2PC [`IntentRecord`].
@@ -154,15 +156,31 @@ pub(crate) fn map_hlc_err(err: HlcErr) -> KvErr {
   KvErr::Internal(err.to_string().into())
 }
 
-pub(crate) async fn read_intent_raw<O: ObjStore, D: FsExtDriver>(
+pub(crate) async fn read_intent_raw_only<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   key: &[u8],
-) -> KvResult<Option<IntentRecord>> {
+) -> KvResult<Option<(IntentRecord, bool)>> {
   let ikey = encode_intent_key(key);
   let Some(raw) = engine.get(&ikey).await.map_err(map_lsm_err)? else {
     return Ok(None);
   };
-  decode_intent_record(&raw).map(Some)
+  decode_intent_record_with_flag(&raw).map(Some)
+}
+
+pub(crate) async fn read_intent_raw<O: ObjStore, D: FsExtDriver>(
+  engine: &LsmEngine<O, D>,
+  key: &[u8],
+) -> KvResult<Option<IntentRecord>> {
+  let Some((mut rec, pk_in_txn)) = read_intent_raw_only(engine, key).await? else {
+    return Ok(None);
+  };
+  if pk_in_txn
+    && rec.primary_key.is_empty()
+    && let Some(txn) = read_txn_raw(engine, rec.start_ts, rec.txn_id).await?
+  {
+    rec.primary_key = txn.primary_key;
+  }
+  Ok(Some(rec))
 }
 
 pub(crate) async fn read_txn_raw<O: ObjStore, D: FsExtDriver>(
@@ -174,7 +192,7 @@ pub(crate) async fn read_txn_raw<O: ObjStore, D: FsExtDriver>(
   let Some(raw) = engine.get(&tkey).await.map_err(map_lsm_err)? else {
     return Ok(None);
   };
-  decode_txn_record(&raw).map(Some)
+  crate::participant_codec::decode_txn_record(&raw).map(Some)
 }
 
 async fn latest_mvcc_entry<O: ObjStore, D: FsExtDriver>(
@@ -285,6 +303,7 @@ pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
     .map_err(map_lsm_err)?;
   let mut out = Vec::with_capacity(limit.min(rows.len()));
   let mut has_more = false;
+  let mut pk_cache: HashMap<(u64, u64, u32), Vec<u8>> = HashMap::new();
   for (raw_k, raw_v) in rows {
     let Some(user_k) = decode_intent_key(&raw_k) else {
       continue;
@@ -296,7 +315,17 @@ pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
       has_more = true;
       break;
     }
-    out.push((user_k, decode_intent_record(&raw_v)?));
+    let (mut rec, pk_in_txn) = decode_intent_record_with_flag(&raw_v)?;
+    if pk_in_txn && rec.primary_key.is_empty() {
+      let cache_k = (rec.txn_id, rec.start_ts.physical_ms, rec.start_ts.logical);
+      if let Some(pk) = pk_cache.get(&cache_k) {
+        rec.primary_key.clone_from(pk);
+      } else if let Some(txn) = read_txn_raw(engine, rec.start_ts, rec.txn_id).await? {
+        pk_cache.insert(cache_k, txn.primary_key.clone());
+        rec.primary_key = txn.primary_key;
+      }
+    }
+    out.push((user_k, rec));
   }
   Ok((out, has_more))
 }
@@ -425,6 +454,24 @@ impl PrepareReq {
     Self::single_commit_with_guard(engine, clock, start_ts, commit_ts, item_li, |_| Ok(())).await
   }
 
+  /// Atomically commits a single-shard batch under an explicit [`KeyGateMgr`].
+  pub async fn single_commit_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+    engine: &LsmEngine<O, D>,
+    clock: &HlcClock<W>,
+    start_ts: HlcTs,
+    commit_ts: HlcTs,
+    item_li: Vec<PrepareItem>,
+    gate: &KeyGateMgr,
+  ) -> KvResult<CommitRes> {
+    let spec = SingleCommitSpec {
+      start_ts,
+      commit_ts,
+      item_li,
+    };
+    Self::single_commit_with_observer(engine, clock, Some(gate), spec, |_| Ok(()), |_, _, _| {})
+      .await
+  }
+
   /// Atomically commits a single-shard batch, running `pre_write_check` inside the key gate.
   pub async fn single_commit_with_guard<O, D, W, F>(
     engine: &LsmEngine<O, D>,
@@ -445,12 +492,14 @@ impl PrepareReq {
       commit_ts,
       item_li,
     };
-    Self::single_commit_with_observer(engine, clock, spec, pre_write_check, |_, _, _| {}).await
+    Self::single_commit_with_observer(engine, clock, None, spec, pre_write_check, |_, _, _| {})
+      .await
   }
 
   pub(crate) async fn single_commit_with_observer<O, D, W, F, M>(
     engine: &LsmEngine<O, D>,
     clock: &HlcClock<W>,
+    gate: Option<&KeyGateMgr>,
     spec: SingleCommitSpec,
     mut pre_write_check: F,
     mut on_checked_item: M,
@@ -482,12 +531,12 @@ impl PrepareReq {
       }
     }
     let key_li: Vec<Vec<u8>> = item_li.iter().map(|i| i.key.clone()).collect();
-    let _key_guard_li = acquire_key_gate_li(engine.shard_id(), &key_li).await;
+    let _key_guard_li = acquire_key_gate_li_in(gate, engine.shard_id(), &key_li).await;
     pre_write_check(&item_li)?;
 
     let mut wal_op_li = Vec::with_capacity(item_li.len());
     for item in &item_li {
-      if read_intent_raw(engine, &item.key).await?.is_some() {
+      if read_intent_raw_only(engine, &item.key).await?.is_some() {
         return Err(KvErr::KeyLocked);
       }
       let latest = latest_mvcc_entry(engine, &item.key).await?;
@@ -524,13 +573,39 @@ pub async fn participant_prepare<O: ObjStore, D: FsExtDriver, W: WallClock>(
   clock: &HlcClock<W>,
   req: PrepareReq,
 ) -> KvResult<HlcTs> {
-  participant_prepare_with_guard(engine, clock, req, |_| Ok(())).await
+  participant_prepare_inner(engine, clock, None, req, |_| Ok(())).await
+}
+
+/// Atomically prewrites intents under an explicit [`KeyGateMgr`].
+pub async fn participant_prepare_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+  engine: &LsmEngine<O, D>,
+  clock: &HlcClock<W>,
+  req: PrepareReq,
+  gate: &KeyGateMgr,
+) -> KvResult<HlcTs> {
+  participant_prepare_inner(engine, clock, Some(gate), req, |_| Ok(())).await
 }
 
 /// Atomically prewrites intents, running `pre_write_check` inside the txn and key gates.
 pub async fn participant_prepare_with_guard<O, D, W, F>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
+  req: PrepareReq,
+  pre_write_check: F,
+) -> KvResult<HlcTs>
+where
+  O: ObjStore,
+  D: FsExtDriver,
+  W: WallClock,
+  F: FnMut(&[PrepareItem]) -> KvResult<()>,
+{
+  participant_prepare_inner(engine, clock, None, req, pre_write_check).await
+}
+
+async fn participant_prepare_inner<O, D, W, F>(
+  engine: &LsmEngine<O, D>,
+  clock: &HlcClock<W>,
+  gate: Option<&KeyGateMgr>,
   mut req: PrepareReq,
   mut pre_write_check: F,
 ) -> KvResult<HlcTs>
@@ -553,8 +628,8 @@ where
 
   let shard_id = engine.shard_id();
   let key_li: Vec<Vec<u8>> = req.item_li.iter().map(|i| i.key.clone()).collect();
-  let _txn_guard = acquire_txn_gate(shard_id, req.txn_id, req.start_ts).await;
-  let _key_guard_li = acquire_key_gate_li(shard_id, &key_li).await;
+  let _txn_guard = acquire_txn_gate(gate, shard_id, req.txn_id, req.start_ts).await;
+  let _key_guard_li = acquire_key_gate_li_in(gate, shard_id, &key_li).await;
   pre_write_check(&req.item_li)?;
 
   if let Some(existing) = read_txn_raw(engine, req.start_ts, req.txn_id).await? {
@@ -568,12 +643,12 @@ where
           return Err(KvErr::Conflict);
         }
         for item in &req.item_li {
-          let Some(intent) = read_intent_raw(engine, &item.key).await? else {
+          let Some((intent, _)) = read_intent_raw_only(engine, &item.key).await? else {
             return Err(KvErr::Conflict);
           };
           if intent.txn_id != req.txn_id
             || intent.start_ts != req.start_ts
-            || intent.primary_key != req.primary_key
+            || (!intent.primary_key.is_empty() && intent.primary_key != req.primary_key)
             || !intent_matches_item(&intent, item)
           {
             return Err(KvErr::Conflict);
@@ -587,7 +662,7 @@ where
   let mut wal_op_li = Vec::with_capacity(req.item_li.len() + 1);
   let expire_ms = observed_ts.physical_ms.saturating_add(req.lock_ttl_ms);
   for item in &req.item_li {
-    if let Some(intent) = read_intent_raw(engine, &item.key).await?
+    if let Some((intent, _)) = read_intent_raw_only(engine, &item.key).await?
       && (intent.txn_id != req.txn_id || intent.start_ts != req.start_ts)
     {
       return Err(KvErr::KeyLocked);
@@ -600,21 +675,15 @@ where
     }
     check_write_cond(item.cond, latest.as_ref())?;
 
-    let op = match &item.op {
-      WriteOp::Put(val) => IntentOp::Put(val.clone()),
-      WriteOp::Delete => IntentOp::Delete,
-    };
-    let intent = IntentRecord {
-      txn_id: req.txn_id,
-      start_ts: req.start_ts,
-      primary_key: req.primary_key.clone(),
-      op,
-      txn_source: item.txn_source,
-      expire_ms,
-    };
     wal_op_li.push(WalOp::put(
       encode_intent_key(&item.key),
-      encode_intent_record(&intent)?,
+      encode_intent_from_write_op(
+        req.txn_id,
+        req.start_ts,
+        expire_ms,
+        item.txn_source,
+        &item.op,
+      )?,
     ));
   }
 

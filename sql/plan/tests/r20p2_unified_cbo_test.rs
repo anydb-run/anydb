@@ -10,7 +10,7 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_plan::opt::{
-  AccessPath, AccessProbe, IndexPredicate, IndexProbe,
+  AccessPath, AccessProbe, IndexPredicate, IndexProbe, RuntimeFilterKind,
   join::{JoinEdge, JoinKindPlan, RelStat, index_lookup_join_cost, reorder},
   select_access_path,
 };
@@ -149,7 +149,12 @@ fn large_outer_table_does_not_pick_index_join_over_hash_join() {
   let plan = reorder(&rel_li, &[edge]).expect("join plan");
   assert_eq!(plan.kind, JoinKindPlan::HashJoin);
   assert!(!plan.use_index_join);
-  assert!(plan.runtime_filter.is_some());
+  let rf = plan
+    .runtime_filter
+    .as_ref()
+    .expect("hash join must emit runtime filter hint");
+  assert_eq!(rf.kind, RuntimeFilterKind::HashJoinBuild);
+  assert_eq!(rf.build_row_cnt, 100_000);
   assert!(index_lookup_join_cost(100_000.0, 100_000.0, 1.0 / 100_000.0) > 200_000.0);
 
   // Small outer driving huge PK-indexed inner picks IndexJoin.

@@ -381,8 +381,14 @@ fn timezone_both_direction_dst_and_interval_clock() {
       micro: 500_000,
     })
   );
-  assert!(cast_text_to_interval("abc:00:00").is_err());
-  assert!(cast_text_to_interval("-01:-30:00").is_err());
+  assert!(matches!(
+    cast_text_to_interval("abc:00:00"),
+    Err(Error::InvalidArgument("invalid interval time"))
+  ));
+  assert!(matches!(
+    cast_text_to_interval("-01:-30:00"),
+    Err(Error::InvalidArgument("invalid interval time"))
+  ));
 
   // A comma may separate the unit from the following field.
   assert_eq!(

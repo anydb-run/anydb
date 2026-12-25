@@ -4,7 +4,7 @@
 use std::error;
 
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum};
-use anydb_index::{Handle, IndexEntry, IndexSpec, Row, ScalarValue};
+use anydb_index::{Error, Handle, IndexEntry, IndexSpec, Row, ScalarValue};
 use anydb_tuple::{CLUSTERED_NON_UNIQUE_INDEX_VALUE, CLUSTERED_VALUE_HEAD, NON_UNIQUE_INDEX_VALUE};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -58,16 +58,21 @@ fn common_handle_unique_null_and_non_null_share_version_1() -> TestResult {
     key: null_entry.key.clone(),
     value: NON_UNIQUE_INDEX_VALUE.to_vec(),
   };
-  assert!(spec.decode(&forged_legacy).is_err());
-  assert!(spec.value_is_strict_unique(&forged_legacy.value).is_err());
+  assert!(matches!(
+    spec.decode(&forged_legacy),
+    Err(Error::CorruptEntry(_))
+  ));
+  assert!(matches!(
+    spec.value_is_strict_unique(&forged_legacy.value),
+    Err(Error::CorruptEntry(_))
+  ));
 
   let int_spec =
     IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9), vec![ColId::new(2)]).with_unique(true);
-  assert!(
-    int_spec
-      .value_is_strict_unique(&CLUSTERED_NON_UNIQUE_INDEX_VALUE)
-      .is_err()
-  );
+  assert!(matches!(
+    int_spec.value_is_strict_unique(&CLUSTERED_NON_UNIQUE_INDEX_VALUE),
+    Err(Error::CorruptEntry(_))
+  ));
   let int_null_entry = int_spec
     .entry(&null_row, &Handle::Int(5))?
     .ok_or("missing int demoted null entry")?;
@@ -79,10 +84,16 @@ fn common_handle_unique_null_and_non_null_share_version_1() -> TestResult {
 fn strict_unique_entry_rejects_handle_kind_mismatch() -> TestResult {
   let row = Row::new().with_field(ColId::new(2), OwnedDatum::Int8(7));
   let common_spec = unique_common_spec();
-  assert!(common_spec.entry(&row, &Handle::Int(7)).is_err());
+  assert!(matches!(
+    common_spec.entry(&row, &Handle::Int(7)),
+    Err(Error::CorruptEntry(_))
+  ));
 
   let int_spec =
     IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9), vec![ColId::new(2)]).with_unique(true);
-  assert!(int_spec.entry(&row, &common_handle(0x30)).is_err());
+  assert!(matches!(
+    int_spec.entry(&row, &common_handle(0x30)),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }

@@ -9,9 +9,9 @@ use anydb_base::{
   tlv_critical,
 };
 use anydb_catalog::{
-  ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, ColumnMeta, DatabaseMeta, LeaseOwnerKind,
-  MetaObject, ReplicaIdentity, SchemaDiff, SchemaDiffKind, TABLE_LOCK_HOLDER_LEN, TableLockHolder,
-  TableMeta, advisory_owner_raw, table_boundary, table_range,
+  ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, ColumnMeta, DatabaseMeta, Error, LeaseOwnerKind,
+  MetaObject, OBJ_HEADER_LEN, ReplicaIdentity, SchemaDiff, SchemaDiffKind, TABLE_LOCK_HOLDER_LEN,
+  TableLockHolder, TableMeta, advisory_owner_raw, table_boundary, table_range,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -111,7 +111,10 @@ fn advisory_lock_owner_kind_ignores_trailing_zero_bytes() -> TestResult {
 
   let mut bad = node_lock.encode();
   bad[ADVISORY_LOCK_LEN - 1] = 2;
-  assert!(AdvisoryLock::decode(&bad).is_err());
+  assert!(matches!(
+    AdvisoryLock::decode(&bad),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }
 
@@ -141,7 +144,10 @@ fn table_lock_holder_owner_kind_ignores_trailing_zero_bytes_and_rejects_v2() -> 
   // Previous 26-byte v2 format without owner_kind tag must be rejected.
   let mut v2 = [0_u8; 26];
   v2[17] = 2;
-  assert!(TableLockHolder::decode(&v2).is_err());
+  assert!(matches!(
+    TableLockHolder::decode(&v2),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }
 
@@ -149,7 +155,7 @@ fn table_lock_holder_owner_kind_ignores_trailing_zero_bytes_and_rejects_v2() -> 
 fn catalog_rejects_non_finite_vector_on_encode_and_decode() -> TestResult {
   for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
     let bad_table = sample_table(Some(OwnedDatum::Vector(vec![1.0_f32, bad])));
-    assert!(bad_table.encode(1).is_err());
+    assert!(matches!(bad_table.encode(1), Err(Error::CorruptValue)));
 
     let good_table = sample_table(Some(OwnedDatum::Vector(vec![1.0_f32, 2.0_f32])));
     let mut raw = good_table.encode(1)?;
@@ -159,7 +165,7 @@ fn catalog_rejects_non_finite_vector_on_encode_and_decode() -> TestResult {
       .position(|window| window == needle)
       .ok_or("vector element bytes missing")?;
     raw[pos..pos + 4].copy_from_slice(&bad.to_le_bytes());
-    assert!(TableMeta::decode(&raw).is_err());
+    assert!(matches!(TableMeta::decode(&raw), Err(Error::CorruptValue)));
   }
   Ok(())
 }
@@ -184,8 +190,11 @@ fn catalog_value_decoders_reject_trailing_body_byte() -> TestResult {
     phys_alloc_cursor: 0,
   };
   let db_raw = db.encode()?;
-  assert!(DatabaseMeta::decode(&db_raw).is_ok());
-  assert!(DatabaseMeta::decode(&append_dirty_body_byte(&db_raw, 0)?).is_err());
+  assert_eq!(DatabaseMeta::decode(&db_raw)?, db);
+  assert!(matches!(
+    DatabaseMeta::decode(&append_dirty_body_byte(&db_raw, 0)?),
+    Err(Error::CorruptValue)
+  ));
 
   let obj = MetaObject {
     org_id: OrgId::new(1),
@@ -198,19 +207,19 @@ fn catalog_value_decoders_reject_trailing_body_byte() -> TestResult {
     payload: vec![1, 2, 3],
   };
   let obj_raw = obj.encode()?;
-  assert!(MetaObject::decode(&obj_raw).is_ok());
-  assert!(MetaObject::decode(&append_dirty_body_byte(&obj_raw, 0)?).is_err());
+  assert_eq!(MetaObject::decode(&obj_raw)?, obj);
+  assert!(matches!(
+    MetaObject::decode(&append_dirty_body_byte(&obj_raw, 0)?),
+    Err(Error::CorruptValue)
+  ));
 
   let tbl = sample_table(Some(OwnedDatum::Int2(-12)));
   let tbl_raw = tbl.encode(1)?;
-  assert!(TableMeta::decode(&tbl_raw).is_ok());
-  assert!(
-    TableMeta::decode(&append_dirty_body_byte(
-      &tbl_raw,
-      anydb_catalog::OBJ_HEADER_LEN
-    )?)
-    .is_err()
-  );
+  assert_eq!(TableMeta::decode(&tbl_raw)?, tbl);
+  assert!(matches!(
+    TableMeta::decode(&append_dirty_body_byte(&tbl_raw, OBJ_HEADER_LEN)?),
+    Err(Error::CorruptValue)
+  ));
 
   let diff = SchemaDiff {
     version: 7,
@@ -224,8 +233,11 @@ fn catalog_value_decoders_reject_trailing_body_byte() -> TestResult {
     payload: vec![9, 8],
   };
   let diff_raw = diff.encode()?;
-  assert!(SchemaDiff::decode(&diff_raw).is_ok());
-  assert!(SchemaDiff::decode(&append_dirty_body_byte(&diff_raw, 0)?).is_err());
+  assert_eq!(SchemaDiff::decode(&diff_raw)?, diff);
+  assert!(matches!(
+    SchemaDiff::decode(&append_dirty_body_byte(&diff_raw, 0)?),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }
 

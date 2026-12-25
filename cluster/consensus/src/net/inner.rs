@@ -415,6 +415,12 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
             }));
           pushed_event = true;
         }
+        Action::Skip { slot } => {
+          self.events.borrow_mut().push_back(ConsensusEvent::Skip {
+            slot: SpiSlot(slot.0),
+          });
+          pushed_event = true;
+        }
         Action::SnapshotInstalled(snap) => {
           {
             let mut ls = self.last_snapshot.borrow_mut();

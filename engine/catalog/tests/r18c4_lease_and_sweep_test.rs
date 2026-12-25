@@ -427,13 +427,12 @@ fn sweep_expired_holder_page_paginates_and_keeps_live_locks() -> TestResult {
     }
     assert!(page_cnt >= 3, "expected multiple pages, got {page_cnt}");
     assert_eq!(reclaimed_total, 5);
-    assert!(
-      catalog
-        .get_advisory_lock(org_id, db_id, live_id, budget)
-        .await?
-        .is_some(),
-      "live holder lock must survive sweep"
-    );
+    let live_lock = catalog
+      .get_advisory_lock(org_id, db_id, live_id, budget)
+      .await?
+      .expect("live holder lock must survive sweep");
+    assert_eq!(live_lock.owner_id, live_owner);
+    assert_eq!(live_lock.lock_id, live_id.value);
     Ok(())
   })
 }

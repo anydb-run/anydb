@@ -12,7 +12,7 @@ use anydb_net::Shutdown;
 use anydb_pg_engine::EngineCtx;
 use anydb_spi_cron::{CronAction, CronJobMeta};
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
 use anydb_spi_type::{EngineId, JobId, NodeId, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome, WorkerMethod, WorkerReq};
 use anydb_srv::worker_runtime::WorkerdRuntime;
@@ -142,19 +142,19 @@ fn if175_runtime_idle_zero_discovery_early_wake_and_handoff() {
       .expect("commit");
     outbox.notify_tenant_committed(t7);
     wake.notify_one();
-    let mut delivered = false;
+    let mut delivered = None;
     for _ in 0..40 {
-      if obj
+      if let Ok(found) = obj
         .get(&ObjKey::parse("tenant/7/certs/evt-802.txt").expect("k"))
         .await
-        .is_ok()
       {
-        delivered = true;
+        delivered = Some(found);
         break;
       }
       sleep(Duration::from_millis(25)).await;
     }
-    assert!(delivered, "earlier event must wake timer immediately");
+    let early_obj = delivered.expect("earlier event must wake timer immediately");
+    assert_eq!(early_obj.data, b"early");
 
     store.set_owner(NodeId::new(2));
     store.set_epoch(2);
@@ -193,11 +193,12 @@ fn if175_runtime_idle_zero_discovery_early_wake_and_handoff() {
       .expect("commit");
     wake.notify_one();
     sleep(Duration::from_millis(80)).await;
+    let handoff_miss = obj
+      .get(&ObjKey::parse("tenant/7/certs/evt-803.txt").expect("k"))
+      .await;
     assert!(
-      obj
-        .get(&ObjKey::parse("tenant/7/certs/evt-803.txt").expect("k"))
-        .await
-        .is_err()
+      matches!(handoff_miss, Err(ObjErr::NotFound)),
+      "non-owner epoch must not execute evt-803: {handoff_miss:?}"
     );
 
     stop.trigger();

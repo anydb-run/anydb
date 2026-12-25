@@ -1,7 +1,7 @@
 //! r9k15: concurrent DDL of two orgs publishes independent per-database schema
 //! versions without contending on a cluster-global epoch key.
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TableId, TimeoutBudget};
 use anydb_catalog::{Catalog, schema_diff_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use hio::MockRuntime;
@@ -36,17 +36,15 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
         .await?
         .ok_or("missing per-database schema version")?;
       assert_eq!(ver.version, 1);
-      assert!(
-        catalog
-          .get_raw(&schema_diff_key(org, DB_ID, 1), budget)
-          .await?
-          .is_some()
-      );
-      assert!(
-        load_table(&backend(&cluster)?, org, DB_ID, SCHEMA_ID, table_id, budget)
-          .await?
-          .is_some()
-      );
+      let diff = catalog
+        .get_raw(&schema_diff_key(org, DB_ID, 1), budget)
+        .await?
+        .expect("schema diff entry must exist");
+      assert!(!diff.is_empty());
+      let loaded = load_table(&backend(&cluster)?, org, DB_ID, SCHEMA_ID, table_id, budget)
+        .await?
+        .expect("created table must exist");
+      assert_eq!(loaded.table_id, TableId::new(table_id));
     }
     Ok(())
   })

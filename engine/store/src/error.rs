@@ -1,17 +1,16 @@
 //! Structured table-store errors with their PostgreSQL SQLSTATE mapping.
 
 use core::result;
-use std::{io, time::Instant};
+use std::io;
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutBudget, TimeoutKind,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::KvErr;
-use anydb_spi_type::DeadlineMs;
 use anydb_tuple::Error as TupleError;
 use thiserror::Error;
 
@@ -182,14 +181,6 @@ impl Error {
       _ => false,
     }
   }
-}
-
-/// Checks `budget` against the current instant and returns its logical deadline.
-#[inline]
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(Error::from)
 }
 
 /// Error returned when a transaction outcome is uncertain after a commit interruption.

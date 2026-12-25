@@ -21,7 +21,7 @@ use crate::{
   server_shard::{MAX_KEY_LEN, ShardKvStore},
 };
 
-impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
+impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   pub(super) async fn txn_prepare_impl(
     &self,
     shard: ShardId,
@@ -44,7 +44,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     };
     let _now_ms = self.live_now_ms()?;
     let observed =
-      participant_prepare_with_guard(&engine, self.clock()?, prep_req, |sorted_items| {
+      participant_prepare_with_guard(&engine, self.clock(), prep_req, |sorted_items| {
         let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
         for item in sorted_items {
           self
@@ -78,7 +78,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     let _now_ms = self.live_now_ms()?;
     let res = PrepareReq::single_commit_with_guard(
       &engine,
-      self.clock()?,
+      self.clock(),
       start_ts,
       commit_ts,
       item_li,
@@ -216,7 +216,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
 
     self.engine_for(shard, epoch)?;
     let lock_ts = self
-      .clock()?
+      .clock()
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
     batch_guard.commit();

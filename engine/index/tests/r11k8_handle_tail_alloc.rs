@@ -70,7 +70,8 @@ fn r11k8_covered_value_writes_handle_without_intermediate_vector()
   COUNTING.with(|counting| counting.set(false));
   let alloc_n = ALLOC_N.with(Cell::get);
 
-  assert!(entry.is_some(), "covered entry was rejected");
+  let built = entry.expect("covered entry was rejected");
+  assert!(!built.key.is_empty() && !built.value.is_empty());
   // One allocation for the key Vec and one for the covered value Vec. A
   // temporary handle vector would add a third allocation.
   assert_eq!(

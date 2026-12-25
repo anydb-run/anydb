@@ -411,7 +411,11 @@ async fn colocated_keys_route_to_same_shard_and_commit_single_shard() {
   let s_base = store.shard_for(b"org_100").unwrap();
   assert_eq!(store.shard_for(k1).unwrap(), s_base);
   assert_eq!(store.shard_for(k2).unwrap(), s_base);
-  assert!(store.shard_for(b"s\x00bad").is_err());
+  let bad_coloc = store.shard_for(b"s\x00bad").unwrap_err();
+  assert!(
+    matches!(bad_coloc, KvErr::Internal(ref msg) if msg.contains("colocation shard length must be non-zero")),
+    "unexpected colocation error: {bad_coloc:?}"
+  );
   let _ = store.shard_for(k_other).unwrap();
 
   let mut tx = store.begin(None).await.unwrap();
@@ -471,6 +475,10 @@ impl ObjStore for FaultWalObjStore {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

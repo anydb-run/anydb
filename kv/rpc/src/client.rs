@@ -10,6 +10,7 @@ use std::{
   cell::{Cell, RefCell},
   fmt::Arguments,
   future::Future,
+  ptr,
   rc::Rc,
   time::Duration,
 };
@@ -36,19 +37,6 @@ use crate::{
 
 type PeerMap<D> = HashMap<NodeId, Rc<RpcClient<D>>>;
 
-thread_local! {
-  static CLIENT_INSTANCE_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn new_idem_salt(self_node: NodeId) -> u64 {
-  let seq = CLIENT_INSTANCE_SEQ.with(|cell| {
-    let next = cell.get().wrapping_add(1);
-    cell.set(next);
-    next
-  });
-  new_instance_salt(seq, self_node)
-}
-
 /// Any-node KV RPC client short-circuiting local shards and auto-retrying stale routes.
 pub struct KvRpcClient<D: UdpDriver, S> {
   router: RefCell<ClusterRouter>,
@@ -61,13 +49,14 @@ pub struct KvRpcClient<D: UdpDriver, S> {
   remote_rpc_cnt: Cell<u64>,
   idem_salt: u64,
   next_idem: Cell<u64>,
+  next_coord_seq: Cell<u64>,
   warn_hook: Option<fn(Arguments<'_>)>,
 }
 
 impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   /// Creates a routing client backed by `router` and `local_store`.
   pub fn new(router: ClusterRouter, local_store: S, timeout: Duration, max_retry: u32) -> Self {
-    let idem_salt = new_idem_salt(router.self_node());
+    let idem_salt = new_instance_salt(router.topo().ver().get(), router.self_node());
     Self {
       router: RefCell::new(router),
       local_store,
@@ -79,6 +68,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       remote_rpc_cnt: Cell::new(0),
       idem_salt,
       next_idem: Cell::new(0),
+      next_coord_seq: Cell::new(0),
       warn_hook: None,
     }
   }
@@ -138,10 +128,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       .map_or((0, 0), |hub| hub.pending_counts())
   }
 
+  pub(crate) fn next_coord_seq(&self) -> u64 {
+    let next = self.next_coord_seq.get().wrapping_add(1);
+    self.next_coord_seq.set(next);
+    next
+  }
+
   fn alloc_idem_key(&self) -> u64 {
     let seq = self.next_idem.get();
     self.next_idem.set(seq.wrapping_add(1));
-    splitmix64(self.idem_salt ^ seq).max(1)
+    let self_addr = ptr::from_ref(self) as usize as u64;
+    splitmix64(self.idem_salt ^ self_addr.rotate_left(19) ^ seq).max(1)
   }
 
   /// Registers or replaces a remote peer `hio_rpc` client under `node`, returning any evicted client.

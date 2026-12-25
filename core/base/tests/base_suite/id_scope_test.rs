@@ -1,9 +1,10 @@
 use anydb_base::{
-  HandleKind, OrgId, PhysExtent, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN, VALKEY_DEFAULT_ORG_GEN,
-  VALKEY_GEN_PREFIX_LEN, VALKEY_ORG_PREFIX_LEN, VALKEY_PREFIX, VALKEY_VERSION_END_TAG,
-  VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG, biject64, is_valkey_db_bounds, is_valkey_gen_range,
-  is_valkey_org_bounds, is_valkey_version_bounds, unbiject64, valkey_db_bounds, valkey_db_head,
-  valkey_gen_range, valkey_org_bounds, valkey_version_bounds,
+  Error, HandleKind, OrgId, PhysExtent, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN,
+  VALKEY_DEFAULT_ORG_GEN, VALKEY_GEN_PREFIX_LEN, VALKEY_ORG_PREFIX_LEN, VALKEY_PREFIX,
+  VALKEY_VERSION_END_TAG, VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG, biject64,
+  is_valkey_db_bounds, is_valkey_gen_range, is_valkey_org_bounds, is_valkey_version_bounds,
+  unbiject64, valkey_db_bounds, valkey_db_head, valkey_gen_range, valkey_org_bounds,
+  valkey_version_bounds,
 };
 
 #[test]
@@ -19,9 +20,20 @@ fn handle_kind_tags_round_trip_and_reject_unknown() {
 
 #[test]
 fn phys_extent_rejects_inverted_interval() {
-  assert!(PhysExtent::new(10, 20).is_ok());
-  assert!(PhysExtent::new(20, 20).is_ok());
-  assert!(PhysExtent::new(21, 20).is_err());
+  assert_eq!(
+    PhysExtent::new(10, 20).unwrap(),
+    PhysExtent {
+      start_phys_id: 10,
+      end_phys_id: 20,
+    }
+  );
+  let empty = PhysExtent::new(20, 20).unwrap();
+  assert!(empty.is_empty());
+  assert_eq!(empty.len(), 0);
+  assert!(matches!(
+    PhysExtent::new(21, 20),
+    Err(Error::Scope("physical extent start exceeds end"))
+  ));
 }
 
 #[test]

@@ -341,7 +341,12 @@ fn operators_and_aggregate_support_are_registered() {
   expect_op("<<", Some(SqlType::Uint8), SqlType::Int4, "u64_shl");
   expect_op(">>", Some(SqlType::Uint128), SqlType::Int4, "u128_shr");
 
-  assert!(registry.resolve_func("u8_sum", 2).is_some());
+  let u8_sum = registry.resolve_func("u8_sum", 2).expect("u8_sum function");
+  assert_eq!(u8_sum.ret_ty, SqlType::Uint128);
+  assert_eq!(
+    u8_sum.arg_ty_li.as_ref(),
+    &[SqlType::Uint128, SqlType::Uint1]
+  );
   assert_eq!(
     eval(&registry, "u8_sum", &[u128(10), u8(5)]).unwrap(),
     u128(15)

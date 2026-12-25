@@ -187,7 +187,7 @@ fn node_endpoint_set_max_eight_boundary_and_plane_selection() {
     .collect();
   let set8 = NodeEndpointSet::new(eight.clone()).expect("8 distinct endpoints allowed");
   assert_eq!(set8.len(), MAX_NODE_ENDPOINTS);
-  assert!(set8.validate().is_ok());
+  assert_eq!(set8.validate(), Ok(()));
 
   // 9 inputs where 1 is an exact duplicate deduplicates to 8 and succeeds.
   let mut nine_with_dup = eight;
@@ -236,7 +236,13 @@ fn node_endpoint_set_max_eight_boundary_and_plane_selection() {
   assert_eq!(dual.primary_for_plane(PlaneMask::DATA), Some(&v6_priv));
   assert_eq!(dual.primary_for_plane(PlaneMask::BULK), Some(&v4_pub));
   // Invalid PlaneMask raw values rejected.
-  assert!(PlaneMask::try_from_raw(0).is_err());
-  assert!(PlaneMask::try_from_raw(8).is_err());
+  assert!(matches!(
+    PlaneMask::try_from_raw(0),
+    Err(TypeErr::InvalidValue(_))
+  ));
+  assert!(matches!(
+    PlaneMask::try_from_raw(8),
+    Err(TypeErr::InvalidValue(_))
+  ));
   assert_eq!(PlaneMask::try_from_raw(7), Ok(PlaneMask::ALL));
 }

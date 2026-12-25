@@ -10,7 +10,8 @@ use anydb_catalog::{
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, TxnIndexReq, load_table};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{
-  IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix, ssi_table_range,
+  Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix,
+  ssi_table_range,
 };
 use hio::{Either, MockRuntime, select};
 use hio_sync::AbortSource;
@@ -239,9 +240,10 @@ fn rv56_01_staged_serializable_resume_after_in_txn_index_commit_conflicts() -> T
     let paused = select(txn_b.commit(), wait_flag(&ctrl.entered_lock)).await;
     assert!(matches!(paused, Either::Right(())));
     assert_eq!(txn_b.state_tag(), TxnStateTag::Active);
+    let late_res = txn_b.put(b"late", b"x");
     assert!(
-      txn_b.put(b"late", b"x").is_err(),
-      "txn_b must be in Staged state forbidding late writes"
+      matches!(late_res, Err(StoreError::Unsupported(_))),
+      "txn_b must be in Staged state forbidding late writes, got {late_res:?}"
     );
     ctrl.pause_on_lock.set(false);
 

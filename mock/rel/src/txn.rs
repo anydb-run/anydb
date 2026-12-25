@@ -555,10 +555,6 @@ impl RelTxn for MemRelTxn {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
           .await?;
-        self
-          .state
-          .borrow_mut()
-          .stage_overlay_shard(self.start_ts, table, shard.as_slice());
         let ctx = IndexRowCtx {
           meta: &meta,
           shard: shard.as_slice(),
@@ -573,10 +569,6 @@ impl RelTxn for MemRelTxn {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
           .await?;
-        self
-          .state
-          .borrow_mut()
-          .stage_overlay_shard(self.start_ts, table, shard.as_slice());
         let ctx = IndexRowCtx {
           meta: &meta,
           shard: shard.as_slice(),
@@ -624,7 +616,7 @@ impl RelTxn for MemRelTxn {
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     let res = kv_txn.commit(&self.fence_li, None).await?;
-    self.state.borrow_mut().commit_overlay(self.start_ts);
+    self.state.borrow_mut().drop_overlay(self.start_ts);
     Ok(res)
   }
 

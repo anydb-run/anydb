@@ -32,11 +32,7 @@ fn emit_forwards_ordered_logical_batch() -> TestResult {
       key_li: Vec::new(),
       ts_li: Vec::new(),
     };
-    while pipeline
-      .emit(&mut sink, TimeoutBudget::empty())
-      .await?
-      .is_some()
-    {}
+    while let Some((_ts, _frame)) = pipeline.emit(&mut sink, TimeoutBudget::empty()).await? {}
     assert_eq!(sink.key_li, vec![local]);
     assert!(sink.ts_li.windows(2).all(|pair| pair[0] <= pair[1]));
 
@@ -455,11 +451,7 @@ fn emit_streams_1000_batches_reusing_pipeline_scratch() -> TestResult {
       key_li: Vec::new(),
       ts_li: Vec::new(),
     };
-    while pipeline
-      .emit(&mut sink, TimeoutBudget::empty())
-      .await?
-      .is_some()
-    {}
+    while let Some((_ts, _frame)) = pipeline.emit(&mut sink, TimeoutBudget::empty()).await? {}
     assert_eq!(sink.key_li.len(), 1000);
     assert_eq!(sink.ts_li.len(), 1000);
     assert!(sink.ts_li.windows(2).all(|pair| pair[0] < pair[1]));

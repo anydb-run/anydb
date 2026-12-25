@@ -40,7 +40,7 @@ fn range_requires_recheck_and_displays_its_bound() {
   let unordered =
     TsQuery::phrase_range(TsQuery::lexeme("alpha"), TsQuery::lexeme("beta"), 4, false);
   assert_eq!(unordered.to_string(), "('alpha' <~4> 'beta')");
-  assert!(query.check_budget().is_ok());
+  assert_eq!(query.check_budget(), Ok(()));
 }
 
 #[test]

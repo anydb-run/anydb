@@ -3,6 +3,7 @@
 use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{
   CdcBuf, Handle, IdRange, IndexRange, RelAutoId, RelCdc, RelErr, RelIndex, RelResult, RelTxn,
+  ShardKey,
 };
 use anydb_spi_type::{CommitTs, Datum, IndexId, TableId, Tso};
 
@@ -17,6 +18,14 @@ use crate::{
 };
 
 type KvEntry = (Vec<u8>, Vec<u8>);
+const LOOKUP_SCAN_PAGE: usize = 1_024;
+
+fn next_lex_key(key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(key.len() + 1);
+  out.extend_from_slice(key);
+  out.push(0);
+  out
+}
 
 impl MemRelEngine {
   /// Scans committed KV entries at `read_ts` merged with any active uncommitted transaction.
@@ -71,41 +80,69 @@ impl RelIndex for MemRelEngine {
     &self,
     txn: &T,
     table: TableId,
+    shard: &ShardKey,
     index: IndexId,
     key_li: &[Datum<'_>],
   ) -> RelResult<Vec<Handle>> {
-    let (meta, shard_li) = {
-      let state = self.state.borrow();
-      (
-        state.table_meta(table)?,
-        state.shard_li_for(table, txn.start_ts()),
-      )
-    };
+    let meta = self.state.borrow().table_meta(table)?;
     let idx_meta = meta
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    let colocated = meta.is_colocated();
+    if colocated && shard.is_empty() {
+      return Err(RelErr::TypeMismatch(Box::from(
+        "colocated index lookup requires non-empty shard key",
+      )));
+    }
     let mut key_bytes = Vec::new();
     try_encode_key_col(key_li, &mut key_bytes)?;
+    if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
+      let ukey = unique_index_key(colocated, shard.as_slice(), table, index, &key_bytes)?;
+      let mut out = Vec::new();
+      if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
+        out.push(Handle::new(handle_raw));
+      }
+      return Ok(out);
+    }
+    let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+    let end = prefix_upper(&prefix)?;
+    let mut cursor = prefix;
     let mut out = Vec::new();
-    let colocated = meta.is_colocated();
-    for shard in shard_li {
-      if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
-        let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
-        if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
-          out.push(Handle::new(handle_raw));
-        }
-      } else {
-        let prefix = non_unique_key_prefix(colocated, &shard, table, index, &key_bytes)?;
-        let end = prefix_upper(&prefix)?;
-        let pair_li = self
-          .scan_merged(txn.start_ts(), prefix.clone(), end, false, usize::MAX)
-          .await?;
-        for (k, _) in pair_li {
-          if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
-            out.push(Handle::new(handle));
+    loop {
+      let pair_li = self
+        .scan_merged(txn.start_ts(), cursor, end.clone(), false, LOOKUP_SCAN_PAGE)
+        .await?;
+      let page_len = pair_li.len();
+      let mut last_key = None;
+      for (k, v) in pair_li {
+        match decode_kv_key(&k) {
+          Some(DecodedKey::Index { handle, .. }) => {
+            let resolved = if handle.is_empty() {
+              v
+            } else {
+              handle.to_vec()
+            };
+            out.push(Handle::new(resolved));
+          }
+          Some(_) | None => {
+            return Err(RelErr::Internal(Box::from(
+              "unexpected non-index key in non-unique index scan",
+            )));
           }
         }
+        last_key = Some(k);
       }
+      if page_len < LOOKUP_SCAN_PAGE {
+        break;
+      }
+      let Some(prev) = last_key else {
+        break;
+      };
+      let next = next_lex_key(&prev);
+      if next.as_slice() >= end.as_slice() {
+        break;
+      }
+      cursor = next;
     }
     Ok(out)
   }

@@ -6,7 +6,7 @@ use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond, Put
 
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice_budget},
-  record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key},
+  record::{MAX_SLOT_BYTES, RecordKind, SlotState, StateEntry, WriteVer, blob_key},
   replica::{SlotSnapshot, WalRepStore},
 };
 
@@ -182,11 +182,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         return Ok(ProbeOutcome::Cleared);
       }
       let cleared = snap.state.clear_prepared_if(p_ver);
+      let mut buf = [0_u8; MAX_SLOT_BYTES];
+      let len = cleared.encode_into(&mut buf);
       match peer
         .store
         .put(
           target.mkey,
-          &cleared.encode(),
+          &buf[..len],
           slot_put_cond(cond, Some(snap.slot_ver)),
         )
         .await
@@ -378,10 +380,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       }
       let next = cur.with_prepare_exact(entry);
-      let encoded = next.encode();
+      let mut buf = [0_u8; MAX_SLOT_BYTES];
+      let len = next.encode_into(&mut buf);
       match target
         .store
-        .put(target.mkey, &encoded, slot_put_cond(cond, slot_ver))
+        .put(target.mkey, &buf[..len], slot_put_cond(cond, slot_ver))
         .await
       {
         Ok(_) => return Ok(next),
@@ -430,9 +433,10 @@ pub(crate) async fn commit_slot_on<B: ObjStore>(
       });
     }
     let next = cur.with_commit(entry);
-    let encoded = next.encode();
+    let mut buf = [0_u8; MAX_SLOT_BYTES];
+    let len = next.encode_into(&mut buf);
     match store
-      .put(mkey, &encoded, slot_put_cond(cond, Some(snap.slot_ver)))
+      .put(mkey, &buf[..len], slot_put_cond(cond, Some(snap.slot_ver)))
       .await
     {
       Ok(_) => return Ok(next),
@@ -472,11 +476,12 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       return Ok(false);
     }
     let next = cur.with_commit(entry);
-    let encoded = next.encode();
+    let mut buf = [0_u8; MAX_SLOT_BYTES];
+    let len = next.encode_into(&mut buf);
     match store
       .put(
         mkey,
-        &encoded,
+        &buf[..len],
         slot_put_cond(&PutCond::overwrite(), slot_ver),
       )
       .await
@@ -493,10 +498,12 @@ pub(crate) async fn clear_prepared_on<B: ObjStore>(store: &B, mkey: &ObjKey, ver
   if let Ok(Some(snap)) = read_slot_on(store, mkey).await {
     let next = snap.state.clear_prepared_if(ver);
     if next != snap.state {
+      let mut buf = [0_u8; MAX_SLOT_BYTES];
+      let len = next.encode_into(&mut buf);
       let _ = store
         .put(
           mkey,
-          &next.encode(),
+          &buf[..len],
           PutCond::if_version(snap.slot_ver).with_codec(CodecKind::Raw),
         )
         .await;

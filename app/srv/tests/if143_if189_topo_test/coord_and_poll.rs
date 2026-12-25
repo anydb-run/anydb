@@ -195,8 +195,11 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
       )
       .await;
     assert!(
-      stale_res.is_err(),
-      "stale incarnation 6 announce must be rejected"
+      matches!(
+        &stale_res,
+        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("stale incarnation")
+      ),
+      "stale incarnation 6 announce must be rejected: {stale_res:?}"
     );
 
     let half_res = coord_a
@@ -226,8 +229,11 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
       )
       .await;
     assert!(
-      half_res.is_err(),
-      "cross-owner grant must reject entire announce atomically"
+      matches!(
+        &half_res,
+        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("mismatch")
+      ),
+      "cross-owner grant must reject entire announce atomically: {half_res:?}"
     );
 
     let (ver_after, _, snap_after_bad) = coord_a.build_snapshot().await.expect("ver after bad");
@@ -328,8 +334,11 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
       )
       .await;
     assert!(
-      stale_announce.is_err(),
-      "losing concurrent admission {stale_inc} must be rejected"
+      matches!(
+        &stale_announce,
+        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("stale incarnation")
+      ),
+      "losing concurrent admission {stale_inc} must be rejected: {stale_announce:?}"
     );
     let (_, snap) = coord.snapshot().await.expect("snap");
     let m2 = snap
@@ -447,8 +456,11 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
       )
       .await;
     assert!(
-      overflow_res.is_err(),
-      "waiter past 256 cap must be rejected with backpressure"
+      matches!(
+        &overflow_res,
+        Err(hio_rpc::RpcErr::Status { msg, .. }) if msg.contains("waiter")
+      ),
+      "waiter past 256 cap must be rejected with backpressure: {overflow_res:?}"
     );
 
     drop(held_li);

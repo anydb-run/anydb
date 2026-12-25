@@ -9,7 +9,7 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind, hlc_to_tso_u64};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
@@ -34,7 +34,7 @@ use super::{
   safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   gc::SafePointPlane,
   job::{DdlJob, JobCheckpoint, TableLease},
 };
@@ -140,7 +140,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } = run;
     // One snapshot timestamp protects every paginated read; the optional barrier
     // pins history at that timestamp until the build finishes.
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let probe = self.backend().begin(deadline).await?;
     let read_hlc = probe.start_ts();
     let read_ts = hlc_to_tso_u64(read_hlc);
@@ -473,7 +473,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       if abort.is_aborted() {
         return Err(Error::Timeout(TimeoutKind::Statement));
       }
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       if let Some(barrier) = state.barrier.as_deref_mut() {
         barrier.renew_if_due()?;
       }
@@ -535,7 +535,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
 
   /// Whether every prepared mutation is already visible with the same value.
   async fn chunk_present(&self, chunk: &[KvMutation], budget: TimeoutBudget) -> Result<bool> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let key_li: Vec<&[u8]> = chunk
       .iter()
       .map(|mutation| mutation.key.as_slice())
@@ -661,7 +661,7 @@ async fn scan_page<B: KvStore>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Page
   if ctx.abort.is_aborted() {
     return Err(Error::Timeout(TimeoutKind::Statement));
   }
-  let deadline = budget_deadline(ctx.budget)?;
+  let deadline = ctx.budget.effective_deadline_checked()?;
   let limit = req.limit;
   let pair_li = ctx
     .backend

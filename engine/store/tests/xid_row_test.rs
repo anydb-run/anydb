@@ -101,7 +101,12 @@ fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   let mut corrupt = raw;
   let last = corrupt.len() - 10;
   corrupt[last] ^= 0xFF;
-  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&corrupt, &projection, &meta, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. }
+    ))
+  ));
   Ok(())
 }
 
@@ -113,7 +118,10 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
   let aad = test_aad();
 
   let canonical = encode_canonical_row(&value_li)?;
-  assert!(decode_row(&canonical, &projection, &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&canonical, &projection, &meta, aad),
+    Err(anydb_store::Error::Tuple(anydb_tuple::Error::RowFlag(_)))
+  ));
   assert_eq!(
     decode_canonical_row(&canonical, &projection, &meta)?,
     value_li
@@ -121,7 +129,10 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
 
   let xmin = 0x1234_5678;
   let tagged = encode_row_xmin(&value_li, xmin, aad)?;
-  assert!(decode_canonical_row(&tagged, &projection, &meta).is_err());
+  assert!(matches!(
+    decode_canonical_row(&tagged, &projection, &meta),
+    Err(anydb_store::Error::Tuple(anydb_tuple::Error::RowFlag(_)))
+  ));
   assert_eq!(RowV2::parse(&tagged, aad)?.extra(), xmin);
   assert_eq!(decode_row(&tagged, &projection, &meta, aad)?, value_li);
 
@@ -129,7 +140,17 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
   let mut corrupt = tagged;
   let last = corrupt.len() - 4;
   corrupt[last] ^= 0x01;
-  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
-  assert!(decode_row(&corrupt, &[], &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&corrupt, &projection, &meta, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. }
+    ))
+  ));
+  assert!(matches!(
+    decode_row(&corrupt, &[], &meta, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. }
+    ))
+  ));
   Ok(())
 }

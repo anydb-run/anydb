@@ -17,7 +17,7 @@ use anydb_spi_kv::{
   WriteItem,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, JobId, NodeId, TenantId};
 use anydb_spi_worker::{
@@ -224,6 +224,9 @@ impl ObjStore for ParkObjStore {
   }
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
@@ -697,12 +700,12 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
         .data,
       b"tenant-1"
     );
+    let missing_t2 = obj
+      .get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
+      .await;
     assert!(
-      obj
-        .get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
-        .await
-        .is_err(),
-      "node 1 must not claim or execute tenant 2 shard owned by node 2"
+      matches!(missing_t2, Err(ObjErr::NotFound)),
+      "node 1 must not claim or execute tenant 2 shard owned by node 2: {missing_t2:?}"
     );
     // WorkerdEngine binds one thread-local KJ EventLoop per thread; drop rt1 before rt2.
     drop(rt1);

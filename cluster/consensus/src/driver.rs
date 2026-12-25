@@ -45,6 +45,8 @@ pub struct StepOut {
   pub installed_snapshots: Vec<Snapshot>,
   /// Committed voter configuration transitions produced during this step.
   pub config_changes: Vec<VoterConfig>,
+  /// Committed internal gap-fill noop slots skipped during this step.
+  pub skipped_slots: Vec<Slot>,
   /// Local proposals dropped due to contention, snapshot coverage, or fencing.
   pub dropped: Vec<DroppedProposal>,
   /// Requests to fetch a peer snapshot covering at least the given slot.
@@ -181,7 +183,12 @@ impl<L: DurableLog> WitnessDriver<L> {
   /// Drains recovered state as ordered [`ConsensusEvent`] items (latest snapshot first, then commits/configs).
   pub fn drain_events(&mut self) -> Vec<ConsensusEvent> {
     let out = self.drain_recovered();
-    collect_recovered_events(out.installed_snapshots, &out.commits, &out.config_changes)
+    collect_recovered_events(
+      out.installed_snapshots,
+      &out.commits,
+      &out.config_changes,
+      &out.skipped_slots,
+    )
   }
 
   pub(crate) fn into_parts(self) -> (Replica, L, Option<Snapshot>, StepOut) {
@@ -250,6 +257,13 @@ impl<L: DurableLog> WitnessDriver<L> {
             self.committed_cnt = next;
           }
           out.commits.push(CommittedEntry { slot, key, payload });
+        }
+        Action::Skip { slot } => {
+          let next = slot.0.saturating_add(1);
+          if next > self.committed_cnt {
+            self.committed_cnt = next;
+          }
+          out.skipped_slots.push(slot);
         }
         Action::SnapshotInstalled(snap) => {
           if self
@@ -401,6 +415,8 @@ fn build_recovered_out(
       out
         .config_changes
         .push(cmd.into_voter_config(Slot(slot.0.saturating_add(1))));
+    } else if ConfigCmd::is_noop_payload(&prop.payload) {
+      out.skipped_slots.push(slot);
     } else {
       out.commits.push(CommittedEntry {
         slot,
@@ -416,9 +432,11 @@ pub(crate) fn collect_recovered_events(
   installed_snapshots: Vec<Snapshot>,
   commits: &[CommittedEntry],
   config_changes: &[VoterConfig],
+  skipped_slots: &[Slot],
 ) -> Vec<ConsensusEvent> {
-  let mut out =
-    Vec::with_capacity(installed_snapshots.len() + commits.len() + config_changes.len());
+  let mut out = Vec::with_capacity(
+    installed_snapshots.len() + commits.len() + config_changes.len() + skipped_slots.len(),
+  );
   for snap in installed_snapshots {
     out.push(ConsensusEvent::Snapshot {
       through: SpiSlot(snap.through_slot.0),
@@ -427,35 +445,65 @@ pub(crate) fn collect_recovered_events(
   }
   let mut ci = 0;
   let mut gi = 0;
-  while ci < commits.len() || gi < config_changes.len() {
+  let mut si = 0;
+  loop {
     let next_commit = commits.get(ci).map(|c| c.slot);
     let next_cfg = config_changes
       .get(gi)
       .and_then(|vc| vc.effective_slot.0.checked_sub(1).map(Slot));
-    let take_commit = match (next_commit, next_cfg) {
-      (Some(cs), Some(gs)) => cs <= gs,
-      (Some(_), None) => true,
-      (None, Some(_)) => false,
-      (None, None) => break,
-    };
-    if take_commit {
-      let entry = &commits[ci];
-      ci += 1;
-      out.push(ConsensusEvent::Commit(SpiCommittedEntry {
-        slot: SpiSlot(entry.slot.0),
-        key: SpiValueKey {
-          origin: SpiNodeId(entry.key.origin.0),
-          seq: entry.key.seq,
-        },
-        payload: entry.payload.clone(),
-      }));
-    } else {
-      if let Some(cfg_slot) = next_cfg {
-        out.push(ConsensusEvent::ConfigChanged {
-          slot: SpiSlot(cfg_slot.0),
-        });
+    let next_skip = skipped_slots.get(si).copied();
+
+    enum Pick {
+      Commit,
+      Config(Option<Slot>),
+      Skip(Slot),
+    }
+
+    let mut pick: Option<(Slot, Pick)> = None;
+    if let Some(cs) = next_commit {
+      pick = Some((cs, Pick::Commit));
+    }
+    if let Some(gs) = next_cfg {
+      if pick.as_ref().is_none_or(|(best, _)| gs < *best) {
+        pick = Some((gs, Pick::Config(Some(gs))));
       }
-      gi += 1;
+    } else if gi < config_changes.len() {
+      pick = Some((Slot(0), Pick::Config(None)));
+    }
+    if let Some(ss) = next_skip
+      && pick.as_ref().is_none_or(|(best, _)| ss < *best)
+    {
+      pick = Some((ss, Pick::Skip(ss)));
+    }
+
+    match pick {
+      None => break,
+      Some((_, Pick::Commit)) => {
+        let entry = &commits[ci];
+        ci += 1;
+        out.push(ConsensusEvent::Commit(SpiCommittedEntry {
+          slot: SpiSlot(entry.slot.0),
+          key: SpiValueKey {
+            origin: SpiNodeId(entry.key.origin.0),
+            seq: entry.key.seq,
+          },
+          payload: entry.payload.clone(),
+        }));
+      }
+      Some((_, Pick::Config(opt_slot))) => {
+        if let Some(cfg_slot) = opt_slot {
+          out.push(ConsensusEvent::ConfigChanged {
+            slot: SpiSlot(cfg_slot.0),
+          });
+        }
+        gi += 1;
+      }
+      Some((_, Pick::Skip(slot))) => {
+        out.push(ConsensusEvent::Skip {
+          slot: SpiSlot(slot.0),
+        });
+        si += 1;
+      }
     }
   }
   out

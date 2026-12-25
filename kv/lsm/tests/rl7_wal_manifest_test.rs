@@ -64,6 +64,10 @@ impl ObjStore for WalFaultObj {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -223,7 +227,8 @@ async fn rl7_01_truncate_wal_before_never_deletes_unflushed_overwritten_wal() {
   // Even when wal_seg_cache still holds 1..=5, truncate_wal_before(6) must inspect real obj and retain wal/0001.
   let deleted = eng.truncate_wal_before(6).await.unwrap();
   assert_eq!(deleted, 0);
-  assert!(obj.inner.head(&wal_key_1).await.is_ok());
+  let wal_meta = obj.inner.head(&wal_key_1).await.unwrap();
+  assert_eq!(wal_meta.size_byte, payload_1_6.len() as u64);
 
   let reopened = open_eng(53, 3, obj, LsmCfg::new(53, Epoch(3))).await;
   assert_eq!(reopened.get(b"k_6").await.unwrap(), Some(b"v_6".to_vec()));

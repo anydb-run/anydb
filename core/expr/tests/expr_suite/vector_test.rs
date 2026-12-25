@@ -1,7 +1,7 @@
 //! Vector distance built-ins evaluated through the flat expression IR.
 
 use anydb_base::{Datum, OwnedDatum};
-use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
+use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
 
 /// Evaluates a binary vector function over two column values.
 fn eval_binary(id: FuncId, left: &[f32], right: &[f32]) -> Result<OwnedDatum> {
@@ -91,7 +91,10 @@ fn cosine_distance_and_zero_vector() -> Result<()> {
 
 #[test]
 fn dimension_mismatch_is_an_error() {
-  assert!(eval_binary(FuncId::VecL2Distance, &[1.0], &[1.0, 2.0]).is_err());
+  assert!(matches!(
+    eval_binary(FuncId::VecL2Distance, &[1.0], &[1.0, 2.0]),
+    Err(Error::Tuple(_))
+  ));
 }
 
 #[test]
@@ -108,5 +111,8 @@ fn non_vector_argument_is_rejected() {
   ];
   let arg_li = [ExprId(0), ExprId(1)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  assert!(eval_row(&ir, ExprId(2), &ctx).is_err());
+  assert!(matches!(
+    eval_row(&ir, ExprId(2), &ctx),
+    Err(Error::TypeMismatch(_))
+  ));
 }

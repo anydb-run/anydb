@@ -9,11 +9,12 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
-  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, FIRST_USER_OID, LeaseOwnerKind,
-  MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
-  SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, enum_key,
-  ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
-  schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key, view_key,
+  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, Error, FIRST_USER_OID,
+  LeaseOwnerKind, MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt,
+  ReplicaIdentity, SchemaDiff, SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList,
+  TableKey, TableMeta, enum_key, ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key,
+  repl_snapshot_key, schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key,
+  view_key,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
@@ -206,24 +207,24 @@ fn reserved_database_zero_is_rejected() -> TestResult {
     let catalog = catalog(&cluster)?;
     let mut meta = database_meta();
     meta.db_id = DatabaseId::new(0);
-    assert!(
+    assert!(matches!(
       catalog
         .register_database(OrgId::new(1), &meta, None, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(Error::ReservedDatabaseId)
+    ));
+    assert!(matches!(
       catalog
         .get_database(OrgId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(Error::ReservedDatabaseId)
+    ));
+    assert!(matches!(
       catalog
         .delete_database(OrgId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+        .await,
+      Err(Error::ReservedDatabaseId)
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -253,7 +254,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
     catalog
       .register_table_with_ext(&meta, 1, &TableExtList::default(), TimeoutBudget::empty())
       .await?;
-    assert!(
+    assert_eq!(
       catalog
         .get_table_rc(
           OrgId::new(1),
@@ -263,7 +264,8 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
           TimeoutBudget::empty()
         )
         .await?
-        .is_some()
+        .map(|loaded| (loaded.table_id, loaded.pg_oid)),
+      Some((TableId::new(4), 0))
     );
     // No OID is defined, so no reverse row may exist.
     assert!(
@@ -475,7 +477,10 @@ fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
     SchemaId::new(3),
     TableId::new(4),
   );
-  assert!(cache.get(key).is_some());
+  assert_eq!(
+    cache.get(key).map(|loaded| loaded.table_id),
+    Some(TableId::new(4))
+  );
   let msg = CatalogInvalidation::All {
     new_epoch: u64::MAX,
   };
@@ -555,11 +560,12 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
         .await?
         .is_none()
     );
-    assert!(
+    assert_eq!(
       catalog
         .get_table_rc(org_id, db_id, dst_schema, meta.table_id, budget)
         .await?
-        .is_some()
+        .map(|loaded| (loaded.schema_id, loaded.table_id, loaded.table_version)),
+      Some((dst_schema, meta.table_id, 3))
     );
     assert_eq!(
       catalog

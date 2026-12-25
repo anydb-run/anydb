@@ -12,7 +12,7 @@ use anydb_base::{
   DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_rel_sys::{UsageMetaDeltaRow, UsageMetaDeltaRowKey};
+use anydb_rel_sys::{USAGE_ROLLUP_SCHEMA, UsageMetaDeltaRow, UsageMetaDeltaRowKey};
 use anydb_spi_kv::{
   CommitRes, KeyRange as SpiKeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
   LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
@@ -22,8 +22,9 @@ use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
   Error, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB, UsageRow,
   UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id, current_hour_ms,
-  decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row, encode_usage_delta_row,
-  meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row, usage_delta_key,
+  decode_usage_delta_row, decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row,
+  encode_usage_delta_row, meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row,
+  usage_delta_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -395,13 +396,19 @@ fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
         .await?,
       10_000
     );
-    assert!(
-      store
-        .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
-        .await?
-        .into_iter()
-        .all(|row| decode_usage_delta_row(row.value.as_slice()).is_err())
-    );
+    let remaining = store
+      .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
+      .await?;
+    assert!(!remaining.is_empty());
+    for row in remaining {
+      let (_, table_id, tag) = parse_colocated_usage_key(row.key.as_slice())
+        .expect("remaining usage key must be colocated");
+      assert_eq!(tag, b'r');
+      assert_eq!(table_id, USAGE_ROLLUP_SCHEMA.table_id);
+      let rollup =
+        decode_usage_rollup_row(row.value.as_slice()).expect("remaining row must decode as rollup");
+      assert_eq!(rollup.byte_cnt, 1);
+    }
     for org in [1_u64, 5_000, 10_000] {
       let summary = store
         .read_db_summary(
@@ -686,11 +693,21 @@ fn retention_delete_retries_prewrite_conflict() -> TestResult {
       .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
     assert!(
-      rows
-        .into_iter()
-        .all(|row| decode_usage_delta_row(row.value.as_slice()).is_err()),
-      "conflicting delete must retry and converge"
+      !rows.is_empty(),
+      "rollup rows must remain after delta delete"
     );
+    for row in rows {
+      let (_, table_id, tag) = parse_colocated_usage_key(row.key.as_slice())
+        .expect("conflicting delete must leave valid usage key");
+      assert_eq!(tag, b'r');
+      assert_eq!(
+        table_id, USAGE_ROLLUP_SCHEMA.table_id,
+        "conflicting delete must retry and leave zero delta rows"
+      );
+      let rollup =
+        decode_usage_rollup_row(row.value.as_slice()).expect("remaining row must decode as rollup");
+      assert!(rollup.byte_cnt > 0);
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

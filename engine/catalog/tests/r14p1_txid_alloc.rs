@@ -285,8 +285,8 @@ fn allocator_hands_out_last_full_batch_and_refuses_exhaustion() -> TestResult {
       first_of_last,
       before_last.next_xid().ok_or("valid next_xid")? as u32
     );
-    for _ in 1..TXID_BATCH_SIZE {
-      assert!(alloc.try_alloc_local().is_some());
+    for offset in 1..TXID_BATCH_SIZE {
+      assert_eq!(alloc.try_alloc_local(), Some(first_of_last + offset as u32));
     }
     assert_eq!(alloc.try_alloc_local(), None);
 

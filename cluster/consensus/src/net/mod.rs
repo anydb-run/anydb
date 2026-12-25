@@ -102,6 +102,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       recovered_out.installed_snapshots,
       &recovered_out.commits,
       &recovered_out.config_changes,
+      &recovered_out.skipped_slots,
     )
     .into();
 

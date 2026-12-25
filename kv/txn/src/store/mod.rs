@@ -22,7 +22,7 @@ use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice}
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
 pub(crate) use intent::acquire_txn_gate;
-pub use intent::{GatePermit, acquire_key_gate_li, join_concurrent};
+pub use intent::{GatePermit, KeyGateMgr, acquire_key_gate_li, join_concurrent};
 pub use lock_mgr::{
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
   PessWaiterGuard,
@@ -64,6 +64,7 @@ struct Shared<O, C: WallClock, D: FsExtDriver> {
   cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
   same_ts_cache: RefCell<Option<SameTsMergeCache>>,
   lock_mgr: PessLockMgr,
+  key_gates: KeyGateMgr,
   commit_meter: RefCell<Option<Rc<CommitUsageMeter>>>,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
@@ -102,6 +103,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         cdc_cache_li,
         same_ts_cache: RefCell::new(None),
         lock_mgr: PessLockMgr::new(),
+        key_gates: KeyGateMgr::new(),
         commit_meter: RefCell::new(None),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
@@ -234,6 +236,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       .map_err(|_| KvErr::Internal(Box::from("shard count overflow")))?;
     let idx = bucket_in(route_key, n).map_err(|e| KvErr::Internal(e.to_string().into()))?;
     Ok(idx as usize)
+  }
+
+  /// Exposes this store's isolated per-core serialization gate manager.
+  pub fn key_gates(&self) -> &KeyGateMgr {
+    &self.shared.key_gates
   }
 
   /// Exposes a shard engine reference (for tests, flush, or compaction triggers).

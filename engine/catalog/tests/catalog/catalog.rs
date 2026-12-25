@@ -116,7 +116,7 @@ fn gc_lease_round_trip_and_expire() -> TestResult {
   // A trailing byte is corruption, not a prefix to ignore.
   let mut raw = lease.encode().to_vec();
   raw.push(0);
-  assert!(GcLease::decode(&raw).is_err());
+  assert!(matches!(GcLease::decode(&raw), Err(Error::CorruptValue)));
   Ok(())
 }
 
@@ -271,7 +271,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
   let second = table_meta(1, 2, 3, 5, 4097);
   cache.put(first.clone());
   cache.put(second.clone());
-  assert!(
+  assert_eq!(
     cache
       .get(TableKey::new(
         OrgId::new(1),
@@ -279,7 +279,8 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
         SchemaId::new(3),
         TableId::new(4)
       ))
-      .is_some()
+      .map(|meta| meta.table_id),
+    Some(TableId::new(4))
   );
 
   let msg = CatalogInvalidation::Table {
@@ -290,7 +291,10 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
     new_epoch: 9,
   };
   let evicted = cache.apply_invalidation(msg);
-  assert!(evicted.is_some());
+  assert_eq!(
+    evicted.map(|cached| cached.meta.table_id),
+    Some(TableId::new(4))
+  );
   assert!(
     cache
       .get(TableKey::new(
@@ -301,7 +305,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
       ))
       .is_none()
   );
-  assert!(
+  assert_eq!(
     cache
       .get(TableKey::new(
         OrgId::new(1),
@@ -309,7 +313,8 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
         SchemaId::new(3),
         TableId::new(5)
       ))
-      .is_some()
+      .map(|meta| meta.table_id),
+    Some(TableId::new(5))
   );
   Ok(())
 }

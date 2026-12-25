@@ -152,12 +152,13 @@ fn rl10_03_rejects_header_injection_and_unknown_sender_without_autocreate() {
       .await
       .expect_err("unknown sender must be denied without auto-creation");
     assert!(matches!(missing_err, WorkerErr::EmailDenied(_)));
-    assert!(
+    assert_eq!(
       plane
         .account_by_local(tid, dom.domain_id, "typo_missing")
         .await
         .expect("lookup account")
-        .is_none()
+        .map(|a| a.account_id),
+      None
     );
     assert!(plane.list_outbox(tid).await.expect("outbox").is_empty());
   });
@@ -325,19 +326,21 @@ fn rl10_03_groups_multi_domain_recipients_reuses_single_blob_and_checks_suppress
       .await
       .expect_err("unconfigured sender domain must reject");
     assert!(matches!(uncfg_err, WorkerErr::EmailDenied(_)));
-    assert!(
+    assert_eq!(
       plane
         .domain_by_name(tid, "unconfigured.example")
         .await
         .expect("lookup unconfigured domain")
-        .is_none()
+        .map(|d| d.domain_id),
+      None
     );
-    assert!(
+    assert_eq!(
       plane
         .account_by_local(tid, dom.domain_id, "nobody")
         .await
         .expect("lookup nobody")
-        .is_none()
+        .map(|a| a.account_id),
+      None
     );
   });
 }

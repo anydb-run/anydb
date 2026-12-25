@@ -179,8 +179,16 @@ pub(super) fn read_replicated_layout_json(dirs: [&Path; 3]) -> String {
         matches!(disk.get(&raw_key).await, Err(ObjErr::NotFound)),
         "multi-host node {idx} must not write un-replicated raw sys/node/pool_layout"
       );
-      if disk.get(&meta_key).await.is_ok() {
-        meta_present += 1;
+      match disk.get(&meta_key).await {
+        Ok(obj) => {
+          assert!(
+            !obj.data.is_empty(),
+            "node {idx} replicated pool_layout must be non-empty"
+          );
+          meta_present += 1;
+        }
+        Err(ObjErr::NotFound) => {}
+        Err(err) => panic!("node {idx} unexpected disk read error for pool_layout: {err}"),
       }
       replicas.push(ReplicaNode::new(format!("n{idx}"), LocalDiskObj::new(disk)));
     }

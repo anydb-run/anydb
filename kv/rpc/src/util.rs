@@ -23,10 +23,11 @@ pub(crate) fn new_instance_salt(seq: u64, self_node: NodeId) -> u64 {
     .map_or(0_u64, |dur| {
       u64::try_from(dur.as_nanos()).unwrap_or_else(|_| dur.as_secs().wrapping_mul(1_000_000_007))
     });
+  let mono_ns = hio_exec::try_now_ns().unwrap_or(0);
   let stack_marker = 0_u8;
   let addr = ptr::from_ref(&stack_marker) as usize as u64;
   let pid = u64::from(process::id());
-  let mixed = splitmix64(nanos ^ seq.rotate_left(17))
+  let mixed = splitmix64(nanos ^ mono_ns.rotate_left(11) ^ seq.rotate_left(17))
     ^ splitmix64(addr ^ pid.rotate_left(33))
     ^ splitmix64(self_node.0);
   mixed.max(1)

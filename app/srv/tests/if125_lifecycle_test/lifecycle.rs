@@ -16,7 +16,9 @@ use anydb_srv::{
   config::{self, FileCfg},
   error::Error,
   reload::{ReloadCfg, ReloadController, ReloadOutcome, UnpinnedReexecGuard},
-  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, is_raw_dev_path, validate_node_roles},
+  role::{
+    CompiledRoleMask, NodeRole, NvmeDeviceCfg, RawDevCache, is_raw_dev_path, validate_node_roles,
+  },
   server::bootstrap::{await_listener_li, spawn_stop_bridge, stop_bus},
 };
 use clap_args::clap::Command;
@@ -418,19 +420,26 @@ fn event_loop_avoids_blocking_raw_dev_metadata_and_serves_preloaded_cache() -> T
     }
   };
   let _ = validate_node_roles(&cfg, mask, &[])?;
+  let raw_cache = RawDevCache::preload(&cfg.node.nvme_li);
 
   let runtime = Runtime::new()?;
   runtime.block_on(async {
-    // Inside hio event loop: preloaded cache hits, `/dev/*` hits, uncached skips blocking fs::metadata.
-    assert!(is_raw_dev_path(&preloaded_file));
+    // Inside hio event loop: explicit RawDevCache hits preloaded path, `/dev/*` hits, uncached skips blocking fs::metadata.
+    assert!(raw_cache.is_raw_dev_path(&preloaded_file));
+    assert!(raw_cache.is_raw_dev_path(Path::new("/dev/null")));
     assert!(is_raw_dev_path(Path::new("/dev/null")));
     assert!(
-      !is_raw_dev_path(&uncached_file),
+      !raw_cache.is_raw_dev_path(&uncached_file),
       "uncached path inside hio event loop must not call blocking std::fs::metadata"
+    );
+    assert!(
+      !is_raw_dev_path(&uncached_file),
+      "uncached bare probe inside hio event loop must not call blocking std::fs::metadata"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   // Outside hio event loop: direct sync probe sees the backing file.
+  assert!(raw_cache.is_raw_dev_path(&uncached_file));
   assert!(is_raw_dev_path(&uncached_file));
   let _ = fs::remove_dir_all(&dir);
   Ok(())

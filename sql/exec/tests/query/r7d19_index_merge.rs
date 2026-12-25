@@ -190,7 +190,10 @@ fn index_merge_deduplicates_overlapping_rows_and_honors_residual_and_reset() -> 
     assert!(OptimizerPipeline::plan_index_merge(
       &mut plan, &snap, &stats
     ));
-    assert!(plan.index_merge_of(scan_id).is_some());
+    let merge = plan
+      .index_merge_of(scan_id)
+      .ok_or("index merge plan missing")?;
+    assert_eq!(merge.branch_li.len(), 2);
 
     let leaf = Rc::new(RefCell::new(StoreLeaf {
       meta,

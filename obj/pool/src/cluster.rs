@@ -671,7 +671,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           attach_pool(&mut st, extra, PoolState::Active)?;
         }
       }
-      cluster.load_storage_stats_checkpoint().await?;
+      cluster.recover_open_state(true).await?;
       return Ok(cluster);
     }
 
@@ -686,7 +686,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       persist_topo_cas(&meta_store, &topo).await?;
     }
-    cluster.load_storage_stats_checkpoint().await?;
+    cluster.recover_open_state(false).await?;
     Ok(cluster)
   }
 

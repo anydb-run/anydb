@@ -60,20 +60,6 @@ mod sql_host {
     size: usize,
   }
 
-  thread_local! {
-    static NEXT_HOST_GATE: RefCell<Option<Rc<HostOpGate>>> = const { RefCell::new(None) };
-  }
-
-  pub(crate) fn install_next_host_gate(gate: Rc<HostOpGate>) {
-    NEXT_HOST_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
-  }
-
-  fn take_host_gate() -> Rc<HostOpGate> {
-    NEXT_HOST_GATE
-      .with(|slot| slot.borrow_mut().take())
-      .unwrap_or_default()
-  }
-
   /// Per-core `!Send` host used by one server worker runtime.
   pub struct ServerWorkerHost<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
     engine: Rc<EngineCtx<B>>,
@@ -114,6 +100,23 @@ mod sql_host {
       obj: O,
       db_binding_li: &[DbBindingSpec],
       bucket_binding_li: &[BucketBindingSpec],
+    ) -> WorkerResult<Self> {
+      Self::with_gate(
+        engine,
+        obj,
+        db_binding_li,
+        bucket_binding_li,
+        Rc::new(HostOpGate::default()),
+      )
+    }
+
+    /// Builds a host for one worker core sharing the caller-supplied [`HostOpGate`].
+    pub fn with_gate(
+      engine: Rc<EngineCtx<B>>,
+      obj: O,
+      db_binding_li: &[DbBindingSpec],
+      bucket_binding_li: &[BucketBindingSpec],
+      op_gate: Rc<HostOpGate>,
     ) -> WorkerResult<Self> {
       let egress = EgressPolicy::strict();
       let fetch = HioFetchHost::new(egress.clone(), 4)?;
@@ -159,7 +162,7 @@ mod sql_host {
         trigger_ctx: Cell::new(TriggerCtx::new(0)),
         trigger_ts: Cell::new(0),
         event_seq: Cell::new(0),
-        op_gate: take_host_gate(),
+        op_gate,
       })
     }
 
@@ -650,7 +653,5 @@ mod sql_host {
   }
 }
 
-#[cfg(feature = "role-sql")]
-pub(crate) use self::sql_host::install_next_host_gate;
 #[cfg(feature = "role-sql")]
 pub use self::sql_host::{ServerObjBinding, ServerWorkerHost};

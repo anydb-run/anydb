@@ -31,7 +31,7 @@ impl<B: KvStore> Catalog<B> {
     cond: Option<WriteCond>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
     txn
@@ -122,7 +122,7 @@ impl<B: KvStore> Catalog<B> {
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<MetaObject>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(org_id.get(), db_id.get(), 0, CatalogNameKind::Schema, name);
     let Some(id_raw) = txn.get(&name_key, deadline).await? else {
@@ -216,7 +216,7 @@ impl<B: KvStore> Catalog<B> {
         .sweep_schema_tables_fenced(scope, &key, true, &non_empty_tables, budget)
         .await?;
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let schema_raw = if present {
       let raw = txn.get(&key, deadline).await?;
@@ -279,7 +279,7 @@ impl<B: KvStore> Catalog<B> {
     expect_present: bool,
     budget: TimeoutBudget,
   ) -> Result<(bool, Vec<i64>, Vec<(Vec<u8>, Vec<u8>)>)> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let present = txn.get(fence_key, deadline).await?.is_some();
     if present != expect_present {

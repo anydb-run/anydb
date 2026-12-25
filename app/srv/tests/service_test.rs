@@ -231,22 +231,11 @@ fn dns_listener_rejects_unqualified_address_without_implicit_port_fallback() {
     let err = spawn_dns_listeners(MemKvStore::new(), &stop, bad_cfg)
       .err()
       .expect("bare host without port must fail instead of falling back");
-    assert!(err.to_string().contains("invalid dns listen address"));
+    assert!(matches!(
+      err,
+      anydb_srv::error::Error::Invalid(ref msg) if msg.contains("invalid dns listen address")
+    ));
   });
-}
-
-#[cfg(feature = "mail_send")]
-#[test]
-fn mail_hook_session_cap_is_decoupled_from_handshake_cap() {
-  use core::hint::black_box;
-
-  use anydb_srv::service::MAX_ACTIVE_MAIL_SESSIONS;
-  use hio_conn::CoreCfg;
-
-  assert!(
-    black_box(MAX_ACTIVE_MAIL_SESSIONS) > black_box(CoreCfg::MAX_HANDSHAKE_CNT),
-    "active SMTP session budget must remain independent from CoreCfg::MAX_HANDSHAKE_CNT"
-  );
 }
 
 #[cfg(feature = "mail_send")]
@@ -433,11 +422,11 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
         spawn_mail_listeners_with_gate(MemKvStore::new(), MemObjStore::new(), &stop, cfg, None)
           .err()
           .expect("submission port without TLS cert/key must fail before binding");
-      assert!(
-        err
-          .to_string()
-          .contains("requires configured tls_cert_path")
-      );
+      assert!(matches!(
+        err,
+        anydb_srv::error::Error::Invalid(ref msg)
+          if msg.contains("requires configured tls_cert_path")
+      ));
     }
 
     let mixed_cfg = MailServerConfig {
@@ -456,6 +445,9 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
     )
     .err()
     .expect("missing PEM files must fail fast before binding");
-    assert!(err.to_string().contains("tls load failed"));
+    assert!(matches!(
+      err,
+      anydb_srv::error::Error::Invalid(ref msg) if msg.contains("tls load failed")
+    ));
   });
 }

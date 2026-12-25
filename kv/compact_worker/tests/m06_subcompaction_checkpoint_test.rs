@@ -65,6 +65,10 @@ impl ObjStore for FailNthSstPutObj {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -427,7 +431,15 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
       .checkpoint
       .expect("Part 1 checkpoint must persist before Part 2 put fails");
     assert_eq!(ckpt1.flushed_output_sst_li, vec![SstId(20)]);
-    assert!(ckpt1.resume_after_key.is_some());
+    let resume_key = ckpt1
+      .resume_after_key
+      .as_deref()
+      .expect("checkpoint must record resume_after_key");
+    assert!(
+      resume_key.starts_with(b"k:"),
+      "expected k:* resume key, got {:?}",
+      resume_key
+    );
 
     // Now simulate process SIGKILL mid-flight on `live_job` by seeding Part 1 output + checkpoint
     // via worker running until network fault on Part 2 WITHOUT calling mark_failed (or via lease reclaim).

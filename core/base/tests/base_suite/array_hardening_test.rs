@@ -2,6 +2,7 @@
 
 use anydb_base::{
   Datum, Error, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType,
+  Timestamp,
 };
 
 fn parse(ty: SqlType, text: &str) -> SqlArray {
@@ -22,10 +23,22 @@ fn multibyte_escape_and_escaped_literal_are_preserved() {
 
 #[test]
 fn malformed_bound_and_empty_dimension_are_rejected() {
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:3]={1,2}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{{}}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"{1,2").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").is_ok());
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"[1:3]={1,2}"),
+    Err(Error::InvalidText(_))
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"{{}}"),
+    Err(Error::InvalidText(_))
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"{1,2"),
+    Err(Error::InvalidText(_))
+  ));
+  let bounded = SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").expect("valid bounds");
+  assert_eq!(bounded.as_ref().dim_li(), &[2]);
+  assert_eq!(bounded.as_ref().get_i32(0), Some(1));
+  assert_eq!(bounded.as_ref().get_i32(1), Some(2));
 }
 
 #[test]
@@ -119,9 +132,19 @@ fn boolean_text_is_case_insensitive() {
 
 #[test]
 fn time_literal_rejects_negative_and_fractional_hour_24() {
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00}").is_ok());
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00.5}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{-01:00:00}").is_err());
+  let end_of_day = SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00}").expect("24:00:00 valid");
+  assert_eq!(
+    end_of_day.as_ref().get_owned(0),
+    Some(OwnedDatum::Time(MICRO_PER_DAY))
+  );
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Time, b"{24:00:00.5}"),
+    Err(Error::InvalidText("invalid time array element"))
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Time, b"{-01:00:00}"),
+    Err(Error::InvalidText("invalid time array element"))
+  ));
 }
 
 #[test]
@@ -195,17 +218,52 @@ fn builder_upgrades_to_a_null_bitmap_on_demand() {
 #[test]
 fn builder_rejects_width_mismatch_and_overflow() {
   let mut fixed = SqlArrayBuilder::with_capacity(SqlType::Int4, 1, false, 0).unwrap();
-  assert!(fixed.push_fixed_bytes(&[0_u8; 3]).is_err());
-  assert!(fixed.push_fixed_bytes(&[0_u8; 5]).is_err());
-  assert!(fixed.push_varlen_bytes(b"x").is_err());
+  assert!(matches!(
+    fixed.push_fixed_bytes(&[0_u8; 3]),
+    Err(Error::InvalidParameter(
+      "fixed array element width mismatch"
+    ))
+  ));
+  assert!(matches!(
+    fixed.push_fixed_bytes(&[0_u8; 5]),
+    Err(Error::InvalidParameter(
+      "fixed array element width mismatch"
+    ))
+  ));
+  assert!(matches!(
+    fixed.push_varlen_bytes(b"x"),
+    Err(Error::InvalidParameter(
+      "varlen element pushed to fixed array"
+    ))
+  ));
   fixed.push_fixed_bytes(&[0_u8; 4]).unwrap();
-  assert!(fixed.push_fixed_bytes(&[0_u8; 4]).is_err());
-  assert!(fixed.push_null().is_err());
+  assert!(matches!(
+    fixed.push_fixed_bytes(&[0_u8; 4]),
+    Err(Error::InvalidParameter(
+      "array builder element count overflow"
+    ))
+  ));
+  assert!(matches!(
+    fixed.push_null(),
+    Err(Error::InvalidParameter(
+      "array builder element count overflow"
+    ))
+  ));
 
   let mut varlen = SqlArrayBuilder::with_capacity(SqlType::Text, 1, false, 0).unwrap();
+  assert!(matches!(
+    varlen.push_fixed_bytes(b"x"),
+    Err(Error::InvalidParameter(
+      "fixed element pushed to varlen array"
+    ))
+  ));
   varlen.push_varlen_bytes(b"x").unwrap();
-  assert!(varlen.push_varlen_bytes(b"y").is_err());
-  assert!(varlen.push_fixed_bytes(b"x").is_err());
+  assert!(matches!(
+    varlen.push_varlen_bytes(b"y"),
+    Err(Error::InvalidParameter(
+      "array builder element count overflow"
+    ))
+  ));
 }
 
 #[test]
@@ -261,39 +319,86 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_second() {
 
 #[test]
 fn date_clock_and_offset_field_reject_signed_segment() {
-  for (ty, text) in [
-    (SqlType::Date, r#"{"2024-+01-+01"}"#),
-    (SqlType::Time, r#"{"12:+30:00"}"#),
-    (SqlType::TimeTz, r#"{"12:00:00++1:+2"}"#),
-    (SqlType::Timestamp, r#"{"2018-01-01 12:00:00++1:+2"}"#),
-    (SqlType::Interval, r#"{"1 day 12:+00:00"}"#),
+  for (ty, text, want) in [
+    (
+      SqlType::Date,
+      r#"{"2024-+01-+01"}"#,
+      "invalid date array element",
+    ),
+    (
+      SqlType::Time,
+      r#"{"12:+30:00"}"#,
+      "invalid time array element",
+    ),
+    (
+      SqlType::TimeTz,
+      r#"{"12:00:00++1:+2"}"#,
+      "invalid timetz array element",
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{"2018-01-01 12:00:00++1:+2"}"#,
+      "invalid timestamp array element",
+    ),
+    (
+      SqlType::Interval,
+      r#"{"1 day 12:+00:00"}"#,
+      "invalid interval array element",
+    ),
   ] {
     assert!(
-      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      matches!(
+        SqlArray::parse_pg_text(ty, text.as_bytes()),
+        Err(Error::InvalidText(msg)) if msg == want
+      ),
       "{text}"
     );
   }
   // A sign is only legal once, on the whole offset or interval component.
-  assert!(SqlArray::parse_pg_text(SqlType::TimeTz, b"{12:00:00+05:30}").is_ok());
-  assert!(SqlArray::parse_pg_text(SqlType::Timestamp, b"{2018-01-01 12:00:00-05:30}").is_ok());
+  let tz = SqlArray::parse_pg_text(SqlType::TimeTz, b"{12:00:00+05:30}").expect("timetz valid");
+  assert_eq!(
+    tz.as_ref().get_owned(0),
+    Some(OwnedDatum::TimeTz(43_200_000_000, 19_800))
+  );
+  let ts = SqlArray::parse_pg_text(SqlType::Timestamp, b"{2018-01-01 12:00:00-05:30}")
+    .expect("timestamp valid");
+  assert_eq!(
+    ts.as_ref().get_owned(0),
+    Some(OwnedDatum::Timestamp(
+      Timestamp::from_microsecond(1_514_827_800_000_000).unwrap()
+    ))
+  );
 }
 
 #[test]
 fn extreme_year_literal_is_rejected_without_overflow() {
-  for (ty, text) in [
-    (SqlType::Date, r#"{"99999999999999999-03-01"}"#),
-    (SqlType::Date, r#"{"-9223372036854775808-01-01 BC"}"#),
+  for (ty, text, want) in [
+    (
+      SqlType::Date,
+      r#"{"99999999999999999-03-01"}"#,
+      "invalid date array element",
+    ),
+    (
+      SqlType::Date,
+      r#"{"-9223372036854775808-01-01 BC"}"#,
+      "invalid date array element",
+    ),
     (
       SqlType::Timestamp,
       r#"{"99999999999999999-03-01 00:00:00"}"#,
+      "invalid timestamp array element",
     ),
     (
       SqlType::Timestamp,
       r#"{"-9223372036854775808-01-01 00:00:00 BC"}"#,
+      "invalid timestamp array element",
     ),
   ] {
     assert!(
-      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      matches!(
+        SqlArray::parse_pg_text(ty, text.as_bytes()),
+        Err(Error::InvalidText(msg)) if msg == want
+      ),
       "{text}"
     );
   }
@@ -452,7 +557,10 @@ fn finite_date_colliding_with_infinity_sentinel_is_rejected() {
   // quoted `5877642-06-24 BC` PostgreSQL-epoch boundary.
   for text in ["{5881580-07-11}", "{5877642-06-23 BC}"] {
     assert!(
-      SqlArray::parse_pg_text(SqlType::Date, text.as_bytes()).is_err(),
+      matches!(
+        SqlArray::parse_pg_text(SqlType::Date, text.as_bytes()),
+        Err(Error::InvalidText("invalid date array element"))
+      ),
       "{text}"
     );
   }
@@ -497,19 +605,35 @@ fn whitespace_only_empty_literal_matches_compact_form() {
     assert_eq!(compact, spaced, "{ty:?}");
     assert!(spaced.as_ref().is_empty());
   }
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={ }").is_err());
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={}"),
+    Err(Error::InvalidText(
+      "non-empty array bounds cannot describe an empty literal"
+    ))
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"[1:0]={ }"),
+    Err(Error::InvalidText(
+      "non-empty array bounds cannot describe an empty literal"
+    ))
+  ));
 }
 
 #[test]
 fn builder_rejects_pseudo_element_type() {
   for ty in [SqlType::Void, SqlType::Trigger, SqlType::AnyArray] {
     assert!(
-      SqlArrayBuilder::with_capacity(ty, 1, false, 0).is_err(),
+      matches!(
+        SqlArrayBuilder::with_capacity(ty, 1, false, 0),
+        Err(Error::DatumType)
+      ),
       "{ty:?}"
     );
     assert!(
-      SqlArrayBuilder::with_dim_li(ty, &[1], &[1], false, 0).is_err(),
+      matches!(
+        SqlArrayBuilder::with_dim_li(ty, &[1], &[1], false, 0),
+        Err(Error::DatumType)
+      ),
       "{ty:?}"
     );
   }
@@ -519,38 +643,83 @@ fn builder_rejects_pseudo_element_type() {
 fn empty_pseudo_type_array_uses_a_safe_placeholder() {
   let empty = SqlArray::empty(SqlType::Void);
   assert!(empty.as_ref().is_empty());
-  assert!(SqlArray::from_datum_slice(SqlType::Void, &[]).is_err());
-  assert!(SqlArray::from_owned_slice(SqlType::Void, &[]).is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Void, b"{}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Void, b"{1}").is_err());
+  assert!(matches!(
+    SqlArray::from_datum_slice(SqlType::Void, &[]),
+    Err(Error::DatumType)
+  ));
+  assert!(matches!(
+    SqlArray::from_owned_slice(SqlType::Void, &[]),
+    Err(Error::DatumType)
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Void, b"{}"),
+    Err(Error::DatumType)
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Void, b"{1}"),
+    Err(Error::DatumType)
+  ));
 }
 
 #[test]
 fn year_zero_calendar_literal_is_rejected() {
   // PostgreSQL has no year zero; the calendar jumps from 1 BC to 1 AD.
-  for (ty, text) in [
-    (SqlType::Date, r#"{0000-01-01}"#),
-    (SqlType::Date, r#"{0000-01-01 BC}"#),
-    (SqlType::Timestamp, r#"{0000-01-01}"#),
-    (SqlType::Timestamp, r#"{0000-01-01 BC}"#),
-    (SqlType::Timestamp, r#"{0000-01-01 00:00:00}"#),
-    (SqlType::Timestamp, r#"{0000-01-01 00:00:00 BC}"#),
+  for (ty, text, want) in [
+    (
+      SqlType::Date,
+      r#"{0000-01-01}"#,
+      "invalid date array element",
+    ),
+    (
+      SqlType::Date,
+      r#"{0000-01-01 BC}"#,
+      "invalid date array element",
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{0000-01-01}"#,
+      "invalid timestamp array element",
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{0000-01-01 BC}"#,
+      "invalid timestamp array element",
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{0000-01-01 00:00:00}"#,
+      "invalid timestamp array element",
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{0000-01-01 00:00:00 BC}"#,
+      "invalid timestamp array element",
+    ),
   ] {
     assert!(
-      SqlArray::parse_pg_text(ty, text.as_bytes()).is_err(),
+      matches!(
+        SqlArray::parse_pg_text(ty, text.as_bytes()),
+        Err(Error::InvalidText(msg)) if msg == want
+      ),
       "{ty:?} {text}"
     );
   }
-  for (ty, text) in [
-    (SqlType::Date, r#"{0001-01-01}"#),
-    (SqlType::Date, r#"{0001-01-01 BC}"#),
-    (SqlType::Timestamp, r#"{0001-01-01 00:00:00}"#),
-    (SqlType::Timestamp, r#"{0001-01-01 00:00:00 BC}"#),
+  for (ty, text, want_text) in [
+    (SqlType::Date, r#"{0001-01-01}"#, "{0001-01-01}"),
+    (SqlType::Date, r#"{0001-01-01 BC}"#, r#"{"0001-01-01 BC"}"#),
+    (
+      SqlType::Timestamp,
+      r#"{0001-01-01 00:00:00}"#,
+      r#"{"0001-01-01 00:00:00"}"#,
+    ),
+    (
+      SqlType::Timestamp,
+      r#"{0001-01-01 00:00:00 BC}"#,
+      r#"{"0001-01-01 00:00:00 BC"}"#,
+    ),
   ] {
-    assert!(
-      SqlArray::parse_pg_text(ty, text.as_bytes()).is_ok(),
-      "{ty:?} {text}"
-    );
+    let parsed = SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid year 1 literal");
+    assert_eq!(parsed.to_string(), want_text, "{ty:?} {text}");
   }
 }
 

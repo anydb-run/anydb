@@ -410,6 +410,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let chosen_thread_id = ctx.chosen_thread_id;
     let old_thread_ids = ctx.old_thread_ids;
     let now_ms = ctx.now_ms;
+    let shard = ShardKey::from_u64(tenant_id.get());
     for &old_tid in old_thread_ids {
       let key_li = [
         Datum::Uint8(tenant_id.get()),
@@ -418,7 +419,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       ];
       let handle_li = self
         .rel
-        .lookup(txn, MailThreadRecord::TABLE, THREAD_IDX_ID, &key_li)
+        .lookup(txn, MailThreadRecord::TABLE, &shard, THREAD_IDX_ID, &key_li)
         .await?;
       for handle in handle_li {
         let mut decoded = MailThreadRecordKey::decode(handle.as_slice())?;
@@ -734,6 +735,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     thread_id: u64,
   ) -> Result<Vec<MailThreadRecord>> {
     let txn = self.begin_for(tenant_id, MailThreadRecord::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
     let key_li = [
       Datum::Uint8(tenant_id.get()),
       Datum::Uint8(account_id),
@@ -741,7 +743,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     ];
     let handle_li = self
       .rel
-      .lookup(&txn, MailThreadRecord::TABLE, THREAD_IDX_ID, &key_li)
+      .lookup(
+        &txn,
+        MailThreadRecord::TABLE,
+        &shard,
+        THREAD_IDX_ID,
+        &key_li,
+      )
       .await?;
     let mut out = Vec::with_capacity(handle_li.len());
     for handle in handle_li {

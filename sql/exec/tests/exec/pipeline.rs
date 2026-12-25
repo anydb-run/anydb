@@ -42,10 +42,7 @@ fn enum_dispatch_pipeline_filter_limit_and_portal() -> TestResult {
   Ok(())
 }
 
-fn limit_ties_rows(
-  limit: usize,
-  offset: usize,
-) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+fn limit_ties_rows(limit: usize, offset: usize) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let row_li: Vec<DataRow> = (0..2_500_i64)
     .map(|idx| vec![OwnedDatum::Int8(if idx < 1_300 { 0 } else { 1 })])
     .collect();
@@ -64,7 +61,11 @@ fn limit_ties_rows(
   )
   .with_ties(vec![SortKeySpec::asc(0)]);
   let rt = Runtime::new()?;
-  Ok(rt.block_on(collect(&mut PhysExec::<ScopedMemKvStore>::Limit(limit_exec)))?)
+  Ok(
+    rt.block_on(collect(&mut PhysExec::<ScopedMemKvStore>::Limit(
+      limit_exec,
+    )))?,
+  )
 }
 
 #[test]
@@ -94,12 +95,9 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     assert_eq!(error.sqlstate(), "57014");
 
     let past = Instant::now() - Duration::from_millis(1);
-    let mut context =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::new(
-        Some(past),
-        None,
-        None,
-      ));
+    let mut context = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+      TimeoutBudget::new(Some(past), None, None),
+    );
     let mut exec = PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], vec![int(&[1])]));
     let error = exec.next_chunk(&mut context).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");
@@ -108,7 +106,7 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     assert_eq!(error.sqlstate(), "25P02");
     let error = Error::from_state_char('E').expect_err("failed");
     assert_eq!(error.sqlstate(), "25P02");
-    assert!(Error::from_state_char('T').is_ok());
+    Error::from_state_char('T')?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -244,12 +242,7 @@ fn table_scan_decodes_stage_one_extended_types() -> TestResult {
       SqlType::Blob,
       SqlType::Clob,
     ];
-    let exec = TableScanExec::new(
-      store,
-      txn,
-      (1..=10).map(ColId::new).collect(),
-      out_ty,
-    );
+    let exec = TableScanExec::new(store, txn, (1..=10).map(ColId::new).collect(), out_ty);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(
@@ -288,10 +281,7 @@ fn pull_future_stays_within_the_frame_budget() {
 
   let rt = MockRuntime::new().expect("runtime");
   rt.block_on(async {
-    let mut exec = PhysExec::Values(ValuesExec::new(
-      vec![SqlType::Int8],
-      vec![int(&[1])],
-    ));
+    let mut exec = PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], vec![int(&[1])]));
     let mut context = ctx();
     let future = exec.next_chunk(&mut context);
     let future_byte = size_of_val(&future);

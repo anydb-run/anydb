@@ -3,14 +3,14 @@
 use std::error::Error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch, StorageTier, TableId,
-  TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
+  ColId, DatabaseId, Error as BaseError, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch,
+  StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
-  ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, MetaObject, OBJ_HEADER_LEN,
-  ReplicaIdentity, Result as CatalogResult, SYS_NODE_LEASE, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER,
-  SchemaDiff, SchemaDiffKind, TableMeta, is_meta_key, is_system_key, node_lease_key, repl_slot_key,
-  repl_snapshot_key,
+  ColumnMeta, DatabaseMeta, Error as CatalogError, FIRST_USER_OID, IndexKeyAttr, IndexMeta,
+  MetaObject, OBJ_HEADER_LEN, ReplicaIdentity, Result as CatalogResult, SYS_NODE_LEASE,
+  SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SchemaDiff, SchemaDiffKind, TableMeta, is_meta_key,
+  is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key,
 };
 use ordkey::encode_i64_arr;
 
@@ -141,7 +141,10 @@ fn database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
 fn truncated_table_value_is_rejected_before_allocation() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
-  assert!(TableMeta::decode(&raw[..raw.len() - 1]).is_err());
+  assert!(matches!(
+    TableMeta::decode(&raw[..raw.len() - 1]),
+    Err(CatalogError::Wire(BaseError::Codec("wire tlv truncated")))
+  ));
   Ok(())
 }
 
@@ -181,7 +184,10 @@ fn database_legacy_bytes_without_flags_are_rejected() -> Result<(), Box<dyn Erro
   let mut raw = base_database().encode()?;
   // Legacy rows end before the flags byte and the format no longer accepts them.
   raw.pop();
-  assert!(DatabaseMeta::decode(&raw).is_err());
+  assert!(matches!(
+    DatabaseMeta::decode(&raw),
+    Err(CatalogError::Wire(BaseError::Codec("wire tlv truncated")))
+  ));
   Ok(())
 }
 
@@ -193,7 +199,10 @@ fn database_reserved_flag_bits_are_rejected() -> Result<(), Box<dyn Error>> {
     .checked_sub(1 + 4 + 8)
     .ok_or("encoded database is too short")?;
   raw[flags_pos] |= 0b0000_0100;
-  assert!(DatabaseMeta::decode(&raw).is_err());
+  assert!(matches!(
+    DatabaseMeta::decode(&raw),
+    Err(CatalogError::CorruptValue)
+  ));
   Ok(())
 }
 
@@ -206,7 +215,10 @@ fn assert_format_rejected<T>(
     let mut bad = raw.to_vec();
     bad[format_offset] = version;
     assert!(
-      decode(&bad).is_err(),
+      matches!(
+        decode(&bad),
+        Err(CatalogError::Wire(BaseError::Codec("wire version")))
+      ),
       "format version {version} must be rejected"
     );
   }

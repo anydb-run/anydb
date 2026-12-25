@@ -134,7 +134,7 @@ impl<B: KvStore> Catalog<B> {
         return Err(Error::CorruptValue);
       }
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -279,7 +279,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let (org_id, db_id, schema_id, table_id) = key.typed();
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let obj = obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get());
     let mut mutation_li = vec![CatalogMutation::delete(&obj)];
@@ -348,7 +348,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<u64> {
     validate_table(meta)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let mut txn = self.begin_txn(budget).await?;
     self
       .require_parent_schema(&mut txn, meta.org_id, meta.db_id, meta.schema_id, budget)
@@ -564,7 +564,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let (org_id, db_id, schema_id, table_id) = key.typed();
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let name_key = meta_name_key(
       org_id.get(),
       db_id.get(),
@@ -594,7 +594,7 @@ impl<B: KvStore> Catalog<B> {
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(
       org_id.get(),
@@ -620,7 +620,7 @@ impl<B: KvStore> Catalog<B> {
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<(TableMeta, TableExtList)>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(
       org_id.get(),

@@ -128,6 +128,20 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     "zero-length range_read must return InvalidRange",
   )?;
 
+  let stale_del = store
+    .delete_if_version(&k1, cas_ok.version.saturating_add(9))
+    .await
+    .map_err(|e| format!("stale delete_if_version failed: {e}").into_boxed_str())?;
+  check(!stale_del, "mismatched delete_if_version must return false")?;
+  let preserved = store
+    .head(&k1)
+    .await
+    .map_err(|e| format!("head after stale delete_if_version failed: {e}").into_boxed_str())?;
+  check(
+    preserved == cas_ok,
+    "mismatched delete_if_version must preserve live object",
+  )?;
+
   let removed = store
     .delete(&k1)
     .await
@@ -138,6 +152,33 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("second delete failed: {e}").into_boxed_str())?;
   check(!removed_again, "second delete must return false")?;
+  let missing_del_ver = store
+    .delete_if_version(&k1, cas_ok.version)
+    .await
+    .map_err(|e| format!("missing delete_if_version failed: {e}").into_boxed_str())?;
+  check(
+    !missing_del_ver,
+    "delete_if_version on missing key must return false",
+  )?;
+
+  let k_ver_del = parse_key("conf/obj/del-ver")?;
+  let ver_del_meta = store
+    .put(&k_ver_del, b"cond-del-payload", PutCond::if_absent())
+    .await
+    .map_err(|e| format!("put for delete_if_version failed: {e}").into_boxed_str())?;
+  let cond_deleted = store
+    .delete_if_version(&k_ver_del, ver_del_meta.version)
+    .await
+    .map_err(|e| format!("matching delete_if_version failed: {e}").into_boxed_str())?;
+  check(cond_deleted, "matching delete_if_version must return true")?;
+  let replay_del_ver = store
+    .delete_if_version(&k_ver_del, ver_del_meta.version)
+    .await
+    .map_err(|e| format!("replay delete_if_version failed: {e}").into_boxed_str())?;
+  check(
+    !replay_del_ver,
+    "replay delete_if_version must return false",
+  )?;
   let missing = store.get(&k1).await;
   check(
     matches!(missing, Err(ObjErr::NotFound)),

@@ -60,7 +60,7 @@ fn broadcast_full_grace_marks_global_matched_bits() -> StdResult<(), Box<dyn Std
     let probe =
       DataChunk::from_owned_row_li(vec![SqlType::Int8, SqlType::Int8], vec![test_row(1, 100)])?;
     join.remote_probe_begin(probe, &mut ctx).await?;
-    assert!(fs::read_dir(&dir)?.next().is_some());
+    assert!(fs::read_dir(&dir)?.count() > 0);
     let mut out_rows = Vec::new();
     while let Some(chunk) = join.remote_probe_next(&mut ctx).await? {
       for r in 0..chunk.row_len() {

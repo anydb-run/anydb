@@ -72,8 +72,8 @@ fn citext_contrib_live_case_folding_hashing_and_types() -> TestResult {
 
   let smaller = scalar(&mut host, "citext_smaller", 2, &[upper, lower.clone()])?;
   assert_eq!(as_text(smaller), "alice@example.com");
-  let larger = scalar(&mut host, "citext_larger", 2, &[lower, text("Zed")]);
-  assert!(larger.is_ok());
+  let larger = scalar(&mut host, "citext_larger", 2, &[lower, text("Zed")])?;
+  assert_eq!(as_text(larger), "Zed");
   Ok(())
 }
 

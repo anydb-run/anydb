@@ -16,7 +16,6 @@ use anydb_catalog::{
   is_cas_conflict,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
-use anydb_spi_type::DeadlineMs;
 
 use crate::{
   cache::AutoIdSlot,
@@ -187,7 +186,7 @@ impl<B: KvStore> KvAutoIdStore<B> {
 
   /// Reads one watermark inside an open transaction.
   async fn read_txn(txn: &B::Txn, key: &[u8], budget: TimeoutBudget) -> Result<Option<i64>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let raw = txn
       .get(key, deadline)
       .await
@@ -202,7 +201,7 @@ impl<B: KvStore> KvAutoIdStore<B> {
   async fn purge_range(&self, begin: Vec<u8>, end: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
     let mut attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -270,7 +269,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     );
     let floor = req.first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -329,7 +328,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let floor = first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -386,7 +385,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     }
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -452,7 +451,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -495,7 +494,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self
         .client
         .begin(deadline)
@@ -523,7 +522,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
   }
 
   async fn touch_reset_marker(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let marker_key = Self::reset_marker_key(key);
     let txn = self
       .client
@@ -580,17 +579,6 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
       )
       .await
   }
-}
-
-/// Rejects an already expired budget and projects its effective deadline.
-#[inline]
-fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(|err| match err {
-      anydb_base::Error::Timeout(kind) => AutoIdErr::Timeout(kind),
-      _ => AutoIdErr::Timeout(anydb_base::TimeoutKind::Statement),
-    })
 }
 
 /// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` when available.

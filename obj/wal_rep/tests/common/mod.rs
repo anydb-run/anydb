@@ -143,12 +143,12 @@ pub struct HookReplica {
 
 impl HookReplica {
   fn is_prepare_slot_payload(data: &[u8]) -> bool {
-    // SlotState header: magic(4) + version(2) + flags(1) + reserved(1).
-    data.len() >= 8 && &data[0..4] == b"WREP" && (data[6] & 0b10) != 0
+    // Compact SlotState header: 1-byte flags (bit 0 = committed, bit 1 = prepared).
+    !data.is_empty() && (data[0] & 0b10) != 0
   }
 
   fn is_commit_slot_payload(data: &[u8]) -> bool {
-    data.len() >= 8 && &data[0..4] == b"WREP" && (data[6] & 0b11) == 0b01
+    !data.is_empty() && (data[0] & 0b11) == 0b01
   }
 }
 
@@ -243,6 +243,10 @@ impl ObjStore for HookReplica {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

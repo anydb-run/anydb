@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::{NodeId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, node_lease_key};
 use anydb_pg_engine::PgOrgAuth;
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
 use anydb_spi_type::EngineId;
 use hio::Runtime;
 use hio_exec::sleep;
@@ -45,7 +45,7 @@ async fn expire_node_lease(engine: &MockEngine, node_id: u32) -> Result<(), Stri
 }
 
 /// Attempts to acquire one connection lease on `engine`.
-async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, String> {
+async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), TenantErr>, String> {
   let auth = PgOrgAuth::new(engine, Some(ORG));
   let req = EngineLoginReq {
     engine_id: EngineId::PG,
@@ -66,7 +66,7 @@ async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, St
       auth.release_conn_lease(lease).await.map_err(err_str)?;
       Ok(Ok(()))
     }
-    Err(err) => Ok(Err(err_str(err))),
+    Err(err) => Ok(Err(err)),
   }
 }
 
@@ -114,9 +114,10 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         scalar(&mut client_b, "SELECT pg_try_advisory_lock(42)").await?,
         "f"
       );
+      let lease_res = try_conn_lease(Rc::clone(&cluster.b.engine)).await?;
       assert!(
-        try_conn_lease(Rc::clone(&cluster.b.engine)).await?.is_err(),
-        "live connection on peer B must consume its connection slot"
+        matches!(lease_res, Err(TenantErr::QuotaExceeded)),
+        "live connection on peer B must consume its connection slot: {lease_res:?}"
       );
       cluster.a.stop.trigger();
       sleep(Duration::from_millis(50)).await;

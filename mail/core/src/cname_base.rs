@@ -88,9 +88,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       Datum::Uint8(tenant_id.get()),
       Datum::Text(base_domain_norm.as_str()),
     ];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, CnameBaseRecord::TABLE, CNAME_BASE_IDX_NAME, &key_li)
+      .lookup(
+        &txn,
+        CnameBaseRecord::TABLE,
+        &shard,
+        CNAME_BASE_IDX_NAME,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let decoded = CnameBaseRecordKey::decode(handle.as_slice())?;

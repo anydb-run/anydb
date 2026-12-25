@@ -62,7 +62,11 @@ fn verify_cold_block_range_reads(
   if !filter.is_omitted() {
     assert!(filter.may_contain(b"tier:00010"));
     assert!(!filter.may_contain_prefix(b"zzzz:"));
-    assert!(filter.chunk_range_digest(0).is_some());
+    let digest = filter
+      .chunk_range_digest(0)
+      .expect("chunk 0 range digest must exist");
+    assert!(digest.contains_prefix(b"tier:"));
+    assert!(!digest.contains_prefix(b"zzzz:"));
   }
 
   let index_raw = rt

@@ -187,7 +187,7 @@ impl<O, D, C, T> RemoteLeaseClient<O, D, C, T> {
   }
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
+impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static, T: LeaseAuthority>
   RemoteLeaseClient<O, D, C, T>
 {
   /// Creates a thin lease client backed by `mgr` and `auth`.
@@ -281,7 +281,7 @@ fn classify_acquire_view(
   fallback
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
+impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static, T: LeaseAuthority> LeaseSpi
   for RemoteLeaseClient<O, D, C, T>
 {
   async fn acquire(&mut self, shard: ShardId) -> DriverResult<LeaseGrant> {

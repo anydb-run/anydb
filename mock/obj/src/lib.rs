@@ -188,6 +188,18 @@ impl ObjStore for MemObjStore {
     )
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    let mut state = self.state.borrow_mut();
+    let Some(entry) = state.obj_map.get(key.as_str()) else {
+      return Ok(false);
+    };
+    if entry.meta.version != expected_version {
+      return Ok(false);
+    }
+    state.obj_map.remove(key.as_str());
+    Ok(true)
+  }
+
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     let mut state = self.state.borrow_mut();
     let cur = state.fence_map.get(scope).copied().unwrap_or(Epoch(0));

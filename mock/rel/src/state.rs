@@ -2,14 +2,13 @@
 
 use std::{
   cell::RefCell,
-  collections::BTreeSet,
   rc::{Rc, Weak},
 };
 
 use anydb_mock_kv::MemKvTxn;
 use anydb_spi_rel::{DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashMapExt};
 
 /// Auto-increment range tracker for one `(TableId, ColId)` pair.
 pub struct AutoIdSlot {
@@ -54,11 +53,10 @@ impl Drop for ActiveKv<'_> {
   }
 }
 
-/// Per-transaction handle and pending shards staged by an active [`crate::MemRelTxn`].
+/// Per-transaction handle staged by an active [`crate::MemRelTxn`].
 #[derive(Default)]
 pub struct TxnOverlay {
   pub kv_txn: Option<Weak<KvTxnCell>>,
-  pub shard_set: BTreeSet<(TableId, Vec<u8>)>,
 }
 
 /// Per-core `!Send` mutable engine state shared via `Rc<RefCell<RelState>>`.
@@ -67,7 +65,6 @@ pub struct RelState {
   pub database_map: HashMap<DatabaseId, DatabaseMeta>,
   pub table_map: HashMap<TableId, TableMeta>,
   pub static_map: HashMap<TableId, &'static TableSchema>,
-  pub table_shard_map: HashMap<TableId, HashSet<Vec<u8>>>,
   pub autoid_map: HashMap<(TableId, ColId), AutoIdSlot>,
   pub overlay_map: HashMap<Tso, TxnOverlay>,
 }
@@ -79,7 +76,6 @@ impl RelState {
       database_map: HashMap::new(),
       table_map: HashMap::new(),
       static_map: HashMap::new(),
-      table_shard_map: HashMap::new(),
       autoid_map: HashMap::new(),
       overlay_map: HashMap::new(),
     }
@@ -93,31 +89,6 @@ impl RelState {
       .ok_or_else(|| RelErr::NotFound(format!("table {table}").into()))
   }
 
-  pub fn record_shard(&mut self, table: TableId, shard: &[u8]) {
-    let set = self.table_shard_map.entry(table).or_default();
-    if !set.contains(shard) {
-      set.insert(shard.to_vec());
-    }
-  }
-
-  pub fn shard_li_for(&self, table: TableId, ts: Tso) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if let Some(set) = self.table_shard_map.get(&table) {
-      out.extend(set.iter().cloned());
-    }
-    if let Some(overlay) = self.overlay_map.get(&ts) {
-      for (tbl, shard) in &overlay.shard_set {
-        if *tbl == table && !out.iter().any(|existing| existing == shard) {
-          out.push(shard.clone());
-        }
-      }
-    }
-    if out.is_empty() {
-      out.push(Vec::new());
-    }
-    out
-  }
-
   pub fn register_overlay(&mut self, ts: Tso, kv_txn: Weak<KvTxnCell>) {
     self.overlay_map.entry(ts).or_default().kv_txn = Some(kv_txn);
   }
@@ -127,23 +98,6 @@ impl RelState {
       .overlay_map
       .get(&ts)
       .and_then(|overlay| overlay.kv_txn.as_ref()?.upgrade())
-  }
-
-  pub fn stage_overlay_shard(&mut self, ts: Tso, table: TableId, shard: &[u8]) {
-    self
-      .overlay_map
-      .entry(ts)
-      .or_default()
-      .shard_set
-      .insert((table, shard.to_vec()));
-  }
-
-  pub fn commit_overlay(&mut self, ts: Tso) {
-    if let Some(overlay) = self.overlay_map.remove(&ts) {
-      for (table, shard) in overlay.shard_set {
-        self.record_shard(table, &shard);
-      }
-    }
   }
 
   pub fn drop_overlay(&mut self, ts: Tso) {

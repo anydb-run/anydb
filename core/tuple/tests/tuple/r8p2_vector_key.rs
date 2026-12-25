@@ -176,15 +176,27 @@ fn r8p2_vector_key_composite_following_column_order() -> TestResult {
 fn r8p2_vector_key_rejects_malformed_order_payload() -> TestResult {
   // Truncated memcomparable frame.
   let raw = vec![0x15_u8, 0x80, 0, 0, 0];
-  assert!(decode_key(&mut raw.as_slice()).is_err());
-  assert!(key_datum_len(&raw).is_err());
+  assert!(matches!(
+    decode_key(&mut raw.as_slice()),
+    Err(Error::UnexpectedEof("memcomparable bytes"))
+  ));
+  assert!(matches!(
+    key_datum_len(&raw),
+    Err(Error::UnexpectedEof("memcomparable bytes"))
+  ));
 
   // Non-finite element inside a valid frame (marker 0xFB = four-byte payload).
   let mut non_finite = vec![0x15_u8];
   non_finite.extend_from_slice(&0x007F_FFFF_u32.to_be_bytes());
   non_finite.extend_from_slice(&[0, 0, 0, 0]);
   non_finite.push(0xFB);
-  assert!(decode_key(&mut non_finite.as_slice()).is_err());
-  assert!(key_datum_len(&non_finite).is_err());
+  assert!(matches!(
+    decode_key(&mut non_finite.as_slice()),
+    Err(Error::UnexpectedEof("vector payload"))
+  ));
+  assert!(matches!(
+    key_datum_len(&non_finite),
+    Err(Error::UnexpectedEof("vector payload"))
+  ));
   Ok(())
 }

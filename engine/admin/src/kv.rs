@@ -9,7 +9,7 @@ use anydb_base::{
 use anydb_rel_sys::{GlobalAllocRow, GlobalAllocRowKey};
 use anydb_spi_kv::{KeyRange as KvKeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{RelErr, RelStaticTable, ShardKey, TableSchema};
-use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, SchemaId, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use anydb_usage::ENGINE_CNT;
 use hlc_clock::HlcTs;
@@ -107,15 +107,6 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     Ok(())
   }
 
-  pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-    budget
-      .effective_deadline_ms(Instant::now())
-      .map_err(|err| match err {
-        anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
-        _ => Error::Timeout(anydb_base::TimeoutKind::Statement),
-      })
-  }
-
   pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
     if matches!(err, KvErr::LockTimeout)
       && let Some(kind) = budget.expired_kind(Instant::now())
@@ -152,7 +143,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
 
   /// Opens one MVCC storage transaction under `budget`.
   pub async fn begin_txn(&self, budget: TimeoutBudget) -> Result<B::Txn> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     self
       .control
       .begin(deadline)
@@ -215,7 +206,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     self
       .control
       .get(&key, Some(ts), deadline)
@@ -224,7 +215,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   }
 
   pub async fn get_one(&self, key: Vec<u8>, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     self
       .control
       .get(&key, None, deadline)
@@ -238,7 +229,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<Vec<Option<Vec<u8>>>> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
@@ -257,7 +248,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(Vec::new());
     };
@@ -281,7 +272,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     limit: u32,
     budget: TimeoutBudget,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(Vec::new());
     };
@@ -309,7 +300,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(());
     };
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let fence = self
       .control
       .shard_fence(&begin)

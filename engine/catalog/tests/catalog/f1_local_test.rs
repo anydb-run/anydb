@@ -38,7 +38,10 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
   let me = owner(1);
   let validator = SchemaValidator::new(node_id, me);
   // No heartbeat yet: the local proof is invalid.
-  assert!(validator.check(&fence(0), 10).is_err());
+  assert!(matches!(
+    validator.check(&fence(0), 10),
+    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id
+  ));
 
   let lease = NodeLease {
     node_id,
@@ -56,13 +59,27 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
     Err(Error::SchemaFence { .. })
   ));
   assert!(validator.record_table_verified(me, &fence(5), 10, 100));
-  assert!(validator.check(&fence(5), 10).is_ok());
-  assert!(validator.check(&fence(6), 10).is_err());
+  validator.check(&fence(5), 10)?;
+  assert!(matches!(
+    validator.check(&fence(6), 10),
+    Err(Error::SchemaFence {
+      expected: 6,
+      actual: 5,
+      ..
+    })
+  ));
 
   validator.apply_ver(6);
-  assert!(validator.check(&fence(6), 10).is_err());
+  assert!(matches!(
+    validator.check(&fence(6), 10),
+    Err(Error::SchemaFence {
+      expected: 6,
+      actual: 6,
+      ..
+    })
+  ));
   assert!(validator.record_table_verified(me, &fence(6), 10, 100));
-  assert!(validator.check(&fence(6), 10).is_ok());
+  validator.check(&fence(6), 10)?;
   // A stale plan is rejected just like an ahead plan.
   assert!(matches!(
     validator.check(&fence(5), 10),
@@ -74,7 +91,10 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
   ));
 
   // The lease expiry alone invalidates the local proof.
-  assert!(validator.check(&fence(6), 100).is_err());
+  assert!(matches!(
+    validator.check(&fence(6), 100),
+    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id
+  ));
 
   // A heartbeat of another incarnation never raises this validator.
   let other = NodeLease {
@@ -134,7 +154,14 @@ fn targeted_invalidation_evicts_only_matching_proofs() -> TestResult {
   };
   let assert_fresh = |fence_li: &[SchemaFence], fresh: bool| {
     for fence in fence_li {
-      assert_eq!(validator.check(fence, 10).is_ok(), fresh);
+      if fresh {
+        assert!(matches!(validator.check(fence, 10), Ok(())));
+      } else {
+        assert!(matches!(
+          validator.check(fence, 10),
+          Err(Error::SchemaFence { expected: 5, .. })
+        ));
+      }
     }
   };
 
@@ -201,7 +228,7 @@ fn full_invalidation_expires_the_lease_until_a_heartbeat() -> TestResult {
   };
   assert!(validator.observe_lease(&lease, 10));
   assert!(validator.record_table_verified(me, &fence(7), 10, 100));
-  assert!(validator.check(&fence(7), 10).is_ok());
+  validator.check(&fence(7), 10)?;
 
   validator.apply_invalidation(CatalogInvalidation::All { new_epoch: 8 });
   assert_eq!(validator.epoch_floor(), 8);
@@ -212,7 +239,14 @@ fn full_invalidation_expires_the_lease_until_a_heartbeat() -> TestResult {
   ));
 
   assert!(validator.observe_lease(&lease, 10));
-  assert!(validator.check(&fence(7), 10).is_err());
+  assert!(matches!(
+    validator.check(&fence(7), 10),
+    Err(Error::SchemaFence {
+      expected: 7,
+      actual: 8,
+      ..
+    })
+  ));
   Ok(())
 }
 
@@ -233,7 +267,7 @@ fn table_proof_never_extends_the_lease() -> TestResult {
   };
   assert!(validator.observe_lease(&lease, 10));
   assert!(validator.record_table_verified(me, &fence(5), 10, 5_000));
-  assert!(validator.check(&fence(5), 99).is_ok());
+  validator.check(&fence(5), 99)?;
   // The caller-supplied TTL must not widen the heartbeat's expiry.
   assert!(matches!(
     validator.check(&fence(5), 100),
@@ -290,24 +324,27 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    assert!(
-      holder
-        .acquire_advisory_lock(
-          org_id,
-          db_id,
-          AdvisoryLock {
-            owner_id: holder_owner,
-            owner_kind: LeaseOwnerKind::Opaque,
-            expire_ts_ms: 0,
-            kind: id.kind,
-            lock_id: id.value,
-          },
-          60_000,
-          TimeoutBudget::empty(),
-        )
-        .await?
-        .is_some()
+    let held = holder
+      .acquire_advisory_lock(
+        org_id,
+        db_id,
+        AdvisoryLock {
+          owner_id: holder_owner,
+          owner_kind: LeaseOwnerKind::Opaque,
+          expire_ts_ms: 0,
+          kind: id.kind,
+          lock_id: id.value,
+        },
+        60_000,
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or("advisory lock must be acquired")?;
+    assert_eq!(
+      (held.owner_id, held.owner_kind, held.kind, held.lock_id),
+      (holder_owner, LeaseOwnerKind::Opaque, id.kind, id.value)
     );
+    assert!(held.expire_ts_ms > 0);
 
     let manager_node = NodeId::new(4).ok_or("non-zero")?;
     let manager = AdvisoryLockManager::new(catalog(&cluster)?, manager_node, owner(4), 60_000);
@@ -601,11 +638,18 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
         .await?
     );
     assert_eq!(mgr2.sweep_expired_holder(TimeoutBudget::empty()).await?, 0);
-    assert!(
-      shared_catalog
-        .get_advisory_lock(1, 2, lock_id, TimeoutBudget::empty())
-        .await?
-        .is_some()
+    let held = shared_catalog
+      .get_advisory_lock(1, 2, lock_id, TimeoutBudget::empty())
+      .await?
+      .ok_or("live advisory lock must remain")?;
+    assert_eq!(
+      (held.owner_id, held.owner_kind, held.kind, held.lock_id),
+      (
+        advisory_owner_raw(node_id, 11),
+        LeaseOwnerKind::Node,
+        lock_id.kind,
+        lock_id.value,
+      )
     );
 
     shared_catalog
@@ -652,23 +696,25 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
         TimeoutBudget::empty(),
       )
       .await?;
-    assert!(
-      holder
-        .acquire_advisory_lock(
-          org_id,
-          db_id,
-          AdvisoryLock {
-            owner_id: dead_owner,
-            owner_kind: LeaseOwnerKind::Node,
-            expire_ts_ms: 0,
-            kind: id.kind,
-            lock_id: id.value,
-          },
-          60_000,
-          TimeoutBudget::empty(),
-        )
-        .await?
-        .is_some()
+    let held = holder
+      .acquire_advisory_lock(
+        org_id,
+        db_id,
+        AdvisoryLock {
+          owner_id: dead_owner,
+          owner_kind: LeaseOwnerKind::Node,
+          expire_ts_ms: 0,
+          kind: id.kind,
+          lock_id: id.value,
+        },
+        60_000,
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or("dead-node advisory lock must be acquired")?;
+    assert_eq!(
+      (held.owner_id, held.owner_kind, held.kind, held.lock_id),
+      (dead_owner, LeaseOwnerKind::Node, id.kind, id.value)
     );
 
     let manager_node = NodeId::new(6).ok_or("non-zero")?;

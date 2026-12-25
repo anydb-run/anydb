@@ -2,7 +2,7 @@
 
 use anydb_base::SqlDecimal;
 use anydb_tuple::{
-  KeyBuf, decode_chunk_decimal, decode_chunk_decimal_parts, decode_numeric, encode_decimal,
+  Error, KeyBuf, decode_chunk_decimal, decode_chunk_decimal_parts, decode_numeric, encode_decimal,
   encode_numeric_key_into,
 };
 
@@ -96,7 +96,13 @@ fn my_decimal_rejects_out_of_range_text() {
   let long_int = format!("9{}", "0".repeat(81));
   for text in [long_frac.as_str(), long_int.as_str(), "1..2", "-", "1e3"] {
     let mut raw = Vec::new();
-    assert!(encode_decimal(text.as_bytes(), &mut raw).is_err(), "{text}");
+    assert!(
+      matches!(
+        encode_decimal(text.as_bytes(), &mut raw),
+        Err(Error::Decimal)
+      ),
+      "{text}"
+    );
     assert!(raw.is_empty(), "{text}");
   }
 }
@@ -105,9 +111,9 @@ fn my_decimal_rejects_out_of_range_text() {
 fn decimal_payload_requires_the_exact_length() -> TestResult {
   let mut raw = Vec::new();
   encode_decimal(b"12.3", &mut raw)?;
-  assert!(decode_numeric(&raw).is_ok());
+  assert_eq!(decode_numeric(&raw)?, "12.3".parse::<SqlDecimal>().unwrap());
   raw.push(0);
-  assert!(decode_numeric(&raw).is_err());
+  assert!(matches!(decode_numeric(&raw), Err(Error::Decimal)));
   Ok(())
 }
 
@@ -115,20 +121,24 @@ fn decimal_payload_requires_the_exact_length() -> TestResult {
 fn leading_integer_group_rejects_a_hidden_digit() {
   // precision=2, fraction=0 holds one two-digit word; 100 does not fit and must
   // be rejected instead of silently dropping its leading digit.
-  assert!(decode_numeric(&[2, 0, 0xE4]).is_err());
+  assert!(matches!(decode_numeric(&[2, 0, 0xE4]), Err(Error::Decimal)));
 }
 
 #[test]
 fn decimal_rejects_a_tenth_word() -> TestResult {
   let too_wide = format!("{}.5", "1".repeat(73));
   let mut raw = Vec::new();
-  assert!(encode_decimal(too_wide.as_bytes(), &mut raw).is_err());
+  assert!(matches!(
+    encode_decimal(too_wide.as_bytes(), &mut raw),
+    Err(Error::Decimal)
+  ));
   assert!(raw.is_empty());
 
   let widest = "1".repeat(81);
-  assert!(encode_decimal(widest.as_bytes(), &mut raw).is_ok());
+  encode_decimal(widest.as_bytes(), &mut raw)?;
+  assert_eq!(decode_numeric(&raw)?, widest.parse::<SqlDecimal>().unwrap());
 
-  assert!(decode_numeric(&[74, 1]).is_err());
+  assert!(matches!(decode_numeric(&[74, 1]), Err(Error::Decimal)));
   Ok(())
 }
 
@@ -231,29 +241,38 @@ fn chunk_decimal_decodes_multi_word_fraction() -> TestResult {
 
 #[test]
 fn chunk_decimal_rejects_malformed_struct() {
-  assert!(decode_chunk_decimal(&[0_u8; 39]).is_err());
-  assert!(decode_chunk_decimal(&[0_u8; 41]).is_err());
+  assert!(matches!(
+    decode_chunk_decimal(&[0_u8; 39]),
+    Err(Error::Decimal)
+  ));
+  assert!(matches!(
+    decode_chunk_decimal(&[0_u8; 41]),
+    Err(Error::Decimal)
+  ));
 
   let mut raw = chunk_decimal(1, 0, 0, &[1]);
   raw[3] = 2;
-  assert!(decode_chunk_decimal(&raw).is_err());
+  assert!(matches!(decode_chunk_decimal(&raw), Err(Error::Decimal)));
 
   raw[3] = 0;
   raw[0] = 82;
-  assert!(decode_chunk_decimal(&raw).is_err());
+  assert!(matches!(decode_chunk_decimal(&raw), Err(Error::Decimal)));
 
   raw[0] = 50;
   raw[1] = 50;
-  assert!(decode_chunk_decimal(&raw).is_err());
+  assert!(matches!(decode_chunk_decimal(&raw), Err(Error::Decimal)));
 
   let oversized = chunk_decimal(9, 0, 0, &[1_000_000_000]);
-  assert!(decode_chunk_decimal(&oversized).is_err());
+  assert!(matches!(
+    decode_chunk_decimal(&oversized),
+    Err(Error::Decimal)
+  ));
 
   let hidden = chunk_decimal(2, 0, 0, &[100]);
-  assert!(decode_chunk_decimal(&hidden).is_err());
+  assert!(matches!(decode_chunk_decimal(&hidden), Err(Error::Decimal)));
 
   let wide = chunk_decimal(76, 5, 0, &[0; 9]);
-  assert!(decode_chunk_decimal(&wide).is_err());
+  assert!(matches!(decode_chunk_decimal(&wide), Err(Error::Decimal)));
 }
 
 #[test]
@@ -348,11 +367,23 @@ fn chunk_decimal_fast_path_boundaries_and_fallback() -> TestResult {
   // Every `int_cnt` 1..=9 rejects `w0 == 10^int_cnt`, and invalid `wf`/`negative` fail.
   for int_cnt in 1..=9_u8 {
     let bad = chunk_decimal(int_cnt, 0, 0, &[10_u32.pow(u32::from(int_cnt))]);
-    assert!(decode_chunk_decimal(&bad).is_err(), "int_cnt={int_cnt}");
+    assert!(
+      matches!(decode_chunk_decimal(&bad), Err(Error::Decimal)),
+      "int_cnt={int_cnt}"
+    );
   }
-  assert!(decode_chunk_decimal(&chunk_decimal(0, 2, 0, &[1_000_000_000])).is_err());
-  assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 0, &[1, 1_000_000_000])).is_err());
-  assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 2, &[1, 500_000_000])).is_err());
+  assert!(matches!(
+    decode_chunk_decimal(&chunk_decimal(0, 2, 0, &[1_000_000_000])),
+    Err(Error::Decimal)
+  ));
+  assert!(matches!(
+    decode_chunk_decimal(&chunk_decimal(1, 2, 0, &[1, 1_000_000_000])),
+    Err(Error::Decimal)
+  ));
+  assert!(matches!(
+    decode_chunk_decimal(&chunk_decimal(1, 2, 2, &[1, 500_000_000])),
+    Err(Error::Decimal)
+  ));
   Ok(())
 }
 
@@ -384,7 +415,10 @@ fn chunk_decimal_barrett_division_and_fixed_parts() -> TestResult {
     &[12, 345_678_901, 234_567_890, 123_456_789, 987_654_321],
   );
   assert_eq!(decode_chunk_decimal_parts(&too_wide)?, None);
-  assert!(decode_chunk_decimal_parts(&[0_u8; 39]).is_err());
+  assert!(matches!(
+    decode_chunk_decimal_parts(&[0_u8; 39]),
+    Err(Error::Decimal)
+  ));
   Ok(())
 }
 

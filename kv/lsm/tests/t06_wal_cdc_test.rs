@@ -17,7 +17,7 @@ use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp, WalRecord, decode_wal_stream};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, WalWindowMeta, wal_key_str};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::{PlatDriver, spawn_local, yield_now};
@@ -88,7 +88,7 @@ async fn t06_wal_read_window_merges_persisted_and_pending_without_dups() {
 
   e1.put(b"k1".to_vec(), b"v1".to_vec()).await.unwrap();
   e1.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap();
-  assert!(e1.flush_wal().await.unwrap().is_some());
+  assert_eq!(e1.flush_wal().await.unwrap(), Some(2));
 
   // Leave seq 3 in pending_wal without flushing to ObjStore yet.
   e1.put(b"k3".to_vec(), b"v3".to_vec()).await.unwrap();
@@ -147,11 +147,18 @@ async fn t06_truncate_wal_before_persists_low_watermark_and_restarts() {
   assert_eq!(e1.manifest_snapshot().low_watermark_seq, 4);
   for seq in 1..=3 {
     let k = ObjKey::parse(&wal_key_str(2, seq)).unwrap();
-    assert!(obj.head(&k).await.is_err(), "wal/{seq} must be deleted");
+    assert_eq!(
+      obj.head(&k).await.unwrap_err(),
+      ObjErr::NotFound,
+      "wal/{seq} must be deleted"
+    );
   }
   for seq in 4..=6 {
     let k = ObjKey::parse(&wal_key_str(2, seq)).unwrap();
-    assert!(obj.head(&k).await.is_ok(), "wal/{seq} must be retained");
+    assert!(
+      obj.head(&k).await.unwrap().size_byte > 0,
+      "wal/{seq} must be retained"
+    );
   }
 
   e1.close().await.unwrap();
@@ -239,6 +246,10 @@ impl ObjStore for CountingObjStore {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -353,7 +364,12 @@ async fn r2l7_01_flush_persists_async_wal_without_cdc_sequence_gap() {
       .unwrap();
     assert_eq!(got, seq);
   }
-  assert!(e1.flush().await.unwrap().is_some());
+  let sst_meta = e1
+    .flush()
+    .await
+    .unwrap()
+    .expect("flush must emit an SST for pending_wal");
+  assert_eq!(sst_meta.entry_cnt, 10);
   assert!(e1.manifest_snapshot().wal_flushed_seq >= 10);
 
   // Append seq 11..=15 and flush WAL; WAL segments must remain contiguous 1..=15.
@@ -477,6 +493,10 @@ impl ObjStore for GateGetObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -521,11 +541,15 @@ async fn r2l7_01_concurrent_truncate_wal_before_blocks_stale_cache_reinsert() {
 
   // Truncate and delete wal/1 while the stale reader holds pre-delete bytes in flight.
   assert_eq!(e.truncate_wal_before(3).await.unwrap(), 2);
-  assert!(obj.head(&target_key).await.is_err());
+  assert_eq!(obj.head(&target_key).await.unwrap_err(), ObjErr::NotFound);
 
   release.notify_one();
-  let in_flight = reader.await.unwrap().unwrap();
-  assert!(in_flight.is_some());
+  let in_flight = reader
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("in-flight pre-truncate read must decode wal/1");
+  assert_eq!(in_flight[0].seq, 1);
 
   // The post-truncate read must observe None (never stale bytes inserted into wal_seg_cache).
   assert!(e.read_wal_segment(1, &target_key).await.unwrap().is_none());

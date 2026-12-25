@@ -27,7 +27,7 @@ use lease::{HeldLease, ShardSpec};
 pub use lock::TableLease;
 use ordkey::prefix_end;
 
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
+use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Default number of independent org shards.
 pub const DEFAULT_DDL_SHARD_CNT: u16 = 64;
@@ -306,7 +306,7 @@ impl<B: KvStore> DdlQueue<B> {
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
@@ -349,7 +349,7 @@ impl<B: KvStore> DdlQueue<B> {
   /// The claim reads and commits in the same transaction, so two workers that
   /// raced on the same head row cannot both observe `Pending`.
   pub async fn next(&self, shard: u16, budget: TimeoutBudget) -> Result<Option<DdlJob>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let (begin, end) = active_range(shard).to_kv_bounds();
     let pair_li = match txn.scan(&KeyRange::forward(begin, end, 1), deadline).await {
@@ -441,7 +441,7 @@ impl<B: KvStore> DdlQueue<B> {
   ) -> Result<ActiveJobPage> {
     let (range_begin, end) = range.to_kv_bounds();
     let begin = after.map(<[u8]>::to_vec).unwrap_or(range_begin);
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let pair_li = match txn
       .scan(&KeyRange::forward(begin, end, JOB_PAGE as usize), deadline)
@@ -499,7 +499,7 @@ impl<B: KvStore> DdlQueue<B> {
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
@@ -579,7 +579,7 @@ impl<B: KvStore> DdlQueue<B> {
     if self.shard_of(job.org_id) != lease.shard() {
       return Err(Error::LeaseLost);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
@@ -618,7 +618,7 @@ impl<B: KvStore> DdlQueue<B> {
   /// consistent queue instead of a mix of snapshots.
   async fn scan_job_li(&self, range: BaseKeyRange, budget: TimeoutBudget) -> Result<Vec<DdlJob>> {
     let (begin, end) = range.to_kv_bounds();
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let mut cursor = begin;
     let mut out = Vec::new();

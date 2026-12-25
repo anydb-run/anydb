@@ -254,9 +254,13 @@ fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestE
         .await?;
       assert_eq!(first.delta_cnt, 0);
       assert!(!first.done);
+      let delta_span = gin.key().delta_range();
       assert!(
-        cursor.is_some(),
-        "the schedule keeps the continuation cursor"
+        cursor.as_deref().is_some_and(|key| {
+          key >= delta_span.begin.as_slice()
+            && delta_span.end.as_deref().is_none_or(|end| key < end)
+        }),
+        "the schedule keeps the continuation cursor inside the delta range: {cursor:?}"
       );
       txn.commit().await?;
     }

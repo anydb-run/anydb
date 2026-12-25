@@ -40,7 +40,11 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     store.insert(&mut txn, &Handle::Int(2), &row_n(2, "beta"))?;
     txn.commit().await?;
     let old_physical = codec.pack_key(&store.row_key(&Handle::Int(1)));
-    assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
+    let old_row_val = cluster
+      .get_value(&old_physical, u64::MAX)
+      .await?
+      .expect("seeded row before truncate");
+    assert!(!old_row_val.is_empty());
 
     let mut executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -56,7 +60,10 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
       1
     );
     // The orphaned row survives until the safe point passes.
-    assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
+    assert_eq!(
+      cluster.get_value(&old_physical, u64::MAX).await?,
+      Some(old_row_val.clone())
+    );
 
     let updated = load_table(
       &backend(&cluster)?,
@@ -82,7 +89,10 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     };
     assert_eq!(drained(gc, &codec, &cluster, &kv, early, &abort).await?, 0);
     assert!(cluster.destroy_li().is_empty());
-    assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
+    assert_eq!(
+      cluster.get_value(&old_physical, u64::MAX).await?,
+      Some(old_row_val)
+    );
 
     let late = advance_gc(&cluster, &codec, outcome.commit_ts, &abort).await?;
     let destroyed = drained(gc, &codec, &cluster, &kv, late, &abort).await?;
@@ -102,7 +112,8 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let drop = executor
       .drop_table(&updated, TimeoutBudget::empty())
       .await?;
-    assert!(drop.gc_task_id.is_some());
+    let drop_task_id = drop.gc_task_id.expect("drop_table must emit gc_task_id");
+    assert_ne!(drop_task_id, 0);
     assert_eq!(drop.reset_byte_li.len(), 1);
     assert_eq!(drop.reset_byte_li[0].table_id, TableId::new(10));
     assert!(
@@ -159,7 +170,11 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
       .ok_or("missing GC task")?
       .clone();
     assert_eq!(task.range_li.len(), 1);
-    assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
+    let old_val = cluster
+      .get_value(&old_physical, u64::MAX)
+      .await?
+      .expect("old row before GC");
+    assert!(!old_val.is_empty());
 
     let kv = backend(&cluster)?;
     let abort = abort_token();
@@ -344,8 +359,8 @@ fn gc_drain_requires_the_lease() -> TestResult {
       )
       .await;
     assert!(
-      stale.is_err(),
-      "drain without a live SYS_GC_LEASE row must fail"
+      matches!(stale, Err(DdlError::LeaseLost)),
+      "drain without a live SYS_GC_LEASE row must fail with LeaseLost, got {stale:?}"
     );
     assert!(cluster.destroy_li().is_empty());
     assert_eq!(
@@ -392,11 +407,13 @@ fn gc_finalise_never_resurrects_a_destroyed_task() -> TestResult {
     let mut stale = task;
     stale.drop_ts = 2_000;
     stale.stamp_keyspace(&codec, KeyspaceSlot::Sys);
+    let fin_err = queue
+      .finalise(&kv, &stale, TimeoutBudget::empty())
+      .await
+      .expect_err("finalise of retired task must fail");
     assert!(
-      queue
-        .finalise(&kv, &stale, TimeoutBudget::empty())
-        .await
-        .is_err()
+      matches!(fin_err, DdlError::InvalidJob(_)),
+      "expected InvalidJob after retirement, got {fin_err:?}"
     );
     assert!(
       queue

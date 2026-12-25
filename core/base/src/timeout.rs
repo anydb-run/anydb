@@ -429,6 +429,18 @@ impl TimeoutBudget {
     Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
   }
 
+  /// Checks `self` against `Instant::now()` and returns the earliest effective logical deadline.
+  #[inline]
+  pub fn effective_deadline_checked(self) -> Result<Option<DeadlineMs>, Error> {
+    self.effective_deadline_ms(Instant::now())
+  }
+
+  /// Fails immediately if any configured deadline has passed at `Instant::now()`.
+  #[inline]
+  pub fn check_now(self) -> Result<(), Error> {
+    self.check(Instant::now())
+  }
+
   /// Whole milliseconds until the earliest deadline, floored at zero.
   ///
   /// Returns `None` when no deadline is configured.

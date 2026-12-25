@@ -20,10 +20,7 @@ use crate::{
     all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row,
     parse_colocated_usage_key,
   },
-  kv::{
-    CasAttempt, budget_deadline, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas,
-    snapshot_ts,
-  },
+  kv::{CasAttempt, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas, snapshot_ts},
   ops::{read_many_txn, target_engine_id},
   summary::MonthSummary,
 };
@@ -281,7 +278,7 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
       break;
     }
     ensure_live(budget, abort)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let pair_li = backend
       .scan(
         &SpiKeyRange::forward(cursor.clone(), end.clone(), FOLD_SCAN_LIMIT),
@@ -437,7 +434,7 @@ async fn flush_org_hours<B: KvStore + 'static>(
     let chunk_ref = &chunk;
     let outcome = retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = backend
         .begin(deadline)
         .await

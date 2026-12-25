@@ -53,7 +53,11 @@ fn column_statistics_prefer_top_n_and_expose_correlation() {
   let stat = ColumnStat::from_byte_sample(SqlType::Text, ordered.clone(), 100, 4);
   // A physically sorted sample is fully correlated with its key order.
   assert!((stat.correlation - 1.0).abs() < 1e-9);
-  assert!(stat.byte_histogram.is_some());
+  let byte_hist = stat
+    .byte_histogram
+    .as_ref()
+    .expect("byte histogram for text column");
+  assert_eq!(byte_hist.buckets().len(), 4);
   let estimate = stat.selectivity_eq_bytes(&[0]);
   assert!((estimate - 0.01).abs() < 1e-9);
 

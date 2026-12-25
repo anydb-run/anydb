@@ -307,9 +307,12 @@ async fn if52_bounded_persist_budget_under_concurrent_cancellations_and_failure(
   for (i, h) in handles {
     let res = h.await;
     if i % 2 == 1 {
+      let (_key, slot) = res
+        .unwrap()
+        .unwrap_or_else(|err| panic!("non-cancelled proposal {i} must reach terminal Ok: {err:?}"));
       assert!(
-        res.unwrap().is_ok(),
-        "non-cancelled proposal {i} must reach terminal Ok"
+        slot >= Slot::new(1),
+        "committed slot must be non-zero: {slot:?}"
       );
     }
   }

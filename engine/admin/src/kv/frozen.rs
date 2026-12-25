@@ -391,7 +391,7 @@ impl<B: KvStore + Clone + 'static> FrozenAdminSpi for KvAdminPlane<B> {
         break;
       }
       let kv_range = KvKeyRange::forward(cursor.clone(), end.clone(), chunk_limit);
-      let deadline = Self::budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let pair_li = self
         .control
         .scan(&kv_range, Some(ts), deadline)

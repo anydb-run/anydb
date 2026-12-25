@@ -7,6 +7,7 @@ use std::{
     write as std_write,
   },
   future::Future,
+  io::ErrorKind,
   path::{Path, PathBuf},
   pin::pin,
   process::id,
@@ -23,7 +24,9 @@ use anydb_obj_disk::{
   DiskCfg, DiskObjStore, SyncPolicy, probe_raw_drive_li, probe_raw_drive_li_in, probe_raw_or_dir,
   vol::{DirSegVol, RawBlockVol},
 };
-use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, VolErr, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{
+  CodecKind, ObjErr, ObjKey, ObjStore, PutCond, VolErr, VolKind, VolResult, VolStore,
+};
 use hio::{spawn_local, time::sleep};
 
 struct TempDir(PathBuf);
@@ -176,35 +179,31 @@ async fn probe_raw_drives_multi_and_dir_fallback() {
 async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
   let tmp = TempDir::new("if105_explicit_fail");
 
-  // 1. Missing explicit raw device path -> explicit error and 0 directory segment files.
+  // 1. Missing explicit raw device path -> explicit NotFound error and 0 directory segment files.
   let missing_root = tmp.0.join("missing_root");
   let missing_raw = tmp.0.join("does_not_exist.img");
-  assert!(
-    DiskObjStore::open_raw(DiskCfg::new(&missing_root), &missing_raw)
-      .await
-      .is_err()
-  );
+  assert!(matches!(
+    DiskObjStore::open_raw(DiskCfg::new(&missing_root), &missing_raw).await,
+    Err(ObjErr::Io(ref e)) if e.kind() == ErrorKind::NotFound
+  ));
   assert_eq!(count_dir_seg_files(&missing_root), 0);
-  assert!(
-    DiskObjStore::open_with_raw_probe(DiskCfg::new(&missing_root), Some(&missing_raw), 64 * 1024)
-      .await
-      .is_err()
-  );
+  assert!(matches!(
+    DiskObjStore::open_with_raw_probe(DiskCfg::new(&missing_root), Some(&missing_raw), 64 * 1024).await,
+    Err(ObjErr::Io(ref e)) if e.kind() == ErrorKind::NotFound
+  ));
   assert_eq!(count_dir_seg_files(&missing_root), 0);
 
-  // 2. Short image (< 8 KiB and < 256 KiB header window) -> explicit error and 0 directory segment files.
+  // 2. Short image (< 8 KiB and < 256 KiB header window) -> explicit OutOfBounds error and 0 segment files.
   for (tag, sz) in [("tiny_4k", 4 * 1024_u64), ("short_128k", 128 * 1024_u64)] {
     let short_img = tmp.0.join(format!("{tag}.img"));
     let f = File::create(&short_img).unwrap();
     f.set_len(sz).unwrap();
     drop(f);
     let short_root = tmp.0.join(format!("root_{tag}"));
-    assert!(
-      DiskObjStore::open_with_raw_probe(DiskCfg::new(&short_root), Some(&short_img), 64 * 1024)
-        .await
-        .is_err(),
-      "short image {tag} must fail open"
-    );
+    assert!(matches!(
+      DiskObjStore::open_with_raw_probe(DiskCfg::new(&short_root), Some(&short_img), 64 * 1024).await,
+      Err(ObjErr::Backend(ref msg)) if msg.contains("out of bounds")
+    ));
     assert_eq!(count_dir_seg_files(&short_root), 0);
   }
 
@@ -233,27 +232,25 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
 
   // Take bound volume offline.
   rename(&raw_img, &offline_img).unwrap();
-  assert!(
-    DiskObjStore::open_with_raw_probe(DiskCfg::new(&bound_root), Some(&raw_img), 64 * 1024)
-      .await
-      .is_err()
-  );
+  assert!(matches!(
+    DiskObjStore::open_with_raw_probe(DiskCfg::new(&bound_root), Some(&raw_img), 64 * 1024).await,
+    Err(ObjErr::Io(ref e)) if e.kind() == ErrorKind::NotFound
+  ));
   assert_eq!(count_dir_seg_files(&bound_root), 0);
-  assert!(
-    DiskObjStore::open(DiskCfg::new(&bound_root)).await.is_err(),
-    "reopening already-bound raw catalog without raw_dev must still fail when offline"
-  );
+  assert!(matches!(
+    DiskObjStore::open(DiskCfg::new(&bound_root)).await,
+    Err(ObjErr::Io(ref e)) if e.kind() == ErrorKind::NotFound
+  ));
   assert_eq!(count_dir_seg_files(&bound_root), 0);
 
   // Mounting a DirSegVol over a raw-bound catalog must also be rejected.
   let alien_dir_vol = DirSegVol::open(tmp.0.join("alien_segs"), 4096, 64 * 1024, 512 * 1024)
     .await
     .unwrap();
-  assert!(
-    DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&bound_root), alien_dir_vol, 64 * 1024)
-      .await
-      .is_err()
-  );
+  assert!(matches!(
+    DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&bound_root), alien_dir_vol, 64 * 1024).await,
+    Err(ObjErr::Backend(ref msg)) if msg.contains("volume kind mismatch")
+  ));
 
   // Restore original image and verify old data is readable.
   rename(&offline_img, &raw_img).unwrap();
@@ -283,11 +280,10 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
     let of = File::create(&other_img).unwrap();
     of.set_len(1024 * 1024).unwrap();
     drop(of);
-    assert!(
-      DiskObjStore::open_raw(DiskCfg::new(&dir_root), &other_img)
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      DiskObjStore::open_raw(DiskCfg::new(&dir_root), &other_img).await,
+      Err(ObjErr::Backend(ref msg)) if msg.contains("volume kind mismatch")
+    ));
   }
 
   // 4. Permission error on explicit raw image -> explicit error and 0 directory segment files.
@@ -302,16 +298,17 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
     pf.set_len(1024 * 1024).unwrap();
     drop(pf);
     set_permissions(&perm_img, Permissions::from_mode(0o000)).unwrap();
-    let perm_denied = OpenOptions::new()
+    let perm_err_kind = OpenOptions::new()
       .read(true)
       .write(true)
       .open(&perm_img)
-      .is_err();
+      .err()
+      .map(|e| e.kind());
     let perm_root = tmp.0.join("perm_root");
     let res = DiskObjStore::open_raw(DiskCfg::new(&perm_root), &perm_img).await;
     let _ = set_permissions(&perm_img, Permissions::from_mode(0o644));
-    if perm_denied {
-      assert!(res.is_err(), "unreadable raw image must fail open_raw");
+    if let Some(kind) = perm_err_kind {
+      assert!(matches!(res, Err(ObjErr::Io(ref e)) if e.kind() == kind));
     }
     assert_eq!(count_dir_seg_files(&perm_root), 0);
   }
@@ -412,7 +409,10 @@ async fn if106_dir_vol_flush_cancellation_failure_retry_and_append_during_flush(
     vol.read_at(idx * seg_bytes, &mut probe).await.unwrap();
   }
   rename(&seg0_path, &seg0_bak).unwrap();
-  assert!(vol.flush().await.is_err());
+  assert!(matches!(
+    vol.flush().await,
+    Err(VolErr::Io(ref e)) if e.kind() == ErrorKind::NotFound
+  ));
   assert_eq!(vol.dirty_seg_cnt(), 1);
   assert!(vol.is_dir_dirty());
   rename(&seg0_bak, &seg0_path).unwrap();

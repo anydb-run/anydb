@@ -668,3 +668,25 @@ async fn rv35_05_kv_client_unrelated_refresh_delta_aborts_stale_without_blind_re
   assert_eq!(mock.calls.borrow().len(), 1);
   assert_eq!(refreshes.get(), 1);
 }
+
+#[test]
+fn r2l7_07_coord_alloc_txn_id_distinct_across_sequential_instances_without_tls() {
+  let topo = build_topo(&[1]);
+  let cli = Rc::new(KvRpcClient::<PlatDriver, _>::new(
+    ClusterRouter::new(NodeId(1), 8, topo).unwrap(),
+    MockKv::new(NodeId(1)),
+    Duration::from_secs(1),
+    1,
+  ));
+  let mut seen = BTreeSet::new();
+  for _ in 0..8 {
+    let clock = Rc::new(HlcClock::new(MockWallClock::new(1_000), 50).unwrap());
+    let coord = ClusterTxnCoord::new(Rc::clone(&cli), clock, Rc::new(Cell::new(1_000)));
+    let id = coord.alloc_txn_id();
+    assert_ne!(id, 0);
+    assert!(
+      seen.insert(id),
+      "sequential coordinators on same client must yield distinct txn_ids: {id}"
+    );
+  }
+}

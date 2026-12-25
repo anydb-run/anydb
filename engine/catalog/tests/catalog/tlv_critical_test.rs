@@ -1,11 +1,11 @@
 //! Unknown critical TLV records must fail instead of being dropped.
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutCeiling,
-  tlv_critical,
+  ColId, DatabaseId, Error as BaseError, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutCeiling, tlv_critical,
 };
 use anydb_catalog::{
-  ColumnMeta, DatabaseMeta, MetaObject, ReplicaIdentity, Result, SchemaDiff, SchemaDiffKind,
+  ColumnMeta, DatabaseMeta, Error, MetaObject, ReplicaIdentity, Result, SchemaDiff, SchemaDiffKind,
   TableMeta,
 };
 
@@ -96,20 +96,45 @@ fn diff() -> SchemaDiff {
 fn every_catalog_value_rejects_an_unknown_critical_tlv() -> Result<()> {
   let mut raw = table().encode(0)?;
   append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
-  assert!(TableMeta::decode(&raw).is_err());
-  assert!(TableMeta::decode_with_ext(&raw).is_err());
+  assert!(matches!(
+    TableMeta::decode(&raw),
+    Err(Error::Wire(BaseError::Codec(
+      "wire unknown critical tlv tag"
+    )))
+  ));
+  assert!(matches!(
+    TableMeta::decode_with_ext(&raw),
+    Err(Error::Wire(BaseError::Codec(
+      "wire unknown critical tlv tag"
+    )))
+  ));
 
   let mut raw = database().encode()?;
   append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
-  assert!(DatabaseMeta::decode(&raw).is_err());
+  assert!(matches!(
+    DatabaseMeta::decode(&raw),
+    Err(Error::Wire(BaseError::Codec(
+      "wire unknown critical tlv tag"
+    )))
+  ));
 
   let mut raw = meta_object().encode()?;
   append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
-  assert!(MetaObject::decode(&raw).is_err());
+  assert!(matches!(
+    MetaObject::decode(&raw),
+    Err(Error::Wire(BaseError::Codec(
+      "wire unknown critical tlv tag"
+    )))
+  ));
 
   let mut raw = diff().encode()?;
   append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
-  assert!(SchemaDiff::decode(&raw).is_err());
+  assert!(matches!(
+    SchemaDiff::decode(&raw),
+    Err(Error::Wire(BaseError::Codec(
+      "wire unknown critical tlv tag"
+    )))
+  ));
   Ok(())
 }
 

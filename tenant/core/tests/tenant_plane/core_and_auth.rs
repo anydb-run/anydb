@@ -214,7 +214,13 @@ fn authentication_authorization_and_gate_policy() {
       is_tls: false,
       ..req
     };
-    assert!(plane.authenticate(&plain).await.expect("auth").is_some());
+    let plain_sess = plane
+      .authenticate(&plain)
+      .await
+      .expect("auth")
+      .expect("plain session");
+    assert_eq!(plain_sess.tenant_id, child);
+    assert_eq!(plain_sess.principal_id.get(), principal.principal_id);
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.require_tls = true)
       .await
@@ -223,7 +229,13 @@ fn authentication_authorization_and_gate_policy() {
       plane.authenticate(&plain).await,
       Err(SpiError::PermissionDenied)
     );
-    assert!(plane.authenticate(&req).await.expect("auth").is_some());
+    let tls_sess = plane
+      .authenticate(&req)
+      .await
+      .expect("auth")
+      .expect("tls session");
+    assert_eq!(tls_sess.tenant_id, child);
+    assert_eq!(tls_sess.principal_id.get(), principal.principal_id);
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.quota_exceeded = true)
       .await
@@ -440,7 +452,7 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
       )
       .await
       .expect("pg resource");
-    assert!(pg_same_name.credential_id.is_some());
+    assert!(pg_same_name.credential_id.expect("pg credential id") > 0);
     assert_ne!(pg_same_name.resource_id, bucket_a.resource_id);
     let no_password = plane
       .provision_resource(

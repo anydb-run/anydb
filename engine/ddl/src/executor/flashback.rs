@@ -3,7 +3,10 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, TimeoutKind};
+use anydb_base::{
+  KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, TimeoutKind, hlc_to_tso_u64,
+  tso_to_hlc_u64,
+};
 use anydb_catalog::{
   Catalog, CatalogMutation, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope,
   TableMeta, autoid_table_end, autoid_table_prefix, obj_key,
@@ -22,9 +25,7 @@ use super::{
   FlashbackOutcome, index_range_li, read_table_at, validate_column_li, validate_table,
 };
 use crate::{
-  error::{
-    Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64, tso_to_hlc_u64,
-  },
+  error::{Error, Result, commit_ddl_txn_mutations},
   gc::SafePointPlane,
 };
 
@@ -178,7 +179,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<FlashbackOutcome> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let probe = self.backend().begin(deadline).await?;
     let current_ts = hlc_to_tso_u64(probe.start_ts());
     let _ = probe.rollback().await;
@@ -501,7 +502,7 @@ async fn scan_at_limit<B: KvStore>(
   read_ts: HlcTs,
   budget: TimeoutBudget,
 ) -> Result<Vec<KvPair>> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   Ok(
     backend
       .scan(
@@ -662,7 +663,7 @@ impl<'a, B: KvStore> DiffWriter<'a, B> {
     }
     // Every batch is its own transaction, revalidating the descriptor row
     // inside `txn` before committing row updates.
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     if !self.lock_key.is_empty() {
       let raw = match txn.get(&self.lock_key, deadline).await {

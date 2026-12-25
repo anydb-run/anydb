@@ -87,6 +87,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .begin_for(tenant_id, MailKeywordDictRecord::TABLE)
       .await?;
 
+    let shard = ShardKey::from_u64(tenant_id.get());
     let key_li = [
       Datum::Uint8(tenant_id.get()),
       Datum::Uint8(account_id),
@@ -97,6 +98,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .lookup(
         &txn,
         MailKeywordDictRecord::TABLE,
+        &shard,
         KEYWORD_IDX_NAME,
         &key_li,
       )
@@ -164,6 +166,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let txn = self
       .begin_for(tenant_id, MailKeywordDictRecord::TABLE)
       .await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
     let key_li = [
       Datum::Uint8(tenant_id.get()),
       Datum::Uint8(account_id),
@@ -174,6 +177,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .lookup(
         &txn,
         MailKeywordDictRecord::TABLE,
+        &shard,
         KEYWORD_IDX_NAME,
         &key_li,
       )

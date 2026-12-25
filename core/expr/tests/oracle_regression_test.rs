@@ -42,16 +42,16 @@ fn fractional_seconds_and_timezone_offsets() {
     "2024-01-15T08:15:30Z"
   );
   // Out-of-range clock fields are rejected instead of rolling over.
-  assert!(
+  assert!(matches!(
     eval_args(
       FuncId::OracleToTimestamp,
       &[
         ExprNode::Text("2024-01-15 24:00:00"),
         ExprNode::Text("YYYY-MM-DD HH24:MI:SS"),
       ],
-    )
-    .is_err()
-  );
+    ),
+    Err(Error::InvalidText(_) | Error::Time(_))
+  ));
 }
 
 #[test]
@@ -102,16 +102,16 @@ fn numeric_zero_and_mask_prefix() {
   };
   assert_eq!(value.to_f64_lossy(), Some(42.0));
   // A huge fractional mask stays bounded instead of allocating its width.
-  assert!(
-    eval_args(
-      FuncId::OracleToChar,
-      &[
-        ExprNode::Int4(1),
-        ExprNode::Text("999999999999999999999999.999999999999999999999999999999"),
-      ],
-    )
-    .is_ok()
-  );
+  let huge_mask = eval_args(
+    FuncId::OracleToChar,
+    &[
+      ExprNode::Int4(1),
+      ExprNode::Text("999999999999999999999999.999999999999999999999999999999"),
+    ],
+  )
+  .expect("bounded fractional mask");
+  let rendered = text_of(&huge_mask);
+  assert!(!rendered.is_empty() && rendered.len() <= 256);
 }
 
 #[test]
@@ -313,16 +313,16 @@ fn near_accepts_many_terms_and_is_unordered() {
     OwnedDatum::Int4(0)
   );
   // A ninth operand is rejected instead of building an unbounded tree.
-  assert!(
+  assert!(matches!(
     eval_args(
       FuncId::Contains,
       &[
         ExprNode::Text("a b c"),
         ExprNode::Text("NEAR((a,b,c,d,e,f,g,h,i))"),
       ],
-    )
-    .is_err()
-  );
+    ),
+    Err(Error::InvalidArgument("too many NEAR operands"))
+  ));
 }
 
 #[test]
@@ -421,14 +421,14 @@ fn near_honours_large_distances_and_numeric_operands() {
   .unwrap();
   assert!(matches!(score, OwnedDatum::Int4(value) if value > 0));
   // Distances beyond the accepted bound are rejected, not silently clamped.
-  assert!(
+  assert!(matches!(
     eval_args(
       FuncId::Contains,
       &[
         ExprNode::Text("alpha omega"),
         ExprNode::Text("NEAR((alpha, omega), 5000)"),
       ],
-    )
-    .is_err()
-  );
+    ),
+    Err(Error::InvalidArgument("NEAR distance is too large"))
+  ));
 }

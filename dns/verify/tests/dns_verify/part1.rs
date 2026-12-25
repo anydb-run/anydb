@@ -167,14 +167,16 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
         "sys/mail/example.com".to_owned(),
       ]
     );
-    assert!(
-      fx.rel
-        .kv()
-        .get(b"verify/event/3", None, None)
-        .await
-        .expect("event")
-        .is_some()
-    );
+    let raw_event = fx
+      .rel
+      .kv()
+      .get(b"verify/event/3", None, None)
+      .await
+      .expect("event")
+      .expect("recovered event persisted");
+    let event_json = String::from_utf8(raw_event).expect("utf8 event");
+    assert!(event_json.contains("\"event_kind\":\"dns_recovered\""));
+    assert!(event_json.contains("\"domain_norm\":\"example.com\""));
   });
 }
 

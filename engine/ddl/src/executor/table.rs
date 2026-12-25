@@ -1,7 +1,7 @@
 //! Table lifecycle and descriptor CAS writes.
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{OwnedDatum, TimeoutBudget, tso_physical_ms};
+use anydb_base::{OwnedDatum, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, Catalog, CatalogMutation, CatalogNameKind, ColumnMeta, Error as CatalogError,
   FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key,
@@ -19,7 +19,7 @@ use super::{
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64},
+  error::{Error, Result, commit_ddl_txn_mutations},
   gc::{GcTask, physical_range_li},
   job::TableLease,
 };
@@ -130,7 +130,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     meta: &TableMeta,
     budget: TimeoutBudget,
   ) -> Result<Vec<CatalogMutation>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let db = db_key(meta.org_id.get(), meta.db_id.get());
     let schema = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let raw_li = txn
@@ -161,13 +161,13 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     validate_column_li(meta)?;
     // Allocate the replacement identity exactly once. Allocating inside the CAS
     // retry would leak one physical table id per conflict.
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let probe_txn = self.backend.begin(deadline).await?;
     let probe_ts = match hlc_to_tso_u64(probe_txn.start_ts()) {
       Ok(ts) => ts,
       Err(err) => {
         let _ = probe_txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let probe = match self.read_current_in_txn(&probe_txn, meta, budget).await {
@@ -524,7 +524,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let (begin, end) = ssi_table_range(phys_table_id).to_kv_bounds();
     let mut cursor = begin;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let page = match txn
         .scan(
@@ -622,7 +622,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let zero = 0_i64.to_be_bytes();
     let mut retry = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let sys_backend = self.sys_backend();
       let txn = sys_backend.begin(deadline).await?;
       let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();

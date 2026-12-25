@@ -97,21 +97,31 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
       err,
       Error::Tuple(TupleError::ChecksumMismatch { .. })
     ));
-    assert!(store.prepare_row(&corrupt, aad).is_err());
-    assert!(store.decode(&corrupt, &projection, aad).is_err());
-    assert!(store.decode_projected(&corrupt, &projection, aad).is_err());
-    assert!(store.decode_with_xmin(&corrupt, &projection, aad).is_err());
-    assert!(
-      store
-        .decode_projected_with_xmin(&corrupt, &projection, aad)
-        .is_err()
-    );
+    assert!(matches!(
+      store.prepare_row(&corrupt, aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
+    assert!(matches!(
+      store.decode(&corrupt, &projection, aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
+    assert!(matches!(
+      store.decode_projected(&corrupt, &projection, aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
+    assert!(matches!(
+      store.decode_with_xmin(&corrupt, &projection, aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
+    assert!(matches!(
+      store.decode_projected_with_xmin(&corrupt, &projection, aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
     // A sparse projection that never selects v still authenticates the row.
-    assert!(
-      store
-        .decode_sparse(&corrupt, &projection, &[0], aad)
-        .is_err()
-    );
+    assert!(matches!(
+      store.decode_sparse(&corrupt, &projection, &[0], aad),
+      Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    ));
 
     let mut updater = begin(&cluster, SqlTxnCfg::new()).await?;
     let err = store

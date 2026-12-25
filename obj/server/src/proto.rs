@@ -37,6 +37,8 @@ pub const M_GET_STREAM: u32 = 10;
 pub const M_QUERY_IDEM: u32 = 11;
 /// `describe_drives() -> DescribeDrivesResp`.
 pub const M_DESCRIBE_DRIVES: u32 = 12;
+/// `delete_if_version(key, expected_version) -> bool`.
+pub const M_DELETE_IF_VERSION: u32 = 13;
 
 /// Idempotency state: unknown or expired.
 pub const IDEM_UNKNOWN: u8 = hio_rpc::IDEM_UNKNOWN;
@@ -287,6 +289,13 @@ impl MetaMsg {
 pub struct KeyReq {
   pub drive_id: u16,
   pub key: String,
+}
+
+#[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
+pub struct DeleteIfVersionReq {
+  pub drive_id: u16,
+  pub key: String,
+  pub expected_version: u64,
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]

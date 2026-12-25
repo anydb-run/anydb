@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   scope::decode_epoch,
 };
 
@@ -132,7 +132,7 @@ pub(in crate::txn) async fn validate_range_epochs<B: KvStore>(
   if range_epoch_li.is_empty() {
     return Ok(());
   }
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let probe = backend.begin(deadline).await?;
   let latest_ts = hlc_to_tso_u64(probe.start_ts())?;
   let _ = probe.rollback().await;
@@ -233,7 +233,7 @@ impl<'a, B: KvStore> PageScan<'a, B> {
       }
       // Drop the exhausted page buffer before requesting the next page.
       self.page = Vec::new().into_iter();
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       let range = KeyRange::forward(
         self.cursor.as_slice(),
         self.end.as_slice(),

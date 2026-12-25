@@ -18,7 +18,7 @@ pub type Result<T> = CoreResult<T, Error>;
 pub enum Error {
   /// Base engine error.
   #[error(transparent)]
-  Base(#[from] BaseError),
+  Base(BaseError),
   /// Storage backend error.
   #[error("kv error: {0}")]
   Kv(#[from] KvErr),
@@ -118,6 +118,16 @@ const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
     _ => None,
+  }
+}
+
+impl From<BaseError> for Error {
+  #[inline]
+  fn from(err: BaseError) -> Self {
+    match err {
+      BaseError::Timeout(kind) => Self::Timeout(kind),
+      other => Self::Base(other),
+    }
   }
 }
 

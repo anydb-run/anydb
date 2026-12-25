@@ -12,7 +12,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_cache_hybrid::{HybridAdmit, HybridCache, open_region_cache};
 use anydb_kv_rpc::{KvLocalStore, KvRpcErr, KvTxnPrepareItem, KvTxnPrepareReq};
 use anydb_kv_shard::{HotCfg, ShardMgr};
 use anydb_net::Shutdown;
@@ -23,7 +23,7 @@ use anydb_srv::server::{
   obj_adapter::{LocalDiskObj, NodeObjStore},
 };
 use hio::{Runtime, current_driver, spawn_local};
-use hio_cache::{AlwaysAdmit, HybridCfg, RegionCfg};
+use hio_cache::{HybridCfg, RegionCfg};
 use hlc_clock::HlcTs;
 
 const LARGE_PAYLOAD_THRESHOLD: usize = 64 * 1024;
@@ -93,7 +93,7 @@ async fn make_shard_mgr(dir: &Path) -> NodeShardMgr {
     HybridCfg::new(4 * 1024 * 1024),
     region,
     obj_store.clone(),
-    AlwaysAdmit,
+    HybridAdmit::default(),
   );
   Rc::new(ShardMgr::new(NodeId::new(1), 5_000, obj_store, cache, HotCfg::default()).expect("mgr"))
 }
@@ -156,9 +156,7 @@ fn rv39_03_local_fast_path_put_and_txn_prepare_perform_zero_extra_clones() {
     mesh.register_shard_owner(0, 0).await;
     LARGE_ALLOC_CNT.store(0, Ordering::SeqCst);
     TRACK_LARGE_ALLOCS.store(true, Ordering::SeqCst);
-    let prep_res = dispatch0
-      .txn_prepare(ShardId::new(0), None, prep_req)
-      .await;
+    let prep_res = dispatch0.txn_prepare(ShardId::new(0), None, prep_req).await;
     TRACK_LARGE_ALLOCS.store(false, Ordering::SeqCst);
     let prep_large_allocs = LARGE_ALLOC_CNT.load(Ordering::SeqCst);
 

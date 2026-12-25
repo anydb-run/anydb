@@ -162,6 +162,27 @@ pub async fn init_root_mail_base<B: KvStore + Clone, O: ObjStore>(
   Ok(())
 }
 
+/// Projects boot-thread preloaded configs into `AdminMailInitCfg` without blocking I/O.
+#[cfg(feature = "mail_send")]
+#[must_use]
+pub(crate) fn admin_mail_init_from_preloaded<O>(
+  preloaded: Option<&PreloadedServices>,
+  obj: Option<O>,
+) -> crate::server::admin_uds::AdminMailInitCfg<O> {
+  let mail_enabled = preloaded.is_some_and(|pre| pre.mail.is_some());
+  #[cfg(feature = "dns")]
+  let root_base = preloaded
+    .and_then(|pre| pre.dns.as_ref())
+    .and_then(|dns| dns.root_base.clone());
+  #[cfg(not(feature = "dns"))]
+  let root_base = None;
+  crate::server::admin_uds::AdminMailInitCfg {
+    mail_enabled,
+    obj,
+    root_base,
+  }
+}
+
 /// Static engine hub registering compiled DNS and mail engine adapters.
 #[cfg(all(feature = "dns", feature = "mail_send"))]
 pub type ServiceEngineHub = anydb_spi_tenant::EngineHub<

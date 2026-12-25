@@ -16,7 +16,7 @@ use anydb_pg_engine::{
   AnyDbConfig, PgOrgAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ORG, DEFAULT_ROLE},
 };
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::EngineId;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
@@ -266,8 +266,8 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
       .map_err(|err| err.to_string())?;
     let rejected = auth_b.acquire_conn_lease(&info_b, None, &token).await;
     assert!(
-      rejected.is_err(),
-      "third connection across workers must exceed max_conn=2"
+      matches!(rejected, Err(TenantErr::QuotaExceeded)),
+      "third connection across workers must exceed max_conn=2, got {rejected:?}"
     );
 
     auth_a.release_conn_lease(slot1).await.expect("release");

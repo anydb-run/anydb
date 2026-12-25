@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{gc_task_key, gc_task_prefix};
-use anydb_ddl::{GcBound, GcQueue, GcRoute, GcTask, GcTaskCtx, table_range};
+use anydb_ddl::{Error as DdlError, GcBound, GcQueue, GcRoute, GcTask, GcTaskCtx, table_range};
 use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
@@ -566,10 +566,13 @@ fn usage_task_fails_closed_on_corrupt_or_overflow_delta_without_empty_write() ->
     let mut queue = GcQueue::new();
     queue.persist(&codec, &kv, &task, budget).await?;
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
+    let corrupt_res = drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await;
     assert!(
-      drained(&mut queue, &codec, &cluster, &kv, safe, &abort)
-        .await
-        .is_err()
+      matches!(
+        corrupt_res,
+        Err(DdlError::Base(_) | DdlError::Store(_) | DdlError::InvalidJob(_))
+      ),
+      "expected corrupt SROW error, got {corrupt_res:?}"
     );
     assert_eq!(kv.get(&delta_key, None, None).await?, Some(corrupt_bytes));
     assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
@@ -580,10 +583,13 @@ fn usage_task_fails_closed_on_corrupt_or_overflow_delta_without_empty_write() ->
       .commit_write(vec![(codec.pack_key(&delta_key), Some(min_val.clone()))])
       .await?;
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
+    let overflow_res = drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await;
     assert!(
-      drained(&mut queue, &codec, &cluster, &kv, safe, &abort)
-        .await
-        .is_err()
+      matches!(
+        overflow_res,
+        Err(DdlError::InvalidJob(msg)) if msg.contains("overflow")
+      ),
+      "expected overflow InvalidJob error, got {overflow_res:?}"
     );
     assert_eq!(kv.get(&delta_key, None, None).await?, Some(min_val));
     assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);

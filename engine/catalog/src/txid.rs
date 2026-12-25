@@ -22,8 +22,7 @@ use crc32c_simd::crc32c;
 use hio_exec::sleep;
 
 use crate::{
-  CatalogMutation, Error, Result, commit_txn_mutations, error::budget_deadline, is_cas_conflict,
-  txid_watermark_key,
+  CatalogMutation, Error, Result, commit_txn_mutations, is_cas_conflict, txid_watermark_key,
 };
 
 /// Smallest normal PostgreSQL-compatible write transaction identifier.
@@ -263,7 +262,7 @@ impl<B: KvStore> TxIdAllocator<B> {
   /// Reserves one disjoint `[start, end)` batch through optimistic MVCC CAS.
   async fn reserve_batch(&self, budget: TimeoutBudget) -> Result<(u64, u64)> {
     for attempt in 0..MAX_CAS_ROUND {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let raw_opt = txn.get(&self.key, deadline).await?;
       let (seen, prev) = match raw_opt {

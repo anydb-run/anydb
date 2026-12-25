@@ -301,7 +301,10 @@ fn if171_sync_gate_cdc_invalidates_retired_gate_and_rolls_back_on_second_tenant_
       Err(Error::GateBlocked)
     ));
     assert!(!remote.cached_gate(t1).suspended);
-    assert!(remote.cached_tenant(t1).is_some());
+    assert_eq!(
+      remote.cached_tenant(t1).map(|m| m.tenant_id),
+      Some(t1.get())
+    );
     assert!(remote.has_rules(t1, EngineId::PG, false));
 
     // 2. Cancellation on 2nd tenant read: drop Future mid-page, cursor & caches remain unconfirmed.
@@ -316,7 +319,10 @@ fn if171_sync_gate_cdc_invalidates_retired_gate_and_rolls_back_on_second_tenant_
 
     assert!(remote.gate_is_stale());
     assert!(!remote.cached_gate(t1).suspended);
-    assert!(remote.cached_tenant(t1).is_some());
+    assert_eq!(
+      remote.cached_tenant(t1).map(|m| m.tenant_id),
+      Some(t1.get())
+    );
     assert!(remote.has_rules(t1, EngineId::PG, false));
 
     // 3. Retry cleanly: both deleted tenants are invalidated and old rules no longer match.

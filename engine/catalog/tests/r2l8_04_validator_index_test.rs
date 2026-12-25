@@ -62,9 +62,17 @@ fn r2l8_04_full_16384_cache_scoped_invalidation_keeps_unrelated_orgs_and_zero_le
   assert_eq!(validator.index_bucket_counts(), (128, 256, 511));
   assert_eq!(validator.index_entry_counts(), (16_352, 16_352, 16_352));
   for table in 1..=32_u64 {
-    assert!(validator.check(&fence_of(1, 1, 1, table, 1), 10).is_err());
-    assert!(validator.check(&fence_of(1, 1, 2, table, 1), 10).is_ok());
-    assert!(validator.check(&fence_of(2, 1, 1, table, 1), 10).is_ok());
+    let tid = TableId::new(table);
+    assert!(matches!(
+      validator.check(&fence_of(1, 1, 1, table, 1), 10),
+      Err(Error::SchemaFence {
+        table_id,
+        expected: 1,
+        actual: 1,
+      }) if table_id == tid
+    ));
+    validator.check(&fence_of(1, 1, 2, table, 1), 10)?;
+    validator.check(&fence_of(2, 1, 1, table, 1), 10)?;
   }
 
   // 2. Database invalidation evicts only (org=1, db=1) remaining 32 proofs and drops its db/schema buckets.
@@ -73,9 +81,17 @@ fn r2l8_04_full_16384_cache_scoped_invalidation_keeps_unrelated_orgs_and_zero_le
   assert_eq!(validator.index_bucket_counts(), (128, 255, 510));
   assert_eq!(validator.index_entry_counts(), (16_320, 16_320, 16_320));
   for table in 1..=32_u64 {
-    assert!(validator.check(&fence_of(1, 1, 2, table, 1), 10).is_err());
-    assert!(validator.check(&fence_of(1, 2, 1, table, 1), 10).is_ok());
-    assert!(validator.check(&fence_of(128, 2, 2, table, 1), 10).is_ok());
+    let tid = TableId::new(table);
+    assert!(matches!(
+      validator.check(&fence_of(1, 1, 2, table, 1), 10),
+      Err(Error::SchemaFence {
+        table_id,
+        expected: 1,
+        actual: 2,
+      }) if table_id == tid
+    ));
+    validator.check(&fence_of(1, 2, 1, table, 1), 10)?;
+    validator.check(&fence_of(128, 2, 2, table, 1), 10)?;
   }
 
   // 3. Org invalidation evicts remaining (org=1, db=2) = 64 proofs and removes all org=1 buckets.
@@ -86,17 +102,21 @@ fn r2l8_04_full_16384_cache_scoped_invalidation_keeps_unrelated_orgs_and_zero_le
   for db in 1..=2_u64 {
     for schema in 1..=2_u64 {
       for table in 1..=32_u64 {
-        assert!(
-          validator
-            .check(&fence_of(1, db, schema, table, 1), 10)
-            .is_err()
-        );
+        let tid = TableId::new(table);
+        assert!(matches!(
+          validator.check(&fence_of(1, db, schema, table, 1), 10),
+          Err(Error::SchemaFence {
+            table_id,
+            expected: 1,
+            actual: 3,
+          }) if table_id == tid
+        ));
       }
     }
   }
   for org in 2..=128_u64 {
-    assert!(validator.check(&fence_of(org, 1, 1, 1, 1), 10).is_ok());
-    assert!(validator.check(&fence_of(org, 2, 2, 32, 1), 10).is_ok());
+    validator.check(&fence_of(org, 1, 1, 1, 1), 10)?;
+    validator.check(&fence_of(org, 2, 2, 32, 1), 10)?;
   }
   Ok(())
 }
@@ -124,7 +144,14 @@ fn r2l8_04_lru_eviction_table_invalidation_and_expire_leave_zero_empty_buckets()
   assert_eq!(validator.proof_cnt(), PROOF_CAP as usize);
   assert_eq!(validator.index_bucket_counts(), (16_384, 16_384, 16_384));
   assert_eq!(validator.index_entry_counts(), (16_384, 16_384, 16_384));
-  assert!(validator.check(&doomed, 10).is_err());
+  assert!(matches!(
+    validator.check(&doomed, 10),
+    Err(Error::SchemaFence {
+      table_id,
+      expected: 7,
+      actual: 0,
+    }) if table_id == TableId::new(1)
+  ));
 
   // Re-updating an existing proof keeps bucket/entry counts unchanged.
   let overflow_v2 = fence_of(50_000, 1, 1, 1, 2);
@@ -132,7 +159,7 @@ fn r2l8_04_lru_eviction_table_invalidation_and_expire_leave_zero_empty_buckets()
   assert_eq!(validator.proof_cnt(), PROOF_CAP as usize);
   assert_eq!(validator.index_bucket_counts(), (16_384, 16_384, 16_384));
   assert_eq!(validator.index_entry_counts(), (16_384, 16_384, 16_384));
-  assert!(validator.check(&overflow_v2, 10).is_ok());
+  validator.check(&overflow_v2, 10)?;
 
   // Targeted table invalidation removes singleton buckets cleanly.
   validator.apply_invalidation(CatalogInvalidation::from_table(

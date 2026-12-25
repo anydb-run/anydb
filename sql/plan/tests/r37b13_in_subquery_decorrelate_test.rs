@@ -276,7 +276,13 @@ fn duplicate_in_subquery_stays_semi_join() -> TestResult {
     plan.node(join.right),
     Some(PlanNode::Project { .. })
   ));
-  assert!(join.on.is_some());
+  assert!(matches!(
+    join.on.and_then(|id| plan.expr(id)),
+    Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      ..
+    })
+  ));
   Ok(())
 }
 

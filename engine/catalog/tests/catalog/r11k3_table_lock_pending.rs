@@ -428,10 +428,12 @@ fn r11k3_cancel_cleanup_failure_stays_queued_until_retried() -> TestResult {
         .is_empty(),
       "the failed cleanup must leave the holder row queued"
     );
-    assert!(
-      catalog.get_raw(&guard_key(scope), budget).await?.is_some(),
-      "the failed cleanup must leave the guard row queued"
-    );
+    let guard_raw = catalog
+      .get_raw(&guard_key(scope), budget)
+      .await?
+      .expect("the failed cleanup must leave the guard row queued");
+    assert_eq!(guard_raw.len(), 10);
+    assert_eq!(&guard_raw[8..10], &(1_u16 << 7).to_be_bytes());
     assert!(catalog.flush_table_lock_pending(budget).await?);
     assert_no_lock_rows(&catalog, scope, failed, 7, budget).await?;
     assert_exclusive_reacquirable(&catalog, scope, failed, budget).await

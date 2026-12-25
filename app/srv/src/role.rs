@@ -1,10 +1,11 @@
 //! Node role registry, compile-time capability checks, and startup boundary validation (`P01`).
 
-use core::{cell::RefCell, fmt};
+use core::fmt;
 use std::{
   fs,
   net::SocketAddr,
   path::{Path, PathBuf},
+  sync::Arc,
 };
 
 use anydb_spi_type::EngineId;
@@ -188,57 +189,55 @@ impl CompiledRoleMask {
   }
 }
 
-const RAW_DEV_CACHE_CAP: usize = 256;
-
-thread_local! {
-  static RAW_DEV_CACHE: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new());
+/// Preloaded immutable raw-device path probe cache populated on the boot thread.
+#[derive(Debug, Clone, Default)]
+pub struct RawDevCache {
+  entry_li: Arc<HashMap<PathBuf, bool>>,
 }
+
+impl RawDevCache {
+  /// Builds an immutable raw-device cache from `nvme_li` using blocking metadata probes.
+  #[must_use]
+  pub fn preload(nvme_li: &[NvmeDeviceCfg]) -> Self {
+    if nvme_li.is_empty() {
+      return Self::default();
+    }
+    let mut entry_li = HashMap::with_capacity(nvme_li.len().min(RAW_DEV_CACHE_CAP));
+    for nvme in nvme_li {
+      if nvme.path.starts_with("/dev/") || entry_li.contains_key(&nvme.path) {
+        continue;
+      }
+      if entry_li.len() >= RAW_DEV_CACHE_CAP {
+        break;
+      }
+      entry_li.insert(nvme.path.clone(), probe_raw_dev_sync(&nvme.path));
+    }
+    Self {
+      entry_li: Arc::new(entry_li),
+    }
+  }
+
+  /// Returns whether `path` is a `/dev/` node or preloaded raw block image without issuing
+  /// blocking `std::fs::metadata` inside an active `hio` event loop.
+  #[must_use]
+  pub fn is_raw_dev_path(&self, path: &Path) -> bool {
+    if path.starts_with("/dev/") {
+      return true;
+    }
+    if let Some(&val) = self.entry_li.get(path) {
+      return val;
+    }
+    if hio::try_current_driver().is_some() {
+      return false;
+    }
+    probe_raw_dev_sync(path)
+  }
+}
+
+const RAW_DEV_CACHE_CAP: usize = 256;
 
 fn probe_raw_dev_sync(path: &Path) -> bool {
   path.starts_with("/dev/") || fs::metadata(path).is_ok_and(|meta| !meta.is_dir())
-}
-
-fn preload_raw_dev_path(path: &Path) -> bool {
-  if path.starts_with("/dev/") {
-    return true;
-  }
-  let is_raw = probe_raw_dev_sync(path);
-  RAW_DEV_CACHE.with(|cell| {
-    let mut cache = cell.borrow_mut();
-    if cache.len() >= RAW_DEV_CACHE_CAP && !cache.contains_key(path) {
-      cache.clear();
-    }
-    cache.insert(path.to_path_buf(), is_raw);
-  });
-  is_raw
-}
-
-/// Captures the boot thread's preloaded raw-device probe entries for worker cores.
-#[must_use]
-pub(crate) fn snapshot_raw_dev_cache() -> Vec<(PathBuf, bool)> {
-  RAW_DEV_CACHE.with(|cell| {
-    cell
-      .borrow()
-      .iter()
-      .map(|(path, &is_raw)| (path.clone(), is_raw))
-      .collect()
-  })
-}
-
-/// Installs boot-thread preloaded raw-device probe entries on a worker core.
-pub(crate) fn install_raw_dev_cache(entries: &[(PathBuf, bool)]) {
-  if entries.is_empty() {
-    return;
-  }
-  RAW_DEV_CACHE.with(|cell| {
-    let mut cache = cell.borrow_mut();
-    if cache.len().saturating_add(entries.len()) > RAW_DEV_CACHE_CAP {
-      cache.clear();
-    }
-    for (path, is_raw) in entries {
-      cache.insert(path.clone(), *is_raw);
-    }
-  });
 }
 
 /// Returns `true` when `path` identifies a raw block device or backing image file rather than a directory.
@@ -246,10 +245,6 @@ pub(crate) fn install_raw_dev_cache(entries: &[(PathBuf, bool)]) {
 pub fn is_raw_dev_path(path: &Path) -> bool {
   if path.starts_with("/dev/") {
     return true;
-  }
-  let cached = RAW_DEV_CACHE.with(|cell| cell.borrow().get(path).copied());
-  if let Some(val) = cached {
-    return val;
   }
   // Never issue blocking `std::fs::metadata` from inside a per-core `hio` event loop.
   if hio::try_current_driver().is_some() {
@@ -511,12 +506,12 @@ pub fn validate_node_roles(
     mail,
   };
 
-  let mut has_raw_nvme = false;
-  for nvme in &cfg.node.nvme_li {
-    if preload_raw_dev_path(&nvme.path) {
-      has_raw_nvme = true;
-    }
-  }
+  let raw_dev_cache = RawDevCache::preload(&cfg.node.nvme_li);
+  let has_raw_nvme = cfg
+    .node
+    .nvme_li
+    .iter()
+    .any(|nvme| raw_dev_cache.is_raw_dev_path(&nvme.path));
   if roles.obj && cfg.engine.data_dir.is_none() && cfg.node.nvme_li.is_empty() {
     return Err(Error::Invalid(String::from(
       "role-obj requires data_dir or nvme_li storage paths",

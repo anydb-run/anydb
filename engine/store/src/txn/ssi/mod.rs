@@ -43,7 +43,7 @@ use super::{
 /// Exclusive key-range bounds `[begin, end)` for multi-page scoped scans.
 pub type ScanRangeBound = (Vec<u8>, Vec<u8>);
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   scope::{
     encode_epoch, is_within_table_bounds, overlaps_user_table_space, ssi_range_interval_li,
     ssi_table_range, ssi_write_key,
@@ -295,7 +295,7 @@ impl<B: KvStore> SqlTxn<B> {
     if read_li.is_empty() {
       return Ok(());
     }
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let ref_li: Vec<&[u8]> = read_li.iter().map(KeyBuf::as_slice).collect();
     if let Err(err) = self
       .active_txn_mut()?
@@ -358,7 +358,7 @@ impl<B: KvStore> SqlTxn<B> {
     let k0 = node_lease_key(proof.node_id);
     let k1 = GcLease::node_generation_key(proof.node_id);
     let k2 = GcLease::ssi_safe_point_key(keyspace_id);
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let mut raw_li = self
       .backend
       .batch_get(&[&k0, &k1, &k2], Some(tso_to_hlc_u64(ts)), deadline)
@@ -421,7 +421,7 @@ impl<B: KvStore> SqlTxn<B> {
     if ref_li.is_empty() {
       return Ok(false);
     }
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let at_start = self
       .backend
       .batch_get(&ref_li, Some(tso_to_hlc_u64(start_ts)), deadline)
@@ -516,7 +516,7 @@ impl<B: KvStore> SqlTxn<B> {
     };
     let mut attempt = 0_u32;
     loop {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       // A retry opens a fresh transaction so prior failures cannot pollute the scan.
       let mut gc_txn = self.backend.begin(deadline).await?;
       let start_ts = hlc_to_tso_u64(gc_txn.start_ts())?;

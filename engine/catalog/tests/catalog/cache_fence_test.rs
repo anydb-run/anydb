@@ -556,7 +556,7 @@ fn org_invalidation_clears_only_that_org() -> TestResult {
       ))
       .is_none()
   );
-  assert!(
+  assert_eq!(
     cache
       .get(TableKey::new(
         OrgId::new(4),
@@ -564,7 +564,8 @@ fn org_invalidation_clears_only_that_org() -> TestResult {
         SchemaId::new(1),
         TableId::new(6),
       ))
-      .is_some()
+      .map(|meta| meta.table_id),
+    Some(TableId::new(6))
   );
   assert_eq!(cache.len(), 1);
   Ok(())

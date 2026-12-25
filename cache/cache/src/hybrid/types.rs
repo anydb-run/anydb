@@ -59,13 +59,14 @@ impl CacheBytes {
     self.as_slice().is_empty()
   }
 
-  /// Converts to `Rc<[u8]>`, sharing directly when already slice-backed.
+  /// Returns `true` when both handles point to the exact same underlying buffer allocation.
   #[inline]
   #[must_use]
-  pub fn to_rc(&self) -> Rc<[u8]> {
-    match self {
-      Self::Slice(rc) => Rc::clone(rc),
-      Self::Aligned(abuf) => Rc::<[u8]>::from(abuf.as_slice()),
+  pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+    match (a, b) {
+      (Self::Slice(x), Self::Slice(y)) => Rc::ptr_eq(x, y),
+      (Self::Aligned(x), Self::Aligned(y)) => Rc::ptr_eq(x, y),
+      _ => false,
     }
   }
 }

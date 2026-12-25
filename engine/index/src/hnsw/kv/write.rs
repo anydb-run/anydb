@@ -10,7 +10,7 @@ mod merge;
 
 use super::{AdjMap, KvHnswIndex, NeighborRc, NodeAdj, NodeData, mapping::wait_retry};
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   hnsw::{
     codec::{
       HnswConfig, HnswState, KvHnsw, MARKER_VALUE, NodeLayers, decode_node_layers,
@@ -63,7 +63,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// the queue survives node restarts and is visible to every node.
   pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
     self.clear_observed();
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let start_ts = txn.start_ts();
     let key = self.delta_key(node);
@@ -133,7 +133,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     }];
     let mut attempt = 0_u32;
     let graph_epoch = loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let start_ts = txn.start_ts();
       let staged: StagedBatch = async {
@@ -228,7 +228,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     }
     let mut attempt = 0_u32;
     let graph_epoch = loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let result: WriteStaged = self
         .stage_and_commit_batch(node_li, Vec::new(), txn, dim, budget)
@@ -496,7 +496,7 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Marks `node` tombstoned inside its merged adjacency row and queues cleanup.
   pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     self.mark_tombstone_at(node, Vec::new(), txn, budget).await
   }

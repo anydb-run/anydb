@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, Error as BaseError, IndexId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{
+  ColId, Error as BaseError, IndexId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms,
+};
 use anydb_catalog::{
   CatalogMutation, IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key,
   obj_key,
@@ -21,7 +23,7 @@ use super::{
   set_index_state,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   gc::{GcTask, SafePointPlane},
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint, TableLease},
 };
@@ -229,7 +231,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
     let outcome = async {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let probe = self.backend().begin(deadline).await?;
       let start_ts = hlc_to_tso_u64(probe.start_ts());
       let _ = probe.rollback().await;
@@ -310,7 +312,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let gc_task_id = None;
     let mut state_li = Vec::new();
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let probe = self.backend().begin(deadline).await?;
       let start_ts = hlc_to_tso_u64(probe.start_ts());
       let current = self.read_current_in_txn(&probe, meta, budget).await;

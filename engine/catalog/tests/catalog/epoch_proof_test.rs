@@ -55,10 +55,8 @@ fn one_org_epoch_advance_never_proves_or_evicts_another_orgs_proof() -> Result<(
     new_epoch: 11,
   });
   assert_eq!(validator.epoch_floor(), 11);
-  assert!(
-    validator.check(&proof_a, 10).is_ok(),
-    "a foreign epoch advance must not evict another org's proof"
-  );
+  // A foreign epoch advance must not evict another org's proof.
+  validator.check(&proof_a, 10)?;
 
   // No proof exists for the invalidated table itself, and the epoch scalar is
   // a different counter than a table version, so the watermark can never
@@ -149,7 +147,7 @@ fn the_epoch_watermark_never_lowers_and_never_proves_a_table() -> Result<()> {
     "another table's miss must carry its own planned version"
   );
   assert!(validator.record_table_verified(owner(1), &fenced, 10, 1_000));
-  assert!(validator.check(&fenced, 10).is_ok());
+  validator.check(&fenced, 10)?;
   Ok(())
 }
 
@@ -220,10 +218,17 @@ fn the_proof_cache_keeps_one_entry_per_table() -> Result<()> {
   // one table never validates a sibling table that holds no proof of its own.
   assert!(validator.record_table_verified(me, &fence_of(1, 2, 3, 10, 3), 10, 1_000));
   assert!(validator.record_table_verified(me, &fence_of(7, 8, 3, 11, 3), 10, 1_000));
-  assert!(validator.check(&fence_of(1, 2, 3, 10, 3), 10).is_ok());
-  assert!(validator.check(&fence_of(7, 8, 3, 11, 3), 10).is_ok());
+  validator.check(&fence_of(1, 2, 3, 10, 3), 10)?;
+  validator.check(&fence_of(7, 8, 3, 11, 3), 10)?;
   assert!(
-    validator.check(&fence_of(1, 2, 3, 12, 3), 10).is_err(),
+    matches!(
+      validator.check(&fence_of(1, 2, 3, 12, 3), 10),
+      Err(Error::SchemaFence {
+        table_id,
+        expected: 3,
+        actual: 9,
+      }) if table_id == TableId::new(12)
+    ),
     "a sibling table without its own proof must fall back"
   );
 
@@ -232,7 +237,14 @@ fn the_proof_cache_keeps_one_entry_per_table() -> Result<()> {
     assert!(validator.record_table_verified(me, &fence_of(1, 2, 3, table_id, 1), 10, 1_000));
   }
   assert!(
-    validator.check(&fence_of(7, 8, 3, 11, 3), 10).is_err(),
+    matches!(
+      validator.check(&fence_of(7, 8, 3, 11, 3), 10),
+      Err(Error::SchemaFence {
+        table_id,
+        expected: 3,
+        actual: 9,
+      }) if table_id == TableId::new(11)
+    ),
     "an untouched old proof is evicted once the cache is full"
   );
   Ok(())

@@ -19,7 +19,7 @@ use anydb_kv_txn::{
   participant_status,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_kv::{KvStore, KvTxn, WriteCond, WriteOp};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond, WriteOp};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
@@ -120,6 +120,10 @@ impl ObjStore for FaultObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -139,7 +143,7 @@ fn next_dir(tag: &str) -> PathBuf {
   dir
 }
 
-async fn open_lsm<O: ObjStore + Clone>(
+async fn open_lsm<O: ObjStore + Clone + 'static>(
   dir: &Path,
   shard_id: u64,
   epoch: u64,
@@ -204,7 +208,11 @@ async fn if101_local_2pc_primary_err_reconcile_100_rounds_anchors_primary_before
     // and checking Phase 1 / Phase 2 cleanup leaves zero partial commits and zero lingering intents.
     if round % 2 == 0 {
       obj.set_fail_shard_wal(Some(p_shard));
-      assert!(tx.commit(&[f0, f1], None).await.is_err());
+      let commit_err = tx.commit(&[f0, f1], None).await.unwrap_err();
+      assert!(
+        matches!(commit_err, KvErr::Internal(ref msg) if msg.contains("injected shard wal err")),
+        "round {round} unexpected commit error: {commit_err:?}"
+      );
       obj.set_fail_shard_wal(None);
     } else {
       tx.commit(&[f0, f1], None).await.unwrap();

@@ -3,8 +3,8 @@
 use std::str::FromStr;
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal, SqlType,
-  jsonb_strip_nulls,
+  Datum, Error, JsonbDoc, JsonbKind, JsonbRef, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal,
+  SqlType, jsonb_strip_nulls,
 };
 
 /// Leading byte of an indexed binary JSONB document.
@@ -64,7 +64,8 @@ fn array_reader_rejects_unknown_flag_and_mismatched_payload() {
 
   let mut fixed = array_buffer(2, 1, 4, SqlType::Int4.type_id(), 1);
   fixed.extend_from_slice(&7_i32.to_le_bytes());
-  assert!(SqlArrayRef::from_bytes(&fixed).is_some());
+  let checked = SqlArrayRef::from_bytes(&fixed).expect("valid fixed array");
+  assert_eq!(checked.get_i32(0), Some(7));
 
   let mut width_mismatch = array_buffer(2, 1, 3, SqlType::Int4.type_id(), 1);
   width_mismatch.extend_from_slice(&[1, 2, 3]);
@@ -143,18 +144,30 @@ fn direct_jsonb_encoding_preserves_array_dimension() {
 fn builder_finish_detects_unwritten_slot() {
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, 2, false, 0).unwrap();
   builder.push_fixed_bytes(&1_i32.to_le_bytes()).unwrap();
-  assert!(builder.finish().is_err());
+  assert!(matches!(
+    builder.finish(),
+    Err(Error::InvalidParameter("array element count mismatch"))
+  ));
 }
 
 #[test]
 fn array_text_parser_reject_out_of_range_field_and_dimension() {
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{25:00:00}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{12:61:00}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Time, b"{12:00:61}").is_err());
-  assert!(SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={}").is_err());
-  assert!(
-    SqlArray::parse_pg_text(SqlType::Int4, b"[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={1}").is_err()
-  );
+  for bad_time in [b"{25:00:00}".as_slice(), b"{12:61:00}", b"{12:00:61}"] {
+    assert!(matches!(
+      SqlArray::parse_pg_text(SqlType::Time, bad_time),
+      Err(Error::InvalidText("invalid time array element"))
+    ));
+  }
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={}"),
+    Err(Error::InvalidText(
+      "non-empty array bounds cannot describe an empty literal"
+    ))
+  ));
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Int4, b"[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={1}"),
+    Err(Error::LimitExceeded("array exceeds maximum dimensionality"))
+  ));
 }
 
 #[test]
@@ -291,7 +304,10 @@ fn jsonb_nesting_at_limit_round_trip() {
   let deep_one = JsonbDoc::from_json_str(&nested_json_text(64, "1")).unwrap();
   let deep_two = JsonbDoc::from_json_str(&nested_json_text(64, "2")).unwrap();
 
-  assert!(JsonbRef::from_bytes(deep_one.as_bytes()).is_some());
+  assert_eq!(
+    JsonbRef::from_bytes(deep_one.as_bytes()),
+    Some(deep_one.as_ref())
+  );
   assert_eq!(
     jsonb_strip_nulls(deep_one.as_ref(), false).unwrap(),
     deep_one
@@ -307,12 +323,17 @@ fn jsonb_nesting_at_limit_round_trip() {
 #[test]
 fn jsonb_nesting_over_limit_is_rejected() {
   // Encoding refuses the 65th container level before any document exists.
-  assert!(JsonbDoc::from_json_str(&nested_json_text(65, "1")).is_err());
+  assert!(matches!(
+    JsonbDoc::from_json_str(&nested_json_text(65, "1")),
+    Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"))
+  ));
 
   // Binary validation accepts 64 containers and rejects the 65th.
   let mut at_limit = vec![JSONB_BIN_MAGIC];
   at_limit.extend_from_slice(&nested_jsonb_container(64));
-  assert!(JsonbRef::from_bytes(&at_limit).is_some());
+  let parsed = JsonbRef::from_bytes(&at_limit).expect("64 levels valid");
+  assert_eq!(parsed.kind(), JsonbKind::Array);
+  assert_eq!(parsed.array_len(), Some(1));
 
   let mut over_limit = vec![JSONB_BIN_MAGIC];
   over_limit.extend_from_slice(&nested_jsonb_container(65));

@@ -17,7 +17,7 @@ use hlc_clock::HlcTs;
 
 use super::DdlExecutor;
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   gc::SafePointPlane,
   job::AddColumnMode,
 };
@@ -365,7 +365,7 @@ pub(crate) async fn read_table_at<B: KvStore>(
 ) -> Result<Option<(TableMeta, TableExtList, u64)>> {
   let (org_id, db_id, schema_id, table_id) = id;
   let key = obj_key(org_id, db_id, schema_id, table_id);
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let raw = backend.get(&key, read_ts, deadline).await?;
   match raw {
     Some(bytes) => {
@@ -439,7 +439,7 @@ impl<B: KvStore, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     id: (u64, u64, u64, u64),
     budget: TimeoutBudget,
   ) -> Result<Option<(TableMeta, TableExtList)>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let Some((meta, ext_li, epoch)) = read_table_in_txn(txn, id, deadline).await? else {
       return Ok(None);
     };

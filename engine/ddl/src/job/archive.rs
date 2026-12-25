@@ -13,9 +13,7 @@ use super::{
   ARCHIVE_TAG, DdlJob, DdlJobState, DdlKind, DdlQueue, JobFence, RECORD_TAG_POS, active_key,
   add_col_ptr_key, prefix_range, shard_prefix,
 };
-use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations,
-};
+use crate::error::{Error, Result, commit_ddl_mutations, commit_ddl_txn_mutations};
 
 /// Row marker of the key-only archive time index.
 const ARCHIVE_INDEX_TAG: u8 = b'i';
@@ -73,7 +71,7 @@ impl<B: KvStore> DdlQueue<B> {
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
@@ -129,7 +127,7 @@ impl<B: KvStore> DdlQueue<B> {
   /// History payloads are never read on this path. Pruning is best-effort: a
   /// failed cleanup must not fail the archive that already committed.
   async fn prune_archive(&self, shard: u16, budget: TimeoutBudget) {
-    let Ok(deadline) = budget_deadline(budget) else {
+    let Ok(deadline) = budget.effective_deadline_checked() else {
       log::warn!("DDL archive pruning skipped: budget expired");
       return;
     };

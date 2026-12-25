@@ -316,6 +316,10 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
       self.inner.delete(key).await
     }
 
+    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+      self.inner.delete_if_version(key, expected_version).await
+    }
+
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
       self.inner.list_page(req).await
     }
@@ -566,13 +570,13 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
       Err(Error::Kv(_) | Error::Rel(_))
     ));
     lock_txn.rollback().await.expect("unlock");
-    assert!(
-      plane
-        .get_message(tid, acct_wide.account_id, msg_a.message_id)
-        .await
-        .expect("get")
-        .is_some()
-    );
+    let surviving_msg = plane
+      .get_message(tid, acct_wide.account_id, msg_a.message_id)
+      .await
+      .expect("get")
+      .expect("msg_a must survive locked delete");
+    assert_eq!(surviving_msg.message_id, msg_a.message_id);
+    assert_eq!(surviving_msg.storage_size_byte, msg_a.storage_size_byte);
     assert_eq!(
       plane
         .get_account(tid, acct_wide.account_id)
@@ -651,12 +655,12 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
     )
     .await
     .expect("restore att_b");
-    assert!(
-      plane
-        .get_attachment(tid, acct_wide.account_id, msg_b.message_id, 0)
-        .await
-        .expect("other attachment")
-        .is_some()
-    );
+    let intact_att = plane
+      .get_attachment(tid, acct_wide.account_id, msg_b.message_id, 0)
+      .await
+      .expect("other attachment")
+      .expect("msg_b attachment must remain intact");
+    assert_eq!(intact_att.file_name, "a2.bin");
+    assert_eq!(intact_att.size_byte, att_data2.len() as u64);
   });
 }

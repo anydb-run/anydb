@@ -51,6 +51,11 @@ pub enum ConsensusEvent {
     /// Committed log slot index of the configuration entry.
     slot: Slot,
   },
+  /// Committed internal gap-fill noop slot skipped without upper state-machine payload.
+  Skip {
+    /// Committed log slot index of the skipped noop entry.
+    slot: Slot,
+  },
   /// Installed peer snapshot covering log entries through `through` (inclusive).
   Snapshot {
     /// Highest log slot covered by `state_byte`.

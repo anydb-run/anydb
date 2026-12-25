@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::SqlDecimal;
+use anydb_base::{Error, SqlDecimal};
 
 #[test]
 fn zero_scale_compares_equal() {
@@ -70,11 +70,21 @@ fn wide_value_print_plain_decimal_without_scientific_notation() {
 
 #[test]
 fn from_str_rejects_underscore_and_unbounded_exponent() {
-  assert!(SqlDecimal::from_str("1_000").is_err());
-  assert!(SqlDecimal::from_str("1e1000000000").is_err());
-  assert!(SqlDecimal::from_str("1e999999999999999999999").is_err());
-  assert!(SqlDecimal::from_str("1e50").is_ok());
-  assert!(SqlDecimal::from_str("1e-40").is_ok());
+  for bad in ["1_000", "1e1000000000", "1e999999999999999999999"] {
+    assert!(
+      matches!(
+        SqlDecimal::from_str(bad),
+        Err(Error::NumericInvalid("invalid numeric literal"))
+      ),
+      "literal {bad:?}"
+    );
+  }
+  let p50 = SqlDecimal::from_str("1e50").expect("1e50 valid");
+  assert!(p50.is_finite());
+  assert_eq!(p50.scale(), Some(0));
+  let n40 = SqlDecimal::from_str("1e-40").expect("1e-40 valid");
+  assert!(n40.is_finite());
+  assert_eq!(n40.scale(), Some(40));
 }
 
 #[test]

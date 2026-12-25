@@ -447,8 +447,11 @@ fn parallel_join_limit_drop_releases_workers_for_next_job() -> TestResult {
     {
       let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut limited = build_exec(&cfg);
-      let first_chunk = limited.next_chunk(&mut ctx).await?;
-      assert!(first_chunk.is_some());
+      let first_chunk = limited
+        .next_chunk(&mut ctx)
+        .await?
+        .ok_or("expected first parallel join chunk")?;
+      assert!(first_chunk.row_len() > 0);
     }
     let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(client0);
     let mut retry = build_exec(&cfg);

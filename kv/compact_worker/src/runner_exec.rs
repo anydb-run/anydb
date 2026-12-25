@@ -9,7 +9,7 @@ use anydb_spi_compact::{
 use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond, PutMatch};
 use hio::time::{sleep, try_now_ms, try_wall_clock_ms};
 
-use crate::sst::{MergeStream, NoSpaceAcc, PartBuildOpts, PartOutcome, StreamCtx, sst_obj_key};
+use crate::sst::{MergeStream, PartBuildOpts, PartOutcome, StreamCtx, sst_obj_key};
 
 pub(crate) const CAS_RETRY_LIMIT: u32 = 16;
 const MAX_OUT_ID_RETRY: usize = 64;
@@ -342,7 +342,6 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
         retry_cas: opts.retry_cas,
         heartbeat_outputs: &flushed_li,
       };
-      let no_acc: Option<&mut NoSpaceAcc<'_>> = None;
       stream
         .next_part(
           store,
@@ -352,7 +351,6 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
             tier_cfg: None,
             max_output_bytes,
           },
-          no_acc,
         )
         .await
     };

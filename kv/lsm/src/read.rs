@@ -1,12 +1,14 @@
 //! Point SST reads, 64 KiB tail metadata coalescing, and hinted block loading.
 
-use core::ops::Deref;
+use core::{cell::RefCell, ops::Deref};
 
 use anydb_kv_format::{
   CompressionKind, DataBlock, EntryKind, FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFilterRef,
   SstFooter, SstIndexRef, SstMeta, peek_block_codec, slice_in_window,
 };
-use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, CacheHint, MAX_BLOCK_BYTE};
+use anydb_spi_cache::{
+  BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult, MAX_BLOCK_BYTE,
+};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_spi_type::ShardId;
 use hio_buf::AlignedBuf;
@@ -56,6 +58,118 @@ pub(crate) fn decode_index_slice<B: Deref<Target = [u8]>>(
   match slice {
     BlockSlice::Cached(block) => Ok(SstIndexRef::from_verified(block)?),
     BlockSlice::Bypass(raw) => Ok(SstIndexRef::decode_checked(raw)?),
+  }
+}
+
+struct TailFooterLoader<'a, O, C> {
+  obj: &'a O,
+  obj_key: &'a ObjKey,
+  shard: ShardId,
+  meta: &'a SstMeta,
+  footer_off: u64,
+  cache: &'a C,
+  raw_err: RefCell<Option<LsmErr>>,
+}
+
+impl<O: ObjStore, C: BlockCache> TailFooterLoader<'_, O, C> {
+  fn cache_tail_section(
+    &self,
+    tail_off: u64,
+    tail_bytes: &[u8],
+    section: (u64, u32, BlockKind),
+  ) -> CacheResult<()> {
+    let (sec_off, sec_len, kind) = section;
+    let sec_end = sec_off.saturating_add(u64::from(sec_len));
+    if sec_len == 0 || sec_len > MAX_BLOCK_BYTE || sec_off < tail_off || sec_end > self.footer_off {
+      return Ok(());
+    }
+    if let Some(slice) = slice_in_window(tail_bytes, tail_off, sec_off, sec_len) {
+      if kind == BlockKind::Filter
+        && let Err(fmt_err) = SstFilterRef::decode(slice)
+      {
+        *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
+        return Err(CacheErr::CorruptChecksum);
+      }
+      if kind == BlockKind::Index
+        && let Err(fmt_err) = SstIndexRef::decode_checked(slice)
+      {
+        *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
+        return Err(CacheErr::CorruptChecksum);
+      }
+      let key = BlockKey {
+        shard: self.shard,
+        sst_id: self.meta.sst_id,
+        block_off: sec_off,
+        block_len: sec_len,
+        kind,
+      };
+      let decision = self
+        .cache
+        .put(key, AlignedBuf::from_slice(slice), CacheHint::MetaHigh)?;
+      drop(decision);
+    }
+    Ok(())
+  }
+}
+
+impl<O: ObjStore, C: BlockCache> BlockLoader for TailFooterLoader<'_, O, C> {
+  async fn load(&self, _key: BlockKey) -> CacheResult<AlignedBuf> {
+    let tail_off = self
+      .meta
+      .size_byte
+      .saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
+    let tail_len = u32::try_from(self.meta.size_byte - tail_off).map_err(|_| {
+      let err = LsmErr::Obj(Box::from("sst tail window exceeds u32 range"));
+      *self.raw_err.borrow_mut() = Some(err);
+      CacheErr::InvalidKey
+    })?;
+    let tail_bytes = match self
+      .obj
+      .range_read(
+        self.obj_key,
+        RangeSpec {
+          off: tail_off,
+          len: tail_len,
+        },
+      )
+      .await
+    {
+      Ok(bytes) => bytes,
+      Err(obj_err) => {
+        let err = map_obj_err(obj_err);
+        let msg: Box<str> = err.to_string().into();
+        *self.raw_err.borrow_mut() = Some(err);
+        return Err(CacheErr::OriginUnavailable(msg));
+      }
+    };
+    if tail_bytes.len() != tail_len as usize {
+      let err = LsmErr::Obj(Box::from("short SST tail window read"));
+      *self.raw_err.borrow_mut() = Some(err);
+      return Err(CacheErr::OriginUnavailable(Box::from(
+        "short SST tail window read",
+      )));
+    }
+
+    let footer_slice = &tail_bytes[tail_bytes.len() - FOOTER_LEN..];
+    let footer = match SstFooter::decode(footer_slice) {
+      Ok(footer) => footer,
+      Err(fmt_err) => {
+        *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
+        return Err(CacheErr::CorruptChecksum);
+      }
+    };
+
+    self.cache_tail_section(
+      tail_off,
+      &tail_bytes,
+      (footer.filter_off, footer.filter_len, BlockKind::Filter),
+    )?;
+    self.cache_tail_section(
+      tail_off,
+      &tail_bytes,
+      (footer.index_off, footer.index_len, BlockKind::Index),
+    )?;
+    Ok(AlignedBuf::from_slice(footer_slice))
   }
 }
 
@@ -143,7 +257,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
   }
 
-  /// Decodes the SST footer, coalescing filter + index into one <= 64 KiB origin tail read on miss.
+  /// Decodes the SST footer, coalescing concurrent cold tail misses and populating filter + index.
   pub(crate) async fn fetch_footer(
     &self,
     obj_key: &ObjKey,
@@ -161,94 +275,30 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       block_len: FOOTER_LEN as u32,
       kind: BlockKind::Meta,
     };
-    if let Some(cached) = self
+    let loader = TailFooterLoader {
+      obj: &self.inner.obj,
+      obj_key,
+      shard,
+      meta,
+      footer_off,
+      cache: &self.inner.cache,
+      raw_err: RefCell::new(None),
+    };
+    let block = match self
       .inner
       .cache
-      .get(footer_key)
+      .get_or_load(footer_key, &loader, CacheHint::MetaHigh)
       .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?
     {
-      return Ok(SstFooter::decode(&cached)?);
-    }
-
-    let tail_off = meta
-      .size_byte
-      .saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
-    let tail_len = u32::try_from(meta.size_byte - tail_off)
-      .map_err(|_| LsmErr::Obj(Box::from("sst tail window exceeds u32 range")))?;
-    let tail_bytes = self
-      .inner
-      .obj
-      .range_read(
-        obj_key,
-        RangeSpec {
-          off: tail_off,
-          len: tail_len,
-        },
-      )
-      .await
-      .map_err(map_obj_err)?;
-    if tail_bytes.len() != tail_len as usize {
-      return Err(LsmErr::Obj(Box::from("short SST tail window read")));
-    }
-
-    let footer_slice = &tail_bytes[tail_bytes.len() - FOOTER_LEN..];
-    let footer = SstFooter::decode(footer_slice)?;
-    let _ = self.inner.cache.put(
-      footer_key,
-      AlignedBuf::from_slice(footer_slice),
-      CacheHint::MetaHigh,
-    );
-    self
-      .cache_tail_section(
-        meta,
-        tail_off,
-        &tail_bytes,
-        (footer.filter_off, footer.filter_len, BlockKind::Filter),
-      )
-      .await;
-    self
-      .cache_tail_section(
-        meta,
-        tail_off,
-        &tail_bytes,
-        (footer.index_off, footer.index_len, BlockKind::Index),
-      )
-      .await;
-    Ok(footer)
-  }
-
-  async fn cache_tail_section(
-    &self,
-    meta: &SstMeta,
-    tail_off: u64,
-    tail_bytes: &[u8],
-    section: (u64, u32, BlockKind),
-  ) {
-    let (sec_off, sec_len, kind) = section;
-    let sec_end = sec_off.saturating_add(u64::from(sec_len));
-    if sec_len == 0 || sec_len > MAX_BLOCK_BYTE || sec_off < tail_off || sec_end > meta.size_byte {
-      return;
-    }
-    if let Some(slice) = slice_in_window(tail_bytes, tail_off, sec_off, sec_len) {
-      if kind == BlockKind::Filter && SstFilterRef::decode(slice).is_err() {
-        return;
+      Ok(block) => block,
+      Err(cache_err) => {
+        if let Some(raw_err) = loader.raw_err.borrow_mut().take() {
+          return Err(raw_err);
+        }
+        return Err(LsmErr::Cache(cache_err.to_string().into()));
       }
-      if kind == BlockKind::Index && SstIndexRef::decode_checked(slice).is_err() {
-        return;
-      }
-      let key = BlockKey {
-        shard: ShardId::new(self.inner.cfg.shard_id),
-        sst_id: meta.sst_id,
-        block_off: sec_off,
-        block_len: sec_len,
-        kind,
-      };
-      let _ = self
-        .inner
-        .cache
-        .put(key, AlignedBuf::from_slice(slice), CacheHint::MetaHigh);
-    }
+    };
+    Ok(SstFooter::decode(&block)?)
   }
 
   pub(crate) async fn fetch_block(

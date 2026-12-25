@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  fmt::Display,
   future::{Future, pending},
   mem,
   slice::from_ref,
@@ -31,13 +32,13 @@ use anydb_worker_trigger::{
 use hio::{Either, select};
 use hio_exec::sleep;
 
+#[cfg(feature = "role-sql")]
+use crate::worker::WorkerdCore;
 use crate::{
   admin::http::{DeployReply, DeployReq, DeployRx},
   worker_deploy::WorkerDeployService,
   worker_host::HostOpGate,
 };
-#[cfg(feature = "role-sql")]
-use crate::{worker::WorkerdCore, worker_host::install_next_host_gate};
 
 /// In-flight host operation gate used to drain cancelled cores before rebuild.
 pub trait CoreOpGate {
@@ -134,14 +135,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerCoreFact
 
   fn build(&self) -> WorkerResult<(Self::Core, Rc<Self::Gate>)> {
     let gate = Rc::new(HostOpGate::default());
-    install_next_host_gate(Rc::clone(&gate));
     let core = WorkerdCore::new(
       Rc::clone(&self.engine),
       self.obj.clone(),
-      &[],
-      &[],
       self.memory_budget,
       self.max_workers,
+      Rc::clone(&gate),
     )?;
     Ok((core, gate))
   }
@@ -222,7 +221,8 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
   WorkerdInvoker<B, O, F>
 {
   async fn borrow_core(&self) -> Result<SlotGuard<'_, F>, String> {
-    let mut guard = match mem::replace(&mut *self.core.borrow_mut(), CoreSlot::Busy) {
+    let slot = mem::replace(&mut *self.core.borrow_mut(), CoreSlot::Busy);
+    let mut guard = match slot {
       CoreSlot::Ready { core, gate } => {
         return Ok(SlotGuard {
           slot: &self.core,
@@ -365,9 +365,11 @@ fn err_state(msg: &str) -> WorkerErr {
   WorkerErr::InvalidState(Box::from(msg))
 }
 
+type SharedInvoker<B, O, F> = Option<Rc<WorkerdInvoker<B, O, F>>>;
+
 struct RuntimeRef<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>(
   B,
-  Option<Rc<WorkerdInvoker<B, O, F>>>,
+  SharedInvoker<B, O, F>,
 );
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory> Clone
@@ -435,7 +437,7 @@ pub struct WorkerdRuntime<
   F: WorkerCoreFactory,
 > {
   backend: B,
-  invoker: Option<Rc<WorkerdInvoker<B, O, F>>>,
+  invoker: SharedInvoker<B, O, F>,
   cron: Option<CronSched<B, O, F>>,
   dispatcher: Option<TriggerDisp<B, O, F>>,
   outbox_probe: Option<KvTriggerOutbox<B>>,
@@ -487,7 +489,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static>
   }
 }
 
-fn retry_due(err: impl core::fmt::Display, now_ms: u64, delay_ms: u64) -> (bool, Option<u64>) {
+fn retry_due(err: impl Display, now_ms: u64, delay_ms: u64) -> (bool, Option<u64>) {
   log::debug!("anydbd: worker runtime poll failed: {err}");
   (false, Some(now_ms.saturating_add(delay_ms)))
 }

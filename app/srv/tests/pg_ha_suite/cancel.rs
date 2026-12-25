@@ -48,10 +48,7 @@ fn cross_node_wire_cancel_verifies_secret_and_sheds_flood() -> TestResult {
       })
       .await;
       cancel?;
-      assert!(
-        query.is_ok(),
-        "a forged wire secret must never abort a session: {query:?}"
-      );
+      query.map_err(|err| format!("a forged wire secret must never abort a session: {err}"))?;
       // Exhaust the per-source window. Every request waits for the peer to
       // close its cancel connection, so all 48 are counted before the next.
       for _ in 0..48 {
@@ -68,10 +65,7 @@ fn cross_node_wire_cancel_verifies_secret_and_sheds_flood() -> TestResult {
       })
       .await;
       cancel?;
-      assert!(
-        query.is_ok(),
-        "the rate-limited cancel must not reach the owner: {query:?}"
-      );
+      query.map_err(|err| format!("the rate-limited cancel must not reach the owner: {err}"))?;
       client_a.close().await;
       cluster.a.stop.trigger();
       cluster.b.stop.trigger();
@@ -108,10 +102,7 @@ fn invalid_wire_cancel_pid_is_ignored() -> TestResult {
       })
       .await;
       cancel?;
-      assert!(
-        query.is_ok(),
-        "invalid wire pids must never abort a session: {query:?}"
-      );
+      query.map_err(|err| format!("invalid wire pids must never abort a session: {err}"))?;
       cluster.a.stop.trigger();
       cluster.b.stop.trigger();
       cluster.a.admin_stop.trigger();

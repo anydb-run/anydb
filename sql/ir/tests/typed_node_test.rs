@@ -79,7 +79,13 @@ fn hierarchy_clause_keeps_prior_and_sibling_keys_typed() {
   };
   let hierarchy = query.hierarchy.as_deref().expect("typed hierarchy");
   assert!(hierarchy.nocycle);
-  assert!(hierarchy.start_with.is_some());
+  assert_eq!(
+    hierarchy.start_with.as_deref(),
+    Some(&IrExpr::IsNull {
+      expr: Box::new(col("manager_id")),
+      negated: true,
+    })
+  );
   assert!(query.sibling_order);
   assert_eq!(query.order_by_li.len(), 1);
   assert_eq!(prior.into_expr(), col("manager_id"));

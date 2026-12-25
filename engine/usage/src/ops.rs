@@ -15,7 +15,7 @@ use crate::{
     GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
     decode_usage_rollup_row, encode_usage_rollup_row, month_end_hour, usage_rollup_key,
   },
-  kv::{TxnMutation, budget_deadline, map_kv_err},
+  kv::{TxnMutation, map_kv_err},
   summary::{
     DbSummary, MonthSummary, OrgSpaceSummary, UserSpaceSummary, month_chain, settle_idle_month,
   },
@@ -65,7 +65,7 @@ pub(crate) async fn read_many_txn<T: KvTxn>(
   if key_li.is_empty() {
     return Ok(HashMap::default());
   }
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   let val_li = txn
     .batch_get(&ref_li, deadline)
@@ -479,7 +479,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       GRANULARITY_META_EXTRA,
       0,
     );
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val_li = backend
       .batch_get(&[base_key.as_slice(), extra_key.as_slice()], None, deadline)
       .await
@@ -539,7 +539,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       GRANULARITY_META_EXTRA,
       0,
     );
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val_li = backend
       .batch_get(&[base_key.as_slice(), extra_key.as_slice()], None, deadline)
       .await
@@ -583,7 +583,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       GRANULARITY_META_EXTRA,
       0,
     );
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val_li = backend
       .batch_get(&[base_key.as_slice(), extra_key.as_slice()], None, deadline)
       .await
@@ -633,7 +633,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       GRANULARITY_MONTH + 1,
       u64::from(month),
     );
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val_li = backend
       .batch_get(&[base_key.as_slice(), extra_key.as_slice()], None, deadline)
       .await
@@ -689,7 +689,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       GRANULARITY_MONTH + 1,
       u64::from(month),
     );
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val_li = backend
       .batch_get(&[base_key.as_slice(), extra_key.as_slice()], None, deadline)
       .await

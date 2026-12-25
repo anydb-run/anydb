@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, SqlType};
-use anydb_index::{Handle, IndexEntry, IndexSpec, Row, ScalarValue};
+use anydb_index::{Error, Handle, IndexEntry, IndexSpec, Row, ScalarValue};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -48,17 +48,16 @@ fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResu
 
   let mut corrupt_val = entry.value.clone();
   corrupt_val[0] = 0x7f;
-  assert!(
-    spec
-      .decode_covering_bytes_into(
-        &entry.key,
-        &corrupt_val,
-        (&[0], &[]),
-        &mut key_buf,
-        &mut inc_buf
-      )
-      .is_err()
-  );
+  assert!(matches!(
+    spec.decode_covering_bytes_into(
+      &entry.key,
+      &corrupt_val,
+      (&[0], &[]),
+      &mut key_buf,
+      &mut inc_buf
+    ),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }
 
@@ -99,17 +98,16 @@ fn selective_decode_handles_unique_nulls_common_handle_and_scoped() -> TestResul
     key: e1.key.clone(),
     value: e1.value[..e1.value.len() - 1].to_vec(),
   };
-  assert!(
-    spec
-      .decode_covering_bytes_into(
-        &truncated.key,
-        &truncated.value,
-        (&[0], &[0]),
-        &mut key_buf,
-        &mut inc_buf,
-      )
-      .is_err()
-  );
+  assert!(matches!(
+    spec.decode_covering_bytes_into(
+      &truncated.key,
+      &truncated.value,
+      (&[0], &[0]),
+      &mut key_buf,
+      &mut inc_buf,
+    ),
+    Err(Error::CorruptEntry(_) | Error::Tuple(_))
+  ));
   Ok(())
 }
 

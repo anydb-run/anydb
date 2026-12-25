@@ -42,7 +42,7 @@ type CdcCacheMap = Rc<RefCell<HashMap<ShardId, CdcCacheEntry>>>;
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`] and durable 2PC participant logs.
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
   pub(crate) mgr: Rc<ShardMgr<O, D>>,
-  clock: Option<Rc<HlcClock<W>>>,
+  clock: Rc<HlcClock<W>>,
   clock_override: Option<Rc<Cell<u64>>>,
   pub(crate) pess_locks: PessLockMgr,
   cdc_cache_map: CdcCacheMap,
@@ -52,7 +52,7 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
   fn clone(&self) -> Self {
     Self {
       mgr: Rc::clone(&self.mgr),
-      clock: self.clock.as_ref().map(Rc::clone),
+      clock: Rc::clone(&self.clock),
       clock_override: self.clock_override.as_ref().map(Rc::clone),
       pess_locks: self.pess_locks.clone(),
       cdc_cache_map: Rc::clone(&self.cdc_cache_map),
@@ -60,28 +60,22 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
   }
 }
 
-impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
-  fn from_clock(mgr: Rc<ShardMgr<O, D>>, clock: Option<Rc<HlcClock<W>>>) -> Self {
-    Self {
-      mgr,
-      clock,
-      clock_override: None,
-      pess_locks: PessLockMgr::new(),
-      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
-    }
-  }
-}
-
-impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
+impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
   /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
   pub fn try_new(mgr: Rc<ShardMgr<O, D>>) -> Result<Self, KvRpcErr> {
     let clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS)
       .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
-    Ok(Self::from_clock(mgr, Some(Rc::new(clock))))
+    Ok(Self {
+      mgr,
+      clock: Rc::new(clock),
+      clock_override: None,
+      pess_locks: PessLockMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
+    })
   }
 }
 
-impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
+impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   /// Wraps a shard manager with an explicit HLC clock and shared logical clock reading.
   pub fn with_clock(
     mgr: Rc<ShardMgr<O, D>>,
@@ -90,18 +84,15 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   ) -> Self {
     Self {
       mgr,
-      clock: Some(clock),
+      clock,
       clock_override: Some(Rc::clone(&now_ms)),
       pess_locks: PessLockMgr::with_clock(PessLockClock::Custom(now_ms)),
       cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
     }
   }
 
-  pub(crate) fn clock(&self) -> Result<&HlcClock<W>, KvRpcErr> {
-    self
-      .clock
-      .as_deref()
-      .ok_or_else(|| KvRpcErr::Internal("system HLC clock unavailable".into()))
+  pub(crate) fn clock(&self) -> &HlcClock<W> {
+    &self.clock
   }
 
   fn cdc_cache_for(&self, shard: ShardId) -> Rc<RefCell<ShardWalCdcCache>> {
@@ -199,7 +190,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   }
 }
 
-impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKvStore<O, D, W> {
+impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
+  for ShardKvStore<O, D, W>
+{
   async fn get(
     &self,
     shard: ShardId,
@@ -296,7 +289,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     let engine = self.engine_for(shard, epoch)?;
     let res = participant_commit(
       &engine,
-      self.clock()?,
+      self.clock(),
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       HlcTs::new(req.commit_ms, req.commit_log),
@@ -337,7 +330,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
       .await
       .map_err(map_kv_to_rpc_err)?;
     let hlc_now_ms = self
-      .clock()?
+      .clock()
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
       .physical_ms;
@@ -397,7 +390,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     };
     participant_unlock(
       &engine,
-      self.clock()?,
+      self.clock(),
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       &req.key_li,

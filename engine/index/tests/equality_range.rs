@@ -68,12 +68,14 @@ fn equality_range_covers_only_the_probe_prefix() -> TestResult {
 #[test]
 fn equality_probe_rejects_empty_width_and_returns_none_for_null() -> TestResult {
   let spec = composite_spec();
-  assert!(spec.equality_prefix(&[]).is_err());
-  assert!(
-    spec
-      .equality_prefix(&[Datum::Int8(1), Datum::Text("a"), Datum::Int8(2)])
-      .is_err()
-  );
+  assert!(matches!(
+    spec.equality_prefix(&[]),
+    Err(Error::InvalidSpec(_))
+  ));
+  assert!(matches!(
+    spec.equality_prefix(&[Datum::Int8(1), Datum::Text("a"), Datum::Int8(2)]),
+    Err(Error::InvalidSpec(_))
+  ));
   assert!(spec.equality_prefix(&[Datum::Null])?.is_none());
   assert!(
     spec

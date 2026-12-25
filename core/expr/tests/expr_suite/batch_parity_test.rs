@@ -3,7 +3,7 @@
 
 use anydb_base::{ColumnView, Datum};
 use anydb_expr::{
-  BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch_mask,
+  BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch_mask,
   eval_batch_project_into, eval_row,
 };
 use proptest::prelude::*;
@@ -151,7 +151,7 @@ proptest! {
     let mut sink = OwnedSink::default();
     let actual = eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink);
     if scalar_failed {
-      prop_assert!(actual.is_err());
+      prop_assert!(matches!(actual, Err(Error::NumericOutOfRange(_))));
     } else {
       prop_assert!(actual.expect("projection"));
       prop_assert_eq!(sink.value_li, expected);
@@ -173,7 +173,10 @@ fn projection_checks_overflow() {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let mut sink = OwnedSink::default();
-  assert!(eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink).is_err());
+  assert!(matches!(
+    eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink),
+    Err(Error::NumericOutOfRange(_))
+  ));
 }
 
 #[test]

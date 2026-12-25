@@ -108,6 +108,16 @@ impl AutoIdErr {
   }
 }
 
+impl From<BaseError> for AutoIdErr {
+  #[inline]
+  fn from(err: BaseError) -> Self {
+    match err {
+      BaseError::Timeout(kind) => Self::Timeout(kind),
+      _ => Self::Timeout(TimeoutKind::Statement),
+    }
+  }
+}
+
 impl From<AutoIdErr> for BaseError {
   fn from(err: AutoIdErr) -> Self {
     match err {

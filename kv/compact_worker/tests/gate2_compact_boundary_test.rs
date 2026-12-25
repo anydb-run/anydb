@@ -148,30 +148,16 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
       .unwrap();
     assert_eq!(exact_grace.deleted_sst_li, vec![SstId(8), SstId(10)]);
     assert_eq!(exact_grace.kept_cnt, 7);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(2)).unwrap())
-        .await
-        .is_ok()
-    );
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(3)).unwrap())
-        .await
-        .is_ok()
-    );
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(6)).unwrap())
-        .await
-        .is_ok()
-    );
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(7)).unwrap())
-        .await
-        .is_ok()
-    );
+    for keep_id in [2_u64, 3, 6, 7] {
+      assert_eq!(
+        obj
+          .head(&sst_obj_key(scope, SstId(keep_id)).unwrap())
+          .await
+          .unwrap()
+          .size_byte,
+        empty_sst.len() as u64
+      );
+    }
   });
 }
 
@@ -396,12 +382,10 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
       .unwrap();
     assert_eq!(sweep2.deleted_sst_li, vec![SstId(1), SstId(2)]);
     assert_eq!(sweep2.kept_cnt, 1);
-    assert!(
-      obj
-        .head(&sst_obj_key(scope, SstId(10)).unwrap())
-        .await
-        .is_ok()
-    );
+    let key10 = sst_obj_key(scope, SstId(10)).unwrap();
+    let meta10 = obj.head(&key10).await.unwrap();
+    assert_eq!(meta10.key, key10);
+    assert!(meta10.size_byte > 0);
   });
 }
 

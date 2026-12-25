@@ -354,11 +354,17 @@ async fn default_source_answers_a_hostless_or_unknown_request() -> Result<(), Er
   // A client that sends no SNI extension must reach the default certificate
   // instead of being rejected before the fallback runs.
   assert!(
-    table.load(None).await?.is_some(),
+    matches!(
+      table.load(None).await?,
+      Some(TlsSource::Der { ref cert, ref key }) if cert == &mat.cert_der && key == &mat.key_der
+    ),
     "a host-less request must fall back to the default certificate"
   );
   assert!(
-    table.load(Some("unknown.org.local")).await?.is_some(),
+    matches!(
+      table.load(Some("unknown.org.local")).await?,
+      Some(TlsSource::Der { ref cert, ref key }) if cert == &mat.cert_der && key == &mat.key_der
+    ),
     "an unknown host must fall back to the default certificate"
   );
   Ok(())

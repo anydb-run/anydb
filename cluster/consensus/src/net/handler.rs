@@ -391,7 +391,8 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
     matches!(env.msg, Msg::Heartbeat { .. } | Msg::CatchUpReq { .. }) && {
       let rep = inner.replica.borrow();
       !matches!(rep.committed_cfg().phase, VoterPhase::Joint { .. })
-        && rep.comm_peer_li().iter().all(|p| rep.is_voter(*p))
+        && inner.peers.borrow().keys().all(|p| rep.is_voter(*p))
+        && rep.is_voter(inner.self_id)
     };
   let permit = if can_bypass_blocking_permit {
     inner.try_acquire_persist_permit()

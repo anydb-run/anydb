@@ -178,7 +178,7 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     let k_s1 = s1.row_key(&h1);
     let ks0 = scoped.codec().id();
     let v_s1 = encode_row_xmin(&text_row(1, "s1"), 11, RowKeyAad::new(ks0, &k_s1))?;
-    assert!(RowV2::parse(&v_s1, RowKeyAad::new(ks0, &k_s1)).is_ok());
+    assert_eq!(RowV2::parse(&v_s1, RowKeyAad::new(ks0, &k_s1))?.extra(), 11);
     let ks1 = KeyspaceId::new(ks0.get() + 1)?;
     assert_checksum_err(
       s1.decode(&v_s1, &proj, RowKeyAad::new(ks1, &k_s1)),

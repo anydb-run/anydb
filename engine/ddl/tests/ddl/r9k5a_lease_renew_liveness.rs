@@ -75,10 +75,11 @@ fn r9k5a_live_table_lock_validates_renews_and_releases() -> TestResult {
       LeaseOwnerId::new([8; 16]),
       DEFAULT_DDL_LEASE_MS,
     )?;
-    assert!(
-      peer.try_table_lease(1, DB_ID, 10, budget).await?.is_some(),
-      "a released table lock must be reclaimable"
-    );
+    let reclaimed = peer
+      .try_table_lease(1, DB_ID, 10, budget)
+      .await?
+      .expect("a released table lock must be reclaimable");
+    reclaimed.validate(budget).await?;
     Ok(())
   })
 }

@@ -8,17 +8,22 @@ use anydb_spi_type::{ColId, Datum, IndexId, TableId};
 use crate::{
   cdc::CdcBuf,
   error::{RelErr, RelResult},
-  row::{Handle, IndexRange},
+  row::{Handle, IndexRange, ShardKey},
   txn::RelTxn,
 };
 
 /// Secondary index point and range lookup capability layered over [`RelTxn`].
 pub trait RelIndex {
-  /// Looks up all row handles matching `key_li` on `index`.
+  /// Looks up all row handles matching `key_li` on `index` within explicit `shard`.
+  ///
+  /// Callers must pass the authoritative shard (`ShardKey::empty()` for non-colocated tables
+  /// and the partition shard for colocated tables); implementations must not maintain a mutable
+  /// shard registry or silently fall back to an empty shard guess on colocated tables.
   fn lookup<T: RelTxn>(
     &self,
     txn: &T,
     table: TableId,
+    shard: &ShardKey,
     index: IndexId,
     key_li: &[Datum<'_>],
   ) -> impl Future<Output = RelResult<Vec<Handle>>>;

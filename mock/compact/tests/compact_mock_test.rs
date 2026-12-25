@@ -1,8 +1,4 @@
-use std::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use std::{cell::Cell, future::Future, rc::Rc};
 
 use anydb_mock_compact::{MockCompactFault, MockCompactScheduler, conformance};
 use anydb_spi_compact::{
@@ -10,18 +6,21 @@ use anydb_spi_compact::{
   GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, ShardId};
-use hio_exec::join;
+use hio_exec::{CoreContext, join};
 
-fn drive<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  for _ in 0..64 {
-    if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
-      return val;
-    }
-  }
-  panic!("future did not resolve");
+fn drive<F>(fut: F) -> F::Output
+where
+  F: Future + 'static,
+  F::Output: 'static,
+{
+  let ctx = CoreContext::new();
+  let slot: Rc<Cell<Option<F::Output>>> = Rc::new(Cell::new(None));
+  let out = Rc::clone(&slot);
+  let _handle = ctx.spawn(async move {
+    out.set(Some(fut.await));
+  });
+  let _ = ctx.drive_until_idle();
+  slot.take().expect("future did not resolve")
 }
 
 fn fence(epoch: u64, manifest_ver: u64, min_l0_ulid_ms: u64) -> CompactionManifestFence {

@@ -464,7 +464,12 @@ fn order_siblings_without_connect_by_is_rejected() {
     offset: None,
     locking_li: Vec::new(),
   }));
-  assert!(try_bind_stmt(&table_li, &stmt).is_err());
+  assert!(matches!(
+    try_bind_stmt(&table_li, &stmt),
+    Err(PlanError::Unsupported(
+      "ORDER SIBLINGS BY requires a CONNECT BY query"
+    ))
+  ));
 }
 
 #[test]
@@ -494,7 +499,12 @@ fn connect_by_pseudo_functions_reject_arguments() {
     nocycle: false,
   }));
   let stmt = IrStmt::Select(Box::new(query));
-  assert!(try_bind_stmt(&table_li, &stmt).is_err());
+  assert!(matches!(
+    try_bind_stmt(&table_li, &stmt),
+    Err(PlanError::Unsupported(
+      "CONNECT_BY_ISLEAF takes no arguments"
+    ))
+  ));
 }
 
 #[test]
@@ -529,7 +539,13 @@ fn merge_insert_value_count_must_match_the_target_columns() {
     returning_li: Vec::new(),
     returning_into_li: Vec::new(),
   };
-  assert!(try_bind_stmt(&table_li, &IrStmt::Merge(Box::new(merge))).is_err());
+  assert!(matches!(
+    try_bind_stmt(&table_li, &IrStmt::Merge(Box::new(merge))),
+    Err(PlanError::ColumnCount {
+      expected: 2,
+      found: 1,
+    })
+  ));
 }
 
 #[test]
@@ -676,7 +692,11 @@ fn insert_values_sequence_rows_use_one_carrier_per_row() {
   let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
     panic!("expected an insert root");
   };
-  assert!(insert.source_plan.is_some());
+  let source_plan = insert.source_plan.expect("multi-row VALUES source plan");
+  assert!(matches!(
+    plan.node(source_plan),
+    Some(PlanNode::SetOp { .. })
+  ));
 }
 
 #[test]

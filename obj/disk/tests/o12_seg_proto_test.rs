@@ -117,7 +117,7 @@ fn segment_frame_and_seal_ext_roundtrip() {
   assert_eq!(fh_dec.stream(), StreamClass::ColdRepack);
   assert_eq!(fh_dec.tier_id.get(), 3);
   assert_eq!(fh_dec.dict_id.get(), 77);
-  assert!(fh_dec.verify_record(key, payload).is_ok());
+  assert_eq!(fh_dec.verify_record(key, payload), Ok(()));
 
   let mut corrupt = payload.to_vec();
   corrupt[0] ^= 0x80;
@@ -180,13 +180,14 @@ fn segment_frame_and_seal_ext_roundtrip() {
   assert_eq!(sf_dec.live_count.get(), 5);
   assert_eq!(sf_dec.ext_len.get() as usize, ext_bytes.len());
   let seg_bytes = 1024 + 128 + 64 + 80 + ext_bytes.len() as u64 + 64;
-  assert!(sf_dec.validate_bounds(seg_bytes).is_ok());
+  let (meta_off, meta_len) = sf_dec.validate_bounds(seg_bytes).unwrap();
+  assert!(meta_off < seg_bytes && meta_len > 0);
 }
 
 #[test]
 fn raw_format_guard_blocks_all_foreign_and_dirty_disks() {
   let zeroed = vec![0u8; SUPERBLOCK_GUARD_SIZE];
-  assert!(verify_raw_volume_safe_to_format(&zeroed).is_ok());
+  assert_eq!(verify_raw_volume_safe_to_format(&zeroed), Ok(()));
 
   assert!(matches!(
     verify_raw_volume_safe_to_format(&zeroed[..4096]),

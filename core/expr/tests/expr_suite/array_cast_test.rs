@@ -72,8 +72,14 @@ fn array_cast_converts_the_element_type() -> Result<(), Error> {
 
 #[test]
 fn malformed_typed_array_literal_is_rejected() -> Result<(), Error> {
-  assert!(cast_array("{1,x}", SqlType::Int4Array).is_err());
-  assert!(cast_array("{1,2", SqlType::Int4Array).is_err());
+  assert!(matches!(
+    cast_array("{1,x}", SqlType::Int4Array),
+    Err(Error::InvalidText(_))
+  ));
+  assert!(matches!(
+    cast_array("{1,2", SqlType::Int4Array),
+    Err(Error::Base(_))
+  ));
   Ok(())
 }
 

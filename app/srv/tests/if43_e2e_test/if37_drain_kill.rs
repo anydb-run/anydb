@@ -37,7 +37,7 @@ use anydb_srv::{
 use hio::{current_net_core, spawn_local, time::sleep};
 use hio_chan::mpmc;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
-use hio_rpc::{CallOpts, RpcClient};
+use hio_rpc::{CallOpts, RpcClient, RpcErr};
 
 use crate::common::{
   RoleCfgOpts, WireSyncTuple, admin_token, assert_witness_members_unchanged, free_peer_block,
@@ -309,7 +309,13 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
 
       // 2. Old connection from before exit/kill must fail (0 old connections surviving).
       let old_conn_res = old_conn_11.unary_with_opts::<_, KvGetResp>(SVC_KV, M_GET, &KvGetReq { shard_id: target_sid, epoch: Some(old_epoch), key: k_target.clone() }, CallOpts::default().with_timeout(Duration::from_millis(800))).await;
-      assert!(old_conn_res.is_err(), "old connection must fail after exit/kill: {old_conn_res:?}");
+      assert!(
+        matches!(
+          old_conn_res,
+          Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Timeout)
+        ),
+        "old connection must fail after exit/kill: {old_conn_res:?}"
+      );
 
       // 3. Delayed old M_TOPO_ANNOUNCE with old_inc_11 must be rejected by witness.
       let w_ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 14))).expect("w ep");

@@ -26,7 +26,7 @@ use ihash::{HashMap, HashMapExt};
 
 use super::KvHnswIndex;
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   hnsw::codec::SEQ_TAG,
   key::Handle,
 };
@@ -163,7 +163,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// receive a monotonic auto-id node so a reused handle never revives a node a
   /// merge is cleaning.
   pub async fn bind_node(&mut self, handle: &Handle, budget: TimeoutBudget) -> Result<u64> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let ts = txn.start_ts();
     let _ = txn.rollback().await;
@@ -257,7 +257,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     let key = self.node_seq_key();
     for attempt in 0..ALLOC_RETRY_MAX {
       self.clear_observed();
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let start_ts = txn.start_ts();
       let seen = match self.get_row_at(&key, Some(start_ts), budget).await {
@@ -425,7 +425,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let val = self.backend.get(key, ts, deadline).await?;
     self.observe_one(key, val.as_deref());
     Ok(val)

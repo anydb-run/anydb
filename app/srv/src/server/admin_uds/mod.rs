@@ -4,7 +4,7 @@
 //! (challenge/HMAC-SHA256 node-key signed root password reset) matching
 //! `anydb_cli`'s local UDS protocol.
 
-use core::{cell::Cell, str, time::Duration};
+use core::{cell::Cell, future::Future, str, time::Duration};
 #[cfg(unix)]
 use std::{
   fs,
@@ -19,6 +19,8 @@ use std::{
 
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
+#[cfg(feature = "mail_send")]
+use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{
@@ -124,6 +126,80 @@ pub struct AdminUdsResponse {
   pub ok: bool,
   /// Human-readable status or error message.
   pub message: String,
+}
+
+/// Optional root `mail_cname_base` bootstrap parameters wired into `anydb init` (`ML10`).
+#[cfg(feature = "mail_send")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminMailInitCfg<O> {
+  /// Whether mail service configuration (`mail.nt`) is enabled for this node.
+  pub mail_enabled: bool,
+  /// Optional object store handle backing `MailPlane`.
+  pub obj: Option<O>,
+  /// Optional default root mail CNAME base domain (e.g. `dns.nt` `root_base`).
+  pub root_base: Option<String>,
+}
+
+trait PostInitHook {
+  fn validate(&self) -> Result<()>;
+  fn run(&self, now_ms: u64) -> impl Future<Output = Result<()>>;
+}
+
+#[derive(Clone, Copy)]
+struct NoPostInit;
+
+impl PostInitHook for NoPostInit {
+  fn validate(&self) -> Result<()> {
+    Ok(())
+  }
+
+  async fn run(&self, _now_ms: u64) -> Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "mail_send")]
+#[derive(Clone)]
+struct MailPostInit<B, O> {
+  backend: B,
+  cfg: AdminMailInitCfg<O>,
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + Clone, O: ObjStore> PostInitHook for MailPostInit<B, O> {
+  fn validate(&self) -> Result<()> {
+    let has_base = self
+      .cfg
+      .root_base
+      .as_deref()
+      .map(str::trim)
+      .is_some_and(|s| !s.is_empty());
+    if self.cfg.mail_enabled && has_base && self.cfg.obj.is_none() {
+      return Err(Error::Invalid(String::from(
+        "mail root base initialization requires a configured ObjStore backend",
+      )));
+    }
+    Ok(())
+  }
+
+  async fn run(&self, now_ms: u64) -> Result<()> {
+    let base = self
+      .cfg
+      .root_base
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    match (&self.cfg.obj, base) {
+      (Some(obj), Some(base_domain)) => {
+        crate::service::init_root_mail_base(self.backend.clone(), obj.clone(), base_domain, now_ms)
+          .await
+      }
+      (None, Some(_)) if self.cfg.mail_enabled => Err(Error::Invalid(String::from(
+        "mail root base initialization requires a configured ObjStore backend",
+      ))),
+      (None, Some(_)) | (_, None) => Ok(()),
+    }
+  }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -337,10 +413,11 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
   String::from_utf8(collected).map_err(|_| Error::Invalid(String::from("non-utf8 uds request")))
 }
 
-async fn process_admin_request<B: KvStore + Clone>(
+async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
   plane: &TenantPlane<B>,
   node_key_path: Option<&Path>,
   gate: &BootGate,
+  post_init: &P,
   expected_nonce: &str,
   expected_ts_ms: u64,
   req: AdminUdsRequest,
@@ -357,6 +434,12 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("admin_user and password must be non-empty"),
         };
       }
+      if let Err(err) = post_init.validate() {
+        return AdminUdsResponse {
+          ok: false,
+          message: err.to_string(),
+        };
+      }
       match bootstrap::init_cluster_bounded(
         plane,
         &admin_user,
@@ -367,6 +450,13 @@ async fn process_admin_request<B: KvStore + Clone>(
       .await
       {
         bootstrap::InitOutcome::Initialized(message) => {
+          let now_ms = current_epoch_ms().unwrap_or(expected_ts_ms);
+          if let Err(err) = post_init.run(now_ms).await {
+            return AdminUdsResponse {
+              ok: false,
+              message: format!("cluster initialized but root mail base init failed: {err}"),
+            };
+          }
           gate.mark_ready();
           AdminUdsResponse { ok: true, message }
         }
@@ -478,11 +568,12 @@ async fn process_admin_request<B: KvStore + Clone>(
   }
 }
 
-async fn handle_uds_client<B: KvStore + Clone>(
+async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   mut stream: UnixStream,
   plane: &TenantPlane<B>,
   node_key_path: Option<&Path>,
   gate: &BootGate,
+  post_init: &P,
 ) -> Result<()> {
   let nonce_hex = random_challenge_nonce()?;
   let ts_ms = current_epoch_ms()?;
@@ -497,7 +588,18 @@ async fn handle_uds_client<B: KvStore + Clone>(
 
   let req_line = read_line_uds(&mut stream).await?;
   let resp = match sonic_rs::from_str::<AdminUdsRequest>(req_line.trim()) {
-    Ok(req) => process_admin_request(plane, node_key_path, gate, &nonce_hex, ts_ms, req).await,
+    Ok(req) => {
+      process_admin_request(
+        plane,
+        node_key_path,
+        gate,
+        post_init,
+        &nonce_hex,
+        ts_ms,
+        req,
+      )
+      .await
+    }
     Err(err) => AdminUdsResponse {
       ok: false,
       message: format!("invalid admin request: {err}"),
@@ -519,6 +621,37 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
   node_key_path: Option<PathBuf>,
   gate: BootGate,
   stop: &Shutdown,
+) -> Result<()> {
+  spawn_admin_uds_inner(plane, socket_path, node_key_path, gate, stop, NoPostInit).await
+}
+
+/// Binds the strict `0600` local admin Unix socket with optional root `mail_cname_base` init (`ML10`).
+#[cfg(feature = "mail_send")]
+pub async fn spawn_admin_uds_task_with_mail<
+  B: KvStore + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
+  plane: Rc<TenantPlane<B>>,
+  socket_path: PathBuf,
+  node_key_path: Option<PathBuf>,
+  gate: BootGate,
+  stop: &Shutdown,
+  mail_init: AdminMailInitCfg<O>,
+) -> Result<()> {
+  let post_init = MailPostInit {
+    backend: plane.store().clone(),
+    cfg: mail_init,
+  };
+  spawn_admin_uds_inner(plane, socket_path, node_key_path, gate, stop, post_init).await
+}
+
+async fn spawn_admin_uds_inner<B: KvStore + Clone + 'static, P: PostInitHook + Clone + 'static>(
+  plane: Rc<TenantPlane<B>>,
+  socket_path: PathBuf,
+  node_key_path: Option<PathBuf>,
+  gate: BootGate,
+  stop: &Shutdown,
+  post_init: P,
 ) -> Result<()> {
   if let Some(parent) = socket_path.parent()
     && !parent.as_os_str().is_empty()
@@ -574,6 +707,7 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
           let client_key = node_key_path.clone();
           let client_gate = gate.clone();
           let client_stop = task_stop.clone();
+          let client_post_init = post_init.clone();
           if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             let _permit = permit;
             let _guard = guard;
@@ -586,7 +720,13 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
               client_stop.wait(),
               timeout(
                 ADMIN_UDS_CONN_TIMEOUT,
-                handle_uds_client(stream, &client_plane, client_key.as_deref(), &client_gate),
+                handle_uds_client(
+                  stream,
+                  &client_plane,
+                  client_key.as_deref(),
+                  &client_gate,
+                  &client_post_init,
+                ),
               ),
             )
             .await

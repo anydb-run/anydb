@@ -10,7 +10,7 @@ use anydb_spi_kv::KvStore;
 
 use crate::{
   codec::decode_table_version,
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   key::obj_key,
   model::TableMeta,
 };
@@ -58,7 +58,7 @@ pub async fn check_schema_fence<B: KvStore>(
   fence: &SchemaFence,
   budget: TimeoutBudget,
 ) -> Result<()> {
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let key = obj_key(
     fence.org_id.get(),
     fence.db_id.get(),

@@ -89,12 +89,15 @@ fn phrase_distance_zero_and_invalid_modifier() {
 
   for input in ["cat:Z", "cat:", "cat:AE"] {
     assert!(
-      to_tsquery(input, TsConfig::Simple).is_err(),
+      matches!(to_tsquery(input, TsConfig::Simple), Err(TsError::Syntax(_))),
       "accepted {input}"
     );
   }
   // A bare operand is not an implicit AND in PostgreSQL tsquery syntax.
-  assert!(to_tsquery("cat dog", TsConfig::Simple).is_err());
+  assert_eq!(
+    to_tsquery("cat dog", TsConfig::Simple),
+    Err(TsError::Syntax("trailing tsquery input"))
+  );
   // Whitespace-only input is the canonical empty query.
   assert_eq!(
     to_tsquery("   ", TsConfig::Simple).unwrap(),
@@ -189,9 +192,16 @@ fn concat_deduplicates_position_after_clamping() {
 
 #[test]
 fn vector_parse_rejects_stray_byte_after_a_position() {
-  assert!(TsVector::parse("'cat':1Z").is_err());
-  assert!(TsVector::parse("'cat':1AB").is_err());
-  assert!(TsVector::parse("'cat':1 'dog':2").is_ok());
+  assert_eq!(
+    TsVector::parse("'cat':1Z"),
+    Err(TsError::Syntax("unexpected byte after tsvector position"))
+  );
+  assert_eq!(
+    TsVector::parse("'cat':1AB"),
+    Err(TsError::Syntax("unexpected byte after tsvector position"))
+  );
+  let parsed = TsVector::parse("'cat':1 'dog':2").expect(ERROR_VECTOR);
+  assert_eq!(parsed.to_string(), "'cat':1 'dog':2");
 }
 
 #[test]
@@ -208,10 +218,11 @@ fn vector_parse_rejects_dangling_escape() {
       "accepted dangling escape {input:?}"
     );
   }
-  for input in [r"cat\a", r"cat\\"] {
+  for (input, expected_lexeme) in [(r"cat\a", "cata"), (r"cat\\", r"cat\")] {
+    let parsed = TsVector::parse(input).expect("valid escape");
     assert!(
-      TsVector::parse(input).is_ok(),
-      "rejected valid escape {input:?}"
+      parsed.contains(expected_lexeme),
+      "missing unescaped lexeme {expected_lexeme:?} for {input:?}"
     );
   }
 }
@@ -228,14 +239,20 @@ fn quoted_lexeme_escape_form_is_equivalent() {
   let doubled_query = to_tsquery("'don''t'", TsConfig::Simple).expect(ERROR_QUERY);
   assert_eq!(escaped_query, doubled_query);
 
-  assert!(TsVector::parse("'cat:1").is_err());
-  assert!(to_tsquery("'cat", TsConfig::Simple).is_err());
+  assert!(matches!(TsVector::parse("'cat:1"), Err(TsError::Syntax(_))));
+  assert!(matches!(
+    to_tsquery("'cat", TsConfig::Simple),
+    Err(TsError::Syntax(_))
+  ));
 }
 
 #[test]
 fn binary_codec_rejects_invalid_position() {
   let v2 = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'D', 0, 1, 0, 0];
-  assert!(TsVector::decode(&v2).is_err());
+  assert_eq!(
+    TsVector::decode(&v2),
+    Err(TsError::Corrupt("tsvector position out of range"))
+  );
 }
 
 #[test]
@@ -249,10 +266,16 @@ fn binary_codec_normalizes_unordered_position() {
 #[test]
 fn binary_codec_rejects_empty_lexeme_and_invalid_weight() {
   let empty_lexeme = [2_u8, 0, 0, 0, 1, 0, 0, 0, 0, b'D', 0, 0];
-  assert!(TsVector::decode(&empty_lexeme).is_err());
+  assert_eq!(
+    TsVector::decode(&empty_lexeme),
+    Err(TsError::Corrupt("empty tsvector lexeme"))
+  );
 
   let bad_weight = [2_u8, 0, 0, 0, 1, 0, 0, 0, 1, b'c', b'Z', 0, 0];
-  assert!(TsVector::decode(&bad_weight).is_err());
+  assert_eq!(
+    TsVector::decode(&bad_weight),
+    Err(TsError::Corrupt("invalid tsvector weight"))
+  );
 }
 
 #[test]
@@ -620,7 +643,7 @@ fn query_budget_applies_to_programmatic_trees() {
       .map(|idx| TsQuery::lexeme(&format!("w{idx}")))
       .collect(),
   );
-  assert!(within.check_budget().is_ok());
+  assert_eq!(within.check_budget(), Ok(()));
   let over = TsQuery::and_li(
     (0..3_000)
       .map(|idx| TsQuery::lexeme(&format!("w{idx}")))
@@ -638,6 +661,8 @@ fn setweight_rejects_invalid_weight() {
       "accepted weight {weight}"
     );
   }
-  assert!(vector.clone().setweight(b'a').is_ok());
-  assert!(vector.clone().setweight(b'D').is_ok());
+  let weighted_a = vector.clone().setweight(b'a').expect("lowercase weight");
+  assert_eq!(weighted_a.find("cat").expect("cat lexeme").weight(), b'A');
+  let weighted_d = vector.clone().setweight(b'D').expect("uppercase weight");
+  assert_eq!(weighted_d.find("cat").expect("cat lexeme").weight(), b'D');
 }

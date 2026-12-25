@@ -72,9 +72,15 @@ fn utc_ms(year: i16, month: i8, day: i8) -> u64 {
 #[test]
 fn identity_permission_matrix() {
   let plat = platform_identity(1);
-  assert!(plat.require_platform().is_ok());
-  assert!(plat.require_org_admin().is_ok());
-  assert!(plat.require_viewer().is_ok());
+  plat
+    .require_platform()
+    .expect("platform admin must pass require_platform");
+  plat
+    .require_org_admin()
+    .expect("platform admin must pass require_org_admin");
+  plat
+    .require_viewer()
+    .expect("platform admin must pass require_viewer");
   assert_eq!(
     plat.resolve_org(Some(OrgId::new(9))).unwrap(),
     OrgId::new(9)
@@ -85,8 +91,12 @@ fn identity_permission_matrix() {
     tenant.require_platform(),
     Err(Error::Forbidden(_))
   ));
-  assert!(tenant.require_org_admin().is_ok());
-  assert!(tenant.require_viewer().is_ok());
+  tenant
+    .require_org_admin()
+    .expect("tenant admin must pass require_org_admin");
+  tenant
+    .require_viewer()
+    .expect("tenant admin must pass require_viewer");
   assert_eq!(tenant.resolve_org(None).unwrap(), OrgId::new(7));
   assert!(matches!(
     tenant.resolve_org(Some(OrgId::new(8))),
@@ -98,7 +108,9 @@ fn identity_permission_matrix() {
     viewer.require_org_admin(),
     Err(Error::Forbidden(_))
   ));
-  assert!(viewer.require_viewer().is_ok());
+  viewer
+    .require_viewer()
+    .expect("viewer must pass require_viewer");
 
   let unprivileged = tenant_identity(7, CapMask::EMPTY);
   assert!(matches!(
@@ -217,7 +229,7 @@ fn org_db_user_and_grant_flow() {
       .await
       .expect("org page 1");
     assert_eq!(page1.item_li.len(), 1);
-    assert!(page1.next.is_some());
+    assert_eq!(page1.next, Some(page1.item_li[0].org_id));
     let page2 = plane
       .org_list_page(&plat, Some(page1.item_li[0].org_id), 10, budget())
       .await

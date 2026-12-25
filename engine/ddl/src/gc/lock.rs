@@ -10,7 +10,7 @@ use anydb_spi_kv::{KvStore, KvTxn};
 use ihash::HashMap;
 
 use super::GcQueue;
-use crate::error::{Error, Result, budget_deadline};
+use crate::error::{Error, Result};
 
 /// Caller-held `SYS_GC_LEASE` identity stamped on GC requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +257,7 @@ impl GcQueue {
     if stamp.lease_epoch == 0 {
       return Err(Error::LeaseLost);
     }
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = backend.begin(deadline).await?;
     let now_ts = hlc_to_tso_u64(txn.start_ts())?;
     let now_ms = tso_physical_ms(now_ts);

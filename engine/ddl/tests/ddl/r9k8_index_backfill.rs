@@ -311,9 +311,9 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
         state.scan_ts_li.len() > 1,
         "the test must observe more than one snapshot page"
       );
-      assert!(state.scan_ts_li[0].is_some());
+      let first_ts = state.scan_ts_li[0].expect("first backfill page must capture snapshot ts");
       assert!(
-        state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]),
+        state.scan_ts_li.iter().all(|ts| *ts == Some(first_ts)),
         "every backfill page must read one snapshot timestamp: {:?}",
         state.scan_ts_li
       );
@@ -427,8 +427,8 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
     let state = hook.state.borrow();
     assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
     assert!(state.scan_ts_li.len() >= 3);
-    assert!(state.scan_ts_li[0].is_some());
-    assert!(state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]));
+    let first_ts = state.scan_ts_li[0].expect("first GIN page must capture snapshot ts");
+    assert!(state.scan_ts_li.iter().all(|ts| *ts == Some(first_ts)));
     Ok(())
   })
 }
@@ -504,8 +504,8 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
       let state = hook.state.borrow();
       assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
       assert!(state.scan_ts_li.len() >= 3);
-      assert!(state.scan_ts_li[0].is_some());
-      assert!(state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]));
+      let first_ts = state.scan_ts_li[0].expect("first HNSW page must capture snapshot ts");
+      assert!(state.scan_ts_li.iter().all(|ts| *ts == Some(first_ts)));
     }
     let spec = KvHnsw {
       phys_table_id: report.meta.phys_table_id,

@@ -92,23 +92,27 @@ pub fn encode_mvcc_val(op: &WriteOp) -> Vec<u8> {
   encode_mvcc_val_with_source(op, 0)
 }
 
+/// Encodes an MVCC `Put` value slice directly without cloning into a temporary [`WriteOp`].
+pub fn encode_mvcc_put_slice(val: &[u8], txn_source: u8) -> Vec<u8> {
+  if txn_source == 0 {
+    let mut out = Vec::with_capacity(1 + val.len());
+    out.push(1);
+    out.extend_from_slice(val);
+    out
+  } else {
+    let mut out = Vec::with_capacity(2 + val.len());
+    out.push(3);
+    out.push(txn_source);
+    out.extend_from_slice(val);
+    out
+  }
+}
+
 /// Encodes an MVCC value payload preserving the low-byte `txn_source` anti-loop tag.
 pub fn encode_mvcc_val_with_source(op: &WriteOp, txn_source: u8) -> Vec<u8> {
   match (op, txn_source) {
-    (WriteOp::Put(val), 0) => {
-      let mut out = Vec::with_capacity(1 + val.len());
-      out.push(1);
-      out.extend_from_slice(val);
-      out
-    }
+    (WriteOp::Put(val), src) => encode_mvcc_put_slice(val, src),
     (WriteOp::Delete, 0) => vec![0],
-    (WriteOp::Put(val), src) => {
-      let mut out = Vec::with_capacity(2 + val.len());
-      out.push(3);
-      out.push(src);
-      out.extend_from_slice(val);
-      out
-    }
     (WriteOp::Delete, src) => vec![2, src],
   }
 }

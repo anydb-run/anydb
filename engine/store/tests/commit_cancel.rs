@@ -20,6 +20,15 @@ use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+fn assert_staged<T>(res: Result<T, Error>) {
+  assert!(matches!(
+    res,
+    Err(Error::Unsupported(
+      "transaction writes are already staged for commit"
+    ))
+  ));
+}
+
 /// Mock store wrapper that parks specific staging or commit calls on demand.
 #[derive(Clone)]
 struct PendCommitStore {
@@ -337,8 +346,8 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
     assert!(matches!(outcome, Either::Right(())));
 
     // Staged writes cannot accept new mutations or emit notices early.
-    assert!(txn.put(b"k-late", b"v-late").is_err());
-    assert!(txn.delete(b"k-ssi").is_err());
+    assert_staged(txn.put(b"k-late", b"v-late"));
+    assert_staged(txn.delete(b"k-ssi"));
     assert_eq!(txn.notice_li().len(), 1);
 
     pend.set(false);
@@ -382,8 +391,8 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
     .await;
     assert!(matches!(outcome, Either::Right(())));
 
-    assert!(txn.put(b"ddl-late", b"x").is_err());
-    assert!(txn.delete(b"ddl-k").is_err());
+    assert_staged(txn.put(b"ddl-late", b"x"));
+    assert_staged(txn.delete(b"ddl-k"));
     pend.set(false);
 
     let committed = txn
@@ -457,8 +466,8 @@ fn cancel_during_stage_lock_wait_retries_and_rolls_back_cleanly() -> TestResult 
     let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
     assert!(matches!(outcome, Either::Right(())));
 
-    assert!(txn.put(b"pw-late", b"x").is_err());
-    assert!(txn.delete(b"pw-k").is_err());
+    assert_staged(txn.put(b"pw-late", b"x"));
+    assert_staged(txn.delete(b"pw-k"));
     assert_eq!(txn.notice_li().len(), 1);
 
     pend.set(false);
@@ -543,23 +552,35 @@ fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult
     assert!(matches!(outcome, Either::Right(())));
 
     assert_eq!(txn.state_tag(), TxnStateTag::Failed);
-    assert!(txn.put(b"uc-k2", b"x").is_err());
-    assert!(txn.delete(b"uc-k").is_err());
+    assert!(matches!(
+      txn.put(b"uc-k2", b"x"),
+      Err(Error::InFailedTransaction)
+    ));
+    assert!(matches!(
+      txn.delete(b"uc-k"),
+      Err(Error::InFailedTransaction)
+    ));
     assert_eq!(txn.notice_li().len(), 1);
 
     pend.set(false);
     // Retrying commit or ddl_post_commit must fail without finish_read_only.
-    assert!(txn.commit().await.is_err());
-    assert!(
+    assert!(matches!(
+      txn.commit().await,
+      Err(Error::InFailedTransaction)
+    ));
+    assert!(matches!(
       txn
         .ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
-        .await
-        .is_err()
-    );
+        .await,
+      Err(Error::InFailedTransaction)
+    ));
     assert_eq!(txn.notice_li().len(), 1);
 
     // Rollback rejects blind rollback after commit was sent, clears local state and stays silent.
-    assert!(txn.rollback().await.is_err());
+    assert!(matches!(
+      txn.rollback().await,
+      Err(Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
+    ));
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert!(txn.notice_li().is_empty());
     assert!(txn.overlay().is_none_or(|overlay| overlay.is_empty()));
@@ -595,7 +616,7 @@ fn cancel_during_stage_lock_wait_preserves_delete_on_retry() -> TestResult {
     pend.set(true);
     let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
     assert!(matches!(outcome, Either::Right(())));
-    assert!(txn.put(b"del-k", b"resurrect").is_err());
+    assert_staged(txn.put(b"del-k", b"resurrect"));
 
     pend.set(false);
     let committed = txn.commit().await?;
@@ -677,7 +698,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     pend.set(true);
     let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
     assert!(matches!(outcome, Either::Right(())));
-    assert!(txn.put(b"fl-late", b"x").is_err());
+    assert_staged(txn.put(b"fl-late", b"x"));
 
     pend.set(false);
     let committed = txn.commit().await?;
@@ -703,7 +724,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     pend_ssi.set(true);
     let outcome_ssi = hio::select(txn_ssi.commit(), wait_flag(entered_ssi)).await;
     assert!(matches!(outcome_ssi, Either::Right(())));
-    assert!(txn_ssi.put(b"fl-ssi-late", b"x").is_err());
+    assert_staged(txn_ssi.put(b"fl-ssi-late", b"x"));
     pend_ssi.set(false);
     let committed_ssi = txn_ssi.commit().await?;
     assert!(committed_ssi.commit_ts > ssi_start_ts);

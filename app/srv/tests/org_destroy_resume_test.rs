@@ -20,7 +20,10 @@ use anydb_srv::{
   config,
   server::{
     self,
-    pg::{GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop},
+    pg::{
+      GC_RECOVERY_IDLE_MIN, OrgDestroyResumeGuard, next_gc_idle_delay, resume_org_destroy_loop,
+      spawn_org_destroy_resume_task,
+    },
   },
 };
 use anydb_tenant::TenantPlane;
@@ -430,6 +433,64 @@ fn pg_startup_resumes_five_db_tenant_with_task_id_one() -> TestResult {
         "expected database {db_id:?} to be dropped"
       );
     }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn explicit_resume_guard_deduplicates_concurrent_spawn_and_resets_after_completion() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let plane = TenantPlane::new(kv.clone())?;
+    let _root = plane.bootstrap_root(EngineMask::ALL).await?;
+    let parent = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "parent_guard", None)
+      .await?;
+    let parent_tid = TenantId::new(parent.tenant_id).ok_or("bad parent id")?;
+    let child = plane
+      .create_tenant(TenantId::ROOT, parent_tid, "child_guard", None)
+      .await?;
+    let _ = child.tenant_id;
+    let immediate = plane
+      .delete_tenant(TenantId::ROOT, parent_tid, true)
+      .await?;
+    assert!(!immediate);
+
+    let stop = Shutdown::new();
+    let guard_a = OrgDestroyResumeGuard::new();
+    let guard_b = OrgDestroyResumeGuard::new();
+
+    assert!(spawn_org_destroy_resume_task(
+      TenantPlane::new(kv.clone())?,
+      None::<Rc<EngineCtx<ScopedMemKvStore>>>,
+      &stop,
+      &guard_a,
+    ));
+    assert!(guard_a.is_active());
+    assert!(!spawn_org_destroy_resume_task(
+      TenantPlane::new(kv.clone())?,
+      None::<Rc<EngineCtx<ScopedMemKvStore>>>,
+      &stop,
+      &guard_a,
+    ));
+
+    // A separate explicit guard instance is independent (no process-wide thread_local coupling).
+    assert!(spawn_org_destroy_resume_task(
+      TenantPlane::new(kv)?,
+      None::<Rc<EngineCtx<ScopedMemKvStore>>>,
+      &stop,
+      &guard_b,
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while guard_a.is_active() || guard_b.is_active() {
+      assert!(Instant::now() < deadline, "resume guard did not release");
+      sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!has_pending_retire(&plane, parent_tid).await);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

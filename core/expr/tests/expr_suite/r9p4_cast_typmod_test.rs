@@ -74,7 +74,10 @@ fn r9p4_char_pads_and_truncates() {
 
 #[test]
 fn r9p4_explicit_narrowing_integer_overflow_errors() {
-  assert!(cast_int_mod(40_000, SqlType::Int2, -1).is_err());
+  assert!(matches!(
+    cast_int_mod(40_000, SqlType::Int2, -1),
+    Err(Error::NumericOutOfRange("arithmetic"))
+  ));
   assert_eq!(
     cast_int_mod(1, SqlType::Int2, -1).expect("fits").as_datum(),
     Datum::Int2(1)

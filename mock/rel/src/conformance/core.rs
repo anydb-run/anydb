@@ -292,6 +292,7 @@ pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
     .lookup(
       txn,
       target.table,
+      target.shard,
       target.unique_idx,
       &[target.existing_unique],
     )
@@ -306,6 +307,7 @@ pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
     .lookup(
       txn,
       target.table,
+      target.shard,
       target.non_unique_idx,
       &[target.existing_tag],
     )
@@ -390,6 +392,93 @@ pub async fn verify_rel_cdc<C: RelCdc>(
     check(
       buf.next_cursor() > after,
       "poll_into did not advance next_cursor after non-empty page",
+    )?;
+  }
+  Ok(())
+}
+
+/// Target fixture parameters for [`verify_rel_index_explicit_shard_lookup`].
+pub struct ExplicitShardLookupTarget<'a> {
+  /// Target colocated relational table identifier.
+  pub table: TableId,
+  /// Unique secondary index identifier to probe.
+  pub unique_idx: IndexId,
+  /// Target partition shard holding `expected_handle`.
+  pub target_shard: &'a ShardKey,
+  /// Neighbor shard that must remain isolated from `target_datum`.
+  pub other_shard: &'a ShardKey,
+  /// Unique index key datum stored under `target_shard`.
+  pub target_datum: Datum<'a>,
+  /// Expected row handle stored in `target_shard`.
+  pub expected_handle: &'a Handle,
+}
+
+/// Verifies [`RelIndex::lookup`] rejects empty shard keys on colocated tables, resolves committed
+/// rows on a fresh restarted reader without write history, isolates neighbor shards, and when
+/// `op_counters` `(get_cnt, scan_cnt)` telemetry is supplied issues exactly one KV get and zero scans.
+pub async fn verify_rel_index_explicit_shard_lookup<T: RelTxn, I: RelIndex>(
+  txn: &T,
+  restarted_reader: &I,
+  target: &ExplicitShardLookupTarget<'_>,
+  op_counters: Option<&dyn Fn() -> (usize, usize)>,
+) -> CoreResult<(), Box<str>> {
+  let empty_res = restarted_reader
+    .lookup(
+      txn,
+      target.table,
+      &ShardKey::empty(),
+      target.unique_idx,
+      core::slice::from_ref(&target.target_datum),
+    )
+    .await;
+  check(
+    matches!(empty_res, Err(RelErr::TypeMismatch(_))),
+    "colocated RelIndex::lookup with empty shard must return TypeMismatch",
+  )?;
+
+  let before_hit = op_counters.map(|f| f());
+  let hits = restarted_reader
+    .lookup(
+      txn,
+      target.table,
+      target.target_shard,
+      target.unique_idx,
+      core::slice::from_ref(&target.target_datum),
+    )
+    .await
+    .map_err(|err| format!("explicit shard lookup failed: {err}"))?;
+  check(
+    hits == vec![target.expected_handle.clone()],
+    "restarted explicit shard lookup missed committed handle",
+  )?;
+  if let (Some(f), Some((g0, s0))) = (op_counters, before_hit) {
+    let (g1, s1) = f();
+    check(
+      g1.saturating_sub(g0) == 1 && s1 == s0,
+      "unique explicit shard lookup did not execute in a single KV get with zero scans",
+    )?;
+  }
+
+  let before_miss = op_counters.map(|f| f());
+  let isolated = restarted_reader
+    .lookup(
+      txn,
+      target.table,
+      target.other_shard,
+      target.unique_idx,
+      core::slice::from_ref(&target.target_datum),
+    )
+    .await
+    .map_err(|err| format!("other shard isolation lookup failed: {err}"))?;
+  check(
+    isolated.is_empty(),
+    "lookup on neighbor shard leaked handle from target shard",
+  )?;
+  if let (Some(f), Some((g0, s0))) = (op_counters, before_miss) {
+    let (g1, s1) = f();
+    check(
+      g1.saturating_sub(g0) == 1 && s1 == s0,
+      "isolated shard miss lookup did not execute in a single KV get with zero scans",
     )?;
   }
   Ok(())

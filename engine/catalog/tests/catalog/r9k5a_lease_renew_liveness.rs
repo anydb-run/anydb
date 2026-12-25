@@ -189,26 +189,27 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
       )
       .await?
       .ok_or("node lease must be acquired")?;
-    assert!(
-      catalog
-        .renew_node_lease(
-          NodeLease {
-            node_id: node.node_id,
-            owner_id: owner,
-            expire_ts_ms: 0,
-            applied_control_ts: 1,
-            oldest_active_start_ts: 2,
-          },
-          ttl_ms,
-          budget,
-        )
-        .await?
-        .is_some()
-    );
+    let renewed_node = catalog
+      .renew_node_lease(
+        NodeLease {
+          node_id: node.node_id,
+          owner_id: owner,
+          expire_ts_ms: 0,
+          applied_control_ts: 1,
+          oldest_active_start_ts: 2,
+        },
+        ttl_ms,
+        budget,
+      )
+      .await?
+      .ok_or("live node lease must renew")?;
+    assert_eq!(renewed_node.node_id, node.node_id);
+    assert_eq!(renewed_node.owner_id, owner);
+    assert!(renewed_node.expire_ts_ms >= node.expire_ts_ms);
     assert!(catalog.release_node_lease(7, owner, budget).await?);
 
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 77);
-    catalog
+    let advisory = catalog
       .acquire_advisory_lock(
         1,
         2,
@@ -224,31 +225,33 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
       )
       .await?
       .ok_or("advisory lock must be acquired")?;
-    assert!(
-      catalog
-        .renew_advisory_lock(
-          1,
-          2,
-          AdvisoryLock {
-            owner_id: owner,
-            owner_kind: LeaseOwnerKind::Opaque,
-            expire_ts_ms: 0,
-            kind: id.kind,
-            lock_id: id.value,
-          },
-          ttl_ms,
-          budget,
-        )
-        .await?
-        .is_some()
-    );
+    let renewed_advisory = catalog
+      .renew_advisory_lock(
+        1,
+        2,
+        AdvisoryLock {
+          owner_id: owner,
+          owner_kind: LeaseOwnerKind::Opaque,
+          expire_ts_ms: 0,
+          kind: id.kind,
+          lock_id: id.value,
+        },
+        ttl_ms,
+        budget,
+      )
+      .await?
+      .ok_or("live advisory lock must renew")?;
+    assert_eq!(renewed_advisory.owner_id, owner);
+    assert_eq!(renewed_advisory.kind, id.kind);
+    assert_eq!(renewed_advisory.lock_id, id.value);
+    assert!(renewed_advisory.expire_ts_ms >= advisory.expire_ts_ms);
     assert!(
       catalog
         .release_advisory_lock(1, 2, id, owner, budget)
         .await?
     );
 
-    catalog
+    let sub = catalog
       .acquire_sub_lease(
         1,
         2,
@@ -262,22 +265,23 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
       )
       .await?
       .ok_or("sub lease must be acquired")?;
-    assert!(
-      catalog
-        .renew_sub_lease(
-          1,
-          2,
-          SubLease {
-            owner_id: owner,
-            expire_ts_ms: 0,
-            slot_id: 5,
-          },
-          ttl_ms,
-          budget,
-        )
-        .await?
-        .is_some()
-    );
+    let renewed_sub = catalog
+      .renew_sub_lease(
+        1,
+        2,
+        SubLease {
+          owner_id: owner,
+          expire_ts_ms: 0,
+          slot_id: 5,
+        },
+        ttl_ms,
+        budget,
+      )
+      .await?
+      .ok_or("live sub lease must renew")?;
+    assert_eq!(renewed_sub.owner_id, owner);
+    assert_eq!(renewed_sub.slot_id, 5);
+    assert!(renewed_sub.expire_ts_ms >= sub.expire_ts_ms);
     assert!(catalog.release_sub_lease(1, 2, 5, owner, budget).await?);
 
     Ok::<(), Box<dyn error::Error>>(())

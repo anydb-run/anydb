@@ -388,9 +388,10 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
       ]
     );
     assert!(report.meta.index(index_id).is_none());
-    assert!(report.gc_task_id.is_some());
+    let gc_task_id = report.gc_task_id.expect("drop_index must emit gc_task_id");
     let task_li = executor.gc_pending_li(TimeoutBudget::empty()).await?;
     assert_eq!(task_li.len(), 1);
+    assert_eq!(task_li[0].task_id, gc_task_id);
     let expected = index_range(report.meta.phys_table_id, 15);
     assert_eq!(
       task_li[0].range_li[0].0,

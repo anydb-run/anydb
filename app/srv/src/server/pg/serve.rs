@@ -40,6 +40,10 @@ use super::{
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::deploy_channel;
+#[cfg(not(feature = "mail_send"))]
+use crate::server::admin_uds::spawn_admin_uds_task;
+#[cfg(feature = "mail_send")]
+use crate::server::admin_uds::{AdminMailInitCfg, spawn_admin_uds_task_with_mail};
 #[cfg(any(feature = "role-compact", feature = "role-s3"))]
 use crate::server::node;
 #[cfg(any(
@@ -59,9 +63,7 @@ use crate::{
   error::{Error, Result},
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
-    admin_uds::{
-      BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher,
-    },
+    admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
     bootstrap::{ListenerHandle, ServerBootstrap, await_listener_li, finish_serve},
     generic::{ModuleListener, ModuleServiceMask, RealModuleListener, cluster_node_id},
     kv_adapter::NodeKvBackend,
@@ -151,6 +153,8 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
     feature = "mail_send"
   ))]
   let node_obj = kv_backend.obj();
+  #[cfg(feature = "mail_send")]
+  let mail_init = module.admin_mail_init_cfg(node_obj.clone());
   #[cfg(feature = "worker_workerd")]
   let commit_wake = kv_backend.commit_wake();
   #[cfg(feature = "role-s3")]
@@ -185,6 +189,8 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
           feature = "mail_send"
         ))]
         node_obj,
+        #[cfg(feature = "mail_send")]
+        mail_init,
         #[cfg(feature = "role-s3")]
         node_kv,
         #[cfg(feature = "worker_workerd")]
@@ -211,6 +217,8 @@ struct InstanceHooks<O, H, M> {
     feature = "mail_send"
   ))]
   node_obj: Option<NodeObjStore>,
+  #[cfg(feature = "mail_send")]
+  mail_init: AdminMailInitCfg<NodeObjStore>,
   #[cfg(feature = "role-s3")]
   node_kv: Option<NodeKvBackend>,
   #[cfg(feature = "worker_workerd")]
@@ -262,6 +270,8 @@ where
         feature = "mail_send"
       ))]
       node_obj: None,
+      #[cfg(feature = "mail_send")]
+      mail_init: AdminMailInitCfg::default(),
       #[cfg(feature = "role-s3")]
       node_kv: None,
       #[cfg(feature = "worker_workerd")]
@@ -301,6 +311,8 @@ where
       feature = "mail_send"
     ))]
     node_obj,
+    #[cfg(feature = "mail_send")]
+    mail_init,
     #[cfg(feature = "role-s3")]
     node_kv,
     #[cfg(feature = "worker_workerd")]
@@ -393,6 +405,17 @@ where
   let worker_deploy_rx = None;
   boot.spawn_admin(cfg.admin_listen, admin_state);
   if let Some(admin_uds_path) = cfg.admin_uds.clone() {
+    #[cfg(feature = "mail_send")]
+    spawn_admin_uds_task_with_mail(
+      Rc::clone(engine.tenant_plane()),
+      admin_uds_path,
+      cfg.node_key.clone(),
+      boot_gate.clone(),
+      boot.stop(),
+      mail_init,
+    )
+    .await?;
+    #[cfg(not(feature = "mail_send"))]
     spawn_admin_uds_task(
       Rc::clone(engine.tenant_plane()),
       admin_uds_path,

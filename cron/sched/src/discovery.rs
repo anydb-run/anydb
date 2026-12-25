@@ -273,7 +273,7 @@ pub(crate) async fn lookup_job_key_by_name<S: KvStore + Clone, T: RelTxn>(
 ) -> CronResult<Option<CronJobRowKey>> {
   let shard = ShardKey::from_u64(tenant_id.get());
   let handle_li = rel
-    .lookup_in_shard(
+    .lookup(
       txn,
       sys_table_id::CRON_JOB,
       &shard,

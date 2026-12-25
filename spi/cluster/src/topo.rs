@@ -95,7 +95,7 @@ pub struct ClusterTopo {
   /// Monotonic contiguous topology commit version.
   pub ver: TopoVer,
   /// Known member descriptors ordered deterministically by `NodeId`.
-  pub member_li: Vec<MemberInfo>,
+  pub member_li: Rc<[MemberInfo]>,
 }
 
 /// Per-core `!Send` read-only cluster topology inspection contract.

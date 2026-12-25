@@ -18,7 +18,7 @@ use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use crate::{
   runner_exec::{heartbeat_cas, job_mono_ms, job_wall_ms},
   tier::{TierCompactCfg, TierSstReport, build_sst_builder_with_domain},
-  usage_acc::{BottommostSpaceAcc, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, SpaceUsageDelta},
+  usage_acc::{BottommostSpaceAcc, SpaceKeyClassifier, SpaceUsageDelta},
 };
 
 /// Builds the canonical object storage key for one SST ID under `scope`.
@@ -33,8 +33,6 @@ pub fn sst_obj_key(scope: &str, id: SstId) -> CompactResult<ObjKey> {
   let raw = format!("shard/{seg}/sst/{:020}", id.0);
   ObjKey::parse(&raw).map_err(map_obj_err)
 }
-
-pub(crate) type NoSpaceAcc<'a> = BottommostSpaceAcc<'a, NullSpaceClassifier, fn(SpaceUsageDelta)>;
 
 /// Options controlling one output SST build pass in [`MergeStream::next_part`].
 pub(crate) struct PartBuildOpts<'a> {
@@ -76,17 +74,6 @@ pub(crate) enum PartOutcome {
     report: TierSstReport,
     done: bool,
   },
-}
-
-/// No-op key classifier used when space stock piggyback accounting is disabled.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct NullSpaceClassifier;
-
-impl SpaceKeyClassifier for NullSpaceClassifier {
-  #[inline]
-  fn classify(&self, _key: &[u8], _val: &[u8]) -> Option<(SpaceKey, SpaceEntryKind)> {
-    None
-  }
 }
 
 fn map_fmt_err(err: anydb_kv_format::FormatErr) -> CompactErr {
@@ -551,12 +538,21 @@ impl MergeStream {
     }))
   }
 
-  pub(crate) async fn next_part<O: ObjStore, C: SpaceKeyClassifier, F: FnMut(SpaceUsageDelta)>(
+  pub(crate) async fn next_part<O: ObjStore>(
     &mut self,
     store: &CompactionsStore<O>,
     ctx: &StreamCtx<'_>,
     build_opts: PartBuildOpts<'_>,
-    mut space_acc: Option<&mut BottommostSpaceAcc<'_, C, F>>,
+  ) -> CompactResult<PartOutcome> {
+    self.next_part_inner(store, ctx, build_opts, None).await
+  }
+
+  async fn next_part_inner<O: ObjStore>(
+    &mut self,
+    store: &CompactionsStore<O>,
+    ctx: &StreamCtx<'_>,
+    build_opts: PartBuildOpts<'_>,
+    mut on_live: Option<&mut dyn FnMut(&[u8], &[u8])>,
   ) -> CompactResult<PartOutcome> {
     let (mut builder, compression, filter_policy, block_size_byte) = build_sst_builder_with_domain(
       ctx.job.target_level,
@@ -586,10 +582,10 @@ impl MergeStream {
       if above_resume && in_range && is_new_key {
         self.last_key = Some(entry.key.clone());
         if !(self.drop_tombstone && entry.kind == EntryKind::Delete) {
-          if let Some(acc) = space_acc.as_deref_mut()
+          if let Some(cb) = on_live.as_deref_mut()
             && entry.kind == EntryKind::Put
           {
-            acc.observe_live(&entry.key, &entry.val);
+            cb(&entry.key, &entry.val);
           }
           builder
             .push(&entry.key, entry.kind, &entry.val)
@@ -730,18 +726,33 @@ where
   };
   let is_bottommost = job.target_level >= cfg.bottommost_level && can_drop_tombstones;
   let mut acc = BottommostSpaceAcc::new(classifier, &mut space_sink);
-  let out = stream
-    .next_part(
-      store,
-      &ctx,
-      PartBuildOpts {
-        tier_spec: None,
-        tier_cfg: cfg.tier_cfg,
-        max_output_bytes: 0,
-      },
-      if is_bottommost { Some(&mut acc) } else { None },
-    )
-    .await?;
+  let out = if is_bottommost {
+    let mut observe = |key: &[u8], val: &[u8]| acc.observe_live(key, val);
+    stream
+      .next_part_inner(
+        store,
+        &ctx,
+        PartBuildOpts {
+          tier_spec: None,
+          tier_cfg: cfg.tier_cfg,
+          max_output_bytes: 0,
+        },
+        Some(&mut observe),
+      )
+      .await?
+  } else {
+    stream
+      .next_part(
+        store,
+        &ctx,
+        PartBuildOpts {
+          tier_spec: None,
+          tier_cfg: cfg.tier_cfg,
+          max_output_bytes: 0,
+        },
+      )
+      .await?
+  };
   acc.finish();
   match out {
     PartOutcome::Aborted | PartOutcome::EmptyDone => Ok(None),

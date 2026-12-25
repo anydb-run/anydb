@@ -41,7 +41,7 @@ fn clustered_value_roundtrip_for_every_handle_width() -> TestResult {
     );
   }
   let too_short = encode_unique_value(&Handle::Common(vec![1, 2, 3]));
-  assert!(too_short.is_err());
+  assert!(matches!(too_short, Err(Error::Tuple(_))));
   Ok(())
 }
 
@@ -189,7 +189,10 @@ fn non_unique_integer_handle_tail_carries_the_tikv_int_tag() -> TestResult {
 
 #[test]
 fn decode_index_tail_routes_by_handle_kind() -> TestResult {
-  assert!(decode_index_tail(&[0x03, 1, 2], HandleKind::IntHandle).is_err());
+  assert!(matches!(
+    decode_index_tail(&[0x03, 1, 2], HandleKind::IntHandle),
+    Err(Error::CorruptEntry(_))
+  ));
   let int_tail = index_tail(&Handle::Int(7));
   assert_eq!(int_tail.len(), 9);
   assert_eq!(
@@ -232,7 +235,10 @@ fn composite_integer_common_handle_roundtrips_through_index_tail() -> TestResult
     );
   }
   // The same tail routed as an integer handle is rejected.
-  assert!(decode_index_tail(&raw, HandleKind::IntHandle).is_err());
+  assert!(matches!(
+    decode_index_tail(&raw, HandleKind::IntHandle),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }
 
@@ -247,7 +253,7 @@ fn unique_decode_rejects_handle_tail_without_a_null_key() -> TestResult {
   };
   corrupt.key.push(0x03);
   corrupt.key.extend_from_slice(&9_i64.to_be_bytes());
-  assert!(spec.decode(&corrupt).is_err());
+  assert!(matches!(spec.decode(&corrupt), Err(Error::CorruptEntry(_))));
 
   let not_distinct = unique_spec(true);
   let null_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
@@ -260,7 +266,10 @@ fn unique_decode_rejects_handle_tail_without_a_null_key() -> TestResult {
   };
   corrupt.key.push(0x03);
   corrupt.key.extend_from_slice(&1_i64.to_be_bytes());
-  assert!(not_distinct.decode(&corrupt).is_err());
+  assert!(matches!(
+    not_distinct.decode(&corrupt),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }
 

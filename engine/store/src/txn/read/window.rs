@@ -12,7 +12,7 @@ use super::super::{
   merge::{self, FLUSHED_WINDOW_BYTE, MergeOut, PairLi, WindowPlan},
   types::{MutationOverlay, OverlayEntry},
 };
-use crate::error::{Error, Result, budget_deadline};
+use crate::error::{Error, Result};
 
 type FlushedPair = (KeyBuf, Option<Vec<u8>>);
 
@@ -334,7 +334,7 @@ impl<B: KvStore> SqlTxn<B> {
     base_ts: Option<u64>,
     reverse: bool,
   ) -> Result<PairLi> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let range = if reverse {
       KeyRange::reverse(begin, end, page as usize)
     } else {

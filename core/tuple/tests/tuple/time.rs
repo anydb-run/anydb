@@ -1,7 +1,8 @@
 //! Row v2 integer widths.
 
 use anydb_tuple::{
-  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_v2_i64, encode_v2_u64,
+  Error, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_v2_i64,
+  encode_v2_u64,
 };
 
 use super::TestResult;
@@ -40,8 +41,20 @@ fn v2_integer_uses_the_minimal_width() -> TestResult {
 
 #[test]
 fn v2_integer_rejects_corrupt_width() {
-  assert!(decode_v2_i64(&[1, 2, 3]).is_err());
-  assert!(decode_v2_u64(&[1, 2, 3, 4, 5]).is_err());
+  assert!(matches!(
+    decode_v2_i64(&[1, 2, 3]),
+    Err(Error::InvalidLength {
+      kind: "row v2 i64",
+      actual: 3,
+    })
+  ));
+  assert!(matches!(
+    decode_v2_u64(&[1, 2, 3, 4, 5]),
+    Err(Error::InvalidLength {
+      kind: "row v2 u64",
+      actual: 5,
+    })
+  ));
 }
 
 #[test]

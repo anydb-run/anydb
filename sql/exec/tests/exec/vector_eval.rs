@@ -150,7 +150,10 @@ fn project_reports_overflow() {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let mut sink = CollectSink::default();
-  assert!(eval_batch_project_into(&ir, ExprId(2), &chunk, &[], EvalPolicy::PG, &mut sink).is_err());
+  assert!(matches!(
+    eval_batch_project_into(&ir, ExprId(2), &chunk, &[], EvalPolicy::PG, &mut sink),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
 }
 
 #[test]

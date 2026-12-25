@@ -26,14 +26,14 @@ fn rv39_03_dual_core_remote_not_held_clears_only_local_cache_and_keeps_mesh_owne
     time::{SystemTime, UNIX_EPOCH},
   };
 
-  use anydb_cache_hybrid::{HybridCache, open_region_cache};
+  use anydb_cache_hybrid::{HybridAdmit, HybridCache, open_region_cache};
   use anydb_kv_shard::{HotCfg, ShardMgr};
   use anydb_spi_type::NodeId;
   use anydb_srv::server::{
     node_kv::{CoreKvCmd, KvNodeMesh},
     obj_adapter::{LocalDiskObj, NodeObjStore},
   };
-  use hio_cache::{AlwaysAdmit, HybridCfg, RegionCfg};
+  use hio_cache::{HybridCfg, RegionCfg};
 
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -63,7 +63,7 @@ fn rv39_03_dual_core_remote_not_held_clears_only_local_cache_and_keeps_mesh_owne
       HybridCfg::new(4 * 1024 * 1024),
       region,
       obj_store.clone(),
-      AlwaysAdmit,
+      HybridAdmit::default(),
     );
     let mgr = Rc::new(
       ShardMgr::new(NodeId::new(1), 5_000, obj_store, cache, HotCfg::default()).expect("mgr"),
@@ -363,4 +363,140 @@ fn sf07_plan_cache_budget_aligns_zone_bytes_for_odd_cores_and_mem() {
       plan.zone_bytes
     );
   }
+}
+
+#[cfg(feature = "role-obj")]
+#[test]
+fn os4_03_tinylfu_admission_rejects_cold_scan_and_admits_meta_high() {
+  use std::{
+    env, fs, process,
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
+  use anydb_cache_hybrid::{HybridAdmit, HybridCache, TinyLfuAdmission, open_region_cache};
+  use anydb_mock_obj::MemObjStore;
+  use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheHint, CacheResult};
+  use hio::current_driver;
+  use hio_buf::AlignedBuf;
+  use hio_cache::{HybridCfg, RecoverMode, RegionCfg};
+
+  struct PatternLoader;
+
+  impl BlockLoader for PatternLoader {
+    async fn load(&self, key: BlockKey) -> CacheResult<AlignedBuf> {
+      let byte = u8::try_from(key.block_off / 4096).unwrap_or(0x5A);
+      Ok(AlignedBuf::from_slice(&vec![byte; key.block_len as usize]))
+    }
+  }
+
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-os4-03-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).expect("create temp dir");
+
+  let rt = Runtime::new().expect("rt");
+  rt.block_on(async {
+    let mut region_cfg = RegionCfg::new(dir.join("cache"), 4, 256 * 1024);
+    region_cfg.direct = false;
+    region_cfg.fixed_buf_slots = 16;
+    let region = open_region_cache(current_driver(), region_cfg)
+      .await
+      .expect("open region cache");
+
+    // Small 8 KiB RAM budget (2x 4 KiB blocks) forces eviction into TinyLFU admission.
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(8 * 1024).with_write_throttle(128 * 1024 * 1024, 16 * 1024 * 1024),
+      region,
+      MemObjStore::new(),
+      HybridAdmit::from(TinyLfuAdmission::new(256)),
+    );
+    let loader = PatternLoader;
+
+    // 1. One-shot cold scan of 16x 4 KiB data blocks (64 KiB > 8 KiB RAM):
+    // evicted one-hit normal blocks must be rejected by TinyLFU instead of thrashing disk.
+    for idx in 0..16_u64 {
+      let key = BlockKey {
+        shard: ShardId::new(1),
+        sst_id: 1,
+        block_off: idx * 4096,
+        block_len: 4096,
+        kind: BlockKind::Data,
+      };
+      let blk = cache
+        .get_or_load(key, &loader, CacheHint::Normal)
+        .await
+        .expect("load cold block");
+      assert_eq!(blk.as_ref().len(), 4096);
+    }
+    cache.try_drain_writes().await.expect("drain cold writes");
+    let after_cold = cache.stats();
+    assert!(
+      after_cold.write_rejected > 0,
+      "TinyLFU must reject one-hit cold scan blocks on eviction (stats={after_cold:?})"
+    );
+    assert!(
+      after_cold.disk_write_bytes < 16 * 4096,
+      "cold scan disk writes ({}) must stay well below 64 KiB",
+      after_cold.disk_write_bytes
+    );
+
+    // 2. MetaHigh blocks (Footer/Index/Filter) must bypass TinyLFU frequency gate and admit 100%,
+    // then persist across `cache.close().await` for strict recovery (`RL6_04`).
+    let mut meta_keys = Vec::with_capacity(4);
+    for idx in 100..104_u64 {
+      let key = BlockKey {
+        shard: ShardId::new(1),
+        sst_id: 2,
+        block_off: idx * 4096,
+        block_len: 4096,
+        kind: BlockKind::Meta,
+      };
+      let blk = cache
+        .get_or_load(key, &loader, CacheHint::MetaHigh)
+        .await
+        .expect("load meta block");
+      assert_eq!(blk.as_ref().len(), 4096);
+      meta_keys.push(key);
+    }
+    // Evict MetaHigh entries out of the 8 KiB RAM tier using another short burst.
+    for idx in 200..204_u64 {
+      let key = BlockKey {
+        shard: ShardId::new(1),
+        sst_id: 3,
+        block_off: idx * 4096,
+        block_len: 4096,
+        kind: BlockKind::Data,
+      };
+      let _ = cache
+        .get_or_load(key, &loader, CacheHint::Normal)
+        .await
+        .expect("evict meta");
+    }
+    cache.close().await.expect("close hybrid cache cleanly");
+
+    let mut recover_cfg = RegionCfg::new(dir.join("cache"), 4, 256 * 1024);
+    recover_cfg.direct = false;
+    recover_cfg.fixed_buf_slots = 16;
+    recover_cfg.recover = RecoverMode::Strict;
+    let recovered_disk = open_region_cache(current_driver(), recover_cfg)
+      .await
+      .expect("strict recover region");
+    let recovered = HybridCache::with_cfg(
+      HybridCfg::new(8 * 1024),
+      recovered_disk,
+      MemObjStore::new(),
+      HybridAdmit::from(TinyLfuAdmission::new(256)),
+    );
+    for key in meta_keys {
+      let hit = recovered
+        .get(key)
+        .await
+        .expect("read meta after strict recovery")
+        .expect("MetaHigh block must be admitted and durable after close()");
+      assert_eq!(hit.as_ref()[0], u8::try_from(key.block_off / 4096).unwrap());
+    }
+  });
+  let _ = fs::remove_dir_all(&dir);
 }

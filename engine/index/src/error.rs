@@ -1,26 +1,23 @@
 //! Structured errors for index encoding, maintenance and vector search.
 
 use core::result;
-use std::time::Instant;
 
 use anydb_base::{
   ColId, IndexId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
-  TimeoutBudget,
 };
 use anydb_catalog::IndexState;
 use anydb_spi_kv::KvErr;
-use anydb_spi_type::DeadlineMs;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
-/// Validates `budget` against the wall clock and returns its logical deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  budget
-    .effective_deadline_ms(Instant::now())
-    .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))
+impl From<anydb_base::Error> for Error {
+  #[inline]
+  fn from(err: anydb_base::Error) -> Self {
+    Self::Catalog(anydb_catalog::Error::Wire(err))
+  }
 }
 
 /// Maps catalog KV errors directly onto [`Error::Kv`].

@@ -539,9 +539,12 @@ fn delayed_older_commit_ts_watermark_does_not_evict_newer_window() -> TestResult
       !cache.invalidate_if_watermark_below_at(key, slot.end.saturating_add(1), slot.commit_ts + 1),
       "a watermark above the window ceiling must keep the cached range"
     );
-    assert!(
-      cache.slot_of(key).is_some(),
-      "a retained ceiling must not evict the resident window"
+    assert_eq!(
+      cache
+        .slot_of(key)
+        .expect("a retained ceiling must not evict the resident window")
+        .end,
+      slot.end
     );
     assert_eq!(
       cache
@@ -626,11 +629,13 @@ fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResul
       // Surviving tables and non-column domains must keep both durable watermarks and resident leases.
       for (other_pos, &other_key) in col_li.iter().enumerate() {
         if other_pos > pos {
-          assert!(
-            cache.slot_of(other_key).is_some(),
-            "dropping table {tid} evicted surviving table {}",
-            table_id_li[other_pos]
-          );
+          let surviving = cache.slot_of(other_key).unwrap_or_else(|| {
+            panic!(
+              "dropping table {tid} evicted surviving table {}",
+              table_id_li[other_pos]
+            )
+          });
+          assert_eq!(surviving.next, 2 + pos as i64);
           assert_eq!(
             cache
               .alloc_one_budget(other_key, AutoIdKind::Int8, 0, TimeoutBudget::empty())
@@ -639,11 +644,17 @@ fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResul
           );
         }
       }
-      assert!(cache.slot_of(sys_oid).is_some());
-      assert!(cache.slot_of(gin_doc).is_some());
-      assert!(cache.slot_of(queue).is_some());
-      assert!(cache.slot_of(named_seq).is_some());
-      assert!(cache.slot_of(next_db_col).is_some());
+      assert_eq!(
+        cache.slot_of(sys_oid).expect("sys_oid slot").next,
+        anydb_catalog::FIRST_USER_OID as i64 + 1
+      );
+      assert_eq!(cache.slot_of(gin_doc).expect("gin_doc slot").next, 2);
+      assert_eq!(cache.slot_of(queue).expect("queue slot").next, 2);
+      assert_eq!(cache.slot_of(named_seq).expect("named_seq slot").next, 2);
+      assert_eq!(
+        cache.slot_of(next_db_col).expect("next_db_col slot").next,
+        2
+      );
     }
 
     // Re-allocating after clearing the cache proves the durable rows survived in KV.
@@ -712,7 +723,10 @@ fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResul
       .remove_table_budget(u64::MAX, u64::MAX, u64::MAX, budget)
       .await?;
     assert!(cache.slot_of(edge_col).is_none());
-    assert!(cache.slot_of(edge_oid).is_some());
+    assert_eq!(
+      cache.slot_of(edge_oid).expect("edge_oid slot").next,
+      anydb_catalog::FIRST_USER_OID as i64 + 1
+    );
     cache.clear();
     assert_eq!(
       cache
@@ -749,7 +763,10 @@ fn reset_writes_peer_marker_and_remove_deletes_it() -> TestResult {
     );
     assert!(backend.get(&marker_key, None, None).await?.is_none());
     assert_eq!(store.reset(key, 100, i64::MAX, budget).await?, 100);
-    assert!(backend.get(&marker_key, None, None).await?.is_some());
+    assert_eq!(
+      backend.get(&marker_key, None, None).await?,
+      Some(100_i64.to_be_bytes().to_vec())
+    );
     store.remove(key, budget).await?;
     assert!(backend.get(&marker_key, None, None).await?.is_none());
     Ok::<(), AutoIdErr>(())

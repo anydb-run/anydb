@@ -66,6 +66,11 @@ impl ObjStore for CountingObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.delete_cnt.set(self.delete_cnt.get() + 1);
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -343,6 +348,10 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
 
     async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
       self.inner.delete(key).await
+    }
+
+    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+      self.inner.delete_if_version(key, expected_version).await
     }
 
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

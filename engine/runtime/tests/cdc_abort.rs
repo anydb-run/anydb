@@ -79,12 +79,9 @@ fn abort_releases_a_poller_blocked_on_a_full_ready_ring() -> TestResult {
       "the poller must park in the ready-ring send while the ring is full"
     );
     feed.abort();
-    assert!(
-      timeout(Duration::from_secs(1), pipe_token.aborted())
-        .await
-        .is_ok(),
-      "a poller blocked in send ignored the abort"
-    );
+    timeout(Duration::from_secs(1), pipe_token.aborted())
+      .await
+      .map_err(|_| "a poller blocked in send ignored the abort")?;
     match feed.next().await {
       Err(CdcError::Aborted) => Ok(()),
       Ok(other) => Err(format!("expected an abort, got {other:?}").into()),

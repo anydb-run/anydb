@@ -72,7 +72,16 @@ fn view_scan_joins_become_hash_joins_after_reorder() -> TestResult {
       Some(PlanNode::Join(join)) => {
         join_cnt += 1;
         assert_eq!(join.kind, JoinKind::Inner);
-        assert!(join.on.is_some(), "join predicate must become an equi-join");
+        assert!(
+          matches!(
+            join.on.and_then(|id| plan.expr(id)),
+            Some(ExprNode::Binary {
+              op: BinaryOp::Eq,
+              ..
+            })
+          ),
+          "join predicate must become an equi-join"
+        );
         stack.push(join.left);
         stack.push(join.right);
       }
@@ -382,9 +391,15 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
   let mut catalog = StatsCatalog::new();
   let mut sample = TableSample::decode(&table_raw)?;
   assert!(!sample.contains(ColId::new(3)));
-  assert!(sample.merge_column(ColId::new(3), &table_raw).is_err());
+  assert!(matches!(
+    sample.merge_column(ColId::new(3), &table_raw),
+    Err(anydb_plan::Error::InvalidPlan("SYS_STATS column mismatch"))
+  ));
   let combined = encode_table(1001, 5, &[(3, 5, 0, 1, &[]), (4, 5, 0, 1, &[])]);
-  assert!(sample.merge_column(ColId::new(3), &combined).is_err());
+  assert!(matches!(
+    sample.merge_column(ColId::new(3), &combined),
+    Err(anydb_plan::Error::InvalidPlan("SYS_STATS column mismatch"))
+  ));
   assert!(!sample.contains(ColId::new(3)));
   sample.merge_column(ColId::new(3), &col3_raw)?;
   catalog.insert_sample(TableId::new(42), Some(&meta), sample)?;
@@ -402,23 +417,35 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
     .ok_or("missing col 3 despite col 2 gap")?;
   assert_eq!(col3.ndv, 5);
   assert!((col3.null_frac - 0.05).abs() < 1e-9);
-  assert!(col3.top_n.is_some());
+  let europe_key = frequency_key(Datum::Text("EUROPE"), SqlType::Text)?;
+  assert_eq!(
+    col3.top_n.as_ref().and_then(|top| top.count(&europe_key)),
+    Some(1_000)
+  );
 
   // Corrupt payload fails cleanly without panicking; empty catalog falls back.
-  assert!(TableSample::decode(b"BAD!").is_err());
+  assert!(matches!(
+    TableSample::decode(b"BAD!"),
+    Err(anydb_plan::Error::InvalidPlan(_))
+  ));
   let mut sample = TableSample::decode(&table_raw)?;
-  assert!(
-    sample
-      .merge_column(ColId::new(3), &encode_table(999, 5, &[(3, 5, 0, 1, &[])]))
-      .is_err()
-  );
+  assert!(matches!(
+    sample.merge_column(ColId::new(3), &encode_table(999, 5, &[(3, 5, 0, 1, &[])])),
+    Err(anydb_plan::Error::InvalidPlan(
+      "SYS_STATS physical table mismatch"
+    ))
+  ));
   meta.constraint_li[0].col_li.clear();
-  assert!(
+  assert!(matches!(
+    catalog.insert_sample(TableId::new(42), Some(&meta), sample),
+    Err(anydb_plan::Error::Catalog(_))
+  ));
+  assert_eq!(
     catalog
-      .insert_sample(TableId::new(42), Some(&meta), sample)
-      .is_err()
+      .col_stat(TableId::new(42), ColId::new(3))
+      .map(|col| col.ndv),
+    Some(5)
   );
-  assert!(catalog.col_stat(TableId::new(42), ColId::new(3)).is_some());
   assert_eq!(
     NoStatsCatalog.table_row_cnt(TableId::new(42)),
     DEFAULT_ROW_CNT

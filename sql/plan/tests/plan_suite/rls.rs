@@ -113,7 +113,7 @@ fn insert_with_check_raises_42501() {
   assert!(plan.using.is_none());
 
   let good = RlsRow::new().with_pred("ok", true);
-  assert!(plan.enforce(Cmd::Insert, &good).is_ok());
+  assert_eq!(plan.enforce(Cmd::Insert, &good), Ok(()));
 
   let bad = RlsRow::new().with_pred("ok", false);
   let err = plan
@@ -188,9 +188,12 @@ fn update_without_with_check_falls_back_to_using() {
   assert!(plan.check.is_some());
 
   let row = RlsRow::new().with_pred("old_ok", true);
-  assert!(plan.enforce(Cmd::Update, &row).is_ok());
+  assert_eq!(plan.enforce(Cmd::Update, &row), Ok(()));
   let row = RlsRow::new().with_pred("old_ok", false);
-  assert!(plan.enforce(Cmd::Update, &row).is_err());
+  assert_eq!(
+    plan.enforce(Cmd::Update, &row),
+    Err(RlsError::PolicyViolation { policy_id: 3 })
+  );
 }
 
 #[test]
@@ -212,7 +215,7 @@ fn on_conflict_update_needs_insert_and_update_checks() {
   );
 
   let insert_row = RlsRow::new().with_pred("ins_ok", true);
-  assert!(plan.enforce_branch(PolicyCmd::Insert, &insert_row).is_ok());
+  assert_eq!(plan.enforce_branch(PolicyCmd::Insert, &insert_row), Ok(()));
   let bad_insert = RlsRow::new().with_pred("ins_ok", false);
   let err = plan
     .enforce_branch(PolicyCmd::Insert, &bad_insert)
@@ -222,7 +225,7 @@ fn on_conflict_update_needs_insert_and_update_checks() {
   let update_row = RlsRow::new()
     .with_pred("upd_ok", true)
     .with_pred("upd_old", true);
-  assert!(plan.enforce_branch(PolicyCmd::Update, &update_row).is_ok());
+  assert_eq!(plan.enforce_branch(PolicyCmd::Update, &update_row), Ok(()));
   assert!(
     plan
       .visible_branch(PolicyCmd::Update, &update_row)
@@ -231,13 +234,16 @@ fn on_conflict_update_needs_insert_and_update_checks() {
   let bad_update = RlsRow::new()
     .with_pred("upd_ok", false)
     .with_pred("upd_old", true);
-  assert!(plan.enforce_branch(PolicyCmd::Update, &bad_update).is_err());
+  assert_eq!(
+    plan.enforce_branch(PolicyCmd::Update, &bad_update),
+    Err(RlsError::PolicyViolation { policy_id: 2 })
+  );
 
   let both = RlsRow::new()
     .with_pred("ins_ok", true)
     .with_pred("upd_ok", true)
     .with_pred("upd_old", true);
-  assert!(plan.enforce(Cmd::InsertOnConflictUpdate, &both).is_ok());
+  assert_eq!(plan.enforce(Cmd::InsertOnConflictUpdate, &both), Ok(()));
 }
 
 #[test]
@@ -416,7 +422,7 @@ fn security_definer_uses_the_view_owner() {
   let plan = RlsPlanner::compile(&invoker).expect("compile");
   assert!(plan.applied_policy_li.is_empty());
   assert_eq!(plan.effective_role, ROLE);
-  assert!(plan.using.is_some());
+  assert_eq!(plan.using, Some(RlsExpr::False));
   assert!(
     !plan
       .visible(&RlsRow::new().with_pred("owner_ok", true))
@@ -557,11 +563,11 @@ fn merge_exposes_per_action_branches() {
   assert_eq!(check_cmd_li, [PolicyCmd::Insert, PolicyCmd::Update]);
 
   let insert_row = RlsRow::new().with_pred("ins_ok", true);
-  assert!(plan.enforce_branch(PolicyCmd::Insert, &insert_row).is_ok());
+  assert_eq!(plan.enforce_branch(PolicyCmd::Insert, &insert_row), Ok(()));
   let update_row = RlsRow::new()
     .with_pred("upd_ok", true)
     .with_pred("upd_old", true);
-  assert!(plan.enforce_branch(PolicyCmd::Update, &update_row).is_ok());
+  assert_eq!(plan.enforce_branch(PolicyCmd::Update, &update_row), Ok(()));
   let delete_row = RlsRow::new().with_pred("del_old", true);
   assert!(
     plan

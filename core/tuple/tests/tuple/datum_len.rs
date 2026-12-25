@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use anydb_tuple::{
-  BYTEA_TAG, INT_TAG, KeyDatum, UINT_TAG, VectorFloat32Ref, decode_key, decode_value,
+  BYTEA_TAG, Error, INT_TAG, KeyDatum, UINT_TAG, VectorFloat32Ref, decode_key, decode_value,
   encode_decimal, encode_key, encode_value, key_datum_len, value_datum_len,
 };
 
@@ -91,26 +91,31 @@ fn strong_domain_rejects_cross_domain_tags_and_sentinels() -> TestResult {
   );
   for raw in value_only_li {
     assert!(
-      key_datum_len(&raw).is_err(),
+      matches!(key_datum_len(&raw), Err(Error::InvalidTag(_))),
       "key_datum_len accepted {raw:?}"
     );
     let mut cursor = raw.as_slice();
     assert!(
-      decode_key(&mut cursor).is_err(),
+      matches!(decode_key(&mut cursor), Err(Error::InvalidTag(_))),
       "decode_key accepted {raw:?}"
     );
   }
-  for sentinel in [vec![BYTEA_TAG], vec![0xFA]] {
-    assert!(
-      key_datum_len(&sentinel).is_err(),
-      "key_datum_len accepted sentinel {sentinel:?}"
-    );
-    let mut cursor = sentinel.as_slice();
-    assert!(
-      decode_key(&mut cursor).is_err(),
-      "decode_key accepted sentinel {sentinel:?}"
-    );
-  }
+  assert!(matches!(
+    key_datum_len(&[BYTEA_TAG]),
+    Err(Error::UnexpectedEof("memcomparable bytes"))
+  ));
+  assert!(matches!(
+    decode_key(&mut [BYTEA_TAG].as_slice()),
+    Err(Error::UnexpectedEof("memcomparable bytes"))
+  ));
+  assert!(matches!(
+    key_datum_len(&[0xFA]),
+    Err(Error::InvalidTag(0xFA))
+  ));
+  assert!(matches!(
+    decode_key(&mut [0xFA].as_slice()),
+    Err(Error::InvalidTag(0xFA))
+  ));
 
   let mut key_only_li = Vec::new();
   for value in [
@@ -129,41 +134,64 @@ fn strong_domain_rejects_cross_domain_tags_and_sentinels() -> TestResult {
   );
   for raw in key_only_li {
     assert!(
-      value_datum_len(&raw).is_err(),
+      matches!(value_datum_len(&raw), Err(Error::InvalidTag(_))),
       "value_datum_len accepted {raw:?}"
     );
     let mut cursor = raw.as_slice();
     assert!(
-      decode_value(&mut cursor).is_err(),
+      matches!(decode_value(&mut cursor), Err(Error::InvalidTag(_))),
       "decode_value accepted {raw:?}"
     );
   }
-  for sentinel in [vec![BYTEA_TAG], vec![0xFA]] {
-    assert!(
-      value_datum_len(&sentinel).is_err(),
-      "value_datum_len accepted sentinel {sentinel:?}"
-    );
-    let mut cursor = sentinel.as_slice();
-    assert!(
-      decode_value(&mut cursor).is_err(),
-      "decode_value accepted sentinel {sentinel:?}"
-    );
-  }
+  assert!(matches!(
+    value_datum_len(&[BYTEA_TAG]),
+    Err(Error::InvalidTag(BYTEA_TAG))
+  ));
+  assert!(matches!(
+    decode_value(&mut [BYTEA_TAG].as_slice()),
+    Err(Error::InvalidTag(BYTEA_TAG))
+  ));
+  assert!(matches!(
+    value_datum_len(&[0xFA]),
+    Err(Error::InvalidTag(0xFA))
+  ));
+  assert!(matches!(
+    decode_value(&mut [0xFA].as_slice()),
+    Err(Error::InvalidTag(0xFA))
+  ));
 
   Ok(())
 }
 
 #[test]
 fn truncated_datums_are_rejected() -> TestResult {
-  assert!(key_datum_len(&[]).is_err());
-  assert!(value_datum_len(&[]).is_err());
-  assert!(key_datum_len(&[0x03, 1, 2]).is_err());
-  assert!(key_datum_len(&[0x01, 1, 2]).is_err());
+  assert!(matches!(
+    key_datum_len(&[]),
+    Err(Error::UnexpectedEof("datum tag"))
+  ));
+  assert!(matches!(
+    value_datum_len(&[]),
+    Err(Error::UnexpectedEof("datum tag"))
+  ));
+  assert!(matches!(
+    key_datum_len(&[0x03, 1, 2]),
+    Err(Error::UnexpectedEof("fixed-width datum"))
+  ));
+  assert!(matches!(
+    key_datum_len(&[0x01, 1, 2]),
+    Err(Error::UnexpectedEof("memcomparable bytes"))
+  ));
   // Truncated COMPACT_BYTEA_TAG payload must fail bounds validation instead of returning OOB width.
   let mut compact = Vec::new();
   encode_value(&KeyDatum::Bytea(Cow::Borrowed(b"hello")), &mut compact)?;
   compact.pop();
-  assert!(value_datum_len(&compact).is_err());
+  assert!(matches!(
+    value_datum_len(&compact),
+    Err(Error::InvalidLength {
+      kind: "compact bytes",
+      ..
+    })
+  ));
 
   // Multi-byte varint COMPACT_BYTEA_TAG: exact width succeeds, truncated fails.
   let long_byte_li = vec![b'x'; 200];
@@ -171,10 +199,22 @@ fn truncated_datums_are_rejected() -> TestResult {
   encode_value(&KeyDatum::Bytea(Cow::Borrowed(&long_byte_li)), &mut multi)?;
   assert_eq!(value_datum_len(&multi)?, multi.len());
   multi.pop();
-  assert!(value_datum_len(&multi).is_err());
+  assert!(matches!(
+    value_datum_len(&multi),
+    Err(Error::InvalidLength {
+      kind: "compact bytes",
+      ..
+    })
+  ));
 
   // Negative zigzag varint length (0x01 => -1) under COMPACT_BYTEA_TAG must be rejected.
-  assert!(value_datum_len(&[0x02, 0x01, 0x00]).is_err());
+  assert!(matches!(
+    value_datum_len(&[0x02, 0x01, 0x00]),
+    Err(Error::InvalidLength {
+      kind: "compact bytes",
+      ..
+    })
+  ));
   Ok(())
 }
 
@@ -183,10 +223,22 @@ fn decimal_width_and_decoding_reject_the_same_short_payload() {
   let raw = [0x06, 1, 0];
   let mut key = raw.as_slice();
   let mut value = raw.as_slice();
-  assert!(key_datum_len(&raw).is_err());
-  assert!(value_datum_len(&raw).is_err());
-  assert!(decode_key(&mut key).is_err());
-  assert!(decode_value(&mut value).is_err());
+  assert!(matches!(
+    key_datum_len(&raw),
+    Err(Error::UnexpectedEof("decimal datum"))
+  ));
+  assert!(matches!(
+    value_datum_len(&raw),
+    Err(Error::UnexpectedEof("decimal datum"))
+  ));
+  assert!(matches!(
+    decode_key(&mut key),
+    Err(Error::UnexpectedEof("decimal datum"))
+  ));
+  assert!(matches!(
+    decode_value(&mut value),
+    Err(Error::UnexpectedEof("decimal datum"))
+  ));
   assert_eq!(key, raw);
   assert_eq!(value, raw);
 }

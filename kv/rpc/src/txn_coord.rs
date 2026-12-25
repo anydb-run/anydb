@@ -2,7 +2,7 @@
 
 mod read_scan;
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, ptr, time::Duration};
 #[cfg(not(feature = "server"))]
 use core::{
   future::{Future, poll_fn},
@@ -18,7 +18,7 @@ pub use anydb_kv_txn::merge_write_cond;
 use anydb_spi_kv::{CommitRes, ShardFence, WriteItem};
 #[cfg(not(feature = "server"))]
 use anydb_spi_kv::{KvErr, KvResult, WriteCond};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_exec::sleep;
 use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
@@ -75,20 +75,10 @@ const BG_RETRY_MAX: u32 = 8;
 const BG_RETRY_DELAY: Duration = Duration::from_millis(10);
 const INTENT_RESOLVE_MAX_RETRY: u32 = 8;
 
-thread_local! {
-  static COORD_INSTANCE_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn new_txn_salt(self_node: NodeId) -> u64 {
-  let seq = COORD_INSTANCE_SEQ.with(|cell| {
-    let next = cell.get().wrapping_add(1);
-    cell.set(next);
-    next
-  });
-  new_instance_salt(seq, self_node)
-}
-
 /// Merges two write preconditions for the same key within one transaction.
+///
+/// Re-exports `anydb_kv_txn::merge_write_cond` when `feature = "server"` is enabled;
+/// consolidation into `anydb_spi_kv::WriteCond::merge` awaits cross-crate `spi/kv` changes.
 #[cfg(not(feature = "server"))]
 pub fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
   match (prev, next) {
@@ -169,7 +159,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
 {
   /// Builds a coordinator using `client` for routing/RPC and `clock` for HLC timestamps.
   pub fn new(client: Rc<KvRpcClient<D, S>>, clock: Rc<HlcClock<W>>, now_ms: Rc<Cell<u64>>) -> Self {
-    let txn_salt = new_txn_salt(client.self_node());
+    let txn_salt = new_instance_salt(client.next_coord_seq(), client.self_node());
     Self {
       client,
       clock,
@@ -205,7 +195,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
     if self.sequential_ids {
       seq
     } else {
-      splitmix64(self.txn_salt ^ seq).max(1)
+      let self_addr = ptr::from_ref(self) as usize as u64;
+      splitmix64(self.txn_salt ^ self_addr.rotate_left(19) ^ seq).max(1)
     }
   }
 

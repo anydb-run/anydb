@@ -11,8 +11,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::WorkerEngine;
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use anydb_spi_worker::{
-  BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
-  WorkerReq, WorkerRes,
+  ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerReq, WorkerRes,
 };
 #[cfg(feature = "worker_workerd")]
 use anydb_spi_worker::{WorkerHost, WorkerResult};
@@ -20,7 +19,7 @@ use anydb_spi_worker::{WorkerHost, WorkerResult};
 pub use anydb_worker_workerd::WorkerdEngine;
 
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-use crate::worker_host::ServerWorkerHost;
+use crate::worker_host::{HostOpGate, ServerWorkerHost};
 
 /// Returns whether the embedded workerd engine was compiled in.
 #[cfg(feature = "worker_workerd")]
@@ -57,21 +56,15 @@ pub struct WorkerdCore<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore +
 
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 impl<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdCore<B, O> {
-  /// Builds one worker core bound to `engine`, `obj`, and its binding specifications.
+  /// Builds one worker core bound to `engine`, `obj`, and its shared host gate.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
     obj: O,
-    db_binding_li: &[DbBindingSpec],
-    bucket_binding_li: &[BucketBindingSpec],
     memory_budget: u64,
     max_workers: usize,
+    op_gate: Rc<HostOpGate>,
   ) -> anydb_spi_worker::WorkerResult<Self> {
-    let host = Box::new(ServerWorkerHost::new(
-      engine,
-      obj,
-      db_binding_li,
-      bucket_binding_li,
-    )?);
+    let host = Box::new(ServerWorkerHost::with_gate(engine, obj, &[], &[], op_gate)?);
     let engine = WorkerdEngine::new_with_email(host.as_ref(), memory_budget, max_workers)?;
     Ok(Self {
       engine,

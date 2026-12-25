@@ -94,6 +94,18 @@ impl ObjStore for TrackingObj {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    let fail = {
+      let mut s = self.stats.borrow_mut();
+      s.delete_calls += 1;
+      s.inject_delete_err
+    };
+    if fail {
+      return Err(ObjErr::Backend(Box::from("injected delete failure")));
+    }
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.stats.borrow_mut().list_page_calls += 1;
     self.inner.list_page(req).await
@@ -363,7 +375,8 @@ async fn os3_05_truncate_wal_before_uses_at_most_one_get_across_64_segments() {
   }
   for i in 60_u64..=64 {
     let kept_key = ObjKey::parse(&format!("shard/35/wal/{i:020}")).unwrap();
-    assert!(obj.inner.head(&kept_key).await.is_ok());
+    let kept_meta = obj.inner.head(&kept_key).await.unwrap();
+    assert!(kept_meta.size_byte > 0, "kept wal/{i} must be non-empty");
   }
 
   // Also test boundary-spanning segment when a multi-record WAL segment straddles the watermark.
@@ -389,7 +402,8 @@ async fn os3_05_truncate_wal_before_uses_at_most_one_get_across_64_segments() {
     sb.get_calls
   );
   let boundary_key = ObjKey::parse("shard/38/wal/00000000000000000008").unwrap();
-  assert!(obj_b.inner.head(&boundary_key).await.is_ok());
+  let boundary_meta = obj_b.inner.head(&boundary_key).await.unwrap();
+  assert!(boundary_meta.size_byte > 0);
 }
 
 #[hio::test]

@@ -76,6 +76,10 @@ impl ObjStore for ConcurrentTrackDrive {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -122,6 +126,13 @@ impl ObjStore for FaultMetaStore {
       return Err(ObjErr::Backend("injected meta delete fault".into()));
     }
     self.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    if self.fail_delete.get() {
+      return Err(ObjErr::Backend("injected meta delete fault".into()));
+    }
+    self.inner.delete_if_version(key, expected_version).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

@@ -2,7 +2,7 @@
 
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use anydb_spi_cluster::{MemberState, NodeRoleMask};
+use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
 use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, ShardId,
   TopoVer,
@@ -150,17 +150,20 @@ struct WireEndpointVec {
 }
 
 #[derive(Encode, Decode)]
+pub(crate) struct WireMember {
+  pub(crate) id: u64,
+  pub(crate) incarnation: u64,
+  pub(crate) locality: WireLocality,
+  pub(crate) endpoint_li: Vec<WireEndpoint>,
+  pub(crate) state: u8,
+  pub(crate) roles: u16,
+  pub(crate) ready_roles: u16,
+  pub(crate) last_seen_ms: u64,
+}
+
+#[derive(Encode, Decode)]
 enum WireTopoOp {
-  UpsertMember {
-    id: u64,
-    incarnation: u64,
-    locality: WireLocality,
-    endpoint_li: Vec<WireEndpoint>,
-    state: u8,
-    roles: u16,
-    ready_roles: u16,
-    last_seen_ms: u64,
-  },
+  UpsertMember(WireMember),
   SetShardOverride {
     shard: u64,
     entry: WireOverride,
@@ -348,6 +351,35 @@ pub(crate) fn from_wire_override(wire: WireOverride) -> TopoResult<OwnerOverride
   })
 }
 
+#[inline]
+pub(crate) fn member_to_wire(member: &MemberInfo) -> WireMember {
+  WireMember {
+    id: member.id.0,
+    incarnation: member.incarnation,
+    locality: to_wire_locality(member.locality),
+    endpoint_li: to_wire_endpoint_li(&member.endpoint_li),
+    state: state_to_u8(member.state),
+    roles: member.roles.raw(),
+    ready_roles: member.ready_roles.raw(),
+    last_seen_ms: member.last_seen_ms.0,
+  }
+}
+
+#[inline]
+pub(crate) fn member_from_wire(wire: WireMember, ver: TopoVer) -> TopoResult<MemberInfo> {
+  Ok(MemberInfo {
+    id: NodeId(wire.id),
+    incarnation: wire.incarnation,
+    locality: from_wire_locality(wire.locality)?,
+    endpoint_li: from_wire_endpoint_li(wire.endpoint_li)?,
+    state: state_from_u8(wire.state)?,
+    roles: NodeRoleMask::from_raw(wire.roles),
+    ready_roles: NodeRoleMask::from_raw(wire.ready_roles),
+    ver,
+    last_seen_ms: DeadlineMs(wire.last_seen_ms),
+  })
+}
+
 impl TopoDelta {
   /// Encodes this topology delta into a deterministic `icode` binary payload.
   pub fn encode(&self) -> Vec<u8> {
@@ -364,7 +396,7 @@ impl TopoDelta {
           roles,
           ready_roles,
           last_seen_ms,
-        } => WireTopoOp::UpsertMember {
+        } => WireTopoOp::UpsertMember(WireMember {
           id: id.0,
           incarnation: *incarnation,
           locality: to_wire_locality(*locality),
@@ -373,7 +405,7 @@ impl TopoDelta {
           roles: roles.raw(),
           ready_roles: ready_roles.raw(),
           last_seen_ms: last_seen_ms.0,
-        },
+        }),
         TopoOp::SetShardOverride { shard, entry } => WireTopoOp::SetShardOverride {
           shard: shard.0,
           entry: to_wire_override(entry),
@@ -409,24 +441,15 @@ impl TopoDelta {
     let mut op_li = Vec::with_capacity(wire.op_li.len());
     for op in wire.op_li {
       op_li.push(match op {
-        WireTopoOp::UpsertMember {
-          id,
-          incarnation,
-          locality,
-          endpoint_li,
-          state,
-          roles,
-          ready_roles,
-          last_seen_ms,
-        } => TopoOp::UpsertMember {
-          id: NodeId(id),
-          incarnation,
-          locality: from_wire_locality(locality)?,
-          endpoint_li: from_wire_endpoint_li(endpoint_li)?,
-          state: state_from_u8(state)?,
-          roles: NodeRoleMask::from_raw(roles),
-          ready_roles: NodeRoleMask::from_raw(ready_roles),
-          last_seen_ms: DeadlineMs(last_seen_ms),
+        WireTopoOp::UpsertMember(m) => TopoOp::UpsertMember {
+          id: NodeId(m.id),
+          incarnation: m.incarnation,
+          locality: from_wire_locality(m.locality)?,
+          endpoint_li: from_wire_endpoint_li(m.endpoint_li)?,
+          state: state_from_u8(m.state)?,
+          roles: NodeRoleMask::from_raw(m.roles),
+          ready_roles: NodeRoleMask::from_raw(m.ready_roles),
+          last_seen_ms: DeadlineMs(m.last_seen_ms),
         },
         WireTopoOp::SetShardOverride { shard, entry } => TopoOp::SetShardOverride {
           shard: ShardId(shard),

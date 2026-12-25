@@ -69,11 +69,13 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
       0,
       "a 64-bit holder with a live heartbeat must not be reclaimed"
     );
-    assert!(
-      holder_catalog
-        .get_advisory_lock(org_id, db_id, id, budget)
-        .await?
-        .is_some()
+    let held = holder_catalog
+      .get_advisory_lock(org_id, db_id, id, budget)
+      .await?
+      .ok_or(Error::CorruptValue)?;
+    assert_eq!(
+      (held.owner_id, held.kind, held.lock_id),
+      (holder.owner_id(), id.kind, id.value)
     );
 
     holder_catalog

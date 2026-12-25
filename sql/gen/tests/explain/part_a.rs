@@ -109,10 +109,28 @@ fn json_output_uses_pg_field_name_for_pgadmin() {
     plan_json.get("Node Type").and_then(|v| v.as_str()),
     Some("Limit")
   );
-  assert!(entry.get("Planning Time").is_some());
-  assert!(entry.get("Execution Time").is_some());
-  assert!(entry.get("Planning").is_some());
-  assert!(entry.get("Serialization").is_some());
+  let planning_ms = entry
+    .get("Planning Time")
+    .and_then(|v| v.as_f64())
+    .expect("Planning Time number");
+  assert!(planning_ms >= 0.0);
+  let execution_ms = entry
+    .get("Execution Time")
+    .and_then(|v| v.as_f64())
+    .expect("Execution Time number");
+  assert!(execution_ms >= 0.0);
+  let planning = entry.get("Planning").expect("Planning object");
+  assert!(planning.is_object());
+  assert_eq!(
+    planning.get("Memory Used").and_then(|v| v.as_u64()),
+    Some(0)
+  );
+  let serialization = entry.get("Serialization").expect("Serialization object");
+  assert!(serialization.is_object());
+  assert_eq!(
+    serialization.get("Format").and_then(|v| v.as_str()),
+    Some("text")
+  );
   assert!(text.contains("Shared Hit Blocks"));
   assert!(text.contains("Actual Total Time"));
   assert!(text.contains("Memory Used"));
@@ -208,7 +226,17 @@ fn scan_pushdown_is_attached_and_rendered() {
     .and_then(|entry| entry.get("Plan"))
     .expect("plan");
   let scan_json = plan_json.get("ScanPushdown").expect("scan pushdown");
-  assert!(scan_json.get("Operators").is_some());
+  let operators = scan_json
+    .get("Operators")
+    .and_then(|v| v.as_array())
+    .expect("Operators array");
+  assert_eq!(
+    operators
+      .first()
+      .and_then(|op| op.get("Operator"))
+      .and_then(|v| v.as_str()),
+    Some("TableScan")
+  );
   assert!(text.contains("ScanPushdown"));
   assert!(text.contains("TableScan"));
   assert!(text.contains("partition_by"));

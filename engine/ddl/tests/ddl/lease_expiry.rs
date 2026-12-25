@@ -116,7 +116,8 @@ impl StealBackend {
       TimeoutBudget::empty(),
     )
     .await;
-    assert!(res.is_ok(), "the rival must install its table lock");
+    let rival_ts = res.expect("the rival must install its table lock");
+    assert!(rival_ts > 0);
   }
 }
 

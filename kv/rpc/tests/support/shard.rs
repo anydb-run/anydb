@@ -11,7 +11,7 @@ use hio::PlatDriver;
 use hio_cache::RegionCfg;
 
 /// Opens a `ShardMgr` backed by `obj`, an on-disk region cache under `dir`, and `clock_ms`.
-pub async fn make_shard_mgr<O: ObjStore + Clone>(
+pub async fn make_shard_mgr<O: ObjStore + Clone + 'static>(
   dir: &Path,
   node_id: u64,
   obj: O,

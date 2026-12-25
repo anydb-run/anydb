@@ -257,9 +257,17 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
           })
           .await
           .expect("send");
+        let reply_err = reply_rx
+          .recv()
+          .await
+          .expect("ctrl reply")
+          .expect_err("TrySetPeerAddr on unknown peer 999 must fail explicitly");
         assert!(
-          reply_rx.recv().await.expect("ctrl reply").is_err(),
-          "TrySetPeerAddr on unknown peer 999 must fail explicitly"
+          matches!(
+            &reply_err,
+            anydb_srv::Error::Server(msg) if msg.contains("999")
+          ),
+          "{reply_err}"
         );
         stop.trigger();
         let _ = h.await;

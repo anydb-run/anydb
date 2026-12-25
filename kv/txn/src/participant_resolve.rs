@@ -8,13 +8,16 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, SysWallClock, WallClock};
 
 use crate::{
-  mvcc::{encode_intent_key, encode_mvcc_key, encode_mvcc_val_with_source, encode_txn_key},
+  mvcc::{
+    encode_intent_key, encode_mvcc_key, encode_mvcc_put_slice, encode_mvcc_val_with_source,
+    encode_txn_key,
+  },
   participant::{
     IntentOp, IntentRecord, TxnDecision, TxnRecord, TxnStatus, map_hlc_err, map_lsm_err,
-    read_intent_raw, read_txn_raw,
+    read_intent_raw_only, read_txn_raw,
   },
   participant_codec::encode_txn_record,
-  store::{acquire_key_gate_li, acquire_txn_gate},
+  store::{KeyGateMgr, acquire_key_gate_li_in, acquire_txn_gate},
 };
 
 enum ResolveMode<'a> {
@@ -164,6 +167,7 @@ fn build_resolve_plan(
 async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
   engine: &LsmEngine<O, D>,
   clock: Option<&HlcClock<W>>,
+  gate: Option<&KeyGateMgr>,
   txn_id: u64,
   start_ts: HlcTs,
   mode: ResolveMode<'_>,
@@ -190,7 +194,7 @@ async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
   };
 
   let shard_id = engine.shard_id();
-  let _txn_guard = acquire_txn_gate(shard_id, txn_id, start_ts).await;
+  let _txn_guard = acquire_txn_gate(gate, shard_id, txn_id, start_ts).await;
   let existing = read_txn_raw(engine, start_ts, txn_id).await?;
   let mut plan = build_resolve_plan(existing, txn_id, start_ts, &mode)?;
   let extra_key_li = match mode {
@@ -198,17 +202,17 @@ async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
     _ => &[],
   };
   let sorted_key_li = collect_sorted_key_li(&plan.rec.key_li, extra_key_li);
-  let _key_guard_li = acquire_key_gate_li(shard_id, &sorted_key_li).await;
+  let _key_guard_li = acquire_key_gate_li_in(gate, shard_id, &sorted_key_li).await;
 
   let mut wal_op_li = Vec::with_capacity(sorted_key_li.len() * 2 + usize::from(plan.write_rec));
   for key in &sorted_key_li {
-    match read_intent_raw(engine, key).await? {
-      Some(intent) if intent.txn_id == txn_id && intent.start_ts == start_ts => {
+    match read_intent_raw_only(engine, key).await? {
+      Some((intent, _)) if intent.txn_id == txn_id && intent.start_ts == start_ts => {
         if plan.rec.primary_key.is_empty() && !intent.primary_key.is_empty() {
           plan.rec.primary_key.clone_from(&intent.primary_key);
         }
         if let Some(ts) = plan.commit_ts {
-          push_commit_intent_ops(key, &intent, ts, &mut wal_op_li);
+          push_commit_intent_ops(key, intent, ts, &mut wal_op_li);
         } else {
           wal_op_li.push(WalOp::delete(encode_intent_key(key)));
         }
@@ -252,6 +256,28 @@ pub async fn participant_commit<O: ObjStore, D: FsExtDriver, W: WallClock>(
   resolve_txn_serialized(
     engine,
     Some(clock),
+    None,
+    txn_id,
+    start_ts,
+    ResolveMode::Commit { commit_ts },
+  )
+  .await?
+  .ok_or_else(|| KvErr::Internal(Box::from("missing commit result")))
+}
+
+/// Atomically commits a prepared shard participant under an explicit [`KeyGateMgr`].
+pub async fn participant_commit_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+  engine: &LsmEngine<O, D>,
+  clock: &HlcClock<W>,
+  txn_id: u64,
+  start_ts: HlcTs,
+  commit_ts: HlcTs,
+  gate: &KeyGateMgr,
+) -> KvResult<CommitRes> {
+  resolve_txn_serialized(
+    engine,
+    Some(clock),
+    Some(gate),
     txn_id,
     start_ts,
     ResolveMode::Commit { commit_ts },
@@ -262,16 +288,16 @@ pub async fn participant_commit<O: ObjStore, D: FsExtDriver, W: WallClock>(
 
 fn push_commit_intent_ops(
   key: &[u8],
-  intent: &IntentRecord,
+  intent: IntentRecord,
   commit_ts: HlcTs,
   wal_op_li: &mut Vec<WalOp>,
 ) {
-  match &intent.op {
+  match intent.op {
     IntentOp::LockOnly => {}
     IntentOp::Put(val) => {
       wal_op_li.push(WalOp::put(
         encode_mvcc_key(key, commit_ts),
-        encode_mvcc_val_with_source(&WriteOp::Put(val.clone()), intent.txn_source),
+        encode_mvcc_put_slice(&val, intent.txn_source),
       ));
     }
     IntentOp::Delete => {
@@ -296,6 +322,27 @@ pub async fn participant_abort<O: ObjStore, D: FsExtDriver>(
   let _ = resolve_txn_serialized::<O, D, SysWallClock>(
     engine,
     None,
+    None,
+    txn_id,
+    start_ts,
+    ResolveMode::Abort { primary_key_hint },
+  )
+  .await?;
+  Ok(())
+}
+
+/// Atomically aborts `(txn_id, start_ts)` under an explicit [`KeyGateMgr`].
+pub async fn participant_abort_with_gate<O: ObjStore, D: FsExtDriver>(
+  engine: &LsmEngine<O, D>,
+  txn_id: u64,
+  start_ts: HlcTs,
+  primary_key_hint: &[u8],
+  gate: &KeyGateMgr,
+) -> KvResult<()> {
+  let _ = resolve_txn_serialized::<O, D, SysWallClock>(
+    engine,
+    None,
+    Some(gate),
     txn_id,
     start_ts,
     ResolveMode::Abort { primary_key_hint },
@@ -319,7 +366,7 @@ pub async fn participant_status<O: ObjStore, D: FsExtDriver>(
     TxnDecision::Pending => {
       let mut expire_ms = 0_u64;
       if let Some(first_key) = rec.key_li.first()
-        && let Some(intent) = read_intent_raw(engine, first_key).await?
+        && let Some((intent, _)) = read_intent_raw_only(engine, first_key).await?
         && intent.txn_id == txn_id
         && intent.start_ts == start_ts
       {
@@ -347,6 +394,32 @@ pub async fn participant_unlock<O: ObjStore, D: FsExtDriver, W: WallClock>(
   let _ = resolve_txn_serialized(
     engine,
     Some(clock),
+    None,
+    txn_id,
+    start_ts,
+    ResolveMode::Unlock {
+      key_li,
+      decision_hint,
+    },
+  )
+  .await?;
+  Ok(())
+}
+
+/// Resolves and unlocks `key_li` under an explicit [`KeyGateMgr`].
+pub async fn participant_unlock_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+  engine: &LsmEngine<O, D>,
+  clock: &HlcClock<W>,
+  txn_id: u64,
+  start_ts: HlcTs,
+  key_li: &[Vec<u8>],
+  decision_hint: Option<TxnDecision>,
+  gate: &KeyGateMgr,
+) -> KvResult<()> {
+  let _ = resolve_txn_serialized(
+    engine,
+    Some(clock),
+    Some(gate),
     txn_id,
     start_ts,
     ResolveMode::Unlock {

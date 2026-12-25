@@ -4,8 +4,8 @@ use core::result;
 use std::io;
 
 use anydb_base::{
-  SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR,
-  SqlDiag, TimeoutKind,
+  Error as AnydbBaseError, SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag, TimeoutKind,
 };
 use anydb_fts_core::TsError;
 use anydb_index::Error as AnydbIndexError;
@@ -94,6 +94,16 @@ const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
     _ => None,
+  }
+}
+
+impl From<AnydbBaseError> for Error {
+  #[inline]
+  fn from(err: AnydbBaseError) -> Self {
+    match err {
+      AnydbBaseError::Timeout(kind) => Self::Timeout(kind),
+      _ => Self::Timeout(TimeoutKind::Statement),
+    }
   }
 }
 

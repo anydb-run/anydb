@@ -114,10 +114,9 @@ fn sf16_zero_copy_distance_bytes_performs_zero_heap_allocations()
       .is_nan()
   );
   let bad = [f32::NAN, 1.0];
-  assert!(
-    VectorMetric::L2
-      .distance_bytes(&bad, &right_raw[..8])
-      .is_err()
-  );
+  assert!(matches!(
+    VectorMetric::L2.distance_bytes(&bad, &right_raw[..8]),
+    Err(Error::InvalidVector)
+  ));
   Ok(())
 }

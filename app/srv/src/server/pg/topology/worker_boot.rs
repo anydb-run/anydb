@@ -197,7 +197,8 @@ pub(super) async fn drive_sql_worker(
         let expected_pg_stat_cnt = usize::from(flags.pg_enabled)
           * (1 + usize::from(flags.tls_enabled) + usize::from(flags.uds_enabled && local == 0));
 
-        let boot_gate = init_worker_boot_gate(local, &cfg, &engine, boot_rx, &stop).await?;
+        let boot_gate =
+          init_worker_boot_gate(local, &cfg, &engine, &module, boot_rx, &stop).await?;
         let scope = Rc::new(ModuleScope::new());
         #[cfg(feature = "worker_workerd")]
         let (deploy_tx, worker_deploy_rx) = if local == 0 && flags.roles.worker {

@@ -9,7 +9,7 @@ use std::time::Instant;
 use anydb_base::{TimeoutBudget, hlc_to_tso_u64};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond};
 
-use crate::error::{Error, Result, budget_deadline, timeout_err};
+use crate::error::{Error, Result, timeout_err};
 
 /// Logical operation encoded in one [`CatalogMutation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub async fn commit_mutation_li<B: KvStore>(
   if mutation_li.is_empty() {
     return Ok(0);
   }
-  let deadline = budget_deadline(budget)?;
+  let deadline = budget.effective_deadline_checked()?;
   let txn = backend.begin(deadline).await?;
   commit_txn_mutations(backend, txn, mutation_li, budget).await
 }
@@ -120,11 +120,11 @@ pub async fn commit_txn_mutations<B: KvStore>(
     let _ = txn.rollback().await;
     return Ok(0);
   }
-  let deadline = match budget_deadline(budget) {
+  let deadline = match budget.effective_deadline_checked() {
     Ok(deadline) => deadline,
     Err(err) => {
       let _ = txn.rollback().await;
-      return Err(err);
+      return Err(err.into());
     }
   };
 

@@ -65,7 +65,11 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
     }
     assert_eq!(cache.len(), 64);
     assert!(cache.slot_cnt() <= 64);
-    assert!(cache.slot_of(key(9_999)).is_some());
+    let recent = cache
+      .slot_of(key(9_999))
+      .expect("most recent slot must stay cached");
+    assert_eq!(recent.next, 2);
+    assert!(recent.end >= 2);
     assert!(cache.slot_of(key(0)).is_none());
 
     assert_eq!(cache.reclaim(16), 48);
@@ -93,7 +97,13 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
     }
     assert_eq!(cache.invalidate_org(1), 8);
     assert_eq!(cache.len(), 8);
-    assert!(cache.slot_of(column(2, 1, 0)).is_some());
+    assert_eq!(
+      cache
+        .slot_of(column(2, 1, 0))
+        .expect("org 2 slot must survive")
+        .next,
+      2
+    );
     assert!(cache.slot_of(column(1, 1, 0)).is_none());
 
     for seq in 0..4 {
@@ -116,7 +126,13 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
     }
     assert_eq!(cache.invalidate_db(3, 1), 4);
     assert!(cache.slot_of(column(3, 1, 0)).is_none());
-    assert!(cache.slot_of(column(3, 2, 0)).is_some());
+    assert_eq!(
+      cache
+        .slot_of(column(3, 2, 0))
+        .expect("db 2 slot must survive")
+        .next,
+      2
+    );
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())
@@ -400,7 +416,10 @@ fn remove_db_drops_only_one_database() -> TestResult {
       .await?;
     cache.remove_db_budget(1, 2, TimeoutBudget::empty()).await?;
     assert!(cache.slot_of(first).is_none());
-    assert!(cache.slot_of(second).is_some());
+    assert_eq!(
+      cache.slot_of(second).expect("db 2 slot must survive").next,
+      2
+    );
     assert_eq!(
       cache
         .alloc_one_budget(first, AutoIdKind::Int8, 0, TimeoutBudget::empty())
@@ -434,15 +453,29 @@ fn failed_cold_fetch_keeps_a_healthy_tail_slot() -> TestResult {
       .alloc_one_budget(key(31), AutoIdKind::Int8, 0, TimeoutBudget::empty())
       .await?;
     cache.store().fail_next_fetch();
-    assert!(
+    assert!(matches!(
       cache
         .alloc_one_budget(key(32), AutoIdKind::Int8, 0, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+        .await,
+      Err(AutoIdErr::Config {
+        reason: "injected fetch failure"
+      })
+    ));
     // A failed cold refill must not evict the least recently used healthy slot.
-    assert!(cache.slot_of(key(30)).is_some());
-    assert!(cache.slot_of(key(31)).is_some());
+    assert_eq!(
+      cache
+        .slot_of(key(30))
+        .expect("lru slot 30 must survive")
+        .next,
+      2
+    );
+    assert_eq!(
+      cache
+        .slot_of(key(31))
+        .expect("mru slot 31 must survive")
+        .next,
+      2
+    );
     assert!(cache.slot_of(key(32)).is_none());
     Ok::<(), AutoIdErr>(())
   })?;

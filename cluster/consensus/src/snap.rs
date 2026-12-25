@@ -1,6 +1,6 @@
 //! Byte-budgeted chunked snapshot streaming over `hio_rpc` bidirectional streams.
 
-use std::{cell::Cell, time::Duration};
+use core::{cell::Cell, future::Future, time::Duration};
 
 use hio::{Either, select, time::timeout};
 use hio_quic_plain::PlainStream;
@@ -342,7 +342,10 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
   .await
   .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
 
-  let meta_frame = read_snap_frame(&mut stream, &call_budget).await?;
+  let meta_frame = match read_snap_frame(&mut stream, &call_budget).await {
+    Ok(f) => f,
+    Err(err) => return cancel_snap_and_fail(client, &mut stream, err).await,
+  };
   let meta = match meta_frame.kind {
     MsgKind::RespErr => {
       if meta_frame.err_code == ERR_NO_SNAPSHOT {
@@ -357,16 +360,29 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
           .into(),
       ));
     }
-    MsgKind::StreamItem => decode_msg::<SnapStreamMeta>(&meta_frame.payload)
-      .map_err(|e| DriverErr::Rpc(e.to_string().into()))?,
-    _ => return Err(DriverErr::Rpc("unexpected snapshot meta frame".into())),
+    MsgKind::StreamItem => match decode_msg::<SnapStreamMeta>(&meta_frame.payload) {
+      Ok(m) => m,
+      Err(e) => {
+        return cancel_snap_and_fail(client, &mut stream, DriverErr::Rpc(e.to_string().into()))
+          .await;
+      }
+    },
+    _ => {
+      return cancel_snap_and_fail(
+        client,
+        &mut stream,
+        DriverErr::Rpc("unexpected snapshot meta frame".into()),
+      )
+      .await;
+    }
   };
 
   if meta.through_slot < min_slot.0 {
     return cancel_snap_and_fail(client, &mut stream, DriverErr::NoSnapshot).await;
   }
-  let total_bytes =
-    usize::try_from(meta.total_bytes).map_err(|_| DriverErr::SnapshotBudgetExceeded)?;
+  let Ok(total_bytes) = usize::try_from(meta.total_bytes) else {
+    return cancel_snap_and_fail(client, &mut stream, DriverErr::SnapshotBudgetExceeded).await;
+  };
   if total_bytes > cfg.max_total_bytes
     || meta.chunk_byte == 0
     || meta.chunk_byte as usize > budget.max_bytes()
@@ -390,8 +406,86 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
   } else {
     None
   };
-  let mut state_byte = Vec::new();
   let mut spool: Option<S::File> = None;
+  match pull_snap_body(
+    &mut stream,
+    &call_budget,
+    PullBodySpec {
+      meta,
+      total_bytes,
+      use_mem,
+    },
+    ctx,
+    &mut spool,
+  )
+  .await
+  {
+    Ok(snap) => Ok(snap),
+    Err(PullBodyErr::Server(err)) => {
+      cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
+      Err(err)
+    }
+    Err(PullBodyErr::Stream(err)) => {
+      cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
+      cancel_snap_and_fail(client, &mut stream, err).await
+    }
+  }
+}
+
+struct PullBodySpec {
+  meta: SnapStreamMeta,
+  total_bytes: usize,
+  use_mem: bool,
+}
+
+enum PullBodyErr {
+  Server(DriverErr),
+  Stream(DriverErr),
+}
+
+async fn acquire_chunk_with_budget(
+  budget: &SnapBudget,
+  use_mem: bool,
+  chunk_len: usize,
+  call_budget: &CallBudget,
+) -> Result<SnapBudgetGuard, PullBodyErr> {
+  let Some(rem) = call_budget.remaining() else {
+    return Err(PullBodyErr::Stream(DriverErr::Rpc(
+      "snapshot timeout".into(),
+    )));
+  };
+  let res = if use_mem {
+    timeout(rem, budget.acquire_admitted(chunk_len)).await
+  } else {
+    timeout(rem, budget.acquire(chunk_len)).await
+  };
+  match res {
+    Ok(Ok(g)) => Ok(g),
+    Ok(Err(err)) => Err(PullBodyErr::Stream(err)),
+    Err(_) => Err(PullBodyErr::Stream(DriverErr::Rpc(
+      "snapshot timeout".into(),
+    ))),
+  }
+}
+
+async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  stream: &mut PlainStream<D>,
+  call_budget: &CallBudget,
+  spec: PullBodySpec,
+  ctx: SnapPullCtx<'_, S>,
+  spool: &mut Option<S::File>,
+) -> Result<Snapshot, PullBodyErr> {
+  let PullBodySpec {
+    meta,
+    total_bytes,
+    use_mem,
+  } = spec;
+  let SnapPullCtx {
+    budget,
+    spool_store,
+    cleanup_errs,
+  } = ctx;
+  let mut state_byte = Vec::new();
   let mut spool_crc = Crc32Stream::new();
   let mut total_guard = SnapBudgetGuard::empty(budget);
   let mut received_bytes = 0_usize;
@@ -399,86 +493,54 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
   let mut expected_off = 0_u64;
 
   loop {
-    let frame = match read_snap_frame(&mut stream, &call_budget).await {
-      Ok(f) => f,
-      Err(err) => {
-        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-        return Err(err);
-      }
-    };
+    let frame = read_snap_frame(stream, call_budget)
+      .await
+      .map_err(PullBodyErr::Stream)?;
     match frame.kind {
       MsgKind::RespErr => {
-        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-        return Err(DriverErr::Rpc(
+        return Err(PullBodyErr::Server(DriverErr::Rpc(
           String::from_utf8_lossy(&frame.payload).into_owned().into(),
-        ));
+        )));
       }
       MsgKind::StreamItem => {
-        let chunk: SnapChunkMsg = match decode_msg(&frame.payload) {
-          Ok(c) => c,
-          Err(e) => {
-            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-            return Err(DriverErr::Rpc(e.to_string().into()));
-          }
-        };
+        let chunk: SnapChunkMsg = decode_msg(&frame.payload)
+          .map_err(|e| PullBodyErr::Stream(DriverErr::Rpc(e.to_string().into())))?;
         let chunk_len = chunk.data.len();
         if chunk_len == 0 {
-          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-          return cancel_snap_and_fail(
-            client,
-            &mut stream,
-            DriverErr::CorruptRecord("empty snapshot chunk".into()),
-          )
-          .await;
+          return Err(PullBodyErr::Stream(DriverErr::CorruptRecord(
+            "empty snapshot chunk".into(),
+          )));
         }
         if chunk.seq != expected_seq
           || chunk.offset != expected_off
           || chunk_len > meta.chunk_byte as usize
           || received_bytes.saturating_add(chunk_len) > total_bytes
         {
-          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-          return cancel_snap_and_fail(
-            client,
-            &mut stream,
-            DriverErr::CorruptRecord("snapshot chunk bounds mismatch".into()),
-          )
-          .await;
+          return Err(PullBodyErr::Stream(DriverErr::CorruptRecord(
+            "snapshot chunk bounds mismatch".into(),
+          )));
         }
 
-        let guard_res = if use_mem {
-          wait_with_budget(
-            client,
-            &mut stream,
-            &call_budget,
-            budget.acquire_admitted(chunk_len),
-          )
-          .await
-        } else {
-          wait_with_budget(client, &mut stream, &call_budget, budget.acquire(chunk_len)).await
-        };
-        let guard = match guard_res {
-          Ok(g) => g,
-          Err(err) => {
-            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-            return Err(err);
-          }
-        };
+        let guard = acquire_chunk_with_budget(budget, use_mem, chunk_len, call_budget).await?;
         if use_mem {
           total_guard.merge(guard);
           state_byte.extend_from_slice(&chunk.data);
         } else {
-          let dst = match &mut spool {
+          let dst = match spool {
             Some(s) => s,
-            None => match spool_store.create_spool(total_bytes).await {
-              Ok(created) => spool.insert(created),
-              Err(err) => return Err(err),
-            },
+            None => {
+              let created = spool_store
+                .create_spool(total_bytes)
+                .await
+                .map_err(PullBodyErr::Stream)?;
+              spool.insert(created)
+            }
           };
           spool_crc.update(&chunk.data);
-          if let Err(err) = spool_store.write_chunk(dst, chunk.data).await {
-            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-            return Err(err);
-          }
+          spool_store
+            .write_chunk(dst, chunk.data)
+            .await
+            .map_err(PullBodyErr::Stream)?;
           drop(guard);
         }
         received_bytes = received_bytes.saturating_add(chunk_len);
@@ -486,17 +548,12 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
         expected_off = expected_off.saturating_add(chunk_len as u64);
 
         // Replenish sender credit per chunk to prevent multi-peer budget deadlocks.
-        let credit_payload = match encode_msg(&SnapCreditMsg {
+        let credit_payload = encode_msg(&SnapCreditMsg {
           grant_bytes: chunk_len as u32,
-        }) {
-          Ok(p) => p,
-          Err(e) => {
-            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-            return Err(DriverErr::Rpc(e.to_string().into()));
-          }
-        };
+        })
+        .map_err(|e| PullBodyErr::Stream(DriverErr::Rpc(e.to_string().into())))?;
         if let Err(err) = write_frame(
-          &mut stream,
+          stream,
           &RpcFrame::new(
             MsgKind::StreamItem,
             SVC_WITNESS,
@@ -508,45 +565,41 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
         .await
           && !matches!(err, RpcErr::Canceled)
         {
-          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-          return Err(DriverErr::Rpc(err.to_string().into()));
+          return Err(PullBodyErr::Stream(DriverErr::Rpc(err.to_string().into())));
         }
       }
       MsgKind::StreamEnd => {
-        let end: SnapEndMsg = match decode_msg(&frame.payload) {
-          Ok(e) => e,
-          Err(e) => {
-            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-            return Err(DriverErr::Rpc(e.to_string().into()));
-          }
-        };
+        let end: SnapEndMsg = decode_msg(&frame.payload)
+          .map_err(|e| PullBodyErr::Stream(DriverErr::Rpc(e.to_string().into())))?;
         if end.total_bytes != received_bytes as u64
           || received_bytes != total_bytes
           || end.chunk_cnt != expected_seq
           || end.crc32 != meta.crc32
         {
-          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-          return Err(DriverErr::CorruptSnapshot);
+          return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
         }
         let assembled = match spool.take() {
           Some(file) => {
             if spool_crc.finalize() != meta.crc32 {
               spool_store.cleanup_file(file, cleanup_errs).await;
-              return Err(DriverErr::CorruptSnapshot);
+              return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
             }
-            spool_store.finish_read(file, cleanup_errs).await?
+            spool_store
+              .finish_read(file, cleanup_errs)
+              .await
+              .map_err(PullBodyErr::Stream)?
           }
           None => state_byte,
         };
         if crc32(&assembled) != meta.crc32 {
-          return Err(DriverErr::CorruptSnapshot);
+          return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
         }
         let voter_cfg = meta
           .voter_cfg
           .clone()
           .map(from_wire_voter_cfg)
           .transpose()
-          .map_err(|_| DriverErr::CorruptSnapshot)?;
+          .map_err(|_| PullBodyErr::Stream(DriverErr::CorruptSnapshot))?;
         let snap = Snapshot {
           through_slot: Slot(meta.through_slot),
           state_byte: assembled,
@@ -554,13 +607,14 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
           voter_cfg,
         };
         if !snap.verify() {
-          return Err(DriverErr::CorruptSnapshot);
+          return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
         }
         return Ok(snap);
       }
       _ => {
-        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-        return Err(DriverErr::Rpc("unexpected snapshot stream frame".into()));
+        return Err(PullBodyErr::Stream(DriverErr::Rpc(
+          "unexpected snapshot stream frame".into(),
+        )));
       }
     }
   }

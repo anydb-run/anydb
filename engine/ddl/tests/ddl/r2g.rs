@@ -82,7 +82,10 @@ fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
   let mut old_shell = Vec::new();
   old_shell.extend_from_slice(b"GCTK");
   old_shell.push(4);
-  assert!(GcTask::decode(&old_shell).is_err());
+  assert!(matches!(
+    GcTask::decode(&old_shell),
+    Err(Error::InvalidJob(_) | Error::Base(_))
+  ));
   Ok(())
 }
 
@@ -261,9 +264,10 @@ fn gc_drain_stops_at_the_first_task_above_the_safe_point() -> TestResult {
 
 #[test]
 fn malformed_job_bytes_are_rejected() {
+  let err = DdlJob::decode(b"not-a-job").expect_err("an unknown envelope must not be decoded");
   assert!(
-    DdlJob::decode(b"not-a-job").is_err(),
-    "an unknown envelope must not be decoded"
+    matches!(err, Error::Base(_) | Error::InvalidJob(_)),
+    "unexpected decode error: {err:?}"
   );
 }
 

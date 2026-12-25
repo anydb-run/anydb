@@ -13,8 +13,8 @@ use std::{error, io, thread_local};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{
-  ChangeWatcher, Error, InvalidationKey, WatchEvent, WatchKind, WatchScope, WatchSourceEvent,
-  WatchWorker,
+  ChangeWatcher, Error, InvalidationKey, WatchEvent, WatchKind, WatchPayload, WatchScope,
+  WatchSourceEvent, WatchWorker,
 };
 use hio::{
   IoResult,
@@ -449,7 +449,10 @@ fn wake_notifies_from_the_origin_core() -> TestResult {
   let report = router.publish(b"v/7/l", Tso::new(1))?;
   // `OriginWake` asserts the source core inside `wake_from_core`.
   assert_eq!(report.woken_core_cnt, 1);
-  assert!(drain_one(&worker_li, 1)?.is_some());
+  let ev = drain_one(&worker_li, 1)?.expect("blocking list event on core 1");
+  assert_eq!(ev.key(), Some(b"v/7/l".as_slice()));
+  assert_eq!(ev.resolved_ts, Tso::new(1));
+  assert_eq!(ev.kind, WatchKind::BlockingList);
   Ok(())
 }
 
@@ -540,12 +543,18 @@ fn sys_meta_invalidation_targets_only_metadata_subscriber() -> TestResult {
   assert_eq!(report.matched_sub_cnt, 1);
   assert_eq!(report.queued_core_cnt, 1);
   assert_eq!(report.woken_core_cnt, 1);
-  assert!(drain_one(&worker_li, 2)?.is_some());
+  let sys_ev = drain_one(&worker_li, 2)?.expect("sys invalidation event on core 2");
+  assert_eq!(sys_ev.kind, WatchKind::SysMeta);
+  assert_eq!(sys_ev.resolved_ts, Tso::new(5));
+  assert_eq!(sys_ev.payload, WatchPayload::Invalidation(org()));
   assert!(drain_one(&worker_li, 1)?.is_none());
 
   let report = router.publish(b"v/7/l", Tso::new(6))?;
   assert_eq!(report.matched_sub_cnt, 1);
-  assert!(drain_one(&worker_li, 1)?.is_some());
+  let list_ev = drain_one(&worker_li, 1)?.expect("blocking list event on core 1");
+  assert_eq!(list_ev.kind, WatchKind::BlockingList);
+  assert_eq!(list_ev.resolved_ts, Tso::new(6));
+  assert_eq!(list_ev.key(), Some(b"v/7/l".as_slice()));
   assert!(drain_one(&worker_li, 2)?.is_none());
   Ok(())
 }

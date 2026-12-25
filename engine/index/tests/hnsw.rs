@@ -116,24 +116,22 @@ fn hnsw_reject_dimension_mismatch_and_relink_update() -> TestResult {
       .put_node(1, &[0.1, 0.2, 0.3, 0.4], &[], TimeoutBudget::empty())
       .await?;
     index.enqueue(1, TimeoutBudget::empty()).await?;
-    assert!(
+    assert!(matches!(
       index
         .put_node(2, &[0.1, 0.2, 0.3], &[], TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
-    assert!(
-      index
-        .put_node(3, &[], &[], TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(Error::InvalidVector)
+    ));
+    assert!(matches!(
+      index.put_node(3, &[], &[], TimeoutBudget::empty()).await,
+      Err(Error::InvalidVector)
+    ));
+    assert!(matches!(
       index
         .search(&[0.1, 0.2, 0.3], 1, 8, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+        .await,
+      Err(Error::InvalidVector)
+    ));
 
     index
       .put_node(2, &[0.9, 0.8, 0.7, 0.6], &[], TimeoutBudget::empty())

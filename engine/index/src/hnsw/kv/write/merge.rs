@@ -49,7 +49,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// Runs one merge attempt that re-reads the whole batch after a conflict.
   async fn flush_delta_once(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
     self.clear_observed();
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let start_ts = txn.start_ts();
     let staged = match self.stage_flush_delta(limit, start_ts, budget).await {

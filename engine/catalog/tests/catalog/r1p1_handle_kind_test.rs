@@ -19,7 +19,7 @@ fn meta_with(pg_type: Option<SqlType>) -> TableMeta {
     pg_type.unwrap_or(SqlType::Text),
   )];
   let mut constraint_li = Vec::new();
-  if pg_type.is_some() {
+  if let Some(_ty) = pg_type {
     column_li[0].not_null = true;
     constraint_li.push(ConstraintMeta {
       name: "t_pkey".into(),

@@ -533,16 +533,15 @@ fn rv36_03_pre_sweep_failure_preserves_surviving_object_name_indexes() -> TestRe
     tele_kv.reset();
 
     // Schema row is still alive.
-    assert!(
-      raw_kv
-        .get(
-          &schema_key(ORG_ID.get(), DB_ID.get(), SCHEMA_DROP.get()),
-          None,
-          None
-        )
-        .await?
-        .is_some()
-    );
+    let schema_raw = raw_kv
+      .get(
+        &schema_key(ORG_ID.get(), DB_ID.get(), SCHEMA_DROP.get()),
+        None,
+        None,
+      )
+      .await?
+      .expect("aborted schema row must survive");
+    assert_eq!(MetaObject::decode(&schema_raw)?.name, "s_abort");
     // Check both deleted views (chunk 1: v_1 removed atomically with its name key)
     // and surviving views (chunk 2: total_views row AND its SYS_META_NAME key intact).
     let first_view_key = meta_object_key(
@@ -559,11 +558,17 @@ fn rv36_03_pre_sweep_failure_preserves_surviving_object_name_indexes() -> TestRe
       CatalogNameKind::View,
       "v_1",
     );
-    assert_eq!(
-      raw_kv.get(&first_view_key, None, None).await?.is_some(),
-      raw_kv.get(&first_view_nk, None, None).await?.is_some(),
-      "view row and SYS_META_NAME index must stay 1-to-1 across chunked deletion"
-    );
+    match (
+      raw_kv.get(&first_view_key, None, None).await?,
+      raw_kv.get(&first_view_nk, None, None).await?,
+    ) {
+      (Some(row), Some(nk)) => {
+        assert_eq!(MetaObject::decode(&row)?.object_id, 1);
+        assert_eq!(nk, 1_u64.to_be_bytes());
+      }
+      (None, None) => {}
+      (row, nk) => panic!("view row and SYS_META_NAME index diverged: row={row:?}, nk={nk:?}"),
+    }
 
     // Every surviving view row must retain its `SYS_META_NAME` uniqueness index!
     let last_view_key = meta_object_key(
@@ -573,7 +578,14 @@ fn rv36_03_pre_sweep_failure_preserves_surviving_object_name_indexes() -> TestRe
       SCHEMA_DROP.get(),
       total_views,
     );
-    assert!(raw_kv.get(&last_view_key, None, None).await?.is_some());
+    let last_view_raw = raw_kv
+      .get(&last_view_key, None, None)
+      .await?
+      .expect("surviving last view row");
+    assert_eq!(
+      MetaObject::decode(&last_view_raw)?.name,
+      format!("v_{total_views}")
+    );
     let last_view_nk = meta_name_key(
       ORG_ID.get(),
       DB_ID.get(),
@@ -644,7 +656,11 @@ fn rv36_03_delete_schema_does_not_wipe_surviving_table_name_index() -> TestResul
 
     // Surviving `SYS_META_OBJ` table row MUST retain its `CatalogNameKind::Table` name key.
     let tbl_row_key = obj_key(ORG_ID.get(), DB_ID.get(), SCHEMA_DROP.get(), tid.get());
-    assert!(raw_kv.get(&tbl_row_key, None, None).await?.is_some());
+    let tbl_raw = raw_kv
+      .get(&tbl_row_key, None, None)
+      .await?
+      .expect("surviving table row");
+    assert_eq!(TableMeta::decode(&tbl_raw)?.name, "orders");
     let tbl_nk = meta_name_key(
       ORG_ID.get(),
       DB_ID.get(),

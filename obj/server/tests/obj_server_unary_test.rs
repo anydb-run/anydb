@@ -146,12 +146,19 @@ async fn remote_rpc_and_local_short_circuit() {
   // Local short-circuit bypasses RPC and icode completely.
   let local: PeerObjClient<PlatDriver, MemObjStore> = PeerObjClient::local(backing);
   let k2 = ObjKey::parse("sst/2/local.asst").unwrap();
-  local
+  let m2 = local
     .put(&k2, b"direct-mem", PutCond::overwrite())
     .await
     .unwrap();
   assert_eq!(local.get(&k2).await.unwrap().data, b"direct-mem");
-  assert_eq!(local.short_circuit_cnt(), 2);
+  assert!(
+    !local
+      .delete_if_version(&k2, m2.version.saturating_add(1))
+      .await
+      .unwrap()
+  );
+  assert!(local.delete_if_version(&k2, m2.version).await.unwrap());
+  assert_eq!(local.short_circuit_cnt(), 4);
   assert_eq!(local.remote_rpc_cnt(), 0);
 }
 

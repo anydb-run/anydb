@@ -50,12 +50,16 @@ fn r8k5_in_place_successor_matches_borrowed_without_allocation() {
     let mut in_place = prefix.clone();
     let capacity = in_place.capacity();
     let changed = prefix_end_in_place(&mut in_place);
-    assert_eq!(changed, expected.is_some(), "prefix={prefix:?}");
-    assert_eq!(
-      in_place,
-      expected.unwrap_or_else(|| prefix.clone()),
-      "prefix={prefix:?}"
-    );
+    match expected {
+      Some(want) => {
+        assert!(changed, "prefix={prefix:?}");
+        assert_eq!(in_place, want, "prefix={prefix:?}");
+      }
+      None => {
+        assert!(!changed, "prefix={prefix:?}");
+        assert_eq!(in_place, prefix, "prefix={prefix:?}");
+      }
+    }
     assert_eq!(in_place.capacity(), capacity, "prefix={prefix:?}");
   }
 

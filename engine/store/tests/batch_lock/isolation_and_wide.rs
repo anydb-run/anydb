@@ -81,7 +81,14 @@ fn serializable_skip_locked_commits_without_read_set_pollution() -> TestResult {
       )
       .await?;
     assert!(value_li[0].is_none(), "the owned key must be skipped");
-    assert!(value_li[1].is_some(), "the free key must be locked");
+    let free_raw = value_li[1]
+      .as_deref()
+      .ok_or(Error::Unsupported("the free key must be locked"))?;
+    let free_aad = anydb_tuple::RowKeyAad::new(reader.keyspace_id(), &key_2);
+    assert_eq!(
+      store.decode(free_raw, &projection(), free_aad)?,
+      row(2, "beta")
+    );
 
     owner.commit().await?;
     reader.commit().await?;
@@ -215,7 +222,11 @@ fn batch_get_for_update_skip_locked_bisects_a_wide_batch() -> TestResult {
     assert_eq!(value_li.len(), key_li.len());
     assert!(value_li[1].is_none() && value_li[4].is_none());
     for index in [0, 2, 3, 5] {
-      assert!(value_li[index].is_some(), "key {index} must be fetched");
+      assert_eq!(
+        value_li[index].as_deref(),
+        Some([u8::try_from(index).unwrap_or(0)].as_slice()),
+        "key {index} must be fetched"
+      );
     }
     assert_eq!(cluster.store().active_lock_cnt(), 6);
     reader.rollback().await?;
@@ -248,11 +259,29 @@ fn batch_get_for_update_row_li_locks_rows_in_one_call() -> TestResult {
       .await?;
     assert_eq!(lock_calls.get() - before, 1);
     assert_eq!(value_li.len(), 2);
-    assert!(value_li.iter().all(Option::is_some));
     assert_eq!(cluster.store().active_lock_cnt(), 2);
     let raw = value_li[0]
       .as_deref()
       .ok_or(Error::Unsupported("missing row"))?;
+    let raw_2 = value_li[1]
+      .as_deref()
+      .ok_or(Error::Unsupported("missing second row"))?;
+    assert_eq!(
+      store.decode(
+        raw,
+        &projection(),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_li[0]),
+      )?,
+      row(1, "alpha")
+    );
+    assert_eq!(
+      store.decode(
+        raw_2,
+        &projection(),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_li[1]),
+      )?,
+      row(2, "beta")
+    );
     let before = lock_calls.get();
     let updated = store
       .update_with_old(&mut txn, &Handle::Int(1), &row(1, "changed"), Some(raw))

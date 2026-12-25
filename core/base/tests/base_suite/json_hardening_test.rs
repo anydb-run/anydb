@@ -1,8 +1,8 @@
 //! JSONB validation, semantic equality and SQL-datum conversion boundaries.
 
 use anydb_base::{
-  Datum, JsonbDoc, JsonbRef, SqlArray, SqlArrayBuilder, SqlType, jsonb_build_array,
-  jsonb_build_object, jsonb_from_datum, write_datum_json,
+  Datum, Error, JsonbDoc, JsonbKind, JsonbRef, SqlArray, SqlArrayBuilder, SqlType,
+  jsonb_build_array, jsonb_build_object, jsonb_from_datum, write_datum_json,
 };
 
 /// Leading byte of an indexed binary JSONB document.
@@ -55,10 +55,8 @@ fn number_scalar_doc(payload: &[u8]) -> Vec<u8> {
 #[test]
 fn number_scalar_requires_a_complete_json_token() {
   for valid in [b"0".as_slice(), b"-0", b"1.5e+10", b"12.25E-3"] {
-    assert!(
-      JsonbRef::from_bytes(&number_scalar_doc(valid)).is_some(),
-      "{valid:?}"
-    );
+    let parsed = JsonbRef::from_bytes(&number_scalar_doc(valid)).expect("valid number scalar");
+    assert_eq!(parsed.kind(), JsonbKind::Number, "{valid:?}");
   }
   for invalid in [b"01".as_slice(), b"+1", b"1 2", b"1.", b".5", b"1e", b"1e+"] {
     assert!(
@@ -74,14 +72,18 @@ fn nested_container_rejects_scalar_wrapper() {
   // scalar container is malformed and must not validate.
   assert!(JsonbRef::from_bytes(&nested_scalar_array_doc(7)).is_none());
   // The same scalar header remains valid as the document root.
-  assert!(JsonbRef::from_bytes(&scalar_document(7)).is_some());
+  let root = JsonbRef::from_bytes(&scalar_document(7)).expect("valid root scalar");
+  assert_eq!(root.as_value().as_i64(), Some(7));
 }
 
 #[test]
 fn embedded_jsonb_respects_remaining_depth() {
   let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
   let deep_doc = JsonbDoc::from_json_str(&deep).unwrap();
-  assert!(jsonb_build_array(&[Datum::Jsonb(deep_doc.as_ref())]).is_err());
+  assert!(matches!(
+    jsonb_build_array(&[Datum::Jsonb(deep_doc.as_ref())]),
+    Err(Error::LimitExceeded("jsonb nesting exceeds 64 levels"))
+  ));
 
   let shallow = JsonbDoc::from_json_str("[[1]]").unwrap();
   let array = jsonb_build_array(&[Datum::Jsonb(shallow.as_ref())]).unwrap();
@@ -92,7 +94,7 @@ fn embedded_jsonb_respects_remaining_depth() {
 fn binary_container_rejects_truncation_and_trailing_byte() {
   let doc = JsonbDoc::from_json_str(r#"{"a":[1,2,3]}"#).unwrap();
   let raw = doc.as_bytes();
-  assert!(JsonbRef::from_bytes(raw).is_some());
+  assert_eq!(JsonbRef::from_bytes(raw), Some(doc.as_ref()));
   assert!(JsonbRef::from_bytes(&raw[..raw.len() - 1]).is_none());
 
   let mut trailing = raw.to_vec();
@@ -101,15 +103,21 @@ fn binary_container_rejects_truncation_and_trailing_byte() {
 
   // Empty array header only; one extra byte is invalid.
   let empty = [JSONB_BIN_MAGIC, 0, 0, 0, 0x40];
-  assert!(JsonbRef::from_bytes(&empty).is_some());
+  let parsed_empty = JsonbRef::from_bytes(&empty).expect("empty array valid");
+  assert_eq!(parsed_empty.kind(), JsonbKind::Array);
+  assert_eq!(parsed_empty.array_len(), Some(0));
   assert!(JsonbRef::from_bytes(&[JSONB_BIN_MAGIC, 0, 0, 0x40, 0]).is_none());
 }
 
 #[test]
 fn untrusted_byte_is_parsed_as_text_not_internal_binary() {
-  assert!(JsonbDoc::from_json_bytes(b"\x01\x00\x00\x00\x40GARBAGE").is_err());
+  assert!(matches!(
+    JsonbDoc::from_json_bytes(b"\x01\x00\x00\x00\x40GARBAGE"),
+    Err(Error::InvalidText("invalid jsonb text document"))
+  ));
   // Valid UTF-8 JSON text still loads.
-  assert!(JsonbDoc::from_json_bytes(br#"{"a":1}"#).is_ok());
+  let loaded = JsonbDoc::from_json_bytes(br#"{"a":1}"#).expect("valid json text");
+  assert_eq!(loaded.to_json_string(), r#"{"a":1}"#);
 }
 
 #[test]

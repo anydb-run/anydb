@@ -179,7 +179,7 @@ impl<B: KvStore> Catalog<B> {
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let now_ms = txn.start_ts().physical_ms;
       let guard_raw = txn.get(&guard_key, deadline).await?;
@@ -277,7 +277,7 @@ impl<B: KvStore> Catalog<B> {
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let now_ms = txn.start_ts().physical_ms;
       let raw = txn.get(&holder_key, deadline).await?;
@@ -332,7 +332,7 @@ impl<B: KvStore> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut found = false;
@@ -470,7 +470,7 @@ impl<B: KvStore> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut key_li = Vec::new();
@@ -540,7 +540,7 @@ impl<B: KvStore> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.begin_txn(budget).await?;
       let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut mutation_li = Vec::with_capacity(pair_li.len() + 1);

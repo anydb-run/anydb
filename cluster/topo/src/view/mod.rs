@@ -129,7 +129,7 @@ pub struct TopoView {
   pending_deltas: BTreeMap<TopoVer, TopoDelta>,
   pending_delta_bytes: usize,
   max_delta_log: usize,
-  members_sorted: OnceCell<Vec<MemberInfo>>,
+  members_sorted: OnceCell<Rc<[MemberInfo]>>,
   cached_topo: OnceCell<Rc<ClusterTopo>>,
 }
 
@@ -188,11 +188,11 @@ impl TopoView {
       let member_li = self.members_sorted.get_or_init(|| {
         let mut li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
         li.sort_unstable_by_key(|m| m.id);
-        li
+        Rc::from(li)
       });
       Rc::new(ClusterTopo {
         ver: self.ver,
-        member_li: member_li.clone(),
+        member_li: Rc::clone(member_li),
       })
     }))
   }
@@ -386,6 +386,43 @@ impl TopoView {
     self.commit_local_delta(delta)
   }
 
+  fn lookup_member_at_inc(&self, id: NodeId, incarnation: u64) -> TopoResult<&MemberInfo> {
+    let existing = self
+      .member_map
+      .get(&id)
+      .ok_or(TopoErr::MemberNotFound(id))?;
+    if incarnation != existing.incarnation {
+      return Err(TopoErr::StaleIncarnation {
+        current: existing.incarnation,
+        incoming: incarnation,
+      });
+    }
+    Ok(existing)
+  }
+
+  fn member_delta(
+    &self,
+    existing: &MemberInfo,
+    endpoint_li: NodeEndpointSet,
+    state: MemberState,
+    ready_roles: NodeRoleMask,
+    now_ms: DeadlineMs,
+  ) -> TopoDelta {
+    TopoDelta {
+      ver: self.next_ver(),
+      op_li: vec![TopoOp::UpsertMember {
+        id: existing.id,
+        incarnation: existing.incarnation,
+        locality: existing.locality,
+        endpoint_li,
+        state,
+        roles: existing.roles,
+        ready_roles,
+        last_seen_ms: now_ms,
+      }],
+    }
+  }
+
   /// Updates `endpoint_li` on a non-`Down` member at the same `incarnation` without altering
   /// `incarnation`, `state`, `ready_roles`, shard grants, or ring slots.
   pub fn update_endpoints(
@@ -397,16 +434,7 @@ impl TopoView {
     now_ms: DeadlineMs,
   ) -> TopoResult<Option<TopoDelta>> {
     Self::validate_member_invariants(&endpoint_li, NodeRoleMask::EMPTY, NodeRoleMask::EMPTY)?;
-    let existing = self
-      .member_map
-      .get(&id)
-      .ok_or(TopoErr::MemberNotFound(id))?;
-    if incarnation != existing.incarnation {
-      return Err(TopoErr::StaleIncarnation {
-        current: existing.incarnation,
-        incoming: incarnation,
-      });
-    }
+    let existing = self.lookup_member_at_inc(id, incarnation)?;
     if existing.state == MemberState::Down {
       return Err(TopoErr::InvalidTransition {
         from: MemberState::Down,
@@ -422,20 +450,13 @@ impl TopoView {
     if existing.endpoint_li == endpoint_li {
       return Ok(None);
     }
-    let ver = self.next_ver();
-    let delta = TopoDelta {
-      ver,
-      op_li: vec![TopoOp::UpsertMember {
-        id,
-        incarnation,
-        locality: existing.locality,
-        endpoint_li,
-        state: existing.state,
-        roles: existing.roles,
-        ready_roles: existing.ready_roles,
-        last_seen_ms: now_ms,
-      }],
-    };
+    let delta = self.member_delta(
+      existing,
+      endpoint_li,
+      existing.state,
+      existing.ready_roles,
+      now_ms,
+    );
     self.commit_local_delta(delta).map(Some)
   }
 
@@ -447,16 +468,7 @@ impl TopoView {
     ready_roles: NodeRoleMask,
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
-    let existing = self
-      .member_map
-      .get(&id)
-      .ok_or(TopoErr::MemberNotFound(id))?;
-    if incarnation != existing.incarnation {
-      return Err(TopoErr::StaleIncarnation {
-        current: existing.incarnation,
-        incoming: incarnation,
-      });
-    }
+    let existing = self.lookup_member_at_inc(id, incarnation)?;
     if !matches!(existing.state, MemberState::Joining | MemberState::Active) {
       return Err(TopoErr::InvalidTransition {
         from: existing.state,
@@ -464,20 +476,13 @@ impl TopoView {
       });
     }
     Self::validate_member_invariants(&existing.endpoint_li, existing.roles, ready_roles)?;
-    let ver = self.next_ver();
-    let delta = TopoDelta {
-      ver,
-      op_li: vec![TopoOp::UpsertMember {
-        id,
-        incarnation,
-        locality: existing.locality,
-        endpoint_li: existing.endpoint_li.clone(),
-        state: MemberState::Active,
-        roles: existing.roles,
-        ready_roles,
-        last_seen_ms: now_ms,
-      }],
-    };
+    let delta = self.member_delta(
+      existing,
+      existing.endpoint_li.clone(),
+      MemberState::Active,
+      ready_roles,
+      now_ms,
+    );
     self.commit_local_delta(delta)
   }
 
@@ -488,36 +493,20 @@ impl TopoView {
     incarnation: u64,
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
-    let existing = self
-      .member_map
-      .get(&id)
-      .ok_or(TopoErr::MemberNotFound(id))?;
-    if incarnation != existing.incarnation {
-      return Err(TopoErr::StaleIncarnation {
-        current: existing.incarnation,
-        incoming: incarnation,
-      });
-    }
+    let existing = self.lookup_member_at_inc(id, incarnation)?;
     if !existing.state.can_transition_to(MemberState::Draining) {
       return Err(TopoErr::InvalidTransition {
         from: existing.state,
         to: MemberState::Draining,
       });
     }
-    let ver = self.next_ver();
-    let delta = TopoDelta {
-      ver,
-      op_li: vec![TopoOp::UpsertMember {
-        id,
-        incarnation,
-        locality: existing.locality,
-        endpoint_li: existing.endpoint_li.clone(),
-        state: MemberState::Draining,
-        roles: existing.roles,
-        ready_roles: NodeRoleMask::EMPTY,
-        last_seen_ms: now_ms,
-      }],
-    };
+    let delta = self.member_delta(
+      existing,
+      existing.endpoint_li.clone(),
+      MemberState::Draining,
+      NodeRoleMask::EMPTY,
+      now_ms,
+    );
     self.commit_local_delta(delta)
   }
 
@@ -528,36 +517,20 @@ impl TopoView {
     incarnation: u64,
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
-    let existing = self
-      .member_map
-      .get(&id)
-      .ok_or(TopoErr::MemberNotFound(id))?;
-    if incarnation != existing.incarnation {
-      return Err(TopoErr::StaleIncarnation {
-        current: existing.incarnation,
-        incoming: incarnation,
-      });
-    }
+    let existing = self.lookup_member_at_inc(id, incarnation)?;
     if !existing.state.can_transition_to(MemberState::Down) {
       return Err(TopoErr::InvalidTransition {
         from: existing.state,
         to: MemberState::Down,
       });
     }
-    let ver = self.next_ver();
-    let delta = TopoDelta {
-      ver,
-      op_li: vec![TopoOp::UpsertMember {
-        id,
-        incarnation,
-        locality: existing.locality,
-        endpoint_li: existing.endpoint_li.clone(),
-        state: MemberState::Down,
-        roles: existing.roles,
-        ready_roles: NodeRoleMask::EMPTY,
-        last_seen_ms: now_ms,
-      }],
-    };
+    let delta = self.member_delta(
+      existing,
+      existing.endpoint_li.clone(),
+      MemberState::Down,
+      NodeRoleMask::EMPTY,
+      now_ms,
+    );
     self.commit_local_delta(delta)
   }
 

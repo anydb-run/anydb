@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::TimeoutKind;
+use anydb_base::{TimeoutKind, hlc_to_tso_u64};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use hio::maybe_yield;
@@ -13,7 +13,7 @@ use super::{
   index_build::BackfillRun, safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   gc::SafePointPlane,
   job::{DdlJob, JobCheckpoint, TableLease},
 };
@@ -43,7 +43,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let probe = self.backend().begin(deadline).await?;
     let read_hlc = probe.start_ts();
     let read_ts = hlc_to_tso_u64(read_hlc);
@@ -85,7 +85,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           if let Some(kind) = budget.expired_kind(Instant::now()) {
             return Err(Error::Timeout(kind));
           }
-          let deadline = budget_deadline(budget)?;
+          let deadline = budget.effective_deadline_checked()?;
           let pair_li = self
             .backend()
             .scan(

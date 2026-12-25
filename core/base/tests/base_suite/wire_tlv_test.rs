@@ -116,19 +116,23 @@ fn tag_helpers_decode_critical_bit() {
 #[test]
 fn truncated_envelope_and_tlv_are_rejected() {
   let raw = build(1, 0, 9, 9);
-  assert!(EnvelopeReader::parse(&raw[..3]).is_err());
-  assert!(EnvelopeReader::parse(&raw[..raw.len() - 1]).is_err());
+  assert!(matches!(
+    EnvelopeReader::parse(&raw[..3]),
+    Err(Error::Codec("wire truncated"))
+  ));
+  assert!(matches!(
+    EnvelopeReader::parse(&raw[..raw.len() - 1]),
+    Err(Error::Codec("wire truncated"))
+  ));
 
   let mut env = EnvelopeWriter::new(1, 0);
   env.tlv(EXT_HINT, b"xyz").unwrap();
   let full = env.finish().unwrap();
   let cut = full.len() - 1;
-  assert!(
-    EnvelopeReader::parse(&full[..cut])
-      .unwrap()
-      .next_tlv(&[])
-      .is_err()
-  );
+  assert!(matches!(
+    EnvelopeReader::parse(&full[..cut]).unwrap().next_tlv(&[]),
+    Err(Error::Codec("wire tlv truncated"))
+  ));
 }
 
 #[test]
@@ -136,7 +140,10 @@ fn core_cannot_be_written_after_a_trailer_item() {
   let mut env = EnvelopeWriter::new(1, 0);
   env.core().unwrap().u8(1);
   env.tlv(EXT_HINT, b"").unwrap();
-  assert!(env.core().is_err());
+  assert!(matches!(
+    env.core(),
+    Err(Error::Codec("wire envelope core is sealed"))
+  ));
 }
 
 #[test]

@@ -20,11 +20,11 @@ use crate::{
   client_stream::map_err,
   conn::{ObjPeerConn, RemoteEndpoint, is_reconnectable_err},
   proto::{
-    BytesResp, DeleteResp, DescribeDrivesResp, DriveInfoMsg, FenceReq, FenceResp, IDEM_UNKNOWN,
-    KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE, M_DESCRIBE_DRIVES, M_FENCE_EPOCH, M_GET,
-    M_HEAD, M_LIST_PAGE, M_PUT, M_QUERY_IDEM, M_RANGE_READ, MetaMsg, OBJ_WIRE_VERSION, ObjDataResp,
-    ObjIdemQueryReq, ObjIdemQueryResp, POOL_DRIVE_ID, PutReq, RangeReq, SVC_OBJ,
-    check_wire_version,
+    BytesResp, DeleteIfVersionReq, DeleteResp, DescribeDrivesResp, DriveInfoMsg, FenceReq,
+    FenceResp, IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE,
+    M_DELETE_IF_VERSION, M_DESCRIBE_DRIVES, M_FENCE_EPOCH, M_GET, M_HEAD, M_LIST_PAGE, M_PUT,
+    M_QUERY_IDEM, M_RANGE_READ, MetaMsg, OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq,
+    ObjIdemQueryResp, POOL_DRIVE_ID, PutReq, RangeReq, SVC_OBJ, check_wire_version,
   },
 };
 
@@ -50,6 +50,10 @@ impl ObjStore for RemoteOnly {
   }
 
   async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
+    match *self {}
+  }
+
+  async fn delete_if_version(&self, _key: &ObjKey, _expected_version: u64) -> ObjResult<bool> {
     match *self {}
   }
 
@@ -399,6 +403,33 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
     Ok(resp.deleted)
   }
 
+  async fn remote_delete_if_version(
+    &self,
+    remote: RemoteTarget<'_, D>,
+    key: &ObjKey,
+    expected_version: u64,
+  ) -> ObjResult<bool> {
+    let idem_key = self.alloc_idem_key();
+    let req = DeleteIfVersionReq {
+      drive_id: remote.drive_id,
+      key: key.as_str().to_owned(),
+      expected_version,
+    };
+    let resp: DeleteResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
+      let opts = CallOpts::default()
+        .with_timeout(remote.timeout)
+        .with_idem_key(idem_key);
+      let req_ref = &req;
+      async move {
+        client
+          .unary_with_opts(SVC_OBJ, M_DELETE_IF_VERSION, req_ref, opts)
+          .await
+      }
+    })
+    .await?;
+    Ok(resp.deleted)
+  }
+
   async fn remote_fence_epoch(
     &self,
     remote: RemoteTarget<'_, D>,
@@ -544,6 +575,20 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         s.delete(key).await
       }
       Err(remote) => self.remote_delete(remote, key).await,
+    }
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self.target.resolve() {
+      Ok(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.delete_if_version(key, expected_version).await
+      }
+      Err(remote) => {
+        self
+          .remote_delete_if_version(remote, key, expected_version)
+          .await
+      }
     }
   }
 

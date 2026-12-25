@@ -10,13 +10,13 @@ use anydb_obj_s3::{
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx};
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, SchemaId, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, FnPath, ObjHost, ObjPutOpt, TriggerEvent, WorkerBundle,
-  WorkerChunk, WorkerChunkKind, WorkerHost, WorkerQuota,
+  WorkerChunk, WorkerChunkKind, WorkerErr, WorkerHost, WorkerQuota,
 };
 use anydb_srv::{worker_host::ServerWorkerHost, worker_runtime::WorkerdRuntime};
 use anydb_tenant::{RuleArgs, TenantPlane};
@@ -311,11 +311,12 @@ fn if116_cron_claim_failure_keeps_trigger_dispatching_and_diagnoses_dual_errors(
       }
       assert_eq!(count_obj(&obj, "tenant/7/certs/evt-").await, 1);
     }
+    let sched_miss = obj
+      .get(&ObjKey::parse("tenant/7/certs/sched.txt").expect("k"))
+      .await;
     assert!(
-      obj
-        .get(&ObjKey::parse("tenant/7/certs/sched.txt").expect("k"))
-        .await
-        .is_err()
+      matches!(sched_miss, Err(ObjErr::NotFound)),
+      "sched.txt must remain absent while cron claims fail: {sched_miss:?}"
     );
 
     fail_cron_claims.set(1);
@@ -488,13 +489,17 @@ fn if178_host_dynamic_rules_exact_path_batch_delete_and_atomic_bindings() {
     host
       .prepare_bundle(&make_bundle(t2, &[], &[("ASSETS", "b")]))
       .expect("prep t2");
+    let read_blocked_put = host
+      .obj_binding("ASSETS")
+      .expect("b")
+      .put("a", b"x", ObjPutOpt::default())
+      .await;
     assert!(
-      host
-        .obj_binding("ASSETS")
-        .expect("b")
-        .put("a", b"x", ObjPutOpt::default())
-        .await
-        .is_err()
+      matches!(
+        &read_blocked_put,
+        Err(WorkerErr::Db(msg)) if msg.contains("injected kv read failure")
+      ),
+      "expected injected kv read failure, got {read_blocked_put:?}"
     );
     fail_reads.set(false);
 
@@ -576,27 +581,34 @@ fn if178_host_dynamic_rules_exact_path_batch_delete_and_atomic_bindings() {
     host
       .prepare_bundle(&make_bundle(t1, &["DB1"], &[("ASSETS", "v2")]))
       .expect("prep v2");
-    assert!(host.obj_binding("EXTRA").is_err());
-    assert!(host.sql_binding("DB2").is_err());
-    assert!(
-      host
-        .prepare_bundle(&make_bundle(t1, &["DB_NEW"], &[("ASSETS", "../escape")]))
-        .is_err()
-    );
-    assert!(host.sql_binding("DB_NEW").is_err());
+    assert!(matches!(
+      host.obj_binding("EXTRA"),
+      Err(WorkerErr::Obj(msg)) if msg.contains("EXTRA")
+    ));
+    assert!(matches!(
+      host.sql_binding("DB2"),
+      Err(WorkerErr::Db(msg)) if msg.contains("DB2")
+    ));
+    assert!(matches!(
+      host.prepare_bundle(&make_bundle(t1, &["DB_NEW"], &[("ASSETS", "../escape")])),
+      Err(WorkerErr::InvalidPath(_))
+    ));
+    assert!(matches!(
+      host.sql_binding("DB_NEW"),
+      Err(WorkerErr::Db(msg)) if msg.contains("DB_NEW")
+    ));
     host
       .obj_binding("ASSETS")
       .expect("v2 retained")
       .put("keep", b"1", ObjPutOpt::default())
       .await
       .expect("keep");
-    assert!(
-      obj
-        .inner
-        .get(&ObjKey::parse(&format!("tenant/{}/v2/keep", t1.get())).expect("k"))
-        .await
-        .is_ok()
-    );
+    let kept = obj
+      .inner
+      .get(&ObjKey::parse(&format!("tenant/{}/v2/keep", t1.get())).expect("k"))
+      .await
+      .expect("kept object must exist");
+    assert_eq!(kept.data, b"1");
   });
 }
 

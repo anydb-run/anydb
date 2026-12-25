@@ -222,13 +222,19 @@ fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
     )?,
     row
   );
-  assert!(decode_row(&canonical, &[ColId::new(1)], &meta, aad).is_err());
+  assert!(matches!(
+    decode_row(&canonical, &[ColId::new(1)], &meta, aad),
+    Err(anydb_store::Error::Tuple(TupleError::RowFlag(_)))
+  ));
 
   let persistent = encode_row(&row, aad)?;
   assert_eq!(persistent[1] & 0x02, 0x02);
   assert_eq!(persistent.len(), canonical.len() + 9);
   assert_eq!(RowV2::parse(&persistent, aad)?.extra(), 0);
-  assert!(decode_canonical_row(&persistent, &[ColId::new(1)], &meta).is_err());
+  assert!(matches!(
+    decode_canonical_row(&persistent, &[ColId::new(1)], &meta),
+    Err(anydb_store::Error::Tuple(TupleError::RowFlag(_)))
+  ));
 
   let tagged = encode_row_xmin(&row, 0x1234_5678, aad)?;
   assert_eq!(tagged[1] & 0x02, 0x02);

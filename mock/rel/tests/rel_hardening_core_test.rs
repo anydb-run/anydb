@@ -112,6 +112,7 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
         &engine,
         &wtxn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("one@ex.io")]
       )
@@ -124,6 +125,7 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
         &engine,
         &wtxn,
         table,
+        &shard,
         idx_email,
         &[Datum::Text("one_new@ex.io")]
       )

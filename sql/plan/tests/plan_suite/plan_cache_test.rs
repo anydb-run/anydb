@@ -86,9 +86,13 @@ fn every_key_component_separates_an_entry() {
       ..base.clone()
     },
   ];
+  let base_plan = plan(1);
   let mut cache = PlanCache::new(16).expect("PlanCache::new");
-  cache.insert(base.clone(), plan(1));
-  assert!(cache.get(&base).is_some());
+  cache.insert(base.clone(), Rc::clone(&base_plan));
+  assert!(Rc::ptr_eq(
+    &cache.get(&base).expect("base plan hit"),
+    &base_plan
+  ));
   for (index, variant) in variant_li.iter().enumerate() {
     assert!(
       cache.get(variant).is_none(),
@@ -107,18 +111,30 @@ fn clock_eviction_prefers_an_unreferenced_entry() {
   first.normalized_sql = "one".to_owned();
   second.normalized_sql = "two".to_owned();
   third.normalized_sql = "three".to_owned();
-  cache.insert(first.clone(), plan(1));
-  cache.insert(second.clone(), plan(2));
-  assert!(cache.get(&first).is_some());
-  cache.insert(third.clone(), plan(3));
+  let first_plan = plan(1);
+  let second_plan = plan(2);
+  let third_plan = plan(3);
+  cache.insert(first.clone(), Rc::clone(&first_plan));
+  cache.insert(second.clone(), second_plan);
+  assert!(Rc::ptr_eq(
+    &cache.get(&first).expect("first plan hit"),
+    &first_plan
+  ));
+  cache.insert(third.clone(), Rc::clone(&third_plan));
 
   assert_eq!(cache.len(), 2);
   assert!(
     cache.get(&second).is_none(),
     "unreferenced entry is evicted"
   );
-  assert!(cache.get(&first).is_some());
-  assert!(cache.get(&third).is_some());
+  assert!(Rc::ptr_eq(
+    &cache.get(&first).expect("first survives"),
+    &first_plan
+  ));
+  assert!(Rc::ptr_eq(
+    &cache.get(&third).expect("third inserted"),
+    &third_plan
+  ));
   assert_eq!(cache.capacity(), 2);
 }
 
@@ -128,15 +144,23 @@ fn sql_mode_bits_isolate_cached_plans() {
   plain.mode_bits = 0;
   let mut ansi = key();
   ansi.mode_bits = 0b1;
+  let plain_plan = plan(1);
+  let ansi_plan = plan(2);
   let mut cache = PlanCache::new(4).expect("PlanCache::new");
-  cache.insert(plain.clone(), plan(1));
+  cache.insert(plain.clone(), Rc::clone(&plain_plan));
   assert!(cache.get(&ansi).is_none());
   assert!(cache.get_ref(ansi.as_ref()).is_none());
-  cache.insert(ansi.clone(), plan(2));
+  cache.insert(ansi.clone(), Rc::clone(&ansi_plan));
   assert_eq!(cache.len(), 2);
   // The borrowed probe hits the entry the owned key stored.
-  assert!(cache.get_ref(plain.as_ref()).is_some());
-  assert!(cache.get_ref(ansi.as_ref()).is_some());
+  assert!(Rc::ptr_eq(
+    &cache.get_ref(plain.as_ref()).expect("plain borrowed hit"),
+    &plain_plan
+  ));
+  assert!(Rc::ptr_eq(
+    &cache.get_ref(ansi.as_ref()).expect("ansi borrowed hit"),
+    &ansi_plan
+  ));
 }
 
 #[test]
@@ -216,8 +240,9 @@ fn full_cache_survives_repeated_miss_eviction() {
   }
 
   for index in capacity + miss_cnt - capacity..capacity + miss_cnt {
-    assert!(
-      cache.get(&key_at(index)).is_some(),
+    assert_eq!(
+      cache.get(&key_at(index)).map(|plan| plan.root()),
+      Some(PlanId(index as u32)),
       "the newest entries stay reachable"
     );
   }
@@ -256,14 +281,18 @@ fn a_table_version_bump_only_invalidates_plans_reading_that_table() {
   let mut second = key();
   second.normalized_sql = "select * from t2".to_owned();
   let second = second.with_table_ver_li([(t1, 1), (t2, 5)]);
+  let first_plan = plan(1);
   let mut cache = PlanCache::new(8).expect("PlanCache::new");
-  cache.insert(first.clone(), plan(1));
+  cache.insert(first.clone(), Rc::clone(&first_plan));
   cache.insert(second.clone(), plan(2));
 
   // Bumping only `t2` keeps the plan that read `t1` alone.
   cache.retain_table_versions(first.org_id, first.db_id, &[(t1, 1), (t2, 6)]);
   assert_eq!(cache.len(), 1);
-  assert!(cache.get(&first).is_some());
+  assert!(Rc::ptr_eq(
+    &cache.get(&first).expect("first plan survives"),
+    &first_plan
+  ));
   assert!(cache.get(&second).is_none());
 
   // A bump of the remaining table's own version drops the last plan.

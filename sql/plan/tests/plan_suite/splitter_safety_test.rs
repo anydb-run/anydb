@@ -632,7 +632,10 @@ fn vector_top_n_accepts_the_default_sort_direction() -> Result<(), Error> {
     dir: SortDir::Default,
     null_order: NullOrder::Default,
   };
-  assert!(detect_vector_top_n(&plan.as_ref(), &[key], Some(5)).is_some());
+  let top_n =
+    detect_vector_top_n(&plan.as_ref(), &[key], Some(5)).expect("default sort direction top-n");
+  assert_eq!(top_n.metric, FuncId::VecL2Distance);
+  assert_eq!(top_n.k, 5);
   Ok(())
 }
 

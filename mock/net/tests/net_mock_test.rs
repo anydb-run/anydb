@@ -52,7 +52,7 @@ fn duplex_read_write_backpressure_and_eof() {
     },
   ));
 
-  assert!(write_res.is_ok());
+  let () = write_res.expect("duplex write, flush, and shutdown succeed");
   assert_eq!(read_res.unwrap(), payload);
   assert!(left.is_tx_closed());
   assert!(right.is_rx_closed());
@@ -99,7 +99,7 @@ fn abort_token_interrupts_pending_read_and_write() {
   ));
 
   // Fill bounded buffer so write blocks, then abort writer immediately.
-  assert!(drive(writer.write_all(b"ab")).is_ok());
+  let () = drive(writer.write_all(b"ab")).expect("bounded buffer accepts initial write");
   let mut write_fut = pin!(writer.write_all(b"cd"));
   assert!(poll_once(write_fut.as_mut()).is_pending());
   write_abort.abort();

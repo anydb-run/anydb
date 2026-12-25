@@ -6,7 +6,7 @@
 //! job's persisted specification; guessing a retry by column slot and name or
 //! skipping backfill through a caller-supplied boolean is forbidden.
 
-use anydb_base::ColId;
+use anydb_base::{ColId, hlc_to_tso_u64};
 use anydb_catalog::{ColumnMeta, SchemaState, TableMeta};
 use anydb_index::compile_expr;
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -16,7 +16,7 @@ use super::{
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   job::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, TableLease},
 };
 
@@ -231,7 +231,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         .await?;
       return match archived.map(|item| item.state) {
         Some(DdlJobState::Done) => {
-          let deadline = budget_deadline(call.budget)?;
+          let deadline = call.budget.effective_deadline_checked()?;
           let txn = self.backend.begin(deadline).await?;
           let start_ts = hlc_to_tso_u64(txn.start_ts());
           let current = self.read_current_in_txn(&txn, meta, call.budget).await;
@@ -252,7 +252,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
 
     let DdlCall { budget, .. } = call;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let start_ts = hlc_to_tso_u64(txn.start_ts());
     let current = self.read_current_in_txn(&txn, meta, budget).await;
@@ -345,7 +345,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .await?;
     match archived.map(|item| item.state) {
       Some(DdlJobState::Done) => {
-        let deadline = budget_deadline(call.budget)?;
+        let deadline = call.budget.effective_deadline_checked()?;
         let txn = self.backend.begin(deadline).await?;
         let start_ts = hlc_to_tso_u64(txn.start_ts());
         let current = self.read_current_in_txn(&txn, meta, call.budget).await;
@@ -376,7 +376,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   ) -> Result<AddColumnReport> {
     let DdlCall { budget, abort } = call;
     let spec = job.add_column_spec()?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let start_ts = hlc_to_tso_u64(txn.start_ts());
     let current = self.read_current_in_txn(&txn, meta, budget).await;

@@ -6,7 +6,7 @@ use anydb_base::{LockStrength, TimeoutBudget};
 use anydb_spi_kv::{KvErr, LockMode};
 use anydb_spi_type::DeadlineMs;
 
-use crate::error::{Error, Result, budget_deadline};
+use crate::error::{Error, Result};
 
 /// Whether a lock strength uses a shared lock.
 #[inline]
@@ -43,5 +43,5 @@ pub(super) fn lock_deadline(
   } else {
     budget
   };
-  budget_deadline(effective)
+  effective.effective_deadline_checked().map_err(Error::from)
 }

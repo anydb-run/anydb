@@ -325,7 +325,7 @@ impl<B: KvStore> Catalog<B> {
     policy: &MetaObject,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let org = org_id.get();
     let db = meta.db_id.get();
@@ -443,7 +443,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
     reject_reserved_db(db_id)?;
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let ts = hlc_to_tso_u64(txn.start_ts())?;
     let raw = txn
@@ -479,7 +479,7 @@ impl<B: KvStore> Catalog<B> {
     normalized_name: &str,
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let ts = hlc_to_tso_u64(txn.start_ts())?;
     let name_key = db_name_key(org_id.get(), normalized_name);

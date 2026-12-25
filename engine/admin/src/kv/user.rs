@@ -257,7 +257,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       .scan(
         &KvKeyRange::forward(idx_prefix.split_off(0), end, 16),
         None,
-        Self::budget_deadline(budget)?,
+        budget.effective_deadline_checked()?,
       )
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
@@ -437,7 +437,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       .max(full.start),
       None => full.start,
     };
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
@@ -624,7 +624,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     let full = tbl
       .row_range(&ShardKey::from_u64(target.get()))
       .map_err(|_| Error::Corrupt)?;
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let pair_li = self
       .control
       .scan(

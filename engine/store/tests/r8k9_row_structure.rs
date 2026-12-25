@@ -86,9 +86,24 @@ fn r8k9_swapped_ids_error_instead_of_backfilling_defaults() -> TestResult {
   swap_ids(&mut corrupt, 6, 7, 1);
 
   let ctx = decode_ctx(&meta);
-  assert!(decode_row(&corrupt, &[ColId::new(1)], &meta, aad).is_err());
-  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx, aad).is_err());
-  assert!(parse_prepared_row(&corrupt, ctx, aad).is_err());
+  assert!(matches!(
+    decode_row(&corrupt, &[ColId::new(1)], &meta, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
+  assert!(matches!(
+    decode_row_projected(&corrupt, &[ColId::new(1)], ctx, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
+  assert!(matches!(
+    parse_prepared_row(&corrupt, ctx, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
   Ok(())
 }
 
@@ -114,9 +129,24 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
 
   let mut corrupt = raw;
   swap_ids(&mut corrupt, 6, 10, 4);
-  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
-  assert!(decode_row_projected(&corrupt, &projection, ctx, aad).is_err());
-  assert!(RowV2::parse(&corrupt, aad).is_err());
+  assert!(matches!(
+    decode_row(&corrupt, &projection, &meta, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
+  assert!(matches!(
+    decode_row_projected(&corrupt, &projection, ctx, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
+  assert!(matches!(
+    RowV2::parse(&corrupt, aad),
+    Err(anydb_store::Error::Tuple(
+      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
+    ))
+  ));
   Ok(())
 }
 

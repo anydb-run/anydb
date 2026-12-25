@@ -565,17 +565,17 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         &[
           WriteItem {
             key: victim_key_one.clone(),
-            op: WriteOp::Put(victim_val_one),
+            op: WriteOp::Put(victim_val_one.clone()),
             cond: WriteCond::None,
           },
           WriteItem {
             key: victim_key_two.clone(),
-            op: WriteOp::Put(victim_val_two),
+            op: WriteOp::Put(victim_val_two.clone()),
             cond: WriteCond::None,
           },
           WriteItem {
             key: survivor_key.clone(),
-            op: WriteOp::Put(survivor_val),
+            op: WriteOp::Put(survivor_val.clone()),
             cond: WriteCond::None,
           },
         ],
@@ -583,26 +583,26 @@ fn retiring_tenant_removes_r03_outbox_rows() {
       )
       .await
       .expect("write outbox rows");
-    assert!(
+    assert_eq!(
       store
         .get(&victim_key_one, None, None)
         .await
-        .expect("get first")
-        .is_some()
+        .expect("get first"),
+      Some(victim_val_one)
     );
-    assert!(
+    assert_eq!(
       store
         .get(&victim_key_two, None, None)
         .await
-        .expect("get second")
-        .is_some()
+        .expect("get second"),
+      Some(victim_val_two)
     );
-    assert!(
+    assert_eq!(
       store
         .get(&survivor_key, None, None)
         .await
-        .expect("get survivor")
-        .is_some()
+        .expect("get survivor"),
+      Some(survivor_val.clone())
     );
     let deleted = plane
       .delete_tenant(TenantId::ROOT, victim, false)
@@ -625,12 +625,12 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         .is_none(),
       "second retired tenant R03 outbox row must be deleted"
     );
-    assert!(
+    assert_eq!(
       store
         .get(&survivor_key, None, None)
         .await
-        .expect("get survivor after retire")
-        .is_some(),
+        .expect("get survivor after retire"),
+      Some(survivor_val),
       "unrelated tenant R03 outbox row must remain"
     );
   });

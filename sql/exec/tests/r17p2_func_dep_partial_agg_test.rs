@@ -297,7 +297,7 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
     group_expr_li: vec![overflow_ip],
     ..layout
   };
-  let err = run_plan(
+  let res = run_plan(
     overflow_plan,
     PartialLeaf {
       scan_id: overflow_scan,
@@ -308,12 +308,10 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
       ],
     },
   );
-  assert!(err.is_err());
-  let msg = err
-    .err()
-    .map(|e| e.to_string())
-    .unwrap_or_default()
-    .to_ascii_lowercase();
+  let Err(err) = res else {
+    panic!("expected overflow error");
+  };
+  let msg = err.to_string().to_ascii_lowercase();
   assert!(
     msg.contains("out of range") || msg.contains("overflow"),
     "unexpected overflow error message: {msg}"

@@ -171,6 +171,142 @@ impl RawBlockVol {
     Ok(())
   }
 
+  /// Returns the required minimum buffer alignment in bytes for aligned I/O.
+  #[must_use]
+  pub fn req_align_byte(&self) -> usize {
+    ALIGN_16K.max(self.align as usize)
+  }
+
+  /// Borrows a pooled aligned buffer with `cap() >= len` and device-compatible alignment.
+  pub fn borrow_aligned_buf(&self, len: usize) -> VolResult<AlignedBuf> {
+    let req_align = self.req_align_byte();
+    if len <= POOL_SLOT_BYTES && req_align <= ALIGN_16K {
+      let mut slots = self.read_pool.borrow_mut();
+      if let Some(pos) = slots
+        .iter()
+        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
+      {
+        return Ok(slots.swap_remove(pos));
+      }
+    }
+    AlignedBuf::try_with_zeroed_align(len.max(1), req_align)
+      .map_err(|e| VolErr::Backend(Box::from(e.to_string())))
+  }
+
+  /// Returns an aligned buffer to the internal read pool when it meets pool slot bounds.
+  pub fn recycle_aligned_buf(&self, buf: AlignedBuf) {
+    let req_align = self.req_align_byte();
+    if buf.cap() >= POOL_SLOT_BYTES && buf.align() >= req_align {
+      let mut slots = self.read_pool.borrow_mut();
+      if slots.len() < POOL_SLOT_CNT {
+        slots.push(buf);
+      }
+    }
+  }
+
+  async fn read_into_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    let view = match Slice::new_mut_keep(abuf, 0, len) {
+      Ok(view) => view,
+      Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
+    };
+    let (res, slice) = self.file.read_exact_at(view, offset).await;
+    let inner = slice.into_inner();
+    match res {
+      Ok(()) => (Ok(len), inner),
+      Err(err) => (Err(map_vol_io(err)), inner),
+    }
+  }
+
+  async fn write_from_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    let view = match Slice::new_keep(abuf, 0, len) {
+      Ok(view) => view,
+      Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
+    };
+    let (res, ret) = self.file.write_all_at(view, offset).await;
+    match res {
+      Ok(()) => (Ok(len), ret.into_inner()),
+      Err(err) => (Err(map_vol_io(err)), ret.into_inner()),
+    }
+  }
+
+  /// Zero-copy direct-I/O read into caller-owned [`AlignedBuf`] (`buf.cap() >= len`).
+  pub async fn read_aligned_at(
+    &self,
+    offset: u64,
+    buf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    if let Err(err) = self.validate_range(offset, len as u64) {
+      return (Err(err), buf);
+    }
+    if len == 0 {
+      return (Ok(0), buf);
+    }
+    let req_align = self.req_align_byte();
+    if buf.align() < req_align {
+      return (
+        Err(VolErr::Unaligned {
+          offset: 0,
+          align: req_align as u32,
+        }),
+        buf,
+      );
+    }
+    if buf.cap() < len {
+      return (
+        Err(VolErr::Backend(Box::from(
+          "aligned read buffer capacity shorter than requested length",
+        ))),
+        buf,
+      );
+    }
+    self.read_into_aligned(offset, buf, len).await
+  }
+
+  /// Zero-copy direct-I/O write from caller-owned [`AlignedBuf`] (`buf.cap() >= len`).
+  pub async fn write_aligned_at(
+    &self,
+    offset: u64,
+    buf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    if let Err(err) = self.validate_range(offset, len as u64) {
+      return (Err(err), buf);
+    }
+    if len == 0 {
+      return (Ok(0), buf);
+    }
+    let req_align = self.req_align_byte();
+    if buf.align() < req_align {
+      return (
+        Err(VolErr::Unaligned {
+          offset: 0,
+          align: req_align as u32,
+        }),
+        buf,
+      );
+    }
+    if buf.cap() < len {
+      return (
+        Err(VolErr::Backend(Box::from(
+          "aligned write buffer capacity shorter than payload length",
+        ))),
+        buf,
+      );
+    }
+    self.write_from_aligned(offset, buf, len).await
+  }
+
   fn validate_range(&self, offset: u64, len: u64) -> VolResult<()> {
     let align_u64 = u64::from(self.align);
     if !offset.is_multiple_of(align_u64) {
@@ -206,20 +342,12 @@ impl VolStore for RawBlockVol {
       return Ok(0);
     }
 
-    let req_align = ALIGN_16K.max(self.align as usize);
+    let req_align = self.req_align_byte();
     let mut guard = PooledBufGuard::borrow(&self.read_pool, buf.len(), req_align)?;
     let Some(abuf) = guard.take() else {
       return Err(VolErr::Backend(Box::from("missing pooled read buffer")));
     };
-    let view = match Slice::new_mut_keep(abuf, 0, buf.len()) {
-      Ok(view) => view,
-      Err((err, abuf)) => {
-        guard.restore(abuf);
-        return Err(VolErr::Backend(Box::from(err.to_string())));
-      }
-    };
-    let (res, slice) = self.file.read_exact_at(view, offset).await;
-    let inner = slice.into_inner();
+    let (res, inner) = self.read_into_aligned(offset, abuf, buf.len()).await;
     if res.is_ok() {
       let Some(src) = inner.as_slice().get(..buf.len()) else {
         guard.restore(inner);
@@ -230,8 +358,7 @@ impl VolStore for RawBlockVol {
       buf.copy_from_slice(src);
     }
     guard.restore(inner);
-    res.map_err(map_vol_io)?;
-    Ok(buf.len())
+    res
   }
 
   async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
@@ -240,7 +367,7 @@ impl VolStore for RawBlockVol {
       return Ok(0);
     }
 
-    let req_align = ALIGN_16K.max(self.align as usize);
+    let req_align = self.req_align_byte();
     let mut guard = PooledBufGuard::borrow(&self.write_pool, data.len(), req_align)?;
     {
       let Some(abuf) = guard.buf_mut() else {
@@ -256,17 +383,9 @@ impl VolStore for RawBlockVol {
     let Some(abuf) = guard.take() else {
       return Err(VolErr::Backend(Box::from("missing pooled write buffer")));
     };
-    let view = match Slice::new_keep(abuf, 0, data.len()) {
-      Ok(view) => view,
-      Err((err, abuf)) => {
-        guard.restore(abuf);
-        return Err(VolErr::Backend(Box::from(err.to_string())));
-      }
-    };
-    let (res, ret) = self.file.write_all_at(view, offset).await;
-    guard.restore(ret.into_inner());
-    res.map_err(map_vol_io)?;
-    Ok(data.len())
+    let (res, inner) = self.write_from_aligned(offset, abuf, data.len()).await;
+    guard.restore(inner);
+    res
   }
 
   async fn flush(&self) -> VolResult<()> {

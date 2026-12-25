@@ -227,13 +227,13 @@ fn tenant_plane_passes_auth_spi_conformance() {
       sni_host: Some("acme.anydb.local"),
       ..valid_req
     };
-    assert!(
-      plane
-        .authenticate(&sni_req)
-        .await
-        .expect("sni auth")
-        .is_some()
-    );
+    let sni_sess = plane
+      .authenticate(&sni_req)
+      .await
+      .expect("sni auth")
+      .expect("sni session");
+    assert_eq!(sni_sess.tenant_id, tenant_id);
+    assert_eq!(sni_sess.principal_id, both_session.principal_id);
     plane
       .mutate_tenant(TenantId::ROOT, tenant_id, |meta| meta.require_tls = true)
       .await
@@ -487,7 +487,14 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
     .expect("verify_tenant_destroy conformance");
 
     // Unrelated D was NOT drained by finishing A/B/single, and can still finish with its own token.
-    assert!(plane.load_tenant(d_tid).await.expect("load d").is_some());
+    assert_eq!(
+      plane
+        .load_tenant(d_tid)
+        .await
+        .expect("load d")
+        .map(|m| m.tenant_id),
+      Some(d_tid.get())
+    );
     plane
       .finish_tenant_destroy(d_tid, d_tok, None)
       .await

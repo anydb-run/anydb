@@ -61,13 +61,13 @@ async fn if107_pessimistic_locks_wait_cancel_drop_disconnect_and_handoff() {
         None,
       )
       .await;
-    slot.set(Some(res.is_ok()));
+    slot.set(Some(res));
     tx_w.rollback().await.unwrap();
   });
   sleep(Duration::from_millis(20)).await;
   tx1.unlock_keys(&[&k1]).await.unwrap();
   waiter_task.await.unwrap();
-  assert_eq!(tx2_res_tx.get(), Some(true));
+  assert_eq!(tx2_res_tx.take(), Some(Ok(())));
 
   let mut tx_probe = b1.begin(None).await.unwrap();
   assert_eq!(
@@ -310,18 +310,24 @@ async fn if17_missing_epoch_zero_speculative_write_and_no_resign() {
     .await;
   let new_f0 = [b2.shard_fence(&k_s0).unwrap()];
   assert_eq!(new_f0[0].epoch, Epoch(2));
-  assert!(
-    b2.write_batch(
+  let stale_err = b2
+    .write_batch(
       &f0,
       &[WriteItem {
         key: k_s0.clone(),
         op: WriteOp::Put(b"stale".to_vec()),
-        cond: WriteCond::None
+        cond: WriteCond::None,
       }],
-      None
+      None,
     )
     .await
-    .is_err()
+    .expect_err("write with pre-failover fence must fail");
+  assert_eq!(
+    stale_err,
+    KvErr::NotOwner {
+      expected: new_f0[0].owner,
+      actual: f0[0].owner,
+    }
   );
   b2.write_batch(
     &new_f0,
@@ -381,7 +387,14 @@ async fn if152_remote_unlock_retains_unconfirmed_and_drains_bg() {
   assert_eq!(tx1.held_lock_cnt(), 2);
   let _ = client.remove_peer(f1.owner).unwrap();
   let _ = client.remove_peer(f2.owner).unwrap();
-  assert!(tx1.unlock_keys(&[&k1, &k2]).await.is_err());
+  let peer_err = tx1
+    .unlock_keys(&[&k1, &k2])
+    .await
+    .expect_err("unlock after peer removal must fail");
+  assert!(
+    matches!(peer_err, KvErr::Internal(ref msg) if msg.contains("missing peer")),
+    "expected missing-peer internal error, got {peer_err:?}"
+  );
   assert_eq!(tx1.held_lock_cnt(), 2);
   for n in &cluster.nodes {
     let conn = cluster.cli_ep.connect(n.addr).await.unwrap();
@@ -433,7 +446,17 @@ async fn if152_remote_unlock_retains_unconfirmed_and_drains_bg() {
       v,
     )
     .unwrap();
-  assert!(tx_hand.unlock_keys(&[&k1]).await.is_err());
+  let handoff_err = tx_hand
+    .unlock_keys(&[&k1])
+    .await
+    .expect_err("unlock before topology refresh after shard handoff must fail");
+  assert_eq!(
+    handoff_err,
+    KvErr::StaleEpoch {
+      expected: Epoch::new(0),
+      actual: f1.epoch,
+    }
+  );
   assert_eq!(tx_hand.held_lock_cnt(), 2);
   assert!(client.apply_delta(&delta).unwrap());
   tx_hand.unlock_keys(&[&k1, &k2]).await.unwrap();

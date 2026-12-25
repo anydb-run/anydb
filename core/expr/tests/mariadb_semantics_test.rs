@@ -1,7 +1,7 @@
 //! MariaDB `VECTOR` and JSON built-in semantics.
 
 use anydb_base::{Datum, OwnedDatum};
-use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
+use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
 
 /// Evaluates one built-in over text columns.
 fn eval_text_fn(id: FuncId, text_li: &[&str]) -> Result<OwnedDatum> {
@@ -30,7 +30,10 @@ fn maria_db_vector_literals_accept_brackets_and_reject_bad_elements() -> Result<
 
   for bad in ["[NaN]", "[inf]", "[]", "()", "1,2"] {
     assert!(
-      eval_text_fn(FuncId::VecFromText, &[bad]).is_err(),
+      matches!(
+        eval_text_fn(FuncId::VecFromText, &[bad]),
+        Err(Error::Base(_) | Error::NumericOutOfRange("vector dimension"))
+      ),
       "accepted {bad}"
     );
   }
@@ -161,6 +164,9 @@ fn json_helpers_validate_type_and_unquote() -> Result<()> {
     eval_text_fn(FuncId::JsonUnquote, &["42"])?,
     OwnedDatum::Text("42".into())
   );
-  assert!(eval_text_fn(FuncId::JsonUnquote, &["{"]).is_err());
+  assert!(matches!(
+    eval_text_fn(FuncId::JsonUnquote, &["{"]),
+    Err(Error::Json("malformed document"))
+  ));
   Ok(())
 }

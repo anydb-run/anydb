@@ -110,7 +110,10 @@ fn natural_language_mode_scores_any_matching_token() -> Result<()> {
 fn empty_query_and_unknown_mode_are_handled() -> Result<()> {
   assert_eq!(score("anything", "", MODE_NATURAL)?, 0.0);
   assert_eq!(score("anything", "", MODE_BOOLEAN)?, 0.0);
-  assert!(score("anything", "x", "bogus").is_err());
+  assert!(matches!(
+    score("anything", "x", "bogus"),
+    Err(Error::InvalidArgument("unknown MATCH AGAINST mode"))
+  ));
   Ok(())
 }
 

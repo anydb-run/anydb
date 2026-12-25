@@ -229,12 +229,21 @@ fn rollback_failure_keeps_txn_non_idle_until_retry_succeeds() -> TestResult {
 
     client.fail_rollback.set(true);
     let err = txn.rollback().await;
-    assert!(err.is_err(), "first rollback must surface the failure");
+    assert!(
+      matches!(
+        err,
+        Err(anydb_store::Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
+      ),
+      "first rollback must surface the failure, got {err:?}"
+    );
     assert_eq!(txn.state_tag(), TxnStateTag::Failed);
     assert_eq!(txn.notice_li().len(), 1);
     assert_eq!(client.rollback_cnt.get(), 1);
     assert!(
-      txn.put(b"k2", b"v2").is_err(),
+      matches!(
+        txn.put(b"k2", b"v2"),
+        Err(anydb_store::Error::InFailedTransaction)
+      ),
       "failed rollback must not accept new mutations"
     );
 

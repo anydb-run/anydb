@@ -267,19 +267,21 @@ fn if30_rule_router_matches_ancestor_subtree() {
 
   let mut router = RuleRouter::new();
   // Subtree rule on root targeting sys/tenant#create must reject non-sys source patterns.
+  let err = router
+    .add_rule(TriggerRule {
+      rule_id: 1,
+      tenant_id: root.get(),
+      scope: EventScope::Subtree,
+      source_pattern: Box::from("pg/ops/cert#insert"),
+      target_path: FnPath::parse_single(root, "/ops/cert/watch", None).unwrap(),
+      is_alert_rule: false,
+      max_attempts: 1,
+      base_backoff_ms: 10,
+    })
+    .unwrap_err();
   assert!(
-    router
-      .add_rule(TriggerRule {
-        rule_id: 1,
-        tenant_id: root.get(),
-        scope: EventScope::Subtree,
-        source_pattern: Box::from("pg/ops/cert#insert"),
-        target_path: FnPath::parse_single(root, "/ops/cert/watch", None).unwrap(),
-        is_alert_rule: false,
-        max_attempts: 1,
-        base_backoff_ms: 10,
-      })
-      .is_err()
+    matches!(err, TriggerErr::InvalidRule(ref msg) if msg.contains("sys/")),
+    "expected subtree sys/ validation error, got {err:?}"
   );
 
   router

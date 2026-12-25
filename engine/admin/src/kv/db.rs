@@ -371,7 +371,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       .max(full.start),
       None => full.start,
     };
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
@@ -434,7 +434,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       .row_key(&shard, &end_handle)
       .map_err(|_| Error::Corrupt)?
       .into_vec();
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
@@ -490,7 +490,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let begin = idx_prefix.clone();
     let mut end = idx_prefix;
     end.push(0xff);
-    let deadline = Self::budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control

@@ -495,5 +495,35 @@ fn r2l6_04_init_region_fault_preserves_old_region_and_cleans_tmp() {
       .await;
     let is_not_found = matches!(unlink_res, Err(ref e) if e.kind() == ErrorKind::NotFound);
     assert!(is_not_found, "failed init_region must remove .tmp file");
+
+    drop(cache);
+    let stale_tmp = hio_fs::OpenOpt::new(Rc::clone(&driver))
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(true)
+      .open(&tmp_path)
+      .await
+      .expect("create stale .tmp");
+    stale_tmp.close().await.expect("close stale .tmp");
+
+    let reopened = RegionCache::open(Rc::clone(&driver), cfg.with_recover_mode(RecoverMode::Safe))
+      .await
+      .expect("reopen safe cleans stale .tmp");
+    let reopened_unlink = driver
+      .fs_unlink(PathView::new(tmp_path.as_os_str().as_encoded_bytes()))
+      .await;
+    assert!(
+      matches!(reopened_unlink, Err(ref e) if e.kind() == ErrorKind::NotFound),
+      "recover_state must unlink pre-existing .tmp file"
+    );
+    assert_eq!(
+      reopened
+        .get_rc(b"k0")
+        .await
+        .expect("recovered k0")
+        .as_deref(),
+      Some(b"alive-v0".as_slice())
+    );
   });
 }

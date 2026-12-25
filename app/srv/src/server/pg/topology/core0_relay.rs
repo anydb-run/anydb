@@ -16,6 +16,10 @@ use hio_conn::CoreStat as ServerStat;
 use hio_exec::sleep;
 
 use super::bus::{CoreBootHandoff, send_stop_all};
+#[cfg(not(feature = "mail_send"))]
+use crate::server::admin_uds::spawn_admin_uds_task;
+#[cfg(feature = "mail_send")]
+use crate::server::admin_uds::spawn_admin_uds_task_with_mail;
 #[cfg(any(feature = "role-compact", feature = "role-s3"))]
 use crate::server::{node, obj_adapter::NodeObjStore};
 use crate::{
@@ -24,10 +28,9 @@ use crate::{
   reload::ReloadHandle,
   role::ResolvedRoles,
   server::{
-    admin_uds::{
-      BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher,
-    },
+    admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
     bootstrap::{ListenerHandle, StopTx, await_listener_li},
+    generic::RealModuleListener,
     hook::WakeTap,
     kv_adapter::NodeKvBackend,
     pg::sched::BACKGROUND_GROUP,
@@ -199,12 +202,24 @@ pub(super) async fn init_worker_boot_gate(
   local: usize,
   cfg: &DaemonCfg,
   engine: &Rc<EngineCtx<NodeKvBackend>>,
+  module: &RealModuleListener,
   boot_rx: Option<MAsyncRx<mpmc::One<bool>>>,
   stop: &Shutdown,
 ) -> Result<BootGate> {
   if local == 0 {
     let gate = BootGate::new(false);
     if let Some(admin_uds_path) = cfg.admin_uds.clone() {
+      #[cfg(feature = "mail_send")]
+      spawn_admin_uds_task_with_mail(
+        Rc::clone(engine.tenant_plane()),
+        admin_uds_path,
+        cfg.node_key.clone(),
+        gate.clone(),
+        stop,
+        module.admin_mail_init_cfg(engine.backend.obj()),
+      )
+      .await?;
+      #[cfg(not(feature = "mail_send"))]
       spawn_admin_uds_task(
         Rc::clone(engine.tenant_plane()),
         admin_uds_path,
@@ -214,6 +229,8 @@ pub(super) async fn init_worker_boot_gate(
       )
       .await?;
     }
+    #[cfg(not(feature = "mail_send"))]
+    let _ = module;
     spawn_bootstrap_poll_watcher(engine.tenant_plane(), &gate, stop)?;
     return Ok(gate);
   }

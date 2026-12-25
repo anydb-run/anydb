@@ -121,7 +121,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
   }
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseSpi
+impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static, W: ConsensusDriver> LeaseSpi
   for ShardLeaseClient<O, D, C, W>
 {
   async fn acquire(&mut self, shard: ShardId) -> DriverResult<LeaseGrant> {

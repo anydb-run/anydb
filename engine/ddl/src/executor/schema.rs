@@ -13,7 +13,7 @@ use core::{
 };
 use std::time::{Duration, Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutKind, Tso, tso_physical_ms};
+use anydb_base::{TimeoutBudget, TimeoutKind, Tso, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch,
   SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta, node_lease_prefix,
@@ -29,7 +29,7 @@ use ihash::{HashSet, HashSetExt};
 use ordkey::{next_key, prefix_end};
 
 use super::{DdlExecutor, LocalWatermarkSource, SchemaEpoch, is_retryable_write};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
+use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Fixed page size of a `SYS_NODE_LEASE` convergence scan.
 const NODE_LEASE_PAGE: usize = 256;
@@ -57,7 +57,7 @@ impl<B: KvStore, W: LocalWatermarkSource> DdlExecutor<B, W> {
     kind: SchemaDiffKind,
     budget: TimeoutBudget,
   ) -> Result<(SchemaEpoch, Vec<CatalogMutation>)> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let key = schema_ver_key(meta.org_id.get(), meta.db_id.get());
     let db_raw = txn.get(&key, deadline).await?;
     let state = SchemaVerState::decode(db_raw.as_deref())?;
@@ -135,13 +135,13 @@ impl<B: KvStore, W: LocalWatermarkSource> DdlExecutor<B, W> {
       abort
         .check()
         .map_err(|_| Error::Timeout(TimeoutKind::Statement))?;
-      let deadline_opt = budget_deadline(budget)?;
+      let deadline_opt = budget.effective_deadline_checked()?;
       let probe = self.backend.begin(deadline_opt).await?;
       let ts = match hlc_to_tso_u64(probe.start_ts()) {
         Ok(ts) => ts,
         Err(err) => {
           let _ = probe.rollback().await;
-          return Err(err);
+          return Err(err.into());
         }
       };
       let lease_li = match self.node_lease_li_in_txn(&probe, deadline_opt).await {
@@ -296,13 +296,13 @@ impl<B: KvStore, W: LocalWatermarkSource> DdlExecutor<B, W> {
   {
     let mut retry = 0_u32;
     loop {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let txn = self.backend.begin(deadline).await?;
       let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
         Ok(ts) => ts,
         Err(err) => {
           let _ = txn.rollback().await;
-          return Err(err);
+          return Err(err.into());
         }
       };
       match attempt(txn, start_ts).await {

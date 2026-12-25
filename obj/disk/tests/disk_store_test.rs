@@ -229,17 +229,17 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     // Fence switchover across instances: stale writes succeed 0 times.
     assert_eq!(s2.fence_epoch("shard-9", Epoch(5)).await.unwrap(), Epoch(5));
     let wal = ObjKey::parse("wal/shard-9/0001").unwrap();
-    let mut stale_ok = 0_usize;
     for _ in 0..10 {
-      if s1
-        .put(&wal, b"stale", PutCond::fence("shard-9", Epoch(4)))
-        .await
-        .is_ok()
-      {
-        stale_ok += 1;
-      }
+      assert_eq!(
+        s1.put(&wal, b"stale", PutCond::fence("shard-9", Epoch(4)))
+          .await
+          .unwrap_err(),
+        ObjErr::StaleEpoch {
+          expected: Epoch(5),
+          actual: Epoch(4),
+        }
+      );
     }
-    assert_eq!(stale_ok, 0);
 
     let m1 = s2
       .put(&wal, b"owner-v1", PutCond::fence("shard-9", Epoch(5)))
@@ -293,11 +293,6 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     let c2 =
       spawn_local(async move { b_cas.put(&kb_cas, b"v1-b", PutCond::if_version(ver)).await });
     let (cr1, cr2) = (c1.await.unwrap(), c2.await.unwrap());
-    let cas_wins = [cr1.is_ok(), cr2.is_ok()]
-      .into_iter()
-      .filter(|x| *x)
-      .count();
-    assert_eq!(cas_wins, 1);
     assert!(matches!(
       (cr1, cr2),
       (Ok(_), Err(ObjErr::VersionConflict { .. })) | (Err(ObjErr::VersionConflict { .. }), Ok(_))

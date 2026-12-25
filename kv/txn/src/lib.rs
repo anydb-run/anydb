@@ -20,16 +20,18 @@ pub use mvcc::{
 pub use participant::{
   IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision, TxnRecord,
   TxnStatus, bound_intent_window, check_intent_for_read, find_blocking_intent_in_window,
-  participant_prepare, participant_prepare_with_guard, scan_intents_in_range, scan_intents_page,
+  participant_prepare, participant_prepare_with_gate, participant_prepare_with_guard,
+  scan_intents_in_range, scan_intents_page,
 };
 pub use participant_codec::{
   decode_intent_record, decode_txn_record, encode_intent_record, encode_txn_record,
 };
 pub use participant_resolve::{
-  participant_abort, participant_commit, participant_status, participant_unlock,
+  participant_abort, participant_abort_with_gate, participant_commit, participant_commit_with_gate,
+  participant_status, participant_unlock, participant_unlock_with_gate,
 };
 pub use store::{
-  CommitUsageMeter, GatePermit, KvNamespace, LsmKvStore, LsmKvTxn, NamespaceUsageDelta,
+  CommitUsageMeter, GatePermit, KeyGateMgr, KvNamespace, LsmKvStore, LsmKvTxn, NamespaceUsageDelta,
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
   PessWaiterGuard, acquire_key_gate_li, join_concurrent, merge_write_cond, scan_shard_mvcc_page,
 };

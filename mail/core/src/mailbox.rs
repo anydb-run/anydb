@@ -197,9 +197,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       Datum::Uint8(domain_id),
       Datum::Text(local_norm.as_str()),
     ];
+    let shard = ShardKey::from_u64(tenant_id.get());
     let handle_li = self
       .rel
-      .lookup(&txn, AccountRecord::TABLE, ACCOUNT_IDX_LOCAL, &key_li)
+      .lookup(
+        &txn,
+        AccountRecord::TABLE,
+        &shard,
+        ACCOUNT_IDX_LOCAL,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let decoded = AccountRecordKey::decode(handle.as_slice())?;

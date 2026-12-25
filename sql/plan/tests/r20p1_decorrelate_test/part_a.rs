@@ -48,7 +48,13 @@ fn exists_and_not_exists_lower_to_semi_and_anti_semi() -> TestResult {
     match plan.node(plan.root()) {
       Some(PlanNode::Join(j)) => {
         assert_eq!(j.kind, expected);
-        assert!(j.on.is_some());
+        assert!(matches!(
+          j.on.and_then(|id| plan.expr(id)),
+          Some(ExprNode::Binary {
+            op: BinaryOp::Eq,
+            ..
+          })
+        ));
       }
       other => return Err(format!("expected Join({expected:?}), got {other:?}").into()),
     }

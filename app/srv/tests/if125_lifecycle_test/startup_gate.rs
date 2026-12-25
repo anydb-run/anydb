@@ -158,10 +158,9 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     "role-s3 admin endpoint never answered /healthz 503"
   );
   for _ in 0..8 {
-    assert!(
-      TcpStream::connect(s3_listen_ref).is_err(),
-      "S3 gateway listener must stay closed prior to boot_gate Init"
-    );
+    let err = TcpStream::connect(s3_listen_ref)
+      .expect_err("S3 gateway listener must stay closed prior to boot_gate Init");
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
     thread_sleep(Duration::from_millis(25));
   }
   let s3_stop_start = Instant::now();
@@ -232,10 +231,9 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     thread_sleep(Duration::from_millis(25));
   }
   assert!(saw_pre_init_503, "admin must report 503 prior to Init");
-  assert!(
-    TcpStream::connect(s3_addr2).is_err(),
-    "S3 gateway listener must stay closed prior to Init"
-  );
+  let err =
+    TcpStream::connect(s3_addr2).expect_err("S3 gateway listener must stay closed prior to Init");
+  assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
 
   send_uds_init(&sock);
 
@@ -445,10 +443,9 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
       "expected real NOTIFY_SOCKET READY=1 (ready_cnt == 1), admin.sock, and /healthz 503 before init; ready_cnt={ready_cnt}, status_li={status_li:?}"
     );
     assert_eq!(status_li, ["awaiting-init"]);
-    assert!(
-      TcpStream::connect(s3_addr).is_err(),
-      "S3 listener must stay closed prior to admin UDS init"
-    );
+    let err =
+      TcpStream::connect(s3_addr).expect_err("S3 listener must stay closed prior to admin UDS init");
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
 
     send_uds_init(&sock);
 

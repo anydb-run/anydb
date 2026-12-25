@@ -4,7 +4,7 @@ use std::error;
 
 use anydb_base::{ColId, IndexId, OrgId, OwnedDatum};
 use anydb_catalog::IndexMeta;
-use anydb_index::{Handle, IndexSpec, Row};
+use anydb_index::{Error as IndexError, Handle, IndexSpec, Row};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
@@ -50,7 +50,10 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
     .ok_or("missing swapped key")?;
   assert_eq!(swapped.phys_table_id(), 5120);
   assert!(swapped.range()?.contains(&swapped_key));
-  assert!(swapped.decode(&orig_entry).is_err());
+  assert!(matches!(
+    swapped.decode(&orig_entry),
+    Err(IndexError::CorruptEntry(_))
+  ));
 
   let reindexed = original.with_index_id(IndexId::new(12))?;
   let reindexed_key = reindexed
@@ -58,7 +61,10 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
     .ok_or("missing reindexed key")?;
   assert_eq!(reindexed.index_id(), IndexId::new(12));
   assert!(reindexed.range()?.contains(&reindexed_key));
-  assert!(reindexed.decode(&orig_entry).is_err());
+  assert!(matches!(
+    reindexed.decode(&orig_entry),
+    Err(IndexError::CorruptEntry(_))
+  ));
 
   assert_eq!(original.prefix()?, orig_prefix);
   assert_eq!(original.range()?, orig_range);
@@ -69,17 +75,33 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
 }
 
 #[test]
-fn invalid_layout_identity_fails_explicitly() {
+fn invalid_layout_identity_fails_explicitly() -> TestResult {
   let row = sample_row();
   let handle = Handle::Int(1);
   let bad_table = IndexSpec::new(OrgId::new(1), 4095, IndexId::new(1), vec![ColId::new(1)]);
-  assert!(bad_table.validate().is_err());
-  assert!(bad_table.prefix().is_err());
-  assert!(bad_table.range().is_err());
-  assert!(bad_table.key_of(&row, &handle).is_err());
+  assert!(matches!(
+    bad_table.validate(),
+    Err(IndexError::InvalidSpec(_))
+  ));
+  assert!(matches!(
+    bad_table.prefix(),
+    Err(IndexError::InvalidSpec(_))
+  ));
+  assert!(matches!(bad_table.range(), Err(IndexError::InvalidSpec(_))));
+  assert!(matches!(
+    bad_table.key_of(&row, &handle),
+    Err(IndexError::InvalidSpec(_))
+  ));
 
   let valid = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(1), vec![ColId::new(1)]);
-  assert!(valid.with_phys_table_id(10).is_err());
-  assert!(valid.with_index_id(IndexId::new(u64::MAX)).is_err());
-  assert!(valid.validate().is_ok());
+  assert!(matches!(
+    valid.with_phys_table_id(10),
+    Err(IndexError::InvalidSpec(_))
+  ));
+  assert!(matches!(
+    valid.with_index_id(IndexId::new(u64::MAX)),
+    Err(IndexError::IdOverflow)
+  ));
+  valid.validate()?;
+  Ok(())
 }

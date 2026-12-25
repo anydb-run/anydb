@@ -83,7 +83,11 @@ fn tcp_query(port: u16, id: u16, owner: &str, qtype: u16) -> Vec<u8> {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .expect("read timeout");
       let len_be = u16::try_from(req.len()).expect("pkt len").to_be_bytes();
-      if stream.write_all(&len_be).is_err() || stream.write_all(&req).is_err() {
+      if stream
+        .write_all(&len_be)
+        .and_then(|()| stream.write_all(&req))
+        .is_err()
+      {
         continue;
       }
       let mut resp_len = [0_u8; 2];

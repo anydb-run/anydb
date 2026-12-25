@@ -35,8 +35,8 @@ use crate::role::validate_node_roles;
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
-  role::{ResolvedRoles, snapshot_raw_dev_cache},
-  server::node,
+  role::{RawDevCache, ResolvedRoles},
+  server::{node, node_obj::core_io_ctx_cfg_for_core_with_cache},
 };
 
 /// Per-core stride accommodating the full 16-bit [`EngineId`] space without overlap.
@@ -103,7 +103,7 @@ pub(crate) fn topology_until_with_roles(
   stop_rx: MAsyncRx<mpmc::Null>,
   pinned_os: bool,
 ) -> Result<()> {
-  let raw_dev_cache = snapshot_raw_dev_cache();
+  let raw_dev_cache = RawDevCache::preload(&cfg.node.nvme_li);
   let effective_mask = ModuleServiceMask {
     dns: mask.dns && roles.dns,
     mail: mask.mail && roles.mail,
@@ -133,7 +133,7 @@ pub(crate) fn topology_until_with_roles(
   let (coord_bus, _reexec_guard) = CoreCoordBus::new(actual_cnt, actual_cnt, actual_cnt)?;
   let (worker_poll_mode, worker_buf_cfg) = (worker_poll_mode_from_env(), worker_net_buf_pool_cfg());
   let io_cfg_li: Vec<_> = (0..actual_cnt)
-    .map(|c| node::core_io_ctx_cfg_for_core(&cfg, c, actual_cnt, roles))
+    .map(|c| core_io_ctx_cfg_for_core_with_cache(&cfg, c, actual_cnt, roles, Some(&raw_dev_cache)))
     .collect();
 
   let make_args = |core_idx: usize| -> Result<GenericCoreArgs> {

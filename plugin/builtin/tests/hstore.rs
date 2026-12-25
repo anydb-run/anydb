@@ -464,8 +464,14 @@ fn ops_and_index_access_methods_are_registered() {
   let ty = registry.resolve_type("hstore").unwrap();
   assert_eq!(ty.input_func.as_deref(), Some("hstore_in"));
   assert_eq!(ty.output_func.as_deref(), Some("hstore_out"));
-  assert!(registry.resolve_func("hstore_in", 1).is_some());
-  assert!(registry.resolve_func("hstore_out", 1).is_some());
+  assert_eq!(
+    registry.resolve_func("hstore_in", 1).map(|f| f.ret_ty),
+    Some(SqlType::Text)
+  );
+  assert_eq!(
+    registry.resolve_func("hstore_out", 1).map(|f| f.ret_ty),
+    Some(SqlType::Text)
+  );
 
   let gin = registry.index_am("gin").unwrap();
   assert!(gin.opclass_li.iter().any(|name| name == "gin_hstore_ops"));

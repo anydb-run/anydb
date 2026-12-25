@@ -11,7 +11,7 @@ use ordkey::{next_key, prefix_end};
 
 use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
 use crate::{
-  error::{Error, Result, budget_deadline},
+  error::{Error, Result},
   hnsw::{
     codec::{HnswConfig, KvHnsw, decode_node_tombstone},
     graph::level_of,
@@ -33,7 +33,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     ef_search: usize,
     budget: TimeoutBudget,
   ) -> Result<Vec<(u64, f64)>> {
-    let deadline = budget_deadline(budget)?;
+    let deadline = budget.effective_deadline_checked()?;
     let txn = self.backend.begin(deadline).await?;
     let snapshot_ts = txn.start_ts();
     let res = self

@@ -108,6 +108,14 @@ impl ObjStore for LocalDiskObj {
       .run_shielded_mut(move |disk| async move { disk.delete(&key).await })
       .await
   }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    let key = key.clone();
+    self
+      .run_shielded_mut(
+        move |disk| async move { disk.delete_if_version(&key, expected_version).await },
+      )
+      .await
+  }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.disk.list_page(req).await
   }
@@ -211,6 +219,12 @@ impl ObjStore for NodeObjDrive {
     match self {
       Self::Local(s) => s.delete(key).await,
       Self::Remote(c) => remote_drive_call(c.delete(key)).await,
+    }
+  }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self {
+      Self::Local(s) => s.delete_if_version(key, expected_version).await,
+      Self::Remote(c) => remote_drive_call(c.delete_if_version(key, expected_version)).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -317,6 +331,12 @@ impl ObjStore for NodePoolMetaStore {
     match self {
       Self::Single(s) => s.delete(key).await,
       Self::Replicated(w) => w.delete(key).await,
+    }
+  }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self {
+      Self::Single(s) => s.delete_if_version(key, expected_version).await,
+      Self::Replicated(w) => w.delete_if_version(key, expected_version).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -432,6 +452,12 @@ impl ObjStore for LocalObjTarget {
       Self::Pool(pool) => pool.delete(key).await,
     }
   }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self {
+      Self::Local(store) => store.delete_if_version(key, expected_version).await,
+      Self::Pool(pool) => pool.delete_if_version(key, expected_version).await,
+    }
+  }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     match self {
       Self::Local(store) => store.list_page(req).await,
@@ -527,6 +553,15 @@ impl ObjStore for NodeObjStore {
       #[cfg(feature = "role-obj")]
       Self::Pool(pool) => pool.delete(key).await,
       Self::Remote(client) => client.delete(key).await,
+    }
+  }
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    match self {
+      #[cfg(feature = "role-obj")]
+      Self::Local(store) => store.delete_if_version(key, expected_version).await,
+      #[cfg(feature = "role-obj")]
+      Self::Pool(pool) => pool.delete_if_version(key, expected_version).await,
+      Self::Remote(client) => client.delete_if_version(key, expected_version).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

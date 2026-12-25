@@ -137,22 +137,37 @@ fn r8p7_persisted_value_layout_is_validated_not_guessed() -> TestResult {
     assert!(spec.value_is_strict_unique(&[first; 8])?);
   }
   assert!(!spec.value_is_strict_unique(&[0x01])?);
-  assert!(spec.value_is_strict_unique(&[0x02]).is_err());
+  assert!(matches!(
+    spec.value_is_strict_unique(&[0x02]),
+    Err(Error::CorruptEntry(_))
+  ));
 
   let covered = spec.clone().with_include(vec![ColId::new(2)]);
   let strict = covered
     .entry(&row(b"pk", 1, "x"), &Handle::Int(1))?
     .ok_or(Error::CorruptEntry("missing entry"))?;
   assert!(covered.value_is_strict_unique(&strict.value)?);
-  assert!(covered.value_is_strict_unique(&[0x03, 0x00]).is_err());
-  assert!(covered.value_is_strict_unique(&[0x04, 0x00]).is_err());
+  assert!(matches!(
+    covered.value_is_strict_unique(&[0x03, 0x00]),
+    Err(Error::CorruptEntry(_))
+  ));
+  assert!(matches!(
+    covered.value_is_strict_unique(&[0x04, 0x00]),
+    Err(Error::CorruptEntry(_))
+  ));
   let mut truncated = strict.value.clone();
   truncated.truncate(4);
-  assert!(covered.value_is_strict_unique(&truncated).is_err());
+  assert!(matches!(
+    covered.value_is_strict_unique(&truncated),
+    Err(Error::CorruptEntry(_))
+  ));
 
   // A legacy partition-framed value is never guessed back into a local layout.
   let framed = [vec![1_u8, 126], vec![0x02; 8]].concat();
-  assert!(spec.value_is_strict_unique(&framed).is_err());
+  assert!(matches!(
+    spec.value_is_strict_unique(&framed),
+    Err(Error::CorruptEntry(_))
+  ));
   Ok(())
 }
 

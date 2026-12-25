@@ -1,7 +1,7 @@
 //! Zero-based subscripting of `oidvector` / `int2vector` catalog columns.
 
 use anydb_base::{Datum, OwnedDatum, SqlArray, SqlType};
-use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
+use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 
 fn eval(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> OwnedDatum {
   let ir = ExprIr::new(node_li, arg_li);
@@ -42,7 +42,10 @@ fn oidvector_text_is_indexed_from_zero() {
   ];
   let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
   let ctx = EvalCtx::new(&[], &[]);
-  assert!(eval_row(&ir, ExprId(2), &ctx).is_err());
+  assert!(matches!(
+    eval_row(&ir, ExprId(2), &ctx),
+    Err(Error::TypeMismatch(_))
+  ));
 }
 
 #[test]
@@ -97,7 +100,10 @@ fn vector_errors_and_array_access_stay_separate() {
     ];
     let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
     let ctx = EvalCtx::new(&[], &[]);
-    assert!(eval_row(&ir, ExprId(2), &ctx).is_err());
+    assert!(matches!(
+      eval_row(&ir, ExprId(2), &ctx),
+      Err(Error::TypeMismatch(_))
+    ));
   }
 }
 

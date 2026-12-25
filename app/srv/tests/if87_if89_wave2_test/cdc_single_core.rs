@@ -15,7 +15,9 @@ use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{LeaseSpi, NodeRoleMask};
-use anydb_spi_kv::{CdcCursor, CdcOp, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{
+  CdcCursor, CdcOp, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
+};
 use anydb_spi_type::{DeadlineMs, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::{
   config::DaemonCfg,
@@ -385,7 +387,12 @@ fn if121_cdc_log_evicted_watermark_4097_items() {
         .expect("trunc")
         >= 1
     );
-    assert!(remote.poll_cdc(cur, 7, None).await.is_err() && cur == CdcCursor::ZERO);
+    let poll_err = remote.poll_cdc(cur, 7, None).await;
+    assert!(
+      matches!(&poll_err, Err(KvErr::Internal(msg)) if msg.contains("cdc cursor"))
+        && cur == CdcCursor::ZERO,
+      "expected expired CDC cursor error without advancing ZERO: {poll_err:?}"
+    );
     cur = head_cur;
     let cont = drain_cdc_paged(&remote, cur, 7).await;
     assert_eq!(

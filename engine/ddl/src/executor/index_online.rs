@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, TimeoutKind};
+use anydb_base::{ColId, TimeoutKind, hlc_to_tso_u64};
 use anydb_catalog::{
   CatalogMutation, CatalogOp, IndexKind, IndexMeta, IndexState, SchemaDiffKind, SchemaFence,
   SchemaPublishReq, SchemaVerState, TableMeta, handle_col, obj_key, schema_publish_li,
@@ -23,7 +23,7 @@ use super::{
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result},
   gc::SafePointPlane,
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint},
 };
@@ -455,7 +455,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
     let outcome = async {
-      let deadline = budget_deadline(budget)?;
+      let deadline = budget.effective_deadline_checked()?;
       let probe = self.backend().begin(deadline).await?;
       let start_ts = hlc_to_tso_u64(probe.start_ts());
       let _ = probe.rollback().await;

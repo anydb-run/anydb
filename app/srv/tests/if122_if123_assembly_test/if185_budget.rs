@@ -120,7 +120,14 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
       &stop,
     )
     .await;
-    assert!(res.is_err(), "failed memory probe must reject KV boot");
+    assert!(
+      matches!(
+        res,
+        Err(anydb_srv::Error::Invalid(ref msg)) if msg.contains("memory") || msg.contains("probe")
+      ),
+      "failed memory probe must reject KV boot: {:?}",
+      res.err()
+    );
   });
 
   // 2-core boot consumes the single startup-planned budget with 0 probes inside worker cores.
@@ -162,7 +169,8 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
         )
         .await
         .map_err(|e| e.to_string())?;
-        assert!(kv_opt.is_some());
+        let kv = kv_opt.ok_or_else(|| String::from("expected KV backend"))?;
+        let _ = kv.epoch();
         hs.extend(khs);
         stop.trigger();
         for h in hs {

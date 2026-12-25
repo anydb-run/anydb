@@ -17,7 +17,7 @@ use super::{
   merge::{self, MergeOut, PairLi, fill_value_li, scan_limit},
   types::{RC_RETRY_MAX, ScanScope, SsiRange, TxnLifecycle},
 };
-use crate::error::{Error, Result, budget_deadline};
+use crate::error::{Error, Result};
 
 impl<B: KvStore> SqlTxn<B> {
   /// Whether a pipelined flush already persisted `key` in the KV write buffer.
@@ -101,7 +101,7 @@ impl<B: KvStore> SqlTxn<B> {
     self.enable_rc_check_ts && attempt < RC_RETRY_MAX
   }
   async fn snapshot_get(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     Ok(
       self
         .backend
@@ -115,7 +115,7 @@ impl<B: KvStore> SqlTxn<B> {
     key_li: &[Vec<u8>],
     ts: u64,
   ) -> Result<Vec<Option<Vec<u8>>>> {
-    let deadline = budget_deadline(self.budget)?;
+    let deadline = self.budget.effective_deadline_checked()?;
     let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     Ok(
       self
@@ -146,7 +146,7 @@ impl<B: KvStore> SqlTxn<B> {
       let result = self.rc_get(key).await;
       self.settle(result)?
     } else if let Some(hlc) = self.read_hlc {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       let result = self
         .backend
         .get(key, Some(hlc), deadline)
@@ -154,7 +154,7 @@ impl<B: KvStore> SqlTxn<B> {
         .map_err(Error::from);
       self.settle(result)?
     } else {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       let result = self
         .active_txn()?
         .get(key, deadline)
@@ -274,7 +274,7 @@ impl<B: KvStore> SqlTxn<B> {
       let result = self.rc_batch_get(sub_li).await;
       self.settle(result)?
     } else if let Some(hlc) = self.read_hlc {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
       let result = self
         .backend
@@ -283,7 +283,7 @@ impl<B: KvStore> SqlTxn<B> {
         .map_err(Error::from);
       self.settle(result)?
     } else {
-      let deadline = budget_deadline(self.budget)?;
+      let deadline = self.budget.effective_deadline_checked()?;
       let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
       let result = self
         .active_txn()?

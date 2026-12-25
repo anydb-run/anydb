@@ -1,10 +1,11 @@
 //! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, Error as BaseError, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
+  ColumnMeta, Error, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
   OBJ_HEADER_LEN, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result, SchemaState,
   TableExt, TableExtList, TableMeta,
 };
@@ -130,8 +131,14 @@ fn truncated_tlv_record_is_rejected() -> TestResult {
   raw.extend_from_slice(&1_u16.to_be_bytes());
   raw.extend_from_slice(&64_u32.to_be_bytes());
   raw.extend_from_slice(b"short");
-  assert!(TableMeta::decode_with_ext(&raw).is_err());
-  assert!(TableMeta::decode(&raw).is_err());
+  assert!(matches!(
+    TableMeta::decode_with_ext(&raw),
+    Err(Error::Wire(BaseError::Codec("wire tlv truncated")))
+  ));
+  assert!(matches!(
+    TableMeta::decode(&raw),
+    Err(Error::Wire(BaseError::Codec("wire tlv truncated")))
+  ));
   Ok(())
 }
 
@@ -147,7 +154,10 @@ fn known_record_with_a_trailing_byte_is_rejected() -> TestResult {
   raw.extend_from_slice(&1_u16.to_be_bytes());
   raw.extend_from_slice(&len.to_be_bytes());
   raw.extend_from_slice(&payload);
-  assert!(TableMeta::decode_with_ext(&raw).is_err());
+  assert!(matches!(
+    TableMeta::decode_with_ext(&raw),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }
 
@@ -198,6 +208,9 @@ fn unknown_format_byte_is_rejected() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
   raw[OBJ_HEADER_LEN] = 9;
-  assert!(TableMeta::decode(&raw).is_err());
+  assert!(matches!(
+    TableMeta::decode(&raw),
+    Err(Error::Wire(BaseError::Codec("wire version")))
+  ));
   Ok(())
 }

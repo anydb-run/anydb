@@ -114,6 +114,18 @@ impl ObjStore for InMemObj {
     Ok(self.map.borrow_mut().remove(key.as_str()).is_some())
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    let mut guard = self.map.borrow_mut();
+    let Some(entry) = guard.get(key.as_str()) else {
+      return Ok(false);
+    };
+    if entry.meta.version != expected_version {
+      return Ok(false);
+    }
+    guard.remove(key.as_str());
+    Ok(true)
+  }
+
   async fn list_page(&self, _req: &ListPageReq) -> ObjResult<ListPage> {
     Ok(ListPage {
       item_li: Vec::new(),
@@ -221,7 +233,7 @@ fn rv25_commit_subcompaction_group_reports_real_mismatch_manifest_ver() {
       .commit_subcompaction_group(
         gid,
         |_anchor, _in_li, _out_li, _ver| async {
-          unreachable!("must fail version check before publish_manifest")
+          panic!("must fail version check before publish_manifest")
         },
         40,
       )

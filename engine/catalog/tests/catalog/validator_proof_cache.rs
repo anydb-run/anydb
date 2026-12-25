@@ -43,13 +43,27 @@ fn a_node_watermark_never_proves_or_rejects_a_table_version() -> Result<()> {
 
   // The node-wide watermark equals the planned version, but no per-table proof
   // exists yet, so the check must fall back instead of accepting it.
-  assert!(validator.check(&fence(1, 9), 10).is_err());
+  assert!(matches!(
+    validator.check(&fence(1, 9), 10),
+    Err(Error::SchemaFence {
+      table_id,
+      expected: 9,
+      actual: 9,
+    }) if table_id == TableId::new(1)
+  ));
 
   // A proof below the node watermark is still a valid table proof and must not
   // be rejected by the cross-dimension comparison.
   assert!(validator.record_table_verified(me, &fence(1, 2), 10, 1_000));
-  assert!(validator.check(&fence(1, 2), 10).is_ok());
-  assert!(validator.check(&fence(1, 9), 10).is_err());
+  validator.check(&fence(1, 2), 10)?;
+  assert!(matches!(
+    validator.check(&fence(1, 9), 10),
+    Err(Error::SchemaFence {
+      table_id,
+      expected: 9,
+      actual: 2,
+    }) if table_id == TableId::new(1)
+  ));
   Ok(())
 }
 
@@ -61,17 +75,21 @@ fn the_proof_cache_evicts_one_entry_instead_of_clearing_every_table() -> Result<
     assert!(validator.record_table_verified(me, &fence(table_id, 1), 10, 1_000));
   }
   // Touch the oldest proof so the next insertion evicts table 2, not table 1.
-  assert!(validator.check(&fence(1, 1), 10).is_ok());
+  validator.check(&fence(1, 1), 10)?;
   assert!(validator.record_table_verified(me, &fence(PROOF_CAP + 1, 1), 10, 1_000));
 
+  validator.check(&fence(1, 1), 10)?;
   assert!(
-    validator.check(&fence(1, 1), 10).is_ok(),
-    "a recently used proof must survive one overflow insertion"
-  );
-  assert!(
-    validator.check(&fence(2, 1), 10).is_err(),
+    matches!(
+      validator.check(&fence(2, 1), 10),
+      Err(Error::SchemaFence {
+        table_id,
+        expected: 1,
+        actual: 9,
+      }) if table_id == TableId::new(2)
+    ),
     "only the least recently used proof is evicted"
   );
-  assert!(validator.check(&fence(PROOF_CAP + 1, 1), 10).is_ok());
+  validator.check(&fence(PROOF_CAP + 1, 1), 10)?;
   Ok(())
 }

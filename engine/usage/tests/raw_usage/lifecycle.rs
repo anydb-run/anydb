@@ -266,14 +266,21 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
 #[test]
 fn table_ranges_cover_all_usage_tables() {
   let range = all_colocated_range();
-  assert!(range.try_to_kv_bounds().is_some());
+  let (all_start, all_end) = range
+    .try_to_kv_bounds()
+    .expect("all_colocated_range must produce KV bounds");
+  assert_eq!(all_start.as_slice(), b"s");
+  assert_eq!(all_end.as_slice(), b"t");
   for schema in [
     &USAGE_DELTA_SCHEMA,
     &USAGE_META_DELTA_SCHEMA,
     &USAGE_ROLLUP_SCHEMA,
     &USAGE_PUB_SCHEMA,
   ] {
-    assert!(tenant_table_range(1, schema).try_to_kv_bounds().is_some());
+    let (start, end) = tenant_table_range(1, schema)
+      .try_to_kv_bounds()
+      .expect("tenant_table_range must produce KV bounds");
+    assert!(start.starts_with(b"s\x08") && start < end);
   }
 }
 
