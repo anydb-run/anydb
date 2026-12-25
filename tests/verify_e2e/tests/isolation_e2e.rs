@@ -12,23 +12,22 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, EffectiveTimeout, OrgId, RoleId, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
-  TimeoutCfg, TimeoutKind,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling, TimeoutCfg,
+  TimeoutKind,
 };
 use anydb_catalog::{Error as CatalogError, FIRST_USER_PHYS_TABLE_ID, OrgPolicy};
 use anydb_ddl::{Error as DdlError, SafePointPlane, SafePointSet, validate_range};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error as TenantError};
-use anydb_spi_type::{EngineId, TenantId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_engine::{CreateRoleSpec, PgOrgAuth, engine::seed_id};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgOrgAuth, engine::seed_id};
 use anydb_pg_sysview::{BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, is_billing_view};
 use anydb_plan::{
   BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   SysViewScanNode,
 };
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error as TenantError};
+use anydb_spi_type::{EngineId, TenantId};
 use anydb_sql_dialect::PgDialect;
 use anydb_tuple::sql_range_end;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, row_key};
@@ -176,12 +175,7 @@ fn child_ceiling_above_org_is_rejected_with_42501() -> TestResult {
     let error = engine
       .probe()
       .kv
-      .update_database(
-        org_id,
-        &database_meta,
-        org_policy,
-        TimeoutBudget::empty(),
-      )
+      .update_database(org_id, &database_meta, org_policy, TimeoutBudget::empty())
       .await
       .err()
       .ok_or_else(|| message("wider database ceiling was accepted"))?;
@@ -211,9 +205,7 @@ fn org_role_is_scoped_and_cross_org_login_is_denied() -> TestResult {
     let org_a_id = OrgId::new(org_a.tenant_id);
     let org_b_id = OrgId::new(org_b.tenant_id);
     let owner_b = RoleId::new(seed_id("org_b.role", "admin_b"));
-    let database_b = engine
-      .create_database(org_b_id, "db_b", owner_b)
-      .await?;
+    let database_b = engine.create_database(org_b_id, "db_b", owner_b).await?;
     let role_b = engine
       .create_role(CreateRoleSpec::login(
         org_b_id,
@@ -533,9 +525,11 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     // range outside the caller's keyspace is rejected before any storage call.
     let foreign_start = beta.pack_key(&row_key(FIRST_USER_PHYS_TABLE_ID + 1024, b"x"));
     let beta_end = beta.pack_key(&row_key(FIRST_USER_PHYS_TABLE_ID + 1025, b""));
-    assert!(alpha
-      .validate_physical_range(&foreign_start, &beta_end)
-      .is_err());
+    assert!(
+      alpha
+        .validate_physical_range(&foreign_start, &beta_end)
+        .is_err()
+    );
     let destroy_start = row_key(FIRST_USER_PHYS_TABLE_ID, b"");
     let destroy_end =
       sql_range_end(&destroy_start).ok_or_else(|| message("malformed destroy start"))?;

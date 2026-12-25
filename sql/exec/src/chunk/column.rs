@@ -19,8 +19,8 @@ use crate::error::{Error, Result};
 mod append;
 pub(crate) mod buf;
 mod gather;
-use gather::{fixed_decimal_cache, fixed_decimal_cache_byte_len};
 use buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf, push_fixed_null};
+use gather::{fixed_decimal_cache, fixed_decimal_cache_byte_len};
 
 /// Bits in one null-map word.
 pub(super) const WORD_BIT: usize = 64;
@@ -566,12 +566,12 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.byte_len(),
       Self::Oid(buf) => buf.byte_len(),
       Self::Decimal(buf) => decimal_byte_len(buf),
-      Self::Decimal64 { buf, cache, .. } => {
-        buf.byte_len().saturating_add(fixed_decimal_cache_byte_len(cache))
-      }
-      Self::Decimal128 { buf, cache, .. } => {
-        buf.byte_len().saturating_add(fixed_decimal_cache_byte_len(cache))
-      }
+      Self::Decimal64 { buf, cache, .. } => buf
+        .byte_len()
+        .saturating_add(fixed_decimal_cache_byte_len(cache)),
+      Self::Decimal128 { buf, cache, .. } => buf
+        .byte_len()
+        .saturating_add(fixed_decimal_cache_byte_len(cache)),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.byte_len(),
       Self::Owned(buf) => buf.byte_len(),
     }
@@ -759,8 +759,8 @@ impl ColumnVec {
       ),
       _ => return,
     };
-    let capacity = old64.as_ref().map_or(0, |buf| buf.len())
-      + old128.as_ref().map_or(0, |buf| buf.len());
+    let capacity =
+      old64.as_ref().map_or(0, |buf| buf.len()) + old128.as_ref().map_or(0, |buf| buf.len());
     let mut next = FixedBuf::with_capacity(ty, capacity);
     if let Some(old) = old64 {
       for (row, &value) in old.value_li.iter().enumerate() {

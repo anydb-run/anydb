@@ -1,10 +1,13 @@
 //! Plan cache lookup, insertion, eviction and stale-plan retention.
 
-use core::hash::{Hash, Hasher};
+use core::{
+  hash::{Hash, Hasher},
+  mem,
+};
 use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
-use ihash::IHasher;
+use ihash::{HashMap, HashMapExt, IHasher};
 
 use super::{
   MAX_CAP, PlanCache, PlanKey, PlanKeyRef,
@@ -12,14 +15,33 @@ use super::{
 };
 
 impl<V: 'static> PlanCache<V> {
+  /// Builds a cache holding at most `capacity` plans, propagating reclaim
+  /// registration errors instead of silently degrading capacity.
+  pub fn try_new(capacity: usize) -> anydb_base::Result<Self> {
+    let cap = capacity.clamp(1, MAX_CAP);
+    let lru = BoundedLru::with_reclaim(cap)?;
+    Ok(Self {
+      lru,
+      hit_cnt: 0,
+      miss_cnt: 0,
+      max_bytes: usize::MAX,
+      size_bytes: 0,
+      value_heap: no_heap,
+    })
+  }
+
   /// Builds a cache holding at most `capacity` plans.
   pub fn new(capacity: usize) -> Self {
     let cap = capacity.clamp(1, MAX_CAP);
-    // `cap` is inside the accepted range, so only an impossible registry
-    // failure could reject the hook; the map still caches without one.
+    // `cap` is clamped inside `1..=MAX_CAP`; if reclaim hook registration is
+    // unavailable, fall back to an unhooked `BoundedLru::new(cap)` preserving
+    // the caller's full configured capacity rather than shrinking to 1 slot.
     let lru = match BoundedLru::with_reclaim(cap) {
       Ok(lru) => lru,
-      Err(_) => BoundedLru::with_const_cap::<1>(),
+      Err(_) => match BoundedLru::new(cap) {
+        Ok(lru) => lru,
+        Err(_) => BoundedLru::with_const_cap::<4096>(),
+      },
     };
     Self {
       lru,
@@ -129,19 +151,22 @@ impl<V: 'static> PlanCache<V> {
     }
   }
 
-  /// Stores one value, evicting the least recently used plan when full.
-  ///
-  /// An already resident key is replaced in place and [`BoundedLru::insert`]
-  /// reports no pair for that path, so the old entry retires first to keep
-  /// the byte count exact across repeated inserts of the same plan. The
-  /// retired key is structurally equal to `key`, so its charged bytes come
-  /// from the new key instance.
+  /// Stores one value, updating resident entries in place with a single lookup
+  /// or inserting and evicting the least recently used plan when full.
   pub fn insert(&mut self, key: PlanKey, value: Rc<V>) {
-    if let Some(old_value) = self.lru.remove(&key) {
-      let old_bytes = self.entry_bytes(&key, &old_value);
-      self.size_bytes = self.size_bytes.saturating_sub(old_bytes);
-    }
     let bytes = self.entry_bytes(&key, &value);
+    if let Some(old_value) = self
+      .lru
+      .with_mut(&key, |slot| mem::replace(slot, Rc::clone(&value)))
+    {
+      let old_bytes = self.entry_bytes(&key, &old_value);
+      self.size_bytes = self
+        .size_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(bytes);
+      self.trim_to_budget();
+      return;
+    }
     self.size_bytes = self.size_bytes.saturating_add(bytes);
     if let Some((old_key, old_value)) = self.lru.insert(key, value) {
       let old_bytes = self.entry_bytes(&old_key, &old_value);
@@ -205,17 +230,33 @@ impl<V: 'static> PlanCache<V> {
     db_id: DatabaseId,
     current: &[(TableId, u64)],
   ) {
-    let dropped = self.lru.remove_where(|key, _| {
-      if key.org_id != org_id || key.db_id != db_id {
-        return false;
-      }
-      key.table_ver_li.iter().any(|(table_id, version)| {
-        current
-          .iter()
-          .find(|(current_id, _)| current_id == table_id)
-          .is_none_or(|(_, current_version)| current_version != version)
+    let dropped = if current.len() <= 8 {
+      self.lru.remove_where(|key, _| {
+        if key.org_id != org_id || key.db_id != db_id {
+          return false;
+        }
+        key.table_ver_li.iter().any(|(table_id, version)| {
+          current
+            .iter()
+            .find(|(current_id, _)| current_id == table_id)
+            .is_none_or(|(_, current_version)| current_version != version)
+        })
       })
-    });
+    } else {
+      let mut ver_map = HashMap::with_capacity(current.len());
+      for &(table_id, ver) in current {
+        ver_map.entry(table_id).or_insert(ver);
+      }
+      self.lru.remove_where(|key, _| {
+        if key.org_id != org_id || key.db_id != db_id {
+          return false;
+        }
+        key
+          .table_ver_li
+          .iter()
+          .any(|(table_id, version)| ver_map.get(table_id) != Some(version))
+      })
+    };
     self.release_bytes(&dropped);
   }
 

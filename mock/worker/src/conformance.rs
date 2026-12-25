@@ -11,16 +11,11 @@ use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
-  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerMethod,
-  WorkerReq,
+  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerMethod, WorkerReq,
 };
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 /// Verifies allow-mode [`FetchHost::fetch`] succeeds with valid HTTP status and bounded payload.
@@ -56,10 +51,7 @@ pub async fn verify_fetch_host_reject<H: FetchHost>(host: &H) -> Result<(), Box<
     header_li: Vec::new(),
     body: Vec::new(),
   };
-  match host
-    .fetch(req, Duration::from_secs(1), MAX_RES_BYTE)
-    .await
-  {
+  match host.fetch(req, Duration::from_secs(1), MAX_RES_BYTE).await {
     Err(WorkerErr::EgressDenied(_) | WorkerErr::Timeout) => Ok(()),
     Ok(_) => Err(Box::from("reject-mode fetch unexpectedly succeeded")),
     Err(err) => Err(format!("unexpected reject-mode fetch error: {err}").into_boxed_str()),
@@ -155,7 +147,10 @@ pub async fn verify_obj_host_allow<H: ObjHost>(host: &H) -> Result<(), Box<str>>
     .delete_batch(&[key])
     .await
     .map_err(|e| format!("obj delete_batch failed: {e}").into_boxed_str())?;
-  check(deleted == 1, "obj delete_batch must report 1 deleted object")?;
+  check(
+    deleted == 1,
+    "obj delete_batch must report 1 deleted object",
+  )?;
   check(
     matches!(host.head(key).await, Ok(None)),
     "obj head after delete must return Ok(None)",
@@ -172,7 +167,10 @@ pub async fn verify_obj_host_reject<H: ObjHost>(host: &H) -> Result<(), Box<str>
     custom_meta: Vec::new(),
   };
   check(
-    matches!(host.put(key, b"payload", put_opt).await, Err(WorkerErr::Obj(_))),
+    matches!(
+      host.put(key, b"payload", put_opt).await,
+      Err(WorkerErr::Obj(_))
+    ),
     "reject-mode ObjHost::put must return WorkerErr::Obj",
   )?;
   check(
@@ -191,7 +189,10 @@ pub async fn verify_obj_host_reject<H: ObjHost>(host: &H) -> Result<(), Box<str>
     "reject-mode ObjHost::delete_batch must return WorkerErr::Obj",
   )?;
   check(
-    matches!(host.list(ObjListOpt::default()).await, Err(WorkerErr::Obj(_))),
+    matches!(
+      host.list(ObjListOpt::default()).await,
+      Err(WorkerErr::Obj(_))
+    ),
     "reject-mode ObjHost::list must return WorkerErr::Obj",
   )?;
   Ok(())

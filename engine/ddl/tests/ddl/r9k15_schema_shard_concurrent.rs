@@ -6,9 +6,7 @@ use anydb_catalog::{Catalog, schema_diff_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use hio::MockRuntime;
 
-use super::common::{
-  DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta,
-};
+use super::common::{DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta};
 
 #[test]
 fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {

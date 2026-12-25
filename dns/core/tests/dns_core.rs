@@ -69,10 +69,7 @@ fn zone_global_conflict_and_ancestor_management() {
       .expect("exists");
     assert_eq!(found.zone_id, zone_a.zone_id);
     assert_eq!(
-      plane
-        .find_zone_global("example.com")
-        .await
-        .expect("global"),
+      plane.find_zone_global("example.com").await.expect("global"),
       Some((tenant_a, zone_a.zone_id))
     );
     let dup = plane.create_zone(tenant_b, "example.com", false, 2).await;
@@ -289,7 +286,10 @@ fn cascade_purge_releases_global_keys_and_mounts_static_schemas() {
       sys_table_id::DNS_RECORD,
       sys_table_id::DNS_ALLOC,
     ] {
-      let schema = plane.rel().static_schema(id).expect("dns schema registered");
+      let schema = plane
+        .rel()
+        .static_schema(id)
+        .expect("dns schema registered");
       assert!(schema.table_id.is_static());
     }
     assert!(plane.rel().static_schema(sys_table_id::PRINCIPAL).is_none());
@@ -335,11 +335,25 @@ fn cascade_purge_releases_global_keys_and_mounts_static_schemas() {
 
 #[test]
 fn dns_engine_adapter_validates_and_registers() {
+  use anydb_spi_tenant::Error as SpiError;
+
   assert_eq!(EngineId::DNS.get(), 8);
-  assert!(<DnsEngineAdapter as EngineAdapterSpi>::validate_resource_name("zone.example").is_ok());
-  assert!(<DnsEngineAdapter as EngineAdapterSpi>::validate_resource_name("").is_err());
-  assert!(<DnsEngineAdapter as EngineAdapterSpi>::parse_config(b"").is_err());
-  assert!(<DnsEngineAdapter as EngineAdapterSpi>::parse_config(b"v1").is_ok());
+  assert_eq!(
+    <DnsEngineAdapter as EngineAdapterSpi>::validate_resource_name("zone.example"),
+    Ok(())
+  );
+  assert!(matches!(
+    <DnsEngineAdapter as EngineAdapterSpi>::validate_resource_name(""),
+    Err(SpiError::InvalidResourceName(_))
+  ));
+  assert!(matches!(
+    <DnsEngineAdapter as EngineAdapterSpi>::parse_config(b""),
+    Err(SpiError::InvalidConfig(_))
+  ));
+  assert_eq!(
+    <DnsEngineAdapter as EngineAdapterSpi>::parse_config(b"v1"),
+    Ok(b"v1".to_vec())
+  );
   let hub = EngineHub::new(DnsEngineAdapter);
   assert!(hub.is_registered(EngineId::DNS));
   let _ = plane();

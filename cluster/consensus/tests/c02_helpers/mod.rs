@@ -236,10 +236,7 @@ pub async fn wait_peer_tasks(
   }
 }
 
-pub async fn wait_outbox_zero(
-  node: &WitnessNode<PlatDriver, FsDurableLog>,
-  timeout: Duration,
-) {
+pub async fn wait_outbox_zero(node: &WitnessNode<PlatDriver, FsDurableLog>, timeout: Duration) {
   let deadline = Instant::now() + timeout;
   loop {
     let st = node.stats();
@@ -439,7 +436,8 @@ pub async fn run_cluster_partition_restart_scenario(
       SNAP_QUEUE_BUDGET
     );
     assert_eq!(
-      stats.cur_snap_queue_bytes, 0,
+      stats.cur_snap_queue_bytes,
+      0,
       "node {} leaked {} snapshot budget bytes",
       node.self_id().0,
       stats.cur_snap_queue_bytes

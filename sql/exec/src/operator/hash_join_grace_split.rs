@@ -1,0 +1,342 @@
+// Salted recursive Grace repartitioning and null-aware anti-join helpers.
+
+/// Distributes non-null hashes across `0..GRACE_PART_CNT` using a depth salt,
+/// reusing `rows` scratch buffers.
+fn grace_salted_rows_into<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+  hashes: &[Option<u64>],
+  depth: u8,
+  rows: &mut Vec<Vec<usize>>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  let need = usize::from(GRACE_PART_CNT);
+  if rows.len() < need {
+    rows.resize_with(need, Vec::new);
+  }
+  for part in rows.iter_mut().take(need) {
+    part.clear();
+  }
+  for (index, hash) in hashes.iter().enumerate() {
+    ctx.tick(index)?;
+    let part = hash.map_or(0, |h| grace_salted_part(h, depth));
+    rows[usize::from(part)].push(index);
+  }
+  Ok(())
+}
+
+impl<B: ExecBackend> HashJoinExec<B> {
+  /// Splits an oversized non-null Grace partition across `GRACE_PART_CNT`
+  /// salted sub-partitions and pushes a child frame onto `grace_frame_li`.
+  async fn grace_try_split_active<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    part: u16,
+    active_depth: u8,
+    in_child: bool,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    let next_depth = active_depth.saturating_add(1);
+    let mut parent_frame = if in_child {
+      Some(self.grace_state.grace_frame_li.pop().ok_or(Error::RowWidth)?)
+    } else {
+      None
+    };
+    let (mut active_build, mut active_probe) = if let Some(frame) = parent_frame.as_mut() {
+      let mut tmp = frame.build_spill.fresh().ok_or(Error::WorkMemExceeded)?;
+      swap(&mut tmp, &mut frame.build_spill);
+      (tmp, frame.probe_spill.take())
+    } else {
+      let Some(b) = self.grace_state.grace_build.take() else {
+        return Ok(false);
+      };
+      (b, self.grace_state.grace_probe_spill.take())
+    };
+
+    let Some(mut child_build) = active_build.fresh() else {
+      self.restore_parent_frame(parent_frame, active_build, active_probe);
+      return Ok(false);
+    };
+    let mut child_probe = active_probe.as_ref().and_then(SpillManager::fresh);
+    if active_probe.is_some() && child_probe.is_none() {
+      self.restore_parent_frame(parent_frame, active_build, active_probe);
+      return Ok(false);
+    }
+
+    let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
+    let build_schema = self.build_proj_ty.clone();
+    let probe_schema = self.probe_ty_li();
+    let mut build_part_cnt = [0usize; GRACE_PART_CNT as usize];
+    let mut total_build_rows = 0usize;
+    let mut row_scratch = take(&mut self.grace_state.grace_row_scratch);
+    let mut build_buf_li: Vec<Option<DataChunk>> =
+      (0..usize::from(GRACE_PART_CNT)).map(|_| None).collect();
+    let record_remote = self.parallel.remote_record_matched;
+    let parent_remote_idx = if record_remote {
+      if let Some(frame) = parent_frame.as_ref() {
+        frame
+          .remote_idx_li
+          .as_ref()
+          .and_then(|li| li.get(usize::from(part)))
+          .cloned()
+      } else {
+        self
+          .parallel
+          .remote_grace_idx_li
+          .get(usize::from(part))
+          .cloned()
+      }
+    } else {
+      None
+    };
+    let mut child_remote_idx = if parent_remote_idx.is_some() {
+      Some(vec![Vec::new(); usize::from(GRACE_PART_CNT)])
+    } else {
+      None
+    };
+
+    let split_res: Result<()> = async {
+      let mut reader_li = active_build
+        .part_reader_li(part, &build_schema, None, ctx)
+        .await?;
+      let mut row_cursor = 0usize;
+      for reader in &mut reader_li {
+        while let Some(chunk) = reader.next_chunk(ctx).await? {
+          ctx.checkpoint().await?;
+          let row_len = chunk.row_len();
+          let hash_li = self.hash_batch(&chunk, &self.build_key_li, ctx).await?;
+          grace_salted_rows_into(&hash_li, next_depth, &mut row_scratch, ctx)?;
+          for sub in 0..usize::from(GRACE_PART_CNT) {
+            let rows = &row_scratch[sub];
+            if rows.is_empty() {
+              continue;
+            }
+            build_part_cnt[sub] = build_part_cnt[sub].saturating_add(rows.len());
+            total_build_rows = total_build_rows.saturating_add(rows.len());
+            if let (Some(src), Some(dst_li)) =
+              (parent_remote_idx.as_deref(), child_remote_idx.as_mut())
+              && let Some(dst) = dst_li.get_mut(sub)
+            {
+              for &r in rows {
+                if let Some(&global) = src.get(row_cursor.saturating_add(r)) {
+                  dst.push(global);
+                }
+              }
+            }
+            let sub_chunk = chunk.select(rows)?;
+            stage_grace_part(
+              &mut child_build,
+              &mut build_buf_li,
+              sub as u16,
+              sub_chunk,
+              flush_byte,
+              ctx,
+            )
+            .await?;
+          }
+          row_cursor = row_cursor.saturating_add(row_len);
+        }
+      }
+      drop(reader_li);
+      flush_grace_part_li(&mut child_build, &mut build_buf_li, ctx).await?;
+      if in_child || self.kind != JoinKind::AntiNullAware {
+        active_build.drop_part(part);
+      }
+      if record_remote
+        && !in_child
+        && let Some(slot) = self.parallel.remote_grace_idx_li.get_mut(usize::from(part))
+      {
+        slot.clear();
+        slot.shrink_to_fit();
+      }
+
+      if let (Some(p_spill), Some(c_probe)) = (active_probe.as_mut(), child_probe.as_mut()) {
+        let mut probe_buf_li: Vec<Option<DataChunk>> =
+          (0..usize::from(GRACE_PART_CNT)).map(|_| None).collect();
+        let keep_unmatched_probe = matches!(
+          self.kind,
+          JoinKind::Left | JoinKind::Full | JoinKind::Anti | JoinKind::AntiNullAware
+        );
+        let mut p_reader_li = p_spill
+          .part_reader_li(part, &probe_schema, None, ctx)
+          .await?;
+        for reader in &mut p_reader_li {
+          while let Some(chunk) = reader.next_chunk(ctx).await? {
+            ctx.checkpoint().await?;
+            let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
+            grace_salted_rows_into(&hash_li, next_depth, &mut row_scratch, ctx)?;
+            for sub in 0..usize::from(GRACE_PART_CNT) {
+              let rows = &row_scratch[sub];
+              if rows.is_empty() || (build_part_cnt[sub] == 0 && !keep_unmatched_probe) {
+                continue;
+              }
+              let sub_chunk = chunk.select(rows)?;
+              stage_grace_part(
+                c_probe,
+                &mut probe_buf_li,
+                sub as u16,
+                sub_chunk,
+                flush_byte,
+                ctx,
+              )
+              .await?;
+            }
+          }
+        }
+        drop(p_reader_li);
+        flush_grace_part_li(c_probe, &mut probe_buf_li, ctx).await?;
+        p_spill.drop_part(part);
+      }
+      Ok(())
+    }
+    .await;
+
+    self.grace_state.grace_row_scratch = row_scratch;
+    self.restore_parent_frame(parent_frame, active_build, active_probe);
+    split_res?;
+
+    let max_sub_rows = build_part_cnt.iter().copied().max().unwrap_or(0);
+    let skewed =
+      total_build_rows > 0 && max_sub_rows.saturating_mul(100) >= total_build_rows.saturating_mul(95);
+    self.grace_state.grace_frame_li.push(GraceSpillFrame {
+      build_spill: child_build,
+      probe_spill: child_probe,
+      part_cursor: 0,
+      end_part: GRACE_PART_CNT.saturating_sub(1),
+      depth: if skewed { MAX_GRACE_SPLIT_DEPTH } else { next_depth },
+      remote_idx_li: child_remote_idx,
+    });
+    Ok(true)
+  }
+
+  fn restore_parent_frame(
+    &mut self,
+    mut parent_frame: Option<GraceSpillFrame>,
+    active_build: SpillManager<SpillBackend>,
+    active_probe: Option<SpillManager<SpillBackend>>,
+  ) {
+    if let Some(mut frame) = parent_frame.take() {
+      frame.build_spill = active_build;
+      frame.probe_spill = active_probe;
+      self.grace_state.grace_frame_li.push(frame);
+    } else {
+      self.grace_state.grace_build = Some(active_build);
+      self.grace_state.grace_probe_spill = active_probe;
+    }
+  }
+
+  fn grace_finish_part(&mut self) {
+    let finished_part = self.grace_state.grace_active_part;
+    let in_child = self.grace_state.grace_active_in_child;
+    if in_child {
+      if let Some(frame) = self.grace_state.grace_frame_li.last_mut() {
+        frame.build_spill.drop_part(finished_part);
+        if let Some(probe_spill) = frame.probe_spill.as_mut() {
+          probe_spill.drop_part(finished_part);
+        }
+        if self.parallel.remote_record_matched
+          && let Some(idx_li) = frame
+            .remote_idx_li
+            .as_mut()
+            .and_then(|li| li.get_mut(usize::from(finished_part)))
+        {
+          idx_li.clear();
+          idx_li.shrink_to_fit();
+        }
+      }
+    } else {
+      if self.kind != JoinKind::AntiNullAware
+        && let Some(build_spill) = self.grace_state.grace_build.as_mut()
+      {
+        build_spill.drop_part(finished_part);
+      }
+      if let Some(probe_spill) = self.grace_state.grace_probe_spill.as_mut() {
+        probe_spill.drop_part(finished_part);
+      }
+      if self.parallel.remote_record_matched
+        && let Some(idx_li) = self
+          .parallel
+          .remote_grace_idx_li
+          .get_mut(usize::from(finished_part))
+      {
+        idx_li.clear();
+        idx_li.shrink_to_fit();
+      }
+    }
+    self.grace_state.grace_build_row_li.clear();
+    self.grace_state.grace_bucket.clear();
+    self.grace_state.grace_matched.clear();
+    self.grace_state.grace_build_global_idx_li.clear();
+    self.grace_state.grace_probe_reader_li.clear();
+    self.grace_state.grace_probe_cursor = 0;
+    self.grace_state.grace_probe_block_li.clear();
+    self.grace_state.grace_probe_hit.clear();
+    self.grace_state.grace_probe_row_cursor = 0;
+    self.grace_state.grace_probe_done = false;
+    self.grace_state.grace_build_block_li.clear();
+    self.grace_state.grace_build_block_start = 0;
+    self.grace_state.grace_build_row_cursor = 0;
+    self.grace_state.grace_build_reader_li.clear();
+    self.grace_state.grace_build_reader_cursor = 0;
+    self.grace_state.grace_build_hit.clear();
+    self.grace_state.grace_emit_started = false;
+    self.grace_state.grace_out_li.clear();
+    self.grace_state.grace_out_cursor = 0;
+    self.grace_probe_pending = None;
+    self.grace_state.grace_active_in_child = false;
+    self.grace_state.grace_part_active = false;
+  }
+
+  /// Whether some spilled build row is TRUE or UNKNOWN against a `NOT IN` probe.
+  async fn anti_probe_excluded_spilled<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    probe_row: &[OwnedDatum],
+    probe_has_null: bool,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    if !probe_has_null && self.residual.is_none() {
+      if !self.build_has_null {
+        return Ok(false);
+      }
+      if self.build_key_li.len() == 1 {
+        return Ok(true);
+      }
+    } else if probe_has_null && self.build_key_li.len() == 1 {
+      return Ok(self.grace_state.grace_build_any_row);
+    }
+    let Some(mut build_spill) = self.grace_state.grace_build.take() else {
+      return Ok(false);
+    };
+    let start_part = if !probe_has_null && self.residual.is_none() {
+      GRACE_NULL_PART
+    } else {
+      0
+    };
+    let result = self
+      .anti_probe_excluded_scan(&mut build_spill, probe_row, start_part, ctx)
+      .await;
+    self.grace_state.grace_build = Some(build_spill);
+    result
+  }
+
+  async fn anti_probe_excluded_scan<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    build_spill: &mut SpillManager<SpillBackend>,
+    probe_row: &[OwnedDatum],
+    start_part: u16,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    let schema = self.build_proj_ty.clone();
+    let mut scan_step = 0usize;
+    for part in start_part..=GRACE_NULL_PART {
+      let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
+      for reader in &mut reader_li {
+        while let Some(build_row) = reader.next_row(ctx).await? {
+          ctx.tick(scan_step)?;
+          scan_step = scan_step.saturating_add(1);
+          if self.null_unknown(probe_row, &build_row, ctx).await? {
+            return Ok(true);
+          }
+        }
+      }
+    }
+    Ok(false)
+  }
+}

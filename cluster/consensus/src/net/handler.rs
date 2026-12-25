@@ -1,6 +1,11 @@
 //! Inbound `hio_rpc` handler for witness envelopes and budgeted snapshot streams.
 
-use std::{future::poll_fn, pin::Pin, pin::pin, rc::Rc, task::Poll};
+use std::{
+  future::poll_fn,
+  pin::{Pin, pin},
+  rc::Rc,
+  task::Poll,
+};
 
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
@@ -132,14 +137,16 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
         Ok(())
       }
       M_ENVELOPE => handle_envelope(&self.inner, &ctx, &first, &mut stream).await,
-      _ => send_err(
-        &mut stream,
-        SVC_WITNESS,
-        first.method_id,
-        ERR_BAD_REQUEST,
-        "unknown witness method",
-      )
-      .await,
+      _ => {
+        send_err(
+          &mut stream,
+          SVC_WITNESS,
+          first.method_id,
+          ERR_BAD_REQUEST,
+          "unknown witness method",
+        )
+        .await
+      }
     }
   }
 }

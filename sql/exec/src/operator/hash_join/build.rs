@@ -11,7 +11,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       ctx.tick(self.unmatched_emit_idx)?;
       let index = self.unmatched_emit_idx;
       self.unmatched_emit_idx = self.unmatched_emit_idx.saturating_add(1);
-      let matched = self.matched.get(index).copied().unwrap_or(false);
+      let matched = bitmap_get(&self.matched, index);
       let emit = match self.kind {
         JoinKind::RightSemi => matched,
         JoinKind::Right | JoinKind::Full | JoinKind::RightAnti => !matched,

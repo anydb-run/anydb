@@ -5,12 +5,12 @@
 //! - `usage_pub` (`13`): `shard_by = tenant_id`, `pk = (tenant_id, period_ts, engine_id, subject_kind, subject_id)`
 
 use anydb_base::KeyRange;
+pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA,
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsagePubRow,
   UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
 };
-pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RowBuilder, SpiRowCodec, TableSchema};
 use anydb_spi_type::{KeyBuf, RowCodec, RowScratch, TableId};
@@ -247,7 +247,8 @@ pub fn encode_usage_pub_row(row: &UsagePubRow) -> Result<KeyBuf> {
   encode_rel_row(row)
 }
 
-/// Half-open colocated scan range covering every shard of all usage tables (`b's'..b't'`).
+/// Half-open colocated scan range (`b's'..b't'`) spanning the entire colocated
+/// domain across all tenants and all colocated tables (including non-usage tables).
 #[inline]
 #[must_use]
 pub fn all_colocated_range() -> KeyRange {

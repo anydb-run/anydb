@@ -157,7 +157,12 @@ fn if40_ten_thousand_fixed_width_non_null_rows_zero_decode_allocs() {
     }
     let tid = TenantId::new(7).expect("tid");
     let mut wtxn = rel
-      .begin(tid, DatabaseId::new(0), SchemaId::new(0), UsageDeltaRow::TABLE)
+      .begin(
+        tid,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        UsageDeltaRow::TABLE,
+      )
       .await
       .expect("begin write");
     for (idx, raw) in raw_li.iter().enumerate() {
@@ -176,7 +181,12 @@ fn if40_ten_thousand_fixed_width_non_null_rows_zero_decode_allocs() {
     wtxn.commit().await.expect("commit");
 
     let rtxn = rel
-      .begin(tid, DatabaseId::new(0), SchemaId::new(0), UsageDeltaRow::TABLE)
+      .begin(
+        tid,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        UsageDeltaRow::TABLE,
+      )
       .await
       .expect("begin scan");
     let mut scan = rtxn
@@ -192,8 +202,8 @@ fn if40_ten_thousand_fixed_width_non_null_rows_zero_decode_allocs() {
     let mut scan_cap = None;
     while scan.next_batch(&mut batch, 1024).await.expect("next_batch") > 0 {
       for raw in batch.iter() {
-        let decoded = decode_static_row_with::<UsageDeltaRow>(raw.val, &mut scan_scratch)
-          .expect("scan decode");
+        let decoded =
+          decode_static_row_with::<UsageDeltaRow>(raw.val, &mut scan_scratch).expect("scan decode");
         assert_eq!(decoded.tenant_id, 7);
         seen += 1;
         if let Some(cap) = scan_cap {

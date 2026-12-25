@@ -4,14 +4,11 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_mock_cluster::{
   MemConsensusCluster, MemConsensusDriver, MemLeaseAuthority, MemTopoRouter,
-  conformance::{
-    self, ConsensusTestCtrl, LeaseTestCtrl,
-  },
+  conformance::{self, ConsensusTestCtrl, LeaseTestCtrl},
   topo_conformance::{self, TopoRouteCase},
 };
 use anydb_spi_cluster::{
@@ -106,9 +103,7 @@ fn consensus_cluster_partition_contention_restart_and_snapshot() {
   let mut ctrl = MemConsensusCtrl { cluster: &cluster };
 
   poll_ready(conformance::verify_consensus_cluster(
-    &mut nodes,
-    members,
-    &mut ctrl,
+    &mut nodes, members, &mut ctrl,
   ))
   .unwrap();
 
@@ -133,7 +128,11 @@ fn consensus_cluster_partition_contention_restart_and_snapshot() {
 #[test]
 fn consensus_single_driver_admission_and_fence() {
   let mut single = MemConsensusDriver::single(NodeId(1));
-  poll_ready(conformance::verify_consensus_driver(&mut single, b"single-op")).unwrap();
+  poll_ready(conformance::verify_consensus_driver(
+    &mut single,
+    b"single-op",
+  ))
+  .unwrap();
 
   // Verify DropReason::Fenced is emitted for pending proposals on fence().
   let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
@@ -214,10 +213,7 @@ fn topo_and_three_tier_route_priority() {
       .unwrap();
   }
   assert_eq!(router.topo_ver(), TopoVer(6));
-  assert_eq!(
-    router.member(NodeId(2)).unwrap().state,
-    MemberState::Active
-  );
+  assert_eq!(router.member(NodeId(2)).unwrap().state, MemberState::Active);
 
   let key = b"tenant-hot:order:42";
   let shard = router.shard_for_key(key).unwrap();
@@ -304,14 +300,8 @@ fn cluster_topo_conformance_suite() {
     now_ms: DeadlineMs(11),
   })
   .unwrap();
-  topo_conformance::verify_role_filtering(
-    &mut t4,
-    NodeId(2),
-    NodeId(3),
-    NodeId(4),
-    NodeId(5),
-  )
-  .unwrap();
+  topo_conformance::verify_role_filtering(&mut t4, NodeId(2), NodeId(3), NodeId(4), NodeId(5))
+    .unwrap();
 
   let mut t5 = MemTopoRouter::new(NodeId(1), 64).unwrap();
   let now = DeadlineMs(10);
@@ -392,4 +382,111 @@ fn cluster_topo_conformance_suite() {
 
   let mut t7 = make_3node_router(NodeId(1));
   topo_conformance::verify_update_endpoints(&mut t7, NodeId(7)).unwrap();
+}
+
+#[test]
+fn large_topo_routing_and_longest_prefix_with_expired_inner_rule() {
+  let mut router = MemTopoRouter::new(NodeId(1), 4096).unwrap();
+  let now = DeadlineMs(100);
+  for id in 1..=1_000_u64 {
+    let ep_set = ep(u8::try_from((id % 250) + 1).unwrap(), 5432);
+    router
+      .apply_member_cmd(MemberCmd::Join {
+        node_id: NodeId(id),
+        incarnation: 1,
+        locality: Locality::default(),
+        endpoint_li: ep_set,
+        roles: NodeRoleMask::DATA,
+        now_ms: now,
+      })
+      .unwrap();
+    router
+      .apply_member_cmd(MemberCmd::Activate {
+        node_id: NodeId(id),
+        incarnation: 1,
+        ready_roles: NodeRoleMask::DATA,
+        now_ms: now,
+      })
+      .unwrap();
+  }
+
+  for i in 0..997_u64 {
+    let pfx = format!("tenant/{i:04}/");
+    router
+      .set_prefix_override(
+        pfx.as_bytes(),
+        ShardId(i + 1),
+        OverrideLease {
+          owner: NodeId((i % 1_000) + 1),
+          epoch: Epoch(1),
+          expire_ms: None,
+        },
+        router.topo_ver(),
+      )
+      .unwrap();
+  }
+  router
+    .set_prefix_override(
+      b"hot/",
+      ShardId(3001),
+      OverrideLease {
+        owner: NodeId(10),
+        epoch: Epoch(2),
+        expire_ms: None,
+      },
+      router.topo_ver(),
+    )
+    .unwrap();
+  router
+    .set_prefix_override(
+      b"hot/sub/",
+      ShardId(3002),
+      OverrideLease {
+        owner: NodeId(11),
+        epoch: Epoch(3),
+        expire_ms: Some(DeadlineMs(90)),
+      },
+      router.topo_ver(),
+    )
+    .unwrap();
+  router
+    .set_prefix_override(
+      b"hot/sub/leaf/",
+      ShardId(3003),
+      OverrideLease {
+        owner: NodeId(12),
+        epoch: Epoch(4),
+        expire_ms: None,
+      },
+      router.topo_ver(),
+    )
+    .unwrap();
+
+  let (dec_leaf, prio_leaf) = router.route_key(b"hot/sub/leaf/item", now).unwrap();
+  assert_eq!(prio_leaf, RoutePriority::PrefixOverride);
+  assert_eq!(
+    (dec_leaf.shard, dec_leaf.owner),
+    (ShardId(3003), NodeId(12))
+  );
+
+  // Expired inner prefix must fall back to active parent prefix rather than matching stale entry.
+  let (dec_parent, prio_parent) = router.route_key(b"hot/sub/other", now).unwrap();
+  assert_eq!(prio_parent, RoutePriority::PrefixOverride);
+  assert_eq!(
+    (dec_parent.shard, dec_parent.owner),
+    (ShardId(3001), NodeId(10))
+  );
+
+  // Active child prefix beats active parent prefix even when parent appears earlier in list.
+  let (dec_active_child, prio_active_child) =
+    router.route_key(b"hot/sub/other", DeadlineMs(80)).unwrap();
+  assert_eq!(prio_active_child, RoutePriority::PrefixOverride);
+  assert_eq!(
+    (dec_active_child.shard, dec_active_child.owner),
+    (ShardId(3002), NodeId(11))
+  );
+
+  let (dec_default, prio_default) = router.route_key(b"unmatched/key", now).unwrap();
+  assert_eq!(prio_default, RoutePriority::DefaultHash);
+  assert!((1..=1_000).contains(&dec_default.owner.0));
 }

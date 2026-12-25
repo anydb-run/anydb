@@ -424,7 +424,7 @@ impl PessLockInner {
       return Vec::new();
     };
     let mut wakers = Vec::new();
-    while let Some(Reverse((exp, _, _, _))) = self.expiry_heap.peek() {
+    while let Some(Reverse((exp, ..))) = self.expiry_heap.peek() {
       if *exp > now_ms {
         break;
       }
@@ -467,18 +467,15 @@ impl PessLockInner {
     };
     let mut wakers = Vec::new();
     for key in keys {
-      if wake_waiters
-        && let Some(slot) = self.slots.get_mut(&shard).and_then(|m| m.get_mut(&key))
-      {
+      if wake_waiters && let Some(slot) = self.slots.get_mut(&shard).and_then(|m| m.get_mut(&key)) {
         for w in &mut slot.waiter_li {
           if let Some(waker) = w.waker.take() {
             wakers.push(waker);
           }
         }
       }
-      wakers.extend(self.evict_holders_if(shard, &key, true, wake_waiters, |h| {
-        should_evict(h.epoch)
-      }));
+      wakers
+        .extend(self.evict_holders_if(shard, &key, true, wake_waiters, |h| should_evict(h.epoch)));
     }
     wakers
   }

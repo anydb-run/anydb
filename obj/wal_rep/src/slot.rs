@@ -135,10 +135,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       if entry.kind == RecordKind::Live {
         let bkey = blob_key(target.key, entry.ver)?;
         if matches!(target.store.head(&bkey).await, Err(ObjErr::NotFound)) {
-          let payload = self.fetch_verified_blob(target.key, entry, holder_li).await?;
+          let payload = self
+            .fetch_verified_blob(target.key, entry, holder_li)
+            .await?;
           match target
             .store
-            .put(&bkey, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+            .put(
+              &bkey,
+              &payload,
+              PutCond::if_absent().with_codec(CodecKind::Raw),
+            )
             .await
           {
             Ok(_) => {}
@@ -468,7 +474,11 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
     let next = cur.with_commit(entry);
     let encoded = next.encode();
     match store
-      .put(mkey, &encoded, slot_put_cond(&PutCond::overwrite(), slot_ver))
+      .put(
+        mkey,
+        &encoded,
+        slot_put_cond(&PutCond::overwrite(), slot_ver),
+      )
       .await
     {
       Ok(_) => return Ok(true),

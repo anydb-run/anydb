@@ -108,7 +108,10 @@ impl KvStore for ScanLogStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -190,7 +193,9 @@ fn r10k11_pending_scan_and_flush_are_bounded_and_hide_deleted_rows() -> TestResu
         .is_none(),
       "the deleted vector row survived the flush"
     );
-    let visible = index.search(&[500.0, 0.0], row_cnt, row_cnt, budget).await?;
+    let visible = index
+      .search(&[500.0, 0.0], row_cnt, row_cnt, budget)
+      .await?;
     assert!(
       !visible.iter().any(|(id, _)| *id == deleted),
       "the deleted node is still visible"

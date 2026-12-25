@@ -61,8 +61,8 @@ pub fn validate_cron_job_spec(
 ) -> CronResult<(JobId, TenantId)> {
   let job_id =
     JobId::new(job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
-  let tenant_id = TenantId::new(tenant_id)
-    .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
+  let tenant_id =
+    TenantId::new(tenant_id).ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
   if name.trim().is_empty() {
     return Err(CronErr::Store(Box::from("cron job name cannot be empty")));
   }

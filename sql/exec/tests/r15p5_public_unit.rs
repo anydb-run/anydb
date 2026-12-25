@@ -3,13 +3,13 @@
 //! Public-API regressions moved out of inline `#[cfg(test)]` modules.
 
 use std::error;
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataChunk, DataRow, Error, ExecContext, FrameBound, FrameSpec, PhysExec,
   ScalarExpr, SortKeySpec, SortedExec, ValuesExec, validate_frame,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{FrameExclusion, FrameUnit};
@@ -156,7 +156,10 @@ fn aggregate_avg_decimal_uses_exact_scale_16() -> TestResult {
     };
     assert_eq!(
       avg.to_big_decimal(),
-      Some(BigDecimal::new(BigInt::from(13_250_000_000_000_000_i128), 16))
+      Some(BigDecimal::new(
+        BigInt::from(13_250_000_000_000_000_i128),
+        16
+      ))
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

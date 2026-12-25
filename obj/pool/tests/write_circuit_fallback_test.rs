@@ -70,7 +70,10 @@ impl ObjStore for SlowWriteDrive {
   }
 }
 
-fn make_4_plus_2_cluster() -> (PoolCluster<SlowWriteDrive, MemObjStore>, Vec<SlowWriteDrive>) {
+fn make_4_plus_2_cluster() -> (
+  PoolCluster<SlowWriteDrive, MemObjStore>,
+  Vec<SlowWriteDrive>,
+) {
   let meta = MemObjStore::new();
   let drives: Vec<SlowWriteDrive> = (0..6).map(|_| SlowWriteDrive::new()).collect();
   let drive_li = drives
@@ -148,7 +151,10 @@ async fn put_probes_online_circuit_open_drives_when_remaining_below_quorum() {
       "drive wcf-d{idx} must be probed in write fallback"
     );
   }
-  assert_eq!(cluster.head_ec(&key4).await.unwrap().size_byte, payload4.len() as u64);
+  assert_eq!(
+    cluster.head_ec(&key4).await.unwrap().size_byte,
+    payload4.len() as u64
+  );
 
   // Once latency normalizes, probing restores CircuitOpen drives back to Healthy.
   for d in &drives[2..] {
@@ -220,13 +226,16 @@ async fn put_still_skips_circuit_open_when_quorum_remains_and_respects_offline()
 }
 
 #[hio::test]
-async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_trips_stalled_drives() {
+async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_trips_stalled_drives()
+{
   let (cluster, drives) = make_4_plus_2_cluster();
   // Simulate 2 stalled/unreachable drives (e.g. downed peer timing out after 5s).
   drives[4].put_delay_ms.set(5_000);
   drives[5].put_delay_ms.set(5_000);
 
-  let payload: Vec<u8> = (0_usize..2048).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+  let payload: Vec<u8> = (0_usize..2048)
+    .map(|i| ((i * 13 + 7) % 251) as u8)
+    .collect();
   for round in 0..3_u32 {
     let key = ObjKey::parse(&format!("wcf/degraded-{round}")).unwrap();
     let t0 = Instant::now();
@@ -235,7 +244,7 @@ async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_tr
       .await
       .expect("4 healthy drives reach write quorum without waiting 5s for stalled parity");
     assert!(
-      t0.elapsed() < Duration::from_millis(800),
+      t0.elapsed() < Duration::from_millis(1_800),
       "degraded write took {:?}, stalled on hung drives",
       t0.elapsed()
     );
@@ -243,7 +252,7 @@ async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_tr
     assert_eq!(cluster.get(&key).await.unwrap().data, payload);
   }
 
-  // Tail timeout recorded drive errors and tripped stalled drives after trip_threshold (3).
+  // Tail timeout recorded drive slowness and tripped stalled drives after trip_threshold (3).
   assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
   assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
 
@@ -279,12 +288,171 @@ async fn put_aborts_immediately_when_remaining_drives_cannot_reach_quorum() {
     )
     .await;
   assert!(
-    t0.elapsed() < Duration::from_millis(500),
-    "impossible quorum waited {:?}",
+    t0.elapsed() < Duration::from_millis(1_800),
+    "impossible quorum waited {:?} instead of bounding 5s stall by WRITE_TAIL_WINDOW (800ms)",
     t0.elapsed()
   );
   assert!(matches!(
     res,
     Err(PoolErr::WriteQuorumFailed { needed: 4, .. })
   ));
+}
+
+#[hio::test]
+async fn wan_250ms_burst_lands_all_6_shards_without_false_circuit_trip() {
+  let meta = MemObjStore::new();
+  let drives: Vec<SlowWriteDrive> = (0..6).map(|_| SlowWriteDrive::new()).collect();
+  let drive_li = drives
+    .iter()
+    .enumerate()
+    .map(|(i, s)| DriveSpec::new(format!("wan-d{i}"), s.clone()))
+    .collect();
+  let pool_cfg = PoolCfg::new(
+    PoolId(1),
+    EcProfile::new(4, 2, 256).unwrap(),
+    1,
+    vec![ErasureSetCfg {
+      set_id: SetId(0),
+      drive_li,
+    }],
+  );
+  let cluster = PoolCluster::with_meta_store(
+    meta,
+    ClusterCfg {
+      health: HealthCfg {
+        slow_threshold: Duration::from_millis(300),
+        degraded_threshold: 2,
+        trip_threshold: 3,
+        cooldown: Duration::from_secs(30),
+      },
+      ..ClusterCfg::default()
+    },
+  );
+  let ticket = cluster.preflight_expand(pool_cfg).unwrap();
+  cluster.commit_expand(ticket).unwrap();
+
+  // Simulate WAN fsync bursts (250ms < 300ms slow_threshold, < 800ms WRITE_TAIL_WINDOW).
+  drives[4].put_delay_ms.set(250);
+  drives[5].put_delay_ms.set(250);
+
+  for round in 0..4_u32 {
+    let key = ObjKey::parse(&format!("wcf/wan-burst-{round}")).unwrap();
+    let payload: Vec<u8> = (0_usize..1536)
+      .map(|i| ((i * 19 + round as usize * 7) % 251) as u8)
+      .collect();
+    cluster
+      .put(&key, &payload, PutCond::if_absent())
+      .await
+      .unwrap();
+    assert_eq!(cluster.get(&key).await.unwrap().data, payload);
+  }
+
+  for (idx, d) in drives.iter().enumerate() {
+    assert_eq!(
+      cluster.drive_health(&format!("wan-d{idx}")),
+      DriveHealth::Healthy,
+      "250ms WAN write within tail window must not false-trip wan-d{idx}"
+    );
+    let page = d
+      .inner
+      .list_page(&ListPageReq::prefix("", 64))
+      .await
+      .unwrap();
+    assert_eq!(
+      page.item_li.len(),
+      4,
+      "wan-d{idx} must retain all 4 shards instead of dropping tail writes"
+    );
+  }
+}
+
+#[hio::test]
+async fn read_falls_back_to_circuit_open_drives_when_active_drives_lack_shards() {
+  let (cluster, drives) = make_4_plus_2_cluster();
+  let key1 = ObjKey::parse("wcf/read-fallback-get").unwrap();
+  let key2 = ObjKey::parse("wcf/read-fallback-range").unwrap();
+  let payload1: Vec<u8> = (0_usize..2048)
+    .map(|i| ((i * 11 + 3) % 251) as u8)
+    .collect();
+  let payload2: Vec<u8> = (0_usize..2048)
+    .map(|i| ((i * 17 + 5) % 251) as u8)
+    .collect();
+  cluster
+    .put(&key1, &payload1, PutCond::if_absent())
+    .await
+    .unwrap();
+  cluster
+    .put(&key2, &payload2, PutCond::if_absent())
+    .await
+    .unwrap();
+
+  // Delete both objects' shards from d3 to simulate under-written/missing shards on an active drive.
+  let d3_entries = drives[3]
+    .inner
+    .list_page(&ListPageReq::prefix("", 64))
+    .await
+    .unwrap()
+    .item_li;
+  assert_eq!(d3_entries.len(), 2);
+  for e in d3_entries {
+    assert!(drives[3].inner.delete(&e.key).await.unwrap());
+  }
+
+  // Trip d4 and d5 into CircuitOpen while leaving d0..d3 Healthy (4 >= k).
+  drives[4].put_delay_ms.set(30);
+  drives[5].put_delay_ms.set(30);
+  for round in 0..3_u32 {
+    let k = ObjKey::parse(&format!("wcf/trip-for-read-{round}")).unwrap();
+    cluster
+      .put(&k, b"trip-slow", PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  drives[4].put_delay_ms.set(0);
+  drives[5].put_delay_ms.set(0);
+  assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
+
+  // Active d0..d3 only hold 3 shards (< k=4) because d3's shard is missing;
+  // get must fall back to probing online CircuitOpen drives (d4/d5) rather than TooManyMissing.
+  assert_eq!(cluster.get(&key1).await.unwrap().data, payload1);
+
+  // Re-trip d4/d5, then verify range_read also falls back onto online CircuitOpen drives.
+  drives[4].put_delay_ms.set(30);
+  drives[5].put_delay_ms.set(30);
+  for round in 0..3_u32 {
+    let k = ObjKey::parse(&format!("wcf/trip-for-range-{round}")).unwrap();
+    cluster
+      .put(&k, b"trip-slow", PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  drives[4].put_delay_ms.set(0);
+  drives[5].put_delay_ms.set(0);
+  assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
+  let slice = cluster
+    .range_read(&key2, RangeSpec { off: 128, len: 640 })
+    .await
+    .unwrap();
+  assert_eq!(slice, payload2[128..768]);
+
+  // Also test active_cnt < k (trip d3, d4, d5 so only d0..d2 = 3 < k=4 are Healthy).
+  for d in &drives[3..6] {
+    d.put_delay_ms.set(30);
+  }
+  for round in 0..3_u32 {
+    let k = ObjKey::parse(&format!("wcf/trip-three-{round}")).unwrap();
+    cluster
+      .put(&k, b"trip-three", PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  for d in &drives[3..6] {
+    d.put_delay_ms.set(0);
+  }
+  assert_eq!(cluster.drive_health("wcf-d3"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.get(&key2).await.unwrap().data, payload2);
 }

@@ -17,7 +17,9 @@ use crate::{
     ALLOC_TENANT, GLOBAL_NAME_PRINCIPAL_ORG, GLOBAL_NAME_RESOURCE_ORG, GLOBAL_NAME_SOURCE_BINDING,
     decode_rel_row, rel_row_key, schema_to_table_meta,
   },
-  model::{AdminIdentity, DbEngine, DbReceipt, DbRequest, DbView, MutationCommit, OrgView, Page, UserView},
+  model::{
+    AdminIdentity, DbEngine, DbReceipt, DbRequest, DbView, MutationCommit, OrgView, Page, UserView,
+  },
   spi::{DbCreateReq, OrgAdminSpi},
 };
 
@@ -147,7 +149,9 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       &RESOURCE_SCHEMA,
       &GRANT_SCHEMA,
     ] {
-      self.purge_table_shard(schema, shard.clone(), budget).await?;
+      self
+        .purge_table_shard(schema, shard.clone(), budget)
+        .await?;
     }
     Ok(())
   }
@@ -234,7 +238,11 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
       .map_err(|err| Self::map_rel_err(err, budget))?;
 
     let org_id = OrgId::new(tenant_id);
-    self.meter_meta(org_id, DatabaseId::new(0), MetaUsageDelta::new(128, 1, 0, 1));
+    self.meter_meta(
+      org_id,
+      DatabaseId::new(0),
+      MetaUsageDelta::new(128, 1, 0, 1),
+    );
     Ok(org_id)
   }
 
@@ -351,7 +359,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     }
 
     let tbl = KvRelTable::new(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
-    let full = tbl.row_range(&ShardKey::empty()).map_err(|_| Error::Corrupt)?;
+    let full = tbl
+      .row_range(&ShardKey::empty())
+      .map_err(|_| Error::Corrupt)?;
     let start_key = rel_row_key(
       &GLOBAL_NAME_SCHEMA,
       &GlobalNameRowKey {
@@ -384,7 +394,11 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
-      .scan(&KvKeyRange::forward(begin, end, limit + 1), Some(ts), deadline)
+      .scan(
+        &KvKeyRange::forward(begin, end, limit + 1),
+        Some(ts),
+        deadline,
+      )
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
     let has_more = pair_li.len() > limit;
@@ -394,7 +408,13 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
       let row: GlobalNameRow = decode_rel_row(&pair.val)?;
       id_li.push(row.tenant_id);
       key_li.push(
-        rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: row.tenant_id })?.into_vec(),
+        rel_row_key(
+          &TENANT_SCHEMA,
+          &TenantRowKey {
+            tenant_id: row.tenant_id,
+          },
+        )?
+        .into_vec(),
       );
     }
     let val_li = self.batch_get_at(key_li, ts, budget).await?;
@@ -415,7 +435,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
       });
     }
     let next = if has_more {
-      item_li.last().map(|last| last.org_id.to_be_bytes().to_vec())
+      item_li
+        .last()
+        .map(|last| last.org_id.to_be_bytes().to_vec())
     } else {
       None
     };
@@ -452,7 +474,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<DbView>> {
-    self.db_list_page_impl(identity, org_id, after, limit, budget).await
+    self
+      .db_list_page_impl(identity, org_id, after, limit, budget)
+      .await
   }
 
   async fn db_user_page(
@@ -463,7 +487,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<UserView>> {
-    self.db_user_page_impl(identity, db_id, after, limit, budget).await
+    self
+      .db_user_page_impl(identity, db_id, after, limit, budget)
+      .await
   }
 
   async fn user_db_page(
@@ -474,6 +500,8 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<DbView>> {
-    self.user_db_page_impl(identity, user_id, after, limit, budget).await
+    self
+      .user_db_page_impl(identity, user_id, after, limit, budget)
+      .await
   }
 }

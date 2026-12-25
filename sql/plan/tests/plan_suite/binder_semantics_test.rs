@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, PushdownSplitter},
+  opt::{LocalExec, PushdownSplitter, SplitterCtx},
 };
 use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{

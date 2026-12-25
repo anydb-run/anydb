@@ -13,14 +13,12 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use loser_tree::LoserTree;
 
-use super::{
-  LsmKvStore,
-  intent::join_concurrent,
-  txn::BufferedWrite,
-  util::map_lsm_err,
-};
+use super::{LsmKvStore, intent::join_concurrent, txn::BufferedWrite, util::map_lsm_err};
 use crate::{
-  mvcc::{decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix, is_meta_key},
+  mvcc::{
+    decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
+    is_meta_key,
+  },
   participant::scan_intents_in_range,
 };
 
@@ -555,9 +553,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       .iter()
       .map(|st| st.buf.front().map(|(k, _)| k.clone()))
       .collect();
-    let mut tree = LoserTree::new(init_heads, move |a: &Vec<u8>, b: &Vec<u8>| {
-      if reverse { b.cmp(a) } else { a.cmp(b) }
-    });
+    let mut tree = LoserTree::new(
+      init_heads,
+      move |a: &Vec<u8>, b: &Vec<u8>| {
+        if reverse { b.cmp(a) } else { a.cmp(b) }
+      },
+    );
 
     loop {
       let ov_key = overlay_items.get(ov_pos).map(|(k, _)| *k);
@@ -596,7 +597,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
           }
           if streams[pos].buf.is_empty() && streams[pos].has_more {
             let win = sink.remaining().max(1).clamp(8, 128);
-            self.refill_stream(&mut streams[pos], read_ts, reverse, win).await?;
+            self
+              .refill_stream(&mut streams[pos], read_ts, reverse, win)
+              .await?;
           }
           let next_key = streams[pos].buf.front().map(|(k, _)| k.clone());
           let _ = tree.replace_winner(next_key);

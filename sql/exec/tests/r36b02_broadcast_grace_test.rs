@@ -3,7 +3,8 @@
 use std::{
   env, error, fs,
   path::PathBuf,
-  process, rc::Rc,
+  process,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -141,14 +142,7 @@ fn broadcast_right_and_full_grace_spill_matches_local() -> TestResult {
         let mut probe = probe.clone();
         probe.extend((0..254).map(|idx| (10_000 + idx, idx)));
         for work_mem in [1_024, 1_280, 1_344, 1_408, 1_536, 2_048, 4_096] {
-          let expected = run_local(
-            kind,
-            build,
-            &probe,
-            work_mem,
-            Some(spill.0.clone()),
-          )
-          .await?;
+          let expected = run_local(kind, build, &probe, work_mem, Some(spill.0.clone())).await?;
           let actual = run_parallel(kind, build, &probe, work_mem, spill.0.clone()).await?;
           assert_eq!(
             actual, expected,

@@ -136,10 +136,7 @@ impl FsDriver for FaultFsDriver {
     self.inner.file_stat(file)
   }
 
-  fn file_close<'a>(
-    &'a self,
-    file: Self::File,
-  ) -> impl Future<Output = IoResult<()>> + use<'a> {
+  fn file_close<'a>(&'a self, file: Self::File) -> impl Future<Output = IoResult<()>> + use<'a> {
     self.inner.file_close(file)
   }
 
@@ -182,11 +179,7 @@ impl FsDriver for FaultFsDriver {
     self.inner.fs_rmdir(path)
   }
 
-  async fn fs_rename<'a, 'b, 'c>(
-    &'a self,
-    src: PathView<'b>,
-    dst: PathView<'c>,
-  ) -> IoResult<()> {
+  async fn fs_rename<'a, 'b, 'c>(&'a self, src: PathView<'b>, dst: PathView<'c>) -> IoResult<()> {
     let res = self.inner.fs_rename(src, dst).await;
     if res.is_ok() {
       self.renamed_ckpt.set(true);

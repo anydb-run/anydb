@@ -1,9 +1,9 @@
 //! Shared SHA-1, SHA-256, HMAC, constant-time comparison and CSPRNG helpers.
 
 use anydb_base::{
-  Md5, Sha1, ct_eq,
+  Md5, Sha1,
   crypto::{SHA1_LEN, hmac_md5},
-  hmac_sha1, hmac_sha256, md5, random_fill, sha1, sha256,
+  ct_eq, hmac_sha1, hmac_sha256, md5, random_fill, sha1, sha256,
 };
 
 /// Renders a digest as lowercase hexadecimal for the RFC 1321 vectors.

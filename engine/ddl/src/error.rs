@@ -10,7 +10,9 @@ use anydb_base::{
   SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_TABLE,
   SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutBudget, TimeoutKind, Tso,
 };
-use anydb_catalog::{CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations};
+use anydb_catalog::{
+  CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations,
+};
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::{KvErr, KvStore};

@@ -144,7 +144,11 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       return Ok(Vec::new());
     }
     if let (Some(org_id), Some(login)) = (org_filter, login_filter) {
-      if org_id != 0 && self.is_account_frozen(OrgId::new(org_id), login, budget).await? {
+      if org_id != 0
+        && self
+          .is_account_frozen(OrgId::new(org_id), login, budget)
+          .await?
+      {
         return Ok(vec![AccountFrozen {
           login: login.to_owned(),
           org_id,
@@ -175,7 +179,12 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let ts = self.snapshot_ts(budget).await?;
     while out.len() < cap {
       let pair_li = self
-        .scan_range_at(KeyRange::new(cursor.as_slice(), end.as_slice()), CHUNK as u32, ts, budget)
+        .scan_range_at(
+          KeyRange::new(cursor.as_slice(), end.as_slice()),
+          CHUNK as u32,
+          ts,
+          budget,
+        )
         .await?;
       if pair_li.is_empty() {
         break;
@@ -230,7 +239,9 @@ impl<B: KvStore + Clone + 'static> FrozenAdminSpi for KvAdminPlane<B> {
     if org_id.get() == 0 {
       return Err(Error::InvalidInput("organization id must be positive"));
     }
-    let mut txn = self.begin_rel(org_id.get(), PrincipalRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(org_id.get(), PrincipalRow::TABLE, budget)
+      .await?;
     let now = now_ms();
     let existing = self
       .lookup_principal_by_name_txn(&txn, org_id.get(), login, budget)
@@ -285,7 +296,9 @@ impl<B: KvStore + Clone + 'static> FrozenAdminSpi for KvAdminPlane<B> {
     if org_id.get() == 0 {
       return Err(Error::InvalidInput("organization id must be positive"));
     }
-    let mut txn = self.begin_rel(org_id.get(), PrincipalRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(org_id.get(), PrincipalRow::TABLE, budget)
+      .await?;
     let Some(mut row) = self
       .lookup_principal_by_name_txn(&txn, org_id.get(), login, budget)
       .await?

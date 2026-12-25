@@ -158,7 +158,10 @@ impl BatchCol {
         scratch.put_i32(val_li);
         scratch.put_u64(null_li);
       }
-      Self::Int8 { val_li, null_li } | Self::Dec64 { val_li, null_li, .. } => {
+      Self::Int8 { val_li, null_li }
+      | Self::Dec64 {
+        val_li, null_li, ..
+      } => {
         scratch.put_i64(val_li);
         scratch.put_u64(null_li);
       }
@@ -170,7 +173,9 @@ impl BatchCol {
         scratch.put_f64(val_li);
         scratch.put_u64(null_li);
       }
-      Self::Dec128 { val_li, null_li, .. } => {
+      Self::Dec128 {
+        val_li, null_li, ..
+      } => {
         scratch.put_i128(val_li);
         scratch.put_u64(null_li);
       }
@@ -509,7 +514,7 @@ fn scalar_to_batch_col(
         len: row_len,
       })
     }
-    ScalarVal::Null | ScalarVal::Text(_) | ScalarVal::Dec(_, _) => None,
+    ScalarVal::Null | ScalarVal::Text(_) | ScalarVal::Dec(..) => None,
   }
 }
 

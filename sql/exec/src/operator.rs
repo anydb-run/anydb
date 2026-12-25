@@ -12,20 +12,19 @@ use core::{
   future::Future,
   hash::Hasher,
   iter::repeat_n,
-  mem::{size_of, take},
+  mem::{size_of, swap, take},
   pin::Pin,
   slice,
 };
-use std::{
-  collections::VecDeque,
-  rc::Rc,
-};
+use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{ColId, Datum, OwnedDatum, PrefixRange, SqlArray, SqlType};
+use anydb_base::{
+  ColId, Datum, OwnedDatum, PrefixRange, SPLITMIX_GAMMA, SqlArray, SqlType, splitmix64,
+};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
 use anydb_index::Handle;
-use anydb_spi_kv::KvStore;
 use anydb_plan::{Slot, SubqueryKind};
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
@@ -33,8 +32,6 @@ use enum_dispatch::enum_dispatch;
 use hio_sync::Mutex;
 use ihash::{HashMap, HashMapExt, HashSet, IHasher};
 use smallvec::SmallVec;
-
-use crate::spill::pack_spill_frame;
 
 use crate::{
   aggregate::{
@@ -66,7 +63,7 @@ use crate::{
   sequence::SequenceExec,
   spill::{
     RunFilterKind, SPILL_BLOCK_ROW_CNT, SpillBackend, SpillManager, SpillRunReader, context_spill,
-    encode_chunk_range,
+    encode_chunk_range, pack_spill_frame,
   },
   table_func::TableFuncExec,
   window::WindowExec,
@@ -91,6 +88,8 @@ include!("operator/sort/grace.rs");
 include!("operator/hash_join/mod.rs");
 
 include!("operator/hash_join_grace.rs");
+
+include!("operator/hash_join_grace_split.rs");
 
 include!("operator/merge_join/collect.rs");
 

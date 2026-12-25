@@ -10,11 +10,7 @@ mod table;
 use core::str::from_utf8;
 
 use anydb_plugin_core::{
-  arity_err,
-  array::SqlArray,
-  datum_str,
-  plugin_err,
-  sqlstate::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  arity_err, array::SqlArray, datum_str, plugin_err, sqlstate::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
@@ -316,7 +312,10 @@ fn daitch_mokotoff_code_li(input: &str) -> Option<Vec<[u8; CODE_LEN]>> {
   Coder::new().run(&word)
 }
 
-pub fn fn_daitch_mokotoff(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub fn fn_daitch_mokotoff(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("daitch_mokotoff", arg_li.len()));
   };

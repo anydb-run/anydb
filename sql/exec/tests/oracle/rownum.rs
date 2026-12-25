@@ -1,13 +1,13 @@
 //! Oracle `ROWNUM` bounds over the generic binder and executor.
 
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{DataRow, Error, ExecContext, LeafBuilder, PhysExec, ValuesExec, compile};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
   PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -150,7 +150,8 @@ async fn run(plan: &PlanIr, row_li: Vec<DataRow>) -> anydb_exec::Result<Vec<Data
     source_li: vec![(vec![SqlType::Int8], row_li)].into(),
   }));
   let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());

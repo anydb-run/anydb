@@ -1,9 +1,7 @@
 //! Shared validation guards for `ControlledDirect` PG DML mutations over
 //! R03 control-plane static tables.
 
-use anydb_rel_sys::{
-  GrantRow, PrincipalMemberRow, PrincipalRow, ResourceRow, TriggerRuleRecord,
-};
+use anydb_rel_sys::{GrantRow, PrincipalMemberRow, PrincipalRow, ResourceRow, TriggerRuleRecord};
 use anydb_spi_tenant::HARD_MAX_DEPTH;
 
 use crate::error::{Error, Result};

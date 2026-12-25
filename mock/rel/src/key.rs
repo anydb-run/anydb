@@ -61,12 +61,7 @@ pub fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<
 }
 
 /// Builds the physical row key for `(table, shard, handle)`.
-pub fn row_key(
-  colocated: bool,
-  shard: &[u8],
-  table: TableId,
-  handle: &[u8],
-) -> RelResult<KeyBuf> {
+pub fn row_key(colocated: bool, shard: &[u8], table: TableId, handle: &[u8]) -> RelResult<KeyBuf> {
   let mut buf = table_prefix(colocated, shard, table)?;
   buf.extend_from_slice(&ROW_MARK);
   buf.extend_from_slice(handle);
@@ -140,6 +135,37 @@ pub fn non_unique_key_prefix(
   buf.extend_from_slice(key_bytes);
   buf.push(0);
   Ok(buf)
+}
+
+/// Half-open `[start, end)` physical scan bounds.
+pub type KeyBounds = (Vec<u8>, Vec<u8>);
+
+/// Builds the physical half-open `[start, end)` bounds for a unique or non-unique index range scan.
+pub fn index_range_bounds(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+  unique: bool,
+  bounds: (&[u8], &[u8]),
+) -> RelResult<KeyBounds> {
+  let tag = if unique {
+    IDX_UNIQUE_TAG
+  } else {
+    IDX_NON_UNIQUE_TAG
+  };
+  let mut base = index_prefix(colocated, shard, table, index)?;
+  base.push(tag);
+  let mut start = base.clone();
+  start.extend_from_slice(bounds.0);
+  let end = if bounds.1.is_empty() {
+    prefix_upper(&base)?
+  } else {
+    let mut e = base;
+    e.extend_from_slice(bounds.1);
+    e
+  };
+  Ok((start, end))
 }
 
 /// Builds the prefix matching all FTS postings of one token within `(table, shard, index)`.

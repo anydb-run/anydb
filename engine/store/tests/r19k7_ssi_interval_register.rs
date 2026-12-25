@@ -8,8 +8,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::ColId;
-use anydb_base::OwnedDatum;
+use anydb_base::{ColId, OwnedDatum};
 use anydb_catalog::FIRST_NORMAL_TXID;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
@@ -357,7 +356,8 @@ fn insert_counted(interval_map: &mut BTreeMap<CountedKey, i64>, begin: i64, end:
   let mut merged_end = end;
   let end_key = CountedKey(merged_end);
   let mut remove_li: SmallVec<[CountedKey; 4]> = SmallVec::new();
-  for (succ_begin, _) in interval_map.range((Bound::Excluded(&begin_key), Bound::Included(&end_key)))
+  for (succ_begin, _) in
+    interval_map.range((Bound::Excluded(&begin_key), Bound::Included(&end_key)))
   {
     remove_li.push(succ_begin.clone());
   }
@@ -456,10 +456,14 @@ fn assert_canonical_and_matches_model(
       &store.row_key(&Handle::Int(point + 1)),
     )
     .0;
-    let in_actual = actual_li
-      .iter()
-      .any(|(begin, end)| begin.as_slice() <= probe.as_slice() && probe.as_slice() < end.as_slice());
-    assert_eq!(in_actual, model_set.contains(&point), "mismatch at point {point}");
+    let in_actual = actual_li.iter().any(|(begin, end)| {
+      begin.as_slice() <= probe.as_slice() && probe.as_slice() < end.as_slice()
+    });
+    assert_eq!(
+      in_actual,
+      model_set.contains(&point),
+      "mismatch at point {point}"
+    );
   }
   Ok(())
 }
@@ -474,9 +478,7 @@ async fn run_case(
   for &(lo, hi) in input_li {
     let lo_key = store.row_key(&Handle::Int(lo));
     let hi_key = store.row_key(&Handle::Int(hi));
-    txn
-      .track_range_epoch(PHYS_TABLE, &lo_key, &hi_key)
-      .await?;
+    txn.track_range_epoch(PHYS_TABLE, &lo_key, &hi_key).await?;
     for point in lo..hi {
       model_set.insert(point);
     }
@@ -513,14 +515,7 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
     run_case(
       &cluster,
       &store,
-      &[
-        (10, 40),
-        (10, 40),
-        (15, 25),
-        (10, 20),
-        (30, 40),
-        (5, 50),
-      ],
+      &[(10, 40), (10, 40), (15, 25), (10, 20), (30, 40), (5, 50)],
     )
     .await?;
     run_case(
@@ -652,7 +647,10 @@ fn discrete_4096_registration_is_nlogn_bounded_and_rpc_free() -> TestResult {
     }
     let dup_peak = peak_bytes();
     assert_eq!(dup_txn.range_epoch_li().len(), 1);
-    assert!(dup_peak < 16_384, "repeated contained insert leaked {dup_peak} bytes");
+    assert!(
+      dup_peak < 16_384,
+      "repeated contained insert leaked {dup_peak} bytes"
+    );
     assert_eq!(dup_client.counts().scan, 0);
 
     // Read-only commit remote call breakdown stays proportional to tracked intervals.
@@ -678,7 +676,9 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     let mut reader_gap = begin(&cluster, serial_cfg()).await?;
     for i in 0..3_i64 {
       reader_gap
-        .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(2 * i)),
+        .track_range_epoch(
+          PHYS_TABLE,
+          &store.row_key(&Handle::Int(2 * i)),
           &store.row_key(&Handle::Int(2 * i + 1)),
         )
         .await?;
@@ -694,7 +694,9 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     let mut reader_hit = begin(&cluster, serial_cfg()).await?;
     for i in 0..3_i64 {
       reader_hit
-        .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(2 * i)),
+        .track_range_epoch(
+          PHYS_TABLE,
+          &store.row_key(&Handle::Int(2 * i)),
           &store.row_key(&Handle::Int(2 * i + 1)),
         )
         .await?;
@@ -712,19 +714,25 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     // Adjacent ranges [10, 20) and [20, 30) coalesce into [10, 30).
     let mut reader_adj = begin(&cluster, serial_cfg()).await?;
     reader_adj
-      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
+      .track_range_epoch(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(20)),
       )
       .await?;
     reader_adj
-      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(20)),
+      .track_range_epoch(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(20)),
         &store.row_key(&Handle::Int(30)),
       )
       .await?;
     assert_eq!(reader_adj.range_epoch_li().len(), 1);
     assert_eq!(
       reader_adj.range_epoch_li()[0],
-      ssi_range_bounds(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
+      ssi_range_bounds(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(30)),
       )
     );
@@ -741,7 +749,9 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     // Upper excluded bound 30 does not conflict with [10, 30).
     let mut reader_edge = begin(&cluster, serial_cfg()).await?;
     reader_edge
-      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
+      .track_range_epoch(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(30)),
       )
       .await?;

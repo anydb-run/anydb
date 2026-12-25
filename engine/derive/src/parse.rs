@@ -351,7 +351,10 @@ fn parse_rel_index_attr(attr: &Attribute) -> Result<IndexSpec> {
   let id = id.ok_or_else(|| syn::Error::new(attr.span(), "missing `id` in #[rel_index]"))?;
   let name = name.ok_or_else(|| syn::Error::new(attr.span(), "missing `name` in #[rel_index]"))?;
   if col_li.is_empty() {
-    return Err(syn::Error::new(attr.span(), "missing `cols` in #[rel_index]"));
+    return Err(syn::Error::new(
+      attr.span(),
+      "missing `cols` in #[rel_index]",
+    ));
   }
   Ok(IndexSpec {
     id,
@@ -497,7 +500,10 @@ fn normalize_write_policy(raw: &str, span: Span) -> Result<String> {
     "readonly" | "read_only" => Ok(String::from("ReadOnly")),
     "controlleddirect" | "controlled_direct" => Ok(String::from("ControlledDirect")),
     "controlplaneonly" | "control_plane_only" => Ok(String::from("ControlPlaneOnly")),
-    _ => Err(syn::Error::new(span, format!("unknown write_policy `{raw}`"))),
+    _ => Err(syn::Error::new(
+      span,
+      format!("unknown write_policy `{raw}`"),
+    )),
   }
 }
 
@@ -528,7 +534,10 @@ fn unwrap_option(ty: &Type) -> Option<&Type> {
 
 fn classify_non_option(ty: &Type) -> Result<ScalarKind> {
   let Type::Path(tp) = ty else {
-    return Err(syn::Error::new(ty.span(), "unsupported field type for RelTable"));
+    return Err(syn::Error::new(
+      ty.span(),
+      "unsupported field type for RelTable",
+    ));
   };
   let Some(seg) = tp.path.segments.last() else {
     return Err(syn::Error::new(ty.span(), "unsupported field type"));

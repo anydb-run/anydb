@@ -368,7 +368,9 @@ impl KeyspaceCodec {
       ));
     }
     if end.is_empty() || end > self.end_key.as_slice() {
-      return Err(TypeErr::InvalidValue("range end crosses the keyspace upper bound"));
+      return Err(TypeErr::InvalidValue(
+        "range end crosses the keyspace upper bound",
+      ));
     }
     if start >= end {
       return Err(TypeErr::InvalidValue("empty physical keyspace range"));

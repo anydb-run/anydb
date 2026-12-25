@@ -57,7 +57,9 @@ fn push_outer_ref(
   sql_type: SqlType,
 ) -> TestResult<ExprId> {
   let slot = u32::try_from(plan.slot_li.len())?;
-  plan.slot_li.push(Slot::OuterRef(OuterRef { depth, col_slot }));
+  plan
+    .slot_li
+    .push(Slot::OuterRef(OuterRef { depth, col_slot }));
   Ok(plan.push_expr(ExprNode::Param(slot), ty(sql_type, true))?)
 }
 
@@ -90,16 +92,17 @@ fn push_agg_slot(plan: &mut PlanIr, agg_item_idx: u32, agg_ty: ExprTy) -> TestRe
   Ok(plan.push_expr(ExprNode::Param(slot), agg_ty)?)
 }
 
-fn push_func(
-  plan: &mut PlanIr,
-  id: FuncId,
-  args: &[ExprId],
-  out_ty: ExprTy,
-) -> TestResult<ExprId> {
+fn push_func(plan: &mut PlanIr, id: FuncId, args: &[ExprId], out_ty: ExprTy) -> TestResult<ExprId> {
   let start = u32::try_from(plan.expr_arg_li.len())?;
   plan.expr_arg_li.extend_from_slice(args);
   let end = u32::try_from(plan.expr_arg_li.len())?;
-  Ok(plan.push_expr(ExprNode::FuncCall { id, arg_li: start..end }, out_ty)?)
+  Ok(plan.push_expr(
+    ExprNode::FuncCall {
+      id,
+      arg_li: start..end,
+    },
+    out_ty,
+  )?)
 }
 
 fn push_coalesce(plan: &mut PlanIr, args: &[ExprId], out_ty: ExprTy) -> TestResult<ExprId> {
@@ -123,7 +126,11 @@ fn build_project_scalar_agg_plan(
   let inner_val = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
   let outer_key_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
   let corr_eq = plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: inner_key, right: outer_key_ref },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: inner_key,
+      right: outer_key_ref,
+    },
     ty(SqlType::Bool, true),
   )?;
   let inner = push_scan(&mut plan, 2, &[1, 2], Some(corr_eq))?;
@@ -139,7 +146,10 @@ fn build_project_scalar_agg_plan(
   })))?;
   let agg_expr = push_agg_slot(&mut plan, agg_idx, agg_ty)?;
   let wrapped_expr = build_wrapper(&mut plan, agg_expr)?;
-  let p_item = plan.push_project_item(ProjectItem { expr: wrapped_expr, name_id: 0 })?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: wrapped_expr,
+    name_id: 0,
+  })?;
   let sub_proj = plan.push_node(PlanNode::Project {
     input: agg_node,
     item_li: p_item..p_item + 1,
@@ -147,9 +157,18 @@ fn build_project_scalar_agg_plan(
   let wrapped_sql_ty = plan.expr_ty(wrapped_expr).sql_type;
   let scalar = push_scalar_slot(&mut plan, sub_proj, wrapped_sql_ty)?;
   let outer_c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
-  let i0 = plan.push_project_item(ProjectItem { expr: outer_c0, name_id: 0 })?;
-  let i1 = plan.push_project_item(ProjectItem { expr: scalar, name_id: 0 })?;
-  let root = plan.push_node(PlanNode::Project { input: outer, item_li: i0..i1 + 1 })?;
+  let i0 = plan.push_project_item(ProjectItem {
+    expr: outer_c0,
+    name_id: 0,
+  })?;
+  let i1 = plan.push_project_item(ProjectItem {
+    expr: scalar,
+    name_id: 0,
+  })?;
+  let root = plan.push_node(PlanNode::Project {
+    input: outer,
+    item_li: i0..i1 + 1,
+  })?;
   Ok(plan.with_root(root))
 }
 
@@ -253,9 +272,18 @@ fn assert_no_subquery_slots(plan: &PlanIr) {
 fn assert_coalesce_zero(plan: &PlanIr, expr: ExprId, expected_col: u32) -> TestResult {
   let pref = plan.as_ref();
   let Some(ExprNode::Coalesce(range)) = pref.expr.node(expr) else {
-    return Err(format!("expected COALESCE(col({expected_col}), 0), got {:?}", pref.expr.node(expr)).into());
+    return Err(
+      format!(
+        "expected COALESCE(col({expected_col}), 0), got {:?}",
+        pref.expr.node(expr)
+      )
+      .into(),
+    );
   };
-  let args = pref.expr.arg_slice(range.clone()).ok_or("missing coalesce args")?;
+  let args = pref
+    .expr
+    .arg_slice(range.clone())
+    .ok_or("missing coalesce args")?;
   assert_eq!(args.len(), 2);
   assert!(matches!(pref.expr.node(args[0]), Some(ExprNode::Column(c)) if *c == expected_col));
   assert!(matches!(pref.expr.node(args[1]), Some(ExprNode::Int8(0))));
@@ -271,7 +299,11 @@ fn scalar_avg_mul_constant_decorrelates_with_null_propagation() -> TestResult {
     |p, agg| {
       let c = p.push_expr(ExprNode::Float8(0.2), ty(SqlType::Float8, false))?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Mul, left: c, right: agg },
+        ExprNode::Binary {
+          op: BinaryOp::Mul,
+          left: c,
+          right: agg,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -287,11 +319,19 @@ fn scalar_avg_mul_constant_decorrelates_with_null_propagation() -> TestResult {
     return Err("expected Left Join under Project".into());
   };
   assert_eq!(join.kind, JoinKind::Left);
-  assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  assert!(matches!(
+    plan.node(join.right),
+    Some(PlanNode::Aggregate(_))
+  ));
 
   let out_expr = plan.project_item_li[item_li.start as usize + 1].expr;
   let pref = plan.as_ref();
-  let Some(ExprNode::Binary { op: BinaryOp::Mul, left, right }) = pref.expr.node(out_expr) else {
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Mul,
+    left,
+    right,
+  }) = pref.expr.node(out_expr)
+  else {
     return Err(format!("expected 0.2 * agg_col, got {:?}", pref.expr.node(out_expr)).into());
   };
   assert!(matches!(pref.expr.node(*left), Some(ExprNode::Float8(v)) if (*v - 0.2).abs() < 1e-12));
@@ -316,7 +356,11 @@ fn tpch_q17_shape_decorrelates_with_zero_residual_subquery() -> TestResult {
   let l2_qty = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, false))?;
   let outer_part = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
   let corr_eq = plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: l2_part, right: outer_part },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: l2_part,
+      right: outer_part,
+    },
     ty(SqlType::Bool, true),
   )?;
   let l2 = push_scan(&mut plan, 10, &[1, 2], Some(corr_eq))?;
@@ -332,17 +376,28 @@ fn tpch_q17_shape_decorrelates_with_zero_residual_subquery() -> TestResult {
   let avg_expr = push_agg_slot(&mut plan, avg_idx, ty(SqlType::Float8, true))?;
   let factor = plan.push_expr(ExprNode::Float8(0.2), ty(SqlType::Float8, false))?;
   let threshold = plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Mul, left: factor, right: avg_expr },
+    ExprNode::Binary {
+      op: BinaryOp::Mul,
+      left: factor,
+      right: avg_expr,
+    },
     ty(SqlType::Float8, true),
   )?;
-  let p_item = plan.push_project_item(ProjectItem { expr: threshold, name_id: 0 })?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: threshold,
+    name_id: 0,
+  })?;
   let sub_proj = plan.push_node(PlanNode::Project {
     input: sub_agg,
     item_li: p_item..p_item + 1,
   })?;
   let scalar = push_scalar_slot(&mut plan, sub_proj, SqlType::Float8)?;
   let pred = plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Lt, left: l1_qty, right: scalar },
+    ExprNode::Binary {
+      op: BinaryOp::Lt,
+      left: l1_qty,
+      right: scalar,
+    },
     ty(SqlType::Bool, true),
   )?;
   let root = plan.push_node(PlanNode::Filter { input: l1, pred })?;
@@ -356,7 +411,10 @@ fn tpch_q17_shape_decorrelates_with_zero_residual_subquery() -> TestResult {
   let Some(join) = find_left_join(&direct, direct.root()) else {
     return Err("expected Left Join after q17 decorrelate".into());
   };
-  assert!(matches!(direct.node(join.right), Some(PlanNode::Aggregate(_))));
+  assert!(matches!(
+    direct.node(join.right),
+    Some(PlanNode::Aggregate(_))
+  ));
   let Some(PlanNode::Project { input: f_id, .. }) = direct.node(direct.root()) else {
     return Err("expected outer Project trimming agg columns".into());
   };
@@ -364,12 +422,26 @@ fn tpch_q17_shape_decorrelates_with_zero_residual_subquery() -> TestResult {
     return Err("expected Filter with rewritten threshold".into());
   };
   let pref = direct.as_ref();
-  let Some(ExprNode::Binary { op: BinaryOp::Lt, left: lhs, right: rhs }) = pref.expr.node(*new_pred)
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Lt,
+    left: lhs,
+    right: rhs,
+  }) = pref.expr.node(*new_pred)
   else {
-    return Err(format!("expected l_quantity < 0.2 * agg, got {:?}", pref.expr.node(*new_pred)).into());
+    return Err(
+      format!(
+        "expected l_quantity < 0.2 * agg, got {:?}",
+        pref.expr.node(*new_pred)
+      )
+      .into(),
+    );
   };
   assert!(matches!(pref.expr.node(*lhs), Some(ExprNode::Column(1))));
-  let Some(ExprNode::Binary { op: BinaryOp::Mul, left: f, right: col }) = pref.expr.node(*rhs)
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Mul,
+    left: f,
+    right: col,
+  }) = pref.expr.node(*rhs)
   else {
     return Err(format!("expected 0.2 * Column(4), got {:?}", pref.expr.node(*rhs)).into());
   };
@@ -377,25 +449,30 @@ fn tpch_q17_shape_decorrelates_with_zero_residual_subquery() -> TestResult {
   assert!(matches!(pref.expr.node(*col), Some(ExprNode::Column(4))));
 
   // Verify full optimizer pipeline leaves zero residual Slot::Subquery.
-  let _ = OptimizerPipeline::optimize_full(&mut plan, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
+  let _ = OptimizerPipeline::optimize_full(
+    &mut plan,
+    EvalPolicy::PG,
+    &NoStatsCatalog,
+    None::<&NoLookup>,
+  );
   assert_no_subquery_slots(&plan);
   Ok(())
 }
 
 #[test]
 fn scalar_count_plus_one_wraps_count_with_coalesce_zero() -> TestResult {
-  let mut plan = build_project_scalar_agg_plan(
-    AggFunc::Count,
-    None,
-    ty(SqlType::Int8, false),
-    |p, agg| {
+  let mut plan =
+    build_project_scalar_agg_plan(AggFunc::Count, None, ty(SqlType::Int8, false), |p, agg| {
       let one = p.push_expr(ExprNode::Int8(1), ty(SqlType::Int8, false))?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: one },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: one,
+        },
         ty(SqlType::Int8, false),
       )?)
-    },
-  )?;
+    })?;
 
   assert!(OptimizerPipeline::decorrelate(&mut plan));
   assert_no_subquery_slots(&plan);
@@ -404,8 +481,19 @@ fn scalar_count_plus_one_wraps_count_with_coalesce_zero() -> TestResult {
   };
   let out_expr = plan.project_item_li[item_li.start as usize + 1].expr;
   let pref = plan.as_ref();
-  let Some(ExprNode::Binary { op: BinaryOp::Add, left, right }) = pref.expr.node(out_expr) else {
-    return Err(format!("expected COALESCE(col, 0) + 1, got {:?}", pref.expr.node(out_expr)).into());
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Add,
+    left,
+    right,
+  }) = pref.expr.node(out_expr)
+  else {
+    return Err(
+      format!(
+        "expected COALESCE(col, 0) + 1, got {:?}",
+        pref.expr.node(out_expr)
+      )
+      .into(),
+    );
   };
   assert_coalesce_zero(&plan, *left, 3)?;
   assert!(matches!(pref.expr.node(*right), Some(ExprNode::Int8(1))));
@@ -422,7 +510,11 @@ fn scalar_sum_min_max_preserve_null_propagation() -> TestResult {
       |p, agg| {
         let ten = p.push_expr(ExprNode::Float8(10.0), ty(SqlType::Float8, false))?;
         Ok(p.push_expr(
-          ExprNode::Binary { op: BinaryOp::Add, left: agg, right: ten },
+          ExprNode::Binary {
+            op: BinaryOp::Add,
+            left: agg,
+            right: ten,
+          },
           ty(SqlType::Float8, true),
         )?)
       },
@@ -435,11 +527,18 @@ fn scalar_sum_min_max_preserve_null_propagation() -> TestResult {
     };
     let out_expr = plan.project_item_li[item_li.start as usize + 1].expr;
     let pref = plan.as_ref();
-    let Some(ExprNode::Binary { op: BinaryOp::Add, left, right }) = pref.expr.node(out_expr) else {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Add,
+      left,
+      right,
+    }) = pref.expr.node(out_expr)
+    else {
       return Err("expected agg_col + 10.0".into());
     };
     assert!(matches!(pref.expr.node(*left), Some(ExprNode::Column(3))));
-    assert!(matches!(pref.expr.node(*right), Some(ExprNode::Float8(v)) if (*v - 10.0).abs() < 1e-12));
+    assert!(
+      matches!(pref.expr.node(*right), Some(ExprNode::Float8(v)) if (*v - 10.0).abs() < 1e-12)
+    );
   }
   Ok(())
 }
@@ -453,7 +552,11 @@ fn repeated_same_agg_slot_and_pure_wrappers_decorrelate() -> TestResult {
     ty(SqlType::Float8, true),
     |p, agg| {
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: agg },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: agg,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -465,29 +568,42 @@ fn repeated_same_agg_slot_and_pure_wrappers_decorrelate() -> TestResult {
   };
   let out_expr = dup.project_item_li[item_li.start as usize + 1].expr;
   let pref = dup.as_ref();
-  let Some(ExprNode::Binary { op: BinaryOp::Add, left, right }) = pref.expr.node(out_expr) else {
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Add,
+    left,
+    right,
+  }) = pref.expr.node(out_expr)
+  else {
     return Err("expected Column(3) + Column(3)".into());
   };
   assert!(matches!(pref.expr.node(*left), Some(ExprNode::Column(3))));
   assert!(matches!(pref.expr.node(*right), Some(ExprNode::Column(3))));
 
   // CASE WHEN COUNT(*) > 0 THEN -CAST(COUNT(*) AS float8) ELSE 0.0 END
-  let mut complex = build_project_scalar_agg_plan(
-    AggFunc::Count,
-    None,
-    ty(SqlType::Int8, false),
-    |p, agg| {
+  let mut complex =
+    build_project_scalar_agg_plan(AggFunc::Count, None, ty(SqlType::Int8, false), |p, agg| {
       let zero_i = p.push_expr(ExprNode::Int8(0), ty(SqlType::Int8, false))?;
       let cond = p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Gt, left: agg, right: zero_i },
+        ExprNode::Binary {
+          op: BinaryOp::Gt,
+          left: agg,
+          right: zero_i,
+        },
         ty(SqlType::Bool, false),
       )?;
       let cast = p.push_expr(
-        ExprNode::Cast { arg: agg, to: SqlType::Float8, type_mod: -1 },
+        ExprNode::Cast {
+          arg: agg,
+          to: SqlType::Float8,
+          type_mod: -1,
+        },
         ty(SqlType::Float8, false),
       )?;
       let neg = p.push_expr(
-        ExprNode::Unary { op: UnaryOp::Neg, arg: cast },
+        ExprNode::Unary {
+          op: UnaryOp::Neg,
+          arg: cast,
+        },
         ty(SqlType::Float8, false),
       )?;
       let zero_f = p.push_expr(ExprNode::Float8(0.0), ty(SqlType::Float8, false))?;
@@ -498,11 +614,13 @@ fn repeated_same_agg_slot_and_pure_wrappers_decorrelate() -> TestResult {
       let end = start + 2;
       let default = p.expr_arg_li[end as usize];
       Ok(p.push_expr(
-        ExprNode::Case { when_li: start..end, default },
+        ExprNode::Case {
+          when_li: start..end,
+          default,
+        },
         ty(SqlType::Float8, false),
       )?)
-    },
-  )?;
+    })?;
   assert!(OptimizerPipeline::decorrelate(&mut complex));
   assert_no_subquery_slots(&complex);
   let Some(PlanNode::Project { item_li, .. }) = complex.node(complex.root()) else {
@@ -513,9 +631,16 @@ fn repeated_same_agg_slot_and_pure_wrappers_decorrelate() -> TestResult {
   let Some(ExprNode::Case { when_li, .. }) = pref.expr.node(case_expr) else {
     return Err("expected rewritten Case".into());
   };
-  let pairs = pref.expr.arg_slice(when_li.clone()).ok_or("missing case args")?;
+  let pairs = pref
+    .expr
+    .arg_slice(when_li.clone())
+    .ok_or("missing case args")?;
   assert_eq!(pairs.len(), 2);
-  let Some(ExprNode::Binary { op: BinaryOp::Gt, left: cond_lhs, .. }) = pref.expr.node(pairs[0])
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Gt,
+    left: cond_lhs,
+    ..
+  }) = pref.expr.node(pairs[0])
   else {
     return Err("expected COALESCE(col, 0) > 0".into());
   };
@@ -534,7 +659,11 @@ fn repeated_same_agg_slot_and_pure_wrappers_decorrelate() -> TestResult {
       let fallback = p.push_expr(ExprNode::Float8(0.0), ty(SqlType::Float8, false))?;
       let coalesced = push_coalesce(p, &[ceiled, fallback], ty(SqlType::Float8, false))?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Mul, left: param, right: coalesced },
+        ExprNode::Binary {
+          op: BinaryOp::Mul,
+          left: param,
+          right: coalesced,
+        },
         ty(SqlType::Float8, false),
       )?)
     },
@@ -554,7 +683,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
     let inner_val = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
     let outer_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
     let corr_eq = plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Eq, left: inner_key, right: outer_ref },
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: inner_key,
+        right: outer_ref,
+      },
       ty(SqlType::Bool, true),
     )?;
     let inner = push_scan(&mut plan, 2, &[1, 2], Some(corr_eq))?;
@@ -572,14 +705,30 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
     let a0 = push_agg_slot(&mut plan, avg_idx, ty(SqlType::Float8, true))?;
     let a1 = push_agg_slot(&mut plan, sum_idx, ty(SqlType::Float8, true))?;
     let sum_expr = plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Add, left: a0, right: a1 },
+      ExprNode::Binary {
+        op: BinaryOp::Add,
+        left: a0,
+        right: a1,
+      },
       ty(SqlType::Float8, true),
     )?;
-    let pi = plan.push_project_item(ProjectItem { expr: sum_expr, name_id: 0 })?;
-    let sub_proj = plan.push_node(PlanNode::Project { input: agg_node, item_li: pi..pi + 1 })?;
+    let pi = plan.push_project_item(ProjectItem {
+      expr: sum_expr,
+      name_id: 0,
+    })?;
+    let sub_proj = plan.push_node(PlanNode::Project {
+      input: agg_node,
+      item_li: pi..pi + 1,
+    })?;
     let scalar = push_scalar_slot(&mut plan, sub_proj, SqlType::Float8)?;
-    let i0 = plan.push_project_item(ProjectItem { expr: scalar, name_id: 0 })?;
-    let root = plan.push_node(PlanNode::Project { input: outer, item_li: i0..i0 + 1 })?;
+    let i0 = plan.push_project_item(ProjectItem {
+      expr: scalar,
+      name_id: 0,
+    })?;
+    let root = plan.push_node(PlanNode::Project {
+      input: outer,
+      item_li: i0..i0 + 1,
+    })?;
     let mut plan = plan.with_root(root);
     let before = plan.node_li.len();
     assert!(!OptimizerPipeline::decorrelate(&mut plan));
@@ -594,7 +743,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
     |p, agg| {
       let col = p.push_expr(ExprNode::Column(0), ty(SqlType::Float8, true))?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: col },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: col,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -609,7 +762,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
     |p, agg| {
       let oref = push_outer_ref(p, 1, 1, SqlType::Float8)?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: oref },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: oref,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -625,7 +782,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
       let s = push_scan(p, 99, &[1], None)?;
       let nested = push_scalar_slot(p, s, SqlType::Float8)?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: nested },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: nested,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -641,7 +802,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
       |p, agg| {
         let call = push_func(p, func_id, &[], ty(SqlType::Float8, true))?;
         Ok(p.push_expr(
-          ExprNode::Binary { op: BinaryOp::Add, left: agg, right: call },
+          ExprNode::Binary {
+            op: BinaryOp::Add,
+            left: agg,
+            right: call,
+          },
           ty(SqlType::Float8, true),
         )?)
       },
@@ -661,7 +826,11 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
       let rid = RoutineId::new(1).ok_or("invalid routine id")?;
       let udf = p.push_expr(ExprNode::SqlUdf(rid), ty(SqlType::Float8, true))?;
       Ok(p.push_expr(
-        ExprNode::Binary { op: BinaryOp::Add, left: agg, right: udf },
+        ExprNode::Binary {
+          op: BinaryOp::Add,
+          left: agg,
+          right: udf,
+        },
         ty(SqlType::Float8, true),
       )?)
     },
@@ -734,7 +903,10 @@ fn scalar_agg_project_column_zero_decorrelates() -> TestResult {
   let join = find_left_join(&plan, plan.root())
     .ok_or("Column(0) scalar aggregate must lower to a Left Join")?;
   assert_eq!(join.kind, JoinKind::Left);
-  assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  assert!(matches!(
+    plan.node(join.right),
+    Some(PlanNode::Aggregate(_))
+  ));
   Ok(())
 }
 
@@ -746,7 +918,10 @@ fn impure_or_throwing_scalar_agg_items_and_wrappers_are_rejected() -> TestResult
       "expected {label} to block scalar aggregate decorrelation"
     );
     assert!(
-      plan.slot_li.iter().any(|slot| matches!(slot, Slot::Subquery(_))),
+      plan
+        .slot_li
+        .iter()
+        .any(|slot| matches!(slot, Slot::Subquery(_))),
       "{label}: subquery slot must remain"
     );
   };

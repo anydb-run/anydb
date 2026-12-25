@@ -3,9 +3,7 @@
 use core::cell::RefCell;
 use std::{future::Future, rc::Rc};
 
-use anydb_cluster_consensus::lease_sm::{
-  ShardAuthView, not_found, validate_view_against_grant,
-};
+use anydb_cluster_consensus::lease_sm::{ShardAuthView, not_found, validate_view_against_grant};
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
 use anydb_spi_obj::ObjStore;
@@ -29,7 +27,11 @@ pub(super) struct LeaseSyncState {
 }
 
 impl LeaseSyncState {
-  pub(super) fn check_issued_replay(&self, self_node: NodeId, grant: LeaseGrant) -> DriverResult<()> {
+  pub(super) fn check_issued_replay(
+    &self,
+    self_node: NodeId,
+    grant: LeaseGrant,
+  ) -> DriverResult<()> {
     if grant.owner == self_node
       && let Some(&(ep, _, exp, _)) = self.issued_grant_li.borrow().get(&grant.shard)
       && ep == grant.epoch
@@ -90,7 +92,7 @@ impl LeaseSyncState {
       _ => {
         mgr.remove_held_if_revoked(shard, v.fenced_epoch);
         let mut ig = self.issued_grant_li.borrow_mut();
-        if let Some(&(ep, _, _, _)) = ig.get(&shard)
+        if let Some(&(ep, ..)) = ig.get(&shard)
           && (v.fenced_epoch > ep || v.serviceable.is_none())
         {
           ig.remove(&shard);
@@ -262,7 +264,9 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
         let local_dl = failed_start.saturating_add(safe_ttl);
         let grant_exp = DeadlineMs(local_dl.max(grant.expire_ms.0.saturating_add(1)));
         if grant.owner == self.mgr.self_node
-          && !self.mgr.update_held_expire(grant.shard, grant.epoch, local_dl)
+          && !self
+            .mgr
+            .update_held_expire(grant.shard, grant.epoch, local_dl)
         {
           return Err(DriverErr::Fenced);
         }
@@ -292,9 +296,14 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       return Err(DriverErr::LeaseExpired);
     }
 
-    let issued = self.sync.issued_grant_li.borrow().get(&grant.shard).copied();
+    let issued = self
+      .sync
+      .issued_grant_li
+      .borrow()
+      .get(&grant.shard)
+      .copied();
     let prev_seq = match issued {
-      Some((ep, seq, _, _)) if ep == grant.epoch => seq,
+      Some((ep, seq, ..)) if ep == grant.epoch => seq,
       _ => {
         let view_opt = self.auth.sync_view(grant.shard).await?;
         let (view, seq) = match view_opt {

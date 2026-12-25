@@ -48,12 +48,7 @@ struct HookBackend {
 }
 
 impl HookBackend {
-  fn new(
-    inner: TestStore,
-    cluster: TestCluster,
-    row_prefix: Vec<u8>,
-    action: HookAction,
-  ) -> Self {
+  fn new(inner: TestStore, cluster: TestCluster, row_prefix: Vec<u8>, action: HookAction) -> Self {
     Self {
       inner,
       cluster,
@@ -424,10 +419,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
       .await?;
     assert_eq!(report.backfilled_n, 3);
     assert_eq!(*handle_li.borrow(), vec![3]);
-    assert!(
-      safe_point.armed(),
-      "GIN backfill never armed a GC barrier"
-    );
+    assert!(safe_point.armed(), "GIN backfill never armed a GC barrier");
     assert!(
       safe_point.released(),
       "GIN backfill never released its GC barrier"
@@ -503,10 +495,7 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
       )
       .await?;
     assert_eq!(report.backfilled_n, 3);
-    assert!(
-      safe_point.armed(),
-      "HNSW backfill never armed a GC barrier"
-    );
+    assert!(safe_point.armed(), "HNSW backfill never armed a GC barrier");
     assert!(
       safe_point.released(),
       "HNSW backfill never released its GC barrier"

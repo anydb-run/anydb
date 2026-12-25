@@ -243,7 +243,10 @@ impl KvStore for LocalStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, read_ts.and_then(map_ts), deadline).await
+    self
+      .inner
+      .get(key, read_ts.and_then(map_ts), deadline)
+      .await
   }
 
   async fn get_versioned(
@@ -560,7 +563,11 @@ impl KvTxn for RecordTxn {
     let res = self.inner.commit(fence_li, deadline).await?;
     if self.wrote_index {
       let commit_ts = tso_u64(res.commit_ts)?;
-      self.state.borrow_mut().commit_li.push((start_ts, commit_ts));
+      self
+        .state
+        .borrow_mut()
+        .commit_li
+        .push((start_ts, commit_ts));
       if inject {
         return Err(KvErr::LockTimeout);
       }

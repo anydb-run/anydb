@@ -12,7 +12,8 @@ pub(crate) async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output>
   if len == 0 {
     return Vec::new();
   }
-  let mut slot_li: Vec<Option<Pin<Box<F>>>> = fut_li.into_iter().map(|f| Some(Box::pin(f))).collect();
+  let mut slot_li: Vec<Option<Pin<Box<F>>>> =
+    fut_li.into_iter().map(|f| Some(Box::pin(f))).collect();
   let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
   let mut done = 0_usize;
 

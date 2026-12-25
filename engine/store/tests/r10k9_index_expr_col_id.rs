@@ -3,7 +3,9 @@
 
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{EXPR_MAGIC, EXPR_VERSION, Error as IndexError};
 use anydb_store::{Error as StoreError, TableStore};
@@ -90,12 +92,7 @@ fn dropped_prefix_meta() -> anydb_catalog::TableMeta {
     vec![ColId::new(1)],
   );
   pred.pred_raw = Some(pred_bytes(3));
-  let mut expr = IndexMeta::new(
-    IndexId::new(2),
-    "idx_expr",
-    FIRST_USER_OID + 3,
-    Vec::new(),
-  );
+  let mut expr = IndexMeta::new(IndexId::new(2), "idx_expr", FIRST_USER_OID + 3, Vec::new());
   expr.expr_raw = Some(col_bytes(3));
   meta.index_li = vec![pred, expr];
   meta
@@ -129,9 +126,6 @@ fn legacy_expression_version_is_rejected_at_table_open() -> TestResult {
   let err = TableStore::new(meta, ColId::new(1))
     .err()
     .ok_or("an old expression version must fail the store")?;
-  assert!(matches!(
-    err,
-    StoreError::Index(IndexError::BadExprRaw)
-  ));
+  assert!(matches!(err, StoreError::Index(IndexError::BadExprRaw)));
   Ok(())
 }

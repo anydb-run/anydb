@@ -4,7 +4,7 @@ use anydb_base::{SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, PlanIr, PlanNode, ScanNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{MariaDbDialect, MariaDbSqlMode, SessionMode};
 

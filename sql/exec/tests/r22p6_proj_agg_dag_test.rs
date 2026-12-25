@@ -5,9 +5,7 @@
 
 use std::{cell::RefCell, error, rc::Rc};
 
-use anydb_base::{
-  ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
-};
+use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
   DataRow, ExecContext, LeafBuilder, PartialAggLayout, PartialStateCol, PhysExec, ValuesExec,
   compile_rc,
@@ -47,7 +45,9 @@ impl LeafBuilder<ScopedMemKvStore> for Leaf {
   }
 
   fn partial_agg_layout(&self, scan_id: PlanId) -> Option<PartialAggLayout> {
-    (scan_id == self.scan_id).then(|| self.layout.clone()).flatten()
+    (scan_id == self.scan_id)
+      .then(|| self.layout.clone())
+      .flatten()
   }
 }
 
@@ -148,9 +148,21 @@ fn build_q1_plan() -> BuiltPlan {
   let p_tax = plan.push_expr(ExprNode::Column(5), ty(SqlType::Numeric))?;
   let one = plan.push_expr(ExprNode::Int4(1), ty(SqlType::Int4))?;
   let one_minus_disc = push_bin(&mut plan, BinaryOp::Sub, one, p_disc, SqlType::Numeric)?;
-  let disc_price = push_bin(&mut plan, BinaryOp::Mul, p_price, one_minus_disc, SqlType::Numeric)?;
+  let disc_price = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    p_price,
+    one_minus_disc,
+    SqlType::Numeric,
+  )?;
   let one_plus_tax = push_bin(&mut plan, BinaryOp::Add, one, p_tax, SqlType::Numeric)?;
-  let charge = push_bin(&mut plan, BinaryOp::Mul, disc_price, one_plus_tax, SqlType::Numeric)?;
+  let charge = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    disc_price,
+    one_plus_tax,
+    SqlType::Numeric,
+  )?;
 
   let g0 = plan.push_expr_ref(p_flag)?;
   let g1 = plan.push_expr_ref(p_status)?;
@@ -277,10 +289,10 @@ fn q1_partial_agg_parity_between_unpushed_and_merged_layouts() -> TestResult {
       OwnedDatum::Date(10_000),
       OwnedDatum::Text("A".into()),
       OwnedDatum::Text("F".into()),
-      d(1000, 2), // 10.00
+      d(1000, 2),  // 10.00
       d(10000, 2), // 100.00
-      d(5, 2), // 0.05
-      d(8, 2), // 0.08
+      d(5, 2),     // 0.05
+      d(8, 2),     // 0.08
     ],
     vec![
       OwnedDatum::Date(10_000),
@@ -288,8 +300,8 @@ fn q1_partial_agg_parity_between_unpushed_and_merged_layouts() -> TestResult {
       OwnedDatum::Text("F".into()),
       OwnedDatum::Null,
       d(20000, 2), // 200.00
-      d(10, 2), // 0.10
-      d(4, 2), // 0.04
+      d(10, 2),    // 0.10
+      d(4, 2),     // 0.04
     ],
     // Filtered out by l_shipdate <= 10471
     vec![
@@ -308,8 +320,8 @@ fn q1_partial_agg_parity_between_unpushed_and_merged_layouts() -> TestResult {
       OwnedDatum::Text("F".into()),
       d(2000, 2), // 20.00
       d(5000, 2), // 50.00
-      d(0, 2), // 0.00
-      d(10, 2), // 0.10
+      d(0, 2),    // 0.00
+      d(10, 2),   // 0.10
     ],
   ];
   let unpushed = run_plan(
@@ -430,8 +442,8 @@ fn splitter_keeps_non_pushable_random_agg_local() -> TestResult {
     grouping_set_li: Vec::new(),
   })))?;
   let plan = plan.with_root(agg);
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root)?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
   assert!(
     !split
       .exec_li

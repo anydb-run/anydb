@@ -5,12 +5,11 @@ use std::rc::Rc;
 
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelRegistry, Shutdown};
-use anydb_pg_engine::{
-  EngineCtx, KvOpener, cluster::EmbedClusterHook, instance::InvalidationRx,
-};
+use anydb_pg_engine::{EngineCtx, KvOpener, cluster::EmbedClusterHook, instance::InvalidationRx};
 use anydb_runtime::RuntimeMetric;
 use hio::try_spawn_local_in;
 use hio_chan::{MAsyncTx, mpmc};
+use sd_reload::DrainGate;
 
 use super::{
   bus::{CoreBootHandoff, WorkerExitGuard, WorkerRoute, send_stop_all},
@@ -26,10 +25,12 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::Error,
-  reload::{ReloadHandle, arm_reload_watcher},
+  reload::{ReloadHandle, arm_reload_watcher, spawn_core_drain_agent},
   role::ResolvedRoles,
   server::{
-    bootstrap::{ServerBootstrap, StatRx, StatTx, StopTx, finalize_core_outcome, spawn_signal_fanout},
+    bootstrap::{
+      ServerBootstrap, StatRx, StatTx, StopTx, finalize_core_outcome, spawn_signal_fanout,
+    },
     generic::{CoreModuleListener, RealModuleListener},
     kv_adapter::NodeKvBackend,
     lease::spawn_lease_renew_task,
@@ -115,6 +116,7 @@ pub(super) async fn drive_sql_worker(
     arm_reload_watcher(
       stop.clone(),
       stop_tx_li.clone(),
+      route.drain_tx_li,
       Duration::from_millis(cfg.shutdown_grace_ms),
       route.reexec,
       Some(Rc::clone(boot.stat_li())),
@@ -148,15 +150,28 @@ pub(super) async fn drive_sql_worker(
         spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
 
         let module_bound = Rc::new(Cell::new(false));
+        let drain_gate = if let Some(rh) = reload_handle.as_ref() {
+          Some(rh.gate().clone())
+        } else {
+          route.drain_rx.map(|rx| {
+            let gate = DrainGate::new();
+            spawn_core_drain_agent(
+              gate.clone(),
+              Some(Rc::clone(boot.stat_li())),
+              rx,
+              stop.clone(),
+            );
+            gate
+          })
+        };
         let mut module = CoreModuleListener::new(module).with_bound_flag(Rc::clone(&module_bound));
-        if let Some(rh) = &reload_handle {
-          module = module.with_drain_gate(rh.gate().clone());
+        if let Some(gate) = drain_gate {
+          module = module.with_drain_gate(gate);
         }
         let expected_pg_stat_cnt = usize::from(flags.pg_enabled)
           * (1 + usize::from(flags.tls_enabled) + usize::from(flags.uds_enabled && local == 0));
 
-        let boot_gate =
-          init_worker_boot_gate(local, &cfg, &engine, route.boot_rx, &stop).await?;
+        let boot_gate = init_worker_boot_gate(local, &cfg, &engine, route.boot_rx, &stop).await?;
         let scope = Rc::new(ModuleScope::new());
         #[cfg(feature = "worker_workerd")]
         let (deploy_tx, worker_deploy_rx) = if local == 0 && flags.roles.worker {
@@ -294,10 +309,11 @@ pub(super) async fn drive_sql_worker(
             Err(err)
           }
           (Err(err), None) => Err(err),
-          (Ok(()), Some(watch_rx)) => watch_rx
-            .recv()
-            .await
-            .unwrap_or_else(|_| Err(Error::Server(String::from("backend listener watcher dropped")))),
+          (Ok(()), Some(watch_rx)) => watch_rx.recv().await.unwrap_or_else(|_| {
+            Err(Error::Server(String::from(
+              "backend listener watcher dropped",
+            )))
+          }),
           (Ok(()), None) => Ok(()),
         };
         stop_engine.stop_all_subscription();

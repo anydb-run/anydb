@@ -104,7 +104,15 @@ fn right_semi_and_anti_keep_build_semantics_and_nulls() -> TestResult {
       None,
     );
     let (semi_rows, _) = drain(&mut { semi }).await?;
-    assert_same_multiset(semi_rows, build[..3].iter().cloned().chain([build[4].clone()]).collect(), "right semi");
+    assert_same_multiset(
+      semi_rows,
+      build[..3]
+        .iter()
+        .cloned()
+        .chain([build[4].clone()])
+        .collect(),
+      "right semi",
+    );
 
     let anti = build_join(
       JoinKind::RightAnti,
@@ -246,7 +254,10 @@ fn right_semi_residual_duplicate_fanout_is_bounded() -> TestResult {
       Some(Predicate::always(true)),
     );
     let (rows, batch_len_li) = drain(&mut { exec }).await?;
-    assert!(batch_len_li.iter().all(|len| *len <= DEFAULT_CHUNK_ROW_CNT), "{batch_len_li:?}");
+    assert!(
+      batch_len_li.iter().all(|len| *len <= DEFAULT_CHUNK_ROW_CNT),
+      "{batch_len_li:?}"
+    );
     assert_eq!(rows.len(), row_cnt / 2);
 
     let anti = build_join(
@@ -381,12 +392,9 @@ fn compiler_remaps_residual_for_left_build_right_semi_and_anti() -> TestResult {
       let mut report = ReorderReport::default();
       report.join_kind_li.insert(join_id, JoinKindPlan::HashJoin);
       report.semi_build_left_li.insert(join_id);
-      let mut exec = Compiler::<PgDialect, NoSysView, _, ScopedMemKvStore>::new(
-        &test_plan,
-        leaf,
-      )
-      .with_reorder_report(Rc::new(report))
-      .build_root()?;
+      let mut exec = Compiler::<PgDialect, NoSysView, _, ScopedMemKvStore>::new(&test_plan, leaf)
+        .with_reorder_report(Rc::new(report))
+        .build_root()?;
       let rows = drain(&mut exec).await?.0;
       let expected = if kind == PlanJoinKind::Semi {
         vec![build[0].clone(), build[1].clone(), build[2].clone()]

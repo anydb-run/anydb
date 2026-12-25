@@ -185,7 +185,12 @@ impl<L: DurableLog> WitnessDriver<L> {
   }
 
   pub(crate) fn into_parts(self) -> (Replica, L, Option<Snapshot>, StepOut) {
-    (self.replica, self.log, self.last_snapshot, self.recovered_out)
+    (
+      self.replica,
+      self.log,
+      self.last_snapshot,
+      self.recovered_out,
+    )
   }
 
   async fn drain_actions(&mut self, initial: Vec<Action>, out: &mut StepOut) -> DriverResult<()> {

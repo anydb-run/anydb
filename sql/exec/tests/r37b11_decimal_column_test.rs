@@ -24,7 +24,10 @@ fn fixed_decimal_lanes_promote_gather_and_append_losslessly() -> TestResult {
   chunk.push_owned_li(&[numeric(125, 2)])?;
   chunk.push_null_row()?;
   chunk.push_owned_li(&[numeric(-450, 2)])?;
-  assert_eq!(chunk.decimal64_lane(0), Some(([125, 0, -450].as_slice(), 2)));
+  assert_eq!(
+    chunk.decimal64_lane(0),
+    Some(([125, 0, -450].as_slice(), 2))
+  );
   assert_eq!(chunk.byte_len(), 3 * 8 + 8);
   assert_eq!(datum_text(&chunk, 0, 0), "1.25");
 
@@ -61,10 +64,7 @@ fn fixed_decimal_lanes_promote_gather_and_append_losslessly() -> TestResult {
   );
   wide.push_owned_li(&[numeric(1, 1)])?;
   assert!(wide.decimal128_lane(0).is_none());
-  assert_eq!(
-    wide.decimal_lane(0).map(|values| values.len()),
-    Some(3)
-  );
+  assert_eq!(wide.decimal_lane(0).map(|values| values.len()), Some(3));
   assert_eq!(wide.owned(2, 0), Some(numeric(1, 1)));
 
   // Non-finite values and 39-digit i128 coefficients also fall back losslessly.
@@ -72,10 +72,7 @@ fn fixed_decimal_lanes_promote_gather_and_append_losslessly() -> TestResult {
   special.push_owned_li(&[numeric(123, 2)])?;
   special.push_owned_li(&[OwnedDatum::Numeric(SqlDecimal::NaN)])?;
   assert!(special.decimal64_lane(0).is_none());
-  assert_eq!(
-    special.decimal_lane(0).map(|values| values.len()),
-    Some(2)
-  );
+  assert_eq!(special.decimal_lane(0).map(|values| values.len()), Some(2));
   assert_eq!(
     special.owned(1, 0),
     Some(OwnedDatum::Numeric(SqlDecimal::NaN))

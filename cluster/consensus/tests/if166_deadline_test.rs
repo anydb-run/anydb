@@ -90,7 +90,9 @@ fn if166_permit_exhaustion_and_post_admission_persist_hang_respect_100ms_deadlin
 
     let start_ns = try_now_ns().unwrap();
     let dl1 = Deadline::Ns(start_ns + 100_000_000);
-    let res_exhaust = n1.propose_with_deadline(b"blocked-by-permit".to_vec(), dl1).await;
+    let res_exhaust = n1
+      .propose_with_deadline(b"blocked-by-permit".to_vec(), dl1)
+      .await;
     assert_eq!(res_exhaust, Ok(ProposeOutcome::AdmissionTimedOut));
     assert!(try_now_ns().unwrap() >= start_ns + 100_000_000);
 
@@ -121,7 +123,9 @@ fn if166_permit_exhaustion_and_post_admission_persist_hang_respect_100ms_deadlin
 
     let start2_ns = try_now_ns().unwrap();
     let dl2 = Deadline::Ns(start2_ns + 100_000_000);
-    let res_hang = n2.propose_with_deadline(b"admitted-then-hang".to_vec(), dl2).await;
+    let res_hang = n2
+      .propose_with_deadline(b"admitted-then-hang".to_vec(), dl2)
+      .await;
     let (adm_key, adm_slot) = match res_hang {
       Ok(ProposeOutcome::PersistTimedOut { key, slot }) => (key, slot),
       other => panic!("expected PersistTimedOut with assigned key/slot, got {other:?}"),

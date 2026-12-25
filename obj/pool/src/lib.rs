@@ -19,8 +19,8 @@ pub use error::{PoolErr, PoolResult};
 pub use health::{DriveHealth, HealthCfg};
 pub use io::PutEcOpts;
 pub use pack::{
-  DEFAULT_PACK_TARGET_BYTES, MAX_PACK_TARGET_BYTES, MAX_PACKED_ITEM_BYTES,
-  MIN_PACKED_ITEM_BYTES, PackAccumulator, PackIndexCache,
+  DEFAULT_PACK_TARGET_BYTES, MAX_PACK_TARGET_BYTES, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,
+  PackAccumulator, PackIndexCache,
 };
 pub use types::{
   ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH,

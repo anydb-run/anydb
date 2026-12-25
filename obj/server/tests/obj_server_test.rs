@@ -100,7 +100,15 @@ async fn remote_rpc_and_local_short_circuit() {
     b"456789"
   );
   assert_eq!(remote.head(&key).await.unwrap().size_byte, 16);
-  assert_eq!(remote.list_page(&anydb_spi_obj::ListPageReq::prefix("sst/1/", 10)).await.unwrap().item_li.len(), 1);
+  assert_eq!(
+    remote
+      .list_page(&anydb_spi_obj::ListPageReq::prefix("sst/1/", 10))
+      .await
+      .unwrap()
+      .item_li
+      .len(),
+    1
+  );
   assert_eq!(
     remote.fence_epoch("shard-1", Epoch(5)).await.unwrap(),
     Epoch(5)
@@ -202,7 +210,14 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
       other => panic!("expected RpcErr::Status for tag {bad_tag}, got {other:?}"),
     }
   }
-  assert!(backing.list_page(&anydb_spi_obj::ListPageReq::prefix("", 100)).await.unwrap().item_li.is_empty());
+  assert!(
+    backing
+      .list_page(&anydb_spi_obj::ListPageReq::prefix("", 100))
+      .await
+      .unwrap()
+      .item_li
+      .is_empty()
+  );
 
   // Malformed status payloads must never decode silently to zero.
   for (code, msg) in [
@@ -558,9 +573,12 @@ async fn deferred_pool_slot_and_describe_drives_route_cleanly() {
   )
   .unwrap();
   let addr = ep.local_addr().unwrap();
-  let srv =
-    ObjRpcServer::new_multi_with_pool_handle(ep, vec![(d0.clone(), u0), (d1.clone(), u1)], pool_handle.clone())
-      .unwrap();
+  let srv = ObjRpcServer::new_multi_with_pool_handle(
+    ep,
+    vec![(d0.clone(), u0), (d1.clone(), u1)],
+    pool_handle.clone(),
+  )
+  .unwrap();
   let _srv_task = spawn_local(async move {
     let _ = srv.serve().await;
   });
@@ -604,8 +622,72 @@ async fn deferred_pool_slot_and_describe_drives_route_cleanly() {
   let desc_after = pool_cli.describe_drives().await.unwrap();
   assert!(desc_after.pool_ready);
 
-  pool_cli.put(&k, b"pool-val", PutCond::if_absent()).await.unwrap();
+  pool_cli
+    .put(&k, b"pool-val", PutCond::if_absent())
+    .await
+    .unwrap();
   assert_eq!(pool_store.get(&k).await.unwrap().data, b"pool-val");
   assert_eq!(d0.get(&k).await.unwrap().data, b"raw-0");
   assert_eq!(d1.get(&k).await.unwrap().data, b"raw-1");
+}
+
+#[hio::test]
+async fn put_stream_server_exits_on_stalled_client_deadline() {
+  use std::rc::Rc;
+
+  use anydb_obj_server::{M_PUT_STREAM, PutStreamInitMsg};
+  use hio::time::sleep;
+  use hio_rpc::{MsgKind, RpcFrame, encode_msg, read_frame, write_frame};
+
+  let backing = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = Rc::new(ObjRpcServer::new(ep, backing.clone()));
+  let srv_run = Rc::clone(&srv);
+  let _srv_task = spawn_local(async move {
+    let _ = srv_run.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn);
+  let mut stream = rpc.open_stream().unwrap();
+
+  let key = ObjKey::parse("stall/server-drop").unwrap();
+  let init_msg =
+    PutStreamInitMsg::from_drive_args(0, &key, &PutCond::if_absent(), 4096, 4, ChecksumAlg::Crc32c);
+  let payload = encode_msg(&init_msg).unwrap();
+  write_frame(
+    &mut stream,
+    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, M_PUT_STREAM, payload).with_timeout_ms(Some(80)),
+    false,
+  )
+  .await
+  .unwrap();
+
+  // Receive initial credit grant so server enters `handle_put_stream` read loop.
+  let credit = read_frame(&mut stream).await.unwrap().unwrap();
+  assert_eq!(credit.kind, MsgKind::StreamItem);
+  assert_eq!(srv.metrics().inflight_streams, 1);
+
+  // Stall client writes past deadline (80ms) without sending any chunks orFIN.
+  sleep(Duration::from_millis(220)).await;
+  assert_eq!(
+    srv.metrics().inflight_streams,
+    0,
+    "server stream handler must release inflight slot on stalled client deadline"
+  );
+  let err_frame = read_frame(&mut stream).await.unwrap().unwrap();
+  assert_eq!(err_frame.kind, MsgKind::RespErr);
+  assert!(matches!(backing.head(&key).await, Err(ObjErr::NotFound)));
 }

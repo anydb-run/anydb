@@ -8,7 +8,9 @@ use std::{
   time::Duration,
 };
 
-use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond};
+use anydb_spi_obj::{
+  ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+};
 use anydb_spi_type::Epoch;
 use ihash::{HashSet, HashSetExt, hash64};
 
@@ -625,7 +627,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         async move {
           if let Some(payload) = data {
             match store
-              .put(bkey, payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+              .put(
+                bkey,
+                payload,
+                PutCond::if_absent().with_codec(CodecKind::Raw),
+              )
               .await
             {
               Ok(_) => {}

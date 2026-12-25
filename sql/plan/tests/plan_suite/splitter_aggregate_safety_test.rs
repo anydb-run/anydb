@@ -4,7 +4,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, Error, PlanIr, PlanNode, Slot, SortKey,
-  opt::{LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, ScanPushdown, analyze_aggregate},
+  opt::{LocalExec, PartialAggKind, PushdownPlan, ScanPushdown, SplitterCtx, analyze_aggregate},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 

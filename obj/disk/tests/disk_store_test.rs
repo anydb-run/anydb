@@ -9,7 +9,9 @@ use std::{
 use anydb_obj_disk::{
   DiskCfg, DiskObjStore, SyncPolicy, probe_raw_or_dir, seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
-use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass, VolKind};
+use anydb_spi_obj::{
+  ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass, VolKind,
+};
 use anydb_spi_type::Epoch;
 use hio::{Runtime, spawn_local};
 
@@ -47,19 +49,29 @@ fn disk_store_crud_range_and_offset_zero_layout() {
       let key = ObjKey::parse(&format!("boundary/{len}")).unwrap();
       let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
       let meta = store
-        .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+        .put(
+          &key,
+          &payload,
+          PutCond::if_absent().with_codec(CodecKind::Raw),
+        )
         .await
         .unwrap();
       assert_eq!(meta.size_byte, len as u64);
       assert_eq!(store.get(&key).await.unwrap().data, payload);
 
       // Locate segment file and verify exact payload bytes live inside the active segment frame.
-      assert!(!dir.0.join("data").exists(), "legacy .aobj data dir must not exist");
+      assert!(
+        !dir.0.join("data").exists(),
+        "legacy .aobj data dir must not exist"
+      );
       let entry = store.catalog_entry(&key).await.unwrap().unwrap();
       let seg_raw = fs::read(dir.0.join("segments").join("seg_000000.dat")).unwrap();
       let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
       let payload_start = frame_abs + 48 + key.as_str().len();
-      assert_eq!(&seg_raw[payload_start..payload_start + len], payload.as_slice());
+      assert_eq!(
+        &seg_raw[payload_start..payload_start + len],
+        payload.as_slice()
+      );
     }
 
     let key = ObjKey::parse("sst/shard-1/0001.sst").unwrap();
@@ -84,7 +96,11 @@ fn disk_store_crud_range_and_offset_zero_layout() {
       .put(&key2, b"second", PutCond::overwrite())
       .await
       .unwrap();
-    let li = reopened.list_page(&anydb_spi_obj::ListPageReq::prefix("sst/shard-1/", 10)).await.unwrap().item_li;
+    let li = reopened
+      .list_page(&anydb_spi_obj::ListPageReq::prefix("sst/shard-1/", 10))
+      .await
+      .unwrap()
+      .item_li;
     assert_eq!(li.len(), 2);
     assert_eq!(li[0].key, key);
     assert_eq!(li[1].key, key2);
@@ -119,7 +135,10 @@ fn disk_store_detects_bitrot_and_truncation() {
     let orig = fs::read(&seg_path).unwrap();
     let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
     let payload_start = frame_abs + 48 + key.as_str().len();
-    assert_eq!(&orig[payload_start..payload_start + data.len()], data.as_slice());
+    assert_eq!(
+      &orig[payload_start..payload_start + data.len()],
+      data.as_slice()
+    );
 
     // Flip byte at payload offset 0.
     let mut raw = orig.clone();
@@ -147,12 +166,18 @@ fn disk_store_detects_bitrot_and_truncation() {
     raw[payload_start + data.len() - 1] ^= 0x01;
     raw[frame_abs + 16] ^= 0x01;
     fs::write(&seg_path, &raw).unwrap();
-    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+    assert!(matches!(
+      store.head(&key).await,
+      Err(ObjErr::Corrupt { .. })
+    ));
 
     // Truncate segment file before frame end.
     raw.truncate(frame_abs + 20);
     fs::write(&seg_path, &raw).unwrap();
-    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. } | ObjErr::Backend(_))));
+    assert!(matches!(
+      store.head(&key).await,
+      Err(ObjErr::Corrupt { .. } | ObjErr::Backend(_))
+    ));
   });
 }
 
@@ -222,14 +247,20 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
       .put(&wal, b"owner-v2", PutCond::fence("shard-9", Epoch(5)))
       .await
       .unwrap();
-    assert!(m1.version < m2.version, "same-epoch writes need distinct monotonic versions");
+    assert!(
+      m1.version < m2.version,
+      "same-epoch writes need distinct monotonic versions"
+    );
 
     let reopened = DiskObjStore::open(cfg).await.unwrap();
     let m3 = reopened
       .put(&wal, b"owner-v3", PutCond::fence("shard-9", Epoch(5)))
       .await
       .unwrap();
-    assert!(m2.version < m3.version, "version must not regress after reopen");
+    assert!(
+      m2.version < m3.version,
+      "version must not regress after reopen"
+    );
 
     // Concurrent IfVersion CAS race across 2 instances: exactly 1 wins.
     let cas_key = ObjKey::parse("cas/shared").unwrap();
@@ -255,10 +286,15 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     let ka_cas = cas_key.clone();
     let kb_cas = cas_key;
     let ver = init_meta.version;
-    let c1 = spawn_local(async move { a_cas.put(&ka_cas, b"v1-a", PutCond::if_version(ver)).await });
-    let c2 = spawn_local(async move { b_cas.put(&kb_cas, b"v1-b", PutCond::if_version(ver)).await });
+    let c1 =
+      spawn_local(async move { a_cas.put(&ka_cas, b"v1-a", PutCond::if_version(ver)).await });
+    let c2 =
+      spawn_local(async move { b_cas.put(&kb_cas, b"v1-b", PutCond::if_version(ver)).await });
     let (cr1, cr2) = (c1.await.unwrap(), c2.await.unwrap());
-    let cas_wins = [cr1.is_ok(), cr2.is_ok()].into_iter().filter(|x| *x).count();
+    let cas_wins = [cr1.is_ok(), cr2.is_ok()]
+      .into_iter()
+      .filter(|x| *x)
+      .count();
     assert_eq!(cas_wins, 1);
     assert!(matches!(
       (cr1, cr2),

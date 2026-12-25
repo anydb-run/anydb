@@ -225,9 +225,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         now,
       )
     {
-      if let Err(release_err) =
-        safe_point.delete_barrier(keyspace_id, data_reg.service_id(), now)
-      {
+      if let Err(release_err) = safe_point.delete_barrier(keyspace_id, data_reg.service_id(), now) {
         warn!("flashback data barrier released after sys arm failure: {release_err}");
       }
       return Err(err);
@@ -424,22 +422,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         return Err(Error::Timeout(kind));
       }
       barrier.renew_if_due()?;
-      let stale_li = scan_at_limit(
-        writer.backend,
-        &cursor,
-        end,
-        target_hlc,
-        writer.budget,
-      )
-      .await?;
-      let current_li = scan_at_limit(
-        writer.backend,
-        &cursor,
-        end,
-        current_hlc,
-        writer.budget,
-      )
-      .await?;
+      let stale_li = scan_at_limit(writer.backend, &cursor, end, target_hlc, writer.budget).await?;
+      let current_li =
+        scan_at_limit(writer.backend, &cursor, end, current_hlc, writer.budget).await?;
       let page_cap = match (
         stale_li.len() >= FLASHBACK_SCAN_PAGE as usize,
         current_li.len() >= FLASHBACK_SCAN_PAGE as usize,

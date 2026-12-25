@@ -11,9 +11,7 @@ use anydb_spi_type::{Datum, IndexId, TenantId};
 use crate::{
   domain::normalize_domain,
   error::{Error, Result},
-  model::{
-    CnameBaseRecord, CnameBaseRecordKey, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL,
-  },
+  model::{CnameBaseRecord, CnameBaseRecordKey, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL},
   platform::MailPlane,
 };
 
@@ -107,7 +105,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
     let shard = ShardKey::from_u64(tenant_id.get());
-    for row in self.scan_shard_rows::<CnameBaseRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<CnameBaseRecord>(&txn, &shard)
+      .await?
+    {
       if row.base_domain_norm == base_domain_norm {
         return Ok(Some(row));
       }

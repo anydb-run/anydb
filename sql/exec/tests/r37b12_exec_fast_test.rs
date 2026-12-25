@@ -6,7 +6,6 @@
 //! - `AggregateExec` single-integer/date hash aggregate fast path (`q18`-style)
 
 use std::{cell::RefCell, env, error, fs, path::PathBuf, process, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -15,6 +14,7 @@ use anydb_exec::{
   SpillManager, ValuesExec,
 };
 use anydb_expr::{BinaryOp, ExprNode, FuncId};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{AggFunc, ExprTy, PlanIr, Slot};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::Runtime;
@@ -36,8 +36,11 @@ fn values(ty_li: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKv
   Box::new(PhysExec::Values(ValuesExec::new(ty_li, row_li)))
 }
 
-async fn collect_rows(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, anydb_exec::Error> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+async fn collect_rows(
+  exec: &mut PhysExec<ScopedMemKvStore>,
+) -> Result<Vec<DataRow>, anydb_exec::Error> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -45,7 +48,11 @@ async fn collect_rows(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataR
   Ok(out)
 }
 
-fn make_bound(plan: &Rc<PlanIr>, expr: anydb_expr::ExprId, param_li: Vec<OwnedDatum>) -> ScalarExpr {
+fn make_bound(
+  plan: &Rc<PlanIr>,
+  expr: anydb_expr::ExprId,
+  param_li: Vec<OwnedDatum>,
+) -> ScalarExpr {
   let plan_ref = PlanIr::as_ref(plan);
   let scratch = Rc::new(RefCell::new(EvalScratch::new(&plan_ref)));
   ScalarExpr::Bound(Box::new(BoundScalar {
@@ -152,18 +159,18 @@ fn project_q9_nested_decimal_and_extract_year_dense_and_sparse() -> TestResult {
     ];
     let rows = vec![
       vec![
-        dec(10000, 2), // 100.00
-        dec(5, 2),     // 0.05
-        dec(2000, 2),  // 20.00
-        dec(200, 2),   // 2.00
+        dec(10000, 2),          // 100.00
+        dec(5, 2),              // 0.05
+        dec(2000, 2),           // 20.00
+        dec(200, 2),            // 2.00
         OwnedDatum::Date(9131), // 1995-01-01
         OwnedDatum::Text("keep-old".into()),
       ],
       vec![
-        dec(50000, 2), // 500.00
-        dec(10, 2),    // 0.10
-        dec(1000, 2),  // 10.00
-        dec(300, 2),   // 3.00
+        dec(50000, 2),           // 500.00
+        dec(10, 2),              // 0.10
+        dec(1000, 2),            // 10.00
+        dec(300, 2),             // 3.00
         OwnedDatum::Date(10227), // 1998-01-01
         OwnedDatum::Text("keep-new".into()),
       ],
@@ -192,7 +199,8 @@ fn project_q9_nested_decimal_and_extract_year_dense_and_sparse() -> TestResult {
       ],
       vec![SqlType::Numeric, SqlType::Numeric, SqlType::Text],
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = proj.next_chunk(&mut ctx).await?.ok_or("missing chunk")?;
     assert!(
       chunk.decimal128_lane(0).is_some(),
@@ -327,10 +335,7 @@ fn int_fast_agg_i64_i32_date_nulls_sparse_and_spill() -> TestResult {
       values(in_ty.clone(), rows.clone()),
       Predicate::Or(vec![
         Predicate::IsNull(ScalarExpr::Col(0)),
-        Predicate::Ne(
-          ScalarExpr::Col(0),
-          ScalarExpr::Const(OwnedDatum::Int8(5)),
-        ),
+        Predicate::Ne(ScalarExpr::Col(0), ScalarExpr::Const(OwnedDatum::Int8(5))),
       ]),
       in_ty.clone(),
     )));
@@ -416,8 +421,14 @@ fn int_fast_agg_i64_i32_date_nulls_sparse_and_spill() -> TestResult {
       _ => i32::MIN,
     });
     assert_eq!(dt_out.len(), 2);
-    assert_eq!(dt_out[0], vec![OwnedDatum::Date(10000), OwnedDatum::Int8(10)]);
-    assert_eq!(dt_out[1], vec![OwnedDatum::Date(10001), OwnedDatum::Int8(5)]);
+    assert_eq!(
+      dt_out[0],
+      vec![OwnedDatum::Date(10000), OwnedDatum::Int8(10)]
+    );
+    assert_eq!(
+      dt_out[1],
+      vec![OwnedDatum::Date(10001), OwnedDatum::Int8(5)]
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })
 }

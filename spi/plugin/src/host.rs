@@ -6,9 +6,7 @@ use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortToken;
 
 use crate::{
-  def::{
-    PluginFuncDef, PluginManifest, PluginOpDef, PluginScope, PluginSqlResult, PluginTypeDef,
-  },
+  def::{PluginFuncDef, PluginManifest, PluginOpDef, PluginScope, PluginSqlResult, PluginTypeDef},
   error::PluginResult,
 };
 
@@ -17,12 +15,8 @@ pub trait PluginHost {
   /// Executes an internal SQL statement under the active transaction and catalog context.
   ///
   /// `max_row == 0` means no row limit.
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    read_only: bool,
-    max_row: u64,
-  ) -> PluginResult<PluginSqlResult>;
+  fn exec_sql(&mut self, sql: &str, read_only: bool, max_row: u64)
+  -> PluginResult<PluginSqlResult>;
 
   /// Evaluates a scalar SQL expression using [`Self::exec_sql`].
   fn eval_expr(&mut self, expr_sql: &str) -> PluginResult<OwnedDatum> {

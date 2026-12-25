@@ -252,10 +252,7 @@ fn r10k12_gc_historical_epoch_does_not_abort_serializable_reader() -> TestResult
       let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       let (deleted, _) = gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
-      assert!(
-        deleted >= 1,
-        "historical epoch key must be reclaimed"
-      );
+      assert!(deleted >= 1, "historical epoch key must be reclaimed");
       assert!(raw_get(&client, &old_key).await?.is_none());
 
       if read_write {

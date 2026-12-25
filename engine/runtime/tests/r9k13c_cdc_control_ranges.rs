@@ -3,7 +3,6 @@
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, Tso};
-use anydb_spi_type::{DeadlineMs, KeyspaceCodec, KeyspaceId};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, AdvisoryKind, AdvisoryLockId, META_STREAM_END, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_DDL_JOB, SYS_DDL_LEASE, SYS_META_DB, SYS_NODE_LEASE, SYS_STATS,
@@ -12,11 +11,11 @@ use anydb_catalog::{
 };
 use anydb_cdc::{CdcPipeline, InvalidationKey};
 use anydb_rel_sys::TenantRow;
+use anydb_runtime::runtime::{coalesce_batch_invalidation_li, sys_meta_cfg};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr};
 use anydb_spi_rel::{RelRow, RowBuilder};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, TableId};
-use anydb_runtime::runtime::{coalesce_batch_invalidation_li, sys_meta_cfg};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId, TableId};
 use hio::Runtime;
 use hlc_clock::HlcTs;
 
@@ -272,12 +271,21 @@ fn rv6_01_tenant_control_events_flow_through_sys_meta_cfg_pipeline() -> TestResu
       }
     }
 
-    let revoke_key =
-      colocated_sys_row_key(org_revoke.get(), sys_table_id::TENANT, &org_revoke.get().to_be_bytes());
-    let delete_key =
-      colocated_sys_row_key(org_delete.get(), sys_table_id::TENANT, &org_delete.get().to_be_bytes());
-    let corrupt_key =
-      colocated_sys_row_key(org_corrupt.get(), sys_table_id::TENANT, &org_corrupt.get().to_be_bytes());
+    let revoke_key = colocated_sys_row_key(
+      org_revoke.get(),
+      sys_table_id::TENANT,
+      &org_revoke.get().to_be_bytes(),
+    );
+    let delete_key = colocated_sys_row_key(
+      org_delete.get(),
+      sys_table_id::TENANT,
+      &org_delete.get().to_be_bytes(),
+    );
+    let corrupt_key = colocated_sys_row_key(
+      org_corrupt.get(),
+      sys_table_id::TENANT,
+      &org_corrupt.get().to_be_bytes(),
+    );
     let non_coloc_principal = non_colocated_sys_row_key(sys_table_id::PRINCIPAL, b"p1");
 
     let all_li = vec![

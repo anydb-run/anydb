@@ -6,8 +6,8 @@ use std::{io, time::Instant};
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TSO_LOGICAL_BIT, TimeoutBudget,
-  TimeoutKind, Tso, tso_physical_ms,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TSO_LOGICAL_BIT,
+  TimeoutBudget, TimeoutKind, Tso, tso_physical_ms,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;

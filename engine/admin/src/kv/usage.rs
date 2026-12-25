@@ -15,7 +15,10 @@ use crate::{
     decode_usage_detail_map, decode_usage_manifest, encode_usage_detail_map, encode_usage_manifest,
   },
   error::{Error, Result},
-  key::{decode_rel_row, parse_rel_row_key, parse_usage_pub_manifest_key, schema_to_table_meta, usage_pub_manifest_key},
+  key::{
+    decode_rel_row, parse_rel_row_key, parse_usage_pub_manifest_key, schema_to_table_meta,
+    usage_pub_manifest_key,
+  },
   model::{
     AdminIdentity, DbReceipt, Page, UsageDetail, UsageDetailRow, UsageField, UsageManifest,
     UsageManifestRow, UsageReading,
@@ -138,7 +141,9 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let pk = Self::build_pub_key(org_id, month, engine, db_raw);
-    let mut txn = self.begin_rel(org_id.get(), UsagePubRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(org_id.get(), UsagePubRow::TABLE, budget)
+      .await?;
     if UsagePubRow::get(&txn, &pk)
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?
@@ -209,7 +214,9 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     let org_id = receipt.org_id;
     let db_raw = receipt.db_id.get();
     let pk = Self::build_pub_key(org_id, month, receipt.engine, db_raw);
-    let mut txn = self.begin_rel(org_id.get(), UsagePubRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(org_id.get(), UsagePubRow::TABLE, budget)
+      .await?;
     let existing = UsagePubRow::get(&txn, &pk)
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?;
@@ -249,9 +256,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
               ));
             }
           } else {
-            return Err(Error::Conflict(
-              "usage manifest mismatch at same timestamp",
-            ));
+            return Err(Error::Conflict("usage manifest mismatch at same timestamp"));
           }
         }
         if total.read_row_cnt < prev_usage.read_row_cnt
@@ -329,10 +334,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     }
   }
 
-  async fn get_usage_detail(
-    &self,
-    req: UsageDetailReq<'_>,
-  ) -> Result<Option<UsageManifestDetail>> {
+  async fn get_usage_detail(&self, req: UsageDetailReq<'_>) -> Result<Option<UsageManifestDetail>> {
     let UsageDetailReq {
       identity,
       org_id,
@@ -359,7 +361,11 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       .into_iter()
       .find(|(uid, _)| *uid == user_id.get())
       .map(|(_, d)| d);
-    match resolve_user(Some(manifest.view()), user_id.get(), detail.map(|d| d.view())) {
+    match resolve_user(
+      Some(manifest.view()),
+      user_id.get(),
+      detail.map(|d| d.view()),
+    ) {
       View::Missing => Ok(None),
       View::Pending => Ok(Some(UsageManifestDetail::Pending)),
       View::Confirmed(_) => detail
@@ -419,7 +425,11 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       let deadline = Self::budget_deadline(budget)?;
       let pair_li = self
         .control
-        .scan(&KvKeyRange::forward(cursor.clone(), end.clone(), chunk), Some(ts), deadline)
+        .scan(
+          &KvKeyRange::forward(cursor.clone(), end.clone(), chunk),
+          Some(ts),
+          deadline,
+        )
         .await
         .map_err(|err| Self::map_kv_err(err, budget))?;
       if pair_li.is_empty() {
@@ -520,7 +530,11 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
       let deadline = Self::budget_deadline(budget)?;
       let pair_li = self
         .control
-        .scan(&KvKeyRange::forward(cursor.clone(), end.clone(), chunk), Some(ts), deadline)
+        .scan(
+          &KvKeyRange::forward(cursor.clone(), end.clone(), chunk),
+          Some(ts),
+          deadline,
+        )
         .await
         .map_err(|err| Self::map_kv_err(err, budget))?;
       if pair_li.is_empty() {

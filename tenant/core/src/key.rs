@@ -1,18 +1,15 @@
 //! R03 `KvRelEngine` mounting, static-table helpers, and global allocator categories.
 
-use std::borrow::Cow;
-
 use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey, ResourceRow, TenantChildRow,
+  schema_to_table_meta as rel_schema_to_table_meta,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, PutMode, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes,
-  ShardKey, SpiRowCodec, TableMeta, TableSchema,
+  PutMode, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes, ShardKey, SpiRowCodec,
+  TableMeta, TableSchema,
 };
-use anydb_spi_type::{
-  DatabaseId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId, TenantId,
-};
+use anydb_spi_type::{RowCodec, RowScratch, TableId, TenantId};
 use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key, rel_table_range};
 
 use crate::error::{Error, Result};
@@ -57,39 +54,7 @@ pub(crate) fn alloc_category(category: &[u8]) -> u8 {
 
 /// Converts a static `TableSchema` into a `TableMeta` compatible with `KvRelEngine`.
 pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
+  rel_schema_to_table_meta(schema)
 }
 
 /// Creates a `KvRelEngine` with all 21 R03 static control-plane schemas mounted.

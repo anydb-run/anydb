@@ -349,10 +349,7 @@ impl<B: KvStore> SqlTxn<B> {
         .map(|pair| (pair.key, pair.val))
         .collect()
     } else if let Some(hlc) = self.read_hlc {
-      let pair_li = self
-        .backend
-        .scan(&range, Some(hlc), deadline)
-        .await?;
+      let pair_li = self.backend.scan(&range, Some(hlc), deadline).await?;
       pair_li
         .into_iter()
         .map(|pair| (pair.key, pair.val))

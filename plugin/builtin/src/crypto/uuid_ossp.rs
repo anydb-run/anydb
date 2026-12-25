@@ -13,28 +13,20 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
   arity_err,
   crypto::{Md5, Sha1},
-  datum_str,
-  plugin_err,
+  datum_str, plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginScalarDispatch,
-  PluginScope,
-  PluginVolatility,
-  PluginResult,
-  ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
+  PluginScalarDispatch, PluginScope, PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId, UuidBytes};
 use uuid::Uuid;
+
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.
 const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;
@@ -212,13 +204,7 @@ impl PgPlugin for UuidOsspPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(
-      UUID_OSSP_FUNC_LI,
-      &UUID_OSSP_PTR_LI,
-      name,
-      arg_li,
-      host,
-    )
+    invoke_scalar_by_table(UUID_OSSP_FUNC_LI, &UUID_OSSP_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(
@@ -274,7 +260,9 @@ fn now_100ns() -> u64 {
   // RFC 4122 v1 counts 100 ns intervals since the Gregorian epoch.
   let micro = SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .map_or(0_u64, |dur| u64::try_from(dur.as_micros()).unwrap_or(u64::MAX));
+    .map_or(0_u64, |dur| {
+      u64::try_from(dur.as_micros()).unwrap_or(u64::MAX)
+    });
   micro.saturating_mul(10).saturating_add(GREGORIAN_OFFSET)
 }
 

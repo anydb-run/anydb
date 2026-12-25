@@ -488,14 +488,7 @@ fn float8_comparison_matches_scalar_nan_order() {
     Some(f64::NAN),
     Some(f64::NEG_INFINITY),
   ]);
-  for constant in [
-    f64::NAN,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    0.0,
-    -0.0,
-    1.0,
-  ] {
+  for constant in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, 1.0] {
     for op in COMPARE_OP_LI {
       let node_li = [
         ExprNode::Column(0),
@@ -524,7 +517,11 @@ fn float8_comparison_matches_scalar_nan_order() {
 fn float4_comparison_rejects_lossy_constants() {
   let view = build_float4(&[Some(1.0), Some(16_777_216.0), Some(f32::INFINITY)]);
   let cases = [
-    (ExprNode::Float8(1.000_000_01), BinaryOp::Eq, Vec::<usize>::new()),
+    (
+      ExprNode::Float8(1.000_000_01),
+      BinaryOp::Eq,
+      Vec::<usize>::new(),
+    ),
     (ExprNode::Float8(1.000_000_01), BinaryOp::Lt, vec![0]),
     (ExprNode::Int4(16_777_217), BinaryOp::Eq, Vec::new()),
     (ExprNode::Int4(16_777_217), BinaryOp::Lt, vec![0, 1]),
@@ -542,7 +539,11 @@ fn float4_comparison_rejects_lossy_constants() {
     ];
     let ir = ExprIr::from_node_li(&node_li);
     if let Some(mask) = eval_batch_mask(&ir, ExprId(2), &view, &[]).expect("mask") {
-      assert_eq!(mask_to_rows(&mask, view.row_len()), expected, "float4 {op:?}");
+      assert_eq!(
+        mask_to_rows(&mask, view.row_len()),
+        expected,
+        "float4 {op:?}"
+      );
     }
     assert_eq!(scalar_selection(&node_li, &[], ExprId(2), &view), expected);
   }
@@ -635,8 +636,8 @@ fn owning_lane_projection_falls_back_without_writing() {
   ];
   let ir = ExprIr::from_node_li(&node_li);
   let mut sink = CountSink::default();
-  let handled =
-    eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink).expect("project");
+  let handled = eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink)
+    .expect("project");
   assert!(!handled);
   assert_eq!(sink.pushed, 0);
 }

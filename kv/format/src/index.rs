@@ -131,7 +131,9 @@ impl<'a> SstIndexRef<'a> {
     let key_arena_len = read_u32_le(raw, 24)? as usize;
 
     let mut pos = INDEX_HEADER_LEN;
-    let bo_end = pos.checked_add(block_offs_len).ok_or(FormatErr::Truncated)?;
+    let bo_end = pos
+      .checked_add(block_offs_len)
+      .ok_or(FormatErr::Truncated)?;
     let be_end = bo_end
       .checked_add(block_ends_len)
       .ok_or(FormatErr::Truncated)?;
@@ -154,8 +156,9 @@ impl<'a> SstIndexRef<'a> {
       )));
     }
 
-    let block_offs = EliasFanoRef::from_bytes(&raw[pos..bo_end])
-      .map_err(|e| FormatErr::InvalidBlock(format!("invalid block_offs eliasfano: {e:?}").into()))?;
+    let block_offs = EliasFanoRef::from_bytes(&raw[pos..bo_end]).map_err(|e| {
+      FormatErr::InvalidBlock(format!("invalid block_offs eliasfano: {e:?}").into())
+    })?;
     pos = bo_end;
     let block_ends = if contiguous {
       None
@@ -388,8 +391,9 @@ impl SstIndex {
       if let Some(last) = self.entry_li.last() {
         vals.push(last.handle.off + u64::from(last.handle.len));
       }
-      let ef = EliasFano::from_sorted(&vals)
-        .map_err(|e| FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into()))?;
+      let ef = EliasFano::from_sorted(&vals).map_err(|e| {
+        FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into())
+      })?;
       (ef.to_bytes(), Vec::new())
     } else {
       let mut starts = Vec::with_capacity(self.entry_li.len());
@@ -398,10 +402,12 @@ impl SstIndex {
         starts.push(entry.handle.off);
         ends.push(entry.handle.off + u64::from(entry.handle.len));
       }
-      let ef_s = EliasFano::from_sorted(&starts)
-        .map_err(|e| FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into()))?;
-      let ef_e = EliasFano::from_sorted(&ends)
-        .map_err(|e| FormatErr::InvalidBlock(format!("eliasfano block_ends failed: {e:?}").into()))?;
+      let ef_s = EliasFano::from_sorted(&starts).map_err(|e| {
+        FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into())
+      })?;
+      let ef_e = EliasFano::from_sorted(&ends).map_err(|e| {
+        FormatErr::InvalidBlock(format!("eliasfano block_ends failed: {e:?}").into())
+      })?;
       (ef_s.to_bytes(), ef_e.to_bytes())
     };
 

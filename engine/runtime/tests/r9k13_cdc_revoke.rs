@@ -174,7 +174,12 @@ fn resume_in_the_same_batch_keeps_an_earlier_revocation() {
 fn corrupt_tenant_row_payload_fails_closed_across_all_engines() {
   let org = OrgId::new(12);
   let ts = Tso::new(76);
-  let change = CdcChange::put(tenant_key(org), b"corrupt_srow_bytes".to_vec(), Tso::ZERO, ts);
+  let change = CdcChange::put(
+    tenant_key(org),
+    b"corrupt_srow_bytes".to_vec(),
+    Tso::ZERO,
+    ts,
+  );
   let expected_li: Vec<(InvalidationKey, Tso)> = EngineId::CORE
     .into_iter()
     .map(|engine| {
@@ -200,7 +205,15 @@ fn batch_coalesce_1000_tenant_rows_preserves_distinct_orgs() {
   let mut out = Vec::new();
   coalesce_batch_invalidation_li(&change_li, &mut out);
   assert_eq!(out.len(), 1000);
-  assert_eq!(out[0], (InvalidationKey::Org { org_id: OrgId::new(1) }, ts));
+  assert_eq!(
+    out[0],
+    (
+      InvalidationKey::Org {
+        org_id: OrgId::new(1)
+      },
+      ts
+    )
+  );
   assert_eq!(
     out[999],
     (

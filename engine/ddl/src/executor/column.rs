@@ -12,8 +12,8 @@ use anydb_index::compile_expr;
 use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::{
-  AddColumnJobReq, AddColumnReport, BackfillJob, DdlCall, DdlExecutor,
-  index::cleanup_budget, validate_column_li, validate_same_identity, validate_table,
+  AddColumnJobReq, AddColumnReport, BackfillJob, DdlCall, DdlExecutor, index::cleanup_budget,
+  validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
   error::{Error, Result, budget_deadline, hlc_to_tso_u64},
@@ -161,8 +161,13 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       let shard = self.queue.shard_of(meta.org_id.get());
       let job_opt = match expected_job_id {
         Some(job_id) => {
-          let Some(job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
-            let archived = self.find_archived_add_job(shard, meta, job_id, budget).await?;
+          let Some(job) = self
+            .find_active_add_job(shard, meta, job_id, budget)
+            .await?
+          else {
+            let archived = self
+              .find_archived_add_job(shard, meta, job_id, budget)
+              .await?;
             return match archived.map(|item| item.state) {
               Some(DdlJobState::Done) => Ok(next),
               Some(DdlJobState::Failed) => {
@@ -173,11 +178,17 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           };
           let spec = job.add_column_spec()?;
           if spec.column.col_id != col_id {
-            return Err(Error::InvalidJob("add column job targets a different column"));
+            return Err(Error::InvalidJob(
+              "add column job targets a different column",
+            ));
           }
           Some(job)
         }
-        None => self.find_active_add_job_for_col(shard, meta, col_id, budget).await?,
+        None => {
+          self
+            .find_active_add_job_for_col(shard, meta, col_id, budget)
+            .await?
+        }
       };
       set_column_state(&mut next, col_id, SchemaState::Public)?;
       self
@@ -203,7 +214,10 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   ) -> Result<AddColumnReport> {
     if let Some(req_id) = req.task_id {
       let shard = self.queue.shard_of(meta.org_id.get());
-      if let Some(job) = self.find_active_add_job(shard, meta, req_id, call.budget).await? {
+      if let Some(job) = self
+        .find_active_add_job(shard, meta, req_id, call.budget)
+        .await?
+      {
         let spec = job.add_column_spec()?;
         if !spec.matches_definition(&req.column, req.mode) {
           return Err(Error::InvalidJob(
@@ -212,7 +226,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         }
         return self.advance_add_column_job(meta, job, call, lease).await;
       }
-      let archived = self.find_archived_add_job(shard, meta, req_id, call.budget).await?;
+      let archived = self
+        .find_archived_add_job(shard, meta, req_id, call.budget)
+        .await?;
       return match archived.map(|item| item.state) {
         Some(DdlJobState::Done) => {
           let deadline = budget_deadline(call.budget)?;
@@ -230,9 +246,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
             state_li: Vec::new(),
           })
         }
-        Some(DdlJobState::Failed) => {
-          Err(Error::InvalidJob("add column job was already aborted"))
-        }
+        Some(DdlJobState::Failed) => Err(Error::InvalidJob("add column job was already aborted")),
         _ => Err(Error::InvalidJob("add column job not found")),
       };
     }
@@ -246,10 +260,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let start_ts = start_ts?;
     let (current, _ext_li) = current?;
     validate_same_identity(&current, meta)?;
-    if self.active_add_column_job(&current, budget).await?.is_some() {
-      return Err(Error::InvalidJob(
-        "table has an unfinished add column job",
-      ));
+    if self
+      .active_add_column_job(&current, budget)
+      .await?
+      .is_some()
+    {
+      return Err(Error::InvalidJob("table has an unfinished add column job"));
     }
     if current
       .column_li
@@ -318,10 +334,15 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     lease: &TableLease<'_, B>,
   ) -> Result<AddColumnReport> {
     let shard = self.queue.shard_of(meta.org_id.get());
-    if let Some(job) = self.find_active_add_job(shard, meta, job_id, call.budget).await? {
+    if let Some(job) = self
+      .find_active_add_job(shard, meta, job_id, call.budget)
+      .await?
+    {
       return self.advance_add_column_job(meta, job, call, lease).await;
     }
-    let archived = self.find_archived_add_job(shard, meta, job_id, call.budget).await?;
+    let archived = self
+      .find_archived_add_job(shard, meta, job_id, call.budget)
+      .await?;
     match archived.map(|item| item.state) {
       Some(DdlJobState::Done) => {
         let deadline = budget_deadline(call.budget)?;
@@ -428,8 +449,8 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       job.state = DdlJobState::Done;
       self.queue.archive(&job, lease, budget).await?;
     }
-    let backfill = (spec.mode.needs_barrier() && state == SchemaState::WriteReorg).then(|| {
-      BackfillJob {
+    let backfill =
+      (spec.mode.needs_barrier() && state == SchemaState::WriteReorg).then(|| BackfillJob {
         job_id: Some(spec.job_id),
         mode: spec.mode,
         table: next.clone(),
@@ -437,8 +458,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         handle_col: spec.handle_col,
         cursor: spec.cursor,
         applied_n: spec.applied_n,
-      }
-    });
+      });
     Ok(AddColumnReport {
       meta: next,
       commit_ts,
@@ -479,7 +499,11 @@ fn column_state_rank(state: SchemaState) -> u8 {
 }
 
 /// Moves one column to the next online phase.
-pub(super) fn set_column_state(meta: &mut TableMeta, col_id: ColId, state: SchemaState) -> Result<()> {
+pub(super) fn set_column_state(
+  meta: &mut TableMeta,
+  col_id: ColId,
+  state: SchemaState,
+) -> Result<()> {
   let column = meta
     .column_li
     .iter_mut()

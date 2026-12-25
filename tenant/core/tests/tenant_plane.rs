@@ -23,7 +23,9 @@ use anydb_spi_tenant::{
   MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, TenantAuthSpi,
   TenantDestroySpi, TriggerCtx, sys_table_id,
 };
-use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, RowCodec, RowScratch, TenantId};
+use anydb_spi_type::{
+  DeadlineMs, EngineId, EngineMask, PrincipalId, RowCodec, RowScratch, TenantId,
+};
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, RuleArgs,
   TenantMeta, TenantPlane, is_valid_route_slug, parse_tenant_route,
@@ -375,7 +377,11 @@ fn parent_freeze_is_one_put_and_blocks_all_descendants() {
       .poll_cdc(before_ts, 100, None)
       .await
       .expect("cdc delta");
-    assert_eq!(delta.event_li.len(), 1, "freeze must issue exactly one KV Put");
+    assert_eq!(
+      delta.event_li.len(),
+      1,
+      "freeze must issue exactly one KV Put"
+    );
     assert!(plane.cached_gate(parent).suspended);
     assert!(plane.cached_gate(child).suspended);
     assert!(plane.cached_gate(children[9_999]).suspended);
@@ -495,7 +501,12 @@ fn authentication_authorization_and_gate_policy() {
       )
       .await
       .expect("grant");
-    let reader_session = session(child, reader.principal_id, EngineId::S3, CapMask::from_raw(0b01));
+    let reader_session = session(
+      child,
+      reader.principal_id,
+      EngineId::S3,
+      CapMask::from_raw(0b01),
+    );
     let grant_only_session = session(child, reader.principal_id, EngineId::S3, CapMask::EMPTY);
     let resource_id = anydb_spi_type::ResourceId::new(resource.resource_id).expect("rid");
     assert!(
@@ -906,14 +917,16 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       .poll_cdc(before_ts, 10, None)
       .await
       .expect("cdc delta");
-    assert!(delta.event_li.is_empty(), "staging must not write directly to KV");
+    assert!(
+      delta.event_li.is_empty(),
+      "staging must not write directly to KV"
+    );
     let entries = outbox_entries(&sink);
     assert_eq!(entries.len(), 1);
     let (outbox_row_key, entry, env) = &entries[0];
     assert_eq!(
       outbox_row_key,
-      &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id)
-        .expect("outbox_key")
+      &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id).expect("outbox_key")
     );
     assert_eq!(env.origin_tenant_id, child.get());
     assert_eq!(env.runner_tenant_id, child.get());
@@ -1144,7 +1157,10 @@ fn atomic_five_item_bootstrap_idempotency_and_reset_root() {
       .await;
     assert!(matches!(dup, Err(Error::Conflict)));
 
-    let idempotent = plane.bootstrap_root(EngineMask::ALL).await.expect("idempotent");
+    let idempotent = plane
+      .bootstrap_root(EngineMask::ALL)
+      .await
+      .expect("idempotent");
     assert_eq!(idempotent.tenant_id, 1);
 
     plane
@@ -1169,7 +1185,12 @@ fn rel_cdc_gate_sync_under_1ms_and_stale_over_50ms_fail_closed() {
     let plane_b = TenantPlane::new(store).expect("plane b");
     plane_a.bootstrap_root(EngineMask::ALL).await.expect("root");
     let parent_meta = plane_a
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "parent-cdc", Some("parent-cdc"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "parent-cdc",
+        Some("parent-cdc"),
+      )
       .await
       .expect("parent");
     let parent = TenantId::new(parent_meta.tenant_id).expect("id");
@@ -1231,7 +1252,12 @@ fn tenant_destroy_spi_prepare_and_finish_cleans_tenant_data() {
     let plane = TenantPlane::new(store).expect("plane");
     plane.bootstrap_root(EngineMask::ALL).await.expect("root");
     let child_meta = plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "destroy-me", Some("destroy-me"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "destroy-me",
+        Some("destroy-me"),
+      )
       .await
       .expect("child");
     let child = TenantId::new(child_meta.tenant_id).expect("id");
@@ -1537,7 +1563,10 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
       .unwrap_err();
     assert!(matches!(unwarmed_err, ProtoErr::EmitFailed(_)));
 
-    cold.prepare_tenant(child).await.expect("prepare child on cold core");
+    cold
+      .prepare_tenant(child)
+      .await
+      .expect("prepare child on cold core");
     assert!(cold.has_rules(child, EngineId::SYS, true));
     assert!(cold.has_rules(child, EngineId::PG, false));
 
@@ -1550,11 +1579,15 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
       input: &sys_event,
     };
     assert_eq!(
-      hot.stage_in_txn(&mut hot_sink, &TriggerCtx::new(7), &req_sys).unwrap(),
+      hot
+        .stage_in_txn(&mut hot_sink, &TriggerCtx::new(7), &req_sys)
+        .unwrap(),
       1
     );
     assert_eq!(
-      cold.stage_in_txn(&mut cold_sink, &TriggerCtx::new(7), &req_sys).unwrap(),
+      cold
+        .stage_in_txn(&mut cold_sink, &TriggerCtx::new(7), &req_sys)
+        .unwrap(),
       1
     );
     let cold_entries = outbox_entries(&cold_sink);
@@ -1801,7 +1834,10 @@ impl KvStore for FaultKvStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -1865,7 +1901,13 @@ fn if22_create_tenant_and_outbox_event_commit_or_rollback_atomically() {
       .await
       .unwrap_err();
     assert!(matches!(err_put, Error::InvalidRow(_)));
-    assert!(plane.resolve_route_slug("fail-put").await.unwrap().is_none());
+    assert!(
+      plane
+        .resolve_route_slug("fail-put")
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(plane.children_of(TenantId::ROOT).await.unwrap().len(), 1);
     cfg.fail_outbox_put.set(false);
 
@@ -1881,13 +1923,24 @@ fn if22_create_tenant_and_outbox_event_commit_or_rollback_atomically() {
       .await
       .unwrap_err();
     assert!(matches!(err_commit, Error::Kv(KvErr::Unavailable(_))));
-    assert!(plane.resolve_route_slug("fail-commit").await.unwrap().is_none());
+    assert!(
+      plane
+        .resolve_route_slug("fail-commit")
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(plane.children_of(TenantId::ROOT).await.unwrap().len(), 1);
     cfg.fail_commit.set(false);
 
     // 3. Successful create_tenant atomically writes tenant + table 99 outbox row, readable after restart.
     let created = plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "atomic-ok", Some("atomic-ok"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "atomic-ok",
+        Some("atomic-ok"),
+      )
       .await
       .expect("atomic create");
     let created_id = TenantId::new(created.tenant_id).expect("created id");

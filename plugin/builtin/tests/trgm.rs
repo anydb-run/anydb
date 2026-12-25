@@ -1,16 +1,12 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
+use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{
-  LocalPluginCallCtx,
-  PluginRegistry,
-  array::SqlArrayRef,
-  err_sqlstate,
+  LocalPluginCallCtx, PluginRegistry, array::SqlArrayRef, err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedDatum, SqlType};
-
-use anydb_plugin::PgTrgmPlugin;
 
 const GUC_SIM: &str = "pg_trgm.similarity_threshold";
 const GUC_WORD: &str = "pg_trgm.word_similarity_threshold";
@@ -81,10 +77,7 @@ fn show_trgm_returns_text_array() {
   let OwnedDatum::Array(array) = datum else {
     panic!("expected text[]");
   };
-  assert_eq!(
-    SqlArrayRef::from_ref(array.as_view()).unwrap().len(),
-    4
-  );
+  assert_eq!(SqlArrayRef::from_ref(array.as_view()).unwrap().len(), 4);
 }
 
 #[test]

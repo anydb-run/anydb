@@ -77,7 +77,13 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_attempts: u32) -> OutboxI
       payload: b"{\"domain\":\"a.example\"}".to_vec(),
     },
     tenant_id: TenantId::new(7).expect("tenant"),
-    target_path: FnPath::parse_bundle(TenantId::new(7).unwrap(), "ops/cert", "/ops/cert/dispatch", None).unwrap(),
+    target_path: FnPath::parse_bundle(
+      TenantId::new(7).unwrap(),
+      "ops/cert",
+      "/ops/cert/dispatch",
+      None,
+    )
+    .unwrap(),
     is_alert_rule,
     next_attempt_ms: 1000,
     max_attempts,
@@ -97,7 +103,8 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       tenant_id: 7,
       scope: EventScope::SelfOnly,
       source_pattern: Box::from("pg/ops/cert/cert#insert"),
-      target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/dispatch", None).unwrap(),
+      target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/dispatch", None)
+        .unwrap(),
       is_alert_rule: false,
       max_attempts: 3,
       base_backoff_ms: 100,
@@ -142,7 +149,10 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_ok, &sample_item(20, false, 2))
     .unwrap();
-  tx_ok.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  tx_ok
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   let seen = Rc::new(RefCell::new(Vec::new()));
   let disp_ok = TriggerDispatcher::new(
@@ -164,7 +174,10 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_retry, &sample_item(3, false, 2))
     .unwrap();
-  tx_retry.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  tx_retry
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   let disp_retry = TriggerDispatcher::new(
     outbox.clone(),
@@ -202,7 +215,10 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_rej, &sample_item(5, false, 5))
     .unwrap();
-  tx_rej.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  tx_rej
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let disp_rej = TriggerDispatcher::new(
     outbox.clone(),
     MockInvoker {
@@ -223,7 +239,10 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_alert, &sample_item(4, true, 1))
     .unwrap();
-  tx_alert.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  tx_alert
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let ra = disp_retry.dispatch_once(1200, 10).await.unwrap();
   assert_eq!(ra.terminal_failed, 1);
   assert_eq!(ra.alert_loop_suppressed, 1);
@@ -289,7 +308,10 @@ fn if30_rule_router_matches_ancestor_subtree() {
 
   let grand_path = AncestorPath::from_slice(&[TenantId::ROOT, root, child, grand]).unwrap();
   let matched = router.match_event_path(&grand_path, true, "sys/tenant", "create");
-  assert_eq!(matched.iter().map(|r| r.rule_id).collect::<Vec<_>>(), vec![2]);
+  assert_eq!(
+    matched.iter().map(|r| r.rule_id).collect::<Vec<_>>(),
+    vec![2]
+  );
 
   // Non-system events never trigger Subtree rules even under an ancestor path.
   assert!(
@@ -324,7 +346,10 @@ async fn if64_exact_backoff_250ms_and_single_attempt_no_reschedule() {
   let mut txn = kv.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item2).unwrap();
   outbox.enqueue_in_txn(&mut txn, &item1).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   let seen = Rc::new(RefCell::new(Vec::new()));
   let disp = TriggerDispatcher::new(
@@ -363,7 +388,11 @@ async fn if64_exact_backoff_250ms_and_single_attempt_no_reschedule() {
   let err_prefix = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
   let err_end = prefix_upper(&err_prefix).unwrap();
   let err_rows = kv
-    .scan(&anydb_spi_kv::KeyRange::forward(err_prefix, err_end, 10), None, None)
+    .scan(
+      &anydb_spi_kv::KeyRange::forward(err_prefix, err_end, 10),
+      None,
+      None,
+    )
     .await
     .unwrap();
   assert_eq!(err_rows.len(), 2);

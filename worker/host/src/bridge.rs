@@ -1,24 +1,24 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use core::str;
-
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, schema_to_table_meta};
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond,
-  PutMatch,
+  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
 };
+use anydb_spi_rel::{RelStaticTable, RelTxn};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{DatabaseId, SchemaId};
 use anydb_spi_worker::{
   ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
   ObjOnlyIf, ObjPutOpt, WorkerErr, WorkerResult,
 };
+use anydb_store::KvRelEngine;
 use ihash::{HashSet, HashSetExt};
 
-/// Canonical key prefix for summary error records written by [`KvErrorSink`].
+/// Legacy prefix constant retained so tests can assert zero unescaped raw `sys/err/` writes.
 pub const ERROR_KEY_PREFIX: &str = "sys/err/";
 /// Internal key prefix storing R2 HTTP/custom metadata sidecars (`content_type` and `custom_meta`).
 const R2_META_PREFIX: &str = "~r2meta/";
-/// Binary format magic tag for persisted [`ObjR2Meta`] records.
-const R2_META_MAGIC: &[u8; 4] = b"R2M1";
 
 /// Key/value custom metadata pair stored alongside an object.
 pub type ObjMetaPair = (Box<str>, Box<str>);
@@ -32,95 +32,59 @@ pub struct ObjR2Meta {
   pub custom_meta: Vec<ObjMetaPair>,
 }
 
+#[derive(icode::Encode, icode::Decode)]
+struct WireR2Meta {
+  content_type: Option<String>,
+  custom_meta: Vec<(String, String)>,
+}
+
 impl ObjR2Meta {
   fn is_empty(&self) -> bool {
     self.content_type.is_none() && self.custom_meta.is_empty()
   }
 
   fn encode(&self) -> WorkerResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(R2_META_MAGIC);
-    match &self.content_type {
-      Some(ct) => {
-        buf.push(1);
-        push_len_prefixed(&mut buf, ct.as_bytes())?;
-      }
-      None => buf.push(0),
-    }
-    let pair_cnt = u32::try_from(self.custom_meta.len())
-      .map_err(|_| WorkerErr::Obj(Box::from("custom_meta count exceeds u32")))?;
-    buf.extend_from_slice(&pair_cnt.to_le_bytes());
-    for (k, v) in &self.custom_meta {
-      push_len_prefixed(&mut buf, k.as_bytes())?;
-      push_len_prefixed(&mut buf, v.as_bytes())?;
-    }
+    let wire = WireR2Meta {
+      content_type: self.content_type.as_deref().map(str::to_owned),
+      custom_meta: self
+        .custom_meta
+        .iter()
+        .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
+        .collect(),
+    };
+    let buf = icode::encode(&wire);
     if buf.len() > MAX_SMALL_OBJ_BYTE {
-      return Err(WorkerErr::Obj(Box::from("r2 metadata exceeds max object size")));
+      return Err(WorkerErr::Obj(Box::from(
+        "r2 metadata exceeds max object size",
+      )));
     }
     Ok(buf)
   }
 
   fn decode(raw: &[u8]) -> WorkerResult<Self> {
-    if raw.len() < 9 || &raw[..4] != R2_META_MAGIC {
-      return Err(WorkerErr::Obj(Box::from("corrupt r2 metadata header")));
+    if raw.len() > MAX_SMALL_OBJ_BYTE {
+      return Err(WorkerErr::Obj(Box::from(
+        "r2 metadata exceeds max object size",
+      )));
     }
-    let mut pos = 4_usize;
-    let has_ct = raw[pos];
-    pos += 1;
-    let content_type = match has_ct {
-      0 => None,
-      1 => Some(read_len_prefixed_str(raw, &mut pos)?),
-      _ => return Err(WorkerErr::Obj(Box::from("corrupt r2 content_type flag"))),
-    };
-    let pair_cnt = read_u32(raw, &mut pos)? as usize;
-    let mut custom_meta = Vec::with_capacity(pair_cnt.min(256));
-    for _ in 0..pair_cnt {
-      let k = read_len_prefixed_str(raw, &mut pos)?;
-      let v = read_len_prefixed_str(raw, &mut pos)?;
-      custom_meta.push((k, v));
-    }
-    if pos != raw.len() {
-      return Err(WorkerErr::Obj(Box::from("corrupt trailing r2 metadata bytes")));
-    }
+    let wire: WireR2Meta =
+      icode::decode(raw).map_err(|e| WorkerErr::Obj(format!("corrupt r2 metadata: {e}").into()))?;
     Ok(Self {
-      content_type,
-      custom_meta,
+      content_type: wire.content_type.map(String::into_boxed_str),
+      custom_meta: wire
+        .custom_meta
+        .into_iter()
+        .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
+        .collect(),
     })
   }
 }
 
-fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) -> WorkerResult<()> {
-  let len = u32::try_from(bytes.len())
-    .map_err(|_| WorkerErr::Obj(Box::from("metadata entry exceeds u32 length")))?;
-  buf.extend_from_slice(&len.to_le_bytes());
-  buf.extend_from_slice(bytes);
-  Ok(())
-}
-
-fn read_u32(raw: &[u8], pos: &mut usize) -> WorkerResult<u32> {
-  let end = pos.saturating_add(4);
-  let slice = raw
-    .get(*pos..end)
-    .ok_or_else(|| WorkerErr::Obj(Box::from("truncated r2 metadata integer")))?;
-  *pos = end;
-  Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_len_prefixed_str(raw: &[u8], pos: &mut usize) -> WorkerResult<Box<str>> {
-  let len = read_u32(raw, pos)? as usize;
-  let end = pos.saturating_add(len);
-  let slice = raw
-    .get(*pos..end)
-    .ok_or_else(|| WorkerErr::Obj(Box::from("truncated r2 metadata string")))?;
-  *pos = end;
-  let text = str::from_utf8(slice)
-    .map_err(|_| WorkerErr::Obj(Box::from("non-utf8 r2 metadata string")))?;
-  Ok(Box::from(text))
-}
-
 fn only_if_matches(meta: &ObjMeta, cond: ObjOnlyIf) -> bool {
   let match_ok = cond.etag_matches.is_none_or(|etag| meta.etag == etag);
-  let not_match_ok = cond.etag_does_not_match.is_none_or(|etag| meta.etag != etag);
+  let not_match_ok = cond
+    .etag_does_not_match
+    .is_none_or(|etag| meta.etag != etag);
   match_ok && not_match_ok
 }
 
@@ -234,6 +198,12 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     let mut deleted_idx_li = Vec::new();
     for (idx, raw) in key_li.iter().enumerate() {
       let obj_key = self.resolve_key(raw)?;
+      // Delete sidecar first so a failed sidecar removal cannot leave an orphaned `~r2meta/` row.
+      let sidecar_key = Self::sidecar_key(&obj_key)?;
+      match self.store.delete(&sidecar_key).await {
+        Ok(_) | Err(ObjErr::NotFound) => {}
+        Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+      }
       let existed = self
         .store
         .delete(&obj_key)
@@ -241,12 +211,6 @@ impl<S: ObjStore> ObjHostAdapter<S> {
         .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
       if existed {
         deleted_idx_li.push(idx);
-        let sidecar_key = Self::sidecar_key(&obj_key)?;
-        self
-          .store
-          .delete(&sidecar_key)
-          .await
-          .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
       }
     }
     Ok(deleted_idx_li)
@@ -371,17 +335,17 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     };
     let sidecar_key = Self::sidecar_key(&obj_key)?;
     if let Some(payload) = encoded_meta {
-      self
+      if let Err(err) = self
         .store
         .put(&sidecar_key, &payload, PutCond::overwrite())
         .await
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      {
+        // Compensate on sidecar failure so the main object and metadata never diverge silently.
+        let _ = self.store.delete(&obj_key).await;
+        return Err(WorkerErr::Obj(err.to_string().into()));
+      }
     } else if !is_if_absent {
-      let _ = self
-        .store
-        .delete(&sidecar_key)
-        .await
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      let _ = self.store.delete(&sidecar_key).await;
     }
     Ok(self.to_meta(meta))
   }
@@ -499,43 +463,71 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   }
 }
 
-/// Persists terminal worker/trigger failures under [`ERROR_KEY_PREFIX`] in `KvStore`.
-#[derive(Clone)]
-pub struct KvErrorSink<S> {
-  store: S,
-}
-
-impl<S: KvStore> KvErrorSink<S> {
-  /// Wraps a KV store handle used as the summary error table backing store.
-  pub fn new(store: S) -> Self {
-    Self { store }
+fn deterministic_err_code(code: &str) -> u16 {
+  match code {
+    "LOOP_DEPTH_EXCEEDED" => 1001,
+    "TIMEOUT" => 1002,
+    "EGRESS_DENIED" => 1003,
+    "IO" => 1004,
+    "HTTP_STATUS" | "HTTP_ERROR" => 1005,
+    "BAD_RESPONSE" => 1006,
+    "DB_ERROR" | "STORE_ERROR" => 1007,
+    "EXEC_FAILED" | "INVOCATION_FAILED" => 1008,
+    "REJECTED" | "RULE_REJECTED" => 1009,
+    "CRON_EXEC_FAILED" => 1010,
+    "CRON_EXEC_TIMEOUT" => 1011,
+    "BATCH_SHORT_REPLY" => 1012,
+    "RETRY_EXHAUSTED" => 1013,
+    other => 2000 + (ihash::hash64(other.as_bytes()) % u64::from(u16::MAX - 2000)) as u16,
   }
 }
 
-impl<S: KvStore> ErrorSink for KvErrorSink<S> {
+/// Persists terminal worker/trigger failures into the unified R03 `trigger_error` table (`8`).
+#[derive(Clone)]
+pub struct KvErrorSink<S> {
+  rel: KvRelEngine<S>,
+}
+
+impl<S: KvStore + Clone> KvErrorSink<S> {
+  /// Wraps a KV store handle used as the unified R03 `trigger_error` sink.
+  pub fn new(store: S) -> Self {
+    let rel = KvRelEngine::new(store);
+    rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
+    rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+    Self { rel }
+  }
+}
+
+impl<S: KvStore + Clone> ErrorSink for KvErrorSink<S> {
   async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
-    let key = format!(
-      "{ERROR_KEY_PREFIX}{}/{:020}/{:020}",
-      rec.tenant_id.get(), rec.ts.physical_ms, rec.event_id
-    )
-    .into_bytes();
-    let payload = format!(
-      "{}\t{}\t{}\t{}\t{}",
-      rec.event_id, rec.target_path, rec.err_code, rec.attempt, rec.err_msg
-    )
-    .into_bytes();
-    let item = WriteItem {
-      key,
-      op: WriteOp::Put(payload),
-      cond: WriteCond::None,
+    let row = TriggerErrorRecord {
+      error_id: rec.event_id,
+      tenant_id: rec.tenant_id.get(),
+      rule_id: 0,
+      event_id: rec.event_id,
+      hop_depth: 0,
+      code: deterministic_err_code(rec.err_code.as_ref()),
+      message: format!(
+        "{}: {} (attempt={})",
+        rec.err_code, rec.err_msg, rec.attempt
+      ),
+      occurred_ms: rec.ts.physical_ms,
     };
-    let fence = self
-      .store
-      .shard_fence(&item.key)
+    let mut txn = self
+      .rel
+      .begin(
+        rec.tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::TRIGGER_ERROR,
+      )
+      .await
       .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
-    self
-      .store
-      .write_batch(&[fence], &[item], None)
+    TriggerErrorRecord::put(&mut txn, &row)
+      .await
+      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
+    txn
+      .commit()
       .await
       .map(|_| ())
       .map_err(|e| WorkerErr::Db(e.to_string().into()))

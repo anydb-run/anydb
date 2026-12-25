@@ -388,12 +388,12 @@ fn like_insensitive_matches_ascii_unicode_and_alphabetic_escape() {
           ExprNode::Text(esc),
           call(FuncId::LikeInsensitive, &[ExprId(0), ExprId(1), ExprId(2)]),
         ];
-        eval(&node_li, &[ExprId(0), ExprId(1), ExprId(2)], ExprId(3)).map(
-          |datum| match datum.as_datum() {
+        eval(&node_li, &[ExprId(0), ExprId(1), ExprId(2)], ExprId(3)).map(|datum| {
+          match datum.as_datum() {
             Datum::Bool(flag) => flag,
             _ => false,
-          },
-        )
+          }
+        })
       }
     };
     assert_eq!(

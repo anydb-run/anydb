@@ -305,7 +305,13 @@ impl OpsCertDemo {
       bundle_map: Rc::clone(&bundle_map),
     };
     let owner_node = NodeId::new(1);
-    let cron_sched = ShardCronSched::new(DEMO_EPOCH, owner_node, cron_store, cron_target, err_sink.clone());
+    let cron_sched = ShardCronSched::new(
+      DEMO_EPOCH,
+      owner_node,
+      cron_store,
+      cron_target,
+      err_sink.clone(),
+    );
 
     let invoker = EngineTriggerInvoker {
       engine,

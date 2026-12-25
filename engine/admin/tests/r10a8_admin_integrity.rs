@@ -78,7 +78,13 @@ fn platform_identity(org_id: u64) -> AdminIdentity {
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    10,
+    false,
+    CAP_TENANT_ADMIN.union(CAP_VIEW),
+    false,
+  )
 }
 
 fn utc_ms(year: i16, month: i8, day: i8) -> u64 {
@@ -208,18 +214,36 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     users.sort_unstable();
     let feb_manifest = UsageManifest {
       name: "prod_db".to_owned(),
-      usage: Some(UsageReading::from_shares(&[
-        reading(utc_ms(2025, 2, 11), 101),
-        reading(utc_ms(2025, 2, 11), 201),
-      ]).expect("sum")),
+      usage: Some(
+        UsageReading::from_shares(&[
+          reading(utc_ms(2025, 2, 11), 101),
+          reading(utc_ms(2025, 2, 11), 201),
+        ])
+        .expect("sum"),
+      ),
       user_li: users.clone(),
       source: 1,
       revision: 1,
     };
     let mut detail_entries = vec![
-      (default_uid, UsageDetail { usage: reading(utc_ms(2025, 2, 11), 101) }),
-      (other_uid.get(), UsageDetail { usage: reading(utc_ms(2025, 2, 11), 201) }),
-      (999_u64, UsageDetail { usage: reading(utc_ms(2025, 2, 11), 999) }),
+      (
+        default_uid,
+        UsageDetail {
+          usage: reading(utc_ms(2025, 2, 11), 101),
+        },
+      ),
+      (
+        other_uid.get(),
+        UsageDetail {
+          usage: reading(utc_ms(2025, 2, 11), 201),
+        },
+      ),
+      (
+        999_u64,
+        UsageDetail {
+          usage: reading(utc_ms(2025, 2, 11), 999),
+        },
+      ),
     ];
     detail_entries.sort_by_key(|(uid, _)| *uid);
     raw_write_pub(
@@ -266,7 +290,9 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
         manifest: encode_usage_manifest(&pending).expect("pending"),
         detail: encode_usage_detail_map(&[(
           default_uid,
-          UsageDetail { usage: reading(utc_ms(2025, 2, 20), 1) },
+          UsageDetail {
+            usage: reading(utc_ms(2025, 2, 20), 1),
+          },
         )])
         .expect("pending detail"),
         published_ms: 0,
@@ -287,7 +313,11 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
       })
       .await
       .expect("scan feb");
-    assert_eq!(feb_page.item_li.len(), 2, "unlisted user detail must be filtered");
+    assert_eq!(
+      feb_page.item_li.len(),
+      2,
+      "unlisted user detail must be filtered"
+    );
     assert!(feb_page.item_li.iter().all(|row| row.month == 202502));
 
     let scan_before = trace.scan_call_cnt();
@@ -327,7 +357,9 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
         manifest: encode_usage_manifest(&feb_manifest).expect("manifest"),
         detail: encode_usage_detail_map(&[(
           default_uid,
-          UsageDetail { usage: reading(utc_ms(2025, 2, 25), 999) },
+          UsageDetail {
+            usage: reading(utc_ms(2025, 2, 25), 999),
+          },
         )])
         .expect("ahead detail"),
         published_ms: utc_ms(2025, 2, 11),
@@ -359,8 +391,14 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
     let client = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
-    let org_a = plane.org_ensure(&plat, 30, 10, budget()).await.expect("org a");
-    let org_b = plane.org_ensure(&plat, 30, 11, budget()).await.expect("org b");
+    let org_a = plane
+      .org_ensure(&plat, 30, 10, budget())
+      .await
+      .expect("org a");
+    let org_b = plane
+      .org_ensure(&plat, 30, 11, budget())
+      .await
+      .expect("org b");
     for org_id in [org_a, org_b] {
       assert!(
         plane

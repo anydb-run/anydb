@@ -4,10 +4,8 @@ use core::{fmt::Write, str::from_utf8};
 
 use anydb_base::{Datum, SqlType};
 
-use super::super::EvalCtx;
+use super::{super::EvalCtx, type_name};
 use crate::error::{CastPairData, Error, InvalidTextData, Result};
-
-use super::type_name;
 
 fn invalid_text(ty: &'static str, raw: &str) -> Error {
   Error::InvalidText(Box::new(InvalidTextData {
@@ -129,10 +127,7 @@ fn parse_pg_lsn_text(raw: &str) -> Option<u64> {
 }
 
 /// Casts a datum to `macaddr` (6-byte IEEE 802 MAC address stored in canonical lowercase text).
-pub(crate) fn cast_to_macaddr<'a>(
-  value: Datum<'a>,
-  ctx: &'a EvalCtx<'a>,
-) -> Result<Datum<'a>> {
+pub(crate) fn cast_to_macaddr<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let Datum::Text(raw) = value else {
     return Err(Error::InvalidCast(Box::new(CastPairData {
       from: type_name(value),
@@ -144,10 +139,7 @@ pub(crate) fn cast_to_macaddr<'a>(
 }
 
 /// Casts a datum to `macaddr8` (8-byte EUI-64 address stored in canonical lowercase text).
-pub(crate) fn cast_to_macaddr8<'a>(
-  value: Datum<'a>,
-  ctx: &'a EvalCtx<'a>,
-) -> Result<Datum<'a>> {
+pub(crate) fn cast_to_macaddr8<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let Datum::Text(raw) = value else {
     return Err(Error::InvalidCast(Box::new(CastPairData {
       from: type_name(value),

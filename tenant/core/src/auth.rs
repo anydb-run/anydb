@@ -238,7 +238,11 @@ impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
     .await
     .map_err(Into::into)
     .map_err(to_spi_err)?;
-    ptxn.rollback().await.map_err(Into::into).map_err(to_spi_err)?;
+    ptxn
+      .rollback()
+      .await
+      .map_err(Into::into)
+      .map_err(to_spi_err)?;
     let cred_li = self
       .credentials_of(tenant_id, principal.principal_id, req.engine_id)
       .await
@@ -282,11 +286,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     self.leases.borrow().scope_cnt()
   }
 
-  async fn renew_li(
-    &self,
-    deadline: Option<DeadlineMs>,
-    abort: &AbortToken,
-  ) -> SpiResult<usize> {
+  async fn renew_li(&self, deadline: Option<DeadlineMs>, abort: &AbortToken) -> SpiResult<usize> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     let ttl = self.lease_ttl_ms.get();
@@ -342,7 +342,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         Ok(None)
       };
     }
-    let Some(meta) = self.load_tenant_uncached(tenant_id).await.map_err(to_spi_err)? else {
+    let Some(meta) = self
+      .load_tenant_uncached(tenant_id)
+      .await
+      .map_err(to_spi_err)?
+    else {
       if self
         .load_retire_done_token(tenant_id)
         .await
@@ -403,14 +407,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   fn release_lease_inner(&self, lease: ConnLease) -> SpiResult<()> {
     let grace = self.grace_ms.get();
     let release_at = (grace > 0).then(|| self.lease_now_ms().saturating_add(grace));
-    if !self.leases.borrow_mut().release(lease.lease_id(), release_at) {
+    if !self
+      .leases
+      .borrow_mut()
+      .release(lease.lease_id(), release_at)
+    {
       return Err(SpiError::NotFound);
     }
     Ok(())
   }
 
   async fn resource_tenant(&self, resource_id: u64) -> Result<Option<TenantId>> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    let txn = self
+      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+      .await?;
     let row = GlobalRouteRow::get(
       &txn,
       &GlobalRouteRowKey {

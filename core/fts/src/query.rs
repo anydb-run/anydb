@@ -522,23 +522,32 @@ pub(crate) fn phrase_range_span(
   }
   let max_dist = u32::from(max_dist);
   let mut pos_li = Vec::new();
+  let mut right_idx = 0_usize;
+  let right_len = right.pos_li.len();
   for &left_pos in &left.pos_li {
     let left_start = left_pos.saturating_sub(left.width);
-    let hit = right.pos_li.iter().any(|&right_pos| {
-      let right_start = right_pos.saturating_sub(right.width);
-      if right_start >= left_pos {
-        right_start - left_pos <= max_dist
-      } else if ordered {
-        false
-      } else {
-        left_start.saturating_sub(right_pos) <= max_dist
+    if ordered {
+      while right_idx < right_len && right.pos_li[right_idx].saturating_sub(right.width) < left_pos
+      {
+        right_idx += 1;
       }
-    });
-    if hit {
-      pos_li.push(left_pos);
+      if right_idx < right_len
+        && right.pos_li[right_idx].saturating_sub(right.width) - left_pos <= max_dist
+      {
+        pos_li.push(left_pos);
+      }
+    } else {
+      while right_idx < right_len && left_start.saturating_sub(right.pos_li[right_idx]) > max_dist {
+        right_idx += 1;
+      }
+      if let Some(&right_pos) = right.pos_li.get(right_idx) {
+        let right_start = right_pos.saturating_sub(right.width);
+        if right_start < left_pos || right_start - left_pos <= max_dist {
+          pos_li.push(left_pos);
+        }
+      }
     }
   }
-  sort_dedup(&mut pos_li);
   let width = left.width.max(max_dist.saturating_add(right.width));
   SpanSet::from_sorted_pos(pos_li, width, false)
 }

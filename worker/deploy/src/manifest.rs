@@ -88,9 +88,7 @@ mod chunk_kind_serde {
     D: Deserializer<'de>,
   {
     let raw = String::deserialize(deserializer)?;
-    parse_chunk_kind(&raw).ok_or_else(|| {
-      D::Error::custom(format!("unknown chunk kind `{raw}`"))
-    })
+    parse_chunk_kind(&raw).ok_or_else(|| D::Error::custom(format!("unknown chunk kind `{raw}`")))
   }
 }
 

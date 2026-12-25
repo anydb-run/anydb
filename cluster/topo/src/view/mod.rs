@@ -16,7 +16,6 @@ use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, Shard
 use byte_ancestor::PrefixIndex;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeRing;
-
 pub use spi::map_topo_err;
 
 use crate::{
@@ -282,7 +281,13 @@ impl TopoView {
     roles: NodeRoleMask,
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
-    self.join_member_in_locality(id, incarnation, (Locality::default(), endpoint_li), roles, now_ms)
+    self.join_member_in_locality(
+      id,
+      incarnation,
+      (Locality::default(), endpoint_li),
+      roles,
+      now_ms,
+    )
   }
 
   /// Admits a new member or re-admits a `Down` member with explicit `(locality, endpoint_li)`.
@@ -342,15 +347,27 @@ impl TopoView {
     endpoint_li
       .validate()
       .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
-    let existing = self.member_map.get(&id).ok_or(TopoErr::MemberNotFound(id))?;
+    let existing = self
+      .member_map
+      .get(&id)
+      .ok_or(TopoErr::MemberNotFound(id))?;
     if incarnation != existing.incarnation {
-      return Err(TopoErr::StaleIncarnation { current: existing.incarnation, incoming: incarnation });
+      return Err(TopoErr::StaleIncarnation {
+        current: existing.incarnation,
+        incoming: incarnation,
+      });
     }
     if existing.state == MemberState::Down {
-      return Err(TopoErr::InvalidTransition { from: MemberState::Down, to: MemberState::Down });
+      return Err(TopoErr::InvalidTransition {
+        from: MemberState::Down,
+        to: MemberState::Down,
+      });
     }
     if self.ver != expected_ver {
-      return Err(TopoErr::StaleVer { current: self.ver, incoming: expected_ver });
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
     }
     if existing.endpoint_li == endpoint_li {
       return Ok(None);

@@ -188,7 +188,10 @@ fn run() -> ExitCode {
       run_service_loop(obj_conn.store(), &active_cfg, || {
         let _ = reload.notify_ready();
         if let Some(ready_path) = env::var_os("ANYDB_READY_FILE")
-          && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(ready_path)
+          && let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ready_path)
         {
           let _ = writeln!(file, "ready node={} seed={seed}", active_cfg.node_id);
         }

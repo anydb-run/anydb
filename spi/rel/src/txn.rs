@@ -56,8 +56,7 @@ pub trait RelTable {
   fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf>;
 
   /// Encodes the physical prefix key of one secondary or unique index entry within `shard`.
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>])
-  -> RelResult<KeyBuf>;
+  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf>;
 
   /// Returns the half-open key range covering every row of this table within `shard`.
   fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange>;

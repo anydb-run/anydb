@@ -3,7 +3,9 @@
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{ColId, TimeoutBudget};
-use anydb_catalog::{CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
+use anydb_catalog::{
+  CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key,
+};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_spi_type::DeadlineMs;
 use hio_sync::AbortToken;
@@ -28,7 +30,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   ) -> Result<Option<DdlJob>> {
     let deadline = budget_deadline(budget)?;
     let txn = self.backend.begin(deadline).await?;
-    let res = self.active_add_column_job_in_txn(&txn, meta, deadline).await;
+    let res = self
+      .active_add_column_job_in_txn(&txn, meta, deadline)
+      .await;
     let _ = txn.rollback().await;
     res
   }
@@ -81,8 +85,13 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       let (mut current, _ext_li) = self.read_current_latest(meta, budget).await?;
       validate_same_identity(&current, meta)?;
       let shard = self.queue.shard_of(meta.org_id.get());
-      let Some(mut job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
-        let archived = self.find_archived_add_job(shard, meta, job_id, budget).await?;
+      let Some(mut job) = self
+        .find_active_add_job(shard, meta, job_id, budget)
+        .await?
+      else {
+        let archived = self
+          .find_archived_add_job(shard, meta, job_id, budget)
+          .await?;
         return match archived.map(|item| item.state) {
           Some(DdlJobState::Failed) => Ok(current),
           Some(DdlJobState::Done) => Err(Error::InvalidJob("add column job already completed")),
@@ -193,7 +202,11 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           )
           .with_cond(WriteCond::IfPresent),
         );
-        mutation_li.extend(lease.fence_mutation_li(&txn, start_ts, true, budget).await?);
+        mutation_li.extend(
+          lease
+            .fence_mutation_li(&txn, start_ts, true, budget)
+            .await?,
+        );
         Ok((mutation_li, next, jobs, fence))
       }
       .await;
@@ -306,9 +319,11 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
     let history = self.queue.history(shard, budget).await?;
-    Ok(history
-      .into_iter()
-      .find(|job| job.job_id == job_id && is_table_add_job(job, meta)))
+    Ok(
+      history
+        .into_iter()
+        .find(|job| job.job_id == job_id && is_table_add_job(job, meta)),
+    )
   }
 
   /// Runs the drop-column chain while the table lock is held.

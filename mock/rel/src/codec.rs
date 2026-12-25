@@ -1,9 +1,7 @@
 //! Deterministic binary row, order-preserving index key, and FTS codecs for mocks.
 
-pub(crate) use anydb_spi_rel::{
-  extract_key_li, has_null_datum, has_null_owned, tokenize_text,
-};
 use anydb_spi_rel::{RelResult, decode_spi_row, encode_spi_row};
+pub(crate) use anydb_spi_rel::{extract_key_li, has_null_datum, has_null_owned, tokenize_text};
 use anydb_spi_type::{ColId, Datum, InetAddr, OwnedDatum};
 
 const KEY_TAG_NULL: u8 = 0;

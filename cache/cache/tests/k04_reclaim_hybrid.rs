@@ -17,8 +17,8 @@ use std::{
 };
 
 use hio_cache::{
-  AlwaysAdmit, BlockKey, BlockKind, CacheHint, HybridCache, HybridCfg, RangeLoader, RecoverMode,
-  RegionCache, RegionCfg, TinyLfuAdmit, WritePolicy,
+  AlwaysAdmit, BlockKey, BlockKind, CacheBytes, CacheHint, HybridCache, HybridCfg, RangeLoader,
+  RecoverMode, RegionCache, RegionCfg, TinyLfuAdmit, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 use hio_fs::{FixedBufPool, IoSched};
@@ -609,7 +609,9 @@ fn lazy_tombstone_remove_skips_invalidated_queued_writes() {
     let cfg = RegionCfg::new("/k04_tombstone", 4, 2 * 1024 * 1024)
       .with_direct(false)
       .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg).await.expect("open");
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
     let loader = GatedLoader::new(true, 128);
     let cache = HybridCache::with_cfg(
       HybridCfg::new(0)
@@ -650,5 +652,176 @@ fn lazy_tombstone_remove_skips_invalidated_queued_writes() {
         .is_some(),
       "non-invalidated queued key must be flushed to disk"
     );
+  });
+}
+
+#[test]
+fn singleflight_follower_returns_replaced_new_val_after_midflight_replace() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_sf_replace", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg).await.expect("open");
+    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let key = mk_key(9, 0, 128);
+    let old_val = vec![0x11_u8; 128];
+    let new_val = vec![0x99_u8; 128];
+
+    let gate = Rc::new(RefCell::new(Gate {
+      open: false,
+      wakers: Vec::new(),
+    }));
+    let cache_a = cache.clone();
+    let gate_a = Rc::clone(&gate);
+    let old_a = old_val.clone();
+    let task_a = spawn_local(async move {
+      cache_a
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || {
+            let g = Rc::clone(&gate_a);
+            let v = old_a.clone();
+            async move {
+              GateFut(g).await;
+              Ok(CacheBytes::Slice(Rc::from(v)))
+            }
+          },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    yield_now().await;
+    assert!(cache.has_active_flight(key));
+
+    let cache_b = cache.clone();
+    let task_b = spawn_local(async move {
+      cache_b
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || async move { Err::<CacheBytes, Box<str>>(Box::from("follower must hit replaced cache")) },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    yield_now().await;
+
+    cache.replace_admitted_bytes(key, CacheBytes::Slice(Rc::from(new_val.clone())), CacheHint::Normal);
+
+    {
+      let mut g = gate.borrow_mut();
+      g.open = true;
+      for w in take(&mut g.wakers) {
+        w.wake();
+      }
+    }
+
+    let got_a = task_a.await.expect("join A").expect("load A");
+    assert_eq!(got_a.as_slice(), old_val.as_slice());
+    let got_b = task_b.await.expect("join B").expect("load B");
+    assert_eq!(
+      got_b.as_slice(),
+      new_val.as_slice(),
+      "follower must observe NEW_VAL instead of stale OLD_VAL"
+    );
+    let cached = cache
+      .get_cached_bytes(key, CacheHint::Normal)
+      .await
+      .expect("cached")
+      .expect("present");
+    assert_eq!(cached.as_slice(), new_val.as_slice());
+  });
+}
+
+#[test]
+fn singleflight_follower_reloads_fresh_val_after_midflight_invalidate() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_sf_inv", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let key = mk_key(10, 0, 128);
+    let old_val = vec![0x22_u8; 128];
+    let fresh_val = vec![0x77_u8; 128];
+
+    let gate = Rc::new(RefCell::new(Gate {
+      open: false,
+      wakers: Vec::new(),
+    }));
+    let cache_a = cache.clone();
+    let gate_a = Rc::clone(&gate);
+    let old_a = old_val.clone();
+    let task_a = spawn_local(async move {
+      cache_a
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || {
+            let g = Rc::clone(&gate_a);
+            let v = old_a.clone();
+            async move {
+              GateFut(g).await;
+              Ok(CacheBytes::Slice(Rc::from(v)))
+            }
+          },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    yield_now().await;
+
+    let cache_b = cache.clone();
+    let fresh_b = fresh_val.clone();
+    let task_b = spawn_local(async move {
+      cache_b
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || {
+            let v = fresh_b.clone();
+            async move { Ok(CacheBytes::Slice(Rc::from(v))) }
+          },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    yield_now().await;
+
+    let _ = cache.invalidate(key);
+
+    {
+      let mut g = gate.borrow_mut();
+      g.open = true;
+      for w in take(&mut g.wakers) {
+        w.wake();
+      }
+    }
+
+    let got_a = task_a.await.expect("join A").expect("load A");
+    assert_eq!(got_a.as_slice(), old_val.as_slice());
+    let got_b = task_b.await.expect("join B").expect("load B");
+    assert_eq!(
+      got_b.as_slice(),
+      fresh_val.as_slice(),
+      "follower after invalidate must re-load fresh generation instead of returning stale OLD_VAL"
+    );
+    let cached = cache
+      .get_cached_bytes(key, CacheHint::Normal)
+      .await
+      .expect("cached")
+      .expect("present");
+    assert_eq!(cached.as_slice(), fresh_val.as_slice());
   });
 }

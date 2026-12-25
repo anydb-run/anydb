@@ -20,8 +20,8 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_consensus::{
   CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
   lease_sm::{
-    LeaseCmd, PendingHandoff, ServiceableLease, ShardAuthEntry,
-    codec::encode_snapshot_entries, decode_cmd, encode_cmd,
+    LeaseCmd, PendingHandoff, ServiceableLease, ShardAuthEntry, codec::encode_snapshot_entries,
+    decode_cmd, encode_cmd,
   },
 };
 use anydb_kv_format::WalOp;
@@ -55,10 +55,7 @@ fn next_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!(
-    "anydb-if16x-{tag}-{}-{nonce}-{seq}",
-    process::id()
-  ));
+  let dir = env::temp_dir().join(format!("anydb-if16x-{tag}-{}-{nonce}-{seq}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
   dir
@@ -241,15 +238,35 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     };
     let clock_a = Rc::new(Cell::new(start_a));
     let clock_b = Rc::new(Cell::new(start_b));
-    let (dir_a, mgr_a) = make_mgr("skew-a", NodeId(1), TTL_MS, obj.clone(), Rc::clone(&clock_a)).await;
-    let (dir_b, mgr_b) = make_mgr("skew-b", NodeId(2), TTL_MS, obj.clone(), Rc::clone(&clock_b)).await;
+    let (dir_a, mgr_a) = make_mgr(
+      "skew-a",
+      NodeId(1),
+      TTL_MS,
+      obj.clone(),
+      Rc::clone(&clock_a),
+    )
+    .await;
+    let (dir_b, mgr_b) = make_mgr(
+      "skew-b",
+      NodeId(2),
+      TTL_MS,
+      obj.clone(),
+      Rc::clone(&clock_b),
+    )
+    .await;
 
-    let mut c_a = ShardLeaseClient::new(Rc::clone(&mgr_a), SharedWitnessDriver(Rc::clone(&wnodes[0])))
-      .with_event_notify(wnodes[0].event_notify())
-      .with_quorum_timeout(Duration::from_millis(300));
-    let mut c_b = ShardLeaseClient::new(Rc::clone(&mgr_b), SharedWitnessDriver(Rc::clone(&wnodes[1])))
-      .with_event_notify(wnodes[1].event_notify())
-      .with_quorum_timeout(Duration::from_millis(300));
+    let mut c_a = ShardLeaseClient::new(
+      Rc::clone(&mgr_a),
+      SharedWitnessDriver(Rc::clone(&wnodes[0])),
+    )
+    .with_event_notify(wnodes[0].event_notify())
+    .with_quorum_timeout(Duration::from_millis(300));
+    let mut c_b = ShardLeaseClient::new(
+      Rc::clone(&mgr_b),
+      SharedWitnessDriver(Rc::clone(&wnodes[1])),
+    )
+    .with_event_notify(wnodes[1].event_notify())
+    .with_quorum_timeout(Duration::from_millis(300));
 
     let shard = ShardId(61);
     let g_a1 = c_a.acquire(shard).await.unwrap();
@@ -258,7 +275,10 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     eng_a.flush_wal().await.unwrap();
 
     // Sync c_b so it observes A's lease under its 24h-skewed local clock, then compact & restart node 2.
-    assert!(matches!(c_b.acquire(shard).await, Err(DriverErr::NotLeader { .. })));
+    assert!(matches!(
+      c_b.acquire(shard).await,
+      Err(DriverErr::NotLeader { .. })
+    ));
     c_b.compact_log().await.unwrap();
 
     // Advance both clocks by 400ms (< 500ms TTL): competing takeover MUST fail (0 successes).
@@ -281,17 +301,30 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     drop(old_w2);
     wnodes[1] = Rc::new(start_witness(members[1], &members, logs[1].reboot()).await);
     wire_witnesses(&wnodes, &members);
-    let (dir_b2, mgr_b2) = make_mgr("skew-b2", NodeId(2), TTL_MS, obj.clone(), Rc::clone(&clock_b)).await;
-    let mut c_b2 = ShardLeaseClient::new(Rc::clone(&mgr_b2), SharedWitnessDriver(Rc::clone(&wnodes[1])))
-      .with_event_notify(wnodes[1].event_notify())
-      .with_quorum_timeout(Duration::from_millis(300));
+    let (dir_b2, mgr_b2) = make_mgr(
+      "skew-b2",
+      NodeId(2),
+      TTL_MS,
+      obj.clone(),
+      Rc::clone(&clock_b),
+    )
+    .await;
+    let mut c_b2 = ShardLeaseClient::new(
+      Rc::clone(&mgr_b2),
+      SharedWitnessDriver(Rc::clone(&wnodes[1])),
+    )
+    .with_event_notify(wnodes[1].event_notify())
+    .with_quorum_timeout(Duration::from_millis(300));
     // Drain recovered snapshot immediately upon reboot so full ttl_ms countdown starts at reboot time.
     assert!(c_b2.authoritative_view(shard).unwrap().is_some());
 
     // Advance 400ms after snapshot restore (< 500ms full ttl_ms): still 0 takeovers!
     clock_a.set(clock_a.get() + 400);
     clock_b.set(clock_b.get() + 400);
-    assert!(matches!(c_b2.acquire(shard).await, Err(DriverErr::NotLeader { .. })));
+    assert!(matches!(
+      c_b2.acquire(shard).await,
+      Err(DriverErr::NotLeader { .. })
+    ));
     assert_eq!(c_a.renew(g_a1).await, Err(DriverErr::NoQuorum));
 
     // Advance past remaining 100ms (+20ms) after snapshot restore: B takes over once with strictly higher epoch!
@@ -319,7 +352,10 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     let eng_b = mgr_b2.engine_live(shard).unwrap();
     assert_eq!(eng_b.get(b"k").await.unwrap(), Some(b"from-a".to_vec()));
     set_isolated(&wnodes, &members, members[0], false);
-    assert!(matches!(c_a.verify(g_a1).await, Err(DriverErr::StaleEpoch { .. })));
+    assert!(matches!(
+      c_a.verify(g_a1).await,
+      Err(DriverErr::StaleEpoch { .. })
+    ));
 
     drop(c_a);
     drop(c_b2);
@@ -375,11 +411,14 @@ impl ConsensusDriver for ScriptedConsensusDriver {
       origin: NodeId(1),
       seq: s,
     };
-    self.events.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
-      slot,
-      key,
-      payload: payload.to_vec(),
-    }));
+    self
+      .events
+      .borrow_mut()
+      .push_back(ConsensusEvent::Commit(CommittedEntry {
+        slot,
+        key,
+        payload: payload.to_vec(),
+      }));
     Ok(ProposalTicket { key, slot })
   }
 
@@ -393,7 +432,9 @@ impl ConsensusDriver for ScriptedConsensusDriver {
   }
 
   async fn compact_through(&mut self, _through: Slot, _state_byte: &[u8]) -> DriverResult<()> {
-    self.compact_cnt.set(self.compact_cnt.get().saturating_add(1));
+    self
+      .compact_cnt
+      .set(self.compact_cnt.get().saturating_add(1));
     Ok(())
   }
 
@@ -410,7 +451,14 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   let clock_ms = Rc::new(Cell::new(1_000_u64));
 
   // 1. IF160: non-zero initial slot without snapshot -> 0 Barrier successes, 0 snapshots.
-  let (d1, mgr1) = make_mgr("if160-init", NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
+  let (d1, mgr1) = make_mgr(
+    "if160-init",
+    NodeId(1),
+    500,
+    obj.clone(),
+    Rc::clone(&clock_ms),
+  )
+  .await;
   let drv1 = ScriptedConsensusDriver::new();
   drv1.next_slot.set(1);
   let compact_cnt1 = Rc::clone(&drv1.compact_cnt);
@@ -421,7 +469,14 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   assert_eq!(compact_cnt1.get(), 0);
 
   // 2. IF160: skipped slot after valid slot 0 (slot 0 -> slot 2) -> 0 Barrier, 0 snapshots.
-  let (d2, mgr2) = make_mgr("if160-gap", NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
+  let (d2, mgr2) = make_mgr(
+    "if160-gap",
+    NodeId(1),
+    500,
+    obj.clone(),
+    Rc::clone(&clock_ms),
+  )
+  .await;
   let drv2 = ScriptedConsensusDriver::new();
   let compact_cnt2 = Rc::clone(&drv2.compact_cnt);
   let cli2 = ShardLeaseClient::new(mgr2, drv2);
@@ -434,35 +489,53 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   let drv2b = ScriptedConsensusDriver::new();
   let ev2b = Rc::clone(&drv2b.events);
   let cc2b = Rc::clone(&drv2b.compact_cnt);
-  let (_, mgr2b) = make_mgr("if160-gap2", NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
+  let (_, mgr2b) = make_mgr(
+    "if160-gap2",
+    NodeId(1),
+    500,
+    obj.clone(),
+    Rc::clone(&clock_ms),
+  )
+  .await;
   let cli2b = ShardLeaseClient::new(mgr2b, drv2b);
   cli2b.authoritative_sync_view(ShardId(2)).await.unwrap();
-  ev2b.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
-    slot: Slot(2),
-    key: ValueKey {
-      origin: NodeId(1),
-      seq: 99,
-    },
-    payload: vec![b'L', b'C', 5],
-  }));
+  ev2b
+    .borrow_mut()
+    .push_back(ConsensusEvent::Commit(CommittedEntry {
+      slot: Slot(2),
+      key: ValueKey {
+        origin: NodeId(1),
+        seq: 99,
+      },
+      payload: vec![b'L', b'C', 5],
+    }));
   assert!(cli2b.authoritative_view(ShardId(2)).is_err());
   assert!(cli2b.authoritative_sync_view(ShardId(2)).await.is_err());
   assert!(cli2b.compact_log().await.is_err());
   assert_eq!(cc2b.get(), 0);
 
   // 3. IF160: 2050 contiguous commits replay cleanly without skipping slots.
-  let (d3, mgr3) = make_mgr("if160-2050", NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
+  let (d3, mgr3) = make_mgr(
+    "if160-2050",
+    NodeId(1),
+    500,
+    obj.clone(),
+    Rc::clone(&clock_ms),
+  )
+  .await;
   let drv3 = ScriptedConsensusDriver::new();
   let ev3 = Rc::clone(&drv3.events);
   for slot in 0..2050_u64 {
-    ev3.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
-      slot: Slot(slot),
-      key: ValueKey {
-        origin: NodeId(1),
-        seq: slot + 1,
-      },
-      payload: encode_cmd(LeaseCmd::Barrier),
-    }));
+    ev3
+      .borrow_mut()
+      .push_back(ConsensusEvent::Commit(CommittedEntry {
+        slot: Slot(slot),
+        key: ValueKey {
+          origin: NodeId(1),
+          seq: slot + 1,
+        },
+        payload: encode_cmd(LeaseCmd::Barrier),
+      }));
   }
   drv3.next_slot.set(2050);
   let cli3 = ShardLeaseClient::new(mgr3, drv3);
@@ -503,13 +576,26 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
     },
   )]);
 
-  for (idx, bad_bytes) in [dup_snap, both_snap, bad_epoch_snap].into_iter().enumerate() {
-    let (ds, mgr_s) = make_mgr(&format!("if168-{idx}"), NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
+  for (idx, bad_bytes) in [dup_snap, both_snap, bad_epoch_snap]
+    .into_iter()
+    .enumerate()
+  {
+    let (ds, mgr_s) = make_mgr(
+      &format!("if168-{idx}"),
+      NodeId(1),
+      500,
+      obj.clone(),
+      Rc::clone(&clock_ms),
+    )
+    .await;
     let drv_s = ScriptedConsensusDriver::new();
-    drv_s.events.borrow_mut().push_back(ConsensusEvent::Snapshot {
-      through: Slot(5),
-      state_byte: bad_bytes,
-    });
+    drv_s
+      .events
+      .borrow_mut()
+      .push_back(ConsensusEvent::Snapshot {
+        through: Slot(5),
+        state_byte: bad_bytes,
+      });
     let cli_s = ShardLeaseClient::new(mgr_s, drv_s);
     assert!(cli_s.authoritative_view(ShardId(7)).is_err());
     assert!(cli_s.authoritative_sync_view(ShardId(7)).await.is_err());
@@ -546,11 +632,18 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
           expected_gen: 1,
           elapsed_ms: 600,
         });
-        self.inner.events.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
-          slot,
-          key: ValueKey { origin: NodeId(2), seq: 1 },
-          payload: p,
-        }));
+        self
+          .inner
+          .events
+          .borrow_mut()
+          .push_back(ConsensusEvent::Commit(CommittedEntry {
+            slot,
+            key: ValueKey {
+              origin: NodeId(2),
+              seq: 1,
+            },
+            payload: p,
+          }));
       }
       if self.inject_after_renew.get() && matches!(decoded, Some(LeaseCmd::Renew { .. })) {
         self.inject_after_renew.set(false);
@@ -562,11 +655,18 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
           epoch: 1,
           seq: 2,
         });
-        self.inner.events.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
-          slot,
-          key: ValueKey { origin: NodeId(1), seq: 99 },
-          payload: p,
-        }));
+        self
+          .inner
+          .events
+          .borrow_mut()
+          .push_back(ConsensusEvent::Commit(CommittedEntry {
+            slot,
+            key: ValueKey {
+              origin: NodeId(1),
+              seq: 99,
+            },
+            payload: p,
+          }));
       }
       Ok(ticket)
     }
@@ -587,7 +687,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
       self.inner.fence();
     }
 
-  fn is_fenced(&self) -> bool {
+    fn is_fenced(&self) -> bool {
       self.inner.is_fenced()
     }
   }
@@ -622,7 +722,10 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
       advance_clock: Some((Rc::clone(&clk5b), 600)),
     },
   );
-  assert_eq!(cli5b.acquire(ShardId(10)).await, Err(DriverErr::LeaseExpired));
+  assert_eq!(
+    cli5b.acquire(ShardId(10)).await,
+    Err(DriverErr::LeaseExpired)
+  );
   assert_eq!(cli5b.published_serviceable_cnt(), 0);
   assert!(mgr5b.lease(ShardId(10)).is_none());
 
@@ -750,10 +853,7 @@ fn if166_if167_controlled_deadline_and_10k_mutex_cancel_stress() {
         self.1.is_fenced()
       }
     }
-    let cli2 = Rc::new(ShardLeaseClient::new(
-      mgr2,
-      AutoCluster(cluster, drv2),
-    ));
+    let cli2 = Rc::new(ShardLeaseClient::new(mgr2, AutoCluster(cluster, drv2)));
     for _ in 0..10_000_usize {
       let a = Rc::clone(&cli2);
       let b = Rc::clone(&cli2);

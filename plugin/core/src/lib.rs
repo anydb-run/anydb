@@ -27,7 +27,9 @@ pub use def::{
 };
 pub use host::{LocalPluginCallCtx, PluginAbort};
 pub use name::{ExtName, INLINE_CAP, NameFold};
-pub use registry::{AvailableExtension, FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry};
+pub use registry::{
+  AvailableExtension, FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry,
+};
 pub use scope::{
   BuiltinCatalog, BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp,
 };

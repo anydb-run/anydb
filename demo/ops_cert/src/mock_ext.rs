@@ -3,9 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_worker::{
-  ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
-};
+use anydb_spi_worker::{ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult};
 use anydb_worker_host::ObjHostAdapter;
 use hio::Runtime;
 
@@ -123,7 +121,9 @@ impl MockExtBridge {
   ) -> WorkerResult<anydb_spi_worker::ObjGetRes> {
     let adapter = self.obj.clone();
     let key = key.to_owned();
-    self.io.block_on(async move { adapter.get(&key, opt).await })
+    self
+      .io
+      .block_on(async move { adapter.get(&key, opt).await })
   }
 
   /// Writes an object to the scoped adapter.

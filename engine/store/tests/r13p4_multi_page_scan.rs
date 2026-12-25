@@ -5,9 +5,7 @@
 use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_store::{
-  IsolationLevel, SqlTxnCfg, TableStore, ssi_range_bounds,
-};
+use anydb_store::{IsolationLevel, SqlTxnCfg, TableStore, ssi_range_bounds};
 use hio::MockRuntime;
 use ordkey::next_key;
 
@@ -146,7 +144,9 @@ fn multi_page_scan_tracks_actual_ssi_interval_across_region_split() -> TestResul
     let first_page_end = next.ok_or("the first page must continue")?;
     assert_eq!(
       reader.range_epoch_li(),
-      &[ssi_range_bounds(PHYS_TABLE, &store.row_key(&Handle::Int(1)),
+      &[ssi_range_bounds(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(1)),
         &next_key(&store.row_key(&Handle::Int(3))),
       )]
     );
@@ -179,7 +179,9 @@ fn multi_page_scan_tracks_actual_ssi_interval_across_region_split() -> TestResul
     assert_eq!(ids, (1..=10).collect::<Vec<_>>());
     assert_eq!(
       reader.range_epoch_li(),
-      &[ssi_range_bounds(PHYS_TABLE, &store.row_key(&Handle::Int(1)),
+      &[ssi_range_bounds(
+        PHYS_TABLE,
+        &store.row_key(&Handle::Int(1)),
         &store.row_key(&Handle::Int(11)),
       )]
     );

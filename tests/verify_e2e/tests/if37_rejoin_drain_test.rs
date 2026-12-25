@@ -170,7 +170,14 @@ async fn fenced_kv_put(
     .map(|_| ())
 }
 
-async fn setup_sql_cluster() -> Result<(MockKvCluster, Vec<Rc<MockEngine>>, anydb_spi_tenant::SessionIdentity), anydb_verify_e2e::VerifyError> {
+async fn setup_sql_cluster() -> Result<
+  (
+    MockKvCluster,
+    Vec<Rc<MockEngine>>,
+    anydb_spi_tenant::SessionIdentity,
+  ),
+  anydb_verify_e2e::VerifyError,
+> {
   let cfg = PgAnyDbConfig::default();
   let cluster = MockKvCluster::new();
   let codec = cluster
@@ -309,7 +316,10 @@ fn if37_continuous_write_online_drain_and_higher_incarnation_rejoin() -> TestRes
 
       // Inject stale-epoch (old incarnation 1, epoch 1) write replay -> MUST fail!
       let stale_res = fenced_kv_put(&cluster, b"if37/row/1", b"STALE", old_fence).await;
-      assert!(matches!(stale_res, Err(KvErr::StaleEpoch { .. })), "{stale_res:?}");
+      assert!(
+        matches!(stale_res, Err(KvErr::StaleEpoch { .. })),
+        "{stale_res:?}"
+      );
       if stale_res.is_ok() {
         h.stale_auth_writes += 1;
       }
@@ -364,9 +374,18 @@ fn if37_continuous_write_online_drain_and_higher_incarnation_rejoin() -> TestRes
 
       // Verify zero stale-auth writes, zero committed sync loss, zero live peer restarts.
       assert_eq!(h.stale_auth_writes, 0);
-      assert_eq!(h.node(1).map(|n| (n.boot_id, n.restart_cnt)), Some((101, 0)));
-      assert_eq!(h.node(2).map(|n| (n.boot_id, n.restart_cnt)), Some((201, 0)));
-      assert_eq!(h.node(3).map(|n| (n.boot_id, n.incarnation)), Some((302, 2)));
+      assert_eq!(
+        h.node(1).map(|n| (n.boot_id, n.restart_cnt)),
+        Some((101, 0))
+      );
+      assert_eq!(
+        h.node(2).map(|n| (n.boot_id, n.restart_cnt)),
+        Some((201, 0))
+      );
+      assert_eq!(
+        h.node(3).map(|n| (n.boot_id, n.incarnation)),
+        Some((302, 2))
+      );
       let cnt = scalar(&exec(&mut s2, "SELECT count(*) FROM if37_log").await?);
       assert_eq!(cnt, h.committed_row_li.len().to_string());
       let store = cluster
@@ -434,7 +453,8 @@ fn if37_crash_disconnect_same_node_rejoin_and_replay_rejection() -> TestResult {
       h.record("crash_fenced", 3);
 
       // Late inflight write using crashed incarnation fence MUST fail (`StaleEpoch`).
-      let late_res = fenced_kv_put(&cluster, b"if37/crash/uncommitted", b"BAD", crashed_fence).await;
+      let late_res =
+        fenced_kv_put(&cluster, b"if37/crash/uncommitted", b"BAD", crashed_fence).await;
       assert!(matches!(late_res, Err(KvErr::StaleEpoch { .. })));
       if late_res.is_ok() {
         h.stale_auth_writes += 1;
@@ -487,7 +507,10 @@ fn if37_crash_disconnect_same_node_rejoin_and_replay_rejection() -> TestResult {
       assert_eq!(h.stale_auth_writes, 0);
       assert_eq!(h.node(1).map(|n| n.restart_cnt), Some(0));
       assert_eq!(h.node(2).map(|n| n.restart_cnt), Some(0));
-      assert_eq!(scalar(&exec(&mut s1, "SELECT count(*) FROM if37_log").await?), "9");
+      assert_eq!(
+        scalar(&exec(&mut s1, "SELECT count(*) FROM if37_log").await?),
+        "9"
+      );
       let store = cluster
         .scoped_by_name("anydb")
         .map_err(|err| message(err.to_string()))?;
@@ -613,14 +636,16 @@ fn launch_srv_node(node_id: u32, boot_id: u64, cfg: DaemonCfg) -> SpawnedSrv {
       let rt = Runtime::new().map_err(|err| err.to_string())?;
       rt.block_on(async move {
         let stop = Shutdown::new();
-        let stop_listener = HioTcpListener::bind(current_net_core(), stop_addr)
-          .map_err(|err| err.to_string())?;
+        let stop_listener =
+          HioTcpListener::bind(current_net_core(), stop_addr).map_err(|err| err.to_string())?;
         let stop_trig = stop.clone();
         let stop_task = spawn_local(async move {
           let _ = stop_listener.accept().await;
           stop_trig.trigger();
         });
-        let res = server::serve(cfg, stop).await.map_err(|err| err.to_string());
+        let res = server::serve(cfg, stop)
+          .await
+          .map_err(|err| err.to_string());
         stop_task.cancel();
         let _ = stop_task.await;
         res
@@ -726,14 +751,13 @@ fn if37_three_node_real_srv_drain_and_crash_rejoin_zero_live_restarts() {
   for slot in srvs.iter().take(2) {
     let live = slot.as_ref().expect("live node");
     let health = http_get(live.admin_addr, "/healthz").expect("live peer health");
-    assert!(health.starts_with("HTTP/1.1 200"), "node {}: {health}", live.node_id);
+    assert!(
+      health.starts_with("HTTP/1.1 200"),
+      "node {}: {health}",
+      live.node_id
+    );
   }
-  let n3_cfg_r1 = build_daemon_cfg(
-    3,
-    dirs[2].clone(),
-    peer_bases[2],
-    consensus_peers.clone(),
-  );
+  let n3_cfg_r1 = build_daemon_cfg(3, dirs[2].clone(), peer_bases[2], consensus_peers.clone());
   srvs[2] = Some(spawn_srv_node(3, 302, n3_cfg_r1));
 
   // Round 2: Abrupt crash/disconnect & higher-incarnation rejoin of Node 3 with zero live restarts.
@@ -748,12 +772,7 @@ fn if37_three_node_real_srv_drain_and_crash_rejoin_zero_live_restarts() {
     assert!(health.starts_with("HTTP/1.1 200"));
     assert_eq!(live.boot_id, u64::from(live.node_id) * 100 + 1);
   }
-  let n3_cfg_r2 = build_daemon_cfg(
-    3,
-    dirs[2].clone(),
-    peer_bases[2],
-    consensus_peers,
-  );
+  let n3_cfg_r2 = build_daemon_cfg(3, dirs[2].clone(), peer_bases[2], consensus_peers);
   srvs[2] = Some(spawn_srv_node(3, 303, n3_cfg_r2));
 
   for s in srvs.into_iter().flatten() {

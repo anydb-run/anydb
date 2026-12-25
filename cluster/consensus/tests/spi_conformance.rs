@@ -15,7 +15,9 @@ use anydb_cluster_consensus::{
 use anydb_mock_cluster::conformance::{
   ConsensusTestCtrl, verify_consensus_cluster, verify_consensus_driver,
 };
-use anydb_spi_cluster::{ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, Slot as SpiSlot};
+use anydb_spi_cluster::{
+  ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, Slot as SpiSlot,
+};
 use anydb_spi_type::NodeId as SpiNodeId;
 use hio::{MockRuntime, PlatDriver, spawn_local, time::sleep};
 use hio_net::NetCore;
@@ -423,7 +425,10 @@ async fn if11_shutdown_settles_inflight_append_replace_cancel_and_write_failure(
     assert!(Instant::now() < dl2, "timed out waiting for shut2 drain");
     sleep(Duration::from_millis(1)).await;
   }
-  assert!(matches!(t_q.await.unwrap(), Err(ConsensusDriverErr::Closed)));
+  assert!(matches!(
+    t_q.await.unwrap(),
+    Err(ConsensusDriverErr::Closed)
+  ));
   assert!(matches!(
     n2.compact_through(Slot(0), b"after-close".to_vec()).await,
     Err(ConsensusDriverErr::Closed)
@@ -506,11 +511,7 @@ async fn if12_spi_driver_cold_restart_replays_snapshot_and_committed_prefix() {
   let mut w1 = SpiConsensusDriver::new(start_mem_node(NodeId(1), &members, logs[0].clone()).await);
   let w2 = start_mem_node(NodeId(2), &members, logs[1].clone()).await;
   let w3 = start_mem_node(NodeId(3), &members, logs[2].clone()).await;
-  let addrs = [
-    w1.inner().local_addr(),
-    w2.local_addr(),
-    w3.local_addr(),
-  ];
+  let addrs = [w1.inner().local_addr(), w2.local_addr(), w3.local_addr()];
   for (i, id) in members.iter().enumerate() {
     if i != 0 {
       w1.inner().try_set_peer_addr(*id, addrs[i]).unwrap();
@@ -563,8 +564,10 @@ async fn if12_spi_driver_cold_restart_replays_snapshot_and_committed_prefix() {
   // Commit slot 5 after restart -> applies once.
   w1_b.inner().try_set_peer_addr(NodeId(2), addrs[1]).unwrap();
   w1_b.inner().try_set_peer_addr(NodeId(3), addrs[2]).unwrap();
-  w2.try_set_peer_addr(NodeId(1), w1_b.inner().local_addr()).unwrap();
-  w3.try_set_peer_addr(NodeId(1), w1_b.inner().local_addr()).unwrap();
+  w2.try_set_peer_addr(NodeId(1), w1_b.inner().local_addr())
+    .unwrap();
+  w3.try_set_peer_addr(NodeId(1), w1_b.inner().local_addr())
+    .unwrap();
   w1_b.propose(b"spi-5").await.unwrap();
   let deadline = Instant::now() + Duration::from_secs(5);
   while w1_b.committed_slot() < Some(SpiSlot(5)) {
@@ -649,7 +652,9 @@ async fn if12_spi_rejects_stale_compact_pending_persisted_and_meta_mismatch() {
 
   let mut d1 = SharedWitnessDriver(Rc::clone(&w1));
   for s in 0..=4_u64 {
-    d1.propose(format!("spi-if12-{s}").as_bytes()).await.unwrap();
+    d1.propose(format!("spi-if12-{s}").as_bytes())
+      .await
+      .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while d1.committed_slot() < Some(SpiSlot(s)) {
       assert!(Instant::now() < deadline);
@@ -668,7 +673,10 @@ async fn if12_spi_rejects_stale_compact_pending_persisted_and_meta_mismatch() {
   });
   logs[0].wait_persist_paused().await;
   let stale_while_pending = d1.compact_through(SpiSlot(2), b"spi-stale-2").await;
-  assert!(matches!(stale_while_pending, Err(DriverErr::InvalidInput(_))));
+  assert!(matches!(
+    stale_while_pending,
+    Err(DriverErr::InvalidInput(_))
+  ));
 
   logs[0].resume_persist();
   let snap4 = c4_task.await.unwrap().unwrap();
@@ -677,7 +685,10 @@ async fn if12_spi_rejects_stale_compact_pending_persisted_and_meta_mismatch() {
 
   // 2. After slot 4 is persisted, stale compact_through(2) is also rejected & snapshot untouched.
   let stale_after_persist = d1.compact_through(SpiSlot(2), b"spi-stale-after").await;
-  assert!(matches!(stale_after_persist, Err(DriverErr::InvalidInput(_))));
+  assert!(matches!(
+    stale_after_persist,
+    Err(DriverErr::InvalidInput(_))
+  ));
   assert_eq!(w1.last_snapshot().unwrap(), snap4);
 
   // 3. Restart covers 0..=4 and slot 5 commits and applies once.
@@ -698,8 +709,10 @@ async fn if12_spi_rejects_stale_compact_pending_persisted_and_meta_mismatch() {
     .inner()
     .try_set_peer_addr(NodeId(3), addrs[2])
     .unwrap();
-  w2.try_set_peer_addr(NodeId(1), d1_restarted.inner().local_addr()).unwrap();
-  w3.try_set_peer_addr(NodeId(1), d1_restarted.inner().local_addr()).unwrap();
+  w2.try_set_peer_addr(NodeId(1), d1_restarted.inner().local_addr())
+    .unwrap();
+  w3.try_set_peer_addr(NodeId(1), d1_restarted.inner().local_addr())
+    .unwrap();
   d1_restarted.propose(b"spi-if12-5").await.unwrap();
   let deadline = Instant::now() + Duration::from_secs(5);
   while d1_restarted.committed_slot() < Some(SpiSlot(5)) {
@@ -759,8 +772,16 @@ fn if50_timer_and_backoff_do_not_leak_shutdown_waiters() {
       mock_core.clone(),
     )
     .await;
-    node.try_set_peer_addr(NodeId(2), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1)).unwrap();
-    node.propose(b"trigger-peer-backoff".to_vec()).await.unwrap();
+    node
+      .try_set_peer_addr(
+        NodeId(2),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+      )
+      .unwrap();
+    node
+      .propose(b"trigger-peer-backoff".to_vec())
+      .await
+      .unwrap();
 
     while node.tick_now() < 10_000 || node.stats().dropped_envelopes < 1_000 {
       assert!(
@@ -806,7 +827,14 @@ async fn if52_bounded_persist_budget_under_concurrent_cancellations_and_failure(
     ..WitnessNetCfg::default()
   };
   let node = Rc::new(
-    start_mem_node_with_driver(NodeId(1), &members, log.clone(), cfg, hio::current_net_core()).await,
+    start_mem_node_with_driver(
+      NodeId(1),
+      &members,
+      log.clone(),
+      cfg,
+      hio::current_net_core(),
+    )
+    .await,
   );
   log.pause_persist();
 
@@ -831,7 +859,10 @@ async fn if52_bounded_persist_budget_under_concurrent_cancellations_and_failure(
   for (i, h) in handles {
     let res = h.await;
     if i % 2 == 1 {
-      assert!(res.unwrap().is_ok(), "non-cancelled proposal {i} must reach terminal Ok");
+      assert!(
+        res.unwrap().is_ok(),
+        "non-cancelled proposal {i} must reach terminal Ok"
+      );
     }
   }
   let after = node.stats();
@@ -974,7 +1005,8 @@ async fn if33_auto_reconfig_respects_persist_budget_under_paused_checkpoint() {
 
   log1.pause_persist();
   let n1_ckpt = Rc::clone(&n1);
-  let ckpt_task = spawn_local(async move { n1_ckpt.compact_through(Slot(2), b"ckpt".to_vec()).await });
+  let ckpt_task =
+    spawn_local(async move { n1_ckpt.compact_through(Slot(2), b"ckpt".to_vec()).await });
   log1.wait_persist_paused().await;
 
   // Unblock 4 so 4 catches up to slot 2 and delivers qualifying Heartbeat to 1 while checkpoint holds permit.

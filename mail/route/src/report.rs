@@ -1,11 +1,11 @@
 //! Node IP report, pool membership and recovery health transitions.
 
-use anydb_spi_type::TenantId;
 use anydb_mail_core::{
   HEALTH_DEGRADED, HEALTH_OFFLINE, HEALTH_ONLINE, HostHealthRecord, HostIpRecord,
   IpPoolMemberRecord, MailPlane,
 };
 use anydb_spi_obj::ObjStore;
+use anydb_spi_type::TenantId;
 
 use crate::{
   config::MailIpConfig,

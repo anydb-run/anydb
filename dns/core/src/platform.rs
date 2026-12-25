@@ -1,14 +1,10 @@
 //! Per-core DNS control plane over `rel` static tables.
 
-use std::borrow::Cow;
-
-use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
+use anydb_rel_sys::{GLOBAL_NAME_SCHEMA, schema_to_table_meta as rel_schema_to_table_meta};
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelErr, RelStaticTable, RelTxn, TableMeta, TableSchema,
-};
+use anydb_spi_rel::{RelErr, RelStaticTable, RelTxn, TableMeta, TableSchema};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, SchemaId, TableId, TenantId};
 use anydb_store::KvRelEngine;
 
 use crate::{
@@ -24,39 +20,10 @@ const ALLOC_MAX_RETRY: usize = 8;
 /// Converts a compile-time static [`TableSchema`] into a [`TableMeta`] descriptor.
 #[must_use]
 pub fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
+  let mut meta = rel_schema_to_table_meta(schema);
+  meta.db_id = DatabaseId::new(1);
+  meta.schema_id = SchemaId::new(1);
+  meta
 }
 
 /// Registers DNS static table schemas (`16`, `17`, `248`) and `global_name` (`252`).

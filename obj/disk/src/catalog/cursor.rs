@@ -184,10 +184,7 @@ impl CatalogCursor {
 
   #[inline]
   fn within_upper(&self, key: &[u8]) -> bool {
-    self
-      .upper_bound
-      .as_deref()
-      .is_none_or(|ub| key < ub)
+    self.upper_bound.as_deref().is_none_or(|ub| key < ub)
   }
 
   fn next_mem_entry(&self) -> Option<(&str, &DeltaOp)> {
@@ -201,7 +198,10 @@ impl CatalogCursor {
     };
     let start_str = str::from_utf8(&start_key).ok();
     let pair = match start_str {
-      Some(s) => self.overlay.range::<str, _>((Included(s), Unbounded)).next(),
+      Some(s) => self
+        .overlay
+        .range::<str, _>((Included(s), Unbounded))
+        .next(),
       None => self
         .overlay
         .iter()
@@ -226,7 +226,10 @@ impl CatalogCursor {
       },
     };
     let pair = match str::from_utf8(end_key) {
-      Ok(s) => self.overlay.range::<str, _>((Unbounded, Excluded(s))).next_back(),
+      Ok(s) => self
+        .overlay
+        .range::<str, _>((Unbounded, Excluded(s)))
+        .next_back(),
       Err(_) => self
         .overlay
         .iter()
@@ -301,9 +304,7 @@ impl CatalogCursor {
     if cur.leaf.leaf_id > 0
       && let Some(idx) = self.index.clone()
     {
-      let prev_leaf = idx
-        .load_leaf(cur.leaf.leaf_id - 1, &mut self.stats)
-        .await?;
+      let prev_leaf = idx.load_leaf(cur.leaf.leaf_id - 1, &mut self.stats).await?;
       let mut c = prev_leaf.keys.iter();
       c.seek_to_last();
       if let (Some(k), Some(v)) = (c.key(), c.val()) {
@@ -454,7 +455,10 @@ pub(crate) async fn list_page_with_cursor(
     ));
   }
   cursor
-    .seek_after(&req.prefix, req.start_after.as_ref().map(ListCursor::as_str))
+    .seek_after(
+      &req.prefix,
+      req.start_after.as_ref().map(ListCursor::as_str),
+    )
     .await?;
   let mut item_li = Vec::with_capacity(req.limit.min(256).saturating_add(1));
   let want = req.limit.saturating_add(1);

@@ -292,9 +292,7 @@ pub fn validate_config(cfg: &CompactCfg) -> Result<(), ConfigErr> {
     return Err(ConfigErr::Invalid("node.nt worker_core_cnt must be > 0"));
   }
   if cfg.shutdown_grace_ms == 0 {
-    return Err(ConfigErr::Invalid(
-      "node.nt shutdown_grace_ms must be > 0",
-    ));
+    return Err(ConfigErr::Invalid("node.nt shutdown_grace_ms must be > 0"));
   }
   Ok(())
 }

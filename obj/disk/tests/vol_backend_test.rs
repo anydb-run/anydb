@@ -2,7 +2,10 @@ use std::{
   cell::Cell,
   collections::BTreeMap,
   env::temp_dir,
-  fs::{File, create_dir_all, read as std_read, read_dir, remove_dir_all, remove_file, rename, write as std_write},
+  fs::{
+    File, create_dir_all, read as std_read, read_dir, remove_dir_all, remove_file, rename,
+    write as std_write,
+  },
   future::Future,
   path::{Path, PathBuf},
   pin::pin,
@@ -17,8 +20,7 @@ use anydb_mock_obj::{
   vol_conformance::{verify_vol_grow, verify_vol_store},
 };
 use anydb_obj_disk::{
-  DiskCfg, DiskObjStore, SyncPolicy, probe_raw_drive_li, probe_raw_drive_li_in,
-  probe_raw_or_dir,
+  DiskCfg, DiskObjStore, SyncPolicy, probe_raw_drive_li, probe_raw_drive_li_in, probe_raw_or_dir,
   vol::{DirSegVol, RawBlockVol},
 };
 use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, VolErr, VolKind, VolResult, VolStore};
@@ -227,13 +229,10 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
 
   let key = ObjKey::parse("if105/bound/k1").unwrap();
   {
-    let store = DiskObjStore::open_with_raw_probe(
-      DiskCfg::new(&bound_root),
-      Some(&raw_img),
-      64 * 1024,
-    )
-    .await
-    .unwrap();
+    let store =
+      DiskObjStore::open_with_raw_probe(DiskCfg::new(&bound_root), Some(&raw_img), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(store.vol().vol_kind(), VolKind::RawBlock);
     store
       .put(&key, b"raw-persisted-payload", PutCond::if_absent())
@@ -251,9 +250,7 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
   );
   assert_eq!(count_dir_seg_files(&bound_root), 0);
   assert!(
-    DiskObjStore::open(DiskCfg::new(&bound_root))
-      .await
-      .is_err(),
+    DiskObjStore::open(DiskCfg::new(&bound_root)).await.is_err(),
     "reopening already-bound raw catalog without raw_dev must still fail when offline"
   );
   assert_eq!(count_dir_seg_files(&bound_root), 0);
@@ -272,7 +269,10 @@ async fn if105_explicit_raw_failure_blocks_startup_without_dir_fallback() {
   rename(&offline_img, &raw_img).unwrap();
   let reopened = DiskObjStore::open(DiskCfg::new(&bound_root)).await.unwrap();
   assert_eq!(reopened.vol().vol_kind(), VolKind::RawBlock);
-  assert_eq!(reopened.get(&key).await.unwrap().data, b"raw-persisted-payload");
+  assert_eq!(
+    reopened.get(&key).await.unwrap().data,
+    b"raw-persisted-payload"
+  );
   assert_eq!(count_dir_seg_files(&bound_root), 0);
 
   // Unconfigured open with no raw candidates creates DirSegVol cleanly.
@@ -458,7 +458,10 @@ async fn if106_dir_vol_flush_cancellation_failure_retry_and_append_during_flush(
   assert_eq!(buf, frame_a);
   reopened.read_at(align as u64, &mut buf).await.unwrap();
   assert_eq!(buf, frame_b);
-  reopened.read_at((align * 2) as u64, &mut buf).await.unwrap();
+  reopened
+    .read_at((align * 2) as u64, &mut buf)
+    .await
+    .unwrap();
   assert_eq!(buf, frame_c);
   reopened.read_at(seg_bytes, &mut buf).await.unwrap();
   assert_eq!(buf, frame_a);
@@ -650,7 +653,10 @@ async fn if193_existing_catalog_missing_vol_bind_refuses_all_volumes_without_mod
     Err(anydb_spi_obj::ObjErr::Backend(_))
   ));
   let mut zero_probe = vec![0u8; 4096];
-  empty_mem.read_at(128 * 1024, &mut zero_probe).await.unwrap();
+  empty_mem
+    .read_at(128 * 1024, &mut zero_probe)
+    .await
+    .unwrap();
   assert!(zero_probe.iter().all(|&b| b == 0));
 
   // 4. Calling DiskObjStore::open(dir1) -> error before creating segments/ or stride.u64.
@@ -780,5 +786,9 @@ async fn if194_dual_handle_rotation_and_nonblocking_async_writes() {
   ds.delete(&k_delay).await.unwrap();
   stop.set(true);
   timer_task.await.unwrap();
-  assert!(ticks.get() >= 5, "same-core timer ticks={} blocked", ticks.get());
+  assert!(
+    ticks.get() >= 5,
+    "same-core timer ticks={} blocked",
+    ticks.get()
+  );
 }

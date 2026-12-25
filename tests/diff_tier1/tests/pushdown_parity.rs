@@ -33,14 +33,13 @@ use anydb_exec::{
 };
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_engine::{QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaSnapshot, TableSnapshot,
   opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg, TableStore};

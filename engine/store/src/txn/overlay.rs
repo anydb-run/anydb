@@ -369,7 +369,9 @@ impl<B: KvStore> SqlTxn<B> {
       // must not assert `IfAbsent` against a row whose delete is still
       // uncommitted.
       let state = self.write();
-      state.flushed.insert(key.clone(), (last.value.clone(), cond));
+      state
+        .flushed
+        .insert(key.clone(), (last.value.clone(), cond));
       if deleted {
         state.flushed_delete_li.insert(key.clone());
       } else {
@@ -440,10 +442,7 @@ impl<B: KvStore> SqlTxn<B> {
     let state = self.write();
     // Keep the prerequisite of the first mutation: a later put or delete of
     // the same key rewrites the value but must not weaken the precondition.
-    state
-      .base_cond
-      .entry(buf.clone())
-      .or_insert((depth, cond));
+    state.base_cond.entry(buf.clone()).or_insert((depth, cond));
     match state.overlay.get_mut(&buf) {
       Some(stack) => {
         if let Some(last) = stack.last_mut()
@@ -452,22 +451,13 @@ impl<B: KvStore> SqlTxn<B> {
           last.value = value;
           last.cond = cond;
         } else {
-          stack.push(OverlayEntry {
-            depth,
-            value,
-            cond,
-          });
+          stack.push(OverlayEntry { depth, value, cond });
         }
       }
       None => {
-        state.overlay.insert(
-          buf,
-          vec![OverlayEntry {
-            depth,
-            value,
-            cond,
-          }],
-        );
+        state
+          .overlay
+          .insert(buf, vec![OverlayEntry { depth, value, cond }]);
       }
     }
   }

@@ -9,7 +9,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
   ir::{ScanOrder, ScanOrderKey},
   opt::{
-    ExistsPartialAggKind, LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter,
+    ExistsPartialAggKind, LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx,
     analyze_exists_partial_agg,
     order::{order_satisfies_group, resolve_group_order},
   },
@@ -85,7 +85,10 @@ fn push_agg_item(
   Ok(plan.push_agg_ref(item)?)
 }
 
-fn split_with(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPlan, Box<dyn error::Error>> {
+fn split_with(
+  plan: &PlanIr,
+  col_hint_li: Vec<ColumnHint>,
+) -> Result<PushdownPlan, Box<dyn error::Error>> {
   let ctx = SplitterCtx {
     col_hint_li,
     ..SplitterCtx::default()
@@ -182,7 +185,10 @@ fn q18_having_filter_allows_partial_agg_and_keeps_having_local() -> TestResult {
   let (group_by_li, agg_li, streamed) = partial_agg_of(&split).ok_or("expected PartialAgg")?;
   assert_eq!(group_by_li, &[l_orderkey]);
   assert_eq!(agg_li, &[a0]);
-  assert!(streamed, "PK prefix (l_orderkey) on declared ASC scan must stream");
+  assert!(
+    streamed,
+    "PK prefix (l_orderkey) on declared ASC scan must stream"
+  );
 
   // WHERE predicate pushed into Selection; HAVING stays in LocalFilter.
   let pushed_sel: Vec<ExprId> = split
@@ -206,7 +212,9 @@ fn q18_having_filter_allows_partial_agg_and_keeps_having_local() -> TestResult {
     .collect();
   assert_eq!(local_preds, vec![having_pred]);
   assert!(split.has_local(|op| matches!(op, LocalExec::FinalAgg)));
-  assert!(!split.has_exec(|op| matches!(op, ScanPushdown::Limit { .. } | ScanPushdown::TopN { .. })));
+  assert!(
+    !split.has_exec(|op| matches!(op, ScanPushdown::Limit { .. } | ScanPushdown::TopN { .. }))
+  );
   Ok(())
 }
 
@@ -219,7 +227,10 @@ fn partial_agg_streamed_strictly_requires_proven_prefix_order() -> TestResult {
     ColumnHint::new(SqlType::Float8),
   ];
 
-  let check_streamed = |order_li: Vec<ScanOrder>, group_slot: u32, eq_slot0: bool| -> Result<bool, Box<dyn error::Error>> {
+  let check_streamed = |order_li: Vec<ScanOrder>,
+                        group_slot: u32,
+                        eq_slot0: bool|
+   -> Result<bool, Box<dyn error::Error>> {
     let mut plan = PlanIr::new();
     let filter = if eq_slot0 {
       let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
@@ -255,15 +266,35 @@ fn partial_agg_streamed_strictly_requires_proven_prefix_order() -> TestResult {
   // Undeclared order must never guess.
   assert!(!check_streamed(Vec::new(), 0, false)?);
   // Leading PK column streams.
-  assert!(check_streamed(vec![scan_order(&[1, 2], SortDir::Asc)], 0, false)?);
+  assert!(check_streamed(
+    vec![scan_order(&[1, 2], SortDir::Asc)],
+    0,
+    false
+  )?);
   // Non-leading PK column without equality fix must not stream.
-  assert!(!check_streamed(vec![scan_order(&[1, 2], SortDir::Asc)], 1, false)?);
+  assert!(!check_streamed(
+    vec![scan_order(&[1, 2], SortDir::Asc)],
+    1,
+    false
+  )?);
   // Leading column fixed by equality lets the second PK column stream.
-  assert!(check_streamed(vec![scan_order(&[1, 2], SortDir::Asc)], 1, true)?);
+  assert!(check_streamed(
+    vec![scan_order(&[1, 2], SortDir::Asc)],
+    1,
+    true
+  )?);
   // Unrelated column must not stream.
-  assert!(!check_streamed(vec![scan_order(&[1, 2], SortDir::Asc)], 2, false)?);
+  assert!(!check_streamed(
+    vec![scan_order(&[1, 2], SortDir::Asc)],
+    2,
+    false
+  )?);
   // Mismatched scan direction (only DESC order declared while TableScan is ASC).
-  assert!(!check_streamed(vec![scan_order(&[1, 2], SortDir::Desc)], 0, false)?);
+  assert!(!check_streamed(
+    vec![scan_order(&[1, 2], SortDir::Desc)],
+    0,
+    false
+  )?);
   Ok(())
 }
 
@@ -272,13 +303,37 @@ fn group_order_contract_handles_permutations_and_rejects_gaps() -> TestResult {
   let asc = scan_order(&[1, 2, 3], SortDir::Asc);
   let desc = scan_order(&[1, 2, 3], SortDir::Desc);
   assert!(order_satisfies_group(&asc, &[ColId::new(1)], &[]));
-  assert!(order_satisfies_group(&asc, &[ColId::new(2), ColId::new(1)], &[]));
-  assert!(order_satisfies_group(&desc, &[ColId::new(2), ColId::new(1)], &[]));
-  assert!(order_satisfies_group(&asc, &[ColId::new(2)], &[ColId::new(1)]));
+  assert!(order_satisfies_group(
+    &asc,
+    &[ColId::new(2), ColId::new(1)],
+    &[]
+  ));
+  assert!(order_satisfies_group(
+    &desc,
+    &[ColId::new(2), ColId::new(1)],
+    &[]
+  ));
+  assert!(order_satisfies_group(
+    &asc,
+    &[ColId::new(2)],
+    &[ColId::new(1)]
+  ));
   assert!(!order_satisfies_group(&asc, &[ColId::new(2)], &[]));
-  assert!(!order_satisfies_group(&asc, &[ColId::new(1), ColId::new(3)], &[]));
-  assert!(!order_satisfies_group(&ScanOrder { key_li: Vec::new() }, &[ColId::new(1)], &[]));
-  assert!(order_satisfies_group(&ScanOrder { key_li: Vec::new() }, &[], &[]));
+  assert!(!order_satisfies_group(
+    &asc,
+    &[ColId::new(1), ColId::new(3)],
+    &[]
+  ));
+  assert!(!order_satisfies_group(
+    &ScanOrder { key_li: Vec::new() },
+    &[ColId::new(1)],
+    &[]
+  ));
+  assert!(order_satisfies_group(
+    &ScanOrder { key_li: Vec::new() },
+    &[],
+    &[]
+  ));
 
   // Mixed per-column directions still group every prefix contiguously.
   let mixed = ScanOrder {
@@ -297,22 +352,32 @@ fn group_order_contract_handles_permutations_and_rejects_gaps() -> TestResult {
       },
     ],
   };
-  assert!(order_satisfies_group(&mixed, &[ColId::new(1), ColId::new(2)], &[]));
+  assert!(order_satisfies_group(
+    &mixed,
+    &[ColId::new(1), ColId::new(2)],
+    &[]
+  ));
 
   // resolve_group_order crosses Project and Filter cleanly.
   let mut plan = PlanIr::new();
   let scan = push_scan(&mut plan, 2, Some(0), None, vec![asc.clone()])?;
   let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
   let c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int4))?;
-  let p0 = plan.push_project_item(ProjectItem { expr: c1, name_id: 0 })?;
-  let _p1 = plan.push_project_item(ProjectItem { expr: c0, name_id: 0 })?;
+  let p0 = plan.push_project_item(ProjectItem {
+    expr: c1,
+    name_id: 0,
+  })?;
+  let _p1 = plan.push_project_item(ProjectItem {
+    expr: c0,
+    name_id: 0,
+  })?;
   let proj = plan.push_node(PlanNode::Project {
     input: scan,
     item_li: p0..p0 + 2,
   })?;
   let out_c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8))?;
-  let contract = resolve_group_order(&plan.as_ref(), proj, &[out_c1])
-    .ok_or("expected GroupOrderContract")?;
+  let contract =
+    resolve_group_order(&plan.as_ref(), proj, &[out_c1]).ok_or("expected GroupOrderContract")?;
   assert_eq!(contract.leaf(), scan);
   assert!(contract.accepts(&asc));
   assert!(contract.accepts(&desc));
@@ -342,14 +407,9 @@ fn exists_partial_agg_analysis_covers_q4_q21_and_guards() -> TestResult {
   assert_eq!(dedupe.val_slot, None);
 
   // Q21 shape: l_suppkey <> l1.l_suppkey -> MinMax on (l_orderkey, l_suppkey).
-  let minmax = analyze_exists_partial_agg(
-    &plan.as_ref(),
-    scan,
-    &[0],
-    Some((1, SqlType::Int4)),
-    &hints,
-  )
-  .ok_or("expected MinMax spec")?;
+  let minmax =
+    analyze_exists_partial_agg(&plan.as_ref(), scan, &[0], Some((1, SqlType::Int4)), &hints)
+      .ok_or("expected MinMax spec")?;
   assert_eq!(minmax.kind, ExistsPartialAggKind::MinMax);
   assert_eq!(minmax.key_col_li, vec![ColId::new(1)]);
   assert_eq!(minmax.val_col, Some(ColId::new(2)));
@@ -359,8 +419,14 @@ fn exists_partial_agg_analysis_covers_q4_q21_and_guards() -> TestResult {
   assert!(analyze_exists_partial_agg(&plan.as_ref(), scan, &[2], None, &hints).is_none());
   assert!(analyze_exists_partial_agg(&plan.as_ref(), scan, &[3], None, &hints).is_none());
   assert!(
-    analyze_exists_partial_agg(&plan.as_ref(), scan, &[0], Some((2, SqlType::Float8)), &hints)
-      .is_none()
+    analyze_exists_partial_agg(
+      &plan.as_ref(),
+      scan,
+      &[0],
+      Some((2, SqlType::Float8)),
+      &hints
+    )
+    .is_none()
   );
   assert!(
     analyze_exists_partial_agg(&plan.as_ref(), scan, &[0], Some((3, SqlType::Text)), &hints)

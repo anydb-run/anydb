@@ -195,7 +195,10 @@ impl CdcBuf {
   /// Total number of buffered row and index events.
   #[inline]
   pub fn len(&self) -> usize {
-    self.row_span_li.len().saturating_add(self.index_span_li.len())
+    self
+      .row_span_li
+      .len()
+      .saturating_add(self.index_span_li.len())
   }
 
   /// Whether no events are buffered.
@@ -217,17 +220,14 @@ impl CdcBuf {
   /// Computes `(offset, len)` spans and total byte addition for `seg_len_li` from `base`.
   ///
   /// Performs pure bounds arithmetic without mutating any arena.
-  fn plan_spans<const N: usize>(
-    base: usize,
-    seg_len_li: [usize; N],
-  ) -> RelResult<CdcSpanPlan<N>> {
-    let mut cursor = u32::try_from(base)
-      .map_err(|_| RelErr::Internal("cdc arena offset overflow".into()))?;
+  fn plan_spans<const N: usize>(base: usize, seg_len_li: [usize; N]) -> RelResult<CdcSpanPlan<N>> {
+    let mut cursor =
+      u32::try_from(base).map_err(|_| RelErr::Internal("cdc arena offset overflow".into()))?;
     let mut span_li = [(0u32, 0u32); N];
     let mut add_byte = 0usize;
     for (slot, seg_len) in span_li.iter_mut().zip(seg_len_li) {
-      let len = u32::try_from(seg_len)
-        .map_err(|_| RelErr::Internal("cdc arena length overflow".into()))?;
+      let len =
+        u32::try_from(seg_len).map_err(|_| RelErr::Internal("cdc arena length overflow".into()))?;
       let next = cursor
         .checked_add(len)
         .ok_or_else(|| RelErr::Internal("cdc arena offset overflow".into()))?;
@@ -247,7 +247,11 @@ impl CdcBuf {
     val: &[u8],
   ) -> RelResult<()> {
     let plan = Self::plan_spans(self.arena.len(), [shard.len(), handle.len(), val.len()])?;
-    let [(shard_off, shard_len), (handle_off, handle_len), (val_off, val_len)] = plan.span_li;
+    let [
+      (shard_off, shard_len),
+      (handle_off, handle_len),
+      (val_off, val_len),
+    ] = plan.span_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(shard);
     self.arena.extend_from_slice(handle);
@@ -295,7 +299,11 @@ impl CdcBuf {
     val: &[u8],
   ) -> RelResult<()> {
     let plan = Self::plan_spans(self.arena.len(), [key.len(), handle.len(), val.len()])?;
-    let [(key_off, key_len), (handle_off, handle_len), (val_off, val_len)] = plan.span_li;
+    let [
+      (key_off, key_len),
+      (handle_off, handle_len),
+      (val_off, val_len),
+    ] = plan.span_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(key);
     self.arena.extend_from_slice(handle);

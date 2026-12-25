@@ -1,8 +1,15 @@
 //! Zero-clone shard and nested-prefix range target resolution helpers for [`super::KvRpcClient`].
 
+use core::cmp::Ordering;
+
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult, RouteSource, RouteTarget};
 use anydb_spi_cluster::NodeRoleMask;
-use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, NodeId, ShardId, colocation_shard_slice};
+use anydb_spi_type::{
+  COLOCATION_KEY_TAG, DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice,
+};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+type RouteKeySet = HashSet<(ShardId, NodeId, Option<Epoch>)>;
 
 pub(super) fn route_shard_in(
   router: &ClusterRouter,
@@ -80,17 +87,19 @@ pub(super) fn scan_targets_in(
       .filter(|(prefix, _, entry)| {
         !entry.is_expired(now) && prefix_covers_range(prefix, start, end)
       })
-      .max_by_key(|(prefix, _, _)| prefix.len())
+      .max_by_key(|(prefix, ..)| prefix.len())
   {
-    let has_split_child = topo.prefix_override_iter().any(|(sub_prefix, sub_shard, sub_entry)| {
-      !sub_entry.is_expired(now)
-        && sub_prefix.len() > cov_prefix.len()
-        && range_overlaps_prefix(start, end, sub_prefix)
-        && (sub_shard != cov_shard
-          || sub_entry.owner != cov_entry.owner
-          || sub_entry.epoch != cov_entry.epoch
-          || !is_routable(sub_entry.owner))
-    });
+    let has_split_child = topo
+      .prefix_override_iter()
+      .any(|(sub_prefix, sub_shard, sub_entry)| {
+        !sub_entry.is_expired(now)
+          && sub_prefix.len() > cov_prefix.len()
+          && range_overlaps_prefix(start, end, sub_prefix)
+          && (sub_shard != cov_shard
+            || sub_entry.owner != cov_entry.owner
+            || sub_entry.epoch != cov_entry.epoch
+            || !is_routable(sub_entry.owner))
+      });
     if !has_split_child {
       let target = router.route(start, now)?;
       if target.shard == cov_shard && target.owner == cov_entry.owner {
@@ -106,9 +115,9 @@ pub(super) fn scan_targets_in(
     && let Ok(e_slice) = colocation_shard_slice(end)
     && s_slice == e_slice
   {
-    let has_split = topo
-      .prefix_override_iter()
-      .any(|(prefix, _, entry)| !entry.is_expired(now) && range_overlaps_prefix(start, end, prefix));
+    let has_split = topo.prefix_override_iter().any(|(prefix, _, entry)| {
+      !entry.is_expired(now) && range_overlaps_prefix(start, end, prefix)
+    });
     if !has_split {
       return Ok(vec![router.route(start, now)?]);
     }
@@ -116,8 +125,15 @@ pub(super) fn scan_targets_in(
 
   let shard_count = router.shard_count();
   let mut targets = Vec::with_capacity(shard_count as usize);
+  let mut default_slot: HashMap<ShardId, usize> = HashMap::with_capacity(shard_count as usize);
+  let mut seen_targets: RouteKeySet = HashSet::with_capacity(shard_count as usize);
   for sid in 0..shard_count {
-    targets.push(route_shard_in(router, ShardId(u64::from(sid)), now)?);
+    let target = route_shard_in(router, ShardId(u64::from(sid)), now)?;
+    if target.shard_epoch.is_none() {
+      default_slot.insert(target.shard, targets.len());
+    }
+    seen_targets.insert((target.shard, target.owner, target.shard_epoch));
+    targets.push(target);
   }
   for (prefix, target_shard, entry) in topo.prefix_override_iter() {
     if entry.is_expired(now) || !range_overlaps_prefix(start, end, prefix) {
@@ -134,16 +150,12 @@ pub(super) fn scan_targets_in(
       is_local: entry.owner == router.self_node(),
       source: RouteSource::PrefixOverride,
     };
-    if let Some(pos) = targets
-      .iter()
-      .position(|t| t.shard == ov_target.shard && t.shard_epoch.is_none())
-    {
+    if let Some(pos) = default_slot.remove(&ov_target.shard) {
+      let prev = &targets[pos];
+      seen_targets.remove(&(prev.shard, prev.owner, prev.shard_epoch));
+      seen_targets.insert((ov_target.shard, ov_target.owner, ov_target.shard_epoch));
       targets[pos] = ov_target;
-    } else if !targets.iter().any(|t| {
-      t.shard == ov_target.shard
-        && t.owner == ov_target.owner
-        && t.shard_epoch == ov_target.shard_epoch
-    }) {
+    } else if seen_targets.insert((ov_target.shard, ov_target.owner, ov_target.shard_epoch)) {
       targets.push(ov_target);
     }
   }
@@ -160,10 +172,19 @@ fn prefix_covers_range(prefix: &[u8], start: &[u8], end: &[u8]) -> bool {
   let Some(pos) = prefix.iter().rposition(|&b| b != u8::MAX) else {
     return true;
   };
-  let mut prefix_end = Vec::with_capacity(pos + 1);
-  prefix_end.extend_from_slice(&prefix[..pos]);
-  prefix_end.push(prefix[pos] + 1);
-  end <= prefix_end.as_slice()
+  match end.get(..pos).map(|head| head.cmp(&prefix[..pos])) {
+    Some(Ordering::Less) => true,
+    Some(Ordering::Greater) => false,
+    Some(Ordering::Equal) => match end.get(pos) {
+      None => true,
+      Some(&b) => match b.cmp(&(prefix[pos] + 1)) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => end.len() == pos + 1,
+      },
+    },
+    None => end <= &prefix[..pos],
+  }
 }
 
 fn range_overlaps_prefix(start: &[u8], end: &[u8], prefix: &[u8]) -> bool {

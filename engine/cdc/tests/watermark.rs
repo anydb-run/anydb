@@ -57,7 +57,10 @@ impl ReplSinkSpi for EmptySink {
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+  ) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
@@ -156,8 +159,7 @@ fn out_of_range_events_advance_checkpoint_and_resolved_ts_on_poll_and_emit() -> 
     let codec = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
     let start_ts = Tso::compose(10, 0)?;
     let expected = Tso::compose(80, 0)?;
-    let cfg = PipelineCfg::new(EngineId::PG, start_ts)
-      .with_key_range(b"s".to_vec(), b"t".to_vec());
+    let cfg = PipelineCfg::new(EngineId::PG, start_ts).with_key_range(b"s".to_vec(), b"t".to_vec());
 
     let mut poll_pipe = CdcPipeline::new(
       OutOfRangeSource {

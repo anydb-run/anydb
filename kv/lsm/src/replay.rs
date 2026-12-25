@@ -1,7 +1,5 @@
 //! Cursor-based and paginated sequence-continuous WAL replay without unbounded listing.
 
-use std::collections::BTreeMap;
-
 use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream};
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjStore};
 
@@ -10,9 +8,10 @@ use crate::{
   keys::{
     WAL_LIST_PAGE_SIZE, map_obj_err, parse_wal_seq, wal_key, wal_key_str, wal_prefix, wal_tail_key,
   },
+  memtable::ArenaMemTable,
 };
 
-pub(crate) type MemTable = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub(crate) type MemTable = ArenaMemTable;
 
 pub(crate) struct ReplayOut {
   pub(crate) active: MemTable,
@@ -20,16 +19,21 @@ pub(crate) struct ReplayOut {
   pub(crate) last_seq: u64,
 }
 
-pub(crate) fn apply_wal_to_mem(mem: &mut MemTable, byte_acc: &mut usize, op_li: &[WalOp]) {
+pub(crate) fn apply_wal_to_mem(
+  mem: &mut MemTable,
+  byte_acc: &mut usize,
+  op_li: &[WalOp],
+) -> LsmResult<()> {
   for op in op_li {
     if op.kind == WAL_OP_PUT {
       *byte_acc = byte_acc.saturating_add(op.key.len() + op.val.len());
-      mem.insert(op.key.clone(), Some(op.val.clone()));
+      mem.try_insert(&op.key, Some(&op.val))?;
     } else if op.kind == WAL_OP_DELETE {
       *byte_acc = byte_acc.saturating_add(op.key.len());
-      mem.insert(op.key.clone(), None);
+      mem.try_insert(&op.key, None)?;
     }
   }
+  Ok(())
 }
 
 fn apply_segment(
@@ -53,7 +57,7 @@ fn apply_segment(
         actual: rec.seq,
       });
     }
-    apply_wal_to_mem(active, active_byte, rec.op_li());
+    apply_wal_to_mem(active, active_byte, rec.op_li())?;
     *cursor_seq = cursor_seq.saturating_add(1);
   }
   Ok(())
@@ -87,12 +91,25 @@ pub(crate) async fn replay_wal_cursor<O: ObjStore>(
   loop {
     let key = wal_key(shard_id, cursor_seq)?;
     match obj.get(&key).await {
-      Ok(obj_data) => apply_segment(&obj_data.data, false, &mut cursor_seq, &mut active, &mut active_byte)?,
+      Ok(obj_data) => apply_segment(
+        &obj_data.data,
+        false,
+        &mut cursor_seq,
+        &mut active,
+        &mut active_byte,
+      )?,
       Err(ObjErr::NotFound) => break,
       Err(e) => return Err(map_obj_err(e)),
     }
   }
-  replay_unsealed_tail(obj, shard_id, &mut cursor_seq, &mut active, &mut active_byte).await?;
+  replay_unsealed_tail(
+    obj,
+    shard_id,
+    &mut cursor_seq,
+    &mut active,
+    &mut active_byte,
+  )
+  .await?;
   Ok(ReplayOut {
     active,
     active_byte,
@@ -144,7 +161,14 @@ pub(crate) async fn replay_wal_paginated<O: ObjStore>(
     };
     start_after = Some(next);
   }
-  replay_unsealed_tail(obj, shard_id, &mut cursor_seq, &mut active, &mut active_byte).await?;
+  replay_unsealed_tail(
+    obj,
+    shard_id,
+    &mut cursor_seq,
+    &mut active,
+    &mut active_byte,
+  )
+  .await?;
   Ok(ReplayOut {
     active,
     active_byte,

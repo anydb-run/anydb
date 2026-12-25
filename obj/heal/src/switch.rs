@@ -3,7 +3,8 @@
 use core::future::Future;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, StreamGetReq,
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
@@ -33,6 +34,40 @@ pub(crate) fn meta_matches(a: &ObjMeta, b: &ObjMeta) -> bool {
     && a.etag == b.etag
     && a.checksum == b.checksum
     && a.size_byte == b.size_byte
+}
+
+/// Verifies destination object metadata and streams payload bytes to confirm length and digest.
+pub(crate) async fn verify_dst_stream_matches<D: ObjStore + ObjStreamStore>(
+  dst: &D,
+  key: &ObjKey,
+  expected_size: u64,
+  expected_checksum: Checksum,
+  chunk_byte: usize,
+) -> HealResult<Option<ObjMeta>> {
+  let dst_meta = match dst.head(key).await {
+    Ok(meta) => meta,
+    Err(ObjErr::NotFound) => return Ok(None),
+    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+  };
+  if dst_meta.size_byte != expected_size || dst_meta.checksum != expected_checksum {
+    return Ok(None);
+  }
+  let mut req = StreamGetReq::new(key.clone());
+  req.chunk_byte = chunk_byte;
+  let mut hasher = ChecksumHasher::new(expected_checksum.alg);
+  let mut seen = 0_u64;
+  dst
+    .get_stream(req, |chunk| {
+      seen = seen.saturating_add(chunk.len() as u64);
+      hasher.update(&chunk);
+      async { Ok(()) }
+    })
+    .await
+    .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+  if seen != expected_size || hasher.finalize() != expected_checksum {
+    return Ok(None);
+  }
+  Ok(Some(dst_meta))
 }
 
 /// Durable switch record proving destination holds the verified copy of a source generation.
@@ -107,8 +142,8 @@ impl SwitchCommit {
     let wire: EncodedSwitchCommit = icode::decode(&body[6..])
       .map_err(|_| HealErr::Switch(Box::from("corrupt switch commit payload")))?;
     let key = ObjKey::parse(&wire.key).map_err(|e| HealErr::Switch(e.to_string().into()))?;
-    let alg =
-      ChecksumAlg::from_tag(wire.checksum_alg).map_err(|e| HealErr::Switch(e.to_string().into()))?;
+    let alg = ChecksumAlg::from_tag(wire.checksum_alg)
+      .map_err(|e| HealErr::Switch(e.to_string().into()))?;
     Ok(Self {
       key,
       src_version: wire.src_version,
@@ -186,7 +221,11 @@ impl<M: ObjStore> LocatorSwitch for StoreLocatorSwitch<M> {
     let encoded = commit.encode();
     match self
       .store
-      .put(&skey, &encoded, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .put(
+        &skey,
+        &encoded,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
     {
       Ok(_) => Ok(()),

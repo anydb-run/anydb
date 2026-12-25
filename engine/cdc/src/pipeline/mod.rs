@@ -7,14 +7,18 @@ use std::{collections::VecDeque, mem::size_of};
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource, KvErr};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
-use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId};
+use anydb_spi_type::{
+  CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId,
+};
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 pub use types::{
   CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
 };
 
-use crate::{Error, GcSafePoint, ResolvedHeap, Result, SafePointRegistration, hlc_to_tso, tso_to_hlc};
+use crate::{
+  Error, GcSafePoint, ResolvedHeap, Result, SafePointRegistration, hlc_to_tso, tso_to_hlc,
+};
 
 /// Ordered change pipeline for one API v2 keyspace.
 pub struct CdcPipeline<S> {

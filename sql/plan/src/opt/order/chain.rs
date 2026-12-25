@@ -23,7 +23,11 @@ pub(super) struct KeyItem {
   pub(super) nullable: bool,
 }
 
-pub(super) fn keys_satisfy_sort(provided: &[KeyItem], required: &[KeyItem], fixed_li: &[KeyId]) -> bool {
+pub(super) fn keys_satisfy_sort(
+  provided: &[KeyItem],
+  required: &[KeyItem],
+  fixed_li: &[KeyId],
+) -> bool {
   let mut pos = 0usize;
   for query in required {
     if fixed_li.contains(&query.id) {
@@ -48,7 +52,11 @@ pub(super) fn keys_satisfy_sort(provided: &[KeyItem], required: &[KeyItem], fixe
 
 /// Checks whether a prefix of `provided` covers all non-fixed entries of
 /// `required`, regardless of per-column sort directions or permutations.
-pub(super) fn prefix_covers_group<K: PartialEq>(provided: &[K], required: &[K], fixed_li: &[K]) -> bool {
+pub(super) fn prefix_covers_group<K: PartialEq>(
+  provided: &[K],
+  required: &[K],
+  fixed_li: &[K],
+) -> bool {
   if required.is_empty() {
     return true;
   }

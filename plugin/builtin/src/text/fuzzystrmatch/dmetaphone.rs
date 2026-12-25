@@ -726,6 +726,9 @@ pub fn fn_dmetaphone(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Plugin
   handler(arg_li, false, "dmetaphone")
 }
 
-pub fn fn_dmetaphone_alt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub fn fn_dmetaphone_alt(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   handler(arg_li, true, "dmetaphone_alt")
 }

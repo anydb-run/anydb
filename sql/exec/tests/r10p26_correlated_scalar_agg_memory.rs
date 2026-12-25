@@ -8,14 +8,14 @@ use std::{
   error,
   rc::Rc,
 };
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
-  ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult,
-  RowChunkSource, ScanExec, compile_rc,
+  ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec,
+  Result as ExecResult, RowChunkSource, ScanExec, compile_rc,
 };
 use anydb_expr::{BinaryOp, ExprNode};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
   ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef,
@@ -24,7 +24,8 @@ use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type CompiledExecResult = Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
+type CompiledExecResult =
+  Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
 
 const OUTER_TABLE_ID: u64 = 701;
 const INNER_TABLE_ID: u64 = 702;
@@ -98,7 +99,11 @@ struct TestLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -143,9 +148,13 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   })))?)
 }
 
-async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>, work_mem: usize) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
-    .with_work_mem(work_mem);
+async fn drain_exec(
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  work_mem: usize,
+) -> ExecResult<Vec<DataRow>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -525,10 +534,7 @@ fn scalar_agg_amplified_outer_keys_stay_within_work_mem() -> TestResult {
     let rows = drain_exec(&mut exec, 64 * 1024).await?;
     assert_eq!(rows.len(), outer_cnt as usize);
     assert_eq!(rows.first(), Some(&vec![int(0), int(0)]));
-    assert_eq!(
-      rows.last(),
-      Some(&vec![int(outer_cnt - 1), int(0)])
-    );
+    assert_eq!(rows.last(), Some(&vec![int(outer_cnt - 1), int(0)]));
     assert!(
       inner_cnt.get() > 1,
       "amplified outer keys must spill into bounded filtered batches"
@@ -584,7 +590,8 @@ fn scalar_agg_reset_after_work_mem_error_clears_partial_batches() -> TestResult 
       vec![SqlType::Int8, SqlType::Numeric],
     )?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()).with_work_mem(32);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(32);
     let err = loop {
       match exec.next_chunk(&mut ctx).await {
         Ok(Some(_)) => continue,

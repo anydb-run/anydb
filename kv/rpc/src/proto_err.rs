@@ -123,6 +123,81 @@ pub fn map_kv_to_rpc_err(err: KvErr) -> KvRpcErr {
   }
 }
 
+#[derive(icode::Encode, icode::Decode)]
+struct StaleEpochWire {
+  shard: u64,
+  expected: u64,
+  hint_owner: Option<u64>,
+}
+
+#[derive(icode::Encode, icode::Decode)]
+struct NotHeldWire {
+  shard: u64,
+}
+
+#[derive(icode::Encode, icode::Decode)]
+struct NotOwnerWire {
+  expected: u64,
+  actual: u64,
+}
+
+#[derive(icode::Encode, icode::Decode)]
+struct CdcCursorExpiredWire {
+  shard: u64,
+  cursor_ms: u64,
+  cursor_log: u32,
+  cursor_seq: u32,
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_hex(bytes: &[u8]) -> String {
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for &b in bytes {
+    out.push(HEX_LOWER[(b >> 4) as usize] as char);
+    out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+  }
+  out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+  let bytes = s.as_bytes();
+  if !bytes.len().is_multiple_of(2) {
+    return None;
+  }
+  let mut out = Vec::with_capacity(bytes.len() / 2);
+  let (pairs, _) = bytes.as_chunks::<2>();
+  for pair in pairs {
+    let hi = hex_nibble(pair[0])?;
+    let lo = hex_nibble(pair[1])?;
+    out.push((hi << 4) | lo);
+  }
+  Some(out)
+}
+
+fn encode_wire<T: icode::Encode>(v: &T) -> String {
+  encode_hex(&icode::encode(v))
+}
+
+fn decode_wire<T: for<'a> icode::Decode<'a>>(msg: &str) -> Result<T, KvRpcErr> {
+  let Some(raw) = decode_hex(msg) else {
+    return Err(KvRpcErr::Internal(Box::from(
+      "corrupt kv rpc error payload",
+    )));
+  };
+  icode::decode::<T>(&raw)
+    .map_err(|_| KvRpcErr::Internal(Box::from("corrupt kv rpc error payload")))
+}
+
 /// Encodes [`KvRpcErr`] into `(status_code, status_message)` for `hio_rpc`.
 pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
   match err {
@@ -130,15 +205,15 @@ pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
       shard,
       expected,
       hint_owner,
-    } => {
-      let hint = hint_owner.map_or(0_u64, |n| n.0);
-      let has_hint = u8::from(hint_owner.is_some());
-      (
-        ERR_STALE_EPOCH,
-        format!("{}:{}:{has_hint}:{hint}", shard.0, expected.0),
-      )
-    }
-    KvRpcErr::NotHeld(shard) => (ERR_NOT_HELD, shard.0.to_string()),
+    } => (
+      ERR_STALE_EPOCH,
+      encode_wire(&StaleEpochWire {
+        shard: shard.0,
+        expected: expected.0,
+        hint_owner: hint_owner.map(|n| n.0),
+      }),
+    ),
+    KvRpcErr::NotHeld(shard) => (ERR_NOT_HELD, encode_wire(&NotHeldWire { shard: shard.0 })),
     KvRpcErr::KeyLocked => (ERR_KEY_LOCKED, String::from("key locked")),
     KvRpcErr::Conflict => (ERR_CONFLICT, String::from("conflict")),
     KvRpcErr::AlreadyExists => (ERR_ALREADY_EXISTS, String::from("already exists")),
@@ -147,9 +222,13 @@ pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
     KvRpcErr::Timeout => (ERR_LOCK_TIMEOUT, String::from("lock timeout")),
     KvRpcErr::InvalidRange => (ERR_INVALID_RANGE, String::from("invalid range")),
     KvRpcErr::KeyTooLarge => (ERR_KEY_TOO_LARGE, String::from("key too large")),
-    KvRpcErr::NotOwner { expected, actual } => {
-      (ERR_NOT_OWNER, format!("{}:{}", expected.0, actual.0))
-    }
+    KvRpcErr::NotOwner { expected, actual } => (
+      ERR_NOT_OWNER,
+      encode_wire(&NotOwnerWire {
+        expected: expected.0,
+        actual: actual.0,
+      }),
+    ),
     KvRpcErr::CdcCursorExpired {
       shard,
       cursor_ms,
@@ -157,7 +236,12 @@ pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
       cursor_seq,
     } => (
       ERR_CDC_CURSOR_EXPIRED,
-      format!("{}:{cursor_ms}:{cursor_log}:{cursor_seq}", shard.0),
+      encode_wire(&CdcCursorExpiredWire {
+        shard: shard.0,
+        cursor_ms: *cursor_ms,
+        cursor_log: *cursor_log,
+        cursor_seq: *cursor_seq,
+      }),
     ),
     KvRpcErr::Unavailable(msg) => (ERR_UNAVAILABLE, msg.as_ref().to_owned()),
     KvRpcErr::Internal(msg) => (ERR_INTERNAL, msg.as_ref().to_owned()),
@@ -167,33 +251,17 @@ pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
 /// Decodes `(status_code, status_message)` back into [`KvRpcErr`].
 pub fn decode_err(code: u16, msg: &str) -> KvRpcErr {
   match code {
-    ERR_STALE_EPOCH => {
-      let mut parts = msg.split(':');
-      let Some(shard) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let Some(expected) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let hint_owner = match parts.next() {
-        Some("1") => {
-          let Some(hint) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-            return KvRpcErr::Internal(Box::from(msg));
-          };
-          Some(NodeId(hint))
-        }
-        Some("0") => None,
-        _ => return KvRpcErr::Internal(Box::from(msg)),
-      };
-      KvRpcErr::StaleEpoch {
-        shard: ShardId(shard),
-        expected: Epoch(expected),
-        hint_owner,
-      }
-    }
-    ERR_NOT_HELD => match msg.parse::<u64>() {
-      Ok(shard) => KvRpcErr::NotHeld(ShardId(shard)),
-      Err(_) => KvRpcErr::Internal(Box::from(msg)),
+    ERR_STALE_EPOCH => match decode_wire::<StaleEpochWire>(msg) {
+      Ok(w) => KvRpcErr::StaleEpoch {
+        shard: ShardId(w.shard),
+        expected: Epoch(w.expected),
+        hint_owner: w.hint_owner.map(NodeId),
+      },
+      Err(err) => err,
+    },
+    ERR_NOT_HELD => match decode_wire::<NotHeldWire>(msg) {
+      Ok(w) => KvRpcErr::NotHeld(ShardId(w.shard)),
+      Err(err) => err,
     },
     ERR_KEY_LOCKED => KvRpcErr::KeyLocked,
     ERR_CONFLICT => KvRpcErr::Conflict,
@@ -203,40 +271,22 @@ pub fn decode_err(code: u16, msg: &str) -> KvRpcErr {
     ERR_LOCK_TIMEOUT => KvRpcErr::Timeout,
     ERR_INVALID_RANGE => KvRpcErr::InvalidRange,
     ERR_KEY_TOO_LARGE => KvRpcErr::KeyTooLarge,
-    ERR_NOT_OWNER => {
-      let mut parts = msg.split(':');
-      let Some(expected) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let Some(actual) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      KvRpcErr::NotOwner {
-        expected: NodeId(expected),
-        actual: NodeId(actual),
-      }
-    }
-    ERR_CDC_CURSOR_EXPIRED => {
-      let mut parts = msg.split(':');
-      let Some(shard) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let Some(cursor_ms) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let Some(cursor_log) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      let Some(cursor_seq) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-        return KvRpcErr::Internal(Box::from(msg));
-      };
-      KvRpcErr::CdcCursorExpired {
-        shard: ShardId(shard),
-        cursor_ms,
-        cursor_log,
-        cursor_seq,
-      }
-    }
+    ERR_NOT_OWNER => match decode_wire::<NotOwnerWire>(msg) {
+      Ok(w) => KvRpcErr::NotOwner {
+        expected: NodeId(w.expected),
+        actual: NodeId(w.actual),
+      },
+      Err(err) => err,
+    },
+    ERR_CDC_CURSOR_EXPIRED => match decode_wire::<CdcCursorExpiredWire>(msg) {
+      Ok(w) => KvRpcErr::CdcCursorExpired {
+        shard: ShardId(w.shard),
+        cursor_ms: w.cursor_ms,
+        cursor_log: w.cursor_log,
+        cursor_seq: w.cursor_seq,
+      },
+      Err(err) => err,
+    },
     ERR_UNAVAILABLE => KvRpcErr::Unavailable(Box::from(msg)),
     _ => KvRpcErr::Internal(Box::from(msg)),
   }

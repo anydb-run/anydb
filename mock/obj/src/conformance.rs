@@ -10,11 +10,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 fn parse_key(raw: &str) -> Result<ObjKey, Box<str>> {
@@ -38,7 +34,10 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     )
     .await
     .map_err(|e| format!("put IfAbsent failed: {e}").into_boxed_str())?;
-  check(meta.size_byte == payload.len() as u64, "put size_byte mismatch")?;
+  check(
+    meta.size_byte == payload.len() as u64,
+    "put size_byte mismatch",
+  )?;
   check(meta.codec == CodecKind::Raw, "put codec metadata mismatch")?;
   check(
     meta.high_entropy_hint,
@@ -89,9 +88,7 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     "stale IfVersion replay must return VersionConflict",
   )?;
   let absent_key = parse_key("conf/obj/missing-cas")?;
-  let absent_cas = store
-    .put(&absent_key, b"x", PutCond::if_version(42))
-    .await;
+  let absent_cas = store.put(&absent_key, b"x", PutCond::if_version(42)).await;
   check(
     matches!(
       absent_cas,
@@ -413,7 +410,10 @@ pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
     "cancelled put_stream must leave zero committed object",
   )?;
 
-  for (suffix, alg) in [("crc32", ChecksumAlg::Crc32), ("crc32c", ChecksumAlg::Crc32c)] {
+  for (suffix, alg) in [
+    ("crc32", ChecksumAlg::Crc32),
+    ("crc32c", ChecksumAlg::Crc32c),
+  ] {
     let key = parse_key(&format!("conf/stream/{suffix}"))?;
     let part_li = [b"01234567".to_vec(), b"89abcdef".to_vec(), b"ghij".to_vec()];
     let idx = Cell::new(0_usize);
@@ -446,7 +446,10 @@ pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
       .get(&key)
       .await
       .map_err(|e| format!("get after put_stream({suffix}) failed: {e}").into_boxed_str())?;
-    check(got.meta.checksum == expected, "persisted checksum_alg mismatch")?;
+    check(
+      got.meta.checksum == expected,
+      "persisted checksum_alg mismatch",
+    )?;
     check(got.data == b"0123456789abcdefghij", "get payload mismatch")?;
 
     let mut streamed = Vec::new();
@@ -475,7 +478,10 @@ pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
       .await
       .map_err(|e| format!("get_stream({suffix}) failed: {e}").into_boxed_str())?;
     check(total == 9, "ranged get_stream byte count mismatch")?;
-    check(streamed == b"6789abcde", "ranged get_stream payload mismatch")?;
+    check(
+      streamed == b"6789abcde",
+      "ranged get_stream payload mismatch",
+    )?;
 
     let _ = store.delete(&key).await;
   }

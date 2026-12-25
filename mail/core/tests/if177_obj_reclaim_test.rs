@@ -365,7 +365,8 @@ fn if177_reclaim_covers_body_only_second_attachment_fail_cancel_and_lost_ack_res
     // Pause after writing attachment so we can lock the pending-publish queue key across commit.
     fault_obj.ctrl.put_cnt.set(0);
     fault_obj.ctrl.pause_on_put_at.set(Some(2));
-    let mut fut_ack = Box::pin(plane.store_inbound_message(tid, acct.account_id, &in_ack, &att_li_ack));
+    let mut fut_ack =
+      Box::pin(plane.store_inbound_message(tid, acct.account_id, &in_ack, &att_li_ack));
     let mut cx_ack = Context::from_waker(Waker::noop());
     assert!(matches!(fut_ack.as_mut().poll(&mut cx_ack), Poll::Pending));
     fault_obj.ctrl.pause_on_put_at.set(None);
@@ -373,7 +374,11 @@ fn if177_reclaim_covers_body_only_second_attachment_fail_cancel_and_lost_ack_res
     let g_prefix = reclaim_prefix_for(tid);
     let g_end = ordkey::prefix_end(&g_prefix).expect("end");
     let g_pairs = kv
-      .scan(&KeyRange::forward(g_prefix.clone(), g_end.clone(), 16), None, None)
+      .scan(
+        &KeyRange::forward(g_prefix.clone(), g_end.clone(), 16),
+        None,
+        None,
+      )
       .await
       .expect("scan reclaim");
     assert_eq!(g_pairs.len(), 1);
@@ -381,7 +386,12 @@ fn if177_reclaim_covers_body_only_second_attachment_fail_cancel_and_lost_ack_res
 
     let mut lock_txn = kv.begin(None).await.expect("begin lock");
     lock_txn
-      .lock_keys(&[pending_key.as_slice()], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[pending_key.as_slice()],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .expect("lock pending_key");
 
@@ -391,10 +401,14 @@ fn if177_reclaim_covers_body_only_second_attachment_fail_cancel_and_lost_ack_res
 
     // Queue entry still exists on disk alongside committed MessageRecord (simulating lost ack / crash before cleanup).
     assert_eq!(
-      kv.scan(&KeyRange::forward(g_prefix.clone(), g_end.clone(), 16), None, None)
-        .await
-        .expect("scan reclaim")
-        .len(),
+      kv.scan(
+        &KeyRange::forward(g_prefix.clone(), g_end.clone(), 16),
+        None,
+        None
+      )
+      .await
+      .expect("scan reclaim")
+      .len(),
       1
     );
     assert_eq!(count_tenant_objects(&raw_obj, tid).await, 4);
@@ -534,7 +548,12 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
     rel.register_static_table(&OUTBOX_SCHEMA);
     rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
     let out_key_text = raw_object_key(tid.get(), acct.account_id, out_msg.message_id);
-    let out_blob_ref = blob_ref(1, &out_key_text, &out_raw, placement_for_size(out_raw.len()));
+    let out_blob_ref = blob_ref(
+      1,
+      &out_key_text,
+      &out_raw,
+      placement_for_size(out_raw.len()),
+    );
     let ev_payload = MailEventPayloadMirror {
       message_id: out_msg.message_id,
       outbox_id: outbox.outbox_id,
@@ -577,7 +596,12 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
     });
     {
       let mut txn = rel
-        .begin(tid, DatabaseId::new(1), SchemaId::new(1), sys_table_id::OUTBOX)
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          sys_table_id::OUTBOX,
+        )
         .await
         .expect("begin outbox");
       let key = ev_entry.key();
@@ -634,13 +658,16 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       count_msg_objects(&obj, tid, acct.account_id, del_msg.message_id).await,
       2
     );
-    let rep_del = plane.reclaim_unreferenced_objects(tid).await.expect("reclaim del_msg");
+    let rep_del = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim del_msg");
     assert_eq!(rep_del.deleted_obj_cnt, 2);
     assert_eq!(
       count_msg_objects(&obj, tid, acct.account_id, del_msg.message_id).await,
       0
     );
-    assert!(
+    assert!(matches!(
       obj
         .head(
           &ObjKey::parse(&attachment_object_key(
@@ -651,9 +678,9 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
           ))
           .expect("k")
         )
-        .await
-        .is_err()
-    );
+        .await,
+      Err(ObjErr::NotFound)
+    ));
 
     // Delete out_msg while BOTH mail_outbox and Table 99 event reference its raw body.
     assert!(
@@ -662,7 +689,10 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
         .await
         .expect("delete out_msg")
     );
-    let rep_while_both = plane.reclaim_unreferenced_objects(tid).await.expect("reclaim 1");
+    let rep_while_both = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim 1");
     assert_eq!(rep_while_both.deleted_obj_cnt, 0);
     assert_eq!(rep_while_both.deferred_entry_cnt, 1);
 
@@ -691,8 +721,14 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
 
     // Complete mail_outbox, leaving ONLY the Table 99 trigger event reference.
     outbox.state = OUTBOX_DELIVERED;
-    plane.put_outbox(tid, &outbox).await.expect("mark outbox delivered");
-    let rep_while_event = plane.reclaim_unreferenced_objects(tid).await.expect("reclaim 2");
+    plane
+      .put_outbox(tid, &outbox)
+      .await
+      .expect("mark outbox delivered");
+    let rep_while_event = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim 2");
     assert_eq!(rep_while_event.deleted_obj_cnt, 0);
     assert_eq!(rep_while_event.deferred_entry_cnt, 1);
     assert_eq!(
@@ -706,7 +742,12 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
     // Release the final event reference by removing the Table 99 outbox row.
     {
       let mut txn = rel
-        .begin(tid, DatabaseId::new(1), SchemaId::new(1), sys_table_id::OUTBOX)
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          sys_table_id::OUTBOX,
+        )
         .await
         .expect("begin remove event");
       OutboxEntry::remove(&mut txn, &ev_entry.key())
@@ -715,23 +756,29 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       txn.commit().await.expect("commit remove event");
     }
 
-    let rep_final = plane.reclaim_unreferenced_objects(tid).await.expect("reclaim final");
+    let rep_final = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim final");
     assert_eq!(rep_final.deleted_obj_cnt, 1);
     assert_eq!(rep_final.resolved_entry_cnt, 1);
     assert_eq!(
       count_msg_objects(&obj, tid, acct.account_id, out_msg.message_id).await,
       0
     );
-    assert!(
+    assert!(matches!(
       email_binding
         .read_email_raw(&worker_blob, 0, out_raw.len())
-        .await
-        .is_err()
-    );
+        .await,
+      Err(anydb_spi_worker::WorkerErr::Db(_))
+    ));
 
     // Repeated reclamation must not delete other mail objects.
     assert_eq!(
-      plane.reclaim_unreferenced_objects(tid).await.expect("repeat"),
+      plane
+        .reclaim_unreferenced_objects(tid)
+        .await
+        .expect("repeat"),
       ReclaimReport::default()
     );
     assert_eq!(
@@ -749,5 +796,250 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       keep_att
     );
     assert_eq!(count_tenant_objects(&obj, tid).await, 2);
+  });
+}
+
+#[test]
+fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
+  block_on(async {
+    use anydb_mail_core::{OutboxReq, forward_object_key, worker_object_key};
+
+    let tid = tenant(42);
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let plane = MailPlane::new(kv.clone(), obj.clone()).expect("plane");
+    let (domain, _) = plane
+      .create_domain(tid, "fwd.example", 1, 1, 1)
+      .await
+      .expect("domain");
+    let rel = KvRelEngine::new(kv.clone());
+    rel.register_static_table(&OUTBOX_SCHEMA);
+    rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
+
+    // 1. Two distinct forward tasks produce distinct unique object keys (even for identical bytes).
+    let raw_a = raw_mail("fwd-a", b"shared-payload");
+    let raw_b = raw_mail("fwd-b", b"shared-payload");
+    let outbox_a_id = plane.alloc_id("mail_outbox_id").await.expect("id a");
+    let outbox_b_id = plane.alloc_id("mail_outbox_id").await.expect("id b");
+    let key_a_text = forward_object_key(tid.get(), outbox_a_id);
+    let key_b_text = forward_object_key(tid.get(), outbox_b_id);
+    assert_ne!(key_a_text, key_b_text);
+
+    let key_a = ObjKey::parse(&key_a_text).expect("key a");
+    let key_b = ObjKey::parse(&key_b_text).expect("key b");
+    obj
+      .put(&key_a, &raw_a, PutCond::if_absent())
+      .await
+      .expect("put fwd a");
+    obj
+      .put(&key_b, &raw_b, PutCond::if_absent())
+      .await
+      .expect("put fwd b");
+
+    let rcpt = vec!["dest@remote.example".to_owned()];
+    let mut outbox_a = plane
+      .create_outbox(&OutboxReq {
+        tenant_id: tid,
+        domain_id: domain.domain_id,
+        account_id: None,
+        message_id: 0,
+        envelope_from: "bounce@fwd.example",
+        rcpt_domain: "remote.example",
+        rcpt_to_li: &rcpt,
+        raw_blob_ref: blob_ref(1, &key_a_text, &raw_a, placement_for_size(raw_a.len())),
+        trace_id: 10,
+        hop_depth: 1,
+        now_ms: 10,
+      })
+      .await
+      .expect("create outbox a");
+    // Ensure outbox record matches allocated outbox_a_id or store explicit forward outbox with key_a.
+    outbox_a.raw_blob_raw = icode::encode(&blob_ref(
+      1,
+      &key_a_text,
+      &raw_a,
+      placement_for_size(raw_a.len()),
+    ));
+    plane
+      .put_outbox(tid, &outbox_a)
+      .await
+      .expect("put outbox a");
+
+    // Register forward reclaim keyed by `outbox_a.outbox_id`: overwrite key_a to `outbox_a.outbox_id`
+    // if `create_outbox` allocated a fresh id, and verify `read_outbox_raw` + deferred reclaim.
+    let fwd_id = outbox_a.outbox_id;
+    let fwd_key_text = forward_object_key(tid.get(), fwd_id);
+    let fwd_key = ObjKey::parse(&fwd_key_text).expect("fwd key");
+    obj
+      .put(&fwd_key, &raw_a, PutCond::if_absent())
+      .await
+      .expect("put canonical fwd key");
+    outbox_a.raw_blob_raw = icode::encode(&blob_ref(
+      1,
+      &fwd_key_text,
+      &raw_a,
+      placement_for_size(raw_a.len()),
+    ));
+    plane
+      .put_outbox(tid, &outbox_a)
+      .await
+      .expect("update outbox a");
+    plane
+      .register_forward_reclaim(tid, fwd_id, 20)
+      .await
+      .expect("register forward reclaim");
+
+    assert_eq!(
+      plane
+        .read_outbox_raw(tid, fwd_id)
+        .await
+        .expect("read fwd raw"),
+      raw_a
+    );
+    let rep_fwd_pending = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim while pending");
+    assert_eq!(rep_fwd_pending.deleted_obj_cnt, 0);
+    assert_eq!(rep_fwd_pending.deferred_entry_cnt, 1);
+
+    // Once outbox completes, forward object is deleted while unrelated forward object stays intact.
+    outbox_a.state = OUTBOX_DELIVERED;
+    plane
+      .put_outbox(tid, &outbox_a)
+      .await
+      .expect("complete outbox a");
+    let rep_fwd_done = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim after delivered");
+    assert_eq!(rep_fwd_done.deleted_obj_cnt, 1);
+    assert!(matches!(obj.get(&fwd_key).await, Err(ObjErr::NotFound)));
+    assert_eq!(obj.get(&key_b).await.expect("key_b untouched").data, raw_b);
+
+    // 2. Worker action body (`account_id = 0`) uses worker_object_key, read_referenced_raw,
+    //    defers while Table 99 event references it, and reclaims cleanly afterward.
+    let worker_msg_id = plane.alloc_id("mail_message_id").await.expect("worker id");
+    let worker_raw = raw_mail("worker", b"worker-body-bytes");
+    let worker_key_text = worker_object_key(tid.get(), worker_msg_id);
+    let worker_key = ObjKey::parse(&worker_key_text).expect("worker key");
+    obj
+      .put(&worker_key, &worker_raw, PutCond::if_absent())
+      .await
+      .expect("put worker body");
+
+    let worker_blob_ref = blob_ref(
+      1,
+      &worker_key_text,
+      &worker_raw,
+      placement_for_size(worker_raw.len()),
+    );
+    let worker_ev_payload = MailEventPayloadMirror {
+      message_id: worker_msg_id,
+      outbox_id: 0,
+      account_id: 0,
+      raw_blob_ref: worker_blob_ref,
+      total_size_byte: worker_raw.len() as u64,
+      trace_id: 77,
+      hop_depth: 1,
+    };
+    let worker_ev = OutboxEntry {
+      next_attempt_ms: 10,
+      event_id: 9901,
+      tenant_id: tid.get(),
+      rule_id: 1,
+      hop_depth: 1,
+      attempt: 1,
+      payload: Vec::new(),
+      truncated: false,
+      enqueued_ms: 10,
+      claim_owner: 0,
+      claim_gen: 0,
+    }
+    .with_envelope(&OutboxEnvelope {
+      origin_tenant_id: tid.get(),
+      runner_tenant_id: tid.get(),
+      engine_id: EngineId::MAIL.get(),
+      source_path: String::from("mail/fwd.example"),
+      event_kind: String::from("inbound"),
+      commit_ts: 10,
+      trace_id: 77,
+      inline_payload: icode::encode(&worker_ev_payload),
+      locator: Vec::new(),
+      target_module: String::from("ops"),
+      target_sub_path: String::from("/"),
+      target_version: None,
+      max_depth: 3,
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      is_alert_rule: false,
+    });
+    {
+      let mut txn = rel
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          sys_table_id::OUTBOX,
+        )
+        .await
+        .expect("begin worker ev");
+      let key = worker_ev.key();
+      let mut enc = Vec::new();
+      let mut builder = anydb_spi_rel::RowBuilder::new(&mut enc);
+      worker_ev.encode(&mut builder).expect("encode worker ev");
+      txn
+        .put(
+          sys_table_id::OUTBOX,
+          &key.shard_key(),
+          RowBytes::new(key.to_handle().as_slice(), &enc),
+          PutMode::Insert,
+        )
+        .await
+        .expect("put worker ev");
+      txn.commit().await.expect("commit worker ev");
+    }
+
+    plane
+      .register_worker_reclaim(tid, worker_msg_id, 30)
+      .await
+      .expect("register worker reclaim");
+    assert_eq!(
+      plane
+        .read_referenced_raw(tid, 0, worker_msg_id)
+        .await
+        .expect("read worker raw"),
+      worker_raw
+    );
+
+    let rep_worker_held = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim worker while event held");
+    assert_eq!(rep_worker_held.deleted_obj_cnt, 0);
+    assert_eq!(rep_worker_held.deferred_entry_cnt, 1);
+
+    // Release Table 99 event -> worker object reclaimed.
+    {
+      let mut txn = rel
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          sys_table_id::OUTBOX,
+        )
+        .await
+        .expect("begin remove worker ev");
+      OutboxEntry::remove(&mut txn, &worker_ev.key())
+        .await
+        .expect("remove worker ev");
+      txn.commit().await.expect("commit remove worker ev");
+    }
+    let rep_worker_done = plane
+      .reclaim_unreferenced_objects(tid)
+      .await
+      .expect("reclaim worker after event release");
+    assert_eq!(rep_worker_done.deleted_obj_cnt, 1);
+    assert!(matches!(obj.get(&worker_key).await, Err(ObjErr::NotFound)));
   });
 }

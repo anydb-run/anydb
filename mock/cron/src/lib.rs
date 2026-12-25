@@ -6,7 +6,7 @@ pub mod conformance;
 
 use std::{
   cell::{Cell, RefCell},
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   ops::Bound,
   rc::Rc,
 };
@@ -19,6 +19,7 @@ use anydb_spi_type::{Epoch, JobId, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 type DueKey = (i64, u64, u64);
+type LeaseKey = (u64, u64, u64, i64);
 type JobKey = (TenantId, JobId);
 type TargetCall = (TenantId, JobId, i64);
 
@@ -96,8 +97,10 @@ struct RunSlot {
 struct StoreState {
   epoch: Epoch,
   job_map: HashMap<JobKey, JobSlot>,
+  tenant_jobs: HashMap<TenantId, BTreeSet<JobId>>,
   due_map: BTreeMap<DueKey, JobKey>,
   run_map: HashMap<JobKey, BTreeMap<i64, RunSlot>>,
+  running_lease_map: BTreeSet<LeaseKey>,
   fault: Option<FaultState>,
 }
 
@@ -134,8 +137,10 @@ impl MockCronStore {
       state: Rc::new(RefCell::new(StoreState {
         epoch: Epoch::new(0),
         job_map: HashMap::new(),
+        tenant_jobs: HashMap::new(),
         due_map: BTreeMap::new(),
         run_map: HashMap::new(),
+        running_lease_map: BTreeSet::new(),
         fault: None,
       })),
     }
@@ -197,6 +202,11 @@ impl CronStore for MockCronStore {
     if job.enabled {
       state.due_map.insert(due_key(&job), key);
     }
+    state
+      .tenant_jobs
+      .entry(job.tenant_id)
+      .or_default()
+      .insert(job.job_id);
     let epoch = prev_epoch.max(state.epoch.get());
     state.job_map.insert(
       key,
@@ -216,26 +226,51 @@ impl CronStore for MockCronStore {
       return Ok(false);
     };
     state.due_map.remove(&due_key(&prev.meta));
+    if let Some(job_set) = state.tenant_jobs.get_mut(&tenant_id) {
+      job_set.remove(&job_id);
+      if job_set.is_empty() {
+        state.tenant_jobs.remove(&tenant_id);
+      }
+    }
+    let has_running = state.run_map.get(&key).is_some_and(|tree| {
+      tree
+        .values()
+        .any(|slot| slot.rec.status == CronRunStatus::Running)
+    });
+    if !has_running {
+      state.run_map.remove(&key);
+    }
     Ok(true)
   }
 
   async fn get_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<Option<CronJobMeta>> {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
-    Ok(state.job_map.get(&(tenant_id, job_id)).map(|slot| slot.meta.clone()))
+    Ok(
+      state
+        .job_map
+        .get(&(tenant_id, job_id))
+        .map(|slot| slot.meta.clone()),
+    )
   }
 
   async fn list_job(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
-    let mut job_li: Vec<CronJobMeta> = state
-      .job_map
-      .values()
-      .filter(|slot| slot.meta.tenant_id == tenant_id)
-      .map(|slot| slot.meta.clone())
-      .collect();
-    job_li.sort_by_key(|job| job.job_id);
-    Ok(job_li)
+    let Some(job_ids) = state.tenant_jobs.get(&tenant_id) else {
+      return Ok(Vec::new());
+    };
+    Ok(
+      job_ids
+        .iter()
+        .filter_map(|&job_id| {
+          state
+            .job_map
+            .get(&(tenant_id, job_id))
+            .map(|slot| slot.meta.clone())
+        })
+        .collect(),
+    )
   }
 
   async fn poll_due(&self, now_sec: i64, limit: usize) -> CronResult<Vec<CronJobMeta>> {
@@ -265,39 +300,45 @@ impl CronStore for MockCronStore {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let mut candidates: Vec<(u64, TenantId, JobId, i64)> = Vec::new();
-    for (&(tenant_id, job_id), run_tree) in &state.run_map {
-      for (&fire_sec, slot) in run_tree {
-        if slot.rec.status == CronRunStatus::Running && slot.lease_until_ms <= now_ms {
-          candidates.push((slot.lease_until_ms, tenant_id, job_id, fire_sec));
+    let upper = (now_ms, u64::MAX, u64::MAX, i64::MAX);
+    let mut out = Vec::new();
+    let mut orphan_keys = Vec::new();
+    for &(lease_ms, t_raw, j_raw, fire_sec) in state.running_lease_map.range(..=upper) {
+      let (Some(tenant_id), Some(job_id)) = (TenantId::new(t_raw), JobId::new(j_raw)) else {
+        orphan_keys.push((lease_ms, t_raw, j_raw, fire_sec));
+        continue;
+      };
+      let key = (tenant_id, job_id);
+      if state.job_map.contains_key(&key) {
+        if let Some(slot) = state.run_map.get(&key).and_then(|tree| tree.get(&fire_sec)) {
+          out.push(slot.rec.clone());
+          if out.len() >= limit {
+            break;
+          }
         }
+      } else {
+        orphan_keys.push((lease_ms, t_raw, j_raw, fire_sec));
       }
     }
-    candidates.sort_by_key(|&(lease_ms, tenant_id, job_id, fire_sec)| {
-      (lease_ms, tenant_id.get(), job_id.get(), fire_sec)
-    });
-
-    let mut out = Vec::new();
     let finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
-    for (_, tenant_id, job_id, fire_sec) in candidates {
-      if out.len() >= limit {
-        break;
-      }
-      let key = (tenant_id, job_id);
-      let job_exists = state.job_map.contains_key(&key);
+    for lease_key in orphan_keys {
+      state.running_lease_map.remove(&lease_key);
+      let (Some(tenant_id), Some(job_id)) = (TenantId::new(lease_key.1), JobId::new(lease_key.2))
+      else {
+        continue;
+      };
       if let Some(slot) = state
         .run_map
-        .get_mut(&key)
-        .and_then(|tree| tree.get_mut(&fire_sec))
+        .get_mut(&(tenant_id, job_id))
+        .and_then(|tree| tree.get_mut(&lease_key.3))
       {
-        if job_exists {
-          out.push(slot.rec.clone());
-        } else {
-          slot.rec.status = CronRunStatus::Failed;
-          slot.rec.finished_sec = finished_sec;
-          slot.rec.err_msg.get_or_insert_with(|| Box::from("job removed"));
-          slot.lease_until_ms = 0;
-        }
+        slot.rec.status = CronRunStatus::Failed;
+        slot.rec.finished_sec = finished_sec;
+        slot
+          .rec
+          .err_msg
+          .get_or_insert_with(|| Box::from("job removed"));
+        slot.lease_until_ms = 0;
       }
     }
     Ok(out)
@@ -334,9 +375,10 @@ impl CronStore for MockCronStore {
         state
           .due_map
           .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
-        state
-          .due_map
-          .insert(due_key_of(req.next_fire_sec, req.tenant_id, req.job_id), key);
+        state.due_map.insert(
+          due_key_of(req.next_fire_sec, req.tenant_id, req.job_id),
+          key,
+        );
         if let Some(slot_mut) = state.job_map.get_mut(&key) {
           slot_mut.meta.next_fire_sec = req.next_fire_sec;
           slot_mut.owner_epoch = req.owner_epoch.get();
@@ -344,16 +386,32 @@ impl CronStore for MockCronStore {
       } else if let Some(slot_mut) = state.job_map.get_mut(&key) {
         slot_mut.owner_epoch = req.owner_epoch.get();
       }
-      if let Some(run_slot) = state
+      let old_lease_ms = state
         .run_map
         .get_mut(&key)
         .and_then(|tree| tree.get_mut(&req.fire_sec))
-      {
-        run_slot.rec.claim_gen = next_gen;
-        run_slot.rec.attempt = next_attempt;
-        run_slot.rec.node_id = req.owner_node;
-        run_slot.lease_until_ms = lease_until_ms;
+        .map(|run_slot| {
+          let prev = run_slot.lease_until_ms;
+          run_slot.rec.claim_gen = next_gen;
+          run_slot.rec.attempt = next_attempt;
+          run_slot.rec.node_id = req.owner_node;
+          run_slot.lease_until_ms = lease_until_ms;
+          prev
+        });
+      if let Some(prev_ms) = old_lease_ms {
+        state.running_lease_map.remove(&(
+          prev_ms,
+          req.tenant_id.get(),
+          req.job_id.get(),
+          req.fire_sec,
+        ));
       }
+      state.running_lease_map.insert((
+        lease_until_ms,
+        req.tenant_id.get(),
+        req.job_id.get(),
+        req.fire_sec,
+      ));
       return Ok(Some(CronClaim {
         tenant_id: req.tenant_id,
         job_id: req.job_id,
@@ -371,9 +429,10 @@ impl CronStore for MockCronStore {
     state
       .due_map
       .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
-    state
-      .due_map
-      .insert(due_key_of(req.next_fire_sec, req.tenant_id, req.job_id), key);
+    state.due_map.insert(
+      due_key_of(req.next_fire_sec, req.tenant_id, req.job_id),
+      key,
+    );
     if let Some(slot_mut) = state.job_map.get_mut(&key) {
       slot_mut.meta.next_fire_sec = req.next_fire_sec;
       slot_mut.owner_epoch = req.owner_epoch.get();
@@ -396,6 +455,12 @@ impl CronStore for MockCronStore {
         lease_until_ms,
       },
     );
+    state.running_lease_map.insert((
+      lease_until_ms,
+      req.tenant_id.get(),
+      req.job_id.get(),
+      req.fire_sec,
+    ));
     Ok(Some(CronClaim {
       tenant_id: req.tenant_id,
       job_id: req.job_id,
@@ -438,10 +503,17 @@ impl CronStore for MockCronStore {
     {
       return Err(CronErr::ClaimFenced);
     }
+    let old_lease_ms = run_slot.lease_until_ms;
     run_slot.rec.status = status;
     run_slot.rec.finished_sec = finished_sec;
     run_slot.rec.err_msg = err_msg;
     run_slot.lease_until_ms = 0;
+    state.running_lease_map.remove(&(
+      old_lease_ms,
+      claim.tenant_id.get(),
+      claim.job_id.get(),
+      claim.fire_sec,
+    ));
     Ok(())
   }
 
@@ -521,7 +593,7 @@ impl MockCronTarget {
     } else {
       state.fault = Some(FaultState {
         remaining: n,
-        err: CronErr::Store(msg.into()),
+        err: CronErr::Target(msg.into()),
       });
     }
   }
@@ -537,10 +609,7 @@ impl CronTarget for MockCronTarget {
       if fault.remaining == 0 {
         state.fault = None;
       }
-      return Err(match err {
-        CronErr::Store(msg) => CronErr::Target(msg),
-        other => other,
-      });
+      return Err(err);
     }
     Ok(())
   }

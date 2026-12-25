@@ -5,8 +5,8 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy,
+  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, HandleLayout, ReplicaIdentity,
@@ -68,20 +68,11 @@ fn overlay_delta_respects_retargeted_immutable_index_layout() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
-    let mut txn = SqlTxn::begin(
-      store,
-      SqlTxnCfg::new().optimistic(),
-    )
-    .await?;
+    let mut txn = SqlTxn::begin(store, SqlTxnCfg::new().optimistic()).await?;
     let row = Row::new().with_field(ColId::new(1), OwnedDatum::Int8(10));
     let handle = Handle::Int(5);
 
-    let old_spec = IndexSpec::new(
-      OrgId::new(1),
-      4096,
-      IndexId::new(7),
-      vec![ColId::new(1)],
-    );
+    let old_spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7), vec![ColId::new(1)]);
     let new_spec = old_spec.with_phys_table_id(5120)?;
     let old_entry = old_spec.entry(&row, &handle)?.ok_or("missing old entry")?;
     let new_entry = new_spec.entry(&row, &handle)?.ok_or("missing new entry")?;
@@ -117,10 +108,18 @@ fn store_rejects_malformed_primary_keys_and_caches_valid_layout() -> TestResult 
   assert!(TableStore::new(dropped, ColId::new(2)).is_err());
 
   let mut int_pk = base_meta();
-  int_pk.constraint_li.push(pk_constraint(vec![ColId::new(1)]));
+  int_pk
+    .constraint_li
+    .push(pk_constraint(vec![ColId::new(1)]));
   let int_store = TableStore::new(int_pk, ColId::new(1))?;
-  assert_eq!(int_store.handle_layout(), &HandleLayout::IntPk(ColId::new(1)));
-  assert_eq!(int_store.handle_layout().handle_kind(), HandleKind::IntHandle);
+  assert_eq!(
+    int_store.handle_layout(),
+    &HandleLayout::IntPk(ColId::new(1))
+  );
+  assert_eq!(
+    int_store.handle_layout().handle_kind(),
+    HandleKind::IntHandle
+  );
   let int_handle = Handle::Int(42);
   assert_eq!(
     int_store.decode_row_handle(&int_store.row_key(&int_handle))?,

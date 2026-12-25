@@ -10,7 +10,7 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_plan::{
   ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
   ir::BoundValue,
-  opt::{PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter, factor_or_predicates},
+  opt::{PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx, factor_or_predicates},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
@@ -74,7 +74,14 @@ fn push_join(plan: &mut PlanIr, left: PlanId, right: PlanId) -> TestResult<PlanI
 fn cmp_i32(plan: &mut PlanIr, op: BinaryOp, slot: u32, val: i32) -> TestResult<ExprId> {
   let col = plan.push_expr(ExprNode::Column(slot), INT4_TY)?;
   let lit = plan.push_expr(ExprNode::Int4(val), INT4_TY)?;
-  Ok(plan.push_expr(ExprNode::Binary { op, left: col, right: lit }, BOOL_TY)?)
+  Ok(plan.push_expr(
+    ExprNode::Binary {
+      op,
+      left: col,
+      right: lit,
+    },
+    BOOL_TY,
+  )?)
 }
 
 fn is_null_expr(plan: &mut PlanIr, op: UnaryOp, slot: u32) -> TestResult<ExprId> {
@@ -123,7 +130,13 @@ fn call_func(plan: &mut PlanIr, id: FuncId, arg_li: &[ExprId], ty: ExprTy) -> Te
     plan.push_expr_arg(arg)?;
   }
   let arg_range = plan.expr_arg_range_tail(start)?;
-  Ok(plan.push_expr(ExprNode::FuncCall { id, arg_li: arg_range }, ty)?)
+  Ok(plan.push_expr(
+    ExprNode::FuncCall {
+      id,
+      arg_li: arg_range,
+    },
+    ty,
+  )?)
 }
 
 fn text_lit(plan: &mut PlanIr, value: &str) -> TestResult<ExprId> {
@@ -309,7 +322,10 @@ fn or_factor_deduplicates_large_permuted_conjunctions_via_canonical_keys() -> Te
       _ => {}
     }
   }
-  assert_eq!(ge0_cnt, 3, "permuted 128-conjunct branch must be deduplicated");
+  assert_eq!(
+    ge0_cnt, 3,
+    "permuted 128-conjunct branch must be deduplicated"
+  );
   // Second pass confirms canonical-key matching recognizes the implied ORs.
   assert!(!factor_or_predicates(&mut plan));
   Ok(())
@@ -357,7 +373,10 @@ fn splitter_pushes_temporal_ts_projection_and_rejects_bad_unit_via_anydb_expr() 
 
 #[test]
 fn static_in_hint_follows_or_chain_limit_and_estimated_cardinality() -> TestResult {
-  let hint_li = vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)];
+  let hint_li = vec![
+    ColumnHint::new(SqlType::Int8),
+    ColumnHint::new(SqlType::Int8),
+  ];
 
   // Non-key IN list: 127 stays without Bloom; 128 crosses OR_CHAIN_LIMIT -> Bloom.
   let mut p127 = PlanIr::new();

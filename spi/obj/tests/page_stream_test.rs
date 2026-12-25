@@ -118,7 +118,10 @@ fn put_cond_default_codecs_and_explicit_raw_override() {
   assert_eq!(StreamClass::Fresh.default_codec(), CodecKind::Lz4Fast);
   assert_eq!(StreamClass::Journal.default_codec(), CodecKind::Lz4Fast);
   assert_eq!(StreamClass::GcRewrite.default_codec(), CodecKind::Lz4Fast);
-  assert_eq!(StreamClass::ColdRepack.default_codec(), CodecKind::MzstdFrame);
+  assert_eq!(
+    StreamClass::ColdRepack.default_codec(),
+    CodecKind::MzstdFrame
+  );
 
   let cold = PutCond::overwrite().with_stream_class(StreamClass::ColdRepack);
   assert_eq!(cold.codec, CodecKind::MzstdFrame);

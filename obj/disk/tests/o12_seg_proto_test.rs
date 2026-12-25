@@ -39,7 +39,10 @@ fn superblock_dual_slot_alternation_and_corruption() {
   // Flip 1 bit in newer slot B -> falls back to slot A.
   let mut bad_b = bytes_b;
   bad_b[30] ^= 0x01;
-  assert_eq!(Superblock::decode(&bad_b), Err(SegProtoErr::ChecksumMismatch));
+  assert_eq!(
+    Superblock::decode(&bad_b),
+    Err(SegProtoErr::ChecksumMismatch)
+  );
   let (fallback, next_after_a) = select_newest_superblock(&bytes_a, &bad_b).unwrap();
   assert_eq!(fallback.seq.get(), 5);
   assert_eq!(next_after_a, SUPERBLOCK_SLOT_B_OFFSET);

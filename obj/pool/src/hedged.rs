@@ -515,6 +515,7 @@ pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
   jobs: impl IntoIterator<Item = (&'a str, Fut)>,
   mut on_ok: impl FnMut(&str, Duration),
   mut on_err: impl FnMut(&str),
+  mut on_tail_timeout: impl FnMut(&str),
 ) -> WriteQuorumOutcome
 where
   Fut: Future<Output = ObjResult<ObjMeta>>,
@@ -658,13 +659,13 @@ where
         for (i, slot) in inline_meta.iter_mut().enumerate().take(inline_cnt) {
           if let Some(m) = slot.take() {
             inline_futs[i].as_mut().set(None);
-            on_err(m.endpoint);
+            on_tail_timeout(m.endpoint);
           }
         }
         for (ov, slot) in overflow_meta.iter_mut().enumerate() {
           if let Some(m) = slot.take() {
             overflow_futs[ov].as_mut().set(None);
-            on_err(m.endpoint);
+            on_tail_timeout(m.endpoint);
           }
         }
         return Poll::Ready(if ok_cnt >= needed {

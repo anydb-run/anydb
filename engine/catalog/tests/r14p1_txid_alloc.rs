@@ -13,8 +13,7 @@ use ihash::HashSet;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-const MAX_TXID_EPOCH: u64 =
-  ((u32::MAX as u64) + 1 - FIRST_NORMAL_TXID as u64) / TXID_BATCH_SIZE;
+const MAX_TXID_EPOCH: u64 = ((u32::MAX as u64) + 1 - FIRST_NORMAL_TXID as u64) / TXID_BATCH_SIZE;
 
 fn client(cluster: &MockKvCluster) -> Result<ScopedMemKvStore, Box<dyn error::Error>> {
   Ok(cluster.scoped_by_name("anydb")?)
@@ -153,7 +152,10 @@ fn single_bit_flip_rejects_every_position_without_mutating_state() -> TestResult
       .put_raw(&key, &foreign.encode(), TimeoutBudget::empty())
       .await?;
     let foreign_probe = TxIdAllocator::new(client(&cluster)?, 7, 11);
-    assert!(matches!(foreign_probe.alloc().await, Err(Error::CorruptValue)));
+    assert!(matches!(
+      foreign_probe.alloc().await,
+      Err(Error::CorruptValue)
+    ));
     assert_eq!(foreign_probe.try_alloc_local(), None);
 
     // Restoring the valid watermark resumes from 3 + 4096 = 4099.
@@ -279,7 +281,10 @@ fn allocator_hands_out_last_full_batch_and_refuses_exhaustion() -> TestResult {
       .await?;
     let alloc = TxIdAllocator::new(c, 1, 2);
     let first_of_last = alloc.alloc().await?;
-    assert_eq!(first_of_last, before_last.next_xid().ok_or("valid next_xid")? as u32);
+    assert_eq!(
+      first_of_last,
+      before_last.next_xid().ok_or("valid next_xid")? as u32
+    );
     for _ in 1..TXID_BATCH_SIZE {
       assert!(alloc.try_alloc_local().is_some());
     }

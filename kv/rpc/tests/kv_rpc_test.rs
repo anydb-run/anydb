@@ -27,16 +27,13 @@ use anydb_kv_rpc::{
 };
 use anydb_kv_txn::{
   CdcPollErr, IntentReadAction, PrepareReq, TxnDecision, TxnStatus, check_intent_for_read,
-  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_mvcc_val_with_source,
-  encode_user_end, encode_user_prefix, is_meta_key, participant_abort, participant_commit,
-  participant_prepare, participant_status, participant_unlock, poll_shard_cdc_raw,
-  scan_intents_in_range,
+  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_mvcc_val_with_source, encode_user_end,
+  encode_user_prefix, is_meta_key, participant_abort, participant_commit, participant_prepare,
+  participant_status, participant_unlock, poll_shard_cdc_raw, scan_intents_in_range,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::NodeRoleMask;
-use anydb_spi_kv::{
-  KeyRange, KeyVersion, KvErr, ShardFence, WriteCond, WriteItem, WriteOp,
-};
+use anydb_spi_kv::{KeyRange, KeyVersion, KvErr, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_cache::RegionCfg;
@@ -134,40 +131,102 @@ impl KvLocalStore for MockKv {
     Ok(out)
   }
 
-  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+  async fn txn_prepare(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnCommitReq,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+  async fn txn_status(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnStatusReq,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+  async fn txn_get(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_single_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+    _ts: HlcTs,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+  async fn txn_scan(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+  async fn txn_lock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnLockReq,
+    _d: Option<DeadlineMs>,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock_pess(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockPessReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+  async fn txn_delete_range(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnDeleteRangeReq,
+  ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+  async fn poll_cdc(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 }
@@ -243,8 +302,14 @@ async fn local_short_circuit_remote_forward_and_stale_epoch_retry() {
       break;
     }
   }
-  client.put(local_key.clone(), b"fast".to_vec(), 100).await.unwrap();
-  assert_eq!(client.get(&local_key, 100).await.unwrap(), Some(b"fast".to_vec()));
+  client
+    .put(local_key.clone(), b"fast".to_vec(), 100)
+    .await
+    .unwrap();
+  assert_eq!(
+    client.get(&local_key, 100).await.unwrap(),
+    Some(b"fast".to_vec())
+  );
   assert_eq!(client.local_hit_cnt(), 2);
   assert_eq!(client.remote_rpc_cnt(), 0);
 
@@ -265,17 +330,34 @@ async fn local_short_circuit_remote_forward_and_stale_epoch_retry() {
     )
     .unwrap();
   client.apply_delta(&d_n2).unwrap();
-  client.put(b"rem:a".to_vec(), b"1".to_vec(), 100).await.unwrap();
-  client.put(b"rem:b".to_vec(), b"2".to_vec(), 100).await.unwrap();
-  assert_eq!(client.get(b"rem:a", 100).await.unwrap(), Some(b"1".to_vec()));
-  let rows = client.scan(b"rem:", b"rem:~", false, 10, 100).await.unwrap();
+  client
+    .put(b"rem:a".to_vec(), b"1".to_vec(), 100)
+    .await
+    .unwrap();
+  client
+    .put(b"rem:b".to_vec(), b"2".to_vec(), 100)
+    .await
+    .unwrap();
+  assert_eq!(
+    client.get(b"rem:a", 100).await.unwrap(),
+    Some(b"1".to_vec())
+  );
+  let rows = client
+    .scan(b"rem:", b"rem:~", false, 10, 100)
+    .await
+    .unwrap();
   assert_eq!(rows.len(), 2);
   assert!(client.remote_rpc_cnt() >= 4);
 
   // Simulate failover: node 2 responds StaleEpoch hinting node 3 -> client retries transparently.
-  node3_kv.data.borrow_mut().insert(b"rem:a".to_vec(), b"from-n3".to_vec());
+  node3_kv
+    .data
+    .borrow_mut()
+    .insert(b"rem:a".to_vec(), b"from-n3".to_vec());
   *node2_kv.redirect_once.borrow_mut() = Some((rem_shard, Epoch(50), NodeId(3)));
-  let d_clear = topo.clear_prefix_override(b"rem:".to_vec(), topo.ver()).unwrap();
+  let d_clear = topo
+    .clear_prefix_override(b"rem:".to_vec(), topo.ver())
+    .unwrap();
   let v = topo.ver();
   let d_shard2 = topo
     .set_shard_override_at_ver(
@@ -382,40 +464,102 @@ async fn local_and_remote_carry_same_epoch_and_reject_stale_commit() {
     ) -> Result<Vec<KvScanItem>, KvRpcErr> {
       Ok(Vec::new())
     }
-    async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    async fn txn_prepare(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnPrepareReq,
+    ) -> Result<KvTxnPrepareResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+    async fn txn_commit(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnCommitReq,
+    ) -> Result<KvTxnCommitResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+    async fn txn_abort(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnAbortReq,
+    ) -> Result<(), KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+    async fn txn_status(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnStatusReq,
+    ) -> Result<KvTxnStatusResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+    async fn txn_unlock(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnUnlockReq,
+    ) -> Result<(), KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+    async fn txn_get(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnGetReq,
+    ) -> Result<KvTxnGetResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+    async fn txn_single_commit(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnPrepareReq,
+      _ts: HlcTs,
+    ) -> Result<KvTxnCommitResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+    async fn txn_scan(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnScanReq,
+    ) -> Result<KvTxnScanResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+    async fn txn_lock(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnLockReq,
+      _d: Option<DeadlineMs>,
+    ) -> Result<KvTxnLockResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+    async fn txn_unlock_pess(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnUnlockPessReq,
+    ) -> Result<(), KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    async fn txn_delete_range(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvTxnDeleteRangeReq,
+    ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
-    async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+    async fn poll_cdc(
+      &self,
+      s: ShardId,
+      _e: Option<Epoch>,
+      _r: KvPollCdcReq,
+    ) -> Result<KvPollCdcResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
   }
@@ -1030,7 +1174,12 @@ impl KvLocalStore for TestLsmStore {
       encode_user_prefix(&req.end)
     };
     let rows = eng
-      .scan(&encode_user_prefix(&req.start), &end_bound, false, usize::MAX)
+      .scan(
+        &encode_user_prefix(&req.start),
+        &end_bound,
+        false,
+        usize::MAX,
+      )
       .await
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
     let mut visible: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
@@ -1178,7 +1327,8 @@ impl KvLocalStore for TestLsmStore {
     req: KvPollCdcReq,
   ) -> Result<KvPollCdcResp, KvRpcErr> {
     let eng = self.engine_checked(shard, epoch)?;
-    let after = anydb_spi_kv::CdcCursor::new(HlcTs::new(req.after_ms, req.after_log), req.after_seq);
+    let after =
+      anydb_spi_kv::CdcCursor::new(HlcTs::new(req.after_ms, req.after_log), req.after_seq);
     let sp = poll_shard_cdc_raw(&eng, after, req.limit as usize, req.include_same_ts)
       .await
       .map_err(|err| match err {
@@ -1191,7 +1341,12 @@ impl KvLocalStore for TestLsmStore {
         CdcPollErr::Kv(e) => map_kv_to_rpc_err(e),
       })?;
     Ok(KvPollCdcResp {
-      event_li: sp.page.event_li.into_iter().map(KvCdcEvent::from_spi).collect(),
+      event_li: sp
+        .page
+        .event_li
+        .into_iter()
+        .map(KvCdcEvent::from_spi)
+        .collect(),
       next_ms: sp.page.next_cursor.commit_ts.physical_ms,
       next_log: sp.page.next_cursor.commit_ts.logical,
       next_seq: sp.page.next_cursor.seq,
@@ -1348,7 +1503,10 @@ async fn if17_fenced_commit_snapshot_isolation_and_cond_merge() {
     Duration::from_secs(2),
     2,
   ));
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr2).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addr2).await.unwrap()),
+  );
   let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), Rc::clone(&now_cell));
 
   // Find a key on NodeId(1) and a key on NodeId(2).
@@ -1956,7 +2114,11 @@ async fn if107_wire_version_scan_versioned_locks_and_empty_range_delete() {
   assert_eq!(hist[2].val, b"v3");
 
   let (page1, more1) = coord
-    .scan_page(&KeyRange::reverse(b"k:", b"k:~", 1), hlc.now().unwrap(), None)
+    .scan_page(
+      &KeyRange::reverse(b"k:", b"k:~", 1),
+      hlc.now().unwrap(),
+      None,
+    )
     .await
     .unwrap();
   assert!(more1);

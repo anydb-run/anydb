@@ -73,7 +73,10 @@ pub(crate) async fn read_vol_exact<V: VolStore>(
   let read_len = usize::try_from(aligned_end - aligned_start)
     .map_err(|_| ObjErr::Backend("aligned read length overflow".into()))?;
   let mut buf = vec![0u8; read_len];
-  let got = vol.read_at(aligned_start, &mut buf).await.map_err(map_vol_err)?;
+  let got = vol
+    .read_at(aligned_start, &mut buf)
+    .await
+    .map_err(map_vol_err)?;
   if got < read_len {
     return Err(ObjErr::Corrupt {
       expected: read_len as u32,
@@ -126,7 +129,10 @@ pub(crate) async fn write_vol_unaligned<V: VolStore>(
 
   let start_in_blk = (offset - aligned_start) as usize;
   blk[start_in_blk..start_in_blk + data.len()].copy_from_slice(data);
-  vol.write_at(aligned_start, &blk).await.map_err(map_vol_err)?;
+  vol
+    .write_at(aligned_start, &blk)
+    .await
+    .map_err(map_vol_err)?;
   Ok(())
 }
 
@@ -162,8 +168,7 @@ pub(crate) async fn guard_and_format_superblock<V: VolStore>(
   seg_bytes: u64,
 ) -> ObjResult<(Superblock, u64)> {
   let head = read_vol_exact(vol, 0, SUPERBLOCK_GUARD_SIZE).await?;
-  verify_raw_volume_safe_to_format(&head)
-    .map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
+  verify_raw_volume_safe_to_format(&head).map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
   let mut sb = Superblock::new(
     vol_uuid,
     vol.capacity_byte(),
@@ -291,10 +296,12 @@ pub(crate) async fn read_frame_into_buf<V: VolStore>(
   let payload_start = key_start + klen;
   let payload_end = payload_start + slen;
   let payload_slice = &buf[payload_start..payload_end];
-  hdr.verify_payload(payload_slice).map_err(|_| ObjErr::Corrupt {
-    expected: hdr.payload_crc32c.get(),
-    actual: crc32c_simd::crc32c(payload_slice),
-  })?;
+  hdr
+    .verify_payload(payload_slice)
+    .map_err(|_| ObjErr::Corrupt {
+      expected: hdr.payload_crc32c.get(),
+      actual: crc32c_simd::crc32c(payload_slice),
+    })?;
   Ok((hdr, key_start, payload_start))
 }
 

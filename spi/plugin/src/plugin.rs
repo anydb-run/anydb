@@ -16,8 +16,7 @@ use crate::{
 pub type ScalarPluginFnPtr = fn(&[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
 
 /// Static zero-allocation scalar plugin function pointer paired with an inline `Copy` `u64` tag.
-pub type ScalarTaggedFnPtr =
-  fn(u64, &[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
+pub type ScalarTaggedFnPtr = fn(u64, &[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
 
 /// Static scalar dispatch target exported by stateless or `Copy`-tagged [`PgPlugin`] providers.
 #[derive(Clone, Copy)]
@@ -32,7 +31,10 @@ impl fmt::Debug for PluginScalarDispatch {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Ptr(_) => f.write_str("PluginScalarDispatch::Ptr(..)"),
-      Self::Tagged(_, tag) => f.debug_tuple("PluginScalarDispatch::Tagged").field(tag).finish(),
+      Self::Tagged(_, tag) => f
+        .debug_tuple("PluginScalarDispatch::Tagged")
+        .field(tag)
+        .finish(),
     }
   }
 }

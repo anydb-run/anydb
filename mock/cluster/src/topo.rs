@@ -40,6 +40,7 @@ pub struct MemTopoRouter {
   shard_count: NonZeroU32,
   topo_ver: TopoVer,
   member_map: HashMap<NodeId, MemberInfo>,
+  routable_data_li: Vec<NodeId>,
   prefix_override_li: Vec<(Vec<u8>, PrefixOverrideEntry)>,
   shard_override_map: HashMap<ShardId, ShardOverrideEntry>,
   shard_max_epoch: HashMap<ShardId, Epoch>,
@@ -56,6 +57,7 @@ impl MemTopoRouter {
       shard_count: nz,
       topo_ver: TopoVer(0),
       member_map: HashMap::new(),
+      routable_data_li: Vec::new(),
       prefix_override_li: Vec::new(),
       shard_override_map: HashMap::new(),
       shard_max_epoch: HashMap::new(),
@@ -77,6 +79,13 @@ impl MemTopoRouter {
   fn rebuild_cached_topo(&mut self) {
     let mut member_li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
     member_li.sort_unstable_by_key(|member| member.id);
+    self.routable_data_li.clear();
+    self.routable_data_li.extend(
+      member_li
+        .iter()
+        .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
+        .map(|member| member.id),
+    );
     self.cached_topo = Rc::new(ClusterTopo {
       ver: self.topo_ver,
       member_li,
@@ -118,47 +127,49 @@ impl MemTopoRouter {
     Ok(())
   }
 
-  fn match_prefix_override(
-    &self,
-    key: &[u8],
-    now_ms: DeadlineMs,
-  ) -> Option<PrefixOverrideEntry> {
-    let mut best: Option<(usize, PrefixOverrideEntry)> = None;
-    for (prefix, entry) in &self.prefix_override_li {
+  fn match_prefix_override(&self, key: &[u8], now_ms: DeadlineMs) -> Option<PrefixOverrideEntry> {
+    let first = *key.first()?;
+    // `prefix_override_li` is kept sorted lexicographically and excludes empty prefixes,
+    // so every prefix of `key` lies in `..upper` and shares `key[0]`.
+    let upper = self
+      .prefix_override_li
+      .partition_point(|(prefix, _)| prefix.as_slice() <= key);
+    for (prefix, entry) in self.prefix_override_li[..upper].iter().rev() {
+      if prefix[0] < first {
+        break;
+      }
       if entry.expire_ms.is_some_and(|exp| now_ms >= exp) {
         continue;
       }
       if key.starts_with(prefix) {
-        let len = prefix.len();
-        if best.is_none_or(|(best_len, _)| len > best_len) {
-          best = Some((len, *entry));
-        }
+        // `prefix_override_li` is lexicographically sorted and deduplicated, so the first
+        // active match in reverse order from `upper` is guaranteed to be the longest prefix.
+        return Some(*entry);
       }
     }
-    best.map(|(_, entry)| entry)
+    None
   }
 
   fn default_owner(&self, shard: ShardId) -> DriverResult<NodeId> {
-    let mut data_li: Vec<NodeId> = self
-      .member_map
-      .values()
-      .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
-      .map(|member| member.id)
-      .collect();
-    data_li.sort_unstable();
-    let len = data_li.len();
+    let len = self.routable_data_li.len();
     if len == 0 {
       return Err(DriverErr::NotFound("no active data member".into()));
     }
     let idx = usize::try_from(shard.0 % (len as u64))
       .map_err(|_| DriverErr::Internal("shard index overflow".into()))?;
-    data_li
+    self
+      .routable_data_li
       .get(idx)
       .copied()
       .ok_or_else(|| DriverErr::NotFound("no active data member".into()))
   }
 
-  fn decision_for(&self, shard: ShardId, owner: NodeId, shard_epoch: Option<Epoch>) -> RouteDecision {
+  fn decision_for(
+    &self,
+    shard: ShardId,
+    owner: NodeId,
+    shard_epoch: Option<Epoch>,
+  ) -> RouteDecision {
     RouteDecision {
       shard,
       owner,
@@ -467,14 +478,14 @@ impl RouteOverrideSpi for MemTopoRouter {
       epoch: lease.epoch,
       expire_ms: lease.expire_ms,
     };
-    if let Some((_, existing)) = self
+    match self
       .prefix_override_li
-      .iter_mut()
-      .find(|(existing_prefix, _)| existing_prefix.as_slice() == prefix)
+      .binary_search_by(|(existing_prefix, _)| existing_prefix.as_slice().cmp(prefix))
     {
-      *existing = entry;
-    } else {
-      self.prefix_override_li.push((prefix.to_vec(), entry));
+      Ok(idx) => self.prefix_override_li[idx].1 = entry,
+      Err(idx) => self
+        .prefix_override_li
+        .insert(idx, (prefix.to_vec(), entry)),
     }
     Ok(self.bump_ver())
   }
@@ -514,10 +525,9 @@ impl RouteOverrideSpi for MemTopoRouter {
     self.check_ver(expected_ver)?;
     match target {
       OverrideTarget::Prefix(prefix) => {
-        let Some(idx) = self
+        let Ok(idx) = self
           .prefix_override_li
-          .iter()
-          .position(|(p, _)| p.as_slice() == prefix)
+          .binary_search_by(|(p, _)| p.as_slice().cmp(prefix))
         else {
           return Err(DriverErr::NotFound("prefix override not found".into()));
         };

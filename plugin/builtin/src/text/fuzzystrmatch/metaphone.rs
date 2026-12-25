@@ -6,11 +6,7 @@
 use core::str::from_utf8;
 
 use anydb_plugin_core::{
-  arity_err,
-  datum_i32,
-  datum_str,
-  plugin_err,
-  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+  arity_err, datum_i32, datum_str, plugin_err, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};

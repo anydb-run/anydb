@@ -403,11 +403,9 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
       vec![ColId::new(2)],
     )
     .with_kind(IndexKind::Gin { raw: Vec::new() });
-    let alloc = BoundedAutoIdCache::new(
-      KvAutoIdStore::new(backend(&cluster)?),
-      AutoIdCfg::default(),
-    )
-    .map_err(|err| err.to_string())?;
+    let alloc =
+      BoundedAutoIdCache::new(KvAutoIdStore::new(backend(&cluster)?), AutoIdCfg::default())
+        .map_err(|err| err.to_string())?;
     let gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id))
       .map_err(|err| err.to_string())?;
     let mut txn = begin(&cluster).await?;

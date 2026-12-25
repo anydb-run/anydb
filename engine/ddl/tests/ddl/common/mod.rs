@@ -18,17 +18,16 @@ use anydb_catalog::{
   gc_lease_key, node_lease_key, schema_key,
 };
 use anydb_cdc::Error as CdcError;
-use anydb_spi_type::KeyspaceCodec;
 use anydb_ddl::{
   DdlCall, Error as DdlError, GcAdvance, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun,
   GcTask, SafePointPlane, SafePointReq, table_range,
 };
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
-use hio_sync::{AbortSource, AbortToken};
-
 pub use cluster::{AbortAfterScan, ConflictOnceStore, TestCluster, TestStore, TestTxn};
+use hio_sync::{AbortSource, AbortToken};
 
 /// Database every fixture table belongs to.
 pub const DB_ID: u64 = 2;
@@ -292,7 +291,11 @@ pub async fn seed_node_lease<B: KvStore + Clone>(kv: &B, node_id: u64) -> TestRe
     oldest_active_start_ts: 0,
   };
   Catalog::new(kv.clone())?
-    .put_raw(&node_lease_key(node.get()), &lease.encode(), TimeoutBudget::empty())
+    .put_raw(
+      &node_lease_key(node.get()),
+      &lease.encode(),
+      TimeoutBudget::empty(),
+    )
     .await?;
   Ok(())
 }

@@ -3,21 +3,14 @@
 use core::cmp::Ordering;
 use std::borrow::Cow;
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginIndexAmDef,
-  PluginManifest,
-  PluginScalarDispatch,
-  PluginTypeDef,
-  PluginResult,
-  ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginIndexAmDef,
+  PluginManifest, PluginResult, PluginScalarDispatch, PluginTypeDef, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
+
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// PostgreSQL `citext` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]

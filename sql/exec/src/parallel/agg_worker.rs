@@ -213,7 +213,8 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
         let Some(mut current) = job.take() else {
           continue;
         };
-        if let Err(err) = send_job_groups(job_id, worker_idx, part_cnt, &mut current, &mut ctx).await
+        if let Err(err) =
+          send_job_groups(job_id, worker_idx, part_cnt, &mut current, &mut ctx).await
         {
           let _ = current
             .reply
@@ -377,8 +378,15 @@ async fn send_job_groups(
         return Ok(());
       }
     }
-  } else if !send_encoded_batches(job_id, worker_idx, None, group_li, limit_byte, &mut job.reply)
-    .await?
+  } else if !send_encoded_batches(
+    job_id,
+    worker_idx,
+    None,
+    group_li,
+    limit_byte,
+    &mut job.reply,
+  )
+  .await?
   {
     return Ok(());
   }

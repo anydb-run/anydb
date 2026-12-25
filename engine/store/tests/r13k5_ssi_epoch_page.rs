@@ -191,8 +191,7 @@ fn r13k5_page_entry_reports_empty_ranges() -> TestResult {
     let safe_ts = next_ts(&cluster).await?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-        .await?,
+      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?,
       (0, None)
     );
     assert_eq!(
@@ -216,9 +215,7 @@ fn r13k5_exact_page_sweep_reports_cursor_and_finishes_empty() -> TestResult {
     let raw = cluster.scoped_by_name("anydb")?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
-    let (deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-      .await?;
+    let (deleted, next) = gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?;
     assert_eq!(deleted, PAGE_KEYS as usize);
     let cursor = next.ok_or("a full page must expose its next cursor")?;
     assert!(
@@ -252,9 +249,7 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
     let raw = cluster.scoped_by_name("anydb")?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
-    let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-      .await?;
+    let (first_deleted, next) = gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?;
     assert_eq!(first_deleted, PAGE_KEYS as usize);
     assert!(
       raw_get(&raw, &key_li[(PAGE_KEYS - 1) as usize])
@@ -262,9 +257,7 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
         .is_none()
     );
     assert!(
-      raw_get(&raw, &key_li[PAGE_KEYS as usize])
-        .await?
-        .is_some(),
+      raw_get(&raw, &key_li[PAGE_KEYS as usize]).await?.is_some(),
       "the next page must stay intact until its cursor runs"
     );
     let cursor = next.ok_or("cross-page sweep must return a cursor")?;
@@ -297,9 +290,7 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
     let fail_get = Rc::clone(&client.fail_get);
     let gc = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
 
-    let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-      .await?;
+    let (first_deleted, next) = gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?;
     assert_eq!(first_deleted, PAGE_KEYS as usize);
     let cursor = next.ok_or("first page must return its resume cursor")?;
 
@@ -327,8 +318,7 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
       assert!(raw_get(&raw, key).await?.is_none());
     }
     assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-        .await?,
+      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?,
       (0, None)
     );
     Ok(())

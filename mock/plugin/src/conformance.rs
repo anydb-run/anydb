@@ -6,11 +6,7 @@ use anydb_spi_plugin::{
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 /// Verifies scope identity, case-insensitive GUC read/write, abort token, and SQL execution on [`PluginHost`].
@@ -80,7 +76,9 @@ where
     "catalog view must return None for unknown manifest",
   )?;
   check(
-    view.resolve_func(scalar_name, scalar_arg_ty_li.len()).is_some(),
+    view
+      .resolve_func(scalar_name, scalar_arg_ty_li.len())
+      .is_some(),
     "catalog view must resolve registered scalar function by arity",
   )?;
   check(
@@ -88,7 +86,9 @@ where
     "scalar function must not report returns_set",
   )?;
   check(
-    view.resolve_func_typed(scalar_name, scalar_arg_ty_li).is_some(),
+    view
+      .resolve_func_typed(scalar_name, scalar_arg_ty_li)
+      .is_some(),
     "catalog view must resolve registered scalar function by types",
   )?;
   check(

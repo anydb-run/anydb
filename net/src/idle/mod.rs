@@ -14,7 +14,6 @@ use hio_conn::{
   IdleConnPool as HioIdleConnPool, IdleParkReq as HioIdleParkReq, IdleResume as HioIdleResume,
   IdleSweep as HioIdleSweep, IdleTake as HioIdleTake, IdleWake, ResumedConn as HioResumedConn,
 };
-
 pub use table::IdleSlotHandle;
 
 use self::table::IdleSessionBridge;
@@ -338,8 +337,6 @@ impl<S: IdleSessionSpi + 'static> IdleConnPool<S> {
   #[inline]
   #[must_use]
   pub fn slot_idle_deadline_ms(&self, key: IdleKey) -> Option<u64> {
-    self
-      .inner
-      .with_slot(key, |slot| slot.idle_deadline_ms())
+    self.inner.with_slot(key, |slot| slot.idle_deadline_ms())
   }
 }

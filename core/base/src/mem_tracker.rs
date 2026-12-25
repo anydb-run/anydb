@@ -256,7 +256,11 @@ impl MemTracker {
     };
     if matches!(level, MemLevel::Query) {
       let child_weak = Rc::downgrade(&child.inner);
-      let old_head = self.inner.borrow_mut().first_child.replace(child_weak.clone());
+      let old_head = self
+        .inner
+        .borrow_mut()
+        .first_child
+        .replace(child_weak.clone());
       if let Some(ref head_weak) = old_head
         && let Some(head_rc) = head_weak.upgrade()
       {

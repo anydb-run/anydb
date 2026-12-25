@@ -110,9 +110,8 @@ impl<B: KvStore> KvHnswIndex<B> {
         }
       };
       if state.delta_empty || encoded != raw_state {
-        mutation_li.push(
-          CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent),
-        );
+        mutation_li
+          .push(CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent));
       }
     }
     self.commit_txn_at(txn, mutation_li, budget).await?;
@@ -161,7 +160,11 @@ impl<B: KvStore> KvHnswIndex<B> {
           .await?;
         let next_state = HnswState {
           graph_epoch: state.graph_epoch.saturating_add(1),
-          delta_empty: if state_exists { state.delta_empty } else { true },
+          delta_empty: if state_exists {
+            state.delta_empty
+          } else {
+            true
+          },
           ..state
         };
         mutation_li.push(
@@ -175,7 +178,8 @@ impl<B: KvStore> KvHnswIndex<B> {
         );
         if config_missing {
           mutation_li.push(
-            CatalogMutation::put(&self.meta_key(), &config.encode()?).with_cond(WriteCond::IfAbsent),
+            CatalogMutation::put(&self.meta_key(), &config.encode()?)
+              .with_cond(WriteCond::IfAbsent),
           );
         }
         Ok((config, level0_li, next_state.graph_epoch, mutation_li))
@@ -342,13 +346,11 @@ impl<B: KvStore> KvHnswIndex<B> {
         ..state
       };
       mutation_li.push(
-        CatalogMutation::put(&self.state_key(), &next_state.encode()?).with_cond(
-          if state_exists {
-            WriteCond::IfPresent
-          } else {
-            WriteCond::IfAbsent
-          },
-        ),
+        CatalogMutation::put(&self.state_key(), &next_state.encode()?).with_cond(if state_exists {
+          WriteCond::IfPresent
+        } else {
+          WriteCond::IfAbsent
+        }),
       );
       if config_missing {
         mutation_li.push(
@@ -625,9 +627,8 @@ impl<B: KvStore> KvHnswIndex<B> {
         }
       };
       if state.delta_empty || encoded != raw_state {
-        mutation_li.push(
-          CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent),
-        );
+        mutation_li
+          .push(CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent));
       }
     }
     mutation_li.extend(extra_li);

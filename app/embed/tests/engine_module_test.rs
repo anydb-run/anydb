@@ -39,8 +39,5 @@ fn module_descriptor_uses_protocol_default_port() {
 fn server_module_dispatches_statically() {
   let layout = KeyspaceLayout::default();
   assert_eq!(layout.engine_name(EngineId::PG).as_ref(), "anydb_pg");
-  assert_eq!(
-    Some(PgModule::DEFAULT_PORT),
-    EngineId::PG.default_port()
-  );
+  assert_eq!(Some(PgModule::DEFAULT_PORT), EngineId::PG.default_port());
 }

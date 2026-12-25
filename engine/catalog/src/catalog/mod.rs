@@ -107,12 +107,7 @@ pub(crate) async fn scan_txn_pairs<T: KvTxn>(
       deadline,
     )
     .await?;
-  Ok(
-    kv_li
-      .into_iter()
-      .map(|pair| (pair.key, pair.val))
-      .collect(),
-  )
+  Ok(kv_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
 }
 
 /// Transactional catalog handle bound to one [`KvStore`] backend.
@@ -408,7 +403,11 @@ impl<B: KvStore> Catalog<B> {
       // issuing another round trip after the statement already expired.
       let deadline = budget_deadline(budget).map_err(E::from)?;
       let txn = self.begin_txn(budget).await.map_err(E::from)?;
-      let current = txn.get(key, deadline).await.map_err(Error::from).map_err(E::from)?;
+      let current = txn
+        .get(key, deadline)
+        .await
+        .map_err(Error::from)
+        .map_err(E::from)?;
       let next = update(current.as_deref())?;
       if next.as_deref() == current.as_deref() {
         let _ = txn.rollback().await;
@@ -423,7 +422,10 @@ impl<B: KvStore> Catalog<B> {
       } else {
         WriteCond::IfAbsent
       };
-      match self.commit_txn(txn, vec![entry.with_cond(cond)], budget).await {
+      match self
+        .commit_txn(txn, vec![entry.with_cond(cond)], budget)
+        .await
+      {
         Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
           attempt = attempt.saturating_add(1);
@@ -435,11 +437,7 @@ impl<B: KvStore> Catalog<B> {
   }
 
   /// Commits one buffered mutation batch in a fresh transaction.
-  async fn mutate(
-    &self,
-    mutation_li: Vec<CatalogMutation>,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
+  async fn mutate(&self, mutation_li: Vec<CatalogMutation>, budget: TimeoutBudget) -> Result<u64> {
     let txn = self.begin_txn(budget).await?;
     self.commit_txn(txn, mutation_li, budget).await
   }
@@ -583,9 +581,19 @@ impl<B: KvStore> Catalog<B> {
     let deadline = budget_deadline(budget)?;
     let schema_row = schema_key(org_id.get(), db_id.get(), schema_id.get());
     txn
-      .lock_keys(&[&schema_row], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .lock_keys(
+        &[&schema_row],
+        LockMode::Shared,
+        LockWaitPolicy::NoWait,
+        deadline,
+      )
       .await?;
-    if self.backend.get(&schema_row, None, deadline).await?.is_some() {
+    if self
+      .backend
+      .get(&schema_row, None, deadline)
+      .await?
+      .is_some()
+    {
       return Ok(());
     }
     if self

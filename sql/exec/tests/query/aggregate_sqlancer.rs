@@ -1,11 +1,11 @@
 //! SQLancer aggregate and comparison regressions.
 use std::{cmp::Ordering, error::Error};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, ValuesExec, cmp_datum,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -75,7 +75,8 @@ fn bit_and_bit_or_and_bit_xor_fold_integer_inputs() -> TestResult<()> {
       vec![AggSpec::new(AggFunc::BitXor, Some(ScalarExpr::col(0)))],
       vec![SqlType::Int4],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     assert_eq!(
       collect(&mut exec, &mut ctx).await?,
       vec![vec![int4(1 ^ 3 ^ 5)]]
@@ -88,7 +89,8 @@ fn bit_and_bit_or_and_bit_xor_fold_integer_inputs() -> TestResult<()> {
 fn bit_aggregates_ignore_nulls_and_return_null_when_empty() -> TestResult<()> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(
         vec![SqlType::Int4],

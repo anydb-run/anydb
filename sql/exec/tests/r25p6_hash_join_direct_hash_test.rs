@@ -139,7 +139,11 @@ fn single_key_exact_int_widths_and_null_bitmap_boundary() -> TestResult {
       ));
       let fast_rows = drain(&mut fast).await?;
       let fb_rows = drain(&mut fallback).await?;
-      assert_same_multiset(fast_rows, fb_rows, &format!("single mixed Int4/Int8 {kind:?}"));
+      assert_same_multiset(
+        fast_rows,
+        fb_rows,
+        &format!("single mixed Int4/Int8 {kind:?}"),
+      );
     }
 
     // Extreme i64 / u64 / i128 / u128 / Bool / Oid / Int1 / Int2 coverage.
@@ -147,8 +151,14 @@ fn single_key_exact_int_widths_and_null_bitmap_boundary() -> TestResult {
       vec![OwnedDatum::Int8(i64::MIN), OwnedDatum::Text("min".into())],
       vec![OwnedDatum::Int8(i64::MAX), OwnedDatum::Text("max".into())],
       vec![OwnedDatum::Int8(-1), OwnedDatum::Text("neg1".into())],
-      vec![OwnedDatum::Int8((1_i64 << 53) + 1), OwnedDatum::Text("p1".into())],
-      vec![OwnedDatum::Int8((1_i64 << 53) + 2), OwnedDatum::Text("p2".into())],
+      vec![
+        OwnedDatum::Int8((1_i64 << 53) + 1),
+        OwnedDatum::Text("p1".into()),
+      ],
+      vec![
+        OwnedDatum::Int8((1_i64 << 53) + 2),
+        OwnedDatum::Text("p2".into()),
+      ],
     ];
     let p_ext = vec![
       vec![OwnedDatum::Int8(i64::MIN), OwnedDatum::Int4(1)],
@@ -171,12 +181,24 @@ fn single_key_exact_int_widths_and_null_bitmap_boundary() -> TestResult {
 
     // Int128(-1) vs Uint128(u128::MAX) must never falsely match.
     let b128 = vec![
-      vec![OwnedDatum::Int128(CompactI128::new(-1)), OwnedDatum::Int4(1)],
-      vec![OwnedDatum::Int128(CompactI128::new(55)), OwnedDatum::Int4(2)],
+      vec![
+        OwnedDatum::Int128(CompactI128::new(-1)),
+        OwnedDatum::Int4(1),
+      ],
+      vec![
+        OwnedDatum::Int128(CompactI128::new(55)),
+        OwnedDatum::Int4(2),
+      ],
     ];
     let p128 = vec![
-      vec![OwnedDatum::Uint128(CompactU128::new(u128::MAX)), OwnedDatum::Int4(10)],
-      vec![OwnedDatum::Uint128(CompactU128::new(55)), OwnedDatum::Int4(20)],
+      vec![
+        OwnedDatum::Uint128(CompactU128::new(u128::MAX)),
+        OwnedDatum::Int4(10),
+      ],
+      vec![
+        OwnedDatum::Uint128(CompactU128::new(55)),
+        OwnedDatum::Int4(20),
+      ],
     ];
     let mut exec128 = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       values(vec![SqlType::Int128, SqlType::Int4], b128),
@@ -184,7 +206,12 @@ fn single_key_exact_int_widths_and_null_bitmap_boundary() -> TestResult {
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
-      vec![SqlType::Uint128, SqlType::Int4, SqlType::Int128, SqlType::Int4],
+      vec![
+        SqlType::Uint128,
+        SqlType::Int4,
+        SqlType::Int128,
+        SqlType::Int4,
+      ],
     )));
     let rows128 = drain(&mut exec128).await?;
     assert_eq!(rows128.len(), 1);
@@ -269,8 +296,16 @@ fn multi_key_exact_int_dense_mixed_null_sparse_and_grace_consistency() -> TestRe
       probe_rows.push(vec![pa, pb, OwnedDatum::Int8(i * 100)]);
     }
     // Add swapped tuple that must not match (1, 2) != (2, 1).
-    build_rows.push(vec![OwnedDatum::Int4(100), OwnedDatum::Int8(200), OwnedDatum::Int8(999)]);
-    probe_rows.push(vec![OwnedDatum::Int8(200), OwnedDatum::Int4(100), OwnedDatum::Int8(999)]);
+    build_rows.push(vec![
+      OwnedDatum::Int4(100),
+      OwnedDatum::Int8(200),
+      OwnedDatum::Int8(999),
+    ]);
+    probe_rows.push(vec![
+      OwnedDatum::Int8(200),
+      OwnedDatum::Int4(100),
+      OwnedDatum::Int8(999),
+    ]);
 
     let build_ty = vec![SqlType::Int4, SqlType::Int8, SqlType::Int8];
     let probe_ty = vec![SqlType::Int8, SqlType::Int4, SqlType::Int8];
@@ -284,7 +319,12 @@ fn multi_key_exact_int_dense_mixed_null_sparse_and_grace_consistency() -> TestRe
     ];
 
     // 1. In-memory vs Grace spill (directly verifies hash_batch_col == hash_of_col_slice).
-    for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+    for kind in [
+      JoinKind::Inner,
+      JoinKind::Left,
+      JoinKind::Right,
+      JoinKind::Full,
+    ] {
       let mut mem = PhysExec::HashJoin(Box::new(HashJoinExec::new(
         values(build_ty.clone(), build_rows.clone()),
         values(probe_ty.clone(), probe_rows.clone()),
@@ -363,14 +403,32 @@ fn multi_key_exact_int_dense_mixed_null_sparse_and_grace_consistency() -> TestRe
 
     // 3. Dense no-null (Int4, Int4), (Int8, Int8), (Int4, Int8), (Int8, Int4) + 3-col mixed.
     let b_3: Vec<DataRow> = (0..40_i32)
-      .map(|i| vec![OwnedDatum::Int2((i % 5) as i16), OwnedDatum::Int4(i % 7), OwnedDatum::Int8(i64::from(i % 3))])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int2((i % 5) as i16),
+          OwnedDatum::Int4(i % 7),
+          OwnedDatum::Int8(i64::from(i % 3)),
+        ]
+      })
       .collect();
     let p_3: Vec<DataRow> = (0..40_i32)
-      .map(|i| vec![OwnedDatum::Int8(i64::from(i % 5)), OwnedDatum::Int8(i64::from(i % 7)), OwnedDatum::Int4(i % 3)])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(i64::from(i % 5)),
+          OwnedDatum::Int8(i64::from(i % 7)),
+          OwnedDatum::Int4(i % 3),
+        ]
+      })
       .collect();
     let mut fast_3 = PhysExec::HashJoin(Box::new(HashJoinExec::new(
-      values(vec![SqlType::Int2, SqlType::Int4, SqlType::Int8], b_3.clone()),
-      values(vec![SqlType::Int8, SqlType::Int8, SqlType::Int4], p_3.clone()),
+      values(
+        vec![SqlType::Int2, SqlType::Int4, SqlType::Int8],
+        b_3.clone(),
+      ),
+      values(
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Int4],
+        p_3.clone(),
+      ),
       vec![ScalarExpr::Col(0), ScalarExpr::Col(1), ScalarExpr::Col(2)],
       vec![ScalarExpr::Col(0), ScalarExpr::Col(1), ScalarExpr::Col(2)],
       JoinKind::Inner,
@@ -439,7 +497,16 @@ fn non_integer_date_timestamp_mixed_numeric_and_non_binary_collation() -> TestRe
 
     // Date join (both in-memory and Grace spill).
     let b_date: Vec<DataRow> = (10_000..10_050_i32)
-      .map(|d| vec![if d == 10_010 { OwnedDatum::Null } else { OwnedDatum::Date(d) }, OwnedDatum::Int4(d)])
+      .map(|d| {
+        vec![
+          if d == 10_010 {
+            OwnedDatum::Null
+          } else {
+            OwnedDatum::Date(d)
+          },
+          OwnedDatum::Int4(d),
+        ]
+      })
       .collect();
     let p_date: Vec<DataRow> = (10_025..10_075_i32)
       .map(|d| vec![OwnedDatum::Date(d), OwnedDatum::Int4(d)])
@@ -477,16 +544,27 @@ fn non_integer_date_timestamp_mixed_numeric_and_non_binary_collation() -> TestRe
     let mut ts_exec = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       values(
         vec![SqlType::Timestamp, SqlType::Int4],
-        vec![vec![OwnedDatum::Timestamp(ts1), OwnedDatum::Int4(1)], vec![OwnedDatum::Timestamp(ts2), OwnedDatum::Int4(2)]],
+        vec![
+          vec![OwnedDatum::Timestamp(ts1), OwnedDatum::Int4(1)],
+          vec![OwnedDatum::Timestamp(ts2), OwnedDatum::Int4(2)],
+        ],
       ),
       values(
         vec![SqlType::Timestamp, SqlType::Int4],
-        vec![vec![OwnedDatum::Timestamp(ts2), OwnedDatum::Int4(20)], vec![OwnedDatum::Timestamp(ts3), OwnedDatum::Int4(30)]],
+        vec![
+          vec![OwnedDatum::Timestamp(ts2), OwnedDatum::Int4(20)],
+          vec![OwnedDatum::Timestamp(ts3), OwnedDatum::Int4(30)],
+        ],
       ),
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
-      vec![SqlType::Timestamp, SqlType::Int4, SqlType::Timestamp, SqlType::Int4],
+      vec![
+        SqlType::Timestamp,
+        SqlType::Int4,
+        SqlType::Timestamp,
+        SqlType::Int4,
+      ],
     )));
     let ts_rows = drain(&mut ts_exec).await?;
     assert_eq!(ts_rows.len(), 1);

@@ -169,7 +169,13 @@ pub async fn compact(
 ) -> GinResult<CompactReport> {
   let mut store = KvGinStore::new(txn);
   gin
-    .compact_page_li(&mut store, COMPACT_NOW_MS, u32::MAX, None, TimeoutBudget::empty())
+    .compact_page_li(
+      &mut store,
+      COMPACT_NOW_MS,
+      u32::MAX,
+      None,
+      TimeoutBudget::empty(),
+    )
     .await
 }
 

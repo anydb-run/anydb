@@ -3,7 +3,8 @@
 use std::{
   env, error, fs,
   path::PathBuf,
-  process, rc::Rc,
+  process,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -252,7 +253,8 @@ fn parallel_agg_full_channel_early_drop_and_concurrent_abort_do_not_deadlock() -
 
     // 1. Downstream early close: pull first output batch and drop immediately.
     {
-      let mut early_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+      let mut early_ctx =
+        TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut early_exec = make_agg();
       let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
       assert!(first_chunk.is_some());
@@ -319,7 +321,8 @@ fn parallel_hash_join_full_channel_early_drop_and_concurrent_abort_do_not_deadlo
 
     // 1. Downstream early close after reading only the first joined chunk.
     {
-      let mut early_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+      let mut early_ctx =
+        TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut early_exec = build_join_child(&build, &probe);
       let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
       assert!(first_chunk.is_some());

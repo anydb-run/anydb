@@ -201,7 +201,7 @@ impl MemKvStore {
             }
           }
           WriteCond::IfVersion(expected) => {
-            let Some((actual_ts, _, _)) = map.get(&item.key) else {
+            let Some((actual_ts, ..)) = map.get(&item.key) else {
               return Err(KvErr::VersionMismatch);
             };
             let actual = KeyVersion::from_hlc(*actual_ts);
@@ -368,10 +368,7 @@ impl MemKvTxn {
 
   fn register_wait(&self, key: Vec<u8>) -> WaitKeyUnlock {
     let waiter_id = self.store.next_waiter_id.get();
-    self
-      .store
-      .next_waiter_id
-      .set(waiter_id.saturating_add(1));
+    self.store.next_waiter_id.set(waiter_id.saturating_add(1));
     self
       .store
       .waiters
@@ -713,7 +710,8 @@ fn check_deadline(deadline: Option<DeadlineMs>) -> KvResult<()> {
   if limit.get() == 0 {
     return Err(KvErr::LockTimeout);
   }
-  let now = try_now_ms().map_err(|_| KvErr::Internal("hio runtime monotonic clock unavailable".into()))?;
+  let now =
+    try_now_ms().map_err(|_| KvErr::Internal("hio runtime monotonic clock unavailable".into()))?;
   if now >= limit.get() {
     return Err(KvErr::LockTimeout);
   }

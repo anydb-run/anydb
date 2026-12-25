@@ -36,7 +36,10 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     batch: u32,
     req: SafePointReq<'_, DdlCall<'_>, P>,
   ) -> Result<CreateIndexReport> {
-    let SafePointReq { safe_point, req: call } = req;
+    let SafePointReq {
+      safe_point,
+      req: call,
+    } = req;
     self
       .resume_index_with_gin(
         meta,
@@ -88,7 +91,10 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     batch: u32,
     req: SafePointReq<'_, DdlCall<'_>, P>,
   ) -> Result<CreateIndexReport> {
-    let SafePointReq { safe_point, req: call } = req;
+    let SafePointReq {
+      safe_point,
+      req: call,
+    } = req;
     self
       .create_index_inner(
         CreateIndexCall {

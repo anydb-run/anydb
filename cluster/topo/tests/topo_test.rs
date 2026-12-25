@@ -34,9 +34,7 @@ fn member_lifecycle_transitions_and_incarnation() {
     )
     .unwrap();
   // Disallowed direct transition Joining -> Draining.
-  let err = view
-    .begin_drain(NodeId(1), 1, DeadlineMs(20))
-    .unwrap_err();
+  let err = view.begin_drain(NodeId(1), 1, DeadlineMs(20)).unwrap_err();
   assert_eq!(
     err,
     TopoErr::InvalidTransition {
@@ -50,9 +48,7 @@ fn member_lifecycle_transitions_and_incarnation() {
     .unwrap();
   assert_eq!(view.active_member_li(), vec![NodeId(1)]);
 
-  view
-    .begin_drain(NodeId(1), 1, DeadlineMs(40))
-    .unwrap();
+  view.begin_drain(NodeId(1), 1, DeadlineMs(40)).unwrap();
   assert!(view.active_member_li().is_empty());
 
   // Draining -> Active is strictly disallowed.
@@ -104,7 +100,9 @@ fn member_lifecycle_transitions_and_incarnation() {
     )
     .unwrap();
   assert_eq!(
-    view.heartbeat_member(NodeId(1), 1, DeadlineMs(65)).unwrap_err(),
+    view
+      .heartbeat_member(NodeId(1), 1, DeadlineMs(65))
+      .unwrap_err(),
     TopoErr::StaleIncarnation {
       current: 2,
       incoming: 1,
@@ -195,13 +193,7 @@ fn stale_epoch_and_same_epoch_multi_shard_overrides() {
 fn out_of_order_duplicate_and_icode_delta_convergence() {
   let mut origin = TopoView::default();
   let d1 = origin
-    .join_member(
-      NodeId(1),
-      1,
-      ep(1, 9000),
-      NodeRoleMask::DATA,
-      DeadlineMs(1),
-    )
+    .join_member(NodeId(1), 1, ep(1, 9000), NodeRoleMask::DATA, DeadlineMs(1))
     .unwrap();
   let d2 = origin
     .activate_member(NodeId(1), 1, NodeRoleMask::DATA, DeadlineMs(2))
@@ -355,35 +347,20 @@ fn longest_prefix_match_and_expiry_gc() {
     Some((ShardId(1), NodeId(1)))
   );
   assert_eq!(view.gc_expired(DeadlineMs(500)), 2);
-  assert_eq!(
-    view.match_shard_override(ShardId(3), DeadlineMs(500)),
-    None
-  );
+  assert_eq!(view.match_shard_override(ShardId(3), DeadlineMs(500)), None);
 }
 
 #[test]
 fn deltas_since_and_snapshot_fallback() {
   let mut view = TopoView::new(2);
   view
-    .join_member(
-      NodeId(1),
-      1,
-      ep(1, 9000),
-      NodeRoleMask::DATA,
-      DeadlineMs(1),
-    )
+    .join_member(NodeId(1), 1, ep(1, 9000), NodeRoleMask::DATA, DeadlineMs(1))
     .unwrap();
   view
     .activate_member(NodeId(1), 1, NodeRoleMask::DATA, DeadlineMs(2))
     .unwrap();
   view
-    .join_member(
-      NodeId(2),
-      1,
-      ep(2, 9000),
-      NodeRoleMask::DATA,
-      DeadlineMs(3),
-    )
+    .join_member(NodeId(2), 1, ep(2, 9000), NodeRoleMask::DATA, DeadlineMs(3))
     .unwrap();
 
   // Oldest retained delta is ver 2, so since=0 requires snapshot fallback.
@@ -464,13 +441,7 @@ fn if140_dual_stack_canonical_icode_and_update_endpoints_replay() {
 
   let mut origin = TopoView::default();
   let d1 = origin
-    .join_member(
-      NodeId(7),
-      7,
-      ep(7, 9000),
-      NodeRoleMask::DATA,
-      DeadlineMs(1),
-    )
+    .join_member(NodeId(7), 7, ep(7, 9000), NodeRoleMask::DATA, DeadlineMs(1))
     .unwrap();
   let d2 = origin
     .activate_member(NodeId(7), 7, NodeRoleMask::DATA, DeadlineMs(2))
@@ -534,7 +505,10 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   for i in 1..=4_u16 {
     eight.push(
       NodeEndpoint::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, u8::try_from(i).unwrap())), 7000 + i),
+        SocketAddr::new(
+          IpAddr::V4(Ipv4Addr::new(10, 20, 0, u8::try_from(i).unwrap())),
+          7000 + i,
+        ),
         NetClass::Private,
         PlaneMask::CONTROL | PlaneMask::DATA,
         u8::try_from(i).unwrap(),
@@ -588,7 +562,10 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
     })
     .unwrap();
   assert_eq!(v2, TopoVer(v1.0 + 1));
-  assert_eq!(TopoSpi::member(&view, NodeId(11)).unwrap().endpoint_li, s_fwd);
+  assert_eq!(
+    TopoSpi::member(&view, NodeId(11)).unwrap().endpoint_li,
+    s_fwd
+  );
 
   let v3 = view
     .apply_member_cmd(MemberCmd::Activate {

@@ -75,10 +75,16 @@ fn identity_permission_matrix() {
   assert!(plat.require_platform().is_ok());
   assert!(plat.require_org_admin().is_ok());
   assert!(plat.require_viewer().is_ok());
-  assert_eq!(plat.resolve_org(Some(OrgId::new(9))).unwrap(), OrgId::new(9));
+  assert_eq!(
+    plat.resolve_org(Some(OrgId::new(9))).unwrap(),
+    OrgId::new(9)
+  );
 
   let tenant = tenant_identity(7, CAP_TENANT_ADMIN.union(CAP_VIEW));
-  assert!(matches!(tenant.require_platform(), Err(Error::Forbidden(_))));
+  assert!(matches!(
+    tenant.require_platform(),
+    Err(Error::Forbidden(_))
+  ));
   assert!(tenant.require_org_admin().is_ok());
   assert!(tenant.require_viewer().is_ok());
   assert_eq!(tenant.resolve_org(None).unwrap(), OrgId::new(7));
@@ -88,12 +94,21 @@ fn identity_permission_matrix() {
   ));
 
   let viewer = tenant_identity(7, CAP_VIEW);
-  assert!(matches!(viewer.require_org_admin(), Err(Error::Forbidden(_))));
+  assert!(matches!(
+    viewer.require_org_admin(),
+    Err(Error::Forbidden(_))
+  ));
   assert!(viewer.require_viewer().is_ok());
 
   let unprivileged = tenant_identity(7, CapMask::EMPTY);
-  assert!(matches!(unprivileged.require_org_admin(), Err(Error::Forbidden(_))));
-  assert!(matches!(unprivileged.require_viewer(), Err(Error::Forbidden(_))));
+  assert!(matches!(
+    unprivileged.require_org_admin(),
+    Err(Error::Forbidden(_))
+  ));
+  assert!(matches!(
+    unprivileged.require_viewer(),
+    Err(Error::Forbidden(_))
+  ));
 }
 
 #[test]
@@ -104,8 +119,14 @@ fn org_db_user_and_grant_flow() {
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
-    let org_a = plane.org_ensure(&plat, 10, 100, budget()).await.expect("org_a");
-    let org_b = plane.org_ensure(&plat, 10, 200, budget()).await.expect("org_b");
+    let org_a = plane
+      .org_ensure(&plat, 10, 100, budget())
+      .await
+      .expect("org_a");
+    let org_b = plane
+      .org_ensure(&plat, 10, 200, budget())
+      .await
+      .expect("org_b");
     let tenant_a = tenant_identity(org_a.get(), CAP_TENANT_ADMIN.union(CAP_VIEW));
 
     let req = DbRequest {
@@ -165,7 +186,12 @@ fn org_db_user_and_grant_flow() {
       .db_user_page(&tenant_a, receipt.db_id, None, 10, budget())
       .await
       .expect("db_user_page");
-    assert!(user_page.item_li.iter().any(|u| u.user_id == extra_uid.get()));
+    assert!(
+      user_page
+        .item_li
+        .iter()
+        .any(|u| u.user_id == extra_uid.get())
+    );
 
     let grant_li = plane
       .db_grant_list(&tenant_a, None, budget())
@@ -222,15 +248,34 @@ fn frozen_lifecycle() {
 
     let org_id = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get(), CAP_TENANT_ADMIN.union(CAP_VIEW));
-    let org_other = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org 2");
-    assert!(plane.freeze_account(&plat, "a@x", org_id, budget()).await.expect("freeze a"));
-    assert!(plane.freeze_account(&plat, "b@x", org_other, budget()).await.expect("freeze b"));
+    let org_other = plane
+      .org_ensure(&plat, 20, 2, budget())
+      .await
+      .expect("org 2");
+    assert!(
+      plane
+        .freeze_account(&plat, "a@x", org_id, budget())
+        .await
+        .expect("freeze a")
+    );
+    assert!(
+      plane
+        .freeze_account(&plat, "b@x", org_other, budget())
+        .await
+        .expect("freeze b")
+    );
     assert_eq!(
-      plane.get_frozen_org(&tenant, "a@x", org_id, budget()).await.expect("get frozen a"),
+      plane
+        .get_frozen_org(&tenant, "a@x", org_id, budget())
+        .await
+        .expect("get frozen a"),
       Some(org_id.get())
     );
     assert_eq!(
-      plane.get_frozen_org(&tenant, "b@x", org_id, budget()).await.expect("other-org invisible"),
+      plane
+        .get_frozen_org(&tenant, "b@x", org_id, budget())
+        .await
+        .expect("other-org invisible"),
       None
     );
     let tenant_page = plane
@@ -239,9 +284,17 @@ fn frozen_lifecycle() {
       .expect("tenant frozen page");
     assert_eq!(tenant_page.item_li.len(), 1);
     assert_eq!(tenant_page.item_li[0].login, "a@x");
-    assert!(plane.unfreeze_account(&plat, "a@x", org_id, budget()).await.expect("unfreeze"));
+    assert!(
+      plane
+        .unfreeze_account(&plat, "a@x", org_id, budget())
+        .await
+        .expect("unfreeze")
+    );
     assert_eq!(
-      plane.get_frozen_org(&plat, "a@x", org_id, budget()).await.expect("gone"),
+      plane
+        .get_frozen_org(&plat, "a@x", org_id, budget())
+        .await
+        .expect("gone"),
       None
     );
   });
@@ -316,8 +369,14 @@ fn usage_manifest_lifecycle() {
       .expect("user reader");
     let mid_month = utc_ms(2025, 3, 15);
     let mut share_li = vec![
-      (default_uid.get(), UsageReading::from_cumulative(mid_month, 1000, 20, 1024)),
-      (other_uid.get(), UsageReading::from_cumulative(mid_month, 2000, 40, 2048)),
+      (
+        default_uid.get(),
+        UsageReading::from_cumulative(mid_month, 1000, 20, 1024),
+      ),
+      (
+        other_uid.get(),
+        UsageReading::from_cumulative(mid_month, 2000, 40, 2048),
+      ),
     ];
     share_li.sort_by_key(|(uid, _)| *uid);
     assert!(
@@ -329,8 +388,14 @@ fn usage_manifest_lifecycle() {
 
     let later = utc_ms(2025, 3, 20);
     let mut regressed_li = vec![
-      (default_uid.get(), UsageReading::from_cumulative(later, 10, 1, 1024)),
-      (other_uid.get(), UsageReading::from_cumulative(later, 20, 2, 2048)),
+      (
+        default_uid.get(),
+        UsageReading::from_cumulative(later, 10, 1, 1024),
+      ),
+      (
+        other_uid.get(),
+        UsageReading::from_cumulative(later, 20, 2, 2048),
+      ),
     ];
     regressed_li.sort_by_key(|(uid, _)| *uid);
     assert!(matches!(

@@ -2,7 +2,10 @@
 
 use std::{
   cell::{Cell, RefCell},
+  future::{Future, poll_fn},
+  pin::pin,
   rc::Rc,
+  task::Poll,
 };
 
 use anydb_spi_obj::{
@@ -10,7 +13,9 @@ use anydb_spi_obj::{
   StreamPutInit,
 };
 use hio_quic_plain::PlainStream;
-use hio_rpc::{CallCtx, MsgKind, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame};
+use hio_rpc::{
+  CallCtx, MsgKind, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame,
+};
 use hio_trait::UdpDriver;
 
 use crate::{
@@ -85,8 +90,7 @@ pub(crate) async fn handle_put_stream<
         let mut s = stream_cell
           .take()
           .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
-        let read_res = read_frame(&mut s).await.map_err(map_rpc_err);
-        let frame = match read_res {
+        let frame = match read_frame_ctx(&mut s, &ctx).await {
           Ok(Some(frame)) => frame,
           Ok(None) => {
             stream_cell.set(Some(s));
@@ -235,8 +239,7 @@ pub(crate) async fn handle_get_stream<
           .take()
           .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
         while credit.get() == 0 {
-          let read_res = read_frame(&mut s).await.map_err(map_rpc_err);
-          let frame = match read_res {
+          let frame = match read_frame_ctx(&mut s, &ctx).await {
             Ok(Some(f)) => f,
             Ok(None) => {
               stream_cell.set(Some(s));
@@ -310,6 +313,31 @@ pub(crate) async fn handle_get_stream<
   .map_err(map_rpc_err);
   stream_cell.set(Some(s));
   res
+}
+
+async fn read_frame_ctx<D: UdpDriver + 'static>(
+  stream: &mut PlainStream<D>,
+  ctx: &CallCtx,
+) -> ObjResult<Option<RpcFrame>> {
+  ctx.check().map_err(map_ctx_err)?;
+  let read_fut = read_frame(stream);
+  let cancel_fut = ctx.cancelled();
+  let mut read_fut = pin!(read_fut);
+  let mut cancel_fut = pin!(cancel_fut);
+  let rpc_res = poll_fn(|cx| {
+    if let Poll::Ready(res) = read_fut.as_mut().poll(cx) {
+      return Poll::Ready(res);
+    }
+    if cancel_fut.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(Err(match ctx.check() {
+        Err(err) => err,
+        Ok(()) => RpcErr::Canceled,
+      }));
+    }
+    Poll::Pending
+  })
+  .await;
+  rpc_res.map_err(map_ctx_err)
 }
 
 async fn write_stream_msg<D: UdpDriver + 'static, T: icode::Encode>(

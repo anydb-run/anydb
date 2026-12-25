@@ -1,15 +1,14 @@
 //! S3 `PutBucketNotificationConfiguration` projection into `resource` (4),
 //! `trigger_rule` (7), and transactional `EventEmitSpi` event staging.
 
-use anydb_rel_sys::{ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord};
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
-use anydb_spi_rel::{
-  RelAutoId, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange,
-  ShardKey, decode_static_row_with,
+use anydb_rel_sys::{
+  ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
 };
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
+use anydb_spi_rel::{RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::{AuthSession, EventInput, EventScope, TriggerCtx};
 use anydb_spi_type::{
-  ColId, Datum, EngineId, EngineMask, IndexId, RowScratch, TenantId, normalize_fn_module_path,
+  ColId, Datum, EngineId, EngineMask, IndexId, TenantId, normalize_fn_module_path,
 };
 
 use crate::error::{Error, Result};
@@ -34,8 +33,8 @@ pub const EVENT_MASK_COMPLETE_MULTIPART: u64 = 1 << 1;
 pub const EVENT_MASK_DELETE: u64 = 1 << 2;
 
 const RESOURCE_IDX_TENANT_NS_ENGINE_NAME: IndexId = IndexId::new(1);
+const TRIGGER_RULE_IDX_TENANT_ENABLED: IndexId = IndexId::new(1);
 const DEFAULT_RULE_TIMEOUT_MS: u32 = 5_000;
-const RULE_SCAN_PAGE: usize = 1024;
 
 /// One configured S3 bucket notification target rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +86,9 @@ fn event_kind_li(event: &str) -> Option<&'static [(&'static str, u64)]> {
 fn validate_bucket(bucket: &str) -> Result<()> {
   if bucket.is_empty()
     || bucket.len() > 255
-    || bucket.bytes().any(|byte| {
-      !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
-    })
+    || bucket
+      .bytes()
+      .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
   {
     return Err(Error::InvalidArg("invalid bucket name"));
   }
@@ -112,7 +111,9 @@ fn normalize_target(path: &str) -> Result<String> {
       .bytes()
       .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\\')
   {
-    return Err(Error::InvalidArg("invalid notification target function path"));
+    return Err(Error::InvalidArg(
+      "invalid notification target function path",
+    ));
   }
   normalize_fn_module_path(path)
     .map_err(|_| Error::InvalidArg("invalid notification target function path"))
@@ -149,23 +150,19 @@ where
       &key_li,
     )
     .await?;
-  let shard = ShardKey::from_u64(tenant_id.get());
   for handle in handle_li {
     let key = <ResourceRowKey as RelKey>::decode(handle.as_slice())?;
-    if key.tenant_id != 0 && key.tenant_id != tenant_id.get() {
-      continue;
-    }
     let full_key = ResourceRowKey {
       tenant_id: tenant_id.get(),
       resource_id: key.resource_id,
     };
     if let Some(row) = ResourceRow::get(txn, &full_key).await?
+      && row.tenant_id == tenant_id.get()
       && row.namespace == namespace
       && row.engine_id == EngineId::S3.get()
       && row.name == bucket
       && row.retired_ms.is_none()
     {
-      let _ = shard;
       return Ok(Some(row));
     }
   }
@@ -269,37 +266,34 @@ pub fn stage_bucket_event<E: EventEmitSpi, S: EventTxnSink>(
   Ok(emitter.stage_in_txn(sink, req.ctx, &stage_req)?)
 }
 
-async fn scan_tenant_trigger_rules<T: RelTxn>(
+async fn lookup_tenant_trigger_rules<R: RelIndex, T: RelTxn>(
+  rel: &R,
   txn: &T,
   owner: TenantId,
 ) -> Result<Vec<TriggerRuleRecord>> {
-  let shard = ShardKey::from_u64(owner.get());
-  let mut start = Vec::new();
-  let mut batch = RowBatch::new();
-  let mut scratch = RowScratch::new();
   let mut out = Vec::new();
-  loop {
-    let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), RULE_SCAN_PAGE);
-    let mut scan = txn.scan(TriggerRuleRecord::TABLE, &range).await?;
-    let mut page_rows = 0usize;
-    let mut last_handle: Option<Vec<u8>> = None;
-    while scan.next_batch(&mut batch, RULE_SCAN_PAGE).await? > 0 {
-      for raw in batch.iter() {
-        page_rows += 1;
-        last_handle = Some(raw.handle.to_vec());
-        let row: TriggerRuleRecord = decode_static_row_with(raw.val, &mut scratch)?;
+  for enabled in [true, false] {
+    let key_li = [Datum::Uint8(owner.get()), Datum::Bool(enabled)];
+    let handle_li = rel
+      .lookup(
+        txn,
+        TriggerRuleRecord::TABLE,
+        TRIGGER_RULE_IDX_TENANT_ENABLED,
+        &key_li,
+      )
+      .await?;
+    for handle in handle_li {
+      let key = <TriggerRuleRecordKey as RelKey>::decode(handle.as_slice())?;
+      let full_key = TriggerRuleRecordKey {
+        tenant_id: owner.get(),
+        rule_id: key.rule_id,
+      };
+      if let Some(row) = TriggerRuleRecord::get(txn, &full_key).await?
+        && row.tenant_id == owner.get()
+      {
         out.push(row);
       }
     }
-    drop(scan);
-    if page_rows < RULE_SCAN_PAGE {
-      break;
-    }
-    let Some(mut next_start) = last_handle else {
-      break;
-    };
-    next_start.push(0);
-    start = next_start;
   }
   Ok(out)
 }
@@ -359,24 +353,45 @@ impl BucketNotificationConfig {
       return Err(Error::NotFound);
     };
 
-    let engine_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
+    let engine_mask = EngineMask::one(EngineId::S3)
+      .ok_or(Error::InvalidArg("invalid S3 engine mask"))?
+      .raw();
     let bucket_prefix = format!("s3/{}/", self.bucket);
-    let existing_li = scan_tenant_trigger_rules(txn, ctx.owner).await?;
+    let existing_li = lookup_tenant_trigger_rules(rel, txn, ctx.owner).await?;
     let mut deleted_cnt = 0usize;
     let mut remaining_enabled_mask = 0u64;
     for existing in existing_li {
-      if existing.tenant_id == ctx.owner.get()
-        && existing.engine_mask == engine_mask
-        && existing.source_prefix.starts_with(&bucket_prefix)
-      {
+      if existing.engine_mask == engine_mask && existing.source_prefix.starts_with(&bucket_prefix) {
         TriggerRuleRecord::remove(txn, &existing.key()).await?;
         deleted_cnt += 1;
-      } else if existing.tenant_id == ctx.owner.get() && existing.enabled {
+      } else if existing.enabled {
         remaining_enabled_mask |= existing.engine_mask;
       }
     }
 
-    let mut out = Vec::new();
+    let need_cnt: usize = self
+      .rule_li
+      .iter()
+      .flat_map(|r| r.event_li.iter())
+      .filter_map(|event| event_kind_li(event))
+      .map(<[_]>::len)
+      .sum();
+    let mut next_rule_id = if need_cnt > 0 {
+      let need_u32 = u32::try_from(need_cnt).map_err(|_| Error::InvalidArg("too many rules"))?;
+      let id_range = rel
+        .fetch_range(txn, TriggerRuleRecord::TABLE, ColId::new(1), need_u32)
+        .await?;
+      if id_range.len() < u64::from(need_u32) {
+        return Err(Error::Notify(Box::from(
+          "auto-id allocator returned fewer rule ids than requested",
+        )));
+      }
+      u64::try_from(id_range.start()).map_err(|_| Error::InvalidArg("negative trigger rule id"))?
+    } else {
+      0
+    };
+
+    let mut out = Vec::with_capacity(need_cnt);
     for rule in &self.rule_li {
       let target_path = normalize_target(&rule.target_fn_path)?;
       for event in &rule.event_li {
@@ -384,11 +399,8 @@ impl BucketNotificationConfig {
           continue;
         };
         for &(kind, event_mask) in kind_li {
-          let id_range = rel
-            .fetch_range(txn, TriggerRuleRecord::TABLE, ColId::new(1), 1)
-            .await?;
-          let rule_id = u64::try_from(id_range.start())
-            .map_err(|_| Error::InvalidArg("negative trigger rule id"))?;
+          let rule_id = next_rule_id;
+          next_rule_id += 1;
           let source_prefix = format!(
             "s3/{}/{}*#{kind}",
             self.bucket,

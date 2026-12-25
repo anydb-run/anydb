@@ -79,12 +79,7 @@ impl ObjHost for NoopObjHost {
     Err(WorkerErr::Obj(Box::from("obj binding disabled")))
   }
 
-  async fn put(
-    &self,
-    _key: &str,
-    _data: &[u8],
-    _opt: ObjPutOpt,
-  ) -> WorkerResult<Option<ObjMeta>> {
+  async fn put(&self, _key: &str, _data: &[u8], _opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
     Err(WorkerErr::Obj(Box::from("obj binding disabled")))
   }
 

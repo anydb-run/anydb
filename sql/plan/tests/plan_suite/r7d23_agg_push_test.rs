@@ -562,12 +562,7 @@ fn r10p3_computed_sum_expression_stays_unpushed() -> TestResult {
     },
     INT8_TY,
   )?;
-  let agg = push_agg_node(
-    &mut plan,
-    join,
-    &[0],
-    &[(AggFunc::Sum, Some(plus), false)],
-  )?;
+  let agg = push_agg_node(&mut plan, join, &[0], &[(AggFunc::Sum, Some(plus), false)])?;
   set_select_root(&mut plan, agg);
   OptimizerPipeline::reorder_join(&mut plan, &stats);
   assert_eq!(count_agg_nodes(&plan, plan.root), 1);

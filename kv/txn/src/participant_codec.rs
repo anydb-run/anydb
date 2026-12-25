@@ -91,9 +91,18 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
   if raw.len() < 2 || raw[..2] != TXN_MAGIC {
     return Err(KvErr::Internal(Box::from("corrupt 2pc txn magic")));
   }
-  let (txn_id, physical_ms, logical, primary_key, is_primary, dec_tag, commit_ms, commit_log, key_li): TxnWireOwned =
-    icode::decode(&raw[2..])
-      .map_err(|e| KvErr::Internal(format!("corrupt 2pc txn record: {e}").into()))?;
+  let (
+    txn_id,
+    physical_ms,
+    logical,
+    primary_key,
+    is_primary,
+    dec_tag,
+    commit_ms,
+    commit_log,
+    key_li,
+  ): TxnWireOwned = icode::decode(&raw[2..])
+    .map_err(|e| KvErr::Internal(format!("corrupt 2pc txn record: {e}").into()))?;
   let decision = match dec_tag {
     0 => TxnDecision::Pending,
     1 => TxnDecision::Committed {

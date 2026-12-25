@@ -83,9 +83,7 @@ fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<ScopedMemKvStore>> {
   )))
 }
 
-async fn collect_int_li(
-  exec: &mut PhysExec<ScopedMemKvStore>,
-) -> Result<Vec<i64>, Box<dyn Error>> {
+async fn collect_int_li(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<i64>, Box<dyn Error>> {
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

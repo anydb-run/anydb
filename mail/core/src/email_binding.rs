@@ -8,7 +8,10 @@ use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
 
-use crate::{MailPlane, OutboundMessageInput, mailbox::CreateAccountReq, platform::current_ms};
+use crate::{
+  Error, MAX_MAIL_HOP_DEPTH, MailPlane, OutboundMessageInput, domain::normalize_domain,
+  mailbox::CreateAccountReq, platform::current_ms,
+};
 
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
 const DEFAULT_QUOTA_BYTE: u64 = 1024 * 1024 * 1024;
@@ -23,11 +26,10 @@ fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
     return Err(WorkerErr::EmailDenied(Box::from("invalid mailbox address")));
   };
   let local = local.trim().to_ascii_lowercase();
-  let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-  if local.is_empty() || domain.is_empty() {
-    return Err(WorkerErr::EmailDenied(Box::from(
-      "empty local part or domain",
-    )));
+  let domain = normalize_domain(domain)
+    .map_err(|_| WorkerErr::EmailDenied(Box::from("invalid mailbox domain")))?;
+  if local.is_empty() {
+    return Err(WorkerErr::EmailDenied(Box::from("empty local part")));
   }
   Ok((local, domain))
 }
@@ -76,6 +78,10 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
     req: OutboundEmailReq,
     ctx: TriggerCtx,
   ) -> WorkerResult<OutboundEmailRes> {
+    let next_hop_depth = ctx.hop_depth.saturating_add(1);
+    if next_hop_depth >= MAX_MAIL_HOP_DEPTH {
+      return Err(WorkerErr::LoopDepthExceeded);
+    }
     let (from_local, from_domain) = split_mailbox(&req.from)?;
     let domain = self
       .plane
@@ -143,12 +149,18 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
           subject: Some(&req.subject),
           bucket_resource_id: self.bucket_resource_id,
           trace_id: ctx.trace_id,
-          hop_depth: ctx.hop_depth,
+          hop_depth: next_hop_depth,
           now_ms,
         },
       )
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(|err| match err {
+        Error::LoopDepthExceeded => WorkerErr::LoopDepthExceeded,
+        Error::QuotaExceeded | Error::Suppressed | Error::PermissionDenied => {
+          WorkerErr::EmailDenied(err.to_string().into())
+        }
+        other => WorkerErr::Db(other.to_string().into()),
+      })?;
 
     Ok(OutboundEmailRes {
       message_id: msg.message_id,
@@ -205,8 +217,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?
       .ok_or_else(|| WorkerErr::EmailDenied(Box::from("mailbox domain not found")))?;
     let mut pw_seed = [0u8; 16];
-    getrandom::fill(&mut pw_seed)
-      .map_err(|_| WorkerErr::Db(Box::from("os entropy failure")))?;
+    getrandom::fill(&mut pw_seed).map_err(|_| WorkerErr::Db(Box::from("os entropy failure")))?;
     let account = self
       .plane
       .create_account(&CreateAccountReq {

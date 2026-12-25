@@ -219,7 +219,10 @@ fn asymmetric_hash_cost_joins_small_dim_before_large_pair() -> TestResult {
 
   // Large peer (730k) must NOT join 3.8M fact before (dim_mid JOIN dim_tiny = 1k).
   let jp_730k = make_plan(730_000.0)?;
-  assert!(has_jp_pair(&jp_730k, 2, 3), "dim_mid and dim_tiny must join first");
+  assert!(
+    has_jp_pair(&jp_730k, 2, 3),
+    "dim_mid and dim_tiny must join first"
+  );
   assert!(
     !has_jp_pair(&jp_730k, 0, 1),
     "fact must not join 730k large_dim below the 1k dimension join"
@@ -229,7 +232,10 @@ fn asymmetric_hash_cost_joins_small_dim_before_large_pair() -> TestResult {
   // favor the L2-resident 1k dimension build over building 140k-150k rows first.
   for rows in [150_000.0, 140_000.0] {
     let jp = make_plan(rows)?;
-    assert!(has_jp_pair(&jp, 2, 3), "dim_mid and dim_tiny must join first for rows={rows}");
+    assert!(
+      has_jp_pair(&jp, 2, 3),
+      "dim_mid and dim_tiny must join first for rows={rows}"
+    );
     assert!(
       !has_jp_pair(&jp, 0, 1),
       "small 1k build should precede {rows}-row build on near-tie"
@@ -255,7 +261,10 @@ fn reorder_join_prefers_small_dim_chain_over_two_large_tables() -> TestResult {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       1_500_000,
-      vec![plain_col(SqlType::Int8, 1_500_000), plain_col(SqlType::Int8, 2)],
+      vec![
+        plain_col(SqlType::Int8, 1_500_000),
+        plain_col(SqlType::Int8, 2),
+      ],
     ),
   );
   stats.insert_with_col_li(
@@ -275,7 +284,10 @@ fn reorder_join_prefers_small_dim_chain_over_two_large_tables() -> TestResult {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       10_000,
-      vec![plain_col(SqlType::Int8, 10_000), plain_col(SqlType::Int8, 25)],
+      vec![
+        plain_col(SqlType::Int8, 10_000),
+        plain_col(SqlType::Int8, 25),
+      ],
     ),
   );
   stats.insert_with_col_li(
@@ -381,7 +393,10 @@ fn partial_agg_gate_allows_low_card_and_blocks_high_card_selective_join() -> Tes
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       6_000_000,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 500)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 500),
+      ],
     ),
   );
   high_stats.insert_with_col_li(
@@ -389,7 +404,10 @@ fn partial_agg_gate_allows_low_card_and_blocks_high_card_selective_join() -> Tes
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       200_000,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 200)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 200),
+      ],
     ),
   );
   let mut high_plan = PlanIr::new();
@@ -425,7 +443,10 @@ fn partial_agg_gate_allows_low_card_and_blocks_high_card_selective_join() -> Tes
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       6_000_000,
-      vec![plain_col(SqlType::Int8, 3_000_000), plain_col(SqlType::Int8, 500)],
+      vec![
+        plain_col(SqlType::Int8, 3_000_000),
+        plain_col(SqlType::Int8, 500),
+      ],
     ),
   );
   poor_stats.insert_with_col_li(
@@ -470,7 +491,10 @@ fn q17_decorrelated_shape_shows_high_ndv_and_double_full_scan_without_rf_push() 
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       6_001_215,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 50)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 50),
+      ],
     ),
   );
   stats.insert_with_col_li(
@@ -478,7 +502,10 @@ fn q17_decorrelated_shape_shows_high_ndv_and_double_full_scan_without_rf_push() 
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       200_000,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 1_000)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 1_000),
+      ],
     ),
   );
   let mut plan = PlanIr::new();
@@ -499,7 +526,12 @@ fn q17_decorrelated_shape_shows_high_ndv_and_double_full_scan_without_rf_push() 
   }))?;
   let inner_fact = push_scan(&mut plan, 40, 2)?;
   let inner_val = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
-  let inner_agg = push_agg(&mut plan, inner_fact, &[0], &[(AggFunc::Avg, Some(inner_val))])?;
+  let inner_agg = push_agg(
+    &mut plan,
+    inner_fact,
+    &[0],
+    &[(AggFunc::Avg, Some(inner_val))],
+  )?;
   let lj_on = eq_cols(&mut plan, 0, 4)?;
   let lj = plan.push_node(PlanNode::Join(JoinNode {
     kind: JoinKind::Left,
@@ -515,7 +547,10 @@ fn q17_decorrelated_shape_shows_high_ndv_and_double_full_scan_without_rf_push() 
   let inner_scan_rows = costs.get(&inner_fact).map_or(0.0, |c| c.row_cnt);
   let dim_filt_rows = costs.get(&dim_filt).map_or(0.0, |c| c.row_cnt);
 
-  assert!((dim_filt_rows - 200.0).abs() < 1e-3, "dim_filt_rows={dim_filt_rows}");
+  assert!(
+    (dim_filt_rows - 200.0).abs() < 1e-3,
+    "dim_filt_rows={dim_filt_rows}"
+  );
   assert!((agg_rows - 200_000.0).abs() < 1e-3, "agg_rows={agg_rows}");
   assert!((outer_scan_rows - 6_001_215.0).abs() < 1e-3);
   assert!((inner_scan_rows - 6_001_215.0).abs() < 1e-3);

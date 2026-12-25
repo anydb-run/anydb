@@ -12,7 +12,10 @@ use std::{
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE};
-use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, RangeSpec, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
+  StreamGetReq, VolKind, VolResult, VolStore,
+};
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -144,8 +147,16 @@ fn sequential_appends_issue_zero_rmw_reads_and_get_issues_one_aligned_read() {
       keys.push(key);
       payloads.push(payload);
     }
-    assert_eq!(vol.read_cnt(), 0, "sequential appends must perform 0 RMW reads");
-    assert_eq!(vol.write_cnt(), 16, "each append must perform exactly 1 aligned write");
+    assert_eq!(
+      vol.read_cnt(),
+      0,
+      "sequential appends must perform 0 RMW reads"
+    );
+    assert_eq!(
+      vol.write_cnt(),
+      16,
+      "each append must perform exactly 1 aligned write"
+    );
 
     // Rotate to fresh segment and verify subsequent appends also perform 0 RMW reads.
     store.seal_active_segment().await.unwrap();
@@ -153,11 +164,18 @@ fn sequential_appends_issue_zero_rmw_reads_and_get_issues_one_aligned_read() {
     for i in 0..6_usize {
       let key = ObjKey::parse(&format!("seq/seg1-{i:02}")).unwrap();
       let payload = vec![0x55_u8.wrapping_add(i as u8); 1500 + i * 111];
-      store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
+      store
+        .put(&key, &payload, PutCond::if_absent())
+        .await
+        .unwrap();
       keys.push(key);
       payloads.push(payload);
     }
-    assert_eq!(vol.read_cnt(), 0, "appends on rotated segment must perform 0 RMW reads");
+    assert_eq!(
+      vol.read_cnt(),
+      0,
+      "appends on rotated segment must perform 0 RMW reads"
+    );
     assert_eq!(vol.write_cnt(), 6);
 
     // Every single get and range_read must fetch header + key + payload in exactly 1 aligned read_at.
@@ -180,7 +198,11 @@ fn sequential_appends_issue_zero_rmw_reads_and_get_issues_one_aligned_read() {
         .await
         .unwrap();
       assert_eq!(sub, expected[17..140]);
-      assert_eq!(vol.read_cnt(), 1, "range_read for {idx} must issue 1 read_at IOPS");
+      assert_eq!(
+        vol.read_cnt(),
+        1,
+        "range_read for {idx} must issue 1 read_at IOPS"
+      );
     }
 
     // Reopen store: get remains 1 IOPS, first unaligned append warms tail (<=1 read), then 0 reads.
@@ -199,7 +221,10 @@ fn sequential_appends_issue_zero_rmw_reads_and_get_issues_one_aligned_read() {
       .put(&k_after, b"warm-tail-once", PutCond::if_absent())
       .await
       .unwrap();
-    assert!(vol.read_cnt() <= 1, "first append after reopen reads at most 1 tail page");
+    assert!(
+      vol.read_cnt() <= 1,
+      "first append after reopen reads at most 1 tail page"
+    );
 
     vol.reset_counts();
     for i in 1..=5_usize {
@@ -210,5 +235,165 @@ fn sequential_appends_issue_zero_rmw_reads_and_get_issues_one_aligned_read() {
     }
     // 5 gets = 5 reads, 5 appends = 0 reads -> exact total 5 reads.
     assert_eq!(vol.read_cnt(), 5);
+  });
+}
+
+#[test]
+fn stream_get_never_prereads_raw_payload_and_cancels_cleanly_across_codecs() {
+  let dir = CleanDir(temp_root("s09-stream-direct"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let seg_bytes = 512 * 1024_u64;
+    let mem = MemVolStore::new(SUPERBLOCK_GUARD_SIZE as u64 + 4 * seg_bytes, 4096).unwrap();
+    let vol = CountingVol::new(mem);
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), seg_bytes)
+      .await
+      .unwrap();
+
+    // 1. Raw object (256 KiB): first chunk must arrive BEFORE reading the rest of the object.
+    let raw_key = ObjKey::parse("s09/raw_256k").unwrap();
+    let raw_payload: Vec<u8> = (0..(256 * 1024))
+      .map(|i| ((i * 29 + 7) & 0xff) as u8)
+      .collect();
+    let raw_meta = store
+      .put(
+        &raw_key,
+        &raw_payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
+      .await
+      .unwrap();
+
+    vol.reset_counts();
+    let first_chunk_vol_bytes = Cell::new(0_usize);
+    let mut chunk_cnt = 0_usize;
+    let mut streamed = Vec::with_capacity(raw_payload.len());
+    let total_bytes = store
+      .get_stream(
+        StreamGetReq {
+          chunk_byte: 4096,
+          ..StreamGetReq::new(raw_key.clone())
+        },
+        |chunk| {
+          chunk_cnt += 1;
+          if chunk_cnt == 1 {
+            let bytes_read_so_far: usize =
+              vol.read_spans.borrow().iter().map(|(_, len)| *len).sum();
+            first_chunk_vol_bytes.set(bytes_read_so_far);
+          }
+          streamed.extend_from_slice(&chunk);
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(total_bytes, raw_payload.len() as u64);
+    assert_eq!(chunk_cnt, 64);
+    assert_eq!(streamed, raw_payload);
+    assert_eq!(Checksum::crc32c(&streamed), raw_meta.checksum);
+    assert!(
+      first_chunk_vol_bytes.get() <= 16 * 1024,
+      "get_stream pre-read {} bytes before delivering first 4 KiB chunk",
+      first_chunk_vol_bytes.get()
+    );
+
+    // 2. Short-write / caller cancellation on chunk 2 aborts early without reading full object.
+    vol.reset_counts();
+    let mut abort_chunks = 0_usize;
+    let abort_res = store
+      .get_stream(
+        StreamGetReq {
+          chunk_byte: 4096,
+          ..StreamGetReq::new(raw_key.clone())
+        },
+        |_| {
+          abort_chunks += 1;
+          async move {
+            if abort_chunks >= 2 {
+              Err(ObjErr::Cancelled)
+            } else {
+              Ok(())
+            }
+          }
+        },
+      )
+      .await;
+    assert!(matches!(abort_res, Err(ObjErr::Cancelled)));
+    let aborted_bytes: usize = vol.read_spans.borrow().iter().map(|(_, len)| *len).sum();
+    assert!(
+      aborted_bytes <= 24 * 1024,
+      "cancelled get_stream read too much tail data: {aborted_bytes}"
+    );
+    // Subsequent full get still works with zero dangling scratch corruption.
+    assert_eq!(store.get(&raw_key).await.unwrap().data, raw_payload);
+
+    // 3. Transform digest parity across Raw, Lz4Fast, and MzstdFrame paths.
+    let pattern_payload: Vec<u8> = (0..(128 * 1024))
+      .map(|i| {
+        b"anydb-s09-transform-parity-row-"
+          .get(i % 31)
+          .copied()
+          .unwrap_or(b'x')
+      })
+      .collect();
+    for (idx, codec) in [CodecKind::Raw, CodecKind::Lz4Fast, CodecKind::MzstdFrame]
+      .into_iter()
+      .enumerate()
+    {
+      let key = ObjKey::parse(&format!("s09/codec-{idx}")).unwrap();
+      let meta = store
+        .put(
+          &key,
+          &pattern_payload,
+          PutCond::if_absent().with_codec(codec),
+        )
+        .await
+        .unwrap();
+      let mut out = Vec::with_capacity(pattern_payload.len());
+      let n = store
+        .get_stream(
+          StreamGetReq {
+            chunk_byte: 16 * 1024,
+            ..StreamGetReq::new(key.clone())
+          },
+          |chunk| {
+            out.extend_from_slice(&chunk);
+            async { Ok(()) }
+          },
+        )
+        .await
+        .unwrap();
+      assert_eq!(n, pattern_payload.len() as u64);
+      assert_eq!(out, pattern_payload);
+      assert_eq!(Checksum::crc32c(&out), meta.checksum);
+
+      // Sub-range stream matches exact slice across all 3 codec paths.
+      let mut sub = Vec::new();
+      let sub_n = store
+        .get_stream(
+          StreamGetReq {
+            range: Some(RangeSpec {
+              off: 1234,
+              len: 5000,
+            }),
+            chunk_byte: 2048,
+            ..StreamGetReq::new(key)
+          },
+          |chunk| {
+            sub.extend_from_slice(&chunk);
+            async { Ok(()) }
+          },
+        )
+        .await
+        .unwrap();
+      assert_eq!(sub_n, 5000);
+      assert_eq!(sub, pattern_payload[1234..6234]);
+    }
   });
 }

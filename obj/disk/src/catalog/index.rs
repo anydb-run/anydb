@@ -512,7 +512,14 @@ impl CatalogIndex {
       prev_key = Some(kb.to_vec());
 
       if leaf_cols.vol_id.len() >= LEAF_MAX_ENTRIES {
-        flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols).await?;
+        flush_leaf_block(
+          &mut writer,
+          &mut cur_off,
+          &mut offsets,
+          leaf_builder,
+          &leaf_cols,
+        )
+        .await?;
         if let Some(fk) = leaf_first_key.take() {
           cur_level.push((fk, next_block_id));
         }
@@ -523,7 +530,14 @@ impl CatalogIndex {
     }
 
     if !leaf_cols.vol_id.is_empty() {
-      flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols).await?;
+      flush_leaf_block(
+        &mut writer,
+        &mut cur_off,
+        &mut offsets,
+        leaf_builder,
+        &leaf_cols,
+      )
+      .await?;
       if let Some(fk) = leaf_first_key.take() {
         cur_level.push((fk, next_block_id));
       }
@@ -578,7 +592,11 @@ impl CatalogIndex {
       sync_dir(catalog_dir).await.map_err(map_io)?;
     }
 
-    let file = open_opt().read(true).open(&dst_path).await.map_err(map_io)?;
+    let file = open_opt()
+      .read(true)
+      .open(&dst_path)
+      .await
+      .map_err(map_io)?;
     Ok(Self {
       path: dst_path,
       file,
@@ -671,10 +689,12 @@ impl CatalogIndex {
         actual: payload.len() as u32,
       });
     }
-    let keys = Block::from_bytes(payload[4..val_start].to_vec().into_boxed_slice())
-      .map_err(|_| ObjErr::Corrupt {
-        expected: key_len as u32,
-        actual: 0,
+    let keys =
+      Block::from_bytes(payload[4..val_start].to_vec().into_boxed_slice()).map_err(|_| {
+        ObjErr::Corrupt {
+          expected: key_len as u32,
+          actual: 0,
+        }
       })?;
     let cols: LeafColValues =
       icode::decode(&payload[val_start..]).map_err(|_| ObjErr::Corrupt {
@@ -731,7 +751,11 @@ impl CatalogIndex {
   }
 
   /// Point-looks up `key` in the B+ tree, touching exactly `tree_height` nodes.
-  pub async fn get(&self, key: &[u8], stats: &mut CatalogScanStats) -> ObjResult<Option<CatalogEntry>> {
+  pub async fn get(
+    &self,
+    key: &[u8],
+    stats: &mut CatalogScanStats,
+  ) -> ObjResult<Option<CatalogEntry>> {
     let Some(leaf_id) = self.seek_leaf_id(key, stats).await? else {
       return Ok(None);
     };

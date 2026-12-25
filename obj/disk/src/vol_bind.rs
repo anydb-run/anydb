@@ -15,14 +15,12 @@ use hio::fs::{
 
 use crate::{
   catalog::{CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE},
-  cfg::probe_raw_or_dir,
+  cfg::{DiskCfg, probe_raw_or_dir},
   seg_io::{DEFAULT_SEG_BYTES, guard_and_format_superblock, map_vol_err, read_superblocks},
   seg_proto::{SUPERBLOCK_GUARD_SIZE, Superblock},
   store::{DiskObjStore, map_io},
   vol::{DirSegVol, RawBlockVol, VolBackend, dir::DEFAULT_DIR_INIT_BYTES},
 };
-
-use crate::cfg::DiskCfg;
 
 const SEGMENTS_DIR: &str = "segments";
 const BLOCK_ALIGN_FALLBACK: u32 = 4096;
@@ -398,7 +396,11 @@ impl DiskObjStore<VolBackend> {
   /// Shrinks backing storage to `target_bytes`, evacuating live tail records and reclaiming space.
   pub async fn shrink_to(&self, target_bytes: u64) -> ObjResult<()> {
     self.shrink_to_generic(target_bytes).await?;
-    self.vol.shrink_capacity(target_bytes).await.map_err(map_vol_err)?;
+    self
+      .vol
+      .shrink_capacity(target_bytes)
+      .await
+      .map_err(map_vol_err)?;
     Ok(())
   }
 }

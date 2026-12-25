@@ -176,9 +176,16 @@ async fn if57_wal_rep_atomic_get_never_mixes_generation_across_100_rounds() {
 
     let before_heads = head_calls.get();
     let got = wal.get(&key).await.unwrap();
-    assert_eq!(head_calls.get(), before_heads, "wal.get must not issue extra head calls");
+    assert_eq!(
+      head_calls.get(),
+      before_heads,
+      "wal.get must not issue extra head calls"
+    );
     assert_eq!(got.meta.size_byte, got.data.len() as u64);
-    assert_eq!(got.meta.checksum, Checksum::compute(got.meta.checksum.alg, &got.data));
+    assert_eq!(
+      got.meta.checksum,
+      Checksum::compute(got.meta.checksum.alg, &got.data)
+    );
 
     if got.meta.version == m_a.version {
       assert_eq!(got.data, payload_a);

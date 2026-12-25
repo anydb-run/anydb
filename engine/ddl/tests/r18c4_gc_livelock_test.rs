@@ -11,7 +11,9 @@ use anydb_ddl::{
   GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet, table_range,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus, WriteItem, WriteOp};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus, WriteItem, WriteOp,
+};
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hio::MockRuntime;
 use hio_sync::AbortSource;

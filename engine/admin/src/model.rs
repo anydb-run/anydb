@@ -112,11 +112,7 @@ pub trait DbEngine {
   fn credential(&self, verifier: &[u8]) -> Result<(u8, Vec<u8>)>;
 
   /// Installs engine-side initial catalog objects after resource reservation commits.
-  fn install<'a>(
-    &'a self,
-    receipt: &'a DbReceipt,
-    budget: TimeoutBudget,
-  ) -> InstallFuture<'a>;
+  fn install<'a>(&'a self, receipt: &'a DbReceipt, budget: TimeoutBudget) -> InstallFuture<'a>;
 }
 
 /// Trusted management identity built from [`SessionIdentity`] and capability [`CapMask`].
@@ -141,8 +137,8 @@ impl AdminIdentity {
     platform: bool,
   ) -> Self {
     let tid = TenantId::new(org_id.get().max(1)).unwrap_or(TenantId::ROOT);
-    let pid = PrincipalId::new(principal_id)
-      .unwrap_or_else(|| PrincipalId::from_nonzero(NonZeroU64::MIN));
+    let pid =
+      PrincipalId::new(principal_id).unwrap_or_else(|| PrincipalId::from_nonzero(NonZeroU64::MIN));
     Self {
       session: SessionIdentity {
         engine_id: EngineId::SYS,

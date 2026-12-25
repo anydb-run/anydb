@@ -550,7 +550,12 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
     let mut core2_raw = node_owner_raw;
     core2_raw[4..8].copy_from_slice(&2_u32.to_be_bytes());
 
-    let now_ms = shared_catalog.backend().begin(None).await?.start_ts().physical_ms;
+    let now_ms = shared_catalog
+      .backend()
+      .begin(None)
+      .await?
+      .start_ts()
+      .physical_ms;
     let lease = NodeLease {
       node_id,
       owner_id: node_owner,

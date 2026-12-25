@@ -118,7 +118,14 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
   let tz_col = [ColumnHint::new(SqlType::TimestampTz)];
   let arg_li = [ExprId(0), ExprId(1)];
 
-  for unit in ["microsecond", "millisecond", "second", "minute", "hour", "day"] {
+  for unit in [
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+  ] {
     let node_li = [
       ExprNode::Text(unit),
       ExprNode::Column(0),
@@ -129,12 +136,23 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
     ];
     let ir = ExprIr::new(&node_li, &arg_li);
     assert_eq!(
-      is_tikv_pushable(&ir, ExprId(2), &SchemaHint::new(&ts_col, &[]), EvalPolicy::PG),
+      is_tikv_pushable(
+        &ir,
+        ExprId(2),
+        &SchemaHint::new(&ts_col, &[]),
+        EvalPolicy::PG
+      ),
       TiKvPushdownPolicy::ExactPushable,
       "DateTruncTs({unit}) on Timestamp must be ExactPushable"
     );
     assert!(
-      is_tikv_pushable(&ir, ExprId(2), &SchemaHint::new(&tz_col, &[]), EvalPolicy::PG).is_local(),
+      is_tikv_pushable(
+        &ir,
+        ExprId(2),
+        &SchemaHint::new(&tz_col, &[]),
+        EvalPolicy::PG
+      )
+      .is_local(),
       "DateTruncTs({unit}) on TimestampTz must stay local"
     );
   }
@@ -150,7 +168,13 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
     ];
     let ir = ExprIr::new(&node_li, &arg_li);
     assert!(
-      is_tikv_pushable(&ir, ExprId(2), &SchemaHint::new(&ts_col, &[]), EvalPolicy::PG).is_local()
+      is_tikv_pushable(
+        &ir,
+        ExprId(2),
+        &SchemaHint::new(&ts_col, &[]),
+        EvalPolicy::PG
+      )
+      .is_local()
     );
   }
 
@@ -165,11 +189,22 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
     ];
     let ir = ExprIr::new(&node_li, &arg_li);
     assert_eq!(
-      is_tikv_pushable(&ir, ExprId(2), &SchemaHint::new(&ts_col, &[]), EvalPolicy::PG),
+      is_tikv_pushable(
+        &ir,
+        ExprId(2),
+        &SchemaHint::new(&ts_col, &[]),
+        EvalPolicy::PG
+      ),
       TiKvPushdownPolicy::ExactPushable
     );
     assert!(
-      is_tikv_pushable(&ir, ExprId(2), &SchemaHint::new(&tz_col, &[]), EvalPolicy::PG).is_local()
+      is_tikv_pushable(
+        &ir,
+        ExprId(2),
+        &SchemaHint::new(&tz_col, &[]),
+        EvalPolicy::PG
+      )
+      .is_local()
     );
   }
 
@@ -222,7 +257,12 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
   ];
   let cmp_ir = ExprIr::new(&cmp_node_li, &arg_li);
   assert_eq!(
-    is_tikv_pushable(&cmp_ir, ExprId(4), &SchemaHint::new(&ts_col, &[]), EvalPolicy::PG),
+    is_tikv_pushable(
+      &cmp_ir,
+      ExprId(4),
+      &SchemaHint::new(&ts_col, &[]),
+      EvalPolicy::PG
+    ),
     TiKvPushdownPolicy::ExactPushable
   );
 }
@@ -242,13 +282,7 @@ fn lower_and_upper_never_push_down_because_tikv_signatures_are_identity() {
     let ir = ExprIr::new(&node_li, &arg_li);
     for policy in [EvalPolicy::PG, EvalPolicy::ORACLE] {
       assert!(
-        is_tikv_pushable(
-          &ir,
-          ExprId(1),
-          &SchemaHint::new(&text_col, &[]),
-          policy
-        )
-        .is_local(),
+        is_tikv_pushable(&ir, ExprId(1), &SchemaHint::new(&text_col, &[]), policy).is_local(),
         "{func:?} must stay local under the C collation"
       );
     }

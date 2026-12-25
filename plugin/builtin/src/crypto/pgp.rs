@@ -1,9 +1,7 @@
 //! Symmetric `pgp_sym_*` encryption domain.
 
 use anydb_plugin_core::{
-  arity_err,
-  datum_str,
-  plugin_err,
+  arity_err, datum_str, plugin_err,
   sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};

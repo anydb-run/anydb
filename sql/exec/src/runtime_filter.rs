@@ -11,9 +11,7 @@ use core::{hash::Hasher, iter::repeat_n};
 use anydb_base::{Datum, OwnedDatum, SqlArrayRef, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
-use xor_filter::{
-  Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
-};
+use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
 
 use crate::error::Result;
 

@@ -13,7 +13,6 @@ use hio_chan::{MAsyncRx, mpmc};
 use crate::{
   config::DaemonCfg,
   error::Result,
-  reload::ReloadHandle,
   role::{CompiledRoleMask, ResolvedRoles, validate_node_roles},
 };
 
@@ -158,10 +157,7 @@ pub fn run_topology_unpinned(cfg: DaemonCfg) -> Result<()> {
 
 /// Boots the SQL topology without hard OS CPU pinning until `stop_rx` closes.
 #[cfg(feature = "role-sql")]
-pub fn run_topology_until_unpinned(
-  cfg: DaemonCfg,
-  stop_rx: MAsyncRx<mpmc::Null>,
-) -> Result<()> {
+pub fn run_topology_until_unpinned(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
   let plugin_set = builtin_plugin_set();
   pg::topology_until_with_modules_unpinned(cfg, &plugin_set, RealModuleListener::default(), stop_rx)
 }
@@ -193,7 +189,13 @@ pub(crate) fn run_generic_topology_with_modules_and_roles<M: ServerModuleSet>(
   roles: ResolvedRoles,
 ) -> Result<()> {
   let (_stop_close, stop_rx) = mpmc::null_async();
-  generic::topology_until_with_roles(cfg, ModuleServiceMask::from_set(modules), roles, stop_rx, true)
+  generic::topology_until_with_roles(
+    cfg,
+    ModuleServiceMask::from_set(modules),
+    roles,
+    stop_rx,
+    true,
+  )
 }
 
 /// Boots the pinned topology without PostgreSQL using `modules` for non-PG services.
@@ -227,26 +229,12 @@ pub fn run_generic_topology_until_unpinned(
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-  generic::topology_until_with_roles(cfg, ModuleServiceMask::all_compiled(), roles, stop_rx, false)
-}
-
-/// Boots non-SQL roles using an unpinned topology with a caller-supplied [`ReloadHandle`] factory.
-pub fn run_generic_topology_until_unpinned_with_reload<F>(
-  cfg: DaemonCfg,
-  stop_rx: MAsyncRx<mpmc::Null>,
-  make_reload: F,
-) -> Result<()>
-where
-  F: FnOnce() -> ReloadHandle + Send + 'static,
-{
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-  generic::topology_until_with_roles_and_reload(
+  generic::topology_until_with_roles(
     cfg,
     ModuleServiceMask::all_compiled(),
     roles,
     stop_rx,
     false,
-    Some(Box::new(make_reload)),
   )
 }
 

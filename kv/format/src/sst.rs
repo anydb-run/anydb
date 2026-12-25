@@ -3,6 +3,7 @@
 use core::mem;
 
 use ihash::hash64;
+
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   codec::{CompressionKind, checked_u32, crc32c, read_u16_le, read_u32_le, read_u64_le},

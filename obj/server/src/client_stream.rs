@@ -7,8 +7,7 @@ use anydb_spi_obj::{
 };
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
-  CallBudget, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame,
-  write_frame,
+  CallBudget, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame,
 };
 use hio_trait::UdpDriver;
 
@@ -142,11 +141,17 @@ async fn open_put_stream_and_init<D: UdpDriver + 'static>(
         }
         granted
       }
-      _ => return Err(ObjErr::Protocol("unexpected put_stream init response".into())),
+      _ => {
+        return Err(ObjErr::Protocol(
+          "unexpected put_stream init response".into(),
+        ));
+      }
     };
     return Ok((gen_id, client, stream, credit));
   }
-  Err(ObjErr::Backend("put_stream reconnect attempts exhausted".into()))
+  Err(ObjErr::Backend(
+    "put_stream reconnect attempts exhausted".into(),
+  ))
 }
 
 async fn open_get_stream_and_init<D: UdpDriver + 'static>(
@@ -167,7 +172,9 @@ async fn open_get_stream_and_init<D: UdpDriver + 'static>(
     }
     return Ok((gen_id, client, stream));
   }
-  Err(ObjErr::Backend("get_stream reconnect attempts exhausted".into()))
+  Err(ObjErr::Backend(
+    "get_stream reconnect attempts exhausted".into(),
+  ))
 }
 
 async fn remote_put_stream<D: UdpDriver + 'static, F, Fut>(
@@ -235,7 +242,11 @@ where
           inflight = inflight.saturating_sub(g);
           credit = (credit + g).min(init.max_inflight);
         }
-        _ => return Err(ObjErr::Protocol("unexpected put_stream control frame".into())),
+        _ => {
+          return Err(ObjErr::Protocol(
+            "unexpected put_stream control frame".into(),
+          ));
+        }
       }
     }
 
@@ -254,14 +265,9 @@ where
         }
         total_bytes += data.len() as u64;
         hasher.update(&data);
-        write_item(
-          &mut stream,
-          M_PUT_STREAM,
-          &PutChunkMsg { seq, data },
-          false,
-        )
-        .await
-        .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?;
+        write_item(&mut stream, M_PUT_STREAM, &PutChunkMsg { seq, data }, false)
+          .await
+          .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?;
         seq += 1;
         credit -= 1;
         inflight += 1;
@@ -296,6 +302,10 @@ where
   }
 
   loop {
+    if budget.is_expired() {
+      let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+      return Err(ObjErr::Backend("rpc timeout".into()));
+    }
     let resp = read_frame(&mut stream)
       .await
       .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?

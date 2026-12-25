@@ -44,12 +44,8 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     abort: &AbortToken,
   ) -> Result<u64> {
     let backend = self.client(UsageTarget::Sys)?;
-    let ts = cold_fut(|| {
-      race(budget, abort, async {
-        snapshot_ts(backend, budget).await
-      })
-    })
-    .await??;
+    let ts =
+      cold_fut(|| race(budget, abort, async { snapshot_ts(backend, budget).await })).await??;
     Ok(ts.physical_ms)
   }
 }

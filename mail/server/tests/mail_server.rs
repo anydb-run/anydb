@@ -20,7 +20,9 @@ use anydb_mail_server::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult, ServerModule};
+use anydb_spi_proto::{
+  EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult, ServerModule,
+};
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey};
 use anydb_spi_tenant::{TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};
@@ -242,7 +244,10 @@ async fn count_table<S: anydb_spi_kv::KvStore + Clone, O: anydb_spi_obj::ObjStor
 
 #[test]
 fn config_parse_and_reload() {
-  assert_eq!(MailServerModule.static_schema_li().len(), MAIL_SCHEMA_LI.len());
+  assert_eq!(
+    MailServerModule.static_schema_li().len(),
+    MAIL_SCHEMA_LI.len()
+  );
   let cfg = parse_server_config(
     "hostname: mail.example.com\nports:\n  - 25\n  - 587\nmax_msg_byte: 4096\noutbound_concurrency: 8\n",
   )
@@ -251,7 +256,10 @@ fn config_parse_and_reload() {
   assert_eq!(cfg.port_li, vec![25, 587]);
   assert_eq!(cfg.max_msg_byte, 4096);
   assert_eq!(cfg.outbound_concurrency, 8);
-  assert!(parse_server_config("max_msg_byte: nope\n").is_err());
+  assert!(matches!(
+    parse_server_config("max_msg_byte: nope\n"),
+    Err(Error::Config(_))
+  ));
 
   block_on(async {
     let plane = plane();
@@ -507,7 +515,10 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
     server
       .append_chunk(&mut rollback_tx, &raw_message("will-rollback"))
       .expect("write");
-    assert!(server.commit_tx(rollback_tx).await.is_err());
+    assert!(matches!(
+      server.commit_tx(rollback_tx).await,
+      Err(Error::Proto(_))
+    ));
     assert_eq!(emitter.staged().len(), before_event_cnt);
     assert_eq!(
       count_table(server.plane(), setup.tenant_id, sys_table_id::MAIL_MESSAGE).await,
@@ -590,11 +601,10 @@ fn submit_delivery_gate_and_outbox_events() {
       rcpt_li: vec!["dest@other.example".to_owned()],
       tls_used: true,
     };
-    assert!(
-      hio_smtp::SmtpDeliverSpi::begin_submit(&server, &meta)
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      hio_smtp::SmtpDeliverSpi::begin_submit(&server, &meta).await,
+      Err(Error::PermissionDenied)
+    ));
   });
 }
 
@@ -718,7 +728,10 @@ fn noop_emitter_stages_nothing() {
 #[test]
 fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
   use core::cell::Cell;
-  use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+
+  use anydb_spi_obj::{
+    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  };
   use anydb_spi_type::Epoch;
 
   #[derive(Clone)]
@@ -864,9 +877,18 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     server
       .append_chunk(&mut tx_stage_fail, &raw_message("fwd-stage-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(tx_stage_fail).await.is_err());
+    assert!(matches!(
+      server.commit_tx(tx_stage_fail).await,
+      Err(Error::Proto(_))
+    ));
     let reopened = MailPlane::new(kv.clone(), obj.clone()).expect("reopen");
-    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(
+      reopened
+        .list_outbox(tenant_id)
+        .await
+        .expect("list")
+        .is_empty()
+    );
     assert!(
       kv.scan(
         &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
@@ -896,7 +918,13 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
       let mut cx = Context::from_waker(Waker::noop());
       assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
     }
-    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(
+      reopened
+        .list_outbox(tenant_id)
+        .await
+        .expect("list")
+        .is_empty()
+    );
     assert!(
       kv.scan(
         &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
@@ -920,8 +948,17 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     server
       .append_chunk(&mut tx_commit_fail, &raw_message("fwd-commit-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(tx_commit_fail).await.is_err());
-    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(matches!(
+      server.commit_tx(tx_commit_fail).await,
+      Err(Error::Mail(_))
+    ));
+    assert!(
+      reopened
+        .list_outbox(tenant_id)
+        .await
+        .expect("list")
+        .is_empty()
+    );
     assert!(
       kv.scan(
         &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
@@ -967,8 +1004,8 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     );
 
     // 4. Without matching rules, only mail_outbox is visible.
-    let noop_server = MailServer::new(reopened.clone(), MailServerConfig::default())
-      .with_bucket_resource_id(9);
+    let noop_server =
+      MailServer::new(reopened.clone(), MailServerConfig::default()).with_bucket_resource_id(9);
     let mut tx_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
       helo: "mx.remote.example",
@@ -980,7 +1017,10 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
       .append_chunk(&mut tx_noop, &raw_message("fwd-noop"))
       .expect("chunk");
     let _noop_id = noop_server.commit_tx(tx_noop).await.expect("noop commit");
-    assert_eq!(reopened.list_outbox(tenant_id).await.expect("list").len(), 2);
+    assert_eq!(
+      reopened.list_outbox(tenant_id).await.expect("list").len(),
+      2
+    );
     assert_eq!(recording.staged().len(), staged_after.len());
   });
 }
@@ -1012,9 +1052,12 @@ ATT-BYTES-012345\r\n\
 #[test]
 fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
   use core::cell::Cell;
+
   use anydb_mail_core::{OutboxRecord, schema_to_table_meta};
   use anydb_spi_kv::KeyRange;
-  use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+  use anydb_spi_obj::{
+    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  };
   use anydb_spi_rel::StaticTable;
   use anydb_spi_type::{ColId, Epoch, IndexId};
 
@@ -1170,8 +1213,12 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     // -> message, outbox, account, event all absent/unchanged.
     let mut bad_outbox_meta = schema_to_table_meta(&OutboxRecord::SCHEMA);
     bad_outbox_meta.index_li.push(
-      anydb_spi_rel::IndexMeta::new(IndexId::new(2), "idx_fail_unique_tenant", vec![ColId::new(2)])
-        .with_unique(true),
+      anydb_spi_rel::IndexMeta::new(
+        IndexId::new(2),
+        "idx_fail_unique_tenant",
+        vec![ColId::new(2)],
+      )
+      .with_unique(true),
     );
     server.plane().rel().register_table(bad_outbox_meta);
     let _seed_outbox = server
@@ -1203,13 +1250,22 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     server
       .append_chunk(&mut sub_fail_outbox, &raw_message("sub-outbox-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(sub_fail_outbox).await.is_err());
+    assert!(matches!(
+      server.commit_tx(sub_fail_outbox).await,
+      Err(Error::Mail(_))
+    ));
     server
       .plane()
       .rel()
       .register_table(schema_to_table_meta(&OutboxRecord::SCHEMA));
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await,
+      1
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
     let acct0 = server
       .plane()
@@ -1233,10 +1289,19 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     server
       .append_chunk(&mut sub_fail_ev, &raw_message("sub-ev-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(sub_fail_ev).await.is_err());
+    assert!(matches!(
+      server.commit_tx(sub_fail_ev).await,
+      Err(Error::Proto(_))
+    ));
     recording.set_fail(false);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await,
+      1
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
     assert_eq!(
       server
@@ -1261,10 +1326,19 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     server
       .append_chunk(&mut in_fail_ev, &raw_message_with_attachment("in-ev-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(in_fail_ev).await.is_err());
+    assert!(matches!(
+      server.commit_tx(in_fail_ev).await,
+      Err(Error::Proto(_))
+    ));
     recording.set_fail(false);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await,
+      0
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
 
     // Inbound with attachment fault 2: cancel before commit -> all absent.
@@ -1284,8 +1358,14 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       let mut cx = Context::from_waker(Waker::noop());
       assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
     }
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await,
+      0
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
 
     // Outbound submit fault 3: commit failure via epoch bump right before commit -> all absent.
@@ -1301,9 +1381,18 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     server
       .append_chunk(&mut sub_commit_fail, &raw_message("sub-commit-fail"))
       .expect("chunk");
-    assert!(server.commit_tx(sub_commit_fail).await.is_err());
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert!(matches!(
+      server.commit_tx(sub_commit_fail).await,
+      Err(Error::Mail(_))
+    ));
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await,
+      1
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
 
     // Inbound with attachment commit failure via epoch bump -> message, attachment, account, event all absent.
@@ -1316,11 +1405,23 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut in_commit_fail, &raw_message_with_attachment("in-commit-fail"))
+      .append_chunk(
+        &mut in_commit_fail,
+        &raw_message_with_attachment("in-commit-fail"),
+      )
       .expect("chunk");
-    assert!(server.commit_tx(in_commit_fail).await.is_err());
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
-    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert!(matches!(
+      server.commit_tx(in_commit_fail).await,
+      Err(Error::Mail(_))
+    ));
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      0
+    );
+    assert_eq!(
+      count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await,
+      0
+    );
     assert_eq!(event_row_cnt(&kv).await, 0);
 
     // Fault 4: committed inbound with attachment & outbound submit with lost ack -> all persisted on reopen!
@@ -1350,9 +1451,18 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     let _lost_sub_ack = server.commit_tx(sub_ok).await.expect("submit ok");
 
     let reopened = MailPlane::new(kv.clone(), obj).expect("reopen");
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await, 2);
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 1);
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await, 2);
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      2
+    );
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await,
+      1
+    );
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await,
+      2
+    );
     assert_eq!(event_row_cnt(&kv).await, 2);
     let acct_reopened = reopened
       .get_account(tenant_id, account.account_id)
@@ -1363,8 +1473,8 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     assert_eq!(acct_reopened.next_uid, 3);
 
     // Without matching rules (NoopEventEmitter), inbound with attachment & outbound submit succeed.
-    let noop_server = MailServer::new(reopened.clone(), MailServerConfig::default())
-      .with_bucket_resource_id(9);
+    let noop_server =
+      MailServer::new(reopened.clone(), MailServerConfig::default()).with_bucket_resource_id(9);
     let mut in_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
       helo: "mx.remote.example",
@@ -1388,9 +1498,18 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       .append_chunk(&mut sub_noop, &raw_message("sub-noop"))
       .expect("chunk");
     let _ = noop_server.commit_tx(sub_noop).await.expect("noop submit");
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await, 4);
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 2);
-    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await, 3);
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await,
+      4
+    );
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await,
+      2
+    );
+    assert_eq!(
+      count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await,
+      3
+    );
     assert_eq!(event_row_cnt(&kv).await, 2);
   });
 }
@@ -1443,7 +1562,11 @@ fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules()
     let staged = emitter.staged();
     // 2 recipients * (exact #send rule + mail/* wildcard rule) = 4 staged events; 0 #receive matches.
     assert_eq!(staged.len(), 4);
-    assert!(staged.iter().all(|ev| ev.path == "mail/example.com/user" && ev.kind == "send"));
+    assert!(
+      staged
+        .iter()
+        .all(|ev| ev.path == "mail/example.com/user" && ev.kind == "send")
+    );
     assert!(staged.iter().all(|ev| ev.occurred_ms == frozen_ms));
     assert_eq!(staged[0].trace_id, staged[2].trace_id);
 
@@ -1452,7 +1575,10 @@ fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules()
       .filter(|ev| ev.key.starts_with(b"test/event/1/"))
       .collect();
     assert_eq!(exact_send_events.len(), 2);
-    assert_ne!(exact_send_events[0].occurrence_id, exact_send_events[1].occurrence_id);
+    assert_ne!(
+      exact_send_events[0].occurrence_id,
+      exact_send_events[1].occurrence_id
+    );
     assert_ne!(exact_send_events[0].key, exact_send_events[1].key);
     for ev in exact_send_events {
       assert!(

@@ -26,7 +26,7 @@ impl TopoView {
       .iter()
       .map(|(&s, rec)| (s, rec.entry, rec.ver))
       .collect();
-    shard_override_li.sort_unstable_by_key(|(s, _, _)| *s);
+    shard_override_li.sort_unstable_by_key(|(s, ..)| *s);
 
     let mut shard_tombstone_li: Vec<(ShardId, Epoch, TopoVer)> = self
       .shard_tombstone
@@ -34,7 +34,7 @@ impl TopoView {
       .filter(|&(_, tb)| tb.ver > self.tombstone_gc_ver)
       .map(|(&s, tb)| (s, tb.epoch, tb.ver))
       .collect();
-    shard_tombstone_li.sort_unstable_by_key(|(s, _, _)| *s);
+    shard_tombstone_li.sort_unstable_by_key(|(s, ..)| *s);
 
     let prefix_override_li: Vec<SnapPrefixOverride> = self
       .prefix_override
@@ -122,12 +122,12 @@ impl TopoView {
       }
     };
 
-    for (prefix, _, _, _) in &snap.prefix_override_li {
+    for (prefix, ..) in &snap.prefix_override_li {
       if prefix.is_empty() {
         return Err(TopoErr::EmptyPrefix);
       }
     }
-    for (prefix, _, _) in &snap.prefix_tombstone_li {
+    for (prefix, ..) in &snap.prefix_tombstone_li {
       if prefix.is_empty() {
         return Err(TopoErr::EmptyPrefix);
       }
@@ -168,7 +168,15 @@ impl TopoView {
       .prefix_tombstone_li
       .iter()
       .filter(|&(_, _, ver)| *ver > gc_wm)
-      .map(|(p, epoch, ver)| (p.clone(), TombstoneRecord { epoch: *epoch, ver: *ver }))
+      .map(|(p, epoch, ver)| {
+        (
+          p.clone(),
+          TombstoneRecord {
+            epoch: *epoch,
+            ver: *ver,
+          },
+        )
+      })
       .collect();
     self.shard_max_epoch.clear();
     for &(s, epoch) in &snap.shard_max_epoch_li {

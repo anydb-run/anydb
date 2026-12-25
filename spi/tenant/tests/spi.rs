@@ -210,12 +210,34 @@ fn engine_hub_registration_bound_matches_mask_range() {
     Err(Error::EngineNotRegistered)
   );
 
-  assert!(hub.validate_resource_name(EngineId::new(32), "e32-ok").is_ok());
-  assert!(hub.validate_resource_name(EngineId::new(32), "e63-ok").is_err());
-  assert!(hub.validate_resource_name(EngineId::new(63), "e63-ok").is_ok());
-  assert!(hub.validate_resource_name(EngineId::new(63), "e32-ok").is_err());
-  assert_eq!(hub.parse_config(EngineId::new(32), b"a"), Ok(vec![32, b'a']));
-  assert_eq!(hub.parse_config(EngineId::new(63), b"a"), Ok(vec![63, b'a']));
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(32), "e32-ok")
+      .is_ok()
+  );
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(32), "e63-ok")
+      .is_err()
+  );
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(63), "e63-ok")
+      .is_ok()
+  );
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(63), "e32-ok")
+      .is_err()
+  );
+  assert_eq!(
+    hub.parse_config(EngineId::new(32), b"a"),
+    Ok(vec![32, b'a'])
+  );
+  assert_eq!(
+    hub.parse_config(EngineId::new(63), b"a"),
+    Ok(vec![63, b'a'])
+  );
 }
 
 #[test]
@@ -241,12 +263,21 @@ fn if117_engine_hub_with_zero_to_63_multi_chain() {
   assert!(mask.contains(EngineId::new(63)));
   assert!(!mask.contains(EngineId::new(2)));
   assert!(!mask.contains(EngineId::new(62)));
-  assert_eq!(mask.raw(), (1_u64 << 0) | (1_u64 << 1) | (1_u64 << 31) | (1_u64 << 63));
+  assert_eq!(
+    mask.raw(),
+    (1_u64 << 0) | (1_u64 << 1) | (1_u64 << 31) | (1_u64 << 63)
+  );
   assert!(hub.is_registered(EngineId::new(0)));
   assert!(hub.is_registered(EngineId::new(31)));
   assert!(hub.is_registered(EngineId::new(63)));
   assert!(!hub.is_registered(EngineId::new(64)));
   assert_eq!(hub.parse_config(EngineId::new(0), b"x"), Ok(vec![0, b'x']));
-  assert_eq!(hub.parse_config(EngineId::new(31), b"y"), Ok(vec![31, b'y']));
-  assert_eq!(hub.parse_config(EngineId::new(63), b"z"), Ok(vec![63, b'z']));
+  assert_eq!(
+    hub.parse_config(EngineId::new(31), b"y"),
+    Ok(vec![31, b'y'])
+  );
+  assert_eq!(
+    hub.parse_config(EngineId::new(63), b"z"),
+    Ok(vec![63, b'z'])
+  );
 }

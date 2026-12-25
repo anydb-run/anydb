@@ -73,7 +73,9 @@ async fn if18_two_writers_100_rounds_if_absent_and_if_version_small_and_stream()
       let (winner_meta, winner_bytes) = match (r1, r2) {
         (Ok(m), Err(_)) => (m, v_a.as_slice()),
         (Err(_), Ok(m)) => (m, v_b.as_slice()),
-        other => panic!("round {round} IfAbsent stream={use_stream} expected 1 winner, got {other:?}"),
+        other => {
+          panic!("round {round} IfAbsent stream={use_stream} expected 1 winner, got {other:?}")
+        }
       };
       verify_all_majorities_read(&backing, &k_abs, winner_bytes, winner_meta.version).await;
 
@@ -118,7 +120,9 @@ async fn if18_two_writers_100_rounds_if_absent_and_if_version_small_and_stream()
       let (cas_meta, cas_bytes) = match (r3, r4) {
         (Ok(m), Err(_)) => (m, v_c.as_slice()),
         (Err(_), Ok(m)) => (m, v_d.as_slice()),
-        other => panic!("round {round} IfVersion stream={use_stream} expected 1 winner, got {other:?}"),
+        other => {
+          panic!("round {round} IfVersion stream={use_stream} expected 1 winner, got {other:?}")
+        }
       };
       assert!(cas_meta.version > winner_meta.version);
       verify_all_majorities_read(&backing, &k_abs, cas_bytes, cas_meta.version).await;
@@ -144,7 +148,10 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
   clear_gate.wait_entered().await;
 
   // Before clear_prepared_on executes, w2 wins and commits a new value via PutCond::overwrite().
-  let m_win = w2.put(&key, b"committed-winner", PutCond::overwrite()).await.unwrap();
+  let m_win = w2
+    .put(&key, b"committed-winner", PutCond::overwrite())
+    .await
+    .unwrap();
   clear_gate.open();
   assert!(t1.await.unwrap().is_err());
   verify_all_majorities_read(&backing, &key, b"committed-winner", m_win.version).await;
@@ -156,7 +163,11 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
     let (plain_w, _) = make_pair(&b2, WriterHooks::none(), WriterHooks::none());
     plain_w.fence_epoch("fscope", Epoch(5)).await.unwrap();
     let base = plain_w
-      .put(&fkey, b"base-epoch5", PutCond::if_absent().with_fence("fscope", Epoch(5)))
+      .put(
+        &fkey,
+        b"base-epoch5",
+        PutCond::if_absent().with_fence("fscope", Epoch(5)),
+      )
       .await
       .unwrap();
 
@@ -175,7 +186,10 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
       }
     });
     commit_gate.wait_entered().await;
-    assert_eq!(admin_w.fence_epoch("fscope", Epoch(6)).await.unwrap(), Epoch(6));
+    assert_eq!(
+      admin_w.fence_epoch("fscope", Epoch(6)).await.unwrap(),
+      Epoch(6)
+    );
     commit_gate.open();
 
     let err = stale_task.await.unwrap().unwrap_err();
@@ -193,7 +207,11 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
   assert!(w_fail.set_online("r2", false));
 
   let uk = ukey.clone();
-  let fail_task = spawn_local(async move { w_fail.put(&uk, b"must-not-commit", PutCond::if_absent()).await });
+  let fail_task = spawn_local(async move {
+    w_fail
+      .put(&uk, b"must-not-commit", PutCond::if_absent())
+      .await
+  });
   commit_gate3.wait_entered().await;
   // Reject commit slot write on replica 1 so only replica 0 installs commit (< quorum 2).
   h_fail.fail_slot_put_on_rep.set(Some(1));
@@ -204,13 +222,18 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
   let b4 = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
   let ikey = ObjKey::parse("if18/idem-slot").unwrap();
   let (wi, _) = make_pair(&b4, WriterHooks::none(), WriterHooks::none());
-  wi.put(&ikey, b"stable", PutCond::if_absent()).await.unwrap();
+  wi.put(&ikey, b"stable", PutCond::if_absent())
+    .await
+    .unwrap();
   let mkey = ObjKey::parse("m/if18/idem-slot").unwrap();
   let ver_before = b4[0].head(&mkey).await.unwrap().version;
   assert_eq!(wi.get(&ikey).await.unwrap().data, b"stable");
   assert_eq!(wi.head(&ikey).await.unwrap().size_byte, 6);
   let ver_after = b4[0].head(&mkey).await.unwrap().version;
-  assert_eq!(ver_before, ver_after, "reads must not mutate committed slot version");
+  assert_eq!(
+    ver_before, ver_after,
+    "reads must not mutate committed slot version"
+  );
 }
 
 #[hio::test]
@@ -223,9 +246,10 @@ async fn if103_quorum_prepare_cancel_recovers_same_epoch_small_and_stream() {
         for r in &backing {
           r.fence_epoch(scope, Epoch(3)).await.unwrap();
         }
-        let key =
-          ObjKey::parse(&format!("if103/cancel/{first_stream}/{recover_stream}/{from_empty}"))
-            .unwrap();
+        let key = ObjKey::parse(&format!(
+          "if103/cancel/{first_stream}/{recover_stream}/{from_empty}"
+        ))
+        .unwrap();
         let mkey = ObjKey::parse(&format!("m/{}", key.as_str())).unwrap();
 
         let (visible_ver, base_mver) = if from_empty {
@@ -233,7 +257,11 @@ async fn if103_quorum_prepare_cancel_recovers_same_epoch_small_and_stream() {
         } else {
           let seeder = make_writer(&backing, WriterHooks::none(), 100);
           let base = seeder
-            .put(&key, b"base-v1", PutCond::if_absent().with_fence(scope, Epoch(3)))
+            .put(
+              &key,
+              b"base-v1",
+              PutCond::if_absent().with_fence(scope, Epoch(3)),
+            )
             .await
             .unwrap();
           let mver = backing[0].head(&mkey).await.unwrap().version;
@@ -277,7 +305,8 @@ async fn if103_quorum_prepare_cancel_recovers_same_epoch_small_and_stream() {
 
         // Rebuild writer and write at the current visible version in the same epoch.
         let w2 = make_writer(&backing, WriterHooks::none(), 303);
-        let want_data = format!("recovered-{first_stream}-{recover_stream}-{from_empty}").into_bytes();
+        let want_data =
+          format!("recovered-{first_stream}-{recover_stream}-{from_empty}").into_bytes();
         let meta = if recover_stream {
           stream_put_bytes(&w2, key.clone(), cond1, want_data.clone())
             .await
@@ -306,7 +335,11 @@ async fn if103_one_slot_committed_recovery_small_and_stream() {
         ObjKey::parse(&format!("if103/one-commit/{use_stream}/{direct_overwrite}")).unwrap();
       let seeder = make_writer(&backing, WriterHooks::none(), 100);
       let base = seeder
-        .put(&key, b"base-v1", PutCond::if_absent().with_fence(scope, Epoch(3)))
+        .put(
+          &key,
+          b"base-v1",
+          PutCond::if_absent().with_fence(scope, Epoch(3)),
+        )
         .await
         .unwrap();
 
@@ -357,7 +390,9 @@ async fn if103_one_slot_committed_recovery_small_and_stream() {
             .await
             .unwrap_err()
         } else {
-          w2.put(&key, b"should-conflict", stale_cond).await.unwrap_err()
+          w2.put(&key, b"should-conflict", stale_cond)
+            .await
+            .unwrap_err()
         };
         let actual_ver = match err {
           ObjErr::VersionConflict { expected, actual } => {
@@ -399,7 +434,11 @@ async fn if103_delayed_old_request_overwrite_rejected_small_and_stream() {
     let key = ObjKey::parse(&format!("if103/delayed-commit/{use_stream}")).unwrap();
     let seeder = make_writer(&backing, WriterHooks::none(), 100);
     let base = seeder
-      .put(&key, b"base-v1", PutCond::if_absent().with_fence(scope, Epoch(3)))
+      .put(
+        &key,
+        b"base-v1",
+        PutCond::if_absent().with_fence(scope, Epoch(3)),
+      )
       .await
       .unwrap();
 
@@ -443,7 +482,11 @@ async fn if103_delayed_old_request_overwrite_rejected_small_and_stream() {
     let key2 = ObjKey::parse(&format!("if103/delayed-prepare/{use_stream}")).unwrap();
     let seeder2 = make_writer(&backing2, WriterHooks::none(), 100);
     let base2 = seeder2
-      .put(&key2, b"base2-v1", PutCond::if_absent().with_fence(scope, Epoch(3)))
+      .put(
+        &key2,
+        b"base2-v1",
+        PutCond::if_absent().with_fence(scope, Epoch(3)),
+      )
       .await
       .unwrap();
 
@@ -576,7 +619,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
   let b1 = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
   let k1 = ObjKey::parse("if192/hang").unwrap();
   let seeder1 = make_writer(&b1, WriterHooks::none(), 100);
-  let base1 = seeder1.put(&k1, b"base-v1", PutCond::if_absent()).await.unwrap();
+  let base1 = seeder1
+    .put(&k1, b"base-v1", PutCond::if_absent())
+    .await
+    .unwrap();
 
   let gate1 = AsyncGate::closed();
   let mut h_prep1 = WriterHooks::none();
@@ -584,7 +630,11 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
   let w_prep1 = make_writer(&b1, h_prep1, 101);
   let k1_c = k1.clone();
   cancel_on_gate_entered(
-    async move { w_prep1.put(&k1_c, b"cancelled-v2", PutCond::if_version(base1.version)).await },
+    async move {
+      w_prep1
+        .put(&k1_c, b"cancelled-v2", PutCond::if_version(base1.version))
+        .await
+    },
     &gate1,
   )
   .await;
@@ -599,7 +649,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     .unwrap_err();
   let elapsed1 = t0.elapsed();
   assert!(matches!(err1, ObjErr::Backend(_)), "got {err1:?}");
-  assert!(elapsed1 < Duration::from_millis(180), "elapsed={elapsed1:?}");
+  assert!(
+    elapsed1 < Duration::from_millis(180),
+    "elapsed={elapsed1:?}"
+  );
 
   h_hang.hang_meta_get_on_rep.set(None);
   let win1 = w_hang
@@ -613,7 +666,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     let b2 = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
     let k2 = ObjKey::parse(&format!("if192/late/{delay_ms}")).unwrap();
     let seeder2 = make_writer(&b2, WriterHooks::none(), 100);
-    let base2 = seeder2.put(&k2, b"base-v1", PutCond::if_absent()).await.unwrap();
+    let base2 = seeder2
+      .put(&k2, b"base-v1", PutCond::if_absent())
+      .await
+      .unwrap();
     assert!(seeder2.set_online("r1", false));
     seeder2.head(&k2).await.unwrap();
 
@@ -624,7 +680,13 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     assert!(w_p2.set_online("r2", false));
     let k2_c = k2.clone();
     let t_p2 = spawn_local(async move {
-      w_p2.put(&k2_c, b"late-committed-v2", PutCond::if_version(base2.version)).await
+      w_p2
+        .put(
+          &k2_c,
+          b"late-committed-v2",
+          PutCond::if_version(base2.version),
+        )
+        .await
     });
     gate2.wait_entered().await;
     // Only r0 installs commit; r1 keeps prepared and r2 stays at base-v1.
@@ -639,12 +701,22 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     let w_late = make_writer(&b2, h_late.clone(), 202).with_resolve_budget(budget);
     let t_start = Instant::now();
     let res = w_late
-      .put(&k2, b"must-conflict-or-pending", PutCond::if_version(base2.version))
+      .put(
+        &k2,
+        b"must-conflict-or-pending",
+        PutCond::if_version(base2.version),
+      )
       .await;
     let elapsed = t_start.elapsed();
-    assert!(elapsed < Duration::from_millis(180), "delay_ms={delay_ms}, elapsed={elapsed:?}");
+    assert!(
+      elapsed < Duration::from_millis(180),
+      "delay_ms={delay_ms}, elapsed={elapsed:?}"
+    );
     if delay_ms < 100 {
-      assert!(matches!(res, Err(ObjErr::VersionConflict { .. })), "got {res:?}");
+      assert!(
+        matches!(res, Err(ObjErr::VersionConflict { .. })),
+        "got {res:?}"
+      );
     } else {
       assert!(matches!(res, Err(ObjErr::Backend(_))), "got {res:?}");
       h_late.meta_get_delay_on_rep.set(None);
@@ -658,7 +730,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
   let b3 = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
   let k3 = ObjKey::parse("if192/clear-fail").unwrap();
   let seeder3 = make_writer(&b3, WriterHooks::none(), 100);
-  let base3 = seeder3.put(&k3, b"base-v1", PutCond::if_absent()).await.unwrap();
+  let base3 = seeder3
+    .put(&k3, b"base-v1", PutCond::if_absent())
+    .await
+    .unwrap();
 
   let gate3 = AsyncGate::closed();
   let mut h_p3 = WriterHooks::none();
@@ -666,7 +741,11 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
   let w_p3 = make_writer(&b3, h_p3, 101);
   let k3_c = k3.clone();
   cancel_on_gate_entered(
-    async move { w_p3.put(&k3_c, b"aborted-v2", PutCond::if_version(base3.version)).await },
+    async move {
+      w_p3
+        .put(&k3_c, b"aborted-v2", PutCond::if_version(base3.version))
+        .await
+    },
     &gate3,
   )
   .await;
@@ -676,7 +755,11 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
   let w_cf = make_writer(&b3, h_cf.clone(), 202).with_resolve_budget(budget);
   assert!(
     w_cf
-      .put(&k3, b"should-fail-clear", PutCond::if_version(base3.version))
+      .put(
+        &k3,
+        b"should-fail-clear",
+        PutCond::if_version(base3.version)
+      )
       .await
       .is_err()
   );
@@ -705,16 +788,32 @@ async fn if190_key_gate_cancel_handoff_10000_rounds_and_independent_key() {
     let wal = make_writer(&backing, hr, 100 + round as u64);
     if round % 3 == 2 {
       let seeder = make_writer(&backing, WriterHooks::none(), 50);
-      seeder.put(&key, &payload, PutCond::overwrite()).await.unwrap();
+      seeder
+        .put(&key, &payload, PutCond::overwrite())
+        .await
+        .unwrap();
     }
 
-    let mut fut_a = pin!(run_gate_op(wal.clone(), key.clone(), round, payload.clone()));
-    assert!(fut_a.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
+    let mut fut_a = pin!(run_gate_op(
+      wal.clone(),
+      key.clone(),
+      round,
+      payload.clone()
+    ));
+    assert!(
+      fut_a
+        .as_mut()
+        .poll(&mut Context::from_waker(noop))
+        .is_pending()
+    );
     assert!(gate_round.is_entered());
     assert_eq!(wal.key_gate_stats(), (1, 0));
 
     if round < 30 {
-      wal.put(&other_key, &payload, PutCond::overwrite()).await.unwrap();
+      wal
+        .put(&other_key, &payload, PutCond::overwrite())
+        .await
+        .unwrap();
     }
 
     let mut fut_b = Some(Box::pin(run_gate_op(
@@ -723,7 +822,14 @@ async fn if190_key_gate_cancel_handoff_10000_rounds_and_independent_key() {
       round + 1,
       payload.clone(),
     )));
-    assert!(fut_b.as_mut().unwrap().as_mut().poll(&mut Context::from_waker(noop)).is_pending());
+    assert!(
+      fut_b
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .poll(&mut Context::from_waker(noop))
+        .is_pending()
+    );
 
     // Use a real spawned task for C on representative rounds to prove hio waker handoff
     // without manual polling, and fast inline polling across all 10,000 rounds.
@@ -746,38 +852,76 @@ async fn if190_key_gate_cancel_handoff_10000_rounds_and_independent_key() {
     let fut_c = if use_spawn_c {
       None
     } else {
-      let mut fc = Box::pin(run_gate_op(wal.clone(), key.clone(), round + 2, payload.clone()));
-      assert!(fc.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
+      let mut fc = Box::pin(run_gate_op(
+        wal.clone(),
+        key.clone(),
+        round + 2,
+        payload.clone(),
+      ));
+      assert!(
+        fc.as_mut()
+          .poll(&mut Context::from_waker(noop))
+          .is_pending()
+      );
       Some(fc)
     };
     assert_eq!(wal.key_gate_stats(), (1, 2));
 
     if cancel_after_wake {
       gate_round.open();
-      assert!(matches!(fut_a.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(Ok(()))));
+      assert!(matches!(
+        fut_a.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(Ok(()))
+      ));
 
-      let mut fut_d = pin!(run_gate_op(wal.clone(), key.clone(), round, payload.clone()));
-      assert!(fut_d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
+      let mut fut_d = pin!(run_gate_op(
+        wal.clone(),
+        key.clone(),
+        round,
+        payload.clone()
+      ));
+      assert!(
+        fut_d
+          .as_mut()
+          .poll(&mut Context::from_waker(noop))
+          .is_pending()
+      );
 
       drop(fut_b.take());
       if let Some(tc) = task_c {
         tc.await.unwrap().unwrap();
       } else if let Some(mut fc) = fut_c {
-        assert!(matches!(fc.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(Ok(()))));
+        assert!(matches!(
+          fc.as_mut().poll(&mut Context::from_waker(noop)),
+          Poll::Ready(Ok(()))
+        ));
       }
-      assert!(matches!(fut_d.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(Ok(()))));
+      assert!(matches!(
+        fut_d.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(Ok(()))
+      ));
     } else {
       drop(fut_b.take());
       assert_eq!(wal.key_gate_stats(), (1, 1));
       gate_round.open();
-      assert!(matches!(fut_a.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(Ok(()))));
+      assert!(matches!(
+        fut_a.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(Ok(()))
+      ));
       if let Some(tc) = task_c {
         tc.await.unwrap().unwrap();
       } else if let Some(mut fc) = fut_c {
-        assert!(matches!(fc.as_mut().poll(&mut Context::from_waker(noop)), Poll::Ready(Ok(()))));
+        assert!(matches!(
+          fc.as_mut().poll(&mut Context::from_waker(noop)),
+          Poll::Ready(Ok(()))
+        ));
       }
     }
 
-    assert_eq!(wal.key_gate_stats(), (0, 0), "round={round} leaked gate state");
+    assert_eq!(
+      wal.key_gate_stats(),
+      (0, 0),
+      "round={round} leaked gate state"
+    );
   }
 }

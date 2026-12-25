@@ -227,7 +227,13 @@ fn tenant_plane_passes_auth_spi_conformance() {
       sni_host: Some("acme.anydb.local"),
       ..valid_req
     };
-    assert!(plane.authenticate(&sni_req).await.expect("sni auth").is_some());
+    assert!(
+      plane
+        .authenticate(&sni_req)
+        .await
+        .expect("sni auth")
+        .is_some()
+    );
     plane
       .mutate_tenant(TenantId::ROOT, tenant_id, |meta| meta.require_tls = true)
       .await
@@ -303,7 +309,12 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
       .await
       .expect("res");
     plane
-      .create_grant(&admin_active, res.resource_id, alice.principal_id, CapMask::ALL)
+      .create_grant(
+        &admin_active,
+        res.resource_id,
+        alice.principal_id,
+        CapMask::ALL,
+      )
       .await
       .expect("grant");
     let rid = ResourceId::new(res.resource_id).expect("rid");
@@ -372,23 +383,39 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
     let tok = abort.token();
     let expired = Some(DeadlineMs::new(500));
     assert_eq!(
-      <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::resolve_auth(&plane, &valid_login, expired, &tok).await,
+      <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::resolve_auth(
+        &plane,
+        &valid_login,
+        expired,
+        &tok
+      )
+      .await,
       Err(SpiError::Timeout)
     );
-    let lookup = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::resolve_auth(&plane, &valid_login, None, &tok)
-      .await
-      .expect("lookup");
+    let lookup = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::resolve_auth(
+      &plane,
+      &valid_login,
+      None,
+      &tok,
+    )
+    .await
+    .expect("lookup");
     assert_eq!(
-      <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(&plane, &lookup, expired, &tok).await,
+      <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(
+        &plane, &lookup, expired, &tok
+      )
+      .await,
       Err(SpiError::Timeout)
     );
 
     // Lease TTL renewal, expiry eviction, and grace eviction parity.
     plane.set_lease_ttl_ms(1_000);
     plane.set_grace_ms(500);
-    let lease = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(&plane, &lookup, None, &tok)
-      .await
-      .expect("lease");
+    let lease = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(
+      &plane, &lookup, None, &tok,
+    )
+    .await
+    .expect("lease");
     assert_eq!(lease.engine_id(), EngineId::S3);
     assert_eq!(plane.lease_cnt(), 1);
     plane.set_lease_clock_ms(Some(1_600));
@@ -401,12 +428,17 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
     assert_eq!(plane.grace_slice_cnt(), 1);
     assert_eq!(plane.flush_grace(None, &tok).await.expect("not expired"), 0);
     plane.set_lease_clock_ms(Some(2_100));
-    assert_eq!(plane.flush_grace(None, &tok).await.expect("grace flushed"), 1);
+    assert_eq!(
+      plane.flush_grace(None, &tok).await.expect("grace flushed"),
+      1
+    );
     assert_eq!(plane.lease_cnt(), 0);
 
-    let lease2 = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(&plane, &lookup, None, &tok)
-      .await
-      .expect("lease2");
+    let lease2 = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::acquire_conn_lease(
+      &plane, &lookup, None, &tok,
+    )
+    .await
+    .expect("lease2");
     plane.set_lease_clock_ms(Some(3_100));
     assert_eq!(plane.renew_li(None, &tok).await.expect("evict expired"), 0);
     assert_eq!(
@@ -424,7 +456,10 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
       .await
       .expect("d");
     let d_tid = TenantId::new(d_meta.tenant_id).expect("d tid");
-    let d_tok = plane.prepare_tenant_destroy(d_tid, None).await.expect("prep d");
+    let d_tok = plane
+      .prepare_tenant_destroy(d_tid, None)
+      .await
+      .expect("prep d");
 
     let a_meta = plane
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "own_a", None)
@@ -444,9 +479,12 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "single_destroy", None)
       .await
       .expect("single");
-    verify_tenant_destroy(&plane, TenantId::new(destroy_single.tenant_id).expect("sid"))
-      .await
-      .expect("verify_tenant_destroy conformance");
+    verify_tenant_destroy(
+      &plane,
+      TenantId::new(destroy_single.tenant_id).expect("sid"),
+    )
+    .await
+    .expect("verify_tenant_destroy conformance");
 
     // Unrelated D was NOT drained by finishing A/B/single, and can still finish with its own token.
     assert!(plane.load_tenant(d_tid).await.expect("load d").is_some());

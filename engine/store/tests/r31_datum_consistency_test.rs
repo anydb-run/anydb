@@ -53,16 +53,14 @@ fn new_persistent_types_roundtrip_row_v2() -> TestResult {
     (ColId::new(3), OwnedDatum::Uint8(77)),
     (ColId::new(4), OwnedDatum::Text("08:00:2b:01:02:03".into())),
   ];
-  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  );
   let raw = encode_row(&row, aad)?;
   let decoded = decode_row(
     &raw,
-    &[
-      ColId::new(1),
-      ColId::new(2),
-      ColId::new(3),
-      ColId::new(4),
-    ],
+    &[ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)],
     &meta,
     aad,
   )?;
@@ -75,12 +73,12 @@ fn bpchar_missing_val_is_trimmed_on_decode() -> TestResult {
   let mut col = ColumnMeta::new(ColId::new(1), "c", SqlType::Bpchar);
   col.missing_val = Some(OwnedDatum::Text("z   ".into()));
   let meta = table_meta(vec![col]);
-  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  );
   let raw = encode_row(&[], aad)?;
   let decoded = decode_row(&raw, &[ColId::new(1)], &meta, aad)?;
-  assert_eq!(
-    decoded,
-    vec![(ColId::new(1), OwnedDatum::Text("z".into()))]
-  );
+  assert_eq!(decoded, vec![(ColId::new(1), OwnedDatum::Text("z".into()))]);
   Ok(())
 }

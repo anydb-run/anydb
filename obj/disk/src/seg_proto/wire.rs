@@ -48,7 +48,9 @@ const KNOWN_SEAL_INCOMPAT: u32 = 0;
 const KNOWN_FRAME_FLAGS: u32 = FRAME_FLAG_TOMBSTONE | FRAME_FLAG_HIGH_ENTROPY;
 
 /// Fixed 128-byte dual-slot volume superblock (`0x20000` / `0x24000`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
 #[repr(C)]
 pub struct Superblock {
   /// Magic signature (`ANYDBSB1`).
@@ -187,7 +189,9 @@ pub fn select_newest_superblock(slot_a: &[u8], slot_b: &[u8]) -> Option<(Superbl
 /// Fixed 64-byte header placed at byte offset 0 of every segment.
 ///
 /// Noticeably omits `ec_k_m_packed` because erasure coding lives solely in `obj/pool`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
 #[repr(C)]
 pub struct SegmentHeader {
   /// Magic signature (`ANYDBSG1`).
@@ -287,7 +291,9 @@ impl SegmentHeader {
 }
 
 /// Fixed 48-byte (16-byte aligned) record frame header preceding key bytes and stored payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
 #[repr(C)]
 pub struct FrameHeader {
   /// Magic signature (`AFRM`).
@@ -430,7 +436,9 @@ impl FrameHeader {
 }
 
 /// Fixed 64-byte footer anchored at the end of a sealed segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
 #[repr(C)]
 pub struct SealFooter {
   /// Magic signature (`ANYDBSL1`).
@@ -534,8 +542,7 @@ impl SealMetaExt {
 
   /// Decodes an `icode` TLV metadata extension, skipping unknown tags cleanly.
   pub fn decode(buf: &[u8]) -> Result<Self, SegProtoErr> {
-    let tlvs: Vec<(u16, Vec<u8>)> =
-      icode::decode(buf).map_err(|_| SegProtoErr::CorruptExtTlv)?;
+    let tlvs: Vec<(u16, Vec<u8>)> = icode::decode(buf).map_err(|_| SegProtoErr::CorruptExtTlv)?;
     if tlvs.len() > 4096 {
       return Err(SegProtoErr::CorruptExtTlv);
     }

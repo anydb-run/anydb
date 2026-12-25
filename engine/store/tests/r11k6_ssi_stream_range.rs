@@ -271,8 +271,7 @@ fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
       .await?;
 
     let mut gc = begin(&cluster, SqlTxnCfg::new()).await?;
-    let deleted =
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
+    let deleted = gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
     assert!(deleted >= 2, "historical epoch keys must be reclaimed");
     gc.rollback().await?;
 
@@ -490,7 +489,10 @@ impl KvStore for ScanGateStore {
       }
     }
     if self.fail_scan_ts.get().is_some() && self.fail_scan_ts.get() == raw_ts {
-      return Err(KvErr::StaleEpoch { expected: anydb_spi_type::Epoch::new(2), actual: anydb_spi_type::Epoch::new(1) });
+      return Err(KvErr::StaleEpoch {
+        expected: anydb_spi_type::Epoch::new(2),
+        actual: anydb_spi_type::Epoch::new(1),
+      });
     }
     self.inner.scan(range, read_ts, deadline).await
   }
@@ -515,7 +517,10 @@ impl KvStore for ScanGateStore {
       }
     }
     if self.fail_scan_ts.get().is_some() && self.fail_scan_ts.get() == raw_ts {
-      return Err(KvErr::StaleEpoch { expected: anydb_spi_type::Epoch::new(2), actual: anydb_spi_type::Epoch::new(1) });
+      return Err(KvErr::StaleEpoch {
+        expected: anydb_spi_type::Epoch::new(2),
+        actual: anydb_spi_type::Epoch::new(1),
+      });
     }
     self.inner.scan_into(range, read_ts, out, deadline).await
   }

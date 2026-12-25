@@ -421,8 +421,8 @@ impl TimeoutBudget {
       return Ok(None);
     };
     let rem = deadline.saturating_duration_since(now);
-    let base_ms = try_now_ms()
-      .map_err(|_| Error::Internal("hio runtime monotonic clock unavailable"))?;
+    let base_ms =
+      try_now_ms().map_err(|_| Error::Internal("hio runtime monotonic clock unavailable"))?;
     let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
       .unwrap_or(u64::MAX)
       .max(1);

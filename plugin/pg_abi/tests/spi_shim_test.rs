@@ -5,11 +5,7 @@ use std::borrow::Cow;
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{PluginFuncDef, PluginRegistry};
 use anydb_spi_plugin::{
-  PluginHost,
-  PluginResult as SpiResult,
-  PluginScope,
-  PluginSqlResult,
-  PluginSqlRow,
+  PluginHost, PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow,
   PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};

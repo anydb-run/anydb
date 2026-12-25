@@ -15,13 +15,16 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
-  key::{attachment_object_key, raw_object_key},
+  key::{attachment_object_key, forward_object_key, raw_object_key, worker_object_key},
   model::{MessageRecord, OUTBOX_LEASED, OUTBOX_PENDING, ObjBlobRef},
-  platform::MailPlane,
+  platform::{MailPlane, RelTxnRawWriter},
 };
 
 pub(crate) const RECLAIM_KIND_PENDING_PUBLISH: u8 = 1;
 pub(crate) const RECLAIM_KIND_PENDING_DELETE: u8 = 2;
+pub(crate) const RECLAIM_BODY_MAILBOX: u8 = 0;
+pub(crate) const RECLAIM_BODY_FORWARD: u8 = 1;
+pub(crate) const RECLAIM_BODY_WORKER: u8 = 2;
 const RECLAIM_TAG: u8 = b'g';
 const RECLAIM_SCAN_BATCH: usize = 256;
 
@@ -39,6 +42,7 @@ pub struct ReclaimReport {
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub(crate) struct MailObjReclaimEntry {
   pub(crate) kind: u8,
+  pub(crate) body_kind: u8,
   pub(crate) tenant_id: u64,
   pub(crate) account_id: u64,
   pub(crate) message_id: u64,
@@ -92,9 +96,21 @@ pub(crate) fn reclaim_prefix(tenant_id: TenantId) -> Vec<u8> {
 }
 
 pub(crate) fn reclaim_key(tenant_id: TenantId, account_id: u64, message_id: u64) -> Vec<u8> {
+  reclaim_key_for(tenant_id, RECLAIM_BODY_MAILBOX, account_id, message_id)
+}
+
+pub(crate) fn reclaim_key_for(
+  tenant_id: TenantId,
+  body_kind: u8,
+  account_id: u64,
+  object_id: u64,
+) -> Vec<u8> {
   let mut out = reclaim_prefix(tenant_id);
+  if body_kind != RECLAIM_BODY_MAILBOX {
+    out.push(body_kind);
+  }
   out.extend_from_slice(&account_id.to_be_bytes());
-  out.extend_from_slice(&message_id.to_be_bytes());
+  out.extend_from_slice(&object_id.to_be_bytes());
   out
 }
 
@@ -157,10 +173,18 @@ impl ActiveMailRefSet {
     if self.msg_hash_map.contains_key(&(account_id, message_id)) {
       return true;
     }
-    let raw_key = raw_object_key(tenant_id.get(), account_id, message_id);
+    let raw_key = if account_id == 0 {
+      worker_object_key(tenant_id.get(), message_id)
+    } else {
+      raw_object_key(tenant_id.get(), account_id, message_id)
+    };
+    self.contains_key(&raw_key)
+  }
+
+  pub(crate) fn contains_key(&self, object_key: &str) -> bool {
     self
       .blob_hash_map
-      .contains_key(&ihash::hash64(raw_key.as_bytes()))
+      .contains_key(&ihash::hash64(object_key.as_bytes()))
   }
 
   pub(crate) fn content_hash(
@@ -177,7 +201,11 @@ impl ActiveMailRefSet {
     {
       return Some(hash);
     }
-    let raw_key = raw_object_key(tenant_id.get(), account_id, message_id);
+    let raw_key = if account_id == 0 {
+      worker_object_key(tenant_id.get(), message_id)
+    } else {
+      raw_object_key(tenant_id.get(), account_id, message_id)
+    };
     self
       .blob_hash_map
       .get(&ihash::hash64(raw_key.as_bytes()))
@@ -187,11 +215,102 @@ impl ActiveMailRefSet {
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+  /// Stages an atomic forward-body reclaim entry inside an open `RelTxnRawWriter`.
+  pub fn stage_forward_reclaim_in_writer(
+    writer: &mut RelTxnRawWriter<'_, S>,
+    tenant_id: TenantId,
+    outbox_id: u64,
+    now_ms: u64,
+  ) -> Result<()> {
+    let key = reclaim_key_for(tenant_id, RECLAIM_BODY_FORWARD, 0, outbox_id);
+    let entry = MailObjReclaimEntry {
+      kind: RECLAIM_KIND_PENDING_DELETE,
+      body_kind: RECLAIM_BODY_FORWARD,
+      tenant_id: tenant_id.get(),
+      account_id: 0,
+      message_id: outbox_id,
+      attachment_cnt: 0,
+      part_idx_li: Vec::new(),
+      raw_pending: true,
+      created_ms: now_ms,
+    };
+    writer.put_raw(key, icode::encode(&entry))
+  }
+
+  /// Stages an atomic Worker-body reclaim entry inside an open `RelTxnRawWriter`.
+  pub fn stage_worker_reclaim_in_writer(
+    writer: &mut RelTxnRawWriter<'_, S>,
+    tenant_id: TenantId,
+    message_id: u64,
+    now_ms: u64,
+  ) -> Result<()> {
+    let key = reclaim_key_for(tenant_id, RECLAIM_BODY_WORKER, 0, message_id);
+    let entry = MailObjReclaimEntry {
+      kind: RECLAIM_KIND_PENDING_DELETE,
+      body_kind: RECLAIM_BODY_WORKER,
+      tenant_id: tenant_id.get(),
+      account_id: 0,
+      message_id,
+      attachment_cnt: 0,
+      part_idx_li: Vec::new(),
+      raw_pending: true,
+      created_ms: now_ms,
+    };
+    writer.put_raw(key, icode::encode(&entry))
+  }
+
+  /// Registers a forward outbox body for deferred crash-safe object reclamation.
+  pub async fn register_forward_reclaim(
+    &self,
+    tenant_id: TenantId,
+    outbox_id: u64,
+    now_ms: u64,
+  ) -> Result<()> {
+    let entry = MailObjReclaimEntry {
+      kind: RECLAIM_KIND_PENDING_DELETE,
+      body_kind: RECLAIM_BODY_FORWARD,
+      tenant_id: tenant_id.get(),
+      account_id: 0,
+      message_id: outbox_id,
+      attachment_cnt: 0,
+      part_idx_li: Vec::new(),
+      raw_pending: true,
+      created_ms: now_ms,
+    };
+    self.put_reclaim_entry(&entry).await
+  }
+
+  /// Registers a Worker-routed email body for deferred crash-safe object reclamation.
+  pub async fn register_worker_reclaim(
+    &self,
+    tenant_id: TenantId,
+    message_id: u64,
+    now_ms: u64,
+  ) -> Result<()> {
+    let entry = MailObjReclaimEntry {
+      kind: RECLAIM_KIND_PENDING_DELETE,
+      body_kind: RECLAIM_BODY_WORKER,
+      tenant_id: tenant_id.get(),
+      account_id: 0,
+      message_id,
+      attachment_cnt: 0,
+      part_idx_li: Vec::new(),
+      raw_pending: true,
+      created_ms: now_ms,
+    };
+    self.put_reclaim_entry(&entry).await
+  }
+
   pub(crate) async fn put_reclaim_entry(&self, entry: &MailObjReclaimEntry) -> Result<()> {
     let Some(tenant_id) = TenantId::new(entry.tenant_id) else {
       return Err(Error::InvalidArgument("zero tenant id"));
     };
-    let key = reclaim_key(tenant_id, entry.account_id, entry.message_id);
+    let key = reclaim_key_for(
+      tenant_id,
+      entry.body_kind,
+      entry.account_id,
+      entry.message_id,
+    );
     self.put_reclaim_entry_raw(&key, entry).await
   }
 
@@ -385,7 +504,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Reclaims unpublished or deleted message bodies and attachments for `tenant_id`
   /// whose catalog rows, outbox entries, and trigger event references have all cleared.
   pub async fn reclaim_unreferenced_objects(&self, tenant_id: TenantId) -> Result<ReclaimReport> {
-    self.reclaim_unreferenced_objects_limited(tenant_id, usize::MAX).await
+    self
+      .reclaim_unreferenced_objects_limited(tenant_id, usize::MAX)
+      .await
   }
 
   /// Bounded variant of [`Self::reclaim_unreferenced_objects`] processing up to `limit` queue entries.
@@ -404,24 +525,32 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut need_raw_refs = false;
 
     for (kv_key, entry) in entry_li {
-      if entry.kind == RECLAIM_KIND_PENDING_PUBLISH
-        && self.active_publish_set.borrow().contains(&entry.message_id)
+      if entry.body_kind == RECLAIM_BODY_MAILBOX {
+        if entry.kind == RECLAIM_KIND_PENDING_PUBLISH
+          && self.active_publish_set.borrow().contains(&entry.message_id)
+        {
+          report.deferred_entry_cnt += 1;
+          continue;
+        }
+
+        if self
+          .get_message(tenant_id, entry.account_id, entry.message_id)
+          .await?
+          .is_some()
+        {
+          if entry.kind == RECLAIM_KIND_PENDING_PUBLISH {
+            self.delete_reclaim_entry_raw(&kv_key).await?;
+            report.resolved_entry_cnt += 1;
+          } else {
+            report.deferred_entry_cnt += 1;
+          }
+          continue;
+        }
+      } else if entry.body_kind == RECLAIM_BODY_FORWARD
+        && let Some(outbox) = self.get_outbox(tenant_id, entry.message_id).await?
+        && matches!(outbox.state, OUTBOX_PENDING | OUTBOX_LEASED)
       {
         report.deferred_entry_cnt += 1;
-        continue;
-      }
-
-      if self
-        .get_message(tenant_id, entry.account_id, entry.message_id)
-        .await?
-        .is_some()
-      {
-        if entry.kind == RECLAIM_KIND_PENDING_PUBLISH {
-          self.delete_reclaim_entry_raw(&kv_key).await?;
-          report.resolved_entry_cnt += 1;
-        } else {
-          report.deferred_entry_cnt += 1;
-        }
         continue;
       }
 
@@ -461,8 +590,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
       let had_attachments = !part_li.is_empty();
       for part_idx in part_li {
-        let key_text =
-          attachment_object_key(tenant_id.get(), entry.account_id, entry.message_id, part_idx);
+        let key_text = attachment_object_key(
+          tenant_id.get(),
+          entry.account_id,
+          entry.message_id,
+          part_idx,
+        );
         let obj_key = ObjKey::parse(&key_text)?;
         if self.obj.delete(&obj_key).await? {
           report.deleted_obj_cnt += 1;
@@ -472,9 +605,15 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       entry.attachment_cnt = 0;
 
       if entry.raw_pending {
-        let still_referenced = ref_set
-          .as_ref()
-          .is_some_and(|refs| refs.contains(tenant_id, entry.account_id, entry.message_id));
+        let raw_key_text = match entry.body_kind {
+          RECLAIM_BODY_FORWARD => forward_object_key(tenant_id.get(), entry.message_id),
+          RECLAIM_BODY_WORKER => worker_object_key(tenant_id.get(), entry.message_id),
+          _ => raw_object_key(tenant_id.get(), entry.account_id, entry.message_id),
+        };
+        let still_referenced = ref_set.as_ref().is_some_and(|refs| match entry.body_kind {
+          RECLAIM_BODY_FORWARD | RECLAIM_BODY_WORKER => refs.contains_key(&raw_key_text),
+          _ => refs.contains(tenant_id, entry.account_id, entry.message_id),
+        });
         if still_referenced {
           if had_attachments {
             self.put_reclaim_entry_raw(&kv_key, &entry).await?;
@@ -482,7 +621,6 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           report.deferred_entry_cnt += 1;
           continue;
         }
-        let raw_key_text = raw_object_key(tenant_id.get(), entry.account_id, entry.message_id);
         let raw_key = ObjKey::parse(&raw_key_text)?;
         if self.obj.delete(&raw_key).await? {
           report.deleted_obj_cnt += 1;

@@ -6,11 +6,7 @@ use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashSet, HashSetExt};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 /// Verifies engine membership and descriptor/schema aggregation on [`ServerModuleSet`].
@@ -136,7 +132,10 @@ where
   let inline_staged = emitter
     .stage_in_txn(sink, &root_ctx, &inline_req)
     .map_err(|err| Box::<str>::from(format!("inline stage_in_txn failed: {err}")))?;
-  check(inline_staged >= 1, "inline event must stage at least one row")?;
+  check(
+    inline_staged >= 1,
+    "inline event must stage at least one row",
+  )?;
 
   let large_input = EventInput {
     engine_id,

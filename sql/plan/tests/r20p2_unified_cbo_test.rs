@@ -115,9 +115,12 @@ fn low_selectivity_secondary_index_falls_back_to_table_scan() {
     },
   );
   assert_eq!(high_path, AccessPath::IndexLookUp);
-  assert_eq!(high_choice.map(|c| c.index.index_id), Some(IndexId::new(10)));
+  assert_eq!(
+    high_choice.map(|c| c.index.index_id),
+    Some(IndexId::new(10))
+  );
 
-  let (cov_path, _, _) = select_access_path(
+  let (cov_path, ..) = select_access_path(
     &meta,
     &AccessProbe {
       probe: IndexProbe {

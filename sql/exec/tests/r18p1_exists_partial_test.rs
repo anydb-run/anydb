@@ -4,7 +4,6 @@
 //! consumption, SQL 3VL / NULL semantics, multi-region merging, and safe fallback.
 
 use std::{cell::RefCell, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -12,6 +11,7 @@ use anydb_exec::{
   PhysExec, ValuesExec, compile_rc,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   ExprTy, OuterRef, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, SubqueryKind, SubqueryRef,
   opt::{ExistsPartialAggKind, ExistsPartialAggSpec},
@@ -32,7 +32,8 @@ fn ty(sql_type: SqlType) -> ExprTy {
 
 fn run_phys(mut exec: PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(1024 * 1024);
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+    .with_work_mem(1024 * 1024);
   rt.block_on(async move {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -128,10 +129,9 @@ fn push_outer_ref(
   sql_type: SqlType,
 ) -> Result<ExprId, Box<dyn error::Error>> {
   let slot_idx = u32::try_from(plan.slot_li.len())?;
-  plan.slot_li.push(Slot::OuterRef(OuterRef {
-    depth: 1,
-    col_slot,
-  }));
+  plan
+    .slot_li
+    .push(Slot::OuterRef(OuterRef { depth: 1, col_slot }));
   Ok(plan.push_expr(ExprNode::Param(slot_idx), ty(sql_type))?)
 }
 
@@ -166,10 +166,7 @@ fn build_q4(negated: bool) -> BuiltExistsPlan {
   } else {
     exists_expr
   };
-  let outer_filter = plan.push_node(PlanNode::Filter {
-    input: outer,
-    pred,
-  })?;
+  let outer_filter = plan.push_node(PlanNode::Filter { input: outer, pred })?;
   Ok((plan.with_root(outer_filter), outer, inner))
 }
 
@@ -215,10 +212,7 @@ fn build_q21(key_ty: SqlType, val_ty: SqlType, negated: bool) -> BuiltExistsPlan
   } else {
     exists_expr
   };
-  let outer_filter = plan.push_node(PlanNode::Filter {
-    input: outer,
-    pred,
-  })?;
+  let outer_filter = plan.push_node(PlanNode::Filter { input: outer, pred })?;
   Ok((plan.with_root(outer_filter), outer, inner))
 }
 
@@ -253,15 +247,23 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     outer_rows: outer_rows.clone(),
     inner_ty: vec![SqlType::Int8],
     inner_rows: Vec::new(),
-    partial_opt: Some((vec![SqlType::Int8], partial_rows.clone(), partial_layout.clone())),
+    partial_opt: Some((
+      vec![SqlType::Int8],
+      partial_rows.clone(),
+      partial_layout.clone(),
+    )),
     expected_kind: Some(ExistsPartialAggKind::Dedupe),
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   let out = run_phys(exec)?;
-  assert_eq!(out, vec![vec![OwnedDatum::Int8(1)], vec![OwnedDatum::Int8(3)]]);
+  assert_eq!(
+    out,
+    vec![vec![OwnedDatum::Int8(1)], vec![OwnedDatum::Int8(3)]]
+  );
 
   // NOT EXISTS complements EXISTS (and keeps NULL outer row).
   let (plan, outer, inner) = build_q4(true)?;
@@ -277,7 +279,8 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(out, vec![vec![OwnedDatum::Int8(2)], vec![OwnedDatum::Null]]);
 
@@ -306,7 +309,8 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   assert!(leaf.borrow().raw_inner_called);
   let out = run_phys(exec)?;
@@ -340,12 +344,28 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     // Key 1: all inner_col NULL -> MIN=NULL, MAX=NULL -> never matches EXISTS.
     vec![OwnedDatum::Null, OwnedDatum::Null, OwnedDatum::Int8(1)],
     // Key 2: single non-null value 7.
-    vec![OwnedDatum::Int4(7), OwnedDatum::Int4(7), OwnedDatum::Int8(2)],
+    vec![
+      OwnedDatum::Int4(7),
+      OwnedDatum::Int4(7),
+      OwnedDatum::Int8(2),
+    ],
     // Key 3: two distinct values 2 and 9 -> matches every non-null outer_val.
-    vec![OwnedDatum::Int4(2), OwnedDatum::Int4(9), OwnedDatum::Int8(3)],
+    vec![
+      OwnedDatum::Int4(2),
+      OwnedDatum::Int4(9),
+      OwnedDatum::Int8(3),
+    ],
     // Key 4: merged from two regions with distinct singletons (5 and 8) -> Many.
-    vec![OwnedDatum::Int4(5), OwnedDatum::Int4(5), OwnedDatum::Int8(4)],
-    vec![OwnedDatum::Int4(8), OwnedDatum::Int4(8), OwnedDatum::Int8(4)],
+    vec![
+      OwnedDatum::Int4(5),
+      OwnedDatum::Int4(5),
+      OwnedDatum::Int8(4),
+    ],
+    vec![
+      OwnedDatum::Int4(8),
+      OwnedDatum::Int4(8),
+      OwnedDatum::Int8(4),
+    ],
     // Key 5: single non-null side (defensive half-null check).
     vec![OwnedDatum::Int4(3), OwnedDatum::Null, OwnedDatum::Int8(5)],
     // NULL inner key must be skipped.
@@ -380,7 +400,8 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   let out = run_phys(exec)?;
   assert_eq!(
@@ -409,7 +430,8 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(
     out,
@@ -493,7 +515,8 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec =
+    compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(
     out,

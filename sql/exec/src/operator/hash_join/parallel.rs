@@ -101,6 +101,18 @@ struct ParallelState {
   probe_input_eof: bool,
   /// Replies awaited after sealing the probe side.
   finish_wait: Option<PeerWait>,
+  /// Reusable row-index partitions for parallel hash shuffle.
+  scratch_rows: Vec<Vec<usize>>,
+  /// Reusable hash partitions for parallel hash shuffle.
+  scratch_hashes: Vec<Vec<Option<u64>>>,
+  /// Pre-read build batches preserved when parallel startup falls back.
+  fallback_build_li: Vec<DataChunk>,
+  /// Whether the build child already reached EOF during parallel probing.
+  fallback_build_done: bool,
+  /// Pre-read probe batch preserved when parallel startup falls back.
+  fallback_probe: Option<DataChunk>,
+  /// Whether the probe child already reached EOF during parallel probing.
+  fallback_probe_done: bool,
 }
 
 impl<B: ExecBackend> HashJoinExec<B> {
@@ -411,9 +423,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       .checked_add(u32::try_from(row_cnt).map_err(|_| Error::WorkMemExceeded)?)
       .ok_or(Error::WorkMemExceeded)?;
     let len = usize::try_from(end).map_err(|_| Error::WorkMemExceeded)?;
-    if self.matched.len() < len {
-      self.matched.resize(len, false);
-    }
+    bitmap_grow_zero(&mut self.matched, len);
     Ok(end)
   }
 
@@ -435,33 +445,39 @@ impl<B: ExecBackend> HashJoinExec<B> {
       Some(hash_li) => hash_li,
       None => self.hash_batch(chunk, &self.build_key_li, ctx).await?,
     };
-    let part_li = grace_rows(&hash_li, ctx)?;
-    self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
-    let record = self.parallel.remote_record_matched;
-    for (part, row_li) in part_li.iter().enumerate() {
-      if row_li.is_empty() {
-        continue;
-      }
-      let part_idx = part as u16;
-      let part_chunk = chunk.select(row_li)?;
-      if record && let Some(idx_li) = self.parallel.remote_grace_idx_li.get_mut(part) {
-        for &row in row_li {
-          let offset = u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?;
-          let global = base.checked_add(offset).ok_or(Error::WorkMemExceeded)?;
-          idx_li.push(global);
+    let mut part_li = take(&mut self.grace_state.grace_row_scratch);
+    let result: Result<()> = async {
+      grace_rows_into(&hash_li, &mut part_li, ctx)?;
+      self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
+      let record = self.parallel.remote_record_matched;
+      for (part, row_li) in part_li.iter().enumerate() {
+        if row_li.is_empty() {
+          continue;
         }
+        let part_idx = part as u16;
+        let part_chunk = chunk.select(row_li)?;
+        if record && let Some(idx_li) = self.parallel.remote_grace_idx_li.get_mut(part) {
+          for &row in row_li {
+            let offset = u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?;
+            let global = base.checked_add(offset).ok_or(Error::WorkMemExceeded)?;
+            idx_li.push(global);
+          }
+        }
+        stage_grace_part(
+          manager,
+          part_buf_li,
+          part_idx,
+          part_chunk,
+          flush_byte,
+          ctx,
+        )
+        .await?;
       }
-      stage_grace_part(
-        manager,
-        part_buf_li,
-        part_idx,
-        part_chunk,
-        flush_byte,
-        ctx,
-      )
-      .await?;
+      Ok(())
     }
-    Ok(())
+    .await;
+    self.grace_state.grace_row_scratch = part_li;
+    result
   }
 
   /// Seals the remote build side and materializes the probe runtime filter.
@@ -480,6 +496,8 @@ impl<B: ExecBackend> HashJoinExec<B> {
     let result = flush_grace_part_li(&mut build_spill, &mut buf_li, ctx).await;
     self.parallel.remote_build_buf_li = buf_li;
     result?;
+    self.grace_state.grace_build_any_row =
+      (0..=GRACE_NULL_PART).any(|part| build_spill.part_row_cnt(part) > 0);
     self.grace_state.grace = true;
     self.grace_state.grace_build = Some(build_spill);
     self.initialized = true;
@@ -522,20 +540,27 @@ impl<B: ExecBackend> HashJoinExec<B> {
         Some(hash_li) => hash_li,
         None => self.hash_batch(&chunk, &self.probe_key_li, ctx).await?,
       };
-      let part_li = grace_rows(&hash_li, ctx)?;
       let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
       let mut buf_li = take(&mut self.parallel.remote_probe_buf_li);
-      for (part, row_li) in part_li.iter().enumerate() {
-        if row_li.is_empty() {
-          continue;
+      let mut part_li = take(&mut self.grace_state.grace_row_scratch);
+      let result: Result<()> = async {
+        grace_rows_into(&hash_li, &mut part_li, ctx)?;
+        for (part, row_li) in part_li.iter().enumerate() {
+          if row_li.is_empty() {
+            continue;
+          }
+          let part = part as u16;
+          let part_chunk = chunk.select(row_li)?;
+          stage_grace_part(&mut manager, &mut buf_li, part, part_chunk, flush_byte, ctx)
+            .await?;
         }
-        let part = part as u16;
-        let part_chunk = chunk.select(row_li)?;
-        stage_grace_part(&mut manager, &mut buf_li, part, part_chunk, flush_byte, ctx)
-          .await?;
+        Ok(())
       }
+      .await;
+      self.grace_state.grace_row_scratch = part_li;
       self.parallel.remote_probe_buf_li = buf_li;
       self.parallel.remote_probe_spill = Some(manager);
+      result?;
       return Ok(());
     }
     if chunk.row_len() == 0 {
@@ -661,27 +686,17 @@ impl<B: ExecBackend> HashJoinExec<B> {
       .grace_state
       .grace_build_global_idx_li
       .get(local_index)
-      && let Some(slot) = self.matched.get_mut(global as usize)
     {
-      *slot = true;
+      bitmap_set(&mut self.matched, global as usize);
     }
-  }
-
-  #[doc(hidden)]
-  pub fn grace_active_for_test(&self) -> bool {
-    self.grace_state.grace
   }
 
   /// Packs resident and Grace build match flags into a little-endian bitset.
   #[doc(hidden)]
   pub fn remote_matched_bits(&self) -> Vec<u8> {
-    let mut bits = vec![0_u8; self.matched.len().div_ceil(8)];
-    for (index, matched) in self.matched.iter().enumerate() {
-      if *matched
-        && let Some(byte) = bits.get_mut(index / 8)
-      {
-        *byte |= 1_u8 << (index % 8);
-      }
+    let mut bits = Vec::with_capacity(self.matched.len().saturating_mul(8));
+    for &word in &self.matched {
+      bits.extend_from_slice(&word.to_le_bytes());
     }
     bits
   }

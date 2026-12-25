@@ -323,7 +323,11 @@ impl KvTxn for CommitGateTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     if self.hold_commit.get() {
       self.commit_entered.set(true);
       while self.hold_commit.get() {
@@ -411,7 +415,10 @@ impl KvStore for CommitGateStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -424,7 +431,8 @@ impl KvStore for CommitGateStore {
 }
 
 #[test]
-fn release_cache_stamp_isolates_unrelated_tables_and_rejects_concurrent_invalidation() -> TestResult {
+fn release_cache_stamp_isolates_unrelated_tables_and_rejects_concurrent_invalidation() -> TestResult
+{
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = TestCluster::new();

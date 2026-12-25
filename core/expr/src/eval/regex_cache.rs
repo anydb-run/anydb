@@ -88,8 +88,8 @@ impl RegexStore {
 
   /// Builds a bounded cache registered for `hio` idle reclaim when inside a reactor.
   fn with_reclaim_capacity(cap: usize) -> Self {
-    let slots = BoundedLru::with_reclaim(cap)
-      .unwrap_or_else(|_| BoundedLru::with_capacity_clamped(cap));
+    let slots =
+      BoundedLru::with_reclaim(cap).unwrap_or_else(|_| BoundedLru::with_capacity_clamped(cap));
     Self { slots }
   }
 
@@ -224,8 +224,8 @@ fn ensure_thread_reclaim() {
     if tried.get() {
       return;
     }
-    let registered = THREAD_REGEX_CACHE
-      .with(|cache| cache.borrow_mut().slots.ensure_reclaim().unwrap_or(false));
+    let registered =
+      THREAD_REGEX_CACHE.with(|cache| cache.borrow_mut().slots.ensure_reclaim().unwrap_or(false));
     if registered {
       tried.set(true);
     }

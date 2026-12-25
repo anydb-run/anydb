@@ -24,7 +24,10 @@ pub type TestCol<'a> = (i64, Option<&'a [u8]>);
 
 /// Canonical test AAD for unit tests that validate row frames.
 pub fn test_aad() -> RowKeyAad<'static> {
-  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+  RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  )
 }
 
 /// Builds sorted field lengths and concatenated payload bytes for layout encoding.
@@ -51,7 +54,11 @@ pub fn encode_plain(col_li: &[TestCol<'_>]) -> Result<Vec<u8>, Error> {
 }
 
 /// Encodes a persistent authenticated row through the single production layout API.
-pub fn encode_checked(col_li: &[TestCol<'_>], xmin: u32, aad: RowKeyAad<'_>) -> Result<Vec<u8>, Error> {
+pub fn encode_checked(
+  col_li: &[TestCol<'_>],
+  xmin: u32,
+  aad: RowKeyAad<'_>,
+) -> Result<Vec<u8>, Error> {
   let (field_li, mut payload) = prepare_layout(col_li);
   encode_row_layout_xmin(&field_li, &mut payload, xmin, aad)?;
   Ok(payload)

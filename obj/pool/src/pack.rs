@@ -287,8 +287,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         },
       )
       .await?;
-    let trailer = PackTrailer::decode(&trailer_bytes)
-      .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let trailer = PackTrailer::decode(&trailer_bytes).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
 
     let idx_bytes = self
       .range_read_ec(
@@ -299,19 +303,21 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         },
       )
       .await?;
-    let _ = PackIndexRef::from_parts(trailer, &idx_bytes)
-      .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let _ = PackIndexRef::from_parts(trailer, &idx_bytes).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
     Ok((trailer, idx_bytes))
   }
 
   /// Fetches a single `blob_id` needle from a packed EC object via bounded trailer + needle range reads.
-  pub async fn get_ec_packed_needle(
-    &self,
-    pack_key: &ObjKey,
-    blob_id: u64,
-  ) -> PoolResult<Vec<u8>> {
+  pub async fn get_ec_packed_needle(&self, pack_key: &ObjKey, blob_id: u64) -> PoolResult<Vec<u8>> {
     let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(pack_key).await?;
-    self.read_needle_with_index(pack_key, blob_id, trailer, &idx_bytes).await
+    self
+      .read_needle_with_index(pack_key, blob_id, trailer, &idx_bytes)
+      .await
   }
 
   /// Fetches a single `blob_id` needle using a bounded [`PackIndexCache`] so repeated
@@ -343,8 +349,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     trailer: PackTrailer,
     idx_bytes: &[u8],
   ) -> PoolResult<Vec<u8>> {
-    let idx = PackIndexRef::from_parts(trailer, idx_bytes)
-      .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let idx = PackIndexRef::from_parts(trailer, idx_bytes).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
     let span = idx.locate(blob_id).ok_or(PoolErr::Obj(ObjErr::NotFound))?;
 
     let needle_raw = self
@@ -356,10 +366,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         },
       )
       .await?;
-    let payload = decode_needle_record(&needle_raw, blob_id, span.raw_len)
-      .map_err(|e| match e {
+    let payload =
+      decode_needle_record(&needle_raw, blob_id, span.raw_len).map_err(|e| match e {
         blob_pack::Error::BlobIdMismatch => PoolErr::Obj(ObjErr::NotFound),
-        _ => PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }),
+        _ => PoolErr::Obj(ObjErr::Corrupt {
+          expected: 1,
+          actual: 0,
+        }),
       })?;
     Ok(payload.to_vec())
   }
@@ -367,17 +380,28 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Sequentially validates every needle in an immutable `BlobPack` volume via `PackView::iter`.
   pub async fn verify_packed_volume(&self, pack_key: &ObjKey) -> PoolResult<Vec<NeedleSpan>> {
     let raw = self.get_ec(pack_key).await?;
-    let view = PackView::from_bytes(&raw)
-      .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let view = PackView::from_bytes(&raw).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
     let entry_n = view.trailer().entry_n as usize;
     let mut spans = Vec::with_capacity(entry_n);
     for (idx, item) in view.iter().enumerate() {
-      let (_, _) = item
-        .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+      let (..) = item.map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: 1,
+          actual: 0,
+        })
+      })?;
       let span = view
         .index()
         .span_at_phys(idx)
-        .ok_or(PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+        .ok_or(PoolErr::Obj(ObjErr::Corrupt {
+          expected: 1,
+          actual: 0,
+        }))?;
       spans.push(span);
     }
     Ok(spans)
@@ -400,12 +424,20 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond: PutCond,
   ) -> PoolResult<Option<ObjMeta>> {
     let raw = self.get_ec(old_pack_key).await?;
-    let view = PackView::from_bytes(&raw)
-      .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let view = PackView::from_bytes(&raw).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
     let mut live_map: HashMap<u64, &[u8]> = HashMap::with_capacity(live_blob_ids.len());
     for item in view.iter() {
-      let (blob_id, payload) = item
-        .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+      let (blob_id, payload) = item.map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: 1,
+          actual: 0,
+        })
+      })?;
       live_map.insert(blob_id, payload);
     }
 

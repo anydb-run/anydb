@@ -31,7 +31,13 @@ fn platform_identity(org_id: u64) -> AdminIdentity {
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    10,
+    false,
+    CAP_TENANT_ADMIN.union(CAP_VIEW),
+    false,
+  )
 }
 
 #[test]
@@ -41,13 +47,25 @@ fn platform_member_flag_cannot_bypass_scope() {
     let client = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
-    let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
-    let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
+    let org_a = plane
+      .org_ensure(&plat, 20, 1, budget())
+      .await
+      .expect("org a");
+    let org_b = plane
+      .org_ensure(&plat, 20, 2, budget())
+      .await
+      .expect("org b");
     let member = AdminIdentity::new(org_a, 11, false, CapMask::EMPTY, true);
 
-    assert!(matches!(member.require_platform(), Err(Error::Forbidden(_))));
+    assert!(matches!(
+      member.require_platform(),
+      Err(Error::Forbidden(_))
+    ));
     assert!(matches!(member.require_viewer(), Err(Error::Forbidden(_))));
-    assert!(matches!(member.resolve_org(Some(org_b)), Err(Error::Forbidden(_))));
+    assert!(matches!(
+      member.resolve_org(Some(org_b)),
+      Err(Error::Forbidden(_))
+    ));
     assert!(matches!(
       plane.org_list_page(&member, None, 10, budget()).await,
       Err(Error::Forbidden(_))
@@ -57,7 +75,9 @@ fn platform_member_flag_cannot_bypass_scope() {
       Err(Error::Forbidden(_))
     ));
     assert!(matches!(
-      plane.user_list_page(&member, None, None, 10, budget()).await,
+      plane
+        .user_list_page(&member, None, None, 10, budget())
+        .await,
       Err(Error::Forbidden(_))
     ));
     assert!(matches!(
@@ -74,8 +94,14 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
     let trace = TraceKvStore::new(cluster.scoped_by_name("anydb").expect("scoped store"));
     let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1), "sys");
     let plat = platform_identity(1);
-    let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
-    let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
+    let org_a = plane
+      .org_ensure(&plat, 20, 1, budget())
+      .await
+      .expect("org a");
+    let org_b = plane
+      .org_ensure(&plat, 20, 2, budget())
+      .await
+      .expect("org b");
     let tenant_a = tenant_identity(org_a.get());
     let tenant_b = tenant_identity(org_b.get());
 
@@ -138,8 +164,14 @@ fn platform_frozen_page_paginates_across_orgs_and_logins() {
     let client = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
-    let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
-    let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
+    let org_a = plane
+      .org_ensure(&plat, 20, 1, budget())
+      .await
+      .expect("org a");
+    let org_b = plane
+      .org_ensure(&plat, 20, 2, budget())
+      .await
+      .expect("org b");
     for idx in 0..2 {
       plane
         .freeze_account(&plat, &format!("f{idx}_a"), org_a, budget())
@@ -165,7 +197,13 @@ fn platform_frozen_page_paginates_across_orgs_and_logins() {
       }
     }
     assert_eq!(seen.len(), 4);
-    assert_eq!(seen.iter().filter(|(org, _)| *org == org_a.get()).count(), 2);
-    assert_eq!(seen.iter().filter(|(org, _)| *org == org_b.get()).count(), 2);
+    assert_eq!(
+      seen.iter().filter(|(org, _)| *org == org_a.get()).count(),
+      2
+    );
+    assert_eq!(
+      seen.iter().filter(|(org, _)| *org == org_b.get()).count(),
+      2
+    );
   });
 }

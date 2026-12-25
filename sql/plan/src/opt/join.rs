@@ -14,7 +14,6 @@ mod greedy;
 
 use greedy::greedy;
 
-
 /// Physical join algorithm chosen by the enumerator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKindPlan {
@@ -647,7 +646,6 @@ fn edge_between_bits(
   }
   found.then_some(stat)
 }
-
 
 /// Rebuilds the public join tree from the DP arena once.
 fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {

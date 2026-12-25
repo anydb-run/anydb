@@ -1,4 +1,3 @@
-use anydb_spi_type::TenantId;
 use std::{
   cell::Cell,
   net::Ipv4Addr,
@@ -8,13 +7,19 @@ use std::{
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
+use anydb_rel_sys::{
+  TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey, schema_to_table_meta,
+};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{PutCond, RangeSpec};
-
+use anydb_spi_rel::{RelStaticTable, RelTxn};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_spi_worker::{
-  ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
-  ObjPutOpt, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
+  ErrorRecord, ErrorSink, FetchHost, HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt,
+  ObjOnlyIf, ObjPutOpt, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };
+use anydb_store::KvRelEngine;
 use anydb_worker_host::{
   ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
   ObjHostAdapter,
@@ -447,10 +452,7 @@ async fn obj_db_and_error_sink_adapters() {
     .get(
       "ops/cert/index.js",
       ObjGetOpt {
-        range: Some(RangeSpec {
-          off: 7,
-          len: 7,
-        }),
+        range: Some(RangeSpec { off: 7, len: 7 }),
         only_if: Some(ObjOnlyIf {
           etag_matches: Some(m1.etag),
           etag_does_not_match: None,
@@ -531,10 +533,11 @@ async fn obj_db_and_error_sink_adapters() {
 
   let kv = MemKvStore::new();
   let sink = KvErrorSink::new(kv.clone());
+  let t7 = TenantId::new(7).unwrap();
   sink
     .record_error(ErrorRecord {
       event_id: 99,
-      tenant_id: TenantId::new(7).unwrap(),
+      tenant_id: t7,
       target_path: Box::from("/ops/cert/dispatch"),
       err_code: Box::from("TIMEOUT"),
       err_msg: Box::from("upstream timed out"),
@@ -543,7 +546,7 @@ async fn obj_db_and_error_sink_adapters() {
     })
     .await
     .unwrap();
-  let err_rows = kv
+  let raw_err_rows = kv
     .scan(
       &KeyRange::forward(ERROR_KEY_PREFIX.as_bytes(), b"sys/erz", 10),
       None,
@@ -551,8 +554,220 @@ async fn obj_db_and_error_sink_adapters() {
     )
     .await
     .unwrap();
-  assert_eq!(err_rows.len(), 1);
-  assert!(String::from_utf8_lossy(&err_rows[0].val).contains("TIMEOUT"));
+  assert!(
+    raw_err_rows.is_empty(),
+    "bare sys/err/ keys must remain empty"
+  );
+
+  let rel = KvRelEngine::new(kv.clone());
+  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
+  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  let rtxn = rel
+    .begin(
+      t7,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::TRIGGER_ERROR,
+    )
+    .await
+    .unwrap();
+  let row = TriggerErrorRecord::get(
+    &rtxn,
+    &TriggerErrorRecordKey {
+      tenant_id: t7.get(),
+      error_id: 99,
+    },
+  )
+  .await
+  .unwrap()
+  .expect("unified R03 trigger_error record present");
+  rtxn.rollback().await.unwrap();
+  assert_eq!(row.code, 1002);
+  assert_eq!(row.hop_depth, 0);
+  assert_eq!(row.occurred_ms, 1234);
+  assert!(row.message.contains("TIMEOUT"));
+  assert!(row.message.contains("attempt=3"));
+}
+
+#[hio::test]
+async fn rv18_05_redirect_query_relative_path_cross_origin_and_bad_scheme() {
+  let listener_same = tcp::listen((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port_same = listener_same.local_addr().unwrap().port();
+  let listener_cross = tcp::listen((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port_cross = listener_cross.local_addr().unwrap().port();
+
+  let same_srv = hio::spawn_local(async move {
+    for _ in 0..8 {
+      let Ok((mut sock, _)) = listener_same.accept().await else {
+        break;
+      };
+      hio::spawn_local(async move {
+        let (res, buf) = sock.read(vec![0_u8; 4096]).await;
+        if res.is_err() {
+          return;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let first_line = text.lines().next().unwrap_or("");
+        if first_line.starts_with("GET / ") {
+          let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_same}?q=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else if first_line.starts_with("GET /?q=1 ") {
+          let has_auth = text
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sec");
+          let has_cookie = text.to_ascii_lowercase().contains("cookie: sid=1");
+          let body = format!("q1:{has_auth}:{has_cookie}");
+          let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else if first_line.starts_with("GET /a/b ") {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else if first_line.starts_with("GET /a/c ") {
+          let has_auth = text
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sec");
+          let body = format!("ac:{has_auth}");
+          let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else if first_line.starts_with("GET /to_cross ") {
+          let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_cross}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else if first_line.starts_with("GET /bad_file ") {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else if first_line.starts_with("GET /bad_js ") {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: javascript:alert(1)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else if first_line.starts_with("GET /bad_userinfo ") {
+          let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://user:pass@127.0.0.1:{port_same}/a/c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            )
+            .await;
+        }
+        let _ = sock.flush().await;
+      });
+    }
+  });
+
+  let cross_srv = hio::spawn_local(async move {
+    if let Ok((mut sock, _)) = listener_cross.accept().await {
+      let (_, buf) = sock.read(vec![0_u8; 4096]).await;
+      let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+      let leaked = text.contains("authorization:") || text.contains("cookie:");
+      let body = format!("cross_leaked:{leaked}");
+      let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      let _ = sock.write_all(resp.into_bytes()).await;
+      let _ = sock.flush().await;
+    }
+  });
+
+  let fetch = HioFetchHost::new(EgressPolicy::loopback_only(), 3).unwrap();
+  let creds = || {
+    vec![
+      HeaderItem::new("Authorization", "Bearer sec"),
+      HeaderItem::new("Cookie", "sid=1"),
+    ]
+  };
+
+  // 1. Same-origin `?q=1` redirect keeps Authorization and Cookie headers.
+  let same_query = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port_same}")),
+        header_li: creds(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(2),
+      1024,
+    )
+    .await
+    .unwrap();
+  assert_eq!(same_query.body, b"q1:true:true");
+
+  // 2. Relative `c` from `/a/b` resolves to `/a/c` and keeps Authorization.
+  let rel_dir = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port_same}/a/b")),
+        header_li: creds(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(2),
+      1024,
+    )
+    .await
+    .unwrap();
+  assert_eq!(rel_dir.body, b"ac:true");
+
+  // 3. Cross-origin (distinct port) strips Authorization & Cookie.
+  let cross = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port_same}/to_cross")),
+        header_li: creds(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(2),
+      1024,
+    )
+    .await
+    .unwrap();
+  assert_eq!(cross.body, b"cross_leaked:false");
+
+  // 4. Non-http(s) schemes and userinfo spoofing are rejected immediately.
+  for bad_path in ["/bad_file", "/bad_js", "/bad_userinfo"] {
+    let err = fetch
+      .fetch(
+        WorkerReq {
+          method: WorkerMethod::Get,
+          url: Box::from(format!("http://127.0.0.1:{port_same}{bad_path}")),
+          header_li: Vec::new(),
+          body: Vec::new(),
+        },
+        Duration::from_secs(2),
+        1024,
+      )
+      .await
+      .expect_err("forbidden redirect target rejected");
+    assert!(matches!(err, WorkerErr::Io(_)));
+  }
+
+  let _ = same_srv.await;
+  let _ = cross_srv.await;
 }
 
 #[hio::test]

@@ -156,9 +156,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       .file_open(wal_path.as_path().into_path_view(), wal_opt)
       .await
       .map_err(map_io)?;
-    if !wal_existed
-      && let Err(err) = driver.fs_sync_dir(dir.as_path().into_path_view()).await
-    {
+    if !wal_existed && let Err(err) = driver.fs_sync_dir(dir.as_path().into_path_view()).await {
       driver.file_drop(wal_file);
       return Err(map_io(err));
     }
@@ -577,7 +575,11 @@ impl DurableLog for CrashableMemLog {
     let frame = encode_frame(self.epoch, records)?;
     if self.take_crash(CrashPoint::TornWalTail) {
       let half = (frame.len() / 2).max(1);
-      self.state.borrow_mut().wal.extend_from_slice(&frame[..half]);
+      self
+        .state
+        .borrow_mut()
+        .wal
+        .extend_from_slice(&frame[..half]);
       self.fenced = true;
       return Err(DriverErr::Io("simulated power loss".into()));
     }

@@ -14,9 +14,7 @@ use crate::{
   codec::{
     decode_row, encode_key_col, encode_owned_key_col, extract_key_li, has_null_owned, tokenize_text,
   },
-  key::{
-    fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key,
-  },
+  key::{fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key},
   state::RelState,
 };
 
@@ -47,12 +45,7 @@ impl RelTable for MemRelTable {
     )
   }
 
-  fn index_key(
-    &self,
-    shard: &ShardKey,
-    index: IndexId,
-    col_li: &[Datum<'_>],
-  ) -> RelResult<KeyBuf> {
+  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf> {
     let mut encoded = Vec::new();
     encode_key_col(col_li, &mut encoded);
     unique_index_key(
@@ -65,7 +58,11 @@ impl RelTable for MemRelTable {
   }
 
   fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange> {
-    let prefix = row_prefix(self.meta.is_colocated(), shard.as_slice(), self.meta.table_id)?;
+    let prefix = row_prefix(
+      self.meta.is_colocated(),
+      shard.as_slice(),
+      self.meta.table_id,
+    )?;
     let end = prefix_upper(&prefix)?;
     Ok(KeyRange::forward(prefix, end, usize::MAX))
   }
@@ -294,8 +291,14 @@ impl MemRelTxn {
         let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
         self.stage_delete(ukey.into_vec())?;
       } else {
-        let nkey =
-          non_unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes, handle)?;
+        let nkey = non_unique_index_key(
+          colocated,
+          shard,
+          meta.table_id,
+          idx.index_id,
+          &key_bytes,
+          handle,
+        )?;
         self.stage_delete(nkey.into_vec())?;
       }
     }
@@ -304,7 +307,10 @@ impl MemRelTxn {
 }
 
 impl RelTxn for MemRelTxn {
-  type Scan<'a> = MemRelScan where Self: 'a;
+  type Scan<'a>
+    = MemRelScan
+  where
+    Self: 'a;
 
   fn start_ts(&self) -> Tso {
     self.start_ts
@@ -399,7 +405,10 @@ impl RelTxn for MemRelTxn {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
           .await?;
-        self.state.borrow_mut().record_shard(table, shard.as_slice());
+        self
+          .state
+          .borrow_mut()
+          .record_shard(table, shard.as_slice());
         self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
@@ -409,7 +418,10 @@ impl RelTxn for MemRelTxn {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
           .await?;
-        self.state.borrow_mut().record_shard(table, shard.as_slice());
+        self
+          .state
+          .borrow_mut()
+          .record_shard(table, shard.as_slice());
         self.stage_index_deletes(&meta, shard.as_slice(), row.handle, &old_cols)?;
         self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
@@ -417,12 +429,7 @@ impl RelTxn for MemRelTxn {
     }
   }
 
-  async fn delete(
-    &mut self,
-    table: TableId,
-    shard: &ShardKey,
-    handle: &Handle,
-  ) -> RelResult<()> {
+  async fn delete(&mut self, table: TableId, shard: &ShardKey, handle: &Handle) -> RelResult<()> {
     let meta = self.state.borrow().table_meta(table)?;
     let rkey = row_key(
       meta.is_colocated(),

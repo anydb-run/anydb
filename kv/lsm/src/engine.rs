@@ -19,7 +19,7 @@ use hio_trait::FsExtDriver;
 use ihash::{HashSet, HashSetExt, hash64};
 
 use crate::{
-  config::{AsyncLossWindow, DurabilityMode, LsmCfg},
+  config::{AsyncLossWindow, DurabilityMode, LsmCfg, TierStatSnapshot},
   error::{LsmErr, LsmResult},
   group::{WaitQueue, validate_wal_ops, wake_all},
   group_commit::{
@@ -28,7 +28,8 @@ use crate::{
   },
   keys::{map_obj_err, wal_key},
   persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
-  replay::{MemTable, ReplayOut, replay_wal_cursor, replay_wal_paginated},
+  replay::{ReplayOut, replay_wal_cursor, replay_wal_paginated},
+  wal_read::WalSegCache,
 };
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
@@ -126,6 +127,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         wal_gate: Mutex::new(()),
         flush_gate: Mutex::new(()),
         in_flight_commits: Rc::new(RefCell::new(BTreeMap::new())),
+        tier_stats: RefCell::new(TierStatSnapshot::default()),
         state: RefCell::new(LsmState {
           active: replayed.active,
           active_byte: replayed.active_byte,
@@ -150,7 +152,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           manifest: Rc::new(manifest),
           manifest_obj_ver,
           in_flight_flush: None,
-          wal_seg_cache: VecDeque::new(),
+          wal_seg_cache: WalSegCache::new(),
+          sealed_wal_index: BTreeMap::new(),
+          sealed_wal_seeded: false,
         }),
       }),
       _marker: PhantomData,
@@ -202,6 +206,18 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   #[inline]
   pub fn cache_stat(&self) -> CacheStat {
     self.inner.cache.stat()
+  }
+
+  /// Returns a snapshot of tiered compression read/write byte and latency telemetry.
+  #[inline]
+  pub fn tier_stats(&self) -> TierStatSnapshot {
+    *self.inner.tier_stats.borrow()
+  }
+
+  /// Returns heap bytes currently allocated by the active Arena MemTable.
+  #[inline]
+  pub fn active_memtable_bytes(&self) -> usize {
+    self.inner.state.borrow().active.memory_bytes()
   }
 
   /// Returns a cloned snapshot of the current committed Manifest.
@@ -357,7 +373,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
       let seq = st.next_seq;
       let rec = WalRecord::new(seq, op_li)?;
-      self.inner.apply_visible(&mut st, rec.op_li(), seq);
+      self.inner.apply_visible(&mut st, rec.op_li(), seq)?;
       st.pending_wal.push_back((rec, approx_bytes));
       st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
       st.next_seq = seq.saturating_add(1);
@@ -407,6 +423,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         .await
         .map_err(map_obj_err)?;
       let mut st = self.inner.state.borrow_mut();
+      if st.sealed_wal_seeded {
+        st.sealed_wal_index.insert(first_seq, key);
+      }
       self.inner.trim_pending(&mut st, last_seq);
       st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
       final_seq = Some(last_seq);
@@ -427,7 +446,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       if st.in_flight_flush.is_none() {
         if !st.active.is_empty() {
           let max_seq = st.active_max_seq;
-          let table = mem::take(&mut st.active);
+          let table = Rc::new(mem::take(&mut st.active));
           st.active_byte = 0;
           st.active_max_seq = 0;
           st.imm_li.push(ImmLayer { max_seq, table });
@@ -458,12 +477,20 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let meta = match inflight.sst_meta {
       Some(existing) => existing,
       None => {
-        let merged = self.merge_frozen_layers(inflight.layer_cnt);
+        let layers: Vec<Rc<_>> = {
+          let st = self.inner.state.borrow();
+          let end = inflight.layer_cnt.min(st.imm_li.len());
+          st.imm_li[..end]
+            .iter()
+            .map(|l| Rc::clone(&l.table))
+            .collect()
+        };
         let built_meta = write_sst_once(
           &self.inner.obj,
           &self.inner.cfg,
+          &self.inner.tier_stats,
           inflight.gen_id,
-          merged,
+          &layers,
         )
         .await?;
         let mut st = self.inner.state.borrow_mut();
@@ -552,11 +579,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let manifest = {
       let st = self.inner.state.borrow();
       if let Some(entry) = st.active.get(key) {
-        return Ok(entry.clone());
+        return Ok(entry.map(|s| s.to_vec()));
       }
       for imm in st.imm_li.iter().rev() {
         if let Some(entry) = imm.table.get(key) {
-          return Ok(entry.clone());
+          return Ok(entry.map(|s| s.to_vec()));
         }
       }
       Rc::clone(&st.manifest)
@@ -588,7 +615,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
             .pending_wal_bytes
             .saturating_add(st.queued_sync_bytes)
             .saturating_add(st.in_flight_wal_bytes);
-          if queued > 0 && queued.saturating_add(incoming_bytes) > self.inner.cfg.wal_pending_max_bytes
+          if queued > 0
+            && queued.saturating_add(incoming_bytes) > self.inner.cfg.wal_pending_max_bytes
           {
             st.force_flush_now = true;
             let leader_waker = st.leader_waker.take();
@@ -617,17 +645,5 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         _ => wait_bp_signal(&self.inner).await,
       }
     }
-  }
-
-  fn merge_frozen_layers(&self, layer_cnt: usize) -> MemTable {
-    let st = self.inner.state.borrow();
-    let mut merged = MemTable::new();
-    let end = layer_cnt.min(st.imm_li.len());
-    for layer in &st.imm_li[..end] {
-      for (k, v) in &layer.table {
-        merged.insert(k.clone(), v.clone());
-      }
-    }
-    merged
   }
 }

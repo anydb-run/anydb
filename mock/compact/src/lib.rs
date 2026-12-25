@@ -4,14 +4,17 @@
 
 pub mod conformance;
 
-use std::{cell::RefCell, collections::VecDeque};
+use std::{
+  cell::RefCell,
+  collections::{BTreeSet, VecDeque},
+};
 
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
   CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 /// Fault-injection knobs for [`MockCompactScheduler`].
 #[derive(Debug, Clone, Default)]
@@ -40,6 +43,9 @@ struct SchedulerState {
   job_map: HashMap<JobId, CompactionJob>,
   job_order_li: Vec<JobId>,
   submitted_q: VecDeque<JobId>,
+  running_set: BTreeSet<JobId>,
+  committed_base_ver_set: HashSet<u64>,
+  committed_pub_ver_set: HashSet<u64>,
   progress_map: HashMap<JobId, CompactProgress>,
   fault: MockCompactFault,
 }
@@ -114,6 +120,9 @@ impl MockCompactScheduler {
         job_map: HashMap::new(),
         job_order_li: Vec::new(),
         submitted_q: VecDeque::new(),
+        running_set: BTreeSet::new(),
+        committed_base_ver_set: HashSet::new(),
+        committed_pub_ver_set: HashSet::new(),
         progress_map: HashMap::new(),
         fault: MockCompactFault::default(),
       }),
@@ -229,11 +238,7 @@ impl CompactScheduler for MockCompactScheduler {
     Ok(job)
   }
 
-  async fn claim_job(
-    &self,
-    worker_id: &str,
-    now_ms: u64,
-  ) -> CompactResult<Option<CompactionJob>> {
+  async fn claim_job(&self, worker_id: &str, now_ms: u64) -> CompactResult<Option<CompactionJob>> {
     let mut state = self.state.borrow_mut();
     state.ensure_available()?;
     let mut target_id = None;
@@ -262,6 +267,7 @@ impl CompactScheduler for MockCompactScheduler {
       job.err_msg = None;
       job.clone()
     };
+    state.running_set.insert(job_id);
     state.clock_ms = state.clock_ms.max(now_ms);
     state.bump_version();
     Ok(Some(claimed))
@@ -309,11 +315,11 @@ impl CompactScheduler for MockCompactScheduler {
     lease_timeout_ms: u64,
   ) -> CompactResult<Vec<JobId>> {
     let mut state = self.state.borrow_mut();
-    state.ensure_available()?;
+    let st = &mut *state;
+    st.ensure_available()?;
     let mut reclaimed = Vec::new();
-    let order_li = state.job_order_li.clone();
-    for id in order_li {
-      if let Some(job) = state.job_map.get_mut(&id)
+    for &id in &st.running_set {
+      if let Some(job) = st.job_map.get_mut(&id)
         && job.state == CompactionJobState::Running
         && now_ms.saturating_sub(job.heartbeat_ms) >= lease_timeout_ms
       {
@@ -325,11 +331,12 @@ impl CompactScheduler for MockCompactScheduler {
       }
     }
     for &id in &reclaimed {
-      state.submitted_q.push_back(id);
+      st.running_set.remove(&id);
+      st.submitted_q.push_back(id);
     }
     if !reclaimed.is_empty() {
-      state.clock_ms = state.clock_ms.max(now_ms);
-      state.bump_version();
+      st.clock_ms = st.clock_ms.max(now_ms);
+      st.bump_version();
     }
     Ok(reclaimed)
   }
@@ -351,6 +358,7 @@ impl CompactScheduler for MockCompactScheduler {
       job.heartbeat_ms = now_ms;
       job.clone()
     };
+    state.running_set.remove(&job_id);
     state.clock_ms = state.clock_ms.max(now_ms);
     state.bump_version();
     Ok(updated)
@@ -373,6 +381,7 @@ impl CompactScheduler for MockCompactScheduler {
       job.heartbeat_ms = now_ms;
       job.clone()
     };
+    state.running_set.remove(&job_id);
     state.clock_ms = state.clock_ms.max(now_ms);
     state.bump_version();
     Ok(updated)
@@ -393,12 +402,12 @@ impl CompactScheduler for MockCompactScheduler {
     }
     let override_ver = state.fault.manifest_ver_override;
     let cur_manifest_ver = state.manifest_fence.manifest_ver;
-    let version_claimed = state.job_map.values().any(|j| {
-      j.id != proof.job_id
-        && j.state == CompactionJobState::Committed
-        && (j.published_manifest_ver == Some(proof.published_manifest_ver)
-          || j.manifest_ver == proof.base_manifest_ver)
-    });
+    let version_claimed = state
+      .committed_pub_ver_set
+      .contains(&proof.published_manifest_ver)
+      || state
+        .committed_base_ver_set
+        .contains(&proof.base_manifest_ver);
     enum Outcome {
       Replay(CompactionJob),
       Committed(CompactionJob),
@@ -499,6 +508,11 @@ impl CompactScheduler for MockCompactScheduler {
     match outcome {
       Outcome::Replay(job) => Ok(job),
       Outcome::Committed(committed) => {
+        state.running_set.remove(&committed.id);
+        state.committed_base_ver_set.insert(committed.manifest_ver);
+        if let Some(pub_ver) = committed.published_manifest_ver {
+          state.committed_pub_ver_set.insert(pub_ver);
+        }
         if override_ver.is_none() {
           state.manifest_fence.manifest_ver = cur_manifest_ver.max(proof.published_manifest_ver);
         }

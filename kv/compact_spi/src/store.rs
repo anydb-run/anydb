@@ -112,7 +112,7 @@ impl<B: ObjStore> CompactionsStore<B> {
     Ok(rec.state)
   }
 
-  async fn load_record_with_obj_ver(&self) -> CompactResult<(u64, CompactionsRecord)> {
+  pub(crate) async fn load_record_with_obj_ver(&self) -> CompactResult<(u64, CompactionsRecord)> {
     let (obj_ver, rec) = self.load_record_raw_with_obj_ver().await?;
     if rec.state.version > 0 && rec.state.epoch > self.epoch {
       return Err(CompactErr::StaleEpoch {
@@ -144,6 +144,8 @@ impl<B: ObjStore> CompactionsStore<B> {
           },
           protected_sst_li: Vec::new(),
           next_sst_id: 1,
+          next_group_id: 1,
+          job_ext_li: Vec::new(),
         },
       )),
       Err(err) => Err(map_obj_err(err)),
@@ -167,6 +169,8 @@ impl<B: ObjStore> CompactionsStore<B> {
         .max(1),
       state: next_state,
       protected_sst_li: current.protected_sst_li,
+      next_group_id: current.next_group_id,
+      job_ext_li: current.job_ext_li,
     };
     Ok(
       self
@@ -197,7 +201,7 @@ impl<B: ObjStore> CompactionsStore<B> {
     Err(CompactErr::CasConflict)
   }
 
-  async fn commit_record_cas(
+  pub(crate) async fn commit_record_cas(
     &self,
     expected_ver: u64,
     expected_obj_ver: u64,
@@ -350,11 +354,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     Ok(job)
   }
 
-  async fn claim_job(
-    &self,
-    worker_id: &str,
-    now_ms: u64,
-  ) -> CompactResult<Option<CompactionJob>> {
+  async fn claim_job(&self, worker_id: &str, now_ms: u64) -> CompactResult<Option<CompactionJob>> {
     let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let Some(job) = rec
@@ -556,8 +556,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     match outcome {
       Outcome::Replay(job) => Ok(job),
       Outcome::Committed(committed) => {
-        rec.state.manifest_fence.manifest_ver =
-          cur_manifest_ver.max(proof.published_manifest_ver);
+        rec.state.manifest_fence.manifest_ver = cur_manifest_ver.max(proof.published_manifest_ver);
         self.commit_record_cas(ver, obj_ver, rec).await?;
         Ok(committed)
       }
@@ -578,7 +577,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
   }
 }
 
-fn find_owned_running<'a>(
+pub(crate) fn find_owned_running<'a>(
   state: &'a mut CompactState,
   job_id: JobId,
   worker_id: &str,

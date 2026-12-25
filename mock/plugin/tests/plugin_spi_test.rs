@@ -24,7 +24,9 @@ fn add_i32(arg_li: &[Datum<'_>], token: AbortToken) -> PluginResult<OwnedDatum> 
   }
   match (arg_li.first(), arg_li.get(1)) {
     (Some(Datum::Int4(lhs)), Some(Datum::Int4(rhs))) => Ok(OwnedDatum::Int4(lhs + rhs)),
-    _ => Err(PluginErr::UnsupportedType("expected two int4 values".into())),
+    _ => Err(PluginErr::UnsupportedType(
+      "expected two int4 values".into(),
+    )),
   }
 }
 
@@ -114,10 +116,7 @@ fn host_guc_sql_and_abort_token() {
   assert!(!tok.is_aborted());
   host.trigger_abort();
   assert!(tok.is_aborted());
-  assert_eq!(
-    host.exec_sql("SELECT 1", true, 0),
-    Err(PluginErr::Aborted)
-  );
+  assert_eq!(host.exec_sql("SELECT 1", true, 0), Err(PluginErr::Aborted));
 }
 
 #[test]

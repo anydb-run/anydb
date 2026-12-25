@@ -83,7 +83,10 @@ fn reference_join(
       {
         found = true;
         matched_build[b_idx] = true;
-        if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full) {
+        if matches!(
+          kind,
+          JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+        ) {
           let mut joined = p_row.clone();
           joined.extend(b_row.iter().cloned());
           out.push(joined);
@@ -185,20 +188,56 @@ fn multi_key_mixed_signed_unsigned_and_selection_vectors() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
     let build_rows = vec![
-      vec![OwnedDatum::Int8(-1), OwnedDatum::Uint8(10), OwnedDatum::Int8(1)],
-      vec![OwnedDatum::Int8(1), OwnedDatum::Uint8(10), OwnedDatum::Int8(2)],
-      vec![OwnedDatum::Int8(5), OwnedDatum::Uint8(u64::MAX), OwnedDatum::Int8(3)],
-      vec![OwnedDatum::Int8(99), OwnedDatum::Uint8(1), OwnedDatum::Int8(4)],
+      vec![
+        OwnedDatum::Int8(-1),
+        OwnedDatum::Uint8(10),
+        OwnedDatum::Int8(1),
+      ],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Uint8(10),
+        OwnedDatum::Int8(2),
+      ],
+      vec![
+        OwnedDatum::Int8(5),
+        OwnedDatum::Uint8(u64::MAX),
+        OwnedDatum::Int8(3),
+      ],
+      vec![
+        OwnedDatum::Int8(99),
+        OwnedDatum::Uint8(1),
+        OwnedDatum::Int8(4),
+      ],
       vec![OwnedDatum::Null, OwnedDatum::Uint8(1), OwnedDatum::Int8(5)],
     ];
     let probe_rows = vec![
       // u64::MAX must NOT equal i64(-1).
-      vec![OwnedDatum::Uint8(u64::MAX), OwnedDatum::Int8(10), OwnedDatum::Int8(100)],
-      vec![OwnedDatum::Uint8(1), OwnedDatum::Int8(10), OwnedDatum::Int8(101)],
-      vec![OwnedDatum::Uint8(5), OwnedDatum::Int8(-1), OwnedDatum::Int8(102)],
+      vec![
+        OwnedDatum::Uint8(u64::MAX),
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(100),
+      ],
+      vec![
+        OwnedDatum::Uint8(1),
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(101),
+      ],
+      vec![
+        OwnedDatum::Uint8(5),
+        OwnedDatum::Int8(-1),
+        OwnedDatum::Int8(102),
+      ],
       // Filtered out by FilterExec so both build & probe carry sel_row_li().
-      vec![OwnedDatum::Uint8(99), OwnedDatum::Int8(1), OwnedDatum::Int8(103)],
-      vec![OwnedDatum::Uint8(777), OwnedDatum::Int8(1), OwnedDatum::Int8(104)],
+      vec![
+        OwnedDatum::Uint8(99),
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(103),
+      ],
+      vec![
+        OwnedDatum::Uint8(777),
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(104),
+      ],
       vec![OwnedDatum::Null, OwnedDatum::Int8(1), OwnedDatum::Int8(105)],
     ];
     let build_ty = vec![SqlType::Int8, SqlType::Uint8, SqlType::Int8];
@@ -239,7 +278,11 @@ fn multi_key_mixed_signed_unsigned_and_selection_vectors() -> TestResult {
       .cloned()
       .collect();
     let expected = reference_join(&kept_build, &kept_probe, &[(0, 0), (1, 1)], JoinKind::Left);
-    assert_same_multiset(got.clone(), expected, "mixed signed/unsigned with sel_row_li");
+    assert_same_multiset(
+      got.clone(),
+      expected,
+      "mixed signed/unsigned with sel_row_li",
+    );
 
     // Cross-check against Grace spill path.
     let mut grace_exec = PhysExec::HashJoin(Box::new(
@@ -282,7 +325,12 @@ fn multi_key_text_unified_rf_batch_probe() -> TestResult {
     let ty = vec![SqlType::Text, SqlType::Int8];
     let joined_ty = [ty.as_slice(), ty.as_slice()].concat();
 
-    for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Semi, JoinKind::Anti] {
+    for kind in [
+      JoinKind::Inner,
+      JoinKind::Left,
+      JoinKind::Semi,
+      JoinKind::Anti,
+    ] {
       let out_ty = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
         ty.clone()
       } else {
@@ -311,14 +359,38 @@ fn probe_chunk_general_multi_key_batch_rf_and_anti_null_aware() -> TestResult {
   rt.block_on(async {
     // 1. General path via residual predicate on multi-key Col first key.
     let build_rows = vec![
-      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(10), OwnedDatum::Int8(5)],
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(20), OwnedDatum::Int8(1)],
-      vec![OwnedDatum::Int8(3), OwnedDatum::Int8(30), OwnedDatum::Int8(10)],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(5),
+      ],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(20),
+        OwnedDatum::Int8(1),
+      ],
+      vec![
+        OwnedDatum::Int8(3),
+        OwnedDatum::Int8(30),
+        OwnedDatum::Int8(10),
+      ],
     ];
     let probe_rows = vec![
-      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(10), OwnedDatum::Int8(3)],
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(20), OwnedDatum::Int8(9)],
-      vec![OwnedDatum::Int8(999), OwnedDatum::Int8(10), OwnedDatum::Int8(9)],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(3),
+      ],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(20),
+        OwnedDatum::Int8(9),
+      ],
+      vec![
+        OwnedDatum::Int8(999),
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(9),
+      ],
       vec![OwnedDatum::Null, OwnedDatum::Int8(10), OwnedDatum::Int8(9)],
     ];
     let ty = vec![SqlType::Int8, SqlType::Int8, SqlType::Int8];
@@ -435,10 +507,7 @@ fn multi_key_fanout_resume_preserves_rf_filtered_rows() -> TestResult {
     let got = drain(&mut exec).await?;
     // Two matching probe rows fan out to `dup_cnt` each, plus two unmatched rows.
     assert_eq!(got.len(), dup_cnt * 2 + 2);
-    let unmatched = got
-      .iter()
-      .filter(|row| row[2] == OwnedDatum::Null)
-      .count();
+    let unmatched = got.iter().filter(|row| row[2] == OwnedDatum::Null).count();
     assert_eq!(unmatched, 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

@@ -38,7 +38,15 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
       .put_ec(&k_old, &old_data, PutCond::overwrite())
       .await
       .unwrap();
-    assert_eq!(cluster.locator_async(&k_old).await.unwrap().unwrap().pool_id, PoolId(1));
+    assert_eq!(
+      cluster
+        .locator_async(&k_old)
+        .await
+        .unwrap()
+        .unwrap()
+        .pool_id,
+      PoolId(1)
+    );
 
     // Step 1 & 2: expand with pool 2 while draining pool 1 so new writes land on pool 2.
     let t2 = cluster
@@ -53,7 +61,15 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
       .put_ec(&k_new, &new_data, PutCond::overwrite())
       .await
       .unwrap();
-    assert_eq!(cluster.locator_async(&k_new).await.unwrap().unwrap().pool_id, PoolId(2));
+    assert_eq!(
+      cluster
+        .locator_async(&k_new)
+        .await
+        .unwrap()
+        .unwrap()
+        .pool_id,
+      PoolId(2)
+    );
 
     // Old data remains readable in place even with two drives offline (4+2 tolerance).
     assert!(cluster.set_drive_online("p1-d0", false));

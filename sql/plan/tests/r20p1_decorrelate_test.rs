@@ -24,7 +24,12 @@ fn ty(sql_type: SqlType, nullable: bool) -> ExprTy {
   ExprTy { sql_type, nullable }
 }
 
-fn push_scan(plan: &mut PlanIr, table_id: u64, col_li: &[u32], filter: Option<ExprId>) -> TestResult<PlanId> {
+fn push_scan(
+  plan: &mut PlanIr,
+  table_id: u64,
+  col_li: &[u32],
+  filter: Option<ExprId>,
+) -> TestResult<PlanId> {
   let start = u32::try_from(plan.col_ref_li.len())?;
   for &cid in col_li {
     plan.col_ref_li.push(ColId::new(cid));
@@ -42,9 +47,16 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_li: &[u32], filter: Option<Ex
   })))?)
 }
 
-fn push_outer_ref(plan: &mut PlanIr, depth: u16, col_slot: u32, sql_type: SqlType) -> TestResult<ExprId> {
+fn push_outer_ref(
+  plan: &mut PlanIr,
+  depth: u16,
+  col_slot: u32,
+  sql_type: SqlType,
+) -> TestResult<ExprId> {
   let slot = u32::try_from(plan.slot_li.len())?;
-  plan.slot_li.push(Slot::OuterRef(anydb_plan::OuterRef { depth, col_slot }));
+  plan
+    .slot_li
+    .push(Slot::OuterRef(anydb_plan::OuterRef { depth, col_slot }));
   Ok(plan.push_expr(ExprNode::Param(slot), ty(sql_type, true))?)
 }
 
@@ -72,7 +84,11 @@ fn push_scalar_slot(plan: &mut PlanIr, sub: PlanId, sql_type: SqlType) -> TestRe
 
 fn push_eq(plan: &mut PlanIr, left: ExprId, right: ExprId) -> TestResult<ExprId> {
   Ok(plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left, right },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    },
     ty(SqlType::Bool, true),
   )?)
 }
@@ -104,7 +120,11 @@ fn exists_and_not_exists_lower_to_semi_and_anti_semi() -> TestResult {
 
     let changed = OptimizerPipeline::decorrelate(&mut plan);
     assert!(changed);
-    let expected = if negated { JoinKind::AntiSemi } else { JoinKind::Semi };
+    let expected = if negated {
+      JoinKind::AntiSemi
+    } else {
+      JoinKind::Semi
+    };
     match plan.node(plan.root()) {
       Some(PlanNode::Join(j)) => {
         assert_eq!(j.kind, expected);
@@ -135,10 +155,16 @@ fn nested_depth_two_exists_decorrelates_bottom_up_in_single_pass() -> TestResult
   let a_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
   let b_eq = push_eq(&mut plan, b_a, a_ref)?;
   let mid_pred = plan.push_expr(ExprNode::And(b_eq, inner_exists), ty(SqlType::Bool, true))?;
-  let mid_filter = plan.push_node(PlanNode::Filter { input: scan_b, pred: mid_pred })?;
+  let mid_filter = plan.push_node(PlanNode::Filter {
+    input: scan_b,
+    pred: mid_pred,
+  })?;
 
   let outer_exists = push_exists_slot(&mut plan, mid_filter)?;
-  let root = plan.push_node(PlanNode::Filter { input: scan_a, pred: outer_exists })?;
+  let root = plan.push_node(PlanNode::Filter {
+    input: scan_a,
+    pred: outer_exists,
+  })?;
   let mut plan = plan.with_root(root);
 
   assert!(OptimizerPipeline::decorrelate(&mut plan));
@@ -175,7 +201,10 @@ fn outer_multi_table_join_with_exists_and_deep_ref_guard() -> TestResult {
   let c_eq = push_eq(&mut plan, c_col, b_ref)?;
   let scan_c = push_scan(&mut plan, 3, &[1], Some(c_eq))?;
   let exists = push_exists_slot(&mut plan, scan_c)?;
-  let root = plan.push_node(PlanNode::Filter { input: join_ab, pred: exists })?;
+  let root = plan.push_node(PlanNode::Filter {
+    input: join_ab,
+    pred: exists,
+  })?;
   let mut plan = plan.with_root(root);
 
   assert!(OptimizerPipeline::decorrelate(&mut plan));
@@ -193,10 +222,16 @@ fn outer_multi_table_join_with_exists_and_deep_ref_guard() -> TestResult {
   let d_eq = push_eq(&mut deep, s_col, grand_ref)?;
   let s_b = push_scan(&mut deep, 2, &[1], Some(d_eq))?;
   let d_exists = push_exists_slot(&mut deep, s_b)?;
-  let d_root = deep.push_node(PlanNode::Filter { input: s_a, pred: d_exists })?;
+  let d_root = deep.push_node(PlanNode::Filter {
+    input: s_a,
+    pred: d_exists,
+  })?;
   let mut deep = deep.with_root(d_root);
   assert!(!OptimizerPipeline::decorrelate(&mut deep));
-  assert!(matches!(deep.node(deep.root()), Some(PlanNode::Filter { .. })));
+  assert!(matches!(
+    deep.node(deep.root()),
+    Some(PlanNode::Filter { .. })
+  ));
 
   // Guard: non-zero OFFSET in EXISTS keeps Limit intact.
   let mut off = PlanIr::new();
@@ -213,7 +248,10 @@ fn outer_multi_table_join_with_exists_and_deep_ref_guard() -> TestResult {
     ties: None,
   })?;
   let o_exists = push_exists_slot(&mut off, o_lim)?;
-  let o_root = off.push_node(PlanNode::Filter { input: oa, pred: o_exists })?;
+  let o_root = off.push_node(PlanNode::Filter {
+    input: oa,
+    pred: o_exists,
+  })?;
   let mut off = off.with_root(o_root);
   assert!(!OptimizerPipeline::decorrelate(&mut off));
   Ok(())
@@ -248,14 +286,29 @@ fn scalar_count_rewrites_to_left_join_with_coalesce_zero() -> TestResult {
   let agg_slot = u32::try_from(plan.slot_li.len())?;
   plan.slot_li.push(Slot::Aggregate(agg_item_idx));
   let agg_expr = plan.push_expr(ExprNode::Param(agg_slot), ty(SqlType::Int8, false))?;
-  let p_item = plan.push_project_item(ProjectItem { expr: agg_expr, name_id: 0 })?;
-  let sub_proj = plan.push_node(PlanNode::Project { input: agg_id, item_li: p_item..p_item + 1 })?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: agg_expr,
+    name_id: 0,
+  })?;
+  let sub_proj = plan.push_node(PlanNode::Project {
+    input: agg_id,
+    item_li: p_item..p_item + 1,
+  })?;
 
   let scalar_expr = push_scalar_slot(&mut plan, sub_proj, SqlType::Int8)?;
   let a_id_expr = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
-  let i0 = plan.push_project_item(ProjectItem { expr: a_id_expr, name_id: 0 })?;
-  let i1 = plan.push_project_item(ProjectItem { expr: scalar_expr, name_id: 0 })?;
-  let root = plan.push_node(PlanNode::Project { input: scan_a, item_li: i0..i1 + 1 })?;
+  let i0 = plan.push_project_item(ProjectItem {
+    expr: a_id_expr,
+    name_id: 0,
+  })?;
+  let i1 = plan.push_project_item(ProjectItem {
+    expr: scalar_expr,
+    name_id: 0,
+  })?;
+  let root = plan.push_node(PlanNode::Project {
+    input: scan_a,
+    item_li: i0..i1 + 1,
+  })?;
   let mut plan = plan.with_root(root);
 
   assert!(OptimizerPipeline::decorrelate(&mut plan));
@@ -266,12 +319,18 @@ fn scalar_count_rewrites_to_left_join_with_coalesce_zero() -> TestResult {
     return Err("expected LeftOuterJoin".into());
   };
   assert_eq!(join.kind, JoinKind::Left);
-  assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  assert!(matches!(
+    plan.node(join.right),
+    Some(PlanNode::Aggregate(_))
+  ));
   let second_expr = plan.project_item_li[item_li.start as usize + 1].expr;
   let pref = plan.as_ref();
   match pref.expr.node(second_expr) {
     Some(ExprNode::Coalesce(range)) => {
-      let args = pref.expr.arg_slice(range.clone()).ok_or("missing coalesce args")?;
+      let args = pref
+        .expr
+        .arg_slice(range.clone())
+        .ok_or("missing coalesce args")?;
       assert_eq!(args.len(), 2);
       assert!(matches!(pref.expr.node(args[0]), Some(ExprNode::Column(2))));
       assert!(matches!(pref.expr.node(args[1]), Some(ExprNode::Int8(0))));
@@ -291,7 +350,11 @@ fn exists_partial_agg_supports_monotonic_bounds_or_multi_and_minimal_split() -> 
   let o2 = push_outer_ref(&mut plan, 1, 1, SqlType::Int4)?;
   let ten = plan.push_expr(ExprNode::Int8(10), ty(SqlType::Int8, false))?;
   let local_pred = plan.push_expr(
-    ExprNode::Binary { op: BinaryOp::Gt, left: c0, right: ten },
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: c0,
+      right: ten,
+    },
     ty(SqlType::Bool, true),
   )?;
   let scan_id = push_scan(&mut plan, 10, &[1, 2, 3], Some(local_pred))?;
@@ -316,11 +379,16 @@ fn exists_partial_agg_supports_monotonic_bounds_or_multi_and_minimal_split() -> 
     (BinaryOp::Gt, o1, c1, ExistsPartialAggKind::Min),
   ];
   for (op, left, right, expected_kind) in cases {
-    let expr = plan.push_expr(ExprNode::Binary { op, left, right }, ty(SqlType::Bool, true))?;
-    let targets = ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), expr, &[0, 1, 2], 3)
-      .ok_or("expected bound target")?;
-    let spec = ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &targets, &hints)
-      .ok_or("expected partial agg spec")?;
+    let expr = plan.push_expr(
+      ExprNode::Binary { op, left, right },
+      ty(SqlType::Bool, true),
+    )?;
+    let targets =
+      ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), expr, &[0, 1, 2], 3)
+        .ok_or("expected bound target")?;
+    let spec =
+      ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &targets, &hints)
+        .ok_or("expected partial agg spec")?;
     assert_eq!(spec.kind, expected_kind);
 
     let Some(PlanNode::Scan(scan)) = plan.node(scan_id) else {
@@ -336,23 +404,47 @@ fn exists_partial_agg_supports_monotonic_bounds_or_multi_and_minimal_split() -> 
       .ok_or("expected split_dag success")?;
     assert_eq!(mini.node_li.len(), 1);
     assert!(mini.expr_node_li.len() < 12, "mini IR should stay minimal");
-    assert!(pushdown.exec_li.iter().any(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
+    assert!(
+      pushdown
+        .exec_li
+        .iter()
+        .any(|e| matches!(e, ScanPushdown::PartialAgg { .. }))
+    );
   }
 
   // Lossless multi-column OR: c1 > o1 OR c2 < o2 -> Multi.
-  let b1 = plan.push_expr(ExprNode::Binary { op: BinaryOp::Gt, left: c1, right: o1 }, ty(SqlType::Bool, true))?;
-  let b2 = plan.push_expr(ExprNode::Binary { op: BinaryOp::Lt, left: c2, right: o2 }, ty(SqlType::Bool, true))?;
+  let b1 = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: c1,
+      right: o1,
+    },
+    ty(SqlType::Bool, true),
+  )?;
+  let b2 = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Lt,
+      left: c2,
+      right: o2,
+    },
+    ty(SqlType::Bool, true),
+  )?;
   let or_expr = plan.push_expr(ExprNode::Or(b1, b2), ty(SqlType::Bool, true))?;
-  let or_targets = ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), or_expr, &[0, 1, 2], 3)
-    .ok_or("expected lossless OR targets")?;
-  let multi_spec = ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &or_targets, &hints)
-    .ok_or("expected multi spec")?;
+  let or_targets =
+    ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), or_expr, &[0, 1, 2], 3)
+      .ok_or("expected lossless OR targets")?;
+  let multi_spec =
+    ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &or_targets, &hints)
+      .ok_or("expected multi spec")?;
   assert_eq!(multi_spec.kind, ExistsPartialAggKind::Multi);
   assert_eq!(multi_spec.target_li.len(), 2);
 
   // Cross-column AND must be rejected (extremum rows may differ).
   let and_expr = plan.push_expr(ExprNode::And(b1, b2), ty(SqlType::Bool, true))?;
-  assert!(ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), and_expr, &[0, 1, 2], 3).is_none());
+  assert!(
+    ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), and_expr, &[0, 1, 2], 3)
+      .is_none()
+  );
   Ok(())
 }
 
@@ -371,17 +463,28 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   let o_date = q4.push_expr(ExprNode::Column(1), ty(SqlType::Int4, false))?;
   let c100 = q4.push_expr(ExprNode::Int4(100), ty(SqlType::Int4, false))?;
   let date_pred = q4.push_expr(
-    ExprNode::Binary { op: BinaryOp::Ge, left: o_date, right: c100 },
+    ExprNode::Binary {
+      op: BinaryOp::Ge,
+      left: o_date,
+      right: c100,
+    },
     ty(SqlType::Bool, false),
   )?;
   let li = push_scan(&mut q4, 2, &[1, 2, 3], None)?;
   let l_key = q4.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
   let outer_okey = push_outer_ref(&mut q4, 1, 0, SqlType::Int8)?;
   let eq_ok = q4.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: l_key, right: outer_okey },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: l_key,
+      right: outer_okey,
+    },
     ty(SqlType::Bool, false),
   )?;
-  let li_filter = q4.push_node(PlanNode::Filter { input: li, pred: eq_ok })?;
+  let li_filter = q4.push_node(PlanNode::Filter {
+    input: li,
+    pred: eq_ok,
+  })?;
   let exists_slot = q4.push_slot(Slot::Subquery(SubqueryRef {
     plan: li_filter,
     kind: SubqueryKind::Exists,
@@ -389,12 +492,19 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
     elem_ty: SqlType::Unknown,
   }))?;
   let exists_expr = q4.push_expr(ExprNode::Param(exists_slot), ty(SqlType::Bool, false))?;
-  let q4_and = q4.push_expr(ExprNode::And(date_pred, exists_expr), ty(SqlType::Bool, false))?;
-  let q4_root = q4.push_node(PlanNode::Filter { input: orders, pred: q4_and })?;
+  let q4_and = q4.push_expr(
+    ExprNode::And(date_pred, exists_expr),
+    ty(SqlType::Bool, false),
+  )?;
+  let q4_root = q4.push_node(PlanNode::Filter {
+    input: orders,
+    pred: q4_and,
+  })?;
   q4.root = q4_root;
   q4.stmt_kind = StmtKind::Select;
 
-  let _ = OptimizerPipeline::optimize_full(&mut q4, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
+  let _ =
+    OptimizerPipeline::optimize_full(&mut q4, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
   let Some(PlanNode::Join(semi)) = q4.node(q4.root) else {
     return Err("expected SemiJoin at Q4 root without leftover Filter above".into());
   };
@@ -429,20 +539,36 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   let l1_okey = q21.push_expr(ExprNode::Column(4), ty(SqlType::Int8, false))?;
   let l1_skey = q21.push_expr(ExprNode::Column(5), ty(SqlType::Int8, false))?;
   let eq_sn = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: s_nkey, right: n_key },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: s_nkey,
+      right: n_key,
+    },
     ty(SqlType::Bool, false),
   )?;
   let eq_sl = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: s_key, right: l1_skey },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: s_key,
+      right: l1_skey,
+    },
     ty(SqlType::Bool, false),
   )?;
   let sa = q21.push_expr(ExprNode::Text("SAUDI ARABIA"), ty(SqlType::Text, false))?;
   let n_name_bp = q21.push_expr(
-    ExprNode::Cast { arg: n_name, to: SqlType::Bpchar, type_mod: 29 },
+    ExprNode::Cast {
+      arg: n_name,
+      to: SqlType::Bpchar,
+      type_mod: 29,
+    },
     ty(SqlType::Bpchar, false),
   )?;
   let eq_n = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: n_name_bp, right: sa },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: n_name_bp,
+      right: sa,
+    },
     ty(SqlType::Bool, false),
   )?;
   let l2 = push_scan(&mut q21, 12, &[1, 2], None)?;
@@ -451,15 +577,26 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   let o_ok1 = push_outer_ref(&mut q21, 1, 4, SqlType::Int8)?;
   let o_sk1 = push_outer_ref(&mut q21, 1, 5, SqlType::Int8)?;
   let p2a = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: l2_ok, right: o_ok1 },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: l2_ok,
+      right: o_ok1,
+    },
     ty(SqlType::Bool, false),
   )?;
   let p2b = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Ne, left: l2_sk, right: o_sk1 },
+    ExprNode::Binary {
+      op: BinaryOp::Ne,
+      left: l2_sk,
+      right: o_sk1,
+    },
     ty(SqlType::Bool, false),
   )?;
   let p2 = q21.push_expr(ExprNode::And(p2a, p2b), ty(SqlType::Bool, false))?;
-  let l2_f = q21.push_node(PlanNode::Filter { input: l2, pred: p2 })?;
+  let l2_f = q21.push_node(PlanNode::Filter {
+    input: l2,
+    pred: p2,
+  })?;
   let ex_slot = q21.push_slot(Slot::Subquery(SubqueryRef {
     plan: l2_f,
     kind: SubqueryKind::Exists,
@@ -474,15 +611,26 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   let o_ok2 = push_outer_ref(&mut q21, 1, 4, SqlType::Int8)?;
   let o_sk2 = push_outer_ref(&mut q21, 1, 5, SqlType::Int8)?;
   let p3a = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Eq, left: l3_ok, right: o_ok2 },
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: l3_ok,
+      right: o_ok2,
+    },
     ty(SqlType::Bool, false),
   )?;
   let p3b = q21.push_expr(
-    ExprNode::Binary { op: BinaryOp::Ne, left: l3_sk, right: o_sk2 },
+    ExprNode::Binary {
+      op: BinaryOp::Ne,
+      left: l3_sk,
+      right: o_sk2,
+    },
     ty(SqlType::Bool, false),
   )?;
   let p3 = q21.push_expr(ExprNode::And(p3a, p3b), ty(SqlType::Bool, false))?;
-  let l3_f = q21.push_node(PlanNode::Filter { input: l3, pred: p3 })?;
+  let l3_f = q21.push_node(PlanNode::Filter {
+    input: l3,
+    pred: p3,
+  })?;
   let nex_slot = q21.push_slot(Slot::Subquery(SubqueryRef {
     plan: l3_f,
     kind: SubqueryKind::Exists,
@@ -497,11 +645,15 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   let a2 = q21.push_expr(ExprNode::And(a1, eq_n), ty(SqlType::Bool, false))?;
   let a3 = q21.push_expr(ExprNode::And(a2, ex_expr), ty(SqlType::Bool, false))?;
   let a4 = q21.push_expr(ExprNode::And(a3, nex_expr), ty(SqlType::Bool, false))?;
-  let q21_root = q21.push_node(PlanNode::Filter { input: base_join, pred: a4 })?;
+  let q21_root = q21.push_node(PlanNode::Filter {
+    input: base_join,
+    pred: a4,
+  })?;
   q21.root = q21_root;
   q21.stmt_kind = StmtKind::Select;
 
-  let _ = OptimizerPipeline::optimize_full(&mut q21, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
+  let _ =
+    OptimizerPipeline::optimize_full(&mut q21, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
   let Some(PlanNode::Join(anti)) = q21.node(q21.root) else {
     return Err("expected AntiSemiJoin at Q21 root without leftover Filter above".into());
   };
@@ -526,7 +678,10 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
       _ => {}
     }
   }
-  assert!(!has_cross, "Q21 join predicates must eliminate CrossJoin below SemiJoin");
+  assert!(
+    !has_cross,
+    "Q21 join predicates must eliminate CrossJoin below SemiJoin"
+  );
   Ok(())
 }
 
@@ -559,23 +714,75 @@ fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestRe
   let ol_amt = plan.push_expr(ExprNode::Column(7), ty(SqlType::Int4, false))?;
   let ol_deliv = plan.push_expr(ExprNode::Column(8), ty(SqlType::Bool, false))?;
 
-  let eq_w = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_w, right: o_w }, ty(SqlType::Bool, false))?;
-  let eq_d = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_d, right: o_d }, ty(SqlType::Bool, false))?;
-  let eq_o = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_oid, right: o_id }, ty(SqlType::Bool, false))?;
+  let eq_w = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ol_w,
+      right: o_w,
+    },
+    ty(SqlType::Bool, false),
+  )?;
+  let eq_d = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ol_d,
+      right: o_d,
+    },
+    ty(SqlType::Bool, false),
+  )?;
+  let eq_o = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ol_oid,
+      right: o_id,
+    },
+    ty(SqlType::Bool, false),
+  )?;
   let t_bool = plan.push_expr(ExprNode::Bool(true), ty(SqlType::Bool, false))?;
-  let eq_deliv = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_deliv, right: t_bool }, ty(SqlType::Bool, false))?;
+  let eq_deliv = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ol_deliv,
+      right: t_bool,
+    },
+    ty(SqlType::Bool, false),
+  )?;
   let c1 = plan.push_expr(ExprNode::Int4(1), ty(SqlType::Int4, false))?;
-  let eq_ow = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_w, right: c1 }, ty(SqlType::Bool, false))?;
+  let eq_ow = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: o_w,
+      right: c1,
+    },
+    ty(SqlType::Bool, false),
+  )?;
   let outer_d = push_outer_ref(&mut plan, 1, 0, SqlType::Int4)?;
   let outer_c = push_outer_ref(&mut plan, 1, 1, SqlType::Int4)?;
-  let corr_d = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_d, right: outer_d }, ty(SqlType::Bool, false))?;
-  let corr_c = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_cid, right: outer_c }, ty(SqlType::Bool, false))?;
+  let corr_d = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: o_d,
+      right: outer_d,
+    },
+    ty(SqlType::Bool, false),
+  )?;
+  let corr_c = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: o_cid,
+      right: outer_c,
+    },
+    ty(SqlType::Bool, false),
+  )?;
 
   let mut pred = plan.push_expr(ExprNode::And(eq_w, eq_d), ty(SqlType::Bool, false))?;
   for next in [eq_o, eq_deliv, eq_ow, corr_d, corr_c] {
     pred = plan.push_expr(ExprNode::And(pred, next), ty(SqlType::Bool, false))?;
   }
-  let inner_filter = plan.push_node(PlanNode::Filter { input: inner_join, pred })?;
+  let inner_filter = plan.push_node(PlanNode::Filter {
+    input: inner_join,
+    pred,
+  })?;
   let sum_idx = plan.push_agg_item(AggItem {
     func: AggFunc::Sum,
     arg: Some(ol_amt),
@@ -604,8 +811,14 @@ fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestRe
   let sub_expr = plan.push_expr(ExprNode::Param(sub_slot), ty(SqlType::Int8, true))?;
   let c_col = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int4, false))?;
   let item_start = plan.mark_project_item() as u32;
-  plan.push_project_item(ProjectItem { expr: c_col, name_id: 0 })?;
-  plan.push_project_item(ProjectItem { expr: sub_expr, name_id: 0 })?;
+  plan.push_project_item(ProjectItem {
+    expr: c_col,
+    name_id: 0,
+  })?;
+  plan.push_project_item(ProjectItem {
+    expr: sub_expr,
+    name_id: 0,
+  })?;
   let item_end = plan.project_item_li.len() as u32;
   let proj = plan.push_node(PlanNode::Project {
     input: cust,
@@ -614,9 +827,21 @@ fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestRe
   plan.root = proj;
   plan.stmt_kind = StmtKind::Select;
 
-  let _ = OptimizerPipeline::optimize_full(&mut plan, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
+  let _ = OptimizerPipeline::optimize_full(
+    &mut plan,
+    EvalPolicy::PG,
+    &NoStatsCatalog,
+    None::<&NoLookup>,
+  );
   let lookup = |_tid: TableId, col: ColId| -> Option<ExprTy> {
-    Some(ty(if col.get() == 5 { SqlType::Bool } else { SqlType::Int4 }, false))
+    Some(ty(
+      if col.get() == 5 {
+        SqlType::Bool
+      } else {
+        SqlType::Int4
+      },
+      false,
+    ))
   };
   use anydb_plan::opt::prune_columns_narrow_filters;
   let _ = prune_columns_narrow_filters(&mut plan, &lookup);
@@ -634,7 +859,8 @@ fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestRe
       _ => None,
     })
     .ok_or("missing ord_line scan")?;
-  let kept_cols = &plan.col_ref_li[ord_line_scan.col_li.start as usize..ord_line_scan.col_li.end as usize];
+  let kept_cols =
+    &plan.col_ref_li[ord_line_scan.col_li.start as usize..ord_line_scan.col_li.end as usize];
   assert!(
     kept_cols.contains(&ColId::new(4)),
     "ol_amount (ColId 4) was mistakenly pruned from ord_line: {kept_cols:?}"
@@ -687,7 +913,8 @@ fn exists_projection_cast_requires_lossless_widening() -> TestResult {
     Some(PlanNode::Filter { .. })
   ));
   assert!(
-    plan.slot_li
+    plan
+      .slot_li
       .iter()
       .any(|slot| matches!(slot, Slot::Subquery(_)))
   );

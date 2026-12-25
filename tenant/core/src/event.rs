@@ -2,15 +2,16 @@
 
 mod stage;
 
-pub use stage::encode_outbox_row;
-pub(crate) use stage::stage_tenant_created_in_txn;
-
-use anydb_rel_sys::{TriggerRuleRecord, TriggerRuleRecordKey, TenantRow, TenantRowKey};
+use anydb_rel_sys::{TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey};
 use anydb_spi_kv::{KvErr, KvStore};
-use anydb_spi_rel::{RelErr, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey};
+use anydb_spi_rel::{
+  RelErr, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+};
 use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventScope, HARD_MAX_DEPTH};
 use anydb_spi_type::{EngineId, EngineMask, RowScratch, TenantId, normalize_fn_module_path};
 use anydb_store::KvRelTxn;
+pub use stage::encode_outbox_row;
+pub(crate) use stage::stage_tenant_created_in_txn;
 
 use crate::{
   error::{Error, Result},
@@ -103,10 +104,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(Error::Spi(anydb_spi_tenant::Error::PermissionDenied));
     }
     if args.max_attempts == 0 {
-      return Err(Error::InvalidRow("trigger rule max_attempts cannot be zero"));
+      return Err(Error::InvalidRow(
+        "trigger rule max_attempts cannot be zero",
+      ));
     }
     if args.max_depth > HARD_MAX_DEPTH {
-      return Err(Error::InvalidRow("trigger rule max_depth exceeds hard limit"));
+      return Err(Error::InvalidRow(
+        "trigger rule max_depth exceeds hard limit",
+      ));
     }
     let canonical_target = normalize_fn_module_path(args.target_fn_path)
       .map_err(|_| Error::InvalidRow("invalid trigger target_fn_path"))?;
@@ -138,7 +143,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       created_ms: now_ms(),
     };
     let mut txn = self.begin_rel(owner, TriggerRuleRecord::TABLE).await?;
-    let Some(tenant_row) = TenantRow::get(&txn, &TenantRowKey { tenant_id: owner.get() }).await? else {
+    let Some(tenant_row) = TenantRow::get(
+      &txn,
+      &TenantRowKey {
+        tenant_id: owner.get(),
+      },
+    )
+    .await?
+    else {
       txn.rollback().await?;
       return Err(Error::NotFound);
     };
@@ -178,7 +190,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       txn.rollback().await?;
       return Ok(false);
     };
-    let Some(tenant_row) = TenantRow::get(&txn, &TenantRowKey { tenant_id: owner.get() }).await? else {
+    let Some(tenant_row) = TenantRow::get(
+      &txn,
+      &TenantRowKey {
+        tenant_id: owner.get(),
+      },
+    )
+    .await?
+    else {
       txn.rollback().await?;
       return Err(Error::NotFound);
     };
@@ -193,7 +212,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         tenant_row.has_subtree_sys_rule || rule_sets_subtree_sys(&rule, sys_bit),
       )
     } else if !was_enabled {
-      (tenant_row.has_local_rule_mask, tenant_row.has_subtree_sys_rule)
+      (
+        tenant_row.has_local_rule_mask,
+        tenant_row.has_subtree_sys_rule,
+      )
     } else {
       self
         .compute_flags_after_removal(&txn, owner, &tenant_row, &rule, prev_epoch)
@@ -225,14 +247,24 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       txn.rollback().await?;
       return Ok(false);
     };
-    let Some(tenant_row) = TenantRow::get(&txn, &TenantRowKey { tenant_id: owner.get() }).await? else {
+    let Some(tenant_row) = TenantRow::get(
+      &txn,
+      &TenantRowKey {
+        tenant_id: owner.get(),
+      },
+    )
+    .await?
+    else {
       txn.rollback().await?;
       return Err(Error::NotFound);
     };
     let prev_epoch = tenant_row.epoch;
     TriggerRuleRecord::remove(&mut txn, &key).await?;
     let (local_mask, subtree_sys) = if !rule.enabled {
-      (tenant_row.has_local_rule_mask, tenant_row.has_subtree_sys_rule)
+      (
+        tenant_row.has_local_rule_mask,
+        tenant_row.has_subtree_sys_rule,
+      )
     } else {
       self
         .compute_flags_after_removal(&txn, owner, &tenant_row, &rule, prev_epoch)
@@ -252,7 +284,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Recomputes `has_local_rule_mask` and `has_subtree_sys_rule` on the owner tenant gate inside one txn.
   pub async fn refresh_rule_flags(&self, owner: TenantId) -> Result<()> {
     let mut txn = self.begin_rel(owner, TriggerRuleRecord::TABLE).await?;
-    let Some(tenant_row) = TenantRow::get(&txn, &TenantRowKey { tenant_id: owner.get() }).await? else {
+    let Some(tenant_row) = TenantRow::get(
+      &txn,
+      &TenantRowKey {
+        tenant_id: owner.get(),
+      },
+    )
+    .await?
+    else {
       txn.rollback().await?;
       return Err(Error::NotFound);
     };
@@ -267,7 +306,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         rules: rule_li,
       },
     );
-    let _ = self.meta_cache.borrow_mut().insert(owner.get(), meta.clone());
+    let _ = self
+      .meta_cache
+      .borrow_mut()
+      .insert(owner.get(), meta.clone());
     let slot = self.install_gate_chain(&meta).await?;
     slot.set_local(meta.gate());
     Ok(())
@@ -330,8 +372,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
     };
     let local_mask = (tenant_row.has_local_rule_mask & !need_mask) | (found_mask & need_mask);
-    let subtree_sys =
-      (tenant_row.has_subtree_sys_rule && !need_subtree_sys) || found_subtree_sys;
+    let subtree_sys = (tenant_row.has_subtree_sys_rule && !need_subtree_sys) || found_subtree_sys;
     Ok((local_mask, subtree_sys))
   }
 

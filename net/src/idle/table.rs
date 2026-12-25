@@ -119,7 +119,6 @@ impl<S: IdleSessionSpi + 'static> IdleSlotHandle<S> {
 }
 
 impl<S> IdleSlotHandle<S> {
-
   /// Number of live slots.
   #[doc(hidden)]
   #[inline]
@@ -215,9 +214,9 @@ impl<S: IdleSessionSpi> IdleSlotHandle<S> {
   #[must_use]
   pub fn slot_tenant(&self, pid: u32) -> Option<TenantId> {
     let slot_key = self.live_key_for_pid(pid)?;
-    self
-      .inner
-      .with(slot_key, |slot| slot.tenant_id().map(TenantId::from_nonzero))?
+    self.inner.with(slot_key, |slot| {
+      slot.tenant_id().map(TenantId::from_nonzero)
+    })?
   }
 
   /// Returns the pool-relative monotonic idle deadline of `pid` (`0` = unlimited).

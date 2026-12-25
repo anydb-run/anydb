@@ -119,7 +119,10 @@ pub fn decode_usage_manifest(raw: &[u8]) -> Result<UsageManifest> {
     1 => Some(decode_reading(&mut env)?),
     _ => return Err(Error::Corrupt),
   };
-  let user_cnt = env.core().bounded_len(MAX_MANIFEST_USER_CNT).map_err(corrupt)?;
+  let user_cnt = env
+    .core()
+    .bounded_len(MAX_MANIFEST_USER_CNT)
+    .map_err(corrupt)?;
   let need = user_cnt.checked_mul(8).ok_or(Error::Corrupt)?;
   if env.core().remaining() < need {
     return Err(Error::Corrupt);
@@ -175,7 +178,10 @@ pub fn decode_usage_detail_map(raw: &[u8]) -> Result<Vec<(u64, UsageDetail)>> {
     return Ok(Vec::new());
   }
   let mut env = open_envelope(raw)?;
-  let cnt = env.core().bounded_len(MAX_MANIFEST_USER_CNT).map_err(corrupt)?;
+  let cnt = env
+    .core()
+    .bounded_len(MAX_MANIFEST_USER_CNT)
+    .map_err(corrupt)?;
   let mut out = Vec::with_capacity(cnt);
   for _ in 0..cnt {
     let user_id = env.core().u64().map_err(corrupt)?;

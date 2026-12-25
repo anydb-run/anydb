@@ -5,7 +5,7 @@ use anydb_expr::ExprNode;
 use anydb_plan::{
   ExprTy, PlanIr, PlanNode, ScanNode,
   ir::{TableSampleMethod, TableSamplePlan},
-  opt::{SplitterCtx, PushdownSplitter},
+  opt::{PushdownSplitter, SplitterCtx},
 };
 use anydb_sql_dialect::PgDialect;
 

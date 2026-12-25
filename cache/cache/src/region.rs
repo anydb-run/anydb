@@ -508,7 +508,9 @@ impl<D: FsExtDriver> RegionCache<D> {
             Some(val) => Ok(Some(Rc::<[u8]>::from(val))),
             None => {
               drop(state);
-              self.corrupt_cnt.set(self.corrupt_cnt.get().saturating_add(1));
+              self
+                .corrupt_cnt
+                .set(self.corrupt_cnt.get().saturating_add(1));
               self.invalidate_if_same(key, slot);
               Err(DiskCacheErr::Corrupt)
             }
@@ -554,7 +556,9 @@ impl<D: FsExtDriver> RegionCache<D> {
     let val = match outcome {
       io::ReadOutcome::Hit(val) => val,
       io::ReadOutcome::Corrupt => {
-        self.corrupt_cnt.set(self.corrupt_cnt.get().saturating_add(1));
+        self
+          .corrupt_cnt
+          .set(self.corrupt_cnt.get().saturating_add(1));
         self.invalidate_if_same(key, slot);
         return Err(DiskCacheErr::Corrupt);
       }
@@ -683,9 +687,7 @@ impl<D: FsExtDriver> RegionCache<D> {
           .index
           .get(key.as_ref())
           .is_some_and(|slot| slot.region_id as usize == region_id && slot.epoch == old_epoch);
-        if is_stale
-          && let Some(removed) = state.index.remove(key.as_ref())
-        {
+        if is_stale && let Some(removed) = state.index.remove(key.as_ref()) {
           state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
           state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(1);
         }

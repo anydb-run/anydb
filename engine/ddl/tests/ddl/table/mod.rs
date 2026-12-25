@@ -527,7 +527,10 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
       })
       .ok_or("missing DDL event")?;
     assert!(data_pos < meta_pos);
-    assert_eq!(hlc_to_tso(polled[meta_pos].commit_ts)?.get(), report.commit_ts);
+    assert_eq!(
+      hlc_to_tso(polled[meta_pos].commit_ts)?.get(),
+      report.commit_ts
+    );
     Ok(())
   })
 }

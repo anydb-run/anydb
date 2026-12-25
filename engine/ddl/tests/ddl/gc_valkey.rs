@@ -156,7 +156,11 @@ fn valkey_gen_gc_drains_old_generation_and_preserves_adjacent_generation() -> Te
     );
 
     let left_g0 = kv
-      .scan(&KeyRange::forward(gen0_key.clone(), gen1_key.clone(), 10), None, None)
+      .scan(
+        &KeyRange::forward(gen0_key.clone(), gen1_key.clone(), 10),
+        None,
+        None,
+      )
       .await?;
     assert!(left_g0.is_empty(), "old generation keys must be removed");
 

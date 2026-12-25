@@ -1,26 +1,19 @@
 //! GUC store borrow discipline when a host-side allocation fails.
 
-use std::borrow::Cow;
-
 use core::{
   ffi::{c_int, c_void},
   ptr::null_mut,
   slice, str,
 };
+use std::borrow::Cow;
+
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{
-  LocalPluginCallCtx,
-  PluginFuncDef,
-  PluginRegistry,
-  err_sqlstate,
+  LocalPluginCallCtx, PluginFuncDef, PluginRegistry, err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{
-  PluginHost,
-  PluginResult as SpiResult,
-  PluginScope,
-  PluginSqlResult,
-  PluginVolatility,
+  PluginHost, PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};
@@ -55,9 +48,7 @@ unsafe extern "C" fn write_large_guc(fcinfo: *mut c_void) -> usize {
   // SAFETY: Zero-filled anonymous pages are valid UTF-8, and the string is never read.
   let text = unsafe { str::from_utf8_unchecked(raw_slice) };
   // SAFETY: `req.abi` stays alive and unborrowed for the whole protected call.
-  match unsafe {
-    (*req.abi).update_guc_in(test_scope().plugin, "c_ext_fixture.label", text)
-  } {
+  match unsafe { (*req.abi).update_guc_in(test_scope().plugin, "c_ext_fixture.label", text) } {
     Ok(true) => 1,
     Ok(false) => 0,
     Err(_) => 2,

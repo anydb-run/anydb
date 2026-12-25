@@ -5,7 +5,6 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
@@ -20,13 +19,7 @@ fn make_topo() -> TopoView {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, oct)), 9000);
     let ep = NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap();
     topo
-      .join_member(
-        id,
-        1,
-        ep,
-        NodeRoleMask::DATA,
-        DeadlineMs(id.0),
-      )
+      .join_member(id, 1, ep, NodeRoleMask::DATA, DeadlineMs(id.0))
       .unwrap();
     topo
       .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
@@ -453,7 +446,9 @@ fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
     DeadlineMs(100),
     5,
     |target| {
-      seq_async.borrow_mut().push((target.owner, target.shard_epoch));
+      seq_async
+        .borrow_mut()
+        .push((target.owner, target.shard_epoch));
       async move {
         if target.owner != NodeId(3) {
           return Err(RouteErr::StaleEpoch {
@@ -513,7 +508,10 @@ fn if06_default_ring_progress_hint_draining_filter_and_non_persistent() {
     )
     .unwrap();
   assert_eq!(got, Some(Epoch(12)));
-  assert_eq!(seen, vec![(same_owner, None), (same_owner, Some(Epoch(12)))]);
+  assert_eq!(
+    seen,
+    vec![(same_owner, None), (same_owner, Some(Epoch(12)))]
+  );
 
   // Subsequent independent request does NOT reuse the previous round's unverified hint.
   let independent = router.route(key, DeadlineMs(100)).unwrap();

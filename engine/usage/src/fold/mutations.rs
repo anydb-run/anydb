@@ -75,7 +75,7 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
     let mut traffic_org = Traffic::default();
 
     for row in &batch.raw_li {
-      if row.hour != batch.hour {
+      if row.hour != batch.hour || row.engine_id != engine.get() {
         return Err(Error::CorruptValue);
       }
       if row.subject_kind == SUBJECT_DB {
@@ -112,23 +112,50 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
   let mut db_keys = Vec::with_capacity(db_set.len() * 2);
   for &db_id in &db_set {
     db_keys.push(
-      usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0).into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_DB,
+        db_id,
+        engine.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      )
+      .into_vec(),
     );
     db_keys.push(
-      usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_META_EXTRA, 0)
-        .into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_DB,
+        db_id,
+        engine.get(),
+        GRANULARITY_META_EXTRA,
+        0,
+      )
+      .into_vec(),
     );
   }
   let db_fetched = read_many_txn(txn, &db_keys, budget).await?;
   let mut db_map: HashMap<u64, DbSummary> = HashMap::default();
   for &db_id in &db_set {
-    let base_k = usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0);
-    let extra_k = usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_META_EXTRA, 0);
-    if let Some(base) = decode_opt_rollup(
-      db_fetched
-        .get(base_k.as_slice())
-        .and_then(Option::as_deref),
-    )? {
+    let base_k = usage_rollup_key(
+      org_id,
+      SUBJECT_DB,
+      db_id,
+      engine.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let extra_k = usage_rollup_key(
+      org_id,
+      SUBJECT_DB,
+      db_id,
+      engine.get(),
+      GRANULARITY_META_EXTRA,
+      0,
+    );
+    if let Some(base) =
+      decode_opt_rollup(db_fetched.get(base_k.as_slice()).and_then(Option::as_deref))?
+    {
       let extra = decode_opt_rollup(
         db_fetched
           .get(extra_k.as_slice())
@@ -208,22 +235,50 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
   let mut read_keys = Vec::with_capacity(user_set.len() * 2 + usize::from(need_org) * 2);
   for &user_id in &user_set {
     read_keys.push(
-      usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_LIFETIME, 0)
-        .into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_USER,
+        user_id,
+        engine.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      )
+      .into_vec(),
     );
     read_keys.push(
-      usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_META_EXTRA, 0)
-        .into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_USER,
+        user_id,
+        engine.get(),
+        GRANULARITY_META_EXTRA,
+        0,
+      )
+      .into_vec(),
     );
   }
   if need_org {
     read_keys.push(
-      usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_LIFETIME, 0)
-        .into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_TENANT,
+        org_id,
+        engine.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      )
+      .into_vec(),
     );
     read_keys.push(
-      usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_META_EXTRA, 0)
-        .into_vec(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_TENANT,
+        org_id,
+        engine.get(),
+        GRANULARITY_META_EXTRA,
+        0,
+      )
+      .into_vec(),
     );
   }
   let space_fetched = read_many_txn(txn, &read_keys, budget).await?;
@@ -233,8 +288,22 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
   let last_next_hour = agg_li.last().map_or(0, |a| a.hour.saturating_add(1));
 
   for &user_id in &user_set {
-    let base_k = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_LIFETIME, 0);
-    let extra_k = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_META_EXTRA, 0);
+    let base_k = usage_rollup_key(
+      org_id,
+      SUBJECT_USER,
+      user_id,
+      engine.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let extra_k = usage_rollup_key(
+      org_id,
+      SUBJECT_USER,
+      user_id,
+      engine.get(),
+      GRANULARITY_META_EXTRA,
+      0,
+    );
     let space = match decode_opt_rollup(
       space_fetched
         .get(base_k.as_slice())
@@ -258,19 +327,47 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
       .chain(agg_li.iter().map(|a| month_of_hour(a.hour)))
     {
       month_read_keys.insert(
-        usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH, u64::from(m))
-          .into_vec(),
+        usage_rollup_key(
+          org_id,
+          SUBJECT_USER,
+          user_id,
+          engine.get(),
+          GRANULARITY_MONTH,
+          u64::from(m),
+        )
+        .into_vec(),
       );
       month_read_keys.insert(
-        usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH + 1, u64::from(m))
-          .into_vec(),
+        usage_rollup_key(
+          org_id,
+          SUBJECT_USER,
+          user_id,
+          engine.get(),
+          GRANULARITY_MONTH + 1,
+          u64::from(m),
+        )
+        .into_vec(),
       );
     }
   }
 
   let mut org_space = if need_org {
-    let base_k = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_LIFETIME, 0);
-    let extra_k = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_META_EXTRA, 0);
+    let base_k = usage_rollup_key(
+      org_id,
+      SUBJECT_TENANT,
+      org_id,
+      engine.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let extra_k = usage_rollup_key(
+      org_id,
+      SUBJECT_TENANT,
+      org_id,
+      engine.get(),
+      GRANULARITY_META_EXTRA,
+      0,
+    );
     let space = match decode_opt_rollup(
       space_fetched
         .get(base_k.as_slice())
@@ -293,12 +390,26 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
       .chain(agg_li.iter().map(|a| month_of_hour(a.hour)))
     {
       month_read_keys.insert(
-        usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH, u64::from(m))
-          .into_vec(),
+        usage_rollup_key(
+          org_id,
+          SUBJECT_TENANT,
+          org_id,
+          engine.get(),
+          GRANULARITY_MONTH,
+          u64::from(m),
+        )
+        .into_vec(),
       );
       month_read_keys.insert(
-        usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH + 1, u64::from(m))
-          .into_vec(),
+        usage_rollup_key(
+          org_id,
+          SUBJECT_TENANT,
+          org_id,
+          engine.get(),
+          GRANULARITY_MONTH + 1,
+          u64::from(m),
+        )
+        .into_vec(),
       );
     }
     Some(space)
@@ -443,10 +554,12 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
       } else {
         from_hour.max(cur_month_start).min(hour)
       };
-      let cur = org_months.entry(hour_month).or_insert_with(|| MonthSummary {
-        settled_until_hour: init_until,
-        ..MonthSummary::default()
-      });
+      let cur = org_months
+        .entry(hour_month)
+        .or_insert_with(|| MonthSummary {
+          settled_until_hour: init_until,
+          ..MonthSummary::default()
+        });
       cur.settle_hour(prev_total, space.total_byte(), hour)?;
       agg.traffic_org.apply(cur);
     }
@@ -460,10 +573,26 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
   }
   for db_id in retired_cleanup {
     mutation_li.push(TxnMutation::delete(
-      usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0).as_slice(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_DB,
+        db_id,
+        engine.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      )
+      .as_slice(),
     ));
     mutation_li.push(TxnMutation::delete(
-      usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_META_EXTRA, 0).as_slice(),
+      usage_rollup_key(
+        org_id,
+        SUBJECT_DB,
+        db_id,
+        engine.get(),
+        GRANULARITY_META_EXTRA,
+        0,
+      )
+      .as_slice(),
     ));
   }
 

@@ -28,9 +28,9 @@ use loser_tree::LoserTree;
 /// Maximum run files merged by one merge round.
 const MERGE_FAN_IN: usize = 8;
 /// Chunk size for buffered offloaded reads.
-const READ_CHUNK_BYTE: usize = 64 * 1024;
+const READ_CHUNK_BYTE: usize = 256 * 1024;
 /// Buffer size before flushing batched records during offloaded merge writes.
-const WRITE_CHUNK_BYTE: usize = 64 * 1024;
+const WRITE_CHUNK_BYTE: usize = 256 * 1024;
 
 thread_local! {
   /// Per-core spill directory sequence, unique within one process and thread.
@@ -79,9 +79,26 @@ where
   F: FnOnce() -> Result<R, IoError> + Send + 'static,
   R: Send + 'static,
 {
-  let handle = try_spawn_blocking(f)
-    .map_err(|err| SortError::Io(IoError::other(format!("blocking io pool unavailable: {err}"))))?;
+  let handle = try_spawn_blocking(f).map_err(|err| {
+    SortError::Io(IoError::other(format!(
+      "blocking io pool unavailable: {err}"
+    )))
+  })?;
   Ok(handle.await??)
+}
+
+/// Schedules cleanup `f` onto the blocking pool without cancelling on drop.
+fn spawn_detached_blocking<F>(f: F)
+where
+  F: FnOnce() + Send + 'static,
+{
+  if let Ok(handle) = hio_exec::try_spawn_local(async move {
+    if let Ok(job) = try_spawn_blocking(f) {
+      let _ = job.await;
+    }
+  }) {
+    handle.detach();
+  }
 }
 
 async fn fs_create_dir(path: &Path) -> Result<(), SortError> {
@@ -186,6 +203,28 @@ impl SpillDir {
   }
 }
 
+impl Drop for SpillDir {
+  fn drop(&mut self) {
+    if self.cleaned {
+      return;
+    }
+    self.cleaned = true;
+    let path = mem::take(&mut self.path);
+    let run_paths = mem::take(&mut self.run_paths);
+    if path.as_os_str().is_empty() && run_paths.is_empty() {
+      return;
+    }
+    spawn_detached_blocking(move || {
+      for run in run_paths {
+        let _ = remove_file(&run);
+      }
+      if !path.as_os_str().is_empty() {
+        let _ = remove_dir(&path);
+      }
+    });
+  }
+}
+
 /// Buffered offloaded writer staging entries before dispatching blocking writes.
 struct RunWriter {
   file: Option<File>,
@@ -233,9 +272,22 @@ impl RunWriter {
   async fn close(mut self) -> Result<(), SortError> {
     self.flush_buf().await?;
     if let Some(mut handle) = self.file.take() {
-      offload_blocking(move || handle.flush()).await?;
+      offload_blocking(move || {
+        handle.flush()?;
+        drop(handle);
+        Ok(())
+      })
+      .await?;
     }
     Ok(())
+  }
+}
+
+impl Drop for RunWriter {
+  fn drop(&mut self) {
+    if let Some(handle) = self.file.take() {
+      spawn_detached_blocking(move || drop(handle));
+    }
   }
 }
 
@@ -284,10 +336,10 @@ impl BackfillSorter {
     self.used_byte = 0;
     let sorted = sort_and_dedup(batch)?;
     let path = self.alloc_run_path().await?;
-    write_sorted_run(&path, sorted).await?;
     if let Some(dir) = self.spill_dir.as_mut() {
       dir.register_run(path.clone());
     }
+    write_sorted_run(&path, sorted).await?;
     self.run_li.push(path);
     Ok(())
   }
@@ -318,16 +370,31 @@ impl BackfillSorter {
 
   /// Sorts any remaining buffered entries and opens the global merge stream.
   pub(super) async fn finish(mut self) -> Result<SortedEntryStream, SortError> {
-    let tail = sort_and_dedup(mem::take(&mut self.buf))?;
+    let tail = match sort_and_dedup(mem::take(&mut self.buf)) {
+      Ok(tail) => tail,
+      Err(err) => {
+        let _ = self.cleanup().await;
+        return Err(err);
+      }
+    };
     self.used_byte = 0;
     if self.run_li.is_empty() {
       return Ok(SortedEntryStream::in_memory(tail.into_iter()));
     }
     if !tail.is_empty() {
-      let path = self.alloc_run_path().await?;
-      write_sorted_run(&path, tail).await?;
+      let path = match self.alloc_run_path().await {
+        Ok(path) => path,
+        Err(err) => {
+          let _ = self.cleanup().await;
+          return Err(err);
+        }
+      };
       if let Some(dir) = self.spill_dir.as_mut() {
         dir.register_run(path.clone());
+      }
+      if let Err(err) = write_sorted_run(&path, tail).await {
+        let _ = self.cleanup().await;
+        return Err(err);
       }
       self.run_li.push(path);
     }
@@ -335,8 +402,7 @@ impl BackfillSorter {
       Some(dir) => dir,
       None => return Ok(SortedEntryStream::in_memory(Vec::new().into_iter())),
     };
-    let run_li = match merge_runs_if_needed(&mut spill, self.run_li, &mut self.next_run_id).await
-    {
+    let run_li = match merge_runs_if_needed(&mut spill, self.run_li, &mut self.next_run_id).await {
       Ok(run_li) => run_li,
       Err(err) => {
         let _ = spill.cleanup().await;
@@ -357,8 +423,8 @@ impl BackfillSorter {
 /// Asynchronous streaming iterator over globally sorted deduplicated index entries.
 pub(super) struct SortedEntryStream {
   in_mem: IntoIter<SortEntry>,
-  spill: Option<SpillDir>,
   reader_li: Vec<RunReader>,
+  spill: Option<SpillDir>,
   tree: Option<RunTree>,
   pending: Option<SortEntry>,
 }
@@ -367,8 +433,8 @@ impl SortedEntryStream {
   fn in_memory(in_mem: IntoIter<SortEntry>) -> Self {
     Self {
       in_mem,
-      spill: None,
       reader_li: Vec::new(),
+      spill: None,
       tree: None,
       pending: None,
     }
@@ -384,7 +450,7 @@ impl SortedEntryStream {
         Ok(Some(entry)) => head_li.push(Some(entry)),
         Ok(None) => head_li.push(None),
         Err(err) => {
-          close_readers(&mut reader_li);
+          close_readers(&mut reader_li).await;
           let _ = spill.cleanup().await;
           return Err(err);
         }
@@ -393,8 +459,8 @@ impl SortedEntryStream {
     let tree = RunTree::new(head_li, cmp_entry as fn(&SortEntry, &SortEntry) -> Ordering);
     Ok(Self {
       in_mem: Vec::new().into_iter(),
-      spill: Some(spill),
       reader_li,
+      spill: Some(spill),
       tree: Some(tree),
       pending: None,
     })
@@ -406,12 +472,13 @@ impl SortedEntryStream {
       return Ok(self.in_mem.next());
     };
     loop {
-      let Some((run_idx, candidate)) = tree.peek_winner() else {
+      let Some((run_idx, _)) = tree.peek_winner() else {
         return Ok(self.pending.take());
       };
-      let candidate = candidate.clone();
       let next = self.reader_li[run_idx].next_entry().await?;
-      tree.replace_winner(next);
+      let Some((_, candidate)) = tree.replace_winner(next) else {
+        return Ok(self.pending.take());
+      };
       match self.pending.take() {
         None => self.pending = Some(candidate),
         Some(prev) if prev.0 == candidate.0 => {
@@ -432,7 +499,7 @@ impl SortedEntryStream {
   pub(super) async fn cleanup(&mut self) -> Result<(), SortError> {
     self.tree = None;
     self.pending = None;
-    close_readers(&mut self.reader_li);
+    close_readers(&mut self.reader_li).await;
     match self.spill.as_mut() {
       Some(dir) => dir.cleanup().await,
       None => Ok(()),
@@ -442,7 +509,6 @@ impl SortedEntryStream {
 
 struct RunReader {
   file: Option<File>,
-  scratch: Vec<u8>,
   buf: Vec<u8>,
   pos: usize,
   eof: bool,
@@ -454,8 +520,7 @@ impl RunReader {
     let file = offload_blocking(move || File::open(&owned)).await?;
     Ok(Self {
       file: Some(file),
-      scratch: Vec::with_capacity(READ_CHUNK_BYTE),
-      buf: Vec::new(),
+      buf: Vec::with_capacity(READ_CHUNK_BYTE),
       pos: 0,
       eof: false,
     })
@@ -479,21 +544,21 @@ impl RunReader {
       self.eof = true;
       return Ok(false);
     };
-    let mut read_buf = mem::take(&mut self.scratch);
-    read_buf.resize(READ_CHUNK_BYTE, 0);
-    let (handle_back, read_back, n) = offload_blocking(move || {
-      let n = handle.read(&mut read_buf)?;
-      Ok((handle, read_buf, n))
+    let mut buf = mem::take(&mut self.buf);
+    let old_len = buf.len();
+    let (handle_back, buf_back, n) = offload_blocking(move || {
+      buf.resize(old_len + READ_CHUNK_BYTE, 0);
+      let n = handle.read(&mut buf[old_len..])?;
+      buf.truncate(old_len + n);
+      Ok((handle, buf, n))
     })
     .await?;
     self.file = Some(handle_back);
+    self.buf = buf_back;
     if n == 0 {
-      self.scratch = read_back;
       self.eof = true;
       return Ok(false);
     }
-    self.buf.extend_from_slice(&read_back[..n]);
-    self.scratch = read_back;
     Ok(true)
   }
 
@@ -555,14 +620,28 @@ impl RunReader {
     Ok(Some((key, val)))
   }
 
-  fn close(&mut self) {
-    let _ = self.file.take();
+  async fn close(&mut self) {
+    if let Some(handle) = self.file.take() {
+      let _ = offload_blocking(move || {
+        drop(handle);
+        Ok(())
+      })
+      .await;
+    }
   }
 }
 
-fn close_readers(reader_li: &mut Vec<RunReader>) {
+impl Drop for RunReader {
+  fn drop(&mut self) {
+    if let Some(handle) = self.file.take() {
+      spawn_detached_blocking(move || drop(handle));
+    }
+  }
+}
+
+async fn close_readers(reader_li: &mut Vec<RunReader>) {
   for reader in reader_li.iter_mut() {
-    reader.close();
+    reader.close().await;
   }
   reader_li.clear();
 }
@@ -573,7 +652,7 @@ async fn open_run_readers(run_li: &[PathBuf]) -> Result<Vec<RunReader>, SortErro
     match RunReader::open(path).await {
       Ok(reader) => readers.push(reader),
       Err(err) => {
-        close_readers(&mut readers);
+        close_readers(&mut readers).await;
         return Err(err);
       }
     }

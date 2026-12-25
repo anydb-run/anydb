@@ -58,7 +58,10 @@ impl KvTxn for TraceKvTxn {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_call_cnt
+      .set(self.ctrl.scan_call_cnt.get() + 1);
     self.inner.scan(range, deadline).await
   }
 
@@ -68,7 +71,10 @@ impl KvTxn for TraceKvTxn {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_call_cnt
+      .set(self.ctrl.scan_call_cnt.get() + 1);
     self.inner.scan_into(range, out, deadline).await
   }
 
@@ -163,7 +169,10 @@ impl KvStore for TraceKvStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_call_cnt
+      .set(self.ctrl.scan_call_cnt.get() + 1);
     self.inner.scan(range, read_ts, deadline).await
   }
 
@@ -174,7 +183,10 @@ impl KvStore for TraceKvStore {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_call_cnt
+      .set(self.ctrl.scan_call_cnt.get() + 1);
     self.inner.scan_into(range, read_ts, out, deadline).await
   }
 

@@ -7,7 +7,9 @@ use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, PlanId, PlanIr, PlanNode, ScanNode, StatsCatalog, TableSnapshot,
-  opt::{ColumnStat, IndexProbe, OptimizerPipeline, TableStat, order::index_order_col_li, select_index},
+  opt::{
+    ColumnStat, IndexProbe, OptimizerPipeline, TableStat, order::index_order_col_li, select_index,
+  },
 };
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};

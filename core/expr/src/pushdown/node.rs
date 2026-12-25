@@ -24,8 +24,8 @@ use crate::{
 mod func;
 mod op;
 
-pub use func::{date_trunc_ts_unit_micro, extract_ts_unit_spec};
 use func::func_info;
+pub use func::{date_trunc_ts_unit_micro, extract_ts_unit_spec};
 use op::{binary_info, cast_policy, equality_policy};
 
 /// Static facts computed for one IR node.

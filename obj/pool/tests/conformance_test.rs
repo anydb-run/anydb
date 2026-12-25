@@ -53,9 +53,24 @@ async fn pool_cluster_list_page_skips_tombstones_accurately() {
       .await
       .unwrap();
   }
-  assert!(cluster.delete(&ObjKey::parse("p/02").unwrap()).await.unwrap());
-  assert!(cluster.delete(&ObjKey::parse("p/04").unwrap()).await.unwrap());
-  assert!(cluster.delete(&ObjKey::parse("p/05").unwrap()).await.unwrap());
+  assert!(
+    cluster
+      .delete(&ObjKey::parse("p/02").unwrap())
+      .await
+      .unwrap()
+  );
+  assert!(
+    cluster
+      .delete(&ObjKey::parse("p/04").unwrap())
+      .await
+      .unwrap()
+  );
+  assert!(
+    cluster
+      .delete(&ObjKey::parse("p/05").unwrap())
+      .await
+      .unwrap()
+  );
 
   let page = cluster
     .list_page(&ListPageReq::prefix("p/", 2))

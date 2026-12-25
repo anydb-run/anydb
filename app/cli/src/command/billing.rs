@@ -70,9 +70,8 @@ async fn billing_cmd<W: Write>(
         }
       }
       let limit = number(matches, "limit")?.unwrap_or(DEFAULT_LIMIT);
-      let sql = format!(
-        "SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}"
-      );
+      let sql =
+        format!("SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}");
       query_and_write(client, cfg, &sql, out).await
     }
     "export" => export(client, cfg, matches, out).await,
@@ -111,9 +110,7 @@ async fn export<W: Write>(
         }
       }
       let limit = number(matches, "limit")?.unwrap_or(DEFAULT_LIMIT);
-      format!(
-        "SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}"
-      )
+      format!("SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}")
     }
     other => {
       return Err(Error::Invalid(format!(

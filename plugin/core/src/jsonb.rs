@@ -9,7 +9,7 @@
 
 use core::{fmt::Write, str::from_utf8};
 
-use anydb_spi_plugin::{PluginResult};
+use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{Datum, JsonbRef, OwnedJsonb};
 
 use crate::{datum::plugin_err, sqlstate::SQLSTATE_DATA_EXCEPTION};
@@ -181,8 +181,7 @@ fn encode_json_val(val: &JsonVal, out: &mut Vec<u8>) -> PluginResult<()> {
       Ok(())
     }
     JsonVal::Object(pairs) => {
-      let mut sorted: Vec<(&str, &JsonVal)> =
-        pairs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+      let mut sorted: Vec<(&str, &JsonVal)> = pairs.iter().map(|(k, v)| (k.as_str(), v)).collect();
       sorted.sort_by(|left, right| {
         left
           .0
@@ -452,7 +451,10 @@ fn parse_json_str(bytes: &[u8], pos: &mut usize) -> PluginResult<String> {
       out.push_str(chunk);
     }
   }
-  Err(plugin_err(SQLSTATE_DATA_EXCEPTION, "unterminated JSON string"))
+  Err(plugin_err(
+    SQLSTATE_DATA_EXCEPTION,
+    "unterminated JSON string",
+  ))
 }
 
 fn parse_json_num(bytes: &[u8], pos: &mut usize) -> PluginResult<JsonVal> {
@@ -460,11 +462,7 @@ fn parse_json_num(bytes: &[u8], pos: &mut usize) -> PluginResult<JsonVal> {
   if bytes.get(*pos) == Some(&b'-') {
     *pos += 1;
   }
-  while *pos < bytes.len()
-    && matches!(
-      bytes[*pos],
-      b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-    )
+  while *pos < bytes.len() && matches!(bytes[*pos], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
   {
     *pos += 1;
   }
@@ -514,12 +512,18 @@ fn parse_json_obj(bytes: &[u8], pos: &mut usize) -> PluginResult<JsonVal> {
   loop {
     skip_ws(bytes, pos);
     if bytes.get(*pos) != Some(&b'"') {
-      return Err(plugin_err(SQLSTATE_DATA_EXCEPTION, "expected JSON object key"));
+      return Err(plugin_err(
+        SQLSTATE_DATA_EXCEPTION,
+        "expected JSON object key",
+      ));
     }
     let key = parse_json_str(bytes, pos)?;
     skip_ws(bytes, pos);
     if bytes.get(*pos) != Some(&b':') {
-      return Err(plugin_err(SQLSTATE_DATA_EXCEPTION, "expected ':' in JSON object"));
+      return Err(plugin_err(
+        SQLSTATE_DATA_EXCEPTION,
+        "expected ':' in JSON object",
+      ));
     }
     *pos += 1;
     let val = parse_json_val(bytes, pos)?;

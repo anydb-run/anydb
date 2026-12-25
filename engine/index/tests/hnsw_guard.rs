@@ -6,8 +6,8 @@ use std::{cell::Cell, error, rc::Rc};
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
-  ADJACENCY_TAG, DELTA_TAG, Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite,
-  REVERSE_TAG, VectorMetric, encode_adjacency, encode_vector, hnsw_node_id,
+  ADJACENCY_TAG, DELTA_TAG, Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG,
+  VectorMetric, encode_adjacency, encode_vector, hnsw_node_id,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -416,7 +416,9 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
       .ok_or(Error::CorruptEntry("a live graph lost its entry"))?;
     assert_ne!(entry, 0, "entry still names a deleted node");
     assert!(
-      kv.get(&spec.vector_key(entry)?, None, None).await?.is_some(),
+      kv.get(&spec.vector_key(entry)?, None, None)
+        .await?
+        .is_some(),
       "entry {entry} has no live vector row"
     );
     assert!(
@@ -640,7 +642,9 @@ impl KvStore for CountingKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     if range.start.starts_with(&self.delta_prefix) {
-      self.delta_scans.set(self.delta_scans.get().saturating_add(1));
+      self
+        .delta_scans
+        .set(self.delta_scans.get().saturating_add(1));
     }
     self.inner.scan(range, ts, deadline).await
   }
@@ -653,7 +657,9 @@ impl KvStore for CountingKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
     if range.start.starts_with(&self.delta_prefix) {
-      self.delta_scans.set(self.delta_scans.get().saturating_add(1));
+      self
+        .delta_scans
+        .set(self.delta_scans.get().saturating_add(1));
     }
     self.inner.scan_into(range, ts, out, deadline).await
   }
@@ -674,7 +680,10 @@ impl KvStore for CountingKv {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -695,9 +704,7 @@ fn rv6_05_pending_search_skips_adj_fetches_and_empty_delta_scans() -> TestResult
     let budget = TimeoutBudget::empty();
 
     let mut writer = KvHnswIndex::new(raw_kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
-    let vectors: Vec<[f32; 2]> = (0..500_u32)
-      .map(|i| [i as f32, 0.0])
-      .collect();
+    let vectors: Vec<[f32; 2]> = (0..500_u32).map(|i| [i as f32, 0.0]).collect();
     let writes: Vec<NodeWrite<'_>> = vectors
       .iter()
       .enumerate()

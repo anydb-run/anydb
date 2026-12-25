@@ -1,6 +1,7 @@
 //! Table descriptor CAS update implementation.
 
-use anydb_catalog::{CatalogMutation, SchemaDiffKind, obj_key};
+use anydb_base::TimeoutBudget;
+use anydb_catalog::{CatalogMutation, SchemaDiffKind, TableMeta, obj_key};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{DdlExecutor, SchemaEpoch};
@@ -8,8 +9,6 @@ use crate::{
   error::{Error, Result},
   job::TableLease,
 };
-use anydb_base::TimeoutBudget;
-use anydb_catalog::TableMeta;
 
 impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Shared implementation of the fenced and unfenced descriptor CAS write.
@@ -75,7 +74,11 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
               .with_cond(WriteCond::IfPresent),
             );
             if let Some(lease) = lease {
-              mutation_li.extend(lease.fence_mutation_li(&txn, start_ts, true, budget).await?);
+              mutation_li.extend(
+                lease
+                  .fence_mutation_li(&txn, start_ts, true, budget)
+                  .await?,
+              );
             }
             Ok((mutation_li, next, fence))
           }

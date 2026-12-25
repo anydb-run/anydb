@@ -2,6 +2,10 @@
 
 use core::cmp::Ordering;
 
+use anydb_int::{
+  ExtInt, ExtIntError, Int8 as CoreI8, Int128 as CoreI128, Uint8 as CoreU8, Uint16 as CoreU16,
+  Uint32 as CoreU32, Uint64 as CoreU64, Uint128 as CoreU128,
+};
 use anydb_plugin_core::{
   plugin_err,
   sqlstate::{
@@ -11,10 +15,6 @@ use anydb_plugin_core::{
 };
 use anydb_spi_plugin::{PluginErr, PluginResult};
 use anydb_spi_type::{CompactI128, CompactU128, Datum, OwnedDatum, SqlType};
-use anydb_int::{
-  ExtInt, ExtIntError, Int8 as CoreI8, Int128 as CoreI128, Uint8 as CoreU8, Uint16 as CoreU16,
-  Uint32 as CoreU32, Uint64 as CoreU64, Uint128 as CoreU128,
-};
 
 /// One fixed-width integer type handled by the extension matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

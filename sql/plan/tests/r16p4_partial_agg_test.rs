@@ -5,7 +5,7 @@ use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, Error, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -68,7 +68,13 @@ fn push_func_ts(
     FuncId::ExtractTs => SqlType::Numeric,
     _ => SqlType::Timestamp,
   };
-  plan.push_expr(ExprNode::FuncCall { id: func, arg_li: start..end }, ty(ret_ty))
+  plan.push_expr(
+    ExprNode::FuncCall {
+      id: func,
+      arg_li: start..end,
+    },
+    ty(ret_ty),
+  )
 }
 
 fn split(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPlan, Error> {
@@ -143,7 +149,10 @@ fn agg_over_project_filter_scan_inlines_date_trunc_even_with_outer_project() -> 
 
   let pushdown = split(
     &plan,
-    vec![ColumnHint::new(SqlType::Int4), ColumnHint::new(SqlType::Timestamp)],
+    vec![
+      ColumnHint::new(SqlType::Int4),
+      ColumnHint::new(SqlType::Timestamp),
+    ],
   )?;
   assert!(pushdown.has_exec(|e| matches!(e, ScanPushdown::Selection { .. })));
   let partial = pushdown
@@ -218,7 +227,10 @@ fn agg_over_project_rejects_unsupported_unit_and_remapped_agg_arg() -> Result<()
   let remapped = remapped.with_root(agg);
   let res = split(
     &remapped,
-    vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
+    vec![
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Int8),
+    ],
   )?;
   assert!(res.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   Ok(())
@@ -243,7 +255,10 @@ fn extract_minute_group_by_pushes_to_partial_agg() -> Result<(), Error> {
   let plan = plan.with_root(agg);
   let pushdown = split(
     &plan,
-    vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Timestamp)],
+    vec![
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Timestamp),
+    ],
   )?;
   assert!(pushdown.has_exec(|e| matches!(
     e,
@@ -349,7 +364,10 @@ fn two_stage_count_distinct_pushdown_shapes() -> Result<(), Error> {
   let multi = multi.with_root(agg);
   let pushdown = split(
     &multi,
-    vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
+    vec![
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Int8),
+    ],
   )?;
   assert!(!pushdown.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   Ok(())

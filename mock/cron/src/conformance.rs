@@ -6,11 +6,7 @@ use anydb_spi_cron::{
 use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 fn check_err(res: Result<(), Box<str>>, ctx: &str) -> Result<(), Box<str>> {
@@ -98,14 +94,23 @@ pub async fn verify_cron_store<S: CronStore>(
     .await
     .map_err(|e| format!("poll_due(200, 2) failed: {e}").into_boxed_str())?;
   check(due_first.len() == 2, "poll_due limit 2 must return 2 jobs")?;
-  check(due_first[0].job_id == job_early, "first due job must be early")?;
-  check(due_first[1].job_id == job_early, "second due job must be shared_b at 120")?;
+  check(
+    due_first[0].job_id == job_early,
+    "first due job must be early",
+  )?;
+  check(
+    due_first[1].job_id == job_early,
+    "second due job must be shared_b at 120",
+  )?;
 
   let due_all = store
     .poll_due(200, 10)
     .await
     .map_err(|e| format!("poll_due(200, 10) failed: {e}").into_boxed_str())?;
-  check(due_all.len() == 4, "disabled job must be excluded from poll_due")?;
+  check(
+    due_all.len() == 4,
+    "disabled job must be excluded from poll_due",
+  )?;
   check(due_all[3].job_id == job_late, "fourth due job must be late")?;
 
   // claim_due moves early job from 100 -> 300 and creates Running row.
@@ -143,7 +148,10 @@ pub async fn verify_cron_store<S: CronStore>(
     })
     .await
     .map_err(|e| format!("competing claim_due failed: {e}").into_boxed_str())?;
-  check(dup_claim.is_none(), "competing claim during active lease must return None")?;
+  check(
+    dup_claim.is_none(),
+    "competing claim during active lease must return None",
+  )?;
 
   let after_adv = store
     .get_job(tenant_a, job_early)
@@ -283,7 +291,10 @@ pub async fn verify_cron_store<S: CronStore>(
     .get_job(tenant_a, job_early)
     .await
     .map_err(|e| format!("get_job after remove failed: {e}").into_boxed_str())?;
-  check(missing.is_none(), "removed job must not be returned by get_job")?;
+  check(
+    missing.is_none(),
+    "removed job must not be returned by get_job",
+  )?;
 
   let _ = store.remove_job(tenant_a, job_late).await;
   let _ = store.remove_job(tenant_a, job_disabled).await;
@@ -375,7 +386,10 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
     .await
     .map_err(|e| format!("node 2 takeover failed: {e}").into_boxed_str())?
     .ok_or_else(|| Box::<str>::from("node 2 takeover must succeed"))?;
-  check(claim_node2.claim_gen == 2, "takeover must increment claim_gen")?;
+  check(
+    claim_node2.claim_gen == 2,
+    "takeover must increment claim_gen",
+  )?;
   check(claim_node2.attempt == 2, "takeover must increment attempt")?;
   check(
     claim_node2.owner_node == NodeId::new(2),
@@ -553,7 +567,9 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
   store
     .complete_run(&claim_c, 176, CronRunStatus::Succeeded, None)
     .await
-    .map_err(|e| format!("in-flight complete_run(c) after remove must succeed: {e}").into_boxed_str())?;
+    .map_err(|e| {
+      format!("in-flight complete_run(c) after remove must succeed: {e}").into_boxed_str()
+    })?;
 
   // After all leases expire, limit=1 polling must retire orphan A and return B within two polls.
   let mut saw_b = false;
@@ -563,7 +579,10 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       .await
       .map_err(|e| format!("poll_expired_run failed: {e}").into_boxed_str())?;
     if let Some(rec) = batch.first() {
-      check(rec.job_id == job_b, "orphan A must not be returned as takeable")?;
+      check(
+        rec.job_id == job_b,
+        "orphan A must not be returned as takeable",
+      )?;
       saw_b = true;
       let takeover_b = store
         .claim_due(CronClaimReq {
@@ -586,7 +605,10 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       break;
     }
   }
-  check(saw_b, "live expired job B must be yielded within 2 polls of limit=1")?;
+  check(
+    saw_b,
+    "live expired job B must be yielded within 2 polls of limit=1",
+  )?;
 
   let third = store
     .poll_expired_run(190_000, 10)

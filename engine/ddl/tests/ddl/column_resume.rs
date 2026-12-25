@@ -55,7 +55,9 @@ fn add_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
       .await
       .err()
       .ok_or("expected conflict when resuming without durable job id")?;
-    assert!(unowned_err.to_string().contains("unpublished") || unowned_err.to_string().contains("job"));
+    assert!(
+      unowned_err.to_string().contains("unpublished") || unowned_err.to_string().contains("job")
+    );
 
     // Persisting the owning durable job allows explicit task-id resumption
     // reading only the job's own parameters.

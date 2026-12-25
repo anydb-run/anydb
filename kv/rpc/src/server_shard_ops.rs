@@ -43,17 +43,18 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
       item_li,
     };
     let _now_ms = self.live_now_ms()?;
-    let observed = participant_prepare_with_guard(&engine, self.clock()?, prep_req, |sorted_items| {
-      let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
-      for item in sorted_items {
-        self
-          .pess_locks
-          .check_write_conflict(shard, txn_id, &item.key, lease_epoch)?;
-      }
-      Ok(())
-    })
-    .await
-    .map_err(map_kv_to_rpc_err)?;
+    let observed =
+      participant_prepare_with_guard(&engine, self.clock()?, prep_req, |sorted_items| {
+        let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
+        for item in sorted_items {
+          self
+            .pess_locks
+            .check_write_conflict(shard, txn_id, &item.key, lease_epoch)?;
+        }
+        Ok(())
+      })
+      .await
+      .map_err(map_kv_to_rpc_err)?;
     Ok(KvTxnPrepareResp {
       observed_ms: observed.physical_ms,
       observed_log: observed.logical,
@@ -160,7 +161,10 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
           wait,
           lease_ttl_ms: Some(req.lease_ttl_ms),
         };
-        match self.pess_locks.try_acquire_key(&ctx, existing_waiter, lease_epoch) {
+        match self
+          .pess_locks
+          .try_acquire_key(&ctx, existing_waiter, lease_epoch)
+        {
           PessTryAcquire::Granted(prev_mode) => {
             if let Some(wg) = waiter_guard.take() {
               wg.disarm();

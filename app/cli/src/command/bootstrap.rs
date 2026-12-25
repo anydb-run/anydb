@@ -1,27 +1,25 @@
 //! Idempotent cluster initialization (`anydb init`) and local `0600` UDS root
 //! credential recovery (`anydb recover-root`).
 
+#[cfg(unix)]
+use std::os::unix::{
+  fs::{FileTypeExt, MetadataExt},
+  net::UnixStream,
+};
 use std::{
   fs,
   io::{BufRead, BufReader, Write},
   path::Path,
 };
 
-#[cfg(unix)]
-use std::os::unix::{
-  fs::{FileTypeExt, MetadataExt},
-  net::UnixStream,
-};
-
 use anydb_spi_type::EngineMask;
 use clap_args::clap::ArgMatches;
 
-use super::write_set;
 pub use super::admin_uds_proto::{
   AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, DEFAULT_ADMIN_SOCKET,
   recover_signing_message, sign_recover_request, verify_recover_signature,
 };
-use super::admin_uds_proto::clean_node_private_key;
+use super::{admin_uds_proto::clean_node_private_key, write_set};
 use crate::{
   cfg::GlobalCfg,
   error::{Error, Result},
@@ -79,12 +77,8 @@ fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
     }
   }
   let raw = fs::read(path)?;
-  clean_node_private_key(raw).ok_or_else(|| {
-    Error::Invalid(format!(
-      "node private key `{}` is empty",
-      path.display()
-    ))
-  })
+  clean_node_private_key(raw)
+    .ok_or_else(|| Error::Invalid(format!("node private key `{}` is empty", path.display())))
 }
 
 #[cfg(unix)]
@@ -144,11 +138,13 @@ pub fn run_init<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
     )));
   }
   let engine_mask = EngineMask::ALL.raw();
-  let resp = exchange_uds(Path::new(socket_path), |_challenge| Ok(AdminUdsRequest::Init {
-    admin_user: admin_user.clone(),
-    password,
-    engine_mask,
-  }))?;
+  let resp = exchange_uds(Path::new(socket_path), |_challenge| {
+    Ok(AdminUdsRequest::Init {
+      admin_user: admin_user.clone(),
+      password,
+      engine_mask,
+    })
+  })?;
   if !resp.ok {
     return Err(Error::Invalid(resp.message));
   }

@@ -5,8 +5,10 @@ mod support;
 use std::time::Duration;
 
 use anydb_base::TimeoutBudget;
-use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
-use anydb_pg_engine::cluster::{EmbedCancelListener, EmbedNotifyListener};
+use anydb_pg_engine::{
+  cdc_feed::BackgroundCdcFeed,
+  cluster::{EmbedCancelListener, EmbedNotifyListener},
+};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};

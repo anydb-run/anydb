@@ -1,8 +1,6 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
-use anydb_spi_rel::{
-  DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema,
-};
+use anydb_spi_rel::{DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
 
@@ -112,7 +110,12 @@ impl RelState {
       .cloned()
   }
 
-  pub fn check_autoid_budget(&mut self, table: TableId, col: ColId, budget: u32) -> RelResult<IdRange> {
+  pub fn check_autoid_budget(
+    &mut self,
+    table: TableId,
+    col: ColId,
+    budget: u32,
+  ) -> RelResult<IdRange> {
     let slot = self.autoid_map.entry((table, col)).or_insert(AutoIdSlot {
       next: 1,
       cap: i64::MAX,

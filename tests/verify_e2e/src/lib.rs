@@ -12,9 +12,9 @@ use std::{
 
 use anydb_base::{PgDiag, TimeoutBudget};
 use anydb_catalog::table_prefix_with;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, Error as EngineError};
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_spi_kv::KvStore;
 use hio::{MockRuntime, current_net_core, tcp::TcpStream};
 use hio_sync::AbortSource;
 

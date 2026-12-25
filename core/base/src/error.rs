@@ -243,7 +243,9 @@ pub fn kv_err_to_base(err: KvErr) -> Error {
     KvErr::LockTimeout => Error::Timeout(TimeoutKind::Lock),
     KvErr::KeyTooLarge | KvErr::InvalidRange => Error::KeyRange("invalid kv key or range"),
     KvErr::StaleEpoch { .. } => Error::Io(io::Error::other("stale storage epoch")),
-    KvErr::Unavailable(msg) | KvErr::Internal(msg) => Error::Io(io::Error::other(msg.into_string())),
+    KvErr::Unavailable(msg) | KvErr::Internal(msg) => {
+      Error::Io(io::Error::other(msg.into_string()))
+    }
     other => Error::Io(io::Error::other(other.to_string())),
   }
 }

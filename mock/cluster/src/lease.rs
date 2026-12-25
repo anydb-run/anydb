@@ -122,10 +122,7 @@ impl MemLeaseClient {
     Ok(())
   }
 
-  fn validate_grant(
-    st: &mut AuthorityState,
-    grant: LeaseGrant,
-  ) -> DriverResult<&mut LeaseGrant> {
+  fn validate_grant(st: &mut AuthorityState, grant: LeaseGrant) -> DriverResult<&mut LeaseGrant> {
     let cur = st
       .lease_map
       .get_mut(&grant.shard)

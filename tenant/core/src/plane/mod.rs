@@ -6,8 +6,6 @@ mod cdc;
 mod query;
 mod retire;
 
-pub(crate) use cdc::retired_gate;
-
 use core::cell::{Cell, RefCell};
 use std::{
   rc::Rc,
@@ -25,6 +23,7 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::MAX_TENANT_DEPTH;
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
+pub(crate) use cdc::retired_gate;
 
 use crate::{
   cache::{BoundedCache, DEFAULT_CACHE_CAP},
@@ -80,7 +79,10 @@ pub(crate) fn push_unique_fence<S: KvStore>(
   key: &[u8],
 ) -> Result<()> {
   let fence = store.shard_fence(key)?;
-  if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+  if !fence_li
+    .iter()
+    .any(|existing| existing.shard == fence.shard)
+  {
     fence_li.push(fence);
   }
   Ok(())
@@ -233,7 +235,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.rel.kv()
   }
 
-  pub(crate) async fn begin_rel(&self, tenant_id: TenantId, table: anydb_spi_type::TableId) -> Result<KvRelTxn<S>> {
+  pub(crate) async fn begin_rel(
+    &self,
+    tenant_id: TenantId,
+    table: anydb_spi_type::TableId,
+  ) -> Result<KvRelTxn<S>> {
     Ok(
       self
         .rel
@@ -242,7 +248,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     )
   }
 
-  pub(crate) async fn fetch_tenant_uncached(&self, tenant_id: TenantId) -> Result<Option<TenantMeta>> {
+  pub(crate) async fn fetch_tenant_uncached(
+    &self,
+    tenant_id: TenantId,
+  ) -> Result<Option<TenantMeta>> {
     let txn = self.begin_rel(tenant_id, TenantRow::TABLE).await?;
     let row = TenantRow::get(
       &txn,
@@ -282,7 +291,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Resolves a route slug to its owning tenant identifier via `global_route`.
   pub async fn resolve_route_slug(&self, slug: &str) -> Result<Option<TenantId>> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    let txn = self
+      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+      .await?;
     let row = GlobalRouteRow::get(
       &txn,
       &GlobalRouteRowKey {
@@ -468,20 +479,39 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Suspends or resumes one tenant subtree with O(1) gate write propagation.
-  pub async fn set_suspended(&self, caller: TenantId, target: TenantId, suspended: bool) -> Result<TenantMeta> {
+  pub async fn set_suspended(
+    &self,
+    caller: TenantId,
+    target: TenantId,
+    suspended: bool,
+  ) -> Result<TenantMeta> {
     if target.is_root() && suspended {
       return Err(Error::PermissionDenied);
     }
-    self.mutate_tenant(caller, target, |meta| meta.suspended = suspended).await
+    self
+      .mutate_tenant(caller, target, |meta| meta.suspended = suspended)
+      .await
   }
 
   /// Tenant subtree re-parenting (`ALTER TENANT ... SET PARENT`) is rejected cleanly.
-  pub async fn move_tenant(&self, _caller: TenantId, _target: TenantId, _new_parent: TenantId) -> Result<()> {
-    Err(Error::Unsupported("tenant ancestor paths are immutable; subtree move is not allowed"))
+  pub async fn move_tenant(
+    &self,
+    _caller: TenantId,
+    _target: TenantId,
+    _new_parent: TenantId,
+  ) -> Result<()> {
+    Err(Error::Unsupported(
+      "tenant ancestor paths are immutable; subtree move is not allowed",
+    ))
   }
 
   /// Atomically mutates tenant metadata inside a single read-write transaction and updates this core's gate slot.
-  pub async fn mutate_tenant<F>(&self, caller: TenantId, target: TenantId, mutate: F) -> Result<TenantMeta>
+  pub async fn mutate_tenant<F>(
+    &self,
+    caller: TenantId,
+    target: TenantId,
+    mutate: F,
+  ) -> Result<TenantMeta>
   where
     F: FnOnce(&mut TenantMeta),
   {
@@ -513,7 +543,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
       Err(err) => return Err(Error::from(err)),
     }
-    let _ = self.meta_cache.borrow_mut().insert(target.get(), meta.clone());
+    let _ = self
+      .meta_cache
+      .borrow_mut()
+      .insert(target.get(), meta.clone());
     let cached_slot = self.gate_cache.borrow_mut().get(target.get()).cloned();
     if let Some(slot) = cached_slot
       && slot.is_valid()
@@ -549,7 +582,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Allocates one globally monotonic identifier from `global_alloc` (table 250).
   pub async fn alloc_global_u8(&self, category: u8) -> Result<u64> {
-    let mut txn = self.begin_rel(TenantId::ROOT, GlobalAllocRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(TenantId::ROOT, GlobalAllocRow::TABLE)
+      .await?;
     let key = GlobalAllocRowKey { category };
     let next = match GlobalAllocRow::get(&txn, &key).await? {
       Some(row) => row.next_id.max(1),

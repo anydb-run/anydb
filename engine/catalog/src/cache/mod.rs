@@ -564,11 +564,10 @@ impl CatalogCache {
   pub fn remove_table_id(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) -> usize {
     self.fence_scope(FenceScope::Table(org_id.get(), db_id.get(), table_id.get()));
     self.forget_name_all_of_table(org_id.get(), db_id.get(), table_id.get());
-    let keys =
-      self
-        .entry_idx
-        .borrow_mut()
-        .take_table(org_id.get(), db_id.get(), table_id.get());
+    let keys = self
+      .entry_idx
+      .borrow_mut()
+      .take_table(org_id.get(), db_id.get(), table_id.get());
     self.remove_indexed_entries(keys)
   }
 

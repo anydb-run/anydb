@@ -16,10 +16,10 @@ use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::{EngineId, Epoch, TenantId};
 use anydb_spi_worker::{
   BundleLoader, EmailBinding, EmailBlobRef, EngineStats, FetchHost, FnPath, InboundEmailAction,
-  ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
-  OutboundEmailReq, OutboundEmailRes, ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta,
-  SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine,
-  WorkerHost, WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
+  ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt, OutboundEmailReq,
+  OutboundEmailRes, ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow,
+  SqlStmt, SqlTx, SqlVal, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerHost,
+  WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
 use hlc_clock::HlcTs;
 
@@ -95,12 +95,7 @@ impl ObjHost for MemObjHost {
     }))
   }
 
-  async fn put(
-    &self,
-    key: &str,
-    data: &[u8],
-    opt: ObjPutOpt,
-  ) -> WorkerResult<Option<ObjMeta>> {
+  async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
     let mut map = self.map.borrow_mut();
     if matches!(opt.cond.match_cond, PutMatch::IfAbsent) && map.contains_key(key) {
       return Ok(None);
@@ -246,23 +241,41 @@ fn noop_worker_stubs_pass_reject_and_fail_allow_conformance() {
   block_on(async {
     let host = NoopWorkerHost;
     conformance::verify_fetch_host_reject(&host).await.unwrap();
-    conformance::verify_obj_host_reject(&NoopObjHost).await.unwrap();
-    conformance::verify_sql_host_reject(&NoopSqlHost).await.unwrap();
+    conformance::verify_obj_host_reject(&NoopObjHost)
+      .await
+      .unwrap();
+    conformance::verify_sql_host_reject(&NoopSqlHost)
+      .await
+      .unwrap();
     conformance::verify_email_binding_reject(&NoopEmailBinding)
       .await
       .unwrap();
-    conformance::verify_email_binding_reject(&host).await.unwrap();
+    conformance::verify_email_binding_reject(&host)
+      .await
+      .unwrap();
 
     // Always-deny stubs must NEVER pass allow-mode conformance suites.
     assert!(conformance::verify_fetch_host_allow(&host).await.is_err());
-    assert!(conformance::verify_obj_host_allow(&NoopObjHost).await.is_err());
-    assert!(conformance::verify_sql_host_allow(&NoopSqlHost).await.is_err());
+    assert!(
+      conformance::verify_obj_host_allow(&NoopObjHost)
+        .await
+        .is_err()
+    );
+    assert!(
+      conformance::verify_sql_host_allow(&NoopSqlHost)
+        .await
+        .is_err()
+    );
     assert!(
       conformance::verify_email_binding_allow(&NoopEmailBinding)
         .await
         .is_err()
     );
-    assert!(conformance::verify_email_binding_allow(&host).await.is_err());
+    assert!(
+      conformance::verify_email_binding_allow(&host)
+        .await
+        .is_err()
+    );
   });
 }
 
@@ -289,18 +302,34 @@ fn happy_path_worker_hosts_pass_allow_and_reject_empty_sql_conformance() {
   }
 
   block_on(async {
-    conformance::verify_fetch_host_allow(&OkFetchHost).await.unwrap();
+    conformance::verify_fetch_host_allow(&OkFetchHost)
+      .await
+      .unwrap();
     let obj = MemObjHost::default();
     conformance::verify_obj_host_allow(&obj).await.unwrap();
-    conformance::verify_sql_host_allow(&OkSqlHost).await.unwrap();
+    conformance::verify_sql_host_allow(&OkSqlHost)
+      .await
+      .unwrap();
     conformance::verify_email_binding_allow(&OkEmailBinding)
       .await
       .unwrap();
 
     // Happy-path hosts must fail reject-mode checks, and empty SELECT 1 fails allow-mode.
-    assert!(conformance::verify_fetch_host_reject(&OkFetchHost).await.is_err());
-    assert!(conformance::verify_sql_host_reject(&OkSqlHost).await.is_err());
-    assert!(conformance::verify_sql_host_allow(&EmptySqlHost).await.is_err());
+    assert!(
+      conformance::verify_fetch_host_reject(&OkFetchHost)
+        .await
+        .is_err()
+    );
+    assert!(
+      conformance::verify_sql_host_reject(&OkSqlHost)
+        .await
+        .is_err()
+    );
+    assert!(
+      conformance::verify_sql_host_allow(&EmptySqlHost)
+        .await
+        .is_err()
+    );
     assert!(
       conformance::verify_email_binding_reject(&OkEmailBinding)
         .await
@@ -362,7 +391,10 @@ impl WorkerEngine for DummyEngine {
     host: &H,
   ) -> WorkerResult<()> {
     self.calls += 1;
-    let _ = host.sql_binding("OPS")?.query_all(&SqlStmt::new("SELECT 1")).await;
+    let _ = host
+      .sql_binding("OPS")?
+      .query_all(&SqlStmt::new("SELECT 1"))
+      .await;
     Ok(())
   }
 

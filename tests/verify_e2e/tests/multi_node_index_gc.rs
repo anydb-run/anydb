@@ -5,10 +5,10 @@ mod support;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget};
-use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_catalog::{GcLease, gc_lease_key};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{SafePointPlane, SafePointSet};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_verify_e2e::{TestResult, message, mock_runtime};
 use support::{NodeSet, exec, on_test_stack, scalar};
 

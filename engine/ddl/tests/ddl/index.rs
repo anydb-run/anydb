@@ -520,7 +520,13 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
-    let safe = advance_gc(&cluster, &codec, task_li[0].drop_ts.saturating_sub(1), &abort).await?;
+    let safe = advance_gc(
+      &cluster,
+      &codec,
+      task_li[0].drop_ts.saturating_sub(1),
+      &abort,
+    )
+    .await?;
     let mut queue = GcQueue::new();
     assert_eq!(
       queue

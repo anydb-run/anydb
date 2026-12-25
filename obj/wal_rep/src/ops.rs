@@ -200,7 +200,10 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     .await
   }
 
-  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> ObjResult<anydb_spi_obj::ListPage> {
     Box::pin(self.list_page_impl(req)).await
   }
 

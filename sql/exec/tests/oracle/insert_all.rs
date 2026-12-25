@@ -5,13 +5,13 @@
 //! `condition IS DISTINCT FROM TRUE`, which this test exercises end to end.
 
 use std::{cell::RefCell, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{DataRow, ExecContext, LeafBuilder, PhysExec, ValuesExec, compile};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
   PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -155,7 +155,8 @@ fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
       ],
     }));
     let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       out.extend(chunk.row_iter());

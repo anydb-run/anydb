@@ -3,9 +3,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{
-  ColId, DatabaseId, KeyRange, OrgId, SchemaId, SqlType, TableId, TierPolicy,
-};
+use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{

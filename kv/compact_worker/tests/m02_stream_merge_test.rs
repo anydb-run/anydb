@@ -13,9 +13,7 @@ use anydb_kv_format::{
   SstFooter, SstIndexRef,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{
-  CompactScheduler, CompactionManifestFence, SstId,
-};
+use anydb_spi_compact::{CompactScheduler, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
@@ -127,7 +125,11 @@ fn m02_eight_way_streaming_kv_format_merge_and_canonical_paths() {
       let id = SstId(way);
       input_ids.push(id);
       obj
-        .put(&sst_obj_key(scope, id).unwrap(), &built.bytes, PutCond::if_absent())
+        .put(
+          &sst_obj_key(scope, id).unwrap(),
+          &built.bytes,
+          PutCond::if_absent(),
+        )
         .await
         .unwrap();
     }
@@ -199,8 +201,8 @@ fn m02_eight_way_streaming_kv_format_merge_and_canonical_paths() {
     let mut kv_fmt_rows = Vec::new();
     for bi in 0..index.len() {
       let idx_entry = index.get(bi).unwrap();
-      let blk_slice = &mid_raw.data
-        [idx_entry.handle.off as usize..idx_entry.handle.off as usize + idx_entry.handle.len as usize];
+      let blk_slice = &mid_raw.data[idx_entry.handle.off as usize
+        ..idx_entry.handle.off as usize + idx_entry.handle.len as usize];
       let blk = DataBlock::decode(blk_slice).unwrap();
       for row in blk.entry_li().unwrap() {
         let v = match row.kind {

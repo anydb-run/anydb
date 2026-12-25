@@ -30,7 +30,13 @@ fn platform_identity(org_id: u64) -> AdminIdentity {
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    10,
+    false,
+    CAP_TENANT_ADMIN.union(CAP_VIEW),
+    false,
+  )
 }
 
 #[test]
@@ -56,26 +62,40 @@ fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdEr
     }
 
     assert!(matches!(
-      plane.get_frozen_org(&tenant, "shared", org_b, budget()).await,
+      plane
+        .get_frozen_org(&tenant, "shared", org_b, budget())
+        .await,
       Err(Error::Forbidden("cross-organization access denied"))
     ));
 
     let scan_before = trace.scan_call_cnt();
     assert_eq!(
-      plane.get_frozen_org(&plat, "shared", org_a, budget()).await?,
+      plane
+        .get_frozen_org(&plat, "shared", org_a, budget())
+        .await?,
       Some(org_a.get())
     );
     assert_eq!(
-      plane.get_frozen_org(&tenant, "shared", org_a, budget()).await?,
+      plane
+        .get_frozen_org(&tenant, "shared", org_a, budget())
+        .await?,
       Some(org_a.get())
     );
-    assert!(plane.unfreeze_account(&plat, "shared", org_a, budget()).await?);
+    assert!(
+      plane
+        .unfreeze_account(&plat, "shared", org_a, budget())
+        .await?
+    );
     assert_eq!(
-      plane.get_frozen_org(&plat, "shared", org_a, budget()).await?,
+      plane
+        .get_frozen_org(&plat, "shared", org_a, budget())
+        .await?,
       None
     );
     assert_eq!(
-      plane.get_frozen_org(&plat, "shared", org_b, budget()).await?,
+      plane
+        .get_frozen_org(&plat, "shared", org_b, budget())
+        .await?,
       Some(org_b.get())
     );
     assert_eq!(
@@ -83,9 +103,15 @@ fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdEr
       0,
       "tenant-scoped freeze lookup and unfreeze must use index point reads without scanning"
     );
-    assert!(!plane.unfreeze_account(&plat, "shared", org_a, budget()).await?);
+    assert!(
+      !plane
+        .unfreeze_account(&plat, "shared", org_a, budget())
+        .await?
+    );
     assert_eq!(
-      plane.get_frozen_org(&plat, "shared", org_b, budget()).await?,
+      plane
+        .get_frozen_org(&plat, "shared", org_b, budget())
+        .await?,
       Some(org_b.get())
     );
     Ok::<(), Box<dyn StdError>>(())

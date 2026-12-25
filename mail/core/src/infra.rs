@@ -203,9 +203,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<()> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
-    let mut txn = self
-      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
-      .await?;
+    let mut txn = self.begin_for(tenant_id, IpPoolMemberRecord::TABLE).await?;
     IpPoolMemberRecord::put(&mut txn, &row).await?;
     txn.commit().await?;
     Ok(())
@@ -220,9 +218,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     family_u8: u8,
     addr_key: &[u8],
   ) -> Result<Option<IpPoolMemberRecord>> {
-    let txn = self
-      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
-      .await?;
+    let txn = self.begin_for(tenant_id, IpPoolMemberRecord::TABLE).await?;
     let key = IpPoolMemberRecordKey {
       tenant_id: tenant_id.get(),
       pool_id,
@@ -239,9 +235,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     pool_id: Option<u64>,
   ) -> Result<Vec<IpPoolMemberRecord>> {
-    let txn = self
-      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
-      .await?;
+    let txn = self.begin_for(tenant_id, IpPoolMemberRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let rows = self
       .scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard)

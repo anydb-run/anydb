@@ -91,7 +91,11 @@ fn push_agg_item(
   Ok(plan.push_agg_ref(item)?)
 }
 
-fn push_sub_const(plan: &mut PlanIr, col_expr: ExprId, rhs: i32) -> Result<ExprId, Box<dyn error::Error>> {
+fn push_sub_const(
+  plan: &mut PlanIr,
+  col_expr: ExprId,
+  rhs: i32,
+) -> Result<ExprId, Box<dyn error::Error>> {
   let c = plan.push_expr(ExprNode::Int4(rhs), ty(SqlType::Int4))?;
   Ok(plan.push_expr(
     ExprNode::Binary {
@@ -305,7 +309,11 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
     },
   );
   assert!(err.is_err());
-  let msg = err.err().map(|e| e.to_string()).unwrap_or_default().to_ascii_lowercase();
+  let msg = err
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default()
+    .to_ascii_lowercase();
   assert!(
     msg.contains("out of range") || msg.contains("overflow"),
     "unexpected overflow error message: {msg}"
@@ -381,9 +389,21 @@ fn inlined_project_shifted_slot_and_count_distinct_work() -> TestResult {
       scan_id: scan,
       layout,
       rows: vec![
-        vec![OwnedDatum::Uint8(2), OwnedDatum::Int4(10), OwnedDatum::Int8(7)],
-        vec![OwnedDatum::Uint8(3), OwnedDatum::Int4(10), OwnedDatum::Int8(7)],
-        vec![OwnedDatum::Uint8(1), OwnedDatum::Int4(10), OwnedDatum::Int8(8)],
+        vec![
+          OwnedDatum::Uint8(2),
+          OwnedDatum::Int4(10),
+          OwnedDatum::Int8(7),
+        ],
+        vec![
+          OwnedDatum::Uint8(3),
+          OwnedDatum::Int4(10),
+          OwnedDatum::Int8(7),
+        ],
+        vec![
+          OwnedDatum::Uint8(1),
+          OwnedDatum::Int4(10),
+          OwnedDatum::Int8(8),
+        ],
         vec![OwnedDatum::Uint8(1), OwnedDatum::Int4(10), OwnedDatum::Null],
       ],
     },

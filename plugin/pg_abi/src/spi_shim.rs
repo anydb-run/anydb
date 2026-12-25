@@ -1,7 +1,5 @@
 //! PostgreSQL Server Programming Interface (`SPI_connect`, `SPI_execute`, `SPI_getvalue`) shims.
 
-use std::time::Instant;
-
 use core::{
   cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
@@ -11,16 +9,15 @@ use core::{
   result::Result as StdResult,
   str::from_utf8,
 };
+use std::time::Instant;
 
 use anydb_plugin_core::{
-  PluginAbort,
-  err_sqlstate,
-  jsonb::jsonb_to_string,
-  sqlstate::SQLSTATE_INTERNAL_ERROR,
+  PluginAbort, err_sqlstate, jsonb::jsonb_to_string, sqlstate::SQLSTATE_INTERNAL_ERROR,
 };
 use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
 
+pub use crate::spi_status::spi_result_code_string;
 use crate::{
   abi_type::{PgDatum, PgOid},
   error::AbiError,
@@ -40,8 +37,6 @@ use crate::{
   },
   varlena::owned_to_pg_datum,
 };
-
-pub use crate::spi_status::spi_result_code_string;
 
 unsafe extern "C" {
   fn anydb_abi_set_spi_state(processed: u64, tuptable: *mut c_void, result: c_int);

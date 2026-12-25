@@ -10,10 +10,8 @@
 use core::result::Result as CoreResult;
 use std::borrow::Cow;
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
-  arity_err,
-  plugin_err,
+  arity_err, plugin_err,
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
@@ -21,21 +19,14 @@ use anydb_plugin_core::{
   },
 };
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginGucDef,
-  PluginHost,
-  PluginIndexAmDef,
-  PluginManifest,
-  PluginOpDef,
-  PluginScalarDispatch,
-  PluginTypeDef,
-  PluginResult,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost,
+  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch, PluginTypeDef,
   ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_tuple::{Error, VectorFloat32Ref};
+
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// Minimum accepted element count; pgvector rejects empty vectors.
 const MIN_DIM: usize = 1;
@@ -143,7 +134,11 @@ const VEC_GUC_LI: &[PluginGucDef] = &[
     "1",
     "Sets the multiplier for the scanned tuples in iterative scans.",
   ),
-  PluginGucDef::static_def("ivfflat.probes", "1", "Sets the number of probes for search."),
+  PluginGucDef::static_def(
+    "ivfflat.probes",
+    "1",
+    "Sets the number of probes for search.",
+  ),
   PluginGucDef::static_def(
     "ivfflat.iterative_scan",
     "off",
@@ -397,7 +392,10 @@ fn fn_l2_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginRes
   metric(arg_li, "l2_distance", |a, b| a.l2_distance(b))
 }
 
-fn fn_cosine_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_cosine_distance(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   metric(arg_li, "cosine_distance", |a, b| a.cosine_distance(b))
 }
 
@@ -501,7 +499,10 @@ fn fn_subvector(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   Ok(OwnedDatum::Vector(value[from..to].to_vec().into()))
 }
 
-fn fn_binary_quantize(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_binary_quantize(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("binary_quantize", arg_li.len()));
   };

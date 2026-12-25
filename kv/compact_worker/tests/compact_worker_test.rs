@@ -6,8 +6,7 @@ use std::{
 use anydb_kv_compact_sched::{CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta};
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst,
-  sst_obj_key,
+  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst, sst_obj_key,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
@@ -494,8 +493,18 @@ fn if104_stale_compacted_job_does_not_block_newer_baseline_and_leaves_gc_protect
       .unwrap();
     assert_eq!(sweep.deleted_sst_li, vec![SstId(11)]);
     assert_eq!(sweep.kept_cnt, 1);
-    assert!(obj.head(&sst_obj_key(scope, SstId(11)).unwrap()).await.is_err());
-    assert!(obj.head(&sst_obj_key(scope, SstId(12)).unwrap()).await.is_ok());
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(11)).unwrap())
+        .await
+        .is_err()
+    );
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(12)).unwrap())
+        .await
+        .is_ok()
+    );
     let _ = job_a;
   });
 }
@@ -518,7 +527,9 @@ impl FaultyWritebackObj {
 impl ObjStore for FaultyWritebackObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if key.as_str().starts_with("compactions/") && self.fail_compactions_put.replace(false) {
-      return Err(ObjErr::Backend("simulated metadata writeback failure".into()));
+      return Err(ObjErr::Backend(
+        "simulated metadata writeback failure".into(),
+      ));
     }
     self.inner.put(key, data, cond).await
   }
@@ -683,7 +694,12 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       .unwrap();
     assert!(pre_catchup_gc.deleted_sst_li.is_empty());
     assert_eq!(pre_catchup_gc.kept_cnt, 1);
-    assert!(obj.head(&sst_obj_key(scope, SstId(20)).unwrap()).await.is_ok());
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(20)).unwrap())
+        .await
+        .is_ok()
+    );
 
     // Round 2 catches up metadata idempotently without re-advancing manifest or discarding job_p.
     let mv = Rc::clone(&ext_manifest_ver);

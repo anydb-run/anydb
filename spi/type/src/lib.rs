@@ -34,6 +34,6 @@ pub use path::{normalize_fn_module_path, validate_fn_module_path};
 pub use row::{CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch};
 pub use sql_type::SqlType;
 pub use value::{
-  ArrayRef, CompactI128, CompactU128, Datum, DecimalRef, InetAddr, JsonbRef, OwnedArray, OwnedDatum,
-  OwnedDecimal, OwnedJsonb, SqlInterval, UuidBytes, timetz_cmp,
+  ArrayRef, CompactI128, CompactU128, Datum, DecimalRef, InetAddr, JsonbRef, OwnedArray,
+  OwnedDatum, OwnedDecimal, OwnedJsonb, SqlInterval, UuidBytes, timetz_cmp,
 };

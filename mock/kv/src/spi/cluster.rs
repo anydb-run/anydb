@@ -3,9 +3,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_kv::{
-  CdcCursor, CdcEvent, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond,
-  WriteItem, WriteOp,
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 use hlc_clock::HlcTs;
@@ -98,8 +98,8 @@ impl MockKvCluster {
       return Ok(existing.clone());
     }
     let raw_id = inner.next_id;
-    let id = KeyspaceId::new(raw_id)
-      .map_err(|e| KvErr::Internal(e.to_string().into_boxed_str()))?;
+    let id =
+      KeyspaceId::new(raw_id).map_err(|e| KvErr::Internal(e.to_string().into_boxed_str()))?;
     inner.next_id = raw_id.saturating_add(1);
     let codec = KeyspaceCodec::new(id, name);
     inner.codec_map.insert(name.to_owned(), codec.clone());
@@ -132,7 +132,11 @@ impl MockKvCluster {
   }
 
   /// Registers (if needed) and returns a scoped store view for one `KeyspaceSlot`.
-  pub fn scoped_slot(&self, layout: &KeyspaceLayout, slot: KeyspaceSlot) -> KvResult<ScopedMemKvStore> {
+  pub fn scoped_slot(
+    &self,
+    layout: &KeyspaceLayout,
+    slot: KeyspaceSlot,
+  ) -> KvResult<ScopedMemKvStore> {
     let name = layout.name_for(slot);
     self.scoped_by_name(&name)
   }
@@ -464,49 +468,10 @@ impl CdcSource for ScopedMemKvStore {
     limit: usize,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CdcPage> {
-    if limit == 0 {
-      return Ok(CdcPage {
-        event_li: Vec::new(),
-        next_cursor: after,
-        has_more: false,
-      });
-    }
-    let chunk_cap = limit.clamp(1, 256);
-    let mut cursor = after;
-    let mut event_li = Vec::new();
-    loop {
-      let page = self.store.poll_cdc(cursor, chunk_cap, deadline).await?;
-      for (idx, ev) in page.event_li.iter().enumerate() {
-        if let Some(logical) = self.codec.try_strip_key(&ev.key) {
-          event_li.push(CdcEvent {
-            commit_ts: ev.commit_ts,
-            seq: ev.seq,
-            txn_source: ev.txn_source,
-            op: ev.op,
-            key: logical.to_vec(),
-            val: ev.val.clone(),
-          });
-          if event_li.len() >= limit {
-            let rest_has = page.has_more
-              || page.event_li[idx + 1..]
-                .iter()
-                .any(|rem| self.codec.try_strip_key(&rem.key).is_some());
-            return Ok(CdcPage {
-              event_li,
-              next_cursor: ev.cursor(),
-              has_more: rest_has,
-            });
-          }
-        }
-      }
-      cursor = page.next_cursor;
-      if !page.has_more {
-        return Ok(CdcPage {
-          event_li,
-          next_cursor: cursor,
-          has_more: false,
-        });
-      }
-    }
+    self
+      .store
+      .poll_cdc_with_filter(after, limit, deadline, |key| {
+        self.codec.try_strip_key(key).map(<[u8]>::to_vec)
+      })
   }
 }

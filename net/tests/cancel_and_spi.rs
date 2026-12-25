@@ -262,11 +262,7 @@ impl ProtocolServerSpi for NonPgSpiServer {
     }
   }
 
-  async fn resume(
-    &self,
-    idle: SpiResumedConn<Self>,
-    _abort: AbortToken,
-  ) -> NetResult<Self::Conn> {
+  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     match idle.tls {
       IdleTls::Plain => Ok(NonPgConn::TcpPlain(idle.io)),
@@ -506,8 +502,8 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
     .map_err(|_| io::Error::other("cert gen"))?;
   let cert_der = cert.der().to_vec();
   let key_der = signing_key.serialize_der();
-  let slot = TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der))
-    .map_err(io::Error::other)?;
+  let slot =
+    TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der)).map_err(io::Error::other)?;
   let acceptor = slot.get();
 
   let mut root = RootCertStore::empty();

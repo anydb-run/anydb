@@ -9,15 +9,11 @@ use core::{
 use std::{thread::sleep, time::Instant};
 
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, ProtoErr};
-use anydb_spi_tenant::{
-  CapMask, EventInput, EventScope, TriggerCtx, sys_table_id,
-};
+use anydb_spi_tenant::{CapMask, EventInput, EventScope, TriggerCtx, sys_table_id};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, RuleArgs, TenantPlane, validate_trigger_rule_row};
 
-use crate::helpers::{
-  HookKvStore, TestSink, block_on, join2, outbox_envelopes, session,
-};
+use crate::helpers::{HookKvStore, TestSink, block_on, join2, outbox_envelopes, session};
 
 #[test]
 fn if60_cdc_cursor_and_last_sync_do_not_advance_on_error_or_cancel() {
@@ -46,7 +42,10 @@ fn if60_cdc_cursor_and_last_sync_do_not_advance_on_error_or_cancel() {
 
     // Produce two tenant CDC changes before remote polls next:
     // t1 suspended = true, t2 rule registration (which updates t2 metadata row).
-    let _ = hot.set_suspended(TenantId::ROOT, t1, true).await.expect("freeze t1");
+    let _ = hot
+      .set_suspended(TenantId::ROOT, t1, true)
+      .await
+      .expect("freeze t1");
     hot
       .register_rule(&RuleArgs {
         caller: &session(t2, 1, EngineId::PG),
@@ -74,7 +73,10 @@ fn if60_cdc_cursor_and_last_sync_do_not_advance_on_error_or_cancel() {
 
     // Cursor and last_cdc_sync must NOT have advanced: gate stays fail-closed and t2 has no rule yet.
     assert!(remote.gate_is_stale());
-    assert!(matches!(remote.check_gate_fresh(t1), Err(Error::GateBlocked)));
+    assert!(matches!(
+      remote.check_gate_fresh(t1),
+      Err(Error::GateBlocked)
+    ));
     assert!(!remote.has_rules(t2, EngineId::PG, false));
 
     // Now test Future cancellation mid-page while waiting on the 2nd rule scan.
@@ -204,7 +206,11 @@ fn if69_paginated_rule_loading_at_1024_1025_2049_and_page_error_guard() {
       kv.state.reset_counters();
       for idx in 0..total {
         let is_last = idx + 1 == total;
-        let source = if is_last { "pg/target#write" } else { "pg/other#noop" };
+        let source = if is_last {
+          "pg/target#write"
+        } else {
+          "pg/other#noop"
+        };
         let rule = hot
           .register_rule(&RuleArgs {
             caller: &caller,
@@ -344,7 +350,11 @@ fn if70_concurrent_freeze_vs_rule_and_quota_never_loses_freeze() {
     // Either one won and committed cleanly while loser returned Conflict; freeze MUST be durable.
     assert!(res_rule.is_ok() || res_freeze.is_ok());
     let fresh = TenantPlane::new(kv.clone()).expect("fresh");
-    let meta = fresh.load_tenant(target).await.expect("load").expect("exists");
+    let meta = fresh
+      .load_tenant(target)
+      .await
+      .expect("load")
+      .expect("exists");
     if res_freeze.is_ok() {
       assert!(
         meta.suspended,
@@ -367,9 +377,16 @@ fn if70_concurrent_freeze_vs_rule_and_quota_never_loses_freeze() {
     .await;
     kv.state.yield_before_commit_table.set(None);
     assert!(res_freeze2.is_ok() || res_quota.is_ok());
-    let meta2 = fresh.load_tenant(target).await.expect("load2").expect("exists");
+    let meta2 = fresh
+      .load_tenant(target)
+      .await
+      .expect("load2")
+      .expect("exists");
     if res_freeze2.is_ok() {
-      assert!(meta2.suspended, "freeze must not be clobbered by quota mutation");
+      assert!(
+        meta2.suspended,
+        "freeze must not be clobbered by quota mutation"
+      );
     }
 
     // Failed rule commit must leave cached gate bits and rules untouched.
@@ -392,7 +409,10 @@ fn if70_concurrent_freeze_vs_rule_and_quota_never_loses_freeze() {
       .await
       .expect_err("injected rule commit fail");
     assert!(matches!(err, Error::Kv(_) | Error::Rel(_)));
-    assert_eq!(plane_a.has_rules(target, EngineId::S3, false), before_has_s3);
+    assert_eq!(
+      plane_a.has_rules(target, EngineId::S3, false),
+      before_has_s3
+    );
   });
 }
 
@@ -492,9 +512,21 @@ fn if115_distinct_occurrence_id_preserves_events_and_exact_mail_rules_match() {
       .expect("stage recv");
     assert_eq!(recv_cnt, 2);
     let recv_envs = outbox_envelopes(&recv_sink);
-    assert!(recv_envs.iter().any(|(_, e)| e.target_module == "worker/on-recv"));
-    assert!(recv_envs.iter().any(|(_, e)| e.target_module == "worker/on-any"));
-    assert!(!recv_envs.iter().any(|(_, e)| e.target_module == "worker/on-send"));
+    assert!(
+      recv_envs
+        .iter()
+        .any(|(_, e)| e.target_module == "worker/on-recv")
+    );
+    assert!(
+      recv_envs
+        .iter()
+        .any(|(_, e)| e.target_module == "worker/on-any")
+    );
+    assert!(
+      !recv_envs
+        .iter()
+        .any(|(_, e)| e.target_module == "worker/on-send")
+    );
 
     // Frozen clock, identical trace_id/path/kind, 2 distinct outbox_ids -> 2 distinct event_ids!
     let send_input = EventInput {
@@ -590,7 +622,11 @@ fn if115_distinct_occurrence_id_preserves_events_and_exact_mail_rules_match() {
       2
     );
     let fwd_envs = outbox_envelopes(&fwd_sink);
-    assert!(fwd_envs.iter().any(|(_, e)| e.target_module == "worker/on-fwd"));
+    assert!(
+      fwd_envs
+        .iter()
+        .any(|(_, e)| e.target_module == "worker/on-fwd")
+    );
   });
 }
 
@@ -624,11 +660,7 @@ fn if67_register_rule_rejects_undispatchable_target_paths_and_normalizes_valid_p
       .expect("valid canonicalizable path");
     assert_eq!(valid_rule.target_path, "worker/clean");
 
-    let before_meta = plane
-      .load_tenant(tid)
-      .await
-      .expect("load")
-      .expect("tenant");
+    let before_meta = plane.load_tenant(tid).await.expect("load").expect("tenant");
     for bad_path in [
       "",
       "   ",
@@ -671,7 +703,10 @@ fn if67_register_rule_rejects_undispatchable_target_paths_and_normalizes_valid_p
       .await
       .expect("load after")
       .expect("tenant");
-    assert_eq!(after_meta.has_local_rule_mask, before_meta.has_local_rule_mask);
+    assert_eq!(
+      after_meta.has_local_rule_mask,
+      before_meta.has_local_rule_mask
+    );
     assert!(!plane.has_rules(tid, EngineId::S3, false));
 
     let event = EventInput {
@@ -724,7 +759,11 @@ fn if133_rule_mutations_avoid_full_scans_early_stop_and_keep_cache_coherent() {
             caller: &pg_caller,
             scope: EventScope::SelfOnly,
             engine_id: EngineId::PG,
-            source_pattern: if idx == 0 { "pg/first#write" } else { "pg/extra#write" },
+            source_pattern: if idx == 0 {
+              "pg/first#write"
+            } else {
+              "pg/extra#write"
+            },
             target_fn_path: "worker/pg",
             max_attempts: 2,
             base_backoff_ms: 50,
@@ -785,7 +824,12 @@ fn if133_rule_mutations_avoid_full_scans_early_stop_and_keep_cache_coherent() {
       // Disable all rules except id_li[0] on cold_mut (each hits id_li[0] on page 0 -> early stop!).
       kv.state.reset_counters();
       for &rid in &id_li[1..] {
-        assert!(cold_mut.set_rule_enabled(tid, rid, false).await.expect("disable"));
+        assert!(
+          cold_mut
+            .set_rule_enabled(tid, rid, false)
+            .await
+            .expect("disable")
+        );
       }
       assert_eq!(kv.state.rule_scan_calls.get(), id_li.len() - 1);
       assert!(
@@ -797,27 +841,61 @@ fn if133_rule_mutations_avoid_full_scans_early_stop_and_keep_cache_coherent() {
 
       // Removing an already disabled rule scans 0 rows.
       kv.state.reset_counters();
-      assert!(cold_mut.remove_rule(tid, id_li[1]).await.expect("remove disabled"));
+      assert!(
+        cold_mut
+          .remove_rule(tid, id_li[1])
+          .await
+          .expect("remove disabled")
+      );
       assert_eq!(kv.state.rule_scan_calls.get(), 0);
 
       // Disabling the LAST enabled rule scans and clears the PG gate bit.
       kv.state.reset_counters();
-      assert!(cold_mut.set_rule_enabled(tid, id_li[0], false).await.expect("disable last"));
+      assert!(
+        cold_mut
+          .set_rule_enabled(tid, id_li[0], false)
+          .await
+          .expect("disable last")
+      );
       assert!(kv.state.rule_scan_calls.get() >= 1);
       assert!(!cold_mut.has_rules(tid, EngineId::PG, false));
 
       // Re-enable one and verify cold reload + refresh_rule_flags agree.
-      assert!(cold_mut.set_rule_enabled(tid, id_li[0], true).await.expect("re-enable"));
+      assert!(
+        cold_mut
+          .set_rule_enabled(tid, id_li[0], true)
+          .await
+          .expect("re-enable")
+      );
       assert!(cold_mut.has_rules(tid, EngineId::PG, false));
-      assert!(cold_mut.remove_rule(tid, id_li[0]).await.expect("remove last enabled"));
+      assert!(
+        cold_mut
+          .remove_rule(tid, id_li[0])
+          .await
+          .expect("remove last enabled")
+      );
       assert!(!cold_mut.has_rules(tid, EngineId::PG, false));
 
       let verifier = TenantPlane::new(kv.clone()).expect("verifier");
-      let meta_before = verifier.load_tenant(tid).await.expect("load").expect("meta");
+      let meta_before = verifier
+        .load_tenant(tid)
+        .await
+        .expect("load")
+        .expect("meta");
       verifier.refresh_rule_flags(tid).await.expect("refresh");
-      let meta_after = verifier.load_tenant(tid).await.expect("load").expect("meta");
-      assert_eq!(meta_before.has_local_rule_mask, meta_after.has_local_rule_mask);
-      assert_eq!(meta_before.has_subtree_sys_rule, meta_after.has_subtree_sys_rule);
+      let meta_after = verifier
+        .load_tenant(tid)
+        .await
+        .expect("load")
+        .expect("meta");
+      assert_eq!(
+        meta_before.has_local_rule_mask,
+        meta_after.has_local_rule_mask
+      );
+      assert_eq!(
+        meta_before.has_subtree_sys_rule,
+        meta_after.has_subtree_sys_rule
+      );
     }
 
     // 2. Epoch drift invalidates stale cache, subtree SYS flag stays accurate, and concurrent
@@ -878,11 +956,23 @@ fn if133_rule_mutations_avoid_full_scans_early_stop_and_keep_cache_coherent() {
       })
       .await
       .expect("r_s3 on b");
-    assert!(plane_a.set_rule_enabled(tid, r_pg.rule_id, false).await.expect("disable pg on a"));
+    assert!(
+      plane_a
+        .set_rule_enabled(tid, r_pg.rule_id, false)
+        .await
+        .expect("disable pg on a")
+    );
     assert!(!plane_a.has_rules(tid, EngineId::PG, false));
     assert!(plane_a.has_rules(tid, EngineId::S3, false));
     assert!(plane_a.has_rules(tid, EngineId::SYS, true));
-    assert!(plane_a.load_tenant(tid).await.expect("load").expect("m").has_subtree_sys_rule);
+    assert!(
+      plane_a
+        .load_tenant(tid)
+        .await
+        .expect("load")
+        .expect("m")
+        .has_subtree_sys_rule
+    );
 
     // plane_a's stale rule_cache was invalidated (not kept partial), so staging fails closed until reload.
     let mut drift_sink = TestSink::default();
@@ -936,12 +1026,34 @@ fn if133_rule_mutations_avoid_full_scans_early_stop_and_keep_cache_coherent() {
 
     // Removing the last Subtree+SYS rule clears has_subtree_sys_rule, matching full recompute.
     let remover = TenantPlane::new(kv.clone()).expect("remover");
-    assert!(remover.remove_rule(tid, r_sys.rule_id).await.expect("remove sys"));
-    let actual_meta = remover.load_tenant(tid).await.expect("load").expect("actual");
+    assert!(
+      remover
+        .remove_rule(tid, r_sys.rule_id)
+        .await
+        .expect("remove sys")
+    );
+    let actual_meta = remover
+      .load_tenant(tid)
+      .await
+      .expect("load")
+      .expect("actual");
     assert!(!actual_meta.has_subtree_sys_rule);
-    remover.refresh_rule_flags(tid).await.expect("full recompute");
-    let recomputed = remover.load_tenant(tid).await.expect("load").expect("recomputed");
-    assert_eq!(actual_meta.has_local_rule_mask, recomputed.has_local_rule_mask);
-    assert_eq!(actual_meta.has_subtree_sys_rule, recomputed.has_subtree_sys_rule);
+    remover
+      .refresh_rule_flags(tid)
+      .await
+      .expect("full recompute");
+    let recomputed = remover
+      .load_tenant(tid)
+      .await
+      .expect("load")
+      .expect("recomputed");
+    assert_eq!(
+      actual_meta.has_local_rule_mask,
+      recomputed.has_local_rule_mask
+    );
+    assert_eq!(
+      actual_meta.has_subtree_sys_rule,
+      recomputed.has_subtree_sys_rule
+    );
   });
 }

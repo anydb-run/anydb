@@ -308,9 +308,9 @@ impl EventEmitSpi for MockEventEmit {
       .rule_map
       .get(&(tenant_id, engine_id, is_sys))
       .is_some_and(|rule_li| {
-        rule_li
-          .iter()
-          .any(|rule| rule.scope == EventScope::SelfOnly || (is_sys && rule.scope == EventScope::Subtree))
+        rule_li.iter().any(|rule| {
+          rule.scope == EventScope::SelfOnly || (is_sys && rule.scope == EventScope::Subtree)
+        })
       })
   }
 
@@ -335,10 +335,7 @@ impl EventEmitSpi for MockEventEmit {
     let mut staged_li: Vec<StagedMutation> = Vec::new();
     let mut staged_cnt = 0usize;
     for owner in owner_li {
-      let Some(rule_li) = self
-        .rule_map
-        .get(&(owner, req.input.engine_id, is_sys))
-      else {
+      let Some(rule_li) = self.rule_map.get(&(owner, req.input.engine_id, is_sys)) else {
         continue;
       };
       for rule in rule_li {

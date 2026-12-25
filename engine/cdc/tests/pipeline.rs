@@ -6,7 +6,7 @@ mod emit;
 use std::{cell::Cell, error};
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, PipelineCfg, hlc_to_tso, tso_to_hlc};
+use anydb_cdc::{CdcPipeline, Error, PipelineCfg, hlc_to_tso, tso_to_hlc};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr, KvStore, KvTxn};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, SqlErr, SqlResult};
 use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
@@ -87,7 +87,10 @@ fn strict_resolved_order_and_mutation_projection() -> TestResult {
     let last = batch_li.last().ok_or("empty batch sequence")?;
     last.logical(|logical: LogicalBatch<'_>| {
       assert_eq!(logical.engine, EngineId::PG);
-      assert_eq!(logical.resolved_ts, CommitTs::new(tso_to_hlc(last.resolved_ts)));
+      assert_eq!(
+        logical.resolved_ts,
+        CommitTs::new(tso_to_hlc(last.resolved_ts))
+      );
       assert_eq!(logical.mutation_li.len(), last.change_li.len());
     })?;
     Ok::<(), Box<dyn error::Error>>(())
@@ -290,12 +293,10 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
       failed: Cell::new(false),
       key_li: Vec::new(),
     };
-    assert!(
-      pipeline
-        .emit(&mut sink, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      pipeline.emit(&mut sink, TimeoutBudget::empty()).await,
+      Err(Error::Sql(SqlErr::ReplFail(_)))
+    ));
     assert_eq!(pipeline.spill_cnt(), 1);
     assert!(
       pipeline
@@ -430,7 +431,9 @@ impl ReplSinkSpi for CollectSink {
     &'a mut self,
     batch: &'b LogicalBatch<'b>,
   ) -> SqlResult<Option<Self::Frame<'a>>> {
-    self.ts_li.push(hlc_to_tso(batch.resolved_ts.get()).unwrap());
+    self
+      .ts_li
+      .push(hlc_to_tso(batch.resolved_ts.get()).unwrap());
     self.key_li.extend(
       batch
         .mutation_li

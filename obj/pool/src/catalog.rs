@@ -25,11 +25,16 @@ pub(crate) fn topo_head_key() -> PoolResult<ObjKey> {
 }
 
 pub(crate) fn topo_gen_key(cluster_gen: u64) -> PoolResult<ObjKey> {
-  Ok(ObjKey::parse(&format!("sys/pool/topo/g/{cluster_gen:016x}"))?)
+  Ok(ObjKey::parse(&format!(
+    "sys/pool/topo/g/{cluster_gen:016x}"
+  ))?)
 }
 
 pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
-  Ok(ObjKey::parse(&format!("{OBJ_ENTRY_PREFIX}{}", key.as_str()))?)
+  Ok(ObjKey::parse(&format!(
+    "{OBJ_ENTRY_PREFIX}{}",
+    key.as_str()
+  ))?)
 }
 
 pub(crate) fn make_shard_key(
@@ -204,8 +209,12 @@ impl PersistedTopo {
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
     let body = verify_frame(raw, TOPO_MAGIC, TOPO_VERSION)?;
-    let wire: EncodedTopo =
-      icode::decode(body).map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
+    let wire: EncodedTopo = icode::decode(body).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
+    })?;
     let mut pools = Vec::with_capacity(wire.pools.len());
     for p in wire.pools {
       let state = PoolState::from_tag(p.state)?;
@@ -214,7 +223,11 @@ impl PersistedTopo {
         .into_iter()
         .map(|s| PersistedSetMeta {
           set_id: SetId(s.set_id),
-          endpoints: s.endpoints.into_iter().map(String::into_boxed_str).collect(),
+          endpoints: s
+            .endpoints
+            .into_iter()
+            .map(String::into_boxed_str)
+            .collect(),
         })
         .collect();
       pools.push(PersistedPoolMeta {
@@ -343,8 +356,12 @@ impl PersistedObjEntry {
         actual: u32::from(ver),
       }));
     }
-    let wire: EncodedObjEntry =
-      icode::decode(body).map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 2, actual: 0 }))?;
+    let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 2,
+        actual: 0,
+      })
+    })?;
     let kind = EntryKind::from_tag(wire.kind)?;
     let alg = ChecksumAlg::from_tag(wire.checksum_alg)?;
     let codec = CodecKind::from_tag(wire.flags & 0x03).ok_or(PoolErr::Obj(ObjErr::Corrupt {

@@ -3,12 +3,11 @@
 use anydb_expr::{ExprId, ExprNode};
 use ihash::{HashSet, HashSetExt};
 
+use super::LeafInfo;
 use crate::{
   ir::{PlanRef, Slot},
   opt::splitter::visit_expr,
 };
-
-use super::LeafInfo;
 
 pub(super) fn expr_has_subquery(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut found = false;

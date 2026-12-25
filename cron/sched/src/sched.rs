@@ -1,12 +1,12 @@
 //! Per-core Epoch-fenced shard cron scheduler with bounded concurrency and event-driven wakeups.
 
 use std::{
-  cell::Cell,
-  future::Future,
+  cell::{Cell, RefCell},
+  future::{Future, Pending},
   pin::{Pin, pin},
   rc::Rc,
   task::{Context, Poll},
-  time::Duration,
+  time::{Duration, Instant},
   vec::IntoIter,
 };
 
@@ -253,21 +253,81 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     self.owner_node
   }
 
-  async fn execute_and_complete(
+  fn exec_timeout_budget(&self) -> Duration {
+    let ms = if self.lease_ms >= 20 {
+      self.lease_ms - 5
+    } else {
+      (self.lease_ms / 2).max(1)
+    };
+    Duration::from_millis(ms)
+  }
+
+  async fn execute_and_complete<S, F>(
     &self,
     job: CronJobMeta,
     claim: CronClaim,
-    now_sec: i64,
-  ) -> CronResult<CronRunStatus> {
-    let res = self.target.execute(&job, claim.fire_sec).await;
-    let (status, err_msg) = match res {
-      Ok(()) => (CronRunStatus::Succeeded, None),
-      Err(err) => {
+    now_ms: u64,
+    sleep_for: Option<&RefCell<S>>,
+  ) -> CronResult<CronRunStatus>
+  where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+  {
+    struct TargetRace<'a, E, S, F> {
+      exec: Pin<Box<E>>,
+      deadline: Instant,
+      budget: Duration,
+      sleep_for: Option<&'a RefCell<S>>,
+      timer: Option<Pin<Box<F>>>,
+    }
+
+    impl<E, S, F> Future for TargetRace<'_, E, S, F>
+    where
+      E: Future<Output = CronResult<()>>,
+      S: FnMut(Duration) -> F,
+      F: Future<Output = ()>,
+    {
+      type Output = Result<CronResult<()>, ()>;
+
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = &mut *self;
+        if let Poll::Ready(res) = me.exec.as_mut().poll(cx) {
+          return Poll::Ready(Ok(res));
+        }
+        if Instant::now() >= me.deadline {
+          return Poll::Ready(Err(()));
+        }
+        if let Some(make_sleep) = me.sleep_for {
+          let timer = me
+            .timer
+            .get_or_insert_with(|| Box::pin((make_sleep.borrow_mut())(me.budget)));
+          if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+          }
+        }
+        Poll::Pending
+      }
+    }
+
+    let budget = self.exec_timeout_budget();
+    let race_out = TargetRace {
+      exec: Box::pin(self.target.execute(&job, claim.fire_sec)),
+      deadline: Instant::now() + budget,
+      budget,
+      sleep_for,
+      timer: None,
+    }
+    .await;
+
+    let now_sec = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+    let target_path: Box<str> = match &job.action {
+      CronAction::WorkerFn { target, .. } => format!("/{target}").into(),
+      CronAction::DbCmd { db_name, .. } => format!("db://{db_name}").into(),
+    };
+    let (status, err_msg) = match race_out {
+      Ok(Ok(())) => (CronRunStatus::Succeeded, None),
+      Ok(Err(err)) => {
         let msg: Box<str> = err.to_string().into();
-        let target_path: Box<str> = match &job.action {
-          CronAction::WorkerFn { target, .. } => format!("/{target}").into(),
-          CronAction::DbCmd { db_name, .. } => format!("db://{db_name}").into(),
-        };
         self
           .err_sink
           .record_error(ErrorRecord {
@@ -276,11 +336,30 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
             target_path,
             err_code: Box::from("CRON_EXEC_FAILED"),
             err_msg: msg.clone(),
-            ts: HlcTs::new(u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000), 0),
+            ts: HlcTs::new(now_ms, 0),
             attempt: claim.attempt,
           })
           .await
-          .map_err(|sink_err| CronErr::Store(format!("cron error sink failed: {sink_err}").into()))?;
+          .map_err(|sink_err| {
+            CronErr::Store(format!("cron error sink failed: {sink_err}").into())
+          })?;
+        (CronRunStatus::Failed, Some(msg))
+      }
+      Err(()) => {
+        let msg: Box<str> =
+          format!("cron execution timed out after {}ms", budget.as_millis()).into();
+        let _ = self
+          .err_sink
+          .record_error(ErrorRecord {
+            event_id: job.job_id.get(),
+            tenant_id: WorkerTenantId::from_nonzero(job.tenant_id.nonzero()),
+            target_path,
+            err_code: Box::from("CRON_EXEC_TIMEOUT"),
+            err_msg: msg.clone(),
+            ts: HlcTs::new(now_ms, 0),
+            attempt: claim.attempt,
+          })
+          .await;
         (CronRunStatus::Failed, Some(msg))
       }
     };
@@ -291,43 +370,66 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     Ok(status)
   }
 
-  async fn run_claimed_batch(
-    &self,
+  async fn run_claimed_batch<'a, S, F>(
+    &'a self,
     claimed_li: Vec<(CronJobMeta, CronClaim)>,
-    now_sec: i64,
+    now_ms: u64,
+    sleep_for: Option<&'a RefCell<S>>,
     stats: &mut TickStats,
-  ) -> CronResult<()> {
+  ) -> CronResult<()>
+  where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()> + 'a,
+  {
     if claimed_li.is_empty() {
       return Ok(());
     }
     if self.max_concurrency <= 1 || claimed_li.len() == 1 {
+      let mut first_err: Option<CronErr> = None;
       for (job, claim) in claimed_li {
-        match self.execute_and_complete(job, claim, now_sec).await? {
-          CronRunStatus::Succeeded => stats.succeeded += 1,
-          CronRunStatus::Failed => stats.failed += 1,
-          CronRunStatus::Running => {}
+        match self
+          .execute_and_complete(job, claim, now_ms, sleep_for)
+          .await
+        {
+          Ok(CronRunStatus::Succeeded) => stats.succeeded += 1,
+          Ok(CronRunStatus::Failed) => stats.failed += 1,
+          Ok(CronRunStatus::Running) => {}
+          Err(CronErr::ClaimFenced | CronErr::JobNotFound) => continue,
+          Err(CronErr::EpochFenced) => return Err(CronErr::EpochFenced),
+          Err(err) => {
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
+          }
         }
+      }
+      if let Some(err) = first_err {
+        return Err(err);
       }
       return Ok(());
     }
 
     type ExecFut<'a> = Pin<Box<dyn Future<Output = CronResult<CronRunStatus>> + 'a>>;
 
-    struct BoundedBatchFut<'a, C, T, E> {
+    struct BoundedBatchFut<'a, C, T, E, S> {
       sched: &'a ShardCronSched<C, T, E>,
       pending: IntoIter<(CronJobMeta, CronClaim)>,
-      now_sec: i64,
+      now_ms: u64,
+      sleep_for: Option<&'a RefCell<S>>,
       active: Vec<Option<ExecFut<'a>>>,
       succeeded: usize,
       failed: usize,
       first_err: Option<CronErr>,
+      fatal_epoch: bool,
     }
 
-    impl<C, T, E> Future for BoundedBatchFut<'_, C, T, E>
+    impl<'a, C, T, E, S, F> Future for BoundedBatchFut<'a, C, T, E, S>
     where
       C: CronStore,
       T: CronTarget,
       E: ErrorSink,
+      S: FnMut(Duration) -> F,
+      F: Future<Output = ()> + 'a,
     {
       type Output = CronResult<(usize, usize)>;
 
@@ -342,16 +444,30 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
                   Ok(CronRunStatus::Succeeded) => me.succeeded += 1,
                   Ok(CronRunStatus::Failed) => me.failed += 1,
                   Ok(CronRunStatus::Running) => {}
+                  Err(CronErr::ClaimFenced | CronErr::JobNotFound) => {
+                    // Single-task lease loss must not orphan sibling claimed jobs in Running.
+                  }
+                  Err(CronErr::EpochFenced) => {
+                    me.fatal_epoch = true;
+                    if me.first_err.is_none() {
+                      me.first_err = Some(CronErr::EpochFenced);
+                    }
+                  }
                   Err(err) => {
                     if me.first_err.is_none() {
                       me.first_err = Some(err);
                     }
                   }
                 }
-                if me.first_err.is_none()
+                if !me.fatal_epoch
                   && let Some((job, claim)) = me.pending.next()
                 {
-                  *slot = Some(Box::pin(me.sched.execute_and_complete(job, claim, me.now_sec)));
+                  *slot = Some(Box::pin(me.sched.execute_and_complete(
+                    job,
+                    claim,
+                    me.now_ms,
+                    me.sleep_for,
+                  )));
                   continue;
                 }
                 *slot = None;
@@ -379,7 +495,9 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     let mut active: Vec<Option<ExecFut<'_>>> = Vec::with_capacity(cap);
     for _ in 0..cap {
       if let Some((job, claim)) = pending.next() {
-        active.push(Some(Box::pin(self.execute_and_complete(job, claim, now_sec))));
+        active.push(Some(Box::pin(
+          self.execute_and_complete(job, claim, now_ms, sleep_for),
+        )));
       } else {
         break;
       }
@@ -388,11 +506,13 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     let (succeeded, failed) = BoundedBatchFut {
       sched: self,
       pending,
-      now_sec,
+      now_ms,
+      sleep_for,
       active,
       succeeded: 0,
       failed: 0,
       first_err: None,
+      fatal_epoch: false,
     }
     .await?;
     stats.succeeded += succeeded;
@@ -403,10 +523,61 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
   /// Polls expired in-flight leases and due jobs `<= now_sec`, atomically claims them,
   /// executes targets with bounded concurrency, propagates error-sink failures, and completes run records.
   pub async fn tick(&self, now_sec: i64, limit: usize) -> CronResult<TickStats> {
+    let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
+    self.tick_at(now_ms, limit).await
+  }
+
+  /// Polls expired in-flight leases and due jobs using full millisecond precision `now_ms`.
+  pub async fn tick_at(&self, now_ms: u64, limit: usize) -> CronResult<TickStats> {
+    self
+      .tick_at_inner::<fn(Duration) -> Pending<()>, Pending<()>>(now_ms, limit, None)
+      .await
+  }
+
+  /// Polls and executes one second-resolution tick with per-task lease timeout enforcement.
+  pub async fn tick_with_timeout<S, F>(
+    &self,
+    now_sec: i64,
+    limit: usize,
+    sleep_for: S,
+  ) -> CronResult<TickStats>
+  where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+  {
+    let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
+    self.tick_at_with_timeout(now_ms, limit, sleep_for).await
+  }
+
+  /// Polls and executes one millisecond-resolution tick with per-task lease timeout enforcement.
+  pub async fn tick_at_with_timeout<S, F>(
+    &self,
+    now_ms: u64,
+    limit: usize,
+    sleep_for: S,
+  ) -> CronResult<TickStats>
+  where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+  {
+    let holder = RefCell::new(sleep_for);
+    self.tick_at_inner(now_ms, limit, Some(&holder)).await
+  }
+
+  async fn tick_at_inner<S, F>(
+    &self,
+    now_ms: u64,
+    limit: usize,
+    sleep_for: Option<&RefCell<S>>,
+  ) -> CronResult<TickStats>
+  where
+    S: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+  {
     if limit == 0 {
       return Ok(TickStats::default());
     }
-    let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
+    let now_sec = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
     let epoch = self.owner_epoch.get();
     let owner_node = self.owner_node;
     let mut stats = TickStats::default();
@@ -471,7 +642,9 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
       }
     }
 
-    self.run_claimed_batch(claimed_li, now_sec, &mut stats).await?;
+    self
+      .run_claimed_batch(claimed_li, now_ms, sleep_for, &mut stats)
+      .await?;
     Ok(stats)
   }
 }
@@ -506,11 +679,13 @@ impl<C: CronStore + CronWakeSource, T: CronTarget, E: ErrorSink> ShardCronSched<
       }
 
       let cur_ms = now_ms();
-      let now_sec = i64::try_from(cur_ms / 1000).unwrap_or(i64::MAX);
       let next_wake = self.store.next_wake_ms().await?;
 
       if next_wake.is_some_and(|due| due <= cur_ms) {
-        match self.tick(now_sec, limit).await {
+        match self
+          .tick_at_with_timeout(cur_ms, limit, &mut sleep_for)
+          .await
+        {
           Ok(step) => {
             total.merge(step);
             if limit > 0 && step.polled >= limit {

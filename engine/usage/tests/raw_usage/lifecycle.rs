@@ -54,7 +54,9 @@ fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResu
         MetaUsageDelta::new(2_048, 1, 3, 5),
       ),
     ];
-    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
     assert_eq!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
@@ -161,7 +163,9 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
       db.get(),
       MetaUsageDelta::new(1_024, 1, 1, 1),
     );
-    store.write_target(target, &[row], empty_budget(), &abort).await?;
+    store
+      .write_target(target, &[row], empty_budget(), &abort)
+      .await?;
     store
       .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
       .await?;
@@ -230,7 +234,9 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
       fresh_db.get(),
       MetaUsageDelta::new(-128, -1, 0, 0),
     );
-    store.write_target(target, &[stale], empty_budget(), &abort).await?;
+    store
+      .write_target(target, &[stale], empty_budget(), &abort)
+      .await?;
     store
       .fold_sealed_hours([target], 55, empty_budget(), &abort)
       .await?;
@@ -488,7 +494,9 @@ fn register_retire_orders_keep_single_db_cnt_authority() -> TestResult {
             hour,
           )
           .await?;
-        store.write_target(target, &[row], empty_budget(), &abort).await?;
+        store
+          .write_target(target, &[row], empty_budget(), &abort)
+          .await?;
         assert_eq!(
           store
             .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)

@@ -67,9 +67,8 @@ fn empty_intersection_consumes_every_stacked_operand() -> Result<(), TestError> 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(
-      GinConfig::new(4105, IndexId::new(33)).with_tokenizer(TsConfig::Simple),
-    )?;
+    let gin =
+      ShardedGin::new(GinConfig::new(4105, IndexId::new(33)).with_tokenizer(TsConfig::Simple))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for (idx, text) in [

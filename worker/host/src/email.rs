@@ -2,16 +2,15 @@
 //! R03 `trigger_error` diagnostics.
 
 use std::{
-  borrow::Cow,
   cell::RefCell,
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, schema_to_table_meta};
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema};
+use anydb_spi_rel::{RelStaticTable, RelTxn};
 use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, TriggerCtx, sys_table_id};
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent,
   OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
@@ -23,16 +22,6 @@ const LOOP_DEPTH_ERROR_CODE: u16 = 1001;
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
 
 type SendCounter = HashMap<Box<str>, u32>;
-
-fn current_ms() -> u64 {
-  match SystemTime::now().duration_since(UNIX_EPOCH) {
-    Ok(dur) => dur
-      .as_secs()
-      .saturating_mul(1000)
-      .saturating_add(u64::from(dur.subsec_millis())),
-    Err(_) => 0,
-  }
-}
 
 fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
   let trimmed = raw
@@ -51,42 +40,6 @@ fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
     )));
   }
   Ok((local, domain))
-}
-
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
 }
 
 fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
@@ -110,12 +63,7 @@ pub struct EmailHostAdapter<E, S> {
 impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
   /// Creates an email host adapter over one [`EmailBinding`] implementation
   /// and backing `KvStore` (used for R03 `trigger_error` diagnostics).
-  pub fn new(
-    inner: E,
-    store: S,
-    tenant_id: TenantId,
-    binding_li: Vec<EmailBindingSpec>,
-  ) -> Self {
+  pub fn new(inner: E, store: S, tenant_id: TenantId, binding_li: Vec<EmailBindingSpec>) -> Self {
     Self {
       inner,
       rel: build_rel_engine(store),
@@ -160,6 +108,13 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
 
   async fn record_loop_depth_error(&self, ctx: TriggerCtx) -> WorkerResult<()> {
     let error_id = ctx.trace_id.max(1);
+    let occurred_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+      Ok(dur) => dur
+        .as_secs()
+        .saturating_mul(1000)
+        .saturating_add(u64::from(dur.subsec_millis())),
+      Err(_) => 0,
+    };
     let row = TriggerErrorRecord {
       error_id,
       tenant_id: self.tenant_id.get(),
@@ -168,7 +123,7 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
       hop_depth: ctx.hop_depth,
       code: LOOP_DEPTH_ERROR_CODE,
       message: "LOOP_DEPTH_EXCEEDED".to_owned(),
-      occurred_ms: current_ms(),
+      occurred_ms,
     };
     let mut txn = self
       .rel

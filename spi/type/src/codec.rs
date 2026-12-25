@@ -9,12 +9,8 @@ use crate::{
 /// Schema-driven row encoder and zero-copy projected decoder.
 pub trait RowCodec {
   /// Encodes `row` into `out` according to `schema`.
-  fn encode_row(
-    &self,
-    schema: &[ColSchema],
-    row: &RowRef<'_>,
-    out: &mut Vec<u8>,
-  ) -> TypeResult<()>;
+  fn encode_row(&self, schema: &[ColSchema], row: &RowRef<'_>, out: &mut Vec<u8>)
+  -> TypeResult<()>;
 
   /// Decodes projected columns `col_li` from `bytes` into `scratch`.
   ///

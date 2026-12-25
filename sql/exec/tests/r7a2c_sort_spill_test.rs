@@ -9,13 +9,13 @@ use std::{
   mem::{align_of, size_of},
   process,
 };
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, HioSpillDevice, PhysExec, SortKeySpec, SortedExec,
   SpillBackend, SpillManager, ValuesExec,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::Runtime;
 
@@ -115,7 +115,8 @@ fn run_spilled_sort(row_li: Vec<DataRow>) -> SpillSortOutcome {
     state.target_byte = WATCH_INDEX_BYTE;
     state.hit_cnt = 0;
   });
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let result = rt.block_on(Box::pin(async {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

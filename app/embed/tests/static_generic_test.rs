@@ -37,8 +37,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
-    let engine: EngineCtx<ScopedMemKvStore> =
-      EngineCtx::from_backend(store, &PgConfig::default())?;
+    let engine: EngineCtx<ScopedMemKvStore> = EngineCtx::from_backend(store, &PgConfig::default())?;
     let (org, database, role) = engine
       .seed("acme", "appdb", "root", TimeoutCeiling::default())
       .await?;
@@ -51,8 +50,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li.len(), 1);
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
-    let opener: KvOpener<ScopedMemKvStore, PgBackgroundCdcFeed> =
-      KvOpener::new(Rc::clone(&engine));
+    let opener: KvOpener<ScopedMemKvStore, PgBackgroundCdcFeed> = KvOpener::new(Rc::clone(&engine));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().principal_name.as_ref(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;

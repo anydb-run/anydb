@@ -3,9 +3,8 @@
 use std::{io, result};
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
-  kv_err_to_base,
+  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind, kv_err_to_base,
 };
 use anydb_spi_kv::KvErr;
 use anydb_spi_sql::SqlErr;

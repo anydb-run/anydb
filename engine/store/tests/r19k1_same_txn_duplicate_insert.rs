@@ -155,31 +155,55 @@ fn savepoint_depths_delete_reinsert_and_rollback_keep_occupancy_exact() -> TestR
     assert_already_exist(err_idx, "s1_dup_idx")?;
 
     let err_pk = store
-      .insert(&mut txn, &Handle::Int(1), &row_val(1, Some("b"), "d1-dup-pk"))
+      .insert(
+        &mut txn,
+        &Handle::Int(1),
+        &row_val(1, Some("b"), "d1-dup-pk"),
+      )
       .err()
       .ok_or("inner savepoint must reject outer pk")?;
     assert_already_exist(err_pk, "s1_dup_pk")?;
 
     // Deleting row 1 in depth 1 frees both row 1 and unique key "a".
     assert!(store.delete(&mut txn, &Handle::Int(1)).await?);
-    assert_eq!(txn.local_key_state(&store.row_key(&Handle::Int(1))), LocalKeyState::Deleted);
-    store.insert(&mut txn, &Handle::Int(2), &row_val(2, Some("a"), "d1-reused"))?;
+    assert_eq!(
+      txn.local_key_state(&store.row_key(&Handle::Int(1))),
+      LocalKeyState::Deleted
+    );
+    store.insert(
+      &mut txn,
+      &Handle::Int(2),
+      &row_val(2, Some("a"), "d1-reused"),
+    )?;
 
     let err_reused = store
-      .insert(&mut txn, &Handle::Int(3), &row_val(3, Some("a"), "d1-third"))
+      .insert(
+        &mut txn,
+        &Handle::Int(3),
+        &row_val(3, Some("a"), "d1-third"),
+      )
       .err()
       .ok_or("reused unique key must be occupied again")?;
     assert_already_exist(err_reused, "s1_reused_dup")?;
 
     // Rolling back s1 restores row 1 / "a" as occupied and clears row 2.
     txn.rollback_to_savepoint("s1").await?;
-    assert_eq!(txn.local_key_state(&store.row_key(&Handle::Int(1))), LocalKeyState::Occupied);
-    assert_eq!(txn.local_key_state(&store.row_key(&Handle::Int(2))), LocalKeyState::Unwritten);
+    assert_eq!(
+      txn.local_key_state(&store.row_key(&Handle::Int(1))),
+      LocalKeyState::Occupied
+    );
+    assert_eq!(
+      txn.local_key_state(&store.row_key(&Handle::Int(2))),
+      LocalKeyState::Unwritten
+    );
 
     txn.savepoint("s2")?;
     store.insert(&mut txn, &Handle::Int(2), &row_val(2, Some("b"), "s2"))?;
     txn.rollback_to_savepoint("s2").await?;
-    assert_eq!(txn.local_key_state(&store.row_key(&Handle::Int(2))), LocalKeyState::Unwritten);
+    assert_eq!(
+      txn.local_key_state(&store.row_key(&Handle::Int(2))),
+      LocalKeyState::Unwritten
+    );
     store.insert(&mut txn, &Handle::Int(2), &row_val(2, Some("b"), "final"))?;
 
     txn.commit().await?;
@@ -227,10 +251,17 @@ fn pipelined_flush_tracks_occupied_and_deleted_keys() -> TestResult {
     // Flushed delete also allows re-inserting the original key.
     assert!(store.delete(&mut txn, &Handle::Int(2)).await?);
     txn.flush_chunk().await?;
-    assert_eq!(txn.local_key_state(&store.row_key(&Handle::Int(2))), LocalKeyState::Deleted);
+    assert_eq!(
+      txn.local_key_state(&store.row_key(&Handle::Int(2))),
+      LocalKeyState::Deleted
+    );
     store.insert(&mut txn, &Handle::Int(1), &row_val(1, Some("a"), "final"))?;
     let err_final_dup = store
-      .insert(&mut txn, &Handle::Int(4), &row_val(4, Some("a"), "final-dup"))
+      .insert(
+        &mut txn,
+        &Handle::Int(4),
+        &row_val(4, Some("a"), "final-dup"),
+      )
       .err()
       .ok_or("re-inserted key after flushed delete must be occupied")?;
     assert_already_exist(err_final_dup, "final_dup")?;

@@ -5,8 +5,8 @@
 //! join instead of being rebuilt per outer row.
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{PlanRef, TableFunc, TableFuncNode};
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 
 use crate::{
@@ -174,12 +174,7 @@ impl TableFuncExec {
       .map(|col| SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown))
       .collect();
     let ret_ty = SqlType::from_type_id(func_def.ret_ty.type_id()).unwrap_or(SqlType::Unknown);
-    self.out_ty = ext_srf_out_ty(
-      self.col_len,
-      self.ordinality,
-      &out_col_ty_li,
-      ret_ty,
-    );
+    self.out_ty = ext_srf_out_ty(self.col_len, self.ordinality, &out_col_ty_li, ret_ty);
     Ok(raw_row_li)
   }
 }

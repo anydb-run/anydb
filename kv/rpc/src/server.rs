@@ -29,6 +29,7 @@ use crate::{
     M_TXN_UNLOCK_PESS, SVC_KV, encode_err,
   },
   proto_cdc::{KvPollCdcReq, KvPollCdcResp},
+  util::deadline_ms_from_remaining,
 };
 
 /// Single-threaded local KV store backend served by [`KvRpcHandler`] and short-circuited by [`crate::KvRpcClient`].
@@ -190,10 +191,21 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
 }
 
 impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> for KvRpcHandler<S> {
-  async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
+  async fn handle(
+    &self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<D>,
+  ) -> RpcResult<()> {
     if first.service_id != SVC_KV {
-      return send_err(&mut stream, first.service_id, first.method_id, 404, "unknown service")
-        .await;
+      return send_err(
+        &mut stream,
+        first.service_id,
+        first.method_id,
+        404,
+        "unknown service",
+      )
+      .await;
     }
     if let Err(err) = ctx.check() {
       let (code, msg) = match err {
@@ -205,7 +217,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
     if first.method_id == M_QUERY_IDEM {
       let req: KvIdemQueryReq = match decode_msg(&first.payload) {
         Ok(r) => r,
-        Err(err) => return send_err(&mut stream, SVC_KV, M_QUERY_IDEM, 400, &err.to_string()).await,
+        Err(err) => {
+          return send_err(&mut stream, SVC_KV, M_QUERY_IDEM, 400, &err.to_string()).await;
+        }
       };
       let status = self.idem.query_status(req.idem_key);
       let resp = KvIdemQueryResp {
@@ -257,10 +271,24 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
               return send_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
             }
             Some(None) => {
-              return send_err(&mut stream, SVC_KV, first.method_id, ERR_INTERNAL, "in-flight aborted").await;
+              return send_err(
+                &mut stream,
+                SVC_KV,
+                first.method_id,
+                ERR_INTERNAL,
+                "in-flight aborted",
+              )
+              .await;
             }
             None => {
-              return send_err(&mut stream, SVC_KV, first.method_id, ERR_CANCELED, "request canceled").await;
+              return send_err(
+                &mut stream,
+                SVC_KV,
+                first.method_id,
+                ERR_CANCELED,
+                "request canceled",
+              )
+              .await;
             }
           }
         }
@@ -360,9 +388,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
 
 fn ctx_deadline_ms(ctx: &CallCtx) -> Option<DeadlineMs> {
   let rem = ctx.remaining()?;
-  let now_ms = hio_exec::try_now_ms().ok()?;
-  let delta_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
-  Some(DeadlineMs::new(now_ms.saturating_add(delta_ms)))
+  deadline_ms_from_remaining(rem).ok()
 }
 
 fn check_wire_ver(ver: u16) -> Result<(), KvRpcErr> {
@@ -387,7 +413,10 @@ async fn dispatch<S: KvLocalStore>(
         .get(ShardId(req.shard_id), req.epoch.map(Epoch), &req.key)
         .await?;
       let resp = match val {
-        Some(v) => KvGetResp { found: true, val: v },
+        Some(v) => KvGetResp {
+          found: true,
+          val: v,
+        },
         None => KvGetResp {
           found: false,
           val: Vec::new(),
@@ -398,7 +427,12 @@ async fn dispatch<S: KvLocalStore>(
     M_PUT => {
       let req: KvPutReq = decode_msg(payload).map_err(map_rpc_err)?;
       store
-        .put(ShardId(req.shard_id), req.epoch.map(Epoch), req.key, req.val)
+        .put(
+          ShardId(req.shard_id),
+          req.epoch.map(Epoch),
+          req.key,
+          req.val,
+        )
         .await?;
       encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
     }

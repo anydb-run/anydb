@@ -16,9 +16,7 @@ use std::{
 };
 
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
-use anydb_spi_obj::{
-  ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
-};
+use anydb_spi_obj::{ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::Epoch;
 use hio::{Runtime, select, spawn_local, yield_now};
 
@@ -72,13 +70,19 @@ fn same_core_concurrent_writes_fences_deletes_and_reads_never_corrupt_wal() {
           let slot = round % 16;
           let k_over = ObjKey::parse(&format!("race/hot/{slot:02}")).unwrap();
           let payload = format!("hot-v{round:04}-payload-{}", "x".repeat(32)).into_bytes();
-          let meta = s.put(&k_over, &payload, PutCond::overwrite()).await.unwrap();
+          let meta = s
+            .put(&k_over, &payload, PutCond::overwrite())
+            .await
+            .unwrap();
           let got = s.get(&k_over).await.unwrap();
           assert!(got.meta.version >= meta.version);
 
           let k_once = ObjKey::parse(&format!("race/once/{round:04}")).unwrap();
           let once_payload = format!("once-{round:04}").into_bytes();
-          let m_once = s.put(&k_once, &once_payload, PutCond::if_absent()).await.unwrap();
+          let m_once = s
+            .put(&k_once, &once_payload, PutCond::if_absent())
+            .await
+            .unwrap();
           assert!(matches!(
             s.put(&k_once, b"dup", PutCond::if_absent()).await,
             Err(ObjErr::AlreadyExists)
@@ -89,7 +93,10 @@ fn same_core_concurrent_writes_fences_deletes_and_reads_never_corrupt_wal() {
 
           if round % 5 == 0 {
             let k_del = ObjKey::parse(&format!("race/temp/{slot:02}")).unwrap();
-            let _ = s.put(&k_del, b"ephemeral", PutCond::overwrite()).await.unwrap();
+            let _ = s
+              .put(&k_del, b"ephemeral", PutCond::overwrite())
+              .await
+              .unwrap();
             let _ = s.delete(&k_del).await.unwrap();
           }
           if round % 40 == 39 {
@@ -126,12 +133,18 @@ fn same_core_concurrent_writes_fences_deletes_and_reads_never_corrupt_wal() {
     }
 
     // Concurrent reader tasks on BOTH the same instance (`store_w`) and sibling handle (`store_r`).
-    for (idx, s) in [Rc::clone(&store_w), Rc::clone(&store_r)].into_iter().enumerate() {
+    for (idx, s) in [Rc::clone(&store_w), Rc::clone(&store_r)]
+      .into_iter()
+      .enumerate()
+    {
       handles.push(spawn_local(async move {
         for iter in 0..160_u32 {
           let seed_k = ObjKey::parse(&format!("race/seed/{:02}", iter % 16)).unwrap();
           let seed = s.get(&seed_k).await.unwrap();
-          assert_eq!(seed.data, format!("seed-value-{:02}", iter % 16).into_bytes());
+          assert_eq!(
+            seed.data,
+            format!("seed-value-{:02}", iter % 16).into_bytes()
+          );
 
           let hot_k = ObjKey::parse(&format!("race/hot/{:02}", (iter + idx as u32) % 16)).unwrap();
           match s.head(&hot_k).await {
@@ -250,7 +263,9 @@ fn cancelling_mid_flight_read_futures_preserves_catalog_state_and_gate_progress(
     for round in 0..40_u32 {
       let k_new = ObjKey::parse(&format!("cancel/round/{round:03}")).unwrap();
       let val_new = format!("round-val-{round:03}").into_bytes();
-      s1.put(&k_new, &val_new, PutCond::if_absent()).await.unwrap();
+      s1.put(&k_new, &val_new, PutCond::if_absent())
+        .await
+        .unwrap();
 
       // Poll `s2.get(&k_new)` and `s2.list_page(...)` once (entering reload_catalog_state_only) and drop!
       {
@@ -292,7 +307,10 @@ fn cancelling_mid_flight_read_futures_preserves_catalog_state_and_gate_progress(
           s.put(&k, format!("c-{i:02}").as_bytes(), PutCond::overwrite())
             .await
             .unwrap();
-          assert_eq!(s.get(&k).await.unwrap().data, format!("c-{i:02}").as_bytes());
+          assert_eq!(
+            s.get(&k).await.unwrap().data,
+            format!("c-{i:02}").as_bytes()
+          );
         }
       }));
     }
@@ -360,7 +378,10 @@ fn step_poll_cancel_get_head_range_list_during_dense_mut_and_checkpoint_reopen_c
         let k = ObjKey::parse(&k_str).unwrap();
         if step % 6 == 0 {
           epoch += 1;
-          s1_mut.fence_epoch("step-fence", Epoch(epoch)).await.unwrap();
+          s1_mut
+            .fence_epoch("step-fence", Epoch(epoch))
+            .await
+            .unwrap();
         }
         if step % 5 == 4 {
           let _ = s1_mut.delete(&k).await.unwrap();
@@ -450,9 +471,7 @@ fn step_poll_cancel_get_head_range_list_during_dense_mut_and_checkpoint_reopen_c
 
       let s1_r = Rc::clone(&s1);
       let k_probe = ObjKey::parse("step/seed/00").unwrap();
-      let reader_h = spawn_local(async move {
-        s1_r.get(&k_probe).await
-      });
+      let reader_h = spawn_local(async move { s1_r.get(&k_probe).await });
       s1.checkpoint_catalog().await.unwrap();
       s1.put(&k_b, &vb, PutCond::overwrite()).await.unwrap();
       let read_res = reader_h.await.unwrap();
@@ -469,8 +488,15 @@ fn step_poll_cancel_get_head_range_list_during_dense_mut_and_checkpoint_reopen_c
     for (k_str, val_opt) in &expected {
       let k = ObjKey::parse(k_str).unwrap();
       match val_opt {
-        Some(v) => assert_eq!(reopened.get(&k).await.unwrap().data, *v, "key {k_str} mismatch"),
-        None => assert!(matches!(reopened.get(&k).await, Err(ObjErr::NotFound)), "deleted key {k_str} resurrected"),
+        Some(v) => assert_eq!(
+          reopened.get(&k).await.unwrap().data,
+          *v,
+          "key {k_str} mismatch"
+        ),
+        None => assert!(
+          matches!(reopened.get(&k).await, Err(ObjErr::NotFound)),
+          "deleted key {k_str} resurrected"
+        ),
       }
     }
   });

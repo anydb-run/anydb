@@ -1,8 +1,8 @@
 //! Pure SPI `WorkerEngine` / `WorkerHost` implementation for the offline ops_cert demo.
 
-use anydb_spi_type::TenantId;
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EngineStats, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
   ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx,

@@ -16,7 +16,10 @@ use crate::{
   KvUsageStore, Result, UsageTarget,
   bucket::{meta_delta_from_row, raw_delta_from_row},
   cancel::ensure_live,
-  key::{all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row, split_row_key},
+  key::{
+    all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row,
+    parse_colocated_usage_key,
+  },
   kv::{
     CasAttempt, budget_deadline, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas,
     snapshot_ts,
@@ -52,10 +55,7 @@ impl Traffic {
   }
 
   fn is_zero(self) -> bool {
-    self.read_row_cnt == 0
-      && self.write_row_cnt == 0
-      && self.read_byte == 0
-      && self.write_byte == 0
+    self.read_row_cnt == 0 && self.write_row_cnt == 0 && self.read_byte == 0 && self.write_byte == 0
   }
 
   fn apply(self, summary: &mut MonthSummary) {
@@ -99,6 +99,7 @@ impl SpaceDelta {
 #[derive(Clone)]
 pub(super) struct RawRow {
   key: Vec<u8>,
+  engine_id: u16,
   subject_kind: u8,
   subject_id: u64,
   hour: u64,
@@ -156,8 +157,105 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
 
 type OrgHours = (u64, BTreeMap<u64, HourBatch>);
 
-/// Streams `all_colocated_range()` exactly once, flushing each contiguous org shard
-/// in ascending hour order as soon as the scan crosses onto the next org.
+const DELTA_TABLE_ID: u64 = UsageDeltaRow::TABLE.get();
+const META_TABLE_ID: u64 = UsageMetaDeltaRow::TABLE.get();
+const COLOCATED_TAG: u8 = b's';
+const ROW_TAG: u8 = b'r';
+const TENANT_SHARD_LEN: u8 = 8;
+
+enum JumpTarget {
+  Seek(Vec<u8>),
+  Done,
+}
+
+fn tenant_table_row_start(tenant_id: u64, table_id: u64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(19);
+  key.push(COLOCATED_TAG);
+  key.push(TENANT_SHARD_LEN);
+  key.extend_from_slice(&tenant_id.to_be_bytes());
+  key.extend_from_slice(&table_id.to_be_bytes());
+  key.push(ROW_TAG);
+  key
+}
+
+fn next_target_after_non_row(key: &[u8]) -> Option<JumpTarget> {
+  if key.first().copied() != Some(COLOCATED_TAG) {
+    return Some(JumpTarget::Done);
+  }
+  let Some(&shard_len) = key.get(1) else {
+    return Some(JumpTarget::Seek(vec![COLOCATED_TAG, TENANT_SHARD_LEN]));
+  };
+  if shard_len < TENANT_SHARD_LEN {
+    return Some(JumpTarget::Seek(vec![COLOCATED_TAG, TENANT_SHARD_LEN]));
+  }
+  if shard_len > TENANT_SHARD_LEN {
+    return Some(JumpTarget::Done);
+  }
+  let (tenant_id, table_id, tag) = parse_colocated_usage_key(key)?;
+  let tid = table_id.get();
+  if tid < DELTA_TABLE_ID || (tid == DELTA_TABLE_ID && tag < ROW_TAG) {
+    return Some(JumpTarget::Seek(tenant_table_row_start(
+      tenant_id,
+      DELTA_TABLE_ID,
+    )));
+  }
+  if (tid == DELTA_TABLE_ID && tag > ROW_TAG)
+    || (tid > DELTA_TABLE_ID && tid < META_TABLE_ID)
+    || (tid == META_TABLE_ID && tag < ROW_TAG)
+  {
+    return Some(JumpTarget::Seek(tenant_table_row_start(
+      tenant_id,
+      META_TABLE_ID,
+    )));
+  }
+  if let Some(next_tenant) = tenant_id.checked_add(1) {
+    Some(JumpTarget::Seek(tenant_table_row_start(
+      next_tenant,
+      DELTA_TABLE_ID,
+    )))
+  } else {
+    Some(JumpTarget::Done)
+  }
+}
+
+struct FoldCtx<'a, B: KvStore + 'static> {
+  backend: &'a B,
+  engine: EngineId,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+}
+
+async fn ensure_org_hour_batch<'a, B: KvStore + 'static>(
+  cur_org: &'a mut Option<OrgHours>,
+  tenant_id: u64,
+  hour_ts: u64,
+  ctx: &FoldCtx<'_, B>,
+  removed: &mut usize,
+) -> Result<&'a mut HourBatch> {
+  let switching = matches!(cur_org, Some((cur_id, _)) if *cur_id != tenant_id);
+  if switching && let Some((prev_id, prev_map)) = cur_org.take() {
+    *removed = removed.saturating_add(
+      flush_org_hours(
+        ctx.backend,
+        prev_id,
+        ctx.engine,
+        prev_map,
+        ctx.budget,
+        ctx.abort,
+      )
+      .await?,
+    );
+  }
+  let (_, org_map) = cur_org.get_or_insert_with(|| (tenant_id, BTreeMap::new()));
+  Ok(org_map.entry(hour_ts).or_insert_with(|| HourBatch {
+    hour: hour_ts,
+    raw_li: Vec::new(),
+    meta_li: Vec::new(),
+  }))
+}
+
+/// Streams colocated `usage_delta` (6) and `usage_meta_delta` (23) rows in ascending
+/// tenant/table order, skipping irrelevant colocated tables and filtering strictly by `engine`.
 async fn fold_target_single_pass<B: KvStore + 'static>(
   backend: &B,
   engine: EngineId,
@@ -169,6 +267,12 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
     return Ok(0);
   };
   let discover_ts = snapshot_ts(backend, budget).await?;
+  let ctx = FoldCtx {
+    backend,
+    engine,
+    budget,
+    abort,
+  };
   let mut removed = 0_usize;
   let mut cur_org: Option<OrgHours> = None;
 
@@ -189,91 +293,72 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
     if pair_li.is_empty() {
       break;
     }
-    let next = pair_li
+    let full_page = pair_li.len() == FOLD_SCAN_LIMIT;
+    let fallback_next = pair_li
       .last()
-      .filter(|_| pair_li.len() == FOLD_SCAN_LIMIT)
+      .filter(|_| full_page)
       .map(|pair| next_key(&pair.key));
+    let mut jump: Option<JumpTarget> = None;
 
     for pair in pair_li {
-      let Some((_, table_id, _)) = split_row_key(&pair.key) else {
+      let Some((_, table_id, tag)) = parse_colocated_usage_key(&pair.key) else {
+        if full_page && let Some(target) = next_target_after_non_row(&pair.key) {
+          jump = Some(target);
+          break;
+        }
         continue;
       };
-      if table_id == UsageDeltaRow::TABLE {
+      if table_id == UsageDeltaRow::TABLE && tag == ROW_TAG {
         let row = decode_usage_delta_row(&pair.val)?;
-        if row.sealed || row.hour_ts >= sealed_hour {
+        if row.engine_id != engine.get() || row.sealed || row.hour_ts >= sealed_hour {
           continue;
         }
-        let org_map = match &mut cur_org {
-          Some((cur_id, map)) if *cur_id == row.tenant_id => map,
-          Some(_) => {
-            if let Some((prev_id, prev_map)) = cur_org.take() {
-              removed = removed.saturating_add(
-                flush_org_hours(backend, prev_id, engine, prev_map, budget, abort).await?,
-              );
-            }
-            &mut cur_org.insert((row.tenant_id, BTreeMap::new())).1
-          }
-          None => &mut cur_org.insert((row.tenant_id, BTreeMap::new())).1,
-        };
-        org_map
-          .entry(row.hour_ts)
-          .or_insert_with(|| HourBatch {
-            hour: row.hour_ts,
-            raw_li: Vec::new(),
-            meta_li: Vec::new(),
-          })
-          .raw_li
-          .push(RawRow {
-            key: pair.key,
-            subject_kind: row.subject_kind,
-            subject_id: row.subject_id,
-            hour: row.hour_ts,
-            delta: raw_delta_from_row(&row),
-          });
-      } else if table_id == UsageMetaDeltaRow::TABLE {
+        let batch =
+          ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
+            .await?;
+        batch.raw_li.push(RawRow {
+          key: pair.key,
+          engine_id: row.engine_id,
+          subject_kind: row.subject_kind,
+          subject_id: row.subject_id,
+          hour: row.hour_ts,
+          delta: raw_delta_from_row(&row),
+        });
+      } else if table_id == UsageMetaDeltaRow::TABLE && tag == ROW_TAG {
         let row = decode_usage_meta_delta_row(&pair.val)?;
         if row.sealed || row.hour_ts >= sealed_hour {
           continue;
         }
-        let org_map = match &mut cur_org {
-          Some((cur_id, map)) if *cur_id == row.tenant_id => map,
-          Some(_) => {
-            if let Some((prev_id, prev_map)) = cur_org.take() {
-              removed = removed.saturating_add(
-                flush_org_hours(backend, prev_id, engine, prev_map, budget, abort).await?,
-              );
-            }
-            &mut cur_org.insert((row.tenant_id, BTreeMap::new())).1
-          }
-          None => &mut cur_org.insert((row.tenant_id, BTreeMap::new())).1,
-        };
-        org_map
-          .entry(row.hour_ts)
-          .or_insert_with(|| HourBatch {
-            hour: row.hour_ts,
-            raw_li: Vec::new(),
-            meta_li: Vec::new(),
-          })
-          .meta_li
-          .push(MetaRow {
-            key: pair.key,
-            db_id: row.resource_id,
-            delta: meta_delta_from_row(&row),
-          });
+        let batch =
+          ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
+            .await?;
+        batch.meta_li.push(MetaRow {
+          key: pair.key,
+          db_id: row.resource_id,
+          delta: meta_delta_from_row(&row),
+        });
+      } else if full_page && let Some(target) = next_target_after_non_row(&pair.key) {
+        jump = Some(target);
+        break;
       }
     }
 
-    let Some(next) = next else {
-      break;
-    };
-    cursor = next;
+    match jump {
+      Some(JumpTarget::Done) => break,
+      Some(JumpTarget::Seek(target)) => cursor = target,
+      None => {
+        let Some(next) = fallback_next else {
+          break;
+        };
+        cursor = next;
+      }
+    }
     yield_now().await;
   }
 
   if let Some((prev_id, prev_map)) = cur_org.take() {
-    removed = removed.saturating_add(
-      flush_org_hours(backend, prev_id, engine, prev_map, budget, abort).await?,
-    );
+    removed = removed
+      .saturating_add(flush_org_hours(backend, prev_id, engine, prev_map, budget, abort).await?);
   }
   Ok(removed)
 }

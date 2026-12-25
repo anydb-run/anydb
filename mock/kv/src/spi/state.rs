@@ -311,7 +311,11 @@ impl State {
     self.take_waiters(&changed_li)
   }
 
-  pub(super) fn release_owned_locks(&mut self, txn_id: u64, key_set: &HashSet<Vec<u8>>) -> Vec<Waker> {
+  pub(super) fn release_owned_locks(
+    &mut self,
+    txn_id: u64,
+    key_set: &HashSet<Vec<u8>>,
+  ) -> Vec<Waker> {
     let mut out = Vec::new();
     for key in key_set {
       if let Some(holder_li) = self.locks.get_mut(key.as_slice()) {

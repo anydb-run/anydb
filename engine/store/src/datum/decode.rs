@@ -124,7 +124,11 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     ty if ty.is_array() || ty == SqlType::AnyArray => OwnedDatum::Array(
       SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
     ),
-    _ => return Err(Error::Unsupported("unsupported column type for row decoding")),
+    _ => {
+      return Err(Error::Unsupported(
+        "unsupported column type for row decoding",
+      ));
+    }
   })
 }
 

@@ -33,7 +33,10 @@ pub(super) fn lock_error(err: KvErr) -> Error {
 }
 
 /// Resolves the effective logical deadline for a lock acquisition attempt.
-pub(super) fn lock_deadline(budget: TimeoutBudget, lock_wait_ms: u64) -> Result<Option<DeadlineMs>> {
+pub(super) fn lock_deadline(
+  budget: TimeoutBudget,
+  lock_wait_ms: u64,
+) -> Result<Option<DeadlineMs>> {
   let effective = if budget.lock_deadline.is_none() && lock_wait_ms != 0 {
     let wait_deadline = Instant::now().checked_add(Duration::from_millis(lock_wait_ms));
     budget.with_lock_deadline(wait_deadline)

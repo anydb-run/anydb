@@ -29,16 +29,15 @@ impl MemVolState {
     } else {
       self.backing_capacity
     };
-    let end = offset
-      .checked_add(len)
-      .ok_or(VolErr::OutOfBounds {
-        end: u64::MAX,
-        capacity: cap,
-      })?;
+    let end = offset.checked_add(len).ok_or(VolErr::OutOfBounds {
+      end: u64::MAX,
+      capacity: cap,
+    })?;
     if end > cap {
       return Err(VolErr::OutOfBounds { end, capacity: cap });
     }
-    let start_idx = usize::try_from(offset).map_err(|_| VolErr::OutOfBounds { end, capacity: cap })?;
+    let start_idx =
+      usize::try_from(offset).map_err(|_| VolErr::OutOfBounds { end, capacity: cap })?;
     let end_idx = usize::try_from(end).map_err(|_| VolErr::OutOfBounds { end, capacity: cap })?;
     Ok((start_idx, end_idx))
   }

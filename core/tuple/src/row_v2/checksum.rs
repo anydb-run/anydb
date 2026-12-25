@@ -17,9 +17,7 @@ pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize, aad: RowKeyAad<'_>) -> R
   let (head, rest) = frame
     .split_at_checked(crc_pos)
     .ok_or(Error::ChecksumLength(frame.len()))?;
-  let tail = rest
-    .get(4..)
-    .ok_or(Error::ChecksumLength(frame.len()))?;
+  let tail = rest.get(4..).ok_or(Error::ChecksumLength(frame.len()))?;
   let key_len = u32::try_from(aad.row_key.len()).map_err(|_| Error::OffsetOverflow)?;
   let mut hasher = Crc32::new();
   hasher.update(head);
@@ -68,9 +66,7 @@ pub(super) fn verify_checksum_trailer(
   trailer_pos: usize,
   aad: RowKeyAad<'_>,
 ) -> Result<u32> {
-  let trailer = frame
-    .get(trailer_pos..)
-    .ok_or(Error::ChecksumLength(0))?;
+  let trailer = frame.get(trailer_pos..).ok_or(Error::ChecksumLength(0))?;
   if trailer.len() != CHECKSUM_TRAILER_LEN {
     return Err(Error::ChecksumLength(trailer.len()));
   }

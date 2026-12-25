@@ -74,9 +74,7 @@ pub fn mock_keyspace_set(
   for slot in slot_li(enabled_li) {
     let name = layout.name_for(slot);
     let codec = if cfg.auto_create_keyspace {
-      cluster
-        .register_keyspace(&name)
-        .map_err(map_kv_err)?
+      cluster.register_keyspace(&name).map_err(map_kv_err)?
     } else {
       cluster.codec(&name).map_err(map_kv_err)?
     };

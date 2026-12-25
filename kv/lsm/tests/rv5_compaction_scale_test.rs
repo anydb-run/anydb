@@ -34,21 +34,13 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
   let encoded = encode_manifest(&seed_manifest).unwrap();
   let m_key = ObjKey::parse("shard/99/manifest").unwrap();
   obj
-    .put(
-      &m_key,
-      &encoded,
-      PutCond::fence("shard:99", Epoch(1)),
-    )
+    .put(&m_key, &encoded, PutCond::fence("shard:99", Epoch(1)))
     .await
     .unwrap();
 
-  let lsm = LsmEngine::<_, PlatDriver, _>::open_with_cache(
-    LsmCfg::new(99, Epoch(1)),
-    obj,
-    cache,
-  )
-  .await
-  .unwrap();
+  let lsm = LsmEngine::<_, PlatDriver, _>::open_with_cache(LsmCfg::new(99, Epoch(1)), obj, cache)
+    .await
+    .unwrap();
 
   let input_ids: Vec<u64> = (1..=1_000_u64).collect();
   let output_meta = SstMeta {

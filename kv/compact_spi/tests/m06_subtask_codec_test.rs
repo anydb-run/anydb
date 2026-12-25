@@ -1,0 +1,242 @@
+use std::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  thread::yield_now,
+};
+
+use anydb_kv_compact_spi::{
+  COMPACTIONS_MAGIC, COMPACTIONS_VER, CompactionRange, CompactionsRecord, CompactionsStore,
+  JobTierSpec, PlanJobOpts, SubcompactionCheckpoint, SubcompactionPlanSpec, decode_record,
+  encode_record,
+};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_compact::{
+  CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
+  PublishedManifestProof, SstId,
+};
+use anydb_spi_type::{Epoch, ShardId};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut pinned = pin!(fut);
+  loop {
+    match pinned.as_mut().poll(&mut cx) {
+      Poll::Ready(v) => return v,
+      Poll::Pending => yield_now(),
+    }
+  }
+}
+
+#[test]
+fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
+  block_on(async {
+    let obj = MemObjStore::default();
+    let store = CompactionsStore::new(obj, "m06-spi").with_manifest_fence(1, 50);
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 50,
+    };
+
+    // Disjointness validation rejects overlapping or reversed ranges.
+    let bad_specs = vec![
+      SubcompactionPlanSpec {
+        input_sst_li: vec![SstId(1)],
+        target_level: 2,
+        part_idx: 0,
+        part_cnt: 2,
+        key_range: CompactionRange {
+          start_key: None,
+          end_key: Some(b"m".to_vec()),
+        },
+        tier_spec: None,
+        max_output_bytes: 0,
+      },
+      SubcompactionPlanSpec {
+        input_sst_li: vec![SstId(1)],
+        target_level: 2,
+        part_idx: 1,
+        part_cnt: 2,
+        key_range: CompactionRange {
+          start_key: Some(b"a".to_vec()),
+          end_key: None,
+        },
+        tier_spec: None,
+        max_output_bytes: 0,
+      },
+    ];
+    assert!(matches!(
+      store
+        .plan_subcompaction_jobs(ShardId::new(1), bad_specs, fence, 100)
+        .await,
+      Err(CompactErr::InvalidInput(_))
+    ));
+
+    // Enqueue 2 disjoint subcompactions atomically with tier spec and output quota.
+    let tier = Some(JobTierSpec::for_level(2));
+    let good_specs = vec![
+      SubcompactionPlanSpec {
+        input_sst_li: vec![SstId(1), SstId(2)],
+        target_level: 2,
+        part_idx: 0,
+        part_cnt: 2,
+        key_range: CompactionRange {
+          start_key: None,
+          end_key: Some(b"k:0500".to_vec()),
+        },
+        tier_spec: tier,
+        max_output_bytes: 4096,
+      },
+      SubcompactionPlanSpec {
+        input_sst_li: vec![SstId(2), SstId(3)],
+        target_level: 2,
+        part_idx: 1,
+        part_cnt: 2,
+        key_range: CompactionRange {
+          start_key: Some(b"k:0500".to_vec()),
+          end_key: None,
+        },
+        tier_spec: tier,
+        max_output_bytes: 4096,
+      },
+    ];
+    let (group_id, jobs) = store
+      .plan_subcompaction_jobs(ShardId::new(1), good_specs, fence, 100)
+      .await
+      .unwrap();
+    assert_eq!(jobs.len(), 2);
+
+    // ACMP v6 codec roundtrip preserves extended subjob metadata.
+    let rec: CompactionsRecord = store.load_record().await.unwrap();
+    let raw = encode_record(&rec).unwrap();
+    assert_eq!(&raw[..4], &COMPACTIONS_MAGIC);
+    assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), COMPACTIONS_VER);
+    let decoded = decode_record(&raw).unwrap();
+    assert_eq!(decoded, rec);
+    assert_eq!(decoded.job_ext_li.len(), 2);
+    assert_eq!(decoded.job_ext_li[0].group_id, Some(group_id));
+    assert_eq!(decoded.job_ext_li[0].tier_spec, tier);
+
+    // Claim both parts across different workers and checkpoint part 0.
+    let c0 = store.claim_job("w-0", 110).await.unwrap().unwrap();
+    let c1 = store.claim_job("w-1", 110).await.unwrap().unwrap();
+    let ckpt = SubcompactionCheckpoint {
+      resume_after_key: Some(b"k:0250".to_vec()),
+      flushed_output_sst_li: vec![SstId(10)],
+      processed_entry_cnt: 250,
+      flushed_byte: 4200,
+    };
+    store
+      .checkpoint_subcompaction(
+        c0.id,
+        "w-0",
+        c0.epoch,
+        CompactProgress {
+          job_id: c0.id,
+          processed_byte: 4200,
+          total_byte: 8400,
+          output_sst_li: vec![SstId(10)],
+          updated_ms: 120,
+        },
+        ckpt.clone(),
+      )
+      .await
+      .unwrap();
+
+    // Refresh c1 heartbeat at 400 so only c0's lease (120) expires at 620.
+    store
+      .heartbeat_job(
+        c1.id,
+        "w-1",
+        c1.epoch,
+        CompactProgress {
+          job_id: c1.id,
+          processed_byte: 100,
+          total_byte: 1000,
+          output_sst_li: Vec::new(),
+          updated_ms: 400,
+        },
+      )
+      .await
+      .unwrap();
+
+    // Reclaim c0 after lease expiration preserves checkpoint and bumps epoch.
+    let reclaimed = store.reclaim_stale_jobs(120 + 500, 500).await.unwrap();
+    assert_eq!(reclaimed, vec![c0.id]);
+    let stale_err = store
+      .mark_compacted(c0.id, "w-0", c0.epoch, vec![SstId(10)], 700)
+      .await
+      .unwrap_err();
+    assert!(matches!(stale_err, CompactErr::StaleEpoch { .. }));
+
+    // Reclaim w-2 finishes c0 from checkpoint; w-1 finishes c1.
+    let c0_resumed = store.claim_job("w-2", 710).await.unwrap().unwrap();
+    assert_eq!(c0_resumed.id, c0.id);
+    let ext0 = store.load_job_ext(c0.id).await.unwrap().unwrap();
+    assert_eq!(ext0.checkpoint, Some(ckpt));
+
+    let f0 = store
+      .mark_compacted(
+        c0_resumed.id,
+        "w-2",
+        c0_resumed.epoch,
+        vec![SstId(10), SstId(11)],
+        750,
+      )
+      .await
+      .unwrap();
+    store
+      .mark_compacted(c1.id, "w-1", c1.epoch, vec![SstId(12)], 760)
+      .await
+      .unwrap();
+
+    let proof = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: f0.id,
+      job_epoch: f0.epoch,
+      base_manifest_ver: 1,
+      published_manifest_ver: 2,
+      output_sst_li: vec![SstId(10), SstId(11), SstId(12)],
+    };
+    let committed = store
+      .commit_subcompaction_group(group_id, proof.clone(), 800)
+      .await
+      .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert!(
+      committed
+        .iter()
+        .all(|j| j.state == CompactionJobState::Committed)
+    );
+
+    // Idempotent replay succeeds.
+    let replayed = store
+      .commit_subcompaction_group(group_id, proof, 810)
+      .await
+      .unwrap();
+    assert_eq!(replayed, committed);
+
+    // Single job with meta preserves tier spec.
+    let single = store
+      .plan_job_with_meta(PlanJobOpts {
+        shard: ShardId::new(1),
+        input_sst_li: vec![SstId(20)],
+        target_level: 3,
+        fence: CompactionManifestFence {
+          compactor_epoch: Epoch(1),
+          manifest_ver: 2,
+          min_l0_ulid_ms: 50,
+        },
+        tier_spec: Some(JobTierSpec::disabled(64 * 1024)),
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        now_ms: 820,
+      })
+      .await
+      .unwrap();
+    let single_ext = store.load_job_ext(single.id).await.unwrap().unwrap();
+    assert_eq!(single_ext.tier_spec, Some(JobTierSpec::disabled(64 * 1024)));
+  });
+}

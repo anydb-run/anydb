@@ -107,11 +107,7 @@ impl GcSafePoint {
   /// Minimum protected timestamp across all active barriers at `now`.
   pub fn barrier_floor(&mut self, now: Instant) -> Option<HlcTs> {
     self.prune_expired(now);
-    self
-      .barrier_map
-      .values()
-      .map(|b| b.safe_point)
-      .min()
+    self.barrier_map.values().map(|b| b.safe_point).min()
   }
 
   /// Installs or renews a namespaced GC barrier.

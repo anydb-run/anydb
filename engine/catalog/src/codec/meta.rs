@@ -18,8 +18,7 @@ pub(crate) fn encode_database(meta: &DatabaseMeta) -> Result<Vec<u8>> {
   w.u32(meta.max_conn);
   let flags = u8::from(meta.is_template) | (u8::from(meta.allow_connections) << 1);
   w.u8(flags);
-  let extent_cnt =
-    u32::try_from(meta.phys_extent_li.len()).map_err(|_| Error::CorruptValue)?;
+  let extent_cnt = u32::try_from(meta.phys_extent_li.len()).map_err(|_| Error::CorruptValue)?;
   w.u32(extent_cnt);
   for extent in &meta.phys_extent_li {
     w.i64(extent.start_phys_id);

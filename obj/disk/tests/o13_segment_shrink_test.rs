@@ -14,9 +14,7 @@ use anydb_obj_disk::{
   },
   vol::{DirSegVol, RawBlockVol},
 };
-use anydb_spi_obj::{
-  CodecKind, ObjKey, ObjStore, PutCond, StreamClass, VolKind, VolStore,
-};
+use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, StreamClass, VolKind, VolStore};
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -114,10 +112,25 @@ fn o13_compression_passthrough_seal_and_filter_lookup() {
     let sealed_id = store.seal_active_segment().await.unwrap();
     assert_eq!(sealed_id, 0);
     assert_eq!(store.active_seg_id(), 1);
-    assert!(store.lookup_sealed_segment(0, &k_lz4).await.unwrap().is_some());
-    assert!(store.lookup_sealed_segment(0, &k_noise).await.unwrap().is_some());
+    assert!(
+      store
+        .lookup_sealed_segment(0, &k_lz4)
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+      store
+        .lookup_sealed_segment(0, &k_noise)
+        .await
+        .unwrap()
+        .is_some()
+    );
     let missing = ObjKey::parse("tier/definitely-absent").unwrap();
-    assert_eq!(store.lookup_sealed_segment(0, &missing).await.unwrap(), None);
+    assert_eq!(
+      store.lookup_sealed_segment(0, &missing).await.unwrap(),
+      None
+    );
 
     // 5. Online expansion via MemVolStore::grow_to + refresh_capacity.
     let new_cap = SUPERBLOCK_GUARD_SIZE as u64 + 8 * seg_bytes;
@@ -133,18 +146,17 @@ fn o13_shrink_evacuates_tail_and_discards_across_dir_and_mem() {
     // Part A: DirSegVol shrink deletes tail segment files and preserves tail objects.
     let dir = CleanDir(temp_root("dir-shrink"));
     let seg_bytes = 64 * 1024_u64;
-    let store = DiskObjStore::open_with_raw_probe(
-      DiskCfg::new(dir.0.clone()),
-      None,
-      seg_bytes,
-    )
-    .await
-    .unwrap();
+    let store = DiskObjStore::open_with_raw_probe(DiskCfg::new(dir.0.clone()), None, seg_bytes)
+      .await
+      .unwrap();
     assert_eq!(store.vol().vol_kind(), VolKind::DirSeg);
 
     // Put object in seg 0, rotate to seg 1, seg 2, put tail objects on seg 2.
     let k0 = ObjKey::parse("head/k0").unwrap();
-    store.put(&k0, b"head-v0", PutCond::if_absent()).await.unwrap();
+    store
+      .put(&k0, b"head-v0", PutCond::if_absent())
+      .await
+      .unwrap();
     store.seal_active_segment().await.unwrap(); // seg 0 sealed -> active 1
     store.seal_active_segment().await.unwrap(); // seg 1 sealed -> active 2 (empty seg 1 has 0 live!)
 
@@ -166,14 +178,18 @@ fn o13_shrink_evacuates_tail_and_discards_across_dir_and_mem() {
     drop(store);
 
     // Reopen shrunk store and confirm data intact.
-    let reopened = DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap();
+    let reopened = DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+      .await
+      .unwrap();
     assert_eq!(reopened.get(&k0).await.unwrap().data, b"head-v0");
     assert_eq!(reopened.get(&k_tail).await.unwrap().data, tail_payload);
     drop(reopened);
 
     // Verify zero-config DirSegVol shrink removes tail file segment indices >= 6 (384 KiB / 64 KiB).
     let seg_dir = dir.0.join("segments");
-    let dv = DirSegVol::open(&seg_dir, 4096, seg_bytes, target).await.unwrap();
+    let dv = DirSegVol::open(&seg_dir, 4096, seg_bytes, target)
+      .await
+      .unwrap();
     assert_eq!(dv.capacity_byte(), target);
     assert!(!seg_dir.join("seg_000010.dat").exists());
 
@@ -187,7 +203,10 @@ fn o13_shrink_evacuates_tail_and_discards_across_dir_and_mem() {
     s_c.put(&k0, b"stay-0", PutCond::if_absent()).await.unwrap();
     s_c.seal_active_segment().await.unwrap();
     s_c.seal_active_segment().await.unwrap(); // active = 2
-    s_c.put(&k_tail, &tail_payload, PutCond::if_absent()).await.unwrap();
+    s_c
+      .put(&k_tail, &tail_payload, PutCond::if_absent())
+      .await
+      .unwrap();
     drop(s_c);
 
     // Inject SHRINK_STATE_EVACUATING on superblock before tail discard.
@@ -252,7 +271,10 @@ fn o13_superblock_survives_single_slot_corruption() {
       .await
       .unwrap();
     let key = ObjKey::parse("sb/key").unwrap();
-    store.put(&key, b"sb-val", PutCond::if_absent()).await.unwrap();
+    store
+      .put(&key, b"sb-val", PutCond::if_absent())
+      .await
+      .unwrap();
     store.seal_active_segment().await.unwrap();
     drop(store);
 

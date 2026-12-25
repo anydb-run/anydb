@@ -23,4 +23,4 @@ pub use notify::{
   EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_PUT, EVENT_OBJECT_REMOVED,
   EVENT_OBJECT_REMOVED_DELETE, ensure_bucket_resource, lookup_bucket_resource, stage_bucket_event,
 };
-pub use pack::PackRefIndex;
+pub use pack::{DualViewSummary, PackRefIndex};

@@ -58,7 +58,11 @@ impl LeaseStateMachine {
           Ok(())
         } else {
           Err(DriverErr::Internal(
-            format!("non-contiguous lease slot: expected {expected}, got {}", slot.0).into(),
+            format!(
+              "non-contiguous lease slot: expected {expected}, got {}",
+              slot.0
+            )
+            .into(),
           ))
         }
       }
@@ -167,8 +171,8 @@ impl LeaseStateMachine {
         } else if ttl_ms == 0 {
           Err(DriverErr::InvalidInput("lease ttl_ms must be > 0".into()))
         } else {
-          match entry.pending {
-            Some(p) if p.owner == owner && p.epoch == epoch => {
+          match (entry.pending, entry.serviceable) {
+            (Some(p), _) if p.owner == owner && p.epoch == epoch => {
               let seq = 1;
               entry.pending = None;
               entry.serviceable = Some(ServiceableLease {
@@ -184,6 +188,27 @@ impl LeaseStateMachine {
                 epoch: Epoch(epoch),
                 expire_ms: DeadlineMs(local_now_ms.saturating_add(ttl_ms)),
               }))
+            }
+            (None, Some(s)) if s.owner == owner && s.epoch == epoch => {
+              if s.seq != 1 {
+                Err(DriverErr::InvalidInput("superseded lease grant".into()))
+              } else if s.ttl_ms != ttl_ms {
+                Err(DriverErr::InvalidInput("mismatched lease ttl_ms".into()))
+              } else {
+                // Idempotent retry after a prior Publish committed and its reply was lost.
+                let expire_ms = match self.observed_mono.get(&shard) {
+                  Some(&(ep, seq, obs_at)) if ep == s.epoch && seq == s.seq => {
+                    obs_at.saturating_add(s.ttl_ms)
+                  }
+                  _ => local_now_ms.saturating_add(s.ttl_ms),
+                };
+                Ok(Some(LeaseGrant {
+                  shard: ShardId(shard),
+                  owner: NodeId(owner),
+                  epoch: Epoch(epoch),
+                  expire_ms: DeadlineMs(expire_ms),
+                }))
+              }
             }
             _ => Err(DriverErr::InvalidInput(
               "missing matching pending lease handoff".into(),

@@ -176,21 +176,22 @@ impl<V: VolStore> DiskObjStore<V> {
     let mut tail_page = None;
     if vol_meta.active_seg_id == u64::MAX {
       let new_id = vol_meta.next_seg_id;
-      open_fresh_segment(&vol, new_id, effective_seg_bytes, cat.next_lsn, &mut tail_page).await?;
+      open_fresh_segment(
+        &vol,
+        new_id,
+        effective_seg_bytes,
+        cat.next_lsn,
+        &mut tail_page,
+      )
+      .await?;
       vol_meta.active_seg_id = new_id;
       vol_meta.active_seg_off = SEGMENT_HEADER_LEN;
       vol_meta.next_seg_id = new_id + 1;
-      Self::persist_superblock_with_cat(
-        &vol,
-        &wal_path,
-        cfg.sync_policy,
-        &mut cat,
-        &mut vol_meta,
-      )
-      .await?;
-    } else {
-      let _ = read_and_verify_segment_header(&vol, vol_meta.active_seg_id, effective_seg_bytes)
+      Self::persist_superblock_with_cat(&vol, &wal_path, cfg.sync_policy, &mut cat, &mut vol_meta)
         .await?;
+    } else {
+      let _ =
+        read_and_verify_segment_header(&vol, vol_meta.active_seg_id, effective_seg_bytes).await?;
       let mut resolved_max_end = None;
       if let Some(m_seg) = tail_max_seg
         && m_seg == vol_meta.active_seg_id
@@ -320,7 +321,10 @@ impl<V: VolStore> DiskObjStore<V> {
     self.put_inner(key, data, cond, expected_checksum).await
   }
 
-  pub(crate) async fn lookup_live_entry_locked(&self, key: &ObjKey) -> ObjResult<Option<CatalogEntry>> {
+  pub(crate) async fn lookup_live_entry_locked(
+    &self,
+    key: &ObjKey,
+  ) -> ObjResult<Option<CatalogEntry>> {
     let idx = {
       let state = self.catalog.borrow();
       if let Some(op) = state.overlay.get(key.as_str()) {
@@ -338,7 +342,11 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(None)
   }
 
-  pub(crate) async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
+  pub(crate) async fn check_put_cond_locked(
+    &self,
+    key: &ObjKey,
+    cond: &PutCond,
+  ) -> ObjResult<Epoch> {
     let mut cur_fence = Epoch(0);
     if let Some(f) = &cond.fence {
       cur_fence = self.read_stored_fence(&f.scope).await?;
@@ -372,7 +380,12 @@ impl<V: VolStore> DiskObjStore<V> {
   async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
     let (seg_id, active_off, seg_bytes, next_seg_id) = {
       let vm = self.vol_meta.borrow();
-      (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes, vm.next_seg_id)
+      (
+        vm.active_seg_id,
+        vm.active_seg_off,
+        vm.seg_bytes,
+        vm.next_seg_id,
+      )
     };
     let entries: Vec<(String, u64)> = self
       .catalog
@@ -418,7 +431,9 @@ impl<V: VolStore> DiskObjStore<V> {
     }
     let _ = self.seal_and_rotate_locked().await?;
     let vm = self.vol_meta.borrow();
-    if SEGMENT_HEADER_LEN.saturating_add(needed).saturating_add(estimate_seal_reserve(1) as u64)
+    if SEGMENT_HEADER_LEN
+      .saturating_add(needed)
+      .saturating_add(estimate_seal_reserve(1) as u64)
       > vm.seg_bytes
     {
       return Err(ObjErr::PayloadTooLarge {
@@ -491,12 +506,12 @@ impl<V: VolStore> DiskObjStore<V> {
       return Err(ObjErr::InvalidArg("key too long".into()));
     };
     let frame_total = FRAME_HEADER_LEN + key_bytes.len() as u64 + stored_slice.len() as u64;
-    let payload_crc = if stored_codec == CodecKind::Raw && payload_checksum.alg == ChecksumAlg::Crc32c
-    {
-      payload_checksum.value
-    } else {
-      crc32c(stored_slice)
-    };
+    let payload_crc =
+      if stored_codec == CodecKind::Raw && payload_checksum.alg == ChecksumAlg::Crc32c {
+        payload_checksum.value
+      } else {
+        crc32c(stored_slice)
+      };
     let (seg_id, frame_off) = match self.allocate_frame_space_locked(frame_total).await {
       Ok(v) => v,
       Err(err) => {
@@ -581,8 +596,7 @@ impl<V: VolStore> DiskObjStore<V> {
         meta_flags: pack_meta_flags(stored_codec, cond.stream_class, stored_high_entropy),
       },
     };
-    let new_wal_len =
-      append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+    let new_wal_len = append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
     let need_checkpoint = {
       let mut vm = self.vol_meta.borrow_mut();
       vm.active_seg_off = new_end;

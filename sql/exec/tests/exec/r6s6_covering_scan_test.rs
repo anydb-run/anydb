@@ -18,9 +18,9 @@ use anydb_exec::{
 };
 use anydb_index::{Handle, LOCAL_INCLUDE_TAG, index_prefix};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_spi_kv::{CommitRes, KvBatch, KvResult, ScanStatus, ShardFence, VersionedVal};
 use anydb_spi_type::{DeadlineMs, Epoch};
-use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use anydb_tuple::{KeyDatum, encode_key, encode_value};

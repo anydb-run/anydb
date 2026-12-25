@@ -108,8 +108,7 @@ impl<B: KvStore> DdlQueue<B> {
       let ptr_key = add_col_ptr_key(job.org_id, job.db_id, job.table_id);
       mutation_li.push(CatalogMutation::delete(&ptr_key));
     }
-    mutation_li
-      .push(CatalogMutation::put(&archive, &encoded).with_cond(WriteCond::IfAbsent));
+    mutation_li.push(CatalogMutation::put(&archive, &encoded).with_cond(WriteCond::IfAbsent));
     mutation_li.push(CatalogMutation::put(&archive_index, &[]).with_cond(WriteCond::IfAbsent));
     match commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await {
       Ok(_) => {}

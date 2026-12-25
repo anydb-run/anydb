@@ -59,7 +59,8 @@ impl NodeState {
       return;
     }
     self.fenced = true;
-    let pending: Vec<(Slot, PendingProposal)> = self.pending.iter().map(|(&s, p)| (s, p.clone())).collect();
+    let pending: Vec<(Slot, PendingProposal)> =
+      self.pending.iter().map(|(&s, p)| (s, p.clone())).collect();
     self.pending.clear();
     for (slot, prop) in pending {
       self.events.push_back(ConsensusEvent::ProposalDropped {
@@ -75,11 +76,13 @@ impl NodeState {
     while let Some((key, payload)) = self.decided.get(&Slot(next)).cloned() {
       let slot = Slot(next);
       self.committed_slot = Some(slot);
-      self.events.push_back(ConsensusEvent::Commit(CommittedEntry {
-        slot,
-        key,
-        payload,
-      }));
+      self
+        .events
+        .push_back(ConsensusEvent::Commit(CommittedEntry {
+          slot,
+          key,
+          payload,
+        }));
       next = next.saturating_add(1);
     }
   }
@@ -212,9 +215,13 @@ impl ClusterHub {
           continue;
         }
         // Existing decided entry in quorum takes precedence; otherwise lowest ValueKey wins.
-        let decided_in_quorum = group
-          .iter()
-          .find_map(|m| self.nodes.get(m).and_then(|st| st.decided.get(&slot)).cloned());
+        let decided_in_quorum = group.iter().find_map(|m| {
+          self
+            .nodes
+            .get(m)
+            .and_then(|st| st.decided.get(&slot))
+            .cloned()
+        });
         let (win_key, win_payload) = match decided_in_quorum {
           Some(existing) => existing,
           None => {
@@ -265,13 +272,13 @@ impl ClusterHub {
         }
         if let Some(src_st) = self.nodes.get(&src) {
           for (&s, (k, p)) in src_st.decided.range(Slot(after_snap_next)..) {
-            if !entries.iter().any(|(es, _, _)| *es == s) {
+            if !entries.iter().any(|(es, ..)| *es == s) {
               entries.push((s, *k, p.clone()));
             }
           }
         }
       }
-      entries.sort_unstable_by_key(|(s, _, _)| *s);
+      entries.sort_unstable_by_key(|(s, ..)| *s);
       if let Some(dst_st) = self.nodes.get_mut(&dst) {
         for (s, k, p) in entries {
           dst_st.apply_decision(s, k, p);
@@ -351,10 +358,12 @@ impl MemConsensusCluster {
       st.persist_fail_armed = false;
       st.pending.clear();
       st.events.clear();
-      let min_open = st
-        .committed_slot
-        .map_or(0, |s| s.0.saturating_add(1))
-        .max(st.decided.keys().last().map_or(0, |s| s.0.saturating_add(1)));
+      let min_open = st.committed_slot.map_or(0, |s| s.0.saturating_add(1)).max(
+        st.decided
+          .keys()
+          .last()
+          .map_or(0, |s| s.0.saturating_add(1)),
+      );
       st.next_open_slot = min_open;
     }
   }
@@ -377,7 +386,9 @@ impl MemConsensusCluster {
     }
     // Require a minimum valid envelope prefix (`QPXM` + 8-byte sender id).
     if bytes.len() < 12 || &bytes[0..4] != b"QPXM" {
-      return Err(DriverErr::InvalidInput("malformed consensus envelope".into()));
+      return Err(DriverErr::InvalidInput(
+        "malformed consensus envelope".into(),
+      ));
     }
     let claimed_sender = NodeId(u64::from_le_bytes([
       bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],

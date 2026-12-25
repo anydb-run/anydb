@@ -202,3 +202,45 @@ fn size_bytes_covers_the_plan_heap() {
     "the measured budget covers the Rc plan heap"
   );
 }
+
+#[test]
+fn retain_table_versions_scale_1000_tables_and_overwrite_bytes_accurate() {
+  let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let sample_key = key("q0");
+  let base_org = sample_key.org_id;
+  let base_db = sample_key.db_id;
+
+  // Verify repeated insert updates existing plan bytes cleanly without drift.
+  cache.insert(sample_key.clone(), plan(4));
+  let b1 = cache.size_bytes();
+  cache.insert(sample_key.clone(), plan(12));
+  let b2 = cache.size_bytes();
+  assert_eq!(cache.len(), 1);
+  assert_eq!(b2, b1 + 8 * size_of::<PlanNode>());
+  cache.insert(sample_key.clone(), plan(2));
+  assert_eq!(cache.size_bytes(), b1 - 2 * size_of::<PlanNode>());
+
+  // Scale check: C = 10_000 plans across M = 1_000 tables with T = 3 tables each.
+  cache.clear();
+  assert_eq!(cache.size_bytes(), 0);
+  let current: Vec<(TableId, u64)> = (1..=1_000_u64)
+    .map(|id| (TableId::new(id), if id <= 900 { 1 } else { 2 }))
+    .collect();
+  for i in 0..10_000_u64 {
+    let mut k = key(&format!("select_{i}"));
+    let t0 = TableId::new((i % 1000) + 1);
+    let t1 = TableId::new(((i + 1) % 1000) + 1);
+    let t2 = TableId::new(((i + 2) % 1000) + 1);
+    k.table_ver_li = [(t0, 1), (t1, 1), (t2, 1)].into_iter().collect();
+    cache.insert(k, plan(0));
+  }
+  assert_eq!(cache.len(), 10_000);
+  cache.retain_table_versions(base_org, base_db, &current);
+
+  // Plans touching any table in 901..=1000 (version bumped to 2) were invalidated; others remain.
+  for i in 0..10_000_u64 {
+    let k = key(&format!("select_{i}"));
+    let touches_bumped = (0..3_u64).any(|d| ((i + d) % 1000) + 1 > 900);
+    assert_eq!(cache.get(&k).is_some(), !touches_bumped);
+  }
+}

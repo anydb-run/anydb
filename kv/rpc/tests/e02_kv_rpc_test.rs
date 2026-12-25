@@ -86,40 +86,102 @@ impl KvLocalStore for CountingKv {
   ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     Ok(Vec::new())
   }
-  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+  async fn txn_prepare(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnCommitReq,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+  async fn txn_status(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnStatusReq,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+  async fn txn_get(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_single_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+    _ts: HlcTs,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+  async fn txn_scan(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+  async fn txn_lock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnLockReq,
+    _d: Option<DeadlineMs>,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock_pess(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockPessReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+  async fn txn_delete_range(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnDeleteRangeReq,
+  ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+  async fn poll_cdc(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 }
@@ -181,10 +243,7 @@ async fn kv_rpc_idempotency_pre_dispatch_expiry_and_cleanup() {
     .await
     .unwrap();
   assert_eq!(put_cnt.get(), 1);
-  assert_eq!(
-    client.get(b"k1", 100).await.unwrap(),
-    Some(b"v1".to_vec())
-  );
+  assert_eq!(client.get(b"k1", 100).await.unwrap(), Some(b"v1".to_vec()));
   let status = client.query_idem(b"k1", 100, idem_key).await.unwrap();
   assert_eq!(status.state, IDEM_DONE_OK);
 
@@ -277,40 +336,102 @@ impl KvLocalStore for SpyKv {
   ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     self.inner.scan(shard, epoch, req).await
   }
-  async fn txn_prepare(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+  async fn txn_prepare(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnPrepareReq,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
     self.inner.txn_prepare(s, e, r).await
   }
-  async fn txn_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_commit(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnCommitReq,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     self.inner.txn_commit(s, e, r).await
   }
-  async fn txn_abort(&self, s: ShardId, e: Option<Epoch>, r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     self.inner.txn_abort(s, e, r).await
   }
-  async fn txn_status(&self, s: ShardId, e: Option<Epoch>, r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+  async fn txn_status(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnStatusReq,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
     self.inner.txn_status(s, e, r).await
   }
-  async fn txn_unlock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
     self.inner.txn_unlock(s, e, r).await
   }
-  async fn txn_get(&self, s: ShardId, e: Option<Epoch>, r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+  async fn txn_get(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
     self.inner.txn_get(s, e, r).await
   }
-  async fn txn_single_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq, ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_single_commit(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnPrepareReq,
+    ts: HlcTs,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     self.inner.txn_single_commit(s, e, r, ts).await
   }
-  async fn txn_scan(&self, s: ShardId, e: Option<Epoch>, r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+  async fn txn_scan(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
     self.inner.txn_scan(s, e, r).await
   }
-  async fn txn_lock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnLockReq, d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+  async fn txn_lock(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnLockReq,
+    d: Option<DeadlineMs>,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
     self.inner.txn_lock(s, e, r, d).await
   }
-  async fn txn_unlock_pess(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock_pess(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnUnlockPessReq,
+  ) -> Result<(), KvRpcErr> {
     self.inner.txn_unlock_pess(s, e, r).await
   }
-  async fn txn_delete_range(&self, s: ShardId, e: Option<Epoch>, r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+  async fn txn_delete_range(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvTxnDeleteRangeReq,
+  ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     self.inner.txn_delete_range(s, e, r).await
   }
-  async fn poll_cdc(&self, s: ShardId, e: Option<Epoch>, r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+  async fn poll_cdc(
+    &self,
+    s: ShardId,
+    e: Option<Epoch>,
+    r: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
     self.inner.poll_cdc(s, e, r).await
   }
 }
@@ -487,10 +608,7 @@ async fn e02_retry_budget_never_resets_across_stale_epoch_hops() {
     .put(k_on_n3.clone(), b"v_a".to_vec(), 100)
     .await
     .unwrap();
-  client_b
-    .put(k_on_n3, b"v_b".to_vec(), 100)
-    .await
-    .unwrap();
+  client_b.put(k_on_n3, b"v_b".to_vec(), 100).await.unwrap();
   let idems: Vec<u64> = seen3.borrow().iter().filter_map(|(_, k)| *k).collect();
   assert_eq!(idems.len(), 2);
   assert_ne!(idems[0], 0);

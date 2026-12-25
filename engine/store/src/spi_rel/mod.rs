@@ -17,9 +17,8 @@ use anydb_spi_rel::{
   DatabaseMeta, IdRange, RelCatalog, RelErr, RelResult, SchemaFence, TableMeta, TableSchema,
 };
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
-use ihash::{HashMap, HashMapExt, HashSet};
-
 pub use codec::{decode_spi_row, encode_spi_row};
+use ihash::{HashMap, HashMapExt, HashSet};
 pub use key::{
   DecodedKey, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range, rel_table_range,
   try_encode_spi_key_col,
@@ -207,7 +206,12 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     };
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
-    Ok(KvRelTxn::new(self.kv.clone(), Rc::clone(&self.state), kv_txn, fence))
+    Ok(KvRelTxn::new(
+      self.kv.clone(),
+      Rc::clone(&self.state),
+      kv_txn,
+      fence,
+    ))
   }
 }
 

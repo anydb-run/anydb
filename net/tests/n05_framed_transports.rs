@@ -2,22 +2,14 @@
 //! half-frame reads, cancellation poisoning, zero idle staging bytes, and single vectored flush.
 
 use std::{
-  env::temp_dir,
-  fs::remove_file,
-  io,
-  net::Ipv4Addr,
-  process::id as process_id,
-  rc::Rc,
+  env::temp_dir, fs::remove_file, io, net::Ipv4Addr, process::id as process_id, rc::Rc,
   time::Duration,
 };
 
-use anydb_net::{Error, FrameCodec, FramedStream, NetListener, Result as NetResult, TlsAcceptorSlot};
-use hio::{
-  current_net_core,
-  tcp::TcpStream,
-  tls::TlsConnector,
-  uds::UnixStream,
+use anydb_net::{
+  Error, FrameCodec, FramedStream, NetListener, Result as NetResult, TlsAcceptorSlot,
 };
+use hio::{current_net_core, tcp::TcpStream, tls::TlsConnector, uds::UnixStream};
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
 use hio_chan::oneshot;
@@ -109,11 +101,8 @@ async fn uds_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
 
     // 2. Half-frame arrival followed by read cancellation leaves outbound fatal write intact.
     let conn_cancel = listener.accept_plain().await.map_err(io::Error::other)?;
-    let mut cancel_stream = FramedStream::<_, TagLen>::with_pool(
-      conn_cancel.io,
-      cfg,
-      Rc::clone(&conn_cancel.pool),
-    );
+    let mut cancel_stream =
+      FramedStream::<_, TagLen>::with_pool(conn_cancel.io, cfg, Rc::clone(&conn_cancel.pool));
     let _ = uds_half_rx.await;
     let timed = timeout(Duration::from_millis(35), cancel_stream.read_frame()).await;
     assert!(timed.is_err(), "half-frame must time out before completion");
@@ -185,8 +174,8 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     .map_err(|_| io::Error::other("cert gen"))?;
   let cert_der = cert.der().to_vec();
   let key_der = signing_key.serialize_der();
-  let slot = TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der))
-    .map_err(io::Error::other)?;
+  let slot =
+    TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der)).map_err(io::Error::other)?;
 
   let mut root = RootCertStore::empty();
   let _ = root.add(CertificateDer::from(cert_der));
@@ -241,11 +230,8 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
       .accept_tls(&server_slot)
       .await
       .map_err(io::Error::other)?;
-    let mut cancel_stream = FramedStream::<_, TagLen>::with_pool(
-      conn_cancel.io,
-      cfg,
-      Rc::clone(&conn_cancel.pool),
-    );
+    let mut cancel_stream =
+      FramedStream::<_, TagLen>::with_pool(conn_cancel.io, cfg, Rc::clone(&conn_cancel.pool));
     let _ = tls_half_rx.await;
     sleep(Duration::from_millis(5)).await;
     let timed = timeout(

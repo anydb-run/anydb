@@ -57,7 +57,9 @@ impl TriggerRule {
       )));
     }
     if self.max_attempts == 0 {
-      return Err(TriggerErr::InvalidRule(Box::from("max_attempts must be >= 1")));
+      return Err(TriggerErr::InvalidRule(Box::from(
+        "max_attempts must be >= 1",
+      )));
     }
     Ok(())
   }

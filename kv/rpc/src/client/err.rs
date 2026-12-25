@@ -4,7 +4,10 @@ use anydb_cluster_route::{RouteErr, RouteRetryErr};
 use anydb_spi_type::DeadlineMs;
 use hio_rpc::{CallBudget, RpcErr};
 
-use crate::proto::{KvRpcErr, decode_err};
+use crate::{
+  proto::{KvRpcErr, decode_err},
+  util::deadline_ms_from_remaining,
+};
 
 pub(super) type ClientErr = RouteRetryErr<KvRpcErr>;
 
@@ -17,10 +20,7 @@ pub(super) fn check_budget(budget: CallBudget) -> Result<(), ClientErr> {
 
 pub(super) fn deadline_from_budget(budget: CallBudget) -> Result<DeadlineMs, KvRpcErr> {
   let rem = budget.remaining().ok_or(KvRpcErr::Timeout)?;
-  let now_ms = hio_exec::try_now_ms()
-    .map_err(|_| KvRpcErr::Internal("hio runtime monotonic clock unavailable".into()))?;
-  let delta_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
-  Ok(DeadlineMs::new(now_ms.saturating_add(delta_ms)))
+  deadline_ms_from_remaining(rem)
 }
 
 pub(super) fn client_err_to_kv(err: ClientErr) -> KvRpcErr {

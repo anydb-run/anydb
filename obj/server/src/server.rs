@@ -1,17 +1,10 @@
 //! `hio_rpc` server adapter exposing local object storage over unary and streaming RPCs.
 
-use std::{
-  cell::Cell,
-  future::poll_fn,
-  pin::pin,
-  rc::Rc,
-  task::Poll,
-  time::Duration,
-};
+use std::{cell::Cell, future::poll_fn, pin::pin, rc::Rc, task::Poll, time::Duration};
 
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult, ObjStore,
-  ObjStreamStore, RangeSpec,
+  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
+  RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio_quic_plain::{PlainEndpoint, PlainStream};
@@ -73,10 +66,8 @@ impl<S: ObjStore + ObjStreamStore + Clone + 'static> ObjRpcHandler<S, S> {
   }
 }
 
-impl<
-  S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore + Clone + 'static,
-> ObjRpcHandler<S, P>
+impl<S: ObjStore + ObjStreamStore + Clone + 'static, P: ObjStore + ObjStreamStore + Clone + 'static>
+  ObjRpcHandler<S, P>
 {
   /// Wraps physical drives with explicit volume UUIDs and a deferred logical pool handle (`IF131` + `IF184` + `IF187`).
   pub fn new_multi_with_pool_handle(
@@ -447,12 +438,18 @@ impl DecodedUnary {
 
 fn decode_unary(method_id: u32, payload: &[u8]) -> Result<DecodedUnary, ObjErr> {
   match method_id {
-    M_PUT => decode_msg(payload).map(DecodedUnary::Put).map_err(map_rpc_err),
-    M_GET => decode_msg(payload).map(DecodedUnary::Get).map_err(map_rpc_err),
+    M_PUT => decode_msg(payload)
+      .map(DecodedUnary::Put)
+      .map_err(map_rpc_err),
+    M_GET => decode_msg(payload)
+      .map(DecodedUnary::Get)
+      .map_err(map_rpc_err),
     M_RANGE_READ => decode_msg(payload)
       .map(DecodedUnary::RangeRead)
       .map_err(map_rpc_err),
-    M_HEAD => decode_msg(payload).map(DecodedUnary::Head).map_err(map_rpc_err),
+    M_HEAD => decode_msg(payload)
+      .map(DecodedUnary::Head)
+      .map_err(map_rpc_err),
     M_DELETE => decode_msg(payload)
       .map(DecodedUnary::Delete)
       .map_err(map_rpc_err),
@@ -554,9 +551,7 @@ pub struct ObjRpcServer<D: UdpDriver, S, P = S> {
   handler: ObjRpcHandler<S, P>,
 }
 
-impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
-  ObjRpcServer<D, S, S>
-{
+impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static> ObjRpcServer<D, S, S> {
   /// Constructs a peer object server backed by `store` with default limits and idempotency table.
   pub fn new(endpoint: PlainEndpoint<D>, store: S) -> Self {
     Self::with_limits(endpoint, store, ServerLimits::default())

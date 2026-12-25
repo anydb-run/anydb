@@ -231,9 +231,7 @@ impl TableLockCache {
   }
 
   pub(super) fn clear(&self) {
-    self
-      .global_gen
-      .set(self.global_gen.get().wrapping_add(1));
+    self.global_gen.set(self.global_gen.get().wrapping_add(1));
     self.empty_scopes.clear();
     self.guard_mask_map.clear();
     self.scope_gen_map.clear();

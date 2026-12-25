@@ -58,7 +58,10 @@ impl ReplSinkSpi for BorrowSink {
 
   type Frame<'a> = &'a [u8];
 
-  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+  ) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(Some(self.data.as_slice()))
   }
 
@@ -75,7 +78,10 @@ impl ReplSinkSpi for MariaSink {
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+  ) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
@@ -94,7 +100,10 @@ impl ReplSinkSpi for AckSink {
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
+    _batch: &'b LogicalBatch<'b>,
+  ) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 

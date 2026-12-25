@@ -1,8 +1,7 @@
 //! Pushdown safety: fallbacks, index projections, top-N, casts and row security.
 
 use anydb_base::{
-  ColId, IndexId, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy,
-  TierWritePolicy, Tso,
+  ColId, IndexId, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
 use anydb_catalog::IndexMeta;
 use anydb_expr::{BinaryOp, CollationHint, ColumnHint, ExprNode, FuncId};
@@ -10,7 +9,7 @@ use anydb_plan::{
   AggregateNode, Error, IndexScanNode, JoinNode, OuterRef, PlanId, PlanIr, PlanNode, ProjectItem,
   ScanNode, ScanRoute, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFunc, WindowItem,
   WindowNode,
-  opt::{LocalExec, SplitterCtx, ScanPushdown, detect_vector_top_n},
+  opt::{LocalExec, ScanPushdown, SplitterCtx, detect_vector_top_n},
 };
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 
@@ -406,7 +405,10 @@ fn set_returning_projection_blocks_limit_pushdown() -> Result<(), Error> {
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
   assert!(
-    !split.has_exec(|exec| matches!(exec, ScanPushdown::Limit { .. } | ScanPushdown::Projection { .. })),
+    !split.has_exec(|exec| matches!(
+      exec,
+      ScanPushdown::Limit { .. } | ScanPushdown::Projection { .. }
+    )),
     "limit and projection must not cross a set-returning projection"
   );
   assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));

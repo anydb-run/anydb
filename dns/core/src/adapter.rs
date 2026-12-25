@@ -1,7 +1,10 @@
 //! Static `EngineAdapterSpi` implementation for the authoritative DNS engine.
 
+use anydb_spi_tenant::{
+  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, Result,
+  RetireReq,
+};
 use anydb_spi_type::EngineId;
-use anydb_spi_tenant::{CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, Result, RetireReq};
 
 /// DNS engine adapter used by the static `EngineHub`.
 #[derive(Debug, Clone, Copy, Default)]

@@ -16,9 +16,7 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_mock_net::conformance::check_protocol_server_spi;
 use anydb_mock_proto::conformance::check_server_module_set;
 use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
-use anydb_pg_engine::{
-  AnyDbConfig, EngineCtx, PgModule, PgOrgAuth, cdc_feed::BackgroundCdcFeed,
-};
+use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgModule, PgOrgAuth, cdc_feed::BackgroundCdcFeed};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{
   BeMessage, ClientExchange, FeMessage, SaslInitialResponse, SaslResponse, ServerSecret,
@@ -76,9 +74,7 @@ async fn read_be_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Box<str>
   Ok((head[0], body))
 }
 
-async fn read_be_frame_chunked(
-  stream: &mut TcpStream,
-) -> Result<(u8, Vec<u8>), Box<str>> {
+async fn read_be_frame_chunked(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Box<str>> {
   timeout(IO_TIMEOUT, read_be_frame(stream))
     .await
     .map_err(|_| Box::<str>::from("timed out reading backend frame"))?
@@ -147,7 +143,9 @@ fn verify_single_int_row(body: &[u8], expected: &[u8]) -> Result<(), Box<str>> {
   }
   let col_cnt = i16::from_be_bytes([body[0], body[1]]);
   if col_cnt != 1 {
-    return Err(Box::from(format!("expected 1 DataRow column, got {col_cnt}")));
+    return Err(Box::from(format!(
+      "expected 1 DataRow column, got {col_cnt}"
+    )));
   }
   let val_len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]);
   if val_len < 0 {
@@ -243,7 +241,9 @@ async fn setup_real_pg_server() -> Result<
     .await
     .map_err(|err| Box::<str>::from(format!("fixture auth precheck failed: {err}")))?;
   if lookup.scram_verifier().is_none() {
-    return Err(Box::from("fixture role missing scram verifier after alter_role"));
+    return Err(Box::from(
+      "fixture role missing scram verifier after alter_role",
+    ));
   }
 
   let server_cfg = ServerCfg {
@@ -261,10 +261,7 @@ async fn setup_real_pg_server() -> Result<
   Ok((engine, auth, handler))
 }
 
-async fn authenticate_pg_client(
-  client: &mut TcpStream,
-  password: &str,
-) -> Result<(), Box<str>> {
+async fn authenticate_pg_client(client: &mut TcpStream, password: &str) -> Result<(), Box<str>> {
   let (res, _) = timeout(IO_TIMEOUT, client.write_all(startup_packet()))
     .await
     .map_err(|_| Box::<str>::from("write startup timed out"))?;
@@ -343,10 +340,7 @@ async fn authenticate_pg_client(
   Ok(())
 }
 
-async fn run_pg_client_roundtrip(
-  core: NetCore,
-  addr: SocketAddr,
-) -> Result<(), Box<str>> {
+async fn run_pg_client_roundtrip(core: NetCore, addr: SocketAddr) -> Result<(), Box<str>> {
   let mut client = timeout(IO_TIMEOUT, TcpStream::connect(core, addr))
     .await
     .map_err(|_| Box::<str>::from("client connect timed out"))?
@@ -414,7 +408,9 @@ fn verify_chunked_select_one_response(chunks: Vec<Vec<u8>>) -> Result<(), Box<st
   let mut stream = ChunkFrameStream::new(chunks);
   let (tag, body) = stream.next_frame()?;
   if tag != b'Z' {
-    return Err(Box::from(format!("expected startup ReadyForQuery, got {tag:?}")));
+    return Err(Box::from(format!(
+      "expected startup ReadyForQuery, got {tag:?}"
+    )));
   }
   verify_ready_idle(&body, "startup")?;
 
@@ -500,9 +496,7 @@ async fn pg_protocol_server_spi_executes_check_and_listener_smoke() -> Result<()
     .map_err(|_| Box::<str>::from("accept timed out"))?
     .map_err(|err| Box::<str>::from(err.to_string()))?;
   let raw = match accepted {
-    hio_conn::RawConn::Tcp(stream, peer) => {
-      SpiRawConn::Tcp(NetTcpStream::new(stream), peer)
-    }
+    hio_conn::RawConn::Tcp(stream, peer) => SpiRawConn::Tcp(NetTcpStream::new(stream), peer),
     hio_conn::RawConn::Uds(stream) => SpiRawConn::Uds(NetUdsStream::new(stream)),
   };
 

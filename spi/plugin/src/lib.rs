@@ -16,6 +16,4 @@ pub use def::{
 };
 pub use error::{PluginDiag, PluginErr, PluginResult};
 pub use host::{PluginCatalogView, PluginHost, PluginRegistryView};
-pub use plugin::{
-  PgPlugin, PluginScalarDispatch, ScalarPluginFnPtr, ScalarTaggedFnPtr,
-};
+pub use plugin::{PgPlugin, PluginScalarDispatch, ScalarPluginFnPtr, ScalarTaggedFnPtr};

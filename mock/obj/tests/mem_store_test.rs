@@ -28,15 +28,25 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 #[test]
 fn obj_key_validation() {
-  assert!(ObjKey::parse("shard/01/sst/0001.sst").is_ok());
-  assert!(ObjKey::parse("").is_err());
-  assert!(ObjKey::parse("/leading").is_err());
-  assert!(ObjKey::parse("trailing/").is_err());
-  assert!(ObjKey::parse("a//b").is_err());
-  assert!(ObjKey::parse("a/../b").is_err());
-  assert!(ObjKey::parse("a/./b").is_err());
-  assert!(ObjKey::parse("a\\b").is_err());
-  assert!(ObjKey::parse("a\0b").is_err());
+  assert_eq!(
+    ObjKey::parse("shard/01/sst/0001.sst").unwrap().as_str(),
+    "shard/01/sst/0001.sst"
+  );
+  for bad in [
+    "",
+    "/leading",
+    "trailing/",
+    "a//b",
+    "a/../b",
+    "a/./b",
+    "a\\b",
+    "a\0b",
+  ] {
+    assert!(
+      matches!(ObjKey::parse(bad), Err(ObjErr::InvalidKey)),
+      "bad={bad:?}"
+    );
+  }
 }
 
 #[test]
@@ -46,7 +56,10 @@ fn mem_store_crud_and_range() {
     let k1 = ObjKey::parse("sst/a").unwrap();
     let payload = b"0123456789abcdef".to_vec();
 
-    let meta = store.put(&k1, &payload, PutCond::if_absent()).await.unwrap();
+    let meta = store
+      .put(&k1, &payload, PutCond::if_absent())
+      .await
+      .unwrap();
     assert_eq!(meta.size_byte, payload.len() as u64);
     assert_eq!(meta.codec, CodecKind::Lz4Fast);
     assert!(matches!(
@@ -77,7 +90,10 @@ fn mem_store_crud_and_range() {
 
     // Overwrite bumps generation; get returns new meta + payload atomically.
     let v2_payload = b"updated-gen-v2";
-    let m2 = store.put(&k1, v2_payload, PutCond::overwrite()).await.unwrap();
+    let m2 = store
+      .put(&k1, v2_payload, PutCond::overwrite())
+      .await
+      .unwrap();
     assert_eq!(m2.codec, CodecKind::Lz4Fast);
     let got2 = store.get(&k1).await.unwrap();
     assert_eq!(got2.meta, m2);
@@ -120,7 +136,10 @@ fn mem_store_crud_and_range() {
 fn mem_store_epoch_fence_and_prefix() {
   block_on(async {
     let store = MemObjStore::new();
-    assert_eq!(store.fence_epoch("shard-7", Epoch(3)).await.unwrap(), Epoch(3));
+    assert_eq!(
+      store.fence_epoch("shard-7", Epoch(3)).await.unwrap(),
+      Epoch(3)
+    );
     assert!(matches!(
       store.fence_epoch("shard-7", Epoch(3)).await,
       Err(ObjErr::StaleEpoch { .. })
@@ -146,9 +165,16 @@ fn mem_store_epoch_fence_and_prefix() {
 
     for name in ["p/01", "p/02", "p/03", "q/01"] {
       let key = ObjKey::parse(name).unwrap();
-      store.put(&key, name.as_bytes(), PutCond::overwrite()).await.unwrap();
+      store
+        .put(&key, name.as_bytes(), PutCond::overwrite())
+        .await
+        .unwrap();
     }
-    let li = store.list_page(&ListPageReq::prefix("p/", 2)).await.unwrap().item_li;
+    let li = store
+      .list_page(&ListPageReq::prefix("p/", 2))
+      .await
+      .unwrap()
+      .item_li;
     assert_eq!(li.len(), 2);
     assert_eq!(li[0].key.as_str(), "p/01");
     assert_eq!(li[1].key.as_str(), "p/02");
@@ -185,7 +211,12 @@ fn mem_store_rejects_swapped_checksum_before_publish() {
 
     let k32c = ObjKey::parse("vec/crc32c").unwrap();
     let m32c = store
-      .put_verified(&k32c, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
+      .put_verified(
+        &k32c,
+        STD_VEC,
+        PutCond::if_absent(),
+        Checksum::crc32c(STD_VEC),
+      )
       .await
       .unwrap();
     assert_eq!(

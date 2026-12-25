@@ -20,10 +20,10 @@ fn r9k18c_spill_vector_round_trips_original_wire_bytes() {
     vec![OwnedDatum::Vector(vec![1.5_f32, -2.5_f32])],
     vec![OwnedDatum::Vector(Vec::new())],
   ];
-  let chunk = DataChunk::from_row_iter(vec![SqlType::Vector], row_li.clone())
-    .expect("vector chunk builds");
-  let raw = encode_chunk_range(&[SqlType::Vector], &chunk, 0, chunk.row_len())
-    .expect("vector rows encode");
+  let chunk =
+    DataChunk::from_row_iter(vec![SqlType::Vector], row_li.clone()).expect("vector chunk builds");
+  let raw =
+    encode_chunk_range(&[SqlType::Vector], &chunk, 0, chunk.row_len()).expect("vector rows encode");
   let mut expected = Vec::new();
   expected.extend_from_slice(&1_u32.to_le_bytes());
   expected.extend_from_slice(&2_u32.to_le_bytes());

@@ -122,10 +122,7 @@ pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
 }
 
 /// Reads a consistent snapshot timestamp from `backend` without committing writes.
-pub(crate) async fn snapshot_ts<B: KvStore>(
-  backend: &B,
-  budget: TimeoutBudget,
-) -> Result<HlcTs> {
+pub(crate) async fn snapshot_ts<B: KvStore>(backend: &B, budget: TimeoutBudget) -> Result<HlcTs> {
   let deadline = budget_deadline(budget)?;
   let txn = backend
     .begin(deadline)
@@ -147,7 +144,10 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
   let mut fence_li: Vec<ShardFence> = Vec::new();
   for item in mutation_li {
     let fence = backend.shard_fence(&item.key)?;
-    if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+    if !fence_li
+      .iter()
+      .any(|existing| existing.shard == fence.shard)
+    {
       fence_li.push(fence);
     }
     match item.op {

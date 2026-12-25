@@ -70,12 +70,16 @@ impl ObjStore for FaultObjStore {
     if let Some(fail_sid) = self.ctrl.borrow().fail_shard_wal
       && raw.starts_with(&format!("shard/{fail_sid}/wal/"))
     {
-      return Err(ObjErr::Io(Box::new(io::Error::other("injected shard wal err"))));
+      return Err(ObjErr::Io(Box::new(io::Error::other(
+        "injected shard wal err",
+      ))));
     }
     if let Some(fail_sid) = self.ctrl.borrow().fail_commit_shard
       && raw.starts_with(&format!("shard/{fail_sid}/wal/"))
     {
-      return Err(ObjErr::Io(Box::new(io::Error::other("injected commit wal err"))));
+      return Err(ObjErr::Io(Box::new(io::Error::other(
+        "injected commit wal err",
+      ))));
     }
     let prefix_opt = self.ctrl.borrow().pause_wal_prefix.clone();
     if let Some(prefix) = prefix_opt

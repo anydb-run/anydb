@@ -34,7 +34,7 @@ impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
 
 /// Per-core `!Send` two-tier cache over `ObjStore` with zero-copy `AlignedBuf`
 /// ownership and unified [`anydb_spi_cache::BlockCache`] singleflight support.
-pub struct HybridCache<O, D: FsExtDriver, A: AdmissionPicker = Rc<dyn AdmissionPicker>> {
+pub struct HybridCache<O, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   pub(crate) inner: HioHybridCache<ObjRangeLoader<O>, D, A>,
 }
 
@@ -47,38 +47,17 @@ impl<O, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<O, D, A> {
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D, Rc<dyn AdmissionPicker>> {
-  /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`.
+impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D, AlwaysAdmit> {
+  /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`
+  /// with static zero-vtable `AlwaysAdmit` admission.
   pub fn new(mem_max_byte: usize, disk: RegionCache<D>, obj: O) -> Self {
-    Self::with_cfg(
-      HybridCfg::new(mem_max_byte),
-      disk,
-      obj,
-      Rc::new(AlwaysAdmit),
-    )
-  }
-
-  /// Constructs a hybrid cache with explicit Foyer-aligned configuration and admission picker.
-  pub fn with_cfg(
-    cfg: HybridCfg,
-    disk: RegionCache<D>,
-    obj: O,
-    admission: Rc<dyn AdmissionPicker>,
-  ) -> Self {
-    Self {
-      inner: HioHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
-    }
+    Self::with_cfg(HybridCfg::new(mem_max_byte), disk, obj, AlwaysAdmit)
   }
 }
 
 impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D, A> {
-  /// Constructs a hybrid cache with explicit configuration and static zero-vtable admission.
-  pub fn with_static_cfg(
-    cfg: HybridCfg,
-    disk: RegionCache<D>,
-    obj: O,
-    admission: A,
-  ) -> Self {
+  /// Constructs a hybrid cache with explicit Foyer-aligned configuration and static admission picker.
+  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, obj: O, admission: A) -> Self {
     Self {
       inner: HioHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
     }

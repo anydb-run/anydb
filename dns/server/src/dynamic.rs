@@ -83,7 +83,9 @@ fn find_col(schema: &'static TableSchema, name: &'static str) -> Result<ColId> {
     .iter()
     .find(|col| col.name == name)
     .map(|col| col.col_id)
-    .ok_or(Error::Config("missing expected mail column in static schema"))
+    .ok_or(Error::Config(
+      "missing expected mail column in static schema",
+    ))
 }
 
 fn require_schema<C: RelCatalog>(
@@ -380,9 +382,9 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     else {
       return Vec::new();
     };
-    let Some(domain_norm) =
-      decode_row_ref(dom_buf.val(), |row| get_str(row, self.cols.domain.domain_norm))
-    else {
+    let Some(domain_norm) = decode_row_ref(dom_buf.val(), |row| {
+      get_str(row, self.cols.domain.domain_norm)
+    }) else {
       return Vec::new();
     };
     if domain_norm != base {
@@ -431,8 +433,7 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       u64::from(record.generation),
       enc_key_ver,
     );
-    let Ok(secret) =
-      open_dkim_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)
+    let Ok(secret) = open_dkim_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)
     else {
       return Vec::new();
     };

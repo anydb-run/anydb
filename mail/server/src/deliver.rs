@@ -294,7 +294,11 @@ where
     };
     let raw = &tx.buf;
     let (key, raw_blob_ref) = forward_blob_ref(self.bucket_resource_id, req.tenant_id, raw)?;
-    let _ = self.plane.obj().put(&key, raw, PutCond::overwrite()).await?;
+    let _ = self
+      .plane
+      .obj()
+      .put(&key, raw, PutCond::overwrite())
+      .await?;
     let target_li = vec![req.target.to_owned()];
     let path = format!("mail/{target_domain}/{}", req.target);
     self

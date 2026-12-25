@@ -17,7 +17,9 @@ use hio_trait::UdpDriver;
 
 use super::{
   LeaseCmd, LeaseStateMachine, encode_cmd,
-  host::{HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketSlot, WitnessTopoSink},
+  host::{
+    HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketSlot, WitnessTopoSink,
+  },
   not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
 };

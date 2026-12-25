@@ -2,8 +2,10 @@
 //!
 //! Every buffer keeps one contiguous value array plus a compact null bitmap.
 
-use core::mem::{replace, size_of};
-use core::cell::OnceCell;
+use core::{
+  cell::OnceCell,
+  mem::{replace, size_of},
+};
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 
@@ -185,10 +187,11 @@ impl<T> FixedBuf<T> {
   /// Builds a fixed-width buffer directly from materialized values and optional
   /// null bitmap words (bit `1` = NULL).
   pub(crate) fn from_parts(ty: SqlType, value_li: Vec<T>, null_word_li: Vec<u64>) -> Self {
-    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0))
-      .then_some(ValidityBitmap {
+    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0)).then_some(
+      ValidityBitmap {
         word_li: null_word_li,
-      });
+      },
+    );
     Self { ty, value_li, null }
   }
 }
@@ -436,10 +439,11 @@ impl BitBuf {
     len: usize,
     null_word_li: Vec<u64>,
   ) -> Self {
-    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0))
-      .then_some(ValidityBitmap {
+    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0)).then_some(
+      ValidityBitmap {
         word_li: null_word_li,
-      });
+      },
+    );
     Self {
       ty,
       bit_li,

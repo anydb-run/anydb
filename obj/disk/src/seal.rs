@@ -121,7 +121,8 @@ pub fn query_sealed_meta(
     .filter_offset
     .get()
     .checked_sub(base_off)
-    .ok_or_else(|| ObjErr::Protocol("seal filter offset before base".into()))? as usize;
+    .ok_or_else(|| ObjErr::Protocol("seal filter offset before base".into()))?
+    as usize;
   let f_len = footer.filter_len.get() as usize;
   let f_end = f_rel.saturating_add(f_len);
   let f_bytes = meta_slice
@@ -165,14 +166,15 @@ pub fn query_sealed_meta(
   let m_bytes = meta_slice
     .get(m_rel..m_end)
     .ok_or_else(|| ObjErr::Protocol("seal mph slice out of bounds".into()))?;
-  let mph =
-    PtrMphRef::from_bytes(m_bytes).map_err(|_| ObjErr::Protocol("invalid sealed ptr_mph".into()))?;
+  let mph = PtrMphRef::from_bytes(m_bytes)
+    .map_err(|_| ObjErr::Protocol("invalid sealed ptr_mph".into()))?;
 
   let e_rel = footer
     .entries_offset
     .get()
     .checked_sub(base_off)
-    .ok_or_else(|| ObjErr::Protocol("seal entries offset before base".into()))? as usize;
+    .ok_or_else(|| ObjErr::Protocol("seal entries offset before base".into()))?
+    as usize;
   let e_end = e_rel.saturating_add(footer.entries_len.get() as usize);
   let e_bytes = meta_slice
     .get(e_rel..e_end)

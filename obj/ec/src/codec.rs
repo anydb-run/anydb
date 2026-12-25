@@ -270,7 +270,9 @@ impl EcCodec {
       }
     }
 
-    Ok(assemble_data_shards(shard_li, k, unit, stripe_len, orig_len))
+    Ok(assemble_data_shards(
+      shard_li, k, unit, stripe_len, orig_len,
+    ))
   }
 
   /// Reconstructs any missing shards (up to `parity_cnt`) and returns the
@@ -284,7 +286,9 @@ impl EcCodec {
     let k = usize::from(self.profile.data_cnt);
     let unit = self.profile.shard_stripe_byte();
     let stripe_len = self.profile.stripe_byte as usize;
-    Ok(assemble_data_shards(shard_li, k, unit, stripe_len, orig_len))
+    Ok(assemble_data_shards(
+      shard_li, k, unit, stripe_len, orig_len,
+    ))
   }
 }
 

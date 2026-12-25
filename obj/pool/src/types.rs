@@ -169,7 +169,11 @@ pub(crate) fn validate_pool_profile(profile: EcProfile, max_width: u16) -> PoolR
   if profile.data_cnt == 0 {
     return Err(PoolErr::InvalidProfile("data_cnt must be >= 1".into()));
   }
-  if profile.stripe_byte < 64 || !profile.stripe_byte.is_multiple_of(u32::from(profile.data_cnt)) {
+  if profile.stripe_byte < 64
+    || !profile
+      .stripe_byte
+      .is_multiple_of(u32::from(profile.data_cnt))
+  {
     return Err(PoolErr::InvalidProfile(
       format!(
         "stripe_byte {} must be >= 64 and divisible by data_cnt {}",
@@ -244,7 +248,10 @@ pub fn interleave_host_drives<B>(host_drive_li: Vec<Vec<DriveSpec<B>>>) -> Vec<D
   let max_drives = host_drive_li.iter().map(Vec::len).max().unwrap_or(0);
   let total_drives: usize = host_drive_li.iter().map(Vec::len).sum();
   let mut out = Vec::with_capacity(total_drives);
-  let mut iter_li: Vec<_> = host_drive_li.into_iter().map(IntoIterator::into_iter).collect();
+  let mut iter_li: Vec<_> = host_drive_li
+    .into_iter()
+    .map(IntoIterator::into_iter)
+    .collect();
   for _ in 0..max_drives {
     for iter in &mut iter_li {
       if let Some(drive) = iter.next() {

@@ -6,7 +6,6 @@
 
 use anydb_base::SqlType;
 use smallvec::SmallVec;
-
 use xor_filter::{DEFAULT_BITS_PER_KEY, FastLocalBloom, FastLocalBloomBuilder};
 
 use super::{
@@ -597,9 +596,8 @@ impl RuntimeFilter {
       return Ok(disabled());
     }
     if total_rows <= MAX_BLOOM_KEY_CNT {
-      let bloom_byte =
-        FastLocalBloomBuilder::byte_len_for_keys(total_rows, DEFAULT_BITS_PER_KEY)
-          .unwrap_or(usize::MAX);
+      let bloom_byte = FastLocalBloomBuilder::byte_len_for_keys(total_rows, DEFAULT_BITS_PER_KEY)
+        .unwrap_or(usize::MAX);
       if bloom_byte > cfg.budget_byte {
         return Ok(disabled());
       }
@@ -741,4 +739,3 @@ fn probe_opt_chunks(
     }
   }
 }
-

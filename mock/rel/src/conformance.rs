@@ -132,7 +132,12 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
   let _fence = txn.schema_fence();
 
   txn
-    .put(table, shard, RowBytes::new(handle.as_slice(), val), PutMode::Insert)
+    .put(
+      table,
+      shard,
+      RowBytes::new(handle.as_slice(), val),
+      PutMode::Insert,
+    )
     .await
     .map_err(|err| format!("insert failed: {err}"))?;
 
@@ -141,7 +146,10 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
     .await
     .map_err(|err| format!("get after insert failed: {err}"))?
     .ok_or_else(|| Box::<str>::from("get after insert returned None"))?;
-  check(read.val() == val, "get after insert returned mismatched value")?;
+  check(
+    read.val() == val,
+    "get after insert returned mismatched value",
+  )?;
 
   let range = RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 16);
   let mut batch = RowBatch::default();
@@ -381,7 +389,10 @@ pub async fn verify_rel_cdc<C: RelCdc>(
     .await
     .map_err(|err| format!("poll_into failed: {err}"))?;
   check(cnt <= limit, "poll_into exceeded caller limit")?;
-  check(buf.len() == cnt, "poll_into return count diverged from CdcBuf::len")?;
+  check(
+    buf.len() == cnt,
+    "poll_into return count diverged from CdcBuf::len",
+  )?;
   if cnt > 0 {
     check(
       buf.next_cursor() > after,
@@ -395,7 +406,10 @@ pub async fn verify_rel_cdc<C: RelCdc>(
 pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
   vec![
     ("Null", vec![OwnedDatum::Null]),
-    ("Bool", vec![OwnedDatum::Bool(false), OwnedDatum::Bool(true)]),
+    (
+      "Bool",
+      vec![OwnedDatum::Bool(false), OwnedDatum::Bool(true)],
+    ),
     (
       "Int1",
       vec![
@@ -764,4 +778,40 @@ pub async fn verify_rel_index_all_datum_range_order<T: RelTxn, I: RelIndex>(
   }
 
   Ok(fwd_hits)
+}
+
+/// Verifies bounded forward/reverse `[start, end)` range scans on a unique index (`RV13_01`).
+pub async fn verify_rel_unique_index_bounded_range<R: RelIndex, T: RelTxn>(
+  index_reader: &R,
+  txn: &T,
+  target: &DatumOrderTarget<'_>,
+  keys: &[&str],
+  expected_handles: &[Handle],
+) -> CoreResult<(), Box<str>> {
+  let (Some(first), Some(last)) = (keys.get(1), keys.last()) else {
+    return Err("need at least 3 sorted keys for unique bounded range check".into());
+  };
+  let (mut start, mut end) = (Vec::new(), Vec::new());
+  (target.encode_key)(&[Datum::Text(first)], &mut start);
+  (target.encode_key)(&[Datum::Text(last)], &mut end);
+  let want = &expected_handles[1..keys.len() - 1];
+  let fwd_req = IndexRange::forward(target.shard.clone(), start.clone(), end.clone(), usize::MAX);
+  let fwd = index_reader
+    .range(txn, target.table, target.index, &fwd_req)
+    .await
+    .map_err(|e| format!("{e}"))?;
+  check(
+    fwd == want,
+    "unique bounded forward range returned wrong handles",
+  )?;
+  let rev_req = IndexRange::reverse(target.shard.clone(), start, end, usize::MAX);
+  let rev = index_reader
+    .range(txn, target.table, target.index, &rev_req)
+    .await
+    .map_err(|e| format!("{e}"))?;
+  let want_rev: Vec<Handle> = want.iter().rev().cloned().collect();
+  check(
+    rev == want_rev,
+    "unique bounded reverse range returned wrong handles",
+  )
 }

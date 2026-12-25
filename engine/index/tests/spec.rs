@@ -74,10 +74,8 @@ fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
 
 #[test]
 fn include_col_decode_without_table_lookup() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 5120, IndexId::new(3),
-    vec![ColId::new(1)],
-  )
-  .with_include(vec![ColId::new(2)]);
+  let spec = IndexSpec::new(OrgId::new(1), 5120, IndexId::new(3), vec![ColId::new(1)])
+    .with_include(vec![ColId::new(2)]);
   let base = row(b"pk", 5, "abc");
   let entry = spec.entry(&base, &Handle::Int(5))?.ok_or("missing entry")?;
   assert_eq!(entry.value.first(), Some(&0x02));
@@ -115,11 +113,9 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
     &encode_expr(&predicate_node, &[], ExprId(2))?,
     vec![ColId::new(1)],
   )?;
-  let spec = IndexSpec::new(OrgId::new(1), 5120, IndexId::new(4),
-    vec![ColId::new(1)],
-  )
-  .with_state(IndexState::WriteOnly)
-  .with_predicate(predicate);
+  let spec = IndexSpec::new(OrgId::new(1), 5120, IndexId::new(4), vec![ColId::new(1)])
+    .with_state(IndexState::WriteOnly)
+    .with_predicate(predicate);
   let maintainer = Maintainer::new(&spec);
 
   let small = row(b"a", 5, "x");
@@ -399,20 +395,16 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
   let same = row(b"pk", 7, "alpha");
   assert!(spec.is_untouched(&old, &same));
 
-  let covering = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(8),
-    vec![ColId::new(1)],
-  )
-  .with_include(vec![ColId::new(2)]);
+  let covering = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(8), vec![ColId::new(1)])
+    .with_include(vec![ColId::new(2)]);
   assert!(!covering.is_untouched(&old, &changed_unindexed));
   Ok(())
 }
 
 #[test]
 fn r14k1_is_untouched_distinguishes_representation_differences() -> TestResult {
-  let plain = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
-    vec![ColId::new(1)],
-  )
-  .with_include(vec![ColId::new(2)]);
+  let plain = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9), vec![ColId::new(1)])
+    .with_include(vec![ColId::new(2)]);
   let unique = plain.clone().with_unique(true);
 
   let num_one_dp: SqlDecimal = "1.0".parse()?;

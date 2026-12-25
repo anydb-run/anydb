@@ -81,7 +81,13 @@ fn stale_epoch_rejected_after_reclaim() {
   drive(async {
     let sched = MockCompactScheduler::new(Epoch(1), 5, 100);
     let planned = sched
-      .plan_jobs(ShardId::new(9), vec![SstId(10), SstId(11)], 2, fence(1, 5, 100), 10)
+      .plan_jobs(
+        ShardId::new(9),
+        vec![SstId(10), SstId(11)],
+        2,
+        fence(1, 5, 100),
+        10,
+      )
       .await
       .unwrap();
     let claimed = sched.claim_job("w1", 20).await.unwrap().unwrap();
@@ -102,7 +108,9 @@ fn stale_epoch_rejected_after_reclaim() {
       updated_ms: now,
     };
     assert!(matches!(
-      sched.heartbeat_job(claimed.id, "w1", Epoch(2), progress).await,
+      sched
+        .heartbeat_job(claimed.id, "w1", Epoch(2), progress)
+        .await,
       Err(CompactErr::StaleEpoch {
         expected: Epoch(3),
         actual: Epoch(2),
@@ -118,7 +126,9 @@ fn stale_epoch_rejected_after_reclaim() {
       })
     ));
     assert!(matches!(
-      sched.mark_failed(claimed.id, "w1", Epoch(2), "late", now).await,
+      sched
+        .mark_failed(claimed.id, "w1", Epoch(2), "late", now)
+        .await,
       Err(CompactErr::StaleEpoch {
         expected: Epoch(3),
         actual: Epoch(2),
@@ -179,7 +189,9 @@ fn manifest_mismatch_duplicate_commit_and_partial_hang() {
       updated_ms: 30,
     };
     assert!(matches!(
-      sched.heartbeat_job(job.id, "w1", job.epoch, partial.clone()).await,
+      sched
+        .heartbeat_job(job.id, "w1", job.epoch, partial.clone())
+        .await,
       Err(CompactErr::Unavailable(_))
     ));
     assert_eq!(sched.progress(job.id), Some(partial.clone()));
@@ -485,7 +497,15 @@ fn if104_catchup_commit_after_plan_jobs_preserves_fence() {
     assert_eq!(caught_up.state, CompactionJobState::Committed);
     assert_eq!(caught_up.manifest_ver, 7);
     assert_eq!(caught_up.published_manifest_ver, Some(8));
-    assert_eq!(sched.load_state().await.unwrap().manifest_fence.manifest_ver, 8);
+    assert_eq!(
+      sched
+        .load_state()
+        .await
+        .unwrap()
+        .manifest_fence
+        .manifest_ver,
+      8
+    );
 
     // Idempotent replay succeeds without bumping version.
     let ver_before = sched.load_state().await.unwrap().version;
@@ -503,5 +523,130 @@ fn if104_catchup_commit_after_plan_jobs_preserves_fence() {
     ));
     sched.set_fault(MockCompactFault::default());
     assert_eq!(sched.load_state().await.unwrap().version, ver_before);
+  });
+}
+
+#[test]
+fn queue_claim_stale_reclaim_and_committed_version_conflict_stay_consistent_after_history() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 1, 1);
+    for idx in 0..2_000_u64 {
+      let mv = idx + 1;
+      let job = sched
+        .plan_jobs(
+          ShardId::new(1),
+          vec![SstId(idx + 1)],
+          1,
+          fence(1, mv, mv),
+          idx * 10,
+        )
+        .await
+        .unwrap();
+      let claimed = sched
+        .claim_job("w-hist", idx * 10 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(claimed.id, job.id);
+      sched
+        .mark_compacted(
+          claimed.id,
+          "w-hist",
+          claimed.epoch,
+          vec![SstId(100_000 + idx)],
+          idx * 10 + 2,
+        )
+        .await
+        .unwrap();
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: claimed.id,
+            job_epoch: claimed.epoch,
+            base_manifest_ver: mv,
+            published_manifest_ver: mv + 1,
+            output_sst_li: vec![SstId(100_000 + idx)],
+          },
+          idx * 10 + 3,
+        )
+        .await
+        .unwrap();
+    }
+
+    assert!(sched.claim_job("w-idle", 200_000).await.unwrap().is_none());
+    assert!(
+      sched
+        .reclaim_stale_jobs(200_000, 100)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Catchup job sharing an already-committed base_manifest_ver (e.g. 500) must be rejected.
+    let conflict_base = sched
+      .plan_jobs(
+        ShardId::new(2),
+        vec![SstId(800_001)],
+        1,
+        fence(1, 2_001, 20_000),
+        200_001,
+      )
+      .await
+      .unwrap();
+    let claimed_conflict = sched
+      .claim_job("w-conflict", 200_002)
+      .await
+      .unwrap()
+      .unwrap();
+    sched
+      .mark_compacted(
+        claimed_conflict.id,
+        "w-conflict",
+        claimed_conflict.epoch,
+        vec![SstId(800_002)],
+        200_003,
+      )
+      .await
+      .unwrap();
+    // Advance manifest_ver so `conflict_base` becomes catchup, and commit using an already-occupied pub ver.
+    sched.advance_manifest_ver(2_005).unwrap();
+    let err_pub = sched
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(2),
+          job_id: conflict_base.id,
+          job_epoch: claimed_conflict.epoch,
+          base_manifest_ver: 2_001,
+          published_manifest_ver: 2_000,
+          output_sst_li: vec![SstId(800_002)],
+        },
+        200_004,
+      )
+      .await;
+    assert!(matches!(
+      err_pub,
+      Err(CompactErr::ManifestVersionMismatch { .. })
+    ));
+
+    let fresh = sched
+      .plan_jobs(
+        ShardId::new(2),
+        vec![SstId(900_001)],
+        1,
+        fence(1, 2_005, 20_010),
+        200_010,
+      )
+      .await
+      .unwrap();
+    let claimed_fresh = sched.claim_job("w-new", 200_020).await.unwrap().unwrap();
+    assert_eq!(claimed_fresh.id, fresh.id);
+
+    // Reclaim stale running job and re-claim via queue.
+    let reclaimed = sched.reclaim_stale_jobs(201_000, 500).await.unwrap();
+    assert_eq!(reclaimed, vec![fresh.id]);
+    let reclaimed_claim = sched.claim_job("w-new-2", 201_010).await.unwrap().unwrap();
+    assert_eq!(reclaimed_claim.id, fresh.id);
+    assert!(reclaimed_claim.epoch > claimed_fresh.epoch);
   });
 }

@@ -152,10 +152,7 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     txn.put(&key, &historical)?;
     txn.commit().await?;
     let scoped = cluster.scoped_by_name("anydb")?;
-    let raw = scoped
-      .get(&key, None, None)
-      .await?
-      .ok_or("missing row")?;
+    let raw = scoped.get(&key, None, None).await?.ok_or("missing row")?;
     let parsed = RowV2::parse(&raw, aad)?;
     assert!(parsed.get(3)?.is_none());
 
@@ -239,14 +236,14 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     let last = corrupt.len() - 10;
     corrupt[last] ^= 0xFF;
     assert!(decode_row_projected(&corrupt, &proj, ctx, aad).is_err());
-    assert!(default_store.decode_projected(&corrupt, &proj, aad).is_err());
+    assert!(
+      default_store
+        .decode_projected(&corrupt, &proj, aad)
+        .is_err()
+    );
 
     // Roundtrip scan_projected_row_li against MockKvCluster overlay + snapshot.
-    let mut txn = SqlTxn::begin(
-      cluster.scoped_by_name("anydb")?,
-      SqlTxnCfg::new(),
-    )
-    .await?;
+    let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;
     default_store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     let cnt_only = default_store

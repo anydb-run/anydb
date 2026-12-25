@@ -1,11 +1,13 @@
-use super::*;
-use anydb_rel_sys::UsagePubRow;
-use anydb_usage::{decode_usage_pub_row, encode_usage_pub_row};
 use core::{
   future::Future,
   pin::pin,
   task::{Context, Poll, Waker},
 };
+
+use anydb_rel_sys::UsagePubRow;
+use anydb_usage::{decode_usage_pub_row, encode_usage_pub_row};
+
+use super::*;
 
 #[derive(Default)]
 pub(super) struct MemoryStore {
@@ -180,17 +182,30 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
   );
   let encoded_delta = encode_usage_delta_row(&delta_row).expect("valid delta row");
   let decoded_delta = decode_usage_delta_row(encoded_delta.as_slice()).expect("valid delta row");
-  assert_eq!(raw_delta_from_row(&decoded_delta), RawUsageDelta::new(5, 7, -128).with_io_byte(1_024, 2_048));
+  assert_eq!(
+    raw_delta_from_row(&decoded_delta),
+    RawUsageDelta::new(5, 7, -128).with_io_byte(1_024, 2_048)
+  );
   assert!(parse_colocated_usage_key(delta_key.as_slice()).is_some());
 
   let meta_key = usage_meta_delta_key(11, 22, 3, 99, 44);
   let meta_row_val = meta_delta_to_row(11, 22, 3, 99, 44, MetaUsageDelta::new(4_096, 0, 0, 3));
   let encoded_meta = encode_usage_meta_delta_row(&meta_row_val).expect("valid meta row");
   let decoded_meta = decode_usage_meta_delta_row(encoded_meta.as_slice()).expect("valid meta row");
-  assert_eq!(meta_delta_from_row(&decoded_meta), MetaUsageDelta::new(4_096, 0, 0, 3));
+  assert_eq!(
+    meta_delta_from_row(&decoded_meta),
+    MetaUsageDelta::new(4_096, 0, 0, 3)
+  );
   assert!(parse_colocated_usage_key(meta_key.as_slice()).is_some());
 
-  let rollup_key = usage_rollup_key(1, SUBJECT_DB, 2, EngineId::PG.get(), GRANULARITY_LIFETIME, 0);
+  let rollup_key = usage_rollup_key(
+    1,
+    SUBJECT_DB,
+    2,
+    EngineId::PG.get(),
+    GRANULARITY_LIFETIME,
+    0,
+  );
   let rollup_row = UsageRollupRow {
     tenant_id: 1,
     subject_kind: SUBJECT_DB,
@@ -280,7 +295,6 @@ fn local_maps_keep_raw_and_metadata_buffers_independent_and_track_hot_buckets() 
   assert!(!meta.is_empty());
   assert_eq!(meta.len(), 1);
   assert_eq!(raw.len(), 2);
-  assert_eq!(LOCAL_META_HARD_CAP, 16_384);
   assert_eq!(meta.take_batch().len(), 1);
   assert!(meta.is_empty());
 

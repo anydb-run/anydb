@@ -37,7 +37,10 @@ async fn make_store(
   tag: &str,
   shard_cnt: u64,
   epoch: u64,
-) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>) {
+) -> (
+  PathBuf,
+  LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>,
+) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -326,7 +329,10 @@ async fn if_present_delete_range_and_pessimistic_locks() {
     Err(KvErr::KeyLocked)
   );
   tx_b.put(b"row:1".to_vec(), b"blocked".to_vec()).unwrap();
-  assert_eq!(tx_b.commit(&fences, None).await.unwrap_err(), KvErr::KeyLocked);
+  assert_eq!(
+    tx_b.commit(&fences, None).await.unwrap_err(),
+    KvErr::KeyLocked
+  );
 
   // Exclusive lock + savepoint unlock/downgrade.
   tx_a
@@ -410,7 +416,10 @@ async fn colocated_keys_route_to_same_shard_and_commit_single_shard() {
   let mut tx = store.begin(None).await.unwrap();
   tx.put(k1.to_vec(), b"o1".to_vec()).unwrap();
   tx.put(k2.to_vec(), b"i999".to_vec()).unwrap();
-  let res = tx.commit(&[store.shard_fence(k1).unwrap()], None).await.unwrap();
+  let res = tx
+    .commit(&[store.shard_fence(k1).unwrap()], None)
+    .await
+    .unwrap();
   assert!(res.commit_ts > HlcTs::ZERO);
 
   let _ = fs::remove_dir_all(&dir);
@@ -551,6 +560,7 @@ async fn if17_commit_inner_ambiguous_primary_reply_converges_via_status() {
 #[hio::test]
 async fn t03_eight_shard_streaming_scan_overlay_early_stop_and_batched_delete() {
   use std::collections::BTreeMap;
+
   use anydb_spi_kv::KvBatch;
   type KvEntry = (Vec<u8>, Vec<u8>);
 
@@ -599,7 +609,9 @@ async fn t03_eight_shard_streaming_scan_overlay_early_stop_and_batched_delete() 
       ov_oracle.remove(&k);
     }
   }
-  tx_ov.put(b"t03:0001a".to_vec(), b"ov-new".to_vec()).unwrap();
+  tx_ov
+    .put(b"t03:0001a".to_vec(), b"ov-new".to_vec())
+    .unwrap();
   ov_oracle.insert(b"t03:0001a".to_vec(), b"ov-new".to_vec());
 
   // Verify forward & reverse scans for limit = 0, 1, 10 match oracle identically.
@@ -625,8 +637,7 @@ async fn t03_eight_shard_streaming_scan_overlay_early_stop_and_batched_delete() 
           .map(|(k, v)| (k.clone(), v.clone()))
           .collect()
       };
-      let got_pairs: Vec<KvEntry> =
-        got.into_iter().map(|p| (p.key, p.val)).collect();
+      let got_pairs: Vec<KvEntry> = got.into_iter().map(|p| (p.key, p.val)).collect();
       assert_eq!(got_pairs, want, "mismatch reverse={reverse} limit={limit}");
 
       let mut batch = KvBatch::with_capacity(64 * 1024, 128);

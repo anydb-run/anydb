@@ -21,8 +21,12 @@ fn key_for(id: u64, table_id: TableId, version: u64) -> PlanKey {
     RoleId::new(1),
     false,
   );
-  PlanKey::new(scope, Vec::new(), &format!("SELECT * FROM t_{id} WHERE x = $1"))
-    .with_table_ver_li([(table_id, version)])
+  PlanKey::new(
+    scope,
+    Vec::new(),
+    &format!("SELECT * FROM t_{id} WHERE x = $1"),
+  )
+  .with_table_ver_li([(table_id, version)])
 }
 
 #[test]
@@ -34,7 +38,10 @@ fn shared_plan_cache_bytes_enforces_budget_and_reclaims_half() {
   for i in 0..20_u64 {
     let mut payload = Vec::with_capacity(512);
     payload.push(i as u8);
-    guard.insert(key_for(i, TableId::new(i + 1), 1), Rc::new(SizedPlan { payload }));
+    guard.insert(
+      key_for(i, TableId::new(i + 1), 1),
+      Rc::new(SizedPlan { payload }),
+    );
     assert!(guard.size_bytes() <= max_bytes);
   }
   assert!(guard.size_bytes() <= max_bytes);

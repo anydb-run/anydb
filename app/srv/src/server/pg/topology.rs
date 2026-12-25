@@ -23,11 +23,10 @@ mod cancel;
 mod core0_relay;
 mod worker_boot;
 
-pub use cancel::{cancel_server_cnt, check_cancel_core_cnt};
-pub(super) use cancel::{CancelPlan, WorkerCancel};
-
 use bus::{CoreBuses, WorkerExitGuard, send_stop_all};
-use core0_relay::{spawn_core0_coord, spawn_core_stop_relay};
+pub(super) use cancel::{CancelPlan, WorkerCancel};
+pub use cancel::{cancel_server_cnt, check_cancel_core_cnt};
+use core0_relay::{spawn_core_stop_relay, spawn_core0_coord};
 use worker_boot::{SqlWorkerInputs, WorkerTopoFlags, drive_sql_worker};
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
@@ -101,9 +100,15 @@ pub(super) async fn boot_pg_core_backend(
 ) -> Result<(NodeKvBackend, Vec<ListenerHandle>)> {
   let (node_obj, mut handle_li) = node::boot_node_obj(cfg, roles, core_idx, stop).await?;
   #[cfg(feature = "role-consensus")]
-  if let Some(witness_handle) =
-    node::boot_node_witness_with_relay(cfg, roles, node_id, core_idx, Some(mesh.witness.clone()), stop)
-      .await?
+  if let Some(witness_handle) = node::boot_node_witness_with_relay(
+    cfg,
+    roles,
+    node_id,
+    core_idx,
+    Some(mesh.witness.clone()),
+    stop,
+  )
+  .await?
   {
     handle_li.push(witness_handle);
   }
@@ -229,20 +234,24 @@ fn topology_until_impl(
   let worker_cnt = total_cores.saturating_sub(1);
   let io_cfg = node::core_io_ctx_cfg_for_core(&cfg, 0, total_cores, roles);
 
-  let pg_enabled = cfg
-    .engine_cfg(EngineId::PG)
-    .is_some_and(|cfg| cfg.enabled);
+  let pg_enabled = cfg.engine_cfg(EngineId::PG).is_some_and(|cfg| cfg.enabled);
   let tls_enabled = pg_enabled
     && cfg
       .engine_cfg(EngineId::PG)
       .and_then(|cfg| cfg.tls_listen)
       .is_some();
-  let (uds_enabled, seed_catalog) = (pg_enabled && cfg.uds_path().is_some(), cfg.admin_uds.is_none());
+  let (uds_enabled, seed_catalog) = (
+    pg_enabled && cfg.uds_path().is_some(),
+    cfg.admin_uds.is_none(),
+  );
   let server_cnt = cancel_server_cnt(worker_cnt, pg_enabled, tls_enabled, uds_enabled);
   check_cancel_core_cnt(server_cnt)?;
   let (hub, port_li) =
     CancelHub::new(server_cnt.max(1)).map_err(|err| Error::Server(err.to_string()))?;
-  let kv_mesh = KvNodeMesh::new(total_cores, cfg.node.shard_count.unwrap_or(total_cores as u32));
+  let kv_mesh = KvNodeMesh::new(
+    total_cores,
+    cfg.node.shard_count.unwrap_or(total_cores as u32),
+  );
   let witness_ctrl_tx = (roles.consensus || roles.kv).then(|| kv_mesh.witness_ctrl_tx());
   let plan = CancelPlan {
     hub,
@@ -374,12 +383,16 @@ fn topology_until_impl(
   let boot_rx_slots = buses.boot_rx_slots;
   let ready_tx_slots = buses.ready_tx_slots;
   let ready_rx_slot = buses.ready_rx_slot;
+  let drain_tx_slot = buses.drain_tx_slot;
+  let drain_rx_slots = buses.drain_rx_slots;
   let route_buses = move |local_opt: Option<usize>| match local_opt {
     Some(0) => bus::WorkerRoute {
       boot_tx_li: boot_tx_slot.try_recv().unwrap_or_default(),
       boot_rx: None,
       ready_tx: None,
       ready_rx_li: ready_rx_slot.try_recv().unwrap_or_default(),
+      drain_tx_li: drain_tx_slot.try_recv().unwrap_or_default(),
+      drain_rx: None,
       reexec: Some(reexec_client.clone()),
     },
     Some(local) => bus::WorkerRoute {
@@ -389,6 +402,8 @@ fn topology_until_impl(
         .get(local - 1)
         .and_then(|s| s.try_recv().ok()),
       ready_rx_li: Vec::new(),
+      drain_tx_li: Vec::new(),
+      drain_rx: drain_rx_slots.get(local - 1).and_then(|s| s.try_recv().ok()),
       reexec: None,
     },
     None => bus::WorkerRoute {
@@ -396,6 +411,8 @@ fn topology_until_impl(
       boot_rx: None,
       ready_tx: None,
       ready_rx_li: Vec::new(),
+      drain_tx_li: Vec::new(),
+      drain_rx: None,
       reexec: None,
     },
   };
@@ -420,29 +437,17 @@ fn topology_until_impl(
   };
 
   let boot_li = match (topo, cpu_li) {
-    (Some(topo), Some(cpu_li)) => run_topology_with_resolved_io_seeded::<
-      NodeKvBackend,
-      BackgroundCdcFeed,
-      _,
-      _,
-      _,
-      _,
-    >(
-      engine_cfg,
-      (&topo, &cpu_li, io_cfg, seed_catalog),
-      runtime,
-      &buses.infra_stop_rx,
-      &buses.src_rx,
-      worker_fn,
-    ),
-    _ => run_topology_unpinned_with_boot_io_seeded::<
-      NodeKvBackend,
-      BackgroundCdcFeed,
-      _,
-      _,
-      _,
-      _,
-    >(
+    (Some(topo), Some(cpu_li)) => {
+      run_topology_with_resolved_io_seeded::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
+        engine_cfg,
+        (&topo, &cpu_li, io_cfg, seed_catalog),
+        runtime,
+        &buses.infra_stop_rx,
+        &buses.src_rx,
+        worker_fn,
+      )
+    }
+    _ => run_topology_unpinned_with_boot_io_seeded::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
       engine_cfg,
       (io_cfg, seed_catalog),
       runtime,

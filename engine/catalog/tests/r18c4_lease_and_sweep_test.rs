@@ -48,7 +48,9 @@ impl CountingStore {
   }
 
   fn advance_physical_ms(&self, delta_ms: u64) {
-    self.offset_ms.set(self.offset_ms.get().saturating_add(delta_ms));
+    self
+      .offset_ms
+      .set(self.offset_ms.get().saturating_add(delta_ms));
   }
 }
 
@@ -62,7 +64,11 @@ struct CountingTxn<T: KvTxn> {
 impl<T: KvTxn> KvTxn for CountingTxn<T> {
   fn start_ts(&self) -> HlcTs {
     HlcTs::new(
-      self.inner.start_ts().physical_ms.saturating_add(self.offset_ms),
+      self
+        .inner
+        .start_ts()
+        .physical_ms
+        .saturating_add(self.offset_ms),
       self.inner.start_ts().logical,
     )
   }
@@ -128,7 +134,11 @@ impl<T: KvTxn> KvTxn for CountingTxn<T> {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.commit_cnt.set(self.commit_cnt.get() + 1);
     let mut res = self.inner.commit(fence_li, deadline).await?;
     res.commit_ts = HlcTs::new(
@@ -223,7 +233,10 @@ impl KvStore for CountingStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -381,7 +394,10 @@ fn sweep_expired_holder_page_paginates_and_keeps_live_locks() -> TestResult {
       let id = AdvisoryLockId::new(AdvisoryKind::Big, idx);
       assert!(
         dead_mgr
-          .try_acquire(LockReq::new(org_id, db_id, id, LockMode::Session, 1), budget)
+          .try_acquire(
+            LockReq::new(org_id, db_id, id, LockMode::Session, 1),
+            budget
+          )
           .await?
       );
     }

@@ -19,6 +19,7 @@ use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, IndexStat
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use anydb_tuple::RowKeyAad;
 use smallvec::SmallVec;
+
 use crate::{
   datum::{
     DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row_projected,
@@ -380,6 +381,6 @@ fn compile_index_spec(
   }
   Ok(Some(
     IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)?
-    .with_handle_kind(handle_kind),
+      .with_handle_kind(handle_kind),
   ))
 }

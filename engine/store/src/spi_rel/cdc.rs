@@ -38,12 +38,7 @@ struct GatePending {
 }
 
 impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
-  async fn poll_into(
-    &self,
-    after: CdcCursor,
-    limit: usize,
-    out: &mut CdcBuf,
-  ) -> RelResult<usize> {
+  async fn poll_into(&self, after: CdcCursor, limit: usize, out: &mut CdcBuf) -> RelResult<usize> {
     out.clear();
     if limit == 0 {
       out.set_next_cursor(after);

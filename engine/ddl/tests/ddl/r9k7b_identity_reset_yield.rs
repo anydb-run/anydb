@@ -27,13 +27,11 @@ async fn read_watermark(
   )
 }
 
-async fn autoid_row_cnt(
-  cluster: &TestCluster,
-  begin: Vec<u8>,
-  end: Vec<u8>,
-) -> TestResult<usize> {
+async fn autoid_row_cnt(cluster: &TestCluster, begin: Vec<u8>, end: Vec<u8>) -> TestResult<usize> {
   let kv = backend(cluster)?;
-  let rows = kv.scan(&KeyRange::forward(begin, end, 64), None, None).await?;
+  let rows = kv
+    .scan(&KeyRange::forward(begin, end, 64), None, None)
+    .await?;
   Ok(rows.len())
 }
 

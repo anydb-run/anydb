@@ -147,7 +147,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = match safe_point {
       Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(safe_point, self.keyspace(), read_ts, nonce)?)
+        Some(BackfillBarrier::arm(
+          safe_point,
+          self.keyspace(),
+          read_ts,
+          nonce,
+        )?)
       }
       None => None,
     };
@@ -461,7 +466,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       lease.renew(budget).await?;
       let txn = self.backend().begin(deadline).await?;
       let prep: Result<Vec<KvMutation>> = async {
-        let kept = self.reconcile_chunk_in_txn(ctx, &txn, chunk, deadline).await?;
+        let kept = self
+          .reconcile_chunk_in_txn(ctx, &txn, chunk, deadline)
+          .await?;
         if kept.is_empty() || !check_unique {
           return Ok(kept);
         }
@@ -515,7 +522,10 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Whether every prepared mutation is already visible with the same value.
   async fn chunk_present(&self, chunk: &[KvMutation], budget: TimeoutBudget) -> Result<bool> {
     let deadline = budget_deadline(budget)?;
-    let key_li: Vec<&[u8]> = chunk.iter().map(|mutation| mutation.key.as_slice()).collect();
+    let key_li: Vec<&[u8]> = chunk
+      .iter()
+      .map(|mutation| mutation.key.as_slice())
+      .collect();
     let value_li = self.backend().batch_get(&key_li, None, deadline).await?;
     Ok(
       chunk

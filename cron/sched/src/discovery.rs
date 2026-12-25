@@ -3,7 +3,9 @@
 use anydb_rel_sys::{CRON_RUN_RUNNING, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey};
 use anydb_spi_cron::{CronErr, CronResult};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey};
+use anydb_spi_rel::{
+  IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey,
+};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, IndexId, SchemaId, TableId, TenantId};
 use anydb_store::{
@@ -114,7 +116,10 @@ pub(crate) async fn earliest_due_sec_for<S: KvStore + Clone>(
       .map_err(map_rel_err)?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    encode_spi_key_col(&[Datum::Uint8(tenant_id.get()), Datum::Bool(true)], &mut start);
+    encode_spi_key_col(
+      &[Datum::Uint8(tenant_id.get()), Datum::Bool(true)],
+      &mut start,
+    );
     let end = ordkey::prefix_end(&start)
       .ok_or_else(|| CronErr::Store(Box::from("invalid due peek upper bound")))?;
     let handle_li = RelIndex::range(
@@ -164,7 +169,10 @@ pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
     encode_spi_key_col(
-      &[Datum::Uint8(tenant_id.get()), Datum::Uint1(CRON_RUN_RUNNING)],
+      &[
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint1(CRON_RUN_RUNNING),
+      ],
       &mut start,
     );
     let end = ordkey::prefix_end(&start)

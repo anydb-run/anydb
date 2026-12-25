@@ -10,7 +10,7 @@ use std::thread::sleep;
 use anydb_spi_kv::CdcSource;
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, ProtoErr};
 use anydb_spi_tenant::{
-  AuthReq, EventInput, EventScope, Error as SpiError, TenantAuthSpi, TriggerCtx,
+  AuthReq, Error as SpiError, EventInput, EventScope, TenantAuthSpi, TriggerCtx,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, RuleArgs, TenantPlane};
@@ -98,7 +98,12 @@ fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
     assert_eq!(pre_hits, 1);
     assert!(remote.has_rules(t1, EngineId::PG, false));
     assert!(remote.has_rules(child, EngineId::SYS, true));
-    assert!(!remote.check_gate_fresh(t1).expect("fresh").blocks_engine(EngineId::PG));
+    assert!(
+      !remote
+        .check_gate_fresh(t1)
+        .expect("fresh")
+        .blocks_engine(EngineId::PG)
+    );
 
     // Drain prior CDC cursor, then retire child + t1 and suspend t2 on plane A.
     let mut after = anydb_spi_kv::CdcCursor::ZERO;
@@ -109,9 +114,22 @@ fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
         break;
       }
     }
-    assert!(hot.delete_tenant(TenantId::ROOT, child, false).await.expect("del child"));
-    assert!(hot.delete_tenant(TenantId::ROOT, t1, false).await.expect("del t1"));
-    let _ = hot.set_suspended(TenantId::ROOT, t2, true).await.expect("freeze t2");
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, child, false)
+        .await
+        .expect("del child")
+    );
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, t1, false)
+        .await
+        .expect("del t1")
+    );
+    let _ = hot
+      .set_suspended(TenantId::ROOT, t2, true)
+      .await
+      .expect("freeze t2");
 
     let page = kv.poll_cdc(after, 1024, None).await.expect("poll raw cdc");
     sleep(Duration::from_millis(30));
@@ -120,7 +138,10 @@ fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
     // Fail on the 2nd tenant read inside apply_cdc: whole batch must roll back.
     kv.state.reset_counters();
     kv.state.fail_tenant_get_on_call.set(2);
-    let err = remote.apply_cdc(&page.event_li).await.expect_err("2nd tenant read fails");
+    let err = remote
+      .apply_cdc(&page.event_li)
+      .await
+      .expect_err("2nd tenant read fails");
     assert!(matches!(err, Error::Kv(_) | Error::Rel(_)));
     kv.state.fail_tenant_get_on_call.set(0);
 
@@ -130,17 +151,27 @@ fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
     assert!(!remote.cached_gate(child).suspended);
 
     // Retry cleanly: all deleted tenants are invalidated and t2 suspension is applied.
-    let applied = remote.apply_cdc(&page.event_li).await.expect("retry apply_cdc");
+    let applied = remote
+      .apply_cdc(&page.event_li)
+      .await
+      .expect("retry apply_cdc");
     assert_eq!(applied, 3);
     assert!(!remote.gate_is_stale());
 
     let t1_gate = remote.check_gate_fresh(t1).expect("fresh retired gate");
     assert!(t1_gate.suspended);
     assert!(t1_gate.blocks_engine(EngineId::PG));
-    let child_gate = remote.check_gate_fresh(child).expect("fresh retired child gate");
+    let child_gate = remote
+      .check_gate_fresh(child)
+      .expect("fresh retired child gate");
     assert!(child_gate.suspended);
     assert!(child_gate.blocks_engine(EngineId::PG));
-    assert!(remote.check_gate_fresh(t2).expect("fresh t2 gate").suspended);
+    assert!(
+      remote
+        .check_gate_fresh(t2)
+        .expect("fresh t2 gate")
+        .suspended
+    );
 
     assert!(remote.cached_tenant(t1).is_none());
     assert!(remote.cached_tenant(child).is_none());
@@ -239,20 +270,36 @@ fn if171_sync_gate_cdc_invalidates_retired_gate_and_rolls_back_on_second_tenant_
     );
 
     // Plane A deletes t1 and deletes t2 in the same upcoming RelCdc page.
-    assert!(hot.delete_tenant(TenantId::ROOT, t1, false).await.expect("del t1"));
-    assert!(hot.delete_tenant(TenantId::ROOT, t2, false).await.expect("del t2"));
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, t1, false)
+        .await
+        .expect("del t1")
+    );
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, t2, false)
+        .await
+        .expect("del t2")
+    );
     sleep(Duration::from_millis(30));
     assert!(remote.gate_is_stale());
 
     // 1. Error on 2nd tenant read: whole RelCdc page must NOT confirm cursor or invalidate t1.
     kv.state.reset_counters();
     kv.state.fail_tenant_get_on_call.set(2);
-    let err = remote.sync_gate_cdc().await.expect_err("2nd tenant read fails");
+    let err = remote
+      .sync_gate_cdc()
+      .await
+      .expect_err("2nd tenant read fails");
     assert!(matches!(err, Error::Kv(_) | Error::Rel(_)));
     kv.state.fail_tenant_get_on_call.set(0);
 
     assert!(remote.gate_is_stale());
-    assert!(matches!(remote.check_gate_fresh(t1), Err(Error::GateBlocked)));
+    assert!(matches!(
+      remote.check_gate_fresh(t1),
+      Err(Error::GateBlocked)
+    ));
     assert!(!remote.cached_gate(t1).suspended);
     assert!(remote.cached_tenant(t1).is_some());
     assert!(remote.has_rules(t1, EngineId::PG, false));
@@ -301,7 +348,12 @@ fn if171_sync_gate_cdc_invalidates_retired_gate_and_rolls_back_on_second_tenant_
 
     // Subsequent empty poll keeps both gates blocked and cursor stable.
     assert_eq!(remote.sync_gate_cdc().await.expect("empty rel sync"), 0);
-    assert!(remote.check_gate_fresh(t1).expect("still blocked").suspended);
+    assert!(
+      remote
+        .check_gate_fresh(t1)
+        .expect("still blocked")
+        .suspended
+    );
   });
 }
 
@@ -366,10 +418,26 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
         break;
       }
     }
-    let _ = hot.set_suspended(TenantId::ROOT, t1, true).await.expect("suspend t1");
-    assert!(hot.delete_tenant(TenantId::ROOT, child, false).await.expect("del child"));
-    assert!(hot.delete_tenant(TenantId::ROOT, t1, false).await.expect("del t1"));
-    let page = kv.poll_cdc(after, 1024, None).await.expect("poll delete cdc");
+    let _ = hot
+      .set_suspended(TenantId::ROOT, t1, true)
+      .await
+      .expect("suspend t1");
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, child, false)
+        .await
+        .expect("del child")
+    );
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, t1, false)
+        .await
+        .expect("del t1")
+    );
+    let page = kv
+      .poll_cdc(after, 1024, None)
+      .await
+      .expect("poll delete cdc");
 
     // Duplicate the CDC events in a single slice and also fail on 2nd tenant read first:
     // rollback must preserve t1/child and retry must retire both without disturbing t2.
@@ -381,13 +449,27 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
     kv.state.fail_tenant_get_on_call.set(0);
     assert!(remote.cached_tenant(t1).is_some());
 
-    let applied = remote.apply_cdc(&dup_events).await.expect("dedup apply_cdc");
+    let applied = remote
+      .apply_cdc(&dup_events)
+      .await
+      .expect("dedup apply_cdc");
     assert_eq!(applied, 2);
     // Applying the exact same duplicate delete batch again is idempotent (0 mutations, still blocked).
-    assert_eq!(remote.apply_cdc(&dup_events).await.expect("repeat apply_cdc"), 0);
+    assert_eq!(
+      remote
+        .apply_cdc(&dup_events)
+        .await
+        .expect("repeat apply_cdc"),
+      0
+    );
 
     assert!(remote.check_gate_fresh(t1).expect("t1 gate").suspended);
-    assert!(remote.check_gate_fresh(child).expect("child gate").suspended);
+    assert!(
+      remote
+        .check_gate_fresh(child)
+        .expect("child gate")
+        .suspended
+    );
     assert!(remote.cached_tenant(t1).is_none());
     assert!(remote.cached_tenant(child).is_none());
     assert!(matches!(remote.load_gate(t1).await, Err(Error::NotFound)));
@@ -402,7 +484,10 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
       is_tls: true,
       sni_host: None,
     };
-    assert_eq!(remote.authenticate(&auth_req).await, Err(SpiError::GateBlocked));
+    assert_eq!(
+      remote.authenticate(&auth_req).await,
+      Err(SpiError::GateBlocked)
+    );
 
     // Sibling t2's gate, rules, and active connection lease remain completely intact.
     assert!(!remote.check_gate_fresh(t2).expect("t2 gate").suspended);

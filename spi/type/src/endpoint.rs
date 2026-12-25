@@ -179,11 +179,7 @@ impl NodeEndpointSet {
 
   /// Convenience builder for a single default-weight (`100`) endpoint on `nic_group = 0`.
   #[inline]
-  pub fn from_addr(
-    addr: SocketAddr,
-    net_class: NetClass,
-    plane: PlaneMask,
-  ) -> TypeResult<Self> {
+  pub fn from_addr(addr: SocketAddr, net_class: NetClass, plane: PlaneMask) -> TypeResult<Self> {
     let ep = NodeEndpoint::new(addr, net_class, plane, 0, 100)?;
     Ok(Self {
       ep_li: Box::new([ep]),
@@ -240,10 +236,7 @@ impl NodeEndpointSet {
   /// Iterates over endpoints supporting all planes in `plane`.
   #[inline]
   pub fn for_plane(&self, plane: PlaneMask) -> impl Iterator<Item = &NodeEndpoint> {
-    self
-      .ep_li
-      .iter()
-      .filter(move |ep| ep.plane.contains(plane))
+    self.ep_li.iter().filter(move |ep| ep.plane.contains(plane))
   }
 
   /// Selects the preferred endpoint for `plane`, preferring `Private` over `Public`,

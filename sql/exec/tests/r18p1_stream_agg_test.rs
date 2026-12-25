@@ -19,11 +19,11 @@ use anydb_exec::{
 };
 use anydb_expr::ExprNode;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   opt::order::pk_scan_order,
 };
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;

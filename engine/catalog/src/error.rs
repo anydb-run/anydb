@@ -1,7 +1,6 @@
 //! Structured errors for the catalog layer.
 
 use core::result;
-
 use std::time::Instant;
 
 use anydb_base::{
@@ -222,8 +221,9 @@ impl Error {
   /// Timeout kind carried by the wrapped storage failure, if any.
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Kv(error) => matches!(error, anydb_spi_kv::KvErr::LockTimeout)
-        .then_some(TimeoutKind::Lock),
+      Self::Kv(error) => {
+        matches!(error, anydb_spi_kv::KvErr::LockTimeout).then_some(TimeoutKind::Lock)
+      }
       Self::Wire(anydb_base::Error::Timeout(kind)) => Some(*kind),
       _ => None,
     }

@@ -3,12 +3,14 @@
 use core::ops::Deref;
 
 use anydb_kv_format::{
-  DataBlock, EntryKind, FOOTER_LEN, SstFilterRef, SstFooter, SstIndexRef, SstMeta,
+  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, SstFilterRef, SstFooter, SstIndexRef, SstMeta,
+  peek_block_codec,
 };
 use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, CacheHint, MAX_BLOCK_BYTE};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_spi_type::ShardId;
 use hio_buf::AlignedBuf;
+use hio_exec::try_now_ns;
 
 use crate::{
   engine::LsmEngine,
@@ -78,6 +80,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Ok(None);
     };
 
+    let t0 = try_now_ns().unwrap_or(0);
     let block_raw = self
       .fetch_block(
         &obj_key,
@@ -87,7 +90,20 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         BlockKind::Data,
       )
       .await?;
+    let codec = peek_block_codec(&block_raw).ok();
     let block = DataBlock::decode(&block_raw)?;
+    let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
+    {
+      let mut ts = self.inner.tier_stats.borrow_mut();
+      let len = block_raw.len() as u64;
+      if codec == Some(CompressionKind::Raw) {
+        ts.off_read.record(len, elapsed_ns);
+      } else if meta.level >= 2 {
+        ts.cold_read.record(len, elapsed_ns);
+      } else {
+        ts.hot_read.record(len, elapsed_ns);
+      }
+    }
     match block.get(key)? {
       Some((EntryKind::Put, val)) => Ok(Some(Some(val))),
       Some((EntryKind::Delete, _)) => Ok(Some(None)),
@@ -96,7 +112,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   }
 
   /// Decodes the SST footer, coalescing filter + index into one <= 64 KiB origin tail read on miss.
-  pub(crate) async fn fetch_footer(&self, obj_key: &ObjKey, meta: &SstMeta) -> LsmResult<SstFooter> {
+  pub(crate) async fn fetch_footer(
+    &self,
+    obj_key: &ObjKey,
+    meta: &SstMeta,
+  ) -> LsmResult<SstFooter> {
     if meta.size_byte < FOOTER_LEN as u64 {
       return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
     }
@@ -186,11 +206,10 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         block_len: sec_len,
         kind,
       };
-      let _ = self.inner.cache.put(
-        key,
-        AlignedBuf::from_slice(slice),
-        CacheHint::MetaHigh,
-      );
+      let _ = self
+        .inner
+        .cache
+        .put(key, AlignedBuf::from_slice(slice), CacheHint::MetaHigh);
     }
   }
 

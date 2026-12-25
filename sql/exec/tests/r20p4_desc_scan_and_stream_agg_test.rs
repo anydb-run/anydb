@@ -63,7 +63,8 @@ fn splitter_propagates_descending_table_scan_order() -> TestResult {
     key_li: order_li,
   })?;
   let plan = plan.with_root(sort);
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
   assert!(
     split
       .exec_li
@@ -210,9 +211,21 @@ fn compile_uses_stream_agg_over_mixed_dir_sort_and_elides_outer_sort() -> TestRe
     assert_eq!(
       got,
       vec![
-        vec![OwnedDatum::Int8(1), OwnedDatum::Int8(20), OwnedDatum::Int8(1)],
-        vec![OwnedDatum::Int8(1), OwnedDatum::Int8(10), OwnedDatum::Int8(2)],
-        vec![OwnedDatum::Int8(2), OwnedDatum::Int8(5), OwnedDatum::Int8(2)],
+        vec![
+          OwnedDatum::Int8(1),
+          OwnedDatum::Int8(20),
+          OwnedDatum::Int8(1)
+        ],
+        vec![
+          OwnedDatum::Int8(1),
+          OwnedDatum::Int8(10),
+          OwnedDatum::Int8(2)
+        ],
+        vec![
+          OwnedDatum::Int8(2),
+          OwnedDatum::Int8(5),
+          OwnedDatum::Int8(2)
+        ],
       ]
     );
     Ok::<(), Box<dyn error::Error>>(())

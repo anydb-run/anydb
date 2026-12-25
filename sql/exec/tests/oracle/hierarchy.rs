@@ -1,7 +1,6 @@
 //! Oracle hierarchical query semantics over the generic binder and executor.
 
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
@@ -11,6 +10,7 @@ use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder,
   PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
   PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -159,7 +159,8 @@ async fn run(plan: &PlanIr, source_li: Vec<FixtureSource>) -> anydb_exec::Result
     source_li: source_li.into(),
   }));
   let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -296,7 +297,8 @@ fn a_leaf_at_the_depth_limit_is_not_an_error() -> TestResult {
       uses_prior: false,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = exec
       .next_chunk(&mut ctx)
       .await?
@@ -345,7 +347,8 @@ fn hierarchy_streams_bounded_chunks() -> TestResult {
       uses_prior: false,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut chunk_cnt = 0;
     let mut total = 0;
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -399,7 +402,8 @@ fn deep_chain_uses_the_equi_index_and_streams_paths() -> TestResult {
       uses_prior: true,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut row_cnt = 0usize;
     let mut last_path = String::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

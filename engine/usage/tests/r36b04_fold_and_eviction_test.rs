@@ -20,11 +20,10 @@ use anydb_spi_kv::{
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
-  Error, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB,
-  UsageRow, UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id,
-  current_hour_ms, decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row,
-  encode_usage_delta_row, meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row,
-  usage_delta_key,
+  Error, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB, UsageRow,
+  UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id, current_hour_ms,
+  decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row, encode_usage_delta_row,
+  meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row, usage_delta_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -135,7 +134,14 @@ fn test_abort() -> (AbortSource, AbortToken) {
 
 fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, storage: i64) -> UsageRow {
   let engine = EngineId::PG;
-  let row = delta_to_usage_row(org, SUBJECT_DB, db, engine, hour, RawUsageDelta::new(0, 0, storage));
+  let row = delta_to_usage_row(
+    org,
+    SUBJECT_DB,
+    db,
+    engine,
+    hour,
+    RawUsageDelta::new(0, 0, storage),
+  );
   UsageRow {
     target,
     key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
@@ -380,7 +386,9 @@ fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
     let rows: Vec<UsageRow> = (0..10_000_u64)
       .map(|org| raw_row(target, hour, org + 1, 1, 1))
       .collect();
-    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
     assert_eq!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
@@ -464,12 +472,12 @@ fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
       )
       .await?;
     engine.inject_commit_error(KvErr::Unavailable(Box::from("injected fault")));
-    assert!(
+    assert!(matches!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
-        .await
-        .is_err()
-    );
+        .await,
+      Err(Error::Kv(KvErr::Unavailable(_)))
+    ));
     store
       .delete_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
@@ -597,7 +605,9 @@ fn memory_cap_eviction_rotates_boot_epoch() -> TestResult {
         MetaUsageDelta::new(5, 0, 0, 0),
       );
     }
-    sink.try_send_meta_batch(second).map_err(|_| "send failed")?;
+    sink
+      .try_send_meta_batch(second)
+      .map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 5);
     let rotated = collector.boot_epoch().ok_or("missing rotated epoch")?;
     assert_ne!(rotated, 42);
@@ -615,8 +625,8 @@ fn memory_cap_eviction_rotates_boot_epoch() -> TestResult {
       parse_colocated_usage_key(late_row.key.as_slice()).ok_or("colocated key")?;
     assert_eq!(table_id, UsageMetaDeltaRow::TABLE);
     assert_eq!(tag, b'r');
-    let late_key = UsageMetaDeltaRowKey::decode(&late_row.key.as_slice()[19..])
-      .map_err(|_| "meta key")?;
+    let late_key =
+      UsageMetaDeltaRowKey::decode(&late_row.key.as_slice()[19..]).map_err(|_| "meta key")?;
     assert_eq!(late_key.resource_id, 1);
     assert_eq!(late_key.boot_epoch, rotated);
     assert_eq!(
@@ -701,7 +711,9 @@ fn rv6_04_single_pass_fold_24_hours_1000_rows_scans_at_most_2n() -> TestResult {
       let db = (idx % 3) + 1;
       rows.push(raw_row(target, hour, org, db, 10));
     }
-    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
 
     engine.reset_scan_cnt();
     let removed = store
@@ -717,7 +729,13 @@ fn rv6_04_single_pass_fold_24_hours_1000_rows_scans_at_most_2n() -> TestResult {
     // Check independent deterministic ground truth for org 1 db 1:
     // indices i in 0..24 belong to org 1, db = (i%3)+1 == 1 at i = 0,3,6,...,21 (8 rows * 10 = 80).
     let summary = store
-      .read_db_summary(target, OrgId::new(1), DatabaseId::new(1), empty_budget(), &abort)
+      .read_db_summary(
+        target,
+        OrgId::new(1),
+        DatabaseId::new(1),
+        empty_budget(),
+        &abort,
+      )
       .await?
       .ok_or("missing org 1 db 1 summary")?;
     assert_eq!(summary.data_byte, 80);

@@ -1,13 +1,13 @@
 //! Issue 07f2: text-`json` aggregate rendering.
 
 use std::error::Error;
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, ValuesExec, WindowExec,
   WindowFuncSpec, WindowSpec,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -29,7 +29,11 @@ async fn collect(
   Ok(out)
 }
 
-async fn aggregate(spec: AggSpec, input: Box<PhysExec<ScopedMemKvStore>>, out_ty: SqlType) -> TestResult<OwnedDatum> {
+async fn aggregate(
+  spec: AggSpec,
+  input: Box<PhysExec<ScopedMemKvStore>>,
+  out_ty: SqlType,
+) -> TestResult<OwnedDatum> {
   let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
     input,
     Vec::new(),
@@ -117,7 +121,8 @@ fn json_object_agg_window_preserves_pairs() -> TestResult<()> {
       2,
       vec![SqlType::Text, SqlType::Int8, SqlType::Json],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let expected = OwnedDatum::Text(r#"{"a":1,"b":2}"#.into());
     assert_eq!(row_li[0][2], expected);

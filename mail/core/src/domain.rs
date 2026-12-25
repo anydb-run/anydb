@@ -3,7 +3,9 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{PutMode, RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey};
+use anydb_spi_rel::{
+  PutMode, RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey,
+};
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
 
@@ -14,7 +16,8 @@ use crate::{
     AccountRecord, AccountRecordKey, AttachmentRecord, AttachmentRecordKey, CnameBaseRecord,
     CnameBaseRecordKey, DKIM_ACTIVE, DKIM_ALG_RSA2048, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED,
     DKIM_WARMUP, DkimKeyRecord, DkimKeyRecordKey, DomainCheckRecord, DomainCheckRecordKey,
-    MailDomainRecord, MailDomainRecordKey, MessageRecord, MessageRecordKey, OutboxRecord,
+    MailDailyQuotaRecord, MailDailyQuotaRecordKey, MailDomainRecord, MailDomainRecordKey,
+    MailSuppressionRecord, MailSuppressionRecordKey, MessageRecord, MessageRecordKey, OutboxRecord,
     OutboxRecordKey, RouteRuleRecord, RouteRuleRecordKey, VERIFY_PENDING, VERIFY_VERIFIED,
   },
   model_infra::{
@@ -22,7 +25,7 @@ use crate::{
     IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6LeaseRecord, V6LeaseRecordKey,
   },
   platform::MailPlane,
-  reclaim::{MailObjReclaimEntry, RECLAIM_KIND_PENDING_DELETE, reclaim_key},
+  reclaim::{MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE, reclaim_key},
 };
 
 const GLOBAL_NAME_KIND_DOMAIN: u8 = 1;
@@ -68,7 +71,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     now_ms: u64,
   ) -> Result<(MailDomainRecord, DomainCheckRecord)> {
     let domain_norm = normalize_domain(raw_domain)?;
-    if self.domain_by_name(tenant_id, &domain_norm).await?.is_some() {
+    if self
+      .domain_by_name(tenant_id, &domain_norm)
+      .await?
+      .is_some()
+    {
       return Err(Error::Conflict);
     }
     let domain_id = self.alloc_id("mail_domain_id").await?;
@@ -157,7 +164,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
     let shard = ShardKey::from_u64(tenant_id.get());
-    for domain in self.scan_shard_rows::<MailDomainRecord>(&txn, &shard).await? {
+    for domain in self
+      .scan_shard_rows::<MailDomainRecord>(&txn, &shard)
+      .await?
+    {
       if domain.domain_norm == domain_norm {
         return Ok(Some(domain));
       }
@@ -168,9 +178,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Looks up global ownership `(tenant_id, domain_id)` for a verified domain via `global_name` (252).
   pub async fn find_domain_global(&self, raw_domain: &str) -> Result<Option<(TenantId, u64)>> {
     let domain_norm = normalize_domain(raw_domain)?;
-    let txn = self
-      .begin_for(TenantId::ROOT, GlobalNameRow::TABLE)
-      .await?;
+    let txn = self.begin_for(TenantId::ROOT, GlobalNameRow::TABLE).await?;
     let key = GlobalNameRowKey {
       kind: GLOBAL_NAME_KIND_DOMAIN,
       engine_id: EngineId::MAIL.get(),
@@ -191,9 +199,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     domain_id: u64,
   ) -> Result<Option<DomainCheckRecord>> {
-    let txn = self
-      .begin_for(tenant_id, DomainCheckRecord::TABLE)
-      .await?;
+    let txn = self.begin_for(tenant_id, DomainCheckRecord::TABLE).await?;
     let key = DomainCheckRecordKey {
       tenant_id: tenant_id.get(),
       domain_id,
@@ -205,9 +211,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   pub async fn put_check(&self, tenant_id: TenantId, check: &DomainCheckRecord) -> Result<()> {
     let mut row = check.clone();
     row.tenant_id = tenant_id.get();
-    let mut txn = self
-      .begin_for(tenant_id, DomainCheckRecord::TABLE)
-      .await?;
+    let mut txn = self.begin_for(tenant_id, DomainCheckRecord::TABLE).await?;
     DomainCheckRecord::put(&mut txn, &row).await?;
     txn.commit().await?;
     Ok(())
@@ -363,7 +367,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
 
-    let domain_li = self.scan_shard_rows::<MailDomainRecord>(&txn, &shard).await?;
+    let domain_li = self
+      .scan_shard_rows::<MailDomainRecord>(&txn, &shard)
+      .await?;
     for domain in &domain_li {
       let gkey = GlobalNameRowKey {
         kind: GLOBAL_NAME_KIND_DOMAIN,
@@ -388,7 +394,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       removed += 1;
     }
 
-    for row in self.scan_shard_rows::<CnameBaseRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<CnameBaseRecord>(&txn, &shard)
+      .await?
+    {
       CnameBaseRecord::remove(
         &mut txn,
         &CnameBaseRecordKey {
@@ -399,7 +408,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self.scan_shard_rows::<DomainCheckRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<DomainCheckRecord>(&txn, &shard)
+      .await?
+    {
       DomainCheckRecord::remove(
         &mut txn,
         &DomainCheckRecordKey {
@@ -433,7 +445,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self.scan_shard_rows::<RouteRuleRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<RouteRuleRecord>(&txn, &shard)
+      .await?
+    {
       RouteRuleRecord::remove(
         &mut txn,
         &RouteRuleRecordKey {
@@ -449,6 +464,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     for row in self.scan_shard_rows::<MessageRecord>(&txn, &shard).await? {
       let pending_delete = MailObjReclaimEntry {
         kind: RECLAIM_KIND_PENDING_DELETE,
+        body_kind: RECLAIM_BODY_MAILBOX,
         tenant_id: tenant_id.get(),
         account_id: row.account_id,
         message_id: row.message_id,
@@ -473,7 +489,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self.scan_shard_rows::<AttachmentRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<AttachmentRecord>(&txn, &shard)
+      .await?
+    {
       AttachmentRecord::remove(
         &mut txn,
         &AttachmentRecordKey {
@@ -508,7 +527,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self.scan_shard_rows::<HostHealthRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<HostHealthRecord>(&txn, &shard)
+      .await?
+    {
       HostHealthRecord::remove(
         &mut txn,
         &HostHealthRecordKey {
@@ -530,7 +552,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self.scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard).await? {
+    for row in self
+      .scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard)
+      .await?
+    {
       IpPoolMemberRecord::remove(
         &mut txn,
         &IpPoolMemberRecordKey {
@@ -551,6 +576,36 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           tenant_id: tenant_id.get(),
           domain_id: row.domain_id,
           host_id: row.host_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self
+      .scan_shard_rows::<MailDailyQuotaRecord>(&txn, &shard)
+      .await?
+    {
+      MailDailyQuotaRecord::remove(
+        &mut txn,
+        &MailDailyQuotaRecordKey {
+          tenant_id: tenant_id.get(),
+          scope_kind: row.scope_kind,
+          scope_id: row.scope_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self
+      .scan_shard_rows::<MailSuppressionRecord>(&txn, &shard)
+      .await?
+    {
+      MailSuppressionRecord::remove(
+        &mut txn,
+        &MailSuppressionRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: row.account_id,
+          rcpt_norm: row.rcpt_norm,
         },
       )
       .await?;
@@ -695,8 +750,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     domain_id: u64,
     now_ms: u64,
   ) -> Result<DkimKeyRecord> {
-    let warmup = self.dkim_begin_rotation(tenant_id, domain_id, now_ms).await?;
-    let promoted = self.dkim_promote(tenant_id, domain_id, warmup.slot, now_ms).await?;
+    let warmup = self
+      .dkim_begin_rotation(tenant_id, domain_id, now_ms)
+      .await?;
+    let promoted = self
+      .dkim_promote(tenant_id, domain_id, warmup.slot, now_ms)
+      .await?;
     let other_slot = 1 - promoted.slot;
     if let Some(mut other) = self.get_dkim_key(tenant_id, domain_id, other_slot).await?
       && other.state == DKIM_RETIRING

@@ -1,10 +1,9 @@
 //! Integration tests for the built-in `anydb_pgext` extension.
 
+use anydb_plugin::PgextPlugin;
 use anydb_plugin_core::{LocalPluginCallCtx, PluginFuncHandler, PluginRegistry, err_sqlstate};
 use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedDatum, SqlType};
-
-use anydb_plugin::PgextPlugin;
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
@@ -363,11 +362,20 @@ fn handlers_reject_wrong_arity_and_non_integer_arguments() {
   let def = registry.resolve_func("u8_u8_pl", 2).unwrap();
   assert!(matches!(def.handler, PluginFuncHandler::ScalarTagged(..)));
   let mut ctx = LocalPluginCallCtx::default();
-  assert!(def.handler.call_scalar(&def.name, &[u8(1).as_datum()], &mut ctx).is_err());
   assert!(
     def
       .handler
-      .call_scalar(&def.name, &[text("1").as_datum(), u8(2).as_datum()], &mut ctx)
+      .call_scalar(&def.name, &[u8(1).as_datum()], &mut ctx)
+      .is_err()
+  );
+  assert!(
+    def
+      .handler
+      .call_scalar(
+        &def.name,
+        &[text("1").as_datum(), u8(2).as_datum()],
+        &mut ctx
+      )
       .is_err()
   );
 }

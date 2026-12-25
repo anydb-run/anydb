@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
-  WitnessNode, envelope_to_wire,
+  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg, WitnessNode,
+  envelope_to_wire,
 };
 use anydb_spi_cluster::ConsensusEvent;
 use hio::{
@@ -188,10 +188,7 @@ fn run_install_snapshot_drain_scenario(n3_persist_budget: usize) {
     }
     assert!(!n3.is_fenced());
 
-    assert_eq!(
-      n3.last_snapshot().map(|s| s.through_slot),
-      Some(Slot(1))
-    );
+    assert_eq!(n3.last_snapshot().map(|s| s.through_slot), Some(Slot(1)));
     let events = n3.drain_events();
     assert!(events.iter().any(|ev| {
       matches!(

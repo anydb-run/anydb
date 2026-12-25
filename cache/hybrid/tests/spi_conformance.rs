@@ -14,7 +14,9 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, TinyLfuAdmission, open_region_cache};
 use anydb_mock_cache::{
   MockCacheCfg, MockHybridCache,
-  conformance::{verify_block_cache, verify_block_cache_inflight_contract, verify_corrupt_fallback},
+  conformance::{
+    verify_block_cache, verify_block_cache_inflight_contract, verify_corrupt_fallback,
+  },
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{
@@ -91,24 +93,36 @@ fn hybrid_cache_spills_to_disk_and_honors_invalidate() {
     let v1 = vec![0x11_u8; 4096];
     let v2 = vec![0x22_u8; 4096];
 
-    assert_eq!(cache.put(k1, AlignedBuf::from_slice(&v1), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
-    assert_eq!(cache.put(k2, AlignedBuf::from_slice(&v2), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
+    assert_eq!(
+      cache
+        .put(k1, AlignedBuf::from_slice(&v1), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+    assert_eq!(
+      cache
+        .put(k2, AlignedBuf::from_slice(&v2), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
     cache.try_drain_writes().await.unwrap();
     assert!(cache.stat().evict_cnt >= 1);
     assert!(cache.stat().disk_byte >= 4096);
 
     // Spilled block k1 is served transparently from the disk tier.
-    assert_eq!(
-      cache.get(k1).await.unwrap().as_deref(),
-      Some(v1.as_slice())
-    );
+    assert_eq!(cache.get(k1).await.unwrap().as_deref(), Some(v1.as_slice()));
     assert!(cache.invalidate(k1).unwrap());
     assert!(!cache.invalidate(k1).unwrap());
     assert!(cache.get(k1).await.unwrap().is_none());
 
     // Re-inserting k1 after invalidation stays visible.
     let v1_new = vec![0x33_u8; 4096];
-    assert_eq!(cache.put(k1, AlignedBuf::from_slice(&v1_new), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
+    assert_eq!(
+      cache
+        .put(k1, AlignedBuf::from_slice(&v1_new), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
     assert_eq!(
       cache.get(k1).await.unwrap().as_deref(),
       Some(v1_new.as_slice())
@@ -252,7 +266,9 @@ impl BlockLoader for ScriptedLoader {
     }
     if self.fail_next.get() {
       self.fail_next.set(false);
-      return Err(CacheErr::OriginUnavailable("injected origin failure".into()));
+      return Err(CacheErr::OriginUnavailable(
+        "injected origin failure".into(),
+      ));
     }
     Ok(AlignedBuf::from_slice(&self.payload.borrow()))
   }
@@ -278,7 +294,10 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
   }
   hio::yield_now().await;
 
-  let indep = cache.get_or_load(k_b, &*loader, CacheHint::Normal).await.unwrap();
+  let indep = cache
+    .get_or_load(k_b, &*loader, CacheHint::Normal)
+    .await
+    .unwrap();
   assert_eq!(&*indep, v_old.as_slice());
 
   loader.open_gate();
@@ -306,9 +325,8 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
 
       let c_f = Rc::clone(&cache);
       let l_f = Rc::clone(&loader);
-      let handle = hio::spawn_local(async move {
-        c_f.get_or_load(k_cancel, &*l_f, CacheHint::Normal).await
-      });
+      let handle =
+        hio::spawn_local(async move { c_f.get_or_load(k_cancel, &*l_f, CacheHint::Normal).await });
       hio::yield_now().await;
       handle
     };
@@ -318,7 +336,10 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
   };
   let recovered = follower_handle.await.unwrap().unwrap();
   assert_eq!(&*recovered, v_old.as_slice());
-  let again = cache.get_or_load(k_cancel, &*loader, CacheHint::Normal).await.unwrap();
+  let again = cache
+    .get_or_load(k_cancel, &*loader, CacheHint::Normal)
+    .await
+    .unwrap();
   assert_eq!(again.as_ptr(), recovered.as_ptr());
 
   // 3. Origin error is surfaced cleanly and subsequent retry succeeds.
@@ -343,7 +364,9 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
   let c_stale = Rc::clone(&cache);
   let l_stale = Rc::clone(&loader);
   let stale_task = hio::spawn_local(async move {
-    c_stale.get_or_load(k_inv, &*l_stale, CacheHint::Normal).await
+    c_stale
+      .get_or_load(k_inv, &*l_stale, CacheHint::Normal)
+      .await
   });
   hio::yield_now().await;
 
@@ -354,9 +377,7 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
   let new_task = {
     let c_new = Rc::clone(&cache);
     let l_new = Rc::clone(&loader);
-    hio::spawn_local(async move {
-      c_new.get_or_load(k_inv, &*l_new, CacheHint::Normal).await
-    })
+    hio::spawn_local(async move { c_new.get_or_load(k_inv, &*l_new, CacheHint::Normal).await })
   };
   let new_res = new_task.await.unwrap().unwrap();
   assert_eq!(&*new_res, v_new.as_slice());
@@ -467,7 +488,11 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     // Re-insert k_load, flush to disk, corrupt again, and verify shared corrupt fallback heals via loader.
     assert_eq!(
       cache
-        .put(k_load, AlignedBuf::from_slice(&[0x5b_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_load,
+          AlignedBuf::from_slice(&[0x5b_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Admit
     );
@@ -501,7 +526,11 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let k_rej = make_key(2, 0, 4096);
     assert_eq!(
       reject_cache
-        .put(k_rej, AlignedBuf::from_slice(&[0x11_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_rej,
+          AlignedBuf::from_slice(&[0x11_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Reject
     );
@@ -524,14 +553,22 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let k_hot = make_key(3, 0, 4096);
     assert_eq!(
       tlfu_cache
-        .put(k_hot, AlignedBuf::from_slice(&[0x22_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_hot,
+          AlignedBuf::from_slice(&[0x22_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Reject
     );
     assert_eq!(tlfu_cache.stat().admit_reject_cnt, 1);
     assert_eq!(
       tlfu_cache
-        .put(k_hot, AlignedBuf::from_slice(&[0x22_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_hot,
+          AlignedBuf::from_slice(&[0x22_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Admit
     );
@@ -555,7 +592,11 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     );
     assert_eq!(
       th_cache
-        .put(make_key(4, 0, 4096), AlignedBuf::from_slice(&[0x33_u8; 4096]), CacheHint::Normal)
+        .put(
+          make_key(4, 0, 4096),
+          AlignedBuf::from_slice(&[0x33_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Admit
     );
@@ -608,7 +649,11 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
 
     assert_eq!(
       cache
-        .put(k_bypass, AlignedBuf::from_slice(&[0xee_u8; 4096]), CacheHint::LowBypass)
+        .put(
+          k_bypass,
+          AlignedBuf::from_slice(&[0xee_u8; 4096]),
+          CacheHint::LowBypass
+        )
         .unwrap(),
       AdmitDecision::Reject
     );
@@ -631,7 +676,11 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
 
     assert_eq!(
       cache
-        .put(k_admit, AlignedBuf::from_slice(&[0x77_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_admit,
+          AlignedBuf::from_slice(&[0x77_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Admit
     );
@@ -662,7 +711,11 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
 
     assert_eq!(
       reject_cache
-        .put(k_rej, AlignedBuf::from_slice(&[0x99_u8; 4096]), CacheHint::Normal)
+        .put(
+          k_rej,
+          AlignedBuf::from_slice(&[0x99_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Reject
     );
@@ -688,7 +741,11 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
     ));
     assert_eq!(
       th_cache
-        .put(make_key(22, 0, 4096), AlignedBuf::from_slice(&[0x12_u8; 4096]), CacheHint::Normal)
+        .put(
+          make_key(22, 0, 4096),
+          AlignedBuf::from_slice(&[0x12_u8; 4096]),
+          CacheHint::Normal
+        )
         .unwrap(),
       AdmitDecision::Admit
     );

@@ -7,11 +7,7 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 fn put_item(key: &[u8], val: &[u8], cond: WriteCond) -> WriteItem {
@@ -28,7 +24,10 @@ fn collect_fences<S: KvStore>(store: &S, key_li: &[&[u8]]) -> Result<Vec<ShardFe
     let fence = store
       .shard_fence(key)
       .map_err(|e| format!("shard_fence failed: {e}").into_boxed_str())?;
-    if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+    if !fence_li
+      .iter()
+      .any(|existing| existing.shard == fence.shard)
+    {
       fence_li.push(fence);
     }
   }
@@ -49,7 +48,11 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
   // Precondition checks: IfPresent missing, exact shard fence matching, IfAbsent duplicate.
   let missing_fence = collect_fences(store, &[b"conf_kv/missing"])?;
   let empty_fence_res = store
-    .write_batch(&[], &[put_item(b"conf_kv/missing", b"v", WriteCond::None)], None)
+    .write_batch(
+      &[],
+      &[put_item(b"conf_kv/missing", b"v", WriteCond::None)],
+      None,
+    )
     .await;
   check(
     matches!(empty_fence_res, Err(KvErr::StaleEpoch { .. })),
@@ -152,13 +155,20 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("begin tx_dup_cond failed: {e}").into_boxed_str())?;
   tx_dup_cond
-    .put_cond(b"conf_kv/a1".to_vec(), b"dup-1".to_vec(), WriteCond::IfAbsent)
+    .put_cond(
+      b"conf_kv/a1".to_vec(),
+      b"dup-1".to_vec(),
+      WriteCond::IfAbsent,
+    )
     .map_err(|e| format!("put_cond failed: {e}").into_boxed_str())?;
   tx_dup_cond
     .put(b"conf_kv/a1".to_vec(), b"dup-2".to_vec())
     .map_err(|e| format!("second put failed: {e}").into_boxed_str())?;
   check(
-    matches!(tx_dup_cond.commit(&a1_fences, None).await, Err(KvErr::AlreadyExists)),
+    matches!(
+      tx_dup_cond.commit(&a1_fences, None).await,
+      Err(KvErr::AlreadyExists)
+    ),
     "second write in same txn must preserve prior WriteCond::IfAbsent",
   )?;
 
@@ -168,7 +178,10 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("begin tx_empty failed: {e}").into_boxed_str())?;
   check(
-    matches!(tx_empty.put(Vec::new(), b"v".to_vec()), Err(KvErr::InvalidRange)),
+    matches!(
+      tx_empty.put(Vec::new(), b"v".to_vec()),
+      Err(KvErr::InvalidRange)
+    ),
     "empty key put must return InvalidRange",
   )?;
   tx_empty
@@ -201,7 +214,10 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("get_versioned after update failed: {e}").into_boxed_str())?
     .ok_or_else(|| Box::<str>::from("expected updated versioned value for conf_kv/a2"))?;
-  check(v2_meta.val == b"v2-b", "updated get_versioned value mismatch")?;
+  check(
+    v2_meta.val == b"v2-b",
+    "updated get_versioned value mismatch",
+  )?;
   check(
     v2_meta.version != v1_meta.version,
     "two distinct commits must produce distinct KeyVersions",
@@ -277,11 +293,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     "get mismatch",
   )?;
   let batch = store
-    .batch_get(
-      &[b"conf_kv/a1", b"conf_kv/none", b"conf_kv/a3"],
-      None,
-      None,
-    )
+    .batch_get(&[b"conf_kv/a1", b"conf_kv/none", b"conf_kv/a3"], None, None)
     .await
     .map_err(|e| format!("batch_get failed: {e}").into_boxed_str())?;
   check(
@@ -305,12 +317,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
   )?;
   let dup_batch = store
     .batch_get(
-      &[
-        b"conf_kv/a1",
-        b"conf_kv/a2",
-        b"conf_kv/a1",
-        b"conf_kv/none",
-      ],
+      &[b"conf_kv/a1", b"conf_kv/a2", b"conf_kv/a1", b"conf_kv/none"],
       None,
       None,
     )
@@ -326,12 +333,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
   )?;
   let snap_batch = store
     .batch_get(
-      &[
-        b"conf_kv/a1",
-        b"conf_kv/a2",
-        b"conf_kv/a1",
-        b"conf_kv/none",
-      ],
+      &[b"conf_kv/a1", b"conf_kv/a2", b"conf_kv/a1", b"conf_kv/none"],
       Some(ts1),
       None,
     )
@@ -344,7 +346,11 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
 
   // Forward, reverse, and invalid range scans.
   let fwd = store
-    .scan(&KeyRange::forward(b"conf_kv/a1", b"conf_kv/a9", 2), None, None)
+    .scan(
+      &KeyRange::forward(b"conf_kv/a1", b"conf_kv/a9", 2),
+      None,
+      None,
+    )
     .await
     .map_err(|e| format!("forward scan failed: {e}").into_boxed_str())?;
   check(
@@ -362,7 +368,11 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     "forward scan mismatch",
   )?;
   let rev = store
-    .scan(&KeyRange::reverse(b"conf_kv/a1", b"conf_kv/a9", 2), None, None)
+    .scan(
+      &KeyRange::reverse(b"conf_kv/a1", b"conf_kv/a9", 2),
+      None,
+      None,
+    )
     .await
     .map_err(|e| format!("reverse scan failed: {e}").into_boxed_str())?;
   check(
@@ -430,7 +440,10 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .map_err(|e| format!("tx_old conflict put failed: {e}").into_boxed_str())?;
   let tx_old_fences = collect_fences(store, &[b"conf_kv/a1", b"conf_kv/a4"])?;
   check(
-    matches!(tx_old.commit(&tx_old_fences, None).await, Err(KvErr::Conflict)),
+    matches!(
+      tx_old.commit(&tx_old_fences, None).await,
+      Err(KvErr::Conflict)
+    ),
     "conflicting commit must return Conflict",
   )?;
 
@@ -454,11 +467,21 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("begin tx_l2 failed: {e}").into_boxed_str())?;
   tx_l1
-    .lock_keys(&[b"conf_kv/a2"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"conf_kv/a2"],
+      LockMode::Shared,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .map_err(|e| format!("tx_l1 shared lock failed: {e}").into_boxed_str())?;
   tx_l2
-    .lock_keys(&[b"conf_kv/a2"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"conf_kv/a2"],
+      LockMode::Shared,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .map_err(|e| format!("tx_l2 shared lock failed: {e}").into_boxed_str())?;
   check(
@@ -707,7 +730,10 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
     .poll_cdc(cursor, 10, None)
     .await
     .map_err(|e| format!("poll_cdc after writes failed: {e}").into_boxed_str())?;
-  check(page.event_li.len() >= 2, "expected put and delete CDC events")?;
+  check(
+    page.event_li.len() >= 2,
+    "expected put and delete CDC events",
+  )?;
   check(
     page.event_li[0].commit_ts == put_ts
       && page.event_li[0].op == CdcOp::Put

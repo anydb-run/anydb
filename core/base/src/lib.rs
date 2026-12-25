@@ -41,6 +41,7 @@ mod vector;
 mod version;
 mod wire;
 
+pub use anydb_spi_type::SqlType;
 pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
 pub use ascii::{parse_f64, parse_i64, parse_u64};
 pub use backoff::{AbortableBackoff, cas_backoff_wait};
@@ -101,7 +102,6 @@ pub use scope::{
   valkey_org_prefix, valkey_sub_end, valkey_sub_key, valkey_sub_prefix, valkey_version_bounds,
   valkey_version_end, valkey_version_start,
 };
-pub use anydb_spi_type::SqlType;
 pub use sqlstate::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_CARDINALITY_VIOLATION,
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION,

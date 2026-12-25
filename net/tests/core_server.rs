@@ -13,8 +13,8 @@ use anydb_net::{
   Shutdown,
 };
 use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
-  NetErr, NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
+  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 use hio::{current_net_core, net::Shutdown as TcpShutdown, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -138,11 +138,7 @@ impl ProtocolServerSpi for MockHandler {
     }))
   }
 
-  async fn resume(
-    &self,
-    idle: SpiResumedConn<Self>,
-    _abort: AbortToken,
-  ) -> NetResult<Self::Conn> {
+  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     Ok(MockConn {
       io: idle.io.into_inner(),
@@ -282,11 +278,7 @@ impl ProtocolServerSpi for SlowHandler {
     RunOutcome::Closed
   }
 
-  async fn resume(
-    &self,
-    _idle: SpiResumedConn<Self>,
-    _abort: AbortToken,
-  ) -> NetResult<Self::Conn> {
+  async fn resume(&self, _idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
     Err(NetErr::Protocol("not implemented".into()))
   }
 
@@ -821,14 +813,22 @@ async fn core_server_drives_gate_hook_and_releases_lease_once() -> io::Result<()
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   let mut client = echo(addr).await?;
-  assert_eq!(gate.active_cnt(), 1, "active lease must remain held after park");
+  assert_eq!(
+    gate.active_cnt(),
+    1,
+    "active lease must remain held after park"
+  );
   let mut try_cnt = 0;
   while stat.idle() != 1 && try_cnt < 400 {
     sleep(Duration::from_millis(5)).await;
     try_cnt += 1;
   }
   assert_eq!(stat.idle(), 1);
-  assert_eq!(gate.active_cnt(), 1, "parked connection must still hold single lease");
+  assert_eq!(
+    gate.active_cnt(),
+    1,
+    "parked connection must still hold single lease"
+  );
 
   client.write_all(b"ping".to_vec()).await.0?;
   client.flush().await?;
@@ -836,7 +836,11 @@ async fn core_server_drives_gate_hook_and_releases_lease_once() -> io::Result<()
   assert_eq!(res?, 4);
   assert_eq!(&buf, b"ping");
   assert_eq!(resumed_cnt.get(), 1);
-  assert_eq!(gate.active_cnt(), 1, "resume must not double-acquire gate lease");
+  assert_eq!(
+    gate.active_cnt(),
+    1,
+    "resume must not double-acquire gate lease"
+  );
 
   client.shutdown(TcpShutdown::Write).await?;
   let (res, _) = client.read(vec![0_u8; 8]).await;
@@ -847,7 +851,11 @@ async fn core_server_drives_gate_hook_and_releases_lease_once() -> io::Result<()
     sleep(Duration::from_millis(5)).await;
     wait_close += 1;
   }
-  assert_eq!(gate.active_cnt(), 0, "close must release the single lease once");
+  assert_eq!(
+    gate.active_cnt(),
+    0,
+    "close must release the single lease once"
+  );
 
   stop.trigger();
   timeout(FAST_LIMIT, server_task)

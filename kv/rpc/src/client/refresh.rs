@@ -43,16 +43,23 @@ struct RefreshWaiterGuard<'a> {
 
 impl Drop for RefreshWaiterGuard<'_> {
   fn drop(&mut self) {
-    let (req_id, shard, remove_entry) = {
+    let (req_id, shard, remove_entry, dec_queued) = {
       let mut s = self.slot.borrow_mut();
       s.waker_li.retain(|(wid, _)| *wid != self.waiter_id);
       s.waiter_cnt = s.waiter_cnt.saturating_sub(1);
       let remove = s.waiter_cnt == 0 && s.outcome.is_none();
+      let dec = remove && s.in_queue;
       if remove {
         s.in_queue = false;
       }
-      (s.req_id, s.shard, remove)
+      (s.req_id, s.shard, remove, dec)
     };
+    if dec_queued {
+      self
+        .hub
+        .queued_live
+        .set(self.hub.queued_live.get().saturating_sub(1));
+    }
     if remove_entry {
       let should_remove_shard = self
         .hub
@@ -64,7 +71,6 @@ impl Drop for RefreshWaiterGuard<'_> {
         self.hub.by_shard.borrow_mut().remove(&shard);
       }
       self.hub.by_req_id.borrow_mut().remove(&req_id);
-      self.hub.queue.borrow_mut().retain(|&id| id != req_id);
     }
   }
 }
@@ -75,6 +81,7 @@ pub(super) struct TopoRefreshHub {
   next_req_id: Cell<u64>,
   next_waiter_id: Cell<u64>,
   queue: RefCell<VecDeque<u64>>,
+  queued_live: Cell<usize>,
   by_shard: RefCell<HashMap<ShardId, SharedShardRefresh>>,
   by_req_id: RefCell<HashMap<u64, SharedShardRefresh>>,
   sub_waker: RefCell<Option<Waker>>,
@@ -87,14 +94,20 @@ impl TopoRefreshHub {
   }
 
   pub(super) fn pending_counts(&self) -> (usize, usize) {
-    (self.queue.borrow().len(), self.by_req_id.borrow().len())
+    (self.queued_live.get(), self.by_req_id.borrow().len())
   }
 
   pub(super) fn close(&self) {
     self.closed.set(true);
+    self.queued_live.set(0);
     self.queue.borrow_mut().clear();
     self.by_shard.borrow_mut().clear();
-    let pending: Vec<_> = self.by_req_id.borrow_mut().drain().map(|(_, s)| s).collect();
+    let pending: Vec<_> = self
+      .by_req_id
+      .borrow_mut()
+      .drain()
+      .map(|(_, s)| s)
+      .collect();
     for slot in pending {
       let wakers: Vec<Waker> = {
         let mut s = slot.borrow_mut();
@@ -120,7 +133,12 @@ impl TopoRefreshHub {
         };
         if let Some(slot) = self.by_req_id.borrow().get(&req_id) {
           let mut s = slot.borrow_mut();
-          s.in_queue = false;
+          if s.in_queue {
+            s.in_queue = false;
+            self
+              .queued_live
+              .set(self.queued_live.get().saturating_sub(1));
+          }
           if s.waiter_cnt > 0 && s.outcome.is_none() {
             return Poll::Ready(Some((req_id, s.shard)));
           }
@@ -150,7 +168,12 @@ impl TopoRefreshHub {
     }
     let wakers: Vec<Waker> = {
       let mut s = slot.borrow_mut();
-      s.in_queue = false;
+      if s.in_queue {
+        s.in_queue = false;
+        self
+          .queued_live
+          .set(self.queued_live.get().saturating_sub(1));
+      }
       s.outcome = Some(update);
       s.waker_li.drain(..).map(|(_, w)| w).collect()
     };
@@ -163,11 +186,9 @@ impl TopoRefreshHub {
     &self,
     shard: ShardId,
     budget: CallBudget,
-    deadline_ns: Option<u64>,
+    deadline_ns: u64,
   ) -> Result<Option<TopoUpdate>, KvRpcErr> {
-    if check_budget_deadline(budget, deadline_ns).is_err() {
-      return Err(KvRpcErr::Timeout);
-    }
+    check_budget_deadline(budget, deadline_ns)?;
     if self.closed.get() {
       return Ok(None);
     }
@@ -203,7 +224,15 @@ impl TopoRefreshHub {
       }));
       self.by_shard.borrow_mut().insert(shard, Rc::clone(&slot));
       self.by_req_id.borrow_mut().insert(req_id, Rc::clone(&slot));
+      if self.queue.borrow().len() >= MAX_TOPO_REFRESH_QUEUE * 2 {
+        let by_req_id = self.by_req_id.borrow();
+        self
+          .queue
+          .borrow_mut()
+          .retain(|id| by_req_id.contains_key(id));
+      }
       self.queue.borrow_mut().push_back(req_id);
+      self.queued_live.set(self.queued_live.get() + 1);
       if let Some(w) = self.sub_waker.borrow_mut().take() {
         w.wake();
       }
@@ -217,8 +246,8 @@ impl TopoRefreshHub {
     };
 
     let wait_fut = poll_fn(|cx| {
-      if check_budget_deadline(budget, deadline_ns).is_err() {
-        return Poll::Ready(Err(KvRpcErr::Timeout));
+      if let Err(err) = check_budget_deadline(budget, deadline_ns) {
+        return Poll::Ready(Err(err));
       }
       let mut s = slot.borrow_mut();
       if let Some(out) = &s.outcome {
@@ -237,39 +266,28 @@ impl TopoRefreshHub {
       Poll::Pending
     });
 
-    if let Some(limit_ns) = deadline_ns {
-      match timeout_at(Deadline::Ns(limit_ns), wait_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(KvRpcErr::Timeout),
-      }
-    } else {
-      wait_fut.await
+    match timeout_at(Deadline::Ns(deadline_ns), wait_fut).await {
+      Ok(res) => res,
+      Err(_) => Err(KvRpcErr::Timeout),
     }
   }
 }
 
-pub(super) fn budget_deadline_ns(budget: CallBudget) -> Result<Option<u64>, KvRpcErr> {
-  let Some(rem) = budget.remaining() else {
-    return Err(KvRpcErr::Timeout);
-  };
-  let Ok(now_ns) = try_now_ns() else {
-    return Ok(None);
-  };
+pub(super) fn budget_deadline_ns(budget: CallBudget) -> Result<u64, KvRpcErr> {
+  let rem = budget.remaining().ok_or(KvRpcErr::Timeout)?;
+  let now_ns = try_now_ns()
+    .map_err(|_| KvRpcErr::Internal("hio runtime monotonic clock unavailable".into()))?;
   let rem_ns = u64::try_from(rem.as_nanos()).unwrap_or(u64::MAX).max(1);
-  Ok(Some(now_ns.saturating_add(rem_ns)))
+  Ok(now_ns.saturating_add(rem_ns))
 }
 
-pub(super) fn check_budget_deadline(
-  budget: CallBudget,
-  deadline_ns: Option<u64>,
-) -> Result<(), KvRpcErr> {
+pub(super) fn check_budget_deadline(budget: CallBudget, deadline_ns: u64) -> Result<(), KvRpcErr> {
   if budget.is_expired() {
     return Err(KvRpcErr::Timeout);
   }
-  if let Some(limit_ns) = deadline_ns
-    && let Ok(now_ns) = try_now_ns()
-    && now_ns >= limit_ns
-  {
+  let now_ns = try_now_ns()
+    .map_err(|_| KvRpcErr::Internal("hio runtime monotonic clock unavailable".into()))?;
+  if now_ns >= deadline_ns {
     return Err(KvRpcErr::Timeout);
   }
   Ok(())

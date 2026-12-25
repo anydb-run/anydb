@@ -118,21 +118,14 @@ fn encode_table_ext_li(
   if meta.column_li.iter().any(|col| col.enum_type_oid.is_some()) {
     encode_enum_oid_li(envelope, meta)?;
   }
-  if meta
-    .column_li
-    .iter()
-    .any(|col| col.has_non_finite_numeric)
-  {
+  if meta.column_li.iter().any(|col| col.has_non_finite_numeric) {
     encode_non_finite_numeric_li(envelope, meta)?;
   }
   Ok(())
 }
 
 /// Appends the `has_non_finite_numeric` column list when any column is marked.
-fn encode_non_finite_numeric_li(
-  envelope: &mut EnvelopeWriter,
-  meta: &TableMeta,
-) -> Result<()> {
+fn encode_non_finite_numeric_li(envelope: &mut EnvelopeWriter, meta: &TableMeta) -> Result<()> {
   let mut payload = wire::Writer::with_capacity(8);
   let cnt = meta
     .column_li
@@ -343,8 +336,7 @@ pub(crate) fn decode_table_meta_ext_epoch(raw: &[u8]) -> Result<(TableMeta, Tabl
 /// Decodes the fixed body plus the optional TLV trailer.
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
-  let mut envelope =
-    EnvelopeReader::parse(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?)?;
+  let mut envelope = EnvelopeReader::parse(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?)?;
   envelope.expect_ver(FORMAT)?;
   let mut body = None;
   let mut ext_li = Vec::new();

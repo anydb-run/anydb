@@ -13,9 +13,8 @@ mod zone;
 pub use adapter::DnsEngineAdapter;
 pub use error::{Error, Result};
 pub use model::{
-  DNS_ALLOC_SCHEMA, DNS_RECORD_SCHEMA, DNS_SCHEMA_LI, DNS_ZONE_SCHEMA, DnsAllocRow,
-  DnsAllocRowKey, RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord,
-  ZoneRecordKey,
+  DNS_ALLOC_SCHEMA, DNS_RECORD_SCHEMA, DNS_SCHEMA_LI, DNS_ZONE_SCHEMA, DnsAllocRow, DnsAllocRowKey,
+  RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord, ZoneRecordKey,
 };
 pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas, schema_to_table_meta};
 pub use synth::{

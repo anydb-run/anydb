@@ -52,7 +52,13 @@ fn platform_identity(org_id: u64) -> AdminIdentity {
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    10,
+    false,
+    CAP_TENANT_ADMIN.union(CAP_VIEW),
+    false,
+  )
 }
 
 fn assert_metered(ctx: &MetaUsageCtx, org_id: OrgId, label: &str) {

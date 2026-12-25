@@ -77,8 +77,8 @@ pub(super) fn eval_cmp<'a, V: ColumnView>(
         cmp_text(op, &left, &right, view, scratch)
       }
     }
-    (EvalVal::DateRef(_, _) | EvalVal::Owned(BatchCol::Date { .. }), _)
-    | (_, EvalVal::DateRef(_, _) | EvalVal::Owned(BatchCol::Date { .. })) => {
+    (EvalVal::DateRef(..) | EvalVal::Owned(BatchCol::Date { .. }), _)
+    | (_, EvalVal::DateRef(..) | EvalVal::Owned(BatchCol::Date { .. })) => {
       cmp_date(op, &left, &right, row_len, scratch)
     }
     _ if is_float(&left) || is_float(&right) => cmp_float(op, &left, &right, row_len, scratch),
@@ -504,7 +504,7 @@ pub(super) fn eval_cast<'a>(
   }
   match to {
     SqlType::Int4 => match val {
-      EvalVal::I32Ref(_, _) | EvalVal::Owned(BatchCol::Int4 { .. }) => Some(val),
+      EvalVal::I32Ref(..) | EvalVal::Owned(BatchCol::Int4 { .. }) => Some(val),
       EvalVal::Scalar(ScalarVal::Int4(_)) => Some(val),
       other => {
         other.recycle(scratch);
@@ -512,7 +512,7 @@ pub(super) fn eval_cast<'a>(
       }
     },
     SqlType::Int8 => match val {
-      EvalVal::I64Ref(_, _) | EvalVal::Owned(BatchCol::Int8 { .. }) => Some(val),
+      EvalVal::I64Ref(..) | EvalVal::Owned(BatchCol::Int8 { .. }) => Some(val),
       EvalVal::Scalar(ScalarVal::Int4(v)) => Some(EvalVal::Scalar(ScalarVal::Int8(i64::from(v)))),
       EvalVal::Scalar(ScalarVal::Int8(_)) => Some(val),
       EvalVal::I32Ref(slice, null) => {
@@ -596,7 +596,7 @@ pub(super) fn eval_cast<'a>(
       }
     },
     SqlType::Float4 => match val {
-      EvalVal::F32Ref(_, _) | EvalVal::Owned(BatchCol::Float4 { .. }) => Some(val),
+      EvalVal::F32Ref(..) | EvalVal::Owned(BatchCol::Float4 { .. }) => Some(val),
       EvalVal::Scalar(ScalarVal::Float4(_)) => Some(val),
       EvalVal::Scalar(ScalarVal::Int4(v)) => Some(EvalVal::Scalar(ScalarVal::Float4(v as f32))),
       EvalVal::I32Ref(slice, null) => {
@@ -623,7 +623,7 @@ pub(super) fn eval_cast<'a>(
       }
     },
     SqlType::Float8 => match val {
-      EvalVal::F64Ref(_, _) | EvalVal::Owned(BatchCol::Float8 { .. }) => Some(val),
+      EvalVal::F64Ref(..) | EvalVal::Owned(BatchCol::Float8 { .. }) => Some(val),
       EvalVal::Scalar(ScalarVal::Float8(_)) => Some(val),
       EvalVal::Scalar(ScalarVal::Float4(v)) => {
         Some(EvalVal::Scalar(ScalarVal::Float8(f64::from(v))))
@@ -690,10 +690,10 @@ pub(super) fn eval_cast<'a>(
       }
     },
     SqlType::Numeric => match val {
-      EvalVal::Dec64Ref(_, _, _)
-      | EvalVal::Dec128Ref(_, _, _)
+      EvalVal::Dec64Ref(..)
+      | EvalVal::Dec128Ref(..)
       | EvalVal::Owned(BatchCol::Dec64 { .. } | BatchCol::Dec128 { .. })
-      | EvalVal::Scalar(ScalarVal::Dec(_, _)) => Some(val),
+      | EvalVal::Scalar(ScalarVal::Dec(..)) => Some(val),
       EvalVal::Scalar(ScalarVal::Int4(v)) => {
         Some(EvalVal::Scalar(ScalarVal::Dec(i128::from(v), 0)))
       }
@@ -730,20 +730,18 @@ pub(super) fn eval_cast<'a>(
           null_li,
         }))
       }
-      EvalVal::Owned(BatchCol::Int8 { val_li, null_li }) => {
-        Some(EvalVal::Owned(BatchCol::Dec64 {
-          val_li,
-          scale: 0,
-          null_li,
-        }))
-      }
+      EvalVal::Owned(BatchCol::Int8 { val_li, null_li }) => Some(EvalVal::Owned(BatchCol::Dec64 {
+        val_li,
+        scale: 0,
+        null_li,
+      })),
       other => {
         other.recycle(scratch);
         None
       }
     },
     SqlType::Date => match val {
-      EvalVal::DateRef(_, _) | EvalVal::Owned(BatchCol::Date { .. }) => Some(val),
+      EvalVal::DateRef(..) | EvalVal::Owned(BatchCol::Date { .. }) => Some(val),
       EvalVal::Scalar(ScalarVal::Date(_)) => Some(val),
       other => {
         other.recycle(scratch);

@@ -280,4 +280,3 @@ pub(super) fn combined_check_err(branch_li: &[CheckBranch]) -> Option<RlsError> 
       ),
   )
 }
-

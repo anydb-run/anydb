@@ -302,13 +302,8 @@ fn safe_point_register_update_and_unregister() -> TestResult {
     assert_eq!(registration.update(Tso::new(200), 60)?, Tso::new(200));
     assert_eq!(registration.unregister()?, Tso::ZERO);
     // The same runtime also protects an engine plane under its own keyspace.
-    let engine_registration = runtime.register_safe_point(
-      KeyspaceSlot::Engine(EngineId::PG),
-      5,
-      2,
-      Tso::new(100),
-      60,
-    )?;
+    let engine_registration =
+      runtime.register_safe_point(KeyspaceSlot::Engine(EngineId::PG), 5, 2, Tso::new(100), 60)?;
     let engine_keyspace_id = runtime
       .keyspace()
       .engine_codec(EngineId::PG)

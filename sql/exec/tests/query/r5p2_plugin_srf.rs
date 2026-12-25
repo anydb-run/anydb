@@ -6,7 +6,9 @@ use std::{
   vec::IntoIter,
 };
 
-use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlDiag, SqlType, TimeoutBudget};
+use anydb_base::{
+  OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlDiag, SqlType, TimeoutBudget,
+};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LimitExec, PhysExec, ProjectExec, Result as ExecResult,
   ScalarExpr, ScanExec, SysEvalHost, SysScanExec, SysViewHostSpi, compile,

@@ -181,7 +181,11 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
         let resp: DescribeDrivesResp =
           call_with_reconnect(endpoint, &self.remote_rpc_cnt, |client| {
             let dur = *timeout;
-            async move { client.unary(SVC_OBJ, M_DESCRIBE_DRIVES, &(), Some(dur)).await }
+            async move {
+              client
+                .unary(SVC_OBJ, M_DESCRIBE_DRIVES, &(), Some(dur))
+                .await
+            }
           })
           .await?;
         check_wire_version(resp.wire_ver)?;
@@ -271,13 +275,12 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
       drive_id: remote.drive_id,
       key: key.as_str().to_owned(),
     };
-    let resp: ObjDataResp =
-      call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
-        let req_ref = &req;
-        let dur = remote.timeout;
-        async move { client.unary(SVC_OBJ, M_GET, req_ref, Some(dur)).await }
-      })
-      .await?;
+    let resp: ObjDataResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
+      let req_ref = &req;
+      let dur = remote.timeout;
+      async move { client.unary(SVC_OBJ, M_GET, req_ref, Some(dur)).await }
+    })
+    .await?;
     let meta = resp.meta.into_meta()?;
     if meta.size_byte != resp.data.len() as u64 {
       return Err(ObjErr::Protocol("get response size_byte mismatch".into()));
@@ -301,13 +304,16 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
       off: range.off,
       len: range.len,
     };
-    let resp: BytesResp =
-      call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
-        let req_ref = &req;
-        let dur = remote.timeout;
-        async move { client.unary(SVC_OBJ, M_RANGE_READ, req_ref, Some(dur)).await }
-      })
-      .await?;
+    let resp: BytesResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
+      let req_ref = &req;
+      let dur = remote.timeout;
+      async move {
+        client
+          .unary(SVC_OBJ, M_RANGE_READ, req_ref, Some(dur))
+          .await
+      }
+    })
+    .await?;
     Ok(resp.data)
   }
 
@@ -331,15 +337,18 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
       drive_id: remote.drive_id,
       key: key.as_str().to_owned(),
     };
-    let resp: DeleteResp =
-      call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
-        let opts = CallOpts::default()
-          .with_timeout(remote.timeout)
-          .with_idem_key(idem_key);
-        let req_ref = &req;
-        async move { client.unary_with_opts(SVC_OBJ, M_DELETE, req_ref, opts).await }
-      })
-      .await?;
+    let resp: DeleteResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
+      let opts = CallOpts::default()
+        .with_timeout(remote.timeout)
+        .with_idem_key(idem_key);
+      let req_ref = &req;
+      async move {
+        client
+          .unary_with_opts(SVC_OBJ, M_DELETE, req_ref, opts)
+          .await
+      }
+    })
+    .await?;
     Ok(resp.deleted)
   }
 

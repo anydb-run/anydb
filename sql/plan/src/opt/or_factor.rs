@@ -659,7 +659,6 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
   }
 }
 
-
 /// Lossless widening casts and deterministic character-family conversions do
 /// not raise runtime errors; numeric and temporal conversions may throw.
 ///

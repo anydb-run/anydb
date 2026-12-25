@@ -18,10 +18,7 @@ fn catalog_metadata_create_and_drop_conserve_bytes() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let ctx = MetaUsageCtx::new();
-    let catalog = Catalog::with_meta_usage(
-      cluster.scoped_by_name("anydb")?,
-      ctx.clone(),
-    )?;
+    let catalog = Catalog::with_meta_usage(cluster.scoped_by_name("anydb")?, ctx.clone())?;
     let org_id = OrgId::new(7);
     let db_id = DatabaseId::new(9);
     let key = db_key(org_id.get(), db_id.get());

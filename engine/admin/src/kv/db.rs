@@ -81,7 +81,10 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     }))
   }
 
-  pub(super) async fn db_create_impl<E: DbEngine>(&self, req: DbCreateReq<'_, E>) -> Result<DbReceipt> {
+  pub(super) async fn db_create_impl<E: DbEngine>(
+    &self,
+    req: DbCreateReq<'_, E>,
+  ) -> Result<DbReceipt> {
     let DbCreateReq {
       identity,
       req,
@@ -125,7 +128,9 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     }
 
     let (cred_kind, verifier_bytes) = engine.credential(verifier)?;
-    let mut txn = self.begin_rel(org_id.get(), ResourceRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(org_id.get(), ResourceRow::TABLE, budget)
+      .await?;
     if let Some(existing) = GlobalNameRow::get(&txn, &req_gkey)
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?
@@ -248,7 +253,11 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?;
 
-    let _ = (PRINCIPAL_SCHEMA.table_id, PRINCIPAL_PG_SCHEMA.table_id, CREDENTIAL_SCHEMA.table_id);
+    let _ = (
+      PRINCIPAL_SCHEMA.table_id,
+      PRINCIPAL_PG_SCHEMA.table_id,
+      CREDENTIAL_SCHEMA.table_id,
+    );
     let receipt = DbReceipt {
       org_id,
       db_id: DatabaseId::new(resource_id),
@@ -366,7 +375,11 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
-      .scan(&KvKeyRange::forward(begin, full.end, limit + 1), Some(ts), deadline)
+      .scan(
+        &KvKeyRange::forward(begin, full.end, limit + 1),
+        Some(ts),
+        deadline,
+      )
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
     let has_more = pair_li.len() > limit;
@@ -425,7 +438,11 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
-      .scan(&KvKeyRange::forward(begin, end, limit + 1), Some(ts), deadline)
+      .scan(
+        &KvKeyRange::forward(begin, end, limit + 1),
+        Some(ts),
+        deadline,
+      )
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
     let has_more = pair_li.len() > limit;

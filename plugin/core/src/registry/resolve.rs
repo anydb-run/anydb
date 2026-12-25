@@ -1,8 +1,6 @@
 //! Function, operator, type and GUC resolution plus catalog listings.
 
-use anydb_spi_plugin::{
-  PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef,
-};
+use anydb_spi_plugin::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef};
 use anydb_spi_type::SqlType;
 use ihash::{HashSet, HashSetExt};
 

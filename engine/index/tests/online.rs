@@ -49,20 +49,21 @@ fn reorg_batch_writes_and_commits_entries() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
-    let spec = IndexSpec::new(
-      OrgId::new(1),
-      4096,
-      IndexId::new(7),
-      vec![ColId::new(1)],
-    );
+    let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7), vec![ColId::new(1)]);
     let mutation_li = vec![
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-b".to_vec(), b"b".to_vec()),
     ];
     let written = write_reorg_batch(&kv, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     assert_eq!(written, 2);
-    assert_eq!(kv.get(b"idx-a", None, None).await?.as_deref(), Some(b"a".as_slice()));
-    assert_eq!(kv.get(b"idx-b", None, None).await?.as_deref(), Some(b"b".as_slice()));
+    assert_eq!(
+      kv.get(b"idx-a", None, None).await?.as_deref(),
+      Some(b"a".as_slice())
+    );
+    assert_eq!(
+      kv.get(b"idx-b", None, None).await?.as_deref(),
+      Some(b"b".as_slice())
+    );
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -87,10 +88,8 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       assert_eq!(state, next);
     }
 
-    let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
-      vec![ColId::new(1)],
-    )
-    .with_state(IndexState::WriteReorg);
+    let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9), vec![ColId::new(1)])
+      .with_state(IndexState::WriteReorg);
 
     let row_li: Vec<(Row, Handle)> = (0..8_i64)
       .map(|id| {
@@ -115,7 +114,9 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       (KeyBound::Included(begin), KeyBound::Excluded(end)) => (begin.clone(), end.clone()),
       _ => return Err(Error::CorruptEntry("unexpected index range")),
     };
-    let pair_li = kv.scan(&KeyRange::forward(begin, end, 100), None, None).await?;
+    let pair_li = kv
+      .scan(&KeyRange::forward(begin, end, 100), None, None)
+      .await?;
     let entry_li: Vec<EntryPair> = pair_li
       .into_iter()
       .map(|pair| (pair.key, pair.val))

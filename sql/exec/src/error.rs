@@ -12,8 +12,8 @@ use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::KvErr;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
-use tier_codec::CodecError as FrameError;
 use thiserror::Error;
+use tier_codec::CodecError as FrameError;
 
 /// `read_only_sql_transaction`.
 pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
@@ -327,9 +327,7 @@ impl Error {
       | Self::Invalid(_)
       | Self::ChunkSchemaMismatch(_)
       | Self::CorruptSpill(_)
-      | Self::Analyze(_) => {
-        anydb_base::SQLSTATE_DATA_EXCEPTION
-      }
+      | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
       Self::Frame(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
@@ -420,9 +418,7 @@ impl Error {
       Self::Kv(err) => err.is_retryable(),
       Self::AutoId(err) => err.is_retryable(),
       Self::Index(err) => match err.as_ref() {
-        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => {
-          err.is_retryable()
-        }
+        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => err.is_retryable(),
         _ => false,
       },
       _ => false,

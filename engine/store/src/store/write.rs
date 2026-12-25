@@ -333,13 +333,12 @@ impl TableStore {
       for mutation in diff_entry_mutation_li(old_entry, new_entry) {
         let new_key =
           mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
-        let cond = if new_key
-          && strict_unique_cond(spec, mutation.value.as_deref())? != WriteCond::None
-        {
-          strict_insert_cond(txn, &mutation.key)?
-        } else {
-          WriteCond::None
-        };
+        let cond =
+          if new_key && strict_unique_cond(spec, mutation.value.as_deref())? != WriteCond::None {
+            strict_insert_cond(txn, &mutation.key)?
+          } else {
+            WriteCond::None
+          };
         mutation_li.push(mutation);
         cond_li.push(cond);
       }

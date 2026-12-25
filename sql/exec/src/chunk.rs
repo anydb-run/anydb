@@ -11,10 +11,7 @@
 //! private, so the executor owns the equivalent buffer here while reusing the
 //! shared [`Datum`] scalar representation.
 
-use core::{
-  mem::size_of,
-  result::Result as StdResult,
-};
+use core::{mem::size_of, result::Result as StdResult};
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
 

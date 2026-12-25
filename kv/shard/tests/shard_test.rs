@@ -1,5 +1,4 @@
-use core::mem::size_of;
-use core::cell::Cell;
+use core::{cell::Cell, mem::size_of};
 use std::{
   env, fs,
   path::PathBuf,
@@ -86,8 +85,22 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
 
   let obj = MemObjStore::new();
   let clock_ms = Rc::new(Cell::new(100));
-  let (dir1, mgr1) = make_mgr("n1", NodeId(1), obj.clone(), Rc::clone(&clock_ms), HotCfg::default()).await;
-  let (dir2, mgr2) = make_mgr("n2", NodeId(2), obj.clone(), Rc::clone(&clock_ms), HotCfg::default()).await;
+  let (dir1, mgr1) = make_mgr(
+    "n1",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    HotCfg::default(),
+  )
+  .await;
+  let (dir2, mgr2) = make_mgr(
+    "n2",
+    NodeId(2),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    HotCfg::default(),
+  )
+  .await;
 
   let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
   let mut c1 = ShardLeaseClient::new(

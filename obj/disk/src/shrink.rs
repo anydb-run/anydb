@@ -16,18 +16,17 @@ use hio::{
 
 use crate::{
   catalog::{
-    CATALOG_DIR, CATALOG_LOCK_FILE, CATALOG_WAL_FILE, CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogScanStats, CheckpointMeta, CommitOp,
-    CommitRecord, append_wal_record, list_page_with_cursor, truncate_wal,
+    CATALOG_DIR, CATALOG_LOCK_FILE, CATALOG_WAL_FILE, CatalogCheckpointStats, CatalogCursor,
+    CatalogEntry, CatalogIndex, CatalogScanStats, CheckpointMeta, CommitOp, CommitRecord,
+    append_wal_record, list_page_with_cursor, truncate_wal,
   },
-  catalog_sync::{
-    CatalogState, apply_wal_record, collect_live_snapshot, seed_active_seg_entries,
-  },
+  catalog_sync::{CatalogState, apply_wal_record, collect_live_snapshot, seed_active_seg_entries},
   cfg::{ScopeLockGuard, SyncPolicy, acquire_lock_file},
   format::{decode_fence, pack_meta_flags},
   seal::estimate_seal_reserve,
   seg_io::{
-    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, SEGMENT_HEADER_LEN,
-    append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf, usable_seg_count,
+    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, SEGMENT_HEADER_LEN, append_frame_at,
+    map_vol_err, open_fresh_segment, read_frame_into_buf, usable_seg_count,
   },
   seg_proto::{
     SHRINK_STATE_DISCARDING, SHRINK_STATE_EVACUATING, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
@@ -323,7 +322,10 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   /// Lists one lexicographically ordered page together with `prefix_block` scan counters.
-  pub async fn list_page_with_stats(&self, req: &ListPageReq) -> ObjResult<(ListPage, CatalogScanStats)> {
+  pub async fn list_page_with_stats(
+    &self,
+    req: &ListPageReq,
+  ) -> ObjResult<(ListPage, CatalogScanStats)> {
     let _guard = self.refresh_catalog_only().await?;
     let cursor = {
       let state = self.catalog.borrow();

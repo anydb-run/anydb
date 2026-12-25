@@ -117,7 +117,11 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .schema_exists_by_name(org_id, db_id, "missing_schema", budget)
         .await?
     );
-    assert_eq!(cluster.scan_call_cnt(), 0, "schema existence check must not scan");
+    assert_eq!(
+      cluster.scan_call_cnt(),
+      0,
+      "schema existence check must not scan"
+    );
 
     let mut tbl = table_meta(org_id, db_id, s1, t1, "Orders");
     catalog
@@ -163,7 +167,11 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .table_exists_by_name(org_id, db_id, s1, "other_tbl", budget)
         .await?
     );
-    assert_eq!(cluster.scan_call_cnt(), 0, "table name lookups must not scan");
+    assert_eq!(
+      cluster.scan_call_cnt(),
+      0,
+      "table name lookups must not scan"
+    );
 
     // Moving table across schemas updates `SYS_META_NAME` to the new schema.
     tbl.schema_id = s2;

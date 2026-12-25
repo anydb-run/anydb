@@ -209,8 +209,13 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   // Streaming init with legacy wire_ver=1 must be rejected.
   let legacy_key = ObjKey::parse("stream/legacy").unwrap();
   let mut s2 = conn.open_bidi().unwrap();
-  let mut legacy_init =
-    PutStreamInitMsg::from_args(&legacy_key, &PutCond::if_absent(), 64, 2, ChecksumAlg::Crc32c);
+  let mut legacy_init = PutStreamInitMsg::from_args(
+    &legacy_key,
+    &PutCond::if_absent(),
+    64,
+    2,
+    ChecksumAlg::Crc32c,
+  );
   legacy_init.wire_ver = OBJ_WIRE_VERSION - 1;
   write_frame(
     &mut s2,

@@ -113,7 +113,11 @@ impl NodeSet {
     for _ in 1..count {
       let node = Rc::new(clone_engine(&first, &cfg)?);
       node
-        .ensure_db_loaded(OrgId::new(org.tenant_id), database.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(
+          OrgId::new(org.tenant_id),
+          database.db_id,
+          TimeoutBudget::empty(),
+        )
         .await?;
       node_li.push(node);
     }

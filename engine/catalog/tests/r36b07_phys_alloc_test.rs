@@ -38,7 +38,9 @@ fn alloc_database_phys_table_id_is_unique_under_64_way_concurrency() -> TestResu
     };
     let initial_ext = PhysExtent::new(FIRST_USER_PHYS_TABLE_ID, FIRST_USER_PHYS_TABLE_ID + 10)?;
     assert!(initial.append_phys_extent(initial_ext));
-    catalog.register_database(ORG_ID, &initial, None, budget).await?;
+    catalog
+      .register_database(ORG_ID, &initial, None, budget)
+      .await?;
 
     // Simulated allocator issuing disjoint non-adjacent extents across the 64 callers.
     let next_start = Rc::new(RefCell::new(FIRST_USER_PHYS_TABLE_ID + 1_000));
@@ -51,26 +53,23 @@ fn alloc_database_phys_table_id_is_unique_under_64_way_concurrency() -> TestResu
       let issued_extents = Rc::clone(&issued_extents);
       handle_li.push(hio::spawn_local(async move {
         catalog
-          .alloc_database_phys_table_id::<_, _, anydb_catalog::Error>(
-            ORG_ID,
-            DB_ID,
-            budget,
-            || {
-              let next_start = Rc::clone(&next_start);
-              let issued_extents = Rc::clone(&issued_extents);
-              async move {
-                hio::maybe_yield().await;
-                let mut cur = next_start.borrow_mut();
-                let start = *cur;
-                let end = start + 16;
-                *cur = end + 100; // leave a foreign gap between extents
-                let ext = PhysExtent::new(start, end)
-                  .map_err(|err| anydb_catalog::Error::InvalidTable { reason: err.to_string().leak() })?;
-                issued_extents.borrow_mut().push(ext);
-                Ok(ext)
-              }
-            },
-          )
+          .alloc_database_phys_table_id::<_, _, anydb_catalog::Error>(ORG_ID, DB_ID, budget, || {
+            let next_start = Rc::clone(&next_start);
+            let issued_extents = Rc::clone(&issued_extents);
+            async move {
+              hio::maybe_yield().await;
+              let mut cur = next_start.borrow_mut();
+              let start = *cur;
+              let end = start + 16;
+              *cur = end + 100; // leave a foreign gap between extents
+              let ext =
+                PhysExtent::new(start, end).map_err(|err| anydb_catalog::Error::InvalidTable {
+                  reason: err.to_string().leak(),
+                })?;
+              issued_extents.borrow_mut().push(ext);
+              Ok(ext)
+            }
+          })
           .await
       }));
     }

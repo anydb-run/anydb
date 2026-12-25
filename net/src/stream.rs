@@ -7,12 +7,7 @@ use std::{
 };
 
 use anydb_spi_net::IdleTlsMode;
-use hio::{
-  PlatDriver,
-  tcp::TcpStream,
-  tls::TlsState,
-  uds::UnixStream,
-};
+use hio::{PlatDriver, tcp::TcpStream, tls::TlsState, uds::UnixStream};
 use hio_buf::BufPool;
 use hio_conn::{
   IdleTls as HioIdleTls, IdleTransport as HioIdleTransport, IoStream, NetConn as HioNetConn,

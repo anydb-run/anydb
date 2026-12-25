@@ -82,7 +82,6 @@ impl ObjStore for FaultStore {
     self.inner.delete(key).await
   }
 
-
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.maybe_delay().await;
     self.inner.fence_epoch(scope, epoch).await
@@ -147,7 +146,14 @@ async fn o02_delete_never_resurrects_after_reconnect_on_3_and_5_replicas() {
       wal.range_read(&key, RangeSpec { off: 0, len: 2 }).await,
       Err(ObjErr::NotFound)
     ));
-    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/repro/", 10)).await.unwrap().item_li.is_empty());
+    assert!(
+      wal
+        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/repro/", 10))
+        .await
+        .unwrap()
+        .item_li
+        .is_empty()
+    );
     assert!(
       wal
         .list_page(&ListPageReq {
@@ -192,8 +198,18 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
         .is_err()
     );
     assert!(wal.delete(&key).await.is_err());
-    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10)).await.is_err());
-    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0)).await.is_err());
+    assert!(
+      wal
+        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10))
+        .await
+        .is_err()
+    );
+    assert!(
+      wal
+        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0))
+        .await
+        .is_err()
+    );
     assert!(
       wal
         .list_page(&ListPageReq {
@@ -246,7 +262,11 @@ async fn o02_slow_tail_does_not_block_confirmed_quorum() {
 
     wal.fence_epoch("fast", Epoch(2)).await.unwrap();
     wal
-      .put(&key, b"quorum-fast-payload", PutCond::fence("fast", Epoch(2)))
+      .put(
+        &key,
+        b"quorum-fast-payload",
+        PutCond::fence("fast", Epoch(2)),
+      )
       .await
       .unwrap();
     assert_eq!(wal.get(&key).await.unwrap().data, b"quorum-fast-payload");

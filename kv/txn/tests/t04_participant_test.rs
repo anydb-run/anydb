@@ -21,7 +21,9 @@ use anydb_kv_txn::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond, WriteOp};
-use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
 use anydb_spi_type::Epoch;
 use hio::spawn_local;
 use hio_cache::RegionCfg;
@@ -232,9 +234,15 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
   };
 
   // Remote timestamp merge strictly monotonic across 3x prepare retries.
-  let obs1 = participant_prepare(&eng, &clock, req.clone()).await.unwrap();
-  let obs2 = participant_prepare(&eng, &clock, req.clone()).await.unwrap();
-  let obs3 = participant_prepare(&eng, &clock, req.clone()).await.unwrap();
+  let obs1 = participant_prepare(&eng, &clock, req.clone())
+    .await
+    .unwrap();
+  let obs2 = participant_prepare(&eng, &clock, req.clone())
+    .await
+    .unwrap();
+  let obs3 = participant_prepare(&eng, &clock, req.clone())
+    .await
+    .unwrap();
   assert!(obs1 > start_ts);
   assert!(obs2 > obs1);
   assert!(obs3 > obs2);
@@ -267,7 +275,11 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
   );
   assert_eq!(
     store
-      .scan(&KeyRange::forward(b"p", b"z", 10), Some(HlcTs::new(12_000, 0)), None)
+      .scan(
+        &KeyRange::forward(b"p", b"z", 10),
+        Some(HlcTs::new(12_000, 0)),
+        None
+      )
       .await,
     Err(KvErr::KeyLocked)
   );
@@ -331,8 +343,14 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
     epoch,
   )
   .unwrap();
-  assert_eq!(store2.get(b"pk", None, None).await.unwrap(), Some(b"v_pk".to_vec()));
-  assert_eq!(store2.get(b"vk", None, None).await.unwrap(), Some(b"v_vk".to_vec()));
+  assert_eq!(
+    store2.get(b"pk", None, None).await.unwrap(),
+    Some(b"v_pk".to_vec())
+  );
+  assert_eq!(
+    store2.get(b"vk", None, None).await.unwrap(),
+    Some(b"v_vk".to_vec())
+  );
   assert_eq!(store2.durable_intent_cnt().await.unwrap(), 0);
 
   // Separate txn aborted 3x -> commit afterwards rejected (mutually exclusive).
@@ -573,7 +591,10 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
       obj.release_wal_pause();
       let r1 = h1.await.unwrap();
       let r2 = h2.await.unwrap();
-      assert!(!(r1.is_ok() && r2.is_ok()), "dual-success conflict in round {round}");
+      assert!(
+        !(r1.is_ok() && r2.is_ok()),
+        "dual-success conflict in round {round}"
+      );
 
       if commit_first {
         assert_eq!(r1, Ok(commit_ts));
@@ -592,7 +613,10 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
         assert_eq!(r1, Ok(HlcTs::ZERO));
         assert_eq!(r2, Err(KvErr::Conflict));
         for _ in 0..3 {
-          assert_eq!(participant_abort(&eng, txn_id, start_ts, &key).await, Ok(()));
+          assert_eq!(
+            participant_abort(&eng, txn_id, start_ts, &key).await,
+            Ok(())
+          );
           assert_eq!(
             participant_commit(&eng, &clock, txn_id, start_ts, commit_ts).await,
             Err(KvErr::Conflict)
@@ -706,7 +730,10 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     participant_commit(&eng, &clock, 100 + round * 2, s1, commit_ts)
       .await
       .unwrap();
-    assert_eq!(store.get(&key, None, None).await.unwrap(), Some(b"win".to_vec()));
+    assert_eq!(
+      store.get(&key, None, None).await.unwrap(),
+      Some(b"win".to_vec())
+    );
   }
 
   // 2. Concurrent prepare / abort (both orders): zero orphaned intents or resurrected txns.
@@ -784,8 +811,16 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     } else {
       assert_eq!(r2, Err(KvErr::Conflict));
     }
-    assert_eq!(participant_status(&eng, txn_id, start_ts).await.unwrap(), TxnStatus::Aborted);
-    assert!(scan_intents_in_range(&eng, &key, b"").await.unwrap().is_empty());
+    assert_eq!(
+      participant_status(&eng, txn_id, start_ts).await.unwrap(),
+      TxnStatus::Aborted
+    );
+    assert!(
+      scan_intents_in_range(&eng, &key, b"")
+        .await
+        .unwrap()
+        .is_empty()
+    );
     assert_eq!(store.get(&key, None, None).await.unwrap(), None);
   }
 
@@ -838,7 +873,10 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     obj.release_wal_pause();
     assert!(h1.await.unwrap().is_ok());
     assert_eq!(h2.await.unwrap(), Err(KvErr::AlreadyExists));
-    assert_eq!(store.get(&key, None, None).await.unwrap(), Some(b"sc1".to_vec()));
+    assert_eq!(
+      store.get(&key, None, None).await.unwrap(),
+      Some(b"sc1".to_vec())
+    );
 
     // Prepare paused vs single_commit -> KeyLocked.
     let key_ps = format!("ps-{round}").into_bytes();
@@ -941,8 +979,14 @@ async fn t04_local_multi_shard_delete_range_single_shard_failure_zero_partial_de
         .is_err()
     );
     obj.set_fail_shard_wal(None);
-    assert_eq!(store.get(&k_s0, None, None).await.unwrap(), Some(b"v0".to_vec()));
-    assert_eq!(store.get(&k_s1, None, None).await.unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(
+      store.get(&k_s0, None, None).await.unwrap(),
+      Some(b"v0".to_vec())
+    );
+    assert_eq!(
+      store.get(&k_s1, None, None).await.unwrap(),
+      Some(b"v1".to_vec())
+    );
     assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
   }
 
@@ -956,8 +1000,14 @@ async fn t04_local_multi_shard_delete_range_single_shard_failure_zero_partial_de
     2,
   )
   .unwrap();
-  assert_eq!(recovered.get(&k_s0, None, None).await.unwrap(), Some(b"v0".to_vec()));
-  assert_eq!(recovered.get(&k_s1, None, None).await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(
+    recovered.get(&k_s0, None, None).await.unwrap(),
+    Some(b"v0".to_vec())
+  );
+  assert_eq!(
+    recovered.get(&k_s1, None, None).await.unwrap(),
+    Some(b"v1".to_vec())
+  );
   assert_eq!(recovered.durable_intent_cnt().await.unwrap(), 0);
 
   let rf0 = recovered.shard_fence(&k_s0).unwrap();

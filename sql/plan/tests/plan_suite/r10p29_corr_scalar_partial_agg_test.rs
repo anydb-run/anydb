@@ -4,9 +4,9 @@
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
-  AggFunc, AggItem, AggregateNode, Error, OuterRef, PlanId, PlanIr, PlanNode, Slot,
-  SubqueryKind, SubqueryRef,
-  opt::{LocalExec, SplitterCtx, ScanPushdown},
+  AggFunc, AggItem, AggregateNode, Error, OuterRef, PlanId, PlanIr, PlanNode, Slot, SubqueryKind,
+  SubqueryRef,
+  opt::{LocalExec, ScanPushdown, SplitterCtx},
 };
 
 use crate::support::{build_scan, expr, split_plan};
@@ -16,18 +16,11 @@ fn column(plan: &mut PlanIr, slot: u32, sql_type: SqlType) -> Result<anydb_expr:
 }
 
 fn outer_ref(plan: &mut PlanIr, col_slot: u32) -> Result<anydb_expr::ExprId, Error> {
-  let slot = plan.push_slot(Slot::OuterRef(OuterRef {
-    depth: 1,
-    col_slot,
-  }))?;
+  let slot = plan.push_slot(Slot::OuterRef(OuterRef { depth: 1, col_slot }))?;
   expr(plan, ExprNode::Param(slot), SqlType::Int8)
 }
 
-fn corr_eq(
-  plan: &mut PlanIr,
-  inner_col: u32,
-  outer_col: u32,
-) -> Result<anydb_expr::ExprId, Error> {
+fn corr_eq(plan: &mut PlanIr, inner_col: u32, outer_col: u32) -> Result<anydb_expr::ExprId, Error> {
   let inner = column(plan, inner_col, SqlType::Int8)?;
   let outer = outer_ref(plan, outer_col)?;
   expr(
@@ -78,7 +71,8 @@ fn scalar_agg_plan(
     filter: None,
     within_group_dir: None,
   })?;
-  let agg_start = u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
+  let agg_start =
+    u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
   plan.agg_ref_li.push(item);
   let agg_end = u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
   let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
@@ -112,13 +106,18 @@ fn correlated_scalar_agg_pushes_partial_agg_grouped_by_correlation_keys() -> Res
     },
   )?;
   let Some(ScanPushdown::PartialAgg {
-    group_by_li, agg_li, streamed,
+    group_by_li,
+    agg_li,
+    streamed,
   }) = split
     .exec_li
     .iter()
     .find(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
   else {
-    panic!("correlated scalar aggregate must push PartialAgg, got {:?}", split.exec_li);
+    panic!(
+      "correlated scalar aggregate must push PartialAgg, got {:?}",
+      split.exec_li
+    );
   };
   assert_eq!(group_by_li.len(), 2);
   assert_eq!(agg_li.len(), 1);
@@ -139,10 +138,7 @@ fn correlated_scalar_agg_pushes_partial_agg_grouped_by_correlation_keys() -> Res
 
 #[test]
 fn unsafe_correlated_scalar_agg_stays_local() -> Result<(), Error> {
-  for (func, distinct) in [
-    (AggFunc::BoolAnd, false),
-    (AggFunc::Sum, true),
-  ] {
+  for (func, distinct) in [(AggFunc::BoolAnd, false), (AggFunc::Sum, true)] {
     // BoolAnd over the Int8 column still exercises the aggregate family
     // blacklist before any argument type matters.
     let (plan, _) = scalar_agg_plan(func, distinct, false)?;

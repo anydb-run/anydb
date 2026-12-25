@@ -66,8 +66,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       },
       &candidates,
       |drive, shard_idx| async move {
-        let shard_key =
-          make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, chunk_idx, key, shard_idx)?;
+        let shard_key = make_chunk_shard_key(
+          loc.pool_id,
+          loc.set_id,
+          loc.version,
+          chunk_idx,
+          key,
+          shard_idx,
+        )?;
         drive.get(&shard_key).await.map(|obj| obj.data)
       },
       |ep, elapsed| self.record_drive_ok(ep, elapsed),
@@ -75,9 +81,64 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       |ep| self.record_drive_err(ep),
     )
     .await;
-    target
+    match target
       .codec
       .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+    {
+      Ok(data) => Ok(data),
+      Err(PoolErr::Ec(anydb_obj_ec::EcErr::TooManyMissing { .. })) => {
+        let mut fb_candidates = Vec::new();
+        for (shard_idx, (ep, drive_opt)) in target.fallback_li.iter().enumerate() {
+          if shard_li[shard_idx].is_none()
+            && let Some(drive) = drive_opt.as_ref()
+          {
+            fb_candidates.push(HedgeCandidate {
+              shard_idx,
+              endpoint: ep.as_ref(),
+              ctx: drive,
+            });
+          }
+        }
+        if !fb_candidates.is_empty() {
+          let have_cnt = shard_li.iter().filter(|s| s.is_some()).count();
+          let missing_needed = quorum.saturating_sub(have_cnt).max(1);
+          let mut fb_shards = read_quorum_hedged(
+            HedgeOpts {
+              quorum: missing_needed,
+              total_slots,
+              read_timeout,
+              hedge_delay,
+              slow_threshold,
+            },
+            &fb_candidates,
+            |drive, shard_idx| async move {
+              let shard_key = make_chunk_shard_key(
+                loc.pool_id,
+                loc.set_id,
+                loc.version,
+                chunk_idx,
+                key,
+                shard_idx,
+              )?;
+              drive.get(&shard_key).await.map(|obj| obj.data)
+            },
+            |ep, elapsed| self.record_drive_ok(ep, elapsed),
+            |ep| self.record_drive_slow(ep),
+            |ep| self.record_drive_err(ep),
+          )
+          .await;
+          for (dst, src) in shard_li.iter_mut().zip(fb_shards.iter_mut()) {
+            if dst.is_none() {
+              *dst = src.take();
+            }
+          }
+        }
+        target
+          .codec
+          .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+      }
+      Err(err) => Err(err),
+    }
   }
 
   pub(crate) async fn read_chunk_verified(
@@ -128,9 +189,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let mut cursor = 0_usize;
     let full_crc32c = target.loc.checksum.alg == ChecksumAlg::Crc32c;
     for wave in target.chunks.chunks(CONCURRENT_BATCH_MAX) {
-      let wave_results = join_boxed_concurrent(wave.iter().enumerate().map(|(off, &chunk)| {
-        self.read_chunk_reconstructed(key, &target, base_idx + off, chunk)
-      }))
+      let wave_results = join_boxed_concurrent(
+        wave
+          .iter()
+          .enumerate()
+          .map(|(off, &chunk)| self.read_chunk_reconstructed(key, &target, base_idx + off, chunk)),
+      )
       .await;
       for (&chunk, res) in wave.iter().zip(wave_results) {
         let stored = res?;
@@ -209,9 +273,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
     let mut out = vec![0_u8; range.len as usize];
     for wave in hits.chunks(CONCURRENT_BATCH_MAX) {
-      let wave_results = join_boxed_concurrent(wave.iter().map(|hit| {
-        self.read_chunk_reconstructed(key, &target, hit.chunk_idx, hit.chunk)
-      }))
+      let wave_results = join_boxed_concurrent(
+        wave
+          .iter()
+          .map(|hit| self.read_chunk_reconstructed(key, &target, hit.chunk_idx, hit.chunk)),
+      )
       .await;
       for (hit, res) in wave.iter().zip(wave_results) {
         let stored = res?;
@@ -238,8 +304,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
     if let PoolCodec::Direct { .. } = target.codec {
-      let Some((ep, Some(drive))) = target.drive_li.first() else {
-        return Err(PoolErr::Obj(ObjErr::Backend("single drive unavailable".into())));
+      let direct_drive = target
+        .drive_li
+        .first()
+        .filter(|(_, d)| d.is_some())
+        .or_else(|| target.fallback_li.first().filter(|(_, d)| d.is_some()));
+      let Some((ep, Some(drive))) = direct_drive else {
+        return Err(PoolErr::Obj(ObjErr::Backend(
+          "single drive unavailable".into(),
+        )));
       };
       let shard_key = make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, 0)?;
       let started = ClockMark::now();
@@ -365,6 +438,51 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           |ep| self.record_drive_err(ep),
         )
         .await;
+        let have_cnt = stripe_shards.iter().filter(|s| s.is_some()).count();
+        if have_cnt < quorum {
+          let mut fb_candidates = Vec::new();
+          for (shard_idx, (ep, drive_opt)) in target.fallback_li.iter().enumerate() {
+            if stripe_shards[shard_idx].is_none()
+              && let Some(drive) = drive_opt.as_ref()
+            {
+              fb_candidates.push(HedgeCandidate {
+                shard_idx,
+                endpoint: ep.as_ref(),
+                ctx: drive,
+              });
+            }
+          }
+          if !fb_candidates.is_empty() {
+            let mut fb_shards = read_quorum_hedged(
+              HedgeOpts {
+                quorum: quorum - have_cnt,
+                total_slots: target.drive_li.len(),
+                read_timeout,
+                hedge_delay,
+                slow_threshold,
+              },
+              &fb_candidates,
+              |drive, shard_idx| async move {
+                let shard_key =
+                  make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, shard_idx)?;
+                let chunk = drive.range_read(&shard_key, stripe_req).await?;
+                if chunk.len() != unit {
+                  return Err(ObjErr::Backend("short stripe read".into()));
+                }
+                Ok(chunk)
+              },
+              |ep, elapsed| self.record_drive_ok(ep, elapsed),
+              |ep| self.record_drive_slow(ep),
+              |ep| self.record_drive_err(ep),
+            )
+            .await;
+            for (dst, src) in stripe_shards.iter_mut().zip(fb_shards.iter_mut()) {
+              if dst.is_none() {
+                *dst = src.take();
+              }
+            }
+          }
+        }
         let stripe_len = (profile.stripe_byte as usize).min(
           loc
             .orig_len

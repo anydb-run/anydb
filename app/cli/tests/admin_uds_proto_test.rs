@@ -23,7 +23,10 @@ fn uds_wire_json_roundtrip_and_op_tags() {
     engine_mask: u64::MAX,
   };
   let init_json = sonic_rs::to_string(&init).expect("encode init");
-  assert!(init_json.contains(r#""op":"init""#), "unexpected json: {init_json}");
+  assert!(
+    init_json.contains(r#""op":"init""#),
+    "unexpected json: {init_json}"
+  );
   assert_eq!(
     sonic_rs::from_str::<AdminUdsRequest>(&init_json).expect("decode init"),
     init

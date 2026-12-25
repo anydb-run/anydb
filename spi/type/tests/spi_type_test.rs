@@ -3,13 +3,12 @@
 use core::{cmp::Ordering, mem::size_of};
 
 use anydb_spi_type::{
-  ArrayRef, CellSlot, ColId, ColSchema, CommitTs, CompactI128, CompactU128,
-  CredentialId, DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask,
-  Epoch, IndexId, InetAddr, JobId, JsonbRef, KeyspaceCodec, KeyspaceId, KeyspaceLayout,
-  KeyspaceSlot, MAX_KEYSPACE_ID, NodeId, OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId,
-  ResourceId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, SetId, ShardId, SqlInterval,
-  SqlType, TableId, TenantId, Tso, TypeErr, TypeResult, UserOrgId, UuidBytes,
-  colocation_shard_slice, timetz_cmp,
+  ArrayRef, CellSlot, ColId, ColSchema, CommitTs, CompactI128, CompactU128, CredentialId,
+  DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask, Epoch, IndexId,
+  InetAddr, JobId, JsonbRef, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot,
+  MAX_KEYSPACE_ID, NodeId, OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId,
+  RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId,
+  TenantId, Tso, TypeErr, TypeResult, UserOrgId, UuidBytes, colocation_shard_slice, timetz_cmp,
 };
 use hlc_clock::HlcTs;
 
@@ -114,8 +113,8 @@ fn identifier_boundaries_and_engine_mask() {
   assert!(!mask.contains(EngineId::DNS));
   assert!(!mask.contains(EngineId::new(64)));
 
-  let other = EngineMask::one(EngineId::S3).expect("fits")
-    | EngineMask::one(EngineId::MAIL).expect("fits");
+  let other =
+    EngineMask::one(EngineId::S3).expect("fits") | EngineMask::one(EngineId::MAIL).expect("fits");
   assert_eq!(mask.intersect(other).raw(), 1u64 << EngineId::S3.get());
   assert!(mask.union(other).contains(EngineId::MAIL));
   mask.remove(EngineId::PG).expect("pg fits");
@@ -192,7 +191,10 @@ fn sql_type_and_value_ordering() {
   );
 
   // Equal UTC instant orders larger east offset first.
-  assert_eq!(timetz_cmp(8 * 3_600 * 1_000_000, 8 * 3_600, 0, 0), Ordering::Less);
+  assert_eq!(
+    timetz_cmp(8 * 3_600 * 1_000_000, 8 * 3_600, 0, 0),
+    Ordering::Less
+  );
 
   let sample_li = [
     Datum::Null,
@@ -321,11 +323,7 @@ fn row_scratch_reuse_across_distinct_buffers() {
   for idx in 0..8_i64 {
     let label = format!("row-{idx}");
     let vec = [idx as f32, (idx * 2) as f32];
-    let datum_li = [
-      Datum::Int8(idx),
-      Datum::Text(&label),
-      Datum::Vector(&vec),
-    ];
+    let datum_li = [Datum::Int8(idx), Datum::Text(&label), Datum::Vector(&vec)];
     let row = RowRef::new(&col_id_li, &datum_li);
     let mut raw = Vec::new();
     codec.encode_row(&schema, &row, &mut raw).expect("encode");
@@ -375,7 +373,10 @@ fn keyspace_id_layout_and_codec_contracts() {
   let ks = KeyspaceId::new(0x0012_3456).expect("valid 24-bit id");
   assert_eq!(ks.get(), 0x0012_3456);
   assert_eq!(ks.api_v2_prefix(), [b'x', 0x12, 0x34, 0x56]);
-  assert_eq!(ks.api_v2_upper_bound().as_slice(), &[b'x', 0x12, 0x34, 0x57]);
+  assert_eq!(
+    ks.api_v2_upper_bound().as_slice(),
+    &[b'x', 0x12, 0x34, 0x57]
+  );
 
   let last = KeyspaceId::new(MAX_KEYSPACE_ID).expect("max 24-bit id");
   assert_eq!(last.api_v2_upper_bound().as_slice(), b"y");
@@ -431,7 +432,10 @@ fn keyspace_id_layout_and_codec_contracts() {
   assert_eq!(cs, codec.prefix());
   assert_eq!(ce, codec.end_key());
 
-  assert_eq!(colocation_shard_slice(b"plain").expect("non-colocated"), b"plain");
+  assert_eq!(
+    colocation_shard_slice(b"plain").expect("non-colocated"),
+    b"plain"
+  );
   assert_eq!(colocation_shard_slice(b"").expect("empty"), b"");
   assert_eq!(
     colocation_shard_slice(b"s\x04ten1_row_1").expect("colocated"),
@@ -457,18 +461,7 @@ fn fn_module_path_validation_and_normalization() {
     "ops/cert/dispatch"
   );
   for bad in [
-    "",
-    "   ",
-    "/",
-    "///",
-    "  ///  ",
-    "a//b",
-    "./a",
-    "a/./b",
-    "../a",
-    "a/../b",
-    "a\\b",
-    "a\nb",
+    "", "   ", "/", "///", "  ///  ", "a//b", "./a", "a/./b", "../a", "a/../b", "a\\b", "a\nb",
     "a\x7fb",
   ] {
     assert!(

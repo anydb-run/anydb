@@ -5,10 +5,7 @@
 //! cutoffs delegate to `myers_dist`'s exact Ukkonen banded DP.
 
 use anydb_plugin_core::{
-  arity_err,
-  datum_i32,
-  datum_str,
-  plugin_err,
+  arity_err, datum_i32, datum_str, plugin_err,
   sqlstate::{SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE},
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
@@ -47,7 +44,12 @@ fn narrow_distance(value: u64) -> PluginResult<OwnedDatum> {
   Ok(OwnedDatum::Int4(distance))
 }
 
-fn eval_distance(left: &str, right: &str, cost: Cost, max_d: Option<i32>) -> PluginResult<OwnedDatum> {
+fn eval_distance(
+  left: &str,
+  right: &str,
+  cost: Cost,
+  max_d: Option<i32>,
+) -> PluginResult<OwnedDatum> {
   let res = match max_d {
     Some(limit) if limit >= 0 => try_distance_str_less_equal(left, right, cost, limit as u64),
     _ => try_distance_str(left, right, cost),
@@ -69,7 +71,10 @@ fn eval_distance(left: &str, right: &str, cost: Cost, max_d: Option<i32>) -> Plu
   narrow_distance(value)
 }
 
-pub fn fn_levenshtein(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub fn fn_levenshtein(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("levenshtein", arg_li.len()));
   };

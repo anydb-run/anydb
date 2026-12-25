@@ -2,7 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{
@@ -196,7 +197,10 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
   );
   let reopened = ObjHostAdapter::scoped(mem.clone(), "tenant/7", false).expect("reopened");
   assert_eq!(
-    reopened.r2_meta("cfg/app.json").await.expect("reopened r2_meta"),
+    reopened
+      .r2_meta("cfg/app.json")
+      .await
+      .expect("reopened r2_meta"),
     Some(expected.clone())
   );
 
@@ -215,18 +219,30 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
     .expect("if_absent conflict");
   assert!(conflict.is_none());
   assert_eq!(
-    adapter.r2_meta("cfg/app.json").await.expect("preserved r2_meta"),
+    adapter
+      .r2_meta("cfg/app.json")
+      .await
+      .expect("preserved r2_meta"),
     Some(expected)
   );
 
   // Internal metadata sidecars must never leak through scoped or unscoped `list`.
-  let scoped_list = adapter.list(ObjListOpt::default()).await.expect("scoped list");
+  let scoped_list = adapter
+    .list(ObjListOpt::default())
+    .await
+    .expect("scoped list");
   assert_eq!(scoped_list.object_li.len(), 1);
   assert_eq!(scoped_list.object_li[0].key.as_str(), "cfg/app.json");
   let unscoped = ObjHostAdapter::new(mem.clone());
-  let unscoped_list = unscoped.list(ObjListOpt::default()).await.expect("unscoped list");
+  let unscoped_list = unscoped
+    .list(ObjListOpt::default())
+    .await
+    .expect("unscoped list");
   assert_eq!(unscoped_list.object_li.len(), 1);
-  assert_eq!(unscoped_list.object_li[0].key.as_str(), "tenant/7/cfg/app.json");
+  assert_eq!(
+    unscoped_list.object_li[0].key.as_str(),
+    "tenant/7/cfg/app.json"
+  );
 
   // Direct access to the reserved metadata prefix is denied.
   assert!(matches!(
@@ -241,7 +257,10 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
     .expect("overwrite without r2 meta")
     .expect("overwritten");
   assert_eq!(
-    adapter.r2_meta("cfg/app.json").await.expect("cleared r2_meta"),
+    adapter
+      .r2_meta("cfg/app.json")
+      .await
+      .expect("cleared r2_meta"),
     Some(ObjR2Meta::default())
   );
 
@@ -259,6 +278,106 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
     .await
     .expect("re-put")
     .expect("meta");
-  assert_eq!(adapter.delete_batch(&["cfg/app.json"]).await.expect("delete"), 1);
-  assert_eq!(adapter.r2_meta("cfg/app.json").await.expect("after delete"), None);
+  assert_eq!(
+    adapter
+      .delete_batch(&["cfg/app.json"])
+      .await
+      .expect("delete"),
+    1
+  );
+  assert_eq!(
+    adapter.r2_meta("cfg/app.json").await.expect("after delete"),
+    None
+  );
+
+  // Oversized R2 metadata rejects before mutating main object; sidecar failure compensates main put.
+  let huge_opt = ObjPutOpt {
+    cond: PutCond::overwrite(),
+    content_type: Some(Box::from("application/octet-stream")),
+    custom_meta: vec![(
+      Box::from("big"),
+      Box::from("a".repeat(MAX_SMALL_OBJ_BYTE + 32)),
+    )],
+  };
+  let err = adapter
+    .put("cfg/oversized.json", b"payload", huge_opt)
+    .await
+    .expect_err("oversized r2 metadata rejected");
+  assert!(matches!(err, WorkerErr::Obj(_)));
+  assert!(
+    adapter
+      .head("cfg/oversized.json")
+      .await
+      .expect("head")
+      .is_none()
+  );
+
+  #[derive(Clone)]
+  struct SidecarFailStore {
+    inner: MemObjStore,
+    fail_sidecar_put: Rc<Cell<bool>>,
+  }
+
+  impl ObjStore for SidecarFailStore {
+    async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+      if self.fail_sidecar_put.get() && key.as_str().starts_with("~r2meta/") {
+        return Err(ObjErr::VersionConflict {
+          expected: 1,
+          actual: 2,
+        });
+      }
+      self.inner.put(key, data, cond).await
+    }
+
+    async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+      self.inner.get(key).await
+    }
+
+    async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+      self.inner.range_read(key, range).await
+    }
+
+    async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+      self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+      self.inner.delete(key).await
+    }
+
+    async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+      self.inner.list_page(req).await
+    }
+
+    async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+      self.inner.fence_epoch(scope, epoch).await
+    }
+  }
+
+  let fail_store = SidecarFailStore {
+    inner: MemObjStore::new(),
+    fail_sidecar_put: Rc::new(Cell::new(true)),
+  };
+  let fail_adapter = ObjHostAdapter::new(fail_store.clone());
+  let put_err = fail_adapter
+    .put(
+      "cfg/atomic.json",
+      b"hello",
+      ObjPutOpt {
+        cond: PutCond::if_absent(),
+        content_type: Some(Box::from("text/plain")),
+        custom_meta: vec![(Box::from("k"), Box::from("v"))],
+      },
+    )
+    .await
+    .expect_err("sidecar failure surfaced");
+  assert!(matches!(put_err, WorkerErr::Obj(_)));
+  assert!(
+    fail_adapter
+      .head("cfg/atomic.json")
+      .await
+      .expect("head after rollback")
+      .is_none(),
+    "failed sidecar write must compensate and delete orphan main object"
+  );
 }

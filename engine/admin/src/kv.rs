@@ -3,7 +3,9 @@
 use core::array::from_fn;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId as BaseDatabaseId, KeyRange, MetaUsageCtx, MetaUsageDelta, OrgId, TimeoutBudget, Tso};
+use anydb_base::{
+  DatabaseId as BaseDatabaseId, KeyRange, MetaUsageCtx, MetaUsageDelta, OrgId, TimeoutBudget, Tso,
+};
 use anydb_rel_sys::{GlobalAllocRow, GlobalAllocRowKey};
 use anydb_spi_kv::{KeyRange as KvKeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{RelErr, RelStaticTable, ShardKey, TableSchema};
@@ -14,7 +16,10 @@ use hlc_clock::HlcTs;
 
 use crate::{
   error::{Error, Result},
-  key::{ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, ALLOC_RESOURCE, ALLOC_TENANT, mount_admin_rel, table_shard_range},
+  key::{
+    ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, ALLOC_RESOURCE, ALLOC_TENANT, mount_admin_rel,
+    table_shard_range,
+  },
 };
 
 mod db;
@@ -201,7 +206,11 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   }
 
   pub(crate) fn commit_tso(commit_res: &anydb_spi_kv::CommitRes) -> Option<Tso> {
-    Tso::compose(commit_res.commit_ts.physical_ms, u64::from(commit_res.commit_ts.logical)).ok()
+    Tso::compose(
+      commit_res.commit_ts.physical_ms,
+      u64::from(commit_res.commit_ts.logical),
+    )
+    .ok()
   }
 
   pub async fn get_at(

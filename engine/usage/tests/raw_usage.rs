@@ -17,15 +17,14 @@ use anydb_rel_sys::{
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::EngineId;
 use anydb_usage::{
-  GRANULARITY_LIFETIME, GRANULARITY_MONTH, KvUsageStore, LOCAL_META_HARD_CAP, LocalMetaUsageBatch,
+  Error as UsageError, GRANULARITY_LIFETIME, GRANULARITY_MONTH, KvUsageStore, LocalMetaUsageBatch,
   LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap, Result, SUBJECT_DB, SUBJECT_TENANT,
   SUBJECT_USER, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageCtx, UsageRow, UsageStore,
   UsageTarget, all_colocated_range, channel_pair, current_hour_ms, decode_usage_delta_row,
-  decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row,
-  encode_usage_delta_row, encode_usage_meta_delta_row, encode_usage_rollup_row,
-  meta_delta_from_row, meta_delta_to_row, month_end_hour, month_of_hour, month_start_hour,
-  parse_colocated_usage_key, raw_delta_from_row, tenant_table_range, usage_delta_key,
-  usage_meta_delta_key, usage_pub_key, usage_rollup_key,
+  decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row, encode_usage_delta_row,
+  encode_usage_meta_delta_row, encode_usage_rollup_row, meta_delta_from_row, meta_delta_to_row,
+  month_end_hour, month_of_hour, month_start_hour, parse_colocated_usage_key, raw_delta_from_row,
+  tenant_table_range, usage_delta_key, usage_meta_delta_key, usage_pub_key, usage_rollup_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 
@@ -104,7 +103,9 @@ fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
       (OrgId::new(1), DatabaseId::new(2), hour),
       MetaUsageDelta::new(256, 0, 0, 3),
     );
-    sink.try_send_meta_batch(meta_batch).map_err(|_| "send failed")?;
+    sink
+      .try_send_meta_batch(meta_batch)
+      .map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
     {
       let rows = store.rows.borrow();
@@ -159,7 +160,10 @@ fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
     );
     sink.try_send_batch(failed).map_err(|_| "send failed")?;
     store.fail_next.set(true);
-    assert!(collector.flush(&store, empty_budget(), &abort).await.is_err());
+    assert!(matches!(
+      collector.flush(&store, empty_budget(), &abort).await,
+      Err(UsageError::InvalidUsage)
+    ));
     assert_eq!(collector.boot_epoch(), Some(42));
     assert_eq!(collector.batch().dirty_cnt(), 1);
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 2);
@@ -182,7 +186,12 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
     let big = 10_i64 << 20;
 
     store
-      .register_db_owner(usage_ctx(target, org, empty_budget(), &abort), db, owner, hour)
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        hour,
+      )
       .await?;
 
     let (sender, receiver) = channel_pair(8);
@@ -252,11 +261,14 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
         &abort,
       )
       .await?;
-    assert!(
-      pub_rows
-        .iter()
-        .any(|row| row.key == usage_pub_key(org.get(), u64::from(month), EngineId::PG.get(), SUBJECT_TENANT, org.get()))
-    );
+    assert!(pub_rows.iter().any(|row| row.key
+      == usage_pub_key(
+        org.get(),
+        u64::from(month),
+        EngineId::PG.get(),
+        SUBJECT_TENANT,
+        org.get()
+      )));
 
     assert!(
       store
@@ -282,7 +294,9 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
     let (_source, abort) = test_abort();
     let hour = 50_u64;
     let row = meta_row(target, hour, 9, 12, MetaUsageDelta::new(4_096, 0, 0, 3));
-    store.write_target(target, &[row], empty_budget(), &abort).await?;
+    store
+      .write_target(target, &[row], empty_budget(), &abort)
+      .await?;
     assert!(
       store
         .scan_range(
@@ -350,7 +364,14 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
     let rows = vec![
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_USER, user.get(), eng, GRANULARITY_LIFETIME, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_USER,
+          user.get(),
+          eng,
+          GRANULARITY_LIFETIME,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_USER,
@@ -367,7 +388,14 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_USER, user.get(), eng, GRANULARITY_MONTH, u64::from(month)),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_USER,
+          user.get(),
+          eng,
+          GRANULARITY_MONTH,
+          u64::from(month),
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_USER,
@@ -384,7 +412,14 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_LIFETIME, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_TENANT,
+          org.get(),
+          eng,
+          GRANULARITY_LIFETIME,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_TENANT,
@@ -401,7 +436,14 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_MONTH, u64::from(month)),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_TENANT,
+          org.get(),
+          eng,
+          GRANULARITY_MONTH,
+          u64::from(month),
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_TENANT,
@@ -417,7 +459,9 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
         })?,
       },
     ];
-    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
     assert_eq!(
       store
         .fold_sealed_hours([target], hour, empty_budget(), &abort)
@@ -464,7 +508,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
     let rows = vec![
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_DB, db.get(), eng, GRANULARITY_LIFETIME, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_DB,
+          db.get(),
+          eng,
+          GRANULARITY_LIFETIME,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_DB,
@@ -481,7 +532,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_DB, db.get(), eng, GRANULARITY_META_EXTRA, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_DB,
+          db.get(),
+          eng,
+          GRANULARITY_META_EXTRA,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_DB,
@@ -498,7 +556,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_USER, from.get(), eng, GRANULARITY_LIFETIME, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_USER,
+          from.get(),
+          eng,
+          GRANULARITY_LIFETIME,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_USER,
@@ -515,7 +580,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_USER, from.get(), eng, GRANULARITY_META_EXTRA, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_USER,
+          from.get(),
+          eng,
+          GRANULARITY_META_EXTRA,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_USER,
@@ -532,7 +604,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_LIFETIME, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_TENANT,
+          org.get(),
+          eng,
+          GRANULARITY_LIFETIME,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_TENANT,
@@ -549,7 +628,14 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       },
       UsageRow {
         target,
-        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_META_EXTRA, 0),
+        key: usage_rollup_key(
+          org.get(),
+          SUBJECT_TENANT,
+          org.get(),
+          eng,
+          GRANULARITY_META_EXTRA,
+          0,
+        ),
         value: encode_usage_rollup_row(&UsageRollupRow {
           tenant_id: org.get(),
           subject_kind: SUBJECT_TENANT,
@@ -565,7 +651,9 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
         })?,
       },
     ];
-    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
 
     store
       .transfer_db_owner(

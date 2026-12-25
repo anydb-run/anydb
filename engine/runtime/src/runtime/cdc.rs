@@ -20,7 +20,9 @@ use anydb_rel_sys::TenantRow;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch, TableId as SpiTableId};
+use anydb_spi_type::{
+  EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch, TableId as SpiTableId,
+};
 use anydb_store::{decode_kv_key, rel_colocated_domain_range, rel_table_range};
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, mpmc};

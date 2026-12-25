@@ -36,10 +36,7 @@ pub(super) fn deadline_to_ns(deadline: Option<DeadlineMs>) -> KvResult<Option<u6
 
 pub(super) fn map_lsm_err(err: LsmErr) -> KvErr {
   match err {
-    LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch {
-      expected,
-      actual,
-    },
+    LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch { expected, actual },
     other => KvErr::Internal(other.to_string().into()),
   }
 }

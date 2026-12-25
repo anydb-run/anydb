@@ -29,6 +29,8 @@ const INDEX_TAG: u8 = b'i';
 const FTS_TAG: u8 = b'f';
 /// Auxiliary colocated quota counter record tag (managed outside relational CDC).
 const QUOTA_TAG: u8 = b'q';
+/// Auxiliary colocated object-reclaim record tag (managed outside relational CDC).
+const RECLAIM_TAG: u8 = b'g';
 
 /// Tag marking a unique secondary index entry.
 const IDX_UNIQUE_TAG: u8 = b'u';
@@ -520,7 +522,9 @@ pub fn decode_kv_key(key: &[u8]) -> RelResult<Option<DecodedKey<'_>>> {
           handle,
         }))
       } else {
-        Err(RelErr::Internal(Box::from("R03 index key has unknown uniqueness tag")))
+        Err(RelErr::Internal(Box::from(
+          "R03 index key has unknown uniqueness tag",
+        )))
       }
     }
     FTS_TAG => {
@@ -539,8 +543,10 @@ pub fn decode_kv_key(key: &[u8]) -> RelResult<Option<DecodedKey<'_>>> {
         payload,
       }))
     }
-    QUOTA_TAG => Ok(None),
-    _ => Err(RelErr::Internal(Box::from("R03 key has unknown record kind"))),
+    QUOTA_TAG | RECLAIM_TAG => Ok(None),
+    _ => Err(RelErr::Internal(Box::from(
+      "R03 key has unknown record kind",
+    ))),
   }
 }
 
@@ -561,126 +567,15 @@ fn split_non_unique_tail(payload: &[u8]) -> RelResult<NonUniqueTail<'_>> {
   let sep = len
     .checked_sub(5)
     .and_then(|n| n.checked_sub(h_len))
-    .ok_or_else(|| RelErr::Internal(Box::from("non-unique index key handle length out of bounds")))?;
+    .ok_or_else(|| {
+      RelErr::Internal(Box::from(
+        "non-unique index key handle length out of bounds",
+      ))
+    })?;
   if payload.get(sep) != Some(&0) {
     return Err(RelErr::Internal(Box::from(
       "non-unique index key missing zero separator",
     )));
   }
   Ok((&payload[..sep], &payload[sep + 1..len - 4]))
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn rv6_07_fts_token_prefix_escapes_nul_and_isolates_handles() -> RelResult<()> {
-    let table = TableId::new(42);
-    let index = IndexId::new(7);
-    let shard = 9_u64.to_be_bytes();
-
-    let key_a = fts_key(true, &shard, table, index, "ab", b"c\0d")?;
-    let key_b = fts_key(true, &shard, table, index, "ab\0c", b"d")?;
-    assert_ne!(
-      key_a.as_slice(),
-      key_b.as_slice(),
-      "escaped FTS tokens must not collide across token/handle NUL boundaries"
-    );
-
-    let prefix_a = fts_token_prefix(true, &shard, table, index, "ab")?;
-    let upper_a = prefix_upper(&prefix_a)?;
-    assert!(
-      key_a.as_slice() >= prefix_a.as_slice() && key_a.as_slice() < upper_a.as_slice(),
-      "key_a must fall inside prefix_a scan bounds"
-    );
-    assert!(
-      !(key_b.as_slice() >= prefix_a.as_slice() && key_b.as_slice() < upper_a.as_slice()),
-      "prefix_a must not leak key_b"
-    );
-
-    let prefix_b = fts_token_prefix(true, &shard, table, index, "ab\0c")?;
-    let upper_b = prefix_upper(&prefix_b)?;
-    assert!(
-      key_b.as_slice() >= prefix_b.as_slice() && key_b.as_slice() < upper_b.as_slice(),
-      "key_b must fall inside prefix_b scan bounds"
-    );
-    assert!(
-      !(key_a.as_slice() >= prefix_b.as_slice() && key_a.as_slice() < upper_b.as_slice()),
-      "prefix_b must not match key_a"
-    );
-
-    let nul1 = fts_token_prefix(false, &[], table, index, "\0")?;
-    let nul2 = fts_token_prefix(false, &[], table, index, "\0\0")?;
-    let nul1_upper = prefix_upper(&nul1)?;
-    assert_ne!(nul1, nul2);
-    assert!(nul1 < nul1_upper);
-    assert!(nul2 >= nul1_upper);
-
-    let max_utf8 = fts_key(false, &[], table, index, "\u{10ffff}", &[0xff, 0x00, 0xff])?;
-    let max_prefix = fts_token_prefix(false, &[], table, index, "\u{10ffff}")?;
-    let max_upper = prefix_upper(&max_prefix)?;
-    assert!(max_utf8.as_slice() >= max_prefix.as_slice());
-    assert!(max_utf8.as_slice() < max_upper.as_slice());
-    Ok(())
-  }
-
-  #[test]
-  fn rv6_07_decode_kv_key_rejects_malformed_and_classifies_domains() -> RelResult<()> {
-    let table = TableId::new(11);
-    let index = IndexId::new(3);
-    let shard = 1_u64.to_be_bytes();
-
-    // Malformed non-unique index key missing separator byte.
-    let mut bad_idx = index_prefix(true, &shard, table, index)?;
-    bad_idx.push(IDX_NON_UNIQUE_TAG);
-    bad_idx.extend_from_slice(b"key_without_sep");
-    bad_idx.extend_from_slice(&4_u32.to_be_bytes());
-    assert!(matches!(
-      decode_kv_key(&bad_idx),
-      Err(RelErr::Internal(msg)) if msg.contains("separator")
-    ));
-
-    // Malformed non-unique index key with oversized handle length.
-    let mut overflow_idx = index_prefix(false, &[], table, index)?;
-    overflow_idx.push(IDX_NON_UNIQUE_TAG);
-    overflow_idx.extend_from_slice(b"k\0");
-    overflow_idx.extend_from_slice(&99_u32.to_be_bytes());
-    assert!(matches!(
-      decode_kv_key(&overflow_idx),
-      Err(RelErr::Internal(msg)) if msg.contains("out of bounds")
-    ));
-
-    // Truncated colocated key must fail closed rather than returning None.
-    assert!(matches!(
-      decode_kv_key(b"s\x08\x01\x02"),
-      Err(RelErr::Internal(msg)) if msg.contains("truncated")
-    ));
-
-    // Autoid / foreign domain and legacy catalog keys return Ok(None).
-    assert_eq!(decode_kv_key(b"autoid_key")?, None);
-    let mut legacy = Vec::new();
-    legacy.push(b't');
-    legacy.extend_from_slice(&encode_i64_arr(1));
-    legacy.extend_from_slice(b"_r\x01");
-    assert_eq!(decode_kv_key(&legacy)?, None);
-
-    // Auxiliary colocated quota counter (`b's' || 8 || tenant_id || table_id || b'q'`) returns Ok(None).
-    let mut quota_key = Vec::with_capacity(19);
-    quota_key.push(b's');
-    quota_key.push(8);
-    quota_key.extend_from_slice(&1_u64.to_be_bytes());
-    quota_key.extend_from_slice(&9_u64.to_be_bytes());
-    quota_key.push(b'q');
-    assert_eq!(decode_kv_key(&quota_key)?, None);
-
-    // Valid FTS key decodes cleanly.
-    let fts = fts_key(true, &shard, table, index, "tok", b"h1")?;
-    assert!(matches!(
-      decode_kv_key(fts.as_slice())?,
-      Some(DecodedKey::Fts { table: t, shard: s, index: i, .. })
-        if t == table && s == shard && i == index
-    ));
-    Ok(())
-  }
 }

@@ -20,9 +20,8 @@ use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 use common::{
-  EpochBumpEmitter, RecordingEmitter, TestDomainCheckRow, TestDomainCheckRowKey,
-  TestHostHealthRow, TestHostHealthRowKey, TestHostIpRow, block_on, fixture,
-  register_test_mail_schemas,
+  EpochBumpEmitter, RecordingEmitter, TestDomainCheckRow, TestDomainCheckRowKey, TestHostHealthRow,
+  TestHostHealthRowKey, TestHostIpRow, block_on, fixture, register_test_mail_schemas,
 };
 use v6pool::Prefix64;
 
@@ -642,6 +641,28 @@ fn node_patrol_updates_only_v6_ptr_ready() {
     .expect("health exists");
     assert!(!health.v6_ptr_ready);
     drop(rtxn);
+
+    // Malformed PTR labels must be rejected while valid uppercase trailing-dot PTR names pass.
+    for addr in &addr_li {
+      let mut buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
+      let arpa = v6pool::encode_ip6_arpa(*addr, &mut buf).to_owned();
+      fx.lookup.add_ptr(&arpa, "bad..ptr.example");
+    }
+    let invalid_ptr = patrol_nodes(&fx.rel, &fx.cols, &fx.lookup, &cfg, 350)
+      .await
+      .expect("patrol invalid ptr syntax");
+    assert_eq!(invalid_ptr, vec![(1, false)]);
+
+    fx.lookup.clear_ptr();
+    for addr in &addr_li {
+      let mut buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
+      let arpa = v6pool::encode_ip6_arpa(*addr, &mut buf).to_owned();
+      fx.lookup.add_ptr(&arpa, "PTR.EXAMPLE.COM.");
+    }
+    let normalized_ptr = patrol_nodes(&fx.rel, &fx.cols, &fx.lookup, &cfg, 400)
+      .await
+      .expect("patrol normalized ptr");
+    assert_eq!(normalized_ptr, vec![(1, true)]);
 
     let ctxn = fx
       .rel

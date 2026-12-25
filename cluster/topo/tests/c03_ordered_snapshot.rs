@@ -3,8 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride,
-  TopoDelta, TopoErr, TopoOp, TopoSnapshot, TopoView,
+  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride, TopoDelta,
+  TopoErr, TopoOp, TopoSnapshot, TopoView,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{
@@ -20,13 +20,7 @@ fn ep(id: NodeId) -> NodeEndpointSet {
 
 fn add_active_data(view: &mut TopoView, id: NodeId, ts: u64) {
   view
-    .join_member(
-      id,
-      1,
-      ep(id),
-      NodeRoleMask::DATA,
-      DeadlineMs(ts),
-    )
+    .join_member(id, 1, ep(id), NodeRoleMask::DATA, DeadlineMs(ts))
     .unwrap();
   view
     .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(ts + 1))
@@ -57,7 +51,10 @@ fn counterexample_2_3_plus_1_preserves_slots_and_ownership() {
     .into_iter()
     .map(|opt| opt.map(|n| NodeId(n.0)))
     .collect();
-  assert_eq!(inc_slots, vec![Some(NodeId(2)), Some(NodeId(3)), Some(NodeId(1))]);
+  assert_eq!(
+    inc_slots,
+    vec![Some(NodeId(2)), Some(NodeId(3)), Some(NodeId(1))]
+  );
 
   let ring_ids: Vec<memento_hash::NodeId> = origin
     .active_data_member_li()
@@ -75,7 +72,10 @@ fn counterexample_2_3_plus_1_preserves_slots_and_ownership() {
   assert_eq!(restored.ring().unwrap().slot_table(), inc_ring.slot_table());
   for i in 0..10_000u64 {
     assert_eq!(
-      restored.ring().unwrap().route_shard(memento_hash::ShardId(i)),
+      restored
+        .ring()
+        .unwrap()
+        .route_shard(memento_hash::ShardId(i)),
       inc_ring.route_shard(memento_hash::ShardId(i))
     );
   }
@@ -91,16 +91,16 @@ fn counterexample_2_3_plus_1_preserves_slots_and_ownership() {
 fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
   let mut origin = TopoView::new(3);
   let mut all_deltas = Vec::new();
-  for (id, ts) in [(NodeId(2), 1), (NodeId(3), 10), (NodeId(1), 20), (NodeId(4), 30), (NodeId(5), 40)] {
+  for (id, ts) in [
+    (NodeId(2), 1),
+    (NodeId(3), 10),
+    (NodeId(1), 20),
+    (NodeId(4), 30),
+    (NodeId(5), 40),
+  ] {
     all_deltas.push(
       origin
-        .join_member(
-          id,
-          1,
-          ep(id),
-          NodeRoleMask::DATA,
-          DeadlineMs(ts),
-        )
+        .join_member(id, 1, ep(id), NodeRoleMask::DATA, DeadlineMs(ts))
         .unwrap(),
     );
     all_deltas.push(
@@ -284,7 +284,7 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
       .snapshot()
       .shard_override_li
       .iter()
-      .any(|(s, _, _)| *s == ShardId(55))
+      .any(|(s, ..)| *s == ShardId(55))
   );
 
   // catch_up_from chooses snapshot fallback when far behind, then UpToDate.
@@ -373,13 +373,7 @@ fn if54_bounded_pending_deltas_and_need_catch_up() {
   for id in [NodeId(1), NodeId(2), NodeId(3)] {
     deltas.push(
       origin
-        .join_member(
-          id,
-          1,
-          ep(id),
-          NodeRoleMask::DATA,
-          DeadlineMs(id.0),
-        )
+        .join_member(id, 1, ep(id), NodeRoleMask::DATA, DeadlineMs(id.0))
         .unwrap(),
     );
     deltas.push(
@@ -433,7 +427,11 @@ fn if54_bounded_pending_deltas_and_need_catch_up() {
       "pending_deltas exceeded window 8: {}",
       receiver.pending_delta_len()
     );
-    assert_eq!(receiver.ver(), TopoVer(0), "ver must never jump over missing v1");
+    assert_eq!(
+      receiver.ver(),
+      TopoVer(0),
+      "ver must never jump over missing v1"
+    );
   }
   assert!(peak_pending <= 8);
   assert!(need_catch_up_cnt > 9_900);

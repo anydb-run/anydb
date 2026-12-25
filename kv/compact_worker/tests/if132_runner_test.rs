@@ -72,7 +72,8 @@ fn if132_shared_runner_multi_scope_distinct_worker_id_and_dynamic_sst() {
   let rt = hio::Runtime::new().unwrap();
   rt.block_on(async {
     let obj = MemObjStore::new();
-    for (scope, shard_num, existing_max) in [("shard:1", 1_u64, 10_u64), ("shard:2", 2_u64, 20_u64)] {
+    for (scope, shard_num, existing_max) in [("shard:1", 1_u64, 10_u64), ("shard:2", 2_u64, 20_u64)]
+    {
       let sst1 = encode_sst(&[SstEntry {
         key: b"k1".to_vec(),
         seq: 1,
@@ -196,7 +197,11 @@ fn if132_shared_runner_graceful_drain_releases_running_jobs_to_submitted() {
     }])
     .unwrap();
     let key1 = sst_obj_key(scope, SstId(1)).unwrap();
-    obj.inner.put(&key1, &sst1, PutCond::if_absent()).await.unwrap();
+    obj
+      .inner
+      .put(&key1, &sst1, PutCond::if_absent())
+      .await
+      .unwrap();
     *obj.block_get_key.borrow_mut() = Some(Box::from(key1.as_str()));
 
     let store = CompactionsStore::new(obj.clone(), scope);
@@ -234,7 +239,9 @@ fn if132_shared_runner_graceful_drain_releases_running_jobs_to_submitted() {
       sleep(Duration::from_millis(2)).await;
     }
     assert_eq!(
-      store.load_state().await.unwrap().job_li[0].worker_id.as_deref(),
+      store.load_state().await.unwrap().job_li[0]
+        .worker_id
+        .as_deref(),
       Some("drain-node-1")
     );
 

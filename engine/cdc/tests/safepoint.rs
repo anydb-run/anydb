@@ -69,7 +69,10 @@ fn tso_and_hlc_round_trip() -> TestResult {
   assert_eq!(hlc_to_tso(hlc)?, tso);
 
   let overflow = HlcTs::new(100, 1 << 18);
-  assert!(hlc_to_tso(overflow).is_err());
+  assert!(matches!(
+    hlc_to_tso(overflow),
+    Err(Error::Base(anydb_base::Error::Tso(_)))
+  ));
   Ok(())
 }
 
@@ -116,7 +119,10 @@ fn safe_point_floor_clamps_advance_and_rejects_behind_floor() -> TestResult {
   reg.arm_default(&mut gc, t150)?;
 
   // Target 200 is clamped by the 150 barrier.
-  assert_eq!(gc.advance_gc_safe_point(tso_to_hlc(t200), now), tso_to_hlc(t150));
+  assert_eq!(
+    gc.advance_gc_safe_point(tso_to_hlc(t200), now),
+    tso_to_hlc(t150)
+  );
   assert_eq!(gc.txn_safe_point(), tso_to_hlc(t150));
   assert_eq!(gc.gc_safe_point(), tso_to_hlc(t150));
 

@@ -274,7 +274,9 @@ async fn cancel_snap_and_fail<D: UdpDriver + 'static, T>(
   if let Err(cancel_err) = client.cancel(stream, SVC_WITNESS, M_SNAP_STREAM).await
     && !matches!(cancel_err, RpcErr::Closed | RpcErr::Canceled)
   {
-    return Err(DriverErr::Rpc(format!("{err}; cancel: {cancel_err}").into()));
+    return Err(DriverErr::Rpc(
+      format!("{err}; cancel: {cancel_err}").into(),
+    ));
   }
   Err(err)
 }
@@ -356,7 +358,9 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
       RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
       _ => (ERR_CANCELED, "request canceled"),
     };
-    return send_err(stream, SVC_WITNESS, M_SNAP_STREAM, code, msg).await.map(|()| 0);
+    return send_err(stream, SVC_WITNESS, M_SNAP_STREAM, code, msg)
+      .await
+      .map(|()| 0);
   }
   let Some(snap) = snap else {
     return send_err(
@@ -408,7 +412,12 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
   let meta_payload = encode_msg(&meta)?;
   write_frame(
     stream,
-    &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, meta_payload),
+    &RpcFrame::new(
+      MsgKind::StreamItem,
+      SVC_WITNESS,
+      M_SNAP_STREAM,
+      meta_payload,
+    ),
     false,
   )
   .await?;
@@ -574,13 +583,13 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         return Err(DriverErr::SnapshotBudgetExceeded);
       }
       return Err(DriverErr::Rpc(
-        String::from_utf8_lossy(&meta_frame.payload).into_owned().into(),
+        String::from_utf8_lossy(&meta_frame.payload)
+          .into_owned()
+          .into(),
       ));
     }
-    MsgKind::StreamItem => {
-      decode_msg::<SnapStreamMeta>(&meta_frame.payload)
-        .map_err(|e| DriverErr::Rpc(e.to_string().into()))?
-    }
+    MsgKind::StreamItem => decode_msg::<SnapStreamMeta>(&meta_frame.payload)
+      .map_err(|e| DriverErr::Rpc(e.to_string().into()))?,
     _ => return Err(DriverErr::Rpc("unexpected snapshot meta frame".into())),
   };
 
@@ -589,7 +598,10 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
   }
   let total_bytes =
     usize::try_from(meta.total_bytes).map_err(|_| DriverErr::SnapshotBudgetExceeded)?;
-  if total_bytes > cfg.max_total_bytes || meta.chunk_byte == 0 || meta.chunk_byte as usize > budget.max_bytes() {
+  if total_bytes > cfg.max_total_bytes
+    || meta.chunk_byte == 0
+    || meta.chunk_byte as usize > budget.max_bytes()
+  {
     return cancel_snap_and_fail(client, &mut stream, DriverErr::SnapshotBudgetExceeded).await;
   }
 
@@ -617,8 +629,8 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         ));
       }
       MsgKind::StreamItem => {
-        let chunk: SnapChunkMsg = decode_msg(&frame.payload)
-          .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
+        let chunk: SnapChunkMsg =
+          decode_msg(&frame.payload).map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
         let chunk_len = chunk.data.len();
         if chunk.seq != expected_seq
           || chunk.offset != expected_off
@@ -657,7 +669,12 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
         if let Err(err) = write_frame(
           &mut stream,
-          &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, credit_payload),
+          &RpcFrame::new(
+            MsgKind::StreamItem,
+            SVC_WITNESS,
+            M_SNAP_STREAM,
+            credit_payload,
+          ),
           false,
         )
         .await
@@ -667,8 +684,8 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         }
       }
       MsgKind::StreamEnd => {
-        let end: SnapEndMsg = decode_msg(&frame.payload)
-          .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
+        let end: SnapEndMsg =
+          decode_msg(&frame.payload).map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
         if end.total_bytes != received_bytes as u64
           || received_bytes != total_bytes
           || end.chunk_cnt != expected_seq

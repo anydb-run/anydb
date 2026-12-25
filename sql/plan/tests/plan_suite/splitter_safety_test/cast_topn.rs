@@ -213,10 +213,7 @@ fn r9p5a_safe_widening_and_literals_still_push() -> Result<(), Error> {
   Ok(())
 }
 
-fn projection_sort_limit_plan(
-  sort_item: &str,
-  multi_project: bool,
-) -> Result<PlanIr, Error> {
+fn projection_sort_limit_plan(sort_item: &str, multi_project: bool) -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
   let scan = build_scan(&mut plan, 2, None)?;
   let name_k = plan.push_name("k")?;
@@ -272,10 +269,7 @@ fn projection_sort_limit_plan(
       },
       SqlType::Bool,
     )?;
-    proj = plan.push_node(PlanNode::Filter {
-      input: proj,
-      pred,
-    })?;
+    proj = plan.push_node(PlanNode::Filter { input: proj, pred })?;
   }
   let sort_expr = if sort_item == "composite" {
     let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;

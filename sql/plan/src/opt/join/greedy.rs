@@ -1,11 +1,10 @@
 //! Greedy join-order expansion for joins above the DPccp relation limit.
 
+use super::{choose_join_kind, hash_join_hint, join_cost};
 use crate::opt::{
   join::{EdgeStat, JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm},
   splitter::RuntimeFilterHint,
 };
-
-use super::{choose_join_kind, hash_join_hint, join_cost};
 
 /// Greedy candidate: relation, algorithm, rows, incremental cost and the
 /// aggregated key facts of the chosen edge set.

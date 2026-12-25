@@ -193,7 +193,10 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
   ) -> RelResult<IdRange> {
     let has_cap = self.state.borrow().autoid_map.contains_key(&(table, col));
     if has_cap {
-      return self.state.borrow_mut().check_autoid_budget(table, col, budget);
+      return self
+        .state
+        .borrow_mut()
+        .check_autoid_budget(table, col, budget);
     }
     let key = autoid_key(table, col);
     for _ in 0..8 {
@@ -221,6 +224,8 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
         Err(err) => return Err(err.into()),
       }
     }
-    Err(RelErr::Internal(Box::from("autoid CAS retry budget exceeded")))
+    Err(RelErr::Internal(Box::from(
+      "autoid CAS retry budget exceeded",
+    )))
   }
 }

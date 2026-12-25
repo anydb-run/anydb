@@ -338,13 +338,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     req: KvTxnStatusReq,
   ) -> Result<KvTxnStatusResp, KvRpcErr> {
     let engine = self.engine_for(shard, epoch)?;
-    let st = participant_status(
-      &engine,
-      req.txn_id,
-      HlcTs::new(req.start_ms, req.start_log),
-    )
-    .await
-    .map_err(map_kv_to_rpc_err)?;
+    let st = participant_status(&engine, req.txn_id, HlcTs::new(req.start_ms, req.start_log))
+      .await
+      .map_err(map_kv_to_rpc_err)?;
     let hlc_now_ms = self
       .clock()?
       .now()
@@ -499,7 +495,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     req: KvTxnPrepareReq,
     commit_ts: HlcTs,
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
-    self.txn_single_commit_impl(shard, epoch, req, commit_ts).await
+    self
+      .txn_single_commit_impl(shard, epoch, req, commit_ts)
+      .await
   }
 
   async fn txn_scan(
@@ -600,7 +598,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     self.pess_locks.purge_expired();
     if let Err(err) = self.engine_for(shard, epoch) {
       if let Some(lease) = self.mgr.lease(shard) {
-        self.pess_locks.purge_shard_mismatched_epoch(shard, lease.epoch);
+        self
+          .pess_locks
+          .purge_shard_mismatched_epoch(shard, lease.epoch);
       } else {
         self.pess_locks.purge_shard(shard);
       }

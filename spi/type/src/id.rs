@@ -220,7 +220,11 @@ define_raw_id!(NodeId, u64, "Cluster node identifier.");
 define_raw_id!(PoolId, u32, "Storage pool identifier.");
 define_raw_id!(SetId, u32, "Replica or placement set identifier.");
 define_raw_id!(Epoch, u64, "Monotonic lease or fencing epoch.");
-define_raw_id!(TopoVer, u64, "Monotonic contiguous cluster topology commit version.");
+define_raw_id!(
+  TopoVer,
+  u64,
+  "Monotonic contiguous cluster topology commit version."
+);
 define_raw_id!(SchemaVer, u64, "Monotonic schema version number.");
 define_raw_id!(
   DeadlineMs,
@@ -506,4 +510,7 @@ macro_rules! define_hlc_ts {
 }
 
 define_hlc_ts!(Tso, "Logical read or snapshot timestamp backed by HLC.");
-define_hlc_ts!(CommitTs, "Authoritative transaction commit timestamp backed by HLC.");
+define_hlc_ts!(
+  CommitTs,
+  "Authoritative transaction commit timestamp backed by HLC."
+);

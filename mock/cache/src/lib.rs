@@ -123,11 +123,17 @@ impl StoredBlock {
   }
 }
 
+struct TierEntry {
+  seq: u64,
+  block: StoredBlock,
+}
+
 struct CacheTier {
   cap_byte: u64,
   used_byte: u64,
-  entry_map: HashMap<BlockKey, StoredBlock>,
-  order_li: VecDeque<BlockKey>,
+  next_seq: u64,
+  entry_map: HashMap<BlockKey, TierEntry>,
+  order_li: VecDeque<(BlockKey, u64)>,
 }
 
 impl CacheTier {
@@ -135,23 +141,44 @@ impl CacheTier {
     Self {
       cap_byte,
       used_byte: 0,
+      next_seq: 0,
       entry_map: HashMap::new(),
       order_li: VecDeque::new(),
     }
   }
 
+  fn compact_order_if_needed(&mut self) {
+    let threshold = self.entry_map.len().saturating_mul(2).max(64);
+    if self.order_li.len() <= threshold {
+      return;
+    }
+    let mut rebuilt = VecDeque::with_capacity(self.entry_map.len());
+    while let Some((key, seq)) = self.order_li.pop_front() {
+      if self.entry_map.get(&key).is_some_and(|e| e.seq == seq) {
+        rebuilt.push_back((key, seq));
+      }
+    }
+    self.order_li = rebuilt;
+  }
+
   fn remove(&mut self, key: &BlockKey) -> Option<StoredBlock> {
     let entry = self.entry_map.remove(key)?;
-    self.used_byte = self.used_byte.saturating_sub(u64::from(entry.byte_len));
-    self.order_li.retain(|k| k != key);
-    Some(entry)
+    self.used_byte = self
+      .used_byte
+      .saturating_sub(u64::from(entry.block.byte_len));
+    self.compact_order_if_needed();
+    Some(entry.block)
   }
 
   fn pop_oldest(&mut self) -> Option<(BlockKey, StoredBlock)> {
-    while let Some(key) = self.order_li.pop_front() {
-      if let Some(entry) = self.entry_map.remove(&key) {
-        self.used_byte = self.used_byte.saturating_sub(u64::from(entry.byte_len));
-        return Some((key, entry));
+    while let Some((key, seq)) = self.order_li.pop_front() {
+      if self.entry_map.get(&key).is_some_and(|e| e.seq == seq)
+        && let Some(entry) = self.entry_map.remove(&key)
+      {
+        self.used_byte = self
+          .used_byte
+          .saturating_sub(u64::from(entry.block.byte_len));
+        return Some((key, entry.block));
       }
     }
     None
@@ -159,12 +186,16 @@ impl CacheTier {
 
   fn insert(&mut self, key: BlockKey, block: StoredBlock) {
     if let Some(prev) = self.entry_map.remove(&key) {
-      self.used_byte = self.used_byte.saturating_sub(u64::from(prev.byte_len));
-      self.order_li.retain(|k| k != &key);
+      self.used_byte = self
+        .used_byte
+        .saturating_sub(u64::from(prev.block.byte_len));
     }
+    self.next_seq = self.next_seq.saturating_add(1);
+    let seq = self.next_seq;
     self.used_byte = self.used_byte.saturating_add(u64::from(block.byte_len));
-    self.order_li.push_back(key);
-    self.entry_map.insert(key, block);
+    self.order_li.push_back((key, seq));
+    self.entry_map.insert(key, TierEntry { seq, block });
+    self.compact_order_if_needed();
   }
 }
 
@@ -178,6 +209,8 @@ struct HybridState {
   next_gen: u64,
   key_gen: HashMap<BlockKey, u64>,
   shard_gen: HashMap<ShardId, u64>,
+  active_key_cnt: HashMap<BlockKey, usize>,
+  active_shard_cnt: HashMap<ShardId, usize>,
 }
 
 fn validate_block_len_matches(key: BlockKey, len: usize) -> CacheResult<()> {
@@ -200,12 +233,18 @@ impl HybridState {
   }
 
   fn bump_key_gen(&mut self, key: BlockKey) -> u64 {
+    if !self.active_key_cnt.contains_key(&key) {
+      return 0;
+    }
     self.next_gen = self.next_gen.saturating_add(1);
     self.key_gen.insert(key, self.next_gen);
     self.next_gen
   }
 
   fn bump_shard_gen(&mut self, shard: ShardId) -> u64 {
+    if !self.active_shard_cnt.contains_key(&shard) {
+      return 0;
+    }
     self.next_gen = self.next_gen.saturating_add(1);
     self.shard_gen.insert(shard, self.next_gen);
     self.next_gen
@@ -246,7 +285,11 @@ impl HybridState {
     self.sync_byte_stat();
   }
 
-  fn read_block_inner(&mut self, key: BlockKey, count_miss: bool) -> CacheResult<Option<MockBlock>> {
+  fn read_block_inner(
+    &mut self,
+    key: BlockKey,
+    count_miss: bool,
+  ) -> CacheResult<Option<MockBlock>> {
     let from_mem = self.mem.entry_map.contains_key(&key);
     let tier = if from_mem {
       &mut self.mem
@@ -275,14 +318,14 @@ impl HybridState {
       return Ok(None);
     };
 
-    if force_corrupt || !entry.verify() {
+    if force_corrupt || !entry.block.verify() {
       let _ = tier.remove(&key);
       self.stat.corrupt_cnt = self.stat.corrupt_cnt.saturating_add(1);
       self.sync_byte_stat();
       return Err(CacheErr::CorruptChecksum);
     }
 
-    let out = MockBlock(Rc::clone(&entry.buf));
+    let out = MockBlock(Rc::clone(&entry.block.buf));
     self.stat.hits = self.stat.hits.saturating_add(1);
     Ok(Some(out))
   }
@@ -322,12 +365,47 @@ impl HybridState {
       self.evict_all_storm();
     }
 
-    // Clear any existing resident copy before accounting capacity for the replacement.
+    let need = u64::from(key.block_len);
+    let mem_without_key = self.mem.used_byte.saturating_sub(
+      self
+        .mem
+        .entry_map
+        .get(&key)
+        .map_or(0, |e| u64::from(e.block.byte_len)),
+    );
+    if need > self.mem.cap_byte {
+      if self.fault.disk_full || need > self.disk.cap_byte {
+        return Err(CacheErr::RegionFull);
+      }
+    } else if mem_without_key.saturating_add(need) > self.mem.cap_byte {
+      if self.fault.disk_full {
+        return Err(CacheErr::RegionFull);
+      }
+      let mut rem_mem = mem_without_key;
+      for &(cand_key, seq) in &self.mem.order_li {
+        if rem_mem.saturating_add(need) <= self.mem.cap_byte {
+          break;
+        }
+        if cand_key == key {
+          continue;
+        }
+        if let Some(entry) = self.mem.entry_map.get(&cand_key)
+          && entry.seq == seq
+        {
+          let old_len = u64::from(entry.block.byte_len);
+          if old_len > self.disk.cap_byte {
+            return Err(CacheErr::RegionFull);
+          }
+          rem_mem = rem_mem.saturating_sub(old_len);
+        }
+      }
+    }
+
+    // Remove any existing copy only after capacity and disk availability checks succeed.
     let _ = self.mem.remove(&key);
     let _ = self.disk.remove(&key);
     self.sync_byte_stat();
 
-    let need = u64::from(key.block_len);
     let block = StoredBlock::from_rc(data, key.block_len);
 
     // If memory tier cannot fit a single block, spill directly to disk tier.
@@ -359,6 +437,7 @@ type FlightKey = (BlockKey, u64);
 type FlightSlot = Rc<RefCell<Option<CacheResult<MockBlock>>>>;
 
 struct FlightActiveGuard<'a> {
+  state: &'a RefCell<HybridState>,
   active_flights: &'a RefCell<HashMap<FlightKey, FlightSlot>>,
   flight_key: FlightKey,
 }
@@ -366,6 +445,32 @@ struct FlightActiveGuard<'a> {
 impl Drop for FlightActiveGuard<'_> {
   fn drop(&mut self) {
     self.active_flights.borrow_mut().remove(&self.flight_key);
+    let mut state = self.state.borrow_mut();
+    let key = self.flight_key.0;
+    let remove_key = match state.active_key_cnt.get_mut(&key) {
+      Some(cnt) if *cnt > 1 => {
+        *cnt -= 1;
+        false
+      }
+      Some(_) => true,
+      None => false,
+    };
+    if remove_key {
+      state.active_key_cnt.remove(&key);
+      state.key_gen.remove(&key);
+    }
+    let remove_shard = match state.active_shard_cnt.get_mut(&key.shard) {
+      Some(cnt) if *cnt > 1 => {
+        *cnt -= 1;
+        false
+      }
+      Some(_) => true,
+      None => false,
+    };
+    if remove_shard {
+      state.active_shard_cnt.remove(&key.shard);
+      state.shard_gen.remove(&key.shard);
+    }
   }
 }
 
@@ -396,6 +501,8 @@ impl MockHybridCache {
         next_gen: 0,
         key_gen: HashMap::new(),
         shard_gen: HashMap::new(),
+        active_key_cnt: HashMap::new(),
+        active_shard_cnt: HashMap::new(),
       }),
       flight: SingleFlight::new(),
       active_flights: RefCell::new(HashMap::new()),
@@ -433,13 +540,13 @@ impl MockHybridCache {
       .entry_map
       .get_mut(&key)
       .or_else(|| state.disk.entry_map.get_mut(&key));
-    let Some(block) = entry else {
+    let Some(entry) = entry else {
       return false;
     };
-    let mut copy = AlignedBuf::from_slice(block.buf.as_slice());
+    let mut copy = AlignedBuf::from_slice(entry.block.buf.as_slice());
     if let Some(first) = copy.as_mut_slice().first_mut() {
       *first ^= 0x5a;
-      block.buf = Rc::new(copy);
+      entry.block.buf = Rc::new(copy);
       return true;
     }
     false
@@ -520,7 +627,13 @@ impl BlockCache for MockHybridCache {
             .active_flights
             .borrow_mut()
             .insert(flight_key, Rc::clone(&slot));
+          {
+            let mut state = self.state.borrow_mut();
+            *state.active_key_cnt.entry(key).or_insert(0) += 1;
+            *state.active_shard_cnt.entry(key.shard).or_insert(0) += 1;
+          }
           let _guard = FlightActiveGuard {
+            state: &self.state,
             active_flights: &self.active_flights,
             flight_key,
           };

@@ -14,15 +14,8 @@ use std::borrow::Cow;
 
 use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginOpDef,
-  PluginScalarDispatch,
-  PluginTypeDef,
-  PluginResult,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginOpDef,
+  PluginResult, PluginScalarDispatch, PluginTypeDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
@@ -157,8 +150,18 @@ impl PgextPlugin {
     let mut dispatch_li = Vec::with_capacity(1_600);
     let mut op_li = Vec::with_capacity(1_400);
     let mut dispatch_map = HashMap::with_capacity(1_600);
-    push_type_support(&mut func_li, &mut dispatch_li, &mut op_li, &mut dispatch_map);
-    push_pair_matrix(&mut func_li, &mut dispatch_li, &mut op_li, &mut dispatch_map);
+    push_type_support(
+      &mut func_li,
+      &mut dispatch_li,
+      &mut op_li,
+      &mut dispatch_map,
+    );
+    push_pair_matrix(
+      &mut func_li,
+      &mut dispatch_li,
+      &mut op_li,
+      &mut dispatch_map,
+    );
     push_conversions(&mut func_li, &mut dispatch_li, &mut dispatch_map);
     Self {
       manifest,
@@ -230,7 +233,11 @@ fn dispatch_pgext_tagged(
   dispatch_pgext(entry, "pgext", args)
 }
 
-fn dispatch_pgext(entry: PgextDispatch, name: &str, args: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
+fn dispatch_pgext(
+  entry: PgextDispatch,
+  name: &str,
+  args: &[Datum<'_>],
+) -> PluginResult<OwnedDatum> {
   match entry {
     PgextDispatch::In(kind) => {
       let [value] = args else {
@@ -346,11 +353,7 @@ fn type_def(kind: IntKind) -> PluginTypeDef {
   }
 }
 
-fn owned_scalar(
-  name: String,
-  arg_ty_li: Vec<SqlType>,
-  ret_ty: SqlType,
-) -> SpiPluginFuncDef {
+fn owned_scalar(name: String, arg_ty_li: Vec<SqlType>, ret_ty: SqlType) -> SpiPluginFuncDef {
   SpiPluginFuncDef {
     name: Cow::Owned(name),
     arg_ty_li: Cow::Owned(arg_ty_li),
@@ -402,7 +405,11 @@ fn push_type_support(
     let hash_name = format!("{name}_hash");
     let hash_entry = PgextDispatch::Hash(kind);
     dispatch_map.insert(hash_name.clone().into_boxed_str(), hash_entry);
-    func_li.push(owned_scalar(hash_name, vec![kind.sql_type()], SqlType::Int4));
+    func_li.push(owned_scalar(
+      hash_name,
+      vec![kind.sql_type()],
+      SqlType::Int4,
+    ));
     dispatch_li.push(hash_entry);
 
     let neg_name = format!("{name}_neg");

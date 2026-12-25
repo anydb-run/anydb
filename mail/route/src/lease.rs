@@ -1,9 +1,8 @@
 //! IPv6 lease state transitions: `Active -> Cooldown -> Retired`.
 
-use anydb_spi_type::TenantId;
 use anydb_mail_core::{MailPlane, V6_ACTIVE, V6_COOLDOWN, V6_RETIRED, V6LeaseRecord};
 use anydb_spi_obj::ObjStore;
-
+use anydb_spi_type::TenantId;
 use v6pool::Prefix64;
 
 use crate::error::{Error, Result};
@@ -26,7 +25,7 @@ pub async fn ensure_v6_lease<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         plane.put_v6_lease(tenant_id, &lease).await?;
         return Ok(lease);
       }
-      V6_ACTIVE | V6_COOLDOWN => return Ok(lease),
+      V6_ACTIVE | V6_COOLDOWN | V6_RETIRED => return Ok(lease),
       _ => {
         return plane
           .allocate_v6_lease(tenant_id, domain_id, host_id, prefix, now_ms)

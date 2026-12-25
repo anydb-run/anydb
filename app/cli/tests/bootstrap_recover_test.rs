@@ -62,7 +62,11 @@ mod unix_tests {
       .with_stdout(StdioMode::Null)
       .with_stderr(StdioMode::Null);
     hio::current_driver()
-      .proc_spawn(PathView::from(Path::new(env!("CARGO_BIN_EXE_anydb"))), &opt, &[])
+      .proc_spawn(
+        PathView::from(Path::new(env!("CARGO_BIN_EXE_anydb"))),
+        &opt,
+        &[],
+      )
       .expect("spawn anydb")
       .pid
   }
@@ -175,7 +179,9 @@ mod unix_tests {
 
     let mut out_line = sonic_rs::to_string(&resp).expect("encode response");
     out_line.push('\n');
-    writer.write_all(out_line.as_bytes()).expect("write response");
+    writer
+      .write_all(out_line.as_bytes())
+      .expect("write response");
     writer.flush().expect("flush response");
   }
 
@@ -218,7 +224,12 @@ mod unix_tests {
     let store = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = TenantPlane::new(store.clone()).expect("tenant plane");
 
-    assert!(!plane.is_bootstrap_completed().await.expect("check pre-init"));
+    assert!(
+      !plane
+        .is_bootstrap_completed()
+        .await
+        .expect("check pre-init")
+    );
 
     let sock_str = sock_path.to_string_lossy().into_owned();
     let key_str = node_key_path.to_string_lossy().into_owned();
@@ -238,8 +249,16 @@ mod unix_tests {
     let stream = accept_nonblocking(&listener).await;
     handle_one_uds_conn(&plane, stream, node_secret, "nonce-1").await;
     let exit = wait_proc_exit(child).await.expect("wait init");
-    assert!(matches!(exit, ProcExitStatus::Exited(0)), "first init failed: {exit:?}");
-    assert!(plane.is_bootstrap_completed().await.expect("bootstrap_completed set"));
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(0)),
+      "first init failed: {exit:?}"
+    );
+    assert!(
+      plane
+        .is_bootstrap_completed()
+        .await
+        .expect("bootstrap_completed set")
+    );
 
     let verifier = read_root_verifier(&plane).await;
     assert_eq!(verifier, b"initial-secret-1");
@@ -257,7 +276,10 @@ mod unix_tests {
     let stream = accept_nonblocking(&listener).await;
     handle_one_uds_conn(&plane, stream, node_secret, "nonce-2").await;
     let exit = wait_proc_exit(child).await.expect("wait second init");
-    assert!(matches!(exit, ProcExitStatus::Exited(1)), "re-running init must fail: {exit:?}");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "re-running init must fail: {exit:?}"
+    );
     assert_eq!(read_root_verifier(&plane).await, b"initial-secret-1");
     drop(listener);
 
@@ -273,7 +295,10 @@ mod unix_tests {
       "should-not-connect",
     ]);
     let exit = wait_proc_exit(child).await.expect("wait insecure recover");
-    assert!(matches!(exit, ProcExitStatus::Exited(1)), "non-0600 socket must fail: {exit:?}");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "non-0600 socket must fail: {exit:?}"
+    );
     drop(insecure_listener);
 
     // 4. `anydb recover-root` rejects invalid node private key signature.
@@ -290,7 +315,10 @@ mod unix_tests {
     let stream = accept_nonblocking(&listener).await;
     handle_one_uds_conn(&plane, stream, node_secret, "nonce-3").await;
     let exit = wait_proc_exit(child).await.expect("wait bad sig");
-    assert!(matches!(exit, ProcExitStatus::Exited(1)), "bad signature must fail: {exit:?}");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "bad signature must fail: {exit:?}"
+    );
     assert_eq!(read_root_verifier(&plane).await, b"initial-secret-1");
 
     // 5. `anydb recover-root` succeeds over `0600` UDS with valid node private key signature.
@@ -305,8 +333,13 @@ mod unix_tests {
     ]);
     let stream = accept_nonblocking(&listener).await;
     handle_one_uds_conn(&plane, stream, node_secret, "nonce-4").await;
-    let exit = wait_proc_exit(child).await.expect("wait valid recover-root");
-    assert!(matches!(exit, ProcExitStatus::Exited(0)), "valid recover-root failed: {exit:?}");
+    let exit = wait_proc_exit(child)
+      .await
+      .expect("wait valid recover-root");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(0)),
+      "valid recover-root failed: {exit:?}"
+    );
     assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-2");
 
     // 6. `anydb recover-root` MUST refuse group/world-readable (`0644`) `--node-key` before connecting.
@@ -323,7 +356,10 @@ mod unix_tests {
       "should-not-connect",
     ]);
     let exit = wait_proc_exit(child).await.expect("wait 0644 key");
-    assert!(matches!(exit, ProcExitStatus::Exited(1)), "0644 node key must fail: {exit:?}");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "0644 node key must fail: {exit:?}"
+    );
 
     // 7. `anydb recover-root` trims UTF-8 whitespace around `0600` `--node-key` consistently with server.
     let padded_key_path = dir.join("padded.key");
@@ -343,8 +379,13 @@ mod unix_tests {
     ]);
     let stream = accept_nonblocking(&listener).await;
     handle_one_uds_conn(&plane, stream, node_secret, "nonce-5").await;
-    let exit = wait_proc_exit(child).await.expect("wait padded recover-root");
-    assert!(matches!(exit, ProcExitStatus::Exited(0)), "padded 0600 key recover-root failed: {exit:?}");
+    let exit = wait_proc_exit(child)
+      .await
+      .expect("wait padded recover-root");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(0)),
+      "padded 0600 key recover-root failed: {exit:?}"
+    );
     assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-3");
 
     let _ = fs::remove_dir_all(&dir);

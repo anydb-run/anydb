@@ -216,7 +216,8 @@ const _: [(); 1] = [(); (in_zone(SYS_GC_TASK, SystemZone::Runtime)) as usize];
 /// update to every core.
 pub const META_STREAM_END: i64 = SYS_SCHEMA_DIFF + 1;
 
-const _: [(); 1] = [(); (META_STREAM_END > ZONE_META_BEGIN && META_STREAM_END <= ZONE_COORD_END) as usize];
+const _: [(); 1] =
+  [(); (META_STREAM_END > ZONE_META_BEGIN && META_STREAM_END <= ZONE_COORD_END) as usize];
 /// Exclusive end of the contiguous object-level catalog tables.
 pub const META_OBJECT_TABLE_END: i64 = SYS_META_EXT + 1;
 

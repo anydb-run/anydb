@@ -20,8 +20,8 @@ use anydb_exec::{
 };
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{SequenceCall, SequenceCallKind, SubqueryKind, TableFunc};
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;

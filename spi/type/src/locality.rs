@@ -34,8 +34,14 @@ macro_rules! define_u16_id {
 }
 
 define_u16_id!(RegionId, "Geographic region fault-domain identifier.");
-define_u16_id!(DcId, "Availability zone or datacenter identifier within a region.");
-define_u16_id!(RackId, "Physical rack fault-domain identifier within a datacenter.");
+define_u16_id!(
+  DcId,
+  "Availability zone or datacenter identifier within a region."
+);
+define_u16_id!(
+  RackId,
+  "Physical rack fault-domain identifier within a datacenter."
+);
 
 /// Regulatory data-residency jurisdiction boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -112,12 +118,7 @@ impl Locality {
   /// Constructs a [`Locality`] from its domain coordinates.
   #[inline]
   #[must_use]
-  pub const fn new(
-    region: RegionId,
-    dc: DcId,
-    rack: RackId,
-    jurisdiction: Jurisdiction,
-  ) -> Self {
+  pub const fn new(region: RegionId, dc: DcId, rack: RackId, jurisdiction: Jurisdiction) -> Self {
     Self {
       region,
       dc,

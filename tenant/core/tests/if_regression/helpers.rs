@@ -21,9 +21,7 @@ use anydb_spi_tenant::{
   EngineLink, Error as SpiError, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq,
   TriggerCtx, sys_table_id,
 };
-use anydb_spi_type::{
-  DeadlineMs, EngineId, Epoch, PrincipalId, RowCodec, RowScratch, TenantId,
-};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, PrincipalId, RowCodec, RowScratch, TenantId};
 use hlc_clock::HlcTs;
 
 pub fn block_on<F: Future>(fut: F) -> F::Output {
@@ -59,10 +57,7 @@ where
       r2 = Some(v);
     }
     if r1.is_some() && r2.is_some() {
-      Poll::Ready((
-        r1.take().expect("f1 ready"),
-        r2.take().expect("f2 ready"),
-      ))
+      Poll::Ready((r1.take().expect("f1 ready"), r2.take().expect("f2 ready")))
     } else {
       Poll::Pending
     }
@@ -393,7 +388,9 @@ impl KvTxn for HookKvTxn {
       && self.touched_tables.contains(&tid)
     {
       self.state.fail_commit_once_on_table.set(None);
-      return Err(KvErr::Unavailable(Box::from("injected table commit failure")));
+      return Err(KvErr::Unavailable(Box::from(
+        "injected table commit failure",
+      )));
     }
     let fail_cnt = self.state.fail_commit_cnt.get();
     if fail_cnt > 0 {
@@ -501,9 +498,14 @@ impl KvStore for HookKvStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     if self.state.fail_delete_range_once.replace(false) {
-      return Err(KvErr::Unavailable(Box::from("injected delete_range failure")));
+      return Err(KvErr::Unavailable(Box::from(
+        "injected delete_range failure",
+      )));
     }
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

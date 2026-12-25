@@ -22,12 +22,12 @@ use anydb_base::{
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   IndexMergePlan, SystemColumn,
   ir::ScanOrder,
   opt::order::{index_scan_order, pk_scan_order},
 };
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{SqlTxn, TableStore};
 use hio_sync::Mutex;

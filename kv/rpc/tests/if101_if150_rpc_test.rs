@@ -64,7 +64,10 @@ fn next_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-if101-150-{tag}-{}-{nonce}-{seq}", process::id()));
+  let dir = env::temp_dir().join(format!(
+    "anydb-if101-150-{tag}-{}-{nonce}-{seq}",
+    process::id()
+  ));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
   dir
@@ -184,7 +187,8 @@ impl RpcHandler<PlatDriver> for PrepareBarrierHandler {
 }
 
 #[hio::test]
-async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_and_exposes_conflict() {
+async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_and_exposes_conflict()
+ {
   let dir = next_dir("if101-100r");
   let obj = MemObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
@@ -288,8 +292,14 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     Duration::from_secs(2),
     2,
   ));
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
-  client.add_peer(NodeId(3), RpcClient::new(cli_ep.connect(addrs[2]).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()),
+  );
+  client.add_peer(
+    NodeId(3),
+    RpcClient::new(cli_ep.connect(addrs[2]).await.unwrap()),
+  );
 
   let mut k_p = Vec::new();
   let mut k_s = Vec::new();
@@ -396,7 +406,10 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     for m in &mgrs {
       for sid in 0..8_u64 {
         if let Ok(eng) = m.engine(ShardId(sid), wall_ms.get()) {
-          assert_eq!(scan_intents_in_range(&eng, b"", b"").await.unwrap().len(), 0);
+          assert_eq!(
+            scan_intents_in_range(&eng, b"", b"").await.unwrap().len(),
+            0
+          );
         }
       }
     }
@@ -410,55 +423,133 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     sec_shard: ShardId,
   }
   impl KvLocalStore for ConflictSecKv {
-    async fn get(&self, s: ShardId, e: Option<Epoch>, k: &[u8]) -> Result<Option<Vec<u8>>, KvRpcErr> {
+    async fn get(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      k: &[u8],
+    ) -> Result<Option<Vec<u8>>, KvRpcErr> {
       self.inner.get(s, e, k).await
     }
-    async fn put(&self, s: ShardId, e: Option<Epoch>, k: Vec<u8>, v: Vec<u8>) -> Result<(), KvRpcErr> {
+    async fn put(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      k: Vec<u8>,
+      v: Vec<u8>,
+    ) -> Result<(), KvRpcErr> {
       self.inner.put(s, e, k, v).await
     }
     async fn delete(&self, s: ShardId, e: Option<Epoch>, k: Vec<u8>) -> Result<(), KvRpcErr> {
       self.inner.delete(s, e, k).await
     }
-    async fn scan(&self, s: ShardId, e: Option<Epoch>, r: &KvScanReq) -> Result<Vec<KvScanItem>, KvRpcErr> {
+    async fn scan(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: &KvScanReq,
+    ) -> Result<Vec<KvScanItem>, KvRpcErr> {
       self.inner.scan(s, e, r).await
     }
-    async fn txn_prepare(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    async fn txn_prepare(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnPrepareReq,
+    ) -> Result<KvTxnPrepareResp, KvRpcErr> {
       self.inner.txn_prepare(s, e, r).await
     }
-    async fn txn_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+    async fn txn_commit(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnCommitReq,
+    ) -> Result<KvTxnCommitResp, KvRpcErr> {
       if s == self.sec_shard {
         return Err(KvRpcErr::Conflict);
       }
       self.inner.txn_commit(s, e, r).await
     }
-    async fn txn_abort(&self, s: ShardId, e: Option<Epoch>, r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+    async fn txn_abort(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnAbortReq,
+    ) -> Result<(), KvRpcErr> {
       self.inner.txn_abort(s, e, r).await
     }
-    async fn txn_status(&self, s: ShardId, e: Option<Epoch>, r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+    async fn txn_status(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnStatusReq,
+    ) -> Result<KvTxnStatusResp, KvRpcErr> {
       self.inner.txn_status(s, e, r).await
     }
-    async fn txn_unlock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+    async fn txn_unlock(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnUnlockReq,
+    ) -> Result<(), KvRpcErr> {
       self.inner.txn_unlock(s, e, r).await
     }
-    async fn txn_get(&self, s: ShardId, e: Option<Epoch>, r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+    async fn txn_get(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnGetReq,
+    ) -> Result<KvTxnGetResp, KvRpcErr> {
       self.inner.txn_get(s, e, r).await
     }
-    async fn txn_single_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq, ts: hlc_clock::HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+    async fn txn_single_commit(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnPrepareReq,
+      ts: hlc_clock::HlcTs,
+    ) -> Result<KvTxnCommitResp, KvRpcErr> {
       self.inner.txn_single_commit(s, e, r, ts).await
     }
-    async fn txn_scan(&self, s: ShardId, e: Option<Epoch>, r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+    async fn txn_scan(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnScanReq,
+    ) -> Result<KvTxnScanResp, KvRpcErr> {
       self.inner.txn_scan(s, e, r).await
     }
-    async fn txn_lock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnLockReq, d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+    async fn txn_lock(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnLockReq,
+      d: Option<DeadlineMs>,
+    ) -> Result<KvTxnLockResp, KvRpcErr> {
       self.inner.txn_lock(s, e, r, d).await
     }
-    async fn txn_unlock_pess(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+    async fn txn_unlock_pess(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnUnlockPessReq,
+    ) -> Result<(), KvRpcErr> {
       self.inner.txn_unlock_pess(s, e, r).await
     }
-    async fn txn_delete_range(&self, s: ShardId, e: Option<Epoch>, r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    async fn txn_delete_range(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvTxnDeleteRangeReq,
+    ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
       self.inner.txn_delete_range(s, e, r).await
     }
-    async fn poll_cdc(&self, s: ShardId, e: Option<Epoch>, r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+    async fn poll_cdc(
+      &self,
+      s: ShardId,
+      e: Option<Epoch>,
+      r: KvPollCdcReq,
+    ) -> Result<KvPollCdcResp, KvRpcErr> {
       self.inner.poll_cdc(s, e, r).await
     }
   }
@@ -479,7 +570,10 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
   }
   P3_WARN_CNT.with(|c| c.set(0));
   fn record_p3_warn(args: Arguments<'_>) {
-    if args.to_string().contains("phase-3 secondary commit returned Conflict") {
+    if args
+      .to_string()
+      .contains("phase-3 secondary commit returned Conflict")
+    {
       P3_WARN_CNT.with(|c| c.set(c.get() + 1));
     }
   }
@@ -495,8 +589,15 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     )
     .with_warn_hook(record_p3_warn),
   );
-  c_sec_client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
-  let c_sec_coord = ClusterTxnCoord::new(Rc::clone(&c_sec_client), Rc::clone(&hlc), Rc::clone(&wall_ms));
+  c_sec_client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()),
+  );
+  let c_sec_coord = ClusterTxnCoord::new(
+    Rc::clone(&c_sec_client),
+    Rc::clone(&hlc),
+    Rc::clone(&wall_ms),
+  );
   let p3_res = c_sec_coord
     .commit_items(TxnCommitCtx {
       txn_id: c_sec_coord.alloc_txn_id(),
@@ -625,8 +726,14 @@ async fn if150_24h_monotonic_skew_isolated_from_hlc_intent_ttl_and_failover() {
     Duration::from_secs(2),
     2,
   ));
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
-  client.add_peer(NodeId(3), RpcClient::new(cli_ep.connect(addrs[2]).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()),
+  );
+  client.add_peer(
+    NodeId(3),
+    RpcClient::new(cli_ep.connect(addrs[2]).await.unwrap()),
+  );
 
   let mut k_p = Vec::new();
   let mut k_s = Vec::new();
@@ -649,8 +756,8 @@ async fn if150_24h_monotonic_skew_isolated_from_hlc_intent_ttl_and_failover() {
     hlc_wall.set(hlc_wall.get() + 10_000);
     let coord_now = Rc::new(Cell::new(coord_mono));
     let reader_now = Rc::new(Cell::new(reader_mono));
-    let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), coord_now)
-      .with_lock_ttl_ms(5_000);
+    let coord =
+      ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), coord_now).with_lock_ttl_ms(5_000);
     let reader = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), reader_now);
 
     let tp_cur = client.route_key(&k_p, hlc_wall.get()).unwrap();
@@ -698,7 +805,10 @@ async fn if150_24h_monotonic_skew_isolated_from_hlc_intent_ttl_and_failover() {
     let new_idx = (old_idx + 1) % 3;
     let prev_g = grants[p_sid].take().unwrap();
     lease_clis[old_idx].revoke(prev_g).await.unwrap();
-    let new_g = lease_clis[new_idx].acquire(ShardId(p_sid as u64)).await.unwrap();
+    let new_g = lease_clis[new_idx]
+      .acquire(ShardId(p_sid as u64))
+      .await
+      .unwrap();
     grants[p_sid] = Some(new_g);
     let v = topo.ver();
     let delta = topo

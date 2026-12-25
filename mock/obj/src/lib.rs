@@ -15,7 +15,6 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use ihash::{HashMap, HashMapExt, hash64};
-
 pub use vol::MemVolStore;
 
 struct StoredObj {
@@ -179,7 +178,14 @@ impl ObjStore for MemObjStore {
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Ok(self.state.borrow_mut().obj_map.remove(key.as_str()).is_some())
+    Ok(
+      self
+        .state
+        .borrow_mut()
+        .obj_map
+        .remove(key.as_str())
+        .is_some(),
+    )
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -246,11 +252,7 @@ impl ObjStore for MemObjStore {
 }
 
 impl ObjStreamStore for MemObjStore {
-  async fn put_stream<F, Fut>(
-    &self,
-    init: StreamPutInit,
-    mut next_chunk: F,
-  ) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
@@ -286,7 +288,10 @@ impl ObjStreamStore for MemObjStore {
     req.validate()?;
     let (mut off, end, expected_ver) = {
       let state = self.state.borrow();
-      let entry = state.obj_map.get(req.key.as_str()).ok_or(ObjErr::NotFound)?;
+      let entry = state
+        .obj_map
+        .get(req.key.as_str())
+        .ok_or(ObjErr::NotFound)?;
       let (start, end) = match req.range {
         Some(range) => range.resolve(entry.data.len() as u64)?,
         None => {
@@ -301,7 +306,10 @@ impl ObjStreamStore for MemObjStore {
       let chunk_end = off.saturating_add(req.chunk_byte).min(end);
       let chunk = {
         let state = self.state.borrow();
-        let entry = state.obj_map.get(req.key.as_str()).ok_or(ObjErr::NotFound)?;
+        let entry = state
+          .obj_map
+          .get(req.key.as_str())
+          .ok_or(ObjErr::NotFound)?;
         if entry.meta.version != expected_ver || chunk_end > entry.data.len() {
           return Err(ObjErr::NotFound);
         }

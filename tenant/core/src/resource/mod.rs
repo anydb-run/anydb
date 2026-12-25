@@ -98,7 +98,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     args: &ResourceArgs<'_>,
   ) -> Result<ResourceRecord> {
     let tenant_id = args.caller.tenant_id;
-    if self.load_gate(tenant_id).await?.blocks_engine(args.engine_id) {
+    if self
+      .load_gate(tenant_id)
+      .await?
+      .blocks_engine(args.engine_id)
+    {
       return Err(Error::GateBlocked);
     }
     if !hub.is_registered(args.engine_id) {
@@ -135,8 +139,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
     for attempt in 0..QUOTA_RETRY_LIMIT {
       let mut txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-      let Some(meta_row) =
-        TenantRow::get(&txn, &TenantRowKey { tenant_id: tenant_id.get() }).await?
+      let Some(meta_row) = TenantRow::get(
+        &txn,
+        &TenantRowKey {
+          tenant_id: tenant_id.get(),
+        },
+      )
+      .await?
       else {
         txn.rollback().await?;
         return Err(Error::NotFound);
@@ -241,13 +250,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
     if let Err(err) = hub.provision(args.engine_id, &req).await {
       let _ = self
-        .cleanup_incomplete_resource(
-          hub,
-          tenant_id,
-          args.engine_id,
-          resource_id_raw,
-          incarnation,
-        )
+        .cleanup_incomplete_resource(hub, tenant_id, args.engine_id, resource_id_raw, incarnation)
         .await?;
       return Err(Error::Spi(err));
     }
@@ -284,13 +287,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           return Err(err);
         }
         let _ = self
-          .cleanup_incomplete_resource(
-            hub,
-            tenant_id,
-            args.engine_id,
-            resource_id_raw,
-            incarnation,
-          )
+          .cleanup_incomplete_resource(hub, tenant_id, args.engine_id, resource_id_raw, incarnation)
           .await?;
         Err(err)
       }
@@ -459,7 +456,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         Err(anydb_spi_rel::RelErr::Kv(ref kv))
           if matches!(**kv, KvErr::Conflict | KvErr::AlreadyExists) =>
         {
-          let Some(curr) = self.read_raw_resource_row(tenant_id, resource_id_raw).await? else {
+          let Some(curr) = self
+            .read_raw_resource_row(tenant_id, resource_id_raw)
+            .await?
+          else {
             return Ok(false);
           };
           if curr.resource_id != resource_id_raw
@@ -617,14 +617,19 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     current.name = retired_name(&current.name, current.resource_id);
     current.retired_ms = Some(now_ms());
     self.put_resource_update(&mut ftxn, &current).await?;
-    self.decrement_resource_quota(&mut ftxn, caller.tenant_id).await?;
+    self
+      .decrement_resource_quota(&mut ftxn, caller.tenant_id)
+      .await?;
     ftxn.commit().await?;
     Ok(ResourceRecord::from_row(current, None))
   }
 
   /// Lists resources belonging to `tenant_id` that are not yet retired
   /// (active, provisioning, or retiring).
-  pub async fn pending_retire_resources_of(&self, tenant_id: TenantId) -> Result<Vec<ResourceRecord>> {
+  pub async fn pending_retire_resources_of(
+    &self,
+    tenant_id: TenantId,
+  ) -> Result<Vec<ResourceRecord>> {
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
     let mut out = Vec::new();

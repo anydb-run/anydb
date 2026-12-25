@@ -1,14 +1,25 @@
 //! r7d20: single-pass hash decorrelation for correlated `ANY` / `ALL` and
 //! correlated scalar aggregate subqueries with full SQL 3VL semantics.
 
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+};
+
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
-use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
+use anydb_exec::{
+  ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec,
+  Result as ExecResult, RowChunkSource, ScanExec, compile_rc,
+};
 use anydb_expr::{BinaryOp, ExprNode, FuncId};
-use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_plan::{
+  ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot,
+  SubqueryKind, SubqueryRef,
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
-use std::{cell::Cell, cell::RefCell, error, rc::Rc};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -84,7 +95,11 @@ struct TestLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -130,7 +145,8 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
 }
 
 async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -149,7 +165,8 @@ struct QuantifiedPlanSpec {
   project_verdict: bool,
 }
 
-type CompiledPlanResult = Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
+type CompiledPlanResult =
+  Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
 
 /// Compiles `SELECT outer.id [, verdict] FROM outer [WHERE outer.x <op> ANY/ALL (SELECT inner.y FROM inner [WHERE inner.k = outer.k])]`.
 /// Outer columns: `(id, k, x)`. Inner columns: `(k, y)` when correlated, `(y)` when uncorrelated.

@@ -5,7 +5,7 @@ use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, SstId};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::JobId;
 
-use crate::runner::{JobExecOpts, execute_one_job};
+use crate::runner_exec::{JobExecOpts, execute_one_job};
 
 /// Configuration for one stateless compaction worker instance.
 #[derive(Debug, Clone)]
@@ -74,6 +74,9 @@ impl<B: ObjStore> CompactionWorker<B> {
         "single-job worker aborted unexpectedly".into(),
       ));
     };
+    if output_sst_id.0 >= self.next_out_id {
+      self.next_out_id = output_sst_id.0.saturating_add(1);
+    }
     Ok(WorkerOutcome::Compacted {
       job_id: job.id,
       output_sst_id,

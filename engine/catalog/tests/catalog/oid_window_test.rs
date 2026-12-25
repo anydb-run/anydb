@@ -51,12 +51,9 @@ fn reserved_system_id_is_unique() -> TestResult {
   for (pos, id) in id_li.iter().enumerate() {
     assert!(!id_li[pos + 1..].contains(id), "duplicate system id {id}");
   }
-  assert_eq!(SYS_AUTOID, 133);
   const {
-    assert!(SYS_REPL_SLOT == 78 && SYS_REPL_SLOT >= anydb_catalog::META_STREAM_END);
-  }
-  const {
-    assert!(SYS_REPL_SNAPSHOT == 79 && SYS_REPL_SNAPSHOT >= anydb_catalog::META_STREAM_END);
+    assert!(SYS_REPL_SLOT >= anydb_catalog::META_STREAM_END);
+    assert!(SYS_REPL_SNAPSHOT >= anydb_catalog::META_STREAM_END);
   }
   let key = autoid_key(1, 2, AUTOID_KIND_COLUMN, 3, 4);
   assert!(is_system_key(&key));

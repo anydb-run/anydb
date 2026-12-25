@@ -93,7 +93,20 @@ impl<B: KvStore> HashJoinExec<B> {
       && key_li_is_col(&self.probe_key_li)
       && key_li_is_col(&self.build_key_li)
       && self.probe_key_li.len() == self.build_key_li.len();
-    while let Some(chunk) = next_boxed(self.probe.as_mut().ok_or(Error::RowWidth)?, ctx).await? {
+    loop {
+      let chunk = if let Some(chunk) = self.parallel.fallback_probe.take() {
+        chunk
+      } else if self.parallel.fallback_probe_done {
+        break;
+      } else {
+        let Some(chunk) =
+          next_boxed(self.probe.as_mut().ok_or(Error::RowWidth)?, ctx).await?
+        else {
+          self.parallel.fallback_probe_done = true;
+          break;
+        };
+        chunk
+      };
       ctx.checkpoint().await?;
       if col_fast_path {
         let (hash_li, rf_applied) = self.hash_batch_col_filtered(&chunk, &self.probe_key_li)?;
@@ -287,7 +300,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         let handle = self.build_handle_li[index];
         let build_chunk = &self.build_chunk_li[handle.chunk as usize];
         let build_row = handle.row as usize;
-        if self.kind.emits_build_only() && self.matched[index] {
+        if self.kind.emits_build_only() && bitmap_get(&self.matched, index) {
           continue;
         }
         if !self
@@ -305,7 +318,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
         found = true;
         if self.kind.tracks_build_matches() {
-          self.matched[index] = true;
+          bitmap_set(&mut self.matched, index);
         }
         if short_circuit_match {
           break;

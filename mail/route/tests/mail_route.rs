@@ -105,8 +105,16 @@ fn ip_nt_parse_and_missing_file_disables_sender_role() {
     assert!(prefix.ip6_arpa_delegated);
     assert!(!prefix.enable_ndppd);
 
-    assert!(parse_ip_config("host_name: x\npool_li:\n  - default\nipv4_li:\n  - 198.51.100.1\nipv6_prefix_li:\n  - prefix: 2001:db8:1::\n    prefix_len: 48\n").is_err());
-    assert!(parse_ip_config("host_name: x\nweight: nope\npool_li:\n  - default\n").is_err());
+    assert!(matches!(
+      parse_ip_config(
+        "host_name: x\npool_li:\n  - default\nipv4_li:\n  - 198.51.100.1\nipv6_prefix_li:\n  - prefix: 2001:db8:1::\n    prefix_len: 48\n"
+      ),
+      Err(anydb_mail_route::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+      parse_ip_config("host_name: x\nweight: nope\npool_li:\n  - default\n"),
+      Err(anydb_mail_route::Error::InvalidArgument(_))
+    ));
 
     let missing = Path::new("/nonexistent/anydb-mail-ip.nt");
     assert!(load_ip_config(missing).expect("missing ok").is_none());
@@ -272,20 +280,14 @@ fn source_selection_lease_cooldown_failover_and_ipv4_fallback() {
       SourceChoice::LocalV6 { host_id: 1, .. }
     ));
 
-    let retired = lease_retire(&plane, tenant_id, domain.domain_id, 2, 1140)
-      .await
-      .expect("retire");
-    assert_eq!(retired.state, V6_RETIRED);
-    assert_eq!(retired.hard_bounce_cnt, 1);
-
-    mark_host_offline(&plane, root, 1, 1200)
+    mark_host_offline(&plane, root, 1, 1140)
       .await
       .expect("offline host1");
     let down = select_source(
       &plane,
       &SourceReq {
         preferred_host_id: Some(1),
-        now_ms: 1210,
+        now_ms: 1150,
         ..base_req
       },
     )
@@ -293,9 +295,34 @@ fn source_selection_lease_cooldown_failover_and_ipv4_fallback() {
     .expect("down");
     assert!(matches!(down, SourceChoice::PeerV6 { host_id: 2, .. }));
 
-    lease_soft_fail(&plane, tenant_id, domain.domain_id, 2, 1000, 1210)
+    lease_soft_fail(&plane, tenant_id, domain.domain_id, 2, 50, 1160)
       .await
       .expect("cooldown host2");
+    let cooled = select_source(
+      &plane,
+      &SourceReq {
+        preferred_host_id: Some(1),
+        now_ms: 1170,
+        ..base_req
+      },
+    )
+    .await
+    .expect("cooled");
+    assert!(matches!(
+      cooled,
+      SourceChoice::Ipv4 {
+        host_id: 2,
+        pool_id,
+        ipv4: [198, 51, 100, 11],
+      } if pool_id == pool.pool_id
+    ));
+
+    let retired = lease_retire(&plane, tenant_id, domain.domain_id, 2, 1210)
+      .await
+      .expect("retire");
+    assert_eq!(retired.state, V6_RETIRED);
+    assert_eq!(retired.hard_bounce_cnt, 1);
+
     let no_v6 = select_source(
       &plane,
       &SourceReq {
@@ -318,6 +345,15 @@ fn source_selection_lease_cooldown_failover_and_ipv4_fallback() {
       }
       other => panic!("expected ipv4 fallback, got {other:?}"),
     }
+    assert_eq!(
+      plane
+        .get_v6_lease(tenant_id, domain.domain_id, 2)
+        .await
+        .expect("read retired")
+        .expect("retired present")
+        .state,
+      V6_RETIRED
+    );
 
     let ptr_failed = HostHealthRecord {
       host_id: 1,
@@ -464,6 +500,7 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
+          fence_token: scheduler.fence_of(first.outbox_id).expect("fence1"),
           smtp_code: Some(421),
           err_code: 421,
           now_ms: 10_100,
@@ -472,19 +509,23 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
       .await
       .expect("retry1");
     assert_eq!(retry1.state, OUTBOX_PENDING);
-    assert_eq!(retry1.next_attempt_ms, 10_200);
+    assert!(
+      (10_150..=10_200).contains(&retry1.next_attempt_ms),
+      "expected jittered retry1 in [10150, 10200], got {}",
+      retry1.next_attempt_ms
+    );
     assert_eq!(retry1.last_err_code, 421);
-    assert_eq!(scheduler.next_wake_ms(), Some(10_200));
+    assert_eq!(scheduler.next_wake_ms(), Some(retry1.next_attempt_ms));
 
     assert!(
       scheduler
-        .tick(&plane, tenant_id, 10_150)
+        .tick(&plane, tenant_id, retry1.next_attempt_ms - 1)
         .await
         .expect("sleep")
         .is_empty()
     );
     let claim2 = scheduler
-      .tick(&plane, tenant_id, 10_200)
+      .tick(&plane, tenant_id, retry1.next_attempt_ms)
       .await
       .expect("claim2");
     assert_eq!(claim2[0].attempt_cnt, 2);
@@ -496,17 +537,25 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
+          fence_token: scheduler.fence_of(first.outbox_id).expect("fence2"),
           smtp_code: Some(451),
           err_code: 451,
-          now_ms: 10_200,
+          now_ms: retry1.next_attempt_ms,
         },
       )
       .await
       .expect("retry2");
     assert_eq!(retry2.state, OUTBOX_PENDING);
-    assert_eq!(retry2.next_attempt_ms, 10_400);
+    assert!(
+      (retry1.next_attempt_ms + 100..=retry1.next_attempt_ms + 200)
+        .contains(&retry2.next_attempt_ms),
+      "expected jittered retry2 in [{}, {}], got {}",
+      retry1.next_attempt_ms + 100,
+      retry1.next_attempt_ms + 200,
+      retry2.next_attempt_ms
+    );
     let claim3 = scheduler
-      .tick(&plane, tenant_id, 10_400)
+      .tick(&plane, tenant_id, retry2.next_attempt_ms)
       .await
       .expect("claim3");
     assert_eq!(claim3[0].attempt_cnt, 3);
@@ -518,9 +567,10 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
+          fence_token: scheduler.fence_of(first.outbox_id).expect("fence3"),
           smtp_code: Some(451),
           err_code: 999,
-          now_ms: 10_400,
+          now_ms: retry2.next_attempt_ms,
         },
       )
       .await
@@ -568,6 +618,7 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: third.outbox_id,
           outcome: AttemptOutcome::Delivered,
           host_id: 9,
+          fence_token: delivered_sched.fence_of(third.outbox_id).expect("fence4"),
           smtp_code: Some(250),
           err_code: 0,
           now_ms: 30_100,

@@ -1,13 +1,12 @@
 //! Loopback UDP/TCP runtime tests exercising truncation and TCP upgrade.
 
-use anydb_spi_type::TenantId;
 use core::time::Duration;
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_dns_core::{DnsPlane, RecordReq};
 use anydb_dns_server::{AuthorityService, DnsServerConfig, NoDynamic, serve_tcp, serve_udp};
 use anydb_mock_kv::MemKvStore;
-
+use anydb_spi_type::TenantId;
 use dns_wire::{QType, RData};
 use hio_dns::{DnsClient, QueryMode, hio_udp::UdpSock};
 use hio_exec::{Executor, spawn_local};

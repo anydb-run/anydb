@@ -321,12 +321,7 @@ fn project_f32_block<S: Simd, V: ColumnView, K: ColumnSink>(
         BinaryOp::Mul => left * constant,
         _ => left + constant,
       };
-      check_float_result(
-        f64::from(left),
-        f64::from(constant),
-        f64::from(value),
-        op,
-      )?;
+      check_float_result(f64::from(left), f64::from(constant), f64::from(value), op)?;
       sink.push_f32(value)?;
     }
     row += 1;

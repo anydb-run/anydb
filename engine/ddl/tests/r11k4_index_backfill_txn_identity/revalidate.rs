@@ -12,8 +12,8 @@ use hio_sync::AbortSource;
 
 use super::harness::{
   DB_ID, KeyPair, RecordBackend, SCHEMA_ID, SafePointCluster, TestResult, abort_token,
-  assert_distinct_ts, backend, begin, index_bounds, insert_row_li, seed_parent,
-  submit_index_job, table_meta,
+  assert_distinct_ts, backend, begin, index_bounds, insert_row_li, seed_parent, submit_index_job,
+  table_meta,
 };
 
 #[test]

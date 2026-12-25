@@ -1,7 +1,6 @@
 //! r7e5k: spilled hash-join regressions for duplicate keys, NULLs and residuals.
 
 use std::{env, error, fs, process, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -9,6 +8,7 @@ use anydb_exec::{
   Predicate, ScalarExpr, SlotValue, SpillBackend, SpillManager, ValuesExec,
 };
 use anydb_expr::ExprNode;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::Runtime;
@@ -34,7 +34,8 @@ fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvSto
 }
 
 async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());

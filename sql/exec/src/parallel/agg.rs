@@ -4,7 +4,9 @@ use core::mem::take;
 use std::{path::PathBuf, rc::Rc};
 
 use crate::{
-  aggregate::{GroupSpillOut, GroupTable, GroupValueLi, merge_group_li, partition_chunk_rows_sharded},
+  aggregate::{
+    GroupSpillOut, GroupTable, GroupValueLi, merge_group_li, partition_chunk_rows_sharded,
+  },
   chunk::DataChunk,
   context::{ExecBackend, ExecContext},
   error::{Error, Result},
@@ -108,10 +110,7 @@ impl ParallelAggRun {
     Ok(())
   }
 
-  async fn recv_one_chunk_reply<D, P, B>(
-    &mut self,
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()>
+  async fn recv_one_chunk_reply<D, P, B>(&mut self, ctx: &mut ExecContext<D, P, B>) -> Result<()>
   where
     D: anydb_sql_dialect::SqlDialect,
     P: SysViewHostSpi,
@@ -266,7 +265,9 @@ impl ParallelAggRun {
             if two_phase {
               let Some(target) = target else {
                 self.client.cancel(self.job_id);
-                return Err(Error::Invalid("parallel aggregate missing partition target"));
+                return Err(Error::Invalid(
+                  "parallel aggregate missing partition target",
+                ));
               };
               let Some(&peer) = self.peer_li.get(target) else {
                 self.client.cancel(self.job_id);

@@ -5,13 +5,13 @@ use std::{
   rc::Rc,
   task::{Poll, Waker},
   thread,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anydb_cron_sched::{CronWake, KvCronStore, ShardCronSched};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_cron::{
-  CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore,
+  CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore,
   CronTarget, parse_action,
 };
 use anydb_spi_kv::{
@@ -20,11 +20,11 @@ use anydb_spi_kv::{
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DeadlineMs, Epoch, JobId, NodeId, TenantId};
-use anydb_store::rel_table_range;
-use hlc_clock::HlcTs;
 use anydb_spi_worker::{ErrorRecord, ErrorSink, WorkerErr, WorkerResult};
+use anydb_store::rel_table_range;
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
+use hlc_clock::HlcTs;
 
 #[derive(Clone, Default)]
 struct RecordingErrorSink {
@@ -108,93 +108,93 @@ impl CronTarget for RecordingTarget {
 #[test]
 fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
   block_on(async {
-  let kv = MemKvStore::new();
-  kv.set_epoch(1);
-  let store = KvCronStore::new(kv.clone());
-  let target = RecordingTarget {
-    fail_job_id: Some(2),
-    ..RecordingTarget::default()
-  };
-  let err_sink = RecordingErrorSink::default();
-  let sched = ShardCronSched::new(
-    1,
-    NodeId::new(1),
-    store.clone(),
-    target.clone(),
-    err_sink.clone(),
-  );
+    let kv = MemKvStore::new();
+    kv.set_epoch(1);
+    let store = KvCronStore::new(kv.clone());
+    let target = RecordingTarget {
+      fail_job_id: Some(2),
+      ..RecordingTarget::default()
+    };
+    let err_sink = RecordingErrorSink::default();
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      target.clone(),
+      err_sink.clone(),
+    );
 
-  // Idle shard does zero work.
-  let idle = sched.tick(1000, 10).await.unwrap();
-  assert_eq!(idle.polled, 0);
-  assert_eq!(idle.succeeded, 0);
+    // Idle shard does zero work.
+    let idle = sched.tick(1000, 10).await.unwrap();
+    assert_eq!(idle.polled, 0);
+    assert_eq!(idle.succeeded, 0);
 
-  // Register two jobs across different tenants due at 100 and 200.
-  let j1 = CronJobMeta {
-    job_id: JobId::new(1).unwrap(),
-    tenant_id: TenantId::new(10).unwrap(),
-    name: Box::from("cert-scan"),
-    expr: Box::from("* * * * *"),
-    tz_offset_sec: 0,
-    action: parse_action("ops", "worker:///ops/cert/scan").unwrap(),
-    enabled: true,
-    next_fire_sec: 100,
-  };
-  let j2 = CronJobMeta {
-    job_id: JobId::new(2).unwrap(),
-    tenant_id: TenantId::new(20).unwrap(),
-    name: Box::from("failing-sql"),
-    expr: Box::from("* * * * *"),
-    tz_offset_sec: 0,
-    action: CronAction::DbCmd {
-      db_name: Box::from("ops"),
-      cmd: Box::from("SELECT 1"),
-    },
-    enabled: true,
-    next_fire_sec: 200,
-  };
-  store.upsert_job(j1).await.unwrap();
-  store.upsert_job(j2).await.unwrap();
+    // Register two jobs across different tenants due at 100 and 200.
+    let j1 = CronJobMeta {
+      job_id: JobId::new(1).unwrap(),
+      tenant_id: TenantId::new(10).unwrap(),
+      name: Box::from("cert-scan"),
+      expr: Box::from("* * * * *"),
+      tz_offset_sec: 0,
+      action: parse_action("ops", "worker:///ops/cert/scan").unwrap(),
+      enabled: true,
+      next_fire_sec: 100,
+    };
+    let j2 = CronJobMeta {
+      job_id: JobId::new(2).unwrap(),
+      tenant_id: TenantId::new(20).unwrap(),
+      name: Box::from("failing-sql"),
+      expr: Box::from("* * * * *"),
+      tz_offset_sec: 0,
+      action: CronAction::DbCmd {
+        db_name: Box::from("ops"),
+        cmd: Box::from("SELECT 1"),
+      },
+      enabled: true,
+      next_fire_sec: 200,
+    };
+    store.upsert_job(j1).await.unwrap();
+    store.upsert_job(j2).await.unwrap();
 
-  // At t=150 only job 1 fires.
-  let s1 = sched.tick(150, 10).await.unwrap();
-  assert_eq!(s1.polled, 1);
-  assert_eq!(s1.succeeded, 1);
-  assert_eq!(s1.failed, 0);
-  assert_eq!(target.fired.borrow().len(), 1);
-  assert_eq!(target.fired.borrow()[0].0, 1);
+    // At t=150 only job 1 fires.
+    let s1 = sched.tick(150, 10).await.unwrap();
+    assert_eq!(s1.polled, 1);
+    assert_eq!(s1.succeeded, 1);
+    assert_eq!(s1.failed, 0);
+    assert_eq!(target.fired.borrow().len(), 1);
+    assert_eq!(target.fired.borrow()[0].0, 1);
 
-  // Simulate failover: store advances to epoch 2. Deposed epoch-1 owner must be fenced.
-  kv.set_epoch(2);
-  let fenced = sched.tick(250, 10).await;
-  assert_eq!(fenced, Err(CronErr::EpochFenced));
-  // Target MUST NOT have fired for job 2 under deposed epoch 1.
-  assert_eq!(target.fired.borrow().len(), 1);
+    // Simulate failover: store advances to epoch 2. Deposed epoch-1 owner must be fenced.
+    kv.set_epoch(2);
+    let fenced = sched.tick(250, 10).await;
+    assert_eq!(fenced, Err(CronErr::EpochFenced));
+    // Target MUST NOT have fired for job 2 under deposed epoch 1.
+    assert_eq!(target.fired.borrow().len(), 1);
 
-  // New owner at epoch 2 takes over and executes job 2 (which fails and emits to ErrorSink).
-  let new_sched = ShardCronSched::new(
-    2,
-    NodeId::new(1),
-    store.clone(),
-    target.clone(),
-    err_sink.clone(),
-  );
-  let s2 = new_sched.tick(250, 10).await.unwrap();
-  assert_eq!(s2.polled, 2);
-  assert_eq!(s2.succeeded, 1);
-  assert_eq!(s2.failed, 1);
+    // New owner at epoch 2 takes over and executes job 2 (which fails and emits to ErrorSink).
+    let new_sched = ShardCronSched::new(
+      2,
+      NodeId::new(1),
+      store.clone(),
+      target.clone(),
+      err_sink.clone(),
+    );
+    let s2 = new_sched.tick(250, 10).await.unwrap();
+    assert_eq!(s2.polled, 2);
+    assert_eq!(s2.succeeded, 1);
+    assert_eq!(s2.failed, 1);
 
-  let runs = store
-    .list_run(TenantId::new(20).unwrap(), JobId::new(2).unwrap(), None, 5)
-    .await
-    .unwrap();
-  assert_eq!(runs.len(), 1);
-  assert_eq!(runs[0].status, CronRunStatus::Failed);
-  assert_eq!(runs[0].node_id, NodeId::new(1));
+    let runs = store
+      .list_run(TenantId::new(20).unwrap(), JobId::new(2).unwrap(), None, 5)
+      .await
+      .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, CronRunStatus::Failed);
+    assert_eq!(runs[0].node_id, NodeId::new(1));
 
-  let err_li = err_sink.err_li.borrow();
-  assert_eq!(err_li.len(), 1);
-  assert_eq!(err_li[0].err_code.as_ref(), "CRON_EXEC_FAILED");
+    let err_li = err_sink.err_li.borrow();
+    assert_eq!(err_li.len(), 1);
+    assert_eq!(err_li[0].err_code.as_ref(), "CRON_EXEC_FAILED");
   });
 }
 
@@ -308,13 +308,21 @@ fn concurrent_schedulers_claim_once_and_propagate_error_sink_failure() {
 
     // After lease expires (5s later at t=206) and sink recovers, node 22 takes over and persists error.
     err_sink.fail.set(false);
-    let sched_recover =
-      ShardCronSched::new(3, NodeId::new(22), store_b.clone(), target, err_sink.clone())
-        .with_lease_ms(5_000);
+    let sched_recover = ShardCronSched::new(
+      3,
+      NodeId::new(22),
+      store_b.clone(),
+      target,
+      err_sink.clone(),
+    )
+    .with_lease_ms(5_000);
     let stats = sched_recover.tick(206, 8).await.unwrap();
     assert_eq!(stats.failed, 1);
     assert_eq!(err_sink.err_li.borrow().len(), 1);
-    let runs = store_b.list_run(tenant, failing_job_id, None, 5).await.unwrap();
+    let runs = store_b
+      .list_run(tenant, failing_job_id, None, 5)
+      .await
+      .unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].node_id, NodeId::new(22));
     assert_eq!(runs[0].claim_gen, 2);
@@ -404,7 +412,10 @@ fn if23_removed_orphan_releases_expired_queue_for_limit_one_scheduler() {
       total_polled += s.polled;
     }
     assert_eq!(total_polled, 1);
-    assert_eq!(target.fired.borrow().as_slice(), &[(job_b.get(), 120, true)]);
+    assert_eq!(
+      target.fired.borrow().as_slice(),
+      &[(job_b.get(), 120, true)]
+    );
 
     // Third tick finds nothing pending for A or B.
     let s3 = sched_b.tick(130, 1).await.unwrap();
@@ -515,7 +526,11 @@ impl<T: KvTxn> KvTxn for KeyLockedKvTxn<T> {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.inner.commit(fence_li, deadline).await
   }
 
@@ -612,7 +627,10 @@ impl KvStore for KeyLockedKvStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -792,7 +810,10 @@ fn if198_kv_cron_store_over_64_orphans_starvation_and_write_key_locked() {
     let up_err = locked_store.upsert_job(j_meta).await.unwrap_err();
     assert_eq!(up_err, CronErr::KeyLocked);
     assert!(up_err.is_retryable());
-    let rm_err = locked_store.remove_job(tenant_low, JobId::new(7).unwrap()).await.unwrap_err();
+    let rm_err = locked_store
+      .remove_job(tenant_low, JobId::new(7).unwrap())
+      .await
+      .unwrap_err();
     assert_eq!(rm_err, CronErr::KeyLocked);
     assert!(rm_err.is_retryable());
   });
@@ -888,7 +909,11 @@ impl<T: KvTxn> KvTxn for CommitFaultKvTxn<T> {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     let injected = self.next_commit_err.borrow_mut().take();
     if let Some(err) = injected {
       let _ = self.inner.rollback().await;
@@ -975,7 +1000,10 @@ impl KvStore for CommitFaultKvStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -1424,7 +1452,10 @@ impl KvStore for CountingScanKv {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -1588,8 +1619,8 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
     let mut batch = Vec::with_capacity(2048);
     let mut fence_li = Vec::new();
     for raw_id in 1..=10_000_u64 {
-      let (mut key, _) = rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT)
-        .expect("tenant range");
+      let (mut key, _) =
+        rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT).expect("tenant range");
       key.push(b'r');
       key.extend_from_slice(&raw_id.to_be_bytes());
       if fence_li.is_empty() {
@@ -1601,16 +1632,26 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
         cond: WriteCond::None,
       });
       if batch.len() >= 2048 {
-        kv.write_batch(&fence_li, &batch, None).await.expect("seed batch");
+        kv.write_batch(&fence_li, &batch, None)
+          .await
+          .expect("seed batch");
         batch.clear();
       }
     }
     if !batch.is_empty() {
-      kv.write_batch(&fence_li, &batch, None).await.expect("seed tail");
+      kv.write_batch(&fence_li, &batch, None)
+        .await
+        .expect("seed tail");
     }
 
     let store = KvCronStore::new(kv.clone());
-    let active_fire = [(10_001_u64, 720_i64), (10_002, 680), (10_003, 750), (10_004, 710), (10_005, 700)];
+    let active_fire = [
+      (10_001_u64, 720_i64),
+      (10_002, 680),
+      (10_003, 750),
+      (10_004, 710),
+      (10_005, 700),
+    ];
     let mut active_tenants = Vec::with_capacity(active_fire.len());
     for &(tid_raw, fire_sec) in &active_fire {
       let tid = TenantId::new(tid_raw).expect("tid");
@@ -1645,7 +1686,10 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
     // Explicit tenant-scoped store also probes only configured active tenants in O(5).
     let scoped = KvCronStore::with_tenants(kv.clone(), active_tenants);
     let scans_scoped_before = kv.scan_call_cnt();
-    assert_eq!(scoped.next_wake_ms().await.expect("scoped next_wake_ms"), Some(680_000));
+    assert_eq!(
+      scoped.next_wake_ms().await.expect("scoped next_wake_ms"),
+      Some(680_000)
+    );
     let scans_scoped = kv.scan_call_cnt() - scans_scoped_before;
     assert!(
       scans_scoped <= 15,
@@ -1657,8 +1701,8 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
     let mut cold_batch = Vec::with_capacity(200);
     let mut cold_fence = Vec::new();
     for raw_id in 1..=100_u64 {
-      let (mut key, _) = rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT)
-        .expect("tenant range");
+      let (mut key, _) =
+        rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT).expect("tenant range");
       key.push(b'r');
       key.extend_from_slice(&raw_id.to_be_bytes());
       if cold_fence.is_empty() {
@@ -1670,7 +1714,10 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
         cond: WriteCond::None,
       });
     }
-    cold_kv.write_batch(&cold_fence, &cold_batch, None).await.expect("seed cold");
+    cold_kv
+      .write_batch(&cold_fence, &cold_batch, None)
+      .await
+      .expect("seed cold");
     let writer = KvCronStore::new(cold_kv.clone());
     let target_tid = TenantId::new(50).expect("t50");
     let j_prev = JobId::new(u64::MAX - 1).expect("prev job");
@@ -1713,14 +1760,26 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
     }
 
     let cold_reader = KvCronStore::new(cold_kv.clone());
-    assert_eq!(cold_reader.next_wake_ms().await.expect("cold wake"), Some(960_000));
+    assert_eq!(
+      cold_reader.next_wake_ms().await.expect("cold wake"),
+      Some(960_000)
+    );
     let scans_warm_before = cold_kv.scan_call_cnt();
-    assert_eq!(cold_reader.next_wake_ms().await.expect("warm wake"), Some(960_000));
+    assert_eq!(
+      cold_reader.next_wake_ms().await.expect("warm wake"),
+      Some(960_000)
+    );
     assert!(cold_kv.scan_call_cnt() - scans_warm_before <= 4);
 
     // Typed list_run upper boundary isolates u64::MAX - 1 from u64::MAX without raw byte slices.
-    let runs_prev = cold_reader.list_run(target_tid, j_prev, None, 8).await.expect("runs prev");
-    let runs_max = cold_reader.list_run(target_tid, j_max, None, 8).await.expect("runs max");
+    let runs_prev = cold_reader
+      .list_run(target_tid, j_prev, None, 8)
+      .await
+      .expect("runs prev");
+    let runs_max = cold_reader
+      .list_run(target_tid, j_max, None, 8)
+      .await
+      .expect("runs max");
     assert_eq!(runs_prev.len(), 1);
     assert_eq!(runs_prev[0].job_id, j_prev);
     assert_eq!(runs_prev[0].fire_sec, 900);
@@ -1785,12 +1844,7 @@ fn rv8_03_hio_sync_wake_cancellation_epoch_and_zero_lost_wakeup() {
       target.clone(),
       RecordingErrorSink::default(),
     );
-    let mut loop_fut = pin!(sched.run_until(
-      &wake,
-      8,
-      || 120_000,
-      |_| pending::<()>(),
-    ));
+    let mut loop_fut = pin!(sched.run_until(&wake, 8, || 120_000, |_| pending::<()>(),));
     assert!(matches!(loop_fut.as_mut().poll(&mut cx), Poll::Pending));
     // Re-synced epoch 9 via Watch + executed due job at 120s.
     assert_eq!(sched.owner_epoch(), 9);
@@ -1805,5 +1859,380 @@ fn rv8_03_hio_sync_wake_cancellation_epoch_and_zero_lost_wakeup() {
     let stats = res.expect("run_until ok");
     assert_eq!(stats.polled, 1);
     assert_eq!(stats.succeeded, 1);
+  });
+}
+
+#[test]
+fn rv18_03_batch_claim_fenced_does_not_orphan_remaining_tasks() {
+  struct ContendFirstTarget {
+    store: KvCronStore<MemKvStore>,
+    raw_kv: MemKvStore,
+    tenant: TenantId,
+    fired: Rc<RefCell<Vec<u64>>>,
+  }
+
+  impl CronTarget for ContendFirstTarget {
+    async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
+      if job.job_id.get() == 1 {
+        // Simulate another epoch/node completing job 1 mid-flight so our complete_run hits ClaimFenced.
+        let _ = self
+          .store
+          .complete_run(
+            &CronClaim {
+              tenant_id: self.tenant,
+              job_id: job.job_id,
+              fire_sec,
+              owner_node: NodeId::new(2),
+              owner_epoch: Epoch::new(self.raw_kv.epoch().get()),
+              claim_gen: 1,
+              attempt: 1,
+            },
+            200,
+            CronRunStatus::Succeeded,
+            None,
+          )
+          .await;
+      } else {
+        self.fired.borrow_mut().push(job.job_id.get());
+      }
+      Ok(())
+    }
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(2);
+    let store = KvCronStore::new(kv.clone());
+    let tenant = TenantId::new(91).unwrap();
+    for id in 1..=4_u64 {
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(id).unwrap(),
+          tenant_id: tenant,
+          name: Box::from(format!("batch-job-{id}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 200,
+        })
+        .await
+        .unwrap();
+    }
+
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let target = ContendFirstTarget {
+      store: store.clone(),
+      raw_kv: kv.clone(),
+      tenant,
+      fired: Rc::clone(&fired),
+    };
+    let sched = ShardCronSched::new(
+      2,
+      NodeId::new(2),
+      store.clone(),
+      target,
+      RecordingErrorSink::default(),
+    )
+    .with_max_concurrency(2);
+
+    let stats = sched
+      .tick(200, 10)
+      .await
+      .expect("batch continues past single ClaimFenced");
+    assert_eq!(stats.polled, 4);
+    assert_eq!(stats.succeeded, 3);
+    assert_eq!(stats.failed, 0);
+
+    let mut seen = fired.borrow().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![2, 3, 4]);
+
+    // Zero claimed tasks left stranded in Running.
+    for id in 1..=4_u64 {
+      let runs = store
+        .list_run(tenant, JobId::new(id).unwrap(), None, 5)
+        .await
+        .unwrap();
+      assert_eq!(runs.len(), 1);
+      assert_eq!(runs[0].status, CronRunStatus::Succeeded);
+    }
+  });
+}
+
+#[test]
+fn rv18_03_hung_task_times_out_within_lease_without_stalling_batch() {
+  struct HangOneTarget {
+    completed: Rc<RefCell<Vec<u64>>>,
+  }
+
+  impl CronTarget for HangOneTarget {
+    async fn execute(&self, job: &CronJobMeta, _fire_sec: i64) -> CronResult<()> {
+      if job.job_id.get() == 1 {
+        pending::<()>().await;
+        Ok(())
+      } else {
+        self.completed.borrow_mut().push(job.job_id.get());
+        Ok(())
+      }
+    }
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(1);
+    let store = KvCronStore::new(kv.clone());
+    let tenant = TenantId::new(92).unwrap();
+    for id in 1..=2_u64 {
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(id).unwrap(),
+          tenant_id: tenant,
+          name: Box::from(format!("hang-job-{id}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 300,
+        })
+        .await
+        .unwrap();
+    }
+
+    let completed = Rc::new(RefCell::new(Vec::new()));
+    let err_sink = RecordingErrorSink::default();
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      HangOneTarget {
+        completed: Rc::clone(&completed),
+      },
+      err_sink.clone(),
+    )
+    .with_lease_ms(50)
+    .with_max_concurrency(2);
+
+    let start = Instant::now();
+    let stats = sched
+      .tick_with_timeout(300, 8, hio_exec::sleep)
+      .await
+      .expect("timeout cancels hung task without stalling batch");
+    let elapsed = start.elapsed();
+    assert!(
+      elapsed < Duration::from_millis(500),
+      "expected timeout cancellation near lease_ms=50ms, elapsed={elapsed:?}"
+    );
+    assert_eq!(stats.polled, 2);
+    assert_eq!(stats.succeeded, 1);
+    assert_eq!(stats.failed, 1);
+    assert_eq!(completed.borrow().as_slice(), &[2]);
+
+    let hung_runs = store
+      .list_run(tenant, JobId::new(1).unwrap(), None, 5)
+      .await
+      .unwrap();
+    assert_eq!(hung_runs.len(), 1);
+    assert_eq!(hung_runs[0].status, CronRunStatus::Failed);
+    let ok_runs = store
+      .list_run(tenant, JobId::new(2).unwrap(), None, 5)
+      .await
+      .unwrap();
+    assert_eq!(ok_runs.len(), 1);
+    assert_eq!(ok_runs[0].status, CronRunStatus::Succeeded);
+    assert_eq!(err_sink.err_li.borrow().len(), 1);
+    assert_eq!(
+      err_sink.err_li.borrow()[0].err_code.as_ref(),
+      "CRON_EXEC_TIMEOUT"
+    );
+  });
+}
+
+#[test]
+fn rv18_03_cold_restart_avoids_rescan_and_key_locked_isolates_tenant() {
+  #[derive(Clone)]
+  struct TenantLockKvStore {
+    inner: MemKvStore,
+    locked_prefix: Rc<Vec<u8>>,
+    lock_active: Rc<Cell<bool>>,
+  }
+
+  impl KvStore for TenantLockKvStore {
+    type Txn = <MemKvStore as KvStore>::Txn;
+
+    fn epoch(&self) -> Epoch {
+      self.inner.epoch()
+    }
+
+    fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+      self.inner.shard_fence(key)
+    }
+
+    fn get(
+      &self,
+      key: &[u8],
+      read_ts: Option<HlcTs>,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+      self.inner.get(key, read_ts, deadline)
+    }
+
+    fn get_versioned(
+      &self,
+      key: &[u8],
+      read_ts: Option<HlcTs>,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
+      self.inner.get_versioned(key, read_ts, deadline)
+    }
+
+    fn batch_get(
+      &self,
+      key_li: &[&[u8]],
+      read_ts: Option<HlcTs>,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+      self.inner.batch_get(key_li, read_ts, deadline)
+    }
+
+    async fn scan(
+      &self,
+      range: &KeyRange,
+      read_ts: Option<HlcTs>,
+      deadline: Option<DeadlineMs>,
+    ) -> KvResult<Vec<KvPair>> {
+      if self.lock_active.get() && range.start.starts_with(self.locked_prefix.as_slice()) {
+        return Err(KvErr::KeyLocked);
+      }
+      self.inner.scan(range, read_ts, deadline).await
+    }
+
+    fn scan_into(
+      &self,
+      range: &KeyRange,
+      read_ts: Option<HlcTs>,
+      out: &mut KvBatch,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<ScanStatus>> {
+      self.inner.scan_into(range, read_ts, out, deadline)
+    }
+
+    fn write_batch(
+      &self,
+      fence_li: &[ShardFence],
+      item_li: &[WriteItem],
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<HlcTs>> {
+      self.inner.write_batch(fence_li, item_li, deadline)
+    }
+
+    fn delete_range(
+      &self,
+      fence_li: &[ShardFence],
+      start: &[u8],
+      end: &[u8],
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<u64>> {
+      self.inner.delete_range(fence_li, start, end, deadline)
+    }
+
+    fn begin(&self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<Self::Txn>> {
+      self.inner.begin(deadline)
+    }
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(4);
+
+    // Seed 1,000 idle tenants without cron state.
+    let mut batch = Vec::with_capacity(1000);
+    let mut fence_li = Vec::new();
+    for raw_id in 100..=1_099_u64 {
+      let (mut key, _) =
+        rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT).expect("tenant range");
+      key.push(b'r');
+      key.extend_from_slice(&raw_id.to_be_bytes());
+      if fence_li.is_empty() {
+        fence_li.push(kv.shard_fence(&key).expect("fence"));
+      }
+      batch.push(WriteItem {
+        key,
+        op: WriteOp::Put(vec![1]),
+        cond: WriteCond::None,
+      });
+    }
+    kv.write_batch(&fence_li, &batch, None).await.unwrap();
+
+    // Seed 2 active tenants via a setup store, then simulate cold node restart without upsert_job.
+    let setup = KvCronStore::new(kv.clone());
+    let t1 = TenantId::new(2_001).unwrap();
+    let t2 = TenantId::new(2_002).unwrap();
+    for (tid, jid) in [(t1, 1_u64), (t2, 2_u64)] {
+      setup
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(jid).unwrap(),
+          tenant_id: tid,
+          name: Box::from(format!("active-{jid}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 100,
+        })
+        .await
+        .unwrap();
+      let _ = setup
+        .claim_due(CronClaimReq {
+          tenant_id: tid,
+          job_id: JobId::new(jid).unwrap(),
+          fire_sec: 100,
+          next_fire_sec: 160,
+          now_ms: 100_000,
+          lease_ms: 1_000,
+          owner_node: NodeId::new(1),
+          owner_epoch: Epoch::new(4),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    let (t1_run_prefix, _) =
+      rel_table_range(true, &t1.get().to_be_bytes(), sys_table_id::CRON_RUN).unwrap();
+    let lock_active = Rc::new(Cell::new(false));
+    let wrapped = TenantLockKvStore {
+      inner: kv.clone(),
+      locked_prefix: Rc::new(t1_run_prefix),
+      lock_active: Rc::clone(&lock_active),
+    };
+    let restarted = KvCronStore::new(wrapped);
+    assert_eq!(restarted.full_discovery_cnt(), 0);
+
+    for _ in 0..10 {
+      let _ = restarted.poll_due(200, 10).await.unwrap();
+      let _ = restarted.poll_expired_run(90_000, 10).await.unwrap();
+    }
+    assert_eq!(
+      restarted.full_discovery_cnt(),
+      1,
+      "cold restart without local writes must discover colocated tenants only once"
+    );
+
+    // Tenant 1 hits KeyLocked during lease recovery; tenant 2's expired lease must still recover.
+    lock_active.set(true);
+    let recovered = restarted.poll_expired_run(105_000, 10).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].tenant_id, t2);
+    assert_eq!(recovered[0].job_id, JobId::new(2).unwrap());
   });
 }

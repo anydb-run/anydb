@@ -64,7 +64,10 @@ fn resolve_conf_dir_precedence_cli_env_default() {
     resolve_conf_dir(None, Some("   ")),
     PathBuf::from(DEFAULT_CONF_DIR)
   );
-  assert_eq!(resolve_conf_dir(None, None), PathBuf::from(DEFAULT_CONF_DIR));
+  assert_eq!(
+    resolve_conf_dir(None, None),
+    PathBuf::from(DEFAULT_CONF_DIR)
+  );
 }
 
 #[test]
@@ -132,7 +135,10 @@ consensus:
 ";
   assert!(matches!(
     parse_conf_pair(Path::new("/tmp"), bad_node, valid_compact_nt()),
-    Err(ConfigErr::Parse { file: "node.nt", .. })
+    Err(ConfigErr::Parse {
+      file: "node.nt",
+      ..
+    })
   ));
 }
 

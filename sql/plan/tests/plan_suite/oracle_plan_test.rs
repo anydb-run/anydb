@@ -6,7 +6,7 @@ use anydb_plan::{
   AggFunc, BindContext, BoundValue, CatalogSnapshotView, Error as PlanError, IrBinder,
   MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext,
   Slot, StmtKind, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{

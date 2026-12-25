@@ -8,9 +8,7 @@ use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_spi_type::DeadlineMs;
 
 use super::{DdlQueue, ShardLease};
-use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64,
-};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
 
 /// Locally marks one shard busy for the lifetime of an acquisition attempt.
 ///

@@ -200,7 +200,10 @@ impl anydb_spi_cluster::ConsensusDriver for SharedWitnessDriver {
   }
 
   fn committed_slot(&self) -> Option<anydb_spi_cluster::Slot> {
-    self.0.committed_slot().map(|s| anydb_spi_cluster::Slot(s.0))
+    self
+      .0
+      .committed_slot()
+      .map(|s| anydb_spi_cluster::Slot(s.0))
   }
 
   async fn compact_through(
@@ -342,8 +345,12 @@ impl ClusterLeaseHarness {
     obj: FaultObjStore,
     ttl_ms: u64,
     quorum_timeout: Duration,
-  ) -> ShardLeaseClient<FaultObjStore, PlatDriver, HybridCache<FaultObjStore, PlatDriver>, SharedWitnessDriver>
-  {
+  ) -> ShardLeaseClient<
+    FaultObjStore,
+    PlatDriver,
+    HybridCache<FaultObjStore, PlatDriver>,
+    SharedWitnessDriver,
+  > {
     let dir = next_dir(tag);
     self.dirs.push(dir.clone());
     let driver = hio::try_current_driver().expect("active hio driver");
@@ -352,9 +359,15 @@ impl ClusterLeaseHarness {
       .unwrap();
     let cache = HybridCache::new(512 * 1024, disk, obj.clone());
     let mgr = Rc::new(
-      ShardMgr::new(self.members[node_idx], ttl_ms, obj, cache, HotCfg::default())
-        .unwrap()
-        .with_clock_ms(Rc::clone(&self.clock_ms)),
+      ShardMgr::new(
+        self.members[node_idx],
+        ttl_ms,
+        obj,
+        cache,
+        HotCfg::default(),
+      )
+      .unwrap()
+      .with_clock_ms(Rc::clone(&self.clock_ms)),
     );
     ShardLeaseClient::new(mgr, SharedWitnessDriver(Rc::clone(&self.nodes[node_idx])))
       .with_event_notify(self.nodes[node_idx].event_notify())
@@ -414,13 +427,19 @@ impl LeaseTestCtrl for RealLeaseCtrl {
   }
 
   fn advance_ms(&mut self, delta_ms: u64) {
-    self.clock_ms.set(self.clock_ms.get().saturating_add(delta_ms));
+    self
+      .clock_ms
+      .set(self.clock_ms.get().saturating_add(delta_ms));
   }
 
   fn advance_past_ttl(&mut self) {
-    self
-      .clock_ms
-      .set(self.clock_ms.get().saturating_add(self.ttl_ms).saturating_add(100));
+    self.clock_ms.set(
+      self
+        .clock_ms
+        .get()
+        .saturating_add(self.ttl_ms)
+        .saturating_add(100),
+    );
   }
 }
 
@@ -630,7 +649,10 @@ async fn if08_target_offline_suspended_failed_zero_serviceable_and_recovery_read
   let grant1 = c1.acquire(shard).await.unwrap();
   let _ = c2.authoritative_sync_view(shard).await.unwrap();
   let eng1 = c1.shard_mgr().engine(shard, h.clock_ms.get()).unwrap();
-  eng1.put(b"old-k".to_vec(), b"old-v".to_vec()).await.unwrap();
+  eng1
+    .put(b"old-k".to_vec(), b"old-v".to_vec())
+    .await
+    .unwrap();
   eng1.flush_wal().await.unwrap();
   h.clock_ms.set(grant1.expire_ms.0 + 20);
 
@@ -638,7 +660,13 @@ async fn if08_target_offline_suspended_failed_zero_serviceable_and_recovery_read
   h.set_isolated(NodeId(2), true);
   assert_eq!(c2.acquire(shard).await, Err(DriverErr::NoQuorum));
   assert_eq!(c2.published_serviceable_cnt(), 0);
-  let v_c3 = c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable.unwrap();
+  let v_c3 = c3
+    .authoritative_sync_view(shard)
+    .await
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
   assert_eq!(v_c3.owner, grant1.owner);
   assert_eq!(v_c3.epoch, grant1.epoch);
   h.set_isolated(NodeId(2), false);
@@ -670,7 +698,13 @@ async fn if08_target_offline_suspended_failed_zero_serviceable_and_recovery_read
   assert_eq!(c2.published_serviceable_cnt(), 1);
   let eng2 = c2.shard_mgr().engine(shard, h.clock_ms.get()).unwrap();
   assert_eq!(eng2.get(b"old-k").await.unwrap(), Some(b"old-v".to_vec()));
-  let v_c3_after = c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable.unwrap();
+  let v_c3_after = c3
+    .authoritative_sync_view(shard)
+    .await
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
   assert_eq!(v_c3_after.owner, grant2.owner);
   assert_eq!(v_c3_after.epoch, grant2.epoch);
 
@@ -692,7 +726,10 @@ async fn if08_same_node_restart_and_grant_replay_rejection() {
 
   // Replay of superseded grant after renew is rejected.
   let g1_r = c1.renew(g1).await.unwrap();
-  assert!(matches!(c1.renew(g1).await, Err(DriverErr::InvalidInput(_))));
+  assert!(matches!(
+    c1.renew(g1).await,
+    Err(DriverErr::InvalidInput(_))
+  ));
   assert!(g1_r.expire_ms > g1.expire_ms);
 
   // Write durable data under epoch 1.
@@ -798,21 +835,25 @@ async fn if91_online_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   let obj = FaultObjStore::new(MemObjStore::new());
   let mut h = ClusterLeaseHarness::start(3).await;
   let mut c1 = h
-    .make_client("if91-on-n1", 0, obj.clone(), 1_000, Duration::from_millis(500))
+    .make_client(
+      "if91-on-n1",
+      0,
+      obj.clone(),
+      1_000,
+      Duration::from_millis(500),
+    )
     .await;
   let shard = ShardId(81);
   let grant1 = c1.acquire(shard).await.unwrap();
 
-  let n4 = start_standalone_witness(
-    RingNodeId(4),
-    &h.ring_members,
-    CrashableMemLog::new(),
-    true,
-  )
-  .await;
-  n4.try_set_peer_addr(RingNodeId(1), h.nodes[0].local_addr()).unwrap();
-  n4.try_set_peer_addr(RingNodeId(2), h.nodes[1].local_addr()).unwrap();
-  n4.try_set_peer_addr(RingNodeId(3), h.nodes[2].local_addr()).unwrap();
+  let n4 =
+    start_standalone_witness(RingNodeId(4), &h.ring_members, CrashableMemLog::new(), true).await;
+  n4.try_set_peer_addr(RingNodeId(1), h.nodes[0].local_addr())
+    .unwrap();
+  n4.try_set_peer_addr(RingNodeId(2), h.nodes[1].local_addr())
+    .unwrap();
+  n4.try_set_peer_addr(RingNodeId(3), h.nodes[2].local_addr())
+    .unwrap();
   for n in &h.nodes {
     n.add_candidate(RingNodeId(4), n4.local_addr()).unwrap();
   }
@@ -872,7 +913,13 @@ async fn if91_online_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   // 2. Online path: CRC-valid snapshot with corrupt business payload must stop & reject.
   let mut h2 = ClusterLeaseHarness::start(3).await;
   let mut c1_b = h2
-    .make_client("if91-snap-n1", 0, obj.clone(), 1_000, Duration::from_millis(500))
+    .make_client(
+      "if91-snap-n1",
+      0,
+      obj.clone(),
+      1_000,
+      Duration::from_millis(500),
+    )
     .await;
   let c3_b = h2
     .make_client("if91-snap-n3", 2, obj, 1_000, Duration::from_millis(500))
@@ -944,8 +991,16 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   n4.try_set_peer_addr(RingNodeId(2), addrs[1]).unwrap();
   n4.try_set_peer_addr(RingNodeId(3), addrs[2]).unwrap();
 
-  let mgr1 = make_mgr_only("if91-rst-1", NodeId(1), obj.clone(), Rc::clone(&clock_ms), &mut dirs).await;
-  let mut c1 = ShardLeaseClient::from_witness(mgr1, n1).with_quorum_timeout(Duration::from_millis(500));
+  let mgr1 = make_mgr_only(
+    "if91-rst-1",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    &mut dirs,
+  )
+  .await;
+  let mut c1 =
+    ShardLeaseClient::from_witness(mgr1, n1).with_quorum_timeout(Duration::from_millis(500));
   let shard = ShardId(91);
   let grant1 = c1.acquire(shard).await.unwrap();
 
@@ -977,14 +1032,32 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
 
   // Restart node 1 from its durable log and wrap with ShardLeaseClient::from_witness.
   let n1_rst = start_standalone_witness(RingNodeId(1), &members, logs[0].reboot(), false).await;
-  n1_rst.try_set_peer_addr(RingNodeId(2), n2.local_addr()).unwrap();
-  n1_rst.try_set_peer_addr(RingNodeId(4), n4.local_addr()).unwrap();
-  n2.try_set_peer_addr(RingNodeId(1), n1_rst.local_addr()).unwrap();
-  n4.try_set_peer_addr(RingNodeId(1), n1_rst.local_addr()).unwrap();
-  let mgr1_rst = make_mgr_only("if91-rst-1b", NodeId(1), obj.clone(), Rc::clone(&clock_ms), &mut dirs).await;
+  n1_rst
+    .try_set_peer_addr(RingNodeId(2), n2.local_addr())
+    .unwrap();
+  n1_rst
+    .try_set_peer_addr(RingNodeId(4), n4.local_addr())
+    .unwrap();
+  n2.try_set_peer_addr(RingNodeId(1), n1_rst.local_addr())
+    .unwrap();
+  n4.try_set_peer_addr(RingNodeId(1), n1_rst.local_addr())
+    .unwrap();
+  let mgr1_rst = make_mgr_only(
+    "if91-rst-1b",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    &mut dirs,
+  )
+  .await;
   let c1_rst = ShardLeaseClient::from_witness(mgr1_rst, n1_rst)
     .with_quorum_timeout(Duration::from_millis(1_500));
-  let rst_svc = c1_rst.authoritative_view(shard).unwrap().unwrap().serviceable.unwrap();
+  let rst_svc = c1_rst
+    .authoritative_view(shard)
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
   assert_eq!(rst_svc.owner, grant1.owner);
   assert_eq!(rst_svc.epoch, grant1.epoch);
   let rst_sync = c1_rst
@@ -1040,13 +1113,26 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
     .await
     .unwrap();
   let n1_bad = start_standalone_witness(RingNodeId(1), &members, bad_log.reboot(), false).await;
-  n1_bad.try_set_peer_addr(RingNodeId(2), n2.local_addr()).unwrap();
-  n1_bad.try_set_peer_addr(RingNodeId(4), n4.local_addr()).unwrap();
-  n2.try_set_peer_addr(RingNodeId(1), n1_bad.local_addr()).unwrap();
-  n4.try_set_peer_addr(RingNodeId(1), n1_bad.local_addr()).unwrap();
-  let mgr1_bad = make_mgr_only("if91-rst-bad", NodeId(1), obj.clone(), Rc::clone(&clock_ms), &mut dirs).await;
-  let c1_bad =
-    ShardLeaseClient::from_witness(mgr1_bad, n1_bad).with_quorum_timeout(Duration::from_millis(500));
+  n1_bad
+    .try_set_peer_addr(RingNodeId(2), n2.local_addr())
+    .unwrap();
+  n1_bad
+    .try_set_peer_addr(RingNodeId(4), n4.local_addr())
+    .unwrap();
+  n2.try_set_peer_addr(RingNodeId(1), n1_bad.local_addr())
+    .unwrap();
+  n4.try_set_peer_addr(RingNodeId(1), n1_bad.local_addr())
+    .unwrap();
+  let mgr1_bad = make_mgr_only(
+    "if91-rst-bad",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock_ms),
+    &mut dirs,
+  )
+  .await;
+  let c1_bad = ShardLeaseClient::from_witness(mgr1_bad, n1_bad)
+    .with_quorum_timeout(Duration::from_millis(500));
   assert!(c1_bad.authoritative_view(shard).is_err());
   assert!(c1_bad.authoritative_sync_view(shard).await.is_err());
   assert!(c1_bad.compact_log().await.is_err());
@@ -1104,7 +1190,14 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
     .unwrap();
   let n1_bad_snap =
     start_standalone_witness(RingNodeId(1), &members, snap_log.reboot(), false).await;
-  let mgr1_snap = make_mgr_only("if91-rst-snap", NodeId(1), obj, Rc::clone(&clock_ms), &mut dirs).await;
+  let mgr1_snap = make_mgr_only(
+    "if91-rst-snap",
+    NodeId(1),
+    obj,
+    Rc::clone(&clock_ms),
+    &mut dirs,
+  )
+  .await;
   let c1_bad_snap = ShardLeaseClient::from_witness(mgr1_snap, n1_bad_snap)
     .with_quorum_timeout(Duration::from_millis(500));
   assert!(c1_bad_snap.authoritative_view(shard).is_err());
@@ -1171,7 +1264,13 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
   let obj = FaultObjStore::new(MemObjStore::new());
   let mut h = ClusterLeaseHarness::start(3).await;
   let mut c1 = h
-    .make_client("if90-rec-n1", 0, obj.clone(), 1_000, Duration::from_millis(200))
+    .make_client(
+      "if90-rec-n1",
+      0,
+      obj.clone(),
+      1_000,
+      Duration::from_millis(200),
+    )
     .await;
   let mut c2 = h
     .make_client("if90-rec-n2", 1, obj, 1_000, Duration::from_millis(500))
@@ -1217,11 +1316,25 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
     assert!(Instant::now() < dl, "late commit did not replicate");
     sleep(Duration::from_millis(15)).await;
   }
-  let late_view = c2.authoritative_sync_view(shard_a_sync).await.unwrap().unwrap();
+  let late_view = c2
+    .authoritative_sync_view(shard_a_sync)
+    .await
+    .unwrap()
+    .unwrap();
   assert!(late_view.serviceable.unwrap().expire_ms > grant_s1.expire_ms);
-  let c1_view = c1.authoritative_sync_view(shard_a_sync).await.unwrap().unwrap();
-  assert_eq!(c1_view.serviceable.unwrap().owner, late_view.serviceable.unwrap().owner);
-  assert_eq!(c1_view.serviceable.unwrap().epoch, late_view.serviceable.unwrap().epoch);
+  let c1_view = c1
+    .authoritative_sync_view(shard_a_sync)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    c1_view.serviceable.unwrap().owner,
+    late_view.serviceable.unwrap().owner
+  );
+  assert_eq!(
+    c1_view.serviceable.unwrap().epoch,
+    late_view.serviceable.unwrap().epoch
+  );
   assert!(c1_view.serviceable.unwrap().expire_ms > grant_s1.expire_ms);
   assert_eq!(
     c1.shard_mgr().lease(shard_a_sync).unwrap().expire_ms,

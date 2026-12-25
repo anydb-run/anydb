@@ -1,8 +1,7 @@
 //! `hstore` to `json`/`jsonb` conversion functions.
 
 use anydb_plugin_core::{
-  arity_err,
-  datum_str,
+  arity_err, datum_str,
   jsonb::{jsonb_build_object, jsonb_from_json_str, write_datum_json},
   plugin_err,
   sqlstate::SQLSTATE_DATA_EXCEPTION,

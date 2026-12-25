@@ -83,8 +83,8 @@ impl<B, M> PoolCluster<B, M> {
     let st = self.state.borrow();
     let mut codec_opt = st.codec.borrow_mut();
     if codec_opt.is_none() {
-      let initialized =
-        LocalTierCodec::new().map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+      let initialized = LocalTierCodec::new()
+        .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
       *codec_opt = Some(initialized);
     }
     let Some(codec) = codec_opt.as_mut() else {
@@ -301,12 +301,13 @@ impl<B, M> PoolCluster<B, M> {
     snapshot_topology_from(&st, cluster_gen)
   }
 
-  pub(crate) fn snapshot_drives_with_health(
+  pub(crate) fn snapshot_drives_for_read(
     &self,
     pool_idx: usize,
     set_idx: usize,
     now: Instant,
-  ) -> DriveSnapshot<B>
+    min_needed: usize,
+  ) -> (DriveSnapshot<B>, DriveSnapshot<B>)
   where
     B: Clone,
   {
@@ -317,20 +318,40 @@ impl<B, M> PoolCluster<B, M> {
       .iter()
       .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))
       .collect();
-    let mut out = Vec::with_capacity(drives.len());
-    for (ep, online, store) in drives {
-      if !online {
-        out.push((ep, None));
+    let mut online_cnt = 0_usize;
+    let mut active_cnt = 0_usize;
+    let mut active = Vec::with_capacity(drives.len());
+    let mut fallback = Vec::with_capacity(drives.len());
+    let mut skipped_idx = Vec::new();
+    for (idx, (ep, online, store)) in drives.iter().enumerate() {
+      if !*online {
+        active.push((ep.clone(), None));
+        fallback.push((ep.clone(), None));
         continue;
       }
+      online_cnt += 1;
       let skip = st
         .health_map
         .entry(ep.clone())
         .or_default()
         .should_skip(now, &hcfg);
-      out.push((ep, (!skip).then_some(store)));
+      if skip {
+        skipped_idx.push(idx);
+        active.push((ep.clone(), None));
+        fallback.push((ep.clone(), Some(store.clone())));
+      } else {
+        active_cnt += 1;
+        active.push((ep.clone(), Some(store.clone())));
+        fallback.push((ep.clone(), None));
+      }
     }
-    out
+    // Include skipped online CircuitOpen drives immediately when active drives fall below `k`.
+    if active_cnt < min_needed && online_cnt >= min_needed {
+      for idx in skipped_idx {
+        active[idx].1 = fallback[idx].1.take();
+      }
+    }
+    (active, fallback)
   }
 
   pub(crate) fn snapshot_drives_for_write(
@@ -496,7 +517,11 @@ async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolRe
   let encoded = topo.encode();
   let gkey = topo_gen_key(topo.cluster_gen)?;
   match meta
-    .put(&gkey, &encoded, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .put(
+      &gkey,
+      &encoded,
+      PutCond::if_absent().with_codec(CodecKind::Raw),
+    )
     .await
   {
     Ok(_) => {}
@@ -505,7 +530,11 @@ async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolRe
   }
   let head_key = topo_head_key()?;
   meta
-    .put(&head_key, &encoded, PutCond::overwrite().with_codec(CodecKind::Raw))
+    .put(
+      &head_key,
+      &encoded,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
     .await?;
   Ok(())
 }

@@ -117,7 +117,10 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   .expect("seed root tenant");
 
   let ctx = reg_ctx(&session, TenantId::ROOT, 10);
-  assert!(config.register(&engine, &mut txn, &ctx).await.is_err());
+  assert_eq!(
+    config.register(&engine, &mut txn, &ctx).await.unwrap_err(),
+    Error::NotFound
+  );
 
   let bucket_row =
     ensure_bucket_resource(&engine, &mut txn, TenantId::ROOT, "default", "assets", 10)
@@ -188,7 +191,10 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   assert_eq!(tenant_row.updated_ms, 20);
   let mut invalid_cfg = config.clone();
   invalid_cfg.rule_li[0].max_attempts = 0;
-  assert!(invalid_cfg.validate().is_err());
+  assert_eq!(
+    invalid_cfg.validate().unwrap_err(),
+    Error::InvalidArg("max_attempts must be >= 1")
+  );
   let masks: u64 = loaded.iter().fold(0, |acc, r| acc | r.event_mask);
   assert_eq!(
     masks,
@@ -220,7 +226,10 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   .expect("stage");
   assert_eq!(staged, 1);
   assert_eq!(sink.put_li().len(), 1);
-  assert_eq!(emitter.envelope_li()[0].source_path, "s3/assets/certs/a.pem");
+  assert_eq!(
+    emitter.envelope_li()[0].source_path,
+    "s3/assets/certs/a.pem"
+  );
   assert_eq!(emitter.envelope_li()[0].event_kind, "put");
 
   // Non-matching prefix or event kind produces zero staged events.
@@ -339,12 +348,16 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
     tenant_id: TenantId::new(99).expect("t99"),
     ..session.clone()
   };
-  assert!(
+  assert!(matches!(
     config
-      .register(&engine, &mut boundary_txn, &reg_ctx(&wrong_caller, TenantId::ROOT, 40))
-      .await
-      .is_err()
-  );
+      .register(
+        &engine,
+        &mut boundary_txn,
+        &reg_ctx(&wrong_caller, TenantId::ROOT, 40)
+      )
+      .await,
+    Err(Error::Notify(_))
+  ));
   let missing_bucket_cfg = BucketNotificationConfig {
     bucket: "no-such-bucket".to_owned(),
     rule_li: config.rule_li.clone(),
@@ -355,9 +368,16 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
       .await,
     Err(Error::NotFound)
   ));
-  ensure_bucket_resource(&engine, &mut boundary_txn, TenantId::ROOT, "default", "empty-bkt", 41)
-    .await
-    .expect("ensure empty bucket");
+  ensure_bucket_resource(
+    &engine,
+    &mut boundary_txn,
+    TenantId::ROOT,
+    "default",
+    "empty-bkt",
+    41,
+  )
+  .await
+  .expect("ensure empty bucket");
   let empty_rules_cfg = BucketNotificationConfig {
     bucket: "empty-bkt".to_owned(),
     rule_li: Vec::new(),
@@ -383,7 +403,10 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
 async fn collect_tenant_rules<T: RelTxn>(txn: &T, tenant_id: TenantId) -> Vec<TriggerRuleRecord> {
   let shard = ShardKey::from_u64(tenant_id.get());
   let range = RowRange::all_in_shard(shard, 1024);
-  let mut scan = txn.scan(TriggerRuleRecord::TABLE, &range).await.expect("scan");
+  let mut scan = txn
+    .scan(TriggerRuleRecord::TABLE, &range)
+    .await
+    .expect("scan");
   let mut batch = RowBatch::new();
   let mut scratch = RowScratch::new();
   let mut out = Vec::new();
@@ -466,12 +489,17 @@ async fn bucket_notification_rejects_invalid_targets_and_missing_tenant_row() {
         max_depth: 2,
       }],
     };
-    assert!(cfg.validate().is_err(), "validate should reject `{bad_path:?}`");
-    assert!(
+    assert_eq!(
+      cfg.validate().unwrap_err(),
+      Error::InvalidArg("invalid notification target function path"),
+      "validate should reject `{bad_path:?}`"
+    );
+    assert_eq!(
       cfg
         .register(&engine, &mut txn, &reg_ctx(&session, t2, 20))
         .await
-        .is_err(),
+        .unwrap_err(),
+      Error::InvalidArg("invalid notification target function path"),
       "register should reject `{bad_path:?}`"
     );
   }
@@ -629,7 +657,12 @@ async fn bucket_notification_register_replaces_and_clears_idempotently() {
   txn2.commit().await.expect("commit v2");
 
   let read_txn = engine
-    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .begin(
+      t1,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TriggerRuleRecord::TABLE,
+    )
     .await
     .expect("read v2");
   let rules_v2 = collect_tenant_rules(&read_txn, t1).await;
@@ -643,10 +676,15 @@ async fn bucket_notification_register_replaces_and_clears_idempotently() {
       "s3/assets/archive/*#delete",
     ]
   );
-  let tenant_v2 = TenantRow::get(&read_txn, &TenantRowKey { tenant_id: t1.get() })
-    .await
-    .expect("get tenant")
-    .expect("tenant");
+  let tenant_v2 = TenantRow::get(
+    &read_txn,
+    &TenantRowKey {
+      tenant_id: t1.get(),
+    },
+  )
+  .await
+  .expect("get tenant")
+  .expect("tenant");
   assert_eq!(tenant_v2.epoch, 4);
   assert_eq!(tenant_v2.updated_ms, 30);
   assert_eq!(tenant_v2.has_local_rule_mask, pg_mask | s3_mask);
@@ -668,15 +706,25 @@ async fn bucket_notification_register_replaces_and_clears_idempotently() {
   txn3.commit().await.expect("commit v3");
 
   let read_txn3 = engine
-    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .begin(
+      t1,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TriggerRuleRecord::TABLE,
+    )
     .await
     .expect("read v3");
   let rules_v3 = collect_tenant_rules(&read_txn3, t1).await;
   assert_eq!(rules_v3.len(), 2);
-  let tenant_v3 = TenantRow::get(&read_txn3, &TenantRowKey { tenant_id: t1.get() })
-    .await
-    .expect("get tenant v3")
-    .expect("tenant v3");
+  let tenant_v3 = TenantRow::get(
+    &read_txn3,
+    &TenantRowKey {
+      tenant_id: t1.get(),
+    },
+  )
+  .await
+  .expect("get tenant v3")
+  .expect("tenant v3");
   assert_eq!(tenant_v3.epoch, 5);
   assert_eq!(tenant_v3.updated_ms, 40);
   assert_eq!(tenant_v3.has_local_rule_mask, pg_mask | s3_mask);
@@ -709,18 +757,261 @@ async fn bucket_notification_register_replaces_and_clears_idempotently() {
   txn4.commit().await.expect("commit v4");
 
   let read_txn4 = engine
-    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .begin(
+      t1,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TriggerRuleRecord::TABLE,
+    )
     .await
     .expect("read v4");
   let rules_v4 = collect_tenant_rules(&read_txn4, t1).await;
   assert_eq!(rules_v4.len(), 1);
   assert_eq!(rules_v4[0].source_prefix, "pg/db#write");
-  let tenant_v4 = TenantRow::get(&read_txn4, &TenantRowKey { tenant_id: t1.get() })
-    .await
-    .expect("get tenant v4")
-    .expect("tenant v4");
+  let tenant_v4 = TenantRow::get(
+    &read_txn4,
+    &TenantRowKey {
+      tenant_id: t1.get(),
+    },
+  )
+  .await
+  .expect("get tenant v4")
+  .expect("tenant v4");
   assert_eq!(tenant_v4.epoch, 6);
   assert_eq!(tenant_v4.updated_ms, 50);
   assert_eq!(tenant_v4.has_local_rule_mask, pg_mask);
   read_txn4.rollback().await.expect("rollback read v4");
+}
+
+#[hio::test]
+async fn bucket_notification_register_uses_tenant_index_and_batches_auto_id() {
+  use std::cell::{Cell, RefCell};
+
+  use anydb_spi_rel::{Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex};
+  use anydb_spi_type::{ColId, Datum, IndexId, TableId};
+
+  struct CountingEngine<'a> {
+    inner: &'a KvRelEngine<MemKvStore>,
+    trigger_lookup_calls: Cell<usize>,
+    trigger_lookup_handles: Cell<usize>,
+    fetch_range_calls: Cell<usize>,
+    fetch_range_budgets: RefCell<Vec<u32>>,
+  }
+
+  impl RelIndex for CountingEngine<'_> {
+    async fn lookup<T: RelTxn>(
+      &self,
+      txn: &T,
+      table: TableId,
+      index: IndexId,
+      key_li: &[Datum<'_>],
+    ) -> Result<Vec<Handle>, RelErr> {
+      let handles = self.inner.lookup(txn, table, index, key_li).await?;
+      if table == TriggerRuleRecord::TABLE {
+        self
+          .trigger_lookup_calls
+          .set(self.trigger_lookup_calls.get() + 1);
+        self
+          .trigger_lookup_handles
+          .set(self.trigger_lookup_handles.get() + handles.len());
+      }
+      Ok(handles)
+    }
+
+    async fn range<T: RelTxn>(
+      &self,
+      txn: &T,
+      table: TableId,
+      index: IndexId,
+      range: &IndexRange,
+    ) -> Result<Vec<Handle>, RelErr> {
+      self.inner.range(txn, table, index, range).await
+    }
+  }
+
+  impl RelAutoId for CountingEngine<'_> {
+    async fn fetch_range<T: RelTxn>(
+      &self,
+      txn: &mut T,
+      table: TableId,
+      col: ColId,
+      budget: u32,
+    ) -> Result<IdRange, RelErr> {
+      if table == TriggerRuleRecord::TABLE {
+        self.fetch_range_calls.set(self.fetch_range_calls.get() + 1);
+        self.fetch_range_budgets.borrow_mut().push(budget);
+      }
+      self.inner.fetch_range(txn, table, col, budget).await
+    }
+  }
+
+  let kv = MemKvStore::new();
+  let engine = KvRelEngine::new(kv.clone());
+  for schema in [&TENANT_SCHEMA, &RESOURCE_SCHEMA, &TRIGGER_RULE_SCHEMA] {
+    engine.register_static_table(schema);
+    engine.register_table(schema_to_table_meta(schema));
+  }
+  let owner = TenantId::new(7).expect("owner");
+  let s3_mask = EngineMask::one(EngineId::S3).expect("s3 mask").raw();
+  let session = AuthSession {
+    tenant_id: owner,
+    principal_id: PrincipalId::new(1).expect("principal"),
+    engine_id: EngineId::S3,
+    cap_mask: CapMask::ALL,
+    trigger_ctx: TriggerCtx::new(0),
+    is_system: false,
+  };
+
+  let mut seed_txn = engine
+    .begin(
+      owner,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TriggerRuleRecord::TABLE,
+    )
+    .await
+    .expect("seed txn");
+  TenantRow::put(
+    &mut seed_txn,
+    &TenantRow {
+      tenant_id: owner.get(),
+      parent_id: TenantId::ROOT.get(),
+      name: "owner".to_owned(),
+      engine_mask: EngineMask::ALL.raw(),
+      epoch: 1,
+      created_ms: 10,
+      updated_ms: 10,
+      ..TenantRow::default()
+    },
+  )
+  .await
+  .expect("seed owner");
+  ensure_bucket_resource(&engine, &mut seed_txn, owner, "default", "media", 10)
+    .await
+    .expect("seed bucket");
+
+  // Seed 500 rules for other tenants plus 3 rules for `owner` (including 1 disabled rule).
+  for i in 0..500_u64 {
+    let other_tid = 100 + i;
+    TriggerRuleRecord::put(
+      &mut seed_txn,
+      &TriggerRuleRecord {
+        rule_id: 10_000 + i,
+        tenant_id: other_tid,
+        scope: EventScope::SelfOnly as u8,
+        engine_mask: s3_mask,
+        source_prefix: format!("s3/media/other-{i}/*#put"),
+        event_mask: EVENT_MASK_PUT,
+        target_path: "ops/other".to_owned(),
+        max_depth: 2,
+        timeout_ms: 5_000,
+        max_attempts: 2,
+        base_backoff_ms: 50,
+        enabled: true,
+        created_ms: 10,
+      },
+    )
+    .await
+    .expect("seed other rule");
+  }
+  for (idx, enabled) in [(1_u64, true), (2_u64, true), (3_u64, false)] {
+    TriggerRuleRecord::put(
+      &mut seed_txn,
+      &TriggerRuleRecord {
+        rule_id: idx,
+        tenant_id: owner.get(),
+        scope: EventScope::SelfOnly as u8,
+        engine_mask: s3_mask,
+        source_prefix: format!("s3/media/old-{idx}/*#put"),
+        event_mask: EVENT_MASK_PUT,
+        target_path: "ops/old".to_owned(),
+        max_depth: 2,
+        timeout_ms: 5_000,
+        max_attempts: 2,
+        base_backoff_ms: 50,
+        enabled,
+        created_ms: 10,
+      },
+    )
+    .await
+    .expect("seed owner rule");
+  }
+  seed_txn.commit().await.expect("commit seed");
+
+  let cfg = BucketNotificationConfig {
+    bucket: "media".to_owned(),
+    rule_li: vec![
+      BucketNotificationRule {
+        id: "r1".to_owned(),
+        prefix: "img/".to_owned(),
+        event_li: vec![
+          EVENT_OBJECT_CREATED.to_owned(),
+          EVENT_OBJECT_REMOVED_DELETE.to_owned(),
+        ],
+        target_fn_path: "/ops/img".to_owned(),
+        max_attempts: 3,
+        base_backoff_ms: 100,
+        max_depth: 2,
+      },
+      BucketNotificationRule {
+        id: "r2".to_owned(),
+        prefix: "vid/".to_owned(),
+        event_li: vec![EVENT_OBJECT_CREATED_PUT.to_owned()],
+        target_fn_path: "/ops/vid".to_owned(),
+        max_attempts: 3,
+        base_backoff_ms: 100,
+        max_depth: 2,
+      },
+    ],
+  };
+
+  let mut txn = engine
+    .begin(
+      owner,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TriggerRuleRecord::TABLE,
+    )
+    .await
+    .expect("reg txn");
+  let scans_before = kv.scan_limit_li().len();
+  let counting_rel = CountingEngine {
+    inner: &engine,
+    trigger_lookup_calls: Cell::new(0),
+    trigger_lookup_handles: Cell::new(0),
+    fetch_range_calls: Cell::new(0),
+    fetch_range_budgets: RefCell::new(Vec::new()),
+  };
+
+  let registered = cfg
+    .register(&counting_rel, &mut txn, &reg_ctx(&session, owner, 30))
+    .await
+    .expect("register indexed");
+  let new_scan_limits = kv.scan_limit_li()[scans_before..].to_vec();
+  assert_eq!(registered.len(), 4);
+  assert_eq!(
+    counting_rel.trigger_lookup_calls.get(),
+    2,
+    "must look up owner rules via idx_trigger_rule_tenant_enabled (true/false)"
+  );
+  assert!(
+    counting_rel.trigger_lookup_handles.get() <= 10,
+    "expected O(owner_rules) index handles, got {}",
+    counting_rel.trigger_lookup_handles.get()
+  );
+  assert_eq!(counting_rel.trigger_lookup_handles.get(), 3);
+  assert!(
+    !new_scan_limits.contains(&1024),
+    "must not issue RULE_SCAN_PAGE (1024) full-shard scan: {new_scan_limits:?}"
+  );
+  assert_eq!(
+    counting_rel.fetch_range_calls.get(),
+    1,
+    "expected single batched fetch_range for 4 expanded rules"
+  );
+  assert_eq!(*counting_rel.fetch_range_budgets.borrow(), vec![4]);
+  for w in registered.windows(2) {
+    assert_eq!(w[1].rule_id, w[0].rule_id + 1);
+  }
+  txn.commit().await.expect("commit reg");
 }

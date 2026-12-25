@@ -236,11 +236,13 @@ impl<B: KvStore> Catalog<B> {
         .into_iter()
         .map(|pair| CatalogMutation::delete(&pair.key))
         .collect();
-      mutation_li.push(CatalogMutation::lock(fence_key).with_cond(if expect_present {
-        WriteCond::IfPresent
-      } else {
-        WriteCond::IfAbsent
-      }));
+      mutation_li.push(
+        CatalogMutation::lock(fence_key).with_cond(if expect_present {
+          WriteCond::IfPresent
+        } else {
+          WriteCond::IfAbsent
+        }),
+      );
       match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => attempt = 0,
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {

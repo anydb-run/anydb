@@ -10,10 +10,10 @@ use std::error::Error as StdError;
 
 use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget};
 use anydb_partition::{
-  BoundValue, DetachPhase, DetachPoll, PartBound, PartPred, PartValue, Partition,
-  PartitionDirectory, PartitionMeta, PartitionScheme, PartitionState, PartitionStrategy,
-  Result as PartResult, SchemeCfg, TierPlacement, begin_detach, drop_partition, hash_remainder,
-  partition_state, poll_detach,
+  BoundValue, DetachPhase, DetachPoll, Error as PartError, PartBound, PartPred, PartValue,
+  Partition, PartitionDirectory, PartitionMeta, PartitionScheme, PartitionState,
+  PartitionStrategy, Result as PartResult, SchemeCfg, TierPlacement, begin_detach, drop_partition,
+  hash_remainder, partition_state, poll_detach,
 };
 use fixture::{
   default_part, hash_part, hash_scheme, hot, list_part, list_scheme, range_part, range_scheme,
@@ -143,21 +143,36 @@ fn list_and_hash_routing_are_exact() -> TestResult {
     201 + i64::from(remainder)
   );
   assert!(
-    hash_scheme(vec![hash_part("a", 1, 1, 0, 0)], 0).is_err(),
+    matches!(
+      hash_scheme(vec![hash_part("a", 1, 1, 0, 0)], 0),
+      Err(PartError::HashRemainderOutOfRange {
+        modulus: 0,
+        remainder: 0
+      })
+    ),
     "a zero modulus is rejected before it can reach the remainder"
   );
   assert!(
-    hash_scheme(vec![default_part("d", 9, 99)], 4).is_err(),
+    matches!(
+      hash_scheme(vec![default_part("d", 9, 99)], 4),
+      Err(PartError::InvalidBound(_))
+    ),
     "hash partitioning has no default partition"
   );
-  assert!(
+  assert!(matches!(
     hash_scheme(
       vec![hash_part("a", 1, 1, 4, 0), hash_part("b", 2, 2, 4, 0)],
       4
-    )
-    .is_err()
-  );
-  assert!(hash_scheme(vec![hash_part("a", 1, 1, 8, 0)], 4).is_err());
+    ),
+    Err(PartError::PartitionOverlap { .. })
+  ));
+  assert!(matches!(
+    hash_scheme(vec![hash_part("a", 1, 1, 8, 0)], 4),
+    Err(PartError::HashModulusMismatch {
+      expected: 4,
+      actual: 8
+    })
+  ));
   Ok(())
 }
 
@@ -210,7 +225,10 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   let mut dir =
     PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)], true)?);
   let overlap = range_part("bad", 12, 102, 5, 15);
-  assert!(dir.validate_attach(&[], &overlap).is_err());
+  assert!(matches!(
+    dir.validate_attach(&[], &overlap),
+    Err(PartError::PartitionOverlap { .. })
+  ));
 
   let mut host = MemHost::new();
   set_matching(&mut host, 9_999, vec![vec![val(50)]]);
@@ -234,7 +252,10 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   set_matching(&mut host, 7_777, Vec::new());
   block_on(dir.create_default(&mut host, &[], default, TimeoutBudget::empty()))?;
   let second = default_part("second", 100, 7_778);
-  assert!(block_on(dir.create_default(&mut host, &[], second, TimeoutBudget::empty())).is_err());
+  assert!(matches!(
+    block_on(dir.create_default(&mut host, &[], second, TimeoutBudget::empty())),
+    Err(PartError::DuplicateDefault(_))
+  ));
   Ok(())
 }
 
@@ -442,7 +463,10 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
     "only leaf physical tables of the dropped sub-tree are queued"
   );
   assert!(
-    dir.route(&[vec![val(50)], vec![val(1)]]).is_err(),
+    matches!(
+      dir.route(&[vec![val(50)], vec![val(1)]]),
+      Err(PartError::NoPartitionForRow(_))
+    ),
     "a dropped sub-tree is removed from routing"
   );
 
@@ -557,7 +581,10 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
     "the parent and both leaves each report an active transaction"
   );
   assert!(
-    dir.route(&[vec![val(50)], vec![val(1)]]).is_err(),
+    matches!(
+      dir.route(&[vec![val(50)], vec![val(1)]]),
+      Err(PartError::NotAttached(_))
+    ),
     "a draining parent rejects writes to its whole subtree"
   );
   host.drain_cnt.set(0);

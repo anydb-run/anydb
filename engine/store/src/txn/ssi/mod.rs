@@ -572,7 +572,10 @@ impl<B: KvStore> SqlTxn<B> {
               return Err(err.into());
             }
           };
-          if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+          if !fence_li
+            .iter()
+            .any(|existing| existing.shard == fence.shard)
+          {
             fence_li.push(fence);
           }
           if let Err(err) = gc_txn.delete(key.clone()) {

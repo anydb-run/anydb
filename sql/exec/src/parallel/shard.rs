@@ -1,11 +1,7 @@
 //! Balanced row-index sharding for cross-core parallel operators.
 
 /// Splits `row_cnt` rows into balanced contiguous shard row-index lists.
-pub(crate) fn shard_row_li(
-  row_cnt: usize,
-  shard_cnt: usize,
-  out_li: &mut [Vec<usize>],
-) {
+pub(crate) fn shard_row_li(row_cnt: usize, shard_cnt: usize, out_li: &mut [Vec<usize>]) {
   for rows in out_li.iter_mut() {
     rows.clear();
   }

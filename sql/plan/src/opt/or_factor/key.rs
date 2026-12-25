@@ -4,11 +4,8 @@ use core::ops::Range;
 
 use anydb_expr::{ExprId, ExprNode, FuncId};
 
-use crate::{
-  ir::{BoundValue, PlanRef, Slot},
-};
-
 use super::MAX_EXPR_DEPTH;
+use crate::ir::{BoundValue, PlanRef, Slot};
 
 /// Structural equality over plan expressions via canonical keys.
 pub(super) fn expr_equal(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {

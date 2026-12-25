@@ -316,7 +316,9 @@ fn remap_column(node_li: &mut [ExprNode], col_id_li: &[ColId]) -> Result<Vec<Col
       None => {
         let col_id = ColId::new(*col_raw);
         if !col_id_li.contains(&col_id) {
-          return Err(Error::InvalidSpec("expression references an unavailable column"));
+          return Err(Error::InvalidSpec(
+            "expression references an unavailable column",
+          ));
         }
         let mapped = u32::try_from(slot_col_li.len()).map_err(|_| Error::IdOverflow)?;
         slot_col_li.push(col_id);

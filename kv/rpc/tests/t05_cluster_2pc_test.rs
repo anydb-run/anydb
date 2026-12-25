@@ -133,10 +133,7 @@ struct NodeStack {
   srv_task: JoinHandle<()>,
 }
 
-async fn total_durable_intents(
-  nodes: &[NodeStack],
-  now_ms: u64,
-) -> usize {
+async fn total_durable_intents(nodes: &[NodeStack], now_ms: u64) -> usize {
   let mut total = 0_usize;
   for n in nodes {
     for sid in 0..u64::from(SHARD_CNT) {
@@ -208,11 +205,7 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
     )
     .with_quorum_timeout(Duration::from_millis(80));
     lease_clients.push(lease_cli);
-    let store = ShardKvStore::with_clock(
-      Rc::clone(&mgr),
-      Rc::clone(&hlc),
-      Rc::clone(&now_cell),
-    );
+    let store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&now_cell));
     let ep = PlainEndpoint::bind(
       current_net_core(),
       loopback(),
@@ -287,7 +280,8 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
   }
 
   // 1. Single-bucket local fast path: 0 remote RPCs!
-  let coord_local = ClusterTxnCoord::new(Rc::clone(&client1), Rc::clone(&hlc), Rc::clone(&now_cell));
+  let coord_local =
+    ClusterTxnCoord::new(Rc::clone(&client1), Rc::clone(&hlc), Rc::clone(&now_cell));
   let remote_before = client1.remote_rpc_cnt();
   let local_target = client1.route_key(&k_local, now_cell.get()).unwrap();
   coord_local
@@ -358,13 +352,10 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
         .await
         .unwrap();
 
-      let coord_doomed = ClusterTxnCoord::new(
-        Rc::clone(&client1),
-        Rc::clone(&hlc),
-        Rc::clone(&now_cell),
-      )
-      .with_lock_ttl_ms(100)
-      .with_next_txn_id(next_txn_id);
+      let coord_doomed =
+        ClusterTxnCoord::new(Rc::clone(&client1), Rc::clone(&hlc), Rc::clone(&now_cell))
+          .with_lock_ttl_ms(100)
+          .with_next_txn_id(next_txn_id);
       next_txn_id += 1;
 
       let fence_li = [&k_primary, &k_sec1, &k_sec2]
@@ -450,11 +441,8 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
       now_cell.set(now_cell.get() + 200);
 
       // Replacement coordinator on Node 2 resolves reads across all 3 keys.
-      let coord_rec = ClusterTxnCoord::new(
-        Rc::clone(&client2),
-        Rc::clone(&hlc),
-        Rc::clone(&now_cell),
-      );
+      let coord_rec =
+        ClusterTxnCoord::new(Rc::clone(&client2), Rc::clone(&hlc), Rc::clone(&now_cell));
       let read_ts = hlc.now().unwrap();
       let got_p = coord_rec.get_at(&k_primary, read_ts).await.unwrap();
       let got_s1 = coord_rec.get_at(&k_sec1, read_ts).await.unwrap();

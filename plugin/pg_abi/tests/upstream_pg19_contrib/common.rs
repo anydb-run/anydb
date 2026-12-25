@@ -18,12 +18,7 @@ use anydb_pg_abi::{
 };
 use anydb_plugin_core::{InstalledExtension, PluginFuncDef, PluginRegistry};
 use anydb_spi_plugin::{
-  PluginErr,
-  PluginHost,
-  PluginResult as SpiResult,
-  PluginScope,
-  PluginSqlResult,
-  PluginSqlRow,
+  PluginErr, PluginHost, PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow,
   PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};

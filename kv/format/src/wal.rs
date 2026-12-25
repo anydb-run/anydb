@@ -218,7 +218,10 @@ pub fn encode_wal_batch(records: &[WalRecord], codec: CompressionKind) -> Format
 }
 
 /// Encodes a non-empty batch of borrowed `(seq, op_li)` entries as one compressed WAL frame.
-pub fn encode_wal_batch_ref(records: &[(u64, &[WalOp])], codec: CompressionKind) -> FormatResult<Vec<u8>> {
+pub fn encode_wal_batch_ref(
+  records: &[(u64, &[WalOp])],
+  codec: CompressionKind,
+) -> FormatResult<Vec<u8>> {
   if records.is_empty() {
     return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
   }

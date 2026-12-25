@@ -229,10 +229,7 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
       w.commit().await?;
 
       let scoped = cluster.scoped_by_name("anydb")?;
-      let good_raw = scoped
-        .get(&key, None, None)
-        .await?
-        .ok_or("missing row")?;
+      let good_raw = scoped.get(&key, None, None).await?.ok_or("missing row")?;
       let truncated = good_raw[..good_raw.len() - 1].to_vec();
       let mut flipped = good_raw.clone();
       let flip_pos = flipped.len() - 10;

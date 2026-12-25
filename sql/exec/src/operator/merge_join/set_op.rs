@@ -147,130 +147,80 @@ impl<B: KvStore> SetOpExec<B> {
     let total_input_byte = left_byte.saturating_add(right_byte);
     let width = self.out_ty.len();
     let key_li: Vec<usize> = (0..width).collect();
-    let mut seen: HashSet<Vec<u8>> = HashSet::default();
+    let mut key_buf = Vec::new();
+    let mut table = SetOpKeyTable::default();
     let mut seen_byte = 0usize;
-    let mut out_byte = 0usize;
-    let mut out = Vec::new();
+    let mut keep_left = vec![0_u64; left_row_li.len().div_ceil(64)];
+    let mut keep_right = if self.kind == SetOpKind::Union {
+      vec![0_u64; right_row_li.len().div_ceil(64)]
+    } else {
+      Vec::new()
+    };
     let mut spill_needed = false;
-    match self.kind {
-      SetOpKind::Union => {
-        for (idx, row) in left_row_li.iter().chain(right_row_li.iter()).enumerate() {
-          ctx.tick(idx)?;
-          let key = row_key(row, &key_li)?;
-          let key_cost = distinct_key_byte(key.len());
-          let row_byte = row_work_mem_byte(row);
-          if self.all {
-            let next_byte = total_input_byte
-              .saturating_add(out_byte)
-              .saturating_add(row_byte);
-            if next_byte > budget || mem_guard.grow(row_byte).is_err() {
-              spill_needed = true;
-              break;
-            }
-            out_byte = out_byte.saturating_add(row_byte);
-            out.push(row.clone());
-          } else if seen.insert(key) {
-            seen_byte = seen_byte.saturating_add(key_cost);
-            let next_byte = total_input_byte
-              .saturating_add(seen_byte)
-              .saturating_add(out_byte)
-              .saturating_add(row_byte);
-            if next_byte > budget
-              || mem_guard.grow(key_cost).is_err()
-              || mem_guard.grow(row_byte).is_err()
-            {
-              spill_needed = true;
-              break;
-            }
-            out_byte = out_byte.saturating_add(row_byte);
-            out.push(row.clone());
-          }
-        }
-      }
-      SetOpKind::Intersect | SetOpKind::Except => {
-        let mut right_cnt: HashMap<Vec<u8>, usize> = HashMap::default();
-        for (idx, row) in right_row_li.iter().enumerate() {
-          ctx.tick(idx)?;
-          let key = row_key(row, &key_li)?;
-          let key_cost = setop_cnt_key_byte(key.len());
-          match right_cnt.get_mut(&key) {
-            Some(cnt) => *cnt = cnt.saturating_add(1),
-            None => {
-              seen_byte = seen_byte.saturating_add(key_cost);
-              if total_input_byte.saturating_add(seen_byte) > budget
-                || mem_guard.grow(key_cost).is_err()
-              {
-                spill_needed = true;
-                break;
-              }
-              right_cnt.insert(key, 1);
-            }
-          }
-        }
-        if !spill_needed {
-          for (idx, row) in left_row_li.iter().enumerate() {
-            ctx.tick(idx)?;
-            let key = row_key(row, &key_li)?;
-            let row_byte = row_work_mem_byte(row);
-            let distinct_key = if self.all {
-              0
-            } else {
-              distinct_key_byte(key.len())
-            };
-            let mut emit = false;
-            if self.kind == SetOpKind::Intersect {
-              if self.all {
-                if let Some(cnt) = right_cnt.get_mut(&key)
-                  && *cnt > 0
-                {
-                  *cnt -= 1;
-                  emit = true;
-                }
-              } else if right_cnt.contains_key(&key) && !seen.contains(key.as_slice()) {
-                emit = true;
-              }
-            } else if self.all {
-              if let Some(cnt) = right_cnt.get_mut(&key)
-                && *cnt > 0
-              {
-                *cnt -= 1;
-                continue;
-              }
-              emit = true;
-            } else if !right_cnt.contains_key(&key) && !seen.contains(key.as_slice()) {
-              emit = true;
-            }
-            if !emit {
-              continue;
-            }
-            let next_seen = seen_byte.saturating_add(distinct_key);
-            let next_byte = total_input_byte
-              .saturating_add(next_seen)
-              .saturating_add(out_byte)
-              .saturating_add(row_byte);
-            if next_byte > budget
-              || mem_guard.grow(distinct_key).is_err()
-              || mem_guard.grow(row_byte).is_err()
-            {
-              spill_needed = true;
-              break;
-            }
-            if distinct_key != 0 {
-              seen_byte = next_seen;
-              seen.insert(key);
-            }
-            out_byte = out_byte.saturating_add(row_byte);
-            out.push(row.clone());
+
+    if self.kind != SetOpKind::Union {
+      for (idx, row) in right_row_li.iter().enumerate() {
+        ctx.tick(idx)?;
+        encode_row_key_into(row, &key_li, &mut key_buf)?;
+        let cost = table.insert_right(&key_buf)?;
+        if cost > 0 {
+          seen_byte = seen_byte.saturating_add(cost);
+          if total_input_byte.saturating_add(seen_byte) > budget
+            || mem_guard.grow(cost).is_err()
+          {
+            spill_needed = true;
+            break;
           }
         }
       }
     }
+
+    if !spill_needed {
+      for (idx, row) in left_row_li.iter().enumerate() {
+        ctx.tick(idx)?;
+        encode_row_key_into(row, &key_li, &mut key_buf)?;
+        let (emit, cost) = table.probe_left(self.kind, self.all, &key_buf)?;
+        if emit {
+          if cost > 0 {
+            seen_byte = seen_byte.saturating_add(cost);
+            if total_input_byte.saturating_add(seen_byte) > budget
+              || mem_guard.grow(cost).is_err()
+            {
+              spill_needed = true;
+              break;
+            }
+          }
+          keep_left[idx / 64] |= 1_u64 << (idx % 64);
+        }
+      }
+    }
+
+    if !spill_needed && self.kind == SetOpKind::Union && !self.all {
+      for (idx, row) in right_row_li.iter().enumerate() {
+        ctx.tick(idx)?;
+        encode_row_key_into(row, &key_li, &mut key_buf)?;
+        let (emit, cost) = table.probe_left(SetOpKind::Union, false, &key_buf)?;
+        if emit {
+          if cost > 0 {
+            seen_byte = seen_byte.saturating_add(cost);
+            if total_input_byte.saturating_add(seen_byte) > budget
+              || mem_guard.grow(cost).is_err()
+            {
+              spill_needed = true;
+              break;
+            }
+          }
+          keep_right[idx / 64] |= 1_u64 << (idx % 64);
+        }
+      }
+    }
+
     if spill_needed {
       if !self.can_spill(ctx) {
         return Err(Error::WorkMemExceeded);
       }
-      drop(seen);
-      drop(out);
+      drop(table);
+      drop(key_buf);
       drop(mem_guard);
       return self
         .start_spill(
@@ -285,6 +235,21 @@ impl<B: KvStore> SetOpExec<B> {
           ctx,
         )
         .await;
+    }
+
+    drop(table);
+    let mut out = Vec::with_capacity(left_row_li.len());
+    for (idx, row) in left_row_li.into_iter().enumerate() {
+      if keep_left[idx / 64] & (1_u64 << (idx % 64)) != 0 {
+        out.push(row);
+      }
+    }
+    if self.kind == SetOpKind::Union && !self.all {
+      for (idx, row) in right_row_li.into_iter().enumerate() {
+        if keep_right[idx / 64] & (1_u64 << (idx % 64)) != 0 {
+          out.push(row);
+        }
+      }
     }
     self.output_li = out;
     self.initialized = true;

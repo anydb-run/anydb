@@ -11,7 +11,9 @@ use std::{
 };
 
 use anydb_cluster_route::{ClusterRouter, RouteErr};
-use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set};
+use anydb_cluster_topo::{
+  OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
+};
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{DeadlineMs, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId, TopoVer};
 
@@ -76,7 +78,9 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
       DeadlineMs(20),
       3,
       |target| {
-        sync_seen.borrow_mut().push((target.owner, target.shard_epoch));
+        sync_seen
+          .borrow_mut()
+          .push((target.owner, target.shard_epoch));
         let step = sync_calls.get();
         sync_calls.set(step + 1);
         match step {
@@ -171,7 +175,10 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
 
   assert_eq!(sync_out, final_owner);
   assert_eq!(async_out, sync_out);
-  assert_eq!(async_seen.borrow().as_slice(), sync_seen.borrow().as_slice());
+  assert_eq!(
+    async_seen.borrow().as_slice(),
+    sync_seen.borrow().as_slice()
+  );
   assert_eq!(async_calls.get(), sync_calls.get());
   assert_eq!(async_refreshed.get(), sync_refreshed.get());
 

@@ -130,15 +130,7 @@ impl TestStore {
   }
 
   fn unshift_ts(&self, read_ts: Option<HlcTs>) -> Option<HlcTs> {
-    read_ts.map(|ts| {
-      self
-        .ctrl
-        .ts_map
-        .borrow()
-        .get(&ts)
-        .copied()
-        .unwrap_or(ts)
-    })
+    read_ts.map(|ts| self.ctrl.ts_map.borrow().get(&ts).copied().unwrap_or(ts))
   }
 }
 
@@ -222,7 +214,11 @@ impl KvTxn for TestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.ctrl.commit_cnt.set(self.ctrl.commit_cnt.get() + 1);
     let injected = self.ctrl.injected_commit_err.borrow_mut().take();
     if let Some(err) = injected {
@@ -338,7 +334,10 @@ impl KvStore for TestStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

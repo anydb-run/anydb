@@ -5,16 +5,17 @@ use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_plan::{
   PlanIr, PlanNode, ProjectItem, ScanNode,
-  opt::{
-    SplitterCtx, PushdownSplitter,
-    splitter::supports_probe_runtime_filter,
-  },
+  opt::{PushdownSplitter, SplitterCtx, splitter::supports_probe_runtime_filter},
 };
 use anydb_sql_dialect::PgDialect;
 
 use crate::support::expr;
 
-fn build_in_list(plan: &mut PlanIr, col_slot: u32, count: i64) -> Result<ExprId, anydb_plan::Error> {
+fn build_in_list(
+  plan: &mut PlanIr,
+  col_slot: u32,
+  count: i64,
+) -> Result<ExprId, anydb_plan::Error> {
   let mut acc = None;
   for val in 0..count {
     let col = expr(plan, ExprNode::Column(col_slot), SqlType::Int8)?;
@@ -126,7 +127,10 @@ fn splitter_keeps_runtime_filter_when_filter_sits_above_project() -> Result<(), 
   })?;
   plan.root = top_id;
   let ctx = SplitterCtx {
-    col_hint_li: vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
+    col_hint_li: vec![
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Int8),
+    ],
     ..SplitterCtx::default()
   };
   let pushdown = PushdownSplitter::<PgDialect>::new(PlanIr::as_ref(&plan), ctx).split(top_id)?;

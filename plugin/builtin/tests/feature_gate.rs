@@ -1,10 +1,10 @@
 //! Verifies every Cargo plugin feature selects exactly its built-in provider.
 
 use anydb_plugin::builtin_plugin_set;
-#[cfg(feature = "builtin_all")]
-use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
 #[cfg(not(feature = "builtin_all"))]
 use anydb_plugin_core::PluginRegistry;
+#[cfg(feature = "builtin_all")]
+use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
 #[cfg(feature = "builtin_all")]
 use anydb_spi_plugin::{PgPlugin, PluginScalarDispatch};
 #[cfg(feature = "builtin_all")]

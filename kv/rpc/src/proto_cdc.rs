@@ -1,5 +1,6 @@
 //! Wire CDC types and multi-shard `(commit_ts, key)` ordered merge helpers.
 
+#[cfg(not(feature = "server"))]
 use std::collections::BTreeMap;
 
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage};
@@ -111,7 +112,11 @@ impl KvPollCdcResp {
   /// Converts a wire shard response into `(CdcPage, resolved_ts)`.
   #[must_use]
   pub fn into_page_and_resolved(self) -> (CdcPage, HlcTs) {
-    let event_li = self.event_li.into_iter().map(KvCdcEvent::into_spi).collect();
+    let event_li = self
+      .event_li
+      .into_iter()
+      .map(KvCdcEvent::into_spi)
+      .collect();
     let page = CdcPage {
       event_li,
       next_cursor: CdcCursor::new(HlcTs::new(self.next_ms, self.next_log), self.next_seq),
@@ -123,6 +128,23 @@ impl KvPollCdcResp {
 
 /// Merges per-shard `(CdcPage, resolved_ts)` pages in `(commit_ts, seq)` order capped by
 /// the minimum `resolved_ts` across all shards.
+#[cfg(feature = "server")]
+#[must_use]
+pub fn merge_cdc_pages(
+  shard_pages: Vec<(CdcPage, HlcTs)>,
+  after: CdcCursor,
+  limit: usize,
+) -> CdcPage {
+  let wrapped: Vec<anydb_kv_txn::ShardCdcPage> = shard_pages
+    .into_iter()
+    .map(|(page, resolved_ts)| anydb_kv_txn::ShardCdcPage { page, resolved_ts })
+    .collect();
+  anydb_kv_txn::merge_shard_cdc_pages(wrapped, after, limit)
+}
+
+/// Merges per-shard `(CdcPage, resolved_ts)` pages in `(commit_ts, seq)` order capped by
+/// the minimum `resolved_ts` across all shards.
+#[cfg(not(feature = "server"))]
 #[must_use]
 pub fn merge_cdc_pages(
   shard_pages: Vec<(CdcPage, HlcTs)>,

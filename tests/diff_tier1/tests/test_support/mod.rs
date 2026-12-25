@@ -15,8 +15,6 @@ use std::{
 
 use anydb_base::Tso;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvErr;
-use anydb_spi_type::KeyspaceCodec;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener,
   PgOrgAuth, cdc_feed::BackgroundCdcFeed, cluster::EmbedClusterHook,
@@ -25,6 +23,8 @@ use anydb_pg_proto::{ProtoError, ScramError};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
 use anydb_plan::TableSnapshot;
+use anydb_spi_kv::KvErr;
+use anydb_spi_type::KeyspaceCodec;
 
 /// Failure raised by one differential integration test.
 #[derive(Debug)]

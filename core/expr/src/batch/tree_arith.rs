@@ -206,7 +206,7 @@ pub(super) fn eval_neg<'a>(
         Ok(None)
       }
     },
-    EvalVal::DateRef(_, _) | EvalVal::TextCol(_) => Ok(None),
+    EvalVal::DateRef(..) | EvalVal::TextCol(_) => Ok(None),
   }
 }
 
@@ -268,7 +268,6 @@ fn neg_i64(
   })
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NumKind {
   Int4,
@@ -280,19 +279,19 @@ enum NumKind {
 
 fn num_kind(val: &EvalVal<'_>) -> Option<NumKind> {
   match val {
-    EvalVal::I32Ref(_, _) | EvalVal::Owned(BatchCol::Int4 { .. }) => Some(NumKind::Int4),
-    EvalVal::I64Ref(_, _) | EvalVal::Owned(BatchCol::Int8 { .. }) => Some(NumKind::Int8),
-    EvalVal::F32Ref(_, _) | EvalVal::Owned(BatchCol::Float4 { .. }) => Some(NumKind::Float4),
-    EvalVal::F64Ref(_, _) | EvalVal::Owned(BatchCol::Float8 { .. }) => Some(NumKind::Float8),
-    EvalVal::Dec64Ref(_, _, _)
-    | EvalVal::Dec128Ref(_, _, _)
+    EvalVal::I32Ref(..) | EvalVal::Owned(BatchCol::Int4 { .. }) => Some(NumKind::Int4),
+    EvalVal::I64Ref(..) | EvalVal::Owned(BatchCol::Int8 { .. }) => Some(NumKind::Int8),
+    EvalVal::F32Ref(..) | EvalVal::Owned(BatchCol::Float4 { .. }) => Some(NumKind::Float4),
+    EvalVal::F64Ref(..) | EvalVal::Owned(BatchCol::Float8 { .. }) => Some(NumKind::Float8),
+    EvalVal::Dec64Ref(..)
+    | EvalVal::Dec128Ref(..)
     | EvalVal::Owned(BatchCol::Dec64 { .. } | BatchCol::Dec128 { .. }) => Some(NumKind::Dec),
     EvalVal::Scalar(s) => match s {
       ScalarVal::Int4(_) => Some(NumKind::Int4),
       ScalarVal::Int8(_) => Some(NumKind::Int8),
       ScalarVal::Float4(_) => Some(NumKind::Float4),
       ScalarVal::Float8(_) => Some(NumKind::Float8),
-      ScalarVal::Dec(_, _) => Some(NumKind::Dec),
+      ScalarVal::Dec(..) => Some(NumKind::Dec),
       _ => None,
     },
     _ => None,
@@ -333,8 +332,7 @@ pub(super) fn eval_binary_arith<'a>(
   };
   let target = promote(lk, rk);
   if let (EvalVal::Scalar(ls), EvalVal::Scalar(rs)) = (&left, &right) {
-    return eval_scalar_arith(op, *ls, *rs, target, policy)
-      .map(|opt| opt.map(EvalVal::Scalar));
+    return eval_scalar_arith(op, *ls, *rs, target, policy).map(|opt| opt.map(EvalVal::Scalar));
   }
   let result = match target {
     NumKind::Int4 => eval_i32_arith(op, &left, &right, row_len, policy, scratch),
@@ -715,4 +713,3 @@ fn eval_f64_arith(
     null_li,
   }))
 }
-

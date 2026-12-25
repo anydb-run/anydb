@@ -310,7 +310,11 @@ fn shift_count(value: &Datum<'_>) -> PluginResult<u32> {
 }
 
 /// Returns the smaller of two values of the same kind.
-pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> PluginResult<OwnedDatum> {
+pub(crate) fn smaller(
+  kind: IntKind,
+  left: &Datum<'_>,
+  right: &Datum<'_>,
+) -> PluginResult<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Less {
     Ok(left.to_owned())
   } else {
@@ -319,7 +323,11 @@ pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Plu
 }
 
 /// Returns the larger of two values of the same kind.
-pub(crate) fn larger(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> PluginResult<OwnedDatum> {
+pub(crate) fn larger(
+  kind: IntKind,
+  left: &Datum<'_>,
+  right: &Datum<'_>,
+) -> PluginResult<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Greater {
     Ok(left.to_owned())
   } else {

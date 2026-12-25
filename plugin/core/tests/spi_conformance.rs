@@ -5,22 +5,20 @@ use anydb_mock_plugin::{
   MockPlugin, MockPluginHost,
   conformance::{check_plugin_catalog_view, check_plugin_host, check_plugin_registry_view},
 };
+use anydb_plugin_core::{ExtName, LocalPluginCallCtx, PluginRegistry, PluginSet};
 use anydb_spi_plugin::{
-  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost,
-  PluginManifest, PluginResult, PluginScope, PluginVolatility,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
+  PluginResult, PluginScope, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
-use anydb_plugin_core::{ExtName, LocalPluginCallCtx, PluginRegistry, PluginSet};
-
-const SAMPLE_FUNC_LI: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
-  "sample_echo",
-  &[SqlType::Text],
-  SqlType::Text,
-)
-.with_volatility(PluginVolatility::Immutable)];
+const SAMPLE_FUNC_LI: &[SpiPluginFuncDef] =
+  &[
+    SpiPluginFuncDef::static_scalar("sample_echo", &[SqlType::Text], SqlType::Text)
+      .with_volatility(PluginVolatility::Immutable),
+  ];
 const SAMPLE_GUC_LI: &[PluginGucDef] =
   &[PluginGucDef::static_def("sample.guc", "on", "sample guc")];
 
@@ -78,14 +76,17 @@ fn mock_add_i32(arg_li: &[Datum<'_>], token: AbortToken) -> PluginResult<OwnedDa
   }
   match (arg_li.first(), arg_li.get(1)) {
     (Some(Datum::Int4(a)), Some(Datum::Int4(b))) => Ok(OwnedDatum::Int4(a + b)),
-    _ => Err(PluginErr::UnsupportedType("expected two int4 values".into())),
+    _ => Err(PluginErr::UnsupportedType(
+      "expected two int4 values".into(),
+    )),
   }
 }
 
 fn build_mock_plugin() -> PluginResult<MockPlugin> {
   let manifest = PluginManifest::static_simple("mock_demo", "1.0.0", "mock plugin");
-  let add_fn = SpiPluginFuncDef::static_scalar("mock_add", &[SqlType::Int4, SqlType::Int4], SqlType::Int4)
-    .with_volatility(PluginVolatility::Immutable);
+  let add_fn =
+    SpiPluginFuncDef::static_scalar("mock_add", &[SqlType::Int4, SqlType::Int4], SqlType::Int4)
+      .with_volatility(PluginVolatility::Immutable);
   Ok(
     MockPlugin::new(manifest)
       .with_scalar(add_fn, mock_add_i32)
@@ -101,7 +102,10 @@ fn registry_and_local_ctx_satisfy_spi_conformance() {
   let scope = PluginScope::new(tenant_id, db_id);
   let mut ctx = LocalPluginCallCtx::new(&mut guc_map).with_scope(scope);
   PluginHost::set_guc(&mut ctx, "sample.guc", "on");
-  assert_eq!(PluginHost::get_guc(&ctx, "sample.guc").as_deref(), Some("on"));
+  assert_eq!(
+    PluginHost::get_guc(&ctx, "sample.guc").as_deref(),
+    Some("on")
+  );
   assert_eq!(PluginHost::tenant_id(&ctx), tenant_id);
   assert_eq!(PluginHost::db_id(&ctx), db_id);
   assert!(matches!(
@@ -148,8 +152,14 @@ fn registry_and_local_ctx_satisfy_spi_conformance() {
   );
   assert_eq!(mock_host.get_guc("mock_demo.flag").as_deref(), Some("on"));
 
-  check_plugin_catalog_view(&reg, "sample", "sample_echo", &[SqlType::Text], "sample.guc")
-    .expect("sample catalog view conformance");
+  check_plugin_catalog_view(
+    &reg,
+    "sample",
+    "sample_echo",
+    &[SqlType::Text],
+    "sample.guc",
+  )
+  .expect("sample catalog view conformance");
   check_plugin_catalog_view(
     &reg,
     "mock_demo",

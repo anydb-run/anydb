@@ -1,6 +1,11 @@
 //! Durable WAL segment encoding, write-once SST publication, and CAS Manifest commit helpers.
 
-use std::collections::VecDeque;
+use core::cmp::Ordering;
+use std::{
+  cell::RefCell,
+  collections::{BinaryHeap, VecDeque},
+  rc::Rc,
+};
 
 use anydb_kv_format::{
   CompressionKind, EntryKind, FormatErr, Manifest, SstBuilder, SstMeta, WalOp, WalRecord,
@@ -8,11 +13,13 @@ use anydb_kv_format::{
 };
 use anydb_spi_obj::{CodecKind, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::Epoch;
+use hio_exec::try_now_ns;
 
 use crate::{
-  config::LsmCfg,
+  config::{LsmCfg, TierStatSnapshot},
   error::{LsmErr, LsmResult},
   keys::{manifest_key, map_obj_err, parse_key, sst_key_str},
+  memtable::MemRangeIter,
   replay::MemTable,
 };
 
@@ -65,22 +72,94 @@ fn verify_existing_sst(
   Err(LsmErr::ManifestConflict { version: gen_id })
 }
 
+struct LayerHeapItem<'a> {
+  key: &'a [u8],
+  val: Option<&'a [u8]>,
+  rank: usize,
+  iter_idx: usize,
+}
+
+impl Eq for LayerHeapItem<'_> {}
+
+impl PartialEq for LayerHeapItem<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.key == other.key && self.rank == other.rank
+  }
+}
+
+impl Ord for LayerHeapItem<'_> {
+  fn cmp(&self, other: &Self) -> Ordering {
+    other
+      .key
+      .cmp(self.key)
+      .then_with(|| other.rank.cmp(&self.rank))
+  }
+}
+
+impl PartialOrd for LayerHeapItem<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
 pub(crate) async fn write_sst_once<O: ObjStore>(
   obj: &O,
   cfg: &LsmCfg,
+  tier_stats: &RefCell<TierStatSnapshot>,
   gen_id: u64,
-  merged: MemTable,
+  layers: &[Rc<MemTable>],
 ) -> LsmResult<SstMeta> {
   let shard_id = cfg.shard_id;
   let epoch = cfg.epoch;
+  let t0 = try_now_ns().unwrap_or(0);
   let fence_cond = PutCond::fence(cfg.scope.clone(), epoch)
     .with_match(PutMatch::IfAbsent)
     .with_codec(CodecKind::Raw);
   let mut builder = SstBuilder::new(cfg.block_size_byte).with_level(0)?;
-  for (k, v) in &merged {
-    match v {
-      Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
-      None => builder.push(k, EntryKind::Delete, &[])?,
+  if let Some(codec) = cfg.l0_compression {
+    builder = builder.with_compression(codec);
+  }
+  if layers.len() == 1 {
+    for (k, v) in layers[0].iter() {
+      match v {
+        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
+        None => builder.push(k, EntryKind::Delete, &[])?,
+      }
+    }
+  } else {
+    let mut iters: Vec<MemRangeIter<'_>> = Vec::with_capacity(layers.len());
+    let mut heap = BinaryHeap::with_capacity(layers.len());
+    for (rank, layer) in layers.iter().rev().enumerate() {
+      let mut it = layer.iter();
+      let iter_idx = iters.len();
+      if let Some((k, v)) = it.next() {
+        heap.push(LayerHeapItem {
+          key: k,
+          val: v,
+          rank,
+          iter_idx,
+        });
+      }
+      iters.push(it);
+    }
+    let mut last_key: Option<&[u8]> = None;
+    while let Some(top) = heap.pop() {
+      if let Some((nk, nv)) = iters[top.iter_idx].next() {
+        heap.push(LayerHeapItem {
+          key: nk,
+          val: nv,
+          rank: top.rank,
+          iter_idx: top.iter_idx,
+        });
+      }
+      if last_key == Some(top.key) {
+        continue;
+      }
+      last_key = Some(top.key);
+      match top.val {
+        Some(bytes) => builder.push(top.key, EntryKind::Put, bytes)?,
+        None => builder.push(top.key, EntryKind::Delete, &[])?,
+      }
     }
   }
   let built = builder.finish()?;
@@ -102,13 +181,24 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
     Err(e) => return Err(map_obj_err(e)),
   }
 
+  let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
+  let size = built.bytes.len() as u64;
+  {
+    let mut ts = tier_stats.borrow_mut();
+    match cfg.l0_compression {
+      Some(CompressionKind::Raw) => ts.off_write.record(size, elapsed_ns),
+      Some(CompressionKind::Mzstd) => ts.cold_write.record(size, elapsed_ns),
+      _ => ts.hot_write.record(size, elapsed_ns),
+    }
+  }
+
   Ok(SstMeta {
     sst_id: gen_id,
     level: 0,
     obj_key: obj_key_str,
     min_key: built.min_key,
     max_key: built.max_key,
-    size_byte: built.bytes.len() as u64,
+    size_byte: size,
     entry_cnt: built.entry_cnt,
   })
 }

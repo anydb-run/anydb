@@ -61,7 +61,10 @@ impl ObjStore for HookSrc {
     self.inner.delete(key).await
   }
 
-  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> ObjResult<anydb_spi_obj::ListPage> {
     self.inner.list_page(req).await
   }
 
@@ -210,9 +213,7 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   sw.fail_commit.set(true);
   assert!(matches!(
-    reb
-      .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
-      .await,
+    reb.rebalance_prefix_checked(&src, &dst, &sw, "obj/").await,
     Err(HealErr::Switch(_))
   ));
   assert_eq!(src.get(&key).await.unwrap().data, b"payload-pre");
@@ -255,9 +256,7 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   src.fail_delete.set(true);
   assert!(matches!(
-    reb
-      .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
-      .await,
+    reb.rebalance_prefix_checked(&src, &dst, &sw, "obj/").await,
     Err(HealErr::Obj(_))
   ));
   assert_eq!(src.get(&key).await.unwrap().data, b"payload-post");
@@ -327,7 +326,10 @@ fn switch_commit_icode_frame_roundtrips_and_rejects_corruption() {
   // Bitflip triggers CRC32C mismatch.
   let mut bad_crc = encoded.clone();
   bad_crc[8] ^= 0x01;
-  assert!(matches!(SwitchCommit::decode(&bad_crc), Err(HealErr::Switch(_))));
+  assert!(matches!(
+    SwitchCommit::decode(&bad_crc),
+    Err(HealErr::Switch(_))
+  ));
 
   // Truncated buffer rejected.
   assert!(matches!(

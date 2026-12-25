@@ -2,24 +2,17 @@
 
 mod read_scan;
 
-pub use self::read_scan::{map_rpc_to_kv_err, scan_map_into_batch};
-
+use core::{
+  cell::{Cell, RefCell},
+  time::Duration,
+};
 #[cfg(not(feature = "server"))]
 use core::{
   future::{Future, poll_fn},
   pin::Pin,
   task::Poll,
 };
-use core::{
-  cell::{Cell, RefCell},
-  time::Duration,
-};
-use std::{
-  collections::BTreeMap,
-  process, ptr,
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, rc::Rc};
 
 #[cfg(feature = "server")]
 use anydb_kv_txn::join_concurrent;
@@ -30,10 +23,12 @@ use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
 
+pub use self::read_scan::{map_rpc_to_kv_err, scan_map_into_batch};
 use crate::{
   client::KvRpcClient,
   proto::{KvRpcErr, KvTxnCommitReq, KvTxnPrepareItem, KvTxnPrepareReq},
   server::KvLocalStore,
+  util::{new_instance_salt, splitmix64},
 };
 
 type ShardPrepareGroup = (bool, ShardFence, Vec<KvTxnPrepareItem>);
@@ -83,31 +78,13 @@ thread_local! {
   static COORD_INSTANCE_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-  x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-  x ^ (x >> 31)
-}
-
 fn new_txn_salt(self_node: NodeId) -> u64 {
   let seq = COORD_INSTANCE_SEQ.with(|cell| {
     let next = cell.get().wrapping_add(1);
     cell.set(next);
     next
   });
-  let nanos = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0_u64, |dur| {
-      u64::try_from(dur.as_nanos()).unwrap_or_else(|_| dur.as_secs().wrapping_mul(1_000_000_007))
-    });
-  let stack_marker = 0_u8;
-  let addr = ptr::from_ref(&stack_marker) as usize as u64;
-  let pid = u64::from(process::id());
-  let mixed = splitmix64(nanos ^ seq.rotate_left(17))
-    ^ splitmix64(addr ^ pid.rotate_left(33))
-    ^ splitmix64(self_node.0);
-  mixed.max(1)
+  new_instance_salt(seq, self_node)
 }
 
 /// Merges two write preconditions for the same key within one transaction.
@@ -150,9 +127,12 @@ pub enum CoordFault {
 }
 
 #[cfg(not(feature = "server"))]
+type IndexedFut<F> = (usize, Pin<Box<F>>);
+
+#[cfg(not(feature = "server"))]
 async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
   let len = fut_li.len();
-  let mut pending: Vec<(usize, Pin<Box<F>>)> = fut_li
+  let mut pending: Vec<IndexedFut<F>> = fut_li
     .into_iter()
     .enumerate()
     .map(|(i, f)| (i, Box::pin(f)))
@@ -376,12 +356,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         .push(prep);
     }
 
-    let primary_key = primary_key.ok_or_else(|| KvRpcErr::Internal("missing primary key".into()))?;
+    let primary_key =
+      primary_key.ok_or_else(|| KvRpcErr::Internal("missing primary key".into()))?;
     let primary_fence =
       primary_fence_opt.ok_or_else(|| KvRpcErr::Internal("missing primary fence".into()))?;
     let txn_id = ctx.txn_id;
     let start_ts = ctx.start_ts;
-    let _ = self.clock.observe(start_ts);
+    self
+      .clock
+      .observe(start_ts)
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
 
     // Fast path: single local bucket executes directly with zero remote RPCs.
     if shard_groups.len() == 1
@@ -599,15 +583,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       let now_cell = Rc::clone(&self.now_ms);
       let conflict_flag = Rc::clone(&sec_conflict);
       let handle = spawn_local(async move {
-        if commit_secondary_with_retry(
-          &client,
-          &now_cell,
-          &rk,
-          txn_id,
-          start_ts,
-          final_commit_ts,
-        )
-        .await
+        if commit_secondary_with_retry(&client, &now_cell, &rk, txn_id, start_ts, final_commit_ts)
+          .await
         {
           conflict_flag.set(true);
         }

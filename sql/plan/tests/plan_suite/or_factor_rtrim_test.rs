@@ -5,9 +5,7 @@ use std::error;
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
-use anydb_plan::{
-  ExprTy, PlanIr, PlanNode, Slot, ir::BoundValue, opt::factor_or_predicates,
-};
+use anydb_plan::{ExprTy, PlanIr, PlanNode, Slot, ir::BoundValue, opt::factor_or_predicates};
 
 type TestResult<T = ()> = StdResult<T, Box<dyn error::Error>>;
 

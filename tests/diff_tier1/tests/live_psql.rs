@@ -21,11 +21,10 @@ use std::{
 
 use anydb_base::TimeoutBudget;
 use anydb_net::{Shutdown, TlsAcceptorSlot};
-use anydb_pg_engine::PgOrgAuth;
+use anydb_pg_engine::{AnyDbConfig, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
-use anydb_pg_engine::AnyDbConfig;
 use hio::{Runtime, current_net_core, spawn_local};
 use hio_conn::{TlsMode, TlsSource};
 use hio_exec::sleep;

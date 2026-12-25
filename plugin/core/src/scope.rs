@@ -332,9 +332,9 @@ impl DbPluginState {
     } else {
       for sig in &ext.func_sig_li {
         if let Some(cand_li) = self.func_map.get(NameFold::plain(&sig.name).as_str())
-          && let Some(func) = cand_li
-            .iter()
-            .find(|func| func.arg_ty_li.as_ref() == sig.arg_ty_li.as_slice() && func.variadic == sig.variadic)
+          && let Some(func) = cand_li.iter().find(|func| {
+            func.arg_ty_li.as_ref() == sig.arg_ty_li.as_slice() && func.variadic == sig.variadic
+          })
         {
           func_li.push(func.clone());
         }
@@ -342,7 +342,9 @@ impl DbPluginState {
     }
     let mut op_li = Vec::new();
     for op in &ext.op_def_li {
-      if let Some(cand_li) = self.op_map.get(NameFold::plain(op.symbol.as_ref()).as_str())
+      if let Some(cand_li) = self
+        .op_map
+        .get(NameFold::plain(op.symbol.as_ref()).as_str())
         && let Some(found) = cand_li
           .iter()
           .find(|item| item.left_ty == op.left_ty && item.right_ty == op.right_ty)

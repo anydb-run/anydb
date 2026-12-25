@@ -10,6 +10,4 @@
 pub mod conformance;
 pub mod spi;
 
-pub use spi::{
-  MAX_KEY_LEN, MemKvStore, MemKvTxn, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn,
-};
+pub use spi::{MAX_KEY_LEN, MemKvStore, MemKvTxn, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};

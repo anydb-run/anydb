@@ -108,7 +108,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               SVC_KV,
               M_PUT,
               &req,
-              CallOpts::default().with_budget(budget).with_idem_key(idem_key),
+              CallOpts::default()
+                .with_budget(budget)
+                .with_idem_key(idem_key),
             )
             .await?;
           Ok(())
@@ -120,7 +122,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
 
   /// Tombstone delete routed to the shard's owning node with `StaleEpoch` auto-retry.
   pub async fn delete(&self, key: Vec<u8>, now_ms: u64) -> RouteResult<()> {
-    self.delete_with_idem(key, now_ms, self.alloc_idem_key()).await
+    self
+      .delete_with_idem(key, now_ms, self.alloc_idem_key())
+      .await
   }
 
   /// Tombstone delete carrying an explicit idempotency key under one monotonic budget.
@@ -157,7 +161,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               SVC_KV,
               M_DELETE,
               &req,
-              CallOpts::default().with_budget(budget).with_idem_key(idem_key),
+              CallOpts::default()
+                .with_budget(budget)
+                .with_idem_key(idem_key),
             )
             .await?;
           Ok(())

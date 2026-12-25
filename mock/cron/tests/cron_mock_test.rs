@@ -1,7 +1,9 @@
 use std::{future::Future, rc::Rc, thread, time::Duration};
 
 use anydb_mock_cron::{MockCronClock, MockCronStore, MockCronTarget, conformance};
-use anydb_spi_cron::{CronAction, CronClaimReq, CronErr, CronJobMeta, CronStore, CronTarget};
+use anydb_spi_cron::{
+  CronAction, CronClaimReq, CronErr, CronJobMeta, CronRunStatus, CronStore, CronTarget,
+};
 use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
@@ -148,7 +150,9 @@ fn cron_store_epoch_fence_and_fault_injection() {
       Err(CronErr::Store(Box::from("disk full")))
     );
     assert_eq!(
-      store.get_job(TenantId::new(1).unwrap(), JobId::new(10).unwrap()).await,
+      store
+        .get_job(TenantId::new(1).unwrap(), JobId::new(10).unwrap())
+        .await,
       Err(CronErr::Store(Box::from("disk full")))
     );
     let due = store.poll_due(100, 10).await.unwrap();
@@ -206,6 +210,102 @@ fn cron_target_conformance_and_fault_injection() {
         (TenantId::new(2).unwrap(), JobId::new(20).unwrap(), 10),
         (TenantId::new(2).unwrap(), JobId::new(20).unwrap(), 20),
       ]
+    );
+  });
+}
+
+#[test]
+fn rv13_05_indexed_list_job_expired_poll_and_terminal_remove_cleanup() {
+  block_on(async {
+    let store = MockCronStore::new();
+    let epoch = Epoch::new(1);
+    store.set_epoch(epoch);
+
+    // 1. Completed job removed -> terminal run_map history is reclaimed (list_run empty).
+    let t_clean = TenantId::new(50).unwrap();
+    let j_clean = JobId::new(500).unwrap();
+    store
+      .upsert_job(make_job(50, 500, true, 100))
+      .await
+      .unwrap();
+    let claim_clean = store
+      .claim_due(CronClaimReq {
+        tenant_id: t_clean,
+        job_id: j_clean,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 100_000,
+        lease_ms: 1_000,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    store
+      .complete_run(&claim_clean, 101, CronRunStatus::Succeeded, None)
+      .await
+      .unwrap();
+    assert!(store.remove_job(t_clean, j_clean).await.unwrap());
+    assert!(
+      store
+        .list_run(t_clean, j_clean, None, 10)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // 2. Active lease takeover updates running_lease_map cleanly across many tenants.
+    for tenant_raw in 100..300_u64 {
+      let job = make_job(tenant_raw, tenant_raw * 10 + 1, true, 100);
+      store.upsert_job(job).await.unwrap();
+    }
+    let t_hot = TenantId::new(250).unwrap();
+    let j_hot = JobId::new(2501).unwrap();
+    let c1 = store
+      .claim_due(CronClaimReq {
+        tenant_id: t_hot,
+        job_id: j_hot,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 1_000,
+        lease_ms: 500,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    // Take over after expiry with a longer lease: old 1_500 key must not stay in running_lease_map.
+    let c2 = store
+      .claim_due(CronClaimReq {
+        tenant_id: t_hot,
+        job_id: j_hot,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 1_600,
+        lease_ms: 5_000,
+        owner_node: NodeId::new(2),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(c2.claim_gen > c1.claim_gen);
+    assert!(store.poll_expired_run(2_000, 10).await.unwrap().is_empty());
+    let expired = store.poll_expired_run(6_600, 10).await.unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].job_id, j_hot);
+
+    // Tenant list returns only t_hot's jobs in ascending job_id order.
+    store
+      .upsert_job(make_job(250, 2500, true, 50))
+      .await
+      .unwrap();
+    let listed = store.list_job(t_hot).await.unwrap();
+    assert_eq!(
+      listed.iter().map(|j| j.job_id).collect::<Vec<_>>(),
+      vec![JobId::new(2500).unwrap(), j_hot]
     );
   });
 }

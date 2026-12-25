@@ -138,7 +138,10 @@ impl EngineAuthSpi for MockTenantPlane {
     }
     let resolved = req.resolve();
     let tenant_name = resolved.tenant_name.ok_or(Error::NotFound)?;
-    let tenant_id = *state.tenant_name_map.get(tenant_name).ok_or(Error::NotFound)?;
+    let tenant_id = *state
+      .tenant_name_map
+      .get(tenant_name)
+      .ok_or(Error::NotFound)?;
     let tenant = state.tenant_map.get(&tenant_id).ok_or(Error::NotFound)?;
     if matches!(tenant.destroy_state, DestroyState::Destroyed { .. }) {
       return Err(Error::GateBlocked);

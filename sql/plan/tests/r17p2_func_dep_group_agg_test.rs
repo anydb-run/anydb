@@ -5,7 +5,7 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, Error, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
   Slot, SubqueryKind, SubqueryRef,
-  opt::{PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -75,8 +75,7 @@ fn push_agg_root(
   for &expr in group_expr_li {
     plan.push_expr_ref(expr)?;
   }
-  let g_end =
-    u32::try_from(plan.expr_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
+  let g_end = u32::try_from(plan.expr_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
   let a_start = agg_ref_li.first().copied().unwrap_or(0);
   let a_end = agg_ref_li.last().map_or(0, |last| last + 1);
   plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
@@ -333,7 +332,8 @@ fn volatile_func_and_subquery_in_derived_key_stay_local() -> Result<(), Error> {
   let mut subq_plan = PlanIr::new();
   let scan = push_scan(&mut subq_plan, 1)?;
   let single = subq_plan.push_node(PlanNode::SingleRow)?;
-  let slot_id = u32::try_from(subq_plan.slot_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
+  let slot_id =
+    u32::try_from(subq_plan.slot_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
   subq_plan.slot_li.push(Slot::Subquery(SubqueryRef {
     plan: single,
     kind: SubqueryKind::Scalar,

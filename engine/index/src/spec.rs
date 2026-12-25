@@ -67,12 +67,7 @@ impl Eq for IndexSpec {}
 
 impl IndexSpec {
   /// Builds a plain index with no predicate and no expression.
-  pub fn new(
-    org_id: OrgId,
-    phys_table_id: i64,
-    index_id: IndexId,
-    key_col_li: Vec<ColId>,
-  ) -> Self {
+  pub fn new(org_id: OrgId, phys_table_id: i64, index_id: IndexId, key_col_li: Vec<ColId>) -> Self {
     Self {
       layout: IndexLayoutState::new(org_id, phys_table_id, index_id),
       handle_kind: HandleKind::IntHandle,

@@ -1,20 +1,17 @@
 //! Codec helpers and R03 `trigger_error` sink for the trigger outbox.
 
-use std::borrow::Cow;
-
 use anydb_rel_sys::{
   OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
+  schema_to_table_meta,
 };
-use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema, decode_static_row_with,
-};
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_rel::{RelStaticTable, RelTxn, ShardKey, decode_static_row_with};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{
-  DatabaseId, EngineId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId,
-};
+use anydb_spi_type::{DatabaseId, EngineId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerErr, WorkerResult};
-use anydb_store::KvRelEngine;
+use anydb_store::{
+  DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
+};
 use hlc_clock::HlcTs;
 
 use crate::{
@@ -23,42 +20,19 @@ use crate::{
 };
 
 const ERR_LOOP_DEPTH_EXCEEDED: u16 = 1001;
-
-pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
+const ERR_TIMEOUT: u16 = 1002;
+const ERR_EGRESS_DENIED: u16 = 1003;
+const ERR_IO: u16 = 1004;
+const ERR_HTTP_STATUS: u16 = 1005;
+const ERR_BAD_RESPONSE: u16 = 1006;
+const ERR_DB_ERROR: u16 = 1007;
+const ERR_EXEC_FAILED: u16 = 1008;
+const ERR_RULE_REJECTED: u16 = 1009;
+const ERR_CRON_EXEC_FAILED: u16 = 1010;
+const ERR_CRON_EXEC_TIMEOUT: u16 = 1011;
+const ERR_BATCH_SHORT_REPLY: u16 = 1012;
+const ERR_RETRY_EXHAUSTED: u16 = 1013;
+const ERR_UNMAPPED_BASE: u16 = 2000;
 
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
@@ -67,6 +41,62 @@ pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
   rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
   rel
+}
+
+pub(crate) async fn discover_outbox_tenants<S: KvStore>(
+  store: &S,
+  target_table: TableId,
+) -> TriggerResult<Vec<TenantId>> {
+  let mut tenant_li = Vec::new();
+  let (mut cursor, end) = rel_colocated_domain_range();
+  loop {
+    let range = KeyRange::forward(cursor, end.clone(), 1);
+    let pair_li = store
+      .scan(&range, None, None)
+      .await
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+    let Some(pair) = pair_li.into_iter().next() else {
+      break;
+    };
+    let decoded =
+      match decode_kv_key(&pair.key).map_err(|e| TriggerErr::Store(e.to_string().into()))? {
+        Some(
+          DecodedKey::Row { table, shard, .. }
+          | DecodedKey::Index { table, shard, .. }
+          | DecodedKey::Fts { table, shard, .. },
+        ) => Some((table, shard)),
+        None => None,
+      };
+    if let Some((table, shard)) = decoded
+      && shard.len() == 8
+      && let Ok(raw_bytes) = <[u8; 8]>::try_from(shard)
+    {
+      if table.get() < target_table.get() {
+        let (target_cursor, _) = rel_table_range(true, shard, target_table)
+          .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+        cursor = target_cursor;
+        continue;
+      }
+      let raw_tenant = u64::from_be_bytes(raw_bytes);
+      if table == target_table
+        && let Some(tid) = TenantId::new(raw_tenant)
+      {
+        tenant_li.push(tid);
+      }
+      let Some(next_tenant) = raw_tenant.checked_add(1) else {
+        break;
+      };
+      let next_shard = ShardKey::from_u64(next_tenant);
+      let (next_cursor, _) = rel_table_range(true, next_shard.as_slice(), TableId::new(0))
+        .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+      cursor = next_cursor;
+      continue;
+    }
+    let mut next = pair.key;
+    next.push(0);
+    cursor = next;
+  }
+  Ok(tenant_li)
 }
 
 pub(crate) fn item_to_entry(
@@ -213,24 +243,48 @@ pub(crate) fn decode_outbox_row(
 }
 
 fn map_err_code(code: &str) -> u16 {
-  if code == "LOOP_DEPTH_EXCEEDED" {
-    return ERR_LOOP_DEPTH_EXCEEDED;
+  match code {
+    "LOOP_DEPTH_EXCEEDED" => ERR_LOOP_DEPTH_EXCEEDED,
+    "TIMEOUT" => ERR_TIMEOUT,
+    "EGRESS_DENIED" => ERR_EGRESS_DENIED,
+    "IO" => ERR_IO,
+    "HTTP_STATUS" | "HTTP_ERROR" => ERR_HTTP_STATUS,
+    "BAD_RESPONSE" => ERR_BAD_RESPONSE,
+    "DB_ERROR" | "STORE_ERROR" => ERR_DB_ERROR,
+    "EXEC_FAILED" | "INVOCATION_FAILED" => ERR_EXEC_FAILED,
+    "REJECTED" | "RULE_REJECTED" => ERR_RULE_REJECTED,
+    "CRON_EXEC_FAILED" => ERR_CRON_EXEC_FAILED,
+    "CRON_EXEC_TIMEOUT" => ERR_CRON_EXEC_TIMEOUT,
+    "BATCH_SHORT_REPLY" => ERR_BATCH_SHORT_REPLY,
+    "RETRY_EXHAUSTED" => ERR_RETRY_EXHAUSTED,
+    other => {
+      let span = u64::from(u16::MAX - ERR_UNMAPPED_BASE);
+      ERR_UNMAPPED_BASE + (ihash::hash64(other.as_bytes()) % span) as u16
+    }
   }
-  let raw = ihash::hash64(code.as_bytes()) as u16;
-  if raw == 0 { 1 } else { raw }
 }
 
-pub(crate) fn error_row_from_record(rec: &ErrorRecord) -> TriggerErrorRecord {
+pub(crate) fn error_row_from_record_with_hop(
+  rec: &ErrorRecord,
+  hop_depth: u8,
+) -> TriggerErrorRecord {
   TriggerErrorRecord {
     error_id: rec.event_id,
     tenant_id: rec.tenant_id.get(),
     rule_id: 0,
     event_id: rec.event_id,
-    hop_depth: rec.attempt.min(u32::from(u8::MAX)) as u8,
+    hop_depth,
     code: map_err_code(rec.err_code.as_ref()),
-    message: format!("{}: {}", rec.err_code, rec.err_msg),
+    message: format!(
+      "{}: {} (attempt={})",
+      rec.err_code, rec.err_msg, rec.attempt
+    ),
     occurred_ms: rec.ts.physical_ms,
   }
+}
+
+pub(crate) fn error_row_from_record(rec: &ErrorRecord) -> TriggerErrorRecord {
+  error_row_from_record_with_hop(rec, 0)
 }
 
 /// R03 `trigger_error` sink backed by [`KvRelEngine`].

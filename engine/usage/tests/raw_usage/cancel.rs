@@ -1,9 +1,10 @@
-use super::*;
 use core::{
   future::{Future, pending},
   pin::pin,
   task::{Context, Poll, Waker},
 };
+
+use super::*;
 
 #[derive(Default)]
 struct SuspendableStore {
@@ -122,7 +123,10 @@ fn flush_cancellation_and_errors_preserve_dirty_buckets_and_acks() -> TestResult
   assert_eq!(collector.batch().dirty_cnt(), 0);
   assert_eq!(collector.meta_batch().dirty_cnt(), 0);
   assert_eq!(collector.boot_epoch(), Some(77));
-  assert!(matches!(ack_fut_1.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+  assert!(matches!(
+    ack_fut_1.as_mut().poll(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
 
   // Verify exact cumulative totals and boot epoch in stored rows.
   {
@@ -175,12 +179,21 @@ fn flush_cancellation_and_errors_preserve_dirty_buckets_and_acks() -> TestResult
   let mut ack_fut_2 = pin!(sink.flush());
   assert!(ack_fut_2.as_mut().poll(&mut cx).is_pending());
   store.fail_next.set(true);
-  assert!(block_on(collector.flush(&store, empty_budget(), &abort)).is_err());
+  assert!(matches!(
+    block_on(collector.flush(&store, empty_budget(), &abort)),
+    Err(UsageError::InvalidUsage)
+  ));
   assert!(ack_fut_2.as_mut().poll(&mut cx).is_pending());
   assert_eq!(collector.batch().dirty_cnt(), 1);
   assert_eq!(collector.meta_batch().dirty_cnt(), 1);
-  assert_eq!(block_on(collector.flush(&store, empty_budget(), &abort))?, 3);
-  assert!(matches!(ack_fut_2.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+  assert_eq!(
+    block_on(collector.flush(&store, empty_budget(), &abort))?,
+    3
+  );
+  assert!(matches!(
+    ack_fut_2.as_mut().poll(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
 
   // 3. Written-but-unacknowledged: write succeeds in store then suspends before ack;
   //    dropping flush future keeps ack pending and retry finishes idempotently.
@@ -198,8 +211,14 @@ fn flush_cancellation_and_errors_preserve_dirty_buckets_and_acks() -> TestResult
   }
   assert!(ack_fut_3.as_mut().poll(&mut cx).is_pending());
   assert_eq!(collector.batch().dirty_cnt(), 1);
-  assert_eq!(block_on(collector.flush(&store, empty_budget(), &abort))?, 2);
-  assert!(matches!(ack_fut_3.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+  assert_eq!(
+    block_on(collector.flush(&store, empty_budget(), &abort))?,
+    2
+  );
+  assert!(matches!(
+    ack_fut_3.as_mut().poll(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
   let final_user_row = store
     .rows
     .borrow()
@@ -226,8 +245,14 @@ fn flush_cancellation_and_errors_preserve_dirty_buckets_and_acks() -> TestResult
   assert!(ack_fut_4.as_mut().poll(&mut cx).is_pending());
   collector.drain();
   drop(collector);
-  assert!(matches!(ack_fut_4.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
-  assert!(block_on(sink.flush()).is_err());
+  assert!(matches!(
+    ack_fut_4.as_mut().poll(&mut cx),
+    Poll::Ready(Err(_))
+  ));
+  assert!(matches!(
+    block_on(sink.flush()),
+    Err(UsageError::ChannelClosed)
+  ));
 
   Ok(())
 }

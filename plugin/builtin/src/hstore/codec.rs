@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use anydb_plugin_core::{
   array::SqlArrayRef,
   plugin_err,
-  sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR},
+  sqlstate::{
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR,
+  },
 };
 use anydb_spi_plugin::{PluginErr, PluginResult};
 use anydb_spi_type::{OwnedDatum, SqlType};

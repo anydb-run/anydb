@@ -1,10 +1,10 @@
 //! Zero-HTTP in-process trigger dispatcher with O(B) grouping, strict batching, and error ordering.
 
-use anydb_spi_type::{EngineId, TenantId};
-use hlc_clock::HlcTs;
 use std::{future::Future, mem};
 
+use anydb_spi_type::{EngineId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
+use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -235,7 +235,10 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ts: item.event.ts,
       attempt: item.event.attempt,
     };
-    let handled = self.outbox.complete_terminal(&claim, &rec).await?;
+    let handled = self
+      .outbox
+      .complete_terminal_with_hop(&claim, &rec, item.event.hop_depth)
+      .await?;
     if !handled {
       self
         .err_sink

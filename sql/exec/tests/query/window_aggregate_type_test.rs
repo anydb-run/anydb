@@ -1,12 +1,12 @@
 //! Aggregate results honor the declared output type and PostgreSQL scales.
 use std::error;
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, ValuesExec,
   WindowExec, WindowFuncSpec, WindowSpec,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -49,7 +49,8 @@ fn window_sum_over_integer_returns_int8() -> TestResult {
       2,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][2], OwnedDatum::Int8(10));
     assert_eq!(row_li[1][2], OwnedDatum::Int8(30));
@@ -74,7 +75,8 @@ fn integer_avg_uses_postgresql_scale() -> TestResult {
       vec![SqlType::Numeric],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     match &row_li[0][0] {
       OwnedDatum::Numeric(value) => {
@@ -116,7 +118,8 @@ fn lag_negative_offset_out_of_range_returns_default() -> TestResult {
       3,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     // `lag(value, -1)` reads the following row; the last row falls back to the
     // explicit default instead of NULL.

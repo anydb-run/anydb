@@ -177,7 +177,12 @@ pub async fn connect_and_probe_obj(cfg: &CompactCfg) -> Result<ObjClientHandle, 
       RpcClient::new(conn.clone()),
       rpc_timeout,
     )));
-    match timeout(probe_dur, client.list_page(&ListPageReq::prefix(PROBE_PREFIX, 1))).await {
+    match timeout(
+      probe_dur,
+      client.list_page(&ListPageReq::prefix(PROBE_PREFIX, 1)),
+    )
+    .await
+    {
       Ok(Ok(_)) => {
         return Ok(ObjClientHandle {
           _ep: ep,

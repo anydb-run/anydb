@@ -12,11 +12,7 @@ use anydb_pg_abi::{
 };
 use anydb_plugin_core::{FuncSig, InstalledExtension, PluginFuncDef, PluginRegistry};
 use anydb_spi_plugin::{
-  PluginGucDef,
-  PluginHost,
-  PluginIndexAmDef,
-  PluginOpDef,
-  PluginResult as SpiResult,
+  PluginGucDef, PluginHost, PluginIndexAmDef, PluginOpDef, PluginResult as SpiResult,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 

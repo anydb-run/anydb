@@ -15,7 +15,11 @@ pub trait CronStore {
   fn upsert_job(&self, job: CronJobMeta) -> impl Future<Output = CronResult<()>>;
 
   /// Deletes a job and removes its due-time index entry.
-  fn remove_job(&self, tenant_id: TenantId, job_id: JobId) -> impl Future<Output = CronResult<bool>>;
+  fn remove_job(
+    &self,
+    tenant_id: TenantId,
+    job_id: JobId,
+  ) -> impl Future<Output = CronResult<bool>>;
 
   /// Reads one job by `(tenant_id, job_id)`.
   fn get_job(

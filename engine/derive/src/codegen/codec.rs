@@ -193,7 +193,11 @@ pub(super) fn decode_key_field(f: &FieldSpec) -> Result<TokenStream> {
     ScalarKind::I16 => fixed_ord_decode(ident, 2, quote!(ordkey::decode_i16_arr)),
     ScalarKind::U16 => fixed_ord_decode(ident, 2, quote!(ordkey::decode_u16_arr)),
     ScalarKind::EngineId => {
-      let raw = fixed_ord_decode(&format_ident!("_raw_{ident}"), 2, quote!(ordkey::decode_u16_arr));
+      let raw = fixed_ord_decode(
+        &format_ident!("_raw_{ident}"),
+        2,
+        quote!(ordkey::decode_u16_arr),
+      );
       let tmp = format_ident!("_raw_{ident}");
       quote! {
         #raw
@@ -203,7 +207,11 @@ pub(super) fn decode_key_field(f: &FieldSpec) -> Result<TokenStream> {
     ScalarKind::I32 => fixed_ord_decode(ident, 4, quote!(ordkey::decode_i32_arr)),
     ScalarKind::U32 => fixed_ord_decode(ident, 4, quote!(ordkey::decode_u32_arr)),
     ScalarKind::ColId => {
-      let raw = fixed_ord_decode(&format_ident!("_raw_{ident}"), 4, quote!(ordkey::decode_u32_arr));
+      let raw = fixed_ord_decode(
+        &format_ident!("_raw_{ident}"),
+        4,
+        quote!(ordkey::decode_u32_arr),
+      );
       let tmp = format_ident!("_raw_{ident}");
       quote! {
         #raw
@@ -283,7 +291,11 @@ fn fixed_ord_decode(ident: &Ident, width: usize, func: TokenStream) -> TokenStre
   }
 }
 
-pub(super) fn expr_to_datum(val_copy: TokenStream, val_ref: TokenStream, f: &FieldSpec) -> TokenStream {
+pub(super) fn expr_to_datum(
+  val_copy: TokenStream,
+  val_ref: TokenStream,
+  f: &FieldSpec,
+) -> TokenStream {
   let cid = f.col_id;
   let col_expr = quote!(anydb_spi_type::ColId::new(#cid));
   let is_oid = f.sql_type_override.as_deref() == Some("Oid");
@@ -387,26 +399,58 @@ pub(super) fn decode_row_field(f: &FieldSpec) -> Result<TokenStream> {
 
 fn decode_datum_expr(f: &FieldSpec) -> Result<TokenStream> {
   let cname = &f.col_name;
-  let err_expr = quote!(anydb_spi_rel::RelErr::TypeMismatch(Box::from(concat!("type mismatch for column ", #cname))));
+  let err_expr = quote!(anydb_spi_rel::RelErr::TypeMismatch(Box::from(
+    concat!("type mismatch for column ", #cname)
+  )));
   let is_oid = f.sql_type_override.as_deref() == Some("Oid");
   let is_ts = f.sql_type_override.as_deref() == Some("Timestamp");
   let is_date = f.sql_type_override.as_deref() == Some("Date");
   let ts = match f.scalar {
-    ScalarKind::Bool => quote!(match datum { anydb_spi_type::Datum::Bool(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::I8 => quote!(match datum { anydb_spi_type::Datum::Int1(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::U8 => quote!(match datum { anydb_spi_type::Datum::Uint1(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::I16 => quote!(match datum { anydb_spi_type::Datum::Int2(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::U16 => quote!(match datum { anydb_spi_type::Datum::Uint2(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::EngineId => quote!(match datum { anydb_spi_type::Datum::Uint2(v) => anydb_spi_type::EngineId::new(v), _ => return Err(#err_expr) }),
-    ScalarKind::I32 if is_date => quote!(match datum { anydb_spi_type::Datum::Date(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::I32 => quote!(match datum { anydb_spi_type::Datum::Int4(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::U32 if is_oid => quote!(match datum { anydb_spi_type::Datum::Oid(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::U32 => quote!(match datum { anydb_spi_type::Datum::Uint4(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::ColId => quote!(match datum { anydb_spi_type::Datum::Uint4(v) => anydb_spi_type::ColId::new(v), _ => return Err(#err_expr) }),
-    ScalarKind::I64 if is_ts => quote!(match datum { anydb_spi_type::Datum::Timestamp(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::I64 => quote!(match datum { anydb_spi_type::Datum::Int8(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::U64 => quote!(match datum { anydb_spi_type::Datum::Uint8(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::EngineMask => quote!(match datum { anydb_spi_type::Datum::Uint8(v) => anydb_spi_type::EngineMask::from_raw(v), _ => return Err(#err_expr) }),
+    ScalarKind::Bool => {
+      quote!(match datum { anydb_spi_type::Datum::Bool(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::I8 => {
+      quote!(match datum { anydb_spi_type::Datum::Int1(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::U8 => {
+      quote!(match datum { anydb_spi_type::Datum::Uint1(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::I16 => {
+      quote!(match datum { anydb_spi_type::Datum::Int2(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::U16 => {
+      quote!(match datum { anydb_spi_type::Datum::Uint2(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::EngineId => {
+      quote!(match datum { anydb_spi_type::Datum::Uint2(v) => anydb_spi_type::EngineId::new(v), _ => return Err(#err_expr) })
+    }
+    ScalarKind::I32 if is_date => {
+      quote!(match datum { anydb_spi_type::Datum::Date(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::I32 => {
+      quote!(match datum { anydb_spi_type::Datum::Int4(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::U32 if is_oid => {
+      quote!(match datum { anydb_spi_type::Datum::Oid(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::U32 => {
+      quote!(match datum { anydb_spi_type::Datum::Uint4(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::ColId => {
+      quote!(match datum { anydb_spi_type::Datum::Uint4(v) => anydb_spi_type::ColId::new(v), _ => return Err(#err_expr) })
+    }
+    ScalarKind::I64 if is_ts => {
+      quote!(match datum { anydb_spi_type::Datum::Timestamp(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::I64 => {
+      quote!(match datum { anydb_spi_type::Datum::Int8(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::U64 => {
+      quote!(match datum { anydb_spi_type::Datum::Uint8(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::EngineMask => {
+      quote!(match datum { anydb_spi_type::Datum::Uint8(v) => anydb_spi_type::EngineMask::from_raw(v), _ => return Err(#err_expr) })
+    }
     ScalarKind::TenantId
     | ScalarKind::PrincipalId
     | ScalarKind::ResourceId
@@ -420,14 +464,30 @@ fn decode_datum_expr(f: &FieldSpec) -> Result<TokenStream> {
       let conv = expr_from_u64(quote!(v), f.scalar, f.ident.span())?;
       quote!(match datum { anydb_spi_type::Datum::Uint8(v) => #conv, _ => return Err(#err_expr) })
     }
-    ScalarKind::I128 => quote!(match datum { anydb_spi_type::Datum::Int128(v) => v.get(), _ => return Err(#err_expr) }),
-    ScalarKind::U128 => quote!(match datum { anydb_spi_type::Datum::Uint128(v) => v.get(), _ => return Err(#err_expr) }),
-    ScalarKind::F32 => quote!(match datum { anydb_spi_type::Datum::Float4(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::F64 => quote!(match datum { anydb_spi_type::Datum::Float8(v) => v, _ => return Err(#err_expr) }),
-    ScalarKind::String => quote!(match datum { anydb_spi_type::Datum::Text(v) => v.to_owned(), _ => return Err(#err_expr) }),
-    ScalarKind::BoxStr => quote!(match datum { anydb_spi_type::Datum::Text(v) => v.into(), _ => return Err(#err_expr) }),
-    ScalarKind::VecU8 => quote!(match datum { anydb_spi_type::Datum::Bytea(v) => v.to_vec(), _ => return Err(#err_expr) }),
-    ScalarKind::BoxBytes => quote!(match datum { anydb_spi_type::Datum::Bytea(v) => v.into(), _ => return Err(#err_expr) }),
+    ScalarKind::I128 => {
+      quote!(match datum { anydb_spi_type::Datum::Int128(v) => v.get(), _ => return Err(#err_expr) })
+    }
+    ScalarKind::U128 => {
+      quote!(match datum { anydb_spi_type::Datum::Uint128(v) => v.get(), _ => return Err(#err_expr) })
+    }
+    ScalarKind::F32 => {
+      quote!(match datum { anydb_spi_type::Datum::Float4(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::F64 => {
+      quote!(match datum { anydb_spi_type::Datum::Float8(v) => v, _ => return Err(#err_expr) })
+    }
+    ScalarKind::String => {
+      quote!(match datum { anydb_spi_type::Datum::Text(v) => v.to_owned(), _ => return Err(#err_expr) })
+    }
+    ScalarKind::BoxStr => {
+      quote!(match datum { anydb_spi_type::Datum::Text(v) => v.into(), _ => return Err(#err_expr) })
+    }
+    ScalarKind::VecU8 => {
+      quote!(match datum { anydb_spi_type::Datum::Bytea(v) => v.to_vec(), _ => return Err(#err_expr) })
+    }
+    ScalarKind::BoxBytes => {
+      quote!(match datum { anydb_spi_type::Datum::Bytea(v) => v.into(), _ => return Err(#err_expr) })
+    }
     ScalarKind::VecU64 => quote! {
       match datum {
         anydb_spi_type::Datum::Array(arr) => anydb_spi_rel::decode_u64_array(arr.as_bytes())?,

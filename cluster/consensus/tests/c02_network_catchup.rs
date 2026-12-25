@@ -66,7 +66,10 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
     },
   };
   let batches = slice_catchup_envelope(big_env, 4 * 1024);
-  assert!(batches.len() > 1, "expected large catch-up reply to be split");
+  assert!(
+    batches.len() > 1,
+    "expected large catch-up reply to be split"
+  );
   let mut flattened = Vec::new();
   for batch in batches {
     if let Msg::CatchUpReply { entry_li: part, .. } = batch.msg {
@@ -227,7 +230,9 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   assert!(matches!(
     n1.propose_joint(vec![NodeId(1), NodeId(2), NodeId(4)])
       .await,
-    Err(DriverErr::Consensus(ConsensusErr::CatchupIncomplete(NodeId(4))))
+    Err(DriverErr::Consensus(ConsensusErr::CatchupIncomplete(
+      NodeId(4)
+    )))
   ));
   n1.add_candidate(NodeId(4), n4.local_addr()).unwrap();
   n2.add_candidate(NodeId(4), n4.local_addr()).unwrap();
@@ -244,9 +249,24 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   .await
   .unwrap();
 
-  wait_single_cfg(&n1, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
-  wait_single_cfg(&n2, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
-  wait_single_cfg(&n4, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  wait_single_cfg(
+    &n1,
+    &[NodeId(1), NodeId(2), NodeId(4)],
+    Duration::from_secs(5),
+  )
+  .await;
+  wait_single_cfg(
+    &n2,
+    &[NodeId(1), NodeId(2), NodeId(4)],
+    Duration::from_secs(5),
+  )
+  .await;
+  wait_single_cfg(
+    &n4,
+    &[NodeId(1), NodeId(2), NodeId(4)],
+    Duration::from_secs(5),
+  )
+  .await;
   assert_eq!(n1.local_addr(), n1_addr);
   assert_eq!(n2.local_addr(), n2_addr);
   assert_eq!(n1.comm_peer_li(), vec![NodeId(2), NodeId(4)]);
@@ -406,7 +426,12 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   )
   .await
   .unwrap();
-  wait_single_cfg(&n1, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  wait_single_cfg(
+    &n1,
+    &[NodeId(1), NodeId(2), NodeId(4)],
+    Duration::from_secs(5),
+  )
+  .await;
   wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
   wait_outbox_zero(&n1, Duration::from_millis(500)).await;
 
@@ -433,9 +458,11 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
   let n1_addr = n1.local_addr();
   let n2_addr = n2.local_addr();
   n1.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
-  n1.try_set_peer_addr(NodeId(3), cur_third.local_addr()).unwrap();
+  n1.try_set_peer_addr(NodeId(3), cur_third.local_addr())
+    .unwrap();
   n2.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
-  n2.try_set_peer_addr(NodeId(3), cur_third.local_addr()).unwrap();
+  n2.try_set_peer_addr(NodeId(3), cur_third.local_addr())
+    .unwrap();
   cur_third.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
   cur_third.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
 
@@ -471,8 +498,18 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
     )
     .await
     .unwrap();
-    wait_single_cfg(&n1, &[NodeId(1), NodeId(2), next_id], Duration::from_secs(5)).await;
-    wait_single_cfg(&n2, &[NodeId(1), NodeId(2), next_id], Duration::from_secs(5)).await;
+    wait_single_cfg(
+      &n1,
+      &[NodeId(1), NodeId(2), next_id],
+      Duration::from_secs(5),
+    )
+    .await;
+    wait_single_cfg(
+      &n2,
+      &[NodeId(1), NodeId(2), next_id],
+      Duration::from_secs(5),
+    )
+    .await;
     wait_single_cfg(
       &next_node,
       &[NodeId(1), NodeId(2), next_id],

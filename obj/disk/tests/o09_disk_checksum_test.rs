@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_obj_disk::{
-  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_VERSION,
-  SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
+  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_VERSION, SyncPolicy,
+  seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::Epoch;
@@ -73,21 +73,40 @@ fn disk_persists_both_crc32_and_crc32c_and_rejects_swapped_publish() {
     // Valid CRC32C and CRC32 entries coexist cleanly across reopen.
     let k_32c = ObjKey::parse("vec/crc32c").unwrap();
     let m_32c = store
-      .put_verified(&k_32c, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
+      .put_verified(
+        &k_32c,
+        STD_VEC,
+        PutCond::if_absent(),
+        Checksum::crc32c(STD_VEC),
+      )
       .await
       .unwrap();
-    assert_eq!(m_32c.checksum, Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C));
+    assert_eq!(
+      m_32c.checksum,
+      Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
+    );
 
     let k_32 = ObjKey::parse("vec/crc32").unwrap();
     let m_32 = store
-      .put_verified(&k_32, STD_VEC, PutCond::if_absent(), Checksum::crc32(STD_VEC))
+      .put_verified(
+        &k_32,
+        STD_VEC,
+        PutCond::if_absent(),
+        Checksum::crc32(STD_VEC),
+      )
       .await
       .unwrap();
-    assert_eq!(m_32.checksum, Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32));
+    assert_eq!(
+      m_32.checksum,
+      Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
+    );
     drop(store);
 
     let reopened = DiskObjStore::open(cfg).await.unwrap();
-    assert_eq!(reopened.head(&k_32c).await.unwrap().checksum, m_32c.checksum);
+    assert_eq!(
+      reopened.head(&k_32c).await.unwrap().checksum,
+      m_32c.checksum
+    );
     assert_eq!(reopened.get(&k_32c).await.unwrap().data, STD_VEC);
     assert_eq!(reopened.head(&k_32).await.unwrap().checksum, m_32.checksum);
     assert_eq!(reopened.get(&k_32).await.unwrap().data, STD_VEC);
@@ -110,10 +129,18 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     let store = DiskObjStore::open(cfg.clone()).await.unwrap();
     let key = ObjKey::parse("vec/only").unwrap();
     store
-      .put_verified(&key, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
+      .put_verified(
+        &key,
+        STD_VEC,
+        PutCond::if_absent(),
+        Checksum::crc32c(STD_VEC),
+      )
       .await
       .unwrap();
-    assert_eq!(store.fence_epoch("scope-a", Epoch(3)).await.unwrap(), Epoch(3));
+    assert_eq!(
+      store.fence_epoch("scope-a", Epoch(3)).await.unwrap(),
+      Epoch(3)
+    );
 
     let entry = store.catalog_entry(&key).await.unwrap().unwrap();
     let seg_path = dir.0.join("segments").join("seg_000000.dat");
@@ -125,7 +152,10 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     bad_ver[f_start + 4..f_start + 6].copy_from_slice(&2_u16.to_le_bytes());
     recompute_frame_hdr_crc32c(&mut bad_ver[f_start..f_start + 48]);
     fs::write(&seg_path, &bad_ver).unwrap();
-    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+    assert!(matches!(
+      store.head(&key).await,
+      Err(ObjErr::Corrupt { .. })
+    ));
     assert!(matches!(store.get(&key).await, Err(ObjErr::Corrupt { .. })));
     assert!(matches!(
       store.range_read(&key, RangeSpec { off: 0, len: 4 }).await,
@@ -137,7 +167,10 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     bad_codec[f_start + 8] = 99;
     recompute_frame_hdr_crc32c(&mut bad_codec[f_start..f_start + 48]);
     fs::write(&seg_path, &bad_codec).unwrap();
-    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+    assert!(matches!(
+      store.head(&key).await,
+      Err(ObjErr::Corrupt { .. })
+    ));
 
     let legacy_ver = OBJ_VERSION - 1;
 
@@ -166,7 +199,11 @@ fn disk_rejects_legacy_wal_v1_and_idx_v1() {
   rt.block_on(async {
     // Legacy v1 WAL frame.
     let wal_dir = CleanDir(temp_root("wal-v1"));
-    drop(DiskObjStore::open(DiskCfg::new(wal_dir.0.clone())).await.unwrap());
+    drop(
+      DiskObjStore::open(DiskCfg::new(wal_dir.0.clone()))
+        .await
+        .unwrap(),
+    );
     let mut wal = Vec::new();
     wal.extend_from_slice(b"CWAL");
     wal.push(1); // legacy WAL_VERSION = 1
@@ -181,7 +218,11 @@ fn disk_rejects_legacy_wal_v1_and_idx_v1() {
 
     // Legacy v1 catalog index footer.
     let idx_dir = CleanDir(temp_root("idx-v1"));
-    drop(DiskObjStore::open(DiskCfg::new(idx_dir.0.clone())).await.unwrap());
+    drop(
+      DiskObjStore::open(DiskCfg::new(idx_dir.0.clone()))
+        .await
+        .unwrap(),
+    );
     let mut footer = [0_u8; 56];
     footer[0..4].copy_from_slice(b"CATX");
     footer[4..6].copy_from_slice(&1_u16.to_le_bytes()); // legacy IDX_VERSION = 1

@@ -4,14 +4,12 @@
 //! (challenge/HMAC-SHA256 node-key signed root password reset) matching
 //! `anydb_cli`'s local UDS protocol.
 
-use core::{cell::Cell, str, time::Duration};
+use core::{str, time::Duration};
 use std::{
-  env,
   path::{Path, PathBuf},
   rc::Rc,
   time::{Instant, SystemTime, UNIX_EPOCH},
 };
-
 #[cfg(unix)]
 use std::{
   fs,
@@ -24,16 +22,20 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error as TenantError, TenantPlane};
 use hio::{
-  Either, current_net_core, fs as hio_fs, select, spawn_blocking, time::sleep,
-  try_spawn_local_in,
+  Either, current_net_core, fs as hio_fs, select, spawn_blocking, try_spawn_local_in,
   uds::{UnixListener, UnixStream},
 };
 use hio_exec::timeout;
-use hio_sync::Notify;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+mod bootstrap;
+pub use bootstrap::{
+  BootGate, ensure_startup_bootstrap, ensure_startup_bootstrap_wait,
+  ensure_startup_bootstrap_wait_with, spawn_bootstrap_poll_watcher,
+};
 
 use super::sched::BACKGROUND_GROUP;
 use crate::error::{Error, Result};
@@ -89,183 +91,6 @@ pub struct AdminUdsResponse {
   pub ok: bool,
   /// Human-readable status or error message.
   pub message: String,
-}
-
-/// Shared single-core readiness gate blocking public protocol listeners until initialized.
-#[derive(Clone, Default)]
-pub struct BootGate {
-  ready: Rc<Cell<bool>>,
-  notify: Rc<Notify>,
-}
-
-impl BootGate {
-  /// Creates a readiness gate initialized to `ready`.
-  #[must_use]
-  pub fn new(ready: bool) -> Self {
-    Self {
-      ready: Rc::new(Cell::new(ready)),
-      notify: Rc::new(Notify::new()),
-    }
-  }
-
-  /// Returns the shared readiness cell for `/healthz`.
-  #[must_use]
-  pub fn ready_flag(&self) -> Rc<Cell<bool>> {
-    Rc::clone(&self.ready)
-  }
-
-  /// Returns whether bootstrap has completed.
-  #[must_use]
-  pub fn is_ready(&self) -> bool {
-    self.ready.get()
-  }
-
-  /// Marks the gate ready and wakes all parked protocol listeners.
-  pub fn mark_ready(&self) {
-    if !self.ready.get() {
-      self.ready.set(true);
-      self.notify.notify_waiter_li();
-    }
-  }
-
-  /// Waits until bootstrap completes or `stop` triggers; returns `false` on stop.
-  pub async fn wait_ready(&self, stop: &Shutdown) -> bool {
-    while !self.ready.get() {
-      if stop.hit() {
-        return false;
-      }
-      if matches!(select(stop.wait(), self.notify.notified()).await, Either::Left(())) {
-        return false;
-      }
-    }
-    true
-  }
-}
-
-/// Polls `plane.is_bootstrap_completed()` until another node finishes initialization, then marks `boot_gate` ready.
-pub fn spawn_bootstrap_poll_watcher<B: KvStore + Clone + 'static>(
-  plane: &Rc<TenantPlane<B>>,
-  boot_gate: &BootGate,
-  stop: &Shutdown,
-) -> Result<()> {
-  if boot_gate.is_ready() {
-    return Ok(());
-  }
-  let p = Rc::clone(plane);
-  let gate = boot_gate.clone();
-  let s = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    loop {
-      if gate.is_ready() || s.hit() {
-        break;
-      }
-      match p.is_bootstrap_completed().await {
-        Ok(true) => {
-          gate.mark_ready();
-          break;
-        }
-        Ok(false) => {}
-        Err(err) => {
-          log::debug!("anydbd: bootstrap poll check failed: {err}");
-        }
-      }
-      if matches!(select(s.wait(), sleep(Duration::from_millis(50))).await, Either::Left(())) {
-        break;
-      }
-    }
-  })
-  .map(|_| ())
-  .map_err(|err| Error::Server(format!("failed to spawn bootstrap watcher: {err}")))
-}
-
-/// Evaluates `bootstrap_completed` and optionally auto-bootstraps via environment variables.
-pub async fn ensure_startup_bootstrap<B: KvStore + Clone>(plane: &TenantPlane<B>) -> Result<bool> {
-  if plane
-    .is_bootstrap_completed()
-    .await
-    .map_err(|err| Error::Server(format!("bootstrap check failed: {err}")))?
-  {
-    return Ok(true);
-  }
-  let pass = match env::var("ANYDB_INIT_ADMIN_PASSWORD") {
-    Ok(val) => val,
-    Err(env::VarError::NotPresent) => return Ok(false),
-    Err(env::VarError::NotUnicode(_)) => {
-      return Err(Error::Invalid(String::from(
-        "ANYDB_INIT_ADMIN_PASSWORD must be valid UTF-8",
-      )));
-    }
-  };
-  if pass.is_empty() {
-    return Ok(false);
-  }
-  let raw_user = match env::var("ANYDB_INIT_ADMIN_USER") {
-    Ok(val) => val,
-    Err(env::VarError::NotPresent) => String::new(),
-    Err(env::VarError::NotUnicode(_)) => {
-      return Err(Error::Invalid(String::from(
-        "ANYDB_INIT_ADMIN_USER must be valid UTF-8",
-      )));
-    }
-  };
-  let user = if raw_user.is_empty() {
-    "root"
-  } else {
-    raw_user.as_str()
-  };
-  match plane
-    .bootstrap_root_atomic(user, 1, pass.as_bytes(), EngineMask::ALL)
-    .await
-  {
-    Ok(_) => Ok(true),
-    Err(TenantError::Conflict) => plane
-      .is_bootstrap_completed()
-      .await
-      .map_err(|err| Error::Server(format!("bootstrap recheck failed: {err}"))),
-    Err(err) => Err(Error::Server(format!(
-      "env-driven startup bootstrap failed: {err}"
-    ))),
-  }
-}
-
-/// Evaluates startup bootstrap while retrying transient shard-discovery unavailability on multi-node startup.
-pub async fn ensure_startup_bootstrap_wait<B: KvStore + Clone>(
-  plane: &TenantPlane<B>,
-  multi_node: bool,
-  stop: &Shutdown,
-) -> Result<bool> {
-  let max_tries = if multi_node { 160 } else { 1 };
-  let mut attempt = 0_usize;
-  loop {
-    match ensure_startup_bootstrap(plane).await {
-      Ok(ready) => return Ok(ready),
-      Err(err) if attempt + 1 < max_tries && !stop.hit() => {
-        let msg = err.to_string();
-        if msg.contains("not held")
-          || msg.contains("unavailable")
-          || msg.contains("not routable")
-          || msg.contains("missing peer")
-          || msg.contains("stale epoch")
-          || msg.contains("lock timeout")
-          || msg.contains("wal unresolved")
-          || msg.contains("remote drive")
-          || msg.contains("rpc overloaded")
-          || msg.contains("rpc timeout")
-        {
-          attempt = attempt.saturating_add(1);
-          if matches!(
-            select(stop.wait(), sleep(Duration::from_millis(100))).await,
-            Either::Left(())
-          ) {
-            return Err(err);
-          }
-          continue;
-        }
-        return Err(err);
-      }
-      Err(err) => return Err(err),
-    }
-  }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -447,7 +272,9 @@ async fn write_all_uds(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
     let (res, _) = stream.write(chunk).await;
     let wrote = res.map_err(|err| Error::Server(format!("admin uds write failed: {err}")))?;
     if wrote == 0 {
-      return Err(Error::Server(String::from("admin uds closed while writing")));
+      return Err(Error::Server(String::from(
+        "admin uds closed while writing",
+      )));
     }
     offset = offset.saturating_add(wrote);
   }
@@ -478,16 +305,7 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
 }
 
 fn is_init_transient_route_err(err: &TenantError) -> bool {
-  if matches!(err, TenantError::Conflict) {
-    return false;
-  }
-  let msg = err.to_string();
-  msg.contains("stale epoch: expected 0")
-    || msg.contains("not held")
-    || msg.contains("not routable")
-    || msg.contains("missing peer")
-    || msg.contains("unavailable")
-    || msg.contains("connection closed")
+  bootstrap::is_transient_tenant_err(err)
 }
 
 async fn process_admin_request<B: KvStore + Clone>(
@@ -561,7 +379,9 @@ async fn process_admin_request<B: KvStore + Clone>(
               Err(err) => {
                 return AdminUdsResponse {
                   ok: false,
-                  message: format!("bootstrap status recheck failed after {attempt} retries: {err}"),
+                  message: format!(
+                    "bootstrap status recheck failed after {attempt} retries: {err}"
+                  ),
                 };
               }
             },
@@ -706,9 +526,7 @@ async fn handle_uds_client<B: KvStore + Clone>(
 
   let req_line = read_line_uds(&mut stream).await?;
   let resp = match sonic_rs::from_str::<AdminUdsRequest>(req_line.trim()) {
-    Ok(req) => {
-      process_admin_request(plane, node_key_path, gate, &nonce_hex, ts_ms, req).await
-    }
+    Ok(req) => process_admin_request(plane, node_key_path, gate, &nonce_hex, ts_ms, req).await,
     Err(err) => AdminUdsResponse {
       ok: false,
       message: format!("invalid admin request: {err}"),

@@ -7,7 +7,6 @@ use core::{
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-
 use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;

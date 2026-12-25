@@ -31,25 +31,35 @@ fn trim_evicts_lru_tail_and_preserves_hot_keys() -> TestResult {
 
     // Populate in order k1 (oldest) -> k4 (newest).
     for k in [k1, k2, k3, k4] {
-      let _ = cache.alloc_one_budget(k, AutoIdKind::Int8, 0, budget).await?;
+      let _ = cache
+        .alloc_one_budget(k, AutoIdKind::Int8, 0, budget)
+        .await?;
     }
     // Touch k1 so it becomes MRU; k2 becomes the oldest tail entry.
-    let _ = cache.alloc_one_budget(k1, AutoIdKind::Int8, 0, budget).await?;
+    let _ = cache
+      .alloc_one_budget(k1, AutoIdKind::Int8, 0, budget)
+      .await?;
     let fetch_before = cache.store().fetch_cnt();
 
     // Trim to 2 entries: must evict k2 and k3, preserving k4 and hot k1.
     let dropped = cache.reclaim(2);
     assert_eq!(dropped, 2);
 
-    let _ = cache.alloc_one_budget(k1, AutoIdKind::Int8, 0, budget).await?;
-    let _ = cache.alloc_one_budget(k4, AutoIdKind::Int8, 0, budget).await?;
+    let _ = cache
+      .alloc_one_budget(k1, AutoIdKind::Int8, 0, budget)
+      .await?;
+    let _ = cache
+      .alloc_one_budget(k4, AutoIdKind::Int8, 0, budget)
+      .await?;
     assert_eq!(
       cache.store().fetch_cnt(),
       fetch_before,
       "hot k1 and k4 must stay cached"
     );
 
-    let _ = cache.alloc_one_budget(k2, AutoIdKind::Int8, 0, budget).await?;
+    let _ = cache
+      .alloc_one_budget(k2, AutoIdKind::Int8, 0, budget)
+      .await?;
     assert!(
       cache.store().fetch_cnt() > fetch_before,
       "cold tail k2 must have been evicted"
@@ -77,14 +87,18 @@ fn invalidate_org_and_db_use_secondary_indices() -> TestResult {
     let o1_d2 = AutoIdKey::column(1, 2, 10, 1);
     let o2_d1 = AutoIdKey::column(2, 1, 10, 1);
     for k in [o1_d1, o1_d2, o2_d1] {
-      let _ = cache.alloc_one_budget(k, AutoIdKind::Int8, 0, budget).await?;
+      let _ = cache
+        .alloc_one_budget(k, AutoIdKind::Int8, 0, budget)
+        .await?;
     }
 
     assert_eq!(cache.invalidate_org(999), 0);
     assert_eq!(cache.invalidate_db(1, 1), 1);
     assert_eq!(cache.invalidate_org(1), 1);
     let fetch_before = cache.store().fetch_cnt();
-    let _ = cache.alloc_one_budget(o2_d1, AutoIdKind::Int8, 0, budget).await?;
+    let _ = cache
+      .alloc_one_budget(o2_d1, AutoIdKind::Int8, 0, budget)
+      .await?;
     assert_eq!(
       cache.store().fetch_cnt(),
       fetch_before,

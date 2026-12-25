@@ -418,7 +418,12 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     txn.commit().await?;
     let scoped = cluster.scoped_by_name("anydb")?;
     let page = scoped.poll_cdc(CdcCursor::ZERO, 16, None).await?;
-    assert!(page.event_li.iter().any(|ev| ev.key == b"repl" && ev.txn_source == 1));
+    assert!(
+      page
+        .event_li
+        .iter()
+        .any(|ev| ev.key == b"repl" && ev.txn_source == 1)
+    );
 
     let cluster = MockKvCluster::new();
     let mut bulk = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;

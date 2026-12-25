@@ -6,7 +6,6 @@ use anydb_base::{
   BoundedLru, ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_spi_type::{DeadlineMs, EngineId};
 use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
   FIRST_USER_OID, MetaObject, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
@@ -16,6 +15,7 @@ use anydb_spi_kv::{
   CdcEvent, CdcOp, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
   LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
+use anydb_spi_type::{DeadlineMs, EngineId};
 use hio::MockRuntime;
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
@@ -336,7 +336,11 @@ impl KvTxn for RaceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.inner.commit(fence_li, deadline).await
   }
 
@@ -430,7 +434,10 @@ impl KvStore for RaceClient {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

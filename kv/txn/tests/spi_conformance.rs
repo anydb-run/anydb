@@ -21,7 +21,10 @@ async fn make_store(
   tag: &str,
   shard_cnt: u64,
   epoch: u64,
-) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>) {
+) -> (
+  PathBuf,
+  LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>,
+) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -80,7 +83,10 @@ async fn lsm_kv_txn_scan_into_overlay_reverse_and_reuse() {
 
   let mut batch = KvBatch::new();
   let invalid = KeyRange::forward(b"z", b"a", 4);
-  assert_eq!(tx.scan_into(&invalid, &mut batch, None).await, Err(KvErr::InvalidRange));
+  assert_eq!(
+    tx.scan_into(&invalid, &mut batch, None).await,
+    Err(KvErr::InvalidRange)
+  );
 
   let zero = KeyRange::forward(b"txs/", b"txs0", 0);
   assert_eq!(

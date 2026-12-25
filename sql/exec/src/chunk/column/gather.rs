@@ -447,9 +447,7 @@ fn gather_decimal64_chunks(
   for &src in src_li {
     match src {
       ColumnVec::Decimal64 {
-        buf,
-        scale: other,
-        ..
+        buf, scale: other, ..
       } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
       _ => return Ok(false),
     }
@@ -479,9 +477,7 @@ fn gather_decimal128_chunks(
   for &src in src_li {
     match src {
       ColumnVec::Decimal128 {
-        buf,
-        scale: other,
-        ..
+        buf, scale: other, ..
       } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
       _ => return Ok(false),
     }
@@ -516,9 +512,9 @@ pub(super) fn fixed_decimal_cache<'a, T: Copy + Into<i128>>(
 
 /// Reports heap bytes held by a materialized fixed-decimal borrow cache.
 pub(super) fn fixed_decimal_cache_byte_len(cache: &OnceCell<Vec<SqlDecimal>>) -> usize {
-  cache
-    .get()
-    .map_or(0, |value_li| value_li.capacity().saturating_mul(size_of::<SqlDecimal>()))
+  cache.get().map_or(0, |value_li| {
+    value_li.capacity().saturating_mul(size_of::<SqlDecimal>())
+  })
 }
 
 /// Gathers owned rows directly without `Datum`.
@@ -755,7 +751,9 @@ impl ColumnVec {
       Self::Float8(dst) => gather_chunks_arm!(dst, src_li, hit_li, Float8, gather_fixed_chunks),
       Self::Date(dst) => gather_chunks_arm!(dst, src_li, hit_li, Date, gather_fixed_chunks),
       Self::Time(dst) => gather_chunks_arm!(dst, src_li, hit_li, Time, gather_fixed_chunks),
-      Self::Timestamp(dst) => gather_chunks_arm!(dst, src_li, hit_li, Timestamp, gather_fixed_chunks),
+      Self::Timestamp(dst) => {
+        gather_chunks_arm!(dst, src_li, hit_li, Timestamp, gather_fixed_chunks)
+      }
       Self::Interval(dst) => gather_chunks_arm!(dst, src_li, hit_li, Interval, gather_fixed_chunks),
       Self::Uuid(dst) => gather_chunks_arm!(dst, src_li, hit_li, Uuid, gather_fixed_chunks),
       Self::Int128(dst) => gather_chunks_arm!(dst, src_li, hit_li, Int128, gather_fixed_chunks),

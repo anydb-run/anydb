@@ -119,7 +119,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         let _ = probe.rollback().await;
         let start_ts = start_ts?;
         let nonce = self.next_task_id(start_ts, budget).await?;
-        Some(BackfillBarrier::arm(safe_point, self.keyspace(), start_ts, nonce)?)
+        Some(BackfillBarrier::arm(
+          safe_point,
+          self.keyspace(),
+          start_ts,
+          nonce,
+        )?)
       }
       None => None,
     };
@@ -355,11 +360,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Persists updated backfill cursor/progress for an active `ADD COLUMN` job.
-  async fn save_add_column_job_point(
-    &self,
-    job: &DdlJob,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
+  async fn save_add_column_job_point(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
     let shard = self.queue.shard_of(job.org_id);
     let key = active_key(shard, job.job_id, job.org_id);
     let deadline = budget_deadline(budget)?;
@@ -371,7 +372,8 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         return Err(err);
       }
     };
-    let mutation = CatalogMutation::put(&key, &encoded).with_cond(anydb_spi_kv::WriteCond::IfPresent);
+    let mutation =
+      CatalogMutation::put(&key, &encoded).with_cond(anydb_spi_kv::WriteCond::IfPresent);
     commit_ddl_txn_mutations(self.backend(), txn, vec![mutation], budget).await?;
     Ok(())
   }

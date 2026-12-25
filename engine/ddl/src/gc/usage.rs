@@ -5,20 +5,28 @@ use anydb_catalog::{CatalogMutation, gc_task_done_key, is_cas_conflict};
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_SUBJECT_DB, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta,
 };
-use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec};
 use anydb_spi_type::{EngineId, RowCodec, RowScratch};
 use anydb_store::KvRelTable;
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations, tso_to_hlc_u64};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, tso_to_hlc_u64};
 
 /// Fixed rows read by one asynchronous accounting page.
 pub(super) const USAGE_SCAN_PAGE: u32 = 1_024;
 
 /// One raw key/value pair emitted for a completed usage page.
 type RawPair = (Vec<u8>, Vec<u8>);
+
+/// Pending signed storage delta accumulated from one scanned usage GC page.
+struct UsageDeltaSpec {
+  row_key: UsageDeltaRowKey,
+  kv_key: Vec<u8>,
+  sign: i8,
+  page_byte: u64,
+}
 
 /// Builds the R03 `usage_delta` (table 6) physical row key for `row_key`.
 fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Result<Vec<u8>> {
@@ -31,31 +39,21 @@ fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Result<Vec<u8>> {
   )
 }
 
-/// Decodes an existing `SROW`-encoded `UsageDeltaRow`, returning `None` if absent.
-async fn read_existing_usage_delta<B: KvStore>(
-  backend: &B,
-  key: &[u8],
-  budget: TimeoutBudget,
-) -> Result<Option<UsageDeltaRow>> {
-  let deadline = budget_deadline(budget)?;
-  let Some(raw) = backend.get(key, None, deadline).await? else {
-    return Ok(None);
-  };
+/// Decodes one `SROW`-encoded `UsageDeltaRow` from raw KV value bytes.
+fn decode_usage_delta_row(raw: &[u8]) -> Result<UsageDeltaRow> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec
-    .decode_row(&[], &raw, &[], &mut scratch)
+    .decode_row(&[], raw, &[], &mut scratch)
     .map_err(|_| Error::InvalidJob("malformed R03 usage_delta row"))?;
-  let row = UsageDeltaRow::decode(&decoded)
-    .map_err(|_| Error::InvalidJob("corrupt R03 usage_delta columns"))?;
-  Ok(Some(row))
+  UsageDeltaRow::decode(&decoded).map_err(|_| Error::InvalidJob("corrupt R03 usage_delta columns"))
 }
 
 /// Processes one bounded page of a SQL usage-accounting task.
 ///
 /// Each page either advances the stored remaining range or retires the task
-/// while atomically emitting its negative or positive `usage_delta` storage
-/// delta. A CAS conflict leaves the task for the next drain pass without
-/// writing a duplicate delta.
+/// while atomically reading, accumulating, and committing its `usage_delta`
+/// storage delta inside the same KV transaction. A CAS conflict leaves the task
+/// for the next drain pass without losing concurrent updates.
 pub(super) async fn step_usage_task<B: KvStore>(
   backend: &B,
   task_key: &[u8],
@@ -96,9 +94,15 @@ pub(super) async fn step_usage_task<B: KvStore>(
     None
   } else {
     for pair in &page {
-      page_byte = page_byte.saturating_add(
-        u64::try_from(pair.key.len().saturating_add(pair.val.len())).unwrap_or(u64::MAX),
-      );
+      let pair_byte = pair
+        .key
+        .len()
+        .checked_add(pair.val.len())
+        .and_then(|len| u64::try_from(len).ok())
+        .ok_or(Error::InvalidJob("usage GC page pair byte size overflow"))?;
+      page_byte = page_byte
+        .checked_add(pair_byte)
+        .ok_or(Error::InvalidJob("usage GC page total byte overflow"))?;
     }
     let last_key = page
       .last()
@@ -112,7 +116,7 @@ pub(super) async fn step_usage_task<B: KvStore>(
   } else {
     remaining.remove(0);
   }
-  let raw = if page_byte == 0 {
+  let delta = if page_byte == 0 {
     None
   } else {
     let row_key = UsageDeltaRowKey {
@@ -123,52 +127,99 @@ pub(super) async fn step_usage_task<B: KvStore>(
       hour_ts: at_hour,
     };
     let kv_key = usage_delta_kv_key(&row_key)?;
-    let existing = read_existing_usage_delta(backend, &kv_key, budget).await?;
-    Some(usage_raw_row(
-      &row_key,
+    Some(UsageDeltaSpec {
+      row_key,
       kv_key,
       sign,
       page_byte,
-      existing.as_ref(),
-    ))
+    })
   };
   if remaining.is_empty() {
-    finish_task(backend, task_key, task, raw, budget).await
+    finish_task(backend, task_key, task, delta, budget).await
   } else {
     let mut updated = task.clone();
     updated.range_li = remaining;
-    let mut mutation_li =
-      vec![CatalogMutation::put(task_key, &updated.encode()?).with_cond(WriteCond::IfPresent)];
-    if let Some((key, value)) = raw {
-      mutation_li.push(CatalogMutation::put(&key, &value));
-    }
-    match commit_ddl_mutations(backend, mutation_li, budget).await {
-      Ok(_) => Ok(0),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(0),
-      Err(err) => Err(err),
-    }
+    let task_mut =
+      CatalogMutation::put(task_key, &updated.encode()?).with_cond(WriteCond::IfPresent);
+    commit_usage_step(backend, task_mut, None, delta, budget).await?;
+    Ok(0)
   }
 }
 
-/// Retires one completed usage task and emits its accumulated delta atomically.
+/// Retires one completed usage task and commits its accumulated delta atomically.
 async fn finish_task<B: KvStore>(
   backend: &B,
   task_key: &[u8],
   task: &GcTask,
-  raw: Option<RawPair>,
+  delta: Option<UsageDeltaSpec>,
   budget: TimeoutBudget,
 ) -> Result<usize> {
   let done_key = gc_task_done_key(task.keyspace_id, task.org_id, task.task_id);
-  let mut mutation_li = vec![
-    CatalogMutation::delete(task_key).with_cond(WriteCond::IfPresent),
-    CatalogMutation::delete(&done_key),
-  ];
-  if let Some((key, value)) = raw {
-    mutation_li.push(CatalogMutation::put(&key, &value));
+  let task_mut = CatalogMutation::delete(task_key).with_cond(WriteCond::IfPresent);
+  if commit_usage_step(backend, task_mut, Some(&done_key), delta, budget).await? {
+    Ok(task.range_li.len().max(1))
+  } else {
+    Ok(0)
   }
-  match commit_ddl_mutations(backend, mutation_li, budget).await {
-    Ok(_) => Ok(task.range_li.len().max(1)),
-    Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(0),
+}
+
+/// Reads any existing `usage_delta` bucket row inside `backend.begin(...)`, adds `delta`,
+/// and commits together with `task_mut` (and optional `done_key` deletion).
+async fn commit_usage_step<B: KvStore>(
+  backend: &B,
+  task_mut: CatalogMutation,
+  done_key: Option<&[u8]>,
+  delta: Option<UsageDeltaSpec>,
+  budget: TimeoutBudget,
+) -> Result<bool> {
+  let deadline = budget_deadline(budget)?;
+  let txn = backend.begin(deadline).await?;
+  let mut mutation_li = Vec::with_capacity(3);
+  mutation_li.push(task_mut);
+  if let Some(done_key) = done_key {
+    mutation_li.push(CatalogMutation::delete(done_key));
+  }
+  if let Some(UsageDeltaSpec {
+    row_key,
+    kv_key,
+    sign,
+    page_byte,
+  }) = delta
+  {
+    let existing_raw = match txn.get(&kv_key, deadline).await {
+      Ok(raw) => raw,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+    };
+    let existing = match existing_raw {
+      Some(raw) => match decode_usage_delta_row(&raw) {
+        Ok(row) => Some(row),
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      },
+      None => None,
+    };
+    let cond = if existing.is_some() {
+      WriteCond::IfPresent
+    } else {
+      WriteCond::IfAbsent
+    };
+    let (key, value) = match usage_raw_row(&row_key, kv_key, sign, page_byte, existing.as_ref()) {
+      Ok(pair) => pair,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    mutation_li.push(CatalogMutation::put_owned(key, value).with_cond(cond));
+  }
+  match commit_ddl_txn_mutations(backend, txn, mutation_li, budget).await {
+    Ok(_) => Ok(true),
+    Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
     Err(err) => Err(err),
   }
 }
@@ -180,12 +231,15 @@ fn usage_raw_row(
   sign: i8,
   page_byte: u64,
   existing: Option<&UsageDeltaRow>,
-) -> RawPair {
-  let magnitude = i64::try_from(page_byte).unwrap_or(i64::MAX);
+) -> Result<RawPair> {
+  let magnitude =
+    i64::try_from(page_byte).map_err(|_| Error::InvalidJob("usage_delta page bytes overflow"))?;
   let signed = if sign >= 0 {
     magnitude
   } else {
-    magnitude.saturating_neg()
+    magnitude
+      .checked_neg()
+      .ok_or(Error::InvalidJob("usage_delta signed delta overflow"))?
   };
   let mut row = existing.cloned().unwrap_or_else(|| UsageDeltaRow {
     tenant_id: row_key.tenant_id,
@@ -195,11 +249,14 @@ fn usage_raw_row(
     hour_ts: row_key.hour_ts,
     ..UsageDeltaRow::default()
   });
-  row.byte_cnt = row.byte_cnt.saturating_add(signed);
+  row.byte_cnt = row
+    .byte_cnt
+    .checked_add(signed)
+    .ok_or(Error::InvalidJob("usage_delta byte_cnt overflow"))?;
   let mut value = Vec::new();
   let mut builder = RowBuilder::new(&mut value);
-  if row.encode(&mut builder).is_err() {
-    value.clear();
-  }
-  (kv_key, value)
+  row
+    .encode(&mut builder)
+    .map_err(|_| Error::InvalidJob("failed to encode R03 usage_delta row"))?;
+  Ok((kv_key, value))
 }

@@ -110,6 +110,9 @@ fn sparse_chunk_round_trips_and_rejects_corrupt_eliasfano() -> Result<(), TestEr
 
   // Explicit `CODEC_ELIAS_FANO` corruption must return `CorruptRow`, never panic.
   let bad_ef = [ROW_VERSION, CODEC_ELIAS_FANO, b'E', b'L', b'F', b'N', 99];
-  assert!(matches!(decode_chunk(&bad_ef), Err(GinError::CorruptRow(_))));
+  assert!(matches!(
+    decode_chunk(&bad_ef),
+    Err(GinError::CorruptRow(_))
+  ));
   Ok(())
 }

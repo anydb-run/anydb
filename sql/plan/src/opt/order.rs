@@ -126,7 +126,6 @@ pub struct SortKeyQuery {
 /// Alias for one ordered key item in a [`PhysicalProperty`].
 pub type SortItem = SortKeyQuery;
 
-
 /// Explicit physical ordering property propagating across plan nodes.
 ///
 /// Carries ordered `sort_item_li` (exact direction and null placement), a
@@ -339,7 +338,6 @@ pub(crate) fn order_satisfies(
   let fixed_k: Vec<KeyId> = fixed_li.iter().copied().map(KeyId::Col).collect();
   keys_satisfy_sort(&provided, &required, &fixed_k)
 }
-
 
 /// Resolves the grouping order requirement of `input` down to a scan leaf or `Sort`.
 pub fn resolve_group_order(

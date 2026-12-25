@@ -8,6 +8,14 @@ use core::{
 use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;
+use anydb_rel_sys::{
+  CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
+  CRON_RUN_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GLOBAL_ROUTE_SCHEMA, GRANT_SCHEMA,
+  OUTBOX_SCHEMA, PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA,
+  TENANT_CHILD_SCHEMA, TENANT_RETIRE_TASK_SCHEMA, TENANT_SCHEMA, TRIGGER_ERROR_SCHEMA,
+  TRIGGER_RULE_SCHEMA, USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA,
+  USAGE_ROLLUP_SCHEMA, control_plane_schema,
+};
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
   CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, PutMode, RelCatalog, RelCdc, RelErr,
@@ -19,14 +27,6 @@ use anydb_spi_type::{
   ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, TableId, TenantId,
 };
 use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_row};
-use anydb_rel_sys::{
-  CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
-  CRON_RUN_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GLOBAL_ROUTE_SCHEMA, GRANT_SCHEMA,
-  OUTBOX_SCHEMA, PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA,
-  TENANT_CHILD_SCHEMA, TENANT_RETIRE_TASK_SCHEMA, TENANT_SCHEMA, TRIGGER_ERROR_SCHEMA,
-  TRIGGER_RULE_SCHEMA, USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA,
-  USAGE_ROLLUP_SCHEMA, control_plane_schema,
-};
 use ihash::{HashSet, HashSetExt};
 
 const SYS_ORG: OrgId = OrgId::new(0);
@@ -113,15 +113,37 @@ fn registry_invariants_and_r03_policies() {
       schema.table_id
     );
     assert_eq!(schema.kind, TableKind::Static);
-    assert!(id_set.insert(schema.table_id), "duplicate table_id {}", schema.table_id);
-    assert!(name_set.insert(schema.name), "duplicate name {}", schema.name);
-    assert!(!schema.col_li.is_empty(), "table {} has no columns", schema.name);
+    assert!(
+      id_set.insert(schema.table_id),
+      "duplicate table_id {}",
+      schema.table_id
+    );
+    assert!(
+      name_set.insert(schema.name),
+      "duplicate name {}",
+      schema.name
+    );
+    assert!(
+      !schema.col_li.is_empty(),
+      "table {} has no columns",
+      schema.name
+    );
 
     let mut col_set = HashSet::new();
     let mut col_name_set = HashSet::new();
     for col in schema.col_li {
-      assert!(col_set.insert(col.col_id), "duplicate col_id {} in {}", col.col_id, schema.name);
-      assert!(col_name_set.insert(col.name), "duplicate col name {} in {}", col.name, schema.name);
+      assert!(
+        col_set.insert(col.col_id),
+        "duplicate col_id {} in {}",
+        col.col_id,
+        schema.name
+      );
+      assert!(
+        col_name_set.insert(col.name),
+        "duplicate col name {} in {}",
+        col.name,
+        schema.name
+      );
     }
 
     for &shard_col in schema.shard_by {
@@ -158,33 +180,121 @@ fn registry_invariants_and_r03_policies() {
   }
 
   let expected_meta: &[(TableId, CdcMode, WritePolicy)] = &[
-    (TENANT_SCHEMA.table_id, CdcMode::Gate, WritePolicy::ControlPlaneOnly),
-    (TENANT_CHILD_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (TENANT_RETIRE_TASK_SCHEMA.table_id, CdcMode::None, WritePolicy::ReadOnly),
-    (PRINCIPAL_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (PRINCIPAL_PG_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (PRINCIPAL_MEMBER_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (CREDENTIAL_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlPlaneOnly),
-    (GRANT_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (RESOURCE_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (GLOBAL_NAME_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (GLOBAL_ROUTE_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (GLOBAL_ALLOC_SCHEMA.table_id, CdcMode::None, WritePolicy::ReadOnly),
-    (USAGE_DELTA_SCHEMA.table_id, CdcMode::None, WritePolicy::ReadOnly),
-    (USAGE_META_DELTA_SCHEMA.table_id, CdcMode::None, WritePolicy::ReadOnly),
-    (USAGE_ROLLUP_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (USAGE_PUB_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
-    (TRIGGER_RULE_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (TRIGGER_ERROR_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
+    (
+      TENANT_SCHEMA.table_id,
+      CdcMode::Gate,
+      WritePolicy::ControlPlaneOnly,
+    ),
+    (
+      TENANT_CHILD_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      TENANT_RETIRE_TASK_SCHEMA.table_id,
+      CdcMode::None,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      PRINCIPAL_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      PRINCIPAL_PG_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      PRINCIPAL_MEMBER_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      CREDENTIAL_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlPlaneOnly,
+    ),
+    (
+      GRANT_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      RESOURCE_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      GLOBAL_NAME_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      GLOBAL_ROUTE_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      GLOBAL_ALLOC_SCHEMA.table_id,
+      CdcMode::None,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      USAGE_DELTA_SCHEMA.table_id,
+      CdcMode::None,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      USAGE_META_DELTA_SCHEMA.table_id,
+      CdcMode::None,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      USAGE_ROLLUP_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      USAGE_PUB_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
+    (
+      TRIGGER_RULE_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      TRIGGER_ERROR_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
     (OUTBOX_SCHEMA.table_id, CdcMode::None, WritePolicy::ReadOnly),
-    (CRON_JOB_SCHEMA.table_id, CdcMode::Row, WritePolicy::ControlledDirect),
-    (CRON_RUN_SCHEMA.table_id, CdcMode::Row, WritePolicy::ReadOnly),
+    (
+      CRON_JOB_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ControlledDirect,
+    ),
+    (
+      CRON_RUN_SCHEMA.table_id,
+      CdcMode::Row,
+      WritePolicy::ReadOnly,
+    ),
   ];
   assert_eq!(expected_meta.len(), 21);
   for &(id, cdc, policy) in expected_meta {
     let schema = control_plane_schema(id).expect("schema registered");
-    assert_eq!(schema.cdc_mode, cdc, "cdc_mode mismatch for {}", schema.name);
-    assert_eq!(schema.write_policy, policy, "write_policy mismatch for {}", schema.name);
+    assert_eq!(
+      schema.cdc_mode, cdc,
+      "cdc_mode mismatch for {}",
+      schema.name
+    );
+    assert_eq!(
+      schema.write_policy, policy,
+      "write_policy mismatch for {}",
+      schema.name
+    );
   }
 
   assert_eq!(TENANT_SCHEMA.cdc_mode, CdcMode::Gate);

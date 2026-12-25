@@ -246,13 +246,13 @@ impl<B: KvStore> Catalog<B> {
       for key in expired_key_li {
         mutation_li.push(CatalogMutation::delete(&key));
       }
-      mutation_li.push(
-        CatalogMutation::put(&holder_key, &next.encode()).with_cond(if self_existing {
+      mutation_li.push(CatalogMutation::put(&holder_key, &next.encode()).with_cond(
+        if self_existing {
           WriteCond::IfPresent
         } else {
           WriteCond::IfAbsent
-        }),
-      );
+        },
+      ));
       match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(Some(next)),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}

@@ -448,7 +448,9 @@ impl<B: KvStore> Catalog<B> {
     let deadline = budget_deadline(budget)?;
     let txn = self.begin_txn(budget).await?;
     let ts = hlc_to_tso_u64(txn.start_ts())?;
-    let raw = txn.get(&db_key(org_id.get(), db_id.get()), deadline).await?;
+    let raw = txn
+      .get(&db_key(org_id.get(), db_id.get()), deadline)
+      .await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
   }
@@ -488,7 +490,9 @@ impl<B: KvStore> Catalog<B> {
     };
     let db_id = DatabaseId::new(decode_u64_be(&id_raw)?);
     reject_reserved_db(db_id)?;
-    let raw = txn.get(&db_key(org_id.get(), db_id.get()), deadline).await?;
+    let raw = txn
+      .get(&db_key(org_id.get(), db_id.get()), deadline)
+      .await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
   }

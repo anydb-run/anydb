@@ -41,13 +41,21 @@ fn push_scan(
   })))?)
 }
 
-fn estimate_filter_rows(plan: &PlanIr, pattern: &'static str, stats: &StatsCatalog) -> TestResult<f64> {
+fn estimate_filter_rows(
+  plan: &PlanIr,
+  pattern: &'static str,
+  stats: &StatsCatalog,
+) -> TestResult<f64> {
   let mut p = plan.clone();
   let scan = push_scan(&mut p, 1, &[1, 2], Some(0), None)?;
   let col = p.push_expr(ExprNode::Column(1), ty(SqlType::Text, true))?;
   let pat = p.push_expr(ExprNode::Text(pattern), ty(SqlType::Text, false))?;
   let pred = p.push_expr(
-    ExprNode::Binary { op: BinaryOp::Like, left: col, right: pat },
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: col,
+      right: pat,
+    },
     ty(SqlType::Bool, true),
   )?;
   let filter = p.push_node(PlanNode::Filter { input: scan, pred })?;

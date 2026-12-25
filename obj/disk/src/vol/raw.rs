@@ -45,12 +45,7 @@ impl RawBlockVol {
       .await
     {
       Ok(f) => (f, true),
-      Err(err)
-        if matches!(
-          err.kind(),
-          ErrorKind::Unsupported | ErrorKind::InvalidInput
-        ) =>
-      {
+      Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
         match open_opt()
           .read(true)
           .write(true)
@@ -301,7 +296,11 @@ impl VolStore for RawBlockVol {
     if len == 0 {
       return Ok(());
     }
-    self.file.discard_range(offset, len).await.map_err(map_vol_io)
+    self
+      .file
+      .discard_range(offset, len)
+      .await
+      .map_err(map_vol_io)
   }
 
   fn capacity_byte(&self) -> u64 {

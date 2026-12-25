@@ -80,7 +80,10 @@ impl ObjStore for YieldObjStore {
     self.inner.delete(key).await
   }
 
-  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> ObjResult<anydb_spi_obj::ListPage> {
     self.inner.list_page(req).await
   }
 
@@ -110,7 +113,10 @@ impl<F: Future> Future for PollCounter<F> {
 async fn make_yield_store(
   tag: &str,
   shard_cnt: u64,
-) -> (PathBuf, LsmKvStore<YieldObjStore, MockWallClock, hio::PlatDriver>) {
+) -> (
+  PathBuf,
+  LsmKvStore<YieldObjStore, MockWallClock, hio::PlatDriver>,
+) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -559,7 +565,12 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
 
     let mut holder = store.begin(None).await.unwrap();
     holder
-      .lock_keys(&[b"sim_k"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[b"sim_k"],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .unwrap();
 
@@ -597,7 +608,12 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
     // Start at 119ms with 20ms budget => deadline 139ms; without unlocking => LockTimeout at 139ms.
     let mut holder2 = store.begin(None).await.unwrap();
     holder2
-      .lock_keys(&[b"sim_k2"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[b"sim_k2"],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .unwrap();
     let deadline2 = DeadlineMs::new(try_now_ms().unwrap().saturating_add(20));

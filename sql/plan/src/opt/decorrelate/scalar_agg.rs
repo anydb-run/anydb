@@ -11,8 +11,8 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_sql_ir::JoinKind;
 
 use super::{
-  UsageCounts, and_expr_li, compute_plan_width, expr_has_subquery, expr_max_outer_depth,
-  expr::visit_node_exprs, inner_subtree_clean, normalize::visit_children, rebuild_inner,
+  UsageCounts, and_expr_li, compute_plan_width, expr::visit_node_exprs, expr_has_subquery,
+  expr_max_outer_depth, inner_subtree_clean, normalize::visit_children, rebuild_inner,
   remap_corr_expr, rewrite_expr, strip_inner_filters,
 };
 use crate::{

@@ -86,7 +86,10 @@ fn malformed_primary_key_fails_layout_kind_decode_and_publish() -> TestResult {
     let budget = TimeoutBudget::empty();
 
     for bad in invalid_cases() {
-      assert!(matches!(bad.handle_layout(), Err(Error::InvalidTable { .. })));
+      assert!(matches!(
+        bad.handle_layout(),
+        Err(Error::InvalidTable { .. })
+      ));
       assert!(matches!(
         bad.try_handle_kind(),
         Err(Error::InvalidTable { .. })
@@ -116,7 +119,9 @@ fn valid_handle_layouts_survive_cold_decode() -> TestResult {
   let keyless = base_meta();
 
   let mut int_pk = base_meta();
-  int_pk.constraint_li.push(pk_constraint(vec![ColId::new(1)]));
+  int_pk
+    .constraint_li
+    .push(pk_constraint(vec![ColId::new(1)]));
 
   let mut text_pk = base_meta();
   text_pk

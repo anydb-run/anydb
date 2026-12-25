@@ -351,7 +351,9 @@ async fn if82_zero_unlaunched_parity_bounded_slots_slow_and_failed_drive() {
   } = make_tracked_pool();
   let key = ObjKey::parse("if82/blob").unwrap();
   // Spans multiple 256-byte stripes on 4+2.
-  let payload: Vec<u8> = (0_usize..1024).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+  let payload: Vec<u8> = (0_usize..1024)
+    .map(|i| ((i * 37 + 11) & 0xff) as u8)
+    .collect();
   cluster
     .put(&key, &payload, PutCond::if_absent())
     .await
@@ -366,7 +368,11 @@ async fn if82_zero_unlaunched_parity_bounded_slots_slow_and_failed_drive() {
     assert_eq!(d.get_cnt.get(), 1);
   }
   for d in &drives[4..] {
-    assert_eq!(d.get_cnt.get(), 0, "unlaunched parity drive must receive 0 requests");
+    assert_eq!(
+      d.get_cnt.get(),
+      0,
+      "unlaunched parity drive must receive 0 requests"
+    );
   }
 
   // 2. Cross-stripe range read across stripes 0..2: parity drives receive 0 range requests.

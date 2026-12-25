@@ -46,7 +46,10 @@ fn next_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-txn-t06-{tag}-{}-{nonce}-{seq}", process::id()));
+  let dir = env::temp_dir().join(format!(
+    "anydb-txn-t06-{tag}-{}-{nonce}-{seq}",
+    process::id()
+  ));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
   dir
@@ -146,12 +149,18 @@ impl ObjStore for PauseWalObj {
     }
     self.inner.put(key, data, cond).await
   }
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> { self.inner.get(key).await }
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     self.inner.range_read(key, range).await
   }
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> { self.inner.head(key).await }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> { self.inner.delete(key).await }
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
@@ -201,7 +210,11 @@ fn collect_fences<O: ObjStore, W: hlc_clock::WallClock>(
   out
 }
 
-async fn drain_all<S: CdcSource>(src: &S, mut cursor: CdcCursor, page_size: usize) -> Vec<CdcEvent> {
+async fn drain_all<S: CdcSource>(
+  src: &S,
+  mut cursor: CdcCursor,
+  page_size: usize,
+) -> Vec<CdcEvent> {
   let mut out = Vec::new();
   loop {
     let page = src.poll_cdc(cursor, page_size, None).await.unwrap();
@@ -277,8 +290,18 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
     )
     .await
     .unwrap();
-  expected.push((0, CdcOp::Put, b"k:4095:00001".to_vec(), Some(b"overwritten-1".to_vec())));
-  expected.push((0, CdcOp::Put, b"k:4095:00002".to_vec(), Some(b"overwritten-2".to_vec())));
+  expected.push((
+    0,
+    CdcOp::Put,
+    b"k:4095:00001".to_vec(),
+    Some(b"overwritten-1".to_vec()),
+  ));
+  expected.push((
+    0,
+    CdcOp::Put,
+    b"k:4095:00002".to_vec(),
+    Some(b"overwritten-2".to_vec()),
+  ));
 
   let mut tx_rb = store1.begin(None).await.unwrap();
   tx_rb.put(b"rb:key".to_vec(), b"never".to_vec()).unwrap();
@@ -317,7 +340,12 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
     .unwrap();
   assert_eq!(del_cnt, 3);
   for i in 0..3 {
-    expected.push((0, CdcOp::Delete, format!("k:4095:{i:05}").into_bytes(), None));
+    expected.push((
+      0,
+      CdcOp::Delete,
+      format!("k:4095:{i:05}").into_bytes(),
+      None,
+    ));
   }
 
   // Read first half before restart, then close all engines, reopen at epoch 2, resume with cursor!
@@ -399,7 +427,10 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
   let ts_a = h_a.await.unwrap();
   assert!(ts_a < ts_b);
 
-  let final_page = store.poll_cdc(mid_page.next_cursor, 10, None).await.unwrap();
+  let final_page = store
+    .poll_cdc(mid_page.next_cursor, 10, None)
+    .await
+    .unwrap();
   assert_eq!(final_page.event_li.len(), 2);
   assert_eq!(final_page.event_li[0].commit_ts, ts_a);
   assert_eq!(final_page.event_li[0].key, k_a);
@@ -444,11 +475,19 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
     .await
     .unwrap();
   assert!(ts_after > intent_start);
-  let gated = store.poll_cdc(final_page.next_cursor, 10, None).await.unwrap();
+  let gated = store
+    .poll_cdc(final_page.next_cursor, 10, None)
+    .await
+    .unwrap();
   assert!(gated.event_li.is_empty());
 
-  participant_abort(s0, 77, intent_start, b"k_intent").await.unwrap();
-  let released = store.poll_cdc(final_page.next_cursor, 10, None).await.unwrap();
+  participant_abort(s0, 77, intent_start, b"k_intent")
+    .await
+    .unwrap();
+  let released = store
+    .poll_cdc(final_page.next_cursor, 10, None)
+    .await
+    .unwrap();
   assert_eq!(released.event_li.len(), 1);
   assert_eq!(released.event_li[0].key, k_after);
   assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
@@ -482,12 +521,30 @@ async fn t06_expired_cursor_errors_without_advancing_and_recovers_after_restart(
   }
 
   // Truncate wal/1..=2 so retained window starts at seq 3 (ts_li[2]).
-  assert_eq!(store1.shard(0).unwrap().truncate_wal_before(3).await.unwrap(), 2);
+  assert_eq!(
+    store1
+      .shard(0)
+      .unwrap()
+      .truncate_wal_before(3)
+      .await
+      .unwrap(),
+    2
+  );
 
   // ZERO and lagged cursor ts_li[0] must fail without advancing.
   assert!(store1.poll_cdc(CdcCursor::ZERO, 10, None).await.is_err());
-  assert!(store1.poll_cdc(CdcCursor::new(ts_li[0], 1), 10, None).await.is_err());
-  assert!(store1.poll_cdc(CdcCursor::new(ts_li[2], 0), 10, None).await.is_err());
+  assert!(
+    store1
+      .poll_cdc(CdcCursor::new(ts_li[0], 1), 10, None)
+      .await
+      .is_err()
+  );
+  assert!(
+    store1
+      .poll_cdc(CdcCursor::new(ts_li[2], 0), 10, None)
+      .await
+      .is_err()
+  );
 
   // Contiguous boundary cursor (ts_li[2], 1) succeeds and resumes after restart!
   let boundary = CdcCursor::new(ts_li[2], 1);
@@ -578,20 +635,37 @@ async fn t06_same_ts_merge_cache_and_wal_cache_invalidate_on_watermark_advance()
   let mid_ts2_cursor = p2.next_cursor;
 
   // Advance watermark on shard 0 to the WAL record for ts2: deletes ts1 while retaining ts2.
-  let win1 = store.shard(0).unwrap().read_wal_window(0).await.unwrap();
-  let s0_wm = win1
-    .record_li
-    .iter()
-    .find(|r| r.op_li().iter().any(|op| op.key.windows(3).any(|w| w == b"b2:")))
-    .map(|r| r.seq)
-    .expect("wal seq for b2");
+  let s0 = store.shard(0).unwrap();
+  let meta1 = s0.list_wal_window_meta().await.unwrap();
+  let mut s0_wm = None;
+  for (first_seq, key) in &meta1.sealed_seg_li {
+    if let Some(seg) = s0.read_wal_segment(*first_seq, key).await.unwrap()
+      && let Some(seq) = seg
+        .iter()
+        .find(|r| {
+          r.op_li()
+            .iter()
+            .any(|op| op.key.windows(3).any(|w| w == b"b2:"))
+        })
+        .map(|r| r.seq)
+    {
+      s0_wm = Some(seq);
+      break;
+    }
+  }
+  let s0_wm = s0_wm.expect("wal seq for b2");
   assert!(s0_wm >= 3);
-  assert!(store.shard(0).unwrap().truncate_wal_before(s0_wm).await.unwrap() >= 2);
+  assert!(s0.truncate_wal_before(s0_wm).await.unwrap() >= 2);
 
   // Expired cursors at ZERO and ts1 must error repeatedly without advancing (ShardWalCdcCache invalidated).
   for _ in 0..3 {
     assert!(store.poll_cdc(CdcCursor::ZERO, 7, None).await.is_err());
-    assert!(store.poll_cdc(CdcCursor::new(ts1, 1), 7, None).await.is_err());
+    assert!(
+      store
+        .poll_cdc(CdcCursor::new(ts1, 1), 7, None)
+        .await
+        .is_err()
+    );
   }
 
   // Continuing from mid_ts2_cursor invalidates SameTsMergeCache cleanly and drains remaining ts2 + ts3.
@@ -606,18 +680,34 @@ async fn t06_same_ts_merge_cache_and_wal_cache_invalidate_on_watermark_advance()
   }
   assert_eq!(actual.len(), 56);
   for pair in actual.windows(2) {
-    assert!(pair[0] < pair[1], "events out of order: {:?} vs {:?}", pair[0], pair[1]);
+    assert!(
+      pair[0] < pair[1],
+      "events out of order: {:?} vs {:?}",
+      pair[0],
+      pair[1]
+    );
   }
 
   // Now truncate past ts2 on shard 0: SameTsMergeCache for mid_ts2_cursor must also be invalidated.
-  let win2 = store.shard(0).unwrap().read_wal_window(0).await.unwrap();
-  let s0_wm3 = win2
-    .record_li
-    .iter()
-    .find(|r| r.op_li().iter().any(|op| op.key.windows(3).any(|w| w == b"b3:")))
-    .map(|r| r.seq)
-    .expect("wal seq for b3");
-  assert!(store.shard(0).unwrap().truncate_wal_before(s0_wm3).await.unwrap() >= 1);
+  let meta2 = s0.list_wal_window_meta().await.unwrap();
+  let mut s0_wm3 = None;
+  for (first_seq, key) in &meta2.sealed_seg_li {
+    if let Some(seg) = s0.read_wal_segment(*first_seq, key).await.unwrap()
+      && let Some(seq) = seg
+        .iter()
+        .find(|r| {
+          r.op_li()
+            .iter()
+            .any(|op| op.key.windows(3).any(|w| w == b"b3:"))
+        })
+        .map(|r| r.seq)
+    {
+      s0_wm3 = Some(seq);
+      break;
+    }
+  }
+  let s0_wm3 = s0_wm3.expect("wal seq for b3");
+  assert!(s0.truncate_wal_before(s0_wm3).await.unwrap() >= 1);
   for _ in 0..3 {
     assert!(store.poll_cdc(mid_ts2_cursor, 7, None).await.is_err());
   }
@@ -657,7 +747,14 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
     .await
     .unwrap();
   let head_cur = CdcCursor::new(ts_head, 1);
-  assert_eq!(store.poll_cdc(CdcCursor::ZERO, 10, None).await.unwrap().next_cursor, head_cur);
+  assert_eq!(
+    store
+      .poll_cdc(CdcCursor::ZERO, 10, None)
+      .await
+      .unwrap()
+      .next_cursor,
+    head_cur
+  );
 
   // Arm WAL pause on shard 1 during single-shard commit so CommitTsGuard is active mid-await.
   obj.arm_pause_next_wal();
@@ -700,7 +797,10 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
   obj.wait_paused().await;
 
   let min_inflight = store.shard(1).unwrap().min_in_flight_commit_ts();
-  assert!(min_inflight.is_some(), "CommitTsGuard must be registered while commit awaits WAL");
+  assert!(
+    min_inflight.is_some(),
+    "CommitTsGuard must be registered while commit awaits WAL"
+  );
 
   // Commit on shard 0 at a later timestamp while shard 1's commit is paused.
   let ts_later = store
@@ -743,7 +843,10 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
   let unblocked = store.poll_cdc(head_cur, 10, None).await.unwrap();
   assert_eq!(unblocked.event_li.len(), 1);
   assert_eq!(unblocked.event_li[0].key, k_s0);
-  assert_eq!(unblocked.event_li[0].val.as_deref(), Some(b"later".as_slice()));
+  assert_eq!(
+    unblocked.event_li[0].val.as_deref(),
+    Some(b"later".as_slice())
+  );
   assert_eq!(unblocked.event_li[0].commit_ts, ts_later);
 
   let _ = fs::remove_dir_all(&dir);
@@ -760,10 +863,12 @@ async fn t06_commit_boundary_namespace_metering_same_ts_100_by_7_and_idempotent_
 
   // 1. Cross-shard + single-shard commits classify b't', b'm', b'o' precisely and ignore other keys.
   let mut tx = store.begin(None).await.unwrap();
-  tx.put(b"t_row_01".to_vec(), b"payload_t1".to_vec()).unwrap(); // 8 + 10 = 18, row +1
+  tx.put(b"t_row_01".to_vec(), b"payload_t1".to_vec())
+    .unwrap(); // 8 + 10 = 18, row +1
   tx.put(b"m_cat_01".to_vec(), b"cat_m1".to_vec()).unwrap(); // 8 + 6 = 14, row +1
   tx.put(b"o_obj_01".to_vec(), b"obj_o1".to_vec()).unwrap(); // 8 + 6 = 14, row +1
-  tx.put(b"z_ignored".to_vec(), b"ignored_val".to_vec()).unwrap(); // unclassified
+  tx.put(b"z_ignored".to_vec(), b"ignored_val".to_vec())
+    .unwrap(); // unclassified
   tx.commit(&fences, None).await.unwrap();
 
   let snap1 = meter.snapshot();
@@ -779,8 +884,12 @@ async fn t06_commit_boundary_namespace_metering_same_ts_100_by_7_and_idempotent_
 
   // 2. Rollback and conflict must emit zero CDC events and zero meter delta.
   let mut tx_rb = store.begin(None).await.unwrap();
-  tx_rb.put(b"t_rb".to_vec(), b"rollback_val".to_vec()).unwrap();
-  tx_rb.put(b"m_rb".to_vec(), b"rollback_meta".to_vec()).unwrap();
+  tx_rb
+    .put(b"t_rb".to_vec(), b"rollback_val".to_vec())
+    .unwrap();
+  tx_rb
+    .put(b"m_rb".to_vec(), b"rollback_meta".to_vec())
+    .unwrap();
   tx_rb.rollback().await.unwrap();
   assert_eq!(meter.snapshot(), snap1);
 

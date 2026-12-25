@@ -123,7 +123,7 @@ impl Drop for FlightActiveGuard<'_> {
 
 type MemCache<D, A> = RefCell<S3Fifo<BlockKey, MemVal<D, A>>>;
 
-struct Inner<B, D: FsExtDriver, A: AdmissionPicker = Rc<dyn AdmissionPicker>> {
+struct Inner<B, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   mem: MemCache<D, A>,
   sink: Rc<WriteSink<D, A>>,
   loader: B,
@@ -141,7 +141,7 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> Drop for Inner<B, D, A> {
 
 /// Per-core `!Send` two-tier cache over generic [`RangeLoader`] with zero-copy
 /// `Rc<[u8]>` memory hits, singleflight coalescing, and watermarked NVMe admission.
-pub struct HybridCache<B, D: FsExtDriver, A: AdmissionPicker = Rc<dyn AdmissionPicker>> {
+pub struct HybridCache<B, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   inner: Rc<Inner<B, D, A>>,
 }
 
@@ -479,8 +479,10 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
           let loaded = match load().await {
             Ok(bytes) => bytes,
             Err(err) => {
-              let msg: Box<str> = err.to_string().into();
-              *slot.borrow_mut() = Some(Err(msg));
+              if is_still_valid() {
+                let msg: Box<str> = err.to_string().into();
+                *slot.borrow_mut() = Some(Err(msg));
+              }
               drop(guard);
               drop(lead);
               return Err(err);
@@ -488,12 +490,14 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
           };
 
           let still_valid = is_still_valid();
-          if still_valid && hint != CacheHint::LowBypass {
-            self.insert_bytes(key, loaded.clone(), hint);
-          } else if hint == CacheHint::LowBypass {
-            self.record_bypass();
+          if still_valid {
+            if hint != CacheHint::LowBypass {
+              self.insert_bytes(key, loaded.clone(), hint);
+            } else {
+              self.record_bypass();
+            }
+            *slot.borrow_mut() = Some(Ok(loaded.clone()));
           }
-          *slot.borrow_mut() = Some(Ok(loaded.clone()));
           drop(guard);
           drop(lead);
           return Ok(loaded);
@@ -565,12 +569,7 @@ impl<B: RangeLoader, D: FsExtDriver> HybridCache<B, D, AlwaysAdmit> {
 
 impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B, D, A> {
   /// Constructs a hybrid cache with explicit configuration and static [`AdmissionPicker`].
-  pub fn with_cfg(
-    cfg: HybridCfg,
-    disk: RegionCache<D>,
-    loader: B,
-    admission: A,
-  ) -> Self {
+  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, loader: B, admission: A) -> Self {
     let sink = Rc::new(WriteSink {
       disk,
       admission,

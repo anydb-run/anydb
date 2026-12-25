@@ -21,9 +21,7 @@ use crate::{
   },
   cfg::SyncPolicy,
   format::unpack_meta_flags,
-  seg_io::{
-    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, read_superblocks, write_superblock_slot,
-  },
+  seg_io::{FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, read_superblocks, write_superblock_slot},
   seg_proto::{SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET},
   store::{DiskObjStore, VolRuntimeMeta},
 };
@@ -51,7 +49,12 @@ impl CatalogState {
   }
 }
 
-fn merge_seg_end(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, seg_id: u64, frame_end: u64) {
+fn merge_seg_end(
+  max_seg: &mut Option<u64>,
+  max_end: &mut Option<u64>,
+  seg_id: u64,
+  frame_end: u64,
+) {
   match *max_seg {
     None => {
       *max_seg = Some(seg_id);
@@ -152,7 +155,10 @@ pub(crate) async fn reload_catalog_if_needed(
   }
   if wal_len > state.synced_wal_len {
     let (records, valid_len) = read_wal_tail(wal_path, state.synced_wal_len, false).await?;
-    let checkpoint_lsn = state.index.as_ref().map_or(0, |idx| idx.meta().checkpoint_lsn);
+    let checkpoint_lsn = state
+      .index
+      .as_ref()
+      .map_or(0, |idx| idx.meta().checkpoint_lsn);
     let mut max_seg: Option<u64> = None;
     let mut max_off: Option<u64> = None;
     for rec in records {
@@ -352,13 +358,9 @@ impl<V: VolStore> DiskObjStore<V> {
     cat: &mut CatalogState,
     vm: &mut VolRuntimeMeta,
   ) -> ObjResult<()> {
-    let rec = write_superblock_and_build_sync(
-      vol,
-      vm,
-      cat.next_lsn,
-      cat.next_lsn.saturating_add(1),
-    )
-    .await?;
+    let rec =
+      write_superblock_and_build_sync(vol, vm, cat.next_lsn, cat.next_lsn.saturating_add(1))
+        .await?;
     let new_wal_len = append_wal_record(wal_path, cat.synced_wal_len, &rec, sync_policy).await?;
     apply_wal_record(cat, rec, None)?;
     cat.synced_wal_len = new_wal_len;
@@ -373,15 +375,16 @@ impl<V: VolStore> DiskObjStore<V> {
     };
     let rec = write_superblock_and_build_sync(&self.vol, vm, catalog_epoch, next_lsn).await?;
     let cur_wal_len = self.catalog.borrow().synced_wal_len;
-    let new_wal_len =
-      append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+    let new_wal_len = append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
     let mut state = self.catalog.borrow_mut();
     apply_wal_record(&mut state, rec, None)?;
     state.synced_wal_len = new_wal_len;
     Ok(())
   }
 
-  pub(crate) async fn reload_catalog_state_only(&self) -> ObjResult<(bool, Option<u64>, Option<u64>)> {
+  pub(crate) async fn reload_catalog_state_only(
+    &self,
+  ) -> ObjResult<(bool, Option<u64>, Option<u64>)> {
     let idx_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_IDX_FILE);
     let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
     let mut guard = CatalogRestoreGuard {

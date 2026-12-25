@@ -240,7 +240,9 @@ fn kv_gin_store_cross_txn_overwrite_and_delete_balance_sidecar_bytes() -> Result
     let delta_1 = {
       let mut txn = begin(&cluster).await?;
       let mut store = KvGinStore::new(&mut txn);
-      store.put(&key_over, b"initial-value", TimeoutBudget::empty()).await?;
+      store
+        .put(&key_over, b"initial-value", TimeoutBudget::empty())
+        .await?;
       store
         .put_with_cond(
           &key_del,
@@ -255,7 +257,13 @@ fn kv_gin_store_cross_txn_overwrite_and_delete_balance_sidecar_bytes() -> Result
       let mut txn = begin(&cluster).await?;
       let mut store = KvGinStore::new(&mut txn);
       // Overwrite and delete without an explicit prior `store.get` inside this transaction.
-      store.put(&key_over, b"longer-replacement-value", TimeoutBudget::empty()).await?;
+      store
+        .put(
+          &key_over,
+          b"longer-replacement-value",
+          TimeoutBudget::empty(),
+        )
+        .await?;
       store.delete(&key_del, TimeoutBudget::empty()).await?;
       txn.commit().await?.usage.storage_byte_delta
     };
@@ -263,7 +271,11 @@ fn kv_gin_store_cross_txn_overwrite_and_delete_balance_sidecar_bytes() -> Result
       let mut txn = begin(&cluster).await?;
       let mut store = KvGinStore::new(&mut txn);
       store
-        .delete_with_cond(&key_over, anydb_spi_kv::WriteCond::IfPresent, TimeoutBudget::empty())
+        .delete_with_cond(
+          &key_over,
+          anydb_spi_kv::WriteCond::IfPresent,
+          TimeoutBudget::empty(),
+        )
         .await?;
       txn.commit().await?.usage.storage_byte_delta
     };

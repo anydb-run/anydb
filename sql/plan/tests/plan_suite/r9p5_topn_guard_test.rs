@@ -4,7 +4,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ColumnHint, ExprNode, FuncId};
 use anydb_plan::{
   Error, PlanIr, PlanNode, SortKey, WindowFunc, WindowItem, WindowNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown},
+  opt::{LocalExec, PushdownPlan, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -225,7 +225,6 @@ fn r9p5_vector_top_n_checks_null_order_and_rls() -> Result<(), Error> {
   assert!(!has_topn(&split));
   Ok(())
 }
-
 
 fn project_top_n_plan(null_order: NullOrder, swap: bool) -> Result<PlanIr, Error> {
   use anydb_plan::ProjectItem;

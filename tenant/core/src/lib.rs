@@ -31,6 +31,6 @@ pub use model::{
 pub use plane::TenantPlane;
 pub use resource::{RESOURCE_RECOVERY_PAGE_LIMIT, ResourceArgs};
 pub use validate::{
-  validate_grant_row, validate_principal_member_row, validate_principal_row,
-  validate_resource_row, validate_trigger_rule_row,
+  validate_grant_row, validate_principal_member_row, validate_principal_row, validate_resource_row,
+  validate_trigger_rule_row,
 };

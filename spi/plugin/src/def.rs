@@ -1,7 +1,7 @@
 //! Pure declarative descriptors for plugins, manifests, functions, and SQL results.
 
-use std::borrow::Cow;
 use core::fmt;
+use std::borrow::Cow;
 
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 

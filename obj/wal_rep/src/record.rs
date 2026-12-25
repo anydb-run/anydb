@@ -1,6 +1,8 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass,
+};
 use anydb_spi_type::Epoch;
 
 /// Magic header identifying an encoded `wal_rep` slot record.
@@ -260,9 +262,8 @@ impl SlotState {
     }
     let has_c = (flags & FLAG_COMMITTED) != 0;
     let has_p = (flags & FLAG_PREPARED) != 0;
-    let expected_len = SLOT_HEADER_LEN
-      + usize::from(has_c) * ENTRY_LEN
-      + usize::from(has_p) * ENTRY_LEN;
+    let expected_len =
+      SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
     if body.len() != expected_len {
       return Err(ObjErr::Corrupt {
         expected: expected_len as u32,

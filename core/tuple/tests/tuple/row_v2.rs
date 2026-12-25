@@ -3,8 +3,8 @@
 use core::mem::size_of;
 
 use anydb_spi_type::KeyspaceId;
-use crc32fast::Hasher as Crc32;
 use anydb_tuple::{Error, RowFieldLen, RowKeyAad, RowV2, encode_row_layout_xmin};
+use crc32fast::Hasher as Crc32;
 
 use super::{TestCol, TestResult, encode_checked, encode_plain, test_aad};
 
@@ -173,7 +173,10 @@ fn whole_frame_crc32_trailer_binds_aad_and_keeps_nine_bytes() -> TestResult {
 
   let row = RowV2::parse(&encoded, aad)?;
   assert_eq!(row.extra(), 0x1234_5678);
-  assert!(matches!(RowV2::parse_plain(&encoded), Err(Error::RowFlag(0x02))));
+  assert!(matches!(
+    RowV2::parse_plain(&encoded),
+    Err(Error::RowFlag(0x02))
+  ));
 
   let other_key = RowKeyAad::new(aad.keyspace_id, b"t\x80\x00\x00\x00\x00\x00\x04\x01_r\x01");
   assert!(matches!(

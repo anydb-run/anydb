@@ -216,13 +216,24 @@ fn job_lifecycle_heartbeat_reclaim_and_watermark() {
     let committed = store.commit_job(proof.clone(), 360).await.unwrap();
     assert_eq!(committed.state, CompactionJobState::Committed);
     assert_eq!(committed.published_manifest_ver, Some(1));
-    assert_eq!(store.load_latest().await.unwrap().manifest_fence.manifest_ver, 1);
+    assert_eq!(
+      store
+        .load_latest()
+        .await
+        .unwrap()
+        .manifest_fence
+        .manifest_ver,
+      1
+    );
 
     // Idempotent replay with identical proof leaves state version untouched.
     let before_replay_ver = store.load_latest().await.unwrap().version;
     let replayed = store.commit_job(proof, 365).await.unwrap();
     assert_eq!(replayed.published_manifest_ver, Some(1));
-    assert_eq!(store.load_latest().await.unwrap().version, before_replay_ver);
+    assert_eq!(
+      store.load_latest().await.unwrap().version,
+      before_replay_ver
+    );
 
     let wm = GcWatermark {
       min_wal_seq: 42,
@@ -258,8 +269,7 @@ fn job_lifecycle_heartbeat_reclaim_and_watermark() {
 fn cas_conflict_corrupt_codec_and_header_fencing_verified() {
   block_on(async {
     let obj = MemObjStore::new();
-    let store = CompactionsStore::new(obj.clone(), "shard-cas")
-      .with_manifest_fence(7, 500);
+    let store = CompactionsStore::new(obj.clone(), "shard-cas").with_manifest_fence(7, 500);
     let snap = store.load_latest().await.unwrap();
     let _committed = store
       .commit_state(snap.version, snap.clone())
@@ -311,8 +321,8 @@ fn cas_conflict_corrupt_codec_and_header_fencing_verified() {
 #[test]
 fn spi_compact_scheduler_conformance() {
   block_on(async {
-    let mut store = CompactionsStore::new(MemObjStore::new(), "shard-conf")
-      .with_manifest_fence(5, 1_000);
+    let mut store =
+      CompactionsStore::new(MemObjStore::new(), "shard-conf").with_manifest_fence(5, 1_000);
     assert_eq!(store.advance_epoch(Epoch(3)).await.unwrap(), Epoch(3));
     conformance::verify_compact_scheduler(
       &store,
@@ -539,7 +549,8 @@ fn if19_789_shared_input_conflict_and_3x_replay() {
 fn if104_catchup_commit_after_plan_jobs_preserves_fence_and_rejects_conflict() {
   block_on(async {
     let obj = CountingObjStore::new();
-    let store = CompactionsStore::new(obj.clone(), "shard-if104-catchup").with_manifest_fence(7, 100);
+    let store =
+      CompactionsStore::new(obj.clone(), "shard-if104-catchup").with_manifest_fence(7, 100);
     let fence7 = CompactionManifestFence {
       compactor_epoch: Epoch(1),
       manifest_ver: 7,
@@ -601,7 +612,15 @@ fn if104_catchup_commit_after_plan_jobs_preserves_fence_and_rejects_conflict() {
     assert_eq!(caught_up.state, CompactionJobState::Committed);
     assert_eq!(caught_up.manifest_ver, 7);
     assert_eq!(caught_up.published_manifest_ver, Some(8));
-    assert_eq!(store.load_latest().await.unwrap().manifest_fence.manifest_ver, 9);
+    assert_eq!(
+      store
+        .load_latest()
+        .await
+        .unwrap()
+        .manifest_fence
+        .manifest_ver,
+      9
+    );
 
     // Idempotent replay after catchup does zero writes.
     let puts_before = obj.puts();

@@ -1,12 +1,11 @@
-//! Explicit versioned binary codec for `.compactions` CAS objects (`ACMP` v5) using
+//! Explicit versioned binary codec for `.compactions` CAS objects (`ACMP` v6) using
 //! `crc32c_simd` and `icode`.
 //!
 //! Header layout (`36` bytes):
 //! `magic(4) | ver(2) | flags(2) | compactor_epoch(8) | manifest_ver(8) | min_l0_ulid_ms(8) | crc32c(4)`
 //!
-//! Persisting `compactor_epoch`, `manifest_ver`, and `min_l0_ulid_ms` directly
-//! inside the Castagnoli CRC32C header ensures every CAS version carries its
-//! authoritative fencing state without in-memory `FenceState` drift.
+//! Persisting `compactor_epoch`, `manifest_ver`, `min_l0_ulid_ms`, and extended subcompaction
+//! metadata directly inside the Castagnoli CRC32C envelope guarantees atomic CAS consistency.
 
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactState, CompactionJob, CompactionJobState,
@@ -15,10 +14,17 @@ use anydb_spi_compact::{
 use anydb_spi_type::{Epoch, JobId, ShardId};
 use crc32c_simd::Crc32cHasher;
 
+use crate::subtask::{
+  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobTierSpec,
+  SubcompactionCheckpoint,
+};
+
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
-/// Supported binary format version (`crc32c_simd` + `icode` payload with CAS fencing and `next_sst_id`).
-pub const COMPACTIONS_VER: u16 = 5;
+/// Previous v5 wire format accepted on read for backwards compatibility.
+const COMPACTIONS_VER_V5: u16 = 5;
+/// Supported binary format version (`crc32c_simd` + `icode` payload with subcompaction metadata).
+pub const COMPACTIONS_VER: u16 = 6;
 /// Fixed `.compactions` CAS header length in bytes.
 pub const HEADER_LEN: usize = 36;
 
@@ -29,7 +35,25 @@ type JobWireRef<'a> = (
   Option<&'a str>,
   (u64, u64, Option<u64>, u64, Option<&'a str>),
 );
-type BodyWireRef<'a> = (u64, u64, u64, u64, u64, Vec<u64>, Vec<JobWireRef<'a>>);
+type TierWire = (u32, u8, u8, u8, u8, bool);
+type CkptWireRef<'a> = (Option<&'a [u8]>, Vec<u64>, u64, u64);
+type ExtWireRef<'a> = (
+  (u64, Option<u64>, u32, u32),
+  (Option<&'a [u8]>, Option<&'a [u8]>),
+  Option<TierWire>,
+  (u64, Option<CkptWireRef<'a>>),
+);
+type BodyWireV6Ref<'a> = (
+  u64,
+  u64,
+  u64,
+  u64,
+  u64,
+  u64,
+  Vec<u64>,
+  Vec<JobWireRef<'a>>,
+  Vec<ExtWireRef<'a>>,
+);
 
 type JobWireOwned = (
   (u64, u64, u8, u8),
@@ -38,9 +62,28 @@ type JobWireOwned = (
   Option<String>,
   (u64, u64, Option<u64>, u64, Option<String>),
 );
-type BodyWireOwned = (u64, u64, u64, u64, u64, Vec<u64>, Vec<JobWireOwned>);
+type BodyWireV5Owned = (u64, u64, u64, u64, u64, Vec<u64>, Vec<JobWireOwned>);
+type CkptWireOwned = (Option<Vec<u8>>, Vec<u64>, u64, u64);
+type ExtWireOwned = (
+  (u64, Option<u64>, u32, u32),
+  (Option<Vec<u8>>, Option<Vec<u8>>),
+  Option<TierWire>,
+  (u64, Option<CkptWireOwned>),
+);
+type BodyWireV6Owned = (
+  u64,
+  u64,
+  u64,
+  u64,
+  u64,
+  u64,
+  Vec<u64>,
+  Vec<JobWireOwned>,
+  Vec<ExtWireOwned>,
+);
 
-/// Persisted `.compactions` CAS record combining [`CompactState`], SST pins, and monotonic SST ID.
+/// Persisted `.compactions` CAS record combining [`CompactState`], SST pins, monotonic IDs, and
+/// subcompaction/tier metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionsRecord {
   /// Authoritative SPI coordinator state (including header fence fields).
@@ -49,6 +92,10 @@ pub struct CompactionsRecord {
   pub protected_sst_li: Vec<SstId>,
   /// Monotonic next output SST ID persisted alongside `.compactions` CAS versions.
   pub next_sst_id: u64,
+  /// Monotonic next subcompaction group identifier.
+  pub next_group_id: u64,
+  /// Per-job extended metadata (range bounds, tier spec, incremental checkpoints).
+  pub job_ext_li: Vec<JobExtMeta>,
 }
 
 impl Default for CompactionsRecord {
@@ -57,6 +104,8 @@ impl Default for CompactionsRecord {
       state: CompactState::default(),
       protected_sst_li: Vec::new(),
       next_sst_id: 1,
+      next_group_id: 1,
+      job_ext_li: Vec::new(),
     }
   }
 }
@@ -65,8 +114,7 @@ impl Default for CompactionsRecord {
 pub fn encode_state(state: &CompactState) -> CompactResult<Vec<u8>> {
   let rec = CompactionsRecord {
     state: state.clone(),
-    protected_sst_li: Vec::new(),
-    next_sst_id: 1,
+    ..CompactionsRecord::default()
   };
   encode_record(&rec)
 }
@@ -102,14 +150,50 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
     })
     .collect();
 
-  let wire: BodyWireRef<'_> = (
+  let ext_li: Vec<ExtWireRef<'_>> = rec
+    .job_ext_li
+    .iter()
+    .map(|ext| {
+      let tier = ext.tier_spec.map(|t| {
+        (
+          t.block_size_byte,
+          t.compression as u8,
+          t.filter as u8,
+          t.filter_param,
+          t.range_digest_max_len,
+          t.small_sst_omit_filter,
+        )
+      });
+      let ckpt = ext.checkpoint.as_ref().map(|c| {
+        (
+          c.resume_after_key.as_deref(),
+          c.flushed_output_sst_li.iter().map(|s| s.0).collect(),
+          c.processed_entry_cnt,
+          c.flushed_byte,
+        )
+      });
+      (
+        (ext.job_id.get(), ext.group_id, ext.part_idx, ext.part_cnt),
+        (
+          ext.key_range.start_key.as_deref(),
+          ext.key_range.end_key.as_deref(),
+        ),
+        tier,
+        (ext.max_output_bytes, ckpt),
+      )
+    })
+    .collect();
+
+  let wire: BodyWireV6Ref<'_> = (
     state.version,
     state.next_job_id,
     rec.next_sst_id.max(1),
+    rec.next_group_id.max(1),
     state.watermark.min_wal_seq,
     state.watermark.min_manifest_ver,
     protected,
     jobs,
+    ext_li,
   );
   let body = icode::encode(&wire);
 
@@ -144,7 +228,7 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
     return Err(CompactErr::CorruptFormat);
   }
   let ver = u16::from_le_bytes([raw[4], raw[5]]);
-  if ver != COMPACTIONS_VER {
+  if ver != COMPACTIONS_VER && ver != COMPACTIONS_VER_V5 {
     return Err(CompactErr::CorruptFormat);
   }
   let compactor_epoch = Epoch(read_arr_u64(&raw[8..16])?);
@@ -164,13 +248,48 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
     version,
     next_job_id,
     next_sst_id_raw,
+    next_group_id_raw,
     min_wal_seq,
     min_manifest_ver,
     protected_raw,
     jobs_raw,
-  ): BodyWireOwned = icode::decode(body).map_err(|_| CompactErr::CorruptFormat)?;
+    ext_raw,
+  ) = if ver == COMPACTIONS_VER_V5 {
+    let (v, njob, nsst, wal, man, prot, jobs): BodyWireV5Owned =
+      icode::decode(body).map_err(|_| CompactErr::CorruptFormat)?;
+    (v, njob, nsst, 1_u64, wal, man, prot, jobs, Vec::new())
+  } else {
+    icode::decode::<BodyWireV6Owned>(body).map_err(|_| CompactErr::CorruptFormat)?
+  };
 
   let protected_sst_li: Vec<SstId> = protected_raw.into_iter().map(SstId).collect();
+  let job_li = decode_jobs(jobs_raw)?;
+  let job_ext_li = decode_ext_li(ext_raw)?;
+
+  Ok(CompactionsRecord {
+    state: CompactState {
+      version,
+      epoch: compactor_epoch,
+      manifest_fence: CompactionManifestFence {
+        compactor_epoch,
+        manifest_ver,
+        min_l0_ulid_ms,
+      },
+      next_job_id,
+      job_li,
+      watermark: GcWatermark {
+        min_wal_seq,
+        min_manifest_ver,
+      },
+    },
+    protected_sst_li,
+    next_sst_id: next_sst_id_raw.max(1),
+    next_group_id: next_group_id_raw.max(1),
+    job_ext_li,
+  })
+}
+
+fn decode_jobs(jobs_raw: Vec<JobWireOwned>) -> CompactResult<Vec<CompactionJob>> {
   let mut job_li = Vec::with_capacity(jobs_raw.len());
   for (
     (id_raw, shard_raw, target_level, state_tag),
@@ -197,26 +316,54 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
       err_msg: err_msg.map(String::into_boxed_str),
     });
   }
+  Ok(job_li)
+}
 
-  Ok(CompactionsRecord {
-    state: CompactState {
-      version,
-      epoch: compactor_epoch,
-      manifest_fence: CompactionManifestFence {
-        compactor_epoch,
-        manifest_ver,
-        min_l0_ulid_ms,
-      },
-      next_job_id,
-      job_li,
-      watermark: GcWatermark {
-        min_wal_seq,
-        min_manifest_ver,
-      },
-    },
-    protected_sst_li,
-    next_sst_id: next_sst_id_raw.max(1),
-  })
+fn decode_ext_li(ext_raw: Vec<ExtWireOwned>) -> CompactResult<Vec<JobExtMeta>> {
+  let mut out = Vec::with_capacity(ext_raw.len());
+  for (
+    (job_id_raw, group_id, part_idx, part_cnt),
+    (start_key, end_key),
+    tier_raw,
+    (max_out, ckpt),
+  ) in ext_raw
+  {
+    let job_id = JobId::new(job_id_raw).ok_or(CompactErr::CorruptFormat)?;
+    let key_range = CompactionRange { start_key, end_key };
+    key_range
+      .validate()
+      .map_err(|_| CompactErr::CorruptFormat)?;
+    let tier_spec = match tier_raw {
+      None => None,
+      Some((blk, comp_tag, flt_tag, flt_param, rng_max, small_omit)) => Some(JobTierSpec {
+        block_size_byte: blk,
+        compression: JobCompressionKind::from_tag(comp_tag)?,
+        filter: JobFilterKind::from_tag(flt_tag)?,
+        filter_param: flt_param,
+        range_digest_max_len: rng_max,
+        small_sst_omit_filter: small_omit,
+      }),
+    };
+    let checkpoint = ckpt.map(|(resume_after_key, flushed_raw, entry_cnt, flushed_byte)| {
+      SubcompactionCheckpoint {
+        resume_after_key,
+        flushed_output_sst_li: flushed_raw.into_iter().map(SstId).collect(),
+        processed_entry_cnt: entry_cnt,
+        flushed_byte,
+      }
+    });
+    out.push(JobExtMeta {
+      job_id,
+      group_id,
+      part_idx,
+      part_cnt,
+      key_range,
+      tier_spec,
+      max_output_bytes: max_out,
+      checkpoint,
+    });
+  }
+  Ok(out)
 }
 
 fn read_arr_u64(slice: &[u8]) -> CompactResult<u64> {

@@ -164,8 +164,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
   ConsensusAuthority<O, D, C, W>
 {
   fn deadline_ns(&self) -> DriverResult<u64> {
-    let now_ns = try_now_ns()
-      .map_err(|_| DriverErr::Internal("active hio executor clock required".into()))?;
+    let now_ns =
+      try_now_ns().map_err(|_| DriverErr::Internal("active hio executor clock required".into()))?;
     let dur_ns = u64::try_from(self.quorum_timeout.as_nanos()).unwrap_or(u64::MAX);
     Ok(now_ns.saturating_add(dur_ns))
   }
@@ -312,11 +312,15 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
     if sync_all_held {
       let held_id_li: Vec<ShardId> = self.mgr.held_map.borrow().keys().copied().collect();
       for sid in held_id_li {
-        self.sync.sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
+        self
+          .sync
+          .sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
       }
     } else if !synced_shard_li.is_empty() {
       for sid in synced_shard_li {
-        self.sync.sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
+        self
+          .sync
+          .sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
       }
     }
 
@@ -396,11 +400,13 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
         Poll::Pending
       });
       let hit_res = match &self.event_notify {
-        Some(notify) => match timeout_at(Deadline::Ns(dl_ns), select(wait_hit, notify.notified())).await {
-          Ok(Either::Left(r)) => Some(r),
-          Ok(Either::Right(())) => None,
-          Err(_) => return Ok(None),
-        },
+        Some(notify) => {
+          match timeout_at(Deadline::Ns(dl_ns), select(wait_hit, notify.notified())).await {
+            Ok(Either::Left(r)) => Some(r),
+            Ok(Either::Right(())) => None,
+            Err(_) => return Ok(None),
+          }
+        }
         None => {
           if !yielded_once {
             yielded_once = true;
@@ -636,12 +642,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseAut
     if let Some(err) = self.corrupt_err.borrow().clone() {
       return Err(err);
     }
-    self.sm.borrow().validate_serviceable_exact(
-      shard,
-      owner,
-      epoch,
-      prev_gen.saturating_add(1),
-    )?;
+    self
+      .sm
+      .borrow()
+      .validate_serviceable_exact(shard, owner, epoch, prev_gen.saturating_add(1))?;
     Ok(renewed)
   }
 

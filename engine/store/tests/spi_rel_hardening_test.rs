@@ -6,8 +6,8 @@ use std::{cell::RefCell, error, rc::Rc};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_rel::conformance;
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvStore, KvTxn,
-  LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_rel::{
   ColumnMeta, Handle, HandleLayout, IndexMeta, KeyBuilder, PutMode, RelAutoId, RelErr, RelIndex,
@@ -15,13 +15,12 @@ use anydb_spi_rel::{
   ShardKey, TableKind, TableMeta, static_get, static_put,
 };
 use anydb_spi_type::{
-  ColId, DatabaseId, Datum, DecodedRow, DeadlineMs, Epoch, IndexId, OrgId, OwnedDatum,
-  SchemaId, SchemaVer, SqlType, TableId, TenantId,
+  ColId, DatabaseId, Datum, DeadlineMs, DecodedRow, Epoch, IndexId, OrgId, OwnedDatum, SchemaId,
+  SchemaVer, SqlType, TableId, TenantId,
 };
+use anydb_store::{KvRelEngine, encode_spi_row};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
-
-use anydb_store::{KvRelEngine, encode_spi_row};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -114,7 +113,10 @@ impl KvTxn for PagedCountingTxn {
       Some(cap) => KvBatch::with_max_byte(cap),
       None => KvBatch::new(),
     };
-    let inner_status = self.inner.scan_into(&page_range, &mut tmp, deadline).await?;
+    let inner_status = self
+      .inner
+      .scan_into(&page_range, &mut tmp, deadline)
+      .await?;
     for (k, v) in tmp.iter() {
       match out.try_push_pair(k, v) {
         Ok(()) => {}
@@ -238,10 +240,7 @@ impl KvStore for PagedCountingKv {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self
-      .inner
-      .scan_into(range, read_ts, out, deadline)
-      .await
+    self.inner.scan_into(range, read_ts, out, deadline).await
   }
 
   async fn write_batch(
@@ -418,11 +417,19 @@ fn if26_multi_page_cursor_scan_forward_reverse_snapshot_and_bounds() -> TestResu
     for (idx, h) in handles.iter().enumerate() {
       let row = encode_spi_row(&[
         (ColId::new(1), OwnedDatum::Int8(1)),
-        (ColId::new(2), OwnedDatum::Text(format!("u{idx}@ex.io").into())),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{idx}@ex.io").into()),
+        ),
         (ColId::new(3), OwnedDatum::Text(format!("tag-{idx}").into())),
       ])?;
-      w.put(TBL_ID, &shard, RowBytes::new(h.as_slice(), &row), PutMode::Insert)
-        .await?;
+      w.put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(h.as_slice(), &row),
+        PutMode::Insert,
+      )
+      .await?;
     }
     w.commit().await?;
 
@@ -437,7 +444,10 @@ fn if26_multi_page_cursor_scan_forward_reverse_snapshot_and_bounds() -> TestResu
     // Limit 0 never issues scan_into.
     kv.reset_counters();
     let mut zero_scan = rtxn
-      .scan(TBL_ID, &RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 0))
+      .scan(
+        TBL_ID,
+        &RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 0),
+      )
       .await?;
     let mut batch = RowBatch::new();
     assert_eq!(zero_scan.next_batch(&mut batch, 3).await?, 0);
@@ -464,7 +474,11 @@ fn if26_multi_page_cursor_scan_forward_reverse_snapshot_and_bounds() -> TestResu
               got.push(raw.handle.to_vec());
             }
           }
-          let exp = if reverse { &expected_rev } else { &expected_fwd };
+          let exp = if reverse {
+            &expected_rev
+          } else {
+            &expected_fwd
+          };
           assert_eq!(got, exp[..row_limit]);
         }
       }
@@ -472,7 +486,10 @@ fn if26_multi_page_cursor_scan_forward_reverse_snapshot_and_bounds() -> TestResu
 
     // Concurrent insert & delete do not change rtxn's snapshot across pages.
     let mut snap_scan = rtxn
-      .scan(TBL_ID, &RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 7))
+      .scan(
+        TBL_ID,
+        &RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 7),
+      )
       .await?;
     assert_eq!(snap_scan.next_batch(&mut batch, 2).await?, 2);
     let mut mut_txn = engine
@@ -521,9 +538,7 @@ fn if26_multi_page_cursor_scan_forward_reverse_snapshot_and_bounds() -> TestResu
     let tr = tiny_eng
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)
       .await?;
-    let mut tscan = tr
-      .scan(TBL_ID, &RowRange::all_in_shard(shard, 10))
-      .await?;
+    let mut tscan = tr.scan(TBL_ID, &RowRange::all_in_shard(shard, 10)).await?;
     let err = tscan
       .next_batch(&mut batch, 4)
       .await
@@ -618,9 +633,15 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
     let mut btxn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)
       .await?;
-    conformance::verify_rel_corrupt_existing_row(&mut btxn, TBL_ID, &shard, &bad_handle, &valid_raw)
-      .await
-      .map_err(String::from)?;
+    conformance::verify_rel_corrupt_existing_row(
+      &mut btxn,
+      TBL_ID,
+      &shard,
+      &bad_handle,
+      &valid_raw,
+    )
+    .await
+    .map_err(String::from)?;
     btxn.rollback().await?;
 
     // IF28: real allocator i64::MAX + 1 exhausted leaves watermark unchanged.
@@ -628,10 +649,14 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
     let mut atxn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)
       .await?;
-    let z = engine.fetch_range(&mut atxn, TBL_ID, ColId::new(1), 0).await?;
+    let z = engine
+      .fetch_range(&mut atxn, TBL_ID, ColId::new(1), 0)
+      .await?;
     assert_eq!((z.start(), z.end(), z.len()), (i64::MAX, i64::MAX, 0));
     assert_eq!(
-      engine.fetch_range(&mut atxn, TBL_ID, ColId::new(1), 1).await,
+      engine
+        .fetch_range(&mut atxn, TBL_ID, ColId::new(1), 1)
+        .await,
       Err(RelErr::AutoIdExhausted)
     );
     atxn.rollback().await?;

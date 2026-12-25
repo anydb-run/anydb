@@ -38,6 +38,10 @@ pub enum Error {
   Unsupported(&'static str),
   /// Storage or count quota exceeded.
   QuotaExceeded,
+  /// Mail routing or worker loop hop depth exceeded.
+  LoopDepthExceeded,
+  /// Recipient address is on the suppression list.
+  Suppressed,
   /// Credential or encrypted secret failure.
   Crypto,
 }
@@ -59,6 +63,8 @@ impl fmt::Display for Error {
       Self::InvalidArgument(reason) => write!(f, "invalid mail argument: {reason}"),
       Self::Unsupported(reason) => write!(f, "unsupported mail operation: {reason}"),
       Self::QuotaExceeded => f.write_str("mail quota exceeded"),
+      Self::LoopDepthExceeded => f.write_str("mail loop hop depth exceeded"),
+      Self::Suppressed => f.write_str("recipient address is suppressed"),
       Self::Crypto => f.write_str("mail secret encrypt or decrypt failed"),
     }
   }

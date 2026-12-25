@@ -7,15 +7,16 @@ use anydb_spi_kv::{KeyRange, KvPair, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 
-use super::common::{
-  DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta,
-};
+use super::common::{DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta};
 
 async fn name_rows(cluster: &TestCluster) -> TestResult<Vec<KvPair>> {
   let begin = meta_name_schema_prefix(1, DB_ID, SCHEMA_ID);
   let end = prefix_end(&begin).ok_or("name prefix overflow")?;
   let kv = backend(cluster)?;
-  Ok(kv.scan(&KeyRange::forward(begin, end, 64), None, None).await?)
+  Ok(
+    kv.scan(&KeyRange::forward(begin, end, 64), None, None)
+      .await?,
+  )
 }
 
 #[test]

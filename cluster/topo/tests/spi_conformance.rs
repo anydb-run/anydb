@@ -68,7 +68,10 @@ fn topo_view_passes_spi_conformance() {
   let member_one = TopoSpi::member(&view, NodeId(1)).unwrap();
   assert_eq!(
     member_one.endpoint_li.primary_addr(),
-    Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 9000))
+    Some(SocketAddr::new(
+      IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+      9000
+    ))
   );
   assert_eq!(member_one.state, MemberState::Active);
   assert_eq!(member_one.last_seen_ms, DeadlineMs(21));
@@ -184,9 +187,10 @@ fn set_prefix_override_at_ver_enforces_validation() {
 
 #[test]
 fn if140_real_topo_view_and_mock_router_parity() {
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
   use anydb_mock_cluster::MemTopoRouter;
   use anydb_spi_type::{NetClass as Nc, NodeEndpoint, PlaneMask as Pm};
-  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
   let mut real = TopoView::default();
   let mut mock = MemTopoRouter::new(NodeId(1), 64).unwrap();
@@ -275,7 +279,10 @@ fn if140_real_topo_view_and_mock_router_parity() {
     let m = mock.apply_member_cmd(cmd);
     assert_eq!(r, m);
     assert_eq!(TopoSpi::topo_ver(&real), TopoSpi::topo_ver(&mock));
-    assert_eq!(TopoSpi::snapshot(&real).as_ref(), TopoSpi::snapshot(&mock).as_ref());
+    assert_eq!(
+      TopoSpi::snapshot(&real).as_ref(),
+      TopoSpi::snapshot(&mock).as_ref()
+    );
   }
 
   // Error parity on Down, unknown node, stale ver, stale incarnation.

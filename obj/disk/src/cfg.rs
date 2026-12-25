@@ -20,9 +20,7 @@ pub const DEFAULT_RAW_DEV_DIR: &str = "/dev/anydb";
 pub const MAX_RAW_DRIVE_PROBE: usize = 16;
 
 fn is_writable_raw_candidate(path: &Path) -> bool {
-  path.exists()
-    && !path.is_dir()
-    && OpenOptions::new().read(true).write(true).open(path).is_ok()
+  path.exists() && !path.is_dir() && OpenOptions::new().read(true).write(true).open(path).is_ok()
 }
 
 /// Probes all writable raw block devices in `dir` (`raw0`..`raw15`, or legacy `raw`).
@@ -124,7 +122,12 @@ pub(crate) async fn acquire_lock_file(
       .open(&lock_path)
   })
   .await
-  .map_err(|_| map_io(StdIoError::new(ErrorKind::Interrupted, "lock open canceled")))?
+  .map_err(|_| {
+    map_io(StdIoError::new(
+      ErrorKind::Interrupted,
+      "lock open canceled",
+    ))
+  })?
   .map_err(map_io)?;
 
   let mut yield_cnt = 0_u8;

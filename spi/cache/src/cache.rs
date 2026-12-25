@@ -53,12 +53,7 @@ pub trait BlockCache {
   ) -> impl Future<Output = CacheResult<Self::Block>>;
 
   /// Inserts an aligned buffer for `key` under `hint`, returning the admission decision.
-  fn put(
-    &self,
-    key: BlockKey,
-    data: AlignedBuf,
-    hint: CacheHint,
-  ) -> CacheResult<AdmitDecision>;
+  fn put(&self, key: BlockKey, data: AlignedBuf, hint: CacheHint) -> CacheResult<AdmitDecision>;
 
   /// Removes `key` from all tiers and prevents pre-existing in-flight fills from publishing.
   fn invalidate(&self, key: BlockKey) -> CacheResult<bool>;

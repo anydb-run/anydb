@@ -4,8 +4,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -185,11 +184,8 @@ fn r9p4b_index_merge_excluded_lower_matches_prune_scan() -> Result<(), Error> {
   let KeyBound::Included(expected_col) = &pruned.range_li[0].begin else {
     panic!("expected included lower bound");
   };
-  let prefix = index_prefix(
-    table.meta.phys_table_id,
-    IndexId::new(201),
-  )
-  .map_err(|_| Error::Internal("index prefix"))?;
+  let prefix = index_prefix(table.meta.phys_table_id, IndexId::new(201))
+    .map_err(|_| Error::Internal("index prefix"))?;
   let mut expected = prefix;
   expected.extend_from_slice(expected_col);
 

@@ -12,16 +12,18 @@ use anydb_spi_type::{RowScratch, TenantId};
 
 use crate::{
   error::{Error, Result},
-  key::{attachment_object_key, blob_ref, raw_object_key},
+  key::{attachment_object_key, blob_ref, forward_object_key, raw_object_key, worker_object_key},
   mailbox::OutboxReq,
   model::{
     AccountRecord, AccountRecordKey, AttachmentInput, AttachmentRecord, AttachmentRecordKey,
-    DIRECTION_INBOUND, DIRECTION_OUTBOUND, InboundMessageInput, MESSAGE_QUEUED, MESSAGE_STORED,
-    MessageRecord, MessageRecordKey, OutboxRecord, placement_for_size,
+    DIRECTION_INBOUND, DIRECTION_OUTBOUND, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_QUEUED,
+    MESSAGE_STORED, MailDomainRecord, MailDomainRecordKey, MessageRecord, MessageRecordKey,
+    OutboxRecord, QUOTA_SCOPE_ACCOUNT, QUOTA_SCOPE_DOMAIN, placement_for_size,
   },
   platform::{MailPlane, RelTxnRawWriter, current_ms},
+  quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
   reclaim::{
-    ActivePublishGuard, MailObjReclaimEntry, RECLAIM_KIND_PENDING_DELETE,
+    ActivePublishGuard, MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE,
     RECLAIM_KIND_PENDING_PUBLISH, reclaim_key,
   },
 };
@@ -65,7 +67,7 @@ pub fn parse_mail_raw(raw: &[u8]) -> Result<mime_stream::ParsedMail> {
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Stores one inbound message, attachments, account quota/UID update, and caller raw writes
-  /// inside a single [`KvRelTxn`].
+  /// inside a single `KvRelTxn`.
   pub async fn store_inbound_message_with<F, E>(
     &self,
     tenant_id: TenantId,
@@ -94,8 +96,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .storage_used_byte
       .checked_add(total_size)
       .ok_or(Error::QuotaExceeded)?;
-    if initial_account.storage_quota_byte > 0
-      && preflight_used > initial_account.storage_quota_byte
+    if initial_account.storage_quota_byte > 0 && preflight_used > initial_account.storage_quota_byte
     {
       return Err(Error::QuotaExceeded.into());
     }
@@ -105,6 +106,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self
       .put_reclaim_entry(&MailObjReclaimEntry {
         kind: RECLAIM_KIND_PENDING_PUBLISH,
+        body_kind: RECLAIM_BODY_MAILBOX,
         tenant_id: tenant_id.get(),
         account_id,
         message_id,
@@ -235,9 +237,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
             .await;
           return Ok(record);
         }
-        Err(RelErr::Kv(kv))
-          if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT =>
-        {
+        Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
           continue;
         }
         Err(err) => return Err(Error::from(err).into()),
@@ -369,6 +369,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
       let pending_delete = MailObjReclaimEntry {
         kind: RECLAIM_KIND_PENDING_DELETE,
+        body_kind: RECLAIM_BODY_MAILBOX,
         tenant_id: tenant_id.get(),
         account_id,
         message_id,
@@ -393,9 +394,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
       match txn.commit().await {
         Ok(_) => return Ok(true),
-        Err(RelErr::Kv(kv))
-          if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT =>
-        {
+        Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
           continue;
         }
         Err(err) => return Err(err.into()),
@@ -467,7 +466,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   }
 
   /// Stores one outbound message, its outbox task, account quota/UID update, and caller raw
-  /// writes inside a single [`KvRelTxn`].
+  /// writes inside a single `KvRelTxn`.
   pub async fn store_outbound_message_with<F, E>(
     &self,
     tenant_id: TenantId,
@@ -479,17 +478,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &MessageRecord, &OutboxRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
+    if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
+      return Err(Error::LoopDepthExceeded.into());
+    }
     let Some(initial_account) = self.get_account(tenant_id, account_id).await? else {
       return Err(Error::NotFound.into());
     };
     let parsed = parse_mail_raw(req.raw_eml)?;
+    let rcpt_delta =
+      u32::try_from(req.envelope_to_li.len().max(1)).map_err(|_| Error::QuotaExceeded)?;
     let total_size = req.raw_eml.len() as u64;
     let preflight_used = initial_account
       .storage_used_byte
       .checked_add(total_size)
       .ok_or(Error::QuotaExceeded)?;
-    if initial_account.storage_quota_byte > 0
-      && preflight_used > initial_account.storage_quota_byte
+    if initial_account.storage_quota_byte > 0 && preflight_used > initial_account.storage_quota_byte
     {
       return Err(Error::QuotaExceeded.into());
     }
@@ -499,6 +502,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self
       .put_reclaim_entry(&MailObjReclaimEntry {
         kind: RECLAIM_KIND_PENDING_PUBLISH,
+        body_kind: RECLAIM_BODY_MAILBOX,
         tenant_id: tenant_id.get(),
         account_id,
         message_id,
@@ -572,6 +576,52 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         let _ = txn.rollback().await;
         return Err(Error::QuotaExceeded.into());
       }
+      if let Err(err) = self
+        .ensure_rcpts_not_suppressed_in_txn(&txn, tenant_id, account_id, req.envelope_to_li)
+        .await
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+      if let Err(err) = check_and_bump_quota_in_txn(
+        &mut txn,
+        QuotaBumpReq {
+          tenant_id,
+          scope_kind: QUOTA_SCOPE_ACCOUNT,
+          scope_id: account_id,
+          limit: account.daily_send_limit,
+          delta: rcpt_delta,
+          now_ms: req.now_ms,
+        },
+      )
+      .await
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+      let dom_key = MailDomainRecordKey {
+        tenant_id: tenant_id.get(),
+        domain_id: account.domain_id,
+      };
+      if let Some(domain) = MailDomainRecord::get(&txn, &dom_key)
+        .await
+        .map_err(Error::from)?
+        && let Err(err) = check_and_bump_quota_in_txn(
+          &mut txn,
+          QuotaBumpReq {
+            tenant_id,
+            scope_kind: QUOTA_SCOPE_DOMAIN,
+            scope_id: domain.domain_id,
+            limit: domain.daily_send_quota,
+            delta: rcpt_delta,
+            now_ms: req.now_ms,
+          },
+        )
+        .await
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
 
       let record = MessageRecord {
         message_id,
@@ -624,9 +674,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
             .await;
           return Ok((record, outbox));
         }
-        Err(RelErr::Kv(kv))
-          if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT =>
-        {
+        Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
           continue;
         }
         Err(err) => return Err(Error::from(err).into()),
@@ -652,18 +700,20 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let Some(outbox) = self.get_outbox(tenant_id, outbox_id).await? else {
       return Err(Error::NotFound);
     };
-    let Some(account_id) = outbox.account_id else {
-      return Err(Error::NotFound);
-    };
-    if outbox.message_id == 0 {
-      return Err(Error::NotFound);
-    }
     let blob_ref = outbox.raw_blob_ref()?;
-    let key_text = raw_object_key(tenant_id.get(), account_id, outbox.message_id);
+    let key_text = match (outbox.account_id, outbox.message_id) {
+      (Some(account_id), message_id) if message_id > 0 => {
+        raw_object_key(tenant_id.get(), account_id, message_id)
+      }
+      (None, 0) => forward_object_key(tenant_id.get(), outbox_id),
+      _ => return Err(Error::NotFound),
+    };
     let key = ObjKey::parse(&key_text)?;
     let data = self.obj.get(&key).await?.data;
     if ihash::hash256(&data) != blob_ref.content_hash {
-      return Err(Error::InvalidRow("outbox raw message content hash mismatch"));
+      return Err(Error::InvalidRow(
+        "outbox raw message content hash mismatch",
+      ));
     }
     Ok(data)
   }
@@ -675,24 +725,29 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     account_id: u64,
     message_id: u64,
   ) -> Result<Vec<u8>> {
-    match self.read_message_raw(tenant_id, account_id, message_id).await {
-      Ok(data) => Ok(data),
-      Err(Error::NotFound) => {
-        let ref_set = self.collect_active_raw_refs(tenant_id).await?;
-        if !ref_set.contains(tenant_id, account_id, message_id) {
-          return Err(Error::NotFound);
-        }
-        let key_text = raw_object_key(tenant_id.get(), account_id, message_id);
-        let key = ObjKey::parse(&key_text)?;
-        let data = self.obj.get(&key).await?.data;
-        if let Some(expected_hash) = ref_set.content_hash(tenant_id, account_id, message_id)
-          && ihash::hash256(&data) != expected_hash
-        {
-          return Err(Error::InvalidRow("raw message content hash mismatch"));
-        }
-        Ok(data)
-      }
-      Err(err) => Err(err),
+    if account_id > 0
+      && let Ok(data) = self
+        .read_message_raw(tenant_id, account_id, message_id)
+        .await
+    {
+      return Ok(data);
     }
+    let ref_set = self.collect_active_raw_refs(tenant_id).await?;
+    if !ref_set.contains(tenant_id, account_id, message_id) {
+      return Err(Error::NotFound);
+    }
+    let key_text = if account_id == 0 {
+      worker_object_key(tenant_id.get(), message_id)
+    } else {
+      raw_object_key(tenant_id.get(), account_id, message_id)
+    };
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if let Some(expected_hash) = ref_set.content_hash(tenant_id, account_id, message_id)
+      && ihash::hash256(&data) != expected_hash
+    {
+      return Err(Error::InvalidRow("raw message content hash mismatch"));
+    }
+    Ok(data)
   }
 }

@@ -138,7 +138,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         chain_tick = chain_tick.saturating_add(1);
         let index = cursor as usize;
         cursor = self.bucket.next(cursor);
-        if self.kind.emits_build_only() && self.matched[index] {
+        if self.kind.emits_build_only() && bitmap_get(&self.matched, index) {
           continue;
         }
         let Some(handle) = matcher.matching_handle(
@@ -153,7 +153,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         };
         found = true;
         if self.kind.tracks_build_matches() {
-          self.matched[index] = true;
+          bitmap_set(&mut self.matched, index);
         }
         if short_circuit_match {
           break;
@@ -339,7 +339,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
           chain_tick = chain_tick.saturating_add(1);
           let index = next_cursor as usize;
           next_cursor = self.bucket.next(next_cursor);
-          if self.kind.emits_build_only() && self.matched[index] {
+          if self.kind.emits_build_only() && bitmap_get(&self.matched, index) {
             continue;
           }
           let Some(handle) = matcher.matching_handle(
@@ -385,7 +385,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
           }
           found = true;
           if self.kind.tracks_build_matches() {
-            self.matched[cand.index] = true;
+            bitmap_set(&mut self.matched, cand.index);
           }
           if !probe_only_kind {
             match_buf.push_joined(probe_phys_u32, Some(cand.handle));

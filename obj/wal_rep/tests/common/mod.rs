@@ -213,18 +213,25 @@ impl ObjStore for HookReplica {
     let is_meta = key.as_str().starts_with("m/");
     if is_meta {
       if self.hooks.fail_slot_put_on_rep.get() == Some(self.rep_idx) {
-        return Err(ObjErr::Backend("injected uninstalled slot put failure".into()));
+        return Err(ObjErr::Backend(
+          "injected uninstalled slot put failure".into(),
+        ));
       }
       let is_prep = Self::is_prepare_slot_payload(data);
       let is_commit = Self::is_commit_slot_payload(data);
-      if !is_prep && !is_commit && let Some(gate) = &self.hooks.hold_clear_gate {
+      if !is_prep
+        && !is_commit
+        && let Some(gate) = &self.hooks.hold_clear_gate
+      {
         gate.pass().await;
       }
       if is_commit && let Some(gate) = &self.hooks.hold_commit_gate {
         gate.pass().await;
       }
       if self.hooks.fail_slot_put_on_rep.get() == Some(self.rep_idx) {
-        return Err(ObjErr::Backend("injected uninstalled slot put failure".into()));
+        return Err(ObjErr::Backend(
+          "injected uninstalled slot put failure".into(),
+        ));
       }
       if is_prep
         && let Some(gate) = &self.hooks.hold_prep_gate
@@ -326,10 +333,7 @@ pub fn make_pair(
   h1: WriterHooks,
   h2: WriterHooks,
 ) -> (WalRepStore<HookReplica>, WalRepStore<HookReplica>) {
-  (
-    make_writer(backing, h1, 101),
-    make_writer(backing, h2, 202),
-  )
+  (make_writer(backing, h1, 101), make_writer(backing, h2, 202))
 }
 
 pub fn make_writer(
@@ -417,7 +421,10 @@ pub async fn run_gate_op(
   payload: Vec<u8>,
 ) -> ObjResult<()> {
   match op_idx % 3 {
-    0 => wal.put(&key, &payload, PutCond::overwrite()).await.map(|_| ()),
+    0 => wal
+      .put(&key, &payload, PutCond::overwrite())
+      .await
+      .map(|_| ()),
     1 => stream_put_bytes(&wal, key, PutCond::overwrite(), payload)
       .await
       .map(|_| ()),

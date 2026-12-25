@@ -1,7 +1,7 @@
 //! Bounded async NVMe write queue and watermarked drain logic for [`super::HybridCache`].
 
 use core::cell::RefCell;
-use std::{collections::VecDeque, io::Error as StdIoError, rc::Rc, time::Instant};
+use std::{collections::VecDeque, io::Error as StdIoError, time::Instant};
 
 use hio_exec::try_now_ns;
 use hio_sync::Notify;
@@ -12,7 +12,7 @@ use super::types::{CacheBytes, CacheStats};
 use crate::{
   join::join_concurrent,
   key::{BLOCK_KEY_LEN, BlockKey},
-  policy::{AdmissionPicker, CacheHint, Throttle},
+  policy::{AdmissionPicker, AlwaysAdmit, CacheHint, Throttle},
   region::{DiskCacheErr, DiskCacheResult, RegionCache},
 };
 
@@ -42,7 +42,7 @@ pub(super) struct WriteQueueState {
   pub(super) closed: bool,
 }
 
-pub(super) struct WriteSink<D: FsExtDriver, A: AdmissionPicker = Rc<dyn AdmissionPicker>> {
+pub(super) struct WriteSink<D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   pub(super) disk: RegionCache<D>,
   pub(super) admission: A,
   pub(super) throttle: Throttle,
@@ -155,7 +155,11 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       if q.fifo.len() > compact_floor && q.pending.len().saturating_mul(2) < q.fifo.len() {
         let mut live_fifo = VecDeque::with_capacity(q.pending.len());
         while let Some(entry) = q.fifo.pop_front() {
-          if q.pending.get(&entry.raw_key).is_some_and(|p| p.seq == entry.seq) {
+          if q
+            .pending
+            .get(&entry.raw_key)
+            .is_some_and(|p| p.seq == entry.seq)
+          {
             live_fifo.push_back(entry);
           } else {
             q.completed_seq = q.completed_seq.max(entry.seq);
@@ -225,10 +229,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         let len = item.val.len();
         let seq = item.seq;
         max_seq = max_seq.max(seq);
-        let still_current = q
-          .pending
-          .get(&item.raw_key)
-          .is_some_and(|p| p.seq == seq);
+        let still_current = q.pending.get(&item.raw_key).is_some_and(|p| p.seq == seq);
         if still_current {
           q.pending.remove(&item.raw_key);
         } else {
@@ -312,7 +313,11 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
 
     let err_msg = {
       let mut q = self.queue.borrow_mut();
-      if q.last_err.as_ref().is_some_and(|(seq, _)| *seq <= target_seq) {
+      if q
+        .last_err
+        .as_ref()
+        .is_some_and(|(seq, _)| *seq <= target_seq)
+      {
         q.last_err.take().map(|(_, msg)| msg)
       } else {
         None

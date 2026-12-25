@@ -15,7 +15,10 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Two-column non-unique index used by the equality tests.
 fn composite_spec() -> IndexSpec {
-  IndexSpec::new(OrgId::new(1), 5120, IndexId::new(9),
+  IndexSpec::new(
+    OrgId::new(1),
+    5120,
+    IndexId::new(9),
     vec![ColId::new(1), ColId::new(2)],
   )
 }

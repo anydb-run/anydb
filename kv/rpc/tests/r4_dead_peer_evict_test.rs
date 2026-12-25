@@ -14,8 +14,7 @@ use anydb_kv_rpc::{
   KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
   KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
   KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
-  KvTxnUnlockPessReq, KvTxnUnlockReq, decode_err, encode_err, map_kv_to_rpc_err,
-  map_rpc_to_kv_err,
+  KvTxnUnlockPessReq, KvTxnUnlockReq, decode_err, encode_err, map_kv_to_rpc_err, map_rpc_to_kv_err,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_kv::KvErr;
@@ -69,7 +68,9 @@ impl KvLocalStore for MockUnavailableStore {
   ) -> Result<(), KvRpcErr> {
     self.calls.set(self.calls.get() + 1);
     if self.fail_once.replace(false) {
-      return Err(KvRpcErr::Unavailable(Box::from("shard acquire unavailable")));
+      return Err(KvRpcErr::Unavailable(Box::from(
+        "shard acquire unavailable",
+      )));
     }
     self.vals.borrow_mut().push(val);
     Ok(())
@@ -102,7 +103,12 @@ impl KvLocalStore for MockUnavailableStore {
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
   async fn txn_status(
@@ -113,7 +119,12 @@ impl KvLocalStore for MockUnavailableStore {
   ) -> Result<KvTxnStatusResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
   async fn txn_get(
@@ -211,7 +222,11 @@ async fn r4_idle_closed_peer_evicted_and_reconnected_via_topo_refresh() {
 
   let mut topo = TopoView::default();
   for id in [NodeId(1), NodeId(2)] {
-    let addr = if id == NodeId(2) { srv_addr } else { loopback() };
+    let addr = if id == NodeId(2) {
+      srv_addr
+    } else {
+      loopback()
+    };
     topo
       .join_member(
         id,
@@ -288,7 +303,10 @@ async fn r4_idle_closed_peer_evicted_and_reconnected_via_topo_refresh() {
     .put(key.clone(), b"after-idle".to_vec(), 1_000)
     .await
     .expect("put must recover from idle-closed RpcClient");
-  assert_eq!(client.get(&key, 1_000).await.unwrap(), Some(b"after-idle".to_vec()));
+  assert_eq!(
+    client.get(&key, 1_000).await.unwrap(),
+    Some(b"after-idle".to_vec())
+  );
   assert!(client.has_live_peer(NodeId(2)));
   client.close_topo_refresh();
 }
@@ -352,10 +370,15 @@ async fn r4_unavailable_not_cached_by_idem_table_and_evicts_failed_instance_only
     Duration::from_secs(2),
     2,
   );
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(srv_addr).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(srv_addr).await.unwrap()),
+  );
 
   // First put with `idem_key = 77` receives `Unavailable`; second with SAME `idem_key = 77` must NOT hit cached err.
-  let first = client.put_with_idem(key.clone(), b"v1".to_vec(), 10, 77).await;
+  let first = client
+    .put_with_idem(key.clone(), b"v1".to_vec(), 10, 77)
+    .await;
   assert!(first.is_err());
   assert!(first.unwrap_err().to_string().contains("unavailable"));
   client

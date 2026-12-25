@@ -146,7 +146,10 @@ pub trait OrgAdminSpi {
   ) -> impl Future<Output = Result<Page<OrgView>>>;
 
   /// Provisions a database resource and its default owner principal from a request ticket.
-  fn db_create<E: DbEngine>(&self, req: DbCreateReq<'_, E>) -> impl Future<Output = Result<DbReceipt>>;
+  fn db_create<E: DbEngine>(
+    &self,
+    req: DbCreateReq<'_, E>,
+  ) -> impl Future<Output = Result<DbReceipt>>;
 
   /// Looks up an existing database creation receipt.
   fn db_get(
@@ -211,7 +214,10 @@ pub trait UserAdminSpi {
   fn user_bind(&self, req: UserBindReq<'_>) -> impl Future<Output = Result<MutationCommit>>;
 
   /// Rotates the credential of an existing principal.
-  fn user_rotate<E: DbEngine>(&self, req: UserRotateReq<'_, E>) -> impl Future<Output = Result<MutationCommit>>;
+  fn user_rotate<E: DbEngine>(
+    &self,
+    req: UserRotateReq<'_, E>,
+  ) -> impl Future<Output = Result<MutationCommit>>;
 
   /// Enables or disables a tenant principal.
   fn user_set_disabled(
@@ -359,9 +365,6 @@ pub enum UsageManifestDetail {
 }
 
 /// Complete protocol-neutral control-plane capability bundle.
-pub trait AdminPlaneSpi:
-  OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi
-{
-}
+pub trait AdminPlaneSpi: OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi {}
 
 impl<T> AdminPlaneSpi for T where T: OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi {}

@@ -1,6 +1,9 @@
 //! Compaction plan generation driven by L0 count, tombstone ratio, and level size budgets.
 
+use anydb_kv_compact_spi::JobTierSpec;
 use anydb_spi_compact::SstId;
+
+use crate::tier::TierPolicy;
 
 /// Threshold configuration controlling when compaction plans trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +123,17 @@ impl CompactionPlanner {
     }
 
     None
+  }
+
+  /// Selects the next compaction plan alongside its deterministic [`JobTierSpec`].
+  pub fn plan_tiered(
+    &self,
+    snap: &LevelSnapshot,
+    tier: &TierPolicy,
+  ) -> Option<(CompactionPlan, JobTierSpec)> {
+    let plan = self.plan(snap)?;
+    let spec = tier.resolve(plan.target_level);
+    Some((plan, spec))
   }
 
   fn level_budget(&self, level: u8) -> u64 {

@@ -1,6 +1,5 @@
 //! Outbound source IP picker, FCrDNS EHLO host name and DKIM material adapters.
 
-use anydb_spi_type::TenantId;
 use core::{net::IpAddr, result::Result as StdResult};
 use std::{
   cell::RefCell,
@@ -8,11 +7,11 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_kv::KvStore;
 use anydb_mail_core::{DKIM_ACTIVE, MailPlane, RSA_PQ_SECRET_LEN};
 use anydb_mail_route::{SourceChoice, SourceReq, select_source};
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-
+use anydb_spi_type::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
 
 use crate::{

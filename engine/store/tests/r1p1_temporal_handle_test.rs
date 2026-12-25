@@ -66,7 +66,10 @@ fn date_timestamp_and_time_roundtrip_bc_and_infinity() -> TestResult {
   ]);
   let bc_date = -800_000;
   let bc_stamp = Timestamp::from_microsecond(-50_000_000_000_000_000)?;
-  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  );
   for (date, stamp, time) in [
     (i32::MAX, bc_stamp, -1_i64),
     (i32::MIN, bc_stamp, 1_i64),
@@ -80,7 +83,12 @@ fn date_timestamp_and_time_roundtrip_bc_and_infinity() -> TestResult {
       ],
       aad,
     )?;
-    let value_li = decode_row(&raw, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta, aad)?;
+    let value_li = decode_row(
+      &raw,
+      &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      &meta,
+      aad,
+    )?;
     assert_eq!(value_li[0].1, OwnedDatum::Date(date));
     assert_eq!(value_li[1].1, OwnedDatum::Timestamp(stamp));
     assert_eq!(value_li[2].1, OwnedDatum::Time(time));

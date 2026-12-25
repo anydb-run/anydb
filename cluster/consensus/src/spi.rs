@@ -119,9 +119,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> SpiConsensusDriver<D, L> {
   }
 }
 
-impl<D: UdpDriver + 'static, L: DurableLog + 'static> ConsensusDriver
-  for SpiConsensusDriver<D, L>
-{
+impl<D: UdpDriver + 'static, L: DurableLog + 'static> ConsensusDriver for SpiConsensusDriver<D, L> {
   async fn propose(&mut self, payload: &[u8]) -> SpiDriverResult<ProposalTicket> {
     let (key, slot) = self
       .node

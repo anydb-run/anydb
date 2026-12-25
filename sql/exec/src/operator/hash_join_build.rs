@@ -219,7 +219,21 @@ impl<B: KvStore> HashJoinExec<B> {
     let mut grace_build: Option<SpillManager<SpillBackend>> = None;
     let mut build_part_buf_li: Vec<Option<DataChunk>> =
       (0..=usize::from(GRACE_PART_CNT)).map(|_| None).collect();
-    while let Some(chunk) = next_boxed(self.build.as_mut().ok_or(Error::RowWidth)?, ctx).await? {
+    let mut pending_build = VecDeque::from(take(&mut self.parallel.fallback_build_li));
+    let build_done = take(&mut self.parallel.fallback_build_done);
+    loop {
+      let chunk = if let Some(chunk) = pending_build.pop_front() {
+        chunk
+      } else if build_done {
+        break;
+      } else {
+        let Some(chunk) =
+          next_boxed(self.build.as_mut().ok_or(Error::RowWidth)?, ctx).await?
+        else {
+          break;
+        };
+        chunk
+      };
       ctx.checkpoint().await?;
       let chunk = self.project_build_chunk(chunk)?;
       if grace_build.is_none() {
@@ -261,6 +275,8 @@ impl<B: KvStore> HashJoinExec<B> {
     }
     if let Some(mut build_spill) = grace_build {
       flush_grace_part_li(&mut build_spill, &mut build_part_buf_li, ctx).await?;
+      self.grace_state.grace_build_any_row =
+        (0..=GRACE_NULL_PART).any(|part| build_spill.part_row_cnt(part) > 0);
       self.grace_state.grace = true;
       self.grace_state.grace_build = Some(build_spill);
       self.partition_probe(ctx).await?;
@@ -319,7 +335,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       });
     }
     if self.kind.tracks_build_matches() {
-      self.matched.resize(self.build_handle_li.len(), false);
+      bitmap_grow_zero(&mut self.matched, self.build_handle_li.len());
     }
     self.build_byte = self.build_byte.saturating_add(chunk_retained_byte(&chunk));
     self.build_chunk_li.push(chunk);
@@ -336,17 +352,23 @@ impl<B: ExecBackend> HashJoinExec<B> {
   ) -> Result<()> {
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
     let hash_li = self.hash_batch(chunk, &self.build_key_li, ctx).await?;
-    let part_li = grace_rows(&hash_li, ctx)?;
-    self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
-    for (part, row_li) in part_li.iter().enumerate() {
-      if row_li.is_empty() {
-        continue;
+    let mut part_li = take(&mut self.grace_state.grace_row_scratch);
+    let result: Result<()> = async {
+      grace_rows_into(&hash_li, &mut part_li, ctx)?;
+      self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
+      for (part, row_li) in part_li.iter().enumerate() {
+        if row_li.is_empty() {
+          continue;
+        }
+        let part = part as u16;
+        let part_chunk = chunk.select(row_li)?;
+        stage_grace_part(manager, part_buf_li, part, part_chunk, flush_byte, ctx).await?;
       }
-      let part = part as u16;
-      let part_chunk = chunk.select(row_li)?;
-      stage_grace_part(manager, part_buf_li, part, part_chunk, flush_byte, ctx).await?;
+      Ok(())
     }
-    Ok(())
+    .await;
+    self.grace_state.grace_row_scratch = part_li;
+    result
   }
 }
 
@@ -363,27 +385,47 @@ impl<B: KvStore> HashJoinExec<B> {
     let mut probe_part_buf_li: Vec<Option<DataChunk>> =
       (0..=usize::from(GRACE_PART_CNT)).map(|_| None).collect();
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
-    while let Some(chunk) = next_boxed(self.probe.as_mut().ok_or(Error::RowWidth)?, ctx).await? {
-      ctx.checkpoint().await?;
-      let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
-      let part_li = grace_rows(&hash_li, ctx)?;
-      for (part, row_li) in part_li.iter().enumerate() {
-        if row_li.is_empty() {
-          continue;
+    let probe_done = take(&mut self.parallel.fallback_probe_done);
+    let mut part_li = take(&mut self.grace_state.grace_row_scratch);
+    let result: Result<()> = async {
+      loop {
+        let chunk = if let Some(chunk) = self.parallel.fallback_probe.take() {
+          chunk
+        } else if probe_done {
+          break;
+        } else {
+          let Some(chunk) =
+            next_boxed(self.probe.as_mut().ok_or(Error::RowWidth)?, ctx).await?
+          else {
+            break;
+          };
+          chunk
+        };
+        ctx.checkpoint().await?;
+        let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
+        grace_rows_into(&hash_li, &mut part_li, ctx)?;
+        for (part, row_li) in part_li.iter().enumerate() {
+          if row_li.is_empty() {
+            continue;
+          }
+          let part = part as u16;
+          let part_chunk = chunk.select(row_li)?;
+          stage_grace_part(
+            &mut probe_spill,
+            &mut probe_part_buf_li,
+            part,
+            part_chunk,
+            flush_byte,
+            ctx,
+          )
+          .await?;
         }
-        let part = part as u16;
-        let part_chunk = chunk.select(row_li)?;
-        stage_grace_part(
-          &mut probe_spill,
-          &mut probe_part_buf_li,
-          part,
-          part_chunk,
-          flush_byte,
-          ctx,
-        )
-        .await?;
       }
+      Ok(())
     }
+    .await;
+    self.grace_state.grace_row_scratch = part_li;
+    result?;
     flush_grace_part_li(&mut probe_spill, &mut probe_part_buf_li, ctx).await?;
     self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
@@ -701,16 +743,37 @@ impl<B: ExecBackend> HashJoinExec<B> {
   }
 }
 
-/// Group rows in input order, with a separate partition for null keys.
-fn grace_rows<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+/// Mixes a 64-bit canonical join hash with a recursive repartition salt.
+#[inline]
+fn grace_salted_part(hash: u64, depth: u8) -> u16 {
+  let mixed = if depth == 0 {
+    hash
+  } else {
+    let rotated = hash.rotate_left((u32::from(depth).wrapping_mul(17)) & 63);
+    splitmix64(rotated.wrapping_add(u64::from(depth).wrapping_mul(SPLITMIX_GAMMA)))
+  };
+  let mask = u64::from(GRACE_PART_CNT) - 1;
+  (mixed & mask) as u16
+}
+
+/// Group rows in input order, reusing `rows` buffers, with a separate null partition.
+fn grace_rows_into<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   hashes: &[Option<u64>],
+  rows: &mut Vec<Vec<usize>>,
   ctx: &ExecContext<D, P, B>,
-) -> Result<Vec<Vec<usize>>> {
-  let mut rows = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+) -> Result<()> {
+  let need = usize::from(GRACE_PART_CNT) + 1;
+  if rows.len() != need {
+    rows.resize_with(need, Vec::new);
+  }
+  for part in rows.iter_mut() {
+    part.clear();
+  }
+  let mask = u64::from(GRACE_PART_CNT) - 1;
   for (index, hash) in hashes.iter().enumerate() {
     ctx.tick(index)?;
-    let part = hash.map_or(GRACE_NULL_PART, |h| (h % u64::from(GRACE_PART_CNT)) as u16);
+    let part = hash.map_or(GRACE_NULL_PART, |h| (h & mask) as u16);
     rows[usize::from(part)].push(index);
   }
-  Ok(rows)
+  Ok(())
 }

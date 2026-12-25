@@ -11,8 +11,8 @@ use std::{
 use anydb_cluster_consensus::{
   CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
   lease_sm::{
-    LeaseCmd, LeaseStateMachine, PendingHandoff, ServiceableLease, ShardAuthEntry,
-    decode_cmd, decode_snapshot, encode_cmd, encode_snapshot,
+    LeaseCmd, LeaseStateMachine, PendingHandoff, ServiceableLease, ShardAuthEntry, decode_cmd,
+    decode_snapshot, encode_cmd, encode_snapshot,
     host::{WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
     rpc::{LeaseRpcResp, WireLeaseErr},
   },
@@ -107,19 +107,22 @@ fn rv5_01_concurrent_over_600_proposals_never_drop_outcomes() {
       let h = Rc::clone(&host);
       let t = tok.clone();
       handles.push(spawn_local(async move {
-        WitnessLeaseHost::execute_op(
-          &h,
-          WitnessLeaseOp::BeginHandoff { shard, owner: 11 },
-          &t,
-        )
-        .await
+        WitnessLeaseHost::execute_op(&h, WitnessLeaseOp::BeginHandoff { shard, owner: 11 }, &t)
+          .await
       }));
     }
 
     for (shard, handle) in handles.into_iter().enumerate() {
       let resp = handle.await.unwrap();
       assert!(
-        matches!(resp, LeaseRpcResp::Grant { owner: 11, epoch: 1, .. }),
+        matches!(
+          resp,
+          LeaseRpcResp::Grant {
+            owner: 11,
+            epoch: 1,
+            ..
+          }
+        ),
         "shard {shard} lost outcome or errored: {resp:?}"
       );
     }
@@ -146,7 +149,15 @@ fn rv5_01_concurrent_over_600_proposals_never_drop_outcomes() {
     for (shard, handle) in pub_handles.into_iter().enumerate() {
       let resp = handle.await.unwrap();
       assert!(
-        matches!(resp, LeaseRpcResp::Grant { owner: 11, epoch: 1, seq: 1, .. }),
+        matches!(
+          resp,
+          LeaseRpcResp::Grant {
+            owner: 11,
+            epoch: 1,
+            seq: 1,
+            ..
+          }
+        ),
         "shard {shard} publish failed: {resp:?}"
       );
     }
@@ -342,4 +353,222 @@ fn rv5_01_lease_sm_handoff_and_icode_codec_roundtrip() {
     .unwrap();
   assert_eq!(takeover.epoch, Epoch(2));
   assert_eq!(takeover.owner, SpiNodeId(20));
+}
+
+#[test]
+fn rv5_01_duplicate_and_concurrent_publish_retry_is_idempotent() {
+  // 1. State-machine level: retried Publish for the same (shard, owner, epoch, ttl_ms) succeeds
+  //    without resetting initial observation deadline or seq, while invalid/superseded variants fail.
+  let mut sm = LeaseStateMachine::new();
+  sm.apply_cmd(
+    SpiSlot(0),
+    LeaseCmd::BeginHandoff {
+      shard: 42,
+      owner: 7,
+      expected_epoch: 0,
+      expected_gen: 0,
+      elapsed_ms: 0,
+    },
+    100,
+  )
+  .unwrap()
+  .unwrap();
+  let first = sm
+    .apply_cmd(
+      SpiSlot(1),
+      LeaseCmd::Publish {
+        shard: 42,
+        owner: 7,
+        epoch: 1,
+        ttl_ms: 1_000,
+      },
+      120,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(first.expire_ms, anydb_spi_type::DeadlineMs(1_120));
+
+  let retry = sm
+    .apply_cmd(
+      SpiSlot(2),
+      LeaseCmd::Publish {
+        shard: 42,
+        owner: 7,
+        epoch: 1,
+        ttl_ms: 1_000,
+      },
+      450,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(retry, first);
+  assert_eq!(sm.serviceable_entry(ShardId(42)).unwrap().seq, 1);
+
+  let ttl_mismatch = sm
+    .apply_cmd(
+      SpiSlot(3),
+      LeaseCmd::Publish {
+        shard: 42,
+        owner: 7,
+        epoch: 1,
+        ttl_ms: 2_000,
+      },
+      460,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(ttl_mismatch, DriverErr::InvalidInput(_)));
+
+  sm.apply_cmd(
+    SpiSlot(4),
+    LeaseCmd::Renew {
+      shard: 42,
+      owner: 7,
+      epoch: 1,
+      prev_gen: 1,
+      ttl_ms: 1_000,
+    },
+    500,
+  )
+  .unwrap()
+  .unwrap();
+  let after_renew = sm
+    .apply_cmd(
+      SpiSlot(5),
+      LeaseCmd::Publish {
+        shard: 42,
+        owner: 7,
+        epoch: 1,
+        ttl_ms: 1_000,
+      },
+      510,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(after_renew, DriverErr::InvalidInput(_)));
+
+  sm.apply_cmd(
+    SpiSlot(6),
+    LeaseCmd::Revoke {
+      shard: 42,
+      owner: 7,
+      epoch: 1,
+      seq: 2,
+    },
+    520,
+  )
+  .unwrap()
+  .unwrap();
+  let after_revoke = sm
+    .apply_cmd(
+      SpiSlot(7),
+      LeaseCmd::Publish {
+        shard: 42,
+        owner: 7,
+        epoch: 1,
+        ttl_ms: 1_000,
+      },
+      530,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(after_revoke, DriverErr::InvalidInput(_)));
+
+  // 2. Host/consensus level: concurrent & repeated WitnessLeaseOp::Publish for same handoff
+  //    both succeed with Grant instead of "missing matching pending lease handoff".
+  let rt = MockRuntime::new().unwrap();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let log = CrashableMemLog::new();
+    let witness = start_single_witness(log, mock_core).await;
+    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
+      Rc::clone(&witness),
+      NoopTopoSink,
+    )));
+    let abort = AbortSource::new();
+    let tok = abort.token();
+
+    let handoff = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::BeginHandoff {
+        shard: 11,
+        owner: 3,
+      },
+      &tok,
+    )
+    .await;
+    assert!(matches!(
+      handoff,
+      LeaseRpcResp::Grant {
+        owner: 3,
+        epoch: 1,
+        ..
+      }
+    ));
+
+    let h1 = spawn_local({
+      let h = Rc::clone(&host);
+      let t = tok.clone();
+      async move {
+        WitnessLeaseHost::execute_op(
+          &h,
+          WitnessLeaseOp::Publish {
+            shard: 11,
+            owner: 3,
+            epoch: 1,
+            ttl_ms: 5_000,
+          },
+          &t,
+        )
+        .await
+      }
+    });
+    let h2 = spawn_local({
+      let h = Rc::clone(&host);
+      let t = tok.clone();
+      async move {
+        WitnessLeaseHost::execute_op(
+          &h,
+          WitnessLeaseOp::Publish {
+            shard: 11,
+            owner: 3,
+            epoch: 1,
+            ttl_ms: 5_000,
+          },
+          &t,
+        )
+        .await
+      }
+    });
+    let r1 = h1.await.unwrap();
+    let r2 = h2.await.unwrap();
+    assert_eq!(
+      r1,
+      LeaseRpcResp::Grant {
+        owner: 3,
+        epoch: 1,
+        seq: 1,
+        ttl_ms: 5_000,
+      }
+    );
+    assert_eq!(r2, r1);
+
+    // Sequential retry after commit also succeeds idempotently.
+    let r3 = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::Publish {
+        shard: 11,
+        owner: 3,
+        epoch: 1,
+        ttl_ms: 5_000,
+      },
+      &tok,
+    )
+    .await;
+    assert_eq!(r3, r1);
+
+    witness.shutdown().await;
+  });
 }

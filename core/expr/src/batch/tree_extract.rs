@@ -82,11 +82,7 @@ pub(super) fn eval_extract<'a, V: ColumnView>(
   };
   let row_len = view.row_len();
   let (slice, owned_vals, null_li) = match src {
-    EvalVal::DateRef(s, null) => (
-      &s[..row_len],
-      None,
-      copy_null_words(null, row_len, scratch),
-    ),
+    EvalVal::DateRef(s, null) => (&s[..row_len], None, copy_null_words(null, row_len, scratch)),
     EvalVal::Owned(BatchCol::Date { val_li, null_li }) => (&[][..], Some(val_li), null_li),
     other => {
       other.recycle(scratch);

@@ -9,7 +9,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem,
   ScanNode, Slot, SortKey, StmtKind, SubqueryKind, SubqueryRef,
   ir::CtePlan,
-  opt::{LocalExec, OptimizerPipeline, SplitterCtx, ScanPushdown, PushdownSplitter, expr_eq},
+  opt::{LocalExec, OptimizerPipeline, PushdownSplitter, ScanPushdown, SplitterCtx, expr_eq},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
@@ -179,8 +179,8 @@ fn single_table_pipeline_runs_factor_or_and_predicate_pushdown() -> TestResult {
 
   // After OR factoring + predicate pushdown, the scan feeds a Selection
   // inside the TiKV DAG instead of keeping a Filter above Project locally.
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
-    .split(plan.root())?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3)).split(plan.root())?;
   assert!(split.has_exec(|op| matches!(op, ScanPushdown::Selection { .. })));
   assert!(split.has_exec(|op| matches!(op, ScanPushdown::Projection { .. })));
   assert!(!split.has_local(|op| matches!(op, LocalExec::LocalFilter { .. })));
@@ -225,7 +225,13 @@ fn pipeline_decorrelates_and_pushes_predicates_in_subquery_and_cte() -> TestResu
   }));
   let sub_param = plan.push_expr(ExprNode::Param(sub_slot), I8)?;
   let outer_col = plan.push_expr(ExprNode::Column(0), I8)?;
-  let op_code = plan.push_expr(ExprNode::Int4(0), ExprTy { sql_type: SqlType::Int4, nullable: false })?;
+  let op_code = plan.push_expr(
+    ExprNode::Int4(0),
+    ExprTy {
+      sql_type: SqlType::Int4,
+      nullable: false,
+    },
+  )?;
   let arg_start = u32::try_from(plan.expr_arg_li.len())?;
   plan.expr_arg_li.extend([outer_col, sub_param, op_code]);
   let any_expr = plan.push_expr(
@@ -265,7 +271,10 @@ fn pipeline_decorrelates_and_pushes_predicates_in_subquery_and_cte() -> TestResu
   })?;
   plan.root = outer_filter;
 
-  assert!(OptimizerPipeline::optimize_logical(&mut plan, EvalPolicy::default()));
+  assert!(OptimizerPipeline::optimize_logical(
+    &mut plan,
+    EvalPolicy::default()
+  ));
   assert!(matches!(
     plan.slot_li.get(sub_slot as usize),
     Some(Slot::Subquery(reference)) if reference.kind == SubqueryKind::In
@@ -296,8 +305,8 @@ fn task_attach_handles_having_sort_topn_and_project_filter() -> TestResult {
     pred: having_pred,
   })?;
   agg_plan.root = having_filter;
-  let split = PushdownSplitter::<PgDialect>::new(agg_plan.as_ref(), default_ctx(2))
-    .split(agg_plan.root())?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(agg_plan.as_ref(), default_ctx(2)).split(agg_plan.root())?;
   assert!(split.has_exec(|op| matches!(op, ScanPushdown::PartialAgg { .. })));
   assert!(split.has_local(|op| matches!(op, LocalExec::FinalAgg)));
   assert!(split.has_local(|op| matches!(op, LocalExec::LocalFilter { .. })));
@@ -427,9 +436,10 @@ fn split_all_leaves_discovers_subquery_and_isolates_shared_cte() -> TestResult {
     .find(|leaf| leaf.scan_plan_id == Some(cte_scan))
     .ok_or("missing shared CTE leaf")?;
   assert!(
-    !cte_leaf
-      .plan
-      .has_exec(|op| matches!(op, ScanPushdown::Selection { .. } | ScanPushdown::Limit { .. })),
+    !cte_leaf.plan.has_exec(|op| matches!(
+      op,
+      ScanPushdown::Selection { .. } | ScanPushdown::Limit { .. }
+    )),
     "consumer Filter/Limit must not leak into shared CTE scan"
   );
 
@@ -513,11 +523,10 @@ fn pushed_limit_sort_under_outer_limit_keeps_topn_pushdown() -> TestResult {
   })?;
 
   let _ = OptimizerPipeline::optimize_logical(&mut plan, EvalPolicy::default());
-  let pushed = PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
-    .split(plan.root())?;
+  let pushed =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3)).split(plan.root())?;
   assert!(
-    pushed
-      .has_exec(|op| matches!(op, ScanPushdown::TopN { k: 10, .. })),
+    pushed.has_exec(|op| matches!(op, ScanPushdown::TopN { k: 10, .. })),
     "expected ScanPushdown::TopN(10) after push_limit_down, got {:?}",
     pushed.exec_li
   );
@@ -549,8 +558,8 @@ fn pushed_limit_sort_under_outer_limit_keeps_topn_pushdown() -> TestResult {
     offset: None,
     ties: None,
   })?;
-  let b_pushed = PushdownSplitter::<PgDialect>::new(blocked.as_ref(), default_ctx(2))
-    .split(blocked.root())?;
+  let b_pushed =
+    PushdownSplitter::<PgDialect>::new(blocked.as_ref(), default_ctx(2)).split(blocked.root())?;
   assert!(
     !b_pushed.has_exec(|op| matches!(op, ScanPushdown::TopN { .. } | ScanPushdown::Limit { .. })),
     "Limit above RootTask filter must not push down, got {:?}",

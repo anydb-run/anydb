@@ -3,8 +3,8 @@
 use std::cell::Cell;
 
 use anydb_spi_plugin::{
-  PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
-  PluginManifest, PluginOpDef, PluginResult, PluginTypeDef,
+  PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
+  PluginOpDef, PluginResult, PluginTypeDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum};
 use hio_sync::AbortToken;

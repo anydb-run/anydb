@@ -33,8 +33,7 @@ fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError>
 }
 
 fn unpack_frame(raw: &[u8]) -> Result<Vec<u8>, EngineError> {
-  unpack_crc_frame(&FRAME_MAGIC, raw, DEFAULT_MAX_FRAME_RAW_BYTES, crc32c)
-    .map_err(|_| corrupt())
+  unpack_crc_frame(&FRAME_MAGIC, raw, DEFAULT_MAX_FRAME_RAW_BYTES, crc32c).map_err(|_| corrupt())
 }
 
 /// Capacity hint ceiling for a decoded segment, in rows.
@@ -49,9 +48,7 @@ fn corrupt() -> EngineError {
 fn codec_error(error: BaseError) -> EngineError {
   match error {
     BaseError::Codec(reason) => EngineError::SpillCodec(reason),
-    BaseError::NumericNotFinite => {
-      EngineError::SpillCodec("vector element is not finite")
-    }
+    BaseError::NumericNotFinite => EngineError::SpillCodec("vector element is not finite"),
     _ => corrupt(),
   }
 }
@@ -184,9 +181,7 @@ fn decode_row(raw: &[u8], offset: &mut usize) -> Result<RowImage, EngineError> {
   for _ in 0..width {
     let (value, used) = decode_datum(raw, *offset).map_err(codec_error)?;
     val_li.push(value);
-    *offset = offset
-      .checked_add(used)
-      .ok_or_else(corrupt)?;
+    *offset = offset.checked_add(used).ok_or_else(corrupt)?;
   }
   Ok(RowImage { val_li })
 }

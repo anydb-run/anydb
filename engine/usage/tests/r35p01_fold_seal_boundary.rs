@@ -61,13 +61,7 @@ fn usage_ctx<'a>(org_id: OrgId, budget: TimeoutBudget, abort: &'a AbortToken) ->
   }
 }
 
-fn raw_row(
-  hour: u64,
-  org: u64,
-  db: u64,
-  user: u64,
-  delta: RawUsageDelta,
-) -> Vec<UsageRow> {
+fn raw_row(hour: u64, org: u64, db: u64, user: u64, delta: RawUsageDelta) -> Vec<UsageRow> {
   let engine = EngineId::PG;
   let db_row = delta_to_usage_row(org, SUBJECT_DB, db, engine, hour, delta);
   let user_row = delta_to_usage_row(org, SUBJECT_USER, user, engine, hour, delta);
@@ -99,18 +93,31 @@ fn management_boundary_keeps_current_hour_and_late_writes_accrue() -> TestResult
     let delta_range = tenant_table_range(org.get(), &USAGE_DELTA_SCHEMA);
 
     store
-      .register_db_owner(usage_ctx(org, budget, &abort), DatabaseId::new(db), user, hour)
+      .register_db_owner(
+        usage_ctx(org, budget, &abort),
+        DatabaseId::new(db),
+        user,
+        hour,
+      )
       .await?;
 
     // Worker reports first write inside the still-open `hour`.
-    let first = raw_row(hour, org.get(), db, user.get(), RawUsageDelta::new(10, 20, 1_000).with_io_byte(300, 400));
+    let first = raw_row(
+      hour,
+      org.get(),
+      db,
+      user.get(),
+      RawUsageDelta::new(10, 20, 1_000).with_io_byte(300, 400),
+    );
     store.write_target(TARGET, &first, budget, &abort).await?;
 
     // Repeated management-style folds only cover sealed hours before `hour`,
     // so the in-flight hour raw row and its pending summary stay untouched.
     for _ in 0..3 {
       assert_eq!(
-        store.fold_sealed_hours([TARGET], hour, budget, &abort).await?,
+        store
+          .fold_sealed_hours([TARGET], hour, budget, &abort)
+          .await?,
         0
       );
       assert!(
@@ -119,7 +126,9 @@ fn management_boundary_keeps_current_hour_and_late_writes_accrue() -> TestResult
           .await?
           .is_none()
       );
-      let raw_li = store.scan_range(TARGET, &delta_range, budget, &abort).await?;
+      let raw_li = store
+        .scan_range(TARGET, &delta_range, budget, &abort)
+        .await?;
       assert_eq!(raw_li.len(), 2);
     }
 
@@ -196,13 +205,24 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
     let feb_hour = month_start_hour(202602) + 10;
 
     store
-      .register_db_owner(usage_ctx(org, budget, &abort), DatabaseId::new(db), user, jan_last)
+      .register_db_owner(
+        usage_ctx(org, budget, &abort),
+        DatabaseId::new(db),
+        user,
+        jan_last,
+      )
       .await?;
 
     store
       .write_target(
         TARGET,
-        &raw_row(jan_last, org.get(), db, user.get(), RawUsageDelta::new(0, 0, 1_000)),
+        &raw_row(
+          jan_last,
+          org.get(),
+          db,
+          user.get(),
+          RawUsageDelta::new(0, 0, 1_000),
+        ),
         budget,
         &abort,
       )
@@ -228,7 +248,13 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
     store
       .write_target(
         TARGET,
-        &raw_row(feb_hour, org.get(), db, user.get(), RawUsageDelta::new(0, 0, 1_000)),
+        &raw_row(
+          feb_hour,
+          org.get(),
+          db,
+          user.get(),
+          RawUsageDelta::new(0, 0, 1_000),
+        ),
         budget,
         &abort,
       )

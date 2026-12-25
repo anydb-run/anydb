@@ -14,7 +14,10 @@ use crc32fast::Hasher;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn test_aad() -> RowKeyAad<'static> {
-  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+  RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  )
 }
 
 type LayoutCol<'a> = (i64, Option<&'a [u8]>);
@@ -207,7 +210,12 @@ fn row_v2_decode_reads_the_tagless_layout() -> TestResult {
     ],
     aad,
   )?;
-  let value_li = decode_row(&raw, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta, aad)?;
+  let value_li = decode_row(
+    &raw,
+    &[ColId::new(1), ColId::new(2), ColId::new(3)],
+    &meta,
+    aad,
+  )?;
   assert_eq!(value_li[0].1, OwnedDatum::Int8(-7));
   assert_eq!(value_li[1].1, OwnedDatum::Text("payload".into()));
   assert_eq!(value_li[2].1, OwnedDatum::Vector(vec![0.5, 4.0, -1.0]));

@@ -8,8 +8,8 @@ use anydb_store::TableStore;
 use hio::MockRuntime;
 
 use super::common::{
-  RecordingSafePoint, TestCluster, TestResult, abort_token, backend, begin, call,
-  node_lock_owner, row_a, row_n, seed_node_lease, seed_parent, table_meta,
+  RecordingSafePoint, TestCluster, TestResult, abort_token, backend, begin, call, node_lock_owner,
+  row_a, row_n, seed_node_lease, seed_parent, table_meta,
 };
 
 #[test]

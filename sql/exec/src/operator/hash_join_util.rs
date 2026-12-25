@@ -686,7 +686,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       )
       .saturating_add(self.bucket.byte())
       .saturating_add(self.flat_build_keys.byte())
-      .saturating_add(self.matched.capacity())
+      .saturating_add(self.matched.capacity().saturating_mul(size_of::<u64>()))
       .saturating_add(
         self
           .null_build_idx_li
@@ -706,7 +706,13 @@ impl<B: ExecBackend> HashJoinExec<B> {
     );
     let chunk_cap = grown_vec_cap(self.build_chunk_li.capacity(), self.build_chunk_li.len(), 1);
     let matched_cap = if self.kind.tracks_build_matches() {
-      grown_vec_cap(self.matched.capacity(), self.matched.len(), row_cnt)
+      let next_words = self
+        .build_handle_li
+        .len()
+        .saturating_add(row_cnt)
+        .div_ceil(64);
+      let add_words = next_words.saturating_sub(self.matched.len());
+      grown_vec_cap(self.matched.capacity(), self.matched.len(), add_words)
     } else {
       self.matched.capacity()
     };
@@ -721,7 +727,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       .saturating_add(handle_cap.saturating_mul(size_of::<RowHandle>()))
       .saturating_add(chunk_cap.saturating_mul(size_of::<DataChunk>()))
       .saturating_add(self.bucket.peak_after_push_byte(row_cnt))
-      .saturating_add(matched_cap)
+      .saturating_add(matched_cap.saturating_mul(size_of::<u64>()))
       .saturating_add(null_cap.saturating_mul(size_of::<u32>()))
   }
 }

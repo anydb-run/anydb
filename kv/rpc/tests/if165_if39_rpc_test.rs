@@ -130,37 +130,94 @@ impl KvLocalStore for StaleRetryMockKv {
     })
   }
 
-  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+  async fn txn_prepare(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnCommitReq,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+  async fn txn_status(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnStatusReq,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+  async fn txn_get(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+  async fn txn_single_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+    _ts: HlcTs,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+  async fn txn_lock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnLockReq,
+    _d: Option<DeadlineMs>,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+  async fn txn_unlock_pess(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockPessReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+  async fn txn_delete_range(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnDeleteRangeReq,
+  ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
-  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+  async fn poll_cdc(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 }
@@ -340,8 +397,14 @@ async fn if165_post_gc_stale_hints_rejected_across_sync_async_get_and_scan_retry
     PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
   )
   .unwrap();
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr2).await.unwrap()));
-  mock_kv.hint_map.borrow_mut().insert(shard, (Epoch(10), Some(NodeId(2))));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addr2).await.unwrap()),
+  );
+  mock_kv
+    .hint_map
+    .borrow_mut()
+    .insert(shard, (Epoch(10), Some(NodeId(2))));
   let target = client.route_shard(shard, 100).unwrap();
   let resp = client
     .txn_scan_shard_with_budget(

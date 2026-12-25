@@ -14,7 +14,10 @@ use hio_sync::AbortSource;
 use super::helpers::{HookKvStore, block_on, join2, session};
 
 async fn seed_synthetic_tenants(plane: &TenantPlane<MemKvStore>, ids: impl Iterator<Item = u64>) {
-  let table = plane.rel().table_handle(TenantRow::TABLE).expect("tenant table");
+  let table = plane
+    .rel()
+    .table_handle(TenantRow::TABLE)
+    .expect("tenant table");
   let mut batch = Vec::with_capacity(2048);
   let mut fence_li = Vec::new();
   for id in ids {
@@ -73,7 +76,10 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
 
     let remote = TenantPlane::new(kv.clone()).expect("remote");
     remote.set_stale_limit(Duration::from_secs(60));
-    remote.prepare_tenant(TenantId::ROOT).await.expect("prep root");
+    remote
+      .prepare_tenant(TenantId::ROOT)
+      .await
+      .expect("prep root");
 
     let count = 10_005_u64;
     let first_id = 10_000_u64;
@@ -85,7 +91,12 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
       let tid = TenantId::new(raw).expect("tid");
       remote.prepare_tenant(tid).await.expect("warm remote");
       assert!(!remote.cached_gate(tid).blocks_engine(EngineId::PG));
-      assert!(hot.delete_tenant(TenantId::ROOT, tid, false).await.expect("delete"));
+      assert!(
+        hot
+          .delete_tenant(TenantId::ROOT, tid, false)
+          .await
+          .expect("delete")
+      );
       let pk = TenantRowKey { tenant_id: raw };
       let rkey = hot
         .rel()
@@ -105,7 +116,10 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
       retired_ids.push(tid);
     }
 
-    let applied = remote.apply_cdc(&cdc_events).await.expect("apply retire cdc");
+    let applied = remote
+      .apply_cdc(&cdc_events)
+      .await
+      .expect("apply retire cdc");
     assert_eq!(applied, count as usize);
 
     // The very first retired tenant would have been FIFO-evicted under the old 4096 cap.
@@ -128,14 +142,20 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
         is_tls: true,
         sni_host: None,
       };
-      assert_eq!(remote.authenticate(&auth_req).await, Err(SpiError::GateBlocked));
+      assert_eq!(
+        remote.authenticate(&auth_req).await,
+        Err(SpiError::GateBlocked)
+      );
     }
 
     // Never-seen unknown tenant also fails closed on sync gate inspection.
     let unknown = TenantId::new(99_999_999).expect("unknown");
     assert!(remote.cached_gate_if_present(unknown).is_none());
     assert!(remote.cached_gate(unknown).blocks_engine(EngineId::PG));
-    assert!(matches!(remote.load_gate(unknown).await, Err(Error::NotFound)));
+    assert!(matches!(
+      remote.load_gate(unknown).await,
+      Err(Error::NotFound)
+    ));
 
     // Retired cache entries report Some(retired_gate) while retained, and None + fail-closed after eviction.
     assert!(
@@ -169,11 +189,23 @@ fn rv8_02_hundred_thousand_loads_bound_per_core_caches_and_fail_closed_on_evicti
     // load_tenant populates meta_cache without populating gate_cache:
     // cached_gate_if_present stays None while cached_gate fails closed until load_gate runs.
     let cold_probe = TenantId::new(base).expect("cold_probe");
-    assert!(plane.load_tenant(cold_probe).await.expect("load cold").is_some());
+    assert!(
+      plane
+        .load_tenant(cold_probe)
+        .await
+        .expect("load cold")
+        .is_some()
+    );
     assert!(plane.cached_tenant(cold_probe).is_some());
     assert!(plane.cached_gate_if_present(cold_probe).is_none());
     assert!(plane.cached_gate(cold_probe).blocks_engine(EngineId::PG));
-    assert!(!plane.load_gate(cold_probe).await.expect("load cold gate").blocks_engine(EngineId::PG));
+    assert!(
+      !plane
+        .load_gate(cold_probe)
+        .await
+        .expect("load cold gate")
+        .blocks_engine(EngineId::PG)
+    );
     assert!(
       plane
         .cached_gate_if_present(cold_probe)
@@ -182,9 +214,19 @@ fn rv8_02_hundred_thousand_loads_bound_per_core_caches_and_fail_closed_on_evicti
 
     for raw in base..(base + total) {
       let tid = TenantId::new(raw).expect("tid");
-      let _ = plane.load_tenant(tid).await.expect("load tenant").expect("exists");
+      let _ = plane
+        .load_tenant(tid)
+        .await
+        .expect("load tenant")
+        .expect("exists");
       let _ = plane.load_rules(tid).await.expect("load rules");
-      assert!(!plane.load_gate(tid).await.expect("load gate").blocks_engine(EngineId::PG));
+      assert!(
+        !plane
+          .load_gate(tid)
+          .await
+          .expect("load gate")
+          .blocks_engine(EngineId::PG)
+      );
     }
 
     let (gate_cnt, meta_cnt, rule_cnt, retired_cnt) = plane.cache_counts();
@@ -199,7 +241,13 @@ fn rv8_02_hundred_thousand_loads_bound_per_core_caches_and_fail_closed_on_evicti
     // An early evicted tenant fails closed on cached_gate and recovers cleanly via load_gate.
     let evicted = TenantId::new(base + 10).expect("evicted");
     assert!(plane.cached_gate(evicted).blocks_engine(EngineId::PG));
-    assert!(!plane.load_gate(evicted).await.expect("reload gate").blocks_engine(EngineId::PG));
+    assert!(
+      !plane
+        .load_gate(evicted)
+        .await
+        .expect("reload gate")
+        .blocks_engine(EngineId::PG)
+    );
 
     // Tightening cap triggers immediate bounded eviction.
     plane.set_cache_cap(256);
@@ -224,7 +272,10 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
     seed_synthetic_tenants(&hot, base..(base + tenant_cnt)).await;
 
     // Warm 64 tenants and send 8192 duplicate CDC events (128x per tenant).
-    let table = hot.rel().table_handle(TenantRow::TABLE).expect("tenant table");
+    let table = hot
+      .rel()
+      .table_handle(TenantRow::TABLE)
+      .expect("tenant table");
     let mut dup_batch = Vec::with_capacity(8_192);
     for idx in 0..64_u64 {
       let tid = TenantId::new(base + idx).expect("tid");
@@ -237,7 +288,9 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
       .expect("suspend victim");
     for rep in 0..128_u64 {
       for idx in 0..64_u64 {
-        let pk = TenantRowKey { tenant_id: base + idx };
+        let pk = TenantRowKey {
+          tenant_id: base + idx,
+        };
         let key = table
           .row_key(&pk.shard_key(), &pk.to_handle())
           .expect("rkey")
@@ -315,7 +368,12 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
     assert_eq!(remote.renew_li(None, &tok).await.expect("renew"), 99_899);
 
     // Retiring victim removes only victim's 9 active leases + 1 grace slice via tenant index.
-    assert!(hot.delete_tenant(TenantId::ROOT, victim, false).await.expect("delete victim"));
+    assert!(
+      hot
+        .delete_tenant(TenantId::ROOT, victim, false)
+        .await
+        .expect("delete victim")
+    );
     remote
       .apply_cdc(&[CdcEvent {
         key: v_key,
@@ -333,7 +391,10 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
 
     // Advance past grace and active TTL and verify O(log L) expiration.
     remote.set_lease_clock_ms(Some(1_600));
-    assert_eq!(remote.flush_grace(None, &tok).await.expect("flush grace"), 100);
+    assert_eq!(
+      remote.flush_grace(None, &tok).await.expect("flush grace"),
+      100
+    );
     assert_eq!(remote.grace_slice_cnt(), 0);
     remote.set_lease_clock_ms(Some(2_300));
     assert_eq!(remote.renew_li(None, &tok).await.expect("expire all"), 0);
@@ -364,11 +425,19 @@ fn rv8_02_concurrent_last_admin_disable_leaves_at_least_one_active_admin() {
       is_system: false,
     };
     let a1 = plane_a
-      .create_principal(&bootstrap_admin, "admin-a", CapMask::from_raw(CAP_TENANT_ADMIN))
+      .create_principal(
+        &bootstrap_admin,
+        "admin-a",
+        CapMask::from_raw(CAP_TENANT_ADMIN),
+      )
       .await
       .expect("admin-a");
     let a2 = plane_a
-      .create_principal(&bootstrap_admin, "admin-b", CapMask::from_raw(CAP_TENANT_ADMIN))
+      .create_principal(
+        &bootstrap_admin,
+        "admin-b",
+        CapMask::from_raw(CAP_TENANT_ADMIN),
+      )
       .await
       .expect("admin-b");
 
@@ -398,10 +467,16 @@ fn rv8_02_concurrent_last_admin_disable_leaves_at_least_one_active_admin() {
       "at most one concurrent last-admin disable may commit: res1={res1:?}, res2={res2:?}"
     );
     if res1.is_err() {
-      assert!(matches!(res1, Err(Error::Conflict | Error::PermissionDenied)));
+      assert!(matches!(
+        res1,
+        Err(Error::Conflict | Error::PermissionDenied)
+      ));
     }
     if res2.is_err() {
-      assert!(matches!(res2, Err(Error::Conflict | Error::PermissionDenied)));
+      assert!(matches!(
+        res2,
+        Err(Error::Conflict | Error::PermissionDenied)
+      ));
     }
 
     let p1_after = plane_a

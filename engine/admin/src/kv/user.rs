@@ -117,7 +117,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       return Err(Error::InvalidInput("user name must be non-empty"));
     }
     let target = identity.resolve_org(org_id)?;
-    let mut txn = self.begin_rel(target.get(), PrincipalRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(target.get(), PrincipalRow::TABLE, budget)
+      .await?;
     let uid = Self::alloc_id(&mut txn, ALLOC_PRINCIPAL, budget).await?;
     let now = now_ms();
 
@@ -230,7 +232,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     let target = identity.resolve_org(org_id)?;
     let (cred_kind, verifier_bytes) = engine.credential(verifier)?;
     let engine_id = engine.engine_id();
-    let mut txn = self.begin_rel(target.get(), CredentialRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(target.get(), CredentialRow::TABLE, budget)
+      .await?;
 
     let ctbl = KvRelTable::new(schema_to_table_meta(&CREDENTIAL_SCHEMA));
     let shard = ShardKey::from_u64(target.get());
@@ -308,7 +312,11 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?;
     if byte_delta != 0 {
-      self.meter_meta(target, DatabaseId::new(0), MetaUsageDelta::new(byte_delta, 0, 0, 0));
+      self.meter_meta(
+        target,
+        DatabaseId::new(0),
+        MetaUsageDelta::new(byte_delta, 0, 0, 0),
+      );
     }
     Ok(MutationCommit {
       org_id: target,
@@ -326,7 +334,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
   ) -> Result<MutationCommit> {
     identity.require_org_admin()?;
     let target = identity.resolve_org(org_id)?;
-    let mut txn = self.begin_rel(target.get(), PrincipalRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(target.get(), PrincipalRow::TABLE, budget)
+      .await?;
     let shard = ShardKey::from_u64(target.get());
     let Some(buf) = txn
       .get(
@@ -431,7 +441,11 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
       .control
-      .scan(&KvKeyRange::forward(begin, full.end, limit + 1), Some(ts), deadline)
+      .scan(
+        &KvKeyRange::forward(begin, full.end, limit + 1),
+        Some(ts),
+        deadline,
+      )
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
     let has_more = pair_li.len() > limit;
@@ -505,7 +519,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     if self.get_one(rkey.into_vec(), budget).await?.is_none() {
       return Err(Error::InvalidInput("unknown database resource"));
     }
-    let mut txn = self.begin_rel(target.get(), GrantRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(target.get(), GrantRow::TABLE, budget)
+      .await?;
     let gkey = GrantRowKey {
       tenant_id: target.get(),
       resource_id: db_id.get(),
@@ -560,7 +576,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
   ) -> Result<MutationCommit> {
     identity.require_org_admin()?;
     let target = identity.resolve_org(org_id)?;
-    let mut txn = self.begin_rel(target.get(), GrantRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(target.get(), GrantRow::TABLE, budget)
+      .await?;
     let gkey = GrantRowKey {
       tenant_id: target.get(),
       resource_id: db_id.get(),

@@ -3,7 +3,9 @@
 use core::cmp::Ordering;
 
 use ihash::hash64;
-use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigest, RangeDigestRef, Ribbon, RibbonRef};
+use xor_filter::{
+  Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigest, RangeDigestRef, Ribbon, RibbonRef,
+};
 
 use crate::{
   codec::{checked_u32, crc32c, read_u16_le, read_u32_le, read_u64_le},
@@ -180,7 +182,9 @@ impl<'a> SstFilterRef<'a> {
     }
     let flags = raw[6];
     if flags & !KNOWN_FLAGS != 0 {
-      return Err(FormatErr::InvalidBlock(format!("unknown filter flags {flags:#x}").into()));
+      return Err(FormatErr::InvalidBlock(
+        format!("unknown filter flags {flags:#x}").into(),
+      ));
     }
     if raw[7] != 0 {
       return Err(FormatErr::InvalidBlock(Box::from(
@@ -415,9 +419,11 @@ fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> FormatResult
       let desc = f.desc();
       let data = f.as_bytes();
       let data_len = checked_u32(data.len())?;
-      let sec_len = checked_u32(16_usize.checked_add(data.len()).ok_or(FormatErr::InvalidBlock(
-        Box::from("bloom section overflow"),
-      ))?)?;
+      let sec_len = checked_u32(
+        16_usize
+          .checked_add(data.len())
+          .ok_or(FormatErr::InvalidBlock(Box::from("bloom section overflow")))?,
+      )?;
       out.push(FilterKind::FastLocalBloom as u8);
       out.extend_from_slice(&sec_len.to_le_bytes());
       out.extend_from_slice(&desc.seed.to_le_bytes());
@@ -430,9 +436,11 @@ fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> FormatResult
       let fp = f.fingerprint_li();
       let n = checked_u32(f.len())?;
       let fp_len = checked_u32(fp.len())?;
-      let sec_len = checked_u32(24_usize.checked_add(fp.len()).ok_or(FormatErr::InvalidBlock(
-        Box::from("bf8 section overflow"),
-      ))?)?;
+      let sec_len = checked_u32(
+        24_usize
+          .checked_add(fp.len())
+          .ok_or(FormatErr::InvalidBlock(Box::from("bf8 section overflow")))?,
+      )?;
       out.push(FilterKind::Bf8 as u8);
       out.extend_from_slice(&sec_len.to_le_bytes());
       out.extend_from_slice(&n.to_le_bytes());
@@ -446,9 +454,9 @@ fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> FormatResult
       let desc = f.desc();
       let data = f.as_bytes();
       let data_len = checked_u32(data.len())?;
-      let sec_len = checked_u32(17_usize.checked_add(data.len()).ok_or(FormatErr::InvalidBlock(
-        Box::from("ribbon section overflow"),
-      ))?)?;
+      let sec_len = checked_u32(17_usize.checked_add(data.len()).ok_or(
+        FormatErr::InvalidBlock(Box::from("ribbon section overflow")),
+      )?)?;
       out.push(FilterKind::Ribbon as u8);
       out.extend_from_slice(&sec_len.to_le_bytes());
       out.extend_from_slice(&desc.slot_n.to_le_bytes());
@@ -570,7 +578,9 @@ fn decode_range_digest<'a>(
       let seed = read_u64_le(buf, *pos + 1)?;
       let block_n = read_u32_le(buf, *pos + 9)?;
       let byte_len = read_u32_le(buf, *pos + 13)? as usize;
-      let data_end = header_end.checked_add(byte_len).ok_or(FormatErr::Truncated)?;
+      let data_end = header_end
+        .checked_add(byte_len)
+        .ok_or(FormatErr::Truncated)?;
       let data = buf.get(header_end..data_end).ok_or(FormatErr::Truncated)?;
       *pos = data_end;
       let view = RangeDigestRef::from_parts(seed, block_n, max_len, data)

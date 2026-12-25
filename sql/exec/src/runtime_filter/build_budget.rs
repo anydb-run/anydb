@@ -51,10 +51,12 @@ fn bf8_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
 pub fn filter_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
   let hash_byte = hash_cap.checked_mul(size_of::<u64>())?;
   if key_cnt <= MAX_BLOOM_KEY_CNT {
-    Some(hash_byte.saturating_add(FastLocalBloomBuilder::byte_len_for_keys(
-      key_cnt,
-      DEFAULT_BITS_PER_KEY,
-    )?))
+    Some(
+      hash_byte.saturating_add(FastLocalBloomBuilder::byte_len_for_keys(
+        key_cnt,
+        DEFAULT_BITS_PER_KEY,
+      )?),
+    )
   } else {
     bf8_build_peak_byte(key_cnt, hash_cap)
   }
@@ -113,4 +115,3 @@ impl RuntimeFilter {
     Self::from_hash_li(hash_li, build_has_null, mode)
   }
 }
-

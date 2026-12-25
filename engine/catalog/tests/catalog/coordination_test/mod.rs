@@ -4,8 +4,8 @@ mod lease_matrix;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,

@@ -19,12 +19,12 @@ use anydb_exec::{
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode as PlanExprNode};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   ExprTy as PlanExprTy, JoinNode as PlanJoinNode, PlanId, PlanIr as TestPlanIr,
   PlanNode as PlanNodeIr, PlanRef, ScanNode, ValuesNode,
   opt::{ReorderReport, join::JoinKindPlan},
 };
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::JoinKind as PlanJoinKind;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};

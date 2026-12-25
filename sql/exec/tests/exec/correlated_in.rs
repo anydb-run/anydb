@@ -1,13 +1,24 @@
 //! r7d16: single-pass hash decorrelation for correlated and column-LHS `IN` / `ROW IN`.
 
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+};
+
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy};
-use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
+use anydb_exec::{
+  ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec,
+  Result as ExecResult, RowChunkSource, ScanExec, compile_rc,
+};
 use anydb_expr::{BinaryOp, ExprNode};
-use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_plan::{
+  ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot,
+  SubqueryKind, SubqueryRef,
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use bigdecimal::BigDecimal;
-use std::{cell::Cell, cell::RefCell, error, rc::Rc};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -90,7 +101,11 @@ struct TestLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };

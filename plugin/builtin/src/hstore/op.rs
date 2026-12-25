@@ -5,8 +5,7 @@ use core::cmp::Ordering;
 use anydb_plugin_core::{
   arity_err,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
-  datum_str,
-  plugin_err,
+  datum_str, plugin_err,
   sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
@@ -18,7 +17,10 @@ use crate::hstore::codec::{
   sorted_pair_li,
 };
 
-pub(crate) fn fn_exist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_exist(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("exist", arg_li.len()));
   };
@@ -32,7 +34,10 @@ pub(crate) fn fn_exist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Plug
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_defined(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_defined(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("defined", arg_li.len()));
   };
@@ -46,7 +51,10 @@ pub(crate) fn fn_defined(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Pl
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_delete(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_delete(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("delete", arg_li.len()));
   };
@@ -59,7 +67,10 @@ pub(crate) fn fn_delete(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Plu
   Ok(OwnedDatum::Text(format_pair_li(&kept).into()))
 }
 
-pub(crate) fn fn_slice(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_slice(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("slice", arg_li.len()));
   };
@@ -160,7 +171,10 @@ pub(crate) fn fn_slice_array(
   Ok(OwnedDatum::Array(array))
 }
 
-pub(crate) fn fn_fetchval(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_fetchval(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("fetchval", arg_li.len()));
   };

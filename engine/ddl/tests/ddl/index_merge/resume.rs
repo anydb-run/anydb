@@ -118,8 +118,8 @@ fn backfill_resumes_from_its_durable_checkpoint() -> TestResult {
     let mut seed_txn = begin(&cluster).await?;
     for handle in 1..=4_i64 {
       let row = Row::from_field_li(unique_row(handle));
-      if let Some(write) =
-        Maintainer::with_state(&spec, IndexState::WriteReorg).backfill(&row, &Handle::Int(handle))?
+      if let Some(write) = Maintainer::with_state(&spec, IndexState::WriteReorg)
+        .backfill(&row, &Handle::Int(handle))?
       {
         let value = write.value.ok_or("missing backfill value")?;
         seed_txn.put(&write.key, &value)?;

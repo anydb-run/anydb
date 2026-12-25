@@ -95,7 +95,10 @@ fn r8p7_unique_value_first_byte_matrix_is_strict() -> TestResult {
 
 #[test]
 fn r8p7_composite_common_handle_and_include_layouts() -> TestResult {
-  let composite = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(8),
+  let composite = IndexSpec::new(
+    OrgId::new(1),
+    4096,
+    IndexId::new(8),
     vec![ColId::new(1), ColId::new(2)],
   )
   .with_unique(true)

@@ -78,7 +78,10 @@ pub(crate) async fn read_many_txn<T: KvTxn>(
   Ok(out)
 }
 
-pub(crate) fn db_summary_from_rollups(base: &UsageRollupRow, extra: Option<&UsageRollupRow>) -> DbSummary {
+pub(crate) fn db_summary_from_rollups(
+  base: &UsageRollupRow,
+  extra: Option<&UsageRollupRow>,
+) -> DbSummary {
   let (meta_byte, table_cnt) = extra.map_or((0, 0), |row| {
     (
       u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
@@ -312,9 +315,8 @@ pub(crate) fn month_summary_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
 ) -> MonthSummary {
-  let (write_row_cnt, settled_until_hour) = extra.map_or((0, 0), |row| {
-    (row.obj_cnt as u64, row.req_cnt)
-  });
+  let (write_row_cnt, settled_until_hour) =
+    extra.map_or((0, 0), |row| (row.obj_cnt as u64, row.req_cnt));
   let lo = u128::from(base.byte_cnt as u64);
   let hi = u128::from(base.obj_cnt as u64);
   MonthSummary {
@@ -433,16 +435,16 @@ pub(crate) fn settle_space_months(
       GRANULARITY_MONTH + 1,
       u64::from(month),
     );
-    let existing = decode_opt_rollup(
-      existing.get(base_key.as_slice()).and_then(Option::as_deref),
-    )?
-    .map(|base| {
-      decode_opt_rollup(
-        existing.get(extra_key.as_slice()).and_then(Option::as_deref),
-      )
-      .map(|extra| month_summary_from_rollups(&base, extra.as_ref()))
-    })
-    .transpose()?;
+    let existing = decode_opt_rollup(existing.get(base_key.as_slice()).and_then(Option::as_deref))?
+      .map(|base| {
+        decode_opt_rollup(
+          existing
+            .get(extra_key.as_slice())
+            .and_then(Option::as_deref),
+        )
+        .map(|extra| month_summary_from_rollups(&base, extra.as_ref()))
+      })
+      .transpose()?;
     let summary = settle_idle_month(existing, month, from_hour, to_hour, total_byte)?;
     push_month_summary_mutations(scope, month, summary, out)?;
   }

@@ -63,7 +63,9 @@ pub enum TopoErr {
     requested: TopoVer,
   },
   /// Out-of-order delta exceeds the bounded reorder window; caller must catch up.
-  #[error("topology catch-up required: local ver {current}, incoming ver {incoming}, max window {window}")]
+  #[error(
+    "topology catch-up required: local ver {current}, incoming ver {incoming}, max window {window}"
+  )]
   NeedCatchUp {
     /// Current contiguous local topology version.
     current: TopoVer,

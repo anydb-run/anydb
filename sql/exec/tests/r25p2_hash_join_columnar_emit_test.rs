@@ -73,11 +73,19 @@ fn duplicate_fanout_splits_at_chunk_bound_and_preserves_outer_found() -> TestRes
 
     // 40 build rows share key 1, 2 build rows share key 2, 1 unmatched build row has key 99.
     let mut build_row_li: Vec<DataRow> = (0..40_i64)
-      .map(|i| vec![OwnedDatum::Int8(1), OwnedDatum::Text(format!("b{i}").into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(1),
+          OwnedDatum::Text(format!("b{i}").into()),
+        ]
+      })
       .collect();
     build_row_li.push(vec![OwnedDatum::Int8(2), OwnedDatum::Text("k2a".into())]);
     build_row_li.push(vec![OwnedDatum::Int8(2), OwnedDatum::Text("k2b".into())]);
-    build_row_li.push(vec![OwnedDatum::Int8(99), OwnedDatum::Text("unmatched".into())]);
+    build_row_li.push(vec![
+      OwnedDatum::Int8(99),
+      OwnedDatum::Text("unmatched".into()),
+    ]);
 
     // 60 probe rows with key 1 yield 60 * 40 = 2400 matches (> 2 * DEFAULT_CHUNK_ROW_CNT),
     // pausing mid-chain across chunk boundaries. Also mix unmatched key 3 and NULL key.
@@ -88,7 +96,12 @@ fn duplicate_fanout_splits_at_chunk_bound_and_preserves_outer_found() -> TestRes
     probe_row_li.push(vec![OwnedDatum::Int8(3), OwnedDatum::Int4(101)]);
     probe_row_li.push(vec![OwnedDatum::Null, OwnedDatum::Int4(102)]);
 
-    for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+    for kind in [
+      JoinKind::Inner,
+      JoinKind::Left,
+      JoinKind::Right,
+      JoinKind::Full,
+    ] {
       let mut fast = PhysExec::HashJoin(Box::new(HashJoinExec::new(
         values(build_ty.clone(), build_row_li.clone()),
         values(probe_ty.clone(), probe_row_li.clone()),
@@ -110,14 +123,24 @@ fn duplicate_fanout_splits_at_chunk_bound_and_preserves_outer_found() -> TestRes
       ));
       let (fast_rows, fast_batch_li) = drain(&mut fast).await?;
       let (fb_rows, fb_batch_li) = drain(&mut fallback).await?;
-      assert!(fast_batch_li.len() >= 3, "expected chunk split for {kind:?}: {fast_batch_li:?}");
-      assert!(fb_batch_li.len() >= 3, "expected fallback split for {kind:?}: {fb_batch_li:?}");
+      assert!(
+        fast_batch_li.len() >= 3,
+        "expected chunk split for {kind:?}: {fast_batch_li:?}"
+      );
+      assert!(
+        fb_batch_li.len() >= 3,
+        "expected fallback split for {kind:?}: {fb_batch_li:?}"
+      );
       for &len in fast_batch_li.iter().chain(&fb_batch_li) {
         assert!(len <= DEFAULT_CHUNK_ROW_CNT, "batch exceeded bound: {len}");
       }
       let extra_left = usize::from(matches!(kind, JoinKind::Left | JoinKind::Full)) * 2;
       let extra_right = usize::from(matches!(kind, JoinKind::Right | JoinKind::Full));
-      assert_eq!(fast_rows.len(), 2402 + extra_left + extra_right, "kind={kind:?}");
+      assert_eq!(
+        fast_rows.len(),
+        2402 + extra_left + extra_right,
+        "kind={kind:?}"
+      );
       assert_same_multiset(fast_rows, fb_rows, &format!("fanout-{kind:?}"));
     }
     Ok::<(), Box<dyn error::Error>>(())
@@ -144,7 +167,10 @@ fn empty_build_and_null_keys_across_all_join_kinds() -> TestResult {
       JoinKind::Anti,
       JoinKind::AntiNullAware,
     ] {
-      let out_ty = if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
+      let out_ty = if matches!(
+        kind,
+        JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
+      ) {
         ty.clone()
       } else {
         vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text]
@@ -166,7 +192,11 @@ fn empty_build_and_null_keys_across_all_join_kinds() -> TestResult {
         | JoinKind::RightAnti => assert!(row_li.is_empty(), "{kind:?}"),
         JoinKind::Left | JoinKind::Full => {
           assert_eq!(row_li.len(), 3, "{kind:?}");
-          assert!(row_li.iter().all(|row| row[2].is_null() && row[3].is_null()));
+          assert!(
+            row_li
+              .iter()
+              .all(|row| row[2].is_null() && row[3].is_null())
+          );
         }
         JoinKind::Anti | JoinKind::AntiNullAware => {
           assert_same_multiset(row_li, probe_row_li.clone(), &format!("empty-{kind:?}"));
@@ -322,7 +352,12 @@ fn build_projection_mixed_lanes_sparse_both_sides_and_reset() -> TestResult {
       )))
     };
 
-    for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+    for kind in [
+      JoinKind::Inner,
+      JoinKind::Left,
+      JoinKind::Right,
+      JoinKind::Full,
+    ] {
       let mut fast = PhysExec::HashJoin(Box::new(
         HashJoinExec::new(
           sparse_build(build_chunk_a.clone()),
@@ -350,7 +385,10 @@ fn build_projection_mixed_lanes_sparse_both_sides_and_reset() -> TestResult {
       let (fb_rows, _) = drain(&mut fb).await?;
       // Dropped build columns (indices 4+1=5 and 4+3=7) must be NULL on every row.
       for row in &fast_rows {
-        assert!(row[5].is_null() && row[7].is_null(), "projected col must be NULL");
+        assert!(
+          row[5].is_null() && row[7].is_null(),
+          "projected col must be NULL"
+        );
       }
       assert_same_multiset(fast_rows, fb_rows, &format!("proj-sparse-{kind:?}"));
     }

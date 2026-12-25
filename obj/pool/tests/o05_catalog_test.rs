@@ -14,8 +14,8 @@ use anydb_obj_pool::{
   PoolState, PutEcOpts, single_drive_profile,
 };
 use anydb_spi_obj::{
-  Checksum, CodecKind, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutCond, RangeSpec, StreamClass,
+  Checksum, CodecKind, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{spawn_local, time::sleep};
@@ -114,7 +114,10 @@ impl ObjStore for HookStore {
     self.inner.delete(key).await
   }
 
-  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> ObjResult<anydb_spi_obj::ListPage> {
     self.inner.list_page(req).await
   }
 
@@ -161,7 +164,10 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   let v1 = vec![0x11_u8; 1024];
   let v2 = vec![0x22_u8; 1024];
 
-  let m1 = cluster.put_ec(&key, &v1, PutCond::if_absent()).await.unwrap();
+  let m1 = cluster
+    .put_ec(&key, &v1, PutCond::if_absent())
+    .await
+    .unwrap();
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
 
   // Crash after 1 shard write: must still read intact v1.
@@ -246,12 +252,18 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   ));
 
   // Fence advance between shard write and pointer publish must return StaleEpoch and preserve newer data.
-  cluster.fence_epoch_async("ec-scope", Epoch(5)).await.unwrap();
+  cluster
+    .fence_epoch_async("ec-scope", Epoch(5))
+    .await
+    .unwrap();
   *meta.fence_before_head_obj.borrow_mut() = Some(("ec-scope".to_owned(), Epoch(6)));
   let stale_res = cluster
     .put_ec(&key, &v1, PutCond::fence("ec-scope", Epoch(5)))
     .await;
-  assert!(matches!(stale_res, Err(PoolErr::Obj(ObjErr::StaleEpoch { .. }))));
+  assert!(matches!(
+    stale_res,
+    Err(PoolErr::Obj(ObjErr::StaleEpoch { .. }))
+  ));
 
   // Clean overwrite with high-entropy bypass keeps Raw on both head_ec and drive shards.
   let m2 = cluster
@@ -271,7 +283,12 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   assert_eq!(head_m2.codec, CodecKind::Raw);
   assert!(head_m2.high_entropy_hint);
   assert_eq!(head_m2.stream_class, StreamClass::ColdRepack);
-  let shard_key = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", m2.version, key.as_str())).unwrap();
+  let shard_key = ObjKey::parse(&format!(
+    "p/1/s/0/v/{:016x}/o/{}/d/0",
+    m2.version,
+    key.as_str()
+  ))
+  .unwrap();
   let shard_meta = drives[0].head(&shard_key).await.unwrap();
   assert_eq!(shard_meta.codec, CodecKind::Raw);
   assert!(shard_meta.high_entropy_hint);
@@ -498,7 +515,11 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   assert_eq!(cluster.pool_state(PoolId(1)), Some(PoolState::Draining));
   assert!(matches!(
     cluster
-      .put_ec(&ObjKey::parse("cb/new").unwrap(), b"x", PutCond::if_absent())
+      .put_ec(
+        &ObjKey::parse("cb/new").unwrap(),
+        b"x",
+        PutCond::if_absent()
+      )
       .await,
     Err(PoolErr::NoWritablePool)
   ));
@@ -663,7 +684,9 @@ async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
   let cas_key = ObjKey::parse("lp/item_199").unwrap();
   let cas_meta = cluster.head_ec(&cas_key).await.unwrap();
   assert!(matches!(
-    cluster.delete_ec_if_version(&cas_key, Some(cas_meta.version + 1)).await,
+    cluster
+      .delete_ec_if_version(&cas_key, Some(cas_meta.version + 1))
+      .await,
     Err(PoolErr::VersionConflict { .. })
   ));
   assert!(

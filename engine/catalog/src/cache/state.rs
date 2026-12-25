@@ -370,7 +370,10 @@ impl NameIndex {
         self.schema.remove(&(key.org_id, key.db_id, key.schema_id));
       }
     }
-    if let Some(set) = self.absent_schema.get_mut(&(key.org_id, key.db_id, key.schema_id)) {
+    if let Some(set) = self
+      .absent_schema
+      .get_mut(&(key.org_id, key.db_id, key.schema_id))
+    {
       set.remove(key);
       if set.is_empty() {
         self
@@ -460,8 +463,7 @@ impl ScopeFloor {
       FenceScope::Org(org_id) => self.record_org(org_id, tick, global_floor),
       FenceScope::Db(org_id, db_id) => self.record_db(org_id, db_id, tick, global_floor),
       FenceScope::Schema(org_id, db_id, schema_id) => {
-        if let Some(((eo, ed, _), ev_tick)) = self.schema.insert((org_id, db_id, schema_id), tick)
-        {
+        if let Some(((eo, ed, _), ev_tick)) = self.schema.insert((org_id, db_id, schema_id), tick) {
           self.record_db(eo, ed, ev_tick, global_floor);
         }
       }

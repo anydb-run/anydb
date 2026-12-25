@@ -1,12 +1,11 @@
-use anydb_spi_type::TenantId;
 use std::mem::size_of;
 
 use anydb_spi_obj::{PutCond, RangeSpec};
-
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EmailBindingSpec, EmailBlobRef, ErrorRecord, FnPath,
-  HeaderItem, InboundEmailAction, InboundEmailEvent, ObjGetOpt, ObjOnlyIf, ObjPutOpt,
-  WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerErr, WorkerQuota,
+  HeaderItem, InboundEmailAction, InboundEmailEvent, ObjGetOpt, ObjOnlyIf, ObjPutOpt, WorkerBundle,
+  WorkerChunk, WorkerChunkKind, WorkerErr, WorkerQuota,
 };
 use hlc_clock::HlcTs;
 

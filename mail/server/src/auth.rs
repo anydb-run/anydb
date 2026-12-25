@@ -181,13 +181,14 @@ impl AuthState {
       .is_some_and(|&(count, until)| count >= AUTH_FAIL_LIMIT && now_ms < until)
   }
 
-  fn record_failure(&self, key: [u8; 32], now_ms: u64) {
+  fn record_failure(&self, key: [u8; 32], window_check_ms: u64) {
+    let end_ms = anydb_mail_core::current_ms();
     let mut fail = self.fail_cache.borrow_mut();
     let count = match fail.get(&key) {
-      Some(&(prev, until)) if until > now_ms => prev.saturating_add(1),
+      Some(&(prev, until)) if until > window_check_ms => prev.saturating_add(1),
       _ => 1,
     };
-    fail.insert(key, (count, now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)), 1);
+    fail.insert(key, (count, end_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)), 1);
   }
 
   fn clear_failure(&self, key: &[u8; 32]) {

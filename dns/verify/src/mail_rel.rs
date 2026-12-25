@@ -222,7 +222,9 @@ fn find_col(schema: &'static TableSchema, name: &'static str) -> Result<ColId> {
     .iter()
     .find(|col| col.name == name)
     .map(|col| col.col_id)
-    .ok_or(Error::Config("missing expected mail column in static schema"))
+    .ok_or(Error::Config(
+      "missing expected mail column in static schema",
+    ))
 }
 
 fn require_schema<C: RelCatalog>(
@@ -549,7 +551,12 @@ pub(crate) async fn write_domain_check<T: RelTxn>(
   b.push_col(cols.last_check_ms, Datum::Uint8(check.last_check_ms))?;
   let bytes = RowBytes::new(handle.as_slice(), &val);
   txn
-    .put(sys_table_id::MAIL_DOMAIN_CHECK, &shard, bytes, PutMode::Upsert)
+    .put(
+      sys_table_id::MAIL_DOMAIN_CHECK,
+      &shard,
+      bytes,
+      PutMode::Upsert,
+    )
     .await?;
   Ok(())
 }
@@ -632,7 +639,12 @@ pub(crate) async fn update_host_ptr_ready<T: RelTxn>(
   b.push_col(cols.last_ptr_check_ms, Datum::Uint8(now_ms))?;
   let bytes = RowBytes::new(handle.as_slice(), &val);
   txn
-    .put(sys_table_id::MAIL_HOST_HEALTH, &shard, bytes, PutMode::Upsert)
+    .put(
+      sys_table_id::MAIL_HOST_HEALTH,
+      &shard,
+      bytes,
+      PutMode::Upsert,
+    )
     .await?;
   Ok(())
 }

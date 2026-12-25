@@ -2,9 +2,8 @@
 
 use std::{io, net::Ipv4Addr, time::Duration};
 
-use anydb_net::IdleParkReq;
+use anydb_net::{IdleConnPool, IdleParkReq, IdleTake, NetListener};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
-use anydb_net::{IdleConnPool, IdleTake, NetListener};
 use hio::{current_net_core, idle::IdleEvent, tcp::TcpStream};
 use hio_conn::ListenerCfg;
 use hio_exec::{sleep, timeout};

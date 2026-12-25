@@ -81,7 +81,8 @@ pub trait SafePointPlane {
   ) -> Result<u64>;
 
   /// Deletes one GC barrier from `keyspace_id`.
-  fn delete_barrier(&self, keyspace_id: u32, barrier_id: &str, now: Instant) -> Result<Option<u64>>;
+  fn delete_barrier(&self, keyspace_id: u32, barrier_id: &str, now: Instant)
+  -> Result<Option<u64>>;
 }
 
 impl SafePointPlane for RefCell<GcSafePoint> {
@@ -127,7 +128,12 @@ impl SafePointPlane for RefCell<GcSafePoint> {
     hlc_to_tso_u64(next)
   }
 
-  fn delete_barrier(&self, keyspace_id: u32, barrier_id: &str, now: Instant) -> Result<Option<u64>> {
+  fn delete_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    now: Instant,
+  ) -> Result<Option<u64>> {
     let mut sp = self.borrow_mut();
     if sp.keyspace_id() != keyspace_id {
       return Err(anydb_cdc::Error::SafePointMismatch.into());
@@ -216,7 +222,12 @@ impl SafePointPlane for SafePointSet {
     hlc_to_tso_u64(next)
   }
 
-  fn delete_barrier(&self, keyspace_id: u32, barrier_id: &str, now: Instant) -> Result<Option<u64>> {
+  fn delete_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    now: Instant,
+  ) -> Result<Option<u64>> {
     let mut map = self.map.borrow_mut();
     let sp = map
       .entry(keyspace_id)

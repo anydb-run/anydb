@@ -263,7 +263,9 @@ pub fn encode_frame(epoch: u64, records: &[PersistRecord]) -> DriverResult<Vec<u
   let wire: Vec<WireRecord> = records.iter().map(to_wire_record).collect();
   let payload = icode::encode(&wire);
   if payload.len() > MAX_FRAME_BYTE {
-    return Err(DriverErr::Codec("witness frame exceeds 64 MiB limit".into()));
+    return Err(DriverErr::Codec(
+      "witness frame exceeds 64 MiB limit".into(),
+    ));
   }
   let len = payload.len() as u32;
   let checksum = compute_frame_crc(epoch, len, &payload);
@@ -315,7 +317,9 @@ fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
   ]);
   let len = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
   if len > MAX_FRAME_BYTE {
-    return Err(DriverErr::CorruptRecord("frame payload exceeds limit".into()));
+    return Err(DriverErr::CorruptRecord(
+      "frame payload exceeds limit".into(),
+    ));
   }
   let want_crc = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
   let end = FRAME_HEAD_LEN
@@ -347,7 +351,9 @@ fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
 /// Strictly decodes a single checkpoint frame, rejecting trailing bytes or truncation.
 pub fn decode_checkpoint(bytes: &[u8]) -> DriverResult<(u64, Vec<PersistRecord>)> {
   match decode_one_frame(bytes)? {
-    DecodeFrameOut::Truncated => Err(DriverErr::CorruptRecord("truncated checkpoint frame".into())),
+    DecodeFrameOut::Truncated => Err(DriverErr::CorruptRecord(
+      "truncated checkpoint frame".into(),
+    )),
     DecodeFrameOut::Ok {
       epoch,
       records,
@@ -367,7 +373,10 @@ pub fn decode_checkpoint(bytes: &[u8]) -> DriverResult<(u64, Vec<PersistRecord>)
 ///
 /// A torn partial final frame at EOF is treated as crash truncation rather than
 /// corruption, while any mid-stream magic/version/CRC mismatch fails explicitly.
-pub fn decode_wal_stream(bytes: &[u8], min_epoch: u64) -> DriverResult<(Vec<PersistRecord>, usize)> {
+pub fn decode_wal_stream(
+  bytes: &[u8],
+  min_epoch: u64,
+) -> DriverResult<(Vec<PersistRecord>, usize)> {
   let mut off = 0_usize;
   let mut out = Vec::new();
   while off < bytes.len() {

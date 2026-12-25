@@ -46,7 +46,14 @@ pub fn eval_batch_mask<'a, V: ColumnView>(
     return Ok(Some(mask));
   }
   let mut scratch = BatchScratch::new();
-  eval_batch_mask_with_policy(ir, root, view, param_li, EvalPolicy::default(), &mut scratch)
+  eval_batch_mask_with_policy(
+    ir,
+    root,
+    view,
+    param_li,
+    EvalPolicy::default(),
+    &mut scratch,
+  )
 }
 
 /// Evaluates `root` into an arbitrary scalar sink over any column view.

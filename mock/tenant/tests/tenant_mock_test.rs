@@ -154,8 +154,12 @@ fn tenant_auth_engine_auth_and_fault_injection() {
       .add_principal(tenant, sys_user, "sys", CapMask::ALL, true)
       .unwrap();
     plane.set_credential(tenant, user, 1, b"secret").unwrap();
-    plane.set_credential(tenant, sys_user, 1, b"syskey").unwrap();
-    plane.grant_resource(tenant, user, bucket, read_cap).unwrap();
+    plane
+      .set_credential(tenant, sys_user, 1, b"syskey")
+      .unwrap();
+    plane
+      .grant_resource(tenant, user, bucket, read_cap)
+      .unwrap();
     plane
       .add_database(tenant, EngineId::PG, DatabaseId::new(7), "appdb")
       .unwrap();
@@ -180,7 +184,10 @@ fn tenant_auth_engine_auth_and_fault_injection() {
       is_tls: false,
       sni_host: None,
     };
-    assert_eq!(plane.authenticate(&plain_req).await, Err(Error::PermissionDenied));
+    assert_eq!(
+      plane.authenticate(&plain_req).await,
+      Err(Error::PermissionDenied)
+    );
 
     // Injected auth fault fires once.
     let tls_req = AuthReq {
@@ -190,7 +197,10 @@ fn tenant_auth_engine_auth_and_fault_injection() {
       ..plain_req
     };
     plane.fail_next_auth();
-    assert!(matches!(plane.authenticate(&tls_req).await, Err(Error::Backend(_))));
+    assert!(matches!(
+      plane.authenticate(&tls_req).await,
+      Err(Error::Backend(_))
+    ));
 
     let session = plane.authenticate(&tls_req).await.unwrap().unwrap();
     assert!(plane.authorize(&session, bucket, read_cap).await.unwrap());
@@ -200,7 +210,9 @@ fn tenant_auth_engine_auth_and_fault_injection() {
     plane
       .add_principal(tenant, empty_cap_user, "bob_empty", CapMask::EMPTY, false)
       .unwrap();
-    plane.set_credential(tenant, empty_cap_user, 1, b"pw").unwrap();
+    plane
+      .set_credential(tenant, empty_cap_user, 1, b"pw")
+      .unwrap();
     plane
       .grant_resource(tenant, empty_cap_user, bucket, read_cap)
       .unwrap();
@@ -236,7 +248,12 @@ fn tenant_auth_engine_auth_and_fault_injection() {
       sni_host: None,
     };
     let sys_session = plane.authenticate(&sys_req).await.unwrap().unwrap();
-    assert!(plane.authorize(&sys_session, rid(999), write_cap).await.unwrap());
+    assert!(
+      plane
+        .authorize(&sys_session, rid(999), write_cap)
+        .await
+        .unwrap()
+    );
 
     // EngineAuthSpi resolution via user@tenant syntax.
     let abort = AbortSource::new();
@@ -297,7 +314,10 @@ fn lease_expiry_grace_and_abort() {
     };
     let session = plane.authenticate(&req).await.unwrap().unwrap();
     let lease = plane.acquire_lease(&session).await.unwrap();
-    assert_eq!(plane.acquire_lease(&session).await, Err(Error::QuotaExceeded));
+    assert_eq!(
+      plane.acquire_lease(&session).await,
+      Err(Error::QuotaExceeded)
+    );
 
     let abort = AbortSource::new();
     let tok = abort.token();
@@ -359,10 +379,18 @@ fn cascade_destroy_and_engine_hub_adapters() {
     assert!(hub.is_registered(EngineId::PG));
     assert!(hub.is_registered(EngineId::S3));
     assert!(!hub.is_registered(EngineId::MAIL));
-    assert_eq!(hub.credential_mode(EngineId::PG).unwrap(), CredentialMode::Optional);
-    assert_eq!(hub.credential_mode(EngineId::MAIL), Err(Error::EngineNotRegistered));
+    assert_eq!(
+      hub.credential_mode(EngineId::PG).unwrap(),
+      CredentialMode::Optional
+    );
+    assert_eq!(
+      hub.credential_mode(EngineId::MAIL),
+      Err(Error::EngineNotRegistered)
+    );
 
-    hub.validate_resource_name(EngineId::PG, "orders_01").unwrap();
+    hub
+      .validate_resource_name(EngineId::PG, "orders_01")
+      .unwrap();
     assert!(matches!(
       hub.validate_resource_name(EngineId::PG, "bad name!"),
       Err(Error::InvalidResourceName(_))
@@ -392,7 +420,10 @@ fn cascade_destroy_and_engine_hub_adapters() {
     assert_eq!(res.resource_id, rid(50));
     assert!(s3.has_resource(parent, rid(50)));
     assert_eq!(s3.provisioned_cnt(), 1);
-    assert_eq!(hub.provision(EngineId::S3, &prov).await, Err(Error::Conflict));
+    assert_eq!(
+      hub.provision(EngineId::S3, &prov).await,
+      Err(Error::Conflict)
+    );
 
     let retire = RetireReq {
       tenant_id: parent,
@@ -517,7 +548,9 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
     let bucket = rid(320);
     let read_cap = CapMask::from_raw(0b001);
 
-    plane.add_tenant(parent, TenantId::ROOT, "org_root").unwrap();
+    plane
+      .add_tenant(parent, TenantId::ROOT, "org_root")
+      .unwrap();
     plane.add_tenant(child, parent, "org_child").unwrap();
     plane
       .add_tenant(grandchild, child, "org_grandchild")
@@ -526,7 +559,12 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
       .add_tenant(blocked_tenant, TenantId::ROOT, "org_blocked")
       .unwrap();
 
-    for (tid_item, db_id) in [(parent, 1), (child, 2), (grandchild, 3), (blocked_tenant, 4)] {
+    for (tid_item, db_id) in [
+      (parent, 1),
+      (child, 2),
+      (grandchild, 3),
+      (blocked_tenant, 4),
+    ] {
       plane
         .add_principal(tid_item, user, "alice", read_cap, false)
         .unwrap();
@@ -685,9 +723,15 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
       principal_name: "alice",
       ..valid_req
     };
-    conformance::verify_cascade_tenant_destroy(&plane, parent, grandchild, EngineId::PG, &child_req)
-      .await
-      .unwrap();
+    conformance::verify_cascade_tenant_destroy(
+      &plane,
+      parent,
+      grandchild,
+      EngineId::PG,
+      &child_req,
+    )
+    .await
+    .unwrap();
     assert!(plane.is_destroyed(parent));
     assert!(plane.is_destroyed(child));
     assert!(plane.is_destroyed(grandchild));

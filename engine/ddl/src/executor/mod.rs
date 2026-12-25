@@ -314,11 +314,7 @@ impl<B: KvStore, W> DdlExecutor<B, W> {
   /// convergence decision without depending on that publication round trip.
   /// The `Some(commit_ts)` argument proves only the fence that this core just
   /// committed and never advances the node's consumed watermark.
-  pub fn with_local_watermark<F>(
-    self,
-    node_id: u64,
-    applied: F,
-  ) -> DdlExecutor<B, F>
+  pub fn with_local_watermark<F>(self, node_id: u64, applied: F) -> DdlExecutor<B, F>
   where
     F: Fn(Option<u64>) -> Option<u64>,
   {

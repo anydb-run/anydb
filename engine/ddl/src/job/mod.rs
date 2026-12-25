@@ -29,9 +29,7 @@ use ihash::{HashSet, HashSetExt, hash64};
 pub use lock::TableLease;
 use ordkey::prefix_end;
 
-use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64,
-};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
 
 /// Default number of independent org shards.
 pub const DEFAULT_DDL_SHARD_CNT: u16 = 64;
@@ -322,8 +320,7 @@ impl<B: KvStore> DdlQueue<B> {
     if job.kind == DdlKind::AddColumn {
       let ptr_key = add_col_ptr_key(job.org_id, job.db_id, job.table_id);
       mutation_li.push(
-        CatalogMutation::put(&ptr_key, &job.job_id.to_be_bytes())
-          .with_cond(WriteCond::IfAbsent),
+        CatalogMutation::put(&ptr_key, &job.job_id.to_be_bytes()).with_cond(WriteCond::IfAbsent),
       );
     }
     match commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await {
@@ -417,9 +414,7 @@ impl<B: KvStore> DdlQueue<B> {
     budget: TimeoutBudget,
   ) -> Result<ActiveJobPage> {
     let range = prefix_range(record_prefix(ACTIVE_TAG));
-    self
-      .scan_active_page(range, after, max_bytes, budget)
-      .await
+    self.scan_active_page(range, after, max_bytes, budget).await
   }
 
   /// Shared bounded scanner for active DDL job pages.
@@ -538,8 +533,7 @@ impl<B: KvStore> DdlQueue<B> {
           return Err(err);
         }
       };
-      mutation_li
-        .push(CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent));
+      mutation_li.push(CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent));
       match commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await {
         Ok(_) => {}
         Err(Error::Kv(err)) if is_cas_conflict(&err) => return Ok(None),

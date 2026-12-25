@@ -7,11 +7,7 @@ use core::future::Future;
 use anydb_spi_obj::{VolErr, VolResult, VolStore};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 /// Verifies [`VolStore`] alignment validation, out-of-bounds checks, flush durability,
@@ -95,18 +91,27 @@ pub async fn verify_vol_store<V: VolStore>(vol: &V) -> Result<(), Box<str>> {
       .write_at(align_u64, &block_mid)
       .await
       .map_err(|e| format!("aligned write_at block 1 failed: {e}").into_boxed_str())?;
-    check(w1 == block_mid.len(), "write_at block 1 byte count mismatch")?;
+    check(
+      w1 == block_mid.len(),
+      "write_at block 1 byte count mismatch",
+    )?;
     let w2 = vol
       .write_at(align_u64 * 2, &block_next)
       .await
       .map_err(|e| format!("aligned write_at block 2 failed: {e}").into_boxed_str())?;
-    check(w2 == block_next.len(), "write_at block 2 byte count mismatch")?;
+    check(
+      w2 == block_next.len(),
+      "write_at block 2 byte count mismatch",
+    )?;
   } else {
     let w1 = vol
       .write_at(align_u64, &block_next)
       .await
       .map_err(|e| format!("aligned write_at block 1 failed: {e}").into_boxed_str())?;
-    check(w1 == block_next.len(), "write_at block 1 byte count mismatch")?;
+    check(
+      w1 == block_next.len(),
+      "write_at block 1 byte count mismatch",
+    )?;
   }
 
   vol
@@ -171,7 +176,10 @@ pub async fn verify_vol_store<V: VolStore>(vol: &V) -> Result<(), Box<str>> {
     .write_at(discard_off, &rewrite)
     .await
     .map_err(|e| format!("rewrite after discard failed: {e}").into_boxed_str())?;
-  check(rw == rewrite.len(), "rewrite after discard byte count mismatch")?;
+  check(
+    rw == rewrite.len(),
+    "rewrite after discard byte count mismatch",
+  )?;
   vol
     .flush()
     .await
@@ -227,7 +235,10 @@ where
     .write_at(old_cap, &tail_data)
     .await
     .map_err(|e| format!("write_at in grown region failed: {e}").into_boxed_str())?;
-  check(written == tail_data.len(), "grown region write count mismatch")?;
+  check(
+    written == tail_data.len(),
+    "grown region write count mismatch",
+  )?;
   vol
     .flush()
     .await

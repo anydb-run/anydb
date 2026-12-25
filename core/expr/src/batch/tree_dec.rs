@@ -304,9 +304,7 @@ pub(super) fn read_f64(val: &EvalVal<'_>, row: usize) -> Option<f64> {
     EvalVal::I64Ref(s, _) => s.get(row).map(|&v| v as f64),
     EvalVal::F32Ref(s, _) => s.get(row).map(|&v| f64::from(v)),
     EvalVal::F64Ref(s, _) => s.get(row).copied(),
-    EvalVal::Dec64Ref(s, sc, _) => {
-      SqlDecimal::small(i128::from(*s.get(row)?), *sc).to_f64_lossy()
-    }
+    EvalVal::Dec64Ref(s, sc, _) => SqlDecimal::small(i128::from(*s.get(row)?), *sc).to_f64_lossy(),
     EvalVal::Dec128Ref(s, sc, _) => SqlDecimal::small(*s.get(row)?, *sc).to_f64_lossy(),
     EvalVal::Owned(BatchCol::Int4 { val_li, .. }) => val_li.get(row).map(|&v| f64::from(v)),
     EvalVal::Owned(BatchCol::Int8 { val_li, .. }) => val_li.get(row).map(|&v| v as f64),
@@ -326,8 +324,8 @@ pub(super) fn read_f64(val: &EvalVal<'_>, row: usize) -> Option<f64> {
 #[inline]
 pub(super) fn dec_scale(val: &EvalVal<'_>) -> Option<i16> {
   match val {
-    EvalVal::I32Ref(_, _)
-    | EvalVal::I64Ref(_, _)
+    EvalVal::I32Ref(..)
+    | EvalVal::I64Ref(..)
     | EvalVal::Owned(BatchCol::Int4 { .. } | BatchCol::Int8 { .. }) => Some(0),
     EvalVal::Dec64Ref(_, sc, _)
     | EvalVal::Dec128Ref(_, sc, _)
@@ -345,8 +343,8 @@ pub(super) fn read_dec_i128(val: &EvalVal<'_>, row: usize) -> Option<i128> {
   match val {
     EvalVal::I32Ref(s, _) => s.get(row).map(|&v| i128::from(v)),
     EvalVal::I64Ref(s, _) => s.get(row).map(|&v| i128::from(v)),
-    EvalVal::Dec64Ref(s, _, _) => s.get(row).map(|&v| i128::from(v)),
-    EvalVal::Dec128Ref(s, _, _) => s.get(row).copied(),
+    EvalVal::Dec64Ref(s, ..) => s.get(row).map(|&v| i128::from(v)),
+    EvalVal::Dec128Ref(s, ..) => s.get(row).copied(),
     EvalVal::Owned(BatchCol::Int4 { val_li, .. }) => val_li.get(row).map(|&v| i128::from(v)),
     EvalVal::Owned(BatchCol::Int8 { val_li, .. }) => val_li.get(row).map(|&v| i128::from(v)),
     EvalVal::Owned(BatchCol::Dec64 { val_li, .. }) => val_li.get(row).map(|&v| i128::from(v)),

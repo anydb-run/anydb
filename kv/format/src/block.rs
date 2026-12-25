@@ -3,7 +3,9 @@
 use prefix_block::{Block, BlockBuilder as PrefixBuilder, DEFAULT_RESTART_INTERVAL};
 
 use crate::{
-  codec::{CompressionKind, checked_u32, crc32c, decode_payload, encode_payload, read_u16_le, read_u32_le},
+  codec::{
+    CompressionKind, checked_u32, crc32c, decode_payload, encode_payload, read_u16_le, read_u32_le,
+  },
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
 };
@@ -78,7 +80,11 @@ impl BlockBuilder {
 
   /// Appends one strictly sorted entry `(key, kind, val)` to the block.
   pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<()> {
-    let val_bytes = if kind == EntryKind::Delete { &[][..] } else { val };
+    let val_bytes = if kind == EntryKind::Delete {
+      &[][..]
+    } else {
+      val
+    };
     self.val_scratch.clear();
     self.val_scratch.reserve(1 + val_bytes.len());
     self.val_scratch.push(kind as u8);
@@ -170,7 +176,7 @@ fn verify_block_header(raw: &[u8]) -> FormatResult<(CompressionKind, usize, usiz
 
 /// Verifies CRC32C and header invariants and returns the stored [`CompressionKind`].
 pub fn peek_block_codec(raw: &[u8]) -> FormatResult<CompressionKind> {
-  let (codec, _, _) = verify_block_header(raw)?;
+  let (codec, ..) = verify_block_header(raw)?;
   Ok(codec)
 }
 

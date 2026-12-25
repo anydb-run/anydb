@@ -1,8 +1,6 @@
 //! Safe-point gated GC and GC task finalisation tests.
 
-use anydb_base::{
-  ColId, IndexId, LeaseOwnerId, NodeId, TableId, TimeoutBudget, tso_physical_ms,
-};
+use anydb_base::{ColId, IndexId, LeaseOwnerId, NodeId, TableId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   Catalog, CatalogMutation, FIRST_USER_OID, GcLease, IndexMeta, NodeLease, commit_mutation_li,
   gc_lease_key, gc_task_key, node_lease_key,
@@ -76,18 +74,13 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let kv = backend(&cluster)?;
     let abort = abort_token();
     let gc = executor.gc_mut();
-    let early_sp = cluster.advance_txn_safe_point_sync(
-      codec.id().get(),
-      outcome.commit_ts.saturating_sub(1),
-    )?;
+    let early_sp =
+      cluster.advance_txn_safe_point_sync(codec.id().get(), outcome.commit_ts.saturating_sub(1))?;
     let early = anydb_ddl::GcBound {
       txn_safe_point: early_sp,
       gc_safe_point: cluster.gc_safe_point(codec.id().get()),
     };
-    assert_eq!(
-      drained(gc, &codec, &cluster, &kv, early, &abort).await?,
-      0
-    );
+    assert_eq!(drained(gc, &codec, &cluster, &kv, early, &abort).await?, 0);
     assert!(cluster.destroy_li().is_empty());
     assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
 
@@ -249,7 +242,9 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let task = table_gc_task(1, 4096, 1_000);
-    queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
+    queue
+      .persist(&codec, &kv, &task, TimeoutBudget::empty())
+      .await?;
     assert_eq!(
       queue.pending_li(&kv, TimeoutBudget::empty()).await?.len(),
       1
@@ -330,7 +325,9 @@ fn gc_drain_requires_the_lease() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let task = table_gc_task(1, 4096, 1_000);
-    queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
+    queue
+      .persist(&codec, &kv, &task, TimeoutBudget::empty())
+      .await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
     // An absent lease row must fail before touching any task or range.
@@ -376,7 +373,9 @@ fn gc_finalise_never_resurrects_a_destroyed_task() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let task = table_gc_task(1, 4096, 1_000);
-    queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
+    queue
+      .persist(&codec, &kv, &task, TimeoutBudget::empty())
+      .await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
     assert_eq!(
@@ -419,7 +418,9 @@ fn gc_finalise_is_idempotent() -> TestResult {
     let kv = backend(&cluster)?;
     let (start, end) = table_range(4096);
     let task = GcTask::new(1, 1, 1_000, 4096, vec![(start, end)]);
-    queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
+    queue
+      .persist(&codec, &kv, &task, TimeoutBudget::empty())
+      .await?;
     let mut first = task.clone();
     first.drop_ts = 1_000;
     first.stamp_keyspace(&codec, KeyspaceSlot::Sys);
@@ -447,7 +448,9 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
     let mut task = GcTask::new(1, 1, 1_000, 4096, vec![(start, end)]);
     task.drop_ts = 1_000;
     assert!(matches!(
-      queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await,
+      queue
+        .persist(&codec, &kv, &task, TimeoutBudget::empty())
+        .await,
       Err(DdlError::UnsafeRange(_))
     ));
     let (start, end) = table_range(4096);
@@ -560,9 +563,7 @@ fn gc_zero_idle_nodes_do_not_pin_the_safe_point() -> TestResult {
       None
     );
     let run = gc_run(stamp, &abort);
-    queue
-      .advance_and_drain(&codec, &cluster, &kv, run)
-      .await?;
+    queue.advance_and_drain(&codec, &cluster, &kv, run).await?;
     let now_ms = tso_physical_ms(cluster.tso_one().await?);
     assert_eq!(
       tso_physical_ms(queue.last_txn_safe_point()),
@@ -595,9 +596,7 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
       Some(12_345)
     );
     let run = gc_run(stamp, &abort);
-    queue
-      .advance_and_drain(&codec, &cluster, &kv, run)
-      .await?;
+    queue.advance_and_drain(&codec, &cluster, &kv, run).await?;
     assert_eq!(queue.last_txn_safe_point(), 12_345);
     assert_eq!(queue.last_safe_point(), 12_345);
     Ok(())
@@ -618,7 +617,10 @@ fn gc_advance_fails_without_the_lease() -> TestResult {
       .advance_and_drain(&codec, &cluster, &kv, run)
       .await
       .expect_err("advance without a live SYS_GC_LEASE row must fail");
-    assert!(matches!(err, DdlError::LeaseLost), "unexpected error: {err}");
+    assert!(
+      matches!(err, DdlError::LeaseLost),
+      "unexpected error: {err}"
+    );
     assert_eq!(queue.last_safe_point(), 0);
     let bound = cluster.gc_bound(codec.id().get())?;
     assert_eq!(bound.min(), 0);

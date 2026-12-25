@@ -24,8 +24,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     const RIGHT_BASE: usize = 10_000;
     const LEXEME_PER_DOC: usize = 2;
     let cluster = MockKvCluster::new();
-    let gin =
-      ShardedGin::new(GinConfig::new(6001, IndexId::new(101)))?;
+    let gin = ShardedGin::new(GinConfig::new(6001, IndexId::new(101)))?;
     let alloc = allocator(&cluster)?;
 
     let mut left = begin(&cluster).await?;

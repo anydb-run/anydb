@@ -8,7 +8,7 @@ use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
-use hio_dns::dns_wire::QType;
+use hio_dns::dns_wire::{QType, normalize_name};
 use mail_auth_core::{DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret};
 use v6pool::Prefix64;
 
@@ -165,11 +165,11 @@ fn hex_lower(bytes: &[u8]) -> String {
   out
 }
 
-fn norm_dns_name(raw: &str) -> String {
-  raw.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn count_spf_record_lookups(record: &str, include_li: &mut Vec<String>, redirect: &mut Option<String>) -> u8 {
+fn count_spf_record_lookups(
+  record: &str,
+  include_li: &mut Vec<String>,
+  redirect: &mut Option<String>,
+) -> u8 {
   let mut lookups = 0u8;
   for token in record.split_ascii_whitespace().skip(1) {
     let mech = token
@@ -269,8 +269,14 @@ async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
   req: VerifyReq,
   target: DkimSlotTarget<'_>,
 ) -> Result<(bool, bool)> {
-  let Some(key) =
-    read_dkim_key(txn, &cols.dkim_key, req.tenant_id, req.domain_id, target.slot).await?
+  let Some(key) = read_dkim_key(
+    txn,
+    &cols.dkim_key,
+    req.tenant_id,
+    req.domain_id,
+    target.slot,
+  )
+  .await?
   else {
     return Ok((false, false));
   };
@@ -285,8 +291,8 @@ async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
     u64::from(key.generation),
     enc_key_ver,
   );
-  let plain = open_dkim_secret(keyring, enc_key_ver, &aad, &key.enc_secret)
-    .map_err(|_| Error::Crypto)?;
+  let plain =
+    open_dkim_secret(keyring, enc_key_ver, &aad, &key.enc_secret).map_err(|_| Error::Crypto)?;
   let expected_txt = dkim_public_txt_from_secret(&plain)?;
   let slug = cname_slug(req.domain_id);
   let qname = format!(
@@ -383,7 +389,7 @@ where
   let rp_ok = lookup
     .cname(&rp_host)
     .await
-    .is_some_and(|target| !norm_dns_name(&target).is_empty());
+    .is_some_and(|target| normalize_name(&target).is_ok_and(|norm| !norm.is_empty()));
 
   let (spf_ok, spf_lookup_cnt) = check_spf(lookup, &domain.domain_norm).await;
 
@@ -427,12 +433,12 @@ where
 
   let (verify_state, send_gate_ok, consecutive_fail_cnt, grace_until_ms, next_check_ms, event_kind) =
     if code == 0 {
-      let event_kind = if prev.verify_state == VERIFY_DEGRADED || prev.verify_state == VERIFY_SUSPENDED
-      {
-        Some("dns_recovered")
-      } else {
-        None
-      };
+      let event_kind =
+        if prev.verify_state == VERIFY_DEGRADED || prev.verify_state == VERIFY_SUSPENDED {
+          Some("dns_recovered")
+        } else {
+          None
+        };
       (
         VERIFY_VERIFIED,
         true,
@@ -465,7 +471,8 @@ where
           Some("dns_degraded"),
         ),
         VERIFY_DEGRADED => {
-          let expired = req.now_ms >= prev.grace_until_ms || u32::from(fail_cnt) >= cfg.max_fail_cnt;
+          let expired =
+            req.now_ms >= prev.grace_until_ms || u32::from(fail_cnt) >= cfg.max_fail_cnt;
           if expired {
             (
               VERIFY_SUSPENDED,
@@ -609,7 +616,13 @@ where
         }
         let mut forward_matched = false;
         for ptr_name in ptr_li {
-          let aaaa_li = lookup.aaaa(&norm_dns_name(&ptr_name)).await;
+          let Ok(ptr_norm) = normalize_name(&ptr_name) else {
+            continue;
+          };
+          if ptr_norm.is_empty() {
+            continue;
+          }
+          let aaaa_li = lookup.aaaa(&ptr_norm).await;
           if aaaa_li.contains(&addr) {
             forward_matched = true;
             break;
@@ -621,7 +634,14 @@ where
         }
       }
     }
-    update_host_ptr_ready(&mut write_txn, &cols.host_health, host.host_id, ptr_ok, now_ms).await?;
+    update_host_ptr_ready(
+      &mut write_txn,
+      &cols.host_health,
+      host.host_id,
+      ptr_ok,
+      now_ms,
+    )
+    .await?;
     out.push((host.host_id, ptr_ok));
   }
   write_txn.commit().await?;

@@ -173,7 +173,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       let batch_limit = if req.limit == 0 {
         0
       } else {
-        req.limit.saturating_sub(item_li.len()).saturating_add(1).max(16)
+        req
+          .limit
+          .saturating_sub(item_li.len())
+          .saturating_add(1)
+          .max(16)
       };
       let sub_req = ListPageReq {
         prefix: pfx.as_str().into(),
@@ -398,9 +402,11 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
           return Poll::Ready(Ok(()));
         }
         if pipe.borrow().alive_or_done_cnt() < quorum {
-          return Poll::Ready(Err(stale_err.take().unwrap_or_else(|| {
-            ObjErr::Backend("wal quorum put_stream failed".into())
-          })));
+          return Poll::Ready(Err(
+            stale_err
+              .take()
+              .unwrap_or_else(|| ObjErr::Backend("wal quorum put_stream failed".into())),
+          ));
         }
 
         if pull_fut.is_none() && pipe.borrow().needs_pull() {
@@ -457,7 +463,9 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     let final_checksum: Checksum = hasher.finalize();
     let verified: Vec<(usize, B)> = finished_ok
       .into_iter()
-      .filter(|(_, _, m)| m.checksum.verify_match(final_checksum).is_ok() && m.size_byte == total_bytes)
+      .filter(|(_, _, m)| {
+        m.checksum.verify_match(final_checksum).is_ok() && m.size_byte == total_bytes
+      })
       .map(|(idx, store, _)| (idx, store))
       .collect();
     if verified.len() < quorum {

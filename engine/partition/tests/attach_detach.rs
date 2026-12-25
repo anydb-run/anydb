@@ -114,12 +114,7 @@ fn detaching_and_reattaching_the_same_bound_clears_stale_indexes() -> TestResult
     9_999,
     "the detached range falls back to the default"
   );
-  assert!(
-    dir
-      .validate_attach(&[], &range_part("p1", 11, 121, 1, 10))
-      .is_ok(),
-    "a detached bound no longer occupies the range index"
-  );
+  dir.validate_attach(&[], &range_part("p1", 11, 121, 1, 10))?;
   block_on(dir.attach(
     &mut host,
     &[],
@@ -134,12 +129,7 @@ fn detaching_and_reattaching_the_same_bound_clears_stale_indexes() -> TestResult
     &[1],
     TimeoutBudget::empty(),
   ))?;
-  assert!(
-    dir
-      .validate_attach(&[], &default_part("d2", 100, 7_777))
-      .is_ok(),
-    "a detached default frees the default slot"
-  );
+  dir.validate_attach(&[], &default_part("d2", 100, 7_777))?;
   block_on(dir.create_default(
     &mut host,
     &[],

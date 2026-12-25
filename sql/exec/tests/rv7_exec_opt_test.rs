@@ -2,15 +2,21 @@
 
 //! RV7_01..07 ground-truth regression tests for SQL executor optimizations.
 
-use core::{cmp::Ordering, error::Error};
-use std::{cell::RefCell, env, fs, path::PathBuf, process, rc::Rc, time::{SystemTime, UNIX_EPOCH}};
+use core::error::Error;
+use std::{
+  cell::RefCell,
+  env, fs,
+  path::PathBuf,
+  process,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, DistinctExec, ExecContext, HioSpillDevice,
-  LeafBuilder, PhysExec, Result as ExecResult, ScalarExpr, SortKeySpec, SortedExec, SpillBackend,
-  SpillManager, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec, cmp_datum, compile_rc_as,
-  datum_text,
+  AggSpec, AggregateExec, DataRow, DistinctExec, ExecContext, HioSpillDevice, LeafBuilder,
+  PhysExec, Result as ExecResult, ScalarExpr, SortKeySpec, SortedExec, SpillBackend, SpillManager,
+  ValuesExec, WindowExec, WindowFuncSpec, WindowSpec, cmp_datum, compile_rc_as, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -96,7 +102,12 @@ fn ty(sql_type: SqlType) -> ExprTy {
   }
 }
 
-fn push_scan(plan: &mut PlanIr, table_id: u64, cols: u32, filter: Option<ExprId>) -> Result<PlanId, Box<dyn Error>> {
+fn push_scan(
+  plan: &mut PlanIr,
+  table_id: u64,
+  cols: u32,
+  filter: Option<ExprId>,
+) -> Result<PlanId, Box<dyn Error>> {
   let start = u32::try_from(plan.col_ref_li.len())?;
   for c in 1..=cols {
     plan.col_ref_li.push(ColId::new(c));
@@ -128,24 +139,42 @@ fn rv7_01_correlated_exists_generic_10k_distinct_and_duplicate_rows() -> TestRes
     let b_p2 = plan.push_expr(ExprNode::Column(2), ty(SqlType::Int8))?;
 
     let s_k = u32::try_from(plan.slot_li.len())?;
-    plan.slot_li.push(Slot::OuterRef(OuterRef { depth: 1, col_slot: 0 }));
+    plan.slot_li.push(Slot::OuterRef(OuterRef {
+      depth: 1,
+      col_slot: 0,
+    }));
     let outer_k = plan.push_expr(ExprNode::Param(s_k), ty(SqlType::Int8))?;
 
     let s_t = u32::try_from(plan.slot_li.len())?;
-    plan.slot_li.push(Slot::OuterRef(OuterRef { depth: 1, col_slot: 1 }));
+    plan.slot_li.push(Slot::OuterRef(OuterRef {
+      depth: 1,
+      col_slot: 1,
+    }));
     let outer_t = plan.push_expr(ExprNode::Param(s_t), ty(SqlType::Int8))?;
 
     let eq_k = plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Eq, left: b_k, right: outer_k },
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: b_k,
+        right: outer_k,
+      },
       ty(SqlType::Bool),
     )?;
     // Composite expression `(p1 + p2) <> outer_t` forces `ExistsGeneric` fallback.
     let sum_p = plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Add, left: b_p1, right: b_p2 },
+      ExprNode::Binary {
+        op: BinaryOp::Add,
+        left: b_p1,
+        right: b_p2,
+      },
       ty(SqlType::Int8),
     )?;
     let ne_sum = plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Ne, left: sum_p, right: outer_t },
+      ExprNode::Binary {
+        op: BinaryOp::Ne,
+        left: sum_p,
+        right: outer_t,
+      },
       ty(SqlType::Bool),
     )?;
     let full_pred = plan.push_expr(ExprNode::And(eq_k, ne_sum), ty(SqlType::Bool))?;
@@ -199,19 +228,22 @@ fn rv7_01_correlated_exists_generic_10k_distinct_and_duplicate_rows() -> TestRes
     ]);
 
     let outer_rows = vec![
-      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(7)],   // matches (many p1+p2 != 7)
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(47)],  // rejected (only p1+p2 == 47)
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(48)],  // matches (47 != 48)
-      vec![OwnedDatum::Int8(3), OwnedDatum::Int8(1)],   // rejected (0 + 1 == 1)
-      vec![OwnedDatum::Int8(4), OwnedDatum::Int8(1)],   // rejected (NULL + 1 is UNKNOWN)
-      vec![OwnedDatum::Int8(5), OwnedDatum::Int8(1)],   // rejected (no key 5)
+      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(7)], // matches (many p1+p2 != 7)
+      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(47)], // rejected (only p1+p2 == 47)
+      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(48)], // matches (47 != 48)
+      vec![OwnedDatum::Int8(3), OwnedDatum::Int8(1)], // rejected (0 + 1 == 1)
+      vec![OwnedDatum::Int8(4), OwnedDatum::Int8(1)], // rejected (NULL + 1 is UNKNOWN)
+      vec![OwnedDatum::Int8(5), OwnedDatum::Int8(1)], // rejected (no key 5)
     ];
 
     let mut tables = HashMap::new();
     tables.insert(scan_outer, (vec![SqlType::Int8, SqlType::Int8], outer_rows));
     tables.insert(
       scan_inner,
-      (vec![SqlType::Int8, SqlType::Int8, SqlType::Int8], inner_rows),
+      (
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+        inner_rows,
+      ),
     );
     let leaf = Rc::new(RefCell::new(MemLeaf { tables }));
     let mut exec = compile_rc_as::<PgDialect, NoSysView, _, _>(Rc::new(plan), leaf)?;
@@ -459,9 +491,7 @@ fn rv7_05_sort_top_n_and_external_merge_match_ground_truth() -> TestResult {
         null_order: NullOrder::Last,
       },
     ];
-    expected_int.sort_by(|a, b| {
-      cmp_datum(&a[0], &b[0]).then_with(|| cmp_datum(&a[1], &b[1]))
-    });
+    expected_int.sort_by(|a, b| cmp_datum(&a[0], &b[0]).then_with(|| cmp_datum(&a[1], &b[1])));
     expected_int.truncate(500);
 
     let mut top_exec = PhysExec::Sort(Box::new(
@@ -513,7 +543,12 @@ fn rv7_05_sort_top_n_and_external_merge_match_ground_truth() -> TestResult {
 
     // 3. External merge spill over multiple runs (`RunMerge` static comparator).
     let spill_rows: Vec<DataRow> = (0..4_000_i64)
-      .map(|i| vec![OwnedDatum::Int8(4_000 - i), OwnedDatum::Text(format!("r{i}").into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(4_000 - i),
+          OwnedDatum::Text(format!("r{i}").into()),
+        ]
+      })
       .collect();
     let mut expected_spill = spill_rows.clone();
     expected_spill.sort_by(|a, b| cmp_datum(&a[0], &b[0]));
@@ -529,7 +564,6 @@ fn rv7_05_sort_top_n_and_external_merge_match_ground_truth() -> TestResult {
     ));
     let got_spill = collect_rows(&mut spill_exec, &mut ctx).await?;
     assert_eq!(got_spill, expected_spill);
-    assert_eq!(Ordering::Equal, Ordering::Equal);
     Ok::<(), Box<dyn Error>>(())
   })?;
   Ok(())

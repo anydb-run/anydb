@@ -17,12 +17,12 @@ use anydb_catalog::{
 };
 use anydb_cdc::hlc_to_tso;
 use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GC_LIFE_TIME_MS, GcAdvance, GcBound, GcDrain,
-  GcLeaseStamp, GcQueue, GcRoute, GcTask, SafePointPlane, SafePointSet, validate_range,
+  DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GC_LIFE_TIME_MS, GcAdvance, GcBound,
+  GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcTask, SafePointPlane, SafePointSet, validate_range,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_type::{EngineId, KeyspaceSlot};
+use anydb_spi_type::{EngineId, KeyspaceSlot, TypeErr};
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -201,8 +201,10 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
 
     // Explicitly verify a non-grid-aligned extent of valid size 256 passes both
     // `validate_range` and `validate_physical_range`.
-    let shifted =
-      PhysExtent::new(FIRST_USER_PHYS_TABLE_ID + 13, FIRST_USER_PHYS_TABLE_ID + 13 + 256)?;
+    let shifted = PhysExtent::new(
+      FIRST_USER_PHYS_TABLE_ID + 13,
+      FIRST_USER_PHYS_TABLE_ID + 13 + 256,
+    )?;
     let (s, e) = anydb_ddl::extent_range(shifted.start_phys_id, shifted.end_phys_id);
     validate_range(&s, &e, FIRST_USER_PHYS_TABLE_ID)?;
     let (ps, pe) = codec.pack_range(&s, &e);
@@ -211,14 +213,19 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
     // Invalid extent lengths and out-of-keyspace bounds must still be rejected.
     let (bad_s, bad_e) =
       anydb_ddl::extent_range(FIRST_USER_PHYS_TABLE_ID, FIRST_USER_PHYS_TABLE_ID + 100);
-    assert!(validate_range(&bad_s, &bad_e, FIRST_USER_PHYS_TABLE_ID).is_err());
+    assert!(matches!(
+      validate_range(&bad_s, &bad_e, FIRST_USER_PHYS_TABLE_ID),
+      Err(DdlError::UnsafeRange(_))
+    ));
     let (bad_ps, bad_pe) = codec.pack_range(&bad_s, &bad_e);
-    assert!(
-      codec
-        .validate_physical_range(codec.end_key(), &bad_pe)
-        .is_err()
-    );
-    assert!(codec.validate_physical_range(&bad_ps, &bad_ps).is_err());
+    assert!(matches!(
+      codec.validate_physical_range(codec.end_key(), &bad_pe),
+      Err(TypeErr::InvalidValue(_))
+    ));
+    assert!(matches!(
+      codec.validate_physical_range(&bad_ps, &bad_ps),
+      Err(TypeErr::InvalidValue(_))
+    ));
 
     let mut executor = DdlExecutor::new(client.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     let queued = executor
@@ -236,8 +243,7 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
     let target = adv.safe_point(now_ts, None);
     let now = Instant::now();
     let txn_safe_point = safe_points.advance_txn_safe_point(codec.id().get(), target, now)?;
-    let gc_safe_point =
-      safe_points.advance_gc_safe_point(codec.id().get(), txn_safe_point, now)?;
+    let gc_safe_point = safe_points.advance_gc_safe_point(codec.id().get(), txn_safe_point, now)?;
     let bound = GcBound {
       txn_safe_point,
       gc_safe_point,

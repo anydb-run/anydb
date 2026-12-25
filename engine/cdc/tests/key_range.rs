@@ -28,10 +28,7 @@ fn key_range_delivers_system_row_and_drops_user_row() -> TestResult {
     let user_key = row_key(1024, b"row");
 
     let mut txn = store.begin(None).await?;
-    let fence_li = [
-      store.shard_fence(&sys_key)?,
-      store.shard_fence(&user_key)?,
-    ];
+    let fence_li = [store.shard_fence(&sys_key)?, store.shard_fence(&user_key)?];
     txn.put(sys_key.clone(), b"sys".to_vec())?;
     txn.put(user_key.clone(), b"user".to_vec())?;
     txn.commit(&fence_li, None).await?;

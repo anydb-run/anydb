@@ -5,8 +5,8 @@ use anydb_spi_obj::{
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
-use anydb_worker_host::ObjHostAdapter;
 use anydb_spi_worker::{ObjHost, ObjListOpt};
+use anydb_worker_host::ObjHostAdapter;
 
 /// Synthetic store representing one million keys with a single bounded page.
 struct MillionStore {
@@ -34,7 +34,6 @@ impl ObjStore for MillionStore {
   async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
     panic!("delete must not be used by list")
   }
-
 
   async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {
     panic!("fence must not be used by list")

@@ -61,7 +61,9 @@ impl NamespaceUsageDelta {
   #[inline]
   pub fn add_assign(&mut self, rhs: Self) {
     self.data_bytes = self.data_bytes.saturating_add(rhs.data_bytes);
-    self.catalog_meta_bytes = self.catalog_meta_bytes.saturating_add(rhs.catalog_meta_bytes);
+    self.catalog_meta_bytes = self
+      .catalog_meta_bytes
+      .saturating_add(rhs.catalog_meta_bytes);
     self.obj_meta_bytes = self.obj_meta_bytes.saturating_add(rhs.obj_meta_bytes);
     self.write_rows = self.write_rows.saturating_add(rhs.write_rows);
   }

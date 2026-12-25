@@ -139,11 +139,7 @@ fn substring_param_integer_slots_are_exact_and_reject_mismatches() {
     call_len(FuncId::Substr, 3),
   ];
   let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
-  let value_li = [
-    None,
-    Some(ParamValue::Int(1)),
-    Some(ParamValue::Int(4)),
-  ];
+  let value_li = [None, Some(ParamValue::Int(1)), Some(ParamValue::Int(4))];
   assert_eq!(
     policy_of(
       &node_li,
@@ -161,11 +157,7 @@ fn substring_param_integer_slots_are_exact_and_reject_mismatches() {
     ColumnHint::new(SqlType::Uint4),
     ColumnHint::new(SqlType::Int4),
   ];
-  let unsigned_value = [
-    None,
-    Some(ParamValue::Uint(2)),
-    Some(ParamValue::Int(4)),
-  ];
+  let unsigned_value = [None, Some(ParamValue::Uint(2)), Some(ParamValue::Int(4))];
   assert_eq!(
     policy_of(
       &node_li,
@@ -188,11 +180,7 @@ fn substring_param_integer_slots_are_exact_and_reject_mismatches() {
   );
 
   // Negative starts and lengths stay outside the PostgreSQL/MySQL domain.
-  let negative_start = [
-    None,
-    Some(ParamValue::Int(-1)),
-    Some(ParamValue::Int(4)),
-  ];
+  let negative_start = [None, Some(ParamValue::Int(-1)), Some(ParamValue::Int(4))];
   assert_eq!(
     policy_of(
       &node_li,
@@ -203,11 +191,7 @@ fn substring_param_integer_slots_are_exact_and_reject_mismatches() {
     ),
     TiKvPushdownPolicy::LocalOnly
   );
-  let negative_len = [
-    None,
-    Some(ParamValue::Int(1)),
-    Some(ParamValue::Int(-4)),
-  ];
+  let negative_len = [None, Some(ParamValue::Int(1)), Some(ParamValue::Int(-4))];
   assert_eq!(
     policy_of(
       &node_li,
@@ -225,11 +209,7 @@ fn substring_param_integer_slots_are_exact_and_reject_mismatches() {
     ColumnHint::new(SqlType::Text),
     ColumnHint::new(SqlType::Int4),
   ];
-  let text_value = [
-    None,
-    Some(ParamValue::Text("1")),
-    Some(ParamValue::Int(4)),
-  ];
+  let text_value = [None, Some(ParamValue::Text("1")), Some(ParamValue::Int(4))];
   assert_eq!(
     policy_of(
       &node_li,
@@ -329,7 +309,11 @@ fn rtrim_pushdown_requires_single_c_collated_non_null_text() {
   );
 
   // Two arguments use the character-set form, which TiKV does not implement.
-  let two_arg_node = [ExprNode::Column(0), ExprNode::Column(1), call_len(FuncId::Rtrim, 2)];
+  let two_arg_node = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    call_len(FuncId::Rtrim, 2),
+  ];
   let two_arg_hint = [
     ColumnHint::new(SqlType::Text),
     ColumnHint::new(SqlType::Text),

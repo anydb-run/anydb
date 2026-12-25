@@ -66,9 +66,7 @@ pub(super) async fn wait_local_listeners_bound(
     if stop.hit() {
       return false;
     }
-    if boot_gate.is_ready()
-      && module_bound.get()
-      && stat_li.borrow().len() >= expected_pg_stat_cnt
+    if boot_gate.is_ready() && module_bound.get() && stat_li.borrow().len() >= expected_pg_stat_cnt
     {
       return true;
     }
@@ -89,8 +87,7 @@ pub(super) fn spawn_core0_coord(
   stop_tx_all: &[StopTx],
 ) {
   let coord_stop = core_stop.clone();
-  let coord_grace =
-    Duration::from_millis(shutdown_grace_ms).saturating_add(Duration::from_secs(5));
+  let coord_grace = Duration::from_millis(shutdown_grace_ms).saturating_add(Duration::from_secs(5));
   if try_spawn_local_in(BACKGROUND_GROUP, async move {
     coord_stop.wait().await;
     let mut deadline = pin!(sleep(coord_grace));
@@ -226,7 +223,10 @@ pub(super) async fn init_worker_boot_gate(
   let gate_share = gate.clone();
   let gate_stop = stop.clone();
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    if matches!(select(gate_stop.wait(), rx.recv()).await, Either::Right(Ok(true))) {
+    if matches!(
+      select(gate_stop.wait(), rx.recv()).await,
+      Either::Right(Ok(true))
+    ) {
       gate_share.mark_ready();
     }
   }) {
@@ -261,12 +261,12 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
         return;
       }
     }
-    if relay.cfg.admin_uds.is_some()
-      && !relay.boot_gate.is_ready()
-      && !relay.stop.hit()
-      && let Some(rh) = reload_handle.take()
-    {
-      let _ = rh.mark_ready("ready");
+    if let Some(rh) = reload_handle.as_ref() {
+      rh.notify_pre_init_if_needed(
+        relay.cfg.admin_uds.is_some(),
+        relay.boot_gate.is_ready(),
+        &relay.stop,
+      );
     }
     let initialized = relay.boot_gate.wait_ready(&relay.stop).await;
     for tx in relay.boot_tx_li {
@@ -280,13 +280,7 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
     #[cfg(not(any(feature = "role-compact", feature = "role-s3")))]
     let bg_handles: Vec<ListenerHandle> = Vec::new();
     #[cfg(feature = "role-compact")]
-    match node::spawn_compact_worker(
-      &relay.cfg,
-      relay.roles,
-      0,
-      relay.obj.clone(),
-      &relay.stop,
-    ) {
+    match node::spawn_compact_worker(&relay.cfg, relay.roles, 0, relay.obj.clone(), &relay.stop) {
       Ok(Some(compact_handle)) => bg_handles.push(compact_handle),
       Ok(None) => {}
       Err(err) => {
@@ -330,7 +324,10 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
     .await;
     let mut all_ready = local_bound && !relay.stop.hit();
     for rx in relay.ready_rx_li {
-      if !matches!(select(relay.stop.wait(), rx.recv()).await, Either::Right(Ok(true))) {
+      if !matches!(
+        select(relay.stop.wait(), rx.recv()).await,
+        Either::Right(Ok(true))
+      ) {
         all_ready = false;
         break;
       }
@@ -339,7 +336,7 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
       && !relay.stop.hit()
       && let Some(rh) = reload_handle.take()
     {
-      let _ = rh.mark_ready("ready");
+      let _ = rh.notify_status_ready("ready");
     }
     if !bg_handles.is_empty()
       && let Err(err) = await_listener_li(&relay.stop, bg_handles).await

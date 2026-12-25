@@ -78,7 +78,10 @@ pub(crate) struct SyncWaiter {
 }
 
 /// Transitions a waiter slot to `Done(res)` and wakes its stored waker outside borrows.
-pub(crate) fn take_done_waker(slot: &Rc<RefCell<SyncSlotState>>, res: LsmResult<u64>) -> Option<Waker> {
+pub(crate) fn take_done_waker(
+  slot: &Rc<RefCell<SyncSlotState>>,
+  res: LsmResult<u64>,
+) -> Option<Waker> {
   let mut st = slot.borrow_mut();
   let prev = mem::replace(&mut *st, SyncSlotState::Done(res));
   match prev {

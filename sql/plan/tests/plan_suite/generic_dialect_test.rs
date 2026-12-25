@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, TableSnapshot,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{

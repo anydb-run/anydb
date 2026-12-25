@@ -1,10 +1,6 @@
 //! Authoritative core-0 lease/topo event host and `SVC_LEASE` executor over [`WitnessNode`].
 
-use core::{
-  cell::RefCell,
-  task::Waker,
-  time::Duration,
-};
+use core::{cell::RefCell, task::Waker, time::Duration};
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
@@ -490,7 +486,10 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
         COMPACT_TIMEOUT,
         witness.compact_through(Slot(through.0), joint_snap),
       );
-      if matches!(select(stop.aborted(), comp_fut).await, Either::Right(Ok(Ok(_)))) {
+      if matches!(
+        select(stop.aborted(), comp_fut).await,
+        Either::Right(Ok(Ok(_)))
+      ) {
         let mut h = h_ref.borrow_mut();
         h.last_compacted_slot = Some(
           h.last_compacted_slot

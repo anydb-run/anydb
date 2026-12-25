@@ -1,7 +1,6 @@
 //! Dense column append helpers for [`ColumnVec`].
 
-use core::mem::replace;
-use core::cell::OnceCell;
+use core::{cell::OnceCell, mem::replace};
 
 use anydb_base::SqlDecimal;
 
@@ -119,8 +118,16 @@ impl ColumnVec {
       (Self::Oid(dst), Self::Oid(src)) => append_fixed_dense(dst, src, row_cnt),
       (Self::Decimal(dst), Self::Decimal(src)) => append_decimal_dense(dst, src, row_cnt),
       (
-        Self::Decimal64 { buf: dst, scale: dst_scale, cache },
-        Self::Decimal64 { buf: src, scale: src_scale, .. },
+        Self::Decimal64 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal64 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
       ) if *dst_scale == *src_scale || dst.len() == 0 => {
         if dst.len() == 0 {
           *dst_scale = *src_scale;
@@ -130,8 +137,16 @@ impl ColumnVec {
         result
       }
       (
-        Self::Decimal128 { buf: dst, scale: dst_scale, cache },
-        Self::Decimal128 { buf: src, scale: src_scale, .. },
+        Self::Decimal128 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal128 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
       ) if *dst_scale == *src_scale || dst.len() == 0 => {
         if dst.len() == 0 {
           *dst_scale = *src_scale;
@@ -277,5 +292,9 @@ fn small_decimal_parts(value: &SqlDecimal) -> Option<(i128, i16)> {
 /// Counts decimal digits in a signed coefficient.
 fn decimal_digits(coef: i128) -> u32 {
   let magnitude = coef.unsigned_abs();
-  if magnitude == 0 { 1 } else { magnitude.ilog10() + 1 }
+  if magnitude == 0 {
+    1
+  } else {
+    magnitude.ilog10() + 1
+  }
 }

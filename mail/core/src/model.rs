@@ -84,6 +84,21 @@ pub const OUTBOX_DELIVERED: u8 = 2;
 /// Outbox entry permanently failed.
 pub const OUTBOX_FAILED: u8 = 3;
 
+/// Maximum causal hop depth permitted across inbound, forward, submit, and Worker paths.
+pub const MAX_MAIL_HOP_DEPTH: u8 = 16;
+
+/// Daily send quota scope tracking a domain (`mail_domain.daily_send_quota`).
+pub const QUOTA_SCOPE_DOMAIN: u8 = 1;
+/// Daily send quota scope tracking an account (`mail_account.daily_send_limit`).
+pub const QUOTA_SCOPE_ACCOUNT: u8 = 2;
+
+/// Suppression caused by a permanent hard bounce (`InvalidRecipient`).
+pub const SUPPRESS_HARD_BOUNCE: u8 = 1;
+/// Suppression caused by an ARF/FBL spam complaint report.
+pub const SUPPRESS_COMPLAINT: u8 = 2;
+/// Manual operator suppression entry.
+pub const SUPPRESS_MANUAL: u8 = 3;
+
 /// Placement tier of one object body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 pub enum Placement {
@@ -658,7 +673,60 @@ pub struct AttachmentInput<'a> {
   pub data: &'a [u8],
 }
 
-/// Ordered list of all 15 static `rel` schemas registered by the mail module.
+/// Per-day UTC outbound send counter (`mail_daily_quota`, id 45).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 45,
+  name = "mail_daily_quota",
+  shard_by = "tenant_id",
+  pk = ["scope_kind", "scope_id"],
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+pub struct MailDailyQuotaRecord {
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
+  /// Scope kind (`QUOTA_SCOPE_DOMAIN` or `QUOTA_SCOPE_ACCOUNT`).
+  pub scope_kind: u8,
+  /// Domain or account identifier.
+  pub scope_id: u64,
+  /// UTC day bucket (`now_ms / 86_400_000`).
+  pub day_bucket: u32,
+  /// Number of outbound/forward recipients sent inside `day_bucket`.
+  pub sent_cnt: u32,
+  /// Last update timestamp in milliseconds.
+  pub updated_ms: u64,
+}
+
+/// Recipient suppression entry preventing repeated delivery to bounced/complained addresses
+/// (`mail_suppression`, id 46).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 46,
+  name = "mail_suppression",
+  shard_by = "tenant_id",
+  pk = ["account_id", "rcpt_norm"],
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+pub struct MailSuppressionRecord {
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
+  /// Account identifier (`0` denotes tenant-wide suppression across all accounts).
+  pub account_id: u64,
+  /// Normalized recipient address (lowercase, `<...>` and `+tag` stripped).
+  pub rcpt_norm: String,
+  /// Suppression reason (`SUPPRESS_HARD_BOUNCE`, `SUPPRESS_COMPLAINT`, `SUPPRESS_MANUAL`).
+  pub reason: u8,
+  /// Diagnostic detail recorded at suppression time.
+  pub detail: String,
+  /// Creation timestamp in milliseconds.
+  pub created_ms: u64,
+  /// Last update timestamp in milliseconds.
+  pub updated_ms: u64,
+}
+
+/// Ordered list of all 17 static `rel` schemas registered by the mail module.
 pub const MAIL_SCHEMA_LI: &[TableSchema] = &[
   CnameBaseRecord::SCHEMA,
   MailDomainRecord::SCHEMA,
@@ -675,4 +743,6 @@ pub const MAIL_SCHEMA_LI: &[TableSchema] = &[
   IpPoolMemberRecord::SCHEMA,
   V6LeaseRecord::SCHEMA,
   MailAllocRow::SCHEMA,
+  MailDailyQuotaRecord::SCHEMA,
+  MailSuppressionRecord::SCHEMA,
 ];

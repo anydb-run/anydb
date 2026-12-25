@@ -18,27 +18,14 @@
 //! whether the decrypted payload must be valid UTF-8.
 
 use core::str::from_utf8;
-
 use std::borrow::Cow;
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
-  arity_err,
-  datum_i32,
-  datum_str,
-  plugin_err,
-  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+  arity_err, datum_i32, datum_str, plugin_err, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginScalarDispatch,
-  PluginVolatility,
-  PluginResult,
-  ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
+  PluginScalarDispatch, PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType, UuidBytes};
 use pwhash::unix::crypt as crypt_password;
@@ -49,6 +36,7 @@ use super::{
   pgp::{fn_pgp_sym_decrypt, fn_pgp_sym_decrypt_bytea, fn_pgp_sym_encrypt},
   rng::{fill_random, random_vec},
 };
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// Maximum synchronous CSPRNG burst accepted by `gen_random_bytes`.
 const MAX_RANDOM_LEN: i32 = 1024;
@@ -78,7 +66,11 @@ const PGCRYPTO_FUNC_LI: &[SpiPluginFuncDef] = &[
     .with_volatility(PluginVolatility::Volatile),
   SpiPluginFuncDef::static_scalar("gen_random_bytes", &[SqlType::Int4], SqlType::Bytea)
     .with_volatility(PluginVolatility::Volatile),
-  SpiPluginFuncDef::static_scalar("digest", &[SqlType::AnyNonArray, SqlType::Text], SqlType::Bytea),
+  SpiPluginFuncDef::static_scalar(
+    "digest",
+    &[SqlType::AnyNonArray, SqlType::Text],
+    SqlType::Bytea,
+  ),
   SpiPluginFuncDef::static_scalar(
     "hmac",
     &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
@@ -185,14 +177,20 @@ impl PgPlugin for PgCryptoPlugin {
   }
 }
 
-fn fn_gen_random_uuid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_gen_random_uuid(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("gen_random_uuid", arg_li.len()));
   };
   Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
-fn fn_gen_random_bytes(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_gen_random_bytes(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [cnt] = arg_li else {
     return Err(arity_err("gen_random_bytes", arg_li.len()));
   };

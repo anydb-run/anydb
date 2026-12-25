@@ -287,8 +287,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       } else {
         WriteCond::IfAbsent
       };
-      let mutation =
-        CatalogMutation::put(&key, &(candidate as i64).to_be_bytes()).with_cond(cond);
+      let mutation = CatalogMutation::put(&key, &(candidate as i64).to_be_bytes()).with_cond(cond);
       match self.commit_txn_at(txn, vec![mutation], budget).await {
         Ok(()) => return Ok(candidate),
         Err(err)
@@ -370,7 +369,10 @@ impl<B: KvStore> KvHnswIndex<B> {
       let mut forward_value = Vec::with_capacity(1 + raw.len());
       forward_value.push(space.code());
       forward_value.extend_from_slice(raw);
-      mutation_li.push(CatalogMutation::put(&self.handle_key(*node), &forward_value));
+      mutation_li.push(CatalogMutation::put(
+        &self.handle_key(*node),
+        &forward_value,
+      ));
       mutation_li.push(CatalogMutation::put(
         &self.reverse_key_raw(*space, raw),
         &node.to_be_bytes(),

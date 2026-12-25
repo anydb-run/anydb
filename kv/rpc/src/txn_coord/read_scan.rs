@@ -15,7 +15,9 @@ use hlc_clock::{HlcTs, WallClock};
 const LOCK_BACKOFF_RETRY_MAX: u32 = 3;
 const LOCK_BACKOFF_MS: u64 = 1;
 
-use super::{ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef, ReconcileCtx, join_concurrent};
+use super::{
+  ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef, ReconcileCtx, join_concurrent,
+};
 use crate::{
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvTxnAbortReq, KvTxnScanReq, KvTxnUnlockReq, TXN_DECISION_ABORTED,
@@ -425,7 +427,13 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         .cloned()
         .collect();
       self
-        .abort_prepared(&secondaries, ctx.txn_id, ctx.start_ts, ctx.primary_key, cleanup_budget)
+        .abort_prepared(
+          &secondaries,
+          ctx.txn_id,
+          ctx.start_ts,
+          ctx.primary_key,
+          cleanup_budget,
+        )
         .await;
     }
   }
@@ -567,8 +575,7 @@ pub fn map_rpc_to_kv_err(err: KvRpcErr, actual_epoch: Epoch) -> KvErr {
       cursor_log,
       cursor_seq,
     } => KvErr::Internal(
-      format!("cdc cursor expired on {shard} at ({cursor_ms}, {cursor_log}, {cursor_seq})")
-        .into(),
+      format!("cdc cursor expired on {shard} at ({cursor_ms}, {cursor_log}, {cursor_seq})").into(),
     ),
     KvRpcErr::Unavailable(msg) => KvErr::Unavailable(msg),
     other => KvErr::Internal(other.to_string().into()),

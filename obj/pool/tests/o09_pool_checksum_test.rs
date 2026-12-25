@@ -65,7 +65,14 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
     ));
     assert!(cluster.locator_async(&bad_key).await.unwrap().is_none());
     for drive in &drives {
-      assert!(drive.list_page(&anydb_spi_obj::ListPageReq::prefix("", 16)).await.unwrap().item_li.is_empty());
+      assert!(
+        drive
+          .list_page(&anydb_spi_obj::ListPageReq::prefix("", 16))
+          .await
+          .unwrap()
+          .item_li
+          .is_empty()
+      );
     }
 
     // Store with CRC32C and CRC32 and verify under degraded 4+2 reconstruction.
@@ -79,13 +86,23 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
     );
     assert_eq!(
-      cluster.locator_async(&k32c).await.unwrap().unwrap().checksum,
+      cluster
+        .locator_async(&k32c)
+        .await
+        .unwrap()
+        .unwrap()
+        .checksum,
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
     );
 
     let k32 = ObjKey::parse("ec/crc32").unwrap();
     let m32 = cluster
-      .put_ec_verified(&k32, STD_VEC, PutCond::if_absent(), Checksum::crc32(STD_VEC))
+      .put_ec_verified(
+        &k32,
+        STD_VEC,
+        PutCond::if_absent(),
+        Checksum::crc32(STD_VEC),
+      )
       .await
       .unwrap();
     assert_eq!(

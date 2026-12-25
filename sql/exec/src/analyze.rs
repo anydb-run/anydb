@@ -10,11 +10,11 @@ use std::{borrow::Cow, rc::Rc};
 use anydb_base::{DatabaseId, Datum, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{SYS_STATS, table_prefix_with};
 use anydb_index::IndexSpec;
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   opt::{AnalyzePlan, stat::numeric_frequencies},
   stats::{AnalyzeColumnResp, AnalyzeResp, Distribution, encode_sample, frequency_key},
 };
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore, encode_v2_col};
 use anydb_tuple::{BYTEA_TAG, KeyDatum, RowKeyAad, decode_key, key_datum_len};

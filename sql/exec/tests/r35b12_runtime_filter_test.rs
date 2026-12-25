@@ -4,8 +4,7 @@ use core::mem::size_of;
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
 use anydb_exec::{
-  DataChunk, FilterBuildCfg, MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter,
-  filter_build_peak_byte,
+  DataChunk, FilterBuildCfg, MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, filter_build_peak_byte,
 };
 
 #[test]

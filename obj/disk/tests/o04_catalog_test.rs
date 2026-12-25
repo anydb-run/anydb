@@ -73,22 +73,16 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
   let rt = Runtime::new().unwrap();
   rt.block_on(async {
     // Initialize store volume binding before writing the 1M-key synthetic catalog checkpoint.
-    drop(DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap());
+    drop(
+      DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+        .await
+        .unwrap(),
+    );
     // 1,000,000 sorted keys ("obj/0000000".."obj/0999999") plus bounded prefix keys.
     let million_iter = (0..1_000_000_u64)
       .map(|i| (format!("obj/{i:07}"), synth_entry(i + 1, 100 + (i % 97))))
-      .chain((0..20_u64).map(|i| {
-        (
-          format!("pfx/a/{i:03}"),
-          synth_entry(1_000_001 + i, 512),
-        )
-      }))
-      .chain((0..10_u64).map(|i| {
-        (
-          format!("pfx/b/{i:03}"),
-          synth_entry(1_000_021 + i, 512),
-        )
-      }));
+      .chain((0..20_u64).map(|i| (format!("pfx/a/{i:03}"), synth_entry(1_000_001 + i, 512))))
+      .chain((0..10_u64).map(|i| (format!("pfx/b/{i:03}"), synth_entry(1_000_021 + i, 512))));
 
     let idx = CatalogIndex::write_sorted_checkpoint(
       &catalog_dir,
@@ -107,7 +101,9 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
     assert_eq!(ckpt.tree_height, 3);
     drop(idx);
 
-    let store = DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap();
+    let store = DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+      .await
+      .unwrap();
     let tree_h = usize::from(ckpt.tree_height);
 
     // 1. Query beginning of 1M keyspace (limit = 10).
@@ -195,7 +191,16 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
     cur.seek_after("obj/", Some("obj/0000125")).await.unwrap();
     let mut fwd = Vec::new();
     for _ in 0..6 {
-      fwd.push(cur.next_entry().await.unwrap().unwrap().0.as_str().to_owned());
+      fwd.push(
+        cur
+          .next_entry()
+          .await
+          .unwrap()
+          .unwrap()
+          .0
+          .as_str()
+          .to_owned(),
+      );
     }
     assert_eq!(
       fwd,
@@ -222,10 +227,15 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
     let k_del = ObjKey::parse("pfx/a/018").unwrap();
     assert!(store.delete(&k_del).await.unwrap());
     let k_new = ObjKey::parse("pfx/a/018b").unwrap();
-    store.put(&k_new, b"overlay", PutCond::if_absent()).await.unwrap();
+    store
+      .put(&k_new, b"overlay", PutCond::if_absent())
+      .await
+      .unwrap();
     drop(store);
 
-    let reopened = DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap();
+    let reopened = DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+      .await
+      .unwrap();
     let (merged, _) = reopened
       .list_page_with_stats(&ListPageReq {
         prefix: "pfx/a/".into(),
@@ -259,7 +269,10 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
       let key_s = format!("rec/k{i:02}");
       let key = ObjKey::parse(&key_s).unwrap();
       let payload = format!("val-init-{i}").into_bytes();
-      store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
+      store
+        .put(&key, &payload, PutCond::if_absent())
+        .await
+        .unwrap();
       published.insert(key_s, payload);
     }
 
@@ -333,7 +346,10 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
 
     // Re-writing an uncommitted key via IfAbsent must succeed.
     let orphan_key = ObjKey::parse("rec/orphan").unwrap();
-    assert!(matches!(reopened.head(&orphan_key).await, Err(ObjErr::NotFound)));
+    assert!(matches!(
+      reopened.head(&orphan_key).await,
+      Err(ObjErr::NotFound)
+    ));
     reopened
       .put(&orphan_key, b"committed", PutCond::if_absent())
       .await
@@ -370,7 +386,10 @@ fn disk_store_auto_checkpoints_bounded_overlay_and_preserves_sealed_segments() {
     }
     let idx_path = dir.0.join("catalog").join("catalog.idx");
     let wal_path = dir.0.join("catalog").join("catalog.wal");
-    assert!(idx_path.exists(), "auto-checkpoint must materialize catalog.idx");
+    assert!(
+      idx_path.exists(),
+      "auto-checkpoint must materialize catalog.idx"
+    );
     let wal_size = fs::metadata(&wal_path).unwrap().len();
     assert!(
       wal_size < 64 * 1024,

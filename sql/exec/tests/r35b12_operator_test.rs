@@ -1,10 +1,21 @@
 //! Operator unit tests migrated from inline modules in recursive, flat hash join and set-op spill.
 
-use anydb_base::OwnedDatum;
-use anydb_exec::{
-  Error, FlatHashTable, RecursiveRun, recursive_row_work_mem_byte_for_test, setop_row_li_byte,
-  setop_writer_budget,
+use std::{
+  env, fs, iter::once,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
 };
+
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_exec::{
+  DataRow, Error, ExecContext, FlatHashTable, HioSpillDevice, PhysExec, RecursiveRun, SetOpExec,
+  SpillBackend, SpillManager, ValuesExec, recursive_row_work_mem_byte_for_test,
+};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_sql_dialect::{NoSysView, PgDialect};
+use anydb_sql_ir::SetOpKind;
+use hio::Runtime;
 
 #[test]
 fn recursive_state_rejects_budget_overflow_at_exact_boundary() {
@@ -59,16 +70,10 @@ fn flat_hash_table_head_insert_duplicates_and_grow() {
   // Releasing keeps peak estimate aligned with a fresh empty table.
   table.release();
   let fresh = FlatHashTable::new(0);
-  assert_eq!(table.peak_after_push_byte(200), fresh.peak_after_push_byte(200));
-}
-
-#[test]
-fn seed_rows_and_capacity_share_the_writer_budget() {
-  let row_li = vec![vec![OwnedDatum::Int8(1)]];
-  let retained = setop_row_li_byte(&row_li, 16);
-  assert!(retained > 0);
-  assert_eq!(setop_writer_budget(1_024, retained), 1_024 - retained);
-  assert_eq!(setop_writer_budget(1_024, 4_096), 1);
+  assert_eq!(
+    table.peak_after_push_byte(200),
+    fresh.peak_after_push_byte(200)
+  );
 }
 
 #[test]
@@ -103,5 +108,149 @@ fn flat_hash_table_high32_tag_separates_low32_collisions_and_survives_grow() {
     let h = ((i + 1) << 32) | (i + 100);
     assert_eq!(table.lookup(h), Some((i + 4) as u32));
   }
-  assert_eq!(table.lookup((0xDEAD_BEEF_u64 << 32) | 0x0000_0005_u64), None);
+  assert_eq!(
+    table.lookup((0xDEAD_BEEF_u64 << 32) | 0x0000_0005_u64),
+    None
+  );
+}
+
+struct SpillTempDir(PathBuf);
+
+impl SpillTempDir {
+  fn new(tag: &str) -> Self {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or_default();
+    let path = env::temp_dir().join(format!("anydb-r35b12-{tag}-{}-{nanos}", process::id()));
+    let _ = fs::create_dir_all(&path);
+    Self(path)
+  }
+
+  fn spill(&self, work_mem: usize) -> SpillManager<SpillBackend> {
+    SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(&self.0)), work_mem)
+  }
+}
+
+impl Drop for SpillTempDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+#[test]
+fn set_op_distinct_and_all_with_tight_budget_spill_and_dedup_accurately() {
+  let rt = Runtime::new().expect("hio runtime");
+  let dir = SpillTempDir::new("setop");
+  let schema = vec![SqlType::Int8, SqlType::Text];
+  let pad = "p".repeat(128);
+  let mut left_rows: Vec<DataRow> = Vec::new();
+  let mut right_rows: Vec<DataRow> = Vec::new();
+  for k in 0..80_i64 {
+    let txt = format!("{k:03}-{pad}");
+    left_rows.push(vec![
+      OwnedDatum::Int8(k),
+      OwnedDatum::Text(txt.clone().into()),
+    ]);
+    if k % 3 == 0 {
+      // Duplicate left rows must dedup properly under DISTINCT and track counts under ALL.
+      left_rows.push(vec![
+        OwnedDatum::Int8(k),
+        OwnedDatum::Text(txt.clone().into()),
+      ]);
+    }
+    if k % 2 == 0 {
+      right_rows.push(vec![
+        OwnedDatum::Int8(k),
+        OwnedDatum::Text(txt.clone().into()),
+      ]);
+      if k % 6 == 0 {
+        right_rows.push(vec![OwnedDatum::Int8(k), OwnedDatum::Text(txt.into())]);
+      }
+    }
+  }
+  // Include NULL keys in both sides to cover null-equality semantics in set ops.
+  left_rows.push(vec![OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())]);
+  left_rows.push(vec![OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())]);
+  right_rows.push(vec![OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())]);
+
+  let run_case = |kind: SetOpKind, all: bool, work_mem: usize| -> Vec<Option<i64>> {
+    rt.block_on(async {
+      let mut ctx =
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+          .with_work_mem(work_mem);
+      let left = Box::new(PhysExec::Values(ValuesExec::new(
+        schema.clone(),
+        left_rows.clone(),
+      )));
+      let right = Box::new(PhysExec::Values(ValuesExec::new(
+        schema.clone(),
+        right_rows.clone(),
+      )));
+      let exec = SetOpExec::new(left, right, kind, all, schema.clone())
+        .with_work_mem(work_mem)
+        .with_spill(dir.spill(work_mem));
+      let mut phys = PhysExec::SetOp(Box::new(exec));
+      let mut keys = Vec::new();
+      while let Some(chunk) = phys.next_chunk(&mut ctx).await.expect("setop chunk") {
+        for r in 0..chunk.row_len() {
+          let row = chunk.row(r).expect("row");
+          let key = match row.first() {
+            Some(OwnedDatum::Int8(v)) => Some(*v),
+            Some(OwnedDatum::Null) => None,
+            other => panic!("unexpected datum {other:?}"),
+          };
+          keys.push(key);
+        }
+      }
+      keys.sort_unstable();
+      keys
+    })
+  };
+
+  // Both resident (8 MiB) and spilled (512 B) paths must match exact SQL set semantics.
+  for budget in [8 * 1024 * 1024, 512] {
+    let expected_intersect: Vec<Option<i64>> = once(None)
+      .chain((0..80_i64).filter(|k| k % 2 == 0).map(Some))
+      .collect();
+    assert_eq!(
+      run_case(SetOpKind::Intersect, false, budget),
+      expected_intersect
+    );
+
+    let expected_except: Vec<Option<i64>> = (0..80_i64).filter(|k| k % 2 != 0).map(Some).collect();
+    assert_eq!(run_case(SetOpKind::Except, false, budget), expected_except);
+
+    let mut expected_intersect_all: Vec<Option<i64>> = vec![None];
+    for k in (0..80_i64).filter(|k| k % 2 == 0) {
+      let l_cnt = if k % 3 == 0 { 2 } else { 1 };
+      let r_cnt = if k % 6 == 0 { 2 } else { 1 };
+      for _ in 0..l_cnt.min(r_cnt) {
+        expected_intersect_all.push(Some(k));
+      }
+    }
+    expected_intersect_all.sort_unstable();
+    assert_eq!(
+      run_case(SetOpKind::Intersect, true, budget),
+      expected_intersect_all
+    );
+
+    let mut expected_except_all: Vec<Option<i64>> = vec![None];
+    for k in 0..80_i64 {
+      let l_cnt: usize = if k % 3 == 0 { 2 } else { 1 };
+      let r_cnt: usize = if k % 2 == 0 {
+        if k % 6 == 0 { 2 } else { 1 }
+      } else {
+        0
+      };
+      for _ in 0..l_cnt.saturating_sub(r_cnt) {
+        expected_except_all.push(Some(k));
+      }
+    }
+    expected_except_all.sort_unstable();
+    assert_eq!(
+      run_case(SetOpKind::Except, true, budget),
+      expected_except_all
+    );
+  }
 }

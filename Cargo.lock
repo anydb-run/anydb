@@ -1473,7 +1473,6 @@ dependencies = [
  "pg_bytea",
  "smallvec",
  "thiserror",
- "vacuum_filter",
  "wsieve",
 ]
 
@@ -1496,7 +1495,6 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_store",
  "anydb_tuple",
- "heavy_keeper",
  "hio",
  "hio_buf",
  "hio_conn",
@@ -3701,6 +3699,7 @@ dependencies = [
  "hio_quic_core",
  "hio_quic_plain",
  "hio_slab",
+ "hio_sync",
  "hio_trait",
  "icode",
  "ihash 0.3.1",
@@ -5316,6 +5315,7 @@ version = "0.1.1"
 dependencies = [
  "aok",
  "ctor",
+ "hashbrown",
  "ihash 0.3.1",
  "log",
  "log_init",
@@ -5859,14 +5859,6 @@ dependencies = [
  "log",
  "log_init",
  "thiserror",
-]
-
-[[package]]
-name = "vacuum_filter"
-version = "0.1.1"
-dependencies = [
- "fearless_simd",
- "ihash 0.3.1",
 ]
 
 [[package]]

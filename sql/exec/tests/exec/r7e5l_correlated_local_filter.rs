@@ -5,7 +5,6 @@ use std::{
   error,
   rc::Rc,
 };
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -14,6 +13,7 @@ use anydb_exec::{
   compile_rc,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
   ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef,
@@ -100,7 +100,11 @@ struct LocalFilterLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for LocalFilterLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -188,7 +192,8 @@ fn and(plan: &mut PlanIr, left: ExprId, right: ExprId) -> ExecResult<ExprId> {
 }
 
 async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());

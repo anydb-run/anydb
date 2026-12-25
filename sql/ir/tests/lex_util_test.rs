@@ -89,10 +89,7 @@ fn decode_string_applies_mariadb_escapes() {
     lex_util::decode_string(r"\0\b\r\Z", '\'', true),
     "\0\u{8}\r\u{1a}"
   );
-  assert_eq!(
-    lex_util::decode_string(r"a\%b\_c", '\'', true),
-    "a\\%b\\_c"
-  );
+  assert_eq!(lex_util::decode_string(r"a\%b\_c", '\'', true), "a\\%b\\_c");
   assert_eq!(lex_util::decode_string("it''s", '\'', true), "it's");
   assert_eq!(lex_util::decode_string(r"a\nb", '\'', false), "a\\nb");
 }
@@ -115,10 +112,7 @@ fn number_scan_honours_dialect_knobs() {
   assert_eq!(lex_util::number_end("1.5e2,", 0, NumberScan::MARIADB), 5);
   assert_eq!(lex_util::number_end("1f", 0, NumberScan::ORACLE), 2);
   assert_eq!(lex_util::number_end("1f", 0, NumberScan::MARIADB), 1);
-  assert_eq!(
-    lex_util::number_end("1..2", 0, NumberScan::ORACLE_PLSQL),
-    1
-  );
+  assert_eq!(lex_util::number_end("1..2", 0, NumberScan::ORACLE_PLSQL), 1);
   assert_eq!(lex_util::number_end("1..2", 0, NumberScan::ORACLE), 2);
 }
 

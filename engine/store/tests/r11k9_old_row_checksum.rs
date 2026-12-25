@@ -107,7 +107,11 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
         .is_err()
     );
     // A sparse projection that never selects v still authenticates the row.
-    assert!(store.decode_sparse(&corrupt, &projection, &[0], aad).is_err());
+    assert!(
+      store
+        .decode_sparse(&corrupt, &projection, &[0], aad)
+        .is_err()
+    );
 
     let mut updater = begin(&cluster, SqlTxnCfg::new()).await?;
     let err = store
@@ -172,7 +176,9 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
   let mut dropped = ColumnMeta::new(ColId::new(3), "gone", SqlType::Int4);
   dropped.dropped = true;
   meta.column_li.push(dropped);
-  meta.column_li.push(ColumnMeta::new(ColId::new(4), "note", SqlType::Text));
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(4), "note", SqlType::Text));
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let key = store.row_key(&Handle::Int(1));
   let aad = RowKeyAad::new(KeyspaceId::default(), &key);
@@ -196,11 +202,7 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
   assert_eq!(xmin, 7);
   assert_eq!(
     dense,
-    vec![
-      OwnedDatum::Int8(1),
-      OwnedDatum::Int4(2),
-      OwnedDatum::Null
-    ]
+    vec![OwnedDatum::Int8(1), OwnedDatum::Int4(2), OwnedDatum::Null]
   );
   let sparse = store.decode_sparse(&raw, &live_projection, &[0], aad)?;
   assert_eq!(sparse[0], OwnedDatum::Int8(1));

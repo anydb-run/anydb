@@ -2,10 +2,10 @@
 
 use std::slice::from_ref;
 
+use anydb_plugin::PgVectorPlugin;
 use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
 use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedDatum, SqlType};
-use anydb_plugin::PgVectorPlugin;
 use anydb_tuple::VectorFloat32Ref;
 
 fn registry() -> PluginRegistry {

@@ -179,7 +179,8 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D> {
               Ok((st.gen_id, rpc))
             }
             Err(err) => {
-              let msg: Box<str> = format!("obj peer `{}` reconnect failed: {err}", self.addr).into();
+              let msg: Box<str> =
+                format!("obj peer `{}` reconnect failed: {err}", self.addr).into();
               st.last_err = Some(msg.clone());
               Err(ObjErr::Backend(msg))
             }

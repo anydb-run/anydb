@@ -70,6 +70,7 @@ pub(crate) struct ReadTarget<B> {
   pub(crate) chunks: Vec<ChunkMeta>,
   pub(crate) codec: PoolCodec,
   pub(crate) drive_li: DriveSnapshot<B>,
+  pub(crate) fallback_li: DriveSnapshot<B>,
 }
 
 pub(crate) fn loc_to_meta(key: ObjKey, loc: ObjLocator) -> ObjMeta {
@@ -219,7 +220,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     self.with_codec(|codec_ref| {
       if slice.start == 0 && slice.end == chunk.raw_len as usize {
         codec_ref
-          .decode_into(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize, dst, None)
+          .decode_into(
+            to_tier_codec(chunk.codec),
+            stored,
+            chunk.raw_len as usize,
+            dst,
+            None,
+          )
           .map_err(|_| {
             PoolErr::Obj(ObjErr::Corrupt {
               expected: chunk.stored_crc32c,
@@ -261,7 +268,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     match meta.get(&ekey).await {
-      Ok(obj) => Ok(Some((PersistedObjEntry::decode(&obj.data)?, obj.meta.version))),
+      Ok(obj) => Ok(Some((
+        PersistedObjEntry::decode(&obj.data)?,
+        obj.meta.version,
+      ))),
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
@@ -325,7 +335,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     if pstate == PoolState::Decommissioned {
       return Err(PoolErr::PoolDecommissioned(loc.pool_id));
     }
-    let drive_li = self.snapshot_drives_with_health(pool_idx, set_idx, Instant::now());
+    let quorum = usize::from(codec.profile().data_cnt);
+    let (drive_li, fallback_li) =
+      self.snapshot_drives_for_read(pool_idx, set_idx, Instant::now(), quorum);
     let chunks = if entry.chunks.is_empty() {
       vec![ChunkMeta {
         raw_len: loc.orig_len as u32,
@@ -344,6 +356,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       chunks,
       codec,
       drive_li,
+      fallback_li,
     })
   }
 
@@ -449,7 +462,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let target = self.select_target(tier)?;
     let new_ver = {
       let mut st = self.state.borrow_mut();
-      let allocated = prev_any_ver.max(st.next_ver.saturating_sub(1)).saturating_add(1);
+      let allocated = prev_any_ver
+        .max(st.next_ver.saturating_sub(1))
+        .saturating_add(1);
       st.next_ver = allocated.saturating_add(1);
       allocated
     };
@@ -489,8 +504,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .with_stream_class(cond.stream_class);
 
     let mut put_jobs = Vec::with_capacity(prep.drive_li.len());
-    for (shard_idx, ((ep, drive_opt), shard_buf)) in
-      prep.drive_li.iter().zip(shard_li).enumerate()
+    for (shard_idx, ((ep, drive_opt), shard_buf)) in prep.drive_li.iter().zip(shard_li).enumerate()
     {
       let Some(drive) = drive_opt.as_ref() else {
         continue;
@@ -512,17 +526,20 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       ));
     }
 
-    const WRITE_TAIL_WINDOW: Duration = Duration::from_millis(150);
+    const WRITE_TAIL_WINDOW: Duration = Duration::from_millis(800);
     let outcome = join_writes_quorum_with_tail(
       prep.needed,
       WRITE_TAIL_WINDOW,
       put_jobs
         .into_iter()
         .map(|(ep, drive, shard_key, shard_buf, shard_cond)| {
-          (ep, async move { drive.put(&shard_key, &shard_buf, shard_cond).await })
+          (ep, async move {
+            drive.put(&shard_key, &shard_buf, shard_cond).await
+          })
         }),
       |ep, elapsed| self.record_drive_ok(ep, elapsed),
       |ep| self.record_drive_err(ep),
+      |ep| self.record_drive_slow(ep),
     )
     .await;
 

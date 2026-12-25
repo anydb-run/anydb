@@ -461,20 +461,22 @@ fn cache_hits_and_cdc_precise_invalidation() {
     cfg.soa.minimum = 42;
     service.reload_config(cfg).expect("reload");
     assert_eq!(service.cfg().soa.minimum, 42);
-    assert!(
-      service
-        .reload_config(DnsServerConfig {
-          max_udp_payload: 64,
-          ..DnsServerConfig::default()
-        })
-        .is_err()
-    );
+    assert!(matches!(
+      service.reload_config(DnsServerConfig {
+        max_udp_payload: 64,
+        ..DnsServerConfig::default()
+      }),
+      Err(anydb_dns_server::Error::Config(_))
+    ));
   });
 }
 
 #[test]
 fn dynamic_spf_mx_dkim_and_fcrdns() {
-  assert_eq!(DnsServerModule.static_schema_li().len(), DNS_SCHEMA_LI.len());
+  assert_eq!(
+    DnsServerModule.static_schema_li().len(),
+    DNS_SCHEMA_LI.len()
+  );
   block_on(async {
     const MAIL_DOMAIN_SCHEMA: TableSchema = TestMailDomainRow::SCHEMA;
     const DKIM_KEY_SCHEMA: TableSchema = TestDkimKeyRow::SCHEMA;

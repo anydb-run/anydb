@@ -91,7 +91,6 @@ pub use operator::{
 #[doc(hidden)]
 pub use operator::{
   FlatHashTable, RecursiveRun, RemoteJoinConfig, recursive_row_work_mem_byte_for_test,
-  setop_row_li_byte, setop_writer_budget,
 };
 pub use runtime_filter::{
   BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,

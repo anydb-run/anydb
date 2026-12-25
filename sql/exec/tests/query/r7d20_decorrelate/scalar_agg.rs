@@ -1,13 +1,24 @@
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+};
+
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_exec::{DataRow, Error as ExecError, ExecContext, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode};
-use anydb_plan::{AggFunc, AggItem, AggregateNode, OuterRef, OutputCol, PlanIr, PlanNode, ProjectItem, Slot, SubqueryKind, SubqueryRef};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_plan::{
+  AggFunc, AggItem, AggregateNode, OuterRef, OutputCol, PlanIr, PlanNode, ProjectItem, Slot,
+  SubqueryKind, SubqueryRef,
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
-use std::{cell::Cell, cell::RefCell, error, rc::Rc};
 
-use super::{TestResult, OUTER_TABLE_ID, INNER_TABLE_ID, int, ty, TableSpec, TestLeaf, push_scan, drain_exec, QuantifiedPlanSpec, compile_quantified_plan};
+use super::{
+  INNER_TABLE_ID, OUTER_TABLE_ID, QuantifiedPlanSpec, TableSpec, TestLeaf, TestResult,
+  compile_quantified_plan, drain_exec, int, push_scan, ty,
+};
 
 #[test]
 fn correlated_scalar_agg_handles_count_sum_having_group_by_and_outer_proj() -> TestResult {
@@ -542,9 +553,7 @@ fn correlated_scalar_agg_enforces_work_mem_for_group_state() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let outer_rows = vec![vec![int(1), int(1)]];
-    let inner_rows: Vec<DataRow> = (1..=80_i64)
-      .map(|key| vec![int(key), int(key)])
-      .collect();
+    let inner_rows: Vec<DataRow> = (1..=80_i64).map(|key| vec![int(key), int(key)]).collect();
     let mut plan = PlanIr::default();
     let o_scan = push_scan(&mut plan, OUTER_TABLE_ID, 2)?;
     let i_scan = push_scan(&mut plan, INNER_TABLE_ID, 2)?;
@@ -632,7 +641,8 @@ fn correlated_scalar_agg_enforces_work_mem_for_group_state() -> TestResult {
     }));
     let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64);
     let err = loop {
       match exec.next_chunk(&mut ctx).await {
         Ok(Some(_)) => continue,

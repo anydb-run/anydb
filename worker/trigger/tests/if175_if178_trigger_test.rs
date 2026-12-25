@@ -7,7 +7,9 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_type::{EngineId, NodeId, TenantId};
-use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome, WorkerResult};
+use anydb_spi_worker::{
+  ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome, WorkerResult,
+};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, TriggerDispatcher, TriggerOutbox, WorkerInvoker,
 };
@@ -120,7 +122,13 @@ async fn if175_thousand_tenants_bounded_poll_and_lazy_decode() {
 
   let got: Vec<(u64, u64, u64)> = polled
     .iter()
-    .map(|item| (item.next_attempt_ms, item.event.event_id, item.event.origin_tenant_id.get()))
+    .map(|item| {
+      (
+        item.next_attempt_ms,
+        item.event.event_id,
+        item.event.origin_tenant_id.get(),
+      )
+    })
     .collect();
   assert_eq!(got, expected);
 }
@@ -146,7 +154,13 @@ async fn if175_handoff_stops_old_node_from_polling_or_claiming() {
   kv.set_owner(NodeId::new(2));
   kv.set_epoch(2);
 
-  assert!(old_outbox.poll_ready(1_000, 16).await.expect("old poll").is_empty());
+  assert!(
+    old_outbox
+      .poll_ready(1_000, 16)
+      .await
+      .expect("old poll")
+      .is_empty()
+  );
   assert_eq!(old_outbox.next_due_ms().await.expect("old due"), None);
   assert!(
     old_outbox
@@ -192,12 +206,21 @@ async fn if178_dispatch_once_isolates_causal_context_and_coalesces_matching() {
         make_item(7, 2, 1000, 200, 2, 1002),
       )
     };
-    let same_as_a = make_item(7, 3, 1000, a.event.trace_id, a.event.hop_depth, a.event.ts.physical_ms);
+    let same_as_a = make_item(
+      7,
+      3,
+      1000,
+      a.event.trace_id,
+      a.event.hop_depth,
+      a.event.ts.physical_ms,
+    );
 
     let mut txn = kv.begin(None).await.expect("begin");
     outbox.enqueue_in_txn(&mut txn, &a).expect("enqueue a");
     outbox.enqueue_in_txn(&mut txn, &b).expect("enqueue b");
-    outbox.enqueue_in_txn(&mut txn, &same_as_a).expect("enqueue same_as_a");
+    outbox
+      .enqueue_in_txn(&mut txn, &same_as_a)
+      .expect("enqueue same_as_a");
     txn
       .commit(&[kv.shard_fence(b"outbox").expect("fence")], None)
       .await
@@ -212,13 +235,28 @@ async fn if178_dispatch_once_isolates_causal_context_and_coalesces_matching() {
     assert_eq!(
       recorded[0],
       vec![
-        (1, a.event.trace_id, a.event.hop_depth, a.event.ts.physical_ms),
-        (3, a.event.trace_id, a.event.hop_depth, a.event.ts.physical_ms),
+        (
+          1,
+          a.event.trace_id,
+          a.event.hop_depth,
+          a.event.ts.physical_ms
+        ),
+        (
+          3,
+          a.event.trace_id,
+          a.event.hop_depth,
+          a.event.ts.physical_ms
+        ),
       ]
     );
     assert_eq!(
       recorded[1],
-      vec![(2, b.event.trace_id, b.event.hop_depth, b.event.ts.physical_ms)]
+      vec![(
+        2,
+        b.event.trace_id,
+        b.event.hop_depth,
+        b.event.ts.physical_ms
+      )]
     );
   }
 }
@@ -409,7 +447,10 @@ impl KvStore for MultiOwnerKvStore {
     end: &[u8],
     deadline: Option<anydb_spi_type::DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(
@@ -452,8 +493,20 @@ async fn if175_owner_node_filtering_and_heap_limit_truncation_order() {
   assert_eq!(outbox_n1.next_due_ms().await.expect("due n1"), Some(1020));
   assert_eq!(outbox_n2.next_due_ms().await.expect("due n2"), Some(1010));
   // Node 1 cannot claim Node 2's odd tenant item.
-  assert!(outbox_n1.claim(&n2_items[0], 5000, 5000).await.expect("cross claim").is_none());
-  assert!(outbox_n1.claim(&n1_items[0], 5000, 5000).await.expect("own claim").is_some());
+  assert!(
+    outbox_n1
+      .claim(&n2_items[0], 5000, 5000)
+      .await
+      .expect("cross claim")
+      .is_none()
+  );
+  assert!(
+    outbox_n1
+      .claim(&n1_items[0], 5000, 5000)
+      .await
+      .expect("own claim")
+      .is_some()
+  );
 
   // 2. BinaryHeap truncation across > PAGE_SIZE (4096) rows and (next_attempt_ms, event_id, tenant_id) ties.
   let kv2 = MemKvStore::new();

@@ -23,9 +23,9 @@ use std::{
 };
 
 use anydb_base::{PgDiag, TimeoutBudget};
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 /// Version string the embedded engine reports through `SHOW server_version`.

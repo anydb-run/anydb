@@ -14,17 +14,17 @@ use std::{collections::BTreeMap, rc::Rc};
 use anydb_base::{OrgId, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup, cdc_feed::BackgroundCdcFeed,
+};
+use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
+use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
 use anydb_spi_kv::{
   KeyRange, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
   WriteOp,
 };
 use anydb_spi_sql::ChangeOp;
 use anydb_spi_type::EngineId;
-use anydb_pg_engine::{
-  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup, cdc_feed::BackgroundCdcFeed,
-};
-use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
-use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
@@ -337,7 +337,10 @@ fn conditional_writes_reject_stale_preconditions() -> TestResult {
 
     let mut dup = store.begin(None).await?;
     dup.put_cond(key.to_vec(), b"dup".to_vec(), WriteCond::IfAbsent)?;
-    assert!(matches!(dup.commit(&[fence], None).await, Err(KvErr::AlreadyExists)));
+    assert!(matches!(
+      dup.commit(&[fence], None).await,
+      Err(KvErr::AlreadyExists)
+    ));
     assert_eq!(store.get(key, None, None).await?, Some(b"value".to_vec()));
     Ok::<(), VerifyError>(())
   })?;

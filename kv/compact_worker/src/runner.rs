@@ -10,22 +10,17 @@ use core::{
 use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
-use anydb_spi_compact::{
-  CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
-};
-use anydb_spi_obj::{CodecKind, ListCursor, ListPageReq, ObjErr, ObjStore, PutCond};
-use hio::{Either, JoinHandle, select, spawn_local, time::{sleep, try_now_ms}};
+use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, CompactionJob};
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjStore};
+use hio::{Either, JoinHandle, select, spawn_local, time::sleep};
 use hio_sync::Notify;
 use sd_reload::DrainGate;
 
-use crate::sst::{CompactStreamOut, StreamCtx, sst_obj_key, stream_compact_sst};
+use crate::runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_mono_ms};
 
 const PROBE_PREFIX: &str = "compactions/";
-const MAX_OUT_ID_RETRY: usize = 64;
 const MAX_BACKOFF_MS: u64 = 5_000;
 const LIST_PAGE_LIMIT: usize = 256;
-const CAS_RETRY_LIMIT: u32 = 16;
-const MARK_COMPACTED_RETRY_LIMIT: u32 = 32;
 const RECLAIM_RETRY_LIMIT: u32 = 8;
 
 /// Configuration for the shared multi-scope async compaction worker loop.
@@ -55,19 +50,6 @@ struct ExecTask<O> {
   heartbeat_ms: u64,
   bottommost_level: u8,
   released: Rc<Cell<bool>>,
-}
-
-fn now_mono_ms() -> CompactResult<u64> {
-  try_now_ms()
-    .map_err(|_| CompactErr::Internal("hio runtime monotonic clock unavailable".into()))
-}
-
-#[inline]
-fn job_now_ms(clock_override: Option<u64>) -> CompactResult<u64> {
-  match clock_override {
-    Some(ms) => Ok(ms),
-    None => now_mono_ms(),
-  }
 }
 
 async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
@@ -108,334 +90,6 @@ pub async fn discover_scope_li<O: ObjStore>(obj: &O) -> CompactResult<Vec<String
     cursor = Some(next);
   }
   Ok(scope_set.into_iter().collect())
-}
-
-async fn next_output_sst_id<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-) -> CompactResult<u64> {
-  let mut max_id = 0_u64;
-  for id in &job.input_sst_li {
-    max_id = max_id.max(id.0);
-  }
-  for id in &job.output_sst_li {
-    max_id = max_id.max(id.0);
-  }
-  store.alloc_output_sst_id(max_id.saturating_add(1)).await
-}
-
-async fn mark_compacted_cas<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  worker_id: &str,
-  output_sst_li: Vec<SstId>,
-  opts: &JobExecOpts<'_>,
-) -> CompactResult<()> {
-  let limit = if opts.retry_cas {
-    MARK_COMPACTED_RETRY_LIMIT
-  } else {
-    1
-  };
-  for attempt in 0..limit {
-    let ts = job_now_ms(opts.clock_override)?;
-    match store
-      .mark_compacted(job.id, worker_id, job.epoch, output_sst_li.clone(), ts)
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if opts.retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
-    }
-  }
-  Err(CompactErr::CasConflict)
-}
-
-async fn heartbeat_cas<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  worker_id: &str,
-  progress: CompactProgress,
-  retry_cas: bool,
-) -> CompactResult<()> {
-  let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
-  for attempt in 0..limit {
-    match store
-      .heartbeat_job(job.id, worker_id, job.epoch, progress.clone())
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
-    }
-  }
-  Err(CompactErr::CasConflict)
-}
-
-async fn fail_job<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  worker_id: &str,
-  reason: &str,
-  clock_override: Option<u64>,
-  retry_cas: bool,
-) -> CompactResult<()> {
-  let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
-  for attempt in 0..limit {
-    let ts = job_now_ms(clock_override).unwrap_or(0);
-    match store
-      .mark_failed(job.id, worker_id, job.epoch, reason, ts)
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
-    }
-  }
-  Err(CompactErr::CasConflict)
-}
-
-pub(crate) struct JobExecOpts<'a> {
-  pub(crate) bottommost_level: u8,
-  pub(crate) heartbeat_ms: u64,
-  pub(crate) explicit_out_id: Option<u64>,
-  pub(crate) clock_override: Option<u64>,
-  pub(crate) released: Option<&'a Cell<bool>>,
-  pub(crate) retry_cas: bool,
-}
-
-#[inline]
-fn is_released(released: Option<&Cell<bool>>) -> bool {
-  released.is_some_and(Cell::get)
-}
-
-/// Shared single execution path for claimed compaction jobs (used by both
-/// [`crate::CompactionWorker`] and [`run_worker_loop`]).
-pub(crate) async fn execute_one_job<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  worker_id: &str,
-  opts: &JobExecOpts<'_>,
-) -> CompactResult<Option<(SstId, usize)>> {
-  if is_released(opts.released) {
-    return Ok(None);
-  }
-  let scope = store.scope();
-  let stream_ctx = StreamCtx {
-    job,
-    worker_id,
-    bottommost_level: opts.bottommost_level,
-    heartbeat_ms: opts.heartbeat_ms,
-    clock_override: opts.clock_override,
-    released: opts.released,
-    retry_cas: opts.retry_cas,
-  };
-  let (payload, entry_cnt) = match stream_compact_sst(store, &stream_ctx).await {
-    Ok(None) => return Ok(None),
-    Ok(Some(CompactStreamOut::Empty)) => {
-      if let Err(err) = mark_compacted_cas(store, job, worker_id, Vec::new(), opts).await {
-        if !is_released(opts.released) {
-          let _ = fail_job(
-            store,
-            job,
-            worker_id,
-            &err.to_string(),
-            opts.clock_override,
-            opts.retry_cas,
-          )
-          .await;
-        }
-        return Err(err);
-      }
-      return Ok(Some((SstId(0), 0)));
-    }
-    Ok(Some(CompactStreamOut::Built { bytes, entry_cnt })) => (bytes, entry_cnt),
-    Err(err) => {
-      if !is_released(opts.released) {
-        let _ = fail_job(
-          store,
-          job,
-          worker_id,
-          &err.to_string(),
-          opts.clock_override,
-          opts.retry_cas,
-        )
-        .await;
-      }
-      return Err(err);
-    }
-  };
-
-  let out_id = match opts.explicit_out_id {
-    Some(id) => {
-      let id = SstId(id);
-      let out_key = match sst_obj_key(scope, id) {
-        Ok(k) => k,
-        Err(err) => {
-          let _ = fail_job(
-            store,
-            job,
-            worker_id,
-            &err.to_string(),
-            opts.clock_override,
-            opts.retry_cas,
-          )
-          .await;
-          return Err(err);
-        }
-      };
-      store
-        .inner()
-        .put(
-          &out_key,
-          &payload,
-          PutCond::if_absent().with_codec(CodecKind::Raw),
-        )
-        .await
-        .map_err(map_obj_err)?;
-      id
-    }
-    None => {
-      if is_released(opts.released) {
-        return Ok(None);
-      }
-
-      let mut candidate_id = match next_output_sst_id(store, job).await {
-        Ok(id) => id,
-        Err(err) => {
-          if !is_released(opts.released) {
-            let _ = fail_job(
-              store,
-              job,
-              worker_id,
-              &err.to_string(),
-              opts.clock_override,
-              opts.retry_cas,
-            )
-            .await;
-          }
-          return Err(err);
-        }
-      };
-
-      let mut chosen_id = SstId(candidate_id);
-      let mut put_ok = false;
-      for _ in 0..MAX_OUT_ID_RETRY {
-        if is_released(opts.released) {
-          return Ok(None);
-        }
-        chosen_id = SstId(candidate_id);
-        let out_key = match sst_obj_key(scope, chosen_id) {
-          Ok(k) => k,
-          Err(err) => {
-            let _ = fail_job(
-              store,
-              job,
-              worker_id,
-              &err.to_string(),
-              opts.clock_override,
-              opts.retry_cas,
-            )
-            .await;
-            return Err(err);
-          }
-        };
-        match store
-          .inner()
-          .put(
-            &out_key,
-            &payload,
-            PutCond::if_absent().with_codec(CodecKind::Raw),
-          )
-          .await
-        {
-          Ok(_) => {
-            put_ok = true;
-            break;
-          }
-          Err(ObjErr::AlreadyExists) => {
-            candidate_id = store
-              .alloc_output_sst_id(candidate_id.saturating_add(1))
-              .await?;
-          }
-          Err(err) => {
-            let mapped = map_obj_err(err);
-            if !is_released(opts.released) {
-              let _ = fail_job(
-                store,
-                job,
-                worker_id,
-                &mapped.to_string(),
-                opts.clock_override,
-                opts.retry_cas,
-              )
-              .await;
-            }
-            return Err(mapped);
-          }
-        }
-      }
-      if !put_ok {
-        let err = CompactErr::CasConflict;
-        let _ = fail_job(
-          store,
-          job,
-          worker_id,
-          "output SST id allocation exhausted",
-          opts.clock_override,
-          opts.retry_cas,
-        )
-        .await;
-        return Err(err);
-      }
-      chosen_id
-    }
-  };
-
-  if is_released(opts.released) {
-    return Ok(None);
-  }
-
-  let final_ts = job_now_ms(opts.clock_override)?;
-  if opts.explicit_out_id.is_some() {
-    heartbeat_cas(
-      store,
-      job,
-      worker_id,
-      CompactProgress {
-        job_id: job.id,
-        processed_byte: payload.len() as u64,
-        total_byte: payload.len() as u64,
-        output_sst_li: vec![out_id],
-        updated_ms: final_ts,
-      },
-      opts.retry_cas,
-    )
-    .await?;
-  }
-
-  if let Err(err) = mark_compacted_cas(store, job, worker_id, vec![out_id], opts).await
-  {
-    if !is_released(opts.released) {
-      let _ = fail_job(
-        store,
-        job,
-        worker_id,
-        &err.to_string(),
-        opts.clock_override,
-        opts.retry_cas,
-      )
-      .await;
-    }
-    return Err(err);
-  }
-
-  Ok(Some((out_id, entry_cnt)))
 }
 
 async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
@@ -537,11 +191,7 @@ async fn reclaim_scope_leases<O: ObjStore>(
 /// On stop, stops claiming new jobs, waits up to `cfg.shutdown_grace_ms` for active tasks via
 /// [`DrainGate`], and returns remaining `Running` leases owned by `cfg.worker_id` back to
 /// `Submitted` via [`CompactionsStore::release_worker_jobs`].
-pub async fn run_worker_loop<O, S>(
-  obj: O,
-  cfg: &LoopCfg,
-  stop_fut: S,
-) -> CompactResult<S::Output>
+pub async fn run_worker_loop<O, S>(obj: O, cfg: &LoopCfg, stop_fut: S) -> CompactResult<S::Output>
 where
   O: ObjStore + Clone + 'static,
   S: Future,

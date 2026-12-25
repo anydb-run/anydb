@@ -178,7 +178,10 @@ fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
     assert_eq!(outcome.usage.storage_byte_delta, expected);
     assert_eq!(outcome.usage.write_row_cnt, 0);
     assert!(
-      raw.scan(&KeyRange::forward(b"u", b"v", 1), None, None).await?.is_empty(),
+      raw
+        .scan(&KeyRange::forward(b"u", b"v", 1), None, None)
+        .await?
+        .is_empty(),
       "sidecar commit must write zero b'u' owner keys"
     );
     Ok(())

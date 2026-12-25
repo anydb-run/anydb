@@ -1,7 +1,10 @@
 //! Static `EngineAdapterSpi` implementation for the mail engine.
 
+use anydb_spi_tenant::{
+  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, Result,
+  RetireReq,
+};
 use anydb_spi_type::EngineId;
-use anydb_spi_tenant::{CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, Result, RetireReq};
 
 use crate::domain::normalize_domain;
 

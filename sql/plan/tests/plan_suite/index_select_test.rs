@@ -220,8 +220,7 @@ fn expression_and_partial_indexes_match_structural_terms() {
   ];
   let expr_args = [ExprId(0)];
   let expr_raw = encode_expr(&expr_nodes, &expr_args, ExprId(1)).expect("encode expression");
-  let pred_raw =
-    encode_expr(&[ExprNode::Column(1)], &[], ExprId(0)).expect("encode predicate");
+  let pred_raw = encode_expr(&[ExprNode::Column(1)], &[], ExprId(0)).expect("encode predicate");
   let mut idx = index(51, Vec::new());
   idx.expr_raw = Some(expr_raw);
   idx.pred_raw = Some(pred_raw);

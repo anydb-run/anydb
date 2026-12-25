@@ -154,7 +154,10 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     Fut: Future<Output = ObjResult<()>>,
   {
     req.validate()?;
-    let target = self.resolve_for_read(&req.key).await.map_err(ObjErr::from)?;
+    let target = self
+      .resolve_for_read(&req.key)
+      .await
+      .map_err(ObjErr::from)?;
     let (req_start, req_end) = match req.range {
       Some(range) => range.resolve(target.loc.orig_len)?,
       None => (0, target.loc.orig_len),
@@ -168,10 +171,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     }
 
     // Stream raw single-chunk range reads in bounded stripe windows to cap working set.
-    if req.range.is_some()
-      && target.chunks.len() == 1
-      && target.chunks[0].codec == CodecKind::Raw
-    {
+    if req.range.is_some() && target.chunks.len() == 1 && target.chunks[0].codec == CodecKind::Raw {
       let stripe_unit = u64::from(target.codec.profile().stripe_byte.max(1));
       let win_size = (req.chunk_byte as u64)
         .max(stripe_unit)

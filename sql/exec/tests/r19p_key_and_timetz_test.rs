@@ -21,7 +21,10 @@ fn test_spill(tag: &str, work_mem: usize) -> (SpillManager<SpillBackend>, PathBu
   let root = env::temp_dir().join(format!("anydb-r19p-{tag}-{}", process::id()));
   let _ = fs::remove_dir_all(&root);
   fs::create_dir_all(&root).expect("create spill dir");
-  let manager = SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(root.clone())), work_mem);
+  let manager = SpillManager::new(
+    SpillBackend::Hio(HioSpillDevice::new(root.clone())),
+    work_mem,
+  );
   (manager, root)
 }
 
@@ -322,8 +325,13 @@ fn r19p1_interval_and_array_canonical_dedup_and_group() -> TestResult {
         micro: DAY_MICRO,
       }])],
     ];
-    let mut iv_arr_agg =
-      count_agg_exec(vec![SqlType::IntervalArray], iv_arr_rows, vec![0], None, None);
+    let mut iv_arr_agg = count_agg_exec(
+      vec![SqlType::IntervalArray],
+      iv_arr_rows,
+      vec![0],
+      None,
+      None,
+    );
     assert_eq!(group_counts(collect(&mut iv_arr_agg).await?), vec![2]);
 
     let jb_arr_rows = vec![

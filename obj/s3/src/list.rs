@@ -8,8 +8,8 @@ use ihash::HashSet;
 use crate::{
   error::{Error, Result},
   key::{
-    OBJ_OBJECT_CURRENT, ObjKey, bucket_object_range, decode_obj_key, is_in_sub,
-    object_current_key, object_prefix_bounds,
+    OBJ_OBJECT_CURRENT, ObjKey, bucket_object_range, decode_obj_key, is_in_sub, object_current_key,
+    object_prefix_bounds,
   },
 };
 

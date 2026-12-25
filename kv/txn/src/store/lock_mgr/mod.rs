@@ -11,11 +11,11 @@ use anydb_spi_kv::{KvErr, KvResult, LockMode, LockWaitPolicy};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_exec::{Deadline, timeout_at, try_now_ms};
 
-use self::deadlock::{
-  PessLockInner, WaitEntry, can_acquire_now, collect_wakers_for_key, holders_conflict,
-};
-use self::wait::{LockWaitFut, wake_all};
 pub use self::wait::{PessBatchGuard, PessWaiterGuard};
+use self::{
+  deadlock::{PessLockInner, WaitEntry, can_acquire_now, collect_wakers_for_key, holders_conflict},
+  wait::{LockWaitFut, wake_all},
+};
 use super::{check_deadline, deadline_to_ns};
 
 /// Clock source driving pessimistic lock lease expiration.
@@ -385,7 +385,10 @@ impl PessLockMgr {
 
   /// Releases all held locks owned by `txn_id` on `shard` and wakes next eligible waiters.
   pub fn release_txn_shard(&self, shard: ShardId, txn_id: u64) {
-    let wakers = self.inner.borrow_mut().release_txn_shard_inner(shard, txn_id);
+    let wakers = self
+      .inner
+      .borrow_mut()
+      .release_txn_shard_inner(shard, txn_id);
     wake_all(wakers);
   }
 

@@ -52,7 +52,10 @@ fn next_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-if152-107-{tag}-{}-{nonce}-{seq}", process::id()));
+  let dir = env::temp_dir().join(format!(
+    "anydb-if152-107-{tag}-{}-{nonce}-{seq}",
+    process::id()
+  ));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
   dir
@@ -369,7 +372,10 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
     Duration::from_secs(2),
     2,
   ));
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()),
+  );
   let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), Rc::clone(&wall_ms));
 
   let tgts_right = client.scan_targets(b"pa", b"pm", 10_000).unwrap();
@@ -577,7 +583,10 @@ async fn t03_remote_txn_scan_bounded_pagination_and_early_stop() {
     Duration::from_secs(2),
     2,
   ));
-  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()),
+  );
   let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), Rc::clone(&wall_ms));
 
   let mut oracle = BTreeMap::new();
@@ -663,7 +672,10 @@ async fn t03_remote_txn_scan_bounded_pagination_and_early_stop() {
           .collect()
       };
       let got: Vec<KvEntry> = page.into_iter().map(|p| (p.key, p.val)).collect();
-      assert_eq!(got, want, "remote scan mismatch reverse={reverse} limit={limit}");
+      assert_eq!(
+        got, want,
+        "remote scan mismatch reverse={reverse} limit={limit}"
+      );
       assert_eq!(has_more, limit > 0 && oracle.len() > limit);
     }
   }

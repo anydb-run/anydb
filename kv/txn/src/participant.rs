@@ -183,7 +183,10 @@ async fn latest_mvcc_entry<O: ObjStore, D: FsExtDriver>(
 ) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
   let start = encode_user_prefix(key);
   let end = encode_user_end(key);
-  let rows = engine.scan(&start, &end, false, 1).await.map_err(map_lsm_err)?;
+  let rows = engine
+    .scan(&start, &end, false, 1)
+    .await
+    .map_err(map_lsm_err)?;
   let Some((raw_k, raw_v)) = rows.into_iter().next() else {
     return Ok(None);
   };

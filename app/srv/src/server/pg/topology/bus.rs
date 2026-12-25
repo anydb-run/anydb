@@ -7,7 +7,7 @@ use hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc};
 use super::cancel::{CancelPlan, WorkerCancel};
 use crate::{
   error::{Error, Result},
-  reload::UnpinnedReexecClient,
+  reload::{DrainRx, DrainTx, UnpinnedReexecClient, drain_bus},
   server::{
     bootstrap::{StatRx, StatTx, StopRx, StopTx, stat_bus, stop_bus},
     pg::worker::PeerDbBus,
@@ -66,6 +66,8 @@ pub(super) struct WorkerRoute {
   pub(super) boot_rx: Option<OneBoolRx>,
   pub(super) ready_tx: Option<OneBoolTx>,
   pub(super) ready_rx_li: Vec<OneBoolRx>,
+  pub(super) drain_tx_li: Vec<DrainTx>,
+  pub(super) drain_rx: Option<DrainRx>,
   pub(super) reexec: Option<UnpinnedReexecClient>,
 }
 
@@ -85,6 +87,8 @@ pub(super) struct CoreBuses {
   pub(super) boot_rx_slots: Vec<SlotRx<OneBoolRx>>,
   pub(super) ready_tx_slots: Vec<SlotRx<OneBoolTx>>,
   pub(super) ready_rx_slot: SlotRx<Vec<OneBoolRx>>,
+  pub(super) drain_tx_slot: SlotRx<Vec<DrainTx>>,
+  pub(super) drain_rx_slots: Vec<SlotRx<DrainRx>>,
   pub(super) infra_stop_slot: SlotRx<CloseHandle<mpmc::Null>>,
   pub(super) infra_stop_rx: MAsyncRx<mpmc::Null>,
   pub(super) worker_exit_slots: Vec<SlotRx<RingSignalTx>>,
@@ -95,11 +99,7 @@ pub(super) struct CoreBuses {
 
 impl CoreBuses {
   /// Allocates all topology buses sized for `worker_cnt` SQL workers and `total_cores` total cores.
-  pub(super) fn new(
-    worker_cnt: usize,
-    total_cores: usize,
-    mut plan: CancelPlan,
-  ) -> Result<Self> {
+  pub(super) fn new(worker_cnt: usize, total_cores: usize, mut plan: CancelPlan) -> Result<Self> {
     let mut cancel_recv_li = Vec::with_capacity(worker_cnt);
     for local in 0..worker_cnt {
       let (tx, rx) = mpmc::one_async::<WorkerCancel>();
@@ -154,6 +154,12 @@ impl CoreBuses {
     }
     let boot_tx_slot = slot_one(boot_tx_li)?;
     let ready_rx_slot = slot_one(ready_rx_li)?;
+    let (drain_tx_li, drain_rx_raw) = drain_bus(sibling_cnt);
+    let mut drain_rx_slots = Vec::with_capacity(sibling_cnt);
+    for rx in drain_rx_raw {
+      drain_rx_slots.push(slot_one(rx)?);
+    }
+    let drain_tx_slot = slot_one(drain_tx_li)?;
 
     let (infra_stop_tx, infra_stop_rx) = mpmc::null_async();
     let (worker_exit_tx, worker_exit_rx) = mpmc::bounded_async::<()>(worker_cnt.max(1));
@@ -183,6 +189,8 @@ impl CoreBuses {
       boot_rx_slots,
       ready_tx_slots,
       ready_rx_slot,
+      drain_tx_slot,
+      drain_rx_slots,
       infra_stop_slot: slot_one(infra_stop_tx)?,
       infra_stop_rx,
       worker_exit_slots,

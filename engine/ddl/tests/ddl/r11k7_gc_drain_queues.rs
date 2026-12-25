@@ -16,8 +16,8 @@ use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 
 use super::common::{
-  AbortAfterScan, TestCluster, TestError, TestResult, TestStore, TestTxn, abort_token, arm_gc_lease,
-  backend, drain_run,
+  AbortAfterScan, TestCluster, TestError, TestResult, TestStore, TestTxn, abort_token,
+  arm_gc_lease, backend, drain_run,
 };
 
 const PAGE: u64 = 256;
@@ -145,12 +145,7 @@ fn task_key(tag: Tag, task: &GcTask) -> Vec<u8> {
   }
 }
 
-async fn seed(
-  kv: &TestStore,
-  tag: Tag,
-  task_li: &[GcTask],
-  budget: TimeoutBudget,
-) -> TestResult {
+async fn seed(kv: &TestStore, tag: Tag, task_li: &[GcTask], budget: TimeoutBudget) -> TestResult {
   let mut mutation_li = Vec::with_capacity(task_li.len() * 2);
   for task in task_li {
     let key = task_key(tag, task);
@@ -227,7 +222,15 @@ async fn scenario(
   seed(kv, tag, task_li, budget).await?;
   let stamp = arm_gc_lease(kv, kv.codec().id().get()).await?;
   let abort = abort_token();
-  let done = drain(&mut queue, cluster, kv.codec(), kv, (stamp, &abort), bound(bound_ts)).await?;
+  let done = drain(
+    &mut queue,
+    cluster,
+    kv.codec(),
+    kv,
+    (stamp, &abort),
+    bound(bound_ts),
+  )
+  .await?;
   assert_eq!(done, task_li.len());
   assert!(queue.pending_li(kv, budget).await?.is_empty());
   assert_clean(kv, tag, task_li, budget).await
@@ -245,7 +248,15 @@ fn r11k7_empty_page_for_both_queues() -> TestResult {
       let mut queue = GcQueue::new();
       let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
       let abort = abort_token();
-      let done = drain(&mut queue, &cluster, &codec, &kv, (stamp, &abort), bound(1_000)).await?;
+      let done = drain(
+        &mut queue,
+        &cluster,
+        &codec,
+        &kv,
+        (stamp, &abort),
+        bound(1_000),
+      )
+      .await?;
       assert_eq!(done, 0);
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
     }
@@ -329,7 +340,15 @@ fn r11k7_cancel_then_rescan_for_both_queues() -> TestResult {
       assert_eq!(done, PAGE as usize, "cancel must stop after the first page");
       assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
       let abort = abort_token();
-      let done = drain(&mut queue, &cluster, &codec, &kv, (stamp, &abort), bound(1_000)).await?;
+      let done = drain(
+        &mut queue,
+        &cluster,
+        &codec,
+        &kv,
+        (stamp, &abort),
+        bound(1_000),
+      )
+      .await?;
       assert_eq!(done, 1, "rescan must retire the remaining task");
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
       assert_clean(&kv, tag, &task_li, budget).await?;
@@ -355,7 +374,15 @@ fn r11k7_short_scan_pages_do_not_truncate_queue() -> TestResult {
       let abort = abort_token();
       let (short_kv, _) = AbortAfterScan::new(kv.clone(), u32::MAX);
       let short_kv = short_kv.with_scan_cap(1);
-      let done = drain(&mut queue, &cluster, &codec, &short_kv, (stamp, &abort), bound(1_000)).await?;
+      let done = drain(
+        &mut queue,
+        &cluster,
+        &codec,
+        &short_kv,
+        (stamp, &abort),
+        bound(1_000),
+      )
+      .await?;
       assert_eq!(done, task_li.len());
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
       assert_clean(&kv, tag, &task_li, budget).await?;
@@ -380,7 +407,15 @@ fn r11k7_malformed_row_cleanup_differs_by_queue() -> TestResult {
       let mut queue = GcQueue::new();
       let stamp = arm_gc_lease(&kv, keyspace_id).await?;
       let abort = abort_token();
-      let done = drain(&mut queue, &cluster, &codec, &kv, (stamp, &abort), bound(1_000)).await?;
+      let done = drain(
+        &mut queue,
+        &cluster,
+        &codec,
+        &kv,
+        (stamp, &abort),
+        bound(1_000),
+      )
+      .await?;
       assert_eq!(done, 0);
       let catalog = Catalog::new(kv.clone())?;
       let present = catalog.get_raw(&key, budget).await?.is_some();
@@ -421,12 +456,28 @@ fn r11k7_failed_quarantine_retry_stays_retryable() -> TestResult {
       inner: kv.clone(),
       reject: Rc::clone(&reject),
     };
-    let done = drain(&mut queue, &cluster, &codec, &faulty, (stamp, &abort), bound(1_000)).await?;
+    let done = drain(
+      &mut queue,
+      &cluster,
+      &codec,
+      &faulty,
+      (stamp, &abort),
+      bound(1_000),
+    )
+    .await?;
     assert_eq!(done, 0, "a failed quarantine retry must keep the row");
     assert!(cluster.destroy_li().is_empty());
     assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
     reject.set(false);
-    let done = drain(&mut queue, &cluster, &codec, &faulty, (stamp, &abort), bound(1_000)).await?;
+    let done = drain(
+      &mut queue,
+      &cluster,
+      &codec,
+      &faulty,
+      (stamp, &abort),
+      bound(1_000),
+    )
+    .await?;
     assert_eq!(done, 1, "a fixed quarantine retry must retire the task");
     assert_eq!(
       cluster.destroy_li(),
@@ -452,7 +503,15 @@ fn r11k7_unstamped_task_is_rejected_not_routed() -> TestResult {
     let mut queue = GcQueue::new();
     let stamp = arm_gc_lease(&kv, 0).await?;
     let abort = abort_token();
-    let done = drain(&mut queue, &cluster, &codec, &kv, (stamp, &abort), bound(1_000)).await?;
+    let done = drain(
+      &mut queue,
+      &cluster,
+      &codec,
+      &kv,
+      (stamp, &abort),
+      bound(1_000),
+    )
+    .await?;
     assert_eq!(
       done, 0,
       "an unstamped task must not destroy the scan keyspace"
@@ -487,11 +546,24 @@ fn r11k7_unstamped_finalise_and_open_repair_are_rejected() -> TestResult {
 
     let open = task(0, 1, 12, 0);
     let key = gc_task_open_key(open.keyspace_id, open.org_id, open.task_id);
-    commit_mutation_li(&kv, vec![CatalogMutation::put(&key, &open.encode()?)], budget).await?;
+    commit_mutation_li(
+      &kv,
+      vec![CatalogMutation::put(&key, &open.encode()?)],
+      budget,
+    )
+    .await?;
     let mut queue = GcQueue::new();
     let stamp = arm_gc_lease(&kv, 0).await?;
     let abort = abort_token();
-    let done = drain(&mut queue, &cluster, &codec, &kv, (stamp, &abort), bound(1_000)).await?;
+    let done = drain(
+      &mut queue,
+      &cluster,
+      &codec,
+      &kv,
+      (stamp, &abort),
+      bound(1_000),
+    )
+    .await?;
     assert_eq!(done, 0);
     let catalog = Catalog::new(kv.clone())?;
     assert!(

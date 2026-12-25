@@ -280,8 +280,8 @@ impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
       if rls && !rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
         continue;
       }
-      let next = prune_scan_with_params(&self.plan, Some(filter), key_slot, &param_value_li)?
-        .range_li;
+      let next =
+        prune_scan_with_params(&self.plan, Some(filter), key_slot, &param_value_li)?.range_li;
       acc = Some(match acc {
         Some(current) => intersect_list(&current, &next),
         None => next,

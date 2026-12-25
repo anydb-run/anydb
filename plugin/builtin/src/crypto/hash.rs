@@ -13,7 +13,10 @@ use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
 
 use super::datum::datum_raw;
 
-pub(crate) fn fn_digest(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_digest(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [data, algo] = arg_li else {
     return Err(arity_err("digest", arg_li.len()));
   };
@@ -48,7 +51,10 @@ fn hmac_datum<M: KeyInit + Mac>(key: &[u8], data: &[u8]) -> PluginResult<OwnedDa
   Ok(OwnedDatum::Bytea(tag.as_slice().into()))
 }
 
-pub(crate) fn fn_hmac(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_hmac(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [data, key, algo] = arg_li else {
     return Err(arity_err("hmac", arg_li.len()));
   };

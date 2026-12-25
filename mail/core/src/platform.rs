@@ -2,29 +2,28 @@
 
 use core::cell::RefCell;
 use std::{
-  borrow::Cow,
   rc::Rc,
   result::Result as StdResult,
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
+use anydb_rel_sys::{GLOBAL_NAME_SCHEMA, schema_to_table_meta as rel_schema_to_table_meta};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowRange,
-  ShardKey, TableMeta, TableSchema, decode_static_row_with,
+  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowRange, ShardKey, TableMeta,
+  TableSchema, decode_static_row_with,
 };
-use anydb_spi_type::{DatabaseId, OrgId, RowScratch, SchemaId, SchemaVer, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use ihash::{HashSet, HashSetExt};
+use mail_auth_core::DkimKeyring;
 
 use crate::{
   error::{Error, Result},
   model::MAIL_SCHEMA_LI,
   model_infra::{MailAllocRow, MailAllocRowKey},
 };
-use mail_auth_core::DkimKeyring;
 
 const DEFAULT_DB_ID: DatabaseId = DatabaseId::new(1);
 const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
@@ -32,39 +31,10 @@ const SCAN_BATCH_SIZE: usize = 256;
 
 /// Converts a static [`TableSchema`] into a mutable [`TableMeta`] descriptor.
 pub fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DEFAULT_DB_ID,
-    schema_id: DEFAULT_SCHEMA_ID,
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
+  let mut meta = rel_schema_to_table_meta(schema);
+  meta.db_id = DEFAULT_DB_ID;
+  meta.schema_id = DEFAULT_SCHEMA_ID;
+  meta
 }
 
 /// Registers all static mail control-plane schemas plus `global_name` (252) on `rel`.

@@ -12,9 +12,7 @@ use smallvec::SmallVec;
 
 use super::{
   tree_arith::{eval_binary_arith, eval_neg},
-  tree_buf::{
-    BatchCol, BatchScratch, EvalVal, ScalarVal, is_bit_set, set_bit_idx,
-  },
+  tree_buf::{BatchCol, BatchScratch, EvalVal, ScalarVal, is_bit_set, set_bit_idx},
   tree_cmp::{eval_cast, eval_cmp, eval_logic_binary, eval_logic_unary},
   tree_extract::{ExtractReq, eval_extract},
   word_len,
@@ -195,12 +193,9 @@ pub(super) fn eval_node<'a, V: ColumnView>(
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
           eval_binary_arith(*op, lv, rv, view.row_len(), policy, scratch)
         }
-        BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => Ok(eval_cmp(*op, lv, rv, view, policy, scratch)),
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+          Ok(eval_cmp(*op, lv, rv, view, policy, scratch))
+        }
         _ => {
           lv.recycle(scratch);
           rv.recycle(scratch);

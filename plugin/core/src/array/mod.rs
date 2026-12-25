@@ -141,7 +141,8 @@ impl SqlArray {
   /// Packs a slice of `&str` values into a flat text array.
   pub fn from_text_slice(val_li: &[&str]) -> PluginResult<OwnedArray> {
     let blob_hint = val_li.iter().map(|val| val.len()).sum();
-    let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, val_li.len(), false, blob_hint)?;
+    let mut builder =
+      SqlArrayBuilder::with_capacity(SqlType::Text, val_li.len(), false, blob_hint)?;
     for val in val_li {
       builder.push_varlen_bytes(val.as_bytes())?;
     }
@@ -212,9 +213,8 @@ impl SqlArrayBuilder {
     if cap == 0 {
       return Self::new_inner(elem_ty, &[], &[], false, 0);
     }
-    let dim_val = i32::try_from(cap).map_err(|_| {
-      plugin_err(SQLSTATE_DATA_EXCEPTION, "array dimension exceeds i32::MAX")
-    })?;
+    let dim_val = i32::try_from(cap)
+      .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "array dimension exceeds i32::MAX"))?;
     Self::new_inner(elem_ty, &[dim_val], &[1], has_null, blob_hint)
   }
 
@@ -412,12 +412,8 @@ impl SqlArrayBuilder {
       (SqlType::Int4, OwnedDatum::Int4(v)) => self.push_fixed_bytes(&v.to_le_bytes()),
       (SqlType::Oid, OwnedDatum::Oid(v)) => self.push_fixed_bytes(&v.to_le_bytes()),
       (SqlType::Int8, OwnedDatum::Int8(v)) => self.push_fixed_bytes(&v.to_le_bytes()),
-      (SqlType::Float4, OwnedDatum::Float4(v)) => {
-        self.push_fixed_bytes(&v.to_bits().to_le_bytes())
-      }
-      (SqlType::Float8, OwnedDatum::Float8(v)) => {
-        self.push_fixed_bytes(&v.to_bits().to_le_bytes())
-      }
+      (SqlType::Float4, OwnedDatum::Float4(v)) => self.push_fixed_bytes(&v.to_bits().to_le_bytes()),
+      (SqlType::Float8, OwnedDatum::Float8(v)) => self.push_fixed_bytes(&v.to_bits().to_le_bytes()),
       (SqlType::Date, OwnedDatum::Date(v)) => self.push_fixed_bytes(&v.to_le_bytes()),
       (SqlType::Time, OwnedDatum::Time(v)) => self.push_fixed_bytes(&v.to_le_bytes()),
       (SqlType::Timestamp | SqlType::TimestampTz, OwnedDatum::Timestamp(v)) => {
@@ -617,7 +613,11 @@ impl<'a> SqlArrayRef<'a> {
     if idx >= self.len || (self.flag & FLAG_HAS_NULL) == 0 {
       return false;
     }
-    let byte = self.raw.get(self.null_offset + (idx >> 3)).copied().unwrap_or(0);
+    let byte = self
+      .raw
+      .get(self.null_offset + (idx >> 3))
+      .copied()
+      .unwrap_or(0);
     (byte & (1 << (idx & 7))) == 0
   }
 
@@ -628,7 +628,9 @@ impl<'a> SqlArrayRef<'a> {
       return None;
     }
     if (self.flag & FLAG_FIXED) != 0 {
-      let start = self.payload_offset.checked_add(idx.checked_mul(self.elem_width)?)?;
+      let start = self
+        .payload_offset
+        .checked_add(idx.checked_mul(self.elem_width)?)?;
       let end = start.checked_add(self.elem_width)?;
       self.raw.get(start..end)
     } else {

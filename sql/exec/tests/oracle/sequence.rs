@@ -174,10 +174,12 @@ async fn run_with_state<L: LeafBuilder<ScopedMemKvStore> + 'static>(
   state: SequenceCell,
   ctx: &mut ExecContext<OracleDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
-  let mut exec =
-    Compiler::<OracleDialect, NoSysView, L, ScopedMemKvStore>::new(plan, Rc::new(RefCell::new(leaf)))
-      .with_sequence_state(state)
-      .build_root()?;
+  let mut exec = Compiler::<OracleDialect, NoSysView, L, ScopedMemKvStore>::new(
+    plan,
+    Rc::new(RefCell::new(leaf)),
+  )
+  .with_sequence_state(state)
+  .build_root()?;
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
     out.extend(chunk.row_iter());
@@ -190,9 +192,11 @@ async fn run<L: LeafBuilder<ScopedMemKvStore> + 'static>(
   leaf: L,
   ctx: &mut ExecContext<OracleDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
-  let mut exec =
-    Compiler::<OracleDialect, NoSysView, L, ScopedMemKvStore>::new(plan, Rc::new(RefCell::new(leaf)))
-      .build_root()?;
+  let mut exec = Compiler::<OracleDialect, NoSysView, L, ScopedMemKvStore>::new(
+    plan,
+    Rc::new(RefCell::new(leaf)),
+  )
+  .build_root()?;
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
     out.extend(chunk.row_iter());

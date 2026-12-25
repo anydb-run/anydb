@@ -10,8 +10,8 @@ use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, EnumTypeMeta, FkAction, FkMatch, IndexMeta, TableMeta,
 };
-use anydb_spi_plugin::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_expr::ColumnHint;
+use anydb_spi_plugin::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_sql_dialect::{NoSysView, SysViewProviderSpi};
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;

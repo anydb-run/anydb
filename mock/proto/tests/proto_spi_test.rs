@@ -247,7 +247,10 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
     1
   );
   assert_eq!(emitter.error_li().len(), err_cnt_before + 1);
-  assert_eq!(emitter.error_li()[err_cnt_before].max_depth, DEFAULT_MAX_DEPTH);
+  assert_eq!(
+    emitter.error_li()[err_cnt_before].max_depth,
+    DEFAULT_MAX_DEPTH
+  );
 
   let above_hard = TriggerCtx {
     trace_id: 1,
@@ -273,12 +276,7 @@ fn proto_conformance_suite_passes() {
   let tenant = TenantId::new(13).expect("non-zero tenant");
   let mut txn_emitter = MockEventEmit::new();
   let absent_tenant = TenantId::new(14).expect("non-zero tenant");
-  txn_emitter.add_rule(
-    tenant,
-    EngineId::S3,
-    false,
-    MockTriggerRule::new(tenant, 0),
-  );
+  txn_emitter.add_rule(tenant, EngineId::S3, false, MockTriggerRule::new(tenant, 0));
   let mut sink = MockEventTxnSink::new();
   let sample_input = EventInput {
     engine_id: EngineId::S3,
@@ -286,8 +284,14 @@ fn proto_conformance_suite_passes() {
     event_kind: "put_object".to_owned(),
     payload: Vec::new(),
   };
-  conformance::check_event_emit_spi(&txn_emitter, &mut sink, tenant, absent_tenant, &sample_input)
-    .expect("transactional event emit spi conformance");
+  conformance::check_event_emit_spi(
+    &txn_emitter,
+    &mut sink,
+    tenant,
+    absent_tenant,
+    &sample_input,
+  )
+  .expect("transactional event emit spi conformance");
   assert_eq!(sink.put_li().len(), 3);
 }
 
@@ -296,22 +300,24 @@ fn check_server_module_set_rejects_engine_port_and_table_conflicts() {
   let pg_mod = MockModule::<0>::new("pg", 5432, PG_SCHEMA_LI);
   let dup_engine = MockModule::<0>::new("pg_dup", 5433, &[]);
   let dup_chain = EmptyModule.chain(pg_mod).chain(dup_engine);
-  assert!(
-    conformance::check_server_module_set(&dup_chain, EngineId::PG, EngineId::S3, 2, 1)
-      .is_err()
+  assert_eq!(
+    conformance::check_server_module_set(&dup_chain, EngineId::PG, EngineId::S3, 2, 1).unwrap_err(),
+    Box::from("duplicate EngineId detected in ServerModuleSet")
   );
 
   let dup_port_mod = MockModule::<3>::new("valkey_dup_port", 5432, &[]);
   let port_chain = EmptyModule.chain(pg_mod).chain(dup_port_mod);
-  assert!(
+  assert_eq!(
     conformance::check_server_module_set(&port_chain, EngineId::PG, EngineId::S3, 2, 1)
-      .is_err()
+      .unwrap_err(),
+    Box::from("duplicate default_port detected in ServerModuleSet")
   );
 
   let dup_table_mod = MockModule::<3>::new("valkey_dup_table", 6379, PG_SCHEMA_LI);
   let table_chain = EmptyModule.chain(pg_mod).chain(dup_table_mod);
-  assert!(
+  assert_eq!(
     conformance::check_server_module_set(&table_chain, EngineId::PG, EngineId::S3, 2, 2)
-      .is_err()
+      .unwrap_err(),
+    Box::from("duplicate static TableId detected in ServerModuleSet")
   );
 }

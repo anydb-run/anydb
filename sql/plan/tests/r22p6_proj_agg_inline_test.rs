@@ -7,7 +7,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, Error, ExprTy, ParamInfo, PlanId, PlanIr, PlanNode,
   ProjectItem, ScanNode, Slot, SortKey,
   opt::{
-    LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter,
+    LocalExec, PartialAggKind, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx,
     analyze_aggregate,
   },
 };
@@ -124,7 +124,11 @@ fn q1_shape_over_remapped_project_pushes_partial_agg() -> Result<(), Error> {
   let s_price = plan.push_expr(ExprNode::Column(4), ty(SqlType::Numeric))?;
   let s_disc = plan.push_expr(ExprNode::Column(5), ty(SqlType::Numeric))?;
   let s_tax = plan.push_expr(ExprNode::Column(6), ty(SqlType::Numeric))?;
-  let proj = push_project(&mut plan, filter, &[s_flag, s_status, s_qty, s_price, s_disc, s_tax])?;
+  let proj = push_project(
+    &mut plan,
+    filter,
+    &[s_flag, s_status, s_qty, s_price, s_disc, s_tax],
+  )?;
 
   let p_flag = plan.push_expr(ExprNode::Column(0), ty(SqlType::Text))?;
   let p_status = plan.push_expr(ExprNode::Column(1), ty(SqlType::Text))?;
@@ -134,9 +138,21 @@ fn q1_shape_over_remapped_project_pushes_partial_agg() -> Result<(), Error> {
   let p_tax = plan.push_expr(ExprNode::Column(5), ty(SqlType::Numeric))?;
   let one = plan.push_expr(ExprNode::Int4(1), ty(SqlType::Int4))?;
   let one_minus_disc = push_bin(&mut plan, BinaryOp::Sub, one, p_disc, SqlType::Numeric)?;
-  let disc_price = push_bin(&mut plan, BinaryOp::Mul, p_price, one_minus_disc, SqlType::Numeric)?;
+  let disc_price = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    p_price,
+    one_minus_disc,
+    SqlType::Numeric,
+  )?;
   let one_plus_tax = push_bin(&mut plan, BinaryOp::Add, one, p_tax, SqlType::Numeric)?;
-  let charge = push_bin(&mut plan, BinaryOp::Mul, disc_price, one_plus_tax, SqlType::Numeric)?;
+  let charge = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    disc_price,
+    one_plus_tax,
+    SqlType::Numeric,
+  )?;
 
   let g0 = plan.push_expr_ref(p_flag)?;
   let g1 = plan.push_expr_ref(p_status)?;
@@ -206,9 +222,21 @@ fn q1_shape_with_computed_project_items_pushes_partial_agg() -> Result<(), Error
   let s_tax = plan.push_expr(ExprNode::Column(6), ty(SqlType::Numeric))?;
   let one = plan.push_expr(ExprNode::Int4(1), ty(SqlType::Int4))?;
   let one_minus_disc = push_bin(&mut plan, BinaryOp::Sub, one, s_disc, SqlType::Numeric)?;
-  let disc_price = push_bin(&mut plan, BinaryOp::Mul, s_price, one_minus_disc, SqlType::Numeric)?;
+  let disc_price = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    s_price,
+    one_minus_disc,
+    SqlType::Numeric,
+  )?;
   let one_plus_tax = push_bin(&mut plan, BinaryOp::Add, one, s_tax, SqlType::Numeric)?;
-  let charge = push_bin(&mut plan, BinaryOp::Mul, disc_price, one_plus_tax, SqlType::Numeric)?;
+  let charge = push_bin(
+    &mut plan,
+    BinaryOp::Mul,
+    disc_price,
+    one_plus_tax,
+    SqlType::Numeric,
+  )?;
   let proj = push_project(
     &mut plan,
     scan,
@@ -252,8 +280,16 @@ fn mixed_avg_sum_count_min_max_unifies_partial_kind_in_any_order() -> Result<(),
   let combos: &[Combo] = &[
     (&[AggFunc::Avg], PartialAggKind::Avg, true),
     (&[AggFunc::Avg, AggFunc::Avg], PartialAggKind::Avg, true),
-    (&[AggFunc::Avg, AggFunc::Sum], PartialAggKind::PlainList, true),
-    (&[AggFunc::Sum, AggFunc::Avg], PartialAggKind::PlainList, true),
+    (
+      &[AggFunc::Avg, AggFunc::Sum],
+      PartialAggKind::PlainList,
+      true,
+    ),
+    (
+      &[AggFunc::Sum, AggFunc::Avg],
+      PartialAggKind::PlainList,
+      true,
+    ),
     (
       &[
         AggFunc::Avg,
@@ -276,14 +312,12 @@ fn mixed_avg_sum_count_min_max_unifies_partial_kind_in_any_order() -> Result<(),
     let mut plan = PlanIr::new();
     let scan = push_scan(&mut plan, 1)?;
     let col = plan.push_expr(ExprNode::Column(0), ty(SqlType::Numeric))?;
-    let start =
-      u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
+    let start = u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
     for &func in *funcs {
       let arg = (func != AggFunc::Count).then_some(col);
       push_agg_item(&mut plan, func, arg, false)?;
     }
-    let end =
-      u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
+    let end = u32::try_from(plan.agg_ref_li.len()).map_err(|_| Error::InvalidPlan("overflow"))?;
     let agg_node = AggregateNode {
       input: scan,
       group_li: 0..0,

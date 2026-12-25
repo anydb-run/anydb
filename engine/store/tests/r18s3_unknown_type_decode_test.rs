@@ -41,15 +41,15 @@ fn single_col_table(sql_type: SqlType) -> TableMeta {
 
 #[test]
 fn decode_row_rejects_unmapped_sql_types_explicitly() -> TestResult {
-  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  );
   let raw = encode_row(
     &[(ColId::new(1), OwnedDatum::Bytea(b"payload".to_vec().into()))],
     aad,
   )?;
-  for sql_type in [
-    SqlType::Point,
-    SqlType::PgSnapshot,
-  ] {
+  for sql_type in [SqlType::Point, SqlType::PgSnapshot] {
     let meta = single_col_table(sql_type);
     let err = decode_row(&raw, &[ColId::new(1)], &meta, aad)
       .expect_err("unmapped SqlType must return Unsupported");

@@ -1,11 +1,11 @@
 //! Execution parity for Limit/Top-N pushdown across `UNION ALL` and projects.
 
 use std::{cell::RefCell, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, ExecContext, PhysExec, Result as ExecResult, compile};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem,
   ir::{SortKey, ValuesNode},
@@ -104,14 +104,18 @@ fn build_plan(blocked_project: bool) -> Result<BuiltPlan, Box<dyn error::Error>>
   Ok((plan, root))
 }
 
-fn no_leaf(_plan: &PlanRef<'_>, _id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+fn no_leaf(
+  _plan: &PlanRef<'_>,
+  _id: PlanId,
+) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
   Ok(None)
 }
 
 async fn run(plan: &PlanIr) -> ExecResult<Vec<DataRow>> {
   let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
   let mut exec = compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut rows = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     rows.extend(chunk.row_iter());

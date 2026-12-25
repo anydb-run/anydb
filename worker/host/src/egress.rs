@@ -6,6 +6,8 @@ use std::{
 };
 
 use anydb_spi_worker::{WorkerErr, WorkerResult};
+use hio::dns::{AddrList, AddrQType};
+use hio_exec::timeout;
 
 /// Monotonic deadline shared by every step of one outbound operation.
 #[derive(Debug, Clone, Copy)]
@@ -193,4 +195,54 @@ fn matches_allowlist(host: &str, allow_li: &[Box<str>]) -> bool {
     }
   }
   false
+}
+
+/// Resolves and validates `host` against `egress` within `deadline` before any outbound connect.
+///
+/// Serves as the single DNS resolution and SSRF check entrypoint shared by `fetch` and `connect`.
+pub(crate) async fn approve_egress_host(
+  egress: &EgressPolicy,
+  host: &str,
+  deadline: EgressDeadline,
+) -> WorkerResult<AddrList> {
+  egress.check_host(host)?;
+  let bare = host.trim_start_matches('[').trim_end_matches(']');
+  if let Ok(ip) = bare.parse::<IpAddr>() {
+    egress.check_ip(ip)?;
+    let mut addr_li = AddrList::new();
+    addr_li.push(ip);
+    return Ok(addr_li);
+  }
+  let resolver = hio::current_resolver();
+  let mut addr_li = AddrList::new();
+  let mut last_err = None;
+  for qtype in [AddrQType::A, AddrQType::Aaaa] {
+    let remain = deadline.remaining()?;
+    let out = timeout(remain, resolver.resolve(host, qtype))
+      .await
+      .map_err(|_| WorkerErr::Timeout)?;
+    match out {
+      Ok(found) => {
+        for ip in found {
+          if !addr_li.contains(&ip) {
+            addr_li.push(ip);
+          }
+        }
+        if !addr_li.is_empty() {
+          break;
+        }
+      }
+      Err(err) => last_err = Some(err),
+    }
+  }
+  if addr_li.is_empty() {
+    let msg = last_err
+      .map(|err| err.to_string())
+      .unwrap_or_else(|| String::from("no resolved address"));
+    return Err(WorkerErr::Io(
+      format!("resolve `{host}` failed: {msg}").into(),
+    ));
+  }
+  egress.check_resolved(host, &addr_li)?;
+  Ok(addr_li)
 }

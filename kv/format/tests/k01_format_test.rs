@@ -133,7 +133,10 @@ fn data_block_all_codecs_and_rejections() {
     let mut v1 = raw.clone();
     v1[0..2].copy_from_slice(&1_u16.to_le_bytes());
     patch_block_crc(&mut v1);
-    assert_eq!(DataBlock::decode(&v1).err(), Some(FormatErr::UnsupportedVer(1)));
+    assert_eq!(
+      DataBlock::decode(&v1).err(),
+      Some(FormatErr::UnsupportedVer(1))
+    );
 
     // Unknown codec rejection.
     let mut bad_codec = raw.clone();
@@ -429,9 +432,7 @@ fn chunked_filter_small_omit_levels_shared_prefix_and_uncompressed() {
 
 #[test]
 fn sst_stream_matches_builder_and_manifest_limits() {
-  let mut sb = SstStreamBuilder::new(MIN_BLOCK_SIZE)
-    .with_level(2)
-    .unwrap();
+  let mut sb = SstStreamBuilder::new(MIN_BLOCK_SIZE).with_level(2).unwrap();
   let mut b = SstBuilder::new(MIN_BLOCK_SIZE).with_level(2).unwrap();
   let mut streamed = Vec::new();
   for i in 0..600_u32 {
@@ -460,21 +461,20 @@ fn sst_stream_matches_builder_and_manifest_limits() {
   assert_eq!(footer.ver, FORMAT_VER);
 
   let filter_end = footer.filter_off as usize + footer.filter_len as usize;
-  let filter_ref = SstFilterRef::decode(&built.bytes[footer.filter_off as usize..filter_end]).unwrap();
+  let filter_ref =
+    SstFilterRef::decode(&built.bytes[footer.filter_off as usize..filter_end]).unwrap();
   assert!(filter_ref.may_contain(b"row:000333"));
 
   let idx_end = footer.index_off as usize + footer.index_len as usize;
-  let idx_ref = SstIndexRef::decode_checked(&built.bytes[footer.index_off as usize..idx_end]).unwrap();
+  let idx_ref =
+    SstIndexRef::decode_checked(&built.bytes[footer.index_off as usize..idx_end]).unwrap();
   let entry = idx_ref.find_block(b"row:000333").unwrap();
   let blk = DataBlock::decode(
     &built.bytes[entry.handle.off as usize..entry.handle.off as usize + entry.handle.len as usize],
   )
   .unwrap();
   assert_eq!(blk.codec(), CompressionKind::Mzstd);
-  assert_eq!(
-    blk.get(b"row:000333").unwrap().unwrap().0,
-    EntryKind::Put
-  );
+  assert_eq!(blk.get(b"row:000333").unwrap().unwrap().0, EntryKind::Put);
 
   // Manifest v2 bounds, trailing junk, v1 rejection, and corruption.
   let m = Manifest {

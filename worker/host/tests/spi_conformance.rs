@@ -66,7 +66,8 @@ impl EmailBinding for MockEmailBinding {
     len: usize,
   ) -> WorkerResult<Vec<u8>> {
     let raw = b"hello";
-    let start = usize::try_from(offset).map_err(|_| WorkerErr::EmailDenied(Box::from("bad offset")))?;
+    let start =
+      usize::try_from(offset).map_err(|_| WorkerErr::EmailDenied(Box::from("bad offset")))?;
     let end = start
       .checked_add(len)
       .filter(|&end| end <= raw.len())

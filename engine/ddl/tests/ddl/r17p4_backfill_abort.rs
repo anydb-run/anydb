@@ -55,9 +55,24 @@ fn backfill_aborts_failing_page_without_writing_column() -> TestResult {
   rt.block_on(async {
     // Test failure on first row, middle row, last row of page 1, and first row of page 2.
     for (table_id, phys, fail_idx, expected_present) in [
-      (101_u64, 10_240_i64, 0_usize, vec![false, false, false, false]),
-      (102_u64, 11_264_i64, 1_usize, vec![false, false, false, false]),
-      (103_u64, 12_288_i64, 2_usize, vec![false, false, false, false]),
+      (
+        101_u64,
+        10_240_i64,
+        0_usize,
+        vec![false, false, false, false],
+      ),
+      (
+        102_u64,
+        11_264_i64,
+        1_usize,
+        vec![false, false, false, false],
+      ),
+      (
+        103_u64,
+        12_288_i64,
+        2_usize,
+        vec![false, false, false, false],
+      ),
       (104_u64, 13_312_i64, 3_usize, vec![true, true, true, false]),
     ] {
       let cluster = TestCluster::new();
@@ -188,11 +203,7 @@ fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
     }
     assert_eq!(
       vals,
-      vec![
-        OwnedDatum::Int4(10),
-        OwnedDatum::Null,
-        OwnedDatum::Int4(30),
-      ]
+      vec![OwnedDatum::Int4(10), OwnedDatum::Null, OwnedDatum::Int4(30),]
     );
     txn.rollback().await?;
     Ok(())

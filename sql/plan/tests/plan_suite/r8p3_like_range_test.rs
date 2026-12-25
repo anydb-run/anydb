@@ -6,8 +6,8 @@ use core::num::NonZeroU32;
 use std::borrow::Cow;
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType,
-  TableId, TierPolicy,
+  ColId, DatabaseId, Datum, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprNode, ParamValue, eval_row};
@@ -456,11 +456,8 @@ fn r8p3_index_merge_keeps_forward_like_range() -> Result<(), Error> {
     .find(|branch| branch.index_id == Some(IndexId::new(201)))
     .expect("secondary branch");
   assert_eq!(branch.range_li.len(), 1);
-  let mut expected = index_prefix(
-    table.meta.phys_table_id,
-    IndexId::new(201),
-  )
-  .map_err(|_| Error::Internal("index prefix"))?;
+  let mut expected = index_prefix(table.meta.phys_table_id, IndexId::new(201))
+    .map_err(|_| Error::Internal("index prefix"))?;
   expected.extend_from_slice(&text_key("ab"));
   match &branch.range_li[0].begin {
     KeyBound::Included(begin) => assert_eq!(begin, &expected),

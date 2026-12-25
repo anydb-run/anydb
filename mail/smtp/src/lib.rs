@@ -4,6 +4,8 @@
 
 #[cfg(feature = "send")]
 mod client;
+#[cfg(feature = "send")]
+mod dane;
 mod error;
 mod io;
 mod proto;
@@ -16,6 +18,8 @@ pub use self::client::{
   DEFAULT_CONNECT_TIMEOUT, DEFAULT_SMTP_PORT, DirectTarget, RcptSendResult, SendOutcome,
   SmtpClient, SmtpClientCfg,
 };
+#[cfg(feature = "send")]
+pub use self::dane::{DaneCertVerifier, DanePolicy, matches_tlsa_record, resolve_dane_policy};
 #[cfg(feature = "send")]
 pub use self::proto::{decode_auth_plain, decode_b64_raw, ehlo_has_starttls};
 #[cfg(feature = "send")]

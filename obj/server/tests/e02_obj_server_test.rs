@@ -60,7 +60,6 @@ impl ObjStore for CountingObj {
     self.inner.delete(key).await
   }
 
-
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }

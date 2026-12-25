@@ -140,7 +140,11 @@ pub async fn verify_block_cache<C: BlockCache>(
   let mismatch_slice: &[u8] = if key.block_len == 1 { &[0, 0] } else { &[0] };
   check(
     matches!(
-      cache.put(key, AlignedBuf::from_slice(mismatch_slice), CacheHint::Normal),
+      cache.put(
+        key,
+        AlignedBuf::from_slice(mismatch_slice),
+        CacheHint::Normal
+      ),
       Err(CacheErr::InvalidKey)
     ),
     "put must reject mismatched payload length",
@@ -245,7 +249,11 @@ pub async fn verify_block_cache_inflight_contract<C: BlockCache>(
   )?;
 
   let mismatch_slice: &[u8] = if key_a.block_len == 1 { &[0, 0] } else { &[0] };
-  let bad_put = cache.put(key_a, AlignedBuf::from_slice(mismatch_slice), CacheHint::Normal);
+  let bad_put = cache.put(
+    key_a,
+    AlignedBuf::from_slice(mismatch_slice),
+    CacheHint::Normal,
+  );
   check(
     matches!(bad_put, Err(CacheErr::InvalidKey)),
     "mismatched put length must fail with InvalidKey",

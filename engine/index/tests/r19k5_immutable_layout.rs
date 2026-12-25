@@ -16,12 +16,7 @@ fn sample_row() -> Row {
 fn equal_specs_share_prefix_and_key_stays_in_range() -> TestResult {
   let row = sample_row();
   let handle = Handle::Int(7);
-  let cold = IndexSpec::new(
-    OrgId::new(1),
-    4096,
-    IndexId::new(7),
-    vec![ColId::new(1)],
-  );
+  let cold = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7), vec![ColId::new(1)]);
   let mut meta = IndexMeta::new(IndexId::new(7), "idx_k", 50_001, vec![ColId::new(1)]);
   meta.unique = false;
   let from_meta = IndexSpec::from_meta(OrgId::new(1), 4096, &meta, None, None)?;
@@ -40,12 +35,7 @@ fn equal_specs_share_prefix_and_key_stays_in_range() -> TestResult {
 fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestResult {
   let row = sample_row();
   let handle = Handle::Int(99);
-  let original = IndexSpec::new(
-    OrgId::new(1),
-    4096,
-    IndexId::new(7),
-    vec![ColId::new(1)],
-  );
+  let original = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7), vec![ColId::new(1)]);
   let orig_prefix = original.prefix()?;
   let orig_range = original.range()?;
   let orig_entry = original
@@ -82,23 +72,13 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
 fn invalid_layout_identity_fails_explicitly() {
   let row = sample_row();
   let handle = Handle::Int(1);
-  let bad_table = IndexSpec::new(
-    OrgId::new(1),
-    4095,
-    IndexId::new(1),
-    vec![ColId::new(1)],
-  );
+  let bad_table = IndexSpec::new(OrgId::new(1), 4095, IndexId::new(1), vec![ColId::new(1)]);
   assert!(bad_table.validate().is_err());
   assert!(bad_table.prefix().is_err());
   assert!(bad_table.range().is_err());
   assert!(bad_table.key_of(&row, &handle).is_err());
 
-  let valid = IndexSpec::new(
-    OrgId::new(1),
-    4096,
-    IndexId::new(1),
-    vec![ColId::new(1)],
-  );
+  let valid = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(1), vec![ColId::new(1)]);
   assert!(valid.with_phys_table_id(10).is_err());
   assert!(valid.with_index_id(IndexId::new(u64::MAX)).is_err());
   assert!(valid.validate().is_ok());

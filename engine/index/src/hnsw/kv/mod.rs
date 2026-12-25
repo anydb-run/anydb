@@ -675,8 +675,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     limit: u32,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let end =
-      prefix_end(prefix).ok_or(Error::CorruptEntry("scan prefix has no upper bound"))?;
+    let end = prefix_end(prefix).ok_or(Error::CorruptEntry("scan prefix has no upper bound"))?;
     let mut out = Vec::new();
     let mut cursor = prefix.to_vec();
     let page = limit.clamp(1, SCAN_PAGE);
@@ -716,9 +715,18 @@ impl<B: KvStore> KvHnswIndex<B> {
     let limit_n = usize::try_from(limit).unwrap_or(usize::MAX);
     let pair_li = self
       .backend
-      .scan(&KeyRange::forward(begin, end, limit_n), Some(ctx.ts), deadline)
+      .scan(
+        &KeyRange::forward(begin, end, limit_n),
+        Some(ctx.ts),
+        deadline,
+      )
       .await?;
-    Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
+    Ok(
+      pair_li
+        .into_iter()
+        .map(|pair| (pair.key, pair.val))
+        .collect(),
+    )
   }
 
   /// Commits mutations on an open transaction and records usage accounting.

@@ -26,9 +26,21 @@ const IDX_RESOURCE_NAME: IndexId = IndexId::new(1);
 
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Loads one principal record along with its tenant-wide capability grant.
-  pub async fn get_principal(&self, tenant_id: TenantId, principal_id: u64) -> Result<Option<PrincipalRecord>> {
+  pub async fn get_principal(
+    &self,
+    tenant_id: TenantId,
+    principal_id: u64,
+  ) -> Result<Option<PrincipalRecord>> {
     let txn = self.begin_rel(tenant_id, PrincipalRow::TABLE).await?;
-    let Some(row) = PrincipalRow::get(&txn, &PrincipalRowKey { tenant_id: tenant_id.get(), principal_id }).await? else {
+    let Some(row) = PrincipalRow::get(
+      &txn,
+      &PrincipalRowKey {
+        tenant_id: tenant_id.get(),
+        principal_id,
+      },
+    )
+    .await?
+    else {
       txn.rollback().await?;
       return Ok(None);
     };
@@ -47,9 +59,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Loads one published logical resource record from `resource` (table 4).
-  pub async fn get_resource(&self, tenant_id: TenantId, resource_id: u64) -> Result<Option<ResourceRecord>> {
+  pub async fn get_resource(
+    &self,
+    tenant_id: TenantId,
+    resource_id: u64,
+  ) -> Result<Option<ResourceRecord>> {
     let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-    let row = ResourceRow::get(&txn, &ResourceRowKey { tenant_id: tenant_id.get(), resource_id }).await?;
+    let row = ResourceRow::get(
+      &txn,
+      &ResourceRowKey {
+        tenant_id: tenant_id.get(),
+        resource_id,
+      },
+    )
+    .await?;
     txn.rollback().await?;
     let Some(row) = row else {
       return Ok(None);
@@ -103,9 +126,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Loads one stored trigger error row from `trigger_error` (table 8).
-  pub async fn get_trigger_error(&self, tenant_id: TenantId, error_id: u64) -> Result<Option<TriggerErrorRecord>> {
+  pub async fn get_trigger_error(
+    &self,
+    tenant_id: TenantId,
+    error_id: u64,
+  ) -> Result<Option<TriggerErrorRecord>> {
     let txn = self.begin_rel(tenant_id, TriggerErrorRecord::TABLE).await?;
-    let row = TriggerErrorRecord::get(&txn, &TriggerErrorRecordKey { tenant_id: tenant_id.get(), error_id }).await?;
+    let row = TriggerErrorRecord::get(
+      &txn,
+      &TriggerErrorRecordKey {
+        tenant_id: tenant_id.get(),
+        error_id,
+      },
+    )
+    .await?;
     txn.rollback().await?;
     Ok(row)
   }
@@ -139,7 +173,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Looks up a principal by `(tenant_id, name)` via unique index.
-  pub async fn principal_by_name(&self, tenant_id: TenantId, name: &str) -> Result<Option<PrincipalRecord>> {
+  pub async fn principal_by_name(
+    &self,
+    tenant_id: TenantId,
+    name: &str,
+  ) -> Result<Option<PrincipalRecord>> {
     let table = self.rel.table_handle(PrincipalRow::TABLE)?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let ukey = table.index_key(
@@ -156,11 +194,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Disables one principal while refusing to disable the last active tenant admin.
-  pub async fn disable_principal(&self, caller: &AuthSession, principal_id: u64) -> Result<PrincipalRecord> {
+  pub async fn disable_principal(
+    &self,
+    caller: &AuthSession,
+    principal_id: u64,
+  ) -> Result<PrincipalRecord> {
     if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
       return Err(Error::PermissionDenied);
     }
-    let mut txn = self.begin_rel(caller.tenant_id, PrincipalRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(caller.tenant_id, PrincipalRow::TABLE)
+      .await?;
     let Some(row) = PrincipalRow::get(
       &txn,
       &PrincipalRowKey {

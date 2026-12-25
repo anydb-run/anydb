@@ -284,7 +284,13 @@ impl RowScratch {
 
   /// Validates a UTF-8 byte span against `src` and appends it as `CellSlot::Text`.
   #[inline]
-  pub fn push_text_span(&mut self, col_id: ColId, off: u32, len: u32, src: &[u8]) -> TypeResult<()> {
+  pub fn push_text_span(
+    &mut self,
+    col_id: ColId,
+    off: u32,
+    len: u32,
+    src: &[u8],
+  ) -> TypeResult<()> {
     let slice = slice_span(src, off, len)?;
     from_utf8(slice).map_err(|_| TypeErr::InvalidUtf8)?;
     self.push_slot(col_id, CellSlot::Text { off, len });

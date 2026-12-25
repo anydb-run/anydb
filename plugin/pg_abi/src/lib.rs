@@ -37,21 +37,11 @@ use std::{
 };
 
 use anydb_plugin_core::{
-  InstallExtOpt,
-  InstalledExtension,
-  PluginFuncDef,
-  PluginFuncHandler,
-  PluginRegistry,
-  ascii_lower,
+  InstallExtOpt, InstalledExtension, PluginFuncDef, PluginFuncHandler, PluginRegistry, ascii_lower,
   normalize_ext_name,
 };
 use anydb_spi_plugin::{
-  PluginErr,
-  PluginHost,
-  PluginScope,
-  PluginTypeDef,
-  PluginVolatility,
-  PluginResult as SpiResult,
+  PluginErr, PluginHost, PluginResult as SpiResult, PluginScope, PluginTypeDef, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};

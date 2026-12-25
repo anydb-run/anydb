@@ -3,8 +3,8 @@
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
 use anydb_expr::{
-  ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint,
-  TiKvPushdownPolicy, eval_row, is_tikv_pushable,
+  ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint, TiKvPushdownPolicy,
+  eval_row, is_tikv_pushable,
 };
 
 fn cast_node(arg: u32, to: SqlType, type_mod: i32) -> ExprNode {
@@ -34,11 +34,7 @@ fn eval_text_chain(raw: &'static str, steps: &[(SqlType, i32)]) -> Result<OwnedD
   eval_row(&ir, root, &ctx).map(Datum::into_owned)
 }
 
-fn pushdown_policy(
-  child_kind: SqlType,
-  to: SqlType,
-  type_mod: i32,
-) -> TiKvPushdownPolicy {
+fn pushdown_policy(child_kind: SqlType, to: SqlType, type_mod: i32) -> TiKvPushdownPolicy {
   let hint_li = [ColumnHint::new(child_kind)];
   let hint = SchemaHint::new(&hint_li, &[]);
   let node_li = [ExprNode::Column(0), cast_node(0, to, type_mod)];
@@ -119,12 +115,10 @@ fn r10k14_float_cast_accepts_special_values_and_zero() {
     ("-0.0", SqlType::Float4),
     ("0e100", SqlType::Float8),
   ] {
-    assert!(
-      eval_text_chain(raw, &[(to, -1)]).is_ok(),
-      "{raw} as {to:?}"
-    );
+    assert!(eval_text_chain(raw, &[(to, -1)]).is_ok(), "{raw} as {to:?}");
   }
-  let OwnedDatum::Float4(negative_zero) = eval_text_chain("-0.0", &[(SqlType::Float4, -1)]).unwrap()
+  let OwnedDatum::Float4(negative_zero) =
+    eval_text_chain("-0.0", &[(SqlType::Float4, -1)]).unwrap()
   else {
     panic!("expected float4");
   };
@@ -138,9 +132,11 @@ fn r10k14_float_cast_accepts_special_values_and_zero() {
 fn r10k14_numeric_to_float4_rounds_once() {
   // Just above the midpoint between 1 and the next `f32`. Double rounding
   // through `f64` would tie to even and return 1.0 instead.
-  let value =
-    eval_text_chain("1.0000000596046447753906250000000001", &[(SqlType::Numeric, -1), (SqlType::Float4, -1)])
-      .expect("numeric to float4");
+  let value = eval_text_chain(
+    "1.0000000596046447753906250000000001",
+    &[(SqlType::Numeric, -1), (SqlType::Float4, -1)],
+  )
+  .expect("numeric to float4");
   let OwnedDatum::Float4(rounded) = value else {
     panic!("expected float4");
   };

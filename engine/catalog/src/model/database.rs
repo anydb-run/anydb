@@ -99,8 +99,7 @@ impl DatabaseMeta {
       return false;
     }
     if self.phys_extent_li.iter().any(|existing| {
-      extent.start_phys_id < existing.end_phys_id
-        && existing.start_phys_id < extent.end_phys_id
+      extent.start_phys_id < existing.end_phys_id && existing.start_phys_id < extent.end_phys_id
     }) {
       return false;
     }

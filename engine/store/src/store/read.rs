@@ -183,12 +183,7 @@ impl TableStore {
       return Ok(Vec::new());
     }
     txn
-      .scan_scoped(
-        self.meta.phys_table_id,
-        (&start, &stop),
-        limit,
-        reverse,
-      )
+      .scan_scoped(self.meta.phys_table_id, (&start, &stop), limit, reverse)
       .await
   }
 
@@ -225,23 +220,14 @@ impl TableStore {
       span_li.push(self.row_span(range.0, range.1));
     }
     let page_li = txn
-      .scan_scoped_multi_page(
-        self.meta.phys_table_id,
-        &span_li,
-        limit,
-        byte_max,
-      )
+      .scan_scoped_multi_page(self.meta.phys_table_id, &span_li, limit, byte_max)
       .await?;
     let mut out_li = Vec::with_capacity(span_li.len());
     for (pair_li, has_more) in page_li {
       let mut row_li = Vec::with_capacity(pair_li.len());
       let mut next_begin = None;
       for (key, raw) in pair_li {
-        row_li.push(self.decode_projected(
-          &raw,
-          projection,
-          RowKeyAad::new(keyspace_id, &key),
-        )?);
+        row_li.push(self.decode_projected(&raw, projection, RowKeyAad::new(keyspace_id, &key))?);
         let handle_key = key
           .strip_prefix(self.cached_row_prefix.as_slice())
           .ok_or(Error::CorruptRow("row key prefix mismatch"))?;
@@ -277,11 +263,7 @@ impl TableStore {
     let pair_li = self.scan_raw_dir(txn, range, limit, reverse).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      out.push(self.decode_projected(
-        &raw,
-        projection,
-        RowKeyAad::new(keyspace_id, &key),
-      )?);
+      out.push(self.decode_projected(&raw, projection, RowKeyAad::new(keyspace_id, &key))?);
     }
     Ok(out)
   }
@@ -403,12 +385,7 @@ impl TableStore {
       return Ok(Vec::new());
     };
     txn
-      .scan_scoped(
-        self.meta.phys_table_id,
-        (&start, &stop),
-        limit,
-        reverse,
-      )
+      .scan_scoped(self.meta.phys_table_id, (&start, &stop), limit, reverse)
       .await
   }
 }

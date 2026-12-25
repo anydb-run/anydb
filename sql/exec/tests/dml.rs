@@ -30,7 +30,6 @@ use anydb_exec::{
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, encode_expr};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   Assignment, ExprTy, InsertNode, OuterRef, PlanId, PlanIr, PlanNode, PlanRef, Slot, SubqueryKind,
   SubqueryRef, SystemColumn, UpdateNode, ValuesNode,
@@ -38,6 +37,7 @@ use anydb_plan::{
   opt::AnalyzePlan,
   stats::decode_analyze_resp,
 };
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{MergeMatch, ParamRef};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnMode};

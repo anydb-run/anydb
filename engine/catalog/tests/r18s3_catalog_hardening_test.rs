@@ -204,7 +204,13 @@ fn catalog_value_decoders_reject_trailing_body_byte() -> TestResult {
   let tbl = sample_table(Some(OwnedDatum::Int2(-12)));
   let tbl_raw = tbl.encode(1)?;
   assert!(TableMeta::decode(&tbl_raw).is_ok());
-  assert!(TableMeta::decode(&append_dirty_body_byte(&tbl_raw, anydb_catalog::OBJ_HEADER_LEN)?).is_err());
+  assert!(
+    TableMeta::decode(&append_dirty_body_byte(
+      &tbl_raw,
+      anydb_catalog::OBJ_HEADER_LEN
+    )?)
+    .is_err()
+  );
 
   let diff = SchemaDiff {
     version: 7,

@@ -35,9 +35,19 @@ impl<B: KvStore> Catalog<B> {
     let mut txn = self.begin_txn(budget).await?;
     let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
     txn
-      .lock_keys(&[&db_row_key], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .lock_keys(
+        &[&db_row_key],
+        LockMode::Shared,
+        LockWaitPolicy::NoWait,
+        deadline,
+      )
       .await?;
-    if self.backend.get(&db_row_key, None, deadline).await?.is_none() {
+    if self
+      .backend
+      .get(&db_row_key, None, deadline)
+      .await?
+      .is_none()
+    {
       return Err(Error::DatabaseNotFound {
         org_id: meta.org_id,
         db_id: meta.db_id,
@@ -196,7 +206,12 @@ impl<B: KvStore> Catalog<B> {
     let mut txn = self.begin_txn(budget).await?;
     let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
     txn
-      .lock_keys(&[&key], LockMode::Exclusive, LockWaitPolicy::NoWait, deadline)
+      .lock_keys(
+        &[&key],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        deadline,
+      )
       .await?;
     let mut mutation_li = vec![CatalogMutation::delete(&key)];
     if let Some(schema_raw) = self.backend.get(&key, None, deadline).await? {
@@ -213,7 +228,11 @@ impl<B: KvStore> Catalog<B> {
     let name_end = prefix_end(&name_begin).ok_or(Error::CorruptKey)?;
     for pair in self
       .backend
-      .scan(&KeyRange::forward(name_begin, name_end, usize::MAX), None, deadline)
+      .scan(
+        &KeyRange::forward(name_begin, name_end, usize::MAX),
+        None,
+        deadline,
+      )
       .await?
     {
       mutation_li.push(CatalogMutation::delete(&pair.key));

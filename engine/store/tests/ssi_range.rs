@@ -7,8 +7,8 @@ use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta, table_boundary};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{
-  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds,
-  ssi_table_range, ssi_write_key,
+  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds, ssi_table_range,
+  ssi_write_key,
 };
 use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;

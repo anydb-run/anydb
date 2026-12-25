@@ -11,7 +11,10 @@ use anydb_spi_type::{CommitTs, Datum, IndexId, TableId, Tso};
 use crate::{
   MemRelEngine,
   codec::{encode_key_col, has_null_datum},
-  key::{DecodedKey, decode_kv_key, index_prefix, non_unique_key_prefix, prefix_upper, unique_index_key},
+  key::{
+    DecodedKey, decode_kv_key, index_range_bounds, non_unique_key_prefix, prefix_upper,
+    unique_index_key,
+  },
 };
 
 type KvEntry = (Vec<u8>, Vec<u8>);
@@ -26,31 +29,57 @@ impl MemRelEngine {
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<KvEntry>> {
+    if limit == 0 {
+      return Ok(Vec::new());
+    }
+    let (overlay_puts, overlay_deletes) = {
+      let state = self.state.borrow();
+      let mut puts = Vec::new();
+      let mut deletes = Vec::new();
+      if let Some(overlay) = state.overlay_map.get(&read_ts) {
+        for (key, val_opt) in &overlay.write_map {
+          let in_start = key.as_slice() >= start.as_slice();
+          let in_end = end.is_empty() || key.as_slice() < end.as_slice();
+          if in_start && in_end {
+            match val_opt {
+              Some(v) => puts.push((key.clone(), v.clone())),
+              None => deletes.push(key.clone()),
+            }
+          }
+        }
+      }
+      (puts, deletes)
+    };
+    if overlay_puts.is_empty() && overlay_deletes.is_empty() {
+      let range = if reverse {
+        KeyRange::reverse(start, end, limit)
+      } else {
+        KeyRange::forward(start, end, limit)
+      };
+      let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
+      return Ok(
+        committed
+          .into_iter()
+          .map(|pair| (pair.key, pair.val))
+          .collect(),
+      );
+    }
+    let fetch_limit = limit.saturating_add(overlay_deletes.len());
     let range = if reverse {
-      KeyRange::reverse(start.clone(), end.clone(), usize::MAX)
+      KeyRange::reverse(start, end, fetch_limit)
     } else {
-      KeyRange::forward(start.clone(), end.clone(), usize::MAX)
+      KeyRange::forward(start, end, fetch_limit)
     };
     let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
     let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for pair in committed {
       merged.insert(pair.key, pair.val);
     }
-    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts) {
-      for (key, val_opt) in &overlay.write_map {
-        let in_start = key.as_slice() >= start.as_slice();
-        let in_end = end.is_empty() || key.as_slice() < end.as_slice();
-        if in_start && in_end {
-          match val_opt {
-            Some(v) => {
-              merged.insert(key.clone(), v.clone());
-            }
-            None => {
-              merged.remove(key);
-            }
-          }
-        }
-      }
+    for key in overlay_deletes {
+      merged.remove(&key);
+    }
+    for (key, val) in overlay_puts {
+      merged.insert(key, val);
     }
     let out: Vec<KvEntry> = if reverse {
       merged.into_iter().rev().take(limit).collect()
@@ -120,20 +149,17 @@ impl RelIndex for MemRelEngine {
     range: &IndexRange,
   ) -> RelResult<Vec<Handle>> {
     let meta = self.state.borrow().table_meta(table)?;
-    let prefix = index_prefix(meta.is_colocated(), range.shard.as_slice(), table, index)?;
-    let mut start = prefix.clone();
-    if !range.start.is_empty() {
-      start.push(b'n');
-      start.extend_from_slice(&range.start);
-    }
-    let end = if range.end.is_empty() {
-      prefix_upper(&prefix)?
-    } else {
-      let mut e = prefix;
-      e.push(b'n');
-      e.extend_from_slice(&range.end);
-      e
-    };
+    let idx_meta = meta
+      .index(index)
+      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    let (start, end) = index_range_bounds(
+      meta.is_colocated(),
+      range.shard.as_slice(),
+      table,
+      index,
+      idx_meta.unique,
+      (&range.start, &range.end),
+    )?;
     let pair_li = self
       .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
       .await?;
@@ -159,7 +185,10 @@ impl RelAutoId for MemRelEngine {
     col: anydb_spi_type::ColId,
     budget: u32,
   ) -> RelResult<IdRange> {
-    self.state.borrow_mut().check_autoid_budget(table, col, budget)
+    self
+      .state
+      .borrow_mut()
+      .check_autoid_budget(table, col, budget)
   }
 }
 

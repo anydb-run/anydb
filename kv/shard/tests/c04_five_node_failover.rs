@@ -14,7 +14,9 @@ use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{DurabilityMode, LsmErr};
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{ConsensusDriver, ConsensusEvent, DriverErr, LeaseSpi, ProposalTicket, Slot};
+use anydb_spi_cluster::{
+  ConsensusDriver, ConsensusEvent, DriverErr, LeaseSpi, ProposalTicket, Slot,
+};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio::{PlatDriver, current_net_core};
 use hio_cache::RegionCfg;
@@ -214,7 +216,10 @@ async fn c04_five_node_100_round_failover_p99_under_3s_zero_stale_commits() {
 
     // Ensure next owner observes the active grant before partitioning and advancing clock.
     let next_idx = (cur_idx + 1) % 5;
-    let _ = clients[next_idx].authoritative_sync_view(shard).await.unwrap();
+    let _ = clients[next_idx]
+      .authoritative_sync_view(shard)
+      .await
+      .unwrap();
 
     // Partition current owner (2-node minority every 10th round, 1-node minority otherwise).
     let partner_idx = (cur_idx + 2) % 5;

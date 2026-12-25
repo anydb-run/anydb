@@ -78,8 +78,8 @@ fn trailing_byte_after_the_last_row_is_rejected() {
     encode_chunk_range(&[SqlType::Int8], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let mut padded = raw.clone();
   padded.push(0u8);
-  let err =
-    decode_chunk(&[SqlType::Int8], &padded, row_li.len()).expect_err("a trailing byte is malformed");
+  let err = decode_chunk(&[SqlType::Int8], &padded, row_li.len())
+    .expect_err("a trailing byte is malformed");
   let Error::CorruptSpill(reason) = err else {
     panic!("expected a corrupt spill error, got {err:?}");
   };

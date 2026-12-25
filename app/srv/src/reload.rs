@@ -20,16 +20,16 @@ use std::{
 };
 
 use anydb_net::Shutdown;
-#[cfg(target_os = "linux")]
-use hio::{Either, select, spawn_local};
 use hio::topo::{Topology, probe as probe_topo};
+#[cfg(target_os = "linux")]
+use hio::spawn_local;
+use hio::{Either, select};
 use hio_chan::{
-  MTx, mpmc,
+  MAsyncRx, MAsyncTx, MTx, mpmc,
   oneshot::{self, OneshotTx},
 };
 use hio_conn::CoreStat as ServerStat;
-#[cfg(target_os = "linux")]
-use hio_exec::sleep;
+use hio_exec::{Deadline, sleep, timeout_at};
 use log::warn;
 use sd_reload::{DrainGate, Error as ReloadErr, GracefulReload, PlatformReload, Signal, platform};
 
@@ -228,6 +228,11 @@ impl<R: GracefulReload> ReloadController<R> {
     self.backend.install_signals()
   }
 
+  /// Emits status notification without duplicating `READY=1`.
+  pub fn notify_status(&self, status: &str) -> Result<bool, ReloadErr> {
+    self.backend.notify_status(status)
+  }
+
   /// Emits initial status and `READY=1` notification.
   pub fn notify_ready(&self, status: &str) -> Result<bool, ReloadErr> {
     let _ = self.backend.notify_status(status);
@@ -276,25 +281,60 @@ impl<R: GracefulReload> ReloadController<R> {
     W: FnOnce(&R, &Path, &[OsString]) -> Fut,
     Fut: Future<Output = Result<(), ReloadErr>>,
   {
+    self
+      .poll_once_with_peers_async(stop, &[], active_inflight, reexec_with)
+      .await
+  }
+
+  /// Asynchronous lifecycle signal poll coordinating [`DrainGate`] across core 0 and all peer
+  /// worker cores plus aggregated [`ServerStat`] in-flight counters up to `drain_timeout`.
+  pub async fn poll_once_with_peers_async<F, W, Fut>(
+    &self,
+    stop: &Shutdown,
+    drain_tx_li: &[DrainTx],
+    active_inflight: F,
+    reexec_with: W,
+  ) -> ReloadOutcome
+  where
+    F: Fn() -> usize,
+    W: FnOnce(&R, &Path, &[OsString]) -> Fut,
+    Fut: Future<Output = Result<(), ReloadErr>>,
+  {
     match self.backend.take_signal() {
       None => ReloadOutcome::Idle,
       Some(Signal::Reload) => {
         let _ = self.backend.notify_reloading();
         self.gate.begin_drain();
         let deadline = Instant::now() + self.cfg.drain_timeout;
-        if self.gate.in_flight() > 0 {
-          let rem = deadline.saturating_duration_since(Instant::now());
-          if matches!(
-            hio::select(stop.wait(), hio_exec::timeout(rem, self.gate.drained())).await,
-            hio::Either::Left(())
-          ) {
-            self.gate.cancel_drain();
-            return ReloadOutcome::Shutdown;
+        let mut peer_rx_li = Vec::with_capacity(drain_tx_li.len());
+        for tx in drain_tx_li {
+          let (reply_tx, reply_rx) = oneshot::channel();
+          if tx
+            .try_send(CoreDrainCmd::BeginDrain {
+              deadline,
+              reply: reply_tx,
+            })
+            .is_ok()
+          {
+            peer_rx_li.push(reply_rx);
           }
+        }
+        if self.gate.in_flight() > 0
+          && matches!(
+            select(
+              stop.wait(),
+              timeout_at(Deadline::Instant(deadline), self.gate.drained())
+            )
+            .await,
+            Either::Left(())
+          )
+        {
+          cancel_peer_drains(&self.gate, drain_tx_li);
+          return ReloadOutcome::Shutdown;
         }
         while active_inflight() > 0 {
           if stop.hit() {
-            self.gate.cancel_drain();
+            cancel_peer_drains(&self.gate, drain_tx_li);
             return ReloadOutcome::Shutdown;
           }
           let rem = deadline.saturating_duration_since(Instant::now());
@@ -302,22 +342,36 @@ impl<R: GracefulReload> ReloadController<R> {
             break;
           }
           let step = rem.min(DRAIN_POLL_STEP);
-          if matches!(
-            hio::select(stop.wait(), hio_exec::sleep(step)).await,
-            hio::Either::Left(())
-          ) {
-            self.gate.cancel_drain();
+          if matches!(select(stop.wait(), sleep(step)).await, Either::Left(())) {
+            cancel_peer_drains(&self.gate, drain_tx_li);
             return ReloadOutcome::Shutdown;
           }
         }
-        let remaining = self.gate.in_flight().saturating_add(active_inflight());
+        let mut peer_remaining = 0usize;
+        for rx in peer_rx_li {
+          match select(stop.wait(), timeout_at(Deadline::Instant(deadline), rx)).await {
+            Either::Left(()) => {
+              cancel_peer_drains(&self.gate, drain_tx_li);
+              return ReloadOutcome::Shutdown;
+            }
+            Either::Right(Ok(Ok(cnt))) => {
+              peer_remaining = peer_remaining.saturating_add(cnt);
+            }
+            Either::Right(Ok(Err(_)) | Err(_)) => {}
+          }
+        }
+        let remaining = self
+          .gate
+          .in_flight()
+          .saturating_add(peer_remaining)
+          .saturating_add(active_inflight());
         if remaining > 0 {
           warn!("sd_reload: active work remains before reload: remaining={remaining}");
         }
         match reexec_with(&self.backend, &self.cfg.bin_path, &self.cfg.arg_li).await {
           Ok(()) => ReloadOutcome::Reloaded,
           Err(err) => {
-            self.gate.cancel_drain();
+            cancel_peer_drains(&self.gate, drain_tx_li);
             ReloadOutcome::ReloadAborted(err.to_string().into())
           }
         }
@@ -330,6 +384,121 @@ impl<R: GracefulReload> ReloadController<R> {
   }
 }
 
+fn cancel_peer_drains(gate: &DrainGate, drain_tx_li: &[DrainTx]) {
+  gate.cancel_drain();
+  for tx in drain_tx_li {
+    let _ = tx.try_send(CoreDrainCmd::CancelDrain);
+  }
+}
+
+/// Command sent from core 0 reload controller to worker cores to coordinate graceful drain.
+pub enum CoreDrainCmd {
+  BeginDrain {
+    deadline: Instant,
+    reply: OneshotTx<usize>,
+  },
+  CancelDrain,
+}
+
+/// Sender half for forwarding drain commands from core 0 to a worker core.
+pub type DrainTx = MAsyncTx<mpmc::Ring<CoreDrainCmd>>;
+
+/// Receiver half for a worker core's drain listener.
+pub type DrainRx = MAsyncRx<mpmc::Ring<CoreDrainCmd>>;
+
+/// Creates paired per-worker drain control channels (`core 0 -> worker cores`).
+#[must_use]
+pub fn drain_bus(worker_cnt: usize) -> (Vec<DrainTx>, Vec<DrainRx>) {
+  let mut tx_li = Vec::with_capacity(worker_cnt);
+  let mut rx_li = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    let (tx, rx) = mpmc::bounded_async::<CoreDrainCmd>(4);
+    tx_li.push(tx);
+    rx_li.push(rx);
+  }
+  (tx_li, rx_li)
+}
+
+fn sum_stat_active(stat_li: &Rc<RefCell<Vec<ServerStat>>>) -> usize {
+  stat_li
+    .borrow()
+    .iter()
+    .map(ServerStat::active)
+    .sum::<u64>()
+    .try_into()
+    .unwrap_or(usize::MAX)
+}
+
+/// Spawns a per-core drain listener driving that core's [`DrainGate`] and [`ServerStat`] active
+/// counters on reload/cancel.
+pub fn spawn_core_drain_agent(
+  gate: DrainGate,
+  stat_li: Option<Rc<RefCell<Vec<ServerStat>>>>,
+  rx: DrainRx,
+  stop: Shutdown,
+) {
+  hio::spawn_local(async move {
+    loop {
+      let cmd = match select(stop.wait(), rx.recv()).await {
+        Either::Left(()) | Either::Right(Err(_)) => break,
+        Either::Right(Ok(cmd)) => cmd,
+      };
+      match cmd {
+        CoreDrainCmd::BeginDrain { deadline, reply } => {
+          gate.begin_drain();
+          let mut cancelled = false;
+          let mut stopped = false;
+          if gate.in_flight() > 0 {
+            let drain_wait = timeout_at(Deadline::Instant(deadline), gate.drained());
+            match select(stop.wait(), select(rx.recv(), drain_wait)).await {
+              Either::Left(()) | Either::Right(Either::Left(Err(_))) => stopped = true,
+              Either::Right(Either::Left(Ok(CoreDrainCmd::CancelDrain))) => cancelled = true,
+              Either::Right(Either::Left(Ok(CoreDrainCmd::BeginDrain { reply: prev, .. }))) => {
+                let _ = prev.send(gate.in_flight());
+              }
+              Either::Right(Either::Right(_)) => {}
+            }
+          }
+          if !cancelled && !stopped {
+            while stat_li.as_ref().is_some_and(|li| sum_stat_active(li) > 0) {
+              let rem = deadline.saturating_duration_since(Instant::now());
+              if rem.is_zero() {
+                break;
+              }
+              let step = rem.min(DRAIN_POLL_STEP);
+              match select(stop.wait(), select(rx.recv(), sleep(step))).await {
+                Either::Left(()) | Either::Right(Either::Left(Err(_))) => {
+                  stopped = true;
+                  break;
+                }
+                Either::Right(Either::Left(Ok(CoreDrainCmd::CancelDrain))) => {
+                  cancelled = true;
+                  break;
+                }
+                Either::Right(Either::Left(Ok(CoreDrainCmd::BeginDrain { reply: prev, .. }))) => {
+                  let _ = prev.send(gate.in_flight());
+                }
+                Either::Right(Either::Right(())) => {}
+              }
+            }
+          }
+          let active = stat_li.as_ref().map_or(0, sum_stat_active);
+          if cancelled || stopped {
+            gate.cancel_drain();
+          }
+          let _ = reply.send(gate.in_flight().saturating_add(active));
+          if stopped {
+            break;
+          }
+        }
+        CoreDrainCmd::CancelDrain => {
+          gate.cancel_drain();
+        }
+      }
+    }
+  });
+}
+
 impl ReloadController<PlatformReload> {
   /// Builds a controller using the compiled target OS [`GracefulReload`] implementation.
   pub fn for_platform(cfg: ReloadCfg) -> Self {
@@ -337,37 +506,13 @@ impl ReloadController<PlatformReload> {
   }
 }
 
-trait ReadyBridge {
-  fn gate(&self) -> &DrainGate;
-  fn notify_ready(&self, status: &str) -> Result<bool, ReloadErr>;
-}
-
-impl<R: GracefulReload> ReadyBridge for ReloadController<R> {
-  fn gate(&self) -> &DrainGate {
-    Self::gate(self)
-  }
-
-  fn notify_ready(&self, status: &str) -> Result<bool, ReloadErr> {
-    Self::notify_ready(self, status)
-  }
-}
-
 /// Armed reload watcher handle separating early signal installation from `READY=1`.
 pub struct ReloadHandle {
-  controller: Rc<dyn ReadyBridge>,
+  controller: Rc<ReloadController<PlatformReload>>,
   ready_sent: Cell<bool>,
 }
 
 impl ReloadHandle {
-  /// Wraps a [`ReloadController`] inside [`ReloadHandle`] for readiness emission.
-  #[must_use]
-  pub fn from_controller<R: GracefulReload + 'static>(controller: Rc<ReloadController<R>>) -> Self {
-    Self {
-      controller,
-      ready_sent: Cell::new(false),
-    }
-  }
-
   /// Exposes the shared [`DrainGate`] guarding listener admission.
   #[inline]
   #[must_use]
@@ -382,6 +527,28 @@ impl ReloadHandle {
     }
     self.controller.notify_ready(status)
   }
+
+  /// Emits `STATUS=<status>` and `READY=1` once, or updates `STATUS=<status>` if `READY=1`
+  /// was already sent during pre-init boot.
+  pub fn notify_status_ready(&self, status: &str) -> Result<bool, ReloadErr> {
+    if self.ready_sent.replace(true) {
+      return self.controller.notify_status(status);
+    }
+    self.controller.notify_ready(status)
+  }
+
+  /// Emits `STATUS=awaiting-init` and `READY=1` once when `admin_uds` is enabled and the node
+  /// has not yet finished cluster initialization.
+  pub(crate) fn notify_pre_init_if_needed(
+    &self,
+    has_admin_uds: bool,
+    boot_ready: bool,
+    stop: &Shutdown,
+  ) {
+    if has_admin_uds && !boot_ready && !stop.hit() {
+      let _ = self.mark_ready("awaiting-init");
+    }
+  }
 }
 
 /// Arms `sd_reload` signal handlers and spawns the Linux signal watcher loop
@@ -390,11 +557,14 @@ impl ReloadHandle {
 pub fn arm_reload_watcher(
   stop: Shutdown,
   stop_tx_li: Vec<StopTx>,
+  drain_tx_li: Vec<DrainTx>,
   drain_timeout: Duration,
   reexec: Option<UnpinnedReexecClient>,
   stat_li: Option<Rc<RefCell<Vec<ServerStat>>>>,
 ) -> ReloadHandle {
-  let controller = Rc::new(ReloadController::for_platform(ReloadCfg::from_env(drain_timeout)));
+  let controller = Rc::new(ReloadController::for_platform(ReloadCfg::from_env(
+    drain_timeout,
+  )));
   if let Err(err) = controller.arm() {
     warn!("anydbd: graceful reload initialization failed: {err}");
   }
@@ -406,29 +576,25 @@ pub fn arm_reload_watcher(
       loop {
         match select(sleep(SIGNAL_POLL_INTERVAL), stop.wait()).await {
           Either::Left(()) => {
-            let active_inflight = || {
-              stat_li.as_ref().map_or(0usize, |li| {
-                li.borrow()
-                  .iter()
-                  .map(ServerStat::active)
-                  .sum::<u64>()
-                  .try_into()
-                  .unwrap_or(usize::MAX)
-              })
-            };
+            let active_inflight = || stat_li.as_ref().map_or(0usize, sum_stat_active);
             let outcome = ctrl
-              .poll_once_async(&stop, active_inflight, |backend, bin_path, arg_li| {
-                let pending = match reexec.as_ref() {
-                  Some(client) => Ok((client.clone(), bin_path.to_path_buf(), arg_li.to_vec())),
-                  None => Err(backend.reexec(bin_path, arg_li)),
-                };
-                async move {
-                  match pending {
-                    Ok((client, bin_path, arg_li)) => client.reexec(bin_path, arg_li).await,
-                    Err(res) => res,
+              .poll_once_with_peers_async(
+                &stop,
+                &drain_tx_li,
+                active_inflight,
+                |backend, bin_path, arg_li| {
+                  let pending = match reexec.as_ref() {
+                    Some(client) => Ok((client.clone(), bin_path.to_path_buf(), arg_li.to_vec())),
+                    None => Err(backend.reexec(bin_path, arg_li)),
+                  };
+                  async move {
+                    match pending {
+                      Ok((client, bin_path, arg_li)) => client.reexec(bin_path, arg_li).await,
+                      Err(res) => res,
+                    }
                   }
-                }
-              })
+                },
+              )
               .await;
             match outcome {
               ReloadOutcome::Idle => {}
@@ -453,8 +619,11 @@ pub fn arm_reload_watcher(
 
   #[cfg(not(target_os = "linux"))]
   {
-    let _ = (stop, stop_tx_li, reexec, stat_li);
+    let _ = (stop, stop_tx_li, drain_tx_li, reexec, stat_li);
   }
 
-  ReloadHandle::from_controller(controller)
+  ReloadHandle {
+    controller,
+    ready_sent: Cell::new(false),
+  }
 }

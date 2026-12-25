@@ -40,11 +40,16 @@ impl ClockStore {
   }
 
   fn advance_physical_ms(&self, delta_ms: u64) {
-    self.offset_ms.set(self.offset_ms.get().saturating_add(delta_ms));
+    self
+      .offset_ms
+      .set(self.offset_ms.get().saturating_add(delta_ms));
   }
 
   fn shift_ts(&self, ts: HlcTs) -> HlcTs {
-    HlcTs::new(ts.physical_ms.saturating_add(self.offset_ms.get()), ts.logical)
+    HlcTs::new(
+      ts.physical_ms.saturating_add(self.offset_ms.get()),
+      ts.logical,
+    )
   }
 }
 
@@ -56,7 +61,11 @@ struct ClockTxn<T: KvTxn> {
 impl<T: KvTxn> KvTxn for ClockTxn<T> {
   fn start_ts(&self) -> HlcTs {
     HlcTs::new(
-      self.inner.start_ts().physical_ms.saturating_add(self.offset_ms),
+      self
+        .inner
+        .start_ts()
+        .physical_ms
+        .saturating_add(self.offset_ms),
       self.inner.start_ts().logical,
     )
   }
@@ -120,7 +129,11 @@ impl<T: KvTxn> KvTxn for ClockTxn<T> {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     let mut res = self.inner.commit(fence_li, deadline).await?;
     res.commit_ts = HlcTs::new(
       res.commit_ts.physical_ms.saturating_add(self.offset_ms),
@@ -208,7 +221,10 @@ impl KvStore for ClockStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

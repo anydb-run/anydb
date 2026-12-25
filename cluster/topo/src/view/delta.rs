@@ -5,8 +5,8 @@ use anydb_spi_type::{Epoch, NodeId, TopoVer};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  ApplyOutcome, MAX_DELTA_BATCH_BYTES, PrefixOverrideRecord, ShardOverrideRecord,
-  TombstoneRecord, TopoView, delta_byte_len, is_ring_eligible,
+  ApplyOutcome, MAX_DELTA_BATCH_BYTES, PrefixOverrideRecord, ShardOverrideRecord, TombstoneRecord,
+  TopoView, delta_byte_len, is_ring_eligible,
 };
 use crate::{
   error::{TopoErr, TopoResult},

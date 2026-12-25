@@ -15,8 +15,8 @@ use hio::MockRuntime;
 use ordkey::prefix_end;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, advance_gc, arm_gc_lease, backend,
-  begin, drain_run, row_n, seed_parent, table_gc_task, table_meta,
+  DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, advance_gc, arm_gc_lease, backend, begin,
+  drain_run, row_n, seed_parent, table_gc_task, table_meta,
 };
 
 /// Inserts `count` rows into one physical table and returns its first key.
@@ -93,7 +93,10 @@ async fn truncate_case(count: i64) -> TestResult {
   let adj_physical = codec.pack_key(&adj_key);
   let snapshot_ts = cluster.tso_one().await?;
   assert!(
-    cluster.get_value(&old_physical, snapshot_ts).await?.is_some(),
+    cluster
+      .get_value(&old_physical, snapshot_ts)
+      .await?
+      .is_some(),
     "old snapshot must see the table before truncation"
   );
 
@@ -103,7 +106,10 @@ async fn truncate_case(count: i64) -> TestResult {
     .ok_or("missing truncated table")?;
   assert_ne!(updated.phys_table_id, 4351);
   assert!(
-    cluster.get_value(&old_physical, snapshot_ts).await?.is_some(),
+    cluster
+      .get_value(&old_physical, snapshot_ts)
+      .await?
+      .is_some(),
     "the old snapshot must stay readable until GC runs"
   );
   let new_key = fill_rows(&cluster, &updated, 2).await?;
@@ -111,7 +117,13 @@ async fn truncate_case(count: i64) -> TestResult {
   assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
 
   let abort = abort_token();
-  let early = advance_gc(&cluster, &codec, outcome.commit_ts.saturating_sub(1), &abort).await?;
+  let early = advance_gc(
+    &cluster,
+    &codec,
+    outcome.commit_ts.saturating_sub(1),
+    &abort,
+  )
+  .await?;
   assert_eq!(drain_after_restart(&cluster, &codec, early).await?, 0);
   assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_some());
   assert!(cluster.destroy_li().is_empty());
@@ -171,7 +183,12 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   let old_physical = codec.pack_key(&old_key);
   let adj_physical = codec.pack_key(&adj_key);
   let snapshot_ts = cluster.tso_one().await?;
-  assert!(cluster.get_value(&old_physical, snapshot_ts).await?.is_some());
+  assert!(
+    cluster
+      .get_value(&old_physical, snapshot_ts)
+      .await?
+      .is_some()
+  );
 
   let drop = executor.drop_table(&old_meta, budget).await?;
   assert!(drop.gc_task_id.is_some());
@@ -181,7 +198,10 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   let new_physical = codec.pack_key(&new_key);
   assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
   assert!(
-    cluster.get_value(&old_physical, snapshot_ts).await?.is_some(),
+    cluster
+      .get_value(&old_physical, snapshot_ts)
+      .await?
+      .is_some(),
     "the old snapshot must stay readable until the drop task drains"
   );
 
@@ -242,11 +262,20 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
 
     let mut tampered = table_gc_task(99, 4351, ts);
     tampered.range_li = vec![(start, end), (table_range(4350).0, truncated)];
-    assert!(GcQueue::new().persist(&codec, &kv, &tampered, budget).await.is_err());
+    assert!(
+      GcQueue::new()
+        .persist(&codec, &kv, &tampered, budget)
+        .await
+        .is_err()
+    );
 
     let raw_key = gc_task_key(codec.id().get(), ts, tampered.org_id, tampered.task_id);
-    commit_mutation_li(&kv, vec![CatalogMutation::put(&raw_key, &tampered.encode()?)], budget)
-      .await?;
+    commit_mutation_li(
+      &kv,
+      vec![CatalogMutation::put(&raw_key, &tampered.encode()?)],
+      budget,
+    )
+    .await?;
 
     let safe = advance_gc(&cluster, &codec, ts, &abort_token()).await?;
     assert_eq!(drain_after_restart(&cluster, &codec, safe).await?, 0);

@@ -98,7 +98,13 @@ fn r17k15_ties_carry_subnormal_and_recovery_match_parse() {
     assert_matches_parse(text);
   }
   // Out-of-range inputs do not affect subsequent conversions.
-  assert_eq!(SqlDecimal::from_str("1e500").unwrap().to_f64_lossy(), Some(f64::INFINITY));
-  assert_eq!(SqlDecimal::from_str("-1e500").unwrap().to_f64_lossy(), Some(f64::NEG_INFINITY));
+  assert_eq!(
+    SqlDecimal::from_str("1e500").unwrap().to_f64_lossy(),
+    Some(f64::INFINITY)
+  );
+  assert_eq!(
+    SqlDecimal::from_str("-1e500").unwrap().to_f64_lossy(),
+    Some(f64::NEG_INFINITY)
+  );
   assert_matches_parse("42.125");
 }

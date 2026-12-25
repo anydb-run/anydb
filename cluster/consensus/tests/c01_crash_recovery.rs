@@ -19,8 +19,7 @@ use anydb_cluster_consensus::{
 use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  ConsensusCfg, ConsensusErr, Envelope, PersistRecord, Proposal, Register, Slot, Snapshot,
-  ValueKey,
+  ConsensusCfg, ConsensusErr, Envelope, PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey,
 };
 use support::{FaultFsDriver, FsFault};
 
@@ -212,13 +211,10 @@ async fn run_crash_scenario(node_cnt: usize) {
             let prev_tick = net.nodes[idx].tick_now();
             let prev_committed = net.max_committed[idx];
             let rebooted_log = net.nodes[idx].log().reboot();
-            let recovered = WitnessDriver::open(
-              cfg_for(members[idx], &members),
-              rebooted_log,
-              prev_tick + 1,
-            )
-            .await
-            .unwrap();
+            let recovered =
+              WitnessDriver::open(cfg_for(members[idx], &members), rebooted_log, prev_tick + 1)
+                .await
+                .unwrap();
             assert_eq!(recovered.member_li(), members.as_slice());
             assert!(recovered.tick_now() > prev_tick);
             assert!(
@@ -238,10 +234,9 @@ async fn run_crash_scenario(node_cnt: usize) {
       let prev_tick = net.nodes[v].tick_now();
       let prev_committed = net.max_committed[v];
       let rebooted_log = net.nodes[v].log().reboot();
-      let recovered =
-        WitnessDriver::open(cfg_for(members[v], &members), rebooted_log, prev_tick)
-          .await
-          .unwrap();
+      let recovered = WitnessDriver::open(cfg_for(members[v], &members), rebooted_log, prev_tick)
+        .await
+        .unwrap();
       assert_eq!(recovered.member_li(), members.as_slice());
       assert!(recovered.next_commit_slot().0 >= prev_committed);
       net.nodes[v] = recovered;
@@ -268,13 +263,10 @@ async fn run_crash_scenario(node_cnt: usize) {
       assert!(matches!(res, Err(DriverErr::Io(_))));
       assert!(net.nodes[idx].is_fenced());
       let rebooted_log = net.nodes[idx].log().reboot();
-      let recovered = WitnessDriver::open(
-        cfg_for(members[idx], &members),
-        rebooted_log,
-        prev_tick + 5,
-      )
-      .await
-      .unwrap();
+      let recovered =
+        WitnessDriver::open(cfg_for(members[idx], &members), rebooted_log, prev_tick + 5)
+          .await
+          .unwrap();
       assert_eq!(recovered.member_li(), members.as_slice());
       assert!(recovered.tick_now() >= prev_tick + 5);
       assert!(
@@ -445,7 +437,10 @@ async fn hio_fs_durable_log_sync_dir_write_post_rename_faults_and_corrupt_frames
     .await
     .unwrap();
   log2.load().await.unwrap();
-  log2.append_batch(&[PersistRecord::Seq { next_seq: 10 }]).await.unwrap();
+  log2
+    .append_batch(&[PersistRecord::Seq { next_seq: 10 }])
+    .await
+    .unwrap();
   fault_drv2.arm(FsFault::WriteWal);
   let wr_err = log2
     .append_batch(&[PersistRecord::Seq { next_seq: 20 }])
@@ -453,7 +448,9 @@ async fn hio_fs_durable_log_sync_dir_write_post_rename_faults_and_corrupt_frames
   assert!(matches!(wr_err, Err(DriverErr::Io(_))));
   assert!(log2.is_fenced());
   assert!(matches!(
-    log2.append_batch(&[PersistRecord::Seq { next_seq: 30 }]).await,
+    log2
+      .append_batch(&[PersistRecord::Seq { next_seq: 30 }])
+      .await,
     Err(DriverErr::Consensus(ConsensusErr::Fenced))
   ));
   drop(log2);
@@ -509,8 +506,8 @@ async fn hio_fs_durable_log_sync_dir_write_post_rename_faults_and_corrupt_frames
   ));
   drop(bad_magic_log);
 
-  let valid_frame = anydb_cluster_consensus::encode_frame(0, &[PersistRecord::Seq { next_seq: 7 }])
-    .unwrap();
+  let valid_frame =
+    anydb_cluster_consensus::encode_frame(0, &[PersistRecord::Seq { next_seq: 7 }]).unwrap();
   let mut bad_crc = valid_frame.clone();
   let last = bad_crc.len() - 1;
   bad_crc[last] ^= 0xFF;
@@ -542,7 +539,11 @@ impl TestStateMachine {
         }
         ConsensusEvent::Commit(entry) => {
           let prev = self.applied.insert(entry.slot.0, entry.payload);
-          assert!(prev.is_none(), "duplicate commit applied at slot {}", entry.slot.0);
+          assert!(
+            prev.is_none(),
+            "duplicate commit applied at slot {}",
+            entry.slot.0
+          );
         }
         ConsensusEvent::ConfigChanged { .. } | ConsensusEvent::ProposalDropped { .. } => {}
       }
@@ -560,7 +561,11 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
   ];
   let mut nodes = Vec::new();
   for (&id, log) in members.iter().zip(logs.iter().cloned()) {
-    nodes.push(WitnessDriver::open(cfg_for(id, &members), log, 0).await.unwrap());
+    nodes.push(
+      WitnessDriver::open(cfg_for(id, &members), log, 0)
+        .await
+        .unwrap(),
+    );
   }
   let mut net = SimNet {
     members: members.to_vec(),
@@ -590,7 +595,10 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
   assert_eq!(sm_uncompacted.snap, None);
   assert_eq!(sm_uncompacted.applied.len(), 5);
   for s in 0..=4_u64 {
-    assert_eq!(sm_uncompacted.applied.get(&s), Some(&format!("val-{s}").into_bytes()));
+    assert_eq!(
+      sm_uncompacted.applied.get(&s),
+      Some(&format!("val-{s}").into_bytes())
+    );
   }
 
   // 2. Compact to 2, reopen: must deliver Snapshot(2) followed by Commit(3), Commit(4).
@@ -612,7 +620,10 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
   let mut sm_c2 = TestStateMachine::default();
   sm_c2.apply_events(ev_c2);
   assert_eq!(sm_c2.snap, Some((2, b"snap-through-2".to_vec())));
-  assert_eq!(sm_c2.applied.keys().copied().collect::<Vec<_>>(), vec![3, 4]);
+  assert_eq!(
+    sm_c2.applied.keys().copied().collect::<Vec<_>>(),
+    vec![3, 4]
+  );
 
   // 3. Commit slot 5 after restart and verify it applies once without replaying 0..=4.
   net.nodes[0] = reopened_c2;
@@ -625,7 +636,9 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
       sm_step5.applied.insert(s, entry.1.clone());
     }
   }
-  sm_c2.applied.insert(5, net.decided.get(&Slot(5)).unwrap().1.clone());
+  sm_c2
+    .applied
+    .insert(5, net.decided.get(&Slot(5)).unwrap().1.clone());
   assert_eq!(sm_c2.applied.get(&5), sm_step5.applied.get(&5));
 
   // 4. Compact to 4 on node 1, reopen: must deliver Snapshot(4) and Commit(5).
@@ -713,10 +726,7 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
 
   let mut queue: VecDeque<Envelope> = VecDeque::new();
   for s in 0..=4_u64 {
-    let (_, out) = n0
-      .propose(format!("if12-{s}").into_bytes())
-      .await
-      .unwrap();
+    let (_, out) = n0.propose(format!("if12-{s}").into_bytes()).await.unwrap();
     queue.extend(out.outbound);
     for _ in 0..40 {
       while let Some(env) = queue.pop_front() {
@@ -739,9 +749,11 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
 
   // 1. Pending compaction at slot 4 rejects subsequent stale compact_through(2).
   let recs1 = n2.log().reboot().load().await.unwrap();
-  let mut pending_rep = quepaxa_io::Replica::recover(cfg_for(NodeId(2), &members), &recs1, 0)
+  let mut pending_rep =
+    quepaxa_io::Replica::recover(cfg_for(NodeId(2), &members), &recs1, 0).unwrap();
+  let _ = pending_rep
+    .compact_through(Slot(4), b"pending-4".to_vec())
     .unwrap();
-  let _ = pending_rep.compact_through(Slot(4), b"pending-4".to_vec()).unwrap();
   assert!(matches!(
     pending_rep.compact_through(Slot(2), b"stale-pending-2".to_vec()),
     Err(ConsensusErr::StaleSnapshot {

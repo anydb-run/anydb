@@ -98,7 +98,9 @@ impl LeaseRegistry {
       .or_default()
       .insert(lease_id);
     self.fresh_set.insert(lease_id);
-    self.fresh_heap.push(Reverse((expires_ms, lease_id, seq_gen)));
+    self
+      .fresh_heap
+      .push(Reverse((expires_ms, lease_id, seq_gen)));
     *self.scope_cnts.entry((tenant_id, engine_id)).or_insert(0) += 1;
   }
 
@@ -176,7 +178,10 @@ impl LeaseRegistry {
         break;
       }
       self.fresh_heap.pop();
-      if self.leases.get(&lease_id).is_some_and(|e| e.seq_gen == seq_gen)
+      if self
+        .leases
+        .get(&lease_id)
+        .is_some_and(|e| e.seq_gen == seq_gen)
         && self.fresh_set.remove(&lease_id)
       {
         self.evict_active_lease(lease_id);

@@ -14,12 +14,12 @@ use std::{
 };
 
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
-use anydb_spi_obj::{CodecKind, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond};
 use hio_exec::{Sleep, sleep, try_now_ns, yield_now};
 use hio_sync::Mutex;
 
 use crate::{
-  config::LsmCfg,
+  config::{LsmCfg, TierStatSnapshot},
   error::{LsmErr, LsmResult},
   group::{
     SyncSlotState, SyncWaiter, WaitQueue, YieldOnce, peek_slot_waker, take_done_waker, wake_all,
@@ -27,12 +27,12 @@ use crate::{
   keys::{map_obj_err, wal_key},
   persist::{build_wal_segments, trim_pending_up_to},
   replay::{MemTable, apply_wal_to_mem},
-  wal_read::CachedWalSeg,
+  wal_read::WalSegCache,
 };
 
 pub(crate) struct ImmLayer {
   pub(crate) max_seq: u64,
-  pub(crate) table: MemTable,
+  pub(crate) table: Rc<MemTable>,
 }
 
 #[derive(Clone)]
@@ -67,7 +67,9 @@ pub(crate) struct LsmState {
   pub(crate) manifest: Rc<Manifest>,
   pub(crate) manifest_obj_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
-  pub(crate) wal_seg_cache: VecDeque<CachedWalSeg>,
+  pub(crate) wal_seg_cache: WalSegCache,
+  pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
+  pub(crate) sealed_wal_seeded: bool,
 }
 
 pub(crate) type CommitTsMap = Rc<RefCell<BTreeMap<(u64, u32), usize>>>;
@@ -97,21 +99,31 @@ pub(crate) struct Inner<O, C> {
   pub(crate) wal_gate: Mutex<()>,
   pub(crate) flush_gate: Mutex<()>,
   pub(crate) in_flight_commits: CommitTsMap,
+  pub(crate) tier_stats: RefCell<TierStatSnapshot>,
   pub(crate) state: RefCell<LsmState>,
 }
 
 impl<O, C> Inner<O, C> {
-  pub(crate) fn apply_visible(&self, st: &mut LsmState, op_li: &[WalOp], seq: u64) {
+  pub(crate) fn apply_visible(
+    &self,
+    st: &mut LsmState,
+    op_li: &[WalOp],
+    seq: u64,
+  ) -> LsmResult<()> {
     let mut active_byte = st.active_byte;
-    apply_wal_to_mem(&mut st.active, &mut active_byte, op_li);
+    apply_wal_to_mem(&mut st.active, &mut active_byte, op_li)?;
     st.active_byte = active_byte;
     st.active_max_seq = seq;
     if st.active_byte >= self.cfg.memtable_max_byte {
-      let table = mem::take(&mut st.active);
+      let table = Rc::new(mem::take(&mut st.active));
       st.active_byte = 0;
       st.active_max_seq = 0;
-      st.imm_li.push(ImmLayer { max_seq: seq, table });
+      st.imm_li.push(ImmLayer {
+        max_seq: seq,
+        table,
+      });
     }
+    Ok(())
   }
 
   pub(crate) fn fence_mode(&self) -> PutCond {
@@ -624,6 +636,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
 
     let mut io_err = None;
     let mut last_flushed = None;
+    let mut written_keys: Vec<(u64, ObjKey)> = Vec::new();
     for (first_seq, last_seq, payload) in segments {
       let key = match wal_key(inner.cfg.shard_id, first_seq) {
         Ok(k) => k,
@@ -636,6 +649,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
         io_err = Some(map_obj_err(err));
         break;
       }
+      written_keys.push((first_seq, key));
       last_flushed = Some(last_seq);
     }
 
@@ -643,6 +657,11 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       let mut st = inner.state.borrow_mut();
       st.wal_io_busy = false;
       st.in_flight_wal_bytes = 0;
+      if st.sealed_wal_seeded {
+        for (first_seq, key) in written_keys {
+          st.sealed_wal_index.insert(first_seq, key);
+        }
+      }
       let mut out = st.wal_io_waiters.take_all();
       out.extend(st.bp_waiters.take_all());
 
@@ -664,10 +683,15 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
           }
           for (i, waiter) in guard.in_flight_batch.drain(..).enumerate() {
             let seq = base_seq.saturating_add(i as u64);
-            inner.apply_visible(&mut st, &waiter.op_li, seq);
-            st.next_seq = seq.saturating_add(1);
-            st.durable_wal_seq = st.durable_wal_seq.max(seq);
-            if let Some(wk) = take_done_waker(&waiter.slot, Ok(seq)) {
+            let res = match inner.apply_visible(&mut st, &waiter.op_li, seq) {
+              Ok(()) => {
+                st.next_seq = seq.saturating_add(1);
+                st.durable_wal_seq = st.durable_wal_seq.max(seq);
+                Ok(seq)
+              }
+              Err(err) => Err(err),
+            };
+            if let Some(wk) = take_done_waker(&waiter.slot, res) {
               out.push(wk);
             }
           }

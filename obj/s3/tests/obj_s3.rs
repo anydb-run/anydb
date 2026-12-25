@@ -1,7 +1,8 @@
 //! Integration tests for S10 metadata keys, placement boundaries, listing, and pack refs.
 
 use anydb_obj_s3::{
-  BucketRecord, ListReq, ObjectCurrentRecord, ObjectMetaIndex, PackRefIndex, Placement,
+  BucketRecord, DualViewSummary, Error, ListReq, ObjectCurrentRecord, ObjectMetaIndex,
+  PackRefIndex, Placement,
   key::{
     OBJ_PREFIX, ObjKey, decode_obj_key, lifecycle_expire_key, object_current_key,
     object_prefix_bounds, object_version_key, pack_backref_key,
@@ -18,8 +19,22 @@ fn key_roundtrip_and_placement_boundaries() {
     decoded,
     ObjKey::ObjectCurrent { bucket_id: 42, key } if key == "photos/2025/a.jpg"
   ));
-  assert!(decode_obj_key(&lifecycle_expire_key(42, 100, "a")).is_ok());
-  assert!(decode_obj_key(&pack_backref_key(42, 7, 9)).is_ok());
+  assert_eq!(
+    decode_obj_key(&lifecycle_expire_key(42, 100, "a")),
+    Ok(ObjKey::LifecycleExpire {
+      bucket_id: 42,
+      expire_ms: 100,
+      key: "a".to_owned(),
+    })
+  );
+  assert_eq!(
+    decode_obj_key(&pack_backref_key(42, 7, 9)),
+    Ok(ObjKey::PackBackRef {
+      bucket_id: 42,
+      pack_id: 7,
+      blob_id: 9,
+    })
+  );
   let (start, end) = object_prefix_bounds(42, "photos/").expect("bounds");
   assert!(start < end);
   let newest = object_version_key(42, "k", 100, 0, 2);
@@ -160,7 +175,7 @@ fn pagination_and_invalid_delimiter() {
     .expect("page2");
   assert_eq!(page2.common_prefix_li, vec!["c/"]);
   assert!(!page2.truncated);
-  assert!(
+  assert_eq!(
     index
       .list_page(&ListReq {
         bucket_id: 3,
@@ -169,7 +184,8 @@ fn pagination_and_invalid_delimiter() {
         start_after: None,
         limit: 1,
       })
-      .is_err()
+      .unwrap_err(),
+    Error::InvalidArg("NUL delimiter")
   );
 }
 
@@ -204,5 +220,69 @@ fn pack_relocation_is_isolated_to_target_pack_among_100k_blobs() {
   }
   assert_eq!(idx.relocate_pack(7_777, 99_999).expect("relocate"), 10);
   idx.verify().expect("backrefs remain consistent");
-  assert!(idx.relocate_pack(7_777, 88_888).is_err());
+  assert_eq!(idx.relocate_pack(7_777, 88_888), Err(Error::NotFound));
+}
+
+#[test]
+fn dual_view_usage_and_pack_catalog_track_dedup_compression_and_ec_in_o1() {
+  let mut idx = PackRefIndex::new();
+  idx.register_blob_sized(1, Some(10), 4096, 1024).unwrap();
+  idx.register_blob_sized(2, Some(10), 8192, 4096).unwrap();
+  idx.seal_pack(10).unwrap();
+
+  let cat0 = idx.pack_catalog(10).unwrap();
+  assert_eq!(cat0.total_byte, 5120);
+  assert_eq!(cat0.live_byte, 0);
+  assert!(cat0.sealed);
+
+  // Blob 1 retained 3x (copy-on-write), blob 2 retained 1x.
+  assert_eq!(idx.retain(1).unwrap(), 1);
+  assert_eq!(idx.retain(1).unwrap(), 2);
+  assert_eq!(idx.retain(1).unwrap(), 3);
+  assert_eq!(idx.retain(2).unwrap(), 1);
+
+  // Ground truth under 4+2 EC:
+  // logical_referenced = 3*4096 + 8192 = 20480
+  // unique_logical = 4096 + 8192 = 12288, dedup_saved = 8192
+  // unique_stored = 1024 + 4096 = 5120
+  // ec_physical = ceil(5120 * 6 / 4) = 7680
+  // compression_ratio_bps = ceil(5120 * 10000 / 12288) = 4167
+  // ec_amplification_bps = ceil(7680 * 10000 / 5120) = 15000
+  let s1 = idx.dual_view_summary(4, 2).unwrap();
+  assert_eq!(
+    s1,
+    DualViewSummary {
+      logical_referenced_bytes: 20_480,
+      unique_logical_bytes: 12_288,
+      unique_stored_bytes: 5_120,
+      ec_physical_bytes: 7_680,
+      dedup_saved_bytes: 8_192,
+      compression_ratio_bps: 4_167,
+      ec_amplification_bps: 15_000,
+    }
+  );
+  assert_eq!(idx.pack_catalog(10).unwrap().live_byte, 5_120);
+
+  // Releasing 2 of 3 COW references reduces billing logical bytes without dropping stored bytes.
+  assert!(!idx.release(1).unwrap());
+  assert!(!idx.release(1).unwrap());
+  let s2 = idx.dual_view_summary(4, 2).unwrap();
+  assert_eq!(s2.logical_referenced_bytes, 12_288);
+  assert_eq!(s2.unique_stored_bytes, 5_120);
+  assert_eq!(s2.dedup_saved_bytes, 0);
+
+  // Releasing final reference drops live_byte on pack 10 to blob 2 only (4096).
+  assert!(idx.release(1).unwrap());
+  let s3 = idx.dual_view_summary(4, 2).unwrap();
+  assert_eq!(s3.logical_referenced_bytes, 8_192);
+  assert_eq!(s3.unique_stored_bytes, 4_096);
+  assert_eq!(idx.pack_catalog(10).unwrap().live_byte, 4_096);
+  assert_eq!(idx.pack_catalog(10).unwrap().total_byte, 5_120);
+
+  // Compaction/relocation transfers pack catalog accounting to target pack 20.
+  idx.relocate_pack(10, 20).unwrap();
+  assert!(idx.pack_catalog(10).is_none());
+  let cat20 = idx.pack_catalog(20).unwrap();
+  assert_eq!(cat20.total_byte, 5_120);
+  assert_eq!(cat20.live_byte, 4_096);
 }

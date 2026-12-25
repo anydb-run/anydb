@@ -183,7 +183,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           rules,
         } => {
           let _ = self.retired_gate_cache.borrow_mut().remove(tenant_id.get());
-          let _ = self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+          let _ = self
+            .meta_cache
+            .borrow_mut()
+            .insert(tenant_id.get(), meta.clone());
           if let Some(slot) = slot {
             slot.set_local(meta.gate());
           }

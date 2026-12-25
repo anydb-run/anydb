@@ -35,9 +35,19 @@ pub fn parse_arg() -> Option<ArgMatches> {
     Command::new(PROJECT)
       .disable_version_flag(true)
       .disable_help_flag(true)
-      .arg(Arg::new("version").short('v').long("version").action(ArgAction::SetTrue))
+      .arg(
+        Arg::new("version")
+          .short('v')
+          .long("version")
+          .action(ArgAction::SetTrue),
+      )
       .arg(Arg::new("vv").long("vv").action(ArgAction::SetTrue))
-      .arg(Arg::new("help").short('h').long("help").action(ArgAction::SetTrue)),
+      .arg(
+        Arg::new("help")
+          .short('h')
+          .long("help")
+          .action(ArgAction::SetTrue),
+      ),
   );
   if let Ok(matches) = cmd
     .clone()
@@ -53,10 +63,7 @@ pub fn parse_arg() -> Option<ArgMatches> {
       return None;
     }
     if matches.get_flag("vv") {
-      write_version_line(&format!(
-        "ver:{}.{}.{}",
-        VERSION[0], VERSION[1], VERSION[2]
-      ));
+      write_version_line(&format!("ver:{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]));
       return None;
     }
   }
@@ -72,9 +79,7 @@ fn write_version_line(line: &str) {
 }
 
 /// Rewrites `--user <id>` after `usage`/`billing` into the local filter flag.
-fn rewrite_usage_user_args(
-  arg_li: impl IntoIterator<Item = OsString>,
-) -> Vec<OsString> {
+fn rewrite_usage_user_args(arg_li: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
   let mut out = Vec::new();
   let mut in_usage = false;
   let mut iter = arg_li.into_iter().peekable();
@@ -529,7 +534,9 @@ fn init_cmd() -> Command {
 
 fn recover_root_cmd() -> Command {
   Command::new("recover-root")
-    .about("Reset root admin credential using a 0600 local UDS socket and node private key signature")
+    .about(
+      "Reset root admin credential using a 0600 local UDS socket and node private key signature",
+    )
     .arg(text_arg_local(
       "socket",
       "PATH",

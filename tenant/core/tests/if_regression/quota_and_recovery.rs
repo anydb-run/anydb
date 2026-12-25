@@ -36,7 +36,10 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       .await
       .expect("set root child_limit=1");
     let plane_b = TenantPlane::new(kv.clone()).expect("plane_b");
-    plane_b.prepare_tenant(TenantId::ROOT).await.expect("warm b");
+    plane_b
+      .prepare_tenant(TenantId::ROOT)
+      .await
+      .expect("warm b");
 
     // Register a SYS rule so any leaked loser outbox entry would be observable.
     plane_a
@@ -96,7 +99,13 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       let _ = plane_a.drain_retire().await.expect("drain");
       // Repeated drain must not over-credit quota.
       assert_eq!(plane_a.drain_retire().await.expect("second drain"), 0);
-      assert!(plane_a.children_of(TenantId::ROOT).await.expect("empty").is_empty());
+      assert!(
+        plane_a
+          .children_of(TenantId::ROOT)
+          .await
+          .expect("empty")
+          .is_empty()
+      );
     }
 
     // Check commit failure preserves quota and allows follow-up create.
@@ -104,7 +113,12 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       .fail_commit_once_on_table
       .set(Some(sys_table_id::TENANT.get()));
     let fail_res = plane_a
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "commit-fail", Some("commit-fail"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "commit-fail",
+        Some("commit-fail"),
+      )
       .await;
     assert!(matches!(fail_res, Err(Error::Kv(_))));
     assert!(
@@ -115,11 +129,20 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
         .is_none()
     );
     let ok_child = plane_a
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "after-fail", Some("after-fail"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "after-fail",
+        Some("after-fail"),
+      )
       .await
       .expect("quota preserved after commit failure");
     let _ = plane_a
-      .delete_tenant(TenantId::ROOT, TenantId::new(ok_child.tenant_id).expect("id"), true)
+      .delete_tenant(
+        TenantId::ROOT,
+        TenantId::new(ok_child.tenant_id).expect("id"),
+        true,
+      )
       .await
       .expect("cleanup");
     let _ = plane_a.drain_retire().await.expect("drain cleanup");
@@ -152,7 +175,11 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       .expect_err("0 -> 2 upgrade rejects 3rd");
     assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
     let _ = plane_a
-      .delete_tenant(TenantId::ROOT, TenantId::new(c1.tenant_id).expect("c1 id"), true)
+      .delete_tenant(
+        TenantId::ROOT,
+        TenantId::new(c1.tenant_id).expect("c1 id"),
+        true,
+      )
       .await
       .expect("retire c1");
     let _ = plane_a.drain_retire().await.expect("drain c1");
@@ -178,7 +205,10 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       .into_iter()
       .filter(|p| key_table(&p.key) == Some(sys_table_id::OUTBOX.get()))
       .count();
-    assert!(outbox_rows <= 105, "unexpected leaked outbox entries: {outbox_rows}");
+    assert!(
+      outbox_rows <= 105,
+      "unexpected leaked outbox entries: {outbox_rows}"
+    );
   });
 }
 
@@ -333,8 +363,14 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
 
     // Reconstruct control plane and run idempotent recover_resources twice.
     let cold = TenantPlane::new(kv.clone()).expect("cold");
-    assert_eq!(cold.recover_resources(&hub, t1).await.expect("recover 1"), 1);
-    assert_eq!(cold.recover_resources(&hub, t1).await.expect("recover 2"), 0);
+    assert_eq!(
+      cold.recover_resources(&hub, t1).await.expect("recover 1"),
+      1
+    );
+    assert_eq!(
+      cold.recover_resources(&hub, t1).await.expect("recover 2"),
+      0
+    );
     assert_eq!(adapter.resource_cnt(), 2); // t1: r1 + t2: r1
 
     // Test fail_next_retire -> recreate same name -> retry retire preserves gen 2 & releases gen 1 quota.
@@ -373,7 +409,10 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
     for pair in kv_rows {
       if key_table(&pair.key) == Some(sys_table_id::RESOURCE.get()) {
         assert!(
-          !pair.val.windows(b"my-plain-pw".len()).any(|w| w == b"my-plain-pw"),
+          !pair
+            .val
+            .windows(b"my-plain-pw".len())
+            .any(|w| w == b"my-plain-pw"),
           "plaintext password leaked into resource row"
         );
       }
@@ -454,7 +493,10 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
     kv.state
       .fail_commit_once_on_table
       .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
-    assert!(plane.finish_tenant_destroy(t1, token1, None).await.is_err());
+    assert!(matches!(
+      plane.finish_tenant_destroy(t1, token1, None).await,
+      Err(SpiError::Backend(_))
+    ));
 
     // Parent edge & quota were freed; create same-name T2 with second slug while T1 still exists.
     let t2_meta = plane
@@ -474,8 +516,17 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .expect("retry 2 t1");
 
     assert!(plane.load_tenant(t1).await.expect("load t1").is_none());
-    assert!(plane.resolve_route_slug("slug-a").await.expect("slug-a").is_none());
-    assert_eq!(plane.resolve_route_slug("slug-b").await.expect("slug-b"), Some(t2));
+    assert!(
+      plane
+        .resolve_route_slug("slug-a")
+        .await
+        .expect("slug-a")
+        .is_none()
+    );
+    assert_eq!(
+      plane.resolve_route_slug("slug-b").await.expect("slug-b"),
+      Some(t2)
+    );
     assert_eq!(plane.children_of(parent).await.expect("children"), vec![t2]);
     let over1 = plane
       .create_tenant(TenantId::ROOT, parent, "third-1", None)
@@ -489,7 +540,10 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .await
       .expect("prepare t2");
     kv.state.fail_delete_range_once.set(true);
-    assert!(plane.finish_tenant_destroy(t2, token2, None).await.is_err());
+    assert!(matches!(
+      plane.finish_tenant_destroy(t2, token2, None).await,
+      Err(SpiError::Backend(_))
+    ));
 
     // Both edge and slug-b were freed; create T3 reusing BOTH same name and same slug.
     let t3_meta = plane
@@ -509,7 +563,10 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .expect("retry 2 t2");
 
     assert!(plane.load_tenant(t2).await.expect("load t2").is_none());
-    assert_eq!(plane.resolve_route_slug("slug-b").await.expect("slug-b"), Some(t3));
+    assert_eq!(
+      plane.resolve_route_slug("slug-b").await.expect("slug-b"),
+      Some(t3)
+    );
     assert_eq!(plane.children_of(parent).await.expect("children"), vec![t3]);
     let over2 = plane
       .create_tenant(TenantId::ROOT, parent, "third-2", None)
@@ -662,7 +719,10 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
         };
       }
     }
-    assert_eq!(retiring_cnt, 1, "cleanup must claim RESOURCE_RETIRING before retire");
+    assert_eq!(
+      retiring_cnt, 1,
+      "cleanup must claim RESOURCE_RETIRING before retire"
+    );
 
     // Quota is still held while instance remains in engine.
     let blocked = plane
@@ -682,8 +742,14 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
     assert!(matches!(blocked, Error::Spi(SpiError::QuotaExceeded)));
 
     // Two recovery rounds: round 1 cleans engine instance and refunds 1 quota; round 2 is a no-op.
-    assert_eq!(cold.recover_resources(&hub, tid).await.expect("recover 1"), 1);
-    assert_eq!(cold.recover_resources(&hub, tid).await.expect("recover 2"), 0);
+    assert_eq!(
+      cold.recover_resources(&hub, tid).await.expect("recover 1"),
+      1
+    );
+    assert_eq!(
+      cold.recover_resources(&hub, tid).await.expect("recover 2"),
+      0
+    );
     assert_eq!(adapter.resource_cnt(), 2);
 
     // Exactly 1 quota slot is available now (total limit 3, 2 active).
@@ -742,7 +808,10 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
     let b = TenantId::new(b_meta.tenant_id).expect("b id");
     let c = TenantId::new(c_meta.tenant_id).expect("c id");
 
-    let tok_a1 = plane.prepare_tenant_destroy(a, None).await.expect("prep a1");
+    let tok_a1 = plane
+      .prepare_tenant_destroy(a, None)
+      .await
+      .expect("prep a1");
     let tok_b = plane.prepare_tenant_destroy(b, None).await.expect("prep b");
 
     type SnapshotRow = (Vec<u8>, Vec<u8>);
@@ -765,19 +834,38 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
     };
     let before_invalid = snapshot_rows(&kv);
 
-    assert!(plane.finish_tenant_destroy(a, tok_b, None).await.is_err());
-    assert!(plane.finish_tenant_destroy(c, 0, None).await.is_err());
-    assert!(plane.finish_tenant_destroy(c, 999_999, None).await.is_err());
+    assert!(matches!(
+      plane.finish_tenant_destroy(a, tok_b, None).await,
+      Err(SpiError::Conflict)
+    ));
+    assert!(matches!(
+      plane.finish_tenant_destroy(c, 0, None).await,
+      Err(SpiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+      plane.finish_tenant_destroy(c, 999_999, None).await,
+      Err(SpiError::Conflict)
+    ));
     assert_eq!(
       snapshot_rows(&kv),
       before_invalid,
       "cross/zero/unprepared errors must leave 0 row changes"
     );
 
-    let tok_a2 = plane.prepare_tenant_destroy(a, None).await.expect("prep a2");
+    let tok_a2 = plane
+      .prepare_tenant_destroy(a, None)
+      .await
+      .expect("prep a2");
     let after_reprep = snapshot_rows(&kv);
-    assert!(plane.finish_tenant_destroy(a, tok_a1, None).await.is_err());
-    assert_eq!(snapshot_rows(&kv), after_reprep, "stale token must leave 0 row changes");
+    assert!(matches!(
+      plane.finish_tenant_destroy(a, tok_a1, None).await,
+      Err(SpiError::Conflict)
+    ));
+    assert_eq!(
+      snapshot_rows(&kv),
+      after_reprep,
+      "stale token must leave 0 row changes"
+    );
 
     // Inject delete_retire_task commit failure: must propagate Err, then same-token retry succeeds idempotently.
     kv.state
@@ -797,7 +885,9 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
       })
       .collect();
     assert!(
-      remaining_tasks.iter().any(|t| t.task_id == tok_a2 && t.tenant_id == a.get()),
+      remaining_tasks
+        .iter()
+        .any(|t| t.task_id == tok_a2 && t.tenant_id == a.get()),
       "failed delete_retire_task must preserve task for retry"
     );
 
@@ -868,7 +958,12 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
     let hub = EngineHub::new(s3_adapter.clone()).with(pg_adapter.clone());
 
     let leaf_meta = plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "leaf-multi", Some("leaf-multi"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "leaf-multi",
+        Some("leaf-multi"),
+      )
       .await
       .expect("leaf");
     let leaf = TenantId::new(leaf_meta.tenant_id).expect("leaf id");
@@ -904,7 +999,12 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
     assert_eq!(s3_adapter.resource_cnt(), 1);
     assert_eq!(pg_adapter.inner.resource_cnt(), 1);
 
-    assert!(!plane.delete_tenant(TenantId::ROOT, leaf, true).await.expect("queue"));
+    assert!(
+      !plane
+        .delete_tenant(TenantId::ROOT, leaf, true)
+        .await
+        .expect("queue")
+    );
 
     // Inject failure on the 2nd engine retire (PG).
     pg_adapter.inner.fail_next_retire(1);
@@ -930,16 +1030,36 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
 
     // Restart: new TenantPlane drives remaining retirement to completion.
     let restarted = TenantPlane::new(kv.clone()).expect("restarted");
-    let steps = restarted.drain_retire_with_hub(&hub).await.expect("recover drain");
+    let steps = restarted
+      .drain_retire_with_hub(&hub)
+      .await
+      .expect("recover drain");
     assert!(steps >= 1);
-    assert_eq!(restarted.drain_retire_with_hub(&hub).await.expect("no tasks left"), 0);
+    assert_eq!(
+      restarted
+        .drain_retire_with_hub(&hub)
+        .await
+        .expect("no tasks left"),
+      0
+    );
     assert_eq!(s3_adapter.resource_cnt(), 0);
     assert_eq!(pg_adapter.inner.resource_cnt(), 0);
-    assert!(restarted.load_tenant(leaf).await.expect("leaf gone").is_none());
+    assert!(
+      restarted
+        .load_tenant(leaf)
+        .await
+        .expect("leaf gone")
+        .is_none()
+    );
 
     // Recreating a same-name tenant and re-retiring does not affect the new tenant.
     let reborn_meta = restarted
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "leaf-multi", Some("leaf-multi"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "leaf-multi",
+        Some("leaf-multi"),
+      )
       .await
       .expect("reborn");
     let reborn = TenantId::new(reborn_meta.tenant_id).expect("reborn id");
@@ -958,9 +1078,21 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
       )
       .await
       .expect("new res");
-    assert_eq!(restarted.drain_retire_with_hub(&hub).await.expect("extra drain"), 0);
+    assert_eq!(
+      restarted
+        .drain_retire_with_hub(&hub)
+        .await
+        .expect("extra drain"),
+      0
+    );
     assert_eq!(s3_adapter.resource_cnt(), 1);
-    assert!(restarted.load_tenant(reborn).await.expect("reborn intact").is_some());
+    assert!(
+      restarted
+        .load_tenant(reborn)
+        .await
+        .expect("reborn intact")
+        .is_some()
+    );
   });
 }
 
@@ -1037,7 +1169,9 @@ fn if110_recover_resources_paginates_exclusively_with_bounded_queue() {
     for i in 0..total_rows {
       let name = format!("res-{i:04}");
       if i % 7 == 0 {
-        kv.state.fail_commit_once_on_table.set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+        kv.state
+          .fail_commit_once_on_table
+          .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
         // Also pause cleanup retire by failing first retire -> leaves RESOURCE_RETIRING in KV and instance in adapter.
         inner_adapter.fail_next_retire(1);
         let err = plane
@@ -1122,7 +1256,10 @@ fn if110_recover_resources_paginates_exclusively_with_bounded_queue() {
       .filter(|r| r.state == RESOURCE_ACTIVE)
       .count();
     assert_eq!(active_cnt, expected_active_cnt);
-    assert_eq!(cold.recover_resources(&hub, tid).await.expect("idempotent"), 0);
+    assert_eq!(
+      cold.recover_resources(&hub, tid).await.expect("idempotent"),
+      0
+    );
     let _ = RESOURCE_PROVISIONING;
   });
 }

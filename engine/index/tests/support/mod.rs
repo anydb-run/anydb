@@ -12,9 +12,7 @@ pub fn row(_pk: &[u8], id: i64, name: &'static str) -> Row {
 
 /// Builds a single-column unique specification.
 pub fn unique_spec(nulls_not_distinct: bool) -> IndexSpec {
-  IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7),
-    vec![ColId::new(1)],
-  )
-  .with_unique(true)
-  .with_nulls_not_distinct(nulls_not_distinct)
+  IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7), vec![ColId::new(1)])
+    .with_unique(true)
+    .with_nulls_not_distinct(nulls_not_distinct)
 }

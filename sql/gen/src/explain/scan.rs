@@ -1,7 +1,9 @@
 //! Storage-agnostic scan pushdown model derived from the pushdown plan.
 
 use anydb_base::KeyBound;
-use anydb_plan::opt::{PushdownPlan, ReplicaRead as PlanReplicaRead, ScanPushdown, ScanRuntimeStat};
+use anydb_plan::opt::{
+  PushdownPlan, ReplicaRead as PlanReplicaRead, ScanPushdown, ScanRuntimeStat,
+};
 
 /// One operator executed in the scan pushdown stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,5 +327,7 @@ fn range_detail_li(push: &PushdownPlan) -> Vec<KeyRangeDetail> {
 }
 
 fn bound_hex(bound: &KeyBound) -> String {
-  bound.as_key().map_or_else(String::new, pg_bytea::encode_hex)
+  bound
+    .as_key()
+    .map_or_else(String::new, pg_bytea::encode_hex)
 }

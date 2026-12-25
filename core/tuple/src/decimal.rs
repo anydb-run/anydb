@@ -3,10 +3,12 @@
 //! The binary payload is `precision(1) | fraction(1) | words`, with nine
 //! digits per big-endian word and a sign bit in the first payload byte.
 use core::{mem::size_of, str::from_utf8};
+
 use anydb_base::SqlDecimal;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32,
 };
+
 use crate::{
   error::{Error, Result},
   key_codec::TupleBuf,
@@ -402,16 +404,23 @@ pub fn decode_chunk_decimal_parts(raw: &[u8]) -> Result<Option<ChunkParts>> {
   }
   let (word_li, used, int_word_total, lead) =
     chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
-  let Some((coef, scale)) =
-    fixed_chunk_value(&word_li[..used], int_word_total, int_cnt, frac_cnt, lead, negative)
-  else {
+  let Some((coef, scale)) = fixed_chunk_value(
+    &word_li[..used],
+    int_word_total,
+    int_cnt,
+    frac_cnt,
+    lead,
+    negative,
+  ) else {
     return Ok(None);
   };
   Ok(Some((coef, scale, precision_u8(int_cnt + frac_cnt)?)))
 }
 /// Validates a chunk decimal's precision field and floors it at one digit.
 #[inline]
-fn precision_u8(digit_cnt: usize) -> Result<u8> { Ok(u8::try_from(digit_cnt).map_err(|_| Error::Decimal)?.max(1)) }
+fn precision_u8(digit_cnt: usize) -> Result<u8> {
+  Ok(u8::try_from(digit_cnt).map_err(|_| Error::Decimal)?.max(1))
+}
 /// Decodes a validated chunk cell, keeping the common two-word path inline.
 #[inline]
 fn decode_chunk_cell(chunk: &ChunkDecimal) -> Result<SqlDecimal> {
@@ -500,9 +509,14 @@ fn decode_large_chunk(
 ) -> Result<SqlDecimal> {
   let (word_li, used, int_word_total, lead) =
     chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
-  if let Some((coef, scale)) =
-    fixed_chunk_value(&word_li[..used], int_word_total, int_cnt, frac_cnt, lead, negative)
-  {
+  if let Some((coef, scale)) = fixed_chunk_value(
+    &word_li[..used],
+    int_word_total,
+    int_cnt,
+    frac_cnt,
+    lead,
+    negative,
+  ) {
     return Ok(SqlDecimal::small(coef, scale));
   }
   let zero = word_li[..used].iter().all(|word| *word == 0);

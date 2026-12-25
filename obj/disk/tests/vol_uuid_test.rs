@@ -68,14 +68,18 @@ async fn fresh_open_volumes_have_distinct_v4_uuids_even_when_recreated() {
   }
 
   let target_root = tmp.0.join("node-0/obj-core-0");
-  let reopened = DiskObjStore::open(DiskCfg::new(&target_root)).await.unwrap();
+  let reopened = DiskObjStore::open(DiskCfg::new(&target_root))
+    .await
+    .unwrap();
   let original_uuid = reopened.vol_uuid();
   assert!(seen.contains(&original_uuid));
   drop(reopened);
 
   // Removing and recreating at the exact same cfg.root path must format a new distinct UUID.
   remove_dir_all(&target_root).unwrap();
-  let recreated = DiskObjStore::open(DiskCfg::new(&target_root)).await.unwrap();
+  let recreated = DiskObjStore::open(DiskCfg::new(&target_root))
+    .await
+    .unwrap();
   let recreated_uuid = recreated.vol_uuid();
   assert_valid_v4_uuid(recreated_uuid);
   assert_ne!(recreated_uuid, original_uuid);

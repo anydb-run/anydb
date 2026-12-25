@@ -6,13 +6,13 @@ use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataChunk, ExecContext, HioSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillManager,
   SpillRunReader,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::Runtime;
 
@@ -48,7 +48,8 @@ fn chunk(item_li: &[(i64, &str)]) -> Result<DataChunk, Box<dyn error::Error>> {
 fn hash_run_filter_prunes_absent_partition() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let data = chunk(&[(1, "a"), (2, "b")])?;
     let id = manager
@@ -92,7 +93,8 @@ fn hash_run_filter_prunes_absent_partition() -> TestResult {
 fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let data = chunk(&[(1, "a"), (2, "b")])?;
     let id = manager
@@ -141,7 +143,8 @@ fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
 fn zero_column_rows_roundtrip() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let data = DataChunk::from_row_iter(Vec::new(), vec![Vec::new(), Vec::new()])?;
     let id = manager
@@ -168,7 +171,8 @@ fn zero_column_rows_roundtrip() -> TestResult {
 fn drop_cleans_every_run() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let data = chunk(&[(1, "a")])?;
     manager
@@ -188,7 +192,8 @@ fn drop_cleans_every_run() -> TestResult {
 fn discard_subtracts_only_the_discarded_run() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let id_a = manager
       .write_run(0, &chunk(&[(1, "a")])?, RunFilterKind::None, &mut ctx)
@@ -224,7 +229,8 @@ fn production_spill_backend_persists_runs_to_disk() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
     let root = hio_root();
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(
       SpillBackend::Hio(HioSpillDevice::new(root.clone())),
       1 << 20,
@@ -245,7 +251,8 @@ fn production_spill_backend_persists_runs_to_disk() -> TestResult {
 fn run_reader_streams_whole_blocks_as_chunks() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
     let item_li = (0..2_500_i64).map(|id| (id, "row")).collect::<Vec<_>>();
     let data = chunk(&item_li)?;

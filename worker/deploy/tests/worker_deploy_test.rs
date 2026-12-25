@@ -7,9 +7,8 @@ use anydb_spi_cron::{
   CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord,
   CronRunStatus, CronStore,
 };
-
-use anydb_spi_type::{JobId, TenantId, TenantId as WorkerTenantId};
 use anydb_spi_obj::ObjStore;
+use anydb_spi_type::{JobId, TenantId};
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
@@ -96,11 +95,18 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
       .unwrap(),
     chunk_js
   );
-  assert_eq!(cron.list_job(TenantId::new(7).unwrap()).await.unwrap().len(), 1);
+  assert_eq!(
+    cron
+      .list_job(TenantId::new(7).unwrap())
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
 
   // Explicit BundleLoader carries immutable version, compat metadata, and chunk kind.
   let bundle_path =
-    FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", Some(&deployed.etag)).unwrap();
+    FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some(&deployed.etag)).unwrap();
   let bundle = deployer.load_bundle(&bundle_path).await.unwrap();
   assert_eq!(bundle.path.version.as_deref(), Some(deployed.etag.as_str()));
   assert_eq!(bundle.compat_date.as_ref(), "2026-01-01");
@@ -108,13 +114,13 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   assert_eq!(bundle.chunk_li[0].kind, WorkerChunkKind::Esm);
   assert!(matches!(
     deployer
-      .load_bundle(&FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", None).unwrap())
+      .load_bundle(&FnPath::parse_single(TenantId::new(7).unwrap(), "ops", None).unwrap())
       .await,
     Err(WorkerErr::InvalidPath(_))
   ));
   assert!(matches!(
     deployer
-      .load_bundle(&FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", Some("latest")).unwrap())
+      .load_bundle(&FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some("latest")).unwrap())
       .await,
     Err(WorkerErr::InvalidPath(_))
   ));
@@ -160,7 +166,14 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     .await
     .unwrap();
   assert_ne!(deployed_v2.etag, deployed.etag);
-  assert_eq!(cron.list_job(TenantId::new(7).unwrap()).await.unwrap().len(), 2);
+  assert_eq!(
+    cron
+      .list_job(TenantId::new(7).unwrap())
+      .await
+      .unwrap()
+      .len(),
+    2
+  );
 }
 
 #[hio::test]

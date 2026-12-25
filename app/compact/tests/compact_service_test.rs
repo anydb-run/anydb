@@ -18,9 +18,7 @@ use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{LocalNotify, SstEntry, decode_sst, encode_sst, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::ObjRpcServer;
-use anydb_spi_compact::{
-  CompactScheduler, CompactionJobState, CompactionManifestFence, SstId,
-};
+use anydb_spi_compact::{CompactScheduler, CompactionJobState, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
   RangeSpec, StreamGetReq, StreamPutInit,
@@ -67,7 +65,13 @@ struct TestConf<'a> {
   max_job_cnt: usize,
 }
 
-fn write_conf_dir(dir: &Path, node_id: &str, peer_listen: SocketAddr, seed: SocketAddr, work: &Path) {
+fn write_conf_dir(
+  dir: &Path,
+  node_id: &str,
+  peer_listen: SocketAddr,
+  seed: SocketAddr,
+  work: &Path,
+) {
   write_conf(&TestConf {
     dir,
     node_id,
@@ -121,7 +125,10 @@ async fn send_sighup(pid: u32) {
     .proc_spawn(PathView::from(Path::new("/bin/kill")), &opt, &[])
     .unwrap();
   let exit = wait_proc_exit(child.pid).await.unwrap();
-  assert!(matches!(exit, ProcExitStatus::Exited(0)), "kill -HUP {pid} -> {exit:?}");
+  assert!(
+    matches!(exit, ProcExitStatus::Exited(0)),
+    "kill -HUP {pid} -> {exit:?}"
+  );
 }
 
 fn ready_cnt(path: &Path) -> usize {
@@ -179,7 +186,11 @@ async fn unreachable_obj_store_fails_fast_with_zero_readiness() {
     !matches!(exit, ProcExitStatus::Exited(0)),
     "must fail when seed is unreachable, got {exit:?}"
   );
-  assert_eq!(ready_cnt(&ready_file), 0, "must emit zero readiness on failure");
+  assert_eq!(
+    ready_cnt(&ready_file),
+    0,
+    "must emit zero readiness on failure"
+  );
   assert!(start.elapsed() < Duration::from_secs(10));
 
   let _ = fs::remove_dir_all(&dir);
@@ -187,10 +198,7 @@ async fn unreachable_obj_store_fails_fast_with_zero_readiness() {
 
 #[hio::test]
 async fn legacy_config_flag_is_rejected() {
-  let args = [
-    PathView::new(b"--config"),
-    PathView::new(b"/tmp/legacy.nt"),
-  ];
+  let args = [PathView::new(b"--config"), PathView::new(b"/tmp/legacy.nt")];
   let opt = SpawnOpt::new()
     .with_arg_li(&args)
     .with_stdin(StdioMode::Null)
@@ -251,11 +259,19 @@ async fn seed_jobs(
     ])
     .unwrap();
     obj
-      .put(&sst_obj_key(scope, s1).unwrap(), &raw1, PutCond::if_absent())
+      .put(
+        &sst_obj_key(scope, s1).unwrap(),
+        &raw1,
+        PutCond::if_absent(),
+      )
       .await
       .unwrap();
     obj
-      .put(&sst_obj_key(scope, s2).unwrap(), &raw2, PutCond::if_absent())
+      .put(
+        &sst_obj_key(scope, s2).unwrap(),
+        &raw2,
+        PutCond::if_absent(),
+      )
       .await
       .unwrap();
 
@@ -328,7 +344,10 @@ async fn real_service_compacts_100_jobs_handles_sighup_reload_and_clean_drain() 
 
   let deadline = Instant::now() + Duration::from_secs(10);
   while ready_cnt(&ready_file) < 1 {
-    assert!(Instant::now() < deadline, "timed out waiting for initial readiness");
+    assert!(
+      Instant::now() < deadline,
+      "timed out waiting for initial readiness"
+    );
     sleep(Duration::from_millis(5)).await;
   }
 
@@ -383,7 +402,11 @@ async fn real_service_compacts_100_jobs_handles_sighup_reload_and_clean_drain() 
         .await
         .unwrap();
       let entries = decode_sst(&out_raw.data).unwrap();
-      assert_eq!(entries.len(), 1, "tombstone must be dropped at bottommost level");
+      assert_eq!(
+        entries.len(),
+        1,
+        "tombstone must be dropped at bottommost level"
+      );
       assert_eq!(entries[0].key, key);
       assert_eq!(entries[0].value.as_deref(), Some(val.as_slice()));
     }
@@ -420,7 +443,10 @@ async fn real_service_compacts_100_jobs_handles_sighup_reload_and_clean_drain() 
       .filter(|j| j.state == CompactionJobState::Failed)
       .count();
     assert_eq!(running_cnt, 0, "must leave zero hanging Running leases");
-    assert_eq!(failed_cnt, 0, "graceful drain must cause zero permanent failures");
+    assert_eq!(
+      failed_cnt, 0,
+      "graceful drain must cause zero permanent failures"
+    );
   }
 
   srv.begin_drain();
@@ -491,11 +517,7 @@ impl ObjStore for BlockingObjStore {
 }
 
 impl ObjStreamStore for BlockingObjStore {
-  async fn put_stream<F, Fut>(
-    &self,
-    init: StreamPutInit,
-    next_chunk: F,
-  ) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
@@ -682,7 +704,7 @@ async fn multi_daemon_multi_scope_distinct_worker_id_and_dynamic_sst_id() {
   let wait_deadline = Instant::now() + Duration::from_secs(20);
   loop {
     let mut done_cnt = 0_usize;
-    for (scope, _, _) in scopes {
+    for (scope, ..) in scopes {
       let st = CompactionsStore::new(obj.clone(), scope)
         .load_state()
         .await
@@ -766,7 +788,11 @@ async fn graceful_drain_while_running_returns_to_submitted_and_resumes_on_restar
   ])
   .unwrap();
   let key1 = sst_obj_key(scope, SstId(1)).unwrap();
-  obj.inner.put(&key1, &sst1, PutCond::if_absent()).await.unwrap();
+  obj
+    .inner
+    .put(&key1, &sst1, PutCond::if_absent())
+    .await
+    .unwrap();
   obj
     .inner
     .put(
@@ -820,7 +846,10 @@ async fn graceful_drain_while_running_returns_to_submitted_and_resumes_on_restar
 
   let ready_deadline = Instant::now() + Duration::from_secs(10);
   while ready_cnt(&ready1) < 1 {
-    assert!(Instant::now() < ready_deadline, "timed out waiting for daemon 1 ready");
+    assert!(
+      Instant::now() < ready_deadline,
+      "timed out waiting for daemon 1 ready"
+    );
     sleep(Duration::from_millis(5)).await;
   }
 
@@ -847,8 +876,14 @@ async fn graceful_drain_while_running_returns_to_submitted_and_resumes_on_restar
     CompactionJobState::Submitted,
     "graceful drain must return Running job to Submitted, not Failed"
   );
-  assert_eq!(after_drain.job_li[0].worker_id, None, "must leave zero orphan leases");
-  assert_eq!(after_drain.job_li[0].err_msg, None, "must leave zero permanent failures");
+  assert_eq!(
+    after_drain.job_li[0].worker_id, None,
+    "must leave zero orphan leases"
+  );
+  assert_eq!(
+    after_drain.job_li[0].err_msg, None,
+    "must leave zero permanent failures"
+  );
 
   // Unblock object I/O and start restarted daemon to resume completion.
   *obj.block_get_key.borrow_mut() = None;

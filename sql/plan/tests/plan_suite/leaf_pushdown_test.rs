@@ -4,7 +4,7 @@ use anydb_base::{ColId, IndexId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, IndexScanNode, JoinNode, PlanId, PlanIr, PlanNode, ScanNode,
-  opt::{SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{JoinKind, SetOpKind};

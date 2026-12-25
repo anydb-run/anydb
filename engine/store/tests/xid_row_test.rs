@@ -16,7 +16,10 @@ use crc32fast::Hasher;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn test_aad() -> RowKeyAad<'static> {
-  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+  RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  )
 }
 
 fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
@@ -111,7 +114,10 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
 
   let canonical = encode_canonical_row(&value_li)?;
   assert!(decode_row(&canonical, &projection, &meta, aad).is_err());
-  assert_eq!(decode_canonical_row(&canonical, &projection, &meta)?, value_li);
+  assert_eq!(
+    decode_canonical_row(&canonical, &projection, &meta)?,
+    value_li
+  );
 
   let xmin = 0x1234_5678;
   let tagged = encode_row_xmin(&value_li, xmin, aad)?;

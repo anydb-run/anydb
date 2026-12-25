@@ -36,10 +36,8 @@ fn encode_datum(value: &[f32]) -> BoxResult<Vec<u8>> {
 
 #[test]
 fn r8p2_index_vector_key_order_matches_sql_comparator() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(31),
-    vec![ColId::new(1)],
-  )
-  .with_unique(true);
+  let spec =
+    IndexSpec::new(OrgId::new(1), 4096, IndexId::new(31), vec![ColId::new(1)]).with_unique(true);
   let handle = Handle::Int(1);
   let sample_li = vec![
     Vec::new(),
@@ -98,10 +96,8 @@ fn r8p2_index_vector_key_order_matches_sql_comparator() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(32),
-    vec![ColId::new(1)],
-  )
-  .with_unique(true);
+  let spec =
+    IndexSpec::new(OrgId::new(1), 4096, IndexId::new(32), vec![ColId::new(1)]).with_unique(true);
   let handle = Handle::Int(1);
   let positive = spec
     .entry(&vector_row(vec![0.0]), &handle)?
@@ -136,7 +132,10 @@ fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_composite_following_columns() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(33),
+  let spec = IndexSpec::new(
+    OrgId::new(1),
+    4096,
+    IndexId::new(33),
     vec![ColId::new(1), ColId::new(2)],
   )
   .with_unique(true);
@@ -167,12 +166,10 @@ fn r8p2_index_vector_composite_following_columns() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_include_keeps_raw_sign_bits() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(34),
-    vec![ColId::new(1)],
-  )
-  .with_unique(false)
-  .with_include(vec![ColId::new(2)])
-  .with_handle_kind(HandleKind::CommonHandle);
+  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(34), vec![ColId::new(1)])
+    .with_unique(false)
+    .with_include(vec![ColId::new(2)])
+    .with_handle_kind(HandleKind::CommonHandle);
   let base_row = Row::new()
     .with_field(ColId::new(1), OwnedDatum::Int8(7))
     .with_field(ColId::new(2), OwnedDatum::Vector(vec![-0.0, 1.0]));

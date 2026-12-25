@@ -48,7 +48,8 @@ impl<B: KvStore> CoreKeyspaceSet<B> {
   ) -> Result<Self> {
     let mut slot_view_li: [Option<KeyspaceView<B>>; SLOT_CNT] = array::from_fn(|_| None);
     for (slot, codec, backend) in view_li {
-      let idx = slot_index(slot).ok_or_else(|| Error::config("unsupported keyspace engine slot"))?;
+      let idx =
+        slot_index(slot).ok_or_else(|| Error::config("unsupported keyspace engine slot"))?;
       slot_view_li[idx] = Some(KeyspaceView { codec, backend });
     }
     Self::assemble(layout, slot_view_li)

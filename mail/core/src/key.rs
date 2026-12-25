@@ -17,6 +17,16 @@ pub fn attachment_object_key(
   format!("mail/{tenant_id}/{account_id}/{message_id}/part/{part_idx}")
 }
 
+/// Deterministic raw `.eml` object key for one routed forward outbox task.
+pub fn forward_object_key(tenant_id: u64, outbox_id: u64) -> String {
+  format!("mail/{tenant_id}/forward/{outbox_id}")
+}
+
+/// Deterministic raw `.eml` object key for one Worker-routed message.
+pub fn worker_object_key(tenant_id: u64, message_id: u64) -> String {
+  format!("mail/{tenant_id}/worker/{message_id}")
+}
+
 /// Builds an object reference from deterministic key and payload metadata.
 pub fn blob_ref(
   bucket_resource_id: u64,

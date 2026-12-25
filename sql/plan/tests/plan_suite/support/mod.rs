@@ -3,14 +3,16 @@
 use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
-use anydb_spi_type::EngineId;
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_catalog::{
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, ReplicaIdentity, TableMeta,
+};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{
   Error, ExprTy, OFFLINE_DB_ID, OFFLINE_ORG_ID, PlanId, PlanIr, PlanKey, PlanNode, PlanScope,
   ScanNode, SchemaMeta, TableSnapshot,
-  opt::{PushdownPlan, SplitterCtx, PushdownSplitter},
+  opt::{PushdownPlan, PushdownSplitter, SplitterCtx},
 };
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{Ident, IrExpr, SelectItem};
 use hipstr::LocalHipStr;

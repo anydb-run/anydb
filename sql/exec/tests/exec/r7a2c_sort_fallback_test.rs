@@ -2,7 +2,6 @@
 //! in-place fallback.
 
 use core::mem::size_of;
-use anydb_mock_kv::spi::ScopedMemKvStore;
 use std::error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
@@ -10,6 +9,7 @@ use anydb_exec::{
   AggOrderKey, AggSpec, AggregateExec, DataRow, ExecContext, HierarchyCfg, HierarchyExec, PhysExec,
   Predicate, ScalarExpr, SiblingKey, ValuesExec,
 };
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};

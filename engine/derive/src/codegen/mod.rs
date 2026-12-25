@@ -2,15 +2,15 @@
 
 mod codec;
 
+use codec::{
+  decode_key_field, decode_row_field, encode_key_field, expr_from_u64, expr_to_datum, expr_to_i64,
+  expr_to_u64, key_field_type, sql_type_name,
+};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Ident, Result};
 
 use crate::parse::{FieldSpec, ScalarKind, TableSpec};
-use codec::{
-  decode_key_field, decode_row_field, encode_key_field, expr_from_u64, expr_to_i64, expr_to_u64,
-  expr_to_datum, key_field_type, sql_type_name,
-};
 
 pub fn generate(spec: &TableSpec) -> Result<TokenStream> {
   let struct_ident = &spec.struct_ident;
@@ -104,7 +104,10 @@ fn resolve_fields<'a>(spec: &'a TableSpec, name_li: &[String]) -> Result<Vec<&'a
       .ok_or_else(|| {
         syn::Error::new(
           spec.struct_ident.span(),
-          format!("column `{name}` not found on struct `{}`", spec.struct_ident),
+          format!(
+            "column `{name}` not found on struct `{}`",
+            spec.struct_ident
+          ),
         )
       })?;
     out.push(found);
@@ -196,10 +199,13 @@ fn gen_rel_key(
     let f = pk_fields[0];
     let ident = &f.ident;
     let from_u64 = expr_from_u64(quote!(raw_val), f.scalar, f.ident.span())?;
-    let other_inits = key_fields.iter().filter(|kf| kf.ident != f.ident).map(|kf| {
-      let kident = &kf.ident;
-      quote!(#kident: core::default::Default::default())
-    });
+    let other_inits = key_fields
+      .iter()
+      .filter(|kf| kf.ident != f.ident)
+      .map(|kf| {
+        let kident = &kf.ident;
+        quote!(#kident: core::default::Default::default())
+      });
     quote! {
       let arr: [u8; 8] = bytes
         .try_into()

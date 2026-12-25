@@ -8,6 +8,8 @@
 //! setup. Enabling `pg_abi` only advertises native discovery; the C-ABI host
 //! itself lives in `anydb_pg_abi`.
 
+#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
+mod crypto;
 #[cfg(any(
   feature = "pg_trgm",
   feature = "pgcrypto",
@@ -19,8 +21,6 @@
   feature = "hstore"
 ))]
 mod dispatch;
-#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
-mod crypto;
 #[cfg(feature = "hstore")]
 mod hstore;
 #[cfg(feature = "pgext")]

@@ -1,6 +1,4 @@
-use anydb_trigger::{
-  is_anydb_invoke_fn, is_anydb_invoke_parts, parse_invoke_path,
-};
+use anydb_trigger::{is_anydb_invoke_fn, is_anydb_invoke_parts, parse_invoke_path};
 use hipstr::LocalHipStr;
 
 #[test]

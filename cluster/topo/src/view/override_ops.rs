@@ -149,9 +149,7 @@ impl TopoView {
   }
 
   /// Iterates over all configured prefix overrides without cloning the topology snapshot.
-  pub fn prefix_override_iter(
-    &self,
-  ) -> impl Iterator<Item = (&[u8], ShardId, OwnerOverride)> {
+  pub fn prefix_override_iter(&self) -> impl Iterator<Item = (&[u8], ShardId, OwnerOverride)> {
     self
       .prefix_override
       .iter()
@@ -242,7 +240,11 @@ impl TopoView {
   }
 
   /// Returns `(owner, epoch)` for the active non-expired authoritative override on `shard`.
-  pub fn match_shard_override(&self, shard: ShardId, now_ms: DeadlineMs) -> Option<(NodeId, Epoch)> {
+  pub fn match_shard_override(
+    &self,
+    shard: ShardId,
+    now_ms: DeadlineMs,
+  ) -> Option<(NodeId, Epoch)> {
     self
       .shard_override
       .get(&shard)

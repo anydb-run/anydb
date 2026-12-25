@@ -143,7 +143,10 @@ impl LocalUsageMap {
     let hash = hash_usage_key(key);
     let _ = self.hot.record_hash(hash);
 
-    if let Some(gid) = self.table.find(hash, |id| self.slot_li[id as usize].0 == key) {
+    if let Some(gid) = self
+      .table
+      .find(hash, |id| self.slot_li[id as usize].0 == key)
+    {
       let entry = &mut self.slot_li[gid as usize].1;
       let was_zero = entry.is_zero();
       entry.add(delta);
@@ -207,8 +210,7 @@ impl LocalUsageMap {
   #[inline]
   #[must_use]
   pub fn take_batch(&mut self) -> LocalUsageBatch {
-    let mut batch =
-      LocalUsageBatch::with_capacity_and_hasher(self.active_cnt, Default::default());
+    let mut batch = LocalUsageBatch::with_capacity_and_hasher(self.active_cnt, Default::default());
     for (key, delta) in self.slot_li.drain(..) {
       if !delta.is_zero() {
         batch.insert(key, delta);

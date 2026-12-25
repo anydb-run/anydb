@@ -246,11 +246,17 @@ pub async fn verify_tenant_destroy_ownership<T: TenantDestroySpi + TenantAuthSpi
   active_c: TenantId,
 ) -> CoreResult<(), Box<str>> {
   check(
-    plane.finish_tenant_destroy(active_c, 999_999, None).await.is_err(),
+    plane
+      .finish_tenant_destroy(active_c, 999_999, None)
+      .await
+      .is_err(),
     "unprepared finish_tenant_destroy must return Err",
   )?;
   check(
-    plane.finish_tenant_destroy(active_c, 0, None).await.is_err(),
+    plane
+      .finish_tenant_destroy(active_c, 0, None)
+      .await
+      .is_err(),
     "token=0 finish_tenant_destroy must return Err",
   )?;
 
@@ -265,11 +271,17 @@ pub async fn verify_tenant_destroy_ownership<T: TenantDestroySpi + TenantAuthSpi
   check(tok_a1 > 0 && tok_b > 0, "reclaim tokens must be non-zero")?;
 
   check(
-    plane.finish_tenant_destroy(tenant_a, tok_b, None).await.is_err(),
+    plane
+      .finish_tenant_destroy(tenant_a, tok_b, None)
+      .await
+      .is_err(),
     "cross-tenant (A, tokB) finish_tenant_destroy must return Err",
   )?;
   check(
-    plane.finish_tenant_destroy(tenant_b, tok_a1, None).await.is_err(),
+    plane
+      .finish_tenant_destroy(tenant_b, tok_a1, None)
+      .await
+      .is_err(),
     "cross-tenant (B, tokA) finish_tenant_destroy must return Err",
   )?;
 
@@ -277,9 +289,15 @@ pub async fn verify_tenant_destroy_ownership<T: TenantDestroySpi + TenantAuthSpi
     .prepare_tenant_destroy(tenant_a, None)
     .await
     .map_err(|err| format!("re-prepare tenant_a failed: {err}"))?;
-  check(tok_a2 > tok_a1, "re-prepare must advance token monotonically")?;
   check(
-    plane.finish_tenant_destroy(tenant_a, tok_a1, None).await.is_err(),
+    tok_a2 > tok_a1,
+    "re-prepare must advance token monotonically",
+  )?;
+  check(
+    plane
+      .finish_tenant_destroy(tenant_a, tok_a1, None)
+      .await
+      .is_err(),
     "old prepare token must fail after re-prepare",
   )?;
 

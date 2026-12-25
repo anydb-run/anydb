@@ -9,19 +9,23 @@ use std::{
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_worker::NoopWorkerHost;
-use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
+use anydb_rel_sys::{
+  OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey,
+  schema_to_table_meta,
+};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_rel::{RelKey, RelRow, RowBuilder, decode_static_row_with};
+use anydb_spi_rel::{RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, decode_static_row_with};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DeadlineMs, EngineId, RowScratch, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{
-  BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
-  TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,
-  WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
+  BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost,
+  WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
+use anydb_store::{KvRelEngine, rel_table_range};
 use anydb_worker_trigger::{
   EngineInvoker, KvTriggerOutbox, OutboxItem, TriggerClock, TriggerDispatcher, TriggerErr,
   TriggerLoop, TriggerOutbox, TriggerWake, WorkerInvoker,
@@ -148,7 +152,10 @@ async fn short_reply_never_acknowledges_missing_events() {
   outbox
     .enqueue_in_txn(&mut txn, &sample_item(2, "/ops/cert/dispatch", 3, 100))
     .unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let outcome_li = Rc::new(RefCell::new(vec![TriggerOutcome::Ack]));
   let call_cnt = Rc::new(Cell::new(0));
   let disp = TriggerDispatcher::new(
@@ -183,7 +190,10 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
   outbox
     .enqueue_in_txn(&mut txn, &sample_item(9, "/ops/cert/dispatch", 1, 100))
     .unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let rec_li = Rc::new(RefCell::new(Vec::new()));
   let disp = TriggerDispatcher::new(
     outbox.clone(),
@@ -249,7 +259,10 @@ async fn ten_thousand_distinct_paths_group_in_linear_time() {
       .enqueue_in_txn(&mut txn, &sample_item(id, &format!("/m/{id}"), 1, 100))
       .unwrap();
   }
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let disp = TriggerDispatcher::new(
     outbox,
     CountingInvoker {
@@ -330,7 +343,10 @@ async fn event_driven_loop_stays_idle_without_polling() {
   item.next_attempt_ms = 5000;
   let mut txn = kv.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let next = loop_runner.step(&wake, 10).await.unwrap();
   assert!(next.is_some());
   assert_eq!(call_cnt.get(), 1);
@@ -681,7 +697,10 @@ impl KvStore for FailErrorStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -720,7 +739,10 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
   outbox
     .enqueue_in_txn(&mut txn, &sample_item(33, "/ops/cert/dispatch", 1, 100))
     .unwrap();
-  txn.commit(&[store.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[store.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let reject = TriggerOutcome::Reject {
     code: Box::from("BAD_EVENT"),
     msg: Box::from("invalid payload"),
@@ -793,7 +815,10 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
   let item = sample_item(41, "/ops/cert/dispatch", 1, 100);
   let mut txn = kv.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let prefix = tenant_main_prefix(tenant, sys_table_id::OUTBOX);
   let end = prefix_upper(&prefix).unwrap();
   let rows = kv
@@ -831,7 +856,10 @@ async fn if34_shared_store_claim_takeover_fences_stale_owner() {
   item.next_attempt_ms = 200;
   let mut txn = kv.begin(None).await.unwrap();
   ob_a.enqueue_in_txn(&mut txn, &item).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   let ready = ob_a.poll_ready(200, 10).await.unwrap();
   assert_eq!(ready.len(), 1);
@@ -922,7 +950,10 @@ async fn if34_poll_ready_and_next_due_skip_unrelated_user_tables() {
   immediate.tenant_id = tenant_a;
   immediate.target_path = FnPath::parse_single(tenant_a, "/ops/cert/dispatch", None).unwrap();
   outbox.enqueue_in_txn(&mut txn, &immediate).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   assert_eq!(outbox.next_due_ms().await.unwrap(), Some(100));
   let ready_100 = outbox.poll_ready(100, 10).await.unwrap();
@@ -963,7 +994,10 @@ async fn if34_future_drop_before_commit_and_before_ack_allows_same_instance_reco
   item1.next_attempt_ms = 1000;
   let mut txn = inner.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item1).unwrap();
-  txn.commit(&[inner.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[inner.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   // Case A: Suspend and drop dispatch Future BEFORE claim txn commits.
   // 1st begin = poll_ready (rollback), 2nd = claim commit.
@@ -985,7 +1019,10 @@ async fn if34_future_drop_before_commit_and_before_ack_allows_same_instance_reco
   item2.next_attempt_ms = 2000;
   let mut txn = inner.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item2).unwrap();
-  txn.commit(&[inner.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[inner.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   // 1st begin in dispatch_once = poll_ready (read-only rollback), 2nd = claim commit, 3rd = ack commit.
   store.yield_nth_outbox_commit.set(3);
@@ -1036,7 +1073,10 @@ async fn if34_partial_batch_claim_failure_recovers_for_100_rounds_with_zero_back
     let mut txn = inner.begin(None).await.unwrap();
     outbox.enqueue_in_txn(&mut txn, &item1).unwrap();
     outbox.enqueue_in_txn(&mut txn, &item2).unwrap();
-    txn.commit(&[inner.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+    txn
+      .commit(&[inner.shard_fence(b"outbox").unwrap()], None)
+      .await
+      .unwrap();
 
     // 1st begin = poll_ready (no commit), 2nd = 1st item claim (succeeds), 3rd = 2nd item claim (fails).
     store.fail_nth_outbox_commit.set(3);
@@ -1078,7 +1118,10 @@ async fn write_raw_outbox_entry(
   let key = tenant_row_key(shard_tenant, sys_table_id::OUTBOX, handle.as_slice());
   let mut txn = kv.begin(None).await.unwrap();
   txn.put(key, val).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 }
 
 #[hio::test]
@@ -1236,7 +1279,10 @@ async fn if67_rejects_invalid_origin_runner_and_target_at_outbox_decode_boundary
   let mut txn = kv.begin(None).await.unwrap();
   let rt_item = sample_item(9103, "  /ops/cert/roundtrip/  ", 2, 100);
   rt_outbox.enqueue_in_txn(&mut txn, &rt_item).unwrap();
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
   let rt_disp = TriggerDispatcher::new(
     rt_outbox,
     PathCapturingInvoker(Rc::clone(&seen_targets)),
@@ -1249,7 +1295,10 @@ async fn if67_rejects_invalid_origin_runner_and_target_at_outbox_decode_boundary
   assert_eq!(rt_stats.delivered, 1);
   assert_eq!(
     seen_targets.borrow().as_slice(),
-    &[(TenantId::new(7).unwrap(), String::from("ops/cert/roundtrip"))]
+    &[(
+      TenantId::new(7).unwrap(),
+      String::from("ops/cert/roundtrip")
+    )]
   );
 }
 
@@ -1270,15 +1319,14 @@ async fn if40_outbox_scan_reuses_scratch_across_tenants_varlen_and_corrupt_rows(
     item.next_attempt_ms = 2000 + idx;
     item.event.payload = vec![b'x'; (idx as usize % 64) + 1];
     item.event.locator = (idx % 3 == 0).then(|| vec![1, 2, 3, 4]);
-    item.target_path = FnPath::parse_single(
-      tid,
-      "/ops/cert/batch",
-      (idx % 5 == 0).then_some("v1"),
-    )
-    .unwrap();
+    item.target_path =
+      FnPath::parse_single(tid, "/ops/cert/batch", (idx % 5 == 0).then_some("v1")).unwrap();
     outbox.enqueue_in_txn(&mut txn, &item).unwrap();
   }
-  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
 
   assert_eq!(outbox.next_due_ms().await.unwrap(), Some(2000));
   let ready = outbox.poll_ready(2500, 200).await.unwrap();
@@ -1299,10 +1347,211 @@ async fn if40_outbox_scan_reuses_scratch_across_tenants_varlen_and_corrupt_rows(
     tenant_id: t1.get(),
     ..OutboxEntry::default()
   };
-  let bad_key = tenant_row_key(t1, sys_table_id::OUTBOX, bad_entry.key().to_handle().as_slice());
+  let bad_key = tenant_row_key(
+    t1,
+    sys_table_id::OUTBOX,
+    bad_entry.key().to_handle().as_slice(),
+  );
   let mut wtxn = kv.begin(None).await.unwrap();
   wtxn.put(bad_key, b"SROW\x00".to_vec()).unwrap();
-  wtxn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
-  assert!(matches!(outbox.next_due_ms().await, Err(TriggerErr::Codec(_))));
-  assert!(matches!(outbox.poll_ready(2500, 10).await, Err(TriggerErr::Codec(_))));
+  wtxn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+  // Corrupt SROW payload in outbox does not trip key-only next_due_ms, and is rejected on poll_ready.
+  let bad_entry = OutboxEntry {
+    next_attempt_ms: 1000,
+    event_id: 999_999,
+    tenant_id: t1.get(),
+    ..OutboxEntry::default()
+  };
+  let bad_key = tenant_row_key(
+    t1,
+    sys_table_id::OUTBOX,
+    bad_entry.key().to_handle().as_slice(),
+  );
+  let mut wtxn = kv.begin(None).await.unwrap();
+  wtxn.put(bad_key, b"SROW\x00".to_vec()).unwrap();
+  wtxn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(1000));
+  assert!(matches!(
+    outbox.poll_ready(2500, 10).await,
+    Err(TriggerErr::Codec(_))
+  ));
+}
+
+#[hio::test]
+async fn rv18_04_outbox_caches_tenants_zero_payload_decode_and_hop_depth_code() {
+  struct CountingRejectInvoker {
+    attempt_seen: Rc<RefCell<Vec<u32>>>,
+  }
+
+  impl WorkerInvoker for CountingRejectInvoker {
+    async fn invoke_trigger(&self, _path: &FnPath, event: &TriggerEvent) -> TriggerOutcome {
+      self.attempt_seen.borrow_mut().push(event.attempt);
+      if event.attempt < 3 {
+        TriggerOutcome::Retry {
+          code: Box::from("TIMEOUT"),
+          msg: Box::from("transient timeout"),
+        }
+      } else {
+        TriggerOutcome::Reject {
+          code: Box::from("LOOP_DEPTH_EXCEEDED"),
+          msg: Box::from("hop guard tripped"),
+        }
+      }
+    }
+  }
+
+  let kv = MemKvStore::new();
+  // Seed 1,000 idle tenant rows without any outbox rows.
+  let mut batch = Vec::with_capacity(1000);
+  let mut fence_li = Vec::new();
+  for raw_id in 500..=1_499_u64 {
+    let (mut key, _) =
+      rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT).expect("tenant range");
+    key.push(b'r');
+    key.extend_from_slice(&raw_id.to_be_bytes());
+    if fence_li.is_empty() {
+      fence_li.push(kv.shard_fence(&key).expect("fence"));
+    }
+    batch.push(WriteItem {
+      key,
+      op: WriteOp::Put(vec![1]),
+      cond: WriteCond::None,
+    });
+  }
+  kv.write_batch(&fence_li, &batch, None).await.unwrap();
+
+  let writer_outbox = KvTriggerOutbox::new(kv.clone());
+  let t1 = TenantId::new(3_001).unwrap();
+  let t2 = TenantId::new(3_002).unwrap();
+  let mut txn = kv.begin(None).await.unwrap();
+
+  let mut item1 = sample_item(42_001, "/ops/cert/hop", 3, 10);
+  item1.event.origin_tenant_id = t1;
+  item1.event.runner_tenant_id = t1;
+  item1.tenant_id = t1;
+  item1.event.hop_depth = 1;
+  item1.next_attempt_ms = 1_000;
+  writer_outbox.enqueue_in_txn(&mut txn, &item1).unwrap();
+
+  let mut item2 = sample_item(42_002, "/ops/cert/hop", 3, 10);
+  item2.event.origin_tenant_id = t2;
+  item2.event.runner_tenant_id = t2;
+  item2.tenant_id = t2;
+  item2.next_attempt_ms = 2_000;
+  writer_outbox.enqueue_in_txn(&mut txn, &item2).unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+
+  // Cold handle discovers active tenants at most once across 10 next_due_ms calls with zero payload decodes.
+  let cold_outbox = KvTriggerOutbox::new(kv.clone());
+  let before_decoded = cold_outbox.decoded_payload_cnt();
+  for _ in 0..10 {
+    assert_eq!(cold_outbox.next_due_ms().await.unwrap(), Some(1_000));
+  }
+  assert_eq!(cold_outbox.full_discovery_cnt(), 1);
+  assert_eq!(cold_outbox.decoded_payload_cnt(), before_decoded);
+
+  // Drive item1 to terminal failure on attempt 3 while hop_depth=1, then inspect R03 trigger_error (Table 8).
+  let disp = TriggerDispatcher::new(
+    cold_outbox,
+    CountingRejectInvoker {
+      attempt_seen: Rc::new(RefCell::new(Vec::new())),
+    },
+    RecordingErrorSink {
+      fail: Cell::new(false),
+      rec_li: Rc::new(RefCell::new(Vec::new())),
+    },
+  );
+  let _ = disp.dispatch_once(1_000, 1).await.unwrap();
+  let _ = disp.dispatch_once(1_100, 1).await.unwrap();
+  let s3 = disp.dispatch_once(1_500, 1).await.unwrap();
+  assert_eq!(s3.terminal_failed, 1);
+
+  let rel = KvRelEngine::new(kv.clone());
+  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
+  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  let rtxn = rel
+    .begin(
+      t1,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::TRIGGER_ERROR,
+    )
+    .await
+    .unwrap();
+  let err_row = TriggerErrorRecord::get(
+    &rtxn,
+    &TriggerErrorRecordKey {
+      tenant_id: t1.get(),
+      error_id: 42_001,
+    },
+  )
+  .await
+  .unwrap()
+  .expect("R03 trigger_error row present");
+  rtxn.rollback().await.unwrap();
+
+  assert_eq!(
+    err_row.hop_depth, 1,
+    "hop_depth must reflect event hop_depth, not retry attempt"
+  );
+  assert_eq!(
+    err_row.code, 1001,
+    "LOOP_DEPTH_EXCEEDED must map deterministically to 1001"
+  );
+  assert!(err_row.message.contains("attempt=3"));
+
+  let raw_sys_err = kv
+    .scan(&KeyRange::forward(b"sys/err/", b"sys/erz", 10), None, None)
+    .await
+    .unwrap();
+  assert!(
+    raw_sys_err.is_empty(),
+    "bare sys/err/ keys must never be written"
+  );
+}
+
+#[hio::test]
+async fn rv18_04_poll_ready_discovers_external_tenant_after_empty_cache() {
+  let kv = MemKvStore::new();
+  let reader = KvTriggerOutbox::new(kv.clone());
+  assert!(reader.poll_ready(1_000, 16).await.unwrap().is_empty());
+  assert_eq!(reader.next_due_ms().await.unwrap(), None);
+
+  // External handle writes a future item and an immediate item for a brand-new tenant.
+  let writer = KvTriggerOutbox::new(kv.clone());
+  let t_ext = TenantId::new(7_001).unwrap();
+  let mut txn = kv.begin(None).await.unwrap();
+  let mut future = sample_item(51_001, "/ops/cert/ext", 2, 10);
+  future.event.origin_tenant_id = t_ext;
+  future.event.runner_tenant_id = t_ext;
+  future.tenant_id = t_ext;
+  future.next_attempt_ms = 50_000;
+  writer.enqueue_in_txn(&mut txn, &future).unwrap();
+  let mut due = sample_item(51_002, "/ops/cert/ext", 2, 10);
+  due.event.origin_tenant_id = t_ext;
+  due.event.runner_tenant_id = t_ext;
+  due.tenant_id = t_ext;
+  due.next_attempt_ms = 1_000;
+  writer.enqueue_in_txn(&mut txn, &due).unwrap();
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+
+  let ready = reader.poll_ready(1_500, 16).await.unwrap();
+  assert_eq!(ready.len(), 1);
+  assert_eq!(ready[0].event.event_id, 51_002);
+
+  let disc_after_poll = reader.full_discovery_cnt();
+  assert_eq!(reader.next_due_ms().await.unwrap(), Some(1_000));
+  assert_eq!(reader.full_discovery_cnt(), disc_after_poll);
 }

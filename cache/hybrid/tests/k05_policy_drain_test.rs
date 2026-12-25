@@ -10,14 +10,7 @@ use core::{
   time::Duration,
 };
 use std::{
-  cell::RefCell,
-  env, fs,
-  io::Error as StdIoError,
-  mem,
-  path::PathBuf,
-  pin::pin,
-  process,
-  rc::Rc,
+  cell::RefCell, env, fs, io::Error as StdIoError, mem, path::PathBuf, pin::pin, process, rc::Rc,
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
@@ -29,9 +22,9 @@ use hio_buf::AlignedBuf;
 use hio_cache::{AlwaysAdmit, HybridCfg, RecoverMode, RegionCfg, WritePolicy};
 use hio_exec::spawn_local;
 use hio_trait::{
-  Advise, BufResult, Cap, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut,
-  IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
-  OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
+  Advise, BufResult, Cap, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut, IoDriver,
+  IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut, OpenOpt as DriverOpenOpt,
+  PathOwned, PathView, SyncMode,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -164,7 +157,9 @@ impl FsDriver for FaultDriver {
     if f > 0 {
       self.fail_writes.set(f - 1);
       return (
-        Err(HioIoError::from(StdIoError::other("injected write failure"))),
+        Err(HioIoError::from(StdIoError::other(
+          "injected write failure",
+        ))),
         buf,
       );
     }
@@ -317,7 +312,10 @@ struct FillLoader {
 
 impl BlockLoader for FillLoader {
   async fn load(&self, key: BlockKey) -> CacheResult<AlignedBuf> {
-    Ok(AlignedBuf::from_slice(&vec![self.byte; key.block_len as usize]))
+    Ok(AlignedBuf::from_slice(&vec![
+      self.byte;
+      key.block_len as usize
+    ]))
   }
 }
 
@@ -385,7 +383,10 @@ async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
       .unwrap();
   }
   let err = cache.try_drain_writes().await;
-  assert!(err.is_err(), "{policy:?}: expected write failure propagation");
+  assert!(
+    err.is_err(),
+    "{policy:?}: expected write failure propagation"
+  );
   assert!(cache.stats().write_failed >= 1);
 
   // 4. Bounded queue drops overflow writes and increments `write_dropped`.
@@ -393,7 +394,13 @@ async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
   for idx in 0_u64..12 {
     let k = make_key(10, idx * 4096, 4096);
     let _ = cache
-      .get_or_load(k, &FillLoader { byte: (idx + 1) as u8 }, CacheHint::Normal)
+      .get_or_load(
+        k,
+        &FillLoader {
+          byte: (idx + 1) as u8,
+        },
+        CacheHint::Normal,
+      )
       .await
       .unwrap();
   }

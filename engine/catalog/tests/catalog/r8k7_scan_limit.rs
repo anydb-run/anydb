@@ -25,11 +25,7 @@ fn row(idx: usize, val_byte: usize) -> RawPair {
   (format!("r8k7/{idx:06}").into_bytes(), vec![b'v'; val_byte])
 }
 
-async fn seed_rows(
-  catalog: &Catalog<TestStore>,
-  cnt: usize,
-  val_byte: usize,
-) -> TestResult<()> {
+async fn seed_rows(catalog: &Catalog<TestStore>, cnt: usize, val_byte: usize) -> TestResult<()> {
   let mut pos = 0_usize;
   while pos < cnt {
     let end = (pos + 100).min(cnt);

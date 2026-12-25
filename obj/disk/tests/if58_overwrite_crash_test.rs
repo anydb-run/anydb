@@ -241,7 +241,11 @@ fn if58_o13_full_4_cutpoints_20_rounds() {
           .unwrap();
         drop(store);
         let seg_path = dir.0.join("segments").join("seg_000000.dat");
-        let mut f = OpenOptions::new().read(true).write(true).open(&seg_path).unwrap();
+        let mut f = OpenOptions::new()
+          .read(true)
+          .write(true)
+          .open(&seg_path)
+          .unwrap();
         use std::io::{Seek, SeekFrom};
         f.seek(SeekFrom::Start(b_rel_off as u64)).unwrap();
         f.write_all(&ref_b_seg_bytes).unwrap();
@@ -261,7 +265,11 @@ fn if58_o13_full_4_cutpoints_20_rounds() {
           .unwrap();
         drop(store);
         let seg_path = dir.0.join("segments").join("seg_000000.dat");
-        let mut sf = OpenOptions::new().read(true).write(true).open(&seg_path).unwrap();
+        let mut sf = OpenOptions::new()
+          .read(true)
+          .write(true)
+          .open(&seg_path)
+          .unwrap();
         use std::io::{Seek, SeekFrom};
         sf.seek(SeekFrom::Start(b_rel_off as u64)).unwrap();
         sf.write_all(&ref_b_seg_bytes).unwrap();
@@ -289,14 +297,8 @@ fn if58_o13_full_4_cutpoints_20_rounds() {
           .await
           .unwrap();
         drop(store);
-        assert_committed_intact_and_cas_follow_up(
-          &cfg,
-          &key,
-          &ref_meta_b,
-          &payload_b,
-          &payload_c,
-        )
-        .await;
+        assert_committed_intact_and_cas_follow_up(&cfg, &key, &ref_meta_b, &payload_b, &payload_c)
+          .await;
       }
     }
   });

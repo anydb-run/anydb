@@ -13,11 +13,7 @@ use anydb_spi_net::{
 use hio_sync::AbortSource;
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
-  if cond {
-    Ok(())
-  } else {
-    Err(Box::from(msg))
-  }
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
 async fn join2<A, B>(fut_a: A, fut_b: B) -> (A::Output, B::Output)

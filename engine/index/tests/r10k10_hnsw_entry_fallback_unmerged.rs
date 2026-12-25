@@ -90,10 +90,7 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     let primary = spec.adjacency_key(0, entry)?;
     commit_mutation_li(
       &kv,
-      vec![CatalogMutation::put(
-        &primary,
-        &encode_adjacency(&extra_li),
-      )],
+      vec![CatalogMutation::put(&primary, &encode_adjacency(&extra_li))],
       budget,
     )
     .await?;
@@ -109,7 +106,9 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
       .find(|node| KvHnsw::node_level(*node, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL) >= 1)
       .ok_or(Error::CorruptEntry("no high-level node id"))?;
     let pending_vector = [200.0_f32, 0.0, 0.0, 0.0];
-    index.put_node(pending, &pending_vector, &[], budget).await?;
+    index
+      .put_node(pending, &pending_vector, &[], budget)
+      .await?;
     index.enqueue(pending, budget).await?;
 
     let mut expected: Vec<u64> = live_li.clone();
@@ -141,7 +140,9 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     let adjacency = kv
       .get(&spec.adjacency_key(0, pending)?, None, None)
       .await?
-      .ok_or(Error::CorruptEntry("merged pending node has no adjacency row"))?;
+      .ok_or(Error::CorruptEntry(
+        "merged pending node has no adjacency row",
+      ))?;
     assert!(
       !decode_adjacency(&adjacency)?.is_empty(),
       "the merged pending node was not linked into the graph"

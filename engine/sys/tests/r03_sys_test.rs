@@ -5,19 +5,19 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
+
 use anydb_mock_rel::MemRelEngine;
-use anydb_spi_rel::{
-  CdcMode, KeyBuilder, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, ShardKey,
-  StaticHandleLayout, StaticTable, TableKind, WritePolicy,
-};
-use anydb_spi_type::{DatabaseId, RowCodec, RowScratch, SchemaId, SqlType, TableId, TenantId};
 use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
   CredentialRow, CronJobRow, GlobalNameRow, OutboxEntry, OutboxEnvelope, PrincipalPgRow,
   PrincipalRow, TENANT_SCHEMA, TenantRow, TriggerRuleRecord, control_plane_schema,
   schema_to_table_meta,
 };
-use anydb_spi_rel::SpiRowCodec;
+use anydb_spi_rel::{
+  CdcMode, KeyBuilder, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, ShardKey, SpiRowCodec,
+  StaticHandleLayout, StaticTable, TableKind, WritePolicy,
+};
+use anydb_spi_type::{DatabaseId, RowCodec, RowScratch, SchemaId, SqlType, TableId, TenantId};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -220,7 +220,10 @@ fn derived_rel_static_table_crud_over_mem_rel_engine() {
       is_alert_rule: false,
     });
     OutboxEntry::put(&mut txn, &outbox).await.unwrap();
-    let got_ob = OutboxEntry::get(&txn, &outbox.key()).await.unwrap().unwrap();
+    let got_ob = OutboxEntry::get(&txn, &outbox.key())
+      .await
+      .unwrap()
+      .unwrap();
     assert_eq!(got_ob.decode_envelope().unwrap().trace_id, 888);
 
     let cron = CronJobRow {

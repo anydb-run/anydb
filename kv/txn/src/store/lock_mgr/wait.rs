@@ -9,8 +9,7 @@ use core::{
 use anydb_spi_kv::{KvErr, KvResult, LockMode};
 use anydb_spi_type::{DeadlineMs, ShardId};
 
-use super::PessLockMgr;
-use super::deadlock::can_acquire_now;
+use super::{PessLockMgr, deadlock::can_acquire_now};
 use crate::store::check_deadline;
 
 type UndoEntry = (Vec<u8>, Option<LockMode>);
@@ -114,12 +113,12 @@ impl Drop for PessWaiterGuard {
     if self.disarmed {
       return;
     }
-    let wakers = self.mgr.inner.borrow_mut().remove_waiter(
-      self.shard,
-      &self.key,
-      self.waiter_id,
-      self.txn_id,
-    );
+    let wakers =
+      self
+        .mgr
+        .inner
+        .borrow_mut()
+        .remove_waiter(self.shard, &self.key, self.waiter_id, self.txn_id);
     wake_all(wakers);
   }
 }

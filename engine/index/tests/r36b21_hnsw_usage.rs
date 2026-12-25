@@ -113,7 +113,10 @@ impl KvStore for LoggingStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -171,7 +174,11 @@ fn r36b21_new_batch_commit_keeps_three_staging_reads() -> TestResult {
       .collect::<Result<Vec<_>, _>>()?;
     for key in &observed_key_li {
       assert!(
-        log.keys.borrow().iter().any(|request| request.contains(key)),
+        log
+          .keys
+          .borrow()
+          .iter()
+          .any(|request| request.contains(key)),
         "vector and delta old widths must ride the existing staging reads"
       );
     }
@@ -286,7 +293,9 @@ fn r36b26_old_vector_raw_width_controls_signed_delta() -> TestResult {
       vector: &vector,
       neighbor_li: &[],
     }];
-    index.put_and_enqueue_batch(&write_li, TimeoutBudget::empty()).await?;
+    index
+      .put_and_enqueue_batch(&write_li, TimeoutBudget::empty())
+      .await?;
     let (delta, _) = index.take_usage_delta();
     let after = i128::from(prefix_byte(&kv, &prefix).await?);
     assert_eq!(

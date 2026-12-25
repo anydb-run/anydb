@@ -114,7 +114,11 @@ fn decode_cond_fields(w: WireCondRef<'_>) -> ObjResult<PutCond> {
     0 => PutMatch::Overwrite,
     1 => PutMatch::IfAbsent,
     2 => PutMatch::IfVersion(w.expected_version),
-    other => return Err(ObjErr::Protocol(format!("unknown PutMatch tag {other}").into())),
+    other => {
+      return Err(ObjErr::Protocol(
+        format!("unknown PutMatch tag {other}").into(),
+      ));
+    }
   };
   let fence = if w.has_fence {
     Some(SpiFenceReq::new(w.fence_scope, Epoch(w.fence_epoch)))
@@ -496,7 +500,9 @@ pub fn encode_obj_err(err: &ObjErr) -> (u16, String) {
     ObjErr::InvalidRange => (ERR_INVALID_RANGE, String::new()),
     ObjErr::InvalidKey => (ERR_INVALID_KEY, String::new()),
     ObjErr::InvalidArg(msg) => (ERR_INVALID_ARG, msg.as_ref().to_owned()),
-    ObjErr::PayloadTooLarge { limit, actual } => (ERR_PAYLOAD_TOO_LARGE, format!("{limit}:{actual}")),
+    ObjErr::PayloadTooLarge { limit, actual } => {
+      (ERR_PAYLOAD_TOO_LARGE, format!("{limit}:{actual}"))
+    }
     ObjErr::Protocol(msg) => (ERR_PROTOCOL, msg.as_ref().to_owned()),
     ObjErr::Cancelled => (ERR_CANCELLED, String::new()),
     ObjErr::Io(e) => (ERR_IO, e.to_string()),
@@ -569,12 +575,11 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
             format!("out-of-range actual alg tag for code {code}: {msg}").into(),
           );
         };
-        let (Ok(expected), Ok(actual)) =
-          (ChecksumAlg::from_tag(exp_tag), ChecksumAlg::from_tag(act_tag))
-        else {
-          return ObjErr::Protocol(
-            format!("invalid alg tag pair for code {code}: {msg}").into(),
-          );
+        let (Ok(expected), Ok(actual)) = (
+          ChecksumAlg::from_tag(exp_tag),
+          ChecksumAlg::from_tag(act_tag),
+        ) else {
+          return ObjErr::Protocol(format!("invalid alg tag pair for code {code}: {msg}").into());
         };
         ObjErr::ChecksumAlgMismatch { expected, actual }
       }
@@ -582,9 +587,9 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
     },
     ERR_UNKNOWN_CHECKSUM_ALG => match msg.parse::<u8>() {
       Ok(tag) => ObjErr::UnknownChecksumAlg { tag },
-      Err(_) => ObjErr::Protocol(
-        format!("malformed unknown alg tag for code {code}: {msg}").into(),
-      ),
+      Err(_) => {
+        ObjErr::Protocol(format!("malformed unknown alg tag for code {code}: {msg}").into())
+      }
     },
     ERR_INVALID_RANGE => ObjErr::InvalidRange,
     ERR_INVALID_KEY => ObjErr::InvalidKey,
@@ -592,14 +597,10 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
     ERR_PAYLOAD_TOO_LARGE => match parse_pair_u64(code, msg) {
       Ok((limit, actual)) => {
         let Ok(limit) = usize::try_from(limit) else {
-          return ObjErr::Protocol(
-            format!("out-of-range limit for code {code}: {msg}").into(),
-          );
+          return ObjErr::Protocol(format!("out-of-range limit for code {code}: {msg}").into());
         };
         let Ok(actual) = usize::try_from(actual) else {
-          return ObjErr::Protocol(
-            format!("out-of-range actual for code {code}: {msg}").into(),
-          );
+          return ObjErr::Protocol(format!("out-of-range actual for code {code}: {msg}").into());
         };
         ObjErr::PayloadTooLarge { limit, actual }
       }

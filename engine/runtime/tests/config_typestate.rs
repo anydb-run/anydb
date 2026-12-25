@@ -8,7 +8,6 @@ use anydb_runtime::{
     DEFAULT_RESOURCE_GROUP_INTERNAL_BG, DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
     DEFAULT_RESOURCE_GROUP_OLTP_HIGH, DEFAULT_RESOURCE_GROUP_THROTTLED,
   },
-  runtime::validate_resource_groups,
 };
 use hio_conn::TlsMode;
 
@@ -103,7 +102,6 @@ fn resource_groups_must_be_dedicated_and_distinct() {
       resource_group_internal: internal.to_owned(),
       ..AnyDbConfig::default()
     };
-    assert!(validate_resource_groups(&raw).is_err());
     let err = raw
       .validate()
       .expect_err("an unusable resource group configuration must be rejected");

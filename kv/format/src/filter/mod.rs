@@ -5,6 +5,8 @@ mod wire;
 use core::cmp::Ordering;
 
 use ihash::hash64;
+pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, FilterKind, SstFilterRef};
+use wire::{FilterInner, OwnedChunk, OwnedRangeDigest, encode_filter_frame};
 use xor_filter::{
   Bf8, DEFAULT_BITS_PER_KEY, DEFAULT_MAX_LEN, DEFAULT_RESULT_BITS, FastLocalBloom, RangeDigest,
   Ribbon, Scratch, push_prefix_hash_after,
@@ -14,9 +16,6 @@ use crate::{
   codec::{read_u32_le, read_u64_le},
   error::{FormatErr, FormatResult},
 };
-
-pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, FilterKind, SstFilterRef};
-use wire::{FilterInner, OwnedChunk, OwnedRangeDigest, encode_filter_frame};
 
 /// Key count below which `FastLocalBloom` avoids Binary Fuse fixed header overhead.
 pub const SMALL_FILTER_KEY_LIMIT: usize = 128;
@@ -217,9 +216,8 @@ impl SstFilterBuilder {
     let range_digest = if self.range_max_len > 0 && !self.prefix_hashes.is_empty() {
       self.prefix_hashes.sort_unstable();
       self.prefix_hashes.dedup();
-      let digest =
-        RangeDigest::from_unique_prefix_hash_li(&self.prefix_hashes, self.range_max_len)
-          .map_err(|e| FormatErr::InvalidBlock(format!("range digest build failed: {e}").into()))?;
+      let digest = RangeDigest::from_unique_prefix_hash_li(&self.prefix_hashes, self.range_max_len)
+        .map_err(|e| FormatErr::InvalidBlock(format!("range digest build failed: {e}").into()))?;
       Some(OwnedRangeDigest::from_digest(&digest))
     } else {
       None
@@ -499,7 +497,12 @@ impl SstFilter {
 
   /// Serializes into an uncompressed, CRC32C-protected `AFLT` frame with checked `u32` bounds.
   pub fn try_encode(&self) -> FormatResult<Vec<u8>> {
-    encode_filter_frame(self.omitted, self.has_bounds, self.has_range, &self.chunk_li)
+    encode_filter_frame(
+      self.omitted,
+      self.has_bounds,
+      self.has_range,
+      &self.chunk_li,
+    )
   }
 
   /// Verifies CRC32C first, rejects unknown tags or malformed layouts, and decodes into an owned filter.
@@ -600,7 +603,10 @@ fn decode_filter_owned(buf: &[u8], pos: &mut usize) -> FormatResult<FilterInner>
   }
 }
 
-fn decode_range_digest_owned(buf: &[u8], pos: &mut usize) -> FormatResult<Option<OwnedRangeDigest>> {
+fn decode_range_digest_owned(
+  buf: &[u8],
+  pos: &mut usize,
+) -> FormatResult<Option<OwnedRangeDigest>> {
   let &present = buf.get(*pos).ok_or(FormatErr::Truncated)?;
   *pos = pos.checked_add(1).ok_or(FormatErr::Truncated)?;
   if present == 0 {
@@ -619,7 +625,9 @@ fn decode_range_digest_owned(buf: &[u8], pos: &mut usize) -> FormatResult<Option
   let seed = read_u64_le(buf, *pos + 1)?;
   let block_n = read_u32_le(buf, *pos + 9)?;
   let byte_len = read_u32_le(buf, *pos + 13)? as usize;
-  let data_end = header_end.checked_add(byte_len).ok_or(FormatErr::Truncated)?;
+  let data_end = header_end
+    .checked_add(byte_len)
+    .ok_or(FormatErr::Truncated)?;
   let data = buf.get(header_end..data_end).ok_or(FormatErr::Truncated)?;
   *pos = data_end;
   OwnedRangeDigest::from_parts(seed, block_n, max_len, data.into()).map(Some)

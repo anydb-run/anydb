@@ -1,9 +1,45 @@
 //! Configuration, durability semantics, and async loss window for [`crate::LsmEngine`].
 
-use anydb_kv_format::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE};
+use anydb_kv_format::{CompressionKind, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE};
 use anydb_spi_type::Epoch;
 
 use crate::error::{LsmErr, LsmResult};
+
+/// Per-tier I/O counters recording operation count, byte volume, and accumulated latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TierIoStats {
+  /// Completed tier operations.
+  pub ops: u64,
+  /// Total encoded bytes read or written for this tier.
+  pub bytes: u64,
+  /// Cumulative monotonic elapsed nanoseconds observed across tier operations.
+  pub elapsed_ns: u64,
+}
+
+impl TierIoStats {
+  pub(crate) fn record(&mut self, bytes: u64, elapsed_ns: u64) {
+    self.ops = self.ops.saturating_add(1);
+    self.bytes = self.bytes.saturating_add(bytes);
+    self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed_ns);
+  }
+}
+
+/// Snapshot of read/write byte volume and latency broken down by compression tier (`off`/`hot`/`cold`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TierStatSnapshot {
+  /// Uncompressed (`CompressionKind::Raw`) SST writes.
+  pub off_write: TierIoStats,
+  /// Hot-tier (`Lz4Frame`, level `< 2`) SST writes.
+  pub hot_write: TierIoStats,
+  /// Cold-tier (`Mzstd`, level `>= 2`) SST writes.
+  pub cold_write: TierIoStats,
+  /// Uncompressed (`CompressionKind::Raw`) data block reads.
+  pub off_read: TierIoStats,
+  /// Hot-tier (`level < 2`, compressed) data block reads.
+  pub hot_read: TierIoStats,
+  /// Cold-tier (`level >= 2`, compressed) data block reads.
+  pub cold_read: TierIoStats,
+}
 
 /// Durability policy controlling when WAL frames are persisted to object storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,6 +95,8 @@ pub struct LsmCfg {
   pub wal_pending_max_bytes: usize,
   /// Maximum frozen immutable MemTable layers before applying write backpressure.
   pub max_imm_layers: usize,
+  /// Optional L0 SST block compression override (`None` selects default `Lz4Frame`, `Some(Raw)` disables).
+  pub l0_compression: Option<CompressionKind>,
 }
 
 impl LsmCfg {
@@ -76,6 +114,7 @@ impl LsmCfg {
       wal_group_flush_interval_ms: 0,
       wal_pending_max_bytes: 32 * 1024 * 1024,
       max_imm_layers: 4,
+      l0_compression: None,
     }
   }
 
@@ -110,9 +149,7 @@ impl LsmCfg {
       )));
     }
     if self.max_imm_layers == 0 {
-      return Err(LsmErr::InvalidCfg(Box::from(
-        "max_imm_layers must be > 0",
-      )));
+      return Err(LsmErr::InvalidCfg(Box::from("max_imm_layers must be > 0")));
     }
     Ok(())
   }

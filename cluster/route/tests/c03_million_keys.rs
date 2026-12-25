@@ -20,13 +20,7 @@ fn join_and_activate(view: &mut TopoView, id: NodeId, ts: u64, log: &mut Vec<Top
   let ep = NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap();
   log.push(
     view
-      .join_member(
-        id,
-        1,
-        ep,
-        NodeRoleMask::DATA,
-        DeadlineMs(ts),
-      )
+      .join_member(id, 1, ep, NodeRoleMask::DATA, DeadlineMs(ts))
       .unwrap(),
   );
   log.push(

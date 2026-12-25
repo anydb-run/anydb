@@ -9,34 +9,66 @@ impl<B: ExecBackend> HashJoinExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let part = self.grace_state.grace_part;
-    self.grace_state.grace_part = part.saturating_add(1);
-    let Some(mut build_spill) = self.grace_state.grace_build.take() else {
+    let (mut active_frame, part, active_depth, in_child, mut active_build, mut active_probe) =
+      if let Some(mut frame) = self.grace_state.grace_frame_li.pop() {
+        let p = frame.part_cursor;
+        frame.part_cursor = p.saturating_add(1);
+        let d = frame.depth;
+        let mut tmp = frame.build_spill.fresh().ok_or(Error::WorkMemExceeded)?;
+        swap(&mut tmp, &mut frame.build_spill);
+        let ap = frame.probe_spill.take();
+        (Some(frame), p, d, true, tmp, ap)
+      } else {
+        let p = self.grace_state.grace_part;
+        self.grace_state.grace_part = p.saturating_add(1);
+        let Some(ab) = self.grace_state.grace_build.take() else {
+          return Ok(());
+        };
+        let ap = self.grace_state.grace_probe_spill.take();
+        (None, p, 0, false, ab, ap)
+      };
+
+    let build_cnt = active_build.part_row_cnt(part);
+    let probe_cnt = active_probe.as_ref().map_or(0, |p| p.part_row_cnt(part));
+    if build_cnt == 0 && probe_cnt == 0 {
+      self.restore_parent_frame(active_frame, active_build, active_probe);
       return Ok(());
-    };
+    }
+
     self.grace_state.grace_active_part = part;
+    self.grace_state.grace_active_in_child = in_child;
     let budget = self.work_mem.max(1);
-    let mut fits = part != GRACE_NULL_PART && build_spill.part_byte(part) <= budget;
+    let can_hash_part = in_child || part != GRACE_NULL_PART;
+    let mut fits = can_hash_part && active_build.part_byte(part) <= budget;
     let min_row_byte = self
       .build_keep_col_li
       .len()
       .saturating_mul(size_of::<OwnedDatum>())
       .saturating_add(24);
-    if fits && build_spill.part_row_cnt(part).saturating_mul(min_row_byte) > budget {
+    if fits && build_cnt.saturating_mul(min_row_byte) > budget {
       fits = false;
     }
     self.grace_state.grace_build_row_li.clear();
     self.grace_state.grace_bucket.clear();
     self.grace_state.grace_matched.clear();
     self.grace_state.grace_build_global_idx_li.clear();
-    self.grace_state.grace_build_row_cnt = build_spill.part_row_cnt(part);
-    if self.parallel.remote_record_matched
-      && let Some(idx_li) = self
+    self.grace_state.grace_build_row_cnt = build_cnt;
+    if self.parallel.remote_record_matched {
+      if let Some(frame) = active_frame.as_ref() {
+        if let Some(idx_li) = frame
+          .remote_idx_li
+          .as_ref()
+          .and_then(|li| li.get(usize::from(part)))
+        {
+          self.grace_state.grace_build_global_idx_li = idx_li.clone();
+        }
+      } else if let Some(idx_li) = self
         .parallel
         .remote_grace_idx_li
         .get(usize::from(part))
-    {
-      self.grace_state.grace_build_global_idx_li = idx_li.clone();
+      {
+        self.grace_state.grace_build_global_idx_li = idx_li.clone();
+      }
     }
     self.grace_state.grace_build_hit.clear();
     self.grace_state.grace_emit_build_idx = 0;
@@ -52,17 +84,16 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_build_reader_cursor = 0;
     self.grace_state.grace_out_li.clear();
     self.grace_state.grace_out_cursor = 0;
+
     let mut decompressed_byte = 0usize;
     if fits {
       let schema = self.build_proj_ty.clone();
-      let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
+      let mut reader_li = active_build.part_reader_li(part, &schema, None, ctx).await?;
       'load_part: for reader in &mut reader_li {
         while let Some(row) = reader.next_row(ctx).await? {
           ctx.checkpoint().await?;
           decompressed_byte = decompressed_byte.saturating_add(row_work_mem_byte(&row));
           if decompressed_byte > budget {
-            // Stop decompressing immediately once the real resident footprint
-            // crosses the budget and fall back to the bounded block pass.
             self.grace_state.grace_build_row_li.clear();
             fits = false;
             break 'load_part;
@@ -78,7 +109,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         .saturating_mul(size_of::<Option<u64>>())
         .saturating_add(FlatHashTable::estimate_peak_byte(row_cnt))
         .saturating_add(if self.kind.tracks_build_matches() {
-          row_cnt
+          row_cnt.div_ceil(8)
         } else {
           0
         });
@@ -87,6 +118,34 @@ impl<B: ExecBackend> HashJoinExec<B> {
         fits = false;
       }
     }
+    if !fits && can_hash_part && active_depth < MAX_GRACE_SPLIT_DEPTH && active_build.device().is_some()
+    {
+      self.restore_parent_frame(active_frame, active_build, active_probe);
+      if self
+        .grace_try_split_active(part, active_depth, in_child, ctx)
+        .await?
+      {
+        return Ok(());
+      }
+      // Fallback if device vanished between checks.
+      let (f, b, p) = if in_child {
+        let mut frame = self.grace_state.grace_frame_li.pop().ok_or(Error::RowWidth)?;
+        let mut tmp = frame.build_spill.fresh().ok_or(Error::WorkMemExceeded)?;
+        swap(&mut tmp, &mut frame.build_spill);
+        let ap = frame.probe_spill.take();
+        (Some(frame), tmp, ap)
+      } else {
+        (
+          None,
+          self.grace_state.grace_build.take().ok_or(Error::WorkMemExceeded)?,
+          self.grace_state.grace_probe_spill.take(),
+        )
+      };
+      active_frame = f;
+      active_build = b;
+      active_probe = p;
+    }
+
     if fits {
       let col_key = key_li_is_col(&self.build_key_li);
       let mut hash_li = Vec::with_capacity(self.grace_state.grace_build_row_li.len());
@@ -106,26 +165,27 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       self.grace_state.grace_bucket.push_many(&hash_li)?;
       if self.kind.tracks_build_matches() {
-        self.grace_state.grace_matched = vec![false; self.grace_state.grace_build_row_li.len()];
+        bitmap_resize_clear(
+          &mut self.grace_state.grace_matched,
+          self.grace_state.grace_build_row_li.len(),
+        );
       } else {
         self.grace_state.grace_matched.clear();
       }
     } else if self.kind.tracks_build_matches() {
-      // One bit per build row is enough to emit the unmatched build rows of a
-      // later block pass without keeping the rows themselves resident.
       self.grace_state.grace_build_hit =
         vec![0_u64; self.grace_state.grace_build_row_cnt.div_ceil(64)];
     }
-    self.grace_state.grace_build = Some(build_spill);
-    self.grace_state.grace_fits = fits;
-    let Some(mut probe_spill) = self.grace_state.grace_probe_spill.take() else {
-      return Ok(());
-    };
+
     let probe_schema = self.probe_ty_li();
-    self.grace_state.grace_probe_reader_li = probe_spill
-      .part_reader_li(part, &probe_schema, None, ctx)
-      .await?;
-    self.grace_state.grace_probe_spill = Some(probe_spill);
+    if let Some(p_spill) = active_probe.as_mut() {
+      self.grace_state.grace_probe_reader_li =
+        p_spill.part_reader_li(part, &probe_schema, None, ctx).await?;
+    } else {
+      self.grace_state.grace_probe_reader_li.clear();
+    }
+    self.restore_parent_frame(active_frame, active_build, active_probe);
+    self.grace_state.grace_fits = fits;
     self.grace_state.grace_probe_cursor = 0;
     self.grace_state.grace_part_active = true;
     Ok(())
@@ -179,12 +239,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         continue;
       };
       if self.kind.emits_build_only()
-        && self
-          .grace_state
-          .grace_matched
-          .get(index)
-          .copied()
-          .unwrap_or(false)
+        && bitmap_get(&self.grace_state.grace_matched, index)
       {
         continue;
       }
@@ -201,9 +256,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         continue;
       }
       state.found = true;
-      if let Some(slot) = self.grace_state.grace_matched.get_mut(index) {
-        *slot = true;
-      }
+      bitmap_set(&mut self.grace_state.grace_matched, index);
       self.grace_mark_remote_matched(index);
       if short_circuit_match {
         break;
@@ -226,7 +279,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       JoinKind::Anti if !state.found => emit_probe(out, out_byte, state.probe_row.clone()),
       JoinKind::AntiNullAware if !state.found => {
         if !self
-          .anti_probe_excluded_spilled(&state.probe_row, ctx)
+          .anti_probe_excluded_spilled(&state.probe_row, false, ctx)
           .await?
         {
           emit_probe(out, out_byte, state.probe_row.clone());
@@ -255,7 +308,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       let null_ok = if self.kind != JoinKind::AntiNullAware {
         true
       } else {
-        !self.anti_probe_excluded_spilled(&probe_row, ctx).await?
+        !self.anti_probe_excluded_spilled(&probe_row, true, ctx).await?
       };
       let row = match self.kind {
         JoinKind::Left | JoinKind::Full => Some(self.join_row(&probe_row, None)?),
@@ -296,7 +349,19 @@ impl<B: ExecBackend> HashJoinExec<B> {
   ) -> Result<Option<DataChunk>> {
     loop {
       if !self.grace_state.grace_part_active {
-        if self.grace_state.grace_part > GRACE_NULL_PART {
+        while let Some(top) = self.grace_state.grace_frame_li.last() {
+          if top.part_cursor <= top.end_part {
+            break;
+          }
+          if let Some(mut done) = self.grace_state.grace_frame_li.pop() {
+            done.build_spill.clear();
+            if let Some(mut probe) = done.probe_spill {
+              probe.clear();
+            }
+          }
+        }
+        if self.grace_state.grace_frame_li.is_empty() && self.grace_state.grace_part > GRACE_NULL_PART
+        {
           self.grace_state.grace_build = None;
           self.grace_state.grace_probe_spill = None;
           self.grace_state.grace_build_row_li.clear();
@@ -352,12 +417,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
             let index = self.grace_state.grace_emit_build_idx;
             self.grace_state.grace_emit_build_idx =
               self.grace_state.grace_emit_build_idx.saturating_add(1);
-            let matched = self
-              .grace_state
-              .grace_matched
-              .get(index)
-              .copied()
-              .unwrap_or(false);
+            let matched = bitmap_get(&self.grace_state.grace_matched, index);
             let emit = match self.kind {
               JoinKind::RightSemi => matched,
               JoinKind::Right | JoinKind::Full | JoinKind::RightAnti => !matched,
@@ -440,12 +500,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       let already_hit = matches!(
         self.kind,
         JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-      ) && self
-        .grace_state
-        .grace_probe_hit
-        .get(pi)
-        .copied()
-        .unwrap_or(false);
+      ) && bitmap_get(&self.grace_state.grace_probe_hit, pi);
       if already_hit {
         self.grace_state.grace_probe_row_cursor =
           self.grace_state.grace_probe_row_cursor.saturating_add(1);
@@ -475,9 +530,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
       };
       if let Some(joined) = matched {
-        if let Some(slot) = self.grace_state.grace_probe_hit.get_mut(pi) {
-          *slot = true;
-        }
+        bitmap_set(&mut self.grace_state.grace_probe_hit, pi);
         self.grace_mark_build(self.grace_state.grace_build_block_start.saturating_add(bi));
         if !matches!(
           self.kind,
@@ -524,8 +577,11 @@ impl<B: ExecBackend> HashJoinExec<B> {
       };
       byte = byte.saturating_add(row_work_mem_byte(&row));
       self.grace_state.grace_probe_block_li.push(row);
-      self.grace_state.grace_probe_hit.push(false);
     }
+    bitmap_resize_clear(
+      &mut self.grace_state.grace_probe_hit,
+      self.grace_state.grace_probe_block_li.len(),
+    );
     Ok(!self.grace_state.grace_probe_block_li.is_empty())
   }
 
@@ -538,7 +594,16 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_build_reader_cursor = 0;
     let part = self.grace_state.grace_active_part;
     let schema = self.build_proj_ty.clone();
-    if let Some(manager) = self.grace_state.grace_build.as_mut() {
+    let manager = if self.grace_state.grace_active_in_child {
+      self
+        .grace_state
+        .grace_frame_li
+        .last_mut()
+        .map(|frame| &mut frame.build_spill)
+    } else {
+      self.grace_state.grace_build.as_mut()
+    };
+    if let Some(manager) = manager {
       self.grace_state.grace_build_reader_li =
         manager.part_reader_li(part, &schema, None, ctx).await?;
     }
@@ -594,20 +659,20 @@ impl<B: ExecBackend> HashJoinExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let probe_has_null =
+      !self.grace_state.grace_active_in_child && self.grace_state.grace_active_part == GRACE_NULL_PART;
     for index in 0..self.grace_state.grace_probe_block_li.len() {
       ctx.tick(index)?;
-      let hit = self
-        .grace_state
-        .grace_probe_hit
-        .get(index)
-        .copied()
-        .unwrap_or(false);
+      let hit = bitmap_get(&self.grace_state.grace_probe_hit, index);
       let probe_row = take(&mut self.grace_state.grace_probe_block_li[index]);
       match self.kind {
         JoinKind::Semi if hit => self.grace_state.grace_out_li.push(probe_row),
         JoinKind::Anti if !hit => self.grace_state.grace_out_li.push(probe_row),
         JoinKind::AntiNullAware if !hit => {
-          if !self.anti_probe_excluded_spilled(&probe_row, ctx).await? {
+          if !self
+            .anti_probe_excluded_spilled(&probe_row, probe_has_null, ctx)
+            .await?
+          {
             self.grace_state.grace_out_li.push(probe_row);
           }
         }
@@ -696,86 +761,5 @@ impl<B: ExecBackend> HashJoinExec<B> {
       self.out_ty.clone(),
       row_li,
     )?))
-  }
-
-  fn grace_finish_part(&mut self) {
-    let finished_part = self.grace_state.grace_active_part;
-    if self.kind != JoinKind::AntiNullAware
-      && let Some(build_spill) = self.grace_state.grace_build.as_mut()
-    {
-      build_spill.drop_part(finished_part);
-    }
-    if let Some(probe_spill) = self.grace_state.grace_probe_spill.as_mut() {
-      probe_spill.drop_part(finished_part);
-    }
-    self.grace_state.grace_build_row_li.clear();
-    self.grace_state.grace_bucket.clear();
-    self.grace_state.grace_matched.clear();
-    self.grace_state.grace_build_global_idx_li.clear();
-    if self.parallel.remote_record_matched
-      && let Some(idx_li) = self
-        .parallel
-        .remote_grace_idx_li
-        .get_mut(usize::from(finished_part))
-    {
-      idx_li.clear();
-      idx_li.shrink_to_fit();
-    }
-    self.grace_state.grace_probe_reader_li.clear();
-    self.grace_state.grace_probe_cursor = 0;
-    self.grace_state.grace_probe_block_li.clear();
-    self.grace_state.grace_probe_hit.clear();
-    self.grace_state.grace_probe_row_cursor = 0;
-    self.grace_state.grace_probe_done = false;
-    self.grace_state.grace_build_block_li.clear();
-    self.grace_state.grace_build_block_start = 0;
-    self.grace_state.grace_build_row_cursor = 0;
-    self.grace_state.grace_build_reader_li.clear();
-    self.grace_state.grace_build_reader_cursor = 0;
-    self.grace_state.grace_build_hit.clear();
-    self.grace_state.grace_emit_started = false;
-    self.grace_state.grace_out_li.clear();
-    self.grace_state.grace_out_cursor = 0;
-    self.grace_probe_pending = None;
-    self.grace_state.grace_part_active = false;
-  }
-
-  /// Whether some spilled build row is TRUE or UNKNOWN against a `NOT IN` probe.
-  async fn anti_probe_excluded_spilled<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    probe_row: &[OwnedDatum],
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<bool> {
-    let Some(mut build_spill) = self.grace_state.grace_build.take() else {
-      return Ok(false);
-    };
-    let result = self
-      .anti_probe_excluded_scan(&mut build_spill, probe_row, ctx)
-      .await;
-    self.grace_state.grace_build = Some(build_spill);
-    result
-  }
-
-  async fn anti_probe_excluded_scan<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
-    build_spill: &mut SpillManager<SpillBackend>,
-    probe_row: &[OwnedDatum],
-    ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<bool> {
-    let schema = self.build_proj_ty.clone();
-    let mut scan_step = 0usize;
-    for part in 0..=GRACE_NULL_PART {
-      let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
-      for reader in &mut reader_li {
-        while let Some(build_row) = reader.next_row(ctx).await? {
-          ctx.tick(scan_step)?;
-          scan_step = scan_step.saturating_add(1);
-          if self.null_unknown(probe_row, &build_row, ctx).await? {
-            return Ok(true);
-          }
-        }
-      }
-    }
-    Ok(false)
   }
 }

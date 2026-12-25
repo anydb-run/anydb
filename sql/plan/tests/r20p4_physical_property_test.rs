@@ -12,7 +12,7 @@ use anydb_plan::{
   ProjectItem, ScanNode,
   ir::{ScanOrder, ScanOrderKey, SortKey},
   opt::{
-    JoinKindPlan, LocalExec, ReorderReport, SplitterCtx, ScanPushdown, PushdownSplitter,
+    JoinKindPlan, LocalExec, PushdownSplitter, ReorderReport, ScanPushdown, SplitterCtx,
     order::{
       PhysicalProperty, SortItem, order_satisfies_group, resolve_group_order_with_report,
       resolve_sort_with_report,
@@ -29,7 +29,12 @@ const fn ty(sql_type: SqlType, nullable: bool) -> ExprTy {
 }
 
 fn key(col: u32, dir: SortDir, null_order: NullOrder, nullable: bool) -> ScanOrderKey {
-  ScanOrderKey { col_id: ColId::new(col), dir, null_order, nullable }
+  ScanOrderKey {
+    col_id: ColId::new(col),
+    dir,
+    null_order,
+    nullable,
+  }
 }
 
 fn push_scan(
@@ -118,16 +123,32 @@ fn push_agg(
 fn physical_property_satisfies_mixed_dir_group_and_fixed_cols() {
   let provided = PhysicalProperty {
     sort_item_li: vec![
-      SortItem { col_id: ColId::new(1), dir: SortDir::Asc, null_order: NullOrder::First, nullable: false },
-      SortItem { col_id: ColId::new(2), dir: SortDir::Desc, null_order: NullOrder::Last, nullable: true },
-      SortItem { col_id: ColId::new(3), dir: SortDir::Asc, null_order: NullOrder::First, nullable: false },
+      SortItem {
+        col_id: ColId::new(1),
+        dir: SortDir::Asc,
+        null_order: NullOrder::First,
+        nullable: false,
+      },
+      SortItem {
+        col_id: ColId::new(2),
+        dir: SortDir::Desc,
+        null_order: NullOrder::Last,
+        nullable: true,
+      },
+      SortItem {
+        col_id: ColId::new(3),
+        dir: SortDir::Asc,
+        null_order: NullOrder::First,
+        nullable: false,
+      },
     ],
     group_prefix_li: Vec::new(),
     fixed_li: vec![ColId::new(1)],
   };
 
   // Mixed-direction group prefix and permutation both satisfy.
-  let req_group = PhysicalProperty::with_group_prefix(vec![ColId::new(3), ColId::new(2)], Vec::new());
+  let req_group =
+    PhysicalProperty::with_group_prefix(vec![ColId::new(3), ColId::new(2)], Vec::new());
   assert!(provided.satisfies(&req_group));
 
   // Uncovered column beyond a gap does not satisfy.
@@ -137,8 +158,18 @@ fn physical_property_satisfies_mixed_dir_group_and_fixed_cols() {
   // Equality-fixed leading column skips col 1 so sort on (col 2 DESC NULLS LAST, col 3 ASC) satisfies.
   let req_sort = PhysicalProperty {
     sort_item_li: vec![
-      SortItem { col_id: ColId::new(2), dir: SortDir::Desc, null_order: NullOrder::Last, nullable: true },
-      SortItem { col_id: ColId::new(3), dir: SortDir::Asc, null_order: NullOrder::First, nullable: false },
+      SortItem {
+        col_id: ColId::new(2),
+        dir: SortDir::Desc,
+        null_order: NullOrder::Last,
+        nullable: true,
+      },
+      SortItem {
+        col_id: ColId::new(3),
+        dir: SortDir::Asc,
+        null_order: NullOrder::First,
+        nullable: false,
+      },
     ],
     group_prefix_li: Vec::new(),
     fixed_li: Vec::new(),
@@ -165,8 +196,16 @@ fn physical_property_satisfies_mixed_dir_group_and_fixed_cols() {
       key(2, SortDir::Desc, NullOrder::Last, true),
     ],
   };
-  assert!(order_satisfies_group(&mixed_order, &[ColId::new(1), ColId::new(2)], &[]));
-  assert!(order_satisfies_group(&mixed_order, &[ColId::new(2), ColId::new(1)], &[]));
+  assert!(order_satisfies_group(
+    &mixed_order,
+    &[ColId::new(1), ColId::new(2)],
+    &[]
+  ));
+  assert!(order_satisfies_group(
+    &mixed_order,
+    &[ColId::new(2), ColId::new(1)],
+    &[]
+  ));
 }
 
 #[test]
@@ -187,23 +226,55 @@ fn join_order_contract_accepts_only_non_swapping_pk_lookup() -> TestResult {
     on: None,
   }))?;
   let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
-  let p0 = plan.push_project_item(ProjectItem { expr: c0, name_id: 0 })?;
-  let proj = plan.push_node(PlanNode::Project { input: join_id, item_li: p0..p0 + 1 })?;
-  let sort_key = SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::Last };
+  let p0 = plan.push_project_item(ProjectItem {
+    expr: c0,
+    name_id: 0,
+  })?;
+  let proj = plan.push_node(PlanNode::Project {
+    input: join_id,
+    item_li: p0..p0 + 1,
+  })?;
+  let sort_key = SortKey {
+    expr: c0,
+    dir: SortDir::Asc,
+    null_order: NullOrder::Last,
+  };
 
   // Without report no join algorithm is known to preserve left order.
-  assert!(resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], None, &|_| NullOrder::Last).is_none());
+  assert!(
+    resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], None, &|_| {
+      NullOrder::Last
+    })
+    .is_none()
+  );
 
   // MergeJoin has no executor, so its old order-preservation claim is refused.
   let mut merge_report = ReorderReport::default();
-  merge_report.join_kind_li.insert(join_id, JoinKindPlan::MergeJoin);
-  assert!(resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], Some(&merge_report), &|_| NullOrder::Last).is_none());
+  merge_report
+    .join_kind_li
+    .insert(join_id, JoinKindPlan::MergeJoin);
+  assert!(
+    resolve_sort_with_report(
+      &plan.as_ref(),
+      proj,
+      &[sort_key],
+      Some(&merge_report),
+      &|_| NullOrder::Last
+    )
+    .is_none()
+  );
 
   // Left/semi PkLookupJoin lowers without swapping output and keeps left order.
   let mut index_report = ReorderReport::default();
   index_report.index_join_li.insert(join_id);
-  let contract = resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], Some(&index_report), &|_| NullOrder::Last)
-    .ok_or("expected PkLookupJoin sort propagation")?;
+  let contract = resolve_sort_with_report(
+    &plan.as_ref(),
+    proj,
+    &[sort_key],
+    Some(&index_report),
+    &|_| NullOrder::Last,
+  )
+  .ok_or("expected PkLookupJoin sort propagation")?;
   assert_eq!(contract.leaf(), left);
   assert!(contract.accepts(&pk_asc));
 
@@ -218,15 +289,31 @@ fn join_order_contract_accepts_only_non_swapping_pk_lookup() -> TestResult {
     on: None,
   }))?;
   let inner_c0 = inner_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
-  let inner_item = inner_plan.push_project_item(ProjectItem { expr: inner_c0, name_id: 0 })?;
+  let inner_item = inner_plan.push_project_item(ProjectItem {
+    expr: inner_c0,
+    name_id: 0,
+  })?;
   let inner_proj = inner_plan.push_node(PlanNode::Project {
     input: inner_join,
     item_li: inner_item..inner_item + 1,
   })?;
-  let inner_key = SortKey { expr: inner_c0, dir: SortDir::Asc, null_order: NullOrder::Last };
+  let inner_key = SortKey {
+    expr: inner_c0,
+    dir: SortDir::Asc,
+    null_order: NullOrder::Last,
+  };
   let mut inner_report = ReorderReport::default();
   inner_report.index_join_li.insert(inner_join);
-  assert!(resolve_sort_with_report(&inner_plan.as_ref(), inner_proj, &[inner_key], Some(&inner_report), &|_| NullOrder::Last).is_none());
+  assert!(
+    resolve_sort_with_report(
+      &inner_plan.as_ref(),
+      inner_proj,
+      &[inner_key],
+      Some(&inner_report),
+      &|_| NullOrder::Last
+    )
+    .is_none()
+  );
 
   // A guaranteed Sort still satisfies a group-order contract.
   let mut sort_plan = PlanIr::new();
@@ -234,12 +321,24 @@ fn join_order_contract_accepts_only_non_swapping_pk_lookup() -> TestResult {
   let sc0 = sort_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
   let sc1 = sort_plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
   let s_in = sort_plan.mark_sort_key();
-  sort_plan.push_sort_key(SortKey { expr: sc0, dir: SortDir::Asc, null_order: NullOrder::First })?;
-  sort_plan.push_sort_key(SortKey { expr: sc1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
+  sort_plan.push_sort_key(SortKey {
+    expr: sc0,
+    dir: SortDir::Asc,
+    null_order: NullOrder::First,
+  })?;
+  sort_plan.push_sort_key(SortKey {
+    expr: sc1,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
   let inner_keys = sort_plan.sort_range_tail(s_in)?;
-  let inner_sort = sort_plan.push_node(PlanNode::Sort { input: sort_scan, key_li: inner_keys })?;
-  let grp_contract = resolve_group_order_with_report(&sort_plan.as_ref(), inner_sort, &[sc0, sc1], None)
-    .ok_or("expected guaranteed GroupOrderContract")?;
+  let inner_sort = sort_plan.push_node(PlanNode::Sort {
+    input: sort_scan,
+    key_li: inner_keys,
+  })?;
+  let grp_contract =
+    resolve_group_order_with_report(&sort_plan.as_ref(), inner_sort, &[sc0, sc1], None)
+      .ok_or("expected guaranteed GroupOrderContract")?;
   assert!(grp_contract.is_guaranteed());
   Ok(())
 }
@@ -259,22 +358,54 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
     Some(0),
     None,
     vec![
-      ScanOrder { key_li: vec![key(1, SortDir::Asc, NullOrder::First, false), key(2, SortDir::Asc, NullOrder::First, false)] },
-      ScanOrder { key_li: vec![key(1, SortDir::Desc, NullOrder::Last, false), key(2, SortDir::Desc, NullOrder::Last, false)] },
+      ScanOrder {
+        key_li: vec![
+          key(1, SortDir::Asc, NullOrder::First, false),
+          key(2, SortDir::Asc, NullOrder::First, false),
+        ],
+      },
+      ScanOrder {
+        key_li: vec![
+          key(1, SortDir::Desc, NullOrder::Last, false),
+          key(2, SortDir::Desc, NullOrder::Last, false),
+        ],
+      },
     ],
   )?;
   let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
   let c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
   let s_start = plan.mark_sort_key();
-  plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Desc, null_order: NullOrder::Last })?;
-  plan.push_sort_key(SortKey { expr: c1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
+  plan.push_sort_key(SortKey {
+    expr: c0,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
+  plan.push_sort_key(SortKey {
+    expr: c1,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
   let keys = plan.sort_range_tail(s_start)?;
-  let sort = plan.push_node(PlanNode::Sort { input: scan, key_li: keys })?;
+  let sort = plan.push_node(PlanNode::Sort {
+    input: scan,
+    key_li: keys,
+  })?;
   let plan = plan.with_root(sort);
-  let ctx = SplitterCtx { col_hint_li: hints.clone(), ..SplitterCtx::default() };
+  let ctx = SplitterCtx {
+    col_hint_li: hints.clone(),
+    ..SplitterCtx::default()
+  };
   let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
-  assert!(matches!(split.exec_li.first(), Some(ScanPushdown::TableScan { desc: true, .. })));
-  assert!(!split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
+  assert!(matches!(
+    split.exec_li.first(),
+    Some(ScanPushdown::TableScan { desc: true, .. })
+  ));
+  assert!(
+    !split
+      .local_li
+      .iter()
+      .any(|op| matches!(op, LocalExec::Sort))
+  );
 
   // Mixed-direction ORDER BY (c0 ASC, c1 DESC) keeps local Sort.
   let mut mixed_plan = PlanIr::new();
@@ -284,21 +415,51 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
     Some(0),
     None,
     vec![
-      ScanOrder { key_li: vec![key(1, SortDir::Asc, NullOrder::First, false), key(2, SortDir::Asc, NullOrder::First, false)] },
-      ScanOrder { key_li: vec![key(1, SortDir::Desc, NullOrder::Last, false), key(2, SortDir::Desc, NullOrder::Last, false)] },
+      ScanOrder {
+        key_li: vec![
+          key(1, SortDir::Asc, NullOrder::First, false),
+          key(2, SortDir::Asc, NullOrder::First, false),
+        ],
+      },
+      ScanOrder {
+        key_li: vec![
+          key(1, SortDir::Desc, NullOrder::Last, false),
+          key(2, SortDir::Desc, NullOrder::Last, false),
+        ],
+      },
     ],
   )?;
   let c0 = mixed_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
   let c1 = mixed_plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
   let s_start = mixed_plan.mark_sort_key();
-  mixed_plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::First })?;
-  mixed_plan.push_sort_key(SortKey { expr: c1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
+  mixed_plan.push_sort_key(SortKey {
+    expr: c0,
+    dir: SortDir::Asc,
+    null_order: NullOrder::First,
+  })?;
+  mixed_plan.push_sort_key(SortKey {
+    expr: c1,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
   let keys = mixed_plan.sort_range_tail(s_start)?;
-  let sort = mixed_plan.push_node(PlanNode::Sort { input: scan, key_li: keys })?;
+  let sort = mixed_plan.push_node(PlanNode::Sort {
+    input: scan,
+    key_li: keys,
+  })?;
   let mixed_plan = mixed_plan.with_root(sort);
-  let ctx = SplitterCtx { col_hint_li: hints.clone(), ..SplitterCtx::default() };
-  let split = PushdownSplitter::<PgDialect>::new(mixed_plan.as_ref(), ctx).split(mixed_plan.root)?;
-  assert!(split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
+  let ctx = SplitterCtx {
+    col_hint_li: hints.clone(),
+    ..SplitterCtx::default()
+  };
+  let split =
+    PushdownSplitter::<PgDialect>::new(mixed_plan.as_ref(), ctx).split(mixed_plan.root)?;
+  assert!(
+    split
+      .local_li
+      .iter()
+      .any(|op| matches!(op, LocalExec::Sort))
+  );
 
   // Composite IndexScan (no order_li, relying on IndexMeta) eliminates Sort on DESC composite prefix.
   let mut idx_plan = PlanIr::new();
@@ -306,10 +467,21 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
   let c0 = idx_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
   let c1 = idx_plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
   let s_start = idx_plan.mark_sort_key();
-  idx_plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Desc, null_order: NullOrder::Last })?;
-  idx_plan.push_sort_key(SortKey { expr: c1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
+  idx_plan.push_sort_key(SortKey {
+    expr: c0,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
+  idx_plan.push_sort_key(SortKey {
+    expr: c1,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Last,
+  })?;
   let keys = idx_plan.sort_range_tail(s_start)?;
-  let sort = idx_plan.push_node(PlanNode::Sort { input: idx_scan, key_li: keys })?;
+  let sort = idx_plan.push_node(PlanNode::Sort {
+    input: idx_scan,
+    key_li: keys,
+  })?;
   let idx_plan = idx_plan.with_root(sort);
   let index_meta = IndexMeta::new(
     IndexId::new(7),
@@ -323,8 +495,16 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
     ..SplitterCtx::default()
   };
   let split = PushdownSplitter::<PgDialect>::new(idx_plan.as_ref(), ctx).split(idx_plan.root)?;
-  assert!(matches!(split.exec_li.first(), Some(ScanPushdown::IndexScan { desc: true, .. })));
-  assert!(!split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
+  assert!(matches!(
+    split.exec_li.first(),
+    Some(ScanPushdown::IndexScan { desc: true, .. })
+  ));
+  assert!(
+    !split
+      .local_li
+      .iter()
+      .any(|op| matches!(op, LocalExec::Sort))
+  );
   Ok(())
 }
 
@@ -355,6 +535,11 @@ fn splitter_partial_agg_streamed_accepts_mixed_direction_prefix() -> TestResult 
     ..SplitterCtx::default()
   };
   let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
-  assert!(split.exec_li.iter().any(|op| matches!(op, ScanPushdown::PartialAgg { streamed: true, .. })));
+  assert!(
+    split
+      .exec_li
+      .iter()
+      .any(|op| matches!(op, ScanPushdown::PartialAgg { streamed: true, .. }))
+  );
   Ok(())
 }

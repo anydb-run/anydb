@@ -491,11 +491,10 @@ fn newer_key_never_overtakes_a_deferred_key() -> TestResult {
   assert!(router.prepare_sleep(1, || false)?);
   wake.fail_next();
   let newer_ts = dirty_ts + 10;
-  assert!(
-    router
-      .publish_invalidation(schema(), Tso::new(newer_ts))
-      .is_err()
-  );
+  assert!(matches!(
+    router.publish_invalidation(schema(), Tso::new(newer_ts)),
+    Err(Error::Mesh(_))
+  ));
 
   router.pump(8)?;
   let mut out_li = Vec::new();

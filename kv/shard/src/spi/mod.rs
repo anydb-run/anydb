@@ -6,9 +6,8 @@ mod remote;
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_cluster_consensus::{
-  DurableLog, SpiConsensusDriver, WitnessNode, hio_sync::Notify,
-};
+pub use anydb_cluster_consensus::lease_sm::ShardAuthView;
+use anydb_cluster_consensus::{DurableLog, SpiConsensusDriver, WitnessNode, hio_sync::Notify};
 use anydb_kv_lsm::LsmErr;
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{ConsensusDriver, DriverErr, DriverResult, LeaseGrant, LeaseSpi};
@@ -16,12 +15,8 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::ShardId;
 use hio_trait::UdpDriver;
 
-pub use anydb_cluster_consensus::lease_sm::ShardAuthView;
 pub use self::remote::{LeaseAuthority, RemoteLeaseClient};
-use self::{
-  pump::ConsensusAuthority,
-  remote::LeaseSyncState,
-};
+use self::{pump::ConsensusAuthority, remote::LeaseSyncState};
 use crate::{error::ShardErr, mgr::ShardMgr};
 
 pub(super) fn map_shard_err(err: ShardErr) -> DriverErr {
@@ -32,7 +27,9 @@ pub(super) fn map_shard_err(err: ShardErr) -> DriverErr {
     ShardErr::Fenced {
       expected, actual, ..
     }
-    | ShardErr::Lsm(LsmErr::Fenced { expected, actual }) => DriverErr::StaleEpoch { expected, actual },
+    | ShardErr::Lsm(LsmErr::Fenced { expected, actual }) => {
+      DriverErr::StaleEpoch { expected, actual }
+    }
     ShardErr::Lsm(other) => DriverErr::Io(other.to_string().into()),
     ShardErr::InvalidCfg(msg) => DriverErr::Internal(msg),
   }
@@ -47,8 +44,13 @@ pub struct ShardLeaseClient<O, D, C, W> {
   inner: ConsensusLeaseClient<O, D, C, W>,
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone, D2: UdpDriver + 'static, L: DurableLog + 'static>
-  ShardLeaseClient<O, D, C, SpiConsensusDriver<D2, L>>
+impl<
+  O: ObjStore + Clone,
+  D,
+  C: BlockCache + Clone,
+  D2: UdpDriver + 'static,
+  L: DurableLog + 'static,
+> ShardLeaseClient<O, D, C, SpiConsensusDriver<D2, L>>
 {
   /// Builds a quorum-backed `LeaseSpi` client directly from a running [`WitnessNode`],
   /// consuming its single recovery and commit event stream with pure event-driven wakeups.

@@ -9,8 +9,8 @@ use anydb_spi_rel::{
   RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
 };
 use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineChain, EngineEnd, EngineHub, Error as SpiError,
-  Result as SpiResult, TenantDestroySpi, TriggerCtx,
+  AuthSession, CapMask, EngineChain, EngineEnd, EngineHub, Error as SpiError, Result as SpiResult,
+  TenantDestroySpi, TriggerCtx,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, PrincipalId, RowScratch, TenantId};
 use ihash::{HashSet, HashSetExt};
@@ -19,8 +19,8 @@ use crate::{
   auth::to_spi_err,
   error::{Error, Result},
   key::{
-    ALLOC_RETIRE_TASK, ROUTE_KIND_RETIRE_DONE, child_quota_key, decode_quota_cnt,
-    decode_row_bytes, tenant_colocation_range,
+    ALLOC_RETIRE_TASK, ROUTE_KIND_RETIRE_DONE, child_quota_key, decode_quota_cnt, decode_row_bytes,
+    tenant_colocation_range,
   },
   model::{RESOURCE_PROVISIONING, RESOURCE_RETIRED},
   plane::{
@@ -34,7 +34,12 @@ const SCAN_LIMIT: usize = 256;
 
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Deletes a tenant subtree entry immediately after it is empty, or queues cascade retirement.
-  pub async fn delete_tenant(&self, caller: TenantId, target: TenantId, cascade: bool) -> Result<bool> {
+  pub async fn delete_tenant(
+    &self,
+    caller: TenantId,
+    target: TenantId,
+    cascade: bool,
+  ) -> Result<bool> {
     if target.is_root() {
       return Err(Error::PermissionDenied);
     }
@@ -53,7 +58,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if cascade {
       self.set_suspended(caller, target, true).await?;
       let task_id = self.alloc_global_u8(ALLOC_RETIRE_TASK).await?;
-      let mut txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+      let mut txn = self
+        .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+        .await?;
       TenantRetireTaskRow::put(
         &mut txn,
         &TenantRetireTaskRow {
@@ -79,7 +86,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut start = Vec::new();
     let mut out = Vec::new();
     loop {
-      let txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+      let txn = self
+        .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+        .await?;
       let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), SCAN_LIMIT);
       let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
       let mut batch = RowBatch::new();
@@ -131,11 +140,15 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut queued_children = Vec::new();
     for task in &task_li {
       let Some(target) = TenantId::new(task.tenant_id) else {
-        self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
+        self
+          .delete_retire_task(TenantId::ROOT, task.task_id)
+          .await?;
         return Ok(true);
       };
       if self.load_tenant_uncached(target).await?.is_none() {
-        self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
+        self
+          .delete_retire_task(TenantId::ROOT, task.task_id)
+          .await?;
         return Ok(true);
       }
       let child_li = self.children_of(target).await?;
@@ -143,7 +156,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         self.retire_leaf_resources(target, task, hub).await?;
         self.finalize_tenant(target).await?;
         self.record_retire_done(target, 0).await?;
-        self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
+        self
+          .delete_retire_task(TenantId::ROOT, task.task_id)
+          .await?;
         return Ok(true);
       }
       queued_children.push((target, child_li));
@@ -160,7 +175,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           }
           if !existing_targets.contains(&child.get()) {
             let task_id = self.alloc_global_u8(ALLOC_RETIRE_TASK).await?;
-            let mut wtxn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+            let mut wtxn = self
+              .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+              .await?;
             TenantRetireTaskRow::put(
               &mut wtxn,
               &TenantRetireTaskRow {
@@ -212,7 +229,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     task: &TenantRetireTaskRow,
     resource_id: u64,
   ) -> Result<()> {
-    let mut txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+      .await?;
     let key = TenantRetireTaskRowKey {
       root_id: task.root_id,
       task_id: task.task_id,
@@ -389,7 +408,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     }
 
     if meta.route_slug.is_some() || !resource_li.is_empty() {
-      let mut rtxn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+      let mut rtxn = self
+        .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+        .await?;
       let mut dirty = false;
       if let Some(slug) = &meta.route_slug {
         let key = GlobalRouteRowKey {
@@ -432,7 +453,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   pub(crate) async fn load_retire_done_token(&self, tenant_id: TenantId) -> Result<Option<u64>> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    let txn = self
+      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+      .await?;
     let row = GlobalRouteRow::get(
       &txn,
       &GlobalRouteRowKey {
@@ -445,7 +468,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   async fn record_retire_done(&self, tenant_id: TenantId, reclaim_token: u64) -> Result<()> {
-    let mut txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+      .await?;
     GlobalRouteRow::put(
       &mut txn,
       &GlobalRouteRow {
@@ -503,11 +528,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let task_li = self.list_retire_tasks().await?;
     let stale_child_task_li: Vec<u64> = task_li
       .into_iter()
-      .filter(|t| t.task_id != reclaim_token && t.tenant_id != root_id.get() && subtree_set.contains(&t.tenant_id))
+      .filter(|t| {
+        t.task_id != reclaim_token
+          && t.tenant_id != root_id.get()
+          && subtree_set.contains(&t.tenant_id)
+      })
       .map(|t| t.task_id)
       .collect();
     if !stale_child_task_li.is_empty() {
-      let mut txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+      let mut txn = self
+        .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+        .await?;
       for task_id in stale_child_task_li {
         TenantRetireTaskRow::remove(
           &mut txn,
@@ -600,10 +631,7 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
     )
     .await
     .map_err(|e| to_spi_err(Error::from(e)))?;
-    txn
-      .commit()
-      .await
-      .map_err(|e| to_spi_err(Error::from(e)))?;
+    txn.commit().await.map_err(|e| to_spi_err(Error::from(e)))?;
     Ok(task_id)
   }
 
@@ -654,7 +682,12 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
           Err(SpiError::Conflict)
         };
       }
-      return if self.load_tenant(tenant_id).await.map_err(to_spi_err)?.is_some() {
+      return if self
+        .load_tenant(tenant_id)
+        .await
+        .map_err(to_spi_err)?
+        .is_some()
+      {
         Err(SpiError::Conflict)
       } else {
         Err(SpiError::NotFound)

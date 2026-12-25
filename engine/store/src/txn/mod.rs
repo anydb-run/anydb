@@ -23,9 +23,7 @@ mod xid;
 
 use std::{mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{
-  LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
-};
+use anydb_base::{LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack};
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_type::KeyspaceId;
@@ -108,13 +106,7 @@ impl<B: KvStore> SqlTxn<B> {
   }
 
   /// Wraps a started transaction.
-  fn new(
-    txn: B::Txn,
-    backend: B,
-    cfg: SqlTxnCfg,
-    start_ts: u64,
-    read_hlc: Option<HlcTs>,
-  ) -> Self {
+  fn new(txn: B::Txn, backend: B, cfg: SqlTxnCfg, start_ts: u64, read_hlc: Option<HlcTs>) -> Self {
     let clock = TsoClock::new(start_ts, Instant::now());
     Self {
       txn: Some(txn),

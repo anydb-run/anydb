@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
-use anydb_spi_type::EngineId;
 use anydb_expr::ExprNode;
 use anydb_plan::{
   ParamInfo, PlanCache, PlanId, PlanIr, PlanKey, PlanNode, PlanScope, ScanNode, Slot,
   normalize_sql, normalize_sql_key,
-  opt::{SplitterCtx, ScanPushdown, PushdownSplitter},
+  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
   plan_cache::plan_ir_heap_bytes,
   shared_plan_cache,
 };
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{MariaDbSqlMode, PgDialect};
 
 use crate::support::expr;
@@ -345,7 +345,10 @@ fn shared_key_parameterizes_numeric_value_contexts_and_protects_positions() {
   assert_eq!(mixed.param_text_li, vec!["42", "alice"]);
 
   let mysql_limit = normalize_sql_key("select a from t where k = 7 limit 10, 20");
-  assert_eq!(mysql_limit.text, "select a from t where k = $1 limit 10, 20");
+  assert_eq!(
+    mysql_limit.text,
+    "select a from t where k = $1 limit 10, 20"
+  );
   assert_eq!(mysql_limit.param_text_li, vec!["7"]);
 
   let fetch = normalize_sql_key("select a from t where k = 7 fetch first 5 rows only");

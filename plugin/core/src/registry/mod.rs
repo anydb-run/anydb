@@ -390,11 +390,7 @@ impl PluginRegistry {
 
   /// Captures a snapshot of an explicitly installed extension inside `scope`.
   #[must_use]
-  pub fn installed_snapshot_in(
-    &self,
-    scope: PluginScope,
-    name: &str,
-  ) -> Option<InstalledSnapshot> {
+  pub fn installed_snapshot_in(&self, scope: PluginScope, name: &str) -> Option<InstalledSnapshot> {
     let key = normalize_ext_name(name);
     let state = self.state_in(scope)?;
     let ext = state.get(&key)?;

@@ -6,10 +6,9 @@ mod wal;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, StreamClass};
 use anydb_spi_type::Epoch;
-use icode::{Decode, Encode};
-
 pub use cursor::CatalogCursor;
 pub(crate) use cursor::list_page_with_cursor;
+use icode::{Decode, Encode};
 pub use index::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogIndex, CheckpointMeta,

@@ -43,7 +43,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       created_ms: ts,
       updated_ms: ts,
     };
-    let mut txn = self.begin_rel(caller.tenant_id, PrincipalRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(caller.tenant_id, PrincipalRow::TABLE)
+      .await?;
     insert_only(&mut txn, &record.to_row()).await?;
     insert_only(
       &mut txn,
@@ -107,7 +109,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       enabled: true,
       created_ms: now_ms(),
     };
-    let mut txn = self.begin_rel(caller.tenant_id, CredentialRow::TABLE).await?;
+    let mut txn = self
+      .begin_rel(caller.tenant_id, CredentialRow::TABLE)
+      .await?;
     insert_only(&mut txn, &record.to_row(cred_key)).await?;
     txn.commit().await?;
     Ok(record)
@@ -124,10 +128,18 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
       return Err(Error::PermissionDenied);
     }
-    if self.get_resource(caller.tenant_id, resource_id).await?.is_none() {
+    if self
+      .get_resource(caller.tenant_id, resource_id)
+      .await?
+      .is_none()
+    {
       return Err(Error::NotFound);
     }
-    if self.get_principal(caller.tenant_id, principal_id).await?.is_none() {
+    if self
+      .get_principal(caller.tenant_id, principal_id)
+      .await?
+      .is_none()
+    {
       return Err(Error::NotFound);
     }
     let ts = now_ms();
@@ -185,8 +197,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       ],
       &mut start,
     );
-    let end = ordkey::prefix_end(&start)
-      .ok_or(Error::InvalidRow("unbounded credential index range"))?;
+    let end =
+      ordkey::prefix_end(&start).ok_or(Error::InvalidRow("unbounded credential index range"))?;
     let handle_li = RelIndex::range(
       &self.rel,
       &txn,

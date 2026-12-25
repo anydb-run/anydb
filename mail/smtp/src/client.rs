@@ -22,9 +22,10 @@ use mime_stream::DotStuffer;
 use rustls::ClientConfig;
 
 use crate::{
+  dane::{DanePolicy, build_dane_client_config, resolve_dane_policy},
   error::{Result, SmtpError},
   io::BufferedConn,
-  proto::{DEFAULT_IO_TIMEOUT, ehlo_has_starttls, sanitize_reply_msg, split_email_domain},
+  proto::{DEFAULT_IO_TIMEOUT, EhloCaps, parse_ehlo_caps, sanitize_reply_msg, split_email_domain},
   spi::SmtpOutboundSpi,
 };
 
@@ -133,7 +134,7 @@ struct DeliveryReq<'a> {
   sender_domain: &'a str,
   rcpt_li: &'a [String],
   raw_msg: &'a [u8],
-  dane_required: bool,
+  dane_tls: Option<&'a SharedCfg<ClientConfig>>,
 }
 
 /// Per-core `!Send` outbound SMTP client.
@@ -295,7 +296,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       sender_domain,
       rcpt_li,
       raw_msg: &payload,
-      dane_required: false,
+      dane_tls: None,
     };
     self
       .deliver_on_stream(
@@ -328,7 +329,27 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     let mut attempt: u16 = 0;
 
     for mx in mx_li {
-      let dane_required = self.has_tlsa_record(&mx.host).await;
+      let dane_tls = match resolve_dane_policy(
+        &self.dns,
+        self.cfg.dns_server,
+        &mx.host,
+        self.cfg.default_port,
+      )
+      .await
+      {
+        DanePolicy::None => None,
+        DanePolicy::Bogus(reason) => {
+          last_err = Some((mx.host, 451, reason));
+          continue;
+        }
+        DanePolicy::Secure(tlsa_li) => match build_dane_client_config(tlsa_li, &self.tls_cfg) {
+          Ok(cfg) => Some(cfg),
+          Err(err) => {
+            last_err = Some((mx.host, 451, err.to_string()));
+            continue;
+          }
+        },
+      };
       let addr_li = self.resolve_host_addr_li(&mx.host).await;
       if addr_li.is_empty() {
         last_err = Some((mx.host, 450, "no A or AAAA record found".to_owned()));
@@ -366,7 +387,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
           sender_domain,
           rcpt_li,
           raw_msg: payload,
-          dane_required,
+          dane_tls: dane_tls.as_ref(),
         };
         match self
           .deliver_on_stream(
@@ -463,31 +484,11 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       }
     }
 
-    let mut out = Vec::with_capacity(v6_li.len() + v4_li.len());
     if self.cfg.prefer_v6 {
-      out.extend(v6_li);
-      out.extend(v4_li);
+      [v6_li, v4_li].concat()
     } else {
-      out.extend(v4_li);
-      out.extend(v6_li);
+      [v4_li, v6_li].concat()
     }
-    out
-  }
-
-  /// Checks whether `_<port>._tcp.<mx_host>` publishes any `TLSA` record (DANE hint).
-  async fn has_tlsa_record(&self, mx_host: &str) -> bool {
-    let owner = format!("_{}._tcp.{mx_host}", self.cfg.default_port);
-    let Ok(msg) = self
-      .dns
-      .query_at(self.cfg.dns_server, &owner, QType::Tlsa, QueryMode::Cached)
-      .await
-    else {
-      return false;
-    };
-    msg
-      .answer_li
-      .iter()
-      .any(|rr| matches!(rr.rdata, RData::Tlsa { .. }))
   }
 
   /// Prepends a `DKIM-Signature` header when the outbound SPI supplies a key.
@@ -519,22 +520,13 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     req: &DeliveryReq<'_>,
   ) -> Result<Vec<RcptSendResult>> {
     let (greet_code, greet_msg) = conn.read_reply().await?;
-    if greet_code >= 500 {
-      return Ok(fill_perm_fail_src(
-        req.rcpt_li,
-        req.mx_host,
-        req.src_ip,
-        greet_code,
-        greet_msg,
-      ));
-    }
     if greet_code >= 400 {
-      return Ok(fill_temp_fail_src(
+      return Ok(fill_outcome_li(
         req.rcpt_li,
         req.mx_host,
         req.src_ip,
         greet_code,
-        greet_msg,
+        &greet_msg,
       ));
     }
 
@@ -544,27 +536,45 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       .helo_host(lookup_ip, req.sender_domain)
       .await
       .map_err(|err| SmtpError::Spi(err.to_string()))?;
-    let ehlo_cmd = format!("EHLO {}\r\n", sanitize_reply_msg(&helo));
+    let clean_helo = sanitize_reply_msg(&helo);
+    let ehlo_cmd = format!("EHLO {clean_helo}\r\n");
     conn.write_all(ehlo_cmd.as_bytes()).await?;
     let (ehlo_code, ehlo_text) = conn.read_reply().await?;
-    if ehlo_code >= 400 {
-      let msg = ehlo_text;
+    let must_tls = self.cfg.require_tls || req.dane_tls.is_some();
+    let mut caps = if (200..300).contains(&ehlo_code) {
+      parse_ehlo_caps(&ehlo_text)
+    } else if matches!(ehlo_code, 500 | 502 | 504) && !must_tls {
+      let helo_cmd = format!("HELO {clean_helo}\r\n");
+      conn.write_all(helo_cmd.as_bytes()).await?;
+      let (helo_code, helo_msg) = conn.read_reply().await?;
+      if helo_code >= 400 {
+        let _ = conn.write_all(b"QUIT\r\n").await;
+        return Ok(fill_outcome_li(
+          req.rcpt_li,
+          req.mx_host,
+          req.src_ip,
+          helo_code,
+          &helo_msg,
+        ));
+      }
+      EhloCaps::default()
+    } else {
       let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(if ehlo_code >= 500 {
-        fill_perm_fail_src(req.rcpt_li, req.mx_host, req.src_ip, ehlo_code, msg)
-      } else {
-        fill_temp_fail_src(req.rcpt_li, req.mx_host, req.src_ip, ehlo_code, msg)
-      });
-    }
+      return Ok(fill_outcome_li(
+        req.rcpt_li,
+        req.mx_host,
+        req.src_ip,
+        ehlo_code,
+        &ehlo_text,
+      ));
+    };
 
-    let must_tls = self.cfg.require_tls || req.dane_required;
-    if ehlo_has_starttls(&ehlo_text) {
+    if caps.starttls {
       conn.write_all(b"STARTTLS\r\n").await?;
       let (tls_code, tls_msg) = conn.read_reply().await?;
       if tls_code == 220 {
-        conn
-          .upgrade_client_tls(req.mx_host, &self.tls_cfg)
-          .await?;
+        let tls_cfg = req.dane_tls.unwrap_or(&self.tls_cfg);
+        conn.upgrade_client_tls(req.mx_host, tls_cfg).await?;
         conn.write_all(ehlo_cmd.as_bytes()).await?;
         let (re_code, re_msg) = conn.read_reply().await?;
         if re_code >= 400 {
@@ -573,6 +583,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
             msg: re_msg,
           });
         }
+        caps = parse_ehlo_caps(&re_msg);
       } else if must_tls {
         return Err(SmtpError::TempFail {
           code: tls_code,
@@ -585,16 +596,38 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       ));
     }
 
-    let mail_cmd = format!("MAIL FROM:<{}>\r\n", sanitize_reply_msg(req.sender));
+    if let Some(limit) = caps.size_limit
+      && limit > 0
+      && req.raw_msg.len() > limit
+    {
+      let _ = conn.write_all(b"QUIT\r\n").await;
+      return Ok(fill_outcome_li(
+        req.rcpt_li,
+        req.mx_host,
+        req.src_ip,
+        552,
+        "message size exceeds remote server limit",
+      ));
+    }
+    let mut mail_cmd = format!("MAIL FROM:<{}>", sanitize_reply_msg(req.sender));
+    if caps.size_limit.is_some() {
+      mail_cmd.push_str(&format!(" SIZE={}", req.raw_msg.len()));
+    }
+    if caps.eight_bit_mime && !req.raw_msg.is_ascii() {
+      mail_cmd.push_str(" BODY=8BITMIME");
+    }
+    mail_cmd.push_str("\r\n");
     conn.write_all(mail_cmd.as_bytes()).await?;
     let (mail_code, mail_msg) = conn.read_reply().await?;
     if mail_code >= 400 {
       let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(if mail_code >= 500 {
-        fill_perm_fail_src(req.rcpt_li, req.mx_host, req.src_ip, mail_code, mail_msg)
-      } else {
-        fill_temp_fail_src(req.rcpt_li, req.mx_host, req.src_ip, mail_code, mail_msg)
-      });
+      return Ok(fill_outcome_li(
+        req.rcpt_li,
+        req.mx_host,
+        req.src_ip,
+        mail_code,
+        &mail_msg,
+      ));
     }
 
     let mut result_li: Vec<RcptSendResult> = Vec::with_capacity(req.rcpt_li.len());
@@ -608,32 +641,12 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
         accepted_idx_li.push(result_li.len());
         result_li.push(RcptSendResult {
           rcpt: rcpt.clone(),
-          outcome: SendOutcome::TempFail {
-            mx_host: req.mx_host.to_owned(),
-            src_ip: req.src_ip,
-            code: 451,
-            msg: "DATA not completed".to_owned(),
-          },
-        });
-      } else if code >= 500 {
-        result_li.push(RcptSendResult {
-          rcpt: rcpt.clone(),
-          outcome: SendOutcome::PermFail {
-            mx_host: req.mx_host.to_owned(),
-            src_ip: req.src_ip,
-            code,
-            msg,
-          },
+          outcome: make_outcome(req.mx_host, req.src_ip, 451, "DATA not completed"),
         });
       } else {
         result_li.push(RcptSendResult {
           rcpt: rcpt.clone(),
-          outcome: SendOutcome::TempFail {
-            mx_host: req.mx_host.to_owned(),
-            src_ip: req.src_ip,
-            code,
-            msg,
-          },
+          outcome: make_outcome(req.mx_host, req.src_ip, code, &msg),
         });
       }
     }
@@ -648,21 +661,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     if data_code != 354 {
       let _ = conn.write_all(b"QUIT\r\n").await;
       for idx in accepted_idx_li {
-        result_li[idx].outcome = if data_code >= 500 {
-          SendOutcome::PermFail {
-            mx_host: req.mx_host.to_owned(),
-            src_ip: req.src_ip,
-            code: data_code,
-            msg: data_msg.clone(),
-          }
-        } else {
-          SendOutcome::TempFail {
-            mx_host: req.mx_host.to_owned(),
-            src_ip: req.src_ip,
-            code: data_code,
-            msg: data_msg.clone(),
-          }
-        };
+        result_li[idx].outcome = make_outcome(req.mx_host, req.src_ip, data_code, &data_msg);
       }
       return Ok(result_li);
     }
@@ -672,28 +671,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     let _ = conn.write_all(b"QUIT\r\n").await;
 
     for idx in accepted_idx_li {
-      result_li[idx].outcome = if (200..300).contains(&final_code) {
-        SendOutcome::Delivered {
-          mx_host: req.mx_host.to_owned(),
-          src_ip: req.src_ip,
-          code: final_code,
-          msg: final_msg.clone(),
-        }
-      } else if final_code >= 500 {
-        SendOutcome::PermFail {
-          mx_host: req.mx_host.to_owned(),
-          src_ip: req.src_ip,
-          code: final_code,
-          msg: final_msg.clone(),
-        }
-      } else {
-        SendOutcome::TempFail {
-          mx_host: req.mx_host.to_owned(),
-          src_ip: req.src_ip,
-          code: final_code,
-          msg: final_msg.clone(),
-        }
-      };
+      result_li[idx].outcome = make_outcome(req.mx_host, req.src_ip, final_code, &final_msg);
     }
 
     Ok(result_li)
@@ -719,66 +697,66 @@ async fn stream_dot_stuffed<D: TcpDriver>(
   conn.write_all(&out).await
 }
 
-/// Builds permanent failures for every recipient without a bound source IP.
+fn make_outcome(mx_host: &str, src_ip: Option<IpAddr>, code: u16, msg: &str) -> SendOutcome {
+  if (200..300).contains(&code) {
+    SendOutcome::Delivered {
+      mx_host: mx_host.to_owned(),
+      src_ip,
+      code,
+      msg: msg.to_owned(),
+    }
+  } else if code >= 500 {
+    SendOutcome::PermFail {
+      mx_host: mx_host.to_owned(),
+      src_ip,
+      code,
+      msg: msg.to_owned(),
+    }
+  } else {
+    SendOutcome::TempFail {
+      mx_host: mx_host.to_owned(),
+      src_ip,
+      code,
+      msg: msg.to_owned(),
+    }
+  }
+}
+
+fn fill_outcome_li(
+  rcpt_li: &[String],
+  mx_host: &str,
+  src_ip: Option<IpAddr>,
+  code: u16,
+  msg: &str,
+) -> Vec<RcptSendResult> {
+  rcpt_li
+    .iter()
+    .map(|rcpt| RcptSendResult {
+      rcpt: rcpt.clone(),
+      outcome: make_outcome(mx_host, src_ip, code, msg),
+    })
+    .collect()
+}
+
 fn fill_perm_fail(
   rcpt_li: &[String],
   mx_host: &str,
   code: u16,
   msg: String,
 ) -> Vec<RcptSendResult> {
-  fill_perm_fail_src(rcpt_li, mx_host, None, code, msg)
+  fill_outcome_li(rcpt_li, mx_host, None, code.max(500), &msg)
 }
 
-/// Builds temporary failures for every recipient without a bound source IP.
 fn fill_temp_fail(
   rcpt_li: &[String],
   mx_host: &str,
   code: u16,
   msg: String,
 ) -> Vec<RcptSendResult> {
-  fill_temp_fail_src(rcpt_li, mx_host, None, code, msg)
-}
-
-/// Builds permanent failures for every recipient with an optional source IP.
-fn fill_perm_fail_src(
-  rcpt_li: &[String],
-  mx_host: &str,
-  src_ip: Option<IpAddr>,
-  code: u16,
-  msg: String,
-) -> Vec<RcptSendResult> {
-  rcpt_li
-    .iter()
-    .map(|rcpt| RcptSendResult {
-      rcpt: rcpt.clone(),
-      outcome: SendOutcome::PermFail {
-        mx_host: mx_host.to_owned(),
-        src_ip,
-        code,
-        msg: msg.clone(),
-      },
-    })
-    .collect()
-}
-
-/// Builds temporary failures for every recipient with an optional source IP.
-fn fill_temp_fail_src(
-  rcpt_li: &[String],
-  mx_host: &str,
-  src_ip: Option<IpAddr>,
-  code: u16,
-  msg: String,
-) -> Vec<RcptSendResult> {
-  rcpt_li
-    .iter()
-    .map(|rcpt| RcptSendResult {
-      rcpt: rcpt.clone(),
-      outcome: SendOutcome::TempFail {
-        mx_host: mx_host.to_owned(),
-        src_ip,
-        code,
-        msg: msg.clone(),
-      },
-    })
-    .collect()
+  let clamped = if (400..500).contains(&code) {
+    code
+  } else {
+    451
+  };
+  fill_outcome_li(rcpt_li, mx_host, None, clamped, &msg)
 }

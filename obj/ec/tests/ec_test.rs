@@ -1,5 +1,5 @@
-use anydb_spi_obj::RangeSpec;
 use anydb_obj_ec::{EcCodec, EcErr, EcProfile, map_range};
+use anydb_spi_obj::RangeSpec;
 
 fn make_data(len: usize) -> Vec<u8> {
   (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect()
@@ -134,7 +134,10 @@ fn reconstruct_data_only_skips_absent_parity_and_unused_tail_data() {
   let recovered = codec.reconstruct_data_only(&mut mixed, orig.len()).unwrap();
   assert_eq!(recovered, orig);
   assert!(mixed[1].is_some());
-  assert!(mixed[4].is_none(), "read-only recovery must not allocate parity shard");
+  assert!(
+    mixed[4].is_none(),
+    "read-only recovery must not allocate parity shard"
+  );
 
   // Case 2: short object touching only shard 0 (64 B): drop shard 3 & shard 5.
   let short_orig = make_data(50);

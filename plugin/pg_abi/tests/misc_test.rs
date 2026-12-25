@@ -5,10 +5,7 @@ use std::time::{Duration, Instant};
 
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{
-  LocalPluginCallCtx,
-  PluginFuncDef,
-  PluginRegistry,
-  err_sqlstate,
+  LocalPluginCallCtx, PluginFuncDef, PluginRegistry, err_sqlstate,
   sqlstate::{SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX},
 };
 use anydb_spi_plugin::PluginVolatility;

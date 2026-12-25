@@ -19,14 +19,14 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
-use quepaxa_io::{
-  Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot,
-};
+use quepaxa_io::{Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot};
 
 use super::{
   handler::WitnessExtHandler,
   peer::{OutItem, PeerLink, ensure_conn, peer_sender_loop},
-  persist::{PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats},
+  persist::{
+    PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats,
+  },
 };
 use crate::{
   dedup::EnvelopeDedup,
@@ -394,11 +394,15 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
         }
         Action::Send(env) => immediate_env.push(env),
         Action::Commit { slot, key, payload } => {
-          self.committed.borrow_mut().entry(slot).or_insert(CommittedEntry {
-            slot,
-            key,
-            payload: payload.clone(),
-          });
+          self
+            .committed
+            .borrow_mut()
+            .entry(slot)
+            .or_insert(CommittedEntry {
+              slot,
+              key,
+              payload: payload.clone(),
+            });
           self
             .events
             .borrow_mut()
@@ -423,17 +427,18 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
             }
           }
           self.prune_committed(snap.through_slot);
-          self.events.borrow_mut().push_back(ConsensusEvent::Snapshot {
-            through: SpiSlot(snap.through_slot.0),
-            state_byte: snap.state_byte,
-          });
+          self
+            .events
+            .borrow_mut()
+            .push_back(ConsensusEvent::Snapshot {
+              through: SpiSlot(snap.through_slot.0),
+              state_byte: snap.state_byte,
+            });
           pushed_event = true;
         }
         Action::ConfigChanged(vc) => {
           cfg_changed = true;
-          if !has_snap_installed
-            && let Some(cfg_slot) = vc.effective_slot.0.checked_sub(1)
-          {
+          if !has_snap_installed && let Some(cfg_slot) = vc.effective_slot.0.checked_sub(1) {
             self
               .events
               .borrow_mut()
@@ -493,11 +498,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
   }
 
   fn start_snap_pull(self: &Rc<Self>, peer: NodeId, min_slot: Slot) {
-    let link = self
-      .peers
-      .borrow()
-      .get(&peer)
-      .map(|e| Rc::clone(&e.link));
+    let link = self.peers.borrow().get(&peer).map(|e| Rc::clone(&e.link));
     let Some(link) = link else {
       return;
     };

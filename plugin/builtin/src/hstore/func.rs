@@ -5,8 +5,7 @@ use std::borrow::Cow;
 use anydb_plugin_core::{
   arity_err,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
-  datum_str,
-  plugin_err,
+  datum_str, plugin_err,
   sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
@@ -122,7 +121,10 @@ pub(crate) fn fn_hstore_arr(
   Ok(OwnedDatum::Text(format_pair_li(&pair_li).into()))
 }
 
-pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_akeys(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("akeys", arg_li.len()));
   };
@@ -133,7 +135,10 @@ pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Plug
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))
 }
 
-pub(crate) fn fn_avals(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+pub(crate) fn fn_avals(
+  arg_li: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("avals", arg_li.len()));
   };

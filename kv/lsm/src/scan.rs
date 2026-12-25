@@ -3,7 +3,6 @@
 use core::{
   cmp::Ordering,
   future::{Future, poll_fn},
-  ops::Bound,
   pin::Pin,
   task::Poll,
 };
@@ -21,11 +20,11 @@ use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
   keys::parse_key,
+  memtable::MemRangeIter,
   read::{BlockReq, BlockSlice},
   replay::MemTable,
 };
 
-type MemEntryIter<'a> = Box<dyn Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + 'a>;
 type DecodedEntry = (Vec<u8>, Option<Vec<u8>>);
 
 const DEFAULT_PREFETCH_BLOCKS: usize = 2;
@@ -134,7 +133,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       for imm in st.imm_li.iter().rev() {
         tables.push(&imm.table);
       }
-      let (entries, cutoff) = collect_mem_stream_prefix(&tables, start, end, opts.reverse, opts.limit);
+      let (entries, cutoff) =
+        collect_mem_stream_prefix(&tables, start, end, opts.reverse, opts.limit);
       (entries, cutoff, Rc::clone(&st.manifest))
     };
 
@@ -191,7 +191,14 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         };
         let rank = rev_idx + 1;
         let stream_idx = sst_streams.len();
-        sst_streams.push(SstStream::new(self, meta, eff_start, eff_end, prefix_hint, opts));
+        sst_streams.push(SstStream::new(
+          self,
+          meta,
+          eff_start,
+          eff_end,
+          prefix_hint,
+          opts,
+        ));
         heap.push(StreamHeapItem {
           key: init_key,
           rank,
@@ -266,7 +273,7 @@ type MemStreamEntries = (Vec<(Vec<u8>, Option<Vec<u8>>)>, Option<Vec<u8>>);
 struct MemHeapItem<'a> {
   key: &'a [u8],
   rank: usize,
-  val: &'a Option<Vec<u8>>,
+  val: Option<&'a [u8]>,
   iter_idx: usize,
   reverse: bool,
 }
@@ -295,25 +302,15 @@ fn collect_mem_stream_prefix(
   reverse: bool,
   limit: usize,
 ) -> MemStreamEntries {
-  let upper = if end.is_empty() {
-    Bound::Unbounded
-  } else {
-    Bound::Excluded(end)
-  };
-  let mut iters: Vec<MemEntryIter<'_>> = Vec::with_capacity(tables.len());
+  let mut iters: Vec<MemRangeIter<'_>> = Vec::with_capacity(tables.len());
   let mut heap: BinaryHeap<MemHeapItem<'_>> = BinaryHeap::new();
 
   for (rank, table) in tables.iter().enumerate() {
-    let range = table.range::<[u8], _>((Bound::Included(start), upper));
-    let mut it: MemEntryIter<'_> = if reverse {
-      Box::new(range.rev())
-    } else {
-      Box::new(range)
-    };
+    let mut it = table.range_iter(start, end, reverse);
     let iter_idx = iters.len();
     if let Some((k, v)) = it.next() {
       heap.push(MemHeapItem {
-        key: k.as_slice(),
+        key: k,
         rank,
         val: v,
         iter_idx,
@@ -331,7 +328,7 @@ fn collect_mem_stream_prefix(
   while let Some(top) = heap.pop() {
     if let Some((nk, nv)) = iters[top.iter_idx].next() {
       heap.push(MemHeapItem {
-        key: nk.as_slice(),
+        key: nk,
         rank: top.rank,
         val: nv,
         iter_idx: top.iter_idx,
@@ -342,9 +339,9 @@ fn collect_mem_stream_prefix(
       continue;
     }
     last_key = Some(top.key);
-    if top.val.is_some() {
+    if let Some(val) = top.val {
       live_cnt += 1;
-      out.push((top.key.to_vec(), top.val.clone()));
+      out.push((top.key.to_vec(), Some(val.to_vec())));
       if live_cnt >= limit {
         cutoff = Some(top.key.to_vec());
         break;
@@ -460,12 +457,14 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       });
     }
     let next_block_idx = next_prefetch_idx.saturating_sub(queue.len());
-    blocks.get(next_block_idx).map(|(_, bound_key)| StreamHeapItem {
-      key: bound_key.clone(),
-      rank,
-      src_idx,
-      reverse: self.opts.reverse,
-    })
+    blocks
+      .get(next_block_idx)
+      .map(|(_, bound_key)| StreamHeapItem {
+        key: bound_key.clone(),
+        rank,
+        src_idx,
+        reverse: self.opts.reverse,
+      })
   }
 
   async fn pop_or_step(&mut self) -> LsmResult<StepResult> {
@@ -500,7 +499,8 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
 
         loop {
           let target_queue = prefetch_cap.max(1);
-          while queue.is_empty() || (*next_prefetch_idx < blocks.len() && queue.len() < target_queue)
+          while queue.is_empty()
+            || (*next_prefetch_idx < blocks.len() && queue.len() < target_queue)
           {
             if *next_prefetch_idx >= blocks.len() {
               break;

@@ -43,7 +43,10 @@ fn next_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-rpc-t06-{tag}-{}-{nonce}-{seq}", process::id()));
+  let dir = env::temp_dir().join(format!(
+    "anydb-rpc-t06-{tag}-{}-{nonce}-{seq}",
+    process::id()
+  ));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
   dir
@@ -139,11 +142,17 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
 
   let mut lc1 = ShardLeaseClient::new(
     Rc::clone(&mgr1),
-    PumpingDriver(cluster.driver(NodeId(2)).expect("driver 2"), cluster.clone()),
+    PumpingDriver(
+      cluster.driver(NodeId(2)).expect("driver 2"),
+      cluster.clone(),
+    ),
   );
   let mut lc2 = ShardLeaseClient::new(
     Rc::clone(&mgr2),
-    PumpingDriver(cluster.driver(NodeId(3)).expect("driver 3"), cluster.clone()),
+    PumpingDriver(
+      cluster.driver(NodeId(3)).expect("driver 3"),
+      cluster.clone(),
+    ),
   );
 
   let g0 = lc1.acquire(ShardId(0)).await.unwrap();
@@ -220,10 +229,14 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
     PlainCfg::new(DcidRoute::new(0, 9)).with_mode(PlainMode::Crc32c),
   )
   .unwrap();
-  client
-    .add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr1).await.unwrap()));
-  client
-    .add_peer(NodeId(3), RpcClient::new(cli_ep.connect(addr2).await.unwrap()));
+  client.add_peer(
+    NodeId(2),
+    RpcClient::new(cli_ep.connect(addr1).await.unwrap()),
+  );
+  client.add_peer(
+    NodeId(3),
+    RpcClient::new(cli_ep.connect(addr2).await.unwrap()),
+  );
 
   let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&clock), Rc::clone(&now_cell));
   let mut k0 = Vec::new();
@@ -286,7 +299,10 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
     .unwrap();
   assert_eq!(resp.event_li.len(), 3);
   assert_eq!(resp.event_li[0].txn_source, 5);
-  assert_eq!(HlcTs::new(resp.resolved_ms, resp.resolved_log), HlcTs::new(u64::MAX, u32::MAX));
+  assert_eq!(
+    HlcTs::new(resp.resolved_ms, resp.resolved_log),
+    HlcTs::new(u64::MAX, u32::MAX)
+  );
 
   // Truncate wal/1 on shard 0 -> remote poll at ZERO returns CdcCursorExpired!
   assert_eq!(
@@ -393,9 +409,7 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
   let _ = fs::remove_dir_all(&dir);
 }
 
-async fn make_empty_cli_store(
-  dir: &Path,
-) -> ShardKvStore<MemObjStore, PlatDriver, SysWallClock> {
+async fn make_empty_cli_store(dir: &Path) -> ShardKvStore<MemObjStore, PlatDriver, SysWallClock> {
   let obj = MemObjStore::new();
   let driver = hio::try_current_driver().expect("active hio driver");
   let disk = open_region_cache(driver, RegionCfg::new(dir.join("cli-empty"), 2, 16 * 1024))

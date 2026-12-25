@@ -175,12 +175,8 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
     pg_txn.commit(&[pg_fence], None).await?;
 
     let mut sys_feed = rt.open_sys_meta_cdc(Tso::ZERO)?;
-    let mut pg_feed = rt.open_key_range_cdc(
-      EngineId::PG,
-      Tso::ZERO,
-      b"row_".to_vec(),
-      b"row_z".to_vec(),
-    )?;
+    let mut pg_feed =
+      rt.open_key_range_cdc(EngineId::PG, Tso::ZERO, b"row_".to_vec(), b"row_z".to_vec())?;
 
     let sys_batch = timeout(Duration::from_secs(1), async {
       loop {

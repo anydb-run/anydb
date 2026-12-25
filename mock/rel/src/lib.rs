@@ -113,7 +113,12 @@ impl MemRelEngine {
       .unwrap_or_else(|| self.state.borrow().schema_ver);
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
-    Ok(MemRelTxn::new(self.kv.clone(), Rc::clone(&self.state), kv_txn, fence))
+    Ok(MemRelTxn::new(
+      self.kv.clone(),
+      Rc::clone(&self.state),
+      kv_txn,
+      fence,
+    ))
   }
 }
 

@@ -52,7 +52,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = match safe_point {
       Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(safe_point, self.keyspace(), read_ts, nonce)?)
+        Some(BackfillBarrier::arm(
+          safe_point,
+          self.keyspace(),
+          read_ts,
+          nonce,
+        )?)
       }
       None => None,
     };
@@ -104,7 +109,10 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
             break;
           };
           let key_ref_li: Vec<&[u8]> = pair_li.iter().map(|pair| pair.key.as_slice()).collect();
-          let live_li = self.backend().batch_get(&key_ref_li, None, deadline).await?;
+          let live_li = self
+            .backend()
+            .batch_get(&key_ref_li, None, deadline)
+            .await?;
           let row_li: Vec<GinRow> = pair_li
             .into_iter()
             .zip(live_li)

@@ -6,8 +6,7 @@ use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{SafeGc, SstEntry, encode_sst, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
-  CompactScheduler, CompactionJobState, CompactionManifestFence,
-  PublishedManifestProof, SstId,
+  CompactScheduler, CompactionJobState, CompactionManifestFence, PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::{ObjStore, PutCond};
 use anydb_spi_type::{Epoch, ShardId};
@@ -126,10 +125,30 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
       .unwrap();
     assert_eq!(exact_grace.deleted_sst_li, vec![SstId(8), SstId(10)]);
     assert_eq!(exact_grace.kept_cnt, 7);
-    assert!(obj.head(&sst_obj_key(scope, SstId(2)).unwrap()).await.is_ok());
-    assert!(obj.head(&sst_obj_key(scope, SstId(3)).unwrap()).await.is_ok());
-    assert!(obj.head(&sst_obj_key(scope, SstId(6)).unwrap()).await.is_ok());
-    assert!(obj.head(&sst_obj_key(scope, SstId(7)).unwrap()).await.is_ok());
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(2)).unwrap())
+        .await
+        .is_ok()
+    );
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(3)).unwrap())
+        .await
+        .is_ok()
+    );
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(6)).unwrap())
+        .await
+        .is_ok()
+    );
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(7)).unwrap())
+        .await
+        .is_ok()
+    );
   });
 }
 
@@ -285,7 +304,10 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
     let live = [SstId(10)];
 
     // Uninitialized GcWatermark (min_manifest_ver=0) must protect pre-compaction input SSTs 1 & 2.
-    let sweep0 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    let sweep0 = gc
+      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .await
+      .unwrap();
     assert!(sweep0.deleted_sst_li.is_empty());
     assert_eq!(sweep0.kept_cnt, 3);
 
@@ -297,7 +319,10 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
       })
       .await
       .unwrap();
-    let sweep1 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    let sweep1 = gc
+      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .await
+      .unwrap();
     assert!(sweep1.deleted_sst_li.is_empty());
     assert_eq!(sweep1.kept_cnt, 3);
 
@@ -309,10 +334,18 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
       })
       .await
       .unwrap();
-    let sweep2 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    let sweep2 = gc
+      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .await
+      .unwrap();
     assert_eq!(sweep2.deleted_sst_li, vec![SstId(1), SstId(2)]);
     assert_eq!(sweep2.kept_cnt, 1);
-    assert!(obj.head(&sst_obj_key(scope, SstId(10)).unwrap()).await.is_ok());
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(10)).unwrap())
+        .await
+        .is_ok()
+    );
   });
 }
 

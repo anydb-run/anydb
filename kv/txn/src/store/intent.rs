@@ -90,10 +90,7 @@ pub(crate) async fn acquire_txn_gate(shard_id: u64, txn_id: u64, start_ts: HlcTs
 }
 
 /// Acquires per-core exclusive `(shard_id, key)` serialization gates in sorted key order.
-pub async fn acquire_key_gate_li(
-  shard_id: u64,
-  sorted_key_li: &[Vec<u8>],
-) -> Vec<GatePermit> {
+pub async fn acquire_key_gate_li(shard_id: u64, sorted_key_li: &[Vec<u8>]) -> Vec<GatePermit> {
   let mut guard_li = Vec::with_capacity(sorted_key_li.len());
   for key in sorted_key_li {
     guard_li.push(
@@ -173,7 +170,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     )
     .await
     {
-      Ok(()) => self.unlock_key(shard_idx, key, intent, TxnDecision::Aborted).await,
+      Ok(()) => {
+        self
+          .unlock_key(shard_idx, key, intent, TxnDecision::Aborted)
+          .await
+      }
       Err(KvErr::Conflict) => {
         let TxnStatus::Committed { commit_ts } = participant_status(
           &self.shared.shard_li[primary_shard],
@@ -212,7 +213,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
           .await
       }
       TxnStatus::Aborted => {
-        self.unlock_key(shard_idx, key, intent, TxnDecision::Aborted).await
+        self
+          .unlock_key(shard_idx, key, intent, TxnDecision::Aborted)
+          .await
       }
       TxnStatus::Pending { expire_ms, .. } => {
         let now_ms = self

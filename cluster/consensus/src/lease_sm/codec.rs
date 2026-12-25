@@ -1,8 +1,8 @@
 //! Deterministic binary codec for consensus-replicated shard lease commands and snapshots.
 
 use anydb_spi_cluster::{DriverErr, DriverResult};
-use ihash::{HashMap, HashMapExt};
 use icode::{Decode, Encode};
+use ihash::{HashMap, HashMapExt};
 
 const CMD_MAGIC: [u8; 2] = *b"LC";
 const SNAP_MAGIC: [u8; 2] = *b"LS";

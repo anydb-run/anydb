@@ -12,8 +12,8 @@ use anydb_net::{
   CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn, Shutdown,
 };
 use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
-  NetErr, NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
+  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -106,11 +106,7 @@ impl ProtocolServerSpi for Echo {
     }))
   }
 
-  async fn resume(
-    &self,
-    idle: SpiResumedConn<Self>,
-    _abort: AbortToken,
-  ) -> NetResult<Self::Conn> {
+  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
     Ok(Conn(idle.io.into_inner()))
   }
 

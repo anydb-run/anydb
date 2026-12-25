@@ -87,7 +87,9 @@ pub fn sign_recover_request(
   new_password: &str,
 ) -> Result<String> {
   if node_key.is_empty() {
-    return Err(Error::Invalid(String::from("node private key must not be empty")));
+    return Err(Error::Invalid(String::from(
+      "node private key must not be empty",
+    )));
   }
   let digest_key = Sha256::digest(node_key);
   let mut mac = HmacSha256::new_from_slice(&digest_key)
@@ -107,7 +109,9 @@ pub fn verify_recover_signature(
   signature_hex: &str,
 ) -> Result<bool> {
   if node_key.is_empty() {
-    return Err(Error::Invalid(String::from("node private key must not be empty")));
+    return Err(Error::Invalid(String::from(
+      "node private key must not be empty",
+    )));
   }
   let trimmed = signature_hex.trim();
   if trimmed.is_empty() {

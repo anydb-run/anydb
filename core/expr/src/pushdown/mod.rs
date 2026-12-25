@@ -20,8 +20,8 @@ mod kind;
 mod node;
 
 pub use kind::{CompareClass, class_compatible, comparison_class, scalar_supported};
-pub use node::{date_trunc_ts_unit_micro, extract_ts_unit_spec};
 use node::{NodeInfo, evaluate};
+pub use node::{date_trunc_ts_unit_micro, extract_ts_unit_spec};
 
 /// Collation class of a text operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

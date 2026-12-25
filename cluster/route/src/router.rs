@@ -316,11 +316,7 @@ impl ClusterRouter {
       *round_hint = Some((err_shard, new_owner, expected));
     }
     let next = self.resolve_retry_target(key, now_ms, *round_hint)?;
-    Ok(
-      next.shard != prev.shard
-        || next.owner != prev.owner
-        || next.shard_epoch != prev.shard_epoch,
-    )
+    Ok(next.shard != prev.shard || next.owner != prev.owner || next.shard_epoch != prev.shard_epoch)
   }
 
   /// Routes `key` and invokes `exec`; on [`RouteErr::StaleEpoch`], updates routing via round-local
@@ -349,9 +345,21 @@ impl ClusterRouter {
         }) => {
           let need_refresh = state.on_stale(self, target, shard, hint_owner, max_retry)?;
           let delta = if need_refresh { refresh(shard) } else { None };
-          if state.needs_fallback(self, target, (shard, expected, hint_owner), delta, (key, now_ms))? {
+          if state.needs_fallback(
+            self,
+            target,
+            (shard, expected, hint_owner),
+            delta,
+            (key, now_ms),
+          )? {
             let extra = refresh(shard);
-            state.finish_fallback(self, target, (shard, expected, hint_owner), extra, (key, now_ms))?;
+            state.finish_fallback(
+              self,
+              target,
+              (shard, expected, hint_owner),
+              extra,
+              (key, now_ms),
+            )?;
           }
         }
         Err(err) => return Err(err),
@@ -406,7 +414,13 @@ impl ClusterRouter {
           {
             let extra = refresh(shard).await;
             state
-              .finish_fallback(self, target, (shard, expected, hint_owner), extra, (key, now_ms))
+              .finish_fallback(
+                self,
+                target,
+                (shard, expected, hint_owner),
+                extra,
+                (key, now_ms),
+              )
               .map_err(RouteRetryErr::Route)?;
           }
         }
@@ -492,7 +506,8 @@ impl RetryState {
     delta: Option<TopoDelta>,
     ctx: (&[u8], DeadlineMs),
   ) -> RouteResult<bool> {
-    let progressed = router.apply_retry_feedback(target, stale, delta, &mut self.round_hint, ctx)?;
+    let progressed =
+      router.apply_retry_feedback(target, stale, delta, &mut self.round_hint, ctx)?;
     if progressed {
       Ok(false)
     } else if !self.need_refresh {

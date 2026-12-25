@@ -8,18 +8,13 @@ mod soundex;
 
 use std::borrow::Cow;
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginScalarDispatch,
-  PluginResult,
-  ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
+  PluginScalarDispatch, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
+
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// PostgreSQL `fuzzystrmatch` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,16 +68,8 @@ const FUZZY_FUNC_LI: &[SpiPluginFuncDef] = &[
   ),
   SpiPluginFuncDef::static_scalar("soundex", &[SqlType::Text], SqlType::Text),
   SpiPluginFuncDef::static_scalar("text_soundex", &[SqlType::Text], SqlType::Text),
-  SpiPluginFuncDef::static_scalar(
-    "difference",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Int4,
-  ),
-  SpiPluginFuncDef::static_scalar(
-    "metaphone",
-    &[SqlType::Text, SqlType::Int4],
-    SqlType::Text,
-  ),
+  SpiPluginFuncDef::static_scalar("difference", &[SqlType::Text, SqlType::Text], SqlType::Int4),
+  SpiPluginFuncDef::static_scalar("metaphone", &[SqlType::Text, SqlType::Int4], SqlType::Text),
   SpiPluginFuncDef::static_scalar("dmetaphone", &[SqlType::Text], SqlType::Text),
   SpiPluginFuncDef::static_scalar("dmetaphone_alt", &[SqlType::Text], SqlType::Text),
   SpiPluginFuncDef::static_scalar("daitch_mokotoff", &[SqlType::Text], SqlType::TextArray),

@@ -329,7 +329,8 @@ impl RowBuf {
 
   /// Replaces buffer contents while retaining heap capacity.
   pub fn reset(&mut self, shard: &[u8], handle: &[u8], val: &[u8]) -> RelResult<()> {
-    let shard_end = u32::try_from(shard.len()).map_err(|_| RelErr::Internal("shard overflow".into()))?;
+    let shard_end =
+      u32::try_from(shard.len()).map_err(|_| RelErr::Internal("shard overflow".into()))?;
     let handle_end = shard_end
       .checked_add(
         u32::try_from(handle.len()).map_err(|_| RelErr::Internal("handle overflow".into()))?,

@@ -92,7 +92,12 @@ fn unique_constraint_conflict_rejection_and_null_distinctness() {
     ])
     .expect("encode row1");
     txn
-      .put(table, &shard, RowBytes::new(h1.as_slice(), &row1), PutMode::Insert)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &row1),
+        PutMode::Insert,
+      )
       .await
       .expect("insert row1");
 
@@ -167,11 +172,19 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("old@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("alpha".into())),
-      (ColId::new(4), OwnedDatum::Text("alpha search engine".into())),
+      (
+        ColId::new(4),
+        OwnedDatum::Text("alpha search engine".into()),
+      ),
     ])
     .expect("encode v1");
     txn
-      .put(table, &shard, RowBytes::new(h1.as_slice(), &v1), PutMode::Insert)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &v1),
+        PutMode::Insert,
+      )
       .await
       .expect("insert");
     txn.commit().await.expect("commit insert");
@@ -185,11 +198,19 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("new@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("beta".into())),
-      (ColId::new(4), OwnedDatum::Text("beta storage kernel".into())),
+      (
+        ColId::new(4),
+        OwnedDatum::Text("beta storage kernel".into()),
+      ),
     ])
     .expect("encode v2");
     txn
-      .put(table, &shard, RowBytes::new(h1.as_slice(), &v2), PutMode::Update)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &v2),
+        PutMode::Update,
+      )
       .await
       .expect("update");
     txn.commit().await.expect("commit update");
@@ -199,15 +220,27 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       .await
       .expect("begin read");
     assert!(
-      RelIndex::lookup(&engine, &rtxn, table, idx_email, &[Datum::Text("old@example.com")])
-        .await
-        .expect("lookup old email")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &rtxn,
+        table,
+        idx_email,
+        &[Datum::Text("old@example.com")]
+      )
+      .await
+      .expect("lookup old email")
+      .is_empty()
     );
     assert_eq!(
-      RelIndex::lookup(&engine, &rtxn, table, idx_email, &[Datum::Text("new@example.com")])
-        .await
-        .expect("lookup new email"),
+      RelIndex::lookup(
+        &engine,
+        &rtxn,
+        table,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("lookup new email"),
       vec![h1.clone()]
     );
     assert!(
@@ -254,16 +287,28 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       .await
       .expect("begin check");
     assert!(
-      RelIndex::lookup(&engine, &check_txn, table, idx_email, &[Datum::Text("ghost@example.com")])
-        .await
-        .expect("lookup ghost")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &check_txn,
+        table,
+        idx_email,
+        &[Datum::Text("ghost@example.com")]
+      )
+      .await
+      .expect("lookup ghost")
+      .is_empty()
     );
     assert_eq!(
-      RelIndex::lookup(&engine, &check_txn, table, idx_email, &[Datum::Text("new@example.com")])
-        .await
-        .expect("lookup surviving")
-        .len(),
+      RelIndex::lookup(
+        &engine,
+        &check_txn,
+        table,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("lookup surviving")
+      .len(),
       1
     );
     check_txn.rollback().await.expect("end check");
@@ -288,10 +333,16 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         .is_none()
     );
     assert!(
-      RelIndex::lookup(&engine, &final_txn, table, idx_email, &[Datum::Text("new@example.com")])
-        .await
-        .expect("email orphan")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &final_txn,
+        table,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("email orphan")
+      .is_empty()
     );
     assert!(
       RelIndex::lookup(&engine, &final_txn, table, idx_tag, &[Datum::Text("beta")])
@@ -318,7 +369,10 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
     for i in 1..=6i64 {
       let row = encode_row(&[
         (ColId::new(1), OwnedDatum::Int8(i)),
-        (ColId::new(2), OwnedDatum::Text(format!("u{i}@ex.io").into())),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{i}@ex.io").into()),
+        ),
         (ColId::new(3), OwnedDatum::Text("tag".into())),
       ])
       .expect("encode row");
@@ -341,7 +395,10 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
     for i in 7..=12i64 {
       let row = encode_row(&[
         (ColId::new(1), OwnedDatum::Int8(i)),
-        (ColId::new(2), OwnedDatum::Text(format!("u{i}@ex.io").into())),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{i}@ex.io").into()),
+        ),
         (ColId::new(3), OwnedDatum::Text("tag".into())),
       ])
       .expect("encode row");
@@ -431,7 +488,10 @@ fn row_batch_full_pauses_and_oversized_row_returns_error() {
     for id in 1..=2i64 {
       let row = encode_row(&[
         (ColId::new(1), OwnedDatum::Int8(id)),
-        (ColId::new(2), OwnedDatum::Text(format!("u{id}@ex.io").into())),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{id}@ex.io").into()),
+        ),
         (ColId::new(3), OwnedDatum::Text("t".into())),
       ])
       .expect("encode row");
@@ -503,8 +563,14 @@ fn autoid_monotonicity_exhaustion_and_colocation() {
     .index_key(&shard, IndexId::new(2), &[Datum::Text("tag")])
     .expect("ikey2");
   let prefix_row = shard_prefix_of(rkey.as_slice()).expect("row shard prefix");
-  assert_eq!(prefix_row, shard_prefix_of(ikey1.as_slice()).expect("idx1 prefix"));
-  assert_eq!(prefix_row, shard_prefix_of(ikey2.as_slice()).expect("idx2 prefix"));
+  assert_eq!(
+    prefix_row,
+    shard_prefix_of(ikey1.as_slice()).expect("idx1 prefix")
+  );
+  assert_eq!(
+    prefix_row,
+    shard_prefix_of(ikey2.as_slice()).expect("idx2 prefix")
+  );
 
   // Auto-ID monotonicity and exhaustion.
   block_on(async {
@@ -573,16 +639,9 @@ fn rel_conformance_suite() {
   .unwrap();
 
   block_on(async {
-    conformance::verify_rel_catalog(
-      &engine,
-      db_id,
-      org_id,
-      table_id,
-      "public",
-      "account",
-    )
-    .await
-    .unwrap();
+    conformance::verify_rel_catalog(&engine, db_id, org_id, table_id, "public", "account")
+      .await
+      .unwrap();
 
     let txn = engine
       .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)

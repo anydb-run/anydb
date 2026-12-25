@@ -4,7 +4,6 @@
 use core::cell::{Cell, RefCell};
 #[cfg(feature = "recv")]
 use core::net::SocketAddr;
-use core::time::Duration;
 #[cfg(any(feature = "recv", feature = "send"))]
 use std::rc::Rc;
 
@@ -359,7 +358,6 @@ fn proto_parsers_and_sanitizers() {
   assert_eq!(parse_reply_code("250 OK\r\n"), Some((250, false, "OK")));
   assert_eq!(parse_reply_code("221"), Some((221, false, "")));
   assert_eq!(sanitize_reply_msg("ok\r\n250 injected"), "ok  250 injected");
-  let _ = Duration::from_secs(1);
 }
 
 #[cfg(feature = "send")]
@@ -725,7 +723,9 @@ fn idle_smtp_sessions_hold_zero_pooled_blocks() {
       let (stream, peer) = accepted.expect("accept");
       let cli_tcp = cli_tcp.expect("connect");
       srv_tasks.push(spawn_local(async move {
-        let _ = srv.serve_inbound_conn(stream, peer, &TestRoute, del.as_ref()).await;
+        let _ = srv
+          .serve_inbound_conn(stream, peer, &TestRoute, del.as_ref())
+          .await;
       }));
       let mut cli = TestClient::plain(cli_tcp, core.shared_pool());
       assert_eq!(cli.read_reply().await.0, 220);
@@ -781,11 +781,15 @@ fn stream_1mib_data_reuses_bounded_pool_blocks() {
         .expect("serve");
     });
 
-    let tcp = TcpStream::connect(core.clone(), addr).await.expect("connect");
+    let tcp = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect");
     let mut cli = TestClient::plain(tcp, core.shared_pool());
     assert_eq!(cli.read_reply().await.0, 220);
     cli
-      .write_raw(b"EHLO big.example\r\nMAIL FROM:<a@big.example>\r\nRCPT TO:<u@example.test>\r\nDATA\r\n")
+      .write_raw(
+        b"EHLO big.example\r\nMAIL FROM:<a@big.example>\r\nRCPT TO:<u@example.test>\r\nDATA\r\n",
+      )
       .await;
     assert_eq!(cli.read_reply().await.0, 250);
     assert_eq!(cli.read_reply().await.0, 250);

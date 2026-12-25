@@ -321,7 +321,11 @@ impl ShardFence {
   /// Constructs a shard authorization fence.
   #[inline]
   pub const fn new(shard: ShardId, owner: NodeId, epoch: Epoch) -> Self {
-    Self { shard, owner, epoch }
+    Self {
+      shard,
+      owner,
+      epoch,
+    }
   }
 }
 

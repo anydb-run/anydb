@@ -9,14 +9,12 @@ use anydb_plugin::{
   UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
   uuid_v1_scope_cnt,
 };
-#[cfg(feature = "uuid_ossp")]
-use anydb_spi_plugin::PluginScope;
 use anydb_plugin_core::{
-  LocalPluginCallCtx,
-  PluginRegistry,
-  err_sqlstate,
+  LocalPluginCallCtx, PluginRegistry, err_sqlstate,
   sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
 };
+#[cfg(feature = "uuid_ossp")]
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_plugin::{PgPlugin, PluginResult};
 use anydb_spi_type::OwnedDatum;
 #[cfg(feature = "uuid_ossp")]
@@ -424,7 +422,8 @@ fn pgp_rejects_options_without_implemented_semantics() {
       panic!("{option} was silently accepted");
     };
     assert_eq!(
-      err_sqlstate(&err), SQLSTATE_FEATURE_NOT_SUPPORTED,
+      err_sqlstate(&err),
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
       "{option} reported {}",
       err_sqlstate(&err)
     );

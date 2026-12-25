@@ -23,7 +23,9 @@ use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
   SafePointPlane, validate_task,
 };
-use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations, hlc_to_tso_u64, tso_to_hlc_u64};
+use crate::error::{
+  Error, Result, budget_deadline, commit_ddl_mutations, hlc_to_tso_u64, tso_to_hlc_u64,
+};
 
 /// Largest SQL range retired as ordinary MVCC tombstones instead of a range
 /// deletion. Above this bound a range is assumed to span many extents.

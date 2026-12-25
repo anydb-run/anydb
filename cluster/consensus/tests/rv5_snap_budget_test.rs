@@ -105,94 +105,99 @@ impl RpcHandler<MockDriver> for StagedSnapHandler {
     first: RpcFrame,
     mut stream: PlainStream<MockDriver>,
   ) -> RpcResult<()> {
-      if first.method_id != M_SNAP_STREAM {
-        return Ok(());
-      }
-      self.opened.set(true);
-      let _req: SnapStreamReq = decode_msg(&first.payload)?;
-      if self.meta_only_16mib {
-        let meta = WireSnapMeta {
-          through_slot: 9,
-          total_bytes: 16 * 1024 * 1024,
-          crc32: 0x1234_5678,
-          chunk_byte: 8 * 1024,
-          voter_cfg: None,
-        };
-        let payload = encode_msg(&meta)?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, payload),
-          true,
-        )
-        .await?;
-        self.chunk0_sent.notify_one();
-        return Ok(());
-      }
-
-      let snap = Snapshot::new(Slot(9), self.chunk_payload.clone());
+    if first.method_id != M_SNAP_STREAM {
+      return Ok(());
+    }
+    self.opened.set(true);
+    let _req: SnapStreamReq = decode_msg(&first.payload)?;
+    if self.meta_only_16mib {
       let meta = WireSnapMeta {
         through_slot: 9,
-        total_bytes: snap.state_byte.len() as u64,
-        crc32: snap.crc32,
+        total_bytes: 16 * 1024 * 1024,
+        crc32: 0x1234_5678,
         chunk_byte: 8 * 1024,
         voter_cfg: None,
       };
+      let payload = encode_msg(&meta)?;
       write_frame(
         &mut stream,
-        &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, encode_msg(&meta)?),
-        false,
-      )
-      .await?;
-
-      let mut chunks = snap.state_byte.chunks(8 * 1024).enumerate();
-      if let Some((seq, data)) = chunks.next() {
-        let frame_bytes = encode_msg(&SnapChunkMsg {
-          seq: seq as u64,
-          offset: 0,
-          data: data.to_vec(),
-        })?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, frame_bytes),
-          false,
-        )
-        .await?;
-        // Wait for receiver credit frame confirming chunk 0 is buffered on receiver.
-        let _credit = read_frame(&mut stream).await?;
-        self.chunk0_sent.notify_one();
-      }
-      self.allow_finish.notified().await;
-
-      let mut off = 8 * 1024_u64;
-      let mut cnt = 1_u64;
-      for (seq, data) in chunks {
-        let frame_bytes = encode_msg(&SnapChunkMsg {
-          seq: seq as u64,
-          offset: off,
-          data: data.to_vec(),
-        })?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, frame_bytes),
-          false,
-        )
-        .await?;
-        let _credit = read_frame(&mut stream).await?;
-        off += data.len() as u64;
-        cnt += 1;
-      }
-      let end_bytes = encode_msg(&SnapEndMsg {
-        total_bytes: snap.state_byte.len() as u64,
-        chunk_cnt: cnt,
-        crc32: snap.crc32,
-      })?;
-      write_frame(
-        &mut stream,
-        &RpcFrame::new(MsgKind::StreamEnd, SVC_WITNESS, M_SNAP_STREAM, end_bytes),
+        &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, payload),
         true,
       )
       .await?;
-      Ok(())
+      self.chunk0_sent.notify_one();
+      return Ok(());
+    }
+
+    let snap = Snapshot::new(Slot(9), self.chunk_payload.clone());
+    let meta = WireSnapMeta {
+      through_slot: 9,
+      total_bytes: snap.state_byte.len() as u64,
+      crc32: snap.crc32,
+      chunk_byte: 8 * 1024,
+      voter_cfg: None,
+    };
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::StreamItem,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&meta)?,
+      ),
+      false,
+    )
+    .await?;
+
+    let mut chunks = snap.state_byte.chunks(8 * 1024).enumerate();
+    if let Some((seq, data)) = chunks.next() {
+      let frame_bytes = encode_msg(&SnapChunkMsg {
+        seq: seq as u64,
+        offset: 0,
+        data: data.to_vec(),
+      })?;
+      write_frame(
+        &mut stream,
+        &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, frame_bytes),
+        false,
+      )
+      .await?;
+      // Wait for receiver credit frame confirming chunk 0 is buffered on receiver.
+      let _credit = read_frame(&mut stream).await?;
+      self.chunk0_sent.notify_one();
+    }
+    self.allow_finish.notified().await;
+
+    let mut off = 8 * 1024_u64;
+    let mut cnt = 1_u64;
+    for (seq, data) in chunks {
+      let frame_bytes = encode_msg(&SnapChunkMsg {
+        seq: seq as u64,
+        offset: off,
+        data: data.to_vec(),
+      })?;
+      write_frame(
+        &mut stream,
+        &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, frame_bytes),
+        false,
+      )
+      .await?;
+      let _credit = read_frame(&mut stream).await?;
+      off += data.len() as u64;
+      cnt += 1;
+    }
+    let end_bytes = encode_msg(&SnapEndMsg {
+      total_bytes: snap.state_byte.len() as u64,
+      chunk_cnt: cnt,
+      crc32: snap.crc32,
+    })?;
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(MsgKind::StreamEnd, SVC_WITNESS, M_SNAP_STREAM, end_bytes),
+      true,
+    )
+    .await?;
+    Ok(())
   }
 }
 
@@ -202,7 +207,14 @@ fn rv5_02_forged_16mib_meta_zero_payload_holds_zero_budget() {
   rt.block_on(async {
     let mock_core = NetCore::new(Rc::clone(rt.driver()));
     let members = [NodeId(1), NodeId(2)];
-    let node = start_mock_witness(NodeId(1), &members, CrashableMemLog::new(), 32 * 1024, mock_core.clone()).await;
+    let node = start_mock_witness(
+      NodeId(1),
+      &members,
+      CrashableMemLog::new(),
+      32 * 1024,
+      mock_core.clone(),
+    )
+    .await;
 
     let srv_ep = PlainEndpoint::bind(
       mock_core.clone(),
@@ -272,7 +284,14 @@ fn rv5_02_receiver_holds_chunk_budget_until_stream_completes_and_serves_four_pee
   rt.block_on(async {
     let mock_core = NetCore::new(Rc::clone(rt.driver()));
     let members = [NodeId(1), NodeId(2)];
-    let node = start_mock_witness(NodeId(1), &members, CrashableMemLog::new(), 32 * 1024, mock_core.clone()).await;
+    let node = start_mock_witness(
+      NodeId(1),
+      &members,
+      CrashableMemLog::new(),
+      32 * 1024,
+      mock_core.clone(),
+    )
+    .await;
 
     let srv_ep = PlainEndpoint::bind(
       mock_core.clone(),
@@ -345,7 +364,14 @@ fn rv5_02_receiver_holds_chunk_budget_until_stream_completes_and_serves_four_pee
     let mut cluster = Vec::with_capacity(9);
     for &id in &nine_members {
       cluster.push(
-        start_mock_witness(id, &nine_members, CrashableMemLog::new(), 32 * 1024, mock_core.clone()).await,
+        start_mock_witness(
+          id,
+          &nine_members,
+          CrashableMemLog::new(),
+          32 * 1024,
+          mock_core.clone(),
+        )
+        .await,
       );
     }
     for i in 0..9 {
@@ -362,14 +388,20 @@ fn rv5_02_receiver_holds_chunk_budget_until_stream_completes_and_serves_four_pee
     }
 
     for s in 0..3_u64 {
-      cluster[0].propose(format!("seed-{s}").into_bytes()).await.unwrap();
+      cluster[0]
+        .propose(format!("seed-{s}").into_bytes())
+        .await
+        .unwrap();
     }
     while (0..5).any(|i| cluster[i].committed_slot() < Some(Slot(2))) {
       sleep(Duration::from_millis(10)).await;
     }
     let big_snap = vec![0x3Cu8; 24 * 1024];
     for node in &cluster[..5] {
-      node.compact_through(Slot(2), big_snap.clone()).await.unwrap();
+      node
+        .compact_through(Slot(2), big_snap.clone())
+        .await
+        .unwrap();
     }
 
     // Heal partition on all 4 lagging followers concurrently and drive one post-compaction propose.

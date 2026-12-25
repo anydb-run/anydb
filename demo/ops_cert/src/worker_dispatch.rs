@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use anydb_spi_worker::{
-  HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, SocketStream, SqlVal, TriggerEvent,
-  TriggerOutcome, WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
+  HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, SocketStream, SqlVal, TriggerEvent, TriggerOutcome,
+  WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, Serialize};
 

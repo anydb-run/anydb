@@ -16,9 +16,11 @@ use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
 };
 
-pub use crate::topo::verify_heartbeat_preserves_snapshot;
-pub use crate::topo_conformance_parity::{
-  verify_local_remote_route_parity, verify_update_endpoints, verify_update_endpoints_topo,
+pub use crate::{
+  topo::verify_heartbeat_preserves_snapshot,
+  topo_conformance_parity::{
+    verify_local_remote_route_parity, verify_update_endpoints, verify_update_endpoints_topo,
+  },
 };
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
@@ -592,9 +594,7 @@ pub fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverr
 }
 
 /// Verifies IF06: authoritative overrides pointing to non-Active or unready nodes return `NotRoutable`.
-pub fn verify_route_non_routable<
-  T: TopoSpi + TopoMutationSpi + RouteSpi + RouteOverrideSpi,
->(
+pub fn verify_route_non_routable<T: TopoSpi + TopoMutationSpi + RouteSpi + RouteOverrideSpi>(
   cluster: &mut T,
   key: &[u8],
   unknown_node: NodeId,

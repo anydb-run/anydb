@@ -338,7 +338,9 @@ fn timetz_array_equality_and_containment_include_offset() {
   assert!(!plus_one.as_ref().contains(utc.as_ref()));
   assert!(!utc.as_ref().contains(plus_one.as_ref()));
   assert_eq!(
-    plus_one.as_ref().any_eq(Datum::TimeTz(46_800_000_000, 3_600)),
+    plus_one
+      .as_ref()
+      .any_eq(Datum::TimeTz(46_800_000_000, 3_600)),
     Some(true)
   );
   assert_eq!(

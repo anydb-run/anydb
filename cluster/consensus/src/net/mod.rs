@@ -27,15 +27,15 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusErr, Slot, Snapshot, ValueKey, VoterConfig};
 
+pub use self::{
+  handler::WitnessExtHandler,
+  persist::{WitnessNetCfg, WitnessNetStats},
+};
 use self::{
   handler::WitnessRpcHandler,
   inner::{DrainingPeer, NodeInner, PeerEntry},
   peer::{PeerLink, peer_sender_loop},
   persist::{PersistQueue, persist_loop},
-};
-pub use self::{
-  handler::WitnessExtHandler,
-  persist::{WitnessNetCfg, WitnessNetStats},
 };
 use crate::{
   dedup::EnvelopeDedup,
@@ -175,10 +175,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
           Either::Left(()) => {
             if !tick_inner.closed.get() {
               let permit = tick_inner.try_acquire_persist_permit();
-              let acts = tick_inner
-                .replica
-                .borrow_mut()
-                .step_tick(permit.is_some());
+              let acts = tick_inner.replica.borrow_mut().step_tick(permit.is_some());
               if let Ok(acts) = acts {
                 let _ = tick_inner.apply_actions(acts, permit.into_iter().collect());
               }
@@ -271,7 +268,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     }
     let permit = self.inner.acquire_persist_permit().await?;
     let waiter = {
-      let acts = self.inner.replica.borrow_mut().begin_reconfig(target_voters)?;
+      let acts = self
+        .inner
+        .replica
+        .borrow_mut()
+        .begin_reconfig(target_voters)?;
       self.inner.sync_peers();
       for (id, addr) in candidate_addrs {
         self.inner.set_peer_addr_checked(id, addr)?;
@@ -291,7 +292,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     }
     let permit = self.inner.acquire_persist_permit().await?;
     let waiter = {
-      let acts = self.inner.replica.borrow_mut().propose_joint(target_voters)?;
+      let acts = self
+        .inner
+        .replica
+        .borrow_mut()
+        .propose_joint(target_voters)?;
       self.inner.sync_peers();
       self.inner.apply_actions(acts, vec![permit])
     };
@@ -485,7 +490,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       return Err(DriverErr::Closed);
     }
     let permit = self.inner.try_acquire_persist_permit();
-    let acts = self.inner.replica.borrow_mut().step_tick(permit.is_some())?;
+    let acts = self
+      .inner
+      .replica
+      .borrow_mut()
+      .step_tick(permit.is_some())?;
     let _ = self.inner.apply_actions(acts, permit.into_iter().collect());
     Ok(())
   }
@@ -494,7 +503,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
   pub fn fence(&self) {
     let acts = self.inner.replica.borrow_mut().fence();
     let _ = self.inner.apply_actions(acts, Vec::new());
-    self.inner.fail_all_persist(DriverErr::Consensus(ConsensusErr::Fenced));
+    self
+      .inner
+      .fail_all_persist(DriverErr::Consensus(ConsensusErr::Fenced));
   }
 
   /// Returns `true` when this witness node has permanently self-fenced.
@@ -549,8 +560,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     s.peak_snap_queue_bytes = self.inner.snap_budget.peak_bytes();
     s.live_shutdown_waiters = self.inner.live_shutdown_waiters.get();
     s.persist_queue_len = self.inner.persist_queue.borrow().queue.len();
-    s.pending_persist_jobs =
-      s.persist_queue_len + usize::from(self.inner.persist_in_flight.get());
+    s.pending_persist_jobs = s.persist_queue_len + usize::from(self.inner.persist_in_flight.get());
     s.pending_persist_waiters = self.inner.pending_persist_waiters.get();
     s.leased_persist_permits = self
       .inner

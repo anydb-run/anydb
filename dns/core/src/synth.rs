@@ -83,7 +83,9 @@ fn encode_base64(bytes: &[u8]) -> String {
     }
     [a, b] => {
       out.push(char::from(TABLE[usize::from(*a >> 2)]));
-      out.push(char::from(TABLE[usize::from(((*a & 0x03) << 4) | (*b >> 4))]));
+      out.push(char::from(
+        TABLE[usize::from(((*a & 0x03) << 4) | (*b >> 4))],
+      ));
       out.push(char::from(TABLE[usize::from((*b & 0x0f) << 2)]));
       out.push('=');
     }

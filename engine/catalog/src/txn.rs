@@ -229,7 +229,10 @@ pub async fn commit_txn_mutations<B: KvStore>(
             return Err(Error::Kv(err));
           }
         };
-        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+        if !fence_li
+          .iter()
+          .any(|existing| existing.shard == fence.shard)
+        {
           fence_li.push(fence);
         }
         if let Err(err) = txn.put_cond(entry.key, val, entry.cond) {
@@ -245,7 +248,10 @@ pub async fn commit_txn_mutations<B: KvStore>(
             return Err(Error::Kv(err));
           }
         };
-        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+        if !fence_li
+          .iter()
+          .any(|existing| existing.shard == fence.shard)
+        {
           fence_li.push(fence);
         }
         if let Err(err) = txn.delete_cond(entry.key, entry.cond) {

@@ -679,7 +679,9 @@ fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
       .expect_err("unscoped serializable user-table scan must fail");
     assert!(matches!(err, Error::Unsupported(_)));
     let mut reader2 = begin(&cluster, serial_cfg()).await?;
-    let empty = store.scan(&mut reader2, None, None, 100, &[ColId::new(1)]).await?;
+    let empty = store
+      .scan(&mut reader2, None, None, 100, &[ColId::new(1)])
+      .await?;
     assert!(empty.is_empty());
 
     let mut writer = begin(&cluster, serial_cfg()).await?;

@@ -10,8 +10,8 @@ mod wire;
 
 pub use agg::PARALLEL_MIN_ROWS;
 pub(crate) use agg::{ChunkStatus, ParallelAggRun};
-pub use bus::{PARALLEL_QUEUE_CAP, ParallelClient, ParallelEndpoint, ParallelWorker};
 pub(crate) use bus::{PARALLEL_PIPELINE_DEPTH, ParallelJob, ParallelReply};
+pub use bus::{PARALLEL_QUEUE_CAP, ParallelClient, ParallelEndpoint, ParallelWorker};
 pub(crate) use hash_join::{JoinShuffleMode, ParallelJoinDesc, ParallelJoinRun};
 pub(crate) use plan::{SendScalar, build_desc, build_predicate, build_scalar};
 pub(crate) use shard::shard_row_li;

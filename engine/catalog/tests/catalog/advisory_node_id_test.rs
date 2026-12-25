@@ -26,7 +26,12 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 0xFFFF_FFFF_0000_0001);
     let budget = TimeoutBudget::empty();
 
-    let now_ms = holder_catalog.backend().begin(None).await?.start_ts().physical_ms;
+    let now_ms = holder_catalog
+      .backend()
+      .begin(None)
+      .await?
+      .start_ts()
+      .physical_ms;
     holder_catalog
       .put_raw(
         &node_lease_key(big_node.get()),

@@ -7,11 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   StatsCatalog,
   ir::{ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, StmtKind},
-  opt::{
-    TableStat,
-    join::JoinKindPlan,
-    reorder::reorder_join,
-  },
+  opt::{TableStat, join::JoinKindPlan, reorder::reorder_join},
 };
 use anydb_sql_ir::JoinKind;
 

@@ -9,9 +9,7 @@ use anydb_kv_compact_worker::{
   LocalNotify, LoopCfg, SstEntry, decode_sst, encode_sst, run_worker_loop, sst_obj_key,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{
-  CompactScheduler, CompactionJobState, CompactionManifestFence, SstId,
-};
+use anydb_spi_compact::{CompactScheduler, CompactionJobState, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };

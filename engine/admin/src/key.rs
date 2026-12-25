@@ -1,12 +1,12 @@
 //! R03 static-table key layout and `KvRelEngine` mounting for admin control plane.
 
 use anydb_base::{KeyBound, KeyRange, PrefixRange};
-use anydb_rel_sys::{
-  CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA, PRINCIPAL_MEMBER_SCHEMA,
-  PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA, TENANT_CHILD_SCHEMA, TENANT_SCHEMA,
-  USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey,
-};
 pub(crate) use anydb_rel_sys::schema_to_table_meta;
+use anydb_rel_sys::{
+  CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA,
+  PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA,
+  TENANT_CHILD_SCHEMA, TENANT_SCHEMA, USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableSchema};
 use anydb_spi_type::{EngineId, KeyBuf, RowCodec, RowScratch, TableId};
@@ -118,12 +118,7 @@ pub fn scan_range_from(prefix: &[u8], after: Option<&[u8]>) -> KeyRange {
 
 /// Canonical R03 `usage_pub` (`13`) key for a published database usage manifest.
 #[must_use]
-pub fn usage_pub_manifest_key(
-  org_id: u64,
-  month: u32,
-  engine: EngineId,
-  db_id: u64,
-) -> Vec<u8> {
+pub fn usage_pub_manifest_key(org_id: u64, month: u32, engine: EngineId, db_id: u64) -> Vec<u8> {
   let pk = UsagePubRowKey {
     tenant_id: org_id,
     period_ts: u64::from(month),
@@ -155,10 +150,5 @@ pub fn parse_usage_pub_manifest_key(key: &[u8]) -> Option<(u64, u32, EngineId, u
     return None;
   }
   let month = u32::try_from(pk.period_ts).ok()?;
-  Some((
-    tenant_id,
-    month,
-    EngineId::new(pk.engine_id),
-    pk.subject_id,
-  ))
+  Some((tenant_id, month, EngineId::new(pk.engine_id), pk.subject_id))
 }

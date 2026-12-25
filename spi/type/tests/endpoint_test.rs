@@ -5,7 +5,14 @@ use anydb_spi_type::{
   NodeEndpointSet, PlaneMask, RackId, RegionId, TypeErr,
 };
 
-fn ep(ip: IpAddr, port: u16, net_class: NetClass, plane: PlaneMask, nic: u8, weight: u16) -> NodeEndpoint {
+fn ep(
+  ip: IpAddr,
+  port: u16,
+  net_class: NetClass,
+  plane: PlaneMask,
+  nic: u8,
+  weight: u16,
+) -> NodeEndpoint {
   NodeEndpoint::new(SocketAddr::new(ip, port), net_class, plane, nic, weight).expect("valid ep")
 }
 
@@ -14,7 +21,14 @@ fn node_endpoint_set_canonical_order_and_dedup() {
   let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
   let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
 
-  let e1 = ep(v6, 9000, NetClass::Public, PlaneMask::BULK | PlaneMask::DATA, 1, 200);
+  let e1 = ep(
+    v6,
+    9000,
+    NetClass::Public,
+    PlaneMask::BULK | PlaneMask::DATA,
+    1,
+    200,
+  );
   let e2 = ep(v4, 9000, NetClass::Private, PlaneMask::ALL, 0, 100);
   let e3 = ep(v4, 9001, NetClass::Private, PlaneMask::CONTROL, 2, 50);
 
@@ -24,7 +38,9 @@ fn node_endpoint_set_canonical_order_and_dedup() {
   assert_eq!(set_a.len(), 3);
   assert_eq!(set_a.as_slice(), set_b.as_slice());
 
-  let data_primary = set_a.primary_for_plane(PlaneMask::DATA).expect("data primary");
+  let data_primary = set_a
+    .primary_for_plane(PlaneMask::DATA)
+    .expect("data primary");
   assert_eq!(data_primary.addr, SocketAddr::new(v4, 9000));
   assert_eq!(data_primary.net_class, NetClass::Private);
 }
@@ -77,8 +93,22 @@ fn node_endpoint_set_rejects_invalid_inputs() {
   ));
 
   // Same SocketAddr with conflicting metadata rejected.
-  let c1 = ep(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000, NetClass::Private, PlaneMask::DATA, 0, 100);
-  let c2 = ep(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000, NetClass::Public, PlaneMask::BULK, 1, 200);
+  let c1 = ep(
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    9000,
+    NetClass::Private,
+    PlaneMask::DATA,
+    0,
+    100,
+  );
+  let c2 = ep(
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    9000,
+    NetClass::Public,
+    PlaneMask::BULK,
+    1,
+    200,
+  );
   assert!(matches!(
     NodeEndpointSet::new([c1, c2]),
     Err(TypeErr::InvalidValue(_))
@@ -98,7 +128,10 @@ fn node_endpoint_set_rejects_invalid_inputs() {
     })
     .collect();
   assert_eq!(nine.len(), MAX_NODE_ENDPOINTS + 1);
-  assert!(matches!(NodeEndpointSet::new(nine), Err(TypeErr::InvalidLen(9))));
+  assert!(matches!(
+    NodeEndpointSet::new(nine),
+    Err(TypeErr::InvalidLen(9))
+  ));
 }
 
 #[test]

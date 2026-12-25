@@ -9,16 +9,14 @@ use std::{
   error,
   rc::Rc,
 };
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
-use anydb_base::{
-  ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
-};
+use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
   ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PartialAggLayout,
   PartialStateCol, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc,
 };
 use anydb_expr::{BinaryOp, ExprNode};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
   ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef,
@@ -103,7 +101,11 @@ struct TestLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -282,9 +284,13 @@ fn build_plan(group_by_keys: bool) -> PlanBuild {
   Ok((plan, i_scan))
 }
 
-async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>, work_mem: usize) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
-    .with_work_mem(work_mem);
+async fn drain_exec(
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  work_mem: usize,
+) -> ExecResult<Vec<DataRow>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -316,7 +322,10 @@ fn compile_case(
     inner_scan_id,
     partial,
   }));
-  Ok(compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?)
+  Ok(compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(
+    Rc::new(plan),
+    leaf,
+  )?)
 }
 
 fn outer_rows() -> Vec<DataRow> {

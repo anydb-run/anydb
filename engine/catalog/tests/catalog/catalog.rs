@@ -7,7 +7,6 @@ use anydb_base::{
   BoundedLru, ColId, DatabaseId, IndexId, KeyBound, LeaseOwnerId, OrgId, OwnedDatum, RoleId,
   SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_spi_type::EngineId;
 use anydb_catalog::{
   Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, Error,
   FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, GeneratedKind, IndexMeta, IndexState,
@@ -15,6 +14,7 @@ use anydb_catalog::{
   is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, table_prefix_with,
 };
 use anydb_spi_kv::{CdcEvent, CdcOp};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 use ordkey::encode_i64_arr;

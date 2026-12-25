@@ -337,15 +337,24 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
   // Heal old owner: stale grant renew/verify/revoke must be rejected as StaleEpoch.
   ctrl.set_isolated(owner_a, false);
   check(
-    matches!(client_a.renew(grant_a2).await, Err(DriverErr::StaleEpoch { .. })),
+    matches!(
+      client_a.renew(grant_a2).await,
+      Err(DriverErr::StaleEpoch { .. })
+    ),
     "stale owner renew was not rejected with StaleEpoch",
   )?;
   check(
-    matches!(client_a.verify(grant_a2).await, Err(DriverErr::StaleEpoch { .. })),
+    matches!(
+      client_a.verify(grant_a2).await,
+      Err(DriverErr::StaleEpoch { .. })
+    ),
     "stale grant verify was not rejected with StaleEpoch",
   )?;
   check(
-    matches!(client_a.revoke(grant_a2).await, Err(DriverErr::StaleEpoch { .. })),
+    matches!(
+      client_a.revoke(grant_a2).await,
+      Err(DriverErr::StaleEpoch { .. })
+    ),
     "stale grant revoke was not rejected with StaleEpoch",
   )?;
 
@@ -391,12 +400,18 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
     ctrl.advance_ms(to_exp_delta);
   }
   check(
-    matches!(client_b.revoke(grant_exp2).await, Err(DriverErr::LeaseExpired)),
+    matches!(
+      client_b.revoke(grant_exp2).await,
+      Err(DriverErr::LeaseExpired)
+    ),
     "revoke at exact expiry did not return LeaseExpired",
   )?;
   ctrl.advance_ms(1);
   check(
-    matches!(client_b.revoke(grant_exp2).await, Err(DriverErr::LeaseExpired)),
+    matches!(
+      client_b.revoke(grant_exp2).await,
+      Err(DriverErr::LeaseExpired)
+    ),
     "revoke 1ms after expiry did not return LeaseExpired",
   )?;
   ctrl.advance_past_ttl();

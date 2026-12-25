@@ -26,7 +26,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
-  let email_idx = IndexMeta::new(IndexId::new(1), "idx_email", vec![ColId::new(2)]).with_unique(true);
+  let email_idx =
+    IndexMeta::new(IndexId::new(1), "idx_email", vec![ColId::new(2)]).with_unique(true);
   let tag_idx = IndexMeta::new(IndexId::new(2), "idx_tag", vec![ColId::new(3)]);
   TableMeta {
     org_id: OrgId::new(1),
@@ -111,17 +112,32 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
 
     assert!(matches!(
       wtxn
-        .put(table, &shard, RowBytes::new(h1.as_slice(), &r1), PutMode::Update)
+        .put(
+          table,
+          &shard,
+          RowBytes::new(h1.as_slice(), &r1),
+          PutMode::Update
+        )
         .await,
       Err(RelErr::NotFound(_))
     ));
     wtxn
-      .put(table, &shard, RowBytes::new(h1.as_slice(), &r1), PutMode::Upsert)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &r1),
+        PutMode::Upsert,
+      )
       .await
       .expect("upsert insert");
     assert!(matches!(
       wtxn
-        .put(table, &shard, RowBytes::new(h1.as_slice(), &r1), PutMode::Insert)
+        .put(
+          table,
+          &shard,
+          RowBytes::new(h1.as_slice(), &r1),
+          PutMode::Insert
+        )
         .await,
       Err(RelErr::AlreadyExists(_))
     ));
@@ -135,19 +151,36 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
       .await
       .expect("upsert replace same txn");
     assert!(
-      RelIndex::lookup(&engine, &wtxn, table, idx_email, &[Datum::Text("one@ex.io")])
-        .await
-        .expect("old email gone")
-        .is_empty()
+      RelIndex::lookup(
+        &engine,
+        &wtxn,
+        table,
+        idx_email,
+        &[Datum::Text("one@ex.io")]
+      )
+      .await
+      .expect("old email gone")
+      .is_empty()
     );
     assert_eq!(
-      RelIndex::lookup(&engine, &wtxn, table, idx_email, &[Datum::Text("one_new@ex.io")])
-        .await
-        .expect("new email visible"),
+      RelIndex::lookup(
+        &engine,
+        &wtxn,
+        table,
+        idx_email,
+        &[Datum::Text("one_new@ex.io")]
+      )
+      .await
+      .expect("new email visible"),
       vec![h1.clone()]
     );
     wtxn
-      .put(table, &shard, RowBytes::new(h2.as_slice(), &r2), PutMode::Insert)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h2.as_slice(), &r2),
+        PutMode::Insert,
+      )
       .await
       .expect("insert h2");
     let conflict = wtxn
@@ -167,7 +200,12 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
       .await
       .expect("begin seed");
     seed
-      .put(table, &shard, RowBytes::new(h1.as_slice(), &r1), PutMode::Insert)
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &r1),
+        PutMode::Insert,
+      )
       .await
       .expect("seed h1");
     seed.commit().await.expect("commit seed");
@@ -201,10 +239,7 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
     let fence = engine.kv().shard_fence(raw_key.as_slice()).expect("fence");
     let mut kv_txn = engine.kv().begin(None).await.expect("kv begin");
     kv_txn
-      .put(
-        raw_key.into_vec(),
-        conformance::CORRUPT_SROW_BYTES.to_vec(),
-      )
+      .put(raw_key.into_vec(), conformance::CORRUPT_SROW_BYTES.to_vec())
       .expect("kv put");
     kv_txn
       .put(b"opaque/key".to_vec(), b"opaque-val".to_vec())
@@ -227,5 +262,155 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
       .await
       .expect("corrupt existing rejected");
     bad_txn.rollback().await.expect("rb");
+  });
+}
+
+#[test]
+fn rv13_01_unique_index_bounded_range_not_found_and_bounded_kv_limit() {
+  use anydb_mock_rel::encode_key_col;
+  use anydb_spi_rel::IndexRange;
+
+  block_on(async {
+    let engine = MemRelEngine::new();
+    let table = TableId::new(92);
+    let idx_email = IndexId::new(1);
+    let shard = ShardKey::new(b"s1");
+    let meta = user_table_meta(table, vec![ColId::new(1)]);
+    engine.register_table(meta);
+
+    // 1. Bounded forward and reverse range scans on a 10-row unique index.
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin seed");
+    let keys: Vec<String> = (0..10_u8).map(|i| format!("u{i:02}@ex.io")).collect();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut handles = Vec::with_capacity(10);
+    for (idx, email) in keys.iter().enumerate() {
+      let id = (idx as i64) + 1;
+      let h = Handle::from_i64(id);
+      handles.push(h.clone());
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(id)),
+        (ColId::new(2), OwnedDatum::Text(email.clone().into())),
+        (ColId::new(3), OwnedDatum::Text("t".into())),
+      ])
+      .expect("encode row");
+      txn
+        .put(
+          table,
+          &shard,
+          RowBytes::new(h.as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert unique row");
+    }
+    conformance::verify_rel_unique_index_bounded_range(
+      &engine,
+      &txn,
+      &conformance::DatumOrderTarget {
+        encode_key: encode_key_col,
+        table,
+        index: idx_email,
+        pk_col: ColId::new(1),
+        val_col: ColId::new(2),
+        shard: &shard,
+      },
+      &key_refs,
+      &handles,
+    )
+    .await
+    .expect("unique bounded forward/reverse");
+    txn.commit().await.expect("commit 10");
+
+    // 2. Non-existent IndexId returns RelErr::NotFound.
+    let rtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin read");
+    let missing_err = engine
+      .range(
+        &rtxn,
+        table,
+        IndexId::new(999),
+        &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), 10),
+      )
+      .await
+      .expect_err("missing index must error");
+    assert!(matches!(missing_err, RelErr::NotFound(_)));
+    rtxn.rollback().await.expect("rb");
+
+    // 3. With 10_000 index entries and no overlay, limit=10 passes 10 directly to kv.scan.
+    let mut big_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin 10k");
+    for idx in 10..10_000_i64 {
+      let h = Handle::from_i64(idx + 1);
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(idx + 1)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("z{idx:05}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("bulk".into())),
+      ])
+      .expect("encode bulk");
+      big_txn
+        .put(
+          table,
+          &shard,
+          RowBytes::new(h.as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert bulk");
+    }
+    big_txn.commit().await.expect("commit 10k");
+
+    let qtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin query");
+    let before_len = engine.kv().scan_limit_li().len();
+    let got = engine
+      .range(
+        &qtxn,
+        table,
+        idx_email,
+        &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), 10),
+      )
+      .await
+      .expect("bounded limit=10");
+    assert_eq!(got, handles);
+    let limits_after = engine.kv().scan_limit_li();
+    assert_eq!(limits_after[before_len..], vec![10_u32]);
+
+    // 4. Overlay delete + put merges correctly with bounded fetch_limit = limit + deletes.
+    let mut ov_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin overlay");
+    ov_txn
+      .delete(table, &shard, &handles[0])
+      .await
+      .expect("del 0");
+    ov_txn
+      .delete(table, &shard, &handles[1])
+      .await
+      .expect("del 1");
+    let merged_hits = engine
+      .range(
+        &ov_txn,
+        table,
+        idx_email,
+        &IndexRange::forward(shard, Vec::new(), Vec::new(), 3),
+      )
+      .await
+      .expect("overlay limit=3");
+    assert_eq!(merged_hits, handles[2..5]);
+    ov_txn.rollback().await.expect("rb overlay");
+    qtxn.rollback().await.expect("rb q");
   });
 }

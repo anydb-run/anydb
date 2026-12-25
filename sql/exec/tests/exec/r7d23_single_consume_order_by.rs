@@ -2,7 +2,6 @@
 //! and `ORDER BY ... LIMIT` (`runtime_ordered_input` must cache the prebuilt leaf).
 
 use std::{cell::RefCell, error, rc::Rc};
-use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -10,6 +9,7 @@ use anydb_exec::{
   ScanExec, compile,
 };
 use anydb_expr::ExprNode;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   ExprTy, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   ir::{ScanOrder, ScanOrderKey, SortKey},
@@ -41,7 +41,11 @@ struct SingleConsumeLeaf {
 }
 
 impl LeafBuilder<ScopedMemKvStore> for SingleConsumeLeaf {
-  fn build_leaf(&mut self, _plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
+  fn build_leaf(
+    &mut self,
+    _plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     self.build_calls += 1;
     let Some(pos) = self.streams.iter().position(|(pid, _)| *pid == id) else {
       return Ok(None);
@@ -166,7 +170,8 @@ fn single_consume_leaf_builder_survives_order_by_and_limit() -> TestResult {
         1,
         "runtime_ordered_input must reuse prebuilt leaf instead of calling LeafBuilder twice"
       );
-      let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+      let mut ctx =
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
       let mut got = Vec::new();
       while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
         got.extend(chunk.row_iter());

@@ -4,8 +4,7 @@ use core::result::Result as StdResult;
 use std::io;
 
 use anydb_plugin_core::{
-  err_sqlstate,
-  plugin_err,
+  err_sqlstate, plugin_err,
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT,

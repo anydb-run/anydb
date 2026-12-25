@@ -142,7 +142,7 @@ pub struct HashJoinExec<B: ExecBackend> {
   /// Hash integer keys exactly when build and probe share an integer domain.
   exact_int_hash: bool,
   filter: Option<Box<RuntimeFilter>>,
-  matched: Vec<bool>,
+  matched: Vec<u64>,
   initialized: bool,
   emitted_unmatched: bool,
   /// Scan cursor of the bounded unmatched-build tail batches.

@@ -2,9 +2,7 @@
 
 use std::borrow::Cow;
 
-use anydb_spi_plugin::{
-  PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef,
-};
+use anydb_spi_plugin::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef};
 
 use super::{PluginRegistry, PluginTarget};
 use crate::{

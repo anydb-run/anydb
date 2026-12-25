@@ -3,8 +3,8 @@
 use core::error::Error;
 
 use anydb_base::{ColId, SqlType, TableId, TierPolicy};
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_catalog::TableMeta;
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, OuterRef, PlanId, PlanIr, PlanNode, ScanNode,
   Slot, SortKey, StmtKind,
@@ -103,7 +103,10 @@ fn q17_stats() -> StatsCatalog {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       6_001_215,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 50)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 50),
+      ],
     ),
   );
   stats.insert_with_col_li(
@@ -111,7 +114,10 @@ fn q17_stats() -> StatsCatalog {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       200_000,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 1_000)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 1_000),
+      ],
     ),
   );
   stats
@@ -296,7 +302,10 @@ fn q17_decorrelated_left_join_is_null_rejected_and_dim_builds_agg_probe() -> Tes
     !kinds.contains(&JoinKind::Left),
     "null-rejecting filter must turn the decorrelated LeftJoin into Inner, got {kinds:?}"
   );
-  assert!(kinds.iter().all(|kind| *kind == JoinKind::Inner), "{kinds:?}");
+  assert!(
+    kinds.iter().all(|kind| *kind == JoinKind::Inner),
+    "{kinds:?}"
+  );
   assert!(
     plan.cte_li.is_empty(),
     "large fact scans must stay streaming instead of materializing in memory"
@@ -414,7 +423,10 @@ fn identical_small_scans_are_shared_through_one_materialized_cte() -> TestResult
   else {
     return Err("expected SetOp root".into());
   };
-  assert_eq!(new_left, new_right, "both union branches must share one scan");
+  assert_eq!(
+    new_left, new_right,
+    "both union branches must share one scan"
+  );
   assert_eq!(plan.cte_li.len(), 1);
   assert!(plan.cte_li[0].materialized);
   assert_eq!(plan.cte_li[0].body, *new_left);
@@ -477,23 +489,28 @@ fn identical_small_aggregates_over_shared_scan_are_reused() -> TestResult {
     new_left, new_right,
     "identical aggregates over the shared scan must be reused"
   );
-  assert_eq!(plan.cte_li.len(), 2, "scan and aggregate both materialize once");
+  assert_eq!(
+    plan.cte_li.len(),
+    2,
+    "scan and aggregate both materialize once"
+  );
   assert!(plan.cte_li.iter().all(|cte| cte.materialized));
   Ok(())
 }
 
 type AggBuilder<'a> = dyn Fn(&mut PlanIr, PlanId) -> TestResult<PlanId> + 'a;
 
-fn push_call(
-  plan: &mut PlanIr,
-  id: FuncId,
-  args: &[ExprId],
-  out_ty: ExprTy,
-) -> TestResult<ExprId> {
+fn push_call(plan: &mut PlanIr, id: FuncId, args: &[ExprId], out_ty: ExprTy) -> TestResult<ExprId> {
   let start = u32::try_from(plan.expr_arg_li.len())?;
   plan.expr_arg_li.extend_from_slice(args);
   let end = u32::try_from(plan.expr_arg_li.len())?;
-  Ok(plan.push_expr(ExprNode::FuncCall { id, arg_li: start..end }, out_ty)?)
+  Ok(plan.push_expr(
+    ExprNode::FuncCall {
+      id,
+      arg_li: start..end,
+    },
+    out_ty,
+  )?)
 }
 
 fn push_custom_agg(
@@ -606,9 +623,10 @@ fn impure_or_outer_aggregate_expressions_are_not_reused() -> TestResult {
   // Outer reference used as a GROUP BY key.
   check("outer group key", &|plan, input| {
     let slot = u32::try_from(plan.slot_li.len())?;
-    plan
-      .slot_li
-      .push(Slot::OuterRef(OuterRef { depth: 1, col_slot: 0 }));
+    plan.slot_li.push(Slot::OuterRef(OuterRef {
+      depth: 1,
+      col_slot: 0,
+    }));
     let group = plan.push_expr(ExprNode::Param(slot), INT8_TY)?;
     let arg = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
     push_custom_agg(

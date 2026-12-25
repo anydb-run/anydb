@@ -2,6 +2,7 @@
 
 use core::mem::size_of;
 use std::{
+  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{create_dir_all, remove_dir_all, write},
@@ -14,23 +15,12 @@ use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
   error::AbiError,
 };
-use std::borrow::Cow;
-
 use anydb_plugin_core::{
-  ExtName,
-  LocalPluginCallCtx,
-  PluginFuncDef,
-  PluginRegistry,
-  array::SqlArray,
-  err_sqlstate,
+  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginRegistry, array::SqlArray, err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{
-  PluginHost,
-  PluginResult as SpiResult,
-  PluginScope,
-  PluginSqlResult,
-  PluginSqlRow,
+  PluginHost, PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow,
   PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};

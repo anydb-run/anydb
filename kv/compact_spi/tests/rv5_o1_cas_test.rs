@@ -172,7 +172,11 @@ fn o1_head_acmp_zero_list_page_after_5000_heartbeats_and_monotonic_sst_alloc() {
 
     obj.reset_list_pages();
     let rec = store.load_record().await.unwrap();
-    assert_eq!(obj.list_pages(), 0, "load_record must be O(1) without list_page");
+    assert_eq!(
+      obj.list_pages(),
+      0,
+      "load_record must be O(1) without list_page"
+    );
     assert_eq!(rec.state.version, 5002);
     assert_eq!(rec.next_sst_id, 21);
 
@@ -204,7 +208,10 @@ fn o1_head_acmp_zero_list_page_after_5000_heartbeats_and_monotonic_sst_alloc() {
 
     // CAS conflict still triggers against stale version under head.acmp IfVersion.
     let snap = store.load_latest().await.unwrap();
-    let _committed = store.commit_state(snap.version, snap.clone()).await.unwrap();
+    let _committed = store
+      .commit_state(snap.version, snap.clone())
+      .await
+      .unwrap();
     assert!(matches!(
       store.commit_state(snap.version, snap).await,
       Err(CompactErr::CasConflict)

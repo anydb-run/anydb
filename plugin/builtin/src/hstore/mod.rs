@@ -17,36 +17,28 @@ mod op;
 
 use std::borrow::Cow;
 
-use crate::dispatch::{invoke_scalar_by_opt_table, scalar_dispatch_opt_ptr};
 use anydb_plugin_core::ascii_lower;
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginIndexAmDef,
-  PluginManifest,
-  PluginOpDef,
-  PluginOutCol,
-  PluginScalarDispatch,
-  PluginTypeDef,
-  PluginVolatility,
-  PluginResult,
-  ScalarPluginFnPtr,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginIndexAmDef,
+  PluginManifest, PluginOpDef, PluginOutCol, PluginResult, PluginScalarDispatch, PluginTypeDef,
+  PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
-use crate::hstore::{
-  func::{
-    fn_akeys, fn_avals, fn_each, fn_hstore_arr, fn_hstore_in, fn_hstore_kv, fn_hstore_out,
-    fn_hstore_to_array, fn_hstore_to_matrix, fn_skeys, fn_svals,
-  },
-  json::{
-    fn_hstore_to_json, fn_hstore_to_json_loose, fn_hstore_to_jsonb, fn_hstore_to_jsonb_loose,
-  },
-  op::{
-    fn_defined, fn_delete, fn_exist, fn_exists_all, fn_exists_any, fn_fetchval, fn_hs_concat,
-    fn_hs_contained, fn_hs_contains, fn_slice, fn_slice_array,
+use crate::{
+  dispatch::{invoke_scalar_by_opt_table, scalar_dispatch_opt_ptr},
+  hstore::{
+    func::{
+      fn_akeys, fn_avals, fn_each, fn_hstore_arr, fn_hstore_in, fn_hstore_kv, fn_hstore_out,
+      fn_hstore_to_array, fn_hstore_to_matrix, fn_skeys, fn_svals,
+    },
+    json::{
+      fn_hstore_to_json, fn_hstore_to_json_loose, fn_hstore_to_jsonb, fn_hstore_to_jsonb_loose,
+    },
+    op::{
+      fn_defined, fn_delete, fn_exist, fn_exists_all, fn_exists_any, fn_fetchval, fn_hs_concat,
+      fn_hs_contained, fn_hs_contains, fn_slice, fn_slice_array,
+    },
   },
 };
 
@@ -112,10 +104,26 @@ const HSTORE_FUNC_LI: &[SpiPluginFuncDef] = &[
     SqlType::AnyArray,
   ),
   SpiPluginFuncDef::static_scalar("fetchval", &[SqlType::Text, SqlType::Text], SqlType::Text),
-  SpiPluginFuncDef::static_scalar("exists_any", &[SqlType::Text, SqlType::AnyArray], SqlType::Bool),
-  SpiPluginFuncDef::static_scalar("exists_all", &[SqlType::Text, SqlType::AnyArray], SqlType::Bool),
-  SpiPluginFuncDef::static_scalar("hs_contains", &[SqlType::Text, SqlType::Text], SqlType::Bool),
-  SpiPluginFuncDef::static_scalar("hs_contained", &[SqlType::Text, SqlType::Text], SqlType::Bool),
+  SpiPluginFuncDef::static_scalar(
+    "exists_any",
+    &[SqlType::Text, SqlType::AnyArray],
+    SqlType::Bool,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "exists_all",
+    &[SqlType::Text, SqlType::AnyArray],
+    SqlType::Bool,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "hs_contains",
+    &[SqlType::Text, SqlType::Text],
+    SqlType::Bool,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "hs_contained",
+    &[SqlType::Text, SqlType::Text],
+    SqlType::Bool,
+  ),
   SpiPluginFuncDef::static_scalar("hs_concat", &[SqlType::Text, SqlType::Text], SqlType::Text),
   SpiPluginFuncDef::static_scalar("hstore_to_array", &[SqlType::Text], SqlType::AnyArray),
   SpiPluginFuncDef::static_scalar("hstore_to_matrix", &[SqlType::Text], SqlType::AnyArray),
@@ -201,13 +209,7 @@ impl PgPlugin for HstorePlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_opt_table(
-      HSTORE_FUNC_LI,
-      &HSTORE_PTR_LI,
-      name,
-      arg_li,
-      host,
-    )
+    invoke_scalar_by_opt_table(HSTORE_FUNC_LI, &HSTORE_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

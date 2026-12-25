@@ -36,12 +36,16 @@ use util::{check_deadline, deadline_to_ns, map_lsm_err};
 const BATCH_CONCURRENCY: usize = 32;
 type MvccEntry = (HlcTs, Option<Vec<u8>>);
 
+use anydb_kv_lsm::LsmEngine;
+
 use crate::{
-  cdc::{ShardWalCdcCache, merge_shard_cdc_pages_with_ts_cache, poll_shard_cdc_cached},
+  cdc::{
+    ShardWalCdcCache, compute_shard_resolved_bound_cached, merge_shard_cdc_pages_with_ts_cache,
+    poll_shard_cdc_cached,
+  },
   mvcc::{decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix},
   participant::{IntentReadAction, check_intent_for_read, scan_intents_in_range},
 };
-use anydb_kv_lsm::LsmEngine;
 
 /// Default maximum encoded key length enforced by [`LsmKvStore`].
 pub const MAX_KEY_LEN: usize = 4096;
@@ -51,7 +55,7 @@ pub const DEFAULT_LOCK_TTL_MS: u64 = 5_000;
 struct SameTsMergeCache {
   commit_ts: HlcTs,
   watermarks: Vec<u64>,
-  events: Vec<CdcEvent>,
+  events: Rc<[CdcEvent]>,
 }
 
 struct Shared<O, C: WallClock, D: FsExtDriver> {
@@ -224,8 +228,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
   /// Resolves the virtual shard index owning `key`.
   pub fn shard_for(&self, key: &[u8]) -> KvResult<usize> {
-    let route_key = colocation_shard_slice(key)
-      .map_err(|e| KvErr::Internal(e.to_string().into()))?;
+    let route_key =
+      colocation_shard_slice(key).map_err(|e| KvErr::Internal(e.to_string().into()))?;
     let n = u32::try_from(self.shared.shard_li.len())
       .map_err(|_| KvErr::Internal(Box::from("shard count overflow")))?;
     let idx = bucket_in(route_key, n).map_err(|e| KvErr::Internal(e.to_string().into()))?;
@@ -422,7 +426,10 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     loop {
       check_deadline(deadline)?;
       let pair_li = self
-        .scan_at(&KeyRange::forward(cursor.as_slice(), end, DELETE_RANGE_BATCH), read_ts)
+        .scan_at(
+          &KeyRange::forward(cursor.as_slice(), end, DELETE_RANGE_BATCH),
+          read_ts,
+        )
         .await?;
       if pair_li.is_empty() {
         break;
@@ -598,7 +605,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.delete_range_inner(fence_li, start, end, deadline).await
+    self
+      .delete_range_inner(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -643,7 +652,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
     }
 
     if after > CdcCursor::ZERO {
-      let cached_slice = {
+      let fast_candidate = {
         let guard = self.shared.same_ts_cache.borrow();
         guard.as_ref().and_then(|c| {
           let start = after.seq as usize;
@@ -662,20 +671,44 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
             && flight_ok
             && start.saturating_add(limit) < c.events.len()
           {
-            Some(c.events[start..start.saturating_add(limit)].to_vec())
+            Some((c.commit_ts, Rc::clone(&c.events)))
           } else {
             None
           }
         })
       };
-      if let Some(event_li) = cached_slice {
-        let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
-        return Ok(CdcPage {
-          event_li,
-          next_cursor,
-          has_more: true,
-        });
+      if let Some((cached_ts, events_rc)) = fast_candidate {
+        let mut resolved_ok = true;
+        for (shard, cache) in self
+          .shared
+          .shard_li
+          .iter()
+          .zip(self.shared.cdc_cache_li.iter())
+        {
+          let (shard_resolved, _) = compute_shard_resolved_bound_cached(shard, cache)
+            .await
+            .map_err(KvErr::from)?;
+          if shard_resolved <= cached_ts {
+            resolved_ok = false;
+            break;
+          }
+        }
+        if resolved_ok {
+          let start = after.seq as usize;
+          let event_li = events_rc[start..start.saturating_add(limit)].to_vec();
+          let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
+          return Ok(CdcPage {
+            event_li,
+            next_cursor,
+            has_more: true,
+          });
+        }
+        *self.shared.same_ts_cache.borrow_mut() = None;
+      } else {
+        *self.shared.same_ts_cache.borrow_mut() = None;
       }
+    } else {
+      *self.shared.same_ts_cache.borrow_mut() = None;
     }
 
     let watermarks: Vec<u64> = self

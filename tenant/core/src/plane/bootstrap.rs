@@ -22,7 +22,9 @@ use crate::{
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Checks whether the atomic 5-item root bootstrap transaction completed.
   pub async fn is_bootstrap_completed(&self) -> Result<bool> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalAllocRow::TABLE).await?;
+    let txn = self
+      .begin_rel(TenantId::ROOT, GlobalAllocRow::TABLE)
+      .await?;
     let marker = GlobalAllocRow::get(
       &txn,
       &GlobalAllocRowKey {
@@ -188,7 +190,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Idempotently bootstraps root tenant `1` and global allocators.
   pub async fn bootstrap_root(&self, engine_mask: EngineMask) -> Result<TenantMeta> {
     if self.is_bootstrap_completed().await? {
-      let existing = self.load_tenant(TenantId::ROOT).await?.ok_or(Error::NotFound)?;
+      let existing = self
+        .load_tenant(TenantId::ROOT)
+        .await?
+        .ok_or(Error::NotFound)?;
       self.prepare_tenant(TenantId::ROOT).await?;
       return Ok(existing);
     }
@@ -198,7 +203,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     {
       Ok(meta) => Ok(meta),
       Err(Error::Conflict) if self.is_bootstrap_completed().await? => {
-        let existing = self.load_tenant(TenantId::ROOT).await?.ok_or(Error::NotFound)?;
+        let existing = self
+          .load_tenant(TenantId::ROOT)
+          .await?
+          .ok_or(Error::NotFound)?;
         self.prepare_tenant(TenantId::ROOT).await?;
         Ok(existing)
       }

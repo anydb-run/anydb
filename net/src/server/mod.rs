@@ -261,9 +261,7 @@ where
     tx_buf: &mut Vec<u8>,
   ) -> HioInlineOutcome {
     match self.handler.try_inline_idle(&mut slot.0, rx_buf, tx_buf) {
-      anydb_spi_net::InlineOutcome::Handled { consumed } => {
-        HioInlineOutcome::Handled { consumed }
-      }
+      anydb_spi_net::InlineOutcome::Handled { consumed } => HioInlineOutcome::Handled { consumed },
       anydb_spi_net::InlineOutcome::Unpark => HioInlineOutcome::Unpark,
       anydb_spi_net::InlineOutcome::Close => HioInlineOutcome::Close,
     }
@@ -452,7 +450,10 @@ where
             Either::Left(()) => break,
             Either::Right(Some(req)) => {
               if !handler.handle_cancel(u64::from(req.pid), req.secret_slice()) {
-                log::debug!("anydb_net: cancel request for pid {} was not matched", req.pid);
+                log::debug!(
+                  "anydb_net: cancel request for pid {} was not matched",
+                  req.pid
+                );
               }
             }
             Either::Right(None) => break,

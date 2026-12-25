@@ -482,10 +482,7 @@ fn decode_cell_at(
       let day = read_u32_at(bytes, pos)? as i32;
       let micro = read_u64_at(bytes, pos)? as i64;
       if keep {
-        scratch.push_scalar(
-          col_id,
-          Datum::Interval(SqlInterval { month, day, micro }),
-        )?;
+        scratch.push_scalar(col_id, Datum::Interval(SqlInterval { month, day, micro }))?;
       }
     }
     TAG_VECTOR => {

@@ -41,8 +41,7 @@ fn range_scheme(part_li: Vec<Partition>) -> PartResult<PartitionScheme> {
 
 #[test]
 fn r10k23_drop_rejects_detached_partition_and_keeps_its_table() -> TestResult {
-  let mut dir =
-    PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)])?);
+  let mut dir = PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)])?);
   let mut host = MemHost::new();
   let mut fsm = block_on(begin_detach(
     &mut host,
@@ -58,7 +57,10 @@ fn r10k23_drop_rejects_detached_partition_and_keeps_its_table() -> TestResult {
     &mut fsm,
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(dir.part(&[0]).map(|part| part.meta.state), Some(PartitionState::Detached));
+  assert_eq!(
+    dir.part(&[0]).map(|part| part.meta.state),
+    Some(PartitionState::Detached)
+  );
   let commits = host.catalog_log.borrow().len();
 
   let err = block_on(drop_partition(
@@ -83,9 +85,7 @@ fn r10k23_drop_rejects_detached_partition_and_keeps_its_table() -> TestResult {
 
 #[test]
 fn r10k23_attach_rejects_root_phys_table_reuse() -> TestResult {
-  let mut dir = PartitionDirectory::new(range_scheme(vec![range_part(
-    "p1", 11, 101, 1, 10,
-  )])?);
+  let mut dir = PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)])?);
   let mut host = MemHost::new();
   let root_phys = dir.root_phys_table_id();
   let commits = host.catalog_log.borrow().len();

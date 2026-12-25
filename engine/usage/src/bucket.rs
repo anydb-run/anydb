@@ -179,7 +179,8 @@ pub fn decode_meta_delta(value: &[u8]) -> Result<MetaUsageDelta> {
   let db_cnt_delta = i64::from_le_bytes(value[8..16].try_into().map_err(|_| Error::CorruptValue)?);
   let table_cnt_delta =
     i64::from_le_bytes(value[16..24].try_into().map_err(|_| Error::CorruptValue)?);
-  let obj_cnt_delta = i64::from_le_bytes(value[24..32].try_into().map_err(|_| Error::CorruptValue)?);
+  let obj_cnt_delta =
+    i64::from_le_bytes(value[24..32].try_into().map_err(|_| Error::CorruptValue)?);
   Ok(MetaUsageDelta {
     meta_byte_delta,
     db_cnt_delta,

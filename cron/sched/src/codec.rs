@@ -1,70 +1,19 @@
 //! R03 `CronJobRow` / `CronRunRow` row codecs, action serialization, and error mapping.
 
-use std::{
-  borrow::Cow,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_rel_sys::{
   CRON_JOB_SCHEMA, CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
-  CronJobRow, CronRunRow,
+  CronJobRow, CronRunRow, schema_to_table_meta,
 };
 use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
   validate_cron_job_spec,
 };
 use anydb_spi_kv::{KvErr, KvStore};
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelErr, RelRow, TableMeta, TableSchema, decode_static_row_with,
-};
-use anydb_spi_type::{DatabaseId, JobId, NodeId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId};
+use anydb_spi_rel::{RelErr, RelRow, decode_static_row_with};
+use anydb_spi_type::{JobId, NodeId, RowScratch, TenantId};
 use anydb_store::KvRelEngine;
-
-pub(crate) fn now_ms() -> u64 {
-  match SystemTime::now().duration_since(UNIX_EPOCH) {
-    Ok(dur) => dur
-      .as_secs()
-      .saturating_mul(1000)
-      .saturating_add(u64::from(dur.subsec_millis())),
-    Err(_) => 0,
-  }
-}
-
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
 
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
@@ -126,7 +75,13 @@ pub(crate) fn job_to_row(
   existing: Option<&CronJobRow>,
   owner_epoch: u64,
 ) -> CronJobRow {
-  let ts = now_ms();
+  let ts = match SystemTime::now().duration_since(UNIX_EPOCH) {
+    Ok(dur) => dur
+      .as_secs()
+      .saturating_mul(1000)
+      .saturating_add(u64::from(dur.subsec_millis())),
+    Err(_) => 0,
+  };
   CronJobRow {
     job_id: job.job_id.get(),
     tenant_id: job.tenant_id.get(),
@@ -188,7 +143,8 @@ pub(crate) fn row_to_run(row: CronRunRow) -> CronResult<CronRunRecord> {
 
 pub(crate) fn decode_row_bytes<R: RelRow>(raw: &[u8]) -> CronResult<R> {
   let mut scratch = RowScratch::new();
-  decode_static_row_with::<R>(raw, &mut scratch).map_err(|err| CronErr::Store(err.to_string().into()))
+  decode_static_row_with::<R>(raw, &mut scratch)
+    .map_err(|err| CronErr::Store(err.to_string().into()))
 }
 
 pub(crate) fn map_rel_err(err: RelErr) -> CronErr {

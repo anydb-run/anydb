@@ -2,13 +2,180 @@
 
 /// Maximum recursive hash-partition depth before reporting `WorkMemExceeded`.
 const SETOP_MAX_SPILL_DEPTH: u8 = 4;
+const SETOP_EMPTY_SLOT: u32 = u32::MAX;
+const SETOP_INIT_CAP: usize = 16;
 
-/// Estimated heap bytes of one count-map entry stored in `HashMap<Vec<u8>, usize>`.
-#[inline]
-const fn setop_cnt_key_byte(key_len: usize) -> usize {
-  key_len
-    .saturating_add(size_of::<Vec<u8>>())
-    .saturating_add(40)
+#[derive(Clone, Copy)]
+struct SetOpEntry {
+  off: u32,
+  len: u32,
+  hash: u64,
+  next: u32,
+  right_cnt: usize,
+  seen: bool,
+}
+
+/// Arena-backed single-probe hash table shared by in-memory and spilled `SetOpExec` paths.
+#[derive(Default)]
+struct SetOpKeyTable {
+  arena: Vec<u8>,
+  entry_li: Vec<SetOpEntry>,
+  slot_li: Vec<u32>,
+  mask: usize,
+}
+
+impl SetOpKeyTable {
+  fn clear(&mut self) {
+    self.arena.clear();
+    self.entry_li.clear();
+    self.slot_li.fill(SETOP_EMPTY_SLOT);
+  }
+
+  fn ensure_capacity(&mut self, extra_key_len: usize) -> Result<usize> {
+    let mut slot_growth = 0usize;
+    if self.slot_li.is_empty() {
+      self.slot_li.resize(SETOP_INIT_CAP, SETOP_EMPTY_SLOT);
+      self.mask = SETOP_INIT_CAP - 1;
+      slot_growth = SETOP_INIT_CAP.saturating_mul(size_of::<u32>());
+    } else if self.entry_li.len().saturating_add(1).saturating_mul(2) > self.slot_li.len() {
+      let prev_cap = self.slot_li.len();
+      let next_cap = prev_cap.saturating_mul(2);
+      let next_mask = next_cap - 1;
+      let mut next_slots = vec![SETOP_EMPTY_SLOT; next_cap];
+      for (idx, entry) in self.entry_li.iter_mut().enumerate() {
+        let bucket = (entry.hash as usize) & next_mask;
+        entry.next = next_slots[bucket];
+        next_slots[bucket] = idx as u32;
+      }
+      self.slot_li = next_slots;
+      self.mask = next_mask;
+      slot_growth = next_cap
+        .saturating_sub(prev_cap)
+        .saturating_mul(size_of::<u32>());
+    }
+    if u32::try_from(self.arena.len().saturating_add(extra_key_len)).is_err()
+      || u32::try_from(self.entry_li.len()).is_err()
+    {
+      return Err(Error::WorkMemExceeded);
+    }
+    Ok(slot_growth)
+  }
+
+  fn find_idx(&self, hash: u64, key: &[u8]) -> Option<usize> {
+    if self.slot_li.is_empty() {
+      return None;
+    }
+    let mut cur = self.slot_li[(hash as usize) & self.mask];
+    while cur != SETOP_EMPTY_SLOT {
+      let idx = cur as usize;
+      let entry = self.entry_li[idx];
+      if entry.hash == hash {
+        let start = entry.off as usize;
+        let end = start + entry.len as usize;
+        if self.arena.get(start..end) == Some(key) {
+          return Some(idx);
+        }
+      }
+      cur = entry.next;
+    }
+    None
+  }
+
+  fn insert_entry(
+    &mut self,
+    hash: u64,
+    key: &[u8],
+    right_cnt: usize,
+    seen: bool,
+  ) -> Result<usize> {
+    let slot_growth = self.ensure_capacity(key.len())?;
+    let off = self.arena.len() as u32;
+    let len = u32::try_from(key.len()).map_err(|_| Error::WorkMemExceeded)?;
+    self.arena.extend_from_slice(key);
+    let idx = self.entry_li.len() as u32;
+    let bucket = (hash as usize) & self.mask;
+    let next = self.slot_li[bucket];
+    self.slot_li[bucket] = idx;
+    self.entry_li.push(SetOpEntry {
+      off,
+      len,
+      hash,
+      next,
+      right_cnt,
+      seen,
+    });
+    Ok(
+      slot_growth
+        .saturating_add(key.len())
+        .saturating_add(size_of::<SetOpEntry>()),
+    )
+  }
+
+  /// Inserts one right-side key in a single lookup, returning newly retained bytes (`0` on duplicate).
+  fn insert_right(&mut self, key: &[u8]) -> Result<usize> {
+    let hash = ihash::hash64(key);
+    if let Some(idx) = self.find_idx(hash, key) {
+      let slot = &mut self.entry_li[idx];
+      slot.right_cnt = slot.right_cnt.saturating_add(1);
+      return Ok(0);
+    }
+    self.insert_entry(hash, key, 1, false)
+  }
+
+  /// Evaluates and updates one left-side row in a single lookup (`emit`, `added_bytes`).
+  fn probe_left(&mut self, kind: SetOpKind, all: bool, key: &[u8]) -> Result<(bool, usize)> {
+    let hash = ihash::hash64(key);
+    match kind {
+      SetOpKind::Union => {
+        if self.find_idx(hash, key).is_some() {
+          return Ok((false, 0));
+        }
+        let added = self.insert_entry(hash, key, 0, true)?;
+        Ok((true, added))
+      }
+      SetOpKind::Intersect => {
+        let Some(idx) = self.find_idx(hash, key) else {
+          return Ok((false, 0));
+        };
+        let entry = &mut self.entry_li[idx];
+        if all {
+          if entry.right_cnt > 0 {
+            entry.right_cnt -= 1;
+            return Ok((true, 0));
+          }
+          Ok((false, 0))
+        } else if entry.right_cnt > 0 && !entry.seen {
+          entry.seen = true;
+          Ok((true, 0))
+        } else {
+          Ok((false, 0))
+        }
+      }
+      SetOpKind::Except => {
+        if let Some(idx) = self.find_idx(hash, key) {
+          let entry = &mut self.entry_li[idx];
+          if all {
+            if entry.right_cnt > 0 {
+              entry.right_cnt -= 1;
+              return Ok((false, 0));
+            }
+            return Ok((true, 0));
+          }
+          if entry.right_cnt > 0 || entry.seen {
+            return Ok((false, 0));
+          }
+          entry.seen = true;
+          return Ok((true, 0));
+        }
+        if all {
+          Ok((true, 0))
+        } else {
+          let added = self.insert_entry(hash, key, 0, true)?;
+          Ok((true, added))
+        }
+      }
+    }
+  }
 }
 
 /// Computes a depth-seeded hash partition in `0..DISTINCT_PART_CNT`.
@@ -33,8 +200,7 @@ struct SetOpSpillState {
   part_active: bool,
   part_depth: u8,
   part_id: u16,
-  part_seen: HashSet<Vec<u8>>,
-  part_right_cnt: HashMap<Vec<u8>, usize>,
+  part_table: SetOpKeyTable,
   part_mem_byte: usize,
   part_reader_li: Vec<SpillRunReader<SpillBackend>>,
   part_reader_cursor: usize,
@@ -51,8 +217,7 @@ impl SetOpSpillState {
       part_active: false,
       part_depth: 0,
       part_id: 0,
-      part_seen: HashSet::default(),
-      part_right_cnt: HashMap::default(),
+      part_table: SetOpKeyTable::default(),
       part_mem_byte: 0,
       part_reader_li: Vec::new(),
       part_reader_cursor: 0,
@@ -63,8 +228,7 @@ impl SetOpSpillState {
 
   fn clear_active(&mut self) {
     self.part_active = false;
-    self.part_seen.clear();
-    self.part_right_cnt.clear();
+    self.part_table.clear();
     self.part_mem_byte = 0;
     self.part_reader_li.clear();
     self.part_reader_cursor = 0;
@@ -202,8 +366,7 @@ impl SetOpPartWriter {
 }
 
 /// Retained bytes of one buffered spill seed row list.
-#[doc(hidden)]
-pub fn setop_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
+fn setop_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
   row_li.iter().fold(
     capacity.saturating_mul(size_of::<DataRow>()),
     |used, row| used.saturating_add(row_work_mem_byte(row)),
@@ -218,8 +381,7 @@ fn setop_tail_byte(tail: Option<&(DataChunk, usize)>) -> usize {
 }
 
 /// Remaining budget for a partition writer after retaining buffered seeds.
-#[doc(hidden)]
-pub fn setop_writer_budget(budget: usize, retained_byte: usize) -> usize {
+fn setop_writer_budget(budget: usize, retained_byte: usize) -> usize {
   budget.saturating_sub(retained_byte).max(1)
 }
 
@@ -488,17 +650,14 @@ impl<B: KvStore> SetOpExec<B> {
           while let Some(row) = reader.next_row(ctx).await? {
             ctx.checkpoint().await?;
             encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
-            if let Some(cnt) = state.part_right_cnt.get_mut(state.key_buf.as_slice()) {
-              *cnt = cnt.saturating_add(1);
-            } else {
-              let cost = setop_cnt_key_byte(state.key_buf.len());
+            let cost = state.part_table.insert_right(&state.key_buf)?;
+            if cost > 0 {
               let next_byte = state.part_mem_byte.saturating_add(cost);
               if next_byte > budget || mem_guard.grow(cost).is_err() {
                 overflow = true;
                 break 'load_right;
               }
               state.part_mem_byte = next_byte;
-              state.part_right_cnt.insert(state.key_buf.clone(), 1);
             }
           }
         }
@@ -515,26 +674,16 @@ impl<B: KvStore> SetOpExec<B> {
           while let Some(row) = reader.next_row(ctx).await? {
             ctx.checkpoint().await?;
             encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
-            let keep = match self.kind {
-              SetOpKind::Union => !state.part_seen.contains(state.key_buf.as_slice()),
-              SetOpKind::Intersect => {
-                state.part_right_cnt.contains_key(state.key_buf.as_slice())
-                  && !state.part_seen.contains(state.key_buf.as_slice())
-              }
-              SetOpKind::Except => {
-                !state.part_right_cnt.contains_key(state.key_buf.as_slice())
-                  && !state.part_seen.contains(state.key_buf.as_slice())
-              }
-            };
+            let (keep, cost) = state.part_table.probe_left(self.kind, false, &state.key_buf)?;
             if keep {
-              let cost = distinct_key_byte(state.key_buf.len());
-              let next_byte = state.part_mem_byte.saturating_add(cost);
-              if next_byte > budget || mem_guard.grow(cost).is_err() {
-                overflow = true;
-                break 'dedup_left;
+              if cost > 0 {
+                let next_byte = state.part_mem_byte.saturating_add(cost);
+                if next_byte > budget || mem_guard.grow(cost).is_err() {
+                  overflow = true;
+                  break 'dedup_left;
+                }
+                state.part_mem_byte = next_byte;
               }
-              state.part_mem_byte = next_byte;
-              state.part_seen.insert(state.key_buf.clone());
               let row_byte = row_work_mem_byte(&row);
               let next_row_byte = state.part_mem_byte.saturating_add(row_byte);
               if next_row_byte > budget || mem_guard.grow(row_byte).is_err() {
@@ -552,8 +701,7 @@ impl<B: KvStore> SetOpExec<B> {
             right_mgr.drop_part(part);
           }
           frame.left_spill.drop_part(part);
-          state.part_seen.clear();
-          state.part_right_cnt.clear();
+          state.part_table.clear();
           state.part_mem_byte = 0;
           state.part_depth = depth;
           state.part_id = part;
@@ -625,25 +773,9 @@ impl<B: KvStore> SetOpExec<B> {
             break;
           };
           encode_row_key_into(&row, &key_col_li, &mut state.key_buf)?;
-          match self.kind {
-            SetOpKind::Intersect => {
-              if let Some(cnt) = state.part_right_cnt.get_mut(state.key_buf.as_slice())
-                && *cnt > 0
-              {
-                *cnt -= 1;
-                out.push(row);
-              }
-            }
-            SetOpKind::Except => {
-              if let Some(cnt) = state.part_right_cnt.get_mut(state.key_buf.as_slice())
-                && *cnt > 0
-              {
-                *cnt -= 1;
-                continue;
-              }
-              out.push(row);
-            }
-            SetOpKind::Union => out.push(row),
+          let (emit_row, _) = state.part_table.probe_left(self.kind, true, &state.key_buf)?;
+          if emit_row {
+            out.push(row);
           }
         }
         out

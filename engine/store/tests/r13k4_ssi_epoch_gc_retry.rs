@@ -346,10 +346,7 @@ fn conflicting_batch_retry_uses_fresh_txn_and_preserves_concurrent_update() -> T
     *state.concurrent_value.borrow_mut() = concurrent_value.clone();
 
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
-    assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?,
-      3
-    );
+    assert_eq!(gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?, 3);
 
     {
       let log = state.commit_log.borrow();
@@ -402,10 +399,7 @@ fn conflict_free_batch_deletes_in_one_commit() -> TestResult {
     let inject = InjectStore::new(&cluster)?;
     let state = Rc::clone(&inject.state);
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
-    assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?,
-      5
-    );
+    assert_eq!(gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?, 5);
     {
       let log = state.commit_log.borrow();
       assert_eq!(log.len(), 1);
@@ -445,15 +439,15 @@ fn paged_sweep_clears_256_keys_per_page_and_preserves_tail_until_cursor() -> Tes
     let state = Rc::clone(&inject.state);
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
 
-    let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
-      .await?;
+    let (first_deleted, next) = gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[]).await?;
     assert_eq!(first_deleted, 256);
     assert!(next.is_some());
     assert_eq!(state.commit_log.borrow().len(), 1);
     assert!(raw_get(&client, &key_li[0]).await?.is_none());
     assert!(
-      raw_get(&client, &key_li[(total - 1) as usize]).await?.is_some(),
+      raw_get(&client, &key_li[(total - 1) as usize])
+        .await?
+        .is_some(),
       "remaining keys wait for the next GC cycle"
     );
 

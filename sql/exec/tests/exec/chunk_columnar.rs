@@ -429,13 +429,19 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
   }
   let mut chunk = DataChunk::from_column(vec![SqlType::Numeric], vec![col_li.clone()])?;
   assert!(chunk.decimal_lane(0).is_some());
-  assert_eq!(chunk.decimal_lane(0).map(<[SqlDecimal]>::len), Some(row_cnt));
+  assert_eq!(
+    chunk.decimal_lane(0).map(<[SqlDecimal]>::len),
+    Some(row_cnt)
+  );
   // Big decimal adds the estimated 64-byte heap charge beyond the inline slot array.
   let min_expected = row_cnt * size_of::<SqlDecimal>() + 64;
   assert!(chunk.byte_len() >= min_expected);
   assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Numeric(small.clone())));
   assert_eq!(chunk.owned(1, 0), Some(OwnedDatum::Numeric(big.clone())));
-  assert_eq!(chunk.owned(2, 0), Some(OwnedDatum::Numeric(SqlDecimal::NaN)));
+  assert_eq!(
+    chunk.owned(2, 0),
+    Some(OwnedDatum::Numeric(SqlDecimal::NaN))
+  );
   assert_eq!(
     chunk.owned(3, 0),
     Some(OwnedDatum::Numeric(SqlDecimal::Infinity))

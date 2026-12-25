@@ -239,7 +239,14 @@ fn two_stage_mixed_agg_with_count_distinct_and_nulls() -> TestResult {
     ],
   ];
 
-  let mut out = run_plan(plan, PartialLeaf { scan_id: scan, layout, rows })?;
+  let mut out = run_plan(
+    plan,
+    PartialLeaf {
+      scan_id: scan,
+      layout,
+      rows,
+    },
+  )?;
   out.sort_by_key(|row| match &row[0] {
     OwnedDatum::Int4(v) => *v,
     _ => i32::MAX,
@@ -386,7 +393,10 @@ fn partial_agg_steps_through_project_and_filter_and_merges_locally() -> TestResu
   let plan = plan.with_root(agg);
 
   let ctx = SplitterCtx {
-    col_hint_li: vec![ColumnHint::new(SqlType::Int4), ColumnHint::new(SqlType::Timestamp)],
+    col_hint_li: vec![
+      ColumnHint::new(SqlType::Int4),
+      ColumnHint::new(SqlType::Timestamp),
+    ],
     ..SplitterCtx::default()
   };
   let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;

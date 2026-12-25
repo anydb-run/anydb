@@ -1,6 +1,6 @@
 //! Buffered plaintext/TLS stream wrapper supporting in-place `STARTTLS` upgrade.
 
-use core::{str, time::Duration};
+use core::{cell::RefCell, net::IpAddr, str, time::Duration};
 use std::rc::Rc;
 
 use hio_buf::{BufPool, PooledBuf, SizeClass, Slice, WriteRentExt};
@@ -12,6 +12,7 @@ use hio_tcp::TcpStream;
 use hio_tls::TlsConnector;
 use hio_tls::{TlsAcceptor, TlsStream};
 use hio_trait::{AsyncReadRent, BufResult, IoResult, TcpDriver};
+use ihash::HashMap;
 #[cfg(feature = "send")]
 use rustls::ClientConfig;
 use rustls::ServerConfig;
@@ -22,6 +23,56 @@ use crate::{
   error::{Result, SmtpError},
   proto::MAX_CMD_LINE_BYTE,
 };
+
+/// Per-core active connection counter enforcing total and per-IP concurrency caps.
+#[derive(Default)]
+pub(crate) struct ConnLimiter {
+  total: usize,
+  per_ip: HashMap<IpAddr, usize>,
+}
+
+impl ConnLimiter {
+  pub(crate) fn try_acquire(
+    limiter: &Rc<RefCell<Self>>,
+    peer_ip: IpAddr,
+    max_conn: usize,
+    max_per_ip: usize,
+  ) -> Option<ConnGuard> {
+    let mut state = limiter.borrow_mut();
+    if state.total >= max_conn {
+      return None;
+    }
+    let ip_cnt = state.per_ip.get(&peer_ip).copied().unwrap_or(0);
+    if ip_cnt >= max_per_ip {
+      return None;
+    }
+    state.total += 1;
+    state.per_ip.insert(peer_ip, ip_cnt + 1);
+    Some(ConnGuard {
+      limiter: Rc::clone(limiter),
+      ip: peer_ip,
+    })
+  }
+}
+
+pub(crate) struct ConnGuard {
+  limiter: Rc<RefCell<ConnLimiter>>,
+  ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+  fn drop(&mut self) {
+    let mut state = self.limiter.borrow_mut();
+    state.total = state.total.saturating_sub(1);
+    if let Some(cnt) = state.per_ip.get_mut(&self.ip) {
+      if *cnt <= 1 {
+        state.per_ip.remove(&self.ip);
+      } else {
+        *cnt -= 1;
+      }
+    }
+  }
+}
 
 /// Pooled block size used while reading SMTP commands and message payloads.
 const READ_CLASS: SizeClass = SizeClass::K16;
@@ -87,6 +138,9 @@ pub(crate) struct BufferedConn<D: TcpDriver> {
   rx: Option<PooledBuf>,
   pos: usize,
   io_timeout: Duration,
+  session_deadline_ns: Option<u64>,
+  session_byte: usize,
+  session_max_byte: usize,
 }
 
 impl<D: TcpDriver> BufferedConn<D> {
@@ -98,7 +152,55 @@ impl<D: TcpDriver> BufferedConn<D> {
       rx: None,
       pos: 0,
       io_timeout,
+      session_deadline_ns: None,
+      session_byte: 0,
+      session_max_byte: usize::MAX,
     }
+  }
+
+  /// Wraps a plaintext TCP stream enforcing session lifetime and total wire byte quotas.
+  pub(crate) fn with_limits(
+    tcp: TcpStream<D>,
+    pool: Rc<BufPool>,
+    io_timeout: Duration,
+    session_timeout: Duration,
+    session_max_byte: usize,
+  ) -> Self {
+    let session_deadline_ns = if session_timeout.is_zero() {
+      None
+    } else {
+      let dur_ns = u64::try_from(session_timeout.as_nanos()).unwrap_or(u64::MAX);
+      hio_exec::try_now_ns()
+        .ok()
+        .map(|now| now.saturating_add(dur_ns))
+    };
+    Self {
+      io: Some(SmtpStream::Plain(tcp)),
+      pool,
+      rx: None,
+      pos: 0,
+      io_timeout,
+      session_deadline_ns,
+      session_byte: 0,
+      session_max_byte: if session_max_byte == 0 {
+        usize::MAX
+      } else {
+        session_max_byte
+      },
+    }
+  }
+
+  /// Returns the effective per-step timeout capped by the remaining session lifetime.
+  fn step_timeout(&self) -> Result<Duration> {
+    let Some(deadline_ns) = self.session_deadline_ns else {
+      return Ok(self.io_timeout);
+    };
+    let now = hio_exec::try_now_ns().unwrap_or(0);
+    if now >= deadline_ns {
+      return Err(SmtpError::Timeout);
+    }
+    let rem_ns = deadline_ns.saturating_sub(now);
+    Ok(self.io_timeout.min(Duration::from_nanos(rem_ns)))
   }
 
   /// Returns whether TLS is currently active.
@@ -142,22 +244,29 @@ impl<D: TcpDriver> BufferedConn<D> {
   /// Reads more bytes from the underlying transport straight into a pooled block.
   pub(crate) async fn fill(&mut self) -> Result<usize> {
     self.compact();
+    let step_timeout = self.step_timeout()?;
     if self.rx.is_none() {
       let Some(io) = self.io.as_ref() else {
         return Err(SmtpError::Closed);
       };
-      match timeout(self.io_timeout, io.readable()).await {
+      match timeout(step_timeout, io.readable()).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(err.into()),
         Err(_elapsed) => return Err(SmtpError::Timeout),
       }
     }
-    let buf = self.rx.take().unwrap_or_else(|| self.pool.alloc(READ_CLASS));
+    let step_timeout = self.step_timeout()?;
+    let buf = self
+      .rx
+      .take()
+      .unwrap_or_else(|| self.pool.alloc(READ_CLASS));
     let start = buf.len();
     let cap = buf.cap();
     if start >= cap {
       self.rx = Some(buf);
-      return Err(SmtpError::Protocol("line exceeds buffer capacity".to_owned()));
+      return Err(SmtpError::Protocol(
+        "line exceeds buffer capacity".to_owned(),
+      ));
     }
     let slice = match Slice::new_mut_keep(buf, start, cap) {
       Ok(slice) => slice,
@@ -169,7 +278,7 @@ impl<D: TcpDriver> BufferedConn<D> {
     let Some(io) = self.io.as_mut() else {
       return Err(SmtpError::Closed);
     };
-    let (res, slice) = match timeout(self.io_timeout, io.read_slice(slice)).await {
+    let (res, slice) = match timeout(step_timeout, io.read_slice(slice)).await {
       Ok(out) => out,
       Err(_elapsed) => return Err(SmtpError::Timeout),
     };
@@ -185,6 +294,10 @@ impl<D: TcpDriver> BufferedConn<D> {
     };
     if !returned.is_empty() {
       self.rx = Some(returned);
+    }
+    self.session_byte = self.session_byte.saturating_add(n);
+    if self.session_byte > self.session_max_byte {
+      return Err(SmtpError::MessageTooLarge);
     }
     Ok(n)
   }
@@ -210,14 +323,11 @@ impl<D: TcpDriver> BufferedConn<D> {
     }
   }
 
-  /// Reads one `\n`-terminated UTF-8 line up to `max_len` bytes into `out`.
+  /// Reads one strict CRLF-terminated UTF-8 line up to `max_len` bytes into `out`.
   ///
+  /// Rejects bare `\n` and bare `\r` to prevent SMTP command/reply smuggling.
   /// Returns `Ok(false)` on clean EOF with no buffered partial line.
-  pub(crate) async fn read_line_into(
-    &mut self,
-    max_len: usize,
-    out: &mut String,
-  ) -> Result<bool> {
+  pub(crate) async fn read_line_into(&mut self, max_len: usize, out: &mut String) -> Result<bool> {
     out.clear();
     let mut scanned = 0usize;
     loop {
@@ -227,11 +337,29 @@ impl<D: TcpDriver> BufferedConn<D> {
         if line_len > max_len {
           return Err(SmtpError::Protocol("command line too long".to_owned()));
         }
+        if line_len < 2 || pending[line_len - 2] != b'\r' {
+          return Err(SmtpError::Protocol(
+            "non-CRLF line ending rejected".to_owned(),
+          ));
+        }
+        if pending[..line_len - 2].contains(&b'\r') {
+          return Err(SmtpError::Protocol(
+            "bare CR in SMTP line rejected".to_owned(),
+          ));
+        }
         let text = str::from_utf8(&pending[..line_len])
           .map_err(|_| SmtpError::Protocol("non-UTF-8 line".to_owned()))?;
         out.push_str(text);
         self.consume(line_len);
         return Ok(true);
+      }
+      // Reject a bare CR already followed by a non-LF byte before line termination arrives.
+      for (idx, &b) in pending.iter().enumerate() {
+        if b == b'\r' && idx + 1 < pending.len() && pending[idx + 1] != b'\n' {
+          return Err(SmtpError::Protocol(
+            "bare CR in SMTP line rejected".to_owned(),
+          ));
+        }
       }
       scanned = pending.len();
       if scanned >= max_len {
@@ -286,12 +414,13 @@ impl<D: TcpDriver> BufferedConn<D> {
     }
   }
 
-  /// Writes all bytes in `data` within `self.io_timeout`.
+  /// Writes all bytes in `data` within `step_timeout`.
   pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+    let step_timeout = self.step_timeout()?;
     let Some(io) = self.io.as_mut() else {
       return Err(SmtpError::Closed);
     };
-    match timeout(self.io_timeout, io.write_all_pooled(&self.pool, data)).await {
+    match timeout(step_timeout, io.write_all_pooled(&self.pool, data)).await {
       Ok(res) => res,
       Err(_elapsed) => Err(SmtpError::Timeout),
     }
@@ -299,11 +428,12 @@ impl<D: TcpDriver> BufferedConn<D> {
 
   /// Upgrades a plaintext server connection to TLS using a fixed config.
   pub(crate) async fn upgrade_server_fixed(&mut self, cfg: &SharedCfg<ServerConfig>) -> Result<()> {
+    let step_timeout = self.step_timeout()?;
     let Some(SmtpStream::Plain(tcp)) = self.io.take() else {
       return Err(SmtpError::Protocol("TLS already active".to_owned()));
     };
     let acceptor = TlsAcceptor::new(SharedCfg::clone(cfg), Rc::clone(&self.pool));
-    let tls = match timeout(self.io_timeout, acceptor.accept(tcp)).await {
+    let tls = match timeout(step_timeout, acceptor.accept(tcp)).await {
       Ok(Ok(stream)) => stream,
       Ok(Err(err)) => return Err(SmtpError::Tls(err)),
       Err(_elapsed) => return Err(SmtpError::Timeout),
@@ -319,12 +449,13 @@ impl<D: TcpDriver> BufferedConn<D> {
     &mut self,
     store: &CertStore<L, C>,
   ) -> Result<()> {
+    let step_timeout = self.step_timeout()?;
     let Some(SmtpStream::Plain(tcp)) = self.io.take() else {
       return Err(SmtpError::Protocol("TLS already active".to_owned()));
     };
     let handshake =
       TlsAcceptor::accept_with_resolver(&self.pool, tcp, async |sni| store.resolve_tcp(sni).await);
-    let tls = match timeout(self.io_timeout, handshake).await {
+    let tls = match timeout(step_timeout, handshake).await {
       Ok(Ok(stream)) => stream,
       Ok(Err(err)) => return Err(SmtpError::Tls(err)),
       Err(_elapsed) => return Err(SmtpError::Timeout),
@@ -342,11 +473,12 @@ impl<D: TcpDriver> BufferedConn<D> {
     server_name: &str,
     cfg: &SharedCfg<ClientConfig>,
   ) -> Result<()> {
+    let step_timeout = self.step_timeout()?;
     let Some(SmtpStream::Plain(tcp)) = self.io.take() else {
       return Err(SmtpError::Protocol("TLS already active".to_owned()));
     };
     let connector = TlsConnector::new(SharedCfg::clone(cfg), Rc::clone(&self.pool));
-    let tls = match timeout(self.io_timeout, connector.connect(server_name, tcp)).await {
+    let tls = match timeout(step_timeout, connector.connect(server_name, tcp)).await {
       Ok(Ok(stream)) => stream,
       Ok(Err(err)) => return Err(SmtpError::Tls(err)),
       Err(_elapsed) => return Err(SmtpError::Timeout),

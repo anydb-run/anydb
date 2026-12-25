@@ -14,9 +14,7 @@ pub use balance_types::{
   SeenGenerations,
 };
 pub use error::{HealErr, HealResult};
-pub use heal::{
-  BitrotHealer, HealCfg, HealDeduplicator, HealStats, WindowHealCfg, WindowHealReq,
-};
+pub use heal::{BitrotHealer, HealCfg, HealDeduplicator, HealStats, WindowHealCfg, WindowHealReq};
 pub use switch::{
   ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, StoreLocatorSwitch, SwitchCommit,
 };

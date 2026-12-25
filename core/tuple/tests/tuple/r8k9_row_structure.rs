@@ -197,7 +197,11 @@ fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
 #[test]
 fn r8k9_checksum_does_not_substitute_for_structure() -> TestResult {
   let aad = test_aad();
-  let encoded = encode_checked(&[(1, Some(b"a".as_slice())), (2, Some(b"b".as_slice()))], 7, aad)?;
+  let encoded = encode_checked(
+    &[(1, Some(b"a".as_slice())), (2, Some(b"b".as_slice()))],
+    7,
+    aad,
+  )?;
   let mut swapped = encoded.clone();
   let (left, right) = swapped.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);

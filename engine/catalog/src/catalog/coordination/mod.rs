@@ -267,13 +267,7 @@ impl<B: KvStore> Catalog<B> {
     };
     let next_raw = next.encode();
     if !self
-      .cas_put_observed(
-        txn,
-        key,
-        current_raw.as_deref(),
-        next_raw.as_ref(),
-        budget,
-      )
+      .cas_put_observed(txn, key, current_raw.as_deref(), next_raw.as_ref(), budget)
       .await?
     {
       return Ok(None);
@@ -302,13 +296,7 @@ impl<B: KvStore> Catalog<B> {
     };
     let next_raw = next.encode();
     if !self
-      .cas_put_observed(
-        txn,
-        key,
-        current_raw.as_deref(),
-        next_raw.as_ref(),
-        budget,
-      )
+      .cas_put_observed(txn, key, current_raw.as_deref(), next_raw.as_ref(), budget)
       .await?
     {
       return Ok(None);
@@ -447,7 +435,12 @@ impl<B: KvStore> Catalog<B> {
     let now_ms = txn.start_ts().physical_ms;
     let lease_key = gc_lease_key(keyspace_id);
     if let Err(err) = txn
-      .lock_keys(&[&lease_key], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .lock_keys(
+        &[&lease_key],
+        LockMode::Shared,
+        LockWaitPolicy::NoWait,
+        deadline,
+      )
       .await
     {
       if is_cas_conflict(&err) {

@@ -271,7 +271,10 @@ fn macaddr_macaddr8_and_pg_lsn_casts() {
     ExprId(1),
   )
   .expect("uint8 materialized pg_lsn identity");
-  assert_eq!(lsn_id.as_datum(), Datum::Uint8((0x16_u64 << 32) | 0xB374_D848));
+  assert_eq!(
+    lsn_id.as_datum(),
+    Datum::Uint8((0x16_u64 << 32) | 0xB374_D848)
+  );
   for bad in ["16", "16/", "/1", "123456789/0", "0/GGGG"] {
     assert!(matches!(
       cast_text(bad, SqlType::PgLsn),

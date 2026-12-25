@@ -148,7 +148,10 @@ fn selective_inner_filter_uses_base_scan_rows_for_cost() -> TestResult {
   // but HashJoin must still scan all 1,000,000 base rows.
   let left_rows = 50_000.0_f64;
   let base_right_rows = 1_000_000.0_f64;
-  assert!(index_lookup_join_cost(left_rows, base_right_rows, 1.0 / base_right_rows) < left_rows + base_right_rows);
+  assert!(
+    index_lookup_join_cost(left_rows, base_right_rows, 1.0 / base_right_rows)
+      < left_rows + base_right_rows
+  );
 
   let stats = stats_with_rows(50_000, 1_000_000, Some(100));
   for kind in [JoinKind::Semi, JoinKind::AntiSemi, JoinKind::Left] {

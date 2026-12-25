@@ -114,7 +114,12 @@ fn build_q17_outer_agg_plan() -> TestResult<(PlanIr, PlanId)> {
   let outer = push_scan(&mut plan, 41, 2)?;
   let inner_fact = push_scan(&mut plan, 40, 2)?;
   let inner_val = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
-  let inner_agg = push_agg(&mut plan, inner_fact, &[0], &[(AggFunc::Avg, Some(inner_val))])?;
+  let inner_agg = push_agg(
+    &mut plan,
+    inner_fact,
+    &[0],
+    &[(AggFunc::Avg, Some(inner_val))],
+  )?;
   let lj_on = eq_cols(&mut plan, 0, 2)?;
   let lj = plan.push_node(PlanNode::Join(JoinNode {
     kind: JoinKind::Left,
@@ -147,7 +152,10 @@ fn q17_stats() -> StatsCatalog {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       6_001_215,
-      vec![plain_col(SqlType::Int8, 200_000), plain_col(SqlType::Int8, 50)],
+      vec![
+        plain_col(SqlType::Int8, 200_000),
+        plain_col(SqlType::Int8, 50),
+      ],
     ),
   );
   stats.insert_with_col_li(
@@ -155,7 +163,10 @@ fn q17_stats() -> StatsCatalog {
     &[ColId::new(1), ColId::new(2)],
     TableStat::new(
       1_000,
-      vec![plain_col(SqlType::Int8, 1_000), plain_col(SqlType::Int8, 50)],
+      vec![
+        plain_col(SqlType::Int8, 1_000),
+        plain_col(SqlType::Int8, 50),
+      ],
     ),
   );
   stats
@@ -172,7 +183,10 @@ fn outer_left_join_swaps_small_side_to_build_and_remaps_slots() -> TestResult {
   let Some(PlanNode::Project { input, item_li }) = plan.node(root_id) else {
     return Err("expected root Project".into());
   };
-  assert_eq!(*input, join_id, "root Project must keep reading the outer join");
+  assert_eq!(
+    *input, join_id,
+    "root Project must keep reading the outer join"
+  );
   let Some(PlanNode::Join(join)) = plan.node(join_id) else {
     return Err("expected outer join node".into());
   };
@@ -229,6 +243,9 @@ fn outer_left_join_stays_without_table_statistics() -> TestResult {
   };
   assert_eq!(join.kind, JoinKind::Left);
   assert!(matches!(plan.node(join.left), Some(PlanNode::Scan(_))));
-  assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  assert!(matches!(
+    plan.node(join.right),
+    Some(PlanNode::Aggregate(_))
+  ));
   Ok(())
 }

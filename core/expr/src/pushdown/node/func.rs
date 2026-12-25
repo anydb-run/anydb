@@ -62,14 +62,7 @@ pub(super) fn func_info(
     }
     _ => true,
   };
-  let (policy, kind) = func_class(
-    id,
-    &arg_info_li,
-    base,
-    collation,
-    eval_policy,
-    literal_ok,
-  );
+  let (policy, kind) = func_class(id, &arg_info_li, base, collation, eval_policy, literal_ok);
   // `ExtractTs` lowers to `DECIMAL(2, 0)` over plain microsecond timestamps;
   // `DateTruncTs` returns a plain `timestamp` with no decimal bounds.
   let (numeric_prec, numeric_scale) = match id {
@@ -234,10 +227,8 @@ const DATE_TRUNC_TS_UNIT_LI: &[(&str, i64)] = &[
 ];
 
 /// Integer-valued units lowered for `ExtractTs` over microsecond storage.
-const EXTRACT_TS_UNIT_LI: &[(&str, i64, i64)] = &[
-  ("minute", 60_000_000, 60),
-  ("hour", 3_600_000_000, 24),
-];
+const EXTRACT_TS_UNIT_LI: &[(&str, i64, i64)] =
+  &[("minute", 60_000_000, 60), ("hour", 3_600_000_000, 24)];
 
 /// Microsecond width of a `DateTruncTs` unit eligible for TiKV integer lowering.
 pub fn date_trunc_ts_unit_micro(unit: &str) -> Option<i64> {
@@ -252,7 +243,11 @@ pub fn extract_ts_unit_spec(unit: &str) -> Option<(i64, i64)> {
   let singular = unit.strip_suffix(['s', 'S']).unwrap_or(unit);
   EXTRACT_TS_UNIT_LI
     .iter()
-    .find_map(|&(name, micro, modulo)| singular.eq_ignore_ascii_case(name).then_some((micro, modulo)))
+    .find_map(|&(name, micro, modulo)| {
+      singular
+        .eq_ignore_ascii_case(name)
+        .then_some((micro, modulo))
+    })
 }
 
 /// Whether `DateTruncTs` or `ExtractTs` carries a supported constant unit and
@@ -265,7 +260,11 @@ fn temporal_ts_args_exact(
   eval_policy: EvalPolicy,
   arg_range: Range<u32>,
 ) -> bool {
-  if arg_li.len() != 2 || arg_li.get(1).is_none_or(|info| info.kind != Some(SqlType::Timestamp)) {
+  if arg_li.len() != 2
+    || arg_li
+      .get(1)
+      .is_none_or(|info| info.kind != Some(SqlType::Timestamp))
+  {
     return false;
   }
   let Some(arg_id_li) = ir.arg_slice(arg_range) else {
@@ -541,10 +540,7 @@ fn capture_group_mandatory(pattern: &str) -> bool {
   let Some(capture) = capture_index else {
     return false;
   };
-  if capture >= group_li.len()
-    || group_li[capture].noncapturing
-    || group_li[capture].optional
-  {
+  if capture >= group_li.len() || group_li[capture].noncapturing || group_li[capture].optional {
     return false;
   }
   let mut parent = group_li[capture].parent;

@@ -90,7 +90,10 @@ async fn k06_cold_get_coalesces_tail_to_two_origin_reads_and_warm_zero() {
 
   obj.clear_reads();
   let got = lsm.get(b"row:00042").await.unwrap();
-  assert_eq!(got.as_deref(), Some(b"value-00042-padding-0123456789".as_slice()));
+  assert_eq!(
+    got.as_deref(),
+    Some(b"value-00042-padding-0123456789".as_slice())
+  );
 
   let cold_reads = obj.reads();
   assert_eq!(
@@ -186,7 +189,8 @@ async fn k07_streaming_scan_bidirectional_exactness_and_tombstone_collapse() {
   lsm.flush().await.unwrap();
 
   // Batch 3 (active MemTable): resurrect k:0025 and delete k:0042
-  lsm.put(b"k:0025".to_vec(), b"v3:resurrected".to_vec())
+  lsm
+    .put(b"k:0025".to_vec(), b"v3:resurrected".to_vec())
     .await
     .unwrap();
   oracle.insert(b"k:0025".to_vec(), b"v3:resurrected".to_vec());

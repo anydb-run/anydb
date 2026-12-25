@@ -13,6 +13,7 @@ mod server_shard;
 #[cfg(feature = "server")]
 mod server_shard_ops;
 mod txn_coord;
+mod util;
 
 pub use client::KvRpcClient;
 pub use proto::{
@@ -22,18 +23,19 @@ pub use proto::{
   IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq,
   KvGetResp, KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq,
   KvScanResp, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
-  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp,
-  KvTxnPrepareItem, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, LOCK_MODE_EXCLUSIVE,
-  LOCK_MODE_SHARED, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, M_DELETE, M_GET, M_POLL_CDC, M_PUT,
-  M_QUERY_IDEM, M_SCAN, M_TXN_ABORT, M_TXN_COMMIT, M_TXN_DELETE_RANGE, M_TXN_GET, M_TXN_LOCK,
-  M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
-  TXN_DECISION_ABORTED, TXN_DECISION_COMMITTED, TXN_DECISION_NONE, TXN_DECISION_PENDING,
-  TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED, TXN_SCAN_OK, TXN_STATUS_ABORTED,
-  TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN, decode_err, encode_err,
-  map_kv_to_rpc_err,
+  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareItem,
+  KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
+  KvTxnUnlockPessReq, KvTxnUnlockReq, LOCK_MODE_EXCLUSIVE, LOCK_MODE_SHARED, LOCK_WAIT_BLOCK,
+  LOCK_WAIT_NO_WAIT, M_DELETE, M_GET, M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_SCAN, M_TXN_ABORT,
+  M_TXN_COMMIT, M_TXN_DELETE_RANGE, M_TXN_GET, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS,
+  M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV, TXN_DECISION_ABORTED, TXN_DECISION_COMMITTED,
+  TXN_DECISION_NONE, TXN_DECISION_PENDING, TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED,
+  TXN_SCAN_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN,
+  decode_err, encode_err, map_kv_to_rpc_err,
 };
-pub use proto_cdc::{CDC_OP_DELETE, CDC_OP_PUT, KvCdcEvent, KvPollCdcReq, KvPollCdcResp, merge_cdc_pages};
+pub use proto_cdc::{
+  CDC_OP_DELETE, CDC_OP_PUT, KvCdcEvent, KvPollCdcReq, KvPollCdcResp, merge_cdc_pages,
+};
 pub use server::{KvLocalStore, KvRpcHandler, KvRpcServer};
 #[cfg(feature = "server")]
 pub use server_shard::ShardKvStore;

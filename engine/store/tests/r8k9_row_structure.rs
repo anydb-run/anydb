@@ -15,7 +15,10 @@ use anydb_tuple::{RowKeyAad, RowV2};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn test_aad() -> RowKeyAad<'static> {
-  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+  RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  )
 }
 
 fn table_meta() -> TableMeta {

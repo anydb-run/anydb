@@ -621,10 +621,12 @@ fn is_auto_conflict(err: &AutoIdErr) -> bool {
 
 /// Sleeps one shared fully-jittered retry delay under the statement budget.
 async fn backoff(attempt: u32, budget: TimeoutBudget) -> Result<()> {
-  cas_backoff_wait(attempt, budget).await.map_err(|err| match err {
-    BaseError::Timeout(kind) => AutoIdErr::Timeout(kind),
-    other => AutoIdErr::Kv(KvErr::Internal(other.to_string().into_boxed_str())),
-  })
+  cas_backoff_wait(attempt, budget)
+    .await
+    .map_err(|err| match err {
+      BaseError::Timeout(kind) => AutoIdErr::Timeout(kind),
+      other => AutoIdErr::Kv(KvErr::Internal(other.to_string().into_boxed_str())),
+    })
 }
 
 /// Decodes one fixed-width big-endian watermark, rejecting trailing bytes.

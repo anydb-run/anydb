@@ -7,9 +7,9 @@ use core::{
 
 use anydb_spi_kv::{CdcCursor, CommitRes};
 use anydb_spi_rel::{
-  CdcBuf, Handle, IdRange, KeyBuilder, PutMode, RelErr, RelKey, RelResult, RelRow, RelScan,
-  RelTxn, RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes, RowOp, RowRange, SchemaFence,
-  ShardKey, decode_static_row_with, static_get, static_put,
+  CdcBuf, Handle, IdRange, KeyBuilder, PutMode, RelErr, RelKey, RelResult, RelRow, RelScan, RelTxn,
+  RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes, RowOp, RowRange, SchemaFence, ShardKey,
+  decode_static_row_with, static_get, static_put,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, DecodedRow, IndexId, RowScratch, SchemaId, SchemaVer,
@@ -194,7 +194,11 @@ impl RelTxn for CountingTxn {
   ) -> RelResult<Option<RowBuf>> {
     self.get_cnt.set(self.get_cnt.get() + 1);
     match &self.stored {
-      Some(val) => Ok(Some(RowBuf::from_part(shard.as_slice(), handle.as_slice(), val)?)),
+      Some(val) => Ok(Some(RowBuf::from_part(
+        shard.as_slice(),
+        handle.as_slice(),
+        val,
+      )?)),
       None => Ok(None),
     }
   }
@@ -298,8 +302,12 @@ fn if84_cdc_buf_pure_plan_and_atomic_push() {
   let mut cdc = CdcBuf::new();
   cdc.set_commit_ts(CommitTs::from_part(10, 1));
   cdc.set_next_cursor(CdcCursor::new(CdcCursor::ZERO.commit_ts, 2));
-  cdc.push_row_put(TableId::new(1), b"s", b"h1", b"v1").expect("row put");
-  cdc.push_row_delete(TableId::new(1), b"s", b"h2").expect("row del");
+  cdc
+    .push_row_put(TableId::new(1), b"s", b"h1", b"v1")
+    .expect("row put");
+  cdc
+    .push_row_delete(TableId::new(1), b"s", b"h2")
+    .expect("row del");
   cdc
     .push_index_put(TableId::new(1), IndexId::new(2), b"k1", b"h1", b"v1")
     .expect("idx put");
@@ -382,7 +390,9 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
     payload: vec![9; 8],
   };
   let mut raw = Vec::new();
-  fixed.encode(&mut RowBuilder::new(&mut raw)).expect("encode");
+  fixed
+    .encode(&mut RowBuilder::new(&mut raw))
+    .expect("encode");
   let mut scratch = RowScratch::new();
   let _ = decode_static_row_with::<SampleRow>(&raw, &mut scratch).expect("warmup");
   let cap_after_warmup = scratch.capacity();

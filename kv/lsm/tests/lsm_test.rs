@@ -190,7 +190,10 @@ async fn scan_prefix_upper_bound_and_tombstone_pruning() {
 
   lsm.put(b"a/3".to_vec(), b"v3".to_vec()).await.unwrap();
   lsm.delete(b"a/2".to_vec()).await.unwrap();
-  lsm.put(b"\xff\xffa".to_vec(), b"vf".to_vec()).await.unwrap();
+  lsm
+    .put(b"\xff\xffa".to_vec(), b"vf".to_vec())
+    .await
+    .unwrap();
   lsm.flush().await.unwrap();
 
   assert_eq!(
@@ -202,7 +205,10 @@ async fn scan_prefix_upper_bound_and_tombstone_pruning() {
   let p_a = lsm.scan_prefix(b"a/", false, 10).await.unwrap();
   assert_eq!(
     p_a,
-    vec![(b"a/1".to_vec(), b"v1".to_vec()), (b"a/3".to_vec(), b"v3".to_vec())]
+    vec![
+      (b"a/1".to_vec(), b"v1".to_vec()),
+      (b"a/3".to_vec(), b"v3".to_vec())
+    ]
   );
   let p_a_rev = lsm.scan_prefix(b"a/", true, 1).await.unwrap();
   assert_eq!(p_a_rev, vec![(b"a/3".to_vec(), b"v3".to_vec())]);

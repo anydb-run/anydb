@@ -33,10 +33,20 @@ fn happy_path_cron_issue_dispatch_server_and_aliyun() {
   let demo = OpsCertDemo::new(start_sec).unwrap();
   let dom_id = demo.add_domain("example.com", "cloudflare", "env://CF_DNS_TOKEN");
   demo
-    .add_target(dom_id, TargetKind::ServerTcp, "edge.example.com:8443", "env://EDGE_KEY")
+    .add_target(
+      dom_id,
+      TargetKind::ServerTcp,
+      "edge.example.com:8443",
+      "env://EDGE_KEY",
+    )
     .unwrap();
   demo
-    .add_target(dom_id, TargetKind::AliyunOssCdn, "cdn.example.com", "env://ALIYUN_CRED")
+    .add_target(
+      dom_id,
+      TargetKind::AliyunOssCdn,
+      "cdn.example.com",
+      "env://ALIYUN_CRED",
+    )
     .unwrap();
 
   // First minute boundary fires cron job `/ops/cert/scan`.
@@ -71,7 +81,12 @@ fn happy_path_cron_issue_dispatch_server_and_aliyun() {
   let log = demo.ext_log();
   assert_eq!(
     log.acme_call_li,
-    vec!["/acme/order", "/acme/challenge", "/acme/finalize", "/acme/cert"]
+    vec![
+      "/acme/order",
+      "/acme/challenge",
+      "/acme/finalize",
+      "/acme/cert"
+    ]
   );
   assert_eq!(log.tcp_push_li.len(), 1);
   assert_eq!(log.tcp_push_li[0].0, "edge.example.com");
@@ -79,7 +94,10 @@ fn happy_path_cron_issue_dispatch_server_and_aliyun() {
   assert!(log.tcp_push_li[0].2);
   assert_eq!(log.aliyun_call_li.len(), 2);
   assert_eq!(log.aliyun_call_li[0].0, "/aliyun/cdn/bind");
-  assert!(log.aliyun_call_li[0].2, "HMAC-SHA256 signature must be 64 hex chars");
+  assert!(
+    log.aliyun_call_li[0].2,
+    "HMAC-SHA256 signature must be 64 hex chars"
+  );
   assert_eq!(log.aliyun_call_li[1].0, "/aliyun/cdn/clean");
   assert!(log.webhook_li.is_empty());
 }
@@ -93,7 +111,12 @@ fn fault_injection_backoff_retry_err_log_and_alert_webhook() {
     .add_target(dom_id, TargetKind::ServerTcp, "10.0.0.1:9443", "env://EDGE")
     .unwrap();
   let ali_id = demo
-    .add_target(dom_id, TargetKind::AliyunOssCdn, "cdn.fault.example.com", "env://ALI")
+    .add_target(
+      dom_id,
+      TargetKind::AliyunOssCdn,
+      "cdn.fault.example.com",
+      "env://ALI",
+    )
     .unwrap();
 
   // Inject 1 transient TCP failure and persistent Aliyun failure.
@@ -114,14 +137,22 @@ fn fault_injection_backoff_retry_err_log_and_alert_webhook() {
   now_ms += 2_000;
   let d2 = demo.dispatch_triggers(now_ms).unwrap();
   assert_eq!(d2.retried, 1);
-  let tcp_job = demo.push_job_li().into_iter().find(|j| j.target_id == tcp_id).unwrap();
+  let tcp_job = demo
+    .push_job_li()
+    .into_iter()
+    .find(|j| j.target_id == tcp_id)
+    .unwrap();
   assert_eq!(tcp_job.state, PushJobState::Done as i64);
 
   // Attempt 3: TCP skipped; Aliyun exhausts retries -> writes ops.err_log + stages alert trigger.
   now_ms += 4_000;
   let d3 = demo.dispatch_triggers(now_ms).unwrap();
   assert_eq!(d3.terminal_failed, 1);
-  let ali_job = demo.push_job_li().into_iter().find(|j| j.target_id == ali_id).unwrap();
+  let ali_job = demo
+    .push_job_li()
+    .into_iter()
+    .find(|j| j.target_id == ali_id)
+    .unwrap();
   assert_eq!(ali_job.state, PushJobState::Backoff as i64);
   assert_eq!(ali_job.retry, 3);
 

@@ -3,9 +3,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjData, ObjErr,
-  ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass,
-  StreamGetReq, StreamPutInit,
+  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::yield_now;
@@ -15,7 +14,10 @@ use crate::{
     DecommissionReport, PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint, RebalanceStats,
   },
   error::{HealErr, HealResult},
-  switch::{ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches},
+  switch::{
+    ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches,
+    verify_dst_stream_matches,
+  },
 };
 
 struct HeadCheckedSrc<'a, S>(&'a S);
@@ -90,37 +92,110 @@ async fn verify_dst_matches<D: ObjStore>(
   Ok(Some(dst_meta))
 }
 
-async fn verify_dst_stream_matches<D: ObjStore + ObjStreamStore>(
-  dst: &D,
-  key: &ObjKey,
-  expected_size: u64,
-  expected_checksum: Checksum,
-  chunk_byte: usize,
-) -> HealResult<Option<ObjMeta>> {
-  let dst_meta = match dst.head(key).await {
-    Ok(meta) => meta,
-    Err(ObjErr::NotFound) => return Ok(None),
-    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-  };
-  if dst_meta.size_byte != expected_size || dst_meta.checksum != expected_checksum {
-    return Ok(None);
+async fn recover_committed_switch<S: ConditionalDeleteStore>(
+  src: &S,
+  pinned: &ObjMeta,
+  committed: &SwitchCommit,
+  dst_matched: bool,
+  ckpt: &mut RebalanceCheckpoint,
+  stats: &mut RebalanceStats,
+) -> HealResult<()> {
+  if committed.size_byte != pinned.size_byte
+    || committed.checksum != pinned.checksum
+    || !dst_matched
+  {
+    return Err(HealErr::Switch(Box::from(
+      "committed switch destination failed digest verification",
+    )));
   }
-  let mut req = StreamGetReq::new(key.clone());
-  req.chunk_byte = chunk_byte;
-  let mut hasher = ChecksumHasher::new(expected_checksum.alg);
-  let mut seen = 0_u64;
-  dst
-    .get_stream(req, |chunk| {
-      seen = seen.saturating_add(chunk.len() as u64);
-      hasher.update(&chunk);
-      async { Ok(()) }
-    })
+  let deleted = src
+    .delete_if_match(&pinned.key, pinned)
     .await
     .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-  if seen != expected_size || hasher.finalize() != expected_checksum {
-    return Ok(None);
+  if deleted {
+    stats.cleaned_up += 1;
+    ckpt
+      .seen_generations
+      .insert((pinned.key.as_str().into(), pinned.version));
+  } else {
+    stats.skipped += 1;
+    stats.version_conflicts += 1;
   }
-  Ok(Some(dst_meta))
+  Ok(())
+}
+
+async fn commit_and_delete_pinned<S: ConditionalDeleteStore, C: LocatorSwitch>(
+  src: &S,
+  switch: &C,
+  pinned: &ObjMeta,
+  dst_version: u64,
+  ckpt: &mut RebalanceCheckpoint,
+  stats: &mut RebalanceStats,
+) -> HealResult<()> {
+  let pre_switch = match src.head(&pinned.key).await {
+    Ok(meta) => meta,
+    Err(ObjErr::NotFound) => {
+      stats.skipped += 1;
+      stats.version_conflicts += 1;
+      return Ok(());
+    }
+    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+  };
+  if !meta_matches(pinned, &pre_switch) {
+    stats.skipped += 1;
+    stats.version_conflicts += 1;
+    return Ok(());
+  }
+
+  let commit = SwitchCommit {
+    key: pinned.key.clone(),
+    src_version: pinned.version,
+    src_epoch: pinned.epoch,
+    dst_version,
+    size_byte: pinned.size_byte,
+    checksum: pinned.checksum,
+  };
+  switch.commit_switch(&commit).await?;
+
+  let deleted = src
+    .delete_if_match(&pinned.key, pinned)
+    .await
+    .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+  if deleted {
+    stats.migrated += 1;
+    stats.bytes_moved = stats.bytes_moved.saturating_add(pinned.size_byte);
+    ckpt
+      .seen_generations
+      .insert((pinned.key.as_str().into(), pinned.version));
+  } else {
+    stats.skipped += 1;
+    stats.version_conflicts += 1;
+  }
+  Ok(())
+}
+
+fn finish_batch(
+  ckpt: &mut RebalanceCheckpoint,
+  stats: RebalanceStats,
+  stopped_early: bool,
+  last_cursor: Option<ListCursor>,
+  page_next_cursor: Option<ListCursor>,
+  page_truncated: bool,
+) {
+  ckpt.batch_cnt += 1;
+  ckpt.total.migrated += stats.migrated;
+  ckpt.total.skipped += stats.skipped;
+  ckpt.total.conflicts += stats.conflicts;
+  ckpt.total.version_conflicts += stats.version_conflicts;
+  ckpt.total.cleaned_up += stats.cleaned_up;
+  ckpt.total.bytes_moved = ckpt.total.bytes_moved.saturating_add(stats.bytes_moved);
+  if stopped_early {
+    ckpt.next_cursor = last_cursor;
+    ckpt.completed = false;
+  } else {
+    ckpt.next_cursor = page_next_cursor;
+    ckpt.completed = !page_truncated;
+  }
 }
 
 /// Gradually migrates cold objects with full digest checks, cursor resumption,
@@ -243,27 +318,10 @@ impl PoolRebalancer {
 
       // Recovery path: switch already committed for this exact source version.
       if let Some(committed) = switch.lookup_commit(&pinned.key, pinned.version).await? {
-        if committed.size_byte != pinned.size_byte
-          || committed.checksum != pinned.checksum
-          || verify_dst_matches(dst, &pinned.key, &data, src_crc32c)
-            .await?
-            .is_none()
-        {
-          return Err(HealErr::Switch(Box::from(
-            "committed switch destination failed digest verification",
-          )));
-        }
-        let deleted = src
-          .delete_if_match(&pinned.key, &pinned)
-          .await
-          .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-        if deleted {
-          stats.cleaned_up += 1;
-          ckpt.seen_generations.insert((pinned.key.as_str().into(), pinned.version));
-        } else {
-          stats.skipped += 1;
-          stats.version_conflicts += 1;
-        }
+        let dst_ok = verify_dst_matches(dst, &pinned.key, &data, src_crc32c)
+          .await?
+          .is_some();
+        recover_committed_switch(src, &pinned, &committed, dst_ok, ckpt, &mut stats).await?;
         last_cursor = Some(ListCursor::new(pinned.key.as_str()));
         yield_now().await;
         continue;
@@ -303,63 +361,20 @@ impl PoolRebalancer {
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
       };
 
-      let pre_switch = match src.head(&pinned.key).await {
-        Ok(m) => m,
-        Err(ObjErr::NotFound) => {
-          stats.skipped += 1;
-          stats.version_conflicts += 1;
-          last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-          continue;
-        }
-        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-      };
-      if !meta_matches(&pinned, &pre_switch) {
-        stats.skipped += 1;
-        stats.version_conflicts += 1;
-        last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-        continue;
-      }
-
-      let commit = SwitchCommit {
-        key: pinned.key.clone(),
-        src_version: pinned.version,
-        src_epoch: pinned.epoch,
-        dst_version: verified_dst.version,
-        size_byte: pinned.size_byte,
-        checksum: pinned.checksum,
-      };
-      switch.commit_switch(&commit).await?;
-
-      let deleted = src
-        .delete_if_match(&pinned.key, &pinned)
-        .await
-        .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-      if deleted {
-        stats.migrated += 1;
-        stats.bytes_moved = stats.bytes_moved.saturating_add(pinned.size_byte);
-        ckpt.seen_generations.insert((pinned.key.as_str().into(), pinned.version));
-      } else {
-        stats.skipped += 1;
-        stats.version_conflicts += 1;
-      }
+      commit_and_delete_pinned(src, switch, &pinned, verified_dst.version, ckpt, &mut stats)
+        .await?;
       last_cursor = Some(ListCursor::new(pinned.key.as_str()));
       yield_now().await;
     }
 
-    ckpt.batch_cnt += 1;
-    ckpt.total.migrated += stats.migrated;
-    ckpt.total.skipped += stats.skipped;
-    ckpt.total.conflicts += stats.conflicts;
-    ckpt.total.version_conflicts += stats.version_conflicts;
-    ckpt.total.cleaned_up += stats.cleaned_up;
-    ckpt.total.bytes_moved = ckpt.total.bytes_moved.saturating_add(stats.bytes_moved);
-    if stopped_early {
-      ckpt.next_cursor = last_cursor;
-      ckpt.completed = false;
-    } else {
-      ckpt.next_cursor = page.next_cursor;
-      ckpt.completed = !page.truncated;
-    }
+    finish_batch(
+      ckpt,
+      stats,
+      stopped_early,
+      last_cursor,
+      page.next_cursor,
+      page.truncated,
+    );
     Ok(stats)
   }
 
@@ -404,9 +419,17 @@ impl PoolRebalancer {
     let mut stopped_early = false;
 
     for listed in page.item_li {
-      if stats.migrated >= self.cfg.max_obj_per_pass {
+      if stats.migrated >= self.cfg.max_obj_per_pass
+        || (stats.migrated > 0
+          && stats.bytes_moved.saturating_add(listed.size_byte) > self.cfg.max_byte_per_pass)
+      {
         stopped_early = true;
         break;
+      }
+      let gen_key: (Box<str>, u64) = (listed.key.as_str().into(), listed.version);
+      if ckpt.seen_generations.contains(&gen_key) {
+        last_cursor = Some(ListCursor::new(listed.key.as_str()));
+        continue;
       }
       let pinned = match src.head(&listed.key).await {
         Ok(m) => m,
@@ -418,32 +441,16 @@ impl PoolRebalancer {
       };
 
       if let Some(committed) = switch.lookup_commit(&pinned.key, pinned.version).await? {
-        if committed.size_byte != pinned.size_byte
-          || committed.checksum != pinned.checksum
-          || verify_dst_stream_matches(
-            dst,
-            &pinned.key,
-            pinned.size_byte,
-            pinned.checksum,
-            step_chunk,
-          )
-          .await?
-          .is_none()
-        {
-          return Err(HealErr::Switch(Box::from(
-            "committed switch destination failed stream digest verification",
-          )));
-        }
-        let deleted = src
-          .delete_if_match(&pinned.key, &pinned)
-          .await
-          .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-        if deleted {
-          stats.cleaned_up += 1;
-        } else {
-          stats.skipped += 1;
-          stats.version_conflicts += 1;
-        }
+        let dst_ok = verify_dst_stream_matches(
+          dst,
+          &pinned.key,
+          pinned.size_byte,
+          pinned.checksum,
+          step_chunk,
+        )
+        .await?
+        .is_some();
+        recover_committed_switch(src, &pinned, &committed, dst_ok, ckpt, &mut stats).await?;
         last_cursor = Some(ListCursor::new(pinned.key.as_str()));
         continue;
       }
@@ -457,7 +464,10 @@ impl PoolRebalancer {
       init.chunk_byte = step_chunk;
       init.checksum_alg = pinned.checksum.alg;
 
-      let state = Rc::new(RefCell::new((0_u64, ChecksumHasher::new(pinned.checksum.alg))));
+      let state = Rc::new(RefCell::new((
+        0_u64,
+        ChecksumHasher::new(pinned.checksum.alg),
+      )));
       let key_ref = pinned.key.clone();
       let total = pinned.size_byte;
       let put_res = dst
@@ -537,62 +547,19 @@ impl PoolRebalancer {
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
       };
 
-      let pre_switch = match src.head(&pinned.key).await {
-        Ok(m) => m,
-        Err(ObjErr::NotFound) => {
-          stats.skipped += 1;
-          stats.version_conflicts += 1;
-          last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-          continue;
-        }
-        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-      };
-      if !meta_matches(&pinned, &pre_switch) {
-        stats.skipped += 1;
-        stats.version_conflicts += 1;
-        last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-        continue;
-      }
-
-      switch
-        .commit_switch(&SwitchCommit {
-          key: pinned.key.clone(),
-          src_version: pinned.version,
-          src_epoch: pinned.epoch,
-          dst_version: verified_dst.version,
-          size_byte: pinned.size_byte,
-          checksum: pinned.checksum,
-        })
+      commit_and_delete_pinned(src, switch, &pinned, verified_dst.version, ckpt, &mut stats)
         .await?;
-
-      let deleted = src
-        .delete_if_match(&pinned.key, &pinned)
-        .await
-        .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-      if deleted {
-        stats.migrated += 1;
-        stats.bytes_moved = stats.bytes_moved.saturating_add(pinned.size_byte);
-      } else {
-        stats.skipped += 1;
-        stats.version_conflicts += 1;
-      }
       last_cursor = Some(ListCursor::new(pinned.key.as_str()));
     }
 
-    ckpt.batch_cnt += 1;
-    ckpt.total.migrated += stats.migrated;
-    ckpt.total.skipped += stats.skipped;
-    ckpt.total.conflicts += stats.conflicts;
-    ckpt.total.version_conflicts += stats.version_conflicts;
-    ckpt.total.cleaned_up += stats.cleaned_up;
-    ckpt.total.bytes_moved = ckpt.total.bytes_moved.saturating_add(stats.bytes_moved);
-    if stopped_early {
-      ckpt.next_cursor = last_cursor;
-      ckpt.completed = false;
-    } else {
-      ckpt.next_cursor = page.next_cursor;
-      ckpt.completed = !page.truncated;
-    }
+    finish_batch(
+      ckpt,
+      stats,
+      stopped_early,
+      last_cursor,
+      page.next_cursor,
+      page.truncated,
+    );
     Ok(stats)
   }
 
@@ -617,12 +584,16 @@ impl PoolRebalancer {
       stream_chunk_byte: (self.cfg.max_byte_per_pass as usize).clamp(4096, 1024 * 1024),
       ..RebalanceCheckpoint::default()
     };
+    let mut sweep_progress = 0_usize;
 
     loop {
-      let _ = self
+      let pass_stats = self
         .rebalance_stream_resumable(src, dst, switch, prefix, &mut ckpt)
         .await?;
-      if ckpt.completed {
+      sweep_progress = sweep_progress.saturating_add(pass_stats.migrated + pass_stats.cleaned_up);
+
+      let sweep_done = ckpt.completed;
+      if sweep_done {
         let probe = src
           .list_page(&ListPageReq::prefix(prefix, 1))
           .await
@@ -630,21 +601,17 @@ impl PoolRebalancer {
         if probe.item_li.is_empty() {
           break;
         }
-        // New sweep pass if residual objects remain under prefix.
+        if sweep_progress == 0 {
+          return Err(HealErr::Switch(Box::from(if ckpt.total.conflicts > 0 {
+            "decommission aborted: destination digest conflicts remain on source pool"
+          } else {
+            "decommission aborted: no migration progress across full sweep"
+          })));
+        }
+        // New sweep pass if residual objects remain after forward progress.
         ckpt.next_cursor = None;
         ckpt.completed = false;
-      }
-      // Check bounded progress guard when zero objects were moved or cleaned in a non-empty pass.
-      if ckpt.total.conflicts > 0 {
-        let remaining = src
-          .list_page(&ListPageReq::prefix(prefix, 1))
-          .await
-          .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-        if !remaining.item_li.is_empty() && ckpt.completed {
-          return Err(HealErr::Switch(Box::from(
-            "decommission aborted: destination digest conflicts remain on source pool",
-          )));
-        }
+        sweep_progress = 0;
       }
     }
 
@@ -668,6 +635,3 @@ impl PoolRebalancer {
     })
   }
 }
-
-/// Ensures `ChecksumAlg` stays imported even when only used via `ChecksumHasher`.
-const _: ChecksumAlg = ChecksumAlg::Crc32c;

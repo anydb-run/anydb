@@ -59,7 +59,10 @@ impl ObjStore for RecordingDrive {
   }
 }
 
-fn make_cluster() -> (PoolCluster<RecordingDrive, MemObjStore>, Vec<RecordingDrive>) {
+fn make_cluster() -> (
+  PoolCluster<RecordingDrive, MemObjStore>,
+  Vec<RecordingDrive>,
+) {
   let profile = EcProfile::new(4, 2, 256).unwrap();
   let drives: Vec<RecordingDrive> = (0..6).map(|_| RecordingDrive::new()).collect();
   let drive_li = drives
@@ -107,8 +110,16 @@ async fn o14_chunked_compress_crc_ec_and_targeted_range_read() {
   assert_eq!(meta.checksum.value, crc32c(&payload));
 
   // Verify shards on disk were stored as Raw without double compression.
-  let c0_shard = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", meta.version, key.as_str())).unwrap();
-  assert_eq!(drives[0].head(&c0_shard).await.unwrap().codec, CodecKind::Raw);
+  let c0_shard = ObjKey::parse(&format!(
+    "p/1/s/0/v/{:016x}/o/{}/d/0",
+    meta.version,
+    key.as_str()
+  ))
+  .unwrap();
+  assert_eq!(
+    drives[0].head(&c0_shard).await.unwrap().codec,
+    CodecKind::Raw
+  );
   assert!(drives[0].head(&c0_shard).await.unwrap().size_byte < (DEFAULT_HOT_CHUNK_BYTE / 4) as u64);
 
   // Full object read matches byte-for-byte.
@@ -172,7 +183,12 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
     .unwrap();
   assert_eq!(m_jpg.codec, CodecKind::Raw);
   assert!(m_jpg.high_entropy_hint);
-  let jpg_shard = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", m_jpg.version, k_jpg.as_str())).unwrap();
+  let jpg_shard = ObjKey::parse(&format!(
+    "p/1/s/0/v/{:016x}/o/{}/d/0",
+    m_jpg.version,
+    k_jpg.as_str()
+  ))
+  .unwrap();
   assert!(drives[0].head(&jpg_shard).await.unwrap().high_entropy_hint);
 
   // 2. Silent bitrot inside a compressed shard must fail CRC32C BEFORE tier_codec decode.
@@ -187,7 +203,12 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
     .await
     .unwrap();
   assert_eq!(m_rot.codec, CodecKind::MzstdFrame);
-  let shard0_key = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", m_rot.version, k_rot.as_str())).unwrap();
+  let shard0_key = ObjKey::parse(&format!(
+    "p/1/s/0/v/{:016x}/o/{}/d/0",
+    m_rot.version,
+    k_rot.as_str()
+  ))
+  .unwrap();
   let mut s0 = drives[0].inner.get(&shard0_key).await.unwrap().data;
   s0[0] ^= 0x40;
   drives[0]

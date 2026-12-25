@@ -10,9 +10,7 @@ use anydb_mock_cluster::topo_conformance::{
 use anydb_spi_cluster::{
   DriverErr, NodeRoleMask, OverrideLease, OverrideTarget, RouteOverrideSpi, RouteSpi, TopoSpi,
 };
-use anydb_spi_type::{
-  DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId,
-};
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId};
 
 fn ep(id: NodeId) -> NodeEndpointSet {
   let oct = u8::try_from(id.0).unwrap_or(1);

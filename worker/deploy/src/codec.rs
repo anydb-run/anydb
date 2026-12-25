@@ -6,9 +6,7 @@ use anydb_spi_worker::WorkerChunkKind;
 use crc32c_simd::crc32c;
 use tier_codec::{CodecKind, LocalTierCodec, TierProfile};
 
-use crate::manifest::{
-  DeployErr, DeployResult, ENCODING_IDENTITY, ENCODING_LZ4, is_text_chunk,
-};
+use crate::manifest::{DeployErr, DeployResult, ENCODING_IDENTITY, ENCODING_LZ4, is_text_chunk};
 
 const FRAME_OVERHEAD: usize = 1 + 4 + 4;
 
@@ -25,7 +23,11 @@ fn with_codec<T>(f: impl FnOnce(&mut LocalTierCodec) -> DeployResult<T>) -> Depl
     if slot.is_none() {
       match LocalTierCodec::new() {
         Ok(codec) => *slot = Some(codec),
-        Err(err) => return Some(Err(DeployErr::Codec(format!("codec init failed: {err}").into()))),
+        Err(err) => {
+          return Some(Err(DeployErr::Codec(
+            format!("codec init failed: {err}").into(),
+          )));
+        }
       }
     }
     let codec = slot.as_mut()?;
@@ -47,8 +49,8 @@ pub fn encode_chunk(data: &[u8], kind: WorkerChunkKind) -> DeployResult<(Vec<u8>
   if !is_text_chunk(kind) || data.is_empty() {
     return Ok((data.to_vec(), String::from(ENCODING_IDENTITY)));
   }
-  let raw_len = u32::try_from(data.len())
-    .map_err(|_| DeployErr::Codec("chunk exceeds u32 length".into()))?;
+  let raw_len =
+    u32::try_from(data.len()).map_err(|_| DeployErr::Codec("chunk exceeds u32 length".into()))?;
   let frame = with_codec(|codec| {
     let encoded = codec
       .encode_ref(data, TierProfile::Hot, false)
@@ -61,8 +63,7 @@ pub fn encode_chunk(data: &[u8], kind: WorkerChunkKind) -> DeployResult<(Vec<u8>
     out.extend_from_slice(&sum.to_le_bytes());
     Ok(out)
   })?;
-  let saving_enough =
-    frame.len().saturating_mul(100) <= data.len().saturating_mul(90);
+  let saving_enough = frame.len().saturating_mul(100) <= data.len().saturating_mul(90);
   if saving_enough {
     Ok((frame, String::from(ENCODING_LZ4)))
   } else {
@@ -76,7 +77,9 @@ pub fn decode_chunk(raw: &[u8], encoding: &str) -> DeployResult<Vec<u8>> {
     "" | ENCODING_IDENTITY => Ok(raw.to_vec()),
     ENCODING_LZ4 => {
       if raw.len() < FRAME_OVERHEAD {
-        return Err(DeployErr::Codec("lz4 decode failed: truncated frame".into()));
+        return Err(DeployErr::Codec(
+          "lz4 decode failed: truncated frame".into(),
+        ));
       }
       let body_end = raw.len() - 4;
       let expected_crc = u32::from_le_bytes([
@@ -86,7 +89,9 @@ pub fn decode_chunk(raw: &[u8], encoding: &str) -> DeployResult<Vec<u8>> {
         raw[body_end + 3],
       ]);
       if crc32c(&raw[..body_end]) != expected_crc {
-        return Err(DeployErr::Codec("lz4 decode failed: crc32c mismatch".into()));
+        return Err(DeployErr::Codec(
+          "lz4 decode failed: crc32c mismatch".into(),
+        ));
       }
       let kind = CodecKind::from_tag(raw[0])
         .map_err(|err| DeployErr::Codec(format!("lz4 decode failed: {err}").into()))?;

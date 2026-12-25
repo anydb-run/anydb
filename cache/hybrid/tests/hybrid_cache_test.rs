@@ -12,7 +12,9 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult};
+use anydb_spi_cache::{
+  BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult,
+};
 use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::{Epoch, ShardId};
 use hio_buf::AlignedBuf;
@@ -103,7 +105,10 @@ impl ObjStore for CountingObjStore {
     self.inner.delete(key).await
   }
 
-  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> ObjResult<anydb_spi_obj::ListPage> {
     self.inner.list_page(req).await
   }
 
@@ -215,7 +220,10 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     );
 
     // Zero-copy memory hit serves without hitting disk or object store.
-    let mem_hit = cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap();
+    let mem_hit = cache
+      .get_or_load(blk, &*loader, CacheHint::Normal)
+      .await
+      .unwrap();
     assert_eq!(mem_hit.as_ptr(), b1.as_ptr());
     assert_eq!(cache.stats().mem_hit, 1);
     assert_eq!(counting.range_calls.borrow().len(), 1);
@@ -228,7 +236,10 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(8192);
     assert_eq!(
-      &*cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap(),
+      &*cache
+        .get_or_load(blk, &*loader, CacheHint::Normal)
+        .await
+        .unwrap(),
       expected
     );
     assert_eq!(cache.stats().disk_hit, 1);
@@ -261,7 +272,10 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     fs::write(&r0, raw).unwrap();
 
     assert_eq!(
-      &*cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap(),
+      &*cache
+        .get_or_load(blk, &*loader, CacheHint::Normal)
+        .await
+        .unwrap(),
       expected
     );
     assert_eq!(cache.stat().corrupt_cnt, 1);

@@ -467,7 +467,14 @@ fn timetz_array_operators_distinguish_offsets() -> Result<(), Error> {
   ];
   let func_arg_li = [ExprId(0), ExprId(1)];
   assert_eq!(
-    eval(&contains_node, &func_arg_li, ExprId(2), &array_li, EvalPolicy::PG)?.as_datum(),
+    eval(
+      &contains_node,
+      &func_arg_li,
+      ExprId(2),
+      &array_li,
+      EvalPolicy::PG
+    )?
+    .as_datum(),
     Datum::Bool(false)
   );
 

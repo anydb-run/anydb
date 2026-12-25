@@ -1,11 +1,6 @@
 //! Drive and logical pool slot routing wrappers for `ObjRpcHandler`.
 
-use std::{
-  cell::RefCell,
-  future::Future,
-  rc::Rc,
-  time::Duration,
-};
+use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,

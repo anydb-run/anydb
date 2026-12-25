@@ -8,6 +8,4 @@ mod plane;
 mod plane_spi;
 
 pub use adapter::MockEngineAdapter;
-pub use plane::{
-  GATE_CDC_HARD_CEILING_MS, GATE_CDC_TARGET_MS, MockEngineLookup, MockTenantPlane,
-};
+pub use plane::{GATE_CDC_HARD_CEILING_MS, GATE_CDC_TARGET_MS, MockEngineLookup, MockTenantPlane};

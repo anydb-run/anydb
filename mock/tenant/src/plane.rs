@@ -6,7 +6,9 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_spi_tenant::{
   AncestorPath, CapMask, ConnLease, CredentialPayload, Error, Result, SessionIdentity, TenantGate,
 };
-use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+use anydb_spi_type::{
+  DatabaseId, DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId,
+};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -289,10 +291,8 @@ impl PlaneState {
       .retain(|(tid, _), _| !target_set.contains(tid));
     self
       .grant_map
-      .retain(|(tid, _, _), _| !target_set.contains(tid));
-    self
-      .db_map
-      .retain(|(tid, _, _), _| !target_set.contains(tid));
+      .retain(|(tid, ..), _| !target_set.contains(tid));
+    self.db_map.retain(|(tid, ..), _| !target_set.contains(tid));
     self
       .active_lease_map
       .retain(|_, rec| !target_set.contains(&rec.tenant_id));
@@ -355,7 +355,10 @@ impl MockTenantPlane {
   /// Configures an optional maximum concurrent connection count for `tenant_id`.
   pub fn set_conn_limit(&self, tenant_id: TenantId, max_conn: Option<usize>) -> Result<()> {
     let mut state = self.state.borrow_mut();
-    let rec = state.tenant_map.get_mut(&tenant_id).ok_or(Error::NotFound)?;
+    let rec = state
+      .tenant_map
+      .get_mut(&tenant_id)
+      .ok_or(Error::NotFound)?;
     rec.max_conn = max_conn;
     Ok(())
   }
@@ -402,7 +405,10 @@ impl MockTenantPlane {
   /// Replaces the local policy gate of `tenant_id` (effective gate inherits ancestors).
   pub fn set_local_gate(&self, tenant_id: TenantId, gate: TenantGate) -> Result<()> {
     let mut state = self.state.borrow_mut();
-    let rec = state.tenant_map.get_mut(&tenant_id).ok_or(Error::NotFound)?;
+    let rec = state
+      .tenant_map
+      .get_mut(&tenant_id)
+      .ok_or(Error::NotFound)?;
     rec.local_gate = gate;
     Ok(())
   }
@@ -472,7 +478,12 @@ impl MockTenantPlane {
 
   /// Returns the immutable ancestor path for `tenant_id`, if registered.
   pub fn ancestor_path(&self, tenant_id: TenantId) -> Option<AncestorPath> {
-    self.state.borrow().tenant_map.get(&tenant_id).map(|r| r.path)
+    self
+      .state
+      .borrow()
+      .tenant_map
+      .get(&tenant_id)
+      .map(|r| r.path)
   }
 
   /// Registers a login principal inside `tenant_id`.

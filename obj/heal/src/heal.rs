@@ -1,16 +1,26 @@
 //! Bounded-window, concurrent, generation-deduplicated EC bitrot and missing-shard healer (`O08`).
 
 use core::{
+  cell::RefCell,
   future::{Future, poll_fn},
   pin::Pin,
   task::Poll,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+  collections::{BTreeSet, VecDeque},
+  rc::Rc,
+};
 
 use anydb_obj_ec::EcCodec;
-use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  ChecksumAlg, ChecksumHasher, CodecKind, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamPutInit,
+};
 
-use crate::error::{HealErr, HealResult};
+use crate::{
+  error::{HealErr, HealResult},
+  switch::verify_dst_stream_matches,
+};
 
 /// Budget limits applied per healing pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +94,13 @@ impl HealDeduplicator {
     self.order.push_back(entry.clone());
     self.seen.insert(entry);
     true
+  }
+
+  /// Returns `true` when `(key, gen_id)` has already completed healing in this window.
+  #[must_use]
+  pub fn contains(&self, key: &str, gen_id: u64) -> bool {
+    let entry: (Box<str>, u64) = (key.into(), gen_id);
+    self.seen.contains(&entry)
   }
 
   /// Number of tracked generations currently cached.
@@ -295,7 +312,11 @@ impl BitrotHealer {
 
   /// Verifies and reconstructs a large EC object in bounded stripe windows with
   /// concurrency capping (`max_inflight`), generation deduplication, and batch resumption.
-  pub async fn heal_object_windowed<S: ObjStore>(
+  ///
+  /// Reconstructed shards are durably streamed back to damaged drives via
+  /// [`ObjStreamStore::put_stream`] and verified before counters, cursors, or
+  /// `dedup` advance.
+  pub async fn heal_object_windowed<S: ObjStore + ObjStreamStore>(
     &self,
     req: &mut WindowHealReq<'_, S>,
     window_cfg: WindowHealCfg,
@@ -308,7 +329,7 @@ impl BitrotHealer {
     }
 
     let dedup_key = req.shard_key_li[0].as_str();
-    if !dedup.mark_if_new(dedup_key, req.generation) {
+    if dedup.contains(dedup_key, req.generation) {
       return Ok(HealStats {
         deduplicated: true,
         ..HealStats::default()
@@ -320,11 +341,33 @@ impl BitrotHealer {
     let total_stripes = req.orig_len.div_ceil(stripe_byte);
     let total_shard_len = total_stripes.saturating_mul(unit);
     let window_stripes = (window_cfg.stripe_window_byte as u64 / stripe_byte).max(1);
-    let window_shard_step = window_stripes.saturating_mul(unit);
+    let window_shard_step = window_stripes
+      .saturating_mul(unit)
+      .min(MAX_SMALL_OBJ_BYTE as u64)
+      .max(1);
+    let data_cnt = usize::from(profile.data_cnt);
 
     let mut stats = HealStats::default();
-    let mut off = req.resume_shard_off;
-    let data_cnt = usize::from(profile.data_cnt);
+    let mut bad_set = vec![false; total];
+
+    let head_res = join_bounded_window(
+      (0..total).map(|idx| req.drive_li[idx].head(&req.shard_key_li[idx])),
+      window_cfg.max_inflight,
+    )
+    .await;
+    for (idx, res) in head_res.into_iter().enumerate() {
+      match res {
+        Ok(meta) if meta.size_byte == total_shard_len => {}
+        Ok(_) | Err(ObjErr::Corrupt { .. } | ObjErr::NotFound) => {
+          bad_set[idx] = true;
+        }
+        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      }
+    }
+
+    let mut off = req.resume_shard_off.min(total_shard_len);
+    let mut clean_resume_off = off;
+    let mut any_bad_yet = bad_set.iter().any(|&b| b);
 
     while off < total_shard_len {
       let win_len = (total_shard_len - off).min(window_shard_step);
@@ -332,17 +375,6 @@ impl BitrotHealer {
         limit: u64::from(u32::MAX),
         actual: win_len,
       })?;
-      let stripe_start = off / unit;
-      let win_orig_max = req
-        .orig_len
-        .saturating_sub(stripe_start.saturating_mul(stripe_byte));
-      let win_orig_len = usize::try_from(
-        win_orig_max.min((win_len / unit).saturating_mul(stripe_byte)),
-      )
-      .map_err(|_| HealErr::Ec(Box::from("window length overflow")))?;
-
-      let mut bad_idx_li = Vec::new();
-      let mut window_shards: Vec<Option<Vec<u8>>> = vec![None; total];
       let read_res = join_bounded_window(
         (0..total).map(|idx| {
           req.drive_li[idx].range_read(
@@ -357,47 +389,239 @@ impl BitrotHealer {
       )
       .await;
 
+      let mut win_bad_cnt = 0_usize;
       for (idx, res) in read_res.into_iter().enumerate() {
         stats.scanned += 1;
-        match res {
-          Ok(bytes) => window_shards[idx] = Some(bytes),
-          Err(ObjErr::Corrupt { .. } | ObjErr::NotFound) => {
-            stats.corrupt_or_missing += 1;
-            bad_idx_li.push(idx);
-          }
+        let damaged = match res {
+          Ok(bytes) => bad_set[idx] || bytes.len() != win_len as usize,
+          Err(ObjErr::Corrupt { .. } | ObjErr::NotFound | ObjErr::InvalidRange) => true,
           Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+        };
+        if damaged {
+          bad_set[idx] = true;
+          win_bad_cnt += 1;
         }
       }
 
-      if !bad_idx_li.is_empty() {
-        if total - bad_idx_li.len() < data_cnt {
-          return Err(HealErr::Unrecoverable);
-        }
-        let add_bytes = (bad_idx_li.len() as u64).saturating_mul(win_len);
-        if stats.bytes_rebuilt.saturating_add(add_bytes) > window_cfg.max_byte_per_pass {
-          if stats.windows_processed == 0 {
-            return Err(HealErr::BudgetExceeded {
-              limit: window_cfg.max_byte_per_pass,
-              actual: add_bytes,
-            });
-          }
-          stats.paused_for_budget = true;
-          break;
-        }
-        self
-          .codec
-          .reconstruct_shards(&mut window_shards, win_orig_len)
-          .map_err(|e| HealErr::Ec(e.to_string().into()))?;
-        stats.rebuilt_shard += bad_idx_li.len();
-        stats.bytes_rebuilt = stats.bytes_rebuilt.saturating_add(add_bytes);
-        stats.rebuilt_obj = 1;
+      if total - win_bad_cnt < data_cnt {
+        return Err(HealErr::Unrecoverable);
       }
 
       stats.windows_processed += 1;
       off = off.saturating_add(win_len);
-      req.resume_shard_off = off;
+      if !any_bad_yet && win_bad_cnt == 0 {
+        clean_resume_off = off;
+      } else {
+        any_bad_yet = true;
+      }
+    }
+
+    let bad_idx_li: Vec<usize> = bad_set
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, &is_bad)| is_bad.then_some(idx))
+      .collect();
+    stats.corrupt_or_missing = bad_idx_li.len();
+
+    if bad_idx_li.is_empty() {
+      req.resume_shard_off = total_shard_len;
+      dedup.mark_if_new(dedup_key, req.generation);
+      return Ok(stats);
+    }
+
+    if total_shard_len > window_cfg.max_byte_per_pass {
+      req.resume_shard_off = clean_resume_off;
+      return Err(HealErr::BudgetExceeded {
+        limit: window_cfg.max_byte_per_pass,
+        actual: total_shard_len,
+      });
+    }
+
+    let fit_cnt = window_cfg
+      .max_byte_per_pass
+      .checked_div(total_shard_len)
+      .map_or(bad_idx_li.len(), |v| {
+        usize::try_from(v).unwrap_or(bad_idx_li.len())
+      });
+    let repair_cnt = fit_cnt.min(bad_idx_li.len());
+    let paused = repair_cnt < bad_idx_li.len();
+
+    for &target_idx in &bad_idx_li[..repair_cnt] {
+      self
+        .stream_rebuild_shard(
+          req,
+          target_idx,
+          total_shard_len,
+          window_shard_step,
+          window_cfg,
+        )
+        .await?;
+      stats.rebuilt_shard += 1;
+      stats.bytes_rebuilt = stats.bytes_rebuilt.saturating_add(total_shard_len);
+      stats.rebuilt_obj = 1;
+    }
+
+    if paused {
+      stats.paused_for_budget = true;
+      req.resume_shard_off = clean_resume_off;
+    } else {
+      req.resume_shard_off = total_shard_len;
+      dedup.mark_if_new(dedup_key, req.generation);
     }
 
     Ok(stats)
+  }
+
+  async fn stream_rebuild_shard<S: ObjStore + ObjStreamStore>(
+    &self,
+    req: &WindowHealReq<'_, S>,
+    target_idx: usize,
+    total_shard_len: u64,
+    window_shard_step: u64,
+    window_cfg: WindowHealCfg,
+  ) -> HealResult<()> {
+    let profile = self.codec.profile();
+    let total = profile.total_cnt();
+    let data_cnt = usize::from(profile.data_cnt);
+    let unit = profile.shard_stripe_byte() as u64;
+    let stripe_byte = u64::from(profile.stripe_byte);
+    let chunk_byte = usize::try_from(window_shard_step).unwrap_or(MAX_SMALL_OBJ_BYTE);
+    let max_inflight = window_cfg.max_inflight;
+
+    let mut init = StreamPutInit::new(
+      req.shard_key_li[target_idx].clone(),
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    );
+    init.chunk_byte = chunk_byte;
+    init.max_inflight = max_inflight.clamp(1, MAX_INFLIGHT_CHUNKS);
+    init.checksum_alg = ChecksumAlg::default();
+
+    let state = Rc::new(RefCell::new((
+      0_u64,
+      ChecksumHasher::new(init.checksum_alg),
+      None::<HealErr>,
+    )));
+
+    let put_res = req.drive_li[target_idx]
+      .put_stream(init, || {
+        let st = Rc::clone(&state);
+        async move {
+          let cur_off = st.borrow().0;
+          if cur_off >= total_shard_len {
+            return Ok(None);
+          }
+
+          let win_len = (total_shard_len - cur_off).min(window_shard_step);
+          let win_len_u32 = match u32::try_from(win_len) {
+            Ok(v) => v,
+            Err(_) => {
+              st.borrow_mut().2 = Some(HealErr::BudgetExceeded {
+                limit: u64::from(u32::MAX),
+                actual: win_len,
+              });
+              return Err(ObjErr::InvalidArg("shard window exceeds u32".into()));
+            }
+          };
+          let stripe_start = cur_off / unit;
+          let win_orig_max = req
+            .orig_len
+            .saturating_sub(stripe_start.saturating_mul(stripe_byte));
+          let win_orig_len =
+            match usize::try_from(win_orig_max.min((win_len / unit).saturating_mul(stripe_byte))) {
+              Ok(v) => v,
+              Err(_) => {
+                st.borrow_mut().2 = Some(HealErr::Ec(Box::from("window length overflow")));
+                return Err(ObjErr::InvalidArg("window length overflow".into()));
+              }
+            };
+
+          let read_indices: Vec<usize> = (0..total).filter(|&idx| idx != target_idx).collect();
+          let read_res = join_bounded_window(
+            read_indices.iter().map(|&idx| {
+              req.drive_li[idx].range_read(
+                &req.shard_key_li[idx],
+                RangeSpec {
+                  off: cur_off,
+                  len: win_len_u32,
+                },
+              )
+            }),
+            max_inflight,
+          )
+          .await;
+
+          let mut window_shards: Vec<Option<Vec<u8>>> = vec![None; total];
+          let mut healthy_cnt = 0_usize;
+          for (idx, res) in read_indices.into_iter().zip(read_res) {
+            match res {
+              Ok(bytes) if bytes.len() == win_len as usize => {
+                window_shards[idx] = Some(bytes);
+                healthy_cnt += 1;
+              }
+              Ok(_) | Err(ObjErr::Corrupt { .. } | ObjErr::NotFound | ObjErr::InvalidRange) => {}
+              Err(err) => return Err(err),
+            }
+          }
+
+          if healthy_cnt < data_cnt {
+            st.borrow_mut().2 = Some(HealErr::Unrecoverable);
+            return Err(ObjErr::NotFound);
+          }
+
+          if let Err(err) = self
+            .codec
+            .reconstruct_shards(&mut window_shards, win_orig_len)
+          {
+            st.borrow_mut().2 = Some(HealErr::Ec(err.to_string().into()));
+            return Err(ObjErr::InvalidArg("shard reconstruction failed".into()));
+          }
+
+          let Some(chunk) = window_shards[target_idx].take() else {
+            st.borrow_mut().2 = Some(HealErr::Ec(Box::from("reconstructed shard missing")));
+            return Err(ObjErr::NotFound);
+          };
+          {
+            let mut guard = st.borrow_mut();
+            guard.0 = cur_off.saturating_add(chunk.len() as u64);
+            guard.1.update(&chunk);
+          }
+          Ok(Some(chunk))
+        }
+      })
+      .await;
+
+    let dst_meta = match put_res {
+      Ok(meta) => meta,
+      Err(err) => {
+        if let Some(heal_err) = state.borrow_mut().2.take() {
+          return Err(heal_err);
+        }
+        return Err(HealErr::Obj(err.to_string().into()));
+      }
+    };
+
+    let expected_digest = state.borrow().1.clone().finalize();
+    if dst_meta.size_byte != total_shard_len || dst_meta.checksum != expected_digest {
+      return Err(HealErr::Obj(Box::from(
+        "rebuilt shard metadata or digest mismatch",
+      )));
+    }
+
+    if verify_dst_stream_matches(
+      &req.drive_li[target_idx],
+      &req.shard_key_li[target_idx],
+      total_shard_len,
+      expected_digest,
+      chunk_byte,
+    )
+    .await?
+    .is_none()
+    {
+      return Err(HealErr::Obj(Box::from(
+        "rebuilt shard readback verification failed",
+      )));
+    }
+
+    Ok(())
   }
 }

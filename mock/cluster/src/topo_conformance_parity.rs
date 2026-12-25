@@ -8,8 +8,8 @@ use anydb_spi_cluster::{
   RouteSpi, TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{
-  DeadlineMs, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask,
-  ShardId, TopoVer,
+  DeadlineMs, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, ShardId,
+  TopoVer,
 };
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {

@@ -59,10 +59,10 @@ impl TestCol {
       Self::Int8(v, _) => v.len(),
       Self::Float4(v, _) => v.len(),
       Self::Float8(v, _) => v.len(),
-      Self::Dec64(v, _, _) => v.len(),
-      Self::Dec128(v, _, _) => v.len(),
+      Self::Dec64(v, ..) => v.len(),
+      Self::Dec128(v, ..) => v.len(),
       Self::Date(v, _) => v.len(),
-      Self::Text(v, _, _, _) => v.len(),
+      Self::Text(v, ..) => v.len(),
     }
   }
 
@@ -88,7 +88,7 @@ impl TestCol {
       Self::Dec64(v, sc, _) => OwnedDatum::Numeric(SqlDecimal::small(i128::from(v[phys]), *sc)),
       Self::Dec128(v, sc, _) => OwnedDatum::Numeric(SqlDecimal::small(v[phys], *sc)),
       Self::Date(v, _) => OwnedDatum::Date(v[phys]),
-      Self::Text(v, _, _, _) => OwnedDatum::Text(v[phys].as_str().into()),
+      Self::Text(v, ..) => OwnedDatum::Text(v[phys].as_str().into()),
     }
   }
 }
@@ -308,7 +308,13 @@ fn batch_row_owned(col: &BatchCol, row: usize) -> OwnedDatum {
   }
 }
 
-fn scalar_eval(ir: &ExprIr<'_>, root: ExprId, view: &TestView, param_li: &[Datum<'_>], policy: EvalPolicy) -> Vec<OwnedDatum> {
+fn scalar_eval(
+  ir: &ExprIr<'_>,
+  root: ExprId,
+  view: &TestView,
+  param_li: &[Datum<'_>],
+  policy: EvalPolicy,
+) -> Vec<OwnedDatum> {
   let mut out = Vec::with_capacity(view.row_len());
   for row in 0..view.row_len() {
     let owned = view.row_owned_li(row);
@@ -445,7 +451,13 @@ fn q17_mixed_scale_decimal_filter_and_date_text_filters() {
     TestCol::text(vec![Some("MAIL"), Some("MAIL"), Some("SHIP"), Some("MAIL")]),
   ]);
   let dt_params = [Datum::Date(10000)];
-  let dt_expected = scalar_eval(&dt_ir, ExprId(6), &dt_view, &dt_params, EvalPolicy::default());
+  let dt_expected = scalar_eval(
+    &dt_ir,
+    ExprId(6),
+    &dt_view,
+    &dt_params,
+    EvalPolicy::default(),
+  );
   let mut scratch = BatchScratch::new();
   let dt_mask = eval_batch_mask_with_policy(
     &dt_ir,
@@ -458,7 +470,10 @@ fn q17_mixed_scale_decimal_filter_and_date_text_filters() {
   .expect("dt mask")
   .expect("dt vectorized");
   for (row, exp) in dt_expected.iter().enumerate() {
-    assert_eq!(null_at(&dt_mask, row), matches!(exp, OwnedDatum::Bool(true)));
+    assert_eq!(
+      null_at(&dt_mask, row),
+      matches!(exp, OwnedDatum::Bool(true))
+    );
   }
 }
 
@@ -481,9 +496,16 @@ fn extract_cast_neg_and_div_by_zero_null_parity() {
   )]);
   let expected = scalar_eval(&ir, ExprId(2), &view, &[], EvalPolicy::default());
   let mut scratch = BatchScratch::new();
-  let batch = eval_batch_tree(&ir, ExprId(2), &view, &[], EvalPolicy::default(), &mut scratch)
-    .expect("extract ok")
-    .expect("extract vectorized");
+  let batch = eval_batch_tree(
+    &ir,
+    ExprId(2),
+    &view,
+    &[],
+    EvalPolicy::default(),
+    &mut scratch,
+  )
+  .expect("extract ok")
+  .expect("extract vectorized");
   for (row, exp) in expected.iter().enumerate() {
     assert_eq!(batch_row_owned(&batch, row), *exp, "extract row {row}");
   }

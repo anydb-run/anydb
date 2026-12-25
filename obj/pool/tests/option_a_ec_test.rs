@@ -12,9 +12,7 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
 use anydb_obj_ec::EcProfile;
-use anydb_obj_pool::{
-  DriveSpec, PoolCfg, PoolCluster, PoolErr, host_interleaved_set,
-};
+use anydb_obj_pool::{DriveSpec, PoolCfg, PoolCluster, PoolErr, host_interleaved_set};
 use anydb_obj_server::{ObjRpcServer, PeerObjClient};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
@@ -199,16 +197,14 @@ async fn option_a_host_interleaved_3_plus_3_ec_over_multi_drive_servers() {
 
   let profile = EcProfile::new(3, 3, 3 * 4096).unwrap();
   let pool0 = PoolCfg::new(PoolId(0), profile, 100, vec![set0]);
-  let cluster = PoolCluster::open(
-    MemObjStore::new(),
-    Default::default(),
-    vec![pool0],
-  )
-  .await
-  .unwrap();
+  let cluster = PoolCluster::open(MemObjStore::new(), Default::default(), vec![pool0])
+    .await
+    .unwrap();
 
   let k1 = ObjKey::parse("ec/baseline-1").unwrap();
-  let payload1: Vec<u8> = (0..(24 * 1024)).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+  let payload1: Vec<u8> = (0..(24 * 1024))
+    .map(|i| ((i * 13 + 5) & 0xff) as u8)
+    .collect();
   cluster
     .put_ec(&k1, &payload1, PutCond::if_absent())
     .await
@@ -223,7 +219,9 @@ async fn option_a_host_interleaved_3_plus_3_ec_over_multi_drive_servers() {
   // Remaining 4/6 slots still satisfy both read quorum (3) and write quorum (4).
   assert_eq!(cluster.get(&k1).await.unwrap().data, payload1);
   let k2 = ObjKey::parse("ec/degraded-host-write").unwrap();
-  let payload2: Vec<u8> = (0..(18 * 1024)).map(|i| ((i * 7 + 9) & 0xff) as u8).collect();
+  let payload2: Vec<u8> = (0..(18 * 1024))
+    .map(|i| ((i * 7 + 9) & 0xff) as u8)
+    .collect();
   cluster
     .put_ec(&k2, &payload2, PutCond::if_absent())
     .await
@@ -257,7 +255,10 @@ async fn option_a_host_interleaved_3_plus_3_ec_over_multi_drive_servers() {
     .put_ec(&k3, b"recovered-write-quorum", PutCond::if_absent())
     .await
     .unwrap();
-  assert_eq!(cluster.get(&k3).await.unwrap().data, b"recovered-write-quorum");
+  assert_eq!(
+    cluster.get(&k3).await.unwrap().data,
+    b"recovered-write-quorum"
+  );
 }
 
 #[hio::test]
@@ -315,16 +316,14 @@ async fn option_a_host_interleaved_4_plus_2_ec_write_quorum_4() {
   let set0 = host_interleaved_set(SetId(0), host_drives).unwrap();
   let profile = EcProfile::new(4, 2, 4 * 4096).unwrap();
   let pool0 = PoolCfg::new(PoolId(0), profile, 100, vec![set0]);
-  let cluster = PoolCluster::open(
-    MemObjStore::new(),
-    Default::default(),
-    vec![pool0],
-  )
-  .await
-  .unwrap();
+  let cluster = PoolCluster::open(MemObjStore::new(), Default::default(), vec![pool0])
+    .await
+    .unwrap();
 
   let k1 = ObjKey::parse("ec42/baseline").unwrap();
-  let payload1: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 11 + 3) & 0xff) as u8).collect();
+  let payload1: Vec<u8> = (0..(32 * 1024))
+    .map(|i| ((i * 11 + 3) & 0xff) as u8)
+    .collect();
   cluster
     .put_ec(&k1, &payload1, PutCond::if_absent())
     .await
@@ -338,7 +337,9 @@ async fn option_a_host_interleaved_4_plus_2_ec_write_quorum_4() {
   assert_eq!(cluster.get(&k1).await.unwrap().data, payload1);
 
   let k2 = ObjKey::parse("ec42/degraded-quorum-4").unwrap();
-  let payload2: Vec<u8> = (0..(20 * 1024)).map(|i| ((i * 5 + 17) & 0xff) as u8).collect();
+  let payload2: Vec<u8> = (0..(20 * 1024))
+    .map(|i| ((i * 5 + 17) & 0xff) as u8)
+    .collect();
   cluster
     .put_ec(&k2, &payload2, PutCond::if_absent())
     .await

@@ -1,9 +1,8 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
-
-use anydb_spi_type::{Epoch, JobId, TenantId, TenantId as WorkerTenantId};
 use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, FnPath, WorkerBundle, WorkerChunk, WorkerErr,
   WorkerQuota, WorkerResult,
@@ -15,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
   codec::{decode_chunk, encode_chunk},
   manifest::{
-    BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, chunk_crc32_hex,
-    validate_version,
+    BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, chunk_crc32_hex, validate_version,
   },
 };
 
@@ -61,10 +59,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     manifest.validate()?;
     let mut data_map: HashMap<&str, &[u8]> = HashMap::new();
     for (path, bytes) in chunk_data_li {
-      if data_map
-        .insert(path.as_str(), bytes.as_slice())
-        .is_some()
-      {
+      if data_map.insert(path.as_str(), bytes.as_slice()).is_some() {
         return Err(DeployErr::ChunkMismatch(
           format!("duplicate payload for chunk `{path}`").into(),
         ));
@@ -143,7 +138,9 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     self.reconcile_crons(&manifest, now_sec).await?;
 
     // If a concurrent deploy advanced the pointer, converge crons to the current version.
-    if let Some(current) = self.load_current(manifest.tenant_id, &manifest.name).await?
+    if let Some(current) = self
+      .load_current(manifest.tenant_id, &manifest.name)
+      .await?
       && current.etag != manifest.etag
     {
       self.reconcile_crons(&current, now_sec).await?;
@@ -190,9 +187,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
     let mut current = self.load_current(tenant_id, name).await?;
     if let Some((_, etag)) = pending_li.last()
-      && let Ok(manifest) = self
-        .load_manifest_version(tenant_id, name, etag)
-        .await
+      && let Ok(manifest) = self.load_manifest_version(tenant_id, name, etag).await
       && current.as_ref().is_none_or(|cur| cur.etag != manifest.etag)
     {
       self
@@ -229,7 +224,9 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       sonic_rs::from_slice(&raw_ptr.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
     validate_version(&ptr.etag)?;
     Ok(Some(
-      self.load_manifest_version(tenant_id, name, &ptr.etag).await?,
+      self
+        .load_manifest_version(tenant_id, name, &ptr.etag)
+        .await?,
     ))
   }
 
@@ -274,9 +271,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     etag: &str,
   ) -> DeployResult<BundleManifest> {
     validate_version(etag)?;
-    let manifest_key = parse_key(&format!(
-      "worker/{tenant_id}/{name}/@{etag}/manifest.json"
-    ))?;
+    let manifest_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag}/manifest.json"))?;
     let raw = self
       .obj
       .get(&manifest_key)
@@ -337,8 +332,8 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     for _ in 0..16 {
       let rev = match self.obj.get(&pointer_key).await {
         Ok(raw) => {
-          let ptr: CurrentPointer = sonic_rs::from_slice(&raw.data)
-            .map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+          let ptr: CurrentPointer =
+            sonic_rs::from_slice(&raw.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
           ptr.rev
         }
         Err(ObjErr::NotFound) => 0,
@@ -440,8 +435,9 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
       .version
       .as_deref()
       .ok_or_else(|| WorkerErr::InvalidPath(Box::from("bundle path missing immutable version")))?;
-    validate_version(version)
-      .map_err(|_| WorkerErr::InvalidPath(format!("invalid immutable version `{version}`").into()))?;
+    validate_version(version).map_err(|_| {
+      WorkerErr::InvalidPath(format!("invalid immutable version `{version}`").into())
+    })?;
     let manifest = self
       .load_manifest_version(path.tenant_id.get(), &path.module, version)
       .await
@@ -458,12 +454,15 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
         data,
       });
     }
-    if !chunk_li.iter().any(|chunk| chunk.path.as_ref() == manifest.entry) {
+    if !chunk_li
+      .iter()
+      .any(|chunk| chunk.path.as_ref() == manifest.entry)
+    {
       return Err(WorkerErr::Bundle(
         format!("entry `{}` missing from bundle chunks", manifest.entry).into(),
       ));
     }
-    let tenant_id = WorkerTenantId::new(manifest.tenant_id)
+    let tenant_id = TenantId::new(manifest.tenant_id)
       .ok_or_else(|| WorkerErr::InvalidPath(Box::from("zero tenant_id")))?;
     Ok(WorkerBundle {
       path: path.clone(),
