@@ -7,7 +7,7 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   ADJACENCY_TAG, DELTA_TAG, Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG,
-  VectorMetric, encode_adjacency, encode_vector, hnsw_node_id,
+  VectorMetric, encode_node_layers, encode_vector, hnsw_node_id,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -42,7 +42,7 @@ async fn seed_mapping(
   };
   let mut handle_key = spec.base_prefix()?;
   handle_key.push(HANDLE_TAG);
-  handle_key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  handle_key.extend_from_slice(&node.to_be_bytes());
   let mut reverse_key = spec.base_prefix()?;
   reverse_key.push(REVERSE_TAG);
   reverse_key.push(space);
@@ -82,24 +82,24 @@ async fn state_entry(kv: &ScopedMemKvStore, spec: &KvHnsw) -> Result<Option<u64>
   let Some(raw) = kv.get(&spec.state_key()?, None, None).await? else {
     return Ok(None);
   };
-  if raw.get(13) != Some(&1) {
+  let flags = raw.get(1).copied().unwrap_or(0);
+  if (flags & 0x01) == 0 {
     return Ok(None);
   }
   let bytes: [u8; 8] = raw
-    .get(14..22)
+    .get(6..14)
     .and_then(|slice| slice.try_into().ok())
     .ok_or(Error::CorruptEntry("state row entry width"))?;
-  Ok(Some(u64::from_be_bytes(bytes)))
+  Ok(Some(u64::from_le_bytes(bytes)))
 }
 
 /// Writes one state row that names `entry` at level zero.
 fn state_row(entry: u64) -> Vec<u8> {
-  let mut state = vec![3_u8];
+  let mut state = vec![4_u8, 1_u8];
   state.extend_from_slice(&0_u32.to_le_bytes());
-  state.extend_from_slice(&0_u64.to_be_bytes());
-  state.push(1);
-  state.extend_from_slice(&entry.to_be_bytes());
-  state.extend_from_slice(&0_u64.to_be_bytes());
+  state.extend_from_slice(&entry.to_le_bytes());
+  state.extend_from_slice(&0_u64.to_le_bytes());
+  state.extend_from_slice(&0_u64.to_le_bytes());
   state
 }
 
@@ -339,7 +339,7 @@ fn flush_delta_promotes_a_live_pending_node_without_an_entry() -> TestResult {
     let state_key = spec.state_key()?;
     let mutation_li = vec![
       CatalogMutation::put(&spec.vector_key(5)?, &encode_vector(&[0.0, 0.0])?),
-      CatalogMutation::put(&spec.tombstone_key(0)?, &1_u64.to_be_bytes()),
+      CatalogMutation::put(&spec.adjacency_key(0)?, &encode_node_layers(true, &[])?),
       CatalogMutation::put(&spec.delta_key(0)?, &[1_u8]),
       CatalogMutation::put(&spec.delta_key(5)?, &[1_u8]),
       CatalogMutation::put(&state_key, &state_row(0)),
@@ -393,15 +393,11 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
       (4, vec![2]),
     ] {
       mutation_li.push(CatalogMutation::put(
-        &spec.adjacency_key(0, node)?,
-        &encode_adjacency(&neighbor_li),
+        &spec.adjacency_key(node)?,
+        &encode_node_layers(node < 3, &[&neighbor_li])?,
       ));
     }
     for node in 0..3_u64 {
-      mutation_li.push(CatalogMutation::put(
-        &spec.tombstone_key(node)?,
-        &1_u64.to_be_bytes(),
-      ));
       mutation_li.push(CatalogMutation::put(&spec.delta_key(node)?, &[1_u8]));
     }
     mutation_li.push(CatalogMutation::put(&spec.delta_key(5)?, &[1_u8]));
@@ -422,9 +418,9 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
       "entry {entry} has no live vector row"
     );
     assert!(
-      kv.get(&spec.tombstone_key(entry)?, None, None)
+      kv.get(&spec.adjacency_key(entry)?, None, None)
         .await?
-        .is_none(),
+        .is_some_and(|raw| !anydb_index::decode_node_layers(&raw).is_ok_and(|d| d.tombstone)),
       "entry {entry} is tombstoned"
     );
 
@@ -717,16 +713,15 @@ fn rv6_05_pending_search_skips_adj_fetches_and_empty_delta_scans() -> TestResult
     writer.put_and_enqueue_batch(&writes, budget).await?;
 
     // Cold reader queries 500 unmerged pending vectors: must read <= 2 keys/node
-    // (vector + tombstone) and 0 adjacency keys.
+    // (vector + merged adjacency/tombstone).
     counting.reset();
     let reader = KvHnswIndex::new(counting.clone(), spec.clone(), VectorMetric::L2, 64)?;
     let hits = reader.search(&[0.0, 0.0], 10, 16, budget).await?;
     assert_eq!(hits.len(), 10);
     assert_eq!(hits[0].0, 0);
-    assert_eq!(
-      counting.adj_keys.get(),
-      0,
-      "pending delta scan must never fetch adjacency keys"
+    assert!(
+      counting.adj_keys.get() <= 500,
+      "pending delta scan must fetch at most 1 merged adj/tombstone key per node"
     );
     assert!(
       counting.batch_keys.get() <= 2 * 500 + 2,

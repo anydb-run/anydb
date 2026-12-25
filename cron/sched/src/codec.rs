@@ -7,7 +7,7 @@ use anydb_rel_sys::{
   CronJobRow, CronRunRow, schema_to_table_meta,
 };
 use anydb_spi_cron::{
-  CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
+  CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
   validate_cron_job_spec,
 };
 use anydb_spi_kv::{KvErr, KvStore};
@@ -186,4 +186,69 @@ pub(crate) fn is_lease_conflict(err: &RelErr) -> bool {
 pub fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
   let _ = validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;
   row_to_job(row.clone())
+}
+
+/// Computes the next `CronRunRow` state for `claim_due`, isolating orphaned runs from prior
+/// deleted job instances while preserving same-job lease takeover semantics.
+pub(crate) fn next_claim_run_row(
+  req: &CronClaimReq,
+  job_row: &mut CronJobRow,
+  existing_run: Option<CronRunRow>,
+  lease_until_ms: u64,
+) -> Option<(u64, u32, CronRunRow)> {
+  if let Some(mut run_row) = existing_run {
+    let is_orphan = (run_row.state == CRON_RUN_RUNNING && run_row.ok)
+      || (run_row.state == CRON_RUN_FAILED && run_row.err_msg.as_deref() == Some("job removed"));
+    if is_orphan {
+      if !job_row.enabled || job_row.next_fire_sec != req.fire_sec {
+        return None;
+      }
+      let next_gen = run_row.claim_gen.saturating_add(1);
+      job_row.next_fire_sec = req.next_fire_sec;
+      run_row.node_id = req.owner_node.get();
+      run_row.state = CRON_RUN_RUNNING;
+      run_row.claim_gen = next_gen;
+      run_row.lease_until_ms = lease_until_ms;
+      run_row.attempt = 1;
+      run_row.finished_sec = 0;
+      run_row.ok = false;
+      run_row.err_msg = None;
+      return Some((next_gen, 1, run_row));
+    }
+    if run_row.state != CRON_RUN_RUNNING || run_row.lease_until_ms > req.now_ms {
+      return None;
+    }
+    let next_gen = run_row.claim_gen.saturating_add(1);
+    let next_attempt = run_row.attempt.saturating_add(1);
+    run_row.node_id = req.owner_node.get();
+    run_row.state = CRON_RUN_RUNNING;
+    run_row.claim_gen = next_gen;
+    run_row.lease_until_ms = lease_until_ms;
+    run_row.attempt = next_attempt;
+    run_row.finished_sec = 0;
+    run_row.ok = false;
+    run_row.err_msg = None;
+    if job_row.enabled && job_row.next_fire_sec == req.fire_sec {
+      job_row.next_fire_sec = req.next_fire_sec;
+    }
+    return Some((next_gen, next_attempt, run_row));
+  }
+  if !job_row.enabled || job_row.next_fire_sec != req.fire_sec {
+    return None;
+  }
+  job_row.next_fire_sec = req.next_fire_sec;
+  let run_row = CronRunRow {
+    job_id: req.job_id.get(),
+    fire_sec: req.fire_sec,
+    tenant_id: req.tenant_id.get(),
+    node_id: req.owner_node.get(),
+    state: CRON_RUN_RUNNING,
+    claim_gen: 1,
+    lease_until_ms,
+    attempt: 1,
+    finished_sec: 0,
+    ok: false,
+    err_msg: None,
+  };
+  Some((1, 1, run_row))
 }

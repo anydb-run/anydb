@@ -19,8 +19,8 @@ use anydb_spi_tenant::{EventInput, SessionIdentity, TriggerCtx};
 use anydb_spi_type::{DatabaseId, EngineId, Epoch, PrincipalId, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBlobRef, FetchHost, ObjHost,
-  OutboundEmailReq, OutboundEmailRes, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt,
-  SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  OutboundEmailReq, OutboundEmailRes, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx,
+  SqlVal, WorkerBundle, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
 use ihash::{HashMap, HashMapExt};
@@ -84,7 +84,9 @@ pub(crate) fn install_next_host_gate(gate: Rc<HostOpGate>) {
 }
 
 fn take_host_gate() -> Rc<HostOpGate> {
-  NEXT_HOST_GATE.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
+  NEXT_HOST_GATE
+    .with(|slot| slot.borrow_mut().take())
+    .unwrap_or_default()
 }
 
 /// Per-core `!Send` host used by one server worker runtime.
@@ -377,9 +379,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
       let probe = self.engine.probe();
       let dir = probe.dir.borrow();
       let org_name = dir.org_name(org_id).unwrap_or("default").to_owned();
-      let db_id = dir
-        .database(org_id, &spec.db_name)
-        .map_or(1, |id| id.get());
+      let db_id = dir.database(org_id, &spec.db_name).map_or(1, |id| id.get());
       (org_name, DatabaseId::new(db_id))
     };
     Ok(SessionIdentity {
@@ -556,7 +556,11 @@ impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
 
   async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
     let _guard = HostOpGuard::enter(&self.op_gate);
-    Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.row_li)
+    Ok(
+      exec_sql_stmt(&self.engine, &self.identity, stmt)
+        .await?
+        .row_li,
+    )
   }
 
   async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
@@ -566,7 +570,11 @@ impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
 
   async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
     let _guard = HostOpGuard::enter(&self.op_gate);
-    Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.meta)
+    Ok(
+      exec_sql_stmt(&self.engine, &self.identity, stmt)
+        .await?
+        .meta,
+    )
   }
 
   async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {

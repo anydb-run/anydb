@@ -1,64 +1,88 @@
 use core::mem::size_of;
 
 use anydb_obj_disk::seg_proto::{
-  FRAME_FLAG_HIGH_ENTROPY, ForeignFsKind, FormatGuardError, FrameHeader, FrameMeta,
-  SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET,
-  SealFooter, SealMetaExt, SegProtoErr, SegmentHeader, Superblock, select_newest_superblock,
-  verify_raw_volume_safe_to_format,
+  Bf8Header, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_HIGH_ENTROPY, ForeignFsKind, FormatGuardError,
+  FrameHeader, FrameMeta, SB_COMPAT_GEO_LOCALITY, SB_INCOMPAT_ENVELOPE_ENC,
+  SB_INCOMPAT_MULTI_REGION, SEAL_PROTO_VERSION, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC,
+  SUPERBLOCK_SLOT_OFFSETS, SealFooter, SealMetaExt, SealSlot, SegProtoErr, SegmentHeader,
+  Superblock, select_superblock_quorum, verify_raw_volume_safe_to_format,
 };
 use anydb_spi_obj::{CodecKind, StreamClass};
 use zerocopy::IntoBytes;
 
 #[test]
 fn wire_struct_sizes_and_alignment() {
-  assert_eq!(size_of::<Superblock>(), 128);
+  assert_eq!(size_of::<Superblock>(), 256);
   assert_eq!(size_of::<SegmentHeader>(), 64);
-  assert_eq!(size_of::<FrameHeader>(), 48);
+  assert_eq!(size_of::<FrameHeader>(), 32);
   assert_eq!(size_of::<FrameHeader>() % 16, 0);
   assert_eq!(size_of::<SealFooter>(), 64);
+  assert_eq!(size_of::<Bf8Header>(), 20);
+  assert_eq!(size_of::<SealSlot>(), 16);
   assert!(size_of::<SegProtoErr>() <= 24);
   assert!(size_of::<FormatGuardError>() <= 24);
 }
 
 #[test]
-fn superblock_dual_slot_alternation_and_corruption() {
-  let mut sba = Superblock::new([7u8; 16], 1 << 30, 16 << 20, 16_384);
-  sba.seq.set(5);
-  let bytes_a = sba.to_bytes_sealed();
+fn superblock_four_slot_quorum_and_corruption() {
+  let cluster_uuid = [3u8; 16];
+  let vol_uuid = [7u8; 16];
+  let sb1 = Superblock::new(cluster_uuid, vol_uuid, 1 << 30, 16 << 20, 16_384);
+  let mut sb2 = sb1;
+  sb2.active_seg_id.set(2);
+  sb2.advance_chain();
 
-  let mut sbb = sba;
-  sbb.seq.set(6);
-  sbb.active_seg_id.set(2);
-  let bytes_b = sbb.to_bytes_sealed();
+  let s0 = sb2.to_bytes_for_copy(0);
+  let s1 = sb2.to_bytes_for_copy(1);
+  let s2 = sb2.to_bytes_for_copy(2);
+  let s3 = sb2.to_bytes_for_copy(3);
 
-  let (winner, next_off) = select_newest_superblock(&bytes_a, &bytes_b).unwrap();
-  assert_eq!(winner.seq.get(), 6);
-  assert_eq!(winner.active_seg_id.get(), 2);
-  assert_eq!(next_off, SUPERBLOCK_SLOT_A_OFFSET);
+  let q = select_superblock_quorum([&s0, &s1, &s2, &s3]).unwrap();
+  assert_eq!(q.sb.seq.get(), 2);
+  assert_eq!(q.sb.active_seg_id.get(), 2);
+  assert_eq!(q.sb.cluster_uuid, cluster_uuid);
+  assert_eq!(q.sb.parent_checksum, sb1.checksum);
+  assert_eq!(q.needs_repair, [false, false, false, false]);
 
-  // Flip 1 bit in newer slot B -> falls back to slot A.
-  let mut bad_b = bytes_b;
-  bad_b[30] ^= 0x01;
+  // Flip 1 bit in slot 3 -> 3/4 quorum still selects seq=2 and flags slot 3 for repair.
+  let mut bad_s3 = s3;
+  bad_s3[30] ^= 0x01;
   assert_eq!(
-    Superblock::decode(&bad_b),
+    Superblock::decode_slot(&bad_s3, 3),
     Err(SegProtoErr::ChecksumMismatch)
   );
-  let (fallback, next_after_a) = select_newest_superblock(&bytes_a, &bad_b).unwrap();
-  assert_eq!(fallback.seq.get(), 5);
-  assert_eq!(next_after_a, SUPERBLOCK_SLOT_B_OFFSET);
+  let q_repair = select_superblock_quorum([&s0, &s1, &s2, &bad_s3]).unwrap();
+  assert_eq!(q_repair.sb.seq.get(), 2);
+  assert_eq!(q_repair.needs_repair, [false, false, false, true]);
 
-  // Unknown incompat flag must fail.
-  let mut incompat_sb = sba;
-  incompat_sb.incompat_flags.set(1 << 3);
-  let bad_flags = incompat_sb.to_bytes_sealed();
+  // Misdirected read returning copy=0 bytes in slot 1 is rejected.
   assert_eq!(
-    Superblock::decode(&bad_flags),
-    Err(SegProtoErr::IncompatibleFlags(1 << 3))
+    Superblock::decode_slot(&s0, 1),
+    Err(SegProtoErr::InvalidField("copy"))
   );
+
+  // Unknown/Phase-2 incompat flags must fail; compat geo locality flag mounts cleanly.
+  assert_eq!(sb1.incompat_flags.get(), 0);
+  assert_eq!(sb1.compat_flags.get(), 0);
+  for incompat in [SB_INCOMPAT_ENVELOPE_ENC, SB_INCOMPAT_MULTI_REGION, 1 << 3] {
+    let mut incompat_sb = sb1;
+    incompat_sb.incompat_flags.set(incompat);
+    let bad_flags = incompat_sb.to_bytes_for_copy(0);
+    assert_eq!(
+      Superblock::decode_slot(&bad_flags, 0),
+      Err(SegProtoErr::IncompatibleFlags(incompat))
+    );
+  }
+  let mut compat_sb = sb1;
+  compat_sb.compat_flags.set(SB_COMPAT_GEO_LOCALITY);
+  compat_sb.reserved[..8].copy_from_slice(&[1, 0, 2, 0, 3, 0, 1, 0]);
+  let compat_bytes = compat_sb.to_bytes_for_copy(0);
+  let compat_dec = Superblock::decode_slot(&compat_bytes, 0).unwrap();
+  assert_eq!(compat_dec.compat_flags.get(), SB_COMPAT_GEO_LOCALITY);
 
   // Truncated buffer rejected.
   assert!(matches!(
-    Superblock::decode(&bytes_a[..64]),
+    Superblock::decode(&s0[..128]),
     Err(SegProtoErr::Truncated { .. })
   ));
 }
@@ -73,18 +97,19 @@ fn segment_frame_and_seal_ext_roundtrip() {
   assert_eq!(sh_dec.dict_id.get(), 42);
   assert_eq!(sh_dec.stream_class, StreamClass::Fresh.tag());
 
+  let key = b"obj/k0001";
   let payload = b"compressed-or-raw-payload";
   let fh = FrameHeader::new(
     FrameMeta {
-      key_len: 9,
+      key_len: key.len() as u16,
       codec: CodecKind::Lz4Fast,
       stream_class: StreamClass::ColdRepack,
       tier_id: 3,
       dict_id: 77,
       flags: FRAME_FLAG_HIGH_ENTROPY,
-      seq: 123,
       raw_len: 1024,
     },
+    key,
     payload,
   );
   let fh_dec = FrameHeader::decode(fh.as_bytes()).unwrap();
@@ -92,13 +117,38 @@ fn segment_frame_and_seal_ext_roundtrip() {
   assert_eq!(fh_dec.stream(), StreamClass::ColdRepack);
   assert_eq!(fh_dec.tier_id.get(), 3);
   assert_eq!(fh_dec.dict_id.get(), 77);
-  assert!(fh_dec.verify_payload(payload).is_ok());
+  assert!(fh_dec.verify_record(key, payload).is_ok());
 
   let mut corrupt = payload.to_vec();
   corrupt[0] ^= 0x80;
   assert_eq!(
-    fh_dec.verify_payload(&corrupt),
+    fh_dec.verify_record(key, &corrupt),
     Err(SegProtoErr::ChecksumMismatch)
+  );
+  let mut corrupt_key = *key;
+  corrupt_key[0] ^= 0x01;
+  assert_eq!(
+    fh_dec.verify_record(&corrupt_key, payload),
+    Err(SegProtoErr::ChecksumMismatch)
+  );
+
+  // Reserved Phase-2 FRAME_FLAG_ENCRYPTED must fail decode in Phase 1.
+  let enc_fh = FrameHeader::new(
+    FrameMeta {
+      key_len: key.len() as u16,
+      codec: CodecKind::Raw,
+      stream_class: StreamClass::Fresh,
+      tier_id: 0,
+      dict_id: 0,
+      flags: FRAME_FLAG_ENCRYPTED,
+      raw_len: payload.len() as u32,
+    },
+    key,
+    payload,
+  );
+  assert_eq!(
+    FrameHeader::decode(enc_fh.as_bytes()),
+    Err(SegProtoErr::IncompatibleFlags(FRAME_FLAG_ENCRYPTED))
   );
 
   let ext = SealMetaExt {
@@ -112,24 +162,25 @@ fn segment_frame_and_seal_ext_roundtrip() {
 
   let mut sf = SealFooter {
     magic: *b"ANYDBSL1",
-    version: 1.into(),
-    seg_id: 11.into(),
-    live_count: 5.into(),
-    filter_offset: 1024.into(),
-    filter_len: 128.into(),
-    mph_offset: 1152.into(),
-    mph_len: 64.into(),
-    entries_offset: 1216.into(),
-    entries_len: 256.into(),
-    ext_offset: 1472.into(),
-    ext_len: (ext_bytes.len() as u32).into(),
+    version: SEAL_PROTO_VERSION.into(),
     incompat_flags: 0.into(),
+    seg_id: 11.into(),
+    meta_start: 1024.into(),
+    live_count: 5.into(),
+    filter_len: 128.into(),
+    mph_len: 64.into(),
+    entries_len: 80.into(),
+    ext_len: (ext_bytes.len() as u32).into(),
+    meta_crc32c: 0x1234_5678.into(),
+    reserved: 0.into(),
     crc32c: 0.into(),
   };
   let sf_bytes = sf.to_bytes_sealed();
   let sf_dec = SealFooter::decode(&sf_bytes).unwrap();
   assert_eq!(sf_dec.live_count.get(), 5);
   assert_eq!(sf_dec.ext_len.get() as usize, ext_bytes.len());
+  let seg_bytes = 1024 + 128 + 64 + 80 + ext_bytes.len() as u64 + 64;
+  assert!(sf_dec.validate_bounds(seg_bytes).is_ok());
 }
 
 #[test]
@@ -142,8 +193,8 @@ fn raw_format_guard_blocks_all_foreign_and_dirty_disks() {
     Err(FormatGuardError::BufferTooSmall { .. })
   ));
 
-  // Existing AnyDB superblock at Slot A and Slot B.
-  for slot in [SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET] {
+  // Existing AnyDB superblock at all 4 slots.
+  for slot in SUPERBLOCK_SLOT_OFFSETS {
     let mut buf = zeroed.clone();
     buf[slot as usize..slot as usize + 8].copy_from_slice(&SUPERBLOCK_MAGIC);
     assert_eq!(

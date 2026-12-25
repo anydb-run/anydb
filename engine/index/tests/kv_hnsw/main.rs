@@ -426,14 +426,15 @@ pub(crate) async fn state_entry_at(
   let Some(raw) = kv.get(&spec.state_key()?, None, None).await? else {
     return Ok(None);
   };
-  if raw.get(13) != Some(&1) {
+  let flags = raw.get(1).copied().unwrap_or(0);
+  if (flags & 0x01) == 0 {
     return Ok(None);
   }
   let bytes: [u8; 8] = raw
-    .get(14..22)
+    .get(6..14)
     .and_then(|slice| slice.try_into().ok())
     .ok_or(Error::CorruptEntry("state row entry width"))?;
-  Ok(Some(u64::from_be_bytes(bytes)))
+  Ok(Some(u64::from_le_bytes(bytes)))
 }
 
 type StateResult<T> = Result<T, Error>;

@@ -11,6 +11,7 @@ use super::{
   InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport,
   WatchRx, WatchScope, WatchSourceEvent, WatchTx,
   deliver::{DeliverScratch, collect_sys_target_li, collect_target_li, deliver, source_core},
+  intake::send_reserved,
   state::{DirtyMeta, PendingPublish, WatchState, payload_byte},
 };
 use crate::Result;
@@ -122,19 +123,20 @@ impl<W: RemoteWake> WatchRouter<W> {
     let bytes = key.as_ref();
     let queued = self.state.intake_tx.len() + self.state.pending_li.len();
     if queued >= self.state.pending_cap
-      || self
-        .state
-        .pending_byte
-        .saturating_add(bytes.len())
-        > self.state.pending_byte_cap
       || self.state.intake_tx.is_full()
+      || !self.state.budget.try_reserve(bytes.len())
     {
       return Err(MeshError::QueueFull { core: self.core }.into());
     }
-    self.producer().send(WatchSourceEvent {
-      key: bytes.to_vec(),
-      resolved_ts,
-    })
+    send_reserved(
+      self.core,
+      &self.state.intake_tx,
+      &self.state.budget,
+      WatchSourceEvent {
+        key: bytes.to_vec(),
+        resolved_ts,
+      },
+    )
   }
 
   /// Creates an owned bounded producer handle for another core or thread.
@@ -142,7 +144,7 @@ impl<W: RemoteWake> WatchRouter<W> {
   pub fn producer(&self) -> WatchProducer {
     WatchProducer::new(
       self.core,
-      self.state.pending_byte_cap,
+      self.state.budget.clone(),
       self.state.intake_tx.clone(),
     )
   }
@@ -291,15 +293,14 @@ impl<W: RemoteWake> WatchRouter<W> {
         done += 1;
         continue;
       }
-      if self.state.pending_li.len() >= self.state.pending_cap
-        || self.state.pending_byte >= self.state.pending_byte_cap
-      {
+      if self.state.pending_li.len() >= self.state.pending_cap {
         break;
       }
       let event = match self.state.intake_rx.try_recv() {
         Ok(event) => event,
         Err(TryRecvErr::Empty | TryRecvErr::Closed) => break,
       };
+      let event_byte = event.key.len();
       let matched = {
         let state = &mut self.state;
         collect_target_li(
@@ -318,7 +319,9 @@ impl<W: RemoteWake> WatchRouter<W> {
         error.get_or_insert(err);
       }
       if !self.state.scratch_target.is_empty() || !self.state.scratch_wake_li.is_empty() {
-        self.store_pending(payload, event.resolved_ts, matched, false, &mut error);
+        self.store_pending_reserved(payload, event.resolved_ts, matched, false);
+      } else {
+        self.state.budget.release(event_byte);
       }
       done += 1;
     }
@@ -500,7 +503,9 @@ impl<W: RemoteWake> WatchRouter<W> {
   /// Removes the completed front pending entry and releases its byte reservation.
   fn pop_pending_front(&mut self) {
     if let Some(done) = self.state.pending_li.pop_front() {
-      self.state.pending_byte = self.state.pending_byte.saturating_sub(done.payload_byte());
+      let bytes = done.payload_byte();
+      self.state.pending_byte = self.state.pending_byte.saturating_sub(bytes);
+      self.state.budget.release(bytes);
     }
   }
 
@@ -645,6 +650,35 @@ impl<W: RemoteWake> WatchRouter<W> {
     first_error
   }
 
+  /// Moves a `pump`-popped event whose bytes are already reserved into the retry queue.
+  fn store_pending_reserved(
+    &mut self,
+    payload: WatchPayload,
+    resolved_ts: Tso,
+    matched: usize,
+    report_matched: bool,
+  ) {
+    let state = &mut self.state;
+    if let WatchPayload::Invalidation(key) = &payload {
+      for (target_core, _) in state.scratch_target.drain(..) {
+        merge_dirty(&mut state.sys_meta_dirty, target_core, *key, resolved_ts);
+      }
+      for target_core in state.scratch_wake_li.drain(..) {
+        merge_dirty(&mut state.sys_meta_dirty, target_core, *key, resolved_ts);
+      }
+      return;
+    }
+    let item_byte = payload_byte(&payload);
+    push_pending_entry(
+      state,
+      payload,
+      item_byte,
+      resolved_ts,
+      matched,
+      report_matched,
+    );
+  }
+
   /// Moves the prepared scratch target list into the bounded retry queue.
   fn store_pending(
     &mut self,
@@ -666,9 +700,7 @@ impl<W: RemoteWake> WatchRouter<W> {
       return;
     }
     let item_byte = payload_byte(&payload);
-    if state.pending_li.len() >= state.pending_cap
-      || state.pending_byte.saturating_add(item_byte) > state.pending_byte_cap
-    {
+    if state.pending_li.len() >= state.pending_cap || !state.budget.try_reserve(item_byte) {
       let rejected = match state.scratch_target.first() {
         Some((target_core, _)) => *target_core,
         None => match state.scratch_wake_li.first() {
@@ -679,24 +711,42 @@ impl<W: RemoteWake> WatchRouter<W> {
       error.get_or_insert(MeshError::QueueFull { core: rejected });
       return;
     }
-    let target_li = mem::replace(
-      &mut state.scratch_target,
-      mem::take(&mut state.scratch_remain_target),
-    );
-    let wake_li = mem::replace(
-      &mut state.scratch_wake_li,
-      mem::take(&mut state.scratch_remain_wake),
-    );
-    state.pending_byte = state.pending_byte.saturating_add(item_byte);
-    state.pending_li.push_back(PendingPublish {
+    push_pending_entry(
+      state,
       payload,
+      item_byte,
       resolved_ts,
-      target_li,
-      wake_li,
-      matched_sub_cnt: matched,
+      matched,
       report_matched,
-    });
+    );
   }
+}
+
+fn push_pending_entry(
+  state: &mut WatchState,
+  payload: WatchPayload,
+  item_byte: usize,
+  resolved_ts: Tso,
+  matched: usize,
+  report_matched: bool,
+) {
+  let target_li = mem::replace(
+    &mut state.scratch_target,
+    mem::take(&mut state.scratch_remain_target),
+  );
+  let wake_li = mem::replace(
+    &mut state.scratch_wake_li,
+    mem::take(&mut state.scratch_remain_wake),
+  );
+  state.pending_byte = state.pending_byte.saturating_add(item_byte);
+  state.pending_li.push_back(PendingPublish {
+    payload,
+    resolved_ts,
+    target_li,
+    wake_li,
+    matched_sub_cnt: matched,
+    report_matched,
+  });
 }
 
 /// Defers an invalidation for every core that still owes earlier keys.

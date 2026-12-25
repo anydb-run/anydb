@@ -1,12 +1,7 @@
 //! Regression tests for `RV16_03`: `BackfillSorter` conflict and future-drop
 //! spill cleanup plus cooperative non-blocking execution.
 
-use core::{
-  cell::Cell,
-  future::poll_fn,
-  pin::pin,
-  task::Poll,
-};
+use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
 use std::{collections::BTreeSet, env, error, fs, io::ErrorKind, path::PathBuf, process, rc::Rc};
 
 use anydb_base::{
@@ -275,7 +270,10 @@ fn dropped_backfill_future_reclaims_spill_dir_without_blocking() -> TestResult {
       .await;
       triggered_spill
     };
-    assert!(saw_spill, "future must spill at least one run before cancellation");
+    assert!(
+      saw_spill,
+      "future must spill at least one run before cancellation"
+    );
 
     peer.await.map_err(|e| format!("peer failed: {e}"))?;
     assert_eq!(ticks.get(), 16);

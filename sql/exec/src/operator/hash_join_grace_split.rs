@@ -136,7 +136,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       drop(reader_li);
       flush_grace_part_li(&mut child_build, &mut build_buf_li, ctx).await?;
-      if in_child || !self.needs_root_build_rescan() {
+      if in_child || !self.needs_root_build_rescan_part(part) {
         active_build.drop_part(part);
       }
 
@@ -235,7 +235,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
       }
     } else {
-      if !self.needs_root_build_rescan()
+      if !self.needs_root_build_rescan_part(finished_part)
         && let Some(build_spill) = self.grace_state.grace_build.as_mut()
       {
         build_spill.drop_part(finished_part);
@@ -277,11 +277,18 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_part_active = false;
   }
 
-  /// Whether root Grace build partitions must stay on disk for cross-partition
+  /// Whether a root Grace build partition must stay on disk for cross-partition
   /// `NOT IN` (`AntiNullAware`) rescans.
   #[inline]
-  fn needs_root_build_rescan(&self) -> bool {
-    self.kind == JoinKind::AntiNullAware && (self.build_key_li.len() > 1 || self.residual.is_some())
+  fn needs_root_build_rescan_part(&self, part: u16) -> bool {
+    if self.kind != JoinKind::AntiNullAware {
+      return false;
+    }
+    if self.build_key_li.len() > 1 {
+      return true;
+    }
+    self.residual.is_some()
+      && (self.grace_state.grace_probe_has_null || part == GRACE_NULL_PART)
   }
 
   /// Whether some spilled build row is TRUE or UNKNOWN against a `NOT IN` probe.
@@ -304,11 +311,12 @@ impl<B: ExecBackend> HashJoinExec<B> {
     let Some(mut build_spill) = self.grace_state.grace_build.take() else {
       return Ok(false);
     };
-    let start_part = if !probe_has_null && self.residual.is_none() {
-      GRACE_NULL_PART
-    } else {
-      0
-    };
+    let start_part =
+      if !probe_has_null && (self.build_key_li.len() == 1 || self.residual.is_none()) {
+        GRACE_NULL_PART
+      } else {
+        0
+      };
     let result = self
       .anti_probe_excluded_scan(&mut build_spill, probe_row, start_part, ctx)
       .await;

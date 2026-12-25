@@ -454,10 +454,7 @@ impl ProviderShaper {
   #[must_use]
   pub fn suspended_until_ms(&self, target: &str) -> u64 {
     let (key, _) = rollup_provider(target);
-    self
-      .buckets
-      .get(&key)
-      .map_or(0, |b| b.suspended_until_ms)
+    self.buckets.get(&key).map_or(0, |b| b.suspended_until_ms)
   }
 
   /// Computes the prospective suspension deadline if an outcome were applied at `now_ms`.
@@ -475,8 +472,7 @@ impl ProviderShaper {
     let (key, provider) = rollup_provider(target);
     match self.buckets.get(&key) {
       Some(b) => {
-        if throttled && b.consecutive_throttles.saturating_add(1) >= b.rule.suspend_streak_limit
-        {
+        if throttled && b.consecutive_throttles.saturating_add(1) >= b.rule.suspend_streak_limit {
           now_ms.saturating_add(b.rule.suspend_ms)
         } else {
           b.suspended_until_ms

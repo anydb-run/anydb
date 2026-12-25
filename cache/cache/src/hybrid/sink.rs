@@ -1,6 +1,6 @@
 //! Bounded async NVMe write queue and watermarked drain logic for [`super::HybridCache`].
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::replace};
 use std::{collections::VecDeque, io::Error as StdIoError, time::Instant};
 
 use hio_exec::try_now_ns;
@@ -29,11 +29,17 @@ pub(super) struct PendingItem {
   pub(super) val: CacheBytes,
 }
 
+pub(super) struct InflightEntry {
+  pub(super) seq: u64,
+  pub(super) val: CacheBytes,
+  pub(super) invalidated: bool,
+}
+
 pub(super) struct WriteQueueState {
   pub(super) fifo: VecDeque<WriteItem>,
   pub(super) pending: HashMap<[u8; BLOCK_KEY_LEN], PendingItem>,
+  pub(super) inflight: HashMap<[u8; BLOCK_KEY_LEN], InflightEntry>,
   pub(super) queued_bytes: usize,
-  pub(super) inflight_items: usize,
   pub(super) inflight_bytes: usize,
   pub(super) next_seq: u64,
   pub(super) completed_seq: u64,
@@ -62,13 +68,13 @@ fn settle_inflight(
   len: usize,
   stale_key_li: &mut Vec<[u8; BLOCK_KEY_LEN]>,
 ) -> bool {
-  let still_current = q.pending.get(&raw_key).is_some_and(|p| p.seq == seq);
-  if still_current {
-    q.pending.remove(&raw_key);
-  } else {
+  let still_current = q
+    .inflight
+    .remove(&raw_key)
+    .is_some_and(|entry| !entry.invalidated && entry.seq == seq);
+  if !still_current {
     stale_key_li.push(raw_key);
   }
-  q.inflight_items = q.inflight_items.saturating_sub(1);
   q.inflight_bytes = q.inflight_bytes.saturating_sub(len);
   q.completed_seq = q.completed_seq.max(seq);
   still_current
@@ -135,11 +141,14 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
 
   pub(super) fn enqueue_admitted(&self, raw_key: [u8; BLOCK_KEY_LEN], val: CacheBytes) {
     let mut q = self.queue.borrow_mut();
-    if q.closed || q.pending.contains_key(&raw_key) {
+    if q.closed
+      || q.pending.contains_key(&raw_key)
+      || q.inflight.get(&raw_key).is_some_and(|e| !e.invalidated)
+    {
       return;
     }
     let len = val.len();
-    let total_items = q.pending.len().saturating_add(q.inflight_items);
+    let total_items = q.pending.len().saturating_add(q.inflight.len());
     let total_bytes = q
       .queued_bytes
       .saturating_add(q.inflight_bytes)
@@ -189,9 +198,13 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         q.fifo = live_fifo;
       }
     }
+    let was_inflight = q
+      .inflight
+      .get_mut(raw_key)
+      .is_some_and(|entry| !replace(&mut entry.invalidated, true));
     drop(q);
     let was_disk = self.disk.remove(raw_key);
-    was_pending || was_disk
+    was_pending || was_inflight || was_disk
   }
 
   pub(super) async fn drain_one_pass(&self, flush_disk: bool) -> DiskCacheResult<usize> {
@@ -212,9 +225,17 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
           q.completed_seq = q.completed_seq.max(item.seq);
           continue;
         }
+        q.pending.remove(&item.raw_key);
         let len = item.val.len();
         q.queued_bytes = q.queued_bytes.saturating_sub(len);
-        q.inflight_items = q.inflight_items.saturating_add(1);
+        q.inflight.insert(
+          item.raw_key,
+          InflightEntry {
+            seq: item.seq,
+            val: item.val.clone(),
+            invalidated: false,
+          },
+        );
         q.inflight_bytes = q.inflight_bytes.saturating_add(len);
         batch.push_back(item);
       }

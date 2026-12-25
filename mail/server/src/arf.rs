@@ -1,4 +1,4 @@
-//! ARF/FBL parser (`ML26`), submit header sanitizer (`ML12`, `ML22`) and bounded memory budget (`ML13`).
+//! ARF/FBL parser (`ML26`, `RV38_02`), submit header sanitizer (`ML12`, `ML22`) and bounded memory budget (`ML13`).
 
 use core::{cell::Cell, fmt::Write as _, net::IpAddr, str::from_utf8};
 use std::rc::Rc;
@@ -7,13 +7,17 @@ use crate::{
   auth::MailPrincipal,
   authcheck::extract_mailbox_addresses,
   error::{Error, Result},
-  util::{format_rfc2822_utc, sanitize_header_value, split_mailbox},
+  util::{
+    format_rfc2822_utc, header_value_str, sanitize_header_value, split_header_lines, split_mailbox,
+  },
 };
 
-/// Default inline spool buffer cap (256 KiB) before spilling streaming chunks to disk (`ML13`).
+/// Default inline spool buffer cap (256 KiB) before spilling streaming chunks asynchronously (`ML13`, `RV38_01`).
 pub const INLINE_SPOOL_CAP_BYTE: usize = 256 * 1024;
+/// Maximum recipients accepted from a single ARF feedback report (`RV38_02`).
+pub const MAX_ARF_RCPTS_PER_MSG: usize = 64;
 
-/// Shared per-core byte budget guarding against concurrent large-message heap exhaustion (`ML13`).
+/// Shared per-core byte budget guarding against concurrent large-message heap exhaustion (`ML13`, `RV38_01`).
 #[derive(Debug, Clone)]
 pub struct MemBudget {
   used: Rc<Cell<usize>>,
@@ -94,7 +98,16 @@ impl MemReservation {
     Ok(())
   }
 
-  /// Releases held bytes eagerly when spilling inline heap bytes to temp disk.
+  /// Releases `delta` bytes back to [`MemBudget`] when a chunk has flushed to async `ObjStore`.
+  pub fn release_bytes(&mut self, delta: usize) {
+    let drop_amt = self.bytes.min(delta);
+    if drop_amt > 0 {
+      self.used.set(self.used.get().saturating_sub(drop_amt));
+      self.bytes -= drop_amt;
+    }
+  }
+
+  /// Releases all held bytes eagerly.
   pub fn release_all(&mut self) {
     if self.bytes > 0 {
       self.used.set(self.used.get().saturating_sub(self.bytes));
@@ -116,7 +129,7 @@ pub struct ArfReport {
   pub feedback_type: String,
   /// Original `MAIL FROM` captured by the reporter.
   pub original_mail_from: Option<String>,
-  /// Complaining recipient addresses (`Original-Rcpt-To`).
+  /// Complaining recipient addresses (`Original-Rcpt-To`), capped at `MAX_ARF_RCPTS_PER_MSG`.
   pub original_rcpt_to_li: Vec<String>,
   /// Reported sender source IP address.
   pub source_ip: Option<IpAddr>,
@@ -124,81 +137,13 @@ pub struct ArfReport {
   pub reported_domain: Option<String>,
 }
 
-fn split_headers_and_body(raw: &[u8]) -> (Vec<&[u8]>, usize) {
-  let mut lines = Vec::new();
-  let mut start = 0usize;
-  let mut idx = 0usize;
-  let mut body_offset = raw.len();
-
-  while idx < raw.len() {
-    if raw[idx] == b'\n' {
-      let line_end = if idx > start && raw[idx - 1] == b'\r' {
-        idx - 1
-      } else {
-        idx
-      };
-      if line_end == start {
-        body_offset = idx + 1;
-        break;
-      }
-      lines.push(&raw[start..idx + 1]);
-      start = idx + 1;
-    }
-    idx += 1;
-  }
-
-  let mut hdr_slices = Vec::new();
-  let mut acc_start = 0usize;
-  let mut acc_end = 0usize;
-  let mut off = 0usize;
-  let mut in_hdr = false;
-  for line in lines {
-    let is_cont = line.first().is_some_and(|&b| b == b' ' || b == b'\t');
-    if is_cont && in_hdr {
-      acc_end += line.len();
-    } else {
-      if in_hdr {
-        hdr_slices.push(&raw[acc_start..acc_end]);
-      }
-      acc_start = off;
-      acc_end = off + line.len();
-      in_hdr = true;
-    }
-    off += line.len();
-  }
-  if in_hdr {
-    hdr_slices.push(&raw[acc_start..acc_end]);
-  }
-  (hdr_slices, body_offset)
-}
-
-fn header_name_value(hdr: &[u8]) -> Option<(&[u8], &str)> {
-  let mut s = hdr;
-  while s.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
-    s = &s[..s.len() - 1];
-  }
-  let colon = s.iter().position(|&b| b == b':')?;
-  let mut name = &s[..colon];
-  while name.first().is_some_and(u8::is_ascii_whitespace) {
-    name = &name[1..];
-  }
-  while name.last().is_some_and(u8::is_ascii_whitespace) {
-    name = &name[..name.len() - 1];
-  }
-  let val = from_utf8(&s[colon + 1..]).ok()?;
-  Some((name, val))
-}
-
 /// Counts top-level `Received` headers for mail routing loop enforcement (`ML22`).
 #[must_use]
 pub fn count_received_headers(raw_eml: &[u8]) -> usize {
-  let (hdrs, _) = split_headers_and_body(raw_eml);
+  let (hdrs, ..) = split_header_lines(raw_eml);
   hdrs
     .into_iter()
-    .filter(|hdr| {
-      header_name_value(hdr)
-        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(b"received"))
-    })
+    .filter(|hdr| hdr.name.eq_ignore_ascii_case(b"received"))
     .count()
 }
 
@@ -214,12 +159,8 @@ fn canonical_base_mailbox(addr: &str) -> Result<Option<(String, String)>> {
   Ok(Some((base_local, dom)))
 }
 
-/// Enforces `ML12` sender ownership on both `MAIL FROM` and RFC 5322 `From:` header.
-pub fn verify_submit_sender_ownership(
-  principal: &MailPrincipal,
-  envelope_from: &str,
-  raw_eml: &[u8],
-) -> Result<()> {
+/// Enforces `ML12` envelope `MAIL FROM` ownership against `MailPrincipal` (supporting `+tag` sub-addressing).
+pub fn verify_submit_envelope_sender(principal: &MailPrincipal, envelope_from: &str) -> Result<()> {
   let Some((acct_base, acct_dom)) = canonical_base_mailbox(&principal.mailbox)? else {
     return Err(Error::PermissionDenied);
   };
@@ -229,28 +170,22 @@ pub fn verify_submit_sender_ownership(
   if env_base != acct_base || env_dom != acct_dom {
     return Err(Error::PermissionDenied);
   }
+  Ok(())
+}
 
-  let (hdrs, _) = split_headers_and_body(raw_eml);
+/// Extracts all RFC 5322 `From:` header mailbox addresses (`ML12`).
+#[must_use]
+pub fn extract_from_header_addresses(raw_eml: &[u8]) -> Vec<String> {
+  let (hdrs, ..) = split_header_lines(raw_eml);
   let mut from_addrs = Vec::new();
   for hdr in hdrs {
-    if let Some((name, val)) = header_name_value(hdr)
-      && name.eq_ignore_ascii_case(b"from")
+    if hdr.name.eq_ignore_ascii_case(b"from")
+      && let Some(val) = header_value_str(&hdr)
     {
       from_addrs.extend(extract_mailbox_addresses(val));
     }
   }
-  if from_addrs.is_empty() {
-    return Err(Error::PermissionDenied);
-  }
-  for addr in from_addrs {
-    let Some((hdr_base, hdr_dom)) = canonical_base_mailbox(&addr)? else {
-      return Err(Error::PermissionDenied);
-    };
-    if hdr_base != acct_base || hdr_dom != acct_dom {
-      return Err(Error::PermissionDenied);
-    }
-  }
-  Ok(())
+  from_addrs
 }
 
 /// Normalizes an authenticated submission message (`ML22`):
@@ -266,23 +201,21 @@ pub fn prepare_submit_message(
   now_ms: u64,
   msg_seq: u64,
 ) -> Vec<u8> {
-  let (hdrs, body_offset) = split_headers_and_body(raw_eml);
+  let (hdrs, body_offset, _) = split_header_lines(raw_eml);
   let mut has_date = false;
   let mut has_msg_id = false;
   let mut kept_hdr_bytes = Vec::with_capacity(body_offset);
   for hdr in &hdrs {
-    if let Some((name, _)) = header_name_value(hdr) {
-      if name.eq_ignore_ascii_case(b"bcc") {
-        continue;
-      }
-      if name.eq_ignore_ascii_case(b"date") {
-        has_date = true;
-      } else if name.eq_ignore_ascii_case(b"message-id") {
-        has_msg_id = true;
-      }
+    if hdr.name.eq_ignore_ascii_case(b"bcc") {
+      continue;
     }
-    kept_hdr_bytes.extend_from_slice(hdr);
-    if !hdr.ends_with(b"\n") {
+    if hdr.name.eq_ignore_ascii_case(b"date") {
+      has_date = true;
+    } else if hdr.name.eq_ignore_ascii_case(b"message-id") {
+      has_msg_id = true;
+    }
+    kept_hdr_bytes.extend_from_slice(hdr.raw_with_eol);
+    if !hdr.raw_with_eol.ends_with(b"\n") {
       kept_hdr_bytes.extend_from_slice(b"\r\n");
     }
   }
@@ -315,7 +248,10 @@ pub fn prepare_submit_message(
     let _ = write!(prefix, "Date: {date_str}\r\n");
   }
   if !has_msg_id {
-    let _ = write!(prefix, "Message-ID: <sub-{msg_seq:x}-{now_ms}@{sender_dom}>\r\n");
+    let _ = write!(
+      prefix,
+      "Message-ID: <sub-{msg_seq:x}-{now_ms}@{sender_dom}>\r\n"
+    );
   }
 
   let body_slice = if body_offset <= raw_eml.len() {
@@ -331,88 +267,118 @@ pub fn prepare_submit_message(
   out
 }
 
-/// Extracts `report-type=feedback-report` RFC 5965 metadata when `raw_eml` is an ARF/FBL message.
+/// Extracts `report-type=feedback-report` RFC 5965 metadata without whole-body UTF-8/lowercase copies (`ML26`, `RV38_02`).
 #[must_use]
 pub fn parse_arf_feedback(raw_eml: &[u8]) -> Option<ArfReport> {
-  let (hdrs, body_offset) = split_headers_and_body(raw_eml);
+  let (hdrs, body_offset, _) = split_header_lines(raw_eml);
   let mut content_type_val = None;
   for hdr in hdrs {
-    if let Some((name, val)) = header_name_value(hdr)
-      && name.eq_ignore_ascii_case(b"content-type")
-    {
-      content_type_val = Some(val.to_owned());
+    if hdr.name.eq_ignore_ascii_case(b"content-type") {
+      content_type_val = header_value_str(&hdr);
       break;
     }
   }
   let ct = content_type_val?;
-  let ct_lower = ct.to_ascii_lowercase();
-  if !ct_lower.contains("multipart/report") || !ct_lower.contains("feedback-report") {
+  if !contains_ascii_ci(ct.as_bytes(), b"multipart/report")
+    || !contains_ascii_ci(ct.as_bytes(), b"feedback-report")
+  {
     return None;
   }
-  let boundary = extract_boundary(&ct)?;
-  let body = from_utf8(raw_eml.get(body_offset..)?).ok()?;
-  let delim = format!("--{boundary}");
-  for part in body.split(&delim).skip(1) {
-    let part = part.trim_start_matches(['\r', '\n']);
-    if part.starts_with("--") || part.is_empty() {
-      continue;
-    }
-    let Some((part_hdr, part_body)) = split_str_part(part) else {
-      continue;
-    };
-    if !part_hdr
-      .to_ascii_lowercase()
-      .contains("message/feedback-report")
-    {
-      continue;
-    }
-    let mut feedback_type = None;
-    let mut orig_from = None;
-    let mut orig_rcpt_li = Vec::new();
-    let mut source_ip = None;
-    let mut reported_domain = None;
+  let boundary = extract_boundary(ct)?;
+  let body = raw_eml.get(body_offset..)?;
+  let mut delim = Vec::with_capacity(boundary.len() + 2);
+  delim.extend_from_slice(b"--");
+  delim.extend_from_slice(boundary.as_bytes());
 
-    for raw_line in part_body.lines() {
-      let line = raw_line.trim_end_matches('\r');
-      let Some((k, v)) = line.split_once(':') else {
-        continue;
-      };
-      let key = k.trim();
-      let val = v.trim();
-      if key.eq_ignore_ascii_case("feedback-type") && !val.is_empty() {
-        feedback_type = Some(val.to_ascii_lowercase());
-      } else if key.eq_ignore_ascii_case("original-mail-from") && !val.is_empty() {
-        orig_from = extract_mailbox_addresses(val).into_iter().next();
-      } else if key.eq_ignore_ascii_case("original-rcpt-to") && !val.is_empty() {
-        orig_rcpt_li.extend(extract_mailbox_addresses(val));
-      } else if key.eq_ignore_ascii_case("source-ip") && !val.is_empty() {
-        source_ip = val.parse::<IpAddr>().ok();
-      } else if key.eq_ignore_ascii_case("reported-domain") && !val.is_empty() {
-        reported_domain = anydb_mail_core::normalize_domain(val).ok();
-      }
+  let mut cursor = 0usize;
+  while let Some(rel) = find_subslice(&body[cursor..], &delim) {
+    let part_start = cursor + rel + delim.len();
+    if part_start >= body.len() {
+      break;
     }
-
-    if let Some(ft) = feedback_type {
-      return Some(ArfReport {
-        feedback_type: ft,
-        original_mail_from: orig_from,
-        original_rcpt_to_li: orig_rcpt_li,
-        source_ip,
-        reported_domain,
-      });
+    if body[part_start..].starts_with(b"--") {
+      break;
     }
+    let next_rel = find_subslice(&body[part_start..], &delim);
+    let part_end = next_rel.map_or(body.len(), |r| part_start + r);
+    let mut part = &body[part_start..part_end];
+    if let Some(stripped) = part.strip_prefix(b"\r\n") {
+      part = stripped;
+    } else if let Some(stripped) = part.strip_prefix(b"\n") {
+      part = stripped;
+    }
+    if let Some(report) = parse_arf_part_bytes(part) {
+      return Some(report);
+    }
+    cursor = part_end;
   }
   None
 }
 
-fn split_str_part(part: &str) -> Option<(&str, &str)> {
-  if let Some(idx) = part.find("\r\n\r\n") {
-    return Some((&part[..idx], &part[idx + 4..]));
+fn parse_arf_part_bytes(part: &[u8]) -> Option<ArfReport> {
+  let (part_hdrs, part_body_offset, _) = split_header_lines(part);
+  let is_feedback = part_hdrs.iter().any(|hdr| {
+    hdr.name.eq_ignore_ascii_case(b"content-type")
+      && contains_ascii_ci(hdr.value, b"message/feedback-report")
+  });
+  if !is_feedback {
+    return None;
   }
-  if let Some(idx) = part.find("\n\n") {
-    return Some((&part[..idx], &part[idx + 2..]));
+  let part_body = from_utf8(part.get(part_body_offset..)?).ok()?;
+  let mut feedback_type = None;
+  let mut orig_from = None;
+  let mut orig_rcpt_li = Vec::new();
+  let mut source_ip = None;
+  let mut reported_domain = None;
+
+  for raw_line in part_body.lines() {
+    let line = raw_line.trim_end_matches('\r');
+    let Some((k, v)) = line.split_once(':') else {
+      continue;
+    };
+    let key = k.trim();
+    let val = v.trim();
+    if key.eq_ignore_ascii_case("feedback-type") && !val.is_empty() {
+      feedback_type = Some(val.to_ascii_lowercase());
+    } else if key.eq_ignore_ascii_case("original-mail-from") && !val.is_empty() {
+      orig_from = extract_mailbox_addresses(val).into_iter().next();
+    } else if key.eq_ignore_ascii_case("original-rcpt-to") && !val.is_empty() {
+      for addr in extract_mailbox_addresses(val) {
+        if orig_rcpt_li.len() >= MAX_ARF_RCPTS_PER_MSG {
+          break;
+        }
+        orig_rcpt_li.push(addr);
+      }
+    } else if key.eq_ignore_ascii_case("source-ip") && !val.is_empty() {
+      source_ip = val.parse::<IpAddr>().ok();
+    } else if key.eq_ignore_ascii_case("reported-domain") && !val.is_empty() {
+      reported_domain = anydb_mail_core::normalize_domain(val).ok();
+    }
   }
-  None
+
+  feedback_type.map(|ft| ArfReport {
+    feedback_type: ft,
+    original_mail_from: orig_from,
+    original_rcpt_to_li: orig_rcpt_li,
+    source_ip,
+    reported_domain,
+  })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+  if needle.is_empty() || needle.len() > haystack.len() {
+    return None;
+  }
+  haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+  if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+    return false;
+  }
+  haystack
+    .windows(needle_lower.len())
+    .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn extract_boundary(ct: &str) -> Option<String> {

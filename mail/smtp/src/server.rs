@@ -25,9 +25,9 @@ use crate::{
   io::{BufferedConn, ConnGuard, ConnLimiter},
   proto::{
     DEFAULT_MAX_CONN, DEFAULT_MAX_CONN_PER_IP, ServerRole, SmtpServerCfg, format_ehlo_reply,
-    format_reply_line, is_starttls_allowed, parse_cmd_line, sanitize_reply_msg,
+    format_reply_line, is_starttls_allowed, parse_cmd_line,
   },
-  session::stream_data,
+  session::{stream_data, write_deliver_err},
   spi::SmtpDeliverSpi,
 };
 #[cfg(feature = "send")]
@@ -465,11 +465,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
             stream_data(&mut conn, deliver, tx, self.cfg.max_msg_byte).await?;
           }
           Err(err) => {
-            let reply = format_reply_line(
-              451,
-              &format!("4.3.0 {}", sanitize_reply_msg(&err.to_string())),
-            );
-            conn.write_all(&reply).await?;
+            write_deliver_err(&mut conn, deliver, &err).await?;
           }
         }
         state.reset_tx();
@@ -670,7 +666,16 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
               }
             }
             "MAIL" => {
-              if handle_submit_mail(&self.cfg, arg, conn.is_tls(), &mut state, &mut reply_buf) {
+              if handle_submit_mail(
+                &self.cfg,
+                arg,
+                conn.is_tls(),
+                &mut state,
+                deliver,
+                &mut reply_buf,
+              )
+              .await
+              {
                 bad_cmd_cnt = 0;
               } else if bump_bad_cmd(&mut bad_cmd_cnt, self.cfg.max_bad_cmd, &mut reply_buf) {
                 should_quit = true;
@@ -770,11 +775,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
             stream_data(&mut conn, deliver, tx, self.cfg.max_msg_byte).await?;
           }
           Err(err) => {
-            let reply = format_reply_line(
-              451,
-              &format!("4.3.0 {}", sanitize_reply_msg(&err.to_string())),
-            );
-            conn.write_all(&reply).await?;
+            write_deliver_err(&mut conn, deliver, &err).await?;
           }
         }
         state.reset_tx();

@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_kv_format::{FormatErr, WalRecord, decode_wal_stream};
+use anydb_kv_format::{FormatErr, VersionEdit, WalRecord, decode_wal_stream};
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
 use ihash::HashMap;
@@ -11,7 +11,6 @@ use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
   keys::{WAL_LIST_PAGE_SIZE, map_obj_err, parse_wal_seq, wal_prefix, wal_tail_key},
-  persist::publish_manifest_cas,
 };
 
 const MAX_CACHED_WAL_SEGS: usize = 64;
@@ -116,29 +115,25 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   /// Persists `Manifest.low_watermark_seq >= min_retained_seq` without deleting segments.
   pub async fn advance_low_watermark(&self, min_retained_seq: u64) -> LsmResult<u64> {
     let _flush_guard = self.inner.flush_gate.lock().await;
-    let (candidate, manifest_bytes, expected_ver, cur_wm) = {
+    let (edit, cur_wm) = {
       let st = self.inner.state.borrow();
       if min_retained_seq <= st.manifest.low_watermark_seq {
         return Ok(st.manifest.low_watermark_seq);
       }
-      let mut candidate = (*st.manifest).clone();
-      candidate.low_watermark_seq = min_retained_seq;
-      candidate.epoch = self.inner.cfg.epoch.0;
-      let bytes = anydb_kv_format::try_encode_manifest(&candidate)?;
-      (candidate, bytes, st.manifest_obj_ver, min_retained_seq)
+      let edit = VersionEdit {
+        shard_id: st.manifest.shard_id,
+        edit_seq: st.manifest.edit_seq.saturating_add(1),
+        epoch: self.inner.cfg.epoch.0,
+        next_sst_id: st.manifest.next_sst_id,
+        wal_flushed_seq: st.manifest.wal_flushed_seq,
+        low_watermark_seq: min_retained_seq,
+        add_sst_li: Vec::new(),
+        del_sst_id_li: Vec::new(),
+      };
+      (edit, min_retained_seq)
     };
-    let ver = publish_manifest_cas(
-      &self.inner.obj,
-      &self.inner.cfg,
-      candidate.next_sst_id,
-      &manifest_bytes,
-      expected_ver,
-    )
-    .await?;
-    let mut st = self.inner.state.borrow_mut();
-    st.manifest = Rc::new(candidate);
-    st.manifest_obj_ver = Some(ver);
-    st.wal_seg_cache.retain_since(cur_wm);
+    let _ = self.commit_version_edit_locked(edit).await?;
+    self.inner.state.borrow_mut().wal_seg_cache.retain_since(cur_wm);
     Ok(cur_wm)
   }
 

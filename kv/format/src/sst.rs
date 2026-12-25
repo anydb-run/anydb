@@ -1,62 +1,83 @@
-//! Streaming SST builder, incremental filter/index assembly, and fixed 48-byte footer.
+//! Streaming SST builder, incremental filter/index assembly, and fixed 64-byte footer.
 
 use core::mem;
-
-use ihash::hash64;
 
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   codec::{CompressionKind, checked_u32, crc32c, read_u16_le, read_u32_le, read_u64_le},
   error::{FormatErr, FormatResult},
-  filter::{FilterPolicy, SstFilterBuilder},
-  index::{BlockHandle, IndexEntry, SstIndex},
+  filter::{FilterPolicy, KeySplitFn, SstFilterBuilder},
+  index::{
+    BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES, EncodedIndex,
+    IndexEntry, SstIndex, shortest_separator,
+  },
 };
 
 /// Explicit SST file magic bytes (`ASST`).
 pub const SST_MAGIC: [u8; 4] = *b"ASST";
 /// Current SST, WAL, block, filter, index, and Manifest format version.
-pub const FORMAT_VER: u16 = 2;
+pub const FORMAT_VER: u16 = 3;
 /// Exact fixed byte length of [`SstFooter`].
-pub const FOOTER_LEN: usize = 48;
+pub const FOOTER_LEN: usize = 64;
+/// Checksum type tag indicating Castagnoli CRC32C (`1`).
+pub const CHECKSUM_TYPE_CRC32C: u8 = 1;
+/// Recommended single-tail `range_read` window (64 KiB) covering footer + top index + small filter.
+pub const SST_TAIL_PREFETCH_BYTES: usize = 64 * 1024;
 
-/// Fixed 48-byte SST trailer enabling single-range-read discovery of filter and index.
+/// Fixed 64-byte SST trailer enabling single-range-read discovery of filter, index, metaindex, and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SstFooter {
   /// Format version tag.
   pub ver: u16,
-  /// Reserved feature bit flags.
-  pub flags: u16,
+  /// Checksum algorithm identifier (`CHECKSUM_TYPE_CRC32C`).
+  pub checksum_type: u8,
+  /// Incompatible feature bitflags (unknown non-zero bits reject decoding).
+  pub incompat_flags: u32,
+  /// Compatible feature bitflags (`0` in phase 1).
+  pub compat_flags: u32,
   /// Byte offset of the uncompressed `AFLT` filter block.
   pub filter_off: u64,
   /// Byte length of the filter block.
   pub filter_len: u32,
-  /// Byte offset of the flat `AIDX` index block.
+  /// Byte offset of the top-level `AIDX` index block (immediately follows filter).
   pub index_off: u64,
-  /// Byte length of the index block.
+  /// Byte length of the top-level index block.
   pub index_len: u32,
+  /// Byte offset of optional metaindex section (immediately follows top-level index).
+  pub metaindex_off: u64,
+  /// Byte length of optional metaindex section.
+  pub metaindex_len: u32,
   /// Total entries across all data blocks.
   pub entry_cnt: u64,
+  /// Minimum MVCC timestamp across entries (`0` if unrecorded).
+  pub min_ts: u64,
+  /// Maximum MVCC timestamp across entries (`0` if unrecorded).
+  pub max_ts: u64,
 }
 
 impl SstFooter {
-  /// Serializes into an exact 48-byte array protected by CRC32C.
+  /// Serializes into an exact contiguous 64-byte array protected by CRC32C.
   pub fn encode(&self) -> [u8; FOOTER_LEN] {
     let mut out = [0_u8; FOOTER_LEN];
     out[0..4].copy_from_slice(&SST_MAGIC);
     out[4..6].copy_from_slice(&self.ver.to_le_bytes());
-    out[6..8].copy_from_slice(&self.flags.to_le_bytes());
-    out[8..16].copy_from_slice(&self.filter_off.to_le_bytes());
-    out[16..20].copy_from_slice(&self.filter_len.to_le_bytes());
-    out[20..28].copy_from_slice(&self.index_off.to_le_bytes());
-    out[28..32].copy_from_slice(&self.index_len.to_le_bytes());
-    out[32..40].copy_from_slice(&self.entry_cnt.to_le_bytes());
-    // bytes 40..44 reserved (zero).
-    let sum = crc32c(&out[..44]);
-    out[44..48].copy_from_slice(&sum.to_le_bytes());
+    out[6] = self.checksum_type;
+    // byte 7 reserved (zero).
+    out[8..12].copy_from_slice(&self.incompat_flags.to_le_bytes());
+    out[12..16].copy_from_slice(&self.compat_flags.to_le_bytes());
+    out[16..24].copy_from_slice(&self.filter_off.to_le_bytes());
+    out[24..32].copy_from_slice(&self.entry_cnt.to_le_bytes());
+    out[32..40].copy_from_slice(&self.min_ts.to_le_bytes());
+    out[40..48].copy_from_slice(&self.max_ts.to_le_bytes());
+    out[48..52].copy_from_slice(&self.filter_len.to_le_bytes());
+    out[52..56].copy_from_slice(&self.index_len.to_le_bytes());
+    out[56..60].copy_from_slice(&self.metaindex_len.to_le_bytes());
+    let sum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&sum.to_le_bytes());
     out
   }
 
-  /// Validates length, magic, version, and CRC32C and decodes the footer.
+  /// Validates length, magic, version, CRC32C, `incompat_flags`, and contiguous section arithmetic.
   pub fn decode(raw: &[u8]) -> FormatResult<Self> {
     if raw.len() != FOOTER_LEN {
       return Err(FormatErr::Truncated);
@@ -68,21 +89,71 @@ impl SstFooter {
     if ver != FORMAT_VER {
       return Err(FormatErr::UnsupportedVer(ver));
     }
-    let expected = read_u32_le(raw, 44)?;
-    let actual = crc32c(&raw[..44]);
+    let expected = read_u32_le(raw, 60)?;
+    let actual = crc32c(&raw[..60]);
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
+    let checksum_type = raw[6];
+    if checksum_type != CHECKSUM_TYPE_CRC32C {
+      return Err(FormatErr::UnsupportedCodec(checksum_type));
+    }
+    if raw[7] != 0 {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "footer reserved byte must be zero",
+      )));
+    }
+    let incompat_flags = read_u32_le(raw, 8)?;
+    if incompat_flags != 0 {
+      return Err(FormatErr::InvalidBlock(
+        format!("unsupported SST incompat_flags {incompat_flags:#x}").into(),
+      ));
+    }
+    let compat_flags = read_u32_le(raw, 12)?;
+    let filter_off = read_u64_le(raw, 16)?;
+    let entry_cnt = read_u64_le(raw, 24)?;
+    let min_ts = read_u64_le(raw, 32)?;
+    let max_ts = read_u64_le(raw, 40)?;
+    let filter_len = read_u32_le(raw, 48)?;
+    let index_len = read_u32_le(raw, 52)?;
+    let metaindex_len = read_u32_le(raw, 56)?;
+
+    let index_off = filter_off
+      .checked_add(u64::from(filter_len))
+      .ok_or(FormatErr::Truncated)?;
+    let metaindex_off = index_off
+      .checked_add(u64::from(index_len))
+      .ok_or(FormatErr::Truncated)?;
+
     Ok(Self {
       ver,
-      flags: read_u16_le(raw, 6)?,
-      filter_off: read_u64_le(raw, 8)?,
-      filter_len: read_u32_le(raw, 16)?,
-      index_off: read_u64_le(raw, 20)?,
-      index_len: read_u32_le(raw, 28)?,
-      entry_cnt: read_u64_le(raw, 32)?,
+      checksum_type,
+      incompat_flags,
+      compat_flags,
+      filter_off,
+      filter_len,
+      index_off,
+      index_len,
+      metaindex_off,
+      metaindex_len,
+      entry_cnt,
+      min_ts,
+      max_ts,
     })
   }
+}
+
+/// Returns the borrowed slice inside a prefetched tail `window` covering `[off, off + len)`, if fully contained.
+#[inline]
+pub fn slice_in_window(
+  window: &[u8],
+  window_off: u64,
+  off: u64,
+  len: u32,
+) -> Option<&[u8]> {
+  let rel_off = usize::try_from(off.checked_sub(window_off)?).ok()?;
+  let end = rel_off.checked_add(len as usize)?;
+  window.get(rel_off..end)
 }
 
 /// Completed SST tail emitted by [`SstStreamBuilder::finish`].
@@ -90,11 +161,15 @@ impl SstFooter {
 pub struct SstTail {
   /// Final flushed data block (if any entries remained buffered).
   pub last_block: Option<Vec<u8>>,
+  /// Second-level leaf `AIDX` partition blocks written before the filter (empty when flat).
+  pub index_partitions: Vec<Vec<u8>>,
   /// Encoded uncompressed `AFLT` filter frame.
   pub filter_bytes: Vec<u8>,
-  /// Encoded flat `eliasfano` `AIDX` index frame.
+  /// Encoded top-level `AIDX` index frame (flat or partitioned).
   pub index_bytes: Vec<u8>,
-  /// Encoded fixed 48-byte footer.
+  /// Encoded optional metaindex payload (written right after `index_bytes`).
+  pub metaindex_bytes: Vec<u8>,
+  /// Encoded fixed 64-byte footer.
   pub footer_bytes: [u8; FOOTER_LEN],
   /// Smallest key contained in this SST.
   pub min_key: Vec<u8>,
@@ -129,16 +204,23 @@ pub struct BuiltSst {
 #[derive(Debug)]
 pub struct SstStreamBuilder {
   target_block_byte: usize,
+  index_inline_threshold: usize,
+  index_partition_bytes: usize,
   compression: CompressionKind,
   filter_builder: SstFilterBuilder,
   written_off: u64,
   cur_block: BlockBuilder,
   cur_first: Vec<u8>,
   cur_last: Vec<u8>,
+  pending_index: Option<(Vec<u8>, BlockHandle)>,
   index: SstIndex,
   min_key: Vec<u8>,
   max_key: Vec<u8>,
   entry_cnt: u64,
+  min_ts: u64,
+  max_ts: u64,
+  compat_flags: u32,
+  metaindex_bytes: Vec<u8>,
 }
 
 impl Default for SstStreamBuilder {
@@ -152,16 +234,23 @@ impl SstStreamBuilder {
   pub fn new(block_size_byte: usize) -> Self {
     Self {
       target_block_byte: block_size_byte.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE),
+      index_inline_threshold: DEFAULT_INDEX_INLINE_THRESHOLD,
+      index_partition_bytes: DEFAULT_INDEX_PARTITION_BYTES,
       compression: CompressionKind::Lz4Frame,
       filter_builder: SstFilterBuilder::new_default(),
       written_off: 0,
       cur_block: BlockBuilder::new(),
       cur_first: Vec::new(),
       cur_last: Vec::new(),
+      pending_index: None,
       index: SstIndex::default(),
       min_key: Vec::new(),
       max_key: Vec::new(),
       entry_cnt: 0,
+      min_ts: 0,
+      max_ts: 0,
+      compat_flags: 0,
+      metaindex_bytes: Vec::new(),
     }
   }
 
@@ -210,6 +299,39 @@ impl SstStreamBuilder {
     self
   }
 
+  /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
+  #[inline]
+  pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
+    self.filter_builder = self.filter_builder.with_key_split(key_split);
+    self
+  }
+
+  /// Configures inline threshold and leaf partition target size for two-level index partitioning.
+  #[inline]
+  pub const fn with_index_partition_cfg(
+    mut self,
+    inline_threshold: usize,
+    partition_bytes: usize,
+  ) -> Self {
+    self.index_inline_threshold = inline_threshold;
+    self.index_partition_bytes = partition_bytes;
+    self
+  }
+
+  /// Records MVCC timestamp bounds and optional compatible flags in the 64-byte footer.
+  #[inline]
+  pub const fn with_ts_and_flags(
+    mut self,
+    min_ts: u64,
+    max_ts: u64,
+    compat_flags: u32,
+  ) -> Self {
+    self.min_ts = min_ts;
+    self.max_ts = max_ts;
+    self.compat_flags = compat_flags;
+    self
+  }
+
   /// Current retained capacity of the filter builder's reusable `Scratch`.
   #[inline]
   pub fn scratch_bytes(&self) -> usize {
@@ -224,9 +346,8 @@ impl SstStreamBuilder {
     self.max_key.clear();
     self.max_key.extend_from_slice(key);
 
-    // Hash each key once and feed the incremental chunked filter builder.
-    let h = hash64(key);
-    self.filter_builder.push(key, h)?;
+    // Hash the configured key prefix once and feed the incremental chunked filter builder.
+    self.filter_builder.push_key(key)?;
 
     if self.cur_block.is_empty() {
       self.cur_first.clear();
@@ -255,45 +376,84 @@ impl SstStreamBuilder {
       .written_off
       .checked_add(finished.len() as u64)
       .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
-    self.index.entry_li.push(IndexEntry {
-      first_key: mem::take(&mut self.cur_first),
-      last_key: mem::take(&mut self.cur_last),
-      handle,
-    });
+
+    let first_key = mem::take(&mut self.cur_first);
+    let last_key = mem::take(&mut self.cur_last);
+    if let Some((prev_last, prev_handle)) = self.pending_index.replace((last_key, handle)) {
+      let sep_key = shortest_separator(&prev_last, &first_key);
+      self.index.entry_li.push(IndexEntry {
+        sep_key,
+        handle: prev_handle,
+      });
+    }
+
     Ok(Some(finished))
   }
 
-  /// Finalizes the trailing data block, uncompressed filter, flat index, and 48-byte footer.
+  /// Finalizes the trailing data block, optional partition blocks, filter, index, and 64-byte footer.
   pub fn finish(mut self) -> FormatResult<SstTail> {
     if self.entry_cnt == 0 {
       return Err(FormatErr::InvalidBlock(Box::from("cannot build empty SST")));
     }
     let last_block = self.flush_block()?;
+    if let Some((last_key, last_handle)) = self.pending_index.take() {
+      self.index.entry_li.push(IndexEntry {
+        sep_key: last_key,
+        handle: last_handle,
+      });
+    }
+
+    let EncodedIndex {
+      top_bytes: index_bytes,
+      partitions: index_partitions,
+    } = self.index.encode_partitioned_at(
+      self.written_off,
+      self.index_partition_bytes,
+      self.index_inline_threshold,
+    )?;
+
+    let mut filter_off = self.written_off;
+    for part in &index_partitions {
+      filter_off = filter_off
+        .checked_add(part.len() as u64)
+        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
+    }
+
     let filter_bytes = self.filter_builder.finish()?.try_encode()?;
-    let filter_off = self.written_off;
     let filter_len = checked_u32(filter_bytes.len())?;
     let index_off = filter_off
       .checked_add(filter_bytes.len() as u64)
       .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
-
-    let index_bytes = self.index.encode_checked()?;
     let index_len = checked_u32(index_bytes.len())?;
+    let metaindex_bytes = mem::take(&mut self.metaindex_bytes);
+    let metaindex_off = index_off
+      .checked_add(index_bytes.len() as u64)
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
+    let metaindex_len = checked_u32(metaindex_bytes.len())?;
 
     let footer = SstFooter {
       ver: FORMAT_VER,
-      flags: 0,
+      checksum_type: CHECKSUM_TYPE_CRC32C,
+      incompat_flags: 0,
+      compat_flags: self.compat_flags,
       filter_off,
       filter_len,
       index_off,
       index_len,
+      metaindex_off,
+      metaindex_len,
       entry_cnt: self.entry_cnt,
+      min_ts: self.min_ts,
+      max_ts: self.max_ts,
     };
     let footer_bytes = footer.encode();
 
     Ok(SstTail {
       last_block,
+      index_partitions,
       filter_bytes,
       index_bytes,
+      metaindex_bytes,
       footer_bytes,
       min_key: self.min_key,
       max_key: self.max_key,
@@ -366,6 +526,26 @@ impl SstBuilder {
     self
   }
 
+  /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
+  #[inline]
+  pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
+    self.inner = self.inner.with_key_split(key_split);
+    self
+  }
+
+  /// Configures inline threshold and leaf partition target size for two-level index partitioning.
+  #[inline]
+  pub fn with_index_partition_cfg(
+    mut self,
+    inline_threshold: usize,
+    partition_bytes: usize,
+  ) -> Self {
+    self.inner = self
+      .inner
+      .with_index_partition_cfg(inline_threshold, partition_bytes);
+    self
+  }
+
   /// Current retained capacity of the filter builder's reusable `Scratch`.
   #[inline]
   pub fn scratch_bytes(&self) -> usize {
@@ -380,14 +560,18 @@ impl SstBuilder {
     Ok(())
   }
 
-  /// Finalizes data blocks, uncompressed filter, flat `eliasfano` index, and 48-byte footer.
+  /// Finalizes data blocks, optional index partitions, filter, index, metaindex, and 64-byte footer.
   pub fn finish(mut self) -> FormatResult<BuiltSst> {
     let tail = self.inner.finish()?;
     if let Some(block) = tail.last_block {
       self.buf.extend_from_slice(&block);
     }
+    for part in tail.index_partitions {
+      self.buf.extend_from_slice(&part);
+    }
     self.buf.extend_from_slice(&tail.filter_bytes);
     self.buf.extend_from_slice(&tail.index_bytes);
+    self.buf.extend_from_slice(&tail.metaindex_bytes);
     self.buf.extend_from_slice(&tail.footer_bytes);
 
     Ok(BuiltSst {

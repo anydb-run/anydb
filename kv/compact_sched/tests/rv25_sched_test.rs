@@ -86,7 +86,12 @@ impl ObjStore for InMemObj {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.map.borrow().get(key.as_str()).cloned().ok_or(ObjErr::NotFound)
+    self
+      .map
+      .borrow()
+      .get(key.as_str())
+      .cloned()
+      .ok_or(ObjErr::NotFound)
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
@@ -319,7 +324,13 @@ fn rv25_scheduler_skips_inflight_ssts_and_fails_stale_group() {
         },
       ],
     };
-    assert!(sched.maybe_schedule(&level_snap, 25).await.unwrap().is_none());
+    assert!(
+      sched
+        .maybe_schedule(&level_snap, 25)
+        .await
+        .unwrap()
+        .is_none()
+    );
 
     for i in 0..2_u64 {
       let c = sched.store().claim_job("w", 30 + i).await.unwrap().unwrap();

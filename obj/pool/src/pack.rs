@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, RangeSpec};
 use blob_pack::{
   CompactionPicker, CompactionPolicy, MIN_ALIGN_SHIFT, NeedleSpan, PackBuilder, PackIndexRef,
   PackStat, PackTrailer, PackView, TRAILER_LEN, decode_needle_record,
@@ -13,10 +13,11 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  types::MAX_INLINE_ITEM_BYTES,
 };
 
-/// Minimum single-item payload size targeted for `blob_pack` aggregation (> 16 KiB).
-pub const MIN_PACKED_ITEM_BYTES: usize = 16 * 1024 + 1;
+/// Minimum single-item payload size targeted exclusively for `blob_pack` (> 16 KiB).
+pub const MIN_PACKED_ITEM_BYTES: usize = MAX_INLINE_ITEM_BYTES + 1;
 /// Maximum single-item payload size targeted for `blob_pack` aggregation (1 MiB).
 pub const MAX_PACKED_ITEM_BYTES: usize = 1024 * 1024;
 /// Default immutable pack volume sealing threshold (64 MiB).
@@ -262,12 +263,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     // Packed volumes must remain uncompressed (`Raw`) so needle lookups hit `range_read_single_raw`
     // without fetching or decompressing the whole pack.
     let live_bytes: u64 = items.iter().map(|(_, b)| b.len() as u64).sum();
-    let total_bytes = pack_bytes.len() as u64;
-    let mut raw_cond = cond;
-    raw_cond.codec = CodecKind::Raw;
-    let meta = self.put_ec(pack_key, &pack_bytes, raw_cond).await?;
-    self.record_pack_stat_delta(total_bytes as i64, live_bytes as i64);
-    Ok(meta)
+    self
+      .put_ec_packed_raw(pack_key, &pack_bytes, cond, live_bytes)
+      .await
   }
 
   async fn fetch_pack_trailer_and_index(
@@ -435,6 +433,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       })
     })?;
     let mut live_map: HashMap<u64, &[u8]> = HashMap::with_capacity(live_blob_ids.len());
+    let mut old_needle_bytes = 0_u64;
     for item in view.iter() {
       let (blob_id, payload) = item.map_err(|_| {
         PoolErr::Obj(ObjErr::Corrupt {
@@ -442,10 +441,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           actual: 0,
         })
       })?;
+      old_needle_bytes = old_needle_bytes.saturating_add(payload.len() as u64);
       live_map.insert(blob_id, payload);
     }
 
-    let old_pack_bytes = raw.len() as i64;
     let mut migrated_bytes = 0_u64;
     let mut migrated = Vec::with_capacity(live_blob_ids.len());
     for &id in live_blob_ids {
@@ -467,7 +466,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
 
     if self.delete_ec(old_pack_key).await? {
-      self.record_pack_stat_delta(-old_pack_bytes, -(migrated_bytes as i64));
+      self
+        .state
+        .borrow_mut()
+        .absorb_reclaimed_pack_dead(old_needle_bytes.saturating_sub(migrated_bytes));
+      self.flush_aux_if_dirty().await?;
     }
     Ok(out_meta)
   }

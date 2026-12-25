@@ -3,7 +3,7 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric,
-  decode_adjacency, decode_vector, encode_adjacency,
+  decode_adjacency, decode_node_layers, decode_vector,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
@@ -71,7 +71,7 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
     assert_eq!(state_entry_at(&raw_kv, &spec).await?, Some(entry));
     let old_level0 = decode_adjacency(
       &raw_kv
-        .get(&spec.adjacency_key(0, entry)?, None, None)
+        .get(&spec.adjacency_key(entry)?, None, None)
         .await?
         .ok_or(Error::CorruptEntry("entry lost its level-0 row"))?,
     )?;
@@ -92,13 +92,17 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       1,
       "an entry overwrite is one atomic transaction"
     );
+    let adj_after_rewrite = raw_kv
+      .get(&spec.adjacency_key(entry)?, None, None)
+      .await?
+      .ok_or(Error::CorruptEntry("entry adjacency row vanished"))?;
+    let layers_after_rewrite = decode_node_layers(&adj_after_rewrite)?;
     assert_eq!(
-      decode_adjacency(
-        &raw_kv
-          .get(&spec.adjacency_key(0, entry)?, None, None)
-          .await?
-          .ok_or(Error::CorruptEntry("entry level-0 row vanished"))?,
-      )?,
+      layers_after_rewrite
+        .layer_li
+        .first()
+        .cloned()
+        .unwrap_or_default(),
       old_level0,
       "the write must keep the existing level-0 adjacency for the merge"
     );
@@ -112,25 +116,13 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       new_vector
     );
     assert!(
-      raw_kv
-        .get(&spec.tombstone_key(entry)?, None, None)
-        .await?
-        .is_none(),
+      !layers_after_rewrite.tombstone,
       "an overwrite must leave the node live"
     );
-    for layer in 1..=entry_level {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let raw = raw_kv
-        .get(&spec.adjacency_key(layer_u8, entry)?, None, None)
-        .await?
-        .ok_or(Error::CorruptEntry("entry upper row vanished"))?;
-      let neighbor_li = decode_adjacency(&raw)?;
-      assert_eq!(
-        raw,
-        encode_adjacency(&neighbor_li),
-        "upper-level row at layer {layer} must store adjacency only"
-      );
-    }
+    assert!(
+      layers_after_rewrite.layer_li.len() > entry_level,
+      "merged row must keep all layers 0..={entry_level}"
+    );
     let cached = index
       .upper()
       .get(0, entry)
@@ -143,31 +135,21 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
 
     assert_eq!(index.flush_delta(64, budget).await?, 1);
     assert_eq!(state_entry_at(&raw_kv, &spec).await?, Some(entry));
-    let after_level0 = decode_adjacency(
-      &raw_kv
-        .get(&spec.adjacency_key(0, entry)?, None, None)
-        .await?
-        .ok_or(Error::CorruptEntry(
-          "entry lost its level-0 row after merge",
-        ))?,
-    )?;
+    let merged_raw = raw_kv
+      .get(&spec.adjacency_key(entry)?, None, None)
+      .await?
+      .ok_or(Error::CorruptEntry(
+        "entry lost its adjacency row after merge",
+      ))?;
+    let merged_layers = decode_node_layers(&merged_raw)?;
     assert!(
-      !after_level0.is_empty(),
+      !merged_layers.layer_li.first().is_none_or(Vec::is_empty),
       "the merge must relink the overwritten entry"
     );
-    for layer in 1..=entry_level {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let raw = raw_kv
-        .get(&spec.adjacency_key(layer_u8, entry)?, None, None)
-        .await?
-        .ok_or(Error::CorruptEntry("entry upper row vanished after merge"))?;
-      let neighbor_li = decode_adjacency(&raw)?;
-      assert_eq!(
-        raw,
-        encode_adjacency(&neighbor_li),
-        "merged upper-level row at layer {layer} must store adjacency only"
-      );
-    }
+    assert!(
+      merged_layers.layer_li.len() > entry_level,
+      "merged row must keep upper layers 0..={entry_level}"
+    );
     let found = index.search(&new_vector, 4, 32, budget).await?;
     assert_eq!(found.first().map(|(id, _)| *id), Some(entry));
     for (node, vector) in &node_li {
@@ -185,34 +167,22 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
     // the merge, so `put_node` followed by `enqueue` also relinks the entry.
     let third_vector = [0.0_f32, 9.0, 0.0, 0.0];
     index.put_node(entry, &third_vector, &[], budget).await?;
-    let level0 = decode_adjacency(
-      &raw_kv
-        .get(&spec.adjacency_key(0, entry)?, None, None)
-        .await?
-        .ok_or(Error::CorruptEntry(
-          "entry lost its level-0 row after put_node",
-        ))?,
-    )?;
+    let put_raw = raw_kv
+      .get(&spec.adjacency_key(entry)?, None, None)
+      .await?
+      .ok_or(Error::CorruptEntry(
+        "entry lost its adjacency row after put_node",
+      ))?;
+    let put_layers = decode_node_layers(&put_raw)?;
     assert!(
-      !level0.is_empty(),
+      !put_layers.layer_li.first().is_none_or(Vec::is_empty),
       "put_node must keep the existing level-0 adjacency"
     );
     assert!(index.upper().get(1, entry).is_none());
-    for layer in 1..=entry_level {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let raw = raw_kv
-        .get(&spec.adjacency_key(layer_u8, entry)?, None, None)
-        .await?
-        .ok_or(Error::CorruptEntry(
-          "entry upper row vanished after put_node",
-        ))?;
-      let neighbor_li = decode_adjacency(&raw)?;
-      assert_eq!(
-        raw,
-        encode_adjacency(&neighbor_li),
-        "put_node upper-level row at layer {layer} must store adjacency only"
-      );
-    }
+    assert!(
+      put_layers.layer_li.len() > entry_level,
+      "put_node must keep upper layers 0..={entry_level}"
+    );
     index.enqueue(entry, budget).await?;
     assert_eq!(index.flush_delta(64, budget).await?, 1);
     let found = index.search(&third_vector, 4, 32, budget).await?;

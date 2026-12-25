@@ -1526,8 +1526,8 @@ async fn rv18_04_poll_ready_discovers_external_tenant_after_empty_cache() {
   assert!(reader.poll_ready(1_000, 16).await.unwrap().is_empty());
   assert_eq!(reader.next_due_ms().await.unwrap(), None);
 
-  // External handle writes a future item and an immediate item for a brand-new tenant.
-  let writer = KvTriggerOutbox::new(kv.clone());
+  // External handle shares the per-store hub and notifies commit for a brand-new tenant.
+  let writer = KvTriggerOutbox::new(kv.clone()).with_hub(reader.hub());
   let t_ext = TenantId::new(7_001).unwrap();
   let mut txn = kv.begin(None).await.unwrap();
   let mut future = sample_item(51_001, "/ops/cert/ext", 2, 10);
@@ -1546,6 +1546,7 @@ async fn rv18_04_poll_ready_discovers_external_tenant_after_empty_cache() {
     .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
+  writer.notify_tenant_committed(t_ext);
 
   let ready = reader.poll_ready(1_500, 16).await.unwrap();
   assert_eq!(ready.len(), 1);
@@ -1619,7 +1620,7 @@ async fn rv28_03_poll_ready_uses_cache_and_discovers_external_tenant_without_ful
   let base_disc = reader.full_discovery_cnt();
   assert_eq!(base_disc, 1);
 
-  let writer = KvTriggerOutbox::new(kv2.clone());
+  let writer = KvTriggerOutbox::new(kv2.clone()).with_hub(reader.hub());
   let t_ext = TenantId::new(7_002).unwrap();
   let mut wtxn = kv2.begin(None).await.unwrap();
   let mut ext_item = sample_item(62_001, "/ops/cert/ext", 2, 10);
@@ -1632,6 +1633,7 @@ async fn rv28_03_poll_ready_uses_cache_and_discovers_external_tenant_without_ful
     .commit(&[kv2.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
+  writer.notify_tenant_committed(t_ext);
 
   let ready = reader.poll_ready(1_500, 16).await.unwrap();
   assert_eq!(ready.len(), 1);
@@ -1665,4 +1667,308 @@ async fn rv28_03_poll_ready_uses_cache_and_discovers_external_tenant_without_ful
   assert_eq!(refreshed.len(), 2);
   assert!(refreshed.iter().any(|it| it.event.event_id == 62_002));
   assert_eq!(reader.full_discovery_cnt(), base_disc + 1);
+}
+
+#[derive(Clone)]
+struct CountingScanStore {
+  inner: MemKvStore,
+  scan_cnt: Rc<Cell<usize>>,
+}
+
+struct CountingScanTxn<T> {
+  inner: T,
+  scan_cnt: Rc<Cell<usize>>,
+}
+
+impl<T: KvTxn> KvTxn for CountingScanTxn<T> {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit(fence_li, deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CountingScanStore {
+  type Txn = CountingScanTxn<<MemKvStore as KvStore>::Txn>;
+
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(fence_li, item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(CountingScanTxn {
+      inner: self.inner.begin(deadline).await?,
+      scan_cnt: Rc::clone(&self.scan_cnt),
+    })
+  }
+}
+
+#[hio::test]
+async fn rv38_05_cross_store_isolation_rollback_burst_and_delayed_commit() {
+  // 1. Cross-store isolation on the same thread: Store A writes 10 new tenants -> Store B does 0 extra scans.
+  let store_a = MemKvStore::new();
+  let scan_b = Rc::new(Cell::new(0));
+  let store_b = CountingScanStore {
+    inner: MemKvStore::new(),
+    scan_cnt: Rc::clone(&scan_b),
+  };
+  let outbox_a = KvTriggerOutbox::new(store_a.clone());
+  let outbox_b = KvTriggerOutbox::new(store_b.clone());
+  assert!(outbox_b.poll_ready(2_000, 16).await.unwrap().is_empty());
+  scan_b.set(0);
+
+  let mut txn_a = store_a.begin(None).await.unwrap();
+  for offset in 0..10_u64 {
+    let tid = TenantId::new(8_001 + offset).unwrap();
+    let mut item = sample_item(70_001 + offset, "/ops/cert/iso", 2, 10);
+    item.event.origin_tenant_id = tid;
+    item.event.runner_tenant_id = tid;
+    item.tenant_id = tid;
+    outbox_a.enqueue_in_txn(&mut txn_a, &item).unwrap();
+  }
+  txn_a
+    .commit(&[store_a.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+
+  assert!(outbox_b.poll_ready(2_000, 16).await.unwrap().is_empty());
+  assert_eq!(outbox_b.next_due_ms().await.unwrap(), None);
+  assert_eq!(
+    scan_b.get(),
+    0,
+    "Store A writes must trigger 0 KV probes on independent Store B"
+  );
+
+  // 2. Rollback never pollutes active_tenants: subsequent poll_ready/next_due_ms do 0 KV scans.
+  let scan_rb = Rc::new(Cell::new(0));
+  let kv_rb = CountingScanStore {
+    inner: MemKvStore::new(),
+    scan_cnt: Rc::clone(&scan_rb),
+  };
+  let outbox_rb = KvTriggerOutbox::new(kv_rb.clone());
+  assert!(outbox_rb.poll_ready(2_000, 16).await.unwrap().is_empty());
+  let mut tx_abort = kv_rb.begin(None).await.unwrap();
+  let t_abort = TenantId::new(8_500).unwrap();
+  let mut abort_item = sample_item(70_500, "/ops/cert/rb", 2, 10);
+  abort_item.event.origin_tenant_id = t_abort;
+  abort_item.event.runner_tenant_id = t_abort;
+  abort_item.tenant_id = t_abort;
+  outbox_rb
+    .enqueue_in_txn(&mut tx_abort, &abort_item)
+    .unwrap();
+  assert!(
+    !outbox_rb.is_tenant_cached(t_abort),
+    "uncommitted enqueue_in_txn must not populate authoritative active_tenants"
+  );
+  tx_abort.rollback().await.unwrap();
+  let _ = outbox_rb.poll_ready(2_000, 16).await.unwrap();
+  assert!(!outbox_rb.is_tenant_cached(t_abort));
+  scan_rb.set(0);
+  assert!(outbox_rb.poll_ready(2_000, 16).await.unwrap().is_empty());
+  assert_eq!(outbox_rb.next_due_ms().await.unwrap(), None);
+  assert_eq!(
+    scan_rb.get(),
+    0,
+    "rolled-back tenant must not stay cached and force scans on later polls"
+  );
+
+  // 3. Burst 300 new tenants (> 256) are all discovered without silent truncation.
+  let kv_burst = MemKvStore::new();
+  let reader_burst = KvTriggerOutbox::new(kv_burst.clone());
+  assert!(reader_burst.poll_ready(2_000, 16).await.unwrap().is_empty());
+  let writer_burst = KvTriggerOutbox::new(kv_burst.clone()).with_hub(reader_burst.hub());
+  let mut txn_burst = kv_burst.begin(None).await.unwrap();
+  let mut burst_tids = Vec::with_capacity(300);
+  for idx in 0..300_u64 {
+    let tid = TenantId::new(9_001 + idx).unwrap();
+    burst_tids.push(tid);
+    let mut item = sample_item(71_001 + idx, "/ops/cert/burst", 2, 10);
+    item.event.origin_tenant_id = tid;
+    item.event.runner_tenant_id = tid;
+    item.tenant_id = tid;
+    writer_burst.enqueue_in_txn(&mut txn_burst, &item).unwrap();
+  }
+  txn_burst
+    .commit(&[kv_burst.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+  writer_burst.notify_tenants_committed(&burst_tids);
+  let ready_burst = reader_burst.poll_ready(2_000, 500).await.unwrap();
+  assert_eq!(
+    ready_burst.len(),
+    300,
+    "all 300 burst tenants must be discovered without dropping beyond 256"
+  );
+
+  // 4. Delayed commit after 20 poll_ready calls is still 100% discovered once committed.
+  let kv_delay = MemKvStore::new();
+  let reader_delay = KvTriggerOutbox::new(kv_delay.clone());
+  assert!(reader_delay.poll_ready(2_000, 16).await.unwrap().is_empty());
+  let writer_delay = KvTriggerOutbox::new(kv_delay.clone()).with_hub(reader_delay.hub());
+  let t_delay = TenantId::new(9_999).unwrap();
+  let mut txn_delay = kv_delay.begin(None).await.unwrap();
+  let mut delay_item = sample_item(79_999, "/ops/cert/delay", 2, 10);
+  delay_item.event.origin_tenant_id = t_delay;
+  delay_item.event.runner_tenant_id = t_delay;
+  delay_item.tenant_id = t_delay;
+  writer_delay
+    .enqueue_in_txn(&mut txn_delay, &delay_item)
+    .unwrap();
+  assert!(!reader_delay.is_tenant_cached(t_delay));
+  for _ in 0..20 {
+    assert!(reader_delay.poll_ready(2_000, 16).await.unwrap().is_empty());
+  }
+  txn_delay
+    .commit(&[kv_delay.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+  writer_delay.notify_tenant_committed(t_delay);
+  let ready_delay = reader_delay.poll_ready(2_000, 16).await.unwrap();
+  assert_eq!(ready_delay.len(), 1);
+  assert_eq!(ready_delay[0].event.event_id, 79_999);
 }

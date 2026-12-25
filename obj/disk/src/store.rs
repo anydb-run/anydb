@@ -8,42 +8,39 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr,
-  ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
+  Checksum, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
 };
 use anydb_spi_type::Epoch;
-use crc32c_simd::crc32c;
 use hio::{
   fs::{create_dir_all, remove_file},
   sync::Mutex,
 };
-use ihash::{HashMap, HashMapExt, hash64};
+use ihash::{HashMap, hash64};
 use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
 
 use crate::{
   catalog::{
-    CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
-    CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, append_wal_record,
+    CATALOG_DIR, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_MAN_TMP_FILE, CATALOG_WAL_FILE,
+    CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, WalWriter,
   },
-  catalog_sync::{
-    CatalogState, apply_wal_record, collect_live_snapshot, load_catalog_state,
-    seed_active_seg_entries,
-  },
+  catalog_sync::{CatalogState, apply_wal_record, collect_active_seg_entries, load_catalog_state},
   cfg::{DiskCfg, SyncPolicy, acquire_lock_file},
-  format::{DEFAULT_BLOCK_BYTE, from_tier_codec, pack_meta_flags, tier_profile_for_codec},
+  format::{
+    DEFAULT_BLOCK_BYTE, from_tier_codec, pack_meta_flags, prepare_frame_write,
+    tier_profile_for_codec,
+  },
   seal::estimate_seal_reserve,
   seg_io::{
-    AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, SEGMENT_HEADER_LEN,
-    TailPageBuf, append_frame_at, lookup_segment_seal, map_vol_err, open_fresh_segment,
-    read_and_verify_segment_header, read_frame_header_at, write_seal_to_segment,
+    AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, FrameWriteParts,
+    SEGMENT_HEADER_LEN, TailPageBuf, advance_active_seg_tail, append_frame_at, lookup_segment_seal,
+    map_vol_err, open_fresh_segment, read_and_verify_segment_header, read_frame_header_at,
+    write_seal_to_segment,
   },
-  seg_proto::{
-    FRAME_FLAG_HIGH_ENTROPY, FrameHeader, FrameMeta, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
-    SealMetaExt, Superblock,
-  },
+  seg_proto::{SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE, SealMetaExt, Superblock},
   stream::StreamReadStats,
   vol::VolBackend,
-  vol_bind::{load_or_format_bound_superblock, reject_unbound_existing_catalog},
+  vol_bind::{BindIdentity, load_or_format_bound_superblock, reject_unbound_existing_catalog},
 };
 
 const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
@@ -53,7 +50,6 @@ const AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct VolRuntimeMeta {
   pub(crate) sb: Superblock,
-  pub(crate) next_sb_slot: u64,
   pub(crate) active_seg_id: u64,
   pub(crate) active_seg_off: u64,
   pub(crate) next_seg_id: u64,
@@ -67,6 +63,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) fence_cache: RefCell<HashMap<String, Epoch>>,
   pub(crate) catalog_gate: Mutex<()>,
   pub(crate) catalog: RefCell<CatalogState>,
+  pub(crate) wal_writer: Mutex<WalWriter>,
   pub(crate) vol_meta: RefCell<VolRuntimeMeta>,
   pub(crate) tail_page: RefCell<Option<TailPageBuf>>,
   pub(crate) write_scratch: RefCell<Vec<u8>>,
@@ -92,6 +89,15 @@ pub(crate) fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   }
 }
 
+fn gen_v4_uuid(label: &str) -> ObjResult<[u8; 16]> {
+  let mut id = [0u8; 16];
+  getrandom::fill(&mut id)
+    .map_err(|e| ObjErr::Backend(format!("getrandom failed for {label}: {e}").into()))?;
+  id[6] = (id[6] & 0x0f) | 0x40;
+  id[8] = (id[8] & 0x3f) | 0x80;
+  Ok(id)
+}
+
 impl<V: VolStore> DiskObjStore<V> {
   /// Opens a segment-append store over an explicit [`VolStore`] using `DEFAULT_SEG_BYTES`.
   pub async fn open_with_vol(cfg: DiskCfg, vol: V) -> ObjResult<Self> {
@@ -100,7 +106,17 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Opens a segment-append store over an explicit [`VolStore`] and uniform segment size.
   pub async fn open_with_vol_and_seg(cfg: DiskCfg, vol: V, seg_bytes: u64) -> ObjResult<Self> {
-    Self::open_with_vol_and_seg_inner(cfg, vol, seg_bytes, None).await
+    Self::open_with_vol_and_seg_inner(cfg, vol, seg_bytes, None, None).await
+  }
+
+  /// Opens a segment-append store over an explicit [`VolStore`] bound to `cluster_uuid`.
+  pub async fn open_with_cluster_vol(
+    cfg: DiskCfg,
+    vol: V,
+    seg_bytes: u64,
+    cluster_uuid: [u8; 16],
+  ) -> ObjResult<Self> {
+    Self::open_with_vol_and_seg_inner(cfg, vol, seg_bytes, None, Some(cluster_uuid)).await
   }
 
   pub(crate) async fn open_with_vol_and_seg_inner(
@@ -108,6 +124,7 @@ impl<V: VolStore> DiskObjStore<V> {
     vol: V,
     seg_bytes: u64,
     raw_path: Option<&Path>,
+    expected_cluster_uuid: Option<[u8; 16]>,
   ) -> ObjResult<Self> {
     if cfg.block_byte == 0 {
       cfg.block_byte = DEFAULT_BLOCK_BYTE;
@@ -115,37 +132,41 @@ impl<V: VolStore> DiskObjStore<V> {
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     reject_unbound_existing_catalog(&catalog_dir).await?;
     create_dir_all(&catalog_dir).await.map_err(map_io)?;
-    let tmp_idx = catalog_dir.join(CATALOG_IDX_TMP_FILE);
-    let _ = remove_file(&tmp_idx).await;
+    let _ = remove_file(&catalog_dir.join(CATALOG_IDX_TMP_FILE)).await;
+    let _ = remove_file(&catalog_dir.join(CATALOG_MAN_TMP_FILE)).await;
 
     let lock_path = catalog_dir.join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
-    let mut fresh_uuid = [0u8; 16];
-    getrandom::fill(&mut fresh_uuid)
-      .map_err(|e| ObjErr::Backend(format!("getrandom failed for vol_uuid: {e}").into()))?;
-    fresh_uuid[6] = (fresh_uuid[6] & 0x0f) | 0x40;
-    fresh_uuid[8] = (fresh_uuid[8] & 0x3f) | 0x80;
-    let (sb, next_sb_slot) =
-      load_or_format_bound_superblock(&catalog_dir, &vol, fresh_uuid, seg_bytes, raw_path).await?;
+    let fresh_cluster_uuid = gen_v4_uuid("cluster_uuid")?;
+    let fresh_uuid = gen_v4_uuid("vol_uuid")?;
+    let sb = load_or_format_bound_superblock(
+      &catalog_dir,
+      &vol,
+      BindIdentity {
+        expected_cluster_uuid,
+        fresh_cluster_uuid,
+        fresh_vol_uuid: fresh_uuid,
+        seg_bytes,
+        raw_path,
+      },
+    )
+    .await?;
 
-    let idx_path = catalog_dir.join(CATALOG_IDX_FILE);
     let wal_path = catalog_dir.join(CATALOG_WAL_FILE);
 
     let effective_seg_bytes = sb.seg_bytes.get();
     let mut vol_meta = VolRuntimeMeta {
       sb,
-      next_sb_slot,
       active_seg_id: sb.active_seg_id.get(),
-      active_seg_off: sb.active_seg_off.get(),
+      active_seg_off: SEGMENT_HEADER_LEN,
       next_seg_id: sb.next_seg_id.get(),
       seg_bytes: effective_seg_bytes,
     };
 
-    let mut cat = CatalogState::default();
-    let mut fence_cache = HashMap::new();
-    let (tail_max_seg, tail_max_frame_off) =
-      load_catalog_state(&idx_path, &wal_path, &mut cat, Some(&mut fence_cache)).await?;
+    let (mut cat, fence_cache, tail_max_seg, tail_max_frame_off) =
+      load_catalog_state(&catalog_dir, &wal_path).await?;
+    let mut wal_writer = WalWriter::new(wal_path);
 
     let mut tail_page = None;
     if vol_meta.active_seg_id == u64::MAX {
@@ -161,35 +182,41 @@ impl<V: VolStore> DiskObjStore<V> {
       vol_meta.active_seg_id = new_id;
       vol_meta.active_seg_off = SEGMENT_HEADER_LEN;
       vol_meta.next_seg_id = new_id + 1;
-      Self::persist_superblock_with_cat(&vol, &wal_path, cfg.sync_policy, &mut cat, &mut vol_meta)
-        .await?;
+      Self::persist_superblock_with_cat(
+        &vol,
+        &mut wal_writer,
+        cfg.sync_policy,
+        &mut cat,
+        &mut vol_meta,
+      )
+      .await?;
+      cat.active_seg_id = Some(new_id);
     } else {
       let _ =
         read_and_verify_segment_header(&vol, vol_meta.active_seg_id, effective_seg_bytes).await?;
+      let (active_entries, lsm_max_end) =
+        collect_active_seg_entries(&cat.lsm, &cat.overlay, vol_meta.active_seg_id).await?;
+      cat.active_seg_id = Some(vol_meta.active_seg_id);
+      cat.active_seg_entries = active_entries;
       let mut resolved_max_end = None;
       if let Some(m_seg) = tail_max_seg
         && m_seg == vol_meta.active_seg_id
       {
         resolved_max_end = tail_max_frame_off;
-      } else if tail_max_seg.is_none() && cat.index.is_some() {
-        let target_vol_id = vol_meta.active_seg_id + 1;
-        for (_, entry) in collect_live_snapshot(&cat).await? {
-          if entry.vol_id == target_vol_id {
-            let end = entry
-              .offset
-              .saturating_add(FRAME_HEADER_LEN)
-              .saturating_add(u64::from(entry.key_len))
-              .saturating_add(u64::from(entry.stored_len));
-            resolved_max_end = Some(resolved_max_end.unwrap_or(0).max(end));
-          }
-        }
+      } else if tail_max_seg.is_none() && !cat.lsm.is_empty() {
+        resolved_max_end = lsm_max_end;
       }
       if let Some(frame_end) = resolved_max_end {
         vol_meta.active_seg_off = vol_meta.active_seg_off.max(frame_end);
       }
-      vol_meta.active_seg_off = vol_meta.active_seg_off.max(SEGMENT_HEADER_LEN);
+      vol_meta.active_seg_off = advance_active_seg_tail(
+        &vol,
+        vol_meta.active_seg_id,
+        effective_seg_bytes,
+        vol_meta.active_seg_off,
+      )
+      .await;
     }
-    seed_active_seg_entries(&mut cat, vol_meta.active_seg_id).await?;
 
     let local_codec =
       LocalTierCodec::new().map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
@@ -199,6 +226,7 @@ impl<V: VolStore> DiskObjStore<V> {
       fence_cache: RefCell::new(fence_cache),
       catalog_gate: Mutex::new(()),
       catalog: RefCell::new(cat),
+      wal_writer: Mutex::new(wal_writer),
       vol_meta: RefCell::new(vol_meta),
       tail_page: RefCell::new(tail_page),
       write_scratch: RefCell::new(Vec::new()),
@@ -235,6 +263,12 @@ impl<V: VolStore> DiskObjStore<V> {
   #[must_use]
   pub fn vol_uuid(&self) -> [u8; 16] {
     self.vol_meta.borrow().sb.vol_uuid
+  }
+
+  /// Returns the bound cluster UUID from the loaded superblock.
+  #[must_use]
+  pub fn cluster_uuid(&self) -> [u8; 16] {
+    self.vol_meta.borrow().sb.cluster_uuid
   }
 
   /// Returns configured uniform segment stride in bytes.
@@ -304,7 +338,7 @@ impl<V: VolStore> DiskObjStore<V> {
     &self,
     key: &ObjKey,
   ) -> ObjResult<Option<CatalogEntry>> {
-    let idx = {
+    let lsm = {
       let state = self.catalog.borrow();
       if let Some(op) = state.overlay.get(key.as_str()) {
         return match op {
@@ -312,33 +346,21 @@ impl<V: VolStore> DiskObjStore<V> {
           DeltaOp::Tombstone { .. } => Ok(None),
         };
       }
-      state.index.clone()
+      if state.lsm.is_empty() {
+        return Ok(None);
+      }
+      state.lsm.clone()
     };
-    if let Some(idx) = idx {
-      let mut stats = CatalogScanStats::default();
-      return idx.get(key.as_str().as_bytes(), &mut stats).await;
-    }
-    Ok(None)
+    let mut stats = CatalogScanStats::default();
+    lsm.get(key.as_str().as_bytes(), &mut stats).await
   }
 
-  pub(crate) async fn check_put_cond_locked(
-    &self,
-    key: &ObjKey,
-    cond: &PutCond,
-  ) -> ObjResult<Epoch> {
+  pub(crate) async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
     let mut cur_fence = Epoch(0);
     if let Some(f) = &cond.fence {
-      cur_fence = self
-        .fence_cache
-        .borrow()
-        .get(&*f.scope)
-        .copied()
-        .unwrap_or(Epoch(0));
+      cur_fence = self.fence_cache.borrow().get(&*f.scope).copied().unwrap_or(Epoch(0));
       if f.epoch < cur_fence {
-        return Err(ObjErr::StaleEpoch {
-          expected: cur_fence,
-          actual: f.epoch,
-        });
+        return Err(ObjErr::StaleEpoch { expected: cur_fence, actual: f.epoch });
       }
       cur_fence = f.epoch;
     }
@@ -346,11 +368,8 @@ impl<V: VolStore> DiskObjStore<V> {
     let existing = self.lookup_live_entry_locked(key).await?;
     match cond.match_cond {
       PutMatch::Overwrite => {}
-      PutMatch::IfAbsent => {
-        if existing.is_some() {
-          return Err(ObjErr::AlreadyExists);
-        }
-      }
+      PutMatch::IfAbsent if existing.is_some() => return Err(ObjErr::AlreadyExists),
+      PutMatch::IfAbsent => {}
       PutMatch::IfVersion(expected) => {
         let actual = existing.map_or(0, |e| e.obj_gen);
         if actual != expected {
@@ -364,12 +383,7 @@ impl<V: VolStore> DiskObjStore<V> {
   async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
     let (seg_id, active_off, seg_bytes, next_seg_id) = {
       let vm = self.vol_meta.borrow();
-      (
-        vm.active_seg_id,
-        vm.active_seg_off,
-        vm.seg_bytes,
-        vm.next_seg_id,
-      )
+      (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes, vm.next_seg_id)
     };
     let entries: Vec<(String, u64)> = self
       .catalog
@@ -378,11 +392,7 @@ impl<V: VolStore> DiskObjStore<V> {
       .iter()
       .map(|(k, off)| (k.clone(), *off))
       .collect();
-    let ext = SealMetaExt {
-      tier_id: Some(0),
-      dict_id: None,
-      unknown_tlvs: Vec::new(),
-    };
+    let ext = SealMetaExt { tier_id: Some(0), dict_id: None, unknown_tlvs: Vec::new() };
     let _ = write_seal_to_segment(&self.vol, seg_id, seg_bytes, active_off, &entries, &ext).await?;
 
     let lsn = self.catalog.borrow().next_lsn;
@@ -475,27 +485,24 @@ impl<V: VolStore> DiskObjStore<V> {
     } else {
       &comp_buf
     };
-
     let key_bytes = key.as_str().as_bytes();
-    let Ok(stored_len_u32) = u32::try_from(stored_slice.len()) else {
-      let actual = stored_slice.len();
-      restore_scratch(&self.comp_scratch, comp_buf);
-      return Err(ObjErr::PayloadTooLarge {
-        limit: u32::MAX as usize,
-        actual,
-      });
+    let prep = match prepare_frame_write(
+      key_bytes,
+      data.len(),
+      stored_slice,
+      stored_codec,
+      cond.stream_class,
+      stored_high_entropy,
+    ) {
+      Ok(v) => v,
+      Err(err) => {
+        restore_scratch(&self.comp_scratch, comp_buf);
+        return Err(err);
+      }
     };
-    let Ok(key_len_u16) = u16::try_from(key_bytes.len()) else {
-      restore_scratch(&self.comp_scratch, comp_buf);
-      return Err(ObjErr::InvalidArg("key too long".into()));
-    };
-    let frame_total = FRAME_HEADER_LEN + key_bytes.len() as u64 + stored_slice.len() as u64;
-    let payload_crc =
-      if stored_codec == CodecKind::Raw && payload_checksum.alg == ChecksumAlg::Crc32c {
-        payload_checksum.value
-      } else {
-        crc32c(stored_slice)
-      };
+    let stored_len_u32 = prep.stored_len;
+    let key_len_u16 = prep.key_len;
+    let frame_total = FRAME_HEADER_LEN + key_bytes.len() as u64 + u64::from(stored_len_u32);
     let (seg_id, frame_off) = match self.allocate_frame_space_locked(frame_total).await {
       Ok(v) => v,
       Err(err) => {
@@ -504,35 +511,15 @@ impl<V: VolStore> DiskObjStore<V> {
       }
     };
     let seg_bytes = self.vol_meta.borrow().seg_bytes;
-
     let (next_lsn, next_gen, cur_wal_len) = {
-      let state = self.catalog.borrow();
+      let s = self.catalog.borrow();
       (
-        state.next_lsn.saturating_add(1),
-        state.max_version.saturating_add(1),
-        state.synced_wal_len,
+        s.next_lsn.saturating_add(1),
+        s.max_version.saturating_add(1),
+        s.synced_wal_len,
       )
     };
     let etag = hash64(data) ^ next_gen;
-    let flags = if stored_high_entropy {
-      FRAME_FLAG_HIGH_ENTROPY
-    } else {
-      0
-    };
-    let frame_hdr = FrameHeader::new_with_crc(
-      FrameMeta {
-        key_len: key_len_u16,
-        codec: stored_codec,
-        stream_class: cond.stream_class,
-        tier_id: 0,
-        dict_id: 0,
-        flags,
-        seq: next_gen,
-        raw_len: data.len() as u64,
-      },
-      stored_len_u32,
-      payload_crc,
-    );
 
     let mut tail = self.tail_page.borrow_mut().take();
     let mut scratch = take(&mut *self.write_scratch.borrow_mut());
@@ -543,9 +530,12 @@ impl<V: VolStore> DiskObjStore<V> {
         seg_bytes,
         frame_off,
       },
-      &frame_hdr,
-      key_bytes,
-      stored_slice,
+      FrameWriteParts {
+        hdr: &prep.hdr,
+        key_bytes,
+        stored_payload: stored_slice,
+        trailer: &prep.trailer,
+      },
       AppendTailCtx {
         tail: &mut tail,
         write_scratch: &mut scratch,
@@ -560,7 +550,6 @@ impl<V: VolStore> DiskObjStore<V> {
       self.vol.flush().await.map_err(map_vol_err)?;
     }
 
-    let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
     let rec = CommitRecord {
       lsn: next_lsn,
       fence_scope: None,
@@ -580,10 +569,14 @@ impl<V: VolStore> DiskObjStore<V> {
         meta_flags: pack_meta_flags(stored_codec, cond.stream_class, stored_high_entropy),
       },
     };
-    let new_wal_len = append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+    let new_wal_len = self
+      .wal_writer
+      .lock()
+      .await
+      .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+      .await?;
     let need_checkpoint = {
-      let mut vm = self.vol_meta.borrow_mut();
-      vm.active_seg_off = new_end;
+      self.vol_meta.borrow_mut().active_seg_off = new_end;
       let mut state = self.catalog.borrow_mut();
       apply_wal_record(&mut state, rec, None)?;
       state.synced_wal_len = new_wal_len;
@@ -657,10 +650,14 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
       let seg_id = entry.vol_id - 1;
       let seg_bytes = self.vol_meta.borrow().seg_bytes;
       let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
-      if hdr.codec_kind() != entry.codec || hdr.raw_len.get() != entry.size_byte {
+      if hdr.codec_kind() != entry.codec
+        || u64::from(hdr.raw_len.get()) != entry.size_byte
+        || hdr.stored_len.get() != entry.stored_len
+        || hdr.key_len.get() != entry.key_len
+      {
         return Err(ObjErr::Corrupt {
           expected: entry.size_byte as u32,
-          actual: hdr.raw_len.get() as u32,
+          actual: hdr.raw_len.get(),
         });
       }
       Ok(entry.into_meta(key.clone()))
@@ -679,7 +676,6 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
         return Ok(false);
       };
 
-      let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
       let (next_lsn, cur_wal_len) = {
         let s = self.catalog.borrow();
         (s.next_lsn.saturating_add(1), s.synced_wal_len)
@@ -693,8 +689,12 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
           epoch: entry.epoch.0,
         },
       };
-      let new_wal_len =
-        append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+      let new_wal_len = self
+        .wal_writer
+        .lock()
+        .await
+        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+        .await?;
       let need_checkpoint = {
         let mut state = self.catalog.borrow_mut();
         apply_wal_record(&mut state, rec, None)?;
@@ -734,7 +734,6 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
           actual: epoch,
         });
       }
-      let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
       let (next_lsn, cur_wal_len) = {
         let state = self.catalog.borrow();
         (state.next_lsn.saturating_add(1), state.synced_wal_len)
@@ -748,8 +747,12 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
           epoch: epoch.0,
         },
       };
-      let new_wal_len =
-        append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+      let new_wal_len = self
+        .wal_writer
+        .lock()
+        .await
+        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+        .await?;
       let need_checkpoint = {
         let mut state = self.catalog.borrow_mut();
         let mut cache = self.fence_cache.borrow_mut();

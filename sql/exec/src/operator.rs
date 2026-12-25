@@ -40,6 +40,9 @@ use crate::{
     init_empty_percentile, new_group_state,
   },
   analyze::AnalyzeExec,
+  bitmap::{
+    bitmap_all_ones, bitmap_clear, bitmap_get, bitmap_grow_zero, bitmap_resize_clear, bitmap_set,
+  },
   checkpoint::{sort_index_byte, try_sort_by, try_sort_by_fallback, try_sort_by_in_place},
   chunk::{
     ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, row_work_mem_byte,

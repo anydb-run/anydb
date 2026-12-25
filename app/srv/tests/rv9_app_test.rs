@@ -35,7 +35,8 @@ impl LeaseAuth for CountingLeaseAuth {
   }
 
   fn pending_grace_cnt(&self) -> usize {
-    self.pending_checks
+    self
+      .pending_checks
       .set(self.pending_checks.get().saturating_add(1));
     self.pending_grace.get()
   }
@@ -132,9 +133,7 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
   };
 
   use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
-  use anydb_spi_obj::{
-    ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamPutInit,
-  };
+  use anydb_spi_obj::{ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamPutInit};
   use anydb_srv::server::obj_adapter::LocalDiskObj;
   use hio::{Runtime, spawn_local};
   use hio_exec::timeout;
@@ -150,10 +149,7 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = CleanDir(env::temp_dir().join(format!(
-    "anydb-rv9-01-{}-{nonce}",
-    process::id()
-  )));
+  let dir = CleanDir(env::temp_dir().join(format!("anydb-rv9-01-{}-{nonce}", process::id())));
   let _ = fs::remove_dir_all(&dir.0);
   fs::create_dir_all(&dir.0).expect("create temp dir");
 
@@ -291,7 +287,9 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{
+      IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
+    },
     os::unix::net::UnixStream as StdUnixStream,
     path::{Path, PathBuf},
     process,
@@ -349,7 +347,10 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
 
   fn wait_healthz(admin_addr: SocketAddr, handle: &JoinHandle<SrvResult<()>>) {
     for _ in 0..160 {
-      assert!(!handle.is_finished(), "node thread exited early before /healthz");
+      assert!(
+        !handle.is_finished(),
+        "node thread exited early before /healthz"
+      );
       if let Ok(mut s) = TcpStream::connect(admin_addr) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = s.write_all(
@@ -370,7 +371,10 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   fn send_uds_init(sock: &Path, handle: &JoinHandle<SrvResult<()>>) {
     let mut stream = None;
     for _ in 0..160 {
-      assert!(!handle.is_finished(), "storage thread exited early before creating admin UDS");
+      assert!(
+        !handle.is_finished(),
+        "storage thread exited early before creating admin UDS"
+      );
       if let Ok(conn) = StdUnixStream::connect(sock) {
         stream = Some(conn);
         break;
@@ -384,7 +388,9 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
     let mut writer = conn.try_clone().expect("clone uds");
     let mut reader = BufReader::new(conn);
     let mut challenge_line = String::new();
-    reader.read_line(&mut challenge_line).expect("read challenge");
+    reader
+      .read_line(&mut challenge_line)
+      .expect("read challenge");
     let _challenge: AdminUdsChallenge =
       sonic_rs::from_str(challenge_line.trim()).expect("decode challenge");
     let req = AdminUdsRequest::Init {
@@ -404,14 +410,10 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let storage_dir = CleanDir(env::temp_dir().join(format!(
-    "anydb-rv9-04-st-{}-{nonce}",
-    process::id()
-  )));
-  let sql_dir = CleanDir(env::temp_dir().join(format!(
-    "anydb-rv9-04-sql-{}-{nonce}",
-    process::id()
-  )));
+  let storage_dir =
+    CleanDir(env::temp_dir().join(format!("anydb-rv9-04-st-{}-{nonce}", process::id())));
+  let sql_dir =
+    CleanDir(env::temp_dir().join(format!("anydb-rv9-04-sql-{}-{nonce}", process::id())));
   let _ = fs::remove_dir_all(&storage_dir.0);
   let _ = fs::remove_dir_all(&sql_dir.0);
   fs::create_dir_all(&storage_dir.0).expect("create storage dir");
@@ -599,7 +601,12 @@ fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
   let lease = exec.block_on(async {
     plane.bootstrap_root(EngineMask::ALL).await.expect("root");
     let meta = plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "grace-host", Some("grace-host"))
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "grace-host",
+        Some("grace-host"),
+      )
       .await
       .expect("create tenant");
     let tid = TenantId::new(meta.tenant_id).expect("tid");
@@ -707,10 +714,11 @@ fn rv19_03_pg_org_auth_sweeps_disconnect_grace_on_real_runtime() {
 
   Runtime::new().expect("rt").block_on(async {
     let cluster = MockKvCluster::new();
-    let store = cluster.scoped_by_name("rv19_03_pg_org_auth").expect("store");
-    let engine = Rc::new(
-      EngineCtx::from_backend(store, &AnyDbConfig::default()).expect("engine ctx"),
-    );
+    let store = cluster
+      .scoped_by_name("rv19_03_pg_org_auth")
+      .expect("store");
+    let engine =
+      Rc::new(EngineCtx::from_backend(store, &AnyDbConfig::default()).expect("engine ctx"));
     engine
       .tenant_plane()
       .bootstrap_root(EngineMask::ALL)

@@ -18,6 +18,7 @@ mod core_loop;
 #[cfg(feature = "worker_workerd")]
 mod worker;
 
+use self::core_loop::{GenericCoreArgs, drive_generic_core};
 #[cfg(feature = "role-sql")]
 pub(crate) use super::module::CoreModuleListener;
 pub use super::module::{ModuleCoreCtx, ModuleListener, ModuleServiceMask, RealModuleListener};
@@ -62,8 +63,6 @@ use crate::{
     node,
   },
 };
-
-use self::core_loop::{GenericCoreArgs, drive_generic_core};
 
 /// Per-core stride accommodating the full 16-bit [`EngineId`] space without overlap.
 const ENGINE_SLOT_STRIDE: u32 = 1 << 16;

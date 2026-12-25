@@ -267,8 +267,12 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     cache.set_mem_max_byte(8192);
     let r0 = dir.join("region_0000.acache");
     let mut raw = fs::read(&r0).unwrap();
-    let tail = raw.len() - 1;
-    raw[tail] ^= 0xaa;
+    let entry_off = raw
+      .windows(4)
+      .rposition(|w| w == b"ACCH")
+      .expect("entry frame");
+    let payload_off = entry_off + hio_cache::ENTRY_HDR_LEN + 29;
+    raw[payload_off] ^= 0xaa;
     fs::write(&r0, raw).unwrap();
 
     assert_eq!(

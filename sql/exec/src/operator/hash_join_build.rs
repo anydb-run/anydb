@@ -427,6 +427,7 @@ impl<B: KvStore> HashJoinExec<B> {
     self.grace_state.grace_row_scratch = part_li;
     result?;
     flush_grace_part_li(&mut probe_spill, &mut probe_part_buf_li, ctx).await?;
+    self.grace_state.grace_probe_has_null = probe_spill.part_row_cnt(GRACE_NULL_PART) > 0;
     self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
   }

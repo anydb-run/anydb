@@ -8,6 +8,7 @@ use anydb_base::{Datum, SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, SqlDecimal
 use jiff::Timestamp;
 
 use crate::{
+  bitmap::bitmap_get,
   chunk::ColumnVec,
   error::{Error, Result},
 };
@@ -237,9 +238,7 @@ pub(super) fn active_null_words(lane: &ColumnVec) -> Option<&[u64]> {
 
 #[inline]
 pub(super) fn is_null_bit(word_li: &[u64], phys: usize) -> bool {
-  word_li
-    .get(phys / 64)
-    .is_some_and(|word| word & (1_u64 << (phys % 64)) != 0)
+  bitmap_get(word_li, phys)
 }
 
 pub(super) fn hash_fixed_lane<T: Copy>(

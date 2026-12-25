@@ -364,7 +364,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         let mask =
           self.residual_candidate_mask(chunk, probe_phys_u32, &cand_li, ctx)?;
         let pass_cnt = (0..cand_li.len())
-          .filter(|&row| residual_mask_get(&mask, row))
+          .filter(|&row| bitmap_get(&mask, row))
           .count();
         if !match_buf.is_empty() && match_buf.len().saturating_add(pass_cnt) > cand_limit {
           self.chain_tick = chain_tick;
@@ -380,7 +380,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
         let mut short_stop = false;
         for (row, cand) in cand_li.iter().enumerate() {
-          if !residual_mask_get(&mask, row) {
+          if !bitmap_get(&mask, row) {
             continue;
           }
           found = true;
@@ -541,7 +541,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         col_li.push(view.datum(row_col, row));
       }
       if residual.holds_with_col_li_in(&[], &col_li, ctx)? {
-        residual_mask_set(&mut mask, row);
+        bitmap_set(&mut mask, row);
       }
     }
     Ok(mask)

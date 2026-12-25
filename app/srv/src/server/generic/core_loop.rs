@@ -22,6 +22,38 @@ use sd_reload::DrainGate;
 
 #[cfg(feature = "worker_workerd")]
 use super::worker::spawn_generic_worker_loop;
+#[cfg(feature = "worker_workerd")]
+use crate::admin::http::{DeployRx, deploy_channel};
+#[cfg(all(
+  feature = "role-consensus",
+  not(any(
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))
+))]
+use crate::server::node_witness::WitnessRelayMesh;
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+use crate::server::{
+  admin_uds::{ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher},
+  node_kv::{KvNodeMesh, NodeKvBootOpts},
+};
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service::PreloadedServices;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -43,38 +75,6 @@ use crate::{
     stat::spawn_stat_reporter,
   },
 };
-#[cfg(feature = "worker_workerd")]
-use crate::admin::http::{DeployRx, deploy_channel};
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use crate::server::{
-  admin_uds::{ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher},
-  node_kv::{KvNodeMesh, NodeKvBootOpts},
-};
-#[cfg(all(
-  feature = "role-consensus",
-  not(any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-compact",
-    feature = "role-cron",
-    feature = "role-worker",
-    feature = "dns",
-    feature = "mail_send"
-  ))
-))]
-use crate::server::node_witness::WitnessRelayMesh;
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::service::PreloadedServices;
 
 pub(super) struct GenericCoreArgs {
   pub(super) worker_cfg: DaemonCfg,
@@ -124,7 +124,10 @@ pub(super) struct GenericCoreArgs {
   pub(super) preloaded_services: PreloadedServices,
 }
 
-pub(super) async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(), String> {
+pub(super) async fn drive_generic_core(
+  ctx: CoreCtx,
+  args: GenericCoreArgs,
+) -> CoreResult<(), String> {
   let GenericCoreArgs {
     worker_cfg,
     roles,
@@ -452,11 +455,7 @@ pub(super) async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> C
           Err(err) => return Err(err),
         }
         if let Some(rh) = reload_handle.as_ref() {
-          rh.notify_pre_init_if_needed(
-            worker_cfg.admin_uds.is_some(),
-            boot_gate.is_ready(),
-            &stop,
-          );
+          rh.notify_pre_init_if_needed(worker_cfg.admin_uds.is_some(), boot_gate.is_ready(), &stop);
         }
         let ok = boot_gate.wait_ready(&stop).await;
         for tx in &boot_tx_li {

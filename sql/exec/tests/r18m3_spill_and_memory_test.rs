@@ -1,13 +1,16 @@
 #![recursion_limit = "256"]
 
 use std::{
-  env, error, fs, iter::once,
+  env, error, fs,
+  iter::once,
   path::PathBuf,
-  process, thread,
+  process,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{MemLevel, MemTracker, OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
+use anydb_base::{
+  MemLevel, MemTracker, OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget,
+};
 use anydb_exec::{
   AggSpec, AggregateExec, ChunkRowsExec, DataChunk, DataRow, DistinctExec, Error, ExecContext,
   HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, Predicate, RowChunkSource,
@@ -483,10 +486,20 @@ fn hash_join_grace_recursive_salted_split_and_skew_fallback_match_exact_results(
     const BUDGET: usize = 2048;
     let payload = "p".repeat(120);
     let build_rows: Vec<DataRow> = (0..320_i64)
-      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(payload.clone().into())])
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Text(payload.clone().into()),
+        ]
+      })
       .collect();
     let probe_rows: Vec<DataRow> = (160..420_i64)
-      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(payload.clone().into())])
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Text(payload.clone().into()),
+        ]
+      })
       .collect();
     let schema = vec![SqlType::Int8, SqlType::Text];
     let out_ty = vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text];
@@ -525,9 +538,24 @@ fn hash_join_grace_recursive_salted_split_and_skew_fallback_match_exact_results(
     assert_eq!(right_only_cnt, 160);
 
     // Extreme skew: >95% identical duplicate key hits the skew guard and still produces exact output.
-    let mut skew_build = vec![vec![OwnedDatum::Int8(7), OwnedDatum::Text(payload.clone().into())]; 100];
-    skew_build.push(vec![OwnedDatum::Int8(8), OwnedDatum::Text(payload.clone().into())]);
-    let mut skew_probe = vec![vec![OwnedDatum::Int8(7), OwnedDatum::Text(payload.clone().into())]; 10];
+    let mut skew_build = vec![
+      vec![
+        OwnedDatum::Int8(7),
+        OwnedDatum::Text(payload.clone().into())
+      ];
+      100
+    ];
+    skew_build.push(vec![
+      OwnedDatum::Int8(8),
+      OwnedDatum::Text(payload.clone().into()),
+    ]);
+    let mut skew_probe = vec![
+      vec![
+        OwnedDatum::Int8(7),
+        OwnedDatum::Text(payload.clone().into())
+      ];
+      10
+    ];
     skew_probe.push(vec![OwnedDatum::Int8(8), OwnedDatum::Text(payload.into())]);
     let skew_join = HashJoinExec::new(
       value_exec(schema.clone(), skew_build),
@@ -624,15 +652,45 @@ fn hash_join_grace_anti_null_aware_exact_with_and_without_build_nulls() -> TestR
     // while `(1, NULL)` hits UNKNOWN with `(1, 10)` and `(4, 20)` fails on col0 with `(1, 10)` and on col0 with `(3, NULL)`.
     let schema2 = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
     let mut build2: Vec<DataRow> = (10..35_i64)
-      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(k),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
       .collect();
-    build2.push(vec![OwnedDatum::Int8(1), OwnedDatum::Int8(10), OwnedDatum::Text(pad.clone().into())]);
-    build2.push(vec![OwnedDatum::Int8(3), OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())]);
+    build2.push(vec![
+      OwnedDatum::Int8(1),
+      OwnedDatum::Int8(10),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    build2.push(vec![
+      OwnedDatum::Int8(3),
+      OwnedDatum::Null,
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
     let probe2 = vec![
-      vec![OwnedDatum::Int8(1), OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())],
-      vec![OwnedDatum::Int8(2), OwnedDatum::Null, OwnedDatum::Text(pad.clone().into())],
-      vec![OwnedDatum::Int8(3), OwnedDatum::Int8(99), OwnedDatum::Text(pad.clone().into())],
-      vec![OwnedDatum::Int8(4), OwnedDatum::Int8(20), OwnedDatum::Text(pad.into())],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Null,
+        OwnedDatum::Text(pad.clone().into()),
+      ],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Null,
+        OwnedDatum::Text(pad.clone().into()),
+      ],
+      vec![
+        OwnedDatum::Int8(3),
+        OwnedDatum::Int8(99),
+        OwnedDatum::Text(pad.clone().into()),
+      ],
+      vec![
+        OwnedDatum::Int8(4),
+        OwnedDatum::Int8(20),
+        OwnedDatum::Text(pad.into()),
+      ],
     ];
     let join2 = HashJoinExec::new(
       value_exec(schema2.clone(), build2),
@@ -650,8 +708,14 @@ fn hash_join_grace_anti_null_aware_exact_with_and_without_build_nulls() -> TestR
     let mut got2: Vec<(i64, Option<i64>)> = out2
       .iter()
       .map(|r| {
-        let a = match r[0] { OwnedDatum::Int8(v) => v, _ => -1 };
-        let b = match r[1] { OwnedDatum::Int8(v) => Some(v), _ => None };
+        let a = match r[0] {
+          OwnedDatum::Int8(v) => v,
+          _ => -1,
+        };
+        let b = match r[1] {
+          OwnedDatum::Int8(v) => Some(v),
+          _ => None,
+        };
         (a, b)
       })
       .collect();
@@ -671,10 +735,7 @@ fn hash_join_grace_anti_null_aware_single_key_with_residual_respects_false_and_u
     let schema = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
     let out_ty = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
     let pad = "r".repeat(96);
-    let residual = Predicate::Gt(
-      ScalarExpr::Col(4),
-      ScalarExpr::Const(OwnedDatum::Int8(100)),
-    );
+    let residual = Predicate::Gt(ScalarExpr::Col(4), ScalarExpr::Const(OwnedDatum::Int8(100)));
 
     // Every build row has col1 <= 100 so `residual` is FALSE everywhere,
     // including the NULL-key build row; therefore even a NULL probe passes.
@@ -835,7 +896,10 @@ fn hash_join_grace_anti_null_aware_single_key_drops_root_build_files_promptly() 
       }
     }
     let initial_files = fs::read_dir(&build_dir.0)?.count();
-    assert!(initial_files > 0, "expected spilled root build partition files");
+    assert!(
+      initial_files > 0,
+      "expected spilled root build partition files"
+    );
     let mut min_seen = initial_files;
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       hio::yield_now().await;
@@ -854,7 +918,7 @@ fn hash_join_grace_anti_null_aware_single_key_drops_root_build_files_promptly() 
       if fs::read_dir(&build_dir.0)?.count() == 0 {
         break;
       }
-      thread::sleep(Duration::from_millis(1));
+      hio_exec::sleep(Duration::from_millis(1)).await;
       hio::yield_now().await;
     }
     assert_eq!(fs::read_dir(&build_dir.0)?.count(), 0);
@@ -968,6 +1032,152 @@ fn set_op_spill_mem_guard_persists_across_chunks_and_releases_on_finish() -> Tes
     }
     assert_eq!(tracker_all.used(), 0);
     assert_eq!(all_out.len(), 80);
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn hash_join_grace_anti_null_aware_single_key_residual_drops_non_null_root_files() -> TestResult {
+  let build_dir = TempDir::new("hj-anti-res-build")?;
+  let probe_dir = TempDir::new("hj-anti-res-probe")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 8_192;
+    let schema = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
+    let pad = "p".repeat(180);
+    // Keys 0..60 satisfy `residual` (build col1 > 100), keys 60..120 fail it,
+    // and one NULL-key build row fails `residual` (col1 = 50 <= 100).
+    let mut build_rows: Vec<DataRow> = (0..120_i64)
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(if k < 60 { 200 } else { 50 }),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    build_rows.push(vec![
+      OwnedDatum::Null,
+      OwnedDatum::Int8(50),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    // All probes are non-NULL: single-key AntiNullAware with residual only
+    // ever needs `GRACE_NULL_PART` on rescan, so non-null root partitions drop early.
+    let probe_rows: Vec<DataRow> = (0..1_200_i64)
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(1),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    let residual = Predicate::Gt(ScalarExpr::Col(4), ScalarExpr::Const(OwnedDatum::Int8(100)));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET);
+    let join = HashJoinExec::new(
+      value_exec(schema.clone(), build_rows),
+      value_exec(schema.clone(), probe_rows),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      schema,
+    )
+    .with_residual(residual)
+    .with_work_mem(BUDGET)
+    .with_spill(build_dir.spill(BUDGET))
+    .with_probe_spill(probe_dir.spill(BUDGET));
+    let mut exec = PhysExec::HashJoin(Box::new(join));
+
+    let mut out = Vec::new();
+    let first = exec.next_chunk(&mut ctx).await?;
+    assert!(first.is_some());
+    if let Some(chunk) = first {
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          out.push(row);
+        }
+      }
+    }
+    let initial_files = fs::read_dir(&build_dir.0)?.count();
+    assert!(initial_files > 1);
+    let mut min_seen = initial_files;
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      hio::yield_now().await;
+      let cur = fs::read_dir(&build_dir.0)?.count();
+      min_seen = min_seen.min(cur);
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          out.push(row);
+        }
+      }
+    }
+    for _ in 0..200 {
+      if fs::read_dir(&build_dir.0)?.count() == 0 {
+        break;
+      }
+      hio_exec::sleep(Duration::from_millis(1)).await;
+      hio::yield_now().await;
+    }
+    assert!(min_seen < initial_files);
+    assert_eq!(fs::read_dir(&build_dir.0)?.count(), 0);
+    drop(exec);
+    let mut got: Vec<i64> = out
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => v,
+        _ => -1,
+      })
+      .collect();
+    got.sort_unstable();
+    assert_eq!(got, (60..1_200_i64).collect::<Vec<_>>());
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn set_op_spill_except_repartition_and_right_spill_exact() -> TestResult {
+  let dir = TempDir::new("setop-except-repart")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 1_024;
+    let schema = vec![SqlType::Int8, SqlType::Text];
+    let pad = "u".repeat(80);
+    let left_rows: Vec<DataRow> = (0..900_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let right_rows: Vec<DataRow> = (0..300_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let tracker = MemTracker::new(MemLevel::Query, 200_000);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone())
+        .with_query_tracker(tracker.clone());
+    let mut exec = PhysExec::SetOp(Box::new(
+      SetOpExec::new(
+        value_exec(schema.clone(), left_rows),
+        value_exec(schema.clone(), right_rows),
+        SetOpKind::Except,
+        false,
+        schema,
+      )
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET)),
+    ));
+    let out = collect(&mut exec, &mut ctx).await?;
+    assert_eq!(tracker.used(), 0);
+    let mut keys: Vec<i64> = out
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => v,
+        _ => -1,
+      })
+      .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, (300..900_i64).collect::<Vec<_>>());
     Ok::<(), Box<dyn error::Error>>(())
   })
 }

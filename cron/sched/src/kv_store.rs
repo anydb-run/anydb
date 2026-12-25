@@ -25,11 +25,12 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   codec::{
-    build_rel_engine, decode_row_bytes, is_lease_conflict, job_to_row, map_rel_err, row_to_job,
-    row_to_run,
+    build_rel_engine, decode_row_bytes, is_lease_conflict, job_to_row, map_rel_err,
+    next_claim_run_row, row_to_job, row_to_run,
   },
   discovery::{
-    discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for, tenant_has_cron_state,
+    discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for,
+    mark_removed_job_orphans, tenant_has_cron_state,
   },
 };
 
@@ -227,17 +228,18 @@ impl<S: KvStore + Clone> KvCronStore<S> {
         if row.state != CRON_RUN_RUNNING || row.lease_until_ms > now_ms {
           continue;
         }
-        let job_exists = CronJobRow::get(
-          &txn,
-          &CronJobRowKey {
-            tenant_id: tenant_id.get(),
-            job_id: row.job_id,
-          },
-        )
-        .await
-        .map_err(map_rel_err)?
-        .is_some();
-        if job_exists {
+        let is_live = !row.ok
+          && CronJobRow::get(
+            &txn,
+            &CronJobRowKey {
+              tenant_id: tenant_id.get(),
+              job_id: row.job_id,
+            },
+          )
+          .await
+          .map_err(map_rel_err)?
+          .is_some();
+        if is_live {
           let lease_ms = row.lease_until_ms;
           tenant_expired.push((lease_ms, row_to_run(row)?));
           if tenant_expired.len() >= limit {
@@ -337,6 +339,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     CronJobRow::remove(&mut txn, &key)
       .await
       .map_err(map_rel_err)?;
+    mark_removed_job_orphans(&self.rel, &mut txn, tenant_id, job_id).await?;
     txn.commit().await.map_err(map_rel_err)?;
     if !tenant_has_cron_state(&self.rel, tenant_id).await? {
       self.active_tenants.borrow_mut().remove(&tenant_id);
@@ -577,45 +580,11 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     let existing_run = CronRunRow::get(&txn, &run_key).await.map_err(map_rel_err)?;
     let lease_until_ms = req.now_ms.saturating_add(req.lease_ms.max(1));
 
-    let (claim_gen, attempt, run_row) = if let Some(mut run_row) = existing_run {
-      if run_row.state != CRON_RUN_RUNNING || run_row.lease_until_ms > req.now_ms {
-        txn.rollback().await.map_err(map_rel_err)?;
-        return Ok(None);
-      }
-      let next_gen = run_row.claim_gen.saturating_add(1);
-      let next_attempt = run_row.attempt.saturating_add(1);
-      run_row.node_id = req.owner_node.get();
-      run_row.state = CRON_RUN_RUNNING;
-      run_row.claim_gen = next_gen;
-      run_row.lease_until_ms = lease_until_ms;
-      run_row.attempt = next_attempt;
-      run_row.finished_sec = 0;
-      run_row.ok = false;
-      run_row.err_msg = None;
-      if job_row.enabled && job_row.next_fire_sec == req.fire_sec {
-        job_row.next_fire_sec = req.next_fire_sec;
-      }
-      (next_gen, next_attempt, run_row)
-    } else {
-      if !job_row.enabled || job_row.next_fire_sec != req.fire_sec {
-        txn.rollback().await.map_err(map_rel_err)?;
-        return Ok(None);
-      }
-      job_row.next_fire_sec = req.next_fire_sec;
-      let run_row = CronRunRow {
-        job_id: req.job_id.get(),
-        fire_sec: req.fire_sec,
-        tenant_id: req.tenant_id.get(),
-        node_id: req.owner_node.get(),
-        state: CRON_RUN_RUNNING,
-        claim_gen: 1,
-        lease_until_ms,
-        attempt: 1,
-        finished_sec: 0,
-        ok: false,
-        err_msg: None,
-      };
-      (1, 1, run_row)
+    let Some((claim_gen, attempt, run_row)) =
+      next_claim_run_row(&req, &mut job_row, existing_run, lease_until_ms)
+    else {
+      txn.rollback().await.map_err(map_rel_err)?;
+      return Ok(None);
     };
 
     job_row.owner_epoch = req.owner_epoch.get();

@@ -251,11 +251,17 @@ fn rv28_04_scheduler_lifecycle_and_zero_bypass_keys() {
 
     // Full raw KV scan confirms zero mr:outbox:fence keys persisted.
     let all_kv = store
-      .scan(&KeyRange::forward(Vec::new(), Vec::new(), usize::MAX), None, None)
+      .scan(
+        &KeyRange::forward(Vec::new(), Vec::new(), usize::MAX),
+        None,
+        None,
+      )
       .await
       .expect("raw kv scan");
     assert!(
-      all_kv.iter().all(|pair| !pair.key.starts_with(FENCE_PREFIX)),
+      all_kv
+        .iter()
+        .all(|pair| !pair.key.starts_with(FENCE_PREFIX)),
       "found forbidden mr:outbox:fence key in raw KV store"
     );
   });
@@ -278,7 +284,12 @@ fn rv28_04_interleaved_transfer_and_delivery_rejects_stale_host_and_blocks_put_o
       .expect("domain");
     let rcpt = vec![String::from("u@interleave.example")];
     let task = plane
-      .create_outbox(&make_outbox(domain.domain_id, "interleave.example", &rcpt, 2_000))
+      .create_outbox(&make_outbox(
+        domain.domain_id,
+        "interleave.example",
+        &rcpt,
+        2_000,
+      ))
       .await
       .expect("create outbox");
 
@@ -430,7 +441,10 @@ fn rv28_04_provider_shaper_bounded_under_10000_generic_domains() {
     );
   }
   assert_eq!(shaper.bucket_cnt(), 4096);
-  assert_eq!(shaper.effective_rule("aspmx.l.google.com").max_concurrent, 7);
+  assert_eq!(
+    shaper.effective_rule("aspmx.l.google.com").max_concurrent,
+    7
+  );
 
   // Pass 2: 10,000 distinct generic domains acquire WITHOUT releasing -> cap still holds strictly!
   let mut active_only = ProviderShaper::with_limits(512, 60_000);

@@ -151,13 +151,31 @@ impl<B: KvStore> SetOpExec<B> {
     let mut key_buf = Vec::new();
     let mut table = SetOpKeyTable::default();
     let mut seen_byte = 0usize;
-    let mut keep_left = vec![0_u64; left_row_li.len().div_ceil(64)];
-    let mut keep_right = if self.kind == SetOpKind::Union {
-      vec![0_u64; right_row_li.len().div_ceil(64)]
+    let left_bitmap_words = left_row_li.len().div_ceil(64);
+    let right_bitmap_words = if self.kind == SetOpKind::Union && !self.all {
+      right_row_li.len().div_ceil(64)
+    } else {
+      0
+    };
+    let bitmap_byte = left_bitmap_words
+      .saturating_add(right_bitmap_words)
+      .saturating_mul(size_of::<u64>());
+    let mut spill_needed = if bitmap_byte > 0 {
+      seen_byte = seen_byte.saturating_add(bitmap_byte);
+      total_input_byte.saturating_add(seen_byte) > budget || mem_guard.grow(bitmap_byte).is_err()
+    } else {
+      false
+    };
+    let mut keep_left = if !spill_needed {
+      vec![0_u64; left_bitmap_words]
     } else {
       Vec::new()
     };
-    let mut spill_needed = false;
+    let mut keep_right = if !spill_needed && right_bitmap_words > 0 {
+      vec![0_u64; right_bitmap_words]
+    } else {
+      Vec::new()
+    };
 
     if self.kind != SetOpKind::Union {
       for (idx, row) in right_row_li.iter().enumerate() {
@@ -191,7 +209,7 @@ impl<B: KvStore> SetOpExec<B> {
               break;
             }
           }
-          keep_left[idx / 64] |= 1_u64 << (idx % 64);
+          bitmap_set(&mut keep_left, idx);
         }
       }
     }
@@ -211,7 +229,7 @@ impl<B: KvStore> SetOpExec<B> {
               break;
             }
           }
-          keep_right[idx / 64] |= 1_u64 << (idx % 64);
+          bitmap_set(&mut keep_right, idx);
         }
       }
     }
@@ -241,13 +259,13 @@ impl<B: KvStore> SetOpExec<B> {
     drop(table);
     let mut out = Vec::with_capacity(left_row_li.len());
     for (idx, row) in left_row_li.into_iter().enumerate() {
-      if keep_left[idx / 64] & (1_u64 << (idx % 64)) != 0 {
+      if bitmap_get(&keep_left, idx) {
         out.push(row);
       }
     }
     if self.kind == SetOpKind::Union && !self.all {
       for (idx, row) in right_row_li.into_iter().enumerate() {
-        if keep_right[idx / 64] & (1_u64 << (idx % 64)) != 0 {
+        if bitmap_get(&keep_right, idx) {
           out.push(row);
         }
       }

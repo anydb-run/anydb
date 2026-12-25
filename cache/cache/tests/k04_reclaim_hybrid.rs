@@ -461,26 +461,24 @@ fn recover_16x_region_stays_within_two_windows() {
 }
 
 #[test]
-fn reclaim_touches_only_target_region_keys() {
+fn reclaim_is_o1_without_reverse_index_and_evicts_stale_region() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  let cfg = RegionCfg::new("/k04_rev", 4, 8192)
+  let cfg = RegionCfg::new("/k04_rev", 4, 16 * 1024)
     .with_direct(false)
-    .with_write_buf_byte(0)
+    .with_write_buf_byte(8192)
     .with_recover_mode(RecoverMode::None);
 
   exec.block_on(async {
     let cache = RegionCache::open(Rc::clone(&driver), cfg)
       .await
       .expect("open");
-    // Region 0 holds 10 keys (~700 bytes each => ~7 KiB).
     for i in 0_u32..10 {
       cache
         .put(format!("r0-{i}").as_bytes(), &[0_u8; 700])
         .await
         .expect("put r0");
     }
-    // Regions 1, 2, 3 hold 40 small keys each (120 keys total).
     for r in 1_u32..=3 {
       for i in 0_u32..40 {
         cache
@@ -489,17 +487,11 @@ fn reclaim_touches_only_target_region_keys() {
           .expect("put r");
       }
       let _ = cache
-        .put(format!("pad-{r}").as_bytes(), &[9_u8; 1000])
+        .put(format!("pad-{r}").as_bytes(), &[9_u8; 3000])
         .await;
     }
-    // One large write wraps around and reclaims region 0.
-    cache.put(b"wrap", &[7_u8; 1200]).await.expect("wrap");
+    cache.put(b"wrap", &[7_u8; 3500]).await.expect("wrap");
     assert!(cache.evicted_region_cnt() >= 1);
-    assert!(
-      cache.last_reclaim_touched_keys() <= 16,
-      "reclaim touched {} keys (expected only region 0)",
-      cache.last_reclaim_touched_keys()
-    );
     assert_eq!(cache.get(b"r0-0").await.expect("evicted"), None);
     assert_eq!(
       cache.get(b"r2-1").await.expect("kept"),
@@ -950,9 +942,21 @@ fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
     let k2 = mk_key(50, 256, 128);
     let old_val = vec![0x33_u8; 128];
 
-    cache.insert_admitted_bytes(k0, CacheBytes::Slice(Rc::from(vec![0x10_u8; 128])), CacheHint::Normal);
-    cache.insert_admitted_bytes(k1, CacheBytes::Slice(Rc::from(old_val.clone())), CacheHint::Normal);
-    cache.insert_admitted_bytes(k2, CacheBytes::Slice(Rc::from(vec![0x50_u8; 128])), CacheHint::Normal);
+    cache.insert_admitted_bytes(
+      k0,
+      CacheBytes::Slice(Rc::from(vec![0x10_u8; 128])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k1,
+      CacheBytes::Slice(Rc::from(old_val.clone())),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k2,
+      CacheBytes::Slice(Rc::from(vec![0x50_u8; 128])),
+      CacheHint::Normal,
+    );
 
     // Pause writes so k0 suspends inside file_write_at while k1 & k2 wait on RegionCache::write_queue.
     IoGate::set_permits(&driver.write_gate, Some(0));
@@ -1001,9 +1005,27 @@ fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
 
     IoGate::set_permits(&driver.write_gate, None);
     let _ = cache.try_drain_writes().await.expect("drain remaining");
-    assert!(cache.get_cached_bytes(k0, CacheHint::Normal).await.expect("k0").is_some());
-    assert!(cache.get_cached_bytes(k2, CacheHint::Normal).await.expect("k2").is_some());
-    assert!(cache.get_cached_bytes(k1, CacheHint::Normal).await.expect("k1").is_none());
+    assert!(
+      cache
+        .get_cached_bytes(k0, CacheHint::Normal)
+        .await
+        .expect("k0")
+        .is_some()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(k2, CacheHint::Normal)
+        .await
+        .expect("k2")
+        .is_some()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(k1, CacheHint::Normal)
+        .await
+        .expect("k1")
+        .is_none()
+    );
   });
 }
 
@@ -1107,6 +1129,266 @@ fn singleflight_leader_invalidated_during_secondary_lookup_skips_load() {
       cache.stats().obj_fetch,
       0,
       "invalidated leader must not increment obj_fetch"
+    );
+  });
+}
+
+#[test]
+fn remove_during_inflight_preserves_queued_bytes_budget() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_inflight_bytes", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(0)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(8, 8192),
+      disk,
+      GatedLoader::new(true, 4096),
+      AlwaysAdmit,
+    );
+
+    let ka = mk_key(60, 0, 4096);
+    let kb = mk_key(60, 4096, 4096);
+    let kc = mk_key(60, 8192, 4096);
+
+    // Put A in-flight while suspended inside file_write_at.
+    cache.insert_admitted_bytes(
+      ka,
+      CacheBytes::Slice(Rc::from(vec![0x11_u8; 4096])),
+      CacheHint::Normal,
+    );
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    let mut drain_fut = pin!(cache.try_drain_writes());
+    poll_fn(|cx| {
+      if driver.write_gate.borrow().entered >= 1 {
+        return Poll::Ready(());
+      }
+      assert!(drain_fut.as_mut().poll(cx).is_pending());
+      if driver.write_gate.borrow().entered >= 1 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+
+    // Queue B (4096 B) while A (4096 B) is in-flight -> budget 8192 B is now full.
+    cache.insert_admitted_bytes(
+      kb,
+      CacheBytes::Slice(Rc::from(vec![0x22_u8; 4096])),
+      CacheHint::Normal,
+    );
+    assert_eq!(cache.stats().write_dropped, 0);
+
+    // Invalidate in-flight A: must NOT double-subtract queued_bytes and admit C over budget.
+    assert!(cache.invalidate(ka));
+    cache.insert_admitted_bytes(
+      kc,
+      CacheBytes::Slice(Rc::from(vec![0x33_u8; 4096])),
+      CacheHint::Normal,
+    );
+    assert_eq!(
+      cache.stats().write_dropped,
+      1,
+      "queued B (4096B) + inflight A (4096B) must keep 8192B budget full so C is dropped"
+    );
+
+    IoGate::set_permits(&driver.write_gate, None);
+    let _ = drain_fut.await.expect("drain");
+    assert!(
+      cache
+        .get_cached_bytes(ka, CacheHint::Normal)
+        .await
+        .expect("ka")
+        .is_none()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(kb, CacheHint::Normal)
+        .await
+        .expect("kb")
+        .is_some()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(kc, CacheHint::Normal)
+        .await
+        .expect("kc")
+        .is_none()
+    );
+  });
+}
+
+#[test]
+fn inflight_items_are_not_double_counted_against_max_items() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_inflight_items", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(0)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(4, 64 * 1024),
+      disk,
+      GatedLoader::new(true, 128),
+      AlwaysAdmit,
+    );
+
+    let k1 = mk_key(61, 0, 128);
+    let k2 = mk_key(61, 128, 128);
+    let k3 = mk_key(61, 256, 128);
+    let k4 = mk_key(61, 384, 128);
+    let k5 = mk_key(61, 512, 128);
+
+    cache.insert_admitted_bytes(
+      k1,
+      CacheBytes::Slice(Rc::from(vec![1_u8; 128])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k2,
+      CacheBytes::Slice(Rc::from(vec![2_u8; 128])),
+      CacheHint::Normal,
+    );
+
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    let mut drain_fut = pin!(cache.try_drain_writes());
+    poll_fn(|cx| {
+      if driver.write_gate.borrow().entered >= 1 {
+        return Poll::Ready(());
+      }
+      assert!(drain_fut.as_mut().poll(cx).is_pending());
+      if driver.write_gate.borrow().entered >= 1 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+
+    // 2 items are in-flight out of max_items = 4; 2 more queued items must fit before dropping k5.
+    cache.insert_admitted_bytes(
+      k3,
+      CacheBytes::Slice(Rc::from(vec![3_u8; 128])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k4,
+      CacheBytes::Slice(Rc::from(vec![4_u8; 128])),
+      CacheHint::Normal,
+    );
+    assert_eq!(
+      cache.stats().write_dropped,
+      0,
+      "2 inflight + 2 pending == max_items (4) must not drop"
+    );
+
+    cache.insert_admitted_bytes(
+      k5,
+      CacheBytes::Slice(Rc::from(vec![5_u8; 128])),
+      CacheHint::Normal,
+    );
+    assert_eq!(
+      cache.stats().write_dropped,
+      1,
+      "5th item must be dropped when 2 inflight + 2 pending reach max_items (4)"
+    );
+
+    IoGate::set_permits(&driver.write_gate, None);
+    let _ = drain_fut.await.expect("drain");
+    assert!(
+      cache
+        .get_cached_bytes(k3, CacheHint::Normal)
+        .await
+        .expect("k3")
+        .is_some()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(k4, CacheHint::Normal)
+        .await
+        .expect("k4")
+        .is_some()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(k5, CacheHint::Normal)
+        .await
+        .expect("k5")
+        .is_none()
+    );
+  });
+}
+
+#[test]
+fn region_index_1m_entries_stay_within_48_bytes_per_entry() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    // Two 64 MiB regions easily hold 1,000,000 29B BlockKey + 8B val frames (~69 MiB) without evicting.
+    let cfg = RegionCfg::new("/k04_1m_density", 2, 64 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(4 * 1024 * 1024)
+      .with_recover_mode(RecoverMode::None);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let val = [0xab_u8; 8];
+    for idx in 0_u64..1_000_000 {
+      let raw = mk_key(idx / 1024 + 1, (idx % 1024) * 8, 8).encode();
+      cache.put(&raw, &val).await.expect("put 1m");
+    }
+    assert_eq!(cache.len(), 1_000_000);
+    let idx_bytes = cache.index_memory_bytes();
+    assert!(
+      idx_bytes <= 48 * 1_000_000,
+      "index memory {idx_bytes} bytes exceeded 48 B/entry (48,000,000 B)"
+    );
+  });
+}
+
+#[test]
+fn region_100k_hot_key_overwrites_keep_constant_index_memory() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_100k_overwrite", 4, 256 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(64 * 1024)
+      .with_recover_mode(RecoverMode::None);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let key = mk_key(99, 0, 64).encode();
+    cache.put(&key, &[0_u8; 64]).await.expect("seed");
+    let baseline_bytes = cache.index_memory_bytes();
+
+    for step in 1_u32..=100_000 {
+      let val = [(step & 0xff) as u8; 64];
+      cache.put(&key, &val).await.expect("overwrite");
+    }
+    assert_eq!(cache.len(), 1);
+    assert_eq!(
+      cache.index_memory_bytes(),
+      baseline_bytes,
+      "repeated hot-key overwrites must keep index memory O(1) constant"
+    );
+    assert_eq!(
+      cache.get(&key).await.expect("get latest"),
+      Some(vec![(100_000_u32 & 0xff) as u8; 64])
     );
   });
 }

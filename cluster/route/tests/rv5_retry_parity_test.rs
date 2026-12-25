@@ -273,3 +273,201 @@ fn rv15_route_shard_and_retry_state_shard_selector_precedence() {
     Err(RouteErr::NotRoutable(NodeId(99)))
   );
 }
+
+#[test]
+fn rv35_05_unrelated_delta_aborts_stale_retry_immediately_sync_and_async() {
+  let mut base = make_router();
+  let target_shard = ShardId(1);
+  let unrelated_shard = ShardId(99);
+  base
+    .apply_ordered(TopoDelta {
+      ver: TopoVer(2),
+      op_li: vec![TopoOp::SetShardOverride {
+        shard: target_shard,
+        entry: OwnerOverride {
+          owner: NodeId(1),
+          epoch: Epoch(5),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+      }],
+    })
+    .unwrap();
+  let key = (0..1024_u32)
+    .map(|i| format!("k_{i}").into_bytes())
+    .find(|k| base.shard_for_key(k).unwrap() == target_shard)
+    .expect("find key mapping to shard 1");
+
+  let mut sync_r = base.clone();
+  let sync_calls = Cell::new(0_u32);
+  let sync_refreshes = Cell::new(0_u32);
+  let sync_ver = Cell::new(3_u64);
+  let sync_err = sync_r
+    .route_with_retry::<(), _, _>(
+      &key,
+      DeadlineMs(20),
+      5,
+      |_target| {
+        sync_calls.set(sync_calls.get() + 1);
+        Err(RouteErr::StaleEpoch {
+          shard: target_shard,
+          expected: Epoch(6),
+          hint_owner: None,
+        })
+      },
+      |_shard| {
+        sync_refreshes.set(sync_refreshes.get() + 1);
+        let ver = sync_ver.get();
+        sync_ver.set(ver + 1);
+        Some(TopoDelta {
+          ver: TopoVer(ver),
+          op_li: vec![TopoOp::SetShardOverride {
+            shard: unrelated_shard,
+            entry: OwnerOverride {
+              owner: NodeId(2),
+              epoch: Epoch(ver),
+              expire_ms: None,
+              reason: OverrideReason::Failover,
+            },
+          }],
+        })
+      },
+    )
+    .unwrap_err();
+  assert_eq!(
+    sync_err,
+    RouteErr::StaleEpoch {
+      shard: target_shard,
+      expected: Epoch(6),
+      hint_owner: None,
+    }
+  );
+  assert_eq!(sync_calls.get(), 1);
+  assert_eq!(sync_refreshes.get(), 1);
+
+  let mut async_r = base;
+  let async_calls = Rc::new(Cell::new(0_u32));
+  let async_refreshes = Rc::new(Cell::new(0_u32));
+  let async_ver = Rc::new(Cell::new(3_u64));
+  let async_err = block_on_ready(async {
+    let ac = Rc::clone(&async_calls);
+    let ar = Rc::clone(&async_refreshes);
+    let av = Rc::clone(&async_ver);
+    async_r
+      .route_with_retry_async::<(), _, _, _, _>(
+        &key,
+        DeadlineMs(20),
+        5,
+        move |_target| {
+          let ac = Rc::clone(&ac);
+          async move {
+            ac.set(ac.get() + 1);
+            Err(RouteErr::StaleEpoch {
+              shard: target_shard,
+              expected: Epoch(6),
+              hint_owner: None,
+            })
+          }
+        },
+        move |_shard| {
+          let ar = Rc::clone(&ar);
+          let av = Rc::clone(&av);
+          async move {
+            ar.set(ar.get() + 1);
+            let ver = av.get();
+            av.set(ver + 1);
+            Some(TopoDelta {
+              ver: TopoVer(ver),
+              op_li: vec![TopoOp::SetShardOverride {
+                shard: unrelated_shard,
+                entry: OwnerOverride {
+                  owner: NodeId(2),
+                  epoch: Epoch(ver),
+                  expire_ms: None,
+                  reason: OverrideReason::Failover,
+                },
+              }],
+            })
+          }
+        },
+      )
+      .await
+  })
+  .unwrap_err();
+  assert_eq!(async_err, sync_err);
+  assert_eq!(async_calls.get(), 1);
+  assert_eq!(async_refreshes.get(), 1);
+}
+
+#[test]
+fn rv35_05_out_of_order_buffered_gap_hint_stays_monotonic() {
+  let mut router = make_router();
+  let shard = ShardId(1);
+  router
+    .apply_ordered(TopoDelta {
+      ver: TopoVer(2),
+      op_li: vec![TopoOp::SetShardOverride {
+        shard,
+        entry: OwnerOverride {
+          owner: NodeId(1),
+          epoch: Epoch(3),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+      }],
+    })
+    .unwrap();
+
+  let mut state = RetryState::new();
+  // Higher-epoch gap delta (ver=5, epoch=10) arrives before lower-epoch gap delta (ver=4, epoch=7).
+  assert!(
+    !state
+      .apply_delta(
+        &mut router,
+        shard,
+        DeadlineMs(10),
+        TopoDelta {
+          ver: TopoVer(5),
+          op_li: vec![TopoOp::SetShardOverride {
+            shard,
+            entry: OwnerOverride {
+              owner: NodeId(2),
+              epoch: Epoch(10),
+              expire_ms: None,
+              reason: OverrideReason::Failover,
+            },
+          }],
+        },
+      )
+      .unwrap()
+  );
+  assert!(
+    !state
+      .apply_delta(
+        &mut router,
+        shard,
+        DeadlineMs(10),
+        TopoDelta {
+          ver: TopoVer(4),
+          op_li: vec![TopoOp::SetShardOverride {
+            shard,
+            entry: OwnerOverride {
+              owner: NodeId(3),
+              epoch: Epoch(7),
+              expire_ms: None,
+              reason: OverrideReason::Failover,
+            },
+          }],
+        },
+      )
+      .unwrap()
+  );
+
+  let mut sel = RetrySelector::Shard {
+    initial: None,
+    shard,
+  };
+  let resolved = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
+  assert_eq!(resolved.owner, NodeId(2));
+  assert_eq!(resolved.shard_epoch, Some(Epoch(10)));
+}

@@ -1,6 +1,6 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_spi_rel::{DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
@@ -16,6 +16,7 @@ pub struct AutoIdSlot {
 #[derive(Default)]
 pub struct TxnOverlay {
   pub write_map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  pub shard_set: BTreeSet<(TableId, Vec<u8>)>,
 }
 
 /// Per-core `!Send` mutable engine state shared via `Rc<RefCell<RelState>>`.
@@ -57,11 +58,31 @@ impl RelState {
     }
   }
 
-  pub fn shard_li_for(&self, table: TableId) -> Vec<Vec<u8>> {
-    match self.table_shard_map.get(&table) {
-      Some(set) if !set.is_empty() => set.iter().cloned().collect(),
-      _ => vec![Vec::new()],
+  pub fn shard_li_for(&self, table: TableId, ts: Tso) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(set) = self.table_shard_map.get(&table) {
+      out.extend(set.iter().cloned());
     }
+    if let Some(overlay) = self.overlay_map.get(&ts) {
+      for (tbl, shard) in &overlay.shard_set {
+        if *tbl == table && !out.iter().any(|existing| existing == shard) {
+          out.push(shard.clone());
+        }
+      }
+    }
+    if out.is_empty() {
+      out.push(Vec::new());
+    }
+    out
+  }
+
+  pub fn stage_overlay_shard(&mut self, ts: Tso, table: TableId, shard: &[u8]) {
+    self
+      .overlay_map
+      .entry(ts)
+      .or_default()
+      .shard_set
+      .insert((table, shard.to_vec()));
   }
 
   pub fn stage_overlay_put(&mut self, ts: Tso, key: Vec<u8>, val: Vec<u8>) {
@@ -80,6 +101,14 @@ impl RelState {
       .or_default()
       .write_map
       .insert(key, None);
+  }
+
+  pub fn commit_overlay(&mut self, ts: Tso) {
+    if let Some(overlay) = self.overlay_map.remove(&ts) {
+      for (table, shard) in overlay.shard_set {
+        self.record_shard(table, &shard);
+      }
+    }
   }
 
   pub fn drop_overlay(&mut self, ts: Tso) {

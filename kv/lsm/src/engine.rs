@@ -9,7 +9,9 @@ use std::{
 };
 
 use anydb_cache_hybrid::HybridCache;
-use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord, try_encode_manifest};
+use anydb_kv_format::{
+  Manifest, ManifestLimits, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit,
+};
 use anydb_spi_cache::{BlockCache, CacheStat};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
@@ -27,7 +29,9 @@ use crate::{
     run_group_commit_leader, submit_sync_write, wait_bp_signal, wait_wal_io_idle,
   },
   keys::{map_obj_err, wal_key},
-  persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
+  persist::{
+    LoadedManifest, build_wal_segments, load_manifest, publish_version_edit, write_sst_once,
+  },
   replay::{ReplayOut, replay_wal_cursor, replay_wal_paginated},
   wal_read::WalSegCache,
 };
@@ -73,16 +77,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
-    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
-    let replayed = replay_wal_cursor(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
-    Ok(Self::from_parts(
-      cfg,
-      obj,
-      cache,
-      manifest,
-      manifest_obj_ver,
-      replayed,
-    ))
+    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let replayed = replay_wal_cursor(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
+    Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
   }
 
   /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
@@ -92,32 +89,30 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
-    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
-    let replayed = replay_wal_paginated(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
-    Ok(Self::from_parts(
-      cfg,
-      obj,
-      cache,
-      manifest,
-      manifest_obj_ver,
-      replayed,
-    ))
+    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let replayed = replay_wal_paginated(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
+    Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
   }
 
   fn from_parts(
     cfg: LsmCfg,
     obj: O,
     cache: C,
-    manifest: Manifest,
-    manifest_obj_ver: Option<u64>,
+    loaded: LoadedManifest,
     replayed: ReplayOut,
   ) -> Self {
+    let manifest = loaded.manifest;
     let durable_wal_seq = replayed.last_seq.max(manifest.wal_flushed_seq);
     let next_seq = durable_wal_seq.saturating_add(1);
     let active_max_seq = if replayed.active.is_empty() {
       0
     } else {
       replayed.last_seq
+    };
+    let manifest_pub_ver = if manifest.edit_seq > 0 || loaded.ckpt_ver.is_some() {
+      Some(loaded.ckpt_ver.unwrap_or(0).max(manifest.edit_seq))
+    } else {
+      None
     };
     Self {
       inner: Rc::new(Inner {
@@ -150,7 +145,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           next_seq,
           durable_wal_seq,
           manifest: Rc::new(manifest),
-          manifest_obj_ver,
+          manifest_ckpt_ver: loaded.ckpt_ver,
+          manifest_edits_since_ckpt: loaded.edits_since_ckpt,
+          manifest_pub_ver,
           in_flight_flush: None,
           wal_seg_cache: WalSegCache::new(),
           sealed_wal_index: BTreeMap::new(),
@@ -225,13 +222,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     (*self.inner.state.borrow().manifest).clone()
   }
 
-  /// Returns the latest CAS object version of the committed Manifest, if published.
+  /// Returns the latest monotonic published Manifest edit/checkpoint sequence, if persisted.
   #[inline]
   pub fn manifest_obj_ver(&self) -> Option<u64> {
-    self.inner.state.borrow().manifest_obj_ver
+    self.inner.state.borrow().manifest_pub_ver
   }
 
-  /// Atomically replaces `input_sst_id_li` with `output_sst_li` in the Manifest via CAS + EpochFence.
+  /// Atomically replaces `input_sst_id_li` with `output_sst_li` in the Manifest via VersionEdit log.
   ///
   /// Rejects stale compaction baselines (when any input SST is no longer present in `sst_li`) with
   /// [`LsmErr::ManifestConflict`] and advances `next_sst_id` monotonically past output SST IDs.
@@ -246,9 +243,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       )));
     }
     let _flush_guard = self.inner.flush_gate.lock().await;
-    let (candidate, manifest_bytes, expected_obj_ver) = {
+    let edit = {
       let st = self.inner.state.borrow();
-      let cur_ver = st.manifest_obj_ver.unwrap_or(0);
+      let cur_ver = st.manifest_pub_ver.unwrap_or(0);
       let mut input_set = HashSet::with_capacity(input_sst_id_li.len());
       for &id in input_sst_id_li {
         input_set.insert(id);
@@ -262,60 +259,76 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         max_out_id = max_out_id.max(out.sst_id);
       }
 
-      let mut sst_li = Vec::with_capacity(
-        st.manifest
-          .sst_li
-          .len()
-          .saturating_sub(input_set.len())
-          .saturating_add(output_sst_li.len()),
-      );
       let mut matched_inputs = 0_usize;
       for m in &st.manifest.sst_li {
         if input_set.contains(&m.sst_id) {
           matched_inputs += 1;
         } else if output_set.contains(&m.sst_id) {
           return Err(LsmErr::ManifestConflict { version: cur_ver });
-        } else {
-          sst_li.push(m.clone());
         }
       }
       if matched_inputs != input_set.len() {
         return Err(LsmErr::ManifestConflict { version: cur_ver });
       }
-      sst_li.extend(output_sst_li);
 
       let next_sst_id = if max_out_id > 0 {
         st.manifest.next_sst_id.max(max_out_id.saturating_add(1))
       } else {
         st.manifest.next_sst_id
       };
-      let candidate = Manifest {
+      VersionEdit {
         shard_id: st.manifest.shard_id,
+        edit_seq: st.manifest.edit_seq.saturating_add(1),
         epoch: self.inner.cfg.epoch.0,
         next_sst_id,
         wal_flushed_seq: st.manifest.wal_flushed_seq,
         low_watermark_seq: st.manifest.low_watermark_seq,
-        sst_li,
-      };
-      let bytes = try_encode_manifest(&candidate)?;
-      (candidate, bytes, st.manifest_obj_ver)
+        add_sst_li: output_sst_li,
+        del_sst_id_li: input_sst_id_li.to_vec(),
+      }
     };
 
-    let published_ver = publish_manifest_cas(
+    self.commit_version_edit_locked(edit).await
+  }
+}
+
+impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
+  pub(crate) async fn commit_version_edit_locked(&self, edit: VersionEdit) -> LsmResult<u64> {
+    let (manifest_snap, ckpt_ver, edits_since_ckpt) = {
+      let st = self.inner.state.borrow();
+      (
+        Rc::clone(&st.manifest),
+        st.manifest_ckpt_ver,
+        st.manifest_edits_since_ckpt,
+      )
+    };
+    let (new_ckpt_ver, new_edits_since_ckpt) = publish_version_edit(
       &self.inner.obj,
       &self.inner.cfg,
-      candidate.next_sst_id,
-      &manifest_bytes,
-      expected_obj_ver,
+      &manifest_snap,
+      &edit,
+      ckpt_ver,
+      edits_since_ckpt,
     )
     .await?;
 
     let mut st = self.inner.state.borrow_mut();
-    st.manifest = Rc::new(candidate);
-    st.manifest_obj_ver = Some(published_ver);
-    Ok(published_ver)
+    apply_version_edit(
+      Rc::make_mut(&mut st.manifest),
+      &edit,
+      ManifestLimits::default(),
+    )?;
+    st.manifest_ckpt_ver = new_ckpt_ver;
+    st.manifest_edits_since_ckpt = new_edits_since_ckpt;
+    let next_ver = st
+      .manifest_pub_ver
+      .map_or(edit.edit_seq, |v| v.saturating_add(1).max(edit.edit_seq));
+    st.manifest_pub_ver = Some(next_ver);
+    Ok(next_ver)
   }
+}
 
+impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// Returns the persisted low-watermark WAL sequence protected from GC.
   #[inline]
   pub fn low_watermark_seq(&self) -> u64 {
@@ -408,7 +421,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
       let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
       (
-        build_wal_segments(&st.pending_wal, &[], split_at)?,
+        build_wal_segments(&st.pending_wal, 0, &[], split_at)?,
         st.pending_wal_bytes,
       )
     };
@@ -501,30 +514,23 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     };
 
-    let (candidate, manifest_bytes, expected_obj_ver) = {
+    let edit = {
       let st = self.inner.state.borrow();
-      let mut candidate = (*st.manifest).clone();
-      candidate.sst_li.push(meta.clone());
-      candidate.next_sst_id = inflight.gen_id.saturating_add(1);
-      candidate.wal_flushed_seq = candidate.wal_flushed_seq.max(inflight.flushed_seq);
-      candidate.epoch = self.inner.cfg.epoch.0;
-      let bytes = try_encode_manifest(&candidate)?;
-      (candidate, bytes, st.manifest_obj_ver)
+      VersionEdit {
+        shard_id: st.manifest.shard_id,
+        edit_seq: st.manifest.edit_seq.saturating_add(1),
+        epoch: self.inner.cfg.epoch.0,
+        next_sst_id: inflight.gen_id.saturating_add(1),
+        wal_flushed_seq: st.manifest.wal_flushed_seq.max(inflight.flushed_seq),
+        low_watermark_seq: st.manifest.low_watermark_seq,
+        add_sst_li: vec![meta.clone()],
+        del_sst_id_li: Vec::new(),
+      }
     };
-
-    let published_ver = publish_manifest_cas(
-      &self.inner.obj,
-      &self.inner.cfg,
-      inflight.gen_id,
-      &manifest_bytes,
-      expected_obj_ver,
-    )
-    .await?;
+    let _ = self.commit_version_edit_locked(edit).await?;
 
     let bp_wakers = {
       let mut st = self.inner.state.borrow_mut();
-      st.manifest = Rc::new(candidate);
-      st.manifest_obj_ver = Some(published_ver);
       let drain_n = inflight.layer_cnt.min(st.imm_li.len());
       st.imm_li.drain(..drain_n);
       self.inner.trim_pending(&mut st, inflight.flushed_seq);
@@ -589,7 +595,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       Rc::clone(&st.manifest)
     };
 
-    let key_hash = hash64(key);
+    let split = (self.inner.cfg.filter_key_split)(key).min(key.len());
+    let key_hash = hash64(&key[..split]);
     for meta in manifest.sst_li.iter().rev() {
       if key >= meta.min_key.as_slice()
         && key <= meta.max_key.as_slice()

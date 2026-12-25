@@ -18,7 +18,7 @@ fn plan(node_cap: usize) -> Rc<PlanIr> {
 
 #[test]
 fn borrowed_hit_refreshes_recency() {
-  let mut cache = PlanCache::new(2);
+  let mut cache = PlanCache::new(2).expect("PlanCache::new");
   cache.insert(key("a"), plan(0));
   cache.insert(key("b"), plan(0));
 
@@ -39,12 +39,14 @@ fn borrowed_hit_refreshes_recency() {
 #[test]
 fn budget_eviction_drops_the_lru_tail() {
   // All keys share one length, so every entry charges exactly the same bytes.
-  let mut probe = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut probe =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   probe.insert(key("aaa"), plan(0));
   let entry_bytes = probe.size_bytes();
 
   // A budget of exactly one entry keeps the cache at one resident plan.
-  let mut cache = PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes);
+  let mut cache =
+    PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes).expect("new_bytes");
   cache.insert(key("bbb"), plan(0));
   cache.insert(key("ccc"), plan(0));
 
@@ -58,11 +60,13 @@ fn budget_eviction_drops_the_lru_tail() {
 fn smooth_budget_eviction_only_drops_the_water_level_overflow() {
   // Four equal-sized entries under a three-entry quota must keep the three
   // newest entries instead of halving the cache to two.
-  let mut probe = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut probe =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   probe.insert(key("aaaa"), plan(0));
   let entry_bytes = probe.size_bytes();
 
-  let mut cache = PlanCache::<PlanIr>::new_bytes(entry_bytes * 3, plan_ir_heap_bytes);
+  let mut cache =
+    PlanCache::<PlanIr>::new_bytes(entry_bytes * 3, plan_ir_heap_bytes).expect("new_bytes");
   for name in ["aaaa", "bbbb", "cccc", "dddd"] {
     cache.insert(key(name), plan(0));
   }
@@ -83,7 +87,7 @@ fn versionless_borrowed_probe_locates_a_versioned_plan() {
   let table = TableId::new(11);
   let mut stored = key("versioned");
   stored.table_ver_li = [(table, 3_u64)].into_iter().collect();
-  let mut cache = PlanCache::new(4);
+  let mut cache = PlanCache::new(4).expect("PlanCache::new");
   cache.insert(stored.clone(), plan(0));
 
   let probe = key("versioned");
@@ -106,7 +110,7 @@ fn retain_table_versions_leaves_other_databases_resident() {
   let mut second = key("second");
   second.org_id = OrgId::new(9);
   second.table_ver_li = [(table, 3_u64)].into_iter().collect();
-  let mut cache = PlanCache::new(4);
+  let mut cache = PlanCache::new(4).expect("PlanCache::new");
   cache.insert(first.clone(), plan(0));
   cache.insert(second.clone(), plan(0));
 
@@ -126,7 +130,7 @@ fn retain_versions_invalidates_a_dropped_table() {
   let mut other = key("other");
   other.table_ver_li = [(TableId::new(12), 1_u64)].into_iter().collect();
 
-  let mut cache = PlanCache::new(4);
+  let mut cache = PlanCache::new(4).expect("PlanCache::new");
   cache.insert(reader.clone(), plan(0));
   cache.insert(other.clone(), plan(0));
   cache.insert(key("plain"), plan(0));
@@ -166,19 +170,20 @@ fn retain_versions_invalidates_a_dropped_table() {
 #[test]
 fn size_bytes_covers_the_plan_heap() {
   let empty = {
-    let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize);
+    let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize).expect("new_bytes");
     cache.insert(key("p"), plan(0));
     cache.size_bytes()
   };
 
   // An empty plan owns no heap, so both measurers agree on it.
   let inline = {
-    let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize);
+    let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize).expect("new_bytes");
     cache.insert(key("p"), plan(0));
     cache.size_bytes()
   };
   let measured = {
-    let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+    let mut cache =
+      PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
     cache.insert(key("p"), plan(0));
     cache.size_bytes()
   };
@@ -187,9 +192,10 @@ fn size_bytes_covers_the_plan_heap() {
 
   // A plan with a reserved node buffer charges the buffer to the budget.
   let node_cap = 8usize;
-  let mut inline = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize);
+  let mut inline = PlanCache::<PlanIr>::new_bytes(usize::MAX, |_| 0usize).expect("new_bytes");
   inline.insert(key("p"), plan(node_cap));
-  let mut measured = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut measured =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   measured.insert(key("p"), plan(node_cap));
   assert_eq!(
     inline.size_bytes(),
@@ -205,7 +211,8 @@ fn size_bytes_covers_the_plan_heap() {
 
 #[test]
 fn retain_table_versions_scale_1000_tables_and_overwrite_bytes_accurate() {
-  let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut cache =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   let sample_key = key("q0");
   let base_org = sample_key.org_id;
   let base_db = sample_key.db_id;
@@ -243,4 +250,22 @@ fn retain_table_versions_scale_1000_tables_and_overwrite_bytes_accurate() {
     let touches_bumped = (0..3_u64).any(|d| ((i + d) % 1000) + 1 > 900);
     assert_eq!(cache.get(&k).is_some(), !touches_bumped);
   }
+}
+
+#[test]
+fn overwrite_and_capacity_eviction_keep_size_bytes_exact() {
+  let mut cache = PlanCache::<PlanIr>::new(2).expect("PlanCache::new");
+  cache.insert(key("k0"), plan(0));
+  cache.insert(key("k1"), plan(0));
+  let base_two = cache.size_bytes();
+  cache.insert(key("k0"), plan(0));
+  assert_eq!(cache.size_bytes(), base_two);
+
+  // Adding a third key evicts `k1` cleanly without double-lookup drift.
+  cache.insert(key("k2"), plan(0));
+  assert_eq!(cache.len(), 2);
+  assert_eq!(cache.size_bytes(), base_two);
+  assert!(cache.get(&key("k1")).is_none());
+  assert!(cache.get(&key("k0")).is_some());
+  assert!(cache.get(&key("k2")).is_some());
 }

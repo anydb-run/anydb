@@ -159,10 +159,30 @@ fn parallel_fallback_preserves_single_scan_without_reset_and_tracks_bitmap_tails
     }
     rows.sort_by_key(|row| format!("{row:?}"));
     let mut expected = vec![
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(200), OwnedDatum::Int8(2), OwnedDatum::Int8(20)],
-      vec![OwnedDatum::Int8(4), OwnedDatum::Int8(400), OwnedDatum::Null, OwnedDatum::Null],
-      vec![OwnedDatum::Null, OwnedDatum::Null, OwnedDatum::Int8(1), OwnedDatum::Int8(10)],
-      vec![OwnedDatum::Null, OwnedDatum::Null, OwnedDatum::Int8(3), OwnedDatum::Int8(30)],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(200),
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(20),
+      ],
+      vec![
+        OwnedDatum::Int8(4),
+        OwnedDatum::Int8(400),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+      ],
+      vec![
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(10),
+      ],
+      vec![
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+        OwnedDatum::Int8(3),
+        OwnedDatum::Int8(30),
+      ],
     ];
     expected.sort_by_key(|row| format!("{row:?}"));
     assert_eq!(rows, expected);

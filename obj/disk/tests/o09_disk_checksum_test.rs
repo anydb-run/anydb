@@ -36,9 +36,9 @@ impl Drop for CleanDir {
   }
 }
 
-fn recompute_frame_hdr_crc32c(hdr: &mut [u8]) {
-  let c = Checksum::crc32c(&hdr[..44]).value;
-  hdr[44..48].copy_from_slice(&c.to_le_bytes());
+fn recompute_frame_record_crc32c(frame: &mut [u8]) {
+  let c = Checksum::crc32c(&[&frame[..28], &frame[32..]].concat()).value;
+  frame[28..32].copy_from_slice(&c.to_le_bytes());
 }
 
 #[test]
@@ -147,10 +147,12 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     let orig_seg = fs::read(&seg_path).unwrap();
     let f_start = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
 
-    // Unsupported FrameHeader version with valid header CRC must be rejected.
+    let frame_end = f_start + 32 + usize::from(entry.key_len) + entry.stored_len as usize;
+
+    // Unsupported FrameHeader version with valid record CRC must be rejected.
     let mut bad_ver = orig_seg.clone();
-    bad_ver[f_start + 4..f_start + 6].copy_from_slice(&2_u16.to_le_bytes());
-    recompute_frame_hdr_crc32c(&mut bad_ver[f_start..f_start + 48]);
+    bad_ver[f_start + 4..f_start + 6].copy_from_slice(&3_u16.to_le_bytes());
+    recompute_frame_record_crc32c(&mut bad_ver[f_start..frame_end]);
     fs::write(&seg_path, &bad_ver).unwrap();
     assert!(matches!(
       store.head(&key).await,
@@ -162,10 +164,10 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
       Err(ObjErr::Corrupt { .. })
     ));
 
-    // Invalid codec tag inside FrameHeader with valid CRC must be rejected.
+    // Invalid codec tag inside FrameHeader with valid record CRC must be rejected.
     let mut bad_codec = orig_seg;
     bad_codec[f_start + 8] = 99;
-    recompute_frame_hdr_crc32c(&mut bad_codec[f_start..f_start + 48]);
+    recompute_frame_record_crc32c(&mut bad_codec[f_start..frame_end]);
     fs::write(&seg_path, &bad_codec).unwrap();
     assert!(matches!(
       store.head(&key).await,

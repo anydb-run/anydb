@@ -23,6 +23,7 @@ use quepaxa_io::{Envelope, Msg};
 use crate::{
   net::NodeInner,
   proto::{EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire},
+  spool::SnapSpoolStore,
 };
 
 pub(super) struct OutItem {
@@ -32,10 +33,16 @@ pub(super) struct OutItem {
 }
 
 pub(super) struct PeerOutbox {
-  queue: VecDeque<OutItem>,
+  ctrl_queue: VecDeque<OutItem>,
+  catchup_queue: VecDeque<OutItem>,
+  pub(super) ctrl_bytes: usize,
+  pub(super) catchup_bytes: usize,
   pub(super) queued_bytes: usize,
+  ctrl_burst: u8,
   waker: Option<Waker>,
 }
+
+const MAX_CTRL_BURST: u8 = 8;
 
 pub(super) type PeerConnSlot<D> = RefCell<Option<(u64, PlainConn<D>)>>;
 
@@ -58,8 +65,12 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       conn_gen: Cell::new(0),
       conn: RefCell::new(None),
       outbox: RefCell::new(PeerOutbox {
-        queue: VecDeque::new(),
+        ctrl_queue: VecDeque::new(),
+        catchup_queue: VecDeque::new(),
+        ctrl_bytes: 0,
+        catchup_bytes: 0,
         queued_bytes: 0,
+        ctrl_burst: 0,
         waker: None,
       }),
       removed: Cell::new(false),
@@ -121,9 +132,16 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
 
   pub(super) fn clear_queue(&self) -> usize {
     let mut box_mut = self.outbox.borrow_mut();
-    let dropped = box_mut.queue.len();
-    box_mut.queue.clear();
+    let dropped = box_mut
+      .ctrl_queue
+      .len()
+      .saturating_add(box_mut.catchup_queue.len());
+    box_mut.ctrl_queue.clear();
+    box_mut.catchup_queue.clear();
+    box_mut.ctrl_bytes = 0;
+    box_mut.catchup_bytes = 0;
     box_mut.queued_bytes = 0;
+    box_mut.ctrl_burst = 0;
     dropped
   }
 
@@ -132,34 +150,33 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       return (1, 0);
     }
     let mut box_mut = self.outbox.borrow_mut();
-    if matches!(item.env.msg, Msg::CatchUpReply { .. })
-      && !box_mut.queue.is_empty()
-      && box_mut.queued_bytes.saturating_add(item.approx_bytes) > max_bytes
-    {
-      let cur = box_mut.queued_bytes;
-      return (1, cur);
-    }
     let mut dropped = 0_usize;
-    let max_b = max_bytes.max(item.approx_bytes);
-    while !box_mut.queue.is_empty()
-      && box_mut.queued_bytes.saturating_add(item.approx_bytes) > max_b
-    {
-      if box_mut
-        .queue
-        .front()
-        .is_some_and(|old| matches!(old.env.msg, Msg::CatchUpReply { .. }))
+    if matches!(item.env.msg, Msg::CatchUpReply { .. }) {
+      // Preserve queued catch-up slices at the head and always allow a single
+      // oversized CatchUpReply into an empty catch-up lane.
+      if !box_mut.catchup_queue.is_empty()
+        && box_mut.catchup_bytes.saturating_add(item.approx_bytes) > max_bytes
       {
         let cur = box_mut.queued_bytes;
-        return (dropped.saturating_add(1), cur);
+        return (1, cur);
       }
-      if let Some(old) = box_mut.queue.pop_front() {
-        box_mut.queued_bytes = box_mut.queued_bytes.saturating_sub(old.approx_bytes);
-        dropped += 1;
+      box_mut.catchup_bytes = box_mut.catchup_bytes.saturating_add(item.approx_bytes);
+      box_mut.catchup_queue.push_back(item);
+    } else {
+      let max_b = max_bytes.max(item.approx_bytes);
+      while !box_mut.ctrl_queue.is_empty()
+        && box_mut.ctrl_bytes.saturating_add(item.approx_bytes) > max_b
+      {
+        if let Some(old) = box_mut.ctrl_queue.pop_front() {
+          box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(old.approx_bytes);
+          dropped += 1;
+        }
       }
+      box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_add(item.approx_bytes);
+      box_mut.ctrl_queue.push_back(item);
     }
-    box_mut.queued_bytes = box_mut.queued_bytes.saturating_add(item.approx_bytes);
+    box_mut.queued_bytes = box_mut.ctrl_bytes.saturating_add(box_mut.catchup_bytes);
     let cur = box_mut.queued_bytes;
-    box_mut.queue.push_back(item);
     let waker = box_mut.waker.take();
     drop(box_mut);
     if let Some(w) = waker {
@@ -170,8 +187,20 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
 
   fn pop(&self) -> Option<OutItem> {
     let mut box_mut = self.outbox.borrow_mut();
-    let item = box_mut.queue.pop_front()?;
-    box_mut.queued_bytes = box_mut.queued_bytes.saturating_sub(item.approx_bytes);
+    let take_catchup = !box_mut.catchup_queue.is_empty()
+      && (box_mut.ctrl_queue.is_empty() || box_mut.ctrl_burst >= MAX_CTRL_BURST);
+    let item = if take_catchup {
+      box_mut.ctrl_burst = 0;
+      let item = box_mut.catchup_queue.pop_front()?;
+      box_mut.catchup_bytes = box_mut.catchup_bytes.saturating_sub(item.approx_bytes);
+      item
+    } else {
+      let item = box_mut.ctrl_queue.pop_front()?;
+      box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(item.approx_bytes);
+      box_mut.ctrl_burst = box_mut.ctrl_burst.saturating_add(1);
+      item
+    };
+    box_mut.queued_bytes = box_mut.ctrl_bytes.saturating_add(box_mut.catchup_bytes);
     Some(item)
   }
 
@@ -190,8 +219,8 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
   }
 }
 
-pub(super) async fn ensure_conn<D: UdpDriver + 'static>(
-  inner: &NodeInner<D>,
+pub(super) async fn ensure_conn<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
   link: &PeerLink<D>,
 ) -> Option<PlainConn<D>> {
   if inner.closed.get() || link.is_removed() || inner.is_blocked(link.peer) {
@@ -225,8 +254,8 @@ pub(super) async fn ensure_conn<D: UdpDriver + 'static>(
   Some(dialed)
 }
 
-async fn send_item_once<D: UdpDriver + 'static>(
-  inner: &NodeInner<D>,
+async fn send_item_once<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
   link: &PeerLink<D>,
   item: &OutItem,
 ) -> RpcResult<EnvelopeAck> {
@@ -243,13 +272,13 @@ async fn send_item_once<D: UdpDriver + 'static>(
     .await
 }
 
-struct ActiveTaskGuard<'a, D: UdpDriver> {
-  inner: &'a NodeInner<D>,
+struct ActiveTaskGuard<'a, D: UdpDriver, S: SnapSpoolStore> {
+  inner: &'a NodeInner<D, S>,
   link: &'a PeerLink<D>,
 }
 
-impl<'a, D: UdpDriver> ActiveTaskGuard<'a, D> {
-  fn new(inner: &'a NodeInner<D>, link: &'a PeerLink<D>) -> Self {
+impl<'a, D: UdpDriver, S: SnapSpoolStore> ActiveTaskGuard<'a, D, S> {
+  fn new(inner: &'a NodeInner<D, S>, link: &'a PeerLink<D>) -> Self {
     inner
       .active_peer_tasks
       .set(inner.active_peer_tasks.get().saturating_add(1));
@@ -257,7 +286,7 @@ impl<'a, D: UdpDriver> ActiveTaskGuard<'a, D> {
   }
 }
 
-impl<D: UdpDriver> Drop for ActiveTaskGuard<'_, D> {
+impl<D: UdpDriver, S: SnapSpoolStore> Drop for ActiveTaskGuard<'_, D, S> {
   fn drop(&mut self) {
     self
       .inner
@@ -267,8 +296,8 @@ impl<D: UdpDriver> Drop for ActiveTaskGuard<'_, D> {
   }
 }
 
-pub(super) async fn peer_sender_loop<D: UdpDriver + 'static>(
-  inner: Rc<NodeInner<D>>,
+pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: Rc<NodeInner<D, S>>,
   link: Rc<PeerLink<D>>,
 ) {
   let _guard = ActiveTaskGuard::new(&inner, &link);

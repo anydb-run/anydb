@@ -195,6 +195,131 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
   )?;
 
   let _ = store.remove_job(tenant, job_b).await;
+
+  // Immediate same-ID recreate while Running must neither resurrect the old orphan in
+  // poll_expired_run nor deadlock claim_due when next_fire_sec coincides.
+  let job_d = make_job_id(9174)?;
+  let job_e = make_job_id(9175)?;
+  store
+    .upsert_job(sample_job(tenant, job_d, "recreate-d", true, 300))
+    .await
+    .map_err(|e| format!("upsert job_d failed: {e}").into_boxed_str())?;
+  let _claim_d = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id: job_d,
+      fire_sec: 300,
+      next_fire_sec: 360,
+      now_ms: 300_000,
+      lease_ms: 5_000,
+      owner_node: NodeId::new(11),
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim_d failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim_d must succeed"))?;
+  check(
+    store
+      .remove_job(tenant, job_d)
+      .await
+      .map_err(|e| format!("remove_job(d) failed: {e}").into_boxed_str())?,
+    "remove_job(d) must return true",
+  )?;
+  store
+    .upsert_job(sample_job(tenant, job_d, "recreate-d-v2", true, 500))
+    .await
+    .map_err(|e| format!("recreate job_d failed: {e}").into_boxed_str())?;
+
+  let expired_d = store
+    .poll_expired_run(310_000, 10)
+    .await
+    .map_err(|e| format!("poll_expired_run(d) failed: {e}").into_boxed_str())?;
+  check(
+    !expired_d.iter().any(|rec| rec.job_id == job_d),
+    "recreated job_d must not resurrect prior deleted job's orphan run",
+  )?;
+  let runs_d = store
+    .list_run(tenant, job_d, None, 10)
+    .await
+    .map_err(|e| format!("list_run(d) failed: {e}").into_boxed_str())?;
+  check(
+    runs_d.len() == 1
+      && runs_d[0].fire_sec == 300
+      && runs_d[0].status == CronRunStatus::Failed
+      && runs_d[0]
+        .err_msg
+        .as_deref()
+        .is_some_and(|msg| msg.contains("job removed")),
+    "recreated job_d old orphan run must retire as Failed(job removed)",
+  )?;
+
+  store
+    .upsert_job(sample_job(tenant, job_e, "recreate-e", true, 400))
+    .await
+    .map_err(|e| format!("upsert job_e failed: {e}").into_boxed_str())?;
+  let old_e = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id: job_e,
+      fire_sec: 400,
+      next_fire_sec: 460,
+      now_ms: 400_000,
+      lease_ms: 5_000,
+      owner_node: NodeId::new(11),
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim old_e failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim old_e must succeed"))?;
+  check(
+    store
+      .remove_job(tenant, job_e)
+      .await
+      .map_err(|e| format!("remove_job(e) failed: {e}").into_boxed_str())?,
+    "remove_job(e) must return true",
+  )?;
+  store
+    .upsert_job(sample_job(tenant, job_e, "recreate-e-v2", true, 400))
+    .await
+    .map_err(|e| format!("recreate job_e failed: {e}").into_boxed_str())?;
+  let expired_e = store
+    .poll_expired_run(410_000, 10)
+    .await
+    .map_err(|e| format!("poll_expired_run(e) failed: {e}").into_boxed_str())?;
+  check(
+    !expired_e.iter().any(|rec| rec.job_id == job_e),
+    "recreated job_e must not resurrect prior deleted job's orphan run",
+  )?;
+  let new_e = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id: job_e,
+      fire_sec: 400,
+      next_fire_sec: 460,
+      now_ms: 410_000,
+      lease_ms: 5_000,
+      owner_node: NodeId::new(11),
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim new_e failed: {e}").into_boxed_str())?
+    .ok_or_else(|| {
+      Box::<str>::from("recreated job_e with coinciding fire_sec must not deadlock")
+    })?;
+  let late_e = store
+    .complete_run(&old_e, 411, CronRunStatus::Succeeded, None)
+    .await;
+  check(
+    matches!(late_e, Err(CronErr::ClaimFenced)),
+    "old_e claim from prior deleted job must receive ClaimFenced",
+  )?;
+  store
+    .complete_run(&new_e, 412, CronRunStatus::Succeeded, None)
+    .await
+    .map_err(|e| format!("complete_run(new_e) failed: {e}").into_boxed_str())?;
+
+  let _ = store.remove_job(tenant, job_d).await;
+  let _ = store.remove_job(tenant, job_e).await;
   Ok(())
 }
 

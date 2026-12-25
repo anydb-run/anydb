@@ -1,47 +1,70 @@
-//! Deterministic binary codec for consensus-replicated shard lease commands and snapshots.
+//! Deterministic fixed-width binary codec for consensus-replicated shard lease commands and snapshots.
 
 use anydb_spi_cluster::{DriverErr, DriverResult};
-use icode::{Decode, Encode};
 use ihash::{HashMap, HashMapExt};
 
-const CMD_MAGIC: [u8; 2] = *b"LC";
-const SNAP_MAGIC: [u8; 2] = *b"LS";
+const CMD_MAGIC: [u8; 4] = *b"LSC1";
+const SNAP_MAGIC: [u8; 4] = *b"LSS1";
 
-/// Pending handoff record awaiting `Publish` after fencing the previous epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub struct PendingHandoff {
-  /// Target owner node identifier.
-  pub owner: u64,
-  /// Newly fenced epoch reserved for this handoff.
-  pub epoch: u64,
-}
+const CMD_BEGIN_HANDOFF: u8 = 1;
+const CMD_PUBLISH: u8 = 2;
+const CMD_RENEW: u8 = 3;
+const CMD_REVOKE: u8 = 4;
+const CMD_BARRIER: u8 = 5;
 
-/// Active published lease metadata tracked by [`super::LeaseStateMachine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub struct ServiceableLease {
-  /// Current owner node identifier.
-  pub owner: u64,
-  /// Active fencing epoch.
-  pub epoch: u64,
-  /// Monotonic per-epoch lease renewal sequence number.
-  pub seq: u64,
-  /// Lease time-to-live in milliseconds.
-  pub ttl_ms: u64,
+const STATE_EMPTY: u8 = 0;
+const STATE_PENDING: u8 = 1;
+const STATE_SERVICEABLE: u8 = 2;
+
+/// Maximum encoded byte length of any serialized [`LeaseCmd`] frame (`"LSC1"` + tag + 5 `u64` fields).
+pub const MAX_LEASE_CMD_BYTES: usize = 45;
+const CMD_HDR_BYTES: usize = 5;
+const CMD_BEGIN_HANDOFF_BYTES: usize = CMD_HDR_BYTES + 40;
+const CMD_PUBLISH_BYTES: usize = CMD_HDR_BYTES + 32;
+const CMD_RENEW_BYTES: usize = CMD_HDR_BYTES + 40;
+const CMD_REVOKE_BYTES: usize = CMD_HDR_BYTES + 32;
+const CMD_BARRIER_BYTES: usize = CMD_HDR_BYTES;
+
+const SNAP_HDR_BYTES: usize = 8;
+const SNAP_ENTRY_BYTES: usize = 49;
+
+/// Mutually exclusive per-shard lease lifecycle state stored in [`ShardAuthEntry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShardLeaseState {
+  /// No pending handoff and no serviceable lease.
+  #[default]
+  Empty,
+  /// Pending handoff awaiting `Publish` after fencing the previous epoch.
+  Pending {
+    /// Target owner node identifier.
+    owner: u64,
+    /// Newly fenced epoch reserved for this handoff.
+    epoch: u64,
+  },
+  /// Active published lease metadata tracked by [`super::LeaseStateMachine`].
+  Serviceable {
+    /// Current owner node identifier.
+    owner: u64,
+    /// Active fencing epoch.
+    epoch: u64,
+    /// Monotonic per-epoch lease renewal sequence number.
+    seq: u64,
+    /// Lease time-to-live in milliseconds.
+    ttl_ms: u64,
+  },
 }
 
 /// Per-shard authoritative consensus state entry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShardAuthEntry {
   /// Highest fenced epoch committed for this shard.
   pub fenced_epoch: u64,
-  /// Pending handoff not yet published, if any.
-  pub pending: Option<PendingHandoff>,
-  /// Currently serviceable lease, if published and not revoked.
-  pub serviceable: Option<ServiceableLease>,
+  /// Exclusive current lease lifecycle state (`Empty`, `Pending`, or `Serviceable`).
+  pub state: ShardLeaseState,
 }
 
 /// Deterministic lease command replicated through consensus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseCmd {
   /// Fences any prior owner and reserves the next epoch for `owner`.
   BeginHandoff {
@@ -95,67 +118,275 @@ pub enum LeaseCmd {
   Barrier,
 }
 
-/// Encodes a [`LeaseCmd`] into deterministic binary form.
-pub fn encode_cmd(cmd: LeaseCmd) -> Vec<u8> {
-  let body = icode::encode(&cmd);
-  let mut out = Vec::with_capacity(CMD_MAGIC.len() + body.len());
-  out.extend_from_slice(&CMD_MAGIC);
-  out.extend_from_slice(&body);
-  out
+#[inline]
+fn write_u64_le(dst: &mut [u8], val: u64) {
+  dst.copy_from_slice(&val.to_le_bytes());
 }
 
-/// Decodes a [`LeaseCmd`] from bytes produced by [`encode_cmd`].
+#[inline]
+fn read_u64_le(src: &[u8]) -> DriverResult<u64> {
+  <[u8; 8]>::try_from(src)
+    .map(u64::from_le_bytes)
+    .map_err(|_| DriverErr::Internal("corrupt u64 slice".into()))
+}
+
+#[inline]
+fn read_u32_le(src: &[u8]) -> DriverResult<u32> {
+  <[u8; 4]>::try_from(src)
+    .map(u32::from_le_bytes)
+    .map_err(|_| DriverErr::Internal("corrupt u32 slice".into()))
+}
+
+/// Encodes a [`LeaseCmd`] directly into stack buffer `dst` with zero heap allocations, returning byte length.
+pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> usize {
+  dst[..4].copy_from_slice(&CMD_MAGIC);
+  match cmd {
+    LeaseCmd::BeginHandoff {
+      shard,
+      owner,
+      expected_epoch,
+      expected_gen,
+      elapsed_ms,
+    } => {
+      dst[4] = CMD_BEGIN_HANDOFF;
+      write_u64_le(&mut dst[5..13], shard);
+      write_u64_le(&mut dst[13..21], owner);
+      write_u64_le(&mut dst[21..29], expected_epoch);
+      write_u64_le(&mut dst[29..37], expected_gen);
+      write_u64_le(&mut dst[37..45], elapsed_ms);
+      CMD_BEGIN_HANDOFF_BYTES
+    }
+    LeaseCmd::Publish {
+      shard,
+      owner,
+      epoch,
+      ttl_ms,
+    } => {
+      dst[4] = CMD_PUBLISH;
+      write_u64_le(&mut dst[5..13], shard);
+      write_u64_le(&mut dst[13..21], owner);
+      write_u64_le(&mut dst[21..29], epoch);
+      write_u64_le(&mut dst[29..37], ttl_ms);
+      CMD_PUBLISH_BYTES
+    }
+    LeaseCmd::Renew {
+      shard,
+      owner,
+      epoch,
+      prev_gen,
+      ttl_ms,
+    } => {
+      dst[4] = CMD_RENEW;
+      write_u64_le(&mut dst[5..13], shard);
+      write_u64_le(&mut dst[13..21], owner);
+      write_u64_le(&mut dst[21..29], epoch);
+      write_u64_le(&mut dst[29..37], prev_gen);
+      write_u64_le(&mut dst[37..45], ttl_ms);
+      CMD_RENEW_BYTES
+    }
+    LeaseCmd::Revoke {
+      shard,
+      owner,
+      epoch,
+      seq,
+    } => {
+      dst[4] = CMD_REVOKE;
+      write_u64_le(&mut dst[5..13], shard);
+      write_u64_le(&mut dst[13..21], owner);
+      write_u64_le(&mut dst[21..29], epoch);
+      write_u64_le(&mut dst[29..37], seq);
+      CMD_REVOKE_BYTES
+    }
+    LeaseCmd::Barrier => {
+      dst[4] = CMD_BARRIER;
+      CMD_BARRIER_BYTES
+    }
+  }
+}
+
+/// Encodes a [`LeaseCmd`] into deterministic fixed-width binary form with a single exact allocation.
+pub fn encode_cmd(cmd: LeaseCmd) -> Vec<u8> {
+  let mut buf = [0_u8; MAX_LEASE_CMD_BYTES];
+  let len = encode_cmd_into(cmd, &mut buf);
+  buf[..len].to_vec()
+}
+
+/// Decodes a [`LeaseCmd`] from bytes produced by [`encode_cmd_into`] or [`encode_cmd`].
 pub fn decode_cmd(raw: &[u8]) -> DriverResult<LeaseCmd> {
-  if raw.len() < 3 || raw[..2] != CMD_MAGIC {
+  if raw.len() < CMD_HDR_BYTES || raw[..4] != CMD_MAGIC {
     return Err(DriverErr::Internal("corrupt lease cmd magic".into()));
   }
-  icode::decode(&raw[2..]).map_err(|_| DriverErr::Internal("corrupt lease cmd payload".into()))
+  match raw[4] {
+    CMD_BEGIN_HANDOFF => {
+      if raw.len() != CMD_BEGIN_HANDOFF_BYTES {
+        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
+      }
+      Ok(LeaseCmd::BeginHandoff {
+        shard: read_u64_le(&raw[5..13])?,
+        owner: read_u64_le(&raw[13..21])?,
+        expected_epoch: read_u64_le(&raw[21..29])?,
+        expected_gen: read_u64_le(&raw[29..37])?,
+        elapsed_ms: read_u64_le(&raw[37..45])?,
+      })
+    }
+    CMD_PUBLISH => {
+      if raw.len() != CMD_PUBLISH_BYTES {
+        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
+      }
+      Ok(LeaseCmd::Publish {
+        shard: read_u64_le(&raw[5..13])?,
+        owner: read_u64_le(&raw[13..21])?,
+        epoch: read_u64_le(&raw[21..29])?,
+        ttl_ms: read_u64_le(&raw[29..37])?,
+      })
+    }
+    CMD_RENEW => {
+      if raw.len() != CMD_RENEW_BYTES {
+        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
+      }
+      Ok(LeaseCmd::Renew {
+        shard: read_u64_le(&raw[5..13])?,
+        owner: read_u64_le(&raw[13..21])?,
+        epoch: read_u64_le(&raw[21..29])?,
+        prev_gen: read_u64_le(&raw[29..37])?,
+        ttl_ms: read_u64_le(&raw[37..45])?,
+      })
+    }
+    CMD_REVOKE => {
+      if raw.len() != CMD_REVOKE_BYTES {
+        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
+      }
+      Ok(LeaseCmd::Revoke {
+        shard: read_u64_le(&raw[5..13])?,
+        owner: read_u64_le(&raw[13..21])?,
+        epoch: read_u64_le(&raw[21..29])?,
+        seq: read_u64_le(&raw[29..37])?,
+      })
+    }
+    CMD_BARRIER => {
+      if raw.len() != CMD_BARRIER_BYTES {
+        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
+      }
+      Ok(LeaseCmd::Barrier)
+    }
+    _ => Err(DriverErr::Internal("corrupt lease cmd tag".into())),
+  }
 }
 
-/// Serializes explicit `(shard, entry)` pairs into a canonical snapshot image.
+fn write_snapshot_entry(out: &mut Vec<u8>, shard: u64, entry: ShardAuthEntry) {
+  out.extend_from_slice(&shard.to_le_bytes());
+  out.extend_from_slice(&entry.fenced_epoch.to_le_bytes());
+  match entry.state {
+    ShardLeaseState::Empty => {
+      out.push(STATE_EMPTY);
+      out.extend_from_slice(&[0_u8; 32]);
+    }
+    ShardLeaseState::Pending { owner, epoch } => {
+      out.push(STATE_PENDING);
+      out.extend_from_slice(&owner.to_le_bytes());
+      out.extend_from_slice(&epoch.to_le_bytes());
+      out.extend_from_slice(&[0_u8; 16]);
+    }
+    ShardLeaseState::Serviceable {
+      owner,
+      epoch,
+      seq,
+      ttl_ms,
+    } => {
+      out.push(STATE_SERVICEABLE);
+      out.extend_from_slice(&owner.to_le_bytes());
+      out.extend_from_slice(&epoch.to_le_bytes());
+      out.extend_from_slice(&seq.to_le_bytes());
+      out.extend_from_slice(&ttl_ms.to_le_bytes());
+    }
+  }
+}
+
+/// Serializes explicit `(shard, entry)` pairs into a canonical fixed-width snapshot image.
 pub fn encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> Vec<u8> {
-  let body = icode::encode(&entry_li);
-  let mut out = Vec::with_capacity(SNAP_MAGIC.len() + body.len());
+  let count = u32::try_from(entry_li.len()).unwrap_or(u32::MAX);
+  let slice = &entry_li[..count as usize];
+  let mut out = Vec::with_capacity(SNAP_HDR_BYTES + slice.len() * SNAP_ENTRY_BYTES);
   out.extend_from_slice(&SNAP_MAGIC);
-  out.extend_from_slice(&body);
+  out.extend_from_slice(&count.to_le_bytes());
+  for &(shard, entry) in slice {
+    write_snapshot_entry(&mut out, shard, entry);
+  }
   out
 }
 
-/// Serializes the deterministic shard lease map into a canonical snapshot image.
+/// Serializes the deterministic shard lease map into a canonical fixed-width snapshot image.
 pub fn encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> Vec<u8> {
   let mut entry_li: Vec<(u64, ShardAuthEntry)> = map.iter().map(|(&k, &v)| (k, v)).collect();
-  entry_li.sort_by_key(|(k, _)| *k);
+  entry_li.sort_unstable_by_key(|(k, _)| *k);
   encode_snapshot_entries(&entry_li)
 }
 
 /// Decodes and validates a snapshot image produced by [`encode_snapshot`].
 pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>> {
-  if raw.len() < 3 || raw[..2] != SNAP_MAGIC {
+  if raw.len() < SNAP_HDR_BYTES || raw[..4] != SNAP_MAGIC {
     return Err(DriverErr::Internal("corrupt lease snapshot magic".into()));
   }
-  let entry_li: Vec<(u64, ShardAuthEntry)> = icode::decode(&raw[2..])
-    .map_err(|_| DriverErr::Internal("corrupt lease snapshot payload".into()))?;
-  let mut map = HashMap::with_capacity(entry_li.len().min(4096));
-  for (shard, entry) in entry_li {
-    if entry.pending.is_some() && entry.serviceable.is_some() {
-      return Err(DriverErr::Internal(
-        "corrupt lease snapshot: pending and serviceable both set".into(),
-      ));
-    }
-    if let Some(p) = entry.pending
-      && (p.epoch == 0 || p.epoch > entry.fenced_epoch)
-    {
-      return Err(DriverErr::Internal(
-        "corrupt lease snapshot: inconsistent pending epoch".into(),
-      ));
-    }
-    if let Some(s) = entry.serviceable
-      && (s.epoch == 0 || s.epoch > entry.fenced_epoch || s.seq == 0 || s.ttl_ms == 0)
-    {
-      return Err(DriverErr::Internal(
-        "corrupt lease snapshot: inconsistent serviceable lease".into(),
-      ));
-    }
+  let count = read_u32_le(&raw[4..8])? as usize;
+  let expected_len = count
+    .checked_mul(SNAP_ENTRY_BYTES)
+    .and_then(|n| n.checked_add(SNAP_HDR_BYTES));
+  if expected_len != Some(raw.len()) {
+    return Err(DriverErr::Internal("corrupt lease snapshot length".into()));
+  }
+
+  let mut map = HashMap::with_capacity(count.min(4096));
+  for chunk in raw[SNAP_HDR_BYTES..].as_chunks::<SNAP_ENTRY_BYTES>().0 {
+    let shard = read_u64_le(&chunk[0..8])?;
+    let fenced_epoch = read_u64_le(&chunk[8..16])?;
+    let tag = chunk[16];
+    let f0 = read_u64_le(&chunk[17..25])?;
+    let f1 = read_u64_le(&chunk[25..33])?;
+    let f2 = read_u64_le(&chunk[33..41])?;
+    let f3 = read_u64_le(&chunk[41..49])?;
+    let state = match tag {
+      STATE_EMPTY => {
+        if f0 != 0 || f1 != 0 || f2 != 0 || f3 != 0 {
+          return Err(DriverErr::Internal(
+            "corrupt lease snapshot: non-zero empty payload".into(),
+          ));
+        }
+        ShardLeaseState::Empty
+      }
+      STATE_PENDING => {
+        if f1 == 0 || f1 > fenced_epoch || f2 != 0 || f3 != 0 {
+          return Err(DriverErr::Internal(
+            "corrupt lease snapshot: inconsistent pending epoch".into(),
+          ));
+        }
+        ShardLeaseState::Pending {
+          owner: f0,
+          epoch: f1,
+        }
+      }
+      STATE_SERVICEABLE => {
+        if f1 == 0 || f1 > fenced_epoch || f2 == 0 || f3 == 0 {
+          return Err(DriverErr::Internal(
+            "corrupt lease snapshot: inconsistent serviceable lease".into(),
+          ));
+        }
+        ShardLeaseState::Serviceable {
+          owner: f0,
+          epoch: f1,
+          seq: f2,
+          ttl_ms: f3,
+        }
+      }
+      _ => {
+        return Err(DriverErr::Internal(
+          "corrupt lease snapshot: invalid state tag".into(),
+        ));
+      }
+    };
+    let entry = ShardAuthEntry {
+      fenced_epoch,
+      state,
+    };
     if map.insert(shard, entry).is_some() {
       return Err(DriverErr::Internal(
         "corrupt lease snapshot: duplicate shard".into(),

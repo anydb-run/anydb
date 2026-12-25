@@ -26,4 +26,7 @@ pub use proto::{
 };
 pub use snap::SnapBudget;
 pub use spi::SpiConsensusDriver;
+pub use spool::{
+  FsSnapSpoolFile, FsSnapSpoolStore, MemSnapSpoolFile, MemSnapSpoolStore, SnapSpoolStore,
+};
 pub use store::{CrashPoint, CrashableMemLog, DurableLog, FsDurableLog, HioFsDurableLog};

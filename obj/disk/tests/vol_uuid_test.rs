@@ -144,7 +144,7 @@ async fn open_with_vol_formats_distinct_v4_uuids_for_identical_cfg_root() {
 
   for idx in 0..8 {
     let _ = remove_dir_all(&shared_root);
-    let mem = MemVolStore::new(512 * 1024, 4096).unwrap();
+    let mem = MemVolStore::new(640 * 1024, 4096).unwrap();
     let store = DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&shared_root), mem, 128 * 1024)
       .await
       .unwrap();

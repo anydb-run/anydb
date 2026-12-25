@@ -86,7 +86,7 @@ fn every_key_component_separates_an_entry() {
       ..base.clone()
     },
   ];
-  let mut cache = PlanCache::new(16);
+  let mut cache = PlanCache::new(16).expect("PlanCache::new");
   cache.insert(base.clone(), plan(1));
   assert!(cache.get(&base).is_some());
   for (index, variant) in variant_li.iter().enumerate() {
@@ -100,7 +100,7 @@ fn every_key_component_separates_an_entry() {
 
 #[test]
 fn clock_eviction_prefers_an_unreferenced_entry() {
-  let mut cache = PlanCache::new(2);
+  let mut cache = PlanCache::new(2).expect("PlanCache::new");
   let mut first = key();
   let mut second = key();
   let mut third = key();
@@ -128,7 +128,7 @@ fn sql_mode_bits_isolate_cached_plans() {
   plain.mode_bits = 0;
   let mut ansi = key();
   ansi.mode_bits = 0b1;
-  let mut cache = PlanCache::new(4);
+  let mut cache = PlanCache::new(4).expect("PlanCache::new");
   cache.insert(plain.clone(), plan(1));
   assert!(cache.get(&ansi).is_none());
   assert!(cache.get_ref(ansi.as_ref()).is_none());
@@ -171,7 +171,7 @@ fn sql_mode_text_populates_the_plan_key_bits() {
   plain.mode_bits = scope().with_sql_mode("").mode_bits;
   let mut ansi = key();
   ansi.mode_bits = scope().with_sql_mode("ANSI_QUOTES").mode_bits;
-  let mut cache = PlanCache::new(4);
+  let mut cache = PlanCache::new(4).expect("PlanCache::new");
   cache.insert(plain, plan(1));
   assert!(cache.get(&ansi).is_none());
   cache.insert(ansi.clone(), plan(2));
@@ -180,7 +180,7 @@ fn sql_mode_text_populates_the_plan_key_bits() {
 
 #[test]
 fn reclaim_trims_the_cache_to_half_capacity() {
-  let mut cache = PlanCache::new(8);
+  let mut cache = PlanCache::new(8).expect("PlanCache::new");
   for index in 0..6 {
     let mut key = key();
     key.normalized_sql = format!("select {index}");
@@ -194,7 +194,7 @@ fn reclaim_trims_the_cache_to_half_capacity() {
 #[test]
 fn full_cache_survives_repeated_miss_eviction() {
   let capacity = 4;
-  let mut cache = PlanCache::new(capacity);
+  let mut cache = PlanCache::new(capacity).expect("PlanCache::new");
   let key_at = |index: usize| {
     let mut key = key();
     key.normalized_sql = format!("select {index}");
@@ -225,7 +225,7 @@ fn full_cache_survives_repeated_miss_eviction() {
 
 #[test]
 fn shared_handle_reports_hits_and_misses() {
-  let cache = shared_plan_cache(4);
+  let cache = shared_plan_cache(4).expect("shared_plan_cache");
   let first = plan(5);
   {
     let mut cache = cache.borrow_mut();
@@ -256,7 +256,7 @@ fn a_table_version_bump_only_invalidates_plans_reading_that_table() {
   let mut second = key();
   second.normalized_sql = "select * from t2".to_owned();
   let second = second.with_table_ver_li([(t1, 1), (t2, 5)]);
-  let mut cache = PlanCache::new(8);
+  let mut cache = PlanCache::new(8).expect("PlanCache::new");
   cache.insert(first.clone(), plan(1));
   cache.insert(second.clone(), plan(2));
 
@@ -273,7 +273,7 @@ fn a_table_version_bump_only_invalidates_plans_reading_that_table() {
 
 #[test]
 fn the_byte_quota_evicts_before_the_entry_cap() {
-  let mut cache = PlanCache::new_bytes(4_000, plan_ir_heap_bytes);
+  let mut cache = PlanCache::new_bytes(4_000, plan_ir_heap_bytes).expect("PlanCache::new_bytes");
   for index in 0..64 {
     let mut key = key();
     key.normalized_sql = format!("select * from t where id = {index}");

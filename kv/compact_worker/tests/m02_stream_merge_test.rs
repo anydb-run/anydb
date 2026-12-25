@@ -199,10 +199,10 @@ fn m02_eight_way_streaming_kv_format_merge_and_canonical_paths() {
       [footer.index_off as usize..footer.index_off as usize + footer.index_len as usize];
     let index = SstIndexRef::decode_checked(index_bytes).unwrap();
     let mut kv_fmt_rows = Vec::new();
-    for bi in 0..index.len() {
-      let idx_entry = index.get(bi).unwrap();
-      let blk_slice = &mid_raw.data[idx_entry.handle.off as usize
-        ..idx_entry.handle.off as usize + idx_entry.handle.len as usize];
+    let mut idx_cur = index.cursor();
+    while idx_cur.valid() {
+      let (_, handle) = idx_cur.entry().unwrap();
+      let blk_slice = &mid_raw.data[handle.off as usize..handle.off as usize + handle.len as usize];
       let blk = DataBlock::decode(blk_slice).unwrap();
       for row in blk.entry_li().unwrap() {
         let v = match row.kind {
@@ -210,6 +210,9 @@ fn m02_eight_way_streaming_kv_format_merge_and_canonical_paths() {
           EntryKind::Delete => None,
         };
         kv_fmt_rows.push((row.key, v));
+      }
+      if !idx_cur.advance() {
+        break;
       }
     }
     assert_eq!(
@@ -259,5 +262,94 @@ fn m02_eight_way_streaming_kv_format_merge_and_canonical_paths() {
       .map(|e| (e.key, e.value.expect("bottommost must drop tombstones")))
       .collect();
     assert_eq!(bot_pairs, live_expected);
+  });
+}
+
+#[test]
+fn sf14_merge_tie_breaks_by_logical_rank_not_physical_sst_id() {
+  let rt = Runtime::new().expect("create hio runtime");
+  rt.block_on(async {
+    let scope = "shard/70";
+    let obj = StreamTrackObj::default();
+    let older_high_id = SstId(900);
+    let newer_low_id = SstId(5);
+
+    let mut older_b = SstBuilder::new(MIN_BLOCK_SIZE).with_level(0).unwrap();
+    older_b
+      .push(b"k:keep-old", EntryKind::Put, b"only-in-900")
+      .unwrap();
+    older_b
+      .push(b"k:shared", EntryKind::Put, b"stale-from-high-id")
+      .unwrap();
+    let older_sst = older_b.finish().unwrap().bytes;
+
+    let mut newer_b = SstBuilder::new(MIN_BLOCK_SIZE).with_level(0).unwrap();
+    newer_b
+      .push(b"k:shared", EntryKind::Put, b"fresh-from-low-id")
+      .unwrap();
+    let newer_sst = newer_b.finish().unwrap().bytes;
+
+    obj
+      .inner
+      .put(
+        &sst_obj_key(scope, older_high_id).unwrap(),
+        &older_sst,
+        PutCond::if_absent(),
+      )
+      .await
+      .unwrap();
+    obj
+      .inner
+      .put(
+        &sst_obj_key(scope, newer_low_id).unwrap(),
+        &newer_sst,
+        PutCond::if_absent(),
+      )
+      .await
+      .unwrap();
+
+    let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 100);
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 100,
+    };
+    let _job = store
+      .plan_jobs(
+        ShardId::new(70),
+        vec![older_high_id, newer_low_id],
+        1,
+        fence,
+        100,
+      )
+      .await
+      .unwrap();
+
+    let mut worker = CompactionWorker::new(
+      store,
+      WorkerCfg {
+        worker_id: "w-sf14-rank".into(),
+        bottommost_level: 6,
+        next_output_sst_id: 950,
+      },
+    );
+    let WorkerOutcome::Compacted { output_sst_id, .. } = worker.run_once(200).await.unwrap() else {
+      panic!("expected compaction");
+    };
+    let out_raw = obj
+      .inner
+      .get(&sst_obj_key(scope, output_sst_id).unwrap())
+      .await
+      .unwrap();
+    let decoded = decode_sst(&out_raw.data).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].key, b"k:keep-old");
+    assert_eq!(decoded[0].value.as_deref(), Some(&b"only-in-900"[..]));
+    assert_eq!(decoded[1].key, b"k:shared");
+    assert_eq!(
+      decoded[1].value.as_deref(),
+      Some(&b"fresh-from-low-id"[..]),
+      "merge must prefer higher logical rank (newer_low_id) over physical sst_id"
+    );
   });
 }

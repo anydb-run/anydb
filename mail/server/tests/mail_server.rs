@@ -15,11 +15,10 @@ use std::{
 
 use anydb_mail_core::{DkimKeyring, MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
-  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr, AuthDnsSpi,
-  AuthState, DnsAuthVerifier, Error, InboundAuthSpi, InboundTxReq, MailServer, MailServerConfig,
+  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr, AuthDnsSpi, AuthState,
+  DnsAuthVerifier, Error, InboundAuthSpi, InboundTxReq, MailServer, MailServerConfig,
   MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
 };
-use mail_auth_core::{DkimCanon, DkimKey, DkimSigner, RsaKeyPair};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
@@ -29,6 +28,7 @@ use anydb_spi_proto::{
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey};
 use anydb_spi_tenant::{TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};
+use mail_auth_core::{DkimCanon, DkimKey, DkimSigner, RsaKeyPair};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -626,7 +626,10 @@ fn submit_delivery_gate_and_outbox_events() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut tx, &raw_submit_message("user@example.com", "submitted"))
+      .append_chunk(
+        &mut tx,
+        &raw_submit_message("user@example.com", "submitted"),
+      )
       .expect("write");
     let outbox_id = server.commit_tx(tx).await.expect("submit commit");
     let outbox = server
@@ -690,6 +693,7 @@ fn fcqrdns_helo_and_dkim_key_adapter() {
     let cfg = anydb_mail_route::MailIpConfig {
       host_name: "c-us-01".to_owned(),
       weight: 100,
+      warmup_started_ms: None,
       pool_li: vec!["default".to_owned()],
       ipv4_li: vec![[198, 51, 100, 10]],
       ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
@@ -735,11 +739,9 @@ fn fcqrdns_helo_and_dkim_key_adapter() {
       .dkim_promote(setup.tenant_id, setup.domain_id, 0, 21)
       .await
       .expect("promote");
-    let key = server
-      .outbound_dkim_key("example.com")
-      .await
-      .expect("dkim")
-      .expect("active key");
+    let keys = server.outbound_dkim_key("example.com").await.expect("dkim");
+    assert_eq!(keys.len(), 1);
+    let key = &keys[0];
     assert_eq!(key.selector, "s1");
     assert_eq!(key.domain, "example.com");
   });
@@ -752,6 +754,7 @@ fn source_picker_selects_healthy_v6_adapter() {
     let cfg = anydb_mail_route::MailIpConfig {
       host_name: "c-us-01".to_owned(),
       weight: 100,
+      warmup_started_ms: None,
       pool_li: vec!["default".to_owned()],
       ipv4_li: vec![[198, 51, 100, 10]],
       ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
@@ -1352,7 +1355,16 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       .expect("acct")
       .expect("exists");
     assert_eq!(acct0.storage_used_byte, 0);
-    assert_eq!(acct0.next_uid, 1);
+    assert_eq!(
+      server
+        .plane()
+        .get_folder(tenant_id, account.account_id, anydb_mail_core::FOLDER_INBOX)
+        .await
+        .expect("inbox")
+        .expect("exists")
+        .next_uid,
+      1
+    );
 
     // Outbound submit fault 2: event stage fail -> all absent.
     recording.set_fail(true);
@@ -1387,9 +1399,9 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     assert_eq!(
       server
         .plane()
-        .get_account(tenant_id, account.account_id)
+        .get_folder(tenant_id, account.account_id, anydb_mail_core::FOLDER_SENT)
         .await
-        .expect("acct")
+        .expect("sent")
         .expect("exists")
         .next_uid,
       1
@@ -1557,7 +1569,24 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       .expect("acct")
       .expect("exists");
     assert!(acct_reopened.storage_used_byte > 0);
-    assert_eq!(acct_reopened.next_uid, 3);
+    assert_eq!(
+      reopened
+        .get_folder(tenant_id, account.account_id, anydb_mail_core::FOLDER_INBOX)
+        .await
+        .expect("inbox")
+        .expect("exists")
+        .next_uid,
+      2
+    );
+    assert_eq!(
+      reopened
+        .get_folder(tenant_id, account.account_id, anydb_mail_core::FOLDER_SENT)
+        .await
+        .expect("sent")
+        .expect("exists")
+        .next_uid,
+      2
+    );
 
     // Without matching rules (NoopEventEmitter), inbound with attachment & outbound submit succeed.
     let noop_server =

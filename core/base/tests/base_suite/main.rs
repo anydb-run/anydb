@@ -5,7 +5,6 @@ mod array_text_test;
 mod ascii_parse_test;
 mod backoff_exp_test;
 mod backoff_test;
-mod cancel_test;
 mod cold_stack_test;
 mod container_hardening_test;
 mod crypto_test;

@@ -405,10 +405,7 @@ impl PgAbiHost {
   }
 
   /// Parses `.control` and installation `--ver.sql` statements without holding mutable borrows.
-  pub fn prepare_control_install(
-    &self,
-    req: ControlInstallReq<'_>,
-  ) -> Result<PreparedControlInstall> {
+  fn resolve_control_plan(&self, req: ControlInstallReq<'_>) -> Result<(PgControl, String)> {
     let ctrl = self.find_control(req.name)?.ok_or_else(|| {
       AbiError::ControlParse(format!("extension \"{}\" is not available", req.name))
     })?;
@@ -431,7 +428,23 @@ impl PgAbiHost {
         ctrl.schema.as_deref().unwrap_or("public")
       )));
     }
-    let (version, stmt_li) = load_install_script(&ctrl, req.version, &schema, &self.lib_dir_li)?;
+    Ok((ctrl, schema))
+  }
+
+  /// Prepares install script statements without executing them.
+  pub fn prepare_control_install(
+    &self,
+    req: ControlInstallReq<'_>,
+  ) -> Result<PreparedControlInstall> {
+    let (ctrl, schema) = self.resolve_control_plan(req)?;
+    let empty_dep_map = HashMap::new();
+    let (version, stmt_li) = load_install_script(
+      &ctrl,
+      req.version,
+      &schema,
+      &self.lib_dir_li,
+      &empty_dep_map,
+    )?;
     Ok(PreparedControlInstall {
       name: normalize_ext_name(&ctrl.name),
       schema,
@@ -456,6 +469,7 @@ impl PgAbiHost {
     })?;
     let dest = to_ver.unwrap_or(&ctrl.default_version);
     let chain = find_upgrade_chain(&ctrl.script_dir(), &ctrl.name, Some(from_ver), dest)?;
+    let empty_dep_map = HashMap::new();
     let mut stmt_li = Vec::new();
     for step_path in chain {
       let raw = read_to_string(&step_path)?;
@@ -464,7 +478,8 @@ impl PgAbiHost {
         &ctrl,
         target_schema,
         &self.lib_dir_li,
-      ));
+        &empty_dep_map,
+      )?);
     }
     Ok((dest.to_owned(), stmt_li))
   }
@@ -509,8 +524,8 @@ impl PgAbiHost {
     registry: &mut PluginRegistry,
     stack: &mut Vec<String>,
   ) -> Result<InstalledExtension> {
-    let prepared = self.prepare_control_install(req)?;
-    for dep in &prepared.require_li {
+    let (ctrl, schema) = self.resolve_control_plan(req)?;
+    for dep in &ctrl.require_li {
       if !registry.is_installed(dep) {
         if req.cascade {
           if registry.has_builtin(dep) {
@@ -518,7 +533,7 @@ impl PgAbiHost {
               .install_builtin_with_host(
                 dep,
                 InstallExtOpt {
-                  schema: Some(&prepared.schema),
+                  schema: Some(&schema),
                   version: None,
                   if_not_exists: true,
                   cascade: true,
@@ -530,7 +545,7 @@ impl PgAbiHost {
             self.install_control_extension_inner(
               ControlInstallReq {
                 name: dep,
-                schema: Some(&prepared.schema),
+                schema: Some(&schema),
                 version: None,
                 cascade: true,
               },
@@ -547,6 +562,21 @@ impl PgAbiHost {
       }
     }
 
+    let mut dep_schema_map = HashMap::new();
+    for dep in &ctrl.require_li {
+      if let Some(ext) = registry.installed(dep) {
+        dep_schema_map.insert(dep.clone(), ext.schema.clone());
+        dep_schema_map.insert(ext.name.clone(), ext.schema.clone());
+      }
+    }
+    let (version, stmt_li) = load_install_script(
+      &ctrl,
+      req.version,
+      &schema,
+      &self.lib_dir_li,
+      &dep_schema_map,
+    )?;
+
     let scope = registry.active_scope();
     // Snapshot the explicit view only: the preinstalled catalog never changes
     // during an install, and excluding it keeps a new overload that matches a
@@ -555,9 +585,9 @@ impl PgAbiHost {
     let before_op_li = registry.explicit_op_li_in(scope);
     let before_guc_li = registry.explicit_guc_def_li_in(scope);
     let before_am_li = registry.explicit_index_am_li_in(scope);
-    let type_def_li = parse_created_type_li(&prepared.stmt_li);
+    let type_def_li = parse_created_type_li(&stmt_li);
 
-    for stmt in prepared.stmt_li {
+    for stmt in stmt_li {
       host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
     }
 
@@ -575,11 +605,11 @@ impl PgAbiHost {
     let type_name_li = type_def_li.iter().map(|ty| ty.name.to_string()).collect();
     let ext = InstalledExtension {
       oid: 0,
-      name: prepared.name,
-      schema: prepared.schema,
-      version: prepared.version,
-      relocatable: prepared.relocatable,
-      comment: prepared.comment,
+      name: normalize_ext_name(&ctrl.name),
+      schema,
+      version,
+      relocatable: ctrl.relocatable,
+      comment: ctrl.comment,
       from_native_abi: true,
       func_name_li: new_func_li,
       func_sig_li: new_sig_li,
@@ -587,7 +617,7 @@ impl PgAbiHost {
       op_def_li,
       guc_name_li,
       index_am_li,
-      require_li: prepared.require_li,
+      require_li: ctrl.require_li,
     };
     let oid = registry.record_installed(ext.clone())?;
     Ok(InstalledExtension { oid, ..ext })

@@ -1,6 +1,8 @@
 //! Configuration, durability semantics, and async loss window for [`crate::LsmEngine`].
 
-use anydb_kv_format::{CompressionKind, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE};
+use anydb_kv_format::{
+  CompressionKind, DEFAULT_BLOCK_SIZE, KeySplitFn, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, full_key_split,
+};
 use anydb_spi_type::Epoch;
 
 use crate::error::{LsmErr, LsmResult};
@@ -97,6 +99,10 @@ pub struct LsmCfg {
   pub max_imm_layers: usize,
   /// Optional L0 SST block compression override (`None` selects default `Lz4Frame`, `Some(Raw)` disables).
   pub l0_compression: Option<CompressionKind>,
+  /// Key prefix splitter extracting `&key[..split(key)]` hashed into SST point filters.
+  pub filter_key_split: KeySplitFn,
+  /// Number of incremental `VersionEdit` commits before compacting into a full Manifest checkpoint.
+  pub manifest_checkpoint_interval: u64,
 }
 
 impl LsmCfg {
@@ -115,6 +121,8 @@ impl LsmCfg {
       wal_pending_max_bytes: 32 * 1024 * 1024,
       max_imm_layers: 4,
       l0_compression: None,
+      filter_key_split: full_key_split,
+      manifest_checkpoint_interval: 64,
     }
   }
 
@@ -150,6 +158,11 @@ impl LsmCfg {
     }
     if self.max_imm_layers == 0 {
       return Err(LsmErr::InvalidCfg(Box::from("max_imm_layers must be > 0")));
+    }
+    if self.manifest_checkpoint_interval == 0 {
+      return Err(LsmErr::InvalidCfg(Box::from(
+        "manifest_checkpoint_interval must be > 0",
+      )));
     }
     Ok(())
   }

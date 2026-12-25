@@ -146,3 +146,120 @@ fn pending_byte_budget_bounds_large_key_backlog_and_releases_after_drain() -> Te
   assert_eq!(got, vec![1, 2, 3]);
   Ok(())
 }
+
+#[test]
+fn producer_submit_enforces_shared_byte_budget_across_intake_and_pending() -> TestResult {
+  // Byte cap is 64 across intake + pending even though entry caps are 16.
+  let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 1)?.with_budget(16, 16, 64);
+  let (router, _worker_li) = watcher.split()?;
+  let producer = router.producer();
+
+  let payload_a = vec![b'a'; 32];
+  let payload_b = vec![b'b'; 32];
+  let payload_c = vec![b'c'; 32];
+  let payload_d = vec![b'd'; 32];
+
+  producer.submit(&payload_a, Tso::new(1))?;
+  producer.submit(&payload_b, Tso::new(2))?;
+  assert_eq!(router.intake_len(), 2);
+
+  let err3 = producer
+    .submit(&payload_c, Tso::new(3))
+    .err()
+    .ok_or("3rd 32B event exceeds 64B shared byte budget")?;
+  assert!(matches!(
+    err3,
+    Error::Mesh(MeshError::QueueFull { core: 0 })
+  ));
+
+  let err4 = producer
+    .submit(&payload_d, Tso::new(4))
+    .err()
+    .ok_or("4th 32B event exceeds 64B shared byte budget")?;
+  assert!(matches!(
+    err4,
+    Error::Mesh(MeshError::QueueFull { core: 0 })
+  ));
+  assert_eq!(router.intake_len(), 2);
+  Ok(())
+}
+
+#[test]
+fn pump_never_drops_intake_event_when_pending_and_budget_tighten() -> TestResult {
+  // Byte cap 40, ring_cap 1 across 3 cores (origin 0, workers 1 and 2).
+  let watcher = ChangeWatcher::new(0, vec![TestWake; 3], 1)?.with_budget(4, 4, 40);
+  let (mut router, worker_li) = watcher.split()?;
+  router.subscribe(1, WatchScope::prefix(b"evt/".to_vec()), WatchKind::Generic)?;
+  router.subscribe(2, WatchScope::prefix(b"evt/".to_vec()), WatchKind::Generic)?;
+
+  // Core 1 receives k0 in its 1-slot ring (paused).
+  let k0 = b"evt/fill-0000000"; // 16 bytes
+  router.publish(k0, Tso::new(1))?;
+
+  // Producer submits a 24B event into intake BEFORE pending_li fills.
+  let k1 = b"evt/from-intake-24-bytes"; // 24 bytes
+  assert_eq!(k1.len(), 24);
+  router.producer().submit(k1, Tso::new(2))?;
+
+  // Direct publish of 16B fills remaining budget (24 + 16 = 40) into pending_li.
+  let k2 = b"evt/pending-0016"; // 16 bytes
+  assert_eq!(k2.len(), 16);
+  let _ = router.publish(k2, Tso::new(3));
+  assert_eq!(router.pending_byte(), 16);
+  assert_eq!(router.intake_len(), 1);
+
+  // Over-budget publish must fail cleanly without disrupting intake or entering pending_li.
+  let k3 = b"evt/over";
+  let over = router
+    .publish(k3, Tso::new(4))
+    .err()
+    .ok_or("publish exceeding shared 40B cap must reject")?;
+  assert!(matches!(over, Error::Mesh(MeshError::QueueFull { .. })));
+  assert_eq!(router.pending_len(), 1);
+  assert_eq!(router.pending_byte(), 16);
+  assert_eq!(router.intake_len(), 1);
+
+  let w1 = worker_li
+    .iter()
+    .find(|w| w.core() == 1)
+    .ok_or("core 1 worker")?;
+  let w2 = worker_li
+    .iter()
+    .find(|w| w.core() == 2)
+    .ok_or("core 2 worker")?;
+
+  // Drain only 1 item (k0) from core 1, then drain k2 while core 1 stays blocked on k2 so pump
+  // moves k1 (24B) from intake into pending_li without dropping it.
+  let mut got_1 = Vec::new();
+  let mut got_2 = Vec::new();
+  let mut b = Vec::new();
+  w1.drain(&mut b, 1);
+  got_1.extend(b.drain(..).map(|e| e.resolved_ts.get()));
+  w2.drain(&mut b, 8);
+  got_2.extend(b.drain(..).map(|e| e.resolved_ts.get()));
+
+  // First pump retires k2 into core 1's free 1-slot ring, freeing pending_li; second pump pops k1
+  // while core 1 is full again and stores k1 safely into pending_li.
+  let _ = router.pump(1);
+  let _ = router.pump(1);
+  assert_eq!(router.intake_len(), 0);
+  assert_eq!(router.pending_len(), 1);
+  assert_eq!(router.pending_byte(), 24);
+
+  // Resume both workers and pump until empty.
+  for _ in 0..16 {
+    w1.drain(&mut b, 8);
+    got_1.extend(b.drain(..).map(|e| e.resolved_ts.get()));
+    w2.drain(&mut b, 8);
+    got_2.extend(b.drain(..).map(|e| e.resolved_ts.get()));
+    if !router.has_pending() {
+      break;
+    }
+    let _ = router.pump(8);
+  }
+  assert!(!router.has_pending());
+  assert_eq!(router.pending_byte(), 0);
+  assert_eq!(got_1, vec![1, 3, 2]);
+  assert_eq!(got_2, vec![1, 3, 2]);
+  Ok(())
+}

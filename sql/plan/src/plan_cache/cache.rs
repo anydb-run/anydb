@@ -1,37 +1,33 @@
 //! Plan cache lookup, insertion, eviction and stale-plan retention.
 
-use core::{
-  hash::{Hash, Hasher},
-  mem,
-};
-use std::rc::Rc;
+use core::hash::{Hash, Hasher};
+use std::{cell::Cell, rc::Rc};
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
 use ihash::{HashMap, HashMapExt, IHasher};
 
 use super::{
-  MAX_CAP, PlanCache, PlanKey, PlanKeyRef,
+  CachedPlan, MAX_CAP, PlanCache, PlanKey, PlanKeyRef,
   heap::{no_heap, plan_key_bytes},
 };
 
 impl<V: 'static> PlanCache<V> {
   /// Builds a cache holding at most `capacity` plans.
-  pub fn new(capacity: usize) -> Self {
+  pub fn new(capacity: usize) -> anydb_base::Result<Self> {
     let cap = capacity.clamp(1, MAX_CAP);
     // `cap` is clamped inside `1..=MAX_CAP`, and outside a `hio` reactor
     // `with_reclaim` returns `Ok` with no hook; only an unexpected executor
     // registration failure returns `Err`, which must surface rather than
-    // silently dropping the reclaim hook or overriding `capacity`.
-    let lru = BoundedLru::with_reclaim(cap)
-      .unwrap_or_else(|err| panic!("plan cache reclaim registration failed: {err}"));
-    Self {
+    // panicking or silently dropping the reclaim hook.
+    let lru = BoundedLru::with_reclaim(cap)?;
+    Ok(Self {
       lru,
       hit_cnt: 0,
       miss_cnt: 0,
       max_bytes: usize::MAX,
-      size_bytes: 0,
+      size_bytes: Rc::new(Cell::new(0)),
       value_heap: no_heap,
-    }
+    })
   }
 
   /// Builds a cache holding at most `max_bytes` of plan bytes.
@@ -41,11 +37,11 @@ impl<V: 'static> PlanCache<V> {
   /// allocates instead of only the inline slot. A handful of very large plans
   /// is evicted by memory pressure, while many small OLTP plans live side by
   /// side. The entry cap still bounds the slot table.
-  pub fn new_bytes(max_bytes: usize, value_heap: fn(&V) -> usize) -> Self {
-    let mut cache = Self::new(MAX_CAP);
+  pub fn new_bytes(max_bytes: usize, value_heap: fn(&V) -> usize) -> anydb_base::Result<Self> {
+    let mut cache = Self::new(MAX_CAP)?;
     cache.max_bytes = max_bytes.max(1);
     cache.value_heap = value_heap;
-    cache
+    Ok(cache)
   }
 
   /// Maximum number of cached plans.
@@ -62,8 +58,8 @@ impl<V: 'static> PlanCache<V> {
 
   /// Approximate bytes currently held.
   #[inline]
-  pub const fn size_bytes(&self) -> usize {
-    self.size_bytes
+  pub fn size_bytes(&self) -> usize {
+    self.size_bytes.get()
   }
 
   /// Number of cached plans.
@@ -101,7 +97,11 @@ impl<V: 'static> PlanCache<V> {
 
   /// Looks up one owned key and marks its entry most recently used.
   pub fn get(&mut self, key: &PlanKey) -> Option<Rc<V>> {
-    match self.lru.get(key) {
+    let hash = BoundedLru::<PlanKey, CachedPlan<V>>::hash_key(key);
+    let value = self
+      .lru
+      .touch_hashed(hash, |stored| stored == key, |entry| Rc::clone(&entry.val));
+    match value {
       Some(value) => {
         self.hit_cnt = self.hit_cnt.saturating_add(1);
         Some(value)
@@ -117,9 +117,11 @@ impl<V: 'static> PlanCache<V> {
   /// used, exactly like [`Self::get`] does for an owned key.
   pub fn get_ref(&mut self, key: PlanKeyRef<'_>) -> Option<Rc<V>> {
     let hash = hash_ref(&key);
-    let value = self
-      .lru
-      .touch_hashed(hash, |stored| stored.eq_ref(&key), Rc::clone);
+    let value = self.lru.touch_hashed(
+      hash,
+      |stored| stored.eq_ref(&key),
+      |entry| Rc::clone(&entry.val),
+    );
     match value {
       Some(value) => {
         self.hit_cnt = self.hit_cnt.saturating_add(1);
@@ -132,27 +134,19 @@ impl<V: 'static> PlanCache<V> {
     }
   }
 
-  /// Stores one value, updating resident entries in place with a single lookup
-  /// or inserting and evicting the least recently used plan when full.
+  /// Stores one value, updating resident entries or inserting and evicting the
+  /// least recently used plan with a single hash probe.
   pub fn insert(&mut self, key: PlanKey, value: Rc<V>) {
     let bytes = self.entry_bytes(&key, &value);
-    if let Some(old_value) = self
-      .lru
-      .with_mut(&key, |slot| mem::replace(slot, Rc::clone(&value)))
-    {
-      let old_bytes = self.entry_bytes(&key, &old_value);
-      self.size_bytes = self
-        .size_bytes
-        .saturating_sub(old_bytes)
-        .saturating_add(bytes);
-      self.trim_to_budget();
-      return;
-    }
-    self.size_bytes = self.size_bytes.saturating_add(bytes);
-    if let Some((old_key, old_value)) = self.lru.insert(key, value) {
-      let old_bytes = self.entry_bytes(&old_key, &old_value);
-      self.size_bytes = self.size_bytes.saturating_sub(old_bytes);
-    }
+    self
+      .size_bytes
+      .set(self.size_bytes.get().saturating_add(bytes));
+    let entry = CachedPlan {
+      bytes,
+      val: value,
+      total: Rc::clone(&self.size_bytes),
+    };
+    drop(self.lru.insert(key, entry));
     self.trim_to_budget();
   }
 
@@ -163,7 +157,7 @@ impl<V: 'static> PlanCache<V> {
   /// `size_bytes` back to `max_bytes`, instead of discarding half the resident
   /// plans on every overflow.
   fn trim_to_budget(&mut self) {
-    while self.size_bytes > self.max_bytes {
+    while self.size_bytes.get() > self.max_bytes {
       if self.evict_entries(1) == 0 {
         break;
       }
@@ -175,11 +169,10 @@ impl<V: 'static> PlanCache<V> {
   fn evict_entries(&mut self, drop_cnt: usize) -> usize {
     let mut evicted = 0usize;
     for _ in 0..drop_cnt {
-      let Some((key, value)) = self.lru.pop_tail() else {
+      let Some(dropped) = self.lru.pop_tail() else {
         break;
       };
-      let bytes = self.entry_bytes(&key, &value);
-      self.size_bytes = self.size_bytes.saturating_sub(bytes);
+      drop(dropped);
       evicted = evicted.saturating_add(1);
     }
     evicted
@@ -190,15 +183,6 @@ impl<V: 'static> PlanCache<V> {
     plan_key_bytes(key)
       .saturating_add(size_of::<V>())
       .saturating_add((self.value_heap)(value))
-  }
-
-  /// Subtracts the charged bytes of every dropped pair.
-  fn release_bytes(&mut self, dropped: &[(PlanKey, Rc<V>)]) {
-    let dropped_bytes: usize = dropped
-      .iter()
-      .map(|(key, value)| self.entry_bytes(key, value))
-      .sum();
-    self.size_bytes = self.size_bytes.saturating_sub(dropped_bytes);
   }
 
   /// Drops stale plans of one `(org_id, db_id)` scope.
@@ -238,16 +222,15 @@ impl<V: 'static> PlanCache<V> {
           .any(|(table_id, version)| ver_map.get(table_id) != Some(version))
       })
     };
-    self.release_bytes(&dropped);
+    drop(dropped);
   }
 
   /// Trims the cache to half of both its entry capacity and byte budget.
   pub fn reclaim(&mut self) {
-    let dropped = self.lru.reclaim();
-    self.release_bytes(&dropped);
+    drop(self.lru.reclaim());
     if self.max_bytes < usize::MAX {
       let target_bytes = self.max_bytes / 2;
-      while self.size_bytes > target_bytes {
+      while self.size_bytes.get() > target_bytes {
         if self.evict_entries(1) == 0 {
           break;
         }
@@ -258,7 +241,7 @@ impl<V: 'static> PlanCache<V> {
   /// Drops every cached plan.
   pub fn clear(&mut self) {
     self.lru.clear();
-    self.size_bytes = 0;
+    self.size_bytes.set(0);
   }
 }
 

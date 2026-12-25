@@ -295,17 +295,16 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
       return Ok(Some(val));
     }
 
-    // Tier 1.5: pending async write queue hit. Release queue borrow BEFORE promoting into mem.
+    // Tier 1.5: pending/inflight async write queue hit. Release queue borrow BEFORE promoting into mem.
     let raw_key = key.encode();
     let queued = {
-      self
-        .inner
-        .sink
-        .queue
-        .borrow()
-        .pending
-        .get(&raw_key)
-        .map(|p| p.val.clone())
+      let q = self.inner.sink.queue.borrow();
+      q.pending.get(&raw_key).map(|p| p.val.clone()).or_else(|| {
+        q.inflight
+          .get(&raw_key)
+          .filter(|e| !e.invalidated)
+          .map(|e| e.val.clone())
+      })
     };
     if let Some(queued) = queued {
       {
@@ -587,8 +586,8 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
       queue: RefCell::new(WriteQueueState {
         fifo: VecDeque::new(),
         pending: HashMap::new(),
+        inflight: HashMap::new(),
         queued_bytes: 0,
-        inflight_items: 0,
         inflight_bytes: 0,
         next_seq: 0,
         completed_seq: 0,
@@ -622,7 +621,9 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
         }
         // `drain_one_pass` records write errors in `queue.last_err` and `stats.write_failed`
         // for `try_drain_writes` callers to observe.
-        if sink.drain_one_pass(true).await.is_err() {}
+        if let Err(err) = sink.drain_one_pass(true).await {
+          drop(err);
+        }
       }
     }) {
       drop(handle);

@@ -5,13 +5,15 @@ mod state;
 mod store;
 
 use core::{
+  cmp::Ordering,
   future::Future,
+  iter::Rev,
   pin::Pin,
   task::{Context, Poll},
 };
 use std::{
   cell::RefCell,
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, VecDeque, btree_map::Range},
   ops::Bound,
   rc::Rc,
 };
@@ -25,8 +27,8 @@ pub use cluster::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use state::{
-  State, check_deadline, deadline_to_ns, latest_from_ver, maybe_yield_after_scan,
-  maybe_yield_before_scan, merge_write_cond, wake_all,
+  State, check_deadline, deadline_to_ns, maybe_yield_after_scan, maybe_yield_before_scan,
+  merge_write_cond, wake_all,
 };
 
 /// Default maximum encoded key length enforced by [`MemKvStore`].
@@ -221,53 +223,9 @@ impl MemKvTxn {
     }
     maybe_yield_before_scan(&self.state).await;
     let status = {
-      let mut merged: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
       let state = self.state.borrow();
-      let bounds = if range.end.is_empty() {
-        state
-          .data
-          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-      } else {
-        state.data.range::<[u8], _>((
-          Bound::Included(range.start.as_slice()),
-          Bound::Excluded(range.end.as_slice()),
-        ))
-      };
-      for (k, ver_li) in bounds {
-        if let Some(val) = ver_li
-          .iter()
-          .rev()
-          .find(|(ts, _)| *ts <= self.start_ts)
-          .and_then(|(_, v)| v.as_deref())
-        {
-          merged.insert(k.as_slice(), val);
-        }
-      }
-      let write_bounds = if range.end.is_empty() {
-        self
-          .write_map
-          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-      } else {
-        self.write_map.range::<[u8], _>((
-          Bound::Included(range.start.as_slice()),
-          Bound::Excluded(range.end.as_slice()),
-        ))
-      };
-      for (k, item) in write_bounds {
-        match &item.op {
-          WriteOp::Put(v) => {
-            merged.insert(k.as_slice(), v.as_slice());
-          }
-          WriteOp::Delete => {
-            merged.remove(k.as_slice());
-          }
-        }
-      }
-      if range.reverse {
-        push_scan_ref_into(merged.into_iter().rev(), range.limit, out, &mut map_key)?
-      } else {
-        push_scan_ref_into(merged.into_iter(), range.limit, out, &mut map_key)?
-      }
+      let iter = TxnScanIter::new(&state.data, &self.write_map, self.start_ts, range);
+      push_scan_ref_into(iter, range.limit, out, &mut map_key)?
     };
     self.state.borrow_mut().record_scan(range.limit);
     maybe_yield_after_scan(&self.state).await;
@@ -418,63 +376,17 @@ impl KvTxn for MemKvTxn {
       return Ok(Vec::new());
     }
     maybe_yield_before_scan(&self.state).await;
-    // Overlay uncommitted writes on top of the snapshot view for the range.
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    {
-      let mut state = self.state.borrow_mut();
-      state.record_scan(range.limit);
-      let bounds = if range.end.is_empty() {
-        state
-          .data
-          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-      } else {
-        state.data.range::<[u8], _>((
-          Bound::Included(range.start.as_slice()),
-          Bound::Excluded(range.end.as_slice()),
-        ))
-      };
-      for (k, ver_li) in bounds {
-        if let Some(val) = latest_from_ver(ver_li, self.start_ts) {
-          merged.insert(k.clone(), val);
-        }
-      }
-    }
-    let write_bounds = if range.end.is_empty() {
-      self
-        .write_map
-        .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-    } else {
-      self.write_map.range::<[u8], _>((
-        Bound::Included(range.start.as_slice()),
-        Bound::Excluded(range.end.as_slice()),
-      ))
+    let out: Vec<KvPair> = {
+      self.state.borrow_mut().record_scan(range.limit);
+      let state = self.state.borrow();
+      TxnScanIter::new(&state.data, &self.write_map, self.start_ts, range)
+        .take(range.limit)
+        .map(|(k, v)| KvPair {
+          key: k.to_vec(),
+          val: v.to_vec(),
+        })
+        .collect()
     };
-    for (k, item) in write_bounds {
-      match &item.op {
-        WriteOp::Put(v) => {
-          merged.insert(k.clone(), v.clone());
-        }
-        WriteOp::Delete => {
-          merged.remove(k);
-        }
-      }
-    }
-    let mut out = Vec::new();
-    if range.reverse {
-      for (key, val) in merged.into_iter().rev() {
-        out.push(KvPair { key, val });
-        if out.len() >= range.limit {
-          break;
-        }
-      }
-    } else {
-      for (key, val) in merged {
-        out.push(KvPair { key, val });
-        if out.len() >= range.limit {
-          break;
-        }
-      }
-    }
     maybe_yield_after_scan(&self.state).await;
     Ok(out)
   }
@@ -665,6 +577,137 @@ where
     }
   }
   Ok(ScanStatus::Exhausted)
+}
+
+enum DirIter<'a, V> {
+  Fwd(Range<'a, Vec<u8>, V>),
+  Rev(Rev<Range<'a, Vec<u8>, V>>),
+}
+
+impl<'a, V> Iterator for DirIter<'a, V> {
+  type Item = (&'a Vec<u8>, &'a V);
+
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Fwd(iter) => iter.next(),
+      Self::Rev(iter) => iter.next(),
+    }
+  }
+}
+
+fn dir_range<'a, V>(map: &'a BTreeMap<Vec<u8>, V>, range: &KeyRange) -> DirIter<'a, V> {
+  let bounds = if range.end.is_empty() {
+    map.range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
+  } else {
+    map.range::<[u8], _>((
+      Bound::Included(range.start.as_slice()),
+      Bound::Excluded(range.end.as_slice()),
+    ))
+  };
+  if range.reverse {
+    DirIter::Rev(bounds.rev())
+  } else {
+    DirIter::Fwd(bounds)
+  }
+}
+
+type KvSlice<'a> = (&'a [u8], &'a [u8]);
+
+fn next_live_data<'a>(
+  iter: &mut DirIter<'a, state::VerLi>,
+  start_ts: HlcTs,
+) -> Option<KvSlice<'a>> {
+  for (k, ver_li) in iter {
+    if let Some(val) = ver_li
+      .iter()
+      .rev()
+      .find(|(ts, _)| *ts <= start_ts)
+      .and_then(|(_, v)| v.as_deref())
+    {
+      return Some((k.as_slice(), val));
+    }
+  }
+  None
+}
+
+/// Zero-materialization streaming two-way ordered merge between MVCC data and transaction overlay.
+struct TxnScanIter<'a> {
+  data_iter: DirIter<'a, state::VerLi>,
+  write_iter: DirIter<'a, WriteItem>,
+  next_data: Option<KvSlice<'a>>,
+  next_write: Option<(&'a [u8], &'a WriteItem)>,
+  start_ts: HlcTs,
+  reverse: bool,
+}
+
+impl<'a> TxnScanIter<'a> {
+  fn new(
+    data: &'a BTreeMap<Vec<u8>, state::VerLi>,
+    write_map: &'a BTreeMap<Vec<u8>, WriteItem>,
+    start_ts: HlcTs,
+    range: &KeyRange,
+  ) -> Self {
+    let mut data_iter = dir_range(data, range);
+    let mut write_iter = dir_range(write_map, range);
+    let next_data = next_live_data(&mut data_iter, start_ts);
+    let next_write = write_iter.next().map(|(k, v)| (k.as_slice(), v));
+    Self {
+      data_iter,
+      write_iter,
+      next_data,
+      next_write,
+      start_ts,
+      reverse: range.reverse,
+    }
+  }
+}
+
+impl<'a> Iterator for TxnScanIter<'a> {
+  type Item = KvSlice<'a>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    loop {
+      match (self.next_data, self.next_write) {
+        (None, None) => return None,
+        (Some((dk, dv)), None) => {
+          self.next_data = next_live_data(&mut self.data_iter, self.start_ts);
+          return Some((dk, dv));
+        }
+        (None, Some((wk, item))) => {
+          self.next_write = self.write_iter.next().map(|(k, v)| (k.as_slice(), v));
+          if let WriteOp::Put(val) = &item.op {
+            return Some((wk, val.as_slice()));
+          }
+        }
+        (Some((dk, dv)), Some((wk, item))) => {
+          let ord = if self.reverse {
+            dk.cmp(wk).reverse()
+          } else {
+            dk.cmp(wk)
+          };
+          match ord {
+            Ordering::Less => {
+              self.next_data = next_live_data(&mut self.data_iter, self.start_ts);
+              return Some((dk, dv));
+            }
+            Ordering::Greater => {
+              self.next_write = self.write_iter.next().map(|(k, v)| (k.as_slice(), v));
+              if let WriteOp::Put(val) = &item.op {
+                return Some((wk, val.as_slice()));
+              }
+            }
+            Ordering::Equal => {
+              self.next_data = next_live_data(&mut self.data_iter, self.start_ts);
+              self.next_write = self.write_iter.next().map(|(k, v)| (k.as_slice(), v));
+              if let WriteOp::Put(val) = &item.op {
+                return Some((wk, val.as_slice()));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 fn push_ver_into<'a, I, F>(

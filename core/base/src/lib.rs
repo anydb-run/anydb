@@ -8,7 +8,6 @@
 mod array;
 mod ascii;
 mod backoff;
-mod cancel;
 mod clock;
 mod cold;
 mod column_view;
@@ -45,7 +44,6 @@ pub use anydb_spi_type::SqlType;
 pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
 pub use ascii::{parse_f64, parse_i64, parse_u64};
 pub use backoff::{AbortableBackoff, cas_backoff_wait};
-pub use cancel::{GuardedError, guarded, guarded_wait};
 pub use clock::{now_ms, now_us, update_wall_clock};
 pub use cold::{ColdStack, cold_pin, cold_stack};
 pub use column_view::{ColumnView, TextLane, VIEW_WORD_BIT};

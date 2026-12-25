@@ -1,9 +1,11 @@
 //! Hedged chunked EC reads, post-compression CRC32C verification, decompression, and range reads.
 
+use core::ops::Range;
 use std::time::Duration;
 
 use anydb_obj_ec::map_range;
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
+use crc32c_simd::crc32c;
 
 use crate::{
   catalog::make_chunk_shard_key,
@@ -13,7 +15,7 @@ use crate::{
     CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, join_boxed_concurrent,
     read_quorum_hedged, read_with_timeout,
   },
-  io::{ReadTarget, loc_to_meta},
+  io::{ReadTarget, loc_to_meta, to_tier_codec},
   types::{ChunkMeta, ObjLocator, PoolCodec},
 };
 
@@ -155,6 +157,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Reads an entire object returning both its pinned [`ObjLocator`] and verified payload.
   pub async fn get_ec_versioned(&self, key: &ObjKey) -> PoolResult<(ObjLocator, Vec<u8>)> {
     let target = self.resolve_for_read(key).await?;
+    if let Some(inline) = target.inline_data {
+      target.loc.checksum.verify(&inline)?;
+      return Ok((target.loc, inline));
+    }
     if target.chunks.len() == 1 {
       let chunk = target.chunks[0];
       let out = self.read_chunk_verified(key, &target, 0, chunk).await?;
@@ -218,13 +224,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
   /// Reads an exact byte slice `[off, off + len)` pinned to the committed version.
   ///
-  /// For multi-chunk or compressed objects, fetches and decompresses only hit logical chunks.
+  /// For `Raw` chunks, maps hit chunk slices directly via `ec::map_range` sub-shard reads.
+  /// For compressed chunks, fetches and decompresses only hit logical chunks.
   pub async fn range_read_ec(&self, key: &ObjKey, range: RangeSpec) -> PoolResult<Vec<u8>> {
     let target = self.resolve_for_read(key).await?;
-    let _ = range.resolve(target.loc.orig_len)?;
-
-    if target.chunks.len() == 1 && target.chunks[0].codec == CodecKind::Raw {
-      return self.range_read_single_raw(key, &target, range).await;
+    let (req_start, req_end) = range.resolve(target.loc.orig_len)?;
+    if let Some(inline) = target.inline_data {
+      target.loc.checksum.verify(&inline)?;
+      return Ok(inline[req_start as usize..req_end as usize].to_vec());
     }
 
     struct HitChunk {
@@ -235,8 +242,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       out_off: usize,
     }
 
-    let req_start = range.off;
-    let req_end = range.off + u64::from(range.len);
     let mut hits = Vec::new();
     let mut cursor = 0_u64;
     let mut out_cursor = 0_usize;
@@ -263,6 +268,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     if hits.len() == 1
+      && hits[0].chunk.codec != CodecKind::Raw
       && hits[0].slice_start == 0
       && hits[0].slice_end == hits[0].chunk.raw_len as usize
     {
@@ -272,7 +278,37 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     let mut out = vec![0_u8; range.len as usize];
-    for wave in hits.chunks(CONCURRENT_BATCH_MAX) {
+    let raw_hits: Vec<&HitChunk> = hits
+      .iter()
+      .filter(|h| h.chunk.codec == CodecKind::Raw)
+      .collect();
+    for wave in raw_hits.chunks(CONCURRENT_BATCH_MAX) {
+      let wave_results = join_boxed_concurrent(wave.iter().map(|hit| {
+        let slice_len = hit.slice_end - hit.slice_start;
+        self.range_read_raw_chunk(
+          key,
+          &target,
+          hit.chunk_idx,
+          u64::from(hit.chunk.raw_len),
+          RangeSpec {
+            off: hit.slice_start as u64,
+            len: slice_len as u32,
+          },
+        )
+      }))
+      .await;
+      for (hit, res) in wave.iter().zip(wave_results) {
+        let part = res?;
+        let slice_len = hit.slice_end - hit.slice_start;
+        out[hit.out_off..hit.out_off + slice_len].copy_from_slice(&part);
+      }
+    }
+
+    let comp_hits: Vec<&HitChunk> = hits
+      .iter()
+      .filter(|h| h.chunk.codec != CodecKind::Raw)
+      .collect();
+    for wave in comp_hits.chunks(CONCURRENT_BATCH_MAX) {
       let wave_results = join_boxed_concurrent(
         wave
           .iter()
@@ -294,10 +330,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(out)
   }
 
-  pub(crate) async fn range_read_single_raw(
+  pub(crate) async fn range_read_raw_chunk(
     &self,
     key: &ObjKey,
     target: &ReadTarget<B>,
+    chunk_idx: usize,
+    chunk_raw_len: u64,
     range: RangeSpec,
   ) -> PoolResult<Vec<u8>> {
     let loc = target.loc;
@@ -314,7 +352,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           "single drive unavailable".into(),
         )));
       };
-      let shard_key = make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, 0)?;
+      let shard_key =
+        make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, chunk_idx, key, 0)?;
       let started = ClockMark::now();
       return match read_with_timeout(read_timeout, drive.range_read(&shard_key, range)).await {
         Ok(buf) => {
@@ -329,7 +368,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     let profile = target.codec.profile();
-    let plan_li = map_range(&profile, loc.orig_len, range)?;
+    let plan_li = map_range(&profile, chunk_raw_len, range)?;
     let unit = profile.shard_stripe_byte();
     let quorum = usize::from(profile.data_cnt);
     let avail_drives = target.drive_li.iter().filter(|(_, d)| d.is_some()).count();
@@ -371,8 +410,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           },
           &slice_candidates,
           |(drive, req, expected_len), shard_idx| async move {
-            let shard_key =
-              make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, shard_idx)?;
+            let shard_key = make_chunk_shard_key(
+              loc.pool_id,
+              loc.set_id,
+              loc.version,
+              chunk_idx,
+              key,
+              shard_idx,
+            )?;
             let chunk = drive.range_read(&shard_key, req).await?;
             if chunk.len() != expected_len {
               return Err(ObjErr::Backend("short shard slice read".into()));
@@ -395,9 +440,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
 
       if !slice_complete {
+        let total_stripes = chunk_raw_len.div_ceil(u64::from(profile.stripe_byte));
+        let is_tail = plan.stripe_idx + 1 == total_stripes;
+        let stripe_shard_len = if is_tail {
+          profile.tail_shard_stripe_byte(chunk_raw_len)
+        } else {
+          unit
+        };
         let stripe_req = RangeSpec {
           off: plan.stripe_idx * (unit as u64),
-          len: unit as u32,
+          len: stripe_shard_len as u32,
         };
         let mut stripe_candidates = Vec::with_capacity(target.drive_li.len());
         for prioritize_failed in [false, true] {
@@ -425,10 +477,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           },
           &stripe_candidates,
           |drive, shard_idx| async move {
-            let shard_key =
-              make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, shard_idx)?;
+            let shard_key = make_chunk_shard_key(
+              loc.pool_id,
+              loc.set_id,
+              loc.version,
+              chunk_idx,
+              key,
+              shard_idx,
+            )?;
             let chunk = drive.range_read(&shard_key, stripe_req).await?;
-            if chunk.len() != unit {
+            if chunk.len() != stripe_shard_len {
               return Err(ObjErr::Backend("short stripe read".into()));
             }
             Ok(chunk)
@@ -463,10 +521,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
               },
               &fb_candidates,
               |drive, shard_idx| async move {
-                let shard_key =
-                  make_chunk_shard_key(loc.pool_id, loc.set_id, loc.version, 0, key, shard_idx)?;
+                let shard_key = make_chunk_shard_key(
+                  loc.pool_id,
+                  loc.set_id,
+                  loc.version,
+                  chunk_idx,
+                  key,
+                  shard_idx,
+                )?;
                 let chunk = drive.range_read(&shard_key, stripe_req).await?;
-                if chunk.len() != unit {
+                if chunk.len() != stripe_shard_len {
                   return Err(ObjErr::Backend("short stripe read".into()));
                 }
                 Ok(chunk)
@@ -484,16 +548,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           }
         }
         let stripe_len = (profile.stripe_byte as usize).min(
-          loc
-            .orig_len
-            .saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize,
+          chunk_raw_len.saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize,
         );
         let rebuilt = target
           .codec
           .reconstruct_data(&mut stripe_shards, stripe_len)?;
         for slice in &plan.slice_li {
           let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
-          let src_start = slice.shard_idx * unit + inner_off;
+          let src_start = slice.shard_idx * stripe_shard_len + inner_off;
           out[slice.out_off..slice.out_off + slice.len]
             .copy_from_slice(&rebuilt[src_start..src_start + slice.len]);
         }
@@ -501,5 +563,96 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     Ok(out)
+  }
+
+  pub(crate) fn decode_chunk_owned(
+    &self,
+    chunk: ChunkMeta,
+    stored: Vec<u8>,
+  ) -> PoolResult<Vec<u8>> {
+    let actual_crc = crc32c(&stored);
+    if actual_crc != chunk.stored_crc32c {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: chunk.stored_crc32c,
+        actual: actual_crc,
+      }));
+    }
+    if chunk.codec == CodecKind::Raw {
+      if stored.len() != chunk.raw_len as usize {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.raw_len,
+          actual: stored.len() as u32,
+        }));
+      }
+      return Ok(stored);
+    }
+    self.with_codec(|codec_ref| {
+      codec_ref
+        .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
+        .map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: chunk.stored_crc32c,
+            actual: 0,
+          })
+        })
+    })
+  }
+
+  pub(crate) fn decode_chunk_slice_into(
+    &self,
+    chunk: ChunkMeta,
+    stored: &[u8],
+    slice: Range<usize>,
+    dst: &mut [u8],
+    verify_stored_crc: bool,
+  ) -> PoolResult<()> {
+    if verify_stored_crc {
+      let actual_crc = crc32c(stored);
+      if actual_crc != chunk.stored_crc32c {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.stored_crc32c,
+          actual: actual_crc,
+        }));
+      }
+    }
+    if chunk.codec == CodecKind::Raw {
+      if stored.len() != chunk.raw_len as usize {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.raw_len,
+          actual: stored.len() as u32,
+        }));
+      }
+      dst.copy_from_slice(&stored[slice]);
+      return Ok(());
+    }
+    self.with_codec(|codec_ref| {
+      if slice.start == 0 && slice.end == chunk.raw_len as usize {
+        codec_ref
+          .decode_into(
+            to_tier_codec(chunk.codec),
+            stored,
+            chunk.raw_len as usize,
+            dst,
+            None,
+          )
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+      } else {
+        let raw = codec_ref
+          .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+        dst.copy_from_slice(&raw[slice]);
+      }
+      Ok(())
+    })
   }
 }

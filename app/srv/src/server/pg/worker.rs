@@ -20,6 +20,8 @@ use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
 use hio_exec::sleep;
 use hio_sync::AbortSource;
+#[cfg(feature = "worker_workerd")]
+use hio_sync::Notify;
 
 use super::{
   org_destroy_resume::spawn_gc_recovery_task,
@@ -39,8 +41,6 @@ use crate::server::node::spawn_generic_cron_loop;
 use crate::server::obj_adapter::NodeObjStore;
 #[cfg(feature = "worker_workerd")]
 use crate::worker_runtime::WorkerdRuntime;
-#[cfg(feature = "worker_workerd")]
-use hio_sync::Notify;
 use crate::{
   admin::http::DeployRx,
   config::DaemonCfg,
@@ -317,7 +317,9 @@ where
     .map_err(|err| Error::Server(err.to_string()))?;
     let worker_stop = stop.clone();
     let worker_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      worker_runtime.run_with_wake(worker_stop, deploy_rx, commit_wake).await;
+      worker_runtime
+        .run_with_wake(worker_stop, deploy_rx, commit_wake)
+        .await;
       Ok(())
     })
     .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;

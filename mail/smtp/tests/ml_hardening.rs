@@ -251,7 +251,10 @@ impl SmtpDeliverSpi for CaptureDeliver {
   type RouteCtx = String;
   type Principal = String;
 
-  async fn begin_inbound(&self, _meta: &InboundMeta<Self::RouteCtx>) -> Result<Self::Tx, Self::Err> {
+  async fn begin_inbound(
+    &self,
+    _meta: &InboundMeta<Self::RouteCtx>,
+  ) -> Result<Self::Tx, Self::Err> {
     Ok(Vec::new())
   }
 
@@ -332,8 +335,8 @@ impl SmtpOutboundSpi for SimpleOutbound {
     Ok("mta.sender.test".to_owned())
   }
 
-  async fn dkim_key(&self, _sender_domain: &str) -> Result<Option<DkimSignMaterial>, Self::Err> {
-    Ok(None)
+  async fn dkim_key(&self, _sender_domain: &str) -> Result<Vec<DkimSignMaterial>, Self::Err> {
+    Ok(Vec::new())
   }
 }
 
@@ -399,13 +402,20 @@ fn ml11_rejects_bare_cr_lf_smuggling_in_commands_and_data() {
       let (code, msg) = cli.read_reply().await.expect("500 smuggle");
       assert_eq!(code, 500, "smuggling must fail with 500: {msg}");
       assert!(msg.starts_with("5.5.2"));
-      assert!(cli.read_reply().await.is_none(), "session must close after smuggling");
+      assert!(
+        cli.read_reply().await.is_none(),
+        "session must close after smuggling"
+      );
 
       abort.abort();
       let _ = srv_task.await;
     });
 
-    assert_eq!(mail_from_cnt.get(), 1, "injected MAIL FROM must never execute");
+    assert_eq!(
+      mail_from_cnt.get(),
+      1,
+      "injected MAIL FROM must never execute"
+    );
     assert!(mail_li.borrow().is_empty());
     assert_eq!(abort_cnt.get(), 1);
   }
@@ -464,13 +474,22 @@ fn ml14_conn_limits_session_lifetime_bad_cmd_and_real_client_ip() {
     });
 
     // Open 2 concurrent connections up to max_conn=2.
-    let mut c1 = RawClient::plain(TcpStream::connect(core.clone(), addr).await.unwrap(), Rc::clone(&pool));
-    let mut c2 = RawClient::plain(TcpStream::connect(core.clone(), addr).await.unwrap(), Rc::clone(&pool));
+    let mut c1 = RawClient::plain(
+      TcpStream::connect(core.clone(), addr).await.unwrap(),
+      Rc::clone(&pool),
+    );
+    let mut c2 = RawClient::plain(
+      TcpStream::connect(core.clone(), addr).await.unwrap(),
+      Rc::clone(&pool),
+    );
     assert_eq!(c1.read_reply().await.expect("c1 220").0, 220);
     assert_eq!(c2.read_reply().await.expect("c2 220").0, 220);
 
     // 3rd concurrent connection is rejected with 421 4.3.2.
-    let mut c3 = RawClient::plain(TcpStream::connect(core.clone(), addr).await.unwrap(), Rc::clone(&pool));
+    let mut c3 = RawClient::plain(
+      TcpStream::connect(core.clone(), addr).await.unwrap(),
+      Rc::clone(&pool),
+    );
     let (code3, _) = c3.read_reply().await.expect("c3 421");
     assert_eq!(code3, 421);
     assert!(c3.read_reply().await.is_none());
@@ -491,7 +510,10 @@ fn ml14_conn_limits_session_lifetime_bad_cmd_and_real_client_ip() {
     assert_eq!(c2.read_reply().await.expect("noop").0, 250);
     sleep(Duration::from_millis(40)).await;
     let _ = c2.try_write_raw(b"NOOP\r\n").await;
-    assert!(c2.read_reply().await.is_none(), "session deadline must terminate idle/slow client");
+    assert!(
+      c2.read_reply().await.is_none(),
+      "session deadline must terminate idle/slow client"
+    );
 
     abort.abort();
     let _ = srv_task.await;
@@ -580,14 +602,21 @@ fn ml22_esmtp_syntax_ehlo_auth_pipelining_and_helo_fallback() {
   );
   assert_eq!(parse_envelope_addr("TO:<u@[999.0.0.1]>", "TO", false), None);
   assert_eq!(
-    parse_envelope_addr(&format!("TO:<{}@example.test>", "a".repeat(65)), "TO", false),
+    parse_envelope_addr(
+      &format!("TO:<{}@example.test>", "a".repeat(65)),
+      "TO",
+      false
+    ),
     None
   );
 
   // Strict SIZE extraction rejects non-digits and duplicate SIZE=.
   assert_eq!(extract_size_param("FROM:<a@b.test> SIZE=+10"), None);
   assert_eq!(extract_size_param("FROM:<a@b.test> SIZE=10 SIZE=20"), None);
-  assert_eq!(extract_size_param("FROM:<a@b.test> SIZE=512 BODY=8BITMIME"), Some(512));
+  assert_eq!(
+    extract_size_param("FROM:<a@b.test> SIZE=512 BODY=8BITMIME"),
+    Some(512)
+  );
 
   // AUTH PLAIN rejects authzid != authcid.
   assert_eq!(
@@ -620,7 +649,10 @@ fn ml22_esmtp_syntax_ehlo_auth_pipelining_and_helo_fallback() {
         .await;
     });
 
-    let mut c25 = RawClient::plain(TcpStream::connect(core.clone(), in_addr).await.unwrap(), Rc::clone(&pool));
+    let mut c25 = RawClient::plain(
+      TcpStream::connect(core.clone(), in_addr).await.unwrap(),
+      Rc::clone(&pool),
+    );
     assert_eq!(c25.read_reply().await.expect("220").0, 220);
     c25.write_raw(b"EHLO p.test\r\n").await;
     assert_eq!(c25.read_reply().await.expect("ehlo").0, 250);
@@ -628,9 +660,13 @@ fn ml22_esmtp_syntax_ehlo_auth_pipelining_and_helo_fallback() {
     assert_eq!(c25.read_reply().await.expect("501").0, 501);
     c25.write_raw(b"MAIL FROM:<a@p.test> REQUIRETLS\r\n").await;
     assert_eq!(c25.read_reply().await.expect("555").0, 555);
-    c25.write_raw(b"MAIL FROM:<\"x>y\"@p.test> BODY=8BITMIME\r\n").await;
+    c25
+      .write_raw(b"MAIL FROM:<\"x>y\"@p.test> BODY=8BITMIME\r\n")
+      .await;
     assert_eq!(c25.read_reply().await.expect("250").0, 250);
-    c25.write_raw(b"RCPT TO:<Postmaster> NOTIFY=NEVER\r\n").await;
+    c25
+      .write_raw(b"RCPT TO:<Postmaster> NOTIFY=NEVER\r\n")
+      .await;
     assert_eq!(c25.read_reply().await.expect("555 rcpt").0, 555);
     c25.write_raw(b"RCPT TO:<Postmaster>\r\nQUIT\r\n").await;
     assert_eq!(c25.read_reply().await.expect("250 rcpt").0, 250);
@@ -655,7 +691,10 @@ fn ml22_esmtp_syntax_ehlo_auth_pipelining_and_helo_fallback() {
         .await;
     });
 
-    let mut c587 = RawClient::plain(TcpStream::connect(core.clone(), sub_addr).await.unwrap(), Rc::clone(&pool));
+    let mut c587 = RawClient::plain(
+      TcpStream::connect(core.clone(), sub_addr).await.unwrap(),
+      Rc::clone(&pool),
+    );
     assert_eq!(c587.read_reply().await.expect("220").0, 220);
     c587.write_raw(b"STARTTLS\r\n").await;
     assert_eq!(c587.read_reply().await.expect("220").0, 220);
@@ -712,10 +751,16 @@ fn ml22_esmtp_syntax_ehlo_auth_pipelining_and_helo_fallback() {
       )
       .await
       .expect("helo fallback");
-    assert!(matches!(&out[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &out[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
     let _ = helo_task.await;
   });
-  assert!(seen_hosts.borrow().is_empty(), "pipelined AUTH must not call verify");
+  assert!(
+    seen_hosts.borrow().is_empty(),
+    "pipelined AUTH must not call verify"
+  );
 }
 
 #[derive(Clone)]
@@ -865,7 +910,9 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
   );
   assert!(matches!(
     verifier_bad.verify_server_cert(&ee_cert, &[], &name, &[], now),
-    Err(RustlsError::InvalidCertificate(CertificateError::UnknownIssuer))
+    Err(RustlsError::InvalidCertificate(
+      CertificateError::UnknownIssuer
+    ))
   ));
 
   let ta_ok = DaneCertVerifier::new(
@@ -917,12 +964,7 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
 
     let mut cli_cfg = SmtpClientCfg::new(dns_addr);
     cli_cfg.default_port = smtp_addr.port();
-    let client = SmtpClient::new(
-      core,
-      cli_cfg,
-      SimpleOutbound,
-      test_client_tls_cfg(false),
-    );
+    let client = SmtpClient::new(core, cli_cfg, SimpleOutbound, test_client_tls_cfg(false));
     let res = client
       .send_mail(
         "a@sender.test",
@@ -932,7 +974,10 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
       )
       .await
       .expect("send_mail");
-    assert!(matches!(&res[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &res[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
 
     stop.abort();
     let _ = srv_task.await;
@@ -983,12 +1028,19 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
         )
         .await
         .expect("tempfail");
-      assert!(matches!(&res[0].outcome, SendOutcome::TempFail { code: 451, .. }));
+      assert!(matches!(
+        &res[0].outcome,
+        SendOutcome::TempFail { code: 451, .. }
+      ));
       stop.abort();
       let _ = srv_task.await;
       let _ = dns_task.await;
     });
-    assert_eq!(mail_from_cnt.get(), 0, "failed DANE/DNSSEC must abort before MAIL FROM");
+    assert_eq!(
+      mail_from_cnt.get(),
+      0,
+      "failed DANE/DNSSEC must abort before MAIL FROM"
+    );
   }
 
   // Case 4: AD=0 with bad TLSA record falls back to normal WebPKI opportunistic STARTTLS.
@@ -1032,7 +1084,10 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
       )
       .await
       .expect("unsigned fallback");
-    assert!(matches!(&res[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &res[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
     stop.abort();
     let _ = srv_task.await;
     let _ = dns_task.await;

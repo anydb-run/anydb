@@ -640,9 +640,7 @@ fn prune_terminal_records(rec: &mut CompactionsRecord) {
   for (idx, job) in rec.state.job_li.iter().enumerate() {
     let active = matches!(
       job.state,
-      CompactionJobState::Submitted
-        | CompactionJobState::Running
-        | CompactionJobState::Compacted
+      CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
     );
     let pinned_committed = job.state == CompactionJobState::Committed
       && job

@@ -2,9 +2,7 @@
 
 use crate::seg_proto::{
   error::{ForeignFsKind, FormatGuardError},
-  wire::{
-    SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET,
-  },
+  wire::{SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_OFFSETS},
 };
 
 fn matches_at(buf: &[u8], off: usize, pat: &[u8]) -> bool {
@@ -13,7 +11,7 @@ fn matches_at(buf: &[u8], off: usize, pat: &[u8]) -> bool {
     .is_some_and(|slice| slice == pat)
 }
 
-/// Verifies that the leading 256 KiB of a raw block device contains no AnyDB
+/// Verifies that the leading 512 KiB of a raw block device contains no AnyDB
 /// superblock, no foreign filesystem or partition signature, and no non-zero
 /// residual bytes before formatting a fresh volume.
 pub fn verify_raw_volume_safe_to_format(head: &[u8]) -> Result<(), FormatGuardError> {
@@ -25,17 +23,10 @@ pub fn verify_raw_volume_safe_to_format(head: &[u8]) -> Result<(), FormatGuardEr
   }
   let guard = &head[..SUPERBLOCK_GUARD_SIZE];
 
-  let slot_a = SUPERBLOCK_SLOT_A_OFFSET as usize;
-  if matches_at(guard, slot_a, &SUPERBLOCK_MAGIC) {
-    return Err(FormatGuardError::ExistingAnyDbSuperblock {
-      slot_offset: SUPERBLOCK_SLOT_A_OFFSET,
-    });
-  }
-  let slot_b = SUPERBLOCK_SLOT_B_OFFSET as usize;
-  if matches_at(guard, slot_b, &SUPERBLOCK_MAGIC) {
-    return Err(FormatGuardError::ExistingAnyDbSuperblock {
-      slot_offset: SUPERBLOCK_SLOT_B_OFFSET,
-    });
+  for slot_offset in SUPERBLOCK_SLOT_OFFSETS {
+    if matches_at(guard, slot_offset as usize, &SUPERBLOCK_MAGIC) {
+      return Err(FormatGuardError::ExistingAnyDbSuperblock { slot_offset });
+    }
   }
 
   struct ForeignCheck<'a> {

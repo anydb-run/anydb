@@ -1,11 +1,11 @@
-//! Framed CRC32C-protected WAL codec with explicit compression tags and torn-tail recovery.
+//! Framed CRC32C-protected WAL codec with explicit compression tags, sequence metadata, and torn-tail recovery.
 
 use icode::DEFAULT_LIMIT;
 
 use crate::{
   codec::{
     CompressionKind, Crc32cHasher, checked_u32, decode_payload, encode_payload, read_u16_le,
-    read_u32_le,
+    read_u32_le, read_u64_le,
   },
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
@@ -13,16 +13,25 @@ use crate::{
 
 /// Explicit WAL frame magic bytes (`AWAL`).
 pub const WAL_MAGIC: [u8; 4] = *b"AWAL";
-/// Fixed frame header byte length (`magic(4) + ver(2) + codec(1) + flags(1) + raw_len(4) + stored_len(4) + crc32c(4)`).
-pub const WAL_HEADER_LEN: usize = 20;
+/// Fixed frame header length:
+/// `magic(4) + ver(2) + flags(2) + codec(1) + reserved(3) + record_cnt(4) + first_seq(8) + last_seq(8) + raw_len(4) + stored_len(4) + crc32c(4)`.
+pub const WAL_HEADER_LEN: usize = 44;
 /// Threshold at which default [`encode_wal_frame`] enables `Lz4Frame` compression (4 KiB).
 pub const WAL_COMPRESS_THRESHOLD: usize = 4 * 1024;
+/// `G00` header flag bit 0: payload compressed (`actual_codec != Raw`).
+pub const WAL_FLAG_COMPRESSED: u16 = 1 << 0;
+/// `G00` header flag bit 1: reserved for envelope encryption (`unsupported` in phase 1).
+pub const WAL_FLAG_ENCRYPTED: u16 = 1 << 1;
+/// `G00` header flag bit 2: reserved for cross-region origin tag (`unsupported` in phase 1).
+pub const WAL_FLAG_GEO_ORIGIN_TAG: u16 = 1 << 2;
 /// Header flag indicating the frame payload encodes `Vec<WalRecord>` instead of a single record.
-pub const WAL_FLAG_BATCH: u8 = 1;
+pub const WAL_FLAG_BATCH: u16 = 1 << 3;
 /// Default upper bound on one decoded WAL frame's uncompressed payload (64 MiB).
 pub const DEFAULT_WAL_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Default upper bound on total decoded bytes across one WAL replay stream (256 MiB).
 pub const DEFAULT_WAL_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+const SUPPORTED_WAL_FLAGS: u16 = WAL_FLAG_COMPRESSED | WAL_FLAG_BATCH;
 
 /// Mutation tag encoded in [`WalOp`].
 pub const WAL_OP_PUT: u8 = 1;
@@ -143,35 +152,59 @@ pub struct WalRecovery {
   pub truncated_tail: bool,
 }
 
-fn write_wal_frame(raw: &[u8], codec: CompressionKind, flags: u8) -> FormatResult<Vec<u8>> {
+#[derive(Clone, Copy)]
+struct WalSeqSpan {
+  record_cnt: usize,
+  first_seq: u64,
+  last_seq: u64,
+}
+
+fn append_wal_frame_into(
+  raw: &[u8],
+  codec: CompressionKind,
+  extra_flags: u16,
+  span: WalSeqSpan,
+  out: &mut Vec<u8>,
+) -> FormatResult<()> {
   if raw.len() > DEFAULT_WAL_MAX_FRAME_BYTES {
     return Err(FormatErr::PayloadTooLarge {
       len: raw.len(),
       limit: DEFAULT_WAL_MAX_FRAME_BYTES,
     });
   }
+  let cnt_u32 = checked_u32(span.record_cnt)?;
   let raw_len = checked_u32(raw.len())?;
   let (actual_codec, payload) = encode_payload(codec, raw)?;
   let stored_len = checked_u32(payload.len())?;
+  let flags = extra_flags
+    | if actual_codec == CompressionKind::Raw {
+      0
+    } else {
+      WAL_FLAG_COMPRESSED
+    };
 
-  let mut header_prefix = [0_u8; 16];
+  let mut header_prefix = [0_u8; WAL_HEADER_LEN - 4];
   header_prefix[0..4].copy_from_slice(&WAL_MAGIC);
   header_prefix[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
-  header_prefix[6] = actual_codec as u8;
-  header_prefix[7] = flags;
-  header_prefix[8..12].copy_from_slice(&raw_len.to_le_bytes());
-  header_prefix[12..16].copy_from_slice(&stored_len.to_le_bytes());
+  header_prefix[6..8].copy_from_slice(&flags.to_le_bytes());
+  header_prefix[8] = actual_codec as u8;
+  // bytes 9..12 reserved (zero).
+  header_prefix[12..16].copy_from_slice(&cnt_u32.to_le_bytes());
+  header_prefix[16..24].copy_from_slice(&span.first_seq.to_le_bytes());
+  header_prefix[24..32].copy_from_slice(&span.last_seq.to_le_bytes());
+  header_prefix[32..36].copy_from_slice(&raw_len.to_le_bytes());
+  header_prefix[36..40].copy_from_slice(&stored_len.to_le_bytes());
 
   let mut hasher = Crc32cHasher::new();
   hasher.update(&header_prefix);
   hasher.update(&payload);
   let sum = hasher.finalize();
 
-  let mut out = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
+  out.reserve(WAL_HEADER_LEN + payload.len());
   out.extend_from_slice(&header_prefix);
   out.extend_from_slice(&sum.to_le_bytes());
   out.extend_from_slice(&payload);
-  Ok(out)
+  Ok(())
 }
 
 /// Borrowed encoding mirror of [`WalRecord`] avoiding `WalOp` vector clones on group commit.
@@ -181,11 +214,27 @@ struct WalRecordRef<'a> {
   op_li: &'a [WalOp],
 }
 
-/// Encodes one [`WalRecord`] with explicit codec and checked `u32` header bounds.
-pub fn encode_wal_frame_with(record: &WalRecord, codec: CompressionKind) -> FormatResult<Vec<u8>> {
+/// Encodes one [`WalRecord`] with explicit codec and appends it into `out`.
+pub fn encode_wal_frame_with_into(
+  record: &WalRecord,
+  codec: CompressionKind,
+  out: &mut Vec<u8>,
+) -> FormatResult<()> {
   validate_ops(&record.op_li, WalRecord::COLUMN_LIMIT)?;
   let raw = icode::encode(record);
-  write_wal_frame(&raw, codec, 0)
+  let span = WalSeqSpan {
+    record_cnt: 1,
+    first_seq: record.seq,
+    last_seq: record.seq,
+  };
+  append_wal_frame_into(&raw, codec, 0, span, out)
+}
+
+/// Encodes one [`WalRecord`] with explicit codec and checked `u32` header bounds.
+pub fn encode_wal_frame_with(record: &WalRecord, codec: CompressionKind) -> FormatResult<Vec<u8>> {
+  let mut out = Vec::new();
+  encode_wal_frame_with_into(record, codec, &mut out)?;
+  Ok(out)
 }
 
 /// Encodes one [`WalRecord`], keeping frames `< 4 KiB` raw and trying `Lz4Frame` at `>= 4 KiB`.
@@ -193,8 +242,8 @@ pub fn encode_wal_frame(record: &WalRecord) -> FormatResult<Vec<u8>> {
   encode_wal_frame_ref(record.seq, &record.op_li)
 }
 
-/// Encodes one WAL record from borrowed `(seq, op_li)` without cloning `WalOp` items.
-pub fn encode_wal_frame_ref(seq: u64, op_li: &[WalOp]) -> FormatResult<Vec<u8>> {
+/// Encodes one borrowed WAL record `(seq, op_li)` and appends it into `out`.
+pub fn encode_wal_frame_ref_into(seq: u64, op_li: &[WalOp], out: &mut Vec<u8>) -> FormatResult<()> {
   validate_ops(op_li, WalRecord::COLUMN_LIMIT)?;
   let raw = icode::encode(&WalRecordRef { seq, op_li });
   let codec = if raw.len() < WAL_COMPRESS_THRESHOLD {
@@ -202,7 +251,19 @@ pub fn encode_wal_frame_ref(seq: u64, op_li: &[WalOp]) -> FormatResult<Vec<u8>> 
   } else {
     CompressionKind::Lz4Frame
   };
-  write_wal_frame(&raw, codec, 0)
+  let span = WalSeqSpan {
+    record_cnt: 1,
+    first_seq: seq,
+    last_seq: seq,
+  };
+  append_wal_frame_into(&raw, codec, 0, span, out)
+}
+
+/// Encodes one WAL record from borrowed `(seq, op_li)` without cloning `WalOp` items.
+pub fn encode_wal_frame_ref(seq: u64, op_li: &[WalOp]) -> FormatResult<Vec<u8>> {
+  let mut out = Vec::new();
+  encode_wal_frame_ref_into(seq, op_li, &mut out)?;
+  Ok(out)
 }
 
 /// Encodes a non-empty batch of [`WalRecord`] entries as one compressed WAL frame.
@@ -214,14 +275,24 @@ pub fn encode_wal_batch(records: &[WalRecord], codec: CompressionKind) -> Format
     validate_ops(&rec.op_li, WalRecord::COLUMN_LIMIT)?;
   }
   let raw = icode::encode(records);
-  write_wal_frame(&raw, codec, WAL_FLAG_BATCH)
+  let first_seq = records.first().map_or(0, |r| r.seq);
+  let last_seq = records.last().map_or(0, |r| r.seq);
+  let mut out = Vec::new();
+  let span = WalSeqSpan {
+    record_cnt: records.len(),
+    first_seq,
+    last_seq,
+  };
+  append_wal_frame_into(&raw, codec, WAL_FLAG_BATCH, span, &mut out)?;
+  Ok(out)
 }
 
-/// Encodes a non-empty batch of borrowed `(seq, op_li)` entries as one compressed WAL frame.
-pub fn encode_wal_batch_ref(
+/// Encodes a non-empty batch of borrowed `(seq, op_li)` entries and appends into `out`.
+pub fn encode_wal_batch_ref_into(
   records: &[(u64, &[WalOp])],
   codec: CompressionKind,
-) -> FormatResult<Vec<u8>> {
+  out: &mut Vec<u8>,
+) -> FormatResult<()> {
   if records.is_empty() {
     return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
   }
@@ -231,11 +302,41 @@ pub fn encode_wal_batch_ref(
     refs.push(WalRecordRef { seq, op_li });
   }
   let raw = icode::encode(&refs);
-  write_wal_frame(&raw, codec, WAL_FLAG_BATCH)
+  let first_seq = records.first().map_or(0, |&(s, _)| s);
+  let last_seq = records.last().map_or(0, |&(s, _)| s);
+  let span = WalSeqSpan {
+    record_cnt: records.len(),
+    first_seq,
+    last_seq,
+  };
+  append_wal_frame_into(&raw, codec, WAL_FLAG_BATCH, span, out)
 }
 
-/// Verifies header and CRC32C of the first WAL frame and returns its on-disk [`CompressionKind`].
-pub fn peek_wal_frame_codec(raw: &[u8]) -> FormatResult<CompressionKind> {
+/// Encodes a non-empty batch of borrowed `(seq, op_li)` entries as one compressed WAL frame.
+pub fn encode_wal_batch_ref(
+  records: &[(u64, &[WalOp])],
+  codec: CompressionKind,
+) -> FormatResult<Vec<u8>> {
+  let mut out = Vec::new();
+  encode_wal_batch_ref_into(records, codec, &mut out)?;
+  Ok(out)
+}
+
+struct ParsedWalFrame<'a> {
+  flags: u16,
+  codec: CompressionKind,
+  record_cnt: u32,
+  first_seq: u64,
+  last_seq: u64,
+  raw_len: usize,
+  payload: &'a [u8],
+  frame_end: usize,
+}
+
+fn parse_and_verify_wal_header(
+  raw: &[u8],
+  limits: WalDecodeLimits,
+) -> FormatResult<ParsedWalFrame<'_>> {
   if raw.len() < WAL_HEADER_LEN {
     return Err(FormatErr::Truncated);
   }
@@ -246,29 +347,77 @@ pub fn peek_wal_frame_codec(raw: &[u8]) -> FormatResult<CompressionKind> {
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
-  let codec = CompressionKind::from_tag(raw[6])?;
-  let flags = raw[7];
-  if flags & !WAL_FLAG_BATCH != 0 {
+  let flags = read_u16_le(raw, 6)?;
+  if flags & !SUPPORTED_WAL_FLAGS != 0 {
     return Err(FormatErr::InvalidBlock(
-      format!("unknown WAL flags {flags:#x}").into(),
+      format!("unsupported WAL flags {flags:#x}").into(),
     ));
   }
-  let stored_len = read_u32_le(raw, 12)? as usize;
-  let expected = read_u32_le(raw, 16)?;
+  let codec = CompressionKind::from_tag(raw[8])?;
+  if raw[9..12] != [0, 0, 0] {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "WAL reserved header bytes must be zero",
+    )));
+  }
+  let record_cnt = read_u32_le(raw, 12)?;
+  if record_cnt == 0 {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "WAL frame record_cnt must be non-zero",
+    )));
+  }
+  let first_seq = read_u64_le(raw, 16)?;
+  let last_seq = read_u64_le(raw, 24)?;
+  if first_seq > last_seq {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "WAL frame first_seq exceeds last_seq",
+    )));
+  }
+  let raw_len = read_u32_le(raw, 32)? as usize;
+  let stored_len = read_u32_le(raw, 36)? as usize;
+  let expected = read_u32_le(raw, 40)?;
+
+  if raw_len > limits.max_frame_raw_bytes {
+    return Err(FormatErr::PayloadTooLarge {
+      len: raw_len,
+      limit: limits.max_frame_raw_bytes,
+    });
+  }
+  if stored_len > limits.max_frame_raw_bytes {
+    return Err(FormatErr::PayloadTooLarge {
+      len: stored_len,
+      limit: limits.max_frame_raw_bytes,
+    });
+  }
   let payload_end = WAL_HEADER_LEN
     .checked_add(stored_len)
     .ok_or(FormatErr::Truncated)?;
   let payload = raw
     .get(WAL_HEADER_LEN..payload_end)
     .ok_or(FormatErr::Truncated)?;
+
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&raw[0..16]);
+  hasher.update(&raw[0..WAL_HEADER_LEN - 4]);
   hasher.update(payload);
   let actual = hasher.finalize();
   if expected != actual {
     return Err(FormatErr::CorruptCrc { expected, actual });
   }
-  Ok(codec)
+
+  Ok(ParsedWalFrame {
+    flags,
+    codec,
+    record_cnt,
+    first_seq,
+    last_seq,
+    raw_len,
+    payload,
+    frame_end: payload_end,
+  })
+}
+
+/// Verifies header and CRC32C of the first WAL frame and returns its on-disk [`CompressionKind`].
+pub fn peek_wal_frame_codec(raw: &[u8]) -> FormatResult<CompressionKind> {
+  Ok(parse_and_verify_wal_header(raw, WalDecodeLimits::default())?.codec)
 }
 
 /// Decodes a sequence of WAL frames using [`WalDecodeLimits::default`].
@@ -287,64 +436,17 @@ pub fn decode_wal_stream_with_limits(
   let mut truncated_tail = false;
 
   while pos < raw.len() {
-    let rem = raw.len() - pos;
-    if rem < WAL_HEADER_LEN {
-      truncated_tail = true;
-      break;
-    }
-    if raw[pos..pos + 4] != WAL_MAGIC {
-      return Err(FormatErr::BadMagic);
-    }
-    let ver = read_u16_le(raw, pos + 4)?;
-    if ver != FORMAT_VER {
-      return Err(FormatErr::UnsupportedVer(ver));
-    }
-    let codec = CompressionKind::from_tag(raw[pos + 6])?;
-    let flags = raw[pos + 7];
-    if flags & !WAL_FLAG_BATCH != 0 {
-      return Err(FormatErr::InvalidBlock(
-        format!("unknown WAL flags {flags:#x}").into(),
-      ));
-    }
-    let raw_len = read_u32_le(raw, pos + 8)? as usize;
-    let stored_len = read_u32_le(raw, pos + 12)? as usize;
-    let expected = read_u32_le(raw, pos + 16)?;
-
-    if raw_len > limits.max_frame_raw_bytes {
-      return Err(FormatErr::PayloadTooLarge {
-        len: raw_len,
-        limit: limits.max_frame_raw_bytes,
-      });
-    }
-    if stored_len > limits.max_frame_raw_bytes {
-      return Err(FormatErr::PayloadTooLarge {
-        len: stored_len,
-        limit: limits.max_frame_raw_bytes,
-      });
-    }
-    let Some(payload_end) = pos
-      .checked_add(WAL_HEADER_LEN)
-      .and_then(|start| start.checked_add(stored_len))
-    else {
-      truncated_tail = true;
-      break;
+    let parsed = match parse_and_verify_wal_header(&raw[pos..], limits) {
+      Ok(frame) => frame,
+      Err(FormatErr::Truncated) => {
+        truncated_tail = true;
+        break;
+      }
+      Err(err) => return Err(err),
     };
-    if payload_end > raw.len() {
-      truncated_tail = true;
-      break;
-    }
-
-    let payload = &raw[pos + WAL_HEADER_LEN..payload_end];
-    let mut hasher = Crc32cHasher::new();
-    hasher.update(&raw[pos..pos + 16]);
-    hasher.update(payload);
-    let actual = hasher.finalize();
-    if expected != actual {
-      return Err(FormatErr::CorruptCrc { expected, actual });
-    }
 
     let next_total = total_decoded
-      .checked_add(raw_len)
+      .checked_add(parsed.raw_len)
       .ok_or(FormatErr::PayloadTooLarge {
         len: usize::MAX,
         limit: limits.max_total_bytes,
@@ -355,26 +457,50 @@ pub fn decode_wal_stream_with_limits(
         limit: limits.max_total_bytes,
       });
     }
-    let decoded = decode_payload(codec, payload, raw_len, limits.max_frame_raw_bytes)?;
+    let decoded = decode_payload(
+      parsed.codec,
+      parsed.payload,
+      parsed.raw_len,
+      limits.max_frame_raw_bytes,
+    )?;
     total_decoded = next_total;
 
-    if flags & WAL_FLAG_BATCH != 0 {
+    if parsed.flags & WAL_FLAG_BATCH != 0 {
       let batch: Vec<WalRecord> =
         icode::decode(&decoded).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
-      if batch.is_empty() {
-        return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch frame")));
+      if batch.is_empty() || batch.len() != parsed.record_cnt as usize {
+        return Err(FormatErr::InvalidBlock(Box::from(
+          "WAL batch record count mismatch",
+        )));
+      }
+      let actual_first = batch.first().map_or(0, |r| r.seq);
+      let actual_last = batch.last().map_or(0, |r| r.seq);
+      if actual_first != parsed.first_seq || actual_last != parsed.last_seq {
+        return Err(FormatErr::InvalidBlock(Box::from(
+          "WAL batch sequence range mismatch",
+        )));
       }
       for rec in batch {
         validate_ops(&rec.op_li, limits.column_limit)?;
         record_li.push(rec);
       }
     } else {
+      if parsed.record_cnt != 1 {
+        return Err(FormatErr::InvalidBlock(Box::from(
+          "single WAL frame must declare record_cnt == 1",
+        )));
+      }
       let rec: WalRecord =
         icode::decode(&decoded).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
+      if rec.seq != parsed.first_seq || rec.seq != parsed.last_seq {
+        return Err(FormatErr::InvalidBlock(Box::from(
+          "single WAL frame sequence mismatch",
+        )));
+      }
       validate_ops(&rec.op_li, limits.column_limit)?;
       record_li.push(rec);
     }
-    pos = payload_end;
+    pos += parsed.frame_end;
   }
 
   Ok(WalRecovery {

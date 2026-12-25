@@ -132,7 +132,9 @@ fn recover_signature_matches_canonical_message_at_timestamp_bounds() {
     let user = "root-admin";
     let pass = "p@ss:with:colons";
     let sig = sign_recover_request(key, nonce, ts, user, pass).expect("sign boundary ts");
-    assert!(verify_recover_signature(key, nonce, ts, user, pass, &sig).expect("verify boundary ts"));
+    assert!(
+      verify_recover_signature(key, nonce, ts, user, pass, &sig).expect("verify boundary ts")
+    );
     assert!(
       recover_signing_message(nonce, ts, user, pass)
         .starts_with(&format!("recover-root:{nonce}:{ts}:"))

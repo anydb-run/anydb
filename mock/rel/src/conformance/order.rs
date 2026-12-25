@@ -2,8 +2,9 @@
 
 use core::result::Result as CoreResult;
 
+use anydb_spi_kv::KvErr;
 use anydb_spi_rel::{
-  Handle, IndexRange, PutMode, RelIndex, RelTxn, RowBytes, ShardKey, encode_spi_row,
+  Handle, IndexRange, PutMode, RelErr, RelIndex, RelTxn, RowBytes, ShardKey, encode_spi_row,
 };
 use anydb_spi_type::{
   ColId, CompactI128, CompactU128, Datum, IndexId, InetAddr, OwnedArray, OwnedDatum, OwnedDecimal,
@@ -414,7 +415,7 @@ pub async fn verify_rel_unique_index_bounded_range<R: RelIndex, T: RelTxn>(
     fwd == want,
     "unique bounded forward range returned wrong handles",
   )?;
-  let rev_req = IndexRange::reverse(target.shard.clone(), start, end, usize::MAX);
+  let rev_req = IndexRange::reverse(target.shard.clone(), start.clone(), end.clone(), usize::MAX);
   let rev = index_reader
     .range(txn, target.table, target.index, &rev_req)
     .await
@@ -423,5 +424,100 @@ pub async fn verify_rel_unique_index_bounded_range<R: RelIndex, T: RelTxn>(
   check(
     rev == want_rev,
     "unique bounded reverse range returned wrong handles",
+  )?;
+
+  let equal_req = IndexRange::forward(
+    target.shard.clone(),
+    start.clone(),
+    start.clone(),
+    usize::MAX,
+  );
+  let equal = index_reader
+    .range(txn, target.table, target.index, &equal_req)
+    .await
+    .map_err(|e| format!("{e}"))?;
+  check(
+    equal.is_empty(),
+    "empty half-open [k, k) range must return no handles",
+  )?;
+
+  let inv_req = IndexRange::forward(target.shard.clone(), end, start, usize::MAX);
+  let inv = index_reader
+    .range(txn, target.table, target.index, &inv_req)
+    .await;
+  check(
+    matches!(inv, Err(RelErr::Kv(err)) if matches!(err.as_ref(), KvErr::InvalidRange)),
+    "inverted unique range start > end must return KvErr::InvalidRange",
   )
+}
+
+/// Verifies `RelIndex::range` includes NULL keys in `(key, handle)` order when
+/// `unique = true, null_not_distinct = false` and respects `limit` across `b'u'` and `b'n'` bands.
+pub async fn verify_rel_unique_index_null_range<R: RelIndex, T: RelTxn>(
+  index_reader: &R,
+  txn: &T,
+  table: TableId,
+  index: IndexId,
+  shard: &ShardKey,
+  expected_fwd: &[Handle],
+) -> CoreResult<(), Box<str>> {
+  let full_fwd = index_reader
+    .range(
+      txn,
+      table,
+      index,
+      &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
+    )
+    .await
+    .map_err(|e| format!("{e}"))?;
+  check(
+    full_fwd == expected_fwd,
+    "unique index full forward range including NULLs mismatched expected handles",
+  )?;
+
+  let full_rev = index_reader
+    .range(
+      txn,
+      table,
+      index,
+      &IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
+    )
+    .await
+    .map_err(|e| format!("{e}"))?;
+  let expected_rev: Vec<Handle> = expected_fwd.iter().rev().cloned().collect();
+  check(
+    full_rev == expected_rev,
+    "unique index full reverse range including NULLs mismatched expected handles",
+  )?;
+
+  if expected_fwd.len() >= 2 {
+    let cap = expected_fwd.len() - 1;
+    let limited_fwd = index_reader
+      .range(
+        txn,
+        table,
+        index,
+        &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), cap),
+      )
+      .await
+      .map_err(|e| format!("{e}"))?;
+    check(
+      limited_fwd == expected_fwd[..cap],
+      "unique index limited forward range across NULLs mismatched",
+    )?;
+    let limited_rev = index_reader
+      .range(
+        txn,
+        table,
+        index,
+        &IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), cap),
+      )
+      .await
+      .map_err(|e| format!("{e}"))?;
+    check(
+      limited_rev == expected_rev[..cap],
+      "unique index limited reverse range across NULLs mismatched",
+    )?;
+  }
+  Ok(())
 }

@@ -51,7 +51,11 @@ fn rv25_compactions_record_bounds_terminal_history_and_cascades_ext() {
         })
         .await
         .unwrap();
-      let claimed = store.claim_job("w-prune", 1_000 + i).await.unwrap().unwrap();
+      let claimed = store
+        .claim_job("w-prune", 1_000 + i)
+        .await
+        .unwrap()
+        .unwrap();
       assert_eq!(claimed.id, job.id);
       let out_id = SstId(i * 2 + 1);
       store
@@ -136,7 +140,11 @@ fn rv25_compactions_record_bounds_terminal_history_and_cascades_ext() {
         })
         .await
         .unwrap();
-      let c = store.claim_job("w-audit", 10_001 + k).await.unwrap().unwrap();
+      let c = store
+        .claim_job("w-audit", 10_001 + k)
+        .await
+        .unwrap()
+        .unwrap();
       assert_eq!(c.id, j.id);
       store
         .mark_failed(c.id, "w-audit", c.epoch, "test fail", 10_001 + k)

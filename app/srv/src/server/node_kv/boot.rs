@@ -8,15 +8,15 @@ use {
   anydb_cache_hybrid::{HybridCache, open_region_cache},
   anydb_cluster_route::ClusterRouter,
   anydb_cluster_topo::{TopoSnapshot, TopoView},
-  anydb_kv_rpc::{KvRpcClient, ShardKvStore},
+  anydb_kv_rpc::KvRpcClient,
   anydb_kv_shard::{HotCfg, RemoteLeaseClient, ShardMgr},
   anydb_spi_cluster::{LeaseGrant, NodeRoleMask},
   anydb_spi_type::{Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId},
-  core::{cell::RefCell, time::Duration},
+  core::time::Duration,
   hio::{Either, select},
   hio_cache::{AlwaysAdmit, HybridCfg, RegionCfg},
   hio_chan::mpmc,
-  ihash::{HashMap, HashMapExt, HashSet, HashSetExt},
+  ihash::{HashSet, HashSetExt},
   std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -24,7 +24,6 @@ use {
   },
 };
 
-use super::*;
 #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
 use super::super::node_witness::uses_local_witness;
 #[cfg(any(
@@ -37,24 +36,27 @@ use super::super::node_witness::uses_local_witness;
   feature = "mail_send"
 ))]
 use super::super::obj_adapter::NodeObjStore;
-use super::super::{
-  bootstrap::ListenerHandle,
-  kv_adapter::{NodeKvBackend, RemoteKvStore},
-  node_topo::{TopoSyncArgs, build_remote_kv_client, spawn_topo_sync_loops},
-  node_witness::cluster_spi_node_id,
-};
 #[cfg(feature = "role-kv")]
 use super::super::{
   kv_adapter::NodeLocalKv,
   node_kv_dispatch::{
     LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority, spawn_core_kv_mailbox_loop,
-    spawn_kv_mesh_actor, spawn_kv_rpc_server, spawn_lease_renew_loop, spawn_shard_ctrl_router,
+    spawn_kv_rpc_server, spawn_lease_renew_loop, spawn_shard_ctrl_router,
   },
   node_topo::{
     DEFAULT_VIRTUAL_SHARD_CNT, MemberUpdate, TopoAnnounceReq, TrackedPeers, WireShardGrant,
     allocate_incarnation_from_seeds, announce_to_seeds, bind_client_ep_for, sync_peer_pool,
     target_for_kv_client,
   },
+};
+use super::{
+  super::{
+    bootstrap::ListenerHandle,
+    kv_adapter::{NodeKvBackend, RemoteKvStore},
+    node_topo::{TopoSyncArgs, build_remote_kv_client, spawn_topo_sync_loops},
+    node_witness::cluster_spi_node_id,
+  },
+  *,
 };
 use crate::{
   config::DaemonCfg,
@@ -442,12 +444,7 @@ pub async fn boot_node_kv_with_mesh(
       } = mesh.cache_budget()?;
       if core_idx == 0 {
         handles.push(mesh.topo.spawn_actor(stop)?);
-        handles.push(spawn_kv_mesh_actor(
-          mesh.total_cores,
-          mesh.mesh_rx.clone(),
-          mesh.mesh_stopped_tx_slot.try_recv().ok(),
-          stop,
-        )?);
+        handles.push(mesh.spawn_mesh_actor(stop)?);
       }
       if stop.hit() {
         return Ok((None, handles));
@@ -571,22 +568,7 @@ pub async fn boot_node_kv_with_mesh(
         let _ = mesh.startup_grant_tx.send(my_wire).await;
       }
 
-      let local_srv = ShardKvStore::new(Rc::clone(&mgr));
-      let dispatch = NodeCoreKvDispatch {
-        local_core: core_idx,
-        total_cores: mesh.total_cores,
-        self_node: spi_node,
-        mgr: Rc::clone(&mgr),
-        local_store: Rc::new(local_srv),
-        topo: mesh.topo.clone(),
-        mesh_tx: mesh.mesh_tx.clone(),
-        mesh_stopped_rx: mesh.mesh_stopped_rx.clone(),
-        kv_tx_li: mesh.kv_tx_li.clone(),
-        kv_lock_tx_li: mesh.kv_lock_tx_li.clone(),
-        kv_rel_tx_li: mesh.kv_rel_tx_li.clone(),
-        ctrl_tx_li: mesh.ctrl_tx_li.clone(),
-        remote_core_cache: Rc::new(RefCell::new(HashMap::new())),
-      };
+      let dispatch = mesh.dispatch_for_core(core_idx, spi_node, Rc::clone(&mgr));
 
       if mesh.total_cores > 1 {
         handles.push(spawn_core_kv_mailbox_loop(
@@ -644,15 +626,8 @@ pub async fn boot_node_kv_with_mesh(
             stop,
           )?);
         }
-        if let Err(err) = announce_core0_ready(
-          cfg,
-          (core_idx, spi_node),
-          &plan,
-          &mesh,
-          &all_grant_li,
-          stop,
-        )
-        .await
+        if let Err(err) =
+          announce_core0_ready(cfg, (core_idx, spi_node), &plan, &mesh, &all_grant_li, stop).await
         {
           revoke_startup_grants(&mesh, &all_grant_li, spi_node).await;
           stop.trigger();

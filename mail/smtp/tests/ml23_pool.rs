@@ -113,13 +113,19 @@ impl SmtpOutboundSpi for TestOutbound {
     Ok("mta.sender.test".to_owned())
   }
 
-  async fn dkim_key(&self, sender_domain: &str) -> Result<Option<DkimSignMaterial>, Self::Err> {
-    Ok(self.dkim_key.as_ref().map(|k| DkimSignMaterial {
-      domain: sender_domain.to_owned(),
-      selector: "s1".to_owned(),
-      key: DkimKey::Ed25519(k.clone()),
-      header_li: Vec::new(),
-    }))
+  async fn dkim_key(&self, sender_domain: &str) -> Result<Vec<DkimSignMaterial>, Self::Err> {
+    Ok(
+      self
+        .dkim_key
+        .iter()
+        .map(|k| DkimSignMaterial {
+          domain: sender_domain.to_owned(),
+          selector: "s1".to_owned(),
+          key: DkimKey::Ed25519(k.clone()),
+          header_li: Vec::new(),
+        })
+        .collect(),
+    )
   }
 }
 
@@ -307,7 +313,10 @@ async fn handle_mock_smtp_conn(
         }
       }
       "DATA" => {
-        if !conn.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await {
+        if !conn
+          .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+          .await
+        {
           return;
         }
         let mut body = Vec::new();
@@ -352,7 +361,11 @@ async fn spawn_mock_smtp(
   pool: Rc<BufPool>,
   behavior: MockBehavior,
   stop: AbortToken,
-) -> (SocketAddr, Rc<RefCell<ServerStats>>, hio_exec::JoinHandle<()>) {
+) -> (
+  SocketAddr,
+  Rc<RefCell<ServerStats>>,
+  hio_exec::JoinHandle<()>,
+) {
   let listener = TcpListener::bind(core, bind_addr).expect("bind mock smtp");
   let local_addr = listener.local_addr().expect("local addr");
   let stats = Rc::new(RefCell::new(ServerStats::default()));
@@ -769,8 +782,14 @@ fn ml23_equal_pref_mx_and_same_family_addr_shuffling() {
     let cnt_b = stats_b.borrow().accept_cnt;
     let cnt_bak = stats_backup.borrow().accept_cnt;
     assert_eq!(cnt_a + cnt_b, 30);
-    assert!(cnt_a >= 5 && cnt_b >= 5, "skewed MX shuffle: a={cnt_a}, b={cnt_b}");
-    assert_eq!(cnt_bak, 0, "lower-priority MX must not be hit when pref-10 MXs succeed");
+    assert!(
+      cnt_a >= 5 && cnt_b >= 5,
+      "skewed MX shuffle: a={cnt_a}, b={cnt_b}"
+    );
+    assert_eq!(
+      cnt_bak, 0,
+      "lower-priority MX must not be hit when pref-10 MXs succeed"
+    );
 
     for _ in 0..30 {
       let res = client
@@ -790,7 +809,10 @@ fn ml23_equal_pref_mx_and_same_family_addr_shuffling() {
     let cnt_c = stats_c.borrow().accept_cnt;
     let cnt_d = stats_d.borrow().accept_cnt;
     assert_eq!(cnt_c + cnt_d, 30);
-    assert!(cnt_c >= 5 && cnt_d >= 5, "skewed A shuffle: c={cnt_c}, d={cnt_d}");
+    assert!(
+      cnt_c >= 5 && cnt_d >= 5,
+      "skewed A shuffle: c={cnt_c}, d={cnt_d}"
+    );
 
     stop.abort();
     let _ = task_a.await;
@@ -970,7 +992,10 @@ fn ml23_opportunistic_tls_neg_cache_skips_handshake_and_respects_require_tls() {
     let (dns_addr, dns_task) = spawn_dns(
       core.clone(),
       DnsSpec::MxRecords(
-        vec![("brokentls.test".to_owned(), vec![(10, "localhost".to_owned())])],
+        vec![(
+          "brokentls.test".to_owned(),
+          vec![(10, "localhost".to_owned())],
+        )],
         vec![("localhost".to_owned(), vec![[127, 0, 0, 1]])],
       ),
       stop.token(),
@@ -1001,7 +1026,10 @@ fn ml23_opportunistic_tls_neg_cache_skips_handshake_and_respects_require_tls() {
       )
       .await
       .expect("mail 1");
-    assert!(matches!(&r1[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &r1[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
     assert_eq!(stats.borrow().starttls_cnt, 1);
 
     let r2 = client
@@ -1013,7 +1041,10 @@ fn ml23_opportunistic_tls_neg_cache_skips_handshake_and_respects_require_tls() {
       )
       .await
       .expect("mail 2");
-    assert!(matches!(&r2[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &r2[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
     assert_eq!(
       stats.borrow().starttls_cnt,
       1,
@@ -1031,7 +1062,10 @@ fn ml23_opportunistic_tls_neg_cache_skips_handshake_and_respects_require_tls() {
       )
       .await
       .expect("mail 3");
-    assert!(matches!(&r3[0].outcome, SendOutcome::Delivered { code: 250, .. }));
+    assert!(matches!(
+      &r3[0].outcome,
+      SendOutcome::Delivered { code: 250, .. }
+    ));
     assert_eq!(
       stats.borrow().starttls_cnt,
       2,
@@ -1117,7 +1151,10 @@ impl SmtpDeliverSpi for CaptureDeliver {
   type RouteCtx = String;
   type Principal = String;
 
-  async fn begin_inbound(&self, _meta: &InboundMeta<Self::RouteCtx>) -> Result<Self::Tx, Self::Err> {
+  async fn begin_inbound(
+    &self,
+    _meta: &InboundMeta<Self::RouteCtx>,
+  ) -> Result<Self::Tx, Self::Err> {
     Ok(Vec::new())
   }
 

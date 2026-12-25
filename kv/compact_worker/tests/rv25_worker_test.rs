@@ -6,8 +6,8 @@ use std::{collections::BTreeSet, io::Error, rc::Rc};
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  LocalNotify, LoopCfg, SstEntry, decode_sst, encode_sst, release_worker_scope_li,
-  run_worker_loop, sst_obj_key,
+  LocalNotify, LoopCfg, SstEntry, decode_sst, encode_sst, release_worker_scope_li, run_worker_loop,
+  sst_obj_key,
 };
 use anydb_kv_format::{FOOTER_LEN, SstFooter};
 use anydb_mock_obj::MemObjStore;
@@ -153,7 +153,11 @@ fn rv25_cross_node_monotonic_clock_skew_never_falsely_reclaims_active_lease() {
     assert!(try_now_ms().unwrap() < 20);
     let wall_ms = try_wall_clock_ms().unwrap();
     let store = CompactionsStore::new(obj.clone(), scope);
-    let claimed = store.claim_job("node-b-fresh", wall_ms).await.unwrap().unwrap();
+    let claimed = store
+      .claim_job("node-b-fresh", wall_ms)
+      .await
+      .unwrap()
+      .unwrap();
     assert_eq!(claimed.state, CompactionJobState::Running);
     assert_eq!(claimed.worker_id.as_deref(), Some("node-b-fresh"));
   });

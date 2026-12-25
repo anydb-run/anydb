@@ -775,11 +775,23 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       new_space.table_cnt = new_space.table_cnt.saturating_add(db_summary.table_cnt);
       new_space.obj_cnt = new_space.obj_cnt.saturating_add(db_summary.obj_cnt);
       new_space.as_of_hour = settle_to;
-      push_user_space_mutations(org_id.get(), new_owner.get(), engine, new_space, &mut mutation_li)?;
+      push_user_space_mutations(
+        org_id.get(),
+        new_owner.get(),
+        engine,
+        new_space,
+        &mut mutation_li,
+      )?;
 
       db_summary.owner_user_id = new_owner.get();
       db_summary.as_of_hour = settle_to;
-      push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li)?;
+      push_db_summary_mutations(
+        org_id.get(),
+        db_id.get(),
+        engine,
+        db_summary,
+        &mut mutation_li,
+      )?;
 
       let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())

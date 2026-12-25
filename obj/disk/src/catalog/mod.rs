@@ -1,7 +1,9 @@
-//! Persistent ordered object catalog built on `prefix_block`, `eliasfano`, and `icode`.
+//! Persistent tiered immutable LSM object catalog built on `prefix_block`, `eliasfano`, and `zerocopy`.
 
 mod cursor;
+mod format;
 mod index;
+mod lsm;
 mod wal;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, StreamClass};
@@ -13,7 +15,8 @@ pub use index::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogIndex, CheckpointMeta,
 };
-pub(crate) use wal::{append_wal_record, read_wal_tail, truncate_wal};
+pub(crate) use lsm::{CATALOG_MAN_FILE, CATALOG_MAN_TMP_FILE, CatalogLsm, FlushReq};
+pub(crate) use wal::{WalWriter, read_wal_tail_streaming};
 
 /// Unassigned volume identifier (`0` reserved; active packed segment volumes use `seg_id + 1`).
 pub const STANDALONE_VOL_ID: u64 = 0;

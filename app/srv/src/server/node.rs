@@ -1,5 +1,7 @@
 //! Unified per-core storage, consensus, routing, S3, and compaction assembly (`P02` + `P03`).
 
+#[cfg(feature = "role-cron")]
+use core::time::Duration;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(feature = "role-compact")]
 use std::process;
@@ -15,33 +17,46 @@ use std::process;
   feature = "role-consensus"
 ))]
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "role-cron")]
-use core::time::Duration;
 
 #[cfg(feature = "role-compact")]
 use anydb_kv_compact_worker::{LoopCfg, run_worker_loop};
 #[cfg(any(feature = "role-s3", feature = "role-compact", feature = "role-cron"))]
 use anydb_net::Shutdown;
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
-use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult};
 #[cfg(feature = "role-cron")]
 use anydb_spi_cron::CronTarget;
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
+use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult};
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
 use anydb_spi_kv::{KvStore, KvTxn};
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
 use anydb_spi_type::EngineId;
 #[cfg(feature = "role-cron")]
 use anydb_spi_type::NodeId;
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
 use anydb_spi_worker::{FnPath, TriggerEvent};
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
-use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
 #[cfg(feature = "role-cron")]
 use anydb_worker_trigger::SysErrorSink;
-#[cfg(feature = "role-cron")]
-use hio::{Either, select, time::sleep};
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
+use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
 #[cfg(any(feature = "role-compact", feature = "role-cron", feature = "role-s3"))]
 use hio::try_spawn_local_in;
+#[cfg(feature = "role-cron")]
+use hio::{Either, select, time::sleep};
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -55,24 +70,14 @@ use hio::try_spawn_local_in;
   feature = "role-consensus"
 ))]
 use hio_quic_plain::{DcidRoute, PlainCfg};
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
 use hlc_clock::HlcTs;
 
-#[cfg(any(feature = "role-compact", feature = "role-cron", feature = "role-s3"))]
-use super::{bootstrap::ListenerHandle, sched::BACKGROUND_GROUP};
 #[cfg(feature = "role-s3")]
 use super::kv_adapter::NodeKvBackend;
-#[cfg(any(feature = "role-s3", feature = "role-compact"))]
-use super::obj_adapter::NodeObjStore;
-#[cfg(any(feature = "role-s3", feature = "role-compact"))]
-use crate::{
-  config::DaemonCfg,
-  error::{Error, Result},
-  role::ResolvedRoles,
-};
-#[cfg(all(not(any(feature = "role-s3", feature = "role-compact")), feature = "role-cron"))]
-use crate::error::{Error, Result};
-
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -97,6 +102,21 @@ pub use super::node_obj::boot_node_obj;
 pub use super::node_obj::core_io_ctx_cfg_for_core;
 #[cfg(feature = "role-consensus")]
 pub use super::node_witness::boot_node_witness_with_relay;
+#[cfg(any(feature = "role-s3", feature = "role-compact"))]
+use super::obj_adapter::NodeObjStore;
+#[cfg(any(feature = "role-compact", feature = "role-cron", feature = "role-s3"))]
+use super::{bootstrap::ListenerHandle, sched::BACKGROUND_GROUP};
+#[cfg(all(
+  not(any(feature = "role-s3", feature = "role-compact")),
+  feature = "role-cron"
+))]
+use crate::error::{Error, Result};
+#[cfg(any(feature = "role-s3", feature = "role-compact"))]
+use crate::{
+  config::DaemonCfg,
+  error::{Error, Result},
+  role::ResolvedRoles,
+};
 
 #[cfg(any(
   feature = "role-kv",
@@ -204,9 +224,10 @@ pub fn spawn_s3_gateway(
   if !roles.s3 || core_idx != 0 {
     return Ok(Vec::new());
   }
-  let listen_addr = cfg.node.s3_listen.ok_or_else(|| {
-    Error::Invalid(String::from("role-s3 requires s3_listen address"))
-  })?;
+  let listen_addr = cfg
+    .node
+    .s3_listen
+    .ok_or_else(|| Error::Invalid(String::from("role-s3 requires s3_listen address")))?;
   let kv_backend = kv.cloned().ok_or_else(|| {
     Error::Invalid(String::from(
       "role-s3 gateway requires local role-kv or remote kv_peer_li",
@@ -236,7 +257,10 @@ pub fn spawn_s3_gateway(
 }
 
 /// Dispatches a due cron job on a cron-only node (without local worker/PG) into the durable outbox (`IF15`).
-#[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
+#[cfg(any(
+  feature = "role-cron",
+  all(feature = "role-sql", feature = "worker_workerd")
+))]
 pub(crate) async fn enqueue_cron_worker_fn<B: KvStore + Clone + 'static>(
   backend: &B,
   job: &CronJobMeta,
@@ -253,7 +277,9 @@ pub(crate) async fn enqueue_cron_worker_fn<B: KvStore + Clone + 'static>(
     Some((m, v)) if !v.is_empty() => (m, Some(v)),
     _ => (target.as_ref(), None),
   };
-  let module_name = module_part.strip_suffix("/__scheduled").unwrap_or(module_part);
+  let module_name = module_part
+    .strip_suffix("/__scheduled")
+    .unwrap_or(module_part);
   let target_path = FnPath::parse_single(job.tenant_id, module_name, version)
     .map_err(|err| CronErr::InvalidExpr(err.to_string().into()))?;
   let mut hash_buf = Vec::with_capacity(24);
@@ -341,7 +367,10 @@ pub(super) fn spawn_generic_cron_loop<B: KvStore + Clone + 'static>(
       if let Err(err) = sched.tick(now_sec, 16).await {
         log::debug!("anydbd: standalone cron tick failed: {err}");
       }
-      if matches!(select(task_stop.wait(), sleep(Duration::from_millis(200))).await, Either::Left(())) {
+      if matches!(
+        select(task_stop.wait(), sleep(Duration::from_millis(200))).await,
+        Either::Left(())
+      ) {
         break;
       }
     }

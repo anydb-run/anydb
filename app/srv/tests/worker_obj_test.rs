@@ -22,13 +22,13 @@ use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{EngineId, TenantId};
 #[cfg(feature = "role-s3")]
 use anydb_srv::server::node::spawn_s3_gateway;
+use anydb_srv::worker_deploy::WorkerDeployService;
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::node::boot_node_obj,
 };
-use anydb_srv::worker_deploy::WorkerDeployService;
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use clap_args::clap::Command;
 
@@ -47,7 +47,10 @@ fn unique_dir(tag: &str) -> PathBuf {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-worker-obj-{tag}-{}-{nonce}-{seq}", process::id()));
+  let dir = env::temp_dir().join(format!(
+    "anydb-worker-obj-{tag}-{}-{nonce}-{seq}",
+    process::id()
+  ));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
   dir
@@ -125,7 +128,8 @@ async fn verify_mail_and_worker_roundtrip<O: ObjStore + Clone + 'static>(
     })
     .await
     .expect("create account");
-  let raw_eml = b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
+  let raw_eml =
+    b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
   let msg = mail
     .store_inbound_message(
       tid,
@@ -146,7 +150,10 @@ async fn verify_mail_and_worker_roundtrip<O: ObjStore + Clone + 'static>(
     .await
     .expect("store inbound message");
   assert_eq!(
-    mail.read_message_raw(tid, acct.account_id, msg.message_id).await.expect("read mail body"),
+    mail
+      .read_message_raw(tid, acct.account_id, msg.message_id)
+      .await
+      .expect("read mail body"),
     raw_eml
   );
 
@@ -166,10 +173,17 @@ fn worker_deploy_uses_injected_obj_store() {
     let kv = MemKvStore::new();
     let obj = MemObjStore::new();
     let key = ObjKey::parse("a/one").expect("key");
-    obj.put(&key, b"hello", PutCond::overwrite()).await.expect("put");
+    obj
+      .put(&key, b"hello", PutCond::overwrite())
+      .await
+      .expect("put");
     assert_eq!(obj.get(&key).await.expect("get").data, b"hello");
     let page = obj
-      .list_page(&ListPageReq { prefix: Box::from("a/"), start_after: None, limit: 1 })
+      .list_page(&ListPageReq {
+        prefix: Box::from("a/"),
+        start_after: None,
+        limit: 1,
+      })
       .await
       .expect("page");
     assert_eq!(page.item_li.len(), 1);
@@ -182,7 +196,11 @@ fn worker_deploy_uses_injected_obj_store() {
       .expect("deploy");
     assert_eq!(manifest.name, "obj_check");
     let chunk_pages = deploy_obj
-      .list_page(&ListPageReq { prefix: Box::from(""), start_after: None, limit: 8 })
+      .list_page(&ListPageReq {
+        prefix: Box::from(""),
+        start_after: None,
+        limit: 8,
+      })
       .await
       .expect("list chunks");
     assert!(!chunk_pages.item_li.is_empty());
@@ -197,12 +215,15 @@ fn if49_disk_obj_store_persists_mail_body_and_worker_bundle_across_restart() {
   let mut cfg = base_cfg(&dir);
   cfg.node.enabled_role_li = vec![NodeRole::Obj];
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
-  let raw_eml = b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
+  let raw_eml =
+    b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
 
   let runtime = hio::Runtime::new().expect("runtime");
   let (acct_id, msg_id) = runtime.block_on(async {
     let stop = Shutdown::new();
-    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("boot local DiskObjStore");
+    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop)
+      .await
+      .expect("boot local DiskObjStore");
     let obj = obj_opt.expect("NodeObjStore");
     let ids = verify_mail_and_worker_roundtrip(&kv, obj, "disk_bundle").await;
     stop.trigger();
@@ -216,11 +237,19 @@ fn if49_disk_obj_store_persists_mail_body_and_worker_bundle_across_restart() {
   let runtime2 = hio::Runtime::new().expect("runtime2");
   runtime2.block_on(async {
     let stop = Shutdown::new();
-    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("reopen DiskObjStore");
+    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop)
+      .await
+      .expect("reopen DiskObjStore");
     let obj = obj_opt.expect("reopened NodeObjStore");
     let tid = TenantId::new(7).expect("tenant");
     let mail = MailPlane::new(kv.clone(), obj.clone()).expect("mail plane2");
-    assert_eq!(mail.read_message_raw(tid, acct_id, msg_id).await.expect("re-read mail"), raw_eml);
+    assert_eq!(
+      mail
+        .read_message_raw(tid, acct_id, msg_id)
+        .await
+        .expect("re-read mail"),
+      raw_eml
+    );
     let svc = WorkerDeployService::new(kv, obj);
     let loaded = svc
       .load_current(7, "disk_bundle")
@@ -242,27 +271,34 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
   let dir = unique_dir("remote_if49");
   let (peer_base, obj_rpc_addr) = free_udp_pair();
   let kv = MemKvStore::new();
-  let raw_eml = b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
+  let raw_eml =
+    b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: hi\r\n\r\nhello obj\r\n";
 
   let mut srv_cfg = base_cfg(&dir);
   srv_cfg.node.enabled_role_li = vec![NodeRole::Obj];
   srv_cfg.node.peer_listen = Some(peer_base);
-  let srv_roles = validate_node_roles(&srv_cfg, CompiledRoleMask::current(), &[]).expect("srv roles");
+  let srv_roles =
+    validate_node_roles(&srv_cfg, CompiledRoleMask::current(), &[]).expect("srv roles");
 
   let mut cli_cfg = base_cfg(&dir);
   cli_cfg.engine.data_dir = None;
   cli_cfg.node.enabled_role_li = vec![NodeRole::Mail];
   cli_cfg.node.obj_peer_li = vec![obj_rpc_addr];
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
 
   // Phase 1: write mail body + worker bundle from pure consumer remote NodeObjStore -> ObjRpcServer -> DiskObjStore.
   let runtime = hio::Runtime::new().expect("runtime");
   let (acct_id, msg_id) = runtime.block_on(async {
     let srv_stop = Shutdown::new();
-    let (srv_obj, srv_handles) = boot_node_obj(&srv_cfg, srv_roles, 0, &srv_stop).await.expect("boot srv");
+    let (srv_obj, srv_handles) = boot_node_obj(&srv_cfg, srv_roles, 0, &srv_stop)
+      .await
+      .expect("boot srv");
     assert!(srv_obj.is_some());
 
-    let (cli_obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &srv_stop).await.expect("boot remote cli");
+    let (cli_obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &srv_stop)
+      .await
+      .expect("boot remote cli");
     let cli_obj = cli_obj_opt.expect("remote NodeObjStore");
     let ids = verify_mail_and_worker_roundtrip(&kv, cli_obj, "remote_bundle").await;
 
@@ -282,13 +318,23 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
   let runtime2 = hio::Runtime::new().expect("runtime2");
   runtime2.block_on(async {
     let srv_stop = Shutdown::new();
-    let (_, srv_handles) = boot_node_obj(&srv_cfg, srv_roles, 0, &srv_stop).await.expect("reboot srv");
+    let (_, srv_handles) = boot_node_obj(&srv_cfg, srv_roles, 0, &srv_stop)
+      .await
+      .expect("reboot srv");
 
-    let (cli_obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &srv_stop).await.expect("reboot remote cli");
+    let (cli_obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &srv_stop)
+      .await
+      .expect("reboot remote cli");
     let cli_obj = cli_obj_opt.expect("remote NodeObjStore2");
     let tid = TenantId::new(7).expect("tenant");
     let mail = MailPlane::new(kv.clone(), cli_obj.clone()).expect("mail plane2");
-    assert_eq!(mail.read_message_raw(tid, acct_id, msg_id).await.expect("remote readback mail"), raw_eml);
+    assert_eq!(
+      mail
+        .read_message_raw(tid, acct_id, msg_id)
+        .await
+        .expect("remote readback mail"),
+      raw_eml
+    );
     let svc = WorkerDeployService::new(kv.clone(), cli_obj.clone());
     assert_eq!(
       svc
@@ -306,11 +352,23 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
       let _ = t.await;
     }
     let write_err = cli_obj
-      .put(&ObjKey::parse("fail/after_stop").expect("key"), b"x", PutCond::overwrite())
+      .put(
+        &ObjKey::parse("fail/after_stop").expect("key"),
+        b"x",
+        PutCond::overwrite(),
+      )
       .await;
-    assert!(write_err.is_err(), "stopped remote ObjRpcServer must surface explicit error");
-    let deploy_err = svc.deploy_json(deploy_body("should_fail").as_bytes(), 2_000).await;
-    assert!(deploy_err.is_err(), "WorkerDeployService must propagate object backend failure");
+    assert!(
+      write_err.is_err(),
+      "stopped remote ObjRpcServer must surface explicit error"
+    );
+    let deploy_err = svc
+      .deploy_json(deploy_body("should_fail").as_bytes(), 2_000)
+      .await;
+    assert!(
+      deploy_err.is_err(),
+      "WorkerDeployService must propagate object backend failure"
+    );
   });
 
   // Also ensure IF129 S3 gateway check remains cleanly accessible when compiled.

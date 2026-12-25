@@ -23,6 +23,8 @@ type LeaseKey = (u64, u64, u64, i64);
 type JobKey = (TenantId, JobId);
 type TargetCall = (TenantId, JobId, i64);
 
+const EXPIRED_SCAN_BATCH_MIN: usize = 64;
+
 fn due_key(job: &CronJobMeta) -> DueKey {
   (job.next_fire_sec, job.tenant_id.get(), job.job_id.get())
 }
@@ -302,9 +304,12 @@ impl CronStore for MockCronStore {
       return Ok(Vec::new());
     }
     let upper = (now_ms, u64::MAX, u64::MAX, i64::MAX);
+    let scan_budget = limit.max(EXPIRED_SCAN_BATCH_MIN);
     let mut out = Vec::new();
     let mut orphan_keys = Vec::new();
-    for &(lease_ms, t_raw, j_raw, fire_sec) in state.running_lease_map.range(..=upper) {
+    for &(lease_ms, t_raw, j_raw, fire_sec) in
+      state.running_lease_map.range(..=upper).take(scan_budget)
+    {
       let (Some(tenant_id), Some(job_id)) = (TenantId::new(t_raw), JobId::new(j_raw)) else {
         orphan_keys.push((lease_ms, t_raw, j_raw, fire_sec));
         continue;
@@ -364,74 +369,86 @@ impl CronStore for MockCronStore {
     let job_gen = slot.job_gen;
 
     let lease_until_ms = req.now_ms.saturating_add(req.lease_ms.max(1));
+    let mut orphan_prev: Option<(u64, u64)> = None;
     if let Some(existing) = state
       .run_map
       .get(&key)
       .and_then(|tree| tree.get(&req.fire_sec))
     {
-      if existing.job_gen != job_gen
-        || existing.rec.status != CronRunStatus::Running
-        || existing.lease_until_ms > req.now_ms
-      {
-        return Ok(None);
-      }
-      let next_gen = existing.rec.claim_gen.saturating_add(1);
-      let next_attempt = existing.rec.attempt.saturating_add(1);
-      if job_enabled && job_fire_sec == req.fire_sec {
-        state
-          .due_map
-          .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
-        state.due_map.insert(
-          due_key_of(req.next_fire_sec, req.tenant_id, req.job_id),
-          key,
-        );
-        if let Some(slot_mut) = state.job_map.get_mut(&key) {
-          slot_mut.meta.next_fire_sec = req.next_fire_sec;
+      if existing.job_gen == job_gen {
+        if existing.rec.status != CronRunStatus::Running || existing.lease_until_ms > req.now_ms {
+          return Ok(None);
+        }
+        let next_gen = existing.rec.claim_gen.saturating_add(1);
+        let next_attempt = existing.rec.attempt.saturating_add(1);
+        if job_enabled && job_fire_sec == req.fire_sec {
+          state
+            .due_map
+            .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
+          state.due_map.insert(
+            due_key_of(req.next_fire_sec, req.tenant_id, req.job_id),
+            key,
+          );
+          if let Some(slot_mut) = state.job_map.get_mut(&key) {
+            slot_mut.meta.next_fire_sec = req.next_fire_sec;
+            slot_mut.owner_epoch = req.owner_epoch.get();
+          }
+        } else if let Some(slot_mut) = state.job_map.get_mut(&key) {
           slot_mut.owner_epoch = req.owner_epoch.get();
         }
-      } else if let Some(slot_mut) = state.job_map.get_mut(&key) {
-        slot_mut.owner_epoch = req.owner_epoch.get();
-      }
-      let old_lease_ms = state
-        .run_map
-        .get_mut(&key)
-        .and_then(|tree| tree.get_mut(&req.fire_sec))
-        .map(|run_slot| {
-          let prev = run_slot.lease_until_ms;
-          run_slot.rec.claim_gen = next_gen;
-          run_slot.rec.attempt = next_attempt;
-          run_slot.rec.node_id = req.owner_node;
-          run_slot.lease_until_ms = lease_until_ms;
-          prev
-        });
-      if let Some(prev_ms) = old_lease_ms {
-        state.running_lease_map.remove(&(
-          prev_ms,
+        let old_lease_ms = state
+          .run_map
+          .get_mut(&key)
+          .and_then(|tree| tree.get_mut(&req.fire_sec))
+          .map(|run_slot| {
+            let prev = run_slot.lease_until_ms;
+            run_slot.rec.claim_gen = next_gen;
+            run_slot.rec.attempt = next_attempt;
+            run_slot.rec.node_id = req.owner_node;
+            run_slot.lease_until_ms = lease_until_ms;
+            prev
+          });
+        if let Some(prev_ms) = old_lease_ms {
+          state.running_lease_map.remove(&(
+            prev_ms,
+            req.tenant_id.get(),
+            req.job_id.get(),
+            req.fire_sec,
+          ));
+        }
+        state.running_lease_map.insert((
+          lease_until_ms,
           req.tenant_id.get(),
           req.job_id.get(),
           req.fire_sec,
         ));
+        return Ok(Some(CronClaim {
+          tenant_id: req.tenant_id,
+          job_id: req.job_id,
+          fire_sec: req.fire_sec,
+          owner_node: req.owner_node,
+          owner_epoch: req.owner_epoch,
+          claim_gen: next_gen,
+          attempt: next_attempt,
+        }));
       }
-      state.running_lease_map.insert((
-        lease_until_ms,
-        req.tenant_id.get(),
-        req.job_id.get(),
-        req.fire_sec,
-      ));
-      return Ok(Some(CronClaim {
-        tenant_id: req.tenant_id,
-        job_id: req.job_id,
-        fire_sec: req.fire_sec,
-        owner_node: req.owner_node,
-        owner_epoch: req.owner_epoch,
-        claim_gen: next_gen,
-        attempt: next_attempt,
-      }));
+      orphan_prev = Some((existing.lease_until_ms, existing.rec.claim_gen));
     }
 
     if !job_enabled || job_fire_sec != req.fire_sec {
       return Ok(None);
     }
+    if let Some((old_lease_ms, _)) = orphan_prev
+      && old_lease_ms > 0
+    {
+      state.running_lease_map.remove(&(
+        old_lease_ms,
+        req.tenant_id.get(),
+        req.job_id.get(),
+        req.fire_sec,
+      ));
+    }
+    let claim_gen = orphan_prev.map_or(1, |(_, prev_gen)| prev_gen.saturating_add(1));
     state
       .due_map
       .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
@@ -451,7 +468,7 @@ impl CronStore for MockCronStore {
       status: CronRunStatus::Running,
       attempt: 1,
       node_id: req.owner_node,
-      claim_gen: 1,
+      claim_gen,
       err_msg: None,
     };
     state.run_map.entry(key).or_default().insert(
@@ -474,7 +491,7 @@ impl CronStore for MockCronStore {
       fire_sec: req.fire_sec,
       owner_node: req.owner_node,
       owner_epoch: req.owner_epoch,
-      claim_gen: 1,
+      claim_gen,
       attempt: 1,
     }))
   }

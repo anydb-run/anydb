@@ -9,7 +9,15 @@ use std::rc::Rc;
 
 use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
-#[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
 use anydb_spi_obj::ObjStore;
 use anydb_spi_proto::ServerModuleSet;
 use anydb_spi_type::EngineId;
@@ -17,9 +25,9 @@ use hio_conn::CoreStat as ServerStat;
 use sd_reload::DrainGate;
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::service::{self, PreloadedServices, PreloadedSpawnOpt};
-#[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::error::Error;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service::{self, PreloadedServices, PreloadedSpawnOpt};
 use crate::{
   config::DaemonCfg,
   error::Result,
@@ -89,8 +97,19 @@ pub trait ModuleListener {
   ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a;
 
   /// Binds the module listeners of one worker core with an explicit object backend (`IF49`).
-  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
-  fn spawn_li_with_obj<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  fn spawn_li_with_obj<
+    'a,
+    B: KvStore + CdcSource + Clone + 'static,
+    O: ObjStore + Clone + 'static,
+  >(
     &'a self,
     ctx: ModuleCoreCtx<'a, B>,
     obj: Option<O>,
@@ -178,8 +197,20 @@ impl RealModuleListener {
     }
   }
 
-  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
-  pub(crate) async fn spawn_li_with_obj_gated<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  pub(crate) async fn spawn_li_with_obj_gated<
+    'a,
+    B: KvStore + CdcSource + Clone + 'static,
+    O: ObjStore + Clone + 'static,
+  >(
     &'a self,
     ctx: ModuleCoreCtx<'a, B>,
     obj: Option<O>,
@@ -192,7 +223,12 @@ impl RealModuleListener {
         ctx.backend.clone(),
         obj,
         ctx.stop,
-        PreloadedSpawnOpt { preloaded: &pre, enable_dns: self.mask.dns, enable_mail: self.mask.mail, gate: drain_gate },
+        PreloadedSpawnOpt {
+          preloaded: &pre,
+          enable_dns: self.mask.dns,
+          enable_mail: self.mask.mail,
+          gate: drain_gate,
+        },
       )
     }
     #[cfg(all(feature = "dns", not(feature = "mail_send")))]
@@ -202,7 +238,12 @@ impl RealModuleListener {
       service::spawn_core_services_preloaded(
         ctx.backend.clone(),
         ctx.stop,
-        PreloadedSpawnOpt { preloaded: &pre, enable_dns: self.mask.dns, enable_mail: self.mask.mail, gate: drain_gate },
+        PreloadedSpawnOpt {
+          preloaded: &pre,
+          enable_dns: self.mask.dns,
+          enable_mail: self.mask.mail,
+          gate: drain_gate,
+        },
       )
     }
     #[cfg(not(any(feature = "dns", feature = "mail_send")))]
@@ -221,8 +262,19 @@ impl ModuleListener for RealModuleListener {
     self.spawn_li_gated(ctx, None).await
   }
 
-  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
-  async fn spawn_li_with_obj<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  async fn spawn_li_with_obj<
+    'a,
+    B: KvStore + CdcSource + Clone + 'static,
+    O: ObjStore + Clone + 'static,
+  >(
     &'a self,
     ctx: ModuleCoreCtx<'a, B>,
     obj: Option<O>,
@@ -243,7 +295,11 @@ pub(crate) struct CoreModuleListener {
 #[cfg(feature = "role-sql")]
 impl CoreModuleListener {
   pub(crate) fn new(inner: RealModuleListener) -> Self {
-    Self { inner, drain_gate: None, bound_flag: None }
+    Self {
+      inner,
+      drain_gate: None,
+      bound_flag: None,
+    }
   }
   pub(crate) fn with_drain_gate(mut self, gate: DrainGate) -> Self {
     self.drain_gate = Some(gate);
@@ -266,18 +322,35 @@ impl ModuleListener for CoreModuleListener {
     &'a self,
     ctx: ModuleCoreCtx<'a, B>,
   ) -> Result<Vec<ListenerHandle>> {
-    let out = self.inner.spawn_li_gated(ctx, self.drain_gate.as_ref()).await?;
+    let out = self
+      .inner
+      .spawn_li_gated(ctx, self.drain_gate.as_ref())
+      .await?;
     self.mark_bound();
     Ok(out)
   }
 
-  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
-  async fn spawn_li_with_obj<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  async fn spawn_li_with_obj<
+    'a,
+    B: KvStore + CdcSource + Clone + 'static,
+    O: ObjStore + Clone + 'static,
+  >(
     &'a self,
     ctx: ModuleCoreCtx<'a, B>,
     obj: Option<O>,
   ) -> Result<Vec<ListenerHandle>> {
-    let out = self.inner.spawn_li_with_obj_gated(ctx, obj, self.drain_gate.as_ref()).await?;
+    let out = self
+      .inner
+      .spawn_li_with_obj_gated(ctx, obj, self.drain_gate.as_ref())
+      .await?;
     self.mark_bound();
     Ok(out)
   }

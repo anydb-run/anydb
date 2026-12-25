@@ -26,8 +26,7 @@ pub(crate) struct JobExecOpts<'a> {
 
 #[inline]
 pub(crate) fn now_wall_ms() -> CompactResult<u64> {
-  try_wall_clock_ms()
-    .map_err(|_| CompactErr::Internal("hio runtime wall clock unavailable".into()))
+  try_wall_clock_ms().map_err(|_| CompactErr::Internal("hio runtime wall clock unavailable".into()))
 }
 
 #[inline]

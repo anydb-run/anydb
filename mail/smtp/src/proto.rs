@@ -28,6 +28,8 @@ pub const DEFAULT_SESSION_MAX_BYTE: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_BAD_CMD: u32 = 10;
 /// Default maximum failed `AUTH` attempts within a single submission session.
 pub const DEFAULT_MAX_AUTH_FAIL: u32 = 5;
+/// Default per-failure delay applied before replying to failed `AUTH` attempts.
+pub const DEFAULT_AUTH_FAIL_DELAY: Duration = Duration::from_millis(200);
 /// RFC 5321 maximum command line length including CRLF headroom.
 pub(crate) const MAX_CMD_LINE_BYTE: usize = 4096;
 /// RFC 5321 maximum reply line length.
@@ -81,6 +83,8 @@ pub struct SmtpServerCfg {
   pub max_bad_cmd: u32,
   /// Maximum failed `AUTH` attempts per submission session before `455` close.
   pub max_auth_fail: u32,
+  /// Delay injected on each failed `AUTH` attempt to throttle brute-force retries.
+  pub auth_fail_delay: Duration,
 }
 
 impl SmtpServerCfg {
@@ -99,6 +103,7 @@ impl SmtpServerCfg {
       session_max_byte: DEFAULT_SESSION_MAX_BYTE,
       max_bad_cmd: DEFAULT_MAX_BAD_CMD,
       max_auth_fail: DEFAULT_MAX_AUTH_FAIL,
+      auth_fail_delay: DEFAULT_AUTH_FAIL_DELAY,
     }
   }
 
@@ -611,13 +616,18 @@ pub(crate) fn format_reply_line(code: u16, msg: &str) -> Vec<u8> {
 }
 
 /// Normalizes a callback-supplied 4xx status code into the valid temporary range.
-#[cfg(feature = "recv")]
+#[cfg(any(feature = "recv", feature = "send"))]
 pub(crate) const fn normalize_temp_code(code: u16) -> u16 {
   if code >= 400 && code < 500 { code } else { 450 }
 }
 
 /// Normalizes a callback-supplied 5xx status code into the valid permanent range.
-#[cfg(feature = "recv")]
+#[cfg(any(feature = "recv", feature = "send"))]
 pub(crate) const fn normalize_perm_code(code: u16) -> u16 {
   if code >= 500 && code < 600 { code } else { 550 }
+}
+
+/// Normalizes an SPI delivery failure status code into `[400, 600)`.
+pub(crate) const fn normalize_deliver_err_code(code: u16) -> u16 {
+  if code >= 400 && code < 600 { code } else { 451 }
 }

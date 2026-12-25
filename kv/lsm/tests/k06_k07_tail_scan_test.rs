@@ -116,21 +116,21 @@ async fn k06_tail_out_of_window_filter_falls_back_to_separate_fetch() {
   let obj = CountingObjStore::default();
   let mut cfg = LsmCfg::new(62, Epoch(1));
   cfg.block_size_byte = MIN_BLOCK_SIZE;
-  cfg.memtable_max_byte = 8 * 1024 * 1024;
+  cfg.memtable_max_byte = 32 * 1024 * 1024;
 
   let lsm: LsmEngine<CountingObjStore, PlatDriver, MockHybridCache> =
     LsmEngine::open_with_cache(cfg, obj.clone(), MockHybridCache::default())
       .await
       .unwrap();
 
-  // Force 1 block per key with 120-byte keys so index alone exceeds the 64 KiB tail window,
-  // leaving the filter block before tail_off to trigger the out-of-window fallback fetch.
+  // Populate enough distinct keys so the uncompressed filter exceeds the 64 KiB tail window,
+  // forcing an out-of-window origin range_read fallback after footer discovery.
   let mut target = Vec::new();
-  let pad_val = vec![b'v'; 4200];
-  for i in 0..900_u32 {
+  let pad_val = b"vvvvvvvvvvvv".to_vec();
+  for i in 0..55_000_u32 {
     let salt = i.wrapping_mul(2_654_435_761);
-    let k = format!("{salt:08x}-{i:06}-{}", "k".repeat(100)).into_bytes();
-    if i == 500 {
+    let k = format!("{salt:08x}-{i:06}-key").into_bytes();
+    if i == 30_000 {
       target = k.clone();
     }
     lsm.put(k, pad_val.clone()).await.unwrap();
@@ -148,7 +148,7 @@ async fn k06_tail_out_of_window_filter_falls_back_to_separate_fetch() {
     "out-of-window section must fall back to separate origin fetch, got {reads:?}"
   );
 
-  let missing = format!("{:08x}-{:06}-{}", 0_u32, 999999, "k".repeat(100));
+  let missing = format!("{:08x}-{:06}-key", 0_u32, 999_999);
   assert_eq!(lsm.get(missing.as_bytes()).await.unwrap(), None);
 }
 
@@ -271,7 +271,7 @@ async fn k07_streaming_scan_skips_unopened_ssts_and_caps_lookahead() {
       lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
     }
     let meta = lsm.flush().await.unwrap().unwrap();
-    sst_keys.push(meta.obj_key);
+    sst_keys.push(meta.sst_obj_key(72));
   }
 
   // Forward scan with limit=5 should stop after SST #1 and never open SST #3..#6.
@@ -324,7 +324,7 @@ async fn k07_streaming_scan_skips_unopened_ssts_and_caps_lookahead() {
       lsm_rev.put(k.into_bytes(), v.into_bytes()).await.unwrap();
     }
     let meta = lsm_rev.flush().await.unwrap().unwrap();
-    rev_sst_keys.push(meta.obj_key);
+    rev_sst_keys.push(meta.sst_obj_key(73));
   }
 
   obj_rev.clear_reads();

@@ -234,7 +234,7 @@ fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
 fn handle_key(spec: &KvHnsw, node: u64) -> Result<Vec<u8>, Error> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
-  key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  key.extend_from_slice(&node.to_be_bytes());
   Ok(key)
 }
 

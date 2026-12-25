@@ -24,13 +24,13 @@ fn spec(index_id: u64) -> KvHnsw {
 
 #[test]
 fn decode_adjacency_rejects_non_canonical_varint_and_duplicate_delta() -> TestResult {
-  // Version 2, count 1, value 0 encoded redundantly as [0x80, 0x00].
-  let redundant_varint = [2_u8, 1, 0x80, 0x00];
+  // Flags 0, 1 layer, offset 3, count 1, value 0 encoded redundantly as [0x80, 0x00].
+  let redundant_varint = [0_u8, 1, 3, 0, 1, 0x80, 0x00];
   let err = decode_adjacency(&redundant_varint).expect_err("redundant varint must fail");
   assert!(matches!(err, Error::Tuple(TupleError::VarInt)));
 
-  // Version 2, count 2, first node 5, second delta 0 (duplicate neighbor).
-  let duplicate_neighbor = [2_u8, 2, 5, 0];
+  // Flags 0, 1 layer, offset 3, count 2, first node 5, second delta 0 (duplicate neighbor).
+  let duplicate_neighbor = [0_u8, 1, 3, 0, 2, 5, 0];
   let err = decode_adjacency(&duplicate_neighbor).expect_err("delta == 0 must fail");
   assert!(matches!(err, Error::CorruptEntry(_)));
 
@@ -52,7 +52,7 @@ fn node_of_rejects_trailing_bytes_on_delta_key() -> TestResult {
 
     let mut bad_key = spec.base_prefix()?;
     bad_key.push(DELTA_TAG);
-    bad_key.extend_from_slice(&KvHnsw::scatter(1).to_be_bytes());
+    bad_key.extend_from_slice(&1_u64.to_be_bytes());
     bad_key.push(0xAA);
     commit_mutation_li(&kv, vec![CatalogMutation::put(&bad_key, &[1])], budget).await?;
 

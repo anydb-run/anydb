@@ -12,7 +12,7 @@ mod mailbox;
 mod router;
 
 #[cfg(feature = "role-kv")]
-pub use dispatch::{CoreKvCmd, CoreRelCmd, NodeCoreKvDispatch};
+pub use dispatch::{CoreKvCmd, CoreRelCmd, NodeCoreKvDispatch, NodeShardMgr};
 #[cfg(feature = "role-kv")]
 pub(super) use {
   auth::{KvMeshCmd, NodeLeaseAuthority, RpcWitnessLeaseAuthority, spawn_kv_mesh_actor},

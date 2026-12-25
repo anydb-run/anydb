@@ -48,6 +48,11 @@ impl<B: KvStore> SqlTxn<B> {
   pub fn stmt_read_ts(&self) -> u64 {
     self.stmt_ts.unwrap_or_else(|| self.start_ts())
   }
+  /// Whether a statement snapshot is currently pinned on this transaction.
+  #[inline]
+  pub const fn has_stmt_snapshot(&self) -> bool {
+    self.stmt_ts.is_some()
+  }
   /// Pins the snapshot of an autocommit statement to its transaction start.
   pub fn pin_autocommit_snapshot(&mut self) -> Result<()> {
     if !self.isolation.is_read_committed() {

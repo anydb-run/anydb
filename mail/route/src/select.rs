@@ -173,6 +173,21 @@ impl SourceRouter {
     });
   }
 
+  fn seed_persisted_warmup(&mut self, host_id: u64, persisted_started_ms: Option<u64>) {
+    let Some(started_ms) = persisted_started_ms else {
+      return;
+    };
+    if self.warmup_li.iter().any(|s| s.host_id == host_id) {
+      return;
+    }
+    self.warmup_li.push(HostWarmupState {
+      host_id,
+      warmup_started_ms: started_ms,
+      day_index: started_ms / MS_PER_DAY,
+      sent_today: 0,
+    });
+  }
+
   /// Returns `true` when `host_id` has remaining warm-up budget on `now_ms`.
   #[must_use]
   pub fn allows_warmup(&self, host_id: u64, now_ms: u64) -> bool {
@@ -212,6 +227,9 @@ impl SourceRouter {
     let health_li = plane.list_host_health(req.root).await?;
     let host_ip_li = plane.list_host_ips(req.root).await?;
     let pool_member_li = plane.list_pool_members(req.root, None).await?;
+    for host in &host_ip_li {
+      self.seed_persisted_warmup(host.host_id, host.warmup_started_ms);
+    }
 
     if !req.target_only_v4 {
       let mut eligible: Vec<(&HostIpRecord, [u8; 8])> = host_ip_li
@@ -304,6 +322,19 @@ impl SourceRouter {
         ))
       })
       .collect();
+    for member in &pool_member_li {
+      if member.pool_id == domain.ipv4_pool_id && member.family_u8 == 4 {
+        self.seed_persisted_warmup(member.host_id, member.warmup_started_ms);
+      }
+    }
+    let v4_warm: Vec<V4Candidate> = v4_candidates
+      .iter()
+      .copied()
+      .filter(|(host_id, _, _)| self.allows_warmup(*host_id, req.now_ms))
+      .collect();
+    if !v4_warm.is_empty() {
+      v4_candidates = v4_warm;
+    }
     v4_candidates.sort_by_key(|(host_id, ipv4, _)| (*host_id, *ipv4));
     if !v4_candidates.is_empty() {
       let keys: Vec<(u64, i64)> = v4_candidates
@@ -312,6 +343,7 @@ impl SourceRouter {
         .collect();
       let idx = self.pick_smooth_wrr(2, &keys);
       let (host_id, ipv4, _) = v4_candidates[idx];
+      self.record_warmup_send(host_id, req.now_ms);
       return Ok(SourceChoice::Ipv4 {
         host_id,
         pool_id: domain.ipv4_pool_id,

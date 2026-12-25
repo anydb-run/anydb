@@ -74,23 +74,25 @@ fn verify_cold_block_range_reads(
     .unwrap();
   let index = SstIndexRef::decode_checked(&index_raw).unwrap();
   assert!(
-    index.len() >= 2,
+    index.block_cnt() >= 2,
     "expected multiple blocks for range-read check"
   );
 
-  let mut block_read_ns = Vec::with_capacity(index.len());
-  let mut codecs = Vec::with_capacity(index.len());
+  let mut block_read_ns = Vec::with_capacity(index.block_cnt());
+  let mut codecs = Vec::with_capacity(index.block_cnt());
   let mut reconstructed = Vec::with_capacity(oracle.len());
 
-  for idx in 0..index.len() {
-    let entry = index.get(idx).unwrap();
+  let mut idx_cur = index.cursor();
+  let mut idx = 0_usize;
+  while idx_cur.valid() {
+    let (_, handle) = idx_cur.entry().unwrap();
     let t0 = Instant::now();
     let blk_raw = rt
       .block_on(obj.range_read(
         &key,
         RangeSpec {
-          off: entry.handle.off,
-          len: entry.handle.len,
+          off: handle.off,
+          len: handle.len,
         },
       ))
       .unwrap();
@@ -99,13 +101,17 @@ fn verify_cold_block_range_reads(
     codecs.push(peek_block_codec(&blk_raw).unwrap());
     let blk = DataBlock::decode(&blk_raw).unwrap();
     let rows = blk.entry_li().unwrap();
-    if idx + 1 < index.len() {
+    if idx + 1 < index.block_cnt() {
       let approx_raw: usize = rows.iter().map(|r| r.key.len() + r.val.len()).sum();
       assert!(approx_raw >= expected_block_min_bytes / 2);
     }
     for row in rows {
       assert_eq!(row.kind, EntryKind::Put);
       reconstructed.push((row.key, row.val));
+    }
+    idx += 1;
+    if !idx_cur.advance() {
+      break;
     }
   }
 

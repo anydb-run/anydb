@@ -1,5 +1,6 @@
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use core::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use std::{
   env, fs,
@@ -11,9 +12,16 @@ use std::{
   thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
   time::{SystemTime, UNIX_EPOCH},
 };
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 
 use anydb_spi_type::EngineId;
+#[cfg(all(
+  feature = "role-sql",
+  feature = "role-cron",
+  feature = "role-kv",
+  feature = "role-obj",
+  feature = "role-consensus"
+))]
+use anydb_srv::server::run_topology_until_unpinned;
 #[cfg(not(feature = "worker_workerd"))]
 use anydb_srv::{app::ServerApp, server::run_generic_topology};
 use anydb_srv::{
@@ -22,11 +30,14 @@ use anydb_srv::{
 };
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use anydb_srv::{
-  error::Result as SrvResult, role::ResolvedRoles,
-  server::{admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse}, node_kv::boot_node_kv, run_generic_topology_until_unpinned},
+  error::Result as SrvResult,
+  role::ResolvedRoles,
+  server::{
+    admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
+    node_kv::boot_node_kv,
+    run_generic_topology_until_unpinned,
+  },
 };
-#[cfg(all(feature = "role-sql", feature = "role-cron", feature = "role-kv", feature = "role-obj", feature = "role-consensus"))]
-use anydb_srv::server::run_topology_until_unpinned;
 use clap_args::clap::Command;
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use hio_chan::{CloseHandle, mpmc};
@@ -68,11 +79,7 @@ fn base_cfg_without_dir(roles: Vec<NodeRole>) -> DaemonCfg {
   cfg.node.init_shard_li = Some(vec![0]);
   cfg.node.dns_enabled = Some(false);
   cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = cfg
-    .engine_li
-    .iter_mut()
-    .find(|e| e.kind == EngineId::PG)
-  {
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
     pg.enabled = false;
   }
   cfg
@@ -125,13 +132,16 @@ fn if123_worker_role_requires_kv_and_obj_backends() {
     ..CompiledRoleMask::current()
   };
 
-  let err_no_backends = validate_node_roles(&cfg, mask, &[])
-    .expect_err("worker role without KV and Obj must fail");
-  assert!(err_no_backends.to_string().contains("KV"), "{err_no_backends}");
+  let err_no_backends =
+    validate_node_roles(&cfg, mask, &[]).expect_err("worker role without KV and Obj must fail");
+  assert!(
+    err_no_backends.to_string().contains("KV"),
+    "{err_no_backends}"
+  );
 
   cfg.node.kv_peer_li = vec![free_peer_block()];
-  let err_no_obj = validate_node_roles(&cfg, mask, &[])
-    .expect_err("worker role without Obj backend must fail");
+  let err_no_obj =
+    validate_node_roles(&cfg, mask, &[]).expect_err("worker role without Obj backend must fail");
   assert!(err_no_obj.to_string().contains("Object"), "{err_no_obj}");
 
   cfg.node.obj_peer_li = vec![free_peer_block()];
@@ -141,7 +151,6 @@ fn if123_worker_role_requires_kv_and_obj_backends() {
 
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 mod assembly {
-  use super::*;
   #[cfg(all(feature = "role-sql", feature = "role-cron"))]
   use anydb_cron_sched::KvCronStore;
   use anydb_net::Shutdown;
@@ -155,15 +164,23 @@ mod assembly {
   use anydb_spi_type::TenantId;
   #[cfg(all(feature = "role-sql", feature = "role-cron"))]
   use anydb_spi_type::{JobId, TenantId as CronTenantId};
-  #[cfg(any(feature = "worker_workerd", all(feature = "role-sql", feature = "role-cron")))]
+  #[cfg(any(
+    feature = "worker_workerd",
+    all(feature = "role-sql", feature = "role-cron")
+  ))]
   use anydb_worker_trigger::{KvTriggerOutbox, TriggerErr, TriggerOutbox};
+
+  use super::*;
 
   fn unique_dir(tag: &str) -> PathBuf {
     let seq = free_tcp_port();
     let nonce = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map_or(0, |d| d.as_nanos());
-    let dir = env::temp_dir().join(format!("anydb-if122-123-{tag}-{}-{nonce}-{seq}", process::id()));
+    let dir = env::temp_dir().join(format!(
+      "anydb-if122-123-{tag}-{}-{nonce}-{seq}",
+      process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -180,7 +197,11 @@ mod assembly {
   fn send_uds_init(sock: &Path, h: &JoinHandle<SrvResult<()>>) {
     let mut stream = None;
     for _ in 0..200 {
-      assert!(!h.is_finished(), "node thread exited early before creating admin UDS {}", sock.display());
+      assert!(
+        !h.is_finished(),
+        "node thread exited early before creating admin UDS {}",
+        sock.display()
+      );
       if let Ok(conn) = UnixStream::connect(sock) {
         stream = Some(conn);
         break;
@@ -194,7 +215,9 @@ mod assembly {
     let mut writer = conn.try_clone().expect("clone uds");
     let mut reader = BufReader::new(conn);
     let mut challenge_line = String::new();
-    reader.read_line(&mut challenge_line).expect("read challenge");
+    reader
+      .read_line(&mut challenge_line)
+      .expect("read challenge");
     let _challenge: AdminUdsChallenge =
       sonic_rs::from_str(challenge_line.trim()).expect("decode challenge");
     let req = AdminUdsRequest::Init {
@@ -248,7 +271,11 @@ mod assembly {
     let peer_base = cfg.node.peer_listen.expect("peer_listen");
     let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
     let admin = cfg.admin_listen;
-    let sock_path = PathBuf::from(format!("/tmp/anydb-if122-{}-{}.sock", process::id(), admin.port()));
+    let sock_path = PathBuf::from(format!(
+      "/tmp/anydb-if122-{}-{}.sock",
+      process::id(),
+      admin.port()
+    ));
     let _ = fs::remove_file(&sock_path);
     cfg.admin_uds = Some(sock_path.clone());
     let (stop_tx, stop_rx) = mpmc::null_async();
@@ -268,7 +295,10 @@ mod assembly {
       body.len()
     );
     let resp = http_req(admin, &req).expect("deploy http");
-    assert!(resp.starts_with("HTTP/1.1 200 OK") && resp.contains("\"ok\":true"), "{resp}");
+    assert!(
+      resp.starts_with("HTTP/1.1 200 OK") && resp.contains("\"ok\":true"),
+      "{resp}"
+    );
     resp
   }
 
@@ -283,8 +313,16 @@ mod assembly {
       let triple = (first << 16) | (second << 8) | third;
       out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
       out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-      out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-      out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+      out.push(if chunk.len() > 1 {
+        TABLE[((triple >> 6) & 0x3f) as usize] as char
+      } else {
+        '='
+      });
+      out.push(if chunk.len() > 2 {
+        TABLE[(triple & 0x3f) as usize] as char
+      } else {
+        '='
+      });
     }
     out
   }
@@ -337,7 +375,10 @@ mod assembly {
     cli_cfg.engine.data_dir = None;
     cli_cfg.node.peer_listen = None;
     cli_cfg.node.kv_peer_li = vec![kv_addr];
-    let cli_roles = ResolvedRoles { cron: true, ..ResolvedRoles::default() };
+    let cli_roles = ResolvedRoles {
+      cron: true,
+      ..ResolvedRoles::default()
+    };
 
     let job_ok = JobId::new(101).unwrap();
     let job_bad = JobId::new(102).unwrap();
@@ -346,10 +387,15 @@ mod assembly {
     // 1. SQL + Cron node (no worker role) claims due WorkerFn once, writes outbox, and marks DbCmd Failed.
     hio::Runtime::new().expect("rt seed").block_on(async {
       let stop = Shutdown::new();
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop)
+        .await
+        .expect("kv");
       let kv = kv_opt.expect("kv");
       let cron_store = KvCronStore::new(kv);
-      let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+      let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
       cron_store
         .upsert_job(CronJobMeta {
           job_id: job_ok,
@@ -357,7 +403,10 @@ mod assembly {
           name: Box::from("if122-sql-cron-ok"),
           expr: Box::from("* * * * *"),
           tz_offset_sec: 0,
-          action: CronAction::WorkerFn { target: Box::from("ops/__scheduled"), payload: b"if122-sql-payload".to_vec() },
+          action: CronAction::WorkerFn {
+            target: Box::from("ops/__scheduled"),
+            payload: b"if122-sql-payload".to_vec(),
+          },
           enabled: true,
           next_fire_sec: now_sec.saturating_sub(60),
         })
@@ -370,14 +419,19 @@ mod assembly {
           name: Box::from("if122-sql-cron-bad"),
           expr: Box::from("* * * * *"),
           tz_offset_sec: 0,
-          action: CronAction::DbCmd { db_name: Box::from("postgres"), cmd: Box::from("SELECT 1") },
+          action: CronAction::DbCmd {
+            db_name: Box::from("postgres"),
+            cmd: Box::from("SELECT 1"),
+          },
           enabled: true,
           next_fire_sec: now_sec.saturating_sub(60),
         })
         .await
         .expect("upsert bad job");
       stop.trigger();
-      for h in kv_hs { let _ = h.await; }
+      for h in kv_hs {
+        let _ = h.await;
+      }
     });
 
     let sql_dir = unique_dir("if122_sql_cron");
@@ -390,7 +444,11 @@ mod assembly {
     sql_cfg.node.peer_listen = None;
     sql_cfg.node.kv_peer_li = vec![kv_addr];
     sql_cfg.engine.plain_listen = Some(pg_listen);
-    if let Some(pg) = sql_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    if let Some(pg) = sql_cfg
+      .engine_li
+      .iter_mut()
+      .find(|e| e.kind == EngineId::PG)
+    {
       pg.enabled = true;
       pg.plain_listen = pg_listen;
     }
@@ -400,23 +458,34 @@ mod assembly {
       .spawn(move || run_topology_until_unpinned(sql_cfg, sql_rx))
       .expect("spawn sql+cron");
     wait_healthz(sql_admin);
-    assert!(TcpStream::connect(pg_listen).is_ok(), "PG listener must be active on sql+cron node");
+    assert!(
+      TcpStream::connect(pg_listen).is_ok(),
+      "PG listener must be active on sql+cron node"
+    );
 
     hio::Runtime::new().expect("rt sample").block_on(async {
       let stop = Shutdown::new();
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop)
+        .await
+        .expect("kv");
       let kv = kv_opt.expect("kv");
       let cron_store = KvCronStore::new(kv.clone());
       let outbox = KvTriggerOutbox::new(kv);
       let mut done = false;
       for _ in 0..80 {
-        let ok_runs = match cron_store.list_run(CronTenantId::ROOT, job_ok, None, 10).await {
+        let ok_runs = match cron_store
+          .list_run(CronTenantId::ROOT, job_ok, None, 10)
+          .await
+        {
           Ok(r) => r,
           Err(CronErr::KeyLocked) => continue,
           Err(CronErr::Store(m)) if is_transient_lock_err(&m) => continue,
           Err(e) => panic!("list_run ok err: {e}"),
         };
-        let bad_runs = match cron_store.list_run(CronTenantId::ROOT, job_bad, None, 10).await {
+        let bad_runs = match cron_store
+          .list_run(CronTenantId::ROOT, job_bad, None, 10)
+          .await
+        {
           Ok(r) => r,
           Err(CronErr::KeyLocked) => continue,
           Err(CronErr::Store(m)) if is_transient_lock_err(&m) => continue,
@@ -427,18 +496,29 @@ mod assembly {
           Err(TriggerErr::Store(m)) if is_transient_lock_err(&m) => continue,
           Err(e) => panic!("poll_ready err: {e}"),
         };
+        let out_matched = out_items
+          .iter()
+          .any(|it| it.event.payload == b"if122-sql-payload");
         if ok_runs.iter().any(|r| r.status == CronRunStatus::Succeeded)
           && bad_runs.iter().any(|r| r.status == CronRunStatus::Failed)
-          && out_items.iter().any(|it| it.event.payload == b"if122-sql-payload")
+          && out_matched
         {
           done = true;
           break;
         }
+        if !out_matched {
+          outbox.refresh_tenants();
+        }
         hio_exec::sleep(Duration::from_millis(50)).await;
       }
-      assert!(done, "sql+cron node must claim WorkerFn once into outbox and mark unexecutable DbCmd failed");
+      assert!(
+        done,
+        "sql+cron node must claim WorkerFn once into outbox and mark unexecutable DbCmd failed"
+      );
       stop.trigger();
-      for h in kv_hs { let _ = h.await; }
+      for h in kv_hs {
+        let _ = h.await;
+      }
     });
 
     drop(sql_stop);
@@ -447,24 +527,53 @@ mod assembly {
     // Verify exact single run & single outbox delivery after background node drained.
     hio::Runtime::new().expect("rt verify").block_on(async {
       let stop = Shutdown::new();
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop)
+        .await
+        .expect("kv");
       let kv = kv_opt.expect("kv");
       let cron_store = KvCronStore::new(kv.clone());
-      let ok_runs = cron_store.list_run(CronTenantId::ROOT, job_ok, None, 10).await.expect("ok runs");
-      assert_eq!(ok_runs.len(), 1, "expected exactly 1 run for due job: {ok_runs:?}");
+      let ok_runs = cron_store
+        .list_run(CronTenantId::ROOT, job_ok, None, 10)
+        .await
+        .expect("ok runs");
+      assert_eq!(
+        ok_runs.len(),
+        1,
+        "expected exactly 1 run for due job: {ok_runs:?}"
+      );
       assert_eq!(ok_runs[0].status, CronRunStatus::Succeeded);
 
-      let bad_runs = cron_store.list_run(CronTenantId::ROOT, job_bad, None, 10).await.expect("bad runs");
-      assert_eq!(bad_runs.len(), 1, "expected 1 run for bad job: {bad_runs:?}");
+      let bad_runs = cron_store
+        .list_run(CronTenantId::ROOT, job_bad, None, 10)
+        .await
+        .expect("bad runs");
+      assert_eq!(
+        bad_runs.len(),
+        1,
+        "expected 1 run for bad job: {bad_runs:?}"
+      );
       assert_eq!(bad_runs[0].status, CronRunStatus::Failed);
 
-      let items = KvTriggerOutbox::new(kv).poll_ready(u64::MAX, 10).await.expect("outbox");
-      let matched: Vec<_> = items.iter().filter(|it| it.event.payload == b"if122-sql-payload").collect();
-      assert_eq!(matched.len(), 1, "expected exactly 1 outbox item: {matched:?}");
+      let items = KvTriggerOutbox::new(kv)
+        .poll_ready(u64::MAX, 10)
+        .await
+        .expect("outbox");
+      let matched: Vec<_> = items
+        .iter()
+        .filter(|it| it.event.payload == b"if122-sql-payload")
+        .collect();
+      assert_eq!(
+        matched.len(),
+        1,
+        "expected exactly 1 outbox item: {matched:?}"
+      );
       assert_eq!(matched[0].event.source_path.as_ref(), "cron/schedule");
 
       // 2. SQL without Cron role must perform 0 cron polls.
-      let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+      let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
       cron_store
         .upsert_job(CronJobMeta {
           job_id: job_idle,
@@ -472,14 +581,19 @@ mod assembly {
           name: Box::from("if122-sql-no-cron"),
           expr: Box::from("* * * * *"),
           tz_offset_sec: 0,
-          action: CronAction::WorkerFn { target: Box::from("ops/__scheduled"), payload: b"idle".to_vec() },
+          action: CronAction::WorkerFn {
+            target: Box::from("ops/__scheduled"),
+            payload: b"idle".to_vec(),
+          },
           enabled: true,
           next_fire_sec: now_sec.saturating_sub(60),
         })
         .await
         .expect("upsert idle job");
       stop.trigger();
-      for h in kv_hs { let _ = h.await; }
+      for h in kv_hs {
+        let _ = h.await;
+      }
     });
 
     let nocron_dir = unique_dir("if122_sql_nocron");
@@ -490,7 +604,11 @@ mod assembly {
     nocron_cfg.node.peer_listen = None;
     nocron_cfg.node.kv_peer_li = vec![kv_addr];
     nocron_cfg.engine.plain_listen = Some(nocron_pg);
-    if let Some(pg) = nocron_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    if let Some(pg) = nocron_cfg
+      .engine_li
+      .iter_mut()
+      .find(|e| e.kind == EngineId::PG)
+    {
       pg.enabled = true;
       pg.plain_listen = nocron_pg;
     }
@@ -504,15 +622,27 @@ mod assembly {
     drop(nc_stop);
     nc_h.join().unwrap().unwrap();
 
-    hio::Runtime::new().expect("rt verify nocron").block_on(async {
-      let stop = Shutdown::new();
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
-      let kv = kv_opt.expect("kv");
-      let runs = KvCronStore::new(kv).list_run(CronTenantId::ROOT, job_idle, None, 10).await.expect("list idle");
-      assert!(runs.is_empty(), "sql without cron role must not poll cron jobs: {runs:?}");
-      stop.trigger();
-      for h in kv_hs { let _ = h.await; }
-    });
+    hio::Runtime::new()
+      .expect("rt verify nocron")
+      .block_on(async {
+        let stop = Shutdown::new();
+        let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop)
+          .await
+          .expect("kv");
+        let kv = kv_opt.expect("kv");
+        let runs = KvCronStore::new(kv)
+          .list_run(CronTenantId::ROOT, job_idle, None, 10)
+          .await
+          .expect("list idle");
+        assert!(
+          runs.is_empty(),
+          "sql without cron role must not poll cron jobs: {runs:?}"
+        );
+        stop.trigger();
+        for h in kv_hs {
+          let _ = h.await;
+        }
+      });
 
     drop(st_stop);
     st_h.join().unwrap().unwrap();
@@ -547,7 +677,10 @@ mod assembly {
       .spawn(move || run_generic_topology_until_unpinned(w_cfg, w_rx))
       .expect("spawn pure worker");
     wait_healthz(w_admin);
-    assert!(TcpStream::connect(unused_pg).is_err(), "pure worker node must open 0 PG listeners");
+    assert!(
+      TcpStream::connect(unused_pg).is_err(),
+      "pure worker node must open 0 PG listeners"
+    );
 
     let deploy_resp = deploy_worker_http(w_admin, &worker_bundle_json(7, "[]"));
     assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
@@ -559,14 +692,24 @@ mod assembly {
     cli_cfg.node.peer_listen = None;
     cli_cfg.node.kv_peer_li = vec![kv_addr];
     cli_cfg.node.obj_peer_li = vec![obj_addr];
-    cli_cfg.node.s3_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()));
-    let cli_roles = ResolvedRoles { s3: true, ..ResolvedRoles::default() };
+    cli_cfg.node.s3_listen = Some(SocketAddr::new(
+      IpAddr::V4(Ipv4Addr::LOCALHOST),
+      free_tcp_port(),
+    ));
+    let cli_roles = ResolvedRoles {
+      s3: true,
+      ..ResolvedRoles::default()
+    };
 
     hio::Runtime::new().expect("rt trigger").block_on(async {
       let stop = Shutdown::new();
-      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop).await.expect("obj");
+      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+        .await
+        .expect("obj");
       let obj = obj_opt.expect("obj store");
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 91, 0, Some(obj.clone()), &stop).await.expect("kv");
+      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 91, 0, Some(obj.clone()), &stop)
+        .await
+        .expect("kv");
       let kv = kv_opt.expect("kv");
 
       let t7 = TenantId::new(7).unwrap();
@@ -608,20 +751,33 @@ mod assembly {
       let key = ObjKey::parse("tenant/7/certs/pure.txt").unwrap();
       let mut executed = false;
       for _ in 0..80 {
-        if let Ok(data) = obj.get(&key).await && data.data == b"worker-ok:v1" {
+        if let Ok(data) = obj.get(&key).await
+          && data.data == b"worker-ok:v1"
+        {
           executed = true;
           break;
         }
         hio_exec::sleep(Duration::from_millis(50)).await;
       }
-      assert!(executed, "pure role-worker without role-sql must execute JS worker bundle");
+      assert!(
+        executed,
+        "pure role-worker without role-sql must execute JS worker bundle"
+      );
       stop.trigger();
-      for h in kv_hs { let _ = h.await; }
+      for h in kv_hs {
+        let _ = h.await;
+      }
     });
 
     drop(w_stop);
     w_h.join().unwrap().unwrap();
-    assert!(http_req(w_admin, "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").is_err());
+    assert!(
+      http_req(
+        w_admin,
+        "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+      )
+      .is_err()
+    );
 
     drop(st_stop);
     st_h.join().unwrap().unwrap();
@@ -630,7 +786,11 @@ mod assembly {
     }
   }
 
-  #[cfg(all(feature = "worker_workerd", feature = "role-sql", feature = "role-cron"))]
+  #[cfg(all(
+    feature = "worker_workerd",
+    feature = "role-sql",
+    feature = "role-cron"
+  ))]
   #[test]
   fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() {
     use anydb_spi_obj::{ObjKey, ObjStore};
@@ -641,7 +801,10 @@ mod assembly {
 
     let sql_dir = unique_dir("if122_coloc_sql");
     let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port());
-    let mut cfg = node_cfg(&sql_dir, vec![NodeRole::Sql, NodeRole::Cron, NodeRole::Worker]);
+    let mut cfg = node_cfg(
+      &sql_dir,
+      vec![NodeRole::Sql, NodeRole::Cron, NodeRole::Worker],
+    );
     cfg.engine.node_id = Some(90);
     cfg.engine.data_dir = None;
     cfg.engine.worker_core_cnt = 2;
@@ -670,19 +833,32 @@ mod assembly {
     cli_cfg.node.peer_listen = None;
     cli_cfg.node.kv_peer_li = vec![kv_addr];
     cli_cfg.node.obj_peer_li = vec![obj_addr];
-    cli_cfg.node.s3_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()));
-    let cli_roles = ResolvedRoles { s3: true, ..ResolvedRoles::default() };
+    cli_cfg.node.s3_listen = Some(SocketAddr::new(
+      IpAddr::V4(Ipv4Addr::LOCALHOST),
+      free_tcp_port(),
+    ));
+    let cli_roles = ResolvedRoles {
+      s3: true,
+      ..ResolvedRoles::default()
+    };
     let job_coloc = JobId::new(201).unwrap();
     let tid7 = CronTenantId::new(7).unwrap();
 
     hio::Runtime::new().expect("rt check").block_on(async {
       let stop = Shutdown::new();
-      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop).await.expect("obj");
+      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+        .await
+        .expect("obj");
       let obj = obj_opt.expect("obj");
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 89, 0, Some(obj.clone()), &stop).await.expect("kv");
+      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 89, 0, Some(obj.clone()), &stop)
+        .await
+        .expect("kv");
       let kv = kv_opt.expect("kv");
       let cron_store = KvCronStore::new(kv);
-      let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+      let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
       cron_store
         .upsert_job(CronJobMeta {
           job_id: job_coloc,
@@ -690,7 +866,10 @@ mod assembly {
           name: Box::from("if122-coloc-job"),
           expr: Box::from("* * * * *"),
           tz_offset_sec: 0,
-          action: CronAction::WorkerFn { target: Box::from("ops/__scheduled"), payload: Vec::new() },
+          action: CronAction::WorkerFn {
+            target: Box::from("ops/__scheduled"),
+            payload: Vec::new(),
+          },
           enabled: true,
           next_fire_sec: now_sec.saturating_sub(60),
         })
@@ -700,18 +879,32 @@ mod assembly {
       let key = ObjKey::parse("tenant/7/certs/sched.txt").unwrap();
       let mut ran = false;
       for _ in 0..80 {
-        if let Ok(data) = obj.get(&key).await && data.data == b"cron-ok" {
+        if let Ok(data) = obj.get(&key).await
+          && data.data == b"cron-ok"
+        {
           ran = true;
           break;
         }
         hio_exec::sleep(Duration::from_millis(50)).await;
       }
-      assert!(ran, "colocated sql+cron+worker must execute scheduled handler");
-      let runs = cron_store.list_run(tid7, job_coloc, None, 10).await.expect("list coloc runs");
-      assert_eq!(runs.len(), 1, "expected exactly 1 run on multi-core colocated node: {runs:?}");
+      assert!(
+        ran,
+        "colocated sql+cron+worker must execute scheduled handler"
+      );
+      let runs = cron_store
+        .list_run(tid7, job_coloc, None, 10)
+        .await
+        .expect("list coloc runs");
+      assert_eq!(
+        runs.len(),
+        1,
+        "expected exactly 1 run on multi-core colocated node: {runs:?}"
+      );
       assert_eq!(runs[0].status, CronRunStatus::Succeeded);
       stop.trigger();
-      for kh in kv_hs { let _ = kh.await; }
+      for kh in kv_hs {
+        let _ = kh.await;
+      }
     });
 
     drop(stop_tx);
@@ -728,12 +921,26 @@ mod assembly {
 #[test]
 fn if122_pure_consensus_mounts_witness_http_status() {
   use core::time::Duration;
-  use std::{env, fs, io::{Read, Write}, net::{Shutdown as StdShutdown, TcpStream}, process, thread::{Builder as ThreadBuilder, sleep as std_sleep}, time::{SystemTime, UNIX_EPOCH}};
+  use std::{
+    env, fs,
+    io::{Read, Write},
+    net::{Shutdown as StdShutdown, TcpStream},
+    process,
+    thread::{Builder as ThreadBuilder, sleep as std_sleep},
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
   use anydb_srv::server::run_generic_topology_until_unpinned;
   use hio_chan::mpmc;
 
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-pure-cons-{}-{nonce}-{}", process::id(), free_tcp_port()));
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!(
+    "anydb-pure-cons-{}-{nonce}-{}",
+    process::id(),
+    free_tcp_port()
+  ));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
   let mut cfg = base_cfg_without_dir(vec![NodeRole::Consensus]);
@@ -742,23 +949,35 @@ fn if122_pure_consensus_mounts_witness_http_status() {
   cfg.node.peer_listen = Some(free_peer_block());
   let admin = cfg.admin_listen;
   let (stop_tx, stop_rx) = mpmc::null_async();
-  let h = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx)).expect("spawn");
+  let h = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
+    .expect("spawn");
   let mut body = String::new();
   for _ in 0..120 {
     assert!(!h.is_finished(), "pure consensus node exited early");
     if let Ok(mut s) = TcpStream::connect(admin) {
       let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-      let _ = s.write_all(format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n").as_bytes());
+      let _ = s.write_all(
+        format!(
+          "GET /api/v1/witness/status HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+      );
       let _ = s.shutdown(StdShutdown::Write);
       let mut out = String::new();
       if s.read_to_string(&mut out).is_ok() && !out.is_empty() {
         body = out;
-        if body.starts_with("HTTP/1.1 200") { break; }
+        if body.starts_with("HTTP/1.1 200") {
+          break;
+        }
       }
     }
     std_sleep(Duration::from_millis(40));
   }
-  assert!(body.starts_with("HTTP/1.1 200"), "pure role-consensus /api/v1/witness/status failed: {body}");
+  assert!(
+    body.starts_with("HTTP/1.1 200"),
+    "pure role-consensus /api/v1/witness/status failed: {body}"
+  );
   drop(stop_tx);
   h.join().unwrap().unwrap();
   let _ = fs::remove_dir_all(&dir);
@@ -768,6 +987,7 @@ fn if122_pure_consensus_mounts_witness_http_status() {
 #[test]
 fn if185_cache_budget_probes_once_in_startup_plan_and_caps_total() {
   use core::cell::Cell;
+
   use anydb_srv::server::node_kv::{KvNodeMesh, plan_cache_budget};
 
   const MIB: usize = 1024 * 1024;
@@ -780,8 +1000,14 @@ fn if185_cache_budget_probes_once_in_startup_plan_and_caps_total() {
       probe_cnt.set(probe_cnt.get() + 1);
       Some(4 * GIB)
     });
-    assert_eq!(probe_cnt.get(), 1, "planning must probe memory at most once for {cores} cores");
-    let budget = mesh.cache_budget().expect("4 GiB across selected cores is valid");
+    assert_eq!(
+      probe_cnt.get(),
+      1,
+      "planning must probe memory at most once for {cores} cores"
+    );
+    let budget = mesh
+      .cache_budget()
+      .expect("4 GiB across selected cores is valid");
     let total_dram = budget.dram_cap.saturating_mul(cores);
     assert!(
       total_dram <= usize::try_from(GIB).unwrap(),
@@ -797,7 +1023,10 @@ fn if185_cache_budget_probes_once_in_startup_plan_and_caps_total() {
   // Insufficient total memory for 64 cores returns diagnosable error instead of exceeding total/4.
   let err_low = plan_cache_budget(64, Some(512 * 1024 * 1024))
     .expect_err("512 MiB across 64 cores below minimum per-core cache budget must reject");
-  assert!(err_low.contains("below minimum KV cache budget"), "{err_low}");
+  assert!(
+    err_low.contains("below minimum KV cache budget"),
+    "{err_low}"
+  );
 
   // Probe failure refuses silent budget expansion.
   let probe_fail_cnt = Cell::new(0_usize);
@@ -809,14 +1038,23 @@ fn if185_cache_budget_probes_once_in_startup_plan_and_caps_total() {
   let err_probe = fail_mesh
     .cache_budget()
     .expect_err("probe failure must not silently expand budget");
-  assert!(err_probe.to_string().contains("memory probe failed"), "{err_probe}");
+  assert!(
+    err_probe.to_string().contains("memory probe failed"),
+    "{err_probe}"
+  );
 }
 
 #[cfg(all(feature = "role-kv", feature = "role-obj", feature = "role-consensus"))]
 #[test]
 fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_error() {
   use core::cell::Cell;
-  use std::{env, fs, path::PathBuf, process, time::{SystemTime, UNIX_EPOCH}};
+  use std::{
+    env, fs,
+    path::PathBuf,
+    process,
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
   use anydb_net::Shutdown;
   use anydb_srv::server::{
     node::boot_node_obj,
@@ -825,8 +1063,14 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
   };
   use hio::rt::run_each_unpinned_with;
 
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-  let dir: PathBuf = env::temp_dir().join(format!("anydb-if185-boot-{}-{nonce}-{}", process::id(), free_tcp_port()));
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir: PathBuf = env::temp_dir().join(format!(
+    "anydb-if185-boot-{}-{nonce}-{}",
+    process::id(),
+    free_tcp_port()
+  ));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -847,7 +1091,12 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
     let res = boot_node_kv_with_mesh(
       &fail_cfg,
       roles,
-      NodeKvBootOpts { node_id: 1, core_idx: 0, obj: None, mesh: Some(fail_mesh) },
+      NodeKvBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        obj: None,
+        mesh: Some(fail_mesh),
+      },
       &stop,
     )
     .await;
@@ -873,16 +1122,22 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
         let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-          .await
-          .map_err(|e| e.to_string())?
+        if let Some(wh) =
+          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+            .await
+            .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }
         let (kv_opt, khs) = boot_node_kv_with_mesh(
           &c,
           roles,
-          NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m) },
+          NodeKvBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            obj: obj_opt,
+            mesh: Some(m),
+          },
           &stop,
         )
         .await

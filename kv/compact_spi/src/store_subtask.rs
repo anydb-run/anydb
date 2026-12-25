@@ -238,7 +238,9 @@ impl<B: ObjStore> CompactionsStore<B> {
           "subcompaction group partitions not contiguous".into(),
         ));
       }
-      let &j_pos = job_idx.get(&job_id).ok_or(CompactErr::JobNotFound(job_id))?;
+      let &j_pos = job_idx
+        .get(&job_id)
+        .ok_or(CompactErr::JobNotFound(job_id))?;
       let job = &rec.state.job_li[j_pos];
       if first_id.is_none() {
         first_id = Some(job.id);
@@ -284,7 +286,9 @@ impl<B: ObjStore> CompactionsStore<B> {
     if all_committed {
       let mut replayed = Vec::with_capacity(members.len());
       for &(_, _, job_id) in &members {
-        let &j_pos = job_idx.get(&job_id).ok_or(CompactErr::JobNotFound(job_id))?;
+        let &j_pos = job_idx
+          .get(&job_id)
+          .ok_or(CompactErr::JobNotFound(job_id))?;
         let job = &rec.state.job_li[j_pos];
         if job.published_manifest_ver != Some(proof.published_manifest_ver) {
           return Err(CompactErr::ManifestVersionMismatch {

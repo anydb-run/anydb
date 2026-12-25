@@ -1,0 +1,321 @@
+//! Mail message reads, attachment reads, and tombstone-aware deletion (`ML28`).
+
+use anydb_spi_kv::{KvErr, KvStore, WriteCond};
+use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_rel::{
+  RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  decode_static_row_with,
+};
+use anydb_spi_type::{RowScratch, TenantId};
+
+use crate::{
+  error::{Error, Result},
+  key::{attachment_object_key, forward_object_key, raw_object_key, worker_object_key},
+  model::{
+    AccountRecord, AccountRecordKey, AttachmentRecord, AttachmentRecordKey, MessageRecord,
+    MessageRecordKey,
+  },
+  model_folder::{MSG_FLAG_SEEN, MailFolderRecord, MailFolderRecordKey},
+  model_meta::{MailMessageMetaRecord, MailMessageMetaRecordKey},
+  model_sync::MailSyncStateRecord,
+  platform::{MailPlane, current_ms},
+  reclaim::{
+    MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE, reclaim_key,
+  },
+  sync::{bump_email_mod_seq, load_or_init_sync_state_in_txn, record_vanished_in_txn},
+};
+
+const TXN_RETRY_LIMIT: usize = 8;
+
+impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+  /// Loads one message row.
+  pub async fn get_message(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<Option<MessageRecord>> {
+    let txn = self.begin_for(tenant_id, MessageRecord::TABLE).await?;
+    let key = MessageRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+    };
+    Ok(MessageRecord::get(&txn, &key).await?)
+  }
+
+  /// Deletes one message row plus its attachments, records a [`crate::MailVanishedRecord`] tombstone
+  /// with monotonic `mod_seq`, updates folder counters, and releases account quota atomically (`ML28`).
+  pub async fn delete_message(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<bool> {
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let start_handle = AttachmentRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+      part_idx: 0,
+    }
+    .to_handle()
+    .into_vec();
+    let end_handle = if let Some(next_msg) = message_id.checked_add(1) {
+      AttachmentRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id,
+        message_id: next_msg,
+        part_idx: 0,
+      }
+      .to_handle()
+      .into_vec()
+    } else if let Some(next_acct) = account_id.checked_add(1) {
+      AttachmentRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id: next_acct,
+        message_id: 0,
+        part_idx: 0,
+      }
+      .to_handle()
+      .into_vec()
+    } else {
+      Vec::new()
+    };
+
+    let msg_key = MessageRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+    };
+    let acct_key = AccountRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+    };
+    let meta_key = MailMessageMetaRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+    };
+
+    for attempt in 0..TXN_RETRY_LIMIT {
+      let mut txn = self.begin_for(tenant_id, MessageRecord::TABLE).await?;
+      let Some(record) = MessageRecord::get(&txn, &msg_key).await? else {
+        txn.rollback().await?;
+        return Ok(false);
+      };
+
+      let range = RowRange::forward(
+        shard.clone(),
+        start_handle.clone(),
+        end_handle.clone(),
+        usize::MAX,
+      );
+      let mut scan = txn.scan(AttachmentRecord::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut part_li = Vec::new();
+      while scan.next_batch(&mut batch, 256).await? > 0 {
+        for raw in batch.iter() {
+          scratch.clear();
+          let attachment = decode_static_row_with::<AttachmentRecord>(raw.val, &mut scratch)?;
+          if attachment.account_id == account_id && attachment.message_id == message_id {
+            part_li.push(attachment.part_idx);
+          }
+        }
+      }
+      drop(scan);
+
+      for &part_idx in &part_li {
+        AttachmentRecord::remove(
+          &mut txn,
+          &AttachmentRecordKey {
+            tenant_id: tenant_id.get(),
+            account_id,
+            message_id,
+            part_idx,
+          },
+        )
+        .await?;
+      }
+      MessageRecord::remove(&mut txn, &msg_key).await?;
+      if MailMessageMetaRecord::get(&txn, &meta_key).await?.is_some() {
+        MailMessageMetaRecord::remove(&mut txn, &meta_key).await?;
+      }
+
+      let del_ms = current_ms();
+      let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, del_ms).await?;
+      let mod_seq = bump_email_mod_seq(&mut sync, del_ms);
+      record_vanished_in_txn(&mut txn, &record, mod_seq, del_ms).await?;
+      MailSyncStateRecord::put(&mut txn, &sync).await?;
+
+      let folder_key = MailFolderRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id,
+        folder_id: record.folder_id,
+      };
+      if let Some(mut folder) = MailFolderRecord::get(&txn, &folder_key).await? {
+        folder.total_cnt = folder.total_cnt.saturating_sub(1);
+        if (record.flag_mask & MSG_FLAG_SEEN) == 0 {
+          folder.unread_cnt = folder.unread_cnt.saturating_sub(1);
+        }
+        folder.size_byte = folder.size_byte.saturating_sub(record.storage_size_byte);
+        folder.highest_mod_seq = mod_seq;
+        folder.updated_ms = del_ms;
+        MailFolderRecord::put(&mut txn, &folder).await?;
+      }
+
+      let pending_delete = MailObjReclaimEntry {
+        kind: RECLAIM_KIND_PENDING_DELETE,
+        body_kind: RECLAIM_BODY_MAILBOX,
+        tenant_id: tenant_id.get(),
+        account_id,
+        message_id,
+        attachment_cnt: record.attachment_cnt,
+        part_idx_li: part_li,
+        raw_pending: true,
+        created_ms: record.created_ms,
+      };
+      txn.put_raw_cond(
+        reclaim_key(tenant_id, account_id, message_id),
+        icode::encode(&pending_delete),
+        WriteCond::None,
+      )?;
+
+      if let Some(mut account) = AccountRecord::get(&txn, &acct_key).await? {
+        account.storage_used_byte = account
+          .storage_used_byte
+          .saturating_sub(record.storage_size_byte);
+        account.updated_ms = del_ms;
+        AccountRecord::put(&mut txn, &account).await?;
+      }
+
+      match txn.commit().await {
+        Ok(_) => return Ok(true),
+        Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
+          continue;
+        }
+        Err(err) => return Err(err.into()),
+      }
+    }
+    Err(Error::Conflict)
+  }
+
+  /// Loads one attachment row.
+  pub async fn get_attachment(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+    part_idx: u16,
+  ) -> Result<Option<AttachmentRecord>> {
+    let txn = self.begin_for(tenant_id, AttachmentRecord::TABLE).await?;
+    let key = AttachmentRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+      part_idx,
+    };
+    Ok(AttachmentRecord::get(&txn, &key).await?)
+  }
+
+  /// Reads the original `.eml` bytes back from object storage.
+  pub async fn read_message_raw(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<Vec<u8>> {
+    let Some(record) = self.get_message(tenant_id, account_id, message_id).await? else {
+      return Err(Error::NotFound);
+    };
+    let blob_ref = record.raw_blob_ref()?;
+    let key_text = raw_object_key(tenant_id.get(), account_id, message_id);
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if ihash::hash256(&data) != blob_ref.content_hash {
+      return Err(Error::InvalidRow("raw message content hash mismatch"));
+    }
+    Ok(data)
+  }
+
+  /// Reads one attachment payload back from object storage.
+  pub async fn read_attachment(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+    part_idx: u16,
+  ) -> Result<Vec<u8>> {
+    let Some(record) = self
+      .get_attachment(tenant_id, account_id, message_id, part_idx)
+      .await?
+    else {
+      return Err(Error::NotFound);
+    };
+    let b_ref = record.blob_ref()?;
+    let key_text = attachment_object_key(tenant_id.get(), account_id, message_id, part_idx);
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if ihash::hash256(&data) != b_ref.content_hash {
+      return Err(Error::InvalidRow("attachment content hash mismatch"));
+    }
+    Ok(data)
+  }
+
+  /// Reads raw `.eml` bytes referenced by an outbox row even if the mailbox row was deleted.
+  pub async fn read_outbox_raw(&self, tenant_id: TenantId, outbox_id: u64) -> Result<Vec<u8>> {
+    let Some(outbox) = self.get_outbox(tenant_id, outbox_id).await? else {
+      return Err(Error::NotFound);
+    };
+    let blob_ref = outbox.raw_blob_ref()?;
+    let key_text = match (outbox.account_id, outbox.message_id) {
+      (Some(account_id), message_id) if message_id > 0 => {
+        raw_object_key(tenant_id.get(), account_id, message_id)
+      }
+      (None, 0) => forward_object_key(tenant_id.get(), outbox_id),
+      _ => return Err(Error::NotFound),
+    };
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if ihash::hash256(&data) != blob_ref.content_hash {
+      return Err(Error::InvalidRow(
+        "outbox raw message content hash mismatch",
+      ));
+    }
+    Ok(data)
+  }
+
+  /// Reads raw `.eml` bytes when the message row exists or an active outbox/event reference remains.
+  pub async fn read_referenced_raw(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<Vec<u8>> {
+    if account_id > 0
+      && let Ok(data) = self
+        .read_message_raw(tenant_id, account_id, message_id)
+        .await
+    {
+      return Ok(data);
+    }
+    let ref_set = self.collect_active_raw_refs(tenant_id).await?;
+    if !ref_set.contains(tenant_id, account_id, message_id) {
+      return Err(Error::NotFound);
+    }
+    let key_text = if account_id == 0 {
+      worker_object_key(tenant_id.get(), message_id)
+    } else {
+      raw_object_key(tenant_id.get(), account_id, message_id)
+    };
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if let Some(expected_hash) = ref_set.content_hash(tenant_id, account_id, message_id)
+      && ihash::hash256(&data) != expected_hash
+    {
+      return Err(Error::InvalidRow("raw message content hash mismatch"));
+    }
+    Ok(data)
+  }
+}

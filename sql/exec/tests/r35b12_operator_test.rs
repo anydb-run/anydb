@@ -1,7 +1,8 @@
 //! Operator unit tests migrated from inline modules in recursive, flat hash join and set-op spill.
 
 use std::{
-  env, fs, iter::once,
+  env, fs,
+  iter::once,
   path::PathBuf,
   process,
   time::{SystemTime, UNIX_EPOCH},

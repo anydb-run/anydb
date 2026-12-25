@@ -117,7 +117,10 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
       vec![task.outbox_id]
     );
 
-    let claimed = plane.claim_outbox_in_txn(&claim_req).await.expect("claim ok");
+    let claimed = plane
+      .claim_outbox_in_txn(&claim_req)
+      .await
+      .expect("claim ok");
     assert_eq!(claimed.state, OUTBOX_LEASED);
     assert_eq!(claimed.fence_token, 1);
     assert_eq!(claimed.attempt_cnt, 1);
@@ -279,10 +282,18 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
     );
 
     let all_kv = store
-      .scan(&KeyRange::forward(Vec::new(), Vec::new(), usize::MAX), None, None)
+      .scan(
+        &KeyRange::forward(Vec::new(), Vec::new(), usize::MAX),
+        None,
+        None,
+      )
       .await
       .expect("raw scan");
-    assert!(all_kv.iter().all(|pair| !pair.key.starts_with(FENCE_PREFIX)));
+    assert!(
+      all_kv
+        .iter()
+        .all(|pair| !pair.key.starts_with(FENCE_PREFIX))
+    );
   });
 }
 
@@ -319,7 +330,10 @@ fn rv28_04_concurrent_occ_commit_conflict_preserves_winner_state() {
       .expect("create outbox");
 
     // Host 1 starts a claim txn and reads fence_token=0.
-    let mut stale_txn = plane.begin_outbox_txn(tenant_id).await.expect("begin stale");
+    let mut stale_txn = plane
+      .begin_outbox_txn(tenant_id)
+      .await
+      .expect("begin stale");
     plane
       .apply_claim_outbox_in_txn(
         &mut stale_txn,

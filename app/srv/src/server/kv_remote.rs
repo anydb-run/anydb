@@ -94,7 +94,11 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
     );
     let init_now = hio_exec::try_now_ms().unwrap_or(0);
     let now_ms = Rc::new(Cell::new(init_now));
-    let coord = Rc::new(ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&clock), Rc::clone(&now_ms)));
+    let coord = Rc::new(ClusterTxnCoord::new(
+      Rc::clone(&client),
+      Rc::clone(&clock),
+      Rc::clone(&now_ms),
+    ));
     Ok(Self {
       client,
       coord,
@@ -117,7 +121,11 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
     Ok(now)
   }
 
-  pub(super) fn enqueue_pending_unlock_li(&self, txn_id: u64, entry_li: Vec<(Vec<u8>, HeldLockMeta)>) {
+  pub(super) fn enqueue_pending_unlock_li(
+    &self,
+    txn_id: u64,
+    entry_li: Vec<(Vec<u8>, HeldLockMeta)>,
+  ) {
     if entry_li.is_empty() {
       return;
     }
@@ -127,7 +135,12 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
         if q.item_li.len() >= MAX_PENDING_UNLOCK_ENTRY {
           q.item_li.pop_front();
         }
-        q.item_li.push_back(PendingUnlockItem { txn_id, key, meta, attempt: 0 });
+        q.item_li.push_back(PendingUnlockItem {
+          txn_id,
+          key,
+          meta,
+          attempt: 0,
+        });
       }
       if q.draining {
         false
@@ -140,7 +153,11 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
       return;
     }
     let store = self.clone();
-    if try_spawn_local_in(BACKGROUND_GROUP, async move { drain_pending_unlock_q(store).await; }).is_err() {
+    if try_spawn_local_in(BACKGROUND_GROUP, async move {
+      drain_pending_unlock_q(store).await;
+    })
+    .is_err()
+    {
       self.pending_unlock_q.borrow_mut().draining = false;
     }
   }
@@ -163,7 +180,8 @@ impl<S: KvLocalStore + 'static> Drop for RemoteKvTxn<S> {
     if self.held_lock_map.is_empty() {
       return;
     }
-    let rem: Vec<(Vec<u8>, HeldLockMeta)> = mem::take(&mut self.held_lock_map).into_iter().collect();
+    let rem: Vec<(Vec<u8>, HeldLockMeta)> =
+      mem::take(&mut self.held_lock_map).into_iter().collect();
     self.lock_ts_map.clear();
     self.store.enqueue_pending_unlock_li(self.txn_id, rem);
   }
@@ -202,14 +220,18 @@ impl<S: KvLocalStore + 'static> RemoteKvTxn<S> {
       self.lock_ts_map.clear();
       return None;
     }
-    let target_li: Vec<(Vec<u8>, HeldLockMeta)> =
-      self.held_lock_map.iter().map(|(k, m)| (k.clone(), *m)).collect();
+    let target_li: Vec<(Vec<u8>, HeldLockMeta)> = self
+      .held_lock_map
+      .iter()
+      .map(|(k, m)| (k.clone(), *m))
+      .collect();
     let (confirmed, first_err) = release_held_lock_li(&self.store, self.txn_id, &target_li).await;
     for k in &confirmed {
       self.held_lock_map.remove(k);
     }
     if !self.held_lock_map.is_empty() {
-      let rem: Vec<(Vec<u8>, HeldLockMeta)> = mem::take(&mut self.held_lock_map).into_iter().collect();
+      let rem: Vec<(Vec<u8>, HeldLockMeta)> =
+        mem::take(&mut self.held_lock_map).into_iter().collect();
       self.store.enqueue_pending_unlock_li(self.txn_id, rem);
     }
     self.lock_ts_map.clear();
@@ -351,11 +373,10 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
     let mut sorted_key_li: Vec<Vec<u8>> = key_li.iter().map(|k| (*k).to_vec()).collect();
     sorted_key_li.sort();
     sorted_key_li.dedup();
-    let primary_key = self
-      .write_map
-      .keys()
-      .next()
-      .map_or_else(|| sorted_key_li[0].clone(), |k| k.min(&sorted_key_li[0]).clone());
+    let primary_key = self.write_map.keys().next().map_or_else(
+      || sorted_key_li[0].clone(),
+      |k| k.min(&sorted_key_li[0]).clone(),
+    );
 
     let mode_wire = match mode {
       LockMode::Exclusive => LOCK_MODE_EXCLUSIVE,
@@ -411,7 +432,11 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
         .await
       {
         Ok(resp) => {
-          let post_target = self.store.client.route_key(&route_key, now_ms).unwrap_or(pre_target);
+          let post_target = self
+            .store
+            .client
+            .route_key(&route_key, now_ms)
+            .unwrap_or(pre_target);
           let meta = HeldLockMeta {
             shard: post_target.shard,
             owner: post_target.owner,
@@ -545,7 +570,10 @@ async fn drain_pending_unlock_q<S: KvLocalStore + 'static>(store: RemoteKvStore<
           if q.item_li.len() >= MAX_PENDING_UNLOCK_ENTRY {
             q.item_li.pop_front();
           }
-          q.item_li.push_back(PendingUnlockItem { attempt: item.attempt + 1, ..item });
+          q.item_li.push_back(PendingUnlockItem {
+            attempt: item.attempt + 1,
+            ..item
+          });
           requeue = true;
         }
       }
@@ -605,7 +633,11 @@ async fn release_held_lock_li<S: KvLocalStore + 'static>(
       txn_id,
       key_li: key_li.clone(),
     };
-    match store.client.txn_unlock_pess_with_budget(&route_key, req, now_ms, budget).await {
+    match store
+      .client
+      .txn_unlock_pess_with_budget(&route_key, req, now_ms, budget)
+      .await
+    {
       Ok(()) => {
         for k in key_li {
           confirmed.insert(k);
@@ -627,7 +659,10 @@ async fn release_held_lock_li<S: KvLocalStore + 'static>(
             confirmed.insert(k);
           }
         } else if first_err.is_none() {
-          first_err = Some(map_rpc_to_kv_err(err, lock_epoch.unwrap_or_else(|| Epoch::new(0))));
+          first_err = Some(map_rpc_to_kv_err(
+            err,
+            lock_epoch.unwrap_or_else(|| Epoch::new(0)),
+          ));
         }
       }
     }
@@ -688,15 +723,28 @@ pub(super) fn check_remote_deadline<S: KvLocalStore + 'static>(
   }
 }
 
-fn verify_target_fence(fence: ShardFence, owner: NodeId, shard_epoch: Option<Epoch>) -> KvResult<()> {
+fn verify_target_fence(
+  fence: ShardFence,
+  owner: NodeId,
+  shard_epoch: Option<Epoch>,
+) -> KvResult<()> {
   if fence.owner != owner {
-    return Err(KvErr::NotOwner { expected: owner, actual: fence.owner });
+    return Err(KvErr::NotOwner {
+      expected: owner,
+      actual: fence.owner,
+    });
   }
   let Some(expected) = shard_epoch else {
-    return Err(KvErr::StaleEpoch { expected: Epoch::new(0), actual: fence.epoch });
+    return Err(KvErr::StaleEpoch {
+      expected: Epoch::new(0),
+      actual: fence.epoch,
+    });
   };
   if fence.epoch != expected {
-    return Err(KvErr::StaleEpoch { expected, actual: fence.epoch });
+    return Err(KvErr::StaleEpoch {
+      expected,
+      actual: fence.epoch,
+    });
   }
   Ok(())
 }
@@ -714,23 +762,37 @@ pub(super) fn check_remote_fences<S: KvLocalStore + 'static>(
       .and_then(|item| remote.client.route_key(&item.key, now_ms).ok())
       .and_then(|t| t.shard_epoch)
       .unwrap_or_else(|| Epoch::new(0));
-    return Err(KvErr::StaleEpoch { expected, actual: Epoch::new(0) });
+    return Err(KvErr::StaleEpoch {
+      expected,
+      actual: Epoch::new(0),
+    });
   }
   let mut fence_map: BTreeMap<ShardId, ShardFence> = BTreeMap::new();
   for &fence in fence_li {
-    if let Some(prev) = fence_map.insert(fence.shard, fence) && prev != fence {
-      return Err(KvErr::StaleEpoch { expected: prev.epoch, actual: fence.epoch });
+    if let Some(prev) = fence_map.insert(fence.shard, fence)
+      && prev != fence
+    {
+      return Err(KvErr::StaleEpoch {
+        expected: prev.epoch,
+        actual: fence.epoch,
+      });
     }
   }
   if item_li.is_empty() {
     for &fence in fence_map.values() {
-      let target = remote.client.route_shard(fence.shard, now_ms).map_err(|e| KvErr::Internal(e.to_string().into()))?;
+      let target = remote
+        .client
+        .route_shard(fence.shard, now_ms)
+        .map_err(|e| KvErr::Internal(e.to_string().into()))?;
       verify_target_fence(fence, target.owner, target.shard_epoch)?;
     }
     return Ok(());
   }
   for item in item_li {
-    let target = remote.client.route_key(&item.key, now_ms).map_err(|e| KvErr::Internal(e.to_string().into()))?;
+    let target = remote
+      .client
+      .route_key(&item.key, now_ms)
+      .map_err(|e| KvErr::Internal(e.to_string().into()))?;
     let Some(&fence) = fence_map.get(&target.shard) else {
       return Err(KvErr::StaleEpoch {
         expected: target.shard_epoch.unwrap_or_else(|| Epoch::new(0)),
@@ -756,7 +818,10 @@ pub(super) fn remote_shard_fence<S: KvLocalStore + 'static>(
     .route_key(key, now_ms)
     .map_err(|err| KvErr::Internal(err.to_string().into()))?;
   let Some(epoch) = target.shard_epoch else {
-    return Err(KvErr::StaleEpoch { expected: Epoch::new(0), actual: Epoch::new(0) });
+    return Err(KvErr::StaleEpoch {
+      expected: Epoch::new(0),
+      actual: Epoch::new(0),
+    });
   };
   Ok(ShardFence::new(target.shard, target.owner, epoch))
 }

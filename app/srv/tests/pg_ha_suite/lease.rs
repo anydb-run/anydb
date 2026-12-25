@@ -100,7 +100,12 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         .engine
         .probe()
         .kv
-        .get_advisory_lock(org.tenant_id, db.db_id.get(), lock_id, TimeoutBudget::empty())
+        .get_advisory_lock(
+          org.tenant_id,
+          db.db_id.get(),
+          lock_id,
+          TimeoutBudget::empty(),
+        )
         .await
         .map_err(err_str)?
         .ok_or_else(|| String::from("advisory lock was not persisted"))?;

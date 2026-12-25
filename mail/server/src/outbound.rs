@@ -12,8 +12,8 @@ use anydb_mail_core::{
   decrypt_secret, dkim_aad,
 };
 use anydb_mail_route::{
-  DEFAULT_V6_COOLDOWN_MS, SourceChoice, SourceOutcome, SourceOutcomeAction, SourceReq, SourceRouter,
-  classify_bounce, report_source_outcome,
+  DEFAULT_V6_COOLDOWN_MS, SourceChoice, SourceOutcome, SourceOutcomeAction, SourceReq,
+  SourceRouter, classify_bounce, report_source_outcome,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
@@ -48,6 +48,23 @@ pub struct SmtpBounceReportReq<'a> {
   pub now_ms: u64,
 }
 
+/// Source-IP indexed SMTP bounce report applied concurrently via [`MailSourcePicker::report_bounce_for_src_ip`] (`ML25`).
+#[derive(Debug, Clone)]
+pub struct SrcIpBounceReq<'a> {
+  /// Sending domain name matching the original source pick.
+  pub sender_domain: &'a str,
+  /// Bound local IP address used on the failed delivery attempt.
+  pub src_ip: IpAddr,
+  /// SMTP numeric status code.
+  pub smtp_code: Option<u16>,
+  /// Optional RFC 3463 enhanced status code.
+  pub enhanced_code: Option<&'a str>,
+  /// Diagnostic reply message.
+  pub diagnostic: &'a str,
+  /// Event timestamp in milliseconds.
+  pub now_ms: u64,
+}
+
 /// Source picker adapter injected into `hio_smtp::SmtpOutboundSpi`.
 pub struct MailSourcePicker<S: KvStore + Clone, O: ObjStore> {
   plane: Rc<MailPlane<S, O>>,
@@ -74,7 +91,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
 
   /// Registers warmup ramp tracking on `host_id` starting at `started_ms`.
   pub fn register_warmup(&self, host_id: u64, started_ms: u64) {
-    self.router.borrow_mut().register_warmup(host_id, started_ms);
+    self
+      .router
+      .borrow_mut()
+      .register_warmup(host_id, started_ms);
   }
 
   /// Returns the number of source picks performed.
@@ -194,6 +214,36 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
       .await?,
     )
   }
+
+  /// Correlates a failed outbound `src_ip` with its cached [`SourceChoice`] and updates
+  /// IPv6 lease health (`Active -> Cooldown -> Retired`) concurrently across multiple tasks.
+  pub async fn report_bounce_for_src_ip(
+    &self,
+    req: &SrcIpBounceReq<'_>,
+  ) -> Result<Option<SourceOutcomeAction>> {
+    let domain_norm = req
+      .sender_domain
+      .trim()
+      .trim_end_matches('.')
+      .to_ascii_lowercase();
+    let k = Self::pick_cache_key(&domain_norm, req.src_ip);
+    let meta = self.active_picks.borrow_mut().get(&k).cloned();
+    let Some((tenant_id, domain_id, choice)) = meta else {
+      return Ok(None);
+    };
+    let action = self
+      .report_smtp_bounce(&SmtpBounceReportReq {
+        tenant_id,
+        domain_id,
+        choice: &choice,
+        smtp_code: req.smtp_code,
+        enhanced_code: req.enhanced_code,
+        diagnostic: req.diagnostic,
+        now_ms: req.now_ms,
+      })
+      .await?;
+    Ok(Some(action))
+  }
 }
 
 impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, O> {
@@ -203,15 +253,14 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
     self.pick_for(ctx).await
   }
 
-  async fn report_outcome(
-    &self,
-    ctx: &DialContext<'_>,
-    src: Option<IpAddr>,
-    outcome: DialOutcome,
-  ) {
+  async fn report_outcome(&self, ctx: &DialContext<'_>, src: Option<IpAddr>, outcome: DialOutcome) {
     *self.outcome_cnt.borrow_mut() += 1;
     let now_ms = anydb_mail_core::current_ms();
-    let domain_norm = ctx.sender_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let domain_norm = ctx
+      .sender_domain
+      .trim()
+      .trim_end_matches('.')
+      .to_ascii_lowercase();
     let meta = src.and_then(|ip| {
       let k = Self::pick_cache_key(&domain_norm, ip);
       self.active_picks.borrow_mut().get(&k).cloned()
@@ -219,11 +268,6 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
     let Some((tenant_id, domain_id, choice)) = meta else {
       return;
     };
-    if outcome == DialOutcome::Connected
-      && let Some(host_id) = choice.host_id()
-    {
-      self.router.borrow_mut().record_warmup_send(host_id, now_ms);
-    }
     let src_outcome = match outcome {
       DialOutcome::Connected => SourceOutcome::Success,
       DialOutcome::ConnectRefused | DialOutcome::Timeout => SourceOutcome::SoftFail {
@@ -233,8 +277,15 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
         cooldown_ms: DEFAULT_V6_COOLDOWN_MS / 2,
       },
     };
-    let _ = report_source_outcome(&self.plane, tenant_id, domain_id, &choice, src_outcome, now_ms)
-      .await;
+    let _ = report_source_outcome(
+      &self.plane,
+      tenant_id,
+      domain_id,
+      &choice,
+      src_outcome,
+      now_ms,
+    )
+    .await;
   }
 }
 
@@ -250,27 +301,14 @@ pub fn helo_for_source(src_ip: IpAddr, sender_domain: &str, fallback_host: &str)
   }
 }
 
-/// Decrypts the active DKIM slot into signing material for one tenant domain.
 #[cfg(feature = "send")]
-pub async fn dkim_material_for<S: KvStore + Clone, O: ObjStore>(
+async fn decrypt_active_dkim_slot<S: KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
+  tenant_id: TenantId,
+  domain_id: u64,
   sender_domain: &str,
-) -> Result<Option<hio_smtp::DkimSignMaterial>> {
-  let Some((tenant_id, domain_id)) = lookup_global_domain(plane, sender_domain).await? else {
-    return Ok(None);
-  };
-  let mut active = None;
-  for slot in 0_u8..2 {
-    if let Some(record) = plane.get_dkim_key(tenant_id, domain_id, slot).await?
-      && record.state == DKIM_ACTIVE
-    {
-      active = Some(record);
-      break;
-    }
-  }
-  let Some(record) = active else {
-    return Ok(None);
-  };
+  record: &anydb_mail_core::DkimKeyRecord,
+) -> Result<hio_smtp::DkimSignMaterial> {
   let selector = format!("s{}", record.slot + 1);
   let key = match record.alg {
     DKIM_ALG_RSA2048 => {
@@ -306,10 +344,30 @@ pub async fn dkim_material_for<S: KvStore + Clone, O: ObjStore>(
     }
     _ => return Err(Error::Config("unsupported DKIM algorithm tag")),
   };
-  Ok(Some(hio_smtp::DkimSignMaterial {
+  Ok(hio_smtp::DkimSignMaterial {
     domain: sender_domain.to_owned(),
     selector,
     key,
     header_li: Vec::new(),
-  }))
+  })
+}
+
+/// Decrypts all active DKIM slots (`RSA-2048` and/or `Ed25519`) into signing materials (`ML20`).
+#[cfg(feature = "send")]
+pub async fn dkim_material_for<S: KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  sender_domain: &str,
+) -> Result<Vec<hio_smtp::DkimSignMaterial>> {
+  let Some((tenant_id, domain_id)) = lookup_global_domain(plane, sender_domain).await? else {
+    return Ok(Vec::new());
+  };
+  let mut out = Vec::new();
+  for slot in 0_u8..2 {
+    if let Some(record) = plane.get_dkim_key(tenant_id, domain_id, slot).await?
+      && record.state == DKIM_ACTIVE
+    {
+      out.push(decrypt_active_dkim_slot(plane, tenant_id, domain_id, sender_domain, &record).await?);
+    }
+  }
+  Ok(out)
 }

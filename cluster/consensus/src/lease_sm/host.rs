@@ -19,7 +19,7 @@ use ihash::{HashMap, HashMapExt};
 use quepaxa_io::Slot;
 
 use super::{
-  LeaseCmd, LeaseStateMachine, decode_cmd,
+  LeaseCmd, LeaseStateMachine, ShardLeaseState, decode_cmd,
   propose::{grant_or_err, propose_cmd_and_wait},
   rpc::{
     LeaseBeginHandoffReq, LeasePublishReq, LeaseRenewReq, LeaseRevokeReq, LeaseRpcResp,
@@ -414,13 +414,16 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       return LeaseRpcResp::Err(WireLeaseErr::from(err));
     }
     let view = self.lease_sm.view(shard).map(|v| {
-      let svc = self.lease_sm.serviceable_entry(shard);
+      let (seq, ttl_ms) = match self.lease_sm.lease_state(shard) {
+        ShardLeaseState::Serviceable { seq, ttl_ms, .. } => (seq, ttl_ms),
+        ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => (0, 0),
+      };
       WireLeaseView {
         fenced_epoch: v.fenced_epoch.0,
         owner: v.serviceable.map(|s| s.owner.0),
         epoch: v.serviceable.map_or(0, |s| s.epoch.0),
-        seq: svc.map_or(0, |s| s.seq),
-        ttl_ms: svc.map_or(0, |s| s.ttl_ms),
+        seq,
+        ttl_ms,
       }
     });
     LeaseRpcResp::View(view)

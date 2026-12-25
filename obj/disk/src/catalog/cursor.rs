@@ -1,8 +1,8 @@
-//! Bidirectional ordered cursor merging checkpointed `prefix_block` leaves and WAL overlay.
+//! Bidirectional ordered cursor merging LSM `prefix_block` segments and WAL overlay.
 
 use std::{
   cmp::Ordering,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   ops::Bound::{Excluded, Included, Unbounded},
   rc::Rc,
 };
@@ -10,44 +10,56 @@ use std::{
 use anydb_spi_obj::{ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjResult};
 
 use crate::catalog::{
-  CatalogEntry, CatalogIndex, CatalogScanStats, DeltaOp, index::LoadedLeaf, prefix_upper_bound,
+  CatalogEntry, CatalogIndex, CatalogScanStats, DeltaOp, format::CatalogSlot, prefix_upper_bound,
 };
 
-struct LeafPos {
-  leaf: LoadedLeaf,
-  key: Vec<u8>,
-  val: Vec<u8>,
+struct SegScan {
+  idx: Rc<CatalogIndex>,
+  leaf_id: u32,
+  items: VecDeque<(Vec<u8>, CatalogSlot)>,
 }
 
-/// Bidirectional ordered cursor over a checkpointed [`CatalogIndex`] plus in-memory overlay.
+impl SegScan {
+  #[inline]
+  fn front_key(&self) -> Option<&[u8]> {
+    self.items.front().map(|(k, _)| k.as_slice())
+  }
+
+  #[inline]
+  fn back_key(&self) -> Option<&[u8]> {
+    self.items.back().map(|(k, _)| k.as_slice())
+  }
+}
+
+/// Bidirectional ordered cursor over immutable [`CatalogIndex`] LSM segments plus WAL overlay.
 pub struct CatalogCursor {
-  index: Option<Rc<CatalogIndex>>,
+  segments: Vec<Rc<CatalogIndex>>,
   overlay: BTreeMap<String, DeltaOp>,
   prefix: Vec<u8>,
   upper_bound: Option<Vec<u8>>,
   // Forward iteration state.
-  fwd_disk: Option<LeafPos>,
+  fwd_segs: Vec<SegScan>,
   fwd_mem_cursor: Option<Vec<u8>>,
   fwd_mem_start: Option<Vec<u8>>,
   // Reverse iteration state.
-  rev_disk: Option<LeafPos>,
+  rev_segs: Vec<SegScan>,
   rev_mem_cursor: Option<Vec<u8>>,
   rev_mem_end: Option<Vec<u8>>,
   stats: CatalogScanStats,
 }
 
 impl CatalogCursor {
-  /// Constructs a new cursor over an optional checkpoint index and overlay map.
-  pub(crate) fn new(index: Option<Rc<CatalogIndex>>, overlay: BTreeMap<String, DeltaOp>) -> Self {
+  /// Constructs a cursor over ordered LSM segments (newest first) and an in-memory overlay map.
+  pub(crate) fn new(segments: Vec<Rc<CatalogIndex>>, overlay: BTreeMap<String, DeltaOp>) -> Self {
     Self {
-      index,
+      segments,
       overlay,
       prefix: Vec::new(),
       upper_bound: None,
-      fwd_disk: None,
+      fwd_segs: Vec::new(),
       fwd_mem_cursor: None,
       fwd_mem_start: None,
-      rev_disk: None,
+      rev_segs: Vec::new(),
       rev_mem_cursor: None,
       rev_mem_end: None,
       stats: CatalogScanStats::default(),
@@ -57,6 +69,11 @@ impl CatalogCursor {
   /// Returns traversal statistics accumulated by this cursor.
   pub const fn stats(&self) -> CatalogScanStats {
     self.stats
+  }
+
+  #[inline]
+  fn within_upper(&self, key: &[u8]) -> bool {
+    self.upper_bound.as_deref().is_none_or(|ub| key < ub)
   }
 
   /// Positions the forward cursor at the first key matching `prefix`.
@@ -69,7 +86,7 @@ impl CatalogCursor {
     self.prefix = prefix.as_bytes().to_vec();
     self.upper_bound = prefix_upper_bound(&self.prefix);
     self.stats = CatalogScanStats::default();
-    self.fwd_disk = None;
+    self.fwd_segs.clear();
     self.fwd_mem_cursor = None;
 
     let seek_key = match start_after {
@@ -88,24 +105,42 @@ impl CatalogCursor {
     }
     self.fwd_mem_start = Some(seek_key.clone());
 
-    if let Some(idx) = self.index.clone()
-      && let Some(start_leaf_id) = idx.seek_leaf_id(&seek_key, &mut self.stats).await?
-    {
+    let segments = self.segments.clone();
+    for idx in segments {
+      let Some(start_leaf_id) = idx.seek_leaf_id(&seek_key, &mut self.stats).await? else {
+        continue;
+      };
       let mut leaf_id = start_leaf_id;
       let leaf_cnt = idx.leaf_cnt();
       while leaf_id < leaf_cnt {
         let leaf = idx.load_leaf(leaf_id, &mut self.stats).await?;
-        let cursor = leaf.keys.seek(&seek_key);
-        if let (Some(k), Some(v)) = (cursor.key(), cursor.val()) {
-          let k_owned = k.to_vec();
-          let v_owned = v.to_vec();
-          if self.within_upper(&k_owned) {
-            self.fwd_disk = Some(LeafPos {
-              leaf,
-              key: k_owned,
-              val: v_owned,
-            });
+        let block = leaf.block_ref()?;
+        let mut c = block.seek(&seek_key);
+        let mut items = VecDeque::new();
+        while c.valid() {
+          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+            if !self.within_upper(k) {
+              break;
+            }
+            let slot = leaf.slot_from_val(v, k.len())?;
+            items.push_back((k.to_vec(), slot));
           }
+          if !c.advance() {
+            break;
+          }
+        }
+        if !items.is_empty() {
+          self.fwd_segs.push(SegScan {
+            idx,
+            leaf_id,
+            items,
+          });
+          break;
+        }
+        // If this leaf ended before `seek_key` (not upper_bound truncation), check next leaf.
+        let mut last_c = block.iter();
+        last_c.seek_to_last();
+        if last_c.key().is_some_and(|k| !self.within_upper(k)) {
           break;
         }
         leaf_id = leaf_id.saturating_add(1);
@@ -119,72 +154,55 @@ impl CatalogCursor {
     self.prefix = prefix.as_bytes().to_vec();
     self.upper_bound = prefix_upper_bound(&self.prefix);
     self.stats = CatalogScanStats::default();
-    self.rev_disk = None;
+    self.rev_segs.clear();
     self.rev_mem_cursor = None;
     self.rev_mem_end = self.upper_bound.clone();
 
-    if let Some(idx) = self.index.clone()
-      && idx.leaf_cnt() > 0
-    {
+    let segments = self.segments.clone();
+    for idx in segments {
+      if idx.leaf_cnt() == 0 {
+        continue;
+      }
       let mut leaf_id = match self.upper_bound.as_deref() {
         Some(ub) => idx.seek_leaf_id(ub, &mut self.stats).await?.unwrap_or(0),
         None => idx.leaf_cnt() - 1,
       };
       loop {
         let leaf = idx.load_leaf(leaf_id, &mut self.stats).await?;
-        let cursor = match self.upper_bound.as_deref() {
-          Some(ub) => {
-            let mut c = leaf.keys.seek(ub);
-            if c.valid() {
-              if !c.prev() {
-                c = leaf.keys.iter();
-                c.seek_to_last();
-                if c.key().is_some_and(|k| k >= ub) {
-                  if leaf_id == 0 {
-                    break;
-                  }
-                  leaf_id -= 1;
-                  continue;
-                }
-              }
-            } else {
-              c.seek_to_last();
+        let block = leaf.block_ref()?;
+        let mut c = block.iter();
+        let mut items = VecDeque::new();
+        while c.valid() {
+          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+            if !self.within_upper(k) {
+              break;
             }
-            c
+            if k >= self.prefix.as_slice() {
+              let slot = leaf.slot_from_val(v, k.len())?;
+              items.push_back((k.to_vec(), slot));
+            }
           }
-          None => {
-            let mut c = leaf.keys.iter();
-            c.seek_to_last();
-            c
-          }
-        };
-        if let (Some(k), Some(v)) = (cursor.key(), cursor.val()) {
-          let k_owned = k.to_vec();
-          let v_owned = v.to_vec();
-          if k_owned.as_slice() >= self.prefix.as_slice() && self.within_upper(&k_owned) {
-            self.rev_disk = Some(LeafPos {
-              leaf,
-              key: k_owned,
-              val: v_owned,
-            });
-            break;
-          }
-          if k_owned.as_slice() < self.prefix.as_slice() {
+          if !c.advance() {
             break;
           }
         }
-        if leaf_id == 0 {
+        if !items.is_empty() {
+          self.rev_segs.push(SegScan {
+            idx,
+            leaf_id,
+            items,
+          });
+          break;
+        }
+        let mut first_c = block.iter();
+        first_c.seek_to_first();
+        if first_c.key().is_some_and(|k| k < self.prefix.as_slice()) || leaf_id == 0 {
           break;
         }
         leaf_id -= 1;
       }
     }
     Ok(())
-  }
-
-  #[inline]
-  fn within_upper(&self, key: &[u8]) -> bool {
-    self.upper_bound.as_deref().is_none_or(|ub| key < ub)
   }
 
   fn next_mem_entry(&self) -> Option<(&str, &DeltaOp)> {
@@ -242,82 +260,55 @@ impl CatalogCursor {
     Some((pair.0.as_str(), pair.1))
   }
 
-  async fn advance_fwd_disk(&mut self) -> ObjResult<()> {
-    let Some(cur) = self.fwd_disk.take() else {
-      return Ok(());
-    };
-    let mut c = cur.leaf.keys.seek(&cur.key);
-    if c.advance()
-      && let (Some(k), Some(v)) = (c.key(), c.val())
-    {
-      let k_owned = k.to_vec();
-      let v_owned = v.to_vec();
-      if self.within_upper(&k_owned) {
-        self.fwd_disk = Some(LeafPos {
-          leaf: cur.leaf,
-          key: k_owned,
-          val: v_owned,
-        });
-      }
-      return Ok(());
-    }
-    let next_leaf_id = cur.leaf.leaf_id.saturating_add(1);
-    if let Some(idx) = self.index.clone()
-      && next_leaf_id < idx.leaf_cnt()
-    {
-      let next_leaf = idx.load_leaf(next_leaf_id, &mut self.stats).await?;
-      let c = next_leaf.keys.iter();
-      if let (Some(k), Some(v)) = (c.key(), c.val()) {
-        let k_owned = k.to_vec();
-        let v_owned = v.to_vec();
-        if self.within_upper(&k_owned) {
-          self.fwd_disk = Some(LeafPos {
-            leaf: next_leaf,
-            key: k_owned,
-            val: v_owned,
-          });
+  async fn pop_fwd_seg(&mut self, seg_idx: usize) -> ObjResult<()> {
+    let seg = &mut self.fwd_segs[seg_idx];
+    let _ = seg.items.pop_front();
+    if seg.items.is_empty() {
+      let next_leaf_id = seg.leaf_id.saturating_add(1);
+      if next_leaf_id < seg.idx.leaf_cnt() {
+        let leaf = seg.idx.load_leaf(next_leaf_id, &mut self.stats).await?;
+        let block = leaf.block_ref()?;
+        let mut c = block.iter();
+        while c.valid() {
+          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+            if let Some(ref ub) = self.upper_bound
+              && k >= ub.as_slice()
+            {
+              break;
+            }
+            let slot = leaf.slot_from_val(v, k.len())?;
+            seg.items.push_back((k.to_vec(), slot));
+          }
+          if !c.advance() {
+            break;
+          }
         }
+        seg.leaf_id = next_leaf_id;
       }
     }
     Ok(())
   }
 
-  async fn advance_rev_disk(&mut self) -> ObjResult<()> {
-    let Some(cur) = self.rev_disk.take() else {
-      return Ok(());
-    };
-    let mut c = cur.leaf.keys.seek(&cur.key);
-    if c.prev()
-      && let (Some(k), Some(v)) = (c.key(), c.val())
-    {
-      let k_owned = k.to_vec();
-      let v_owned = v.to_vec();
-      if k_owned.as_slice() >= self.prefix.as_slice() {
-        self.rev_disk = Some(LeafPos {
-          leaf: cur.leaf,
-          key: k_owned,
-          val: v_owned,
-        });
-      }
-      return Ok(());
-    }
-    if cur.leaf.leaf_id > 0
-      && let Some(idx) = self.index.clone()
-    {
-      let prev_leaf = idx.load_leaf(cur.leaf.leaf_id - 1, &mut self.stats).await?;
-      let mut c = prev_leaf.keys.iter();
-      c.seek_to_last();
-      if let (Some(k), Some(v)) = (c.key(), c.val()) {
-        let k_owned = k.to_vec();
-        let v_owned = v.to_vec();
-        if k_owned.as_slice() >= self.prefix.as_slice() {
-          self.rev_disk = Some(LeafPos {
-            leaf: prev_leaf,
-            key: k_owned,
-            val: v_owned,
-          });
+  async fn pop_rev_seg(&mut self, seg_idx: usize) -> ObjResult<()> {
+    let seg = &mut self.rev_segs[seg_idx];
+    let _ = seg.items.pop_back();
+    if seg.items.is_empty() && seg.leaf_id > 0 {
+      let prev_leaf_id = seg.leaf_id - 1;
+      let leaf = seg.idx.load_leaf(prev_leaf_id, &mut self.stats).await?;
+      let block = leaf.block_ref()?;
+      let mut c = block.iter();
+      while c.valid() {
+        if let (Some(k), Some(v)) = (c.key(), c.val())
+          && k >= self.prefix.as_slice()
+        {
+          let slot = leaf.slot_from_val(v, k.len())?;
+          seg.items.push_back((k.to_vec(), slot));
+        }
+        if !c.advance() {
+          break;
         }
       }
+      seg.leaf_id = prev_leaf_id;
     }
     Ok(())
   }
@@ -325,57 +316,52 @@ impl CatalogCursor {
   /// Yields the next live `(ObjKey, CatalogEntry)` in ascending order.
   pub async fn next_entry(&mut self) -> ObjResult<Option<(ObjKey, CatalogEntry)>> {
     loop {
-      let mem_next = self.next_mem_entry().map(|(k, op)| (k.to_owned(), *op));
-      let disk_key = self.fwd_disk.as_ref().map(|p| p.key.as_slice());
+      let mem_next = self
+        .next_mem_entry()
+        .map(|(k, op)| (k.as_bytes().to_vec(), *op));
+      let mut min_key: Option<Vec<u8>> = mem_next.as_ref().map(|(k, _)| k.clone());
+      for seg in &self.fwd_segs {
+        if let Some(sk) = seg.front_key() {
+          match min_key.as_deref() {
+            None => min_key = Some(sk.to_vec()),
+            Some(cur) if sk < cur => min_key = Some(sk.to_vec()),
+            _ => {}
+          }
+        }
+      }
+      let Some(target) = min_key else {
+        return Ok(None);
+      };
 
-      match (disk_key, mem_next) {
-        (None, None) => return Ok(None),
-        (Some(_), None) => {
-          let Some(cur) = self.fwd_disk.as_ref() else {
-            return Ok(None);
-          };
-          let key_str = str::from_utf8(&cur.key).map_err(|_| ObjErr::InvalidKey)?;
-          let key = ObjKey::parse(key_str)?;
-          let entry = cur.leaf.entry_from_val(&cur.val)?;
-          self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-          self.advance_fwd_disk().await?;
-          return Ok(Some((key, entry)));
+      let mut winner: Option<CatalogSlot> = None;
+      if let Some((mk, mop)) = mem_next
+        && mk.as_slice() == target.as_slice()
+      {
+        self.fwd_mem_cursor = Some(mk);
+        winner = Some(match mop {
+          DeltaOp::Put(entry) => CatalogSlot::Put(entry),
+          DeltaOp::Tombstone { lsn, epoch } => CatalogSlot::Tombstone { lsn, epoch },
+        });
+      }
+
+      for seg_i in 0..self.fwd_segs.len() {
+        let matches = self.fwd_segs[seg_i]
+          .front_key()
+          .is_some_and(|k| k == target.as_slice());
+        if matches {
+          if winner.is_none()
+            && let Some((_, slot)) = self.fwd_segs[seg_i].items.front()
+          {
+            winner = Some(*slot);
+          }
+          self.pop_fwd_seg(seg_i).await?;
         }
-        (None, Some((mk, mop))) => {
-          self.fwd_mem_cursor = Some(mk.as_bytes().to_vec());
-          self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-          if let DeltaOp::Put(entry) = mop {
-            return Ok(Some((ObjKey::parse(&mk)?, entry)));
-          }
-        }
-        (Some(dk), Some((mk, mop))) => match dk.cmp(mk.as_bytes()) {
-          Ordering::Less => {
-            let Some(cur) = self.fwd_disk.as_ref() else {
-              return Ok(None);
-            };
-            let key_str = str::from_utf8(&cur.key).map_err(|_| ObjErr::InvalidKey)?;
-            let key = ObjKey::parse(key_str)?;
-            let entry = cur.leaf.entry_from_val(&cur.val)?;
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            self.advance_fwd_disk().await?;
-            return Ok(Some((key, entry)));
-          }
-          Ordering::Greater => {
-            self.fwd_mem_cursor = Some(mk.as_bytes().to_vec());
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            if let DeltaOp::Put(entry) = mop {
-              return Ok(Some((ObjKey::parse(&mk)?, entry)));
-            }
-          }
-          Ordering::Equal => {
-            self.fwd_mem_cursor = Some(mk.as_bytes().to_vec());
-            self.advance_fwd_disk().await?;
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            if let DeltaOp::Put(entry) = mop {
-              return Ok(Some((ObjKey::parse(&mk)?, entry)));
-            }
-          }
-        },
+      }
+
+      self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
+      if let Some(CatalogSlot::Put(entry)) = winner {
+        let key_str = str::from_utf8(&target).map_err(|_| ObjErr::InvalidKey)?;
+        return Ok(Some((ObjKey::parse(key_str)?, entry)));
       }
     }
   }
@@ -383,57 +369,52 @@ impl CatalogCursor {
   /// Yields the next live `(ObjKey, CatalogEntry)` in descending order.
   pub async fn prev_entry(&mut self) -> ObjResult<Option<(ObjKey, CatalogEntry)>> {
     loop {
-      let mem_prev = self.prev_mem_entry().map(|(k, op)| (k.to_owned(), *op));
-      let disk_key = self.rev_disk.as_ref().map(|p| p.key.as_slice());
+      let mem_prev = self
+        .prev_mem_entry()
+        .map(|(k, op)| (k.as_bytes().to_vec(), *op));
+      let mut max_key: Option<Vec<u8>> = mem_prev.as_ref().map(|(k, _)| k.clone());
+      for seg in &self.rev_segs {
+        if let Some(sk) = seg.back_key() {
+          match max_key.as_deref() {
+            None => max_key = Some(sk.to_vec()),
+            Some(cur) if sk.cmp(cur) == Ordering::Greater => max_key = Some(sk.to_vec()),
+            _ => {}
+          }
+        }
+      }
+      let Some(target) = max_key else {
+        return Ok(None);
+      };
 
-      match (disk_key, mem_prev) {
-        (None, None) => return Ok(None),
-        (Some(_), None) => {
-          let Some(cur) = self.rev_disk.as_ref() else {
-            return Ok(None);
-          };
-          let key_str = str::from_utf8(&cur.key).map_err(|_| ObjErr::InvalidKey)?;
-          let key = ObjKey::parse(key_str)?;
-          let entry = cur.leaf.entry_from_val(&cur.val)?;
-          self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-          self.advance_rev_disk().await?;
-          return Ok(Some((key, entry)));
+      let mut winner: Option<CatalogSlot> = None;
+      if let Some((mk, mop)) = mem_prev
+        && mk.as_slice() == target.as_slice()
+      {
+        self.rev_mem_cursor = Some(mk);
+        winner = Some(match mop {
+          DeltaOp::Put(entry) => CatalogSlot::Put(entry),
+          DeltaOp::Tombstone { lsn, epoch } => CatalogSlot::Tombstone { lsn, epoch },
+        });
+      }
+
+      for seg_i in 0..self.rev_segs.len() {
+        let matches = self.rev_segs[seg_i]
+          .back_key()
+          .is_some_and(|k| k == target.as_slice());
+        if matches {
+          if winner.is_none()
+            && let Some((_, slot)) = self.rev_segs[seg_i].items.back()
+          {
+            winner = Some(*slot);
+          }
+          self.pop_rev_seg(seg_i).await?;
         }
-        (None, Some((mk, mop))) => {
-          self.rev_mem_cursor = Some(mk.as_bytes().to_vec());
-          self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-          if let DeltaOp::Put(entry) = mop {
-            return Ok(Some((ObjKey::parse(&mk)?, entry)));
-          }
-        }
-        (Some(dk), Some((mk, mop))) => match dk.cmp(mk.as_bytes()) {
-          Ordering::Greater => {
-            let Some(cur) = self.rev_disk.as_ref() else {
-              return Ok(None);
-            };
-            let key_str = str::from_utf8(&cur.key).map_err(|_| ObjErr::InvalidKey)?;
-            let key = ObjKey::parse(key_str)?;
-            let entry = cur.leaf.entry_from_val(&cur.val)?;
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            self.advance_rev_disk().await?;
-            return Ok(Some((key, entry)));
-          }
-          Ordering::Less => {
-            self.rev_mem_cursor = Some(mk.as_bytes().to_vec());
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            if let DeltaOp::Put(entry) = mop {
-              return Ok(Some((ObjKey::parse(&mk)?, entry)));
-            }
-          }
-          Ordering::Equal => {
-            self.rev_mem_cursor = Some(mk.as_bytes().to_vec());
-            self.advance_rev_disk().await?;
-            self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
-            if let DeltaOp::Put(entry) = mop {
-              return Ok(Some((ObjKey::parse(&mk)?, entry)));
-            }
-          }
-        },
+      }
+
+      self.stats.candidates_visited = self.stats.candidates_visited.saturating_add(1);
+      if let Some(CatalogSlot::Put(entry)) = winner {
+        let key_str = str::from_utf8(&target).map_err(|_| ObjErr::InvalidKey)?;
+        return Ok(Some((ObjKey::parse(key_str)?, entry)));
       }
     }
   }

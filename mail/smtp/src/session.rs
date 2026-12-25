@@ -2,15 +2,19 @@
 
 use std::net::SocketAddr;
 
+#[cfg(feature = "send")]
+use hio_exec::sleep;
 use hio_trait::TcpDriver;
 use mime_stream::{DotStep, DotUnstuffer};
 
+#[cfg(feature = "recv")]
+use crate::spi::{RouteDecision, SmtpRouteSpi};
 use crate::{
   error::{Result, SmtpError},
   io::BufferedConn,
   proto::{
-    MailParamErr, SmtpServerCfg, format_reply_line, has_rcpt_params, parse_envelope_addr,
-    parse_mail_params, sanitize_reply_msg,
+    MailParamErr, SmtpServerCfg, format_reply_line, has_rcpt_params, normalize_deliver_err_code,
+    parse_envelope_addr, parse_mail_params, sanitize_reply_msg,
   },
   spi::SmtpDeliverSpi,
 };
@@ -19,10 +23,10 @@ use crate::{
   proto::{decode_auth_plain, decode_b64_raw, is_auth_allowed},
   spi::SmtpAuthSpi,
 };
-#[cfg(feature = "recv")]
+#[cfg(any(feature = "recv", feature = "send"))]
 use crate::{
   proto::{normalize_perm_code, normalize_temp_code},
-  spi::{EnvelopeVerdict, RouteDecision, SmtpRouteSpi},
+  spi::EnvelopeVerdict,
 };
 
 /// Extra bytes drained past `max_msg_byte` so the client can read the `552` reply.
@@ -347,6 +351,9 @@ pub(crate) async fn handle_submit_auth<D: TcpDriver, A: SmtpAuthSpi>(
     }
     Ok(None) => {
       state.auth_fail_cnt = state.auth_fail_cnt.saturating_add(1);
+      if !cfg.auth_fail_delay.is_zero() {
+        sleep(cfg.auth_fail_delay).await;
+      }
       if cfg.max_auth_fail > 0 && state.auth_fail_cnt >= cfg.max_auth_fail {
         out.extend_from_slice(b"455 4.3.0 Too many failed authentication attempts\r\n");
         Ok(AuthStep::CloseSession)
@@ -368,25 +375,26 @@ pub(crate) async fn handle_submit_auth<D: TcpDriver, A: SmtpAuthSpi>(
 
 /// Handles `MAIL FROM` for submission sessions.
 #[cfg(feature = "send")]
-pub(crate) fn handle_submit_mail<P>(
+pub(crate) async fn handle_submit_mail<Del: SmtpDeliverSpi>(
   cfg: &SmtpServerCfg,
   arg: &str,
   tls_active: bool,
-  state: &mut SubmitState<P>,
+  state: &mut SubmitState<Del::Principal>,
+  deliver: &Del,
   out: &mut Vec<u8>,
 ) -> bool {
-  if state.ehlo.is_none() {
+  let Some(ehlo) = state.ehlo.as_deref() else {
     out.extend_from_slice(b"503 5.5.1 Send EHLO/HELO first\r\n");
     return false;
-  }
+  };
   if !tls_active {
     out.extend_from_slice(b"530 5.7.0 Must issue a STARTTLS command first\r\n");
     return false;
   }
-  if state.principal.is_none() {
+  let Some(principal) = state.principal.as_ref() else {
     out.extend_from_slice(b"530 5.7.0 Authentication required\r\n");
     return false;
-  }
+  };
   let Some(sender) = parse_envelope_addr(arg, "FROM", false) else {
     out.extend_from_slice(b"501 5.1.7 Bad sender address syntax\r\n");
     return false;
@@ -406,10 +414,29 @@ pub(crate) fn handle_submit_mail<P>(
       return false;
     }
   }
-  state.sender = Some(sender);
-  state.rcpt_li.clear();
-  out.extend_from_slice(b"250 2.1.0 OK\r\n");
-  true
+  match deliver
+    .check_submit_sender(state.peer, ehlo, principal, &sender)
+    .await
+  {
+    Ok(EnvelopeVerdict::Accept) => {
+      state.sender = Some(sender);
+      state.rcpt_li.clear();
+      out.extend_from_slice(b"250 2.1.0 OK\r\n");
+      true
+    }
+    Ok(EnvelopeVerdict::TempFail { code, msg }) => {
+      out.extend_from_slice(&format_reply_line(normalize_temp_code(code), &msg));
+      true
+    }
+    Ok(EnvelopeVerdict::PermFail { code, msg }) => {
+      out.extend_from_slice(&format_reply_line(normalize_perm_code(code), &msg));
+      true
+    }
+    Err(err) => {
+      out.extend_from_slice(&format_deliver_err_reply(deliver, &err));
+      true
+    }
+  }
 }
 
 /// Handles `RCPT TO` for submission sessions.
@@ -448,6 +475,23 @@ pub(crate) fn handle_submit_rcpt<P>(
   state.rcpt_li.push(rcpt);
   out.extend_from_slice(b"250 2.1.5 OK\r\n");
   true
+}
+
+pub(crate) fn format_deliver_err_reply<Del: SmtpDeliverSpi>(
+  deliver: &Del,
+  err: &Del::Err,
+) -> Vec<u8> {
+  let (code, msg) = deliver.map_deliver_err(err);
+  format_reply_line(normalize_deliver_err_code(code), &msg)
+}
+
+pub(crate) async fn write_deliver_err<D: TcpDriver, Del: SmtpDeliverSpi>(
+  conn: &mut BufferedConn<D>,
+  deliver: &Del,
+  err: &Del::Err,
+) -> Result<()> {
+  let reply = format_deliver_err_reply(deliver, err);
+  conn.write_all(&reply).await
 }
 
 /// Streams a dot-stuffed `DATA` payload directly into [`SmtpDeliverSpi`].
@@ -522,10 +566,7 @@ pub(crate) async fn stream_data<D: TcpDriver, Del: SmtpDeliverSpi>(
         if let Some(pending_tx) = active_tx.take() {
           deliver.abort(pending_tx).await;
         }
-        fail_reply = Some(format_reply_line(
-          451,
-          &format!("4.3.0 {}", sanitize_reply_msg(&err.to_string())),
-        ));
+        fail_reply = Some(format_deliver_err_reply(deliver, &err));
       }
     } else if total_byte > drain_limit || drained_wire_byte > drain_limit {
       conn
@@ -564,11 +605,7 @@ pub(crate) async fn stream_data<D: TcpDriver, Del: SmtpDeliverSpi>(
       conn.write_all(&format_reply_line(250, &msg)).await?;
     }
     Err(err) => {
-      let reply = format_reply_line(
-        451,
-        &format!("4.3.0 {}", sanitize_reply_msg(&err.to_string())),
-      );
-      conn.write_all(&reply).await?;
+      write_deliver_err(conn, deliver, &err).await?;
     }
   }
   Ok(())

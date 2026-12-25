@@ -13,19 +13,19 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
 
   let mut sst_li = Vec::with_capacity(10_000);
   for id in 1..=10_000_u64 {
-    sst_li.push(SstMeta {
-      sst_id: id,
-      level: u8::from(id > 1_000),
-      obj_key: format!("shard/99/sst/{id:020}"),
-      min_key: format!("k:{id:08}").into_bytes(),
-      max_key: format!("k:{id:08}").into_bytes(),
-      size_byte: 4096,
-      entry_cnt: 32,
-    });
+    sst_li.push(SstMeta::new(
+      id,
+      u8::from(id > 1_000),
+      format!("k:{id:08}").into_bytes(),
+      format!("k:{id:08}").into_bytes(),
+      4096,
+      32,
+    ));
   }
   let seed_manifest = Manifest {
     shard_id: 99,
     epoch: 1,
+    edit_seq: 0,
     next_sst_id: 10_001,
     wal_flushed_seq: 0,
     low_watermark_seq: 0,
@@ -38,20 +38,23 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
     .await
     .unwrap();
 
-  let lsm = LsmEngine::<_, PlatDriver, _>::open_with_cache(LsmCfg::new(99, Epoch(1)), obj, cache)
-    .await
-    .unwrap();
+  let lsm = LsmEngine::<_, PlatDriver, _>::open_with_cache(
+    LsmCfg::new(99, Epoch(1)),
+    obj.clone(),
+    cache,
+  )
+  .await
+  .unwrap();
 
   let input_ids: Vec<u64> = (1..=1_000_u64).collect();
-  let output_meta = SstMeta {
-    sst_id: 10_001,
-    level: 1,
-    obj_key: "shard/99/sst/00000000000000010001".to_string(),
-    min_key: b"k:00000001".to_vec(),
-    max_key: b"k:00001000".to_vec(),
-    size_byte: 65_536,
-    entry_cnt: 1000,
-  };
+  let output_meta = SstMeta::new(
+    10_001,
+    1,
+    b"k:00000001".to_vec(),
+    b"k:00001000".to_vec(),
+    65_536,
+    1000,
+  );
 
   // Colliding output ID with surviving SST 1001 must be rejected cleanly.
   let mut collide_meta = output_meta.clone();
@@ -73,15 +76,14 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
   assert!(!snap.sst_li.iter().any(|m| m.sst_id <= 1_000));
 
   // Stale replay referencing already-compacted SST 500 must be rejected.
-  let second_out = SstMeta {
-    sst_id: 10_002,
-    level: 1,
-    obj_key: "shard/99/sst/00000000000000010002".to_string(),
-    min_key: b"k:00000500".to_vec(),
-    max_key: b"k:00000500".to_vec(),
-    size_byte: 1024,
-    entry_cnt: 1,
-  };
+  let second_out = SstMeta::new(
+    10_002,
+    1,
+    b"k:00000500".to_vec(),
+    b"k:00000500".to_vec(),
+    1024,
+    1,
+  );
   assert!(matches!(
     lsm.publish_compaction(&[500], vec![second_out]).await,
     Err(LsmErr::ManifestConflict { .. })

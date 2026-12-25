@@ -25,6 +25,7 @@ use crate::{
     SVC_WITNESS, envelope_from_wire,
   },
   snap::{parse_snap_req, serve_snap_stream},
+  spool::SnapSpoolStore,
 };
 
 /// Boxed `!Send` future returned by [`WitnessExtHandler::handle`].
@@ -44,11 +45,11 @@ pub trait WitnessExtHandler<D: UdpDriver + 'static> {
   ) -> ExtHandlerFut<'a>;
 }
 
-pub(super) struct WitnessRpcHandler<D: UdpDriver> {
-  pub(super) inner: Rc<NodeInner<D>>,
+pub(super) struct WitnessRpcHandler<D: UdpDriver, S: SnapSpoolStore> {
+  pub(super) inner: Rc<NodeInner<D, S>>,
 }
 
-impl<D: UdpDriver> Clone for WitnessRpcHandler<D> {
+impl<D: UdpDriver, S: SnapSpoolStore> Clone for WitnessRpcHandler<D, S> {
   fn clone(&self) -> Self {
     Self {
       inner: Rc::clone(&self.inner),
@@ -56,7 +57,7 @@ impl<D: UdpDriver> Clone for WitnessRpcHandler<D> {
   }
 }
 
-impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
+impl<D: UdpDriver + 'static, S: SnapSpoolStore> RpcHandler<D> for WitnessRpcHandler<D, S> {
   async fn handle(
     &self,
     ctx: CallCtx,
@@ -152,8 +153,8 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
   }
 }
 
-fn validate_envelope<D: UdpDriver + 'static>(
-  inner: &NodeInner<D>,
+fn validate_envelope<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
   env: &Envelope,
 ) -> Result<(), &'static str> {
   if env.to != inner.self_id {
@@ -171,8 +172,8 @@ fn validate_envelope<D: UdpDriver + 'static>(
   }
 }
 
-async fn handle_envelope<D: UdpDriver + 'static>(
-  inner: &Rc<NodeInner<D>>,
+async fn handle_envelope<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &Rc<NodeInner<D, S>>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream: &mut PlainStream<D>,
@@ -376,8 +377,8 @@ fn msg_may_persist(msg: &Msg) -> bool {
   )
 }
 
-async fn execute_deliver<D: UdpDriver + 'static>(
-  inner: &Rc<NodeInner<D>>,
+async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &Rc<NodeInner<D, S>>,
   ctx: &CallCtx,
   env: Envelope,
 ) -> DriverResult<EnvelopeAck> {

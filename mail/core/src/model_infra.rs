@@ -53,6 +53,8 @@ pub struct HostIpRecord {
   pub v6_ptr_delegated: bool,
   /// Selection weight.
   pub weight: u16,
+  /// Optional IPv6 warm-up start timestamp in milliseconds (`ML25`).
+  pub warmup_started_ms: Option<u64>,
   /// Report timestamp.
   pub reported_ms: u64,
 }
@@ -165,6 +167,8 @@ pub struct IpPoolMemberRecord {
   pub v6_prefix: Option<Vec<u8>>,
   /// Selection weight.
   pub weight: u16,
+  /// Optional member warm-up start timestamp in milliseconds (`ML25`).
+  pub warmup_started_ms: Option<u64>,
   /// Whether the member is enabled.
   pub enabled: bool,
 }

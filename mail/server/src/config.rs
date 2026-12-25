@@ -31,6 +31,10 @@ pub struct MailServerConfig {
   pub strict_dmarc_temp_err: bool,
   /// Optional 32-byte SRS HMAC key shared across MX nodes; defaults to boot-key derived secret.
   pub srs_secret: Option<[u8; 32]>,
+  /// Local-parts authorized to process inbound RFC 5965 ARF/FBL complaint reports (`RV38_02`).
+  pub fbl_local_parts: Vec<String>,
+  /// Optional additional reporter domains whose DKIM/SPF PASS authorizes ARF processing even when DMARC is absent.
+  pub trusted_fbl_domains: Vec<String>,
 }
 
 impl Default for MailServerConfig {
@@ -48,6 +52,8 @@ impl Default for MailServerConfig {
       max_received_hops: 50,
       strict_dmarc_temp_err: false,
       srs_secret: None,
+      fbl_local_parts: vec!["fbl".to_owned(), "abuse".to_owned()],
+      trusted_fbl_domains: Vec::new(),
     }
   }
 }
@@ -151,6 +157,20 @@ pub fn parse_server_config(input: &str) -> Result<MailServerConfig> {
       }
       "strict_dmarc_temp_err" => {
         cfg.strict_dmarc_temp_err = parse_bool(value)?;
+      }
+      "fbl_local_parts" => {
+        cfg.fbl_local_parts = value
+          .split(',')
+          .map(|s| s.trim().to_ascii_lowercase())
+          .filter(|s| !s.is_empty())
+          .collect();
+      }
+      "trusted_fbl_domains" => {
+        cfg.trusted_fbl_domains = value
+          .split(',')
+          .map(|s| s.trim().to_ascii_lowercase())
+          .filter(|s| !s.is_empty())
+          .collect();
       }
       _ => return Err(Error::Config("unknown mail.nt key")),
     }

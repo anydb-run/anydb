@@ -115,7 +115,17 @@ pub fn spawn_bootstrap_poll_watcher<B: KvStore + Clone + 'static>(
 #[inline]
 pub(super) fn is_transient_tenant_err(err: &TenantError) -> bool {
   match err {
-    TenantError::Kv(kv) => kv.is_retryable() || matches!(kv, KvErr::LockTimeout),
+    TenantError::Kv(kv) => {
+      kv.is_retryable()
+        || matches!(kv, KvErr::LockTimeout)
+        || matches!(
+          kv,
+          KvErr::Internal(msg)
+            if msg.contains("not routable")
+              || msg.contains("unroutable")
+              || msg.contains("missing peer")
+        )
+    }
     TenantError::Spi(SpiError::Timeout) => true,
     _ => false,
   }
@@ -149,10 +159,12 @@ async fn try_init_once<B: KvStore + Clone>(
       ))),
       Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
         Ok(true) => Ok(InitOutcome::AlreadyInitialized),
-        Ok(false) => Err(InitStepErr::Fatal(String::from("bootstrap failed: conflict"))),
-        Err(err) if is_transient_tenant_err(&err) => {
-          Err(InitStepErr::Transient(format!("bootstrap status recheck failed: {err}")))
-        }
+        Ok(false) => Err(InitStepErr::Fatal(String::from(
+          "bootstrap failed: conflict",
+        ))),
+        Err(err) if is_transient_tenant_err(&err) => Err(InitStepErr::Transient(format!(
+          "bootstrap status recheck failed: {err}"
+        ))),
         Err(err) => Err(InitStepErr::Fatal(format!(
           "bootstrap status recheck failed: {err}"
         ))),
@@ -162,9 +174,9 @@ async fn try_init_once<B: KvStore + Clone>(
       }
       Err(err) => Err(InitStepErr::Fatal(format!("bootstrap failed: {err}"))),
     },
-    Err(err) if is_transient_tenant_err(&err) => {
-      Err(InitStepErr::Transient(format!("bootstrap status check failed: {err}")))
-    }
+    Err(err) if is_transient_tenant_err(&err) => Err(InitStepErr::Transient(format!(
+      "bootstrap status check failed: {err}"
+    ))),
     Err(err) => Err(InitStepErr::Fatal(format!(
       "bootstrap status check failed: {err}"
     ))),

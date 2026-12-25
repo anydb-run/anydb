@@ -7,7 +7,7 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{
   InvalidationKey, WatchId, WatchKind, WatchPayload, WatchScope, WatchSub,
-  intake::{IntakeRx, IntakeTx, bounded_intake},
+  intake::{IntakeRx, IntakeTx, SharedByteBudget, bounded_intake},
 };
 
 /// Invalidations a slow core still owes, in delivery order.
@@ -178,7 +178,7 @@ pub(super) struct WatchState {
   pub(super) pending_li: VecDeque<PendingPublish>,
   pub(super) pending_cap: usize,
   pub(super) pending_byte: usize,
-  pub(super) pending_byte_cap: usize,
+  pub(super) budget: SharedByteBudget,
   pub(super) exact_map: HashMap<Vec<u8>, Vec<usize>>,
   pub(super) prefix_li: Vec<usize>,
   pub(super) prefix_pos: HashMap<usize, usize>,
@@ -207,7 +207,12 @@ pub(super) struct WatchState {
 }
 
 impl WatchState {
-  pub(super) fn new(core_cnt: usize, intake_cap: usize, pending_cap: usize, byte_cap: usize) -> Self {
+  pub(super) fn new(
+    core_cnt: usize,
+    intake_cap: usize,
+    pending_cap: usize,
+    byte_cap: usize,
+  ) -> Self {
     let (intake_tx, intake_rx) = bounded_intake(intake_cap);
     Self {
       intake_tx,
@@ -215,7 +220,7 @@ impl WatchState {
       pending_li: VecDeque::new(),
       pending_cap: pending_cap.max(1),
       pending_byte: 0,
-      pending_byte_cap: byte_cap.max(1),
+      budget: SharedByteBudget::new(byte_cap),
       exact_map: HashMap::new(),
       prefix_li: Vec::new(),
       prefix_pos: HashMap::new(),

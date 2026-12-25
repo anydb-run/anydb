@@ -13,7 +13,7 @@ mod replay;
 mod scan;
 mod wal_read;
 
-pub use anydb_kv_format::CompressionKind;
+pub use anydb_kv_format::{CompressionKind, KeySplitFn, full_key_split};
 pub use anydb_spi_cache::CacheHint;
 pub use config::{AsyncLossWindow, DurabilityMode, LsmCfg, TierIoStats, TierStatSnapshot};
 pub use engine::LsmEngine;

@@ -424,7 +424,10 @@ async fn send_witness_cmd<T: Send>(
     Ok(Ok(Ok(val))) => Ok(val),
     Ok(Ok(Err(err))) => Err(Box::new(json_response(
       StatusCode::BAD_REQUEST,
-      format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
+      format!(
+        "{{\"ok\":false,\"error\":\"{}\"}}",
+        json_escape(&err.to_string())
+      ),
     ))),
     _ => Err(Box::new(json_response(
       StatusCode::GATEWAY_TIMEOUT,
@@ -435,12 +438,21 @@ async fn send_witness_cmd<T: Send>(
 
 async fn witness_status(ctx: Ctx<AdminState>) -> Response {
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+    return json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
+    );
   };
   match send_witness_cmd(tx, |reply| WitnessCtrlCmd::Status { reply }).await {
     Ok(st) => match sonic_rs::to_string(&st) {
       Ok(body) => json_response(StatusCode::OK, body),
-      Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+      Err(err) => json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!(
+          "{{\"ok\":false,\"error\":\"{}\"}}",
+          json_escape(&err.to_string())
+        ),
+      ),
     },
     Err(resp) => *resp,
   }
@@ -448,17 +460,42 @@ async fn witness_status(ctx: Ctx<AdminState>) -> Response {
 
 async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+    return json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
+    );
   };
   let body: WitnessCandidateBody = match sonic_rs::from_slice(ctx.body()) {
     Ok(v) => v,
-    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+    Err(err) => {
+      return json_response(
+        StatusCode::BAD_REQUEST,
+        format!(
+          "{{\"ok\":false,\"error\":\"{}\"}}",
+          json_escape(&err.to_string())
+        ),
+      );
+    }
   };
   let addr: SocketAddr = match body.addr.parse() {
     Ok(a) => a,
-    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+    Err(err) => {
+      return json_response(
+        StatusCode::BAD_REQUEST,
+        format!(
+          "{{\"ok\":false,\"error\":\"{}\"}}",
+          json_escape(&err.to_string())
+        ),
+      );
+    }
   };
-  match send_witness_cmd(tx, |reply| WitnessCtrlCmd::AddCandidate { peer_id: body.node_id, addr, reply }).await {
+  match send_witness_cmd(tx, |reply| WitnessCtrlCmd::AddCandidate {
+    peer_id: body.node_id,
+    addr,
+    reply,
+  })
+  .await
+  {
     Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
     Err(resp) => *resp,
   }
@@ -466,16 +503,30 @@ async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
 
 async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+    return json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
+    );
   };
   let body: WitnessReconfigBody = match sonic_rs::from_slice(ctx.body()) {
     Ok(v) => v,
-    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+    Err(err) => {
+      return json_response(
+        StatusCode::BAD_REQUEST,
+        format!(
+          "{{\"ok\":false,\"error\":\"{}\"}}",
+          json_escape(&err.to_string())
+        ),
+      );
+    }
   };
   let mut candidate_addrs = Vec::with_capacity(body.candidates.len());
   for c in body.candidates {
     let Ok(addr) = c.addr.parse::<SocketAddr>() else {
-      return json_response(StatusCode::BAD_REQUEST, String::from("{\"ok\":false,\"error\":\"invalid candidate addr\"}"));
+      return json_response(
+        StatusCode::BAD_REQUEST,
+        String::from("{\"ok\":false,\"error\":\"invalid candidate addr\"}"),
+      );
     };
     candidate_addrs.push((c.node_id, addr));
   }
@@ -483,7 +534,9 @@ async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
     target_voters: body.voters,
     candidate_addrs,
     reply,
-  }).await {
+  })
+  .await
+  {
     Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
     Err(resp) => *resp,
   }

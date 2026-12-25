@@ -1,7 +1,7 @@
 //! Shard orphan takeover watcher, shard control router, and peer KV RPC server.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{net::SocketAddr, rc::Rc};
+use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_kv_rpc::KvRpcHandler;
 use anydb_net::Shutdown;
@@ -18,7 +18,7 @@ use super::{
   super::{
     bootstrap::ListenerHandle,
     node::plain_cfg,
-    node_kv::{CoreLeaseCmd, KvNodeMesh, kv_service_peer_addr},
+    node_kv::{AcquireErr, CoreLeaseCmd, KvNodeMesh, kv_service_peer_addr},
     node_topo::{NodePeerRpcHandler, NodeShardCtrlCmd},
     sched::BACKGROUND_GROUP,
   },
@@ -141,10 +141,8 @@ pub(super) fn spawn_orphan_takeover_watcher(
             return;
           };
           let _permit = OwnedSemPermit::from_permit(&t_sem, permit);
-          for _ in 0..24_u8 {
-            if t_stop.hit() {
-              break;
-            }
+          let deadline = Instant::now() + Duration::from_secs(24);
+          while Instant::now() < deadline && !t_stop.hit() {
             let Ok(Some((cur_owner, None))) = t_mesh.topo.shard_owner(ShardId::new(sid)).await
             else {
               break;
@@ -168,11 +166,17 @@ pub(super) fn spawn_orphan_takeover_watcher(
             }
             match select(t_stop.wait(), rrx.recv()).await {
               Either::Right(Ok(Ok(_))) => break,
-              Either::Right(Ok(Err(err))) if err.is_retryable_when_owner(true) => {
-                if matches!(
-                  select(t_stop.wait(), sleep(Duration::from_millis(250))).await,
-                  Either::Left(())
-                ) {
+              Either::Right(Ok(Err(err)))
+                if err.is_retryable_when_owner(true)
+                  || matches!(err, AcquireErr::HeldByPeer { .. }) =>
+              {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero()
+                  || matches!(
+                    select(t_stop.wait(), sleep(Duration::from_millis(500).min(rem))).await,
+                    Either::Left(())
+                  )
+                {
                   break;
                 }
               }

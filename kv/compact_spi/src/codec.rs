@@ -21,8 +21,6 @@ use crate::subtask::{
 
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
-/// Previous v5 wire format accepted on read for backwards compatibility.
-const COMPACTIONS_VER_V5: u16 = 5;
 /// Supported binary format version (`crc32c_simd` + `icode` payload with subcompaction metadata).
 pub const COMPACTIONS_VER: u16 = 6;
 /// Fixed `.compactions` CAS header length in bytes.
@@ -62,7 +60,6 @@ type JobWireOwned = (
   Option<String>,
   (u64, u64, Option<u64>, u64, Option<String>),
 );
-type BodyWireV5Owned = (u64, u64, u64, u64, u64, Vec<u64>, Vec<JobWireOwned>);
 type CkptWireOwned = (Option<Vec<u8>>, Vec<u64>, u64, u64);
 type ExtWireOwned = (
   (u64, Option<u64>, u32, u32),
@@ -206,7 +203,7 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
   prefix.extend_from_slice(&state.manifest_fence.min_l0_ulid_ms.to_le_bytes());
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&prefix[8..]);
+  hasher.update(&prefix);
   hasher.update(&body);
   let crc = hasher.finalize();
 
@@ -227,22 +224,27 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
   if raw.len() < HEADER_LEN || raw[..4] != COMPACTIONS_MAGIC {
     return Err(CompactErr::CorruptFormat);
   }
+  let expected_crc = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]);
+  let body = &raw[HEADER_LEN..];
+
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&raw[..32]);
+  hasher.update(body);
+  if hasher.finalize() != expected_crc {
+    return Err(CompactErr::CorruptFormat);
+  }
+
   let ver = u16::from_le_bytes([raw[4], raw[5]]);
-  if ver != COMPACTIONS_VER && ver != COMPACTIONS_VER_V5 {
+  if ver != COMPACTIONS_VER {
+    return Err(CompactErr::CorruptFormat);
+  }
+  let flags = u16::from_le_bytes([raw[6], raw[7]]);
+  if flags != 0 {
     return Err(CompactErr::CorruptFormat);
   }
   let compactor_epoch = Epoch(read_arr_u64(&raw[8..16])?);
   let manifest_ver = read_arr_u64(&raw[16..24])?;
   let min_l0_ulid_ms = read_arr_u64(&raw[24..32])?;
-  let expected_crc = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]);
-  let body = &raw[HEADER_LEN..];
-
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&raw[8..32]);
-  hasher.update(body);
-  if hasher.finalize() != expected_crc {
-    return Err(CompactErr::CorruptFormat);
-  }
 
   let (
     version,
@@ -254,13 +256,7 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
     protected_raw,
     jobs_raw,
     ext_raw,
-  ) = if ver == COMPACTIONS_VER_V5 {
-    let (v, njob, nsst, wal, man, prot, jobs): BodyWireV5Owned =
-      icode::decode(body).map_err(|_| CompactErr::CorruptFormat)?;
-    (v, njob, nsst, 1_u64, wal, man, prot, jobs, Vec::new())
-  } else {
-    icode::decode::<BodyWireV6Owned>(body).map_err(|_| CompactErr::CorruptFormat)?
-  };
+  ) = icode::decode::<BodyWireV6Owned>(body).map_err(|_| CompactErr::CorruptFormat)?;
 
   let protected_sst_li: Vec<SstId> = protected_raw.into_iter().map(SstId).collect();
   let job_li = decode_jobs(jobs_raw)?;

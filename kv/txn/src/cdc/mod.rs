@@ -11,7 +11,6 @@ use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, KvErr};
 use anydb_spi_obj::ObjStore;
 use hio_trait::FsExtDriver;
 use hlc_clock::HlcTs;
-
 pub use merge::merge_shard_cdc_pages;
 pub(crate) use merge::merge_shard_cdc_pages_with_ts_cache;
 use merge::{CdcPollFilter, drain_ordered_events, has_enough_ordered_events};
@@ -240,7 +239,10 @@ fn push_wal_records_into_grouped(
   Ok(())
 }
 
-fn decode_segment_sorted(rec_li: &[WalRecord], min_seq: u64) -> Result<Rc<[DecodedWalEvent]>, CdcPollErr> {
+fn decode_segment_sorted(
+  rec_li: &[WalRecord],
+  min_seq: u64,
+) -> Result<Rc<[DecodedWalEvent]>, CdcPollErr> {
   let mut grouped = MvccGroupedMap::new();
   push_wal_records_into_grouped(rec_li, min_seq, &mut grouped)?;
   let total: usize = grouped.values().map(BTreeMap::len).sum();
@@ -359,7 +361,10 @@ pub(crate) async fn compute_shard_resolved_bound_cached<O: ObjStore, D: FsExtDri
   let min_in_flight = engine
     .min_in_flight_commit_ts()
     .map(|(ms, log)| HlcTs::new(ms, log));
-  Ok((resolved_ts_from_bounds(min_intent_ts, min_in_flight), min_in_flight))
+  Ok((
+    resolved_ts_from_bounds(min_intent_ts, min_in_flight),
+    min_in_flight,
+  ))
 }
 
 fn summarize_wal_records(first_seq: u64, rec_li: &[WalRecord], min_seq: u64) -> WalSegSummary {

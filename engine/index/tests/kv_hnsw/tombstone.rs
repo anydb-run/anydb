@@ -2,7 +2,9 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
-use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, encode_adjacency, encode_vector};
+use anydb_index::{
+  Error, KvHnsw, KvHnswIndex, VectorMetric, decode_node_layers, encode_node_layers, encode_vector,
+};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
@@ -43,11 +45,11 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     index
       .mark_tombstone(removed, TimeoutBudget::empty())
       .await?;
-    assert!(
-      kv.get(&spec.tombstone_key(removed)?, None, None)
-        .await?
-        .is_some()
-    );
+    let marked_adj = kv
+      .get(&spec.adjacency_key(removed)?, None, None)
+      .await?
+      .ok_or(Error::CorruptEntry("missing merged adjacency row"))?;
+    assert!(decode_node_layers(&marked_adj)?.tombstone);
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 1);
 
     let base = spec.base_prefix()?;
@@ -55,7 +57,7 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     let pair_li = kv
       .scan(&KeyRange::forward(base, end, 1_000), None, None)
       .await?;
-    let node_bytes = KvHnsw::scatter(removed).to_be_bytes();
+    let node_bytes = removed.to_be_bytes();
     let leftover = pair_li.iter().any(|pair| pair.key.ends_with(&node_bytes));
     assert!(!leftover, "tombstoned node rows were not cleaned");
 
@@ -106,7 +108,7 @@ fn tombstone_cleanup_hides_removed_node_without_full_level_scan() -> TestResult 
     );
     assert!(
       raw_kv
-        .get(&spec.adjacency_key(0, removed)?, None, None)
+        .get(&spec.adjacency_key(removed)?, None, None)
         .await?
         .is_none(),
       "the removed node kept its adjacency row"
@@ -236,24 +238,19 @@ fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
       (4, vec![2]),
     ] {
       mutation_li.push(CatalogMutation::put(
-        &spec.adjacency_key(0, node)?,
-        &encode_adjacency(&neighbor_li),
+        &spec.adjacency_key(node)?,
+        &encode_node_layers(node < 3, &[&neighbor_li])?,
       ));
     }
     for node in 0..3_u64 {
-      mutation_li.push(CatalogMutation::put(
-        &spec.tombstone_key(node)?,
-        &1_u64.to_be_bytes(),
-      ));
       mutation_li.push(CatalogMutation::put(&spec.delta_key(node)?, &[1_u8]));
     }
     let state_key = spec.state_key()?;
-    let mut state = vec![3_u8];
+    let mut state = vec![4_u8, 1_u8];
     state.extend_from_slice(&0_u32.to_le_bytes());
-    state.extend_from_slice(&0_u64.to_be_bytes());
-    state.push(1);
-    state.extend_from_slice(&0_u64.to_be_bytes());
-    state.extend_from_slice(&0_u64.to_be_bytes());
+    state.extend_from_slice(&0_u64.to_le_bytes());
+    state.extend_from_slice(&0_u64.to_le_bytes());
+    state.extend_from_slice(&0_u64.to_le_bytes());
     mutation_li.push(CatalogMutation::put(&state_key, &state));
     commit_mutation_li(&kv, mutation_li, TimeoutBudget::empty()).await?;
 

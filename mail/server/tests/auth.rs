@@ -286,5 +286,14 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
         .is_none()
     );
     assert_eq!(server.auth_stats().kdf_cnt, kdf_before);
+
+    // Cross-IP isolation (ML14): IP-B (198.51.100.77) authenticating the SAME account
+    // succeeds immediately without being locked out by IP-A's failure backoff.
+    let from_ip_b = server
+      .authenticate("198.51.100.77", "alice@alpha.example", b"alpha-secret")
+      .await
+      .expect("ip-b auth")
+      .expect("ip-b must not be blocked by ip-a lockout");
+    assert_eq!(from_ip_b.mailbox, "alice@alpha.example");
   });
 }

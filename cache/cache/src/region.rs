@@ -1,68 +1,38 @@
-//! Append-only fixed-size region cache with FIFO reclamation and `hio_fs` acceleration.
+//! Append-only fixed-size region cache with O(1) epoch reclamation, v2 aligned batch framing,
+//! compact zero-heap-allocation index, and `hio_fs` acceleration.
 
 use core::{
   cell::{Cell, RefCell},
-  mem::take,
   num::NonZeroU64,
 };
 use std::{io::Error as StdIoError, rc::Rc};
 
-use hio_buf::io_align;
 use hio_fs::{
   DEFAULT_MAX_INFLIGHT_COST, File, FixedBufPool, IoClass, IoOpKind, IoSched, create_dir_all,
 };
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
 
-use crate::format::{ENTRY_HDR_LEN, REGION_HDR_LEN, crc32, decode_entry_hdr, encode_entry_into};
+use crate::format::{
+  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, encode_entry_into, verify_entry_frame,
+};
 
 mod cfg;
+mod index;
 mod io;
 mod queue;
 
 pub use cfg::{DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
+use index::{CacheState, KeyHash, MAX_FRAME_LEN, MAX_REGION_CNT, RegionMeta, Slot};
 
 const MIN_REGION_CNT: usize = 2;
-const MIN_REGION_BYTE: u64 = 4096;
 const DEFAULT_SCHED_COST: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_INFLIGHT_COST) {
   Some(val) => val,
   None => NonZeroU64::MIN,
 };
 
-#[derive(Clone, Copy)]
-struct Slot {
-  region_id: u32,
-  epoch: u64,
-  off: u64,
-  frame_len: u32,
-  val_len: u32,
-}
-
-struct RegionMeta<D: FsExtDriver> {
-  epoch: u64,
-  write_off: u64,
-  file: Option<Rc<File<D>>>,
-  keys: Vec<Rc<[u8]>>,
-}
-
-struct CacheState<D: FsExtDriver> {
-  region_li: Vec<RegionMeta<D>>,
-  index: HashMap<Rc<[u8]>, Slot>,
-  active_id: usize,
-  next_gen: u64,
-  live_bytes: u64,
-  evicted_region_cnt: u64,
-  evicted_entry_cnt: u64,
-  last_recover_peak_bytes: usize,
-  last_reclaim_touched_keys: usize,
-  stage_base_off: u64,
-  stage_buf: Vec<u8>,
-  dirty_stage: bool,
-  direct_active: bool,
-}
-
 /// Single-threaded append-only region cache with resident handles, single-read
-/// indexed lookups, per-region reverse-index reclamation, and `IoSched` prioritization.
+/// indexed lookups, O(1) epoch-based reclamation, and `IoSched` prioritization.
 pub struct RegionCache<D: FsExtDriver> {
   driver: Rc<D>,
   cfg: Rc<RegionCfg>,
@@ -122,7 +92,13 @@ impl<D: FsExtDriver> RegionCache<D> {
     cfg: RegionCfg,
     injected_pool: Option<FixedBufPool<D>>,
   ) -> DiskCacheResult<Self> {
-    if cfg.region_cnt < MIN_REGION_CNT || cfg.region_byte < MIN_REGION_BYTE {
+    let align = hio_buf::io_align().max(4096);
+    if cfg.region_cnt < MIN_REGION_CNT
+      || cfg.region_cnt > MAX_REGION_CNT
+      || cfg.region_byte < (align as u64).saturating_mul(2)
+      || cfg.region_byte > u64::from(u32::MAX)
+      || !cfg.region_byte.is_multiple_of(align as u64)
+    {
       return Err(DiskCacheErr::InvalidCfg);
     }
     create_dir_all(&*driver, &cfg.root).await.map_err(map_io)?;
@@ -131,7 +107,6 @@ impl<D: FsExtDriver> RegionCache<D> {
       .io_sched
       .clone()
       .unwrap_or_else(|| Rc::new(IoSched::new(DEFAULT_SCHED_COST)));
-    let align = io_align().max(4096);
     let fixed_pool = injected_pool.or_else(|| {
       if cfg.fixed_buf_slots > 0 && driver.fixed_buf() {
         let block_size = round_up(cfg.fixed_buf_block_size.max(align), align);
@@ -141,28 +116,38 @@ impl<D: FsExtDriver> RegionCache<D> {
       }
     });
 
+    let direct_active = cfg.direct;
+    let effective_region_byte = cfg.region_byte;
     let mut region_li = Vec::with_capacity(cfg.region_cnt);
     let mut replay_order = Vec::new();
     let mut max_gen = 0_u64;
-    let direct_active = cfg.direct;
-    if direct_active && cfg.region_byte < align as u64 {
-      return Err(DiskCacheErr::InvalidCfg);
-    }
 
     if cfg.recover_mode == RecoverMode::None {
       for _ in 0..cfg.region_cnt {
         region_li.push(RegionMeta {
           epoch: 0,
-          write_off: REGION_HDR_LEN as u64,
+          write_off: align as u64,
+          last_batch_crc: 0,
+          live_bytes: 0,
+          live_entries: 0,
           file: None,
-          keys: Vec::new(),
         });
       }
     } else {
       for id in 0..cfg.region_cnt {
         let path = io::region_path(&cfg.root, id);
-        let (epoch, file) =
-          io::open_and_read_epoch(&driver, &path, direct_active, cfg.recover_mode).await?;
+        let (epoch, file) = io::open_and_read_epoch(
+          &driver,
+          io::OpenEpochReq {
+            path: &path,
+            region_id: id as u32,
+            align,
+            region_byte: effective_region_byte,
+            direct: direct_active,
+            mode: cfg.recover_mode,
+          },
+        )
+        .await?;
         if epoch > max_gen {
           max_gen = epoch;
         }
@@ -171,89 +156,80 @@ impl<D: FsExtDriver> RegionCache<D> {
         }
         region_li.push(RegionMeta {
           epoch,
-          write_off: REGION_HDR_LEN as u64,
+          write_off: align as u64,
+          last_batch_crc: 0,
+          live_bytes: 0,
+          live_entries: 0,
           file,
-          keys: Vec::new(),
         });
       }
     }
 
-    let effective_region_byte = if direct_active {
-      cfg.region_byte - (cfg.region_byte % align as u64)
-    } else {
-      cfg.region_byte
-    };
-    if effective_region_byte < MIN_REGION_BYTE {
-      return Err(DiskCacheErr::InvalidCfg);
-    }
-
     replay_order.sort_by_key(|&(epoch, id)| (epoch, id));
-    let mut index = HashMap::new();
-    let mut active_id = 0_usize;
-    let mut peak_recover_bytes = 0_usize;
+    let mut state = CacheState {
+      region_li,
+      index: HashMap::new(),
+      active_id: 0,
+      next_gen: 1,
+      total_live_bytes: 0,
+      total_live_entries: 0,
+      evicted_region_cnt: 0,
+      evicted_entry_cnt: 0,
+      last_recover_peak_bytes: 0,
+      stage_base_off: align as u64,
+      stage_buf: Vec::new(),
+      stage_entry_cnt: 0,
+      dirty_stage: false,
+      direct_active,
+    };
     let mut scan_ctx = io::ScanCtx {
       region_id: 0,
       epoch: 0,
       region_byte: effective_region_byte,
       window_byte: cfg.recover_window_byte.max(align),
       mode: cfg.recover_mode,
-      direct: direct_active,
       align,
     };
     for &(epoch, id) in &replay_order {
-      if let Some(file) = region_li[id].file.clone() {
+      if let Some(file) = state.region_li[id].file.clone() {
         scan_ctx.region_id = id as u32;
         scan_ctx.epoch = epoch;
-        let (end_off, peak) =
-          io::scan_region_into_index(&file, scan_ctx, &mut index, &mut region_li[id].keys).await?;
-        peak_recover_bytes = peak_recover_bytes.max(peak);
-        region_li[id].write_off = end_off;
-        active_id = id;
+        let out = io::scan_region_into_index(&file, scan_ctx, &mut state).await?;
+        state.last_recover_peak_bytes = state.last_recover_peak_bytes.max(out.peak_bytes);
+        state.region_li[id].write_off = out.end_off;
+        state.region_li[id].last_batch_crc = out.last_batch_crc;
+        state.active_id = id;
       }
     }
 
-    let (next_gen, stage_base_off, stage_buf) = if max_gen == 0 {
-      let path = io::region_path(&cfg.root, 0);
-      let (file, hdr_stage) = io::init_region(&driver, &path, 1, direct_active, align).await?;
-      region_li[0] = RegionMeta {
+    if max_gen == 0 {
+      let file = io::init_region(
+        &driver,
+        io::InitRegionReq {
+          root: &cfg.root,
+          region_id: 0,
+          epoch: 1,
+          region_byte: effective_region_byte,
+          direct: direct_active,
+          align,
+        },
+      )
+      .await?;
+      state.region_li[0] = RegionMeta {
         epoch: 1,
-        write_off: REGION_HDR_LEN as u64,
+        write_off: align as u64,
+        last_batch_crc: 0,
+        live_bytes: 0,
+        live_entries: 0,
         file: Some(Rc::new(file)),
-        keys: Vec::new(),
       };
-      active_id = 0;
-      let base = if direct_active {
-        0
-      } else {
-        REGION_HDR_LEN as u64
-      };
-      (2, base, hdr_stage)
+      state.active_id = 0;
+      state.next_gen = 2;
+      state.stage_base_off = align as u64;
     } else {
-      let active_off = region_li[active_id].write_off;
-      let (base, stage) = if direct_active {
-        let tail = (active_off % align as u64) as usize;
-        if tail > 0 {
-          let base = active_off - tail as u64;
-          let file = region_li[active_id]
-            .file
-            .as_ref()
-            .ok_or(DiskCacheErr::Corrupt)?;
-          let sector_buf = io::load_tail_sector(file, base, tail, align).await?;
-          (base, sector_buf)
-        } else {
-          (active_off, Vec::new())
-        }
-      } else {
-        (active_off, Vec::new())
-      };
-      (max_gen.saturating_add(1), base, stage)
-    };
-
-    let live_bytes = index
-      .values()
-      .filter(|slot| region_li[slot.region_id as usize].epoch == slot.epoch)
-      .map(|slot| u64::from(slot.val_len))
-      .sum();
+      state.next_gen = max_gen.saturating_add(1);
+      state.stage_base_off = state.region_li[state.active_id].write_off;
+    }
 
     Ok(Self {
       driver,
@@ -266,50 +242,43 @@ impl<D: FsExtDriver> RegionCache<D> {
       fixed_read_cnt: Rc::new(Cell::new(0)),
       fixed_write_cnt: Rc::new(Cell::new(0)),
       corrupt_cnt: Rc::new(Cell::new(0)),
-      state: Rc::new(RefCell::new(CacheState {
-        region_li,
-        index,
-        active_id,
-        next_gen,
-        live_bytes,
-        evicted_region_cnt: 0,
-        evicted_entry_cnt: 0,
-        last_recover_peak_bytes: peak_recover_bytes,
-        last_reclaim_touched_keys: 0,
-        stage_base_off,
-        stage_buf,
-        dirty_stage: false,
-        direct_active,
-      })),
+      state: Rc::new(RefCell::new(state)),
     })
   }
 
   /// Number of live indexed keys across valid regions.
   #[must_use]
   pub fn len(&self) -> usize {
-    self.state.borrow().index.len()
+    self.state.borrow().total_live_entries as usize
   }
 
   /// Returns `true` when no valid entries are indexed.
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.state.borrow().index.is_empty()
+    self.state.borrow().total_live_entries == 0
+  }
+
+  /// Heap bytes currently allocated by the in-memory region index table.
+  #[must_use]
+  pub fn index_memory_bytes(&self) -> usize {
+    self.state.borrow().index_memory_bytes()
   }
 
   /// Reports whether `key` has a live slot in the index without issuing I/O.
   #[must_use]
   pub fn contains(&self, key: &[u8]) -> bool {
+    let kh = KeyHash::from_bytes(key);
     let state = self.state.borrow();
     state
       .index
-      .get(key)
-      .is_some_and(|slot| state.region_li[slot.region_id as usize].epoch == slot.epoch)
+      .get(&kh)
+      .is_some_and(|&slot| state.is_slot_live(slot))
   }
 
-  /// Total live payload bytes currently indexed across valid regions.
+  /// Total live frame bytes currently indexed across valid regions.
   #[must_use]
   pub fn live_bytes(&self) -> u64 {
-    self.state.borrow().live_bytes
+    self.state.borrow().total_live_bytes
   }
 
   /// Number of whole-region FIFO reclamations performed since `open`.
@@ -332,28 +301,16 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   /// Removes `key` from the in-memory region index immediately, returning `true` if live.
   pub fn remove(&self, key: &[u8]) -> bool {
-    let mut state = self.state.borrow_mut();
-    let Some(removed) = state.index.remove(key) else {
-      return false;
-    };
-    if state.region_li[removed.region_id as usize].epoch == removed.epoch {
-      state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
-      true
-    } else {
-      false
-    }
+    self
+      .state
+      .borrow_mut()
+      .remove_live(KeyHash::from_bytes(key))
   }
 
   /// Peak temporary buffer bytes allocated during startup recovery.
   #[must_use]
   pub fn last_recover_peak_bytes(&self) -> usize {
     self.state.borrow().last_recover_peak_bytes
-  }
-
-  /// Number of reverse-index keys visited during the most recent region reclamation.
-  #[must_use]
-  pub fn last_reclaim_touched_keys(&self) -> usize {
-    self.state.borrow().last_reclaim_touched_keys
   }
 
   /// Number of positional reads submitted through `FixedBufPool`.
@@ -422,15 +379,28 @@ impl<D: FsExtDriver> RegionCache<D> {
       .checked_add(key.len())
       .and_then(|n| n.checked_add(val.len()))
       .ok_or(DiskCacheErr::EntryTooLarge)?;
-    if (REGION_HDR_LEN as u64).saturating_add(frame_len as u64) > self.effective_region_byte {
+    if frame_len > MAX_FRAME_LEN {
+      return Err(DiskCacheErr::EntryTooLarge);
+    }
+    let min_batch_raw = BATCH_HDR_LEN
+      .checked_add(frame_len)
+      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
+      .ok_or(DiskCacheErr::EntryTooLarge)?;
+    let min_batch_aligned = round_up(min_batch_raw, self.align);
+    if (self.align as u64).saturating_add(min_batch_aligned as u64) > self.effective_region_byte {
       return Err(DiskCacheErr::EntryTooLarge);
     }
 
     let _guard = self.write_queue.acquire().await;
     let need_reclaim = {
       let state = self.state.borrow();
-      let cur_off = state.stage_base_off + state.stage_buf.len() as u64;
-      if cur_off.saturating_add(frame_len as u64) > self.effective_region_byte {
+      let cur_prefix = if state.stage_buf.is_empty() {
+        BATCH_HDR_LEN
+      } else {
+        state.stage_buf.len()
+      };
+      let needed_aligned = round_up(cur_prefix + frame_len + BATCH_TAIL_LEN, self.align);
+      if state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte {
         let next_id = (state.active_id + 1) % self.cfg.region_cnt;
         Some((next_id, state.next_gen))
       } else {
@@ -447,29 +417,19 @@ impl<D: FsExtDriver> RegionCache<D> {
       let mut state = self.state.borrow_mut();
       let active_id = state.active_id;
       let epoch = state.region_li[active_id].epoch;
-      let off = state.stage_base_off + state.stage_buf.len() as u64;
-      let actual_len =
-        encode_entry_into(key, val, &mut state.stage_buf).ok_or(DiskCacheErr::EntryTooLarge)?;
-      state.dirty_stage = true;
-      state.region_li[active_id].write_off = off.saturating_add(actual_len as u64);
-      let val_len = u32::try_from(val.len()).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-      let key_rc: Rc<[u8]> = Rc::from(key);
-      state.region_li[active_id].keys.push(Rc::clone(&key_rc));
-      if let Some(prev) = state.index.insert(
-        key_rc,
-        Slot {
-          region_id: active_id as u32,
-          epoch,
-          off,
-          frame_len: actual_len as u32,
-          val_len,
-        },
-      ) && state.region_li[prev.region_id as usize].epoch == prev.epoch
-      {
-        state.live_bytes = state.live_bytes.saturating_sub(u64::from(prev.val_len));
+      if state.stage_buf.is_empty() {
+        state.stage_buf.resize(BATCH_HDR_LEN, 0);
       }
-      state.live_bytes = state.live_bytes.saturating_add(u64::from(val_len));
-      state.stage_buf.len() >= self.cfg.write_buf_byte
+      let off = state.stage_base_off + state.stage_buf.len() as u64;
+      let off_u32 = u32::try_from(off).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+      let actual_len = encode_entry_into(active_id as u32, epoch, key, val, &mut state.stage_buf)
+        .ok_or(DiskCacheErr::EntryTooLarge)?;
+      let new_slot = Slot::new(off_u32, actual_len, active_id as u32, epoch)
+        .ok_or(DiskCacheErr::EntryTooLarge)?;
+      state.dirty_stage = true;
+      state.stage_entry_cnt = state.stage_entry_cnt.saturating_add(1);
+      state.insert_slot(KeyHash::from_bytes(key), new_slot);
+      state.stage_buf.len() + BATCH_TAIL_LEN >= self.cfg.write_buf_byte
     };
 
     if should_flush {
@@ -489,29 +449,33 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   /// Reads `key`, surfacing [`DiskCacheErr::Corrupt`] on checksum/frame corruption.
   pub async fn get_rc_checked(&self, key: &[u8]) -> DiskCacheResult<Option<Rc<[u8]>>> {
-    let (slot, file, direct_active) = {
+    let kh = KeyHash::from_bytes(key);
+    let (slot, file, epoch) = {
       let state = self.state.borrow();
-      let Some(&slot) = state.index.get(key) else {
+      let Some(&slot) = state.index.get(&kh) else {
         return Ok(None);
       };
-      let rid = slot.region_id as usize;
-      if state.region_li[rid].epoch != slot.epoch {
+      let rid = slot.region_id();
+      let cur_epoch = state.region_li[rid].epoch;
+      if cur_epoch != u64::from(slot.epoch()) {
         drop(state);
-        self.state.borrow_mut().index.remove(key);
+        self.state.borrow_mut().evict_stale_if_same(kh, slot);
         return Ok(None);
       }
-      if rid == state.active_id && slot.off >= state.stage_base_off {
-        let rel = (slot.off - state.stage_base_off) as usize;
-        let flen = slot.frame_len as usize;
+      let slot_off = u64::from(slot.off());
+      if rid == state.active_id && slot_off >= state.stage_base_off {
+        let rel = (slot_off - state.stage_base_off) as usize;
+        let flen = slot.frame_len() as usize;
         if let Some(frame) = state.stage_buf.get(rel..rel + flen) {
-          return match decode_verified_val(frame, key) {
-            Some(val) => Ok(Some(Rc::<[u8]>::from(val))),
-            None => {
+          return match verify_entry_frame(frame, rid as u32, cur_epoch, key) {
+            EntryVerify::Hit(val) => Ok(Some(Rc::<[u8]>::from(val))),
+            EntryVerify::KeyMismatch => Ok(None),
+            EntryVerify::Corrupt => {
               drop(state);
               self
                 .corrupt_cnt
                 .set(self.corrupt_cnt.get().saturating_add(1));
-              self.invalidate_if_same(key, slot);
+              self.state.borrow_mut().remove_if_same(kh, slot);
               Err(DiskCacheErr::Corrupt)
             }
           };
@@ -520,18 +484,15 @@ impl<D: FsExtDriver> RegionCache<D> {
       let Some(file) = state.region_li[rid].file.as_ref().map(Rc::clone) else {
         return Ok(None);
       };
-      (slot, file, state.direct_active)
+      (slot, file, cur_epoch)
     };
 
-    let flen = slot.frame_len as usize;
-    let (read_off, read_len, delta) = if direct_active {
-      let mask = (self.align - 1) as u64;
-      let aligned_off = slot.off & !mask;
-      let delta = (slot.off - aligned_off) as usize;
-      (aligned_off, round_up(delta + flen, self.align), delta)
-    } else {
-      (slot.off, flen, 0)
-    };
+    let flen = slot.frame_len() as usize;
+    let slot_off = u64::from(slot.off());
+    let mask = (self.align - 1) as u64;
+    let aligned_off = slot_off & !mask;
+    let delta = (slot_off - aligned_off) as usize;
+    let read_len = round_up(delta + flen, self.align);
 
     let _permit = self
       .io_sched
@@ -541,11 +502,13 @@ impl<D: FsExtDriver> RegionCache<D> {
       &file,
       self.fixed_pool.as_ref(),
       io::ReadVerifyReq {
-        read_off,
+        read_off: aligned_off,
         read_len,
         delta,
         frame_len: flen,
-        direct: direct_active,
+        region_id: slot.region_id() as u32,
+        epoch,
+        align: self.align,
       },
       key,
     )
@@ -555,23 +518,26 @@ impl<D: FsExtDriver> RegionCache<D> {
     }
     let val = match outcome {
       io::ReadOutcome::Hit(val) => val,
+      io::ReadOutcome::KeyMismatch => return Ok(None),
       io::ReadOutcome::Corrupt => {
         self
           .corrupt_cnt
           .set(self.corrupt_cnt.get().saturating_add(1));
-        self.invalidate_if_same(key, slot);
+        self.state.borrow_mut().remove_if_same(kh, slot);
         return Err(DiskCacheErr::Corrupt);
       }
       io::ReadOutcome::IoErr => {
-        self.invalidate_if_same(key, slot);
+        self.state.borrow_mut().remove_if_same(kh, slot);
         return Ok(None);
       }
     };
     let still_live = {
       let state = self.state.borrow();
-      state.region_li[slot.region_id as usize].epoch == slot.epoch
-        && state.index.get(key).is_some_and(|cur| {
-          cur.region_id == slot.region_id && cur.epoch == slot.epoch && cur.off == slot.off
+      state.is_slot_live(slot)
+        && state.index.get(&kh).is_some_and(|cur| {
+          cur.region_id() == slot.region_id()
+            && cur.epoch() == slot.epoch()
+            && cur.off() == slot.off()
         })
     };
     if !still_live {
@@ -585,33 +551,10 @@ impl<D: FsExtDriver> RegionCache<D> {
     Ok(self.get_rc(key).await?.map(|rc| rc.as_ref().to_vec()))
   }
 
-  fn invalidate_if_same(&self, key: &[u8], expected: Slot) {
-    let mut state = self.state.borrow_mut();
-    if let Some(cur) = state.index.get(key)
-      && cur.region_id == expected.region_id
-      && cur.epoch == expected.epoch
-      && cur.off == expected.off
-      && let Some(removed) = state.index.remove(key)
-      && state.region_li[removed.region_id as usize].epoch == removed.epoch
-    {
-      state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
-    }
-  }
-
   async fn flush_stage_locked(&self) -> DiskCacheResult<()> {
-    let (
-      file,
-      base_off,
-      logical_len,
-      write_len,
-      prepared,
-      used_fixed,
-      active_id,
-      epoch,
-      direct_active,
-    ) = {
+    let (file, base_off, write_len, batch, active_id, epoch) = {
       let state = self.state.borrow();
-      if !state.dirty_stage || state.stage_buf.is_empty() {
+      if !state.dirty_stage || state.stage_entry_cnt == 0 {
         return Ok(());
       }
       let active_id = state.active_id;
@@ -619,28 +562,26 @@ impl<D: FsExtDriver> RegionCache<D> {
         return Ok(());
       };
       let epoch = state.region_li[active_id].epoch;
-      let logical_len = state.stage_buf.len();
-      let write_len = if state.direct_active {
-        round_up(logical_len, self.align)
-      } else {
-        logical_len
-      };
-      let (prepared, used_fixed) = io::prepare_write_buf(
+      let prev_batch_crc = state.region_li[active_id].last_batch_crc;
+      let write_len = round_up(state.stage_buf.len() + BATCH_TAIL_LEN, self.align);
+      let batch = io::prepare_batch_write_buf(
         self.fixed_pool.as_ref(),
         &state.stage_buf,
-        write_len,
-        state.direct_active,
-      );
+        io::BatchWriteReq {
+          region_id: active_id as u32,
+          epoch,
+          prev_batch_crc,
+          entry_cnt: state.stage_entry_cnt,
+          write_len,
+        },
+      )?;
       (
         file,
         state.stage_base_off,
-        logical_len,
         write_len,
-        prepared,
-        used_fixed,
+        batch,
         active_id,
         epoch,
-        state.direct_active,
       )
     };
 
@@ -648,89 +589,66 @@ impl<D: FsExtDriver> RegionCache<D> {
       .io_sched
       .acquire(IoClass::BACKGROUND, IoOpKind::Write, write_len)
       .await;
-    io::submit_prepared_write(&file, base_off, prepared).await?;
-    if used_fixed {
+    io::submit_prepared_write(&file, base_off, batch.write).await?;
+    if batch.used_fixed {
       self.fixed_write_cnt.set(self.fixed_write_cnt.get() + 1);
     }
 
     let mut state = self.state.borrow_mut();
     if state.active_id == active_id && state.region_li[active_id].epoch == epoch {
-      if direct_active {
-        let consumed = (logical_len / self.align) * self.align;
-        if consumed > 0 {
-          state.stage_buf.drain(..consumed);
-          state.stage_base_off = state.stage_base_off.saturating_add(consumed as u64);
-        }
-      } else {
-        state.stage_buf.drain(..logical_len);
-        state.stage_base_off = state.stage_base_off.saturating_add(logical_len as u64);
-      }
+      state.stage_buf.clear();
+      state.stage_entry_cnt = 0;
+      state.stage_base_off = state.stage_base_off.saturating_add(write_len as u64);
+      state.region_li[active_id].write_off = state.stage_base_off;
+      state.region_li[active_id].last_batch_crc = batch.batch_crc;
       state.dirty_stage = false;
     }
     Ok(())
   }
 
   async fn reclaim_region_locked(&self, region_id: usize, new_gen: u64) -> DiskCacheResult<()> {
+    if new_gen > u64::from(u32::MAX) {
+      return Err(DiskCacheErr::InvalidCfg);
+    }
     let direct_req = self.state.borrow().direct_active;
-    let path = io::region_path(&self.cfg.root, region_id);
-    let (file, hdr_stage) =
-      io::init_region(&self.driver, &path, new_gen, direct_req, self.align).await?;
+    let file = io::init_region(
+      &self.driver,
+      io::InitRegionReq {
+        root: &self.cfg.root,
+        region_id: region_id as u32,
+        epoch: new_gen,
+        region_byte: self.effective_region_byte,
+        direct: direct_req,
+        align: self.align,
+      },
+    )
+    .await?;
 
     let mut state = self.state.borrow_mut();
     state.next_gen = new_gen.saturating_add(1);
     let old_epoch = state.region_li[region_id].epoch;
-    let old_keys = take(&mut state.region_li[region_id].keys);
-    state.last_reclaim_touched_keys = old_keys.len();
     if old_epoch > 0 {
-      for key in old_keys {
-        let is_stale = state
-          .index
-          .get(key.as_ref())
-          .is_some_and(|slot| slot.region_id as usize == region_id && slot.epoch == old_epoch);
-        if is_stale && let Some(removed) = state.index.remove(key.as_ref()) {
-          state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
-          state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(1);
-        }
-      }
+      let evicted_bytes = state.region_li[region_id].live_bytes;
+      let evicted_cnt = state.region_li[region_id].live_entries;
+      state.total_live_bytes = state.total_live_bytes.saturating_sub(evicted_bytes);
+      state.total_live_entries = state.total_live_entries.saturating_sub(evicted_cnt);
+      state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(evicted_cnt);
       state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);
     }
     state.active_id = region_id;
     state.region_li[region_id] = RegionMeta {
       epoch: new_gen,
-      write_off: REGION_HDR_LEN as u64,
+      write_off: self.align as u64,
+      last_batch_crc: 0,
+      live_bytes: 0,
+      live_entries: 0,
       file: Some(Rc::new(file)),
-      keys: Vec::new(),
     };
-    state.stage_base_off = if state.direct_active {
-      0
-    } else {
-      REGION_HDR_LEN as u64
-    };
-    state.stage_buf = hdr_stage;
+    state.compact_if_oversized();
+    state.stage_base_off = self.align as u64;
+    state.stage_buf.clear();
+    state.stage_entry_cnt = 0;
     state.dirty_stage = false;
     Ok(())
   }
-}
-
-#[inline]
-fn decode_verified_val<'a>(frame: &'a [u8], expected_key: &[u8]) -> Option<&'a [u8]> {
-  if frame.len() < ENTRY_HDR_LEN {
-    return None;
-  }
-  let hdr = decode_entry_hdr(&frame[..ENTRY_HDR_LEN])?;
-  let k_len = hdr.key_len as usize;
-  let v_len = hdr.val_len as usize;
-  let total = ENTRY_HDR_LEN.checked_add(k_len)?.checked_add(v_len)?;
-  if frame.len() != total {
-    return None;
-  }
-  let k_end = ENTRY_HDR_LEN + k_len;
-  if &frame[ENTRY_HDR_LEN..k_end] != expected_key {
-    return None;
-  }
-  let val = &frame[k_end..];
-  if crc32(val) != hdr.val_crc {
-    return None;
-  }
-  Some(val)
 }

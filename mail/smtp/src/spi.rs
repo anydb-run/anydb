@@ -2,7 +2,11 @@
 
 #[cfg(feature = "send")]
 use core::net::IpAddr;
-use core::{fmt::Display, future::Future, result::Result as CoreResult};
+use core::{
+  fmt::Display,
+  future::{Future, ready},
+  result::Result as CoreResult,
+};
 use std::net::SocketAddr;
 
 use hio_cert_trait::CertLoader;
@@ -10,6 +14,8 @@ use hio_cert_trait::CertLoader;
 use hio_conn::SourceIpPickerSpi;
 #[cfg(feature = "send")]
 use mail_auth_core::DkimKey;
+
+use crate::proto::sanitize_reply_msg;
 
 /// Per-core certificate loader contract reusing [`hio_cert_trait::CertLoader`].
 pub trait SmtpCertSpi: CertLoader {}
@@ -35,8 +41,8 @@ pub trait SmtpAuthSpi {
   ) -> impl Future<Output = CoreResult<Option<Self::Principal>, Self::Err>>;
 }
 
-/// Verdict returned by [`SmtpRouteSpi::check_mail_from`].
-#[cfg(feature = "recv")]
+/// Verdict returned by [`SmtpRouteSpi::check_mail_from`] or [`SmtpDeliverSpi::check_submit_sender`].
+#[cfg(any(feature = "recv", feature = "send"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeVerdict {
   /// Accept the envelope sender.
@@ -166,6 +172,18 @@ pub trait SmtpDeliverSpi {
     meta: &SubmitMeta<Self::Principal>,
   ) -> impl Future<Output = CoreResult<Self::Tx, Self::Err>>;
 
+  /// Evaluates submission `MAIL FROM` sender ownership/policy before accepting `RCPT TO`/`DATA`.
+  #[cfg(feature = "send")]
+  fn check_submit_sender(
+    &self,
+    _peer: SocketAddr,
+    _ehlo: &str,
+    _principal: &Self::Principal,
+    _sender: &str,
+  ) -> impl Future<Output = CoreResult<EnvelopeVerdict, Self::Err>> {
+    ready(Ok(EnvelopeVerdict::Accept))
+  }
+
   /// Consumes one dot-unstuffed body chunk.
   fn write_chunk(
     &self,
@@ -178,6 +196,53 @@ pub trait SmtpDeliverSpi {
 
   /// Discards an in-flight transaction after an abort, overflow, or transport error.
   fn abort(&self, tx: Self::Tx) -> impl Future<Output = ()>;
+
+  /// Maps an SPI delivery error to an SMTP status code and enhanced-status-prefixed message.
+  ///
+  /// The default mapper preserves explicit leading 4xx/5xx status prefixes, maps canonical
+  /// policy/loop/size/suppression/quota failures to RFC 3463 enhanced status codes, and
+  /// falls back to `451 4.3.0 <msg>`.
+  fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
+    classify_deliver_err_text(&err.to_string())
+  }
+}
+
+/// Maps an SPI error message into `(smtp_code, enhanced_prefixed_msg)`.
+#[must_use]
+pub fn classify_deliver_err_text(raw: &str) -> (u16, String) {
+  let clean = sanitize_reply_msg(raw);
+  let trimmed = clean.trim();
+  if trimmed.len() >= 4 {
+    let bytes = trimmed.as_bytes();
+    if bytes[0].is_ascii_digit()
+      && bytes[1].is_ascii_digit()
+      && bytes[2].is_ascii_digit()
+      && bytes[3] == b' '
+      && let Ok(code) = trimmed[..3].parse::<u16>()
+      && (400..600).contains(&code)
+    {
+      return (code, trimmed[4..].trim_start().to_owned());
+    }
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.contains("hop limit exceeded") || lower.contains("loop depth exceeded") {
+    (550, format!("5.4.6 {trimmed}"))
+  } else if lower.contains("rejected by dmarc policy")
+    || lower.contains("permission denied")
+    || lower.contains("not authorized")
+  {
+    (550, format!("5.7.1 {trimmed}"))
+  } else if lower.contains("recipient address is suppressed") || lower.contains("user unknown") {
+    (550, format!("5.1.1 {trimmed}"))
+  } else if lower.contains("exceeds configured size limit") || lower.contains("message too large") {
+    (552, format!("5.3.4 {trimmed}"))
+  } else if lower.contains("quota exceeded") {
+    (452, format!("4.2.2 {trimmed}"))
+  } else if lower.starts_with("temporary mail error:") {
+    (451, format!("4.7.1 {trimmed}"))
+  } else {
+    (451, format!("4.3.0 {trimmed}"))
+  }
 }
 
 /// DKIM signing material returned by [`SmtpOutboundSpi::dkim_key`].
@@ -212,9 +277,9 @@ pub trait SmtpOutboundSpi {
     sender_domain: &str,
   ) -> impl Future<Output = CoreResult<String, Self::Err>>;
 
-  /// Returns optional DKIM signing material for `sender_domain`.
+  /// Returns all active DKIM signing keys (`RSA-2048`, `Ed25519`, or both) for `sender_domain`.
   fn dkim_key(
     &self,
     sender_domain: &str,
-  ) -> impl Future<Output = CoreResult<Option<DkimSignMaterial>, Self::Err>>;
+  ) -> impl Future<Output = CoreResult<Vec<DkimSignMaterial>, Self::Err>>;
 }

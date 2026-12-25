@@ -31,6 +31,8 @@ pub struct MailIpConfig {
   pub host_name: String,
   /// Selection weight.
   pub weight: u16,
+  /// Optional IPv6/IPv4 warm-up start timestamp in milliseconds.
+  pub warmup_started_ms: Option<u64>,
   /// Logical sending pool names.
   pub pool_li: Vec<String>,
   /// Public IPv4 addresses.
@@ -116,6 +118,13 @@ pub fn parse_ip_config(input: &str) -> Result<MailIpConfig> {
             .parse::<u16>()
             .map_err(|_| Error::InvalidArgument("invalid weight in ip.nt"))?;
           seen_weight = true;
+          section = "";
+        }
+        "warmup_started_ms" => {
+          let ts = value
+            .parse::<u64>()
+            .map_err(|_| Error::InvalidArgument("invalid warmup_started_ms in ip.nt"))?;
+          config.warmup_started_ms = Some(ts);
           section = "";
         }
         "pool_li" => {

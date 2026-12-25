@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, ops::Bound};
 
-use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvStore};
+use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvErr, KvStore};
 use anydb_spi_rel::{
   CdcBuf, Handle, IdRange, IndexRange, RelAutoId, RelCdc, RelErr, RelIndex, RelResult, RelTxn,
 };
@@ -29,7 +29,10 @@ impl MemRelEngine {
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<KvEntry>> {
-    if limit == 0 || (!end.is_empty() && start.as_slice() >= end.as_slice()) {
+    if !end.is_empty() && start.as_slice() > end.as_slice() {
+      return Err(RelErr::Kv(Box::new(KvErr::InvalidRange)));
+    }
+    if limit == 0 || (!end.is_empty() && start.as_slice() == end.as_slice()) {
       return Ok(Vec::new());
     }
     let (overlay_puts, overlay_deletes) = {
@@ -114,7 +117,10 @@ impl RelIndex for MemRelEngine {
   ) -> RelResult<Vec<Handle>> {
     let (meta, shard_li) = {
       let state = self.state.borrow();
-      (state.table_meta(table)?, state.shard_li_for(table))
+      (
+        state.table_meta(table)?,
+        state.shard_li_for(table, txn.start_ts()),
+      )
     };
     let idx_meta = meta
       .index(index)
@@ -152,33 +158,70 @@ impl RelIndex for MemRelEngine {
     index: IndexId,
     range: &IndexRange,
   ) -> RelResult<Vec<Handle>> {
+    if range.limit == 0 {
+      return Ok(Vec::new());
+    }
     let meta = self.state.borrow().table_meta(table)?;
     let idx_meta = meta
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
-    let (start, end) = index_range_bounds(
-      meta.is_colocated(),
-      range.shard.as_slice(),
-      table,
-      index,
-      idx_meta.unique,
-      (&range.start, &range.end),
-    )?;
-    let pair_li = self
-      .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
-      .await?;
-    let mut out = Vec::with_capacity(pair_li.len());
-    for (k, v) in pair_li {
-      if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
-        if handle.is_empty() {
-          out.push(Handle::new(v));
-        } else {
-          out.push(Handle::new(handle));
-        }
-      }
+    let colocated = meta.is_colocated();
+    let shard = range.shard.as_slice();
+    let bounds = (range.start.as_slice(), range.end.as_slice());
+
+    if !idx_meta.unique || idx_meta.null_not_distinct {
+      let (start, end) =
+        index_range_bounds(colocated, shard, table, index, idx_meta.unique, bounds)?;
+      let pair_li = self
+        .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
+        .await?;
+      return Ok(decode_index_handles(&pair_li));
     }
-    Ok(out)
+
+    let (u_start, u_end) = index_range_bounds(colocated, shard, table, index, true, bounds)?;
+    let unique_pairs = self
+      .scan_merged(txn.start_ts(), u_start, u_end, range.reverse, range.limit)
+      .await?;
+    let (n_start, n_end) = index_range_bounds(colocated, shard, table, index, false, bounds)?;
+    let null_pairs = self
+      .scan_merged(txn.start_ts(), n_start, n_end, range.reverse, range.limit)
+      .await?;
+    if null_pairs.is_empty() {
+      return Ok(decode_index_handles(&unique_pairs));
+    }
+    let mut merged = collect_index_entries(&unique_pairs);
+    merged.extend(collect_index_entries(&null_pairs));
+    merged.sort_by(|a, b| {
+      let ord = a.0.cmp(b.0).then_with(|| a.1.cmp(b.1));
+      if range.reverse { ord.reverse() } else { ord }
+    });
+    merged.truncate(range.limit);
+    Ok(merged.into_iter().map(|(_, h)| Handle::new(h)).collect())
   }
+}
+
+type IndexSlice<'a> = (&'a [u8], &'a [u8]);
+
+fn collect_index_entries(pair_li: &[KvEntry]) -> Vec<IndexSlice<'_>> {
+  let mut out = Vec::with_capacity(pair_li.len());
+  for (k, v) in pair_li {
+    if let Some(DecodedKey::Index { key, handle, .. }) = decode_kv_key(k) {
+      let resolved = if handle.is_empty() {
+        v.as_slice()
+      } else {
+        handle
+      };
+      out.push((key, resolved));
+    }
+  }
+  out
+}
+
+fn decode_index_handles(pair_li: &[KvEntry]) -> Vec<Handle> {
+  collect_index_entries(pair_li)
+    .into_iter()
+    .map(|(_, h)| Handle::new(h))
+    .collect()
 }
 
 impl RelAutoId for MemRelEngine {

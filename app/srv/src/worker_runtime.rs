@@ -1,6 +1,12 @@
 //! Per-core workerd runtime wiring cron ticks and durable trigger dispatch.
 
-use core::{cell::{Cell, RefCell}, mem, slice::from_ref, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  future::pending,
+  mem,
+  slice::from_ref,
+  time::Duration,
+};
 use std::{
   rc::Rc,
   time::{Instant, SystemTime, UNIX_EPOCH},
@@ -18,7 +24,8 @@ use anydb_spi_worker::{
   WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
-  DispatchStats, KvTriggerOutbox, SysErrorSink, TriggerDispatcher, WorkerInvoker, outcome_pad,
+  DispatchStats, KvTriggerOutbox, OutboxTenantHub, SysErrorSink, TriggerDispatcher, WorkerInvoker,
+  outcome_pad,
 };
 use hio::{Either, select};
 use hio_exec::sleep;
@@ -99,11 +106,7 @@ struct CoreGuard<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static
 }
 
 impl<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> CoreGuard<'a, B, O> {
-  fn new(
-    invoker: &'a WorkerdInvoker<B, O>,
-    core: WorkerdCore<B, O>,
-    gate: Rc<HostOpGate>,
-  ) -> Self {
+  fn new(invoker: &'a WorkerdInvoker<B, O>, core: WorkerdCore<B, O>, gate: Rc<HostOpGate>) -> Self {
     Self {
       invoker,
       core: Some(core),
@@ -197,8 +200,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
       self.memory_budget,
       self.max_workers,
     )?;
-    self.core_build_cnt.set(self.core_build_cnt.get().saturating_add(1));
-    self.peak_live_core_cnt.set(self.peak_live_core_cnt.get().max(1));
+    self
+      .core_build_cnt
+      .set(self.core_build_cnt.get().saturating_add(1));
+    self
+      .peak_live_core_cnt
+      .set(self.peak_live_core_cnt.get().max(1));
     Ok((core, gate))
   }
 
@@ -314,7 +321,9 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
     let bundle = self.resolve_bundle(path).await?;
     let mut guard = self.borrow_core().await?;
     if let Some(core) = guard.core_mut() {
-      core.prepare_bundle(&bundle).map_err(|err| err.to_string())?;
+      core
+        .prepare_bundle(&bundle)
+        .map_err(|err| err.to_string())?;
     }
     guard.arm();
     let res = match guard.core_mut() {
@@ -335,7 +344,9 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
       Some((m, v)) if !v.is_empty() => (m, Some(v)),
       _ => (target.as_ref(), None),
     };
-    let module_name = module_part.strip_suffix("/__scheduled").unwrap_or(module_part);
+    let module_name = module_part
+      .strip_suffix("/__scheduled")
+      .unwrap_or(module_part);
     let path = FnPath::parse_single(job.tenant_id, module_name, version)
       .map_err(|err| CronErr::InvalidExpr(err.to_string().into()))?;
     let bundle = self
@@ -509,7 +520,10 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
     let Some(deploy) = &self.deploy else {
       return Err(String::from("worker role is disabled on this node"));
     };
-    deploy.deploy_json(body, now_sec).await.map(|manifest| manifest.etag)
+    deploy
+      .deploy_json(body, now_sec)
+      .await
+      .map(|manifest| manifest.etag)
   }
 
   /// Invokes the deployed bundle's `fetch` handler for one tenant module.
@@ -565,6 +579,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
       .map_or(0, KvTriggerOutbox::full_discovery_cnt)
   }
 
+  /// Returns the shared per-store outbox tenant discovery hub, when worker dispatch is enabled.
+  #[must_use]
+  pub fn outbox_hub(&self) -> Option<OutboxTenantHub> {
+    self.outbox_probe.as_ref().map(KvTriggerOutbox::hub)
+  }
+
   /// Returns peak concurrent `WorkerdCore` instances ever alive on this runtime.
   #[must_use]
   pub fn peak_live_core_cnt(&self) -> usize {
@@ -597,13 +617,19 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
     let cron_res = if let Some(cron) = &self.cron {
       let live_epoch = self.backend.epoch().get();
       cron.set_owner_epoch(live_epoch);
-      cron.tick(now_sec, cron_limit).await.map_err(|err| err.to_string())
+      cron
+        .tick(now_sec, cron_limit)
+        .await
+        .map_err(|err| err.to_string())
     } else {
       Ok(TickStats::default())
     };
     let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
     let trig_res = if let Some(dispatcher) = &self.dispatcher {
-      dispatcher.dispatch_once(now_ms, trigger_limit).await.map_err(|err| err.to_string())
+      dispatcher
+        .dispatch_once(now_ms, trigger_limit)
+        .await
+        .map_err(|err| err.to_string())
     } else {
       Ok(DispatchStats::default())
     };
@@ -611,7 +637,9 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
       (Ok(c), Ok(t)) => Ok((c, t)),
       (Err(ce), Ok(_)) => Err(format!("cron tick failed: {ce}")),
       (Ok(_), Err(te)) => Err(format!("trigger dispatch failed: {te}")),
-      (Err(ce), Err(te)) => Err(format!("cron tick failed: {ce}; trigger dispatch failed: {te}")),
+      (Err(ce), Err(te)) => Err(format!(
+        "cron tick failed: {ce}; trigger dispatch failed: {te}"
+      )),
     }
   }
 
@@ -682,8 +710,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
           Ok(stats) => match dispatcher.next_due_ms().await {
             Ok(due_opt) => {
               next_trigger_due_ms = due_opt;
-              trigger_dirty =
-                stats.polled > 0 && due_opt.is_some_and(|due| due <= now_ms);
+              trigger_dirty = stats.polled > 0 && due_opt.is_some_and(|due| due <= now_ms);
             }
             Err(err) => {
               log::debug!("anydbd: worker runtime next_due_ms failed: {err}");
@@ -710,63 +737,43 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
 
       let trigger_wait =
         next_trigger_due_ms.map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
-      let cron_wait =
-        next_cron_at.map(|at| at.saturating_duration_since(Instant::now()));
+      let cron_wait = next_cron_at.map(|at| at.saturating_duration_since(Instant::now()));
       let wait_dur = match (trigger_wait, cron_wait) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
       };
 
-      match (deploy_rx.as_mut(), commit_wake.as_ref(), wait_dur) {
-        (Some(rx), Some(wake), Some(dur)) => {
-          match select(stop.wait(), select(rx.recv(), select(wake.notified(), sleep(dur)))).await {
-            Either::Left(()) => break,
-            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
-            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
-            Either::Right(Either::Right(Either::Left(()))) => trigger_dirty = true,
-            Either::Right(Either::Right(Either::Right(()))) => {}
+      let deploy_fut = async {
+        match deploy_rx.as_mut() {
+          Some(rx) => rx.recv().await,
+          None => pending().await,
+        }
+      };
+      let wake_fut = async {
+        if let Some(wake) = commit_wake.as_ref() {
+          wake.notified().await;
+        } else {
+          pending::<()>().await;
+        }
+      };
+      let timer_fut = async {
+        if let Some(dur) = wait_dur {
+          sleep(dur).await;
+        } else {
+          pending::<()>().await;
+        }
+      };
+      match select(stop.wait(), select(deploy_fut, select(wake_fut, timer_fut))).await {
+        Either::Left(()) => break,
+        Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
+        Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+        Either::Right(Either::Right(Either::Left(()))) => {
+          trigger_dirty = true;
+          if let Some(probe) = &self.outbox_probe {
+            probe.refresh_tenants();
           }
         }
-        (Some(rx), Some(wake), None) => {
-          match select(stop.wait(), select(rx.recv(), wake.notified())).await {
-            Either::Left(()) => break,
-            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
-            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
-            Either::Right(Either::Right(())) => trigger_dirty = true,
-          }
-        }
-        (Some(rx), None, Some(dur)) => {
-          match select(stop.wait(), select(rx.recv(), sleep(dur))).await {
-            Either::Left(()) => break,
-            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
-            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
-            Either::Right(Either::Right(())) => {}
-          }
-        }
-        (Some(rx), None, None) => match select(stop.wait(), rx.recv()).await {
-          Either::Left(()) => break,
-          Either::Right(Ok(req)) => self.handle_deploy(req).await,
-          Either::Right(Err(_)) => deploy_rx = None,
-        },
-        (None, Some(wake), Some(dur)) => {
-          match select(stop.wait(), select(wake.notified(), sleep(dur))).await {
-            Either::Left(()) => break,
-            Either::Right(Either::Left(())) => trigger_dirty = true,
-            Either::Right(Either::Right(())) => {}
-          }
-        }
-        (None, Some(wake), None) => match select(stop.wait(), wake.notified()).await {
-          Either::Left(()) => break,
-          Either::Right(()) => trigger_dirty = true,
-        },
-        (None, None, Some(dur)) => match select(stop.wait(), sleep(dur)).await {
-          Either::Left(()) => break,
-          Either::Right(()) => {}
-        },
-        (None, None, None) => {
-          stop.wait().await;
-          break;
-        }
+        Either::Right(Either::Right(Either::Right(()))) => {}
       }
     }
   }

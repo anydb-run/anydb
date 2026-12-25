@@ -1,17 +1,17 @@
-//! CRC32C-framed unified commit WAL (`catalog.wal`) for object publishes, tombstones, and fences.
+//! Resident-handle CRC32C-framed commit WAL (`catalog.wal`) with streaming aligned recovery.
 
 use std::{
   io::{Error as StdIoError, ErrorKind},
-  path::Path,
+  path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
-use hio::fs::open_opt;
+use hio::fs::{File, open_opt};
 
 use crate::{
   catalog::{CommitOp, CommitRecord},
   cfg::SyncPolicy,
-  format::unpack_meta_flags,
+  format::{SECTOR_ALIGN, unpack_meta_flags},
 };
 
 /// Magic prefix identifying a unified catalog WAL frame.
@@ -24,6 +24,8 @@ const WAL_FLAGS: u8 = 0;
 const WAL_HEAD_LEN: usize = 4 + 1 + 1 + 4 + 4;
 /// Upper bound rejecting corrupt oversized frame lengths before allocation.
 const MAX_WAL_FRAME: usize = 16 * 1024 * 1024;
+/// Aligned streaming recovery window size (64 KiB).
+const WAL_STREAM_WINDOW: usize = 64 * 1024;
 
 fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   let io = err.into();
@@ -63,155 +65,80 @@ pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
   Ok(out)
 }
 
-enum FrameDecodeOut {
-  Ok {
-    record: CommitRecord,
-    consumed: usize,
-  },
-  Truncated,
+/// Resident async write handle for `catalog.wal` eliminating per-write `open`/`close` churn.
+pub(crate) struct WalWriter {
+  path: PathBuf,
+  file: Option<File>,
 }
 
-fn decode_one_frame(bytes: &[u8]) -> ObjResult<FrameDecodeOut> {
-  if bytes.len() < WAL_HEAD_LEN {
-    return Ok(FrameDecodeOut::Truncated);
+impl WalWriter {
+  pub(crate) fn new(path: PathBuf) -> Self {
+    Self { path, file: None }
   }
-  if bytes[0..4] != WAL_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from_le_bytes(WAL_MAGIC),
-      actual: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-    });
-  }
-  if bytes[4] != WAL_VERSION {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(WAL_VERSION),
-      actual: u32::from(bytes[4]),
-    });
-  }
-  if bytes[5] != WAL_FLAGS {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(WAL_FLAGS),
-      actual: u32::from(bytes[5]),
-    });
-  }
-  let len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-  if len > MAX_WAL_FRAME {
-    return Err(ObjErr::Corrupt {
-      expected: MAX_WAL_FRAME as u32,
-      actual: len as u32,
-    });
-  }
-  let want_crc = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-  let end = WAL_HEAD_LEN.checked_add(len).ok_or(ObjErr::Corrupt {
-    expected: MAX_WAL_FRAME as u32,
-    actual: u32::MAX,
-  })?;
-  if bytes.len() < end {
-    return Ok(FrameDecodeOut::Truncated);
-  }
-  let payload = &bytes[WAL_HEAD_LEN..end];
-  let got_crc = frame_checksum(len as u32, payload);
-  if got_crc != want_crc {
-    return Err(ObjErr::Corrupt {
-      expected: want_crc,
-      actual: got_crc,
-    });
-  }
-  let record: CommitRecord = icode::decode(payload).map_err(|_| ObjErr::Corrupt {
-    expected: want_crc,
-    actual: 0,
-  })?;
-  if let CommitOp::Publish {
-    checksum_alg,
-    meta_flags,
-    ..
-  } = &record.op
-  {
-    let _ = ChecksumAlg::from_tag(*checksum_alg)?;
-    let _ = unpack_meta_flags(*meta_flags)?;
-  }
-  Ok(FrameDecodeOut::Ok {
-    record,
-    consumed: end,
-  })
-}
 
-/// Decodes all valid WAL frames from `bytes`, returning `(records, valid_byte_len)`.
-///
-/// An incomplete frame at EOF is reported as crash truncation (`valid_byte_len < bytes.len()`).
-/// Any bad magic, version, flags, oversized length, or CRC32 mismatch fails explicitly.
-pub(crate) fn decode_wal_stream(bytes: &[u8]) -> ObjResult<(Vec<CommitRecord>, usize)> {
-  let mut off = 0_usize;
-  let mut records = Vec::new();
-  while off < bytes.len() {
-    match decode_one_frame(&bytes[off..])? {
-      FrameDecodeOut::Truncated => break,
-      FrameDecodeOut::Ok { record, consumed } => {
-        records.push(record);
-        off += consumed;
-      }
+  pub(crate) fn reset(&mut self) {
+    self.file = None;
+  }
+
+  async fn ensure_file(&mut self) -> ObjResult<&File> {
+    if self.file.is_none() {
+      let f = open_opt()
+        .create(true)
+        .write(true)
+        .open(&self.path)
+        .await
+        .map_err(map_io)?;
+      self.file = Some(f);
     }
+    self
+      .file
+      .as_ref()
+      .ok_or_else(|| ObjErr::Backend("wal writer handle missing".into()))
   }
-  Ok((records, off))
-}
 
-/// Appends one framed commit record to `path` at `cur_len`, returning the new file length.
-pub(crate) async fn append_wal_record(
-  path: &Path,
-  cur_len: u64,
-  rec: &CommitRecord,
-  sync_policy: SyncPolicy,
-) -> ObjResult<u64> {
-  let frame = encode_wal_frame(rec)?;
-  let add_len = frame.len() as u64;
-  let file = open_opt()
-    .create(true)
-    .write(true)
-    .open(path)
-    .await
-    .map_err(map_io)?;
-  let (res, _) = file.write_all_at(frame, cur_len).await;
-  res.map_err(map_io)?;
-  match sync_policy {
-    SyncPolicy::Buffered => {}
-    SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
-    SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
-  }
-  file.close().await.map_err(map_io)?;
-  Ok(cur_len.saturating_add(add_len))
-}
-
-/// Reads WAL frames appended at or after `from_off`, optionally truncating a torn EOF tail.
-pub(crate) async fn read_wal_tail(
-  path: &Path,
-  from_off: u64,
-  repair_torn_tail: bool,
-) -> ObjResult<(Vec<CommitRecord>, u64)> {
-  let file = match open_opt().read(true).open(path).await {
-    Ok(f) => f,
-    Err(err) => {
-      let io: StdIoError = err.into();
-      if io.kind() == ErrorKind::NotFound {
-        return Ok((Vec::new(), 0));
-      }
-      return Err(ObjErr::Io(Box::new(io)));
+  pub(crate) async fn append_record(
+    &mut self,
+    cur_len: u64,
+    rec: &CommitRecord,
+    sync_policy: SyncPolicy,
+  ) -> ObjResult<u64> {
+    let frame = encode_wal_frame(rec)?;
+    let add_len = frame.len() as u64;
+    let file = self.ensure_file().await?;
+    let (res, _) = file.write_all_at(frame, cur_len).await;
+    if let Err(err) = res {
+      self.file = None;
+      return Err(map_io(err));
     }
-  };
-  let stat = file.stat().await.map_err(map_io)?;
-  if stat.size <= from_off {
-    file.close().await.map_err(map_io)?;
-    return Ok((Vec::new(), stat.size));
+    let sync_res = match sync_policy {
+      SyncPolicy::Buffered => Ok(()),
+      SyncPolicy::SyncData => file.sync_data().await,
+      SyncPolicy::SyncAll => file.sync_all().await,
+    };
+    if let Err(err) = sync_res {
+      self.file = None;
+      return Err(map_io(err));
+    }
+    Ok(cur_len.saturating_add(add_len))
   }
-  let read_len = (stat.size - from_off) as usize;
-  let (res, buf) = file.read_exact_at(vec![0_u8; read_len], from_off).await;
-  res.map_err(map_io)?;
-  file.close().await.map_err(map_io)?;
 
-  let (records, valid_rel) = decode_wal_stream(&buf)?;
-  let valid_len = from_off.saturating_add(valid_rel as u64);
-  if repair_torn_tail && valid_len < stat.size {
-    truncate_wal(path, valid_len, SyncPolicy::SyncAll).await?;
+  pub(crate) async fn truncate(&mut self, new_len: u64, sync_policy: SyncPolicy) -> ObjResult<()> {
+    let file = self.ensure_file().await?;
+    if let Err(err) = file.set_len(new_len).await {
+      self.file = None;
+      return Err(map_io(err));
+    }
+    let sync_res = match sync_policy {
+      SyncPolicy::Buffered => Ok(()),
+      SyncPolicy::SyncData => file.sync_data().await,
+      SyncPolicy::SyncAll => file.sync_all().await,
+    };
+    if let Err(err) = sync_res {
+      self.file = None;
+      return Err(map_io(err));
+    }
+    Ok(())
   }
-  Ok((records, valid_len))
 }
 
 /// Truncates `path` to `new_len` bytes asynchronously, syncing according to `sync_policy`.
@@ -220,18 +147,222 @@ pub(crate) async fn truncate_wal(
   new_len: u64,
   sync_policy: SyncPolicy,
 ) -> ObjResult<()> {
-  let file = open_opt()
-    .create(true)
-    .write(true)
-    .open(path)
-    .await
-    .map_err(map_io)?;
-  file.set_len(new_len).await.map_err(map_io)?;
-  match sync_policy {
-    SyncPolicy::Buffered => {}
-    SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
-    SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
+  let mut writer = WalWriter::new(path.to_path_buf());
+  writer.truncate(new_len, sync_policy).await
+}
+
+fn is_eof_sector_tear(
+  abs_frame_off: u64,
+  frame_bytes: &[u8],
+  tail_after_frame: &[u8],
+  is_at_eof: bool,
+) -> bool {
+  if !is_at_eof || !tail_after_frame.iter().all(|&b| b == 0) {
+    return false;
   }
+  let align = SECTOR_ALIGN as u64;
+  let end_off = abs_frame_off.saturating_add(frame_bytes.len() as u64);
+  let start_sec = abs_frame_off / align;
+  let end_sec = end_off.saturating_sub(1) / align;
+  if end_sec <= start_sec {
+    return false;
+  }
+  let next_sec_abs = (start_sec + 1) * align;
+  let split = (next_sec_abs - abs_frame_off) as usize;
+  split < frame_bytes.len() && frame_bytes[split..].iter().all(|&b| b == 0)
+}
+
+/// Streams WAL frames at or after `from_off` using a bounded 64 KiB aligned window.
+///
+/// Cleanly distinguishes torn EOF writes (partial frames, zero-filled unwritten sectors, or
+/// sector-straddling EOF tears) from historical committed corruption (`Err(ObjErr::Corrupt)`).
+pub(crate) async fn read_wal_tail_streaming<F>(
+  path: &Path,
+  from_off: u64,
+  repair_torn_tail: bool,
+  mut on_record: F,
+) -> ObjResult<u64>
+where
+  F: FnMut(CommitRecord) -> ObjResult<()>,
+{
+  let file = match open_opt().read(true).open(path).await {
+    Ok(f) => f,
+    Err(err) => {
+      let io: StdIoError = err.into();
+      if io.kind() == ErrorKind::NotFound {
+        return Ok(0);
+      }
+      return Err(ObjErr::Io(Box::new(io)));
+    }
+  };
+  let stat = file.stat().await.map_err(map_io)?;
+  if stat.size <= from_off {
+    file.close().await.map_err(map_io)?;
+    return Ok(stat.size);
+  }
+
+  let mut read_off = from_off;
+  let mut valid_len = from_off;
+  let mut win: Vec<u8> = Vec::new();
+  let mut pos = 0_usize;
+
+  loop {
+    // Fill window when remaining buffered bytes cannot satisfy the next frame or header.
+    let unread = stat.size.saturating_sub(read_off);
+    if unread > 0 && win.len().saturating_sub(pos) < WAL_STREAM_WINDOW {
+      if pos > 0 {
+        win.copy_within(pos.., 0);
+        win.truncate(win.len() - pos);
+        pos = 0;
+      }
+      let existing = win.len();
+      let want = (WAL_STREAM_WINDOW - existing).min(unread as usize);
+      if want > 0 {
+        let mut chunk = vec![0_u8; want];
+        let (res, filled) = file.read_exact_at(chunk, read_off).await;
+        if let Err(err) = res {
+          let _ = file.close().await;
+          return Err(map_io(err));
+        }
+        chunk = filled;
+        win.extend_from_slice(&chunk);
+        read_off = read_off.saturating_add(want as u64);
+      }
+    }
+
+    if pos >= win.len() {
+      break;
+    }
+    let is_at_eof = read_off >= stat.size;
+    let avail = win.len() - pos;
+    if avail < WAL_HEAD_LEN {
+      if !is_at_eof {
+        continue;
+      }
+      break;
+    }
+
+    let hdr = &win[pos..pos + WAL_HEAD_LEN];
+    if hdr[0..4] != WAL_MAGIC {
+      if is_at_eof && win[pos..].iter().all(|&b| b == 0) {
+        break;
+      }
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: u32::from_le_bytes(WAL_MAGIC),
+        actual: u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+      });
+    }
+    if hdr[4] != WAL_VERSION {
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: u32::from(WAL_VERSION),
+        actual: u32::from(hdr[4]),
+      });
+    }
+    if hdr[5] != WAL_FLAGS {
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: u32::from(WAL_FLAGS),
+        actual: u32::from(hdr[5]),
+      });
+    }
+    let len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+    if len > MAX_WAL_FRAME {
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: MAX_WAL_FRAME as u32,
+        actual: len as u32,
+      });
+    }
+    let want_crc = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+    let frame_len = WAL_HEAD_LEN.checked_add(len).ok_or(ObjErr::Corrupt {
+      expected: MAX_WAL_FRAME as u32,
+      actual: u32::MAX,
+    })?;
+
+    if avail < frame_len {
+      if is_at_eof {
+        break;
+      }
+      // Grow buffer to pull the remainder of this oversized frame.
+      if pos > 0 {
+        win.copy_within(pos.., 0);
+        win.truncate(win.len() - pos);
+        pos = 0;
+      }
+      let need = frame_len - win.len();
+      let unread_now = stat.size.saturating_sub(read_off) as usize;
+      let take = need.min(unread_now);
+      if take == 0 {
+        break;
+      }
+      let (res, filled) = file.read_exact_at(vec![0_u8; take], read_off).await;
+      if let Err(err) = res {
+        let _ = file.close().await;
+        return Err(map_io(err));
+      }
+      win.extend_from_slice(&filled);
+      read_off = read_off.saturating_add(take as u64);
+      if win.len() < frame_len {
+        break;
+      }
+    }
+
+    let payload = &win[pos + WAL_HEAD_LEN..pos + frame_len];
+    let got_crc = frame_checksum(len as u32, payload);
+    if got_crc != want_crc {
+      if is_eof_sector_tear(
+        valid_len,
+        &win[pos..pos + frame_len],
+        &win[pos + frame_len..],
+        is_at_eof,
+      ) {
+        break;
+      }
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: want_crc,
+        actual: got_crc,
+      });
+    }
+
+    let record: CommitRecord = match icode::decode(payload) {
+      Ok(r) => r,
+      Err(_) => {
+        let _ = file.close().await;
+        return Err(ObjErr::Corrupt {
+          expected: want_crc,
+          actual: 0,
+        });
+      }
+    };
+    if let CommitOp::Publish {
+      checksum_alg,
+      meta_flags,
+      ..
+    } = &record.op
+    {
+      if let Err(err) = ChecksumAlg::from_tag(*checksum_alg) {
+        let _ = file.close().await;
+        return Err(err);
+      }
+      if let Err(err) = unpack_meta_flags(*meta_flags) {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    }
+    if let Err(err) = on_record(record) {
+      let _ = file.close().await;
+      return Err(err);
+    }
+    pos += frame_len;
+    valid_len = valid_len.saturating_add(frame_len as u64);
+  }
+
   file.close().await.map_err(map_io)?;
-  Ok(())
+  if repair_torn_tail && valid_len < stat.size {
+    truncate_wal(path, valid_len, SyncPolicy::SyncAll).await?;
+  }
+  Ok(valid_len)
 }

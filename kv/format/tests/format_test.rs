@@ -2,15 +2,17 @@ use core::mem::size_of;
 
 use anydb_kv_format::{
   BlockBuilder, BlockHandle, CompressionKind, Crc32cHasher, DataBlock, EntryKind, FOOTER_LEN,
-  FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex,
-  SstMeta, WAL_MAGIC, WalOp, WalRecord, decode_manifest, decode_wal_stream, encode_manifest,
-  encode_wal_frame,
+  FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest, ManifestLimits, SstBuilder, SstFilter,
+  SstFooter, SstIndex, SstMeta, VersionEdit, WAL_HEADER_LEN, WAL_MAGIC, WalOp, WalRecord,
+  apply_version_edit, decode_manifest, decode_version_edit, decode_wal_stream, encode_manifest,
+  encode_version_edit, encode_wal_frame,
 };
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 struct ManifestV2 {
   shard_id: u64,
   epoch: u64,
+  edit_seq: u64,
   next_sst_id: u64,
   wal_flushed_seq: u64,
   low_watermark_seq: u64,
@@ -116,9 +118,9 @@ fn sst_round_trip_and_exact_range_slices() {
   // Read index slice directly and resolve exact data block.
   let i_end = footer.index_off as usize + footer.index_len as usize;
   let index = SstIndex::decode_checked(&built.bytes[footer.index_off as usize..i_end]).unwrap();
-  let entry = index.find_block(b"key:000250").unwrap();
-  let b_start = entry.handle.off as usize;
-  let b_end = b_start + entry.handle.len as usize;
+  let handle = index.find_handle(b"key:000250").unwrap();
+  let b_start = handle.off as usize;
+  let b_end = b_start + handle.len as usize;
   let block = DataBlock::decode(&built.bytes[b_start..b_end]).unwrap();
   let val = block.get(b"key:000250").unwrap().unwrap();
   assert_eq!(val.0, EntryKind::Put);
@@ -162,30 +164,50 @@ fn wal_stream_recovery_and_corruption_detection() {
 
 #[test]
 fn manifest_icode_round_trip_and_v2_evolution() {
-  let m = Manifest {
+  let sst11 = SstMeta::new(11, 0, b"a".to_vec(), b"z".to_vec(), 8192, 128);
+  assert_eq!(sst11.sst_obj_key(42), "shard/42/sst/00000000000000000011");
+
+  let mut virtual_sst = SstMeta::new(12, 1, b"m".to_vec(), b"z".to_vec(), 4096, 64);
+  virtual_sst.backing = Some((9, 77));
+  assert_eq!(virtual_sst.sst_obj_key(42), "shard/9/sst/00000000000000000077");
+
+  let mut m = Manifest {
     shard_id: 42,
     epoch: 7,
+    edit_seq: 3,
     next_sst_id: 12,
     wal_flushed_seq: 99,
     low_watermark_seq: 50,
-    sst_li: vec![SstMeta {
-      sst_id: 11,
-      level: 0,
-      obj_key: String::from("shard/42/sst/00000000000000000011"),
-      min_key: b"a".to_vec(),
-      max_key: b"z".to_vec(),
-      size_byte: 8192,
-      entry_cnt: 128,
-    }],
+    sst_li: vec![sst11],
   };
   let encoded = encode_manifest(&m).unwrap();
   let decoded = decode_manifest(&encoded).unwrap();
   assert_eq!(decoded, m);
 
+  let edit = VersionEdit {
+    shard_id: 42,
+    edit_seq: 4,
+    epoch: 7,
+    next_sst_id: 13,
+    wal_flushed_seq: 105,
+    low_watermark_seq: 50,
+    add_sst_li: vec![virtual_sst],
+    del_sst_id_li: vec![11],
+  };
+  let edit_bytes = encode_version_edit(&edit).unwrap();
+  assert!(edit_bytes.len() <= 512);
+  let decoded_edit = decode_version_edit(&edit_bytes).unwrap();
+  assert_eq!(decoded_edit, edit);
+  apply_version_edit(&mut m, &decoded_edit, ManifestLimits::default()).unwrap();
+  assert_eq!(m.edit_seq, 4);
+  assert_eq!(m.sst_li.len(), 1);
+  assert_eq!(m.sst_li[0].sst_id, 12);
+
   // Older Manifest reader decodes a ManifestV2 payload with an appended field cleanly.
   let v2 = ManifestV2 {
     shard_id: 42,
     epoch: 8,
+    edit_seq: 5,
     next_sst_id: 13,
     wal_flushed_seq: 100,
     low_watermark_seq: 55,
@@ -195,6 +217,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
   let v2_bytes = icode::encode(&v2);
   let compat: Manifest = icode::decode(&v2_bytes).unwrap();
   assert_eq!(compat.epoch, 8);
+  assert_eq!(compat.edit_seq, 5);
   assert_eq!(compat.wal_flushed_seq, 100);
   assert_eq!(compat.sst_li, m.sst_li);
 }
@@ -227,13 +250,16 @@ fn valid_checksum_does_not_authorize_unknown_mutation() {
     seq: 1,
     op_li: vec![op],
   });
-  let mut header_prefix = [0_u8; 16];
+  let mut header_prefix = [0_u8; WAL_HEADER_LEN - 4];
   header_prefix[0..4].copy_from_slice(&WAL_MAGIC);
   header_prefix[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
-  header_prefix[6] = CompressionKind::Raw as u8;
-  header_prefix[7] = 0;
-  header_prefix[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-  header_prefix[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  header_prefix[6..8].copy_from_slice(&0_u16.to_le_bytes());
+  header_prefix[8] = CompressionKind::Raw as u8;
+  header_prefix[12..16].copy_from_slice(&1_u32.to_le_bytes());
+  header_prefix[16..24].copy_from_slice(&1_u64.to_le_bytes());
+  header_prefix[24..32].copy_from_slice(&1_u64.to_le_bytes());
+  header_prefix[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  header_prefix[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
   let mut hasher = Crc32cHasher::new();
   hasher.update(&header_prefix);
   hasher.update(&payload);

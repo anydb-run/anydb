@@ -16,6 +16,7 @@
 
 pub(crate) mod aggregate;
 pub(crate) mod analyze;
+pub(crate) mod bitmap;
 pub(crate) mod builtin;
 pub(crate) mod checkpoint;
 pub(crate) mod chunk;

@@ -1,25 +1,30 @@
-//! Persistent multi-level `prefix_block` B+ tree (`catalog.idx`) with `EliasFano` block offsets.
+//! Persistent multi-level `prefix_block` B+ tree (`catalog.idx` / LSM segment) with 4 KiB blocks.
 
+use core::mem::size_of;
 use std::{
-  io::{Error as StdIoError, ErrorKind},
   mem::take,
   path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult};
-use anydb_spi_type::Epoch;
 use eliasfano::EliasFano;
 use hio::fs::{File, open_opt, remove_file, rename, sync_dir};
-use icode::{Decode, Encode};
-use prefix_block::{Block, BlockBuilder};
+use prefix_block::{BlockBuilder, BlockRef};
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
-  catalog::{CatalogCheckpointStats, CatalogEntry, CatalogScanStats},
+  catalog::{
+    CatalogCheckpointStats, CatalogEntry, CatalogScanStats,
+    format::{
+      AsyncSeqWriter, CatalogSlot, IDX_FOOTER_LEN, IdxFooter, LeafRow, decode_footer,
+      encode_footer, map_cat_io as map_io,
+    },
+  },
   cfg::SyncPolicy,
-  format::{pack_meta_flags, unpack_meta_flags},
+  format::SECTOR_ALIGN,
 };
 
-/// Subdirectory holding catalog index, WAL, and advisory lock files.
+/// Subdirectory holding catalog index, LSM segments, WAL, and advisory lock files.
 pub const CATALOG_DIR: &str = "catalog";
 /// Active checkpointed B+ tree index file name.
 pub const CATALOG_IDX_FILE: &str = "catalog.idx";
@@ -30,14 +35,10 @@ pub const CATALOG_WAL_FILE: &str = "catalog.wal";
 /// Advisory exclusive lock file synchronizing catalog mutations across instances.
 pub const CATALOG_LOCK_FILE: &str = "catalog.lock";
 
-const IDX_MAGIC: [u8; 4] = *b"CATX";
-const IDX_VERSION: u16 = 4;
-const IDX_FOOTER_LEN: usize = 60;
 const LEAF_MAX_ENTRIES: usize = 128;
 const INTERNAL_MAX_ENTRIES: usize = 128;
-const WRITE_BUF_CAP: usize = 1024 * 1024;
 
-/// Metadata persisted in the checksummed footer of `catalog.idx`.
+/// Metadata persisted in the checksummed footer of a catalog B+ tree segment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointMeta {
   /// Highest unified WAL LSN reflected in the checkpoint.
@@ -48,111 +49,33 @@ pub struct CheckpointMeta {
   pub idx_gen: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct IdxFooter {
-  pub(crate) tree_height: u16,
-  pub(crate) root_block_id: u32,
-  pub(crate) leaf_cnt: u32,
-  pub(crate) total_entries: u64,
-  pub(crate) checkpoint_lsn: u64,
-  pub(crate) max_version: u64,
-  pub(crate) idx_gen: u64,
-  pub(crate) ef_len: u32,
-  pub(crate) fence_off: u64,
-  pub(crate) fence_len: u32,
-}
-
-/// Columnar `icode` value block paired with each leaf `prefix_block`.
-#[derive(Debug, Default, Encode, Decode)]
-pub(crate) struct LeafColValues {
-  pub(crate) vol_id: Vec<u64>,
-  pub(crate) offset: Vec<u64>,
-  pub(crate) size_byte: Vec<u64>,
-  pub(crate) stored_len: Vec<u32>,
-  pub(crate) key_len: Vec<u16>,
-  pub(crate) obj_gen: Vec<u64>,
-  pub(crate) etag: Vec<u64>,
-  pub(crate) checksum_alg: Vec<u8>,
-  pub(crate) checksum_val: Vec<u32>,
-  pub(crate) epoch: Vec<u64>,
-  pub(crate) lsn: Vec<u64>,
-  pub(crate) meta_flags: Vec<u8>,
-}
-
-impl LeafColValues {
-  fn with_capacity(cap: usize) -> Self {
-    Self {
-      vol_id: Vec::with_capacity(cap),
-      offset: Vec::with_capacity(cap),
-      size_byte: Vec::with_capacity(cap),
-      stored_len: Vec::with_capacity(cap),
-      key_len: Vec::with_capacity(cap),
-      obj_gen: Vec::with_capacity(cap),
-      etag: Vec::with_capacity(cap),
-      checksum_alg: Vec::with_capacity(cap),
-      checksum_val: Vec::with_capacity(cap),
-      epoch: Vec::with_capacity(cap),
-      lsn: Vec::with_capacity(cap),
-      meta_flags: Vec::with_capacity(cap),
-    }
-  }
-
-  fn push(&mut self, entry: &CatalogEntry) {
-    self.vol_id.push(entry.vol_id);
-    self.offset.push(entry.offset);
-    self.size_byte.push(entry.size_byte);
-    self.stored_len.push(entry.stored_len);
-    self.key_len.push(entry.key_len);
-    self.obj_gen.push(entry.obj_gen);
-    self.etag.push(entry.etag);
-    self.checksum_alg.push(entry.checksum.alg.tag());
-    self.checksum_val.push(entry.checksum.value);
-    self.epoch.push(entry.epoch.0);
-    self.lsn.push(entry.lsn);
-    self.meta_flags.push(pack_meta_flags(
-      entry.codec,
-      entry.stream_class,
-      entry.high_entropy_hint,
-    ));
-  }
-
-  fn get_row(&self, idx: usize) -> ObjResult<CatalogEntry> {
-    let missing = || ObjErr::Corrupt {
-      expected: self.vol_id.len() as u32,
-      actual: idx as u32,
-    };
-    let alg_tag = *self.checksum_alg.get(idx).ok_or_else(missing)?;
-    let alg = ChecksumAlg::from_tag(alg_tag)?;
-    let val = *self.checksum_val.get(idx).ok_or_else(missing)?;
-    let flags = *self.meta_flags.get(idx).ok_or_else(missing)?;
-    let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(flags)?;
-    Ok(CatalogEntry {
-      vol_id: *self.vol_id.get(idx).ok_or_else(missing)?,
-      offset: *self.offset.get(idx).ok_or_else(missing)?,
-      size_byte: *self.size_byte.get(idx).ok_or_else(missing)?,
-      stored_len: *self.stored_len.get(idx).ok_or_else(missing)?,
-      key_len: *self.key_len.get(idx).ok_or_else(missing)?,
-      obj_gen: *self.obj_gen.get(idx).ok_or_else(missing)?,
-      etag: *self.etag.get(idx).ok_or_else(missing)?,
-      checksum: Checksum::new(alg, val),
-      epoch: Epoch(*self.epoch.get(idx).ok_or_else(missing)?),
-      lsn: *self.lsn.get(idx).ok_or_else(missing)?,
-      codec,
-      high_entropy_hint,
-      stream_class,
-    })
-  }
-}
-
-/// Decoded leaf block holding its `prefix_block` key view and columnar entry values.
+/// Decoded leaf block holding a single owned 4 KiB-aligned byte buffer without redundant copies.
 pub(crate) struct LoadedLeaf {
-  pub(crate) leaf_id: u32,
-  pub(crate) keys: Block,
-  pub(crate) cols: LeafColValues,
+  raw: Box<[u8]>,
+  key_start: usize,
+  key_end: usize,
+  row_start: usize,
+  row_end: usize,
 }
 
 impl LoadedLeaf {
-  pub(crate) fn entry_from_val(&self, val_bytes: &[u8]) -> ObjResult<CatalogEntry> {
+  pub(crate) fn block_ref(&self) -> ObjResult<BlockRef<'_>> {
+    BlockRef::from_bytes(&self.raw[self.key_start..self.key_end]).map_err(|_| ObjErr::Corrupt {
+      expected: (self.key_end - self.key_start) as u32,
+      actual: 0,
+    })
+  }
+
+  fn rows(&self) -> ObjResult<&[LeafRow]> {
+    <[LeafRow]>::ref_from_bytes(&self.raw[self.row_start..self.row_end]).map_err(|_| {
+      ObjErr::Corrupt {
+        expected: (self.row_end - self.row_start) as u32,
+        actual: 0,
+      }
+    })
+  }
+
+  pub(crate) fn slot_from_val(&self, val_bytes: &[u8], key_len: usize) -> ObjResult<CatalogSlot> {
     if val_bytes.len() != 2 {
       return Err(ObjErr::Corrupt {
         expected: 2,
@@ -160,97 +83,13 @@ impl LoadedLeaf {
       });
     }
     let idx = u16::from_le_bytes([val_bytes[0], val_bytes[1]]) as usize;
-    self.cols.get_row(idx)
+    let rows = self.rows()?;
+    let row = rows.get(idx).ok_or(ObjErr::Corrupt {
+      expected: rows.len() as u32,
+      actual: idx as u32,
+    })?;
+    row.to_slot(key_len)
   }
-}
-
-fn map_io(err: impl Into<StdIoError>) -> ObjErr {
-  let io = err.into();
-  if io.kind() == ErrorKind::NotFound {
-    ObjErr::NotFound
-  } else {
-    ObjErr::Io(Box::new(io))
-  }
-}
-
-fn footer_checksum(buf: &[u8; IDX_FOOTER_LEN]) -> u32 {
-  Checksum::crc32c(&buf[..56]).value
-}
-
-fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
-  let mut buf = [0_u8; IDX_FOOTER_LEN];
-  buf[0..4].copy_from_slice(&IDX_MAGIC);
-  buf[4..6].copy_from_slice(&IDX_VERSION.to_le_bytes());
-  buf[6..8].copy_from_slice(&f.tree_height.to_le_bytes());
-  buf[8..12].copy_from_slice(&f.root_block_id.to_le_bytes());
-  buf[12..16].copy_from_slice(&f.leaf_cnt.to_le_bytes());
-  buf[16..24].copy_from_slice(&f.total_entries.to_le_bytes());
-  buf[24..32].copy_from_slice(&f.checkpoint_lsn.to_le_bytes());
-  buf[32..40].copy_from_slice(&f.max_version.to_le_bytes());
-  buf[40..48].copy_from_slice(&f.idx_gen.to_le_bytes());
-  buf[48..52].copy_from_slice(&f.ef_len.to_le_bytes());
-  buf[52..56].copy_from_slice(&f.fence_len.to_le_bytes());
-  let crc = footer_checksum(&buf);
-  buf[56..60].copy_from_slice(&crc.to_le_bytes());
-  buf
-}
-
-fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
-  if raw.len() != IDX_FOOTER_LEN {
-    return Err(ObjErr::Corrupt {
-      expected: IDX_FOOTER_LEN as u32,
-      actual: raw.len() as u32,
-    });
-  }
-  let mut buf = [0_u8; IDX_FOOTER_LEN];
-  buf.copy_from_slice(raw);
-  if buf[0..4] != IDX_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from_le_bytes(IDX_MAGIC),
-      actual: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-    });
-  }
-  let version = u16::from_le_bytes([buf[4], buf[5]]);
-  if version != IDX_VERSION {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(IDX_VERSION),
-      actual: u32::from(version),
-    });
-  }
-  let u32_le = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap_or([0; 4]));
-  let u64_le = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap_or([0; 8]));
-  let want_crc = u32_le(&buf[56..60]);
-  let got_crc = footer_checksum(&buf);
-  if got_crc != want_crc {
-    return Err(ObjErr::Corrupt {
-      expected: want_crc,
-      actual: got_crc,
-    });
-  }
-  let ef_len = u32_le(&buf[48..52]);
-  let fence_len = u32_le(&buf[52..56]);
-  let tail_bytes = u64::from(ef_len)
-    .saturating_add(u64::from(fence_len))
-    .saturating_add(IDX_FOOTER_LEN as u64);
-  if file_len < tail_bytes {
-    return Err(ObjErr::Corrupt {
-      expected: tail_bytes as u32,
-      actual: file_len as u32,
-    });
-  }
-  let fence_off = file_len - tail_bytes;
-  Ok(IdxFooter {
-    tree_height: u16::from_le_bytes([buf[6], buf[7]]),
-    root_block_id: u32_le(&buf[8..12]),
-    leaf_cnt: u32_le(&buf[12..16]),
-    total_entries: u64_le(&buf[16..24]),
-    checkpoint_lsn: u64_le(&buf[24..32]),
-    max_version: u64_le(&buf[32..40]),
-    idx_gen: u64_le(&buf[40..48]),
-    ef_len,
-    fence_off,
-    fence_len,
-  })
 }
 
 async fn read_index_tail(
@@ -259,10 +98,15 @@ async fn read_index_tail(
 ) -> ObjResult<(EliasFano, Vec<(String, u64)>)> {
   let flen = footer.fence_len as usize;
   let elen = footer.ef_len as usize;
+  let total = flen.checked_add(elen).ok_or(ObjErr::Corrupt {
+    expected: u32::MAX,
+    actual: 0,
+  })?;
   let (res, raw) = file
-    .read_exact_at(vec![0_u8; flen + elen], footer.fence_off)
+    .read_exact_at(vec![0_u8; total], footer.fence_off)
     .await;
   res.map_err(map_io)?;
+  Checksum::new(ChecksumAlg::Crc32c, footer.tail_crc32c).verify(&raw)?;
   let fences = if flen == 0 {
     Vec::new()
   } else {
@@ -277,71 +121,62 @@ async fn read_index_tail(
   })?;
   let expected_len = match (footer.leaf_cnt, footer.tree_height) {
     (0, 0) => 1_usize,
-    (0, _) => return Err(ObjErr::Corrupt { expected: 1, actual: 0 }),
-    (_, 0) => return Err(ObjErr::Corrupt { expected: footer.root_block_id.saturating_add(2), actual: 0 }),
-    (_, _) => (footer.root_block_id as usize) + 2,
+    (0, _) => {
+      return Err(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      });
+    }
+    (_, 0) => {
+      return Err(ObjErr::Corrupt {
+        expected: footer.root_block_id.saturating_add(2),
+        actual: 0,
+      });
+    }
+    (..) => (footer.root_block_id as usize) + 2,
   };
   if offsets.len() != expected_len {
-    return Err(ObjErr::Corrupt { expected: expected_len as u32, actual: offsets.len() as u32 });
+    return Err(ObjErr::Corrupt {
+      expected: expected_len as u32,
+      actual: offsets.len() as u32,
+    });
   }
   Ok((offsets, fences))
 }
 
-struct AsyncSeqWriter {
-  file: File,
-  buf: Vec<u8>,
-  file_off: u64,
-}
+async fn write_aligned_block(
+  writer: &mut AsyncSeqWriter,
+  cur_off: &mut u64,
+  offsets: &mut Vec<u64>,
+  payload: &[u8],
+) -> ObjResult<()> {
+  let payload_len = u32::try_from(payload.len())
+    .map_err(|_| ObjErr::Backend("catalog block payload exceeds u32".into()))?;
+  let mut h = anydb_spi_obj::ChecksumHasher::new(ChecksumAlg::Crc32c);
+  h.update(&payload_len.to_le_bytes());
+  h.update(payload);
+  let csum = h.finalize().value;
 
-impl AsyncSeqWriter {
-  fn new(file: File) -> Self {
-    Self {
-      file,
-      buf: Vec::with_capacity(WRITE_BUF_CAP),
-      file_off: 0,
-    }
-  }
+  writer.write_all(&csum.to_le_bytes()).await?;
+  writer.write_all(&payload_len.to_le_bytes()).await?;
+  writer.write_all(payload).await?;
 
-  async fn write_all(&mut self, mut src: &[u8]) -> ObjResult<()> {
-    while !src.is_empty() {
-      let avail = WRITE_BUF_CAP.saturating_sub(self.buf.len());
-      if avail == 0 {
-        self.flush_buf().await?;
-        continue;
-      }
-      let take_len = src.len().min(avail);
-      self.buf.extend_from_slice(&src[..take_len]);
-      src = &src[take_len..];
-      if self.buf.len() >= WRITE_BUF_CAP {
-        self.flush_buf().await?;
-      }
-    }
-    Ok(())
+  let raw_len = 8_usize
+    .checked_add(payload.len())
+    .ok_or(ObjErr::PayloadTooLarge {
+      limit: u32::MAX as usize,
+      actual: payload.len(),
+    })?;
+  let rem = raw_len % SECTOR_ALIGN;
+  let pad = if rem == 0 { 0 } else { SECTOR_ALIGN - rem };
+  if pad > 0 {
+    writer.write_zeros(pad).await?;
   }
-
-  async fn flush_buf(&mut self) -> ObjResult<()> {
-    if self.buf.is_empty() {
-      return Ok(());
-    }
-    let chunk = take(&mut self.buf);
-    let len = chunk.len() as u64;
-    let off = self.file_off;
-    let (res, _) = self.file.write_all_at(chunk, off).await;
-    res.map_err(map_io)?;
-    self.file_off = off.saturating_add(len);
-    Ok(())
-  }
-
-  async fn finish(mut self, sync_policy: SyncPolicy) -> ObjResult<()> {
-    self.flush_buf().await?;
-    match sync_policy {
-      SyncPolicy::Buffered => {}
-      SyncPolicy::SyncData => self.file.sync_data().await.map_err(map_io)?,
-      SyncPolicy::SyncAll => self.file.sync_all().await.map_err(map_io)?,
-    }
-    self.file.close().await.map_err(map_io)?;
-    Ok(())
-  }
+  *cur_off = cur_off
+    .saturating_add(raw_len as u64)
+    .saturating_add(pad as u64);
+  offsets.push(*cur_off);
+  Ok(())
 }
 
 async fn flush_leaf_block(
@@ -349,23 +184,19 @@ async fn flush_leaf_block(
   cur_off: &mut u64,
   offsets: &mut Vec<u64>,
   key_builder: BlockBuilder,
-  cols: &LeafColValues,
+  rows: &[LeafRow],
+  scratch: &mut Vec<u8>,
 ) -> ObjResult<()> {
   let key_bytes = key_builder.finish();
-  let val_bytes = icode::encode(cols);
-  let key_len = key_bytes.len() as u32;
-  let mut payload = Vec::with_capacity(4 + key_bytes.len() + val_bytes.len());
-  payload.extend_from_slice(&key_len.to_le_bytes());
-  payload.extend_from_slice(&key_bytes);
-  payload.extend_from_slice(&val_bytes);
-  let csum = Checksum::crc32c(&payload).value;
-  writer.write_all(&csum.to_le_bytes()).await?;
-  writer.write_all(&payload).await?;
-  *cur_off = cur_off
-    .saturating_add(4)
-    .saturating_add(payload.len() as u64);
-  offsets.push(*cur_off);
-  Ok(())
+  let key_len = u32::try_from(key_bytes.len())
+    .map_err(|_| ObjErr::Backend("catalog leaf key block exceeds u32".into()))?;
+  let row_bytes = rows.as_bytes();
+  scratch.clear();
+  scratch.reserve(4 + key_bytes.len() + row_bytes.len());
+  scratch.extend_from_slice(&key_len.to_le_bytes());
+  scratch.extend_from_slice(&key_bytes);
+  scratch.extend_from_slice(row_bytes);
+  write_aligned_block(writer, cur_off, offsets, scratch).await
 }
 
 async fn flush_internal_block(
@@ -375,12 +206,211 @@ async fn flush_internal_block(
   builder: BlockBuilder,
 ) -> ObjResult<()> {
   let body = builder.finish();
-  let csum = Checksum::crc32c(&body).value;
-  writer.write_all(&csum.to_le_bytes()).await?;
-  writer.write_all(&body).await?;
-  *cur_off = cur_off.saturating_add(4).saturating_add(body.len() as u64);
-  offsets.push(*cur_off);
-  Ok(())
+  write_aligned_block(writer, cur_off, offsets, &body).await
+}
+
+/// Streaming writer building a 4 KiB-aligned immutable `CatalogIndex` segment.
+pub(crate) struct SortedSegmentWriter {
+  tmp_path: PathBuf,
+  dst_path: PathBuf,
+  writer: AsyncSeqWriter,
+  cur_off: u64,
+  offsets: Vec<u64>,
+  cur_level: Vec<(Vec<u8>, u32)>,
+  leaf_builder: BlockBuilder,
+  leaf_rows: Vec<LeafRow>,
+  leaf_first_key: Option<Vec<u8>>,
+  next_block_id: u32,
+  total_entries: u64,
+  prev_key: Option<Vec<u8>>,
+  scratch: Vec<u8>,
+}
+
+impl SortedSegmentWriter {
+  pub(crate) async fn create(tmp_path: PathBuf, dst_path: PathBuf) -> ObjResult<Self> {
+    let raw_file = open_opt()
+      .create(true)
+      .write(true)
+      .truncate(true)
+      .open(&tmp_path)
+      .await
+      .map_err(map_io)?;
+    Ok(Self {
+      tmp_path,
+      dst_path,
+      writer: AsyncSeqWriter::new(raw_file),
+      cur_off: 0,
+      offsets: vec![0],
+      cur_level: Vec::new(),
+      leaf_builder: BlockBuilder::new(),
+      leaf_rows: Vec::with_capacity(LEAF_MAX_ENTRIES),
+      leaf_first_key: None,
+      next_block_id: 0,
+      total_entries: 0,
+      prev_key: None,
+      scratch: Vec::with_capacity(12 * 1024),
+    })
+  }
+
+  pub(crate) async fn push(&mut self, key: &[u8], slot: &CatalogSlot) -> ObjResult<()> {
+    if let Some(ref prev) = self.prev_key
+      && key <= prev.as_slice()
+    {
+      return Err(ObjErr::InvalidArg(
+        "checkpoint keys must be strictly ascending".into(),
+      ));
+    }
+    if self.leaf_first_key.is_none() {
+      self.leaf_first_key = Some(key.to_vec());
+    }
+    let row_idx = self.leaf_rows.len() as u16;
+    self
+      .leaf_builder
+      .push(key, &row_idx.to_le_bytes())
+      .map_err(|e| ObjErr::Backend(format!("prefix_block push failed: {e:?}").into()))?;
+    self.leaf_rows.push(LeafRow::from_slot(slot)?);
+    self.total_entries = self.total_entries.saturating_add(1);
+    self.prev_key = Some(key.to_vec());
+
+    if self.leaf_rows.len() >= LEAF_MAX_ENTRIES {
+      let builder = take(&mut self.leaf_builder);
+      flush_leaf_block(
+        &mut self.writer,
+        &mut self.cur_off,
+        &mut self.offsets,
+        builder,
+        &self.leaf_rows,
+        &mut self.scratch,
+      )
+      .await?;
+      self.leaf_rows.clear();
+      if let Some(fk) = self.leaf_first_key.take() {
+        self.cur_level.push((fk, self.next_block_id));
+      }
+      self.next_block_id = self.next_block_id.saturating_add(1);
+    }
+    Ok(())
+  }
+
+  pub(crate) async fn abort(self) {
+    drop(self.writer);
+    let _ = remove_file(&self.tmp_path).await;
+  }
+
+  pub(crate) async fn finish(
+    mut self,
+    fences: &[(String, u64)],
+    meta: CheckpointMeta,
+    sync_policy: SyncPolicy,
+  ) -> ObjResult<CatalogIndex> {
+    if !self.leaf_rows.is_empty() {
+      let builder = take(&mut self.leaf_builder);
+      flush_leaf_block(
+        &mut self.writer,
+        &mut self.cur_off,
+        &mut self.offsets,
+        builder,
+        &self.leaf_rows,
+        &mut self.scratch,
+      )
+      .await?;
+      self.leaf_rows.clear();
+      if let Some(fk) = self.leaf_first_key.take() {
+        self.cur_level.push((fk, self.next_block_id));
+      }
+      self.next_block_id = self.next_block_id.saturating_add(1);
+    }
+
+    let leaf_cnt = self.next_block_id;
+    let mut tree_height: u16 = if leaf_cnt == 0 { 0 } else { 1 };
+    let mut root_block_id = leaf_cnt.saturating_sub(1);
+
+    while self.cur_level.len() > 1 {
+      let mut next_level: Vec<(Vec<u8>, u32)> = Vec::new();
+      for chunk in self.cur_level.chunks(INTERNAL_MAX_ENTRIES) {
+        let mut builder = BlockBuilder::new();
+        for (fk, child_id) in chunk {
+          builder
+            .push(fk, &child_id.to_le_bytes())
+            .map_err(|e| ObjErr::Backend(format!("internal push failed: {e:?}").into()))?;
+        }
+        flush_internal_block(
+          &mut self.writer,
+          &mut self.cur_off,
+          &mut self.offsets,
+          builder,
+        )
+        .await?;
+        next_level.push((chunk[0].0.clone(), self.next_block_id));
+        self.next_block_id = self.next_block_id.saturating_add(1);
+      }
+      tree_height = tree_height.saturating_add(1);
+      root_block_id = self.next_block_id.saturating_sub(1);
+      self.cur_level = next_level;
+    }
+
+    let fence_bytes = if fences.is_empty() {
+      Vec::new()
+    } else {
+      icode::encode(&fences)
+    };
+    let fence_len = u32::try_from(fence_bytes.len())
+      .map_err(|_| ObjErr::Backend("catalog fence tail exceeds u32".into()))?;
+    let fence_off = self.cur_off;
+    self.writer.write_all(&fence_bytes).await?;
+
+    let ef = EliasFano::from_sorted(&self.offsets)
+      .map_err(|e| ObjErr::Backend(format!("eliasfano build failed: {e:?}").into()))?;
+    let ef_bytes = ef.to_bytes();
+    let ef_len = u32::try_from(ef_bytes.len())
+      .map_err(|_| ObjErr::Backend("catalog offset index exceeds u32".into()))?;
+    self.writer.write_all(&ef_bytes).await?;
+
+    let mut tail_hasher = anydb_spi_obj::ChecksumHasher::new(ChecksumAlg::Crc32c);
+    tail_hasher.update(&fence_bytes);
+    tail_hasher.update(&ef_bytes);
+    let tail_crc32c = tail_hasher.finalize().value;
+
+    let footer = IdxFooter {
+      tree_height,
+      root_block_id,
+      leaf_cnt,
+      total_entries: self.total_entries,
+      checkpoint_lsn: meta.checkpoint_lsn,
+      max_version: meta.max_version,
+      idx_gen: meta.idx_gen,
+      ef_len,
+      fence_off,
+      fence_len,
+      tail_crc32c,
+    };
+    self.writer.write_all(&encode_footer(&footer)).await?;
+    self.writer.finish(sync_policy).await?;
+
+    rename(&self.tmp_path, &self.dst_path)
+      .await
+      .map_err(map_io)?;
+    if sync_policy == SyncPolicy::SyncAll
+      && let Some(parent) = self.dst_path.parent()
+    {
+      sync_dir(parent).await.map_err(map_io)?;
+    }
+
+    let file = open_opt()
+      .read(true)
+      .open(&self.dst_path)
+      .await
+      .map_err(map_io)?;
+    let file_bytes = file.stat().await.map_err(map_io)?.size;
+    Ok(CatalogIndex {
+      path: self.dst_path,
+      file,
+      footer,
+      offsets: ef,
+      fences: fences.to_vec(),
+      file_bytes,
+    })
+  }
 }
 
 /// On-disk persistent B+ tree index keeping footer, fence snapshot, `EliasFano` offsets, and an open read handle.
@@ -390,10 +420,11 @@ pub struct CatalogIndex {
   footer: IdxFooter,
   offsets: EliasFano,
   fences: Vec<(String, u64)>,
+  file_bytes: u64,
 }
 
 impl CatalogIndex {
-  /// Opens an existing `catalog.idx`, reading only the 60-byte footer, fence snapshot, and `EliasFano` table.
+  /// Opens an existing catalog index file, validating its 64-byte footer, tail CRC32C, and `EliasFano` table.
   pub async fn open(path: PathBuf) -> ObjResult<Self> {
     let file = open_opt().read(true).open(&path).await.map_err(map_io)?;
     let stat = file.stat().await.map_err(map_io)?;
@@ -433,20 +464,18 @@ impl CatalogIndex {
       footer,
       offsets,
       fences,
+      file_bytes: stat.size,
     })
   }
 
-  /// Reads only the 60-byte footer of `path` to check `idx_gen` without loading offsets.
+  /// Reads only the 64-byte footer of `path` to check `idx_gen` without loading offsets.
   pub async fn peek_footer(path: &Path) -> ObjResult<Option<CheckpointMeta>> {
     let file = match open_opt().read(true).open(path).await {
       Ok(f) => f,
-      Err(err) => {
-        let io: StdIoError = err.into();
-        if io.kind() == ErrorKind::NotFound {
-          return Ok(None);
-        }
-        return Err(ObjErr::Io(Box::new(io)));
-      }
+      Err(err) => match map_io(err) {
+        ObjErr::NotFound => return Ok(None),
+        other => return Err(other),
+      },
     };
     let stat = file.stat().await.map_err(map_io)?;
     if stat.size < IDX_FOOTER_LEN as u64 {
@@ -483,144 +512,36 @@ impl CatalogIndex {
   {
     let tmp_path = catalog_dir.join(CATALOG_IDX_TMP_FILE);
     let dst_path = catalog_dir.join(CATALOG_IDX_FILE);
-    let raw_file = open_opt()
-      .create(true)
-      .write(true)
-      .truncate(true)
-      .open(&tmp_path)
-      .await
-      .map_err(map_io)?;
-    let mut writer = AsyncSeqWriter::new(raw_file);
+    Self::write_sorted_slots(
+      tmp_path,
+      dst_path,
+      iter.into_iter().map(|(k, e)| (k, CatalogSlot::Put(e))),
+      fences,
+      meta,
+      sync_policy,
+    )
+    .await
+  }
 
-    let mut cur_off = 0_u64;
-    let mut offsets: Vec<u64> = vec![0];
-    let mut cur_level: Vec<(Vec<u8>, u32)> = Vec::new();
-    let mut leaf_builder = BlockBuilder::new();
-    let mut leaf_cols = LeafColValues::with_capacity(LEAF_MAX_ENTRIES);
-    let mut leaf_first_key: Option<Vec<u8>> = None;
-    let mut next_block_id = 0_u32;
-    let mut total_entries = 0_u64;
-    let mut prev_key: Option<Vec<u8>> = None;
-
-    for (key, entry) in iter {
-      let kb = key.as_bytes();
-      if let Some(ref prev) = prev_key
-        && kb <= prev.as_slice()
-      {
-        drop(writer);
-        let _ = remove_file(&tmp_path).await;
-        return Err(ObjErr::InvalidArg(
-          "checkpoint keys must be strictly ascending".into(),
-        ));
-      }
-      if leaf_first_key.is_none() {
-        leaf_first_key = Some(kb.to_vec());
-      }
-      let row_idx = leaf_cols.vol_id.len() as u16;
-      leaf_builder
-        .push(kb, &row_idx.to_le_bytes())
-        .map_err(|e| ObjErr::Backend(format!("prefix_block push failed: {e:?}").into()))?;
-      leaf_cols.push(&entry);
-      total_entries = total_entries.saturating_add(1);
-      prev_key = Some(kb.to_vec());
-
-      if leaf_cols.vol_id.len() >= LEAF_MAX_ENTRIES {
-        flush_leaf_block(
-          &mut writer,
-          &mut cur_off,
-          &mut offsets,
-          leaf_builder,
-          &leaf_cols,
-        )
-        .await?;
-        if let Some(fk) = leaf_first_key.take() {
-          cur_level.push((fk, next_block_id));
-        }
-        next_block_id = next_block_id.saturating_add(1);
-        leaf_builder = BlockBuilder::new();
-        leaf_cols = LeafColValues::with_capacity(LEAF_MAX_ENTRIES);
+  pub(crate) async fn write_sorted_slots<I>(
+    tmp_path: PathBuf,
+    dst_path: PathBuf,
+    iter: I,
+    fences: &[(String, u64)],
+    meta: CheckpointMeta,
+    sync_policy: SyncPolicy,
+  ) -> ObjResult<Self>
+  where
+    I: IntoIterator<Item = (String, CatalogSlot)>,
+  {
+    let mut writer = SortedSegmentWriter::create(tmp_path, dst_path).await?;
+    for (key, slot) in iter {
+      if let Err(err) = writer.push(key.as_bytes(), &slot).await {
+        writer.abort().await;
+        return Err(err);
       }
     }
-
-    if !leaf_cols.vol_id.is_empty() {
-      flush_leaf_block(
-        &mut writer,
-        &mut cur_off,
-        &mut offsets,
-        leaf_builder,
-        &leaf_cols,
-      )
-      .await?;
-      if let Some(fk) = leaf_first_key.take() {
-        cur_level.push((fk, next_block_id));
-      }
-      next_block_id = next_block_id.saturating_add(1);
-    }
-
-    let leaf_cnt = next_block_id;
-    let mut tree_height: u16 = if leaf_cnt == 0 { 0 } else { 1 };
-    let mut root_block_id = leaf_cnt.saturating_sub(1);
-
-    // Build internal B+ tree levels bottom-up until a single root node remains.
-    while cur_level.len() > 1 {
-      let mut next_level: Vec<(Vec<u8>, u32)> = Vec::new();
-      for chunk in cur_level.chunks(INTERNAL_MAX_ENTRIES) {
-        let mut builder = BlockBuilder::new();
-        for (fk, child_id) in chunk {
-          builder
-            .push(fk, &child_id.to_le_bytes())
-            .map_err(|e| ObjErr::Backend(format!("internal push failed: {e:?}").into()))?;
-        }
-        flush_internal_block(&mut writer, &mut cur_off, &mut offsets, builder).await?;
-        next_level.push((chunk[0].0.clone(), next_block_id));
-        next_block_id = next_block_id.saturating_add(1);
-      }
-      tree_height = tree_height.saturating_add(1);
-      root_block_id = next_block_id.saturating_sub(1);
-      cur_level = next_level;
-    }
-
-    let fence_bytes = icode::encode(&fences);
-    let fence_off = cur_off;
-    writer.write_all(&fence_bytes).await?;
-
-    let ef = EliasFano::from_sorted(&offsets)
-      .map_err(|e| ObjErr::Backend(format!("eliasfano build failed: {e:?}").into()))?;
-    let ef_bytes = ef.to_bytes();
-    writer.write_all(&ef_bytes).await?;
-
-    let footer = IdxFooter {
-      tree_height,
-      root_block_id,
-      leaf_cnt,
-      total_entries,
-      checkpoint_lsn: meta.checkpoint_lsn,
-      max_version: meta.max_version,
-      idx_gen: meta.idx_gen,
-      ef_len: ef_bytes.len() as u32,
-      fence_off,
-      fence_len: fence_bytes.len() as u32,
-    };
-    writer.write_all(&encode_footer(&footer)).await?;
-    writer.finish(sync_policy).await?;
-
-    rename(&tmp_path, &dst_path).await.map_err(map_io)?;
-    if sync_policy == SyncPolicy::SyncAll {
-      sync_dir(catalog_dir).await.map_err(map_io)?;
-    }
-
-    let file = open_opt()
-      .read(true)
-      .open(&dst_path)
-      .await
-      .map_err(map_io)?;
-    Ok(Self {
-      path: dst_path,
-      file,
-      footer,
-      offsets: ef,
-      fences: fences.to_vec(),
-    })
+    writer.finish(fences, meta, sync_policy).await
   }
 
   /// Returns checkpointed epoch fences keyed by scope name.
@@ -662,7 +583,12 @@ impl CatalogIndex {
     &self.path
   }
 
-  async fn read_block_raw(&self, block_id: u32) -> ObjResult<Vec<u8>> {
+  /// Returns the on-disk byte size of this index segment.
+  pub const fn file_bytes(&self) -> u64 {
+    self.file_bytes
+  }
+
+  async fn read_block_raw(&self, block_id: u32) -> ObjResult<(Box<[u8]>, usize)> {
     let idx = block_id as usize;
     let start = self.offsets.get(idx).ok_or(ObjErr::Corrupt {
       expected: self.offsets.len() as u32,
@@ -672,9 +598,9 @@ impl CatalogIndex {
       expected: self.offsets.len() as u32,
       actual: block_id + 1,
     })?;
-    if end < start + 4 {
+    if end < start + 8 {
       return Err(ObjErr::Corrupt {
-        expected: 4,
+        expected: 8,
         actual: (end.saturating_sub(start)) as u32,
       });
     }
@@ -683,52 +609,64 @@ impl CatalogIndex {
     res.map_err(map_io)?;
 
     let want_crc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(&buf[4..])?;
-    Ok(buf[4..].to_vec())
+    let payload_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let payload_end = 8_usize.checked_add(payload_len).ok_or(ObjErr::Corrupt {
+      expected: len as u32,
+      actual: u32::MAX,
+    })?;
+    if payload_end > len {
+      return Err(ObjErr::Corrupt {
+        expected: payload_end.min(u32::MAX as usize) as u32,
+        actual: len as u32,
+      });
+    }
+    Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(&buf[4..payload_end])?;
+    Ok((buf.into_boxed_slice(), payload_end))
   }
 
-  /// Loads and CRC-verifies a single leaf block, updating `stats.tree_nodes_visited`.
+  /// Loads and CRC-verifies a single leaf block without copying key/value buffers.
   pub(crate) async fn load_leaf(
     &self,
     leaf_id: u32,
     stats: &mut CatalogScanStats,
   ) -> ObjResult<LoadedLeaf> {
-    let payload = self.read_block_raw(leaf_id).await?;
+    let (raw, payload_end) = self.read_block_raw(leaf_id).await?;
     stats.tree_nodes_visited = stats.tree_nodes_visited.saturating_add(1);
-    if payload.len() < 4 {
+    if payload_end < 12 {
       return Err(ObjErr::Corrupt {
-        expected: 4,
-        actual: payload.len() as u32,
+        expected: 12,
+        actual: payload_end as u32,
       });
     }
-    let key_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let val_start = 4_usize.checked_add(key_len).ok_or(ObjErr::Corrupt {
-      expected: payload.len() as u32,
+    let key_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let key_start = 12_usize;
+    let row_start = key_start.checked_add(key_len).ok_or(ObjErr::Corrupt {
+      expected: payload_end as u32,
       actual: u32::MAX,
     })?;
-    if val_start > payload.len() {
+    if row_start > payload_end {
       return Err(ObjErr::Corrupt {
-        expected: val_start as u32,
-        actual: payload.len() as u32,
+        expected: row_start as u32,
+        actual: payload_end as u32,
       });
     }
-    let keys =
-      Block::from_bytes(payload[4..val_start].to_vec().into_boxed_slice()).map_err(|_| {
-        ObjErr::Corrupt {
-          expected: key_len as u32,
-          actual: 0,
-        }
-      })?;
-    let cols: LeafColValues =
-      icode::decode(&payload[val_start..]).map_err(|_| ObjErr::Corrupt {
-        expected: (payload.len() - val_start) as u32,
-        actual: 0,
-      })?;
-    Ok(LoadedLeaf {
-      leaf_id,
-      keys,
-      cols,
-    })
+    let row_bytes_len = payload_end - row_start;
+    if !row_bytes_len.is_multiple_of(size_of::<LeafRow>()) {
+      return Err(ObjErr::Corrupt {
+        expected: size_of::<LeafRow>() as u32,
+        actual: row_bytes_len as u32,
+      });
+    }
+    let leaf = LoadedLeaf {
+      raw,
+      key_start,
+      key_end: row_start,
+      row_start,
+      row_end: payload_end,
+    };
+    let _ = leaf.block_ref()?;
+    let _ = leaf.rows()?;
+    Ok(leaf)
   }
 
   /// Walks internal B+ tree levels to locate the leaf block that may contain `target`.
@@ -743,9 +681,9 @@ impl CatalogIndex {
     let mut cur_id = self.footer.root_block_id;
     let levels = self.footer.tree_height.saturating_sub(1);
     for _ in 0..levels {
-      let body = self.read_block_raw(cur_id).await?;
+      let (raw, payload_end) = self.read_block_raw(cur_id).await?;
       stats.tree_nodes_visited = stats.tree_nodes_visited.saturating_add(1);
-      let block = Block::from_bytes(body.into_boxed_slice()).map_err(|_| ObjErr::Corrupt {
+      let block = BlockRef::from_bytes(&raw[8..payload_end]).map_err(|_| ObjErr::Corrupt {
         expected: cur_id,
         actual: 0,
       })?;
@@ -773,19 +711,32 @@ impl CatalogIndex {
     Ok(Some(cur_id))
   }
 
-  /// Point-looks up `key` in the B+ tree, touching exactly `tree_height` nodes.
+  /// Point-looks up `key` in this B+ tree segment, returning either `Put` or `Tombstone`.
+  pub(crate) async fn get_slot(
+    &self,
+    key: &[u8],
+    stats: &mut CatalogScanStats,
+  ) -> ObjResult<Option<CatalogSlot>> {
+    let Some(leaf_id) = self.seek_leaf_id(key, stats).await? else {
+      return Ok(None);
+    };
+    let leaf = self.load_leaf(leaf_id, stats).await?;
+    let block = leaf.block_ref()?;
+    let Some(val) = block.get(key) else {
+      return Ok(None);
+    };
+    Ok(Some(leaf.slot_from_val(val, key.len())?))
+  }
+
+  /// Point-looks up `key` in the B+ tree, touching `tree_height` nodes.
   pub async fn get(
     &self,
     key: &[u8],
     stats: &mut CatalogScanStats,
   ) -> ObjResult<Option<CatalogEntry>> {
-    let Some(leaf_id) = self.seek_leaf_id(key, stats).await? else {
-      return Ok(None);
-    };
-    let leaf = self.load_leaf(leaf_id, stats).await?;
-    let Some(val) = leaf.keys.get(key) else {
-      return Ok(None);
-    };
-    Ok(Some(leaf.entry_from_val(val)?))
+    match self.get_slot(key, stats).await? {
+      Some(CatalogSlot::Put(entry)) => Ok(Some(entry)),
+      Some(CatalogSlot::Tombstone { .. }) | None => Ok(None),
+    }
   }
 }

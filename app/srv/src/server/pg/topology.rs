@@ -403,7 +403,9 @@ fn topology_until_impl(
         .and_then(|s| s.try_recv().ok()),
       ready_rx_li: Vec::new(),
       drain_tx_li: Vec::new(),
-      drain_rx: drain_rx_slots.get(local - 1).and_then(|s| s.try_recv().ok()),
+      drain_rx: drain_rx_slots
+        .get(local - 1)
+        .and_then(|s| s.try_recv().ok()),
       reexec: None,
     },
     None => bus::WorkerRoute {

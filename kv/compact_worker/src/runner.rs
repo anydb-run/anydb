@@ -7,11 +7,7 @@ use core::{
   task::Poll,
   time::Duration,
 };
-use std::{
-  cell::RefCell,
-  collections::BTreeSet,
-  rc::Rc,
-};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
 use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, CompactionJob};

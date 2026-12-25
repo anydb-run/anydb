@@ -421,4 +421,3 @@ pub async fn verify_cron_store_epoch_fence<S: CronStore>(
   let _ = store.remove_job(tenant, job_id).await;
   check_err(check_res, "verify_cron_store_epoch_fence")
 }
-

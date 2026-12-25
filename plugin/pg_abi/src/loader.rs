@@ -19,11 +19,12 @@ use core::{
 };
 use std::{
   ffi::CString,
+  fs::canonicalize,
   path::{Path, PathBuf},
 };
 
 use ihash::{HashMap, HashMapExt};
-use libc::{RTLD_GLOBAL, RTLD_NOW, dlopen, dlsym};
+use libc::{RTLD_GLOBAL, RTLD_NOW, dlclose, dlopen, dlsym};
 
 use crate::{
   abi_type::{
@@ -281,8 +282,17 @@ impl PgSharedLib {
   /// Opens a shared library, checks `Pg_magic_func`, and invokes `_PG_init` if exported.
   pub fn open(path: &Path) -> Result<Self> {
     ensure_abi_symbol_link();
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
-      AbiError::DynamicLoad(format!("invalid shared library path {}", path.display()))
+    let canon_path = canonicalize(path).map_err(|err| {
+      AbiError::DynamicLoad(format!(
+        "could not load library \"{}\": {err}",
+        path.display()
+      ))
+    })?;
+    let c_path = CString::new(canon_path.to_string_lossy().as_bytes()).map_err(|_| {
+      AbiError::DynamicLoad(format!(
+        "invalid shared library path {}",
+        canon_path.display()
+      ))
     })?;
     // SAFETY: Loads `.so` with RTLD_NOW | RTLD_GLOBAL after ABI globals & symbols are anchored.
     let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
@@ -290,12 +300,12 @@ impl PgSharedLib {
       let err_msg = last_dlerror().unwrap_or_else(|| String::from("unknown dlopen error"));
       return Err(AbiError::DynamicLoad(format!(
         "could not load library \"{}\": {err_msg}",
-        path.display()
+        canon_path.display()
       )));
     }
 
     let mut lib = Self {
-      path: path.to_path_buf(),
+      path: canon_path,
       handle,
       pg_major: PG_VERSION_NUM / 100,
     };
@@ -303,6 +313,9 @@ impl PgSharedLib {
     lib.pg_major = match lib.verify_magic() {
       Ok(major) => major,
       Err(err) => {
+        // SAFETY: `verify_magic` runs before `_PG_init`, so no extension callbacks or
+        // globals are registered; close the handle immediately instead of leaking it.
+        unsafe { dlclose(lib.handle) };
         lib.handle = null_mut();
         return Err(err);
       }

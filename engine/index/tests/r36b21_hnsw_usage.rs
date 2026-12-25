@@ -163,10 +163,10 @@ fn r36b21_new_batch_commit_keeps_three_staging_reads() -> TestResult {
       })
       .collect();
     index.put_and_enqueue_batch(&write_li, budget).await?;
-    assert_eq!(
-      *log.req_cnt.borrow(),
-      3,
-      "staging reads only config, adjacency and tombstones"
+    assert!(
+      *log.req_cnt.borrow() <= 2,
+      "staging reads only config/state and existing node rows, got {}",
+      *log.req_cnt.borrow()
     );
     let observed_key_li: Vec<Vec<u8>> = node_li
       .iter()

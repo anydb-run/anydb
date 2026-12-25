@@ -138,7 +138,10 @@ pub async fn evaluate_route_with_srs<S: KvStore + Clone, O: ObjStore>(
   }
   let normalized_recipient = format!("{local_norm}@{domain_norm}");
   if let Some(codec) = srs {
-    let raw_addr = recipient.trim().trim_start_matches('<').trim_end_matches('>');
+    let raw_addr = recipient
+      .trim()
+      .trim_start_matches('<')
+      .trim_end_matches('>');
     match codec.reverse(raw_addr, now_ms / 1_000, SRS_MAX_AGE_DAYS) {
       Ok(Some(reversed_target)) => {
         return Ok(RouteOutcome::Accept(MailRouteCtx {
@@ -266,4 +269,38 @@ pub async fn resolve_recipient<S: KvStore + Clone, O: ObjStore>(
     return Ok(None);
   };
   Ok(Some((tenant_id, domain_id, local_norm, domain_norm)))
+}
+
+/// Checks whether `sender` is authorized as an explicit `ACTION_MAILBOX` alias pointing
+/// to `account_id` within `owner_tenant`'s verified domains (`ML12` extension checkpoint).
+///
+/// Only explicit exact or plus-prefix rules belonging to `owner_tenant` qualify;
+/// catch-all rules and cross-tenant domains are strictly rejected.
+pub(crate) async fn is_authorized_sender_alias<S: KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  owner_tenant: TenantId,
+  account_id: u64,
+  sender: &str,
+) -> Result<bool> {
+  let clean = sender.trim().trim_start_matches('<').trim_end_matches('>');
+  let Some((resolved_tenant, domain_id, local_norm, _)) = resolve_recipient(plane, clean).await?
+  else {
+    return Ok(false);
+  };
+  if resolved_tenant != owner_tenant {
+    return Ok(false);
+  }
+  let rules = plane.route_rules_of(owner_tenant, domain_id).await?;
+  for rule in rules {
+    if !rule.enabled || !matches!(rule.match_kind, ROUTE_EXACT | ROUTE_PLUS_PREFIX) {
+      continue;
+    }
+    if rule_matches(rule.match_kind, &rule.match_pattern, &local_norm) {
+      return Ok(
+        rule.action == ACTION_MAILBOX
+          && rule.action_target.trim().parse::<u64>().ok() == Some(account_id),
+      );
+    }
+  }
+  Ok(false)
 }

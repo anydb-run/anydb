@@ -67,7 +67,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
       let entry = store.catalog_entry(&key).await.unwrap().unwrap();
       let seg_raw = fs::read(dir.0.join("segments").join("seg_000000.dat")).unwrap();
       let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
-      let payload_start = frame_abs + 48 + key.as_str().len();
+      let payload_start = frame_abs + 32 + key.as_str().len();
       assert_eq!(
         &seg_raw[payload_start..payload_start + len],
         payload.as_slice()
@@ -135,7 +135,7 @@ fn disk_store_detects_bitrot_and_truncation() {
     let seg_path = dir.0.join("segments").join("seg_000000.dat");
     let orig = fs::read(&seg_path).unwrap();
     let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
-    let payload_start = frame_abs + 48 + key.as_str().len();
+    let payload_start = frame_abs + 32 + key.as_str().len();
     assert_eq!(
       &orig[payload_start..payload_start + data.len()],
       data.as_slice()

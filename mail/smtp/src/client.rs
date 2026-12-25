@@ -450,11 +450,8 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
                 src_ip: retry_src,
                 ..req
               };
-              let retry_conn = BufferedConn::plain(
-                retry_tcp,
-                self.core.shared_pool(),
-                self.cfg.timeouts.banner,
-              );
+              let retry_conn =
+                BufferedConn::plain(retry_tcp, self.core.shared_pool(), self.cfg.timeouts.banner);
               match deliver_on_fresh(&tx_ctx, retry_conn, &retry_req).await {
                 StreamAttempt::Final(res) => return Ok(res),
                 StreamAttempt::RetryNextMx(retry_info) => {
@@ -654,28 +651,30 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     }
   }
 
-  /// Prepares zero-copy payload, computing only the `DKIM-Signature` header when a key is present.
+  /// Prepares zero-copy payload, signing and prepending all active `DKIM-Signature` headers.
   async fn prepare_payload<'a>(
     &self,
     sender_domain: &str,
     raw_rfc5322: &'a [u8],
   ) -> Result<PreparedPayload<'a>> {
-    let maybe_key = self
+    let mats = self
       .outbound
       .dkim_key(sender_domain)
       .await
       .map_err(|err| SmtpError::Spi(err.to_string()))?;
-    let Some(mat) = maybe_key else {
+    if mats.is_empty() {
       return Ok(PreparedPayload::Borrowed(raw_rfc5322));
-    };
-    let mut signer = DkimSigner::new(mat.domain, mat.selector, mat.key);
-    if !mat.header_li.is_empty() {
-      signer = signer.with_header_li(mat.header_li);
     }
-    let sig_header = signer.sign(raw_rfc5322)?;
-    let mut header = Vec::with_capacity(sig_header.len() + 2);
-    header.extend_from_slice(sig_header.as_bytes());
-    header.extend_from_slice(b"\r\n");
+    let mut header = Vec::new();
+    for mat in mats {
+      let mut signer = DkimSigner::new(mat.domain, mat.selector, mat.key);
+      if !mat.header_li.is_empty() {
+        signer = signer.with_header_li(mat.header_li);
+      }
+      let sig_header = signer.sign(raw_rfc5322)?;
+      header.extend_from_slice(sig_header.as_bytes());
+      header.extend_from_slice(b"\r\n");
+    }
     Ok(PreparedPayload::Signed {
       header,
       body: raw_rfc5322,

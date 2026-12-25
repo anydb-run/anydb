@@ -35,7 +35,7 @@ use crate::{
   error::{DriverErr, DriverResult},
   proto::{approx_envelope_bytes, slice_catchup_envelope},
   snap::{SnapBudget, SnapPullCtx, fetch_snap_stream},
-  spool::SnapSpoolRoot,
+  spool::SnapSpoolStore,
 };
 
 pub(super) struct SnapPullBackoff {
@@ -52,7 +52,7 @@ pub(super) struct PeerEntry<D: UdpDriver> {
 pub(super) type DrainingPeer<D> = (Rc<PeerLink<D>>, JoinHandle<()>);
 pub(super) type ExtHandlerSlot<D> = RefCell<Option<Rc<dyn WitnessExtHandler<D>>>>;
 
-pub(super) struct NodeInner<D: UdpDriver> {
+pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) self_id: NodeId,
   pub(super) local_addr: SocketAddr,
   pub(super) cfg: WitnessNetCfg,
@@ -75,7 +75,7 @@ pub(super) struct NodeInner<D: UdpDriver> {
   pub(super) idem: IdemTable,
   pub(super) dedup: RefCell<EnvelopeDedup>,
   pub(super) snap_budget: SnapBudget,
-  pub(super) snap_spool: Option<SnapSpoolRoot>,
+  pub(super) snap_spool: S,
   pub(super) snap_spool_cleanup_errs: Cell<u64>,
   pub(super) snap_backoff: RefCell<HashMap<NodeId, SnapPullBackoff>>,
   pub(super) snap_pull_active: Cell<bool>,
@@ -88,11 +88,11 @@ pub(super) struct NodeInner<D: UdpDriver> {
   pub(super) live_shutdown_waiters: Cell<usize>,
 }
 
-struct SnapPullGuard<'a, D: UdpDriver> {
-  inner: &'a NodeInner<D>,
+struct SnapPullGuard<'a, D: UdpDriver, S: SnapSpoolStore> {
+  inner: &'a NodeInner<D, S>,
 }
 
-impl<D: UdpDriver> Drop for SnapPullGuard<'_, D> {
+impl<D: UdpDriver, S: SnapSpoolStore> Drop for SnapPullGuard<'_, D, S> {
   fn drop(&mut self) {
     self.inner.snap_pull_active.set(false);
     self.inner.snap_pull_peer.set(None);
@@ -108,7 +108,7 @@ fn map_drop_reason(reason: DropReason) -> SpiDropReason {
   }
 }
 
-impl<D: UdpDriver + 'static> NodeInner<D> {
+impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
   fn alloc_idem_key(&self) -> u64 {
     let id = self.next_idem.get();
     self.next_idem.set(id.wrapping_add(1).max(1));
@@ -499,13 +499,15 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     }
     self.send_envelopes(immediate_env);
 
-    if !self.closed.get() && !self.snap_pull_active.get() {
-      let now_ns = try_now_ns().unwrap_or(0);
+    if !self.closed.get() && !self.snap_pull_active.get() && !need_snaps.is_empty() {
+      let now_ns = try_now_ns().ok();
       let cand = {
         let peers = self.peers.borrow();
         need_snaps
           .into_iter()
-          .filter(|(p, through)| !self.is_blocked(*p) && !self.is_snap_backoff(*p, *through, now_ns))
+          .filter(|(p, through)| {
+            !self.is_blocked(*p) && now_ns.is_none_or(|t| !self.is_snap_backoff(*p, *through, t))
+          })
           .filter(|(p, _)| {
             peers
               .get(p)
@@ -530,15 +532,17 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
   }
 
   fn record_snap_failure(&self, peer: NodeId, min_slot: Slot) {
-    let now_ns = try_now_ns().unwrap_or(0);
-    let base_ns = u64::try_from(
-      self
-        .cfg
-        .reconnect_backoff
-        .max(Duration::from_millis(20))
-        .as_nanos(),
-    )
-    .unwrap_or(20_000_000);
+    let Ok(now_ns) = try_now_ns() else {
+      self.update_stats(|s| {
+        s.snap_pull_err = s.snap_pull_err.saturating_add(1);
+      });
+      return;
+    };
+    let clamped = self
+      .cfg
+      .reconnect_backoff
+      .clamp(Duration::from_millis(20), Duration::from_secs(2));
+    let base_ns = clamped.as_nanos() as u64;
     let mut map = self.snap_backoff.borrow_mut();
     let entry = map.entry(peer).or_insert(SnapPullBackoff {
       min_slot,
@@ -566,14 +570,10 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     let inner = Rc::clone(self);
     let handle = spawn_local(async move {
       let _guard = SnapPullGuard { inner: &inner };
-      if let Some(root) = &inner.snap_spool {
-        let errs = root.drain_pending_unlinks().await;
-        if errs > 0 {
-          inner
-            .snap_spool_cleanup_errs
-            .set(inner.snap_spool_cleanup_errs.get().saturating_add(errs));
-        }
-      }
+      inner
+        .snap_spool
+        .drain_pending_unlinks(&inner.snap_spool_cleanup_errs)
+        .await;
       if inner.closed.get() || link.is_removed() || inner.is_blocked(peer) {
         return;
       }
@@ -595,7 +595,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
           inner.cfg.snap_stream_cfg(),
           SnapPullCtx {
             budget: &inner.snap_budget,
-            spool_root: inner.snap_spool.as_ref(),
+            spool_store: &inner.snap_spool,
             cleanup_errs: &inner.snap_spool_cleanup_errs,
           },
         ),

@@ -14,7 +14,9 @@ use std::{
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
-use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord, encode_wal_frame};
+use anydb_kv_format::{
+  FormatErr, MIN_BLOCK_SIZE, VersionEdit, WalOp, WalRecord, encode_version_edit, encode_wal_frame,
+};
 use anydb_kv_lsm::{
   DurabilityMode, LsmCfg, LsmEngine, LsmErr, WAL_LIST_PAGE_SIZE, wal_key_str, wal_tail_key_str,
 };
@@ -95,7 +97,7 @@ impl FaultObjStore {
 
 fn classify_key(key: &ObjKey) -> Option<TargetKind> {
   let s = key.as_str();
-  if s.ends_with("/manifest") {
+  if s.ends_with("/manifest") || s.contains("/manifest.edit/") {
     Some(TargetKind::Manifest)
   } else if s.contains("/sst/") {
     Some(TargetKind::Sst)
@@ -371,10 +373,20 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
 
   // Concurrent remote manifest change triggers ManifestConflict.
   assert_eq!(e1.put(b"m2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
-  let m_key = ObjKey::parse("shard/4/manifest").unwrap();
-  let stale_bytes = obj.get(&m_key).await.unwrap().data;
+  let e_key = ObjKey::parse("shard/4/manifest.edit/00000000000000000002").unwrap();
+  let conflicting_edit = encode_version_edit(&VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 1,
+    next_sst_id: 99,
+    wal_flushed_seq: 0,
+    low_watermark_seq: 0,
+    add_sst_li: Vec::new(),
+    del_sst_id_li: Vec::new(),
+  })
+  .unwrap();
   obj
-    .put(&m_key, &stale_bytes, PutCond::overwrite())
+    .put(&e_key, &conflicting_edit, PutCond::overwrite())
     .await
     .unwrap();
   assert!(matches!(
@@ -383,6 +395,9 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   ));
   assert_eq!(e1.get(b"m2").await.unwrap(), Some(b"v2".to_vec()));
 
+  // Reopen adopts remote edit 2 + replays un-flushed WAL/2 cleanly.
+  // Clear injected remote stub or verify open detects conflicting empty edit? Wait:
+  // `open` replays edit #2 cleanly (edit #2 has empty add/del), then WAL seq=2 restores m2=v2.
   let (dir2, e2) = open_engine("mnf2", 4, 2, DurabilityMode::SyncWal, obj).await;
   assert_eq!(e2.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
   assert_eq!(e2.get(b"m2").await.unwrap(), Some(b"v2".to_vec()));

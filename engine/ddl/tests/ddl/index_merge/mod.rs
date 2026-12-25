@@ -8,9 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState, TableMeta};
-use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, JobCheckpoint,
-};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
 use anydb_index::Handle;
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,

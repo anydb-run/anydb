@@ -179,13 +179,15 @@ fn sequence_carriers_charge_call_and_meta_names() {
 
 #[test]
 fn repeated_insert_of_same_key_retires_old_bytes() {
-  let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut cache =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   cache.insert(key("p"), literal_plan(512));
   cache.insert(key("p"), literal_plan(2048));
   assert_eq!(cache.len(), 1);
 
   // The byte count must match a cache that only ever held the newest plan.
-  let mut single = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut single =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   single.insert(key("p"), literal_plan(2048));
   assert_eq!(cache.size_bytes(), single.size_bytes());
 
@@ -193,7 +195,8 @@ fn repeated_insert_of_same_key_retires_old_bytes() {
   for _ in 0..8 {
     cache.insert(key("p"), literal_plan(128));
   }
-  let mut smallest = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut smallest =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   smallest.insert(key("p"), literal_plan(128));
   assert_eq!(cache.size_bytes(), smallest.size_bytes());
   assert!(cache.get(&key("p")).is_some());
@@ -201,13 +204,15 @@ fn repeated_insert_of_same_key_retires_old_bytes() {
 
 #[test]
 fn oversized_literal_plan_respects_byte_budget() {
-  let mut probe = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  let mut probe =
+    PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes).expect("new_bytes");
   probe.insert(key("b"), literal_plan(4096));
   let entry_bytes = probe.size_bytes();
 
   // A budget of exactly one entry keeps the literal plan resident and trims
   // back to one entry when a second one arrives.
-  let mut cache = PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes);
+  let mut cache =
+    PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes).expect("new_bytes");
   cache.insert(key("b"), literal_plan(4096));
   assert_eq!(cache.len(), 1);
   cache.insert(key("c"), literal_plan(4096));

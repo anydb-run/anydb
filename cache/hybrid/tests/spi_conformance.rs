@@ -476,8 +476,12 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let r0 = dir.join("region_0000.acache");
     let raw_saved = fs::read(&r0).unwrap();
     let mut raw = raw_saved.clone();
-    let tail = raw.len() - 1;
-    raw[tail] ^= 0xff;
+    let entry_off = raw
+      .windows(4)
+      .rposition(|w| w == b"ACCH")
+      .expect("entry frame");
+    let payload_off = entry_off + hio_cache::ENTRY_HDR_LEN + 29;
+    raw[payload_off] ^= 0xff;
     fs::write(&r0, raw).unwrap();
 
     let err = cache.get(k_load).await.expect_err("corrupt error expected");
@@ -500,8 +504,12 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(16_384);
     let mut raw2 = fs::read(&r0).unwrap();
-    let tail2 = raw2.len() - 1;
-    raw2[tail2] ^= 0xff;
+    let entry_off2 = raw2
+      .windows(4)
+      .rposition(|w| w == b"ACCH")
+      .expect("entry frame 2");
+    let payload_off2 = entry_off2 + hio_cache::ENTRY_HDR_LEN + 29;
+    raw2[payload_off2] ^= 0xff;
     fs::write(&r0, raw2).unwrap();
     verify_corrupt_fallback(&cache, k_load, &loader, &[0x5b_u8; 4096])
       .await

@@ -19,15 +19,15 @@ fn spec(index_id: u64) -> KvHnsw {
 
 #[test]
 fn r9k9c_adjacency_codec_has_no_vector_or_delete_flag() -> TestResult {
-  // Version 2, count 3, absolute node 1, then deltas 2 and 6.
+  // Flags 0, 1 layer, payload end offset 4 (LE), count 3, absolute node 1, then deltas 2 and 6.
   let raw = encode_adjacency(&[9_u64, 3, 9, 1]);
-  assert_eq!(raw, vec![2, 3, 1, 2, 6]);
+  assert_eq!(raw, vec![0, 1, 4, 0, 3, 1, 2, 6]);
   assert_eq!(decode_adjacency(&raw)?, vec![1, 3, 9]);
   assert_eq!(decode_adjacency(&encode_adjacency(&[]))?, Vec::<u64>::new());
 
-  // A legacy row starting with version 1 and a delete/quant flag is rejected.
+  // Legacy version-2 row is rejected.
   assert!(matches!(
-    decode_adjacency(&[1, 0, 1, 5]),
+    decode_adjacency(&[2, 3, 1, 2, 6]),
     Err(Error::CorruptEntry(_))
   ));
   // Trailing bytes are still rejected.
@@ -55,9 +55,9 @@ fn r9k9c_persisted_adjacency_row_drops_vector_and_delete_flag() -> TestResult {
       .await?;
 
     let raw = kv
-      .get(&spec.adjacency_key(0, 7)?, None, None)
+      .get(&spec.adjacency_key(7)?, None, None)
       .await?
-      .ok_or(Error::CorruptEntry("missing level-0 adjacency row"))?;
+      .ok_or(Error::CorruptEntry("missing merged adjacency row"))?;
     let expected = encode_adjacency(&neighbor_li);
     assert_eq!(raw, expected, "write path must persist adjacency only");
     assert_eq!(decode_adjacency(&raw)?, vec![1, 2, 3]);

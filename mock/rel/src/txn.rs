@@ -5,8 +5,8 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{CommitRes, KeyRange, KvStore, KvTxn, ShardFence};
 use anydb_spi_rel::{
-  Handle, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
-  RowBatchPushErr, RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
+  Handle, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBatchPushErr, RowBuf,
+  RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
@@ -126,6 +126,12 @@ impl Drop for MemRelTxn {
   }
 }
 
+#[derive(Clone, Copy)]
+enum IndexStageOp {
+  Put,
+  Delete,
+}
+
 impl MemRelTxn {
   pub(crate) fn new(
     kv: MemKvStore,
@@ -212,74 +218,37 @@ impl MemRelTxn {
     Ok(())
   }
 
-  fn stage_index_puts(
-    &mut self,
-    meta: &TableMeta,
-    shard: &[u8],
-    handle: &[u8],
-    decoded: &[(ColId, OwnedDatum)],
-  ) -> RelResult<()> {
-    for idx in &meta.index_li {
-      if !idx.state.maintains_write() {
-        continue;
-      }
-      self.stage_one_index_write(meta, shard, handle, idx, decoded)?;
+  fn apply_index_kv(&mut self, op: IndexStageOp, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
+    match op {
+      IndexStageOp::Put => self.stage_put(key, val),
+      IndexStageOp::Delete => self.stage_delete(key),
     }
-    Ok(())
   }
 
-  fn stage_one_index_write(
+  fn stage_index_ops(
     &mut self,
     meta: &TableMeta,
     shard: &[u8],
     handle: &[u8],
-    idx: &IndexMeta,
     decoded: &[(ColId, OwnedDatum)],
+    op: IndexStageOp,
   ) -> RelResult<()> {
     let colocated = meta.is_colocated();
     let table = meta.table_id;
-    if idx.kind.is_gin() {
-      for col_id in &idx.key_col_li {
-        if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
-          for tok in tokenize_text(text) {
-            let fkey = fts_key(colocated, shard, table, idx.index_id, &tok, handle)?;
-            self.stage_put(fkey.into_vec(), Vec::new())?;
-          }
-        }
-      }
-      return Ok(());
-    }
-    let key_val_li = extract_key_li(decoded, &idx.key_col_li);
-    let mut key_bytes = Vec::new();
-    try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
-    if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-      let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes)?;
-      self.stage_put(ukey.into_vec(), handle.to_vec())?;
-    } else {
-      let nkey = non_unique_index_key(colocated, shard, table, idx.index_id, &key_bytes, handle)?;
-      self.stage_put(nkey.into_vec(), Vec::new())?;
-    }
-    Ok(())
-  }
-
-  fn stage_index_deletes(
-    &mut self,
-    meta: &TableMeta,
-    shard: &[u8],
-    handle: &[u8],
-    decoded: &[(ColId, OwnedDatum)],
-  ) -> RelResult<()> {
-    let colocated = meta.is_colocated();
     for idx in &meta.index_li {
-      if !idx.state.maintains_delete() {
+      let active = match op {
+        IndexStageOp::Put => idx.state.maintains_write(),
+        IndexStageOp::Delete => idx.state.maintains_delete(),
+      };
+      if !active {
         continue;
       }
       if idx.kind.is_gin() {
         for col_id in &idx.key_col_li {
           if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
             for tok in tokenize_text(text) {
-              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle)?;
-              self.stage_delete(fkey.into_vec())?;
+              let fkey = fts_key(colocated, shard, table, idx.index_id, &tok, handle)?;
+              self.apply_index_kv(op, fkey.into_vec(), Vec::new())?;
             }
           }
         }
@@ -289,18 +258,15 @@ impl MemRelTxn {
       let mut key_bytes = Vec::new();
       try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
       if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-        let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
-        self.stage_delete(ukey.into_vec())?;
+        let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes)?;
+        let val = match op {
+          IndexStageOp::Put => handle.to_vec(),
+          IndexStageOp::Delete => Vec::new(),
+        };
+        self.apply_index_kv(op, ukey.into_vec(), val)?;
       } else {
-        let nkey = non_unique_index_key(
-          colocated,
-          shard,
-          meta.table_id,
-          idx.index_id,
-          &key_bytes,
-          handle,
-        )?;
-        self.stage_delete(nkey.into_vec())?;
+        let nkey = non_unique_index_key(colocated, shard, table, idx.index_id, &key_bytes, handle)?;
+        self.apply_index_kv(op, nkey.into_vec(), Vec::new())?;
       }
     }
     Ok(())
@@ -409,8 +375,14 @@ impl RelTxn for MemRelTxn {
         self
           .state
           .borrow_mut()
-          .record_shard(table, shard.as_slice());
-        self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
+          .stage_overlay_shard(self.start_ts, table, shard.as_slice());
+        self.stage_index_ops(
+          &meta,
+          shard.as_slice(),
+          row.handle,
+          &new_cols,
+          IndexStageOp::Put,
+        )?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
       (PutMode::Update | PutMode::Upsert, Some(old_val)) => {
@@ -422,9 +394,21 @@ impl RelTxn for MemRelTxn {
         self
           .state
           .borrow_mut()
-          .record_shard(table, shard.as_slice());
-        self.stage_index_deletes(&meta, shard.as_slice(), row.handle, &old_cols)?;
-        self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
+          .stage_overlay_shard(self.start_ts, table, shard.as_slice());
+        self.stage_index_ops(
+          &meta,
+          shard.as_slice(),
+          row.handle,
+          &old_cols,
+          IndexStageOp::Delete,
+        )?;
+        self.stage_index_ops(
+          &meta,
+          shard.as_slice(),
+          row.handle,
+          &new_cols,
+          IndexStageOp::Put,
+        )?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
     }
@@ -444,7 +428,13 @@ impl RelTxn for MemRelTxn {
       .await?
       .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
     let old_cols = decode_row(&old_val)?;
-    self.stage_index_deletes(&meta, shard.as_slice(), handle.as_slice(), &old_cols)?;
+    self.stage_index_ops(
+      &meta,
+      shard.as_slice(),
+      handle.as_slice(),
+      &old_cols,
+      IndexStageOp::Delete,
+    )?;
     self.stage_delete(rkey.into_vec())
   }
 
@@ -461,7 +451,7 @@ impl RelTxn for MemRelTxn {
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     let res = kv_txn.commit(&self.fence_li, None).await?;
-    self.state.borrow_mut().drop_overlay(self.start_ts);
+    self.state.borrow_mut().commit_overlay(self.start_ts);
     Ok(res)
   }
 

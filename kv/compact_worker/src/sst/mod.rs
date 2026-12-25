@@ -1,15 +1,18 @@
-//! Unified `anydb_kv_format` SST path resolution, encoding, decoding, and streaming k-way merge.
+//! Unified `anydb_kv_format` SST streaming reader, k-way merge stream, and compatibility fixtures.
+
+mod fixture;
 
 use core::{cell::Cell, cmp::Ordering};
 use std::collections::{BinaryHeap, VecDeque};
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, map_obj_err};
 use anydb_kv_format::{
-  BlockEntry, BlockHandle, DEFAULT_BLOCK_SIZE, DataBlock, EntryKind, FOOTER_LEN, SstBuilder,
-  SstFooter, SstIndexRef,
+  BlockEntry, BlockHandle, DataBlock, EntryKind, FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFooter,
+  SstIndexRef, slice_in_window,
 };
 use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
+pub use fixture::{SstEntry, decode_sst, encode_sst, merge_sst_li, sst_obj_key};
 
 use crate::{
   runner_exec::{heartbeat_cas, job_mono_ms, job_wall_ms},
@@ -44,19 +47,8 @@ pub const SST_MAGIC: [u8; 4] = anydb_kv_format::SST_MAGIC;
 /// Supported SST binary format version shared with `anydb_kv_format`.
 pub const SST_VER: u16 = anydb_kv_format::FORMAT_VER;
 
-const SMALL_SST_GET_BYTES: u64 = 64 * 1024;
-const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+const SMALL_SST_GET_BYTES: u64 = SST_TAIL_PREFETCH_BYTES as u64;
 
-/// One versioned key-value record exposed for compatibility callers and test fixtures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SstEntry {
-  /// User key bytes sorted ascending inside an SST.
-  pub key: Vec<u8>,
-  /// Monotonic write sequence number used to resolve overwrites when encoding batch fixtures.
-  pub seq: u64,
-  /// Value bytes, or `None` for a deletion tombstone.
-  pub value: Option<Vec<u8>>,
-}
 
 /// Outcome of streaming one output SST partition from [`MergeStream::next_part`].
 pub(crate) enum PartOutcome {
@@ -88,170 +80,94 @@ fn map_fmt_err(err: anydb_kv_format::FormatErr) -> CompactErr {
   CompactErr::Internal(err.to_string().into())
 }
 
-/// Builds the canonical object storage key for one SST ID under `scope`.
-///
-/// Aligns numeric or `shard/`/`shard:` scoped shards with `kv/lsm`'s canonical
-/// `shard/<shard>/sst/<id:020>` layout.
-pub fn sst_obj_key(scope: &str, id: SstId) -> CompactResult<ObjKey> {
-  let seg = scope
-    .strip_prefix("shard/")
-    .or_else(|| scope.strip_prefix("shard:"))
-    .unwrap_or(scope);
-  let raw = format!("shard/{seg}/sst/{:020}", id.0);
-  ObjKey::parse(&raw).map_err(map_obj_err)
-}
-
-/// Encodes entries sorted by `(key ASC, seq DESC)` into an `anydb_kv_format` SST payload.
-pub fn encode_sst(entry_li: &[SstEntry]) -> CompactResult<Vec<u8>> {
-  if entry_li.is_empty() {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let mut sorted: Vec<&SstEntry> = entry_li.iter().collect();
-  sorted.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| b.seq.cmp(&a.seq)));
-
-  let mut builder = SstBuilder::new(DEFAULT_BLOCK_SIZE).with_small_sst_omit_filter(true);
-  let mut last_key: Option<&[u8]> = None;
-  for entry in sorted {
-    if last_key == Some(entry.key.as_slice()) {
-      continue;
-    }
-    last_key = Some(entry.key.as_slice());
-    match &entry.value {
-      None => builder
-        .push(&entry.key, EntryKind::Delete, &[])
-        .map_err(|_| CompactErr::CorruptFormat)?,
-      Some(val) => builder
-        .push(&entry.key, EntryKind::Put, val)
-        .map_err(|_| CompactErr::CorruptFormat)?,
-    }
-  }
-  let built = builder.finish().map_err(|_| CompactErr::CorruptFormat)?;
-  Ok(built.bytes)
-}
-
-/// Decodes and validates an `anydb_kv_format` SST payload into sorted [`SstEntry`] records.
-pub fn decode_sst(raw: &[u8]) -> CompactResult<Vec<SstEntry>> {
-  if raw.len() < FOOTER_LEN {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let footer =
-    SstFooter::decode(&raw[raw.len() - FOOTER_LEN..]).map_err(|_| CompactErr::CorruptFormat)?;
-  let idx_start = usize::try_from(footer.index_off).map_err(|_| CompactErr::CorruptFormat)?;
-  let idx_end = idx_start
-    .checked_add(footer.index_len as usize)
-    .ok_or(CompactErr::CorruptFormat)?;
-  let index_bytes = raw
-    .get(idx_start..idx_end)
-    .ok_or(CompactErr::CorruptFormat)?;
-  let index = SstIndexRef::decode_checked(index_bytes).map_err(|_| CompactErr::CorruptFormat)?;
-
-  let mut out = Vec::new();
-  for i in 0..index.len() {
-    let Some(entry) = index.get(i) else {
-      break;
-    };
-    let blk_start = usize::try_from(entry.handle.off).map_err(|_| CompactErr::CorruptFormat)?;
-    let blk_end = blk_start
-      .checked_add(entry.handle.len as usize)
-      .ok_or(CompactErr::CorruptFormat)?;
-    let blk_raw = raw
-      .get(blk_start..blk_end)
-      .ok_or(CompactErr::CorruptFormat)?;
-    let block = DataBlock::decode(blk_raw).map_err(|_| CompactErr::CorruptFormat)?;
-    let items = block.entry_li().map_err(|_| CompactErr::CorruptFormat)?;
-    out.reserve(items.len());
-    for item in items {
-      let value = match item.kind {
-        EntryKind::Put => Some(item.val),
-        EntryKind::Delete => None,
-      };
-      out.push(SstEntry {
-        key: item.key,
-        seq: 0,
-        value,
-      });
-    }
-  }
-  Ok(out)
-}
-
-#[derive(Eq, PartialEq)]
-struct SliceHeapItem {
-  key: Vec<u8>,
-  seq: u64,
-  src_idx: usize,
-  entry_idx: usize,
-}
-
-impl Ord for SliceHeapItem {
-  fn cmp(&self, other: &Self) -> Ordering {
-    other
-      .key
-      .cmp(&self.key)
-      .then_with(|| self.seq.cmp(&other.seq))
-      .then_with(|| self.src_idx.cmp(&other.src_idx))
-  }
-}
-
-impl PartialOrd for SliceHeapItem {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-/// Merges multiple decoded SST entry lists via min-heap (`O(N log k)`), keeping the newest version.
-pub fn merge_sst_li(sst_li: &[Vec<SstEntry>], drop_tombstone: bool) -> Vec<SstEntry> {
-  let mut heap = BinaryHeap::with_capacity(sst_li.len());
-  for (src_idx, entries) in sst_li.iter().enumerate() {
-    if let Some(first) = entries.first() {
-      heap.push(SliceHeapItem {
-        key: first.key.clone(),
-        seq: first.seq,
-        src_idx,
-        entry_idx: 0,
-      });
-    }
-  }
-
-  let mut out = Vec::new();
-  let mut last_key: Option<Vec<u8>> = None;
-  while let Some(top) = heap.pop() {
-    let entry = &sst_li[top.src_idx][top.entry_idx];
-    let next_idx = top.entry_idx + 1;
-    if let Some(next) = sst_li[top.src_idx].get(next_idx) {
-      heap.push(SliceHeapItem {
-        key: next.key.clone(),
-        seq: next.seq,
-        src_idx: top.src_idx,
-        entry_idx: next_idx,
-      });
-    }
-    if last_key.as_deref() == Some(entry.key.as_slice()) {
-      continue;
-    }
-    last_key = Some(entry.key.clone());
-    if drop_tombstone && entry.value.is_none() {
-      continue;
-    }
-    out.push(entry.clone());
-  }
-  out
-}
 
 struct StreamCursor {
   obj_key: ObjKey,
-  sst_id: u64,
   full_buf: Option<Vec<u8>>,
   blocks: Vec<BlockHandle>,
   next_block_idx: usize,
   cur_entries: VecDeque<BlockEntry>,
 }
 
+fn collect_range_blocks(
+  index: &SstIndexRef<'_>,
+  resume_after: Option<&[u8]>,
+  start_bound: Option<&[u8]>,
+  end_bound: Option<&[u8]>,
+  prev_ge_end: &mut bool,
+  out: &mut Vec<BlockHandle>,
+) -> CompactResult<()> {
+  let seek_target = match (resume_after, start_bound) {
+    (Some(r), Some(s)) => Some(if r >= s { r } else { s }),
+    (Some(r), None) => Some(r),
+    (None, Some(s)) => Some(s),
+    (None, None) => None,
+  };
+  let mut cursor = match seek_target {
+    Some(target) => index.seek(target),
+    None => index.cursor(),
+  };
+  while cursor.valid() {
+    if *prev_ge_end {
+      break;
+    }
+    let (sep_key, handle) = cursor.entry().map_err(|_| CompactErr::CorruptFormat)?;
+    let skip_resume = resume_after.is_some_and(|r| sep_key <= r);
+    let skip_start = start_bound.is_some_and(|s| sep_key < s);
+    if !skip_resume && !skip_start {
+      out.push(handle);
+    }
+    if end_bound.is_some_and(|e| sep_key >= e) {
+      *prev_ge_end = true;
+    }
+    if !cursor.advance() {
+      break;
+    }
+  }
+  Ok(())
+}
+
+async fn load_sst_slice<O: ObjStore>(
+  obj: &O,
+  obj_key: &ObjKey,
+  full_buf: Option<&[u8]>,
+  tail_off: u64,
+  tail_bytes: &[u8],
+  handle: BlockHandle,
+) -> CompactResult<Vec<u8>> {
+  if let Some(buf) = full_buf {
+    let s = usize::try_from(handle.off).map_err(|_| CompactErr::CorruptFormat)?;
+    let e = s
+      .checked_add(handle.len as usize)
+      .ok_or(CompactErr::CorruptFormat)?;
+    return buf
+      .get(s..e)
+      .map(<[u8]>::to_vec)
+      .ok_or(CompactErr::CorruptFormat);
+  }
+  if let Some(slice) = slice_in_window(tail_bytes, tail_off, handle.off, handle.len) {
+    return Ok(slice.to_vec());
+  }
+  let read = obj
+    .range_read(
+      obj_key,
+      RangeSpec {
+        off: handle.off,
+        len: handle.len,
+      },
+    )
+    .await
+    .map_err(map_obj_err)?;
+  if read.len() != handle.len as usize {
+    return Err(CompactErr::CorruptFormat);
+  }
+  Ok(read)
+}
+
 impl StreamCursor {
   async fn open<O: ObjStore>(
     obj: &O,
     obj_key: ObjKey,
-    sst_id: u64,
     range: Option<&CompactionRange>,
     resume_after: Option<&[u8]>,
   ) -> CompactResult<(Self, u64)> {
@@ -268,7 +184,7 @@ impl StreamCursor {
       }
       (Some(data.data), 0_u64, Vec::new())
     } else {
-      let tail_off = size.saturating_sub(TAIL_WINDOW_BYTES);
+      let tail_off = size.saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
       let tail_len = u32::try_from(size - tail_off).map_err(|_| CompactErr::CorruptFormat)?;
       let tail_bytes = obj
         .range_read(
@@ -294,10 +210,6 @@ impl StreamCursor {
 
     let idx_off = footer.index_off;
     let idx_len = footer.index_len;
-    let idx_end = idx_off
-      .checked_add(u64::from(idx_len))
-      .ok_or(CompactErr::CorruptFormat)?;
-
     let owned_idx;
     let index_slice: &[u8] = match &full_buf {
       Some(buf) => {
@@ -307,50 +219,79 @@ impl StreamCursor {
           .ok_or(CompactErr::CorruptFormat)?;
         buf.get(s..e).ok_or(CompactErr::CorruptFormat)?
       }
-      None if idx_off >= tail_off && idx_end <= size => {
-        let s = (idx_off - tail_off) as usize;
-        let e = s + idx_len as usize;
-        tail_bytes.get(s..e).ok_or(CompactErr::CorruptFormat)?
-      }
-      None => {
-        owned_idx = obj
-          .range_read(
-            &obj_key,
-            RangeSpec {
-              off: idx_off,
-              len: idx_len,
-            },
-          )
-          .await
-          .map_err(map_obj_err)?;
-        &owned_idx
-      }
+      None => match slice_in_window(&tail_bytes, tail_off, idx_off, idx_len) {
+        Some(slice) => slice,
+        None => {
+          owned_idx = obj
+            .range_read(
+              &obj_key,
+              RangeSpec {
+                off: idx_off,
+                len: idx_len,
+              },
+            )
+            .await
+            .map_err(map_obj_err)?;
+          &owned_idx
+        }
+      },
     };
 
     let index = SstIndexRef::decode_checked(index_slice).map_err(|_| CompactErr::CorruptFormat)?;
     let start_bound = range.and_then(|r| r.start_key.as_deref());
     let end_bound = range.and_then(|r| r.end_key.as_deref());
-    let mut blocks = Vec::with_capacity(index.len());
-    for i in 0..index.len() {
-      let Some(entry) = index.get(i) else {
-        continue;
-      };
-      if resume_after.is_some_and(|r| entry.last_key <= r) {
-        continue;
+    let mut blocks = Vec::new();
+    let mut prev_ge_end = false;
+
+    if index.is_partitioned() {
+      let mut part_handles = Vec::new();
+      let mut top_ge_end = false;
+      collect_range_blocks(
+        &index,
+        resume_after,
+        start_bound,
+        end_bound,
+        &mut top_ge_end,
+        &mut part_handles,
+      )?;
+      for part_handle in part_handles {
+        let part_raw = load_sst_slice(
+          obj,
+          &obj_key,
+          full_buf.as_deref(),
+          tail_off,
+          &tail_bytes,
+          part_handle,
+        )
+        .await?;
+        let part_idx =
+          SstIndexRef::decode_checked(&part_raw).map_err(|_| CompactErr::CorruptFormat)?;
+        collect_range_blocks(
+          &part_idx,
+          resume_after,
+          start_bound,
+          end_bound,
+          &mut prev_ge_end,
+          &mut blocks,
+        )?;
+        if prev_ge_end {
+          break;
+        }
       }
-      if start_bound.is_some_and(|s| entry.last_key < s) {
-        continue;
-      }
-      if end_bound.is_some_and(|e| entry.first_key >= e) {
-        break;
-      }
-      blocks.push(entry.handle);
+    } else {
+      collect_range_blocks(
+        &index,
+        resume_after,
+        start_bound,
+        end_bound,
+        &mut prev_ge_end,
+        &mut blocks,
+      )?;
     }
 
     Ok((
       Self {
         obj_key,
-        sst_id,
         full_buf,
         blocks,
         next_block_idx: 0,
@@ -405,7 +346,6 @@ impl StreamCursor {
 #[derive(Eq, PartialEq)]
 struct MergeHeapItem {
   entry: BlockEntry,
-  sst_id: u64,
   rank: usize,
 }
 
@@ -415,7 +355,6 @@ impl Ord for MergeHeapItem {
       .entry
       .key
       .cmp(&self.entry.key)
-      .then_with(|| self.sst_id.cmp(&other.sst_id))
       .then_with(|| self.rank.cmp(&other.rank))
   }
 }
@@ -468,7 +407,7 @@ impl MergeStream {
         return Ok(None);
       }
       let key = sst_obj_key(scope, sst_id)?;
-      let (cursor, size) = StreamCursor::open(obj, key, sst_id.0, range, resume_after).await?;
+      let (cursor, size) = StreamCursor::open(obj, key, range, resume_after).await?;
       total_input_bytes = total_input_bytes.saturating_add(size);
       cursors.push(cursor);
     }
@@ -482,11 +421,7 @@ impl MergeStream {
       let (first, read_b) = cursor.next_entry(obj).await?;
       bytes_done = bytes_done.saturating_add(read_b);
       if let Some(entry) = first {
-        heap.push(MergeHeapItem {
-          entry,
-          sst_id: cursor.sst_id,
-          rank,
-        });
+        heap.push(MergeHeapItem { entry, rank });
       }
     }
 
@@ -590,7 +525,6 @@ impl MergeStream {
       {
         self.heap.push(MergeHeapItem {
           entry: next_entry,
-          sst_id: self.cursors[rank].sst_id,
           rank,
         });
       }

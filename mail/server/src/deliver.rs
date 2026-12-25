@@ -1,274 +1,63 @@
-//! Streaming SMTP DATA transaction storage for inbound and submission flows (`ML12`..`ML26`).
+//! Streaming SMTP DATA transaction storage for inbound and submission flows (`ML12`..`ML26`, `RV38_01`, `RV38_02`).
 
-use core::{fmt, mem::take};
-use std::{
-  env::temp_dir,
-  fs::{File, OpenOptions, remove_file},
-  io::{Read as _, Seek as _, SeekFrom, Write as _},
-  net::SocketAddr,
-  path::PathBuf,
-  process::id as process_id,
-};
+use core::mem::take;
+use std::{net::SocketAddr, rc::Rc};
 
 use anydb_mail_core::{
-  AttachmentInput, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailDomainRecord, MessageRecord,
-  OutboundMessageInput, OutboxRecord, SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_VERIFIED,
+  FOLDER_INBOX, FOLDER_JUNK, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MSG_FLAG_JUNK,
+  MailDomainRecord, MessageRecord, OutboundMessageInput, OutboxRecord, ParsedInboundReq,
+  SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_VERIFIED,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::RelRow;
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::{DatabaseId, SchemaId};
 use ihash::{HashSet as IHashSet, HashSetExt as _};
 use mail_auth_core::DmarcPolicyAction;
 use mime_stream::{MimeParser, ParsedMail, ParserCfg};
 
 use crate::{
-  MailServer,
+  MailPrincipal, MailServer,
   arf::{
-    INLINE_SPOOL_CAP_BYTE, MemReservation, count_received_headers, parse_arf_feedback,
-    prepare_submit_message, verify_submit_sender_ownership,
+    ArfReport, INLINE_SPOOL_CAP_BYTE, MemReservation, count_received_headers,
+    extract_from_header_addresses, parse_arf_feedback, prepare_submit_message,
+    verify_submit_envelope_sender,
   },
-  auth::MailPrincipal,
-  authcheck::{InboundAuthInput, InboundAuthSpi},
+  authcheck::{
+    AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthReport, InboundAuthInput,
+    InboundAuthSpi,
+  },
   error::{Error, Result},
-  events::{MailEventPayload, MailEventStage, stage_mail_event_in_txn},
+  events::{MailEventPayload, MailEventStage, encode_arc_status, stage_mail_event_in_txn},
   forward::{
     ForwardDispatchReq, SharedSubmitOutboxReq, WorkerDispatchReq, dispatch_forward,
     dispatch_worker, queue_shared_submit_outbox,
   },
-  route::{MailRouteCtx, RouteAction, resolve_recipient},
-  util::split_mailbox,
+  route::{MailRouteCtx, RouteAction, is_authorized_sender_alias, resolve_recipient},
+  spool::{DeliverMode, DeliverTx, InboundTxReq, ObjSpool, SubmitTxReq},
+  util::{build_attachments, split_mailbox},
 };
 
 /// Quarantine message flag bit persisted when DMARC evaluates `p=quarantine` (`ML15`).
-pub const FLAG_DMARC_QUARANTINE: u32 = 1 << 4;
+pub const FLAG_DMARC_QUARANTINE: u32 = MSG_FLAG_JUNK;
 /// Quarantined Junk folder identifier persisted on `p=quarantine` (`ML15`).
-pub const FOLDER_JUNK_QUARANTINE: u32 = 4;
+pub const FOLDER_JUNK_QUARANTINE: u32 = FOLDER_JUNK;
 
-pub(crate) struct SpoolFile {
-  path: PathBuf,
-  file: File,
-}
-
-impl SpoolFile {
-  fn create(seq: u64) -> Result<Self> {
-    let pid = process_id();
-    let path = temp_dir().join(format!("anydb_mail_spool_{pid}_{seq}.eml"));
-    let file = OpenOptions::new()
-      .create_new(true)
-      .read(true)
-      .write(true)
-      .open(&path)
-      .map_err(|_| Error::Config("failed to open message spool file"))?;
-    Ok(Self { path, file })
-  }
-
-  fn write_all(&mut self, data: &[u8]) -> Result<()> {
-    self
-      .file
-      .write_all(data)
-      .map_err(|_| Error::Config("failed to write message spool file"))
-  }
-
-  fn read_all(&mut self, expected_len: usize) -> Result<Vec<u8>> {
-    self
-      .file
-      .flush()
-      .map_err(|_| Error::Config("failed to flush message spool file"))?;
-    self
-      .file
-      .seek(SeekFrom::Start(0))
-      .map_err(|_| Error::Config("failed to seek message spool file"))?;
-    let mut out = Vec::with_capacity(expected_len);
-    self
-      .file
-      .read_to_end(&mut out)
-      .map_err(|_| Error::Config("failed to read message spool file"))?;
-    Ok(out)
-  }
-}
-
-impl Drop for SpoolFile {
-  fn drop(&mut self) {
-    let _ = remove_file(&self.path);
-  }
-}
-
-/// Active SMTP DATA transaction mode.
-#[derive(Debug, Clone)]
-pub enum DeliverMode {
-  /// Port 25 inbound delivery.
-  Inbound {
-    /// Client peer address.
-    peer: SocketAddr,
-    /// Client EHLO name.
-    helo: String,
-    /// Envelope sender.
-    sender: String,
-    /// Accepted recipients with routing contexts.
-    rcpt_li: Vec<(String, MailRouteCtx)>,
-    /// Whether TLS was active.
-    tls_used: bool,
-  },
-  /// Port 465/587 authenticated submission.
-  Submit {
-    /// Client peer address.
-    peer: SocketAddr,
-    /// Client EHLO name.
-    helo: String,
-    /// Envelope sender.
-    sender: String,
-    /// Accepted recipients.
-    rcpt_li: Vec<String>,
-    /// Authenticated principal.
-    principal: MailPrincipal,
-    /// Whether TLS was active.
-    tls_used: bool,
-  },
-}
-
-/// Streaming transaction buffer for one DATA command (`ML13`).
-pub struct DeliverTx {
-  /// Transaction mode and envelope metadata.
-  pub mode: DeliverMode,
-  /// Inline raw message bytes up to `INLINE_SPOOL_CAP_BYTE` (256 KiB).
-  pub buf: Vec<u8>,
-  pub(crate) spool: Option<SpoolFile>,
-  pub(crate) total_len: usize,
-  pub(crate) parser: Option<MimeParser>,
-  pub(crate) mem_res: Option<MemReservation>,
-  pub(crate) hop_depth: u8,
-}
-
-impl fmt::Debug for DeliverTx {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("DeliverTx")
-      .field("mode", &self.mode)
-      .field("total_len", &self.total_len)
-      .field("spilled", &self.spool.is_some())
-      .field("hop_depth", &self.hop_depth)
-      .finish()
-  }
-}
-
-impl DeliverTx {
-  /// Overrides the causal hop depth propagated into forwards/outbox/worker events (`ML19`).
-  #[must_use]
-  pub const fn with_hop_depth(mut self, hop_depth: u8) -> Self {
-    self.hop_depth = hop_depth;
-    self
-  }
-
-  /// Returns true once buffered payload exceeded inline cap and spilled to temporary disk spool.
-  #[must_use]
-  pub const fn is_spilled(&self) -> bool {
-    self.spool.is_some()
-  }
-
-  /// Returns total accumulated raw message byte count.
-  #[must_use]
-  pub const fn total_len(&self) -> usize {
-    self.total_len
-  }
-
-  fn finish_stream(mut self) -> Result<(Vec<u8>, ParsedMail)> {
-    let parsed = match self.parser.take() {
-      Some(p) => p
-        .finish()
-        .map_err(|_| Error::Config("malformed mime payload"))?,
-      None => ParsedMail::default(),
-    };
-    let raw = match self.spool.as_mut() {
-      Some(spool) => spool.read_all(self.total_len)?,
-      None => take(&mut self.buf),
-    };
-    Ok((raw, parsed))
-  }
-}
-
-/// Inbound transaction start request.
-pub struct InboundTxReq<'a> {
-  /// Client peer address.
-  pub peer: SocketAddr,
-  /// Client EHLO name.
-  pub helo: &'a str,
-  /// Envelope sender.
-  pub sender: &'a str,
-  /// Accepted recipients with routing contexts.
-  pub rcpt_li: Vec<(String, MailRouteCtx)>,
-  /// Whether TLS was active.
-  pub tls_used: bool,
-}
-
-/// Submission transaction start request.
-pub struct SubmitTxReq<'a> {
-  /// Client peer address.
-  pub peer: SocketAddr,
-  /// Client EHLO name.
-  pub helo: &'a str,
-  /// Envelope sender.
-  pub sender: &'a str,
-  /// Accepted recipients.
-  pub rcpt_li: Vec<String>,
-  /// Authenticated principal.
-  pub principal: MailPrincipal,
-  /// Whether TLS was active.
-  pub tls_used: bool,
-}
-
-fn content_type_code(content_type: &str) -> u16 {
-  if content_type.eq_ignore_ascii_case("text/plain") {
-    1
-  } else if content_type.eq_ignore_ascii_case("text/html") {
-    2
-  } else {
-    3
-  }
-}
-
-fn disposition_code(disposition: Option<&str>) -> u8 {
-  if disposition.is_some_and(|value| value.eq_ignore_ascii_case("inline")) {
-    1
-  } else if disposition.is_some_and(|value| value.eq_ignore_ascii_case("attachment")) {
-    2
-  } else {
-    0
-  }
-}
-
-fn stage_event_payload(record: &MessageRecord, outbox_id: u64) -> Result<MailEventPayload> {
+fn stage_event_payload(
+  record: &MessageRecord,
+  outbox_id: u64,
+  auth_report: Option<&AuthReport>,
+) -> Result<MailEventPayload> {
   Ok(MailEventPayload {
     message_id: record.message_id,
     outbox_id,
     account_id: record.account_id,
     raw_blob_ref: record.raw_blob_ref()?,
-    total_size_byte: record.total_size_byte,
+    total_size_byte: record.storage_size_byte,
     trace_id: 0,
     hop_depth: 0,
+    auth_result_mask: auth_report.map_or(record.auth_result_mask, |rep| rep.mask),
+    arc_status: auth_report.map_or(0, |rep| encode_arc_status(rep.arc_status, rep.arc_temp_err)),
   })
-}
-
-fn build_attachments<'a>(
-  raw: &'a [u8],
-  parsed: &'a ParsedMail,
-) -> Result<Vec<AttachmentInput<'a>>> {
-  let mut attachments = Vec::with_capacity(parsed.attachment_li.len());
-  for meta in &parsed.attachment_li {
-    let start = usize::try_from(meta.offset).unwrap_or(usize::MAX);
-    let len = usize::try_from(meta.len).unwrap_or(usize::MAX);
-    let end = start.saturating_add(len);
-    if start > raw.len() || end > raw.len() {
-      return Err(Error::Config("attachment range exceeds raw message"));
-    }
-    attachments.push(AttachmentInput {
-      file_name: meta.file_name.as_deref().unwrap_or("attachment.bin"),
-      content_type_code: content_type_code(&meta.content_type),
-      content_type_raw: Some(meta.content_type.as_str()),
-      disposition: disposition_code(meta.disposition.as_deref()),
-      data: &raw[start..end],
-    });
-  }
-  Ok(attachments)
 }
 
 impl<S, O, E, V> MailServer<S, O, E, V>
@@ -317,9 +106,20 @@ where
     }
   }
 
-  /// Appends one dot-unstuffed chunk with bounded memory budget and incremental MIME parse (`ML13`).
+  /// Asynchronously deletes any spool keys queued by synchronously dropped transactions (`RV38_01`).
+  pub async fn drain_orphan_spool(&self) {
+    let keys = take(&mut *self.orphan_spool_keys.borrow_mut());
+    for key in keys {
+      let _ = self.plane.obj().delete(&key).await;
+    }
+  }
+
+  /// Appends one dot-unstuffed chunk synchronously under the shared `MemBudget` (`RV38_01`).
   pub fn append_chunk(&self, tx: &mut DeliverTx, chunk: &[u8]) -> Result<()> {
-    let next_total = tx.total_len.checked_add(chunk.len()).ok_or(Error::TooLarge)?;
+    let next_total = tx
+      .total_len
+      .checked_add(chunk.len())
+      .ok_or(Error::TooLarge)?;
     if next_total > self.cfg.max_msg_byte {
       return Err(Error::TooLarge);
     }
@@ -328,30 +128,50 @@ where
         .feed(chunk)
         .map_err(|_| Error::Config("malformed mime payload"))?;
     }
-
     let mem_res = tx
       .mem_res
       .get_or_insert_with(|| MemReservation::empty(&self.mem_budget));
-    if tx.spool.is_none() && next_total <= INLINE_SPOOL_CAP_BYTE {
-      mem_res.grow(chunk.len(), self.cfg.mem_budget_byte)?;
-      tx.buf.extend_from_slice(chunk);
-    } else {
+    mem_res.grow(chunk.len(), self.cfg.mem_budget_byte)?;
+    tx.buf.extend_from_slice(chunk);
+    tx.total_len = next_total;
+    Ok(())
+  }
+
+  /// Appends one dot-unstuffed chunk and spills asynchronously via `ObjStore` once above 256 KiB (`RV38_01`).
+  pub async fn append_chunk_async(&self, tx: &mut DeliverTx, chunk: &[u8]) -> Result<()> {
+    self.drain_orphan_spool().await;
+    let next_total = tx
+      .total_len
+      .checked_add(chunk.len())
+      .ok_or(Error::TooLarge)?;
+    if next_total > self.cfg.max_msg_byte {
+      return Err(Error::TooLarge);
+    }
+    if let Some(parser) = tx.parser.as_mut() {
+      parser
+        .feed(chunk)
+        .map_err(|_| Error::Config("malformed mime payload"))?;
+    }
+    let mem_res = tx
+      .mem_res
+      .get_or_insert_with(|| MemReservation::empty(&self.mem_budget));
+    mem_res.grow(chunk.len(), self.cfg.mem_budget_byte)?;
+    tx.buf.extend_from_slice(chunk);
+    tx.total_len = next_total;
+
+    if tx.total_len > INLINE_SPOOL_CAP_BYTE && !tx.buf.is_empty() {
       if tx.spool.is_none() {
-        let seq = self.spool_seq.get().saturating_add(1);
-        self.spool_seq.set(seq);
-        let mut spool = SpoolFile::create(seq)?;
-        if !tx.buf.is_empty() {
-          spool.write_all(&tx.buf)?;
-          tx.buf = Vec::new();
-        }
-        mem_res.release_all();
-        tx.spool = Some(spool);
+        tx.spool = Some(ObjSpool::create(Rc::clone(&self.orphan_spool_keys))?);
       }
       if let Some(spool) = tx.spool.as_mut() {
-        spool.write_all(chunk)?;
+        while tx.buf.len() >= INLINE_SPOOL_CAP_BYTE || tx.buf.len() > INLINE_SPOOL_CAP_BYTE / 2 {
+          let flush_len = tx.buf.len().min(INLINE_SPOOL_CAP_BYTE);
+          let chunk_bytes: Vec<u8> = tx.buf.drain(..flush_len).collect();
+          spool.put_chunk(self.plane.obj(), &chunk_bytes).await?;
+          mem_res.release_bytes(flush_len);
+        }
       }
     }
-    tx.total_len = next_total;
     Ok(())
   }
 
@@ -360,11 +180,46 @@ where
     self.commit_tx_at(tx, anydb_mail_core::current_ms()).await
   }
 
+  async fn materialize_stream(
+    &self,
+    mut tx: DeliverTx,
+  ) -> Result<(Vec<u8>, ParsedMail, Option<MemReservation>)> {
+    let parsed = match tx.parser.take() {
+      Some(p) => p
+        .finish()
+        .map_err(|_| Error::Config("malformed mime payload"))?,
+      None => ParsedMail::default(),
+    };
+    let mut mem_res = tx.mem_res.take();
+    if let Some(mut spool) = tx.spool.take() {
+      let extra_needed = tx.total_len.saturating_sub(tx.buf.len());
+      let budget_res = if let Some(res) = mem_res.as_mut() {
+        if let Err(err) = res.grow(extra_needed, self.cfg.mem_budget_byte) {
+          spool.cleanup_async(self.plane.obj()).await;
+          return Err(err);
+        }
+        mem_res
+      } else {
+        None
+      };
+      let mut raw = Vec::with_capacity(tx.total_len);
+      let read_res = spool.read_into(self.plane.obj(), &mut raw).await;
+      spool.cleanup_async(self.plane.obj()).await;
+      read_res?;
+      raw.extend_from_slice(&tx.buf);
+      tx.buf = Vec::new();
+      return Ok((raw, parsed, budget_res));
+    }
+    let raw = take(&mut tx.buf);
+    Ok((raw, parsed, mem_res))
+  }
+
   /// Finalizes one inbound or submission DATA transaction at an explicit timestamp.
   pub async fn commit_tx_at(&self, tx: DeliverTx, now_ms: u64) -> Result<String> {
+    self.drain_orphan_spool().await;
     let hop_depth = tx.hop_depth;
     let mode = tx.mode.clone();
-    let (raw, parsed) = tx.finish_stream()?;
+    let (raw, parsed, _budget_guard) = self.materialize_stream(tx).await?;
     if hop_depth >= MAX_MAIL_HOP_DEPTH {
       return Err(Error::LoopDepthExceeded);
     }
@@ -419,6 +274,44 @@ where
     }
   }
 
+  fn is_authorized_fbl_target(
+    &self,
+    route: &MailRouteCtx,
+    auth_report: &AuthReport,
+    arf: &ArfReport,
+  ) -> bool {
+    let target_allowed = matches!(
+      route.action,
+      RouteAction::Mailbox { .. } | RouteAction::Worker { .. }
+    ) && self
+      .cfg
+      .fbl_local_parts
+      .iter()
+      .any(|part| part.eq_ignore_ascii_case(&route.local_norm));
+    if !target_allowed {
+      return false;
+    }
+    let dmarc_ok = (auth_report.mask & AUTH_MASK_DMARC_PASS) != 0;
+    let trusted_auth = (auth_report.mask & (AUTH_MASK_DKIM_PASS | AUTH_MASK_SPF_PASS)) != 0
+      && self.cfg.trusted_fbl_domains.iter().any(|td| {
+        auth_report
+          .dkim_passed_domains
+          .iter()
+          .any(|d| d.eq_ignore_ascii_case(td))
+          || auth_report
+            .spf_domain
+            .as_ref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(td))
+      });
+    if !dmarc_ok && !trusted_auth {
+      return false;
+    }
+    arf
+      .reported_domain
+      .as_ref()
+      .is_none_or(|dom| dom == &route.domain_norm)
+  }
+
   async fn commit_inbound(
     &self,
     ctx: InboundCommitCtx<'_>,
@@ -450,8 +343,8 @@ where
         raw_eml: raw,
       })
       .await;
-    if auth_report.dmarc_temp_err && self.cfg.strict_dmarc_temp_err {
-      return Err(Error::TempError("DMARC DNS lookup failed"));
+    if (auth_report.dmarc_temp_err || auth_report.arc_temp_err) && self.cfg.strict_dmarc_temp_err {
+      return Err(Error::TempError("DMARC or ARC DNS lookup failed"));
     }
     if auth_report.dmarc_action == DmarcPolicyAction::Reject {
       return Err(Error::DmarcRejected);
@@ -465,55 +358,77 @@ where
     let subject = parsed.subject.clone().unwrap_or_default();
     let snippet = parsed.snippet.clone();
 
-    // Check RFC 5965 ARF/FBL complaint report (`ML26`).
+    // Process RFC 5965 ARF/FBL ONLY per authenticated authorized FBL route (`RV38_02`).
     let trace_id = ihash::hash64(raw);
-    if let Some(arf) = parse_arf_feedback(raw)
-      && let Some((_, primary_route)) = unique_routes.first()
-    {
-      let detail = format!("arf:{}", arf.feedback_type);
-      for complainer in &arf.original_rcpt_to_li {
-        let _ = self
-          .plane
-          .suppress_recipient(&SuppressRecipientReq {
-            tenant_id: primary_route.tenant_id,
-            account_id: 0,
-            rcpt: complainer,
-            reason: SUPPRESS_COMPLAINT,
-            detail: &detail,
-            now_ms: ctx.now_ms,
-          })
-          .await;
-      }
-      let path = format!("mail/{}/complaint", primary_route.domain_norm);
-      let payload = MailEventPayload {
-        message_id: 0,
-        outbox_id: 0,
-        account_id: 0,
-        raw_blob_ref: anydb_mail_core::ObjBlobRef::default(),
-        total_size_byte: raw.len() as u64,
-        trace_id,
-        hop_depth: ctx.hop_depth,
-      };
-      let ev_ctx = TriggerCtx {
-        trace_id,
-        hop_depth: ctx.hop_depth,
-      };
+    let any_fbl_candidate = unique_routes.iter().any(|(_, route)| {
       self
-        .plane
-        .with_raw_txn(primary_route.tenant_id, OutboxRecord::TABLE, |writer| {
-          let stage = MailEventStage {
-            tenant_id: primary_route.tenant_id,
-            path: path.clone(),
-            kind: "complaint",
-            occurrence_id: trace_id,
-            payload: &payload,
-            ctx: &ev_ctx,
-            commit_ts: ctx.now_ms,
-          };
-          stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
-          Ok::<(), Error>(())
-        })
-        .await?;
+        .cfg
+        .fbl_local_parts
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&route.local_norm))
+    });
+    if any_fbl_candidate && let Some(arf) = parse_arf_feedback(raw) {
+      let detail = format!("arf:{}", arf.feedback_type);
+      let suppress_feedback = matches!(
+        arf.feedback_type.as_str(),
+        "abuse" | "fraud" | "opt-out" | "spam"
+      );
+      let mut processed_fbl_domains: IHashSet<(u64, String)> = IHashSet::new();
+      for (_, route) in &unique_routes {
+        if !self.is_authorized_fbl_target(route, &auth_report, &arf) {
+          continue;
+        }
+        if !processed_fbl_domains.insert((route.tenant_id.get(), route.domain_norm.clone())) {
+          continue;
+        }
+        if suppress_feedback {
+          for complainer in &arf.original_rcpt_to_li {
+            self
+              .plane
+              .suppress_recipient(&SuppressRecipientReq {
+                tenant_id: route.tenant_id,
+                account_id: 0,
+                rcpt: complainer,
+                reason: SUPPRESS_COMPLAINT,
+                detail: &detail,
+                now_ms: ctx.now_ms,
+              })
+              .await?;
+          }
+        }
+        let path = format!("mail/{}/complaint", route.domain_norm);
+        let payload = MailEventPayload {
+          message_id: 0,
+          outbox_id: 0,
+          account_id: 0,
+          raw_blob_ref: anydb_mail_core::ObjBlobRef::default(),
+          total_size_byte: raw.len() as u64,
+          trace_id,
+          hop_depth: ctx.hop_depth,
+          auth_result_mask: auth_report.mask,
+          arc_status: encode_arc_status(auth_report.arc_status, auth_report.arc_temp_err),
+        };
+        let ev_ctx = TriggerCtx {
+          trace_id,
+          hop_depth: ctx.hop_depth,
+        };
+        self
+          .plane
+          .with_raw_txn(route.tenant_id, OutboxRecord::TABLE, |writer| {
+            let stage = MailEventStage {
+              tenant_id: route.tenant_id,
+              path: path.clone(),
+              kind: "complaint",
+              occurrence_id: trace_id,
+              payload: &payload,
+              ctx: &ev_ctx,
+              commit_ts: ctx.now_ms,
+            };
+            stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
+            Ok::<(), Error>(())
+          })
+          .await?;
+      }
     }
 
     let mut seen_mailboxes: IHashSet<(u64, u64)> = IHashSet::new();
@@ -536,16 +451,27 @@ where
             raw_eml: &auth_raw,
             now_ms: ctx.now_ms,
           };
+          let target_folder = if is_quarantined {
+            FOLDER_JUNK_QUARANTINE
+          } else {
+            FOLDER_INBOX
+          };
+          let flag_mask = if is_quarantined {
+            FLAG_DMARC_QUARANTINE
+          } else {
+            0
+          };
           let path = format!("mail/{}/{}", route.domain_norm, route.local_norm);
           let record = self
             .plane
-            .store_inbound_message_with(
+            .store_inbound_message_parsed_with(
               route.tenant_id,
               *account_id,
-              &input,
-              &attachments,
+              &ParsedInboundReq::inbox(&input, parsed, &attachments)
+                .with_folder(target_folder)
+                .with_flags(flag_mask),
               |writer, record| {
-                let mut payload = stage_event_payload(record, 0)?;
+                let mut payload = stage_event_payload(record, 0, Some(&auth_report))?;
                 payload.trace_id = record.message_id;
                 payload.hop_depth = ctx.hop_depth;
                 let ev_ctx = TriggerCtx {
@@ -566,31 +492,6 @@ where
               },
             )
             .await?;
-          if is_quarantined {
-            let mut txn = self
-              .plane
-              .rel()
-              .begin(
-                route.tenant_id,
-                DatabaseId::new(1),
-                SchemaId::new(1),
-                MessageRecord::TABLE,
-              )
-              .await?;
-            let probe = MessageRecord {
-              tenant_id: route.tenant_id.get(),
-              account_id: *account_id,
-              message_id: record.message_id,
-              ..MessageRecord::default()
-            };
-            let key = probe.key();
-            if let Some(mut row) = MessageRecord::get(&txn, &key).await? {
-              row.flag_mask |= FLAG_DMARC_QUARANTINE;
-              row.folder_id = FOLDER_JUNK_QUARANTINE;
-              MessageRecord::put(&mut txn, &row).await?;
-              txn.commit().await?;
-            }
-          }
           last_id = record.message_id;
         }
         RouteAction::Forward { target } => {
@@ -630,6 +531,7 @@ where
               local_norm: &route.local_norm,
               target,
               raw_eml: &auth_raw,
+              auth_report: &auth_report,
               trace_id,
               bucket_resource_id: self.bucket_resource_id,
               hop_depth: ctx.hop_depth,
@@ -643,11 +545,38 @@ where
     Ok(last_id.to_string())
   }
 
+  /// Authorizes a submission envelope sender against the principal's primary mailbox or an
+  /// explicit tenant-scoped mailbox alias (`ML12`).
+  pub(crate) async fn verify_submit_sender_addr(
+    &self,
+    principal: &MailPrincipal,
+    sender: &str,
+  ) -> Result<()> {
+    if verify_submit_envelope_sender(principal, sender).is_ok() {
+      return Ok(());
+    }
+    if is_authorized_sender_alias(&self.plane, principal.tenant_id, principal.account_id, sender)
+      .await?
+    {
+      return Ok(());
+    }
+    Err(Error::PermissionDenied)
+  }
+
   async fn commit_submit(&self, ctx: SubmitCommitCtx<'_>, raw: &[u8]) -> Result<String> {
     if ctx.rcpt_li.is_empty() {
       return Err(Error::Config("no submission recipients"));
     }
-    verify_submit_sender_ownership(ctx.principal, ctx.sender, raw)?;
+    self
+      .verify_submit_sender_addr(ctx.principal, ctx.sender)
+      .await?;
+    let from_addrs = extract_from_header_addresses(raw);
+    if from_addrs.is_empty() {
+      return Err(Error::PermissionDenied);
+    }
+    for addr in &from_addrs {
+      self.verify_submit_sender_addr(ctx.principal, addr).await?;
+    }
 
     let domain: MailDomainRecord = self
       .plane
@@ -685,7 +614,10 @@ where
       {
         return Err(Error::Suppressed);
       }
-      if let Some((_, list)) = domain_groups.iter_mut().find(|(dom, _)| dom == &rcpt_domain) {
+      if let Some((_, list)) = domain_groups
+        .iter_mut()
+        .find(|(dom, _)| dom == &rcpt_domain)
+      {
         list.push(norm);
       } else {
         domain_groups.push((rcpt_domain, vec![norm]));
@@ -693,8 +625,14 @@ where
     }
 
     let trace_id = ihash::hash64(raw);
-    let submit_raw =
-      prepare_submit_message(raw, ctx.helo, &self.cfg.hostname, ctx.sender, ctx.now_ms, trace_id);
+    let submit_raw = prepare_submit_message(
+      raw,
+      ctx.helo,
+      &self.cfg.hostname,
+      ctx.sender,
+      ctx.now_ms,
+      trace_id,
+    );
     let path = format!("mail/{}/{sender_local}", domain.domain_norm);
     let next_hop = ctx.hop_depth.saturating_add(1);
     if next_hop >= MAX_MAIL_HOP_DEPTH {
@@ -722,7 +660,7 @@ where
           now_ms: ctx.now_ms,
         },
         |writer, record, outbox| {
-          let mut payload = stage_event_payload(record, outbox.outbox_id)?;
+          let mut payload = stage_event_payload(record, outbox.outbox_id, None)?;
           payload.trace_id = outbox.trace_id;
           payload.hop_depth = outbox.hop_depth;
           let ev_ctx = TriggerCtx {
@@ -759,7 +697,7 @@ where
           rcpt_domain: dom,
           rcpt_li: dom_rcpts,
           raw_blob_ref: shared_blob,
-          total_size_byte: record.total_size_byte,
+          total_size_byte: record.storage_size_byte,
           trace_id,
           hop_depth: next_hop,
           now_ms: ctx.now_ms,
@@ -773,8 +711,16 @@ where
     Ok(last_id.to_string())
   }
 
-  /// Discards one in-flight transaction buffer.
+  /// Discards one in-flight transaction buffer synchronously (queuing spilled object cleanup).
   pub fn abort_tx(&self, _tx: DeliverTx) {}
+
+  /// Discards one in-flight transaction buffer and asynchronously deletes spilled `ObjStore` chunks.
+  pub async fn abort_tx_async(&self, mut tx: DeliverTx) {
+    if let Some(mut spool) = tx.spool.take() {
+      spool.cleanup_async(self.plane.obj()).await;
+    }
+    self.drain_orphan_spool().await;
+  }
 }
 
 struct InboundCommitCtx<'a> {

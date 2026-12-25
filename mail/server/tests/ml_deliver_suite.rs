@@ -14,15 +14,19 @@ use std::{
 };
 
 use anydb_mail_core::{
-  ACTION_DISCARD, ACTION_FORWARD, ACTION_WORKER, CreateAccountReq, DkimKeyring, MESSAGE_BOUNCED,
-  MAX_MAIL_HOP_DEPTH, MailPlane, OUTBOX_FAILED, RouteRuleReq, SUPPRESS_COMPLAINT,
-  SUPPRESS_HARD_BOUNCE, V6_RETIRED, worker_object_key,
+  ACTION_DISCARD, ACTION_FORWARD, ACTION_MAILBOX, ACTION_WORKER, CreateAccountReq, DkimKeyring,
+  MAX_MAIL_HOP_DEPTH, MESSAGE_BOUNCED, MailPlane, OUTBOX_DELIVERED, OUTBOX_FAILED, OUTBOX_PENDING,
+  ROUTE_CATCH_ALL, ROUTE_EXACT, ROUTE_PLUS_PREFIX, RouteRuleReq, SUPPRESS_COMPLAINT,
+  SUPPRESS_HARD_BOUNCE, V6_RETIRED, forward_object_key, worker_object_key,
 };
-use anydb_mail_route::BounceClass;
+use anydb_mail_route::{
+  AttemptOutcome, BounceClass, MailOutboxScheduler, SchedulerCfg, SourceOutcomeAction,
+};
 use anydb_mail_server::{
-  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthDnsErr, AuthDnsSpi, DnsAuthVerifier, Error,
-  FLAG_DMARC_QUARANTINE, FOLDER_JUNK_QUARANTINE, INLINE_SPOOL_CAP_BYTE, InboundTxReq,
-  MailEventPayload, MailServer, MailServerConfig, OutboxFailNotice, RouteAction, RouteOutcome,
+  ARC_STATUS_PASS, AUTH_MASK_ARC_PASS, AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthDnsErr,
+  AuthDnsSpi, DnsAuthVerifier, Error, FLAG_DMARC_QUARANTINE, FOLDER_JUNK_QUARANTINE,
+  INLINE_SPOOL_CAP_BYTE, InboundTxReq, MailEventPayload, MailServer, MailServerConfig,
+  OutboxAttemptCompleteReq, OutboxFailNotice, OutboxSendResultsReq, RouteAction, RouteOutcome,
   SmtpBounceReportReq, SubmitTxReq,
 };
 use anydb_mock_kv::MemKvStore;
@@ -63,7 +67,11 @@ struct MockDns {
 impl AuthDnsSpi for MockDns {
   async fn lookup_txt(&self, name: &str) -> StdResult<Vec<String>, AuthDnsErr> {
     let q = name.trim_end_matches('.').to_ascii_lowercase();
-    if self.temp_err_names.iter().any(|n| n.eq_ignore_ascii_case(&q)) {
+    if self
+      .temp_err_names
+      .iter()
+      .any(|n| n.eq_ignore_ascii_case(&q))
+    {
       return Err(AuthDnsErr::TempError);
     }
     let recs: Vec<String> = self
@@ -300,11 +308,7 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       ..MailServerConfig::default()
     };
     let big_server = MailServer::new(
-      MailPlane::new(
-        server.plane().store().clone(),
-        server.plane().obj().clone(),
-      )
-      .expect("reopen"),
+      MailPlane::new(server.plane().store().clone(), server.plane().obj().clone()).expect("reopen"),
       cfg_big,
     );
     let route = match big_server
@@ -323,19 +327,38 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       tls_used: true,
     });
     let hdr = b"From: Sender <sender@remote.example>\r\nSubject: big\r\n\r\n";
-    big_server.append_chunk(&mut tx_big, hdr).expect("hdr");
+    big_server
+      .append_chunk_async(&mut tx_big, hdr)
+      .await
+      .expect("hdr");
     let big_chunk = vec![b'X'; INLINE_SPOOL_CAP_BYTE + 32 * 1024];
     for piece in big_chunk.chunks(16 * 1024) {
-      big_server.append_chunk(&mut tx_big, piece).expect("piece");
+      big_server
+        .append_chunk_async(&mut tx_big, piece)
+        .await
+        .expect("piece");
     }
     assert!(tx_big.is_spilled());
-    assert_eq!(big_server.mem_budget().used_byte(), 0);
+    assert!(big_server.mem_budget().used_byte() <= INLINE_SPOOL_CAP_BYTE);
     let msg_id = big_server
       .commit_tx_at(tx_big, 100)
       .await
       .expect("spilled inbound commit")
       .parse::<u64>()
       .expect("id");
+    assert_eq!(big_server.mem_budget().used_byte(), 0);
+    let spool_left = big_server
+      .plane()
+      .obj()
+      .list_page(&ListPageReq {
+        prefix: "mail/spool/".into(),
+        start_after: None,
+        limit: 10,
+      })
+      .await
+      .expect("list spool")
+      .item_li;
+    assert!(spool_left.is_empty());
     let stored = big_server
       .plane()
       .read_message_raw(h.tenant_id, h.account_id, msg_id)
@@ -485,7 +508,9 @@ Message-ID: <ed@remote.example>\r\n\
       rcpt_li: vec![("alice@example.com".to_owned(), route.clone())],
       tls_used: true,
     });
-    quar_srv.append_chunk(&mut tx_quar, &tampered).expect("chunk");
+    quar_srv
+      .append_chunk(&mut tx_quar, &tampered)
+      .expect("chunk");
     let q_id = quar_srv
       .commit_tx(tx_quar)
       .await
@@ -498,7 +523,10 @@ Message-ID: <ed@remote.example>\r\n\
       .await
       .expect("get")
       .expect("exists");
-    assert_eq!(q_row.flag_mask & FLAG_DMARC_QUARANTINE, FLAG_DMARC_QUARANTINE);
+    assert_eq!(
+      q_row.flag_mask & FLAG_DMARC_QUARANTINE,
+      FLAG_DMARC_QUARANTINE
+    );
     assert_eq!(q_row.folder_id, FOLDER_JUNK_QUARANTINE);
     let q_raw = String::from_utf8(
       quar_srv
@@ -544,10 +572,11 @@ Message-ID: <ed@remote.example>\r\n\
       strict_dmarc_temp_err: true,
       ..cfg
     };
-    let temp_srv = MailServer::new(h.plane, strict_cfg).with_verifier(DnsAuthVerifier::new(MockDns {
-      txt: vec![("ed1._domainkey.remote.example".to_owned(), ed_txt)],
-      temp_err_names: vec!["_dmarc.remote.example".to_owned()],
-    }));
+    let temp_srv =
+      MailServer::new(h.plane, strict_cfg).with_verifier(DnsAuthVerifier::new(MockDns {
+        txt: vec![("ed1._domainkey.remote.example".to_owned(), ed_txt)],
+        temp_err_names: vec!["_dmarc.remote.example".to_owned()],
+      }));
     let mut tx_tmp = temp_srv.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
       helo: "mx.remote.example",
@@ -579,10 +608,11 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
       .dkim_promote(h.tenant_id, h.domain_id, warmup.slot, 11)
       .await
       .expect("promote");
-    let mat = anydb_mail_server::dkim_material_for(&h.plane, "example.com")
+    let mats = anydb_mail_server::dkim_material_for(&h.plane, "example.com")
       .await
-      .expect("mat")
-      .expect("active dkim");
+      .expect("mat");
+    assert_eq!(mats.len(), 1);
+    let mat = &mats[0];
     let dkim_txt = mat.key.dkim_txt_value().expect("txt");
     let expected_selector = mat.selector.clone();
 
@@ -616,7 +646,11 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
     let ev_log = EvLog::default();
     let server = MailServer::new(h.plane, MailServerConfig::default()).with_emitter(ev_log.clone());
 
-    let fwd_route = match server.route_recipient("fwd@example.com", 100).await.expect("r") {
+    let fwd_route = match server
+      .route_recipient("fwd@example.com", 100)
+      .await
+      .expect("r")
+    {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
     };
@@ -661,7 +695,10 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
     }
     assert!(matches!(
       server
-        .route_recipient("SRS0=BADTAG=ZZ=sender.example=orig@example.com", 1_700_000_000_000)
+        .route_recipient(
+          "SRS0=BADTAG=ZZ=sender.example=orig@example.com",
+          1_700_000_000_000
+        )
         .await
         .expect("forged srs"),
       RouteOutcome::PermFail { code: 550, .. }
@@ -684,7 +721,11 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
     assert_eq!(arc_status, ArcChainStatus::Pass);
 
     // Worker delivery stages real `worker_object_key`, unique message_id, reclaim & `hop_depth`.
-    let worker_route = match server.route_recipient("hook@example.com", 101).await.expect("w") {
+    let worker_route = match server
+      .route_recipient("hook@example.com", 101)
+      .await
+      .expect("w")
+    {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
     };
@@ -714,15 +755,21 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
       .expect("worker object readable")
       .data;
     assert!(String::from_utf8_lossy(&worker_raw).contains("forward body"));
-    assert!(ev_log.0.borrow().iter().any(|(path, kind, occ, hop, payload)| {
-      path == "mail/example.com/hook/on_mail"
-        && kind == "receive"
-        && *occ == worker_msg_id
-        && *hop == 4
-        && payload.message_id == worker_msg_id
-        && payload.raw_blob_ref.obj_key_hash != 0
-        && payload.raw_blob_ref.size_byte > 0
-    }));
+    assert!(
+      ev_log
+        .0
+        .borrow()
+        .iter()
+        .any(|(path, kind, occ, hop, payload)| {
+          path == "mail/example.com/hook/on_mail"
+            && kind == "receive"
+            && *occ == worker_msg_id
+            && *hop == 4
+            && payload.message_id == worker_msg_id
+            && payload.raw_blob_ref.obj_key_hash != 0
+            && payload.raw_blob_ref.size_byte > 0
+        })
+    );
     // Staged `RECLAIM_BODY_WORKER` entry allows reclaim to clean up once no Table 99 ref remains.
     let reclaim = server
       .plane()
@@ -887,6 +934,7 @@ fn ml25_ml26_source_picker_bounce_failover_dsn_and_arf_complaint_suppression() {
     let cfg = anydb_mail_route::MailIpConfig {
       host_name: "c-us-01".to_owned(),
       weight: 100,
+      warmup_started_ms: None,
       pool_li: vec!["default".to_owned()],
       ipv4_li: vec![[198, 51, 100, 10]],
       ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
@@ -1050,13 +1098,35 @@ fn ml25_ml26_source_picker_bounce_failover_dsn_and_arf_complaint_suppression() {
     assert!(double.local_message_id.is_none());
     assert!(double.dsn_outbox_id.is_none());
 
-    // ARF/FBL complaint report suppresses complainer tenant-wide (`SUPPRESS_COMPLAINT`) & emits `"complaint"`.
-    let route = match server.route_recipient("alice@example.com", 50).await.expect("r") {
+    // Authenticated ARF/FBL complaint report delivered to `fbl@example.com`
+    // suppresses complainer tenant-wide (`SUPPRESS_COMPLAINT`) & emits `"complaint"`.
+    server
+      .plane()
+      .create_account(&CreateAccountReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        local_part: "fbl",
+        password: b"fbl-pass",
+        principal_id: None,
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 40,
+      })
+      .await
+      .expect("fbl account");
+    let fbl_route = match server
+      .route_recipient("fbl@example.com", 50)
+      .await
+      .expect("r")
+    {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
     };
-    let arf_raw = b"From: fbl@isp.example\r\n\
-To: alice@example.com\r\n\
+    let ed_key = DkimKey::Ed25519(ed25519_from_seed(&[0x66_u8; 32]));
+    let fbl_signer = DkimSigner::new("isp.example", "fbl1", ed_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let fbl_txt = fbl_signer.dkim_txt_value().expect("fbl dkim txt");
+    let arf_unsigned = b"From: fbl@isp.example\r\n\
+To: fbl@example.com\r\n\
 Subject: FBL complaint\r\n\
 MIME-Version: 1.0\r\n\
 Content-Type: multipart/report; report-type=feedback-report; boundary=\"arf-b\"\r\n\
@@ -1070,19 +1140,46 @@ Original-Mail-From: alice@example.com\r\n\
 Original-Rcpt-To: complainer@isp.example\r\n\
 Reported-Domain: example.com\r\n\
 --arf-b--\r\n";
-    let mut tx_arf = server.begin_inbound_tx(InboundTxReq {
+    let arf_dkim_hdr = fbl_signer.sign(arf_unsigned).expect("sign arf");
+    let mut arf_raw = format!("{arf_dkim_hdr}\r\n").into_bytes();
+    arf_raw.extend_from_slice(arf_unsigned);
+
+    let fbl_verifier = DnsAuthVerifier::new(MockDns {
+      txt: vec![
+        ("fbl1._domainkey.isp.example".to_owned(), fbl_txt),
+        (
+          "_dmarc.isp.example".to_owned(),
+          "v=DMARC1; p=reject".to_owned(),
+        ),
+      ],
+      temp_err_names: Vec::new(),
+    });
+    let auth_server = MailServer::new(server.plane().clone(), MailServerConfig::default())
+      .with_emitter(ev_log.clone())
+      .with_verifier(fbl_verifier);
+
+    let mut tx_arf = auth_server.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
       helo: "mx.isp.example",
       sender: "",
-      rcpt_li: vec![("alice@example.com".to_owned(), route)],
+      rcpt_li: vec![("fbl@example.com".to_owned(), fbl_route)],
       tls_used: true,
     });
-    server.append_chunk(&mut tx_arf, arf_raw).expect("chunk");
-    let _ = server.commit_tx_at(tx_arf, 1_700_000_003_000).await.expect("arf");
+    auth_server
+      .append_chunk(&mut tx_arf, &arf_raw)
+      .expect("chunk");
+    let _ = auth_server
+      .commit_tx_at(tx_arf, 1_700_000_003_000)
+      .await
+      .expect("arf");
 
-    assert!(ev_log.0.borrow().iter().any(|(path, kind, _, _, _)| {
-      path == "mail/example.com/complaint" && kind == "complaint"
-    }));
+    assert!(
+      ev_log
+        .0
+        .borrow()
+        .iter()
+        .any(|(path, kind, ..)| { path == "mail/example.com/complaint" && kind == "complaint" })
+    );
     let fbl_sup = server
       .plane()
       .get_suppression(h.tenant_id, 0, "complainer@isp.example")
@@ -1110,5 +1207,963 @@ Reported-Domain: example.com\r\n\
       server.commit_tx(tx_blocked).await,
       Err(Error::Suppressed)
     ));
+  });
+}
+
+#[test]
+fn ml12_cross_tenant_mail_from_rejected_and_explicit_alias_extension_checkpoint() {
+  use hio_smtp::{EnvelopeVerdict, SmtpDeliverSpi};
+
+  block_on(async {
+    let h = setup_domain_and_user().await;
+    let tenant_b = TenantId::new(3).expect("tenant b");
+    let (dom_b, _) = h
+      .plane
+      .create_domain(tenant_b, "tenantb.example", 1, 1, 1)
+      .await
+      .expect("dom b");
+    h.plane
+      .verify_domain(tenant_b, dom_b.domain_id, 2)
+      .await
+      .expect("verify b");
+    let acct_b = h
+      .plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tenant_b,
+        domain_id: dom_b.domain_id,
+        local_part: "alice",
+        password: b"bob-pass",
+        principal_id: Some(20),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 5,
+      })
+      .await
+      .expect("acct b");
+    let acct_a2 = h
+      .plane
+      .create_account(&CreateAccountReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        local_part: "bob",
+        password: b"bob-a-pass",
+        principal_id: Some(11),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 6,
+      })
+      .await
+      .expect("bob");
+
+    // Grant alice an explicit plus-prefix alias (`sales@example.com`), bob owns `support@example.com`,
+    // catch-all points to alice (must NOT grant send ownership!), and tenant_b has `vip@tenantb.example`.
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 1,
+        match_kind: ROUTE_PLUS_PREFIX,
+        match_pattern: "sales",
+        action: ACTION_MAILBOX,
+        action_target: &h.account_id.to_string(),
+        stop_on_match: true,
+      })
+      .await
+      .expect("sales alias");
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 2,
+        match_kind: ROUTE_EXACT,
+        match_pattern: "support",
+        action: ACTION_MAILBOX,
+        action_target: &acct_a2.account_id.to_string(),
+        stop_on_match: true,
+      })
+      .await
+      .expect("bob support alias");
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 99,
+        match_kind: ROUTE_CATCH_ALL,
+        match_pattern: "*",
+        action: ACTION_MAILBOX,
+        action_target: &h.account_id.to_string(),
+        stop_on_match: true,
+      })
+      .await
+      .expect("catch all");
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: tenant_b,
+        domain_id: dom_b.domain_id,
+        priority: 1,
+        match_kind: ROUTE_EXACT,
+        match_pattern: "vip",
+        action: ACTION_MAILBOX,
+        action_target: &acct_b.account_id.to_string(),
+        stop_on_match: true,
+      })
+      .await
+      .expect("tenant b rule");
+
+    let server = MailServer::new(h.plane, MailServerConfig::default());
+    let alice = server
+      .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
+      .await
+      .expect("auth")
+      .expect("alice");
+
+    // 1. Cross-tenant MAIL FROM & alias are rejected with 553 5.7.1 at check_submit_sender and commit.
+    for cross in ["alice@tenantb.example", "vip@tenantb.example"] {
+      let verdict = server
+        .check_submit_sender(peer_v6(), "c.example", &alice, cross)
+        .await
+        .expect("verdict");
+      assert!(matches!(
+        verdict,
+        EnvelopeVerdict::PermFail { code: 553, .. }
+      ));
+      let mut tx = server.begin_submit_tx(SubmitTxReq {
+        peer: peer_v6(),
+        helo: "c.example",
+        sender: cross,
+        rcpt_li: vec!["dest@remote.example".to_owned()],
+        principal: alice.clone(),
+        tls_used: true,
+      });
+      server
+        .append_chunk(&mut tx, b"From: alice@example.com\r\n\r\nhi")
+        .expect("chunk");
+      assert!(matches!(
+        server.commit_tx(tx).await,
+        Err(Error::PermissionDenied)
+      ));
+    }
+
+    // 2. Same-tenant alias belonging to bob or catch-all must also be rejected!
+    for unauthorized in ["support@example.com", "anyone@example.com"] {
+      assert!(matches!(
+        server
+          .check_submit_sender(peer_v6(), "c.example", &alice, unauthorized)
+          .await
+          .expect("verdict"),
+        EnvelopeVerdict::PermFail { code: 553, .. }
+      ));
+    }
+
+    // 3. Alice's authorized explicit alias (`sales+vip@example.com`) passes both MAIL FROM and commit!
+    assert_eq!(
+      server
+        .check_submit_sender(peer_v6(), "c.example", &alice, "sales+vip@example.com")
+        .await
+        .expect("alias verdict"),
+      EnvelopeVerdict::Accept
+    );
+    let mut tx_alias = server.begin_submit_tx(SubmitTxReq {
+      peer: peer_v6(),
+      helo: "c.example",
+      sender: "sales+vip@example.com",
+      rcpt_li: vec!["dest@remote.example".to_owned()],
+      principal: alice,
+      tls_used: true,
+    });
+    server
+      .append_chunk(
+        &mut tx_alias,
+        b"From: Sales <sales+vip@example.com>\r\nSubject: ok\r\n\r\nalias body",
+      )
+      .expect("chunk");
+    assert!(server.commit_tx(tx_alias).await.is_ok());
+  });
+}
+
+#[test]
+fn ml18_ml19_ml21_duplicate_forwards_daily_quota_and_worker_auth_telemetry() {
+  block_on(async {
+    let h = setup_domain_and_user().await;
+    // Configure lower daily_send_limit (2) to verify end-to-end MailServer quota enforcement (ML19).
+    {
+      use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+      let mut acct = h
+        .plane
+        .get_account(h.tenant_id, h.account_id)
+        .await
+        .expect("get acct")
+        .expect("exists");
+      acct.daily_send_limit = 2;
+      let mut txn = h
+        .plane
+        .rel()
+        .begin(
+          h.tenant_id,
+          anydb_spi_type::DatabaseId::new(1),
+          anydb_spi_type::SchemaId::new(1),
+          anydb_mail_core::AccountRecord::TABLE,
+        )
+        .await
+        .expect("begin");
+      anydb_mail_core::AccountRecord::put(&mut txn, &acct)
+        .await
+        .expect("put");
+      txn.commit().await.expect("commit");
+    }
+
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 1,
+        match_kind: ROUTE_EXACT,
+        match_pattern: "fwd",
+        action: ACTION_FORWARD,
+        action_target: "dest@remote.example",
+        stop_on_match: true,
+      })
+      .await
+      .expect("fwd");
+    h.plane
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 2,
+        match_kind: ROUTE_EXACT,
+        match_pattern: "hook",
+        action: ACTION_WORKER,
+        action_target: "on_mail",
+        stop_on_match: true,
+      })
+      .await
+      .expect("worker");
+
+    let ed_key = DkimKey::Ed25519(ed25519_from_seed(&[0x44_u8; 32]));
+    let signer = DkimSigner::new("remote.example", "w1", ed_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let ed_txt = signer.dkim_txt_value().expect("ed txt");
+    let raw_unsigned = b"From: Sender <sender@remote.example>\r\n\
+To: Hook <hook@example.com>\r\n\
+Subject: worker auth\r\n\
+Message-ID: <wauth@remote.example>\r\n\
+\r\nidentical body";
+    let dkim_hdr = signer.sign(raw_unsigned).expect("sign");
+    let mut signed_raw = format!("{dkim_hdr}\r\n").into_bytes();
+    signed_raw.extend_from_slice(raw_unsigned);
+
+    let dns = MockDns {
+      txt: vec![
+        ("w1._domainkey.remote.example".to_owned(), ed_txt),
+        (
+          "_dmarc.remote.example".to_owned(),
+          "v=DMARC1; p=none".to_owned(),
+        ),
+      ],
+      temp_err_names: Vec::new(),
+    };
+    let ev_log = EvLog::default();
+    let server = MailServer::new(h.plane, MailServerConfig::default())
+      .with_emitter(ev_log.clone())
+      .with_verifier(DnsAuthVerifier::new(dns));
+
+    // 1. ML18: two forwards with identical body allocate distinct outbox/object keys & reclaim on completion.
+    let fwd_route = match server
+      .route_recipient("fwd@example.com", 10)
+      .await
+      .expect("r")
+    {
+      RouteOutcome::Accept(c) => c,
+      other => panic!("{other:?}"),
+    };
+    let mut fwd_ids = Vec::new();
+    for sender_addr in ["a@orig.example", "b@orig.example"] {
+      let mut tx = server.begin_inbound_tx(InboundTxReq {
+        peer: peer_v6(),
+        helo: "mx.orig.example",
+        sender: sender_addr,
+        rcpt_li: vec![("fwd@example.com".to_owned(), fwd_route.clone())],
+        tls_used: true,
+      });
+      server.append_chunk(&mut tx, &signed_raw).expect("chunk");
+      let oid = server
+        .commit_tx_at(tx, 1_700_000_000_000)
+        .await
+        .expect("fwd commit")
+        .parse::<u64>()
+        .expect("oid");
+      fwd_ids.push(oid);
+    }
+    assert_ne!(fwd_ids[0], fwd_ids[1]);
+    for oid in &fwd_ids {
+      let k = ObjKey::parse(&forward_object_key(h.tenant_id.get(), *oid)).expect("key");
+      assert!(!server.plane().obj().get(&k).await.expect("fwd obj").data.is_empty());
+    }
+    // Still pending -> reclaim preserves both objects.
+    assert_eq!(
+      server
+        .plane()
+        .reclaim_unreferenced_objects(h.tenant_id)
+        .await
+        .expect("reclaim while pending")
+        .deleted_obj_cnt,
+      0
+    );
+    // Transition both outboxes to terminal OUTBOX_DELIVERED -> reclaim deletes both objects.
+    for oid in &fwd_ids {
+      let row = server
+        .plane()
+        .get_outbox(h.tenant_id, *oid)
+        .await
+        .expect("get")
+        .expect("row");
+      let mut sched = MailOutboxScheduler::new(SchedulerCfg {
+        shard_bucket: row.shard_bucket,
+        host_id: 1,
+        lease_ms: 1_000,
+        max_retry: 3,
+        base_backoff_ms: 100,
+        max_backoff_ms: 500,
+      });
+      sched.notify_due(1_700_000_000_000);
+      let claimed = sched
+        .tick_fenced(server.plane(), h.tenant_id, 1_700_000_000_000)
+        .await
+        .expect("claim fwd");
+      let leased = claimed
+        .iter()
+        .find(|c| c.record.outbox_id == *oid)
+        .expect("claimed target outbox");
+      let done = server
+        .complete_outbox_attempt(
+          &mut sched,
+          &OutboxAttemptCompleteReq {
+            tenant_id: h.tenant_id,
+            leased,
+            outcome: AttemptOutcome::Delivered,
+            smtp_code: Some(250),
+            enhanced_code: None,
+            diagnostic: "250 ok",
+            err_code: 0,
+            mx_host: Some("mx.remote.example"),
+            src_ip: None,
+            orig_headers: None,
+            now_ms: 1_700_000_000_100,
+          },
+        )
+        .await
+        .expect("complete fwd");
+      assert_eq!(done.outbox.state, OUTBOX_DELIVERED);
+    }
+    let reclaimed = server
+      .plane()
+      .reclaim_unreferenced_objects(h.tenant_id)
+      .await
+      .expect("reclaim terminal");
+    assert!(reclaimed.deleted_obj_cnt >= 2);
+    for oid in &fwd_ids {
+      let k = ObjKey::parse(&forward_object_key(h.tenant_id.get(), *oid)).expect("key");
+      assert!(server.plane().obj().get(&k).await.is_err());
+    }
+
+    // 2. ML21: Worker event payload carries verified AuthReport mask & arc_status.
+    let worker_route = match server
+      .route_recipient("hook@example.com", 20)
+      .await
+      .expect("w")
+    {
+      RouteOutcome::Accept(c) => c,
+      other => panic!("{other:?}"),
+    };
+    let mut tx_w = server.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("hook@example.com".to_owned(), worker_route.clone())],
+      tls_used: true,
+    });
+    server.append_chunk(&mut tx_w, &signed_raw).expect("chunk");
+    let w_msg_id = server
+      .commit_tx_at(tx_w, 1_700_000_000_200)
+      .await
+      .expect("worker commit")
+      .parse::<u64>()
+      .expect("id");
+    assert!(ev_log.0.borrow().iter().any(|(path, kind, occ, _, payload)| {
+      path == "mail/example.com/hook/on_mail"
+        && kind == "receive"
+        && *occ == w_msg_id
+        && (payload.auth_result_mask & (AUTH_MASK_DKIM_PASS | AUTH_MASK_DMARC_PASS))
+          == (AUTH_MASK_DKIM_PASS | AUTH_MASK_DMARC_PASS)
+        && (payload.auth_result_mask & AUTH_MASK_ARC_PASS) == 0
+        && payload.arc_status == anydb_mail_server::ARC_STATUS_NONE
+    }));
+    // Confirm reclaim decoder also handles AuthReport-extended MailEventPayload cleanly.
+    let w_reclaim = server
+      .plane()
+      .reclaim_unreferenced_objects(h.tenant_id)
+      .await
+      .expect("reclaim worker");
+    assert!(w_reclaim.deleted_obj_cnt >= 1);
+
+    // Inbound message carrying a valid ARC chain sets ARC_STATUS_PASS + AUTH_MASK_ARC_PASS on Worker payload.
+    let arc_sealer = mail_auth_core::ArcSealer::new(
+      "remote.example",
+      "w1",
+      DkimKey::Ed25519(ed25519_from_seed(&[0x44_u8; 32])),
+    )
+    .with_timestamp(1_700_000_000);
+    let arc_set = arc_sealer
+      .seal(&signed_raw, "mx.remote.example", &[], ArcChainStatus::None)
+      .expect("seal arc");
+    let arc_raw = arc_set.prepend_to(&signed_raw);
+    let mut tx_w_arc = server.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("hook@example.com".to_owned(), worker_route)],
+      tls_used: true,
+    });
+    server.append_chunk(&mut tx_w_arc, &arc_raw).expect("chunk");
+    let w_arc_id = server
+      .commit_tx_at(tx_w_arc, 1_700_000_000_250)
+      .await
+      .expect("worker arc commit")
+      .parse::<u64>()
+      .expect("arc id");
+    assert!(ev_log.0.borrow().iter().any(|(path, kind, occ, _, payload)| {
+      path == "mail/example.com/hook/on_mail"
+        && kind == "receive"
+        && *occ == w_arc_id
+        && (payload.auth_result_mask & AUTH_MASK_ARC_PASS) == AUTH_MASK_ARC_PASS
+        && payload.arc_status == ARC_STATUS_PASS
+    }));
+
+    // 3. ML19: MailServer submission respects account daily_send_limit = 2 and blocks the 3rd with QuotaExceeded.
+    let principal = server
+      .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
+      .await
+      .expect("auth")
+      .expect("alice");
+    let mut tx_ok = server.begin_submit_tx(SubmitTxReq {
+      peer: peer_v6(),
+      helo: "client.example",
+      sender: "alice@example.com",
+      rcpt_li: vec![
+        "r1@remote.example".to_owned(),
+        "r2@remote.example".to_owned(),
+      ],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(
+        &mut tx_ok,
+        b"From: Alice <alice@example.com>\r\nSubject: q1\r\n\r\nhello",
+      )
+      .expect("chunk");
+    assert!(server.commit_tx_at(tx_ok, 1_700_000_000_300).await.is_ok());
+
+    let mut tx_over = server.begin_submit_tx(SubmitTxReq {
+      peer: peer_v6(),
+      helo: "client.example",
+      sender: "alice@example.com",
+      rcpt_li: vec!["r3@remote.example".to_owned()],
+      principal,
+      tls_used: true,
+    });
+    server
+      .append_chunk(
+        &mut tx_over,
+        b"From: Alice <alice@example.com>\r\nSubject: q2\r\n\r\nblocked",
+      )
+      .expect("chunk");
+    assert!(matches!(
+      server.commit_tx_at(tx_over, 1_700_000_000_400).await,
+      Err(Error::Mail(anydb_mail_core::Error::QuotaExceeded))
+    ));
+  });
+}
+
+#[test]
+fn ml25_ml26_dispatch_loop_switch_source_partial_permfail_and_arf_not_spam() {
+  block_on(async {
+    let h = setup_domain_and_user().await;
+    let ip_cfg = anydb_mail_route::MailIpConfig {
+      host_name: "c-us-01".to_owned(),
+      weight: 100,
+      warmup_started_ms: None,
+      pool_li: vec!["default".to_owned()],
+      ipv4_li: vec![[198, 51, 100, 10]],
+      ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
+        prefix: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1],
+        prefix_len: 64,
+        iface: "eth0".to_owned(),
+        ip6_arpa_delegated: true,
+        enable_ndppd: false,
+      }],
+    };
+    anydb_mail_route::apply_ip_config(&h.plane, TenantId::ROOT, 1, &ip_cfg, 10)
+      .await
+      .expect("apply");
+    anydb_mail_route::complete_recovery(&h.plane, TenantId::ROOT, 1, true, true, 11)
+      .await
+      .expect("online");
+
+    let ev_log = EvLog::default();
+    let server = MailServer::new(h.plane, MailServerConfig::default()).with_emitter(ev_log.clone());
+    let principal = server
+      .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
+      .await
+      .expect("auth")
+      .expect("alice");
+
+    // 1. Submit email, claim via tick_outbox_and_bounce, fail via IPv6 550 5.7.25 rDNS ->
+    // `complete_outbox_send_results` retires IPv6, re-queues OUTBOX_PENDING, and next pick fails over to IPv4.
+    let mut tx = server.begin_submit_tx(SubmitTxReq {
+      peer: peer_v6(),
+      helo: "c.example",
+      sender: "alice@example.com",
+      rcpt_li: vec![
+        "good@remote.example".to_owned(),
+        "gone@remote.example".to_owned(),
+      ],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(
+        &mut tx,
+        b"From: Alice <alice@example.com>\r\nSubject: loop\r\n\r\nbody",
+      )
+      .expect("chunk");
+    let outbox_id = server
+      .commit_tx_at(tx, 5_000)
+      .await
+      .expect("submit")
+      .parse::<u64>()
+      .expect("id");
+    let ob = server
+      .plane()
+      .get_outbox(h.tenant_id, outbox_id)
+      .await
+      .expect("get")
+      .expect("row");
+
+    let dial_ctx = DialContext {
+      target_host: "mx.remote.example",
+      target_addr: SocketAddr::from(([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x99], 25)),
+      sender_domain: "example.com",
+      attempt: 0,
+    };
+    let v6_ip = server
+      .picker()
+      .pick_source(&dial_ctx)
+      .await
+      .expect("pick v6")
+      .expect("ip");
+    assert!(v6_ip.is_ipv6());
+
+    let mut sched = MailOutboxScheduler::new(SchedulerCfg {
+      shard_bucket: ob.shard_bucket,
+      host_id: 1,
+      lease_ms: 500,
+      max_retry: 3,
+      base_backoff_ms: 50,
+      max_backoff_ms: 500,
+    });
+    sched.notify_due(5_000);
+    let tick1 = server
+      .tick_outbox_and_bounce(&mut sched, h.tenant_id, 5_000)
+      .await
+      .expect("tick1");
+    assert_eq!(tick1.claimed.len(), 1);
+    assert!(tick1.dead_letter_dsn_li.is_empty());
+
+    let step1 = server
+      .complete_outbox_send_results(
+        &mut sched,
+        &OutboxSendResultsReq {
+          tenant_id: h.tenant_id,
+          leased: &tick1.claimed[0],
+          results: &[
+            hio_smtp::RcptSendResult {
+              rcpt: "good@remote.example".to_owned(),
+              outcome: hio_smtp::SendOutcome::PermFail {
+                mx_host: "mx.remote.example".to_owned(),
+                src_ip: Some(v6_ip),
+                code: 550,
+                msg: "5.7.25 reverse DNS PTR check rejected".to_owned(),
+              },
+            },
+            hio_smtp::RcptSendResult {
+              rcpt: "gone@remote.example".to_owned(),
+              outcome: hio_smtp::SendOutcome::PermFail {
+                mx_host: "mx.remote.example".to_owned(),
+                src_ip: Some(v6_ip),
+                code: 550,
+                msg: "5.7.25 reverse DNS PTR check rejected".to_owned(),
+              },
+            },
+          ],
+          orig_headers: None,
+          now_ms: 5_010,
+        },
+      )
+      .await
+      .expect("switch source step1");
+    assert_eq!(step1.source_action, Some(SourceOutcomeAction::Retired));
+    assert_eq!(step1.outbox.state, OUTBOX_PENDING);
+    assert!(step1.dsn.is_none());
+    assert!(
+      server
+        .picker()
+        .pick_source(&dial_ctx)
+        .await
+        .expect("v4 failover")
+        .expect("ip")
+        .is_ipv4()
+    );
+
+    // 2. Partial PermFail (one recipient 250, one recipient 550 5.1.1) emits DSN & suppresses gone@remote.example.
+    let retry_at = step1.outbox.next_attempt_ms;
+    sched.notify_due(retry_at);
+    let tick2 = server
+      .tick_outbox_and_bounce(&mut sched, h.tenant_id, retry_at)
+      .await
+      .expect("tick2");
+    assert_eq!(tick2.claimed.len(), 1);
+    let step2 = server
+      .complete_outbox_send_results(
+        &mut sched,
+        &OutboxSendResultsReq {
+          tenant_id: h.tenant_id,
+          leased: &tick2.claimed[0],
+          results: &[
+            hio_smtp::RcptSendResult {
+              rcpt: "good@remote.example".to_owned(),
+              outcome: hio_smtp::SendOutcome::Delivered {
+                mx_host: "mx.remote.example".to_owned(),
+                src_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+                code: 250,
+                msg: "ok".to_owned(),
+              },
+            },
+            hio_smtp::RcptSendResult {
+              rcpt: "gone@remote.example".to_owned(),
+              outcome: hio_smtp::SendOutcome::PermFail {
+                mx_host: "mx.remote.example".to_owned(),
+                src_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+                code: 550,
+                msg: "5.1.1 User unknown".to_owned(),
+              },
+            },
+          ],
+          orig_headers: None,
+          now_ms: retry_at + 10,
+        },
+      )
+      .await
+      .expect("partial permfail");
+    assert_eq!(step2.outbox.state, OUTBOX_DELIVERED);
+    assert_eq!(step2.dsn.as_ref().expect("partial dsn").suppressed_cnt, 1);
+    assert!(
+      server
+        .plane()
+        .is_recipient_suppressed(h.tenant_id, h.account_id, "gone@remote.example")
+        .await
+        .expect("gone suppressed")
+    );
+    assert!(
+      !server
+        .plane()
+        .is_recipient_suppressed(h.tenant_id, h.account_id, "good@remote.example")
+        .await
+        .expect("good not suppressed")
+    );
+
+    // 3. ML26: ARF `Feedback-Type: not-spam` does NOT suppress recipient, while forwarding to suppressed fails.
+    server
+      .plane()
+      .create_account(&CreateAccountReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        local_part: "fbl",
+        password: b"fbl-pass",
+        principal_id: None,
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 40,
+      })
+      .await
+      .expect("fbl");
+    let fbl_route = match server
+      .route_recipient("fbl@example.com", 50)
+      .await
+      .expect("r")
+    {
+      RouteOutcome::Accept(c) => c,
+      other => panic!("{other:?}"),
+    };
+    let ed_key = DkimKey::Ed25519(ed25519_from_seed(&[0x68_u8; 32]));
+    let fbl_signer = DkimSigner::new("isp.example", "fbl1", ed_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let fbl_txt = fbl_signer.dkim_txt_value().expect("fbl txt");
+    let not_spam_unsigned = b"From: fbl@isp.example\r\nTo: fbl@example.com\r\nSubject: not-spam\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=feedback-report; boundary=\"ns-b\"\r\n\r\n\
+--ns-b\r\nContent-Type: text/plain\r\n\r\nReleased\r\n\
+--ns-b\r\nContent-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: not-spam\r\nOriginal-Rcpt-To: loyal@isp.example\r\nReported-Domain: example.com\r\n--ns-b--\r\n";
+    let dkim_hdr = fbl_signer.sign(not_spam_unsigned).expect("sign");
+    let mut not_spam_raw = format!("{dkim_hdr}\r\n").into_bytes();
+    not_spam_raw.extend_from_slice(not_spam_unsigned);
+    let fbl_srv = MailServer::new(server.plane().clone(), MailServerConfig::default())
+      .with_emitter(ev_log)
+      .with_verifier(DnsAuthVerifier::new(MockDns {
+        txt: vec![
+          ("fbl1._domainkey.isp.example".to_owned(), fbl_txt),
+          (
+            "_dmarc.isp.example".to_owned(),
+            "v=DMARC1; p=reject".to_owned(),
+          ),
+        ],
+        temp_err_names: Vec::new(),
+      }));
+    let mut tx_ns = fbl_srv.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.isp.example",
+      sender: "",
+      rcpt_li: vec![("fbl@example.com".to_owned(), fbl_route)],
+      tls_used: true,
+    });
+    fbl_srv.append_chunk(&mut tx_ns, &not_spam_raw).expect("c");
+    assert!(fbl_srv.commit_tx_at(tx_ns, 6_000).await.is_ok());
+    assert!(
+      !fbl_srv
+        .plane()
+        .is_recipient_suppressed(h.tenant_id, 0, "loyal@isp.example")
+        .await
+        .expect("check not-spam")
+    );
+
+    // 4. Exhausted outbox dead-lettered by tick_outbox_and_bounce auto-marks MESSAGE_BOUNCED & sends DSN.
+    let mut tx_dead = fbl_srv.begin_submit_tx(SubmitTxReq {
+      peer: peer_v6(),
+      helo: "c.example",
+      sender: "alice@example.com",
+      rcpt_li: vec!["deadbox@other.example".to_owned()],
+      principal,
+      tls_used: true,
+    });
+    fbl_srv
+      .append_chunk(
+        &mut tx_dead,
+        b"From: Alice <alice@example.com>\r\nSubject: expire\r\n\r\nbody",
+      )
+      .expect("chunk");
+    let dead_ob_id = fbl_srv
+      .commit_tx_at(tx_dead, 10_000)
+      .await
+      .expect("commit dead")
+      .parse::<u64>()
+      .expect("id");
+    let dead_ob = fbl_srv
+      .plane()
+      .get_outbox(h.tenant_id, dead_ob_id)
+      .await
+      .expect("get")
+      .expect("exists");
+    let mut dead_sched = MailOutboxScheduler::new(SchedulerCfg {
+      shard_bucket: dead_ob.shard_bucket,
+      host_id: 2,
+      lease_ms: 100,
+      max_retry: 1,
+      base_backoff_ms: 50,
+      max_backoff_ms: 50,
+    });
+    dead_sched.notify_due(10_000);
+    let claimed_dead = fbl_srv
+      .tick_outbox_and_bounce(&mut dead_sched, h.tenant_id, 10_000)
+      .await
+      .expect("claim 1");
+    assert_eq!(claimed_dead.claimed.len(), 1);
+    dead_sched.notify_due(10_150);
+    let dead_tick = fbl_srv
+      .tick_outbox_and_bounce(&mut dead_sched, h.tenant_id, 10_150)
+      .await
+      .expect("dead letter tick");
+    assert_eq!(dead_tick.dead_letter_dsn_li.len(), 1);
+    let dsn_text = String::from_utf8(
+      dead_tick.dead_letter_dsn_li[0]
+        .dsn_raw
+        .clone()
+        .expect("dsn raw"),
+    )
+    .expect("utf8");
+    assert!(dsn_text.contains("report-type=delivery-status"));
+    let dead_msg = fbl_srv
+      .plane()
+      .get_message(h.tenant_id, h.account_id, dead_ob.message_id)
+      .await
+      .expect("msg")
+      .expect("exists");
+    assert_eq!(dead_msg.state, MESSAGE_BOUNCED);
+
+    // 5. Forwarding (`dispatch_forward`) rejects a tenant-suppressed target (`Error::Suppressed`).
+    fbl_srv
+      .plane()
+      .suppress_recipient(&anydb_mail_core::SuppressRecipientReq {
+        tenant_id: h.tenant_id,
+        account_id: 0,
+        rcpt: "blocked-fwd@remote.example",
+        reason: SUPPRESS_COMPLAINT,
+        detail: "arf",
+        now_ms: 11_000,
+      })
+      .await
+      .expect("suppress fwd target");
+    fbl_srv
+      .plane()
+      .create_route_rule(&RouteRuleReq {
+        tenant_id: h.tenant_id,
+        domain_id: h.domain_id,
+        priority: 3,
+        match_kind: ROUTE_EXACT,
+        match_pattern: "fwdb",
+        action: ACTION_FORWARD,
+        action_target: "blocked-fwd@remote.example",
+        stop_on_match: true,
+      })
+      .await
+      .expect("fwd rule");
+    let fwdb_route = match fbl_srv
+      .route_recipient("fwdb@example.com", 11_005)
+      .await
+      .expect("route")
+    {
+      RouteOutcome::Accept(c) => c,
+      other => panic!("{other:?}"),
+    };
+    let mut tx_fwdb = fbl_srv.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.orig.example",
+      sender: "orig@sender.example",
+      rcpt_li: vec![("fwdb@example.com".to_owned(), fwdb_route)],
+      tls_used: true,
+    });
+    fbl_srv
+      .append_chunk(&mut tx_fwdb, b"From: o@s.example\r\nSubject: fwd\r\n\r\nhi")
+      .expect("chunk");
+    assert!(matches!(
+      fbl_srv.commit_tx_at(tx_fwdb, 11_010).await,
+      Err(Error::Suppressed)
+    ));
+  });
+}
+
+#[test]
+fn ml20_dual_active_rsa_and_ed25519_dkim_material_exports_both_and_verifies_all() {
+  use anydb_mail_core::{
+    DKIM_ACTIVE, DKIM_ALG_ED25519, DkimKeyRecord, dkim_aad, generate_ed25519_secret,
+  };
+  use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+  use anydb_spi_type::{DatabaseId, SchemaId};
+  use mail_auth_core::{DkimAlg, DkimVerifyOpts, verify_dkim_all};
+
+  block_on(async {
+    let h = setup_domain_and_user().await;
+    // Slot 0 promoted as active RSA-2048 (`s1`).
+    let warmup = h
+      .plane
+      .dkim_begin_rotation(h.tenant_id, h.domain_id, 10)
+      .await
+      .expect("dkim warmup");
+    h.plane
+      .dkim_promote(h.tenant_id, h.domain_id, warmup.slot, 11)
+      .await
+      .expect("dkim promote");
+
+    let server = MailServer::new(h.plane.clone(), MailServerConfig::default());
+    let single_keys = server
+      .outbound_dkim_key("example.com")
+      .await
+      .expect("single active key");
+    assert_eq!(single_keys.len(), 1);
+    assert_eq!(single_keys[0].selector, "s1");
+    assert!(matches!(single_keys[0].key, DkimKey::Rsa(_)));
+
+    // Insert slot 1 as an active Ed25519 key (`s2`) alongside RSA-2048 (`s1`).
+    let aad = dkim_aad(h.tenant_id.get(), h.domain_id, 1, 1, 1);
+    let (_pub_bytes, enc_secret) = generate_ed25519_secret(h.plane.dkim_keyring(), 1, &aad)
+      .expect("generate ed25519 secret");
+    let ed_row = DkimKeyRecord {
+      domain_id: h.domain_id,
+      slot: 1,
+      tenant_id: h.tenant_id.get(),
+      alg: DKIM_ALG_ED25519,
+      generation: 1,
+      state: DKIM_ACTIVE,
+      enc_key_ver: 1,
+      enc_secret,
+      promoted_ms: 20,
+      retire_until_ms: 0,
+    };
+    let mut txn = h
+      .plane
+      .rel()
+      .begin(
+        h.tenant_id,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        DkimKeyRecord::TABLE,
+      )
+      .await
+      .expect("begin dkim txn");
+    DkimKeyRecord::put(&mut txn, &ed_row)
+      .await
+      .expect("put slot 1");
+    txn.commit().await.expect("commit slot 1");
+
+    let dual_keys = server
+      .outbound_dkim_key("example.com")
+      .await
+      .expect("dual active keys");
+    assert_eq!(dual_keys.len(), 2);
+
+    let raw = b"From: alice@example.com\r\nTo: bob@remote.example\r\nSubject: ml20\r\n\r\ndual body\r\n";
+    let mut header_buf = Vec::new();
+    let mut txt_map: Vec<(String, String)> = Vec::new();
+    for mat in &dual_keys {
+      let signer = DkimSigner::new(&mat.domain, &mat.selector, mat.key.clone())
+        .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+      let hdr = signer.sign(raw).expect("sign");
+      header_buf.extend_from_slice(hdr.as_bytes());
+      header_buf.extend_from_slice(b"\r\n");
+      txt_map.push((
+        mat.selector.clone(),
+        mat.key.dkim_txt_value().expect("txt"),
+      ));
+    }
+    let mut signed = header_buf;
+    signed.extend_from_slice(raw);
+
+    let checks = verify_dkim_all(&signed, &DkimVerifyOpts::default(), |dom, sel| {
+      if dom.eq_ignore_ascii_case("example.com")
+        && let Some((_, txt)) = txt_map.iter().find(|(s, _)| s.eq_ignore_ascii_case(sel))
+      {
+        return Ok(txt.clone());
+      }
+      Err(mail_auth_core::Error::InvalidPublicKey)
+    });
+    assert_eq!(checks.len(), 2);
+    let mut saw_rsa = false;
+    let mut saw_ed = false;
+    for chk in checks {
+      chk.result.expect("signature verifies");
+      let sig = chk.sig.expect("parsed sig");
+      match (sig.selector, sig.alg) {
+        ("s1", DkimAlg::Rsa2048Sha256) => saw_rsa = true,
+        ("s2", DkimAlg::Ed25519Sha256) => saw_ed = true,
+        other => panic!("unexpected signature: {other:?}"),
+      }
+    }
+    assert!(saw_rsa && saw_ed);
   });
 }

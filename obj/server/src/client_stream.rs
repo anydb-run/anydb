@@ -93,7 +93,11 @@ async fn cancel_best_effort<D: UdpDriver + 'static>(
   stream: &mut PlainStream<D>,
   method_id: u32,
 ) {
-  let _ = hio_exec::timeout(CANCEL_SEND_TIMEOUT, client.cancel(stream, SVC_OBJ, method_id)).await;
+  let _ = hio_exec::timeout(
+    CANCEL_SEND_TIMEOUT,
+    client.cancel(stream, SVC_OBJ, method_id),
+  )
+  .await;
 }
 
 async fn cancel_stream_best_effort<D: UdpDriver + 'static>(

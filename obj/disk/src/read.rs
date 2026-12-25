@@ -2,14 +2,14 @@
 
 use std::mem::take;
 
-use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, VolStore};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, VolStore};
 use crc32c_simd::crc32c;
 
 use crate::{
   catalog::CatalogEntry,
-  format::to_tier_codec,
-  seg_io::{FrameSpan, read_frame_into_buf},
-  seg_proto::FrameHeader,
+  format::{raw_expected_stored_len, to_tier_codec},
+  seg_io::{FRAME_HEADER_LEN, FrameSpan, read_frame_into_buf, read_vol_exact, seg_base_offset},
+  seg_proto::{BITROT_BLOCK_BYTES, FrameHeader},
   store::{DiskObjStore, restore_scratch},
 };
 
@@ -30,34 +30,29 @@ impl<V: VolStore> DiskObjStore<V> {
         actual: crc32c(key_slice),
       });
     }
-    if hdr.codec_kind() != entry.codec || hdr.raw_len.get() != entry.size_byte {
+    if hdr.codec_kind() != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
       return Err(ObjErr::Corrupt {
         expected: entry.size_byte as u32,
-        actual: hdr.raw_len.get() as u32,
+        actual: hdr.raw_len.get(),
       });
     }
     let slen = entry.stored_len as usize;
     let payload_end = payload_start + slen;
     if hdr.codec_kind() == CodecKind::Raw {
-      if slen as u64 != entry.size_byte {
+      let want_stored = raw_expected_stored_len(entry.size_byte, hdr.has_block_crc32c());
+      if u64::from(entry.stored_len) != want_stored {
         return Err(ObjErr::Corrupt {
-          expected: entry.size_byte as u32,
-          actual: slen as u32,
+          expected: want_stored as u32,
+          actual: entry.stored_len,
         });
       }
-      if entry.checksum.alg == ChecksumAlg::Crc32c {
-        if hdr.payload_crc32c.get() != entry.checksum.value {
-          return Err(ObjErr::Corrupt {
-            expected: entry.checksum.value,
-            actual: hdr.payload_crc32c.get(),
-          });
-        }
-      } else {
-        entry.checksum.verify(&buf[payload_start..payload_end])?;
-      }
+      let raw_len = entry.size_byte as usize;
+      entry
+        .checksum
+        .verify(&buf[payload_start..payload_start + raw_len])?;
       let (copy_start, copy_end, out_len) = match range {
         Some((r_off, r_end)) => (payload_start + r_off, payload_start + r_end, r_end - r_off),
-        None => (payload_start, payload_end, slen),
+        None => (payload_start, payload_start + raw_len, raw_len),
       };
       if range.is_some() && out_len <= 4096 {
         return Ok(Some(buf[copy_start..copy_end].to_vec()));
@@ -85,6 +80,105 @@ impl<V: VolStore> DiskObjStore<V> {
     }))
   }
 
+  async fn read_raw_bitrot_range(
+    &self,
+    key: &ObjKey,
+    entry: &CatalogEntry,
+    r_off: usize,
+    r_end: usize,
+  ) -> ObjResult<Vec<u8>> {
+    if r_off == r_end {
+      return Ok(Vec::new());
+    }
+    let raw_len = usize::try_from(entry.size_byte).map_err(|_| ObjErr::InvalidRange)?;
+    if r_end > raw_len || r_off > r_end {
+      return Err(ObjErr::InvalidRange);
+    }
+    if u64::from(entry.stored_len) != raw_expected_stored_len(entry.size_byte, true) {
+      return Err(ObjErr::Corrupt {
+        expected: raw_expected_stored_len(entry.size_byte, true) as u32,
+        actual: entry.stored_len,
+      });
+    }
+
+    let seg_id = entry.vol_id - 1;
+    let seg_bytes = self.vol_meta.borrow().seg_bytes;
+    let base = seg_base_offset(seg_id, seg_bytes)?;
+    let frame_abs = base
+      .checked_add(entry.offset)
+      .ok_or_else(|| ObjErr::Backend("frame offset overflow".into()))?;
+    let klen = usize::from(entry.key_len);
+    let hdr_key_len = (FRAME_HEADER_LEN as usize)
+      .checked_add(klen)
+      .ok_or_else(|| ObjErr::Backend("frame header length overflow".into()))?;
+
+    let hdr_and_key = read_vol_exact(&self.vol, frame_abs, hdr_key_len).await?;
+    let hdr = FrameHeader::decode(&hdr_and_key[..FRAME_HEADER_LEN as usize]).map_err(|_| {
+      ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      }
+    })?;
+    if !hdr.has_block_crc32c()
+      || hdr.codec_kind() != CodecKind::Raw
+      || hdr.key_len.get() != entry.key_len
+      || hdr.stored_len.get() != entry.stored_len
+      || u64::from(hdr.raw_len.get()) != entry.size_byte
+    {
+      return Err(ObjErr::Corrupt {
+        expected: entry.stored_len,
+        actual: hdr.stored_len.get(),
+      });
+    }
+    let key_slice = &hdr_and_key[FRAME_HEADER_LEN as usize..];
+    if key_slice != key.as_str().as_bytes() {
+      return Err(ObjErr::Corrupt {
+        expected: crc32c(key.as_str().as_bytes()),
+        actual: crc32c(key_slice),
+      });
+    }
+
+    let first_blk = r_off / BITROT_BLOCK_BYTES;
+    let last_blk = (r_end - 1) / BITROT_BLOCK_BYTES;
+    let blk_start = first_blk * BITROT_BLOCK_BYTES;
+    let blk_end = ((last_blk + 1) * BITROT_BLOCK_BYTES).min(raw_len);
+    let blk_cnt = last_blk - first_blk + 1;
+
+    let payload_base = frame_abs
+      .checked_add(hdr_key_len as u64)
+      .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
+    let trailer_base = payload_base
+      .checked_add(raw_len as u64)
+      .ok_or_else(|| ObjErr::Backend("trailer offset overflow".into()))?;
+
+    let blocks_buf =
+      read_vol_exact(&self.vol, payload_base + blk_start as u64, blk_end - blk_start).await?;
+    let crc_buf = read_vol_exact(&self.vol, trailer_base + (first_blk * 4) as u64, blk_cnt * 4).await?;
+
+    for b_idx in 0..blk_cnt {
+      let local_off = b_idx * BITROT_BLOCK_BYTES;
+      let local_end = (local_off + BITROT_BLOCK_BYTES).min(blocks_buf.len());
+      let crc_off = b_idx * 4;
+      let expected_crc = u32::from_le_bytes([
+        crc_buf[crc_off],
+        crc_buf[crc_off + 1],
+        crc_buf[crc_off + 2],
+        crc_buf[crc_off + 3],
+      ]);
+      let actual_crc = crc32c(&blocks_buf[local_off..local_end]);
+      if actual_crc != expected_crc {
+        return Err(ObjErr::Corrupt {
+          expected: expected_crc,
+          actual: actual_crc,
+        });
+      }
+    }
+
+    let slice_start = r_off - blk_start;
+    let slice_end = r_end - blk_start;
+    Ok(blocks_buf[slice_start..slice_end].to_vec())
+  }
+
   pub(crate) async fn read_entry_slice(
     &self,
     key: &ObjKey,
@@ -96,6 +190,12 @@ impl<V: VolStore> DiskObjStore<V> {
         expected: 1,
         actual: 0,
       });
+    }
+    if let Some((r_off, r_end)) = range
+      && entry.codec == CodecKind::Raw
+      && u64::from(entry.stored_len) > entry.size_byte
+    {
+      return self.read_raw_bitrot_range(key, entry, r_off, r_end).await;
     }
     let seg_id = entry.vol_id - 1;
     let seg_bytes = self.vol_meta.borrow().seg_bytes;

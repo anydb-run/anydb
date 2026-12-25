@@ -3,9 +3,7 @@
 use std::error;
 
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_rel::{
-  ColumnMeta, DatabaseMeta, HandleLayout, IndexMeta, TableKind, TableMeta,
-};
+use anydb_spi_rel::{ColumnMeta, DatabaseMeta, HandleLayout, IndexMeta, TableKind, TableMeta};
 use anydb_spi_type::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SchemaVer, SqlType, TableId};
 use anydb_store::KvRelEngine;
 

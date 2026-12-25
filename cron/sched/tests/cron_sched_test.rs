@@ -2331,8 +2331,7 @@ fn rv28_02_cold_upsert_before_discovery_preserves_existing_tenants() {
     assert_eq!(restarted.full_discovery_cnt(), 1);
     let due = restarted.poll_due(150, 10).await.unwrap();
     assert_eq!(restarted.full_discovery_cnt(), 1);
-    let due_pairs: Vec<(TenantId, JobId)> =
-      due.iter().map(|j| (j.tenant_id, j.job_id)).collect();
+    let due_pairs: Vec<(TenantId, JobId)> = due.iter().map(|j| (j.tenant_id, j.job_id)).collect();
     assert_eq!(
       due_pairs,
       vec![(tenant_a, job_a_due), (tenant_b, job_b_due)]
@@ -2348,8 +2347,7 @@ fn rv28_02_cold_upsert_before_discovery_preserves_existing_tenants() {
     for _ in 0..10 {
       assert_eq!(restarted.next_wake_ms().await.unwrap(), Some(101_000));
       let polled = restarted.poll_due(150, 10).await.unwrap();
-      let pairs: Vec<(TenantId, JobId)> =
-        polled.iter().map(|j| (j.tenant_id, j.job_id)).collect();
+      let pairs: Vec<(TenantId, JobId)> = polled.iter().map(|j| (j.tenant_id, j.job_id)).collect();
       assert_eq!(pairs, vec![(tenant_a, job_a_due), (tenant_b, job_b_due)]);
     }
     assert_eq!(restarted.full_discovery_cnt(), 1);

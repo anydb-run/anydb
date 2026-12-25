@@ -11,17 +11,25 @@ mod dns_read;
 mod domain;
 mod email_binding;
 mod error;
+mod folder;
 mod infra;
 mod key;
+mod keyword;
 mod mailbox;
 mod message;
+mod message_ops;
 mod model;
+mod model_folder;
 mod model_infra;
+mod model_meta;
+mod model_sync;
 mod outbox;
 mod platform;
 mod quota;
 mod reclaim;
 mod suppression;
+mod sync;
+mod thread;
 
 pub use adapter::MailEngineAdapter;
 pub use dkim::{
@@ -33,15 +41,14 @@ pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
 pub use domain::{DKIM_RETIRE_MS, cname_slug, normalize_domain};
 pub use email_binding::MailEmailBinding;
 pub use error::{Error, Result};
+pub use folder::{CreateFolderReq, RenameFolderReq};
+pub use ihash;
 pub use key::{
   attachment_object_key, blob_ref, forward_object_key, raw_object_key, worker_object_key,
 };
+pub use keyword::SetMessageKeywordReq;
 pub use mailbox::{CreateAccountReq, OutboxReq, RouteRuleReq};
-pub use outbox::{
-  ClaimOutboxReq, CompleteOutboxReq, DeadLetterOutboxReq, TransferOutboxReq, is_outbox_claimable,
-};
-pub use ihash;
-pub use message::{OutboundMessageInput, parse_mail_raw};
+pub use message::{OutboundMessageInput, ParsedInboundReq, parse_mail_raw};
 pub use model::{
   ACTION_DISCARD, ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, AccountRecord,
   AttachmentInput, AttachmentRecord, CnameBaseRecord, DIRECTION_INBOUND, DIRECTION_OUTBOUND,
@@ -55,10 +62,29 @@ pub use model::{
   SUPPRESS_COMPLAINT, SUPPRESS_HARD_BOUNCE, SUPPRESS_MANUAL, VERIFY_DEGRADED, VERIFY_PENDING,
   VERIFY_SUSPENDED, VERIFY_VERIFIED, placement_for_size,
 };
+pub use model_folder::{
+  BLOB_KIND_MAILBOX, BLOB_KIND_STAGING, DEFAULT_SYSTEM_FOLDERS, FIRST_CUSTOM_FOLDER_ID,
+  FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_JUNK, FOLDER_SENT, FOLDER_TRASH,
+  MAIL_FOLDER_SCHEMA, MSG_FLAG_ANSWERED, MSG_FLAG_DELETED, MSG_FLAG_DRAFT, MSG_FLAG_FLAGGED,
+  MSG_FLAG_JUNK, MSG_FLAG_SEEN, MailFolderRecord, SPECIAL_USE_ALL, SPECIAL_USE_ARCHIVE,
+  SPECIAL_USE_DRAFTS, SPECIAL_USE_FLAGGED, SPECIAL_USE_INBOX, SPECIAL_USE_JUNK, SPECIAL_USE_NONE,
+  SPECIAL_USE_SENT, SPECIAL_USE_TRASH,
+};
 pub use model_infra::{
   HEALTH_DEGRADED, HEALTH_DRAINING, HEALTH_OFFLINE, HEALTH_ONLINE, HostHealthRecord, HostIpRecord,
   IpPoolMemberRecord, IpPoolRecord, MAIL_ALLOC_SCHEMA, MailAllocRow, V6_ACTIVE, V6_COOLDOWN,
   V6_RETIRED, V6LeaseRecord,
+};
+pub use model_meta::{
+  MAIL_KEYWORD_DICT_SCHEMA, MAIL_MESSAGE_META_SCHEMA, MAIL_THREAD_SCHEMA, MAX_CUSTOM_KEYWORDS,
+  MailKeywordDictRecord, MailMessageMetaRecord, MailThreadRecord,
+};
+pub use model_sync::{
+  INITIAL_MOD_SEQ_FLOOR, MAIL_SYNC_STATE_SCHEMA, MAIL_VANISHED_SCHEMA, MailSyncStateRecord,
+  MailVanishedRecord,
+};
+pub use outbox::{
+  ClaimOutboxReq, CompleteOutboxReq, DeadLetterOutboxReq, TransferOutboxReq, is_outbox_claimable,
 };
 pub use platform::{
   MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas, schema_to_table_meta,
@@ -66,3 +92,5 @@ pub use platform::{
 pub use quota::{MS_PER_UTC_DAY, utc_day_bucket};
 pub use reclaim::ReclaimReport;
 pub use suppression::{SuppressRecipientReq, normalize_suppression_rcpt};
+pub use sync::{MoveMessageReq, SetMessageFlagsReq, VanishedChanges};
+pub use thread::{ParsedThreadMeta, normalize_msg_id, normalize_subject_base, parse_thread_headers};

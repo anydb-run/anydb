@@ -2,16 +2,15 @@
 
 use std::error;
 
-use anydb_base::{IndexId, TimeoutBudget, biject64, unbiject64};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, decode_adjacency,
-  encode_adjacency,
+  decode_node_layers, encode_adjacency, encode_node_layers,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
-use ihash::HashSet;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -37,7 +36,7 @@ async fn seed_mapping(
   };
   let mut handle_key = spec.base_prefix()?;
   handle_key.push(HANDLE_TAG);
-  handle_key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  handle_key.extend_from_slice(&node.to_be_bytes());
   let mut reverse_key = spec.base_prefix()?;
   reverse_key.push(REVERSE_TAG);
   reverse_key.push(space);
@@ -58,18 +57,20 @@ async fn seed_mapping(
 }
 
 #[test]
-fn biject64_scatters_nodes_without_collisions() {
-  let mut seen = HashSet::default();
-  for node in 0..10_000_u64 {
-    let key = KvHnsw::scatter(node);
-    assert_eq!(key, biject64(node));
-    assert_eq!(KvHnsw::unscatter(key), node);
-    assert_eq!(unbiject64(key), node);
-    assert!(seen.insert(key), "scatter collision on node {node}");
+fn sequential_node_keys_preserve_locality() -> TestResult {
+  let s = spec(100);
+  for node in 0..1_000_u64 {
+    let k0 = s.vector_key(node)?;
+    let k1 = s.vector_key(node + 1)?;
+    assert!(k0 < k1, "vector keys must preserve sequential node order");
+    let a0 = s.adjacency_key(node)?;
+    let a1 = s.adjacency_key(node + 1)?;
+    assert!(
+      a0 < a1,
+      "adjacency keys must preserve sequential node order"
+    );
   }
-  // Scattered keys spread a sequential identifier range instead of keeping it
-  // inside one narrow prefix, which is the whole point of the bijection.
-  assert_ne!(KvHnsw::scatter(0) >> 56, KvHnsw::scatter(1) >> 56);
+  Ok(())
 }
 
 #[test]
@@ -89,13 +90,19 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
   let raw = encode_adjacency(&unsorted);
   assert_eq!(decode_adjacency(&raw)?, vec![1, 3, 9]);
 
-  // A row without neighbors is still a valid versioned node row.
+  // A row without neighbors is still a valid merged node row.
   assert_eq!(decode_adjacency(&encode_adjacency(&[]))?, Vec::<u64>::new());
+
+  // Multi-layer encoding packs tombstone and all layers into one flat row.
+  let multi = encode_node_layers(true, &[&[3, 1], &[], &[9, 4]])?;
+  let decoded = decode_node_layers(&multi)?;
+  assert!(decoded.tombstone);
+  assert_eq!(decoded.layer_li, vec![vec![1, 3], Vec::new(), vec![4, 9]]);
   Ok(())
 }
 
 #[test]
-fn config_v4_and_state_v3_are_persisted() -> TestResult {
+fn config_v4_and_state_v4_are_persisted() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
@@ -119,7 +126,8 @@ fn config_v4_and_state_v3_are_persisted() -> TestResult {
       .get(&spec.state_key()?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
-    assert_eq!(state.first(), Some(&3), "state row must be version 3");
+    assert_eq!(state.first(), Some(&4), "state row must be version 4");
+    assert_eq!(state.len(), 30, "state row must be fixed 30 bytes");
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -192,9 +200,9 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
       .get(&spec.state_key()?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
-    let before_epoch = u64::from_be_bytes(
+    let before_epoch = u64::from_le_bytes(
       before
-        .get(5..13)
+        .get(14..22)
         .and_then(|chunk| chunk.try_into().ok())
         .ok_or(Error::CorruptEntry("short state row"))?,
     );
@@ -206,9 +214,9 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
       .get(&spec.state_key()?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
-    let after_epoch = u64::from_be_bytes(
+    let after_epoch = u64::from_le_bytes(
       after
-        .get(5..13)
+        .get(14..22)
         .and_then(|chunk| chunk.try_into().ok())
         .ok_or(Error::CorruptEntry("short state row"))?,
     );
@@ -244,14 +252,12 @@ fn merge_prunes_back_edges_in_batched_passes() -> TestResult {
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 8);
 
     for node in 0..8_u64 {
-      for level in 0..=4_u8 {
-        let Some(raw) = kv
-          .get(&spec.adjacency_key(level, node)?, None, None)
-          .await?
-        else {
-          continue;
-        };
-        let neighbor_li = decode_adjacency(&raw)?;
+      let Some(raw) = kv.get(&spec.adjacency_key(node)?, None, None).await? else {
+        continue;
+      };
+      let decoded = decode_node_layers(&raw)?;
+      assert!(!decoded.tombstone);
+      for (level, neighbor_li) in decoded.layer_li.iter().enumerate() {
         let degree = if level == 0 { 4 } else { 2 };
         assert!(
           neighbor_li.len() <= degree,

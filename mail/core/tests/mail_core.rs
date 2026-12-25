@@ -9,11 +9,12 @@ use std::net::Ipv6Addr;
 
 use anydb_mail_core::{
   AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP, DkimKeyring,
-  DnsRecordCols, Error, HostIpRecord, InboundMessageInput, MAIL_SCHEMA_LI, MailEmailBinding,
-  MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN, SCOPE_PLATFORM_DEFAULT,
-  SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN, V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED,
-  decrypt_rsa_secret, decrypt_secret, dkim_aad, encrypt_secret, placement_for_size, raw_object_key,
-  read_dns_records_for_owner, schema_to_table_meta,
+  DnsRecordCols, Error, FOLDER_INBOX, FOLDER_SENT, HostIpRecord, InboundMessageInput,
+  MAIL_SCHEMA_LI, MailEmailBinding, MailEngineAdapter, MailPlane, ObjBlobRef, ParsedInboundReq,
+  Placement, RSA_PQ_SECRET_LEN, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN,
+  V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret, decrypt_secret, dkim_aad,
+  encrypt_secret, placement_for_size, raw_object_key, read_dns_records_for_owner,
+  schema_to_table_meta,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -446,7 +447,8 @@ fn messages_and_attachments_land_in_object_store_with_exact_storage() {
       .await
       .expect("store message");
     let expected_size = (raw.len() + attachment_data.len()) as u64;
-    assert_eq!(message.total_size_byte, expected_size);
+    assert_eq!(message.raw_size_byte, raw.len() as u64);
+    assert_eq!(message.storage_size_byte, expected_size);
     assert_eq!(message.attachment_cnt, 1);
     assert_eq!(
       message.raw_blob_ref().expect("blob").placement,
@@ -478,7 +480,12 @@ fn messages_and_attachments_land_in_object_store_with_exact_storage() {
       .expect("load")
       .expect("account");
     assert_eq!(updated.storage_used_byte, expected_size);
-    assert_eq!(updated.next_uid, 2);
+    let inbox = plane
+      .get_folder(tenant_id, account.account_id, FOLDER_INBOX)
+      .await
+      .expect("inbox")
+      .expect("exists");
+    assert_eq!(inbox.next_uid, 2);
     let big_body = vec![5u8; 64 * 1024];
     let big_raw = raw_mail("big", &big_body);
     let input2 = InboundMessageInput {
@@ -588,6 +595,7 @@ fn routes_outbox_infra_and_system_table_projection() {
       v6_prefix: Some(vec![0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0]),
       v6_ptr_delegated: true,
       weight: 100,
+      warmup_started_ms: None,
       reported_ms: 40,
     };
     plane
@@ -640,6 +648,7 @@ fn routes_outbox_infra_and_system_table_projection() {
       addr_v4_raw: Some(vec![198, 51, 100, 10]),
       v6_prefix: None,
       weight: 100,
+      warmup_started_ms: None,
       enabled: true,
     };
     plane
@@ -667,14 +676,14 @@ fn routes_outbox_infra_and_system_table_projection() {
       .expect("get lease")
       .expect("lease");
     assert_eq!(loaded_lease.ipv6_addr, lease.ipv6_addr);
-    assert_eq!(MAIL_SCHEMA_LI.len(), 17);
+    assert_eq!(MAIL_SCHEMA_LI.len(), 23);
     assert!(
       plane
         .rel()
         .static_schema(sys_table_id::MAIL_CNAME_BASE)
         .is_some()
     );
-    for table_raw in 32u64..=46 {
+    for table_raw in 32u64..=52 {
       let table = TableId::new(table_raw);
       assert!(plane.rel().static_schema(table).is_some());
     }
@@ -1107,8 +1116,16 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
       .await
       .expect("get")
       .expect("exists");
-    assert_eq!(acct_after_tight.storage_used_byte, winner.total_size_byte);
-    assert_eq!(acct_after_tight.next_uid, 2);
+    assert_eq!(acct_after_tight.storage_used_byte, winner.storage_size_byte);
+    assert_eq!(
+      plane
+        .get_folder(tid, acct_tight.account_id, FOLDER_INBOX)
+        .await
+        .expect("inbox")
+        .expect("exists")
+        .next_uid,
+      2
+    );
 
     // 2. Concurrent outbound when quota is sufficient -> distinct UIDs and exact sum usage.
     let acct_wide = plane
@@ -1167,7 +1184,15 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
       acct_after_wide.storage_used_byte,
       (raw1.len() + raw2.len()) as u64
     );
-    assert_eq!(acct_after_wide.next_uid, 3);
+    assert_eq!(
+      plane
+        .get_folder(tid, acct_wide.account_id, FOLDER_SENT)
+        .await
+        .expect("sent")
+        .expect("exists")
+        .next_uid,
+      3
+    );
 
     // 3. Delete commit failure preserves message + quota; retry deducts once; attachment scan is narrow.
     let att_data1 = vec![0x11u8; 512];
@@ -1307,7 +1332,7 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
         .expect("get")
         .expect("exists")
         .storage_used_byte,
-      before_del_used - msg_a.total_size_byte
+      before_del_used - msg_a.storage_size_byte
     );
 
     // Restore att_b and verify msg_b's attachment is intact.
@@ -1919,5 +1944,39 @@ fn ml26_suppression_normalization_enforcement_and_unsuppress() {
       )
       .await
       .expect("send succeeds after unsuppress");
+
+    // ML13 single-pass parsed reuse stores multiple local recipients cleanly without re-parsing.
+    let parsed_once = anydb_mail_core::parse_mail_raw(&raw).expect("parse once");
+    let rcpt_pair = vec!["a1@sup.example".to_owned(), "a2@sup.example".to_owned()];
+    let inbound_input = InboundMessageInput {
+      bucket_resource_id: 1,
+      envelope_from: "ext@remote.org",
+      envelope_to_li: &rcpt_pair,
+      rfc_message_id: "<s2@sup.example>",
+      subject: "s2",
+      snippet: "body",
+      auth_result_mask: 0,
+      raw_eml: &raw,
+      now_ms: 140,
+    };
+    let stored1 = plane
+      .store_inbound_message_parsed_with(
+        tid,
+        acct1.account_id,
+        &ParsedInboundReq::inbox(&inbound_input, &parsed_once, &[]),
+        |_, _| Ok::<(), Error>(()),
+      )
+      .await
+      .expect("parsed reuse 1");
+    let stored2 = plane
+      .store_inbound_message_parsed_with(
+        tid,
+        acct2.account_id,
+        &ParsedInboundReq::inbox(&inbound_input, &parsed_once, &[]),
+        |_, _| Ok::<(), Error>(()),
+      )
+      .await
+      .expect("parsed reuse 2");
+    assert_ne!(stored1.message_id, stored2.message_id);
   });
 }

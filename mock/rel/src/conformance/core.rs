@@ -394,4 +394,3 @@ pub async fn verify_rel_cdc<C: RelCdc>(
   }
   Ok(())
 }
-

@@ -31,7 +31,10 @@ fn default_is_documented_value() {
     "127.0.0.1:5432"
   );
   assert_eq!(cfg.admin_listen.to_string(), "127.0.0.1:9100");
-  assert_eq!(cfg.engine.worker_core_cnt, config::default_worker_core_cnt());
+  assert_eq!(
+    cfg.engine.worker_core_cnt,
+    config::default_worker_core_cnt()
+  );
   assert!(!cfg.node.s3_enabled);
   assert_eq!(
     cfg.engine_cfg(EngineId::PG).expect("pg").enabled,

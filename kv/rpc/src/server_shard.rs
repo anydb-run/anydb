@@ -82,7 +82,10 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
 
   /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
   pub fn new(mgr: Rc<ShardMgr<O, D>>) -> Self {
-    Self::from_clock(mgr, HlcClock::system(DEFAULT_MAX_DRIFT_MS).ok().map(Rc::new))
+    Self::from_clock(
+      mgr,
+      HlcClock::system(DEFAULT_MAX_DRIFT_MS).ok().map(Rc::new),
+    )
   }
 }
 

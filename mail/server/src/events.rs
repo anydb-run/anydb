@@ -5,8 +5,31 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{EventInput, TriggerCtx};
 use anydb_spi_type::{EngineId, TenantId};
+use mail_auth_core::ArcChainStatus;
 
 use crate::error::Result;
+
+/// Encoded [`MailEventPayload::arc_status`] value when no ARC chain is present.
+pub const ARC_STATUS_NONE: u8 = 0;
+/// Encoded [`MailEventPayload::arc_status`] value when the ARC chain passed validation.
+pub const ARC_STATUS_PASS: u8 = 1;
+/// Encoded [`MailEventPayload::arc_status`] value when the ARC chain failed validation.
+pub const ARC_STATUS_FAIL: u8 = 2;
+/// Encoded [`MailEventPayload::arc_status`] value when ARC validation hit a transient DNS error.
+pub const ARC_STATUS_TEMP_ERR: u8 = 3;
+
+/// Encodes [`ArcChainStatus`] and `arc_temp_err` into a compact event payload status byte (`ML21`).
+#[must_use]
+pub const fn encode_arc_status(status: ArcChainStatus, arc_temp_err: bool) -> u8 {
+  if arc_temp_err {
+    return ARC_STATUS_TEMP_ERR;
+  }
+  match status {
+    ArcChainStatus::None => ARC_STATUS_NONE,
+    ArcChainStatus::Pass => ARC_STATUS_PASS,
+    ArcChainStatus::Fail => ARC_STATUS_FAIL,
+  }
+}
 
 /// Compact binary event payload attached to mail path triggers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
@@ -25,6 +48,10 @@ pub struct MailEventPayload {
   pub trace_id: u64,
   /// Causal hop depth.
   pub hop_depth: u8,
+  /// Inbound SPF/DKIM/DMARC/ARC pass bitmask (`ML21`).
+  pub auth_result_mask: u16,
+  /// Encoded RFC 8617 ARC validation status (`ARC_STATUS_*`, `ML21`).
+  pub arc_status: u8,
 }
 
 /// Default zero-cost emitter used when trigger rules are disabled.

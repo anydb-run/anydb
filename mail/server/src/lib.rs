@@ -9,6 +9,7 @@ mod authcheck;
 mod cert;
 mod config;
 mod deliver;
+mod dispatch;
 mod dsn;
 mod error;
 mod events;
@@ -16,10 +17,11 @@ mod forward;
 mod module;
 mod outbound;
 mod route;
+mod spool;
 mod util;
 
 use std::{
-  cell::Cell,
+  cell::RefCell,
   net::{IpAddr, SocketAddr},
   rc::Rc,
   result::Result as StdResult,
@@ -28,10 +30,13 @@ use std::{
 use anydb_mail_core as mail_core;
 use anydb_mail_core::{MailPlane, OutboxRecord, VERIFY_VERIFIED};
 use anydb_spi_kv::KvStore;
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
-pub use arf::{ArfReport, INLINE_SPOOL_CAP_BYTE, MemBudget, MemReservation, parse_arf_feedback};
+pub use arf::{
+  ArfReport, INLINE_SPOOL_CAP_BYTE, MAX_ARF_RCPTS_PER_MSG, MemBudget, MemReservation,
+  parse_arf_feedback,
+};
 pub use auth::{
   AUTH_FAIL_BACKOFF_MS, AUTH_FAIL_LIMIT, AUTH_IP_FAIL_LIMIT, AUTH_SCRATCH_BLOCK_CNT,
   AUTH_SCRATCH_BYTE, AuthState, AuthStats, MailPrincipal,
@@ -41,25 +46,30 @@ pub use authcheck::DnsAuthVerifier;
 pub use authcheck::{
   AUTH_MASK_ARC_PASS, AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr,
   AuthDnsSpi, AuthReport, InboundAuthInput, InboundAuthSpi, LocalAuthVerifier,
+  MAX_DKIM_KEY_QUERIES, MAX_DKIM_SIG_EVALS,
 };
 pub use cert::MailCertStore;
 pub use config::{MailServerConfig, load_server_config, parse_server_config};
-pub use deliver::{
-  DeliverMode, DeliverTx, FLAG_DMARC_QUARANTINE, FOLDER_JUNK_QUARANTINE, InboundTxReq,
-  SubmitTxReq,
-};
+pub use deliver::{FLAG_DMARC_QUARANTINE, FOLDER_JUNK_QUARANTINE};
+#[cfg(feature = "send")]
+pub use dispatch::OutboxSendResultsReq;
+pub use dispatch::{OutboxAttemptCompleteReq, OutboxDispatchOutcome, OutboxTickOutcome};
 pub use dsn::{
   DsnBuildReq, DsnOutcome, OutboxFailureReq, build_rfc3464_dsn, process_outbox_failure,
 };
 pub use error::{Error, Result};
-pub use events::{MailEventPayload, NoopEventEmitter};
+pub use events::{
+  ARC_STATUS_FAIL, ARC_STATUS_NONE, ARC_STATUS_PASS, ARC_STATUS_TEMP_ERR, MailEventPayload,
+  NoopEventEmitter, encode_arc_status,
+};
 pub use mail_auth_core::SrsCodec;
 pub use mail_core::MailEmailBinding;
 pub use module::MailServerModule;
 #[cfg(feature = "send")]
 pub use outbound::dkim_material_for;
-pub use outbound::{MailSourcePicker, SmtpBounceReportReq, helo_for_source};
+pub use outbound::{MailSourcePicker, SmtpBounceReportReq, SrcIpBounceReq, helo_for_source};
 pub use route::{MailRouteCtx, RouteAction, RouteOutcome, SRS_MAX_AGE_DAYS};
+pub use spool::{DeliverMode, DeliverTx, InboundTxReq, SubmitTxReq};
 
 /// Terminal outbox failure notification handled by [`MailServer::handle_outbox_failure`].
 #[derive(Debug, Clone)]
@@ -96,7 +106,7 @@ pub struct MailServer<
   pub(crate) cert: MailCertStore,
   pub(crate) mem_budget: MemBudget,
   pub(crate) srs: Option<SrsCodec>,
-  pub(crate) spool_seq: Cell<u64>,
+  pub(crate) orphan_spool_keys: Rc<RefCell<Vec<ObjKey>>>,
   pub(crate) bucket_resource_id: u64,
 }
 
@@ -145,7 +155,7 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       cert,
       mem_budget,
       srs,
-      spool_seq: Cell::new(0),
+      orphan_spool_keys: Rc::new(RefCell::new(Vec::new())),
       bucket_resource_id: 1,
     }
   }
@@ -171,7 +181,7 @@ where
       cert: self.cert,
       mem_budget: self.mem_budget,
       srs: self.srs,
-      spool_seq: self.spool_seq,
+      orphan_spool_keys: self.orphan_spool_keys,
       bucket_resource_id: self.bucket_resource_id,
     }
   }
@@ -189,7 +199,7 @@ where
       cert: self.cert,
       mem_budget: self.mem_budget,
       srs: self.srs,
-      spool_seq: self.spool_seq,
+      orphan_spool_keys: self.orphan_spool_keys,
       bucket_resource_id: self.bucket_resource_id,
     }
   }
@@ -344,12 +354,12 @@ where
     helo_for_source(src_ip, sender_domain, &self.cfg.hostname)
   }
 
-  /// Returns active DKIM signing material for a sender domain.
+  /// Returns all active DKIM signing materials for a sender domain (`ML20`).
   #[cfg(feature = "send")]
   pub async fn outbound_dkim_key(
     &self,
     sender_domain: &str,
-  ) -> Result<Option<hio_smtp::DkimSignMaterial>> {
+  ) -> Result<Vec<hio_smtp::DkimSignMaterial>> {
     dkim_material_for(&self.plane, sender_domain).await
   }
 
@@ -485,8 +495,25 @@ where
     }))
   }
 
+  #[cfg(feature = "send")]
+  async fn check_submit_sender(
+    &self,
+    _peer: SocketAddr,
+    _ehlo: &str,
+    principal: &Self::Principal,
+    sender: &str,
+  ) -> StdResult<hio_smtp::EnvelopeVerdict, Self::Err> {
+    if self.verify_submit_sender_addr(principal, sender).await.is_err() {
+      return Ok(hio_smtp::EnvelopeVerdict::PermFail {
+        code: 553,
+        msg: "5.7.1 Sender address not owned by authenticated user".to_owned(),
+      });
+    }
+    Ok(hio_smtp::EnvelopeVerdict::Accept)
+  }
+
   async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> StdResult<(), Self::Err> {
-    self.append_chunk(tx, chunk)
+    self.append_chunk_async(tx, chunk).await
   }
 
   async fn commit(&self, tx: Self::Tx) -> StdResult<hio_smtp::DeliverReply, Self::Err> {
@@ -495,7 +522,26 @@ where
   }
 
   async fn abort(&self, tx: Self::Tx) {
-    self.abort_tx(tx);
+    self.abort_tx_async(tx).await;
+  }
+
+  fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
+    match err {
+      Error::PermissionDenied => (550, "5.7.1 sender or identity policy denied".to_owned()),
+      Error::DmarcRejected => (550, "5.7.1 rejected by DMARC policy".to_owned()),
+      Error::LoopDepthExceeded | Error::Mail(mail_core::Error::LoopDepthExceeded) => {
+        (550, "5.4.6 routing loop or hop depth exceeded".to_owned())
+      }
+      Error::TooLarge => (552, "5.3.4 message exceeds size or buffer limit".to_owned()),
+      Error::QuotaExceeded | Error::Mail(mail_core::Error::QuotaExceeded) => {
+        (550, "5.7.1 daily send or storage quota exceeded".to_owned())
+      }
+      Error::Suppressed | Error::Mail(mail_core::Error::Suppressed) => {
+        (550, "5.1.1 recipient address suppressed".to_owned())
+      }
+      Error::TempError(reason) => (451, format!("4.3.0 {reason}")),
+      other => (451, format!("4.3.0 {other}")),
+    }
   }
 }
 
@@ -521,7 +567,7 @@ where
   async fn dkim_key(
     &self,
     sender_domain: &str,
-  ) -> StdResult<Option<hio_smtp::DkimSignMaterial>, Self::Err> {
+  ) -> StdResult<Vec<hio_smtp::DkimSignMaterial>, Self::Err> {
     self.outbound_dkim_key(sender_domain).await
   }
 }

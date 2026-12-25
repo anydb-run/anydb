@@ -17,8 +17,10 @@ use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hlc_clock::HlcTs;
 use ihash::HashMap;
 
-use super::super::{node_kv::CoreLeaseCmd, node_topo::NodeTopoCoord, obj_adapter::NodeObjStore};
-use super::auth::KvMeshCmd;
+use super::{
+  super::{node_kv::CoreLeaseCmd, node_topo::NodeTopoCoord, obj_adapter::NodeObjStore},
+  auth::KvMeshCmd,
+};
 
 pub(super) type CoreKvRes<T> = CoreResult<T, KvRpcErr>;
 pub(super) type KvReply<T> = MAsyncTx<mpmc::One<CoreKvRes<T>>>;
@@ -322,7 +324,7 @@ impl NodeCoreKvDispatch {
       .await
       .ok_or(KvRpcErr::NotHeld(shard))?;
     if matches!(res, Err(KvRpcErr::NotHeld(_))) {
-      self.on_local_not_held(shard).await;
+      self.remote_core_cache.borrow_mut().remove(&shard.0);
     }
     res
   }
@@ -332,29 +334,24 @@ impl NodeCoreKvDispatch {
     if self.mgr.lease(shard).is_none() {
       let _ = send_stop_aware(
         &self.mesh_tx,
-        KvMeshCmd::RemoveShard { shard_id: shard.0 },
+        KvMeshCmd::RemoveShardIfCore {
+          shard_id: shard.0,
+          core_idx: self.local_core,
+        },
         &self.mesh_stopped_rx,
       )
       .await;
-      if let Ok(Some((owner, _))) = self.topo.shard_owner(shard).await
-        && owner == self.self_node
-      {
-        let _ = self.resolve_or_acquire_core(shard).await;
-      }
     }
   }
 }
 
 macro_rules! dispatch_kv_op {
   ($self:ident, $shard:expr, $local_call:expr, $tx_li:expr, $make_cmd:expr) => {{
-    if $self.mgr.lease($shard).is_some() {
-      let res = $local_call.await;
-      if matches!(res, Err(KvRpcErr::NotHeld(_))) {
-        $self.on_local_not_held($shard).await;
-      }
-      return res;
-    }
-    let core = $self.target_core($shard).await?;
+    let core = if $self.mgr.lease($shard).is_some() {
+      $self.local_core
+    } else {
+      $self.target_core($shard).await?
+    };
     if core == $self.local_core {
       let res = $local_call.await;
       if matches!(res, Err(KvRpcErr::NotHeld(_))) {
@@ -396,7 +393,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.put(shard, epoch, key.clone(), val.clone()),
+      self.local_store.put(shard, epoch, key, val),
       &self.kv_tx_li,
       |reply| CoreKvCmd::Put {
         shard,
@@ -411,7 +408,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.delete(shard, epoch, key.clone()),
+      self.local_store.delete(shard, epoch, key),
       &self.kv_tx_li,
       |reply| CoreKvCmd::Delete {
         shard,
@@ -449,7 +446,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_prepare(shard, epoch, req.clone()),
+      self.local_store.txn_prepare(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnPrepare {
         shard,
@@ -468,7 +465,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_commit(shard, epoch, req.clone()),
+      self.local_store.txn_commit(shard, epoch, req),
       &self.kv_rel_tx_li,
       |reply| CoreRelCmd::Commit {
         shard,
@@ -487,7 +484,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_abort(shard, epoch, req.clone()),
+      self.local_store.txn_abort(shard, epoch, req),
       &self.kv_rel_tx_li,
       |reply| CoreRelCmd::Abort {
         shard,
@@ -506,7 +503,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_status(shard, epoch, req.clone()),
+      self.local_store.txn_status(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnStatus {
         shard,
@@ -525,7 +522,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_unlock(shard, epoch, req.clone()),
+      self.local_store.txn_unlock(shard, epoch, req),
       &self.kv_rel_tx_li,
       |reply| CoreRelCmd::Unlock {
         shard,
@@ -544,7 +541,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_get(shard, epoch, req.clone()),
+      self.local_store.txn_get(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnGet {
         shard,
@@ -566,7 +563,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
       shard,
       self
         .local_store
-        .txn_single_commit(shard, epoch, req.clone(), commit_ts),
+        .txn_single_commit(shard, epoch, req, commit_ts),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnSingleCommit {
         shard,
@@ -586,7 +583,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_scan(shard, epoch, req.clone()),
+      self.local_store.txn_scan(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnScan {
         shard,
@@ -606,9 +603,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self
-        .local_store
-        .txn_lock(shard, epoch, req.clone(), deadline),
+      self.local_store.txn_lock(shard, epoch, req, deadline),
       &self.kv_lock_tx_li,
       |reply| CoreKvCmd::TxnLock {
         shard,
@@ -628,7 +623,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_unlock_pess(shard, epoch, req.clone()),
+      self.local_store.txn_unlock_pess(shard, epoch, req),
       &self.kv_rel_tx_li,
       |reply| CoreRelCmd::UnlockPess {
         shard,
@@ -647,7 +642,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.txn_delete_range(shard, epoch, req.clone()),
+      self.local_store.txn_delete_range(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::TxnDeleteRange {
         shard,
@@ -666,7 +661,7 @@ impl KvLocalStore for NodeCoreKvDispatch {
     dispatch_kv_op!(
       self,
       shard,
-      self.local_store.poll_cdc(shard, epoch, req.clone()),
+      self.local_store.poll_cdc(shard, epoch, req),
       &self.kv_tx_li,
       |reply| CoreKvCmd::PollCdc {
         shard,
@@ -677,4 +672,3 @@ impl KvLocalStore for NodeCoreKvDispatch {
     )
   }
 }
-

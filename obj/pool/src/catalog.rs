@@ -8,20 +8,31 @@ use icode::{Decode, Encode};
 
 use crate::{
   error::{PoolErr, PoolResult},
-  types::{ChunkMeta, ObjLocator, PoolState},
+  types::{ChunkMeta, ObjLocator, POOL_ALG_EC_SIMD, PoolState},
 };
 
 const TOPO_MAGIC: [u8; 4] = *b"PTOP";
-const TOPO_VERSION: u16 = 1;
+const TOPO_VERSION_V1: u16 = 1;
+const TOPO_VERSION: u16 = 2;
 const OBJ_MAGIC: [u8; 4] = *b"POBJ";
 const OBJ_VERSION_V1: u16 = 1;
 const OBJ_VERSION_V2: u16 = 2;
+const OBJ_VERSION_V3: u16 = 3;
+const OBJ_VERSION_V4: u16 = 4;
+const STATS_MAGIC: [u8; 4] = *b"PSTA";
+const STATS_VERSION: u16 = 1;
+const KNOWN_STRIPE_FLAGS: u8 = 0;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
+const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 
 pub(crate) fn topo_head_key() -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(HEAD_KEY)?)
+}
+
+pub(crate) fn stats_aux_key() -> PoolResult<ObjKey> {
+  Ok(ObjKey::parse(STATS_AUX_KEY)?)
 }
 
 pub(crate) fn topo_gen_key(cluster_gen: u64) -> PoolResult<ObjKey> {
@@ -147,6 +158,20 @@ struct EncodedTopo {
   pools: Vec<EncodedPoolMeta>,
 }
 
+#[derive(Encode, Decode)]
+struct EncodedPoolMetaV2 {
+  base: EncodedPoolMeta,
+  alg_id: u8,
+  incompat_flags: u32,
+}
+
+#[derive(Encode, Decode)]
+struct EncodedTopoV2 {
+  cluster_gen: u64,
+  max_ec_width: u16,
+  pools: Vec<EncodedPoolMetaV2>,
+}
+
 /// Persisted erasure set endpoint descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedSetMeta {
@@ -162,6 +187,8 @@ pub(crate) struct PersistedPoolMeta {
   pub(crate) weight: u32,
   pub(crate) state: PoolState,
   pub(crate) tier: Box<str>,
+  pub(crate) alg_id: u8,
+  pub(crate) incompat_flags: u32,
   pub(crate) sets: Vec<PersistedSetMeta>,
 }
 
@@ -175,48 +202,116 @@ pub(crate) struct PersistedTopo {
 
 impl PersistedTopo {
   pub(crate) fn encode(&self) -> Vec<u8> {
-    let wire = EncodedTopo {
+    let hdr_alg_id = self
+      .pools
+      .iter()
+      .map(|p| p.alg_id)
+      .find(|&a| a != POOL_ALG_EC_SIMD)
+      .unwrap_or(POOL_ALG_EC_SIMD);
+    let hdr_incompat = self
+      .pools
+      .iter()
+      .fold(0_u32, |acc, p| acc | p.incompat_flags);
+    let wire = EncodedTopoV2 {
       cluster_gen: self.cluster_gen,
       max_ec_width: self.max_ec_width,
       pools: self
         .pools
         .iter()
-        .map(|p| EncodedPoolMeta {
-          pool_id: p.pool_id.0,
-          data_cnt: p.profile.data_cnt,
-          parity_cnt: p.profile.parity_cnt,
-          stripe_byte: p.profile.stripe_byte,
-          weight: p.weight,
-          state: p.state.tag(),
-          tier: p.tier.to_string(),
-          sets: p
-            .sets
-            .iter()
-            .map(|s| EncodedSetMeta {
-              set_id: s.set_id.0,
-              endpoints: s.endpoints.iter().map(ToString::to_string).collect(),
-            })
-            .collect(),
+        .map(|p| EncodedPoolMetaV2 {
+          base: EncodedPoolMeta {
+            pool_id: p.pool_id.0,
+            data_cnt: p.profile.data_cnt,
+            parity_cnt: p.profile.parity_cnt,
+            stripe_byte: p.profile.stripe_byte,
+            weight: p.weight,
+            state: p.state.tag(),
+            tier: p.tier.to_string(),
+            sets: p
+              .sets
+              .iter()
+              .map(|s| EncodedSetMeta {
+                set_id: s.set_id.0,
+                endpoints: s.endpoints.iter().map(ToString::to_string).collect(),
+              })
+              .collect(),
+          },
+          alg_id: p.alg_id,
+          incompat_flags: p.incompat_flags,
         })
         .collect(),
     };
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&TOPO_MAGIC);
     out.extend_from_slice(&TOPO_VERSION.to_le_bytes());
+    out.push(hdr_alg_id);
+    out.extend_from_slice(&hdr_incompat.to_le_bytes());
     out.extend_from_slice(&icode::encode(&wire));
     finish_frame(out)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, TOPO_MAGIC, TOPO_VERSION)?;
-    let wire: EncodedTopo = icode::decode(body).map_err(|_| {
-      PoolErr::Obj(ObjErr::Corrupt {
-        expected: 1,
-        actual: 0,
-      })
-    })?;
-    let mut pools = Vec::with_capacity(wire.pools.len());
-    for p in wire.pools {
+    let (ver, body) = verify_frame_any_version(raw, TOPO_MAGIC)?;
+    let (cluster_gen, max_ec_width, raw_pools): (u64, u16, Vec<EncodedPoolMetaV2>) =
+      if ver == TOPO_VERSION {
+        if body.len() < 5 {
+          return Err(PoolErr::Obj(ObjErr::Corrupt {
+            expected: 5,
+            actual: body.len() as u32,
+          }));
+        }
+        let hdr_alg = body[0];
+        let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
+          return Err(PoolErr::Obj(ObjErr::Protocol(
+            format!(
+              "unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}"
+            )
+            .into(),
+          )));
+        }
+        let wire: EncodedTopoV2 = icode::decode(&body[5..]).map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: u32::from(TOPO_VERSION),
+            actual: 0,
+          })
+        })?;
+        (wire.cluster_gen, wire.max_ec_width, wire.pools)
+      } else if ver == TOPO_VERSION_V1 {
+        let wire: EncodedTopo = icode::decode(body).map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: u32::from(TOPO_VERSION_V1),
+            actual: 0,
+          })
+        })?;
+        let upgraded = wire
+          .pools
+          .into_iter()
+          .map(|base| EncodedPoolMetaV2 {
+            base,
+            alg_id: POOL_ALG_EC_SIMD,
+            incompat_flags: 0,
+          })
+          .collect();
+        (wire.cluster_gen, wire.max_ec_width, upgraded)
+      } else {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(TOPO_VERSION),
+          actual: u32::from(ver),
+        }));
+      };
+    let mut pools = Vec::with_capacity(raw_pools.len());
+    for p2 in raw_pools {
+      if p2.incompat_flags != 0 || p2.alg_id != POOL_ALG_EC_SIMD {
+        return Err(PoolErr::Obj(ObjErr::Protocol(
+          format!(
+            "unsupported pool alg_id={} incompat_flags={:#x}",
+            p2.alg_id, p2.incompat_flags
+          )
+          .into(),
+        )));
+      }
+      let p = p2.base;
       let state = PoolState::from_tag(p.state)?;
       let sets = p
         .sets
@@ -240,12 +335,14 @@ impl PersistedTopo {
         weight: p.weight,
         state,
         tier: p.tier.into_boxed_str(),
+        alg_id: p2.alg_id,
+        incompat_flags: p2.incompat_flags,
         sets,
       });
     }
     Ok(Self {
-      cluster_gen: wire.cluster_gen,
-      max_ec_width: wire.max_ec_width,
+      cluster_gen,
+      max_ec_width,
       pools,
     })
   }
@@ -300,20 +397,41 @@ struct EncodedObjEntry {
   chunks: Vec<EncodedChunkRow>,
 }
 
+#[derive(Encode, Decode)]
+struct EncodedObjEntryV3 {
+  base: EncodedObjEntry,
+  pack_needle_bytes: u64,
+}
+
+#[derive(Encode, Decode)]
+struct EncodedObjEntryV4 {
+  base: EncodedObjEntry,
+  pack_needle_bytes: Option<u64>,
+  alg_id: u8,
+  incompat_flags: u32,
+  stripe_flags: u8,
+  inline_data: Option<Vec<u8>>,
+}
+
 /// Persisted object locator + per-chunk pipeline metadata committed at a specific version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedObjEntry {
   pub(crate) kind: EntryKind,
   pub(crate) loc: ObjLocator,
   pub(crate) chunks: Vec<ChunkMeta>,
+  pub(crate) pack_needle_bytes: Option<u64>,
+  pub(crate) alg_id: u8,
+  pub(crate) incompat_flags: u32,
+  pub(crate) stripe_flags: u8,
+  pub(crate) inline_data: Option<Vec<u8>>,
 }
 
 impl PersistedObjEntry {
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  fn to_wire(&self) -> EncodedObjEntry {
     let flags = (self.loc.codec.tag() & 0x03)
       | ((self.loc.stream_class.tag() & 0x03) << 2)
       | (u8::from(self.loc.high_entropy_hint) << 4);
-    let wire = EncodedObjEntry {
+    EncodedObjEntry {
       kind: self.kind as u8,
       data_cnt: self.loc.profile.data_cnt,
       parity_cnt: self.loc.profile.parity_cnt,
@@ -340,28 +458,108 @@ impl PersistedObjEntry {
           dict_id: c.dict_id,
         })
         .collect(),
-    };
+    }
+  }
+
+  pub(crate) fn encode(&self) -> Vec<u8> {
+    let wire = self.to_wire();
     let mut out = Vec::with_capacity(96);
     out.extend_from_slice(&OBJ_MAGIC);
-    out.extend_from_slice(&OBJ_VERSION_V2.to_le_bytes());
-    out.extend_from_slice(&icode::encode(&wire));
+    out.extend_from_slice(&OBJ_VERSION_V4.to_le_bytes());
+    out.push(self.alg_id);
+    out.extend_from_slice(&self.incompat_flags.to_le_bytes());
+    out.push(self.stripe_flags);
+    let v4 = EncodedObjEntryV4 {
+      base: wire,
+      pack_needle_bytes: self.pack_needle_bytes,
+      alg_id: self.alg_id,
+      incompat_flags: self.incompat_flags,
+      stripe_flags: self.stripe_flags,
+      inline_data: self.inline_data.clone(),
+    };
+    out.extend_from_slice(&icode::encode(&v4));
     finish_frame(out)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
     let (ver, body) = verify_frame_any_version(raw, OBJ_MAGIC)?;
-    if ver != OBJ_VERSION_V1 && ver != OBJ_VERSION_V2 {
+    if !(OBJ_VERSION_V1..=OBJ_VERSION_V4).contains(&ver) {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(OBJ_VERSION_V2),
+        expected: u32::from(OBJ_VERSION_V4),
         actual: u32::from(ver),
       }));
     }
-    let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
-      PoolErr::Obj(ObjErr::Corrupt {
-        expected: 2,
-        actual: 0,
-      })
-    })?;
+    let (wire, pack_needle_bytes, alg_id, incompat_flags, stripe_flags, inline_data) =
+      if ver == OBJ_VERSION_V4 {
+        if body.len() < 6 {
+          return Err(PoolErr::Obj(ObjErr::Corrupt {
+            expected: 6,
+            actual: body.len() as u32,
+          }));
+        }
+        let hdr_alg = body[0];
+        let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        let hdr_stripe_flags = body[5];
+        if hdr_incompat != 0
+          || hdr_alg != POOL_ALG_EC_SIMD
+          || (hdr_stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
+        {
+          return Err(PoolErr::Obj(ObjErr::Protocol(
+            format!(
+              "unsupported pool entry alg_id={hdr_alg} incompat_flags={hdr_incompat:#x} stripe_flags={hdr_stripe_flags:#x}"
+            )
+            .into(),
+          )));
+        }
+        let v4: EncodedObjEntryV4 = icode::decode(&body[6..]).map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: 4,
+            actual: 0,
+          })
+        })?;
+        (
+          v4.base,
+          v4.pack_needle_bytes,
+          v4.alg_id,
+          v4.incompat_flags,
+          v4.stripe_flags,
+          v4.inline_data,
+        )
+      } else if ver == OBJ_VERSION_V3 {
+        let v3: EncodedObjEntryV3 = icode::decode(body).map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: 3,
+            actual: 0,
+          })
+        })?;
+        (
+          v3.base,
+          Some(v3.pack_needle_bytes),
+          POOL_ALG_EC_SIMD,
+          0,
+          0,
+          None,
+        )
+      } else {
+        let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: 2,
+            actual: 0,
+          })
+        })?;
+        (wire, None, POOL_ALG_EC_SIMD, 0, 0, None)
+      };
+    if incompat_flags != 0
+      || alg_id != POOL_ALG_EC_SIMD
+      || (stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
+    {
+      return Err(PoolErr::Obj(ObjErr::Protocol(
+        format!(
+          "unsupported pool entry alg_id={alg_id} incompat_flags={incompat_flags:#x} stripe_flags={stripe_flags:#x}"
+        )
+        .into(),
+      )));
+    }
     let kind = EntryKind::from_tag(wire.kind)?;
     let alg = ChecksumAlg::from_tag(wire.checksum_alg)?;
     let codec = CodecKind::from_tag(wire.flags & 0x03).ok_or(PoolErr::Obj(ObjErr::Corrupt {
@@ -375,7 +573,7 @@ impl PersistedObjEntry {
       }))?;
     let high_entropy_hint = (wire.flags & 0x10) != 0;
     let mut chunks = Vec::with_capacity(wire.chunks.len());
-    if ver == OBJ_VERSION_V2 {
+    if ver >= OBJ_VERSION_V2 {
       for row in wire.chunks {
         let chunk_codec = CodecKind::from_tag(row.codec).ok_or(PoolErr::Obj(ObjErr::Corrupt {
           expected: 0,
@@ -413,6 +611,39 @@ impl PersistedObjEntry {
         stream_class,
       },
       chunks,
+      pack_needle_bytes,
+      alg_id,
+      incompat_flags,
+      stripe_flags,
+      inline_data,
+    })
+  }
+}
+
+/// Persisted auxiliary telemetry deltas (`pack_dead_reported_bytes`, `dedup_*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct PersistedAuxStats {
+  pub(crate) pack_dead_reported_bytes: u64,
+  pub(crate) dedup_logical_bytes: u64,
+  pub(crate) dedup_unique_bytes: u64,
+}
+
+impl PersistedAuxStats {
+  pub(crate) fn encode(&self) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&STATS_MAGIC);
+    out.extend_from_slice(&STATS_VERSION.to_le_bytes());
+    out.extend_from_slice(&icode::encode(self));
+    finish_frame(out)
+  }
+
+  pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
+    let body = verify_frame(raw, STATS_MAGIC, STATS_VERSION)?;
+    icode::decode(body).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      })
     })
   }
 }

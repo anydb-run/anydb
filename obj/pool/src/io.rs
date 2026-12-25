@@ -1,11 +1,9 @@
 //! Compress -> CRC32C -> EC pipeline writes, per-key CAS lock, and metadata helpers.
 
-use core::ops::Range;
 use std::time::{Duration, Instant};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
-  StreamClass,
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
@@ -17,16 +15,17 @@ use crate::{
   cluster::{DriveSnapshot, PoolCluster, WriteTarget},
   error::{PoolErr, PoolResult},
   hedged::{WriteQuorumOutcome, join_writes_quorum_with_tail},
+  stats::EntryMetrics,
   types::{
-    ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, ObjLocator, PoolCodec, PoolState,
-    entry_storage_metrics,
+    ChunkMeta, MAX_INLINE_ITEM_BYTES, ObjLocator, POOL_ALG_EC_SIMD, PoolCodec, PoolState,
+    chunk_limit_for_profile, entry_storage_metrics,
   },
 };
 
 pub(crate) struct PreparedCasWrite<B> {
   pub(crate) epoch: Epoch,
   pub(crate) prev_logical_ver: u64,
-  pub(crate) prev_live_metrics: Option<(u64, u64, u64)>,
+  pub(crate) prev_live_metrics: Option<EntryMetrics>,
   pub(crate) ekey_match: PutMatch,
   pub(crate) target: WriteTarget,
   pub(crate) new_ver: u64,
@@ -38,7 +37,7 @@ pub(crate) struct CasCommitInput {
   pub(crate) cond: PutCond,
   pub(crate) ekey_match: PutMatch,
   pub(crate) prev_logical_ver: u64,
-  pub(crate) prev_live_metrics: Option<(u64, u64, u64)>,
+  pub(crate) prev_live_metrics: Option<EntryMetrics>,
   pub(crate) target: WriteTarget,
   pub(crate) orig_len: u64,
   pub(crate) etag: u64,
@@ -48,6 +47,8 @@ pub(crate) struct CasCommitInput {
   pub(crate) obj_codec: CodecKind,
   pub(crate) obj_high_entropy: bool,
   pub(crate) chunks: Vec<ChunkMeta>,
+  pub(crate) pack_needle_bytes: Option<u64>,
+  pub(crate) inline_data: Option<Vec<u8>>,
 }
 
 pub(crate) struct ChunkWriteReq<'a> {
@@ -71,6 +72,7 @@ pub struct PutEcOpts<'a> {
 pub(crate) struct ReadTarget<B> {
   pub(crate) loc: ObjLocator,
   pub(crate) chunks: Vec<ChunkMeta>,
+  pub(crate) inline_data: Option<Vec<u8>>,
   pub(crate) codec: PoolCodec,
   pub(crate) drive_li: DriveSnapshot<B>,
   pub(crate) fallback_li: DriveSnapshot<B>,
@@ -90,7 +92,7 @@ pub(crate) fn loc_to_meta(key: ObjKey, loc: ObjLocator) -> ObjMeta {
   }
 }
 
-fn tier_for_cond(codec: CodecKind) -> TierProfile {
+pub(crate) fn tier_for_cond(codec: CodecKind) -> TierProfile {
   match codec {
     CodecKind::Raw | CodecKind::Lz4Fast => TierProfile::Hot,
     CodecKind::MzstdFrame => TierProfile::Warm,
@@ -98,7 +100,7 @@ fn tier_for_cond(codec: CodecKind) -> TierProfile {
   }
 }
 
-fn to_tier_codec(codec: CodecKind) -> TierCodecKind {
+pub(crate) fn to_tier_codec(codec: CodecKind) -> TierCodecKind {
   match codec {
     CodecKind::Raw => TierCodecKind::Raw,
     CodecKind::Lz4Fast => TierCodecKind::Lz4Fast,
@@ -158,97 +160,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       ))
     })?;
     Ok(encoded)
-  }
-
-  pub(crate) fn decode_chunk_owned(
-    &self,
-    chunk: ChunkMeta,
-    stored: Vec<u8>,
-  ) -> PoolResult<Vec<u8>> {
-    let actual_crc = crc32c(&stored);
-    if actual_crc != chunk.stored_crc32c {
-      return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: chunk.stored_crc32c,
-        actual: actual_crc,
-      }));
-    }
-    if chunk.codec == CodecKind::Raw {
-      if stored.len() != chunk.raw_len as usize {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.raw_len,
-          actual: stored.len() as u32,
-        }));
-      }
-      return Ok(stored);
-    }
-    self.with_codec(|codec_ref| {
-      codec_ref
-        .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
-        .map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: chunk.stored_crc32c,
-            actual: 0,
-          })
-        })
-    })
-  }
-
-  pub(crate) fn decode_chunk_slice_into(
-    &self,
-    chunk: ChunkMeta,
-    stored: &[u8],
-    slice: Range<usize>,
-    dst: &mut [u8],
-    verify_stored_crc: bool,
-  ) -> PoolResult<()> {
-    if verify_stored_crc {
-      let actual_crc = crc32c(stored);
-      if actual_crc != chunk.stored_crc32c {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.stored_crc32c,
-          actual: actual_crc,
-        }));
-      }
-    }
-    if chunk.codec == CodecKind::Raw {
-      if stored.len() != chunk.raw_len as usize {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.raw_len,
-          actual: stored.len() as u32,
-        }));
-      }
-      dst.copy_from_slice(&stored[slice]);
-      return Ok(());
-    }
-    self.with_codec(|codec_ref| {
-      if slice.start == 0 && slice.end == chunk.raw_len as usize {
-        codec_ref
-          .decode_into(
-            to_tier_codec(chunk.codec),
-            stored,
-            chunk.raw_len as usize,
-            dst,
-            None,
-          )
-          .map_err(|_| {
-            PoolErr::Obj(ObjErr::Corrupt {
-              expected: chunk.stored_crc32c,
-              actual: 0,
-            })
-          })?;
-      } else {
-        let raw = codec_ref
-          .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
-          .map_err(|_| {
-            PoolErr::Obj(ObjErr::Corrupt {
-              expected: chunk.stored_crc32c,
-              actual: 0,
-            })
-          })?;
-        dst.copy_from_slice(&raw[slice]);
-      }
-      Ok(())
-    })
   }
 
   pub(crate) async fn load_latest_entry(
@@ -341,7 +252,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let quorum = usize::from(codec.profile().data_cnt);
     let (drive_li, fallback_li) =
       self.snapshot_drives_for_read(pool_idx, set_idx, Instant::now(), quorum);
-    let chunks = if entry.chunks.is_empty() {
+    let chunks = if entry.inline_data.is_some() {
+      Vec::new()
+    } else if entry.chunks.is_empty() {
       vec![ChunkMeta {
         raw_len: loc.orig_len as u32,
         stored_len: loc.orig_len as u32,
@@ -357,6 +270,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(ReadTarget {
       loc,
       chunks,
+      inline_data: entry.inline_data,
       codec,
       drive_li,
       fallback_li,
@@ -435,14 +349,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let existing = self.load_latest_entry_with_meta_ver(key).await?;
     let prev_live = existing.as_ref().filter(|(e, _)| e.kind == EntryKind::Live);
     let prev_logical_ver = prev_live.map_or(0, |(e, _)| e.loc.version);
-    let prev_live_metrics = prev_live.map(|(e, _)| {
-      let (stored, phys) = entry_storage_metrics(e.loc.profile, &e.chunks);
-      (e.loc.orig_len, stored, phys)
-    });
+    let prev_live_metrics = prev_live.map(|(e, _)| EntryMetrics::from_entry(e));
     let prev_any_ver = existing.as_ref().map_or(0, |(e, _)| e.loc.version);
 
     let ekey_match = match cond.match_cond {
-      PutMatch::Overwrite => PutMatch::Overwrite,
+      PutMatch::Overwrite => match existing {
+        Some((_, meta_ver)) => PutMatch::IfVersion(meta_ver),
+        None => PutMatch::IfAbsent,
+      },
       PutMatch::IfAbsent => match existing {
         Some((e, _)) if e.kind == EntryKind::Live => {
           return Err(PoolErr::Obj(ObjErr::AlreadyExists));
@@ -589,80 +503,185 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       high_entropy_hint: input.obj_high_entropy,
       stream_class: input.cond.stream_class,
     };
-    let (new_stored, new_phys) = entry_storage_metrics(loc.profile, &input.chunks);
+    let inline_len = input.inline_data.as_deref().map(<[u8]>::len);
+    let (new_stored, new_phys) = entry_storage_metrics(loc.profile, &input.chunks, inline_len);
     let entry = PersistedObjEntry {
       kind: EntryKind::Live,
       loc,
       chunks: input.chunks,
+      pack_needle_bytes: input.pack_needle_bytes,
+      alg_id: POOL_ALG_EC_SIMD,
+      incompat_flags: 0,
+      stripe_flags: 0,
+      inline_data: input.inline_data,
     };
     let encoded = entry.encode();
-    let meta = self.state.borrow().meta_store.clone();
-    let ekey = obj_entry_key(key)?;
-    let pub_cond = PutCond {
-      fence: input.cond.fence,
-      match_cond: input.ekey_match,
-      codec: input.obj_codec,
-      high_entropy_hint: input.obj_high_entropy,
-      stream_class: input.cond.stream_class,
+    let (meta, key_locks) = {
+      let st = self.state.borrow();
+      (st.meta_store.clone(), st.key_locks.clone())
     };
-    match meta.put(&ekey, &encoded, pub_cond).await {
-      Ok(_) => {}
-      Err(ObjErr::AlreadyExists) => {
-        if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
-          let actual = self
-            .load_latest_entry(key)
-            .await
-            .ok()
-            .flatten()
-            .filter(|e| e.kind == EntryKind::Live)
-            .map_or(1, |e| e.loc.version);
+    let ekey = obj_entry_key(key)?;
+    let _key_guard = key_locks.acquire(key.as_str()).await;
+    let mut cur_match = input.ekey_match;
+    let mut prev_live_metrics = input.prev_live_metrics;
+    loop {
+      let pub_cond = PutCond {
+        fence: input.cond.fence.clone(),
+        match_cond: cur_match,
+        codec: input.obj_codec,
+        high_entropy_hint: input.obj_high_entropy,
+        stream_class: input.cond.stream_class,
+      };
+      match meta.put(&ekey, &encoded, pub_cond).await {
+        Ok(_) => break,
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. })
+          if matches!(input.cond.match_cond, PutMatch::Overwrite) =>
+        {
+          let latest = self.load_latest_entry_with_meta_ver(key).await?;
+          prev_live_metrics = latest
+            .as_ref()
+            .filter(|(e, _)| e.kind == EntryKind::Live)
+            .map(|(e, _)| EntryMetrics::from_entry(e));
+          cur_match = match latest {
+            Some((_, meta_ver)) => PutMatch::IfVersion(meta_ver),
+            None => PutMatch::IfAbsent,
+          };
+        }
+        Err(ObjErr::AlreadyExists) => {
+          if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
+            let actual = self
+              .load_latest_entry(key)
+              .await
+              .ok()
+              .flatten()
+              .filter(|e| e.kind == EntryKind::Live)
+              .map_or(1, |e| e.loc.version);
+            return Err(PoolErr::VersionConflict {
+              expected: want_ver,
+              actual,
+            });
+          }
+          return Err(PoolErr::Obj(ObjErr::AlreadyExists));
+        }
+        Err(ObjErr::VersionConflict { actual, .. }) => {
+          if matches!(input.cond.match_cond, PutMatch::IfAbsent) {
+            return Err(PoolErr::Obj(ObjErr::AlreadyExists));
+          }
+          if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
+            let logical_actual = self
+              .load_latest_entry(key)
+              .await
+              .ok()
+              .flatten()
+              .filter(|e| e.kind == EntryKind::Live)
+              .map_or(actual, |e| e.loc.version);
+            return Err(PoolErr::VersionConflict {
+              expected: want_ver,
+              actual: logical_actual,
+            });
+          }
           return Err(PoolErr::VersionConflict {
-            expected: want_ver,
+            expected: input.prev_logical_ver,
             actual,
           });
         }
-        return Err(PoolErr::Obj(ObjErr::AlreadyExists));
+        Err(err) => return Err(err.into()),
       }
-      Err(ObjErr::VersionConflict { actual, .. }) => {
-        if matches!(input.cond.match_cond, PutMatch::IfAbsent) {
-          return Err(PoolErr::Obj(ObjErr::AlreadyExists));
-        }
-        if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
-          let logical_actual = self
-            .load_latest_entry(key)
-            .await
-            .ok()
-            .flatten()
-            .filter(|e| e.kind == EntryKind::Live)
-            .map_or(actual, |e| e.loc.version);
-          return Err(PoolErr::VersionConflict {
-            expected: want_ver,
-            actual: logical_actual,
-          });
-        }
-        return Err(PoolErr::VersionConflict {
-          expected: input.prev_logical_ver,
-          actual,
-        });
-      }
-      Err(err) => return Err(err.into()),
     }
 
-    let mut st = self.state.borrow_mut();
-    if let Some((prev_orig, prev_stored, prev_phys)) = input.prev_live_metrics {
-      st.storage_stats.logical_bytes = st.storage_stats.logical_bytes.saturating_sub(prev_orig);
-      st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_sub(prev_stored);
-      st.storage_stats.physical_shard_bytes =
-        st.storage_stats.physical_shard_bytes.saturating_sub(prev_phys);
-    } else {
-      st.storage_stats.live_obj_cnt = st.storage_stats.live_obj_cnt.saturating_add(1);
+    {
+      let mut st = self.state.borrow_mut();
+      if let Some(needle_bytes) = input.pack_needle_bytes {
+        st.record_pack_put(prev_live_metrics, loc.orig_len, needle_bytes);
+      } else {
+        st.record_ordinary_put(prev_live_metrics, loc.orig_len, new_stored, new_phys);
+      }
     }
-    st.storage_stats.logical_bytes = st.storage_stats.logical_bytes.saturating_add(loc.orig_len);
-    st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_add(new_stored);
-    st.storage_stats.physical_shard_bytes =
-      st.storage_stats.physical_shard_bytes.saturating_add(new_phys);
+    drop(_key_guard);
+    self.flush_aux_if_dirty().await?;
 
     Ok(loc_to_meta(key.clone(), loc))
+  }
+
+  pub(crate) async fn put_ec_packed_raw(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mut cond: PutCond,
+    needle_bytes: u64,
+  ) -> PoolResult<ObjMeta> {
+    cond.codec = CodecKind::Raw;
+    let alg = self.state.borrow().cfg.checksum_alg;
+    let checksum = Checksum::compute(alg, data);
+    self
+      .put_ec_with_pack(
+        key,
+        data,
+        PutEcOpts {
+          cond,
+          checksum,
+          tier: None,
+        },
+        Some(needle_bytes),
+      )
+      .await
+  }
+
+  /// Stores a small object (`<= MAX_INLINE_ITEM_BYTES`) inline in catalog metadata
+  /// with zero EC shard writes (`1.0x` physical amplification).
+  pub async fn put_inline(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    cond: PutCond,
+  ) -> PoolResult<ObjMeta> {
+    if data.len() > MAX_INLINE_ITEM_BYTES {
+      return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: MAX_INLINE_ITEM_BYTES,
+        actual: data.len(),
+      }));
+    }
+    let alg = self.state.borrow().cfg.checksum_alg;
+    let checksum = Checksum::compute(alg, data);
+    let prep = self.prepare_cas_write(key, &cond, None).await?;
+    let etag = hash64(data) ^ prep.new_ver;
+    let obj_high_entropy = cond.high_entropy_hint;
+    self
+      .commit_cas_entry(
+        key,
+        CasCommitInput {
+          cond,
+          ekey_match: prep.ekey_match,
+          prev_logical_ver: prep.prev_logical_ver,
+          prev_live_metrics: prep.prev_live_metrics,
+          target: prep.target,
+          orig_len: data.len() as u64,
+          etag,
+          checksum,
+          epoch: prep.epoch,
+          new_ver: prep.new_ver,
+          obj_codec: CodecKind::Raw,
+          obj_high_entropy,
+          chunks: Vec::new(),
+          pack_needle_bytes: None,
+          inline_data: Some(data.to_vec()),
+        },
+      )
+      .await
+  }
+
+  /// Writes `data` routing `<= 16 KiB` inline (zero shard fan-out) and larger objects via EC.
+  pub async fn put_tiered(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    cond: PutCond,
+  ) -> PoolResult<ObjMeta> {
+    if data.len() <= MAX_INLINE_ITEM_BYTES {
+      self.put_inline(key, data, cond).await
+    } else {
+      self.put_ec(key, data, cond).await
+    }
   }
 
   /// Executes `chunk -> compress -> crc32c_simd -> ec_simd -> Raw shard write` and commits atomically.
@@ -672,6 +691,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     data: &[u8],
     opts: PutEcOpts<'_>,
   ) -> PoolResult<ObjMeta> {
+    self.put_ec_with_pack(key, data, opts, None).await
+  }
+
+  async fn put_ec_with_pack(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    opts: PutEcOpts<'_>,
+    pack_needle_bytes: Option<u64>,
+  ) -> PoolResult<ObjMeta> {
     let PutEcOpts {
       cond,
       checksum: expected,
@@ -680,13 +709,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     expected.verify(data)?;
 
     let prep = self.prepare_cas_write(key, &cond, tier).await?;
-    let chunk_limit = if cond.stream_class == StreamClass::ColdRepack {
-      DEFAULT_COLD_CHUNK_BYTE
-    } else {
-      DEFAULT_HOT_CHUNK_BYTE
-    };
-    let raw_slices: Vec<&[u8]> = if data.is_empty() {
-      vec![&[]]
+    let chunk_limit = chunk_limit_for_profile(prep.target.codec.profile(), cond.stream_class);
+    if pack_needle_bytes.is_some() && data.len() > u32::MAX as usize {
+      return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: u32::MAX as usize,
+        actual: data.len(),
+      }));
+    }
+    let raw_slices: Vec<&[u8]> = if data.is_empty() || pack_needle_bytes.is_some() {
+      vec![data]
     } else {
       data.chunks(chunk_limit).collect()
     };
@@ -737,6 +768,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           obj_codec,
           obj_high_entropy,
           chunks: chunk_metas,
+          pack_needle_bytes,
+          inline_data: None,
         },
       )
       .await

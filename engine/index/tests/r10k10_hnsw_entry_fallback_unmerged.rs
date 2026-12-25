@@ -31,15 +31,15 @@ fn level_nodes(start: u64, level: usize, count: usize) -> Vec<u64> {
 
 /// Extracts the persisted entry node from the raw state row.
 fn state_entry(raw: &[u8]) -> Result<Option<u64>, Error> {
-  match raw.get(13).copied() {
-    Some(0) => Ok(None),
-    Some(1) => raw
-      .get(14..22)
-      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
-      .map(|chunk| Some(u64::from_be_bytes(chunk)))
-      .ok_or(Error::CorruptEntry("hnsw state entry width")),
-    _ => Err(Error::CorruptEntry("hnsw state entry flag")),
+  let flags = *raw.get(1).ok_or(Error::CorruptEntry("hnsw state flags"))?;
+  if (flags & 0x01) == 0 {
+    return Ok(None);
   }
+  raw
+    .get(6..14)
+    .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
+    .map(|chunk| Some(u64::from_le_bytes(chunk)))
+    .ok_or(Error::CorruptEntry("hnsw state entry width"))
 }
 
 async fn flush_all(index: &mut KvHnswIndex<ScopedMemKvStore>) -> Result<(), Error> {
@@ -87,7 +87,7 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     assert_eq!(live_li.len(), 100);
 
     // Point the entry at nodes that will all be tombstoned in the same batch.
-    let primary = spec.adjacency_key(0, entry)?;
+    let primary = spec.adjacency_key(entry)?;
     commit_mutation_li(
       &kv,
       vec![CatalogMutation::put(&primary, &encode_adjacency(&extra_li))],
@@ -138,7 +138,7 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     );
 
     let adjacency = kv
-      .get(&spec.adjacency_key(0, pending)?, None, None)
+      .get(&spec.adjacency_key(pending)?, None, None)
       .await?
       .ok_or(Error::CorruptEntry(
         "merged pending node has no adjacency row",

@@ -279,7 +279,11 @@ async fn t06_wal_seg_cache_eviction_and_incremental_meta_listing() {
   obj.get_cnt.set(0);
   let mut first_rcs = Vec::with_capacity(68);
   for (first_seq, obj_key) in &meta2.sealed_seg_li {
-    let rec_rc = e.read_wal_segment(*first_seq, obj_key).await.unwrap().unwrap();
+    let rec_rc = e
+      .read_wal_segment(*first_seq, obj_key)
+      .await
+      .unwrap()
+      .unwrap();
     first_rcs.push((*first_seq, obj_key.clone(), rec_rc));
   }
   assert_eq!(obj.get_cnt.get(), 68);
@@ -287,7 +291,11 @@ async fn t06_wal_seg_cache_eviction_and_incremental_meta_listing() {
   // Segments 5..=68 (64 slots) remain cached (`Rc::ptr_eq`, 0 extra gets); older 1..=4 were evicted.
   obj.get_cnt.set(0);
   for (first_seq, obj_key, prev_rc) in &first_rcs[4..] {
-    let hit_rc = e.read_wal_segment(*first_seq, obj_key).await.unwrap().unwrap();
+    let hit_rc = e
+      .read_wal_segment(*first_seq, obj_key)
+      .await
+      .unwrap()
+      .unwrap();
     assert!(Rc::ptr_eq(prev_rc, &hit_rc));
   }
   assert_eq!(obj.get_cnt.get(), 0);

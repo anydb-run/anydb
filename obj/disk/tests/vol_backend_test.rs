@@ -557,7 +557,7 @@ fn snapshot_tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 async fn if193_existing_catalog_missing_vol_bind_refuses_all_volumes_without_modification() {
   let tmp = TempDir::new("if193_no_auto_claim");
   let seg_bytes = 64 * 1024_u64;
-  let img_len = 512 * 1024_u64;
+  let img_len = 1024 * 1024_u64;
 
   let img1 = tmp.0.join("vol1.img");
   let img2 = tmp.0.join("vol2.img");
@@ -595,7 +595,7 @@ async fn if193_existing_catalog_missing_vol_bind_refuses_all_volumes_without_mod
   let dir_seg_root = tmp.0.join("dir_seg_store");
   let k_dir = ObjKey::parse("if193/dir/obj").unwrap();
   {
-    let dv = DirSegVol::open(dir_seg_root.join("segments"), 4096, seg_bytes, 512 * 1024)
+    let dv = DirSegVol::open(dir_seg_root.join("segments"), 4096, seg_bytes, 1024 * 1024)
       .await
       .unwrap();
     let ds = DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&dir_seg_root), dv, seg_bytes)
@@ -761,7 +761,7 @@ async fn if194_dual_handle_rotation_and_nonblocking_async_writes() {
 
   // Same-core timer task must advance while 100ms async I/O delay runs on put/delete/seal.
   let async_root = tmp.0.join("async_store");
-  let mem = MemVolStore::new(512 * 1024, 4096).unwrap();
+  let mem = MemVolStore::new(640 * 1024, 4096).unwrap();
   let delayed = DelayedVol {
     inner: mem,
     delay_ms: 100,

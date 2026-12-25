@@ -162,7 +162,10 @@ fn in_txn_backfill_reads_uncommitted_writes_and_commits_atomically() -> TestResu
         &Handle::Int(1),
         &[
           (ColId::new(1), OwnedDatum::Int8(1)),
-          (ColId::new(2), OwnedDatum::Text("AliceUpdated@Example.com".into())),
+          (
+            ColId::new(2),
+            OwnedDatum::Text("AliceUpdated@Example.com".into()),
+          ),
         ],
       )
       .await?;
@@ -272,11 +275,21 @@ fn in_txn_backfill_reads_uncommitted_writes_and_commits_atomically() -> TestResu
     let prefix_101 = index_prefix(meta.phys_table_id, IndexId::new(101))?;
     let strip_prefix_kv: Vec<_> = txn_entries
       .iter()
-      .map(|(k, v)| (k.strip_prefix(prefix_100.as_slice()).unwrap_or(k).to_vec(), v.clone()))
+      .map(|(k, v)| {
+        (
+          k.strip_prefix(prefix_100.as_slice()).unwrap_or(k).to_vec(),
+          v.clone(),
+        )
+      })
       .collect();
     let ref_kv: Vec<_> = ref_entries
       .iter()
-      .map(|(k, v)| (k.strip_prefix(prefix_101.as_slice()).unwrap_or(k).to_vec(), v.clone()))
+      .map(|(k, v)| {
+        (
+          k.strip_prefix(prefix_101.as_slice()).unwrap_or(k).to_vec(),
+          v.clone(),
+        )
+      })
       .collect();
     assert_eq!(strip_prefix_kv, ref_kv);
     Ok(())
@@ -442,7 +455,7 @@ fn in_txn_abort_and_savepoint_rollback_leave_zero_residual_for_same_name_rebuild
     // Descriptor and index entries inside `txn` overlay were undone by savepoint rollback.
     let obj = obj_key(ORG_ID, DB_ID, SCHEMA_ID, 12);
     let raw_after_sp = txn.get(&obj).await?.ok_or("missing table in txn")?;
-    let (meta_after_sp, _, _) = TableMeta::decode_with_ext_epoch(&raw_after_sp)?;
+    let (meta_after_sp, ..) = TableMeta::decode_with_ext_epoch(&raw_after_sp)?;
     assert!(meta_after_sp.index(index_id).is_none());
 
     // Rebuild with the exact same name and commit.

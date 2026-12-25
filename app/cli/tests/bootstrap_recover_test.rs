@@ -16,10 +16,10 @@ mod unix_tests {
   };
 
   use anydb_base::now_ms;
-  use anydb_cli::command::bootstrap::{
-    AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, verify_recover_signature,
+  use anydb_cli::command::{
+    admin_uds_proto::MAX_UDS_FRAME_BYTE,
+    bootstrap::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, verify_recover_signature},
   };
-  use anydb_cli::command::admin_uds_proto::MAX_UDS_FRAME_BYTE;
   use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
   use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
   use anydb_spi_type::{EngineId, EngineMask};
@@ -418,7 +418,9 @@ mod unix_tests {
     let _ = stream.write_all(&oversized);
     let _ = stream.flush();
     drop(stream);
-    let exit = wait_proc_exit(child).await.expect("wait oversized challenge");
+    let exit = wait_proc_exit(child)
+      .await
+      .expect("wait oversized challenge");
     assert!(
       matches!(exit, ProcExitStatus::Exited(1)),
       "oversized challenge frame must fail: {exit:?}"
@@ -447,7 +449,9 @@ mod unix_tests {
     writer.flush().expect("flush challenge");
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).expect("read eof on oversized req");
+    let n = reader
+      .read_line(&mut req_line)
+      .expect("read eof on oversized req");
     assert_eq!(n, 0, "CLI must not transmit oversized request over UDS");
     let exit = wait_proc_exit(child).await.expect("wait oversized req");
     assert!(

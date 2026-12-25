@@ -656,6 +656,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         self.parallel.remote_probe_buf_li = buf_li;
         result?;
       }
+      self.grace_state.grace_probe_has_null = probe_spill.part_row_cnt(GRACE_NULL_PART) > 0;
       self.grace_state.grace_probe_spill = Some(probe_spill);
     }
     Ok(())

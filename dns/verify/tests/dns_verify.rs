@@ -996,7 +996,8 @@ fn ml15_verify_domain_rejects_multiple_dmarc_txt_and_allows_unrelated_txt() {
     let cfg = VerifyConfig::default().with_dkim_keyring(fx.keyring.clone());
 
     // Unrelated TXT alongside a single valid v=DMARC1 record must still pass.
-    fx.lookup.add_txt("_dmarc.example.com", "v=unrelated; note=ok");
+    fx.lookup
+      .add_txt("_dmarc.example.com", "v=unrelated; note=ok");
     let ok_report = verify_domain(
       &fx.rel,
       &fx.cols,
@@ -1015,7 +1016,8 @@ fn ml15_verify_domain_rejects_multiple_dmarc_txt_and_allows_unrelated_txt() {
     assert_eq!(ok_report.check.verify_state, VERIFY_VERIFIED);
 
     // Adding a second v=DMARC1 record violates RFC 7489 section 6.6.3 and must fail DMARC check.
-    fx.lookup.add_txt("_dmarc.example.com", "v=DMARC1; p=reject");
+    fx.lookup
+      .add_txt("_dmarc.example.com", "v=DMARC1; p=reject");
     let multi_report = verify_domain(
       &fx.rel,
       &fx.cols,
@@ -1037,7 +1039,9 @@ fn ml15_verify_domain_rejects_multiple_dmarc_txt_and_allows_unrelated_txt() {
     // Even when the second v=DMARC1 TXT is malformed alongside one valid record, reject both.
     let fx_mal = fixture().await;
     let cfg_mal = VerifyConfig::default().with_dkim_keyring(fx_mal.keyring.clone());
-    fx_mal.lookup.add_txt("_dmarc.example.com", "v=DMARC1; bogus");
+    fx_mal
+      .lookup
+      .add_txt("_dmarc.example.com", "v=DMARC1; bogus");
     let mal_report = verify_domain(
       &fx_mal.rel,
       &fx_mal.cols,

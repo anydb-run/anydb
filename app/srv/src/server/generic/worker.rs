@@ -348,9 +348,12 @@ pub(super) fn spawn_generic_worker_loop<
     loader: WorkerDeployService::new(backend.clone(), obj.clone()),
   });
   try_spawn_local_in(BACKGROUND_GROUP, async move {
+    const MIN_IDLE_REFRESH_TICKS: u64 = 5;
+    const MAX_IDLE_REFRESH_TICKS: u64 = 50;
     let deploy_svc = WorkerDeployService::new(backend.clone(), obj);
+    let outbox = KvTriggerOutbox::new(backend.clone());
     let dispatcher = TriggerDispatcher::new(
-      KvTriggerOutbox::new(backend.clone()),
+      outbox.clone(),
       InvokerRef(Rc::clone(&inv)),
       SysErrorSink::new(backend.clone()),
     );
@@ -364,6 +367,8 @@ pub(super) fn spawn_generic_worker_loop<
       )
     });
     let tick = Duration::from_millis(200);
+    let mut idle_ticks: u64 = 0;
+    let mut next_refresh_ticks: u64 = MIN_IDLE_REFRESH_TICKS;
     loop {
       if stop.hit() {
         break;
@@ -379,8 +384,22 @@ pub(super) fn spawn_generic_worker_loop<
         }
       }
       let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
-      if let Err(err) = dispatcher.dispatch_once(now_ms, 16).await {
-        log::debug!("anydbd: generic worker trigger dispatch failed: {err}");
+      match dispatcher.dispatch_once(now_ms, 16).await {
+        Ok(stats) if stats.polled > 0 => {
+          idle_ticks = 0;
+          next_refresh_ticks = MIN_IDLE_REFRESH_TICKS;
+        }
+        Ok(_) => {
+          idle_ticks = idle_ticks.saturating_add(1);
+          if idle_ticks >= next_refresh_ticks {
+            outbox.refresh_tenants();
+            idle_ticks = 0;
+            next_refresh_ticks = (next_refresh_ticks.saturating_mul(2)).min(MAX_IDLE_REFRESH_TICKS);
+          }
+        }
+        Err(err) => {
+          log::debug!("anydbd: generic worker trigger dispatch failed: {err}");
+        }
       }
       match deploy_rx.as_mut() {
         Some(rx) => match select(stop.wait(), select(rx.recv(), sleep(tick))).await {

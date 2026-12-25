@@ -6,18 +6,23 @@ use std::fs;
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use {
-  anydb_kv_rpc::KvRpcErr,
+  anydb_kv_rpc::{KvRpcErr, ShardKvStore},
   anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi},
   anydb_spi_type::{NodeId, ShardId},
-  core::{error::Error as CoreError, fmt, future::Future, result::Result as CoreResult, time::Duration},
+  core::{
+    cell::RefCell, error::Error as CoreError, fmt, future::Future, result::Result as CoreResult,
+    time::Duration,
+  },
   hio::{Either, select, time::sleep},
-  hio_exec::{Deadline, timeout_at},
   hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc},
-  std::{net::SocketAddr, time::Instant},
+  hio_exec::{Deadline, timeout_at},
+  ihash::{HashMap, HashMapExt},
+  std::{net::SocketAddr, rc::Rc, time::Instant},
 };
 
 #[cfg(feature = "role-kv")]
-pub use super::node_kv_dispatch::NodeCoreKvDispatch;
+pub use super::node_kv_dispatch::{CoreKvCmd, NodeCoreKvDispatch, NodeShardMgr};
+use super::node_witness::WitnessRelayMesh;
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -28,10 +33,10 @@ pub use super::node_kv_dispatch::NodeCoreKvDispatch;
   feature = "mail_send"
 ))]
 use super::obj_adapter::NodeObjStore;
-use super::node_witness::WitnessRelayMesh;
 #[cfg(feature = "role-kv")]
 use super::{
-  node_kv_dispatch::{CoreKvCmd, CoreRelCmd, KvMeshCmd},
+  bootstrap::ListenerHandle,
+  node_kv_dispatch::{CoreRelCmd, KvMeshCmd, spawn_kv_mesh_actor},
   node_topo::{NodeShardCtrlCmd, NodeTopoCoord, WireShardGrant},
 };
 use crate::error::{Error, Result};
@@ -53,7 +58,11 @@ pub enum AcquireErr {
   /// retryable only when topology still assigns ownership to this node).
   StaleEpoch { shard_id: u64, detail: String },
   /// Active shard lease is already held by another peer node (`KvRpcErr::NotHeld`).
-  HeldByPeer { shard_id: u64, owner: u64, detail: String },
+  HeldByPeer {
+    shard_id: u64,
+    owner: u64,
+    detail: String,
+  },
   /// Transient leadership, quorum, lease expiry, IO, or routing unavailability.
   Unavailable { shard_id: u64, detail: String },
   /// Non-retryable internal or invalid-argument failure.
@@ -188,7 +197,11 @@ where
       }));
     }
 
-    let attempt = select(stop.wait(), timeout_at(deadline, lease_client.acquire(shard))).await;
+    let attempt = select(
+      stop.wait(),
+      timeout_at(deadline, lease_client.acquire(shard)),
+    )
+    .await;
     let (err, is_quorum_err, not_leader_hint) = match attempt {
       Either::Left(()) => {
         return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
@@ -212,7 +225,11 @@ where
           DriverErr::NotLeader { hint } => Some(hint),
           _ => None,
         };
-        (AcquireErr::from_driver(shard.0, &driver_err), quorum_err, nl_hint)
+        (
+          AcquireErr::from_driver(shard.0, &driver_err),
+          quorum_err,
+          nl_hint,
+        )
       }
     };
 
@@ -544,8 +561,61 @@ impl KvNodeMesh {
     self.shard_ctrl_tx.clone()
   }
 
+  /// Spawns the single core-0 shard ownership registry actor for this mesh.
   #[cfg(feature = "role-kv")]
-  pub(super) async fn register_shard_owner(&self, shard_id: u64, core_idx: usize) {
+  pub fn spawn_mesh_actor(&self, stop: &Shutdown) -> Result<ListenerHandle> {
+    spawn_kv_mesh_actor(
+      self.total_cores,
+      self.mesh_rx.clone(),
+      self.mesh_stopped_tx_slot.try_recv().ok(),
+      stop,
+    )
+  }
+
+  /// Returns a clone of the topology coordinator attached to this mesh.
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub fn topo(&self) -> NodeTopoCoord {
+    self.topo.clone()
+  }
+
+  /// Returns the general KV forwarding receiver for `core_idx`.
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub fn core_kv_rx(&self, core_idx: usize) -> Option<MAsyncRx<mpmc::Ring<CoreKvCmd>>> {
+    self.kv_rx_li.get(core_idx).cloned()
+  }
+
+  /// Constructs a [`NodeCoreKvDispatch`] bound to `core_idx` and `mgr` using this mesh's mailboxes.
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub fn dispatch_for_core(
+    &self,
+    core_idx: usize,
+    self_node: NodeId,
+    mgr: NodeShardMgr,
+  ) -> NodeCoreKvDispatch {
+    let local_srv = ShardKvStore::new(Rc::clone(&mgr));
+    NodeCoreKvDispatch {
+      local_core: core_idx,
+      total_cores: self.total_cores,
+      self_node,
+      mgr,
+      local_store: Rc::new(local_srv),
+      topo: self.topo.clone(),
+      mesh_tx: self.mesh_tx.clone(),
+      mesh_stopped_rx: self.mesh_stopped_rx.clone(),
+      kv_tx_li: self.kv_tx_li.clone(),
+      kv_lock_tx_li: self.kv_lock_tx_li.clone(),
+      kv_rel_tx_li: self.kv_rel_tx_li.clone(),
+      ctrl_tx_li: self.ctrl_tx_li.clone(),
+      remote_core_cache: Rc::new(RefCell::new(HashMap::new())),
+    }
+  }
+
+  /// Registers `core_idx` as the active shard owner on this mesh.
+  #[cfg(feature = "role-kv")]
+  pub async fn register_shard_owner(&self, shard_id: u64, core_idx: usize) {
     let _ = self
       .mesh_tx
       .send(KvMeshCmd::RegisterShard { shard_id, core_idx })
@@ -562,8 +632,9 @@ impl KvNodeMesh {
     let _ = self.mesh_tx.send(KvMeshCmd::MarkDrained { shard_id }).await;
   }
 
+  /// Queries which core currently holds `shard_id` on this mesh.
   #[cfg(feature = "role-kv")]
-  pub(super) async fn lookup_shard_owner(&self, shard_id: u64) -> Option<usize> {
+  pub async fn lookup_shard_owner(&self, shard_id: u64) -> Option<usize> {
     let (reply, rx) = mpmc::one_async();
     if !matches!(
       select(
@@ -673,6 +744,7 @@ pub fn plan_cache_budget(
 ) -> CoreResult<CacheBudgetPlan, String> {
   const MIB: u64 = 1024 * 1024;
   const GIB: u64 = 1024 * MIB;
+  const ZONE_ALIGN_BYTE: u64 = 64 * 1024;
   const MIN_PER_CORE_DRAM_BYTE: u64 = 4 * MIB;
   const MIN_PER_CORE_ZONE_BYTE: u64 = 4 * MIB;
   const MAX_PER_CORE_DRAM_BYTE: u64 = 2 * GIB;
@@ -694,13 +766,15 @@ pub fn plan_cache_budget(
   let dram_u64 = per_core.min(MAX_PER_CORE_DRAM_BYTE);
   let dram_cap = usize::try_from(dram_u64)
     .map_err(|_| String::from("per-core KV cache DRAM budget overflows usize"))?;
-  let zone_bytes = dram_u64.clamp(MIN_PER_CORE_ZONE_BYTE, MAX_PER_CORE_ZONE_BYTE);
+  // Align down to 64 KiB (covers x86_64 4 KiB and aarch64 4K/16K/64K pages); bounds are 64 KiB-aligned.
+  let zone_bytes = (dram_u64.clamp(MIN_PER_CORE_ZONE_BYTE, MAX_PER_CORE_ZONE_BYTE)
+    / ZONE_ALIGN_BYTE)
+    * ZONE_ALIGN_BYTE;
   Ok(CacheBudgetPlan {
     dram_cap,
     zone_bytes,
   })
 }
-
 
 mod boot;
 pub use boot::{boot_node_kv, boot_node_kv_with_mesh};

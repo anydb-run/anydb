@@ -10,7 +10,7 @@ mod codec;
 mod key;
 mod txn;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -32,7 +32,7 @@ pub(crate) struct AutoIdSlot {
 
 #[derive(Default)]
 pub(crate) struct TxnOverlay {
-  pub write_map: HashMap<Vec<u8>, Option<Vec<u8>>>,
+  pub write_map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 /// Single-threaded catalog and sequence state shared by one engine clone group.

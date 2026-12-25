@@ -43,12 +43,25 @@ impl SetOpKeyTable {
   }
 
   fn ensure_capacity(&mut self, extra_key_len: usize) -> Result<()> {
+    let next_arena = self
+      .arena
+      .len()
+      .checked_add(extra_key_len)
+      .ok_or(Error::WorkMemExceeded)?;
+    let next_entries = self
+      .entry_li
+      .len()
+      .checked_add(1)
+      .ok_or(Error::WorkMemExceeded)?;
+    if u32::try_from(next_arena).is_err() || u32::try_from(next_entries).is_err() {
+      return Err(Error::WorkMemExceeded);
+    }
     if self.slot_li.is_empty() {
       self.slot_li.resize(SETOP_INIT_CAP, SETOP_EMPTY_SLOT);
       self.mask = SETOP_INIT_CAP - 1;
-    } else if self.entry_li.len().saturating_add(1).saturating_mul(2) > self.slot_li.len() {
+    } else if next_entries.saturating_mul(2) > self.slot_li.len() {
       let prev_cap = self.slot_li.len();
-      let next_cap = prev_cap.saturating_mul(2);
+      let next_cap = prev_cap.checked_mul(2).ok_or(Error::WorkMemExceeded)?;
       let next_mask = next_cap - 1;
       let mut next_slots = vec![SETOP_EMPTY_SLOT; next_cap];
       for (idx, entry) in self.entry_li.iter_mut().enumerate() {
@@ -58,11 +71,6 @@ impl SetOpKeyTable {
       }
       self.slot_li = next_slots;
       self.mask = next_mask;
-    }
-    if u32::try_from(self.arena.len().saturating_add(extra_key_len)).is_err()
-      || u32::try_from(self.entry_li.len()).is_err()
-    {
-      return Err(Error::WorkMemExceeded);
     }
     Ok(())
   }

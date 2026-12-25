@@ -14,9 +14,9 @@ pub mod error;
 pub mod net_tune;
 pub mod reload;
 pub mod role;
+pub mod server;
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 pub mod service;
-pub mod server;
 #[cfg(feature = "role-worker")]
 pub mod worker;
 #[cfg(feature = "role-worker")]

@@ -466,8 +466,7 @@ async fn deliver_transaction<D: TcpDriver, O: SmtpOutboundSpi>(
   if let Err(err) = conn.write_all(&end_buf).await {
     let msg = format!("ambiguous DATA termination outcome: {err}");
     for idx in accepted_idx_li {
-      result_li[idx].outcome =
-        make_outcome(req.mx_host, req.src_ip, 451, &msg, FailStage::DataDot);
+      result_li[idx].outcome = make_outcome(req.mx_host, req.src_ip, 451, &msg, FailStage::DataDot);
     }
     return StreamAttempt::Final(result_li);
   }
@@ -641,7 +640,14 @@ pub(crate) fn fill_perm_fail(
   code: u16,
   msg: String,
 ) -> Vec<RcptSendResult> {
-  fill_outcome_li(rcpt_li, mx_host, None, code.max(500), &msg, FailStage::Other)
+  fill_outcome_li(
+    rcpt_li,
+    mx_host,
+    None,
+    code.max(500),
+    &msg,
+    FailStage::Other,
+  )
 }
 
 pub(crate) fn fill_temp_fail_stage(

@@ -28,7 +28,7 @@ use crate::{
     SVC_WITNESS, SnapChunkMsg, SnapChunkSend, SnapCreditMsg, SnapEndMsg, SnapStreamMeta,
     SnapStreamReq,
   },
-  spool::{SnapSpoolHandle, SnapSpoolRoot},
+  spool::SnapSpoolStore,
 };
 
 struct SnapBudgetInner {
@@ -273,50 +273,13 @@ async fn cancel_snap_and_fail<D: UdpDriver + 'static, T>(
   Err(err)
 }
 
-enum SnapSpool {
-  Fs(Box<dyn SnapSpoolHandle>),
-  Mem(Vec<u8>),
-}
-
-impl SnapSpool {
-  async fn create(root: Option<&SnapSpoolRoot>, total_hint: usize) -> DriverResult<Self> {
-    match root {
-      Some(r) => Ok(Self::Fs(r.create().await?)),
-      None => Ok(Self::Mem(Vec::with_capacity(total_hint.min(64 * 1024)))),
-    }
-  }
-
-  async fn write_chunk(&mut self, data: Vec<u8>) -> DriverResult<()> {
-    match self {
-      Self::Fs(h) => h.write_chunk(data).await,
-      Self::Mem(buf) => {
-        buf.extend_from_slice(&data);
-        Ok(())
-      }
-    }
-  }
-
-  async fn read_all(self) -> DriverResult<(Vec<u8>, u64)> {
-    match self {
-      Self::Fs(h) => h.read_all().await,
-      Self::Mem(buf) => Ok((buf, 0)),
-    }
-  }
-
-  async fn cleanup(self) -> u64 {
-    match self {
-      Self::Fs(h) => h.cleanup().await,
-      Self::Mem(_) => 0,
-    }
-  }
-}
-
-async fn cleanup_spool(spool: &mut Option<SnapSpool>, cleanup_errs: &Cell<u64>) {
-  if let Some(s) = spool.take() {
-    let errs = s.cleanup().await;
-    if errs > 0 {
-      cleanup_errs.set(cleanup_errs.get().saturating_add(errs));
-    }
+async fn cleanup_spool<S: SnapSpoolStore>(
+  store: &S,
+  spool: &mut Option<S::File>,
+  cleanup_errs: &Cell<u64>,
+) {
+  if let Some(file) = spool.take() {
+    store.cleanup_file(file, cleanup_errs).await;
   }
 }
 
@@ -526,23 +489,23 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
   Ok(seq)
 }
 
-pub(crate) struct SnapPullCtx<'a> {
+pub(crate) struct SnapPullCtx<'a, S: SnapSpoolStore> {
   pub(crate) budget: &'a SnapBudget,
-  pub(crate) spool_root: Option<&'a SnapSpoolRoot>,
+  pub(crate) spool_store: &'a S,
   pub(crate) cleanup_errs: &'a Cell<u64>,
 }
 
 /// Pulls a verified snapshot from a peer with bounded receiver-side byte accounting.
-pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
+pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>(
   client: &RpcClient<D>,
   self_id: NodeId,
   min_slot: Slot,
   cfg: SnapStreamCfg,
-  ctx: SnapPullCtx<'_>,
+  ctx: SnapPullCtx<'_, S>,
 ) -> DriverResult<Snapshot> {
   let SnapPullCtx {
     budget,
-    spool_root,
+    spool_store,
     cleanup_errs,
   } = ctx;
   let call_budget = CallBudget::from_timeout(cfg.timeout);
@@ -612,7 +575,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
     None
   };
   let mut state_byte = Vec::new();
-  let mut spool: Option<SnapSpool> = None;
+  let mut spool: Option<S::File> = None;
   let mut total_guard = SnapBudgetGuard::empty(budget);
   let mut received_bytes = 0_usize;
   let mut expected_seq = 0_u64;
@@ -622,13 +585,13 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
     let frame = match read_snap_frame(&mut stream, &call_budget).await {
       Ok(f) => f,
       Err(err) => {
-        cleanup_spool(&mut spool, cleanup_errs).await;
+        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
         return Err(err);
       }
     };
     match frame.kind {
       MsgKind::RespErr => {
-        cleanup_spool(&mut spool, cleanup_errs).await;
+        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
         return Err(DriverErr::Rpc(
           String::from_utf8_lossy(&frame.payload).into_owned().into(),
         ));
@@ -637,7 +600,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         let chunk: SnapChunkMsg = match decode_msg(&frame.payload) {
           Ok(c) => c,
           Err(e) => {
-            cleanup_spool(&mut spool, cleanup_errs).await;
+            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
             return Err(DriverErr::Rpc(e.to_string().into()));
           }
         };
@@ -647,7 +610,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
           || chunk_len > meta.chunk_byte as usize
           || received_bytes.saturating_add(chunk_len) > total_bytes
         {
-          cleanup_spool(&mut spool, cleanup_errs).await;
+          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
           return cancel_snap_and_fail(
             client,
             &mut stream,
@@ -659,7 +622,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         let guard = match budget.acquire(chunk_len).await {
           Ok(g) => g,
           Err(err) => {
-            cleanup_spool(&mut spool, cleanup_errs).await;
+            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
             return Err(err);
           }
         };
@@ -670,13 +633,13 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         } else {
           let dst = match &mut spool {
             Some(s) => s,
-            None => match SnapSpool::create(spool_root, total_bytes).await {
+            None => match spool_store.create_spool(total_bytes).await {
               Ok(created) => spool.insert(created),
               Err(err) => return Err(err),
             },
           };
-          if let Err(err) = dst.write_chunk(chunk.data).await {
-            cleanup_spool(&mut spool, cleanup_errs).await;
+          if let Err(err) = spool_store.write_chunk(dst, chunk.data).await {
+            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
             return Err(err);
           }
           drop(guard);
@@ -691,7 +654,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         }) {
           Ok(p) => p,
           Err(e) => {
-            cleanup_spool(&mut spool, cleanup_errs).await;
+            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
             return Err(DriverErr::Rpc(e.to_string().into()));
           }
         };
@@ -708,7 +671,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         .await
           && !matches!(err, RpcErr::Canceled)
         {
-          cleanup_spool(&mut spool, cleanup_errs).await;
+          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
           return Err(DriverErr::Rpc(err.to_string().into()));
         }
       }
@@ -716,7 +679,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         let end: SnapEndMsg = match decode_msg(&frame.payload) {
           Ok(e) => e,
           Err(e) => {
-            cleanup_spool(&mut spool, cleanup_errs).await;
+            cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
             return Err(DriverErr::Rpc(e.to_string().into()));
           }
         };
@@ -725,19 +688,11 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
           || end.chunk_cnt != expected_seq
           || end.crc32 != meta.crc32
         {
-          cleanup_spool(&mut spool, cleanup_errs).await;
+          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
           return Err(DriverErr::CorruptSnapshot);
         }
         let assembled = match spool.take() {
-          Some(s) => match s.read_all().await {
-            Ok((bytes, errs)) => {
-              if errs > 0 {
-                cleanup_errs.set(cleanup_errs.get().saturating_add(errs));
-              }
-              bytes
-            }
-            Err(err) => return Err(err),
-          },
+          Some(file) => spool_store.finish_read(file, cleanup_errs).await?,
           None => state_byte,
         };
         if crc32(&assembled) != meta.crc32 {
@@ -761,7 +716,7 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         return Ok(snap);
       }
       _ => {
-        cleanup_spool(&mut spool, cleanup_errs).await;
+        cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
         return Err(DriverErr::Rpc("unexpected snapshot stream frame".into()));
       }
     }

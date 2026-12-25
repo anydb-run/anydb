@@ -112,7 +112,7 @@ fn region_append_reclaim_flush_and_recover_modes() {
     // 2 regions x 16 KiB with batched write buffer + direct/fixed buffer path.
     let cfg = RegionCfg::new(dir, 2, 16 * 1024)
       .with_write_buf_byte(8192)
-      .with_recover_mode(RecoverMode::Quiet);
+      .with_recover_mode(RecoverMode::Safe);
     let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
       .await
       .expect("open region cache");
@@ -157,67 +157,275 @@ fn region_append_reclaim_flush_and_recover_modes() {
 }
 
 #[test]
-fn region_bitrot_quiet_miss_vs_strict_error() {
+fn region_key_bitflip_rejected_on_read_and_recover() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  let dir = temp_dir("bitrot");
+  let dir = temp_dir("key-bitflip");
   let dir_clone = dir.clone();
 
   exec.block_on(async move {
-    let cfg = RegionCfg::new(&dir_clone, 2, 4096)
+    let cfg = RegionCfg::new(&dir_clone, 2, 16 * 1024)
       .with_direct(false)
       .with_write_buf_byte(0);
     let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
       .await
       .expect("open");
     cache
-      .put(b"hot-block", b"clean-payload")
+      .put(b"hot-block-alpha", b"clean-payload-a")
       .await
-      .expect("put");
-    cache.flush().await.expect("flush");
-    assert_eq!(
-      cache.get(b"hot-block").await.expect("get").as_deref(),
-      Some(b"clean-payload".as_slice())
-    );
+      .expect("put a");
+    cache
+      .put(b"hot-block-beta", b"clean-payload-b")
+      .await
+      .expect("put b");
     cache.close().await.expect("close");
 
-    // Flip last payload byte on real filesystem via host std::fs vs mock: note
-    // MockDriver keeps virtual FS in-memory; verify bitrot via corrupted buffer
-    // write or real FS test if using Host! Wait: MockDriver is virtual FS!
-    // Check Strict recovery error directly by corrupting a region file via File::open!
+    // Flip 1 bit inside the first entry's on-disk key bytes (leaving value untouched).
     let r0 = dir_clone.join("region_0000.acache");
     let file = hio_fs::OpenOpt::new(Rc::clone(&driver))
       .read(true)
       .write(true)
       .open(&r0)
       .await
-      .expect("open raw region");
+      .expect("open raw");
     let stat = file.stat().await.expect("stat");
     let (r, mut buf) = file.read_exact_at(vec![0u8; stat.size as usize], 0).await;
     r.expect("read raw");
-    let last = buf.len() - 1;
-    buf[last] ^= 0xff;
+    let key_pos = buf
+      .windows(b"hot-block-alpha".len())
+      .position(|w| w == b"hot-block-alpha")
+      .expect("key in batch");
+    buf[key_pos + 2] ^= 0x01;
     let (wr, _) = file.write_all_at(buf, 0).await;
-    wr.expect("write corrupt byte");
+    wr.expect("write key flip");
     file.close().await.expect("close raw");
 
-    let err = RegionCache::open(
+    // Both Safe and Strict recovery must reject the corrupted key frame without remapping.
+    for mode in [RecoverMode::Safe, RecoverMode::Strict] {
+      let err = RegionCache::open(Rc::clone(&driver), cfg.clone().with_recover_mode(mode))
+        .await
+        .err()
+        .expect("key bitflip must fail recovery");
+      assert!(matches!(err, DiskCacheErr::Corrupt));
+    }
+
+    // Point-read path must also reject a 1-bit disk key flip with Corrupt.
+    let dir2 = temp_dir("key-bitflip-read");
+    let cfg2 = RegionCfg::new(&dir2, 2, 16 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache2 = RegionCache::open(Rc::clone(&driver), cfg2)
+      .await
+      .expect("open2");
+    cache2
+      .put(b"point-key-alpha", b"point-val-a")
+      .await
+      .expect("put2");
+    let r0_2 = dir2.join("region_0000.acache");
+    let f2 = hio_fs::OpenOpt::new(Rc::clone(&driver))
+      .read(true)
+      .write(true)
+      .open(&r0_2)
+      .await
+      .expect("open raw2");
+    let s2 = f2.stat().await.expect("stat2");
+    let (r2, mut b2) = f2.read_exact_at(vec![0u8; s2.size as usize], 0).await;
+    r2.expect("read raw2");
+    let kpos2 = b2
+      .windows(b"point-key-alpha".len())
+      .position(|w| w == b"point-key-alpha")
+      .expect("key2");
+    b2[kpos2] ^= 0x01;
+    let (wr2, _) = f2.write_all_at(b2, 0).await;
+    wr2.expect("write key flip2");
+    f2.close().await.expect("close raw2");
+
+    let err2 = cache2
+      .get_rc_checked(b"point-key-alpha")
+      .await
+      .expect_err("point read must detect key flip");
+    assert!(matches!(err2, DiskCacheErr::Corrupt));
+    assert_eq!(cache2.corrupt_cnt(), 1);
+  });
+}
+
+#[test]
+fn region_sector0_and_tail_tear_preserve_committed_batches() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = temp_dir("tear-safe");
+  let dir_clone = dir.clone();
+
+  exec.block_on(async move {
+    let cfg = RegionCfg::new(&dir_clone, 2, 32 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open");
+    cache.put(b"batch-1", b"val-1").await.expect("put1");
+
+    let r0 = dir_clone.join("region_0000.acache");
+    let snap_before_b2 = {
+      let f = hio_fs::OpenOpt::new(Rc::clone(&driver))
+        .read(true)
+        .open(&r0)
+        .await
+        .expect("open r0");
+      let st = f.stat().await.expect("stat");
+      let (r, b) = f.read_exact_at(vec![0u8; st.size as usize], 0).await;
+      r.expect("read");
+      f.close().await.expect("close");
+      b
+    };
+
+    cache.put(b"batch-2", b"val-2").await.expect("put2");
+    cache.put(b"batch-3", b"val-3").await.expect("put3");
+    cache.close().await.expect("close");
+
+    // Sector 0 (RegionHdr) and Batch 1 must never be overwritten by subsequent flushes.
+    let f = hio_fs::OpenOpt::new(Rc::clone(&driver))
+      .read(true)
+      .write(true)
+      .open(&r0)
+      .await
+      .expect("open r0");
+    let st = f.stat().await.expect("stat");
+    let (r, mut full) = f.read_exact_at(vec![0u8; st.size as usize], 0).await;
+    r.expect("read full");
+    assert_eq!(
+      &full[..snap_before_b2.len()],
+      snap_before_b2.as_slice(),
+      "sector 0 and prior committed batches must remain untouched"
+    );
+
+    // Simulate power-loss tail tear inside Batch 3 (truncate mid-sector).
+    full.truncate(4096 * 3 + 512);
+    f.set_len(0).await.expect("reset len");
+    let (wr, _) = f.write_all_at(full, 0).await;
+    wr.expect("write torn tail");
+    f.close().await.expect("close raw");
+
+    let strict_err = RegionCache::open(
       Rc::clone(&driver),
       cfg.clone().with_recover_mode(RecoverMode::Strict),
     )
     .await
     .err()
-    .expect("strict must fail on bitrot");
-    assert!(matches!(err, DiskCacheErr::Corrupt));
+    .expect("strict must fail on torn tail");
+    assert!(matches!(strict_err, DiskCacheErr::Corrupt));
 
-    let quiet = RegionCache::open(
+    // Default Safe mode preserves Batch 1 & Batch 2 and truncates torn Batch 3 cleanly.
+    let safe = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("safe reopen");
+    assert_eq!(
+      safe.get(b"batch-1").await.expect("b1").as_deref(),
+      Some(b"val-1".as_slice())
+    );
+    assert_eq!(
+      safe.get(b"batch-2").await.expect("b2").as_deref(),
+      Some(b"val-2".as_slice())
+    );
+    assert_eq!(safe.get(b"batch-3").await.expect("b3"), None);
+
+    // Subsequent writes append cleanly after truncated tail.
+    safe.put(b"batch-4", b"val-4").await.expect("put4");
+    safe.close().await.expect("close safe");
+    let strict_after = RegionCache::open(
       Rc::clone(&driver),
-      cfg.with_recover_mode(RecoverMode::Quiet),
+      cfg.with_recover_mode(RecoverMode::Strict),
     )
     .await
-    .expect("quiet ignores torn/corrupt tail");
-    assert_eq!(quiet.get(b"hot-block").await.expect("get quiet"), None);
-    assert!(quiet.is_empty());
+    .expect("strict after safe truncate");
+    assert_eq!(
+      strict_after.get(b"batch-4").await.expect("b4").as_deref(),
+      Some(b"val-4".as_slice())
+    );
+  });
+}
+
+#[test]
+fn region_reclaim_rejects_injected_old_epoch_frames() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = temp_dir("old-epoch");
+  let dir_clone = dir.clone();
+
+  exec.block_on(async move {
+    let cfg = RegionCfg::new(&dir_clone, 2, 16 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open");
+    cache
+      .put(b"old-epoch-key", &[0x55_u8; 4096])
+      .await
+      .expect("put old");
+
+    let r0 = dir_clone.join("region_0000.acache");
+    let saved_epoch1_batch = {
+      let f = hio_fs::OpenOpt::new(Rc::clone(&driver))
+        .read(true)
+        .open(&r0)
+        .await
+        .expect("open r0");
+      let st = f.stat().await.expect("stat");
+      let (r, raw) = f.read_exact_at(vec![0u8; st.size as usize], 0).await;
+      r.expect("read r0");
+      f.close().await.expect("close");
+      raw[4096..].to_vec()
+    };
+
+    // Advance into region 1 and reclaim region 0 onto epoch 3.
+    cache
+      .put(b"r1-fill", &[0x66_u8; 4096])
+      .await
+      .expect("put r1");
+    cache
+      .put(b"r0-new", &[0x77_u8; 4096])
+      .await
+      .expect("reclaim r0");
+    assert!(cache.evicted_region_cnt() >= 1);
+    cache.close().await.expect("close");
+
+    // Inject the saved valid epoch-1 batch into reclaimed region 0 right after sector 0.
+    let f = hio_fs::OpenOpt::new(Rc::clone(&driver))
+      .read(true)
+      .write(true)
+      .open(&r0)
+      .await
+      .expect("open r0 inject");
+    let (wr, _) = f.write_all_at(saved_epoch1_batch, 4096).await;
+    wr.expect("inject old epoch batch");
+    f.close().await.expect("close inject");
+
+    for mode in [RecoverMode::Safe, RecoverMode::Strict] {
+      let err = RegionCache::open(Rc::clone(&driver), cfg.clone().with_recover_mode(mode))
+        .await
+        .err()
+        .expect("injected old-epoch batch must be rejected");
+      assert!(matches!(err, DiskCacheErr::Corrupt));
+    }
+  });
+}
+
+#[test]
+fn region_open_rejects_unaligned_region_byte() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    for bad in [4096_u64, 8193_u64, 16 * 1024 + 512] {
+      let err = RegionCache::open(
+        Rc::clone(&driver),
+        RegionCfg::new("/bad_align", 2, bad).with_direct(false),
+      )
+      .await
+      .err()
+      .expect("unaligned or too-small region_byte must fail");
+      assert!(matches!(err, DiskCacheErr::InvalidCfg));
+    }
   });
 }
 

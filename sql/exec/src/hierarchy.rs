@@ -29,6 +29,7 @@ use ihash::HashMap;
 use smallvec::SmallVec;
 
 use crate::{
+  bitmap::{bitmap_clear, bitmap_get, bitmap_set},
   checkpoint::try_sort_by_fallback,
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, row_work_mem_byte},
   context::ExecContext,
@@ -158,24 +159,17 @@ impl<B: KvStore> HierarchyExec<B> {
   /// Sets or clears the active-path bit of one input row.
   #[inline]
   fn set_active(&mut self, node: usize, active: bool) {
-    let word = node / 64;
-    let bit = 1_u64 << (node % 64);
-    if let Some(slot) = self.active_bits.get_mut(word) {
-      if active {
-        *slot |= bit;
-      } else {
-        *slot &= !bit;
-      }
+    if active {
+      bitmap_set(&mut self.active_bits, node);
+    } else {
+      bitmap_clear(&mut self.active_bits, node);
     }
   }
 
   /// Whether `node` is on the active depth-first path.
   #[inline]
   fn is_active(&self, node: usize) -> bool {
-    self
-      .active_bits
-      .get(node / 64)
-      .is_some_and(|word| word & (1_u64 << (node % 64)) != 0)
+    bitmap_get(&self.active_bits, node)
   }
 
   /// Restarts the input scan and the depth-first walk.

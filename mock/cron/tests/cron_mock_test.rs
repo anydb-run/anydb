@@ -215,7 +215,7 @@ fn cron_target_conformance_and_fault_injection() {
 }
 
 #[test]
-fn rv13_05_indexed_list_job_expired_poll_and_terminal_remove_cleanup() {
+fn rv33_01_indexed_list_job_expired_poll_and_history_audit() {
   block_on(async {
     let store = MockCronStore::new();
     let epoch = Epoch::new(1);
@@ -376,5 +376,124 @@ fn rv23_03_removed_running_job_recreated_same_id_does_not_resurrect_orphan() {
       .complete_run(&new_claim, 501, CronRunStatus::Succeeded, None)
       .await
       .unwrap();
+
+    // Coinciding fire_sec after delete + recreate must never deadlock claim_due (both after
+    // poll_expired_run and immediately before expiry).
+    let job_same_fire = JobId::new(8802).unwrap();
+    store
+      .upsert_job(make_job(88, 8802, true, 100))
+      .await
+      .unwrap();
+    let old_same_claim = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id: job_same_fire,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 1_000,
+        lease_ms: 500,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(store.remove_job(tenant, job_same_fire).await.unwrap());
+    store
+      .upsert_job(make_job(88, 8802, true, 100))
+      .await
+      .unwrap();
+    assert!(store.poll_expired_run(2_000, 10).await.unwrap().is_empty());
+    let reclaimed_after_orphan = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id: job_same_fire,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 2_100,
+        lease_ms: 1_000,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .expect("recreated job with coinciding fire_sec must remain claimable");
+    assert!(reclaimed_after_orphan.claim_gen > old_same_claim.claim_gen);
+    let late_res = store
+      .complete_run(&old_same_claim, 202, CronRunStatus::Succeeded, None)
+      .await;
+    assert!(matches!(late_res, Err(CronErr::ClaimFenced)));
+    store
+      .complete_run(&reclaimed_after_orphan, 101, CronRunStatus::Succeeded, None)
+      .await
+      .unwrap();
+  });
+}
+
+#[test]
+fn rv33_01_poll_expired_run_bounds_orphan_scan_budget() {
+  block_on(async {
+    let store = MockCronStore::new();
+    let epoch = Epoch::new(1);
+    store.set_epoch(epoch);
+    let tenant = TenantId::new(89).unwrap();
+
+    // Seed 200 expired orphan leases expiring at 1_001..1_200.
+    for idx in 1..=200_u64 {
+      let jid = JobId::new(9000 + idx).unwrap();
+      store
+        .upsert_job(make_job(89, 9000 + idx, true, 100))
+        .await
+        .unwrap();
+      let _ = store
+        .claim_due(CronClaimReq {
+          tenant_id: tenant,
+          job_id: jid,
+          fire_sec: 100,
+          next_fire_sec: 200,
+          now_ms: 500 + idx,
+          lease_ms: 500,
+          owner_node: NodeId::new(1),
+          owner_epoch: epoch,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+      assert!(store.remove_job(tenant, jid).await.unwrap());
+    }
+
+    // Add 1 live expired job expiring at 2_000 (after all 200 orphans).
+    let live_jid = JobId::new(9999).unwrap();
+    store
+      .upsert_job(make_job(89, 9999, true, 100))
+      .await
+      .unwrap();
+    let _ = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id: live_jid,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 1_500,
+        lease_ms: 500,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+
+    // With limit = 1 and scan budget 64, first 3 polls retire orphans in 64-item chunks without
+    // scanning all 200 entries; the 4th poll (64 * 4 = 256 > 200) reaches the live expired job.
+    for poll_idx in 0..3 {
+      let batch = store.poll_expired_run(3_000, 1).await.unwrap();
+      assert!(
+        batch.is_empty(),
+        "poll {poll_idx} exceeded bounded 64-entry orphan scan budget"
+      );
+    }
+    let live_batch = store.poll_expired_run(3_000, 1).await.unwrap();
+    assert_eq!(live_batch.len(), 1);
+    assert_eq!(live_batch[0].job_id, live_jid);
   });
 }

@@ -145,6 +145,10 @@ fn pipe_next_chunk(
   })
 }
 
+fn verify_replica_meta(meta: &ObjMeta, final_checksum: Checksum, total_bytes: u64) -> bool {
+  meta.checksum.verify_match(final_checksum).is_ok() && meta.size_byte == total_bytes
+}
+
 fn replica_put_cond(cond: &PutCond) -> PutCond {
   PutCond {
     fence: cond.fence.clone(),
@@ -234,7 +238,10 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             *seen_cnt.entry(logical.to_owned()).or_insert(0) += 1;
             match agreed.get_mut(logical) {
               None => {
-                agreed.insert(logical.to_owned(), Some((m.size_byte, m.checksum, store.clone())));
+                agreed.insert(
+                  logical.to_owned(),
+                  Some((m.size_byte, m.checksum, store.clone())),
+                );
               }
               Some(slot @ Some(_)) => {
                 if let Some((exp_sz, exp_crc, _)) = slot
@@ -368,7 +375,6 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     let mut total_bytes = 0_u64;
     let mut etag_acc = ver.seq;
     let mut pull_fut = pin!(None::<Fut>);
-    let mut unverified_ok: Vec<(usize, ObjMeta)> = Vec::with_capacity(online.len());
     let mut verified: Vec<(usize, B)> = Vec::with_capacity(quorum);
     let mut final_checksum_opt: Option<Checksum> = None;
     let mut bad_checksum_seen = false;
@@ -424,19 +430,16 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
             progress = true;
             match res {
               Ok(meta) => {
-                pipe.borrow_mut().done[i] = true;
-                let _ = pipe.borrow_mut().try_evict();
-                if let Some(final_checksum) = final_checksum_opt {
-                  if meta.checksum.verify_match(final_checksum).is_ok()
-                    && meta.size_byte == total_bytes
-                  {
-                    verified.push((online[i].0, online[i].1.clone()));
-                  } else {
-                    pipe.borrow_mut().dropped[i] = true;
-                    bad_checksum_seen = true;
-                  }
+                if let Some(final_checksum) = final_checksum_opt
+                  && verify_replica_meta(&meta, final_checksum, total_bytes)
+                {
+                  let mut p = pipe.borrow_mut();
+                  p.done[i] = true;
+                  let _ = p.try_evict();
+                  verified.push((online[i].0, online[i].1.clone()));
                 } else {
-                  unverified_ok.push((i, meta));
+                  pipe.borrow_mut().dropped[i] = true;
+                  bad_checksum_seen = true;
                 }
               }
               Err(err @ ObjErr::StaleEpoch { .. }) => {
@@ -446,18 +449,6 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
               Err(_) => {
                 pipe.borrow_mut().dropped[i] = true;
               }
-            }
-          }
-        }
-
-        if let Some(final_checksum) = final_checksum_opt {
-          for (i, meta) in unverified_ok.drain(..) {
-            if meta.checksum.verify_match(final_checksum).is_ok() && meta.size_byte == total_bytes
-            {
-              verified.push((online[i].0, online[i].1.clone()));
-            } else {
-              pipe.borrow_mut().dropped[i] = true;
-              bad_checksum_seen = true;
             }
           }
         }
@@ -506,16 +497,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
               p.wake_all();
             }
             Ok(None) => {
-              let csum = hasher.clone().finalize();
-              final_checksum_opt = Some(csum);
-              for (i, meta) in unverified_ok.drain(..) {
-                if meta.checksum.verify_match(csum).is_ok() && meta.size_byte == total_bytes {
-                  verified.push((online[i].0, online[i].1.clone()));
-                } else {
-                  pipe.borrow_mut().dropped[i] = true;
-                  bad_checksum_seen = true;
-                }
-              }
+              final_checksum_opt = Some(hasher.clone().finalize());
               let mut p = pipe.borrow_mut();
               p.eof = true;
               p.wake_all();

@@ -10,7 +10,10 @@ mod key;
 mod policy;
 mod region;
 
-pub use format::{ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC, REGION_VER};
+pub use format::{
+  BATCH_HDR_LEN, BATCH_MAGIC, BATCH_TAIL_LEN, BATCH_TAIL_MAGIC, BATCH_VER, ENTRY_HDR_LEN,
+  ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC, REGION_VER,
+};
 pub use hybrid::{
   CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridResult, RangeLoader,
 };

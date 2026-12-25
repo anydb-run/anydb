@@ -3,8 +3,8 @@
 use core::fmt::Write as _;
 
 use anydb_mail_core::{
-  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_BOUNCED, MailPlane, MessageRecord, OutboxReq,
-  OutboxRecord, SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref, forward_object_key,
+  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_BOUNCED, MailPlane, MessageRecord, OutboxRecord,
+  OutboxReq, SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref, forward_object_key,
   placement_for_size,
 };
 use anydb_mail_route::{BounceClass, classify_bounce};
@@ -169,9 +169,7 @@ pub fn build_rfc3464_dsn(req: &DsnBuildReq<'_>) -> Vec<u8> {
   if let Some(hdrs) = req.orig_headers
     && !hdrs.is_empty()
   {
-    let part3_hdr = format!(
-      "--{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n"
-    );
+    let part3_hdr = format!("--{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n");
     bytes.extend_from_slice(part3_hdr.as_bytes());
     bytes.extend_from_slice(hdrs);
     if !hdrs.ends_with(b"\r\n") {
@@ -200,7 +198,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   if verdict.class == BounceClass::InvalidRecipient {
     let acct = req.outbox.account_id.unwrap_or(0);
     for rcpt in &rcpt_li {
-      if plane
+      plane
         .suppress_recipient(&SuppressRecipientReq {
           tenant_id: req.tenant_id,
           account_id: acct,
@@ -209,11 +207,8 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
           detail: req.diagnostic,
           now_ms: req.now_ms,
         })
-        .await
-        .is_ok()
-      {
-        suppressed_cnt += 1;
-      }
+        .await?;
+      suppressed_cnt += 1;
     }
   }
 
@@ -245,8 +240,14 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   }
 
   // 3. Enforce RFC 5321 double-bounce suppression: never send a DSN to Null Reverse-Path `<>`.
-  let orig_sender = req.outbox.envelope_from.trim();
-  if orig_sender.is_empty() || orig_sender == "<>" {
+  let orig_sender = req
+    .outbox
+    .envelope_from
+    .trim()
+    .trim_start_matches('<')
+    .trim_end_matches('>')
+    .trim();
+  if orig_sender.is_empty() {
     return Ok(DsnOutcome {
       bounce_class: verdict.class,
       suppressed_cnt,
@@ -282,8 +283,14 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   // Deliver to local mailbox directly if the original sender owns a local account;
   // otherwise queue outbound outbox with Null Reverse-Path (`envelope_from = ""`).
   if let Some((owner_tenant, owner_domain_id)) = lookup_global_domain(plane, &sender_domain).await?
-    && let RouteOutcome::Accept(ctx) =
-      evaluate_route(plane, owner_tenant, owner_domain_id, orig_sender, req.now_ms).await?
+    && let RouteOutcome::Accept(ctx) = evaluate_route(
+      plane,
+      owner_tenant,
+      owner_domain_id,
+      orig_sender,
+      req.now_ms,
+    )
+    .await?
     && let RouteAction::Mailbox { account_id } = ctx.action
   {
     let subject = "Undelivered Mail Returned to Sender";
@@ -324,22 +331,23 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);
   }
-  let stage_id = plane.alloc_id("mail_outbox_id").await?;
-  let stage_key_text = forward_object_key(req.tenant_id.get(), stage_id);
-  let stage_key = ObjKey::parse(&stage_key_text)?;
+  let outbox_id = plane.alloc_id("mail_outbox_id").await?;
+  let canon_key_text = forward_object_key(req.tenant_id.get(), outbox_id);
+  let canon_key = ObjKey::parse(&canon_key_text)?;
   let _ = plane
     .obj()
-    .put(&stage_key, &dsn_raw, PutCond::if_absent())
+    .put(&canon_key, &dsn_raw, PutCond::if_absent())
     .await?;
-  let stage_blob_ref = blob_ref(
+  let canon_blob_ref = blob_ref(
     req.bucket_resource_id,
-    &stage_key_text,
+    &canon_key_text,
     &dsn_raw,
     placement_for_size(dsn_raw.len()),
   );
   let rcpt_vec = vec![orig_sender.to_owned()];
-  let mut outbox = match plane
-    .create_outbox_with(
+  let outbox = match plane
+    .create_outbox_with_id(
+      outbox_id,
       &OutboxReq {
         tenant_id: req.tenant_id,
         domain_id: req.outbox.domain_id,
@@ -348,7 +356,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
         envelope_from: "",
         rcpt_domain: &sender_domain,
         rcpt_to_li: &rcpt_vec,
-        raw_blob_ref: stage_blob_ref,
+        raw_blob_ref: canon_blob_ref,
         trace_id: req.outbox.trace_id,
         hop_depth: next_hop,
         now_ms: req.now_ms,
@@ -367,28 +375,10 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   {
     Ok(row) => row,
     Err(err) => {
-      let _ = plane.obj().delete(&stage_key).await;
+      let _ = plane.obj().delete(&canon_key).await;
       return Err(err);
     }
   };
-
-  if outbox.outbox_id != stage_id {
-    let canon_key_text = forward_object_key(req.tenant_id.get(), outbox.outbox_id);
-    let canon_key = ObjKey::parse(&canon_key_text)?;
-    let _ = plane
-      .obj()
-      .put(&canon_key, &dsn_raw, PutCond::if_absent())
-      .await?;
-    let canon_ref = blob_ref(
-      req.bucket_resource_id,
-      &canon_key_text,
-      &dsn_raw,
-      placement_for_size(dsn_raw.len()),
-    );
-    outbox.raw_blob_raw = icode::encode(&canon_ref);
-    plane.put_outbox(req.tenant_id, &outbox).await?;
-    let _ = plane.obj().delete(&stage_key).await;
-  }
 
   Ok(DsnOutcome {
     bounce_class: verdict.class,

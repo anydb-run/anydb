@@ -17,6 +17,7 @@ pub use lease::{ensure_v6_lease, lease_recover, lease_retire, lease_soft_fail};
 pub use report::{apply_ip_config, complete_recovery, mark_host_offline};
 pub use scheduler::{
   AttemptOutcome, AttemptReport, CompleteOutcome, LeasedOutbox, MailOutboxScheduler, SchedulerCfg,
+  TickBatch,
 };
 pub use select::{
   DEFAULT_V6_COOLDOWN_MS, SourceChoice, SourceOutcome, SourceOutcomeAction, SourceReq,

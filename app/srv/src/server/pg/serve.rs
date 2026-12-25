@@ -40,8 +40,8 @@ use super::{
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::deploy_channel;
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::service::PreloadedServices;
+#[cfg(any(feature = "role-compact", feature = "role-s3"))]
+use crate::server::node;
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -51,13 +51,17 @@ use crate::service::PreloadedServices;
   feature = "mail_send"
 ))]
 use crate::server::obj_adapter::NodeObjStore;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service::PreloadedServices;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
-    admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher},
+    admin_uds::{
+      BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher,
+    },
     bootstrap::{ListenerHandle, ServerBootstrap, await_listener_li, finish_serve},
     generic::{ModuleListener, ModuleServiceMask, RealModuleListener, cluster_node_id},
     kv_adapter::NodeKvBackend,
@@ -68,8 +72,6 @@ use crate::{
     scope::ModuleScope,
   },
 };
-#[cfg(any(feature = "role-compact", feature = "role-s3"))]
-use crate::server::node;
 
 /// Sole physical heartbeat of an otherwise idle infrastructure core.
 ///
@@ -309,9 +311,7 @@ where
   let infra_wake = instance.infra_wake();
   let scope = Rc::new(ModuleScope::new());
   let worker_cnt = instance.worker_core_cnt().max(1);
-  let pg_enabled = cfg
-    .engine_cfg(EngineId::PG)
-    .is_some_and(|cfg| cfg.enabled);
+  let pg_enabled = cfg.engine_cfg(EngineId::PG).is_some_and(|cfg| cfg.enabled);
   let tls_enabled = pg_enabled
     && cfg
       .engine_cfg(EngineId::PG)
@@ -320,7 +320,8 @@ where
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = cancel_server_cnt(worker_cnt, pg_enabled, tls_enabled, uds_enabled);
   check_cancel_core_cnt(server_cnt)?;
-  let (hub, port_li) = CancelHub::new(server_cnt.max(1)).map_err(|err| Error::Server(err.to_string()))?;
+  let (hub, port_li) =
+    CancelHub::new(server_cnt.max(1)).map_err(|err| Error::Server(err.to_string()))?;
   let mut plan = CancelPlan {
     hub,
     port_li: port_li.into_iter().map(Some).collect(),
@@ -338,7 +339,12 @@ where
     Some(net) => tls_listener_cfg(&cfg, net, engine.node_id_wire())?,
     None => None,
   };
-  let boot_ready = ensure_startup_bootstrap_wait(engine.tenant_plane(), cfg.node.consensus_peer_li.len() > 1, &stop).await?;
+  let boot_ready = ensure_startup_bootstrap_wait(
+    engine.tenant_plane(),
+    cfg.node.consensus_peer_li.len() > 1,
+    &stop,
+  )
+  .await?;
   let boot_gate = BootGate::new(boot_ready);
   spawn_bootstrap_poll_watcher(engine.tenant_plane(), &boot_gate, &stop)?;
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()))
@@ -358,6 +364,10 @@ where
   } else {
     admin_state
   };
+  #[cfg(feature = "worker_workerd")]
+  let has_node_obj = node_obj.is_some();
+  #[cfg(not(feature = "worker_workerd"))]
+  let has_node_obj = false;
   let worker_roles = prod_roles.unwrap_or_else(|| {
     let explicit = !cfg.node.enabled_role_li.is_empty();
     let compiled = CompiledRoleMask::current();
@@ -365,7 +375,7 @@ where
       sql: true,
       worker: compiled.worker
         && ((explicit && cfg.node.enabled_role_li.contains(&NodeRole::Worker))
-          || (!explicit && cfg!(feature = "worker_workerd"))),
+          || (!explicit && cfg!(feature = "worker_workerd") && has_node_obj)),
       cron: cfg!(feature = "role-cron")
         && explicit
         && cfg.node.enabled_role_li.contains(&NodeRole::Cron),
@@ -601,7 +611,9 @@ where
   // Release every held connection quota slice immediately before releasing the
   // compute node lease so a restarted node reuses capacity without waiting for TTL.
   let stop_deadline = hio_exec::try_now_ms().ok().map(|ms| {
-    DeadlineMs::new(ms.saturating_add(u64::try_from(NODE_LEASE_STOP_TIMEOUT.as_millis()).unwrap_or(5_000)))
+    DeadlineMs::new(
+      ms.saturating_add(u64::try_from(NODE_LEASE_STOP_TIMEOUT.as_millis()).unwrap_or(5_000)),
+    )
   });
   let stop_abort = AbortSource::new();
   if let Err(err) = shared_auth.stop(stop_deadline, &stop_abort.token()).await {

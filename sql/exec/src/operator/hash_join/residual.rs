@@ -163,32 +163,6 @@ impl<V: ColumnView> ColumnView for ResidualMappedView<'_, V> {
   }
 }
 
-/// Returns all-TRUE residual selection bits for `row_cnt` rows.
-fn residual_mask_all(row_cnt: usize) -> Vec<u64> {
-  let word_cnt = row_cnt.div_ceil(64);
-  let mut mask = vec![u64::MAX; word_cnt];
-  if row_cnt > 0 && row_cnt % 64 != 0
-    && let Some(last) = mask.last_mut()
-  {
-    *last = (1_u64 << (row_cnt % 64)) - 1;
-  }
-  mask
-}
-
-#[inline]
-fn residual_mask_set(mask: &mut [u64], row: usize) {
-  if let Some(word) = mask.get_mut(row / 64) {
-    *word |= 1_u64 << (row % 64);
-  }
-}
-
-#[inline]
-fn residual_mask_get(mask: &[u64], row: usize) -> bool {
-  mask
-    .get(row / 64)
-    .is_some_and(|word| word & (1_u64 << (row % 64)) != 0)
-}
-
 /// Whether one bound residual can run through the vector mask kernel.
 fn residual_bound_batch_ready(bound: &BoundScalar) -> bool {
   let slot = bound.slot.as_ref();
@@ -459,12 +433,12 @@ fn predicate_vector_mask<V: ColumnView>(
 ) -> Result<Option<Vec<u64>>> {
   match pred {
     Predicate::Always(value) => Ok(Some(if *value {
-      residual_mask_all(row_cnt)
+      bitmap_all_ones(row_cnt)
     } else {
       vec![0_u64; row_cnt.div_ceil(64)]
     })),
     Predicate::And(pred_li) => {
-      let mut out = residual_mask_all(row_cnt);
+      let mut out = bitmap_all_ones(row_cnt);
       for child in pred_li {
         let Some(mask) = predicate_vector_mask(child, view, row_cnt)? else {
           return Ok(None);
@@ -491,7 +465,7 @@ fn predicate_vector_mask<V: ColumnView>(
       let Some(mask) = predicate_vector_mask(inner, view, row_cnt)? else {
         return Ok(None);
       };
-      let all = residual_mask_all(row_cnt);
+      let all = bitmap_all_ones(row_cnt);
       Ok(Some(
         all
           .into_iter()

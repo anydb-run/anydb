@@ -4,13 +4,13 @@ use core::future::Future;
 
 use anydb_spi_obj::{
   ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjMeta, ObjResult, ObjStreamStore, PutCond,
-  RangeSpec, StreamClass, StreamGetReq, StreamPutInit,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 
 use crate::{
   cluster::PoolCluster,
   io::{CasCommitInput, ChunkWriteReq},
-  types::{ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE},
+  types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, chunk_limit_for_profile},
 };
 
 const MAX_RANGE_WINDOW_BYTES: usize = DEFAULT_HOT_CHUNK_BYTE;
@@ -29,11 +29,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       .await
       .map_err(ObjErr::from)?;
 
-    let chunk_limit = if init.cond.stream_class == StreamClass::ColdRepack {
-      DEFAULT_COLD_CHUNK_BYTE
-    } else {
-      DEFAULT_HOT_CHUNK_BYTE
-    };
+    let chunk_limit = chunk_limit_for_profile(prep.target.codec.profile(), init.cond.stream_class);
 
     let mut work_buf = Vec::with_capacity(init.chunk_byte.min(chunk_limit));
     let mut hasher = ChecksumHasher::new(init.checksum_alg);
@@ -143,6 +139,8 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
           obj_codec,
           obj_high_entropy,
           chunks: chunk_metas,
+          pack_needle_bytes: None,
+          inline_data: None,
         },
       )
       .await
@@ -171,8 +169,36 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       return Ok(0);
     }
 
-    // Stream raw single-chunk range reads in bounded stripe windows to cap working set.
-    if req.range.is_some() && target.chunks.len() == 1 && target.chunks[0].codec == CodecKind::Raw {
+    if let Some(inline) = target.inline_data {
+      if req.range.is_none() {
+        target.loc.checksum.verify(&inline)?;
+      }
+      let mut total = 0_u64;
+      for slice in inline[req_start as usize..req_end as usize].chunks(req.chunk_byte) {
+        total = total.saturating_add(slice.len() as u64);
+        on_chunk(slice.to_vec()).await?;
+      }
+      return Ok(total);
+    }
+
+    // Stream raw range reads in bounded stripe windows across single or multi-chunk Raw objects.
+    let all_hits_raw = req.range.is_some() && {
+      let mut cursor = 0_u64;
+      let mut raw_only = true;
+      for &chunk in &target.chunks {
+        let chunk_end = cursor + u64::from(chunk.raw_len);
+        if chunk_end > req_start && cursor < req_end && chunk.codec != CodecKind::Raw {
+          raw_only = false;
+          break;
+        }
+        cursor = chunk_end;
+        if cursor >= req_end {
+          break;
+        }
+      }
+      raw_only
+    };
+    if all_hits_raw {
       let stripe_unit = u64::from(target.codec.profile().stripe_byte.max(1));
       let win_size = (req.chunk_byte as u64)
         .max(stripe_unit)
@@ -182,7 +208,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       while pos < req_end {
         let len = (req_end - pos).min(win_size) as u32;
         let window = self
-          .range_read_single_raw(&req.key, &target, RangeSpec { off: pos, len })
+          .range_read_ec(&req.key, RangeSpec { off: pos, len })
           .await
           .map_err(ObjErr::from)?;
         for slice in window.chunks(req.chunk_byte) {

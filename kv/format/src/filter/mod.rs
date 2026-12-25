@@ -1,21 +1,30 @@
 //! Tagged, uncompressed, CRC32C-protected chunked SST filters backed by `xor_filter`.
 
+mod section;
 mod wire;
 
 use core::cmp::Ordering;
 
 use ihash::hash64;
-pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, FilterKind, SstFilterRef};
-use wire::{FilterInner, OwnedChunk, OwnedRangeDigest, encode_filter_frame};
+pub use section::FilterKind;
+use section::{FilterInner, OwnedChunk, OwnedRangeDigest};
+pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, SstFilterRef};
+use wire::{decode_filter_frame_owned, encode_filter_frame};
 use xor_filter::{
   Bf8, DEFAULT_BITS_PER_KEY, DEFAULT_MAX_LEN, DEFAULT_RESULT_BITS, FastLocalBloom, RangeDigest,
   Ribbon, Scratch, push_prefix_hash_after,
 };
 
-use crate::{
-  codec::{read_u32_le, read_u64_le},
-  error::{FormatErr, FormatResult},
-};
+use crate::error::{FormatErr, FormatResult};
+
+/// Extracts the byte prefix `[..split(key)]` hashed by point filters (e.g. `user_key` without TS).
+pub type KeySplitFn = fn(&[u8]) -> usize;
+
+/// Default key splitter hashing the full internal key unchanged.
+#[inline]
+pub const fn full_key_split(key: &[u8]) -> usize {
+  key.len()
+}
 
 /// Key count below which `FastLocalBloom` avoids Binary Fuse fixed header overhead.
 pub const SMALL_FILTER_KEY_LIMIT: usize = 128;
@@ -108,6 +117,7 @@ pub struct SstFilterBuilder {
   chunk_keys: usize,
   small_sst_omit: bool,
   range_max_len: u8,
+  key_split: KeySplitFn,
   scratch: Scratch,
   hash_buf: Vec<u64>,
   prefix_hashes: Vec<u64>,
@@ -125,6 +135,7 @@ impl SstFilterBuilder {
       chunk_keys: FILTER_CHUNK_KEYS,
       small_sst_omit: false,
       range_max_len: DEFAULT_MAX_LEN,
+      key_split: full_key_split,
       scratch: Scratch::new(),
       hash_buf: Vec::new(),
       prefix_hashes: Vec::new(),
@@ -165,10 +176,24 @@ impl SstFilterBuilder {
     self
   }
 
+  /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
+  #[inline]
+  pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
+    self.key_split = key_split;
+    self
+  }
+
   /// Current retained capacity of the reusable `xor_filter::Scratch` buffers.
   #[inline]
   pub fn scratch_bytes(&self) -> usize {
     self.scratch.bytes()
+  }
+
+  /// Appends one sorted key, hashing `&key[..key_split(key).min(key.len())]`.
+  pub fn push_key(&mut self, key: &[u8]) -> FormatResult<()> {
+    let split = (self.key_split)(key).min(key.len());
+    let h = hash64(&key[..split]);
+    self.push(key, h)
   }
 
   /// Appends one sorted key and its precomputed `ihash::hash64` digest.
@@ -457,6 +482,31 @@ impl SstFilter {
     self.may_contain_hash(hash)
   }
 
+  /// Probes whether any chunk overlapping `[prefix, end)` may contain `prefix` (`hash64(prefix)`).
+  pub fn may_contain_prefix_hash(&self, prefix: &[u8], end: &[u8], prefix_hash: u64) -> bool {
+    if self.omitted {
+      return true;
+    }
+    if self.chunk_li.is_empty() {
+      return false;
+    }
+    if self.has_bounds {
+      let start_idx = self
+        .chunk_li
+        .partition_point(|c| c.last_key.as_slice() < prefix);
+      for chunk in &self.chunk_li[start_idx..] {
+        if !end.is_empty() && chunk.first_key.as_slice() >= end {
+          break;
+        }
+        if chunk.inner.may_contain_hash(prefix_hash) {
+          return true;
+        }
+      }
+      return false;
+    }
+    self.may_contain_hash(prefix_hash)
+  }
+
   /// Probes whether any chunk may contain keys starting with `prefix`.
   pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
     if self.omitted {
@@ -471,20 +521,23 @@ impl SstFilter {
     })
   }
 
-  /// Probes whether any chunk may contain keys in `[lo, hi]`.
+  /// Probes whether any chunk may contain keys in inclusive `[lo, hi]`.
   pub fn may_have_range(&self, lo: &[u8], hi: &[u8]) -> bool {
     if self.omitted {
       return true;
     }
-    if self.chunk_li.is_empty() {
+    if self.chunk_li.is_empty() || lo > hi {
       return false;
     }
+    let mut hi_excl = Vec::with_capacity(hi.len() + 1);
+    hi_excl.extend_from_slice(hi);
+    hi_excl.push(0);
     self.chunk_li.iter().any(|c| {
       if self.has_bounds && (c.last_key.as_slice() < lo || c.first_key.as_slice() > hi) {
         return false;
       }
       match &c.range_digest {
-        Some(d) => d.as_ref().map_or(true, |r| r.may_have_range(lo, hi)),
+        Some(d) => d.as_ref().map_or(true, |r| r.may_have_range(lo, &hi_excl)),
         None => true,
       }
     })
@@ -505,130 +558,14 @@ impl SstFilter {
     )
   }
 
-  /// Verifies CRC32C first, rejects unknown tags or malformed layouts, and decodes into an owned filter.
+  /// Verifies CRC32C first, rejects unknown tags or malformed layouts, and decodes in a single pass.
   pub fn decode(raw: &[u8]) -> FormatResult<Self> {
-    let view = SstFilterRef::decode(raw)?;
-    let _ = view;
-    // Decode owned representation from the verified frame body.
-    decode_owned_after_verify(raw)
+    let decoded = decode_filter_frame_owned(raw)?;
+    Ok(Self {
+      omitted: decoded.omitted,
+      has_bounds: decoded.has_bounds,
+      has_range: decoded.has_range,
+      chunk_li: decoded.chunk_li,
+    })
   }
-}
-
-fn decode_owned_after_verify(raw: &[u8]) -> FormatResult<SstFilter> {
-  let crc_off = raw.len() - 4;
-  let flags = raw[6];
-  let has_bounds = flags & wire::FLAG_HAS_BOUNDS != 0;
-  let has_range = flags & wire::FLAG_HAS_RANGE_DIGEST != 0;
-  let omitted = flags & wire::FLAG_OMITTED != 0;
-  let chunk_cnt = read_u32_le(raw, 8)? as usize;
-  let body = &raw[..crc_off];
-  let mut pos = FILTER_HEADER_LEN;
-  let mut chunk_li = Vec::with_capacity(chunk_cnt.min(1024));
-
-  for _ in 0..chunk_cnt {
-    let (first_key, last_key) = if has_bounds {
-      let fk = read_len_prefixed_owned(body, &mut pos)?;
-      let lk = read_len_prefixed_owned(body, &mut pos)?;
-      (fk, lk)
-    } else {
-      (Vec::new(), Vec::new())
-    };
-    let inner = decode_filter_owned(body, &mut pos)?;
-    let range_digest = if has_range {
-      decode_range_digest_owned(body, &mut pos)?
-    } else {
-      None
-    };
-    chunk_li.push(OwnedChunk {
-      first_key,
-      last_key,
-      inner,
-      range_digest,
-    });
-  }
-  Ok(SstFilter {
-    omitted,
-    has_bounds,
-    has_range,
-    chunk_li,
-  })
-}
-
-fn read_len_prefixed_owned(buf: &[u8], pos: &mut usize) -> FormatResult<Vec<u8>> {
-  let len = read_u32_le(buf, *pos)? as usize;
-  let start = pos.checked_add(4).ok_or(FormatErr::Truncated)?;
-  let end = start.checked_add(len).ok_or(FormatErr::Truncated)?;
-  let slice = buf.get(start..end).ok_or(FormatErr::Truncated)?;
-  *pos = end;
-  Ok(slice.to_vec())
-}
-
-fn decode_filter_owned(buf: &[u8], pos: &mut usize) -> FormatResult<FilterInner> {
-  let &tag = buf.get(*pos).ok_or(FormatErr::Truncated)?;
-  let sec_len = read_u32_le(buf, pos.checked_add(1).ok_or(FormatErr::Truncated)?)? as usize;
-  let start = pos.checked_add(5).ok_or(FormatErr::Truncated)?;
-  let end = start.checked_add(sec_len).ok_or(FormatErr::Truncated)?;
-  let sec = buf.get(start..end).ok_or(FormatErr::Truncated)?;
-  *pos = end;
-
-  match tag {
-    0 => Ok(FilterInner::Empty),
-    1 => {
-      let seed = read_u64_le(sec, 0)?;
-      let block_n = read_u32_le(sec, 8)?;
-      let owned = FastLocalBloom::from_parts(seed, block_n, sec[16..].into())
-        .map_err(|_| FormatErr::InvalidBlock(Box::from("invalid FastLocalBloom layout")))?;
-      Ok(FilterInner::Bloom(owned))
-    }
-    2 => {
-      let n = read_u32_le(sec, 0)?;
-      let seed = read_u64_le(sec, 4)?;
-      let seg_len = read_u32_le(sec, 12)?;
-      let seg_count_len = read_u32_le(sec, 16)?;
-      let owned = Bf8::from_parts(n, seed, seg_len, seg_count_len, sec[24..].into())
-        .map_err(|_| FormatErr::InvalidBlock(Box::from("invalid Bf8 layout")))?;
-      Ok(FilterInner::Bf8(owned))
-    }
-    3 => {
-      let slot_n = read_u32_le(sec, 0)?;
-      let seed = read_u64_le(sec, 4)?;
-      let bits = sec[12];
-      let owned = Ribbon::from_parts(seed, slot_n, bits, sec[17..].into())
-        .map_err(|_| FormatErr::InvalidBlock(Box::from("invalid Ribbon layout")))?;
-      Ok(FilterInner::Ribbon(owned))
-    }
-    other => Err(FormatErr::InvalidBlock(
-      format!("unknown filter kind {other}").into(),
-    )),
-  }
-}
-
-fn decode_range_digest_owned(
-  buf: &[u8],
-  pos: &mut usize,
-) -> FormatResult<Option<OwnedRangeDigest>> {
-  let &present = buf.get(*pos).ok_or(FormatErr::Truncated)?;
-  *pos = pos.checked_add(1).ok_or(FormatErr::Truncated)?;
-  if present == 0 {
-    return Ok(None);
-  }
-  if present != 1 {
-    return Err(FormatErr::InvalidBlock(
-      format!("invalid range digest tag {present}").into(),
-    ));
-  }
-  let header_end = pos.checked_add(17).ok_or(FormatErr::Truncated)?;
-  if header_end > buf.len() {
-    return Err(FormatErr::Truncated);
-  }
-  let max_len = buf[*pos];
-  let seed = read_u64_le(buf, *pos + 1)?;
-  let block_n = read_u32_le(buf, *pos + 9)?;
-  let byte_len = read_u32_le(buf, *pos + 13)? as usize;
-  let data_end = header_end
-    .checked_add(byte_len)
-    .ok_or(FormatErr::Truncated)?;
-  let data = buf.get(header_end..data_end).ok_or(FormatErr::Truncated)?;
-  *pos = data_end;
-  OwnedRangeDigest::from_parts(seed, block_n, max_len, data.into()).map(Some)
 }

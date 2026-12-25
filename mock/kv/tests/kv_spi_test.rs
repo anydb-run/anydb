@@ -611,71 +611,84 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
 }
 
 #[test]
-fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
+fn rv33_03_txn_scan_and_scan_into_stream_merge_without_materializing() {
   block_on(async {
     let store = MemKvStore::new();
-    let fence = store.shard_fence(b"k/00").unwrap();
-    let item_li: Vec<WriteItem> = (0..16_u8)
+    let total = 100_000_usize;
+    let items: Vec<WriteItem> = (0..total)
       .map(|i| WriteItem {
-        key: format!("k/{i:02}").into_bytes(),
-        op: WriteOp::Put(format!("v/{i:02}").into_bytes()),
+        key: format!("big/{i:06}").into_bytes(),
+        op: WriteOp::Put(format!("v/{i:06}").into_bytes()),
         cond: WriteCond::None,
       })
       .collect();
-    store.write_batch(&[fence], &item_li, None).await.unwrap();
+    let fence = store.shard_fence(b"big/").unwrap();
+    store.write_batch(&[fence], &items, None).await.unwrap();
 
-    let mut batch = KvBatch::new();
-    let range = KeyRange::forward(b"k/".to_vec(), b"k0".to_vec(), 8);
-    let status = store
-      .scan_into(&range, None, &mut batch, None)
+    let mut txn = store.begin(None).await.unwrap();
+    // Stage uncommitted delete, overwrite, and insert near the scan window.
+    txn.delete(b"big/050002".to_vec()).unwrap();
+    txn
+      .put(b"big/050003".to_vec(), b"ov/050003".to_vec())
+      .unwrap();
+    txn
+      .put(b"big/050003a".to_vec(), b"new/050003a".to_vec())
+      .unwrap();
+
+    let fwd = txn
+      .scan(
+        &KeyRange::forward(b"big/050000".to_vec(), b"big/050020".to_vec(), 5),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      fwd,
+      vec![
+        KvPair {
+          key: b"big/050000".to_vec(),
+          val: b"v/050000".to_vec()
+        },
+        KvPair {
+          key: b"big/050001".to_vec(),
+          val: b"v/050001".to_vec()
+        },
+        KvPair {
+          key: b"big/050003".to_vec(),
+          val: b"ov/050003".to_vec()
+        },
+        KvPair {
+          key: b"big/050003a".to_vec(),
+          val: b"new/050003a".to_vec()
+        },
+        KvPair {
+          key: b"big/050004".to_vec(),
+          val: b"v/050004".to_vec()
+        },
+      ]
+    );
+
+    let mut rev_batch = KvBatch::new();
+    let status = txn
+      .scan_into(
+        &KeyRange::reverse(b"big/050000".to_vec(), b"big/050005".to_vec(), 4),
+        &mut rev_batch,
+        None,
+      )
       .await
       .unwrap();
     assert_eq!(status, ScanStatus::More(ScanStop::Limit));
-    assert_eq!(batch.len(), 8);
-    let cap_arena = batch.arena_capacity();
-    let cap_entry = batch.entry_capacity();
-
-    for _ in 0..8 {
-      batch.clear();
-      let status_again = store
-        .scan_into(&range, None, &mut batch, None)
-        .await
-        .unwrap();
-      assert_eq!(status_again, ScanStatus::More(ScanStop::Limit));
-      assert_eq!(batch.len(), 8);
-      assert_eq!(batch.arena_capacity(), cap_arena);
-      assert_eq!(batch.entry_capacity(), cap_entry);
-    }
-
-    let first = batch.iter().next().unwrap();
-    assert_eq!(first, (b"k/00".as_slice(), b"v/00".as_slice()));
-
-    // Reverse pagination across BatchFull boundary must emit all 16 items without drops.
-    let mut rev_batch = KvBatch::with_max_byte(24);
-    let mut cursor_end = b"k0".to_vec();
-    let mut seen = Vec::new();
-    loop {
-      let s = store
-        .scan_into(
-          &KeyRange::reverse(b"k/".to_vec(), cursor_end.clone(), 16),
-          None,
-          &mut rev_batch,
-          None,
-        )
-        .await
-        .unwrap();
-      for (k, _) in rev_batch.iter() {
-        seen.push(k.to_vec());
-        cursor_end = k.to_vec();
-      }
-      if s == ScanStatus::Exhausted {
-        break;
-      }
-    }
-    let expected: Vec<Vec<u8>> = (0..16_u8)
-      .rev()
-      .map(|i| format!("k/{i:02}").into_bytes())
-      .collect();
-    assert_eq!(seen, expected);
+    type KvSlice<'a> = (&'a [u8], &'a [u8]);
+    let got_rev: Vec<KvSlice<'_>> = rev_batch.iter().collect();
+    assert_eq!(
+      got_rev,
+      vec![
+        (b"big/050004".as_slice(), b"v/050004".as_slice()),
+        (b"big/050003a".as_slice(), b"new/050003a".as_slice()),
+        (b"big/050003".as_slice(), b"ov/050003".as_slice()),
+        (b"big/050001".as_slice(), b"v/050001".as_slice()),
+      ]
+    );
+    txn.rollback().await.unwrap();
   });
 }

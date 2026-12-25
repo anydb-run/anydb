@@ -1,23 +1,23 @@
 //! Tail-segment evacuation shrink and catalog checkpoint/cursor ops.
 
-use std::{mem::take, rc::Rc};
+use std::mem::take;
 
 use anydb_spi_obj::{ListPage, ListPageReq, ObjErr, ObjKey, ObjResult, VolStore};
 use hio::sync::MutexGuard;
 
 use crate::{
   catalog::{
-    CATALOG_DIR, CATALOG_LOCK_FILE, CATALOG_WAL_FILE, CatalogCheckpointStats, CatalogCursor,
-    CatalogEntry, CatalogIndex, CatalogScanStats, CheckpointMeta, CommitOp, CommitRecord,
-    append_wal_record, list_page_with_cursor, truncate_wal,
+    CATALOG_DIR, CATALOG_LOCK_FILE, CatalogCheckpointStats, CatalogCursor, CatalogEntry,
+    CatalogScanStats, CommitOp, CommitRecord, FlushReq, list_page_with_cursor,
   },
-  catalog_sync::{CatalogState, apply_wal_record, collect_live_snapshot, seed_active_seg_entries},
+  catalog_sync::{apply_wal_record, collect_active_seg_entries},
   cfg::{ScopeLockGuard, acquire_lock_file},
   format::pack_meta_flags,
   seal::estimate_seal_reserve,
   seg_io::{
-    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, SEGMENT_HEADER_LEN, append_frame_at,
-    map_vol_err, open_fresh_segment, read_frame_into_buf, usable_seg_count,
+    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, FrameWriteParts,
+    SEGMENT_HEADER_LEN, append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf,
+    usable_seg_count,
   },
   seg_proto::{
     SHRINK_STATE_DISCARDING, SHRINK_STATE_EVACUATING, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
@@ -63,18 +63,24 @@ impl<V: VolStore> DiskObjStore<V> {
       *self.vol_meta.borrow_mut() = vm;
     }
 
-    let all_live = self.collect_all_live().await?;
     let mut head_live_cnt = vec![0usize; target_seg_count as usize];
     let mut tail_entries: Vec<(String, CatalogEntry)> = Vec::new();
-    for (k, entry) in &all_live {
-      if entry.vol_id == 0 {
-        continue;
-      }
-      let seg_id = entry.vol_id - 1;
-      if seg_id < target_seg_count {
-        head_live_cnt[seg_id as usize] += 1;
-      } else {
-        tail_entries.push((k.clone(), *entry));
+    {
+      let mut cursor = {
+        let state = self.catalog.borrow();
+        CatalogCursor::new(state.lsm.indexes_newest_first(), state.overlay.clone())
+      };
+      cursor.seek_prefix("").await?;
+      while let Some((k, entry)) = cursor.next_entry().await? {
+        if entry.vol_id == 0 {
+          continue;
+        }
+        let seg_id = entry.vol_id - 1;
+        if seg_id < target_seg_count {
+          head_live_cnt[seg_id as usize] += 1;
+        } else {
+          tail_entries.push((k.as_str().to_owned(), entry));
+        }
       }
     }
 
@@ -109,7 +115,6 @@ impl<V: VolStore> DiskObjStore<V> {
       }
     }
 
-    let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
     let mut read_buf = take(&mut *self.read_scratch.borrow_mut());
     let mut write_buf = take(&mut *self.write_scratch.borrow_mut());
     for (k_str, entry) in tail_entries {
@@ -152,9 +157,12 @@ impl<V: VolStore> DiskObjStore<V> {
           seg_bytes,
           frame_off: cur_off,
         },
-        &hdr,
-        key_slice,
-        stored_slice,
+        FrameWriteParts {
+          hdr: &hdr,
+          key_bytes: key_slice,
+          stored_payload: stored_slice,
+          trailer: &[],
+        },
         AppendTailCtx {
           tail: &mut tail,
           write_scratch: &mut write_buf,
@@ -188,8 +196,12 @@ impl<V: VolStore> DiskObjStore<V> {
           meta_flags: pack_meta_flags(entry.codec, entry.stream_class, entry.high_entropy_hint),
         },
       };
-      let new_wal_len =
-        append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+      let new_wal_len = self
+        .wal_writer
+        .lock()
+        .await
+        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+        .await?;
       let mut state = self.catalog.borrow_mut();
       apply_wal_record(&mut state, rec, None)?;
       state.synced_wal_len = new_wal_len;
@@ -227,10 +239,14 @@ impl<V: VolStore> DiskObjStore<V> {
       *self.vol_meta.borrow_mut() = vm;
     }
     if self.catalog.borrow().active_seg_id != Some(new_active_id) {
-      let mut state = take(&mut *self.catalog.borrow_mut());
-      let seed_res = seed_active_seg_entries(&mut state, new_active_id).await;
-      *self.catalog.borrow_mut() = state;
-      seed_res?;
+      let (lsm, overlay) = {
+        let state = self.catalog.borrow();
+        (state.lsm.clone(), state.overlay.clone())
+      };
+      let (active_entries, _) = collect_active_seg_entries(&lsm, &overlay, new_active_id).await?;
+      let mut state = self.catalog.borrow_mut();
+      state.active_seg_id = Some(new_active_id);
+      state.active_seg_entries = active_entries;
     }
 
     let discard_len = old_cap.saturating_sub(target_bytes);
@@ -252,7 +268,7 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(())
   }
 
-  /// Compacts the unified catalog WAL into a fresh `prefix_block` + `eliasfano` `catalog.idx` checkpoint.
+  /// Flushes the overlay to an L0 immutable LSM segment and runs 10x leveled compaction.
   pub async fn checkpoint_catalog(&self) -> ObjResult<CatalogCheckpointStats> {
     let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
@@ -262,20 +278,17 @@ impl<V: VolStore> DiskObjStore<V> {
 
   pub(crate) async fn checkpoint_catalog_locked(&self) -> ObjResult<CatalogCheckpointStats> {
     let catalog_dir = self.cfg.root.join(CATALOG_DIR);
-    let wal_path = catalog_dir.join(CATALOG_WAL_FILE);
     self.reload_catalog_state_only().await?;
 
-    let (snap_state, next_lsn, max_version, next_gen) = {
+    let (lsm, overlay, next_lsn, max_version) = {
       let state = self.catalog.borrow();
-      let snap = CatalogState {
-        index: state.index.clone(),
-        overlay: state.overlay.clone(),
-        ..Default::default()
-      };
-      let next_gen = state.index.as_ref().map_or(1, |idx| idx.meta().idx_gen + 1);
-      (snap, state.next_lsn, state.max_version, next_gen)
+      (
+        state.lsm.clone(),
+        state.overlay.clone(),
+        state.next_lsn,
+        state.max_version,
+      )
     };
-    let merged = collect_live_snapshot(&snap_state).await?;
     let mut fences: Vec<(String, u64)> = self
       .fence_cache
       .borrow()
@@ -283,26 +296,27 @@ impl<V: VolStore> DiskObjStore<V> {
       .map(|(scope, epoch)| (scope.clone(), epoch.0))
       .collect();
     fences.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let meta = CheckpointMeta {
-      checkpoint_lsn: next_lsn,
-      max_version,
-      idx_gen: next_gen,
-    };
 
-    let idx = CatalogIndex::write_sorted_checkpoint(
-      &catalog_dir,
-      merged,
-      &fences,
-      meta,
-      self.cfg.sync_policy,
-    )
-    .await?;
-    let stats = idx.checkpoint_stats();
-    truncate_wal(&wal_path, 0, self.cfg.sync_policy).await?;
+    let (new_lsm, stats) = lsm
+      .flush_and_compact(FlushReq {
+        catalog_dir: &catalog_dir,
+        overlay: &overlay,
+        fences: &fences,
+        checkpoint_lsn: next_lsn,
+        max_version,
+        sync_policy: self.cfg.sync_policy,
+      })
+      .await?;
+    self
+      .wal_writer
+      .lock()
+      .await
+      .truncate(0, self.cfg.sync_policy)
+      .await?;
 
     let mut state = self.catalog.borrow_mut();
-    state.synced_idx_gen = idx.meta().idx_gen;
-    state.index = Some(Rc::new(idx));
+    state.synced_gen = new_lsm.gen_pair();
+    state.lsm = new_lsm;
     state.overlay.clear();
     state.synced_wal_len = 0;
     Ok(stats)
@@ -314,12 +328,12 @@ impl<V: VolStore> DiskObjStore<V> {
     self.lookup_live_entry_locked(key).await
   }
 
-  /// Opens an ordered bidirectional cursor over the merged catalog checkpoint and WAL overlay.
+  /// Opens an ordered bidirectional cursor over the merged catalog LSM segments and WAL overlay.
   pub async fn catalog_cursor(&self) -> ObjResult<CatalogCursor> {
     let _guard = self.refresh_catalog_only().await?;
     let state = self.catalog.borrow();
     Ok(CatalogCursor::new(
-      state.index.clone(),
+      state.lsm.indexes_newest_first(),
       state.overlay.clone(),
     ))
   }
@@ -332,7 +346,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let _guard = self.refresh_catalog_only().await?;
     let cursor = {
       let state = self.catalog.borrow();
-      CatalogCursor::new(state.index.clone(), state.overlay.clone())
+      CatalogCursor::new(state.lsm.indexes_newest_first(), state.overlay.clone())
     };
     list_page_with_cursor(cursor, req).await
   }
@@ -346,18 +360,5 @@ impl<V: VolStore> DiskObjStore<V> {
       _file: file,
       _gate: gate,
     })
-  }
-
-  pub(crate) async fn collect_all_live(&self) -> ObjResult<Vec<(String, CatalogEntry)>> {
-    let (idx, overlay) = {
-      let state = self.catalog.borrow();
-      (state.index.clone(), state.overlay.clone())
-    };
-    let tmp = CatalogState {
-      index: idx,
-      overlay,
-      ..Default::default()
-    };
-    collect_live_snapshot(&tmp).await
   }
 }

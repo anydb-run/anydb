@@ -21,6 +21,26 @@ pub struct DatabasePhysTableAlloc {
   pub meta: DatabaseMeta,
 }
 
+/// Name-index cleanup mode executed inside the same chunk transaction as row deletion.
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkNamePolicy {
+  /// Delete scanned keys only.
+  None,
+  /// Delete owned schema-scoped `SYS_META_NAME` entries for deleted objects.
+  SchemaDirect {
+    org_id: u64,
+    db_id: u64,
+    schema_id: u64,
+    kind: CatalogNameKind,
+  },
+  /// Delete owned database-scoped `CatalogNameKind::Extension` entries for deleted extensions.
+  Extension {
+    org_id: u64,
+    db_id: u64,
+    schema_id: u64,
+  },
+}
+
 impl<B: KvStore> Catalog<B> {
   /// Atomically allocates the next physical table id from one database row.
   ///
@@ -212,6 +232,28 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
+    self
+      .delete_range_chunked_fenced(
+        (begin, end),
+        fence_key,
+        expect_present,
+        ChunkNamePolicy::None,
+        budget,
+      )
+      .await
+  }
+
+  /// Deletes every row in `[begin, end)` in bounded transactions while `fence_key`
+  /// keeps the expected presence, optionally deleting owned `SYS_META_NAME` keys atomically.
+  pub(crate) async fn delete_range_chunked_fenced(
+    &self,
+    range: (Vec<u8>, Vec<u8>),
+    fence_key: &[u8],
+    expect_present: bool,
+    name_policy: ChunkNamePolicy,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let (begin, end) = range;
     let mut attempt = 0_u32;
     loop {
       let deadline = budget_deadline(budget)?;
@@ -232,10 +274,63 @@ impl<B: KvStore> Catalog<B> {
         break;
       }
       let has_more = pair_li.len() >= DELETE_CHUNK;
-      let mut mutation_li: Vec<CatalogMutation> = pair_li
-        .into_iter()
-        .map(|pair| CatalogMutation::delete(&pair.key))
-        .collect();
+      let cap = match name_policy {
+        ChunkNamePolicy::None => pair_li.len().saturating_add(1),
+        ChunkNamePolicy::SchemaDirect { .. } | ChunkNamePolicy::Extension { .. } => {
+          pair_li.len().saturating_mul(2).saturating_add(1)
+        }
+      };
+      let mut mutation_li = Vec::with_capacity(cap);
+      let mut candidates: Vec<(u64, Vec<u8>)> = Vec::new();
+      for pair in pair_li {
+        match name_policy {
+          ChunkNamePolicy::None => {}
+          ChunkNamePolicy::SchemaDirect {
+            org_id,
+            db_id,
+            schema_id,
+            kind,
+          } => {
+            let meta = MetaObject::decode(&pair.val)?;
+            let nk = meta_name_key(org_id, db_id, schema_id, kind, meta.name.as_str());
+            candidates.push((meta.object_id, nk));
+          }
+          ChunkNamePolicy::Extension {
+            org_id,
+            db_id,
+            schema_id: _,
+          } => {
+            let meta = MetaObject::decode(&pair.val)?;
+            let nk = meta_name_key(
+              org_id,
+              db_id,
+              0,
+              CatalogNameKind::Extension,
+              meta.name.as_str(),
+            );
+            candidates.push((meta.object_id, nk));
+          }
+        }
+        mutation_li.push(CatalogMutation::delete(&pair.key));
+      }
+      if !candidates.is_empty() {
+        let nk_ref_li: Vec<&[u8]> = candidates.iter().map(|(_, k)| k.as_slice()).collect();
+        let val_li = txn.batch_get(&nk_ref_li, deadline).await?;
+        for ((oid, nk), val_opt) in candidates.into_iter().zip(val_li) {
+          let owned = match (val_opt, name_policy) {
+            (Some(val_raw), ChunkNamePolicy::SchemaDirect { .. }) => {
+              meta::decode_u64_be_val(&val_raw).ok() == Some(oid)
+            }
+            (Some(val_raw), ChunkNamePolicy::Extension { schema_id, .. }) => {
+              meta::decode_db_named_val(&val_raw) == Some((schema_id, oid))
+            }
+            _ => false,
+          };
+          if owned {
+            mutation_li.push(CatalogMutation::delete(&nk));
+          }
+        }
+      }
       mutation_li.push(
         CatalogMutation::lock(fence_key).with_cond(if expect_present {
           WriteCond::IfPresent

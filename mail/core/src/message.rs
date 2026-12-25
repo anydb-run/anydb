@@ -1,34 +1,81 @@
-//! Mail message storage, MIME parsing, attachment handling and outbound submission.
+//! Mail message storage, MIME parsing, folder/UID/mod_seq allocation, and outbound submission (`ML28`).
 
 use std::result::Result as StdResult;
 
-use anydb_spi_kv::{KvErr, KvStore, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
-use anydb_spi_rel::{
-  RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
-  decode_static_row_with,
-};
-use anydb_spi_type::{RowScratch, TenantId};
+use anydb_spi_rel::{RelErr, RelRow, RelStaticTable, RelTxn};
+use anydb_spi_type::TenantId;
 
 use crate::{
   error::{Error, Result},
-  key::{attachment_object_key, blob_ref, forward_object_key, raw_object_key, worker_object_key},
+  folder::ensure_target_folder_in_txn,
+  key::{attachment_object_key, blob_ref, raw_object_key},
   mailbox::OutboxReq,
   model::{
-    AccountRecord, AccountRecordKey, AttachmentInput, AttachmentRecord, AttachmentRecordKey,
-    DIRECTION_INBOUND, DIRECTION_OUTBOUND, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_QUEUED,
-    MESSAGE_STORED, MailDomainRecord, MailDomainRecordKey, MessageRecord, MessageRecordKey,
-    OutboxRecord, QUOTA_SCOPE_ACCOUNT, QUOTA_SCOPE_DOMAIN, placement_for_size,
+    AccountRecord, AccountRecordKey, AttachmentInput, AttachmentRecord, DIRECTION_INBOUND,
+    DIRECTION_OUTBOUND, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_QUEUED, MESSAGE_STORED,
+    MailDomainRecord, MailDomainRecordKey, MessageRecord, OutboxRecord, QUOTA_SCOPE_ACCOUNT,
+    QUOTA_SCOPE_DOMAIN, placement_for_size,
   },
-  platform::{MailPlane, RelTxnRawWriter, current_ms},
+  model_folder::{
+    BLOB_KIND_MAILBOX, FOLDER_INBOX, FOLDER_SENT, MSG_FLAG_SEEN, MailFolderRecord,
+  },
+  model_sync::MailSyncStateRecord,
+  platform::{MailPlane, RelTxnRawWriter},
   quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
-  reclaim::{
-    ActivePublishGuard, MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE,
-    RECLAIM_KIND_PENDING_PUBLISH, reclaim_key,
-  },
+  reclaim::{ActivePublishGuard, MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_PUBLISH},
+  sync::{bump_email_mod_seq, load_or_init_sync_state_in_txn},
+  thread::{ThreadAssignReq, assign_thread_and_meta_in_txn},
 };
 
 const TXN_RETRY_LIMIT: usize = 8;
+
+/// Pre-parsed inbound delivery request reusing a single [`mime_stream::ParsedMail`] (`ML13`, `ML28`).
+pub struct ParsedInboundReq<'a> {
+  /// Message metadata and raw RFC 5322 bytes.
+  pub input: &'a InboundMessageInput<'a>,
+  /// Pre-parsed MIME structure guaranteeing single-pass parsing across recipients.
+  pub parsed: &'a mime_stream::ParsedMail,
+  /// Extracted attachment slices referencing `input.raw_eml`.
+  pub attachment_li: &'a [AttachmentInput<'a>],
+  /// Target destination folder identifier (`FOLDER_INBOX` by default).
+  pub folder_id: u32,
+  /// Initial IMAP system flag bitmask (`0` by default).
+  pub flag_mask: u32,
+}
+
+impl<'a> ParsedInboundReq<'a> {
+  /// Builds an unread inbound request targeting `FOLDER_INBOX`.
+  #[must_use]
+  pub const fn inbox(
+    input: &'a InboundMessageInput<'a>,
+    parsed: &'a mime_stream::ParsedMail,
+    attachment_li: &'a [AttachmentInput<'a>],
+  ) -> Self {
+    Self {
+      input,
+      parsed,
+      attachment_li,
+      folder_id: FOLDER_INBOX,
+      flag_mask: 0,
+    }
+  }
+
+  /// Overrides the target folder identifier (`FOLDER_INBOX`, `FOLDER_JUNK`, etc.).
+  #[must_use]
+  pub const fn with_folder(mut self, folder_id: u32) -> Self {
+    self.folder_id = folder_id;
+    self
+  }
+
+  /// Overrides initial IMAP flags on the inserted message.
+  #[must_use]
+  pub const fn with_flags(mut self, flag_mask: u32) -> Self {
+    self.flag_mask = flag_mask;
+    self
+  }
+}
 
 /// Request arguments for storing one outbound submission message.
 pub struct OutboundMessageInput<'a> {
@@ -66,35 +113,62 @@ pub fn parse_mail_raw(raw: &[u8]) -> Result<mime_stream::ParsedMail> {
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
-  /// Stores one inbound message, attachments, account quota/UID update, and caller raw writes
-  /// inside a single `KvRelTxn`.
+  /// Stores one inbound message, attachments, folder UID/mod_seq/thread metadata, and caller raw
+  /// writes inside a single `KvRelTxn`.
   pub async fn store_inbound_message_with<F, E>(
     &self,
     tenant_id: TenantId,
     account_id: u64,
     input: &InboundMessageInput<'_>,
     attachment_li: &[AttachmentInput<'_>],
+    stage: F,
+  ) -> StdResult<MessageRecord, E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &MessageRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    let parsed = parse_mail_raw(input.raw_eml)?;
+    self
+      .store_inbound_message_parsed_with(
+        tenant_id,
+        account_id,
+        &ParsedInboundReq::inbox(input, &parsed, attachment_li),
+        stage,
+      )
+      .await
+  }
+
+  /// Single-pass variant of [`Self::store_inbound_message_with`] reusing a pre-parsed
+  /// [`mime_stream::ParsedMail`] across multi-recipient local delivery (`ML13`, `ML28`).
+  pub async fn store_inbound_message_parsed_with<F, E>(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    req: &ParsedInboundReq<'_>,
     mut stage: F,
   ) -> StdResult<MessageRecord, E>
   where
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &MessageRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
+    let input = req.input;
+    let attachment_li = req.attachment_li;
+    let _ = req.parsed;
     let Some(initial_account) = self.get_account(tenant_id, account_id).await? else {
       return Err(Error::NotFound.into());
     };
-    let _parsed = parse_mail_raw(input.raw_eml)?;
     let attachment_cnt = u16::try_from(attachment_li.len())
       .map_err(|_| Error::InvalidArgument("too many attachments"))?;
-    let mut total_size = input.raw_eml.len() as u64;
+    let raw_size_byte = input.raw_eml.len() as u64;
+    let mut storage_size_byte = raw_size_byte;
     for attachment in attachment_li {
-      total_size = total_size
+      storage_size_byte = storage_size_byte
         .checked_add(attachment.data.len() as u64)
         .ok_or(Error::QuotaExceeded)?;
     }
     let preflight_used = initial_account
       .storage_used_byte
-      .checked_add(total_size)
+      .checked_add(storage_size_byte)
       .ok_or(Error::QuotaExceeded)?;
     if initial_account.storage_quota_byte > 0 && preflight_used > initial_account.storage_quota_byte
     {
@@ -177,7 +251,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         let _ = txn.rollback().await;
         return Err(Error::NotFound.into());
       };
-      let Some(new_used) = account.storage_used_byte.checked_add(total_size) else {
+      let Some(new_used) = account.storage_used_byte.checked_add(storage_size_byte) else {
         let _ = txn.rollback().await;
         return Err(Error::QuotaExceeded.into());
       };
@@ -185,6 +259,50 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         let _ = txn.rollback().await;
         return Err(Error::QuotaExceeded.into());
       }
+
+      let mut folder = match ensure_target_folder_in_txn(
+        &mut txn,
+        tenant_id,
+        account_id,
+        req.folder_id,
+        input.now_ms,
+      )
+      .await
+      {
+        Ok(f) => f,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      let mut sync =
+        load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, input.now_ms).await?;
+      let mod_seq = bump_email_mod_seq(&mut sync, input.now_ms);
+      let mailbox_uid = folder.next_uid.max(1);
+      folder.next_uid = mailbox_uid.saturating_add(1);
+      folder.highest_mod_seq = mod_seq;
+      folder.total_cnt = folder.total_cnt.saturating_add(1);
+      if (req.flag_mask & MSG_FLAG_SEEN) == 0 {
+        folder.unread_cnt = folder.unread_cnt.saturating_add(1);
+      }
+      folder.size_byte = folder.size_byte.saturating_add(storage_size_byte);
+      folder.updated_ms = input.now_ms;
+
+      let thread_id = assign_thread_and_meta_in_txn(
+        &mut txn,
+        &ThreadAssignReq {
+          tenant_id,
+          account_id,
+          message_id,
+          attachment_cnt,
+          raw_size_byte,
+          raw_eml: input.raw_eml,
+          rfc_message_id: input.rfc_message_id,
+          subject: input.subject,
+          internal_date_ms: input.now_ms,
+        },
+      )
+      .await?;
 
       let record = MessageRecord {
         message_id,
@@ -200,17 +318,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         snippet: input.snippet.to_owned(),
         auth_result_mask: input.auth_result_mask,
         raw_blob_raw: raw_blob_raw.clone(),
-        total_size_byte: total_size,
+        raw_size_byte,
+        storage_size_byte,
         attachment_cnt,
-        folder_id: 0,
-        uid_validity: account.uid_validity,
-        mailbox_uid: account.next_uid,
-        flag_mask: 0,
-        mod_seq: 1,
+        folder_id: folder.folder_id,
+        uid_validity: folder.uid_validity,
+        mailbox_uid,
+        flag_mask: req.flag_mask,
+        keyword_mask: 0,
+        create_seq: mod_seq,
+        mod_seq,
+        thread_id,
+        blob_kind: BLOB_KIND_MAILBOX,
+        internal_date_ms: input.now_ms,
         created_ms: input.now_ms,
       };
       account.storage_used_byte = new_used;
-      account.next_uid = account.next_uid.saturating_add(1);
       account.updated_ms = input.now_ms;
 
       for row in &attachment_rows {
@@ -218,6 +341,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           .await
           .map_err(Error::from)?;
       }
+      MailSyncStateRecord::put(&mut txn, &sync)
+        .await
+        .map_err(Error::from)?;
+      MailFolderRecord::put(&mut txn, &folder)
+        .await
+        .map_err(Error::from)?;
       MessageRecord::put(&mut txn, &record)
         .await
         .map_err(Error::from)?;
@@ -261,212 +390,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await
   }
 
-  /// Loads one message row.
-  pub async fn get_message(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-  ) -> Result<Option<MessageRecord>> {
-    let txn = self.begin_for(tenant_id, MessageRecord::TABLE).await?;
-    let key = MessageRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      message_id,
-    };
-    Ok(MessageRecord::get(&txn, &key).await?)
-  }
-
-  /// Deletes one message row plus its attachment rows and releases account quota atomically.
-  pub async fn delete_message(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-  ) -> Result<bool> {
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let start_handle = AttachmentRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      message_id,
-      part_idx: 0,
-    }
-    .to_handle()
-    .into_vec();
-    let end_handle = if let Some(next_msg) = message_id.checked_add(1) {
-      AttachmentRecordKey {
-        tenant_id: tenant_id.get(),
-        account_id,
-        message_id: next_msg,
-        part_idx: 0,
-      }
-      .to_handle()
-      .into_vec()
-    } else if let Some(next_acct) = account_id.checked_add(1) {
-      AttachmentRecordKey {
-        tenant_id: tenant_id.get(),
-        account_id: next_acct,
-        message_id: 0,
-        part_idx: 0,
-      }
-      .to_handle()
-      .into_vec()
-    } else {
-      Vec::new()
-    };
-
-    let msg_key = MessageRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      message_id,
-    };
-    let acct_key = AccountRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-    };
-
-    for attempt in 0..TXN_RETRY_LIMIT {
-      let mut txn = self.begin_for(tenant_id, MessageRecord::TABLE).await?;
-      let Some(record) = MessageRecord::get(&txn, &msg_key).await? else {
-        txn.rollback().await?;
-        return Ok(false);
-      };
-
-      let range = RowRange::forward(
-        shard.clone(),
-        start_handle.clone(),
-        end_handle.clone(),
-        usize::MAX,
-      );
-      let mut scan = txn.scan(AttachmentRecord::TABLE, &range).await?;
-      let mut batch = RowBatch::new();
-      let mut scratch = RowScratch::new();
-      let mut part_li = Vec::new();
-      while scan.next_batch(&mut batch, 256).await? > 0 {
-        for raw in batch.iter() {
-          scratch.clear();
-          let attachment = decode_static_row_with::<AttachmentRecord>(raw.val, &mut scratch)?;
-          if attachment.account_id == account_id && attachment.message_id == message_id {
-            part_li.push(attachment.part_idx);
-          }
-        }
-      }
-      drop(scan);
-
-      for &part_idx in &part_li {
-        AttachmentRecord::remove(
-          &mut txn,
-          &AttachmentRecordKey {
-            tenant_id: tenant_id.get(),
-            account_id,
-            message_id,
-            part_idx,
-          },
-        )
-        .await?;
-      }
-      MessageRecord::remove(&mut txn, &msg_key).await?;
-
-      let pending_delete = MailObjReclaimEntry {
-        kind: RECLAIM_KIND_PENDING_DELETE,
-        body_kind: RECLAIM_BODY_MAILBOX,
-        tenant_id: tenant_id.get(),
-        account_id,
-        message_id,
-        attachment_cnt: record.attachment_cnt,
-        part_idx_li: part_li,
-        raw_pending: true,
-        created_ms: record.created_ms,
-      };
-      txn.put_raw_cond(
-        reclaim_key(tenant_id, account_id, message_id),
-        icode::encode(&pending_delete),
-        WriteCond::None,
-      )?;
-
-      if let Some(mut account) = AccountRecord::get(&txn, &acct_key).await? {
-        account.storage_used_byte = account
-          .storage_used_byte
-          .saturating_sub(record.total_size_byte);
-        account.updated_ms = current_ms();
-        AccountRecord::put(&mut txn, &account).await?;
-      }
-
-      match txn.commit().await {
-        Ok(_) => return Ok(true),
-        Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
-          continue;
-        }
-        Err(err) => return Err(err.into()),
-      }
-    }
-    Err(Error::Conflict)
-  }
-
-  /// Loads one attachment row.
-  pub async fn get_attachment(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-    part_idx: u16,
-  ) -> Result<Option<AttachmentRecord>> {
-    let txn = self.begin_for(tenant_id, AttachmentRecord::TABLE).await?;
-    let key = AttachmentRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      message_id,
-      part_idx,
-    };
-    Ok(AttachmentRecord::get(&txn, &key).await?)
-  }
-
-  /// Reads the original `.eml` bytes back from object storage.
-  pub async fn read_message_raw(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-  ) -> Result<Vec<u8>> {
-    let Some(record) = self.get_message(tenant_id, account_id, message_id).await? else {
-      return Err(Error::NotFound);
-    };
-    let blob_ref = record.raw_blob_ref()?;
-    let key_text = raw_object_key(tenant_id.get(), account_id, message_id);
-    let key = ObjKey::parse(&key_text)?;
-    let data = self.obj.get(&key).await?.data;
-    if ihash::hash256(&data) != blob_ref.content_hash {
-      return Err(Error::InvalidRow("raw message content hash mismatch"));
-    }
-    Ok(data)
-  }
-
-  /// Reads one attachment payload back from object storage.
-  pub async fn read_attachment(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-    part_idx: u16,
-  ) -> Result<Vec<u8>> {
-    let Some(record) = self
-      .get_attachment(tenant_id, account_id, message_id, part_idx)
-      .await?
-    else {
-      return Err(Error::NotFound);
-    };
-    let b_ref = record.blob_ref()?;
-    let key_text = attachment_object_key(tenant_id.get(), account_id, message_id, part_idx);
-    let key = ObjKey::parse(&key_text)?;
-    let data = self.obj.get(&key).await?.data;
-    if ihash::hash256(&data) != b_ref.content_hash {
-      return Err(Error::InvalidRow("attachment content hash mismatch"));
-    }
-    Ok(data)
-  }
-
-  /// Stores one outbound message, its outbox task, account quota/UID update, and caller raw
-  /// writes inside a single `KvRelTxn`.
+  /// Stores one outbound message, its outbox task, folder/UID/mod_seq/thread metadata, account
+  /// quota update, and caller raw writes inside a single `KvRelTxn`.
   pub async fn store_outbound_message_with<F, E>(
     &self,
     tenant_id: TenantId,
@@ -487,10 +412,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let parsed = parse_mail_raw(req.raw_eml)?;
     let rcpt_delta =
       u32::try_from(req.envelope_to_li.len().max(1)).map_err(|_| Error::QuotaExceeded)?;
-    let total_size = req.raw_eml.len() as u64;
+    let raw_size_byte = req.raw_eml.len() as u64;
+    let storage_size_byte = raw_size_byte;
     let preflight_used = initial_account
       .storage_used_byte
-      .checked_add(total_size)
+      .checked_add(storage_size_byte)
       .ok_or(Error::QuotaExceeded)?;
     if initial_account.storage_quota_byte > 0 && preflight_used > initial_account.storage_quota_byte
     {
@@ -568,7 +494,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         let _ = txn.rollback().await;
         return Err(Error::NotFound.into());
       };
-      let Some(new_used) = account.storage_used_byte.checked_add(total_size) else {
+      let Some(new_used) = account.storage_used_byte.checked_add(storage_size_byte) else {
         let _ = txn.rollback().await;
         return Err(Error::QuotaExceeded.into());
       };
@@ -623,6 +549,40 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         return Err(err.into());
       }
 
+      let mut sent_folder = ensure_target_folder_in_txn(
+        &mut txn,
+        tenant_id,
+        account_id,
+        FOLDER_SENT,
+        req.now_ms,
+      )
+      .await?;
+      let mut sync =
+        load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, req.now_ms).await?;
+      let mod_seq = bump_email_mod_seq(&mut sync, req.now_ms);
+      let mailbox_uid = sent_folder.next_uid.max(1);
+      sent_folder.next_uid = mailbox_uid.saturating_add(1);
+      sent_folder.highest_mod_seq = mod_seq;
+      sent_folder.total_cnt = sent_folder.total_cnt.saturating_add(1);
+      sent_folder.size_byte = sent_folder.size_byte.saturating_add(storage_size_byte);
+      sent_folder.updated_ms = req.now_ms;
+
+      let thread_id = assign_thread_and_meta_in_txn(
+        &mut txn,
+        &ThreadAssignReq {
+          tenant_id,
+          account_id,
+          message_id,
+          attachment_cnt: 0,
+          raw_size_byte,
+          raw_eml: req.raw_eml,
+          rfc_message_id: &rfc_message_id,
+          subject: &subject,
+          internal_date_ms: req.now_ms,
+        },
+      )
+      .await?;
+
       let record = MessageRecord {
         message_id,
         account_id,
@@ -637,21 +597,32 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         snippet: parsed.snippet.clone(),
         auth_result_mask: 0,
         raw_blob_raw: raw_blob_raw.clone(),
-        total_size_byte: total_size,
+        raw_size_byte,
+        storage_size_byte,
         attachment_cnt: 0,
-        folder_id: 0,
-        uid_validity: account.uid_validity,
-        mailbox_uid: account.next_uid,
-        flag_mask: 0,
-        mod_seq: 1,
+        folder_id: sent_folder.folder_id,
+        uid_validity: sent_folder.uid_validity,
+        mailbox_uid,
+        flag_mask: MSG_FLAG_SEEN,
+        keyword_mask: 0,
+        create_seq: mod_seq,
+        mod_seq,
+        thread_id,
+        blob_kind: BLOB_KIND_MAILBOX,
+        internal_date_ms: req.now_ms,
         created_ms: req.now_ms,
       };
       let mut outbox = outbox_template.clone();
       outbox.domain_id = account.domain_id;
       account.storage_used_byte = new_used;
-      account.next_uid = account.next_uid.saturating_add(1);
       account.updated_ms = req.now_ms;
 
+      MailSyncStateRecord::put(&mut txn, &sync)
+        .await
+        .map_err(Error::from)?;
+      MailFolderRecord::put(&mut txn, &sent_folder)
+        .await
+        .map_err(Error::from)?;
       MessageRecord::put(&mut txn, &record)
         .await
         .map_err(Error::from)?;
@@ -693,61 +664,5 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self
       .store_outbound_message_with(tenant_id, account_id, req, |_, _, _| Ok::<(), Error>(()))
       .await
-  }
-
-  /// Reads raw `.eml` bytes referenced by an outbox row even if the mailbox row was deleted.
-  pub async fn read_outbox_raw(&self, tenant_id: TenantId, outbox_id: u64) -> Result<Vec<u8>> {
-    let Some(outbox) = self.get_outbox(tenant_id, outbox_id).await? else {
-      return Err(Error::NotFound);
-    };
-    let blob_ref = outbox.raw_blob_ref()?;
-    let key_text = match (outbox.account_id, outbox.message_id) {
-      (Some(account_id), message_id) if message_id > 0 => {
-        raw_object_key(tenant_id.get(), account_id, message_id)
-      }
-      (None, 0) => forward_object_key(tenant_id.get(), outbox_id),
-      _ => return Err(Error::NotFound),
-    };
-    let key = ObjKey::parse(&key_text)?;
-    let data = self.obj.get(&key).await?.data;
-    if ihash::hash256(&data) != blob_ref.content_hash {
-      return Err(Error::InvalidRow(
-        "outbox raw message content hash mismatch",
-      ));
-    }
-    Ok(data)
-  }
-
-  /// Reads raw `.eml` bytes when the message row exists or an active outbox/event reference remains.
-  pub async fn read_referenced_raw(
-    &self,
-    tenant_id: TenantId,
-    account_id: u64,
-    message_id: u64,
-  ) -> Result<Vec<u8>> {
-    if account_id > 0
-      && let Ok(data) = self
-        .read_message_raw(tenant_id, account_id, message_id)
-        .await
-    {
-      return Ok(data);
-    }
-    let ref_set = self.collect_active_raw_refs(tenant_id).await?;
-    if !ref_set.contains(tenant_id, account_id, message_id) {
-      return Err(Error::NotFound);
-    }
-    let key_text = if account_id == 0 {
-      worker_object_key(tenant_id.get(), message_id)
-    } else {
-      raw_object_key(tenant_id.get(), account_id, message_id)
-    };
-    let key = ObjKey::parse(&key_text)?;
-    let data = self.obj.get(&key).await?.data;
-    if let Some(expected_hash) = ref_set.content_hash(tenant_id, account_id, message_id)
-      && ihash::hash256(&data) != expected_hash
-    {
-      return Err(Error::InvalidRow("raw message content hash mismatch"));
-    }
-    Ok(data)
   }
 }

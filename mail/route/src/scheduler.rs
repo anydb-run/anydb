@@ -107,6 +107,15 @@ pub struct CompleteOutcome {
   pub bounce: Option<BounceVerdict>,
 }
 
+/// Result of one fenced scheduler tick containing newly leased records and dead-lettered rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TickBatch {
+  /// Outbox tasks claimed with fresh CAS fence tokens.
+  pub claimed: Vec<LeasedOutbox>,
+  /// Exhausted tasks transitioned to `OUTBOX_FAILED` during this tick.
+  pub dead_lettered: Vec<OutboxRecord>,
+}
+
 /// Event-driven sharded outbox scheduler with single-txn CAS fencing and MX traffic shaping.
 #[derive(Debug, Clone)]
 pub struct MailOutboxScheduler {
@@ -196,7 +205,12 @@ impl MailOutboxScheduler {
     now_ms: u64,
   ) -> Result<Vec<OutboxRecord>> {
     let id_li = plane
-      .scan_due_outbox_ids(tenant, self.cfg.shard_bucket, now_ms, OUTBOX_INDEX_SCAN_LIMIT)
+      .scan_due_outbox_ids(
+        tenant,
+        self.cfg.shard_bucket,
+        now_ms,
+        OUTBOX_INDEX_SCAN_LIMIT,
+      )
       .await?;
     let mut out = Vec::with_capacity(id_li.len());
     for outbox_id in id_li {
@@ -223,7 +237,12 @@ impl MailOutboxScheduler {
   ) -> Result<Option<u64>> {
     let mut wake = hold_wake;
     let id_li = plane
-      .scan_future_outbox_ids(tenant, self.cfg.shard_bucket, now_ms, OUTBOX_WAKE_PROBE_LIMIT)
+      .scan_future_outbox_ids(
+        tenant,
+        self.cfg.shard_bucket,
+        now_ms,
+        OUTBOX_WAKE_PROBE_LIMIT,
+      )
       .await?;
     for outbox_id in id_li {
       let Some(record) = plane.get_outbox(tenant, outbox_id).await? else {
@@ -247,25 +266,26 @@ impl MailOutboxScheduler {
     Ok(wake)
   }
 
-  /// Claims due tasks for this shard with single-transaction CAS fencing and returns claimed records
-  /// paired with their authoritative fence tokens.
-  pub async fn tick_fenced<S: KvStore + Clone, O: ObjStore>(
+  /// Claims due tasks for this shard with single-transaction CAS fencing and returns both
+  /// leased tasks and any exhausted records moved to `OUTBOX_FAILED`.
+  pub async fn tick_fenced_batch<S: KvStore + Clone, O: ObjStore>(
     &mut self,
     plane: &MailPlane<S, O>,
     tenant: TenantId,
     now_ms: u64,
-  ) -> Result<Vec<LeasedOutbox>> {
+  ) -> Result<TickBatch> {
     if let Some(wake) = self.next_wake_ms {
       if now_ms < wake {
-        return Ok(Vec::new());
+        return Ok(TickBatch::default());
       }
     } else if self.initialized {
-      return Ok(Vec::new());
+      return Ok(TickBatch::default());
     }
     self.initialized = true;
 
     let due_li = self.scan_due_candidates(plane, tenant, now_ms).await?;
     let mut claimed = Vec::with_capacity(due_li.len().min(OUTBOX_CLAIM_BATCH));
+    let mut dead_lettered = Vec::new();
     let mut hold_wake: Option<u64> = None;
 
     for candidate in due_li {
@@ -291,7 +311,7 @@ impl MailOutboxScheduler {
           })
           .await
         {
-          Ok(_) => {}
+          Ok(dead_row) => dead_lettered.push(dead_row),
           Err(err) if is_cas_miss_or_race(&err) => {}
           Err(err) => return Err(Error::Mail(err)),
         }
@@ -339,7 +359,26 @@ impl MailOutboxScheduler {
     self.next_wake_ms = self
       .compute_next_wake(plane, tenant, now_ms, hold_wake)
       .await?;
-    Ok(claimed)
+    Ok(TickBatch {
+      claimed,
+      dead_lettered,
+    })
+  }
+
+  /// Claims due tasks for this shard with single-transaction CAS fencing and returns claimed records
+  /// paired with their authoritative fence tokens.
+  pub async fn tick_fenced<S: KvStore + Clone, O: ObjStore>(
+    &mut self,
+    plane: &MailPlane<S, O>,
+    tenant: TenantId,
+    now_ms: u64,
+  ) -> Result<Vec<LeasedOutbox>> {
+    Ok(
+      self
+        .tick_fenced_batch(plane, tenant, now_ms)
+        .await?
+        .claimed,
+    )
   }
 
   /// Claims due tasks for this shard when the wake deadline has arrived.
@@ -422,7 +461,10 @@ impl MailOutboxScheduler {
     let effective_outcome = match bounce {
       Some(verdict)
         if report.outcome == AttemptOutcome::Permanent
-          && verdict.action == BounceAction::SplitRecipients =>
+          && matches!(
+            verdict.action,
+            BounceAction::SplitRecipients | BounceAction::SwitchSource
+          ) =>
       {
         AttemptOutcome::Retryable
       }

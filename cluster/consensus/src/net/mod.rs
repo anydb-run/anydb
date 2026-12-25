@@ -42,6 +42,7 @@ use crate::{
   driver::{CommittedEntry, WitnessDriver, collect_recovered_events},
   error::{DriverErr, DriverResult},
   snap::SnapBudget,
+  spool::SnapSpoolStore,
   store::DurableLog,
 };
 
@@ -68,7 +69,7 @@ pub enum ProposeOutcome {
 
 /// Running single-core witness node driven by `hio_rpc`, a serial persistence task, and a timer tick.
 pub struct WitnessNode<D: UdpDriver + 'static, L: DurableLog + 'static> {
-  inner: Rc<NodeInner<D>>,
+  inner: Rc<NodeInner<D, L::Spool>>,
   persist_task: RefCell<Option<JoinHandle<()>>>,
   server_task: RefCell<Option<JoinHandle<()>>>,
   tick_task: RefCell<Option<JoinHandle<()>>>,
@@ -601,18 +602,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       t.cancel();
       let _ = t.await;
     }
-    if let Some(root) = &self.inner.snap_spool {
-      let errs = root.drain_pending_unlinks().await;
-      if errs > 0 {
-        self.inner.snap_spool_cleanup_errs.set(
-          self
-            .inner
-            .snap_spool_cleanup_errs
-            .get()
-            .saturating_add(errs),
-        );
-      }
-    }
+    self
+      .inner
+      .snap_spool
+      .drain_pending_unlinks(&self.inner.snap_spool_cleanup_errs)
+      .await;
     let entries: Vec<PeerEntry<D>> = self
       .inner
       .peers

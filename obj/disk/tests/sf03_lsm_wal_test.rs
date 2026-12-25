@@ -1,0 +1,207 @@
+//! Regression and acceptance tests for SF03: tiered immutable LSM catalog and streaming WAL.
+
+use std::{
+  collections::BTreeMap,
+  env::temp_dir,
+  fs::{self, OpenOptions},
+  io::Write,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_obj_disk::{CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy};
+use anydb_spi_obj::{ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use hio::Runtime;
+
+fn temp_root(tag: &str) -> PathBuf {
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or_default();
+  temp_dir().join(format!("anydb-sf03-{tag}-{}-{nanos}", process::id()))
+}
+
+struct CleanDir(PathBuf);
+
+impl Drop for CleanDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+#[test]
+fn lsm_tiered_checkpoints_preserve_overwrites_tombstones_and_bounds_io() {
+  let dir = CleanDir(temp_root("lsm-tiers"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let store = DiskObjStore::open(cfg.clone()).await.unwrap();
+    let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    // 7 rounds * 600 keys + explicit checkpoints -> creates L0 segments and triggers L0->L1 compaction.
+    for round in 0..7_u32 {
+      for i in 0..600_u32 {
+        let idx = round * 600 + i;
+        let k_str = format!("lsm/key/{idx:05}");
+        let k = ObjKey::parse(&k_str).unwrap();
+        let val = format!("v-{round}-{idx:05}").into_bytes();
+        store.put(&k, &val, PutCond::overwrite()).await.unwrap();
+        expected.insert(k_str, val);
+      }
+      // Overwrite and delete keys from earlier rounds across LSM levels.
+      if round > 0 {
+        let k_over_str = format!("lsm/key/{:05}", (round - 1) * 600 + 10);
+        let k_over = ObjKey::parse(&k_over_str).unwrap();
+        let new_val = format!("overwritten-r{round}").into_bytes();
+        store
+          .put(&k_over, &new_val, PutCond::overwrite())
+          .await
+          .unwrap();
+        expected.insert(k_over_str, new_val);
+
+        let k_del_str = format!("lsm/key/{:05}", (round - 1) * 600 + 20);
+        let k_del = ObjKey::parse(&k_del_str).unwrap();
+        assert!(store.delete(&k_del).await.unwrap());
+        expected.remove(&k_del_str);
+      }
+      let _ = store.checkpoint_catalog().await.unwrap();
+    }
+
+    let catalog_dir = dir.0.join(CATALOG_DIR);
+    assert!(catalog_dir.join("catalog.man").exists());
+    assert!(catalog_dir.join("catalog.idx").exists());
+    // At least one L0 lsm_*.idx segment should exist alongside catalog.idx before next compaction.
+    let lsm_files: Vec<String> = fs::read_dir(&catalog_dir)
+      .unwrap()
+      .filter_map(|e| e.ok())
+      .filter_map(|e| e.file_name().into_string().ok())
+      .filter(|n| n.starts_with("lsm_") && n.ends_with(".idx"))
+      .collect();
+    assert!(
+      !lsm_files.is_empty(),
+      "expected incremental L0 lsm_*.idx segments after 7 checkpoints"
+    );
+
+    // Forward scan via list_page across all LSM levels + overlay.
+    let mut got_keys = Vec::new();
+    let mut cursor = None;
+    loop {
+      let page = store
+        .list_page(&ListPageReq {
+          prefix: "lsm/key/".into(),
+          start_after: cursor,
+          limit: 500,
+        })
+        .await
+        .unwrap();
+      for item in &page.item_li {
+        got_keys.push(item.key.as_str().to_owned());
+      }
+      if !page.truncated {
+        break;
+      }
+      cursor = page.next_cursor;
+    }
+    let exp_keys: Vec<String> = expected.keys().cloned().collect();
+    assert_eq!(got_keys, exp_keys);
+
+    // Reverse cursor scan across all LSM levels.
+    let mut rev_cur = store.catalog_cursor().await.unwrap();
+    rev_cur.seek_prefix_last("lsm/key/").await.unwrap();
+    let mut rev_keys = Vec::new();
+    while let Some((k, _)) = rev_cur.prev_entry().await.unwrap() {
+      rev_keys.push(k.as_str().to_owned());
+    }
+    let exp_rev: Vec<String> = exp_keys.iter().rev().cloned().collect();
+    assert_eq!(rev_keys, exp_rev);
+    drop(store);
+
+    // Reopen from catalog.man + LSM segments and verify point reads and deletions.
+    let reopened = DiskObjStore::open(cfg).await.unwrap();
+    for check_idx in [0_u32, 10, 20, 610, 620, 2410, 2420, 4199] {
+      let k_str = format!("lsm/key/{check_idx:05}");
+      let k = ObjKey::parse(&k_str).unwrap();
+      match expected.get(&k_str) {
+        Some(v) => assert_eq!(reopened.get(&k).await.unwrap().data, *v),
+        None => assert!(matches!(reopened.head(&k).await, Err(ObjErr::NotFound))),
+      }
+    }
+  });
+}
+
+#[test]
+fn streaming_wal_recovers_eof_zero_and_sector_tear_but_rejects_mid_stream_corrupt() {
+  let dir = CleanDir(temp_root("wal-stream"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let wal_path = dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+
+    let store = DiskObjStore::open(cfg.clone()).await.unwrap();
+    // Write enough keys so WAL exceeds 4 KiB sector boundary.
+    let mut expected = BTreeMap::new();
+    for i in 0..80_u32 {
+      let k_str = format!("wal/k/{i:03}");
+      let k = ObjKey::parse(&k_str).unwrap();
+      let v = format!("payload-{i:03}").into_bytes();
+      store.put(&k, &v, PutCond::if_absent()).await.unwrap();
+      expected.insert(k_str, v);
+    }
+    drop(store);
+
+    // 1. Append a sector-straddling torn frame at EOF (first sector non-zero, trailing sector zeroed).
+    let orig_wal = fs::read(&wal_path).unwrap();
+    assert!(orig_wal.len() > 4096);
+    {
+      let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+      // Pad with one partial frame starting before next 4096 boundary and zeroed across boundary.
+      let rem_in_sec = 4096 - (orig_wal.len() % 4096);
+      let hdr_prefix = &orig_wal[..14];
+      // Copy header of a valid frame with fake length crossing sector boundary, followed by zeros.
+      let mut torn = vec![0_u8; rem_in_sec + 128];
+      torn[..hdr_prefix.len()].copy_from_slice(hdr_prefix);
+      let fake_len = (rem_in_sec + 64) as u32;
+      torn[6..10].copy_from_slice(&fake_len.to_le_bytes());
+      f.write_all(&torn).unwrap();
+      f.sync_all().unwrap();
+    }
+
+    let reopened = DiskObjStore::open(cfg.clone()).await.unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap(), orig_wal);
+    for (k_str, v) in &expected {
+      let k = ObjKey::parse(k_str).unwrap();
+      assert_eq!(reopened.get(&k).await.unwrap().data, *v);
+    }
+
+    // 2. Append trailing all-zero 4 KiB sector at EOF -> cleanly truncated on reopen.
+    drop(reopened);
+    {
+      let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+      f.write_all(&[0_u8; 4096]).unwrap();
+      f.sync_all().unwrap();
+    }
+    let reopened2 = DiskObjStore::open(cfg.clone()).await.unwrap();
+    assert_eq!(fs::read(&wal_path).unwrap(), orig_wal);
+    drop(reopened2);
+
+    // 3. Corrupt a historical committed frame mid-stream -> must fail with ObjErr::Corrupt.
+    let mut bad_wal = orig_wal;
+    bad_wal[64] ^= 0x5A;
+    fs::write(&wal_path, &bad_wal).unwrap();
+    assert!(matches!(
+      DiskObjStore::open(cfg).await,
+      Err(ObjErr::Corrupt { .. })
+    ));
+  });
+}

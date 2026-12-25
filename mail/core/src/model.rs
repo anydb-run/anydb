@@ -9,6 +9,9 @@ use crate::{
   model_infra::{
     HostHealthRecord, HostIpRecord, IpPoolMemberRecord, IpPoolRecord, MailAllocRow, V6LeaseRecord,
   },
+  model_folder::MAIL_FOLDER_SCHEMA,
+  model_meta::{MAIL_KEYWORD_DICT_SCHEMA, MAIL_MESSAGE_META_SCHEMA, MAIL_THREAD_SCHEMA},
+  model_sync::{MAIL_SYNC_STATE_SCHEMA, MAIL_VANISHED_SCHEMA},
 };
 
 /// Platform default CNAME base scope.
@@ -356,10 +359,6 @@ pub struct AccountRecord {
   pub recv_enabled: bool,
   /// Whether the account is enabled.
   pub enabled: bool,
-  /// Reserved IMAP UID validity.
-  pub uid_validity: u32,
-  /// Reserved IMAP next UID.
-  pub next_uid: u64,
   /// Creation timestamp.
   pub created_ms: u64,
   /// Update timestamp.
@@ -422,19 +421,37 @@ pub struct RouteRuleRecord {
   name = "mail_message",
   shard_by = "tenant_id",
   pk = ["account_id", "message_id"],
-  cdc = "none",
+  cdc = "row",
   write_policy = "controlled_direct"
 )]
 #[rel_index(
   id = 1,
   name = "idx_mail_message_folder_uid",
   cols = ["tenant_id", "account_id", "folder_id", "mailbox_uid"],
-  unique = false
+  unique = true
 )]
 #[rel_index(
   id = 2,
   name = "idx_mail_message_rfc",
   cols = ["tenant_id", "domain_id", "rfc_message_id"],
+  unique = false
+)]
+#[rel_index(
+  id = 3,
+  name = "idx_mail_message_date",
+  cols = ["tenant_id", "account_id", "internal_date_ms"],
+  unique = false
+)]
+#[rel_index(
+  id = 4,
+  name = "idx_mail_message_modseq",
+  cols = ["tenant_id", "account_id", "mod_seq"],
+  unique = false
+)]
+#[rel_index(
+  id = 5,
+  name = "idx_mail_message_create_seq",
+  cols = ["tenant_id", "account_id", "create_seq"],
   unique = false
 )]
 pub struct MessageRecord {
@@ -464,20 +481,32 @@ pub struct MessageRecord {
   pub auth_result_mask: u16,
   /// Encoded raw `.eml` object reference (`icode::encode::<ObjBlobRef>`).
   pub raw_blob_raw: Vec<u8>,
-  /// Total size of raw message plus attachments.
-  pub total_size_byte: u64,
+  /// Raw RFC 5322 byte length (`RFC822.SIZE` / JMAP `size`, excluding duplicated attachments).
+  pub raw_size_byte: u64,
+  /// Total storage quota bytes (`raw_eml` plus stored attachment objects).
+  pub storage_size_byte: u64,
   /// Number of attachments.
   pub attachment_cnt: u16,
-  /// Reserved folder identifier.
+  /// Folder identifier (`mail_folder.folder_id`).
   pub folder_id: u32,
-  /// Reserved UID validity.
+  /// Per-folder `UIDVALIDITY` snapshot at message assignment.
   pub uid_validity: u32,
-  /// Reserved mailbox UID.
+  /// Per-folder unique `UID` allocated from `mail_folder.next_uid`.
   pub mailbox_uid: u64,
-  /// Reserved flag mask.
+  /// IMAP system flag bitmask (`MSG_FLAG_*`).
   pub flag_mask: u32,
-  /// Reserved modification sequence.
+  /// Custom keyword bitmask mapped by `mail_keyword_dict`.
+  pub keyword_mask: u64,
+  /// Account-monotonic creation sequence (`>= 2`, immutable after creation).
+  pub create_seq: u64,
+  /// Account-monotonic modification sequence (`>= 2`, bumped on state/flag/move updates).
   pub mod_seq: u64,
+  /// Assigned thread identifier (`mail_thread`).
+  pub thread_id: u64,
+  /// Object reference locator kind (`BLOB_KIND_*`, `G00` reservation).
+  pub blob_kind: u8,
+  /// IMAP `INTERNALDATE` arrival timestamp in milliseconds.
+  pub internal_date_ms: u64,
   /// Creation timestamp.
   pub created_ms: u64,
 }
@@ -728,7 +757,7 @@ pub struct MailSuppressionRecord {
   pub updated_ms: u64,
 }
 
-/// Ordered list of all 17 static `rel` schemas registered by the mail module.
+/// Ordered list of all 23 static `rel` schemas registered by the mail module.
 pub const MAIL_SCHEMA_LI: &[TableSchema] = &[
   CnameBaseRecord::SCHEMA,
   MailDomainRecord::SCHEMA,
@@ -747,4 +776,10 @@ pub const MAIL_SCHEMA_LI: &[TableSchema] = &[
   MailAllocRow::SCHEMA,
   MailDailyQuotaRecord::SCHEMA,
   MailSuppressionRecord::SCHEMA,
+  MAIL_FOLDER_SCHEMA,
+  MAIL_SYNC_STATE_SCHEMA,
+  MAIL_VANISHED_SCHEMA,
+  MAIL_KEYWORD_DICT_SCHEMA,
+  MAIL_MESSAGE_META_SCHEMA,
+  MAIL_THREAD_SCHEMA,
 ];

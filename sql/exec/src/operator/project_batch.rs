@@ -39,14 +39,6 @@ fn collect_item_used_cols(item: &ScalarExpr, out: &mut Vec<usize>) -> bool {
   }
 }
 
-/// Checks whether bit `row` is set (`1`) inside a packed word bitmap.
-#[inline]
-fn bit_is_set(words: &[u64], row: usize) -> bool {
-  words
-    .get(row / 64)
-    .is_some_and(|w| w & (1_u64 << (row % 64)) != 0)
-}
-
 /// Scatters a dense logical fixed-width slice into a physical-length lane.
 fn scatter_fixed<T: Copy + Default>(
   src: &[T],
@@ -55,24 +47,15 @@ fn scatter_fixed<T: Copy + Default>(
   sel_row_li: &[u32],
 ) -> (Vec<T>, Vec<u64>) {
   let mut dst = vec![T::default(); physical_row_cnt];
-  let words = physical_row_cnt.div_ceil(64);
-  let mut dst_null = vec![u64::MAX; words];
+  let mut dst_null = bitmap_all_ones(physical_row_cnt);
   for (logical, &phys) in sel_row_li.iter().enumerate() {
     let p = phys as usize;
-    if p < physical_row_cnt && !bit_is_set(src_null, logical) {
+    if p < physical_row_cnt && !bitmap_get(src_null, logical) {
       if let (Some(slot), Some(&val)) = (dst.get_mut(p), src.get(logical)) {
         *slot = val;
       }
-      if let Some(word) = dst_null.get_mut(p / 64) {
-        *word &= !(1_u64 << (p % 64));
-      }
+      bitmap_clear(&mut dst_null, p);
     }
-  }
-  let tail = physical_row_cnt % 64;
-  if tail != 0
-    && let Some(last) = dst_null.last_mut()
-  {
-    *last &= (1_u64 << tail) - 1;
   }
   (dst, dst_null)
 }
@@ -179,25 +162,15 @@ fn batch_col_to_lane(
       Some(sel) => {
         let words = physical_row_cnt.div_ceil(64);
         let mut dst_bits = vec![0_u64; words];
-        let mut dst_null = vec![u64::MAX; words];
+        let mut dst_null = bitmap_all_ones(physical_row_cnt);
         for (logical, &phys) in sel.iter().enumerate() {
           let p = phys as usize;
-          if p < physical_row_cnt && !bit_is_set(&null_li, logical) {
-            if bit_is_set(&bit_li, logical)
-              && let Some(word) = dst_bits.get_mut(p / 64)
-            {
-              *word |= 1_u64 << (p % 64);
+          if p < physical_row_cnt && !bitmap_get(&null_li, logical) {
+            if bitmap_get(&bit_li, logical) {
+              bitmap_set(&mut dst_bits, p);
             }
-            if let Some(word) = dst_null.get_mut(p / 64) {
-              *word &= !(1_u64 << (p % 64));
-            }
+            bitmap_clear(&mut dst_null, p);
           }
-        }
-        let tail = physical_row_cnt % 64;
-        if tail != 0
-          && let Some(last) = dst_null.last_mut()
-        {
-          *last &= (1_u64 << tail) - 1;
         }
         BatchCol::Bool {
           bit_li,

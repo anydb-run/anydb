@@ -14,16 +14,19 @@ use hio::{
 };
 use hio_sync::AbortToken;
 use hio_trait::UdpDriver;
+use quepaxa_io::ConsensusErr;
 
 use super::{
-  LeaseCmd, LeaseStateMachine, encode_cmd,
+  LeaseCmd, LeaseStateMachine,
+  codec::MAX_LEASE_CMD_BYTES,
+  encode_cmd_into,
   host::{
     HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketSlot, WitnessTopoSink,
   },
   not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
 };
-use crate::{ProposeOutcome, store::DurableLog};
+use crate::{ProposeOutcome, error::DriverErr as ConsensusDriverErr, store::DurableLog};
 
 struct ProposeInFlightGuard<'a, D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink>(
   &'a HostRef<D, L, S>,
@@ -55,10 +58,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> Drop
 }
 
 fn tag_lease_cmd(cmd: LeaseCmd) -> Vec<u8> {
-  let raw = encode_cmd(cmd);
-  let mut out = Vec::with_capacity(1 + raw.len());
+  let mut buf = [0_u8; MAX_LEASE_CMD_BYTES];
+  let len = encode_cmd_into(cmd, &mut buf);
+  let mut out = Vec::with_capacity(1 + len);
   out.push(TAG_LEASE);
-  out.extend_from_slice(&raw);
+  out.extend_from_slice(&buf[..len]);
   out
 }
 
@@ -150,6 +154,11 @@ pub(super) async fn propose_cmd_and_wait<
         };
       }
       Either::Right(Ok(ProposeOutcome::AdmissionTimedOut)) => return Err(SpiDriverErr::NoQuorum),
+      Either::Right(Err(ConsensusDriverErr::Consensus(ConsensusErr::ReconfigInProgress))) => {
+        drop(_propose_guard);
+        backoff_sleep(&mut backoff_ms, deadline_ns, stop_tok).await?;
+        continue;
+      }
       Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
     };
 
@@ -224,24 +233,36 @@ pub(super) async fn propose_cmd_and_wait<
             Some(_) => {}
           }
         }
-        let cur_ns = try_now_ns()
-          .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-        if cur_ns >= deadline_ns {
-          return Err(SpiDriverErr::NoQuorum);
-        }
-        let rem_ns = deadline_ns.saturating_sub(cur_ns);
-        let delay = Duration::from_millis(backoff_ms).min(Duration::from_nanos(rem_ns));
-        if matches!(select(stop_tok.aborted(), sleep(delay)).await, Either::Left(())) {
-          return Err(SpiDriverErr::Fenced);
-        }
-        backoff_ms = backoff_ms.saturating_mul(2).min(128);
-        let after_ns = try_now_ns()
-          .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-        if after_ns >= deadline_ns {
-          return Err(SpiDriverErr::NoQuorum);
-        }
+        backoff_sleep(&mut backoff_ms, deadline_ns, stop_tok).await?;
       }
       Err(DropReason::Fenced) => return Err(SpiDriverErr::Fenced),
     }
   }
+}
+
+async fn backoff_sleep(
+  backoff_ms: &mut u64,
+  deadline_ns: u64,
+  stop_tok: &AbortToken,
+) -> SpiDriverResult<()> {
+  let cur_ns = try_now_ns()
+    .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
+  if cur_ns >= deadline_ns {
+    return Err(SpiDriverErr::NoQuorum);
+  }
+  let rem_ns = deadline_ns.saturating_sub(cur_ns);
+  let delay = Duration::from_millis(*backoff_ms).min(Duration::from_nanos(rem_ns));
+  if matches!(
+    select(stop_tok.aborted(), sleep(delay)).await,
+    Either::Left(())
+  ) {
+    return Err(SpiDriverErr::Fenced);
+  }
+  *backoff_ms = backoff_ms.saturating_mul(2).min(128);
+  let after_ns = try_now_ns()
+    .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
+  if after_ns >= deadline_ns {
+    return Err(SpiDriverErr::NoQuorum);
+  }
+  Ok(())
 }

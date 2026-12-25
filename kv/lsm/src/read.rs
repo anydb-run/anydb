@@ -3,8 +3,8 @@
 use core::ops::Deref;
 
 use anydb_kv_format::{
-  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, SstFilterRef, SstFooter, SstIndexRef, SstMeta,
-  peek_block_codec,
+  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFilterRef,
+  SstFooter, SstIndexRef, SstMeta, peek_block_codec, slice_in_window,
 };
 use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, CacheHint, MAX_BLOCK_BYTE};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
@@ -15,10 +15,8 @@ use hio_exec::try_now_ns;
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::{ObjBlockLoader, map_obj_err, parse_key},
+  keys::{ObjBlockLoader, map_obj_err, sst_obj_key},
 };
-
-const TAIL_META_WINDOW_BYTES: u64 = 64 * 1024;
 
 pub(crate) struct BlockReq {
   pub sst_id: u64,
@@ -43,6 +41,24 @@ impl<B: Deref<Target = [u8]>> Deref for BlockSlice<B> {
   }
 }
 
+pub(crate) fn decode_filter_slice<B: Deref<Target = [u8]>>(
+  slice: &BlockSlice<B>,
+) -> LsmResult<SstFilterRef<'_>> {
+  match slice {
+    BlockSlice::Cached(block) => Ok(SstFilterRef::from_verified(block)?),
+    BlockSlice::Bypass(raw) => Ok(SstFilterRef::decode(raw)?),
+  }
+}
+
+pub(crate) fn decode_index_slice<B: Deref<Target = [u8]>>(
+  slice: &BlockSlice<B>,
+) -> LsmResult<SstIndexRef<'_>> {
+  match slice {
+    BlockSlice::Cached(block) => Ok(SstIndexRef::from_verified(block)?),
+    BlockSlice::Bypass(raw) => Ok(SstIndexRef::decode_checked(raw)?),
+  }
+}
+
 impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   pub(crate) async fn get_in_sst(
     &self,
@@ -50,7 +66,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     key: &[u8],
     key_hash: u64,
   ) -> LsmResult<Option<Option<Vec<u8>>>> {
-    let obj_key = parse_key(&meta.obj_key)?;
+    let obj_key = sst_obj_key(self.inner.cfg.shard_id, meta)?;
     let footer = self.fetch_footer(&obj_key, meta).await?;
     let filter_raw = self
       .fetch_block(
@@ -61,7 +77,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         BlockKind::Filter,
       )
       .await?;
-    let filter = SstFilterRef::decode(&filter_raw)?;
+    let filter = decode_filter_slice(&filter_raw)?;
     if !filter.may_contain_hash(key_hash) {
       return Ok(None);
     }
@@ -75,18 +91,34 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         BlockKind::Index,
       )
       .await?;
-    let index = SstIndexRef::decode_checked(&index_raw)?;
-    let Some(entry) = index.find_block(key) else {
+    let top_index = decode_index_slice(&index_raw)?;
+    let Some(mut handle) = top_index.find_handle(key)? else {
       return Ok(None);
     };
+    if top_index.is_partitioned() {
+      let part_raw = self
+        .fetch_block(
+          &obj_key,
+          meta.sst_id,
+          handle.off,
+          handle.len,
+          BlockKind::Index,
+        )
+        .await?;
+      let part_index = decode_index_slice(&part_raw)?;
+      let Some(leaf_handle) = part_index.find_handle(key)? else {
+        return Ok(None);
+      };
+      handle = leaf_handle;
+    }
 
     let t0 = try_now_ns().unwrap_or(0);
     let block_raw = self
       .fetch_block(
         &obj_key,
         meta.sst_id,
-        entry.handle.off,
-        entry.handle.len,
+        handle.off,
+        handle.len,
         BlockKind::Data,
       )
       .await?;
@@ -139,7 +171,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Ok(SstFooter::decode(&cached)?);
     }
 
-    let tail_off = meta.size_byte.saturating_sub(TAIL_META_WINDOW_BYTES);
+    let tail_off = meta.size_byte.saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
     let tail_len = u32::try_from(meta.size_byte - tail_off)
       .map_err(|_| LsmErr::Obj(Box::from("sst tail window exceeds u32 range")))?;
     let tail_bytes = self
@@ -196,9 +228,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     if sec_len == 0 || sec_len > MAX_BLOCK_BYTE || sec_off < tail_off || sec_end > meta.size_byte {
       return;
     }
-    let rel_start = (sec_off - tail_off) as usize;
-    let rel_end = rel_start + sec_len as usize;
-    if let Some(slice) = tail_bytes.get(rel_start..rel_end) {
+    if let Some(slice) = slice_in_window(tail_bytes, tail_off, sec_off, sec_len) {
+      if kind == BlockKind::Filter && SstFilterRef::decode(slice).is_err() {
+        return;
+      }
+      if kind == BlockKind::Index && SstIndexRef::decode_checked(slice).is_err() {
+        return;
+      }
       let key = BlockKey {
         shard: ShardId::new(self.inner.cfg.shard_id),
         sst_id: meta.sst_id,

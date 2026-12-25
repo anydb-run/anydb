@@ -20,10 +20,12 @@ use std::{
 };
 
 use anydb_net::Shutdown;
-use hio::topo::{Topology, probe as probe_topo};
 #[cfg(target_os = "linux")]
 use hio::spawn_local;
-use hio::{Either, select};
+use hio::{
+  Either, select,
+  topo::{Topology, probe as probe_topo},
+};
 use hio_chan::{
   MAsyncRx, MAsyncTx, MTx, mpmc,
   oneshot::{self, OneshotTx},
@@ -475,7 +477,9 @@ pub fn spawn_core_drain_agent(
                   cancelled = true;
                   break;
                 }
-                Either::Right(Either::Left(Ok(CoreDrainCmd::BeginDrain { reply: prev, .. }))) => {
+                Either::Right(Either::Left(Ok(CoreDrainCmd::BeginDrain {
+                  reply: prev, ..
+                }))) => {
                   let _ = prev.send(gate.in_flight());
                 }
                 Either::Right(Either::Right(())) => {}

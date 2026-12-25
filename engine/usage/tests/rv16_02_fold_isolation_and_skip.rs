@@ -505,7 +505,13 @@ fn rv26_01_full_page_aux_tags_keep_buffered_deltas_and_bound_sparse_tenants() ->
       .ok_or("missing org 1 summary")?;
     assert_eq!(db1.data_byte, 10_200);
     let db3000 = store
-      .read_db_summary(target, OrgId::new(3_000), DatabaseId::new(1), budget, &abort)
+      .read_db_summary(
+        target,
+        OrgId::new(3_000),
+        DatabaseId::new(1),
+        budget,
+        &abort,
+      )
       .await?
       .ok_or("missing org 3000 summary")?;
     assert_eq!(db3000.data_byte, 777);

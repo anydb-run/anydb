@@ -42,15 +42,15 @@ fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
 
 /// Extracts the persisted entry node from the raw state row.
 fn state_entry(raw: &[u8]) -> Result<Option<u64>, Error> {
-  match raw.get(13).copied() {
-    Some(0) => Ok(None),
-    Some(1) => raw
-      .get(14..22)
-      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
-      .map(|chunk| Some(u64::from_be_bytes(chunk)))
-      .ok_or(Error::CorruptEntry("hnsw state entry width")),
-    _ => Err(Error::CorruptEntry("hnsw state entry flag")),
+  let flags = *raw.get(1).ok_or(Error::CorruptEntry("hnsw state flags"))?;
+  if (flags & 0x01) == 0 {
+    return Ok(None);
   }
+  raw
+    .get(6..14)
+    .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
+    .map(|chunk| Some(u64::from_le_bytes(chunk)))
+    .ok_or(Error::CorruptEntry("hnsw state entry width"))
 }
 
 async fn flush_all(index: &mut KvHnswIndex<ScopedMemKvStore>) -> Result<(), Error> {

@@ -379,8 +379,8 @@ impl<B: KvStore> SetOpExec<B> {
     let Some(mut new_left) = frame.left_spill.fresh() else {
       return Err(Error::WorkMemExceeded);
     };
-    let mut new_right = if frame.right_spill.is_some() {
-      let Some(mgr) = frame.left_spill.fresh() else {
+    let mut new_right = if let Some(old_right) = frame.right_spill.as_ref() {
+      let Some(mgr) = old_right.fresh() else {
         return Err(Error::WorkMemExceeded);
       };
       Some(mgr)
@@ -499,8 +499,8 @@ impl<B: KvStore> SetOpExec<B> {
         drop(right_reader_li);
       }
       if !overflow && !self.all {
-        let mut keep_bitmap = vec![0_u64; left_cnt.div_ceil(64)];
-        let bitmap_byte = keep_bitmap.capacity().saturating_mul(size_of::<u64>());
+        let words = left_cnt.div_ceil(64);
+        let bitmap_byte = words.saturating_mul(size_of::<u64>());
         if bitmap_byte > 0 {
           let next_byte = state.part_mem_byte.saturating_add(bitmap_byte);
           if next_byte > budget || mem_guard.grow(bitmap_byte).is_err() {
@@ -509,6 +509,11 @@ impl<B: KvStore> SetOpExec<B> {
             state.part_mem_byte = next_byte;
           }
         }
+        let mut keep_bitmap = if !overflow {
+          vec![0_u64; words]
+        } else {
+          Vec::new()
+        };
         if !overflow {
           let mut left_reader_li = frame
             .left_spill

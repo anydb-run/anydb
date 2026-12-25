@@ -203,11 +203,17 @@ impl<B: KvStore> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let scope = SchemaScope {
+      org_id,
+      db_id,
+      schema_id,
+    };
     let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
-    let mut present = self.get_raw(&key, budget).await?.is_some();
-    if present {
+    let (mut present, non_empty_tables, _) =
+      self.probe_schema_sweep(scope, &key, true, budget).await?;
+    if present && !non_empty_tables.is_empty() {
       self
-        .delete_schema_children_fenced(org_id, db_id, schema_id, true, budget)
+        .sweep_schema_tables_fenced(scope, &key, true, &non_empty_tables, budget)
         .await?;
     }
     let deadline = budget_deadline(budget)?;
@@ -239,128 +245,145 @@ impl<B: KvStore> Catalog<B> {
       Err(Error::Kv(err)) if is_cas_conflict(&err) && !present => {}
       Err(err) => return Err(err),
     }
-    self
-      .delete_schema_children_fenced(org_id, db_id, schema_id, false, budget)
-      .await?;
+    let (fence_matches, tail_tables, tail_name_ranges) =
+      self.probe_schema_sweep(scope, &key, false, budget).await?;
+    if fence_matches {
+      if !tail_tables.is_empty() {
+        self
+          .sweep_schema_tables_fenced(scope, &key, false, &tail_tables, budget)
+          .await?;
+      }
+      for range in tail_name_ranges {
+        self
+          .delete_range_chunked_fenced(range, &key, false, database::ChunkNamePolicy::None, budget)
+          .await?;
+      }
+    }
     self
       .cache
       .remove_schema(org_id.get(), db_id.get(), schema_id.get());
     Ok(())
   }
 
-  async fn delete_schema_children_fenced(
+  /// Probes all child prefixes of `scope.schema_id` within a single snapshot transaction,
+  /// returning `(fence_matches, non_empty_table_ids, non_empty_name_ranges)`.
+  ///
+  /// Pre-cleanup (`expect_present == true`) never sweeps `SYS_META_NAME` wholesale;
+  /// owned object name keys are removed atomically with their object rows instead.
+  /// Post-drop tail cleanup (`expect_present == false`) skips `CatalogNameKind::Table`
+  /// whenever surviving `SYS_META_OBJ` table descriptors exist in the schema.
+  async fn probe_schema_sweep(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
+    scope: SchemaScope,
+    fence_key: &[u8],
     expect_present: bool,
     budget: TimeoutBudget,
-  ) -> Result<()> {
-    let fence_key = schema_key(org_id.get(), db_id.get(), schema_id.get());
-    let name_begin = meta_name_schema_prefix(org_id.get(), db_id.get(), schema_id.get());
-    self
-      .delete_prefix_chunked_fenced(name_begin, &fence_key, expect_present, budget)
-      .await?;
+  ) -> Result<(bool, Vec<i64>, Vec<(Vec<u8>, Vec<u8>)>)> {
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let present = txn.get(fence_key, deadline).await?.is_some();
+    if present != expect_present {
+      let _ = txn.rollback().await;
+      return Ok((false, Vec::new(), Vec::new()));
+    }
+    let mut non_empty_tables = Vec::new();
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
-      if table_id == SYS_META_EXT {
-        self
-          .delete_ext_chunked_fenced(org_id, db_id, schema_id, expect_present, budget)
-          .await?;
-      } else {
-        let begin =
-          meta_object_schema_prefix(table_id, org_id.get(), db_id.get(), schema_id.get());
-        self
-          .delete_prefix_chunked_fenced(begin, &fence_key, expect_present, budget)
-          .await?;
+      let begin = meta_object_schema_prefix(
+        table_id,
+        scope.org_id.get(),
+        scope.db_id.get(),
+        scope.schema_id.get(),
+      );
+      let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
+      if !txn
+        .scan(&KeyRange::forward(begin, end, 1), deadline)
+        .await?
+        .is_empty()
+      {
+        non_empty_tables.push(table_id);
       }
     }
-    Ok(())
+    let mut name_ranges = Vec::new();
+    if !expect_present {
+      let obj_begin =
+        obj_schema_prefix(scope.org_id.get(), scope.db_id.get(), scope.schema_id.get());
+      let obj_end = prefix_end(&obj_begin).ok_or(Error::CorruptKey)?;
+      let has_table_objs = !txn
+        .scan(&KeyRange::forward(obj_begin, obj_end, 1), deadline)
+        .await?
+        .is_empty();
+      let name_begin =
+        meta_name_schema_prefix(scope.org_id.get(), scope.db_id.get(), scope.schema_id.get());
+      let name_end = prefix_end(&name_begin).ok_or(Error::CorruptKey)?;
+      let cand_ranges = if has_table_objs {
+        let mut tbl_tag_begin = Vec::with_capacity(name_begin.len() + 1);
+        tbl_tag_begin.extend_from_slice(&name_begin);
+        tbl_tag_begin.push(CatalogNameKind::Table.tag());
+        let tbl_tag_end = prefix_end(&tbl_tag_begin).ok_or(Error::CorruptKey)?;
+        vec![(name_begin, tbl_tag_begin), (tbl_tag_end, name_end)]
+      } else {
+        vec![(name_begin, name_end)]
+      };
+      for (r_begin, r_end) in cand_ranges {
+        if !txn
+          .scan(
+            &KeyRange::forward(r_begin.clone(), r_end.clone(), 1),
+            deadline,
+          )
+          .await?
+          .is_empty()
+        {
+          name_ranges.push((r_begin, r_end));
+        }
+      }
+    }
+    let _ = txn.rollback().await;
+    Ok((true, non_empty_tables, name_ranges))
   }
 
-  async fn delete_ext_chunked_fenced(
+  async fn sweep_schema_tables_fenced(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
+    scope: SchemaScope,
+    fence_key: &[u8],
     expect_present: bool,
+    table_id_li: &[i64],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let fence_key = schema_key(org_id.get(), db_id.get(), schema_id.get());
-    let begin = meta_object_schema_prefix(SYS_META_EXT, org_id.get(), db_id.get(), schema_id.get());
-    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
-    let mut attempt = 0_u32;
-    loop {
-      let deadline = budget_deadline(budget)?;
-      let txn = self.begin_txn(budget).await?;
-      let present = txn.get(&fence_key, deadline).await?.is_some();
-      if present != expect_present {
-        let _ = txn.rollback().await;
-        break;
-      }
-      let pair_li = txn
-        .scan(
-          &KeyRange::forward(begin.clone(), end.clone(), DELETE_CHUNK),
-          deadline,
-        )
-        .await?;
-      if pair_li.is_empty() {
-        let _ = txn.rollback().await;
-        break;
-      }
-      let has_more = pair_li.len() >= DELETE_CHUNK;
-      let mut mutation_li = Vec::with_capacity(pair_li.len().saturating_mul(2).saturating_add(1));
-      let mut ext_candidates: Vec<(u64, Vec<u8>)> = Vec::with_capacity(pair_li.len());
-      for pair in pair_li {
-        let meta = MetaObject::decode(&pair.val)?;
-        let ext_nk = meta_name_key(
-          org_id.get(),
-          db_id.get(),
-          0,
-          CatalogNameKind::Extension,
-          meta.name.as_str(),
-        );
-        ext_candidates.push((meta.object_id, ext_nk));
-        mutation_li.push(CatalogMutation::delete(&pair.key));
-      }
-      if !ext_candidates.is_empty() {
-        let nk_ref_li: Vec<&[u8]> = ext_candidates.iter().map(|(_, k)| k.as_slice()).collect();
-        let val_li = txn.batch_get(&nk_ref_li, deadline).await?;
-        for ((oid, ext_nk), val_opt) in ext_candidates.into_iter().zip(val_li) {
-          if let Some(val_raw) = val_opt
-            && let Some((sid, owner_oid)) = decode_db_named_val(&val_raw)
-            && sid == schema_id.get()
-            && owner_oid == oid
-          {
-            mutation_li.push(CatalogMutation::delete(&ext_nk));
-          }
-        }
-      }
-      mutation_li.push(
-        CatalogMutation::lock(&fence_key).with_cond(if expect_present {
-          WriteCond::IfPresent
-        } else {
-          WriteCond::IfAbsent
-        }),
+    for &table_id in table_id_li {
+      let begin = meta_object_schema_prefix(
+        table_id,
+        scope.org_id.get(),
+        scope.db_id.get(),
+        scope.schema_id.get(),
       );
-      match self.commit_txn(txn, mutation_li, budget).await {
-        Ok(_) => attempt = 0,
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          if attempt >= UPDATE_CONFLICT_RETRY_MAX {
-            return Err(Error::Kv(err));
-          }
-          attempt = attempt.saturating_add(1);
-          hio::maybe_yield().await;
-          if self.get_raw(&fence_key, budget).await?.is_some() != expect_present {
-            break;
-          }
-          continue;
+      let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
+      let policy = if table_id == SYS_META_EXT {
+        database::ChunkNamePolicy::Extension {
+          org_id: scope.org_id.get(),
+          db_id: scope.db_id.get(),
+          schema_id: scope.schema_id.get(),
         }
-        Err(err) => return Err(err),
-      }
-      if !has_more {
-        break;
-      }
+      } else if let Some(nk) = MetaKind::from_table_id(table_id).and_then(direct_name_kind) {
+        database::ChunkNamePolicy::SchemaDirect {
+          org_id: scope.org_id.get(),
+          db_id: scope.db_id.get(),
+          schema_id: scope.schema_id.get(),
+          kind: nk,
+        }
+      } else {
+        database::ChunkNamePolicy::None
+      };
+      self
+        .delete_range_chunked_fenced((begin, end), fence_key, expect_present, policy, budget)
+        .await?;
     }
     Ok(())
   }
+}
+
+#[derive(Clone, Copy)]
+struct SchemaScope {
+  org_id: OrgId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
 }

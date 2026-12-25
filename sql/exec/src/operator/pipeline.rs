@@ -688,8 +688,8 @@ impl<B: KvStore> FilterExec<B> {
         }
         self.pred.holds_with_col_li_in(&[], &datum_li, ctx)?
       };
-      if matched && let Some(word) = mask.get_mut(row / 64) {
-        *word |= 1_u64 << (row % 64);
+      if matched {
+        bitmap_set(&mut mask, row);
       }
     }
     Ok(mask)
@@ -737,8 +737,8 @@ impl<B: KvStore> FilterExec<B> {
         }
         self.pred.holds_with_col_li_in(&[], &datum_li, ctx)?
       };
-      if matched && let Some(word) = mask.get_mut(row / 64) {
-        *word |= 1_u64 << (row % 64);
+      if matched {
+        bitmap_set(&mut mask, row);
       }
       Ok(())
     })

@@ -11,7 +11,8 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::join_all_concurrent,
-  types::entry_storage_metrics,
+  stats::EntryMetrics,
+  types::POOL_ALG_EC_SIMD,
 };
 
 const LIST_META_BATCH: usize = 32;
@@ -24,34 +25,46 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     key: &ObjKey,
     expected_version: Option<u64>,
   ) -> PoolResult<bool> {
-    let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver(key).await? else {
-      return Ok(false);
+    let (meta, key_locks) = {
+      let st = self.state.borrow();
+      (st.meta_store.clone(), st.key_locks.clone())
     };
-    let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
-    if existing.kind == EntryKind::Tombstone {
-      let _ = meta.delete(&ekey).await;
-      return Ok(false);
-    }
-    if let Some(want_ver) = expected_version
-      && existing.loc.version != want_ver
-    {
-      return Err(PoolErr::VersionConflict {
-        expected: want_ver,
-        actual: existing.loc.version,
-      });
-    }
-    let new_ver = {
-      let mut st = self.state.borrow_mut();
-      let allocated = existing
-        .loc
-        .version
-        .max(st.next_ver.saturating_sub(1))
-        .saturating_add(1);
-      st.next_ver = allocated.saturating_add(1);
-      allocated
-    };
-    if expected_version.is_some() {
+    loop {
+      let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver(key).await? else {
+        return Ok(false);
+      };
+      if existing.kind == EntryKind::Tombstone {
+        let _key_guard = key_locks.acquire(key.as_str()).await;
+        if let Some((cur, cur_ver)) = self.load_latest_entry_with_meta_ver(key).await? {
+          if cur.kind != EntryKind::Tombstone {
+            drop(_key_guard);
+            continue;
+          }
+          if cur_ver == meta_ver {
+            let _ = meta.delete(&ekey).await;
+          }
+        }
+        return Ok(false);
+      }
+      if let Some(want_ver) = expected_version
+        && existing.loc.version != want_ver
+      {
+        return Err(PoolErr::VersionConflict {
+          expected: want_ver,
+          actual: existing.loc.version,
+        });
+      }
+      let new_ver = {
+        let mut st = self.state.borrow_mut();
+        let allocated = existing
+          .loc
+          .version
+          .max(st.next_ver.saturating_sub(1))
+          .saturating_add(1);
+        st.next_ver = allocated.saturating_add(1);
+        allocated
+      };
       let mut tomb_loc = existing.loc;
       tomb_loc.version = new_ver;
       tomb_loc.orig_len = 0;
@@ -59,8 +72,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         kind: EntryKind::Tombstone,
         loc: tomb_loc,
         chunks: Vec::new(),
+        pack_needle_bytes: None,
+        alg_id: POOL_ALG_EC_SIMD,
+        incompat_flags: 0,
+        stripe_flags: 0,
+        inline_data: None,
       }
       .encode();
+
+      let _key_guard = key_locks.acquire(key.as_str()).await;
       match meta
         .put(
           &ekey,
@@ -69,30 +89,35 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         )
         .await
       {
-        Ok(_) => {}
+        Ok(_tomb_meta) => {
+          self
+            .state
+            .borrow_mut()
+            .record_entry_delete(EntryMetrics::from_entry(&existing));
+          let _ = meta.delete(&ekey).await?;
+          drop(_key_guard);
+          self.flush_aux_if_dirty().await?;
+          return Ok(true);
+        }
         Err(ObjErr::VersionConflict { actual, .. }) => {
-          return Err(PoolErr::VersionConflict {
-            expected: expected_version.unwrap_or(existing.loc.version),
-            actual,
-          });
+          drop(_key_guard);
+          if let Some(want_ver) = expected_version {
+            let logical_actual = self
+              .load_latest_entry(key)
+              .await
+              .ok()
+              .flatten()
+              .filter(|e| e.kind == EntryKind::Live)
+              .map_or(actual, |e| e.loc.version);
+            return Err(PoolErr::VersionConflict {
+              expected: want_ver,
+              actual: logical_actual,
+            });
+          }
         }
         Err(err) => return Err(err.into()),
       }
     }
-    let deleted = meta.delete(&ekey).await?;
-    if deleted {
-      let (old_stored, old_phys) = entry_storage_metrics(existing.loc.profile, &existing.chunks);
-      let mut st = self.state.borrow_mut();
-      st.storage_stats.live_obj_cnt = st.storage_stats.live_obj_cnt.saturating_sub(1);
-      st.storage_stats.logical_bytes = st
-        .storage_stats
-        .logical_bytes
-        .saturating_sub(existing.loc.orig_len);
-      st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_sub(old_stored);
-      st.storage_stats.physical_shard_bytes =
-        st.storage_stats.physical_shard_bytes.saturating_sub(old_phys);
-    }
-    Ok(deleted)
   }
 
   /// Removes `key` from `meta_store`'s live object prefix.

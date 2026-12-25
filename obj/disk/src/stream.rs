@@ -12,6 +12,7 @@ use crc32c_simd::crc32c;
 use crate::{
   catalog::{CATALOG_DIR, CATALOG_LOCK_FILE},
   cfg::acquire_lock_file,
+  format::raw_expected_stored_len,
   seg_io::{FRAME_HEADER_LEN, read_vol_exact, seg_base_offset},
   seg_proto::FrameHeader,
   store::{DiskObjStore, map_io},
@@ -102,7 +103,8 @@ impl DiskObjStore<VolBackend> {
         checksum: entry.checksum,
       });
     }
-    if u64::from(entry.stored_len) != entry.size_byte {
+    let has_block_crc = u64::from(entry.stored_len) > entry.size_byte;
+    if u64::from(entry.stored_len) != raw_expected_stored_len(entry.size_byte, has_block_crc) {
       return Err(ObjErr::Corrupt {
         expected: entry.size_byte as u32,
         actual: entry.stored_len,
@@ -242,24 +244,31 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           actual: crc32c(key_slice),
         });
       }
-      if hdr.codec_kind() != entry.codec || hdr.raw_len.get() != entry.size_byte {
+      if hdr.codec_kind() != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
         return Err(ObjErr::Corrupt {
           expected: entry.size_byte as u32,
-          actual: hdr.raw_len.get() as u32,
+          actual: hdr.raw_len.get(),
         });
       }
 
       if req_start == req_end {
         if req.range.is_none() {
+          hdr
+            .verify_record(key_slice, &[])
+            .map_err(|_| ObjErr::Corrupt {
+              expected: hdr.record_crc32c.get(),
+              actual: 0,
+            })?;
           entry.checksum.verify(&[])?;
         }
         return Ok(0);
       }
 
       if entry.codec == CodecKind::Raw {
-        if u64::from(entry.stored_len) != entry.size_byte {
+        let want_stored = raw_expected_stored_len(entry.size_byte, hdr.has_block_crc32c());
+        if u64::from(entry.stored_len) != want_stored {
           return Err(ObjErr::Corrupt {
-            expected: entry.size_byte as u32,
+            expected: want_stored as u32,
             actual: entry.stored_len,
           });
         }
@@ -268,6 +277,12 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
         let is_full = req.range.is_none();
         let mut hasher = is_full.then(|| ChecksumHasher::new(entry.checksum.alg));
+        let mut rec_hasher = is_full.then(|| {
+          let mut rh = ChecksumHasher::new(ChecksumAlg::Crc32c);
+          rh.update(&hdr_and_key[..28]);
+          rh.update(key_slice);
+          rh
+        });
         let mut pos = req_start;
         let mut total = 0_u64;
         while pos < req_end {
@@ -279,9 +294,27 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           if let Some(h) = hasher.as_mut() {
             h.update(&chunk);
           }
+          if let Some(rh) = rec_hasher.as_mut() {
+            rh.update(&chunk);
+          }
           total = total.saturating_add(chunk.len() as u64);
           on_chunk(chunk).await?;
           pos = pos.saturating_add(take as u64);
+        }
+        if let Some(mut rh) = rec_hasher {
+          let trailer_len = want_stored.saturating_sub(entry.size_byte) as usize;
+          if trailer_len > 0 {
+            let trailer =
+              read_vol_exact(&self.vol, payload_base + entry.size_byte, trailer_len).await?;
+            rh.update(&trailer);
+          }
+          let got_rec = rh.finalize().value;
+          if got_rec != hdr.record_crc32c.get() {
+            return Err(ObjErr::Corrupt {
+              expected: hdr.record_crc32c.get(),
+              actual: got_rec,
+            });
+          }
         }
         if let Some(h) = hasher {
           let actual = h.finalize();
@@ -289,14 +322,6 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
             return Err(ObjErr::Corrupt {
               expected: entry.checksum.value,
               actual: actual.value,
-            });
-          }
-          if entry.checksum.alg == ChecksumAlg::Crc32c
-            && hdr.payload_crc32c.get() != entry.checksum.value
-          {
-            return Err(ObjErr::Corrupt {
-              expected: entry.checksum.value,
-              actual: hdr.payload_crc32c.get(),
             });
           }
         }

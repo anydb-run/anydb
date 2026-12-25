@@ -9,10 +9,10 @@ use hio::{Either, PlatDriver, select, try_spawn_local_in};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify, Semaphore};
 
-use super::super::{
-  bootstrap::ListenerHandle, obj_adapter::NodeObjStore, sched::BACKGROUND_GROUP,
+use super::{
+  super::{bootstrap::ListenerHandle, obj_adapter::NodeObjStore, sched::BACKGROUND_GROUP},
+  dispatch::{CoreKvCmd, CoreRelCmd},
 };
-use super::dispatch::{CoreKvCmd, CoreRelCmd};
 use crate::error::{Error, Result};
 
 const MAILBOX_GENERAL_CONCURRENCY: usize = 64;
@@ -343,4 +343,3 @@ pub fn spawn_core_kv_mailbox_loop(
   })
   .map_err(|err| Error::Server(format!("failed to spawn core kv mailbox loop: {err}")))
 }
-

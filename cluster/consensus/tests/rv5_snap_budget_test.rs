@@ -9,15 +9,19 @@ use std::{
   path::PathBuf,
   process,
   rc::Rc,
+  thread,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, ERR_NO_SNAPSHOT, EnvelopeAck, FsDurableLog, M_ENVELOPE, M_SNAP_STREAM,
-  SVC_WITNESS, SnapChunkMsg, SnapEndMsg, SnapStreamReq, WitnessDriver, WitnessNetCfg,
-  WitnessNode, envelope_to_wire,
+  CrashableMemLog, DriverErr, DurableLog, ERR_NO_SNAPSHOT, EnvelopeAck, FsDurableLog,
+  HioFsDurableLog, M_ENVELOPE, M_SNAP_STREAM, SVC_WITNESS, SnapChunkMsg, SnapEndMsg,
+  SnapSpoolStore, SnapStreamReq, WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire,
 };
-use hio::{MockRuntime, PlatDriver, current_net_core, mock::MockDriver, spawn_local, time::sleep};
+use hio::{
+  MockRuntime, PlatDriver, Runtime, current_driver, current_net_core, mock::MockDriver,
+  spawn_local, time::sleep,
+};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
@@ -25,6 +29,10 @@ use hio_rpc::{
   encode_msg, read_frame, send_err, write_frame,
 };
 use hio_sync::Notify;
+use hio_trait::{
+  Advise, BufResult, Cap, DirEntry, ErrorKind, FileStat, FsDriver, IoBuf, IoBufMut, IoDriver,
+  IoError, IoResult, OpenOpt, PathView, SyncMode,
+};
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusCfg, Envelope, Msg, Slot, Snapshot};
 
@@ -760,7 +768,11 @@ async fn rv25_02_async_4mib_snap_spool_nonblocking_timer_and_no_tmp() {
   assert_eq!(n3.stats().snap_spool_cleanup_err, 0);
   assert_eq!(n3.stats().cur_snap_queue_bytes, 0);
   assert!(n3.stats().peak_snap_queue_bytes <= 32 * 1024);
-  assert!(tick_cnt.get() >= 3, "timer ticks stalled: {}", tick_cnt.get());
+  assert!(
+    tick_cnt.get() >= 3,
+    "timer ticks stalled: {}",
+    tick_cnt.get()
+  );
   assert!(
     max_gap.get() < Duration::from_millis(500),
     "core-0 timer blocked for {:?}",
@@ -793,4 +805,210 @@ async fn rv25_02_async_4mib_snap_spool_nonblocking_timer_and_no_tmp() {
   let _ = fs::remove_dir_all(&dir1);
   let _ = fs::remove_dir_all(&dir2);
   let _ = fs::remove_dir_all(&dir3);
+}
+
+struct FaultFsDriver {
+  inner: Rc<PlatDriver>,
+  fail_read: Rc<Cell<bool>>,
+  fail_unlink: Rc<Cell<bool>>,
+}
+
+impl IoDriver for FaultFsDriver {
+  type Wake = <PlatDriver as IoDriver>::Wake;
+  const CAP: Cap = <PlatDriver as IoDriver>::CAP;
+
+  fn cap(&self) -> Cap {
+    self.inner.cap()
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    self.inner.flush_submit()
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    self.inner.submit_wait(timeout)
+  }
+
+  fn reclaim_idle(&self) {
+    self.inner.reclaim_idle()
+  }
+
+  fn has_dirty_reclaim(&self) -> bool {
+    self.inner.has_dirty_reclaim()
+  }
+
+  fn raw_poll_handle(&self) -> Option<usize> {
+    self.inner.raw_poll_handle()
+  }
+
+  fn local_wake(&self) -> Self::Wake {
+    self.inner.local_wake()
+  }
+}
+
+impl FsDriver for FaultFsDriver {
+  type File = <PlatDriver as FsDriver>::File;
+
+  async fn file_open<'a, 'b>(&'a self, path: PathView<'b>, opt: OpenOpt) -> IoResult<Self::File> {
+    self.inner.file_open(path, opt).await
+  }
+
+  async fn file_read_at<'a, B: IoBufMut>(
+    &'a self,
+    file: &'a Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    if self.fail_read.get() {
+      return (Err(IoError::new(ErrorKind::Other)), buf);
+    }
+    self.inner.file_read_at(file, buf, off).await
+  }
+
+  async fn file_write_at<'a, B: IoBuf>(
+    &'a self,
+    file: &'a Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_write_at(file, buf, off).await
+  }
+
+  async fn file_sync<'a>(&'a self, file: &'a Self::File, mode: SyncMode) -> IoResult<()> {
+    self.inner.file_sync(file, mode).await
+  }
+
+  async fn file_set_len<'a>(&'a self, file: &'a Self::File, len: u64) -> IoResult<()> {
+    self.inner.file_set_len(file, len).await
+  }
+
+  async fn file_alloc<'a>(&'a self, file: &'a Self::File, off: u64, len: u64) -> IoResult<()> {
+    self.inner.file_alloc(file, off, len).await
+  }
+
+  async fn file_advise<'a>(
+    &'a self,
+    file: &'a Self::File,
+    off: u64,
+    len: u64,
+    mode: Advise,
+  ) -> IoResult<()> {
+    self.inner.file_advise(file, off, len, mode).await
+  }
+
+  async fn file_stat<'a>(&'a self, file: &'a Self::File) -> IoResult<FileStat> {
+    self.inner.file_stat(file).await
+  }
+
+  async fn file_close(&self, file: Self::File) -> IoResult<()> {
+    self.inner.file_close(file).await
+  }
+
+  fn file_drop(&self, file: Self::File) {
+    self.inner.file_drop(file)
+  }
+
+  async fn fs_stat<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<FileStat> {
+    self.inner.fs_stat(path).await
+  }
+
+  async fn fs_mkdir<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    self.inner.fs_mkdir(path).await
+  }
+
+  async fn fs_mkdir_all<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    self.inner.fs_mkdir_all(path).await
+  }
+
+  async fn fs_unlink<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    if self.fail_unlink.get() {
+      return Err(IoError::new(ErrorKind::PermissionDenied));
+    }
+    self.inner.fs_unlink(path).await
+  }
+
+  async fn fs_rmdir<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    self.inner.fs_rmdir(path).await
+  }
+
+  async fn fs_rename<'a, 'b, 'c>(&'a self, src: PathView<'b>, dst: PathView<'c>) -> IoResult<()> {
+    self.inner.fs_rename(src, dst).await
+  }
+
+  async fn fs_sync_dir<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    self.inner.fs_sync_dir(path).await
+  }
+
+  async fn fs_read_dir<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<Vec<DirEntry>> {
+    self.inner.fs_read_dir(path).await
+  }
+}
+
+#[hio::test]
+async fn rv35_03_spool_preserves_cleanup_errs_on_read_fail_and_propagates_orphan_unlink_err() {
+  let dir = make_rv25_tmp_dir("rv35_03_errs");
+  let fail_read = Rc::new(Cell::new(false));
+  let fail_unlink = Rc::new(Cell::new(false));
+  let fault = Rc::new(FaultFsDriver {
+    inner: current_driver(),
+    fail_read: Rc::clone(&fail_read),
+    fail_unlink: Rc::clone(&fail_unlink),
+  });
+
+  // 1. Failing read + failing unlink in finish_read must still record cleanup_errs = 1.
+  let log = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
+    .await
+    .unwrap();
+  let spool = log.snap_spool();
+  let mut file = spool.create_spool(64).await.unwrap();
+  spool
+    .write_chunk(&mut file, vec![0x5A_u8; 64])
+    .await
+    .unwrap();
+  fail_read.set(true);
+  fail_unlink.set(true);
+  let errs = Cell::new(0_u64);
+  let res = spool.finish_read(file, &errs).await;
+  assert!(
+    matches!(res, Err(DriverErr::Io(_))),
+    "expected Io error from failing read, got {res:?}"
+  );
+  assert_eq!(errs.get(), 1, "unlink error must not be lost on read_res?");
+  log.close().await.unwrap();
+
+  // 2. Startup cleanup_snap_tmp_dir must propagate unlink failure on orphan files.
+  let open_err = HioFsDurableLog::open(Rc::clone(&fault), dir.clone()).await;
+  assert!(
+    matches!(open_err, Err(DriverErr::Io(_))),
+    "expected startup open error when orphan unlink fails"
+  );
+
+  fail_read.set(false);
+  fail_unlink.set(false);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rv35_03_spool_filenames_do_not_collide_across_threads() {
+  let shared_dir = make_rv25_tmp_dir("rv35_03_threads");
+  thread::scope(|s| {
+    for payload in [b"t1".as_slice(), b"t2".as_slice()] {
+      let dir = shared_dir.clone();
+      s.spawn(move || {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async move {
+          let log = FsDurableLog::open_current(dir).await.unwrap();
+          let spool = log.snap_spool();
+          let mut f = spool.create_spool(16).await.unwrap();
+          spool.write_chunk(&mut f, payload.to_vec()).await.unwrap();
+          let errs = Cell::new(0_u64);
+          let data = spool.finish_read(f, &errs).await.unwrap();
+          assert_eq!(data, payload);
+          assert_eq!(errs.get(), 0);
+          log.close().await.unwrap();
+        });
+      });
+    }
+  });
+  let _ = fs::remove_dir_all(&shared_dir);
 }

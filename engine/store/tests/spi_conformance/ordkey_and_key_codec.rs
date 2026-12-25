@@ -1,18 +1,21 @@
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_rel::{
   MemRelEngine,
-  conformance::{DatumOrderTarget, all_datum_ordered_groups, verify_rel_index_all_datum_range_order},
+  conformance::{
+    DatumOrderTarget, all_datum_ordered_groups, verify_rel_index_all_datum_range_order,
+    verify_rel_unique_index_bounded_range, verify_rel_unique_index_null_range,
+  },
   encode_key_col,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_rel::{IndexRange, RelErr, RelIndex, RelTxn, ShardKey};
+use anydb_spi_rel::{Handle, IndexRange, PutMode, RelErr, RelIndex, RelTxn, RowBytes, ShardKey};
 use anydb_spi_type::{
   ColId, CompactI128, CompactU128, Datum, InetAddr, OwnedArray, OwnedDatum, OwnedDecimal,
   OwnedJsonb, SqlInterval, TenantId, UuidBytes,
 };
 use anydb_store::{
-  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range,
-  rel_table_range,
+  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, encode_spi_row,
+  rel_colocated_domain_range, rel_table_range,
 };
 use hio::MockRuntime;
 
@@ -432,7 +435,10 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
     let mut kv_b = Vec::new();
     encode_key_col(&borrowed, &mut mock_b);
     encode_spi_key_col(&borrowed, &mut kv_b);
-    assert_eq!(mock_b, kv_b, "composite ordkey parity mismatch for {cols:?}");
+    assert_eq!(
+      mock_b, kv_b,
+      "composite ordkey parity mismatch for {cols:?}"
+    );
     if let Some(p) = prev_comp {
       assert!(p < kv_b, "composite ordkey non-ascending at {cols:?}");
     }
@@ -523,4 +529,109 @@ fn rv6_07_decode_kv_key_rejects_corrupt_index_and_range_propagates_error() -> Te
     Ok::<_, Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn rv33_02_unique_index_null_range_and_bounds_conformance() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = make_engine();
+    let shard = ShardKey::from_u64(91);
+
+    let mut txn = engine
+      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
+      .await?;
+    let rows: &[(i64, Option<&str>)] = &[
+      (1, None),
+      (2, None),
+      (3, Some("a@ex.io")),
+      (4, Some("b@ex.io")),
+      (5, Some("c@ex.io")),
+      (6, Some("d@ex.io")),
+    ];
+    for &(id, email) in rows {
+      let row = encode_spi_row(&[
+        (ColId::new(1), OwnedDatum::Int8(91)),
+        (
+          ColId::new(2),
+          email.map_or(OwnedDatum::Null, |s| OwnedDatum::Text(s.into())),
+        ),
+        (ColId::new(3), OwnedDatum::Text("us".into())),
+      ])?;
+      let handle = Handle::from_i64(id);
+      txn
+        .put(
+          TABLE_ID,
+          &shard,
+          RowBytes::new(handle.as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await?;
+    }
+
+    let expected_all = vec![
+      Handle::from_i64(1),
+      Handle::from_i64(2),
+      Handle::from_i64(3),
+      Handle::from_i64(4),
+      Handle::from_i64(5),
+      Handle::from_i64(6),
+    ];
+    let target = DatumOrderTarget {
+      encode_key: encode_spi_key_col,
+      table: TABLE_ID,
+      index: UNIQUE_IDX_ID,
+      pk_col: ColId::new(1),
+      val_col: ColId::new(2),
+      shard: &shard,
+    };
+
+    // Uncommitted overlay merge parity first.
+    verify_rel_unique_index_null_range(
+      &engine,
+      &txn,
+      TABLE_ID,
+      UNIQUE_IDX_ID,
+      &shard,
+      &expected_all,
+    )
+    .await
+    .map_err(String::from)?;
+    verify_rel_unique_index_bounded_range(
+      &engine,
+      &txn,
+      &target,
+      &["a@ex.io", "b@ex.io", "c@ex.io", "d@ex.io"],
+      &expected_all[2..],
+    )
+    .await
+    .map_err(String::from)?;
+    txn.commit().await?;
+
+    // Committed store scan parity.
+    let rtxn = engine
+      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
+      .await?;
+    verify_rel_unique_index_null_range(
+      &engine,
+      &rtxn,
+      TABLE_ID,
+      UNIQUE_IDX_ID,
+      &shard,
+      &expected_all,
+    )
+    .await
+    .map_err(String::from)?;
+    verify_rel_unique_index_bounded_range(
+      &engine,
+      &rtxn,
+      &target,
+      &["a@ex.io", "b@ex.io", "c@ex.io", "d@ex.io"],
+      &expected_all[2..],
+    )
+    .await
+    .map_err(String::from)?;
+    rtxn.rollback().await?;
+    Ok(())
+  })
 }

@@ -11,9 +11,9 @@ use std::error::Error as StdError;
 use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget};
 use anydb_partition::{
   BoundValue, DetachPhase, DetachPoll, Error as PartError, PartBound, PartPred, PartValue,
-  Partition, PartitionDirectory, PartitionMeta, PartitionScheme, PartitionState,
-  PartitionStrategy, Result as PartResult, SchemeCfg, TierPlacement, begin_detach, drop_partition,
-  hash_remainder, partition_state, poll_detach,
+  Partition, PartitionDirectory, PartitionMeta, PartitionScheme, PartitionState, PartitionStrategy,
+  Result as PartResult, SchemeCfg, TierPlacement, begin_detach, drop_partition, hash_remainder,
+  partition_state, poll_detach,
 };
 use fixture::{
   default_part, hash_part, hash_scheme, hot, list_part, list_scheme, range_part, range_scheme,

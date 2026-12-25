@@ -8,12 +8,12 @@ use anydb_pg_engine::EngineCtx;
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use anydb_spi_obj::ObjStore;
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+use anydb_spi_worker::WorkerEngine;
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
   WorkerReq, WorkerRes,
 };
-#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-use anydb_spi_worker::WorkerEngine;
 #[cfg(feature = "worker_workerd")]
 use anydb_spi_worker::{WorkerHost, WorkerResult};
 #[cfg(feature = "worker_workerd")]
@@ -50,18 +50,13 @@ where
 
 /// Per-core embedded workerd runtime owning its host adapter and engine.
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-pub struct WorkerdCore<
-  B: anydb_spi_kv::KvStore + Clone + 'static,
-  O: ObjStore + Clone + 'static,
-> {
+pub struct WorkerdCore<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
   engine: WorkerdEngine<ServerWorkerHost<B, O>>,
   _host: Box<ServerWorkerHost<B, O>>,
 }
 
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-impl<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static>
-  WorkerdCore<B, O>
-{
+impl<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdCore<B, O> {
   /// Builds one worker core bound to `engine`, `obj`, and its binding specifications.
   pub fn new(
     engine: Rc<EngineCtx<B>>,

@@ -276,8 +276,7 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
     CoreLeaseCmd::Acquire { shard_id, reply } => {
       let sid = ShardId::new(shard_id);
       let live_cur = ctx.active_grant_li.get(&shard_id).copied().filter(|cur| {
-        ctx.mgr.engine_live(sid).is_ok()
-          && ctx.mgr.lease(sid).is_some_and(|l| l.epoch == cur.epoch)
+        ctx.mgr.engine_live(sid).is_ok() && ctx.mgr.lease(sid).is_some_and(|l| l.epoch == cur.epoch)
       });
       if let Some(cur) = live_cur {
         let _ = reply.try_send(Ok(cur.epoch.0));
@@ -293,17 +292,7 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
       let spawn_gen = *g;
       ctx.inflight_acq.insert(shard_id, vec![reply]);
 
-      let (
-        mut t_client,
-        t_mesh,
-        t_mgr,
-        t_stop,
-        t_sem,
-        t_done_tx,
-        t_seeds,
-        core_idx,
-        spi_node,
-      ) = (
+      let (mut t_client, t_mesh, t_mgr, t_stop, t_sem, t_done_tx, t_seeds, core_idx, spi_node) = (
         ctx.lease_client.clone(),
         ctx.mesh.clone(),
         Rc::clone(ctx.mgr),
@@ -334,6 +323,7 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
         if had_stale {
           t_mesh.remove_shard_owner(shard_id).await;
         }
+        let acq_t0 = Instant::now();
         let acq = acquire_lease_bounded(
           &mut t_client,
           AcquireLeaseOpts {
@@ -346,6 +336,16 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
           |s| t_mesh.topo.shard_owner(s),
         )
         .await;
+        let acq_ms = acq_t0.elapsed().as_millis();
+        if acq_ms > 500 {
+          log::info!(
+            "shard acquire slow: shard={} core={} elapsed_ms={} ok={}",
+            shard_id,
+            core_idx,
+            acq_ms,
+            acq.is_ok()
+          );
+        }
         let out = match acq {
           Ok(grant) => {
             if t_mgr.engine_live(sid).is_err()
@@ -369,9 +369,16 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
               )
               .await;
               task_seed_cache.clear();
-              sync_res
-                .map(|()| grant)
-                .map_err(|err| AcquireErr::from_srv_err(shard_id, err))
+              match sync_res {
+                Ok(()) => Ok(grant),
+                Err(err) => {
+                  t_mesh.remove_shard_owner(shard_id).await;
+                  if t_client.revoke(grant).await.is_err() {
+                    t_mgr.remove_held_if_revoked(grant.shard, grant.epoch);
+                  }
+                  Err(AcquireErr::from_srv_err(shard_id, err))
+                }
+              }
             }
           }
           Err(err) => {
@@ -545,9 +552,7 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
         let mut key_li: Vec<(u64, u64)> = grant_li
           .keys()
           .map(|&sid| {
-            let exp = mgr
-              .lease(ShardId::new(sid))
-              .map_or(0, |l| l.expire_ms);
+            let exp = mgr.lease(ShardId::new(sid)).map_or(0, |l| l.expire_ms);
             (exp, sid)
           })
           .collect();

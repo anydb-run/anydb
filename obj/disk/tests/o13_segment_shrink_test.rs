@@ -10,7 +10,8 @@ use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
   DiskCfg, DiskObjStore, SyncPolicy,
   seg_proto::{
-    SHRINK_STATE_EVACUATING, SUPERBLOCK_GUARD_SIZE, Superblock, select_newest_superblock,
+    SHRINK_STATE_EVACUATING, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_OFFSETS, SUPERBLOCK_SLOT_SIZE,
+    Superblock, select_superblock_quorum,
   },
   vol::{DirSegVol, RawBlockVol},
 };
@@ -209,18 +210,28 @@ fn o13_shrink_evacuates_tail_and_discards_across_dir_and_mem() {
       .unwrap();
     drop(s_c);
 
-    // Inject SHRINK_STATE_EVACUATING on superblock before tail discard.
-    let mut a = vec![0u8; 4096];
-    let mut b = vec![0u8; 4096];
-    mem.read_at(128 * 1024, &mut a).await.unwrap();
-    mem.read_at(144 * 1024, &mut b).await.unwrap();
-    let (mut sb, slot) = select_newest_superblock(&a[..128], &b[..128]).unwrap();
-    sb.seq.set(sb.seq.get() + 1);
+    // Inject SHRINK_STATE_EVACUATING on 4-slot superblock quorum before tail discard.
+    let mut raw_slots = [
+      vec![0u8; 4096],
+      vec![0u8; 4096],
+      vec![0u8; 4096],
+      vec![0u8; 4096],
+    ];
+    for (idx, off) in SUPERBLOCK_SLOT_OFFSETS.iter().enumerate() {
+      mem.read_at(*off, &mut raw_slots[idx]).await.unwrap();
+    }
+    let mut sb =
+      select_superblock_quorum([&raw_slots[0], &raw_slots[1], &raw_slots[2], &raw_slots[3]])
+        .unwrap()
+        .sb;
     sb.shrink_target_seg.set(2);
     sb.shrink_state.set(SHRINK_STATE_EVACUATING);
-    let mut blk = vec![0u8; 4096];
-    blk[..128].copy_from_slice(&sb.to_bytes_sealed());
-    mem.write_at(slot, &blk).await.unwrap();
+    sb.advance_chain();
+    let mut blk = vec![0u8; SUPERBLOCK_SLOT_SIZE];
+    for (idx, off) in SUPERBLOCK_SLOT_OFFSETS.iter().enumerate() {
+      blk[..256].copy_from_slice(&sb.to_bytes_for_copy(idx as u16));
+      mem.write_at(*off, &blk).await.unwrap();
+    }
     mem.flush().await.unwrap();
 
     // Reopen must automatically resume evacuation + tail discard!
@@ -278,27 +289,27 @@ fn o13_superblock_survives_single_slot_corruption() {
     store.seal_active_segment().await.unwrap();
     drop(store);
 
-    // Corrupt whichever superblock slot currently holds the newer sequence number.
-    let mut a = vec![0u8; 4096];
-    let mut b = vec![0u8; 4096];
-    mem.read_at(128 * 1024, &mut a).await.unwrap();
-    mem.read_at(144 * 1024, &mut b).await.unwrap();
-    let sb_a = Superblock::decode(&a[..128]).unwrap();
-    let sb_b = Superblock::decode(&b[..128]).unwrap();
-    let newer_off = if sb_b.seq.get() >= sb_a.seq.get() {
-      144 * 1024
-    } else {
-      128 * 1024
-    };
-    let mut bad = vec![0xFFu8; 4096];
+    // Corrupt one 64 KiB superblock slot; 3/4 remaining slots mount and auto-repair!
+    let mut bad = vec![0xFFu8; SUPERBLOCK_SLOT_SIZE];
     bad[0] ^= 0x55;
-    mem.write_at(newer_off, &bad).await.unwrap();
+    mem
+      .write_at(SUPERBLOCK_SLOT_OFFSETS[2], &bad)
+      .await
+      .unwrap();
     mem.flush().await.unwrap();
 
-    // Must mount seamlessly using the intact redundant superblock slot!
-    let reopened = DiskObjStore::open_with_vol_and_seg(cfg, mem, seg_bytes)
+    // Must mount seamlessly using the intact 3/4 superblock quorum and auto-repair slot 2.
+    let reopened = DiskObjStore::open_with_vol_and_seg(cfg, mem.clone(), seg_bytes)
       .await
       .unwrap();
     assert_eq!(reopened.get(&key).await.unwrap().data, b"sb-val");
+
+    let mut repaired_buf = vec![0u8; 4096];
+    mem
+      .read_at(SUPERBLOCK_SLOT_OFFSETS[2], &mut repaired_buf)
+      .await
+      .unwrap();
+    let repaired = Superblock::decode_slot(&repaired_buf, 2).unwrap();
+    assert_eq!(repaired.vol_uuid, reopened.vol_uuid());
   });
 }

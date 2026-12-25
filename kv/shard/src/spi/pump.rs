@@ -11,7 +11,9 @@ use std::rc::Rc;
 
 use anydb_cluster_consensus::{
   hio_sync::Notify,
-  lease_sm::{LeaseCmd, LeaseStateMachine, ShardAuthView, decode_cmd, encode_cmd, not_found},
+  lease_sm::{
+    LeaseCmd, LeaseStateMachine, ShardAuthView, ShardLeaseState, decode_cmd, encode_cmd, not_found,
+  },
 };
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{
@@ -155,7 +157,10 @@ impl<O, D, C, W> ConsensusAuthority<O, D, C, W> {
   pub(super) fn view_with_seq(&self, shard: ShardId) -> Option<(ShardAuthView, u64)> {
     let sm = self.sm.borrow();
     let v = sm.view(shard)?;
-    let seq = sm.serviceable_entry(shard).map_or(0, |s| s.seq);
+    let seq = match sm.lease_state(shard) {
+      ShardLeaseState::Serviceable { seq, .. } => seq,
+      ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => 0,
+    };
     Some((v, seq))
   }
 }

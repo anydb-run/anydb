@@ -20,7 +20,9 @@ use hio_conn::TlsMode;
 
 use crate::{
   error::{Error, Result},
-  role::{DEFAULT_COMPACT_POLL_MS, DEFAULT_NVME_IO_BUDGET_COST, NodeRole, NodeRoleCfg, NvmeDeviceCfg},
+  role::{
+    DEFAULT_COMPACT_POLL_MS, DEFAULT_NVME_IO_BUDGET_COST, NodeRole, NodeRoleCfg, NvmeDeviceCfg,
+  },
 };
 
 /// Program name passed to `clap`.
@@ -207,9 +209,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     Some(raw) => raw
       .parse()
       .map_err(|_| Error::Invalid(format!("invalid worker core count `{raw}`")))?,
-    None => file
-      .worker_core_cnt
-      .unwrap_or_else(default_worker_core_cnt),
+    None => file.worker_core_cnt.unwrap_or_else(default_worker_core_cnt),
   };
   let pin_raw = text(matches, "pin-cpu-li").or(file.pin_cpu_li);
   let pin_cpu_li = pin_raw
@@ -384,9 +384,10 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
           "consensus peer `{entry}` must use `node_id@ip:port` format"
         ))
       })?;
-      let peer_id = id_str.trim().parse::<u32>().map_err(|_| {
-        Error::Invalid(format!("invalid node id `{id_str}` in consensus peer"))
-      })?;
+      let peer_id = id_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid(format!("invalid node id `{id_str}` in consensus peer")))?;
       let addr = parse_addr(addr_str.trim().to_owned(), "consensus-peer-li")?;
       Ok((peer_id, addr))
     })

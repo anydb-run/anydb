@@ -195,20 +195,21 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
     Self::with_sync(mgr, auth, Rc::new(LeaseSyncState::default()))
   }
 
-  async fn reconcile_acquire_err(
+  async fn reconcile_acquire_view(
     &self,
     shard: ShardId,
-    owner: NodeId,
-    fenced_epoch: Epoch,
     err: DriverErr,
-  ) -> DriverErr {
+  ) -> Result<(ShardAuthView, u64, DriverErr), DriverErr> {
     if matches!(err, DriverErr::Fenced) {
-      return err;
+      return Err(err);
     }
-    if let Ok(Some((view, _))) = self.auth.sync_view(shard).await {
-      return classify_acquire_view(owner, fenced_epoch, view, err);
+    match self.auth.sync_view(shard).await {
+      Ok(Some((view, seq))) => Ok((view, seq, err)),
+      Ok(None) => Err(err),
+      Err(DriverErr::Fenced) => Err(DriverErr::Fenced),
+      Err(sync_err @ (DriverErr::NotLeader { .. } | DriverErr::StaleEpoch { .. })) => Err(sync_err),
+      Err(_) => Err(err),
     }
-    err
   }
 
   async fn finalize_acquire(
@@ -221,9 +222,22 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
   ) -> DriverResult<LeaseGrant> {
     let post_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if post_now >= local_deadline {
-      // Clear witness serviceable entry on immediate expiry so retries do not hit StaleEpoch.
-      let _ = self.auth.revoke(shard, owner, epoch, 1).await;
-      return Err(DriverErr::LeaseExpired);
+      // Clear witness serviceable entry on immediate expiry and preserve authoritative or retry errors.
+      return Err(match self.auth.revoke(shard, owner, epoch, 1).await {
+        Ok(()) | Err(DriverErr::LeaseExpired) => DriverErr::LeaseExpired,
+        Err(
+          err @ (DriverErr::Fenced | DriverErr::NotLeader { .. } | DriverErr::StaleEpoch { .. }),
+        ) => err,
+        Err(
+          err @ (DriverErr::NoQuorum
+          | DriverErr::Partitioned(_)
+          | DriverErr::NotRoutable(_)
+          | DriverErr::Io(_)),
+        ) => DriverErr::Io(format!("lease expired before commit; revoke failed: {err}").into()),
+        Err(other) => {
+          DriverErr::Internal(format!("lease expired before commit; revoke failed: {other}").into())
+        }
+      });
     }
 
     let grant = LeaseGrant {
@@ -281,11 +295,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     let engine = match self.mgr.open_shard_engine(shard, fenced.epoch).await {
       Ok(engine) => engine,
       Err(err) => {
-        return Err(
-          self
-            .reconcile_acquire_err(shard, owner, fenced.epoch, map_shard_err(err))
-            .await,
-        );
+        let (view, _, err) = self
+          .reconcile_acquire_view(shard, map_shard_err(err))
+          .await?;
+        return Err(classify_acquire_view(owner, fenced.epoch, view, err));
       }
     };
     let req_start_mono = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
@@ -294,21 +307,17 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     let local_deadline = req_start_mono.saturating_add(safe_ttl);
 
     if let Err(err) = self.auth.publish(shard, owner, fenced.epoch, ttl_ms).await {
+      let (view, svc_seq, err) = self.reconcile_acquire_view(shard, err).await?;
       if matches!(err, DriverErr::NoQuorum | DriverErr::Io(_))
-        && let Ok(Some((view, _))) = self.auth.sync_view(shard).await
+        && view.fenced_epoch == fenced.epoch
+        && svc_seq == 1
+        && matches!(view.serviceable, Some(s) if s.owner == owner && s.epoch == fenced.epoch)
       {
-        if view.fenced_epoch == fenced.epoch
-          && let Some(s) = view.serviceable
-          && s.owner == owner
-          && s.epoch == fenced.epoch
-        {
-          return self
-            .finalize_acquire(shard, owner, fenced.epoch, local_deadline, engine)
-            .await;
-        }
-        return Err(classify_acquire_view(owner, fenced.epoch, view, err));
+        return self
+          .finalize_acquire(shard, owner, fenced.epoch, local_deadline, engine)
+          .await;
       }
-      return Err(self.reconcile_acquire_err(shard, owner, fenced.epoch, err).await);
+      return Err(classify_acquire_view(owner, fenced.epoch, view, err));
     }
 
     self

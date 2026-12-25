@@ -3,6 +3,13 @@
 
 #[cfg(feature = "role-obj")]
 use core::time::Duration;
+use std::{
+  env, fs,
+  net::{SocketAddr, TcpListener},
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 use std::{
   io::{BufRead, BufReader},
@@ -14,13 +21,6 @@ use std::{
   io::{Error as IoError, Read, Write},
   net::{Shutdown as StdShutdown, TcpStream},
   thread::{Builder as ThreadBuilder, sleep},
-};
-use std::{
-  env, fs,
-  net::{SocketAddr, TcpListener},
-  path::PathBuf,
-  process,
-  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_spi_type::EngineId;
@@ -38,12 +38,16 @@ use clap_args::clap::Command;
 use hio_chan::mpmc;
 
 fn base_cfg() -> DaemonCfg {
-  let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"]).expect("default matches");
+  let matches = config::configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd"])
+    .expect("default matches");
   config::build_cfg(&matches, FileCfg::default()).expect("default daemon cfg")
 }
 
 fn unique_dir(tag: &str) -> PathBuf {
-  let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb_srv_role_{tag}_{}_{}", process::id(), nanos));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
@@ -70,20 +74,34 @@ fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> Result<String, IoError> {
 fn send_uds_init(sock: &Path) {
   let mut stream = None;
   for _ in 0..80 {
-    if let Ok(conn) = StdUnixStream::connect(sock) { stream = Some(conn); break; }
+    if let Ok(conn) = StdUnixStream::connect(sock) {
+      stream = Some(conn);
+      break;
+    }
     sleep(Duration::from_millis(25));
   }
   let conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
-  conn.set_read_timeout(Some(Duration::from_secs(3))).expect("set uds timeout");
+  conn
+    .set_read_timeout(Some(Duration::from_secs(3)))
+    .expect("set uds timeout");
   let mut writer = conn.try_clone().expect("clone uds stream");
   let mut reader = BufReader::new(conn);
   let mut challenge_line = String::new();
-  reader.read_line(&mut challenge_line).expect("read uds challenge");
-  let _challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim()).expect("decode uds challenge");
-  let req = AdminUdsRequest::Init { admin_user: String::from("admin"), password: String::from("TestPassw0rd!"), engine_mask: u64::MAX };
+  reader
+    .read_line(&mut challenge_line)
+    .expect("read uds challenge");
+  let _challenge: AdminUdsChallenge =
+    sonic_rs::from_str(challenge_line.trim()).expect("decode uds challenge");
+  let req = AdminUdsRequest::Init {
+    admin_user: String::from("admin"),
+    password: String::from("TestPassw0rd!"),
+    engine_mask: u64::MAX,
+  };
   let mut payload = sonic_rs::to_string(&req).expect("encode init req");
   payload.push('\n');
-  writer.write_all(payload.as_bytes()).expect("write init req");
+  writer
+    .write_all(payload.as_bytes())
+    .expect("write init req");
   writer.flush().expect("flush init req");
   let mut resp_line = String::new();
   reader.read_line(&mut resp_line).expect("read init resp");
@@ -96,13 +114,22 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
   let mut cfg = base_cfg();
   cfg.node.enabled_role_li = vec![NodeRole::Sql];
   let no_sql_mask = CompiledRoleMask {
-    sql: false, kv: true, obj: true, s3: false, consensus: false,
-    worker: false, cron: false, compact: false, dns: false, mail: false,
+    sql: false,
+    kv: true,
+    obj: true,
+    s3: false,
+    consensus: false,
+    worker: false,
+    cron: false,
+    compact: false,
+    dns: false,
+    mail: false,
   };
   let err = validate_node_roles(&cfg, no_sql_mask, &[]).expect_err("uncompiled role-sql must fail");
   assert!(err.to_string().contains("sql"), "{err}");
 
-  let module_err = validate_node_roles(&base_cfg(), no_sql_mask, &[EngineId::PG]).expect_err("PG module without role-sql must fail");
+  let module_err = validate_node_roles(&base_cfg(), no_sql_mask, &[EngineId::PG])
+    .expect_err("PG module without role-sql must fail");
   assert!(module_err.to_string().contains("compiled"), "{module_err}");
 
   // Illegal combinations fail explicitly before binding listeners or opening disk stores.
@@ -154,15 +181,28 @@ fn shared_nvme_budget_splits_evenly_across_cores_sharing_one_device() {
     ec_m: 0,
   }];
   let mask = CompiledRoleMask {
-    sql: false, kv: true, obj: true, s3: false, consensus: false,
-    worker: false, cron: false, compact: false, dns: false, mail: false,
+    sql: false,
+    kv: true,
+    obj: true,
+    s3: false,
+    consensus: false,
+    worker: false,
+    cron: false,
+    compact: false,
+    dns: false,
+    mail: false,
   };
   let roles = validate_node_roles(&cfg, mask, &[]).expect("valid obj+kv");
   let single_dev_io = core_io_ctx_cfg_for_core(&cfg, 0, 4, roles);
   assert_eq!(single_dev_io.sched_max_cost, 1024);
   assert_eq!(single_dev_io.fixed_buf_slots, 32);
 
-  cfg.node.nvme_li.push(NvmeDeviceCfg { path: PathBuf::from("/tmp/nvme1"), io_budget_cost: 4096, ec_k: 1, ec_m: 0 });
+  cfg.node.nvme_li.push(NvmeDeviceCfg {
+    path: PathBuf::from("/tmp/nvme1"),
+    io_budget_cost: 4096,
+    ec_k: 1,
+    ec_m: 0,
+  });
   let two_dev_io = core_io_ctx_cfg_for_core(&cfg, 0, 4, roles);
   assert_eq!(two_dev_io.sched_max_cost, 2048);
 
@@ -188,7 +228,10 @@ fn explicit_hard_pin_rejects_unavailable_cpu_or_unsupported_pinning_before_readi
   // Unavailable explicit CPU ID must reject during topology CPU resolution (`IF01` + `IF44`).
   cfg.engine.pin_cpu_li = vec![65_000];
   let err = run_generic_topology(cfg).expect_err("unavailable explicit CPU ID must reject startup");
-  assert!(err.to_string().contains("CPU") || err.to_string().contains("topology"), "{err}");
+  assert!(
+    err.to_string().contains("CPU") || err.to_string().contains("topology"),
+    "{err}"
+  );
   // Zero local disk stores or listeners were opened before topology validation failed.
   assert!(!dir.join("obj-core-0").exists());
   let _ = fs::remove_dir_all(&dir);
@@ -208,47 +251,91 @@ fn spawn_s3_gateway_requires_listen_kv_and_obj() {
   cfg.node.s3_listen = Some(free_addr());
   cfg.node.dns_enabled = Some(false);
   cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) { pg.enabled = false; }
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
   cfg.node.s3_listen = None;
   hio::Runtime::new().expect("rt s3 check").block_on(async {
     let stop = Shutdown::new();
-    assert!(spawn_s3_gateway(&cfg, roles, 1, None, None, &stop).expect("core!=0 noop").is_empty());
-    let err_listen = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop).err().expect("missing s3_listen");
+    assert!(
+      spawn_s3_gateway(&cfg, roles, 1, None, None, &stop)
+        .expect("core!=0 noop")
+        .is_empty()
+    );
+    let err_listen = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop)
+      .err()
+      .expect("missing s3_listen");
     assert!(err_listen.to_string().contains("s3_listen"), "{err_listen}");
     cfg.node.s3_listen = Some(free_addr());
-    let err_kv = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop).err().expect("missing kv");
+    let err_kv = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop)
+      .err()
+      .expect("missing kv");
     assert!(err_kv.to_string().contains("role-kv"), "{err_kv}");
   });
 }
 
-#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3", feature = "role-compact"))]
-fn s3_sigv4_call(addr: SocketAddr, method: &str, target: &str, ak: &str, sk: &[u8], body: &[u8]) -> (u16, String) {
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
+fn s3_sigv4_call(
+  addr: SocketAddr,
+  method: &str,
+  target: &str,
+  ak: &str,
+  sk: &[u8],
+  body: &[u8],
+) -> (u16, String) {
   let host = addr.to_string();
   let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-  let (auth, amz_date, payload_hash) = anydb_s3_gateway::sign_sigv4_headers(&anydb_s3_gateway::SigV4SignReq {
-    method, host: &host, path, raw_query, access_key: ak, secret: sk, region: "us-east-1", body,
-  }).expect("sign sigv4");
+  let (auth, amz_date, payload_hash) =
+    anydb_s3_gateway::sign_sigv4_headers(&anydb_s3_gateway::SigV4SignReq {
+      method,
+      host: &host,
+      path,
+      raw_query,
+      access_key: ak,
+      secret: sk,
+      region: "us-east-1",
+      body,
+    })
+    .expect("sign sigv4");
   let head = format!(
     "{method} {target} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {payload_hash}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
     body.len()
   );
   let mut stream = TcpStream::connect(addr).expect("connect s3");
-  stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+  stream
+    .set_read_timeout(Some(Duration::from_secs(5)))
+    .expect("timeout");
   stream.write_all(head.as_bytes()).expect("write head");
   stream.write_all(body).expect("write body");
   let _ = stream.shutdown(StdShutdown::Write);
   let mut out = String::new();
   let _ = stream.read_to_string(&mut out);
   let (h, b) = out.split_once("\r\n\r\n").expect("http delim");
-  let code = h.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok()).expect("status");
+  let code = h
+    .lines()
+    .next()
+    .and_then(|l| l.split_whitespace().nth(1))
+    .and_then(|s| s.parse::<u16>().ok())
+    .expect("status");
   (code, b.to_owned())
 }
 
-#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3", feature = "role-compact"))]
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
 #[test]
 fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
   use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
   use anydb_net::Shutdown;
   use anydb_s3_gateway::{CAP_S3_READ, CAP_S3_WRITE, provision_s3_credential};
   use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
@@ -292,33 +379,48 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
   cfg.node.s3_enabled = true;
   cfg.node.dns_enabled = Some(false);
   cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) { pg.enabled = false; }
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
 
   let (stop_tx, stop_rx) = mpmc::null_async();
   let thread_cfg = cfg.clone();
-  let handle = ThreadBuilder::new().name(String::from("anydb_role_test")).spawn(move || run_generic_topology_until_unpinned(thread_cfg, stop_rx)).expect("spawn");
+  let handle = ThreadBuilder::new()
+    .name(String::from("anydb_role_test"))
+    .spawn(move || run_generic_topology_until_unpinned(thread_cfg, stop_rx))
+    .expect("spawn");
 
   let mut seen_uninit = false;
   for _ in 0..80 {
-    if let Ok(resp) = http_roundtrip(admin_addr, &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"))
-      && resp.starts_with("HTTP/1.1 503")
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 503")
     {
       seen_uninit = true;
       break;
     }
     sleep(Duration::from_millis(25));
   }
-  assert!(seen_uninit, "admin /healthz must reject uninitialized node with 503");
+  assert!(
+    seen_uninit,
+    "admin /healthz must reject uninitialized node with 503"
+  );
   for _ in 0..8 {
-    assert!(TcpStream::connect(s3_addr).is_err(), "S3 listener must not bind before boot_gate Init");
+    assert!(
+      TcpStream::connect(s3_addr).is_err(),
+      "S3 listener must not bind before boot_gate Init"
+    );
     sleep(Duration::from_millis(25));
   }
 
   send_uds_init(&sock_path);
   let mut ready = false;
   for _ in 0..80 {
-    if let Ok(resp) = http_roundtrip(admin_addr, &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"))
-      && resp.starts_with("HTTP/1.1 200")
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
       && TcpStream::connect(s3_addr).is_ok()
     {
       ready = true;
@@ -326,8 +428,14 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
     }
     sleep(Duration::from_millis(25));
   }
-  assert!(ready, "hyperconverged Obj+Kv+S3+Compact did not open /healthz and {s3_addr}");
-  assert!(dir.join("obj-core-0").exists(), "DiskObjStore directory must exist");
+  assert!(
+    ready,
+    "hyperconverged Obj+Kv+S3+Compact did not open /healthz and {s3_addr}"
+  );
+  assert!(
+    dir.join("obj-core-0").exists(),
+    "DiskObjStore directory must exist"
+  );
 
   // Provision two tenants via live KV RPC and verify SigV4 tenant isolation on s3_addr.
   let mut cli_cfg = base_cfg();
@@ -342,43 +450,116 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
   cli_cfg.node.kv_peer_li = vec![base_addr];
   cli_cfg.node.dns_enabled = Some(false);
   cli_cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = cli_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) { pg.enabled = false; }
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  if let Some(pg) = cli_cfg
+    .engine_li
+    .iter_mut()
+    .find(|e| e.kind == EngineId::PG)
+  {
+    pg.enabled = false;
+  }
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
   let (t1_cred, t2_cred) = hio::Runtime::new().expect("rt seed").block_on(async {
     let stop = Shutdown::new();
-    let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop).await.expect("cli obj");
-    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 2, 0, obj_opt, &stop).await.expect("cli kv");
+    let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+      .await
+      .expect("cli obj");
+    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 2, 0, obj_opt, &stop)
+      .await
+      .expect("cli kv");
     let plane = TenantPlane::new(kv_opt.expect("cli kv store")).expect("plane");
     let mut creds = Vec::new();
-    for (name, sk) in [("t1", b"t1-secret-key".as_slice()), ("t2", b"t2-secret-key".as_slice())] {
-      let meta = plane.create_tenant(TenantId::ROOT, TenantId::ROOT, name, Some(name)).await.expect("create tenant");
+    for (name, sk) in [
+      ("t1", b"t1-secret-key".as_slice()),
+      ("t2", b"t2-secret-key".as_slice()),
+    ] {
+      let meta = plane
+        .create_tenant(TenantId::ROOT, TenantId::ROOT, name, Some(name))
+        .await
+        .expect("create tenant");
       let tid = TenantId::new(meta.tenant_id).expect("tid");
       let admin = AuthSession {
-        tenant_id: tid, principal_id: PrincipalId::new(1).expect("p1"), engine_id: EngineId::S3,
-        cap_mask: CapMask::ALL, trigger_ctx: TriggerCtx::new(0), is_system: false,
+        tenant_id: tid,
+        principal_id: PrincipalId::new(1).expect("p1"),
+        engine_id: EngineId::S3,
+        cap_mask: CapMask::ALL,
+        trigger_ctx: TriggerCtx::new(0),
+        is_system: false,
       };
-      let p = plane.create_principal(&admin, &format!("{name}-rw"), CapMask::from_raw(CAP_S3_READ | CAP_S3_WRITE)).await.expect("principal");
-      let (ak, _) = provision_s3_credential(&plane, &admin, p.principal_id, sk).await.expect("cred");
+      let p = plane
+        .create_principal(
+          &admin,
+          &format!("{name}-rw"),
+          CapMask::from_raw(CAP_S3_READ | CAP_S3_WRITE),
+        )
+        .await
+        .expect("principal");
+      let (ak, _) = provision_s3_credential(&plane, &admin, p.principal_id, sk)
+        .await
+        .expect("cred");
       creds.push((ak, sk.to_vec()));
     }
     stop.trigger();
-    for h in kv_hs { let _ = h.await; }
+    for h in kv_hs {
+      let _ = h.await;
+    }
     (creds[0].clone(), creds[1].clone())
   });
 
-  assert_eq!(s3_sigv4_call(s3_addr, "PUT", "/vault", &t1_cred.0, &t1_cred.1, b"").0, 200);
-  assert_eq!(s3_sigv4_call(s3_addr, "PUT", "/vault", &t2_cred.0, &t2_cred.1, b"").0, 200);
-  assert_eq!(s3_sigv4_call(s3_addr, "PUT", "/vault/k.txt", &t1_cred.0, &t1_cred.1, b"tenant-one").0, 200);
-  assert_eq!(s3_sigv4_call(s3_addr, "PUT", "/vault/k.txt", &t2_cred.0, &t2_cred.1, b"tenant-two").0, 200);
-  assert_eq!(s3_sigv4_call(s3_addr, "GET", "/vault/k.txt", &t1_cred.0, &t1_cred.1, b""), (200, String::from("tenant-one")));
-  assert_eq!(s3_sigv4_call(s3_addr, "GET", "/vault/k.txt", &t2_cred.0, &t2_cred.1, b""), (200, String::from("tenant-two")));
-  assert_eq!(s3_sigv4_call(s3_addr, "PUT", "/t2-private", &t2_cred.0, &t2_cred.1, b"").0, 200);
-  let (cross_st, cross_body) = s3_sigv4_call(s3_addr, "GET", "/t2-private", &t1_cred.0, &t1_cred.1, b"");
+  assert_eq!(
+    s3_sigv4_call(s3_addr, "PUT", "/vault", &t1_cred.0, &t1_cred.1, b"").0,
+    200
+  );
+  assert_eq!(
+    s3_sigv4_call(s3_addr, "PUT", "/vault", &t2_cred.0, &t2_cred.1, b"").0,
+    200
+  );
+  assert_eq!(
+    s3_sigv4_call(
+      s3_addr,
+      "PUT",
+      "/vault/k.txt",
+      &t1_cred.0,
+      &t1_cred.1,
+      b"tenant-one"
+    )
+    .0,
+    200
+  );
+  assert_eq!(
+    s3_sigv4_call(
+      s3_addr,
+      "PUT",
+      "/vault/k.txt",
+      &t2_cred.0,
+      &t2_cred.1,
+      b"tenant-two"
+    )
+    .0,
+    200
+  );
+  assert_eq!(
+    s3_sigv4_call(s3_addr, "GET", "/vault/k.txt", &t1_cred.0, &t1_cred.1, b""),
+    (200, String::from("tenant-one"))
+  );
+  assert_eq!(
+    s3_sigv4_call(s3_addr, "GET", "/vault/k.txt", &t2_cred.0, &t2_cred.1, b""),
+    (200, String::from("tenant-two"))
+  );
+  assert_eq!(
+    s3_sigv4_call(s3_addr, "PUT", "/t2-private", &t2_cred.0, &t2_cred.1, b"").0,
+    200
+  );
+  let (cross_st, cross_body) =
+    s3_sigv4_call(s3_addr, "GET", "/t2-private", &t1_cred.0, &t1_cred.1, b"");
   assert_eq!(cross_st, 404);
   assert!(cross_body.contains("NoSuchBucket"));
 
   drop(stop_tx);
-  handle.join().expect("topology thread join").expect("clean non-PG shutdown");
+  handle
+    .join()
+    .expect("topology thread join")
+    .expect("clean non-PG shutdown");
   let _ = fs::remove_file(&sock_path);
   let _ = fs::remove_dir_all(&dir);
 }
@@ -394,8 +575,8 @@ fn query_only_sql_config_opens_zero_local_disk_stores_if43() {
   cfg.engine.data_dir = Some(dir.clone());
   cfg.node.enabled_role_li = vec![NodeRole::Sql];
   cfg.node.kv_peer_li = vec![free_addr()];
-  let roles =
-    validate_node_roles(&cfg, CompiledRoleMask::current(), &[EngineId::PG]).expect("query-only valid");
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[EngineId::PG])
+    .expect("query-only valid");
   assert!(roles.sql);
   assert!(!roles.kv);
   assert!(!roles.obj);
@@ -406,7 +587,10 @@ fn query_only_sql_config_opens_zero_local_disk_stores_if43() {
   let err = run_topology_unpinned(cfg)
     .expect_err("unreachable remote KV must fail instead of falling back to MemKvStore");
   assert!(!err.to_string().is_empty());
-  assert!(!dir.join("obj-core-0").exists(), "query-only node must open 0 local DiskObjStores");
+  assert!(
+    !dir.join("obj-core-0").exists(),
+    "query-only node must open 0 local DiskObjStores"
+  );
   let _ = fs::remove_dir_all(&dir);
 }
 
@@ -425,7 +609,11 @@ fn option_a_dual_raw_nvme_requires_data_dir_and_shares_budget() {
     mail: false,
   };
   let mut no_data = base_cfg();
-  if let Some(pg) = no_data.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+  if let Some(pg) = no_data
+    .engine_li
+    .iter_mut()
+    .find(|e| e.kind == EngineId::PG)
+  {
     pg.enabled = false;
   }
   no_data.node.enabled_role_li = vec![NodeRole::Obj];
@@ -599,23 +787,37 @@ fn kv_restart_with_preserved_disk_store_advances_fence_epoch_cleanly() {
     round_cfg.node.peer_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), kv_port));
     let admin_addr = free_addr();
     round_cfg.admin_listen = admin_addr;
-    let sock_path = PathBuf::from(format!("/tmp/anydb_role_kv_{}_{boot_round}.sock", process::id()));
+    let sock_path = PathBuf::from(format!(
+      "/tmp/anydb_role_kv_{}_{boot_round}.sock",
+      process::id()
+    ));
     if boot_round == 0 {
       let _ = fs::remove_file(&sock_path);
       round_cfg.admin_uds = Some(sock_path.clone());
     }
     let (stop_tx, stop_rx) = mpmc::null_async();
-    let handle = ThreadBuilder::new().name(format!("anydb_kv_restart_{boot_round}")).spawn(move || run_generic_topology_until_unpinned(round_cfg, stop_rx)).expect("spawn");
+    let handle = ThreadBuilder::new()
+      .name(format!("anydb_kv_restart_{boot_round}"))
+      .spawn(move || run_generic_topology_until_unpinned(round_cfg, stop_rx))
+      .expect("spawn");
 
     if boot_round == 0 {
       let mut seen_uninit = false;
       for _ in 0..80 {
-        if let Ok(resp) = http_roundtrip(admin_addr, &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"))
-          && resp.starts_with("HTTP/1.1 503")
-        { seen_uninit = true; break; }
+        if let Ok(resp) = http_roundtrip(
+          admin_addr,
+          &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+        ) && resp.starts_with("HTTP/1.1 503")
+        {
+          seen_uninit = true;
+          break;
+        }
         sleep(Duration::from_millis(25));
       }
-      assert!(seen_uninit, "admin /healthz must report 503 before round 0 Init");
+      assert!(
+        seen_uninit,
+        "admin /healthz must report 503 before round 0 Init"
+      );
       send_uds_init(&sock_path);
       let _ = fs::remove_file(&sock_path);
     }
@@ -626,14 +828,22 @@ fn kv_restart_with_preserved_disk_store_advances_fence_epoch_cleanly() {
         let early = handle.join().expect("topology join");
         panic!("topology exited early on round {boot_round}: {early:?}");
       }
-      if let Ok(resp) = http_roundtrip(admin_addr, &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"))
-        && resp.starts_with("HTTP/1.1 200")
-      { ready = true; break; }
+      if let Ok(resp) = http_roundtrip(
+        admin_addr,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+      ) && resp.starts_with("HTTP/1.1 200")
+      {
+        ready = true;
+        break;
+      }
       sleep(Duration::from_millis(25));
     }
     assert!(ready, "admin did not become ready on round {boot_round}");
     drop(stop_tx);
-    handle.join().expect("topology join").expect("clean shutdown on restart round");
+    handle
+      .join()
+      .expect("topology join")
+      .expect("clean shutdown on restart round");
   }
 
   let _ = fs::remove_dir_all(&dir);
@@ -641,24 +851,64 @@ fn kv_restart_with_preserved_disk_store_advances_fence_epoch_cleanly() {
 
 #[test]
 fn client_ephemeral_bind_matches_target_ip_family() {
-  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-  #[cfg(any(feature = "role-sql", feature = "role-kv", feature = "role-obj", feature = "role-s3", feature = "role-consensus", feature = "role-worker", feature = "role-cron", feature = "role-compact", feature = "dns", feature = "mail_send"))]
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-obj",
+    feature = "role-s3",
+    feature = "role-consensus",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "role-compact",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   use std::net::UdpSocket;
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
   use anydb_srv::server::node::ephemeral_bind_for;
 
   let v4_target: SocketAddr = "127.0.0.1:9001".parse().expect("v4 target");
   let v6_target: SocketAddr = "[::1]:9001".parse().expect("v6 target");
-  assert_eq!(ephemeral_bind_for(v4_target), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-  assert_eq!(ephemeral_bind_for(v6_target), SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
-  #[cfg(any(feature = "role-sql", feature = "role-kv", feature = "role-obj", feature = "role-s3", feature = "role-consensus", feature = "role-worker", feature = "role-cron", feature = "role-compact", feature = "dns", feature = "mail_send"))]
+  assert_eq!(
+    ephemeral_bind_for(v4_target),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+  );
+  assert_eq!(
+    ephemeral_bind_for(v6_target),
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+  );
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-obj",
+    feature = "role-s3",
+    feature = "role-consensus",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "role-compact",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   if UdpSocket::bind("[::1]:0").is_ok() {
     use hio::current_net_core;
     use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 
     hio::Runtime::new().expect("rt v6 bind").block_on(async {
-      let ep = PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(v6_target), PlainCfg::new(DcidRoute { gen_id: 0, core_id: 0 })).expect("v6 ephemeral endpoint bind");
+      let ep = PlainEndpoint::bind(
+        current_net_core(),
+        ephemeral_bind_for(v6_target),
+        PlainCfg::new(DcidRoute {
+          gen_id: 0,
+          core_id: 0,
+        }),
+      )
+      .expect("v6 ephemeral endpoint bind");
       let local = ep.local_addr().expect("local v6 addr");
-      assert!(local.is_ipv6() && local.port() > 0, "expected bound IPv6 socket, got {local}");
+      assert!(
+        local.is_ipv6() && local.port() > 0,
+        "expected bound IPv6 socket, got {local}"
+      );
     });
   }
 }
@@ -715,7 +965,11 @@ fn ipv6_loopback_remote_obj_and_kv_clients_bind_v6_ephemeral() {
   srv_cfg.node.init_shard_li = Some(vec![0]);
   srv_cfg.node.dns_enabled = Some(false);
   srv_cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = srv_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+  if let Some(pg) = srv_cfg
+    .engine_li
+    .iter_mut()
+    .find(|e| e.kind == EngineId::PG)
+  {
     pg.enabled = false;
   }
 
@@ -728,9 +982,14 @@ fn ipv6_loopback_remote_obj_and_kv_clients_bind_v6_ephemeral() {
   let _ = fs::remove_file(&sock_path);
   let mut ready = false;
   for _ in 0..120 {
-    if let Ok(resp) = http_roundtrip(admin_addr, &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"))
-      && resp.starts_with("HTTP/1.1 200")
-    { ready = true; break; }
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
+    {
+      ready = true;
+      break;
+    }
     sleep(Duration::from_millis(25));
   }
   assert!(ready, "ipv6 storage server did not become ready");
@@ -747,19 +1006,32 @@ fn ipv6_loopback_remote_obj_and_kv_clients_bind_v6_ephemeral() {
   cli_cfg.node.kv_peer_li = vec![kv_addr];
   cli_cfg.node.dns_enabled = Some(false);
   cli_cfg.node.mail_enabled = Some(false);
-  if let Some(pg) = cli_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+  if let Some(pg) = cli_cfg
+    .engine_li
+    .iter_mut()
+    .find(|e| e.kind == EngineId::PG)
+  {
     pg.enabled = false;
   }
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
 
   hio::Runtime::new().expect("rt ipv6 cli").block_on(async {
     let stop = Shutdown::new();
-    let (obj_opt, obj_hs) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop).await.expect("v6 remote obj");
+    let (obj_opt, obj_hs) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+      .await
+      .expect("v6 remote obj");
     assert!(obj_hs.is_empty());
     let obj_store = obj_opt.clone().expect("v6 obj store");
     let key = ObjKey::parse("track-a2/ipv6.bin").expect("key");
-    obj_store.put(&key, b"v6-obj-ok", PutCond::default()).await.expect("v6 obj put");
-    assert_eq!(obj_store.get(&key).await.expect("v6 obj get").data, b"v6-obj-ok");
+    obj_store
+      .put(&key, b"v6-obj-ok", PutCond::default())
+      .await
+      .expect("v6 obj put");
+    assert_eq!(
+      obj_store.get(&key).await.expect("v6 obj get").data,
+      b"v6-obj-ok"
+    );
 
     let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 2, 0, obj_opt, &stop)
       .await
@@ -767,9 +1039,17 @@ fn ipv6_loopback_remote_obj_and_kv_clients_bind_v6_ephemeral() {
     let kv_store = kv_opt.expect("v6 kv store");
     let fence = kv_store.shard_fence(b"track-a2:v6").expect("v6 fence");
     let mut txn = kv_store.begin(None).await.expect("v6 begin");
-    txn.put(b"track-a2:v6".to_vec(), b"ok".to_vec()).expect("v6 put");
+    txn
+      .put(b"track-a2:v6".to_vec(), b"ok".to_vec())
+      .expect("v6 put");
     let _ = txn.commit(&[fence], None).await.expect("v6 commit");
-    assert_eq!(kv_store.get(b"track-a2:v6", None, None).await.expect("v6 get"), Some(b"ok".to_vec()));
+    assert_eq!(
+      kv_store
+        .get(b"track-a2:v6", None, None)
+        .await
+        .expect("v6 get"),
+      Some(b"ok".to_vec())
+    );
 
     stop.trigger();
     for h in kv_hs {
@@ -778,6 +1058,9 @@ fn ipv6_loopback_remote_obj_and_kv_clients_bind_v6_ephemeral() {
   });
 
   drop(stop_tx);
-  srv_h.join().expect("srv join").expect("clean ipv6 shutdown");
+  srv_h
+    .join()
+    .expect("srv join")
+    .expect("clean ipv6 shutdown");
   let _ = fs::remove_dir_all(&dir);
 }

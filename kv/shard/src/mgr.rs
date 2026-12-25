@@ -134,12 +134,6 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
   }
 
-  /// Returns the live millisecond timestamp in the local monotonic clock domain, failing closed
-  /// to `u64::MAX` when no clock is active.
-  pub fn current_now_ms(&self) -> u64 {
-    self.try_current_now_ms().unwrap_or(u64::MAX)
-  }
-
   pub(crate) async fn open_shard_engine(
     &self,
     shard_id: ShardId,

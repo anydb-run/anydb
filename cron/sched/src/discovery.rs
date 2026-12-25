@@ -7,7 +7,7 @@ use anydb_spi_rel::{
   IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, Datum, IndexId, SchemaId, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TableId, TenantId};
 use anydb_store::{
   DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range,
   rel_table_range,
@@ -207,4 +207,56 @@ pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
     txn.rollback().await.map_err(map_rel_err)?;
   }
   Ok(earliest)
+}
+
+/// Marks active `Running` runs of a deleted job as orphaned without scanning completed history.
+pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
+  rel: &KvRelEngine<S>,
+  txn: &mut T,
+  tenant_id: TenantId,
+  job_id: JobId,
+) -> CronResult<()> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let mut start = Vec::new();
+  encode_spi_key_col(
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Uint1(CRON_RUN_RUNNING),
+    ],
+    &mut start,
+  );
+  let end = ordkey::prefix_end(&start)
+    .ok_or_else(|| CronErr::Store(Box::from("invalid orphan scan upper bound")))?;
+  let handle_li = RelIndex::range(
+    rel,
+    txn,
+    sys_table_id::CRON_RUN,
+    IDX_RUN_STATE_LEASE,
+    &IndexRange {
+      shard,
+      start,
+      end,
+      reverse: false,
+      limit: usize::MAX,
+    },
+  )
+  .await
+  .map_err(map_rel_err)?;
+  for handle in handle_li {
+    let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+    if pk.job_id != job_id.get() {
+      continue;
+    }
+    pk.tenant_id = tenant_id.get();
+    if let Some(mut row) = CronRunRow::get(txn, &pk).await.map_err(map_rel_err)?
+      && row.state == CRON_RUN_RUNNING
+      && !row.ok
+    {
+      // `ok` is unused while `state == CRON_RUN_RUNNING` and marks the lease orphaned so an
+      // immediate same-ID recreate cannot resurrect it in `poll_expired_run` or deadlock `claim_due`.
+      row.ok = true;
+      CronRunRow::put(txn, &row).await.map_err(map_rel_err)?;
+    }
+  }
+  Ok(())
 }

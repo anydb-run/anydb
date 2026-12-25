@@ -18,6 +18,7 @@ use super::NodeInner;
 use crate::{
   error::{DriverErr, DriverResult},
   snap::SnapStreamCfg,
+  spool::SnapSpoolStore,
   store::DurableLog,
 };
 
@@ -259,14 +260,14 @@ impl PersistQueue {
   }
 }
 
-struct InFlightGuard<D: UdpDriver> {
-  inner: Rc<NodeInner<D>>,
+struct InFlightGuard<D: UdpDriver, S: SnapSpoolStore> {
+  inner: Rc<NodeInner<D, S>>,
   waiter: Option<PersistWaiter>,
   permit: Option<PersistPermit>,
 }
 
-impl<D: UdpDriver> InFlightGuard<D> {
-  fn new(inner: Rc<NodeInner<D>>, waiter: PersistWaiter, permit: PersistPermit) -> Self {
+impl<D: UdpDriver, S: SnapSpoolStore> InFlightGuard<D, S> {
+  fn new(inner: Rc<NodeInner<D, S>>, waiter: PersistWaiter, permit: PersistPermit) -> Self {
     Self {
       inner,
       waiter: Some(waiter),
@@ -291,7 +292,7 @@ impl<D: UdpDriver> InFlightGuard<D> {
   }
 }
 
-impl<D: UdpDriver> Drop for InFlightGuard<D> {
+impl<D: UdpDriver, S: SnapSpoolStore> Drop for InFlightGuard<D, S> {
   fn drop(&mut self) {
     self.inner.persist_in_flight.set(false);
     if let Some(w) = self.waiter.take() {
@@ -301,7 +302,7 @@ impl<D: UdpDriver> Drop for InFlightGuard<D> {
   }
 }
 
-impl<D: UdpDriver + 'static> NodeInner<D> {
+impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
   pub(super) async fn next_persist_job(&self) -> Option<PersistJob> {
     poll_fn(|cx| {
       if self.closed.get() {
@@ -384,7 +385,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
 }
 
 pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: Rc<NodeInner<D>>,
+  inner: Rc<NodeInner<D, L::Spool>>,
   mut log: L,
 ) {
   while let Some(job) = inner.next_persist_job().await {

@@ -5,7 +5,7 @@
 //! failure never leaves a half-written row or index entry in the overlay.
 
 use anydb_base::{ColId, OwnedDatum, RawUsageDelta};
-use anydb_catalog::IndexMeta;
+use anydb_catalog::{IndexMeta, SchemaFence};
 use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
   diff_entry_mutation_li,
@@ -77,7 +77,11 @@ impl TableStore {
     }
     let row_byte = checked_byte_add(len_u64(row_key.len())?, len_u64(raw.len())?)?;
     let byte = checked_byte_add(row_byte, index_byte_total)?;
-    txn.note_table_write(self.meta.phys_table_id, &row_key);
+    txn.note_table_write_fence(
+      self.meta.phys_table_id,
+      &row_key,
+      SchemaFence::from_meta(&self.meta),
+    );
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
@@ -155,7 +159,11 @@ impl TableStore {
     for mutation in &mutation_li {
       write_byte = checked_byte_add(write_byte, mutation_byte_size(mutation)?)?;
     }
-    txn.note_table_write(self.meta.phys_table_id, &key);
+    txn.note_table_write_fence(
+      self.meta.phys_table_id,
+      &key,
+      SchemaFence::from_meta(&self.meta),
+    );
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
@@ -252,7 +260,11 @@ impl TableStore {
     };
     let new_raw_len = len_u64(new_raw.len())?;
     let key_len = len_u64(key.len())?;
-    txn.note_table_write(self.meta.phys_table_id, &key);
+    txn.note_table_write_fence(
+      self.meta.phys_table_id,
+      &key,
+      SchemaFence::from_meta(&self.meta),
+    );
     txn.put(&key, &new_raw)?;
     txn.record_usage(RawUsageDelta {
       storage_byte_delta: byte_diff(new_raw_len, old_raw_len),
@@ -355,7 +367,11 @@ impl TableStore {
     for mutation in &mutation_li {
       write_byte = checked_byte_add(write_byte, mutation_byte_size(mutation)?)?;
     }
-    txn.note_table_write(self.meta.phys_table_id, &key);
+    txn.note_table_write_fence(
+      self.meta.phys_table_id,
+      &key,
+      SchemaFence::from_meta(&self.meta),
+    );
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }

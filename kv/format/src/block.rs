@@ -1,6 +1,8 @@
 //! Prefix-compressed SST data block backed by `prefix_block` with explicit compression framing.
 
-use prefix_block::{Block, BlockBuilder as PrefixBuilder, DEFAULT_RESTART_INTERVAL};
+use prefix_block::{
+  Block, BlockBuilder as PrefixBuilder, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
+};
 
 use crate::{
   codec::{
@@ -58,7 +60,6 @@ pub struct BlockEntry {
 #[derive(Debug)]
 pub struct BlockBuilder {
   inner: PrefixBuilder,
-  est_bytes: usize,
   val_scratch: Vec<u8>,
 }
 
@@ -73,7 +74,6 @@ impl BlockBuilder {
   pub fn new() -> Self {
     Self {
       inner: PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL),
-      est_bytes: 28,
       val_scratch: Vec::new(),
     }
   }
@@ -93,16 +93,13 @@ impl BlockBuilder {
       .inner
       .push(key, &self.val_scratch)
       .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
-    self.est_bytes = self
-      .est_bytes
-      .saturating_add(4 + key.len() / 2 + 1 + val_bytes.len());
     Ok(())
   }
 
-  /// Estimated encoded byte size including restart index, footer, and CRC32C trailer.
+  /// Exact uncompressed encoded byte size including restart index, prefix footer, block header, and CRC32C trailer.
   #[inline]
-  pub const fn estimated_size(&self) -> usize {
-    self.est_bytes
+  pub fn estimated_size(&self) -> usize {
+    self.inner.estimated_size() + BLOCK_HEADER_LEN + 4
   }
 
   /// Number of entries appended so far.
@@ -210,22 +207,32 @@ impl DataBlock {
     decode_val(val).map(Some)
   }
 
+  /// Returns a borrowed zero-allocation cursor starting at the first entry.
+  #[inline]
+  pub fn cursor(&self) -> DataBlockCursor<'_> {
+    DataBlockCursor {
+      inner: self.block.iter(),
+    }
+  }
+
+  /// Returns a borrowed zero-allocation cursor positioned at the first key `>= target`.
+  #[inline]
+  pub fn seek(&self, target: &[u8]) -> DataBlockCursor<'_> {
+    DataBlockCursor {
+      inner: self.block.seek(target),
+    }
+  }
+
   /// Decodes all sorted entries contained in this block.
   pub fn entry_li(&self) -> FormatResult<Vec<BlockEntry>> {
     let mut out = Vec::with_capacity(self.block.len());
-    let mut cursor = self.block.iter();
+    let mut cursor = self.cursor();
     while cursor.valid() {
-      let key = cursor
-        .key()
-        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("missing block key")))?;
-      let raw_val = cursor
-        .val()
-        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("missing block value")))?;
-      let (kind, val) = decode_val(raw_val)?;
+      let (key, kind, val) = cursor.entry()?;
       out.push(BlockEntry {
         key: key.to_vec(),
         kind,
-        val,
+        val: val.to_vec(),
       });
       if !cursor.advance() {
         break;
@@ -235,15 +242,57 @@ impl DataBlock {
   }
 }
 
-fn decode_val(raw: &[u8]) -> FormatResult<BlockLookup> {
+/// Borrowed `(key, kind, val)` triple yielded by [`DataBlockCursor`].
+pub type BlockEntryRef<'a> = (&'a [u8], EntryKind, &'a [u8]);
+
+/// Borrowed cursor over entries inside a decoded [`DataBlock`] without heap cloning the whole block.
+pub struct DataBlockCursor<'a> {
+  inner: PrefixCursor<'a>,
+}
+
+impl<'a> DataBlockCursor<'a> {
+  /// Returns `true` while positioned at a valid entry.
+  #[inline]
+  pub fn valid(&self) -> bool {
+    self.inner.valid()
+  }
+
+  /// Advances to the next entry inside the block.
+  #[inline]
+  pub fn advance(&mut self) -> bool {
+    self.inner.advance()
+  }
+
+  /// Returns borrowed `(key, kind, val)` at the current cursor position.
+  #[inline]
+  pub fn entry(&self) -> FormatResult<BlockEntryRef<'_>> {
+    let key = self
+      .inner
+      .key()
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("missing block key")))?;
+    let raw_val = self
+      .inner
+      .val()
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("missing block value")))?;
+    let (kind, val) = decode_val_ref(raw_val)?;
+    Ok((key, kind, val))
+  }
+}
+
+fn decode_val_ref(raw: &[u8]) -> FormatResult<(EntryKind, &[u8])> {
   let (&tag, payload) = raw
     .split_first()
     .ok_or_else(|| FormatErr::InvalidBlock(Box::from("empty entry value")))?;
   let kind = EntryKind::from_byte(tag)?;
   let val = if kind == EntryKind::Delete {
-    Vec::new()
+    &[][..]
   } else {
-    payload.to_vec()
+    payload
   };
   Ok((kind, val))
+}
+
+fn decode_val(raw: &[u8]) -> FormatResult<BlockLookup> {
+  let (kind, val) = decode_val_ref(raw)?;
+  Ok((kind, val.to_vec()))
 }

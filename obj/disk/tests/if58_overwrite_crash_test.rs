@@ -210,7 +210,7 @@ fn if58_o13_full_4_cutpoints_20_rounds() {
       let ref_b_frame = &ref_wal_after[ref_wal_before.len()..];
       let ref_seg = fs::read(ref_dir.0.join("segments").join("seg_000000.dat")).unwrap();
       let b_abs_off = SUPERBLOCK_GUARD_SIZE + ref_entry_b.offset as usize;
-      let b_len = 48 + key.as_str().len() + payload_b.len();
+      let b_len = 32 + key.as_str().len() + payload_b.len();
       let ref_b_seg_bytes = ref_seg[b_abs_off..b_abs_off + b_len].to_vec();
       let b_rel_off = b_abs_off;
       let _ = ref_entry_a;

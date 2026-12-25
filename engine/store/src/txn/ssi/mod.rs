@@ -21,6 +21,7 @@
 //! appear in a key the probe already covers. [`SqlTxn::track_read`] makes that
 //! read shape explicit instead of letting a layer infer it from key bytes.
 
+mod ddl_fence;
 mod validate;
 
 use anydb_base::{LeaseOwnerId, cas_backoff_wait, tso_physical_ms};

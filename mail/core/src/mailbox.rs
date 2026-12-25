@@ -9,13 +9,15 @@ use anydb_spi_type::{Datum, IndexId, TenantId};
 
 use crate::{
   error::{Error, Result},
+  folder::init_system_folders_in_txn,
   model::{
     ACTION_MAILBOX, AccountRecord, AccountRecordKey, MAX_MAIL_HOP_DEPTH, MailDomainRecord,
     MailDomainRecordKey, OUTBOX_PENDING, ObjBlobRef, OutboxRecord, OutboxRecordKey,
-    QUOTA_SCOPE_DOMAIN, RouteRuleRecord,
+    QUOTA_SCOPE_ACCOUNT, QUOTA_SCOPE_DOMAIN, RouteRuleRecord,
   },
   platform::{MailPlane, RelTxnRawWriter},
   quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
+  sync::load_or_init_sync_state_in_txn,
 };
 
 const ACCOUNT_IDX_LOCAL: IndexId = IndexId::new(1);
@@ -126,12 +128,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       send_enabled: true,
       recv_enabled: true,
       enabled: true,
-      uid_validity: 1,
-      next_uid: 1,
       created_ms: now_ms,
       updated_ms: now_ms,
     };
-    self.put_account(tenant_id, &record).await?;
+    let mut txn = self.begin_for(tenant_id, AccountRecord::TABLE).await?;
+    AccountRecord::put(&mut txn, &record).await?;
+    init_system_folders_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+    let _ = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+    txn.commit().await?;
     Ok(record)
   }
 
@@ -260,16 +264,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     Ok(out)
   }
 
-  /// Allocates an identifier and builds an [`OutboxRecord`] without committing.
-  pub async fn alloc_outbox_record(&self, req: &OutboxReq<'_>) -> Result<OutboxRecord> {
-    if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
-      return Err(Error::LoopDepthExceeded);
-    }
-    let tenant_id = req.tenant_id;
-    let outbox_id = self.alloc_id("mail_outbox_id").await?;
-    Ok(OutboxRecord {
+  fn build_outbox_record(outbox_id: u64, req: &OutboxReq<'_>) -> OutboxRecord {
+    OutboxRecord {
       outbox_id,
-      tenant_id: tenant_id.get(),
+      tenant_id: req.tenant_id.get(),
       shard_bucket: (outbox_id % 64) as u16,
       domain_id: req.domain_id,
       account_id: req.account_id,
@@ -294,12 +292,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       hop_depth: req.hop_depth,
       created_ms: req.now_ms,
       updated_ms: req.now_ms,
-    })
+    }
   }
 
-  /// Creates one scheduled outbox delivery task while running `stage` inside the same `KvRelTxn`.
-  pub async fn create_outbox_with<F, E>(
+  /// Allocates an identifier and builds an [`OutboxRecord`] without committing.
+  pub async fn alloc_outbox_record(&self, req: &OutboxReq<'_>) -> Result<OutboxRecord> {
+    if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
+      return Err(Error::LoopDepthExceeded);
+    }
+    let outbox_id = self.alloc_id("mail_outbox_id").await?;
+    Ok(Self::build_outbox_record(outbox_id, req))
+  }
+
+  async fn create_outbox_inner<F, E>(
     &self,
+    explicit_id: Option<u64>,
+    charge_account: bool,
     req: &OutboxReq<'_>,
     mut stage: F,
   ) -> StdResult<OutboxRecord, E>
@@ -307,10 +315,50 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
+    if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
+      return Err(Error::LoopDepthExceeded.into());
+    }
     let tenant_id = req.tenant_id;
-    let record = self.alloc_outbox_record(req).await?;
+    let outbox_id = match explicit_id {
+      Some(0) => return Err(Error::InvalidArgument("zero outbox_id").into()),
+      Some(id) => id,
+      None => self.alloc_id("mail_outbox_id").await?,
+    };
+    let record = Self::build_outbox_record(outbox_id, req);
     let mut txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
-    if req.account_id.is_none() {
+    let delta = u32::try_from(req.rcpt_to_li.len().max(1)).map_err(|_| Error::QuotaExceeded)?;
+
+    if charge_account && let Some(account_id) = req.account_id {
+      let acct_key = AccountRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id,
+      };
+      let Some(account) = AccountRecord::get(&txn, &acct_key)
+        .await
+        .map_err(Error::from)?
+      else {
+        let _ = txn.rollback().await;
+        return Err(Error::NotFound.into());
+      };
+      if let Err(err) = check_and_bump_quota_in_txn(
+        &mut txn,
+        QuotaBumpReq {
+          tenant_id,
+          scope_kind: QUOTA_SCOPE_ACCOUNT,
+          scope_id: account_id,
+          limit: account.daily_send_limit,
+          delta,
+          now_ms: req.now_ms,
+        },
+      )
+      .await
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+    }
+
+    if req.account_id.is_none() || charge_account {
       let dom_key = MailDomainRecordKey {
         tenant_id: tenant_id.get(),
         domain_id: req.domain_id,
@@ -318,9 +366,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       if let Some(domain) = MailDomainRecord::get(&txn, &dom_key)
         .await
         .map_err(Error::from)?
-      {
-        let delta = u32::try_from(req.rcpt_to_li.len().max(1)).map_err(|_| Error::QuotaExceeded)?;
-        if let Err(err) = check_and_bump_quota_in_txn(
+        && let Err(err) = check_and_bump_quota_in_txn(
           &mut txn,
           QuotaBumpReq {
             tenant_id,
@@ -332,12 +378,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           },
         )
         .await
-        {
-          let _ = txn.rollback().await;
-          return Err(err.into());
-        }
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
       }
     }
+
     OutboxRecord::put(&mut txn, &record)
       .await
       .map_err(Error::from)?;
@@ -348,6 +394,36 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
     txn.commit().await.map_err(Error::from)?;
     Ok(record)
+  }
+
+  /// Creates one scheduled outbox delivery task while running `stage` inside the same `KvRelTxn`.
+  pub async fn create_outbox_with<F, E>(
+    &self,
+    req: &OutboxReq<'_>,
+    stage: F,
+  ) -> StdResult<OutboxRecord, E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    self.create_outbox_inner(None, false, req, stage).await
+  }
+
+  /// Creates one scheduled outbox delivery task using a caller-allocated `outbox_id`
+  /// while charging applicable daily send quotas and running `stage` in the same `KvRelTxn`.
+  pub async fn create_outbox_with_id<F, E>(
+    &self,
+    outbox_id: u64,
+    req: &OutboxReq<'_>,
+    stage: F,
+  ) -> StdResult<OutboxRecord, E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    self
+      .create_outbox_inner(Some(outbox_id), true, req, stage)
+      .await
   }
 
   /// Creates one scheduled outbox delivery task.

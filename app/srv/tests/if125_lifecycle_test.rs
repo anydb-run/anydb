@@ -1360,13 +1360,18 @@ fn multicore_reload_drains_peer_core_gate_and_cancels_on_abort() -> TestResult {
         state.borrow_mut().pending = Some(Signal::Reload);
         let stop = Shutdown::new();
         let outcome1 = ctrl
-          .poll_once_with_peers_async(&stop, &core_drain_tx, || 0, |backend, bin, args| {
-            let _ = reexec_saw_tx.try_send(peer_released_rx.try_recv().is_ok());
-            let backend = backend.clone();
-            let bin = bin.to_path_buf();
-            let args = args.to_vec();
-            async move { backend.reexec(&bin, &args) }
-          })
+          .poll_once_with_peers_async(
+            &stop,
+            &core_drain_tx,
+            || 0,
+            |backend, bin, args| {
+              let _ = reexec_saw_tx.try_send(peer_released_rx.try_recv().is_ok());
+              let backend = backend.clone();
+              let bin = bin.to_path_buf();
+              let args = args.to_vec();
+              async move { backend.reexec(&bin, &args) }
+            },
+          )
           .await;
         if outcome1 != ReloadOutcome::Reloaded {
           return Err(format!("expected Reloaded, got {outcome1:?}"));
@@ -1374,9 +1379,12 @@ fn multicore_reload_drains_peer_core_gate_and_cancels_on_abort() -> TestResult {
 
         state.borrow_mut().pending = Some(Signal::Reload);
         let outcome2 = ctrl
-          .poll_once_with_peers_async(&stop, &core_drain_tx, || 0, |_, _, _| async {
-            Err(ReloadErr::Io(io::Error::other("simulated reexec failure")))
-          })
+          .poll_once_with_peers_async(
+            &stop,
+            &core_drain_tx,
+            || 0,
+            |_, _, _| async { Err(ReloadErr::Io(io::Error::other("simulated reexec failure"))) },
+          )
           .await;
         if !matches!(outcome2, ReloadOutcome::ReloadAborted(_)) {
           return Err(format!("expected ReloadAborted, got {outcome2:?}"));

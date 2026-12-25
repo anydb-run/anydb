@@ -139,8 +139,8 @@ fn reconstruct_data_only_skips_absent_parity_and_unused_tail_data() {
     "read-only recovery must not allocate parity shard"
   );
 
-  // Case 2: short object touching only shard 0 (64 B): drop shard 3 & shard 5.
-  let short_orig = make_data(50);
+  // Case 2: short object touching only shard 0 (16 B aligned tail): drop shard 3 & shard 5.
+  let short_orig = make_data(12);
   let short_shards = codec.encode(&short_orig).unwrap();
   let mut short_mixed: Vec<Option<Vec<u8>>> = short_shards.into_iter().map(Some).collect();
   short_mixed[3] = None;

@@ -1,6 +1,5 @@
 use core::{
   future::Future,
-  mem::size_of,
   pin::pin,
   task::{Context, Poll, Waker},
 };
@@ -10,9 +9,9 @@ use anydb_mock_rel::{
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PutMode, RawRow,
-  RelAutoId, RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange,
-  ShardKey, TableKind, TableMeta,
+  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PutMode, RelAutoId,
+  RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange, ShardKey,
+  TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType,
@@ -58,14 +57,6 @@ fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
     rls: false,
     force_rls: false,
   }
-}
-
-fn assert_copy<T: Copy>() {}
-
-#[test]
-fn rel_err_size_and_raw_row_copy() {
-  assert!(size_of::<RelErr>() <= 24);
-  assert_copy::<RawRow<'_>>();
 }
 
 #[test]

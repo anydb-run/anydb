@@ -60,7 +60,10 @@ fn read_smtp_reply(reader: &mut BufReader<TcpStream>) -> Result<String, String> 
   }
 }
 
-fn open_hung_smtp_session(port: u16, send_ehlo: bool) -> Result<(TcpStream, BufReader<TcpStream>), String> {
+fn open_hung_smtp_session(
+  port: u16,
+  send_ehlo: bool,
+) -> Result<(TcpStream, BufReader<TcpStream>), String> {
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
   let stream = connect_with_retry(addr);
   let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
@@ -95,7 +98,9 @@ fn send_inbound_delivery(port: u16, rcpt: &str, subject: &str) -> Result<String,
     format!("RCPT TO:<{rcpt}>\r\n"),
     "DATA\r\n".to_owned(),
   ] {
-    writer.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    writer
+      .write_all(cmd.as_bytes())
+      .map_err(|e| e.to_string())?;
     let resp = read_smtp_reply(&mut reader)?;
     if !(resp.starts_with("250 ") || resp.starts_with("354 ")) {
       let _ = writer.write_all(b"QUIT\r\n");
@@ -105,7 +110,9 @@ fn send_inbound_delivery(port: u16, rcpt: &str, subject: &str) -> Result<String,
   let body = format!(
     "From: <sender@outside.test>\r\nTo: <{rcpt}>\r\nSubject: {subject}\r\n\r\nhello {subject}\r\n.\r\n"
   );
-  writer.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+  writer
+    .write_all(body.as_bytes())
+    .map_err(|e| e.to_string())?;
   let end_resp = read_smtp_reply(&mut reader)?;
   let _ = writer.write_all(b"QUIT\r\n");
   let _ = read_smtp_reply(&mut reader);
@@ -213,28 +220,43 @@ fn if176_gated_inbound_allows_concurrent_delivery_and_drains_cleanly() {
     );
 
     // 1. Open Session 1 and leave it hung mid-session on the single core.
-    let (_hung_stream, _hung_reader) = hio::spawn_blocking(move || open_hung_smtp_session(gated_port, false))
-      .await
-      .expect("spawn hung client")
-      .expect("open hung session");
+    let (_hung_stream, _hung_reader) =
+      hio::spawn_blocking(move || open_hung_smtp_session(gated_port, false))
+        .await
+        .expect("spawn hung client")
+        .expect("open hung session");
     assert_eq!(gate.in_flight(), 1);
 
     // 2. While Session 1 remains hung, Session 2 completes a full delivery on the same core/port.
-    hio::spawn_blocking(move || send_inbound_delivery(gated_port, "alice@drain.example", "concurrent-ok"))
-      .await
-      .expect("spawn second client")
-      .expect("second session must deliver while first session is hung");
+    hio::spawn_blocking(move || {
+      send_inbound_delivery(gated_port, "alice@drain.example", "concurrent-ok")
+    })
+    .await
+    .expect("spawn second client")
+    .expect("second session must deliver while first session is hung");
     assert_eq!(gate.in_flight(), 1);
 
     // 3. Ungated coexisting listener also serves deliveries normally.
-    hio::spawn_blocking(move || send_inbound_delivery(normal_port, "alice@drain.example", "normal-ok"))
-      .await
-      .expect("spawn normal client")
-      .expect("coexisting ungated listener must deliver");
+    hio::spawn_blocking(move || {
+      send_inbound_delivery(normal_port, "alice@drain.example", "normal-ok")
+    })
+    .await
+    .expect("spawn normal client")
+    .expect("coexisting ungated listener must deliver");
 
     let mp = MailPlane::new(kv, obj).expect("mail plane");
-    assert!(mp.get_message(tid, acct_id, 1).await.expect("msg 1").is_some());
-    assert!(mp.get_message(tid, acct_id, 2).await.expect("msg 2").is_some());
+    assert!(
+      mp.get_message(tid, acct_id, 1)
+        .await
+        .expect("msg 1")
+        .is_some()
+    );
+    assert!(
+      mp.get_message(tid, acct_id, 2)
+        .await
+        .expect("msg 2")
+        .is_some()
+    );
 
     // 4. Begin draining: new connections are rejected immediately.
     gate.begin_drain();
@@ -330,7 +352,9 @@ fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
       "draining submit listener must reject new connections"
     );
     hio::spawn_blocking(move || -> Result<(), String> {
-      hung1_stream.write_all(b"QUIT\r\n").map_err(|e| e.to_string())?;
+      hung1_stream
+        .write_all(b"QUIT\r\n")
+        .map_err(|e| e.to_string())?;
       let bye = read_smtp_reply(&mut hung1_reader)?;
       if !bye.starts_with("221 ") {
         return Err(bye);

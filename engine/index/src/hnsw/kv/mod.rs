@@ -1,11 +1,9 @@
 //! Stateless, KV-backed HNSW index.
 //!
-//! The authoritative graph metadata, vectors, adjacency rows, tombstones and
-//! the pending-merge queue all live under the index prefix in the KV store.
-//! Every node can therefore serve a search or a merge without sharing memory
-//! with any other node. The two [`BoundedLru`] caches are read-through only:
-//! a miss reloads from storage at the same timestamp, so an evicted vector can
-//! never disappear from a result set.
+//! The authoritative graph metadata, raw vectors, merged multi-layer adjacency
+//! and tombstone rows and the pending-merge queue all live under the index prefix
+//! in the KV store. Every node can therefore serve a search or a merge without
+//! sharing memory with any other node.
 
 use std::{
   cell::{Cell, RefCell},
@@ -27,9 +25,9 @@ use crate::{
   hnsw::{
     codec::{
       ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, HnswState, KvHnsw, META_TAG, REVERSE_TAG,
-      STATE_TAG, TOMBSTONE_TAG, VECTOR_TAG, decode_adjacency, decode_vector,
+      STATE_TAG, VECTOR_TAG, decode_node_layers, decode_node_tombstone,
     },
-    metric::VectorMetric,
+    metric::{CachedVector, VectorMetric, validate_vector_bytes},
   },
   key::Handle,
 };
@@ -53,26 +51,19 @@ pub const DEFAULT_HNSW_MAX_LEVEL: usize = 12;
 const SCAN_PAGE: u32 = 1_024;
 
 /// One cached adjacency row.
-type NeighborRc = Rc<[u64]>;
+pub(super) type NeighborRc = Rc<[u64]>;
 
-/// Key of one persisted adjacency row.
+/// Key of one cached adjacency layer row.
 type AdjKey = (u8, u64);
 
-/// In-batch adjacency rows keyed by level and node.
-type AdjMap = HashMap<AdjKey, NodeAdj>;
+/// In-batch merged adjacency rows keyed by node identifier.
+type AdjMap = HashMap<u64, NodeAdj>;
 
-/// One adjacency row staged by a merge before it is committed.
+/// All layers of one node staged by a merge before it is committed.
 #[derive(Debug, Clone, Default)]
 pub(super) struct NodeAdj {
-  /// Sorted neighbors of this level.
-  pub(super) neighbor_li: Vec<u64>,
-}
-
-impl NodeAdj {
-  /// Stages one row without a vector payload.
-  pub(super) fn plain(neighbor_li: Vec<u64>) -> Self {
-    Self { neighbor_li }
-  }
+  /// Sorted neighbor lists indexed by layer `0..level_cnt`.
+  pub(super) layer_li: Vec<Vec<u64>>,
 }
 
 /// Adjacency cache keyed by `(level, node)`.
@@ -145,7 +136,7 @@ pub struct KvHnswIndex<B: KvStore> {
   spec: KvHnsw,
   metric: VectorMetric,
   upper: UpperLayerCache,
-  vector_cache: BoundedLru<u64, Rc<[f32]>>,
+  vector_cache: BoundedLru<u64, CachedVector>,
   /// Logical base prefix, `t{phys}_i{index}` unless the owner injected
   /// its own keyspace prefix.
   prefix: Vec<u8>,
@@ -191,11 +182,12 @@ impl ReadCtx<'_> {
   }
 }
 
-/// Graph rows loaded for one node at one level.
+/// Graph rows loaded for one node at a requested level.
 #[derive(Debug, Clone, Default)]
 struct NodeData {
-  vector: Option<Rc<[f32]>>,
+  vector: Option<CachedVector>,
   neighbor_li: Option<Rc<[u64]>>,
+  layer_li: Option<Vec<Rc<[u64]>>>,
   tombstone: bool,
 }
 
@@ -282,26 +274,21 @@ impl<B: KvStore> KvHnswIndex<B> {
     key
   }
 
-  /// Key `prefix || tag || u64_be(biject64(node))`.
+  /// Key `prefix || tag || u64_be(node)` preserving sequential node locality.
   fn node_key(&self, tag: u8, node: u64) -> Vec<u8> {
     let mut key = self.tag_key(tag);
-    key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+    key.extend_from_slice(&node.to_be_bytes());
     key
   }
 
-  /// Key `prefix || 'a' || level || u64_be(biject64(node))`.
-  fn adjacency_key(&self, level: u8, node: u64) -> Vec<u8> {
-    let mut key = self.tag_key(ADJACENCY_TAG);
-    key.push(level);
-    key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
-    key
+  /// Key `prefix || 'a' || u64_be(node)` of the merged multi-layer + tombstone row.
+  fn adjacency_key(&self, node: u64) -> Vec<u8> {
+    self.node_key(ADJACENCY_TAG, node)
   }
 
-  /// Prefix covering every adjacency row of one level.
-  fn adjacency_level_prefix(&self, level: u8) -> Vec<u8> {
-    let mut key = self.tag_key(ADJACENCY_TAG);
-    key.push(level);
-    key
+  /// Prefix covering every merged adjacency row of this index.
+  fn adjacency_prefix(&self) -> Vec<u8> {
+    self.tag_key(ADJACENCY_TAG)
   }
 
   /// Graph metadata row key.
@@ -317,11 +304,6 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// One stored vector key.
   fn vector_key(&self, node: u64) -> Vec<u8> {
     self.node_key(VECTOR_TAG, node)
-  }
-
-  /// One tombstone key.
-  fn tombstone_key(&self, node: u64) -> Vec<u8> {
-    self.node_key(TOMBSTONE_TAG, node)
   }
 
   /// One pending-merge key.
@@ -440,11 +422,6 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Number of nodes this handle committed to the queue and has not observed
   /// drained yet.
-  ///
-  /// The queue itself is authoritative in storage. Transaction-local enqueues
-  /// are never published before the caller commits, and every successful flush
-  /// reconciles the view with the persisted prefix, so a rollback or another
-  /// writer's merge can never leave a permanent phantom entry.
   #[inline]
   pub fn delta_len(&self) -> usize {
     self.pending.len()
@@ -465,8 +442,6 @@ impl<B: KvStore> KvHnswIndex<B> {
   }
 
   /// Read-only snapshot of the configuration row and mutable state.
-  ///
-  /// The configuration is `None` until the first writer establishes it.
   async fn load_meta(&self, ctx: ReadCtx<'_>) -> Result<(Option<HnswConfig>, HnswState)> {
     let config_key = self.meta_key();
     let state_key = self.state_key();
@@ -497,52 +472,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     Ok((config, state))
   }
 
-  /// Loads the adjacency rows of one node at every requested level in a
-  /// single batched read.
-  ///
-  /// The overlay and warm cache are consulted first, so a merge still observes
-  /// its own in-batch writes and a search reuses cached rows.
-  async fn adjacency_li_at(
-    &self,
-    node: u64,
-    level_li: &[u8],
-    ctx: ReadCtx<'_>,
-  ) -> Result<HashMap<u8, Rc<[u64]>>> {
-    let mut out: HashMap<u8, Rc<[u64]>> = HashMap::with_capacity(level_li.len());
-    let mut key_li = Vec::with_capacity(level_li.len());
-    let mut key_level_li = Vec::with_capacity(level_li.len());
-    for &level in level_li {
-      if let Some(row) = ctx.overlay.and_then(|map| map.get(&(level, node))) {
-        out.insert(level, Rc::from(row.neighbor_li.as_slice()));
-        continue;
-      }
-      if !ctx.refresh
-        && let Some(cached) = self.upper.get(level, node)
-      {
-        out.insert(level, cached);
-        continue;
-      }
-      key_li.push(self.adjacency_key(level, node));
-      key_level_li.push(level);
-    }
-    if key_li.is_empty() {
-      return Ok(out);
-    }
-    let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
-    for (level, raw) in key_level_li.into_iter().zip(value_li) {
-      let Some(raw) = raw else {
-        continue;
-      };
-      let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
-      if !ctx.refresh {
-        self.upper.insert(level, node, Rc::clone(&neighbor_li));
-      }
-      out.insert(level, neighbor_li);
-    }
-    Ok(out)
-  }
-
-  /// Loads vector, adjacency and tombstone state for `id_li` at one level.
+  /// Loads vector and merged adjacency+tombstone state for `id_li` at one level.
   async fn load_node_li(
     &self,
     layer: usize,
@@ -552,8 +482,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     self.load_nodes_inner(Some(layer), id_li, ctx).await
   }
 
-  /// Loads only vector and tombstone state for `id_li`, skipping adjacency fetches
-  /// for unmerged delta nodes that are not yet linked into the graph.
+  /// Loads vector and tombstone state for `id_li` without decoding neighbor lists.
   async fn load_vector_and_tombstone_li(
     &self,
     id_li: &[u64],
@@ -568,57 +497,42 @@ impl<B: KvStore> KvHnswIndex<B> {
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    let level = layer
-      .map(|l| u8::try_from(l).map_err(|_| Error::IdOverflow))
-      .transpose()?;
-    let keys_per_node = if level.is_some() { 3 } else { 2 };
     let mut out: HashMap<u64, NodeData> = HashMap::with_capacity(id_li.len());
-    let mut key_li = Vec::with_capacity(id_li.len() * keys_per_node);
-    let mut key_meta_li: Vec<(u64, KeyKind)> = Vec::with_capacity(id_li.len() * keys_per_node);
+    let mut key_li = Vec::with_capacity(id_li.len() * 2);
+    let mut key_meta_li: Vec<(u64, KeyKind)> = Vec::with_capacity(id_li.len() * 2);
     for &id in id_li {
       if out.contains_key(&id) {
         continue;
       }
-      out.insert(id, NodeData::default());
+      let mut slot = NodeData::default();
       let vector = if ctx.refresh {
         None
       } else {
         self.vector_cache.get(&id)
       };
       if let Some(vector) = vector {
-        if let Some(slot) = out.get_mut(&id) {
-          slot.vector = Some(vector);
-        }
+        slot.vector = Some(vector);
       } else {
         key_li.push(self.vector_key(id));
         key_meta_li.push((id, KeyKind::Vector));
       }
-      if let Some(level) = level {
-        let adjacency = ctx
-          .overlay
-          .and_then(|map| map.get(&(level, id)))
-          .map(|row| Rc::from(row.neighbor_li.as_slice()))
-          .or_else(|| {
-            if ctx.refresh {
-              None
-            } else {
-              self.upper.get(level, id)
-            }
-          });
-        if let Some(adjacency) = adjacency {
-          if let Some(slot) = out.get_mut(&id) {
-            slot.neighbor_li = Some(adjacency);
-          }
-        } else {
-          key_li.push(self.adjacency_key(level, id));
-          key_meta_li.push((id, KeyKind::Adjacency));
+      if let Some(adj) = ctx.overlay.and_then(|map| map.get(&id)) {
+        let rc_li: Vec<Rc<[u64]>> = adj
+          .layer_li
+          .iter()
+          .map(|list| Rc::from(list.as_slice()))
+          .collect();
+        if let Some(level) = layer {
+          slot.neighbor_li = rc_li.get(level).cloned();
         }
+        slot.layer_li = Some(rc_li);
+      } else {
+        // The single merged row carries both the uncached tombstone bit and
+        // every adjacency layer, keeping node expansion to 1-2 KV gets.
+        key_li.push(self.adjacency_key(id));
+        key_meta_li.push((id, KeyKind::Adjacency));
       }
-      // Unlike vector and adjacency rows, a tombstone is never cached: it is
-      // fetched for every node so an in-flight deletion can never hide behind
-      // a warm cache.
-      key_li.push(self.tombstone_key(id));
-      key_meta_li.push((id, KeyKind::Tombstone));
+      out.insert(id, slot);
     }
     if key_li.is_empty() {
       return Ok(out);
@@ -631,27 +545,36 @@ impl<B: KvStore> KvHnswIndex<B> {
       match kind {
         KeyKind::Vector => {
           if let Some(raw) = raw {
-            let rc: Rc<[f32]> = Rc::from(decode_vector(&raw)?);
-            slot.vector = Some(Rc::clone(&rc));
+            validate_vector_bytes(&raw)?;
+            let cached = CachedVector::from_kv_bytes(raw);
+            slot.vector = Some(cached.clone());
             // A merge reads at its own snapshot and must not publish snapshot
             // state into the warm caches that later searches reuse.
             if !ctx.refresh {
-              self.vector_cache.insert(id, rc);
+              self.vector_cache.insert(id, cached);
             }
           }
         }
         KeyKind::Adjacency => {
-          if let Some(raw) = raw
-            && let Some(level) = level
-          {
-            let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
-            slot.neighbor_li = Some(Rc::clone(&neighbor_li));
-            if !ctx.refresh {
-              self.upper.insert(level, id, neighbor_li);
+          if let Some(raw) = raw {
+            if let Some(level) = layer {
+              let decoded = decode_node_layers(&raw)?;
+              slot.tombstone = decoded.tombstone;
+              let rc_li: Vec<Rc<[u64]>> = decoded.layer_li.into_iter().map(Rc::from).collect();
+              if !ctx.refresh && !decoded.tombstone {
+                for (layer_idx, rc) in rc_li.iter().enumerate() {
+                  if let Ok(layer_u8) = u8::try_from(layer_idx) {
+                    self.upper.insert(layer_u8, id, Rc::clone(rc));
+                  }
+                }
+              }
+              slot.neighbor_li = rc_li.get(level).cloned();
+              slot.layer_li = Some(rc_li);
+            } else {
+              slot.tombstone = decode_node_tombstone(&raw)?;
             }
           }
         }
-        KeyKind::Tombstone => slot.tombstone = raw.is_some(),
       }
     }
     let max_level = self
@@ -761,5 +684,4 @@ impl<B: KvStore> KvHnswIndex<B> {
 enum KeyKind {
   Vector,
   Adjacency,
-  Tombstone,
 }

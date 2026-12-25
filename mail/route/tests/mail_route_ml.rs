@@ -86,6 +86,7 @@ fn host_cfg(host: &str, weight: u16, prefix_last: u8, ipv4_last: u8) -> MailIpCo
   MailIpConfig {
     host_name: host.to_owned(),
     weight,
+    warmup_started_ms: None,
     pool_li: vec!["default".to_owned()],
     ipv4_li: vec![[198, 51, 100, ipv4_last]],
     ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
@@ -990,5 +991,130 @@ fn ml23_attempt_report_persists_last_mx_host_and_src_ip() {
     assert_eq!(reloaded2.last_mx_host, "alt2.gmail-smtp-in.l.google.com");
     assert_eq!(reloaded2.last_src_v4_raw, Some(v4_ip.octets().to_vec()));
     assert_eq!(reloaded2.last_src_v6_raw, None);
+  });
+}
+
+#[test]
+fn ml25_persisted_warmup_and_switch_source_failover_dead_letter_batch() {
+  use anydb_mail_route::parse_ip_config;
+
+  let parsed = parse_ip_config(
+    "host_name: warm-01\nweight: 100\nwarmup_started_ms: 1000\npool_li:\n  - default\nipv4_li:\n  - 198.51.100.20\nipv6_prefix_li:\n  - prefix: 2001:db8:0:9\n    prefix_len: 64\n    iface: eth0\n    ip6_arpa_delegated: true\n",
+  )
+  .expect("parse ip.nt with warmup_started_ms");
+  assert_eq!(parsed.warmup_started_ms, Some(1_000));
+
+  block_on(async {
+    let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
+    let root = TenantId::ROOT;
+    let tenant_id = tenant(2);
+
+    apply_ip_config(&plane, root, 1, &parsed, 1_000)
+      .await
+      .expect("apply warm host 1");
+    apply_ip_config(&plane, root, 2, &host_cfg("h2", 100, 10, 21), 1_000)
+      .await
+      .expect("apply h2");
+    complete_recovery(&plane, root, 1, true, true, 1_001)
+      .await
+      .expect("h1 online");
+    complete_recovery(&plane, root, 2, true, true, 1_001)
+      .await
+      .expect("h2 online");
+
+    let pool = plane
+      .ip_pool_by_name(root, "default")
+      .await
+      .expect("pool")
+      .expect("exists");
+    let (domain, _) = plane
+      .create_domain(tenant_id, "example.com", 1, pool.pool_id, 2)
+      .await
+      .expect("domain");
+
+    // Fresh SourceRouter automatically picks up `HostIpRecord.warmup_started_ms` without manual
+    // `register_warmup`, capping host 1 at 100 sends on day 0 and failing over to host 2.
+    let mut router = SourceRouter::new();
+    let req = SourceReq {
+      tenant_id,
+      root,
+      domain_id: domain.domain_id,
+      preferred_host_id: Some(1),
+      target_only_v4: false,
+      now_ms: 2_000,
+    };
+    for _ in 0..100 {
+      assert!(matches!(
+        router.select_source(&plane, &req).await.expect("day0 pick"),
+        SourceChoice::LocalV6 { host_id: 1, .. }
+      ));
+    }
+    assert!(matches!(
+      router.select_source(&plane, &req).await.expect("capped failover"),
+      SourceChoice::PeerV6 { host_id: 2, .. }
+    ));
+
+    // BounceAction::SwitchSource (550 5.7.25) re-queues OUTBOX_PENDING on attempt < max_retry,
+    // then tick_fenced_batch surfaces dead-lettered records when max_retry is exhausted.
+    let task = plane
+      .create_outbox(&make_outbox(domain.domain_id, "remote.example", 5_000))
+      .await
+      .expect("outbox");
+    let mut sched = MailOutboxScheduler::new(SchedulerCfg {
+      shard_bucket: task.shard_bucket,
+      host_id: 1,
+      lease_ms: 200,
+      max_retry: 2,
+      base_backoff_ms: 50,
+      max_backoff_ms: 200,
+    });
+    sched.notify_due(5_000);
+    let b1 = sched
+      .tick_fenced_batch(&plane, tenant_id, 5_000)
+      .await
+      .expect("b1");
+    assert_eq!(b1.claimed.len(), 1);
+    assert!(b1.dead_lettered.is_empty());
+
+    let switch_res = sched
+      .complete_attempt_with_diag(
+        &plane,
+        tenant_id,
+        &AttemptReport {
+          outbox_id: task.outbox_id,
+          outcome: AttemptOutcome::Permanent,
+          host_id: 1,
+          fence_token: b1.claimed[0].fence_token,
+          smtp_code: Some(550),
+          err_code: 550,
+          now_ms: 5_010,
+          mx_host: None,
+          src_ip: None,
+        },
+        "5.7.25 Client host rejected: cannot find your reverse hostname PTR",
+      )
+      .await
+      .expect("switch source retryable");
+    assert_eq!(switch_res.record.state, OUTBOX_PENDING);
+
+    // Exhaust second lease via timeout so tick_fenced_batch dead-letters and returns it.
+    sched.notify_due(switch_res.record.next_attempt_ms);
+    let b2 = sched
+      .tick_fenced_batch(&plane, tenant_id, switch_res.record.next_attempt_ms)
+      .await
+      .expect("b2");
+    assert_eq!(b2.claimed.len(), 1);
+    assert_eq!(b2.claimed[0].record.attempt_cnt, 2);
+
+    let expire_at = switch_res.record.next_attempt_ms + 250;
+    sched.notify_due(expire_at);
+    let b3 = sched
+      .tick_fenced_batch(&plane, tenant_id, expire_at)
+      .await
+      .expect("b3 dead letter");
+    assert!(b3.claimed.is_empty());
+    assert_eq!(b3.dead_lettered.len(), 1);
+    assert_eq!(b3.dead_lettered[0].outbox_id, task.outbox_id);
+    assert_eq!(b3.dead_lettered[0].state, OUTBOX_FAILED);
   });
 }

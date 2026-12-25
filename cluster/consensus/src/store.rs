@@ -17,7 +17,9 @@ use quepaxa_io::{ConsensusErr, PersistRecord};
 use crate::{
   codec::{decode_checkpoint, decode_wal_stream, encode_frame},
   error::{DriverErr, DriverResult},
-  spool::{SNAP_TMP_DIR, SnapSpoolRoot, cleanup_snap_tmp_dir},
+  spool::{
+    FsSnapSpoolStore, MemSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolStore, cleanup_snap_tmp_dir,
+  },
 };
 
 const CKPT_FILE: &str = "checkpoint.bin";
@@ -27,6 +29,9 @@ const READ_CHUNK_BYTE: usize = 64 * 1024;
 
 /// Asynchronous per-core durable write-ahead log and atomic checkpoint store.
 pub trait DurableLog {
+  /// Static snapshot temporary spool backend paired with this durable log.
+  type Spool: SnapSpoolStore;
+
   /// Loads all durable records starting from the latest verified checkpoint.
   fn load(&mut self) -> impl Future<Output = DriverResult<Vec<PersistRecord>>>;
 
@@ -39,10 +44,8 @@ pub trait DurableLog {
     records: &[PersistRecord],
   ) -> impl Future<Output = DriverResult<()>>;
 
-  /// Returns an optional asynchronous snapshot temporary spool rooted under this log's directory.
-  fn snap_spool(&self) -> Option<SnapSpoolRoot> {
-    None
-  }
+  /// Returns the static asynchronous snapshot temporary spool paired with this log.
+  fn snap_spool(&self) -> Self::Spool;
 }
 
 /// Validates every embedded snapshot checksum before writing to durable storage.
@@ -73,11 +76,12 @@ async fn read_file_all<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<
   let stat = driver.file_stat(file).await.map_err(map_io)?;
   let hint = usize::try_from(stat.size).unwrap_or(0);
   let mut out = Vec::with_capacity(hint);
+  let mut chunk = Vec::with_capacity(READ_CHUNK_BYTE);
   let mut off = 0_u64;
   loop {
-    let (res, chunk) = driver
-      .file_read_at(file, Vec::with_capacity(READ_CHUNK_BYTE), off)
-      .await;
+    chunk.clear();
+    let (res, returned) = driver.file_read_at(file, chunk, off).await;
+    chunk = returned;
     let n = res.map_err(map_io)?;
     if n == 0 {
       return Ok(out);
@@ -226,11 +230,10 @@ impl HioFsDurableLog<hio::PlatDriver> {
 }
 
 impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
-  fn snap_spool(&self) -> Option<SnapSpoolRoot> {
-    Some(SnapSpoolRoot::fs(
-      Rc::clone(&self.driver),
-      self.dir.join(SNAP_TMP_DIR),
-    ))
+  type Spool = FsSnapSpoolStore<D>;
+
+  fn snap_spool(&self) -> Self::Spool {
+    FsSnapSpoolStore::new(Rc::clone(&self.driver), self.dir.join(SNAP_TMP_DIR))
   }
 
   async fn load(&mut self) -> DriverResult<Vec<PersistRecord>> {
@@ -552,6 +555,12 @@ impl CrashableMemLog {
 }
 
 impl DurableLog for CrashableMemLog {
+  type Spool = MemSnapSpoolStore;
+
+  fn snap_spool(&self) -> Self::Spool {
+    MemSnapSpoolStore
+  }
+
   async fn load(&mut self) -> DriverResult<Vec<PersistRecord>> {
     if self.fenced {
       return Err(DriverErr::Consensus(ConsensusErr::Fenced));

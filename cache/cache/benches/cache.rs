@@ -165,10 +165,10 @@ fn bench_region_write_batching_and_single_read(out: &mut impl Write) -> io::Resu
         .open(&r0_path)
         .await
         .expect("legacy open");
-      let (r1, hdr) = f.read_exact_at(vec![0u8; 24], 20).await;
+      let (r1, hdr) = f.read_exact_at(vec![0u8; 32], 4136).await;
       r1.expect("legacy hdr");
       black_box(&hdr);
-      let (r2, body) = f.read_exact_at(vec![0u8; 8 + 4096], 44).await;
+      let (r2, body) = f.read_exact_at(vec![0u8; 8 + 4096], 4168).await;
       r2.expect("legacy body");
       black_box(body.len());
       f.close().await.expect("legacy close");

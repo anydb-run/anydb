@@ -4,6 +4,7 @@ mod mutate;
 
 use anydb_base::Tso;
 use ihash::HashMap;
+pub(in crate::catalog) use mutate::ChunkNamePolicy;
 pub use mutate::DatabasePhysTableAlloc;
 
 use super::*;

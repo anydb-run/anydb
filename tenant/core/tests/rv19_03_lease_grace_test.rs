@@ -117,7 +117,10 @@ fn tenant_plane_tracks_pending_grace_deadline_retire_and_enqueue_wakeup() {
     plane.set_lease_clock_ms(Some(2_000));
     plane.release_conn_lease(l2).await.expect("release 2");
     let mut stored_wait = pin!(plane.wait_grace_enqueued());
-    assert!(matches!(stored_wait.as_mut().poll(&mut cx), Poll::Ready(())));
+    assert!(matches!(
+      stored_wait.as_mut().poll(&mut cx),
+      Poll::Ready(())
+    ));
     assert_eq!(plane.pending_grace_cnt(), 2);
     assert_eq!(plane.next_grace_delay(), Some(Duration::from_millis(4_000)));
 

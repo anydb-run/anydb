@@ -46,7 +46,10 @@ fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
       "127.0.0.1:0",
     ])?;
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
-    assert_eq!(cfg.engine.worker_core_cnt, config::default_worker_core_cnt());
+    assert_eq!(
+      cfg.engine.worker_core_cnt,
+      config::default_worker_core_cnt()
+    );
     // Build the simulator instance before the serve task so the daemon only has
     // to bind its listeners once the probe loop starts polling.
     let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;

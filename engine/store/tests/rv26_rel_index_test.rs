@@ -2,7 +2,11 @@
 //! and bounded scan limits) and `RV26_03` (stateless restarted lookup without shard fanout).
 
 use core::cell::Cell;
-use std::{error, rc::Rc};
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
@@ -10,8 +14,8 @@ use anydb_spi_kv::{
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_rel::{
-  ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, IndexRange, PutMode, RelIndex,
-  RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
+  ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, IndexRange, PutMode, RelIndex, RelTxn,
+  RowBytes, ShardKey, TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, DeadlineMs, Epoch, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer,
@@ -276,7 +280,11 @@ fn table_meta() -> TableMeta {
     index_li: vec![
       IndexMeta::new(IDX_EMAIL, "idx_email", vec![ColId::new(3)]).with_unique(true),
       idx_code,
-      IndexMeta::new(IDX_SHARD_TAG, "idx_shard_tag", vec![ColId::new(1), ColId::new(5)]),
+      IndexMeta::new(
+        IDX_SHARD_TAG,
+        "idx_shard_tag",
+        vec![ColId::new(1), ColId::new(5)],
+      ),
       IndexMeta::new(IDX_TAG, "idx_tag", vec![ColId::new(5)]),
     ],
     partition: None,
@@ -362,15 +370,13 @@ fn rv26_02_unique_range_bounds_and_nullable_merge() -> TestResult {
       vec![handle_i64(2), handle_i64(3)]
     );
 
-    let open_end =
-      IndexRange::forward(shard.clone(), encode_text_key("b@x.io"), Vec::new(), 16);
+    let open_end = IndexRange::forward(shard.clone(), encode_text_key("b@x.io"), Vec::new(), 16);
     assert_eq!(
       RelIndex::range(&engine, &rtxn, TBL_ID, IDX_EMAIL, &open_end).await?,
       vec![handle_i64(2), handle_i64(3), handle_i64(4)]
     );
 
-    let rev_open =
-      IndexRange::reverse(shard.clone(), encode_text_key("b@x.io"), Vec::new(), 16);
+    let rev_open = IndexRange::reverse(shard.clone(), encode_text_key("b@x.io"), Vec::new(), 16);
     assert_eq!(
       RelIndex::range(&engine, &rtxn, TBL_ID, IDX_EMAIL, &rev_open).await?,
       vec![handle_i64(4), handle_i64(3), handle_i64(2)]
@@ -379,12 +385,7 @@ fn rv26_02_unique_range_bounds_and_nullable_merge() -> TestResult {
     let full_email = IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), 4);
     assert_eq!(
       RelIndex::range(&engine, &rtxn, TBL_ID, IDX_EMAIL, &full_email).await?,
-      vec![
-        handle_i64(5),
-        handle_i64(6),
-        handle_i64(1),
-        handle_i64(2)
-      ]
+      vec![handle_i64(5), handle_i64(6), handle_i64(1), handle_i64(2)]
     );
 
     let rev_full_email = IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), 3);
@@ -451,10 +452,7 @@ fn rv26_02_range_limit_bounds_kv_scan_over_ten_thousand_rows() -> TestResult {
     kv.reset();
     let bounded_code = IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), 5);
     let code_hits = RelIndex::range(&engine, &rtxn, TBL_ID, IDX_CODE, &bounded_code).await?;
-    assert_eq!(
-      code_hits,
-      (0..5_i64).map(handle_i64).collect::<Vec<_>>()
-    );
+    assert_eq!(code_hits, (0..5_i64).map(handle_i64).collect::<Vec<_>>());
     let stats = kv.stats();
     assert_eq!(stats.scan_cnt, 1);
     assert_eq!(stats.scanned_rows, 5);
@@ -465,7 +463,10 @@ fn rv26_02_range_limit_bounds_kv_scan_over_ten_thousand_rows() -> TestResult {
     let email_hits = RelIndex::range(&engine, &rtxn, TBL_ID, IDX_EMAIL, &rev_email).await?;
     assert_eq!(
       email_hits,
-      (9_995..10_000_i64).rev().map(handle_i64).collect::<Vec<_>>()
+      (9_995..10_000_i64)
+        .rev()
+        .map(handle_i64)
+        .collect::<Vec<_>>()
     );
     let stats = kv.stats();
     assert!(stats.max_scan_limit <= 5);
@@ -616,6 +617,237 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
     assert_eq!(kv.stats().get_cnt, 1);
     assert_eq!(kv.stats().scan_cnt, 0);
     root_txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let kv = TelemetryKv::new();
+    let engine = KvRelEngine::new(kv);
+    engine.register_database(db_meta());
+    engine.register_table(table_meta());
+
+    let tenant = TenantId::new(7).ok_or("non-zero tenant")?;
+    let shard = ShardKey::from_u64(7);
+
+    // Seed committed rows in target range ("t_01".."t_99") and unique index `IDX_EMAIL`.
+    let mut seed = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
+    for (id, tag, email) in [
+      (10_i64, "t_01", "u10@ex.io"),
+      (20_i64, "t_02", "u20@ex.io"),
+      (30_i64, "t_03", "u30@ex.io"),
+      (40_i64, "t_04", "u40@ex.io"),
+      (50_i64, "t_05", "u50@ex.io"),
+    ] {
+      let code = format!("c_{id}");
+      let row = build_row(7, id, Some(email), Some(&code), tag)?;
+      seed
+        .put(
+          TBL_ID,
+          &shard,
+          RowBytes::new(handle_i64(id).as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await?;
+    }
+    seed.commit().await?;
+
+    // Open a transaction with 10,000+ unrelated overlay entries (2,500 rows x 4+ keys)
+    // plus targeted puts, overwrites, and deletes in the scanned range.
+    let mut txn = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
+    for i in 0..2_500_i64 {
+      let bulk_tag = format!("z_bulk_{i:05}");
+      let bulk_email = format!("z_bulk_{i:05}@ex.io");
+      let bulk_code = format!("c_bulk_{i:05}");
+      let row = build_row(
+        7,
+        100_000 + i,
+        Some(&bulk_email),
+        Some(&bulk_code),
+        &bulk_tag,
+      )?;
+      txn
+        .put(
+          TBL_ID,
+          &shard,
+          RowBytes::new(handle_i64(100_000 + i).as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await?;
+    }
+
+    // Delete committed t_02 (20), insert t_01b (15) and t_03b (35),
+    // and update committed id=30 email from "u30@ex.io" -> "u30_new@ex.io" while inserting "u30@ex.io" -> 330.
+    txn.delete(TBL_ID, &shard, &handle_i64(20)).await?;
+    let row15 = build_row(7, 15, Some("u15@ex.io"), Some("c_15"), "t_01b")?;
+    txn
+      .put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(handle_i64(15).as_slice(), &row15),
+        PutMode::Insert,
+      )
+      .await?;
+    let row35 = build_row(7, 35, Some("u35_b@ex.io"), Some("c_35"), "t_03b")?;
+    txn
+      .put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(handle_i64(35).as_slice(), &row35),
+        PutMode::Insert,
+      )
+      .await?;
+    let row30_upd = build_row(7, 30, Some("u99_new@ex.io"), Some("c_30"), "t_03")?;
+    txn
+      .put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(handle_i64(30).as_slice(), &row30_upd),
+        PutMode::Upsert,
+      )
+      .await?;
+    let row330 = build_row(7, 330, Some("u30@ex.io"), Some("c_330"), "a_outside")?;
+    txn
+      .put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(handle_i64(330).as_slice(), &row330),
+        PutMode::Insert,
+      )
+      .await?;
+
+    // Verify exact forward, reverse, limit, overwrite, and empty/inverted range semantics.
+    let fwd = RelIndex::range(
+      &engine,
+      &txn,
+      TBL_ID,
+      IDX_TAG,
+      &IndexRange {
+        shard: shard.clone(),
+        start: encode_text_key("t_00"),
+        end: encode_text_key("t_99"),
+        reverse: false,
+        limit: 16,
+      },
+    )
+    .await?;
+    assert_eq!(
+      fwd,
+      vec![
+        handle_i64(10),
+        handle_i64(15),
+        handle_i64(30),
+        handle_i64(35),
+        handle_i64(40),
+        handle_i64(50),
+      ]
+    );
+
+    let fwd_lim = RelIndex::range(
+      &engine,
+      &txn,
+      TBL_ID,
+      IDX_TAG,
+      &IndexRange {
+        shard: shard.clone(),
+        start: encode_text_key("t_00"),
+        end: encode_text_key("t_99"),
+        reverse: false,
+        limit: 2,
+      },
+    )
+    .await?;
+    assert_eq!(fwd_lim, vec![handle_i64(10), handle_i64(15)]);
+
+    let rev_lim = RelIndex::range(
+      &engine,
+      &txn,
+      TBL_ID,
+      IDX_TAG,
+      &IndexRange {
+        shard: shard.clone(),
+        start: encode_text_key("t_00"),
+        end: encode_text_key("t_99"),
+        reverse: true,
+        limit: 3,
+      },
+    )
+    .await?;
+    assert_eq!(
+      rev_lim,
+      vec![handle_i64(50), handle_i64(40), handle_i64(35)]
+    );
+
+    let email_overwrite = RelIndex::range(
+      &engine,
+      &txn,
+      TBL_ID,
+      IDX_EMAIL,
+      &IndexRange {
+        shard: shard.clone(),
+        start: encode_text_key("u25@ex.io"),
+        end: encode_text_key("u35@ex.io"),
+        reverse: false,
+        limit: 8,
+      },
+    )
+    .await?;
+    assert_eq!(email_overwrite, vec![handle_i64(330)]);
+
+    // Inverted bounds (start > end) must return Err(InvalidRange) cleanly without BTreeMap::range panicking.
+    let inverted = RelIndex::range(
+      &engine,
+      &txn,
+      TBL_ID,
+      IDX_TAG,
+      &IndexRange {
+        shard: shard.clone(),
+        start: encode_text_key("t_99"),
+        end: encode_text_key("t_00"),
+        reverse: false,
+        limit: 8,
+      },
+    )
+    .await;
+    assert!(inverted.is_err());
+
+    // Measure 1,000 range lookups on unrelated empty/small bands with 10,000 overlay entries.
+    let start_key = encode_text_key("t_00");
+    let end_key = encode_text_key("t_99");
+    let empty_start = encode_text_key("c_00");
+    let empty_end = encode_text_key("d_00");
+    let started = Instant::now();
+    for i in 0..1_000_usize {
+      let (s, e, expected_len) = if i % 2 == 0 {
+        (start_key.clone(), end_key.clone(), 6)
+      } else {
+        (empty_start.clone(), empty_end.clone(), 0)
+      };
+      let res = RelIndex::range(
+        &engine,
+        &txn,
+        TBL_ID,
+        IDX_TAG,
+        &IndexRange {
+          shard: shard.clone(),
+          start: s,
+          end: e,
+          reverse: i % 4 == 0,
+          limit: 16,
+        },
+      )
+      .await?;
+      assert_eq!(res.len(), expected_len);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+      elapsed < Duration::from_millis(500),
+      "1,000 range scans with 10,000 unrelated overlay entries degraded to {elapsed:?}"
+    );
+    txn.rollback().await?;
     Ok(())
   })
 }

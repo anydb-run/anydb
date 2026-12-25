@@ -9,15 +9,14 @@ use std::{
 use anydb_spi_obj::{ObjErr, ObjResult, VolKind, VolStore};
 use crc32c_simd::crc32c;
 use hio::fs::{
-  metadata as hio_metadata, open_opt, read as hio_read, remove_file, rename as hio_rename,
-  sync_dir, write as hio_write,
+  metadata as hio_metadata, open_opt, read as hio_read, remove_file, rename as hio_rename, sync_dir,
 };
 
 use crate::{
-  catalog::{CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE},
+  catalog::{CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_MAN_FILE, CATALOG_WAL_FILE},
   cfg::{DiskCfg, probe_raw_or_dir},
   seg_io::{DEFAULT_SEG_BYTES, guard_and_format_superblock, map_vol_err, read_superblocks},
-  seg_proto::{SUPERBLOCK_GUARD_SIZE, Superblock},
+  seg_proto::{SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_OFFSETS, Superblock},
   store::{DiskObjStore, map_io},
   vol::{DirSegVol, RawBlockVol, VolBackend, dir::DEFAULT_DIR_INIT_BYTES},
 };
@@ -27,13 +26,13 @@ const BLOCK_ALIGN_FALLBACK: u32 = 4096;
 const CATALOG_VOL_BIND_FILE: &str = "vol_bind.bin";
 const CATALOG_VOL_BIND_TMP_FILE: &str = "vol_bind.bin.tmp";
 const VOL_BIND_MAGIC: [u8; 8] = *b"ANYDBVB1";
-const VOL_BIND_VERSION: u32 = 1;
-const VOL_BIND_HEAD_LEN: usize = 8 + 4 + 1 + 3 + 16 + 8 + 4;
+const VOL_BIND_VERSION: u32 = 2;
+const VOL_BIND_HEAD_LEN: usize = 8 + 4 + 1 + 3 + 16 + 16 + 4;
 
 pub(crate) struct VolBinding {
   pub(crate) vol_kind: VolKind,
+  pub(crate) cluster_uuid: [u8; 16],
   pub(crate) vol_uuid: [u8; 16],
-  pub(crate) seg_bytes: u64,
   pub(crate) raw_path: Option<PathBuf>,
 }
 
@@ -52,8 +51,8 @@ fn encode_vol_binding(bind: &VolBinding) -> ObjResult<Vec<u8>> {
   buf.extend_from_slice(&VOL_BIND_VERSION.to_le_bytes());
   buf.push(bind.vol_kind.tag());
   buf.extend_from_slice(&[0u8; 3]);
+  buf.extend_from_slice(&bind.cluster_uuid);
   buf.extend_from_slice(&bind.vol_uuid);
-  buf.extend_from_slice(&bind.seg_bytes.to_le_bytes());
   buf.extend_from_slice(&path_len.to_le_bytes());
   buf.extend_from_slice(path_bytes);
   let crc = crc32c(&buf);
@@ -104,12 +103,11 @@ fn decode_vol_binding(raw: &[u8]) -> ObjResult<VolBinding> {
     expected: 1,
     actual: u32::from(raw[12]),
   })?;
+  let mut cluster_uuid = [0u8; 16];
+  cluster_uuid.copy_from_slice(&raw[16..32]);
   let mut vol_uuid = [0u8; 16];
-  vol_uuid.copy_from_slice(&raw[16..32]);
-  let seg_bytes = u64::from_le_bytes([
-    raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-  ]);
-  let path_len = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]) as usize;
+  vol_uuid.copy_from_slice(&raw[32..48]);
+  let path_len = u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]) as usize;
   let expected_total = VOL_BIND_HEAD_LEN
     .checked_add(path_len)
     .and_then(|v| v.checked_add(4))
@@ -136,8 +134,8 @@ fn decode_vol_binding(raw: &[u8]) -> ObjResult<VolBinding> {
   };
   Ok(VolBinding {
     vol_kind,
+    cluster_uuid,
     vol_uuid,
-    seg_bytes,
     raw_path,
   })
 }
@@ -198,6 +196,37 @@ async fn path_exists_async(path: &Path) -> ObjResult<bool> {
   }
 }
 
+async fn try_read_sb_at_file(path: &Path, off: u64) -> Option<Superblock> {
+  let file = open_opt().read(true).open(path).await.ok()?;
+  let stat = file.stat().await.ok()?;
+  if stat.size < off.saturating_add(256) {
+    let _ = file.close().await;
+    return None;
+  }
+  let (res, buf) = file.read_exact_at(vec![0_u8; 256], off).await;
+  let _ = file.close().await;
+  res.ok()?;
+  Superblock::decode(&buf).ok()
+}
+
+/// Discovers formatted `seg_bytes` directly from superblock replicas inside `seg_dir`.
+async fn probe_dir_seg_bytes(seg_dir: &Path, fallback: u64) -> u64 {
+  let seg0 = seg_dir.join("seg_000000.dat");
+  for off in SUPERBLOCK_SLOT_OFFSETS {
+    if let Some(sb) = try_read_sb_at_file(&seg0, off).await {
+      return sb.seg_bytes.get();
+    }
+  }
+  // When `seg_bytes < 512 KiB`, superblock slot offsets land at offset 0 of later segment files.
+  for seg_idx in [1_u64, 2, 3, 4, 5, 6, 8, 10, 12, 16] {
+    let path = seg_dir.join(format!("seg_{seg_idx:06}.dat"));
+    if let Some(sb) = try_read_sb_at_file(&path, 0).await {
+      return sb.seg_bytes.get();
+    }
+  }
+  fallback
+}
+
 pub(crate) async fn reject_unbound_existing_catalog(catalog_dir: &Path) -> ObjResult<()> {
   let bind_path = catalog_dir.join(CATALOG_VOL_BIND_FILE);
   let existing_bind = read_vol_binding(&bind_path).await?;
@@ -212,17 +241,31 @@ pub(crate) async fn reject_unbound_existing_catalog(catalog_dir: &Path) -> ObjRe
 async fn has_existing_catalog(catalog_dir: &Path) -> ObjResult<bool> {
   Ok(
     path_exists_async(&catalog_dir.join(CATALOG_IDX_FILE)).await?
+      || path_exists_async(&catalog_dir.join(CATALOG_MAN_FILE)).await?
       || path_exists_async(&catalog_dir.join(CATALOG_WAL_FILE)).await?,
   )
+}
+
+pub(crate) struct BindIdentity<'a> {
+  pub(crate) expected_cluster_uuid: Option<[u8; 16]>,
+  pub(crate) fresh_cluster_uuid: [u8; 16],
+  pub(crate) fresh_vol_uuid: [u8; 16],
+  pub(crate) seg_bytes: u64,
+  pub(crate) raw_path: Option<&'a Path>,
 }
 
 pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
   catalog_dir: &Path,
   vol: &V,
-  fresh_uuid: [u8; 16],
-  seg_bytes: u64,
-  raw_path: Option<&Path>,
-) -> ObjResult<(Superblock, u64)> {
+  ident: BindIdentity<'_>,
+) -> ObjResult<Superblock> {
+  let BindIdentity {
+    expected_cluster_uuid,
+    fresh_cluster_uuid,
+    fresh_vol_uuid,
+    seg_bytes,
+    raw_path,
+  } = ident;
   let bind_path = catalog_dir.join(CATALOG_VOL_BIND_FILE);
   let existing_bind = read_vol_binding(&bind_path).await?;
   if let Some(ref bind) = existing_bind
@@ -245,28 +288,35 @@ pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
   }
 
   match read_superblocks(vol).await? {
-    Some((existing, next_slot)) => {
+    Some(existing) => {
+      if let Some(expected_cluster) = expected_cluster_uuid
+        && existing.cluster_uuid != expected_cluster
+      {
+        return Err(ObjErr::Backend(
+          "cluster UUID mismatch: refusing to mount foreign cluster volume".into(),
+        ));
+      }
       if let Some(ref bind) = existing_bind {
+        if bind.cluster_uuid != existing.cluster_uuid {
+          return Err(ObjErr::Backend(
+            "cluster UUID mismatch against bound catalog metadata".into(),
+          ));
+        }
         if bind.vol_uuid != existing.vol_uuid {
           return Err(ObjErr::Backend(
             "volume UUID mismatch against bound catalog metadata".into(),
           ));
         }
-        if bind.seg_bytes != existing.seg_bytes.get() {
-          return Err(ObjErr::Backend(
-            "volume segment stride mismatch against bound catalog metadata".into(),
-          ));
-        }
       } else {
         let new_bind = VolBinding {
           vol_kind: vol.vol_kind(),
+          cluster_uuid: existing.cluster_uuid,
           vol_uuid: existing.vol_uuid,
-          seg_bytes: existing.seg_bytes.get(),
           raw_path: raw_path.map(Path::to_path_buf),
         };
         write_vol_binding(catalog_dir, &new_bind).await?;
       }
-      Ok((existing, next_slot))
+      Ok(existing)
     }
     None => {
       if existing_bind.is_some() {
@@ -274,15 +324,16 @@ pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
           "bound volume superblock missing; refusing to format over existing catalog".into(),
         ));
       }
-      let (sb, next_slot) = guard_and_format_superblock(vol, fresh_uuid, seg_bytes).await?;
+      let cluster_uuid = expected_cluster_uuid.unwrap_or(fresh_cluster_uuid);
+      let sb = guard_and_format_superblock(vol, cluster_uuid, fresh_vol_uuid, seg_bytes).await?;
       let new_bind = VolBinding {
         vol_kind: vol.vol_kind(),
+        cluster_uuid: sb.cluster_uuid,
         vol_uuid: sb.vol_uuid,
-        seg_bytes: sb.seg_bytes.get(),
         raw_path: raw_path.map(Path::to_path_buf),
       };
       write_vol_binding(catalog_dir, &new_bind).await?;
-      Ok((sb, next_slot))
+      Ok(sb)
     }
   }
 }
@@ -299,16 +350,30 @@ impl DiskObjStore<VolBackend> {
     Self::open_with_raw_probe(cfg, Some(raw_dev), DEFAULT_SEG_BYTES).await
   }
 
+  /// Opens or initializes the store pinned to a raw block device and verified against `cluster_uuid`.
+  pub async fn open_raw_in_cluster(
+    cfg: DiskCfg,
+    raw_dev: &Path,
+    cluster_uuid: [u8; 16],
+  ) -> ObjResult<Self> {
+    Self::open_with_raw_probe_cluster(cfg, Some(raw_dev), DEFAULT_SEG_BYTES, Some(cluster_uuid))
+      .await
+  }
+
   /// Opens with an explicit optional raw-block path and segment stride.
-  ///
-  /// When `raw_dev` is `Some(path)`, strictly pins to `RawBlockVol` at `path` and returns any
-  /// device/capacity/binding error directly without falling back to `DirSegVol`. When `raw_dev`
-  /// is `None`, reopens any already-bound volume strictly or runs initial zero-config probing
-  /// falling back to `DirSegVol` under `cfg.root/segments` when no `/dev/anydb/raw*` is writable.
   pub async fn open_with_raw_probe(
     cfg: DiskCfg,
     raw_dev: Option<&Path>,
     seg_bytes: u64,
+  ) -> ObjResult<Self> {
+    Self::open_with_raw_probe_cluster(cfg, raw_dev, seg_bytes, None).await
+  }
+
+  async fn open_with_raw_probe_cluster(
+    cfg: DiskCfg,
+    raw_dev: Option<&Path>,
+    seg_bytes: u64,
+    expected_cluster_uuid: Option<[u8; 16]>,
   ) -> ObjResult<Self> {
     let seg_dir = cfg.root.join(SEGMENTS_DIR);
     let catalog_dir = cfg.root.join(CATALOG_DIR);
@@ -319,17 +384,6 @@ impl DiskObjStore<VolBackend> {
         "existing catalog missing volume binding; refusing to claim or format volume".into(),
       ));
     }
-
-    let effective_stride = if let Some(ref bind) = existing_bind {
-      bind.seg_bytes
-    } else {
-      match hio_read(seg_dir.join("stride.u64")).await {
-        Ok(b) if b.len() == 8 => {
-          u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-        _ => seg_bytes,
-      }
-    };
 
     let (kind, target) = match (raw_dev, existing_bind.as_ref()) {
       (Some(path), Some(bind)) => {
@@ -369,28 +423,36 @@ impl DiskObjStore<VolBackend> {
       }
     };
 
-    let (vol, raw_path_for_bind) = match kind {
+    let (vol, raw_path_for_bind, effective_stride) = match kind {
       VolKind::RawBlock => {
         let raw = RawBlockVol::open(&target).await.map_err(map_vol_err)?;
-        (VolBackend::Raw(raw), Some(target))
+        (VolBackend::Raw(raw), Some(target), seg_bytes)
       }
       _ => {
+        let probed_stride = if path_exists_async(&seg_dir).await? {
+          probe_dir_seg_bytes(&seg_dir, seg_bytes).await
+        } else {
+          seg_bytes
+        };
         let dir_vol = DirSegVol::open(
           &seg_dir,
           BLOCK_ALIGN_FALLBACK,
-          effective_stride,
-          DEFAULT_DIR_INIT_BYTES.max(SUPERBLOCK_GUARD_SIZE as u64 + effective_stride),
+          probed_stride,
+          DEFAULT_DIR_INIT_BYTES.max(SUPERBLOCK_GUARD_SIZE as u64 + probed_stride),
         )
         .await
         .map_err(map_vol_err)?;
-        hio_write(seg_dir.join("stride.u64"), &effective_stride.to_le_bytes())
-          .await
-          .map_err(map_io)?;
-        (VolBackend::Dir(dir_vol), None)
+        (VolBackend::Dir(dir_vol), None, probed_stride)
       }
     };
-    Self::open_with_vol_and_seg_inner(cfg, vol, effective_stride, raw_path_for_bind.as_deref())
-      .await
+    Self::open_with_vol_and_seg_inner(
+      cfg,
+      vol,
+      effective_stride,
+      raw_path_for_bind.as_deref(),
+      expected_cluster_uuid,
+    )
+    .await
   }
 
   /// Shrinks backing storage to `target_bytes`, evacuating live tail records and reclaiming space.

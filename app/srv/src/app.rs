@@ -37,7 +37,8 @@ pub struct Configured(DaemonCfg);
 
 /// Default compile-time [`ServerModuleSet`] pre-populated with enabled non-PG protocol services.
 #[cfg(all(feature = "dns", feature = "mail_send"))]
-pub type DefaultModuleSet = ModuleChain<ModuleChain<EmptyModule, DnsServerModule>, MailServerModule>;
+pub type DefaultModuleSet =
+  ModuleChain<ModuleChain<EmptyModule, DnsServerModule>, MailServerModule>;
 /// Default compile-time [`ServerModuleSet`] pre-populated with DNS when only `dns` is enabled.
 #[cfg(all(feature = "dns", not(feature = "mail_send")))]
 pub type DefaultModuleSet = ModuleChain<EmptyModule, DnsServerModule>;

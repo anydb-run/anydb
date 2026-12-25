@@ -1,4 +1,9 @@
-#![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus", feature = "role-compact"))]
+#![cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-compact"
+))]
 
 use core::{cell::Cell, future::Future, time::Duration};
 use std::{
@@ -14,9 +19,14 @@ use std::{
 };
 
 use anydb_kv_rpc::{KvGetReq, KvGetResp, M_GET, SVC_KV};
-use anydb_kv_shard::lease_rpc::{LeaseRevokeReq, LeaseRpcResp, LeaseViewReq, M_LEASE_REVOKE, M_LEASE_VIEW, SVC_LEASE, WireLeaseView};
+use anydb_kv_shard::lease_rpc::{
+  LeaseRevokeReq, LeaseRpcResp, LeaseViewReq, M_LEASE_REVOKE, M_LEASE_VIEW, SVC_LEASE,
+  WireLeaseView,
+};
 use anydb_net::Shutdown;
-use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{
+  KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
+};
 use anydb_spi_type::{EngineId, NodeId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
@@ -25,7 +35,10 @@ use anydb_srv::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv, boot_node_kv_with_mesh},
-    node_topo::{M_SHARD_ACQUIRE, M_SHARD_DRAIN, NodeShardCtrlCmd, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq},
+    node_topo::{
+      M_SHARD_ACQUIRE, M_SHARD_DRAIN, NodeShardCtrlCmd, SVC_TOPO, ShardCtrlReq, ShardCtrlResp,
+      ShardDrainReq,
+    },
     node_witness::boot_node_witness_with_relay,
     run_generic_topology_until_unpinned,
   },
@@ -46,7 +59,9 @@ fn unique_dir(tag: &str) -> PathBuf {
     c.set(n);
     n
   });
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb-kv-{tag}-{}-{nonce}-{seq}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
@@ -94,32 +109,60 @@ fn base_cfg(dir: &Path) -> DaemonCfg {
   cfg
 }
 
-fn witness_cfg(id: u32, dir: &Path, peer_base: SocketAddr, peers: Vec<(u32, SocketAddr)>, learner: bool, shard_count: u32) -> DaemonCfg {
+fn witness_cfg(
+  id: u32,
+  dir: &Path,
+  peer_base: SocketAddr,
+  peers: Vec<(u32, SocketAddr)>,
+  learner: bool,
+  shard_count: u32,
+) -> DaemonCfg {
   let mut c = base_cfg(dir);
-  c.engine.node_id = Some(id); c.admin_listen = free_tcp_addr();
+  c.engine.node_id = Some(id);
+  c.admin_listen = free_tcp_addr();
   c.node.enabled_role_li = vec![NodeRole::Consensus];
-  c.node.peer_listen = Some(peer_base); c.node.consensus_peer_li = peers; c.node.consensus_learner = learner;
+  c.node.peer_listen = Some(peer_base);
+  c.node.consensus_peer_li = peers;
+  c.node.consensus_learner = learner;
   c.node.shard_count = Some(shard_count);
   c
 }
 
-struct DataNodeSpec { witness_peers: Vec<(u32, SocketAddr)>, kv_seeds: Vec<SocketAddr>, obj_peers: Vec<SocketAddr>, shard_count: u32, uds_path: Option<PathBuf> }
+struct DataNodeSpec {
+  witness_peers: Vec<(u32, SocketAddr)>,
+  kv_seeds: Vec<SocketAddr>,
+  obj_peers: Vec<SocketAddr>,
+  shard_count: u32,
+  uds_path: Option<PathBuf>,
+}
 
 fn data_cfg(id: u32, dir: &Path, peer_base: SocketAddr, spec: DataNodeSpec) -> DaemonCfg {
   let mut c = base_cfg(dir);
-  c.engine.node_id = Some(id); c.admin_listen = free_tcp_addr(); c.admin_uds = spec.uds_path;
-  c.node.enabled_role_li = if spec.obj_peers.is_empty() { vec![NodeRole::Obj, NodeRole::Kv] } else { vec![NodeRole::Kv] };
-  c.node.peer_listen = Some(peer_base); c.node.consensus_peer_li = spec.witness_peers;
-  c.node.kv_peer_li = spec.kv_seeds; c.node.obj_peer_li = spec.obj_peers;
-  c.node.shard_count = Some(spec.shard_count); c.node.init_shard_li = None;
+  c.engine.node_id = Some(id);
+  c.admin_listen = free_tcp_addr();
+  c.admin_uds = spec.uds_path;
+  c.node.enabled_role_li = if spec.obj_peers.is_empty() {
+    vec![NodeRole::Obj, NodeRole::Kv]
+  } else {
+    vec![NodeRole::Kv]
+  };
+  c.node.peer_listen = Some(peer_base);
+  c.node.consensus_peer_li = spec.witness_peers;
+  c.node.kv_peer_li = spec.kv_seeds;
+  c.node.obj_peer_li = spec.obj_peers;
+  c.node.shard_count = Some(spec.shard_count);
+  c.node.init_shard_li = None;
   c
 }
 
 fn compact_cfg(dir: &Path, kv_peers: Vec<SocketAddr>, obj_peers: Vec<SocketAddr>) -> DaemonCfg {
   let mut c = base_cfg(dir);
-  c.engine.node_id = Some(99); c.engine.data_dir = None; c.admin_listen = free_tcp_addr();
+  c.engine.node_id = Some(99);
+  c.engine.data_dir = None;
+  c.admin_listen = free_tcp_addr();
   c.node.enabled_role_li = vec![NodeRole::Compact];
-  c.node.kv_peer_li = kv_peers; c.node.obj_peer_li = obj_peers;
+  c.node.kv_peer_li = kv_peers;
+  c.node.obj_peer_li = obj_peers;
   c
 }
 
@@ -154,22 +197,33 @@ fn wait_http_200(addr: SocketAddr, path: &str) -> String {
   panic!("timed out waiting for HTTP 200 on {addr}{path}: {last}")
 }
 
-fn wait_healthz(addr: SocketAddr) { let _ = wait_http_200(addr, "/healthz"); }
+fn wait_healthz(addr: SocketAddr) {
+  let _ = wait_http_200(addr, "/healthz");
+}
 
 fn send_uds_init(sock: &Path) {
   let mut conn = None;
   for _ in 0..200 {
-    if let Ok(s) = StdUnixStream::connect(sock) { conn = Some(s); break; }
+    if let Ok(s) = StdUnixStream::connect(sock) {
+      conn = Some(s);
+      break;
+    }
     std_sleep(Duration::from_millis(50));
   }
   let stream = conn.expect("connect admin UDS");
-  stream.set_read_timeout(Some(Duration::from_secs(12))).expect("timeout");
+  stream
+    .set_read_timeout(Some(Duration::from_secs(12)))
+    .expect("timeout");
   let mut writer = stream.try_clone().expect("clone uds");
   let mut reader = BufReader::new(stream);
   let mut challenge = String::new();
   reader.read_line(&mut challenge).expect("read challenge");
   let _parsed: AdminUdsChallenge = sonic_rs::from_str(challenge.trim()).expect("challenge json");
-  let req = AdminUdsRequest::Init { admin_user: String::from("admin"), password: String::from("TestPassw0rd!"), engine_mask: u64::MAX };
+  let req = AdminUdsRequest::Init {
+    admin_user: String::from("admin"),
+    password: String::from("TestPassw0rd!"),
+    engine_mask: u64::MAX,
+  };
   let mut line = sonic_rs::to_string(&req).expect("encode init");
   line.push('\n');
   writer.write_all(line.as_bytes()).expect("write init");
@@ -186,21 +240,47 @@ where
   Fut: Future<Output = T>,
 {
   hio::Runtime::new().expect("rt rpc").block_on(async {
-    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 12))).expect("ep");
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+      PlainCfg::new(DcidRoute::new(0, 12)),
+    )
+    .expect("ep");
     f(RpcClient::new(ep.connect(addr).await.expect("connect rpc"))).await
   })
 }
 
-fn shard_ctrl_rpc<Req: serde::Serialize>(target_kv: SocketAddr, method_id: u32, req: &Req) -> ShardCtrlResp {
+fn shard_ctrl_rpc<Req: serde::Serialize>(
+  target_kv: SocketAddr,
+  method_id: u32,
+  req: &Req,
+) -> ShardCtrlResp {
   rpc_connect_block(target_kv, |rpc| async move {
     let raw = sonic_rs::to_vec(req).expect("encode ctrl req");
-    let resp_raw: Vec<u8> = rpc.unary_with_opts(SVC_TOPO, method_id, &raw, CallOpts::default().with_timeout(Duration::from_secs(5))).await.expect("shard ctrl rpc");
+    let resp_raw: Vec<u8> = rpc
+      .unary_with_opts(
+        SVC_TOPO,
+        method_id,
+        &raw,
+        CallOpts::default().with_timeout(Duration::from_secs(12)),
+      )
+      .await
+      .expect("shard ctrl rpc");
     sonic_rs::from_slice(&resp_raw).expect("decode ctrl resp")
   })
 }
 
 async fn view_lease(rpc: &RpcClient<hio::PlatDriver>, shard: u64) -> Option<WireLeaseView> {
-  match rpc.unary_with_opts(SVC_LEASE, M_LEASE_VIEW, &LeaseViewReq { shard, sync: true }, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("view rpc") {
+  match rpc
+    .unary_with_opts(
+      SVC_LEASE,
+      M_LEASE_VIEW,
+      &LeaseViewReq { shard, sync: true },
+      CallOpts::default().with_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .expect("view rpc")
+  {
     LeaseRpcResp::View(v) => v,
     other => panic!("unexpected lease view resp: {other:?}"),
   }
@@ -208,13 +288,24 @@ async fn view_lease(rpc: &RpcClient<hio::PlatDriver>, shard: u64) -> Option<Wire
 
 #[test]
 fn if145_pure_witness_quorum_blocks_and_recovers_without_data_membership() {
-  let (dw1, dw2, dw3) = (unique_dir("145_w1"), unique_dir("145_w2"), unique_dir("145_w3"));
+  let (dw1, dw2, dw3) = (
+    unique_dir("145_w1"),
+    unique_dir("145_w2"),
+    unique_dir("145_w3"),
+  );
   let (dd1, dd2, dd3, dc) = (
-    unique_dir("145_d10"), unique_dir("145_d11"), unique_dir("145_d12"), unique_dir("145_cli"),
+    unique_dir("145_d10"),
+    unique_dir("145_d11"),
+    unique_dir("145_d12"),
+    unique_dir("145_cli"),
   );
   let (pw1, pw2, pw3) = (free_peer_block(), free_peer_block(), free_peer_block());
   let (pd1, pd2, pd3) = (free_peer_block(), free_peer_block(), free_peer_block());
-  let (w1, w2, w3) = (peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2));
+  let (w1, w2, w3) = (
+    peer_offset(pw1, 2),
+    peer_offset(pw2, 2),
+    peer_offset(pw3, 2),
+  );
   let w_peers = vec![(1, w1), (2, w2), (3, w3)];
 
   let cw1 = witness_cfg(1, &dw1, pw1, w_peers.clone(), false, 16);
@@ -225,37 +316,88 @@ fn if145_pure_witness_quorum_blocks_and_recovers_without_data_membership() {
 
   let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
     (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
-  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
-  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
+  let hw2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx))
+    .unwrap();
+  let hw3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
+    .unwrap();
   for a in [aw1, aw2, aw3] {
     let st = wait_http_200(a, "/api/v1/witness/status");
-    assert!(st.contains("\"member_li\":[1,2,3]"), "unexpected initial witness members: {st}");
+    assert!(
+      st.contains("\"member_li\":[1,2,3]"),
+      "unexpected initial witness members: {st}"
+    );
   }
 
   // Boot 2 pure OBJ+KV nodes pointing at the 3 witness replicas (no local Consensus role).
   let uds1 = unique_dir("145_uds").join("admin.sock");
-  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec { witness_peers: w_peers.clone(), kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 16, uds_path: Some(uds1.clone()) });
-  let cd2 = data_cfg(11, &dd2, pd2, DataNodeSpec { witness_peers: w_peers.clone(), kv_seeds: vec![w1, pd1], obj_peers: vec![peer_offset(pd1, 1)], shard_count: 16, uds_path: None });
+  let cd1 = data_cfg(
+    10,
+    &dd1,
+    pd1,
+    DataNodeSpec {
+      witness_peers: w_peers.clone(),
+      kv_seeds: vec![w1, w2],
+      obj_peers: Vec::new(),
+      shard_count: 16,
+      uds_path: Some(uds1.clone()),
+    },
+  );
+  let cd2 = data_cfg(
+    11,
+    &dd2,
+    pd2,
+    DataNodeSpec {
+      witness_peers: w_peers.clone(),
+      kv_seeds: vec![w1, pd1],
+      obj_peers: vec![peer_offset(pd1, 1)],
+      shard_count: 16,
+      uds_path: None,
+    },
+  );
   let (ad1, ad2) = (cd1.admin_listen, cd2.admin_listen);
   let ((sd1_tx, sd1_rx), (sd2_tx, sd2_rx)) = (mpmc::null_async(), mpmc::null_async());
-  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  let hd1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx))
+    .unwrap();
   send_uds_init(&uds1);
   wait_healthz(ad1);
-  let hd2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx)).unwrap();
+  let hd2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx))
+    .unwrap();
   wait_healthz(ad2);
 
   // Witness voter list must remain purely [1,2,3] even after DATA nodes join.
   let st_w1 = wait_http_200(aw1, "/api/v1/witness/status");
-  assert!(st_w1.contains("\"member_li\":[1,2,3]"), "data nodes polluted witness member_li: {st_w1}");
+  assert!(
+    st_w1.contains("\"member_li\":[1,2,3]"),
+    "data nodes polluted witness member_li: {st_w1}"
+  );
 
   // Replace DATA node 11 with DATA node 12; witness membership must remain [1,2,3].
   drop(sd2_tx);
   hd2.join().unwrap().unwrap();
-  let cd3 = data_cfg(12, &dd3, pd3, DataNodeSpec { witness_peers: w_peers, kv_seeds: vec![w1, pd1], obj_peers: vec![peer_offset(pd1, 1)], shard_count: 16, uds_path: None });
+  let cd3 = data_cfg(
+    12,
+    &dd3,
+    pd3,
+    DataNodeSpec {
+      witness_peers: w_peers,
+      kv_seeds: vec![w1, pd1],
+      obj_peers: vec![peer_offset(pd1, 1)],
+      shard_count: 16,
+      uds_path: None,
+    },
+  );
   let ad3 = cd3.admin_listen;
   let (sd3_tx, sd3_rx) = mpmc::null_async();
-  let hd3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd3, sd3_rx)).unwrap();
+  let hd3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd3, sd3_rx))
+    .unwrap();
   wait_healthz(ad3);
   let st_after_data_replace = wait_http_200(aw1, "/api/v1/witness/status");
   assert!(
@@ -265,93 +407,193 @@ fn if145_pure_witness_quorum_blocks_and_recovers_without_data_membership() {
 
   // Verify KV R/W via Compact client, then P0-2 stop 1/3 witnesses (`w1`): leases must keep renewing >1 TTL & R/W stays live.
   let cli_cfg = compact_cfg(&dc, vec![pd1, pd3], vec![peer_offset(pd1, 1)]);
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
   let written_shard = hio::Runtime::new().expect("rt cli").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop).await.expect("cli kv");
+    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop)
+      .await
+      .expect("cli kv");
     let kv = kv_opt.expect("kv");
-    let _ = kv.get(b"if145-k0", None, None).await.expect("lazy acquire via get under 3 witnesses");
+    let _ = kv
+      .get(b"if145-k0", None, None)
+      .await
+      .expect("lazy acquire via get under 3 witnesses");
     let mut fence = Err(KvErr::Unavailable(Box::from("pending")));
     for _ in 0..30 {
       fence = kv.shard_fence(b"if145-k0");
-      if fence.is_ok() { break; }
+      if fence.is_ok() {
+        break;
+      }
       sleep(Duration::from_millis(50)).await;
     }
     let f = [fence.expect("fence")];
-    kv.write_batch(&f, &[WriteItem { key: b"if145-k0".to_vec(), op: WriteOp::Put(b"ok".to_vec()), cond: WriteCond::None }], None)
-      .await.expect("put under 3 witnesses");
-    assert_eq!(kv.get(b"if145-k0", None, None).await.expect("get"), Some(b"ok".to_vec()));
+    kv.write_batch(
+      &f,
+      &[WriteItem {
+        key: b"if145-k0".to_vec(),
+        op: WriteOp::Put(b"ok".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .expect("put under 3 witnesses");
+    assert_eq!(
+      kv.get(b"if145-k0", None, None).await.expect("get"),
+      Some(b"ok".to_vec())
+    );
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
     f[0].shard.0
   });
 
   // Stop witness 1 (primary connected peer): 2/3 witnesses remain; renewals & R/W must stay uninterrupted across >1 TTL.
-  let seq_before_w1_stop = rpc_connect_block(w2, |rpc| async move { view_lease(&rpc, written_shard).await.expect("pre view").seq });
+  let seq_before_w1_stop = rpc_connect_block(w2, |rpc| async move {
+    view_lease(&rpc, written_shard).await.expect("pre view").seq
+  });
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
   let mut v_after = None;
   for _ in 0..75 {
-    v_after = rpc_connect_block(w2, |rpc| async move { view_lease(&rpc, written_shard).await });
+    v_after = rpc_connect_block(
+      w2,
+      |rpc| async move { view_lease(&rpc, written_shard).await },
+    );
     if v_after.as_ref().is_some_and(|v| v.seq > seq_before_w1_stop) {
       break;
     }
     std_sleep(Duration::from_millis(200));
   }
   let seq_after_w1_stop = v_after.as_ref().map_or(0, |v| v.seq);
-  assert!(seq_after_w1_stop > seq_before_w1_stop, "P0-2: renew must failover across 2/3 witnesses: {seq_before_w1_stop} -> {v_after:?}");
+  assert!(
+    seq_after_w1_stop > seq_before_w1_stop,
+    "P0-2: renew must failover across 2/3 witnesses: {seq_before_w1_stop} -> {v_after:?}"
+  );
   hio::Runtime::new().expect("rt p02").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 94, 0, None, &stop).await.expect("cli p02");
+    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 94, 0, None, &stop)
+      .await
+      .expect("cli p02");
     let kv = kv_opt.expect("kv");
-    let f = [kv.shard_fence(b"if145-k0").expect("fence under 2/3 witnesses")];
-    kv.write_batch(&f, &[WriteItem { key: b"if145-k0".to_vec(), op: WriteOp::Put(b"ok-failover".to_vec()), cond: WriteCond::None }], None)
-      .await.expect("P0-2 write under 2/3 witnesses");
-    assert_eq!(kv.get(b"if145-k0", None, None).await.expect("get"), Some(b"ok-failover".to_vec()));
+    let f = [kv
+      .shard_fence(b"if145-k0")
+      .expect("fence under 2/3 witnesses")];
+    kv.write_batch(
+      &f,
+      &[WriteItem {
+        key: b"if145-k0".to_vec(),
+        op: WriteOp::Put(b"ok-failover".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .expect("P0-2 write under 2/3 witnesses");
+    assert_eq!(
+      kv.get(b"if145-k0", None, None).await.expect("get"),
+      Some(b"ok-failover".to_vec())
+    );
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
   });
 
   // Find an unacquired shard, then kill witness 3 (1/3 left): acquiring fresh shard must fail; recover w3 -> succeeds.
   let fresh_shard = rpc_connect_block(w2, |rpc| async move {
     let mut chosen = None;
     for sid in 0..16_u64 {
-      if view_lease(&rpc, sid).await.is_none() { chosen = Some(sid); break; }
+      if view_lease(&rpc, sid).await.is_none() {
+        chosen = Some(sid);
+        break;
+      }
     }
     chosen.expect("at least one unacquired shard before quorum drop")
   });
   drop(sw3_tx);
   hw3.join().unwrap().unwrap();
-  let acq_no_quorum = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: fresh_shard });
-  assert!(!acq_no_quorum.ok, "acquire with only 1/3 witness must fail without split-brain: {acq_no_quorum:?}");
+  let acq_no_quorum = shard_ctrl_rpc(
+    pd1,
+    M_SHARD_ACQUIRE,
+    &ShardCtrlReq {
+      shard_id: fresh_shard,
+    },
+  );
+  assert!(
+    !acq_no_quorum.ok,
+    "acquire with only 1/3 witness must fail without split-brain: {acq_no_quorum:?}"
+  );
 
   let (sw3b_tx, sw3b_rx) = mpmc::null_async();
-  let hw3b = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3_restart, sw3b_rx)).unwrap();
+  let hw3b = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3_restart, sw3b_rx))
+    .unwrap();
   wait_http_200(aw3, "/api/v1/witness/status");
-  let mut acq_recovered = ShardCtrlResp { ok: false, epoch: 0, err: String::new() };
+  let mut acq_recovered = ShardCtrlResp {
+    ok: false,
+    epoch: 0,
+    err: String::new(),
+  };
   for _ in 0..40 {
-    let resp = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: fresh_shard });
-    if resp.ok { acq_recovered = resp; break; }
+    let resp = shard_ctrl_rpc(
+      pd1,
+      M_SHARD_ACQUIRE,
+      &ShardCtrlReq {
+        shard_id: fresh_shard,
+      },
+    );
+    if resp.ok {
+      acq_recovered = resp;
+      break;
+    }
     std_sleep(Duration::from_millis(100));
   }
-  assert!(acq_recovered.ok, "acquire must recover once 2/3 witness quorum is back: {acq_recovered:?}");
+  assert!(
+    acq_recovered.ok,
+    "acquire must recover once 2/3 witness quorum is back: {acq_recovered:?}"
+  );
 
-  drop(sd1_tx); drop(sd3_tx); drop(sw2_tx); drop(sw3b_tx);
-  hd1.join().unwrap().unwrap(); hd3.join().unwrap().unwrap();
-  hw2.join().unwrap().unwrap(); hw3b.join().unwrap().unwrap();
-  for d in [dw1, dw2, dw3, dd1, dd2, dd3, dc] { let _ = fs::remove_dir_all(d); }
+  drop(sd1_tx);
+  drop(sd3_tx);
+  drop(sw2_tx);
+  drop(sw3b_tx);
+  hd1.join().unwrap().unwrap();
+  hd3.join().unwrap().unwrap();
+  hw2.join().unwrap().unwrap();
+  hw3b.join().unwrap().unwrap();
+  for d in [dw1, dw2, dw3, dd1, dd2, dd3, dc] {
+    let _ = fs::remove_dir_all(d);
+  }
 }
 
 #[test]
 fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
   let (dw1, dw2, dw3, dw4) = (
-    unique_dir("146_w1"), unique_dir("146_w2"), unique_dir("146_w3"), unique_dir("146_w4"),
+    unique_dir("146_w1"),
+    unique_dir("146_w2"),
+    unique_dir("146_w3"),
+    unique_dir("146_w4"),
   );
-  let (dd1, dd2, dc) = (unique_dir("146_d10"), unique_dir("146_d11"), unique_dir("146_cli"));
-  let (pw1, pw2, pw3, pw4) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
+  let (dd1, dd2, dc) = (
+    unique_dir("146_d10"),
+    unique_dir("146_d11"),
+    unique_dir("146_cli"),
+  );
+  let (pw1, pw2, pw3, pw4) = (
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+  );
   let (pd1, pd2) = (free_peer_block(), free_peer_block());
   let (w1, w2, w3, w4) = (
-    peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2), peer_offset(pw4, 2),
+    peer_offset(pw1, 2),
+    peer_offset(pw2, 2),
+    peer_offset(pw3, 2),
+    peer_offset(pw4, 2),
   );
   let w_peers = vec![(1, w1), (2, w2), (3, w3)];
 
@@ -359,33 +601,76 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
   let cw2 = witness_cfg(2, &dw2, pw2, w_peers.clone(), false, 16);
   let cw3 = witness_cfg(3, &dw3, pw3, w_peers.clone(), false, 16);
   let cw4 = witness_cfg(4, &dw4, pw4, w_peers.clone(), true, 16);
-  let (aw1, aw2, aw3, aw4) = (cw1.admin_listen, cw2.admin_listen, cw3.admin_listen, cw4.admin_listen);
+  let (aw1, aw2, aw3, aw4) = (
+    cw1.admin_listen,
+    cw2.admin_listen,
+    cw3.admin_listen,
+    cw4.admin_listen,
+  );
 
   let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx), (sw4_tx, sw4_rx)) = (
-    mpmc::null_async(), mpmc::null_async(), mpmc::null_async(), mpmc::null_async(),
+    mpmc::null_async(),
+    mpmc::null_async(),
+    mpmc::null_async(),
+    mpmc::null_async(),
   );
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
-  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
-  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
-  let hw4 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw4, sw4_rx)).unwrap();
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
+  let hw2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx))
+    .unwrap();
+  let hw3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
+    .unwrap();
+  let hw4 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw4, sw4_rx))
+    .unwrap();
   for a in [aw1, aw2, aw3, aw4] {
     let _ = wait_http_200(a, "/api/v1/witness/status");
   }
 
   let uds1 = unique_dir("146_uds").join("admin.sock");
-  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec { witness_peers: w_peers.clone(), kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 16, uds_path: Some(uds1.clone()) });
-  let cd2 = data_cfg(11, &dd2, pd2, DataNodeSpec { witness_peers: w_peers, kv_seeds: vec![w1, pd1], obj_peers: vec![peer_offset(pd1, 1)], shard_count: 16, uds_path: None });
+  let cd1 = data_cfg(
+    10,
+    &dd1,
+    pd1,
+    DataNodeSpec {
+      witness_peers: w_peers.clone(),
+      kv_seeds: vec![w1, w2],
+      obj_peers: Vec::new(),
+      shard_count: 16,
+      uds_path: Some(uds1.clone()),
+    },
+  );
+  let cd2 = data_cfg(
+    11,
+    &dd2,
+    pd2,
+    DataNodeSpec {
+      witness_peers: w_peers,
+      kv_seeds: vec![w1, pd1],
+      obj_peers: vec![peer_offset(pd1, 1)],
+      shard_count: 16,
+      uds_path: None,
+    },
+  );
   let cd2_restart = cd2.clone();
   let (ad1, ad2) = (cd1.admin_listen, cd2.admin_listen);
   let ((sd1_tx, sd1_rx), (sd2_tx, sd2_rx)) = (mpmc::null_async(), mpmc::null_async());
-  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
-  let hd2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx)).unwrap();
+  let hd1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx))
+    .unwrap();
+  let hd2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx))
+    .unwrap();
 
   // Wait until both DATA nodes 10 and 11 have announced readiness to witness w1, then warm all 16 shards via routed gets.
   for _ in 0..100 {
     let chk_dir = unique_dir("146_chk");
     let chk_cfg = compact_cfg(&chk_dir, vec![w1], vec![peer_offset(pd1, 1)]);
-    let chk_roles = validate_node_roles(&chk_cfg, CompiledRoleMask::current(), &[]).expect("chk roles");
+    let chk_roles =
+      validate_node_roles(&chk_cfg, CompiledRoleMask::current(), &[]).expect("chk roles");
     let ready = hio::Runtime::new().expect("rt 146 chk").block_on(async {
       let stop = Shutdown::new();
       if let Ok((Some(kv), hs)) = boot_node_kv(&chk_cfg, chk_roles, 96, 0, None, &stop).await {
@@ -397,32 +682,48 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
           {
             seen_nodes.insert(f.owner);
           }
-          if seen_nodes.len() >= 2 { break; }
+          if seen_nodes.len() >= 2 {
+            break;
+          }
         }
         stop.trigger();
-        for h in hs { let _ = h.await; }
+        for h in hs {
+          let _ = h.await;
+        }
         seen_nodes.len() >= 2
       } else {
         false
       }
     });
     let _ = fs::remove_dir_all(&chk_dir);
-    if ready { break; }
+    if ready {
+      break;
+    }
     std_sleep(Duration::from_millis(50));
   }
 
-  let cli_cfg = compact_cfg(&dc, vec![pd1, pd2], vec![peer_offset(pd1, 1), peer_offset(pd2, 1)]);
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  let cli_cfg = compact_cfg(
+    &dc,
+    vec![pd1, pd2],
+    vec![peer_offset(pd1, 1), peer_offset(pd2, 1)],
+  );
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
   let shard_owners = hio::Runtime::new().expect("rt 146").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop).await.expect("cli kv");
+    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop)
+      .await
+      .expect("cli kv");
     let kv = kv_opt.expect("kv");
 
     // Pick 16 representative keys covering all virtual shards 0..16 with zero NotHeld.
     let mut keys_by_shard: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for i in 0..512_u32 {
       let k = format!("if146-shard-probe-{i}").into_bytes();
-      let _ = kv.get(&k, None, None).await.expect("IF146: routed get must succeed with 0 NotHeld");
+      let _ = kv
+        .get(&k, None, None)
+        .await
+        .expect("IF146: routed get must succeed with 0 NotHeld");
       for _ in 0..20 {
         if let Ok(f) = kv.shard_fence(&k) {
           keys_by_shard.entry(f.shard.0).or_insert(k);
@@ -430,11 +731,19 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
         }
         sleep(Duration::from_millis(20)).await;
       }
-      if keys_by_shard.len() == 16 { break; }
+      if keys_by_shard.len() == 16 {
+        break;
+      }
     }
-    assert_eq!(keys_by_shard.len(), 16, "must find keys for all 16 virtual shards");
+    assert_eq!(
+      keys_by_shard.len(),
+      16,
+      "must find keys for all 16 virtual shards"
+    );
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
     keys_by_shard
   });
 
@@ -442,12 +751,18 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
   wait_healthz(ad1);
   wait_healthz(ad2);
   let dc_rw = unique_dir("146_cli_rw");
-  let rw_cfg = compact_cfg(&dc_rw, vec![pd1, pd2], vec![peer_offset(pd1, 1), peer_offset(pd2, 1)]);
+  let rw_cfg = compact_cfg(
+    &dc_rw,
+    vec![pd1, pd2],
+    vec![peer_offset(pd1, 1), peer_offset(pd2, 1)],
+  );
   let rw_roles = validate_node_roles(&rw_cfg, CompiledRoleMask::current(), &[]).expect("rw roles");
   let shard_owners = hio::Runtime::new().expect("rt 146 rw").block_on(async {
     let keys_by_shard = shard_owners;
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&rw_cfg, rw_roles, 95, 0, None, &stop).await.expect("rw kv");
+    let (kv_opt, hs) = boot_node_kv(&rw_cfg, rw_roles, 95, 0, None, &stop)
+      .await
+      .expect("rw kv");
     let kv = kv_opt.expect("kv");
 
     let mut owners_before: BTreeMap<u64, NodeId> = BTreeMap::new();
@@ -456,29 +771,56 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
       for _ in 0..30 {
         let f = [kv.shard_fence(k).expect("fence")];
         let val = format!("val-{sid}").into_bytes();
-        match kv.write_batch(&f, &[WriteItem { key: k.clone(), op: WriteOp::Put(val.clone()), cond: WriteCond::None }], None).await {
+        match kv
+          .write_batch(
+            &f,
+            &[WriteItem {
+              key: k.clone(),
+              op: WriteOp::Put(val.clone()),
+              cond: WriteCond::None,
+            }],
+            None,
+          )
+          .await
+        {
           Ok(_) => {
             assert_eq!(kv.get(k, None, None).await.expect("get"), Some(val));
             owners_before.insert(sid, f[0].owner);
             last_err = None;
             break;
           }
-          Err(err) => { last_err = Some(err); sleep(Duration::from_millis(100)).await; }
+          Err(err) => {
+            last_err = Some(err);
+            sleep(Duration::from_millis(100)).await;
+          }
         }
       }
       assert!(last_err.is_none(), "shard {sid} write failed: {last_err:?}");
     }
 
     // Reconfigure witnesses from [1,2,3] -> [1,2,4]: DATA shard ownership must stay 100% identical.
-    let add_resp = http_post_json(aw1, "/api/v1/witness/add-candidate", &format!("{{\"node_id\":4,\"addr\":\"{w4}\"}}"));
+    let add_resp = http_post_json(
+      aw1,
+      "/api/v1/witness/add-candidate",
+      &format!("{{\"node_id\":4,\"addr\":\"{w4}\"}}"),
+    );
     assert!(add_resp.starts_with("HTTP/1.1 200"), "{add_resp}");
-    let reconf_resp = http_post_json(aw1, "/api/v1/witness/begin-reconfig", &format!("{{\"voters\":[1,2,4],\"candidates\":[{{\"node_id\":4,\"addr\":\"{w4}\"}}]}}"));
+    let reconf_resp = http_post_json(
+      aw1,
+      "/api/v1/witness/begin-reconfig",
+      &format!("{{\"voters\":[1,2,4],\"candidates\":[{{\"node_id\":4,\"addr\":\"{w4}\"}}]}}"),
+    );
     assert!(reconf_resp.starts_with("HTTP/1.1 200"), "{reconf_resp}");
     let mut reconf_status = String::new();
     for _ in 0..300 {
       let mut settled = true;
       for adm in [aw1, aw2, aw4] {
-        let Ok(s) = http_req(adm, &format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {adm}\r\nConnection: close\r\n\r\n")) else {
+        let Ok(s) = http_req(
+          adm,
+          &format!(
+            "GET /api/v1/witness/status HTTP/1.1\r\nHost: {adm}\r\nConnection: close\r\n\r\n"
+          ),
+        ) else {
           settled = false;
           break;
         };
@@ -495,44 +837,115 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
       }
       sleep(Duration::from_millis(50)).await;
     }
-    assert!(reconf_status.contains("\"member_li\":[1,2,4]"), "witness reconfig must settle on [1,2,4] without DATA nodes: {reconf_status}");
-    // Allow Finalize config slot to persist past durable_next_commit_slot across all witnesses.
-    sleep(Duration::from_millis(150)).await;
+    assert!(
+      reconf_status.contains("\"member_li\":[1,2,4]"),
+      "witness reconfig must settle on [1,2,4] without DATA nodes: {reconf_status}"
+    );
 
     for (&sid, k) in &keys_by_shard {
       let f = kv.shard_fence(k).expect("fence after witness reconfig");
-      assert_eq!(owners_before.get(&sid), Some(&f.owner), "witness reconfig altered shard {sid} owner");
-      assert_eq!(kv.get(k, None, None).await.expect("get after reconfig"), Some(format!("val-{sid}").into_bytes()));
+      assert_eq!(
+        owners_before.get(&sid),
+        Some(&f.owner),
+        "witness reconfig altered shard {sid} owner"
+      );
+      assert_eq!(
+        kv.get(k, None, None).await.expect("get after reconfig"),
+        Some(format!("val-{sid}").into_bytes())
+      );
     }
 
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
     (owners_before, keys_by_shard)
   });
 
   // IF158 fenced drain + IF146 replay rejection & restarted old node must not reclaim drained shard.
   let (owners_before, keys_by_shard) = shard_owners;
-  let (&drain_sid, _) = owners_before.iter().find(|&(_, &o)| o == NodeId(11)).expect("node 11 owns shard");
+  let (&drain_sid, _) = owners_before
+    .iter()
+    .find(|&(_, &o)| o == NodeId(11))
+    .expect("node 11 owns shard");
   let k_drain = &keys_by_shard[&drain_sid];
-  let stale_drain = shard_ctrl_rpc(pd2, M_SHARD_DRAIN, &ShardDrainReq { shard_id: drain_sid, expected_owner: Some(11), expected_epoch: Some(999_999) });
-  assert!(!stale_drain.ok, "drain with wrong expected_epoch must fail: {stale_drain:?}");
-  let wrong_owner = shard_ctrl_rpc(pd2, M_SHARD_DRAIN, &ShardDrainReq { shard_id: drain_sid, expected_owner: Some(10), expected_epoch: None });
-  assert!(!wrong_owner.ok, "drain with wrong expected_owner must fail: {wrong_owner:?}");
-  let ok_drain = shard_ctrl_rpc(pd2, M_SHARD_DRAIN, &ShardDrainReq { shard_id: drain_sid, expected_owner: Some(11), expected_epoch: None });
-  assert!(ok_drain.ok, "drain with matching owner must succeed: {ok_drain:?}");
-  let replay_req = KvGetReq { shard_id: drain_sid, epoch: Some(ok_drain.epoch), key: k_drain.clone() };
+  let stale_drain = shard_ctrl_rpc(
+    pd2,
+    M_SHARD_DRAIN,
+    &ShardDrainReq {
+      shard_id: drain_sid,
+      expected_owner: Some(11),
+      expected_epoch: Some(999_999),
+    },
+  );
+  assert!(
+    !stale_drain.ok,
+    "drain with wrong expected_epoch must fail: {stale_drain:?}"
+  );
+  let wrong_owner = shard_ctrl_rpc(
+    pd2,
+    M_SHARD_DRAIN,
+    &ShardDrainReq {
+      shard_id: drain_sid,
+      expected_owner: Some(10),
+      expected_epoch: None,
+    },
+  );
+  assert!(
+    !wrong_owner.ok,
+    "drain with wrong expected_owner must fail: {wrong_owner:?}"
+  );
+  let ok_drain = shard_ctrl_rpc(
+    pd2,
+    M_SHARD_DRAIN,
+    &ShardDrainReq {
+      shard_id: drain_sid,
+      expected_owner: Some(11),
+      expected_epoch: None,
+    },
+  );
+  assert!(
+    ok_drain.ok,
+    "drain with matching owner must succeed: {ok_drain:?}"
+  );
+  let replay_req = KvGetReq {
+    shard_id: drain_sid,
+    epoch: Some(ok_drain.epoch),
+    key: k_drain.clone(),
+  };
   let replay_old = rpc_connect_block(pd2, |rpc| async move {
-    rpc.unary_with_opts::<_, KvGetResp>(SVC_KV, M_GET, &replay_req, CallOpts::default().with_timeout(Duration::from_secs(3))).await
+    rpc
+      .unary_with_opts::<_, KvGetResp>(
+        SVC_KV,
+        M_GET,
+        &replay_req,
+        CallOpts::default().with_timeout(Duration::from_secs(3)),
+      )
+      .await
   });
-  assert!(replay_old.is_err(), "replay to drained old node must be rejected: {replay_old:?}");
-  let ok_acq = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: drain_sid });
-  assert!(ok_acq.ok && ok_acq.epoch > ok_drain.epoch, "acquire on target node must advance epoch: {ok_acq:?}");
+  assert!(
+    replay_old.is_err(),
+    "replay to drained old node must be rejected: {replay_old:?}"
+  );
+  let ok_acq = shard_ctrl_rpc(
+    pd1,
+    M_SHARD_ACQUIRE,
+    &ShardCtrlReq {
+      shard_id: drain_sid,
+    },
+  );
+  assert!(
+    ok_acq.ok && ok_acq.epoch > ok_drain.epoch,
+    "acquire on target node must advance epoch: {ok_acq:?}"
+  );
 
   // Restart old node 11 and ensure it does not steal back `drain_sid`.
   drop(sd2_tx);
   hd2.join().unwrap().unwrap();
   let (sd2b_tx, sd2b_rx) = mpmc::null_async();
-  let hd2b = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd2_restart, sd2b_rx)).unwrap();
+  let hd2b = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd2_restart, sd2b_rx))
+    .unwrap();
   wait_healthz(ad2);
   std_sleep(Duration::from_millis(300));
 
@@ -541,53 +954,111 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
   let cli2_roles = validate_node_roles(&cli2_cfg, CompiledRoleMask::current(), &[]).expect("cli2");
   hio::Runtime::new().expect("rt verify").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli2_cfg, cli2_roles, 98, 0, None, &stop).await.expect("cli2 kv");
+    let (kv_opt, hs) = boot_node_kv(&cli2_cfg, cli2_roles, 98, 0, None, &stop)
+      .await
+      .expect("cli2 kv");
     let kv = kv_opt.expect("kv");
     let f = kv.shard_fence(k_drain).expect("new owner fence");
-    assert_eq!(f.owner, NodeId(10), "drained shard {drain_sid} must stay on node 10");
-    assert_eq!(kv.get(k_drain, None, None).await.expect("read moved shard"), Some(format!("val-{drain_sid}").into_bytes()));
+    assert_eq!(
+      f.owner,
+      NodeId(10),
+      "drained shard {drain_sid} must stay on node 10"
+    );
+    assert_eq!(
+      kv.get(k_drain, None, None).await.expect("read moved shard"),
+      Some(format!("val-{drain_sid}").into_bytes())
+    );
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
   });
 
-  drop(sd1_tx); drop(sd2b_tx); drop(sw1_tx); drop(sw2_tx); drop(sw3_tx); drop(sw4_tx);
-  hd1.join().unwrap().unwrap(); hd2b.join().unwrap().unwrap();
-  hw1.join().unwrap().unwrap(); hw2.join().unwrap().unwrap(); hw3.join().unwrap().unwrap(); hw4.join().unwrap().unwrap();
-  for d in [dw1, dw2, dw3, dw4, dd1, dd2, dc, dc_rw, dc2] { let _ = fs::remove_dir_all(d); }
+  drop(sd1_tx);
+  drop(sd2b_tx);
+  drop(sw1_tx);
+  drop(sw2_tx);
+  drop(sw3_tx);
+  drop(sw4_tx);
+  hd1.join().unwrap().unwrap();
+  hd2b.join().unwrap().unwrap();
+  hw1.join().unwrap().unwrap();
+  hw2.join().unwrap().unwrap();
+  hw3.join().unwrap().unwrap();
+  hw4.join().unwrap().unwrap();
+  for d in [dw1, dw2, dw3, dw4, dd1, dd2, dc, dc_rw, dc2] {
+    let _ = fs::remove_dir_all(d);
+  }
 }
 
 #[test]
 fn if157_bind_before_announce_and_port_release_on_boot_failure() {
-  let (dw1, dd_fail, dd_bad) = (unique_dir("157_w1"), unique_dir("157_fail"), unique_dir("157_bad"));
+  let (dw1, dd_fail, dd_bad) = (
+    unique_dir("157_w1"),
+    unique_dir("157_fail"),
+    unique_dir("157_bad"),
+  );
   let pw1 = free_peer_block();
   let w1 = peer_offset(pw1, 2);
   let cw1 = witness_cfg(1, &dw1, pw1, vec![(1, w1)], false, 4);
   let aw1 = cw1.admin_listen;
   let (sw1_tx, sw1_rx) = mpmc::null_async();
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
   let _ = wait_http_200(aw1, "/api/v1/witness/status");
 
   // Case A: Hold KV RPC port (`peer + 0`) externally -> boot fails and witness never learns node 20 as active DATA.
   let p_conflict = free_peer_block();
   let _occupier = UdpSocket::bind(peer_offset(p_conflict, 0)).expect("occupy kv rpc port");
-  let c_conflict = data_cfg(20, &dd_fail, p_conflict, DataNodeSpec { witness_peers: vec![(1, w1)], kv_seeds: vec![w1], obj_peers: Vec::new(), shard_count: 4, uds_path: None });
-  let r_conflict = validate_node_roles(&c_conflict, CompiledRoleMask::current(), &[]).expect("roles");
+  let c_conflict = data_cfg(
+    20,
+    &dd_fail,
+    p_conflict,
+    DataNodeSpec {
+      witness_peers: vec![(1, w1)],
+      kv_seeds: vec![w1],
+      obj_peers: Vec::new(),
+      shard_count: 4,
+      uds_path: None,
+    },
+  );
+  let r_conflict =
+    validate_node_roles(&c_conflict, CompiledRoleMask::current(), &[]).expect("roles");
   hio::Runtime::new().expect("rt 157a").block_on(async {
     let stop = Shutdown::new();
     let mesh = KvNodeMesh::new(1, 4);
-    let obj_store = boot_node_obj(&c_conflict, r_conflict, 0, &stop).await.expect("obj");
-    let res = boot_node_kv_with_mesh(&c_conflict, r_conflict, NodeKvBootOpts { node_id: 20, core_idx: 0, obj: obj_store.0, mesh: Some(mesh) }, &stop).await;
+    let obj_store = boot_node_obj(&c_conflict, r_conflict, 0, &stop)
+      .await
+      .expect("obj");
+    let res = boot_node_kv_with_mesh(
+      &c_conflict,
+      r_conflict,
+      NodeKvBootOpts {
+        node_id: 20,
+        core_idx: 0,
+        obj: obj_store.0,
+        mesh: Some(mesh),
+      },
+      &stop,
+    )
+    .await;
     assert!(res.is_err(), "port conflict must fail KV boot");
     stop.trigger();
-    for h in obj_store.1 { let _ = h.await; }
+    for h in obj_store.1 {
+      let _ = h.await;
+    }
   });
   let chk_dir = unique_dir("157_chk");
   let chk_cfg = compact_cfg(&chk_dir, vec![w1], vec![w1]);
-  let chk_roles = validate_node_roles(&chk_cfg, CompiledRoleMask::current(), &[]).expect("chk roles");
+  let chk_roles =
+    validate_node_roles(&chk_cfg, CompiledRoleMask::current(), &[]).expect("chk roles");
   hio::Runtime::new().expect("rt 157chk").block_on(async {
     let stop = Shutdown::new();
     assert!(
-      boot_node_kv(&chk_cfg, chk_roles, 97, 0, None, &stop).await.is_err(),
+      boot_node_kv(&chk_cfg, chk_roles, 97, 0, None, &stop)
+        .await
+        .is_err(),
       "failed node 20 must never appear active in witness DATA ring"
     );
     stop.trigger();
@@ -597,23 +1068,53 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
   // Case B: Unreachable seed after KvRpcServer bound port -> boot fails and releases KV port cleanly.
   let p_release = free_peer_block();
   let dead_w = peer_offset(free_peer_block(), 2);
-  let c_dead = data_cfg(21, &dd_bad, p_release, DataNodeSpec { witness_peers: vec![(9, dead_w)], kv_seeds: Vec::new(), obj_peers: Vec::new(), shard_count: 4, uds_path: None });
+  let c_dead = data_cfg(
+    21,
+    &dd_bad,
+    p_release,
+    DataNodeSpec {
+      witness_peers: vec![(9, dead_w)],
+      kv_seeds: Vec::new(),
+      obj_peers: Vec::new(),
+      shard_count: 4,
+      uds_path: None,
+    },
+  );
   let r_dead = validate_node_roles(&c_dead, CompiledRoleMask::current(), &[]).expect("roles");
   hio::Runtime::new().expect("rt 157b").block_on(async {
     let stop = Shutdown::new();
     let mesh = KvNodeMesh::new(1, 4);
     let obj_store = boot_node_obj(&c_dead, r_dead, 0, &stop).await.expect("obj");
-    let res = boot_node_kv_with_mesh(&c_dead, r_dead, NodeKvBootOpts { node_id: 21, core_idx: 0, obj: obj_store.0, mesh: Some(mesh) }, &stop).await;
+    let res = boot_node_kv_with_mesh(
+      &c_dead,
+      r_dead,
+      NodeKvBootOpts {
+        node_id: 21,
+        core_idx: 0,
+        obj: obj_store.0,
+        mesh: Some(mesh),
+      },
+      &stop,
+    )
+    .await;
     assert!(res.is_err(), "unreachable seed must fail KV boot");
     stop.trigger();
-    for h in obj_store.1 { let _ = h.await; }
+    for h in obj_store.1 {
+      let _ = h.await;
+    }
   });
   let rebind = UdpSocket::bind(peer_offset(p_release, 0));
-  assert!(rebind.is_ok(), "bound KV RPC port must be released after failed boot: {:?}", rebind.err());
+  assert!(
+    rebind.is_ok(),
+    "bound KV RPC port must be released after failed boot: {:?}",
+    rebind.err()
+  );
 
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
-  for d in [dw1, dd_fail, dd_bad] { let _ = fs::remove_dir_all(d); }
+  for d in [dw1, dd_fail, dd_bad] {
+    let _ = fs::remove_dir_all(d);
+  }
 }
 
 #[test]
@@ -742,7 +1243,9 @@ fn if148_if88_multicore_lock_release_fast_lane_and_local_fast_path() {
     },
   )
   .expect("run 2 cores");
-  for r in res_li { r.expect("core ok"); }
+  for r in res_li {
+    r.expect("core ok");
+  }
   let _ = fs::remove_dir_all(&dir);
 }
 
@@ -763,8 +1266,26 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
     let stop = Shutdown::new();
     let mesh = KvNodeMesh::new(1, 2);
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("obj");
-    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop).await.expect("witness") { hs.push(wh); }
-    let (kv_opt, khs) = boot_node_kv_with_mesh(&cfg, roles, NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh.clone()) }, &stop).await.expect("kv");
+    if let Some(wh) =
+      boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
+        .await
+        .expect("witness")
+    {
+      hs.push(wh);
+    }
+    let (kv_opt, khs) = boot_node_kv_with_mesh(
+      &cfg,
+      roles,
+      NodeKvBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        obj: obj_opt,
+        mesh: Some(mesh.clone()),
+      },
+      &stop,
+    )
+    .await
+    .expect("kv");
     hs.extend(khs);
     let kv = kv_opt.expect("kv");
     let shard_ctrl = mesh.shard_ctrl_tx();
@@ -772,45 +1293,124 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
     // IF163: Flood dual-shard Acquire for >3 TTLs (15.6s) and assert both shards reach seq >= 2 without starvation.
     for round in 0..125_u64 {
       let (tx, rx) = mpmc::one_async();
-      shard_ctrl.send(NodeShardCtrlCmd::Acquire { shard_id: round % 2, reply: tx }).await.expect("send");
+      shard_ctrl
+        .send(NodeShardCtrlCmd::Acquire {
+          shard_id: round % 2,
+          reply: tx,
+        })
+        .await
+        .expect("send");
       assert!(rx.recv().await.expect("reply").is_ok());
       sleep(Duration::from_millis(125)).await;
     }
 
-    let s0_key = (0..256_u32).map(|i| format!("if162-s0-{i}").into_bytes()).find(|k| kv.shard_fence(k).is_ok_and(|f| f.shard.0 == 0)).expect("s0 key");
-    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 12))).expect("ep");
+    let s0_key = (0..256_u32)
+      .map(|i| format!("if162-s0-{i}").into_bytes())
+      .find(|k| kv.shard_fence(k).is_ok_and(|f| f.shard.0 == 0))
+      .expect("s0 key");
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+      PlainCfg::new(DcidRoute::new(0, 12)),
+    )
+    .expect("ep");
     let rpc = RpcClient::new(ep.connect(witness_addr).await.expect("conn witness"));
     let v0 = view_lease(&rpc, 0).await.expect("active shard 0 view");
     let v1 = view_lease(&rpc, 1).await.expect("active shard 1 view");
-    assert!(v0.seq >= 2 && v1.seq >= 2, "IF163 dual-shard renewal must advance both views (s0={}, s1={})", v0.seq, v1.seq);
+    assert!(
+      v0.seq >= 2 && v1.seq >= 2,
+      "IF163 dual-shard renewal must advance both views (s0={}, s1={})",
+      v0.seq,
+      v1.seq
+    );
     let (cur_epoch, cur_seq) = (v0.epoch, v0.seq);
-    let rev_resp: LeaseRpcResp = rpc.unary_with_opts(SVC_LEASE, M_LEASE_REVOKE, &LeaseRevokeReq { shard: 0, owner: 1, epoch: cur_epoch, seq: cur_seq }, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("revoke rpc");
-    assert!(matches!(rev_resp, LeaseRpcResp::Unit), "external revoke failed: {rev_resp:?}");
+    let rev_resp: LeaseRpcResp = rpc
+      .unary_with_opts(
+        SVC_LEASE,
+        M_LEASE_REVOKE,
+        &LeaseRevokeReq {
+          shard: 0,
+          owner: 1,
+          epoch: cur_epoch,
+          seq: cur_seq,
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(3)),
+      )
+      .await
+      .expect("revoke rpc");
+    assert!(
+      matches!(rev_resp, LeaseRpcResp::Unit),
+      "external revoke failed: {rev_resp:?}"
+    );
 
     // Wait one renew cycle so ShardMgr observes terminal revoke error, then Acquire must re-acquire at higher epoch.
     let (acq_tx, acq_rx) = mpmc::one_async();
     sleep(Duration::from_millis(5_400)).await;
-    shard_ctrl.send(NodeShardCtrlCmd::Acquire { shard_id: 0, reply: acq_tx }).await.expect("send acq");
-    let new_epoch = acq_rx.recv().await.expect("acq reply").expect("IF162 re-acquire must succeed");
-    assert!(new_epoch > cur_epoch, "re-acquired epoch {new_epoch} must exceed {cur_epoch}");
+    shard_ctrl
+      .send(NodeShardCtrlCmd::Acquire {
+        shard_id: 0,
+        reply: acq_tx,
+      })
+      .await
+      .expect("send acq");
+    let new_epoch = acq_rx
+      .recv()
+      .await
+      .expect("acq reply")
+      .expect("IF162 re-acquire must succeed");
+    assert!(
+      new_epoch > cur_epoch,
+      "re-acquired epoch {new_epoch} must exceed {cur_epoch}"
+    );
 
     let view2: LeaseRpcResp = rpc
-      .unary_with_opts(SVC_LEASE, M_LEASE_VIEW, &LeaseViewReq { shard: 0, sync: true }, CallOpts::default().with_timeout(Duration::from_secs(3)))
+      .unary_with_opts(
+        SVC_LEASE,
+        M_LEASE_VIEW,
+        &LeaseViewReq {
+          shard: 0,
+          sync: true,
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(3)),
+      )
       .await
       .expect("view2 rpc");
-    assert!(matches!(view2, LeaseRpcResp::View(Some(v)) if v.epoch == new_epoch), "witness view must advance to {new_epoch}: {view2:?}");
+    assert!(
+      matches!(view2, LeaseRpcResp::View(Some(v)) if v.epoch == new_epoch),
+      "witness view must advance to {new_epoch}: {view2:?}"
+    );
     let mut fence = kv.shard_fence(&s0_key);
     for _ in 0..40 {
-      if let Ok(f) = fence && f.epoch.get() == new_epoch { fence = Ok(f); break; }
+      if let Ok(f) = fence
+        && f.epoch.get() == new_epoch
+      {
+        fence = Ok(f);
+        break;
+      }
       sleep(Duration::from_millis(50)).await;
       fence = kv.shard_fence(&s0_key);
     }
     let f = [fence.expect("fence")];
-    kv.write_batch(&f, &[WriteItem { key: s0_key.clone(), op: WriteOp::Put(b"recovered".to_vec()), cond: WriteCond::None }], None).await.expect("write after IF162 recovery");
-    assert_eq!(kv.get(&s0_key, None, None).await.expect("get"), Some(b"recovered".to_vec()));
+    kv.write_batch(
+      &f,
+      &[WriteItem {
+        key: s0_key.clone(),
+        op: WriteOp::Put(b"recovered".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .expect("write after IF162 recovery");
+    assert_eq!(
+      kv.get(&s0_key, None, None).await.expect("get"),
+      Some(b"recovered".to_vec())
+    );
 
     stop.trigger();
-    for h in hs { let _ = h.await; }
+    for h in hs {
+      let _ = h.await;
+    }
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -818,10 +1418,22 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
 #[test]
 fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
   let (dw1, dw2, dw3, dd1) = (
-    unique_dir("145_rc_w1"), unique_dir("145_rc_w2"), unique_dir("145_rc_w3"), unique_dir("145_rc_d10"),
+    unique_dir("145_rc_w1"),
+    unique_dir("145_rc_w2"),
+    unique_dir("145_rc_w3"),
+    unique_dir("145_rc_d10"),
   );
-  let (pw1, pw2, pw3, pd1) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
-  let (w1, w2, w3) = (peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2));
+  let (pw1, pw2, pw3, pd1) = (
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+  );
+  let (w1, w2, w3) = (
+    peer_offset(pw1, 2),
+    peer_offset(pw2, 2),
+    peer_offset(pw3, 2),
+  );
   let w_peers = vec![(1, w1), (2, w2), (3, w3)];
 
   let cw1 = witness_cfg(1, &dw1, pw1, w_peers.clone(), false, 4);
@@ -831,18 +1443,37 @@ fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
 
   let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
     (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
-  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
-  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
-  for a in [aw1, aw2, aw3] { wait_http_200(a, "/api/v1/witness/status"); }
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
+  let hw2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx))
+    .unwrap();
+  let hw3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
+    .unwrap();
+  for a in [aw1, aw2, aw3] {
+    wait_http_200(a, "/api/v1/witness/status");
+  }
 
   let uds1 = unique_dir("145_rc_uds").join("admin.sock");
-  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec {
-    witness_peers: w_peers, kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 4, uds_path: Some(uds1.clone()),
-  });
+  let cd1 = data_cfg(
+    10,
+    &dd1,
+    pd1,
+    DataNodeSpec {
+      witness_peers: w_peers,
+      kv_seeds: vec![w1, w2],
+      obj_peers: Vec::new(),
+      shard_count: 4,
+      uds_path: Some(uds1.clone()),
+    },
+  );
   let ad1 = cd1.admin_listen;
   let (sd1_tx, sd1_rx) = mpmc::null_async();
-  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  let hd1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx))
+    .unwrap();
   send_uds_init(&uds1);
   wait_healthz(ad1);
 
@@ -858,13 +1489,20 @@ fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
   // Subsequent acquire calls `RpcWitnessLeaseAuthority::get_client(0)` on the closed/draining cached client;
   // it must evict `conn_li[0]` without panicking `RefCell already borrowed` and fail over cleanly to w2/w3.
   let acq1 = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: 1 });
-  assert!(acq1.ok, "shard 1 acquire after idle witness close must succeed without RefCell panic: {acq1:?}");
+  assert!(
+    acq1.ok,
+    "shard 1 acquire after idle witness close must succeed without RefCell panic: {acq1:?}"
+  );
 
-  drop(sd1_tx); drop(sw2_tx); drop(sw3_tx);
+  drop(sd1_tx);
+  drop(sw2_tx);
+  drop(sw3_tx);
   hd1.join().unwrap().unwrap();
   hw2.join().unwrap().unwrap();
   hw3.join().unwrap().unwrap();
-  for d in [dw1, dw2, dw3, dd1] { let _ = fs::remove_dir_all(d); }
+  for d in [dw1, dw2, dw3, dd1] {
+    let _ = fs::remove_dir_all(d);
+  }
 }
 
 #[test]
@@ -889,16 +1527,48 @@ fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_paralle
     move |ctx| {
       let cfg = cfg.clone();
       let mesh = mesh.clone();
-      let d_tx = if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None };
-      let d_rx = if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None };
+      let d_tx = if ctx.core_idx == 0 {
+        Some(done_tx.clone())
+      } else {
+        None
+      };
+      let d_rx = if ctx.core_idx == 1 {
+        Some(done_rx.clone())
+      } else {
+        None
+      };
       async move {
         let core_idx = ctx.core_idx;
         let stop = Shutdown::new();
-        let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, core_idx, &stop).await.expect("obj");
-        if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, core_idx, Some(mesh.witness().clone()), &stop).await.expect("witness") {
+        let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, core_idx, &stop)
+          .await
+          .expect("obj");
+        if let Some(wh) = boot_node_witness_with_relay(
+          &cfg,
+          roles,
+          1,
+          core_idx,
+          Some(mesh.witness().clone()),
+          &stop,
+        )
+        .await
+        .expect("witness")
+        {
           hs.push(wh);
         }
-        let (kv_opt, khs) = boot_node_kv_with_mesh(&cfg, roles, NodeKvBootOpts { node_id: 1, core_idx, obj: obj_opt, mesh: Some(mesh.clone()) }, &stop).await.expect("kv");
+        let (kv_opt, khs) = boot_node_kv_with_mesh(
+          &cfg,
+          roles,
+          NodeKvBootOpts {
+            node_id: 1,
+            core_idx,
+            obj: obj_opt,
+            mesh: Some(mesh.clone()),
+          },
+          &stop,
+        )
+        .await
+        .expect("kv");
         hs.extend(khs);
         let _kv = kv_opt.expect("kv");
 
@@ -909,7 +1579,12 @@ fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_paralle
             let tx = shard_ctrl.clone();
             s0_handles.push(spawn_local(async move {
               let (rtx, rrx) = mpmc::one_async();
-              tx.send(NodeShardCtrlCmd::Acquire { shard_id: 0, reply: rtx }).await.expect("send s0");
+              tx.send(NodeShardCtrlCmd::Acquire {
+                shard_id: 0,
+                reply: rtx,
+              })
+              .await
+              .expect("send s0");
               rrx.recv().await.expect("recv s0").expect("s0 ok")
             }));
           }
@@ -918,8 +1593,16 @@ fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_paralle
             let tx = shard_ctrl.clone();
             multi_handles.push(spawn_local(async move {
               let (rtx, rrx) = mpmc::one_async();
-              tx.send(NodeShardCtrlCmd::Acquire { shard_id: sid, reply: rtx }).await.expect("send multi");
-              (sid, rrx.recv().await.expect("recv multi").expect("multi ok"))
+              tx.send(NodeShardCtrlCmd::Acquire {
+                shard_id: sid,
+                reply: rtx,
+              })
+              .await
+              .expect("send multi");
+              (
+                sid,
+                rrx.recv().await.expect("recv multi").expect("multi ok"),
+              )
             }));
           }
 
@@ -929,41 +1612,79 @@ fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_paralle
           }
           let ep0 = s0_epochs[0];
           assert!(ep0 >= 1, "shard 0 must acquire valid epoch");
-          assert!(s0_epochs.iter().all(|&ep| ep == ep0), "coalesced callers must observe identical epoch: {s0_epochs:?}");
+          assert!(
+            s0_epochs.iter().all(|&ep| ep == ep0),
+            "coalesced callers must observe identical epoch: {s0_epochs:?}"
+          );
           for h in multi_handles {
             let (sid, ep) = h.await.expect("join multi");
             assert!(ep >= 1, "concurrent even shard {sid} must acquire cleanly");
           }
 
-          let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 14))).expect("ep");
+          let ep = PlainEndpoint::bind(
+            current_net_core(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            PlainCfg::new(DcidRoute::new(0, 14)),
+          )
+          .expect("ep");
           let rpc = RpcClient::new(ep.connect(witness_addr).await.expect("conn witness"));
           let v0 = view_lease(&rpc, 0).await.expect("view s0");
-          assert_eq!(v0.epoch, ep0, "single coalesced acquire must issue one epoch on witness");
-          assert_eq!(v0.seq, 1, "coalesced 6-caller Acquire must not re-run publish: seq={}", v0.seq);
+          assert_eq!(
+            v0.epoch, ep0,
+            "single coalesced acquire must issue one epoch on witness"
+          );
+          assert_eq!(
+            v0.seq, 1,
+            "coalesced 6-caller Acquire must not re-run publish: seq={}",
+            v0.seq
+          );
 
-          if let Some(tx) = d_tx { let _ = tx.try_send(()); }
+          if let Some(tx) = d_tx {
+            let _ = tx.try_send(());
+          }
           stop.trigger();
-          for h in hs { let _ = h.await; }
+          for h in hs {
+            let _ = h.await;
+          }
         } else {
-          if let Some(rx) = d_rx { let _ = rx.recv().await; }
+          if let Some(rx) = d_rx {
+            let _ = rx.recv().await;
+          }
           stop.trigger();
-          for h in hs { let _ = h.await; }
+          for h in hs {
+            let _ = h.await;
+          }
         }
         Ok::<(), String>(())
       }
     },
-  ).expect("run 2 cores");
-  for r in res_li { r.expect("core ok"); }
+  )
+  .expect("run 2 cores");
+  for r in res_li {
+    r.expect("core ok");
+  }
   let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
   let (dw1, dw2, dw3, dd1) = (
-    unique_dir("145_tail_w1"), unique_dir("145_tail_w2"), unique_dir("145_tail_w3"), unique_dir("145_tail_d10"),
+    unique_dir("145_tail_w1"),
+    unique_dir("145_tail_w2"),
+    unique_dir("145_tail_w3"),
+    unique_dir("145_tail_d10"),
   );
-  let (pw1, pw2, pw3, pd1) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
-  let (w1, w2, w3) = (peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2));
+  let (pw1, pw2, pw3, pd1) = (
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+  );
+  let (w1, w2, w3) = (
+    peer_offset(pw1, 2),
+    peer_offset(pw2, 2),
+    peer_offset(pw3, 2),
+  );
   let w_peers = vec![(1, w1), (2, w2), (3, w3)];
 
   let cw1 = witness_cfg(1, &dw1, pw1, w_peers.clone(), false, 16);
@@ -973,18 +1694,37 @@ fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
 
   let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
     (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
-  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
-  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
-  for a in [aw1, aw2, aw3] { wait_http_200(a, "/api/v1/witness/status"); }
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
+  let hw2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx))
+    .unwrap();
+  let hw3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
+    .unwrap();
+  for a in [aw1, aw2, aw3] {
+    wait_http_200(a, "/api/v1/witness/status");
+  }
 
   let uds1 = unique_dir("145_tail_uds").join("admin.sock");
-  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec {
-    witness_peers: w_peers, kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 16, uds_path: Some(uds1.clone()),
-  });
+  let cd1 = data_cfg(
+    10,
+    &dd1,
+    pd1,
+    DataNodeSpec {
+      witness_peers: w_peers,
+      kv_seeds: vec![w1, w2],
+      obj_peers: Vec::new(),
+      shard_count: 16,
+      uds_path: Some(uds1.clone()),
+    },
+  );
   let ad1 = cd1.admin_listen;
   let (sd1_tx, sd1_rx) = mpmc::null_async();
-  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  let hd1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx))
+    .unwrap();
   send_uds_init(&uds1);
   wait_healthz(ad1);
 
@@ -997,7 +1737,12 @@ fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
   hio::Runtime::new().expect("rt tail check").block_on(async {
-    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 15))).expect("ep");
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+      PlainCfg::new(DcidRoute::new(0, 15)),
+    )
+    .expect("ep");
     let rpc = RpcClient::new(ep.connect(w2).await.expect("conn w2"));
     let mut all_renewed = false;
     for _ in 0..80 {
@@ -1018,17 +1763,34 @@ fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
       }
       sleep(Duration::from_millis(250)).await;
     }
-    assert!(all_renewed, "tail shards failed to renew across 2/3 witness failover within 20s");
+    assert!(
+      all_renewed,
+      "tail shards failed to renew across 2/3 witness failover within 20s"
+    );
     for sid in [0_u64, 7, 15] {
-      let v = view_lease(&rpc, sid).await.expect("tail shard view must remain live");
-      assert_eq!(v.owner, Some(10), "shard {sid} owner mismatch after witness failover");
-      assert!(v.seq >= 2, "tail shard {sid} starved without renewal: seq={}", v.seq);
+      let v = view_lease(&rpc, sid)
+        .await
+        .expect("tail shard view must remain live");
+      assert_eq!(
+        v.owner,
+        Some(10),
+        "shard {sid} owner mismatch after witness failover"
+      );
+      assert!(
+        v.seq >= 2,
+        "tail shard {sid} starved without renewal: seq={}",
+        v.seq
+      );
     }
   });
 
-  drop(sd1_tx); drop(sw2_tx); drop(sw3_tx);
+  drop(sd1_tx);
+  drop(sw2_tx);
+  drop(sw3_tx);
   hd1.join().unwrap().unwrap();
   hw2.join().unwrap().unwrap();
   hw3.join().unwrap().unwrap();
-  for d in [dw1, dw2, dw3, dd1] { let _ = fs::remove_dir_all(d); }
+  for d in [dw1, dw2, dw3, dd1] {
+    let _ = fs::remove_dir_all(d);
+  }
 }

@@ -9,18 +9,18 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
-  WitnessNode, envelope_from_wire, envelope_to_wire,
+  CrashableMemLog, DriverErr as ConsensusDriverErr, EnvelopeAck, M_ENVELOPE, SVC_WITNESS,
+  WitnessDriver, WitnessNetCfg, WitnessNode, envelope_from_wire, envelope_to_wire,
   lease_sm::{
-    LeaseCmd, LeaseStateMachine, PendingHandoff, ServiceableLease, ShardAuthEntry, decode_cmd,
-    decode_snapshot, encode_cmd, encode_snapshot,
+    LeaseCmd, LeaseStateMachine, MAX_LEASE_CMD_BYTES, ShardAuthEntry, ShardLeaseState, decode_cmd,
+    decode_snapshot, encode_cmd, encode_cmd_into, encode_snapshot,
     host::{TAG_LEASE, WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
     rpc::{LeaseRpcResp, WireLeaseErr},
   },
 };
 use anydb_spi_cluster::{DriverErr, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId as SpiNodeId, ShardId};
-use hio::{MockRuntime, mock::MockDriver, spawn_local};
+use hio::{MockRuntime, mock::MockDriver, spawn_local, time::sleep};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
@@ -30,7 +30,9 @@ use hio_rpc::{
 use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusCfg, Envelope, LEADER_PRIORITY, Msg, Proposal, Slot, ValueKey};
+use quepaxa_io::{
+  ConsensusCfg, ConsensusErr, Envelope, LEADER_PRIORITY, Msg, Proposal, Slot, ValueKey,
+};
 
 struct NoopTopoSink;
 
@@ -184,13 +186,12 @@ fn rv5_01_rejects_bare_snapshot_and_untagged_lc_commit() {
       7_u64,
       ShardAuthEntry {
         fenced_epoch: 1,
-        pending: None,
-        serviceable: Some(ServiceableLease {
+        state: ShardLeaseState::Serviceable {
           owner: 1,
           epoch: 1,
           seq: 1,
           ttl_ms: 1000,
-        }),
+        },
       },
     );
     let bare_snap = encode_snapshot(&map);
@@ -219,7 +220,7 @@ fn rv5_01_rejects_bare_snapshot_and_untagged_lc_commit() {
       NoopTopoSink,
     )));
     let untagged_lc = encode_cmd(LeaseCmd::Barrier);
-    assert!(untagged_lc.starts_with(b"LC"));
+    assert!(untagged_lc.starts_with(b"LSC1"));
     w2.propose(untagged_lc).await.unwrap();
     host2.borrow_mut().drain_events();
     let view_resp2 = host2.borrow().view_resp(ShardId(1));
@@ -271,21 +272,19 @@ fn rv5_01_lease_sm_handoff_and_icode_codec_roundtrip() {
     1,
     ShardAuthEntry {
       fenced_epoch: 2,
-      pending: Some(PendingHandoff { owner: 3, epoch: 2 }),
-      serviceable: None,
+      state: ShardLeaseState::Pending { owner: 3, epoch: 2 },
     },
   );
   snap_map.insert(
     2,
     ShardAuthEntry {
       fenced_epoch: 5,
-      pending: None,
-      serviceable: Some(ServiceableLease {
+      state: ShardLeaseState::Serviceable {
         owner: 4,
         epoch: 5,
         seq: 7,
         ttl_ms: 900,
-      }),
+      },
     },
   );
   let raw_snap = encode_snapshot(&snap_map);
@@ -409,7 +408,10 @@ fn rv5_01_duplicate_and_concurrent_publish_retry_is_idempotent() {
     .unwrap()
     .unwrap();
   assert_eq!(retry, first);
-  assert_eq!(sm.serviceable_entry(ShardId(42)).unwrap().seq, 1);
+  assert!(matches!(
+    sm.lease_state(ShardId(42)),
+    ShardLeaseState::Serviceable { seq: 1, .. }
+  ));
 
   let ttl_mismatch = sm
     .apply_cmd(
@@ -623,7 +625,10 @@ fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clo
     .unwrap()
     .unwrap();
   assert_eq!(g_renew.expire_ms, DeadlineMs(5_200));
-  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+  assert!(matches!(
+    sm.lease_state(ShardId(7)),
+    ShardLeaseState::Serviceable { seq: 2, .. }
+  ));
 
   // Idempotent retry of the same Renew after lost reply must succeed without advancing seq or deadline.
   let g_replay = sm
@@ -642,7 +647,10 @@ fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clo
     .unwrap()
     .unwrap();
   assert_eq!(g_replay, g_renew);
-  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+  assert!(matches!(
+    sm.lease_state(ShardId(7)),
+    ShardLeaseState::Serviceable { seq: 2, .. }
+  ));
 
   // Mismatched ttl_ms or older/future prev_gen must still be rejected.
   let ttl_err = sm
@@ -714,12 +722,17 @@ fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clo
     .unwrap_err();
   assert!(matches!(unexpired_handoff, DriverErr::InvalidInput(_)));
   assert_eq!(sm.view(ShardId(7)).unwrap().fenced_epoch, Epoch(1));
-  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+  assert!(matches!(
+    sm.lease_state(ShardId(7)),
+    ShardLeaseState::Serviceable { seq: 2, .. }
+  ));
 
   // After snapshot install at local_now_ms > ttl_ms, view() reflects obs_at + ttl_ms (not bare ttl_ms).
   let snap_bytes = sm.export_snapshot();
   let mut sm2 = LeaseStateMachine::new();
-  sm2.apply_snapshot(SpiSlot(7), &snap_bytes, 100_000).unwrap();
+  sm2
+    .apply_snapshot(SpiSlot(7), &snap_bytes, 100_000)
+    .unwrap();
   let v2 = sm2.view(ShardId(7)).unwrap();
   assert_eq!(v2.serviceable.unwrap().expire_ms, DeadlineMs(105_000));
 }
@@ -916,4 +929,392 @@ fn rv25_01_propose_preempted_backoff_bounds_retries() {
     let _ = srv1_task.await;
     node2.shutdown().await;
   });
+}
+
+#[test]
+fn rv35_01_publish_and_renew_idempotent_replay_reuse_observed_expire_ms() {
+  let mut sm = LeaseStateMachine::new();
+  sm.apply_cmd(
+    SpiSlot(0),
+    LeaseCmd::BeginHandoff {
+      shard: 9,
+      owner: 3,
+      expected_epoch: 0,
+      expected_gen: 0,
+      elapsed_ms: 0,
+    },
+    100,
+  )
+  .unwrap()
+  .unwrap();
+  let pub_grant = sm
+    .apply_cmd(
+      SpiSlot(1),
+      LeaseCmd::Publish {
+        shard: 9,
+        owner: 3,
+        epoch: 1,
+        ttl_ms: 5_000,
+      },
+      100,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(pub_grant.expire_ms, DeadlineMs(5_100));
+
+  // Idempotent Publish replay far in the future keeps observed deadline and matches view().
+  let pub_replay = sm
+    .apply_cmd(
+      SpiSlot(2),
+      LeaseCmd::Publish {
+        shard: 9,
+        owner: 3,
+        epoch: 1,
+        ttl_ms: 5_000,
+      },
+      900_000,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(pub_replay, pub_grant);
+  assert_eq!(sm.view(ShardId(9)).unwrap().serviceable, Some(pub_grant));
+
+  // Snapshot install resets observed baseline; idempotent Publish & Renew retries must match view().
+  let pub_snap = sm.export_snapshot();
+  let mut sm_pub = LeaseStateMachine::new();
+  sm_pub
+    .apply_snapshot(SpiSlot(2), &pub_snap, 100_000)
+    .unwrap();
+  let pub_snap_replay = sm_pub
+    .apply_cmd(
+      SpiSlot(3),
+      LeaseCmd::Publish {
+        shard: 9,
+        owner: 3,
+        epoch: 1,
+        ttl_ms: 5_000,
+      },
+      500_000,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(pub_snap_replay.expire_ms, DeadlineMs(105_000));
+  assert_eq!(
+    sm_pub.view(ShardId(9)).unwrap().serviceable,
+    Some(pub_snap_replay)
+  );
+
+  let renew_grant = sm
+    .apply_cmd(
+      SpiSlot(3),
+      LeaseCmd::Renew {
+        shard: 9,
+        owner: 3,
+        epoch: 1,
+        prev_gen: 1,
+        ttl_ms: 5_000,
+      },
+      250,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(renew_grant.expire_ms, DeadlineMs(5_250));
+
+  let renew_snap = sm.export_snapshot();
+  let mut sm_ren = LeaseStateMachine::new();
+  sm_ren
+    .apply_snapshot(SpiSlot(3), &renew_snap, 200_000)
+    .unwrap();
+  let renew_snap_replay = sm_ren
+    .apply_cmd(
+      SpiSlot(4),
+      LeaseCmd::Renew {
+        shard: 9,
+        owner: 3,
+        epoch: 1,
+        prev_gen: 1,
+        ttl_ms: 5_000,
+      },
+      800_000,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(renew_snap_replay.expire_ms, DeadlineMs(205_000));
+  assert_eq!(
+    sm_ren.view(ShardId(9)).unwrap().serviceable,
+    Some(renew_snap_replay)
+  );
+}
+
+#[test]
+fn rv35_04_reconfig_in_progress_maps_to_no_quorum_and_retries_cleanly() {
+  assert_eq!(
+    DriverErr::from(ConsensusDriverErr::Consensus(
+      ConsensusErr::ReconfigInProgress
+    )),
+    DriverErr::NoQuorum
+  );
+
+  let rt = MockRuntime::new().unwrap();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let cfg_net = WitnessNetCfg {
+      tick_interval: Duration::from_millis(20),
+      rpc_timeout: Duration::from_millis(200),
+      connect_timeout: Duration::from_millis(200),
+      reconnect_backoff: Duration::from_millis(10),
+      ..WitnessNetCfg::default()
+    };
+    let members = [NodeId(1), NodeId(2)];
+    let log1 = CrashableMemLog::new();
+    let log2 = CrashableMemLog::new();
+    let drv1 = WitnessDriver::open(
+      ConsensusCfg {
+        self_id: NodeId(1),
+        member_li: members.to_vec(),
+        retransmit_tick: 4,
+        heartbeat_tick: 4,
+        max_payload_byte: 4096,
+      },
+      log1.clone(),
+      0,
+    )
+    .await
+    .unwrap();
+    let drv2 = WitnessDriver::open(
+      ConsensusCfg {
+        self_id: NodeId(2),
+        member_li: members.to_vec(),
+        retransmit_tick: 4,
+        heartbeat_tick: 4,
+        max_payload_byte: 4096,
+      },
+      log2,
+      0,
+    )
+    .await
+    .unwrap();
+    let r1 = DcidRoute::new(0, 1);
+    let r2 = DcidRoute::new(0, 2);
+    let n1 = Rc::new(
+      WitnessNode::start(
+        drv1,
+        PlainEndpoint::bind(
+          mock_core.clone(),
+          loopback(),
+          PlainCfg::new(r1).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        PlainEndpoint::bind(
+          mock_core.clone(),
+          loopback(),
+          PlainCfg::new(r1).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        cfg_net.clone(),
+      )
+      .unwrap(),
+    );
+    let n2 = Rc::new(
+      WitnessNode::start(
+        drv2,
+        PlainEndpoint::bind(
+          mock_core.clone(),
+          loopback(),
+          PlainCfg::new(r2).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        PlainEndpoint::bind(
+          mock_core,
+          loopback(),
+          PlainCfg::new(r2).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        cfg_net,
+      )
+      .unwrap(),
+    );
+    n1.try_set_peer_addr(NodeId(2), n2.local_addr()).unwrap();
+    n2.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
+
+    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
+      Rc::clone(&n1),
+      NoopTopoSink,
+    )));
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let notify = n1.event_notify();
+    let pump_host = Rc::clone(&host);
+    let pump_tok = tok.clone();
+    let pump_task = spawn_local(async move {
+      loop {
+        match hio::select(pump_tok.aborted(), notify.notified()).await {
+          hio::Either::Left(()) => break,
+          hio::Either::Right(()) => pump_host.borrow_mut().drain_events(),
+        }
+      }
+    });
+
+    // Pin n1 inside an uncommitted reconfiguration window (`has_uncommitted_config == true`).
+    log1.pause_persist();
+    let reconf_node = Rc::clone(&n1);
+    let reconf_task = spawn_local(async move { reconf_node.propose_joint(vec![NodeId(1)]).await });
+    log1.wait_persist_paused().await;
+
+    let op_host = Rc::clone(&host);
+    let op_tok = tok.clone();
+    let op_task = spawn_local(async move {
+      WitnessLeaseHost::execute_op(
+        &op_host,
+        WitnessLeaseOp::BeginHandoff {
+          shard: 42,
+          owner: 1,
+        },
+        &op_tok,
+      )
+      .await
+    });
+
+    // Allow multiple ticks/retries while reconfig stays uncommitted.
+    sleep(Duration::from_millis(30)).await;
+    log1.resume_persist();
+
+    reconf_task.await.unwrap().unwrap();
+    let resp = op_task.await.unwrap();
+    assert_eq!(
+      resp,
+      LeaseRpcResp::Grant {
+        owner: 1,
+        epoch: 1,
+        seq: 0,
+        ttl_ms: 0,
+      }
+    );
+
+    abort.abort();
+    let _ = pump_task.await;
+    n1.shutdown().await;
+    n2.shutdown().await;
+  });
+}
+
+#[test]
+fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
+  let cases = [
+    (
+      LeaseCmd::BeginHandoff {
+        shard: 1,
+        owner: 2,
+        expected_epoch: 3,
+        expected_gen: 4,
+        elapsed_ms: 5,
+      },
+      45_usize,
+    ),
+    (
+      LeaseCmd::Publish {
+        shard: 1,
+        owner: 2,
+        epoch: 3,
+        ttl_ms: 4,
+      },
+      37_usize,
+    ),
+    (
+      LeaseCmd::Renew {
+        shard: 1,
+        owner: 2,
+        epoch: 3,
+        prev_gen: 4,
+        ttl_ms: 5,
+      },
+      45_usize,
+    ),
+    (
+      LeaseCmd::Revoke {
+        shard: 1,
+        owner: 2,
+        epoch: 3,
+        seq: 4,
+      },
+      37_usize,
+    ),
+    (LeaseCmd::Barrier, 5_usize),
+  ];
+
+  let mut stack = [0_u8; MAX_LEASE_CMD_BYTES];
+  for (cmd, expected_len) in cases {
+    let n = encode_cmd_into(cmd, &mut stack);
+    assert_eq!(n, expected_len);
+    assert_eq!(&stack[..4], b"LSC1");
+    assert_eq!(decode_cmd(&stack[..n]).unwrap(), cmd);
+
+    // Truncated and trailing-byte payloads must fail decode_cmd strictly.
+    assert!(decode_cmd(&stack[..n - 1]).is_err());
+    let mut with_tail = stack[..n].to_vec();
+    with_tail.push(0);
+    assert!(decode_cmd(&with_tail).is_err());
+  }
+
+  let mut bad_tag = *b"LSC1\x09";
+  assert!(decode_cmd(&bad_tag).is_err());
+  bad_tag[0] = b'X';
+  assert!(decode_cmd(&bad_tag).is_err());
+
+  let mut map = HashMap::new();
+  map.insert(
+    10_u64,
+    ShardAuthEntry {
+      fenced_epoch: 4,
+      state: ShardLeaseState::Empty,
+    },
+  );
+  map.insert(
+    3_u64,
+    ShardAuthEntry {
+      fenced_epoch: 2,
+      state: ShardLeaseState::Pending { owner: 7, epoch: 2 },
+    },
+  );
+  map.insert(
+    7_u64,
+    ShardAuthEntry {
+      fenced_epoch: 5,
+      state: ShardLeaseState::Serviceable {
+        owner: 9,
+        epoch: 5,
+        seq: 3,
+        ttl_ms: 1_500,
+      },
+    },
+  );
+  let snap = encode_snapshot(&map);
+  assert_eq!(&snap[..4], b"LSS1");
+  assert_eq!(&snap[4..8], &3_u32.to_le_bytes());
+  assert_eq!(snap.len(), 8 + 3 * 49);
+  assert_eq!(decode_snapshot(&snap).unwrap(), map);
+
+  // Reject trailing bytes, truncated count/length, non-zero slack bytes, and invalid state tag.
+  let mut snap_tail = snap.clone();
+  snap_tail.push(0);
+  assert!(decode_snapshot(&snap_tail).is_err());
+
+  let mut snap_bad_cnt = snap.clone();
+  snap_bad_cnt[4..8].copy_from_slice(&99_u32.to_le_bytes());
+  assert!(decode_snapshot(&snap_bad_cnt).is_err());
+
+  // First entry (sorted shard=3) is Pending at byte offset 8 + 16 (=24); set trailing slack byte nonzero.
+  let mut snap_bad_slack = snap.clone();
+  snap_bad_slack[8 + 41] = 1;
+  assert!(decode_snapshot(&snap_bad_slack).is_err());
+
+  // Set invalid tag=3 on first entry.
+  let mut snap_bad_tag = snap;
+  snap_bad_tag[8 + 16] = 3;
+  assert!(decode_snapshot(&snap_bad_tag).is_err());
 }

@@ -482,6 +482,15 @@ impl<B: ExecBackend> HashJoinExec<B> {
       self.grace_state.grace_probe_done = true;
       return Ok(GraceBlockStep::Continue);
     }
+    // Single-key NULL probe rows in `GRACE_NULL_PART` can never satisfy equi-key
+    // equality, so skip scanning build blocks for `key_eq` and resolve `NOT IN`
+    // exclusion directly via `grace_emit_unmatched_probe`.
+    if self.skip_null_part_block_key_eq() {
+      self.grace_emit_unmatched_probe(ctx).await?;
+      self.grace_state.grace_probe_block_li.clear();
+      self.grace_state.grace_probe_hit.clear();
+      return Ok(GraceBlockStep::Continue);
+    }
     let need_build_block = self.grace_state.grace_build_block_li.is_empty()
       || self.grace_state.grace_build_row_cursor >= self.grace_state.grace_build_block_li.len();
     if need_build_block && !self.grace_load_build_block(ctx).await? {
@@ -579,7 +588,9 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_build_block_start = 0;
     self.grace_state.grace_build_row_cursor = 0;
     self.grace_state.grace_build_reader_cursor = 0;
-    self.grace_open_build_reader(ctx).await?;
+    if !self.skip_null_part_block_key_eq() {
+      self.grace_open_build_reader(ctx).await?;
+    }
     let budget = (self.work_mem.max(2) / 2).max(1);
     let mut byte = 0usize;
     while byte <= budget {
@@ -595,6 +606,14 @@ impl<B: ExecBackend> HashJoinExec<B> {
       self.grace_state.grace_probe_block_li.len(),
     );
     Ok(!self.grace_state.grace_probe_block_li.is_empty())
+  }
+
+  #[inline]
+  fn skip_null_part_block_key_eq(&self) -> bool {
+    self.kind == JoinKind::AntiNullAware
+      && self.build_key_li.len() == 1
+      && !self.grace_state.grace_active_in_child
+      && self.grace_state.grace_active_part == GRACE_NULL_PART
   }
 
   /// Opens a fresh scan over every build run of the active partition.

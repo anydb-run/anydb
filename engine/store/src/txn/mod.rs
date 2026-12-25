@@ -478,10 +478,7 @@ impl<B: KvStore> SqlTxn<B> {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }
-    if self.isolation.is_serializable()
-      && self.has_read_set()
-      && let Err(err) = self.validate_ssi(start_ts).await
-    {
+    if let Err(err) = self.validate_commit_fences(start_ts).await {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }
@@ -498,10 +495,13 @@ impl<B: KvStore> SqlTxn<B> {
     if write_n == 0 && !has_flushed && !has_kv_write {
       return Ok(Some(self.finish_read_only(start_ts).await?));
     }
+    let has_epoch_writes = self
+      .write_ref()
+      .is_some_and(|state| !state.epoch_write_li.is_empty());
     // Handoff succeeded: keep the transaction out of `Active` and never fall
     // back to `finish_read_only` even if a later await is cancelled.
     self.lifecycle = TxnLifecycle::Staged {
-      ssi_done: !self.isolation.is_serializable(),
+      ssi_done: !self.isolation.is_serializable() && !has_epoch_writes,
     };
     self.finish_ssi_staging(&written_li).await?;
     Ok(None)
@@ -524,10 +524,7 @@ impl<B: KvStore> SqlTxn<B> {
       return Err(err);
     }
     if !ssi_done {
-      if self.isolation.is_serializable()
-        && self.has_read_set()
-        && let Err(err) = self.validate_ssi(start_ts).await
-      {
+      if let Err(err) = self.validate_commit_fences(start_ts).await {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
@@ -561,14 +558,6 @@ impl<B: KvStore> SqlTxn<B> {
     Ok(())
   }
 
-  /// Returns whether any serializable point or predicate read was recorded.
-  #[inline]
-  fn has_read_set(&self) -> bool {
-    self
-      .write_ref()
-      .is_some_and(|state| !state.read_key_li.is_empty() || !state.range_epoch_li.is_empty())
-  }
-
   /// Collects every written or flushed key that must stay out of read-set locks.
   fn collect_staged_written_li(&self) -> HashSet<KeyBuf> {
     if !self.isolation.is_serializable() {
@@ -583,17 +572,17 @@ impl<B: KvStore> SqlTxn<B> {
     out
   }
 
-  /// Stages serializable epoch bumps and read-set locks after overlay handoff.
+  /// Stages epoch writes and serializable read-set locks after overlay handoff.
   async fn finish_ssi_staging(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
-    if self.isolation.is_serializable() {
-      if let Err(err) = self.stage_ssi_write().await {
-        self.lifecycle = TxnLifecycle::Failed;
-        return Err(err);
-      }
-      if let Err(err) = self.lock_read_set(written_li).await {
-        self.lifecycle = TxnLifecycle::Failed;
-        return Err(err);
-      }
+    if let Err(err) = self.stage_ssi_write().await {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
+    }
+    if self.isolation.is_serializable()
+      && let Err(err) = self.lock_read_set(written_li).await
+    {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
     }
     self.lifecycle = TxnLifecycle::Staged { ssi_done: true };
     Ok(())
@@ -601,17 +590,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self) -> Result<TxnOutcome> {
-    let range_check = self.isolation.is_serializable()
-      && self
-        .write_ref()
-        .is_some_and(|state| !state.range_epoch_li.is_empty());
-    let start_ts = self.start_ts();
-    if range_check
-      && let Some(state) = self.write.as_deref()
-      && let Err(err) =
-        ssi::validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget)
-          .await
-    {
+    if let Err(err) = self.validate_staged_fences(self.start_ts()).await {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }

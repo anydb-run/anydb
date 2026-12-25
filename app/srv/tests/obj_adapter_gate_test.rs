@@ -24,12 +24,12 @@ use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient};
 use anydb_spi_obj::{
   ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamGetReq, StreamPutInit,
 };
+#[cfg(feature = "role-obj")]
+use anydb_spi_type::Epoch;
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use anydb_srv::server::obj_adapter::NodeObjStore;
 #[cfg(feature = "role-obj")]
 use anydb_srv::server::obj_adapter::{LocalDiskObj, NodeObjDrive};
-#[cfg(feature = "role-obj")]
-use anydb_spi_type::Epoch;
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use hio::{current_net_core, spawn_local};
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
@@ -81,7 +81,9 @@ fn local_disk_obj_serializes_concurrent_writes_and_survives_cancellation() {
         sync_policy: SyncPolicy::Buffered,
         checksum_alg: ChecksumAlg::Crc32c,
       };
-      let disk = DiskObjStore::open(cfg.clone()).await.expect("open disk store");
+      let disk = DiskObjStore::open(cfg.clone())
+        .await
+        .expect("open disk store");
       let store = LocalDiskObj::new(disk);
 
       // Issue concurrent puts, deletes, epoch fences, and a cancelled put_stream/put burst.
@@ -155,7 +157,10 @@ fn local_disk_obj_serializes_concurrent_writes_and_survives_cancellation() {
       let reopened = DiskObjStore::open(cfg).await.expect("reopen disk store");
       for i in 1_u32..16 {
         let key = ObjKey::parse(&format!("obj/k-{i}")).expect("key");
-        let got = reopened.get(&key).await.expect("read back concurrent object");
+        let got = reopened
+          .get(&key)
+          .await
+          .expect("read back concurrent object");
         assert_eq!(got.data, vec![u8::try_from(i).unwrap_or(0); 8192]);
       }
       let streamed = reopened
@@ -177,8 +182,8 @@ fn remote_peer_obj_client_and_node_store_reconnect_after_idle_timeout_and_close(
       let idle_cfg = PlainCfg::new(DcidRoute::new(0, 0))
         .with_mode(PlainMode::Crc32c)
         .with_idle_timeout(Duration::from_millis(80));
-      let srv_ep = PlainEndpoint::bind(current_net_core(), loopback(), idle_cfg)
-        .expect("bind server ep");
+      let srv_ep =
+        PlainEndpoint::bind(current_net_core(), loopback(), idle_cfg).expect("bind server ep");
       let addr = srv_ep.local_addr().expect("server addr");
       let srv = ObjRpcServer::new(srv_ep, backing.clone());
       let srv_task = spawn_local(async move {

@@ -15,24 +15,24 @@ const DEFAULT_FIXED_BLOCK_SIZE: usize = 64 * 1024;
 pub enum RecoverMode {
   /// Skip replaying existing region files and start empty on open.
   None,
-  /// Silently truncate torn tails and ignore corrupt headers (default).
+  /// Strictly validate all committed 4 KiB batches and safely truncate only an uncommitted torn tail (default).
   #[default]
-  Quiet,
-  /// Fail `open` with [`DiskCacheErr::Corrupt`] on any header or CRC mismatch.
+  Safe,
+  /// Fail `open` with [`DiskCacheErr::Corrupt`] on any header, tail, or CRC mismatch.
   Strict,
 }
 
 /// Errors produced by [`super::RegionCache`] initialization or unrecoverable I/O.
 #[derive(Debug, Error)]
 pub enum DiskCacheErr {
-  /// Region count or byte size violated lower bounds.
+  /// Region count, alignment, or byte size violated bounds.
   #[error("invalid region cache configuration")]
   InvalidCfg,
-  /// Entry exceeded the capacity of a single region.
+  /// Entry exceeded the capacity of a single region or max frame budget.
   #[error("entry exceeds single region byte capacity")]
   EntryTooLarge,
-  /// Strict startup recovery observed corrupted metadata or frame data.
-  #[error("corrupt region cache frame during strict recovery")]
+  /// Startup recovery or verified lookup observed corrupted metadata or frame data.
+  #[error("corrupt region cache frame or metadata")]
   Corrupt,
   /// Underlying filesystem error.
   #[error("disk cache io error: {0}")]
@@ -47,9 +47,9 @@ pub type DiskCacheResult<T> = Result<T, DiskCacheErr>;
 pub struct RegionCfg {
   /// Directory storing `region_XXXX.acache` files.
   pub root: PathBuf,
-  /// Number of fixed-size regions (must be `>= 2`).
+  /// Number of fixed-size regions (must be `in 2..=1024`).
   pub region_cnt: usize,
-  /// Maximum bytes per region file (must be `>= 4096`).
+  /// Aligned bytes per region file (must be a multiple of `io_align().max(4096)` and `>= 2 * align`).
   pub region_byte: u64,
   /// In-memory write staging threshold in bytes (`0` flushes on every `put`).
   pub write_buf_byte: usize,
@@ -79,7 +79,7 @@ impl RegionCfg {
       direct: true,
       fixed_buf_slots: DEFAULT_FIXED_SLOTS,
       fixed_buf_block_size: DEFAULT_FIXED_BLOCK_SIZE,
-      recover_mode: RecoverMode::Quiet,
+      recover_mode: RecoverMode::Safe,
       io_sched: None,
     }
   }
@@ -113,7 +113,7 @@ impl RegionCfg {
     self
   }
 
-  /// Sets startup recovery behavior (`None`, `Quiet`, or `Strict`).
+  /// Sets startup recovery behavior (`None`, `Safe`, or `Strict`).
   #[must_use]
   pub fn with_recover_mode(mut self, recover_mode: RecoverMode) -> Self {
     self.recover_mode = recover_mode;

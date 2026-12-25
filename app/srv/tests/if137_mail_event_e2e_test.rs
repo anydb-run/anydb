@@ -1,4 +1,7 @@
-#![cfg(all(feature = "mail_send", any(feature = "role-cron", feature = "worker_workerd")))]
+#![cfg(all(
+  feature = "mail_send",
+  any(feature = "role-cron", feature = "worker_workerd")
+))]
 
 use core::cell::Cell;
 use std::{
@@ -26,7 +29,11 @@ use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
 use hlc_clock::HlcTs;
 
 fn free_tcp_port() -> u16 {
-  TcpListener::bind("127.0.0.1:0").expect("tcp").local_addr().unwrap().port()
+  TcpListener::bind("127.0.0.1:0")
+    .expect("tcp")
+    .local_addr()
+    .unwrap()
+    .port()
 }
 
 #[derive(Clone)]
@@ -38,65 +45,152 @@ struct ToggleFailReadKv {
 struct ToggleFailTxn(<MemKvStore as KvStore>::Txn);
 
 impl KvTxn for ToggleFailTxn {
-  fn start_ts(&self) -> HlcTs { self.0.start_ts() }
-  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> { self.0.get(key, deadline).await }
-  async fn batch_get(&self, key_li: &[&[u8]], deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> { self.0.batch_get(key_li, deadline).await }
-  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> { self.0.scan(range, deadline).await }
-  async fn scan_into(&self, range: &KeyRange, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus> { self.0.scan_into(range, out, deadline).await }
-  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> { self.0.put(key, val) }
-  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> { self.0.put_cond(key, val, cond) }
-  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> { self.0.delete(key) }
-  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> { self.0.delete_cond(key, cond) }
-  fn set_txn_source(&mut self, txn_source: u64) { self.0.set_txn_source(txn_source); }
-  async fn lock_keys(&mut self, key_li: &[&[u8]], mode: LockMode, wait: LockWaitPolicy, deadline: Option<DeadlineMs>) -> KvResult<()> {
+  fn start_ts(&self) -> HlcTs {
+    self.0.start_ts()
+  }
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.0.get(key, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.0.batch_get(key_li, deadline).await
+  }
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.0.scan(range, deadline).await
+  }
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.0.scan_into(range, out, deadline).await
+  }
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.0.put(key, val)
+  }
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.0.put_cond(key, val, cond)
+  }
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.0.delete(key)
+  }
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.0.delete_cond(key, cond)
+  }
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.0.set_txn_source(txn_source);
+  }
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
     self.0.lock_keys(key_li, mode, wait, deadline).await
   }
-  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> { self.0.unlock_keys(key_li).await }
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.0.unlock_keys(key_li).await
+  }
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.0.commit(fence_li, deadline).await
   }
-  async fn rollback(self) -> KvResult<()> { self.0.rollback().await }
+  async fn rollback(self) -> KvResult<()> {
+    self.0.rollback().await
+  }
 }
 
 impl KvStore for ToggleFailReadKv {
   type Txn = ToggleFailTxn;
-  fn epoch(&self) -> Epoch { self.inner.epoch() }
-  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> { self.inner.shard_fence(key) }
-  async fn get(&self, key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected read failure")));
     }
     self.inner.get(key, read_ts, deadline).await
   }
-  async fn get_versioned(&self, key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>> {
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected read failure")));
     }
     self.inner.get_versioned(key, read_ts, deadline).await
   }
-  async fn batch_get(&self, key_li: &[&[u8]], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> {
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected read failure")));
     }
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
-  async fn scan(&self, range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected read failure")));
     }
     self.inner.scan(range, read_ts, deadline).await
   }
-  async fn scan_into(&self, range: &KeyRange, read_ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected read failure")));
     }
     self.inner.scan_into(range, read_ts, out, deadline).await
   }
-  async fn write_batch(&self, fence_li: &[ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(fence_li, item_li, deadline).await
   }
-  async fn delete_range(&self, fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     if self.fail_reads.get() {
@@ -107,7 +201,12 @@ impl KvStore for ToggleFailReadKv {
 }
 
 impl CdcSource for ToggleFailReadKv {
-  async fn poll_cdc(&self, after: CdcCursor, limit: usize, deadline: Option<DeadlineMs>) -> KvResult<CdcPage> {
+  async fn poll_cdc(
+    &self,
+    after: CdcCursor,
+    limit: usize,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
     if self.fail_reads.get() {
       return Err(KvErr::Unavailable(Box::from("injected cdc failure")));
     }
@@ -156,7 +255,9 @@ fn send_smtp_sync(port: u16, rcpt: &str, subject: &str) -> Result<String, String
       return Err(resp);
     }
   }
-  let msg = format!("From: <sender@outside.test>\r\nTo: <{rcpt}>\r\nSubject: {subject}\r\n\r\nhello {subject}\r\n.\r\n");
+  let msg = format!(
+    "From: <sender@outside.test>\r\nTo: <{rcpt}>\r\nSubject: {subject}\r\n\r\nhello {subject}\r\n.\r\n"
+  );
   w.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
   let end_resp = read_reply(&mut r)?;
   let _ = w.write_all(b"QUIT\r\n");
@@ -167,7 +268,11 @@ fn send_smtp_sync(port: u16, rcpt: &str, subject: &str) -> Result<String, String
   }
 }
 
-async fn run_smtp_delivery_on_bg_thread(port: u16, rcpt: &str, subject: &str) -> Result<String, String> {
+async fn run_smtp_delivery_on_bg_thread(
+  port: u16,
+  rcpt: &str,
+  subject: &str,
+) -> Result<String, String> {
   let rcpt_owned = rcpt.to_owned();
   let subj_owned = subject.to_owned();
   hio::spawn_blocking(move || send_smtp_sync(port, &rcpt_owned, &subj_owned))
@@ -188,13 +293,22 @@ fn if137_real_smtp_delivery_respects_wildcard_rule_disable_refresh_and_tenant_is
   let smtp_port = free_tcp_port();
   hio::Runtime::new().expect("rt").block_on(async {
     let fail_reads = Rc::new(Cell::new(false));
-    let kv = ToggleFailReadKv { inner: MemKvStore::new(), fail_reads: Rc::clone(&fail_reads) };
+    let kv = ToggleFailReadKv {
+      inner: MemKvStore::new(),
+      fail_reads: Rc::clone(&fail_reads),
+    };
     let obj = MemObjStore::new();
     let plane = TenantPlane::new(kv.clone()).expect("plane");
     plane.bootstrap_root(EngineMask::ALL).await.expect("root");
 
-    let c1 = plane.create_tenant(TenantId::ROOT, TenantId::ROOT, "tenant-one", None).await.expect("t1");
-    let c2 = plane.create_tenant(TenantId::ROOT, TenantId::ROOT, "tenant-two", None).await.expect("t2");
+    let c1 = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "tenant-one", None)
+      .await
+      .expect("t1");
+    let c2 = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "tenant-two", None)
+      .await
+      .expect("t2");
     let t1 = TenantId::new(c1.tenant_id).expect("t1 id");
     let t2 = TenantId::new(c2.tenant_id).expect("t2 id");
 
@@ -222,10 +336,18 @@ fn if137_real_smtp_delivery_respects_wildcard_rule_disable_refresh_and_tenant_is
       .expect("wildcard rule on tenant 1");
 
     let mp = MailPlane::new(kv.clone(), obj.clone()).expect("mail plane");
-    let pool = mp.create_ip_pool(TenantId::ROOT, "default", true, true, 1).await.expect("pool");
+    let pool = mp
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await
+      .expect("pool");
     for (tid, dom_name, user_name) in [(t1, "t1.example", "alice"), (t2, "t2.example", "bob")] {
-      let (dom, _) = mp.create_domain(tid, dom_name, 1, pool.pool_id, 1).await.expect("domain");
-      mp.verify_domain(tid, dom.domain_id, 2).await.expect("verify");
+      let (dom, _) = mp
+        .create_domain(tid, dom_name, 1, pool.pool_id, 1)
+        .await
+        .expect("domain");
+      mp.verify_domain(tid, dom.domain_id, 2)
+        .await
+        .expect("verify");
       mp.create_account(&CreateAccountReq {
         tenant_id: tid,
         domain_id: dom.domain_id,
@@ -252,7 +374,10 @@ fn if137_real_smtp_delivery_respects_wildcard_rule_disable_refresh_and_tenant_is
     let read_err = run_smtp_delivery_on_bg_thread(smtp_port, "alice@t1.example", "read-fail")
       .await
       .expect_err("init read failure must fail SMTP delivery instead of caching 0 rules");
-    assert!(read_err.starts_with("4") || read_err.starts_with("5"), "unexpected SMTP error: {read_err}");
+    assert!(
+      read_err.starts_with("4") || read_err.starts_with("5"),
+      "unexpected SMTP error: {read_err}"
+    );
     fail_reads.set(false);
     assert_eq!(count_outbox_rows(&kv, t1).await, 0);
 
@@ -260,22 +385,39 @@ fn if137_real_smtp_delivery_respects_wildcard_rule_disable_refresh_and_tenant_is
     run_smtp_delivery_on_bg_thread(smtp_port, "alice@t1.example", "first")
       .await
       .expect("delivery 1");
-    assert_eq!(count_outbox_rows(&kv, t1).await, 1, "Table 99 must gain +1 row on wildcard match");
+    assert_eq!(
+      count_outbox_rows(&kv, t1).await,
+      1,
+      "Table 99 must gain +1 row on wildcard match"
+    );
     assert_eq!(count_outbox_rows(&kv, t2).await, 0);
 
     // Step 3: Disable rule & refresh -> next delivery to Tenant 1 adds +0 rows.
-    assert!(plane.set_rule_enabled(t1, rule.rule_id, false).await.expect("disable rule"));
+    assert!(
+      plane
+        .set_rule_enabled(t1, rule.rule_id, false)
+        .await
+        .expect("disable rule")
+    );
     plane.sync_gate_cdc().await.expect("refresh gate");
     run_smtp_delivery_on_bg_thread(smtp_port, "alice@t1.example", "second-disabled")
       .await
       .expect("delivery 2");
-    assert_eq!(count_outbox_rows(&kv, t1).await, 1, "disabling rule must emit +0 rows on next delivery");
+    assert_eq!(
+      count_outbox_rows(&kv, t1).await,
+      1,
+      "disabling rule must emit +0 rows on next delivery"
+    );
 
     // Step 4: Second tenant delivery -> 0 events.
     run_smtp_delivery_on_bg_thread(smtp_port, "bob@t2.example", "tenant2")
       .await
       .expect("delivery 3");
-    assert_eq!(count_outbox_rows(&kv, t2).await, 0, "second tenant without rules must emit 0 events");
+    assert_eq!(
+      count_outbox_rows(&kv, t2).await,
+      0,
+      "second tenant without rules must emit 0 events"
+    );
 
     stop.trigger();
     for h in handles {

@@ -37,14 +37,7 @@ use crate::error::{Error, Result};
 
 const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(3_500);
-const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(1_500);
-const SLOW_ACQUIRE_LOG_MS: u128 = 500;
-
-type AcquirePhaseMap = RefCell<HashMap<u64, (u128, Instant)>>;
-
-thread_local! {
-  static ACQUIRE_PHASE_TIMING: AcquirePhaseMap = RefCell::new(HashMap::new());
-}
+const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(5_000);
 
 struct RpcWitnessLeaseInner {
   core_idx: usize,
@@ -103,10 +96,7 @@ impl RpcWitnessLeaseAuthority {
     }
     let addr = self.inner.peer_li[idx];
     let ep = {
-      let (mut v4, mut v6) = (
-        self.inner.v4_ep.borrow_mut(),
-        self.inner.v6_ep.borrow_mut(),
-      );
+      let (mut v4, mut v6) = (self.inner.v4_ep.borrow_mut(), self.inner.v6_ep.borrow_mut());
       let slot = if addr.is_ipv6() { &mut *v6 } else { &mut *v4 };
       if let Some(e) = slot {
         Rc::clone(e)
@@ -288,12 +278,11 @@ impl NodeLeaseAuthority {
 
 impl LeaseAuthority for NodeLeaseAuthority {
   async fn begin_handoff(&mut self, shard: ShardId, owner: NodeId) -> DriverResult<LeaseGrant> {
-    let t0 = Instant::now();
     let req = LeaseBeginHandoffReq {
       shard: shard.0,
       owner: owner.0,
     };
-    let res = self
+    self
       .dispatch_grant(
         shard,
         M_LEASE_BEGIN_HANDOFF,
@@ -305,24 +294,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
           owner: owner.0,
         },
       )
-      .await;
-    let bh_ms = t0.elapsed().as_millis();
-    if res.is_ok() {
-      ACQUIRE_PHASE_TIMING.with(|m| {
-        let mut map = m.borrow_mut();
-        if map.len() >= 256 {
-          map.clear();
-        }
-        map.insert(shard.0, (bh_ms, Instant::now()));
-      });
-    } else if bh_ms > SLOW_ACQUIRE_LOG_MS {
-      log::info!(
-        "shard acquire timing: shard={} begin_handoff_ms={} ok=false",
-        shard.0,
-        bh_ms
-      );
-    }
-    res
+      .await
   }
   async fn publish(
     &mut self,
@@ -331,19 +303,13 @@ impl LeaseAuthority for NodeLeaseAuthority {
     epoch: Epoch,
     ttl_ms: u64,
   ) -> DriverResult<LeaseGrant> {
-    let (bh_ms, open_ms) = ACQUIRE_PHASE_TIMING.with(|m| {
-      m.borrow_mut()
-        .remove(&shard.0)
-        .map_or((0, 0), |(bh, bh_done)| (bh, bh_done.elapsed().as_millis()))
-    });
-    let t_pub = Instant::now();
     let req = LeasePublishReq {
       shard: shard.0,
       owner: owner.0,
       epoch: epoch.0,
       ttl_ms,
     };
-    let res = self
+    self
       .dispatch_grant(
         shard,
         M_LEASE_PUBLISH,
@@ -357,20 +323,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
           ttl_ms,
         },
       )
-      .await;
-    let pub_ms = t_pub.elapsed().as_millis();
-    if bh_ms + open_ms + pub_ms > SLOW_ACQUIRE_LOG_MS {
-      log::info!(
-        "shard acquire timing: shard={} epoch={} begin_handoff_ms={} open_shard_ms={} publish_ms={} ok={}",
-        shard.0,
-        epoch.0,
-        bh_ms,
-        open_ms,
-        pub_ms,
-        res.is_ok()
-      );
-    }
-    res
+      .await
   }
   async fn renew(
     &mut self,
@@ -488,6 +441,10 @@ pub enum KvMeshCmd {
   RemoveShard {
     shard_id: u64,
   },
+  RemoveShardIfCore {
+    shard_id: u64,
+    core_idx: usize,
+  },
   MarkDrained {
     shard_id: u64,
   },
@@ -525,6 +482,11 @@ pub fn spawn_kv_mesh_actor(
       Either::Right(Ok(cmd)) => match cmd {
         KvMeshCmd::RegisterShard { shard_id, core_idx } => { drained_shard_li.remove(&shard_id); shard_core_li.insert(shard_id, core_idx); }
         KvMeshCmd::RemoveShard { shard_id } => { shard_core_li.remove(&shard_id); }
+        KvMeshCmd::RemoveShardIfCore { shard_id, core_idx } => {
+          if shard_core_li.get(&shard_id).copied() == Some(core_idx) {
+            shard_core_li.remove(&shard_id);
+          }
+        }
         KvMeshCmd::MarkDrained { shard_id } => { shard_core_li.remove(&shard_id); drained_shard_li.insert(shard_id); }
         KvMeshCmd::IsDrained { shard_id, reply } => { let _ = reply.try_send(drained_shard_li.contains(&shard_id)); }
         KvMeshCmd::LookupShard { shard_id, reply } => { lookup_cnt = lookup_cnt.saturating_add(1); let _ = reply.try_send(shard_core_li.get(&shard_id).copied()); }
@@ -545,4 +507,3 @@ pub fn spawn_kv_mesh_actor(
   Ok(())
 }).map_err(|err| Error::Server(format!("failed to spawn kv mesh actor: {err}")))
 }
-

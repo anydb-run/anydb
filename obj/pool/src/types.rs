@@ -14,16 +14,65 @@ use crate::{
   health::HealthCfg,
 };
 
-/// Default logical chunk size for hot objects (384 KiB) before compression and EC striping.
-pub const DEFAULT_HOT_CHUNK_BYTE: usize = 384 * 1024;
-/// Reserved cold-tier logical chunk size hook (1536 KiB = 12 * 128 KiB).
+/// Default logical chunk size for hot objects (512 KiB = 2 * 256 KiB) before compression and EC striping.
+pub const DEFAULT_HOT_CHUNK_BYTE: usize = 512 * 1024;
+/// Reserved cold-tier logical chunk size hook (1536 KiB = 6 * 256 KiB).
 pub const DEFAULT_COLD_CHUNK_BYTE: usize = 1536 * 1024;
+/// Maximum payload size stored inline inside pool catalog metadata without EC shard fan-out (16 KiB).
+pub const MAX_INLINE_ITEM_BYTES: usize = 16 * 1024;
+/// Phase-1 erasure coding algorithm identifier (`ec_simd` Cauchy Reed-Solomon = 1).
+pub const POOL_ALG_EC_SIMD: u8 = 1;
+/// Reserved pool stripe header flag for Phase-2 envelope encryption (`G06`, written as 0 in Phase 1).
+pub const POOL_STRIPE_FLAG_ENCRYPTED: u8 = 1 << 0;
 /// Default storage class / tier label attached to pools when unspecified.
 pub const DEFAULT_POOL_TIER: &str = "standard";
 /// Default soft ceiling on `data_cnt + parity_cnt` per pool.
 pub const DEFAULT_MAX_EC_WIDTH: u16 = 32;
 /// Protocol hard ceiling on `data_cnt + parity_cnt` (GF(2^8) limit).
 pub const HARD_MAX_EC_WIDTH: u16 = 255;
+
+/// Storage placement tier across the 3-tier object size boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjStorageTier {
+  /// Small payload (`<= 16 KiB`) eligible for metadata inlining or `blob_pack` aggregation.
+  Inline,
+  /// Medium payload (`16 KiB + 1 ..= 1 MiB`) routed through `blob_pack` contiguous volumes.
+  Packed,
+  /// Large payload (`> 1 MiB`) stored as stripe-aligned EC chunks.
+  ErasureCoded,
+}
+
+/// Classifies `size_bytes` into its 3-tier storage placement policy (`<= 16 KiB`, `16 KiB..=1 MiB`, `> 1 MiB`).
+#[inline]
+#[must_use]
+pub const fn classify_obj_tier(size_bytes: usize) -> ObjStorageTier {
+  if size_bytes <= MAX_INLINE_ITEM_BYTES {
+    ObjStorageTier::Inline
+  } else if size_bytes <= 1024 * 1024 {
+    ObjStorageTier::Packed
+  } else {
+    ObjStorageTier::ErasureCoded
+  }
+}
+
+/// Computes an effective chunk limit dynamically aligned to an integer multiple of `profile.stripe_byte`.
+#[inline]
+#[must_use]
+pub const fn chunk_limit_for_profile(profile: EcProfile, stream_class: StreamClass) -> usize {
+  let base = match stream_class {
+    StreamClass::ColdRepack => DEFAULT_COLD_CHUNK_BYTE,
+    _ => DEFAULT_HOT_CHUNK_BYTE,
+  };
+  let stripe = profile.stripe_byte as usize;
+  if stripe == 0 {
+    return base;
+  }
+  if base <= stripe {
+    stripe
+  } else {
+    (base / stripe) * stripe
+  }
+}
 
 /// Online lifecycle state of an erasure-coded storage pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -369,16 +418,16 @@ pub struct ExpandTicket<B> {
   pub(crate) cfg: PoolCfg<B>,
 }
 
-/// O(1) incremental dual-view logical-vs-physical pool storage telemetry (`S11`).
+/// Authoritative dual-view logical-vs-physical pool storage telemetry (`S11`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolStorageStats {
-  /// Number of live objects tracked incrementally since cluster open.
+  /// Number of live ordinary EC objects tracked across the catalog (excludes pack containers).
   pub live_obj_cnt: u64,
-  /// Logical uncompressed user object bytes across live objects.
+  /// Logical uncompressed user object bytes across live ordinary EC objects.
   pub logical_bytes: u64,
-  /// Post-compression stored payload bytes before EC striping.
+  /// Post-compression stored payload bytes before EC striping (ordinary EC objects).
   pub stored_bytes: u64,
-  /// Physical shard bytes encoded across all data and parity drives.
+  /// Physical shard bytes encoded across all data and parity drives (ordinary EC objects).
   pub physical_shard_bytes: u64,
   /// Cumulative physical pack volume bytes across tracked packs.
   pub pack_total_bytes: u64,
@@ -442,12 +491,18 @@ impl PoolStorageStats {
   }
 }
 
-pub(crate) fn entry_storage_metrics(profile: EcProfile, chunks: &[ChunkMeta]) -> (u64, u64) {
+pub(crate) fn entry_storage_metrics(
+  profile: EcProfile,
+  chunks: &[ChunkMeta],
+  inline_len: Option<usize>,
+) -> (u64, u64) {
+  if let Some(len) = inline_len {
+    let n = len as u64;
+    return (n, n);
+  }
   let mut stored = 0_u64;
   let mut phys = 0_u64;
   let direct = profile.data_cnt == 1 && profile.parity_cnt == 0;
-  let unit = profile.shard_stripe_byte() as u64;
-  let stripe_len = u64::from(profile.stripe_byte.max(1));
   let total_shards = u64::from(profile.data_cnt).saturating_add(u64::from(profile.parity_cnt));
   for c in chunks {
     let slen = u64::from(c.stored_len);
@@ -455,10 +510,7 @@ pub(crate) fn entry_storage_metrics(profile: EcProfile, chunks: &[ChunkMeta]) ->
     let c_phys = if direct {
       slen
     } else {
-      slen
-        .div_ceil(stripe_len)
-        .saturating_mul(unit)
-        .saturating_mul(total_shards)
+      profile.shard_len(slen).saturating_mul(total_shards)
     };
     phys = phys.saturating_add(c_phys);
   }

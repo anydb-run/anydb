@@ -164,8 +164,7 @@ pub(super) fn validate_listener_li(
     if let Some(addr) = addr_opt
       && addr.port() != 0
     {
-      if addr.port() == admin_listen.port()
-        || port_li.iter().any(|(port, _)| *port == addr.port())
+      if addr.port() == admin_listen.port() || port_li.iter().any(|(port, _)| *port == addr.port())
       {
         return Err(Error::Invalid(format!(
           "{label} listener port {} conflicts with another listener",

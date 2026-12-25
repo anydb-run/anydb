@@ -179,7 +179,10 @@ impl<B: ObjStore> CompactionScheduler<B> {
       return Ok(());
     };
     let reason = format!("stale group manifest baseline: current {cur_ver}, planned {base_ver}");
-    let _ = self.store.fail_group_jobs(group_id, &reason, now_ms).await?;
+    let _ = self
+      .store
+      .fail_group_jobs(group_id, &reason, now_ms)
+      .await?;
     Ok(())
   }
 

@@ -12,9 +12,10 @@ use crate::{
   catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
   error::{PoolErr, PoolResult},
   health::{DriveHealth, DriveHealthTracker, HealthCfg},
+  stats::KeyLock,
   types::{
-    ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolState, PoolStorageStats,
-    validate_pool_profile,
+    ClusterCfg, ErasureSetCfg, ExpandTicket, POOL_ALG_EC_SIMD, PoolCfg, PoolCodec, PoolState,
+    PoolStorageStats, validate_pool_profile,
   },
 };
 
@@ -51,6 +52,10 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
   pub(crate) storage_stats: PoolStorageStats,
+  pub(crate) pack_raw_needle_bytes: u64,
+  pub(crate) pack_dead_reported_bytes: u64,
+  pub(crate) aux_dirty: bool,
+  pub(crate) key_locks: KeyLock,
 }
 
 /// Single-threaded erasure-coded storage pool cluster with persistent version catalog.
@@ -75,6 +80,10 @@ impl<B, M> PoolCluster<B, M> {
         write_cursor: 0,
         next_ver: 1,
         storage_stats: PoolStorageStats::default(),
+        pack_raw_needle_bytes: 0,
+        pack_dead_reported_bytes: 0,
+        aux_dirty: false,
+        key_locks: KeyLock::default(),
       })),
     }
   }
@@ -103,7 +112,7 @@ impl<B, M> PoolCluster<B, M> {
     self.state.borrow().cluster_gen
   }
 
-  /// Returns O(1) incremental dual-view logical-vs-physical storage statistics.
+  /// Returns authoritative dual-view logical-vs-physical storage statistics rebuilt on [`Self::open`].
   #[must_use]
   pub fn storage_stats(&self) -> PoolStorageStats {
     self.state.borrow().storage_stats
@@ -111,20 +120,18 @@ impl<B, M> PoolCluster<B, M> {
 
   /// Applies an incremental signed byte delta to pack volume and live needle statistics.
   pub fn record_pack_stat_delta(&self, total_delta: i64, live_delta: i64) {
-    let mut st = self.state.borrow_mut();
-    st.storage_stats.pack_total_bytes =
-      apply_signed_delta(st.storage_stats.pack_total_bytes, total_delta);
-    st.storage_stats.pack_live_bytes =
-      apply_signed_delta(st.storage_stats.pack_live_bytes, live_delta);
+    self
+      .state
+      .borrow_mut()
+      .apply_pack_delta(total_delta, live_delta);
   }
 
   /// Applies an incremental signed byte delta to deduplicated blob reference statistics.
   pub fn record_blob_ref_delta(&self, logical_delta: i64, unique_delta: i64) {
-    let mut st = self.state.borrow_mut();
-    st.storage_stats.dedup_logical_bytes =
-      apply_signed_delta(st.storage_stats.dedup_logical_bytes, logical_delta);
-    st.storage_stats.dedup_unique_bytes =
-      apply_signed_delta(st.storage_stats.dedup_unique_bytes, unique_delta);
+    self
+      .state
+      .borrow_mut()
+      .apply_blob_ref_delta(logical_delta, unique_delta);
   }
 
   /// Number of pools currently registered (including draining or decommissioned pools).
@@ -469,6 +476,8 @@ fn snapshot_topology_from<B, M>(st: &ClusterState<B, M>, cluster_gen: u64) -> Pe
       weight: p.weight,
       state: p.state,
       tier: p.tier.clone(),
+      alg_id: POOL_ALG_EC_SIMD,
+      incompat_flags: 0,
       sets: p
         .set_li
         .iter()
@@ -595,21 +604,23 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           });
         }
       }
-      let mut st = cluster.state.borrow_mut();
-      st.cluster_gen = persisted.cluster_gen;
-      st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
-      for pmeta in persisted.pools {
-        if let Some(mut local) = local_map.remove(&pmeta.pool_id) {
-          local.weight = pmeta.weight;
-          local.tier = pmeta.tier;
-          attach_pool(&mut st, local, pmeta.state)?;
+      {
+        let mut st = cluster.state.borrow_mut();
+        st.cluster_gen = persisted.cluster_gen;
+        st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
+        for pmeta in persisted.pools {
+          if let Some(mut local) = local_map.remove(&pmeta.pool_id) {
+            local.weight = pmeta.weight;
+            local.tier = pmeta.tier;
+            attach_pool(&mut st, local, pmeta.state)?;
+          }
+        }
+        // Attach any newly declared local pools only after validating persisted ones.
+        for (_, extra) in local_map {
+          attach_pool(&mut st, extra, PoolState::Active)?;
         }
       }
-      // Attach any newly declared local pools only after validating persisted ones.
-      for (_, extra) in local_map {
-        attach_pool(&mut st, extra, PoolState::Active)?;
-      }
-      drop(st);
+      cluster.rebuild_storage_stats().await?;
       return Ok(cluster);
     }
 
@@ -624,6 +635,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       persist_topo_cas(&meta_store, &topo).await?;
     }
+    cluster.rebuild_storage_stats().await?;
     Ok(cluster)
   }
 
@@ -647,6 +659,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       weight: cfg.weight,
       state: PoolState::Active,
       tier: cfg.tier.clone(),
+      alg_id: POOL_ALG_EC_SIMD,
+      incompat_flags: 0,
       sets: cfg
         .set_li
         .iter()
@@ -712,14 +726,5 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
     st.cluster_gen = next_gen;
     Ok(next_gen)
-  }
-}
-
-#[inline]
-fn apply_signed_delta(base: u64, delta: i64) -> u64 {
-  if delta >= 0 {
-    base.saturating_add(delta as u64)
-  } else {
-    base.saturating_sub(delta.unsigned_abs())
   }
 }

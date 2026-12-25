@@ -20,9 +20,7 @@ use anydb_srv::{
   config,
   server::{
     self,
-    pg::{
-      GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop,
-    },
+    pg::{GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop},
   },
 };
 use anydb_tenant::TenantPlane;
@@ -115,7 +113,9 @@ fn resume_loop_drains_pending_tenant_retire_tasks() -> TestResult {
       .await?;
     let child_tid = TenantId::new(child.tenant_id).ok_or("bad child id")?;
 
-    let immediate = plane.delete_tenant(TenantId::ROOT, parent_tid, true).await?;
+    let immediate = plane
+      .delete_tenant(TenantId::ROOT, parent_tid, true)
+      .await?;
     assert!(!immediate);
     assert!(has_pending_retire(&plane, parent_tid).await);
 
@@ -278,7 +278,12 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
       .seed("org_admin", "admin_db", "admin", TimeoutCeiling::default())
       .await?;
     let (victim, victim_db, _victim_role) = engine
-      .seed("org_victim", "victim_db", "victim", TimeoutCeiling::default())
+      .seed(
+        "org_victim",
+        "victim_db",
+        "victim",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let victim_tid = TenantId::new(victim.tenant_id).ok_or("bad victim id")?;
     let victim_org = OrgId::new(victim.tenant_id);
@@ -320,7 +325,13 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
     }
     stop.trigger();
     serve.await.map_err(|err| err.to_string())??;
-    assert!(engine.tenant_plane().load_tenant(victim_tid).await?.is_none());
+    assert!(
+      engine
+        .tenant_plane()
+        .load_tenant(victim_tid)
+        .await?
+        .is_none()
+    );
     assert!(
       engine
         .probe()
@@ -403,7 +414,13 @@ fn pg_startup_resumes_five_db_tenant_with_task_id_one() -> TestResult {
     serve.await.map_err(|err| err.to_string())??;
 
     let budget = TimeoutBudget::empty();
-    assert!(engine.tenant_plane().load_tenant(victim_tid).await?.is_none());
+    assert!(
+      engine
+        .tenant_plane()
+        .load_tenant(victim_tid)
+        .await?
+        .is_none()
+    );
     for db_id in db_id_li {
       assert!(
         engine

@@ -179,11 +179,7 @@ impl KvStore for CountingLockStore {
   }
 }
 
-async fn assert_key_locked(
-  cluster: &MockKvCluster,
-  key: &[u8],
-  expected: bool,
-) -> TestResult {
+async fn assert_key_locked(cluster: &MockKvCluster, key: &[u8], expected: bool) -> TestResult {
   let mut probe = begin(cluster, SqlTxnCfg::new().pessimistic()).await?;
   let res = probe
     .lock_key_li(&[key.to_vec()], LockStrength::Update, LockWait::NoWait)
@@ -227,10 +223,7 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(
-  cluster: &MockKvCluster,
-  cfg: SqlTxnCfg,
-) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+async fn begin(cluster: &MockKvCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
   let store = cluster.scoped_by_name("anydb")?;
   let mut txn = SqlTxn::begin(store, cfg).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;

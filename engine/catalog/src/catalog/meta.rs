@@ -425,7 +425,7 @@ impl<B: KvStore> Catalog<B> {
   );
 }
 
-fn direct_name_kind(kind: MetaKind) -> Option<CatalogNameKind> {
+pub(in crate::catalog) fn direct_name_kind(kind: MetaKind) -> Option<CatalogNameKind> {
   match kind {
     MetaKind::View => Some(CatalogNameKind::View),
     MetaKind::Sequence => Some(CatalogNameKind::Sequence),
@@ -453,12 +453,12 @@ fn meta_kind_for_name(name_kind: CatalogNameKind) -> MetaKind {
   }
 }
 
-fn decode_u64_be_val(raw: &[u8]) -> Result<u64> {
+pub(in crate::catalog) fn decode_u64_be_val(raw: &[u8]) -> Result<u64> {
   let bytes: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptValue)?;
   Ok(u64::from_be_bytes(bytes))
 }
 
-fn decode_db_named_val(raw: &[u8]) -> Option<(u64, u64)> {
+pub(in crate::catalog) fn decode_db_named_val(raw: &[u8]) -> Option<(u64, u64)> {
   if raw.len() != 16 {
     return None;
   }

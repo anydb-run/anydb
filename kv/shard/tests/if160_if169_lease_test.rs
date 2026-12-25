@@ -20,8 +20,8 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_consensus::{
   CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
   lease_sm::{
-    LeaseCmd, PendingHandoff, ServiceableLease, ShardAuthEntry, codec::encode_snapshot_entries,
-    decode_cmd, encode_cmd,
+    LeaseCmd, ShardAuthEntry, ShardLeaseState, codec::encode_snapshot_entries, decode_cmd,
+    encode_cmd,
   },
 };
 use anydb_kv_format::WalOp;
@@ -542,44 +542,26 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   cli3.authoritative_sync_view(ShardId(3)).await.unwrap();
   cli3.compact_log().await.unwrap();
 
-  // 4. IF168: reject duplicate shard, pending+serviceable both set, and fenced_epoch < epoch snapshots.
+  // 4. IF168: reject duplicate shard and fenced_epoch < epoch snapshots.
   let dup_entry = ShardAuthEntry {
     fenced_epoch: 1,
-    pending: None,
-    serviceable: None,
+    state: ShardLeaseState::Empty,
   };
   let dup_snap = encode_snapshot_entries(&[(7, dup_entry), (7, dup_entry)]);
-  let both_snap = encode_snapshot_entries(&[(
-    7,
-    ShardAuthEntry {
-      fenced_epoch: 1,
-      pending: Some(PendingHandoff { owner: 1, epoch: 1 }),
-      serviceable: Some(ServiceableLease {
-        owner: 1,
-        epoch: 1,
-        seq: 1,
-        ttl_ms: 500,
-      }),
-    },
-  )]);
   let bad_epoch_snap = encode_snapshot_entries(&[(
     7,
     ShardAuthEntry {
       fenced_epoch: 1,
-      pending: None,
-      serviceable: Some(ServiceableLease {
+      state: ShardLeaseState::Serviceable {
         owner: 1,
         epoch: 2, // serviceable epoch = 2 > fenced_epoch!
         seq: 1,
         ttl_ms: 500,
-      }),
+      },
     },
   )]);
 
-  for (idx, bad_bytes) in [dup_snap, both_snap, bad_epoch_snap]
-    .into_iter()
-    .enumerate()
-  {
+  for (idx, bad_bytes) in [dup_snap, bad_epoch_snap].into_iter().enumerate() {
     let (ds, mgr_s) = make_mgr(
       &format!("if168-{idx}"),
       NodeId(1),

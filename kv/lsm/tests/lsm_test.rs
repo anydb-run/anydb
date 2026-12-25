@@ -360,15 +360,14 @@ async fn m04_publish_compaction_cas_and_stale_baseline_rejection() {
     )
     .await
     .unwrap();
-  let out_meta = SstMeta {
-    sst_id: 3,
-    level: 1,
-    obj_key: out_key_str,
-    min_key: built.min_key,
-    max_key: built.max_key,
-    size_byte: built.bytes.len() as u64,
-    entry_cnt: built.entry_cnt,
-  };
+  let out_meta = SstMeta::new(
+    3,
+    1,
+    built.min_key,
+    built.max_key,
+    built.bytes.len() as u64,
+    built.entry_cnt,
+  );
 
   let ver_before = lsm.manifest_obj_ver().unwrap();
   let ver_after = lsm

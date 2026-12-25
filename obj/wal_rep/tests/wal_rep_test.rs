@@ -117,6 +117,8 @@ struct TrackReplica {
   inner: MemObjStore,
   tamper_put_checksum: Rc<Cell<bool>>,
   put_delay_ms: Rc<Cell<u64>>,
+  pre_first_chunk_delay_ms: Rc<Cell<u64>>,
+  early_truncate_after_chunks: Rc<Cell<Option<usize>>>,
   fail_get_stream_corrupt: Rc<Cell<bool>>,
   get_cnt: Rc<Cell<usize>>,
 }
@@ -127,6 +129,8 @@ impl TrackReplica {
       inner: MemObjStore::new(),
       tamper_put_checksum: Rc::new(Cell::new(false)),
       put_delay_ms: Rc::new(Cell::new(0)),
+      pre_first_chunk_delay_ms: Rc::new(Cell::new(0)),
+      early_truncate_after_chunks: Rc::new(Cell::new(None)),
       fail_get_stream_corrupt: Rc::new(Cell::new(false)),
       get_cnt: Rc::new(Cell::new(0)),
     }
@@ -165,11 +169,27 @@ impl ObjStore for TrackReplica {
 }
 
 impl ObjStreamStore for TrackReplica {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
+    let pre_delay = self.pre_first_chunk_delay_ms.get();
+    if pre_delay > 0 {
+      sleep(Duration::from_millis(pre_delay)).await;
+    }
+    if let Some(limit) = self.early_truncate_after_chunks.get() {
+      let mut buf = Vec::new();
+      for _ in 0..limit {
+        let Some(chunk) = next_chunk().await? else {
+          break;
+        };
+        buf.extend_from_slice(&chunk);
+      }
+      let mut meta = self.inner.put(&init.key, &buf, init.cond).await?;
+      meta.checksum = Checksum::new(meta.checksum.alg, meta.checksum.value ^ 0x1357_2468);
+      return Ok(meta);
+    }
     let delay = self.put_delay_ms.get();
     if delay > 0 {
       sleep(Duration::from_millis(delay)).await;
@@ -218,11 +238,14 @@ async fn rv24_04_put_stream_keeps_slow_healthy_replica_when_fast_replica_returns
   let mut idx = 0_usize;
 
   let meta = wal
-    .put_stream(StreamPutInit::new(key.clone(), PutCond::if_absent()), || {
-      let out = chunks.get(idx).cloned();
-      idx += 1;
-      async move { Ok(out) }
-    })
+    .put_stream(
+      StreamPutInit::new(key.clone(), PutCond::if_absent()),
+      || {
+        let out = chunks.get(idx).cloned();
+        idx += 1;
+        async move { Ok(out) }
+      },
+    )
     .await
     .unwrap();
   assert_eq!(meta.size_byte, payload.len() as u64);
@@ -279,7 +302,10 @@ async fn rv24_04_list_page_avoids_n_plus_1_per_key_quorum_reads() {
     r.get_cnt.set(0);
   }
 
-  let page = wal.list_page(&ListPageReq::prefix("item/", 20)).await.unwrap();
+  let page = wal
+    .list_page(&ListPageReq::prefix("item/", 20))
+    .await
+    .unwrap();
   assert_eq!(page.item_li.len(), 20);
   for (i, item) in page.item_li.iter().enumerate() {
     assert_eq!(item.key.as_str(), format!("item/{i:02}"));
@@ -289,5 +315,66 @@ async fn rv24_04_list_page_avoids_n_plus_1_per_key_quorum_reads() {
   assert!(
     total_meta_gets <= 20,
     "expected <= 1 single-replica slot read per agreed key (<= 20), got {total_meta_gets}"
+  );
+}
+
+#[hio::test]
+async fn rv34_01_early_truncated_replica_does_not_evict_healthy_slow_replica() {
+  let (wal, reps) = make_tracked_group();
+  // r0 returns early Ok(bad_meta) after chunk 0 without pulling remaining chunks or EOF.
+  reps[0].early_truncate_after_chunks.set(Some(1));
+  // r2 delays before pulling chunk 0 so r1 advances through the max_inflight=2 window first.
+  reps[2].pre_first_chunk_delay_ms.set(15);
+
+  let key = ObjKey::parse("rv34/early-trunc/quorum").unwrap();
+  let payload: Vec<u8> = (0..16_384).map(|i| ((i * 23 + 5) & 0xff) as u8).collect();
+  let chunks: Vec<Vec<u8>> = payload.chunks(4096).map(<[u8]>::to_vec).collect();
+  let mut idx = 0_usize;
+
+  let mut init = StreamPutInit::new(key.clone(), PutCond::if_absent());
+  init.chunk_byte = 4096;
+  init.max_inflight = 2;
+  let meta = wal
+    .put_stream(init, || {
+      let out = chunks.get(idx).cloned();
+      idx += 1;
+      async move { Ok(out) }
+    })
+    .await
+    .unwrap();
+  assert_eq!(meta.size_byte, payload.len() as u64);
+  assert_eq!(meta.checksum, Checksum::crc32c(&payload));
+  assert_eq!(wal.get(&key).await.unwrap().data, payload);
+}
+
+#[hio::test]
+async fn rv34_01_two_early_truncated_replicas_fail_quorum_immediately() {
+  let (wal, reps) = make_tracked_group();
+  reps[0].early_truncate_after_chunks.set(Some(1));
+  reps[1].early_truncate_after_chunks.set(Some(1));
+
+  let key = ObjKey::parse("rv34/early-trunc/fail").unwrap();
+  let payload: Vec<u8> = (0..16_384).map(|i| ((i * 19 + 1) & 0xff) as u8).collect();
+  let chunks: Vec<Vec<u8>> = payload.chunks(4096).map(<[u8]>::to_vec).collect();
+  let idx = Rc::new(Cell::new(0_usize));
+
+  let mut init = StreamPutInit::new(key, PutCond::if_absent());
+  init.chunk_byte = 4096;
+  init.max_inflight = 2;
+  let err = wal
+    .put_stream(init, || {
+      let i = idx.get();
+      idx.set(i + 1);
+      let out = chunks.get(i).cloned();
+      async move { Ok(out) }
+    })
+    .await
+    .unwrap_err();
+  assert!(matches!(err, ObjErr::Backend(_)));
+  // Quorum broke right after chunk 0 before EOF/tail chunks were pulled.
+  assert!(
+    idx.get() <= 2,
+    "expected early abort before draining tail chunks, pulled {}",
+    idx.get()
   );
 }

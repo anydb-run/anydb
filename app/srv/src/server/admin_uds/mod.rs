@@ -5,16 +5,16 @@
 //! `anydb_cli`'s local UDS protocol.
 
 use core::{str, time::Duration};
-use std::{
-  path::{Path, PathBuf},
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
 #[cfg(unix)]
 use std::{
   fs,
   io::ErrorKind,
   os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+};
+use std::{
+  path::{Path, PathBuf},
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_net::Shutdown;
@@ -329,7 +329,7 @@ async fn process_admin_request<B: KvStore + Clone>(
         &admin_user,
         password.as_bytes(),
         EngineMask::from_raw(engine_mask),
-        Duration::from_millis(4_500),
+        Duration::from_millis(9_500),
       )
       .await
       {

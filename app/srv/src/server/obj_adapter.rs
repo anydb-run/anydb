@@ -9,19 +9,19 @@ use std::rc::Rc;
 use anydb_obj_disk::DiskObjStore;
 #[cfg(feature = "role-obj")]
 use anydb_obj_pool::{DriveSpec, PoolCluster};
+use anydb_obj_server::PeerObjClient;
 #[cfg(feature = "role-obj")]
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
-use anydb_obj_server::PeerObjClient;
 #[cfg(feature = "role-obj")]
 use anydb_spi_obj::{ChecksumHasher, ObjErr};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
-  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
+use hio::PlatDriver;
 #[cfg(feature = "role-obj")]
 use hio::spawn_local;
-use hio::PlatDriver;
 #[cfg(feature = "role-obj")]
 use hio_chan::mpmc;
 #[cfg(feature = "role-obj")]

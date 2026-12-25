@@ -11,6 +11,7 @@ mod io;
 mod ops;
 mod pack;
 mod read;
+mod stats;
 mod stream;
 mod types;
 
@@ -24,7 +25,8 @@ pub use pack::{
 };
 pub use types::{
   ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH,
-  DEFAULT_POOL_TIER, DriveSpec, ErasureSetCfg, ExpandTicket, HARD_MAX_EC_WIDTH, ObjLocator,
-  PoolCfg, PoolState, PoolStorageStats, host_interleaved_set, interleave_host_drives,
-  single_drive_profile,
+  DEFAULT_POOL_TIER, DriveSpec, ErasureSetCfg, ExpandTicket, HARD_MAX_EC_WIDTH,
+  MAX_INLINE_ITEM_BYTES, ObjLocator, ObjStorageTier, POOL_ALG_EC_SIMD, POOL_STRIPE_FLAG_ENCRYPTED,
+  PoolCfg, PoolState, PoolStorageStats, chunk_limit_for_profile, classify_obj_tier,
+  host_interleaved_set, interleave_host_drives, single_drive_profile,
 };

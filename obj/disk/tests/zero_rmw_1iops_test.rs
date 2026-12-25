@@ -424,7 +424,11 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
       .map(|i| ((i * 73 + 17) & 0xff) as u8)
       .collect();
     let raw_meta = store
-      .put(&raw_key, &raw_data, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .put(
+        &raw_key,
+        &raw_data,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
       .unwrap();
 
@@ -487,7 +491,11 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
 
     let empty_key = ObjKey::parse("s09/direct-empty").unwrap();
     let empty_meta = store
-      .put(&empty_key, b"", PutCond::if_absent().with_codec(CodecKind::Raw))
+      .put(
+        &empty_key,
+        b"",
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
       .unwrap();
     assert_eq!(

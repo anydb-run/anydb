@@ -677,7 +677,10 @@ fn pending_li_rejects_malformed_gc_task_row_until_drain_cleans_it() -> TestResul
 
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
-    assert_eq!(drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await?, 0);
+    assert_eq!(
+      drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await?,
+      0
+    );
     assert!(queue.pending_li(&kv, budget).await?.is_empty());
     Ok(())
   })

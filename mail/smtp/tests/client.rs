@@ -112,13 +112,13 @@ impl SmtpOutboundSpi for TestOutbound {
     Ok("out.sender.test".to_owned())
   }
 
-  async fn dkim_key(&self, sender_domain: &str) -> Result<Option<DkimSignMaterial>, Self::Err> {
-    Ok(Some(DkimSignMaterial {
+  async fn dkim_key(&self, sender_domain: &str) -> Result<Vec<DkimSignMaterial>, Self::Err> {
+    Ok(vec![DkimSignMaterial {
       domain: sender_domain.to_owned(),
       selector: "s1".to_owned(),
       key: DkimKey::Ed25519(self.dkim_key.clone()),
       header_li: Vec::new(),
-    }))
+    }])
   }
 }
 
@@ -225,6 +225,192 @@ impl SmtpDeliverSpi for CaptureDeliver {
 
   async fn abort(&self, _tx: Self::Tx) {
     self.abort_cnt.set(self.abort_cnt.get() + 1);
+  }
+}
+
+struct DualOutbound {
+  picker: RecordingPicker,
+  keys: Vec<(String, DkimKey)>,
+}
+
+impl SmtpOutboundSpi for DualOutbound {
+  type Picker = RecordingPicker;
+  type Err = &'static str;
+
+  fn picker(&self) -> &Self::Picker {
+    &self.picker
+  }
+
+  async fn helo_host(&self, _src_ip: IpAddr, _sender_domain: &str) -> Result<String, Self::Err> {
+    Ok("out.dual.test".to_owned())
+  }
+
+  async fn dkim_key(&self, sender_domain: &str) -> Result<Vec<DkimSignMaterial>, Self::Err> {
+    Ok(
+      self
+        .keys
+        .iter()
+        .map(|(selector, key)| DkimSignMaterial {
+          domain: sender_domain.to_owned(),
+          selector: selector.clone(),
+          key: key.clone(),
+          header_li: Vec::new(),
+        })
+        .collect(),
+    )
+  }
+}
+
+#[test]
+fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
+  use hio_exec::spawn_local;
+  use hio_smtp::{DirectTarget, SendOutcome, SmtpServer, SmtpServerCfg};
+  use hio_sync::AbortSource;
+  use hio_tcp::TcpListener;
+  use mail_auth_core::{DkimAlg, DkimVerifyOpts, RsaKeyPair, verify_dkim_all};
+
+  let rsa = RsaKeyPair::from_seed([0x42_u8; 32]).expect("rsa key");
+  let rsa_txt = rsa.dkim_txt_value().expect("rsa txt");
+  let ed = Ed25519KeyPair::generate().expect("ed key");
+  let ed_txt = ed.dkim_txt_value();
+
+  // Case 1: both RSA-2048 (s1) and Ed25519 (s2) active -> outbound message carries two valid DKIM signatures.
+  {
+    let (exec, core, pool) = setup();
+    let mail_li = Rc::new(RefCell::new(Vec::new()));
+    let abort_cnt = Rc::new(Cell::new(0));
+    let deliver = CaptureDeliver {
+      mail_li: Rc::clone(&mail_li),
+      abort_cnt,
+    };
+
+    exec.block_on(async {
+      let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
+      let addr = listener.local_addr().expect("addr");
+      let server = SmtpServer::plaintext(SmtpServerCfg::inbound("mx.dual.test"), pool);
+      let abort = AbortSource::new();
+      let token = abort.token();
+      let srv_task = spawn_local(async move {
+        let _ = server
+          .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+          .await;
+      });
+
+      let outbound = DualOutbound {
+        picker: RecordingPicker::default(),
+        keys: vec![
+          ("s1".to_owned(), DkimKey::Rsa(rsa.clone())),
+          ("s2".to_owned(), DkimKey::Ed25519(ed.clone())),
+        ],
+      };
+      let client = SmtpClient::new(
+        core,
+        SmtpClientCfg::new(addr),
+        outbound,
+        test_client_tls_cfg(),
+      );
+      let raw = b"From: alice@sender.test\r\nTo: bob@mx.dual.test\r\nSubject: dual\r\n\r\nhello dual\r\n";
+      let res_li = client
+        .send_direct(
+          DirectTarget::new(addr, "mx.dual.test"),
+          "alice@sender.test",
+          "sender.test",
+          &["bob@mx.dual.test".to_owned()],
+          raw,
+        )
+        .await
+        .expect("send dual");
+      assert!(matches!(res_li[0].outcome, SendOutcome::Delivered { .. }));
+
+      abort.abort();
+      let _ = srv_task.await;
+    });
+
+    let stored = &mail_li.borrow()[0];
+    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| {
+      match (dom, sel) {
+        ("sender.test", "s1") => Ok(rsa_txt.clone()),
+        ("sender.test", "s2") => Ok(ed_txt.clone()),
+        _ => Err(mail_auth_core::Error::InvalidPublicKey),
+      }
+    });
+    assert_eq!(checks.len(), 2);
+    let mut saw_rsa = false;
+    let mut saw_ed = false;
+    for chk in checks {
+      chk.result.expect("each DKIM signature must verify");
+      let sig = chk.sig.expect("parsed sig");
+      assert_eq!(sig.domain, "sender.test");
+      match (sig.selector, sig.alg) {
+        ("s1", DkimAlg::Rsa2048Sha256) => saw_rsa = true,
+        ("s2", DkimAlg::Ed25519Sha256) => saw_ed = true,
+        other => panic!("unexpected selector/alg: {other:?}"),
+      }
+    }
+    assert!(saw_rsa && saw_ed, "both RSA and Ed25519 signatures required");
+  }
+
+  // Case 2: only Ed25519 (s2) active -> outbound message carries exactly one signature.
+  {
+    let (exec, core, pool) = setup();
+    let mail_li = Rc::new(RefCell::new(Vec::new()));
+    let abort_cnt = Rc::new(Cell::new(0));
+    let deliver = CaptureDeliver {
+      mail_li: Rc::clone(&mail_li),
+      abort_cnt,
+    };
+
+    exec.block_on(async {
+      let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
+      let addr = listener.local_addr().expect("addr");
+      let server = SmtpServer::plaintext(SmtpServerCfg::inbound("mx.dual.test"), pool);
+      let abort = AbortSource::new();
+      let token = abort.token();
+      let srv_task = spawn_local(async move {
+        let _ = server
+          .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+          .await;
+      });
+
+      let outbound = DualOutbound {
+        picker: RecordingPicker::default(),
+        keys: vec![("s2".to_owned(), DkimKey::Ed25519(ed.clone()))],
+      };
+      let client = SmtpClient::new(
+        core,
+        SmtpClientCfg::new(addr),
+        outbound,
+        test_client_tls_cfg(),
+      );
+      let raw = b"From: alice@sender.test\r\nTo: bob@mx.dual.test\r\nSubject: single\r\n\r\nhello single\r\n";
+      let res_li = client
+        .send_direct(
+          DirectTarget::new(addr, "mx.dual.test"),
+          "alice@sender.test",
+          "sender.test",
+          &["bob@mx.dual.test".to_owned()],
+          raw,
+        )
+        .await
+        .expect("send single");
+      assert!(matches!(res_li[0].outcome, SendOutcome::Delivered { .. }));
+
+      abort.abort();
+      let _ = srv_task.await;
+    });
+
+    let stored = &mail_li.borrow()[0];
+    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| {
+      match (dom, sel) {
+        ("sender.test", "s2") => Ok(ed_txt.clone()),
+        _ => Err(mail_auth_core::Error::InvalidPublicKey),
+      }
+    });
+    assert_eq!(checks.len(), 1);
+    checks[0].result.as_ref().expect("single sig verifies");
+    let sig = checks[0].sig.as_ref().expect("parsed sig");
+    assert_eq!(sig.selector, "s2");
+    assert_eq!(sig.alg, DkimAlg::Ed25519Sha256);
   }
 }
 

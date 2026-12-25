@@ -386,9 +386,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
   }
 }
 
-fn ctx_deadline_ms(ctx: &CallCtx) -> Option<DeadlineMs> {
-  let rem = ctx.remaining()?;
-  deadline_ms_from_remaining(rem).ok()
+fn ctx_deadline_ms(ctx: &CallCtx) -> Result<Option<DeadlineMs>, KvRpcErr> {
+  ctx.remaining().map(deadline_ms_from_remaining).transpose()
 }
 
 fn check_wire_ver(ver: u16) -> Result<(), KvRpcErr> {
@@ -509,7 +508,7 @@ async fn dispatch<S: KvLocalStore>(
           ShardId(req.shard_id),
           req.epoch.map(Epoch),
           req,
-          ctx_deadline_ms(ctx),
+          ctx_deadline_ms(ctx)?,
         )
         .await?;
       encode_msg(&resp).map_err(map_rpc_err)

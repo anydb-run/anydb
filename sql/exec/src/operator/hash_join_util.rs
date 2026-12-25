@@ -259,12 +259,7 @@ const fn int_slice_fits_i64(slice: IntSlice<'_>) -> bool {
 /// Reads one physical integer cell as `Option<i64>` without boxing a `Datum`.
 #[inline]
 fn int_slice_i64(slice: IntSlice<'_>, phys: usize) -> Result<Option<i64>> {
-  let check_null = |words: Option<&[u64]>| {
-    words.is_some_and(|w| {
-      w.get(phys / 64)
-        .is_some_and(|word| word & (1_u64 << (phys % 64)) != 0)
-    })
-  };
+  let check_null = |words: Option<&[u64]>| words.is_some_and(|w| bitmap_get(w, phys));
   match slice {
     IntSlice::Int1(s, w) => {
       if check_null(w) {

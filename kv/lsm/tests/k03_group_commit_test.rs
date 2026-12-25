@@ -7,6 +7,7 @@ use core::{
 use std::{
   collections::BTreeMap,
   env, fs,
+  io::Error as StdIoError,
   path::PathBuf,
   process,
   rc::Rc,
@@ -18,7 +19,7 @@ use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::{spawn_local, time::sleep};
@@ -30,6 +31,8 @@ struct CountingState {
   sst_puts: usize,
   delay_ms: u64,
   pause_next_wal: bool,
+  pause_next_sst: bool,
+  fail_wal_suffix: Option<String>,
   max_frozen: usize,
   max_queued_wal_bytes: usize,
 }
@@ -82,22 +85,36 @@ impl Future for SuspendForever {
 
 impl ObjStore for CountingObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let (is_wal, is_sst, delay_ms, pause) = {
+    let (is_wal, is_sst, delay_ms, pause, fail_wal) = {
       let mut st = self.state.borrow_mut();
       let is_wal = key.as_str().contains("/wal/");
       let is_sst = key.as_str().contains("/sst/");
-      let pause = is_wal && st.pause_next_wal;
+      let mut pause = is_wal && st.pause_next_wal;
       if pause {
         st.pause_next_wal = false;
       }
+      if is_sst && st.pause_next_sst {
+        st.pause_next_sst = false;
+        pause = true;
+      }
+      let fail_wal = is_wal
+        && st
+          .fail_wal_suffix
+          .as_ref()
+          .is_some_and(|sfx| key.as_str().ends_with(sfx));
       if is_wal {
         st.wal_puts += 1;
       }
       if is_sst {
         st.sst_puts += 1;
       }
-      (is_wal, is_sst, st.delay_ms, pause)
+      (is_wal, is_sst, st.delay_ms, pause, fail_wal)
     };
+    if fail_wal {
+      return Err(ObjErr::Io(Box::new(StdIoError::other(
+        "injected wal put failure",
+      ))));
+    }
     if pause {
       SuspendForever.await;
     }
@@ -406,4 +423,82 @@ async fn k03_leader_cancel_hands_off_to_remaining_waiters() {
   assert_eq!(e1.get(b"follower").await.unwrap(), Some(b"ok".to_vec()));
 
   let _ = fs::remove_dir_all(dir1);
+}
+
+#[hio::test]
+async fn sf11_split_wal_partial_persist_preserves_seq_and_blocks_ghost_writes() {
+  let obj = CountingObjStore::new(0);
+  let mut cfg = LsmCfg::new(8, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.wal_group_max_bytes = 64 * 1024;
+  let (dir1, e1) = open_with_cfg("sf11_a", cfg, obj.clone()).await;
+
+  assert_eq!(e1.put(b"pre".to_vec(), b"v1".to_vec()).await.unwrap(), 1);
+
+  // Pause flush at SST write so `in_flight_flush.flushed_seq == 1` (`split_at = Some(1)`).
+  obj.state.borrow_mut().pause_next_sst = true;
+  {
+    let flush_fut = e1.flush();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut pinned = pin!(flush_fut);
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+  }
+
+  // Allow seg1 (`wal/.../1`, pending async write) to persist, fail seg2 (`wal/.../2`, sync batch).
+  obj.state.borrow_mut().fail_wal_suffix = Some(format!("{:020}", 2));
+  let h1 = {
+    let eng = e1.clone();
+    spawn_local(async move {
+      eng
+        .write_batch(
+          vec![WalOp::put(b"ghost1".to_vec(), b"bad1".to_vec())],
+          Some(DurabilityMode::SyncWal),
+        )
+        .await
+    })
+  };
+  let h2 = {
+    let eng = e1.clone();
+    spawn_local(async move {
+      eng
+        .write_batch(
+          vec![WalOp::put(b"ghost2".to_vec(), b"bad2".to_vec())],
+          Some(DurabilityMode::SyncWal),
+        )
+        .await
+    })
+  };
+
+  assert!(h1.await.unwrap().is_err());
+  assert!(h2.await.unwrap().is_err());
+  assert_eq!(e1.durable_wal_seq(), 1);
+  assert_eq!(e1.next_seq(), 2);
+  assert_eq!(e1.get(b"pre").await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(e1.get(b"ghost1").await.unwrap(), None);
+  assert_eq!(e1.get(b"ghost2").await.unwrap(), None);
+
+  // Clear fault and verify fresh write takes seq 2 cleanly and flush + reopen match state.
+  obj.state.borrow_mut().fail_wal_suffix = None;
+  let clean_seq = e1
+    .write_batch(
+      vec![WalOp::put(b"clean".to_vec(), b"ok".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    )
+    .await
+    .unwrap();
+  assert_eq!(clean_seq, 2);
+  assert_eq!(e1.next_seq(), 3);
+  e1.flush().await.unwrap().unwrap();
+
+  let (dir2, e2) = open_with_cfg("sf11_b", LsmCfg::new(8, Epoch(2)), obj).await;
+  assert_eq!(e2.get(b"pre").await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(e2.get(b"clean").await.unwrap(), Some(b"ok".to_vec()));
+  assert_eq!(e2.get(b"ghost1").await.unwrap(), None);
+  assert_eq!(e2.get(b"ghost2").await.unwrap(), None);
+  assert_eq!(e2.next_seq(), 3);
+
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
 }

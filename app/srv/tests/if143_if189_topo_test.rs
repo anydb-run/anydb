@@ -58,31 +58,138 @@ struct MockKvStore {
 }
 
 impl KvLocalStore for MockKvStore {
-  async fn get(&self, _shard: ShardId, _epoch: Option<Epoch>, _key: &[u8]) -> Result<Option<Vec<u8>>, KvRpcErr> {
+  async fn get(
+    &self,
+    _shard: ShardId,
+    _epoch: Option<Epoch>,
+    _key: &[u8],
+  ) -> Result<Option<Vec<u8>>, KvRpcErr> {
     self.hits.set(self.hits.get() + 1);
     Ok(Some(b"ok".to_vec()))
   }
-  async fn put(&self, _shard: ShardId, _epoch: Option<Epoch>, _key: Vec<u8>, _val: Vec<u8>) -> Result<(), KvRpcErr> {
+  async fn put(
+    &self,
+    _shard: ShardId,
+    _epoch: Option<Epoch>,
+    _key: Vec<u8>,
+    _val: Vec<u8>,
+  ) -> Result<(), KvRpcErr> {
     Ok(())
   }
-  async fn delete(&self, _shard: ShardId, _epoch: Option<Epoch>, _key: Vec<u8>) -> Result<(), KvRpcErr> {
+  async fn delete(
+    &self,
+    _shard: ShardId,
+    _epoch: Option<Epoch>,
+    _key: Vec<u8>,
+  ) -> Result<(), KvRpcErr> {
     Ok(())
   }
-  async fn scan(&self, _shard: ShardId, _epoch: Option<Epoch>, _req: &KvScanReq) -> Result<Vec<KvScanItem>, KvRpcErr> {
+  async fn scan(
+    &self,
+    _shard: ShardId,
+    _epoch: Option<Epoch>,
+    _req: &KvScanReq,
+  ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     Ok(Vec::new())
   }
-  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: hlc_clock::HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
-  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_prepare(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnCommitReq,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_status(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnStatusReq,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_unlock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockReq,
+  ) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_get(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_single_commit(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnPrepareReq,
+    _ts: hlc_clock::HlcTs,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_scan(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_lock(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnLockReq,
+    _d: Option<DeadlineMs>,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_unlock_pess(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnUnlockPessReq,
+  ) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_delete_range(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnDeleteRangeReq,
+  ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn poll_cdc(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
 }
 
 fn test_plain_cfg(core_id: u8) -> PlainCfg {
@@ -101,12 +208,24 @@ fn loopback_ep(core_id: u8) -> PlainEndpoint<PlatDriver> {
 type WireAllocResp = (bool, u64, u64, u32, Vec<u8>, String);
 type WireSyncResp = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);
 
-fn ep_sock(addr: SocketAddr) -> NodeEndpointSet { single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL).expect("valid ep") }
-fn ep_str(s: &str) -> NodeEndpointSet { ep_sock(s.parse().expect("parse sock")) }
-fn ep_wire(s: &str) -> Vec<u8> { encode_endpoint_set(&ep_str(s)) }
-fn loc_w() -> (u16, u16, u16, u8, u8) { Locality::default().to_raw_parts() }
-fn net_str(s: &str) -> (Locality, NodeEndpointSet) { (Locality::default(), ep_str(s)) }
-fn net_sock(addr: SocketAddr) -> (Locality, NodeEndpointSet) { (Locality::default(), ep_sock(addr)) }
+fn ep_sock(addr: SocketAddr) -> NodeEndpointSet {
+  single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL).expect("valid ep")
+}
+fn ep_str(s: &str) -> NodeEndpointSet {
+  ep_sock(s.parse().expect("parse sock"))
+}
+fn ep_wire(s: &str) -> Vec<u8> {
+  encode_endpoint_set(&ep_str(s))
+}
+fn loc_w() -> (u16, u16, u16, u8, u8) {
+  Locality::default().to_raw_parts()
+}
+fn net_str(s: &str) -> (Locality, NodeEndpointSet) {
+  (Locality::default(), ep_str(s))
+}
+fn net_sock(addr: SocketAddr) -> (Locality, NodeEndpointSet) {
+  (Locality::default(), ep_sock(addr))
+}
 
 #[test]
 fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
@@ -123,13 +242,43 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
 
     // Step 1: deterministic ordered history across two coordinators.
     for coord in [&coord_a, &coord_b] {
-      let inc1 = coord.allocate_incarnation(NodeId(1), (Locality::default(), ep1.clone()), NodeRoleMask::DATA | NodeRoleMask::QUERY, NodeRoleMask::EMPTY, false).await.expect("alloc inc1");
+      let inc1 = coord
+        .allocate_incarnation(
+          NodeId(1),
+          (Locality::default(), ep1.clone()),
+          NodeRoleMask::DATA | NodeRoleMask::QUERY,
+          NodeRoleMask::EMPTY,
+          false,
+        )
+        .await
+        .expect("alloc inc1");
       assert_eq!(inc1, 1);
-      coord.authoritative_announce(MemberUpdate {
-        id: NodeId(1), incarnation: inc1, locality: Locality::default(), endpoint_li: ep1.clone(),
-        roles: NodeRoleMask::DATA | NodeRoleMask::QUERY, ready_roles: NodeRoleMask::DATA, active: true,
-      }, Vec::new(), 16).await.expect("activate data");
-      let inc2 = coord.allocate_incarnation(NodeId(2), (Locality::default(), ep2.clone()), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("alloc inc2");
+      coord
+        .authoritative_announce(
+          MemberUpdate {
+            id: NodeId(1),
+            incarnation: inc1,
+            locality: Locality::default(),
+            endpoint_li: ep1.clone(),
+            roles: NodeRoleMask::DATA | NodeRoleMask::QUERY,
+            ready_roles: NodeRoleMask::DATA,
+            active: true,
+          },
+          Vec::new(),
+          16,
+        )
+        .await
+        .expect("activate data");
+      let inc2 = coord
+        .allocate_incarnation(
+          NodeId(2),
+          (Locality::default(), ep2.clone()),
+          NodeRoleMask::DATA,
+          NodeRoleMask::DATA,
+          true,
+        )
+        .await
+        .expect("alloc inc2");
       assert_eq!(inc2, 1);
       // Prefix override + shard grant + revoke (creates tombstone) + member drain/down.
       coord
@@ -145,14 +294,22 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
         }])
         .await
         .expect("prefix override");
-      coord.upsert_shard_grant(ShardId(2), NodeId(1), Epoch::new(4)).await;
+      coord
+        .upsert_shard_grant(ShardId(2), NodeId(1), Epoch::new(4))
+        .await;
     }
 
     let (_, snap_before_revoke) = coord_a.snapshot().await.expect("snap before revoke");
     for coord in [&coord_a, &coord_b] {
       coord.remove_shard_grant(ShardId(2), NodeId(1)).await;
-      coord.begin_drain_member(NodeId(2), 1).await.expect("begin drain");
-      coord.mark_down_member(NodeId(2), 1).await.expect("mark down");
+      coord
+        .begin_drain_member(NodeId(2), 1)
+        .await
+        .expect("begin drain");
+      coord
+        .mark_down_member(NodeId(2), 1)
+        .await
+        .expect("mark down");
     }
 
     let (sc_a, snap_a) = coord_a.snapshot().await.expect("snap a");
@@ -169,7 +326,10 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
     coord_a.merge_snapshot(16, snap_before_revoke).await;
     let (_, snap_after_stale) = coord_a.snapshot().await.expect("snap after stale");
     assert_eq!(snap_after_stale.ver, snap_a.ver);
-    assert!(snap_after_stale.shard_override_li.is_empty(), "revoked grant must not resurrect");
+    assert!(
+      snap_after_stale.shard_override_li.is_empty(),
+      "revoked grant must not resurrect"
+    );
 
     // Restarted coordinator C installs snapshot from A and matches byte-for-byte.
     let coord_c = NodeTopoCoord::new(16);
@@ -183,38 +343,99 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
     assert!(router.install_snapshot(&snap_a).expect("install"));
     let (_, owned_1) = coord_a.owned_shards_for(NodeId(1)).await.expect("owned 1");
     for sid in 0..16_u64 {
-      let (owner, _) = coord_a.shard_owner(ShardId(sid)).await.expect("owner").expect("some owner");
+      let (owner, _) = coord_a
+        .shard_owner(ShardId(sid))
+        .await
+        .expect("owner")
+        .expect("some owner");
       assert_eq!(owner == NodeId(1), owned_1.contains(&sid));
     }
 
     // IF149: Advance node 1 to incarnation 7, then reject incarnation 6 + invalid/conflicting grants atomically.
     let inc7 = loop {
-      let inc = coord_a.allocate_incarnation(NodeId(1), net_str("127.0.0.1:19107"), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("advance to 7");
-      if inc == 7 { break inc; }
+      let inc = coord_a
+        .allocate_incarnation(
+          NodeId(1),
+          net_str("127.0.0.1:19107"),
+          NodeRoleMask::DATA,
+          NodeRoleMask::DATA,
+          true,
+        )
+        .await
+        .expect("advance to 7");
+      if inc == 7 {
+        break inc;
+      }
     };
     assert_eq!(inc7, 7);
-    coord_a.upsert_shard_grant(ShardId(5), NodeId(1), Epoch::new(10)).await;
+    coord_a
+      .upsert_shard_grant(ShardId(5), NodeId(1), Epoch::new(10))
+      .await;
     let (ver_before, _, snap_before_bad) = coord_a.build_snapshot().await.expect("ver before bad");
 
     // Stale incarnation 6 announce carrying old addr, unseen shard 9 grant, and same-epoch shard 5 conflict.
-    let stale_res = coord_a.authoritative_announce(
-      MemberUpdate { id: NodeId(1), incarnation: 6, locality: Locality::default(), endpoint_li: ep_str("127.0.0.1:19106"), roles: NodeRoleMask::DATA, ready_roles: NodeRoleMask::DATA, active: true },
-      vec![WireShardGrant { shard_id: 9, owner: 1, epoch: 1 }, WireShardGrant { shard_id: 5, owner: 1, epoch: 10 }],
-      16,
-    ).await;
-    assert!(stale_res.is_err(), "stale incarnation 6 announce must be rejected");
-
-    // Half-commit guard: valid incarnation 7 announce paired with cross-owner grant must reject whole batch.
-    let half_res = coord_a.authoritative_announce(
-      MemberUpdate { id: NodeId(1), incarnation: 7, locality: Locality::default(), endpoint_li: ep_str("127.0.0.1:19107"), roles: NodeRoleMask::DATA, ready_roles: NodeRoleMask::DATA, active: true },
+    let stale_res = coord_a
+      .authoritative_announce(
+        MemberUpdate {
+          id: NodeId(1),
+          incarnation: 6,
+          locality: Locality::default(),
+          endpoint_li: ep_str("127.0.0.1:19106"),
+          roles: NodeRoleMask::DATA,
+          ready_roles: NodeRoleMask::DATA,
+          active: true,
+        },
         vec![
-          WireShardGrant { shard_id: 11, owner: 1, epoch: 1 },
-          WireShardGrant { shard_id: 12, owner: 2, epoch: 1 },
+          WireShardGrant {
+            shard_id: 9,
+            owner: 1,
+            epoch: 1,
+          },
+          WireShardGrant {
+            shard_id: 5,
+            owner: 1,
+            epoch: 10,
+          },
         ],
         16,
       )
       .await;
-    assert!(half_res.is_err(), "cross-owner grant must reject entire announce atomically");
+    assert!(
+      stale_res.is_err(),
+      "stale incarnation 6 announce must be rejected"
+    );
+
+    // Half-commit guard: valid incarnation 7 announce paired with cross-owner grant must reject whole batch.
+    let half_res = coord_a
+      .authoritative_announce(
+        MemberUpdate {
+          id: NodeId(1),
+          incarnation: 7,
+          locality: Locality::default(),
+          endpoint_li: ep_str("127.0.0.1:19107"),
+          roles: NodeRoleMask::DATA,
+          ready_roles: NodeRoleMask::DATA,
+          active: true,
+        },
+        vec![
+          WireShardGrant {
+            shard_id: 11,
+            owner: 1,
+            epoch: 1,
+          },
+          WireShardGrant {
+            shard_id: 12,
+            owner: 2,
+            epoch: 1,
+          },
+        ],
+        16,
+      )
+      .await;
+    assert!(
+      half_res.is_err(),
+      "cross-owner grant must reject entire announce atomically"
+    );
 
     let (ver_after, _, snap_after_bad) = coord_a.build_snapshot().await.expect("ver after bad");
     assert_eq!(ver_before, ver_after);
@@ -234,7 +455,11 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
 
     let srv_ep = loopback_ep(1);
     let srv_addr = srv_ep.local_addr().expect("srv addr");
-    let handler = NodePeerRpcHandler::new(KvRpcHandler::new(MockKvStore::default()), coord.clone(), None);
+    let handler = NodePeerRpcHandler::new(
+      KvRpcHandler::new(MockKvStore::default()),
+      coord.clone(),
+      None,
+    );
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
@@ -249,45 +474,117 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
     // 1. Sequential allocations strictly increase even without wall-clock progress (mocked req_ms = 1).
     let mut prev = 0_u64;
     for idx in 0..4_u64 {
-      let req = (1_u64, loc_w(), ep_wire(&format!("127.0.0.1:{}", 19200 + idx)), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, 1_u64);
+      let req = (
+        1_u64,
+        loc_w(),
+        ep_wire(&format!("127.0.0.1:{}", 19200 + idx)),
+        NodeRoleMask::DATA.raw(),
+        NodeRoleMask::DATA.raw(),
+        true,
+        1_u64,
+      );
       let (ok, inc, _ver, _sc, _snap, err): WireAllocResp = rpc
-        .unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &req, CallOpts::default().with_timeout(Duration::from_secs(3)))
+        .unary_with_opts(
+          SVC_TOPO,
+          M_TOPO_ALLOC_INC,
+          &req,
+          CallOpts::default().with_timeout(Duration::from_secs(3)),
+        )
         .await
         .expect("alloc inc rpc");
       assert!(ok, "{err}");
-      assert!(inc > prev, "incarnation must strictly increase: {inc} vs {prev}");
+      assert!(
+        inc > prev,
+        "incarnation must strictly increase: {inc} vs {prev}"
+      );
       prev = inc;
     }
 
     // 2. Concurrent admission for NodeId(2): at most 1 retains current membership.
-    let f1 = coord.allocate_incarnation(NodeId(2), net_str("127.0.0.1:19301"), NodeRoleMask::DATA, NodeRoleMask::DATA, true);
-    let f2 = coord.allocate_incarnation(NodeId(2), net_str("127.0.0.1:19302"), NodeRoleMask::DATA, NodeRoleMask::DATA, true);
+    let f1 = coord.allocate_incarnation(
+      NodeId(2),
+      net_str("127.0.0.1:19301"),
+      NodeRoleMask::DATA,
+      NodeRoleMask::DATA,
+      true,
+    );
+    let f2 = coord.allocate_incarnation(
+      NodeId(2),
+      net_str("127.0.0.1:19302"),
+      NodeRoleMask::DATA,
+      NodeRoleMask::DATA,
+      true,
+    );
     let (r1, r2) = hio::join(f1, f2).await;
     let inc_a = r1.expect("r1");
     let inc_b = r2.expect("r2");
     assert_ne!(inc_a, inc_b);
     let stale_inc = inc_a.min(inc_b);
     let win_inc = inc_a.max(inc_b);
-    let stale_announce = coord.authoritative_announce(
-      MemberUpdate { id: NodeId(2), incarnation: stale_inc, locality: Locality::default(), endpoint_li: ep_str("127.0.0.1:19301"), roles: NodeRoleMask::DATA, ready_roles: NodeRoleMask::DATA, active: true },
-      Vec::new(), 8,
-    ).await;
-    assert!(stale_announce.is_err(), "losing concurrent admission {stale_inc} must be rejected");
+    let stale_announce = coord
+      .authoritative_announce(
+        MemberUpdate {
+          id: NodeId(2),
+          incarnation: stale_inc,
+          locality: Locality::default(),
+          endpoint_li: ep_str("127.0.0.1:19301"),
+          roles: NodeRoleMask::DATA,
+          ready_roles: NodeRoleMask::DATA,
+          active: true,
+        },
+        Vec::new(),
+        8,
+      )
+      .await;
+    assert!(
+      stale_announce.is_err(),
+      "losing concurrent admission {stale_inc} must be rejected"
+    );
     let (_, snap) = coord.snapshot().await.expect("snap");
-    let m2 = snap.member_li.iter().find(|m| m.id == NodeId(2)).expect("member 2");
+    let m2 = snap
+      .member_li
+      .iter()
+      .find(|m| m.id == NodeId(2))
+      .expect("member 2");
     assert_eq!(m2.incarnation, win_inc);
 
     // 3. Restarted authority restored from snapshot rejects stale incarnation and increments beyond win_inc.
     let restarted = NodeTopoCoord::new(8);
     let _r_actor = restarted.spawn_actor(&stop).expect("spawn restarted");
     restarted.merge_snapshot(8, snap).await;
-    let (ver_before, _, _) = restarted.build_snapshot().await.expect("ver");
-    let replay_req = (2_u64, stale_inc, loc_w(), ep_wire("127.0.0.1:19301"), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, Vec::<(u64, u64, u64)>::new());
-    let (_, _, _, _, _, err_msg): WireSyncResp = rpc.unary_with_opts(SVC_TOPO, M_TOPO_ANNOUNCE, &replay_req, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("replay rpc");
+    let (ver_before, ..) = restarted.build_snapshot().await.expect("ver");
+    let replay_req = (
+      2_u64,
+      stale_inc,
+      loc_w(),
+      ep_wire("127.0.0.1:19301"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::DATA.raw(),
+      true,
+      Vec::<(u64, u64, u64)>::new(),
+    );
+    let (_, _, _, _, _, err_msg): WireSyncResp = rpc
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ANNOUNCE,
+        &replay_req,
+        CallOpts::default().with_timeout(Duration::from_secs(3)),
+      )
+      .await
+      .expect("replay rpc");
     assert!(!err_msg.is_empty(), "stale replay must fail");
-    let (ver_after, _, _) = restarted.build_snapshot().await.expect("ver after");
+    let (ver_after, ..) = restarted.build_snapshot().await.expect("ver after");
     assert_eq!(ver_before, ver_after);
-    let next_inc = restarted.allocate_incarnation(NodeId(2), net_str("127.0.0.1:19303"), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("rejoin after restart");
+    let next_inc = restarted
+      .allocate_incarnation(
+        NodeId(2),
+        net_str("127.0.0.1:19303"),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("rejoin after restart");
     assert!(next_inc > win_inc);
 
     stop.trigger();
@@ -302,8 +599,17 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
     let stop = Shutdown::new();
     let coord = NodeTopoCoord::new(4);
     let _actor = coord.spawn_actor(&stop).expect("spawn");
-    coord.allocate_incarnation(NodeId(1), net_str("127.0.0.1:19401"), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("init member");
-    let (ver, _, _) = coord.build_snapshot().await.expect("ver");
+    coord
+      .allocate_incarnation(
+        NodeId(1),
+        net_str("127.0.0.1:19401"),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("init member");
+    let (ver, ..) = coord.build_snapshot().await.expect("ver");
 
     // 1. 10,000 timeouts + 10,000 mid-flight future cancellations leave 0 pending waiters.
     for _ in 0..10_000 {
@@ -332,7 +638,11 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
     // Overflow waiter returns immediately instead of growing unboundedly.
     let srv_ep = loopback_ep(3);
     let srv_addr = srv_ep.local_addr().expect("addr");
-    let handler = NodePeerRpcHandler::new(KvRpcHandler::new(MockKvStore::default()), coord.clone(), None);
+    let handler = NodePeerRpcHandler::new(
+      KvRpcHandler::new(MockKvStore::default()),
+      coord.clone(),
+      None,
+    );
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
@@ -343,9 +653,17 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
     let conn = cli_ep.connect(srv_addr).await.expect("conn");
     let rpc = RpcClient::new(conn);
     let overflow_res: Result<WireSyncResp, _> = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_WAIT_UPDATE, &(ver, 5_000_u64), CallOpts::default().with_timeout(Duration::from_secs(2)))
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_WAIT_UPDATE,
+        &(ver, 5_000_u64),
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
       .await;
-    assert!(overflow_res.is_err(), "waiter past 256 cap must be rejected with backpressure");
+    assert!(
+      overflow_res.is_err(),
+      "waiter past 256 cap must be rejected with backpressure"
+    );
 
     drop(held_li);
     sleep(Duration::from_millis(5)).await;
@@ -353,11 +671,25 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
 
     // 3. Update racing with timeout is immediately observed on subsequent wait.
     coord.wait_for_update(ver, Duration::from_millis(1)).await;
-    let _ = coord.allocate_incarnation(NodeId(2), net_str("127.0.0.1:19402"), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("bump ver");
-    let (new_ver, _, _) = coord.build_snapshot().await.expect("new ver");
+    let _ = coord
+      .allocate_incarnation(
+        NodeId(2),
+        net_str("127.0.0.1:19402"),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("bump ver");
+    let (new_ver, ..) = coord.build_snapshot().await.expect("new ver");
     assert!(new_ver > ver);
     let resp: WireSyncResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_WAIT_UPDATE, &(ver, 5_000_u64), CallOpts::default().with_timeout(Duration::from_secs(2)))
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_WAIT_UPDATE,
+        &(ver, 5_000_u64),
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
       .await
       .expect("immediate delta");
     assert_eq!(resp.0, 2, "must return Deltas immediately without waiting");
@@ -378,10 +710,23 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
 
     let srv_ep = loopback_ep(5);
     let srv_addr = srv_ep.local_addr().expect("srv addr");
-    coord.allocate_incarnation(NodeId(1), net_sock(srv_addr), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("add member 1");
-    let (v1, _, _) = coord.build_snapshot().await.expect("v1");
+    coord
+      .allocate_incarnation(
+        NodeId(1),
+        net_sock(srv_addr),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("add member 1");
+    let (v1, ..) = coord.build_snapshot().await.expect("v1");
 
-    let handler = NodePeerRpcHandler::new(KvRpcHandler::new(MockKvStore::default()), coord.clone(), None);
+    let handler = NodePeerRpcHandler::new(
+      KvRpcHandler::new(MockKvStore::default()),
+      coord.clone(),
+      None,
+    );
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
@@ -394,7 +739,12 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     let conn = cli_ep.connect(srv_addr).await.expect("conn");
     let rpc = RpcClient::new(conn);
     let (status0, ver0, _, _, snap0, _): WireSyncResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_SNAPSHOT, &(0_u64, 0_u64), CallOpts::default().with_timeout(Duration::from_secs(2)))
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_SNAPSHOT,
+        &(0_u64, 0_u64),
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
       .await
       .expect("init snap");
     assert_eq!(status0, 3);
@@ -403,16 +753,26 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
 
     for _ in 0..100 {
       let (st, ver, _, deltas, snap, _): WireSyncResp = rpc
-        .unary_with_opts(SVC_TOPO, M_TOPO_WAIT_UPDATE, &(v1, 10_u64), CallOpts::default().with_timeout(Duration::from_secs(2)))
+        .unary_with_opts(
+          SVC_TOPO,
+          M_TOPO_WAIT_UPDATE,
+          &(v1, 10_u64),
+          CallOpts::default().with_timeout(Duration::from_secs(2)),
+        )
         .await
         .expect("unchanged wait");
       assert_eq!(st, 1, "timeout must return Unchanged");
       assert_eq!(ver, v1);
-      assert!(deltas.is_empty() && snap.is_empty(), "unchanged must carry 0 bytes");
+      assert!(
+        deltas.is_empty() && snap.is_empty(),
+        "unchanged must carry 0 bytes"
+      );
     }
 
     // 2. Subscriber loop converges on real update and stops cleanly when seeds refuse.
-    let (client, ep, tracked) = build_remote_kv_client(99, &[srv_addr], 0).await.expect("build client");
+    let (client, ep, tracked) = build_remote_kv_client(99, &[srv_addr], 0)
+      .await
+      .expect("build client");
     let sync_hs = spawn_topo_sync_loops(
       TopoSyncArgs {
         client: Rc::clone(&client),
@@ -426,7 +786,16 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     )
     .expect("spawn sync");
     assert_eq!(client.topo_ver(), v1);
-    coord.allocate_incarnation(NodeId(2), net_sock(srv_addr), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("add member 2");
+    coord
+      .allocate_incarnation(
+        NodeId(2),
+        net_sock(srv_addr),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("add member 2");
     for _ in 0..40 {
       if client.topo_ver() > v1 {
         break;
@@ -440,12 +809,28 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     let dead_addr = dead_ep.local_addr().expect("dead addr");
     drop(dead_ep);
     let dead_stop = Shutdown::new();
-    let mut dead_router = ClusterRouter::new(NodeId(98), 8, TopoView::default()).expect("dead router");
+    let mut dead_router =
+      ClusterRouter::new(NodeId(98), 8, TopoView::default()).expect("dead router");
     let _ = dead_router.install_snapshot(&TopoSnapshot::decode(&snap0).expect("dec"));
-    let dead_client = Rc::new(KvRpcClient::new(dead_router, NodeLocalKv::default(), Duration::from_secs(2), 1).with_topo_refresh_queue());
+    let dead_client = Rc::new(
+      KvRpcClient::new(
+        dead_router,
+        NodeLocalKv::default(),
+        Duration::from_secs(2),
+        1,
+      )
+      .with_topo_refresh_queue(),
+    );
     let dead_cli_ep = bind_client_ep_for(0, dead_addr).expect("bind dead cli ep");
     let dead_tracked = Rc::new(RefCell::new(TrackedPeers::default()));
-    let _ = sync_peer_pool(&dead_client, &dead_cli_ep, NodeId(98), &dead_tracked, &dead_client.topo_snapshot()).await;
+    let _ = sync_peer_pool(
+      &dead_client,
+      &dead_cli_ep,
+      NodeId(98),
+      &dead_tracked,
+      &dead_client.topo_snapshot(),
+    )
+    .await;
     let dead_hs = spawn_topo_sync_loops(
       TopoSyncArgs {
         client: dead_client,
@@ -489,7 +874,9 @@ fn free_peer_block_3() -> SocketAddr {
 }
 
 fn witness_test_dir(tag: &str) -> PathBuf {
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb-topo-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("mkdir");
@@ -497,7 +884,9 @@ fn witness_test_dir(tag: &str) -> PathBuf {
 }
 
 fn mk_witness_cfg(dir: &Path, peer_base: SocketAddr) -> (DaemonCfg, ResolvedRoles) {
-  let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"]).expect("matches");
+  let matches = config::configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd"])
+    .expect("matches");
   let mut cfg = config::build_cfg(&matches, FileCfg::default()).expect("cfg");
   cfg.conf_dir = dir.to_path_buf();
   cfg.engine.data_dir = Some(dir.to_path_buf());
@@ -525,18 +914,49 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
   let inc1 = hio::Runtime::new().expect("rt1").block_on(async {
     let stop = Shutdown::new();
     let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await.expect("boot witness 1").expect("witness handle 1");
+      .await
+      .expect("boot witness 1")
+      .expect("witness handle 1");
     let cli_ep = loopback_ep(8);
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await.expect("connect witness 1"));
-    let alloc_req = (11_u64, loc_w(), ep_wire("127.0.0.1:19511"), NodeRoleMask::DATA.raw(), NodeRoleMask::EMPTY.raw(), false, 1_u64);
+    let alloc_req = (
+      11_u64,
+      loc_w(),
+      ep_wire("127.0.0.1:19511"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::EMPTY.raw(),
+      false,
+      1_u64,
+    );
     let (ok, inc1, _, _, _, err): WireAllocResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &alloc_req, CallOpts::default().with_timeout(Duration::from_secs(5)))
-      .await.expect("alloc inc 1");
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &alloc_req,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("alloc inc 1");
     assert!(ok, "{err}");
-    let ann_req = (11_u64, inc1, loc_w(), ep_wire("127.0.0.1:19511"), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, vec![(0_u64, 11_u64, 2_u64)]);
+    let ann_req = (
+      11_u64,
+      inc1,
+      loc_w(),
+      ep_wire("127.0.0.1:19511"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::DATA.raw(),
+      true,
+      vec![(0_u64, 11_u64, 2_u64)],
+    );
     let (st, _, sc, _, snap_bytes, ann_err): WireSyncResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_ANNOUNCE, &ann_req, CallOpts::default().with_timeout(Duration::from_secs(5)))
-      .await.expect("announce 1");
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ANNOUNCE,
+        &ann_req,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("announce 1");
     assert!(st == 3 && sc == 8 && !snap_bytes.is_empty(), "{ann_err}");
     stop.trigger();
     let _ = wh.await;
@@ -546,26 +966,77 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
   hio::Runtime::new().expect("rt2").block_on(async {
     let stop = Shutdown::new();
     let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await.expect("boot witness 2").expect("witness handle 2");
-    let (sc, snap) = fetch_snapshot_from_seeds(&[w_addr], 0).await.expect("fetch persisted topo");
+      .await
+      .expect("boot witness 2")
+      .expect("witness handle 2");
+    let (sc, snap) = fetch_snapshot_from_seeds(&[w_addr], 0)
+      .await
+      .expect("fetch persisted topo");
     assert_eq!(sc, 8);
-    assert_eq!(snap.member_li.iter().find(|m| m.id == NodeId(11)).expect("persisted member 11").incarnation, inc1);
-    let ov0 = snap.shard_override_li.iter().find(|&(s, _, _)| s.0 == 0).expect("persisted override");
+    assert_eq!(
+      snap
+        .member_li
+        .iter()
+        .find(|m| m.id == NodeId(11))
+        .expect("persisted member 11")
+        .incarnation,
+      inc1
+    );
+    let ov0 = snap
+      .shard_override_li
+      .iter()
+      .find(|&(s, ..)| s.0 == 0)
+      .expect("persisted override");
     assert_eq!((ov0.1.owner, ov0.1.epoch), (NodeId(11), Epoch(2)));
 
     let cli_ep = loopback_ep(9);
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await.expect("connect witness 2"));
-    let alloc_req = (11_u64, loc_w(), ep_wire("127.0.0.1:19512"), NodeRoleMask::DATA.raw(), NodeRoleMask::EMPTY.raw(), false, 1_u64);
+    let alloc_req = (
+      11_u64,
+      loc_w(),
+      ep_wire("127.0.0.1:19512"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::EMPTY.raw(),
+      false,
+      1_u64,
+    );
     let (ok, inc2, _, _, _, err): WireAllocResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &alloc_req, CallOpts::default().with_timeout(Duration::from_secs(5)))
-      .await.expect("alloc inc 2");
-    assert!(ok && inc2 > inc1, "monotonic inc2={inc2} vs inc1={inc1}: {err}");
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &alloc_req,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("alloc inc 2");
+    assert!(
+      ok && inc2 > inc1,
+      "monotonic inc2={inc2} vs inc1={inc1}: {err}"
+    );
 
-    let stale_req = (11_u64, inc1, loc_w(), ep_wire("127.0.0.1:19511"), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, Vec::<(u64, u64, u64)>::new());
+    let stale_req = (
+      11_u64,
+      inc1,
+      loc_w(),
+      ep_wire("127.0.0.1:19511"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::DATA.raw(),
+      true,
+      Vec::<(u64, u64, u64)>::new(),
+    );
     let (st, _, _, _, _, err_msg): WireSyncResp = rpc
-      .unary_with_opts(SVC_TOPO, M_TOPO_ANNOUNCE, &stale_req, CallOpts::default().with_timeout(Duration::from_secs(5)))
-      .await.expect("stale announce rpc");
-    assert!(st == 0 && !err_msg.is_empty(), "stale incarnation after restart must fail");
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ANNOUNCE,
+        &stale_req,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("stale announce rpc");
+    assert!(
+      st == 0 && !err_msg.is_empty(),
+      "stale incarnation after restart must fail"
+    );
 
     stop.trigger();
     let _ = wh.await;
@@ -582,15 +1053,32 @@ fn if186_local_topo_concurrently_long_polls_remote_seeds() {
     let _ra = remote_coord.spawn_actor(&stop).expect("spawn remote");
     let srv_ep = loopback_ep(10);
     let srv_addr = srv_ep.local_addr().expect("srv addr");
-    remote_coord.allocate_incarnation(NodeId(1), net_sock(srv_addr), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("add node 1");
+    remote_coord
+      .allocate_incarnation(
+        NodeId(1),
+        net_sock(srv_addr),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("add node 1");
     let (_, _, init_snap) = remote_coord.build_snapshot().await.expect("init snap");
 
     let srv_b_ep = loopback_ep(11);
     let srv_b_addr = srv_b_ep.local_addr().expect("srv b addr");
     let srv_b = RpcServer::new(srv_b_ep);
-    let hb = NodePeerRpcHandler::new(KvRpcHandler::new(MockKvStore::default()), NodeTopoCoord::new(8), None);
+    let hb = NodePeerRpcHandler::new(
+      KvRpcHandler::new(MockKvStore::default()),
+      NodeTopoCoord::new(8),
+      None,
+    );
     let srv = RpcServer::new(srv_ep);
-    let ha = NodePeerRpcHandler::new(KvRpcHandler::new(MockKvStore::default()), remote_coord.clone(), None);
+    let ha = NodePeerRpcHandler::new(
+      KvRpcHandler::new(MockKvStore::default()),
+      remote_coord.clone(),
+      None,
+    );
     let s1 = stop.clone();
     let t1 = spawn_local(async move {
       let mut f = core::pin::pin!(srv.serve(ha));
@@ -610,7 +1098,10 @@ fn if186_local_topo_concurrently_long_polls_remote_seeds() {
 
     let mut router = ClusterRouter::new(NodeId(1), 8, TopoView::default()).expect("router");
     let _ = router.install_snapshot(&init_snap).expect("install init");
-    let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1).with_topo_refresh_queue());
+    let client = Rc::new(
+      KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1)
+        .with_topo_refresh_queue(),
+    );
     let ep = bind_client_ep_for(0, srv_addr).expect("bind cli");
     let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
     let hs = spawn_topo_sync_loops(
@@ -627,7 +1118,16 @@ fn if186_local_topo_concurrently_long_polls_remote_seeds() {
     .expect("spawn sync");
 
     sleep(Duration::from_millis(20)).await;
-    remote_coord.allocate_incarnation(NodeId(2), net_sock(srv_b_addr), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("add node 2 remotely");
+    remote_coord
+      .allocate_incarnation(
+        NodeId(2),
+        net_sock(srv_b_addr),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("add node 2 remotely");
 
     for _ in 0..40 {
       if client.has_peer(NodeId(2)) {
@@ -635,9 +1135,15 @@ fn if186_local_topo_concurrently_long_polls_remote_seeds() {
       }
       sleep(Duration::from_millis(15)).await;
     }
-    assert!(client.has_peer(NodeId(2)), "DATA node with local_topo must promptly connect to remote node 2");
+    assert!(
+      client.has_peer(NodeId(2)),
+      "DATA node with local_topo must promptly connect to remote node 2"
+    );
     let (_, local_snap) = local_coord.snapshot().await.expect("local snap");
-    assert!(local_snap.member_li.iter().any(|m| m.id == NodeId(2)), "remote update must propagate to local_topo");
+    assert!(
+      local_snap.member_li.iter().any(|m| m.id == NodeId(2)),
+      "remote update must propagate to local_topo"
+    );
 
     stop.trigger();
     for h in hs {
@@ -656,14 +1162,37 @@ fn if143_local_topo_update_no_echo_loop() {
     let _la = local_coord.spawn_actor(&stop).expect("spawn local");
     let srv_ep = loopback_ep(12);
     let srv_addr = srv_ep.local_addr().expect("srv addr");
-    local_coord.allocate_incarnation(NodeId(1), net_sock(srv_addr), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("m1");
-    local_coord.allocate_incarnation(NodeId(2), net_str("127.0.0.1:19602"), NodeRoleMask::DATA, NodeRoleMask::DATA, true).await.expect("m2");
-    local_coord.upsert_shard_grant(ShardId(0), NodeId(1), Epoch(1)).await;
+    local_coord
+      .allocate_incarnation(
+        NodeId(1),
+        net_sock(srv_addr),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("m1");
+    local_coord
+      .allocate_incarnation(
+        NodeId(2),
+        net_str("127.0.0.1:19602"),
+        NodeRoleMask::DATA,
+        NodeRoleMask::DATA,
+        true,
+      )
+      .await
+      .expect("m2");
+    local_coord
+      .upsert_shard_grant(ShardId(0), NodeId(1), Epoch(1))
+      .await;
     let (_, _, init_snap) = local_coord.build_snapshot().await.expect("init snap");
 
     let mut router = ClusterRouter::new(NodeId(1), 8, TopoView::default()).expect("router");
     let _ = router.install_snapshot(&init_snap).expect("install init");
-    let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1).with_topo_refresh_queue());
+    let client = Rc::new(
+      KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1)
+        .with_topo_refresh_queue(),
+    );
     let ep = bind_client_ep_for(0, srv_addr).expect("bind cli");
     let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
     let hs = spawn_topo_sync_loops(
@@ -680,13 +1209,22 @@ fn if143_local_topo_update_no_echo_loop() {
     .expect("spawn sync");
 
     local_coord.remove_shard_grant(ShardId(0), NodeId(1)).await;
-    local_coord.upsert_shard_grant(ShardId(0), NodeId(2), Epoch(2)).await;
-    let (ver_after_ops, _, _) = local_coord.build_snapshot().await.expect("ver after ops");
+    local_coord
+      .upsert_shard_grant(ShardId(0), NodeId(2), Epoch(2))
+      .await;
+    let (ver_after_ops, ..) = local_coord.build_snapshot().await.expect("ver after ops");
 
     sleep(Duration::from_millis(80)).await;
     let (ver_settled, _, settled_snap) = local_coord.build_snapshot().await.expect("ver settled");
-    assert_eq!(ver_settled, ver_after_ops, "local_topo must not self-echo and bump version");
-    let ov0 = settled_snap.shard_override_li.iter().find(|&(s, _, _)| s.0 == 0).expect("ov0");
+    assert_eq!(
+      ver_settled, ver_after_ops,
+      "local_topo must not self-echo and bump version"
+    );
+    let ov0 = settled_snap
+      .shard_override_li
+      .iter()
+      .find(|&(s, ..)| s.0 == 0)
+      .expect("ov0");
     assert_eq!((ov0.1.owner, ov0.1.epoch), (NodeId(2), Epoch(2)));
     assert_eq!(client.topo_ver(), ver_settled);
 
@@ -701,36 +1239,110 @@ fn if143_local_topo_update_no_echo_loop() {
 fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
   let (dir_ab, dir_ba) = (witness_test_dir("ab"), witness_test_dir("ba"));
   let (pb_ab, pb_ba) = (free_peer_block_3(), free_peer_block_3());
-  let (wa, wb) = (SocketAddr::new(pb_ab.ip(), pb_ab.port() + 2), SocketAddr::new(pb_ba.ip(), pb_ba.port() + 2));
+  let (wa, wb) = (
+    SocketAddr::new(pb_ab.ip(), pb_ab.port() + 2),
+    SocketAddr::new(pb_ba.ip(), pb_ba.port() + 2),
+  );
   let (cfg_ab, roles) = mk_witness_cfg(&dir_ab, pb_ab);
   let (cfg_ba, _) = mk_witness_cfg(&dir_ba, pb_ba);
 
   // Opposite commit orders ([A, B] vs [B, A]) across two real Witness instances + >=64 slot joint compaction.
   let snap_before_bytes = hio::Runtime::new().expect("rt_cmp").block_on(async {
     let stop = Shutdown::new();
-    let h_ab = boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop).await.expect("wab").expect("wab");
-    let h_ba = boot_node_witness_with_relay(&cfg_ba, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop).await.expect("wba").expect("wba");
+    let h_ab =
+      boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
+        .await
+        .expect("wab")
+        .expect("wab");
+    let h_ba =
+      boot_node_witness_with_relay(&cfg_ba, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
+        .await
+        .expect("wba")
+        .expect("wba");
     let (ep_a, ep_b) = (loopback_ep(13), loopback_ep(14));
-    let (rpc_a, rpc_b) = (RpcClient::new(ep_a.connect(wa).await.expect("ca")), RpcClient::new(ep_b.connect(wb).await.expect("cb")));
-    let req_a = (1_u64, loc_w(), ep_wire("127.0.0.1:19701"), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, 1_u64);
-    let req_b = (2_u64, loc_w(), ep_wire("127.0.0.1:19702"), NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, 1_u64);
-    let _: WireAllocResp = rpc_a.unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &req_a, CallOpts::default().with_timeout(Duration::from_secs(5))).await.expect("a1");
-    let _: WireAllocResp = rpc_a.unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &req_b, CallOpts::default().with_timeout(Duration::from_secs(5))).await.expect("a2");
-    let _: WireAllocResp = rpc_b.unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &req_b, CallOpts::default().with_timeout(Duration::from_secs(5))).await.expect("b2");
-    let _: WireAllocResp = rpc_b.unary_with_opts(SVC_TOPO, M_TOPO_ALLOC_INC, &req_a, CallOpts::default().with_timeout(Duration::from_secs(5))).await.expect("b1");
+    let (rpc_a, rpc_b) = (
+      RpcClient::new(ep_a.connect(wa).await.expect("ca")),
+      RpcClient::new(ep_b.connect(wb).await.expect("cb")),
+    );
+    let req_a = (
+      1_u64,
+      loc_w(),
+      ep_wire("127.0.0.1:19701"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::DATA.raw(),
+      true,
+      1_u64,
+    );
+    let req_b = (
+      2_u64,
+      loc_w(),
+      ep_wire("127.0.0.1:19702"),
+      NodeRoleMask::DATA.raw(),
+      NodeRoleMask::DATA.raw(),
+      true,
+      1_u64,
+    );
+    let _: WireAllocResp = rpc_a
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &req_a,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("a1");
+    let _: WireAllocResp = rpc_a
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &req_b,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("a2");
+    let _: WireAllocResp = rpc_b
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &req_b,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("b2");
+    let _: WireAllocResp = rpc_b
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &req_a,
+        CallOpts::default().with_timeout(Duration::from_secs(5)),
+      )
+      .await
+      .expect("b1");
     let (_, s_ab) = fetch_snapshot_from_seeds(&[wa], 0).await.expect("sab");
     let (_, s_ba) = fetch_snapshot_from_seeds(&[wb], 0).await.expect("sba");
-    assert_ne!(s_ab.encode(), s_ba.encode(), "opposite witness commit orders must remain distinguishable");
+    assert_ne!(
+      s_ab.encode(),
+      s_ba.encode(),
+      "opposite witness commit orders must remain distinguishable"
+    );
 
     // Drive >= 64 committed TAG_TOPO slots to trigger synchronous joint snapshot compaction (`COMPACT_SLOT_STRIDE = 64`).
     for ep_n in 1..=66_u64 {
       let req = (0_u64, (ep_n % 2) + 1, ep_n, false);
       let (st, _, _, _, _, err): WireSyncResp = rpc_a
-        .unary_with_opts(SVC_TOPO, M_TOPO_SHARD_OP, &req, CallOpts::default().with_timeout(Duration::from_secs(5)))
-        .await.expect("shard op");
+        .unary_with_opts(
+          SVC_TOPO,
+          M_TOPO_SHARD_OP,
+          &req,
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("shard op");
       assert_eq!(st, 3, "{err}");
     }
-    let (_, snap_before) = fetch_snapshot_from_seeds(&[wa], 0).await.expect("snap before restart");
+    let (_, snap_before) = fetch_snapshot_from_seeds(&[wa], 0)
+      .await
+      .expect("snap before restart");
     stop.trigger();
     let _ = (h_ab.await, h_ba.await);
     snap_before.encode()
@@ -738,9 +1350,19 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
 
   hio::Runtime::new().expect("rt_reopen").block_on(async {
     let stop = Shutdown::new();
-    let h_ab2 = boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop).await.expect("wab2").expect("wab2");
-    let (_, snap_after) = fetch_snapshot_from_seeds(&[wa], 0).await.expect("snap after compacted restart");
-    assert_eq!(snap_after.encode(), snap_before_bytes, "compacted joint snapshot must restore byte-identical TopoSnapshot");
+    let h_ab2 =
+      boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
+        .await
+        .expect("wab2")
+        .expect("wab2");
+    let (_, snap_after) = fetch_snapshot_from_seeds(&[wa], 0)
+      .await
+      .expect("snap after compacted restart");
+    assert_eq!(
+      snap_after.encode(),
+      snap_before_bytes,
+      "compacted joint snapshot must restore byte-identical TopoSnapshot"
+    );
     stop.trigger();
     let _ = h_ab2.await;
   });

@@ -69,21 +69,17 @@ struct TickPlugin {
 
 impl PgPlugin for TickPlugin {
   fn manifest(&self) -> &PluginManifest {
-    static MANIFEST: PluginManifest = PluginManifest::static_simple(
-      "tick_ext",
-      "1.0",
-      "Custom per-core state plugin example",
-    );
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("tick_ext", "1.0", "Custom per-core state plugin example");
     &MANIFEST
   }
 
   fn func_li(&self) -> &'static [SpiPluginFuncDef] {
-    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
-      "tick_ext",
-      &[],
-      SqlType::Int8,
-    )
-    .with_volatility(PluginVolatility::Volatile)];
+    const FUNCS: &[SpiPluginFuncDef] =
+      &[
+        SpiPluginFuncDef::static_scalar("tick_ext", &[], SqlType::Int8)
+          .with_volatility(PluginVolatility::Volatile),
+      ];
     FUNCS
   }
 

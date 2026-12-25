@@ -1,7 +1,7 @@
 //! Object storage key helpers and error mapping for shard-scoped LSM engines.
 
-use anydb_kv_format::FormatErr;
-use anydb_spi_cache::{BlockKey, BlockLoader, CacheErr, CacheResult};
+use anydb_kv_format::{FormatErr, SstFilterRef, SstIndexRef, SstMeta};
+use anydb_spi_cache::{BlockKey, BlockKind, BlockLoader, CacheErr, CacheResult};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
 use hio_buf::AlignedBuf;
 
@@ -10,14 +10,44 @@ use crate::error::{LsmErr, LsmResult};
 /// Page size used when replaying sealed WAL segments via [`anydb_spi_obj::ObjStore`].
 pub const WAL_LIST_PAGE_SIZE: usize = 64;
 
-/// Formats the canonical object key for a shard's authoritative Manifest.
+/// Formats the canonical object key for a shard's authoritative Manifest checkpoint.
 pub(crate) fn manifest_key(shard_id: u64) -> LsmResult<ObjKey> {
   parse_key(&format!("shard/{shard_id}/manifest"))
+}
+
+/// Formats the lexicographical prefix covering incremental Manifest edits of `shard_id`.
+pub(crate) fn manifest_edit_prefix(shard_id: u64) -> String {
+  format!("shard/{shard_id}/manifest.edit/")
+}
+
+/// Formats the immutable incremental Manifest edit key string for `edit_seq`.
+pub(crate) fn manifest_edit_key_str(shard_id: u64, edit_seq: u64) -> String {
+  format!("shard/{shard_id}/manifest.edit/{edit_seq:020}")
+}
+
+/// Formats and validates the immutable incremental Manifest edit key for `edit_seq`.
+pub(crate) fn manifest_edit_key(shard_id: u64, edit_seq: u64) -> LsmResult<ObjKey> {
+  parse_key(&manifest_edit_key_str(shard_id, edit_seq))
+}
+
+/// Extracts the numeric edit sequence from a `manifest.edit/{seq:020}` key.
+pub(crate) fn parse_manifest_edit_seq(shard_id: u64, key: &str) -> Option<u64> {
+  let prefix = manifest_edit_prefix(shard_id);
+  let suffix = key.strip_prefix(&prefix)?;
+  if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  suffix.parse::<u64>().ok()
 }
 
 /// Formats the object key string for one immutable SST generation.
 pub(crate) fn sst_key_str(shard_id: u64, sst_id: u64) -> String {
   format!("shard/{shard_id}/sst/{sst_id:020}")
+}
+
+/// Derives and parses the immutable SST object key from `(shard_id, meta)`.
+pub(crate) fn sst_obj_key(shard_id: u64, meta: &SstMeta) -> LsmResult<ObjKey> {
+  parse_key(&meta.sst_obj_key(shard_id))
 }
 
 /// Formats the lexicographical key prefix for all sealed WAL segments of `shard_id`.
@@ -112,6 +142,11 @@ impl<O: ObjStore> BlockLoader for ObjBlockLoader<'_, O> {
         )
         .into(),
       ));
+    }
+    if key.kind == BlockKind::Filter {
+      SstFilterRef::decode(&bytes).map_err(|_| CacheErr::CorruptChecksum)?;
+    } else if key.kind == BlockKind::Index {
+      SstIndexRef::decode_checked(&bytes).map_err(|_| CacheErr::CorruptChecksum)?;
     }
     Ok(AlignedBuf::from_slice(&bytes))
   }

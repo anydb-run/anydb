@@ -179,7 +179,7 @@ impl RawBlockVol {
       let mut pool = self.write_pool.borrow_mut();
       if let Some(pos) = pool
         .iter()
-        .position(|buf| buf.len() >= len && buf.align() >= req_align)
+        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
       {
         return Ok((pool.swap_remove(pos), true));
       }

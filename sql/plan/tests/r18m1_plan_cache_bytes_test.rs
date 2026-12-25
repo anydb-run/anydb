@@ -32,7 +32,7 @@ fn key_for(id: u64, table_id: TableId, version: u64) -> PlanKey {
 #[test]
 fn shared_plan_cache_bytes_enforces_budget_and_reclaims_half() {
   let max_bytes = 4_096;
-  let cache = shared_plan_cache_bytes(max_bytes, plan_heap);
+  let cache = shared_plan_cache_bytes(max_bytes, plan_heap).expect("shared_plan_cache_bytes");
   let mut guard = cache.borrow_mut();
 
   for i in 0..20_u64 {

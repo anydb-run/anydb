@@ -104,7 +104,11 @@ impl EpochTracker {
   }
 
   fn min_valid(&self, tenant_raw: u64, account_id: u64) -> u64 {
-    let acct_seq = self.map.get(&(tenant_raw, account_id)).copied().unwrap_or(0);
+    let acct_seq = self
+      .map
+      .get(&(tenant_raw, account_id))
+      .copied()
+      .unwrap_or(0);
     let tenant_seq = self.tenant_floor.get(&tenant_raw).copied().unwrap_or(0);
     self.global_floor.max(tenant_seq).max(acct_seq)
   }

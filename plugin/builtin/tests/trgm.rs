@@ -284,3 +284,112 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     .expect_err("out-of-range threshold");
   assert_eq!(err_sqlstate(&error), "22023");
 }
+
+fn oracle_trgm_word_similarity(query: &str, document: &str, strict: bool) -> f32 {
+  fn extract(text: &str) -> (Vec<[char; 3]>, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut bound = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+      if word.is_empty() {
+        continue;
+      }
+      let start = out.len();
+      let mut prev = ' ';
+      let mut cur = ' ';
+      for lc in word.chars().flat_map(char::to_lowercase) {
+        out.push([prev, cur, lc]);
+        prev = cur;
+        cur = lc;
+      }
+      out.push([prev, cur, ' ']);
+      bound.resize(out.len(), 0);
+      bound[start] |= 0x01;
+      bound[out.len() - 1] |= 0x02;
+    }
+    (out, bound)
+  }
+  let (mut q, _) = extract(query);
+  q.sort_unstable();
+  q.dedup();
+  if q.is_empty() {
+    return 0.0;
+  }
+  let (doc, bound) = extract(document);
+  if doc.is_empty() {
+    return 0.0;
+  }
+  let mut best = 0.0_f32;
+  for l in 0..doc.len() {
+    if strict && bound[l] & 0x01 == 0 {
+      continue;
+    }
+    for r in l..doc.len() {
+      if strict && bound[r] & 0x02 == 0 {
+        continue;
+      }
+      let mut win = doc[l..=r].to_vec();
+      win.sort_unstable();
+      win.dedup();
+      let hit = win.iter().filter(|t| q.binary_search(t).is_ok()).count();
+      let union = q.len() + win.len() - hit;
+      if union > 0 {
+        best = best.max(hit as f32 / union as f32);
+      }
+    }
+  }
+  best
+}
+
+#[test]
+fn word_similarity_matches_brute_force_oracle_and_scales_linearly_on_repeats() {
+  let reg = registry();
+  let cases = [
+    ("", ""),
+    ("", "abc"),
+    ("abc", ""),
+    ("...", "!!! ???"),
+    ("a", "a"),
+    ("a", "a a a"),
+    ("ab", "ab xyz ab xyz ab"),
+    ("abc def", "abc x def def def def"),
+    ("word", "two words and wording"),
+    ("αβγ", "δ ε αβγδ ζ αβγ"),
+    ("café", "CAFÉ au lait"),
+    ("ab cd ef", "gh ab ij cd ef kl ab"),
+  ];
+  for (q, d) in cases {
+    for (strict, fn_name) in [(false, "word_similarity"), (true, "strict_word_similarity")] {
+      let got = as_f32(eval(&reg, fn_name, &[text(q), text(d)]));
+      let want = oracle_trgm_word_similarity(q, d, strict);
+      assert!(
+        (got - want).abs() <= f32::EPSILON,
+        "mismatch strict={strict} q={q:?} d={d:?}: got={got}, want={want}"
+      );
+    }
+  }
+
+  // Adversarial repeated-word document that previously triggered O(N^2) rescan.
+  let repeat_doc = "a ".repeat(4_000);
+  let sim_repeat = as_f32(eval(
+    &reg,
+    "word_similarity",
+    &[text("a"), text(&repeat_doc)],
+  ));
+  assert!((sim_repeat - 1.0).abs() < 1e-6);
+  let strict_repeat = as_f32(eval(
+    &reg,
+    "strict_word_similarity",
+    &[text("a"), text(&repeat_doc)],
+  ));
+  assert!((strict_repeat - 1.0).abs() < 1e-6);
+
+  // Prefix-retained non-query mismatching gap + repeated tail.
+  let tail_doc = format!("abc x {}", "def ".repeat(2_000));
+  let sim_tail = as_f32(eval(
+    &reg,
+    "word_similarity",
+    &[text("abc def"), text(&tail_doc)],
+  ));
+  let want_tail = oracle_trgm_word_similarity("abc def", "abc x def def", false);
+  assert!((sim_tail - want_tail).abs() < 1e-6);
+}

@@ -788,7 +788,10 @@ async fn streaming_client_times_out_on_stalled_server_and_invalidates_conn() {
   use anydb_spi_obj::{ListPage, ObjData, ObjMeta, ObjResult};
   use hio::time::sleep;
   use hio_quic_plain::PlainStream;
-  use hio_rpc::{CallCtx, MsgKind, RpcFrame, RpcHandler, RpcResult, RpcServer, encode_msg, read_frame, write_frame};
+  use hio_rpc::{
+    CallCtx, MsgKind, RpcFrame, RpcHandler, RpcResult, RpcServer, encode_msg, read_frame,
+    write_frame,
+  };
 
   #[derive(icode::Encode)]
   struct WireCredit {
@@ -1001,7 +1004,10 @@ async fn streaming_client_times_out_on_stalled_server_and_invalidates_conn() {
     .await
     .unwrap_err();
   let elapsed_commit = t1.elapsed();
-  assert!(saw_end.get(), "client must have sent StreamEnd before stalling");
+  assert!(
+    saw_end.get(),
+    "client must have sent StreamEnd before stalling"
+  );
   assert!(
     elapsed_commit < Duration::from_millis(500),
     "commit ack stall took {elapsed_commit:?}"

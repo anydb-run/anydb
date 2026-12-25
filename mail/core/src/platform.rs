@@ -90,7 +90,7 @@ impl<'a, S: KvStore> RelTxnRawWriter<'a, S> {
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
-  /// Constructs all 15 static mail tables over `store` and `obj`.
+  /// Constructs all static mail tables over `store` and `obj`.
   pub fn new(store: S, obj: O) -> Result<Self> {
     let mut auth_boot_key = [0u8; 32];
     getrandom::fill(&mut auth_boot_key)?;

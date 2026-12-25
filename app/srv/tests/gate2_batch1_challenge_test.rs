@@ -1,6 +1,15 @@
-#![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus", feature = "role-compact"))]
+#![cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-compact"
+))]
 
-use core::{cell::{Cell, RefCell}, future::Future, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  time::Duration,
+};
 use std::{
   env, fs,
   io::{BufRead, BufReader, Read, Result as IoResult, Write},
@@ -23,7 +32,9 @@ use anydb_cluster_consensus::{
 use anydb_kv_shard::lease_rpc::{LeaseViewReq, M_LEASE_VIEW, WireLeaseView};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
-use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{
+  KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
+};
 use anydb_spi_type::{DeadlineMs, EngineId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
@@ -55,7 +66,9 @@ fn unique_dir(tag: &str) -> PathBuf {
     c.set(n);
     n
   });
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb-gate2-{tag}-{}-{nonce}-{seq}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
@@ -201,7 +214,9 @@ fn send_uds_init(sock: &Path) {
     std_sleep(Duration::from_millis(50));
   }
   let stream = conn.expect("connect admin UDS");
-  stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+  stream
+    .set_read_timeout(Some(Duration::from_secs(5)))
+    .expect("timeout");
   let mut writer = stream.try_clone().expect("clone uds");
   let mut reader = BufReader::new(stream);
   let mut challenge = String::new();
@@ -268,8 +283,17 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     unique_dir("mw_w3"),
     unique_dir("mw_w4"),
   );
-  let (dd1, dd2, dc) = (unique_dir("mw_d10"), unique_dir("mw_d11"), unique_dir("mw_cli"));
-  let (pw1, pw2, pw3, pw4) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
+  let (dd1, dd2, dc) = (
+    unique_dir("mw_d10"),
+    unique_dir("mw_d11"),
+    unique_dir("mw_cli"),
+  );
+  let (pw1, pw2, pw3, pw4) = (
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+    free_peer_block(),
+  );
   let (pd1, pd2) = (free_peer_block(), free_peer_block());
   let (w1, w2, w3, w4) = (
     peer_offset(pw1, 2),
@@ -286,27 +310,64 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
   let cw3 = witness_cfg(3, &dw3, pw3, w_peers.clone(), false, 16);
   let cw3_restart = cw3.clone();
   let cw4 = witness_cfg(4, &dw4, pw4, w_peers.clone(), true, 16);
-  let (aw1, aw2, aw3, aw4) = (cw1.admin_listen, cw2.admin_listen, cw3.admin_listen, cw4.admin_listen);
+  let (aw1, aw2, aw3, aw4) = (
+    cw1.admin_listen,
+    cw2.admin_listen,
+    cw3.admin_listen,
+    cw4.admin_listen,
+  );
 
   let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
     (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
-  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
-  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
-  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
+  let hw1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx))
+    .unwrap();
+  let hw2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx))
+    .unwrap();
+  let hw3 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
+    .unwrap();
   for a in [aw1, aw2, aw3] {
     let st = wait_http_200(a, "/api/v1/witness/status");
     assert!(st.contains("\"member_li\":[1,2,3]"), "{st}");
   }
 
   let uds1 = unique_dir("mw_uds").join("admin.sock");
-  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec { witness_peers: w_peers.clone(), kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 16, uds_path: Some(uds1.clone()) });
-  let cd2 = data_cfg(11, &dd2, pd2, DataNodeSpec { witness_peers: w_peers, kv_seeds: vec![w1, pd1], obj_peers: vec![peer_offset(pd1, 1)], shard_count: 16, uds_path: None });
+  let cd1 = data_cfg(
+    10,
+    &dd1,
+    pd1,
+    DataNodeSpec {
+      witness_peers: w_peers.clone(),
+      kv_seeds: vec![w1, w2],
+      obj_peers: Vec::new(),
+      shard_count: 16,
+      uds_path: Some(uds1.clone()),
+    },
+  );
+  let cd2 = data_cfg(
+    11,
+    &dd2,
+    pd2,
+    DataNodeSpec {
+      witness_peers: w_peers,
+      kv_seeds: vec![w1, pd1],
+      obj_peers: vec![peer_offset(pd1, 1)],
+      shard_count: 16,
+      uds_path: None,
+    },
+  );
   let (ad1, ad2) = (cd1.admin_listen, cd2.admin_listen);
   let ((sd1_tx, sd1_rx), (sd2_tx, sd2_rx)) = (mpmc::null_async(), mpmc::null_async());
-  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  let hd1 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx))
+    .unwrap();
   send_uds_init(&uds1);
   wait_http_200(ad1, "/healthz");
-  let hd2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx)).unwrap();
+  let hd2 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cd2, sd2_rx))
+    .unwrap();
   wait_http_200(ad2, "/healthz");
 
   // Drive > 64 mixed TAG_LEASE + TAG_TOPO slots across the 3-witness quorum to trigger joint compaction.
@@ -317,7 +378,12 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
         let resp: ShardCtrlResp = rpc_connect_block(target_kv, |rpc| async move {
           let raw = sonic_rs::to_vec(&ShardCtrlReq { shard_id: sid }).unwrap();
           let resp_raw: Vec<u8> = rpc
-            .unary_with_opts(SVC_TOPO, M_SHARD_ACQUIRE, &raw, CallOpts::default().with_timeout(Duration::from_secs(5)))
+            .unary_with_opts(
+              SVC_TOPO,
+              M_SHARD_ACQUIRE,
+              &raw,
+              CallOpts::default().with_timeout(Duration::from_secs(5)),
+            )
             .await
             .unwrap();
           sonic_rs::from_slice(&resp_raw).unwrap()
@@ -342,7 +408,12 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     for round in 1..=68_u64 {
       let req = (0_u64, 10_u64, round + 100, false);
       let (st, _, _, _, _, err): WireSyncResp = rpc
-        .unary_with_opts(SVC_TOPO, 9_u32, &req, CallOpts::default().with_timeout(Duration::from_secs(5)))
+        .unary_with_opts(
+          SVC_TOPO,
+          9_u32,
+          &req,
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
         .await
         .expect("topo shard op");
       assert_eq!(st, 3, "topo shard op failed: {err}");
@@ -351,15 +422,26 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
 
   // Kill witness 1 (primary leader/seed) after 64+ compacted slots; w2+w3 must still serve leases & KV.
   let cli_cfg = compact_cfg(&dc, vec![pd1, pd2], vec![peer_offset(pd1, 1)]);
-  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  let cli_roles =
+    validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
   let target_sid = hio::Runtime::new().expect("rt w1").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop).await.expect("cli kv");
+    let (kv_opt, hs) = boot_node_kv(&cli_cfg, cli_roles, 99, 0, None, &stop)
+      .await
+      .expect("cli kv");
     let kv = kv_opt.expect("kv");
     let f = [kv.shard_fence(b"mw-key-1").expect("fence")];
-    kv.write_batch(&f, &[WriteItem { key: b"mw-key-1".to_vec(), op: WriteOp::Put(b"v1".to_vec()), cond: WriteCond::None }], None)
-      .await
-      .expect("put before w1 kill");
+    kv.write_batch(
+      &f,
+      &[WriteItem {
+        key: b"mw-key-1".to_vec(),
+        op: WriteOp::Put(b"v1".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .expect("put before w1 kill");
     stop.trigger();
     for h in hs {
       let _ = h.await;
@@ -367,52 +449,87 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     f[0].shard.0
   });
 
-  let seq_before = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await.seq });
+  let seq_before = rpc_connect_block(w2, |rpc| async move {
+    wait_view_lease(&rpc, target_sid).await.seq
+  });
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
   let deadline = Instant::now() + Duration::from_millis(8_000);
-  let mut v_mid = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  let mut v_mid = rpc_connect_block(
+    w2,
+    |rpc| async move { wait_view_lease(&rpc, target_sid).await },
+  );
   while v_mid.seq <= seq_before && Instant::now() < deadline {
     std_sleep(Duration::from_millis(100));
-    v_mid = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+    v_mid = rpc_connect_block(
+      w2,
+      |rpc| async move { wait_view_lease(&rpc, target_sid).await },
+    );
   }
-  assert!(v_mid.seq > seq_before, "lease seq must advance with w1 down: {seq_before} -> {}", v_mid.seq);
+  assert!(
+    v_mid.seq > seq_before,
+    "lease seq must advance with w1 down: {seq_before} -> {}",
+    v_mid.seq
+  );
 
   // Restart witness 1 from compacted joint snapshot + catch up trailing commits from [w2, w3].
   let (sw1b_tx, sw1b_rx) = mpmc::null_async();
   let cw1b = cw1_restart.clone();
-  let hw1b = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1b, sw1b_rx)).unwrap();
+  let hw1b = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1b, sw1b_rx))
+    .unwrap();
   let st_w1b = wait_http_200(aw1, "/api/v1/witness/status");
   assert!(st_w1b.contains("\"member_li\":[1,2,3]"), "{st_w1b}");
-  let v_w1b = rpc_connect_block(w1, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  let v_w1b = rpc_connect_block(
+    w1,
+    |rpc| async move { wait_view_lease(&rpc, target_sid).await },
+  );
   assert_eq!(v_w1b.owner, v_mid.owner);
   assert_eq!(v_w1b.epoch, v_mid.epoch);
 
   // Add learner w4 and reconfigure [1,2,3] -> [1,2,4]: w4 must install joint snapshot (both lease & topo!).
   let (sw4_tx, sw4_rx) = mpmc::null_async();
-  let hw4 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw4, sw4_rx)).unwrap();
+  let hw4 = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw4, sw4_rx))
+    .unwrap();
   let _ = wait_http_200(aw4, "/api/v1/witness/status");
-  let add_resp = http_post_json(aw1, "/api/v1/witness/add-candidate", &format!("{{\"node_id\":4,\"addr\":\"{w4}\"}}"));
+  let add_resp = http_post_json(
+    aw1,
+    "/api/v1/witness/add-candidate",
+    &format!("{{\"node_id\":4,\"addr\":\"{w4}\"}}"),
+  );
   assert!(add_resp.starts_with("HTTP/1.1 200"), "{add_resp}");
-  let reconf_resp = http_post_json(aw1, "/api/v1/witness/begin-reconfig", &format!("{{\"voters\":[1,2,4],\"candidates\":[{{\"node_id\":4,\"addr\":\"{w4}\"}}]}}"));
+  let reconf_resp = http_post_json(
+    aw1,
+    "/api/v1/witness/begin-reconfig",
+    &format!("{{\"voters\":[1,2,4],\"candidates\":[{{\"node_id\":4,\"addr\":\"{w4}\"}}]}}"),
+  );
   assert!(reconf_resp.starts_with("HTTP/1.1 200"), "{reconf_resp}");
 
   let mut reconf_done = false;
   for _ in 0..200 {
-    if let Ok(s) = http_req(aw1, &format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {aw1}\r\nConnection: close\r\n\r\n"))
-      && s.contains("\"member_li\":[1,2,4]")
+    if let Ok(s) = http_req(
+      aw1,
+      &format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {aw1}\r\nConnection: close\r\n\r\n"),
+    ) && s.contains("\"member_li\":[1,2,4]")
     {
       reconf_done = true;
       break;
     }
     std_sleep(Duration::from_millis(50));
   }
-  assert!(reconf_done, "reconfig [1,2,3] -> [1,2,4] did not complete in 10s");
+  assert!(
+    reconf_done,
+    "reconfig [1,2,3] -> [1,2,4] did not complete in 10s"
+  );
 
   // Stop w3, verify w4 actually caught up both LeaseStateMachine and TopoView!
   drop(sw3_tx);
   hw3.join().unwrap().unwrap();
-  let v_w4 = rpc_connect_block(w4, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  let v_w4 = rpc_connect_block(
+    w4,
+    |rpc| async move { wait_view_lease(&rpc, target_sid).await },
+  );
   assert_eq!(v_w4.owner, v_mid.owner);
   assert_eq!(v_w4.epoch, v_mid.epoch);
 
@@ -426,13 +543,23 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
 
   let ((sw1c_tx, sw1c_rx), (sw2c_tx, sw2c_rx), (sw3c_tx, sw3c_rx)) =
     (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
-  let hw1c = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1_restart, sw1c_rx)).unwrap();
-  let hw2c = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2_restart, sw2c_rx)).unwrap();
-  let hw3c = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3_restart, sw3c_rx)).unwrap();
+  let hw1c = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw1_restart, sw1c_rx))
+    .unwrap();
+  let hw2c = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw2_restart, sw2c_rx))
+    .unwrap();
+  let hw3c = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(cw3_restart, sw3c_rx))
+    .unwrap();
   for a in [aw1, aw2] {
     let _ = wait_http_200(a, "/api/v1/witness/status");
   }
-  let v_after_restart = rpc_connect_block(w1, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  let v_after_restart =
+    rpc_connect_block(
+      w1,
+      |rpc| async move { wait_view_lease(&rpc, target_sid).await },
+    );
   assert_eq!(v_after_restart.owner, v_mid.owner);
   assert_eq!(v_after_restart.epoch, v_mid.epoch);
 
@@ -486,24 +613,40 @@ fn gate2_single_witness_fenced_rejects_lease_and_topo_immediately() {
       max_payload_byte: 64 * 1024,
     };
     let driver = WitnessDriver::open(cons_cfg, log, 1).await.expect("driver");
-    let srv_ep = PlainEndpoint::bind(current_net_core(), w_addr, PlainCfg::new(DcidRoute::new(0, 0))).expect("srv ep");
+    let srv_ep = PlainEndpoint::bind(
+      current_net_core(),
+      w_addr,
+      PlainCfg::new(DcidRoute::new(0, 0)),
+    )
+    .expect("srv ep");
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
       SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
       PlainCfg::new(DcidRoute::new(0, 0)),
     )
     .expect("cli ep");
-    let witness = Rc::new(WitnessNode::start(driver, srv_ep, cli_ep, WitnessNetCfg::default()).expect("start"));
+    let witness =
+      Rc::new(WitnessNode::start(driver, srv_ep, cli_ep, WitnessNetCfg::default()).expect("start"));
     let fenced_seen = Rc::new(Cell::new(false));
     let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
       Rc::clone(&witness),
-      NoopTopoSink { fenced_seen: Rc::clone(&fenced_seen) },
+      NoopTopoSink {
+        fenced_seen: Rc::clone(&fenced_seen),
+      },
     )));
     let abort = AbortSource::new();
     let tok = abort.token();
 
     // First acquire succeeds on unfenced single witness.
-    let r0 = WitnessLeaseHost::execute_op(&host, WitnessLeaseOp::BeginHandoff { shard: 0, owner: 10 }, &tok).await;
+    let r0 = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::BeginHandoff {
+        shard: 0,
+        owner: 10,
+      },
+      &tok,
+    )
+    .await;
     assert!(matches!(r0, LeaseRpcResp::Grant { epoch: 1, .. }), "{r0:?}");
 
     // Fence single witness -> subsequent propose ops must reject IMMEDIATELY with Fenced (not 3s timeout).
@@ -511,17 +654,50 @@ fn gate2_single_witness_fenced_rejects_lease_and_topo_immediately() {
     assert!(witness.is_fenced());
 
     let t0 = Instant::now();
-    let r_handoff = WitnessLeaseHost::execute_op(&host, WitnessLeaseOp::BeginHandoff { shard: 1, owner: 10 }, &tok).await;
-    assert!(matches!(r_handoff, LeaseRpcResp::Err(WireLeaseErr::Fenced)), "{r_handoff:?}");
-    let r_view_sync = WitnessLeaseHost::execute_op(&host, WitnessLeaseOp::View { shard: 0, sync: true }, &tok).await;
-    assert!(matches!(r_view_sync, LeaseRpcResp::Err(WireLeaseErr::Fenced)), "{r_view_sync:?}");
-    assert!(t0.elapsed() < Duration::from_millis(500), "fenced witness op took too long: {:?}", t0.elapsed());
+    let r_handoff = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::BeginHandoff {
+        shard: 1,
+        owner: 10,
+      },
+      &tok,
+    )
+    .await;
+    assert!(
+      matches!(r_handoff, LeaseRpcResp::Err(WireLeaseErr::Fenced)),
+      "{r_handoff:?}"
+    );
+    let r_view_sync = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::View {
+        shard: 0,
+        sync: true,
+      },
+      &tok,
+    )
+    .await;
+    assert!(
+      matches!(r_view_sync, LeaseRpcResp::Err(WireLeaseErr::Fenced)),
+      "{r_view_sync:?}"
+    );
+    assert!(
+      t0.elapsed() < Duration::from_millis(500),
+      "fenced witness op took too long: {:?}",
+      t0.elapsed()
+    );
 
     // Direct TAG_TOPO propose on fenced witness must also reject immediately.
     let t1 = Instant::now();
     let topo_res = witness.propose(vec![TAG_TOPO, 1, 2, 3]).await;
-    assert!(topo_res.is_err(), "fenced witness must reject TAG_TOPO propose");
-    assert!(t1.elapsed() < Duration::from_millis(500), "fenced TAG_TOPO took too long: {:?}", t1.elapsed());
+    assert!(
+      topo_res.is_err(),
+      "fenced witness must reject TAG_TOPO propose"
+    );
+    assert!(
+      t1.elapsed() < Duration::from_millis(500),
+      "fenced TAG_TOPO took too long: {:?}",
+      t1.elapsed()
+    );
 
     witness.shutdown().await;
   });
@@ -549,21 +725,37 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
     move |ctx| {
       let c = cfg.clone();
       let m = mesh.clone();
-      let d_tx = if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None };
-      let d_rx = if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None };
+      let d_tx = if ctx.core_idx == 0 {
+        Some(done_tx.clone())
+      } else {
+        None
+      };
+      let d_rx = if ctx.core_idx == 1 {
+        Some(done_rx.clone())
+      } else {
+        None
+      };
       async move {
         let stop = Shutdown::new();
-        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop).await.map_err(|e| e.to_string())?;
-        if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
-          .map_err(|e| e.to_string())?
+          .map_err(|e| e.to_string())?;
+        if let Some(wh) =
+          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+            .await
+            .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }
         let (kv_opt, khs) = boot_node_kv_with_mesh(
           &c,
           roles,
-          NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m.clone()) },
+          NodeKvBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            obj: obj_opt,
+            mesh: Some(m.clone()),
+          },
           &stop,
         )
         .await
@@ -582,10 +774,16 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
             .expect("shard 1 sat");
 
           let mut txn_a = kv.begin(None).await.map_err(|e| format!("{e:?}"))?;
-          txn_a.lock_keys(&[&k1], LockMode::Exclusive, LockWaitPolicy::Block, None).await.map_err(|e| format!("{e:?}"))?;
+          txn_a
+            .lock_keys(&[&k1], LockMode::Exclusive, LockWaitPolicy::Block, None)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
           let mut txn_sat = kv.begin(None).await.map_err(|e| format!("{e:?}"))?;
-          txn_sat.lock_keys(&[&k1_sat], LockMode::Exclusive, LockWaitPolicy::Block, None).await.map_err(|e| format!("{e:?}"))?;
+          txn_sat
+            .lock_keys(&[&k1_sat], LockMode::Exclusive, LockWaitPolicy::Block, None)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
           // Register txn_b before saturating lock_sem (32 permits) with 48 waiters on k1_sat,
           // then verify fast-lane unlock, deadline timeout, and clean shutdown under saturated waiters.
@@ -594,7 +792,9 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
           let kb = k1.clone();
           let mut waiter_handles = vec![spawn_local(async move {
             if let Ok(mut tx) = kv_b.begin(None).await {
-              let res = tx.lock_keys(&[&kb], LockMode::Exclusive, LockWaitPolicy::Block, None).await;
+              let res = tx
+                .lock_keys(&[&kb], LockMode::Exclusive, LockWaitPolicy::Block, None)
+                .await;
               let _ = got_b_tx.try_send(res.is_ok());
               let _ = tx.rollback().await;
             }
@@ -606,7 +806,9 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
             let kw = k1_sat.clone();
             waiter_handles.push(spawn_local(async move {
               if let Ok(mut tx) = kv_w.begin(None).await {
-                let _ = tx.lock_keys(&[&kw], LockMode::Exclusive, LockWaitPolicy::Block, None).await;
+                let _ = tx
+                  .lock_keys(&[&kw], LockMode::Exclusive, LockWaitPolicy::Block, None)
+                  .await;
                 let _ = tx.rollback().await;
               }
             }));
@@ -615,8 +817,15 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
 
           // Release k1 via fast release lane while 48 waiters saturate core 1's lock mailbox.
           let unlock_t0 = Instant::now();
-          txn_a.unlock_keys(&[&k1]).await.map_err(|e| format!("{e:?}"))?;
-          assert!(unlock_t0.elapsed() < Duration::from_secs(1), "unlock fast lane stalled: {:?}", unlock_t0.elapsed());
+          txn_a
+            .unlock_keys(&[&k1])
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+          assert!(
+            unlock_t0.elapsed() < Duration::from_secs(1),
+            "unlock fast lane stalled: {:?}",
+            unlock_t0.elapsed()
+          );
           txn_a.rollback().await.map_err(|e| format!("{e:?}"))?;
 
           let unblocked = match select(sleep(Duration::from_secs(3)), got_b_rx.recv()).await {
@@ -634,7 +843,9 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
             for h in hs {
               let _ = h.await;
             }
-            return Err(String::from("blocked waiter failed to acquire after fast-lane unlock"));
+            return Err(String::from(
+              "blocked waiter failed to acquire after fast-lane unlock",
+            ));
           }
 
           // Trigger stop while 48 waiters are still blocked on k1_sat (do NOT unlock txn_sat first!)
@@ -647,7 +858,11 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
           for h in hs {
             let _ = h.await;
           }
-          assert!(drain_t0.elapsed() < Duration::from_secs(5), "shutdown stalled under saturated waiters: {:?}", drain_t0.elapsed());
+          assert!(
+            drain_t0.elapsed() < Duration::from_secs(5),
+            "shutdown stalled under saturated waiters: {:?}",
+            drain_t0.elapsed()
+          );
           drop(txn_sat);
         } else {
           if let Some(rx) = d_rx {
@@ -690,21 +905,37 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
     move |ctx| {
       let c = cfg.clone();
       let m = mesh.clone();
-      let d_tx = if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None };
-      let d_rx = if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None };
+      let d_tx = if ctx.core_idx == 0 {
+        Some(done_tx.clone())
+      } else {
+        None
+      };
+      let d_rx = if ctx.core_idx == 1 {
+        Some(done_rx.clone())
+      } else {
+        None
+      };
       async move {
         let stop = Shutdown::new();
-        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop).await.map_err(|e| e.to_string())?;
-        if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
-          .map_err(|e| e.to_string())?
+          .map_err(|e| e.to_string())?;
+        if let Some(wh) =
+          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+            .await
+            .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }
         let (kv_opt, khs) = boot_node_kv_with_mesh(
           &c,
           roles,
-          NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m.clone()) },
+          NodeKvBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            obj: obj_opt,
+            mesh: Some(m.clone()),
+          },
           &stop,
         )
         .await
@@ -723,14 +954,22 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
             .expect("shard 1 sat");
           let k1_other = (0..1024_u32)
             .map(|i| format!("g2p-other-{i}").into_bytes())
-            .find(|k| *k != k1 && *k != k1_sat && kv.shard_fence(k).map(|f| f.shard.0 == 1).unwrap_or(false))
+            .find(|k| {
+              *k != k1 && *k != k1_sat && kv.shard_fence(k).map(|f| f.shard.0 == 1).unwrap_or(false)
+            })
             .expect("shard 1 other");
 
           let mut txn_a = kv.begin(None).await.map_err(|e| format!("{e:?}"))?;
-          txn_a.lock_keys(&[&k1], LockMode::Exclusive, LockWaitPolicy::Block, None).await.map_err(|e| format!("{e:?}"))?;
+          txn_a
+            .lock_keys(&[&k1], LockMode::Exclusive, LockWaitPolicy::Block, None)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
           let mut txn_sat = kv.begin(None).await.map_err(|e| format!("{e:?}"))?;
-          txn_sat.lock_keys(&[&k1_sat], LockMode::Exclusive, LockWaitPolicy::Block, None).await.map_err(|e| format!("{e:?}"))?;
+          txn_sat
+            .lock_keys(&[&k1_sat], LockMode::Exclusive, LockWaitPolicy::Block, None)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
 
           // Saturate core 1's lock mailbox FIRST with 48 `deadline = None` waiters on `k1_sat`.
           let mut waiter_handles = Vec::with_capacity(49);
@@ -739,7 +978,9 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
             let kw = k1_sat.clone();
             waiter_handles.push(spawn_local(async move {
               if let Ok(mut tx) = kv_w.begin(None).await {
-                let _ = tx.lock_keys(&[&kw], LockMode::Exclusive, LockWaitPolicy::Block, None).await;
+                let _ = tx
+                  .lock_keys(&[&kw], LockMode::Exclusive, LockWaitPolicy::Block, None)
+                  .await;
                 let _ = tx.rollback().await;
               }
             }));
@@ -752,15 +993,24 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
           let t_unrel = Instant::now();
           let unrel_res = select(
             sleep(Duration::from_millis(500)),
-            txn_unrel.lock_keys(&[&k1_other], LockMode::Exclusive, LockWaitPolicy::Block, Some(dl_ok)),
+            txn_unrel.lock_keys(
+              &[&k1_other],
+              LockMode::Exclusive,
+              LockWaitPolicy::Block,
+              Some(dl_ok),
+            ),
           )
           .await;
           assert!(
-            matches!(unrel_res, Either::Right(Ok(()))) && t_unrel.elapsed() < Duration::from_millis(500),
+            matches!(unrel_res, Either::Right(Ok(())))
+              && t_unrel.elapsed() < Duration::from_millis(500),
             "post-saturation unrelated finite-deadline TxnLock failed or stalled: {:?}",
             t_unrel.elapsed(),
           );
-          txn_unrel.unlock_keys(&[&k1_other]).await.map_err(|e| format!("{e:?}"))?;
+          txn_unrel
+            .unlock_keys(&[&k1_other])
+            .await
+            .map_err(|e| format!("{e:?}"))?;
           txn_unrel.rollback().await.map_err(|e| format!("{e:?}"))?;
 
           // After saturation: contended key `k1` with short 60ms deadline must return LockTimeout promptly, not hang.
@@ -769,12 +1019,22 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
           let t_to = Instant::now();
           let to_res = select(
             sleep(Duration::from_millis(500)),
-            txn_to.lock_keys(&[&k1], LockMode::Exclusive, LockWaitPolicy::Block, Some(dl_to)),
+            txn_to.lock_keys(
+              &[&k1],
+              LockMode::Exclusive,
+              LockWaitPolicy::Block,
+              Some(dl_to),
+            ),
           )
           .await;
           match to_res {
             Either::Right(Err(KvErr::LockTimeout)) => {}
-            other => return Err(format!("expected LockTimeout within 500ms, got {other:?} in {:?}", t_to.elapsed())),
+            other => {
+              return Err(format!(
+                "expected LockTimeout within 500ms, got {other:?} in {:?}",
+                t_to.elapsed()
+              ));
+            }
           }
           txn_to.rollback().await.map_err(|e| format!("{e:?}"))?;
 
@@ -786,7 +1046,10 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
           waiter_handles.push(spawn_local(async move {
             let mut ok = false;
             if let Ok(mut tx) = kv_b.begin(None).await {
-              if tx.lock_keys(&[&kb], LockMode::Exclusive, LockWaitPolicy::Block, None).await.is_ok()
+              if tx
+                .lock_keys(&[&kb], LockMode::Exclusive, LockWaitPolicy::Block, None)
+                .await
+                .is_ok()
                 && tx.unlock_keys(&[&kb]).await.is_ok()
               {
                 ok = true;
@@ -797,10 +1060,19 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
           }));
           sleep(Duration::from_millis(30)).await;
 
-          txn_a.unlock_keys(&[&k1]).await.map_err(|e| format!("{e:?}"))?;
+          txn_a
+            .unlock_keys(&[&k1])
+            .await
+            .map_err(|e| format!("{e:?}"))?;
           txn_a.rollback().await.map_err(|e| format!("{e:?}"))?;
-          let acquired_b = matches!(select(sleep(Duration::from_secs(2)), got_b_rx.recv()).await, Either::Right(Ok(true)));
-          assert!(acquired_b, "post-saturation same-core TxnLock must acquire & unlock promptly after txn_a unlocks");
+          let acquired_b = matches!(
+            select(sleep(Duration::from_secs(2)), got_b_rx.recv()).await,
+            Either::Right(Ok(true))
+          );
+          assert!(
+            acquired_b,
+            "post-saturation same-core TxnLock must acquire & unlock promptly after txn_a unlocks"
+          );
 
           if let Some(tx) = d_tx {
             let _ = tx.try_send(());

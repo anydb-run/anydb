@@ -718,7 +718,9 @@ impl ObjStreamStore for WindowFaultDrive {
 async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
   let profile = EcProfile::new(4, 2, 1024).unwrap();
   let codec = EcCodec::new(profile).unwrap();
-  let payload: Vec<u8> = (0_usize..8192).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+  let payload: Vec<u8> = (0_usize..8192)
+    .map(|i| ((i * 31 + 7) % 251) as u8)
+    .collect();
   let shards = codec.encode(&payload).unwrap();
 
   // Case 1: shard 0 missing + shard 4 oversized dirty tail (> total_shard_len 2048B) returning garbage.
@@ -766,7 +768,11 @@ async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
   // Drop 2 more drives (parity_cnt) and verify lossless payload reconstruction.
   drives[1].delete(&keys[1]).await.unwrap();
   drives[2].delete(&keys[2]).await.unwrap();
-  let mut surviving: Vec<Option<Vec<u8>>> = vec![Some(drives[0].get(&keys[0]).await.unwrap().data), None, None];
+  let mut surviving: Vec<Option<Vec<u8>>> = vec![
+    Some(drives[0].get(&keys[0]).await.unwrap().data),
+    None,
+    None,
+  ];
   for d in drives.iter().zip(&keys).skip(3) {
     surviving.push(Some(d.0.get(d.1).await.unwrap().data));
   }
@@ -1000,7 +1006,10 @@ async fn rv24_02_stream_rebalance_avoids_torn_commit_double_read_and_zero_budget
     max_byte_per_pass: 64 * 1024,
   });
   let k_left = ObjKey::parse("rv24/zero/left").unwrap();
-  src.put(&k_left, b"data", PutCond::if_absent()).await.unwrap();
+  src
+    .put(&k_left, b"data", PutCond::if_absent())
+    .await
+    .unwrap();
   let topo = MockTopology::new();
   assert!(matches!(
     zero_reb

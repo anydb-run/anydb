@@ -65,7 +65,9 @@ pub(crate) struct LsmState {
   pub(crate) next_seq: u64,
   pub(crate) durable_wal_seq: u64,
   pub(crate) manifest: Rc<Manifest>,
-  pub(crate) manifest_obj_ver: Option<u64>,
+  pub(crate) manifest_ckpt_ver: Option<u64>,
+  pub(crate) manifest_edits_since_ckpt: u64,
+  pub(crate) manifest_pub_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
   pub(crate) wal_seg_cache: WalSegCache,
   pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
@@ -604,12 +606,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
 
       let base_seq = st.next_seq;
       let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-      let mut extra_refs = Vec::with_capacity(guard.in_flight_batch.len());
-      for (i, w) in guard.in_flight_batch.iter().enumerate() {
-        let seq = base_seq.saturating_add(i as u64);
-        extra_refs.push((seq, w.op_li.as_slice()));
-      }
-      match build_wal_segments(&st.pending_wal, &extra_refs, split_at) {
+      match build_wal_segments(&st.pending_wal, base_seq, &guard.in_flight_batch, split_at) {
         Ok(segments) => {
           st.wal_io_busy = true;
           st.in_flight_wal_bytes = batch_bytes;
@@ -665,36 +662,39 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       let mut out = st.wal_io_waiters.take_all();
       out.extend(st.bp_waiters.take_all());
 
-      match io_err {
-        Some(err) => {
-          if let Some(seq) = last_flushed {
-            inner.trim_pending(&mut st, seq);
-            st.durable_wal_seq = st.durable_wal_seq.max(seq);
-          }
-          for w in guard.in_flight_batch.drain(..) {
-            if let Some(wk) = take_done_waker(&w.slot, Err(err.clone())) {
-              out.push(wk);
+      if let Some(seq) = last_flushed {
+        inner.trim_pending(&mut st, seq);
+        st.durable_wal_seq = st.durable_wal_seq.max(seq);
+      }
+      let mut first_unwritten = false;
+      for (i, waiter) in guard.in_flight_batch.drain(..).enumerate() {
+        let seq = base_seq.saturating_add(i as u64);
+        let res = if let Some(ref err) = io_err
+          && last_flushed.is_none_or(|durable| seq > durable)
+        {
+          first_unwritten = true;
+          Err(err.clone())
+        } else if first_unwritten {
+          Err(io_err.clone().unwrap_or(LsmErr::Closed))
+        } else {
+          match inner.apply_visible(&mut st, &waiter.op_li, seq) {
+            Ok(()) => {
+              st.next_seq = st.next_seq.max(seq.saturating_add(1));
+              st.durable_wal_seq = st.durable_wal_seq.max(seq);
+              Ok(seq)
             }
-          }
-        }
-        None => {
-          if let Some(seq) = last_flushed {
-            inner.trim_pending(&mut st, seq);
-          }
-          for (i, waiter) in guard.in_flight_batch.drain(..).enumerate() {
-            let seq = base_seq.saturating_add(i as u64);
-            let res = match inner.apply_visible(&mut st, &waiter.op_li, seq) {
-              Ok(()) => {
-                st.next_seq = seq.saturating_add(1);
-                st.durable_wal_seq = st.durable_wal_seq.max(seq);
-                Ok(seq)
+            Err(err) => {
+              // If `seq` was already persisted, never allow subsequent writes to reuse it.
+              if last_flushed.is_some_and(|durable| seq <= durable) {
+                st.next_seq = st.next_seq.max(seq.saturating_add(1));
               }
-              Err(err) => Err(err),
-            };
-            if let Some(wk) = take_done_waker(&waiter.slot, res) {
-              out.push(wk);
+              first_unwritten = true;
+              Err(err)
             }
           }
+        };
+        if let Some(wk) = take_done_waker(&waiter.slot, res) {
+          out.push(wk);
         }
       }
       out

@@ -16,6 +16,7 @@ use std::{
 
 use anydb_cluster_route::{
   ClusterRouter, RetrySelector, RetryState, RouteErr, RouteResult, RouteRetryErr, RouteTarget,
+  StaleInfo, StaleStep,
 };
 use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot};
 use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
@@ -483,63 +484,35 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             hint_owner,
           }),
         ) => {
-          let need_refresh = match state.on_stale(
-            &self.router.borrow(),
+          let stale = StaleInfo {
             target,
-            err_shard,
+            shard: err_shard,
+            expected,
             hint_owner,
+          };
+          let step = match state.prepare_stale(
+            &self.router.borrow(),
+            &mut selector,
+            stale,
+            now,
             self.max_retry,
           ) {
-            Ok(v) => v,
+            Ok(step) => step,
             Err(err) => break Err(RouteRetryErr::Route(err)),
           };
-          let mut applied_refresh = if need_refresh {
-            match self
-              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
-              .await
-            {
-              Ok(v) => v,
-              Err(err) => break Err(err),
-            }
-          } else {
-            false
-          };
-          if !applied_refresh {
-            state.adopt_hint_if_needed(
-              &self.router.borrow(),
-              target,
-              err_shard,
-              expected,
-              hint_owner,
-            );
-          }
-          let next = match state.resolve(&self.router.borrow(), &mut selector, now) {
-            Ok(t) => t,
-            Err(e) => break Err(RouteRetryErr::Route(e)),
-          };
-          let progressed = RetryState::progressed(target, next);
-          if !progressed && !need_refresh {
-            applied_refresh = match self
+          if step == StaleStep::NeedRefresh {
+            let applied = match self
               .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
               .await
             {
               Ok(v) => v,
               Err(err) => break Err(err),
             };
-            let next2 = match state.resolve(&self.router.borrow(), &mut selector, now) {
-              Ok(t) => t,
-              Err(e) => break Err(RouteRetryErr::Route(e)),
-            };
-            if RetryState::progressed(target, next2) {
-              continue;
+            if let Err(err) =
+              state.finish_stale(&self.router.borrow(), &mut selector, stale, now, applied)
+            {
+              break Err(RouteRetryErr::Route(err));
             }
-          }
-          if !progressed && !applied_refresh {
-            break Err(RouteRetryErr::Route(RouteErr::StaleEpoch {
-              shard: err_shard,
-              expected,
-              hint_owner,
-            }));
           }
         }
         Err(RouteRetryErr::App(KvRpcErr::NotHeld(err_shard))) if self.topo_refresh.is_some() => {

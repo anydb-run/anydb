@@ -9,6 +9,7 @@
 
 use std::{collections::BTreeMap, mem::take};
 
+use anydb_catalog::SchemaFence;
 use anydb_index::{Handle, IndexEntry, IndexSpec};
 use anydb_spi_kv::{KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_tuple::KeyBuf;
@@ -29,7 +30,11 @@ use crate::error::{Error, Result};
 pub type LocalIndexDeltaLi = Vec<(Vec<u8>, Option<Handle>)>;
 
 /// Flushed value paired with its write precondition.
+/// Prerequisite entry recorded in the overlay before a key's value changes.
 pub(super) type FlushedEntry = (Option<Vec<u8>>, WriteCond);
+
+/// Tracked `(phys_table_id, table_version) -> (depth, SchemaFence)` write-fence map.
+type DdlWriteFenceMap = HashMap<(i64, u64), (u16, SchemaFence)>;
 
 /// Monotonic per-shard fence tracker for reads and buffered mutations.
 #[derive(Default)]
@@ -80,6 +85,12 @@ pub(super) struct TxnWriteState {
   /// Disjoint half-open SSI range-epoch intervals tracked at `start_ts`.
   pub(super) range_epoch_li: RangeEpochSet,
   pub(super) epoch_write_li: HashMap<KeyBuf, u16>,
+  /// Table `(phys_table_id, expected_table_version)` pairs paired with
+  /// `(depth, SchemaFence)` registered by DML writes outside the SQL fence cache.
+  pub(super) ddl_write_fence_li: DdlWriteFenceMap,
+  /// Table `(phys_table_id, scan_ts)` pairs registered by `create_index_in_txn`
+  /// to detect concurrent DML writes across all isolation levels at commit.
+  pub(super) ddl_range_fence_li: Vec<(u16, i64, u64)>,
 }
 
 impl TxnWriteState {
@@ -96,6 +107,8 @@ impl TxnWriteState {
       read_key_li: HashSet::new(),
       range_epoch_li: RangeEpochSet::new(),
       epoch_write_li: HashMap::new(),
+      ddl_write_fence_li: HashMap::new(),
+      ddl_range_fence_li: Vec::new(),
     }
   }
 

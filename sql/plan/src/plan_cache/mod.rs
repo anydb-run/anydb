@@ -14,7 +14,10 @@
 //! from [`BoundedLru`].
 
 use core::hash::{Hash, Hasher};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId, SqlType, TableId};
 use anydb_spi_type::EngineId;
@@ -353,6 +356,18 @@ impl<'a> PlanScopeRef<'a> {
   }
 }
 
+pub(super) struct CachedPlan<V> {
+  pub(super) bytes: usize,
+  pub(super) val: Rc<V>,
+  pub(super) total: Rc<Cell<usize>>,
+}
+
+impl<V> Drop for CachedPlan<V> {
+  fn drop(&mut self) {
+    self.total.set(self.total.get().saturating_sub(self.bytes));
+  }
+}
+
 /// Bounded plan cache with LRU eviction and an idle reclaim hook.
 ///
 /// [`BoundedLru`] stores every key once and probes borrowed keys through a
@@ -360,11 +375,11 @@ impl<'a> PlanScopeRef<'a> {
 /// cache to half its capacity instead of letting a large session load pin
 /// plans until the next miss.
 pub struct PlanCache<V> {
-  lru: BoundedLru<PlanKey, Rc<V>>,
+  lru: BoundedLru<PlanKey, CachedPlan<V>>,
   hit_cnt: u64,
   miss_cnt: u64,
   max_bytes: usize,
-  size_bytes: usize,
+  size_bytes: Rc<Cell<usize>>,
   /// Heap-byte measurer of one plan value behind its inline slot.
   value_heap: fn(&V) -> usize,
 }
@@ -373,14 +388,16 @@ pub struct PlanCache<V> {
 pub type SharedPlanCache<V> = Rc<RefCell<PlanCache<V>>>;
 
 /// Builds a per-core shared plan cache.
-pub fn shared_plan_cache<V: 'static>(capacity: usize) -> SharedPlanCache<V> {
-  Rc::new(RefCell::new(PlanCache::new(capacity)))
+pub fn shared_plan_cache<V: 'static>(capacity: usize) -> anydb_base::Result<SharedPlanCache<V>> {
+  Ok(Rc::new(RefCell::new(PlanCache::new(capacity)?)))
 }
 
 /// Builds a per-core shared plan cache bounded by approximate plan bytes.
 pub fn shared_plan_cache_bytes<V: 'static>(
   max_bytes: usize,
   value_heap: fn(&V) -> usize,
-) -> SharedPlanCache<V> {
-  Rc::new(RefCell::new(PlanCache::new_bytes(max_bytes, value_heap)))
+) -> anydb_base::Result<SharedPlanCache<V>> {
+  Ok(Rc::new(RefCell::new(PlanCache::new_bytes(
+    max_bytes, value_heap,
+  )?)))
 }

@@ -15,9 +15,7 @@ use anydb_net::Shutdown;
 use anydb_pg_engine::{EngineCtx, PgTenantDestroy};
 use anydb_rel_sys::TenantRetireTaskRow;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec,
-};
+use anydb_spi_rel::{RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec};
 use anydb_spi_tenant::TenantDestroySpi;
 use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;

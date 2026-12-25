@@ -58,6 +58,7 @@ fn config(host: &str, prefix_last: u8, ipv4_last: u8) -> MailIpConfig {
   MailIpConfig {
     host_name: host.to_owned(),
     weight: 100,
+    warmup_started_ms: None,
     pool_li: vec!["default".to_owned()],
     ipv4_li: vec![[198, 51, 100, ipv4_last]],
     ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {

@@ -1,19 +1,19 @@
 //! Aligned volume I/O helpers for superblocks, segments, frames, and seal footers.
 
-use anydb_spi_obj::{ObjErr, ObjResult, StreamClass, VolErr, VolStore};
+use anydb_spi_obj::{ObjErr, ObjResult, StreamClass, VolErr, VolResult, VolStore};
 use zerocopy::IntoBytes;
 
 use crate::{
   seal::{SEAL_FOOTER_LEN, build_seal_blob, query_sealed_meta},
   seg_proto::{
-    FrameHeader, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET,
-    SealFooter, SealMetaExt, SegmentHeader, Superblock, select_newest_superblock,
-    verify_raw_volume_safe_to_format,
+    FrameHeader, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_COUNT,
+    SUPERBLOCK_SLOT_OFFSETS, SUPERBLOCK_SLOT_SIZE, SealFooter, SealMetaExt, SegmentHeader,
+    Superblock, select_superblock_quorum, verify_raw_volume_safe_to_format,
   },
 };
 
 pub(crate) const SEGMENT_HEADER_LEN: u64 = 64;
-pub(crate) const FRAME_HEADER_LEN: u64 = 48;
+pub(crate) const FRAME_HEADER_LEN: u64 = 32;
 pub(crate) const DEFAULT_SEG_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const DEFAULT_BLOCK_ALIGN: u32 = 4096;
 
@@ -87,96 +87,138 @@ pub(crate) async fn read_vol_exact<V: VolStore>(
   Ok(buf[head..head + len].to_vec())
 }
 
-pub(crate) async fn write_vol_unaligned<V: VolStore>(
+async fn write_superblock_copy<V: VolStore>(
   vol: &V,
-  offset: u64,
-  data: &[u8],
-) -> ObjResult<()> {
-  if data.is_empty() {
-    return Ok(());
-  }
-  let align = u64::from(vol.align_byte().max(1));
-  let aligned_start = (offset / align) * align;
-  let end = offset
-    .checked_add(data.len() as u64)
-    .ok_or_else(|| ObjErr::Backend("write range overflow".into()))?;
-  let aligned_end = end.div_ceil(align) * align;
-  let total_len = usize::try_from(aligned_end - aligned_start)
-    .map_err(|_| ObjErr::Backend("aligned write length overflow".into()))?;
-  let align_usize = align as usize;
-
-  let mut blk = vec![0u8; total_len];
-  if offset > aligned_start {
-    let mut head_blk = vec![0u8; align_usize];
-    vol
-      .read_at(aligned_start, &mut head_blk)
-      .await
-      .map_err(map_vol_err)?;
-    blk[..align_usize].copy_from_slice(&head_blk);
-  }
-  if end < aligned_end {
-    let tail_off = aligned_end - align;
-    if tail_off != aligned_start || offset == aligned_start {
-      let mut tail_blk = vec![0u8; align_usize];
-      vol
-        .read_at(tail_off, &mut tail_blk)
-        .await
-        .map_err(map_vol_err)?;
-      let tail_idx = total_len - align_usize;
-      blk[tail_idx..].copy_from_slice(&tail_blk);
-    }
-  }
-
-  let start_in_blk = (offset - aligned_start) as usize;
-  blk[start_in_blk..start_in_blk + data.len()].copy_from_slice(data);
+  sb: &mut Superblock,
+  slot_idx: usize,
+  slot_buf: &mut [u8],
+) -> VolResult<()> {
+  let bytes = sb.to_bytes_for_copy(slot_idx as u16);
+  slot_buf[..256].copy_from_slice(&bytes);
   vol
-    .write_at(aligned_start, &blk)
-    .await
-    .map_err(map_vol_err)?;
+    .write_at(SUPERBLOCK_SLOT_OFFSETS[slot_idx], slot_buf)
+    .await?;
   Ok(())
 }
 
-pub(crate) async fn read_superblocks<V: VolStore>(vol: &V) -> ObjResult<Option<(Superblock, u64)>> {
+pub(crate) async fn read_superblocks<V: VolStore>(vol: &V) -> ObjResult<Option<Superblock>> {
   if vol.capacity_byte() < SUPERBLOCK_GUARD_SIZE as u64 {
     return Err(ObjErr::Backend(
       format!(
-        "volume capacity {} smaller than 256 KiB header window",
+        "volume capacity {} smaller than 512 KiB header window",
         vol.capacity_byte()
       )
       .into(),
     ));
   }
-  let slot_a = read_vol_exact(vol, SUPERBLOCK_SLOT_A_OFFSET, 128).await?;
-  let slot_b = read_vol_exact(vol, SUPERBLOCK_SLOT_B_OFFSET, 128).await?;
-  Ok(select_newest_superblock(&slot_a, &slot_b))
+  let read_len = (vol.align_byte() as usize).max(4096);
+  let mut bufs = [
+    vec![0_u8; read_len],
+    vec![0_u8; read_len],
+    vec![0_u8; read_len],
+    vec![0_u8; read_len],
+  ];
+  let mut any_io_ok = false;
+  let mut any_magic = false;
+  let mut last_err: Option<VolErr> = None;
+
+  for (idx, &slot_off) in SUPERBLOCK_SLOT_OFFSETS.iter().enumerate() {
+    match vol.read_at(slot_off, &mut bufs[idx]).await {
+      Ok(got) if got >= 256 => {
+        any_io_ok = true;
+        if bufs[idx][..8] == SUPERBLOCK_MAGIC {
+          any_magic = true;
+        }
+      }
+      Ok(_) => {}
+      Err(err) => {
+        last_err = Some(err);
+      }
+    }
+  }
+
+  if !any_io_ok {
+    return Err(match last_err {
+      Some(err) => map_vol_err(err),
+      None => ObjErr::Corrupt {
+        expected: 256,
+        actual: 0,
+      },
+    });
+  }
+  if !any_magic && bufs.iter().all(|b| b.iter().all(|&byte| byte == 0)) {
+    return Ok(None);
+  }
+
+  let slices: [&[u8]; SUPERBLOCK_SLOT_COUNT] = [&bufs[0], &bufs[1], &bufs[2], &bufs[3]];
+  let quorum = select_superblock_quorum(slices).map_err(|_| ObjErr::Corrupt {
+    expected: 2,
+    actual: 0,
+  })?;
+
+  if quorum.needs_repair.iter().any(|&dirty| dirty) {
+    let mut repaired_sb = quorum.sb;
+    let mut slot_buf = vec![0_u8; SUPERBLOCK_SLOT_SIZE];
+    let mut repaired_any = false;
+    for (idx, &dirty) in quorum.needs_repair.iter().enumerate() {
+      if dirty
+        && write_superblock_copy(vol, &mut repaired_sb, idx, &mut slot_buf)
+          .await
+          .is_ok()
+      {
+        repaired_any = true;
+      }
+    }
+    if repaired_any {
+      vol.flush().await.map_err(map_vol_err)?;
+    }
+  }
+
+  Ok(Some(quorum.sb))
 }
 
-pub(crate) async fn write_superblock_slot<V: VolStore>(
+pub(crate) async fn write_superblock_quorum<V: VolStore>(
   vol: &V,
   sb: &mut Superblock,
-  slot_offset: u64,
 ) -> ObjResult<()> {
-  let bytes = sb.to_bytes_sealed();
-  write_vol_unaligned(vol, slot_offset, &bytes).await?;
+  let mut slot_buf = vec![0_u8; SUPERBLOCK_SLOT_SIZE];
+  let mut ok_cnt = 0_usize;
+  let mut last_err: Option<VolErr> = None;
+
+  for idx in 0..SUPERBLOCK_SLOT_COUNT {
+    match write_superblock_copy(vol, sb, idx, &mut slot_buf).await {
+      Ok(()) => ok_cnt += 1,
+      Err(err) => last_err = Some(err),
+    }
+  }
+
+  if ok_cnt < 3 {
+    return Err(match last_err {
+      Some(err) => map_vol_err(err),
+      None => ObjErr::Backend("superblock 3/4 write quorum failed".into()),
+    });
+  }
   vol.flush().await.map_err(map_vol_err)?;
   Ok(())
 }
 
 pub(crate) async fn guard_and_format_superblock<V: VolStore>(
   vol: &V,
+  cluster_uuid: [u8; 16],
   vol_uuid: [u8; 16],
   seg_bytes: u64,
-) -> ObjResult<(Superblock, u64)> {
+) -> ObjResult<Superblock> {
   let head = read_vol_exact(vol, 0, SUPERBLOCK_GUARD_SIZE).await?;
   verify_raw_volume_safe_to_format(&head).map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
   let mut sb = Superblock::new(
+    cluster_uuid,
     vol_uuid,
     vol.capacity_byte(),
     seg_bytes,
     vol.align_byte().max(DEFAULT_BLOCK_ALIGN),
   );
-  write_superblock_slot(vol, &mut sb, SUPERBLOCK_SLOT_A_OFFSET).await?;
-  Ok((sb, SUPERBLOCK_SLOT_B_OFFSET))
+  write_superblock_quorum(vol, &mut sb).await?;
+  Ok(sb)
 }
 
 pub(crate) async fn open_fresh_segment<V: VolStore>(
@@ -295,12 +337,13 @@ pub(crate) async fn read_frame_into_buf<V: VolStore>(
   let key_start = hdr_end;
   let payload_start = key_start + klen;
   let payload_end = payload_start + slen;
+  let key_slice = &buf[key_start..payload_start];
   let payload_slice = &buf[payload_start..payload_end];
   hdr
-    .verify_payload(payload_slice)
+    .verify_record(key_slice, payload_slice)
     .map_err(|_| ObjErr::Corrupt {
-      expected: hdr.payload_crc32c.get(),
-      actual: crc32c_simd::crc32c(payload_slice),
+      expected: hdr.record_crc32c.get(),
+      actual: 0,
     })?;
   Ok((hdr, key_start, payload_start))
 }
@@ -322,6 +365,29 @@ pub(crate) async fn read_frame_header_at<V: VolStore>(
   })
 }
 
+pub(crate) async fn advance_active_seg_tail<V: VolStore>(
+  vol: &V,
+  seg_id: u64,
+  seg_bytes: u64,
+  mut off: u64,
+) -> u64 {
+  off = off.max(SEGMENT_HEADER_LEN);
+  while off.saturating_add(FRAME_HEADER_LEN) <= seg_bytes {
+    let Ok(hdr) = read_frame_header_at(vol, seg_id, seg_bytes, off).await else {
+      break;
+    };
+    let next_off = off
+      .saturating_add(FRAME_HEADER_LEN)
+      .saturating_add(u64::from(hdr.key_len.get()))
+      .saturating_add(u64::from(hdr.stored_len.get()));
+    if next_off <= off || next_off > seg_bytes {
+      break;
+    }
+    off = next_off;
+  }
+  off
+}
+
 pub(crate) struct FrameWriteLoc {
   pub(crate) seg_id: u64,
   pub(crate) seg_bytes: u64,
@@ -333,20 +399,32 @@ pub(crate) struct AppendTailCtx<'a> {
   pub(crate) write_scratch: &'a mut Vec<u8>,
 }
 
+pub(crate) struct FrameWriteParts<'a> {
+  pub(crate) hdr: &'a FrameHeader,
+  pub(crate) key_bytes: &'a [u8],
+  pub(crate) stored_payload: &'a [u8],
+  pub(crate) trailer: &'a [u8],
+}
+
 pub(crate) async fn append_frame_at<V: VolStore>(
   vol: &V,
   loc: FrameWriteLoc,
-  hdr: &FrameHeader,
-  key_bytes: &[u8],
-  stored_payload: &[u8],
+  parts: FrameWriteParts<'_>,
   ctx: AppendTailCtx<'_>,
 ) -> ObjResult<u64> {
+  let FrameWriteParts {
+    hdr,
+    key_bytes,
+    stored_payload,
+    trailer,
+  } = parts;
   let AppendTailCtx {
     tail,
     write_scratch,
   } = ctx;
   let base = seg_base_offset(loc.seg_id, loc.seg_bytes)?;
-  let total_len = FRAME_HEADER_LEN as usize + key_bytes.len() + stored_payload.len();
+  let total_len =
+    FRAME_HEADER_LEN as usize + key_bytes.len() + stored_payload.len() + trailer.len();
   let end_off = loc
     .frame_off
     .checked_add(total_len as u64)
@@ -388,10 +466,14 @@ pub(crate) async fn append_frame_at<V: VolStore>(
   let hdr_end = head_in_blk + FRAME_HEADER_LEN as usize;
   let key_end = hdr_end + key_bytes.len();
   let payload_end = key_end + stored_payload.len();
+  let trailer_end = payload_end + trailer.len();
   write_scratch[head_in_blk..hdr_end].copy_from_slice(hdr.as_bytes());
   write_scratch[hdr_end..key_end].copy_from_slice(key_bytes);
   write_scratch[key_end..payload_end].copy_from_slice(stored_payload);
-  write_scratch[payload_end..aligned_total].fill(0);
+  if !trailer.is_empty() {
+    write_scratch[payload_end..trailer_end].copy_from_slice(trailer);
+  }
+  write_scratch[trailer_end..aligned_total].fill(0);
 
   vol
     .write_at(abs_aligned_start, &write_scratch[..aligned_total])
@@ -437,7 +519,32 @@ pub(crate) async fn write_seal_to_segment<V: VolStore>(
 ) -> ObjResult<SealFooter> {
   let (blob, start_off) = build_seal_blob(seg_id, seg_bytes, active_off, entries, ext)?;
   let base = seg_base_offset(seg_id, seg_bytes)?;
-  write_vol_unaligned(vol, base + start_off, &blob).await?;
+  let abs_start = base
+    .checked_add(start_off)
+    .ok_or_else(|| ObjErr::Backend("seal offset overflow".into()))?;
+  let align = u64::from(vol.align_byte().max(1));
+  let align_usize = align as usize;
+  let aligned_start = (abs_start / align) * align;
+  let abs_end = abs_start
+    .checked_add(blob.len() as u64)
+    .ok_or_else(|| ObjErr::Backend("seal end overflow".into()))?;
+  let aligned_end = abs_end.div_ceil(align) * align;
+  let total_len = usize::try_from(aligned_end - aligned_start)
+    .map_err(|_| ObjErr::Backend("seal aligned length overflow".into()))?;
+
+  let mut blk = vec![0_u8; total_len];
+  if abs_start > aligned_start {
+    vol
+      .read_at(aligned_start, &mut blk[..align_usize])
+      .await
+      .map_err(map_vol_err)?;
+  }
+  let head = (abs_start - aligned_start) as usize;
+  blk[head..head + blob.len()].copy_from_slice(&blob);
+  vol
+    .write_at(aligned_start, &blk)
+    .await
+    .map_err(map_vol_err)?;
   vol.flush().await.map_err(map_vol_err)?;
   let footer_slice = &blob[blob.len() - SEAL_FOOTER_LEN..];
   SealFooter::decode(footer_slice).map_err(|_| ObjErr::Corrupt {
@@ -453,17 +560,26 @@ pub(crate) async fn lookup_segment_seal<V: VolStore>(
   key: &[u8],
 ) -> ObjResult<Option<u64>> {
   let base = seg_base_offset(seg_id, seg_bytes)?;
-  let footer_off = base + seg_bytes - SEAL_FOOTER_LEN as u64;
-  let f_bytes = read_vol_exact(vol, footer_off, SEAL_FOOTER_LEN).await?;
+  let footer_rel = seg_bytes
+    .checked_sub(SEAL_FOOTER_LEN as u64)
+    .ok_or(ObjErr::Corrupt {
+      expected: SEAL_FOOTER_LEN as u32,
+      actual: seg_bytes.min(u32::MAX as u64) as u32,
+    })?;
+  let f_bytes = read_vol_exact(vol, base + footer_rel, SEAL_FOOTER_LEN).await?;
   let footer = SealFooter::decode(&f_bytes).map_err(|_| ObjErr::Corrupt {
     expected: 1,
     actual: 0,
   })?;
+  let (meta_start, meta_len) = footer
+    .validate_bounds(seg_bytes)
+    .map_err(|_| ObjErr::Corrupt {
+      expected: seg_bytes.min(u32::MAX as u64) as u32,
+      actual: 0,
+    })?;
   if footer.live_count.get() == 0 {
     return Ok(None);
   }
-  let meta_base = footer.filter_offset.get();
-  let meta_len = (seg_bytes as usize) - SEAL_FOOTER_LEN - (meta_base as usize);
-  let meta_slice = read_vol_exact(vol, base + u64::from(meta_base), meta_len).await?;
-  query_sealed_meta(&footer, &meta_slice, meta_base, key)
+  let meta_slice = read_vol_exact(vol, base + meta_start, meta_len).await?;
+  query_sealed_meta(&footer, &meta_slice, key)
 }

@@ -29,6 +29,7 @@ pub fn load_install_script(
   target_version: Option<&str>,
   target_schema: &str,
   lib_dir_li: &[PathBuf],
+  dep_schema_map: &HashMap<String, String>,
 ) -> Result<(String, Vec<String>)> {
   let ver = target_version.unwrap_or(&ctrl.default_version);
   validate_version(ver)?;
@@ -36,7 +37,7 @@ pub fn load_install_script(
   let direct = script_dir.join(format!("{}--{ver}.sql", ctrl.name));
   if direct.is_file() {
     let raw = read_to_string(&direct)?;
-    let stmt_li = prepare_script_stmt_li(&raw, ctrl, target_schema, lib_dir_li);
+    let stmt_li = prepare_script_stmt_li(&raw, ctrl, target_schema, lib_dir_li, dep_schema_map)?;
     return Ok((ver.to_owned(), stmt_li));
   }
 
@@ -50,7 +51,8 @@ pub fn load_install_script(
       ctrl,
       target_schema,
       lib_dir_li,
-    ));
+      dep_schema_map,
+    )?);
   }
   Ok((ver.to_owned(), stmt_li))
 }
@@ -73,14 +75,17 @@ pub fn find_upgrade_chain(
   type UpgradeEdgeMap = HashMap<String, Vec<(String, PathBuf)>>;
   let mut edge_map: UpgradeEdgeMap = HashMap::new();
 
-  let Ok(entry_li) = read_dir(script_dir) else {
-    return Err(AbiError::ScriptExec(format!(
-      "extension script directory \"{}\" is unreadable",
+  let entry_li = read_dir(script_dir).map_err(|err| {
+    AbiError::ScriptExec(format!(
+      "extension script directory \"{}\" is unreadable: {err}",
       script_dir.display()
-    )));
-  };
+    ))
+  })?;
   // Sort the directory listing so upgrade chains are deterministic across filesystems.
-  let mut path_li: Vec<PathBuf> = entry_li.flatten().map(|entry| entry.path()).collect();
+  let mut path_li = Vec::new();
+  for entry in entry_li {
+    path_li.push(entry?.path());
+  }
   path_li.sort();
 
   for path in path_li {
@@ -172,155 +177,446 @@ pub fn find_upgrade_chain(
   )))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum SqlLexState {
+  Normal,
+  SingleQuote,
+  EscapeQuote,
+  DoubleQuote,
+  LineComment,
+  BlockComment(usize),
+  DollarQuote(Vec<u8>),
+}
+
 /// Applies PostgreSQL extension script substitutions and splits into top-level SQL statements.
-#[must_use]
 pub fn prepare_script_stmt_li(
   raw: &str,
   ctrl: &PgControl,
   target_schema: &str,
   lib_dir_li: &[PathBuf],
-) -> Vec<String> {
-  let mod_path = resolve_module_path(ctrl, lib_dir_li);
-  // Strip psql meta-command lines, but never inside a `$$...$$` dollar-quoted body.
-  let mut sql = strip_meta_commands(raw);
-  sql = replace_extschema_tokens(&sql, target_schema);
-  if !mod_path.is_empty() {
-    let raw_mod = ctrl.module_pathname.as_deref().unwrap_or_default();
-    sql = replace_module_tokens(&sql, &mod_path, raw_mod);
-  }
-  split_sql_stmt_li(&sql)
+  dep_schema_map: &HashMap<String, String>,
+) -> Result<Vec<String>> {
+  let mod_path = resolve_module_path(ctrl, lib_dir_li)?;
+  let raw_mod = ctrl.module_pathname.as_deref().unwrap_or_default();
+  let stripped = strip_meta_commands(raw);
+  let sql = substitute_script_tokens(&stripped, target_schema, dep_schema_map, &mod_path, raw_mod)?;
+  Ok(split_sql_stmt_li(&sql))
 }
 
-/// Removes `\`-prefixed psql meta-command lines outside dollar-quoted strings.
+/// Advances one line through `state`, resetting line comments at the newline boundary.
+fn advance_lex_line(line: &str, state: &mut SqlLexState) {
+  let bytes = line.as_bytes();
+  let mut idx = 0usize;
+  while idx < bytes.len() {
+    match state {
+      SqlLexState::Normal => match bytes[idx] {
+        b'\'' => {
+          *state = SqlLexState::SingleQuote;
+          idx += 1;
+        }
+        b'e' | b'E'
+          if bytes.get(idx + 1) == Some(&b'\'')
+            && !is_identifier_byte(bytes.get(idx.wrapping_sub(1)).copied()) =>
+        {
+          *state = SqlLexState::EscapeQuote;
+          idx += 2;
+        }
+        b'"' => {
+          *state = SqlLexState::DoubleQuote;
+          idx += 1;
+        }
+        b'-' if bytes.get(idx + 1) == Some(&b'-') => {
+          *state = SqlLexState::LineComment;
+          break;
+        }
+        b'/' if bytes.get(idx + 1) == Some(&b'*') => {
+          *state = SqlLexState::BlockComment(1);
+          idx += 2;
+        }
+        b'$' if !is_identifier_byte(bytes.get(idx.wrapping_sub(1)).copied()) => {
+          if let Some(tag_len) = match_dollar_tag(&bytes[idx..]) {
+            *state = SqlLexState::DollarQuote(bytes[idx..idx + tag_len].to_vec());
+            idx += tag_len;
+          } else {
+            idx += 1;
+          }
+        }
+        _ => idx += 1,
+      },
+      SqlLexState::SingleQuote => {
+        if bytes[idx] == b'\'' {
+          if bytes.get(idx + 1) == Some(&b'\'') {
+            idx += 2;
+          } else {
+            *state = SqlLexState::Normal;
+            idx += 1;
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      SqlLexState::EscapeQuote => {
+        if bytes[idx] == b'\\' {
+          idx += 2;
+        } else if bytes[idx] == b'\'' {
+          *state = SqlLexState::Normal;
+          idx += 1;
+        } else {
+          idx += 1;
+        }
+      }
+      SqlLexState::DoubleQuote => {
+        if bytes[idx] == b'"' {
+          if bytes.get(idx + 1) == Some(&b'"') {
+            idx += 2;
+          } else {
+            *state = SqlLexState::Normal;
+            idx += 1;
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      SqlLexState::LineComment => break,
+      SqlLexState::BlockComment(depth) => {
+        if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+          *depth += 1;
+          idx += 2;
+        } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+          *depth -= 1;
+          if *depth == 0 {
+            *state = SqlLexState::Normal;
+          }
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      }
+      SqlLexState::DollarQuote(tag) => {
+        if bytes[idx..].starts_with(tag.as_slice()) {
+          idx += tag.len();
+          *state = SqlLexState::Normal;
+        } else {
+          idx += 1;
+        }
+      }
+    }
+  }
+  if matches!(state, SqlLexState::LineComment) {
+    *state = SqlLexState::Normal;
+  }
+}
+
+/// Removes `\`-prefixed psql meta-command lines outside quoted strings, comments, and dollar quotes.
 fn strip_meta_commands(raw: &str) -> String {
   let mut out = String::with_capacity(raw.len());
-  let mut dollar_tag: Option<Vec<u8>> = None;
+  let mut state = SqlLexState::Normal;
   for line in raw.lines() {
-    let trimmed = line.trim_start();
-    if dollar_tag.is_none() && trimmed.starts_with('\\') {
+    if state == SqlLexState::Normal && line.trim_start().starts_with('\\') {
       continue;
     }
     out.push_str(line);
     out.push('\n');
-    // Track dollar-quote delimiters across lines.
-    let bytes = line.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-      if bytes[idx] == b'$'
-        && let Some(len) = match_dollar_tag(&bytes[idx..])
-      {
-        let tag = bytes[idx..idx + len].to_vec();
-        if dollar_tag.as_ref() == Some(&tag) {
-          dollar_tag = None;
-        } else if dollar_tag.is_none() {
-          dollar_tag = Some(tag);
-        }
-        idx += len;
-        continue;
-      }
-      idx += 1;
+    advance_lex_line(line, &mut state);
+  }
+  out
+}
+
+/// Encodes `raw` as a single-quoted PostgreSQL string literal (`'` -> `''`).
+fn escape_sql_literal(raw: &str) -> Result<String> {
+  if raw.contains('\0') {
+    return Err(AbiError::ScriptExec(String::from(
+      "module path must not contain NUL byte",
+    )));
+  }
+  let mut out = String::with_capacity(raw.len() + 2);
+  out.push('\'');
+  for ch in raw.chars() {
+    if ch == '\'' {
+      out.push('\'');
     }
+    out.push(ch);
   }
-  out
+  out.push('\'');
+  Ok(out)
 }
 
-/// Replaces `@extschema@` and `@extschema:<dep>@` tokens.
-fn replace_extschema_tokens(sql: &str, target_schema: &str) -> String {
-  let mut out = String::with_capacity(sql.len());
-  let mut rest = sql;
-  while let Some(pos) = rest.find("@extschema") {
-    out.push_str(&rest[..pos]);
-    let after = &rest[pos..];
-    // The closing `@` is the next `@` after the leading one.
-    let Some(close) = after.get(1..).and_then(|tail| tail.find('@')) else {
-      out.push_str(after);
-      return out;
-    };
+/// Attempts to resolve and consume `@extschema@` or `@extschema:<dep>@` at the start of `rest`.
+fn consume_extschema_token<'a>(
+  rest: &'a str,
+  target_schema: &str,
+  dep_schema_map: &HashMap<String, String>,
+  out: &mut String,
+) -> Result<Option<&'a str>> {
+  const PREFIX: &str = "@extschema";
+  if !rest.starts_with(PREFIX) {
+    return Ok(None);
+  }
+  let after_prefix = &rest[PREFIX.len()..];
+  if let Some(tail) = after_prefix.strip_prefix('@') {
     out.push_str(target_schema);
-    rest = &after[close + 2..];
+    return Ok(Some(tail));
   }
-  out.push_str(rest);
-  out
-}
-
-/// Replaces `MODULE_PATHNAME` / raw module names only inside single-quoted SQL literals.
-///
-/// Matching the whole quoted literal (rather than a bare token scan) keeps apostrophes inside
-/// comments and identifiers from desynchronizing the replacement.
-fn replace_module_tokens(sql: &str, mod_path: &str, raw_mod: &str) -> String {
-  let mut out = sql.replace("'MODULE_PATHNAME'", &format!("'{mod_path}'"));
-  if !raw_mod.is_empty() {
-    out = out.replace(&format!("'{raw_mod}'"), &format!("'{mod_path}'"));
-  }
-  out
-}
-
-/// Resolves `module_pathname` (`$libdir/foo`) to an existing library path when available.
-///
-/// The shared probe applies the same safety rules as the loader. A spec that is
-/// not resolvable yet, or that the loader will reject outright, stays textual
-/// so the concrete diagnostic is raised when the extension is actually opened.
-#[must_use]
-pub fn resolve_module_path(ctrl: &PgControl, lib_dir_li: &[PathBuf]) -> String {
-  let Some(raw) = &ctrl.module_pathname else {
-    return ctrl.name.clone();
+  let Some(dep_rest) = after_prefix.strip_prefix(':') else {
+    return Ok(None);
   };
-  match resolve_module_so(raw, lib_dir_li) {
-    Ok(Some(path)) => path.to_string_lossy().into_owned(),
-    Ok(None) | Err(_) => raw.clone(),
+  let Some(close) = dep_rest.find('@') else {
+    return Ok(None);
+  };
+  let dep = &dep_rest[..close];
+  if dep.is_empty() || dep.chars().any(char::is_whitespace) {
+    return Ok(None);
   }
+  let Some(dep_schema) = dep_schema_map.get(dep) else {
+    return Err(AbiError::ScriptExec(format!(
+      "missing target schema for dependency extension \"{dep}\""
+    )));
+  };
+  out.push_str(dep_schema);
+  Ok(Some(&dep_rest[close + 1..]))
 }
 
-/// Splits a PostgreSQL script cleanly into top-level SQL statements using a single-pass state machine.
-#[must_use]
-pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
-  #[derive(Clone, PartialEq, Eq)]
-  enum State {
-    Normal,
-    SingleQuote,
-    EscapeQuote,
-    DoubleQuote,
-    LineComment,
-    BlockComment(usize),
-    DollarQuote(Vec<u8>),
+/// Unescapes the inner payload of a single-quoted SQL literal (`''` -> `'`).
+fn unescape_single_quoted_inner(inner: &str) -> String {
+  if !inner.contains("''") {
+    return inner.to_owned();
   }
+  inner.replace("''", "'")
+}
 
+/// Substitutes `@extschema@`, `@extschema:<dep>@`, and `'MODULE_PATHNAME'` in valid lexical positions.
+fn substitute_script_tokens(
+  sql: &str,
+  target_schema: &str,
+  dep_schema_map: &HashMap<String, String>,
+  mod_path: &str,
+  raw_mod: &str,
+) -> Result<String> {
   let bytes = sql.as_bytes();
-  let mut state = State::Normal;
-  let mut stmt_li = Vec::new();
-  let mut start = 0usize;
+  let mut state = SqlLexState::Normal;
+  let mut out = String::with_capacity(sql.len());
   let mut i = 0usize;
+  let mut sq_start = 0usize;
 
   while i < bytes.len() {
     match &mut state {
-      State::Normal => match bytes[i] {
+      SqlLexState::Normal => match bytes[i] {
         b'\'' => {
-          state = State::SingleQuote;
+          sq_start = i;
+          state = SqlLexState::SingleQuote;
           i += 1;
         }
         b'e' | b'E'
           if bytes.get(i + 1) == Some(&b'\'')
             && !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) =>
         {
-          state = State::EscapeQuote;
+          out.push_str(&sql[i..i + 2]);
+          state = SqlLexState::EscapeQuote;
           i += 2;
         }
         b'"' => {
-          state = State::DoubleQuote;
+          out.push('"');
+          state = SqlLexState::DoubleQuote;
           i += 1;
         }
         b'-' if bytes.get(i + 1) == Some(&b'-') => {
-          state = State::LineComment;
+          out.push_str("--");
+          state = SqlLexState::LineComment;
           i += 2;
         }
         b'/' if bytes.get(i + 1) == Some(&b'*') => {
-          state = State::BlockComment(1);
+          out.push_str("/*");
+          state = SqlLexState::BlockComment(1);
           i += 2;
         }
         b'$' if !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) => {
           if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
             let tag = bytes[i..i + tag_len].to_vec();
-            state = State::DollarQuote(tag);
+            out.push_str(&sql[i..i + tag_len]);
+            state = SqlLexState::DollarQuote(tag);
+            i += tag_len;
+          } else {
+            out.push('$');
+            i += 1;
+          }
+        }
+        b'@' => {
+          if let Some(next_rest) =
+            consume_extschema_token(&sql[i..], target_schema, dep_schema_map, &mut out)?
+          {
+            i = sql.len() - next_rest.len();
+          } else {
+            out.push('@');
+            i += 1;
+          }
+        }
+        _ => {
+          let ch = sql[i..].chars().next().unwrap_or_default();
+          out.push(ch);
+          i += ch.len_utf8();
+        }
+      },
+      SqlLexState::SingleQuote => {
+        if bytes[i] == b'\'' {
+          if bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+          } else {
+            let literal = &sql[sq_start..=i];
+            let inner = unescape_single_quoted_inner(&sql[sq_start + 1..i]);
+            if !mod_path.is_empty()
+              && (inner == "MODULE_PATHNAME" || (!raw_mod.is_empty() && inner == raw_mod))
+            {
+              out.push_str(&escape_sql_literal(mod_path)?);
+            } else {
+              out.push_str(literal);
+            }
+            state = SqlLexState::Normal;
+            i += 1;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      SqlLexState::EscapeQuote => {
+        if bytes[i] == b'\\' {
+          let step = sql[i + 1..]
+            .chars()
+            .next()
+            .map_or(1, |ch| 1 + ch.len_utf8());
+          out.push_str(&sql[i..i + step]);
+          i += step;
+        } else {
+          let ch = sql[i..].chars().next().unwrap_or_default();
+          out.push(ch);
+          if ch == '\'' {
+            state = SqlLexState::Normal;
+          }
+          i += ch.len_utf8();
+        }
+      }
+      SqlLexState::DoubleQuote => {
+        if bytes[i] == b'"' {
+          if bytes.get(i + 1) == Some(&b'"') {
+            out.push_str("\"\"");
+            i += 2;
+          } else {
+            out.push('"');
+            state = SqlLexState::Normal;
+            i += 1;
+          }
+        } else {
+          let ch = sql[i..].chars().next().unwrap_or_default();
+          out.push(ch);
+          i += ch.len_utf8();
+        }
+      }
+      SqlLexState::LineComment => {
+        let ch = sql[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        if ch == '\n' {
+          state = SqlLexState::Normal;
+        }
+        i += ch.len_utf8();
+      }
+      SqlLexState::BlockComment(depth) => {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+          out.push_str("/*");
+          *depth += 1;
+          i += 2;
+        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+          out.push_str("*/");
+          *depth -= 1;
+          if *depth == 0 {
+            state = SqlLexState::Normal;
+          }
+          i += 2;
+        } else {
+          let ch = sql[i..].chars().next().unwrap_or_default();
+          out.push(ch);
+          i += ch.len_utf8();
+        }
+      }
+      SqlLexState::DollarQuote(tag) => {
+        if bytes[i..].starts_with(tag.as_slice()) {
+          out.push_str(&sql[i..i + tag.len()]);
+          i += tag.len();
+          state = SqlLexState::Normal;
+        } else if bytes[i] == b'@' {
+          if let Some(next_rest) =
+            consume_extschema_token(&sql[i..], target_schema, dep_schema_map, &mut out)?
+          {
+            i = sql.len() - next_rest.len();
+          } else {
+            out.push('@');
+            i += 1;
+          }
+        } else {
+          let ch = sql[i..].chars().next().unwrap_or_default();
+          out.push(ch);
+          i += ch.len_utf8();
+        }
+      }
+    }
+  }
+  if state == SqlLexState::SingleQuote {
+    out.push_str(&sql[sq_start..]);
+  }
+  Ok(out)
+}
+
+/// Resolves `module_pathname` (`$libdir/foo`) to an existing library path when available.
+///
+/// Propagates safety violations (such as `..` traversal or out-of-root absolute
+/// paths) instead of hiding them behind the raw pathname.
+pub fn resolve_module_path(ctrl: &PgControl, lib_dir_li: &[PathBuf]) -> Result<String> {
+  let Some(raw) = &ctrl.module_pathname else {
+    return Ok(ctrl.name.clone());
+  };
+  match resolve_module_so(raw, lib_dir_li)? {
+    Some(path) => Ok(path.to_string_lossy().into_owned()),
+    None => Ok(raw.clone()),
+  }
+}
+
+/// Splits a PostgreSQL script cleanly into top-level SQL statements using a single-pass state machine.
+#[must_use]
+pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
+  let bytes = sql.as_bytes();
+  let mut state = SqlLexState::Normal;
+  let mut stmt_li = Vec::new();
+  let mut start = 0usize;
+  let mut i = 0usize;
+
+  while i < bytes.len() {
+    match &mut state {
+      SqlLexState::Normal => match bytes[i] {
+        b'\'' => {
+          state = SqlLexState::SingleQuote;
+          i += 1;
+        }
+        b'e' | b'E'
+          if bytes.get(i + 1) == Some(&b'\'')
+            && !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) =>
+        {
+          state = SqlLexState::EscapeQuote;
+          i += 2;
+        }
+        b'"' => {
+          state = SqlLexState::DoubleQuote;
+          i += 1;
+        }
+        b'-' if bytes.get(i + 1) == Some(&b'-') => {
+          state = SqlLexState::LineComment;
+          i += 2;
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+          state = SqlLexState::BlockComment(1);
+          i += 2;
+        }
+        b'$' if !is_identifier_byte(bytes.get(i.wrapping_sub(1)).copied()) => {
+          if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
+            let tag = bytes[i..i + tag_len].to_vec();
+            state = SqlLexState::DollarQuote(tag);
             i += tag_len;
           } else {
             i += 1;
@@ -336,64 +632,64 @@ pub fn split_sql_stmt_li(sql: &str) -> Vec<String> {
         }
         _ => i += 1,
       },
-      State::SingleQuote => {
+      SqlLexState::SingleQuote => {
         if bytes[i] == b'\'' {
           if bytes.get(i + 1) == Some(&b'\'') {
             i += 2;
           } else {
-            state = State::Normal;
+            state = SqlLexState::Normal;
             i += 1;
           }
         } else {
           i += 1;
         }
       }
-      State::EscapeQuote => {
+      SqlLexState::EscapeQuote => {
         if bytes[i] == b'\\' {
           i += 2;
         } else if bytes[i] == b'\'' {
-          state = State::Normal;
+          state = SqlLexState::Normal;
           i += 1;
         } else {
           i += 1;
         }
       }
-      State::DoubleQuote => {
+      SqlLexState::DoubleQuote => {
         if bytes[i] == b'"' {
           if bytes.get(i + 1) == Some(&b'"') {
             i += 2;
           } else {
-            state = State::Normal;
+            state = SqlLexState::Normal;
             i += 1;
           }
         } else {
           i += 1;
         }
       }
-      State::LineComment => {
+      SqlLexState::LineComment => {
         if bytes[i] == b'\n' {
-          state = State::Normal;
+          state = SqlLexState::Normal;
         }
         i += 1;
       }
-      State::BlockComment(depth) => {
+      SqlLexState::BlockComment(depth) => {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
           *depth += 1;
           i += 2;
         } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
           *depth -= 1;
           if *depth == 0 {
-            state = State::Normal;
+            state = SqlLexState::Normal;
           }
           i += 2;
         } else {
           i += 1;
         }
       }
-      State::DollarQuote(tag) => {
+      SqlLexState::DollarQuote(tag) => {
         if bytes[i..].starts_with(tag.as_slice()) {
           i += tag.len();
-          state = State::Normal;
+          state = SqlLexState::Normal;
         } else {
           i += 1;
         }

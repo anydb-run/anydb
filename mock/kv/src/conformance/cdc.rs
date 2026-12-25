@@ -7,7 +7,6 @@ use anydb_spi_kv::{
 
 use super::{check, collect_fences, put_item};
 
-
 /// Verifies [`KvStore::scan_into`] reuses a warmed [`KvBatch`] without growing capacities,
 /// reports exact [`ScanStatus`] stops, and never silently drops rows under `max_byte`.
 pub async fn verify_kv_scan_into_reuse<S: KvStore>(store: &S) -> Result<(), Box<str>> {
@@ -94,6 +93,37 @@ pub async fn verify_kv_scan_into_reuse<S: KvStore>(store: &S) -> Result<(), Box<
   check(
     matches!(too_big, Err(KvErr::RowTooLarge)) && tiny.is_empty(),
     "undersized max_byte on first row must return RowTooLarge with empty batch",
+  )?;
+
+  // Reverse pagination across BatchFull boundary must emit all 16 items without drops.
+  let mut rev_batch = KvBatch::with_max_byte(24);
+  let mut cursor_end = b"conf_scan0".to_vec();
+  let mut seen = Vec::new();
+  loop {
+    let s = store
+      .scan_into(
+        &KeyRange::reverse(b"conf_scan/".to_vec(), cursor_end.clone(), 16),
+        None,
+        &mut rev_batch,
+        None,
+      )
+      .await
+      .map_err(|e| format!("reverse paged scan_into failed: {e}").into_boxed_str())?;
+    for (k, _) in rev_batch.iter() {
+      seen.push(k.to_vec());
+      cursor_end = k.to_vec();
+    }
+    if s == ScanStatus::Exhausted {
+      break;
+    }
+  }
+  let expected: Vec<Vec<u8>> = (0..16_u8)
+    .rev()
+    .map(|i| format!("conf_scan/{i:02}").into_bytes())
+    .collect();
+  check(
+    seen == expected,
+    "reverse scan_into across BatchFull boundary must emit all entries in descending order",
   )?;
 
   let _ = store

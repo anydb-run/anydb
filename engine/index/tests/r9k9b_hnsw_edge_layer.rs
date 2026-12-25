@@ -153,12 +153,12 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
     // Make node 1 report no neighbors while node 2 still points at it, so the
     // deleted node's own outgoing list never reveals the incoming edge.
     let removed = 1_u64;
-    let primary = spec.adjacency_key(0, 2)?;
+    let primary = spec.adjacency_key(2)?;
     commit_mutation_li(
       &raw_kv,
       vec![
         CatalogMutation::put(
-          &spec.adjacency_key(0, removed)?,
+          &spec.adjacency_key(removed)?,
           &anydb_index::encode_adjacency(&[]),
         ),
         CatalogMutation::put(&primary, &anydb_index::encode_adjacency(&[0, removed])),
@@ -187,7 +187,7 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
     );
     assert!(
       raw_kv
-        .get(&spec.adjacency_key(0, removed)?, None, None)
+        .get(&spec.adjacency_key(removed)?, None, None)
         .await?
         .is_none(),
       "the deleted node kept its adjacency row"
@@ -202,7 +202,7 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
     // A dangling incoming edge is tolerated lazily: the survivor row remains
     // readable and search skips the missing neighbor.
     let survivor = raw_kv
-      .get(&spec.adjacency_key(0, 2)?, None, None)
+      .get(&spec.adjacency_key(2)?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("survivor adjacency row vanished"))?;
     let neighbor_li = decode_adjacency(&survivor)?;

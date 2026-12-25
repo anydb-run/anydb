@@ -173,11 +173,7 @@ enum AggLane<'a> {
 
 #[inline]
 fn is_null_bit(null: Option<&[u64]>, phys: usize) -> bool {
-  null.is_some_and(|words| {
-    words
-      .get(phys / 64)
-      .is_some_and(|w| w & (1_u64 << (phys % 64)) != 0)
-  })
+  null.is_some_and(|words| bitmap_get(words, phys))
 }
 
 /// Flat single-integer-key hash group table avoiding byte-key encoding and

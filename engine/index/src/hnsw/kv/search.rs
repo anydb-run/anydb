@@ -1,7 +1,7 @@
 //! HNSW reads: greedy descent, layer search and the bounded fallback.
 
 use core::cmp::Reverse;
-use std::{collections::BinaryHeap, rc::Rc};
+use std::collections::BinaryHeap;
 
 use anydb_base::TimeoutBudget;
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -13,9 +13,11 @@ use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
 use crate::{
   error::{Error, Result, budget_deadline},
   hnsw::{
-    codec::{HnswConfig, KvHnsw, decode_vector},
+    codec::{HnswConfig, KvHnsw, decode_node_tombstone},
     graph::level_of,
-    metric::{Candidate, ord_distance, validate_vector},
+    metric::{
+      CachedVector, Candidate, QueryVec, ord_distance, validate_vector, validate_vector_bytes,
+    },
   },
 };
 
@@ -90,11 +92,12 @@ impl<B: KvStore> KvHnswIndex<B> {
         start = Some(entry);
         let mut cur = entry;
         let mut layer = top_level;
+        let q = QueryVec::Slice(query);
         while layer > 0 {
-          cur = self.greedy_at(query, cur, layer, ctx).await?;
+          cur = self.greedy_at(q, cur, layer, ctx).await?;
           layer -= 1;
         }
-        out = self.search_layer_at(query, cur, ef, 0, ctx).await?;
+        out = self.search_layer_at(q, cur, ef, 0, ctx).await?;
       }
     }
     // A partially merged graph may yield fewer live neighbours than the
@@ -130,7 +133,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// it just arrived from.
   pub(super) async fn greedy_at(
     &self,
-    query: &[f32],
+    query: QueryVec<'_>,
     start: u64,
     layer: usize,
     ctx: ReadCtx<'_>,
@@ -143,7 +146,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     let Some(vector) = data.vector else {
       return Ok(start);
     };
-    let mut current_dist = self.metric.distance(query, &vector);
+    let mut current_dist = self.metric.distance_query(query, &vector);
     let mut neighbor_li = data.neighbor_li.unwrap_or_default();
     loop {
       if neighbor_li.is_empty() {
@@ -162,7 +165,7 @@ impl<B: KvStore> KvHnswIndex<B> {
         let Some(vector) = &data.vector else {
           continue;
         };
-        let dist = self.metric.distance(query, vector);
+        let dist = self.metric.distance_query(query, vector);
         if ord_distance(dist) < ord_distance(best_dist) {
           best = *neighbor;
           best_dist = dist;
@@ -183,7 +186,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// Beam search at one level.
   pub(super) async fn search_layer_at(
     &self,
-    query: &[f32],
+    query: QueryVec<'_>,
     entry: u64,
     ef: usize,
     layer: usize,
@@ -200,7 +203,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     if let Some(data) = entry_data.get(&entry)
       && let Some(vector) = &data.vector
     {
-      let dist = self.metric.distance(query, vector);
+      let dist = self.metric.distance_query(query, vector);
       visited.insert(entry);
       candidate_heap.push(Reverse(Candidate { dist, id: entry }));
       if !data.tombstone {
@@ -237,8 +240,8 @@ impl<B: KvStore> KvHnswIndex<B> {
       for neighbor in &frontier {
         visited.insert(*neighbor);
       }
-      // One batched round trip fetches every frontier vector, adjacency row
-      // and tombstone at once.
+      // One batched round trip fetches at most 2 keys per cold node (1 when
+      // vector cache hits).
       known.extend(self.load_node_li(layer, &frontier, ctx).await?);
       for neighbor in frontier {
         let Some(data) = known.get(&neighbor) else {
@@ -247,7 +250,7 @@ impl<B: KvStore> KvHnswIndex<B> {
         let Some(vector) = &data.vector else {
           continue;
         };
-        let dist = self.metric.distance(query, vector);
+        let dist = self.metric.distance_query(query, vector);
         let worst = best_heap
           .peek()
           .map_or(f64::INFINITY, |item| ord_distance(item.dist));
@@ -272,9 +275,6 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Walks at most [`SEARCH_FALLBACK_CAP`] nodes from `entry`, keeping the
   /// `k` closest live vectors in a bounded heap.
-  ///
-  /// The walk is bounded by a constant, so a sparse graph never degrades a
-  /// search into a full vector-table scan.
   async fn fallback_at(
     &self,
     query: &[f32],
@@ -297,10 +297,10 @@ impl<B: KvStore> KvHnswIndex<B> {
         };
         if !data.tombstone
           && let Some(vector) = &data.vector
-          && vector.len() == query.len()
+          && vector.dim() == query.len()
         {
           let candidate = Candidate {
-            dist: self.metric.distance(query, vector),
+            dist: self.metric.distance_cached(query, vector),
             id: node,
           };
           if heap.len() < k {
@@ -337,11 +337,6 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Resolves the live entry point, migrating a tombstoned entry to its
   /// nearest live neighbor.
-  ///
-  /// `reference` is the query vector for a search and `None` for a merge,
-  /// which falls back to the stored entry vector. When every direct neighbor
-  /// is tombstoned, a paged scan recovers a live entry anywhere in the graph,
-  /// so a deleted neighborhood can never strand a live graph.
   pub(super) async fn entry_live(
     &self,
     reference: Option<&[f32]>,
@@ -358,29 +353,17 @@ impl<B: KvStore> KvHnswIndex<B> {
       .await?
       .remove(&entry)
       .unwrap_or_default();
-    if !data.tombstone && usable_vector(data.vector.as_deref(), config.dim) {
+    if !data.tombstone && usable_cached_vector(data.vector.as_ref(), config.dim) {
       return Ok(Some((entry, entry_level)));
     }
-    let reference: Option<Rc<[f32]>> = reference.map(Rc::from).or(data.vector.clone());
-    // Every level of the entry is read in one round trip; the loop below then
-    // only fetches the live neighbors of each layer.
-    let level_li: Vec<u8> = (0..=top)
-      .rev()
-      .map(|layer| u8::try_from(layer).map_err(|_| Error::IdOverflow))
-      .collect::<Result<_>>()?;
-    let mut adjacency_li = self.adjacency_li_at(entry, &level_li, ctx).await?;
-    if let Some(top_level) = u8::try_from(top).ok()
-      && let Some(neighbor_li) = data.neighbor_li.clone()
-    {
-      adjacency_li.insert(top_level, neighbor_li);
-    }
+    let layer_li = data.layer_li.unwrap_or_default();
+    let entry_ref = data.vector;
     let mut best: Option<(u64, usize, f64)> = None;
     for layer in (0..=top).rev() {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let Some(neighbor_li) = adjacency_li.remove(&layer_u8) else {
+      let Some(neighbor_li) = layer_li.get(layer).filter(|list| !list.is_empty()) else {
         continue;
       };
-      let data_li = self.load_node_li(layer, &neighbor_li, ctx).await?;
+      let data_li = self.load_node_li(layer, neighbor_li, ctx).await?;
       for neighbor in neighbor_li.iter() {
         let Some(data) = data_li.get(neighbor) else {
           continue;
@@ -390,15 +373,18 @@ impl<B: KvStore> KvHnswIndex<B> {
         }
         let Some(vector) = data
           .vector
-          .as_deref()
-          .filter(|vector| config.dim == 0 || vector.len() == config.dim)
+          .as_ref()
+          .filter(|vector| usable_cached_vector(Some(vector), config.dim))
         else {
           continue;
         };
         let level = level_of(*neighbor, config.m, config.max_level);
-        let dist = match &reference {
-          Some(reference) => self.metric.distance(reference, vector),
-          None => 0.0,
+        let dist = match reference {
+          Some(reference) => self.metric.distance_cached(reference, vector),
+          None => match &entry_ref {
+            Some(entry_vec) => self.metric.distance_cached_pair(entry_vec, vector),
+            None => 0.0,
+          },
         };
         // Prefer the highest live level so one tombstoned entry cannot
         // collapse the whole graph onto level zero; distance and the smallest
@@ -459,65 +445,46 @@ impl<B: KvStore> KvHnswIndex<B> {
     Ok(pending_set)
   }
 
-  /// Recovers a live entry by paging over persisted vector rows.
+  /// Recovers a live entry by paging over the single merged adjacency prefix.
   ///
-  /// Tombstoned rows may linger until a merge cleans them, so each page is
-  /// validated against the snapshot before accepting a candidate. The highest
-  /// merged live level wins, then the smallest identifier, mirroring the direct
-  /// neighbour choice. Unmerged queue nodes are never promoted while any merged
-  /// live node exists, because their empty adjacency would strand the graph; a
-  /// graph holding only pending nodes still recovers one of them. Paging bounds
-  /// memory instead of dropping the entry once a fixed number of tombstones has
-  /// been visited.
+  /// Tombstoned nodes are filtered straight from the merged row header without
+  /// fetching their vectors, and vector dimensions are validated in-place
+  /// without allocating `Vec<f32>`.
   pub(super) async fn entry_fallback(
     &self,
     config: HnswConfig,
     pending_set: &HashSet<u64>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
+    let mut merged_best: Option<(u64, usize)> = None;
     let mut pending_best: Option<(u64, usize)> = None;
-    // Probe adjacency rows from the highest level downward so a deleted top
-    // entry promotes a live node at its true highest level instead of falling
-    // back to a level-0 node whose empty upper adjacency would degrade the
-    // whole graph to a single layer.
-    for level in (0..=config.max_level).rev() {
-      let Ok(level_u8) = u8::try_from(level) else {
-        break;
-      };
-      let prefix = self.adjacency_level_prefix(level_u8);
-      let end = prefix_end(&prefix).ok_or(Error::CorruptEntry(
-        "adjacency level prefix has no upper bound",
-      ))?;
-      let mut cursor = prefix.clone();
-      let mut best: Option<u64> = None;
-      loop {
-        let pair_li = self
-          .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
-          .await?;
-        let exhausted = pair_li.len() < SCAN_PAGE as usize;
-        if !pair_li.is_empty() {
-          let mut node_li = Vec::with_capacity(pair_li.len());
-          for (key, _) in &pair_li {
-            node_li.push(KvHnsw::node_of(&prefix, key)?);
+    let prefix = self.adjacency_prefix();
+    let end =
+      prefix_end(&prefix).ok_or(Error::CorruptEntry("adjacency prefix has no upper bound"))?;
+    let mut cursor = prefix.clone();
+    loop {
+      let pair_li = self
+        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+        .await?;
+      let exhausted = pair_li.len() < SCAN_PAGE as usize;
+      if !pair_li.is_empty() {
+        let mut live_li = Vec::with_capacity(pair_li.len());
+        for (key, val) in &pair_li {
+          let node = KvHnsw::node_of(&prefix, key)?;
+          if decode_node_tombstone(val)? {
+            continue;
           }
-          let mut key_li = Vec::with_capacity(node_li.len() * 2);
-          for &node in &node_li {
-            key_li.push(self.vector_key(node));
-            key_li.push(self.tombstone_key(node));
-          }
+          live_li.push(node);
+        }
+        if !live_li.is_empty() {
+          let key_li: Vec<Vec<u8>> = live_li.iter().map(|&node| self.vector_key(node)).collect();
           let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
-          let mut value_li = value_li.into_iter();
-          for node in node_li {
-            let vector_raw = value_li.next().flatten();
-            let tombstone = value_li.next().flatten().is_some();
-            if tombstone {
-              continue;
-            }
+          for (node, vector_raw) in live_li.into_iter().zip(value_li) {
             let Some(raw) = vector_raw else {
               continue;
             };
-            let vector = decode_vector(&raw)?;
-            if !usable_vector(Some(&vector), config.dim) {
+            validate_vector_bytes(&raw)?;
+            if !usable_vector_bytes(&raw, config.dim) {
               continue;
             }
             let node_level = level_of(node, config.m, config.max_level);
@@ -525,34 +492,28 @@ impl<B: KvStore> KvHnswIndex<B> {
               if prefers_node(node, node_level, pending_best) {
                 pending_best = Some((node, node_level));
               }
-            } else if best.is_none_or(|current| node < current) {
-              best = Some(node);
+            } else if prefers_node(node, node_level, merged_best) {
+              merged_best = Some((node, node_level));
             }
           }
         }
-        if exhausted {
-          break;
-        }
-        let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-          break;
-        };
-        let next = next_key(&last);
-        if next <= cursor {
-          break;
-        }
-        cursor = next;
       }
-      if let Some(node) = best {
-        return Ok(Some((node, level)));
+      if exhausted {
+        break;
       }
+      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let next = next_key(&last);
+      if next <= cursor {
+        break;
+      }
+      cursor = next;
     }
-    Ok(pending_best)
+    Ok(merged_best.or(pending_best))
   }
 
   /// Scans live vectors still queued for merge and keeps the `k` closest.
-  ///
-  /// Uses a dedicated vector+tombstone batch fetch (0 adjacency key reads) and
-  /// retains only a bounded top-`k` heap in O(k) memory.
   async fn pending_live_at(
     &self,
     query: &[f32],
@@ -582,14 +543,14 @@ impl<B: KvStore> KvHnswIndex<B> {
           if data.tombstone {
             continue;
           }
-          let Some(vector) = data.vector.as_deref() else {
+          let Some(vector) = data.vector.as_ref() else {
             continue;
           };
-          if !usable_vector(Some(vector), config.dim) {
+          if !usable_cached_vector(Some(vector), config.dim) {
             continue;
           }
           let candidate = Candidate {
-            dist: self.metric.distance(query, vector),
+            dist: self.metric.distance_cached(query, vector),
             id: node,
           };
           if best.len() < k {
@@ -633,12 +594,14 @@ fn prefers_node(node: u64, level: usize, best: Option<(u64, usize)>) -> bool {
   }
 }
 
-/// Whether one loaded vector can serve a graph of `dim` elements.
-///
-/// An unknown width (`dim == 0`) admits every vector; a known width rejects a
-/// node left behind by a stale write, so entry selection never promotes a node
-/// whose distance computation would silently truncate.
+/// Whether one cached vector can serve a graph of `dim` elements.
 #[inline]
-fn usable_vector(vector: Option<&[f32]>, dim: usize) -> bool {
-  vector.is_some_and(|vector| dim == 0 || vector.len() == dim)
+fn usable_cached_vector(vector: Option<&CachedVector>, dim: usize) -> bool {
+  vector.is_some_and(|vector| dim == 0 || vector.dim() == dim)
+}
+
+/// Whether raw little-endian vector bytes can serve a graph of `dim` elements.
+#[inline]
+fn usable_vector_bytes(raw: &[u8], dim: usize) -> bool {
+  !raw.is_empty() && raw.len().is_multiple_of(4) && (dim == 0 || raw.len() / 4 == dim)
 }

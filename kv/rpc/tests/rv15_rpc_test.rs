@@ -11,8 +11,10 @@ use std::{
   time::Duration,
 };
 
-use anydb_cluster_route::{ClusterRouter, RouteSource};
-use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
+use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
+use anydb_cluster_topo::{
+  OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
+};
 use anydb_kv_rpc::{
   ClusterTxnCoord, ERR_CDC_CURSOR_EXPIRED, ERR_NOT_HELD, ERR_NOT_OWNER, ERR_STALE_EPOCH,
   KV_WIRE_VERSION, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvRpcServer,
@@ -23,7 +25,7 @@ use anydb_kv_rpc::{
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_kv::{ShardFence, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId, TopoVer};
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallBudget, RpcClient};
@@ -33,7 +35,7 @@ fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
-type StaleOnceMap = Rc<RefCell<BTreeMap<ShardId, (Epoch, NodeId)>>>;
+type StaleOnceMap = Rc<RefCell<BTreeMap<ShardId, (Epoch, Option<NodeId>)>>>;
 type CallLog = Rc<RefCell<Vec<(NodeId, ShardId, Option<Epoch>)>>>;
 
 #[derive(Clone)]
@@ -72,7 +74,7 @@ impl KvLocalStore for MockKv {
       return Err(KvRpcErr::StaleEpoch {
         shard,
         expected,
-        hint_owner: Some(hint_owner),
+        hint_owner,
       });
     }
     Ok(Some(b"ok".to_vec()))
@@ -117,7 +119,7 @@ impl KvLocalStore for MockKv {
       return Err(KvRpcErr::StaleEpoch {
         shard,
         expected,
-        hint_owner: Some(hint_owner),
+        hint_owner,
       });
     }
     Ok(KvTxnScanResp {
@@ -151,7 +153,12 @@ impl KvLocalStore for MockKv {
     Err(KvRpcErr::NotHeld(s))
   }
 
-  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+  async fn txn_abort(
+    &self,
+    s: ShardId,
+    _e: Option<Epoch>,
+    _r: KvTxnAbortReq,
+  ) -> Result<(), KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 
@@ -295,12 +302,8 @@ fn rv15_scan_targets_1024_shards_prefix_overrides_and_0xff_boundary() {
     .unwrap();
 
   let router = ClusterRouter::new(NodeId(1), 1024, topo).unwrap();
-  let cli = KvRpcClient::<PlatDriver, _>::new(
-    router,
-    MockKv::new(NodeId(1)),
-    Duration::from_secs(2),
-    2,
-  );
+  let cli =
+    KvRpcClient::<PlatDriver, _>::new(router, MockKv::new(NodeId(1)), Duration::from_secs(2), 2);
 
   // Range `[0x7f, 0xff]`..`[0x80, 0x00]` matches the `0xff` prefix override fast path.
   let covered = cli.scan_targets(&[0x7f, 0xff, 0x01], &[0x80], 100).unwrap();
@@ -349,7 +352,12 @@ async fn rv15_routed_key_and_shard_retry_semantics_align() {
   let cli = KvRpcClient::<PlatDriver, _>::new(router, mock1.clone(), Duration::from_millis(200), 3);
 
   assert!(
-    cli.get(&key, 100).await.unwrap_err().to_string().contains("not held")
+    cli
+      .get(&key, 100)
+      .await
+      .unwrap_err()
+      .to_string()
+      .contains("not held")
   );
   // Wait: inspect exact KvRpcErr via `txn_scan_shard_with_budget` and mock call count == 1.
   let scan_req = KvTxnScanReq {
@@ -364,7 +372,12 @@ async fn rv15_routed_key_and_shard_retry_semantics_align() {
     read_log: 0,
   };
   let err_scan = cli
-    .txn_scan_shard_with_budget(target, scan_req.clone(), cli.call_budget(None).unwrap(), 100)
+    .txn_scan_shard_with_budget(
+      target,
+      scan_req.clone(),
+      cli.call_budget(None).unwrap(),
+      100,
+    )
     .await
     .unwrap_err();
   assert_eq!(err_scan, KvRpcErr::NotHeld(shard));
@@ -394,7 +407,7 @@ async fn rv15_routed_key_and_shard_retry_semantics_align() {
   mock1
     .stale_once
     .borrow_mut()
-    .insert(shard, (Epoch(5), NodeId(2)));
+    .insert(shard, (Epoch(5), Some(NodeId(2))));
   mock1.calls.borrow_mut().clear();
   cli.add_peer(
     NodeId(2),
@@ -481,12 +494,8 @@ fn rv15_proto_err_icode_roundtrip_and_corrupt_rejection() {
 fn rv15_client_deadline_fails_closed_when_hio_clock_unavailable() {
   let topo = build_topo(&[1]);
   let router = ClusterRouter::new(NodeId(1), 8, topo).unwrap();
-  let cli = KvRpcClient::<PlatDriver, _>::new(
-    router,
-    MockKv::new(NodeId(1)),
-    Duration::from_secs(1),
-    1,
-  );
+  let cli =
+    KvRpcClient::<PlatDriver, _>::new(router, MockKv::new(NodeId(1)), Duration::from_secs(1), 1);
   // Outside `hio::run`: explicit deadline must return Internal instead of stripping timeout.
   assert!(matches!(
     cli.call_budget(Some(DeadlineMs(9_999))),
@@ -573,6 +582,86 @@ async fn rv15_coord_rejects_excessive_future_drift_and_refresh_cancel_is_clean()
     deadline: None,
   };
   let err = coord.commit_items(drift_ctx).await.unwrap_err();
-  assert!(matches!(err, KvRpcErr::Internal(ref msg) if msg.contains("offset") || msg.contains("drift") || !msg.is_empty()));
+  assert!(
+    matches!(err, KvRpcErr::Internal(ref msg) if msg.contains("offset") || msg.contains("drift") || !msg.is_empty())
+  );
   assert!(cli.local_store().calls.borrow().is_empty());
+}
+
+#[hio::test]
+async fn rv35_05_kv_client_unrelated_refresh_delta_aborts_stale_without_blind_retry() {
+  let mut topo = build_topo(&[1, 2]);
+  let target_shard = ShardId(0);
+  let unrelated_shard = ShardId(99);
+  let v = topo.ver();
+  topo
+    .set_shard_override_at_ver(
+      target_shard,
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(5),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      v,
+    )
+    .unwrap();
+
+  let probe = ClusterRouter::new(NodeId(1), 64, topo.clone()).unwrap();
+  let key = (0..1024_u32)
+    .map(|i| format!("rv35_key_{i}").into_bytes())
+    .find(|k| probe.shard_for_key(k).unwrap() == target_shard)
+    .expect("find key mapping to shard 0");
+
+  let mock = MockKv::new(NodeId(1));
+  mock
+    .stale_once
+    .borrow_mut()
+    .insert(target_shard, (Epoch(6), None));
+  let router = ClusterRouter::new(NodeId(1), 64, topo).unwrap();
+  let cli = Rc::new(
+    KvRpcClient::<PlatDriver, _>::new(router, mock.clone(), Duration::from_secs(1), 5)
+      .with_topo_refresh_queue(),
+  );
+
+  let cli_sub = Rc::clone(&cli);
+  let refreshes = Rc::new(Cell::new(0_u32));
+  let refreshes_sub = Rc::clone(&refreshes);
+  let sub = spawn_local(async move {
+    let mut ver = 3_u64;
+    while let Some((req_id, _shard)) = cli_sub.next_topo_refresh().await {
+      refreshes_sub.set(refreshes_sub.get() + 1);
+      cli_sub.finish_topo_refresh_deltas(
+        req_id,
+        vec![TopoDelta {
+          ver: TopoVer(ver),
+          op_li: vec![TopoOp::SetShardOverride {
+            shard: unrelated_shard,
+            entry: OwnerOverride {
+              owner: NodeId(2),
+              epoch: Epoch(ver),
+              expire_ms: None,
+              reason: OverrideReason::Failover,
+            },
+          }],
+        }],
+      );
+      ver += 1;
+    }
+  });
+
+  let err = cli.get(&key, 100).await.unwrap_err();
+  cli.close_topo_refresh();
+  let _ = sub.await;
+
+  assert_eq!(
+    err,
+    RouteErr::StaleEpoch {
+      shard: target_shard,
+      expected: Epoch(6),
+      hint_owner: None,
+    }
+  );
+  assert_eq!(mock.calls.borrow().len(), 1);
+  assert_eq!(refreshes.get(), 1);
 }

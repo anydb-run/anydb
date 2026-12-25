@@ -156,15 +156,14 @@ async fn m03_tiered_compression_off_hot_cold_and_32k_64k_block_parity() {
       )
       .await
       .unwrap();
-    let cold_meta = SstMeta {
-      sst_id: cold_id,
-      level: 2,
-      obj_key: cold_key_str,
-      min_key: built.min_key,
-      max_key: built.max_key,
-      size_byte: built.bytes.len() as u64,
-      entry_cnt: built.entry_cnt,
-    };
+    let cold_meta = SstMeta::new(
+      cold_id,
+      2,
+      built.min_key,
+      built.max_key,
+      built.bytes.len() as u64,
+      built.entry_cnt,
+    );
     lsm
       .publish_compaction(&[hot_sst.sst_id], vec![cold_meta])
       .await

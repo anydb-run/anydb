@@ -74,24 +74,27 @@ impl CancelPlan {
       port: Some(port),
       core: 0,
     };
-    let plain = self
-      .take_port(local)
-      .map(|port| CancelCfg { core: local, ..mk(port) });
+    let plain = self.take_port(local).map(|port| CancelCfg {
+      core: local,
+      ..mk(port)
+    });
     let tls = self
       .tls_enabled
       .then(|| {
         let idx = self.worker_cnt + local;
-        self
-          .take_port(idx)
-          .map(|port| CancelCfg { core: idx, ..mk(port) })
+        self.take_port(idx).map(|port| CancelCfg {
+          core: idx,
+          ..mk(port)
+        })
       })
       .flatten();
     let uds = (self.uds_enabled && local == 0)
       .then(|| {
         let idx = self.worker_cnt * (1 + usize::from(self.tls_enabled));
-        self
-          .take_port(idx)
-          .map(|port| CancelCfg { core: idx, ..mk(port) })
+        self.take_port(idx).map(|port| CancelCfg {
+          core: idx,
+          ..mk(port)
+        })
       })
       .flatten();
     WorkerCancel {

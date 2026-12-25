@@ -3,7 +3,7 @@
 mod c02_helpers;
 
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   net::UdpSocket,
   path::PathBuf,
   rc::Rc,
@@ -12,16 +12,20 @@ use std::{
 
 use anydb_cluster_consensus::{
   DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, decode_checkpoint,
-  encode_frame, envelope_to_wire, slice_catchup_envelope,
+  encode_frame, envelope_from_wire, envelope_to_wire, slice_catchup_envelope,
 };
 use c02_helpers::{
   StallSnapHandler, TempDirGuard, loopback, make_temp_dir, run_cluster_partition_restart_scenario,
   start_learner_node, start_node, test_net_cfg, wait_outbox_zero, wait_peer_tasks, wait_single_cfg,
   wait_until_committed, wire_all_addrs,
 };
-use hio::{current_net_core, time::sleep};
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
-use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
+use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
+use hio_rpc::{
+  CallCtx, CallOpts, MsgKind, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer,
+  decode_msg, encode_msg, write_frame,
+};
+use hio_sync::Notify;
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusErr, Envelope, Msg, PersistRecord, Proposal, Slot, Snapshot, ValueKey};
 
@@ -609,4 +613,239 @@ async fn rv25_03_large_uncompacted_catchup_exceeding_peer_queue_and_16mib_crc() 
   for n in nodes {
     n.shutdown().await;
   }
+}
+
+#[derive(Clone)]
+struct CatchUpMockPeer {
+  pause_armed: Rc<Cell<bool>>,
+  entered_pause: Rc<Notify>,
+  release_pause: Rc<Notify>,
+  received: Rc<RefCell<Vec<Msg>>>,
+}
+
+impl RpcHandler<PlatDriver> for CatchUpMockPeer {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<PlatDriver>,
+  ) -> RpcResult<()> {
+    if first.method_id != M_ENVELOPE {
+      return Ok(());
+    }
+    let wire: anydb_cluster_consensus::EnvelopeMsg = decode_msg(&first.payload)?;
+    let env = envelope_from_wire(wire);
+    self.received.borrow_mut().push(env.msg);
+    if self.pause_armed.replace(false) {
+      self.entered_pause.notify_one();
+      self.release_pause.notified().await;
+    }
+    let ack = encode_msg(&EnvelopeAck {
+      ok: true,
+      deduplicated: false,
+    })?;
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
+      true,
+    )
+    .await
+  }
+}
+
+#[hio::test]
+async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_catchup() {
+  let d1 = make_temp_dir("rv35_02", 1);
+  let d3 = make_temp_dir("rv35_02", 3);
+  let _guard = TempDirGuard(vec![d1.clone(), d3.clone()]);
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+
+  let mut cfg = test_net_cfg();
+  cfg.tick_interval = Duration::from_millis(200);
+  cfg.rpc_timeout = Duration::from_secs(2);
+  cfg.max_peer_queue_bytes = 6 * 1024;
+  cfg.max_catchup_batch_bytes = 4 * 1024;
+
+  let n1 = start_node(NodeId(1), &members, d1, cfg.clone()).await;
+  let n3 = start_node(NodeId(3), &members, d3, cfg.clone()).await;
+  n1.try_set_peer_addr(NodeId(3), n3.local_addr()).unwrap();
+  n3.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
+
+  let mock_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 22))
+      .with_mode(PlainMode::Crc32c)
+      .with_handshake_timeout(cfg.connect_timeout),
+  )
+  .unwrap();
+  let mock_addr = mock_ep.local_addr().unwrap();
+  let pause_armed = Rc::new(Cell::new(false));
+  let entered_pause = Rc::new(Notify::new());
+  let release_pause = Rc::new(Notify::new());
+  let received = Rc::new(RefCell::new(Vec::new()));
+  let mock_handler = CatchUpMockPeer {
+    pause_armed: Rc::clone(&pause_armed),
+    entered_pause: Rc::clone(&entered_pause),
+    release_pause: Rc::clone(&release_pause),
+    received: Rc::clone(&received),
+  };
+  let mock_srv = spawn_local(async move {
+    let _ = RpcServer::new(mock_ep).serve(mock_handler).await;
+  });
+
+  n1.set_peer_blocked(NodeId(2), true);
+  n3.set_peer_blocked(NodeId(2), true);
+  n1.try_set_peer_addr(NodeId(2), mock_addr).unwrap();
+
+  // Commit 8 entries of 4 KiB each (slots 0..=7) on quorum [1, 3].
+  for s in 0..8_u64 {
+    n1.propose(vec![(s as u8).wrapping_add(1); 4 * 1024])
+      .await
+      .unwrap();
+  }
+  let dl = Instant::now() + Duration::from_secs(5);
+  while n1.committed_slot() < Some(Slot(7)) || n3.committed_slot() < Some(Slot(7)) {
+    assert!(Instant::now() < dl, "timed out waiting for initial commits");
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 44)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let cli_conn = cli_ep.connect(n1.local_addr()).await.unwrap();
+  let client = RpcClient::new(cli_conn.clone());
+
+  // 1. Stall peer 2 sender loop, saturate catchup_queue, then push control RecordReq.
+  n1.set_peer_blocked(NodeId(2), false);
+  pause_armed.set(true);
+  n1.propose(b"rv35-02-pause-gate".to_vec()).await.unwrap();
+  entered_pause.notified().await;
+
+  for start_slot in [0_u64, 2, 4, 6] {
+    let req = envelope_to_wire(&Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::CatchUpReq {
+        from_slot: Slot(start_slot),
+      },
+    });
+    let ack: EnvelopeAck = client
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &req,
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap();
+    assert!(ack.ok);
+  }
+  n1.propose(b"rv35-02-ctrl-survival".to_vec()).await.unwrap();
+  let dropped_before_release = n1.stats().dropped_envelopes;
+  release_pause.notify_one();
+
+  let dl_recv = Instant::now() + Duration::from_secs(5);
+  loop {
+    let has_ctrl_and_head = {
+      let msgs = received.borrow();
+      let has_ctrl = msgs.iter().any(|m| {
+        matches!(
+          m,
+          Msg::RecordReq { proposal, .. } if proposal.payload == b"rv35-02-ctrl-survival"
+        )
+      });
+      let has_head_catchup = msgs.iter().any(|m| {
+        matches!(
+          m,
+          Msg::CatchUpReply { entry_li, .. }
+            if entry_li.first().is_some_and(|(s, _)| *s == Slot(0))
+        )
+      });
+      has_ctrl && has_head_catchup
+    };
+    if has_ctrl_and_head {
+      break;
+    }
+    assert!(
+      Instant::now() < dl_recv,
+      "missing ctrl RecordReq or head CatchUpReply under saturation (dropped={dropped_before_release})"
+    );
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  // 2. Oversized single CatchUpReply (> max_peer_queue_bytes) delivers even when ctrl_queue is non-empty.
+  while n1.committed_slot() < Some(Slot(9)) || n3.committed_slot() < Some(Slot(9)) {
+    assert!(Instant::now() < dl_recv);
+    sleep(Duration::from_millis(10)).await;
+  }
+  let big_payload = vec![0xAB_u8; 16 * 1024];
+  n1.propose(big_payload.clone()).await.unwrap();
+  while n1.committed_slot() < Some(Slot(10)) || n3.committed_slot() < Some(Slot(10)) {
+    assert!(Instant::now() < dl_recv);
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  received.borrow_mut().clear();
+  pause_armed.set(true);
+  n1.propose(b"rv35-02-pause-gate-2".to_vec()).await.unwrap();
+  entered_pause.notified().await;
+
+  n1.propose(b"rv35-02-ctrl-coexist".to_vec()).await.unwrap();
+  let req_big = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::CatchUpReq {
+      from_slot: Slot(10),
+    },
+  });
+  let ack_big: EnvelopeAck = client
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &req_big,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+  assert!(ack_big.ok);
+  release_pause.notify_one();
+
+  let dl_big = Instant::now() + Duration::from_secs(5);
+  loop {
+    let ok = {
+      let msgs = received.borrow();
+      let has_ctrl = msgs.iter().any(|m| {
+        matches!(
+          m,
+          Msg::RecordReq { proposal, .. } if proposal.payload == b"rv35-02-ctrl-coexist"
+        )
+      });
+      let has_big = msgs.iter().any(|m| {
+        matches!(
+          m,
+          Msg::CatchUpReply { entry_li, .. }
+            if entry_li.iter().any(|(s, p)| *s == Slot(10) && p.payload == big_payload)
+        )
+      });
+      has_ctrl && has_big
+    };
+    if ok {
+      break;
+    }
+    assert!(
+      Instant::now() < dl_big,
+      "oversized single CatchUpReply or coexisting ctrl message lost"
+    );
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  cli_conn.close().await;
+  mock_srv.cancel();
+  let _ = mock_srv.await;
+  n1.shutdown().await;
+  n3.shutdown().await;
 }

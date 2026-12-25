@@ -63,6 +63,28 @@ struct MailEventPayloadView {
   hop_depth: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+struct MailEventPayloadAuthView {
+  message_id: u64,
+  outbox_id: u64,
+  account_id: u64,
+  raw_blob_ref: ObjBlobRef,
+  total_size_byte: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  auth_result_mask: u16,
+  arc_status: u8,
+}
+
+fn decode_event_payload_ref(bytes: &[u8]) -> Option<(u64, u64, ObjBlobRef)> {
+  if let Ok(ev) = icode::decode::<MailEventPayloadAuthView>(bytes) {
+    return Some((ev.account_id, ev.message_id, ev.raw_blob_ref));
+  }
+  icode::decode::<MailEventPayloadView>(bytes)
+    .ok()
+    .map(|ev| (ev.account_id, ev.message_id, ev.raw_blob_ref))
+}
+
 /// Non-blocking in-memory guard marking `message_id` as actively publishing on this plane.
 pub(crate) struct ActivePublishGuard {
   active_set: Rc<RefCell<HashSet<u64>>>,
@@ -401,18 +423,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         };
         if let Ok(env) = entry.decode_envelope() {
           if env.engine_id == EngineId::MAIL.get() {
-            if let Ok(ev) = icode::decode::<MailEventPayloadView>(&env.inline_payload) {
-              let hash = (ev.raw_blob_ref.size_byte > 0).then_some(ev.raw_blob_ref.content_hash);
-              ref_set.record_msg(ev.account_id, ev.message_id, hash);
-              ref_set.record_blob(&ev.raw_blob_ref);
+            if let Some((account_id, message_id, b_ref)) =
+              decode_event_payload_ref(&env.inline_payload)
+            {
+              let hash = (b_ref.size_byte > 0).then_some(b_ref.content_hash);
+              ref_set.record_msg(account_id, message_id, hash);
+              ref_set.record_blob(&b_ref);
             } else if let Ok(b_ref) = icode::decode::<ObjBlobRef>(&env.inline_payload) {
               ref_set.record_blob(&b_ref);
             }
           }
-        } else if let Ok(ev) = icode::decode::<MailEventPayloadView>(&entry.payload) {
-          let hash = (ev.raw_blob_ref.size_byte > 0).then_some(ev.raw_blob_ref.content_hash);
-          ref_set.record_msg(ev.account_id, ev.message_id, hash);
-          ref_set.record_blob(&ev.raw_blob_ref);
+        } else if let Some((account_id, message_id, b_ref)) =
+          decode_event_payload_ref(&entry.payload)
+        {
+          let hash = (b_ref.size_byte > 0).then_some(b_ref.content_hash);
+          ref_set.record_msg(account_id, message_id, hash);
+          ref_set.record_blob(&b_ref);
         }
       }
       if fetched < RECLAIM_SCAN_BATCH {

@@ -37,6 +37,7 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     v6_prefix: first_prefix.map(|prefix| prefix.to_vec()),
     v6_ptr_delegated,
     weight: cfg.weight,
+    warmup_started_ms: cfg.warmup_started_ms,
     reported_ms: now_ms,
   };
   plane.report_host_ip(root, &host_ip).await?;
@@ -59,6 +60,7 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         addr_v4_raw: Some(ipv4.to_vec()),
         v6_prefix: None,
         weight: cfg.weight,
+        warmup_started_ms: cfg.warmup_started_ms,
         enabled: true,
       };
       plane.add_pool_member(root, &member).await?;
@@ -73,6 +75,7 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         addr_v4_raw: None,
         v6_prefix: Some(prefix.prefix.to_vec()),
         weight: cfg.weight,
+        warmup_started_ms: cfg.warmup_started_ms,
         enabled: true,
       };
       plane.add_pool_member(root, &member).await?;

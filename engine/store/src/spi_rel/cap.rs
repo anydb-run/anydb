@@ -1,6 +1,6 @@
 //! Capability trait implementations (`RelIndex`, `RelAutoId`, `RelCdc`) for [`KvRelEngine`].
 
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, ops::Bound};
 
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_rel::{
@@ -20,6 +20,7 @@ use super::{
 };
 
 type KvEntry = (Vec<u8>, Vec<u8>);
+type OverlayEntry = (Vec<u8>, Option<Vec<u8>>);
 
 const AUTOID_PREFIX: u8 = b'a';
 const LOOKUP_SCAN_PAGE: usize = 1_024;
@@ -77,18 +78,24 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let mut overlay_hits = Vec::new();
+    let mut overlay_hits: Vec<OverlayEntry> = Vec::new();
     let mut delete_count: usize = 0;
-    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts) {
-      for (key, val_opt) in &overlay.write_map {
-        let in_start = key.as_slice() >= start.as_slice();
-        let in_end = end.is_empty() || key.as_slice() < end.as_slice();
-        if in_start && in_end {
-          if val_opt.is_none() {
-            delete_count = delete_count.saturating_add(1);
-          }
-          overlay_hits.push((key.clone(), val_opt.clone()));
+    if (end.is_empty() || start.as_slice() < end.as_slice())
+      && let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts)
+    {
+      let upper = if end.is_empty() {
+        Bound::Unbounded
+      } else {
+        Bound::Excluded(end.as_slice())
+      };
+      for (key, val_opt) in overlay
+        .write_map
+        .range::<[u8], _>((Bound::Included(start.as_slice()), upper))
+      {
+        if val_opt.is_none() {
+          delete_count = delete_count.saturating_add(1);
         }
+        overlay_hits.push((key.clone(), val_opt.clone()));
       }
     }
     let fetch_limit = if overlay_hits.is_empty() {
@@ -105,25 +112,62 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     if overlay_hits.is_empty() {
       return Ok(committed.into_iter().map(|p| (p.key, p.val)).collect());
     }
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for pair in committed {
-      merged.insert(pair.key, pair.val);
+    if reverse {
+      overlay_hits.reverse();
     }
-    for (key, val_opt) in overlay_hits {
-      match val_opt {
-        Some(v) => {
-          merged.insert(key, v);
+    let mut out = Vec::with_capacity(limit.min(committed.len().saturating_add(overlay_hits.len())));
+    let mut c_iter = committed.into_iter().peekable();
+    let mut o_iter = overlay_hits.into_iter().peekable();
+    while out.len() < limit {
+      match (c_iter.peek(), o_iter.peek()) {
+        (Some(c), Some(o)) => {
+          let ord = if reverse {
+            o.0.cmp(&c.key)
+          } else {
+            c.key.cmp(&o.0)
+          };
+          match ord {
+            Ordering::Less => {
+              if let Some(pair) = c_iter.next() {
+                out.push((pair.key, pair.val));
+              }
+            }
+            Ordering::Greater => {
+              if let Some((k, Some(v))) = o_iter.next() {
+                out.push((k, v));
+              }
+            }
+            Ordering::Equal => {
+              let _ = c_iter.next();
+              if let Some((k, Some(v))) = o_iter.next() {
+                out.push((k, v));
+              }
+            }
+          }
         }
-        None => {
-          merged.remove(&key);
+        (Some(_), None) => {
+          for pair in c_iter {
+            if out.len() >= limit {
+              break;
+            }
+            out.push((pair.key, pair.val));
+          }
+          break;
         }
+        (None, Some(_)) => {
+          for (k, val_opt) in o_iter {
+            if out.len() >= limit {
+              break;
+            }
+            if let Some(v) = val_opt {
+              out.push((k, v));
+            }
+          }
+          break;
+        }
+        (None, None) => break,
       }
     }
-    let out = if reverse {
-      merged.into_iter().rev().take(limit).collect()
-    } else {
-      merged.into_iter().take(limit).collect()
-    };
     Ok(out)
   }
 
@@ -191,13 +235,7 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     let mut out = Vec::new();
     loop {
       let pair_li = self
-        .scan_merged(
-          txn.start_ts(),
-          cursor,
-          end.clone(),
-          false,
-          LOOKUP_SCAN_PAGE,
-        )
+        .scan_merged(txn.start_ts(), cursor, end.clone(), false, LOOKUP_SCAN_PAGE)
         .await?;
       let page_len = pair_li.len();
       let mut last_key = None;
@@ -251,9 +289,16 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
       let idx_meta = meta
         .index(index)
         .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
-      resolve_lookup_shard(&meta, &idx_meta.key_col_li, key_li, txn.schema_fence().tenant)
+      resolve_lookup_shard(
+        &meta,
+        &idx_meta.key_col_li,
+        key_li,
+        txn.schema_fence().tenant,
+      )
     };
-    self.lookup_in_shard(txn, table, &shard, index, key_li).await
+    self
+      .lookup_in_shard(txn, table, &shard, index, key_li)
+      .await
   }
 
   async fn range<T: RelTxn>(

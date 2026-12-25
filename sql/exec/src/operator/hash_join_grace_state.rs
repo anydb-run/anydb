@@ -3,35 +3,6 @@
 /// Maximum salted repartition recursion depth before falling back to bounded blocks.
 const MAX_GRACE_SPLIT_DEPTH: u8 = 4;
 
-#[inline]
-fn bitmap_get(bits: &[u64], idx: usize) -> bool {
-  bits
-    .get(idx >> 6)
-    .is_some_and(|word| (word & (1_u64 << (idx & 63))) != 0)
-}
-
-#[inline]
-fn bitmap_set(bits: &mut [u64], idx: usize) {
-  if let Some(word) = bits.get_mut(idx >> 6) {
-    *word |= 1_u64 << (idx & 63);
-  }
-}
-
-#[inline]
-fn bitmap_resize_clear(bits: &mut Vec<u64>, bit_len: usize) {
-  let words = bit_len.div_ceil(64);
-  bits.clear();
-  bits.resize(words, 0);
-}
-
-#[inline]
-fn bitmap_grow_zero(bits: &mut Vec<u64>, bit_len: usize) {
-  let words = bit_len.div_ceil(64);
-  if bits.len() < words {
-    bits.resize(words, 0);
-  }
-}
-
 /// Active recursive Grace spill level pushed onto `GraceState::grace_frame_li`.
 struct GraceSpillFrame {
   build_spill: SpillManager<SpillBackend>,
@@ -85,6 +56,7 @@ struct GraceState {
   grace_frame_li: Vec<GraceSpillFrame>,
   grace_row_scratch: Vec<Vec<usize>>,
   grace_build_any_row: bool,
+  grace_probe_has_null: bool,
 }
 
 /// One bounded step of a Grace partition whose build side does not fit.

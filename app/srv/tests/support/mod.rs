@@ -14,9 +14,9 @@ use anydb_pg_engine::{
   KvOpener, PgOrgAuth, Result, cdc_feed::BackgroundCdcFeed, cluster::EmbedClusterHook,
   config::RetryCfg,
 };
-use anydb_runtime::AnyDbConfig as RuntimeAnyDbConfig;
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
+use anydb_runtime::AnyDbConfig as RuntimeAnyDbConfig;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_type::KeyspaceCodec;
 use anydb_srv::{
@@ -188,11 +188,7 @@ pub fn hook(engine: Rc<MockEngine>) -> MockHook {
 }
 
 /// Builds an independent node sharing `engine`'s cluster with its own wake handle.
-pub fn clone_node(
-  engine: &MockEngine,
-  cfg: &AnyDbConfig,
-  node_id: u32,
-) -> Result<MockEngine> {
+pub fn clone_node(engine: &MockEngine, cfg: &AnyDbConfig, node_id: u32) -> Result<MockEngine> {
   let wake = Rc::new(MeshLockWake::new()?);
   let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
   node.node_id =

@@ -1,12 +1,7 @@
 //! Tenant-sharded transactional trigger outbox over R03 `outbox` (99) and
 //! `trigger_error` (8) static relational tables.
 
-use std::{
-  cell::{Cell, RefCell},
-  collections::BinaryHeap,
-  future::Future,
-  rc::Rc,
-};
+use std::{cell::Cell, collections::BinaryHeap, future::Future, rc::Rc};
 
 use anydb_rel_sys::{OutboxEntry, OutboxEntryKey, TriggerErrorRecord};
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -18,15 +13,14 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, NodeId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, FnPath, TriggerEvent};
 use anydb_store::KvRelEngine;
-use ihash::{HashSet, HashSetExt};
 
+pub use crate::sink::OutboxTenantHub;
 use crate::{
   error::{TriggerErr, TriggerResult},
   sink::{
     ReadyCandidate, ReadyScanState, build_rel_engine, decode_outbox_row, discover_outbox_tenants,
     entry_to_item, error_row_from_record_with_hop, is_txn_conflict, item_to_entry,
-    local_enqueue_seq, outbox_shard_probe, publish_local_enqueued_tenant,
-    sync_local_enqueued_tenants,
+    outbox_shard_probe, promote_staged_tenants,
   },
 };
 
@@ -135,8 +129,6 @@ pub trait TriggerOutbox {
   }
 }
 
-type PendingExternalLi = Rc<RefCell<Vec<(TenantId, u8)>>>;
-
 /// R03 tenant-sharded transactional trigger outbox over [`KvRelEngine`].
 #[derive(Clone)]
 pub struct KvTriggerOutbox<S> {
@@ -144,11 +136,7 @@ pub struct KvTriggerOutbox<S> {
   owner_id: u64,
   owner_node: Option<NodeId>,
   configured_tenant_li: Rc<Vec<TenantId>>,
-  active_tenants: Rc<RefCell<HashSet<TenantId>>>,
-  discovered_once: Rc<Cell<bool>>,
-  discovered_epoch: Rc<Cell<u64>>,
-  seen_enqueue_seq: Rc<Cell<u64>>,
-  pending_external: PendingExternalLi,
+  hub: OutboxTenantHub,
   atomic_terminal: bool,
   full_discovery_cnt: Rc<Cell<u64>>,
   decoded_payload_cnt: Rc<Cell<u64>>,
@@ -162,11 +150,7 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       owner_id: next_owner_id(),
       owner_node: None,
       configured_tenant_li: Rc::new(Vec::new()),
-      active_tenants: Rc::new(RefCell::new(HashSet::new())),
-      discovered_once: Rc::new(Cell::new(false)),
-      discovered_epoch: Rc::new(Cell::new(0)),
-      seen_enqueue_seq: Rc::new(Cell::new(0)),
-      pending_external: Rc::new(RefCell::new(Vec::new())),
+      hub: OutboxTenantHub::new(),
       atomic_terminal: true,
       full_discovery_cnt: Rc::new(Cell::new(0)),
       decoded_payload_cnt: Rc::new(Cell::new(0)),
@@ -176,20 +160,48 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
   /// Restricts scans to an explicit tenant shard list instead of discovering colocated shards.
   pub fn with_tenants(store: S, tenant_li: Vec<TenantId>) -> Self {
     let epoch = store.epoch().get();
+    let hub = OutboxTenantHub::new();
+    hub.discovered_once.set(true);
+    hub.discovered_epoch.set(epoch);
     Self {
       rel: build_rel_engine(store),
       owner_id: next_owner_id(),
       owner_node: None,
       configured_tenant_li: Rc::new(tenant_li),
-      active_tenants: Rc::new(RefCell::new(HashSet::new())),
-      discovered_once: Rc::new(Cell::new(true)),
-      discovered_epoch: Rc::new(Cell::new(epoch)),
-      seen_enqueue_seq: Rc::new(Cell::new(0)),
-      pending_external: Rc::new(RefCell::new(Vec::new())),
+      hub,
       atomic_terminal: true,
       full_discovery_cnt: Rc::new(Cell::new(0)),
       decoded_payload_cnt: Rc::new(Cell::new(0)),
     }
+  }
+
+  /// Returns a clone of this handle's per-store [`OutboxTenantHub`] for sharing with sibling handles.
+  #[must_use]
+  pub fn hub(&self) -> OutboxTenantHub {
+    self.hub.clone()
+  }
+
+  /// Binds this handle to an explicit per-store [`OutboxTenantHub`] shared across sibling handles.
+  #[must_use]
+  pub fn with_hub(mut self, hub: OutboxTenantHub) -> Self {
+    self.hub = hub;
+    self
+  }
+
+  /// Registers a committed tenant directly into this handle's authoritative active-tenant cache.
+  pub fn notify_tenant_committed(&self, tenant_id: TenantId) {
+    self.hub.notify_tenant_committed(tenant_id);
+  }
+
+  /// Registers multiple committed tenants directly into this handle's authoritative cache.
+  pub fn notify_tenants_committed(&self, tenant_li: &[TenantId]) {
+    self.hub.notify_tenants_committed(tenant_li);
+  }
+
+  /// Returns whether `tenant_id` is currently registered in this handle's committed cache.
+  #[must_use]
+  pub fn is_tenant_cached(&self, tenant_id: TenantId) -> bool {
+    self.hub.is_tenant_cached(tenant_id)
   }
 
   /// Assigns an explicit worker/node owner identifier recorded on claimed outbox entries.
@@ -246,13 +258,11 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
 
   /// Clears the cached tenant discovery state so the next probe refreshes active outbox shards.
   pub fn refresh_tenants(&self) {
-    self.active_tenants.borrow_mut().clear();
-    self.pending_external.borrow_mut().clear();
-    self.discovered_once.set(false);
+    self.hub.refresh();
   }
 
   fn collect_owned_active_tenants(&self) -> TriggerResult<Vec<TenantId>> {
-    let mut active: Vec<TenantId> = self.active_tenants.borrow().iter().copied().collect();
+    let mut active: Vec<TenantId> = self.hub.active_tenants.borrow().iter().copied().collect();
     active.sort_unstable_by_key(|tid| tid.get());
     let mut owned_li = Vec::with_capacity(active.len());
     for tid in active {
@@ -274,51 +284,32 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       return Ok(owned_li);
     }
     let cur_epoch = self.rel.kv().epoch().get();
-    if self.discovered_once.get() && self.discovered_epoch.get() == cur_epoch {
-      let synced = sync_local_enqueued_tenants(
-        self.rel.kv(),
-        OUTBOX_TABLE,
-        &self.active_tenants,
-        &self.pending_external,
-        &self.seen_enqueue_seq,
-      )
-      .await?;
-      if synced {
-        return self.collect_owned_active_tenants();
-      }
-      self.active_tenants.borrow_mut().clear();
-      self.pending_external.borrow_mut().clear();
-      self.discovered_once.set(false);
-    } else if self.discovered_once.get() && self.discovered_epoch.get() != cur_epoch {
-      self.active_tenants.borrow_mut().clear();
-      self.pending_external.borrow_mut().clear();
-      self.discovered_once.set(false);
-    }
-    let seq_before = local_enqueue_seq();
-    self
-      .full_discovery_cnt
-      .set(self.full_discovery_cnt.get().saturating_add(1));
-    let tenant_li = discover_outbox_tenants(self.rel.kv(), OUTBOX_TABLE).await?;
+    if self.hub.needs_rescan.get()
+      || !self.hub.discovered_once.get()
+      || self.hub.discovered_epoch.get() != cur_epoch
     {
-      let mut set = self.active_tenants.borrow_mut();
-      for tid in &tenant_li {
-        set.insert(*tid);
+      if self.hub.discovered_once.get() && self.hub.discovered_epoch.get() != cur_epoch {
+        self.hub.active_tenants.borrow_mut().clear();
+        self.hub.staged_tenants.borrow_mut().clear();
+        self.hub.discovered_once.set(false);
       }
+      self.hub.needs_rescan.set(false);
+      self
+        .full_discovery_cnt
+        .set(self.full_discovery_cnt.get().saturating_add(1));
+      let tenant_li = discover_outbox_tenants(self.rel.kv(), OUTBOX_TABLE).await?;
+      {
+        let mut active = self.hub.active_tenants.borrow_mut();
+        let mut staged = self.hub.staged_tenants.borrow_mut();
+        for tid in &tenant_li {
+          active.insert(*tid);
+          staged.remove(tid);
+        }
+      }
+      self.hub.discovered_epoch.set(cur_epoch);
+      self.hub.discovered_once.set(true);
     }
-    self.discovered_epoch.set(cur_epoch);
-    self.discovered_once.set(true);
-    self.seen_enqueue_seq.set(seq_before);
-    let synced = sync_local_enqueued_tenants(
-      self.rel.kv(),
-      OUTBOX_TABLE,
-      &self.active_tenants,
-      &self.pending_external,
-      &self.seen_enqueue_seq,
-    )
-    .await?;
-    if !synced {
-      self.seen_enqueue_seq.set(local_enqueue_seq());
-    }
+    promote_staged_tenants(self.rel.kv(), OUTBOX_TABLE, &self.hub).await?;
     self.collect_owned_active_tenants()
   }
 
@@ -488,12 +479,9 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
     txn
       .put(key.into_vec(), encoded)
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-    if self
-      .active_tenants
-      .borrow_mut()
-      .insert(item.event.origin_tenant_id)
-    {
-      publish_local_enqueued_tenant(item.event.origin_tenant_id);
+    let origin = item.event.origin_tenant_id;
+    if !self.hub.active_tenants.borrow().contains(&origin) {
+      self.hub.staged_tenants.borrow_mut().insert(origin);
     }
     Ok(())
   }

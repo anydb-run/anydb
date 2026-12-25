@@ -26,6 +26,7 @@ use smallvec::SmallVec;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
+  bitmap::bitmap_get,
   checkpoint::try_sort_by_fallback,
   chunk::{ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
   context::{ExecBackend, ExecContext},

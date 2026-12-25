@@ -1,8 +1,8 @@
-//! Flat contiguous `SstIndex` using `eliasfano` compact offsets and zero-copy `EliasFanoRef`.
+//! Prefix-compressed two-level SST block index backed by `prefix_block` and varint `BlockHandle`s.
 
-use core::cmp::Ordering;
+use core::mem;
 
-use eliasfano::{EliasFano, EliasFanoRef};
+use prefix_block::{BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL};
 
 use crate::{
   codec::{checked_u32, crc32c, read_u16_le, read_u32_le},
@@ -10,16 +10,20 @@ use crate::{
   sst::FORMAT_VER,
 };
 
-/// Explicit flat SST index frame magic bytes (`AIDX`).
+/// Explicit SST index frame magic bytes (`AIDX`).
 pub const INDEX_MAGIC: [u8; 4] = *b"AIDX";
-/// Fixed header length (`magic(4) + ver(2) + flags(1) + reserved(1) + 5 * u32(20)`).
-pub const INDEX_HEADER_LEN: usize = 28;
+/// Fixed index header length (`magic(4) + ver(2) + flags(1) + reserved(1) + entry_cnt(4) + payload_len(4)`).
+pub const INDEX_HEADER_LEN: usize = 16;
 /// Default maximum number of index entries accepted during decoding.
 pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 1_048_576;
 /// Default maximum byte length accepted for an encoded index frame (64 MiB).
 pub const DEFAULT_MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Inline flat index threshold (`16 KiB`); larger indexes split into two-level partitions.
+pub const DEFAULT_INDEX_INLINE_THRESHOLD: usize = 16 * 1024;
+/// Target encoded size (`4 KiB`) for each second-level index partition block.
+pub const DEFAULT_INDEX_PARTITION_BYTES: usize = 4 * 1024;
 
-const INDEX_FLAG_CONTIGUOUS: u8 = 1 << 0;
+const INDEX_FLAG_PARTITIONED: u8 = 1 << 0;
 
 /// Byte range pointer to one block inside an immutable SST object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
@@ -40,37 +44,120 @@ impl BlockHandle {
   }
 }
 
-/// Index entry bounding one fine-grained data block.
+/// Owned index entry recording the separator key (`>= block.last_key`, `< next.first_key`).
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct IndexEntry {
-  /// Smallest key stored in the block.
-  pub first_key: Vec<u8>,
-  /// Largest key stored in the block.
-  pub last_key: Vec<u8>,
+  /// Shortest separator key strictly below the next block's first key (`last_key` on final block).
+  pub sep_key: Vec<u8>,
   /// Exact byte range for `ObjStore::range_read`.
   pub handle: BlockHandle,
 }
 
-/// Zero-copy borrowed descriptor for one data block inside an [`SstIndexRef`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexEntryRef<'a> {
-  /// Smallest key stored in the block.
-  pub first_key: &'a [u8],
-  /// Largest key stored in the block.
-  pub last_key: &'a [u8],
-  /// Exact byte range for `ObjStore::range_read`.
-  pub handle: BlockHandle,
+/// Result of encoding an SST index in either inline flat or two-level partitioned layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedIndex {
+  /// Flat leaf index (`flags=0`) or compact top-level partition index (`flags=INDEX_FLAG_PARTITIONED`).
+  pub top_bytes: Vec<u8>,
+  /// Second-level leaf `AIDX` partition blocks emitted contiguously before the filter frame.
+  pub partitions: Vec<Vec<u8>>,
 }
 
-/// Flat CRC32C-verified zero-copy view over an `eliasfano`-encoded SST index frame.
+/// Computes the shortest separator `sep` such that `prev_last <= sep < next_first` when `prev_last < next_first`.
+pub fn shortest_separator(prev_last: &[u8], next_first: &[u8]) -> Vec<u8> {
+  let Some(diff) = prev_last
+    .iter()
+    .zip(next_first.iter())
+    .position(|(a, b)| a != b)
+  else {
+    return prev_last.to_vec();
+  };
+
+  if prev_last[diff] < u8::MAX && prev_last[diff] + 1 < next_first[diff] {
+    let mut out = prev_last[..=diff].to_vec();
+    out[diff] += 1;
+    return out;
+  }
+
+  for idx in (diff + 1)..prev_last.len() {
+    if prev_last[idx] < u8::MAX {
+      let mut out = prev_last[..=idx].to_vec();
+      out[idx] += 1;
+      return out;
+    }
+  }
+
+  prev_last.to_vec()
+}
+
+fn push_varint_u64(buf: &mut Vec<u8>, mut val: u64) {
+  while val >= 0x80 {
+    buf.push(((val as u8) & 0x7f) | 0x80);
+    val >>= 7;
+  }
+  buf.push(val as u8);
+}
+
+fn decode_varint_u64(raw: &[u8]) -> FormatResult<(u64, usize)> {
+  let mut val = 0_u64;
+  let mut shift = 0_u32;
+  for (idx, &byte) in raw.iter().enumerate() {
+    if shift >= 64 || (shift == 63 && byte > 1) {
+      return Err(FormatErr::InvalidBlock(Box::from("index varint overflow")));
+    }
+    val |= u64::from(byte & 0x7f) << shift;
+    if byte & 0x80 == 0 {
+      return Ok((val, idx + 1));
+    }
+    shift += 7;
+  }
+  Err(FormatErr::Truncated)
+}
+
+fn encode_handle_val(buf: &mut Vec<u8>, handle: BlockHandle) {
+  buf.clear();
+  push_varint_u64(buf, handle.off);
+  push_varint_u64(buf, u64::from(handle.len));
+}
+
+fn decode_handle_val(val: &[u8]) -> FormatResult<BlockHandle> {
+  let (off, used_off) = decode_varint_u64(val)?;
+  let (len_u64, used_len) = decode_varint_u64(&val[used_off..])?;
+  if used_off + used_len != val.len() {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "trailing bytes in encoded BlockHandle",
+    )));
+  }
+  let len = u32::try_from(len_u64)
+    .map_err(|_| FormatErr::InvalidBlock(Box::from("index block handle length exceeds u32")))?;
+  Ok(BlockHandle { off, len })
+}
+
+fn encode_frame(
+  flags: u8,
+  total_entry_cnt: usize,
+  payload: &[u8],
+) -> FormatResult<Vec<u8>> {
+  let cnt_u32 = checked_u32(total_entry_cnt)?;
+  let payload_len = checked_u32(payload.len())?;
+  let mut out = Vec::with_capacity(INDEX_HEADER_LEN + payload.len() + 4);
+  out.extend_from_slice(&INDEX_MAGIC);
+  out.extend_from_slice(&FORMAT_VER.to_le_bytes());
+  out.push(flags);
+  out.push(0);
+  out.extend_from_slice(&cnt_u32.to_le_bytes());
+  out.extend_from_slice(&payload_len.to_le_bytes());
+  out.extend_from_slice(payload);
+  let sum = crc32c(&out);
+  out.extend_from_slice(&sum.to_le_bytes());
+  Ok(out)
+}
+
+/// Zero-copy borrowed view over an encoded SST `AIDX` frame.
 #[derive(Debug, Clone, Copy)]
 pub struct SstIndexRef<'a> {
+  partitioned: bool,
   entry_cnt: usize,
-  contiguous: bool,
-  block_offs: EliasFanoRef<'a>,
-  block_ends: Option<EliasFanoRef<'a>>,
-  key_offs: EliasFanoRef<'a>,
-  key_arena: &'a [u8],
+  block: BlockRef<'a>,
 }
 
 impl<'a> SstIndexRef<'a> {
@@ -79,7 +166,7 @@ impl<'a> SstIndexRef<'a> {
     Self::decode_checked_with_limit(raw, DEFAULT_MAX_INDEX_ENTRIES, DEFAULT_MAX_INDEX_BYTES)
   }
 
-  /// Verifies CRC32C FIRST, then parses `EliasFanoRef` views with explicit memory/entry bounds.
+  /// Verifies CRC32C FIRST, then parses the `prefix_block` payload within explicit limits.
   pub fn decode_checked_with_limit(
     raw: &'a [u8],
     max_entries: usize,
@@ -94,6 +181,29 @@ impl<'a> SstIndexRef<'a> {
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
+    Self::parse_body_with_limit(raw, crc_off, max_entries, max_bytes)
+  }
+
+  /// Parses an index frame whose CRC32C was already validated upon cache admission.
+  pub fn from_verified(raw: &'a [u8]) -> FormatResult<Self> {
+    if raw.len() < INDEX_HEADER_LEN + 4 {
+      return Err(FormatErr::Truncated);
+    }
+    let crc_off = raw.len() - 4;
+    Self::parse_body_with_limit(
+      raw,
+      crc_off,
+      DEFAULT_MAX_INDEX_ENTRIES,
+      DEFAULT_MAX_INDEX_BYTES,
+    )
+  }
+
+  fn parse_body_with_limit(
+    raw: &'a [u8],
+    crc_off: usize,
+    max_entries: usize,
+    max_bytes: usize,
+  ) -> FormatResult<Self> {
     if raw[0..4] != INDEX_MAGIC {
       return Err(FormatErr::BadMagic);
     }
@@ -102,7 +212,7 @@ impl<'a> SstIndexRef<'a> {
       return Err(FormatErr::UnsupportedVer(ver));
     }
     let flags = raw[6];
-    if flags & !INDEX_FLAG_CONTIGUOUS != 0 {
+    if flags & !INDEX_FLAG_PARTITIONED != 0 {
       return Err(FormatErr::InvalidBlock(
         format!("unknown index flags {flags:#x}").into(),
       ));
@@ -125,346 +235,280 @@ impl<'a> SstIndexRef<'a> {
         limit: max_entries,
       });
     }
-    let block_offs_len = read_u32_le(raw, 12)? as usize;
-    let block_ends_len = read_u32_le(raw, 16)? as usize;
-    let key_offs_len = read_u32_le(raw, 20)? as usize;
-    let key_arena_len = read_u32_le(raw, 24)? as usize;
-
-    let mut pos = INDEX_HEADER_LEN;
-    let bo_end = pos
-      .checked_add(block_offs_len)
+    let payload_len = read_u32_le(raw, 12)? as usize;
+    let payload_end = INDEX_HEADER_LEN
+      .checked_add(payload_len)
       .ok_or(FormatErr::Truncated)?;
-    let be_end = bo_end
-      .checked_add(block_ends_len)
-      .ok_or(FormatErr::Truncated)?;
-    let ko_end = be_end
-      .checked_add(key_offs_len)
-      .ok_or(FormatErr::Truncated)?;
-    let ka_end = ko_end
-      .checked_add(key_arena_len)
-      .ok_or(FormatErr::Truncated)?;
-    if ka_end != crc_off {
+    if payload_end != crc_off {
       return Err(FormatErr::InvalidBlock(Box::from(
-        "index section lengths do not match frame size",
+        "index payload length does not match frame size",
+      )));
+    }
+    let block = BlockRef::from_bytes(&raw[INDEX_HEADER_LEN..payload_end])
+      .map_err(|e| FormatErr::InvalidBlock(format!("invalid index prefix block: {e}").into()))?;
+    let partitioned = flags & INDEX_FLAG_PARTITIONED != 0;
+    if !partitioned && block.len() != entry_cnt {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "flat index entry_cnt mismatch",
+      )));
+    }
+    if partitioned && block.len() > entry_cnt {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "partitioned index top entry count exceeds total entries",
       )));
     }
 
-    let contiguous = flags & INDEX_FLAG_CONTIGUOUS != 0;
-    if contiguous && block_ends_len != 0 {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "contiguous index must not carry block_ends section",
-      )));
-    }
-
-    let block_offs = EliasFanoRef::from_bytes(&raw[pos..bo_end]).map_err(|e| {
-      FormatErr::InvalidBlock(format!("invalid block_offs eliasfano: {e:?}").into())
-    })?;
-    pos = bo_end;
-    let block_ends = if contiguous {
-      None
-    } else {
-      let ends = EliasFanoRef::from_bytes(&raw[pos..be_end]).map_err(|e| {
-        FormatErr::InvalidBlock(format!("invalid block_ends eliasfano: {e:?}").into())
-      })?;
-      Some(ends)
-    };
-    let key_offs = EliasFanoRef::from_bytes(&raw[be_end..ko_end])
-      .map_err(|e| FormatErr::InvalidBlock(format!("invalid key_offs eliasfano: {e:?}").into()))?;
-    let key_arena = &raw[ko_end..ka_end];
-
-    let view = Self {
+    Ok(Self {
+      partitioned,
       entry_cnt,
-      contiguous,
-      block_offs,
-      block_ends,
-      key_offs,
-      key_arena,
-    };
-    view.validate()?;
-    Ok(view)
-  }
-
-  fn validate(&self) -> FormatResult<()> {
-    if self.entry_cnt == 0 {
-      if !self.block_offs.is_empty()
-        || self.block_ends.is_some_and(|e| !e.is_empty())
-        || !self.key_offs.is_empty()
-        || !self.key_arena.is_empty()
-      {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "empty index contains unexpected payload",
-        )));
-      }
-      return Ok(());
-    }
-    let expected_bo = if self.contiguous {
-      self.entry_cnt.checked_add(1)
-    } else {
-      Some(self.entry_cnt)
-    }
-    .ok_or_else(|| FormatErr::InvalidBlock(Box::from("index entry count overflow")))?;
-    if self.block_offs.len() != expected_bo {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "block_offs length mismatch",
-      )));
-    }
-    if let Some(ends) = self.block_ends
-      && ends.len() != self.entry_cnt
-    {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "block_ends length mismatch",
-      )));
-    }
-    let expected_ko = self
-      .entry_cnt
-      .checked_mul(2)
-      .and_then(|v| v.checked_add(1))
-      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("key_offs length overflow")))?;
-    if self.key_offs.len() != expected_ko {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "key_offs length mismatch",
-      )));
-    }
-    if let Some(max_koff) = self.key_offs.max_val()
-      && max_koff > self.key_arena.len() as u64
-    {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "key offset exceeds key arena",
-      )));
-    }
-
-    let mut prev_last: Option<&'a [u8]> = None;
-    for i in 0..self.entry_cnt {
-      let entry = self
-        .try_get(i)
-        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("corrupt index entry")))?;
-      if entry.first_key > entry.last_key {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "index entry first_key exceeds last_key",
-        )));
-      }
-      if let Some(prev) = prev_last
-        && prev >= entry.first_key
-      {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "index entries overlap or are unsorted",
-        )));
-      }
-      prev_last = Some(entry.last_key);
-    }
-    Ok(())
-  }
-
-  /// Number of indexed data blocks.
-  #[inline]
-  pub const fn len(&self) -> usize {
-    self.entry_cnt
-  }
-
-  /// Returns `true` when this index has zero entries.
-  #[inline]
-  pub const fn is_empty(&self) -> bool {
-    self.entry_cnt == 0
-  }
-
-  /// Returns the borrowed descriptor at `idx`, or `None` if out of bounds.
-  #[inline]
-  pub fn get(&self, idx: usize) -> Option<IndexEntryRef<'a>> {
-    if idx >= self.entry_cnt {
-      return None;
-    }
-    self.try_get(idx)
-  }
-
-  fn try_get(&self, idx: usize) -> Option<IndexEntryRef<'a>> {
-    let off = self.block_offs.get(idx)?;
-    let end = if self.contiguous {
-      self.block_offs.get(idx + 1)?
-    } else {
-      self.block_ends?.get(idx)?
-    };
-    let len_u64 = end.checked_sub(off)?;
-    let len = u32::try_from(len_u64).ok()?;
-
-    let k_base = idx.checked_mul(2)?;
-    let f_start = usize::try_from(self.key_offs.get(k_base)?).ok()?;
-    let f_end = usize::try_from(self.key_offs.get(k_base + 1)?).ok()?;
-    let l_end = usize::try_from(self.key_offs.get(k_base + 2)?).ok()?;
-    let first_key = self.key_arena.get(f_start..f_end)?;
-    let last_key = self.key_arena.get(f_end..l_end)?;
-    Some(IndexEntryRef {
-      first_key,
-      last_key,
-      handle: BlockHandle { off, len },
+      block,
     })
   }
 
-  /// Zero-allocation binary search for the unique block whose `[first_key, last_key]` covers `target`.
-  pub fn find_block(&self, target: &[u8]) -> Option<IndexEntryRef<'a>> {
-    let mut lo = 0_usize;
-    let mut hi = self.entry_cnt;
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2;
-      let entry = self.try_get(mid)?;
-      if target < entry.first_key {
-        hi = mid;
-      } else if target > entry.last_key {
-        lo = mid + 1;
-      } else {
-        return Some(entry);
-      }
-    }
-    None
+  /// Returns `true` when this frame is a top-level partitioned index pointing to leaf partition blocks.
+  #[inline]
+  pub const fn is_partitioned(&self) -> bool {
+    self.partitioned
   }
 
-  /// Materializes an owned [`SstIndex`] from this validated zero-copy view.
+  /// Total leaf entries covered by this index (or entries inside this partition block).
+  #[inline]
+  pub const fn entry_cnt(&self) -> usize {
+    self.entry_cnt
+  }
+
+  /// Number of entries directly stored inside this frame.
+  #[inline]
+  pub fn block_cnt(&self) -> usize {
+    self.block.len()
+  }
+
+  /// Zero-allocation binary search returning the first block handle whose `sep_key >= target`.
+  pub fn find_handle(&self, target: &[u8]) -> FormatResult<Option<BlockHandle>> {
+    let Some(val) = self.block.lower_bound(target) else {
+      return Ok(None);
+    };
+    decode_handle_val(val).map(Some)
+  }
+
+  /// Returns a borrowed cursor positioned at entry `0`.
+  #[inline]
+  pub fn cursor(&self) -> SstIndexCursor<'a> {
+    SstIndexCursor {
+      inner: self.block.iter(),
+    }
+  }
+
+  /// Returns a borrowed cursor positioned at the first entry with `sep_key >= target`.
+  #[inline]
+  pub fn seek(&self, target: &[u8]) -> SstIndexCursor<'a> {
+    SstIndexCursor {
+      inner: self.block.seek(target),
+    }
+  }
+
+  /// Decodes the `idx`-th direct entry inside this frame into an owned [`IndexEntry`].
+  pub fn get(&self, idx: usize) -> FormatResult<Option<IndexEntry>> {
+    if idx >= self.block.len() {
+      return Ok(None);
+    }
+    let mut cur = self.cursor();
+    for _ in 0..idx {
+      if !cur.advance() {
+        return Ok(None);
+      }
+    }
+    if !cur.valid() {
+      return Ok(None);
+    }
+    let (sep_key, handle) = cur.entry()?;
+    Ok(Some(IndexEntry {
+      sep_key: sep_key.to_vec(),
+      handle,
+    }))
+  }
+
+  /// Materializes an owned flat [`SstIndex`] from this validated frame.
   pub fn to_owned_index(&self) -> FormatResult<SstIndex> {
-    let mut entry_li = Vec::with_capacity(self.entry_cnt);
-    for i in 0..self.entry_cnt {
-      let e = self
-        .try_get(i)
-        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("corrupt index entry")))?;
+    let mut entry_li = Vec::with_capacity(self.block.len());
+    let mut cur = self.cursor();
+    while cur.valid() {
+      let (sep_key, handle) = cur.entry()?;
       entry_li.push(IndexEntry {
-        first_key: e.first_key.to_vec(),
-        last_key: e.last_key.to_vec(),
-        handle: e.handle,
+        sep_key: sep_key.to_vec(),
+        handle,
       });
+      if !cur.advance() {
+        break;
+      }
     }
     Ok(SstIndex { entry_li })
   }
 }
 
-/// Sorted list of [`IndexEntry`] descriptors encoded as a flat `eliasfano` byte frame.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Borrowed sequential cursor over separator entries inside an [`SstIndexRef`].
+pub struct SstIndexCursor<'a> {
+  inner: PrefixCursor<'a>,
+}
+
+impl<'a> SstIndexCursor<'a> {
+  /// Returns `true` while positioned at a valid entry.
+  #[inline]
+  pub fn valid(&self) -> bool {
+    self.inner.valid()
+  }
+
+  /// Advances to the next separator entry.
+  #[inline]
+  pub fn advance(&mut self) -> bool {
+    self.inner.advance()
+  }
+
+  /// Returns `(sep_key, handle)` at the current position.
+  #[inline]
+  pub fn entry(&self) -> FormatResult<(&[u8], BlockHandle)> {
+    let key = self
+      .inner
+      .key()
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("cursor not positioned on index entry")))?;
+    let val = self
+      .inner
+      .val()
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("cursor missing index handle")))?;
+    let handle = decode_handle_val(val)?;
+    Ok((key, handle))
+  }
+}
+
+/// Sorted list of block [`IndexEntry`] descriptors encoded with prefix delta compression.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SstIndex {
-  /// Data block descriptors sorted by key range.
+  /// Entries sorted in strictly ascending `sep_key` order.
   pub entry_li: Vec<IndexEntry>,
 }
 
 impl SstIndex {
-  /// Encodes the index as a contiguous flat `AIDX` frame with `eliasfano` offsets and CRC32C.
-  pub fn encode_checked(&self) -> FormatResult<Vec<u8>> {
-    let entry_cnt = checked_u32(self.entry_li.len())?;
-    let mut prev_last: Option<&[u8]> = None;
-    let mut contiguous = true;
-    let mut prev_end: Option<u64> = None;
-
+  fn validate_entries(&self) -> FormatResult<()> {
+    let mut prev_sep: Option<&[u8]> = None;
     for entry in &self.entry_li {
-      if entry.first_key > entry.last_key {
+      if prev_sep.is_some_and(|prev| prev >= entry.sep_key.as_slice()) {
         return Err(FormatErr::InvalidBlock(Box::from(
-          "index entry first_key exceeds last_key",
+          "index separator keys are not strictly ascending",
         )));
       }
-      if let Some(prev) = prev_last
-        && prev >= entry.first_key.as_slice()
-      {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "index entries overlap or are unsorted",
-        )));
-      }
-      let end = entry
-        .handle
-        .off
-        .checked_add(u64::from(entry.handle.len))
-        .ok_or_else(|| FormatErr::InvalidBlock(Box::from("block handle offset overflow")))?;
-      if let Some(pe) = prev_end {
-        if entry.handle.off < pe {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "block offsets must be non-decreasing",
-          )));
-        }
-        if entry.handle.off != pe {
-          contiguous = false;
-        }
-      }
-      prev_end = Some(end);
-      prev_last = Some(entry.last_key.as_slice());
+      prev_sep = Some(entry.sep_key.as_slice());
     }
-
-    let (block_offs_bytes, block_ends_bytes) = if self.entry_li.is_empty() {
-      (Vec::new(), Vec::new())
-    } else if contiguous {
-      let mut vals = Vec::with_capacity(self.entry_li.len() + 1);
-      for entry in &self.entry_li {
-        vals.push(entry.handle.off);
-      }
-      if let Some(last) = self.entry_li.last() {
-        vals.push(last.handle.off + u64::from(last.handle.len));
-      }
-      let ef = EliasFano::from_sorted(&vals).map_err(|e| {
-        FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into())
-      })?;
-      (ef.to_bytes(), Vec::new())
-    } else {
-      let mut starts = Vec::with_capacity(self.entry_li.len());
-      let mut ends = Vec::with_capacity(self.entry_li.len());
-      for entry in &self.entry_li {
-        starts.push(entry.handle.off);
-        ends.push(entry.handle.off + u64::from(entry.handle.len));
-      }
-      let ef_s = EliasFano::from_sorted(&starts).map_err(|e| {
-        FormatErr::InvalidBlock(format!("eliasfano block_offs failed: {e:?}").into())
-      })?;
-      let ef_e = EliasFano::from_sorted(&ends).map_err(|e| {
-        FormatErr::InvalidBlock(format!("eliasfano block_ends failed: {e:?}").into())
-      })?;
-      (ef_s.to_bytes(), ef_e.to_bytes())
-    };
-
-    let (key_offs_bytes, key_arena) = if self.entry_li.is_empty() {
-      (Vec::new(), Vec::new())
-    } else {
-      let mut key_offs = Vec::with_capacity(self.entry_li.len() * 2 + 1);
-      let mut arena = Vec::new();
-      key_offs.push(0_u64);
-      for entry in &self.entry_li {
-        arena.extend_from_slice(&entry.first_key);
-        key_offs.push(arena.len() as u64);
-        arena.extend_from_slice(&entry.last_key);
-        key_offs.push(arena.len() as u64);
-      }
-      let ef_k = EliasFano::from_sorted(&key_offs)
-        .map_err(|e| FormatErr::InvalidBlock(format!("eliasfano key_offs failed: {e:?}").into()))?;
-      (ef_k.to_bytes(), arena)
-    };
-
-    let bo_len = checked_u32(block_offs_bytes.len())?;
-    let be_len = checked_u32(block_ends_bytes.len())?;
-    let ko_len = checked_u32(key_offs_bytes.len())?;
-    let ka_len = checked_u32(key_arena.len())?;
-    let flags = if contiguous { INDEX_FLAG_CONTIGUOUS } else { 0 };
-
-    let total_body = INDEX_HEADER_LEN
-      .checked_add(block_offs_bytes.len())
-      .and_then(|v| v.checked_add(block_ends_bytes.len()))
-      .and_then(|v| v.checked_add(key_offs_bytes.len()))
-      .and_then(|v| v.checked_add(key_arena.len()))
-      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("index frame size overflow")))?;
-    let mut out = Vec::with_capacity(total_body + 4);
-    out.extend_from_slice(&INDEX_MAGIC);
-    out.extend_from_slice(&FORMAT_VER.to_le_bytes());
-    out.push(flags);
-    out.push(0);
-    out.extend_from_slice(&entry_cnt.to_le_bytes());
-    out.extend_from_slice(&bo_len.to_le_bytes());
-    out.extend_from_slice(&be_len.to_le_bytes());
-    out.extend_from_slice(&ko_len.to_le_bytes());
-    out.extend_from_slice(&ka_len.to_le_bytes());
-    out.extend_from_slice(&block_offs_bytes);
-    out.extend_from_slice(&block_ends_bytes);
-    out.extend_from_slice(&key_offs_bytes);
-    out.extend_from_slice(&key_arena);
-    let sum = crc32c(&out);
-    out.extend_from_slice(&sum.to_le_bytes());
-    Ok(out)
+    Ok(())
   }
 
-  /// Verifies CRC32C and decodes an [`SstIndex`] via [`SstIndexRef`].
+  fn encode_slice(entries: &[IndexEntry], flags: u8, total_cnt: usize) -> FormatResult<Vec<u8>> {
+    let mut builder = PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL);
+    let mut val_buf = Vec::with_capacity(16);
+    for entry in entries {
+      encode_handle_val(&mut val_buf, entry.handle);
+      builder
+        .push(&entry.sep_key, &val_buf)
+        .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
+    }
+    let payload = builder.finish();
+    encode_frame(flags, total_cnt, &payload)
+  }
+
+  /// Encodes as a flat single-level `AIDX` frame validated by CRC32C.
+  pub fn encode_checked(&self) -> FormatResult<Vec<u8>> {
+    self.validate_entries()?;
+    Self::encode_slice(&self.entry_li, 0, self.entry_li.len())
+  }
+
+  /// Encodes inline when small (`<= inline_threshold_bytes`), otherwise emits ~`partition_target_bytes`
+  /// second-level leaf partition frames positioned starting at `partitions_base_off` plus a compact
+  /// top-level partitioned `AIDX` frame.
+  pub fn encode_partitioned_at(
+    &self,
+    partitions_base_off: u64,
+    partition_target_bytes: usize,
+    inline_threshold_bytes: usize,
+  ) -> FormatResult<EncodedIndex> {
+    self.validate_entries()?;
+    let flat = Self::encode_slice(&self.entry_li, 0, self.entry_li.len())?;
+    if flat.len() <= inline_threshold_bytes || self.entry_li.len() <= 1 {
+      return Ok(EncodedIndex {
+        top_bytes: flat,
+        partitions: Vec::new(),
+      });
+    }
+
+    let part_limit = partition_target_bytes.max(256);
+    let mut partitions = Vec::new();
+    let mut top_entries = Vec::new();
+    let mut part_builder = PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL);
+    let mut val_buf = Vec::with_capacity(16);
+    let mut cur_count = 0usize;
+    let mut part_off = partitions_base_off;
+    let mut last_sep: &[u8] = &[];
+
+    for entry in &self.entry_li {
+      if cur_count > 0 && part_builder.estimated_size() + INDEX_HEADER_LEN + 4 >= part_limit {
+        let part_payload = mem::replace(
+          &mut part_builder,
+          PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL),
+        )
+        .finish();
+        let part_frame = encode_frame(0, cur_count, &part_payload)?;
+        let handle = BlockHandle {
+          off: part_off,
+          len: checked_u32(part_frame.len())?,
+        };
+        part_off = part_off
+          .checked_add(part_frame.len() as u64)
+          .ok_or_else(|| FormatErr::InvalidBlock(Box::from("index partition offset overflow")))?;
+        partitions.push(part_frame);
+        top_entries.push(IndexEntry {
+          sep_key: last_sep.to_vec(),
+          handle,
+        });
+        cur_count = 0;
+      }
+
+      encode_handle_val(&mut val_buf, entry.handle);
+      part_builder
+        .push(&entry.sep_key, &val_buf)
+        .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
+      last_sep = &entry.sep_key;
+      cur_count += 1;
+    }
+
+    if cur_count > 0 {
+      let part_payload = part_builder.finish();
+      let part_frame = encode_frame(0, cur_count, &part_payload)?;
+      let handle = BlockHandle {
+        off: part_off,
+        len: checked_u32(part_frame.len())?,
+      };
+      partitions.push(part_frame);
+      top_entries.push(IndexEntry {
+        sep_key: last_sep.to_vec(),
+        handle,
+      });
+    }
+
+    let top_bytes = Self::encode_slice(
+      &top_entries,
+      INDEX_FLAG_PARTITIONED,
+      self.entry_li.len(),
+    )?;
+    Ok(EncodedIndex {
+      top_bytes,
+      partitions,
+    })
+  }
+
+  /// Verifies CRC32C and decodes a flat [`SstIndex`] via [`SstIndexRef`].
   pub fn decode_checked(raw: &[u8]) -> FormatResult<Self> {
     Self::decode_checked_with_limit(raw, DEFAULT_MAX_INDEX_ENTRIES, DEFAULT_MAX_INDEX_BYTES)
   }
 
-  /// Verifies CRC32C and decodes an [`SstIndex`] enforcing `max_entries` and `max_bytes`.
+  /// Verifies CRC32C and decodes a flat [`SstIndex`] enforcing `max_entries` and `max_bytes`.
   pub fn decode_checked_with_limit(
     raw: &[u8],
     max_entries: usize,
@@ -473,20 +517,11 @@ impl SstIndex {
     SstIndexRef::decode_checked_with_limit(raw, max_entries, max_bytes)?.to_owned_index()
   }
 
-  /// Binary-searches for the unique block whose `[first_key, last_key]` covers `target`.
-  pub fn find_block(&self, target: &[u8]) -> Option<&IndexEntry> {
+  /// Binary-searches for the first block handle whose `sep_key >= target`.
+  pub fn find_handle(&self, target: &[u8]) -> Option<BlockHandle> {
     let idx = self
       .entry_li
-      .binary_search_by(|entry| {
-        if target < entry.first_key.as_slice() {
-          Ordering::Greater
-        } else if target > entry.last_key.as_slice() {
-          Ordering::Less
-        } else {
-          Ordering::Equal
-        }
-      })
-      .ok()?;
-    self.entry_li.get(idx)
+      .partition_point(|entry| entry.sep_key.as_slice() < target);
+    self.entry_li.get(idx).map(|entry| entry.handle)
   }
 }

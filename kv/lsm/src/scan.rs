@@ -11,17 +11,18 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, SstFilterRef, SstIndexRef, SstMeta};
+use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
+use ihash::hash64;
 use ordkey::prefix_end;
 
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::parse_key,
+  keys::sst_obj_key,
   memtable::MemRangeIter,
-  read::{BlockReq, BlockSlice},
+  read::{BlockReq, BlockSlice, decode_filter_slice, decode_index_slice},
   replay::MemTable,
 };
 
@@ -68,6 +69,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         start,
         end,
         None,
+        None,
         ScanOpts {
           reverse,
           limit,
@@ -85,7 +87,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     end: &[u8],
     opts: ScanOpts,
   ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.scan_inner(start, end, None, opts).await
+    self.scan_inner(start, end, None, None, opts).await
   }
 
   /// Bounded forward or reverse prefix scan using explicit `prefix_end` upper bounds.
@@ -107,9 +109,32 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       data_cache_hint: CacheHint::Normal,
     };
     match prefix_end(prefix) {
-      Some(end) => self.scan_inner(prefix, &end, prefix_hint, opts).await,
-      None => self.scan_inner(prefix, &[], prefix_hint, opts).await,
+      Some(end) => self.scan_inner(prefix, &end, prefix_hint, None, opts).await,
+      None => self.scan_inner(prefix, &[], prefix_hint, None, opts).await,
     }
+  }
+
+  /// Point-filtered forward lookup returning the first live `(key, val)` in `[seek_start, range_end)`.
+  ///
+  /// Uses SST point filters hashed on `prefix` (`key_split` domain) plus binary-searched index
+  /// lookups so negative SSTs are pruned in O(log C) without index/data block reads.
+  pub async fn get_latest_by_prefix(
+    &self,
+    prefix: &[u8],
+    seek_start: &[u8],
+    range_end: &[u8],
+  ) -> LsmResult<Option<(Vec<u8>, Vec<u8>)>> {
+    let opts = ScanOpts {
+      reverse: false,
+      limit: 1,
+      prefetch_blocks: 0,
+      data_cache_hint: CacheHint::Normal,
+    };
+    let point_prefix = (!prefix.is_empty()).then(|| (prefix, hash64(prefix)));
+    let rows = self
+      .scan_inner(seek_start, range_end, None, point_prefix, opts)
+      .await?;
+    Ok(rows.into_iter().next())
   }
 
   async fn scan_inner(
@@ -117,6 +142,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     start: &[u8],
     end: &[u8],
     prefix_hint: Option<&[u8]>,
+    point_prefix: Option<(&[u8], u64)>,
     opts: ScanOpts,
   ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
     if !end.is_empty() && start > end {
@@ -194,10 +220,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         sst_streams.push(SstStream::new(
           self,
           meta,
-          eff_start,
-          eff_end,
-          prefix_hint,
-          opts,
+          StreamQuery {
+            start: eff_start,
+            end: eff_end,
+            prefix_hint,
+            point_prefix,
+            opts,
+          },
         ));
         heap.push(StreamHeapItem {
           key: init_key,
@@ -406,32 +435,36 @@ enum SstCursorState<'a, C: BlockCache> {
   Exhausted,
 }
 
+#[derive(Clone, Copy)]
+struct StreamQuery<'a> {
+  start: &'a [u8],
+  end: &'a [u8],
+  prefix_hint: Option<&'a [u8]>,
+  point_prefix: Option<(&'a [u8], u64)>,
+  opts: ScanOpts,
+}
+
 struct SstStream<'a, O: ObjStore, D, C: BlockCache> {
   engine: &'a LsmEngine<O, D, C>,
   meta: &'a SstMeta,
   start: &'a [u8],
   end: &'a [u8],
   prefix_hint: Option<&'a [u8]>,
+  point_prefix: Option<(&'a [u8], u64)>,
   opts: ScanOpts,
   state: SstCursorState<'a, C>,
 }
 
 impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
-  fn new(
-    engine: &'a LsmEngine<O, D, C>,
-    meta: &'a SstMeta,
-    start: &'a [u8],
-    end: &'a [u8],
-    prefix_hint: Option<&'a [u8]>,
-    opts: ScanOpts,
-  ) -> Self {
+  fn new(engine: &'a LsmEngine<O, D, C>, meta: &'a SstMeta, query: StreamQuery<'a>) -> Self {
     Self {
       engine,
       meta,
-      start,
-      end,
-      prefix_hint,
-      opts,
+      start: query.start,
+      end: query.end,
+      prefix_hint: query.prefix_hint,
+      point_prefix: query.point_prefix,
+      opts: query.opts,
       state: SstCursorState::Unopened,
     }
   }
@@ -547,7 +580,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
   }
 
   async fn open_stream(&mut self) -> LsmResult<()> {
-    let obj_key = parse_key(&self.meta.obj_key)?;
+    let obj_key = sst_obj_key(self.engine.shard_id(), self.meta)?;
     let footer = self.engine.fetch_footer(&obj_key, self.meta).await?;
     let filter_raw = self
       .engine
@@ -559,7 +592,13 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         BlockKind::Filter,
       )
       .await?;
-    let filter = SstFilterRef::decode(&filter_raw)?;
+    let filter = decode_filter_slice(&filter_raw)?;
+    if let Some((pfx, pfx_hash)) = self.point_prefix
+      && !filter.may_contain_prefix_hash(pfx, self.end, pfx_hash)
+    {
+      self.state = SstCursorState::Exhausted;
+      return Ok(());
+    }
     if let Some(prefix) = self.prefix_hint
       && !filter.may_contain_prefix(prefix)
     {
@@ -587,25 +626,62 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         BlockKind::Index,
       )
       .await?;
-    let index = SstIndexRef::decode_checked(&index_raw)?;
-    let (block_start, block_end) = find_block_bounds(&index, self.start, self.end);
-    if block_start >= block_end {
+    let mut part_handles = Vec::new();
+    let mut flat_blocks = Vec::new();
+    let is_partitioned = {
+      let index = decode_index_slice(&index_raw)?;
+      if index.is_partitioned() {
+        collect_leaf_entries(&index, self.start, self.end, &mut part_handles)?;
+        true
+      } else {
+        collect_leaf_entries(&index, self.start, self.end, &mut flat_blocks)?;
+        false
+      }
+    };
+
+    let leaf_entries = if is_partitioned {
+      let mut out = Vec::new();
+      for (part_handle, _, _) in part_handles {
+        let part_raw = self
+          .engine
+          .fetch_block(
+            &obj_key,
+            self.meta.sst_id,
+            part_handle.off,
+            part_handle.len,
+            BlockKind::Index,
+          )
+          .await?;
+        let part_idx = decode_index_slice(&part_raw)?;
+        collect_leaf_entries(&part_idx, self.start, self.end, &mut out)?;
+      }
+      out
+    } else {
+      flat_blocks
+    };
+
+    if leaf_entries.is_empty() {
       self.state = SstCursorState::Exhausted;
       return Ok(());
     }
 
-    let mut blocks = Vec::with_capacity(block_end - block_start);
+    let mut blocks = Vec::with_capacity(leaf_entries.len());
     if self.opts.reverse {
-      for idx in (block_start..block_end).rev() {
-        if let Some(e) = index.get(idx) {
-          blocks.push((e.handle, e.last_key.to_vec()));
-        }
+      for (handle, _, sep_key) in leaf_entries.into_iter().rev() {
+        blocks.push((handle, sep_key));
       }
     } else {
-      for idx in block_start..block_end {
-        if let Some(e) = index.get(idx) {
-          blocks.push((e.handle, e.first_key.to_vec()));
-        }
+      for (idx, (handle, prev_sep, _)) in leaf_entries.into_iter().enumerate() {
+        let bound_key = if idx == 0 {
+          if self.start > self.meta.min_key.as_slice() {
+            self.start.to_vec()
+          } else {
+            self.meta.min_key.clone()
+          }
+        } else {
+          prev_sep
+        };
+        blocks.push((handle, bound_key));
       }
     }
 
@@ -629,20 +705,25 @@ fn decode_filtered_block(
   reverse: bool,
 ) -> LsmResult<Vec<DecodedEntry>> {
   let block = DataBlock::decode(block_raw)?;
-  let items = block.entry_li()?;
-  let mut out = Vec::with_capacity(items.len());
-  for item in items {
-    if item.key.as_slice() < start {
-      continue;
-    }
-    if !end.is_empty() && item.key.as_slice() >= end {
+  let mut cursor = if start.is_empty() {
+    block.cursor()
+  } else {
+    block.seek(start)
+  };
+  let mut out = Vec::new();
+  while cursor.valid() {
+    let (key, kind, val) = cursor.entry()?;
+    if !end.is_empty() && key >= end {
       break;
     }
-    let val = match item.kind {
-      EntryKind::Put => Some(item.val),
+    let val = match kind {
+      EntryKind::Put => Some(val.to_vec()),
       EntryKind::Delete => None,
     };
-    out.push((item.key, val));
+    out.push((key.to_vec(), val));
+    if !cursor.advance() {
+      break;
+    }
   }
   if reverse {
     out.reverse();
@@ -674,39 +755,41 @@ async fn poll_next_prefetch<F: Future + Unpin>(
   .await
 }
 
-fn find_block_bounds(index: &SstIndexRef<'_>, start: &[u8], end: &[u8]) -> (usize, usize) {
-  let len = index.len();
-  let mut lo = 0_usize;
-  let mut hi = len;
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2;
-    let Some(entry) = index.get(mid) else {
+type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);
+
+fn collect_leaf_entries(
+  index: &SstIndexRef<'_>,
+  start: &[u8],
+  end: &[u8],
+  out: &mut Vec<LeafBlockBound>,
+) -> LsmResult<()> {
+  let mut cursor = if start.is_empty() {
+    index.cursor()
+  } else {
+    index.seek(start)
+  };
+  let mut prev_sep = out
+    .last()
+    .map(|(_, _, sep)| sep.clone())
+    .unwrap_or_else(|| start.to_vec());
+  let mut prev_ge_end = out
+    .last()
+    .is_some_and(|(_, _, sep)| !end.is_empty() && sep.as_slice() >= end);
+
+  while cursor.valid() {
+    if prev_ge_end {
       break;
-    };
-    if entry.last_key < start {
-      lo = mid + 1;
-    } else {
-      hi = mid;
+    }
+    let (sep_key, handle) = cursor.entry()?;
+    let sep_vec = sep_key.to_vec();
+    out.push((handle, prev_sep, sep_vec.clone()));
+    prev_ge_end = !end.is_empty() && sep_key >= end;
+    prev_sep = sep_vec;
+    if !cursor.advance() {
+      break;
     }
   }
-  let block_start = lo;
-  if end.is_empty() || block_start >= len {
-    return (block_start, len);
-  }
-  let mut hi_end = len;
-  let mut lo_end = block_start;
-  while lo_end < hi_end {
-    let mid = lo_end + (hi_end - lo_end) / 2;
-    let Some(entry) = index.get(mid) else {
-      break;
-    };
-    if entry.first_key < end {
-      lo_end = mid + 1;
-    } else {
-      hi_end = mid;
-    }
-  }
-  (block_start, lo_end)
+  Ok(())
 }
 
 fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {

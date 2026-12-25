@@ -3,8 +3,8 @@
 use std::{
   cell::{Cell, RefCell},
   cmp::Ordering,
-  collections::{BinaryHeap, VecDeque},
-  mem,
+  collections::BinaryHeap,
+  rc::Rc,
 };
 
 use anydb_rel_sys::{
@@ -12,9 +12,7 @@ use anydb_rel_sys::{
   schema_to_table_meta,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore};
-use anydb_spi_rel::{
-  RelErr, RelStaticTable, RelTxn, RowBatch, ShardKey, decode_static_row_with,
-};
+use anydb_spi_rel::{RelErr, RelStaticTable, RelTxn, RowBatch, ShardKey, decode_static_row_with};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, EngineId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerErr, WorkerResult};
@@ -22,7 +20,7 @@ use anydb_store::{
   DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
 };
 use hlc_clock::HlcTs;
-use ihash::HashSet;
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{TriggerErr, TriggerResult},
@@ -43,9 +41,6 @@ const ERR_CRON_EXEC_TIMEOUT: u16 = 1011;
 const ERR_BATCH_SHORT_REPLY: u16 = 1012;
 const ERR_RETRY_EXHAUSTED: u16 = 1013;
 const ERR_UNMAPPED_BASE: u16 = 2000;
-const ENQUEUE_RING_CAP: usize = 4096;
-const PENDING_EXTERNAL_CAP: usize = 256;
-const EXTERNAL_PROBE_TTL: u8 = 8;
 
 #[derive(Eq, PartialEq)]
 pub(crate) struct ReadyCandidate {
@@ -94,71 +89,68 @@ pub(crate) fn outbox_shard_probe(
     .map_err(|err| TriggerErr::Store(err.to_string().into()))
 }
 
-struct LocalEnqueueSignal {
-  seq: u64,
-  ring: VecDeque<(u64, TenantId)>,
+/// Explicit per-store shared active-tenant discovery cache for coordinating multiple
+/// outbox handles on the same core without global `thread_local!` state.
+#[derive(Clone)]
+pub struct OutboxTenantHub {
+  pub(crate) active_tenants: Rc<RefCell<HashSet<TenantId>>>,
+  pub(crate) staged_tenants: Rc<RefCell<HashSet<TenantId>>>,
+  pub(crate) discovered_once: Rc<Cell<bool>>,
+  pub(crate) discovered_epoch: Rc<Cell<u64>>,
+  pub(crate) needs_rescan: Rc<Cell<bool>>,
 }
 
-thread_local! {
-  static LOCAL_ENQUEUE_SIGNAL: RefCell<LocalEnqueueSignal> = const {
-    RefCell::new(LocalEnqueueSignal {
-      seq: 0,
-      ring: VecDeque::new(),
-    })
-  };
+impl Default for OutboxTenantHub {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
-pub(crate) fn local_enqueue_seq() -> u64 {
-  LOCAL_ENQUEUE_SIGNAL.with(|sig| sig.borrow().seq)
-}
-
-pub(crate) fn publish_local_enqueued_tenant(tenant_id: TenantId) {
-  LOCAL_ENQUEUE_SIGNAL.with(|sig| {
-    let mut sig = sig.borrow_mut();
-    sig.seq = sig.seq.saturating_add(1);
-    let seq = sig.seq;
-    if sig.ring.len() >= ENQUEUE_RING_CAP {
-      let _ = sig.ring.pop_front();
+impl OutboxTenantHub {
+  /// Creates an isolated per-store active-tenant discovery cache.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      active_tenants: Rc::new(RefCell::new(HashSet::new())),
+      staged_tenants: Rc::new(RefCell::new(HashSet::new())),
+      discovered_once: Rc::new(Cell::new(false)),
+      discovered_epoch: Rc::new(Cell::new(0)),
+      needs_rescan: Rc::new(Cell::new(false)),
     }
-    sig.ring.push_back((seq, tenant_id));
-  });
+  }
+
+  /// Registers a tenant whose outbox transaction has committed on the underlying store.
+  pub fn notify_tenant_committed(&self, tenant_id: TenantId) {
+    self.staged_tenants.borrow_mut().remove(&tenant_id);
+    self.active_tenants.borrow_mut().insert(tenant_id);
+  }
+
+  /// Registers multiple tenants whose outbox transactions have committed on the underlying store.
+  pub fn notify_tenants_committed(&self, tenant_li: &[TenantId]) {
+    let mut staged = self.staged_tenants.borrow_mut();
+    let mut active = self.active_tenants.borrow_mut();
+    for &tid in tenant_li {
+      staged.remove(&tid);
+      active.insert(tid);
+    }
+  }
+
+  /// Clears cached discovery state and schedules a full active-shard rescan on next probe.
+  pub fn refresh(&self) {
+    self.active_tenants.borrow_mut().clear();
+    self.staged_tenants.borrow_mut().clear();
+    self.discovered_once.set(false);
+    self.needs_rescan.set(true);
+  }
+
+  /// Returns whether `tenant_id` is currently registered in the authoritative committed cache.
+  #[must_use]
+  pub fn is_tenant_cached(&self, tenant_id: TenantId) -> bool {
+    self.active_tenants.borrow().contains(&tenant_id)
+  }
 }
 
-enum LocalEnqueueDelta {
-  UpToDate,
-  Candidates {
-    head_seq: u64,
-    tenant_li: Vec<TenantId>,
-  },
-  Overflowed,
-}
-
-fn collect_local_enqueued_tenants(since_seq: u64) -> LocalEnqueueDelta {
-  LOCAL_ENQUEUE_SIGNAL.with(|sig| {
-    let sig = sig.borrow();
-    if sig.seq == since_seq {
-      return LocalEnqueueDelta::UpToDate;
-    }
-    let Some(&(oldest_seq, _)) = sig.ring.front() else {
-      return LocalEnqueueDelta::Overflowed;
-    };
-    if oldest_seq > since_seq.saturating_add(1) {
-      return LocalEnqueueDelta::Overflowed;
-    }
-    let mut tenant_li = Vec::new();
-    for &(seq, tid) in &sig.ring {
-      if seq > since_seq {
-        tenant_li.push(tid);
-      }
-    }
-    LocalEnqueueDelta::Candidates {
-      head_seq: sig.seq,
-      tenant_li,
-    }
-  })
-}
-
-async fn tenant_has_outbox_rows<S: KvStore>(
+pub(crate) async fn tenant_has_outbox_rows<S: KvStore>(
   store: &S,
   target_table: TableId,
   tenant_id: TenantId,
@@ -174,81 +166,37 @@ async fn tenant_has_outbox_rows<S: KvStore>(
   Ok(!pair_li.is_empty())
 }
 
-pub(crate) async fn sync_local_enqueued_tenants<S: KvStore>(
+pub(crate) async fn promote_staged_tenants<S: KvStore>(
   store: &S,
   target_table: TableId,
-  active_tenants: &RefCell<HashSet<TenantId>>,
-  pending_external: &RefCell<Vec<(TenantId, u8)>>,
-  seen_enqueue_seq: &Cell<u64>,
-) -> TriggerResult<bool> {
-  match collect_local_enqueued_tenants(seen_enqueue_seq.get()) {
-    LocalEnqueueDelta::UpToDate => {}
-    LocalEnqueueDelta::Overflowed => return Ok(false),
-    LocalEnqueueDelta::Candidates {
-      head_seq,
-      tenant_li,
-    } => {
-      {
-        let active = active_tenants.borrow();
-        let mut pending = pending_external.borrow_mut();
-        for tid in tenant_li {
-          if !active.contains(&tid) && !pending.iter().any(|&(p, _)| p == tid) {
-            if pending.len() >= PENDING_EXTERNAL_CAP {
-              let _ = pending.remove(0);
-            }
-            pending.push((tid, EXTERNAL_PROBE_TTL));
-          }
-        }
-      }
-      seen_enqueue_seq.set(head_seq);
+  hub: &OutboxTenantHub,
+) -> TriggerResult<()> {
+  let staged: Vec<TenantId> = {
+    let mut set = hub.staged_tenants.borrow_mut();
+    if set.is_empty() {
+      return Ok(());
     }
-  }
-  let to_probe = {
-    let mut pending = pending_external.borrow_mut();
-    if pending.is_empty() {
-      return Ok(true);
-    }
-    mem::take(&mut *pending)
+    set.drain().collect()
   };
-  let mut requeue = Vec::new();
-  for (idx, &(tid, ttl)) in to_probe.iter().enumerate() {
-    if active_tenants.borrow().contains(&tid) {
+  for (idx, &tid) in staged.iter().enumerate() {
+    if hub.active_tenants.borrow().contains(&tid) {
       continue;
     }
     match tenant_has_outbox_rows(store, target_table, tid).await {
       Ok(true) => {
-        active_tenants.borrow_mut().insert(tid);
+        hub.active_tenants.borrow_mut().insert(tid);
       }
-      Ok(false) => {
-        if ttl > 1 {
-          requeue.push((tid, ttl - 1));
-        }
-      }
+      Ok(false) => {}
       Err(err) => {
-        let mut pending = pending_external.borrow_mut();
-        requeue.extend_from_slice(&to_probe[idx..]);
-        requeue.append(&mut *pending);
-        if requeue.len() > PENDING_EXTERNAL_CAP {
-          let drop_cnt = requeue.len() - PENDING_EXTERNAL_CAP;
-          requeue.drain(..drop_cnt);
+        let mut set = hub.staged_tenants.borrow_mut();
+        for &rem in &staged[idx..] {
+          set.insert(rem);
         }
-        *pending = requeue;
         return Err(err);
       }
     }
   }
-  if !requeue.is_empty() {
-    let mut pending = pending_external.borrow_mut();
-    for item in requeue {
-      if !pending.iter().any(|&(p, _)| p == item.0) {
-        if pending.len() >= PENDING_EXTERNAL_CAP {
-          let _ = pending.remove(0);
-        }
-        pending.push(item);
-      }
-    }
-  }
-  Ok(true)
+  Ok(())
 }
 
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
