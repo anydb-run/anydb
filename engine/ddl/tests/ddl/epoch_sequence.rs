@@ -153,7 +153,7 @@ fn barrier_waits_for_database_b_commit_ts_despite_high_version_database_a() -> T
     let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
     let blocked = executor.schema_barrier(fence, short, &abort).await;
     assert!(
-      matches!(blocked, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      matches!(blocked, Err(DdlError::Timeout(TimeoutKind::Statement))),
       "a high version of database A must never release database B's barrier, got {blocked:?}"
     );
     // Reporting the applied control timestamp releases it immediately.

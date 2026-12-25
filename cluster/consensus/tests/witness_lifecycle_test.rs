@@ -5,6 +5,7 @@
 mod mem_node;
 
 use std::{
+  collections::BTreeSet,
   net::{IpAddr, Ipv4Addr, SocketAddr},
   rc::Rc,
   time::{Duration, Instant},
@@ -304,18 +305,26 @@ async fn if52_bounded_persist_budget_under_concurrent_cancellations_and_failure(
   assert!(node.tick_now() > 0, "same-core timer must keep advancing");
 
   log.resume_persist();
+  let mut seen_slots = BTreeSet::new();
   for (i, h) in handles {
     let res = h.await;
     if i % 2 == 1 {
-      let (_key, slot) = res
+      let (key, slot) = res
         .unwrap()
         .unwrap_or_else(|err| panic!("non-cancelled proposal {i} must reach terminal Ok: {err:?}"));
+      assert!(key.seq >= 1, "proposal key sequence must be >= 1: {key:?}");
       assert!(
-        slot >= Slot::new(1),
-        "committed slot must be non-zero: {slot:?}"
+        slot < Slot(500),
+        "committed slot out of 500-proposal range: {slot:?}"
+      );
+      assert!(
+        seen_slots.insert(slot),
+        "duplicate slot assigned under cancellation: {slot:?}"
       );
     }
   }
+  assert_eq!(seen_slots.len(), 500);
+  assert_eq!(node.committed_slot(), Some(Slot(499)));
   let after = node.stats();
   assert_eq!(after.leased_persist_permits, 0);
   assert_eq!(after.pending_persist_jobs, 0);

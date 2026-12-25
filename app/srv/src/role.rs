@@ -5,7 +5,6 @@ use std::{
   fs,
   net::SocketAddr,
   path::{Path, PathBuf},
-  sync::Arc,
 };
 
 use anydb_spi_type::EngineId;
@@ -192,7 +191,7 @@ impl CompiledRoleMask {
 /// Preloaded immutable raw-device path probe cache populated on the boot thread.
 #[derive(Debug, Clone, Default)]
 pub struct RawDevCache {
-  entry_li: Arc<HashMap<PathBuf, bool>>,
+  entry_li: HashMap<PathBuf, bool>,
 }
 
 impl RawDevCache {
@@ -212,9 +211,7 @@ impl RawDevCache {
       }
       entry_li.insert(nvme.path.clone(), probe_raw_dev_sync(&nvme.path));
     }
-    Self {
-      entry_li: Arc::new(entry_li),
-    }
+    Self { entry_li }
   }
 
   /// Returns whether `path` is a `/dev/` node or preloaded raw block image without issuing
@@ -537,7 +534,15 @@ pub fn validate_node_roles(
       "role-kv requires either local role-obj or remote obj_peer_li endpoints",
     )));
   }
-  if roles.s3 && cfg.node.s3_listen.is_none() {
+  if roles.s3
+    && cfg.node.s3_listen.is_none()
+    && cfg
+      .dir_services
+      .s3
+      .as_ref()
+      .and_then(|s3| s3.listen)
+      .is_none()
+  {
     return Err(Error::Invalid(String::from(
       "role-s3 requires s3_listen address",
     )));

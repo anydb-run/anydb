@@ -88,7 +88,7 @@ pub use crate::{
   memctx::{MemStat, clear_db_mem, clear_scope_mem, mem_stat},
   oid_map::{Oid, OidMap},
   scope::{AbiScope, AbiScopeGuard},
-  spi_shim::spi_col_type,
+  spi_shim::{datum_to_spi_text, spi_col_type},
 };
 
 /// Clears all thread-local C-ABI state (GUCs, fmgr OIDs, memory contexts, pending errors) for `scope`.

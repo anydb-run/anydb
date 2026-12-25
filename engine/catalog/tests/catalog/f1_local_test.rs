@@ -40,7 +40,7 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
   // No heartbeat yet: the local proof is invalid.
   assert!(matches!(
     validator.check(&fence(0), 10),
-    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id
+    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id.get()
   ));
 
   let lease = NodeLease {
@@ -74,7 +74,7 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
     validator.check(&fence(6), 10),
     Err(Error::SchemaFence {
       expected: 6,
-      actual: 6,
+      actual: 5,
       ..
     })
   ));
@@ -93,7 +93,7 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
   // The lease expiry alone invalidates the local proof.
   assert!(matches!(
     validator.check(&fence(6), 100),
-    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id
+    Err(Error::SchemaLeaseExpired { node_id: id }) if id == node_id.get()
   ));
 
   // A heartbeat of another incarnation never raises this validator.
@@ -645,7 +645,7 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
     assert_eq!(
       (held.owner_id, held.owner_kind, held.kind, held.lock_id),
       (
-        advisory_owner_raw(node_id, 11),
+        mgr1.owner_id(),
         LeaseOwnerKind::Node,
         lock_id.kind,
         lock_id.value,

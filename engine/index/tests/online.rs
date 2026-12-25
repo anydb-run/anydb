@@ -184,7 +184,10 @@ fn backfill_batch_rejects_duplicate_and_unique_conflicts() -> TestResult {
 
     let first_li = vec![KvMutation::put(b"idx-b".to_vec(), b"b".to_vec())];
     write_reorg_batch(&kv, &first_li, &plain, TimeoutBudget::empty()).await?;
-    let second_li = vec![KvMutation::put(b"idx-b".to_vec(), b"c".to_vec())];
+    let second_li = vec![KvMutation::put(
+      b"idx-b".to_vec(),
+      Handle::Int(2).encode_handle(),
+    )];
     assert!(matches!(
       write_reorg_batch(&kv, &second_li, &unique, TimeoutBudget::empty()).await,
       Err(Error::Kv(_))

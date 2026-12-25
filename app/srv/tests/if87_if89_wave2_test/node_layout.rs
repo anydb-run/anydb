@@ -11,6 +11,7 @@ use anydb_obj_server::PeerObjClient;
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::NodeId;
 use anydb_srv::{
+  error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
   server::{
     node::{boot_node_obj, core_io_ctx_cfg_for_core},
@@ -33,7 +34,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
   let role_err = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])
     .expect_err("compact without kv_peer_li/obj_peer_li must fail role validation");
   assert!(
-    matches!(&role_err, anydb_srv::Error::Invalid(msg) if msg.contains("compact")),
+    matches!(&role_err, SrvError::Invalid(msg) if msg.contains("compact")),
     "{role_err}"
   );
 
@@ -61,7 +62,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
       .err()
       .expect("compact without obj_peer_li must refuse readiness");
     assert!(
-      matches!(&obj_err, anydb_srv::Error::Invalid(msg) if msg.contains("obj_peer_li")),
+      matches!(&obj_err, SrvError::Invalid(msg) if msg.contains("obj_peer_li")),
       "{obj_err}"
     );
     assert!(
@@ -73,7 +74,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
       .err()
       .expect("compact without kv_peer_li must refuse readiness");
     assert!(
-      matches!(&kv_err, anydb_srv::Error::Invalid(msg) if msg.contains("kv_peer_li")),
+      matches!(&kv_err, SrvError::Invalid(msg) if msg.contains("kv_peer_li")),
       "{kv_err}"
     );
   });
@@ -90,7 +91,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
       .err()
       .expect("unreachable obj_peer_li must refuse readiness");
     assert!(
-      !matches!(&obj_err, anydb_srv::Error::Invalid(_)),
+      !matches!(&obj_err, SrvError::Invalid(_)),
       "unreachable obj_peer_li should surface connection error, got {obj_err}"
     );
     assert!(
@@ -102,7 +103,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
       .err()
       .expect("unreachable kv_peer_li must refuse readiness");
     assert!(
-      !matches!(&kv_err, anydb_srv::Error::Invalid(_)),
+      !matches!(&kv_err, SrvError::Invalid(_)),
       "unreachable kv_peer_li should surface connection error, got {kv_err}"
     );
   });
@@ -255,14 +256,14 @@ fn if134_cancel_server_cnt_counts_uds_once_and_caps_at_64() {
   assert_eq!(over, 65);
   let over_err = check_cancel_core_cnt(over).expect_err("65 cancel cores must exceed limit");
   assert!(
-    matches!(&over_err, anydb_srv::Error::Server(msg) if msg.contains("65 listeners")),
+    matches!(&over_err, SrvError::Server(msg) if msg.contains("65 listeners")),
     "{over_err}"
   );
   let tls_over = cancel_server_cnt(33, true, true, true);
   assert_eq!(tls_over, 67);
   let tls_err = check_cancel_core_cnt(tls_over).expect_err("67 cancel cores must exceed limit");
   assert!(
-    matches!(&tls_err, anydb_srv::Error::Server(msg) if msg.contains("67 listeners")),
+    matches!(&tls_err, SrvError::Server(msg) if msg.contains("67 listeners")),
     "{tls_err}"
   );
 }

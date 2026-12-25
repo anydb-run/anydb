@@ -149,7 +149,7 @@ fn r2l8_04_lru_eviction_table_invalidation_and_expire_leave_zero_empty_buckets()
     Err(Error::SchemaFence {
       table_id,
       expected: 7,
-      actual: 0,
+      actual: 1,
     }) if table_id == TableId::new(1)
   ));
 

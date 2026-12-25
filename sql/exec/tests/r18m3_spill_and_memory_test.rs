@@ -1,24 +1,23 @@
 #![recursion_limit = "256"]
 
+#[path = "r18m3_spill_and_memory_test/grace_anti.rs"]
 mod grace_anti;
+#[path = "r18m3_spill_and_memory_test/set_op_tail.rs"]
 mod set_op_tail;
 
 use std::{
   env, error, fs,
-  iter::once,
   path::PathBuf,
   process,
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{
-  MemLevel, MemTracker, OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget,
-};
+use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, ChunkRowsExec, DataChunk, DataRow, DistinctExec, Error, ExecContext,
-  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, Predicate, RowChunkSource,
-  RunFilterKind, ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend,
-  SpillManager, SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
+  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, RowChunkSource, RunFilterKind,
+  ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend, SpillManager,
+  SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
@@ -26,12 +25,12 @@ use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 use hio::Runtime;
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-pub(super) struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-  fn new(tag: &str) -> TestResult<Self> {
+  pub(crate) fn new(tag: &str) -> TestResult<Self> {
     let nanos = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map(|d| d.as_nanos())
@@ -41,7 +40,7 @@ impl TempDir {
     Ok(Self(path))
   }
 
-  fn spill(&self, work_mem: usize) -> SpillManager<SpillBackend> {
+  pub(crate) fn spill(&self, work_mem: usize) -> SpillManager<SpillBackend> {
     SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(&self.0)), work_mem)
   }
 }
@@ -52,7 +51,7 @@ impl Drop for TempDir {
   }
 }
 
-pub(super) fn value_exec(
+pub(crate) fn value_exec(
   schema: Vec<SqlType>,
   row_li: Vec<DataRow>,
 ) -> Box<PhysExec<ScopedMemKvStore>> {
@@ -78,7 +77,7 @@ impl RowChunkSource for OneRowChunkSource {
   }
 }
 
-pub(super) async fn collect(
+pub(crate) async fn collect(
   exec: &mut PhysExec<ScopedMemKvStore>,
   ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Error> {
@@ -298,7 +297,7 @@ fn sort_equal_keys_keep_run_order_across_passes() -> TestResult {
         .with_work_mem(1)
         .with_spill(dir.spill(1)),
     ));
-    row_li.sort_by_key(|row| match row[0] {
+    row_li.sort_by_key(|row| match &row[0] {
       OwnedDatum::Int8(key) => -key,
       other => panic!("expected Int8 key, got {other:?}"),
     });

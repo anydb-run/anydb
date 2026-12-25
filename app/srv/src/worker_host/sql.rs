@@ -123,28 +123,43 @@ fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<SqlVal> {
     OidMap::BYTEA => Ok(SqlVal::Blob(
       decode_pg_bytea_text(bytes).map_err(sql_diag_err)?,
     )),
-    _ => Ok(match from_utf8(bytes) {
-      Ok(text) => SqlVal::Text(Box::from(text)),
-      Err(_) => SqlVal::Blob(bytes.to_vec()),
-    }),
+    _ => {
+      let text = from_utf8(bytes).map_err(|_| {
+        WorkerErr::Db(format!("invalid UTF-8 in SQL column OID {}", col_oid.get()).into())
+      })?;
+      Ok(SqlVal::Text(Box::from(text)))
+    }
   }
 }
 
 fn decode_row(col_oid_li: &[Oid], row: &[Option<Vec<u8>>]) -> WorkerResult<SqlRow> {
-  row
+  if row.len() != col_oid_li.len() {
+    return Err(WorkerErr::Db(
+      format!(
+        "SQL row column count mismatch: expected {} OIDs, got {} cells",
+        col_oid_li.len(),
+        row.len()
+      )
+      .into(),
+    ));
+  }
+  col_oid_li
     .iter()
-    .enumerate()
-    .map(|(idx, cell)| {
-      let col_oid = col_oid_li
-        .get(idx)
-        .copied()
-        .unwrap_or_else(|| Oid::new(OidMap::TEXT));
-      decode_cell(col_oid, cell.as_deref())
-    })
+    .zip(row.iter())
+    .map(|(&col_oid, cell)| decode_cell(col_oid, cell.as_deref()))
     .collect()
 }
 
-fn decode_rows(col_oid_li: &[Oid], row_li: &[Vec<Option<Vec<u8>>>]) -> WorkerResult<Vec<SqlRow>> {
+/// Decodes typed SQL result rows using exact per-column `Oid` metadata.
+///
+/// # Errors
+///
+/// Returns [`WorkerErr::Db`] when any row's column count differs from `col_oid_li`
+/// or when a non-`BYTEA` cell contains invalid UTF-8 or malformed typed text.
+pub fn decode_rows(
+  col_oid_li: &[Oid],
+  row_li: &[Vec<Option<Vec<u8>>>],
+) -> WorkerResult<Vec<SqlRow>> {
   row_li
     .iter()
     .map(|row| decode_row(col_oid_li, row))

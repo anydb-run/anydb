@@ -78,7 +78,15 @@ fn multicore_reload_drains_peer_core_gate_and_cancels_on_abort() -> TestResult {
           drop(guard);
 
           let _ = done_rx.recv().await;
-          let _ = peer_reopened_tx.try_send(gate.enter().is_some());
+          let mut gate_reopened = false;
+          for _ in 0..40 {
+            if gate.enter().is_some() {
+              gate_reopened = true;
+              break;
+            }
+            sleep(Duration::from_millis(5)).await;
+          }
+          let _ = peer_reopened_tx.try_send(gate_reopened);
           stop.trigger();
           return Ok(());
         }

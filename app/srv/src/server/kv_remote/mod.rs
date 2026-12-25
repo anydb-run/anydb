@@ -260,9 +260,15 @@ pub(super) fn check_remote_fences<S: KvLocalStore + 'static>(
 ) -> KvResult<()> {
   let now_ms = remote.refresh_now()?;
   if fence_li.is_empty() {
-    let expected = item_li
+    let target = item_li
       .first()
-      .and_then(|item| remote.client.route_key(&item.key, now_ms).ok())
+      .and_then(|item| remote.client.route_key(&item.key, now_ms).ok());
+    if let Some(t) = target.as_ref()
+      && t.shard_epoch.is_none()
+    {
+      remote.client.nudge_topo_refresh(t.shard);
+    }
+    let expected = target
       .and_then(|t| t.shard_epoch)
       .unwrap_or_else(|| Epoch::new(0));
     return Err(KvErr::StaleEpoch {
@@ -287,6 +293,9 @@ pub(super) fn check_remote_fences<S: KvLocalStore + 'static>(
         .client
         .route_shard(fence.shard, now_ms)
         .map_err(|e| KvErr::Internal(e.to_string().into()))?;
+      if target.shard_epoch.is_none() {
+        remote.client.nudge_topo_refresh(target.shard);
+      }
       verify_target_fence(fence, target.owner, target.shard_epoch)?;
     }
     return Ok(());
@@ -296,6 +305,9 @@ pub(super) fn check_remote_fences<S: KvLocalStore + 'static>(
       .client
       .route_key(&item.key, now_ms)
       .map_err(|e| KvErr::Internal(e.to_string().into()))?;
+    if target.shard_epoch.is_none() {
+      remote.client.nudge_topo_refresh(target.shard);
+    }
     let Some(&fence) = fence_map.get(&target.shard) else {
       return Err(KvErr::StaleEpoch {
         expected: target.shard_epoch.unwrap_or_else(|| Epoch::new(0)),
@@ -321,6 +333,7 @@ pub(super) fn remote_shard_fence<S: KvLocalStore + 'static>(
     .route_key(key, now_ms)
     .map_err(|err| KvErr::Internal(err.to_string().into()))?;
   let Some(epoch) = target.shard_epoch else {
+    remote.client.nudge_topo_refresh(target.shard);
     return Err(KvErr::StaleEpoch {
       expected: Epoch::new(0),
       actual: Epoch::new(0),

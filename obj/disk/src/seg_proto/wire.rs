@@ -562,24 +562,16 @@ impl FrameHeader {
     Ok(())
   }
 
-  /// Parses the strongly typed `CodecKind` after decode validation.
+  /// Parses the strongly typed `CodecKind`, rejecting invalid wire tags.
   #[inline]
-  #[must_use]
-  pub fn codec_kind(&self) -> CodecKind {
-    match CodecKind::from_tag(self.codec) {
-      Some(kind) => kind,
-      None => CodecKind::Raw,
-    }
+  pub fn codec_kind(&self) -> Result<CodecKind, SegProtoErr> {
+    CodecKind::from_tag(self.codec).ok_or(SegProtoErr::InvalidField("codec"))
   }
 
-  /// Parses the strongly typed `StreamClass` after decode validation.
+  /// Parses the strongly typed `StreamClass`, rejecting invalid wire tags.
   #[inline]
-  #[must_use]
-  pub fn stream(&self) -> StreamClass {
-    match StreamClass::from_tag(self.stream_class) {
-      Some(class) => class,
-      None => StreamClass::Fresh,
-    }
+  pub fn stream(&self) -> Result<StreamClass, SegProtoErr> {
+    StreamClass::from_tag(self.stream_class).ok_or(SegProtoErr::InvalidField("stream_class"))
   }
 }
 

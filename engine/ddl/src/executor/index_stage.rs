@@ -9,7 +9,7 @@
 
 use core::marker::PhantomData;
 
-use anydb_base::{ColId, IndexId, TimeoutBudget};
+use anydb_base::{ColId, IndexId, TimeoutBudget, cold_pin};
 use anydb_catalog::{IndexKind, IndexMeta, IndexState, TableMeta};
 use anydb_spi_kv::KvStore;
 use anydb_store::TableStore;
@@ -141,51 +141,50 @@ pub(super) struct StageRun<'a, 'b, B: KvStore, G, P: SafePointPlane> {
 
 impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Runs an absent index through every forward stage.
+  #[inline(never)]
   pub(super) async fn run_from_absent<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: AbsentStage,
     run: &mut StageRun<'_, '_, B, G, P>,
   ) -> Result<CreateIndexReport> {
-    let stage = self
-      .advance_absent(stage, run.lease, run.budget, run.abort)
-      .await?;
-    self.run_from_delete_only(stage, run).await
+    let stage = cold_pin(|| self.advance_absent(stage, run.lease, run.budget, run.abort)).await?;
+    cold_pin(|| self.run_from_delete_only(stage, run)).await
   }
 
   /// Runs a delete-only index through the remaining forward stages.
+  #[inline(never)]
   pub(super) async fn run_from_delete_only<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<DeleteOnly>,
     run: &mut StageRun<'_, '_, B, G, P>,
   ) -> Result<CreateIndexReport> {
-    let stage = self
-      .advance_delete_only(stage, run.lease, run.budget, run.abort)
-      .await?;
-    self.run_from_write_only(stage, run).await
+    let stage =
+      cold_pin(|| self.advance_delete_only(stage, run.lease, run.budget, run.abort)).await?;
+    cold_pin(|| self.run_from_write_only(stage, run)).await
   }
 
   /// Runs a write-only index through the remaining forward stages.
+  #[inline(never)]
   pub(super) async fn run_from_write_only<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<WriteOnly>,
     run: &mut StageRun<'_, '_, B, G, P>,
   ) -> Result<CreateIndexReport> {
-    let stage = self
-      .advance_write_only(stage, run.lease, run.budget, run.abort)
-      .await?;
-    self.run_from_write_reorg(stage, run).await
+    let stage =
+      cold_pin(|| self.advance_write_only(stage, run.lease, run.budget, run.abort)).await?;
+    cold_pin(|| self.run_from_write_reorg(stage, run)).await
   }
 
   /// Backfills a reorg index and publishes it only after the rows are copied.
+  #[inline(never)]
   pub(super) async fn run_from_write_reorg<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<WriteReorg>,
     run: &mut StageRun<'_, '_, B, G, P>,
   ) -> Result<CreateIndexReport> {
-    let mut stage = self.backfill_write_reorg(stage, run).await?;
-    let commit_ts = self
-      .publish_backfilled(&mut stage, run.lease, run.budget, run.abort)
-      .await?;
+    let mut stage = cold_pin(|| self.backfill_write_reorg(stage, run)).await?;
+    let commit_ts =
+      cold_pin(|| self.publish_backfilled(&mut stage, run.lease, run.budget, run.abort)).await?;
     Ok(stage.into_report(commit_ts))
   }
 
@@ -240,6 +239,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Backfills every historical row before publication.
+  #[inline(never)]
   async fn backfill_write_reorg<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     mut stage: IndexBuildStage<WriteReorg>,
@@ -262,8 +262,8 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       IndexKind::BTree => {
         let projection = backfill_projection(&stage.meta, &reorg_index, &store)?;
         let spec = store.prepare_backfill(&reorg_index)?;
-        self
-          .backfill_index(
+        cold_pin(|| {
+          self.backfill_index(
             BackfillCtx {
               store: &store,
               index: &reorg_index,
@@ -274,21 +274,21 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
             run.lease,
             backfill,
           )
-          .await?
+        })
+        .await?
       }
       IndexKind::Hnsw { .. } => {
         let backfill = HnswBackfillRun {
           run: backfill,
           usage_log: run.usage_log,
         };
-        self
-          .backfill_hnsw(family, run.hnsw_target, &mut *run.job, run.lease, backfill)
+        cold_pin(|| self.backfill_hnsw(family, run.hnsw_target, &mut *run.job, run.lease, backfill))
           .await?
       }
       IndexKind::Gin { .. } => {
-        let backfilled_n = self
-          .backfill_gin(family, &mut *run.job, run.lease, backfill, &mut *run.gin)
-          .await?;
+        let backfilled_n =
+          cold_pin(|| self.backfill_gin(family, &mut *run.job, run.lease, backfill, &mut *run.gin))
+            .await?;
         (backfilled_n, 0)
       }
     };
@@ -298,6 +298,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Persists [`IndexState::Public`] once the backfill stage is complete.
+  #[inline(never)]
   async fn publish_backfilled(
     &self,
     stage: &mut IndexBuildStage<Backfilled>,
@@ -313,6 +314,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
 }
 
 /// Persists one forward transition after verifying the persisted state.
+#[inline(never)]
 async fn finish_advance<B: KvStore + Clone, W: super::LocalWatermarkSource, S, N>(
   executor: &DdlExecutor<B, W>,
   stage: IndexBuildStage<S>,

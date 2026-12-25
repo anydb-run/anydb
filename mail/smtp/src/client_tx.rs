@@ -4,7 +4,7 @@ use core::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr};
 
 use hio_cert::SharedCfg;
-use hio_trait::TcpDriver;
+use hio_trait::{AsKtlsFd, TcpDriver};
 use mime_stream::DotStuffer;
 use rustls::ClientConfig;
 
@@ -79,7 +79,10 @@ pub(crate) enum PooledOutcome {
 }
 
 /// Shared execution context passed into client wire-transaction helpers.
-pub(crate) struct TxCtx<'a, D: TcpDriver, O: SmtpOutboundSpi> {
+pub(crate) struct TxCtx<'a, D: TcpDriver, O: SmtpOutboundSpi>
+where
+  D::Sock: AsKtlsFd,
+{
   pub(crate) cfg: &'a SmtpClientCfg,
   pub(crate) outbound: &'a O,
   pub(crate) tls_cfg: &'a SharedCfg<ClientConfig>,
@@ -96,7 +99,10 @@ pub(crate) async fn deliver_on_pooled<D: TcpDriver, O: SmtpOutboundSpi>(
   ctx: &TxCtx<'_, D, O>,
   mut pooled: PooledConn<D>,
   req: &DeliveryReq<'_>,
-) -> PooledOutcome {
+) -> PooledOutcome
+where
+  D::Sock: AsKtlsFd,
+{
   pooled.conn.set_io_timeout(ctx.cfg.timeouts.rset);
   if pooled.conn.write_all(b"RSET\r\n").await.is_err() {
     return PooledOutcome::Stale;
@@ -124,7 +130,10 @@ pub(crate) async fn deliver_on_fresh<D: TcpDriver, O: SmtpOutboundSpi>(
   ctx: &TxCtx<'_, D, O>,
   mut conn: BufferedConn<D>,
   req: &DeliveryReq<'_>,
-) -> StreamAttempt {
+) -> StreamAttempt
+where
+  D::Sock: AsKtlsFd,
+{
   conn.set_io_timeout(ctx.cfg.timeouts.banner);
   let (greet_code, greet_msg) = match conn.read_reply().await {
     Ok(pair) => pair,
@@ -328,7 +337,10 @@ async fn deliver_transaction<D: TcpDriver, O: SmtpOutboundSpi>(
   caps: EhloCaps,
   delivery_cnt: u16,
   req: &DeliveryReq<'_>,
-) -> StreamAttempt {
+) -> StreamAttempt
+where
+  D::Sock: AsKtlsFd,
+{
   conn.set_io_timeout(ctx.cfg.timeouts.command);
   let total_len = req.payload.total_len();
   if let Some(limit) = caps.size_limit
@@ -504,7 +516,9 @@ async fn finish_clean_conn<D: TcpDriver, O: SmtpOutboundSpi>(
   caps: EhloCaps,
   delivery_cnt: u16,
   req: &DeliveryReq<'_>,
-) {
+) where
+  D::Sock: AsKtlsFd,
+{
   if req.allow_pool
     && ctx.cfg.max_pool_conn > 0
     && ctx.cfg.max_deliveries_per_conn > 1
@@ -556,7 +570,10 @@ fn retry_code(req: &DeliveryReq<'_>, code: u16, msg: &str, stage: FailStage) -> 
 async fn stream_dot_body<D: TcpDriver>(
   conn: &mut BufferedConn<D>,
   payload: &PreparedPayload<'_>,
-) -> Result<DotStuffer> {
+) -> Result<DotStuffer>
+where
+  D::Sock: AsKtlsFd,
+{
   let mut stuffer = DotStuffer::new();
   let mut out = Vec::with_capacity(SEND_CHUNK_BYTE + 64);
   match payload {

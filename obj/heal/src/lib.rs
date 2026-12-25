@@ -15,6 +15,4 @@ pub use balance_types::{
 };
 pub use error::{HealErr, HealResult};
 pub use heal::{BitrotHealer, HealCfg, HealDeduplicator, HealStats, WindowHealCfg, WindowHealReq};
-pub use switch::{
-  ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, StoreLocatorSwitch, SwitchCommit,
-};
+pub use switch::{LocatorSwitch, NoopLocatorSwitch, StoreLocatorSwitch, SwitchCommit};

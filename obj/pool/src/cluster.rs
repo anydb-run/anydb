@@ -12,7 +12,7 @@ use crate::{
   catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
   error::{PoolErr, PoolResult},
   health::{DriveHealth, DriveHealthTracker, HealthCfg},
-  stats::KeyLock,
+  stats::{KeyLock, StatsDelta},
   types::{
     ClusterCfg, ErasureSetCfg, ExpandTicket, POOL_ALG_EC_SIMD, PoolCfg, PoolCodec, PoolState,
     PoolStorageStats, validate_pool_profile,
@@ -50,10 +50,13 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
   pub(crate) codec: RefCell<Option<LocalTierCodec>>,
   pub(crate) write_cursor: u64,
-  pub(crate) next_ver: u64,
+  pub(crate) node_epoch: u64,
+  pub(crate) local_seq: u64,
+  pub(crate) max_allocated_ver: u64,
   pub(crate) storage_stats: PoolStorageStats,
   pub(crate) pack_raw_needle_bytes: u64,
   pub(crate) pack_dead_reported_bytes: u64,
+  pub(crate) stats_delta: StatsDelta,
   pub(crate) aux_dirty: bool,
   pub(crate) stats_dirty_ops: u32,
   pub(crate) key_locks: KeyLock,
@@ -79,10 +82,13 @@ impl<B, M> PoolCluster<B, M> {
         health_map: HashMap::new(),
         codec: RefCell::new(None),
         write_cursor: 0,
-        next_ver: 1,
+        node_epoch: 0,
+        local_seq: 1,
+        max_allocated_ver: 0,
         storage_stats: PoolStorageStats::default(),
         pack_raw_needle_bytes: 0,
         pack_dead_reported_bytes: 0,
+        stats_delta: StatsDelta::default(),
         aux_dirty: false,
         stats_dirty_ops: 0,
         key_locks: KeyLock::default(),
@@ -400,43 +406,9 @@ impl<B, M> PoolCluster<B, M> {
   where
     B: Clone,
   {
-    let mut st = self.state.borrow_mut();
-    let hcfg = st.cfg.health;
-    let drives: Vec<RawDriveRow<B>> = st.pool_li[pool_idx].set_li[set_idx]
-      .drive_li
-      .iter()
-      .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))
-      .collect();
-    let mut online_cnt = 0_usize;
-    let mut active_cnt = 0_usize;
-    let mut out = Vec::with_capacity(drives.len());
-    let mut skipped_idx = Vec::new();
-    for (idx, (ep, online, store)) in drives.iter().enumerate() {
-      if !*online {
-        out.push((ep.clone(), None));
-        continue;
-      }
-      online_cnt += 1;
-      let skip = st
-        .health_map
-        .entry(ep.clone())
-        .or_default()
-        .should_skip(now, &hcfg);
-      if skip {
-        skipped_idx.push(idx);
-        out.push((ep.clone(), None));
-      } else {
-        active_cnt += 1;
-        out.push((ep.clone(), Some(store.clone())));
-      }
-    }
-    // Include online CircuitOpen drives when skipping them would starve write quorum.
-    if active_cnt < min_needed && online_cnt >= min_needed {
-      for idx in skipped_idx {
-        out[idx].1 = Some(drives[idx].2.clone());
-      }
-    }
-    out
+    self
+      .snapshot_drives_for_read(pool_idx, set_idx, now, min_needed)
+      .0
   }
 }
 
@@ -641,53 +613,62 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cfg: ClusterCfg,
     initial_pools: Vec<PoolCfg<B>>,
   ) -> PoolResult<Self> {
-    let cluster = Self::with_meta_store(meta_store.clone(), cfg);
-    if let Some(persisted) = load_persisted_topo(&meta_store).await? {
-      let mut local_map: HashMap<PoolId, PoolCfg<B>> = HashMap::with_capacity(initial_pools.len());
-      for p in initial_pools {
-        let pid = p.pool_id;
-        if local_map.insert(pid, p).is_some() {
-          return Err(PoolErr::DuplicatePool(pid));
-        }
-      }
-      for pmeta in &persisted.pools {
-        if let Some(local) = local_map.get(&pmeta.pool_id) {
-          validate_persisted_pool_topology(pmeta, local)?;
-        }
-      }
-      {
-        let mut st = cluster.state.borrow_mut();
-        st.cluster_gen = persisted.cluster_gen;
-        st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
-        for pmeta in persisted.pools {
-          if let Some(mut local) = local_map.remove(&pmeta.pool_id) {
-            local.weight = pmeta.weight;
-            local.tier = pmeta.tier;
-            attach_pool(&mut st, local, pmeta.state)?;
+    for _ in 0..8 {
+      let cluster = Self::with_meta_store(meta_store.clone(), cfg);
+      if let Some(persisted) = load_persisted_topo(&meta_store).await? {
+        let mut local_map: HashMap<PoolId, PoolCfg<B>> =
+          HashMap::with_capacity(initial_pools.len());
+        for p in initial_pools {
+          let pid = p.pool_id;
+          if local_map.insert(pid, p).is_some() {
+            return Err(PoolErr::DuplicatePool(pid));
           }
         }
-        // Attach any newly declared local pools only after validating persisted ones.
-        for (_, extra) in local_map {
-          attach_pool(&mut st, extra, PoolState::Active)?;
+        for pmeta in &persisted.pools {
+          if let Some(local) = local_map.get(&pmeta.pool_id) {
+            validate_persisted_pool_topology(pmeta, local)?;
+          }
+        }
+        {
+          let mut st = cluster.state.borrow_mut();
+          st.cluster_gen = persisted.cluster_gen;
+          st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
+          for pmeta in persisted.pools {
+            if let Some(mut local) = local_map.remove(&pmeta.pool_id) {
+              local.weight = pmeta.weight;
+              local.tier = pmeta.tier;
+              attach_pool(&mut st, local, pmeta.state)?;
+            }
+          }
+          // Attach any newly declared local pools only after validating persisted ones.
+          for (_, extra) in local_map {
+            attach_pool(&mut st, extra, PoolState::Active)?;
+          }
+        }
+        cluster.recover_open_state().await?;
+        return Ok(cluster);
+      }
+
+      if !initial_pools.is_empty() {
+        let topo = {
+          let mut st = cluster.state.borrow_mut();
+          for p in initial_pools.iter().cloned() {
+            attach_pool(&mut st, p, PoolState::Active)?;
+          }
+          st.cluster_gen = 1;
+          snapshot_topology_from(&st, 1)
+        };
+        if let Err(err) = persist_topo_cas(&meta_store, &topo).await {
+          if matches!(err, PoolErr::StaleTicket) {
+            continue;
+          }
+          return Err(err);
         }
       }
-      cluster.recover_open_state(true).await?;
+      cluster.recover_open_state().await?;
       return Ok(cluster);
     }
-
-    if !initial_pools.is_empty() {
-      let topo = {
-        let mut st = cluster.state.borrow_mut();
-        for p in initial_pools {
-          attach_pool(&mut st, p, PoolState::Active)?;
-        }
-        st.cluster_gen = 1;
-        snapshot_topology_from(&st, 1)
-      };
-      persist_topo_cas(&meta_store, &topo).await?;
-    }
-    cluster.recover_open_state(false).await?;
-    Ok(cluster)
+    Err(PoolErr::StaleTicket)
   }
 
   /// Persists a preflighted expansion atomically using compare-and-swap on `cluster_gen`.

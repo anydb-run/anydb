@@ -37,9 +37,15 @@ fn service_config_loads_dns_mail_and_local_send_gate() {
   #[cfg(feature = "mail_send")]
   fs::write(
     dir.join("mail.nt"),
-    "hostname: mx1.example.test\nports: 2525\n",
+    "hostname: mx1.example.test\nports: 2525\nbucket_resource_id: 7\n",
   )
   .expect("mail.nt");
+  #[cfg(any(feature = "dns", feature = "mail_send"))]
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
+  )
+  .expect("dkim.nt");
   let cfg = PreloadedServices::load(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))
     .expect("load config");
   assert!(!cfg.is_empty());
@@ -189,6 +195,7 @@ fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
       let mail_cfg = MailServerConfig {
         hostname: String::from("mx.reuseport.example"),
         port_li: vec![port],
+        bucket_resource_id: Some(1),
         ..MailServerConfig::default()
       };
       let handle_li = spawn_mail_listeners_with_gate(
@@ -197,6 +204,7 @@ fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
         &stop,
         mail_cfg,
         None,
+        anydb_mail_core::DkimKeyring::with_key(1, [0x11_u8; 32]),
       )
       .expect("reuseport smtp bind");
       assert_eq!(handle_li.len(), 1);
@@ -218,7 +226,7 @@ fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
 fn dns_listener_rejects_unqualified_address_without_implicit_port_fallback() {
   use anydb_dns_server::DnsServerConfig;
   use anydb_net::Shutdown;
-  use anydb_srv::service::spawn_dns_listeners;
+  use anydb_srv::{error::Error as SrvError, service::spawn_dns_listeners};
   use hio::Runtime;
 
   Runtime::new().expect("rt").block_on(async {
@@ -233,7 +241,7 @@ fn dns_listener_rejects_unqualified_address_without_implicit_port_fallback() {
       .expect("bare host without port must fail instead of falling back");
     assert!(matches!(
       err,
-      anydb_srv::error::Error::Invalid(ref msg) if msg.contains("invalid dns listen address")
+      SrvError::Invalid(ref msg) if msg.contains("invalid dns listen address")
     ));
   });
 }
@@ -329,9 +337,17 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
     let mail_cfg = MailServerConfig {
       hostname: String::from("mx.multi.example"),
       port_li: vec![smtp_port],
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
-    let handles = spawn_mail_listeners(kv.clone(), obj, &stop, mail_cfg).expect("spawn smtp");
+    let handles = spawn_mail_listeners(
+      kv.clone(),
+      obj,
+      &stop,
+      mail_cfg,
+      anydb_mail_core::DkimKeyring::with_key(1, [0x22_u8; 32]),
+    )
+    .expect("spawn smtp");
 
     let send_res = hio::spawn_blocking(move || -> Result<(), String> {
       let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
@@ -403,28 +419,37 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
 #[cfg(feature = "mail_send")]
 #[test]
 fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
+  use anydb_mail_core::DkimKeyring;
   use anydb_mail_server::MailServerConfig;
   use anydb_mock_obj::MemObjStore;
   use anydb_net::Shutdown;
-  use anydb_srv::service::spawn_mail_listeners_with_gate;
+  use anydb_srv::{error::Error as SrvError, service::spawn_mail_listeners_with_gate};
 
   hio::Runtime::new().expect("rt").block_on(async {
     let stop = Shutdown::new();
+    let keyring = DkimKeyring::with_key(1, [0x33_u8; 32]);
     for port in [465_u16, 587_u16] {
       let cfg = MailServerConfig {
         hostname: String::from("mx.submit.example"),
         port_li: vec![port],
         tls_cert_path: None,
         tls_key_path: None,
+        bucket_resource_id: Some(1),
         ..MailServerConfig::default()
       };
-      let err =
-        spawn_mail_listeners_with_gate(MemKvStore::new(), MemObjStore::new(), &stop, cfg, None)
-          .err()
-          .expect("submission port without TLS cert/key must fail before binding");
+      let err = spawn_mail_listeners_with_gate(
+        MemKvStore::new(),
+        MemObjStore::new(),
+        &stop,
+        cfg,
+        None,
+        keyring.clone(),
+      )
+      .err()
+      .expect("submission port without TLS cert/key must fail before binding");
       assert!(matches!(
         err,
-        anydb_srv::error::Error::Invalid(ref msg)
+        SrvError::Invalid(ref msg)
           if msg.contains("requires configured tls_cert_path")
       ));
     }
@@ -434,6 +459,7 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
       port_li: vec![465, 587],
       tls_cert_path: Some(String::from("/nonexistent/cert.pem")),
       tls_key_path: Some(String::from("/nonexistent/key.pem")),
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
     let err = spawn_mail_listeners_with_gate(
@@ -442,12 +468,13 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
       &stop,
       mixed_cfg,
       None,
+      keyring,
     )
     .err()
     .expect("missing PEM files must fail fast before binding");
     assert!(matches!(
       err,
-      anydb_srv::error::Error::Invalid(ref msg) if msg.contains("tls load failed")
+      SrvError::Invalid(ref msg) if msg.contains("tls load failed")
     ));
   });
 }

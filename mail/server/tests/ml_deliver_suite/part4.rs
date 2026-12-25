@@ -27,7 +27,8 @@ fn ml25_ml26_dispatch_loop_switch_source_partial_permfail_and_arf_not_spam() {
 
     let ev_log = EvLog::default();
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -235,6 +236,7 @@ Feedback-Type: not-spam\r\nOriginal-Rcpt-To: loyal@isp.example\r\nReported-Domai
     let fbl_srv =
       MailServer::try_with_parts(server.plane().clone(), MailServerConfig::default(), ev_log)
         .expect("valid test mail server")
+        .with_bucket_resource_id(1)
         .with_verifier(DnsAuthVerifier::new(MockDns {
           txt: vec![
             ("fbl1._domainkey.isp.example".to_owned(), fbl_txt),
@@ -410,7 +412,8 @@ fn ml20_dual_active_rsa_and_ed25519_dkim_material_exports_both_and_verifies_all(
       MailServerConfig::default(),
       TestNoopEmitter,
     )
-    .expect("valid test mail server");
+    .expect("valid test mail server")
+    .with_bucket_resource_id(1);
     let single_keys = server
       .outbound_dkim_key("example.com")
       .await

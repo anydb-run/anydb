@@ -49,10 +49,35 @@ impl<B: KvStore> HashJoinExec<B> {
     Ok(())
   }
 
+  fn release_spill_on_abort(&mut self) {
+    if let Some(spill) = self.spill.as_mut() {
+      spill.clear();
+    }
+    if let Some(probe_spill) = self.probe_spill.as_mut() {
+      probe_spill.clear();
+    }
+    *self.grace_state = GraceState::default();
+    self.parallel_cleanup();
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    let result = self.next_chunk_inner(ctx).await;
+    if let Err(err) = &result
+      && matches!(err, Error::Canceled | Error::Timeout(_))
+    {
+      self.release_spill_on_abort();
+    }
+    result
+  }
+
+  async fn next_chunk_inner<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Option<DataChunk>> {
+    ctx.checkpoint().await?;
     if let Some(result) = self.parallel_dispatch(ctx).await? {
       return Ok(result);
     }

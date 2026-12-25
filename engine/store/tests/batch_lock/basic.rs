@@ -168,7 +168,7 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let value_li = txn
       .batch_get_for_update(
-        &[key_1.clone(), key_1.clone(), key_2],
+        &[key_1.clone(), key_1.clone(), key_2.clone()],
         LockStrength::Update,
         LockWait::Block,
       )
@@ -232,7 +232,7 @@ fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
     let mut reader = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let value_li = reader
       .batch_get_for_update(
-        &[key_1.clone(), key_1, key_2.clone(), key_2],
+        &[key_1.clone(), key_1, key_2.clone(), key_2.clone()],
         LockStrength::Update,
         LockWait::SkipLocked,
       )

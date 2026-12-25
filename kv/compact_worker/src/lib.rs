@@ -16,8 +16,8 @@ pub use gc::{
   load_live_sst_snapshot_from_obj, sweep_discovered_scopes,
 };
 pub use runner::{
-  GcLoopCfg, LoopCfg, ScopeBatch, ScopeDiscovery, discover_scope_li, release_worker_scope_li,
-  run_worker_and_gc_loop, run_worker_loop, run_worker_loop_with,
+  GcLoopCfg, LoopCfg, ScopeBatch, ScopeDiscovery, WorkerLoopEvent, discover_scope_li,
+  release_worker_scope_li, run_worker_and_gc_loop, run_worker_loop, run_worker_loop_with,
 };
 pub use sd_reload::{DrainFut, DrainGate, DrainGuard};
 pub use sst::{

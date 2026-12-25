@@ -12,7 +12,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_mail_core::{CreateAccountReq, MailPlane};
+use anydb_mail_core::{CreateAccountReq, DkimKeyring, MailPlane};
 use anydb_mail_server::MailServerConfig;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -365,9 +365,17 @@ fn if137_real_smtp_delivery_respects_wildcard_rule_disable_refresh_and_tenant_is
     let mail_cfg = MailServerConfig {
       hostname: String::from("mx.example.test"),
       port_li: vec![smtp_port],
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
-    let handles = spawn_mail_listeners(kv.clone(), obj, &stop, mail_cfg).expect("spawn smtp");
+    let handles = spawn_mail_listeners(
+      kv.clone(),
+      obj,
+      &stop,
+      mail_cfg,
+      DkimKeyring::with_key(1, [0x66_u8; 32]),
+    )
+    .expect("spawn smtp");
 
     // Step 1: Init read failure MUST fail delivery explicitly (NOT silently treated as 0 rules!).
     fail_reads.set(true);

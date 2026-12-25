@@ -644,7 +644,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       account_id,
       message_id,
     };
-    Ok(MailMessageMetaRecord::get(&txn, &key).await?)
+    let row_res = MailMessageMetaRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Lazily populates [`MailMessageMetaRecord`] and updates `MessageRecord.thread_id` plus `mod_seq` if changed.
@@ -669,56 +671,65 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut txn = self
       .begin_for(tenant_id, MailMessageMetaRecord::TABLE)
       .await?;
-    let mut sync =
-      load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, msg.internal_date_ms).await?;
-    let prev_mod_seq = sync.last_mod_seq;
-    let thread_id = self
-      .assign_thread_and_meta_in_txn(
-        &mut txn,
-        &mut sync,
-        &ThreadAssignReq {
-          tenant_id,
-          account_id,
-          message_id,
-          attachment_cnt: msg.attachment_cnt,
-          raw_size_byte: msg.raw_size_byte,
-          raw_eml: &raw_eml,
-          parsed_mail: None,
-          rfc_message_id: &msg.rfc_message_id,
-          subject: &msg.subject,
-          internal_date_ms: msg.internal_date_ms,
-        },
-      )
-      .await?;
-    if msg.thread_id != thread_id {
-      let key = MessageRecordKey {
-        tenant_id: tenant_id.get(),
-        account_id,
-        message_id,
-      };
-      if let Some(mut fresh) = MessageRecord::get(&txn, &key).await? {
-        let mod_seq = bump_email_mod_seq(&mut sync, msg.internal_date_ms);
-        sync.thread_state_mod_seq = mod_seq;
-        fresh.thread_id = thread_id;
-        fresh.mod_seq = mod_seq;
-        let mut folder = ensure_target_folder_in_txn(
+    let stage_res: Result<()> = async {
+      let mut sync =
+        load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, msg.internal_date_ms)
+          .await?;
+      let prev_mod_seq = sync.last_mod_seq;
+      let thread_id = self
+        .assign_thread_and_meta_in_txn(
           &mut txn,
-          tenant_id,
-          account_id,
-          fresh.folder_id,
-          msg.internal_date_ms,
+          &mut sync,
+          &ThreadAssignReq {
+            tenant_id,
+            account_id,
+            message_id,
+            attachment_cnt: msg.attachment_cnt,
+            raw_size_byte: msg.raw_size_byte,
+            raw_eml: &raw_eml,
+            parsed_mail: None,
+            rfc_message_id: &msg.rfc_message_id,
+            subject: &msg.subject,
+            internal_date_ms: msg.internal_date_ms,
+          },
         )
         .await?;
-        if mod_seq > folder.highest_mod_seq {
-          folder.highest_mod_seq = mod_seq;
-          folder.updated_ms = msg.internal_date_ms;
-          MailFolderRecord::put(&mut txn, &folder).await?;
+      if msg.thread_id != thread_id {
+        let key = MessageRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id,
+          message_id,
+        };
+        if let Some(mut fresh) = MessageRecord::get(&txn, &key).await? {
+          let mod_seq = bump_email_mod_seq(&mut sync, msg.internal_date_ms);
+          sync.thread_state_mod_seq = mod_seq;
+          fresh.thread_id = thread_id;
+          fresh.mod_seq = mod_seq;
+          let mut folder = ensure_target_folder_in_txn(
+            &mut txn,
+            tenant_id,
+            account_id,
+            fresh.folder_id,
+            msg.internal_date_ms,
+          )
+          .await?;
+          if mod_seq > folder.highest_mod_seq {
+            folder.highest_mod_seq = mod_seq;
+            folder.updated_ms = msg.internal_date_ms;
+            MailFolderRecord::put(&mut txn, &folder).await?;
+          }
+          MessageRecord::put(&mut txn, &fresh).await?;
         }
-        MessageRecord::put(&mut txn, &fresh).await?;
       }
+      if sync.last_mod_seq != prev_mod_seq {
+        MailSyncStateRecord::put(&mut txn, &sync).await?;
+      }
+      Ok(())
     }
-    if sync.last_mod_seq != prev_mod_seq {
-      MailSyncStateRecord::put(&mut txn, &sync).await?;
+    .await;
+    if let Err(err) = stage_res {
+      let _ = txn.rollback().await;
+      return Err(err);
     }
     txn.commit().await?;
     self
@@ -735,34 +746,39 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     thread_id: u64,
   ) -> Result<Vec<MailThreadRecord>> {
     let txn = self.begin_for(tenant_id, MailThreadRecord::TABLE).await?;
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let key_li = [
-      Datum::Uint8(tenant_id.get()),
-      Datum::Uint8(account_id),
-      Datum::Uint8(thread_id),
-    ];
-    let handle_li = self
-      .rel
-      .lookup(
-        &txn,
-        MailThreadRecord::TABLE,
-        &shard,
-        THREAD_IDX_ID,
-        &key_li,
-      )
-      .await?;
-    let mut out = Vec::with_capacity(handle_li.len());
-    for handle in handle_li {
-      let mut decoded = MailThreadRecordKey::decode(handle.as_slice())?;
-      decoded.tenant_id = tenant_id.get();
-      if let Some(row) = MailThreadRecord::get(&txn, &decoded).await?
-        && row.account_id == account_id
-        && row.thread_id == thread_id
-      {
-        out.push(row);
+    let res: Result<Vec<MailThreadRecord>> = async {
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint8(account_id),
+        Datum::Uint8(thread_id),
+      ];
+      let handle_li = self
+        .rel
+        .lookup(
+          &txn,
+          MailThreadRecord::TABLE,
+          &shard,
+          THREAD_IDX_ID,
+          &key_li,
+        )
+        .await?;
+      let mut out = Vec::with_capacity(handle_li.len());
+      for handle in handle_li {
+        let mut decoded = MailThreadRecordKey::decode(handle.as_slice())?;
+        decoded.tenant_id = tenant_id.get();
+        if let Some(row) = MailThreadRecord::get(&txn, &decoded).await?
+          && row.account_id == account_id
+          && row.thread_id == thread_id
+        {
+          out.push(row);
+        }
       }
+      out.sort_by(|a, b| a.msg_id_norm.cmp(&b.msg_id_norm));
+      Ok(out)
     }
-    out.sort_by(|a, b| a.msg_id_norm.cmp(&b.msg_id_norm));
-    Ok(out)
+    .await;
+    let _ = txn.rollback().await;
+    res
   }
 }

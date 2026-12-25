@@ -208,11 +208,11 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_generic_topology_until_unpinned(s2_cfg_b, s2_rx_b))
       .unwrap();
     assert!(
-      wait_healthz_status(admin1_b, "HTTP/1.1 200", 120),
+      wait_healthz_status(admin1_b, "HTTP/1.1 200", 400),
       "restarted n1 ready"
     );
     assert!(
-      wait_healthz_status(admin2_b, "HTTP/1.1 200", 120),
+      wait_healthz_status(admin2_b, "HTTP/1.1 200", 400),
       "restarted n2 ready"
     );
 

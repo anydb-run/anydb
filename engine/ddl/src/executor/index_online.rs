@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, TimeoutKind, hlc_to_tso_u64};
+use anydb_base::{ColId, TimeoutKind, cold_pin, hlc_to_tso_u64};
 use anydb_catalog::{
   CatalogMutation, CatalogOp, IndexKind, IndexMeta, IndexState, SchemaDiffKind, SchemaFence,
   SchemaPublishReq, SchemaVerState, TableMeta, handle_col, obj_key, schema_publish_li,
@@ -183,7 +183,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       }
 
       txn
-        .track_ddl_table_fence(current.phys_table_id, scan_ts)
+        .track_ddl_table_fence_abortable(current.phys_table_id, scan_ts, || abort.is_aborted())
         .await
         .map_err(map_txn_store_err)?;
 
@@ -304,6 +304,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Builds one secondary index online through the forward-only phases.
+  #[inline(never)]
   pub async fn create_index<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
@@ -334,6 +335,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Builds one secondary index with a host-owned GIN builder.
+  #[inline(never)]
   pub async fn create_index_with_gin<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     meta: &TableMeta,
@@ -366,6 +368,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Every leaf partition stores its historical rows in the parent physical
   /// graph, so the caller passes the parent identity here instead of letting
   /// the executor derive it from the leaf descriptor.
+  #[inline(never)]
   pub async fn create_index_hnsw<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
@@ -394,6 +397,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
 
   /// Builds one HNSW index while collecting signed graph byte deltas for both
   /// successful and failed builds.
+  #[inline(never)]
   pub async fn create_index_hnsw_observed<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
@@ -421,6 +425,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
 
   /// Runs one online index build with an explicit GC safe-point barrier and
   /// optional HNSW physical target.
+  #[inline(never)]
   async fn create_index_inner<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     spec: CreateIndexCall<'_>,
@@ -481,8 +486,8 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       })?;
       job.state = DdlJobState::Running;
       self.queue.submit(&job, &lease, budget).await?;
-      match self
-        .run_index_job(
+      match cold_pin(|| {
+        self.run_index_job(
           IndexBuild {
             meta,
             index: &index,
@@ -497,11 +502,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           call,
           gin,
         )
-        .await
+      })
+      .await
       {
         Ok(mut report) => {
           job.state = DdlJobState::Done;
-          self.queue.archive(&job, &lease, budget).await?;
+          cold_pin(|| self.queue.archive(&job, &lease, budget)).await?;
           report.job_id = job.job_id;
           report.shard = shard;
           Ok(report)
@@ -519,14 +525,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
             budget: cleanup_budget(),
             abort: &cleanup_abort,
           };
-          if let Err(rollback) = self
-            .rollback_index(meta, index.index_id, &lease, cleanup, hnsw_target)
-            .await
+          if let Err(rollback) =
+            cold_pin(|| self.rollback_index(meta, index.index_id, &lease, cleanup, hnsw_target))
+              .await
           {
             log::warn!("index rollback failed: {rollback}");
           }
           job.state = DdlJobState::Failed;
-          if let Err(archive) = self.queue.archive(&job, &lease, cleanup_budget()).await {
+          if let Err(archive) =
+            cold_pin(|| self.queue.archive(&job, &lease, cleanup_budget())).await
+          {
             log::warn!(
               "failed DDL job {} on shard {shard} could not be archived: {archive}",
               job.job_id
@@ -537,7 +545,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       }
     }
     .await;
-    match self.queue.release_table(&lease, cleanup_budget()).await {
+    match cold_pin(|| self.queue.release_table(&lease, cleanup_budget())).await {
       Ok(()) => outcome,
       Err(release) => match outcome {
         Ok(_) => Err(release),

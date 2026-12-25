@@ -240,7 +240,11 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           actual: crc32c(key_slice),
         });
       }
-      if hdr.codec_kind() != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
+      let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+        expected: u32::from(entry.codec.tag()),
+        actual: u32::from(hdr.codec),
+      })?;
+      if hdr_codec != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
         return Err(ObjErr::Corrupt {
           expected: entry.size_byte as u32,
           actual: hdr.raw_len.get(),

@@ -1,6 +1,6 @@
 //! Calendar arithmetic, LIKE ESCAPE and variadic string/math built-ins.
 
-use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
+use anydb_base::{Datum, Error as BaseError, OwnedDatum, SqlInterval, SqlType};
 use anydb_expr::{BinaryOp, Error, ExprId, ExprNode, FuncId};
 
 use crate::{
@@ -255,13 +255,24 @@ fn non_positive_year_text_is_rejected() {
   for text in text_li {
     for to in type_li {
       let node_li = [ExprNode::Text(text), cast(0, to)];
-      assert!(
-        matches!(
-          eval(&node_li, &[], ExprId(1)),
-          Err(Error::NumericInvalid("invalid timestamp text"))
-        ),
-        "{text} must not cast to {to:?}"
-      );
+      if to.is_array() && !text.starts_with('{') {
+        assert!(
+          matches!(
+            eval(&node_li, &[], ExprId(1)),
+            Err(Error::Base(err))
+              if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
+          ),
+          "{text} must not cast to {to:?}"
+        );
+      } else {
+        assert!(
+          matches!(
+            eval(&node_li, &[], ExprId(1)),
+            Err(Error::NumericInvalid("invalid timestamp text"))
+          ),
+          "{text} must not cast to {to:?}"
+        );
+      }
     }
   }
 

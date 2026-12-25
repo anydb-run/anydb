@@ -19,18 +19,6 @@ use crate::admin::http::{DeployRx, deploy_channel};
 use crate::server::admin_uds::AdminMailInitCfg;
 #[cfg(feature = "role-compact")]
 use crate::server::node::spawn_compact_worker;
-use crate::{
-  admin::http::AdminState,
-  config::DaemonCfg,
-  error::Result,
-  role::ResolvedRoles,
-  server::{bootstrap::ListenerHandle, generic::coord::OneBoolTx, scope::ModuleScope},
-};
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::{
-  error::Error,
-  service::{self, PreloadedServices, validate_startup_for},
-};
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -40,9 +28,23 @@ use crate::{
   feature = "role-compact",
   feature = "mail_send"
 ))]
+use crate::server::{node_obj::boot_node_obj_with_cache, obj_adapter::NodeObjStore};
+#[cfg(feature = "mail_send")]
+use crate::service::admin_mail_init_from_preloaded;
 use crate::{
-  role::RawDevCache,
-  server::{node_obj::boot_node_obj_with_cache, obj_adapter::NodeObjStore},
+  admin::http::AdminState,
+  config::DaemonCfg,
+  error::Result,
+  reload::ReloadHandle,
+  role::{RawDevCache, ResolvedRoles},
+  server::{
+    admin_uds::BootGate, bootstrap::ListenerHandle, generic::coord::OneBoolTx, scope::ModuleScope,
+  },
+};
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::{
+  error::Error,
+  service::{PreloadedServices, validate_startup_for},
 };
 
 /// Validates standalone non-SQL protocol configuration when no KV backend is active.
@@ -87,7 +89,7 @@ impl ServicePreload {
 
   #[cfg(feature = "mail_send")]
   pub(super) fn admin_mail_init_cfg<O>(&self, obj: Option<O>) -> AdminMailInitCfg<O> {
-    service::admin_mail_init_from_preloaded(Some(&self.inner), obj)
+    admin_mail_init_from_preloaded(Some(&self.inner), obj)
   }
 }
 
@@ -207,6 +209,16 @@ impl ObjHandle {
   }
 }
 
+/// Parameters forwarded when awaiting core-0 KV and bootstrap readiness.
+pub(super) struct KvBootstrapArgs<'a> {
+  pub(super) cfg: &'a DaemonCfg,
+  pub(super) boot_gate: &'a BootGate,
+  pub(super) stop: &'a Shutdown,
+  pub(super) reload_handle: Option<&'a ReloadHandle>,
+  pub(super) obj: &'a ObjHandle,
+  pub(super) preloaded: &'a ServicePreload,
+}
+
 /// Parameters forwarded when spawning per-core KV-backed protocol & background services.
 pub(super) struct KvServiceArgs<'a> {
   pub(super) boot: CoreBootCtx<'a>,
@@ -233,14 +245,13 @@ pub(super) struct KvServiceArgs<'a> {
 mod kv_imp {
   use std::rc::Rc;
 
-  use anydb_net::Shutdown;
   use anydb_tenant::TenantPlane;
 
   #[cfg(feature = "worker_workerd")]
   use super::super::worker::spawn_generic_worker_loop;
   use super::{
     super::{ModuleCoreCtx, RealModuleListener},
-    AdminDeployHandle, CoreBootCtx, KvServiceArgs, ObjHandle, ServicePreload,
+    AdminDeployHandle, CoreBootCtx, KvBootstrapArgs, KvServiceArgs, ObjHandle,
   };
   #[cfg(not(feature = "mail_send"))]
   use crate::server::admin_uds::spawn_admin_uds_task;
@@ -248,12 +259,10 @@ mod kv_imp {
   use crate::server::admin_uds::spawn_admin_uds_task_with_mail;
   use crate::{
     admin::http::AdminState,
-    config::DaemonCfg,
     error::{Error, Result},
-    reload::ReloadHandle,
     role::ResolvedRoles,
     server::{
-      admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
+      admin_uds::{ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
       bootstrap::ListenerHandle,
       kv_adapter::NodeKvBackend,
       node,
@@ -361,13 +370,16 @@ mod kv_imp {
 
     pub(in crate::server::generic) async fn wait_bootstrap(
       &self,
-      cfg: &DaemonCfg,
-      boot_gate: &BootGate,
-      stop: &Shutdown,
-      reload_handle: Option<&ReloadHandle>,
-      obj: &ObjHandle,
-      preloaded: &ServicePreload,
+      args: KvBootstrapArgs<'_>,
     ) -> Result<bool> {
+      let KvBootstrapArgs {
+        cfg,
+        boot_gate,
+        stop,
+        reload_handle,
+        obj,
+        preloaded,
+      } = args;
       if let Some(kv_backend) = self.backend.as_ref() {
         let plane = Rc::new(
           TenantPlane::new(kv_backend.clone())
@@ -558,18 +570,11 @@ mod kv_imp {
   feature = "mail_send"
 )))]
 mod kv_imp {
-  use anydb_net::Shutdown;
-
-  use super::{CoreBootCtx, KvServiceArgs, ObjHandle, ServicePreload};
+  use super::{CoreBootCtx, KvBootstrapArgs, KvServiceArgs, ObjHandle};
   #[cfg(feature = "role-consensus")]
   use crate::server::{node, node_witness::WitnessRelayMesh};
   use crate::{
-    admin::http::AdminState,
-    config::DaemonCfg,
-    error::Result,
-    reload::ReloadHandle,
-    role::ResolvedRoles,
-    server::{admin_uds::BootGate, bootstrap::ListenerHandle},
+    admin::http::AdminState, error::Result, role::ResolvedRoles, server::bootstrap::ListenerHandle,
   };
 
   #[derive(Clone)]
@@ -655,13 +660,16 @@ mod kv_imp {
 
     pub(in crate::server::generic) async fn wait_bootstrap(
       &self,
-      cfg: &DaemonCfg,
-      boot_gate: &BootGate,
-      stop: &Shutdown,
-      reload_handle: Option<&ReloadHandle>,
-      obj: &ObjHandle,
-      preloaded: &ServicePreload,
+      args: KvBootstrapArgs<'_>,
     ) -> Result<bool> {
+      let KvBootstrapArgs {
+        cfg,
+        boot_gate,
+        stop,
+        reload_handle,
+        obj,
+        preloaded,
+      } = args;
       let _ = (obj, preloaded);
       boot_gate.mark_ready();
       if let Some(rh) = reload_handle {

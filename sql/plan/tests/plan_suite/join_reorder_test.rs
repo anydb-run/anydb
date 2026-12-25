@@ -74,7 +74,7 @@ fn view_scan_joins_become_hash_joins_after_reorder() -> TestResult {
         assert_eq!(join.kind, JoinKind::Inner);
         assert!(
           matches!(
-            join.on.and_then(|id| plan.expr(id)),
+            join.on.and_then(|id| plan.expr_ir().node(id)),
             Some(ExprNode::Binary {
               op: BinaryOp::Eq,
               ..

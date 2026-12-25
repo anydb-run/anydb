@@ -403,20 +403,23 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
   }
 }
 
+type RegState = Option<(u64, Vec<u8>)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpKind {
   Put(Vec<u8>),
   PutIfAbsent(Vec<u8>),
   Delete,
+  DeleteIfVer(u64),
   Get,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpRet {
-  PutOk,
+  PutOk(u64),
   AlreadyExists,
   Deleted(bool),
-  GetVal(Option<Vec<u8>>),
+  GetVal(RegState),
   Err,
 }
 
@@ -429,19 +432,27 @@ struct Event {
   ret: OpRet,
 }
 
-fn step_model(state: &Option<Vec<u8>>, kind: &OpKind, ret: &OpRet) -> Option<Option<Vec<u8>>> {
+fn step_model(state: &RegState, kind: &OpKind, ret: &OpRet) -> Option<RegState> {
   match (kind, ret) {
-    (OpKind::Put(v), OpRet::PutOk) => Some(Some(v.clone())),
-    (OpKind::PutIfAbsent(v), OpRet::PutOk) if state.is_none() => Some(Some(v.clone())),
+    (OpKind::Put(v), OpRet::PutOk(ver)) => Some(Some((*ver, v.clone()))),
+    (OpKind::PutIfAbsent(v), OpRet::PutOk(ver)) if state.is_none() => Some(Some((*ver, v.clone()))),
     (OpKind::PutIfAbsent(_), OpRet::AlreadyExists) if state.is_some() => Some(state.clone()),
     (OpKind::Delete, OpRet::Deleted(true)) if state.is_some() => Some(None),
     (OpKind::Delete, OpRet::Deleted(false)) if state.is_none() => Some(None),
+    (OpKind::DeleteIfVer(want), OpRet::Deleted(true)) => state
+      .as_ref()
+      .and_then(|(ver, _)| (*ver == *want).then_some(None)),
+    (OpKind::DeleteIfVer(want), OpRet::Deleted(false)) => {
+      state.as_ref().map_or(Some(None), |(ver, _)| {
+        (*ver != *want).then(|| state.clone())
+      })
+    }
     (OpKind::Get, OpRet::GetVal(got)) if got == state => Some(state.clone()),
     _ => None,
   }
 }
 
-fn check_linearizable_dfs(events: &[Event], used: &mut [bool], state: &Option<Vec<u8>>) -> bool {
+fn check_linearizable_dfs(events: &[Event], used: &mut [bool], state: &RegState) -> bool {
   let mut remaining = 0_usize;
   let mut min_end = u64::MAX;
   for (i, ev) in events.iter().enumerate() {
@@ -481,7 +492,7 @@ fn next_rand(seed: &mut u64) -> u64 {
 async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
   for (n, seed_init) in [(3_usize, 0xA5A5_0003_u64), (5_usize, 0x5A5A_0005_u64)] {
     let mut seed = seed_init;
-    for trial in 0..8_u32 {
+    for trial in 0..10_u32 {
       let (wal, stores) = make_fault_group(n);
       let key = ObjKey::parse("lin/reg").unwrap();
       let tick = Rc::new(Cell::new(0_u64));
@@ -499,21 +510,35 @@ async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
         let k = key.clone();
         let tick = Rc::clone(&tick);
         let events = Rc::clone(&events);
-        let op_tag = next_rand(&mut seed) % 4;
+        let op_tag = next_rand(&mut seed) % 5;
         let val = format!("t{trial}-w{worker}").into_bytes();
         handles.push(spawn_local(async move {
+          let want_ver = if op_tag == 3 {
+            match w.head(&k).await {
+              Ok(m) => m.version,
+              Err(_) => {
+                sleep(Duration::from_millis(2)).await;
+                w.head(&k).await.map_or(0, |m| m.version)
+              }
+            }
+          } else {
+            0
+          };
           let t_start = tick.get() + 1;
           tick.set(t_start);
           let (kind, ret) = match op_tag {
             0 => {
               let r = w.put(&k, &val, PutCond::overwrite()).await;
-              let ret = if r.is_ok() { OpRet::PutOk } else { OpRet::Err };
+              let ret = match r {
+                Ok(m) => OpRet::PutOk(m.version),
+                Err(_) => OpRet::Err,
+              };
               (OpKind::Put(val), ret)
             }
             1 => {
               let r = w.put(&k, &val, PutCond::if_absent()).await;
               let ret = match r {
-                Ok(_) => OpRet::PutOk,
+                Ok(m) => OpRet::PutOk(m.version),
                 Err(ObjErr::AlreadyExists) => OpRet::AlreadyExists,
                 Err(_) => OpRet::Err,
               };
@@ -527,10 +552,18 @@ async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
               };
               (OpKind::Delete, ret)
             }
+            3 => {
+              let r = w.delete_if_version(&k, want_ver).await;
+              let ret = match r {
+                Ok(b) => OpRet::Deleted(b),
+                Err(_) => OpRet::Err,
+              };
+              (OpKind::DeleteIfVer(want_ver), ret)
+            }
             _ => {
               let r = w.get(&k).await;
               let ret = match r {
-                Ok(v) => OpRet::GetVal(Some(v.data)),
+                Ok(v) => OpRet::GetVal(Some((v.meta.version, v.data))),
                 Err(ObjErr::NotFound) => OpRet::GetVal(None),
                 Err(_) => OpRet::Err,
               };

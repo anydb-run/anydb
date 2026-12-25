@@ -1,17 +1,32 @@
 //! Buffered plaintext/TLS stream wrapper supporting in-place `STARTTLS` upgrade.
 
-use core::{cell::RefCell, net::IpAddr, str, time::Duration};
+#[cfg(any(feature = "recv", feature = "send"))]
+use core::future::Future;
+use core::{
+  cell::RefCell,
+  net::{IpAddr, SocketAddr},
+  str,
+  time::Duration,
+};
 use std::rc::Rc;
 
 use hio_buf::{BufPool, PooledBuf, SizeClass, Slice, WriteRentExt};
 use hio_cert::{CertStore, Clock, SharedCfg};
 use hio_cert_trait::CertLoader;
 use hio_exec::timeout;
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_exec::{Either, select, try_spawn_local};
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_net::retry_accept;
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_sync::{AbortToken, Gate};
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_tcp::TcpListener;
 use hio_tcp::TcpStream;
 #[cfg(feature = "send")]
 use hio_tls::TlsConnector;
 use hio_tls::{TlsAcceptor, TlsStream};
-use hio_trait::{AsyncReadRent, BufResult, IoResult, TcpDriver};
+use hio_trait::{AsKtlsFd, AsyncReadRent, BufResult, IoResult, TcpDriver};
 use ihash::HashMap;
 #[cfg(feature = "send")]
 use rustls::ClientConfig;
@@ -78,14 +93,20 @@ impl Drop for ConnGuard {
 const READ_CLASS: SizeClass = SizeClass::K16;
 
 /// Active transport variant for one SMTP connection.
-pub(crate) enum SmtpStream<D: TcpDriver> {
+pub(crate) enum SmtpStream<D: TcpDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Plaintext TCP transport.
   Plain(TcpStream<D>),
   /// TLS-encrypted transport after implicit TLS or `STARTTLS`.
   Tls(TlsStream<TcpStream<D>>),
 }
 
-impl<D: TcpDriver> SmtpStream<D> {
+impl<D: TcpDriver> SmtpStream<D>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Returns whether TLS encryption is active.
   #[inline]
   pub(crate) const fn is_tls(&self) -> bool {
@@ -132,7 +153,10 @@ impl<D: TcpDriver> SmtpStream<D> {
 
 /// Buffered SMTP connection borrowing `BufPool` blocks on demand and returning
 /// them immediately once drained.
-pub(crate) struct BufferedConn<D: TcpDriver> {
+pub(crate) struct BufferedConn<D: TcpDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   io: Option<SmtpStream<D>>,
   pool: Rc<BufPool>,
   rx: Option<PooledBuf>,
@@ -143,7 +167,10 @@ pub(crate) struct BufferedConn<D: TcpDriver> {
   session_max_byte: usize,
 }
 
-impl<D: TcpDriver> BufferedConn<D> {
+impl<D: TcpDriver> BufferedConn<D>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Wraps a plaintext TCP stream without holding any resident read buffer.
   pub(crate) fn plain(tcp: TcpStream<D>, pool: Rc<BufPool>, io_timeout: Duration) -> Self {
     Self {
@@ -495,4 +522,56 @@ impl<D: TcpDriver> BufferedConn<D> {
     self.io = Some(SmtpStream::Tls(tls));
     Ok(())
   }
+}
+
+/// Retries transient listener accept errors via `hio_net::retry_accept`.
+#[cfg(any(feature = "recv", feature = "send"))]
+async fn accept_step<D: TcpDriver>(
+  listener: &TcpListener<D>,
+) -> IoResult<(TcpStream<D>, SocketAddr)> {
+  loop {
+    match listener.accept().await {
+      Ok(conn) => return Ok(conn),
+      Err(err) => retry_accept(err).await?,
+    }
+  }
+}
+
+/// Accepts connections concurrently on the local `hio_exec` scheduler until `stop` fires.
+#[cfg(any(feature = "recv", feature = "send"))]
+pub(crate) async fn run_accept_loop<D, F, Fut>(
+  listener: TcpListener<D>,
+  stop: &AbortToken,
+  mut spawn_conn: F,
+) -> Result<()>
+where
+  D: TcpDriver + 'static,
+  F: FnMut(TcpStream<D>, SocketAddr) -> Fut,
+  Fut: Future<Output = ()> + 'static,
+{
+  let gate = Rc::new(Gate::new());
+  loop {
+    match select(stop.aborted(), accept_step(&listener)).await {
+      Either::Left(()) => break,
+      Either::Right(Ok((stream, peer))) => {
+        let Ok(guard) = gate.enter_owned() else {
+          break;
+        };
+        let conn_stop = stop.clone();
+        let conn_fut = spawn_conn(stream, peer);
+        if let Err(err) = try_spawn_local(async move {
+          let _guard = guard;
+          let _ = select(conn_stop.aborted(), conn_fut).await;
+        }) {
+          return Err(SmtpError::Protocol(format!(
+            "failed to spawn SMTP connection task for {peer}: {err}"
+          )));
+        }
+      }
+      Either::Right(Err(err)) => return Err(SmtpError::Io(err)),
+    }
+  }
+  let _ = listener.close().await;
+  let _ = gate.close().await;
+  Ok(())
 }

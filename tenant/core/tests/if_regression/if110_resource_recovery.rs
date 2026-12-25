@@ -9,13 +9,13 @@ use core::{
 use std::rc::Rc;
 
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error as SpiError, ProvisionReq,
-  ProvisionRes, Result as SpiResult, RetireReq, sys_table_id,
+  CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error as SpiError,
+  ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, sys_table_id,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{
-  Error, RESOURCE_ACTIVE, RESOURCE_PROVISIONING, RESOURCE_RECOVERY_PAGE_LIMIT, ResourceArgs,
-  TenantPlane,
+  Error, RESOURCE_ACTIVE, RESOURCE_PROVISIONING, RESOURCE_RECOVERY_PAGE_LIMIT, RESOURCE_RETIRED,
+  ResourceArgs, TenantPlane,
 };
 use hio_sync::AbortSource;
 
@@ -173,14 +173,9 @@ fn if110_recover_resources_paginates_exclusively_with_bounded_queue() {
       inner_adapter.retire_calls(),
       probe.retired_order.borrow().len()
     );
-    let active_cnt = cold
-      .resources_of(tid)
-      .await
-      .expect("active")
-      .into_iter()
-      .filter(|r| r.state == RESOURCE_ACTIVE)
-      .count();
-    assert_eq!(active_cnt, expected_active_cnt);
+    let listed = cold.resources_of(tid).await.expect("active");
+    assert_eq!(listed.len(), expected_active_cnt);
+    assert!(listed.iter().all(|r| r.state == RESOURCE_ACTIVE));
     assert_eq!(
       cold.recover_resources(&hub, tid).await.expect("idempotent"),
       0
@@ -360,5 +355,212 @@ fn if110_recover_resources_stops_on_abort_or_handoff_and_resumes_idempotently() 
         .expect("replay"),
       0
     );
+  });
+}
+
+#[test]
+fn resources_of_and_get_resource_exclude_retired_and_unfinished_across_pages() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if110-retired-filter", None)
+      .await
+      .expect("t");
+    let tid = TenantId::new(t_meta.tenant_id).expect("tid");
+    plane.prepare_tenant(tid).await.expect("prep");
+
+    let adapter = HookEngineAdapter::default();
+    let hub = EngineHub::new(adapter.clone());
+    let sess = session(tid, 1, EngineId::S3);
+
+    let total = RESOURCE_RECOVERY_PAGE_LIMIT + 12;
+    let mut active_ids = Vec::new();
+    let mut explicit_retired_id = None;
+    let mut recovered_retired_id = None;
+    let mut retiring_id = None;
+    for idx in 0..total {
+      let name = format!("res-filter-{idx:04}");
+      if idx == 1 {
+        // Interrupted provisioning left in RESOURCE_RETIRING; recover_resources moves it to RESOURCE_RETIRED.
+        kv.state
+          .fail_commit_once_on_table
+          .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+        adapter.fail_next_retire(1);
+        let err = plane
+          .provision_resource(
+            &hub,
+            &ResourceArgs {
+              caller: &sess,
+              namespace: "ns",
+              engine_id: EngineId::S3,
+              name: &name,
+              config: b"cfg",
+              password: None,
+            },
+          )
+          .await
+          .expect_err("leave pending");
+        assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+        let pending = plane
+          .pending_retire_resources_of(tid)
+          .await
+          .expect("pending");
+        assert_eq!(pending.len(), 1);
+        recovered_retired_id = Some(pending[0].resource_id);
+        assert_eq!(
+          plane.recover_resources(&hub, tid).await.expect("recover"),
+          1
+        );
+      } else {
+        let rec = plane
+          .provision_resource(
+            &hub,
+            &ResourceArgs {
+              caller: &sess,
+              namespace: "ns",
+              engine_id: EngineId::S3,
+              name: &name,
+              config: b"cfg",
+              password: None,
+            },
+          )
+          .await
+          .expect("provision active");
+        if idx == 0 {
+          let retired = plane
+            .retire_resource(&hub, &sess, rec.resource_id, false)
+            .await
+            .expect("retire explicit");
+          assert_eq!(retired.state, RESOURCE_RETIRED);
+          explicit_retired_id = Some(rec.resource_id);
+        } else if idx == 2 {
+          adapter.fail_next_retire(1);
+          let err = plane
+            .retire_resource(&hub, &sess, rec.resource_id, false)
+            .await
+            .expect_err("leave retiring");
+          assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+          retiring_id = Some(rec.resource_id);
+        } else {
+          active_ids.push(rec.resource_id);
+        }
+      }
+    }
+
+    kv.state.reset_counters();
+    let listed = plane.resources_of(tid).await.expect("resources_of");
+    let listed_ids: Vec<u64> = listed.iter().map(|r| r.resource_id).collect();
+    assert_eq!(listed_ids, active_ids);
+    assert!(listed.iter().all(|r| r.state == RESOURCE_ACTIVE));
+    assert!(
+      kv.state.max_scan_limit.get() <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "resources_of used unbounded scan limit {}",
+      kv.state.max_scan_limit.get()
+    );
+    assert!(kv.state.resource_scan_cnt.get() >= 2);
+
+    assert!(
+      plane
+        .get_resource(tid, explicit_retired_id.expect("retired id"))
+        .await
+        .expect("get retired")
+        .is_none()
+    );
+    assert!(
+      plane
+        .get_resource(tid, recovered_retired_id.expect("recovered retired id"))
+        .await
+        .expect("get recovered retired")
+        .is_none()
+    );
+    assert!(
+      plane
+        .get_resource(tid, retiring_id.expect("retiring id"))
+        .await
+        .expect("get retiring")
+        .is_none()
+    );
+    assert_eq!(
+      plane
+        .get_resource(tid, active_ids[0])
+        .await
+        .expect("get active")
+        .map(|r| (r.resource_id, r.state)),
+      Some((active_ids[0], RESOURCE_ACTIVE))
+    );
+  });
+}
+
+#[test]
+fn children_of_and_disable_principal_paginate_without_unbounded_scan() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let parent_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if110-parent", None)
+      .await
+      .expect("parent");
+    let parent_tid = TenantId::new(parent_meta.tenant_id).expect("tid");
+    plane.prepare_tenant(parent_tid).await.expect("prep");
+
+    let child_total = RESOURCE_RECOVERY_PAGE_LIMIT + 10;
+    let mut expected_children = Vec::with_capacity(child_total);
+    for idx in 0..child_total {
+      let child = plane
+        .create_tenant(TenantId::ROOT, parent_tid, &format!("child-{idx:04}"), None)
+        .await
+        .expect("create child");
+      expected_children.push(TenantId::new(child.tenant_id).expect("child tid"));
+    }
+
+    kv.state.reset_counters();
+    let listed_children = plane.children_of(parent_tid).await.expect("children_of");
+    assert_eq!(listed_children, expected_children);
+    assert!(kv.state.child_scan_cnt.get() >= 2);
+    assert!(
+      kv.state.max_scan_limit.get() <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "children_of used unbounded scan limit {}",
+      kv.state.max_scan_limit.get()
+    );
+
+    let root_admin = session(parent_tid, 1, EngineId::S3);
+    let first_admin = plane
+      .create_principal(&root_admin, "admin-one", CapMask::ALL)
+      .await
+      .expect("admin one");
+    for idx in 0..RESOURCE_RECOVERY_PAGE_LIMIT {
+      let _ = plane
+        .create_principal(&root_admin, &format!("member-{idx:04}"), CapMask::EMPTY)
+        .await
+        .expect("member");
+    }
+    let second_admin = plane
+      .create_principal(&root_admin, "admin-two", CapMask::ALL)
+      .await
+      .expect("admin two");
+
+    // `create_tenant` creates no PrincipalRow #1; `first_admin` is on page 1 and `second_admin` is on page 2.
+    let second_sess = session(parent_tid, second_admin.principal_id, EngineId::S3);
+
+    kv.state.reset_counters();
+    let disabled = plane
+      .disable_principal(&second_sess, first_admin.principal_id)
+      .await
+      .expect("disable first admin with second admin on page 2");
+    assert!(!disabled.enabled);
+    assert!(
+      kv.state.max_scan_limit.get() <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "disable_principal used unbounded scan limit {}",
+      kv.state.max_scan_limit.get()
+    );
+
+    let last_err = plane
+      .disable_principal(&second_sess, second_admin.principal_id)
+      .await
+      .expect_err("cannot disable last remaining admin");
+    assert!(matches!(last_err, Error::PermissionDenied));
   });
 }

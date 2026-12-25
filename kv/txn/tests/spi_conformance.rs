@@ -57,8 +57,8 @@ async fn make_store(
 async fn lsm_kv_store_passes_spi_conformance() {
   for (tag, shard_cnt) in [("single", 1_u64), ("multi", 4_u64)] {
     let (dir, store) = make_store(tag, shard_cnt, 3).await;
-    verify_kv_store(&store).await.unwrap();
-    verify_kv_scan_into_reuse(&store).await.unwrap();
+    Box::pin(verify_kv_store(&store)).await.unwrap();
+    Box::pin(verify_kv_scan_into_reuse(&store)).await.unwrap();
     let _ = fs::remove_dir_all(&dir);
   }
 }

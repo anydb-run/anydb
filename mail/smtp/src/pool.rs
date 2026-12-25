@@ -3,7 +3,7 @@
 
 use core::{net::IpAddr, time::Duration};
 
-use hio_trait::TcpDriver;
+use hio_trait::{AsKtlsFd, TcpDriver};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{io::BufferedConn, proto::EhloCaps};
@@ -77,7 +77,10 @@ struct TlsNegKey {
 }
 
 /// Idle SMTP session retained in the per-core connection pool.
-pub(crate) struct PooledConn<D: TcpDriver> {
+pub(crate) struct PooledConn<D: TcpDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   pub(crate) conn: BufferedConn<D>,
   pub(crate) local_src_ip: Option<IpAddr>,
   pub(crate) caps: EhloCaps,
@@ -86,7 +89,10 @@ pub(crate) struct PooledConn<D: TcpDriver> {
 }
 
 /// Per-core `!Send` outbound connection pool, `EHLO` cache, and TLS negative cache.
-pub(crate) struct ClientPool<D: TcpDriver> {
+pub(crate) struct ClientPool<D: TcpDriver>
+where
+  D::Sock: AsKtlsFd,
+{
   conns: HashMap<PoolKey, Vec<PooledConn<D>>>,
   total_conns: usize,
   max_conns: usize,
@@ -96,7 +102,10 @@ pub(crate) struct ClientPool<D: TcpDriver> {
   tls_neg: HashMap<TlsNegKey, u64>,
 }
 
-impl<D: TcpDriver> ClientPool<D> {
+impl<D: TcpDriver> ClientPool<D>
+where
+  D::Sock: AsKtlsFd,
+{
   pub(crate) fn new(max_conns: usize, idle_timeout: Duration, tls_neg_ttl: Duration) -> Self {
     Self {
       conns: HashMap::new(),

@@ -2,8 +2,8 @@
 
 use anydb_base::{
   Datum, Error, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder, SqlInterval, SqlType,
-  Timestamp,
 };
+use jiff::Timestamp;
 
 fn parse(ty: SqlType, text: &str) -> SqlArray {
   SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid array text")
@@ -36,7 +36,9 @@ fn malformed_bound_and_empty_dimension_are_rejected() {
     Err(Error::InvalidText(_))
   ));
   let bounded = SqlArray::parse_pg_text(SqlType::Int4, b"[1:2]={1,2}").expect("valid bounds");
-  assert_eq!(bounded.as_ref().dim_li(), &[2]);
+  assert_eq!(bounded.as_ref().ndim(), 1);
+  assert_eq!(bounded.as_ref().dim_len(0), Some(2));
+  assert_eq!(bounded.as_ref().lbound(0), Some(1));
   assert_eq!(bounded.as_ref().get_i32(0), Some(1));
   assert_eq!(bounded.as_ref().get_i32(1), Some(2));
 }
@@ -704,22 +706,26 @@ fn year_zero_calendar_literal_is_rejected() {
       "{ty:?} {text}"
     );
   }
-  for (ty, text, want_text) in [
-    (SqlType::Date, r#"{0001-01-01}"#, "{0001-01-01}"),
-    (SqlType::Date, r#"{0001-01-01 BC}"#, r#"{"0001-01-01 BC"}"#),
+  for (ty, text, want) in [
+    (SqlType::Date, r#"{0001-01-01}"#, OwnedDatum::Date(-719_162)),
+    (
+      SqlType::Date,
+      r#"{0001-01-01 BC}"#,
+      OwnedDatum::Date(-719_528),
+    ),
     (
       SqlType::Timestamp,
       r#"{0001-01-01 00:00:00}"#,
-      r#"{"0001-01-01 00:00:00"}"#,
+      OwnedDatum::Timestamp(Timestamp::from_microsecond(-719_162 * MICRO_PER_DAY).unwrap()),
     ),
     (
       SqlType::Timestamp,
       r#"{0001-01-01 00:00:00 BC}"#,
-      r#"{"0001-01-01 00:00:00 BC"}"#,
+      OwnedDatum::Timestamp(Timestamp::from_microsecond(-719_528 * MICRO_PER_DAY).unwrap()),
     ),
   ] {
     let parsed = SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid year 1 literal");
-    assert_eq!(parsed.to_string(), want_text, "{ty:?} {text}");
+    assert_eq!(parsed.as_ref().get_owned(0), Some(want), "{ty:?} {text}");
   }
 }
 
@@ -760,8 +766,10 @@ fn xid_and_cid_array_share_uint4_storage() {
     let parsed = parse(ty, "{10,20,30}");
     assert_eq!(parsed.to_string(), "{10,20,30}");
     assert_eq!(parsed.as_ref().get_owned(1), Some(OwnedDatum::Uint4(20)));
-    assert!(parsed.as_ref().contains(parse(ty, "{20,30}").as_ref()));
-    assert!(parsed.as_ref().overlaps(parse(ty, "{30,99}").as_ref()));
+    let needle_sub = parse(ty, "{20,30}");
+    assert!(parsed.as_ref().contains(needle_sub.as_ref()));
+    let needle_overlap = parse(ty, "{30,99}");
+    assert!(parsed.as_ref().overlaps(needle_overlap.as_ref()));
     assert!(parse(ty, "{10}") < parse(ty, "{10,20}"));
 
     let reparsed = SqlArray::parse_pg_text(ty, arr.to_string().as_bytes()).unwrap();

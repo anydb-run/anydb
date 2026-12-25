@@ -2,13 +2,16 @@
 //! Integration tests for concurrent mail listener admission and drain gate release (`IF176`).
 
 use std::{
+  env, fs,
   io::{BufRead, BufReader, ErrorKind, Read, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+  path::PathBuf,
+  process,
   thread::sleep as std_sleep,
-  time::Duration,
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_mail_core::{CreateAccountReq, MailPlane};
+use anydb_mail_core::{CreateAccountReq, DkimKeyring, MailPlane};
 use anydb_mail_server::MailServerConfig;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -195,14 +198,17 @@ fn if176_gated_inbound_allows_concurrent_delivery_and_drains_cleanly() {
 
     let gate = DrainGate::new();
     let stop = Shutdown::new();
+    let keyring = DkimKeyring::with_key(1, [0x44_u8; 32]);
     let gated_cfg = MailServerConfig {
       hostname: String::from("mx-gated.example"),
       port_li: vec![gated_port],
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
     let normal_cfg = MailServerConfig {
       hostname: String::from("mx-normal.example"),
       port_li: vec![normal_port],
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
 
@@ -212,10 +218,11 @@ fn if176_gated_inbound_allows_concurrent_delivery_and_drains_cleanly() {
       &stop,
       gated_cfg,
       Some(gate.clone()),
+      keyring.clone(),
     )
     .expect("spawn gated listener");
     handles.extend(
-      spawn_mail_listeners(kv.clone(), obj.clone(), &stop, normal_cfg)
+      spawn_mail_listeners(kv.clone(), obj.clone(), &stop, normal_cfg, keyring)
         .expect("spawn coexisting ungated listener"),
     );
 
@@ -281,9 +288,50 @@ fn if176_gated_inbound_allows_concurrent_delivery_and_drains_cleanly() {
   });
 }
 
+const TEST_SUBMIT_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBwzCCAWmgAwIBAgIUJWE7Cxqnd4+dgwKpqetf3r0pDlUwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNQW55REIgVGVzdCBDQTAeFw0yNjEyMDkyMTM4MzNaFw0zNjEy
+MDYyMTM4MzNaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABESCgRV12q8dgz9lc8wzV1Ikl+foig+Pm+UHOpoeEiPIL27epi5K
+xyt6+LqoqtQG2icsw5+79jhblFq83N4CEfOjgZQwgZEwHAYDVR0RBBUwE4cEfwAA
+AYILYW55ZGIubG9jYWwwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYD
+VR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFLzY8Lvo2MG6UTcH9kasv6VSrULh
+MB8GA1UdIwQYMBaAFHq/1PXe1EiGSBoL0E8zSnpZ/XXOMAoGCCqGSM49BAMCA0gA
+MEUCIQCqwxc9rJn4NRrATao+oroagHvFdw4hczHMjPUWnJ3IHAIgDJ5HTmdQleqs
+L8gEJMDiTCWFB5UV4QB2IHKF4GbZN6M=
+-----END CERTIFICATE-----
+";
+
+const TEST_SUBMIT_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPOtITsyB+Gmei709
+wFqfzPvI5FaXKipOy3TDaPWxdoShRANCAAREgoEVddqvHYM/ZXPMM1dSJJfn6IoP
+j5vlBzqaHhIjyC9u3qYuSscrevi6qKrUBtonLMOfu/Y4W5RavNzeAhHz
+-----END PRIVATE KEY-----
+";
+
+fn write_temp_submit_tls_files(tag: u16) -> (PathBuf, String, String) {
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-if176-tls-{tag}-{}-{nonce}", process::id()));
+  fs::create_dir_all(&dir).expect("create temp tls dir");
+  let cert_path = dir.join("cert.pem");
+  let key_path = dir.join("key.pem");
+  fs::write(&cert_path, TEST_SUBMIT_CERT_PEM).expect("write submit cert");
+  fs::write(&key_path, TEST_SUBMIT_KEY_PEM).expect("write submit key");
+  (
+    dir,
+    cert_path.to_string_lossy().into_owned(),
+    key_path.to_string_lossy().into_owned(),
+  )
+}
+
 #[test]
 fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
   let submit_port = free_tcp_port();
+  let (tls_dir, tls_cert_path, tls_key_path) = write_temp_submit_tls_files(submit_port);
   hio::Runtime::new().expect("rt").block_on(async {
     let kv = MemKvStore::new();
     let obj = MemObjStore::new();
@@ -291,9 +339,13 @@ fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
 
     let gate = DrainGate::new();
     let stop = Shutdown::new();
+    let keyring = DkimKeyring::with_key(1, [0x44_u8; 32]);
     let cfg = MailServerConfig {
       hostname: String::from("smtp.example"),
       port_li: vec![587],
+      tls_cert_path: Some(tls_cert_path),
+      tls_key_path: Some(tls_key_path),
+      bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), submit_port);
@@ -306,6 +358,7 @@ fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
         addr,
         role: ServerRole::Submit587,
         gate: Some(gate.clone()),
+        dkim_keyring: &keyring,
       },
     )
     .expect("spawn submit listener");
@@ -387,4 +440,5 @@ fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
     res.expect("submit listener exit ok");
     assert_eq!(gate.in_flight(), 0);
   });
+  let _ = fs::remove_dir_all(&tls_dir);
 }

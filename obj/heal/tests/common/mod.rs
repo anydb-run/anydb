@@ -5,7 +5,6 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_heal::ConditionalDeleteStore;
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
   PutCond, RangeSpec, StreamGetReq, StreamPutInit,
@@ -122,6 +121,9 @@ impl ObjStore for SpyMemStore {
   }
 
   async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    if self.hooks.delete_always_conflict.get() {
+      return Ok(false);
+    }
     self.inner.delete_if_version(key, expected_version).await
   }
 
@@ -155,14 +157,5 @@ impl ObjStreamStore for SpyMemStore {
       .get_stream_cnt
       .set(self.hooks.get_stream_cnt.get() + 1);
     self.inner.get_stream(req, on_chunk).await
-  }
-}
-
-impl ConditionalDeleteStore for SpyMemStore {
-  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    if self.hooks.delete_always_conflict.get() {
-      return Ok(false);
-    }
-    self.inner.delete_if_version(key, expected.version).await
   }
 }

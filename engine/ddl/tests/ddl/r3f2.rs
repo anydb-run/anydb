@@ -228,7 +228,7 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
       .schema_barrier(barrier_fence(mid), short, &abort_token())
       .await;
     assert!(
-      matches!(mid_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      matches!(mid_res, Err(DdlError::Timeout(TimeoutKind::Statement))),
       "a later local commit must never satisfy an earlier change's barrier, got {mid_res:?}"
     );
     // Only full consumption of the earlier change releases its barrier.
@@ -244,7 +244,7 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
       .schema_barrier(barrier_fence(commit_ts), short, &abort_token())
       .await;
     assert!(
-      matches!(tail_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      matches!(tail_res, Err(DdlError::Timeout(TimeoutKind::Statement))),
       "an uncommitted fence must wait for consumed progress, got {tail_res:?}"
     );
     Ok(())
@@ -296,7 +296,7 @@ fn local_live_watermark_below_fence_keeps_the_barrier_closed() -> TestResult {
       .schema_barrier(barrier_fence(5), budget, &abort_token())
       .await;
     assert!(
-      matches!(lag_res, Err(DdlError::Timeout(TimeoutKind::Deadline))),
+      matches!(lag_res, Err(DdlError::Timeout(TimeoutKind::Statement))),
       "a lagging local core must still block even when the durable lease is ahead, got {lag_res:?}"
     );
     Ok(())

@@ -14,9 +14,7 @@ use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
 use crate::{
   error::{Error, Result},
   key::decode_row_bytes,
-  model::{
-    CAP_TENANT_ADMIN, PrincipalRecord, RESOURCE_PROVISIONING, RESOURCE_RETIRING, ResourceRecord,
-  },
+  model::{CAP_TENANT_ADMIN, PrincipalRecord, RESOURCE_ACTIVE, ResourceRecord},
   plane::{SCAN_PAGE_LIMIT, TenantPlane, now_ms},
   resource::GLOBAL_NAME_KIND_RES_CRED,
 };
@@ -77,7 +75,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let Some(row) = row else {
       return Ok(None);
     };
-    if matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
+    if row.state != RESOURCE_ACTIVE {
       return Ok(None);
     }
     let cred_id = self.resource_credential_id(tenant_id, resource_id).await?;
@@ -86,22 +84,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Lists published logical resources belonging to `tenant_id`.
   pub async fn resources_of(&self, tenant_id: TenantId) -> Result<Vec<ResourceRecord>> {
-    let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let range = RowRange::all_in_shard(shard, usize::MAX);
-    let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
+    let mut start = Vec::new();
     let mut row_li = Vec::new();
-    while scan.next_batch(&mut batch, SCAN_PAGE_LIMIT).await? > 0 {
-      for raw in batch.iter() {
-        let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
-        if !matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
+    loop {
+      let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
+      for row in rows {
+        if row.state == RESOURCE_ACTIVE {
           row_li.push(row);
         }
       }
+      let Some(next) = next_start else {
+        break;
+      };
+      start = next;
     }
-    txn.rollback().await?;
     if row_li.is_empty() {
       return Ok(Vec::new());
     }
@@ -230,36 +226,60 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut record = PrincipalRecord::from_row(row, cap_mask);
     if record.cap_mask & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN && record.enabled {
       let shard = ShardKey::from_u64(caller.tenant_id.get());
-      let range = RowRange::all_in_shard(shard, usize::MAX);
-      let mut scan = txn.scan(PrincipalRow::TABLE, &range).await?;
+      let mut start = Vec::new();
       let mut batch = RowBatch::new();
       let mut scratch = RowScratch::new();
       let mut has_other_admin = false;
-      while scan.next_batch(&mut batch, SCAN_PAGE_LIMIT).await? > 0 {
-        for raw in batch.iter() {
-          let other: PrincipalRow = decode_row_bytes(raw.val, &mut scratch)?;
-          if other.principal_id != principal_id && other.kind == 0 && !other.disabled {
-            let other_cap = GrantRow::get(
-              &txn,
-              &GrantRowKey {
-                tenant_id: caller.tenant_id.get(),
-                resource_id: 0,
-                principal_id: other.principal_id,
-              },
-            )
+      loop {
+        let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), SCAN_PAGE_LIMIT);
+        let mut scan = txn.scan(PrincipalRow::TABLE, &range).await?;
+        let mut page_cnt = 0usize;
+        let mut last_principal_id = 0u64;
+        while page_cnt < SCAN_PAGE_LIMIT
+          && scan
+            .next_batch(&mut batch, SCAN_PAGE_LIMIT - page_cnt)
             .await?
-            .map_or(0, |grant| grant.cap_mask);
-            if other_cap & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN {
-              has_other_admin = true;
-              break;
+            > 0
+        {
+          for raw in batch.iter() {
+            page_cnt = page_cnt.saturating_add(1);
+            let other: PrincipalRow = decode_row_bytes(raw.val, &mut scratch)?;
+            last_principal_id = other.principal_id;
+            if other.principal_id != principal_id && other.kind == 0 && !other.disabled {
+              let other_cap = GrantRow::get(
+                &txn,
+                &GrantRowKey {
+                  tenant_id: caller.tenant_id.get(),
+                  resource_id: 0,
+                  principal_id: other.principal_id,
+                },
+              )
+              .await?
+              .map_or(0, |grant| grant.cap_mask);
+              if other_cap & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN {
+                has_other_admin = true;
+                break;
+              }
             }
           }
+          if has_other_admin {
+            break;
+          }
         }
-        if has_other_admin {
+        drop(scan);
+        if has_other_admin || page_cnt < SCAN_PAGE_LIMIT {
           break;
         }
+        let Some(next_id) = last_principal_id.checked_add(1) else {
+          break;
+        };
+        start = PrincipalRowKey {
+          tenant_id: caller.tenant_id.get(),
+          principal_id: next_id,
+        }
+        .to_handle()
+        .into_vec();
       }
-      drop(scan);
       if !has_other_admin {
         txn.rollback().await?;
         return Err(Error::PermissionDenied);

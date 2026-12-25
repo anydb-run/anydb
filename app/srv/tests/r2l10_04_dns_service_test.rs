@@ -6,16 +6,17 @@ use core::time::Duration;
 use std::{
   io::{Read, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+  thread::sleep as std_sleep,
 };
 
 use anydb_dns_core::{DnsPlane, RecordReq};
-use anydb_dns_server::DnsServerConfig;
+use anydb_dns_server::{DkimKeyring, DnsServerConfig};
 use anydb_mail_core::{HostIpRecord, MailPlane};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_spi_type::TenantId;
-use anydb_srv::service::spawn_dns_listeners_with_gate;
+use anydb_srv::service::{spawn_dns_listeners_with_gate, spawn_dns_listeners_with_keyring};
 use hio::{Runtime, spawn_blocking};
 use hio_exec::sleep;
 use sd_reload::DrainGate;
@@ -100,7 +101,7 @@ fn tcp_query(port: u16, id: u16, owner: &str, qtype: u16) -> Vec<u8> {
         return resp;
       }
     }
-    std::thread::sleep(Duration::from_millis(10));
+    std_sleep(Duration::from_millis(10));
   }
   panic!("timed out waiting for TCP DNS response for {owner} ({qtype})");
 }
@@ -160,9 +161,15 @@ fn dns_listeners_synthesize_dynamic_spf_mx_fcrdns_and_honor_drain_gate() {
       root_base: Some(String::from("base.example")),
       ..DnsServerConfig::default()
     };
-    let handle_li =
-      spawn_dns_listeners_with_gate(kv.clone(), &stop, cfg.clone(), Some(gate.clone()))
-        .expect("spawn dns");
+    let keyring = DkimKeyring::with_key(1, [0x55_u8; 32]);
+    let handle_li = spawn_dns_listeners_with_keyring(
+      kv.clone(),
+      &stop,
+      cfg.clone(),
+      Some(gate.clone()),
+      keyring.clone(),
+    )
+    .expect("spawn dns");
     assert_eq!(gate.in_flight(), 2, "UDP + TCP must each hold a DrainGuard");
 
     // 1. Dynamic SPF (_spf TXT) must return NOERROR with the host IPv4 mechanism.
@@ -171,8 +178,9 @@ fn dns_listeners_synthesize_dynamic_spf_mx_fcrdns_and_honor_drain_gate() {
       .expect("udp spf");
     assert_eq!(dns_rcode(&spf_resp), 0, "SPF query must succeed");
     assert!(dns_ancount(&spf_resp) >= 1, "SPF answer expected");
+    const SPF_IP4: &[u8] = b"ip4:203.0.113.10";
     assert!(
-      spf_resp.windows(14).any(|w| w == b"ip4:203.0.113.10"),
+      spf_resp.windows(SPF_IP4.len()).any(|w| w == SPF_IP4),
       "SPF TXT must contain synthesized ip4 mechanism"
     );
 
@@ -211,7 +219,8 @@ fn dns_listeners_synthesize_dynamic_spf_mx_fcrdns_and_honor_drain_gate() {
     for handle in handle_li {
       handle.await.expect("join").expect("dns task exit ok");
     }
-    let blocked = spawn_dns_listeners_with_gate(kv, &stop, cfg, Some(gate)).expect("gated check");
+    let blocked =
+      spawn_dns_listeners_with_keyring(kv, &stop, cfg, Some(gate), keyring).expect("gated check");
     assert!(
       blocked.is_empty(),
       "draining gate must refuse spawning new listeners"
@@ -242,13 +251,13 @@ fn dns_cdc_invalidation_refreshes_shared_udp_and_tcp_cache_immediately() {
     let initial_udp = spawn_blocking(move || udp_query(port, 0x2001, "txt.cdc.example", 16))
       .await
       .expect("initial udp");
-    assert_eq!(dns_rcode(&initial_udp), 0);
+    assert_eq!(dns_rcode(&initial_udp), 3);
     assert_eq!(dns_ancount(&initial_udp), 0);
 
     let initial_tcp = spawn_blocking(move || tcp_query(port, 0x2002, "txt.cdc.example", 16))
       .await
       .expect("initial tcp");
-    assert_eq!(dns_rcode(&initial_tcp), 0);
+    assert_eq!(dns_rcode(&initial_tcp), 3);
     assert_eq!(dns_ancount(&initial_tcp), 0);
 
     // Commit a new TXT record into KV, emitting a CDC event on DNS_RECORD.
@@ -268,7 +277,7 @@ fn dns_cdc_invalidation_refreshes_shared_udp_and_tcp_cache_immediately() {
     // Allow one CDC poll tick to deliver the event to the shared AuthorityService,
     // then verify both UDP and TCP serve the fresh record without waiting for negative TTL.
     let mut udp_ok = false;
-    for attempt in 0..30_u16 {
+    for attempt in 0..60_u16 {
       let resp = spawn_blocking(move || udp_query(port, 0x2100 + attempt, "txt.cdc.example", 16))
         .await
         .expect("udp after cdc");

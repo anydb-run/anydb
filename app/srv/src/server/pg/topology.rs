@@ -92,16 +92,30 @@ pub(super) fn pg_engine_cfg(src: &anydb_runtime::AnyDbConfig) -> PgAnyDbConfig {
   }
 }
 
+/// Per-core parameters for [`boot_pg_core_backend`].
+pub(super) struct PgCoreBootCtx<'a> {
+  pub cfg: &'a DaemonCfg,
+  pub roles: ResolvedRoles,
+  pub node_id: u32,
+  pub core_idx: usize,
+  pub mesh: &'a KvNodeMesh,
+  pub raw_cache: &'a RawDevCache,
+  pub stop: &'a Shutdown,
+}
+
 /// Boots per-core object, witness, and KV storage for SQL cores (`P02` + `IF43` + `IF87`).
 pub(super) async fn boot_pg_core_backend(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
-  mesh: &KvNodeMesh,
-  raw_cache: &RawDevCache,
-  stop: &Shutdown,
+  ctx: PgCoreBootCtx<'_>,
 ) -> Result<(NodeKvBackend, Vec<ListenerHandle>)> {
+  let PgCoreBootCtx {
+    cfg,
+    roles,
+    node_id,
+    core_idx,
+    mesh,
+    raw_cache,
+    stop,
+  } = ctx;
   let (node_obj, mut handle_li) =
     boot_node_obj_with_cache(cfg, roles, core_idx, stop, Some(raw_cache)).await?;
   #[cfg(feature = "role-consensus")]
@@ -265,7 +279,15 @@ fn topology_until_impl(
     tls_enabled,
     uds_enabled,
   };
-  let (buses, _reexec_guard) = CoreBuses::new(worker_cnt, total_cores, plan)?;
+  // Declare `_reexec_guard` before `buses` so even early `?` returns drop
+  // `buses.coord`'s `reexec_client` sender before `UnpinnedReexecGuard::drop` joins.
+  let _reexec_guard;
+  let buses;
+  {
+    let (built, guard) = CoreBuses::new(worker_cnt, total_cores, plan)?;
+    _reexec_guard = guard;
+    buses = built;
+  }
   let flags = WorkerTopoFlags {
     worker_cnt,
     pg_enabled,
@@ -347,9 +369,15 @@ fn topology_until_impl(
             &stop_tx_all,
           );
         }
-        let (kv_backend, extra_handles) = boot_pg_core_backend(
-          &d_cfg, roles, node_id, core_idx, &core_mesh, &raw_cache, &core_stop,
-        )
+        let (kv_backend, extra_handles) = boot_pg_core_backend(PgCoreBootCtx {
+          cfg: &d_cfg,
+          roles,
+          node_id,
+          core_idx,
+          mesh: &core_mesh,
+          raw_cache: &raw_cache,
+          stop: &core_stop,
+        })
         .await
         .map_err(|err| {
           if !core_stop.hit() {

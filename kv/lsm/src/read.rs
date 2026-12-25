@@ -103,10 +103,9 @@ impl<O: ObjStore, C: BlockCache> TailFooterLoader<'_, O, C> {
         block_len: sec_len,
         kind,
       };
-      let decision = self
+      let _ = self
         .cache
         .put(key, AlignedBuf::from_slice(slice), CacheHint::MetaHigh)?;
-      drop(decision);
     }
     Ok(())
   }

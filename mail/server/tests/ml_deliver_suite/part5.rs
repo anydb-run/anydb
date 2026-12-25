@@ -38,7 +38,8 @@ fn rv58_02_empty_results_fail_partial_bounce_preserves_state_and_dsn_ignores_quo
     }
 
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let alice = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await

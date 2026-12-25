@@ -1,9 +1,9 @@
-//! Versioned migration switch commit records and conditional source deletion traits.
+//! Versioned migration switch commit records.
 
 use core::future::Future;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore,
   ObjStreamStore, PutCond, StreamGetReq,
 };
 use anydb_spi_type::Epoch;
@@ -153,19 +153,6 @@ impl SwitchCommit {
       checksum: Checksum::new(alg, wire.checksum_val),
     })
   }
-}
-
-/// Object store supporting version-conditional deletion of a pinned source generation.
-pub trait ConditionalDeleteStore: ObjStore {
-  /// Deletes `key` only when its current committed metadata matches `expected`.
-  ///
-  /// Returns `Ok(true)` if that exact generation was deleted, or `Ok(false)` if
-  /// the object was already absent or overwritten by a newer generation.
-  fn delete_if_match(
-    &self,
-    key: &ObjKey,
-    expected: &ObjMeta,
-  ) -> impl Future<Output = ObjResult<bool>>;
 }
 
 /// Durable switch journal decoupling destination cutover from source deletion.

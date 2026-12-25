@@ -8,6 +8,7 @@ use std::{
 
 use anydb_net::Shutdown;
 use anydb_srv::{
+  error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
     node_witness::{
@@ -265,7 +266,7 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
         assert!(
           matches!(
             &reply_err,
-            anydb_srv::Error::Server(msg) if msg.contains("999")
+            SrvError::Server(msg) if msg.contains("999")
           ),
           "{reply_err}"
         );

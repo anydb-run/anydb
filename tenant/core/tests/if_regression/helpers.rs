@@ -140,6 +140,7 @@ pub struct HookState {
   pub resource_scan_cnt: Cell<usize>,
   pub resource_rows_scanned: Cell<usize>,
   pub max_resource_scan_limit: Cell<usize>,
+  pub max_scan_limit: Cell<usize>,
   pub max_resource_scan_rows: Cell<usize>,
   pub global_name_get_cnt: Cell<usize>,
   pub max_rule_scan_limit: Cell<usize>,
@@ -167,6 +168,7 @@ impl HookState {
     self.resource_scan_cnt.set(0);
     self.resource_rows_scanned.set(0);
     self.max_resource_scan_limit.set(0);
+    self.max_scan_limit.set(0);
     self.max_resource_scan_rows.set(0);
     self.global_name_get_cnt.set(0);
     self.max_rule_scan_limit.set(0);
@@ -245,6 +247,9 @@ impl KvTxn for HookKvTxn {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    if range.limit > self.state.max_scan_limit.get() {
+      self.state.max_scan_limit.set(range.limit);
+    }
     self.inner.scan(range, deadline).await
   }
 
@@ -254,6 +259,9 @@ impl KvTxn for HookKvTxn {
     out: &mut anydb_spi_kv::KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
+    if range.limit > self.state.max_scan_limit.get() {
+      self.state.max_scan_limit.set(range.limit);
+    }
     let tid = key_table(&range.start);
     if tid == Some(sys_table_id::TENANT_CHILD.get()) {
       self

@@ -411,7 +411,7 @@ fn rv39_02_ctrl_router_nonblocking_and_4096_takeover_bounded() {
     for h in h2 {
       let _ = h.await;
     }
-    let _ = m1.topo().mark_down(NodeId::new(2), 1).await;
+    let _ = m1.topo().mark_down_member(NodeId::new(2), 1).await;
     sleep(Duration::from_millis(120)).await;
 
     let t_stop = Instant::now();

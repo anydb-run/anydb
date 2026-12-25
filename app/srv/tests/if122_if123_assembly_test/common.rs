@@ -78,7 +78,9 @@ const TEST_ADMIN_TOKEN: &str = "anydb-rl10-07-test-admin-token";
 
 #[cfg(feature = "role-consensus")]
 pub(super) fn admin_token() -> String {
-  std::env::var("ANYDB_ADMIN_TOKEN")
+  use std::env;
+
+  env::var("ANYDB_ADMIN_TOKEN")
     .ok()
     .filter(|v| !v.is_empty())
     .unwrap_or_else(|| String::from(TEST_ADMIN_TOKEN))
@@ -86,30 +88,39 @@ pub(super) fn admin_token() -> String {
 
 #[cfg(feature = "role-consensus")]
 pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
-  if std::env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-    if let Ok(done_path) = std::env::var("ANYDB_RL10_07_DONE") {
-      let _ = std::fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
+  use core::time::Duration;
+  use std::{
+    env, fs,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    process,
+    thread::sleep,
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
+  if env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
+    let res = catch_unwind(AssertUnwindSafe(body));
+    if let Ok(done_path) = env::var("ANYDB_RL10_07_DONE") {
+      let _ = fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
     }
     if let Err(payload) = res {
-      std::panic::resume_unwind(payload);
+      resume_unwind(payload);
     }
     return;
   }
 
-  let exe = std::env::current_exe().expect("current_exe");
-  let nonce = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
+  let exe = env::current_exe().expect("current_exe");
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let safe_tag: String = test_name
     .chars()
     .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
     .collect();
-  let done_file = std::env::temp_dir().join(format!(
+  let done_file = env::temp_dir().join(format!(
     "anydb_rl10_07_{safe_tag}_{}_{nonce}.done",
-    std::process::id()
+    process::id()
   ));
-  let _ = std::fs::remove_file(&done_file);
+  let _ = fs::remove_file(&done_file);
   let rt = hio::Runtime::new().expect("hio runtime");
   rt.block_on(async {
     use hio::proc::{ProcSpawnDriver, SpawnOpt, StdioMode};
@@ -141,13 +152,13 @@ pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
   });
   let mut outcome = None;
   for _ in 0..3600 {
-    if let Ok(raw) = std::fs::read_to_string(&done_file) {
+    if let Ok(raw) = fs::read_to_string(&done_file) {
       outcome = Some(raw);
       break;
     }
-    std::thread::sleep(core::time::Duration::from_millis(50));
+    sleep(Duration::from_millis(50));
   }
-  let _ = std::fs::remove_file(&done_file);
+  let _ = fs::remove_file(&done_file);
   assert_eq!(
     outcome.as_deref(),
     Some("ok"),

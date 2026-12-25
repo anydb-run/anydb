@@ -24,7 +24,6 @@ use {
     node::service_peer_addr,
     obj_adapter::{LocalDiskObj, LocalObjTarget},
   },
-  crate::role::{RawDevCache, is_raw_dev_path},
   anydb_obj_disk::{DiskCfg, DiskObjStore, probe_raw_drive_li},
   anydb_obj_server::PoolSlotHandle,
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore},
@@ -37,7 +36,7 @@ use {
 
 use crate::{
   config::DaemonCfg,
-  role::{DEFAULT_NVME_IO_BUDGET_COST, ResolvedRoles},
+  role::{DEFAULT_NVME_IO_BUDGET_COST, RawDevCache, ResolvedRoles},
 };
 
 #[cfg(feature = "role-obj")]

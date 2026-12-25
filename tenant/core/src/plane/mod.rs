@@ -39,7 +39,7 @@ use crate::{
 };
 
 const DEFAULT_STALE_LIMIT: Duration = Duration::from_millis(50);
-const SCAN_PAGE_LIMIT: usize = 4096;
+const SCAN_PAGE_LIMIT: usize = 64;
 
 #[derive(Clone, Default)]
 pub(crate) struct RuleCacheEntry {
@@ -561,22 +561,43 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Lists direct child tenant identifiers of `parent_id` using `tenant_child` (table 9).
   pub async fn children_of(&self, parent_id: TenantId) -> Result<Vec<TenantId>> {
-    let txn = self.begin_rel(parent_id, TenantChildRow::TABLE).await?;
     let shard = ShardKey::from_u64(parent_id.get());
-    let range = RowRange::all_in_shard(shard, usize::MAX);
-    let mut scan = txn.scan(TenantChildRow::TABLE, &range).await?;
+    let mut start = Vec::new();
     let mut batch = RowBatch::new();
     let mut scratch = RowScratch::new();
     let mut out = Vec::new();
-    while scan.next_batch(&mut batch, SCAN_PAGE_LIMIT).await? > 0 {
-      for raw in batch.iter() {
-        let row: TenantChildRow = decode_row_bytes(raw.val, &mut scratch)?;
-        if let Some(child_id) = TenantId::new(row.child_id) {
-          out.push(child_id);
+    loop {
+      let txn = self.begin_rel(parent_id, TenantChildRow::TABLE).await?;
+      let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), SCAN_PAGE_LIMIT);
+      let mut scan = txn.scan(TenantChildRow::TABLE, &range).await?;
+      let mut page_cnt = 0usize;
+      let mut last_handle: Option<Vec<u8>> = None;
+      while page_cnt < SCAN_PAGE_LIMIT
+        && scan
+          .next_batch(&mut batch, SCAN_PAGE_LIMIT - page_cnt)
+          .await?
+          > 0
+      {
+        for raw in batch.iter() {
+          page_cnt = page_cnt.saturating_add(1);
+          last_handle = Some(raw.handle.to_vec());
+          let row: TenantChildRow = decode_row_bytes(raw.val, &mut scratch)?;
+          if let Some(child_id) = TenantId::new(row.child_id) {
+            out.push(child_id);
+          }
         }
       }
+      drop(scan);
+      txn.rollback().await?;
+      if page_cnt < SCAN_PAGE_LIMIT {
+        break;
+      }
+      let Some(mut next_start) = last_handle else {
+        break;
+      };
+      next_start.push(0);
+      start = next_start;
     }
-    txn.rollback().await?;
     Ok(out)
   }
 

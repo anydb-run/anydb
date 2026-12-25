@@ -18,6 +18,8 @@ use anydb_store::{
 
 use crate::codec::{map_kv_err, map_rel_err, row_to_job};
 
+const ORPHAN_SCAN_PAGE: usize = 256;
+
 /// Seeks distinct colocated tenant shards holding `CRON_JOB` or `CRON_RUN` rows via `anydb_store` bounds.
 /// Returns `(tenant_id, saw_cron_job)` pairs so callers can skip redundant probes when `CRON_JOB` is present.
 pub(crate) async fn discover_colocated_tenants<S: KvStore>(
@@ -230,36 +232,80 @@ pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
   .map_err(map_rel_err)?;
   let end = ordkey::prefix_end(&start)
     .ok_or_else(|| CronErr::Store(Box::from("invalid orphan scan upper bound")))?;
-  let handle_li = RelIndex::range(
-    rel,
-    txn,
-    sys_table_id::CRON_RUN,
-    CRON_RUN_IDX_STATE_LEASE,
-    &IndexRange {
-      shard,
-      start,
-      end,
-      reverse: false,
-      limit: usize::MAX,
-    },
-  )
-  .await
-  .map_err(map_rel_err)?;
-  for handle in handle_li {
-    let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
-    if pk.job_id != job_id.get() {
-      continue;
+  loop {
+    let handle_li = RelIndex::range(
+      rel,
+      txn,
+      sys_table_id::CRON_RUN,
+      CRON_RUN_IDX_STATE_LEASE,
+      &IndexRange {
+        shard: shard.clone(),
+        start: start.clone(),
+        end: end.clone(),
+        reverse: false,
+        limit: ORPHAN_SCAN_PAGE,
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    let page_len = handle_li.len();
+    let mut cursor_row: Option<(&[u8], u64)> = None;
+    for (idx, handle) in handle_li.iter().enumerate() {
+      let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+      let is_last = idx + 1 == page_len && page_len >= ORPHAN_SCAN_PAGE;
+      if pk.job_id != job_id.get() && !is_last {
+        continue;
+      }
+      pk.tenant_id = tenant_id.get();
+      let Some(mut row) = CronRunRow::get(txn, &pk).await.map_err(map_rel_err)? else {
+        continue;
+      };
+      if is_last {
+        cursor_row = Some((handle.as_slice(), row.lease_until_ms));
+      }
+      if pk.job_id == job_id.get() && row.state == CRON_RUN_RUNNING && !row.ok {
+        // `ok` is unused while `state == CRON_RUN_RUNNING` and marks the lease orphaned so an
+        // immediate same-ID recreate cannot resurrect it in `poll_expired_run` or deadlock `claim_due`.
+        row.ok = true;
+        CronRunRow::put(txn, &row).await.map_err(map_rel_err)?;
+      }
     }
-    pk.tenant_id = tenant_id.get();
-    if let Some(mut row) = CronRunRow::get(txn, &pk).await.map_err(map_rel_err)?
-      && row.state == CRON_RUN_RUNNING
-      && !row.ok
-    {
-      // `ok` is unused while `state == CRON_RUN_RUNNING` and marks the lease orphaned so an
-      // immediate same-ID recreate cannot resurrect it in `poll_expired_run` or deadlock `claim_due`.
-      row.ok = true;
-      CronRunRow::put(txn, &row).await.map_err(map_rel_err)?;
+    if page_len < ORPHAN_SCAN_PAGE {
+      break;
     }
+    if cursor_row.is_none() {
+      for handle in handle_li.iter().rev() {
+        let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+        pk.tenant_id = tenant_id.get();
+        if let Some(row) = CronRunRow::get(txn, &pk).await.map_err(map_rel_err)? {
+          cursor_row = Some((handle.as_slice(), row.lease_until_ms));
+          break;
+        }
+      }
+    }
+    let Some((last_handle, last_lease_ms)) = cursor_row else {
+      break;
+    };
+    let mut next_start = Vec::new();
+    try_encode_spi_key_col(
+      &[
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint1(CRON_RUN_RUNNING),
+        Datum::Uint8(last_lease_ms),
+      ],
+      &mut next_start,
+    )
+    .map_err(map_rel_err)?;
+    next_start.push(0);
+    next_start.extend_from_slice(last_handle);
+    let handle_len = u32::try_from(last_handle.len())
+      .map_err(|_| CronErr::Store(Box::from("cron_run handle length overflows u32")))?;
+    next_start.extend_from_slice(&handle_len.to_be_bytes());
+    next_start.push(0);
+    if next_start.as_slice() <= start.as_slice() || next_start.as_slice() >= end.as_slice() {
+      break;
+    }
+    start = next_start;
   }
   Ok(())
 }

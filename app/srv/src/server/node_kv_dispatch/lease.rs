@@ -1,6 +1,6 @@
 //! Per-core shard lease renewal and non-blocking coalesced acquisition.
 
-use core::{cell::OnceCell, pin::pin, result::Result as CoreResult, time::Duration};
+use core::{cell::OnceCell, mem, pin::pin, result::Result as CoreResult, time::Duration};
 use std::{collections::BTreeMap, net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_net::Shutdown;
@@ -24,6 +24,7 @@ use super::{
     sched::BACKGROUND_GROUP,
   },
   dispatch::NodeShardMgr,
+  lease_shutdown::{announce_drain_on_shutdown, revoke_grants_on_shutdown},
   mailbox::OwnedSemPermit,
   router::spawn_orphan_takeover_watcher,
 };
@@ -533,6 +534,8 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
   } else {
     None
   };
+  let (kv_done_tx, kv_done_rx) = mpmc::null_async();
+  mesh.witness().register_kv_lease_loop(kv_done_rx);
   let (renew_stop, renew_mesh) = (stop.clone(), mesh);
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     let renew_step = Duration::from_millis((DEFAULT_LEASE_TTL_MS / 3).max(200));
@@ -758,6 +761,26 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
     while let Ok(cmd) = ctrl_rx.try_recv() {
       drop(cmd);
     }
+    revoke_grants_on_shutdown(
+      &state.mgr,
+      &state.mesh,
+      &state.lease_client,
+      mem::take(&mut state.active_grant_li),
+    )
+    .await;
+    let store_snap = state
+      .kv_store_cell
+      .get()
+      .map(|store| store.client.topo_snapshot());
+    announce_drain_on_shutdown(
+      core_idx,
+      spi_node,
+      &state.mesh,
+      &state.renew_seed_li,
+      store_snap,
+    )
+    .await;
+    drop(kv_done_tx);
     Ok(())
   })
   .map_err(|err| Error::Server(format!("failed to spawn shard lease renew loop: {err}")))

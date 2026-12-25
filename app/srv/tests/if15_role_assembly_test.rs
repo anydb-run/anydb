@@ -294,6 +294,11 @@ fn if15_dual_core_dns_only_ignores_poisoned_mail_config() {
     "max_fail_cnt: 3\ngrace_ms: 60000\n",
   )
   .unwrap();
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
+  )
+  .unwrap();
   fs::write(dir.join("mail.nt"), ":::poisoned_mail_nt:::[[\n").unwrap();
 
   let mut cfg = base_cfg(
@@ -327,7 +332,12 @@ fn if15_dual_core_mail_only_ignores_poisoned_dns_config() {
   let unused_dns_port = free_udp_port();
   fs::write(
     dir.join("mail.nt"),
-    format!("hostname: mx.example.test\nports:\n  - {smtp_port}\n"),
+    format!("hostname: mx.example.test\nbucket_resource_id: 1\nports:\n  - {smtp_port}\n"),
+  )
+  .unwrap();
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
   )
   .unwrap();
   fs::write(dir.join("dns.nt"), ":::poisoned_dns_nt:::[[\n").unwrap();
@@ -374,7 +384,12 @@ fn if15_dual_core_combined_dns_and_mail_both_serve() {
   .unwrap();
   fs::write(
     dir.join("mail.nt"),
-    format!("hostname: mx.example.test\nports:\n  - {smtp_port}\n"),
+    format!("hostname: mx.example.test\nbucket_resource_id: 1\nports:\n  - {smtp_port}\n"),
+  )
+  .unwrap();
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
   )
   .unwrap();
 

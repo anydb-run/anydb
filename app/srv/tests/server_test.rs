@@ -16,7 +16,7 @@ use anydb_pg_engine::{
   AnyDbConfig, PgOrgAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ORG, DEFAULT_ROLE},
 };
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
 use anydb_spi_type::EngineId;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;

@@ -17,7 +17,9 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_net::Shutdown;
-use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
+use anydb_spi_obj::ObjErr;
+use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_spi_type::{EngineId, TenantId};
 #[cfg(feature = "role-s3")]

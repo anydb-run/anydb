@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "role-obj", feature = "role-kv"))]
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::cell::Cell;
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   env, fs,
@@ -24,21 +24,42 @@ use anydb_srv::server::{
 };
 use hio::{Runtime, current_driver, spawn_local};
 use hio_cache::{HybridCfg, RegionCfg};
+use hio_chan::mpmc;
 use hlc_clock::HlcTs;
 
 const LARGE_PAYLOAD_THRESHOLD: usize = 64 * 1024;
 
-static TRACK_LARGE_ALLOCS: AtomicBool = AtomicBool::new(false);
-static LARGE_ALLOC_CNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+  static TRACK_LARGE_ALLOCS: Cell<bool> = const { Cell::new(false) };
+  static LARGE_ALLOC_CNT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_large_alloc(size: usize) {
+  if size >= LARGE_PAYLOAD_THRESHOLD {
+    let _ = TRACK_LARGE_ALLOCS.try_with(|track| {
+      if track.get() {
+        let _ = LARGE_ALLOC_CNT.try_with(|cnt| cnt.set(cnt.get() + 1));
+      }
+    });
+  }
+}
+
+fn begin_large_alloc_tracking() {
+  LARGE_ALLOC_CNT.with(|cnt| cnt.set(0));
+  TRACK_LARGE_ALLOCS.with(|track| track.set(true));
+}
+
+fn end_large_alloc_tracking() -> usize {
+  TRACK_LARGE_ALLOCS.with(|track| track.set(false));
+  LARGE_ALLOC_CNT.with(Cell::get)
+}
 
 struct CountingAlloc;
 
-// SAFETY: Delegates all allocations directly to `System` and only records counts atomically when enabled.
+// SAFETY: Delegates all allocations directly to `System` and only records counts thread-locally when enabled.
 unsafe impl GlobalAlloc for CountingAlloc {
   unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    if TRACK_LARGE_ALLOCS.load(Ordering::Relaxed) && layout.size() >= LARGE_PAYLOAD_THRESHOLD {
-      LARGE_ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
-    }
+    record_large_alloc(layout.size());
     // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants; forwarded directly to `System`.
     unsafe { System.alloc(layout) }
   }
@@ -49,17 +70,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
   }
 
   unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-    if TRACK_LARGE_ALLOCS.load(Ordering::Relaxed) && layout.size() >= LARGE_PAYLOAD_THRESHOLD {
-      LARGE_ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
-    }
+    record_large_alloc(layout.size());
     // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants; forwarded directly to `System`.
     unsafe { System.alloc_zeroed(layout) }
   }
 
   unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    if TRACK_LARGE_ALLOCS.load(Ordering::Relaxed) && new_size >= LARGE_PAYLOAD_THRESHOLD {
-      LARGE_ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
-    }
+    record_large_alloc(new_size);
     // SAFETY: Caller upholds `GlobalAlloc::realloc` invariants; forwarded directly to `System`.
     unsafe { System.realloc(ptr, layout, new_size) }
   }
@@ -117,11 +134,9 @@ fn rv39_03_local_fast_path_put_and_txn_prepare_perform_zero_extra_clones() {
     let big_val = vec![0xBB_u8; 128 * 1024];
 
     mesh.register_shard_owner(0, 0).await;
-    LARGE_ALLOC_CNT.store(0, Ordering::SeqCst);
-    TRACK_LARGE_ALLOCS.store(true, Ordering::SeqCst);
+    begin_large_alloc_tracking();
     let put_res = dispatch0.put(ShardId::new(0), None, big_key, big_val).await;
-    TRACK_LARGE_ALLOCS.store(false, Ordering::SeqCst);
-    let put_large_allocs = LARGE_ALLOC_CNT.load(Ordering::SeqCst);
+    let put_large_allocs = end_large_alloc_tracking();
 
     assert_eq!(put_res, Err(KvRpcErr::NotHeld(ShardId::new(0))));
     assert_eq!(
@@ -154,11 +169,9 @@ fn rv39_03_local_fast_path_put_and_txn_prepare_perform_zero_extra_clones() {
     };
 
     mesh.register_shard_owner(0, 0).await;
-    LARGE_ALLOC_CNT.store(0, Ordering::SeqCst);
-    TRACK_LARGE_ALLOCS.store(true, Ordering::SeqCst);
+    begin_large_alloc_tracking();
     let prep_res = dispatch0.txn_prepare(ShardId::new(0), None, prep_req).await;
-    TRACK_LARGE_ALLOCS.store(false, Ordering::SeqCst);
-    let prep_large_allocs = LARGE_ALLOC_CNT.load(Ordering::SeqCst);
+    let prep_large_allocs = end_large_alloc_tracking();
 
     assert_eq!(prep_res, Err(KvRpcErr::NotHeld(ShardId::new(0))));
     assert_eq!(
@@ -217,15 +230,25 @@ fn rv39_03_cross_core_not_held_clears_only_local_cache_and_keeps_mesh_owner() {
 
     let _ = srv1.await;
 
-    // Dropped sibling receiver / failed forward must likewise clear only local cache.
-    dispatch0.remote_core_cache.borrow_mut().insert(1, 1);
-    let del_err = dispatch0
+    // Closed sibling receiver / failed forward must likewise clear only local cache.
+    // Replace core 1's sender on a cloned dispatcher with a closed channel because
+    // `KvNodeMesh` still holds its own `kv_rx_li` clone while `mesh` stays alive.
+    let mut dispatch0_closed = dispatch0.clone();
+    let (closed_tx, closed_rx) = mpmc::bounded_async(1);
+    drop(closed_rx);
+    dispatch0_closed.kv_tx_li[1] = closed_tx;
+    dispatch0_closed.remote_core_cache.borrow_mut().insert(1, 1);
+    let del_err = dispatch0_closed
       .delete(ShardId::new(1), None, b"k".to_vec())
       .await
       .expect_err("closed sibling mailbox must surface NotHeld");
     assert_eq!(del_err, KvRpcErr::NotHeld(ShardId::new(1)));
     assert!(
-      dispatch0.remote_core_cache.borrow().get(&1).is_none(),
+      dispatch0_closed
+        .remote_core_cache
+        .borrow()
+        .get(&1)
+        .is_none(),
       "closed sibling forward must still clear local remote_core_cache"
     );
     assert_eq!(

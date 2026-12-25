@@ -3,10 +3,10 @@
 #[cfg(all(feature = "role-kv", target_os = "linux"))]
 use std::fs;
 
-use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use {
   anydb_kv_rpc::{KvRpcErr, ShardKvStore},
+  anydb_net::Shutdown,
   anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi},
   anydb_spi_type::{NodeId, ShardId},
   core::{
@@ -39,6 +39,7 @@ use super::{
   node_kv_dispatch::{CoreRelCmd, KvMeshCmd, spawn_kv_mesh_actor},
   node_topo::{NodeShardCtrlCmd, NodeTopoCoord, WireShardGrant},
 };
+#[cfg(feature = "role-kv")]
 use crate::error::{Error, Result};
 
 #[cfg(feature = "role-kv")]
@@ -254,12 +255,15 @@ where
       }
     }
 
+    let retry_unexpired = retry_quorum
+      && matches!(&err, AcquireErr::Internal { detail, .. } if detail.contains("active lease not expired"))
+      && matches!(check_owner(shard).await, Ok(Some((owner, _))) if owner == self_node);
     let same_owner = if matches!(err, AcquireErr::StaleEpoch { .. }) {
       matches!(check_owner(shard).await, Ok(Some((owner, _))) if owner == self_node)
     } else {
       false
     };
-    if !err.is_retryable_when_owner(same_owner) {
+    if !retry_unexpired && !err.is_retryable_when_owner(same_owner) {
       return Err(err);
     }
     last_err = Some(err);

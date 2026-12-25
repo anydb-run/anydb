@@ -91,11 +91,10 @@ fn if110_engine_hub_empty_and_compile_time_adapters_match_features() {
 ))]
 mod kv_recovery_tests {
   use core::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     future::pending,
     pin::pin,
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     time::Duration,
   };
@@ -166,7 +165,7 @@ mod kv_recovery_tests {
 
   #[derive(Clone)]
   struct CountingRetirePgAdapter {
-    retire_calls: Rc<AtomicUsize>,
+    retire_calls: Rc<Cell<usize>>,
   }
 
   impl EngineAdapterSpi for CountingRetirePgAdapter {
@@ -197,7 +196,7 @@ mod kv_recovery_tests {
     }
 
     async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
-      self.retire_calls.fetch_add(1, Ordering::SeqCst);
+      self.retire_calls.set(self.retire_calls.get() + 1);
       Ok(())
     }
   }
@@ -319,28 +318,28 @@ mod kv_recovery_tests {
       let hang_hub = EngineHub::new(HangingPgAdapter);
       let waker = noop_waker();
       let mut cx = Context::from_waker(&waker);
-      let mut prov_fut = pin!(plane.provision_resource(
-        &hang_hub,
-        &ResourceArgs {
-          caller: &caller,
-          engine_id: EngineId::PG,
-          namespace: "public",
-          name: "half_db",
-          config: b"{}",
-          password: None,
-        },
-      ));
-      for _ in 0..64 {
-        if let Poll::Ready(res) = prov_fut.as_mut().poll(&mut cx) {
-          panic!("hanging adapter unexpectedly completed: {res:?}");
-        }
-        sleep(Duration::from_millis(5)).await;
-        if plane
-          .pending_retire_resources_of(tid)
-          .await
-          .is_ok_and(|li| li.len() == 2)
-        {
-          break;
+      let hang_args = ResourceArgs {
+        caller: &caller,
+        engine_id: EngineId::PG,
+        namespace: "public",
+        name: "half_db",
+        config: b"{}",
+        password: None,
+      };
+      {
+        let mut prov_fut = pin!(plane.provision_resource(&hang_hub, &hang_args));
+        for _ in 0..64 {
+          if let Poll::Ready(res) = prov_fut.as_mut().poll(&mut cx) {
+            panic!("hanging adapter unexpectedly completed: {res:?}");
+          }
+          sleep(Duration::from_millis(5)).await;
+          if plane
+            .pending_retire_resources_of(tid)
+            .await
+            .is_ok_and(|li| li.len() == 2)
+          {
+            break;
+          }
         }
       }
       let staged = plane
@@ -349,7 +348,27 @@ mod kv_recovery_tests {
         .expect("pending before shutdown");
       assert_eq!(staged.len(), 2);
       assert_eq!(plane.resources_of(tid).await.expect("active").len(), 1);
-      drop(prov_fut);
+
+      // Drain shards 0 and 1 before stopping kv1 so active 15s leases and
+      // persisted shard_override_li entries are released while KV staging data
+      // (keep_db + interrupted half_db) stays intact for kv2 takeover recovery.
+      for sid in [0_u64, 1_u64] {
+        let (tx, rx) = mpmc::one_async();
+        mesh
+          .shard_ctrl_tx()
+          .send(NodeShardCtrlCmd::Drain {
+            shard_id: sid,
+            expected_owner: None,
+            expected_epoch: None,
+            reply: tx,
+          })
+          .await
+          .unwrap_or_else(|e| panic!("send drain {sid}: {e}"));
+        rx.recv()
+          .await
+          .unwrap_or_else(|e| panic!("recv drain {sid}: {e}"))
+          .unwrap_or_else(|e| panic!("drain shard {sid}: {e}"));
+      }
 
       stop.trigger();
       for h in hs {
@@ -461,7 +480,7 @@ mod kv_recovery_tests {
       // An aborted shard recovery token must immediately stop without touching any resource.
       let abort_src = AbortSource::new();
       abort_src.abort();
-      let retire_calls = Rc::new(AtomicUsize::new(0));
+      let retire_calls = Rc::new(Cell::new(0));
       let hub = EngineHub::new(CountingRetirePgAdapter {
         retire_calls: Rc::clone(&retire_calls),
       });
@@ -515,7 +534,7 @@ mod kv_recovery_tests {
         &hub,
       )
       .await;
-      assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+      assert_eq!(retire_calls.get(), 0);
 
       stop.trigger();
       for h in hs {
@@ -553,8 +572,7 @@ fn p03_spawn_s3_gateway_honors_s3_module_listen_and_virtual_host_domain() {
     },
   };
   use hio::{Runtime, spawn_blocking};
-
-  use super::shared::{base_cfg, free_peer_block, free_tcp_addr, unique_dir};
+  use shared::{base_cfg, free_peer_block, free_tcp_addr, unique_dir};
 
   let dir = unique_dir("p03-s3cfg");
   let s3_addr = free_tcp_addr();

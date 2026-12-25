@@ -1,8 +1,7 @@
 use anydb_plugin_core::{
   err_sqlstate,
   jsonb::{
-    MAX_JSONB_DEPTH, jsonb_build_object, jsonb_from_json_str, jsonb_from_vec, jsonb_to_string,
-    try_jsonb_to_string,
+    MAX_JSONB_DEPTH, jsonb_build_object, jsonb_from_json_str, jsonb_from_vec, try_jsonb_to_string,
   },
   sqlstate::SQLSTATE_DATA_EXCEPTION,
 };
@@ -77,7 +76,6 @@ fn r2l8_03_rejects_excessive_nesting_without_stack_overflow() {
   let doc_ref = JsonbRef::new(&deep_bin);
   let err = try_jsonb_to_string(doc_ref).unwrap_err();
   assert_eq!(err_sqlstate(&err), SQLSTATE_DATA_EXCEPTION);
-  assert_eq!(jsonb_to_string(doc_ref), "");
 }
 
 #[test]
@@ -127,7 +125,6 @@ fn r2l8_03_rejects_malformed_containers_without_partial_output() {
   let view = JsonbRef::new(&non_mono);
   let err = try_jsonb_to_string(view).unwrap_err();
   assert_eq!(err_sqlstate(&err), SQLSTATE_DATA_EXCEPTION);
-  assert_eq!(jsonb_to_string(view), "");
 
   // Trailing bytes after empty object.
   let mut trailing = vec![0x01];

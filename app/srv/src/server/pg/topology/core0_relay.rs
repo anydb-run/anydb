@@ -16,6 +16,8 @@ use hio_conn::CoreStat as ServerStat;
 use hio_exec::sleep;
 
 use super::bus::{CoreBootHandoff, send_stop_all};
+#[cfg(any(feature = "role-compact", feature = "role-s3"))]
+use crate::role::ResolvedRoles;
 #[cfg(not(feature = "mail_send"))]
 use crate::server::admin_uds::spawn_admin_uds_task;
 #[cfg(feature = "mail_send")]
@@ -26,7 +28,6 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   reload::ReloadHandle,
-  role::ResolvedRoles,
   server::{
     admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
     bootstrap::{ListenerHandle, StopTx, await_listener_li},

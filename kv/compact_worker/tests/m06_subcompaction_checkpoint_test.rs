@@ -436,8 +436,10 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
       .as_deref()
       .expect("checkpoint must record resume_after_key");
     assert!(
-      resume_key.starts_with(b"k:"),
-      "expected k:* resume key, got {:?}",
+      resume_key.starts_with(b"res:")
+        && resume_key > b"res:0000".as_slice()
+        && resume_key < b"res:0499".as_slice(),
+      "expected res:* mid-range resume key, got {:?}",
       resume_key
     );
 

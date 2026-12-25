@@ -377,9 +377,11 @@ fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
       1,
       "mapping, vector and delta must commit in one transaction"
     );
+    let mut expected_forward = vec![1_u8];
+    expected_forward.extend_from_slice(&handle.encode_handle());
     assert_eq!(
       raw_kv.get(&handle_key(&spec, node)?, None, None).await?,
-      Some(handle.encode_handle()),
+      Some(expected_forward),
       "the reinsert did not restore its forward mapping"
     );
     assert_eq!(

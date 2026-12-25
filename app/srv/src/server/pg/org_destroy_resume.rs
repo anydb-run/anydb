@@ -201,17 +201,22 @@ fn recovery_deadline() -> Option<DeadlineMs> {
     .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)))
 }
 
-fn decode_retire_row(raw: &[u8]) -> CoreResult<TenantRetireTaskRow, String> {
-  let mut scratch = RowScratch::new();
+fn decode_retire_row(
+  raw: &[u8],
+  scratch: &mut RowScratch,
+) -> CoreResult<TenantRetireTaskRow, String> {
+  scratch.clear();
   let decoded = SpiRowCodec
-    .decode_row(&[], raw, &[], &mut scratch)
+    .decode_row(&[], raw, &[], scratch)
     .map_err(|err| err.to_string())?;
   TenantRetireTaskRow::decode(&decoded).map_err(|err| err.to_string())
 }
 
 async fn scan_pending_retire_tasks<B: KvStore + Clone>(
   plane: &TenantPlane<B>,
+  limit: usize,
 ) -> CoreResult<Vec<TenantRetireTaskRow>, String> {
+  let max_rows = limit.clamp(1, ORG_RECOVERY_PAGE_ROWS);
   let txn = plane
     .rel()
     .begin(
@@ -223,25 +228,34 @@ async fn scan_pending_retire_tasks<B: KvStore + Clone>(
     .await
     .map_err(|err| err.to_string())?;
   let shard = ShardKey::from_u64(TenantId::ROOT.get());
-  let range = RowRange::all_in_shard(shard, usize::MAX);
-  let mut scan = txn
-    .scan(TenantRetireTaskRow::TABLE, &range)
-    .await
-    .map_err(|err| err.to_string())?;
-  let mut batch = RowBatch::new();
-  let mut out = Vec::new();
-  while scan
-    .next_batch(&mut batch, ORG_RECOVERY_PAGE_ROWS)
-    .await
-    .map_err(|err| err.to_string())?
-    > 0
-  {
-    for raw in batch.iter() {
-      out.push(decode_retire_row(raw.val)?);
+  let range = RowRange::all_in_shard(shard, max_rows);
+  let scan_res: CoreResult<Vec<TenantRetireTaskRow>, String> = async {
+    let mut scan = txn
+      .scan(TenantRetireTaskRow::TABLE, &range)
+      .await
+      .map_err(|err| err.to_string())?;
+    let mut batch = RowBatch::new();
+    let mut out = Vec::new();
+    let mut scratch = RowScratch::new();
+    while out.len() < max_rows
+      && scan
+        .next_batch(&mut batch, max_rows - out.len())
+        .await
+        .map_err(|err| err.to_string())?
+        > 0
+    {
+      for raw in batch.iter() {
+        out.push(decode_retire_row(raw.val, &mut scratch)?);
+        if out.len() >= max_rows {
+          break;
+        }
+      }
     }
+    Ok(out)
   }
+  .await;
   let _ = txn.rollback().await;
-  Ok(out)
+  scan_res
 }
 
 async fn drive_retire_once<B: KvStore + Clone + 'static>(
@@ -292,7 +306,7 @@ async fn recover_pending_tenants<B: KvStore + Clone + 'static>(
   let mut found = false;
   let mut remaining = ORG_RECOVERY_TASK_MAX;
   while remaining > 0 && !stop.hit() {
-    let task_li = match scan_pending_retire_tasks(plane).await {
+    let task_li = match scan_pending_retire_tasks(plane, 1).await {
       Ok(li) => li,
       Err(err) => {
         log::warn!("tenant retire recovery scan failed: {err}");
@@ -334,7 +348,7 @@ pub async fn resume_org_destroy_loop<B>(
     if stop.hit() {
       return;
     }
-    let task_li = match scan_pending_retire_tasks(&plane).await {
+    let task_li = match scan_pending_retire_tasks(&plane, ORG_RECOVERY_PAGE_ROWS).await {
       Ok(task_li) => task_li,
       Err(err) => {
         log::warn!("tenant retire resume could not list pending tasks: {err}");
@@ -368,7 +382,7 @@ pub async fn resume_org_destroy_loop<B>(
     }
     if progressed > 0 {
       log::info!("tenant retire resume processed {progressed} of {pending} pending task(s)");
-      match scan_pending_retire_tasks(&plane).await {
+      match scan_pending_retire_tasks(&plane, ORG_RECOVERY_PAGE_ROWS).await {
         Ok(left) if left.is_empty() => return,
         Ok(left) => log::warn!("tenant retire resume left {} pending task(s)", left.len()),
         Err(err) => log::warn!("tenant retire resume could not recount pending tasks: {err}"),

@@ -11,7 +11,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_mail_core::MailPlane;
+use anydb_mail_core::{DkimKeyring, MailPlane};
 use anydb_mail_server::{MailCertStore, MailServer, MailServerConfig};
 use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -230,18 +230,34 @@ fn build_mail_bridge<B: KvStore + CdcSource + Clone, O: ObjStore>(
   backend: B,
   obj: O,
   mail_cfg: &MailServerConfig,
+  dkim_keyring: DkimKeyring,
 ) -> Result<Rc<TenantMailBridge<B, O>>> {
+  if dkim_keyring.active_ver().is_none() {
+    return Err(Error::Invalid(String::from(
+      "mail service requires a non-empty DkimKeyring",
+    )));
+  }
+  let bucket_resource_id = mail_cfg
+    .bucket_resource_id
+    .filter(|&id| id > 0)
+    .ok_or_else(|| {
+      Error::Invalid(String::from(
+        "mail service requires a non-zero bucket_resource_id",
+      ))
+    })?;
   let tenant = Rc::new(
     TenantPlane::new(backend.clone())
       .map_err(|err| Error::Invalid(format!("mail tenant plane init failed: {err}")))?,
   );
   let plane = MailPlane::new(backend, obj)
-    .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
+    .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?
+    .with_dkim_keyring(dkim_keyring);
   let mail = MailServer::try_with_parts(
     plane,
     mail_cfg.clone(),
     TenantPlaneEmitter(Rc::clone(&tenant)),
   )
+  .and_then(|srv| srv.try_with_bucket_resource_id(bucket_resource_id))
   .map_err(|err| Error::Invalid(format!("mail server init failed: {err}")))?;
   Ok(Rc::new(TenantMailBridge { mail, tenant }))
 }
@@ -294,15 +310,28 @@ fn resolve_mail_cert_store(
   }
 }
 
-fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
+struct MailPortSpawn<'a, B: KvStore + CdcSource + Clone, O: ObjStore> {
   bridge: Rc<TenantMailBridge<B, O>>,
-  mail_cfg: &MailServerConfig,
+  mail_cfg: &'a MailServerConfig,
   addr: SocketAddr,
   role: ServerRole,
   has_tls: bool,
-  stop: &Shutdown,
+  stop: &'a Shutdown,
   gate: Option<DrainGate>,
+}
+
+fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
+  req: MailPortSpawn<'_, B, O>,
 ) -> Result<JoinHandle<Result<()>>> {
+  let MailPortSpawn {
+    bridge,
+    mail_cfg,
+    addr,
+    role,
+    has_tls,
+    stop,
+    gate,
+  } = req;
   let port = addr.port();
   let core = hio::current_net_core();
   let pool = core.shared_pool();
@@ -347,6 +376,8 @@ pub struct MailPortOpt<'a> {
   pub role: ServerRole,
   /// Optional reload drain gate guarding listener admission.
   pub gate: Option<DrainGate>,
+  /// Shared versioned DKIM master keyring.
+  pub dkim_keyring: &'a DkimKeyring,
 }
 
 /// Binds and spawns one per-core SMTP listener using `opt`.
@@ -360,16 +391,16 @@ pub fn spawn_mail_listener_for_role<
   opt: MailPortOpt<'_>,
 ) -> Result<JoinHandle<Result<()>>> {
   let has_tls = resolve_mail_cert_store(opt.mail_cfg, opt.role, opt.addr.port())?.is_some();
-  let bridge = build_mail_bridge(backend, obj, opt.mail_cfg)?;
-  spawn_mail_port_with_gate(
+  let bridge = build_mail_bridge(backend, obj, opt.mail_cfg, opt.dkim_keyring.clone())?;
+  spawn_mail_port_with_gate(MailPortSpawn {
     bridge,
-    opt.mail_cfg,
-    opt.addr,
-    opt.role,
+    mail_cfg: opt.mail_cfg,
+    addr: opt.addr,
+    role: opt.role,
     has_tls,
     stop,
-    opt.gate,
-  )
+    gate: opt.gate,
+  })
 }
 
 /// Spawns per-core SMTP listeners with `SO_REUSEPORT` on configured ports.
@@ -381,8 +412,9 @@ pub fn spawn_mail_listeners<
   obj: O,
   stop: &Shutdown,
   mail_cfg: MailServerConfig,
+  dkim_keyring: DkimKeyring,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
-  spawn_mail_listeners_with_gate(backend, obj, stop, mail_cfg, None)
+  spawn_mail_listeners_with_gate(backend, obj, stop, mail_cfg, None, dkim_keyring)
 }
 
 /// Spawns per-core SMTP listeners gated by an optional [`DrainGate`].
@@ -395,6 +427,7 @@ pub fn spawn_mail_listeners_with_gate<
   stop: &Shutdown,
   mail_cfg: MailServerConfig,
   gate: Option<DrainGate>,
+  dkim_keyring: DkimKeyring,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
   if gate.as_ref().is_some_and(DrainGate::is_draining) {
     return Ok(Vec::new());
@@ -413,22 +446,22 @@ pub fn spawn_mail_listeners_with_gate<
       }
     }
   }
-  let bridge = build_mail_bridge(backend, obj, &mail_cfg)?;
+  let bridge = build_mail_bridge(backend, obj, &mail_cfg, dkim_keyring)?;
   let mut handle_li = Vec::with_capacity(port_li.len());
   for port in port_li {
     if port == 0 {
       continue;
     }
     let role = mail_role_for_port(port);
-    handle_li.push(spawn_mail_port_with_gate(
-      Rc::clone(&bridge),
-      &mail_cfg,
-      mail_bind_addr(port),
+    handle_li.push(spawn_mail_port_with_gate(MailPortSpawn {
+      bridge: Rc::clone(&bridge),
+      mail_cfg: &mail_cfg,
+      addr: mail_bind_addr(port),
       role,
       has_tls,
       stop,
-      gate.clone(),
-    )?);
+      gate: gate.clone(),
+    })?);
   }
   Ok(handle_li)
 }

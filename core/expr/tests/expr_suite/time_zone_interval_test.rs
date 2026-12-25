@@ -199,7 +199,9 @@ fn extract_time_and_timetz_report_offsets() -> TestResult {
   // A bare `time` has no time-zone extent, matching PostgreSQL's rejection.
   assert!(matches!(
     extract_field("timezone", Datum::Time(micro)),
-    Err(Error::InvalidArgument("unsupported extract field for time"))
+    Err(Error::InvalidArgument(
+      "time zone extent not supported for type time"
+    ))
   ));
   for (field, want) in [
     ("timezone", 19_800.0),

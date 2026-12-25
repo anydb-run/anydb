@@ -16,7 +16,7 @@ use anydb_srv::{
   error::Error,
   role::{CompiledRoleMask, NodeRole},
 };
-use clap_args::clap::Command;
+use clap_args::clap::{ArgMatches, Command};
 use hio_conn::TlsMode;
 
 thread_local! {
@@ -64,7 +64,7 @@ fn full_mask() -> CompiledRoleMask {
   }
 }
 
-fn empty_matches() -> clap_args::clap::ArgMatches {
+fn empty_matches() -> ArgMatches {
   config::configure_cmd(Command::new("anydbd"))
     .try_get_matches_from(["anydbd"])
     .expect("empty cli args must parse")
@@ -210,24 +210,26 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
     dir,
     "node.nt",
     &format!(
-      "node_id: 7\n\
-       worker_core_cnt: 4\n\
-       data_dir: {}\n\
-       admin_listen: 127.0.0.1:19100\n\
-       peer_listen: 127.0.0.1:19200\n\
-       tls:\n\
-         mode: allow\n\
-         cert: {}\n\
-         key: {}\n\
-       consensus:\n\
-         seed_li:\n\
-           - 127.0.0.1:19201\n\
-         witness_li:\n\
-           - 1@127.0.0.1:19200\n\
-           - 2@127.0.0.1:19201\n\
-         lease_ttl_ms: 5000\n\
-         heartbeat_ms: 1000\n\
-         shard_count: 64\n",
+      concat!(
+        "node_id: 7\n",
+        "worker_core_cnt: 4\n",
+        "data_dir: {}\n",
+        "admin_listen: 127.0.0.1:19100\n",
+        "peer_listen: 127.0.0.1:19200\n",
+        "tls:\n",
+        "  mode: allow\n",
+        "  cert: {}\n",
+        "  key: {}\n",
+        "consensus:\n",
+        "  seed_li:\n",
+        "    - 127.0.0.1:19201\n",
+        "  witness_li:\n",
+        "    - 1@127.0.0.1:19200\n",
+        "    - 2@127.0.0.1:19201\n",
+        "  lease_ttl_ms: 5000\n",
+        "  heartbeat_ms: 1000\n",
+        "  shard_count: 64\n",
+      ),
       dir.join("data").display(),
       cert.display(),
       key.display(),
@@ -237,16 +239,18 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
     dir,
     "obj.nt",
     &format!(
-      "nvme_li:\n\
-         - path: {}\n\
-           io_budget_cost: 8192\n\
-       pool_li:\n\
-         - name: hot\n\
-           ec: 1+2\n\
-           stripe_byte: 131072\n\
-           weight: 200\n\
-         - name: local\n\
-           ec: 1+0\n",
+      concat!(
+        "nvme_li:\n",
+        "  - path: {}\n",
+        "    io_budget_cost: 8192\n",
+        "pool_li:\n",
+        "  - name: hot\n",
+        "    ec: 1+2\n",
+        "    stripe_byte: 131072\n",
+        "    weight: 200\n",
+        "  - name: local\n",
+        "    ec: 1+0\n",
+      ),
       dir.join("nvme0").display(),
     ),
   );
@@ -254,13 +258,15 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
     dir,
     "pg.nt",
     &format!(
-      "plain_listen: 127.0.0.1:15432\n\
-       tls_listen: 127.0.0.1:15433\n\
-       default_org_timeout: 45000\n\
-       tls:\n\
-         mode: require\n\
-         cert: {}\n\
-         key: {}\n",
+      concat!(
+        "plain_listen: 127.0.0.1:15432\n",
+        "tls_listen: 127.0.0.1:15433\n",
+        "default_org_timeout: 45000\n",
+        "tls:\n",
+        "  mode: require\n",
+        "  cert: {}\n",
+        "  key: {}\n",
+      ),
       pg_cert.display(),
       pg_key.display(),
     ),
@@ -268,28 +274,32 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
   write_nt(
     dir,
     "s3.nt",
-    "listen: 127.0.0.1:19000\n\
-     tls_listen: 127.0.0.1:19443\n\
-     region: ap-east-1\n\
-     virtual_host_domain_li:\n\
-       - s3.example.internal\n\
-     inline_max_byte: 4096\n\
-     pack_volume_byte: 67108864\n\
-     storage_class_li:\n\
-       - name: STANDARD\n\
-         pool: hot\n",
+    concat!(
+      "listen: 127.0.0.1:19000\n",
+      "tls_listen: 127.0.0.1:19443\n",
+      "region: ap-east-1\n",
+      "virtual_host_domain_li:\n",
+      "  - s3.example.internal\n",
+      "inline_max_byte: 4096\n",
+      "pack_volume_byte: 67108864\n",
+      "storage_class_li:\n",
+      "  - name: STANDARD\n",
+      "    pool: hot\n",
+    ),
   );
   write_nt(
     dir,
     "compact.nt",
     &format!(
-      "work_dir: {}\n\
-       poll_ms: 250\n\
-       heartbeat_ms: 1500\n\
-       lease_timeout_ms: 9000\n\
-       gc_grace_ms: 30000\n\
-       max_job_cnt: 8\n\
-       bottommost_level: 5\n",
+      concat!(
+        "work_dir: {}\n",
+        "poll_ms: 250\n",
+        "heartbeat_ms: 1500\n",
+        "lease_timeout_ms: 9000\n",
+        "gc_grace_ms: 30000\n",
+        "max_job_cnt: 8\n",
+        "bottommost_level: 5\n",
+      ),
       dir.join("compact-work").display(),
     ),
   );

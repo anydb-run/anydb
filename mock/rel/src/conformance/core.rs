@@ -1,6 +1,6 @@
 //! Core relational catalog, table, transaction, corruption, and CDC conformance checks.
 
-use core::result::Result as CoreResult;
+use core::{result::Result as CoreResult, slice};
 
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
@@ -413,6 +413,9 @@ pub struct ExplicitShardLookupTarget<'a> {
   pub expected_handle: &'a Handle,
 }
 
+/// Telemetry callback returning cumulative `(get_cnt, scan_cnt)` operation counters.
+pub type OpCounterFn<'a> = &'a dyn Fn() -> (usize, usize);
+
 /// Verifies [`RelIndex::lookup`] rejects empty shard keys on colocated tables, resolves committed
 /// rows on a fresh restarted reader without write history, isolates neighbor shards, and when
 /// `op_counters` `(get_cnt, scan_cnt)` telemetry is supplied issues exactly one KV get and zero scans.
@@ -420,7 +423,7 @@ pub async fn verify_rel_index_explicit_shard_lookup<T: RelTxn, I: RelIndex>(
   txn: &T,
   restarted_reader: &I,
   target: &ExplicitShardLookupTarget<'_>,
-  op_counters: Option<&dyn Fn() -> (usize, usize)>,
+  op_counters: Option<OpCounterFn<'_>>,
 ) -> CoreResult<(), Box<str>> {
   let empty_res = restarted_reader
     .lookup(
@@ -428,7 +431,7 @@ pub async fn verify_rel_index_explicit_shard_lookup<T: RelTxn, I: RelIndex>(
       target.table,
       &ShardKey::empty(),
       target.unique_idx,
-      core::slice::from_ref(&target.target_datum),
+      slice::from_ref(&target.target_datum),
     )
     .await;
   check(
@@ -443,7 +446,7 @@ pub async fn verify_rel_index_explicit_shard_lookup<T: RelTxn, I: RelIndex>(
       target.table,
       target.target_shard,
       target.unique_idx,
-      core::slice::from_ref(&target.target_datum),
+      slice::from_ref(&target.target_datum),
     )
     .await
     .map_err(|err| format!("explicit shard lookup failed: {err}"))?;
@@ -466,7 +469,7 @@ pub async fn verify_rel_index_explicit_shard_lookup<T: RelTxn, I: RelIndex>(
       target.table,
       target.other_shard,
       target.unique_idx,
-      core::slice::from_ref(&target.target_datum),
+      slice::from_ref(&target.target_datum),
     )
     .await
     .map_err(|err| format!("other shard isolation lookup failed: {err}"))?;

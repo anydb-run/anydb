@@ -334,11 +334,14 @@ fn encode_compact_ver(ver: WriteVer) -> ([u8; 46], usize) {
 /// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{key}`.
 pub(crate) fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
   let (tok, tok_len) = encode_compact_ver(ver);
+  let tok_str = from_utf8(&tok[..tok_len])
+    .map_err(|_| ObjErr::Protocol("wal version token is not valid utf-8".into()))?;
+  if tok_str.is_empty() {
+    return Err(ObjErr::Protocol("wal version token is empty".into()));
+  }
   let mut raw = String::with_capacity(3 + tok_len + key.as_str().len());
   raw.push_str("d/");
-  if let Ok(tok_str) = from_utf8(&tok[..tok_len]) {
-    raw.push_str(tok_str);
-  }
+  raw.push_str(tok_str);
   raw.push('/');
   raw.push_str(key.as_str());
   ObjKey::parse(&raw)

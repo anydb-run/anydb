@@ -8,6 +8,7 @@ use super::{
 use crate::{Error, Result, host::RoutineHostSpi, scope::VarValue};
 
 impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
+  #[inline(never)]
   pub(super) async fn step_loop<'a>(&mut self, frame_li: &mut Vec<Frame<'a>>) -> Result<()> {
     let mut body = None;
     let mut finish = false;
@@ -97,7 +98,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       }
     }
     if let Some(err) = failure {
-      self.handle_error(frame_li, err).await?;
+      Box::pin(self.handle_error(frame_li, err)).await?;
       return Ok(());
     }
     if finish {

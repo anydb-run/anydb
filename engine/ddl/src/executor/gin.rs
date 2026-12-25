@@ -94,6 +94,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
               deadline,
             )
             .await?;
+          if abort.is_aborted() {
+            return Err(Error::Timeout(TimeoutKind::Statement));
+          }
           if pair_li.is_empty() {
             break;
           }

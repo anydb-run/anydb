@@ -6,7 +6,7 @@ use anydb_plugin_core::{
   LocalPluginCallCtx, PluginRegistry,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
   err_sqlstate,
-  jsonb::jsonb_to_string,
+  jsonb::try_jsonb_to_string,
   sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR},
 };
 use anydb_spi_type::{OwnedDatum, SqlType};
@@ -65,7 +65,7 @@ fn array(value_li: &[Option<&str>]) -> OwnedDatum {
 
 fn jsonb_text(datum: OwnedDatum) -> String {
   match datum {
-    OwnedDatum::Jsonb(doc) => jsonb_to_string(doc.as_view()),
+    OwnedDatum::Jsonb(doc) => try_jsonb_to_string(doc.as_view()).unwrap(),
     _ => panic!("expected jsonb datum"),
   }
 }

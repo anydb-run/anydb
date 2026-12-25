@@ -51,7 +51,8 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
 
     let ev_log = EvLog::default();
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
 
     let fwd_route = match server
       .route_recipient("fwd@example.com", 100)
@@ -225,8 +226,9 @@ fn ml22_submit_bcc_strip_trace_headers_received_loop_and_discard_route() {
       max_received_hops: 3,
       ..MailServerConfig::default()
     };
-    let server =
-      MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter).expect("valid test mail server");
+    let server = MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter)
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -362,7 +364,8 @@ fn ml25_ml26_source_picker_bounce_failover_dsn_and_arf_complaint_suppression() {
 
     let ev_log = EvLog::default();
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let dial_ctx = DialContext {
       target_host: "mx.remote.example",
       target_addr: SocketAddr::from(([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x99], 25)),
@@ -569,6 +572,7 @@ Reported-Domain: example.com\r\n\
     };
     let auth_server = MailServer::try_with_parts(server.plane().clone(), auth_cfg, ev_log.clone())
       .expect("valid test mail server")
+      .with_bucket_resource_id(1)
       .with_verifier(fbl_verifier);
 
     let mut tx_arf = auth_server.begin_inbound_tx(InboundTxReq {

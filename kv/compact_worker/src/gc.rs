@@ -37,7 +37,7 @@ pub struct GcReport {
 }
 
 /// Aggregate summary across all scopes discovered during one [`sweep_discovered_scopes`] pass.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Default)]
 pub struct SweepBatchReport {
   /// Total orphan SST objects deleted across all swept scopes.
   pub deleted_cnt: usize,
@@ -45,8 +45,8 @@ pub struct SweepBatchReport {
   pub kept_cnt: usize,
   /// Number of discovered scopes skipped because no Manifest checkpoint/edits exist yet.
   pub skipped_scope_cnt: usize,
-  /// Number of discovered scopes whose sweep failed (e.g. corrupt/gapped Manifest) without deleting.
-  pub failed_scope_cnt: usize,
+  /// Discovered scopes whose sweep failed without deleting any objects, paired with concrete errors.
+  pub failed_scope_li: Vec<(Box<str>, CompactErr)>,
 }
 
 /// Bounded per-scope tracker recording when unreferenced SST objects were first observed.
@@ -208,6 +208,14 @@ fn parse_sst_key_id(prefix: &str, key: &str) -> Option<SstId> {
   suffix.parse::<u64>().ok().map(SstId)
 }
 
+fn manifest_edit_prefix(shard_id: u64) -> String {
+  format!("shard/{shard_id}/manifest.edit/")
+}
+
+fn manifest_edit_key_str(shard_id: u64, seq: u64) -> String {
+  format!("shard/{shard_id}/manifest.edit/{seq:020}")
+}
+
 fn parse_manifest_edit_seq(prefix: &str, key: &str) -> CompactResult<u64> {
   let suffix = key.strip_prefix(prefix).ok_or(CompactErr::CorruptFormat)?;
   if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -235,7 +243,7 @@ async fn list_scope_sst_ids<O: ObjStore>(obj: &O, scope: &str) -> CompactResult<
         ids.push(id);
       }
     }
-    match page.next {
+    match page.next_cursor {
       Some(next) => cursor = Some(next),
       None => break,
     }
@@ -261,7 +269,7 @@ pub async fn load_live_sst_snapshot_from_obj<O: ObjStore>(
   let (mut manifest, has_checkpoint) = match obj.get(&manifest_key).await {
     Ok(raw) => {
       let decoded =
-        decode_manifest_with_limits(raw.as_ref(), limits).map_err(|_| CompactErr::CorruptFormat)?;
+        decode_manifest_with_limits(&raw.data, limits).map_err(|_| CompactErr::CorruptFormat)?;
       if decoded.shard_id != shard_id {
         return Err(CompactErr::CorruptFormat);
       }
@@ -282,9 +290,16 @@ pub async fn load_live_sst_snapshot_from_obj<O: ObjStore>(
     Err(err) => return Err(map_obj_err(err)),
   };
 
-  let edit_prefix = format!("shard/{shard_id}/manifest.edit/");
+  let edit_prefix = manifest_edit_prefix(shard_id);
   let mut edit_keys: Vec<(u64, ObjKey)> = Vec::new();
-  let mut cursor: Option<ListCursor> = None;
+  let mut cursor: Option<ListCursor> = if has_checkpoint && manifest.edit_seq > 0 {
+    Some(ListCursor::new(manifest_edit_key_str(
+      shard_id,
+      manifest.edit_seq,
+    )))
+  } else {
+    None
+  };
   loop {
     let page = obj
       .list_page(&ListPageReq {
@@ -301,7 +316,7 @@ pub async fn load_live_sst_snapshot_from_obj<O: ObjStore>(
       }
       edit_keys.push((seq, meta.key));
     }
-    match page.next {
+    match page.next_cursor {
       Some(next) => cursor = Some(next),
       None => break,
     }
@@ -324,8 +339,8 @@ pub async fn load_live_sst_snapshot_from_obj<O: ObjStore>(
       return Err(CompactErr::CorruptFormat);
     }
     let raw = obj.get(&key).await.map_err(map_obj_err)?;
-    let edit = decode_version_edit_with_limits(raw.as_ref(), limits)
-      .map_err(|_| CompactErr::CorruptFormat)?;
+    let edit =
+      decode_version_edit_with_limits(&raw.data, limits).map_err(|_| CompactErr::CorruptFormat)?;
     apply_version_edit(&mut manifest, &edit, limits).map_err(|_| CompactErr::CorruptFormat)?;
   }
 
@@ -409,32 +424,41 @@ fn collect_protected_and_cutoff(
     }
   }
 
-  let safe_sst_cutoff = if rec.state.version == 0 {
-    live.next_sst_id
+  let safe_sst_cutoff = if rec.state.version == 0 || rec.next_sst_id <= 1 {
+    // `.compactions` defaults `next_sst_id` to `1` until a job reserves or records an SST ID,
+    // so watermark-only metadata must defer to `live.next_sst_id`.
+    if live.next_sst_id > 0 {
+      live.next_sst_id
+    } else {
+      rec.next_sst_id
+    }
   } else {
     match (live.next_sst_id, rec.next_sst_id) {
       (0, r) => r,
-      (l, 0) => l,
       (l, r) => l.min(r),
     }
   };
   (protected, safe_sst_cutoff)
 }
 
+struct SweepPolicy<'a> {
+  protected: &'a HashSet<SstId>,
+  safe_sst_cutoff: u64,
+  now_ms: u64,
+  grace_ms: u64,
+}
+
 async fn delete_unprotected_candidates<O: ObjStore>(
   obj: &O,
   scope: &str,
   candidate_sst_li: &[(SstId, u64)],
-  protected: &HashSet<SstId>,
-  safe_sst_cutoff: u64,
-  now_ms: u64,
-  grace_ms: u64,
+  policy: &SweepPolicy<'_>,
 ) -> CompactResult<GcReport> {
   let mut report = GcReport::default();
   for &(id, last_seen_ms) in candidate_sst_li {
-    if id.0 >= safe_sst_cutoff
-      || protected.contains(&id)
-      || now_ms.saturating_sub(last_seen_ms) < grace_ms
+    if id.0 >= policy.safe_sst_cutoff
+      || policy.protected.contains(&id)
+      || policy.now_ms.saturating_sub(last_seen_ms) < policy.grace_ms
     {
       report.kept_cnt += 1;
       continue;
@@ -470,8 +494,8 @@ pub async fn sweep_discovered_scopes<O: ObjStore + Clone>(
       Ok(None) => {
         batch.skipped_scope_cnt = batch.skipped_scope_cnt.saturating_add(1);
       }
-      Err(_) => {
-        batch.failed_scope_cnt = batch.failed_scope_cnt.saturating_add(1);
+      Err(err) => {
+        batch.failed_scope_li.push((Box::from(scope.as_str()), err));
       }
     }
   }
@@ -515,10 +539,12 @@ impl<B: ObjStore> SafeGc<B> {
       self.store.inner(),
       self.store.scope(),
       candidate_sst_li,
-      &protected,
-      safe_sst_cutoff,
-      now_ms,
-      grace_ms,
+      &SweepPolicy {
+        protected: &protected,
+        safe_sst_cutoff,
+        now_ms,
+        grace_ms,
+      },
     )
     .await
   }
@@ -553,10 +579,12 @@ impl<B: ObjStore> SafeGc<B> {
       self.store.inner(),
       scope,
       &candidate_sst_li,
-      &protected,
-      safe_sst_cutoff,
-      now_ms,
-      grace_ms,
+      &SweepPolicy {
+        protected: &protected,
+        safe_sst_cutoff,
+        now_ms,
+        grace_ms,
+      },
     )
     .await?;
     tracker.mark_deleted(scope, &report.deleted_sst_li);

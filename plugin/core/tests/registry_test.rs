@@ -6,7 +6,7 @@ use anydb_plugin_core::{
   array::{SqlArray, SqlArrayRef},
   crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
   err_sqlstate,
-  jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
+  jsonb::{jsonb_build_object, jsonb_from_json_str, try_jsonb_to_string},
   sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
 };
 use anydb_spi_plugin::{
@@ -209,10 +209,16 @@ fn array_jsonb_and_crypto_roundtrip() {
   assert_eq!(view.get_str(1), Some("beta"));
 
   let doc = jsonb_build_object(&[("b", Datum::Text("2")), ("a", Datum::Null)]).expect("jsonb");
-  assert_eq!(jsonb_to_string(doc.as_view()), "{\"a\":null,\"b\":\"2\"}");
+  assert_eq!(
+    try_jsonb_to_string(doc.as_view()).unwrap(),
+    "{\"a\":null,\"b\":\"2\"}"
+  );
 
   let loose = jsonb_from_json_str("{\"x\": 42, \"ok\": true}").expect("loose");
-  assert_eq!(jsonb_to_string(loose.as_view()), "{\"x\":42,\"ok\":true}");
+  assert_eq!(
+    try_jsonb_to_string(loose.as_view()).unwrap(),
+    "{\"x\":42,\"ok\":true}"
+  );
 
   assert_eq!(md5(b"abc").len(), 16);
   assert_eq!(sha1(b"abc").len(), 20);

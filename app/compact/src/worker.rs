@@ -8,7 +8,9 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_compact_worker::{GcLoopCfg, LoopCfg, discover_scope_li, run_worker_and_gc_loop};
+use anydb_kv_compact_worker::{
+  GcLoopCfg, LoopCfg, WorkerLoopEvent, discover_scope_li, run_worker_and_gc_loop,
+};
 use anydb_obj_server::PeerObjClient;
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{
@@ -272,5 +274,24 @@ where
     sweep_interval_ms: 0,
   };
 
-  Ok(run_worker_and_gc_loop(obj, &loop_cfg, gc_cfg, stop_fut).await?)
+  Ok(
+    run_worker_and_gc_loop(obj, &loop_cfg, gc_cfg, stop_fut, |event| match event {
+      WorkerLoopEvent::JobFailed { scope, job_id, err } => {
+        warn!("compaction job failed scope={scope} job_id={job_id}: {err}");
+      }
+      WorkerLoopEvent::DiscoveryFailed { err } => {
+        warn!("compaction scope discovery failed: {err}");
+      }
+      WorkerLoopEvent::ClaimFailed { scope, err } => {
+        warn!("compaction job claim/reclaim failed scope={scope}: {err}");
+      }
+      WorkerLoopEvent::GcScopeFailed { scope, err } => {
+        warn!("compaction safe-gc failed scope={scope}: {err}");
+      }
+      WorkerLoopEvent::GcBatchFailed { err } => {
+        warn!("compaction safe-gc batch discovery failed: {err}");
+      }
+    })
+    .await?,
+  )
 }

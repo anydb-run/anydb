@@ -93,6 +93,13 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     self
   }
 
+  /// Non-blockingly nudges the background topology refresh queue for `shard`.
+  pub fn nudge_topo_refresh(&self, shard: ShardId) {
+    if let Some(hub) = &self.topo_refresh {
+      hub.nudge(shard);
+    }
+  }
+
   /// Awaits the next `(request_id, shard)` topology refresh request, or `None` once closed/disabled.
   pub async fn next_topo_refresh(&self) -> Option<(u64, ShardId)> {
     let hub = self.topo_refresh.as_ref()?;
@@ -567,7 +574,10 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           let changed = RetryState::progressed(target, next);
           let reconnected = !had_live_before && (next.is_local || self.has_live_peer(next.owner));
           if !applied_refresh && !changed && !reconnected {
-            break Err(RouteRetryErr::Route(RouteErr::Transport(msg)));
+            let transient_peer = msg.contains("missing peer") || msg.contains("connection closed");
+            if !transient_peer || !self.retry_backoff(budget, state.attempt()).await {
+              break Err(RouteRetryErr::Route(RouteErr::Transport(msg)));
+            }
           }
         }
         Err(err) => break Err(err),

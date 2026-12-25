@@ -127,6 +127,7 @@ impl IntoPgCfg for &RuntimeAnyDbConfig {
       tls_listen: self.tls_listen,
       usage_flush_interval_ms: self.usage_flush_interval_ms,
       usage_hourly_retention_day: self.usage_hourly_retention_day,
+      ..AnyDbConfig::default()
     }
   }
 }

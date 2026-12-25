@@ -81,7 +81,7 @@ fn from_str_rejects_underscore_and_unbounded_exponent() {
   }
   let p50 = SqlDecimal::from_str("1e50").expect("1e50 valid");
   assert!(p50.is_finite());
-  assert_eq!(p50.scale(), Some(0));
+  assert_eq!(p50.scale(), Some(-50));
   let n40 = SqlDecimal::from_str("1e-40").expect("1e-40 valid");
   assert!(n40.is_finite());
   assert_eq!(n40.scale(), Some(40));

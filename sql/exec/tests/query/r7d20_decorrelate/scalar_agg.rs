@@ -4,8 +4,8 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
-use anydb_exec::{DataRow, Error as ExecError, ExecContext, compile_rc};
+use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
+use anydb_exec::compile_rc;
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{

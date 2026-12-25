@@ -59,6 +59,11 @@ fn if126_dns_single_feature_remote_kv_wire_query_and_readiness_check() {
     "max_fail_cnt: 3\ngrace_ms: 60000\n",
   )
   .expect("dns-verify.nt");
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
+  )
+  .expect("dkim.nt");
 
   let mut cfg_no_kv = base_consumer_cfg(&dir, vec![NodeRole::Dns]);
   cfg_no_kv.node.dns_enabled = Some(true);
@@ -170,16 +175,21 @@ fn if126_mail_send_single_feature_remote_kv_obj_smtp_and_readiness_check() {
   let smtp_port = free_tcp_port();
   fs::write(
     dir.join("mail.nt"),
-    format!("hostname: mx.example.test\nports:\n  - {smtp_port}\n"),
+    format!("hostname: mx.example.test\nbucket_resource_id: 1\nports:\n  - {smtp_port}\n"),
   )
   .expect("mail.nt");
+  fs::write(
+    dir.join("dkim.nt"),
+    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
+  )
+  .expect("dkim.nt");
 
   let mut cfg = base_consumer_cfg(&dir, vec![NodeRole::Mail]);
   cfg.node.mail_enabled = Some(true);
   let no_kv_err = run_generic_topology_until_unpinned(cfg.clone(), mpmc::null_async().1)
     .expect_err("mail_send without kv_peer_li must fail readiness");
   assert!(
-    matches!(no_kv_err, Error::Invalid(ref msg) if msg.contains("kv_peer_li")),
+    matches!(no_kv_err, Error::Invalid(ref msg) if msg.contains("KV and Object")),
     "unexpected mail readiness error without kv_peer_li: {no_kv_err:?}"
   );
   let (kv_addr_dummy, _, kv_stop_dummy, kv_h_dummy) = spawn_remote_kv_srv(Vec::new());
@@ -187,7 +197,7 @@ fn if126_mail_send_single_feature_remote_kv_obj_smtp_and_readiness_check() {
   let no_obj_err = run_generic_topology_until_unpinned(cfg.clone(), mpmc::null_async().1)
     .expect_err("mail_send without obj_peer_li must fail readiness");
   assert!(
-    matches!(no_obj_err, Error::Invalid(ref msg) if msg.contains("obj_peer_li")),
+    matches!(no_obj_err, Error::Invalid(ref msg) if msg.contains("KV and Object")),
     "unexpected mail readiness error without obj_peer_li: {no_obj_err:?}"
   );
   drop(kv_stop_dummy);

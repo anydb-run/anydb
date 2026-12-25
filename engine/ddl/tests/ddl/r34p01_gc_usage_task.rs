@@ -566,7 +566,19 @@ fn usage_task_fails_closed_on_corrupt_or_overflow_delta_without_empty_write() ->
     let mut queue = GcQueue::new();
     queue.persist(&codec, &kv, &task, budget).await?;
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
-    let corrupt_res = drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await;
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let corrupt_res = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        safe,
+        drain_run(stamp, &abort),
+      )
+      .await;
     assert!(
       matches!(
         corrupt_res,
@@ -583,7 +595,19 @@ fn usage_task_fails_closed_on_corrupt_or_overflow_delta_without_empty_write() ->
       .commit_write(vec![(codec.pack_key(&delta_key), Some(min_val.clone()))])
       .await?;
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
-    let overflow_res = drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await;
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let overflow_res = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        safe,
+        drain_run(stamp, &abort),
+      )
+      .await;
     assert!(
       matches!(
         overflow_res,

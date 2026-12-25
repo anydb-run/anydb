@@ -3,10 +3,12 @@
 use std::path::Path;
 
 use anydb_net::PID_NODE_MASK;
+use anydb_runtime::Error as RuntimeErr;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
-  DaemonCfg, Error as SrvError,
+  DaemonCfg,
   config::{self, FileCfg, configure_cmd},
+  error::Error as SrvError,
   server::cluster_node_id,
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -584,7 +586,7 @@ fn unknown_keys_are_rejected_in_every_section() {
     ("tikv:\n  enable_region_bucket: false\n", "tikv"),
     ("autoid:\n  unknown_cache: 1\n", "unknown_cache"),
     ("usage:\n  unknown_flush: 1\n", "unknown_flush"),
-    ("cold_store:\n  unknown_store: 1\n", "unknown_store"),
+    ("cold_store:\n  unknown_store: 1\n", "cold_store"),
   ] {
     let err = serde_nt::from_str::<FileCfg>(text).expect_err("unknown key must be rejected");
     assert!(err.to_string().contains(key), "{text:?}: {err}");
@@ -636,7 +638,10 @@ fn unusable_resource_groups_are_rejected_at_startup() {
   )
   .expect_err("default group must be rejected");
   assert!(
-    matches!(&default_err, SrvError::Invalid(msg) if msg.contains("resource_group")),
+    matches!(
+      &default_err,
+      SrvError::Runtime(RuntimeErr::Config(msg)) if msg.contains("resource_group")
+    ),
     "{default_err}"
   );
 
@@ -652,7 +657,10 @@ fn unusable_resource_groups_are_rejected_at_startup() {
   )
   .expect_err("identical groups must be rejected");
   assert!(
-    matches!(&dup_err, SrvError::Invalid(msg) if msg.contains("resource_group")),
+    matches!(
+      &dup_err,
+      SrvError::Runtime(RuntimeErr::Config(msg)) if msg.contains("resource_group")
+    ),
     "{dup_err}"
   );
 }

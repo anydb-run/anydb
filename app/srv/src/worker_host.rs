@@ -8,7 +8,7 @@ pub use self::generic::{GenericWorkerHost, HostOpGate};
 #[cfg(feature = "role-sql")]
 pub(crate) use self::generic::{HostOpGuard, build_obj_adapters};
 #[cfg(feature = "role-sql")]
-pub use self::sql::{ServerSqlBinding, ServerSqlTx};
+pub use self::sql::{ServerSqlBinding, ServerSqlTx, decode_rows};
 
 #[cfg(feature = "role-sql")]
 mod sql_host {
@@ -48,10 +48,13 @@ mod sql_host {
   #[cfg(feature = "mail_send")]
   use crate::service::mail_email_binding;
 
-  type DbMap = HashMap<u64, HashMap<Box<str>, DbBindingSpec>>;
-  type ObjMap<O> = HashMap<u64, HashMap<Box<str>, ObjHostAdapter<O>>>;
-  type BucketSpecMap = HashMap<u64, Vec<BucketBindingSpec>>;
-  type EmailMap = HashMap<u64, HashMap<Box<str>, EmailBindingSpec>>;
+  struct ActiveBindings<O: ObjStore + Clone + 'static> {
+    tenant_id: TenantId,
+    db: HashMap<Box<str>, DbBindingSpec>,
+    obj: HashMap<Box<str>, ObjHostAdapter<O>>,
+    bucket_spec_li: Vec<BucketBindingSpec>,
+    email: HashMap<Box<str>, EmailBindingSpec>,
+  }
 
   #[derive(Serialize)]
   struct S3PutEventPayload<'a> {
@@ -66,11 +69,7 @@ mod sql_host {
     obj: O,
     fetch: HioFetchHost,
     socket: HioSocketHost,
-    db_map: RefCell<DbMap>,
-    obj_map: RefCell<ObjMap<O>>,
-    bucket_spec_map: RefCell<BucketSpecMap>,
-    email_map: RefCell<EmailMap>,
-    active_tenant: Cell<u64>,
+    active_bundle: RefCell<Option<ActiveBindings<O>>>,
     trigger_ctx: Cell<TriggerCtx>,
     trigger_ts: Cell<u64>,
     event_seq: Cell<u64>,
@@ -121,49 +120,61 @@ mod sql_host {
       let egress = EgressPolicy::strict();
       let fetch = HioFetchHost::new(egress.clone(), 4)?;
       let socket = HioSocketHost::new(egress);
-      let mut db_map: DbMap = HashMap::new();
-      for spec in db_binding_li {
-        db_map
-          .entry(spec.tenant_id.get())
-          .or_default()
-          .insert(spec.binding.clone(), spec.clone());
-      }
-      let mut obj_map: ObjMap<O> = HashMap::new();
-      let mut bucket_spec_map: BucketSpecMap = HashMap::new();
-      for spec in bucket_binding_li {
-        let adapter = ObjHostAdapter::scoped(
-          obj.clone(),
-          &format!(
-            "tenant/{}/{}",
-            spec.tenant_id,
-            spec.prefix.trim_matches('/')
-          ),
-          spec.read_only,
-        )?;
-        obj_map
-          .entry(spec.tenant_id.get())
-          .or_default()
-          .insert(spec.binding.clone(), adapter);
-        bucket_spec_map
-          .entry(spec.tenant_id.get())
-          .or_default()
-          .push(spec.clone());
-      }
+      let init_tid = db_binding_li
+        .first()
+        .map(|s| s.tenant_id)
+        .or_else(|| bucket_binding_li.first().map(|s| s.tenant_id));
+      let active_bundle = if let Some(tid) = init_tid {
+        if db_binding_li.iter().any(|s| s.tenant_id != tid)
+          || bucket_binding_li.iter().any(|s| s.tenant_id != tid)
+        {
+          return Err(WorkerErr::Bundle(Box::from(
+            "initial ServerWorkerHost bindings must share one tenant",
+          )));
+        }
+        let db: HashMap<Box<str>, DbBindingSpec> = db_binding_li
+          .iter()
+          .map(|s| (s.binding.clone(), s.clone()))
+          .collect();
+        let obj_adapters = build_obj_adapters(&obj, tid, bucket_binding_li)?;
+        Some(ActiveBindings {
+          tenant_id: tid,
+          db,
+          obj: obj_adapters,
+          bucket_spec_li: bucket_binding_li.to_vec(),
+          email: HashMap::new(),
+        })
+      } else {
+        None
+      };
       Ok(Self {
         engine,
         obj,
         fetch,
         socket,
-        db_map: RefCell::new(db_map),
-        obj_map: RefCell::new(obj_map),
-        bucket_spec_map: RefCell::new(bucket_spec_map),
-        email_map: RefCell::new(HashMap::new()),
-        active_tenant: Cell::new(0),
+        active_bundle: RefCell::new(active_bundle),
         trigger_ctx: Cell::new(TriggerCtx::new(0)),
         trigger_ts: Cell::new(0),
         event_seq: Cell::new(0),
         op_gate,
       })
+    }
+
+    /// Returns the count of bindings stored for the currently active bundle.
+    #[inline]
+    #[must_use]
+    pub fn active_binding_cnt(&self) -> usize {
+      self.active_bundle.borrow().as_ref().map_or(0, |b| {
+        b.db.len() + b.obj.len() + b.bucket_spec_li.len() + b.email.len()
+      })
+    }
+
+    fn active_tenant_raw(&self) -> u64 {
+      self
+        .active_bundle
+        .borrow()
+        .as_ref()
+        .map_or(0, |b| b.tenant_id.get())
     }
 
     /// Sets the causal context and commit timestamp of the active invocation.
@@ -262,7 +273,7 @@ mod sql_host {
       Ok(())
     }
 
-    /// Registers the per-bundle SQL, object, and email bindings and pins the active tenant.
+    /// Atomically replaces the active bundle's SQL, object, and email bindings (`O(1)` memory).
     pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
       let tid = bundle.path.tenant_id;
       let next_db: HashMap<Box<str>, DbBindingSpec> = bundle
@@ -276,24 +287,22 @@ mod sql_host {
         .iter()
         .map(|s| (s.binding.clone(), s.clone()))
         .collect();
-      self.db_map.borrow_mut().insert(tid.get(), next_db);
-      self.obj_map.borrow_mut().insert(tid.get(), next_obj);
-      self
-        .bucket_spec_map
-        .borrow_mut()
-        .insert(tid.get(), bundle.bucket_binding_li.clone());
-      self.email_map.borrow_mut().insert(tid.get(), next_email);
-      self.active_tenant.set(tid.get());
+      *self.active_bundle.borrow_mut() = Some(ActiveBindings {
+        tenant_id: tid,
+        db: next_db,
+        obj: next_obj,
+        bucket_spec_li: bundle.bucket_binding_li.clone(),
+        email: next_email,
+      });
       Ok(())
     }
 
     fn db_spec(&self, binding: &str) -> WorkerResult<DbBindingSpec> {
-      let tid = self.active_tenant.get();
       self
-        .db_map
+        .active_bundle
         .borrow()
-        .get(&tid)
-        .and_then(|map| map.get(binding))
+        .as_ref()
+        .and_then(|b| b.db.get(binding))
         .cloned()
         .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))
     }
@@ -338,7 +347,11 @@ mod sql_host {
     }
 
     #[cfg(feature = "mail_send")]
-    async fn resolve_mail_bucket_resource_id(&self, tenant_id: TenantId) -> WorkerResult<u64> {
+    async fn resolve_mail_bucket_resource_id(
+      &self,
+      tenant_id: TenantId,
+      bundle_buckets: &[BucketBindingSpec],
+    ) -> WorkerResult<u64> {
       let plane = self.engine.tenant_plane();
       if plane.cached_tenant(tenant_id).is_none()
         && let Err(err) = plane.prepare_tenant(tenant_id).await
@@ -359,12 +372,6 @@ mod sql_host {
           "missing tenant object bucket resource for mail binding",
         )));
       }
-      let bundle_buckets = self
-        .bucket_spec_map
-        .borrow()
-        .get(&tenant_id.get())
-        .cloned()
-        .unwrap_or_default();
       if let Some(matched) = s3_li.iter().find(|r| {
         bundle_buckets.iter().any(|spec| {
           let prefix = spec.prefix.trim_matches('/');
@@ -399,15 +406,35 @@ mod sql_host {
       tenant_id: TenantId,
       binding: Option<&str>,
     ) -> WorkerResult<anydb_mail_core::MailEmailBinding<B, O>> {
-      if let Some(name) = binding
-        && let Some(bindings) = self.email_map.borrow().get(&tenant_id.get())
-        && !bindings.contains_key(name)
-      {
-        return Err(WorkerErr::EmailDenied(
-          format!("unknown email binding `{name}`").into(),
-        ));
-      }
-      let bucket_resource_id = self.resolve_mail_bucket_resource_id(tenant_id).await?;
+      let bundle_buckets = {
+        let active = self.active_bundle.borrow();
+        let Some(bindings) = active.as_ref() else {
+          return Err(WorkerErr::EmailDenied(Box::from(
+            "no active bundle for email binding",
+          )));
+        };
+        if bindings.tenant_id != tenant_id {
+          return Err(WorkerErr::EmailDenied(Box::from(
+            "email binding tenant mismatch",
+          )));
+        }
+        match binding {
+          Some(name) if !bindings.email.contains_key(name) => {
+            return Err(WorkerErr::EmailDenied(
+              format!("unknown email binding `{name}`").into(),
+            ));
+          }
+          None if bindings.email.is_empty() => {
+            return Err(WorkerErr::EmailDenied(Box::from(
+              "active bundle declares no email binding",
+            )));
+          }
+          _ => bindings.bucket_spec_li.clone(),
+        }
+      };
+      let bucket_resource_id = self
+        .resolve_mail_bucket_resource_id(tenant_id, &bundle_buckets)
+        .await?;
       mail_email_binding(
         self.engine.backend.clone(),
         self.obj.clone(),
@@ -456,7 +483,7 @@ mod sql_host {
         self
           .host
           .emit_s3_event(
-            self.host.active_tenant.get(),
+            self.host.active_tenant_raw(),
             &self.binding,
             key,
             "put",
@@ -472,7 +499,7 @@ mod sql_host {
       let deleted_idx_li = self.adapter.delete_batch_idx(key_li).await?;
       let deleted = deleted_idx_li.len();
       if deleted > 0 {
-        let tenant_id = self.host.active_tenant.get();
+        let tenant_id = self.host.active_tenant_raw();
         for idx in deleted_idx_li {
           if let Some(key) = key_li.get(idx) {
             self
@@ -538,12 +565,11 @@ mod sql_host {
     type Sql<'a> = ServerSqlBinding<B>;
 
     fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
-      let tid = self.active_tenant.get();
       let adapter = self
-        .obj_map
+        .active_bundle
         .borrow()
-        .get(&tid)
-        .and_then(|map| map.get(binding))
+        .as_ref()
+        .and_then(|b| b.obj.get(binding))
         .cloned()
         .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?;
       Ok(ServerObjBinding {
@@ -577,7 +603,11 @@ mod sql_host {
       let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
-        let tenant = TenantId::new(self.active_tenant.get())
+        let tenant = self
+          .active_bundle
+          .borrow()
+          .as_ref()
+          .map(|b| b.tenant_id)
           .ok_or_else(|| WorkerErr::EmailDenied(Box::from("no active tenant for email binding")))?;
         self
           .resolve_mail_binding(tenant, Some(binding))
@@ -603,7 +633,11 @@ mod sql_host {
       let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
-        let active = TenantId::new(self.active_tenant.get())
+        let active = self
+          .active_bundle
+          .borrow()
+          .as_ref()
+          .map(|b| b.tenant_id)
           .ok_or_else(|| WorkerErr::EmailDenied(Box::from("no active tenant for email blob")))?;
         if blob.tenant_id != active {
           return Err(WorkerErr::EmailDenied(Box::from(
@@ -629,9 +663,13 @@ mod sql_host {
       let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
-        if let Some(active) = TenantId::new(self.active_tenant.get())
-          && active != tenant_id
-        {
+        let active = self
+          .active_bundle
+          .borrow()
+          .as_ref()
+          .map(|b| b.tenant_id)
+          .ok_or_else(|| WorkerErr::EmailDenied(Box::from("no active bundle for email account")))?;
+        if active != tenant_id {
           return Err(WorkerErr::EmailDenied(Box::from(
             "email account tenant mismatch",
           )));

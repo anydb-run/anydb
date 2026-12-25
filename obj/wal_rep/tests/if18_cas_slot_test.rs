@@ -540,10 +540,13 @@ async fn if103_delayed_old_request_overwrite_rejected_small_and_stream() {
     };
     assert_eq!(m_win.epoch, Epoch(3));
 
-    // Unblock delayed old commit: must fail and never overwrite m_win.
+    // Unblock delayed old commit: must fail with VersionConflict and never overwrite m_win.
     commit_gate.open();
     let old_err = old_task.await.unwrap().unwrap_err();
-    assert!(matches!(old_err, ObjErr::Backend(_)), "got {old_err:?}");
+    assert!(
+      matches!(old_err, ObjErr::VersionConflict { .. }),
+      "got {old_err:?}"
+    );
     verify_all_majorities_read(&backing, &key, &win_payload, m_win.version).await;
 
     // 2. Delayed old prepare arriving after newer write committed.
@@ -600,4 +603,42 @@ async fn if103_delayed_old_request_overwrite_rejected_small_and_stream() {
     );
     verify_all_majorities_read(&backing2, &key2, &win_payload2, m_win2.version).await;
   }
+}
+
+#[hio::test]
+async fn r3l5_03_delete_if_version_prepared_preempted_by_overwrite_returns_false() {
+  let backing = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
+  let key = ObjKey::parse("r3l5_03/delete-if-ver-preempted").unwrap();
+  let seeder = make_writer(&backing, WriterHooks::none(), 100);
+  let m1 = seeder
+    .put(&key, b"v1-initial", PutCond::if_absent())
+    .await
+    .unwrap();
+
+  // Writer A enters prepare for delete_if_version(key, v1) and pauses before commit.
+  let commit_gate = AsyncGate::closed();
+  let mut hooks_a = WriterHooks::none();
+  hooks_a.hold_commit_gate = Some(commit_gate.clone());
+  let writer_a = make_writer(&backing, hooks_a, 101);
+  let k_a = key.clone();
+  let del_task = spawn_local(async move { writer_a.delete_if_version(&k_a, m1.version).await });
+  commit_gate.wait_entered().await;
+
+  // Writer B overwrites the key, clearing Writer A's unresolved prepare and committing v2.
+  let writer_b = make_writer(&backing, WriterHooks::none(), 202);
+  let m2 = writer_b
+    .put(&key, b"v2-overwrite", PutCond::overwrite())
+    .await
+    .unwrap();
+  assert!(m2.version > m1.version);
+
+  // Writer A resumes commit_prepared_quorum: VersionConflict surfaces and delete_if_version yields false.
+  commit_gate.open();
+  let deleted = del_task.await.unwrap().unwrap();
+  assert!(!deleted, "preempted delete_if_version must return false");
+
+  let got = writer_b.get(&key).await.unwrap();
+  assert_eq!(got.meta.version, m2.version);
+  assert_eq!(got.data, b"v2-overwrite");
+  verify_all_majorities_read(&backing, &key, b"v2-overwrite", m2.version).await;
 }

@@ -25,7 +25,7 @@ use anydb_srv::{
   server::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::{boot_node_witness_with_relay, cluster_memento_node_id},
+    node_witness::boot_node_witness_with_relay,
   },
 };
 use hio::{Either, current_net_core, rt::run_each_unpinned_with, select, spawn_local, time::sleep};
@@ -62,7 +62,7 @@ fn gate2_single_witness_fenced_rejects_lease_and_topo_immediately() {
     let log = HioFsDurableLog::open(hio::current_driver().clone(), dir.join("w1"))
       .await
       .expect("open log");
-    let mid = cluster_memento_node_id(1).unwrap();
+    let mid = memento_hash::NodeId(1);
     let cons_cfg = ConsensusCfg {
       self_id: mid,
       member_li: vec![mid],
@@ -153,7 +153,8 @@ fn gate2_single_witness_fenced_rejects_lease_and_topo_immediately() {
     assert!(
       matches!(
         topo_err,
-        anydb_cluster_consensus::DriverErr::Fenced | anydb_cluster_consensus::DriverErr::Closed
+        anydb_cluster_consensus::DriverErr::Consensus(quepaxa_io::ConsensusErr::Fenced)
+          | anydb_cluster_consensus::DriverErr::Closed
       ),
       "unexpected fenced witness error: {topo_err:?}"
     );

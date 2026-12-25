@@ -1,5 +1,10 @@
 use core::future::Future;
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+  cell::{Cell, RefCell},
+  collections::VecDeque,
+  rc::Rc,
+  time::Duration,
+};
 
 use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
@@ -125,6 +130,8 @@ struct TrackReplica {
   early_truncate_after_chunks: Rc<Cell<Option<usize>>>,
   fail_get_stream_corrupt: Rc<Cell<bool>>,
   get_cnt: Rc<Cell<usize>>,
+  record_chunk_ptrs: Rc<Cell<bool>>,
+  chunk_ptrs: Rc<RefCell<Vec<usize>>>,
 }
 
 impl TrackReplica {
@@ -137,6 +144,8 @@ impl TrackReplica {
       early_truncate_after_chunks: Rc::new(Cell::new(None)),
       fail_get_stream_corrupt: Rc::new(Cell::new(false)),
       get_cnt: Rc::new(Cell::new(0)),
+      record_chunk_ptrs: Rc::new(Cell::new(false)),
+      chunk_ptrs: Rc::new(RefCell::new(Vec::new())),
     }
   }
 }
@@ -202,7 +211,25 @@ impl ObjStreamStore for TrackReplica {
     if delay > 0 {
       sleep(Duration::from_millis(delay)).await;
     }
-    let mut meta = self.inner.put_stream(init, next_chunk).await?;
+    let mut meta = if self.record_chunk_ptrs.get() {
+      let ptrs = Rc::clone(&self.chunk_ptrs);
+      self
+        .inner
+        .put_stream(init, move || {
+          let fut = next_chunk();
+          let ptrs = Rc::clone(&ptrs);
+          async move {
+            let chunk = fut.await?;
+            if let Some(ref c) = chunk {
+              ptrs.borrow_mut().push(c.as_ptr() as usize);
+            }
+            Ok(chunk)
+          }
+        })
+        .await?
+    } else {
+      self.inner.put_stream(init, next_chunk).await?
+    };
     if self.tamper_put_checksum.get() {
       meta.checksum = Checksum::new(meta.checksum.alg, meta.checksum.value ^ 0xDEAD_BEEF);
     }
@@ -440,4 +467,58 @@ async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
     ]
   );
   assert_eq!(w1.get(&key).await.unwrap().data, b"w2-a1");
+}
+
+#[hio::test]
+async fn r3l5_03_put_stream_fanout_moves_last_replica_chunk_within_n_minus_1_copies() {
+  let (wal, reps) = make_tracked_group();
+  for rep in &reps {
+    rep.record_chunk_ptrs.set(true);
+  }
+  let c0 = vec![b'a'; 64];
+  let c1 = vec![b'b'; 96];
+  let c2 = vec![b'c'; 128];
+  let sent_ptrs = [
+    c0.as_ptr() as usize,
+    c1.as_ptr() as usize,
+    c2.as_ptr() as usize,
+  ];
+  let expected = [c0.as_slice(), c1.as_slice(), c2.as_slice()].concat();
+
+  let chunks = RefCell::new(VecDeque::from(vec![c0, c1, c2]));
+  let key = ObjKey::parse("r3l5_03/stream-move").unwrap();
+  let meta = wal
+    .put_stream(
+      StreamPutInit::new(key.clone(), PutCond::if_absent()),
+      || async { Ok(chunks.borrow_mut().pop_front()) },
+    )
+    .await
+    .unwrap();
+  assert_eq!(meta.size_byte, expected.len() as u64);
+  assert_eq!(wal.get(&key).await.unwrap().data, expected);
+
+  // Across N = 3 replicas, at most N - 1 replicas receive cloned buffers per chunk;
+  // the last active consumer receives the moved Vec<u8> at the exact source pointer.
+  for (chunk_idx, &src_ptr) in sent_ptrs.iter().enumerate() {
+    let mut zero_copy_moves = 0_usize;
+    let mut cloned_deliveries = 0_usize;
+    for rep in &reps {
+      let ptrs = rep.chunk_ptrs.borrow();
+      if let Some(&got_ptr) = ptrs.get(chunk_idx) {
+        if got_ptr == src_ptr {
+          zero_copy_moves += 1;
+        } else {
+          cloned_deliveries += 1;
+        }
+      }
+    }
+    assert_eq!(
+      zero_copy_moves, 1,
+      "chunk {chunk_idx} expected exact zero-copy move to last replica"
+    );
+    assert!(
+      cloned_deliveries < reps.len(),
+      "chunk {chunk_idx} exceeded N - 1 copies: {cloned_deliveries}"
+    );
+  }
 }

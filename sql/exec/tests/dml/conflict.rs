@@ -92,7 +92,7 @@ fn analyze_publishes_column_and_table_stats() -> TestResult {
       assert!(
         events
           .iter()
-          .all(|event| event.0 == org_id && event.1 == db_id)
+          .all(|event| event.0 == OrgId::new(1) && event.1 == DatabaseId::new(2))
       );
       let total = events
         .iter()

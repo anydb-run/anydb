@@ -474,12 +474,15 @@ fn os4_03_tinylfu_admission_rejects_cold_scan_and_admits_meta_high() {
         .await
         .expect("evict meta");
     }
+    // Evict surviving `S3Fifo::Main` MetaHigh entries through `TinyLfuAdmission` before closing.
+    cache.set_mem_max_byte(0);
     cache.close().await.expect("close hybrid cache cleanly");
+    drop(cache);
 
     let mut recover_cfg = RegionCfg::new(dir.join("cache"), 4, 256 * 1024);
     recover_cfg.direct = false;
     recover_cfg.fixed_buf_slots = 16;
-    recover_cfg.recover = RecoverMode::Strict;
+    recover_cfg.recover_mode = RecoverMode::Strict;
     let recovered_disk = open_region_cache(current_driver(), recover_cfg)
       .await
       .expect("strict recover region");

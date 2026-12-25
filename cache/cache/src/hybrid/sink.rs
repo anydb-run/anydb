@@ -308,14 +308,10 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       batch,
       active: true,
     };
-    let mut wrote = 0_usize;
-    let mut max_seq = 0_u64;
-    let mut first_err: Option<DiskCacheErr> = None;
 
-    let max_batch_seq = guard.batch.iter().map(|e| e.seq).max().unwrap_or(0);
-    let res_li = {
+    let outcome = {
       let keys: Vec<[u8; BLOCK_KEY_LEN]> = guard.batch.iter().map(|e| e.raw_key).collect();
-      match self
+      self
         .disk
         .put_batch_if_live(&keys, |idx, raw_key| {
           let seq = guard.batch[idx].seq;
@@ -328,48 +324,12 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
             .map(|e| e.val.clone())
         })
         .await
-      {
-        Ok(res_li) => res_li,
-        Err(err) => {
-          self.queue.borrow_mut().last_err = Some((max_batch_seq, err.clone_err()));
-          self.stats.borrow_mut().write_failed += 1;
-          return Err(err);
-        }
-      }
     };
-    let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
-    {
-      let mut q = self.queue.borrow_mut();
-      let mut st = self.stats.borrow_mut();
-      for (entry, res) in guard.batch.drain(..).zip(res_li) {
-        let len = entry.len;
-        let seq = entry.seq;
-        max_seq = max_seq.max(seq);
-        if !settle_inflight(&mut q, entry.raw_key, seq, len, &mut stale_key_li) {
-          continue;
-        }
-        match res {
-          Ok(true) => {
-            wrote += 1;
-            st.write_flushed += 1;
-            st.disk_write_bytes = st.disk_write_bytes.saturating_add(len as u64);
-          }
-          Ok(false) => {}
-          Err(err) => {
-            q.last_err = Some((seq, err.clone_err()));
-            st.write_failed += 1;
-            if first_err.is_none() {
-              first_err = Some(err);
-            }
-          }
-        }
-      }
-    }
-    for raw_key in stale_key_li {
-      self.disk.remove(&raw_key);
-    }
+    let batch_ok = outcome.is_ok();
+    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.batch, outcome);
 
-    if flush_disk
+    if batch_ok
+      && flush_disk
       && self.disk.has_unflushed()
       && let Err(err) = self.disk.flush().await
     {
@@ -388,6 +348,73 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       Some(err) => Err(err),
       None => Ok(wrote),
     }
+  }
+
+  fn settle_drain_batch(
+    &self,
+    batch: &mut VecDeque<DrainEntry>,
+    outcome: DiskCacheResult<Vec<DiskCacheResult<bool>>>,
+  ) -> (usize, u64, Option<DiskCacheErr>) {
+    let mut wrote = 0_usize;
+    let mut max_seq = 0_u64;
+    let mut first_err: Option<DiskCacheErr> = None;
+    let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
+    {
+      let mut q = self.queue.borrow_mut();
+      let mut st = self.stats.borrow_mut();
+      match outcome {
+        Ok(res_li) => {
+          for (entry, res) in batch.drain(..).zip(res_li) {
+            max_seq = max_seq.max(entry.seq);
+            if !settle_inflight(
+              &mut q,
+              entry.raw_key,
+              entry.seq,
+              entry.len,
+              &mut stale_key_li,
+            ) {
+              continue;
+            }
+            match res {
+              Ok(true) => {
+                wrote += 1;
+                st.write_flushed += 1;
+                st.disk_write_bytes = st.disk_write_bytes.saturating_add(entry.len as u64);
+              }
+              Ok(false) => {}
+              Err(err) => {
+                q.last_err = Some((entry.seq, err.clone_err()));
+                st.write_failed += 1;
+                if first_err.is_none() {
+                  first_err = Some(err);
+                }
+              }
+            }
+          }
+        }
+        Err(err) => {
+          // Batch aborted before writing any entry (e.g. pending tombstone drain failed);
+          // settle all inflight items without requeueing so failed writes never livelock.
+          for entry in batch.drain(..) {
+            max_seq = max_seq.max(entry.seq);
+            let _ = settle_inflight(
+              &mut q,
+              entry.raw_key,
+              entry.seq,
+              entry.len,
+              &mut stale_key_li,
+            );
+          }
+          q.last_err = Some((max_seq, err.clone_err()));
+          st.write_failed += 1;
+          first_err = Some(err);
+        }
+      }
+    }
+    for raw_key in stale_key_li {
+      self.disk.remove(&raw_key);
+    }
+    (wrote, max_seq, first_err)
   }
 
   pub(super) async fn drain_to_watermark(&self) -> DiskCacheResult<usize> {

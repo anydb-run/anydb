@@ -1,18 +1,20 @@
+use std::{error, rc::Rc};
+
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_catalog::ColumnMeta;
 use anydb_exec::{
-  HashJoinExec, JoinKind, PhysExec, Predicate, ScalarExpr, ScanExec, TableScanExec,
+  AggSpec, AggregateExec, DataRow, FilterExec, HashJoinExec, JoinKind, PhysExec, Predicate,
+  ScalarExpr,
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_type::Epoch;
+use anydb_plan::AggFunc;
 use anydb_store::TableStore;
 use hio::MockRuntime;
-use hio_sync::Mutex;
 
 use super::{
-  super::{Error, TestResult, ctx, int, value_exec},
-  RecordingKvStore, clone_store, collect_rec, probe_scan, rec_values, rf_meta, seed_one_col,
-  seed_two_col, sort_rows,
+  super::{Error, TestResult, collect, int, value_exec},
+  RecordingKvStore, clone_store, collect_rec, probe_scan, rec_ctx, rec_values, rf_meta,
+  seed_one_col, seed_two_col, sort_rows,
 };
 
 #[test]
@@ -302,4 +304,4 @@ fn r22p8_sync_col_probe_matches_fallback_across_shapes() -> TestResult {
   Ok(())
 }
 
-include!("r22p7_r22p8_hash_join_agg_rf.rs");
+include!("../r22p7_r22p8_hash_join_agg_rf.rs");

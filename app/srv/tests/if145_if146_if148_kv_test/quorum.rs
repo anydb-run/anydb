@@ -8,7 +8,7 @@ use std::{
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_srv::{
-  Error as SrvError,
+  error::Error as SrvError,
   role::{CompiledRoleMask, validate_node_roles},
   server::{
     node::boot_node_obj,
@@ -369,12 +369,15 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
           &stop,
         )
         .await;
+        let Err(err) = res else {
+          panic!("port conflict must fail KV boot with bind/server error");
+        };
         assert!(
           matches!(
-            res,
-            Err(SrvError::Io(_) | SrvError::Hio(_) | SrvError::Server(_))
+            err,
+            SrvError::Io(_) | SrvError::Hio(_) | SrvError::Server(_)
           ),
-          "port conflict must fail KV boot with bind/server error, got {res:?}"
+          "port conflict must fail KV boot with bind/server error, got {err:?}"
         );
         stop.trigger();
         for h in obj_store.1 {
@@ -388,9 +391,15 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
       hio::Runtime::new().expect("rt 157chk").block_on(async {
         let stop = Shutdown::new();
         let chk_res = boot_node_kv(&chk_cfg, chk_roles, 97, 0, None, &stop).await;
+        let Err(chk_err) = chk_res else {
+          panic!("failed node 20 must never appear active in witness DATA ring");
+        };
         assert!(
-          matches!(chk_res, Err(SrvError::Server(_) | SrvError::Kv(_))),
-          "failed node 20 must never appear active in witness DATA ring, got {chk_res:?}"
+          matches!(
+            chk_err,
+            SrvError::Invalid(_) | SrvError::Server(_) | SrvError::Kv(_)
+          ),
+          "failed node 20 must never appear active in witness DATA ring, got {chk_err:?}"
         );
         stop.trigger();
       });
@@ -428,12 +437,15 @@ fn if157_bind_before_announce_and_port_release_on_boot_failure() {
           &stop,
         )
         .await;
+        let Err(err) = res else {
+          panic!("unreachable seed must fail KV boot with server/transport error");
+        };
         assert!(
           matches!(
-            res,
-            Err(SrvError::Server(_) | SrvError::Hio(_) | SrvError::Io(_))
+            err,
+            SrvError::Server(_) | SrvError::Hio(_) | SrvError::Io(_)
           ),
-          "unreachable seed must fail KV boot with server/transport error, got {res:?}"
+          "unreachable seed must fail KV boot with server/transport error, got {err:?}"
         );
         stop.trigger();
         for h in obj_store.1 {

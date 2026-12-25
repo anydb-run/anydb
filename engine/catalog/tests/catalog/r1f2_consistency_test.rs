@@ -108,7 +108,7 @@ fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
         .get_table_rc(ORG, DB, SCHEMA, TABLE, budget)
         .await?
         .map(|meta| (meta.table_id, meta.name.clone())),
-      Some((TABLE, "orders".to_owned()))
+      Some((TABLE, "orders".into()))
     );
     catalog
       .cache()

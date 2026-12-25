@@ -31,6 +31,8 @@ use ihash::{HashSet, HashSetExt};
 use sd_reload::DrainGate;
 
 pub use self::config::{PreloadedServices, validate_startup_for};
+#[cfg(all(feature = "dns", feature = "mail_send"))]
+pub use self::dns::spawn_dns_listeners_with_keyring;
 #[cfg(feature = "dns")]
 pub use self::dns::{spawn_dns_listeners, spawn_dns_listeners_with_gate};
 #[cfg(feature = "mail_send")]
@@ -38,9 +40,9 @@ pub use self::mail::{
   MAX_ACTIVE_MAIL_SESSIONS, MailPortOpt, spawn_mail_listener_for_role, spawn_mail_listeners,
   spawn_mail_listeners_with_gate,
 };
-#[cfg(feature = "mail_send")]
-use crate::error::Error;
 use crate::error::Result;
+#[cfg(feature = "mail_send")]
+use crate::{error::Error, server::admin_uds::AdminMailInitCfg};
 
 #[cfg(feature = "mail_send")]
 pub(super) fn map_mail_kv_err(err: impl Display) -> anydb_mail_server::Error {
@@ -168,7 +170,7 @@ pub async fn init_root_mail_base<B: KvStore + Clone, O: ObjStore>(
 pub(crate) fn admin_mail_init_from_preloaded<O>(
   preloaded: Option<&PreloadedServices>,
   obj: Option<O>,
-) -> crate::server::admin_uds::AdminMailInitCfg<O> {
+) -> AdminMailInitCfg<O> {
   let mail_enabled = preloaded.is_some_and(|pre| pre.mail.is_some());
   #[cfg(feature = "dns")]
   let root_base = preloaded
@@ -176,7 +178,7 @@ pub(crate) fn admin_mail_init_from_preloaded<O>(
     .and_then(|dns| dns.root_base.clone());
   #[cfg(not(feature = "dns"))]
   let root_base = None;
-  crate::server::admin_uds::AdminMailInitCfg {
+  AdminMailInitCfg {
     mail_enabled,
     obj,
     root_base,
@@ -255,11 +257,13 @@ pub fn spawn_core_services_preloaded<
   if opt.enable_dns
     && let Some(dns) = opt.preloaded.dns.clone()
   {
-    handle_li.extend(spawn_dns_listeners_with_gate(
+    let keyring = opt.preloaded.dkim_keyring.clone().unwrap_or_default();
+    handle_li.extend(spawn_dns_listeners_with_keyring(
       backend.clone(),
       stop,
       dns,
       opt.gate.cloned(),
+      keyring,
     )?);
   }
   #[cfg(not(feature = "dns"))]
@@ -272,12 +276,18 @@ pub fn spawn_core_services_preloaded<
         "mail service requires a configured ObjStore backend",
       ))
     })?;
+    let keyring = opt.preloaded.dkim_keyring.clone().ok_or_else(|| {
+      Error::Invalid(String::from(
+        "mail service requires a preloaded DKIM master keyring",
+      ))
+    })?;
     handle_li.extend(spawn_mail_listeners_with_gate(
       backend,
       obj_store,
       stop,
       mail,
       opt.gate.cloned(),
+      keyring,
     )?);
   }
   Ok(handle_li)

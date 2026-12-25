@@ -544,15 +544,17 @@ impl MergeStream {
     ctx: &StreamCtx<'_>,
     build_opts: PartBuildOpts<'_>,
   ) -> CompactResult<PartOutcome> {
-    self.next_part_inner(store, ctx, build_opts, None).await
+    self
+      .next_part_inner(store, ctx, build_opts, None::<&mut fn(&[u8], &[u8])>)
+      .await
   }
 
-  async fn next_part_inner<O: ObjStore>(
+  async fn next_part_inner<O: ObjStore, F: FnMut(&[u8], &[u8])>(
     &mut self,
     store: &CompactionsStore<O>,
     ctx: &StreamCtx<'_>,
     build_opts: PartBuildOpts<'_>,
-    mut on_live: Option<&mut dyn FnMut(&[u8], &[u8])>,
+    mut on_live: Option<&mut F>,
   ) -> CompactResult<PartOutcome> {
     let (mut builder, compression, filter_policy, block_size_byte) = build_sst_builder_with_domain(
       ctx.job.target_level,

@@ -24,7 +24,7 @@ fn recursive_state_rejects_budget_overflow_at_exact_boundary() {
   let row_byte = recursive_row_work_mem_byte_for_test(&row);
   let two_row_byte = row_byte.saturating_mul(2);
   let mut exact = RecursiveRun::new(1, true, two_row_byte);
-  assert_eq!(exact.accept_row(&row), Ok(true));
+  assert!(matches!(exact.accept_row(&row), Ok(true)));
   assert_eq!(exact.retained_byte_for_test(), two_row_byte);
   let mut over = RecursiveRun::new(1, true, two_row_byte.saturating_sub(1));
   assert!(matches!(over.accept_row(&row), Err(Error::WorkMemExceeded)));
@@ -34,7 +34,7 @@ fn recursive_state_rejects_budget_overflow_at_exact_boundary() {
 fn recursive_union_dedup_does_not_charge_duplicate_rows() {
   let row = vec![OwnedDatum::Int8(7)];
   let mut run = RecursiveRun::new(1, false, usize::MAX);
-  assert_eq!(run.accept_row(&row), Ok(true));
+  assert!(matches!(run.accept_row(&row), Ok(true)));
   let used = run.retained_byte_for_test();
   assert!(matches!(run.accept_row(&row), Ok(false)));
   assert_eq!(run.retained_byte_for_test(), used);

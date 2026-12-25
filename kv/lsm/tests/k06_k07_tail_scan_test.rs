@@ -527,7 +527,7 @@ async fn os4_04_tail_cache_put_error_propagates_without_swallowing() {
   cfg.block_size_byte = MIN_BLOCK_SIZE;
   cfg.memtable_max_byte = 64 * 1024;
 
-  let lsm = LsmEngine::open_with_cache(
+  let lsm: LsmEngine<CountingObjStore, PlatDriver, FailPutCache> = LsmEngine::open_with_cache(
     cfg,
     obj,
     FailPutCache {

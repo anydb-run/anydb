@@ -202,6 +202,12 @@ impl NodeTopoCoord {
     .map_err(|err| Error::Server(format!("failed to spawn topo coord actor: {err}")))
   }
 
+  /// Returns `true` after the Core-0 coordinator actor has stopped and closed its lifecycle guard.
+  #[must_use]
+  pub fn is_stopped(&self) -> bool {
+    self.stopped_rx.is_closed()
+  }
+
   async fn request_cmd<R: Send>(
     &self,
     make: impl FnOnce(MAsyncTx<mpmc::One<R>>) -> TopoCoordCmd,

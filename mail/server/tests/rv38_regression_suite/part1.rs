@@ -14,8 +14,12 @@ fn rv38_01_dual_server_concurrent_async_spool_zero_collision_and_budget_enforced
       mem_budget_byte: 1024 * 1024,
       ..MailServerConfig::default()
     };
-    let srv_a = MailServer::try_with_parts(plane_a, cfg.clone(), TestNoopEmitter).expect("srv_a");
-    let srv_b = MailServer::try_with_parts(plane_b, cfg, TestNoopEmitter).expect("srv_b");
+    let srv_a = MailServer::try_with_parts(plane_a, cfg.clone(), TestNoopEmitter)
+      .expect("srv_a")
+      .with_bucket_resource_id(1);
+    let srv_b = MailServer::try_with_parts(plane_b, cfg, TestNoopEmitter)
+      .expect("srv_b")
+      .with_bucket_resource_id(1);
 
     let route = match srv_a
       .route_recipient("alice@spool.example", 10)
@@ -199,6 +203,7 @@ fn rv38_02_unauth_arf_dos_blocked_and_multi_tenant_scoped() {
     };
     let srv = MailServer::try_with_parts(plane.clone(), fbl_cfg, TestNoopEmitter)
       .expect("srv")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(dns));
 
     // 1. Unauthenticated forged ARF delivered to ordinary user `alice@t2.example` OR `fbl@t2.example`

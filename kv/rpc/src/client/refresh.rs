@@ -29,6 +29,7 @@ struct ShardRefreshSlot {
   shard: ShardId,
   in_queue: bool,
   waiter_cnt: usize,
+  fire_and_forget: bool,
   outcome: Option<Option<TopoUpdate>>,
   waker_li: Vec<(u64, Waker)>,
 }
@@ -47,7 +48,7 @@ impl Drop for RefreshWaiterGuard<'_> {
       let mut s = self.slot.borrow_mut();
       s.waker_li.retain(|(wid, _)| *wid != self.waiter_id);
       s.waiter_cnt = s.waiter_cnt.saturating_sub(1);
-      let remove = s.waiter_cnt == 0 && s.outcome.is_none();
+      let remove = s.waiter_cnt == 0 && !s.fire_and_forget && s.outcome.is_none();
       let dec = remove && s.in_queue;
       if remove {
         s.in_queue = false;
@@ -139,7 +140,7 @@ impl TopoRefreshHub {
               .queued_live
               .set(self.queued_live.get().saturating_sub(1));
           }
-          if s.waiter_cnt > 0 && s.outcome.is_none() {
+          if (s.waiter_cnt > 0 || s.fire_and_forget) && s.outcome.is_none() {
             return Poll::Ready(Some((req_id, s.shard)));
           }
         }
@@ -182,6 +183,48 @@ impl TopoRefreshHub {
     }
   }
 
+  pub(super) fn nudge(&self, shard: ShardId) {
+    if self.closed.get() {
+      return;
+    }
+    if let Some(slot) = self.by_shard.borrow().get(&shard)
+      && slot.borrow().outcome.is_none()
+    {
+      return;
+    }
+    if self.by_shard.borrow().len() >= MAX_TOPO_REFRESH_QUEUE {
+      return;
+    }
+    let req_id = {
+      let next = self.next_req_id.get().wrapping_add(1).max(1);
+      self.next_req_id.set(next);
+      next
+    };
+    let slot = Rc::new(RefCell::new(ShardRefreshSlot {
+      req_id,
+      shard,
+      in_queue: true,
+      waiter_cnt: 0,
+      fire_and_forget: true,
+      outcome: None,
+      waker_li: Vec::new(),
+    }));
+    self.by_shard.borrow_mut().insert(shard, Rc::clone(&slot));
+    self.by_req_id.borrow_mut().insert(req_id, Rc::clone(&slot));
+    if self.queue.borrow().len() >= MAX_TOPO_REFRESH_QUEUE * 2 {
+      let by_req_id = self.by_req_id.borrow();
+      self
+        .queue
+        .borrow_mut()
+        .retain(|id| by_req_id.contains_key(id));
+    }
+    self.queue.borrow_mut().push_back(req_id);
+    self.queued_live.set(self.queued_live.get() + 1);
+    if let Some(w) = self.sub_waker.borrow_mut().take() {
+      w.wake();
+    }
+  }
+
   pub(super) async fn request(
     &self,
     shard: ShardId,
@@ -219,6 +262,7 @@ impl TopoRefreshHub {
         shard,
         in_queue: true,
         waiter_cnt: 1,
+        fire_and_forget: false,
         outcome: None,
         waker_li: Vec::new(),
       }));

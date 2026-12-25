@@ -371,6 +371,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     conf_dir: PathBuf::from(DEFAULT_CONF_DIR),
     shutdown_grace_ms: 100,
     node: NodeRoleCfg::default(),
+    dir_services: Default::default(),
   };
   assert!(cfg.admin_listen.ip().is_loopback());
   let pg_cfg = cfg

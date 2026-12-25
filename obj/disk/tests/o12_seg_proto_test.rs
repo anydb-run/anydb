@@ -112,12 +112,21 @@ fn segment_frame_and_seal_ext_roundtrip() {
     key,
     payload,
   );
-  let fh_dec = FrameHeader::decode(fh.as_bytes()).unwrap();
-  assert_eq!(fh_dec.codec_kind(), CodecKind::Lz4Fast);
-  assert_eq!(fh_dec.stream(), StreamClass::ColdRepack);
+  let mut fh_dec = FrameHeader::decode(fh.as_bytes()).unwrap();
+  assert_eq!(fh_dec.codec_kind(), Ok(CodecKind::Lz4Fast));
+  assert_eq!(fh_dec.stream(), Ok(StreamClass::ColdRepack));
   assert_eq!(fh_dec.tier_id.get(), 3);
   assert_eq!(fh_dec.dict_id.get(), 77);
   assert_eq!(fh_dec.verify_record(key, payload), Ok(()));
+
+  // Invalid codec / stream_class wire tags must return explicit errors instead of falling back.
+  fh_dec.codec = 0xFE;
+  fh_dec.stream_class = 0xFD;
+  assert_eq!(fh_dec.codec_kind(), Err(SegProtoErr::InvalidField("codec")));
+  assert_eq!(
+    fh_dec.stream(),
+    Err(SegProtoErr::InvalidField("stream_class"))
+  );
 
   let mut corrupt = payload.to_vec();
   corrupt[0] ^= 0x80;

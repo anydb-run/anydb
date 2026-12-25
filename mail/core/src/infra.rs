@@ -24,7 +24,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
-    HostIpRecord::put(&mut txn, &row).await?;
+    if let Err(err) = HostIpRecord::put(&mut txn, &row).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(())
   }
@@ -40,14 +43,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       host_id,
     };
-    Ok(HostIpRecord::get(&txn, &key).await?)
+    let row_res = HostIpRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Lists all host IP reports in `tenant_id`.
   pub async fn list_host_ips(&self, tenant_id: TenantId) -> Result<Vec<HostIpRecord>> {
     let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await
+    let res = self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Looks up a host report by unique host name.
@@ -57,31 +64,30 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     host_name: &str,
   ) -> Result<Option<HostIpRecord>> {
     let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
-    let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(host_name)];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = self
-      .rel
-      .lookup(&txn, HostIpRecord::TABLE, &shard, HOST_IP_IDX_NAME, &key_li)
-      .await?;
-    for handle in handle_li {
-      let decoded = HostIpRecordKey::decode(handle.as_slice())?;
-      let key = HostIpRecordKey {
-        tenant_id: tenant_id.get(),
-        host_id: decoded.host_id,
-      };
-      if let Some(row) = HostIpRecord::get(&txn, &key).await?
-        && row.host_name == host_name
-      {
-        return Ok(Some(row));
+    let res: Result<Option<HostIpRecord>> = async {
+      let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(host_name)];
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let handle_li = self
+        .rel
+        .lookup(&txn, HostIpRecord::TABLE, &shard, HOST_IP_IDX_NAME, &key_li)
+        .await?;
+      for handle in handle_li {
+        let decoded = HostIpRecordKey::decode(handle.as_slice())?;
+        let key = HostIpRecordKey {
+          tenant_id: tenant_id.get(),
+          host_id: decoded.host_id,
+        };
+        if let Some(row) = HostIpRecord::get(&txn, &key).await?
+          && row.host_name == host_name
+        {
+          return Ok(Some(row));
+        }
       }
+      Ok(None)
     }
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for row in self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await? {
-      if row.host_name == host_name {
-        return Ok(Some(row));
-      }
-    }
-    Ok(None)
+    .await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Inserts or replaces one host health row.
@@ -93,7 +99,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, HostHealthRecord::TABLE).await?;
-    HostHealthRecord::put(&mut txn, &row).await?;
+    if let Err(err) = HostHealthRecord::put(&mut txn, &row).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(())
   }
@@ -109,14 +118,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       host_id,
     };
-    Ok(HostHealthRecord::get(&txn, &key).await?)
+    let row_res = HostHealthRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Lists all host health rows in `tenant_id`.
   pub async fn list_host_health(&self, tenant_id: TenantId) -> Result<Vec<HostHealthRecord>> {
     let txn = self.begin_for(tenant_id, HostHealthRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    self.scan_shard_rows::<HostHealthRecord>(&txn, &shard).await
+    let res = self.scan_shard_rows::<HostHealthRecord>(&txn, &shard).await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Creates one logical sending IP pool with a unique name.
@@ -144,7 +157,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       updated_ms: now_ms,
     };
     let mut txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
-    IpPoolRecord::put(&mut txn, &record).await?;
+    if let Err(err) = IpPoolRecord::put(&mut txn, &record).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(record)
   }
@@ -156,31 +172,30 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     pool_name: &str,
   ) -> Result<Option<IpPoolRecord>> {
     let txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
-    let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(pool_name)];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = self
-      .rel
-      .lookup(&txn, IpPoolRecord::TABLE, &shard, IP_POOL_IDX_NAME, &key_li)
-      .await?;
-    for handle in handle_li {
-      let decoded = IpPoolRecordKey::decode(handle.as_slice())?;
-      let key = IpPoolRecordKey {
-        tenant_id: tenant_id.get(),
-        pool_id: decoded.pool_id,
-      };
-      if let Some(row) = IpPoolRecord::get(&txn, &key).await?
-        && row.pool_name == pool_name
-      {
-        return Ok(Some(row));
+    let res: Result<Option<IpPoolRecord>> = async {
+      let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(pool_name)];
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let handle_li = self
+        .rel
+        .lookup(&txn, IpPoolRecord::TABLE, &shard, IP_POOL_IDX_NAME, &key_li)
+        .await?;
+      for handle in handle_li {
+        let decoded = IpPoolRecordKey::decode(handle.as_slice())?;
+        let key = IpPoolRecordKey {
+          tenant_id: tenant_id.get(),
+          pool_id: decoded.pool_id,
+        };
+        if let Some(row) = IpPoolRecord::get(&txn, &key).await?
+          && row.pool_name == pool_name
+        {
+          return Ok(Some(row));
+        }
       }
+      Ok(None)
     }
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for row in self.scan_shard_rows::<IpPoolRecord>(&txn, &shard).await? {
-      if row.pool_name == pool_name {
-        return Ok(Some(row));
-      }
-    }
-    Ok(None)
+    .await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Loads one IP pool row.
@@ -194,7 +209,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       pool_id,
     };
-    Ok(IpPoolRecord::get(&txn, &key).await?)
+    let row_res = IpPoolRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Adds one host/address membership row to a pool.
@@ -206,7 +223,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, IpPoolMemberRecord::TABLE).await?;
-    IpPoolMemberRecord::put(&mut txn, &row).await?;
+    if let Err(err) = IpPoolMemberRecord::put(&mut txn, &row).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(())
   }
@@ -228,7 +248,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       family_u8,
       addr_key: addr_key.to_vec(),
     };
-    Ok(IpPoolMemberRecord::get(&txn, &key).await?)
+    let row_res = IpPoolMemberRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Lists pool membership rows belonging to `pool_id` (or all if `None`).
@@ -239,9 +261,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Vec<IpPoolMemberRecord>> {
     let txn = self.begin_for(tenant_id, IpPoolMemberRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let rows = self
+    let rows_res = self
       .scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard)
-      .await?;
+      .await;
+    let _ = txn.rollback().await;
+    let rows = rows_res?;
     Ok(match pool_id {
       Some(pid) => rows.into_iter().filter(|row| row.pool_id == pid).collect(),
       None => rows,
@@ -285,10 +309,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           ) {
             continue;
           }
+          let _ = txn.rollback().await;
           return Err(err.into());
         }
       }
     }
+    let _ = txn.rollback().await;
     Err(Error::Conflict)
   }
 
@@ -297,7 +323,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, V6LeaseRecord::TABLE).await?;
-    V6LeaseRecord::put(&mut txn, &row).await?;
+    if let Err(err) = V6LeaseRecord::put(&mut txn, &row).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(())
   }
@@ -315,6 +344,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       domain_id,
       host_id,
     };
-    Ok(V6LeaseRecord::get(&txn, &key).await?)
+    let row_res = V6LeaseRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 }

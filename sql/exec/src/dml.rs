@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
-  ColId, HandleKind, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget,
+  ColId, HandleKind, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget, cold_pin,
 };
 use anydb_index::{
   Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow, compile_expr,

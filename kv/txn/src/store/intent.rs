@@ -16,9 +16,11 @@ use hlc_clock::{HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
 
 use super::LsmKvStore;
-use crate::participant::{
-  IntentRecord, TxnDecision, TxnStatus, participant_abort_with_gate, participant_status,
-  participant_unlock_with_gate,
+use crate::{
+  participant::{IntentRecord, TxnDecision, TxnStatus},
+  participant_resolve::{
+    participant_abort_with_gate, participant_status, participant_unlock_with_gate,
+  },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -210,7 +212,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   ) -> KvResult<()> {
     participant_unlock_with_gate(
       &self.shared.shard_li[shard_idx],
-      &self.shared.clock,
       intent.txn_id,
       intent.start_ts,
       &[key.to_vec()],

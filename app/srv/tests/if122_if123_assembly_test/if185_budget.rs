@@ -71,7 +71,9 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
   };
 
   use anydb_net::Shutdown;
+  use anydb_spi_kv::KvStore;
   use anydb_srv::{
+    error::Error as SrvError,
     role::{CompiledRoleMask, NodeRole, validate_node_roles},
     server::{
       node::boot_node_obj,
@@ -123,7 +125,7 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
     assert!(
       matches!(
         res,
-        Err(anydb_srv::Error::Invalid(ref msg)) if msg.contains("memory") || msg.contains("probe")
+        Err(SrvError::Invalid(ref msg)) if msg.contains("memory") || msg.contains("probe")
       ),
       "failed memory probe must reject KV boot: {:?}",
       res.err()

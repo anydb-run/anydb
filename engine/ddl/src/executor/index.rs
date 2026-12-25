@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, Error as BaseError, IndexId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms,
+  ColId, Error as BaseError, IndexId, TimeoutBudget, cold_pin, hlc_to_tso_u64, tso_physical_ms,
 };
 use anydb_catalog::{
   CatalogMutation, IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key,
@@ -353,6 +353,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   }
 
   /// Runs the phase transitions of one job after its row is durable.
+  #[inline(never)]
   pub(super) async fn run_index_job<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     build: IndexBuild<'_, P>,
@@ -389,15 +390,15 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       Some(IndexState::Public) => Ok(public_report(next)),
       Some(IndexState::WriteReorg) => {
         let stage = IndexBuildStage::resume(next, index_id);
-        self.run_from_write_reorg(stage, &mut run).await
+        cold_pin(|| self.run_from_write_reorg(stage, &mut run)).await
       }
       Some(IndexState::WriteOnly) => {
         let stage = IndexBuildStage::resume(next, index_id);
-        self.run_from_write_only(stage, &mut run).await
+        cold_pin(|| self.run_from_write_only(stage, &mut run)).await
       }
       Some(IndexState::DeleteOnly) => {
         let stage = IndexBuildStage::resume(next, index_id);
-        self.run_from_delete_only(stage, &mut run).await
+        cold_pin(|| self.run_from_delete_only(stage, &mut run)).await
       }
       Some(IndexState::Absent) | None => {
         let pending = next.index(index_id).is_none().then(|| index.clone());
@@ -405,7 +406,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           stage: IndexBuildStage::resume(next, index_id),
           pending,
         };
-        self.run_from_absent(stage, &mut run).await
+        cold_pin(|| self.run_from_absent(stage, &mut run)).await
       }
     }
   }

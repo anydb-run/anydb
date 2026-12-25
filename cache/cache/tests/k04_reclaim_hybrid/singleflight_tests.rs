@@ -1,11 +1,11 @@
-use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
+use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll, time::Duration};
 use std::{path::Path, rc::Rc};
 
 use hio_cache::{
   AlwaysAdmit, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg, HybridLoadErr,
   RecoverMode, RegionCache, RegionCfg, WritePolicy,
 };
-use hio_exec::{Executor, spawn_local, yield_now};
+use hio_exec::{Executor, spawn_local, timeout, yield_now};
 use hio_mock::MockDriver;
 use hio_trait::{DriverCfg, ErrorKind, FsDriver, PathView};
 
@@ -524,6 +524,145 @@ fn r2l6_04_init_region_fault_preserves_old_region_and_cleans_tmp() {
         .expect("recovered k0")
         .as_deref(),
       Some(b"alive-v0".as_slice())
+    );
+  });
+}
+
+#[test]
+fn r3l6_01_batch_tombstone_io_error_settles_without_requeue_livelock() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/r3l6_01_batch_tombstone_err");
+
+  exec.block_on(async {
+    let reg_cfg = RegionCfg::new(dir, 2, 64 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(4096);
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      reg_cfg.with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open region");
+    // Small mem_max_byte forces >1 KiB admitted blocks straight to WriteSink without mem copy.
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(1024).with_write_policy(WritePolicy::WriteOnEviction),
+      disk,
+      GatedLoader::new(true, 1024),
+      AlwaysAdmit,
+    );
+
+    let k_seed = mk_key(71, 0, 512);
+    let k_stage = mk_key(72, 0, 3960);
+    let k_fail = mk_key(73, 0, 2048);
+    let k_recover = mk_key(74, 0, 2048);
+    let k_stage2 = mk_key(75, 0, 3960);
+    let k_close = mk_key(76, 0, 2048);
+
+    // Seed k_seed on disk, then leave k_stage uncommitted in stage_buf (4061 + 24 < 4096)
+    // so invalidating k_seed exceeds write_buf_byte and queues into pending_tombstones.
+    cache
+      .disk()
+      .put(&k_seed.encode(), &vec![0x11_u8; 512])
+      .await
+      .expect("put seed");
+    cache.disk().flush().await.expect("flush seed");
+    cache
+      .disk()
+      .put(&k_stage.encode(), &vec![0x22_u8; 3960])
+      .await
+      .expect("stage block");
+    assert!(cache.disk().has_unflushed());
+    assert!(cache.invalidate(k_seed));
+
+    // Persistent I/O fault fails drain_pending_tombstones_locked() inside put_batch_if_live().
+    driver.write_fault.set(1_000_000);
+    let writes_before = driver.write_cnt.get();
+    cache.insert_admitted_bytes(
+      k_fail,
+      CacheBytes::Slice(Rc::from(vec![0x33_u8; 2048])),
+      CacheHint::Normal,
+    );
+    let drain_res = timeout(Duration::from_secs(2), cache.try_drain_writes())
+      .await
+      .expect("try_drain_writes must not livelock on batch error");
+    assert!(
+      matches!(drain_res, Err(DiskCacheErr::Io(_))),
+      "expected DiskCacheErr::Io from batch failure, got {drain_res:?}"
+    );
+    assert_eq!(
+      driver.write_cnt.get(),
+      writes_before + 1,
+      "single failing batch must not trigger requeue IOPS storm"
+    );
+    let fail_cnt_1 = cache.stats().write_failed;
+    assert!(fail_cnt_1 >= 1);
+    assert_eq!(
+      cache
+        .get_cached_bytes(k_fail, CacheHint::Normal)
+        .await
+        .expect("cache lookup")
+        .as_ref()
+        .map(CacheBytes::as_slice),
+      None::<&[u8]>,
+      "failed batch entry must not linger in pending/inflight queue"
+    );
+
+    // Clear fault and verify fresh writes flush cleanly to disk.
+    driver.write_fault.set(0);
+    let recover_val = vec![0x44_u8; 2048];
+    cache.insert_admitted_bytes(
+      k_recover,
+      CacheBytes::Slice(Rc::from(recover_val.clone())),
+      CacheHint::Normal,
+    );
+    let wrote = timeout(Duration::from_secs(2), cache.try_drain_writes())
+      .await
+      .expect("recovery drain timeout")
+      .expect("recovery drain succeeds");
+    assert_eq!(wrote, 1);
+    assert_eq!(
+      cache
+        .disk()
+        .get_rc(&k_recover.encode())
+        .await
+        .expect("get recovered")
+        .as_deref(),
+      Some(recover_val.as_slice())
+    );
+
+    // Re-arm pending_tombstones + dirty stage and verify close() settles Err(Io) in one pass.
+    cache
+      .disk()
+      .put(&k_stage2.encode(), &vec![0x55_u8; 3960])
+      .await
+      .expect("stage2 block");
+    assert!(cache.invalidate(k_recover));
+    driver.write_fault.set(1_000_000);
+    let writes_before_close = driver.write_cnt.get();
+    cache.insert_admitted_bytes(
+      k_close,
+      CacheBytes::Slice(Rc::from(vec![0x66_u8; 2048])),
+      CacheHint::Normal,
+    );
+    let close_res = timeout(Duration::from_secs(2), cache.close())
+      .await
+      .expect("close must not hang on batch error");
+    assert!(
+      matches!(close_res, Err(DiskCacheErr::Io(_))),
+      "expected DiskCacheErr::Io from close(), got {close_res:?}"
+    );
+    assert_eq!(driver.write_cnt.get(), writes_before_close + 1);
+    assert!(cache.stats().write_failed > fail_cnt_1);
+    assert_eq!(
+      cache
+        .get_cached_bytes(k_close, CacheHint::Normal)
+        .await
+        .expect("cache lookup after close")
+        .as_ref()
+        .map(CacheBytes::as_slice),
+      None::<&[u8]>,
+      "failed batch entry must not linger after close()"
     );
   });
 }

@@ -19,14 +19,13 @@ use anydb_exec::{
   ExecContext, ExecutorMeta, IndexLookUpExec, PhysExec, Predicate, Result as ExecResult,
   ScalarExpr, ScanExec,
 };
-use anydb_index::{Handle, LOCAL_INCLUDE_TAG, index_prefix};
+use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_spi_kv::{CommitRes, KvBatch, KvResult, ScanStatus, ShardFence, VersionedVal};
 use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
-use anydb_tuple::{KeyDatum, encode_key, encode_value};
 use hio::MockRuntime;
 use hio_sync::Mutex;
 use hlc_clock::HlcTs;
@@ -56,7 +55,7 @@ fn is_base_key(key: &[u8]) -> bool {
   key.windows(2).any(|win| win == b"_r") && !is_index_key(key)
 }
 
-struct CountingTxn {
+pub(super) struct CountingTxn {
   inner: ScopedMemKvTxn,
   counter: Rc<ReadCounter>,
 }
@@ -309,10 +308,7 @@ impl anydb_spi_kv::KvStore for CountingStore {
     self.inner.delete_range(fence_li, start, end, deadline)
   }
 
-  pub(super) async fn begin(
-    &self,
-    deadline: Option<DeadlineMs>,
-  ) -> anydb_spi_kv::KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> anydb_spi_kv::KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(CountingTxn {
       inner,

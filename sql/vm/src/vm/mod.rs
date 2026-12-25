@@ -19,6 +19,7 @@ mod eval;
 mod frame;
 mod loop_;
 mod stmt;
+mod stmt_op;
 mod unwind;
 
 use frame::{BlockFrame, CursorSlot, Frame, FrameId};
@@ -280,6 +281,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
   }
 
   /// Runs one routine block and returns its frozen [`RoutineOutput`].
+  #[inline(never)]
   pub async fn run(&mut self, block: &RoutineBlock) -> Result<RoutineOutput> {
     if self.cfg.depth > DEFAULT_MAX_CALL_DEPTH {
       return Err(Error::DepthLimit);
@@ -300,14 +302,14 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         // Every early return leaves the VM without an open cursor, savepoint
         // or lexical frame. A rollback failure is fatal and supersedes the
         // original error because the host may still hold live resources.
-        self.unwind_all(&mut frame_li).await?;
+        Box::pin(self.unwind_all(&mut frame_li)).await?;
         Err(err)
       }
     }
   }
 
   /// Appends one returned row, enforcing the output budget.
-  fn push_output_row(&mut self, row: Vec<OwnedDatum>) -> Result<()> {
+  pub(super) fn push_output_row(&mut self, row: Vec<OwnedDatum>) -> Result<()> {
     if self.max_output_row != 0 && self.output_row_li.len() >= self.max_output_row {
       return Err(Error::OutputLimit);
     }
@@ -315,6 +317,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     Ok(())
   }
 
+  #[inline(never)]
   async fn run_frame<'a>(&mut self, frame_li: &mut Vec<Frame<'a>>) -> Result<Option<OwnedDatum>> {
     loop {
       self.checkpoint().await?;
@@ -355,7 +358,8 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     }
   }
 
-  async fn checkpoint(&mut self) -> Result<()> {
+  #[inline(never)]
+  pub(super) async fn checkpoint(&mut self) -> Result<()> {
     if let Some(token) = &self.abort
       && token.is_aborted()
     {

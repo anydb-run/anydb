@@ -44,6 +44,8 @@ pub use bootstrap::{
 
 use super::sched::BACKGROUND_GROUP;
 use crate::error::{Error, Result};
+#[cfg(feature = "mail_send")]
+use crate::service::init_root_mail_base;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -130,7 +132,7 @@ pub struct AdminUdsResponse {
 
 /// Optional root `mail_cname_base` bootstrap parameters wired into `anydb init` (`ML10`).
 #[cfg(feature = "mail_send")]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminMailInitCfg<O> {
   /// Whether mail service configuration (`mail.nt`) is enabled for this node.
   pub mail_enabled: bool,
@@ -138,6 +140,17 @@ pub struct AdminMailInitCfg<O> {
   pub obj: Option<O>,
   /// Optional default root mail CNAME base domain (e.g. `dns.nt` `root_base`).
   pub root_base: Option<String>,
+}
+
+#[cfg(feature = "mail_send")]
+impl<O> Default for AdminMailInitCfg<O> {
+  fn default() -> Self {
+    Self {
+      mail_enabled: false,
+      obj: None,
+      root_base: None,
+    }
+  }
 }
 
 trait PostInitHook {
@@ -166,7 +179,7 @@ struct MailPostInit<B, O> {
 }
 
 #[cfg(feature = "mail_send")]
-impl<B: KvStore + Clone, O: ObjStore> PostInitHook for MailPostInit<B, O> {
+impl<B: KvStore + Clone, O: ObjStore + Clone> PostInitHook for MailPostInit<B, O> {
   fn validate(&self) -> Result<()> {
     let has_base = self
       .cfg
@@ -191,8 +204,7 @@ impl<B: KvStore + Clone, O: ObjStore> PostInitHook for MailPostInit<B, O> {
       .filter(|s| !s.is_empty());
     match (&self.cfg.obj, base) {
       (Some(obj), Some(base_domain)) => {
-        crate::service::init_root_mail_base(self.backend.clone(), obj.clone(), base_domain, now_ms)
-          .await
+        init_root_mail_base(self.backend.clone(), obj.clone(), base_domain, now_ms).await
       }
       (None, Some(_)) if self.cfg.mail_enabled => Err(Error::Invalid(String::from(
         "mail root base initialization requires a configured ObjStore backend",
@@ -413,15 +425,27 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
   String::from_utf8(collected).map_err(|_| Error::Invalid(String::from("non-utf8 uds request")))
 }
 
-async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
-  plane: &TenantPlane<B>,
-  node_key_path: Option<&Path>,
-  gate: &BootGate,
-  post_init: &P,
-  expected_nonce: &str,
+struct AdminChallengeCtx<'a, B, P> {
+  plane: &'a TenantPlane<B>,
+  node_key_path: Option<&'a Path>,
+  gate: &'a BootGate,
+  post_init: &'a P,
+  expected_nonce: &'a str,
   expected_ts_ms: u64,
+}
+
+async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
+  ctx: AdminChallengeCtx<'_, B, P>,
   req: AdminUdsRequest,
 ) -> AdminUdsResponse {
+  let AdminChallengeCtx {
+    plane,
+    node_key_path,
+    gate,
+    post_init,
+    expected_nonce,
+    expected_ts_ms,
+  } = ctx;
   match req {
     AdminUdsRequest::Init {
       admin_user,
@@ -590,12 +614,14 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   let resp = match sonic_rs::from_str::<AdminUdsRequest>(req_line.trim()) {
     Ok(req) => {
       process_admin_request(
-        plane,
-        node_key_path,
-        gate,
-        post_init,
-        &nonce_hex,
-        ts_ms,
+        AdminChallengeCtx {
+          plane,
+          node_key_path,
+          gate,
+          post_init,
+          expected_nonce: &nonce_hex,
+          expected_ts_ms: ts_ms,
+        },
         req,
       )
       .await

@@ -230,15 +230,14 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     assert_eq!(s2.fence_epoch("shard-9", Epoch(5)).await.unwrap(), Epoch(5));
     let wal = ObjKey::parse("wal/shard-9/0001").unwrap();
     for _ in 0..10 {
-      assert_eq!(
+      assert!(matches!(
         s1.put(&wal, b"stale", PutCond::fence("shard-9", Epoch(4)))
-          .await
-          .unwrap_err(),
-        ObjErr::StaleEpoch {
+          .await,
+        Err(ObjErr::StaleEpoch {
           expected: Epoch(5),
           actual: Epoch(4),
-        }
-      );
+        })
+      ));
     }
 
     let m1 = s2

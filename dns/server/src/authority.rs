@@ -201,9 +201,15 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       return false;
     };
     let table_raw = decoded.table().get();
+    if table_raw == sys_table_id::MAIL_HOST_IP.get() {
+      self.clear_cache();
+      return true;
+    }
     if table_raw != sys_table_id::DNS_ZONE.get()
       && table_raw != sys_table_id::DNS_RECORD.get()
       && table_raw != sys_table_id::MAIL_CNAME_BASE.get()
+      && table_raw != sys_table_id::MAIL_DOMAIN.get()
+      && table_raw != sys_table_id::MAIL_DKIM_KEY.get()
     {
       return false;
     }

@@ -119,10 +119,7 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   bad_end[13..15].copy_from_slice(&2_u16.to_le_bytes());
   assert!(matches!(
     RowV2::parse(&bad_end, aad),
-    Err(Error::InvalidLength {
-      kind: "row payload",
-      ..
-    })
+    Err(Error::ChecksumLength(10))
   ));
 
   // Big plain row regressing offset: header(6) | three u32 ids |

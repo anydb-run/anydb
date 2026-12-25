@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use anydb_kv_format::{WAL_OP_DELETE, WAL_OP_PUT, WalRecord};
 use anydb_kv_lsm::{LsmEngine, WalWindowMeta};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, KvErr};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjKey, ObjStore};
 use hio_trait::FsExtDriver;
 use hlc_clock::HlcTs;
 pub use merge::merge_shard_cdc_pages;
@@ -255,18 +255,24 @@ fn decode_segment_sorted(
   Ok(Rc::from(out))
 }
 
+type DecodedWalSegMap = BTreeMap<u64, (u64, Rc<[WalRecord]>)>;
+
+struct IntentSyncCtx<'a> {
+  meta: &'a WalWindowMeta,
+  sealed_segs: &'a [(u64, ObjKey)],
+  newly_read_segs: &'a DecodedWalSegMap,
+  tail_rec_li: &'a [WalRecord],
+  last_wal_seq: u64,
+}
+
 async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   cache: &RefCell<ShardWalCdcCache>,
-  meta: &WalWindowMeta,
-  sealed_segs: &[(u64, anydb_spi_obj::ObjKey)],
-  newly_read_segs: &BTreeMap<u64, (u64, Rc<[WalRecord]>)>,
-  tail_rec_li: &[WalRecord],
-  last_wal_seq: u64,
+  ctx: &IntentSyncCtx<'_>,
 ) -> Result<(), CdcPollErr> {
   let need_seed = {
     let c = cache.borrow();
-    !c.intents_seeded || c.intent_seq < meta.min_retained_seq.saturating_sub(1)
+    !c.intents_seeded || c.intent_seq < ctx.meta.min_retained_seq.saturating_sub(1)
   };
   if need_seed {
     let intent_li = scan_intents_in_range(engine, b"", b"")
@@ -277,23 +283,17 @@ async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
     for (k, r) in intent_li {
       c.active_intents.insert(k, r.start_ts);
     }
-    c.intent_seq = last_wal_seq;
+    c.intent_seq = ctx.last_wal_seq;
     c.intents_seeded = true;
     return Ok(());
   }
 
   let intent_seq = cache.borrow().intent_seq;
-  if !newly_read_segs.is_empty() {
-    let mut c = cache.borrow_mut();
-    for (_, rec_li) in newly_read_segs.values() {
-      c.apply_intent_records(rec_li)?;
-    }
-  }
   let mut missing_segs = Vec::new();
   {
     let c = cache.borrow();
-    for (first_seq, obj_key) in sealed_segs {
-      if newly_read_segs.contains_key(first_seq) {
+    for (first_seq, obj_key) in ctx.sealed_segs {
+      if ctx.newly_read_segs.contains_key(first_seq) {
         continue;
       }
       let maybe_after = c
@@ -304,6 +304,13 @@ async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
         missing_segs.push((*first_seq, obj_key.clone()));
       }
     }
+  }
+
+  // Gather all unapplied segments (missing historical segments + newly read segments) into one
+  // strictly ascending `first_seq` map before advancing `intent_seq`.
+  let mut ordered_segs: BTreeMap<u64, Rc<[WalRecord]>> = BTreeMap::new();
+  for (&first_seq, (_, rec_li)) in ctx.newly_read_segs {
+    ordered_segs.insert(first_seq, Rc::clone(rec_li));
   }
   for (first_seq, obj_key) in missing_segs {
     let Some(rec_li) = engine
@@ -319,15 +326,19 @@ async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
       for (k, r) in intent_li {
         c.active_intents.insert(k, r.start_ts);
       }
-      c.intent_seq = last_wal_seq;
+      c.intent_seq = ctx.last_wal_seq;
       c.intents_seeded = true;
       return Ok(());
     };
-    cache.borrow_mut().apply_intent_records(&rec_li)?;
+    ordered_segs.insert(first_seq, rec_li);
   }
+
   let mut c = cache.borrow_mut();
-  c.apply_intent_records(tail_rec_li)?;
-  c.apply_intent_records(&meta.pending_li)?;
+  for rec_li in ordered_segs.values() {
+    c.apply_intent_records(rec_li)?;
+  }
+  c.apply_intent_records(ctx.tail_rec_li)?;
+  c.apply_intent_records(&ctx.meta.pending_li)?;
   Ok(())
 }
 
@@ -369,11 +380,13 @@ pub(crate) async fn compute_shard_resolved_bound_cached<O: ObjStore, D: FsExtDri
   sync_shard_intents(
     engine,
     cache,
-    &meta,
-    &meta.sealed_seg_li,
-    &empty_read,
-    &tail_li,
-    last_seq,
+    &IntentSyncCtx {
+      meta: &meta,
+      sealed_segs: &meta.sealed_seg_li,
+      newly_read_segs: &empty_read,
+      tail_rec_li: &tail_li,
+      last_wal_seq: last_seq,
+    },
   )
   .await?;
   let min_intent_ts = cache.borrow().min_intent_ts();
@@ -456,9 +469,9 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
   }
 
   // Ensure every live sealed segment has an immutable summary and validate seq continuity.
-  type WalSegBatch = (u64, Rc<[WalRecord]>);
   let mut seg_summaries: Vec<(WalSegSummary, usize)> = Vec::with_capacity(meta.sealed_seg_li.len());
-  let mut newly_read_segs: BTreeMap<u64, WalSegBatch> = BTreeMap::new();
+  let mut newly_read_summaries: Vec<WalSegSummary> = Vec::new();
+  let mut newly_read_segs: DecodedWalSegMap = BTreeMap::new();
   let mut prev_last_seq: Option<u64> = None;
   for (idx, (first_seq, obj_key)) in meta.sealed_seg_li.iter().enumerate() {
     let cached_opt = cache.borrow().seg_map.get(first_seq).copied();
@@ -474,7 +487,7 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
           continue;
         };
         let s = summarize_wal_records(*first_seq, &rec_li, meta.min_retained_seq);
-        cache.borrow_mut().insert(s);
+        newly_read_summaries.push(s);
         newly_read_segs.insert(*first_seq, (s.last_seq, rec_li));
         s
       }
@@ -520,13 +533,21 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
   sync_shard_intents(
     engine,
     cache,
-    &meta,
-    &live_sealed,
-    &newly_read_segs,
-    &tail_rec_li,
-    last_wal_seq,
+    &IntentSyncCtx {
+      meta: &meta,
+      sealed_segs: &live_sealed,
+      newly_read_segs: &newly_read_segs,
+      tail_rec_li: &tail_rec_li,
+      last_wal_seq,
+    },
   )
   .await?;
+  if !newly_read_summaries.is_empty() {
+    let mut c = cache.borrow_mut();
+    for s in newly_read_summaries {
+      c.insert(s);
+    }
+  }
 
   let min_in_flight = engine
     .min_in_flight_commit_ts()

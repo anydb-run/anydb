@@ -67,7 +67,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
     assert_eq!(report.chunk_delete_cnt, 0);
     assert!(report.done);
 
-    {
+    let reinsert_doc_id = {
       let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
@@ -77,8 +77,9 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
           &handle,
           "alpha beta",
         )
-        .await?;
-    }
+        .await?
+    };
+    assert_ne!(reinsert_doc_id, doc_id);
     assert_eq!(
       search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       [5],
@@ -96,7 +97,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
       .ok_or("compacted chunk for alpha must exist")?;
     assert_eq!(
       decode_chunk(&chunk_raw)?.iter().collect::<Vec<_>>(),
-      [u32::try_from(doc_id)?],
+      [u32::try_from(reinsert_doc_id)?],
       "compacted chunk must store the live doc id"
     );
     Ok(())

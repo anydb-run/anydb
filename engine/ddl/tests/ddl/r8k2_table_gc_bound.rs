@@ -273,6 +273,10 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let meta = table_meta(1, 10, 4351);
     let key = fill_rows(&cluster, &meta, 1_025).await?;
     let physical = codec.pack_key(&key);
+    let expected = cluster
+      .get_value(&physical, u64::MAX)
+      .await?
+      .ok_or("missing seeded row before tampered drain")?;
     let ts = cluster.tso_one().await?;
     let (start, end) = table_range(4351);
     let truncated = prefix_end(&start).ok_or("trailing 0xFF has no prefix_end")?;
@@ -308,7 +312,7 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     );
     assert_eq!(
       cluster.get_value(&physical, u64::MAX).await?,
-      Some(b"kept".to_vec())
+      Some(expected)
     );
     Ok(())
   })

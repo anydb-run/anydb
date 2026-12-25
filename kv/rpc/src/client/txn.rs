@@ -1,6 +1,6 @@
 //! 2PC, MVCC snapshot, pessimistic lock, and fenced range-delete RPC client methods.
 
-use anydb_cluster_route::{RouteRetryErr, RouteTarget};
+use anydb_cluster_route::{RouteErr, RouteRetryErr, RouteTarget};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_rpc::{CallBudget, CallOpts};
 use hio_trait::UdpDriver;
@@ -45,7 +45,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
     let idem_key = self.alloc_idem_key();
-    self
+    let res = self
       .call_peer_unary::<KvTxnPrepareReq, KvTxnPrepareResp>(
         target_owner,
         SVC_KV,
@@ -55,8 +55,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           .with_budget(budget)
           .with_idem_key(idem_key),
       )
-      .await
-      .map_err(client_err_to_kv)
+      .await;
+    if let Err(RouteRetryErr::Route(RouteErr::Transport(_))) = &res {
+      self.nudge_topo_refresh(shard);
+    }
+    res.map_err(client_err_to_kv)
   }
 
   /// Fenced 2PC `commit` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -80,7 +83,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
     let idem_key = self.alloc_idem_key();
-    self
+    let res = self
       .call_peer_unary::<KvTxnCommitReq, KvTxnCommitResp>(
         target_owner,
         SVC_KV,
@@ -90,8 +93,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           .with_budget(budget)
           .with_idem_key(idem_key),
       )
-      .await
-      .map_err(client_err_to_kv)
+      .await;
+    if let Err(RouteRetryErr::Route(RouteErr::Transport(_))) = &res {
+      self.nudge_topo_refresh(shard);
+    }
+    res.map_err(client_err_to_kv)
   }
 
   /// Fenced `M_TXN_DELETE_RANGE` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -119,7 +125,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
     let idem_key = self.alloc_idem_key();
-    self
+    let res = self
       .call_peer_unary::<KvTxnDeleteRangeReq, KvTxnDeleteRangeResp>(
         target_owner,
         SVC_KV,
@@ -129,8 +135,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           .with_budget(budget)
           .with_idem_key(idem_key),
       )
-      .await
-      .map_err(client_err_to_kv)
+      .await;
+    if let Err(RouteRetryErr::Route(RouteErr::Transport(_))) = &res {
+      self.nudge_topo_refresh(shard);
+    }
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `prepare` (prewrite) RPC keyed by `route_key`.

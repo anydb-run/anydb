@@ -8,10 +8,6 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcErr, HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
 
-pub use crate::participant_resolve::{
-  participant_abort, participant_abort_with_gate, participant_commit, participant_commit_with_gate,
-  participant_status, participant_unlock, participant_unlock_with_gate,
-};
 use crate::{
   mvcc::{
     INTENT_KEY_PREFIX, INTENT_KEY_PREFIX_END, decode_intent_key, decode_mvcc_key, decode_mvcc_val,
@@ -19,9 +15,10 @@ use crate::{
     encode_user_end, encode_user_prefix,
   },
   participant_codec::{
-    decode_intent_record_with_flag, encode_intent_from_write_op, encode_txn_record,
+    decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
+    encode_txn_record,
   },
-  store::{KeyGateMgr, acquire_key_gate_li_in, acquire_txn_gate},
+  store::{KeyGateMgr, acquire_key_gate_li_in, acquire_txn_gate, cold_stack},
 };
 
 /// Operation stored inside a durable 2PC [`IntentRecord`].
@@ -192,7 +189,7 @@ pub(crate) async fn read_txn_raw<O: ObjStore, D: FsExtDriver>(
   let Some(raw) = engine.get(&tkey).await.map_err(map_lsm_err)? else {
     return Ok(None);
   };
-  crate::participant_codec::decode_txn_record(&raw).map(Some)
+  decode_txn_record(&raw).map(Some)
 }
 
 async fn latest_mvcc_entry<O: ObjStore, D: FsExtDriver>(
@@ -201,8 +198,7 @@ async fn latest_mvcc_entry<O: ObjStore, D: FsExtDriver>(
 ) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
   let start = encode_user_prefix(key);
   let end = encode_user_end(key);
-  let rows = engine
-    .scan(&start, &end, false, 1)
+  let rows = cold_stack(engine.scan(&start, &end, false, 1))
     .await
     .map_err(map_lsm_err)?;
   let Some((raw_k, raw_v)) = rows.into_iter().next() else {
@@ -271,6 +267,10 @@ pub async fn check_intent_for_read<O: ObjStore, D: FsExtDriver>(
 const INTENT_SCAN_PAGE_MIN: usize = 16;
 const INTENT_SCAN_PAGE_MAX: usize = 256;
 
+type IntentEntry = (Vec<u8>, IntentRecord);
+type TxnPkKey = (u64, u64, u32);
+type PrimaryKeyCache = HashMap<TxnPkKey, Vec<u8>>;
+
 /// Scans at most `limit` active durable intents in `[start_key, end_key)` in scan order,
 /// returning `(items, has_more)`.
 pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
@@ -279,7 +279,7 @@ pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
   end_key: &[u8],
   reverse: bool,
   limit: usize,
-) -> KvResult<(Vec<(Vec<u8>, IntentRecord)>, bool)> {
+) -> KvResult<(Vec<IntentEntry>, bool)> {
   if !end_key.is_empty() && start_key > end_key {
     return Err(KvErr::InvalidRange);
   }
@@ -297,13 +297,12 @@ pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
     encode_intent_key(end_key)
   };
   let fetch_lim = limit.saturating_add(1);
-  let rows = engine
-    .scan(&start, &end, reverse, fetch_lim)
+  let rows = cold_stack(engine.scan(&start, &end, reverse, fetch_lim))
     .await
     .map_err(map_lsm_err)?;
   let mut out = Vec::with_capacity(limit.min(rows.len()));
   let mut has_more = false;
-  let mut pk_cache: HashMap<(u64, u64, u32), Vec<u8>> = HashMap::new();
+  let mut pk_cache: PrimaryKeyCache = HashMap::new();
   for (raw_k, raw_v) in rows {
     let Some(user_k) = decode_intent_key(&raw_k) else {
       continue;

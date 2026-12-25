@@ -168,7 +168,7 @@ fn if126_role_s3_single_feature_remote_obj_kv_and_readiness_check() {
   let no_kv_err = validate_node_roles(&cfg_no_kv, CompiledRoleMask::current(), &[])
     .expect_err("missing kv_peer_li fails readiness");
   assert!(
-    matches!(no_kv_err, Error::Invalid(ref msg) if msg.contains("kv_peer_li")),
+    matches!(no_kv_err, Error::Invalid(ref msg) if msg.contains("KV and Object")),
     "unexpected role-s3 missing kv_peer_li error: {no_kv_err:?}"
   );
 
@@ -400,7 +400,7 @@ fn if126_role_compact_single_feature_remote_obj_kv_and_readiness_check() {
   let empty_err = validate_node_roles(&cfg_empty, CompiledRoleMask::current(), &[])
     .expect_err("compact without obj_peer_li/kv_peer_li must fail readiness");
   assert!(
-    matches!(empty_err, Error::Invalid(ref msg) if msg.contains("kv_peer_li") || msg.contains("obj_peer_li")),
+    matches!(empty_err, Error::Invalid(ref msg) if msg.contains("KV and Object")),
     "unexpected role-compact missing peer error: {empty_err:?}"
   );
 

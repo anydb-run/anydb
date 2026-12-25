@@ -94,7 +94,8 @@ fn rv38_03_forward_and_dsn_single_upload_ready_in_stage_and_rollback_deletes() {
     };
     let srv =
       MailServer::try_with_parts(plane.clone(), MailServerConfig::default(), emitter.clone())
-        .expect("srv");
+        .expect("srv")
+        .with_bucket_resource_id(1);
     let route = match srv.route_recipient("fwd@fwd.example", 10).await.expect("r") {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
@@ -320,8 +321,9 @@ fn smtp_deliver_spi_check_submit_sender_and_map_deliver_err() {
     let plane = MailPlane::new(kv, obj).expect("plane");
     let tid = TenantId::new(2).expect("tid");
     let _ = setup_tenant(&plane, tid, "spi.example").await;
-    let srv =
-      MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter).expect("srv");
+    let srv = MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("srv")
+      .with_bucket_resource_id(1);
     let principal = srv
       .authenticate("mail.spi.example", "alice@spi.example", b"alice-pass")
       .await
@@ -465,6 +467,7 @@ fn rv58_01_dmarc_pass_untrusted_domain_arf_cannot_poison_suppression() {
     };
     let srv = MailServer::try_with_parts(plane.clone(), cfg, TestNoopEmitter)
       .expect("srv")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(dns));
 
     let r_fbl = match srv

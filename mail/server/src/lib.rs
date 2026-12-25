@@ -21,6 +21,7 @@ mod route;
 mod spool;
 mod util;
 
+use core::num::NonZeroU64;
 use std::{
   cell::RefCell,
   net::{IpAddr, SocketAddr},
@@ -108,7 +109,7 @@ pub struct MailServer<
   pub(crate) mem_budget: MemBudget,
   pub(crate) srs: Option<SrsCodec>,
   pub(crate) orphan_spool_keys: Rc<RefCell<Vec<ObjKey>>>,
-  pub(crate) bucket_resource_id: u64,
+  pub(crate) bucket_resource_id: Option<NonZeroU64>,
 }
 
 /// Validates and builds the [`SrsCodec`] from explicit `srs_secret` or keyed `boot_key`.
@@ -135,6 +136,12 @@ pub fn build_srs_codec(cfg: &MailServerConfig, boot_key: &[u8; 32]) -> Result<Sr
 impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, LocalAuthVerifier> {
   /// Creates one per-core mail service with explicit event emitter and strict config validation.
   pub fn try_with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Result<Self> {
+    let bucket_resource_id = match cfg.bucket_resource_id {
+      Some(id) => {
+        Some(NonZeroU64::new(id).ok_or(Error::Config("mail bucket_resource_id must be non-zero"))?)
+      }
+      None => None,
+    };
     let auth = AuthState::with_boot_key(
       plane.auth_boot_key(),
       cfg.auth_cache_ttl_ms,
@@ -156,7 +163,7 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       mem_budget,
       srs: Some(srs),
       orphan_spool_keys: Rc::new(RefCell::new(Vec::new())),
-      bucket_resource_id: 0,
+      bucket_resource_id,
     })
   }
 }
@@ -205,10 +212,37 @@ where
   }
 
   /// Sets the owning resource bucket id used for raw object references.
+  ///
+  /// Passing `0` clears the binding so message persistence fails closed instead
+  /// of writing an invalid zero resource identifier.
   #[must_use]
   pub fn with_bucket_resource_id(mut self, bucket_resource_id: u64) -> Self {
-    self.bucket_resource_id = bucket_resource_id;
+    self.bucket_resource_id = NonZeroU64::new(bucket_resource_id);
     self
+  }
+
+  /// Sets and validates a strictly non-zero owning resource bucket id.
+  pub fn try_with_bucket_resource_id(mut self, bucket_resource_id: u64) -> Result<Self> {
+    self.bucket_resource_id = Some(
+      NonZeroU64::new(bucket_resource_id)
+        .ok_or(Error::Config("mail bucket_resource_id must be non-zero"))?,
+    );
+    Ok(self)
+  }
+
+  /// Returns the configured non-zero object bucket resource id, if bound.
+  #[must_use]
+  pub fn bucket_resource_id(&self) -> Option<u64> {
+    self.bucket_resource_id.map(NonZeroU64::get)
+  }
+
+  pub(crate) fn require_bucket_resource_id(&self) -> Result<u64> {
+    self
+      .bucket_resource_id
+      .map(NonZeroU64::get)
+      .ok_or(Error::Config(
+        "mail bucket_resource_id must be configured non-zero",
+      ))
   }
 
   /// Returns the shared mail control plane.
@@ -302,6 +336,7 @@ where
     notice: &OutboxFailNotice<'_>,
     mark_message_bounced: bool,
   ) -> Result<DsnOutcome> {
+    let bucket_resource_id = self.require_bucket_resource_id()?;
     process_outbox_failure(
       &self.plane,
       &OutboxFailureReq {
@@ -312,7 +347,7 @@ where
         diagnostic: notice.diagnostic,
         orig_headers: notice.orig_headers,
         reporting_mta: &self.cfg.hostname,
-        bucket_resource_id: self.bucket_resource_id,
+        bucket_resource_id,
         now_ms: notice.now_ms,
         mark_message_bounced,
       },
@@ -387,12 +422,19 @@ where
     if cfg.max_msg_byte == 0 {
       return Err(Error::Config("max_msg_byte must be non-zero"));
     }
+    let next_bucket = match cfg.bucket_resource_id {
+      Some(id) => {
+        Some(NonZeroU64::new(id).ok_or(Error::Config("mail bucket_resource_id must be non-zero"))?)
+      }
+      None => self.bucket_resource_id,
+    };
     self.cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
     self
       .auth
       .reconfigure(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
     self.mem_budget.set_limit(cfg.mem_budget_byte);
     self.srs = Some(build_srs_codec(&cfg, self.auth.boot_key())?);
+    self.bucket_resource_id = next_bucket;
     self.cfg = cfg;
     Ok(())
   }

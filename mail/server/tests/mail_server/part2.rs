@@ -354,3 +354,58 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     assert_eq!(recording.staged().len(), staged_after.len());
   });
 }
+
+#[test]
+fn r3l10_01_missing_or_zero_bucket_resource_id_fails_closed() {
+  assert!(matches!(
+    parse_server_config("hostname: mx.example\nbucket_resource_id: 0\n"),
+    Err(Error::Config(_))
+  ));
+  let parsed = parse_server_config("hostname: mx.example\nbucket_resource_id: 42\n")
+    .expect("valid non-zero bucket_resource_id");
+  assert_eq!(parsed.bucket_resource_id, Some(42));
+
+  let zero_cfg = MailServerConfig {
+    bucket_resource_id: Some(0),
+    ..MailServerConfig::default()
+  };
+  assert!(matches!(
+    MailServer::try_with_parts(plane(), zero_cfg, TestNoopEmitter),
+    Err(Error::Config(_))
+  ));
+
+  block_on(async {
+    let s = setup(plane()).await;
+    let server = MailServer::try_with_parts(s.plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("construct without delivery");
+    assert_eq!(server.bucket_resource_id(), None);
+    let route = match server
+      .route_recipient("user@example.com", 10)
+      .await
+      .expect("route")
+    {
+      anydb_mail_server::RouteOutcome::Accept(ctx) => ctx,
+      other => panic!("unexpected {other:?}"),
+    };
+    let mut tx = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route)],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx, &raw_message("missing-bucket"))
+      .expect("chunk");
+    assert!(matches!(server.commit_tx(tx).await, Err(Error::Config(_))));
+    assert!(
+      server
+        .plane()
+        .get_message(s.tenant_id, s.account_id, 1)
+        .await
+        .expect("get")
+        .is_none(),
+      "missing bucket_resource_id must not persist bucket_resource_id: 0"
+    );
+  });
+}

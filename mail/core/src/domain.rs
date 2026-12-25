@@ -4,10 +4,11 @@ use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
-  PutMode, RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey,
+  PutMode, RelErr, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBytes,
+  RowRange, ShardKey, decode_static_row_with,
 };
 use anydb_spi_tenant::AncestorPath;
-use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
+use anydb_spi_type::{Datum, EngineId, IndexId, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
 
 use crate::{
@@ -31,6 +32,33 @@ use crate::{
 
 const GLOBAL_NAME_KIND_DOMAIN: u8 = 1;
 const DOMAIN_IDX_NAME: IndexId = IndexId::new(1);
+const PURGE_BATCH_SIZE: usize = 256;
+
+async fn finish_read<S: KvStore, T>(txn: KvRelTxn<S>, res: Result<T>) -> Result<T> {
+  let _ = txn.rollback().await;
+  res
+}
+
+fn global_domain_key(name: String) -> GlobalNameRowKey {
+  GlobalNameRowKey {
+    kind: GLOBAL_NAME_KIND_DOMAIN,
+    engine_id: EngineId::MAIL.get(),
+    name,
+  }
+}
+
+async fn finish_write<S: KvStore, T>(txn: KvRelTxn<S>, res: Result<T>) -> Result<T> {
+  match res {
+    Ok(val) => {
+      txn.commit().await?;
+      Ok(val)
+    }
+    Err(err) => {
+      let _ = txn.rollback().await;
+      Err(err)
+    }
+  }
+}
 
 /// Returns the deterministic stateless CNAME selector slug of a domain id.
 pub fn cname_slug(domain_id: u64) -> String {
@@ -116,9 +144,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       last_check_ms: 0,
     };
     let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
-    MailDomainRecord::put(&mut txn, &domain).await?;
-    DomainCheckRecord::put(&mut txn, &check).await?;
-    txn.commit().await?;
+    let res: Result<()> = async {
+      MailDomainRecord::put(&mut txn, &domain).await?;
+      DomainCheckRecord::put(&mut txn, &check).await?;
+      Ok(())
+    }
+    .await;
+    finish_write(txn, res).await?;
     Ok((domain, check))
   }
 
@@ -133,7 +165,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       domain_id,
     };
-    Ok(MailDomainRecord::get(&txn, &key).await?)
+    let res = MailDomainRecord::get(&txn, &key).await.map_err(Error::from);
+    finish_read(txn, res).await
   }
 
   /// Looks up one domain row by normalized name within `tenant_id`.
@@ -144,55 +177,47 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Option<MailDomainRecord>> {
     let domain_norm = normalize_domain(raw_domain)?;
     let txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
-    let key_li = [
-      Datum::Uint8(tenant_id.get()),
-      Datum::Text(domain_norm.as_str()),
-    ];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = self
-      .rel
-      .lookup(
-        &txn,
-        MailDomainRecord::TABLE,
-        &shard,
-        DOMAIN_IDX_NAME,
-        &key_li,
-      )
-      .await?;
-    for handle in handle_li {
-      let decoded = MailDomainRecordKey::decode(handle.as_slice())?;
-      let key = MailDomainRecordKey {
-        tenant_id: tenant_id.get(),
-        domain_id: decoded.domain_id,
-      };
-      if let Some(domain) = MailDomainRecord::get(&txn, &key).await?
-        && domain.domain_norm == domain_norm
-      {
-        return Ok(Some(domain));
+    let res: Result<Option<MailDomainRecord>> = async {
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Text(domain_norm.as_str()),
+      ];
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let handle_li = self
+        .rel
+        .lookup(
+          &txn,
+          MailDomainRecord::TABLE,
+          &shard,
+          DOMAIN_IDX_NAME,
+          &key_li,
+        )
+        .await?;
+      for handle in handle_li {
+        let decoded = MailDomainRecordKey::decode(handle.as_slice())?;
+        let key = MailDomainRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: decoded.domain_id,
+        };
+        if let Some(domain) = MailDomainRecord::get(&txn, &key).await?
+          && domain.domain_norm == domain_norm
+        {
+          return Ok(Some(domain));
+        }
       }
+      Ok(None)
     }
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for domain in self
-      .scan_shard_rows::<MailDomainRecord>(&txn, &shard)
-      .await?
-    {
-      if domain.domain_norm == domain_norm {
-        return Ok(Some(domain));
-      }
-    }
-    Ok(None)
+    .await;
+    finish_read(txn, res).await
   }
 
   /// Looks up global ownership `(tenant_id, domain_id)` for a verified domain via `global_name` (252).
   pub async fn find_domain_global(&self, raw_domain: &str) -> Result<Option<(TenantId, u64)>> {
     let domain_norm = normalize_domain(raw_domain)?;
     let txn = self.begin_for(TenantId::ROOT, GlobalNameRow::TABLE).await?;
-    let key = GlobalNameRowKey {
-      kind: GLOBAL_NAME_KIND_DOMAIN,
-      engine_id: EngineId::MAIL.get(),
-      name: domain_norm,
-    };
-    let Some(row) = GlobalNameRow::get(&txn, &key).await? else {
+    let key = global_domain_key(domain_norm);
+    let res = GlobalNameRow::get(&txn, &key).await.map_err(Error::from);
+    let Some(row) = finish_read(txn, res).await? else {
       return Ok(None);
     };
     let Some(tenant_id) = TenantId::new(row.tenant_id) else {
@@ -212,7 +237,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       domain_id,
     };
-    Ok(DomainCheckRecord::get(&txn, &key).await?)
+    let res = DomainCheckRecord::get(&txn, &key)
+      .await
+      .map_err(Error::from);
+    finish_read(txn, res).await
   }
 
   /// Upserts one domain check row.
@@ -220,9 +248,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = check.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, DomainCheckRecord::TABLE).await?;
-    DomainCheckRecord::put(&mut txn, &row).await?;
-    txn.commit().await?;
-    Ok(())
+    let res = DomainCheckRecord::put(&mut txn, &row)
+      .await
+      .map_err(Error::from);
+    finish_write(txn, res).await
   }
 
   /// Atomically claims global domain ownership via `global_name` (252) CAS and marks the domain verified.
@@ -236,63 +265,62 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::NotFound);
     };
     let mut txn = self.begin_for(tenant_id, GlobalNameRow::TABLE).await?;
-    let gkey = GlobalNameRowKey {
-      kind: GLOBAL_NAME_KIND_DOMAIN,
-      engine_id: EngineId::MAIL.get(),
-      name: domain.domain_norm.clone(),
-    };
-    if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? {
-      if existing.tenant_id != tenant_id.get() || existing.subject_id != domain_id {
-        return Err(Error::Conflict);
+    let res: Result<DomainCheckRecord> = async {
+      let gkey = global_domain_key(domain.domain_norm.clone());
+      if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? {
+        if existing.tenant_id != tenant_id.get() || existing.subject_id != domain_id {
+          return Err(Error::Conflict);
+        }
+      } else {
+        let row = GlobalNameRow {
+          kind: GLOBAL_NAME_KIND_DOMAIN,
+          engine_id: EngineId::MAIL.get(),
+          name: domain.domain_norm,
+          tenant_id: tenant_id.get(),
+          subject_id: domain_id,
+        };
+        let (handle, val) = Self::encode_row_bytes(&row)?;
+        match txn
+          .put(
+            GlobalNameRow::TABLE,
+            &ShardKey::empty(),
+            RowBytes::new(&handle, &val),
+            PutMode::Insert,
+          )
+          .await
+        {
+          Ok(()) => {}
+          Err(RelErr::AlreadyExists(_)) => return Err(Error::Conflict),
+          Err(err) => return Err(err.into()),
+        }
       }
-    } else {
-      let row = GlobalNameRow {
-        kind: GLOBAL_NAME_KIND_DOMAIN,
-        engine_id: EngineId::MAIL.get(),
-        name: domain.domain_norm,
-        tenant_id: tenant_id.get(),
-        subject_id: domain_id,
-      };
-      let (handle, val) = Self::encode_row_bytes(&row)?;
-      match txn
-        .put(
-          GlobalNameRow::TABLE,
-          &ShardKey::empty(),
-          RowBytes::new(&handle, &val),
-          PutMode::Insert,
-        )
-        .await
-      {
-        Ok(()) => {}
-        Err(RelErr::AlreadyExists(_)) => return Err(Error::Conflict),
-        Err(err) => return Err(err.into()),
-      }
-    }
 
-    let mut check = DomainCheckRecord::get(
-      &txn,
-      &DomainCheckRecordKey {
-        tenant_id: tenant_id.get(),
+      let mut check = DomainCheckRecord::get(
+        &txn,
+        &DomainCheckRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id,
+        },
+      )
+      .await?
+      .unwrap_or(DomainCheckRecord {
         domain_id,
-      },
-    )
-    .await?
-    .unwrap_or(DomainCheckRecord {
-      domain_id,
-      tenant_id: tenant_id.get(),
-      ..DomainCheckRecord::default()
-    });
-    check.verify_state = VERIFY_VERIFIED;
-    check.send_gate_ok = true;
-    check.ownership_ok = true;
-    check.consecutive_fail_cnt = 0;
-    check.grace_until_ms = 0;
-    check.last_check_code = 0;
-    check.last_check_ms = now_ms;
-    check.next_check_ms = now_ms.saturating_add(6 * 3600 * 1000);
-    DomainCheckRecord::put(&mut txn, &check).await?;
-    txn.commit().await?;
-    Ok(check)
+        tenant_id: tenant_id.get(),
+        ..DomainCheckRecord::default()
+      });
+      check.verify_state = VERIFY_VERIFIED;
+      check.send_gate_ok = true;
+      check.ownership_ok = true;
+      check.consecutive_fail_cnt = 0;
+      check.grace_until_ms = 0;
+      check.last_check_code = 0;
+      check.last_check_ms = now_ms;
+      check.next_check_ms = now_ms.saturating_add(6 * 3600 * 1000);
+      DomainCheckRecord::put(&mut txn, &check).await?;
+      Ok(check)
+    }
+    .await;
+    finish_write(txn, res).await
   }
 
   /// Releases the global domain key only if owned by `(tenant_id, domain_id)`.
@@ -302,20 +330,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     domain: &MailDomainRecord,
   ) -> Result<bool> {
     let mut txn = self.begin_for(tenant_id, GlobalNameRow::TABLE).await?;
-    let gkey = GlobalNameRowKey {
-      kind: GLOBAL_NAME_KIND_DOMAIN,
-      engine_id: EngineId::MAIL.get(),
-      name: domain.domain_norm.clone(),
-    };
-    let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? else {
-      return Ok(false);
-    };
-    if existing.tenant_id != tenant_id.get() || existing.subject_id != domain.domain_id {
-      return Ok(false);
+    let gkey = global_domain_key(domain.domain_norm.clone());
+    let release_res: Result<bool> = async {
+      let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? else {
+        return Ok(false);
+      };
+      if existing.tenant_id != tenant_id.get() || existing.subject_id != domain.domain_id {
+        return Ok(false);
+      }
+      GlobalNameRow::remove(&mut txn, &gkey).await?;
+      Ok(true)
     }
-    GlobalNameRow::remove(&mut txn, &gkey).await?;
-    txn.commit().await?;
-    Ok(true)
+    .await;
+    match release_res {
+      Ok(true) => finish_write(txn, Ok(true)).await,
+      other => finish_read(txn, other).await,
+    }
   }
 
   /// Deletes one domain, its checks and both DKIM slots, releasing the global index.
@@ -325,33 +355,33 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     };
     self.release_domain_global(tenant_id, &domain).await?;
     let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
-    let check_key = DomainCheckRecordKey {
-      tenant_id: tenant_id.get(),
-      domain_id,
-    };
-    if DomainCheckRecord::get(&txn, &check_key).await?.is_some() {
-      DomainCheckRecord::remove(&mut txn, &check_key).await?;
-    }
-    for slot in 0..2u8 {
-      let dkim_key = DkimKeyRecordKey {
+    let del_res: Result<bool> = async {
+      let check_key = DomainCheckRecordKey {
         tenant_id: tenant_id.get(),
         domain_id,
-        slot,
       };
-      if DkimKeyRecord::get(&txn, &dkim_key).await?.is_some() {
-        DkimKeyRecord::remove(&mut txn, &dkim_key).await?;
+      if DomainCheckRecord::get(&txn, &check_key).await?.is_some() {
+        DomainCheckRecord::remove(&mut txn, &check_key).await?;
       }
-    }
-    MailDomainRecord::remove(
-      &mut txn,
-      &MailDomainRecordKey {
+      for slot in 0..2u8 {
+        let dkim_key = DkimKeyRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id,
+          slot,
+        };
+        if DkimKeyRecord::get(&txn, &dkim_key).await?.is_some() {
+          DkimKeyRecord::remove(&mut txn, &dkim_key).await?;
+        }
+      }
+      let dkey = MailDomainRecordKey {
         tenant_id: tenant_id.get(),
         domain_id,
-      },
-    )
-    .await?;
-    txn.commit().await?;
-    Ok(true)
+      };
+      MailDomainRecord::remove(&mut txn, &dkey).await?;
+      Ok(true)
+    }
+    .await;
+    finish_write(txn, del_res).await
   }
 
   /// Deletes a domain when `caller` lies on the target tenant ancestor path.
@@ -369,181 +399,183 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self.delete_domain(target_tenant, domain_id).await
   }
 
-  async fn purge_table<T: RelStaticTable>(
+  async fn scan_purge_batch<T: RelStaticTable<Key: Sized>>(
     &self,
-    txn: &mut KvRelTxn<S>,
+    tenant_id: TenantId,
     shard: &ShardKey,
-    key_of: impl Fn(T) -> T::Key,
-  ) -> Result<usize> {
-    let mut removed = 0usize;
-    for row in self.scan_shard_rows::<T>(txn, shard).await? {
-      T::remove(txn, &key_of(row)).await?;
-      removed += 1;
+  ) -> Result<Option<(KvRelTxn<S>, Vec<T>)>> {
+    let txn = self.begin_for(tenant_id, T::TABLE).await?;
+    let mut scratch = RowScratch::new();
+    let mut batch = RowBatch::new();
+    let scan_res: Result<Vec<T>> = async {
+      let mut scan = txn
+        .scan(
+          T::TABLE,
+          &RowRange::all_in_shard(shard.clone(), PURGE_BATCH_SIZE),
+        )
+        .await?;
+      let mut out = Vec::new();
+      while scan.next_batch(&mut batch, PURGE_BATCH_SIZE).await? > 0 {
+        for raw in batch.iter() {
+          scratch.clear();
+          out.push(decode_static_row_with::<T>(raw.val, &mut scratch)?);
+        }
+      }
+      Ok(out)
     }
-    Ok(removed)
+    .await;
+    match scan_res {
+      Ok(rows) if rows.is_empty() => {
+        let _ = txn.rollback().await;
+        Ok(None)
+      }
+      Ok(rows) => Ok(Some((txn, rows))),
+      Err(err) => {
+        let _ = txn.rollback().await;
+        Err(err)
+      }
+    }
   }
 
-  /// Removes all mail rows of a retired tenant and releases its global domain keys.
+  /// Removes all mail rows of a retired tenant in bounded per-table batches.
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
     let tid = tenant_id.get();
-    let mut removed = 0usize;
     let shard = ShardKey::from_u64(tid);
-    let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+    macro_rules! purge {
+      ($row:ty, $key:ident $(, $f:ident)+) => {{
+        let mut table_removed = 0usize;
+        while let Some((mut txn, rows)) = self.scan_purge_batch::<$row>(tenant_id, &shard).await? {
+          let count = rows.len();
+          let step: Result<usize> = async {
+            for r in rows {
+              let k = $key { tenant_id: tid, $($f: r.$f),+ };
+              <$row>::remove(&mut txn, &k).await?;
+            }
+            Ok(count)
+          }
+          .await;
+          table_removed += finish_write(txn, step).await?;
+          if count < PURGE_BATCH_SIZE {
+            break;
+          }
+        }
+        table_removed
+      }};
+    }
 
-    let domain_li = self
-      .scan_shard_rows::<MailDomainRecord>(&txn, &shard)
-      .await?;
-    for domain in &domain_li {
-      let gkey = GlobalNameRowKey {
-        kind: GLOBAL_NAME_KIND_DOMAIN,
-        engine_id: EngineId::MAIL.get(),
-        name: domain.domain_norm.clone(),
-      };
-      if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await?
-        && existing.tenant_id == tid
-        && existing.subject_id == domain.domain_id
-      {
-        GlobalNameRow::remove(&mut txn, &gkey).await?;
-        removed += 1;
+    let mut removed = 0usize;
+    while let Some((mut txn, domain_li)) = self
+      .scan_purge_batch::<MailDomainRecord>(tenant_id, &shard)
+      .await?
+    {
+      let batch_len = domain_li.len();
+      let step: Result<usize> = async {
+        let mut count = 0usize;
+        for domain in domain_li {
+          let gkey = global_domain_key(domain.domain_norm);
+          if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await?
+            && existing.tenant_id == tid
+            && existing.subject_id == domain.domain_id
+          {
+            GlobalNameRow::remove(&mut txn, &gkey).await?;
+            count += 1;
+          }
+          let dkey = MailDomainRecordKey {
+            tenant_id: tid,
+            domain_id: domain.domain_id,
+          };
+          MailDomainRecord::remove(&mut txn, &dkey).await?;
+          count += 1;
+        }
+        Ok(count)
       }
-      MailDomainRecord::remove(
-        &mut txn,
-        &MailDomainRecordKey {
-          tenant_id: tid,
-          domain_id: domain.domain_id,
-        },
-      )
-      .await?;
-      removed += 1;
+      .await;
+      removed += finish_write(txn, step).await?;
+      if batch_len < PURGE_BATCH_SIZE {
+        break;
+      }
     }
 
-    removed += self
-      .purge_table::<CnameBaseRecord>(&mut txn, &shard, |row| CnameBaseRecordKey {
-        tenant_id: tid,
-        base_id: row.base_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<DomainCheckRecord>(&mut txn, &shard, |row| DomainCheckRecordKey {
-        tenant_id: tid,
-        domain_id: row.domain_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<DkimKeyRecord>(&mut txn, &shard, |row| DkimKeyRecordKey {
-        tenant_id: tid,
-        domain_id: row.domain_id,
-        slot: row.slot,
-      })
-      .await?;
-    removed += self
-      .purge_table::<AccountRecord>(&mut txn, &shard, |row| AccountRecordKey {
-        tenant_id: tid,
-        account_id: row.account_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<RouteRuleRecord>(&mut txn, &shard, |row| RouteRuleRecordKey {
-        tenant_id: tid,
-        domain_id: row.domain_id,
-        priority: row.priority,
-        rule_id: row.rule_id,
-      })
-      .await?;
-
-    for row in self.scan_shard_rows::<MessageRecord>(&txn, &shard).await? {
-      let pending_delete = MailObjReclaimEntry {
-        kind: RECLAIM_KIND_PENDING_DELETE,
-        body_kind: RECLAIM_BODY_MAILBOX,
-        tenant_id: tid,
-        account_id: row.account_id,
-        message_id: row.message_id,
-        attachment_cnt: row.attachment_cnt,
-        part_idx_li: (0..row.attachment_cnt).collect(),
-        raw_pending: true,
-        created_ms: row.created_ms,
-      };
-      txn.put_raw_cond(
-        reclaim_key(tenant_id, row.account_id, row.message_id),
-        icode::encode(&pending_delete),
-        WriteCond::None,
-      )?;
-      MessageRecord::remove(
-        &mut txn,
-        &MessageRecordKey {
-          tenant_id: tid,
-          account_id: row.account_id,
-          message_id: row.message_id,
-        },
-      )
-      .await?;
-      removed += 1;
+    removed += purge!(CnameBaseRecord, CnameBaseRecordKey, base_id);
+    removed += purge!(DomainCheckRecord, DomainCheckRecordKey, domain_id);
+    removed += purge!(DkimKeyRecord, DkimKeyRecordKey, domain_id, slot);
+    removed += purge!(AccountRecord, AccountRecordKey, account_id);
+    removed += purge!(
+      RouteRuleRecord,
+      RouteRuleRecordKey,
+      domain_id,
+      priority,
+      rule_id
+    );
+    while let Some((mut txn, msg_li)) = self
+      .scan_purge_batch::<MessageRecord>(tenant_id, &shard)
+      .await?
+    {
+      let count = msg_li.len();
+      let step: Result<usize> = async {
+        for row in msg_li {
+          txn.put_raw_cond(
+            reclaim_key(tenant_id, row.account_id, row.message_id),
+            icode::encode(&MailObjReclaimEntry {
+              kind: RECLAIM_KIND_PENDING_DELETE,
+              body_kind: RECLAIM_BODY_MAILBOX,
+              tenant_id: tid,
+              account_id: row.account_id,
+              message_id: row.message_id,
+              attachment_cnt: row.attachment_cnt,
+              part_idx_li: (0..row.attachment_cnt).collect(),
+              raw_pending: true,
+              created_ms: row.created_ms,
+            }),
+            WriteCond::None,
+          )?;
+          let mkey = MessageRecordKey {
+            tenant_id: tid,
+            account_id: row.account_id,
+            message_id: row.message_id,
+          };
+          MessageRecord::remove(&mut txn, &mkey).await?;
+        }
+        Ok(count)
+      }
+      .await;
+      removed += finish_write(txn, step).await?;
+      if count < PURGE_BATCH_SIZE {
+        break;
+      }
     }
-
-    removed += self
-      .purge_table::<AttachmentRecord>(&mut txn, &shard, |row| AttachmentRecordKey {
-        tenant_id: tid,
-        account_id: row.account_id,
-        message_id: row.message_id,
-        part_idx: row.part_idx,
-      })
-      .await?;
-    removed += self
-      .purge_table::<OutboxRecord>(&mut txn, &shard, |row| OutboxRecordKey {
-        tenant_id: tid,
-        outbox_id: row.outbox_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<HostIpRecord>(&mut txn, &shard, |row| HostIpRecordKey {
-        tenant_id: tid,
-        host_id: row.host_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<HostHealthRecord>(&mut txn, &shard, |row| HostHealthRecordKey {
-        tenant_id: tid,
-        host_id: row.host_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<IpPoolRecord>(&mut txn, &shard, |row| IpPoolRecordKey {
-        tenant_id: tid,
-        pool_id: row.pool_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<IpPoolMemberRecord>(&mut txn, &shard, |row| IpPoolMemberRecordKey {
-        tenant_id: tid,
-        pool_id: row.pool_id,
-        host_id: row.host_id,
-        family_u8: row.family_u8,
-        addr_key: row.addr_key,
-      })
-      .await?;
-    removed += self
-      .purge_table::<V6LeaseRecord>(&mut txn, &shard, |row| V6LeaseRecordKey {
-        tenant_id: tid,
-        domain_id: row.domain_id,
-        host_id: row.host_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<MailDailyQuotaRecord>(&mut txn, &shard, |row| MailDailyQuotaRecordKey {
-        tenant_id: tid,
-        scope_kind: row.scope_kind,
-        scope_id: row.scope_id,
-      })
-      .await?;
-    removed += self
-      .purge_table::<MailSuppressionRecord>(&mut txn, &shard, |row| MailSuppressionRecordKey {
-        tenant_id: tid,
-        account_id: row.account_id,
-        rcpt_norm: row.rcpt_norm,
-      })
-      .await?;
-
-    txn.commit().await?;
+    removed += purge!(
+      AttachmentRecord,
+      AttachmentRecordKey,
+      account_id,
+      message_id,
+      part_idx
+    );
+    removed += purge!(OutboxRecord, OutboxRecordKey, outbox_id);
+    removed += purge!(HostIpRecord, HostIpRecordKey, host_id);
+    removed += purge!(HostHealthRecord, HostHealthRecordKey, host_id);
+    removed += purge!(IpPoolRecord, IpPoolRecordKey, pool_id);
+    removed += purge!(
+      IpPoolMemberRecord,
+      IpPoolMemberRecordKey,
+      pool_id,
+      host_id,
+      family_u8,
+      addr_key
+    );
+    removed += purge!(V6LeaseRecord, V6LeaseRecordKey, domain_id, host_id);
+    removed += purge!(
+      MailDailyQuotaRecord,
+      MailDailyQuotaRecordKey,
+      scope_kind,
+      scope_id
+    );
+    removed += purge!(
+      MailSuppressionRecord,
+      MailSuppressionRecordKey,
+      account_id,
+      rcpt_norm
+    );
     Ok(removed)
   }
 
@@ -560,16 +592,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       domain_id,
       slot,
     };
-    Ok(DkimKeyRecord::get(&txn, &key).await?)
+    let res = DkimKeyRecord::get(&txn, &key).await.map_err(Error::from);
+    finish_read(txn, res).await
   }
 
   async fn put_dkim_key(&self, tenant_id: TenantId, record: &DkimKeyRecord) -> Result<()> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, DkimKeyRecord::TABLE).await?;
-    DkimKeyRecord::put(&mut txn, &row).await?;
-    txn.commit().await?;
-    Ok(())
+    let res = DkimKeyRecord::put(&mut txn, &row)
+      .await
+      .map_err(Error::from);
+    finish_write(txn, res).await
   }
 
   /// Starts a warmup rotation on the inactive slot and stores a compact RSA secret.
@@ -678,19 +712,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     now_ms: u64,
   ) -> Result<DkimKeyRecord> {
     let mut txn = self.begin_dkim_txn(tenant_id).await?;
-    match self
+    let res = self
       .apply_dkim_promote_in_txn(&mut txn, tenant_id, domain_id, new_slot, now_ms)
-      .await
-    {
-      Ok(record) => {
-        txn.commit().await?;
-        Ok(record)
-      }
-      Err(err) => {
-        let _ = txn.rollback().await;
-        Err(err)
-      }
-    }
+      .await;
+    finish_write(txn, res).await
   }
 
   /// Purges all retiring slots whose 48-hour grace period has elapsed.

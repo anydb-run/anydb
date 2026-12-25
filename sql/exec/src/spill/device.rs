@@ -403,6 +403,10 @@ impl SpillDevice for HioSpillDevice {
     if let Some(path) = self.path_li.remove(&id) {
       let len = self.byte_map.remove(&id).unwrap_or_default();
       self.byte_cnt = self.byte_cnt.saturating_sub(len);
+      // Unlink the directory entry synchronously so cancelled or dropped
+      // operators never leak temporary spill files if the caller checks the
+      // directory or drops the runtime before async file close completes.
+      let unlinked = fs::remove_file(&path).is_ok();
       let spawn_path = path.clone();
       let spawned = hio::try_spawn_local(async move {
         if let Some(file) = file
@@ -410,7 +414,9 @@ impl SpillDevice for HioSpillDevice {
         {
           let _ = file.close().await;
         }
-        let _ = remove_file(spawn_path).await;
+        if !unlinked {
+          let _ = remove_file(spawn_path).await;
+        }
       });
       if let Ok(handle) = spawned {
         drop(handle);
@@ -418,7 +424,9 @@ impl SpillDevice for HioSpillDevice {
         // Dropping `spawned` already released the handle before removing the
         // file during out-of-runtime `Drop` teardown, preventing temp leaks.
         drop(spawned);
-        let _ = fs::remove_file(path);
+        if !unlinked {
+          let _ = fs::remove_file(path);
+        }
       }
     } else if let Some(file) = file
       && let Ok(handle) = hio::try_spawn_local(async move {

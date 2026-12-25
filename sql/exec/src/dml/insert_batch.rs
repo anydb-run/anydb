@@ -144,7 +144,91 @@ impl BatchPrepState {
   }
 }
 
+/// Deferred `ON CONFLICT` row preparation inputs.
+struct DelayedRowReq<'a> {
+  value_li: &'a mut Vec<(ColId, OwnedDatum)>,
+  full_row: DataRow,
+  eager_default_li: &'a [DefaultNextvalSlot],
+  deferred_default_li: &'a [DefaultNextvalSlot],
+  auto_defer: bool,
+}
+
+/// Prepared row produced by the deferred `ON CONFLICT` path.
+struct DelayedRowPrep {
+  full_row: DataRow,
+  routed: Option<PartitionTarget>,
+  conflict: Option<(Handle, FreshRow)>,
+  allocated: Option<i64>,
+}
+
 impl<B: KvStore> InsertExec<B> {
+  /// Probes the arbiter before consuming deferred identity or `nextval` defaults.
+  #[inline(never)]
+  async fn prepare_delayed_row<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
+    &mut self,
+    host: &mut H,
+    ctx: &mut ExecContext<D, P, B>,
+    req: DelayedRowReq<'_>,
+  ) -> Result<Option<DelayedRowPrep>> {
+    let DelayedRowReq {
+      value_li,
+      mut full_row,
+      eager_default_li,
+      deferred_default_li,
+      auto_defer,
+    } = req;
+    let mut allocated = None;
+    if !auto_defer && self.auto_id.is_some() {
+      allocated = cold_pin(|| self.allocate_auto_id(value_li, &mut full_row, ctx)).await?;
+    }
+    if !eager_default_li.is_empty() {
+      cold_pin(|| {
+        eval_default_nextval_li(eager_default_li, &mut full_row, host, self.store.as_ref())
+      })
+      .await?;
+    }
+    let mut routed = host.route_partition(
+      DmlEvent::Insert,
+      &full_row,
+      (self.store.as_ref(), self.cfg.table_col_li.as_slice()),
+    )?;
+    let mut conflict =
+      cold_pin(|| self.find_conflict(host, &full_row, routed.as_ref(), true, ctx)).await?;
+    if conflict.is_none() {
+      if auto_defer && self.auto_id.is_some() {
+        allocated = cold_pin(|| self.allocate_auto_id(value_li, &mut full_row, ctx)).await?;
+      }
+      if !deferred_default_li.is_empty() {
+        cold_pin(|| {
+          eval_default_nextval_li(deferred_default_li, &mut full_row, host, self.store.as_ref())
+        })
+        .await?;
+      }
+      let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
+      if matches!(
+        cold_pin(|| host.before_row(DmlEvent::Insert, &mut full_row, None, view)).await?,
+        BeforeOutcome::Skip
+      ) {
+        if let Some(id) = allocated
+          && let Some(auto_id) = &self.auto_id
+        {
+          auto_id.cache.try_rollback_last(auto_id.key, id);
+        }
+        return Ok(None);
+      }
+      cold_pin(|| host.compute_generated_col_li(DmlEvent::Insert, &mut full_row, view)).await?;
+      routed = host.route_partition(DmlEvent::Insert, &full_row, view)?;
+      conflict =
+        cold_pin(|| self.find_conflict(host, &full_row, routed.as_ref(), true, ctx)).await?;
+    }
+    Ok(Some(DelayedRowPrep {
+      full_row,
+      routed,
+      conflict,
+      allocated,
+    }))
+  }
+
   /// Whether any omitted column carries a textual default that may be volatile.
   fn has_text_default(&self) -> bool {
     self.col_source.iter().any(|source| {
@@ -159,6 +243,7 @@ impl<B: KvStore> InsertExec<B> {
   ///
   /// Returns `Ok(false)` when the first row of the window cannot be batched so
   /// the caller falls through to the single-row path.
+  #[inline(never)]
   async fn run_insert_batch<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -173,8 +258,7 @@ impl<B: KvStore> InsertExec<B> {
     let mut consumed_any = false;
     while prep.row_li.len() < INSERT_PROBE_BATCH_ROW_CAP && self.source_cursor < source_len {
       ctx.checkpoint().await?;
-      let outcome = match self
-        .prepare_one_batch_row(host, &mut prep.child_meta_map)
+      let outcome = match cold_pin(|| self.prepare_one_batch_row(host, &mut prep.child_meta_map))
         .await
       {
         Ok(outcome) => outcome,
@@ -220,9 +304,7 @@ impl<B: KvStore> InsertExec<B> {
         .iter()
         .map(|row| row.full_row.as_slice())
         .collect();
-      host
-        .prefetch_fk_batch(DmlEvent::Insert, &fk_row_li, view)
-        .await?;
+      cold_pin(|| host.prefetch_fk_batch(DmlEvent::Insert, &fk_row_li, view)).await?;
     }
     let mut batch_written = vec![false; prep.dedup.key_li.len()];
     for row in &prep.row_li {
@@ -230,8 +312,8 @@ impl<B: KvStore> InsertExec<B> {
       self
         .check_batch_row_conflict(ctx, row, &prep, &raw_li, &batch_written)
         .await?;
-      self
-        .apply_insert_row(
+      cold_pin(|| {
+        self.apply_insert_row(
           host,
           ctx,
           ApplyInsertReq {
@@ -242,7 +324,8 @@ impl<B: KvStore> InsertExec<B> {
           },
           out,
         )
-        .await?;
+      })
+      .await?;
       mark_batch_slot_written(&mut batch_written, row);
     }
     Ok(true)
@@ -260,6 +343,7 @@ impl<B: KvStore> InsertExec<B> {
 
   /// Builds candidate keys for `source_li[source_cursor]` without mutating
   /// transaction or statement state.
+  #[inline(never)]
   async fn prepare_one_batch_row<H: DmlHostSpi<B>>(
     &self,
     host: &mut H,
@@ -285,16 +369,12 @@ impl<B: KvStore> InsertExec<B> {
     let mut full_row = self.full_row(&value_li, host).await?;
     let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
     if matches!(
-      host
-        .before_row(DmlEvent::Insert, &mut full_row, None, view)
-        .await?,
+      cold_pin(|| host.before_row(DmlEvent::Insert, &mut full_row, None, view)).await?,
       BeforeOutcome::Skip
     ) {
       return Ok(BatchPrepOutcome::Skip);
     }
-    host
-      .compute_generated_col_li(DmlEvent::Insert, &mut full_row, view)
-      .await?;
+    cold_pin(|| host.compute_generated_col_li(DmlEvent::Insert, &mut full_row, view)).await?;
     let routed = host
       .route_partition(DmlEvent::Insert, &full_row, view)?
       .map(Box::new);
@@ -483,6 +563,7 @@ struct ApplyInsertReq<'a> {
 impl<B: KvStore> InsertExec<B> {
   /// Validates, writes, maintains secondary indexes, fires row hooks, and
   /// evaluates `RETURNING` for one conflict-free row.
+  #[inline(never)]
   async fn apply_insert_row<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -497,18 +578,15 @@ impl<B: KvStore> InsertExec<B> {
       allocated,
     } = req;
     if let Some(corr) = &mut self.correlated {
-      corr.refresh(ctx, full_row).await?;
+      cold_pin(|| corr.refresh(ctx, full_row)).await?;
     }
     let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
-    if !host
-      .validate_check_constraint_li(DmlEvent::Insert, full_row, view)
-      .await?
-    {
+    if !cold_pin(|| host.validate_check_constraint_li(DmlEvent::Insert, full_row, view)).await? {
       return Err(Error::Invalid("check constraint violated"));
     }
     host.validate_row(&self.cfg.table_col_li, full_row)?;
     if let Some(check) = &self.check
-      && !eval_pred_row(ctx, check, full_row).await?
+      && !cold_pin(|| eval_pred_row(ctx, check, full_row)).await?
     {
       return Err(Error::PolicyViolation);
     }
@@ -535,9 +613,7 @@ impl<B: KvStore> InsertExec<B> {
       .copied()
       .zip(full_row.iter().cloned())
       .collect();
-    host
-      .validate_fk(DmlEvent::Insert, None, full_row, view)
-      .await?;
+    cold_pin(|| host.validate_fk(DmlEvent::Insert, None, full_row, view)).await?;
     let handle = match pre_handle {
       Some(handle) => handle.clone(),
       None => host.resolve_handle(store, target_proj, full_row, &target_pk)?,
@@ -573,31 +649,28 @@ impl<B: KvStore> InsertExec<B> {
     } else {
       full_row
     };
-    host
-      .maintain_custom_index(
+    cold_pin(|| {
+      host.maintain_custom_index(
         DmlEvent::Insert,
         IndexHandle::new(&handle),
         store,
         None,
         hook_row,
       )
-      .await?;
-    host
-      .capture_transition_row(DmlEvent::Insert, None, full_row, view)
-      .await?;
+    })
+    .await?;
+    cold_pin(|| host.capture_transition_row(DmlEvent::Insert, None, full_row, view)).await?;
     self.inserted_cnt = self.inserted_cnt.saturating_add(1);
     if self.first_inserted_auto.is_none() {
       self.first_inserted_auto = allocated;
     }
-    host
-      .after_row(DmlEvent::Insert, None, full_row, view)
-      .await?;
+    cold_pin(|| host.after_row(DmlEvent::Insert, None, full_row, view)).await?;
     if self.returning.is_some() {
       // The inserted row is exactly `full_row`; re-reading it would add a
       // round trip without observing any other value.
       let old_row = vec![OwnedDatum::Null; full_row.len()];
-      self
-        .push_returning(
+      cold_pin(|| {
+        self.push_returning(
           out,
           &old_row,
           full_row,
@@ -612,7 +685,8 @@ impl<B: KvStore> InsertExec<B> {
           ),
           ctx,
         )
-        .await?;
+      })
+      .await?;
     }
     Ok(())
   }

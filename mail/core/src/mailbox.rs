@@ -132,9 +132,17 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       updated_ms: now_ms,
     };
     let mut txn = self.begin_for(tenant_id, AccountRecord::TABLE).await?;
-    AccountRecord::put(&mut txn, &record).await?;
-    init_system_folders_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
-    let _ = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+    let stage_res: Result<()> = async {
+      AccountRecord::put(&mut txn, &record).await?;
+      init_system_folders_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+      let _ = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+      Ok(())
+    }
+    .await;
+    if let Err(err) = stage_res {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     txn.commit().await?;
     Ok(record)
   }
@@ -167,7 +175,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       account_id,
     };
-    Ok(AccountRecord::get(&txn, &key).await?)
+    let row_res = AccountRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   pub(crate) async fn put_account(
@@ -178,7 +188,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut row = record.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, AccountRecord::TABLE).await?;
-    AccountRecord::put(&mut txn, &row).await?;
+    if let Err(err) = AccountRecord::put(&mut txn, &row).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(())
   }
@@ -192,42 +205,41 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Option<AccountRecord>> {
     let local_norm = local_part.trim().to_ascii_lowercase();
     let txn = self.begin_for(tenant_id, AccountRecord::TABLE).await?;
-    let key_li = [
-      Datum::Uint8(tenant_id.get()),
-      Datum::Uint8(domain_id),
-      Datum::Text(local_norm.as_str()),
-    ];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = self
-      .rel
-      .lookup(
-        &txn,
-        AccountRecord::TABLE,
-        &shard,
-        ACCOUNT_IDX_LOCAL,
-        &key_li,
-      )
-      .await?;
-    for handle in handle_li {
-      let decoded = AccountRecordKey::decode(handle.as_slice())?;
-      let key = AccountRecordKey {
-        tenant_id: tenant_id.get(),
-        account_id: decoded.account_id,
-      };
-      if let Some(account) = AccountRecord::get(&txn, &key).await?
-        && account.domain_id == domain_id
-        && account.local_part_norm == local_norm
-      {
-        return Ok(Some(account));
+    let res: Result<Option<AccountRecord>> = async {
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint8(domain_id),
+        Datum::Text(local_norm.as_str()),
+      ];
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let handle_li = self
+        .rel
+        .lookup(
+          &txn,
+          AccountRecord::TABLE,
+          &shard,
+          ACCOUNT_IDX_LOCAL,
+          &key_li,
+        )
+        .await?;
+      for handle in handle_li {
+        let decoded = AccountRecordKey::decode(handle.as_slice())?;
+        let key = AccountRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: decoded.account_id,
+        };
+        if let Some(account) = AccountRecord::get(&txn, &key).await?
+          && account.domain_id == domain_id
+          && account.local_part_norm == local_norm
+        {
+          return Ok(Some(account));
+        }
       }
+      Ok(None)
     }
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for account in self.scan_shard_rows::<AccountRecord>(&txn, &shard).await? {
-      if account.domain_id == domain_id && account.local_part_norm == local_norm {
-        return Ok(Some(account));
-      }
-    }
-    Ok(None)
+    .await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Creates one priority-ordered route rule inside `domain_id`.
@@ -248,7 +260,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut txn = self
       .begin_for(req.tenant_id, RouteRuleRecord::TABLE)
       .await?;
-    RouteRuleRecord::put(&mut txn, &record).await?;
+    if let Err(err) = RouteRuleRecord::put(&mut txn, &record).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(record)
   }
@@ -261,9 +276,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Vec<RouteRuleRecord>> {
     let txn = self.begin_for(tenant_id, RouteRuleRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let mut out: Vec<RouteRuleRecord> = self
-      .scan_shard_rows::<RouteRuleRecord>(&txn, &shard)
-      .await?
+    let rows_res = self.scan_shard_rows::<RouteRuleRecord>(&txn, &shard).await;
+    let _ = txn.rollback().await;
+    let mut out: Vec<RouteRuleRecord> = rows_res?
       .into_iter()
       .filter(|rule| rule.domain_id == domain_id)
       .collect();
@@ -341,12 +356,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         tenant_id: tenant_id.get(),
         account_id,
       };
-      let Some(account) = AccountRecord::get(&txn, &acct_key)
-        .await
-        .map_err(Error::from)?
-      else {
-        let _ = txn.rollback().await;
-        return Err(Error::NotFound.into());
+      let account = match AccountRecord::get(&txn, &acct_key).await {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+          let _ = txn.rollback().await;
+          return Err(Error::NotFound.into());
+        }
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(Error::from(err).into());
+        }
       };
       if let Err(err) = check_and_bump_quota_in_txn(
         &mut txn,
@@ -371,9 +390,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         tenant_id: tenant_id.get(),
         domain_id: req.domain_id,
       };
-      if let Some(domain) = MailDomainRecord::get(&txn, &dom_key)
-        .await
-        .map_err(Error::from)?
+      let domain_opt = match MailDomainRecord::get(&txn, &dom_key).await {
+        Ok(opt) => opt,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(Error::from(err).into());
+        }
+      };
+      if let Some(domain) = domain_opt
         && let Err(err) = check_and_bump_quota_in_txn(
           &mut txn,
           QuotaBumpReq {
@@ -392,9 +416,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
 
-    OutboxRecord::put(&mut txn, &record)
-      .await
-      .map_err(Error::from)?;
+    if let Err(err) = OutboxRecord::put(&mut txn, &record).await {
+      let _ = txn.rollback().await;
+      return Err(Error::from(err).into());
+    }
     let mut writer = RelTxnRawWriter::new(&mut txn);
     if let Err(err) = stage(&mut writer, &record) {
       let _ = txn.rollback().await;
@@ -474,14 +499,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       outbox_id,
     };
-    Ok(OutboxRecord::get(&txn, &key).await?)
+    let row_res = OutboxRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Lists all outbox rows inside `tenant_id`.
   pub async fn list_outbox(&self, tenant_id: TenantId) -> Result<Vec<OutboxRecord>> {
     let txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    self.scan_shard_rows::<OutboxRecord>(&txn, &shard).await
+    let res = self.scan_shard_rows::<OutboxRecord>(&txn, &shard).await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Creates a minimal mailbox route action for a domain.

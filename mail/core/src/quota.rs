@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{RelRow, RelStaticTable};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::TenantId;
 use anydb_store::KvRelTxn;
 
@@ -87,8 +87,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       scope_kind,
       scope_id,
     };
+    let row_res = MailDailyQuotaRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
     let today = utc_day_bucket(now_ms);
-    Ok(match MailDailyQuotaRecord::get(&txn, &key).await? {
+    Ok(match row_res? {
       Some(row) if row.day_bucket == today => row.sent_cnt,
       _ => 0,
     })

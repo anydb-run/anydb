@@ -55,7 +55,8 @@ fn number_scalar_doc(payload: &[u8]) -> Vec<u8> {
 #[test]
 fn number_scalar_requires_a_complete_json_token() {
   for valid in [b"0".as_slice(), b"-0", b"1.5e+10", b"12.25E-3"] {
-    let parsed = JsonbRef::from_bytes(&number_scalar_doc(valid)).expect("valid number scalar");
+    let raw = number_scalar_doc(valid);
+    let parsed = JsonbRef::from_bytes(&raw).expect("valid number scalar");
     assert_eq!(parsed.kind(), JsonbKind::Number, "{valid:?}");
   }
   for invalid in [b"01".as_slice(), b"+1", b"1 2", b"1.", b".5", b"1e", b"1e+"] {
@@ -72,7 +73,8 @@ fn nested_container_rejects_scalar_wrapper() {
   // scalar container is malformed and must not validate.
   assert!(JsonbRef::from_bytes(&nested_scalar_array_doc(7)).is_none());
   // The same scalar header remains valid as the document root.
-  let root = JsonbRef::from_bytes(&scalar_document(7)).expect("valid root scalar");
+  let root_raw = scalar_document(7);
+  let root = JsonbRef::from_bytes(&root_raw).expect("valid root scalar");
   assert_eq!(root.as_value().as_i64(), Some(7));
 }
 

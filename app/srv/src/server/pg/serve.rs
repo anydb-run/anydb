@@ -2,7 +2,7 @@
 //!
 //! Tests can inject an instance to exercise the same listener and drain lifecycle.
 
-use core::time::Duration;
+use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::Tso;
@@ -34,7 +34,8 @@ use super::{
   NODE_LEASE_STOP_TIMEOUT,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::{
-    CancelPlan, boot_pg_core_backend, cancel_server_cnt, check_cancel_core_cnt, pg_engine_cfg,
+    CancelPlan, PgCoreBootCtx, boot_pg_core_backend, cancel_server_cnt, check_cancel_core_cnt,
+    pg_engine_cfg,
   },
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -61,10 +62,10 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
-  role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
+  role::{CompiledRoleMask, NodeRole, RawDevCache, ResolvedRoles, validate_node_roles},
   server::{
     admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
-    bootstrap::{ListenerHandle, ServerBootstrap, await_listener_li, finish_serve},
+    bootstrap::{ServerBootstrap, await_listener_li, finish_serve},
     generic::{ModuleListener, ModuleServiceMask, RealModuleListener, cluster_node_id},
     kv_adapter::NodeKvBackend,
     lease::spawn_lease_renew_task,
@@ -140,10 +141,74 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
     module.with_preloaded(preloaded)
   };
   let _ = effective_mask;
+  // Keep backend storage, witness, KV, and topology sync alive until PG
+  // shutdown completes (`shared_auth.stop` and final usage flush), while
+  // forwarding early boot-phase shutdowns immediately.
+  let backend_stop = Shutdown::new();
+  let early_boot_done = Shutdown::new();
+  let early_stop = stop.clone();
+  let early_backend_stop = backend_stop.clone();
+  let early_done = early_boot_done.clone();
+  let early_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
+    if matches!(
+      select(early_stop.wait(), early_done.wait()).await,
+      Either::Left(())
+    ) {
+      early_backend_stop.trigger();
+    }
+  })
+  .map_err(|err| Error::Server(format!("failed to spawn boot shutdown watcher: {err}")))?;
+
   let kv_mesh = KvNodeMesh::new(1, cfg.node.shard_count.unwrap_or(1));
   let witness_ctrl_tx = (roles.consensus || roles.kv).then(|| kv_mesh.witness_ctrl_tx());
-  let (kv_backend, extra_handles) =
-    boot_pg_core_backend(&cfg, roles, node_id, 0, &kv_mesh, &stop).await?;
+  let raw_cache = RawDevCache::preload(&cfg.node.nvme_li);
+  let (kv_backend, extra_handles) = match boot_pg_core_backend(PgCoreBootCtx {
+    cfg: &cfg,
+    roles,
+    node_id,
+    core_idx: 0,
+    mesh: &kv_mesh,
+    raw_cache: &raw_cache,
+    stop: &backend_stop,
+  })
+  .await
+  {
+    Ok(res) => res,
+    Err(err) => {
+      early_boot_done.trigger();
+      let _ = early_watch.await;
+      backend_stop.trigger();
+      return Err(err);
+    }
+  };
+  let backend_err = Rc::new(RefCell::new(None::<Error>));
+  let backend_watch = if extra_handles.is_empty() {
+    None
+  } else {
+    let bstop = backend_stop.clone();
+    let sstop = stop.clone();
+    let berr = Rc::clone(&backend_err);
+    match try_spawn_local_in(BACKGROUND_GROUP, async move {
+      if let Err(err) = await_listener_li(&bstop, extra_handles).await {
+        sstop.trigger();
+        bstop.trigger();
+        let mut slot = berr.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+    }) {
+      Ok(handle) => Some(handle),
+      Err(err) => {
+        early_boot_done.trigger();
+        let _ = early_watch.await;
+        backend_stop.trigger();
+        return Err(Error::Server(format!(
+          "failed to spawn backend listener watcher: {err}"
+        )));
+      }
+    }
+  };
   #[cfg(any(
     feature = "role-obj",
     feature = "role-kv",
@@ -160,15 +225,34 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
   #[cfg(feature = "role-s3")]
   let node_kv = roles.s3.then(|| kv_backend.clone());
   let pg_cfg = pg_engine_cfg(&cfg.engine);
-  let engine = EngineCtx::from_backend(kv_backend, &pg_cfg)?;
-  let instance = pinned(|| {
-    AnyDbBuilder::new(pg_cfg)
-      .with_plugin_set(plugin_set)
-      .with_seed(cfg.admin_uds.is_none())
-      .build_with_engine::<NodeKvBackend, BackgroundCdcFeed>(engine, Tso::ZERO)
-  })
-  .await?;
-  pinned(|| {
+  let build_res = async {
+    let engine = EngineCtx::from_backend(kv_backend, &pg_cfg)?;
+    pinned(|| {
+      AnyDbBuilder::new(pg_cfg)
+        .with_plugin_set(plugin_set)
+        .with_seed(cfg.admin_uds.is_none())
+        .build_with_engine::<NodeKvBackend, BackgroundCdcFeed>(engine, Tso::ZERO)
+    })
+    .await
+    .map_err(Error::from)
+  }
+  .await;
+  early_boot_done.trigger();
+  let _ = early_watch.await;
+  let instance = match build_res {
+    Ok(instance) => instance,
+    Err(err) => {
+      backend_stop.trigger();
+      if let Some(bw) = backend_watch {
+        let _ = bw.await;
+      }
+      if let Some(berr) = backend_err.borrow_mut().take() {
+        return Err(berr);
+      }
+      return Err(err);
+    }
+  };
+  let serve_res = pinned(|| {
     serve_instance_inner(
       cfg,
       instance,
@@ -177,7 +261,6 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
         opener: |engine| Ok(KvOpener::<_>::new(engine)),
         hook: EmbedClusterHook::new,
         module,
-        extra_handles,
         prod_roles: Some(roles),
         witness_ctrl_tx,
         #[cfg(any(
@@ -198,14 +281,21 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
       },
     )
   })
-  .await
+  .await;
+  backend_stop.trigger();
+  if let Some(bw) = backend_watch {
+    let _ = bw.await;
+  }
+  if let Some(berr) = backend_err.borrow_mut().take() {
+    return serve_res.and(Err(berr));
+  }
+  serve_res
 }
 
 struct InstanceHooks<O, H, M> {
   opener: O,
   hook: H,
   module: M,
-  extra_handles: Vec<ListenerHandle>,
   prod_roles: Option<ResolvedRoles>,
   witness_ctrl_tx: Option<WitnessCtrlTx>,
   #[cfg(any(
@@ -258,7 +348,6 @@ where
       opener,
       hook,
       module,
-      extra_handles: Vec::new(),
       prod_roles: None,
       witness_ctrl_tx: None,
       #[cfg(any(
@@ -299,7 +388,6 @@ where
     opener,
     hook,
     module,
-    extra_handles,
     prod_roles,
     witness_ctrl_tx,
     #[cfg(any(
@@ -469,22 +557,7 @@ where
   // Every worker of this instance shares one engine context, so their
   // listeners must share one cancel registry and one notification pipeline.
   let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
-  let mut handle_li = Vec::with_capacity(boot.worker_cnt() + 2);
-  if !extra_handles.is_empty() {
-    let extra_stop = boot.stop().clone();
-    let extra_failure = Rc::clone(&failure);
-    let extra_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      if let Err(err) = await_listener_li(&extra_stop, extra_handles).await {
-        extra_stop.trigger();
-        let mut slot = extra_failure.borrow_mut();
-        if slot.is_none() {
-          *slot = Some(err);
-        }
-      }
-    })
-    .map_err(|err| Error::Server(format!("failed to spawn backend listener watcher: {err}")))?;
-    handle_li.push(extra_watch);
-  }
+  let mut handle_li = Vec::with_capacity(boot.worker_cnt() + 1);
   if let Some(roles) = prod_roles {
     #[cfg(any(feature = "role-compact", feature = "role-s3"))]
     {

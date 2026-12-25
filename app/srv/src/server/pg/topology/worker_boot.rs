@@ -190,15 +190,14 @@ pub(super) async fn drive_sql_worker(
             gate
           })
         };
+        let boot_gate =
+          init_worker_boot_gate(local, &cfg, &engine, &module, boot_rx, &stop).await?;
         let mut module = CoreModuleListener::new(module).with_bound_flag(Rc::clone(&module_bound));
         if let Some(gate) = drain_gate {
           module = module.with_drain_gate(gate);
         }
         let expected_pg_stat_cnt = usize::from(flags.pg_enabled)
           * (1 + usize::from(flags.tls_enabled) + usize::from(flags.uds_enabled && local == 0));
-
-        let boot_gate =
-          init_worker_boot_gate(local, &cfg, &engine, &module, boot_rx, &stop).await?;
         let scope = Rc::new(ModuleScope::new());
         #[cfg(feature = "worker_workerd")]
         let (deploy_tx, worker_deploy_rx) = if local == 0 && flags.roles.worker {

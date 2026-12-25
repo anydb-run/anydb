@@ -1,11 +1,12 @@
 //! Per-SST streaming block reader and bounded lookahead prefetcher for LSM scans.
 
 use core::{
+  array,
+  cell::OnceCell,
   future::{Future, poll_fn},
-  pin::pin,
-  task::Poll,
+  pin::Pin,
+  task::{Context, Poll},
 };
-use std::collections::VecDeque;
 
 use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, FilterKeyDomain, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
@@ -16,18 +17,29 @@ use crate::{
   engine::LsmEngine,
   error::LsmResult,
   keys::sst_obj_key,
-  read::{BlockReq, BlockSlice, decode_filter_slice, decode_index_slice},
+  read::{BlockSlice, decode_filter_slice, decode_index_slice},
 };
 
-type PrefetchedBlockQueue<C> = VecDeque<LsmResult<BlockSlice<<C as BlockCache>::Block>>>;
+pub(super) const MAX_INFLIGHT_SLOTS: usize = 8;
+const _: () = assert!(MAX_PREFETCH_BLOCKS >= 1);
+const _: () = assert!(MAX_PREFETCH_BLOCKS * 2 <= MAX_INFLIGHT_SLOTS);
+
+type ReadySlots<C> = [Option<LsmResult<BlockSlice<<C as BlockCache>::Block>>>; MAX_PREFETCH_BLOCKS];
+
+#[derive(Clone, Copy)]
+struct SlotMeta {
+  stream_idx: usize,
+  block_idx: usize,
+}
 
 enum SstCursorState<C: BlockCache> {
   Unopened,
   Streaming {
-    obj_key: ObjKey,
     blocks: Vec<(BlockHandle, Vec<u8>)>,
+    next_decode_idx: usize,
     next_prefetch_idx: usize,
-    prefetched: PrefetchedBlockQueue<C>,
+    ready_slots: ReadySlots<C>,
+    in_flight_cnt: usize,
     cur_entries: Vec<DecodedEntry>,
     cur_pos: usize,
   },
@@ -75,8 +87,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
   pub(super) fn peek_next_heap_item(&self, rank: usize, src_idx: usize) -> Option<StreamHeapItem> {
     let SstCursorState::Streaming {
       blocks,
-      next_prefetch_idx,
-      prefetched,
+      next_decode_idx,
       cur_entries,
       cur_pos,
       ..
@@ -92,9 +103,8 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         reverse: self.opts.reverse,
       });
     }
-    let next_block_idx = next_prefetch_idx.saturating_sub(prefetched.len());
     blocks
-      .get(next_block_idx)
+      .get(*next_decode_idx)
       .map(|(_, bound_key)| StreamHeapItem {
         key: bound_key.clone(),
         rank,
@@ -103,76 +113,17 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       })
   }
 
-  pub(super) async fn pop_or_step(&mut self) -> LsmResult<StepResult> {
-    loop {
-      match &mut self.state {
-        SstCursorState::Exhausted => return Ok(StepResult::Exhausted),
-        SstCursorState::Unopened => {
-          self.open_stream().await?;
-          if matches!(self.state, SstCursorState::Exhausted) {
-            return Ok(StepResult::Exhausted);
-          }
-        }
-        SstCursorState::Streaming {
-          obj_key,
-          blocks,
-          next_prefetch_idx,
-          prefetched,
-          cur_entries,
-          cur_pos,
-        } => {
-          if *cur_pos < cur_entries.len() {
-            let (key, val) = cur_entries[*cur_pos].clone();
-            *cur_pos += 1;
-            return Ok(StepResult::ReadyEntry { key, val });
-          }
-
-          let engine = self.engine;
-          let sst_id = self.meta.sst_id;
-          let hint = self.opts.data_cache_hint;
-          let prefetch_cap = self.opts.prefetch_blocks.min(MAX_PREFETCH_BLOCKS);
-
-          loop {
-            if prefetched.is_empty() && *next_prefetch_idx < blocks.len() {
-              let batch_cnt = (blocks.len() - *next_prefetch_idx).min(prefetch_cap.max(1));
-              let end_idx = *next_prefetch_idx + batch_cnt;
-              fetch_block_batch(
-                engine,
-                obj_key,
-                sst_id,
-                &blocks[*next_prefetch_idx..end_idx],
-                hint,
-                prefetched,
-              )
-              .await;
-              *next_prefetch_idx = end_idx;
-            }
-
-            let Some(block_res) = prefetched.pop_front() else {
-              self.state = SstCursorState::Exhausted;
-              return Ok(StepResult::Exhausted);
-            };
-            let block_raw = block_res?;
-            let entries =
-              decode_filtered_block(&block_raw, self.start, self.end, self.opts.reverse)?;
-            if !entries.is_empty() {
-              *cur_entries = entries;
-              *cur_pos = 0;
-              return Ok(StepResult::Advanced);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  async fn open_stream(&mut self) -> LsmResult<()> {
+  async fn open_stream(&mut self, obj_key_cell: &OnceCell<ObjKey>) -> LsmResult<()> {
     let obj_key = sst_obj_key(self.engine.shard_id(), self.meta)?;
-    let footer = self.engine.fetch_footer(&obj_key, self.meta).await?;
+    let _ = obj_key_cell.set(obj_key);
+    let obj_key = obj_key_cell
+      .get()
+      .expect("obj_key OnceCell initialized right before read");
+    let footer = self.engine.fetch_footer(obj_key, self.meta).await?;
     let filter_raw = self
       .engine
       .fetch_block(
-        &obj_key,
+        obj_key,
         self.meta.sst_id,
         footer.filter_off,
         footer.filter_len,
@@ -207,7 +158,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     let index_raw = self
       .engine
       .fetch_block(
-        &obj_key,
+        obj_key,
         self.meta.sst_id,
         footer.index_off,
         footer.index_len,
@@ -233,7 +184,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         let part_raw = self
           .engine
           .fetch_block(
-            &obj_key,
+            obj_key,
             self.meta.sst_id,
             part_handle.off,
             part_handle.len,
@@ -274,14 +225,286 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     }
 
     self.state = SstCursorState::Streaming {
-      obj_key,
       blocks,
+      next_decode_idx: 0,
       next_prefetch_idx: 0,
-      prefetched: VecDeque::new(),
+      ready_slots: array::from_fn(|_| None),
+      in_flight_cnt: 0,
       cur_entries: Vec::new(),
       cur_pos: 0,
     };
     Ok(())
+  }
+}
+
+pub(super) struct PrefetchWindow<'w, Fut, F> {
+  slots: [Pin<&'w mut Option<Fut>>; MAX_INFLIGHT_SLOTS],
+  meta: [Option<SlotMeta>; MAX_INFLIGHT_SLOTS],
+  make_fetch: F,
+}
+
+impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
+  pub(super) fn new(slots: [Pin<&'w mut Option<Fut>>; MAX_INFLIGHT_SLOTS], make_fetch: F) -> Self {
+    Self {
+      slots,
+      meta: [None; MAX_INFLIGHT_SLOTS],
+      make_fetch,
+    }
+  }
+
+  fn steal_lookahead_slot<O: ObjStore, D, C: BlockCache>(
+    &mut self,
+    sst_streams: &mut [SstStream<'_, O, D, C>],
+    active_stream: usize,
+  ) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (slot_i, meta_opt) in self.meta.iter().enumerate() {
+      let Some(meta) = meta_opt else {
+        continue;
+      };
+      if meta.stream_idx == active_stream {
+        continue;
+      }
+      if let SstCursorState::Streaming {
+        next_decode_idx,
+        next_prefetch_idx,
+        ..
+      } = &sst_streams[meta.stream_idx].state
+        && *next_prefetch_idx > *next_decode_idx + 1
+        && meta.block_idx + 1 == *next_prefetch_idx
+      {
+        let dist = meta.block_idx - *next_decode_idx;
+        if best.is_none_or(|(_, _, best_dist)| dist > best_dist) {
+          best = Some((slot_i, meta.stream_idx, dist));
+        }
+      }
+    }
+    let (slot_i, victim_stream, _) = best?;
+    self.slots[slot_i].as_mut().set(None);
+    self.meta[slot_i] = None;
+    if let SstCursorState::Streaming {
+      next_prefetch_idx,
+      in_flight_cnt,
+      ..
+    } = &mut sst_streams[victim_stream].state
+    {
+      *next_prefetch_idx = next_prefetch_idx.saturating_sub(1);
+      *in_flight_cnt = in_flight_cnt.saturating_sub(1);
+    }
+    Some(slot_i)
+  }
+
+  fn fill_stream<O: ObjStore, D, C: BlockCache>(
+    &mut self,
+    sst_streams: &mut [SstStream<'_, O, D, C>],
+    stream_idx: usize,
+    mark_new: &mut [bool; MAX_INFLIGHT_SLOTS],
+  ) where
+    F: FnMut(usize, BlockHandle, CacheHint) -> Fut,
+    Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+  {
+    let hint = sst_streams[stream_idx].opts.data_cache_hint;
+    let window_cap = sst_streams[stream_idx]
+      .opts
+      .prefetch_blocks
+      .clamp(1, MAX_PREFETCH_BLOCKS);
+    loop {
+      let (handle, b_idx, need_head) = {
+        let SstCursorState::Streaming {
+          blocks,
+          next_decode_idx,
+          next_prefetch_idx,
+          ..
+        } = &sst_streams[stream_idx].state
+        else {
+          break;
+        };
+        let target_end = (*next_decode_idx + window_cap).min(blocks.len());
+        if *next_prefetch_idx >= target_end {
+          break;
+        }
+        (
+          blocks[*next_prefetch_idx].0,
+          *next_prefetch_idx,
+          *next_prefetch_idx == *next_decode_idx,
+        )
+      };
+
+      let slot_i = if let Some(idx) = self.meta.iter().position(Option::is_none) {
+        idx
+      } else if need_head {
+        let Some(evict_idx) = self.steal_lookahead_slot(sst_streams, stream_idx) else {
+          break;
+        };
+        evict_idx
+      } else {
+        break;
+      };
+
+      let fut = (self.make_fetch)(stream_idx, handle, hint);
+      self.slots[slot_i].as_mut().set(Some(fut));
+      self.meta[slot_i] = Some(SlotMeta {
+        stream_idx,
+        block_idx: b_idx,
+      });
+      mark_new[slot_i] = true;
+      if let SstCursorState::Streaming {
+        next_prefetch_idx,
+        in_flight_cnt,
+        ..
+      } = &mut sst_streams[stream_idx].state
+      {
+        *next_prefetch_idx += 1;
+        *in_flight_cnt += 1;
+      }
+    }
+  }
+
+  fn poll_slot_once<O: ObjStore, D, C: BlockCache>(
+    &mut self,
+    sst_streams: &mut [SstStream<'_, O, D, C>],
+    slot_i: usize,
+    cx: &mut Context<'_>,
+  ) where
+    Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+  {
+    let Some(meta) = self.meta[slot_i] else {
+      return;
+    };
+    let Some(fut) = self.slots[slot_i].as_mut().as_pin_mut() else {
+      return;
+    };
+    if let Poll::Ready(val) = fut.poll(cx) {
+      self.slots[slot_i].as_mut().set(None);
+      self.meta[slot_i] = None;
+      if let SstCursorState::Streaming {
+        next_decode_idx,
+        ready_slots,
+        in_flight_cnt,
+        ..
+      } = &mut sst_streams[meta.stream_idx].state
+      {
+        *in_flight_cnt = in_flight_cnt.saturating_sub(1);
+        if let Some(off) = meta.block_idx.checked_sub(*next_decode_idx)
+          && off < ready_slots.len()
+        {
+          ready_slots[off] = Some(val);
+        }
+      }
+    }
+  }
+
+  fn pop_ready_head<O: ObjStore, D, C: BlockCache>(
+    sst_streams: &mut [SstStream<'_, O, D, C>],
+    stream_idx: usize,
+  ) -> Option<LsmResult<BlockSlice<C::Block>>> {
+    let SstCursorState::Streaming {
+      next_decode_idx,
+      ready_slots,
+      ..
+    } = &mut sst_streams[stream_idx].state
+    else {
+      return None;
+    };
+    let res = ready_slots[0].take()?;
+    for i in 0..MAX_PREFETCH_BLOCKS - 1 {
+      ready_slots[i] = ready_slots[i + 1].take();
+    }
+    *next_decode_idx += 1;
+    Some(res)
+  }
+
+  async fn next_block<O: ObjStore, D, C: BlockCache>(
+    &mut self,
+    sst_streams: &mut [SstStream<'_, O, D, C>],
+    stream_idx: usize,
+  ) -> LsmResult<BlockSlice<C::Block>>
+  where
+    F: FnMut(usize, BlockHandle, CacheHint) -> Fut,
+    Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+  {
+    poll_fn(|cx| {
+      let mut mark_new = [false; MAX_INFLIGHT_SLOTS];
+      self.fill_stream(sst_streams, stream_idx, &mut mark_new);
+      for slot_i in 0..MAX_INFLIGHT_SLOTS {
+        if self.meta[slot_i].is_some() {
+          self.poll_slot_once(sst_streams, slot_i, cx);
+        }
+      }
+      let Some(head_res) = Self::pop_ready_head(sst_streams, stream_idx) else {
+        return Poll::Pending;
+      };
+      if head_res.is_ok() {
+        let mut refill_new = [false; MAX_INFLIGHT_SLOTS];
+        self.fill_stream(sst_streams, stream_idx, &mut refill_new);
+        for (slot_i, &is_new) in refill_new.iter().enumerate() {
+          if is_new {
+            self.poll_slot_once(sst_streams, slot_i, cx);
+          }
+        }
+      }
+      Poll::Ready(head_res)
+    })
+    .await
+  }
+}
+
+pub(super) async fn pop_or_step_stream<O: ObjStore, D, C: BlockCache, Fut, F>(
+  sst_streams: &mut [SstStream<'_, O, D, C>],
+  stream_idx: usize,
+  obj_keys: &[OnceCell<ObjKey>],
+  window: &mut PrefetchWindow<'_, Fut, F>,
+) -> LsmResult<StepResult>
+where
+  F: FnMut(usize, BlockHandle, CacheHint) -> Fut,
+  Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+{
+  loop {
+    match &mut sst_streams[stream_idx].state {
+      SstCursorState::Exhausted => return Ok(StepResult::Exhausted),
+      SstCursorState::Unopened => {
+        sst_streams[stream_idx]
+          .open_stream(&obj_keys[stream_idx])
+          .await?;
+        if matches!(sst_streams[stream_idx].state, SstCursorState::Exhausted) {
+          return Ok(StepResult::Exhausted);
+        }
+      }
+      SstCursorState::Streaming {
+        blocks,
+        next_decode_idx,
+        cur_entries,
+        cur_pos,
+        ..
+      } => {
+        if *cur_pos < cur_entries.len() {
+          let (key, val) = cur_entries[*cur_pos].clone();
+          *cur_pos += 1;
+          return Ok(StepResult::ReadyEntry { key, val });
+        }
+        if *next_decode_idx >= blocks.len() {
+          sst_streams[stream_idx].state = SstCursorState::Exhausted;
+          return Ok(StepResult::Exhausted);
+        }
+        let block_raw = window.next_block(sst_streams, stream_idx).await?;
+        let entries = {
+          let stream = &sst_streams[stream_idx];
+          decode_filtered_block(&block_raw, stream.start, stream.end, stream.opts.reverse)?
+        };
+        if !entries.is_empty() {
+          if let SstCursorState::Streaming {
+            cur_entries,
+            cur_pos,
+            ..
+          } = &mut sst_streams[stream_idx].state
+          {
+            *cur_entries = entries;
+            *cur_pos = 0;
+          }
+          return Ok(StepResult::Advanced);
+        }
+      }
+    }
   }
 }
 
@@ -316,96 +539,6 @@ fn decode_filtered_block(
     out.reverse();
   }
   Ok(out)
-}
-
-async fn fetch_block_opt<O: ObjStore, D, C: BlockCache>(
-  engine: &LsmEngine<O, D, C>,
-  obj_key: &ObjKey,
-  sst_id: u64,
-  handle: Option<BlockHandle>,
-  hint: CacheHint,
-) -> Option<LsmResult<BlockSlice<C::Block>>> {
-  let handle = handle?;
-  Some(
-    engine
-      .fetch_block_with_hint(
-        obj_key,
-        BlockReq {
-          sst_id,
-          off: handle.off,
-          len: handle.len,
-          kind: BlockKind::Data,
-        },
-        hint,
-      )
-      .await,
-  )
-}
-
-async fn fetch_block_batch<O: ObjStore, D, C: BlockCache>(
-  engine: &LsmEngine<O, D, C>,
-  obj_key: &ObjKey,
-  sst_id: u64,
-  handles: &[(BlockHandle, Vec<u8>)],
-  hint: CacheHint,
-  out: &mut PrefetchedBlockQueue<C>,
-) {
-  if handles.len() == 1 {
-    if let Some(res) = fetch_block_opt(engine, obj_key, sst_id, Some(handles[0].0), hint).await {
-      out.push_back(res);
-    }
-    return;
-  }
-  let mut f0 = pin!(fetch_block_opt(
-    engine,
-    obj_key,
-    sst_id,
-    handles.first().map(|(h, _)| *h),
-    hint,
-  ));
-  let mut f1 = pin!(fetch_block_opt(
-    engine,
-    obj_key,
-    sst_id,
-    handles.get(1).map(|(h, _)| *h),
-    hint,
-  ));
-  let mut f2 = pin!(fetch_block_opt(
-    engine,
-    obj_key,
-    sst_id,
-    handles.get(2).map(|(h, _)| *h),
-    hint,
-  ));
-  let mut f3 = pin!(fetch_block_opt(
-    engine,
-    obj_key,
-    sst_id,
-    handles.get(3).map(|(h, _)| *h),
-    hint,
-  ));
-  let mut res = [None, None, None, None];
-  poll_fn(|cx| {
-    let mut jobs = [f0.as_mut(), f1.as_mut(), f2.as_mut(), f3.as_mut()];
-    let mut pending = false;
-    for (idx, slot) in jobs.iter_mut().enumerate() {
-      if res[idx].is_none() {
-        match slot.as_mut().poll(cx) {
-          Poll::Ready(val) => res[idx] = Some(val),
-          Poll::Pending => pending = true,
-        }
-      }
-    }
-    if pending {
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  })
-  .await;
-  for item in res.into_iter().flatten().flatten() {
-    out.push_back(item);
-  }
 }
 
 type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);

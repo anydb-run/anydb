@@ -407,18 +407,17 @@ pub async fn participant_unlock<O: ObjStore, D: FsExtDriver, W: WallClock>(
 }
 
 /// Resolves and unlocks `key_li` under an explicit [`KeyGateMgr`].
-pub async fn participant_unlock_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+pub async fn participant_unlock_with_gate<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
-  clock: &HlcClock<W>,
   txn_id: u64,
   start_ts: HlcTs,
   key_li: &[Vec<u8>],
   decision_hint: Option<TxnDecision>,
   gate: &KeyGateMgr,
 ) -> KvResult<()> {
-  let _ = resolve_txn_serialized(
+  let _ = resolve_txn_serialized::<O, D, SysWallClock>(
     engine,
-    Some(clock),
+    None,
     Some(gate),
     txn_id,
     start_ts,

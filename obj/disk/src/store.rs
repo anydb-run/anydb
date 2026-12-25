@@ -722,7 +722,11 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
       let seg_id = entry.vol_id - 1;
       let seg_bytes = self.vol_meta.borrow().seg_bytes;
       let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
-      if hdr.codec_kind() != entry.codec
+      let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+        expected: u32::from(entry.codec.tag()),
+        actual: u32::from(hdr.codec),
+      })?;
+      if hdr_codec != entry.codec
         || u64::from(hdr.raw_len.get()) != entry.size_byte
         || hdr.stored_len.get() != entry.stored_len
         || hdr.key_len.get() != entry.key_len

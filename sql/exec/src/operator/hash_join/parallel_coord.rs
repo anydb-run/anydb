@@ -33,6 +33,8 @@ impl<B: KvStore> HashJoinExec<B> {
     self.parallel.probe_inflight_total = 0;
     self.parallel.probe_input_eof = false;
     self.parallel.finish_wait = None;
+    self.parallel.remote_build_spill = None;
+    self.parallel.remote_probe_spill = None;
   }
 
   async fn parallel_next<D: SqlDialect, P: SysViewHostSpi>(

@@ -3,6 +3,7 @@ use std::{
   env, fs,
   io::{Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+  panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
   path::{Path, PathBuf},
   process,
   thread::sleep as std_sleep,
@@ -86,12 +87,12 @@ pub(super) fn admin_token() -> String {
 
 pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
   if env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    let res = catch_unwind(AssertUnwindSafe(body));
     if let Ok(done_path) = env::var("ANYDB_RL10_07_DONE") {
       let _ = fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
     }
     if let Err(payload) = res {
-      std::panic::resume_unwind(payload);
+      resume_unwind(payload);
     }
     return;
   }

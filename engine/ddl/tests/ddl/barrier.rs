@@ -166,10 +166,11 @@ fn cancelled_shard_lease_leaves_the_shard_releasable() -> TestResult {
     let budget = TimeoutBudget::empty();
     // The acquisition blocks in its first transaction begin after marking the
     // shard busy; dropping the timed-out future must clear that marker.
-    let timed_out = timeout(Duration::from_millis(10), queue.try_lease(shard, budget))
-      .await
-      .expect_err("held begin future must time out");
-    assert_eq!(timed_out.to_string(), "deadline elapsed");
+    let Err(timed_out) = timeout(Duration::from_millis(10), queue.try_lease(shard, budget)).await
+    else {
+      return Err("held begin future must time out".into());
+    };
+    assert_eq!(timed_out.to_string(), "deadline has elapsed");
     assert!(
       !queue.is_busy(shard),
       "a cancelled acquisition pinned the shard"

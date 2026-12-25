@@ -2,21 +2,22 @@
 
 mod sst;
 
-use core::cmp::Ordering;
+use core::{cell::OnceCell, cmp::Ordering, future::Future, pin::pin};
 use std::{collections::BinaryHeap, rc::Rc};
 
-use anydb_kv_format::FilterKeyDomain;
-use anydb_spi_cache::{BlockCache, CacheHint};
-use anydb_spi_obj::ObjStore;
+use anydb_kv_format::{BlockHandle, FilterKeyDomain};
+use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
+use anydb_spi_obj::{ObjKey, ObjStore};
 use ihash::hash64;
 use ordkey::prefix_end;
 pub(crate) use sst::sst_overlaps;
-use sst::{SstStream, StreamQuery};
+use sst::{PrefetchWindow, SstStream, StreamQuery, pop_or_step_stream};
 
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
   memtable::MemRangeIter,
+  read::{BlockReq, BlockSlice},
   replay::MemTable,
 };
 
@@ -179,8 +180,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::new();
     let mut heap: BinaryHeap<StreamHeapItem> = BinaryHeap::new();
+    let mut candidates = Vec::new();
 
-    let mut mem_pos = 0_usize;
     if let Some((first_k, _)) = mem_entries.first() {
       heap.push(StreamHeapItem {
         key: first_k.clone(),
@@ -196,9 +197,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       } else {
         None
       };
-      let mut candidates = Vec::new();
       level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
-      for (rank_idx, meta) in candidates.into_iter().enumerate() {
+      for (rank_idx, &meta) in candidates.iter().enumerate() {
         let init_key = if opts.reverse {
           if eff_end.is_empty() {
             meta.max_key.clone()
@@ -230,63 +230,134 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     }
 
-    let mut out = Vec::with_capacity(opts.limit.min(256));
-    let mut last_emitted: Option<Vec<u8>> = None;
+    let obj_keys: Vec<OnceCell<ObjKey>> = (0..candidates.len()).map(|_| OnceCell::new()).collect();
+    let make_fetch = |stream_idx: usize, handle: BlockHandle, hint: CacheHint| {
+      let obj_key = obj_keys[stream_idx]
+        .get()
+        .expect("opened SST stream must initialize obj_key");
+      let sst_id = candidates[stream_idx].sst_id;
+      self.fetch_block_with_hint(
+        obj_key,
+        BlockReq {
+          sst_id,
+          off: handle.off,
+          len: handle.len,
+          kind: BlockKind::Data,
+        },
+        hint,
+      )
+    };
+    let mut merge = ScanMergeState {
+      obj_keys: &obj_keys,
+      sst_streams: &mut sst_streams,
+      mem_entries: &mem_entries,
+      mem_pos: 0,
+      heap: &mut heap,
+      opts,
+    };
+    scan_drive_window(&mut merge, make_fetch).await
+  }
+}
 
-    while let Some(top) = heap.pop() {
-      if top.src_idx == 0 {
-        let key = top.key;
-        let val_opt = &mem_entries[mem_pos].1;
-        mem_pos += 1;
-        if let Some((next_k, _)) = mem_entries.get(mem_pos) {
-          heap.push(StreamHeapItem {
-            key: next_k.clone(),
-            rank: 0,
-            src_idx: 0,
-            reverse: opts.reverse,
-          });
+struct ScanMergeState<'m, 'a, O: ObjStore, D, C: BlockCache> {
+  obj_keys: &'m [OnceCell<ObjKey>],
+  sst_streams: &'m mut [SstStream<'a, O, D, C>],
+  mem_entries: &'m [DecodedEntry],
+  mem_pos: usize,
+  heap: &'m mut BinaryHeap<StreamHeapItem>,
+  opts: ScanOpts,
+}
+
+async fn scan_drive_window<O: ObjStore, D, C: BlockCache, Fut, F>(
+  merge: &mut ScanMergeState<'_, '_, O, D, C>,
+  make_fetch: F,
+) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>>
+where
+  F: FnMut(usize, BlockHandle, CacheHint) -> Fut,
+  Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+{
+  let mut slot0 = pin!(Option::<Fut>::None);
+  let mut slot1 = pin!(Option::<Fut>::None);
+  let mut slot2 = pin!(Option::<Fut>::None);
+  let mut slot3 = pin!(Option::<Fut>::None);
+  let mut slot4 = pin!(Option::<Fut>::None);
+  let mut slot5 = pin!(Option::<Fut>::None);
+  let mut slot6 = pin!(Option::<Fut>::None);
+  let mut slot7 = pin!(Option::<Fut>::None);
+  let mut window = PrefetchWindow::new(
+    [
+      slot0.as_mut(),
+      slot1.as_mut(),
+      slot2.as_mut(),
+      slot3.as_mut(),
+      slot4.as_mut(),
+      slot5.as_mut(),
+      slot6.as_mut(),
+      slot7.as_mut(),
+    ],
+    make_fetch,
+  );
+
+  let mut out = Vec::with_capacity(merge.opts.limit.min(256));
+  let mut last_emitted: Option<Vec<u8>> = None;
+
+  while let Some(top) = merge.heap.pop() {
+    if top.src_idx == 0 {
+      let key = top.key;
+      let val_opt = &merge.mem_entries[merge.mem_pos].1;
+      merge.mem_pos += 1;
+      if let Some((next_k, _)) = merge.mem_entries.get(merge.mem_pos) {
+        merge.heap.push(StreamHeapItem {
+          key: next_k.clone(),
+          rank: 0,
+          src_idx: 0,
+          reverse: merge.opts.reverse,
+        });
+      }
+      if last_emitted.as_deref() == Some(key.as_slice()) {
+        continue;
+      }
+      last_emitted = Some(key.clone());
+      if let Some(val) = val_opt {
+        out.push((key, val.clone()));
+        if out.len() >= merge.opts.limit {
+          break;
+        }
+      }
+      continue;
+    }
+
+    let stream_idx = top.src_idx - 1;
+    match pop_or_step_stream(merge.sst_streams, stream_idx, merge.obj_keys, &mut window).await? {
+      StepResult::ReadyEntry { key, val } => {
+        if let Some(next_item) =
+          merge.sst_streams[stream_idx].peek_next_heap_item(top.rank, top.src_idx)
+        {
+          merge.heap.push(next_item);
         }
         if last_emitted.as_deref() == Some(key.as_slice()) {
           continue;
         }
         last_emitted = Some(key.clone());
-        if let Some(val) = val_opt {
-          out.push((key, val.clone()));
-          if out.len() >= opts.limit {
+        if let Some(v) = val {
+          out.push((key, v));
+          if out.len() >= merge.opts.limit {
             break;
           }
         }
-        continue;
       }
-
-      let stream = &mut sst_streams[top.src_idx - 1];
-      match stream.pop_or_step().await? {
-        StepResult::ReadyEntry { key, val } => {
-          if let Some(next_item) = stream.peek_next_heap_item(top.rank, top.src_idx) {
-            heap.push(next_item);
-          }
-          if last_emitted.as_deref() == Some(key.as_slice()) {
-            continue;
-          }
-          last_emitted = Some(key.clone());
-          if let Some(v) = val {
-            out.push((key, v));
-            if out.len() >= opts.limit {
-              break;
-            }
-          }
+      StepResult::Advanced => {
+        if let Some(next_item) =
+          merge.sst_streams[stream_idx].peek_next_heap_item(top.rank, top.src_idx)
+        {
+          merge.heap.push(next_item);
         }
-        StepResult::Advanced => {
-          if let Some(next_item) = stream.peek_next_heap_item(top.rank, top.src_idx) {
-            heap.push(next_item);
-          }
-        }
-        StepResult::Exhausted => {}
       }
+      StepResult::Exhausted => {}
     }
-
-    Ok(out)
   }
+
+  Ok(out)
 }
 
 type MemStreamEntries = (Vec<(Vec<u8>, Option<Vec<u8>>)>, Option<Vec<u8>>);

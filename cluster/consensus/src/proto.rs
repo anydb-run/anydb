@@ -88,6 +88,15 @@ pub enum WireMsg {
     /// Highest contiguously committed slot, if any.
     committed_slot: Option<u64>,
   },
+  /// Explicit rejection of a configuration proposal at `rejected_slot` due to active `higher_slot`.
+  HigherSlotReject {
+    /// Configuration proposal slot rejected by the peer.
+    rejected_slot: u64,
+    /// Active slot above `rejected_slot` observed on the sender.
+    higher_slot: u64,
+    /// Voter configuration epoch governing `rejected_slot`.
+    cfg_epoch: u64,
+  },
 }
 
 /// Addressed witness envelope carried by `M_ENVELOPE`.
@@ -241,6 +250,15 @@ pub fn envelope_to_wire(env: &Envelope) -> EnvelopeMsg {
       sender: sender.0,
       committed_slot: committed_slot.map(|s| s.0),
     },
+    Msg::HigherSlotReject {
+      rejected_slot,
+      higher_slot,
+      cfg_epoch,
+    } => WireMsg::HigherSlotReject {
+      rejected_slot: rejected_slot.0,
+      higher_slot: higher_slot.0,
+      cfg_epoch: *cfg_epoch,
+    },
   };
   EnvelopeMsg {
     from: env.from.0,
@@ -302,6 +320,15 @@ pub fn envelope_from_wire(wire: EnvelopeMsg) -> Envelope {
       sender: NodeId(sender),
       committed_slot: committed_slot.map(Slot),
     },
+    WireMsg::HigherSlotReject {
+      rejected_slot,
+      higher_slot,
+      cfg_epoch,
+    } => Msg::HigherSlotReject {
+      rejected_slot: Slot(rejected_slot),
+      higher_slot: Slot(higher_slot),
+      cfg_epoch,
+    },
   };
   Envelope {
     from: NodeId(wire.from),
@@ -327,6 +354,7 @@ pub(crate) fn approx_envelope_bytes(env: &Envelope) -> usize {
         .saturating_add(p.payload.len())
     }),
     Msg::CatchUpReq { .. } | Msg::Heartbeat { .. } => 24,
+    Msg::HigherSlotReject { .. } => CATCHUP_ENTRY_OVERHEAD,
   }
 }
 

@@ -95,9 +95,15 @@ impl TxnMutation {
 
 #[inline]
 pub(crate) const fn is_cas_conflict(err: &KvErr) -> bool {
+  // Include StaleEpoch and NotOwner because synchronous shard_fence checks on
+  // cold shards trigger async topology refresh and must back off in retry_cas.
   matches!(
     err,
-    KvErr::Conflict | KvErr::KeyLocked | KvErr::AlreadyExists
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::AlreadyExists
+      | KvErr::StaleEpoch { .. }
+      | KvErr::NotOwner { .. }
   )
 }
 
@@ -133,16 +139,26 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
   mutation_li.sort_unstable_by(|l, r| l.key.cmp(&r.key));
   let mut fence_li: Vec<ShardFence> = Vec::new();
   for item in mutation_li {
-    let fence = backend.shard_fence(&item.key)?;
+    let fence = match backend.shard_fence(&item.key) {
+      Ok(fence) => fence,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     if !fence_li
       .iter()
       .any(|existing| existing.shard == fence.shard)
     {
       fence_li.push(fence);
     }
-    match item.op {
-      TxnOp::Put(val) => txn.put_cond(item.key, val, WriteCond::None)?,
-      TxnOp::Delete => txn.delete(item.key)?,
+    let stage_res = match item.op {
+      TxnOp::Put(val) => txn.put_cond(item.key, val, WriteCond::None),
+      TxnOp::Delete => txn.delete(item.key),
+    };
+    if let Err(err) = stage_res {
+      let _ = txn.rollback().await;
+      return Err(err);
     }
   }
   let deadline = match budget.effective_deadline_checked() {

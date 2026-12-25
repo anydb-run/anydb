@@ -21,8 +21,8 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
-pub(crate) use intent::acquire_txn_gate;
 pub use intent::{GatePermit, KeyGateMgr, acquire_key_gate_li, join_concurrent};
+pub(crate) use intent::{acquire_key_gate_li_in, acquire_txn_gate};
 pub use lock_mgr::{
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
   PessWaiterGuard,
@@ -31,6 +31,7 @@ use memento_hash::bucket_in;
 pub use meter::{CommitUsageMeter, KvNamespace, NamespaceUsageDelta};
 pub use scan::scan_shard_mvcc_page;
 pub use txn::{LsmKvTxn, merge_write_cond};
+pub(crate) use util::cold_stack;
 use util::{check_deadline, deadline_to_ns, map_lsm_err};
 
 const BATCH_CONCURRENCY: usize = 32;
@@ -295,8 +296,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     }
     let start = encode_user_prefix(key);
     let end = encode_user_end(key);
-    let rows = self.shared.shard_li[shard_idx]
-      .scan(&start, &end, false, 1)
+    let rows = cold_stack(self.shared.shard_li[shard_idx].scan(&start, &end, false, 1))
       .await
       .map_err(map_lsm_err)?;
     let Some((raw_k, raw_v)) = rows.into_iter().next() else {
@@ -333,8 +333,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     }
     let start = encode_mvcc_key(key, read_ts);
     let end = encode_user_end(key);
-    let rows = self.shared.shard_li[shard_idx]
-      .scan(&start, &end, false, 1)
+    let rows = cold_stack(self.shared.shard_li[shard_idx].scan(&start, &end, false, 1))
       .await
       .map_err(map_lsm_err)?;
     let Some((raw_k, raw_v)) = rows.into_iter().next() else {
@@ -353,14 +352,13 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   }
 
   async fn get_at(&self, key: &[u8], read_ts: HlcTs) -> KvResult<Option<Vec<u8>>> {
-    self
-      .get_versioned_at(key, read_ts)
+    cold_stack(self.get_versioned_at(key, read_ts))
       .await
       .map(|opt| opt.map(|v| v.val))
   }
 
   async fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
-    self.scan_pairs_with_overlay(range, read_ts, None).await
+    cold_stack(self.scan_pairs_with_overlay(range, read_ts, None)).await
   }
 
   async fn scan_into_at(
@@ -369,9 +367,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     read_ts: HlcTs,
     out: &mut KvBatch,
   ) -> KvResult<ScanStatus> {
-    self
-      .scan_batch_with_overlay(range, read_ts, None, out)
-      .await
+    cold_stack(self.scan_batch_with_overlay(range, read_ts, None, out)).await
   }
 
   async fn delete_range_inner(
@@ -577,7 +573,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
         WriteOp::Delete => txn.delete_cond(item.key.clone(), item.cond)?,
       }
     }
-    let res = txn.commit(fence_li, deadline).await?;
+    let res = cold_stack(txn.commit(fence_li, deadline)).await?;
     Ok(res.commit_ts)
   }
 
@@ -588,9 +584,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .delete_range_inner(fence_li, start, end, deadline)
-      .await
+    cold_stack(self.delete_range_inner(fence_li, start, end, deadline)).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -711,30 +705,39 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
         let mut sp = poll_shard_cdc_cached(shard, cache, after, fetch_limit, include_same_ts)
           .await
           .map_err(KvErr::from)?;
-        while sp.page.has_more
-          && ((include_same_ts
+        let mut gt_cnt = sp
+          .page
+          .event_li
+          .iter()
+          .filter(|ev| ev.commit_ts > after.commit_ts)
+          .count();
+        loop {
+          let still_same_ts = include_same_ts
             && sp
               .page
               .event_li
               .last()
-              .is_some_and(|ev| ev.commit_ts == after.commit_ts))
-            || sp
+              .is_some_and(|ev| ev.commit_ts == after.commit_ts);
+          if !sp.page.has_more || (!still_same_ts && gt_cnt >= fetch_limit) {
+            break;
+          }
+          let batch_limit = if still_same_ts {
+            fetch_limit.max(256)
+          } else {
+            fetch_limit.saturating_sub(gt_cnt)
+          };
+          let next_sp =
+            poll_shard_cdc_cached(shard, cache, sp.page.next_cursor, batch_limit, false)
+              .await
+              .map_err(KvErr::from)?;
+          gt_cnt = gt_cnt.saturating_add(
+            next_sp
               .page
               .event_li
               .iter()
               .filter(|ev| ev.commit_ts > after.commit_ts)
-              .count()
-              < fetch_limit)
-        {
-          let next_sp = poll_shard_cdc_cached(
-            shard,
-            cache,
-            sp.page.next_cursor,
-            fetch_limit.max(256),
-            false,
-          )
-          .await
-          .map_err(KvErr::from)?;
+              .count(),
+          );
           sp.resolved_ts = sp.resolved_ts.min(next_sp.resolved_ts);
           sp.page.has_more = next_sp.page.has_more;
           sp.page.next_cursor = next_sp.page.next_cursor;

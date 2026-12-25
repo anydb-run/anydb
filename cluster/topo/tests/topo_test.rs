@@ -481,7 +481,7 @@ fn if140_dual_stack_canonical_icode_and_update_endpoints_replay() {
 #[test]
 fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   use anydb_cluster_topo::decode_endpoint_set;
-  use anydb_spi_cluster::{MemberCmd, TopoMutationSpi, TopoSpi};
+  use anydb_spi_cluster::{DriverErr, MemberCmd, TopoMutationSpi, TopoSpi};
 
   // 1. Corrupt / truncated / trailing-byte payloads rejected by decode_endpoint_set.
   assert!(matches!(decode_endpoint_set(&[]), Err(TopoErr::Codec(_))));
@@ -622,11 +622,8 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   assert!(
     matches!(
       update_res,
-      Err(TopoErr::InvalidTransition {
-        from: MemberState::Down,
-        ..
-      })
+      Err(DriverErr::InvalidInput(ref msg)) if msg.contains("from Down to Down")
     ),
-    "updating endpoints on a down member must fail with InvalidTransition, got {update_res:?}"
+    "updating endpoints on a down member must fail with InvalidInput, got {update_res:?}"
   );
 }

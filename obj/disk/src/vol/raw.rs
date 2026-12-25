@@ -171,37 +171,8 @@ impl RawBlockVol {
     Ok(())
   }
 
-  /// Returns the required minimum buffer alignment in bytes for aligned I/O.
-  #[must_use]
-  pub fn req_align_byte(&self) -> usize {
+  fn req_align_byte(&self) -> usize {
     ALIGN_16K.max(self.align as usize)
-  }
-
-  /// Borrows a pooled aligned buffer with `cap() >= len` and device-compatible alignment.
-  pub fn borrow_aligned_buf(&self, len: usize) -> VolResult<AlignedBuf> {
-    let req_align = self.req_align_byte();
-    if len <= POOL_SLOT_BYTES && req_align <= ALIGN_16K {
-      let mut slots = self.read_pool.borrow_mut();
-      if let Some(pos) = slots
-        .iter()
-        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
-      {
-        return Ok(slots.swap_remove(pos));
-      }
-    }
-    AlignedBuf::try_with_zeroed_align(len.max(1), req_align)
-      .map_err(|e| VolErr::Backend(Box::from(e.to_string())))
-  }
-
-  /// Returns an aligned buffer to the internal read pool when it meets pool slot bounds.
-  pub fn recycle_aligned_buf(&self, buf: AlignedBuf) {
-    let req_align = self.req_align_byte();
-    if buf.cap() >= POOL_SLOT_BYTES && buf.align() >= req_align {
-      let mut slots = self.read_pool.borrow_mut();
-      if slots.len() < POOL_SLOT_CNT {
-        slots.push(buf);
-      }
-    }
   }
 
   async fn read_into_aligned(
@@ -237,74 +208,6 @@ impl RawBlockVol {
       Ok(()) => (Ok(len), ret.into_inner()),
       Err(err) => (Err(map_vol_io(err)), ret.into_inner()),
     }
-  }
-
-  /// Zero-copy direct-I/O read into caller-owned [`AlignedBuf`] (`buf.cap() >= len`).
-  pub async fn read_aligned_at(
-    &self,
-    offset: u64,
-    buf: AlignedBuf,
-    len: usize,
-  ) -> (VolResult<usize>, AlignedBuf) {
-    if let Err(err) = self.validate_range(offset, len as u64) {
-      return (Err(err), buf);
-    }
-    if len == 0 {
-      return (Ok(0), buf);
-    }
-    let req_align = self.req_align_byte();
-    if buf.align() < req_align {
-      return (
-        Err(VolErr::Unaligned {
-          offset: 0,
-          align: req_align as u32,
-        }),
-        buf,
-      );
-    }
-    if buf.cap() < len {
-      return (
-        Err(VolErr::Backend(Box::from(
-          "aligned read buffer capacity shorter than requested length",
-        ))),
-        buf,
-      );
-    }
-    self.read_into_aligned(offset, buf, len).await
-  }
-
-  /// Zero-copy direct-I/O write from caller-owned [`AlignedBuf`] (`buf.cap() >= len`).
-  pub async fn write_aligned_at(
-    &self,
-    offset: u64,
-    buf: AlignedBuf,
-    len: usize,
-  ) -> (VolResult<usize>, AlignedBuf) {
-    if let Err(err) = self.validate_range(offset, len as u64) {
-      return (Err(err), buf);
-    }
-    if len == 0 {
-      return (Ok(0), buf);
-    }
-    let req_align = self.req_align_byte();
-    if buf.align() < req_align {
-      return (
-        Err(VolErr::Unaligned {
-          offset: 0,
-          align: req_align as u32,
-        }),
-        buf,
-      );
-    }
-    if buf.cap() < len {
-      return (
-        Err(VolErr::Backend(Box::from(
-          "aligned write buffer capacity shorter than payload length",
-        ))),
-        buf,
-      );
-    }
-    self.write_from_aligned(offset, buf, len).await
   }
 
   fn validate_range(&self, offset: u64, len: u64) -> VolResult<()> {

@@ -1,9 +1,10 @@
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, future::Future, pin::Pin, time::Duration};
 use std::{
   env, fs,
   io::{BufRead, BufReader, Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
+  panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
   path::{Path, PathBuf},
   process,
   rc::Rc,
@@ -16,7 +17,7 @@ use anydb_cli::{cfg::SslMode, wire::ClientCfg};
 use anydb_net::Shutdown;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 use anydb_pg_proto::ServerSecret;
-use anydb_spi_kv::ShardFence;
+use anydb_spi_kv::{KvStore, ShardFence};
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
@@ -157,12 +158,12 @@ pub(super) fn admin_token() -> String {
 
 pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
   if env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    let res = catch_unwind(AssertUnwindSafe(body));
     if let Ok(done_path) = env::var("ANYDB_RL10_07_DONE") {
       let _ = fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
     }
     if let Err(payload) = res {
-      std::panic::resume_unwind(payload);
+      resume_unwind(payload);
     }
     return;
   }
@@ -315,9 +316,9 @@ pub(super) fn seed_default_pg_org_via_remote_kv(kv_seeds: Vec<SocketAddr>) {
   let roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("roles");
   hio::Runtime::new().expect("rt seed").block_on(async {
     let stop = Shutdown::new();
-    let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop)
-      .await
-      .expect("remote kv for seeding");
+    let boot_fut: Pin<Box<dyn Future<Output = _>>> =
+      Box::pin(boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop));
+    let (kv_opt, hs) = boot_fut.await.expect("remote kv for seeding");
     let engine = Rc::new(
       EngineCtx::from_backend(
         kv_opt.expect("kv backend"),
@@ -328,17 +329,17 @@ pub(super) fn seed_default_pg_org_via_remote_kv(kv_seeds: Vec<SocketAddr>) {
       )
       .expect("engine ctx"),
     );
-    let (_org, _db, mut role) = engine
-      .seed("default", "anydb", "anydb", TimeoutCeiling::default())
-      .await
-      .expect("seed default org/db/role");
+    let seed_fut: Pin<Box<dyn Future<Output = _>>> =
+      Box::pin(engine.seed("default", "anydb", "anydb", TimeoutCeiling::default()));
+    let (_org, _db, mut role) = seed_fut.await.expect("seed default org/db/role");
     role.scram_verifier = Some(
       ServerSecret::from_password(b"secret", b"anydb-salt", 4096)
         .expect("scram")
         .encode()
         .into_bytes(),
     );
-    engine.alter_role(&role).await.expect("set scram password");
+    let alter_fut: Pin<Box<dyn Future<Output = _>>> = Box::pin(engine.alter_role(&role));
+    alter_fut.await.expect("set scram password");
     stop.trigger();
     for h in hs {
       let _ = h.await;

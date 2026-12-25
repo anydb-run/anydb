@@ -11,7 +11,7 @@ use anydb_admin_core::{
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_rel_sys::PRINCIPAL_SCHEMA;
-use anydb_spi_rel::{RelRow, RelStaticTable};
+use anydb_spi_rel::RelStaticTable;
 use anydb_spi_tenant::CapMask;
 use support::block_on;
 use trace::TraceKvStore;

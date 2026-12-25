@@ -36,7 +36,7 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   role::{RawDevCache, ResolvedRoles},
-  server::{node, node_obj::core_io_ctx_cfg_for_core_with_cache},
+  server::node_obj::core_io_ctx_cfg_for_core_with_cache,
 };
 
 /// Per-core stride accommodating the full 16-bit [`EngineId`] space without overlap.
@@ -130,7 +130,15 @@ pub(crate) fn topology_until_with_roles(
     actual_cnt,
     cfg.node.shard_count.unwrap_or(actual_cnt as u32),
   );
-  let (coord_bus, _reexec_guard) = CoreCoordBus::new(actual_cnt, actual_cnt, actual_cnt)?;
+  // Declare `_reexec_guard` before `coord_bus` so `coord_bus` drops its
+  // `reexec_client` sender before `UnpinnedReexecGuard::drop` joins `anydb-reexec`.
+  let _reexec_guard;
+  let coord_bus;
+  {
+    let (bus, guard) = CoreCoordBus::new(actual_cnt, actual_cnt, actual_cnt)?;
+    _reexec_guard = guard;
+    coord_bus = bus;
+  }
   let (worker_poll_mode, worker_buf_cfg) = (worker_poll_mode_from_env(), worker_net_buf_pool_cfg());
   let io_cfg_li: Vec<_> = (0..actual_cnt)
     .map(|c| core_io_ctx_cfg_for_core_with_cache(&cfg, c, actual_cnt, roles, Some(&raw_dev_cache)))

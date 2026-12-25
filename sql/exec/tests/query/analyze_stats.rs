@@ -276,7 +276,7 @@ fn merged_distributions_use_all_weights_and_reject_wrong_totals() -> TestResult 
     assert!(matches!(
       decode_analyze_resp(&encode_sample(1024, 110, &merged.column_li)),
       Err(anydb_plan::Error::InvalidPlan(
-        "invalid SYS_STATS row counts"
+        "invalid numeric frequency snapshot"
       ))
     ));
   }
@@ -313,7 +313,9 @@ fn merge_ordered_samples_before_top_selection_and_compaction() -> TestResult {
   };
   assert!(matches!(
     decode_analyze_resp(&encode_sample(1024, 130, &bad.column_li)),
-    Err(anydb_plan::Error::InvalidPlan("incomplete ordered sample"))
+    Err(anydb_plan::Error::InvalidPlan(
+      "invalid SYS_STATS frequencies"
+    ))
   ));
   Ok(())
 }

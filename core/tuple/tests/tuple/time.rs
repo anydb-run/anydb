@@ -44,14 +44,14 @@ fn v2_integer_rejects_corrupt_width() {
   assert!(matches!(
     decode_v2_i64(&[1, 2, 3]),
     Err(Error::InvalidLength {
-      kind: "row v2 i64",
+      kind: "signed v2 integer",
       actual: 3,
     })
   ));
   assert!(matches!(
     decode_v2_u64(&[1, 2, 3, 4, 5]),
     Err(Error::InvalidLength {
-      kind: "row v2 u64",
+      kind: "unsigned v2 integer",
       actual: 5,
     })
   ));

@@ -627,7 +627,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(ResourceRecord::from_row(current, None))
   }
 
-  async fn scan_resource_page(
+  pub(crate) async fn scan_resource_page(
     &self,
     tenant_id: TenantId,
     start: &[u8],

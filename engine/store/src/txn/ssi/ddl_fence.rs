@@ -1,6 +1,6 @@
 //! Distributed table-level DDL write fence and committed-row verification.
 
-use anydb_base::{TimeoutBudget, tso_to_hlc_u64};
+use anydb_base::{TimeoutBudget, TimeoutKind, tso_to_hlc_u64};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use ordkey::next_key;
@@ -31,6 +31,14 @@ pub(in super::super) struct DdlPublishedEntry {
   pub(in super::super) fence: SchemaFence,
 }
 
+#[inline]
+fn same_table_fence(lhs: &SchemaFence, rhs: &SchemaFence) -> bool {
+  lhs.org_id == rhs.org_id
+    && lhs.db_id == rhs.db_id
+    && lhs.schema_id == rhs.schema_id
+    && lhs.table_id == rhs.table_id
+}
+
 impl<K: KvStore> SqlTxn<K> {
   /// Records a row-level epoch and expected table fence for DML writes.
   ///
@@ -55,7 +63,23 @@ impl<K: KvStore> SqlTxn<K> {
   /// verifies no concurrent row writes committed since `scan_ts`, and tracks
   /// the table-wide scan fence for in-transaction DDL.
   pub async fn track_ddl_table_fence(&mut self, phys_table_id: i64, scan_ts: u64) -> Result<()> {
+    self
+      .track_ddl_table_fence_abortable(phys_table_id, scan_ts, || false)
+      .await
+  }
+
+  /// Abort-aware variant of [`Self::track_ddl_table_fence`] checking `is_aborted`
+  /// before acquiring the fence lock and on every verification scan page.
+  pub async fn track_ddl_table_fence_abortable(
+    &mut self,
+    phys_table_id: i64,
+    scan_ts: u64,
+    is_aborted: impl Fn() -> bool,
+  ) -> Result<()> {
     self.guard()?;
+    if is_aborted() {
+      return Err(Error::Timeout(TimeoutKind::Statement));
+    }
     let depth = self.depth;
     if self.write_ref().is_some_and(|state| {
       state.ddl_range_fence_li.iter().any(|entry| {
@@ -87,8 +111,14 @@ impl<K: KvStore> SqlTxn<K> {
         Err(err) => return Err(err.into()),
       }
     }
-    if let Err(err) =
-      verify_committed_rows_unchanged(&self.backend, phys_table_id, scan_ts, self.budget).await
+    if let Err(err) = verify_committed_rows_unchanged(
+      &self.backend,
+      phys_table_id,
+      scan_ts,
+      self.budget,
+      &is_aborted,
+    )
+    .await
     {
       if !already_exclusive {
         let _ = self
@@ -147,49 +177,76 @@ impl<K: KvStore> SqlTxn<K> {
     }
   }
 
-  /// Validates uncommitted DML writers against active or committed DDL in KV.
+  /// Refreshes a table's planned fence after a same-transaction non-index DDL.
   ///
-  /// Acquires `LockMode::Shared` on `table_ddl_fence_key(phys)` before reading
-  /// the fence key so any concurrent `create_index_in_txn` holding
-  /// `LockMode::Exclusive` conflicts immediately regardless of core or node.
-  async fn validate_ddl_write_fences(&mut self) -> Result<()> {
-    if self.txn_source != 0 {
-      return Ok(());
+  /// When an explicit transaction writes rows under `expected_old_ver` and then
+  /// executes a non-index DDL (such as `ALTER TABLE ... ADD COLUMN`) that commits
+  /// a higher `table_version` without altering indexes, callers must call this
+  /// instead of `clear_schema_fence` + `set_schema_fence` alone. Before raising
+  /// matching `ddl_write_fence_li` entries to `fence.version`, it verifies in KV
+  /// that no concurrent `create_index_in_txn` holds `table_ddl_fence_key` or
+  /// already advanced it past `expected_old_ver`.
+  pub async fn refresh_non_index_ddl_fence(
+    &mut self,
+    expected_old_ver: u64,
+    fence: SchemaFence,
+  ) -> Result<()> {
+    let mut pair_li: Vec<(i64, u64)> = self
+      .write_ref()
+      .map(|state| {
+        state
+          .ddl_write_fence_li
+          .iter()
+          .filter_map(|(&(phys, ver), &(_, entry_fence))| {
+            if ver == expected_old_ver
+              && same_table_fence(&entry_fence, &fence)
+              && !state
+                .ddl_range_fence_li
+                .iter()
+                .any(|entry| entry.phys_table_id == phys)
+            {
+              Some((phys, ver))
+            } else {
+              None
+            }
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    if !pair_li.is_empty() {
+      self.guard()?;
+      let phys_li: Vec<i64> = pair_li.iter().map(|&(phys, _)| phys).collect();
+      self.check_ddl_fence_keys(&mut pair_li, true).await?;
+      if let Some(state) = self.write.as_deref_mut() {
+        for phys in phys_li {
+          if let Some((old_depth, _)) = state.ddl_write_fence_li.remove(&(phys, expected_old_ver)) {
+            state
+              .ddl_write_fence_li
+              .entry((phys, fence.version))
+              .and_modify(|(existing_depth, existing_fence)| {
+                *existing_depth = (*existing_depth).min(old_depth);
+                *existing_fence = fence;
+              })
+              .or_insert((old_depth, fence));
+          }
+        }
+      }
     }
-    let pair_li = {
-      let Some(state) = self.write_ref() else {
-        return Ok(());
-      };
-      if state.ddl_write_fence_li.is_empty() {
-        return Ok(());
-      }
-      let mut pair_li: Vec<(i64, u64)> = Vec::with_capacity(state.ddl_write_fence_li.len());
-      for (&(phys, ver), &(_, fence)) in &state.ddl_write_fence_li {
-        if state
-          .ddl_range_fence_li
-          .iter()
-          .any(|entry| entry.phys_table_id == phys)
-        {
-          continue;
-        }
-        if let Some(pinned) = self
-          .schema_fence_li
-          .iter()
-          .find(|existing| existing.table_id == fence.table_id)
-          && pinned.version != ver
-        {
-          return Err(Error::Serialization(
-            "concurrent DDL modified table indexes",
-          ));
-        }
-        pair_li.push((phys, ver));
-      }
-      pair_li
-    };
+    self.clear_schema_fence(fence.table_id);
+    self.set_schema_fence(fence);
+    Ok(())
+  }
+
+  /// Acquires `LockMode::Shared` on `table_ddl_fence_key(phys)` and verifies
+  /// no concurrent `create_index_in_txn` advanced any table past its expected version.
+  async fn check_ddl_fence_keys(
+    &mut self,
+    pair_li: &mut [(i64, u64)],
+    record_locks: bool,
+  ) -> Result<()> {
     if pair_li.is_empty() {
       return Ok(());
     }
-    let mut pair_li = pair_li;
     pair_li.sort_unstable();
     let mut phys_li: Vec<i64> = pair_li.iter().map(|&(phys, _)| phys).collect();
     phys_li.dedup();
@@ -212,13 +269,23 @@ impl<K: KvStore> SqlTxn<K> {
       }
       Err(err) => return Err(err.into()),
     }
+    if record_locks {
+      let to_mark: Vec<Vec<u8>> = key_li
+        .iter()
+        .filter(|key| self.held_lock_shared(key).is_none())
+        .cloned()
+        .collect();
+      if !to_mark.is_empty() {
+        self.mark_locked(&to_mark, true);
+      }
+    }
     let val_li = self.backend.batch_get(&ref_li, None, deadline).await?;
     for (&phys, raw_opt) in phys_li.iter().zip(val_li) {
       let Some(raw) = raw_opt else {
         continue;
       };
       let actual_ver = decode_epoch(Some(&raw))?;
-      for &(pair_phys, expected_ver) in &pair_li {
+      for &(pair_phys, expected_ver) in pair_li.iter() {
         if pair_phys == phys && actual_ver > expected_ver {
           return Err(Error::Serialization(
             "concurrent DDL modified table indexes",
@@ -227,6 +294,48 @@ impl<K: KvStore> SqlTxn<K> {
       }
     }
     Ok(())
+  }
+
+  /// Validates uncommitted DML writers against active or committed DDL in KV.
+  ///
+  /// Acquires `LockMode::Shared` on `table_ddl_fence_key(phys)` before reading
+  /// the fence key so any concurrent `create_index_in_txn` holding
+  /// `LockMode::Exclusive` conflicts immediately regardless of core or node.
+  async fn validate_ddl_write_fences(&mut self) -> Result<()> {
+    if self.txn_source != 0 {
+      return Ok(());
+    }
+    let mut pair_li = {
+      let Some(state) = self.write_ref() else {
+        return Ok(());
+      };
+      if state.ddl_write_fence_li.is_empty() {
+        return Ok(());
+      }
+      let mut pair_li: Vec<(i64, u64)> = Vec::with_capacity(state.ddl_write_fence_li.len());
+      for (&(phys, ver), &(_, fence)) in &state.ddl_write_fence_li {
+        if state
+          .ddl_range_fence_li
+          .iter()
+          .any(|entry| entry.phys_table_id == phys)
+        {
+          continue;
+        }
+        if let Some(pinned) = self
+          .schema_fence_li
+          .iter()
+          .find(|existing| same_table_fence(existing, &fence))
+          && pinned.version != ver
+        {
+          return Err(Error::Serialization(
+            "concurrent DDL modified table indexes",
+          ));
+        }
+        pair_li.push((phys, ver));
+      }
+      pair_li
+    };
+    self.check_ddl_fence_keys(&mut pair_li, false).await
   }
 
   /// Validates Serializable predicate range epochs for in-transaction DDL builds.
@@ -283,16 +392,23 @@ async fn verify_committed_rows_unchanged<K: KvStore>(
   phys_table_id: i64,
   scan_ts: u64,
   budget: TimeoutBudget,
+  is_aborted: &impl Fn() -> bool,
 ) -> Result<()> {
   let (mut cursor, end) = row_range(phys_table_id).to_kv_bounds();
   let scan_hlc = tso_to_hlc_u64(scan_ts);
   loop {
+    if is_aborted() {
+      return Err(Error::Timeout(TimeoutKind::Statement));
+    }
     if !end.is_empty() && cursor >= end {
       break;
     }
     let deadline = budget.effective_deadline_checked()?;
     let kv_range = KeyRange::forward(cursor.as_slice(), end.as_slice(), DDL_ROW_VERIFY_PAGE);
     let at_scan = backend.scan(&kv_range, Some(scan_hlc), deadline).await?;
+    if is_aborted() {
+      return Err(Error::Timeout(TimeoutKind::Statement));
+    }
     let at_latest = backend.scan(&kv_range, None, deadline).await?;
     if at_scan != at_latest {
       return Err(Error::Serialization(

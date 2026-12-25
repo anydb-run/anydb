@@ -5,7 +5,8 @@ fn ml12_submit_enforces_mail_from_and_from_header_ownership_with_subaddressing()
   block_on(async {
     let h = setup_domain_and_user().await;
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -87,8 +88,9 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       mem_budget_byte: 32 * 1024,
       ..MailServerConfig::default()
     };
-    let server =
-      MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter).expect("valid test mail server");
+    let server = MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter)
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -140,7 +142,8 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       cfg_big,
       TestNoopEmitter,
     )
-    .expect("valid test mail server");
+    .expect("valid test mail server")
+    .with_bucket_resource_id(1);
     let route = match big_server
       .route_recipient("alice@example.com", 50)
       .await
@@ -295,6 +298,7 @@ Message-ID: <ed@remote.example>\r\n\
     };
     let reject_srv = MailServer::try_with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
       .expect("valid test mail server")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(reject_dns));
     let route = match reject_srv
       .route_recipient("alice@example.com", 10)
@@ -332,6 +336,7 @@ Message-ID: <ed@remote.example>\r\n\
     };
     let quar_srv = MailServer::try_with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
       .expect("valid test mail server")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(quar_dns));
     let mut tx_quar = quar_srv.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
@@ -406,6 +411,7 @@ Message-ID: <ed@remote.example>\r\n\
     };
     let temp_srv = MailServer::try_with_parts(h.plane, strict_cfg, TestNoopEmitter)
       .expect("valid test mail server")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(MockDns {
         txt: vec![("ed1._domainkey.remote.example".to_owned(), ed_txt)],
         temp_err_names: vec!["_dmarc.remote.example".to_owned()],

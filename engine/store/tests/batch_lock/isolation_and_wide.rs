@@ -75,7 +75,7 @@ fn serializable_skip_locked_commits_without_read_set_pollution() -> TestResult {
     let mut reader = begin(&cluster, cfg).await?;
     let value_li = reader
       .batch_get_for_update(
-        &[key_1.clone(), key_2],
+        &[key_1.clone(), key_2.clone()],
         LockStrength::Update,
         LockWait::SkipLocked,
       )

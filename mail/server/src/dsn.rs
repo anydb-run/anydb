@@ -190,6 +190,9 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   req: &OutboxFailureReq<'_>,
 ) -> Result<DsnOutcome> {
+  if req.bucket_resource_id == 0 {
+    return Err(Error::Config("mail bucket_resource_id must be non-zero"));
+  }
   let verdict = classify_bounce(req.smtp_code, req.enhanced_code, req.diagnostic);
   let rcpt_li = req.outbox.rcpt_to_li()?;
 

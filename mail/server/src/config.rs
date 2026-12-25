@@ -35,6 +35,8 @@ pub struct MailServerConfig {
   pub fbl_local_parts: Vec<String>,
   /// Optional additional reporter domains whose DKIM/SPF PASS authorizes ARF processing even when DMARC is absent.
   pub trusted_fbl_domains: Vec<String>,
+  /// Shared object-storage bucket resource identifier used for raw mail blob references.
+  pub bucket_resource_id: Option<u64>,
 }
 
 impl Default for MailServerConfig {
@@ -54,6 +56,7 @@ impl Default for MailServerConfig {
       srs_secret: None,
       fbl_local_parts: vec!["fbl".to_owned(), "abuse".to_owned()],
       trusted_fbl_domains: Vec::new(),
+      bucket_resource_id: None,
     }
   }
 }
@@ -171,6 +174,15 @@ pub fn parse_server_config(input: &str) -> Result<MailServerConfig> {
           .map(|s| s.trim().to_ascii_lowercase())
           .filter(|s| !s.is_empty())
           .collect();
+      }
+      "bucket_resource_id" => {
+        let id = value
+          .parse::<u64>()
+          .map_err(|_| Error::Config("invalid bucket_resource_id"))?;
+        if id == 0 {
+          return Err(Error::Config("bucket_resource_id must be non-zero"));
+        }
+        cfg.bucket_resource_id = Some(id);
       }
       _ => return Err(Error::Config("unknown mail.nt key")),
     }

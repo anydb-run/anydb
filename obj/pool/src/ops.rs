@@ -56,17 +56,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           actual: existing.loc.version,
         });
       }
-      let new_ver = {
-        let mut st = self.state.borrow_mut();
-        let allocated = existing
-          .loc
-          .version
-          .max(meta_ver)
-          .max(st.next_ver.saturating_sub(1))
-          .saturating_add(1);
-        st.next_ver = allocated.saturating_add(1);
-        allocated
-      };
+      let new_ver = self.allocate_version(existing.loc.version).await?;
       let mut tomb_loc = existing.loc;
       tomb_loc.version = new_ver;
       tomb_loc.orig_len = 0;
@@ -94,7 +84,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Ok(tomb_meta) => {
           {
             let mut st = self.state.borrow_mut();
-            st.next_ver = st.next_ver.max(tomb_meta.version.saturating_add(1));
             st.record_entry_delete(EntryMetrics::from_entry(&existing));
           }
           let _ = meta.delete_if_version(&ekey, tomb_meta.version).await?;

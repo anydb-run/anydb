@@ -26,6 +26,9 @@ pub(crate) const PARALLEL_REPLY_CAP: usize = 4;
 /// Capacity of the bounded cancellation queue between two cores.
 const PARALLEL_CANCEL_CAP: usize = 64;
 
+/// Maximum queued async cancellation retries kept per peer before shedding overflow.
+const PARALLEL_CANCEL_PENDING_CAP: usize = 256;
+
 /// Maximum worker cores supported by the `N * (N - 1)` SPSC endpoint mesh.
 const PARALLEL_SLOT_CAP: usize = 128;
 
@@ -236,7 +239,7 @@ pub struct ParallelClient {
   tx_li: Vec<Option<Rc<Mutex<RequestTx>>>>,
   cancel_tx_li: Vec<Option<CancelPeer>>,
   cancel_overflow_cnt: Cell<u64>,
-  cancel_drop_cnt: Cell<u64>,
+  cancel_drop_cnt: Rc<Cell<u64>>,
   next_job: Cell<u32>,
 }
 
@@ -349,7 +352,7 @@ impl ParallelEndpoint {
         tx_li,
         cancel_tx_li,
         cancel_overflow_cnt: Cell::new(0),
-        cancel_drop_cnt: Cell::new(0),
+        cancel_drop_cnt: Rc::new(Cell::new(0)),
         next_job: Cell::new(0),
       },
       ParallelWorker {
@@ -406,6 +409,14 @@ impl ParallelClient {
     let (next, job_id) = Self::next_worker_job_id(self.worker_idx, self.next_job.get());
     self.next_job.set(next);
     job_id
+  }
+
+  /// Number of parallel jobs allocated on this client.
+  #[doc(hidden)]
+  #[inline]
+  #[must_use]
+  pub fn job_alloc_cnt(&self) -> u32 {
+    self.next_job.get()
   }
 
   /// Number of cancel notifications that spilled into async retry due to full rings.
@@ -465,12 +476,21 @@ impl ParallelClient {
         false
       };
       if !queued_ok {
-        peer.pending.borrow_mut().push_back(job_id);
+        let mut pending_mut = peer.pending.borrow_mut();
+        if pending_mut.len() >= PARALLEL_CANCEL_PENDING_CAP {
+          self
+            .cancel_drop_cnt
+            .set(self.cancel_drop_cnt.get().saturating_add(1));
+          continue;
+        }
+        pending_mut.push_back(job_id);
+        drop(pending_mut);
         if !peer.draining.get() {
           peer.draining.set(true);
           let tx = Rc::clone(&peer.tx);
           let pending = Rc::clone(&peer.pending);
           let draining = Rc::clone(&peer.draining);
+          let cancel_drop_cnt = Rc::clone(&self.cancel_drop_cnt);
           match try_spawn_local(async move {
             loop {
               let Some(id) = pending.borrow_mut().pop_front() else {
@@ -483,7 +503,11 @@ impl ParallelClient {
               };
               let mut guard = tx.lock().await;
               if guard.send(id).await.is_err() {
-                pending.borrow_mut().clear();
+                let mut pending_mut = pending.borrow_mut();
+                let dropped = 1_u64.saturating_add(pending_mut.len() as u64);
+                pending_mut.clear();
+                drop(pending_mut);
+                cancel_drop_cnt.set(cancel_drop_cnt.get().saturating_add(dropped));
                 draining.set(false);
                 break;
               }

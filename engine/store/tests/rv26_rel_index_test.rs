@@ -244,16 +244,10 @@ fn handle_i64(id: i64) -> Handle {
   Handle::from_i64(id)
 }
 
-async fn put_row<T: RelTxn>(
-  txn: &mut T,
-  shard: &ShardKey,
-  tenant: u64,
-  id: i64,
-  email: Option<&str>,
-  code: Option<&str>,
-  tag: &str,
-  mode: PutMode,
-) -> TestResult {
+struct RowPut<'a>(u64, i64, Option<&'a str>, Option<&'a str>, &'a str, PutMode);
+
+async fn put_row<T: RelTxn>(txn: &mut T, shard: &ShardKey, row_put: RowPut<'_>) -> TestResult {
+  let RowPut(tenant, id, email, code, tag, mode) = row_put;
   let row = build_row(tenant, id, email, code, tag)?;
   txn
     .put(
@@ -286,7 +280,12 @@ fn rv26_02_unique_range_bounds_and_nullable_merge() -> TestResult {
       (5_i64, None, Some("c5")),
       (6_i64, None, Some("c6")),
     ] {
-      put_row(&mut txn, &shard, 7, id, email, code, "t", PutMode::Insert).await?;
+      put_row(
+        &mut txn,
+        &shard,
+        RowPut(7, id, email, code, "t", PutMode::Insert),
+      )
+      .await?;
     }
     txn.commit().await?;
 
@@ -362,12 +361,7 @@ fn rv26_02_range_limit_bounds_kv_scan_over_ten_thousand_rows() -> TestResult {
       put_row(
         &mut wtxn,
         &shard,
-        9,
-        id,
-        Some(&email),
-        Some(&code),
-        "hot",
-        PutMode::Insert,
+        RowPut(9, id, Some(&email), Some(&code), "hot", PutMode::Insert),
       )
       .await?;
     }
@@ -435,12 +429,14 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
       put_row(
         &mut wtxn,
         &shard,
-        t,
-        t as i64,
-        Some(&email),
-        Some(&code),
-        "dup",
-        PutMode::Insert,
+        RowPut(
+          t,
+          t as i64,
+          Some(&email),
+          Some(&code),
+          "dup",
+          PutMode::Insert,
+        ),
       )
       .await?;
     }
@@ -457,12 +453,7 @@ fn rv26_03_restarted_lookup_and_paged_non_unique_avoid_fanout() -> TestResult {
       put_row(
         &mut bulk,
         &shard42,
-        42,
-        seq,
-        Some(&email),
-        Some(&code),
-        "dup",
-        PutMode::Insert,
+        RowPut(42, seq, Some(&email), Some(&code), "dup", PutMode::Insert),
       )
       .await?;
     }
@@ -586,12 +577,7 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
       put_row(
         &mut seed,
         &shard,
-        7,
-        id,
-        Some(email),
-        Some(&code),
-        tag,
-        PutMode::Insert,
+        RowPut(7, id, Some(email), Some(&code), tag, PutMode::Insert),
       )
       .await?;
     }
@@ -607,12 +593,14 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
       put_row(
         &mut txn,
         &shard,
-        7,
-        100_000 + i,
-        Some(&bulk_email),
-        Some(&bulk_code),
-        &bulk_tag,
-        PutMode::Insert,
+        RowPut(
+          7,
+          100_000 + i,
+          Some(&bulk_email),
+          Some(&bulk_code),
+          &bulk_tag,
+          PutMode::Insert,
+        ),
       )
       .await?;
     }
@@ -623,45 +611,53 @@ fn rv36_04_large_overlay_scan_merged_preserves_order_and_avoids_quadratic_scan()
     put_row(
       &mut txn,
       &shard,
-      7,
-      15,
-      Some("u15@ex.io"),
-      Some("c_15"),
-      "t_01b",
-      PutMode::Insert,
+      RowPut(
+        7,
+        15,
+        Some("u15@ex.io"),
+        Some("c_15"),
+        "t_01b",
+        PutMode::Insert,
+      ),
     )
     .await?;
     put_row(
       &mut txn,
       &shard,
-      7,
-      35,
-      Some("u35_b@ex.io"),
-      Some("c_35"),
-      "t_03b",
-      PutMode::Insert,
+      RowPut(
+        7,
+        35,
+        Some("u35_b@ex.io"),
+        Some("c_35"),
+        "t_03b",
+        PutMode::Insert,
+      ),
     )
     .await?;
     put_row(
       &mut txn,
       &shard,
-      7,
-      30,
-      Some("u99_new@ex.io"),
-      Some("c_30"),
-      "t_03",
-      PutMode::Upsert,
+      RowPut(
+        7,
+        30,
+        Some("u99_new@ex.io"),
+        Some("c_30"),
+        "t_03",
+        PutMode::Upsert,
+      ),
     )
     .await?;
     put_row(
       &mut txn,
       &shard,
-      7,
-      330,
-      Some("u30@ex.io"),
-      Some("c_330"),
-      "a_outside",
-      PutMode::Insert,
+      RowPut(
+        7,
+        330,
+        Some("u30@ex.io"),
+        Some("c_330"),
+        "a_outside",
+        PutMode::Insert,
+      ),
     )
     .await?;
 

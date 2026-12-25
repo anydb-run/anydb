@@ -57,7 +57,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       updated_ms: now_ms,
     };
     let mut txn = self.begin_for(tenant_id, CnameBaseRecord::TABLE).await?;
-    CnameBaseRecord::put(&mut txn, &record).await?;
+    if let Err(err) = CnameBaseRecord::put(&mut txn, &record).await {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
     txn.commit().await?;
     Ok(record)
   }
@@ -73,7 +76,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       base_id,
     };
-    Ok(CnameBaseRecord::get(&txn, &key).await?)
+    let row_res = CnameBaseRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
   }
 
   /// Looks up a `mail_cname_base` row by normalized domain name inside `tenant_id`.
@@ -84,43 +89,39 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Option<CnameBaseRecord>> {
     let base_domain_norm = normalize_domain(raw_base_domain)?;
     let txn = self.begin_for(tenant_id, CnameBaseRecord::TABLE).await?;
-    let key_li = [
-      Datum::Uint8(tenant_id.get()),
-      Datum::Text(base_domain_norm.as_str()),
-    ];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = self
-      .rel
-      .lookup(
-        &txn,
-        CnameBaseRecord::TABLE,
-        &shard,
-        CNAME_BASE_IDX_NAME,
-        &key_li,
-      )
-      .await?;
-    for handle in handle_li {
-      let decoded = CnameBaseRecordKey::decode(handle.as_slice())?;
-      let key = CnameBaseRecordKey {
-        tenant_id: tenant_id.get(),
-        base_id: decoded.base_id,
-      };
-      if let Some(row) = CnameBaseRecord::get(&txn, &key).await?
-        && row.base_domain_norm == base_domain_norm
-      {
-        return Ok(Some(row));
+    let res: Result<Option<CnameBaseRecord>> = async {
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Text(base_domain_norm.as_str()),
+      ];
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let handle_li = self
+        .rel
+        .lookup(
+          &txn,
+          CnameBaseRecord::TABLE,
+          &shard,
+          CNAME_BASE_IDX_NAME,
+          &key_li,
+        )
+        .await?;
+      for handle in handle_li {
+        let decoded = CnameBaseRecordKey::decode(handle.as_slice())?;
+        let key = CnameBaseRecordKey {
+          tenant_id: tenant_id.get(),
+          base_id: decoded.base_id,
+        };
+        if let Some(row) = CnameBaseRecord::get(&txn, &key).await?
+          && row.base_domain_norm == base_domain_norm
+        {
+          return Ok(Some(row));
+        }
       }
+      Ok(None)
     }
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for row in self
-      .scan_shard_rows::<CnameBaseRecord>(&txn, &shard)
-      .await?
-    {
-      if row.base_domain_norm == base_domain_norm {
-        return Ok(Some(row));
-      }
-    }
-    Ok(None)
+    .await;
+    let _ = txn.rollback().await;
+    res
   }
 
   /// Updates the NS delegation verification bit on a `mail_cname_base` row.
@@ -136,12 +137,23 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       base_id,
     };
-    let Some(mut row) = CnameBaseRecord::get(&txn, &key).await? else {
-      return Err(Error::NotFound);
+    let row_res: Result<CnameBaseRecord> = async {
+      let Some(mut row) = CnameBaseRecord::get(&txn, &key).await? else {
+        return Err(Error::NotFound);
+      };
+      row.ns_verified = ns_verified;
+      row.updated_ms = now_ms;
+      CnameBaseRecord::put(&mut txn, &row).await?;
+      Ok(row)
+    }
+    .await;
+    let row = match row_res {
+      Ok(row) => row,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
     };
-    row.ns_verified = ns_verified;
-    row.updated_ms = now_ms;
-    CnameBaseRecord::put(&mut txn, &row).await?;
     txn.commit().await?;
     Ok(row)
   }
@@ -153,12 +165,28 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       tenant_id: tenant_id.get(),
       base_id,
     };
-    let exists = CnameBaseRecord::get(&txn, &key).await?.is_some();
-    if !exists {
-      return Ok(false);
+    let delete_res: Result<bool> = async {
+      let exists = CnameBaseRecord::get(&txn, &key).await?.is_some();
+      if !exists {
+        return Ok(false);
+      }
+      CnameBaseRecord::remove(&mut txn, &key).await?;
+      Ok(true)
     }
-    CnameBaseRecord::remove(&mut txn, &key).await?;
-    txn.commit().await?;
-    Ok(true)
+    .await;
+    match delete_res {
+      Ok(true) => {
+        txn.commit().await?;
+        Ok(true)
+      }
+      Ok(false) => {
+        let _ = txn.rollback().await;
+        Ok(false)
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        Err(err)
+      }
+    }
   }
 }

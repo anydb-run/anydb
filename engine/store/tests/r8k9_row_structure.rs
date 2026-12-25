@@ -143,9 +143,7 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
   ));
   assert!(matches!(
     RowV2::parse(&corrupt, aad),
-    Err(anydb_store::Error::Tuple(
-      anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_)
-    ))
+    Err(anydb_tuple::Error::ChecksumMismatch { .. } | anydb_tuple::Error::ColumnOrder(_))
   ));
   Ok(())
 }

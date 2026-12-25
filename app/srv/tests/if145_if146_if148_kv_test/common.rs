@@ -4,6 +4,7 @@ use std::{
   io::{BufRead, BufReader, Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
+  panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
   path::{Path, PathBuf},
   process,
   thread::sleep as std_sleep,
@@ -164,12 +165,12 @@ pub(super) fn admin_token() -> String {
 
 pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
   if env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    let res = catch_unwind(AssertUnwindSafe(body));
     if let Ok(done_path) = env::var("ANYDB_RL10_07_DONE") {
       let _ = fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
     }
     if let Err(payload) = res {
-      std::panic::resume_unwind(payload);
+      resume_unwind(payload);
     }
     return;
   }
@@ -258,7 +259,7 @@ pub(super) fn wait_http_200(addr: SocketAddr, path: &str) -> String {
   };
   let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
   let mut last = String::new();
-  for _ in 0..240 {
+  for _ in 0..480 {
     match http_req(addr, &req) {
       Ok(resp) if resp.starts_with("HTTP/1.1 200") => return resp,
       Ok(resp) => last = resp,

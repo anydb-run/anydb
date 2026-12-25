@@ -12,7 +12,6 @@ use std::{
 use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
 pub use dir::{DEFAULT_FD_CACHE_CAP, DirFlushStats, DirSegVol};
 use hio::fs::File;
-use hio_buf::AlignedBuf;
 use ihash::HashMap;
 pub use raw::RawBlockVol;
 
@@ -30,54 +29,6 @@ impl VolBackend {
     match self {
       Self::Raw(r) => r.discard_tail(target_bytes).await,
       Self::Dir(d) => d.shrink_capacity(target_bytes).await,
-    }
-  }
-
-  /// Reads `len` bytes into a caller-owned [`AlignedBuf`], zero-copy on raw block devices.
-  pub async fn read_aligned_at(
-    &self,
-    offset: u64,
-    mut buf: AlignedBuf,
-    len: usize,
-  ) -> (VolResult<usize>, AlignedBuf) {
-    match self {
-      Self::Raw(r) => r.read_aligned_at(offset, buf, len).await,
-      Self::Dir(d) => {
-        let Some(dst) = buf.as_mut_slice().get_mut(..len) else {
-          return (
-            Err(VolErr::Backend(Box::from(
-              "aligned read buffer capacity shorter than requested length",
-            ))),
-            buf,
-          );
-        };
-        let res = d.read_at(offset, dst).await;
-        (res, buf)
-      }
-    }
-  }
-
-  /// Writes `len` bytes from a caller-owned [`AlignedBuf`], zero-copy on raw block devices.
-  pub async fn write_aligned_at(
-    &self,
-    offset: u64,
-    buf: AlignedBuf,
-    len: usize,
-  ) -> (VolResult<usize>, AlignedBuf) {
-    match self {
-      Self::Raw(r) => r.write_aligned_at(offset, buf, len).await,
-      Self::Dir(d) => {
-        let Some(src) = buf.as_slice().get(..len) else {
-          return (
-            Err(VolErr::Backend(Box::from(
-              "aligned write buffer capacity shorter than payload length",
-            ))),
-            buf,
-          );
-        };
-        let res = d.write_at(offset, src).await;
-        (res, buf)
-      }
     }
   }
 }

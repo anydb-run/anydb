@@ -179,6 +179,26 @@ impl TopoState {
     Ok(())
   }
 
+  fn clear_member_shard_overrides(&mut self, id: NodeId) -> Result<()> {
+    let clear_li: Vec<ShardId> = (0..u64::from(self.shard_count))
+      .map(ShardId::new)
+      .filter(|&s| {
+        self
+          .view
+          .match_shard_override(s, DeadlineMs(0))
+          .is_some_and(|(o, _)| o == id)
+      })
+      .collect();
+    for s in clear_li {
+      let v = self.view.ver();
+      self
+        .view
+        .clear_shard_override(s, v)
+        .map_err(|e| Error::Server(e.to_string()))?;
+    }
+    Ok(())
+  }
+
   fn validate_announce(&self, u: &MemberUpdate, grant_li: &[WireShardGrant]) -> Result<()> {
     if u.endpoint_li.validate().is_err() || u.incarnation == 0 || !u.roles.contains(u.ready_roles) {
       return Err(Error::Invalid(String::from(
@@ -313,6 +333,9 @@ impl TopoState {
                 .view
                 .begin_drain(u.id, u.incarnation, ts)
                 .map_err(|e| Error::Server(e.to_string()))?;
+              if grant_li.is_empty() {
+                self.clear_member_shard_overrides(u.id)?;
+              }
               changed = true;
             }
           }
@@ -437,22 +460,7 @@ impl TopoState {
           .view
           .mark_down(id, incarnation, DeadlineMs::new(now))
           .map_err(|e| Error::Server(e.to_string()))?;
-        let clear_li: Vec<ShardId> = (0..u64::from(self.shard_count))
-          .map(ShardId::new)
-          .filter(|&s| {
-            self
-              .view
-              .match_shard_override(s, DeadlineMs(0))
-              .is_some_and(|(o, _)| o == id)
-          })
-          .collect();
-        for s in clear_li {
-          let v = self.view.ver();
-          self
-            .view
-            .clear_shard_override(s, v)
-            .map_err(|e| Error::Server(e.to_string()))?;
-        }
+        self.clear_member_shard_overrides(id)?;
         self.wake_waiters();
         Ok(TopoMutOut::Changed(true))
       }

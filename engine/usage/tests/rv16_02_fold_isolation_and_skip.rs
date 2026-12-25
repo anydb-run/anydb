@@ -18,7 +18,8 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
   KvUsageStore, SUBJECT_DB, UsageTarget, delta_to_usage_row, encode_usage_delta_row,
-  encode_usage_meta_delta_row, usage_delta_key, usage_meta_delta_key, usage_rollup_key,
+  encode_usage_meta_delta_row, month_of_hour, usage_delta_key, usage_meta_delta_key,
+  usage_rollup_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;

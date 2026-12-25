@@ -69,6 +69,9 @@ where
   O: ObjStore,
   E: EventEmitSpi,
 {
+  if req.bucket_resource_id == 0 {
+    return Err(Error::Config("mail bucket_resource_id must be non-zero"));
+  }
   let next_hop = req.hop_depth.saturating_add(1);
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);
@@ -234,6 +237,9 @@ where
   O: ObjStore,
   E: EventEmitSpi,
 {
+  if req.bucket_resource_id == 0 {
+    return Err(Error::Config("mail bucket_resource_id must be non-zero"));
+  }
   let next_hop = req.hop_depth.saturating_add(1);
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);

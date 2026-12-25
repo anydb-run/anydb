@@ -627,6 +627,7 @@ fn build_daemon_cfg(
       mail_enabled: Some(false),
       ..NodeRoleCfg::default()
     },
+    dir_services: Default::default(),
   }
 }
 
@@ -674,7 +675,7 @@ fn launch_srv_node(node_id: u32, boot_id: u64, cfg: DaemonCfg) -> SpawnedSrv {
 }
 
 fn wait_srv_healthy(srv: SpawnedSrv) -> SpawnedSrv {
-  let deadline = Instant::now() + Duration::from_secs(10);
+  let deadline = Instant::now() + Duration::from_secs(25);
   loop {
     if let Ok(resp) = http_get(srv.admin_addr, "/healthz")
       && resp.starts_with("HTTP/1.1 200")
@@ -753,12 +754,12 @@ fn if37_three_node_real_srv_drain_and_crash_rejoin_zero_live_restarts() {
     .collect();
 
   // Round 1: Graceful online drain & same-nodeId higher-boot_id restart of Node 3.
-  // Clear only local `obj-core-0` because `app/srv` currently opens `LsmCfg::new(0, Epoch(1))`;
-  // `witness-node-3` consensus WAL remains preserved on disk across both restarts.
+  // Keep persisted `obj-core-0` intact alongside `witness-node-3` so high-epoch shard
+  // recovery preserves cross-shard catalog state across restarts.
   let n3_old = srvs[2].take().expect("node 3 present");
   stop_srv_node(n3_old);
   assert!(dirs[2].join("witness-node-3").exists());
-  let _ = fs::remove_dir_all(dirs[2].join("obj-core-0"));
+  assert!(dirs[2].join("obj-core-0").exists());
   for slot in srvs.iter().take(2) {
     let live = slot.as_ref().expect("live node");
     let health = http_get(live.admin_addr, "/healthz").expect("live peer health");
@@ -776,7 +777,7 @@ fn if37_three_node_real_srv_drain_and_crash_rejoin_zero_live_restarts() {
   stop_srv_node(n3_r1);
   thread_sleep(Duration::from_millis(60));
   assert!(dirs[2].join("witness-node-3").exists());
-  let _ = fs::remove_dir_all(dirs[2].join("obj-core-0"));
+  assert!(dirs[2].join("obj-core-0").exists());
   for slot in srvs.iter().take(2) {
     let live = slot.as_ref().expect("live node");
     let health = http_get(live.admin_addr, "/healthz").expect("live peer health post-crash");

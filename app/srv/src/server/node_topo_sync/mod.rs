@@ -91,7 +91,7 @@ mod seeds;
 mod sync_loop;
 
 #[cfg(feature = "role-kv")]
-pub(super) use seeds::{SeedConnCache, sync_shard_grant_to_seeds_cached};
+pub(super) use seeds::{SeedConnCache, announce_drain_to_seeds, sync_shard_grant_to_seeds_cached};
 #[cfg(feature = "role-kv")]
 pub use seeds::{allocate_incarnation_from_seeds, announce_to_seeds};
 #[cfg(any(

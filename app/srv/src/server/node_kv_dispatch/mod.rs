@@ -7,6 +7,8 @@ mod dispatch;
 #[cfg(feature = "role-kv")]
 mod lease;
 #[cfg(feature = "role-kv")]
+mod lease_shutdown;
+#[cfg(feature = "role-kv")]
 mod mailbox;
 #[cfg(feature = "role-kv")]
 mod router;

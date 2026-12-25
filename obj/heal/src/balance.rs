@@ -3,10 +3,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamPutInit,
+  Checksum, ChecksumHasher, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamPutInit,
 };
-use anydb_spi_type::Epoch;
 use hio::yield_now;
 
 use crate::{
@@ -15,52 +14,9 @@ use crate::{
   },
   error::{HealErr, HealResult},
   switch::{
-    ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches,
-    verify_dst_stream_matches,
+    LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches, verify_dst_stream_matches,
   },
 };
-
-struct VersionCheckedSrc<'a, S>(&'a S);
-
-impl<S: ObjStore> ObjStore for VersionCheckedSrc<'_, S> {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.0.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.0.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.0.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.0.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected_version).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.0.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.0.fence_epoch(scope, epoch).await
-  }
-}
-
-impl<S: ObjStore> ConditionalDeleteStore for VersionCheckedSrc<'_, S> {
-  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected.version).await
-  }
-}
 
 async fn verify_dst_matches<D: ObjStore>(
   dst: &D,
@@ -88,7 +44,7 @@ async fn verify_dst_matches<D: ObjStore>(
   Ok(Some(dst_meta))
 }
 
-async fn recover_committed_switch<S: ConditionalDeleteStore>(
+async fn recover_committed_switch<S: ObjStore>(
   src: &S,
   pinned: &ObjMeta,
   committed: &SwitchCommit,
@@ -105,7 +61,7 @@ async fn recover_committed_switch<S: ConditionalDeleteStore>(
     )));
   }
   let deleted = src
-    .delete_if_match(&pinned.key, pinned)
+    .delete_if_version(&pinned.key, pinned.version)
     .await
     .map_err(|e| HealErr::Obj(e.to_string().into()))?;
   if deleted {
@@ -120,7 +76,7 @@ async fn recover_committed_switch<S: ConditionalDeleteStore>(
   Ok(())
 }
 
-async fn commit_and_delete_pinned<S: ConditionalDeleteStore, C: LocatorSwitch>(
+async fn commit_and_delete_pinned<S: ObjStore, C: LocatorSwitch>(
   src: &S,
   switch: &C,
   pinned: &ObjMeta,
@@ -154,7 +110,7 @@ async fn commit_and_delete_pinned<S: ConditionalDeleteStore, C: LocatorSwitch>(
   switch.commit_switch(&commit).await?;
 
   let deleted = src
-    .delete_if_match(&pinned.key, pinned)
+    .delete_if_version(&pinned.key, pinned.version)
     .await
     .map_err(|e| HealErr::Obj(e.to_string().into()))?;
   if deleted {
@@ -213,9 +169,8 @@ impl PoolRebalancer {
     dst: &D,
     prefix: &str,
   ) -> HealResult<RebalanceStats> {
-    let checked = VersionCheckedSrc(src);
     self
-      .rebalance_prefix_checked(&checked, dst, &NoopLocatorSwitch, prefix)
+      .rebalance_prefix_checked(src, dst, &NoopLocatorSwitch, prefix)
       .await
   }
 
@@ -229,7 +184,7 @@ impl PoolRebalancer {
     prefix: &str,
   ) -> HealResult<RebalanceStats>
   where
-    S: ConditionalDeleteStore,
+    S: ObjStore,
     D: ObjStore,
     C: LocatorSwitch,
   {
@@ -250,7 +205,7 @@ impl PoolRebalancer {
     ckpt: &mut RebalanceCheckpoint,
   ) -> HealResult<RebalanceStats>
   where
-    S: ConditionalDeleteStore,
+    S: ObjStore,
     D: ObjStore,
     C: LocatorSwitch,
   {
@@ -391,7 +346,7 @@ impl PoolRebalancer {
     ckpt: &mut RebalanceCheckpoint,
   ) -> HealResult<RebalanceStats>
   where
-    S: ConditionalDeleteStore + ObjStreamStore,
+    S: ObjStore + ObjStreamStore,
     D: ObjStore + ObjStreamStore,
     C: LocatorSwitch,
   {
@@ -613,7 +568,7 @@ impl PoolRebalancer {
     prefix: &str,
   ) -> HealResult<DecommissionReport>
   where
-    S: ConditionalDeleteStore + ObjStreamStore,
+    S: ObjStore + ObjStreamStore,
     D: ObjStore + ObjStreamStore,
     C: LocatorSwitch,
     T: PoolTopologyDrain,

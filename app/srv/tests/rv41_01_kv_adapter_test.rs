@@ -649,7 +649,8 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
     .await
     .expect("tx scan_into");
   assert_eq!(st_tx, ScanStatus::Exhausted);
-  let tx_pairs: Vec<(Vec<u8>, Vec<u8>)> = batch
+  type KvBytePair = (Vec<u8>, Vec<u8>);
+  let tx_pairs: Vec<KvBytePair> = batch
     .iter()
     .map(|(k, v)| (k.to_vec(), v.to_vec()))
     .collect();

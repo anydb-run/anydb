@@ -13,8 +13,8 @@ use super::{
   ModuleServiceMask,
   coord::{ControlChannels, CoreCoordRoute},
   kv_gate::{
-    AdminDeployHandle, CoreBootCtx, KvHandle, KvServiceArgs, MeshHandle, ObjHandle, ServicePreload,
-    broadcast_boot,
+    AdminDeployHandle, CoreBootCtx, KvBootstrapArgs, KvHandle, KvServiceArgs, MeshHandle,
+    ObjHandle, ServicePreload, broadcast_boot,
   },
 };
 use crate::{
@@ -161,14 +161,14 @@ pub(super) async fn drive_generic_core(
       false
     } else if ctx.core_idx == 0 {
       let ok = node_kv
-        .wait_bootstrap(
-          &worker_cfg,
-          &boot_gate,
-          &stop,
-          reload_handle.as_ref(),
-          &node_obj,
-          &preloaded,
-        )
+        .wait_bootstrap(KvBootstrapArgs {
+          cfg: &worker_cfg,
+          boot_gate: &boot_gate,
+          stop: &stop,
+          reload_handle: reload_handle.as_ref(),
+          obj: &node_obj,
+          preloaded: &preloaded,
+        })
         .await?;
       broadcast_boot(&boot_tx_li, ok);
       ok

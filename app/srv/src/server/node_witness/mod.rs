@@ -3,11 +3,15 @@
 mod relay;
 
 #[cfg(feature = "role-consensus")]
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  time::Duration,
+};
 #[cfg(feature = "role-consensus")]
 use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
+  time::Instant,
 };
 
 #[cfg(all(feature = "role-consensus", feature = "role-kv"))]
@@ -32,7 +36,7 @@ use {
     DriverErr as SpiDriverErr, ProposalTicket, Slot as SpiSlot, ValueKey as SpiValueKey,
   },
   anydb_spi_type::NodeId as SpiNodeId,
-  hio::{Either, PlatDriver, current_net_core, select, try_spawn_local_in},
+  hio::{Either, PlatDriver, current_net_core, select, time::timeout, try_spawn_local_in},
   hio_chan::{MAsyncTx, mpmc},
   hio_quic_plain::PlainEndpoint,
   hio_sync::AbortSource,
@@ -252,9 +256,11 @@ fn spawn_witness_loops(
   host.borrow_mut().drain_events();
 
   let event_notify = witness.event_notify();
-  let (relay_stop, host_loop) = (stop.clone(), Rc::clone(&host));
+  let relay_stop = Shutdown::new();
+  let (event_stop, propose_stop, host_loop) = (relay_stop.clone(), stop.clone(), Rc::clone(&host));
   let stopped_tx = relay_mesh.stopped_tx_slot.try_recv().ok();
   let (ext_clear, loop_witness) = (Rc::clone(&ext_handler), Rc::clone(&witness));
+  let event_relay = relay_mesh.clone();
 
   let event_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let _stop_guard = stopped_tx;
@@ -262,12 +268,12 @@ fn spawn_witness_loops(
     let stop_tok = abort_src.token();
     loop {
       let next = select(
-        relay_stop.wait(),
+        event_stop.wait(),
         select(
           event_notify.notified(),
           select(
-            relay_mesh.topo_req_rx.recv(),
-            relay_mesh.lease_req_rx.recv(),
+            event_relay.topo_req_rx.recv(),
+            event_relay.lease_req_rx.recv(),
           ),
         ),
       )
@@ -283,7 +289,7 @@ fn spawn_witness_loops(
           let (w, h, s, hooks) = (
             Rc::clone(&loop_witness),
             Rc::clone(&host_loop),
-            relay_stop.clone(),
+            propose_stop.clone(),
             topo_hooks.clone(),
           );
           let sr = stop_tok.clone();
@@ -345,10 +351,10 @@ fn spawn_witness_loops(
     }
     abort_src.abort();
     drop(_stop_guard);
-    while let Ok((_payload, reply)) = relay_mesh.topo_req_rx.try_recv() {
+    while let Ok((_payload, reply)) = event_relay.topo_req_rx.try_recv() {
       send_dispatch_reply("topo_propose_drain", reply, Err(SpiDriverErr::Fenced));
     }
-    while let Ok((_op, reply)) = relay_mesh.lease_req_rx.try_recv() {
+    while let Ok((_op, reply)) = event_relay.lease_req_rx.try_recv() {
       send_dispatch_reply(
         "lease_op_drain",
         reply,
@@ -381,7 +387,23 @@ fn spawn_witness_loops(
 
   let task_stop = stop.clone();
   try_spawn_local_in(BACKGROUND_GROUP, async move {
+    const KV_LEASE_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
     task_stop.wait().await;
+    let mut kv_waiters = Vec::new();
+    while let Ok(rx) = relay_mesh.kv_reg_rx.try_recv() {
+      kv_waiters.push(rx);
+    }
+    if !kv_waiters.is_empty() {
+      let dl = Instant::now() + KV_LEASE_SHUTDOWN_BUDGET;
+      for rx in kv_waiters {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+          break;
+        }
+        let _ = timeout(rem, rx.recv()).await;
+      }
+    }
+    relay_stop.trigger();
     witness.shutdown().await;
     let _ = event_handle.await;
     let _ = ctrl_handle.await;

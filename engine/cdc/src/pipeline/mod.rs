@@ -6,7 +6,7 @@ use std::{collections::VecDeque, mem};
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource, KvErr};
-use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
+use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_spi_type::{
   CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId,
 };
@@ -40,7 +40,6 @@ pub struct CdcPipeline<S> {
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
-  mutation_buf: Vec<LogicalMutation<'static>>,
 }
 
 impl<S: CdcSource> CdcPipeline<S> {
@@ -64,7 +63,6 @@ impl<S: CdcSource> CdcPipeline<S> {
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
-      mutation_buf: Vec::new(),
     }
   }
 
@@ -436,7 +434,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       self.emitted_ts = batch_ts;
       return Ok(None);
     }
-    let mut mutation_buf = reuse_mutation_buf(mem::take(&mut self.mutation_buf));
+    let mut mutation_buf = Vec::with_capacity(take);
     mutation_buf.extend(
       self
         .spill_li
@@ -462,7 +460,6 @@ impl<S: CdcSource> CdcPipeline<S> {
       };
       sink.encode_batch(&logical).await
     };
-    self.mutation_buf = park_mutation_buf(mutation_buf);
     let frame = encoded?;
     let drained_bytes: usize = self
       .spill_li
@@ -508,33 +505,6 @@ fn payload_bytes(key: &[u8], value_len: usize, old_value: Option<&[u8]>) -> usiz
     .saturating_add(key.len())
     .saturating_add(value_len)
     .saturating_add(old_value.map_or(0, <[u8]>::len))
-}
-
-#[inline]
-fn reuse_mutation_buf<'a>(buf: Vec<LogicalMutation<'static>>) -> Vec<LogicalMutation<'a>> {
-  buf
-    .into_iter()
-    .map(|mutation| LogicalMutation {
-      key: mutation.key,
-      change: mutation.change,
-      old_value: mutation.old_value,
-      ..mutation
-    })
-    .collect()
-}
-
-#[inline]
-fn park_mutation_buf(mut buf: Vec<LogicalMutation<'_>>) -> Vec<LogicalMutation<'static>> {
-  buf.clear();
-  buf
-    .into_iter()
-    .map(|mutation| LogicalMutation {
-      key: &[],
-      change: MutationChange::Delete,
-      old_value: None,
-      ..mutation
-    })
-    .collect()
 }
 
 #[inline]

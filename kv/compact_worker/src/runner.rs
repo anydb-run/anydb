@@ -28,9 +28,48 @@ use crate::{
 
 const PROBE_PREFIX: &str = "compactions/";
 const MAX_BACKOFF_MS: u64 = 5_000;
+const MAX_GC_BACKOFF_MS: u64 = 60_000;
 const DISCOVER_REFRESH_MIN_MS: u64 = 250;
 const LIST_PAGE_LIMIT: usize = 256;
 const CLAIM_CAS_RETRY_LIMIT: u32 = 4;
+
+/// Structured non-fatal background error emitted by compaction worker and SafeGc loops.
+#[derive(Debug)]
+pub enum WorkerLoopEvent<'a> {
+  /// A compaction job failed on `scope` before per-scope backoff was applied.
+  JobFailed {
+    /// Scope owning the failed job.
+    scope: &'a str,
+    /// Identifier of the failed job.
+    job_id: JobId,
+    /// Concrete compaction error returned during execution.
+    err: &'a CompactErr,
+  },
+  /// Scope discovery failed on this poll tick before backoff.
+  DiscoveryFailed {
+    /// Concrete failure returned while listing or decoding active scopes.
+    err: &'a CompactErr,
+  },
+  /// Reclaiming or claiming a job failed on `scope` before per-scope backoff.
+  ClaimFailed {
+    /// Scope whose claim/reclaim attempt failed.
+    scope: &'a str,
+    /// Concrete failure returned by `.compactions` store.
+    err: &'a CompactErr,
+  },
+  /// One scope's `SafeGc` sweep failed cleanly without deleting objects.
+  GcScopeFailed {
+    /// Scope whose Manifest or object listing failed.
+    scope: &'a str,
+    /// Concrete `SafeGc` failure for `scope`.
+    err: &'a CompactErr,
+  },
+  /// Background `SafeGc` discovery failed for the entire sweep tick before bounded backoff.
+  GcBatchFailed {
+    /// Concrete failure returned by [`sweep_discovered_scopes`].
+    err: &'a CompactErr,
+  },
+}
 
 /// Batch returned by [`ScopeDiscovery::poll_scopes`]: `(is_full_snapshot, scope_li)`.
 pub type ScopeBatch = (bool, Vec<String>);
@@ -51,14 +90,21 @@ pub trait ScopeDiscovery {
 
   /// Receives concrete job execution failures before per-scope backoff is applied.
   fn on_job_error(&mut self, _scope: &str, _job_id: JobId, _err: &CompactErr) {}
+
+  /// Receives concrete scope-discovery failures before discovery backoff is applied.
+  fn on_discovery_error(&mut self, _err: &CompactErr) {}
+
+  /// Receives concrete job claim/reclaim failures before per-scope backoff is applied.
+  fn on_scope_error(&mut self, _scope: &str, _err: &CompactErr) {}
 }
 
-struct ObjPrefixDiscovery<O> {
+struct ObjPrefixDiscovery<O, F> {
   obj: O,
   has_known: bool,
+  on_event: Rc<RefCell<F>>,
 }
 
-impl<O: ObjStore> ScopeDiscovery for ObjPrefixDiscovery<O> {
+impl<O: ObjStore, F: FnMut(WorkerLoopEvent<'_>)> ScopeDiscovery for ObjPrefixDiscovery<O, F> {
   async fn poll_scopes(
     &mut self,
     last_refresh_ms: Option<u64>,
@@ -74,6 +120,18 @@ impl<O: ObjStore> ScopeDiscovery for ObjPrefixDiscovery<O> {
     let list = discover_scope_li(&self.obj).await?;
     self.has_known = !list.is_empty();
     Ok(Some((true, list)))
+  }
+
+  fn on_job_error(&mut self, scope: &str, job_id: JobId, err: &CompactErr) {
+    (self.on_event.borrow_mut())(WorkerLoopEvent::JobFailed { scope, job_id, err });
+  }
+
+  fn on_discovery_error(&mut self, err: &CompactErr) {
+    (self.on_event.borrow_mut())(WorkerLoopEvent::DiscoveryFailed { err });
+  }
+
+  fn on_scope_error(&mut self, scope: &str, err: &CompactErr) {
+    (self.on_event.borrow_mut())(WorkerLoopEvent::ClaimFailed { scope, err });
   }
 }
 
@@ -349,34 +407,46 @@ pub struct GcLoopCfg {
 }
 
 /// Runs [`run_worker_loop`] concurrently with a periodic watermark-safe [`crate::SafeGc`] sweep loop
-/// over discovered Manifest-backed scopes until `stop_fut` resolves.
-pub async fn run_worker_and_gc_loop<O, S>(
+/// over discovered Manifest-backed scopes until `stop_fut` resolves, reporting concrete background
+/// errors via `on_event` and applying bounded backoff when sweeps fail consecutively.
+pub async fn run_worker_and_gc_loop<O, S, F>(
   obj: O,
   cfg: &LoopCfg,
   gc_cfg: GcLoopCfg,
   stop_fut: S,
+  on_event: F,
 ) -> CompactResult<S::Output>
 where
   O: ObjStore + Clone + 'static,
   S: Future,
+  F: FnMut(WorkerLoopEvent<'_>) + 'static,
 {
   let sweep_ms = if gc_cfg.sweep_interval_ms > 0 {
     gc_cfg.sweep_interval_ms
   } else {
     (gc_cfg.grace_ms / 2).clamp(250, 30_000)
   };
+  let max_backoff_ms = MAX_GC_BACKOFF_MS.max(sweep_ms);
+  let shared_event = Rc::new(RefCell::new(on_event));
   let gc_stopped = Rc::new(Cell::new(false));
   let gc_wake = Rc::new(Notify::new());
   let gc_obj = obj.clone();
   let stopped_c = Rc::clone(&gc_stopped);
   let wake_c = Rc::clone(&gc_wake);
+  let event_c = Rc::clone(&shared_event);
   let gc_handle = spawn_local(async move {
     let mut tracker = ScopeGcTracker::default();
+    let mut gc_backoff_ms = sweep_ms;
     loop {
       if stopped_c.get() {
         break;
       }
-      match select(sleep(Duration::from_millis(sweep_ms)), wake_c.notified()).await {
+      match select(
+        sleep(Duration::from_millis(gc_backoff_ms)),
+        wake_c.notified(),
+      )
+      .await
+      {
         Either::Left(()) => {}
         Either::Right(()) => {
           if stopped_c.get() {
@@ -387,11 +457,38 @@ where
       if stopped_c.get() {
         break;
       }
-      let _ = sweep_discovered_scopes(&gc_obj, now_mono_ms(), gc_cfg.grace_ms, &mut tracker).await;
+      match sweep_discovered_scopes(&gc_obj, now_mono_ms(), gc_cfg.grace_ms, &mut tracker).await {
+        Ok(batch) => {
+          for (scope, err) in &batch.failed_scope_li {
+            (event_c.borrow_mut())(WorkerLoopEvent::GcScopeFailed {
+              scope: scope.as_ref(),
+              err,
+            });
+          }
+          if !batch.failed_scope_li.is_empty()
+            && batch.deleted_cnt == 0
+            && batch.kept_cnt == 0
+            && batch.skipped_scope_cnt == 0
+          {
+            gc_backoff_ms = gc_backoff_ms.saturating_mul(2).min(max_backoff_ms);
+          } else {
+            gc_backoff_ms = sweep_ms;
+          }
+        }
+        Err(err) => {
+          (event_c.borrow_mut())(WorkerLoopEvent::GcBatchFailed { err: &err });
+          gc_backoff_ms = gc_backoff_ms.saturating_mul(2).min(max_backoff_ms);
+        }
+      }
     }
   });
 
-  let worker_res = run_worker_loop(obj, cfg, stop_fut).await;
+  let discovery = ObjPrefixDiscovery {
+    obj: obj.clone(),
+    has_known: false,
+    on_event: shared_event,
+  };
+  let worker_res = run_worker_loop_with(obj, cfg, stop_fut, discovery).await;
   gc_stopped.set(true);
   gc_wake.notify_one();
   let _ = gc_handle.await;
@@ -411,6 +508,7 @@ where
   let discovery = ObjPrefixDiscovery {
     obj: obj.clone(),
     has_known: false,
+    on_event: Rc::new(RefCell::new(|_ev: WorkerLoopEvent<'_>| {})),
   };
   run_worker_loop_with(obj, cfg, stop_fut, discovery).await
 }
@@ -490,7 +588,8 @@ where
         }
       }
       Ok(None) => {}
-      Err(_) => {
+      Err(err) => {
+        discovery.on_discovery_error(&err);
         if known_scope_set.is_empty() {
           let wait_dur = Duration::from_millis(backoff_ms);
           backoff_ms = backoff_ms
@@ -538,8 +637,9 @@ where
           };
           let claim_ms = match now_wall_ms() {
             Ok(ms) => ms,
-            Err(_) => {
+            Err(err) => {
               drop(guard);
+              discovery.on_scope_error(scope.as_str(), &err);
               record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
               break;
             }
@@ -590,8 +690,9 @@ where
               }
               sleep(Duration::from_millis(2_u64 << (cas_retries - 1).min(4))).await;
             }
-            Err(_) => {
+            Err(err) => {
               drop(guard);
+              discovery.on_scope_error(scope.as_str(), &err);
               record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
               break;
             }

@@ -12,7 +12,7 @@ use core::{
 use std::time::Instant;
 
 use anydb_plugin_core::{
-  PluginAbort, err_sqlstate, jsonb::jsonb_to_string, sqlstate::SQLSTATE_INTERNAL_ERROR,
+  PluginAbort, err_sqlstate, jsonb::try_jsonb_to_string, sqlstate::SQLSTATE_INTERNAL_ERROR,
 };
 use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
@@ -365,7 +365,13 @@ pub unsafe extern "C" fn spi_getvalue(
     let text_opt = unsafe {
       let ht = &*tuple;
       let idx = (fnumber - 1) as usize;
-      ht.col_li.get(idx).and_then(datum_to_spi_text)
+      match ht.col_li.get(idx) {
+        Some(val) => match datum_to_spi_text(val) {
+          Ok(text) => text,
+          Err(err) => raise_abi_error(err),
+        },
+        None => None,
+      }
     };
     let Some(text) = text_opt else {
       return null_mut();
@@ -400,9 +406,11 @@ unsafe fn try_palloc_copy(text: &str) -> Result<*mut c_char, MemErr> {
   Ok(buf.cast::<c_char>())
 }
 
-fn datum_to_spi_text(val: &OwnedDatum) -> Option<String> {
-  Some(match val {
-    OwnedDatum::Null => return None,
+/// Formats one SPI column [`OwnedDatum`] into PostgreSQL text (`None` for `NULL`),
+/// propagating binary JSONB decoding errors to the caller.
+pub fn datum_to_spi_text(val: &OwnedDatum) -> StdResult<Option<String>, AbiError> {
+  Ok(Some(match val {
+    OwnedDatum::Null => return Ok(None),
     OwnedDatum::Bool(b) => String::from(if *b { "t" } else { "f" }),
     OwnedDatum::Int1(n) => n.to_string(),
     OwnedDatum::Int2(n) => n.to_string(),
@@ -414,9 +422,9 @@ fn datum_to_spi_text(val: &OwnedDatum) -> Option<String> {
     OwnedDatum::Float8(f) => f.to_string(),
     OwnedDatum::Text(s) => s.to_string(),
     OwnedDatum::Bytea(b) => String::from_utf8_lossy(b.as_ref()).into_owned(),
-    OwnedDatum::Jsonb(doc) => jsonb_to_string(doc.as_view()),
+    OwnedDatum::Jsonb(doc) => try_jsonb_to_string(doc.as_view())?,
     other => format!("{other:?}"),
-  })
+  }))
 }
 
 /// Resolves the SQL type of one SPI column, rejecting a missing type entry.

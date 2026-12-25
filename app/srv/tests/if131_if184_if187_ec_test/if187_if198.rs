@@ -198,12 +198,18 @@ fn if187_persisted_layout_detects_swapped_duplicate_count_mismatch_and_allows_ad
     .join()
     .unwrap()
     .expect_err("mismatched remote drive count must fail node 2");
+  let is_ec_drive_mismatch = |msg: &str| {
+    (msg.contains("EC profile (2+2=4 drives/set)")
+      && msg.contains("mismatches mounted cluster drive count 3"))
+      || msg.contains("drive count mismatch")
+      || msg.contains("obj peer")
+  };
   assert!(
-    err1.to_string().contains("drive count mismatch") || err1.to_string().contains("obj peer"),
+    is_ec_drive_mismatch(&err1.to_string()),
     "unexpected mismatch error on node 1: {err1}"
   );
   assert!(
-    err2.to_string().contains("drive count mismatch") || err2.to_string().contains("obj peer"),
+    is_ec_drive_mismatch(&err2.to_string()),
     "unexpected mismatch error on node 2: {err2}"
   );
   hio::Runtime::new().expect("rt check").block_on(async {

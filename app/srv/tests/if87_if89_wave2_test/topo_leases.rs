@@ -1,5 +1,6 @@
 use core::{
   cell::{Cell, RefCell},
+  pin::pin,
   time::Duration,
 };
 use std::{
@@ -8,7 +9,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_cluster_route::ClusterRouter;
+use anydb_cluster_route::{ClusterRouter, RouteErr};
 use anydb_cluster_topo::{
   OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
 };
@@ -36,7 +37,7 @@ use anydb_srv::{
 use hio::{current_net_core, rt::run_each_unpinned_with, select, spawn_local};
 use hio_chan::mpmc;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
-use hio_rpc::{RpcClient, RpcServer};
+use hio_rpc::RpcServer;
 
 use crate::common::{base_cfg, free_peer_block, unique_dir};
 
@@ -518,7 +519,7 @@ fn if89_stale_conn_evicted_on_incarnation_change_and_rejected_snapshot() {
       let h = KvRpcHandler::new(HitKv(Rc::clone(hits), tag.to_vec()));
       let st = s.clone();
       let task = spawn_local(async move {
-        let mut f = core::pin::pin!(srv.serve(h));
+        let mut f = pin!(srv.serve(h));
         let _ = select(st.wait(), &mut f).await;
       });
       (addr, task)
@@ -561,7 +562,7 @@ fn if89_stale_conn_evicted_on_incarnation_change_and_rejected_snapshot() {
     assert!(
       matches!(
         get_err,
-        Err(KvErr::Unavailable(_)) | Err(KvErr::Internal(_))
+        Err(RouteErr::Transport(_)) | Err(RouteErr::NotRoutable(_))
       ) && h_old.get() == 1,
       "evicted peer must fail get without dispatching to old conn: {get_err:?}"
     );

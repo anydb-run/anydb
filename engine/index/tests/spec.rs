@@ -250,7 +250,7 @@ fn case_with_odd_branch_count_is_rejected() -> TestResult {
   ];
   assert!(matches!(
     compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()),
-    Err(IndexError::BadExprRaw)
+    Err(IndexError::InvalidSpec("CASE branch count is odd"))
   ));
   Ok(())
 }

@@ -555,6 +555,8 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
     let mut ok_cnt = 0_usize;
     let mut done_cnt = 0_usize;
+    let mut exists_cnt = 0_usize;
+    let mut ver_conflict: Option<ObjErr> = None;
     let mut stale_err: Option<ObjErr> = None;
 
     let res = race_slice(
@@ -567,6 +569,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             ok_cnt += 1;
             if ok_cnt >= quorum {
               return ControlFlow::Break(true);
+            }
+          }
+          Err(ObjErr::AlreadyExists) => exists_cnt += 1,
+          Err(err @ ObjErr::VersionConflict { .. }) => {
+            if ver_conflict.is_none() {
+              ver_conflict = Some(err);
             }
           }
           Err(err @ ObjErr::StaleEpoch { .. }) => {
@@ -587,6 +595,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
     if let Some(err) = stale_err {
       return Err(err);
+    }
+    if let Some(err) = ver_conflict {
+      return Err(err);
+    }
+    if exists_cnt > 0 {
+      return Err(ObjErr::AlreadyExists);
     }
     Err(ObjErr::Backend("wal quorum commit failed".into()))
   }

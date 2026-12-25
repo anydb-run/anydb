@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 #[cfg(feature = "send")]
 use hio_exec::sleep;
-use hio_trait::TcpDriver;
+use hio_trait::{AsKtlsFd, TcpDriver};
 use mime_stream::{DotStep, DotUnstuffer};
 
 #[cfg(feature = "recv")]
@@ -55,7 +55,10 @@ pub(crate) fn bump_bad_cmd(bad_cmd_cnt: &mut u32, max_bad: u32, reply_buf: &mut 
 pub(crate) async fn read_cmd_or_reject<D: TcpDriver>(
   conn: &mut BufferedConn<D>,
   line_buf: &mut String,
-) -> Result<bool> {
+) -> Result<bool>
+where
+  D::Sock: AsKtlsFd,
+{
   match conn.read_cmd_line_into(line_buf).await {
     Ok(ok) => Ok(ok),
     Err(SmtpError::Protocol(reason)) => {
@@ -271,7 +274,10 @@ pub(crate) async fn handle_submit_auth<D: TcpDriver, A: SmtpAuthSpi>(
   state: &mut SubmitState<A::Principal>,
   auth: &A,
   out: &mut Vec<u8>,
-) -> Result<AuthStep> {
+) -> Result<AuthStep>
+where
+  D::Sock: AsKtlsFd,
+{
   if state.ehlo.is_none() {
     out.extend_from_slice(b"503 5.5.1 Send EHLO/HELO first\r\n");
     return Ok(AuthStep::Rejected { syntax_err: true });
@@ -519,7 +525,10 @@ pub(crate) async fn write_deliver_err<D: TcpDriver, Del: SmtpDeliverSpi>(
   conn: &mut BufferedConn<D>,
   deliver: &Del,
   err: &Del::Err,
-) -> Result<()> {
+) -> Result<()>
+where
+  D::Sock: AsKtlsFd,
+{
   let reply = format_deliver_err_reply(deliver, err);
   conn.write_all(&reply).await
 }
@@ -530,7 +539,10 @@ pub(crate) async fn stream_data<D: TcpDriver, Del: SmtpDeliverSpi>(
   deliver: &Del,
   tx: Del::Tx,
   max_msg_byte: usize,
-) -> Result<()> {
+) -> Result<()>
+where
+  D::Sock: AsKtlsFd,
+{
   conn
     .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
     .await?;

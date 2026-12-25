@@ -251,19 +251,22 @@ async fn run_control_auth_scenario(
       *witness_cnt_w.borrow_mut() += 1;
       match cmd {
         WitnessCtrlCmd::Status { reply } => {
-          let _ = reply.send(Ok(WitnessStatus {
-            self_id: 1,
-            local_addr: String::from("127.0.0.1:19000"),
-            member_li: vec![1],
-            comm_peer_li: vec![1],
-            fenced: false,
-            committed_slot: Some(1),
-          }));
+          let _ = reply
+            .send(Ok(WitnessStatus {
+              self_id: 1,
+              local_addr: String::from("127.0.0.1:19000"),
+              member_li: vec![1],
+              comm_peer_li: vec![1],
+              fenced: false,
+              committed_slot: Some(1),
+            }))
+            .await;
         }
         WitnessCtrlCmd::AddCandidate { reply, .. }
         | WitnessCtrlCmd::TrySetPeerAddr { reply, .. }
-        | WitnessCtrlCmd::BeginReconfig { reply, .. } => {
-          let _ = reply.send(Ok(()));
+        | WitnessCtrlCmd::BeginReconfig { reply, .. }
+        | WitnessCtrlCmd::RemoveCandidate { reply, .. } => {
+          let _ = reply.send(Ok(())).await;
         }
       }
     }

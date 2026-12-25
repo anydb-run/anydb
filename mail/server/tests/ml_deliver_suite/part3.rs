@@ -99,7 +99,8 @@ fn ml12_cross_tenant_mail_from_rejected_and_explicit_alias_extension_checkpoint(
       .expect("tenant b rule");
 
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
-      .expect("valid test mail server");
+      .expect("valid test mail server")
+      .with_bucket_resource_id(1);
     let alice = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -270,6 +271,7 @@ Message-ID: <wauth@remote.example>\r\n\
     let ev_log = EvLog::default();
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
       .expect("valid test mail server")
+      .with_bucket_resource_id(1)
       .with_verifier(DnsAuthVerifier::new(dns));
 
     // 1. ML18: two forwards with identical body allocate distinct outbox/object keys & reclaim on completion.

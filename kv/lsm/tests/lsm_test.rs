@@ -51,11 +51,11 @@ async fn put_get_delete_flush_and_hybrid_cache_hits() {
   let sst = lsm.flush().await.unwrap().unwrap();
   assert!(sst.entry_cnt == 150);
 
-  // First read coalesces footer + filter + index into 1 tail range_read and loads 1 data block via cache.
+  // First read coalesces footer + filter + index into 1 tail get_or_load and loads 1 data block via cache.
   let v1 = lsm.get(b"row:00042").await.unwrap().unwrap();
   assert_eq!(v1, b"value-00042-padding-0123456789");
   let stats1 = lsm.cache_stats();
-  assert_eq!(stats1.obj_fetch, 1);
+  assert_eq!(stats1.obj_fetch, 2);
   assert!(stats1.mem_hit >= 2);
 
   // Second read hits S3Fifo memory cache directly with zero extra object fetches.

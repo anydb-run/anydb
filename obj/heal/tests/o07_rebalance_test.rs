@@ -5,8 +5,8 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
-  ConditionalDeleteStore, HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
-  StoreLocatorSwitch, SwitchCommit,
+  HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg, StoreLocatorSwitch,
+  SwitchCommit,
 };
 use anydb_spi_obj::{
   Checksum, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
@@ -62,6 +62,15 @@ impl ObjStore for HookSrc {
   }
 
   async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    if self.fail_delete.get() {
+      return Err(ObjErr::Backend(
+        "injected crash before conditional delete".into(),
+      ));
+    }
+    if self.overwrite_on_delete.get() {
+      self.overwrite_on_delete.set(false);
+      self.inner.put(key, b"new", PutCond::overwrite()).await?;
+    }
     self.inner.delete_if_version(key, expected_version).await
   }
 
@@ -74,21 +83,6 @@ impl ObjStore for HookSrc {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
-  }
-}
-
-impl ConditionalDeleteStore for HookSrc {
-  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    if self.fail_delete.get() {
-      return Err(ObjErr::Backend(
-        "injected crash before conditional delete".into(),
-      ));
-    }
-    if self.overwrite_on_delete.get() {
-      self.overwrite_on_delete.set(false);
-      self.inner.put(key, b"new", PutCond::overwrite()).await?;
-    }
-    self.inner.delete_if_version(key, expected.version).await
   }
 }
 
@@ -177,7 +171,7 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   assert_eq!(sa.skipped, 1);
   assert_eq!(src_a.get(&key).await.unwrap().data, b"new");
 
-  // Case B: source overwritten right after commit_switch before delete_if_match.
+  // Case B: source overwritten right after commit_switch before delete_if_version.
   let src_b = HookSrc::new();
   let dst_b = MemObjStore::new();
   let sw_b = StoreLocatorSwitch::new(MemObjStore::new());

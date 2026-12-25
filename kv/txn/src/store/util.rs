@@ -1,4 +1,6 @@
-//! Shared deadline check and LSM error mapping helpers for `LsmKvStore`.
+//! Shared deadline check, stack-isolation, and LSM error mapping helpers for `LsmKvStore`.
+
+use core::{future::Future, pin::Pin};
 
 use anydb_kv_lsm::LsmErr;
 use anydb_spi_kv::{KvErr, KvResult};
@@ -39,4 +41,18 @@ pub(super) fn map_lsm_err(err: LsmErr) -> KvErr {
     LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch { expected, actual },
     other => KvErr::Internal(other.to_string().into()),
   }
+}
+
+/// Boxes a heavy future onto the heap in debug builds so callers keep shallow poll frames.
+#[cfg(debug_assertions)]
+#[inline(never)]
+pub(crate) fn cold_stack<F: Future>(fut: F) -> Pin<Box<F>> {
+  Box::pin(fut)
+}
+
+/// Polls the future in place without heap allocation in release builds.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub(crate) fn cold_stack<F: Future>(fut: F) -> F {
+  fut
 }

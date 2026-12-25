@@ -6,7 +6,7 @@ mod core;
 mod order;
 
 pub use core::{
-  CORRUPT_SROW_BYTES, CorruptRowTarget, ExplicitShardLookupTarget, verify_rel_catalog,
+  CORRUPT_SROW_BYTES, CorruptRowTarget, ExplicitShardLookupTarget, OpCounterFn, verify_rel_catalog,
   verify_rel_cdc, verify_rel_corrupt_existing_row, verify_rel_corrupt_static_row_write,
   verify_rel_index_explicit_shard_lookup, verify_rel_table, verify_rel_txn_and_scan,
 };

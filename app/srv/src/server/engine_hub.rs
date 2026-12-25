@@ -9,9 +9,11 @@ use std::rc::Rc;
 use anydb_kv_txn::scan_shard_mvcc_page;
 #[cfg(feature = "role-kv")]
 use anydb_net::Shutdown;
+#[cfg(feature = "role-kv")]
+use anydb_spi_tenant::EngineChain;
 #[cfg(any(feature = "role-sql", feature = "dns", feature = "mail_send"))]
 use anydb_spi_tenant::EngineLink;
-use anydb_spi_tenant::{EngineChain, EngineEnd, EngineHub};
+use anydb_spi_tenant::{EngineEnd, EngineHub};
 #[cfg(feature = "role-kv")]
 use anydb_spi_tenant::{Error as SpiTenantErr, sys_table_id};
 #[cfg(feature = "role-kv")]
@@ -26,7 +28,10 @@ use hio_sync::{AbortToken, Notify};
 use hlc_clock::HlcTs;
 
 #[cfg(feature = "role-kv")]
-use super::{kv_adapter::RemoteKvStore, node_kv_dispatch::NodeShardMgr};
+use super::{
+  kv_adapter::{NodeKvBackend, RemoteKvStore},
+  node_kv_dispatch::NodeShardMgr,
+};
 
 type Hub0 = EngineEnd;
 
@@ -160,7 +165,7 @@ pub async fn recover_shard_resources_with_hub<H: EngineChain>(
   let Some(store) = kv_cell.get().cloned() else {
     return;
   };
-  let plane = match TenantPlane::new(store) {
+  let plane = match TenantPlane::new(NodeKvBackend::remote(store)) {
     Ok(p) => p,
     Err(err) => {
       log::warn!("shard {shard_id} core {core_idx} failed to init TenantPlane for recovery: {err}");
@@ -251,7 +256,7 @@ pub async fn recover_shard_resources_with_hub<H: EngineChain>(
     let Some(next) = pairs.last().and_then(|(k, _)| next_scan_cursor(k)) else {
       return;
     };
-    if next.as_slice() >= b"t" {
+    if next.as_slice() >= b"t".as_slice() {
       return;
     }
     cur_key = next;

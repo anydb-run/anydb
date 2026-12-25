@@ -147,9 +147,8 @@ async fn t06_truncate_wal_before_persists_low_watermark_and_restarts() {
   assert_eq!(e1.manifest_snapshot().low_watermark_seq, 4);
   for seq in 1..=3 {
     let k = ObjKey::parse(&wal_key_str(2, seq)).unwrap();
-    assert_eq!(
-      obj.head(&k).await.unwrap_err(),
-      ObjErr::NotFound,
+    assert!(
+      matches!(obj.head(&k).await, Err(ObjErr::NotFound)),
       "wal/{seq} must be deleted"
     );
   }
@@ -541,7 +540,7 @@ async fn r2l7_01_concurrent_truncate_wal_before_blocks_stale_cache_reinsert() {
 
   // Truncate and delete wal/1 while the stale reader holds pre-delete bytes in flight.
   assert_eq!(e.truncate_wal_before(3).await.unwrap(), 2);
-  assert_eq!(obj.head(&target_key).await.unwrap_err(), ObjErr::NotFound);
+  assert!(matches!(obj.head(&target_key).await, Err(ObjErr::NotFound)));
 
   release.notify_one();
   let in_flight = reader

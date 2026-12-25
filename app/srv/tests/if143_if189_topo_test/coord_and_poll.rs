@@ -1,7 +1,7 @@
 use core::{
   cell::RefCell,
   future::Future,
-  pin::Pin,
+  pin::{Pin, pin},
   task::{Context, Poll, Waker},
   time::Duration,
 };
@@ -13,16 +13,19 @@ use anydb_kv_rpc::{KvRpcClient, KvRpcHandler};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, Locality, NodeId, ShardId};
-use anydb_srv::server::{
-  kv_adapter::NodeLocalKv,
-  node_topo::{
-    M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_WAIT_UPDATE, MemberUpdate, NodePeerRpcHandler,
-    NodeTopoCoord, SVC_TOPO, TopoSyncArgs, TrackedPeers, WireShardGrant, bind_client_ep_for,
-    build_remote_kv_client, spawn_topo_sync_loops, sync_peer_pool,
+use anydb_srv::{
+  error::Error as SrvError,
+  server::{
+    kv_adapter::NodeLocalKv,
+    node_topo::{
+      M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SNAPSHOT, M_TOPO_WAIT_UPDATE, MemberUpdate,
+      NodePeerRpcHandler, NodeTopoCoord, SVC_TOPO, TopoSyncArgs, TrackedPeers, WireShardGrant,
+      bind_client_ep_for, build_remote_kv_client, spawn_topo_sync_loops, sync_peer_pool,
+    },
   },
 };
 use hio::{select, spawn_local, time::sleep};
-use hio_rpc::{CallOpts, RpcClient, RpcServer};
+use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
 
 use super::support::{
   MockKvStore, WireAllocResp, WireSyncResp, ep_str, ep_wire, loc_w, loopback_ep, net_sock, net_str,
@@ -61,7 +64,7 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
             locality: Locality::default(),
             endpoint_li: ep1.clone(),
             roles: NodeRoleMask::DATA | NodeRoleMask::QUERY,
-            ready_roles: NodeRoleMask::DATA,
+            ready_roles: NodeRoleMask::DATA | NodeRoleMask::QUERY,
             active: true,
           },
           Vec::new(),
@@ -197,7 +200,8 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
     assert!(
       matches!(
         &stale_res,
-        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("stale incarnation")
+        Err(SrvError::Invalid(msg))
+          if msg.contains("stale member incarnation") && msg.contains("for node 1")
       ),
       "stale incarnation 6 announce must be rejected: {stale_res:?}"
     );
@@ -231,7 +235,8 @@ fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
     assert!(
       matches!(
         &half_res,
-        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("mismatch")
+        Err(SrvError::Invalid(msg))
+          if msg.contains("announce shard 12") && msg.contains("owner 2 != member 1")
       ),
       "cross-owner grant must reject entire announce atomically: {half_res:?}"
     );
@@ -262,7 +267,7 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
-      let mut fut = core::pin::pin!(srv.serve(handler));
+      let mut fut = pin!(srv.serve(handler));
       let _ = select(srv_stop.wait(), &mut fut).await;
     });
 
@@ -336,7 +341,8 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
     assert!(
       matches!(
         &stale_announce,
-        Err(anydb_srv::Error::Invalid(msg)) if msg.contains("stale incarnation")
+        Err(SrvError::Invalid(msg))
+          if msg.contains("stale member incarnation") && msg.contains("for node 2")
       ),
       "losing concurrent admission {stale_inc} must be rejected: {stale_announce:?}"
     );
@@ -416,7 +422,7 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     for _ in 0..10_000 {
-      let mut fut = core::pin::pin!(coord.wait_for_update(ver, Duration::from_secs(30)));
+      let mut fut = pin!(coord.wait_for_update(ver, Duration::from_secs(30)));
       let _ = Pin::as_mut(&mut fut).poll(&mut cx);
     }
     hio::yield_now().await;
@@ -441,7 +447,7 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
-      let mut f = core::pin::pin!(srv.serve(handler));
+      let mut f = pin!(srv.serve(handler));
       let _ = select(srv_stop.wait(), &mut f).await;
     });
     let cli_ep = loopback_ep(4);
@@ -456,10 +462,7 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
       )
       .await;
     assert!(
-      matches!(
-        &overflow_res,
-        Err(hio_rpc::RpcErr::Status { msg, .. }) if msg.contains("waiter")
-      ),
+      matches!(&overflow_res, Err(RpcErr::Overloaded)),
       "waiter past 256 cap must be rejected with backpressure: {overflow_res:?}"
     );
 
@@ -526,7 +529,7 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     let srv = RpcServer::new(srv_ep);
     let srv_stop = stop.clone();
     let srv_task = spawn_local(async move {
-      let mut f = core::pin::pin!(srv.serve(handler));
+      let mut f = pin!(srv.serve(handler));
       let _ = select(srv_stop.wait(), &mut f).await;
     });
 

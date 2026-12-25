@@ -2,6 +2,7 @@ use core::ptr::eq as ptr_eq;
 use std::{
   cell::Cell,
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  rc::Rc,
   time::Duration,
 };
 
@@ -10,8 +11,9 @@ use anydb_mock_obj::{
   conformance::{verify_obj_store, verify_obj_stream_store, verify_small_obj_limit},
 };
 use anydb_obj_server::{
-  ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, ERR_VERSION_CONFLICT, M_PUT,
-  OBJ_WIRE_VERSION, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
+  DeleteIfVersionReq, ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, ERR_VERSION_CONFLICT,
+  IDEM_DONE_OK, M_DELETE_IF_VERSION, M_PUT, OBJ_WIRE_VERSION, ObjRpcServer, PeerObjClient, PutReq,
+  SVC_OBJ, decode_obj_err,
 };
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
@@ -20,7 +22,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
-use hio_rpc::{RpcClient, RpcErr};
+use hio_rpc::{MsgKind, RpcClient, RpcErr, RpcFrame, encode_msg, read_frame, write_frame};
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -680,4 +682,102 @@ async fn r2l5_08_removes_list_prefix_and_rejects_limit_overflow() {
     remote.list_page(&overflow).await,
     Err(ObjErr::InvalidArg(_))
   ));
+}
+
+#[hio::test]
+async fn r3l5_04_remote_delete_if_version_wire_protocol_and_idempotency() {
+  let backing = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 30)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = Rc::new(ObjRpcServer::new(ep, backing.clone()));
+  let srv_run = Rc::clone(&srv);
+  let _srv_task = spawn_local(async move {
+    let _ = srv_run.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 31)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn.clone());
+  let remote: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote(rpc.clone(), Duration::from_secs(2));
+
+  // Version mismatch keeps object and returns false; exact match deletes; repeat returns false.
+  let k1 = ObjKey::parse("delver/target").unwrap();
+  let m1 = remote
+    .put(&k1, b"live-payload", PutCond::if_absent())
+    .await
+    .unwrap();
+  assert!(!remote.delete_if_version(&k1, m1.version + 1).await.unwrap());
+  assert_eq!(backing.get(&k1).await.unwrap().data, b"live-payload");
+  assert!(remote.delete_if_version(&k1, m1.version).await.unwrap());
+  assert!(matches!(backing.head(&k1).await, Err(ObjErr::NotFound)));
+  assert!(!remote.delete_if_version(&k1, m1.version).await.unwrap());
+
+  // Wire M_DELETE_IF_VERSION with idem_key caches RespOk(deleted=true) across replay.
+  let k2 = ObjKey::parse("delver/idem").unwrap();
+  let m2 = remote
+    .put(&k2, b"idem-payload", PutCond::if_absent())
+    .await
+    .unwrap();
+  let send_raw = |key: &str, expected_version: u64, idem_key: u64| {
+    let req = DeleteIfVersionReq {
+      drive_id: 0,
+      key: key.to_owned(),
+      expected_version,
+    };
+    let conn_c = conn.clone();
+    async move {
+      let mut s = conn_c.open_bidi().unwrap();
+      let frame = RpcFrame::new(
+        MsgKind::UnaryReq,
+        SVC_OBJ,
+        M_DELETE_IF_VERSION,
+        encode_msg(&req).unwrap(),
+      )
+      .with_timeout_ms(Some(2_000))
+      .with_idem_key(Some(idem_key));
+      write_frame(&mut s, &frame, true).await.unwrap();
+      read_frame(&mut s).await.unwrap().unwrap()
+    }
+  };
+
+  let idem_key = 0x55aa_0001_u64;
+  let r1 = send_raw(k2.as_str(), m2.version, idem_key).await;
+  let r2 = send_raw(k2.as_str(), m2.version, idem_key).await;
+  let r3 = send_raw("delver/absent", 1, idem_key + 1).await;
+  assert_eq!(r1.kind, MsgKind::RespOk);
+  assert_eq!(r2.kind, MsgKind::RespOk);
+  assert_eq!(r3.kind, MsgKind::RespOk);
+  assert_eq!(r2.payload, r1.payload);
+  assert_ne!(r3.payload, r1.payload);
+  assert!(matches!(backing.head(&k2).await, Err(ObjErr::NotFound)));
+  assert_eq!(srv.idem_table().query_status(idem_key).state, IDEM_DONE_OK);
+
+  let bad_req = DeleteIfVersionReq {
+    drive_id: 0,
+    key: "../invalid-key".into(),
+    expected_version: 1,
+  };
+  let Err(RpcErr::Status { code, msg }) = rpc
+    .unary::<_, Vec<u8>>(
+      SVC_OBJ,
+      M_DELETE_IF_VERSION,
+      &bad_req,
+      Some(Duration::from_secs(2)),
+    )
+    .await
+  else {
+    panic!("expected RpcErr::Status for invalid key");
+  };
+  assert!(matches!(decode_obj_err(code, &msg), ObjErr::InvalidKey));
 }

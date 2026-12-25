@@ -229,7 +229,10 @@ fn org_db_user_and_grant_flow() {
       .await
       .expect("org page 1");
     assert_eq!(page1.item_li.len(), 1);
-    assert_eq!(page1.next, Some(page1.item_li[0].org_id));
+    assert_eq!(
+      page1.next,
+      Some(page1.item_li[0].org_id.to_be_bytes().to_vec())
+    );
     let page2 = plane
       .org_list_page(&plat, Some(page1.item_li[0].org_id), 10, budget())
       .await

@@ -12,7 +12,9 @@ use anydb_base::{
   DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_rel_sys::{USAGE_ROLLUP_SCHEMA, UsageMetaDeltaRow, UsageMetaDeltaRowKey};
+use anydb_rel_sys::{
+  USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageMetaDeltaRow, UsageMetaDeltaRowKey,
+};
 use anydb_spi_kv::{
   CommitRes, KeyRange as SpiKeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
   LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
@@ -20,11 +22,11 @@ use anydb_spi_kv::{
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
-  Error, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB, UsageRow,
-  UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id, current_hour_ms,
-  decode_usage_delta_row, decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row,
-  encode_usage_delta_row, meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row,
-  usage_delta_key,
+  Error, GRANULARITY_LIFETIME, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result,
+  SUBJECT_DB, UsageRow, UsageStore, UsageTarget, all_colocated_range, channel_pair,
+  channel_with_id, current_hour_ms, decode_usage_delta_row, decode_usage_meta_delta_row,
+  decode_usage_rollup_row, delta_to_usage_row, encode_usage_delta_row, meta_delta_from_row,
+  parse_colocated_usage_key, raw_delta_from_row, usage_delta_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -377,6 +379,26 @@ async fn open_store() -> Result<(FaultKvStore, KvUsageStore<FaultKvStore>)> {
   ))
 }
 
+fn lifetime_rollup_bytes(rows: &[UsageRow]) -> Vec<i64> {
+  let mut out = Vec::new();
+  for row in rows {
+    let (_, table_id, tag) =
+      parse_colocated_usage_key(row.key.as_slice()).expect("usage key must be colocated");
+    assert_eq!(tag, b'r');
+    assert!(
+      table_id == USAGE_ROLLUP_SCHEMA.table_id || table_id == USAGE_PUB_SCHEMA.table_id,
+      "unexpected colocated table {table_id}"
+    );
+    if table_id == USAGE_ROLLUP_SCHEMA.table_id {
+      let rollup = decode_usage_rollup_row(row.value.as_slice()).expect("valid rollup row");
+      if rollup.granularity == GRANULARITY_LIFETIME {
+        out.push(rollup.byte_cnt);
+      }
+    }
+  }
+  out
+}
+
 #[test]
 fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
   block_on(async {
@@ -399,16 +421,9 @@ fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
     let remaining = store
       .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
-    assert!(!remaining.is_empty());
-    for row in remaining {
-      let (_, table_id, tag) = parse_colocated_usage_key(row.key.as_slice())
-        .expect("remaining usage key must be colocated");
-      assert_eq!(tag, b'r');
-      assert_eq!(table_id, USAGE_ROLLUP_SCHEMA.table_id);
-      let rollup =
-        decode_usage_rollup_row(row.value.as_slice()).expect("remaining row must decode as rollup");
-      assert_eq!(rollup.byte_cnt, 1);
-    }
+    let bytes = lifetime_rollup_bytes(&remaining);
+    assert_eq!(bytes.len(), 20_000);
+    assert!(bytes.iter().all(|&byte| byte == 1));
     for org in [1_u64, 5_000, 10_000] {
       let summary = store
         .read_db_summary(
@@ -692,22 +707,9 @@ fn retention_delete_retries_prewrite_conflict() -> TestResult {
     let rows = store
       .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
-    assert!(
-      !rows.is_empty(),
-      "rollup rows must remain after delta delete"
-    );
-    for row in rows {
-      let (_, table_id, tag) = parse_colocated_usage_key(row.key.as_slice())
-        .expect("conflicting delete must leave valid usage key");
-      assert_eq!(tag, b'r');
-      assert_eq!(
-        table_id, USAGE_ROLLUP_SCHEMA.table_id,
-        "conflicting delete must retry and leave zero delta rows"
-      );
-      let rollup =
-        decode_usage_rollup_row(row.value.as_slice()).expect("remaining row must decode as rollup");
-      assert!(rollup.byte_cnt > 0);
-    }
+    let mut bytes = lifetime_rollup_bytes(&rows);
+    bytes.sort_unstable();
+    assert_eq!(bytes, vec![10, 10, 20, 20]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

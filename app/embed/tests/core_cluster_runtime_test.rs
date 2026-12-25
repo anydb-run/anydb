@@ -209,7 +209,7 @@ fn control_plane_cdc_delivers_the_committed_row() -> TestResult {
       batch
         .change_li
         .iter()
-        .any(|change| change.key == key && change.value.as_deref() == Some(&b"row"[..]))
+        .any(|change| change.key == key && change.value() == Some(&b"row"[..]))
     );
     assert_eq!(table_id_of(&key), Some(SYS_META_DB));
     feed.abort();

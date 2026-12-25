@@ -2,7 +2,6 @@
 
 use core::{
   cell::RefCell,
-  future::Future,
   mem::take,
   net::{IpAddr, SocketAddr},
 };
@@ -11,21 +10,17 @@ use std::{net::TcpListener as StdTcpListener, rc::Rc};
 use hio_buf::BufPool;
 use hio_cert::{CertStore, Clock, SharedCfg, StaticCert, SystemClock};
 use hio_cert_trait::CertLoader;
-#[cfg(any(feature = "recv", feature = "send"))]
-use hio_exec::{Either, select, try_spawn_local};
 use hio_net::NetCore;
 #[cfg(any(feature = "recv", feature = "send"))]
-use hio_net::retry_accept;
-#[cfg(any(feature = "recv", feature = "send"))]
-use hio_sync::{AbortToken, Gate};
+use hio_sync::AbortToken;
 use hio_tcp::{TcpListener, TcpStream};
-#[cfg(any(feature = "recv", feature = "send"))]
-use hio_trait::IoResult;
-use hio_trait::{NetStdDriver, TcpDriver};
+use hio_trait::{AsKtlsFd, NetStdDriver, TcpDriver};
 #[cfg(any(feature = "recv", feature = "send"))]
 use log::debug;
 use rustls::ServerConfig;
 
+#[cfg(any(feature = "recv", feature = "send"))]
+use crate::io::run_accept_loop;
 use crate::{
   error::{Result, SmtpError},
   io::{BufferedConn, ConnGuard, ConnLimiter},
@@ -64,58 +59,6 @@ impl<L: CertLoader, C: Clock> ServerTlsCfg<L, C> {
   const fn is_configured(&self) -> bool {
     !matches!(self, Self::None)
   }
-}
-
-/// Retries transient listener accept errors via `hio_net::retry_accept`.
-#[cfg(any(feature = "recv", feature = "send"))]
-async fn accept_step<D: TcpDriver>(
-  listener: &TcpListener<D>,
-) -> IoResult<(TcpStream<D>, SocketAddr)> {
-  loop {
-    match listener.accept().await {
-      Ok(conn) => return Ok(conn),
-      Err(err) => retry_accept(err).await?,
-    }
-  }
-}
-
-/// Accepts connections concurrently on the local `hio_exec` scheduler until `stop` fires.
-#[cfg(any(feature = "recv", feature = "send"))]
-async fn run_accept_loop<D, F, Fut>(
-  listener: TcpListener<D>,
-  stop: &AbortToken,
-  mut spawn_conn: F,
-) -> Result<()>
-where
-  D: TcpDriver + 'static,
-  F: FnMut(TcpStream<D>, SocketAddr) -> Fut,
-  Fut: Future<Output = ()> + 'static,
-{
-  let gate = Rc::new(Gate::new());
-  loop {
-    match select(stop.aborted(), accept_step(&listener)).await {
-      Either::Left(()) => break,
-      Either::Right(Ok((stream, peer))) => {
-        let Ok(guard) = gate.enter_owned() else {
-          break;
-        };
-        let conn_stop = stop.clone();
-        let conn_fut = spawn_conn(stream, peer);
-        if let Err(err) = try_spawn_local(async move {
-          let _guard = guard;
-          let _ = select(conn_stop.aborted(), conn_fut).await;
-        }) {
-          return Err(SmtpError::Protocol(format!(
-            "failed to spawn SMTP connection task for {peer}: {err}"
-          )));
-        }
-      }
-      Either::Right(Err(err)) => return Err(SmtpError::Io(err)),
-    }
-  }
-  let _ = listener.close().await;
-  let _ = gate.close().await;
-  Ok(())
 }
 
 /// Per-core `!Send` SMTP server handling inbound MX (`25`) and submission (`465`/`587`).
@@ -206,8 +149,38 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
     &self.cfg
   }
 
+  #[cfg(any(feature = "recv", feature = "send"))]
+  async fn open_conn<D: TcpDriver>(
+    &self,
+    stream: TcpStream<D>,
+    peer_ip: IpAddr,
+  ) -> Result<(BufferedConn<D>, ConnGuard)>
+  where
+    D::Sock: AsKtlsFd,
+  {
+    let mut conn = BufferedConn::with_limits(
+      stream,
+      Rc::clone(&self.pool),
+      self.cfg.io_timeout,
+      self.cfg.session_timeout,
+      self.cfg.session_max_byte,
+    );
+    let Some(guard) = self.try_acquire_conn(peer_ip) else {
+      let _ = conn
+        .write_all(b"421 4.3.2 Too many concurrent connections\r\n")
+        .await;
+      return Err(SmtpError::Protocol(
+        "concurrent connection limit exceeded".to_owned(),
+      ));
+    };
+    Ok((conn, guard))
+  }
+
   /// Upgrades `conn` from plaintext to TLS using the configured source.
-  async fn upgrade_tls<D: TcpDriver>(&self, conn: &mut BufferedConn<D>) -> Result<()> {
+  async fn upgrade_tls<D: TcpDriver>(&self, conn: &mut BufferedConn<D>) -> Result<()>
+  where
+    D::Sock: AsKtlsFd,
+  {
     match &self.tls {
       ServerTlsCfg::None => Err(SmtpError::Protocol("TLS is not configured".to_owned())),
       ServerTlsCfg::Fixed(cfg) => conn.upgrade_server_fixed(cfg).await,
@@ -230,6 +203,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   ) -> Result<()>
   where
     D: TcpDriver + 'static,
+    D::Sock: AsKtlsFd,
     R: SmtpRouteSpi + 'static,
     Del: SmtpDeliverSpi<RouteCtx = R::RouteCtx> + 'static,
     L: 'static,
@@ -271,6 +245,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   ) -> Result<()>
   where
     D: TcpDriver,
+    D::Sock: AsKtlsFd,
     R: SmtpRouteSpi,
     Del: SmtpDeliverSpi<RouteCtx = R::RouteCtx>,
   {
@@ -279,21 +254,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
         "serve_inbound_conn requires ServerRole::Inbound25".to_owned(),
       ));
     }
-    let mut conn = BufferedConn::with_limits(
-      stream,
-      Rc::clone(&self.pool),
-      self.cfg.io_timeout,
-      self.cfg.session_timeout,
-      self.cfg.session_max_byte,
-    );
-    let Some(_conn_guard) = self.try_acquire_conn(peer.ip()) else {
-      let _ = conn
-        .write_all(b"421 4.3.2 Too many concurrent connections\r\n")
-        .await;
-      return Err(SmtpError::Protocol(
-        "concurrent connection limit exceeded".to_owned(),
-      ));
-    };
+    let (mut conn, _conn_guard) = self.open_conn(stream, peer.ip()).await?;
     let greeting = format_reply_line(220, &format!("{} ESMTP ready", self.cfg.hostname));
     conn.write_all(&greeting).await?;
 
@@ -489,6 +450,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   ) -> Result<()>
   where
     D: TcpDriver + 'static,
+    D::Sock: AsKtlsFd,
     A: SmtpAuthSpi + 'static,
     Del: SmtpDeliverSpi<Principal = A::Principal> + 'static,
     L: 'static,
@@ -530,6 +492,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   ) -> Result<()>
   where
     D: TcpDriver,
+    D::Sock: AsKtlsFd,
     A: SmtpAuthSpi,
     Del: SmtpDeliverSpi<Principal = A::Principal>,
   {
@@ -538,21 +501,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
         "serve_submit_conn requires Submit465 or Submit587".to_owned(),
       ));
     }
-    let mut conn = BufferedConn::with_limits(
-      stream,
-      Rc::clone(&self.pool),
-      self.cfg.io_timeout,
-      self.cfg.session_timeout,
-      self.cfg.session_max_byte,
-    );
-    let Some(_conn_guard) = self.try_acquire_conn(peer.ip()) else {
-      let _ = conn
-        .write_all(b"421 4.3.2 Too many concurrent connections\r\n")
-        .await;
-      return Err(SmtpError::Protocol(
-        "concurrent connection limit exceeded".to_owned(),
-      ));
-    };
+    let (mut conn, _conn_guard) = self.open_conn(stream, peer.ip()).await?;
     if self.cfg.role == ServerRole::Submit465 {
       if !self.tls.is_configured() {
         return Err(SmtpError::Protocol(

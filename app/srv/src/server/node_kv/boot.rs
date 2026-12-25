@@ -142,10 +142,24 @@ fn resolve_authoritative_startup_shards(
       }
     }
   } else if is_single_node_bootstrap {
-    for sid in 0..u64::from(shard_count) {
-      if seen.insert(sid) {
-        out_li.push(sid);
-      }
+    out_li.extend((0..u64::from(shard_count)).filter(|&sid| seen.insert(sid)));
+  } else if cfg.node.kv_peer_li.is_empty() && snap.shard_override_li.is_empty() {
+    let mut peers: Vec<u32> = cfg
+      .node
+      .consensus_peer_li
+      .iter()
+      .map(|&(id, _)| id)
+      .collect();
+    peers.sort_unstable();
+    peers.dedup();
+    if u32::try_from(spi_node.0)
+      .ok()
+      .is_some_and(|id| peers.contains(&id))
+    {
+      let n = u64::try_from(peers.len()).unwrap_or(1);
+      out_li.extend((0..u64::from(shard_count)).filter(|&sid| {
+        u64::from(peers[usize::try_from(sid % n).unwrap_or(0)]) == spi_node.0 && seen.insert(sid)
+      }));
     }
   }
   out_li
@@ -337,18 +351,13 @@ pub async fn boot_node_kv(
   obj: Option<NodeObjStore>,
   stop: &Shutdown,
 ) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
-  boot_node_kv_with_mesh(
-    cfg,
-    roles,
-    NodeKvBootOpts {
-      node_id,
-      core_idx,
-      obj,
-      mesh: None,
-    },
-    stop,
-  )
-  .await
+  let opts = NodeKvBootOpts {
+    node_id,
+    core_idx,
+    obj,
+    mesh: None,
+  };
+  boot_node_kv_with_mesh(cfg, roles, opts, stop).await
 }
 
 /// Boots per-core `ShardMgr`, real witness leases, `KvRpcServer`, and remote routing (`P02` + `IF87` + `IF89`).
@@ -368,17 +377,12 @@ pub async fn boot_node_kv(
   core_idx: usize,
   stop: &Shutdown,
 ) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
-  boot_node_kv_with_mesh(
-    cfg,
-    roles,
-    NodeKvBootOpts {
-      node_id,
-      core_idx,
-      mesh: None,
-    },
-    stop,
-  )
-  .await
+  let opts = NodeKvBootOpts {
+    node_id,
+    core_idx,
+    mesh: None,
+  };
+  boot_node_kv_with_mesh(cfg, roles, opts, stop).await
 }
 
 /// Boots per-core KV storage or remote client wired to a shared [`KvNodeMesh`] (`IF87` + `IF89` + `IF145` + `IF157`).
@@ -525,7 +529,7 @@ pub async fn boot_node_kv_with_mesh(
             .collect();
           let rpc_fallback =
             (!rpc_peers.is_empty()).then(|| RpcWitnessLeaseAuthority::new(core_idx, rpc_peers));
-          NodeLeaseAuthority::Local(mesh.witness.clone(), rpc_fallback)
+          NodeLeaseAuthority::local(mesh.witness.clone(), rpc_fallback)
         } else {
           NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(
             core_idx,
@@ -540,7 +544,12 @@ pub async fn boot_node_kv_with_mesh(
       };
       let mut lease_client = RemoteLeaseClient::new(Rc::clone(&mgr), lease_auth);
 
-      let Some(plan) = build_core_boot_plan(cfg, roles, core_idx, spi_node, &mesh, stop).await?
+      let Some(plan) =
+        (match build_core_boot_plan(cfg, roles, core_idx, spi_node, &mesh, stop).await {
+          Ok(plan) => plan,
+          Err(_) if stop.hit() || mesh.topo.is_stopped() => return Ok((None, handles)),
+          Err(err) => return Err(err),
+        })
       else {
         return Ok((None, handles));
       };
@@ -556,17 +565,18 @@ pub async fn boot_node_kv_with_mesh(
         .filter(|&sid| shard_owner_core(sid, mesh.total_cores) == core_idx)
         .collect();
       let mut grant_li: BTreeMap<u64, LeaseGrant> = BTreeMap::new();
+      let topo = &mesh.topo;
       for sid in my_shard_li {
         let grant = match acquire_lease_bounded(
           &mut lease_client,
           AcquireLeaseOpts {
             shard: ShardId::new(sid),
             self_node: spi_node,
-            budget: Duration::from_secs(10),
+            budget: Duration::from_millis(DEFAULT_LEASE_TTL_MS + 5_000),
             retry_quorum: true,
           },
           stop,
-          |s| mesh.topo.shard_owner(s),
+          |s| async move { Ok(Some(topo.shard_owner(s).await?.unwrap_or((spi_node, None)))) },
         )
         .await
         {
@@ -695,7 +705,7 @@ pub async fn boot_node_kv_with_mesh(
 
       let (_, sc, snap) = match mesh.topo.build_snapshot().await {
         Ok(res) => res,
-        Err(_) if stop.hit() => return Ok((None, handles)),
+        Err(_) if stop.hit() || mesh.topo.is_stopped() => return Ok((None, handles)),
         Err(err) => return Err(err),
       };
       let mut router = ClusterRouter::new(spi_node, sc, TopoView::default())

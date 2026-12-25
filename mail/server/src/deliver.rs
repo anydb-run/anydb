@@ -444,8 +444,9 @@ where
           if !seen_mailboxes.insert((route.tenant_id.get(), *account_id)) {
             continue;
           }
+          let bucket_resource_id = self.require_bucket_resource_id()?;
           let input = InboundMessageInput {
-            bucket_resource_id: self.bucket_resource_id,
+            bucket_resource_id,
             envelope_from: ctx.sender,
             envelope_to_li: &recipients,
             rfc_message_id: &rfc_message_id,
@@ -499,6 +500,7 @@ where
           last_id = record.message_id;
         }
         RouteAction::Forward { target } => {
+          let bucket_resource_id = self.require_bucket_resource_id()?;
           let Some((tenant_id, domain_id, _, fwd_domain)) =
             resolve_recipient(&self.plane, &recipient).await?
           else {
@@ -516,7 +518,7 @@ where
               raw_eml: &auth_raw,
               auth_report: &auth_report,
               hostname: &self.cfg.hostname,
-              bucket_resource_id: self.bucket_resource_id,
+              bucket_resource_id,
               hop_depth: ctx.hop_depth,
               now_ms: ctx.now_ms,
               srs: self.srs.as_ref(),
@@ -526,6 +528,7 @@ where
           last_id = outbox.outbox_id;
         }
         RouteAction::Worker { target } => {
+          let bucket_resource_id = self.require_bucket_resource_id()?;
           last_id = dispatch_worker(
             &self.plane,
             &self.emitter,
@@ -537,7 +540,7 @@ where
               raw_eml: &auth_raw,
               auth_report: &auth_report,
               trace_id,
-              bucket_resource_id: self.bucket_resource_id,
+              bucket_resource_id,
               hop_depth: ctx.hop_depth,
               now_ms: ctx.now_ms,
             },
@@ -638,6 +641,7 @@ where
     let (first_domain, first_rcpts) = domain_groups
       .first()
       .ok_or(Error::Config("no submission recipients"))?;
+    let bucket_resource_id = self.require_bucket_resource_id()?;
     let (record, primary_outbox): (MessageRecord, OutboxRecord) = self
       .plane
       .store_outbound_message_with(
@@ -650,7 +654,7 @@ where
           raw_eml: &submit_raw,
           rfc_message_id: None,
           subject: None,
-          bucket_resource_id: self.bucket_resource_id,
+          bucket_resource_id,
           trace_id,
           hop_depth: next_hop,
           now_ms: ctx.now_ms,

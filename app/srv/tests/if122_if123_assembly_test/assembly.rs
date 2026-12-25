@@ -449,6 +449,8 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
   with_admin_token_env(
     "assembly::if123_pure_worker_without_sql_deploys_executes_and_drains",
     || {
+      use std::io::ErrorKind;
+
       use anydb_spi_worker::{FnPath, TriggerEvent};
       use anydb_srv::server::node::boot_node_obj;
       use anydb_worker_trigger::OutboxItem;
@@ -474,7 +476,7 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
       wait_healthz(w_admin);
       let err =
         TcpStream::connect(unused_pg).expect_err("pure worker node must open 0 PG listeners");
-      assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+      assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
       let deploy_resp = deploy_worker_http(w_admin, &worker_bundle_json(7, "[]"));
       assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
@@ -570,7 +572,7 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
         "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
       )
       .expect_err("admin HTTP listener must stop after shutdown");
-      assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+      assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
       drop(st_stop);
       st_h.join().unwrap().unwrap();

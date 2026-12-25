@@ -48,7 +48,11 @@ impl<V: VolStore> DiskObjStore<V> {
         actual: crc32c(key_slice),
       });
     }
-    if hdr.codec_kind() != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
+    let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+      expected: u32::from(entry.codec.tag()),
+      actual: u32::from(hdr.codec),
+    })?;
+    if hdr_codec != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
       return Err(ObjErr::Corrupt {
         expected: entry.size_byte as u32,
         actual: hdr.raw_len.get(),
@@ -56,7 +60,7 @@ impl<V: VolStore> DiskObjStore<V> {
     }
     let slen = entry.stored_len as usize;
     let payload_end = payload_start + slen;
-    if hdr.codec_kind() == CodecKind::Raw {
+    if hdr_codec == CodecKind::Raw {
       let want_stored = raw_expected_stored_len(entry.size_byte, hdr.has_block_crc32c());
       if u64::from(entry.stored_len) != want_stored {
         return Err(ObjErr::Corrupt {
@@ -83,7 +87,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let mut codec_ref = self.codec.borrow_mut();
     let raw = codec_ref
       .decode_ref(
-        to_tier_codec(hdr.codec_kind()),
+        to_tier_codec(hdr_codec),
         &buf[payload_start..payload_end],
         entry.size_byte as usize,
       )
@@ -137,8 +141,12 @@ impl<V: VolStore> DiskObjStore<V> {
         actual: 0,
       }
     })?;
+    let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+      expected: u32::from(CodecKind::Raw.tag()),
+      actual: u32::from(hdr.codec),
+    })?;
     if !hdr.has_block_crc32c()
-      || hdr.codec_kind() != CodecKind::Raw
+      || hdr_codec != CodecKind::Raw
       || hdr.key_len.get() != entry.key_len
       || hdr.stored_len.get() != entry.stored_len
       || u64::from(hdr.raw_len.get()) != entry.size_byte

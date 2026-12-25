@@ -230,6 +230,7 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
       .accept_tls(&server_slot)
       .await
       .map_err(io::Error::other)?;
+    let ktls = matches!(&conn_cancel.io, IoStream::Tls(tls) if tls.is_ktls_offloaded());
     let mut cancel_stream =
       FramedStream::<_, TagLen>::with_pool(conn_cancel.io, cfg, Rc::clone(&conn_cancel.pool));
     let _ = tls_half_rx.await;
@@ -250,10 +251,17 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
       .await
       .map_err(io::Error::other)?;
     let flush_res = cancel_stream.flush().await;
-    assert!(
-      matches!(flush_res, Err(Error::Io(_))),
-      "dropping in-flight TLS read must abort TLS flush, got {flush_res:?}"
-    );
+    if ktls {
+      assert!(
+        flush_res.is_ok(),
+        "kTLS decouples kernel rx/tx on read cancel, got {flush_res:?}"
+      );
+    } else {
+      assert!(
+        matches!(flush_res, Err(Error::Io(_))),
+        "dropping in-flight userspace TLS read must abort TLS flush, got {flush_res:?}"
+      );
+    }
     Ok::<(), io::Error>(())
   };
 

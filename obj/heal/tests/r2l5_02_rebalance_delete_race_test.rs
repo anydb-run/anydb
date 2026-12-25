@@ -12,8 +12,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
-  ConditionalDeleteStore, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
-  RebalanceCheckpoint, StoreLocatorSwitch, SwitchCommit,
+  HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg, RebalanceCheckpoint, StoreLocatorSwitch,
+  SwitchCommit,
 };
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
@@ -95,49 +95,6 @@ impl ObjStore for RaceSrc {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
-  }
-}
-
-#[derive(Clone)]
-struct VersionCheckedTestAdapter(RaceSrc);
-
-impl ObjStore for VersionCheckedTestAdapter {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.0.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.0.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.0.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.0.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected_version).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.0.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.0.fence_epoch(scope, epoch).await
-  }
-}
-
-impl ConditionalDeleteStore for VersionCheckedTestAdapter {
-  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected.version).await
   }
 }
 
@@ -226,7 +183,7 @@ async fn r2l5_02_resumable_pause_after_switch_commit_preserves_foreground_v2_wri
     .await
     .unwrap();
 
-  let src_reb = VersionCheckedTestAdapter(src.clone());
+  let src_reb = src.clone();
   let dst_reb = dst.clone();
   let sw_reb = sw.clone();
   let reb_task = spawn_local(async move {

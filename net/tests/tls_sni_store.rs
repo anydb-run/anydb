@@ -9,7 +9,7 @@ use std::{
 
 use anydb_net::{Error, NetListener, TlsAcceptorSlot};
 use hio::{
-  cert::{CertLoader, CertScope, CertStoreCfg},
+  cert::{CertChain, CertLoader, CertScope, CertStoreCfg, PrivateKey},
   current_net_core,
   tcp::TcpStream,
   tls::TlsConnector,
@@ -353,20 +353,28 @@ async fn default_source_answers_a_hostless_or_unknown_request() -> Result<(), Er
   table.set_default(mat.source());
   // A client that sends no SNI extension must reach the default certificate
   // instead of being rejected before the fallback runs.
-  assert!(
-    matches!(
-      table.load(None).await?,
-      Some(TlsSource::Der { ref cert, ref key }) if cert == &mat.cert_der && key == &mat.key_der
-    ),
-    "a host-less request must fall back to the default certificate"
-  );
-  assert!(
-    matches!(
-      table.load(Some("unknown.org.local")).await?,
-      Some(TlsSource::Der { ref cert, ref key }) if cert == &mat.cert_der && key == &mat.key_der
-    ),
-    "an unknown host must fall back to the default certificate"
-  );
+  for (host, ctx) in [
+    (None, "host-less request"),
+    (Some("unknown.org.local"), "unknown host"),
+  ] {
+    let Some(bundle) = table.load(host).await? else {
+      panic!("{ctx} must fall back to the default certificate");
+    };
+    assert_eq!(bundle.scope, Some(CertScope::Default), "{ctx}");
+    match bundle.chain {
+      CertChain::SharedDer(chain) => {
+        assert_eq!(chain.len(), 1, "{ctx} chain length");
+        assert_eq!(chain[0].as_ref(), mat.cert_der.as_slice(), "{ctx} cert");
+      }
+      other => panic!("{ctx} expected SharedDer chain, got {other:?}"),
+    }
+    match bundle.key {
+      PrivateKey::SharedDer(key) => {
+        assert_eq!(key.as_ref(), mat.key_der.as_slice(), "{ctx} key");
+      }
+      other => panic!("{ctx} expected SharedDer key, got {other:?}"),
+    }
+  }
   Ok(())
 }
 

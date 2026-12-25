@@ -35,8 +35,9 @@ enum DupCheck {
 
 /// Bounded FIFO deduplication window dropping only provably safe duplicate messages.
 ///
-/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, and `Heartbeat` are never semantically
-/// dropped because retransmissions are required for liveness after reconnect or reboot.
+/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, `Heartbeat`, and `HigherSlotReject` are never
+/// semantically dropped because retransmissions or slot rejections are required for liveness
+/// and reconfiguration convergence.
 pub(crate) struct EnvelopeDedup {
   cap: usize,
   set: HashSet<DedupKey>,
@@ -82,7 +83,8 @@ impl EnvelopeDedup {
       Msg::RecordReq { .. }
       | Msg::CatchUpReq { .. }
       | Msg::CatchUpReply { .. }
-      | Msg::Heartbeat { .. } => DupCheck::Never,
+      | Msg::Heartbeat { .. }
+      | Msg::HigherSlotReject { .. } => DupCheck::Never,
     }
   }
 

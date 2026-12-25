@@ -423,18 +423,13 @@ async fn send_topo_mutation_to_seeds<Req: icode::Encode>(
 }
 
 #[cfg(feature = "role-kv")]
-pub async fn announce_to_seeds(
-  seed_addr_li: &[SocketAddr],
-  core_idx: usize,
-  req: &TopoAnnounceReq,
-  stop: &Shutdown,
-) -> Result<(u32, TopoSnapshot)> {
+fn encode_announce_wire(req: &TopoAnnounceReq) -> WireAnnounceReq {
   let raw_grant_li: Vec<(u64, u64, u64)> = req
     .shard_li
     .iter()
     .map(|g| (g.shard_id, g.owner, g.epoch))
     .collect();
-  let wire_req: WireAnnounceReq = (
+  (
     req.node_id,
     req.incarnation,
     req.locality.to_raw_parts(),
@@ -443,7 +438,17 @@ pub async fn announce_to_seeds(
     req.ready_role_bits,
     req.active,
     raw_grant_li,
-  );
+  )
+}
+
+#[cfg(feature = "role-kv")]
+pub async fn announce_to_seeds(
+  seed_addr_li: &[SocketAddr],
+  core_idx: usize,
+  req: &TopoAnnounceReq,
+  stop: &Shutdown,
+) -> Result<(u32, TopoSnapshot)> {
+  let wire_req = encode_announce_wire(req);
   let (mut cache, mut retry) = (
     SeedConnCache::new(),
     SeedRetry::new(Duration::from_secs(20)),
@@ -466,6 +471,30 @@ pub async fn announce_to_seeds(
       return Ok(res);
     }
   }
+}
+
+/// Sends one bounded non-active drain announcement to seeds on graceful shutdown.
+#[cfg(feature = "role-kv")]
+pub(in crate::server) async fn announce_drain_to_seeds(
+  cache: &mut SeedConnCache,
+  seed_addr_li: &[SocketAddr],
+  core_idx: usize,
+  req: &TopoAnnounceReq,
+) -> Result<(u32, TopoSnapshot)> {
+  let wire_req = encode_announce_wire(req);
+  send_topo_mutation_to_seeds(
+    cache,
+    seed_addr_li,
+    core_idx,
+    &wire_req,
+    (
+      M_TOPO_ANNOUNCE,
+      "drain_announce",
+      Duration::from_millis(250),
+      Duration::from_millis(400),
+    ),
+  )
+  .await
 }
 
 /// Submits an authoritative shard grant or clear through Witness consensus using a persistent [`SeedConnCache`] (`IF143`).

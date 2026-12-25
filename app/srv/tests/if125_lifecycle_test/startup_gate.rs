@@ -5,7 +5,7 @@ use std::env;
 use std::error;
 use std::{
   fs,
-  io::{BufRead, BufReader, Error as IoError, Read, Write},
+  io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write},
   net::{Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
   path::{Path, PathBuf},
@@ -160,7 +160,7 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   for _ in 0..8 {
     let err = TcpStream::connect(s3_listen_ref)
       .expect_err("S3 gateway listener must stay closed prior to boot_gate Init");
-    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     thread_sleep(Duration::from_millis(25));
   }
   let s3_stop_start = Instant::now();
@@ -233,7 +233,7 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   assert!(saw_pre_init_503, "admin must report 503 prior to Init");
   let err =
     TcpStream::connect(s3_addr2).expect_err("S3 gateway listener must stay closed prior to Init");
-  assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+  assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
   send_uds_init(&sock);
 
@@ -445,7 +445,7 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     assert_eq!(status_li, ["awaiting-init"]);
     let err =
       TcpStream::connect(s3_addr).expect_err("S3 listener must stay closed prior to admin UDS init");
-    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
     send_uds_init(&sock);
 

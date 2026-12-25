@@ -23,7 +23,7 @@ use hio_dns::{
 use hio_exec::timeout;
 use hio_net::NetCore;
 use hio_tcp::{TcpSock, TcpStream};
-use hio_trait::{Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver};
+use hio_trait::{AsKtlsFd, Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver};
 use ihash::{HashMap, HashMapExt};
 use mail_auth_core::DkimSigner;
 use rustls::ClientConfig;
@@ -50,7 +50,10 @@ struct MxTarget {
 }
 
 /// Per-core `!Send` outbound SMTP client with bounded connection pooling.
-pub struct SmtpClient<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> {
+pub struct SmtpClient<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi>
+where
+  D::Sock: AsKtlsFd,
+{
   core: NetCore<D>,
   cfg: SmtpClientCfg,
   outbound: O,
@@ -60,7 +63,10 @@ pub struct SmtpClient<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> {
   rng_state: Cell<u64>,
 }
 
-impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
+impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O>
+where
+  D::Sock: AsKtlsFd,
+{
   /// Creates an outbound client with an explicit rustls [`ClientConfig`].
   pub fn new(
     core: NetCore<D>,

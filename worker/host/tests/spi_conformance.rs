@@ -98,7 +98,7 @@ async fn obj_host_adapter_passes_spi_conformance() {
   let noop_err = verify_obj_host_allow(&NoopObjHost)
     .await
     .expect_err("NoopObjHost must fail allow conformance");
-  assert!(noop_err.contains("allow-mode ObjHost::put failed"));
+  assert!(noop_err.contains("allow-mode obj put failed"));
   assert_eq!(verify_fetch_host_reject(&NoopWorkerHost).await, Ok(()));
 }
 

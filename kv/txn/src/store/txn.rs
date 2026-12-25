@@ -13,12 +13,17 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
 use super::{
-  LsmKvStore, NamespaceUsageDelta, check_deadline, intent::join_concurrent, lock_mgr::LockReq,
+  LsmKvStore, NamespaceUsageDelta, check_deadline, cold_stack, intent::join_concurrent,
+  lock_mgr::LockReq,
 };
-use crate::participant::{
-  IntentReadAction, PrepareItem, PrepareReq, SingleCommitSpec, TxnStatus, check_intent_for_read,
-  participant_abort_with_gate, participant_commit_with_gate, participant_prepare_with_gate,
-  participant_status,
+use crate::{
+  participant::{
+    IntentReadAction, PrepareItem, PrepareReq, SingleCommitSpec, TxnStatus, check_intent_for_read,
+    participant_prepare_with_gate,
+  },
+  participant_resolve::{
+    participant_abort_with_gate, participant_commit_with_gate, participant_status,
+  },
 };
 
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
@@ -523,7 +528,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
         WriteOp::Delete => None,
       });
     }
-    self.store.get_at(key, self.start_ts).await
+    cold_stack(self.store.get_at(key, self.start_ts)).await
   }
 
   async fn batch_get(
@@ -558,10 +563,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     check_deadline(deadline)?;
-    self
-      .store
-      .scan_pairs_with_overlay(range, self.start_ts, Some(&self.buf))
-      .await
+    cold_stack(
+      self
+        .store
+        .scan_pairs_with_overlay(range, self.start_ts, Some(&self.buf)),
+    )
+    .await
   }
 
   async fn scan_into(
@@ -572,10 +579,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   ) -> KvResult<ScanStatus> {
     out.clear();
     check_deadline(deadline)?;
-    self
-      .store
-      .scan_batch_with_overlay(range, self.start_ts, Some(&self.buf), out)
-      .await
+    cold_stack(
+      self
+        .store
+        .scan_batch_with_overlay(range, self.start_ts, Some(&self.buf), out),
+    )
+    .await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -654,7 +663,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    self.commit_inner(fence_li, deadline).await
+    cold_stack(self.commit_inner(fence_li, deadline)).await
   }
 
   async fn rollback(mut self) -> KvResult<()> {

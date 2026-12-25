@@ -162,6 +162,10 @@ pub struct WitnessRelayMesh {
   pub(super) stopped_tx_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>,
   #[cfg(feature = "role-consensus")]
   pub(super) stopped_rx: MAsyncRx<mpmc::Null>,
+  #[cfg(feature = "role-kv")]
+  pub(super) kv_reg_tx: MAsyncTx<mpmc::Ring<MAsyncRx<mpmc::Null>>>,
+  #[cfg(feature = "role-consensus")]
+  pub(super) kv_reg_rx: MAsyncRx<mpmc::Ring<MAsyncRx<mpmc::Null>>>,
 }
 
 impl WitnessRelayMesh {
@@ -183,6 +187,12 @@ impl WitnessRelayMesh {
       }
       (slot_rx, srx)
     };
+    #[cfg(all(feature = "role-consensus", feature = "role-kv"))]
+    let (kv_reg_tx, kv_reg_rx) = mpmc::bounded_async(cores.saturating_mul(2).max(16));
+    #[cfg(all(feature = "role-kv", not(feature = "role-consensus")))]
+    let (kv_reg_tx, _) = mpmc::bounded_async(cores.saturating_mul(2).max(16));
+    #[cfg(all(feature = "role-consensus", not(feature = "role-kv")))]
+    let (_, kv_reg_rx) = mpmc::bounded_async(cores.saturating_mul(2).max(16));
     Self {
       #[cfg(feature = "role-consensus")]
       topo_req_tx,
@@ -199,6 +209,18 @@ impl WitnessRelayMesh {
       stopped_tx_slot,
       #[cfg(feature = "role-consensus")]
       stopped_rx,
+      #[cfg(feature = "role-kv")]
+      kv_reg_tx,
+      #[cfg(feature = "role-consensus")]
+      kv_reg_rx,
+    }
+  }
+
+  /// Registers a per-core KV lease loop completion handle so local witness shutdown waits for lease revocation.
+  #[cfg(feature = "role-kv")]
+  pub(in crate::server) fn register_kv_lease_loop(&self, done_rx: MAsyncRx<mpmc::Null>) {
+    if self.kv_reg_tx.try_send(done_rx).is_err() {
+      log::debug!("witness relay kv lease registration channel full or closed");
     }
   }
 

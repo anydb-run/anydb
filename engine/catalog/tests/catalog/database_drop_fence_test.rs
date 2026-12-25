@@ -502,7 +502,7 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
         .get_database(org_id, db_id, budget)
         .await?
         .map(|meta| (meta.db_id, meta.name)),
-      Some((db_id, "app".to_owned())),
+      Some((db_id, "app".into())),
       "recreated database row must survive the tail of the previous delete"
     );
     assert_eq!(
@@ -577,7 +577,7 @@ fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
         .get_database(org_id, db_id, budget)
         .await?
         .map(|meta| (meta.db_id, meta.name)),
-      Some((db_id, "app".to_owned())),
+      Some((db_id, "app".into())),
       "the concurrently registered database row must survive"
     );
     assert_eq!(

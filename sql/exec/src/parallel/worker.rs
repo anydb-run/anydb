@@ -2,17 +2,14 @@
 
 use core::{
   cell::{Cell, RefCell},
-  future::{Future, poll_fn},
   pin::pin,
-  result::Result as CoreResult,
-  task::Poll,
 };
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
-use hio::{Either, JoinHandle, spawn_local};
-use hio_chan::{LocalTx, Mux, RecvErr, SendErr, TrySendErr, spsc};
+use hio::{Either, JoinHandle, select, spawn_local};
+use hio_chan::{LocalTx, Mux, TrySendErr, spsc};
 use hio_sync::Notify;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use crate::parallel::{
   agg_worker::run_agg_job,
@@ -23,36 +20,85 @@ use crate::parallel::{
 /// Same-core bounded job mailbox sender owned by the worker dispatcher.
 type LocalJobTx = LocalTx<spsc::Ring<ParallelJob>>;
 
-/// One spawned per-job task tracked by the worker dispatcher.
+struct JobOverflow {
+  queue: RefCell<VecDeque<ParallelJob>>,
+  space_wake: Notify,
+  closed: Cell<bool>,
+}
+
+/// One spawned per-job task and optional overflow forwarder tracked by the worker dispatcher.
 struct JobRoute {
-  tx: LocalJobTx,
+  tx: Rc<RefCell<Option<LocalJobTx>>>,
+  overflow: Rc<JobOverflow>,
   handle: JoinHandle<()>,
+  deliver_handle: Option<JoinHandle<()>>,
 }
 
 struct JobDoneGuard {
   job_id: u64,
+  overflow: Rc<JobOverflow>,
   done_li: Rc<RefCell<Vec<u64>>>,
   done_notify: Rc<Notify>,
 }
 
 impl Drop for JobDoneGuard {
   fn drop(&mut self) {
+    self.overflow.closed.set(true);
+    self.overflow.queue.borrow_mut().clear();
+    self.overflow.space_wake.notify_one();
     self.done_li.borrow_mut().push(self.job_id);
-    self.done_notify.notify_waiter_li();
+    self.done_notify.notify_one();
+  }
+}
+
+fn teardown_route(route: JobRoute) {
+  route.overflow.closed.set(true);
+  route.overflow.queue.borrow_mut().clear();
+  route.overflow.space_wake.notify_one();
+  if let Some(deliver) = route.deliver_handle {
+    deliver.cancel();
+  }
+  route.handle.cancel();
+}
+
+async fn run_job_forwarder(tx_slot: Rc<RefCell<Option<LocalJobTx>>>, overflow: Rc<JobOverflow>) {
+  let Some(mut tx) = tx_slot.borrow_mut().take() else {
+    return;
+  };
+  loop {
+    let next = overflow.queue.borrow_mut().pop_front();
+    if let Some(job) = next {
+      overflow.space_wake.notify_one();
+      if tx.send(job).await.is_err() {
+        overflow.closed.set(true);
+        overflow.queue.borrow_mut().clear();
+        overflow.space_wake.notify_one();
+        return;
+      }
+      continue;
+    }
+    // Hand `tx` back once all staged messages drained so the fast path avoids spawning.
+    if overflow.queue.borrow().is_empty() {
+      *tx_slot.borrow_mut() = Some(tx);
+      return;
+    }
   }
 }
 
 struct WorkerState {
   worker_idx: usize,
   routes: HashMap<u64, JobRoute>,
+  dying: HashSet<u64>,
   route_cnt: Rc<Cell<usize>>,
   done_li: Rc<RefCell<Vec<u64>>>,
   done_notify: Rc<Notify>,
 }
 
 impl WorkerState {
-  fn sync_route_cnt(&self, extra: usize) {
-    self.route_cnt.set(self.routes.len().saturating_add(extra));
+  fn sync_route_cnt(&self) {
+    self
+      .route_cnt
+      .set(self.routes.len().saturating_add(self.dying.len()));
   }
 
   fn drain_done(&mut self) {
@@ -60,17 +106,22 @@ impl WorkerState {
     if done_li.is_empty() {
       return;
     }
-    for job_id in done_li.drain(..) {
-      self.routes.remove(&job_id);
-    }
+    let finished: Vec<u64> = done_li.drain(..).collect();
     drop(done_li);
-    self.sync_route_cnt(0);
+    for job_id in finished {
+      self.dying.remove(&job_id);
+      if let Some(route) = self.routes.remove(&job_id) {
+        teardown_route(route);
+      }
+    }
+    self.sync_route_cnt();
   }
 
   fn cancel_route(&mut self, job_id: u64) {
     if let Some(route) = self.routes.remove(&job_id) {
-      route.handle.cancel();
-      self.sync_route_cnt(0);
+      self.dying.insert(job_id);
+      teardown_route(route);
+      self.sync_route_cnt();
     }
   }
 
@@ -82,8 +133,14 @@ impl WorkerState {
     rx: LocalJobRx,
     tx: LocalJobTx,
   ) {
+    let overflow = Rc::new(JobOverflow {
+      queue: RefCell::new(VecDeque::new()),
+      space_wake: Notify::new(),
+      closed: Cell::new(false),
+    });
     let guard = JobDoneGuard {
       job_id,
+      overflow: Rc::clone(&overflow),
       done_li: Rc::clone(&self.done_li),
       done_notify: Rc::clone(&self.done_notify),
     };
@@ -99,21 +156,30 @@ impl WorkerState {
         run_agg_job(worker_idx, rx, init).await;
       })
     };
-    self.routes.insert(job_id, JobRoute { tx, handle });
-    self.sync_route_cnt(0);
+    self.routes.insert(
+      job_id,
+      JobRoute {
+        tx: Rc::new(RefCell::new(Some(tx))),
+        overflow,
+        handle,
+        deliver_handle: None,
+      },
+    );
+    self.sync_route_cnt();
   }
 }
 
 /// Runs the non-blocking worker dispatcher until its queues close.
 ///
-/// Each job gets a bounded local ring (`PARALLEL_QUEUE_CAP`). When a blocked job
-/// saturates its local ring, delivery awaits local capacity while continuing to
-/// process cancellations, pushing real backpressure back to slow coordinators.
+/// Each job gets a bounded local ring (`PARALLEL_QUEUE_CAP`). Overflowed jobs
+/// hand off through a bounded per-job forwarder so blocked jobs never stall
+/// `Finish` or `Cancel` delivery for sibling jobs on the same worker core.
 pub(crate) async fn run_worker(mut worker: ParallelWorker) {
   let route_cnt = Rc::clone(&worker.route_cnt);
   let mut state = WorkerState {
     worker_idx: worker.worker_idx,
     routes: HashMap::default(),
+    dying: HashSet::default(),
     route_cnt,
     done_li: Rc::new(RefCell::new(Vec::new())),
     done_notify: Rc::new(Notify::new()),
@@ -125,8 +191,8 @@ pub(crate) async fn run_worker(mut worker: ParallelWorker) {
     }
     let event = {
       let ParallelWorker { rx, cancel_rx, .. } = &mut worker;
-      hio::select(
-        hio::select(rx.recv_async(), cancel_rx.recv_async()),
+      select(
+        select(rx.recv_async(), cancel_rx.recv_async()),
         state.done_notify.notified(),
       )
       .await
@@ -144,14 +210,46 @@ pub(crate) async fn run_worker(mut worker: ParallelWorker) {
     }
   }
   for (_, route) in state.routes.drain() {
-    route.handle.cancel();
+    teardown_route(route);
   }
-  state.sync_route_cnt(0);
+  state.dying.clear();
+  state.sync_route_cnt();
 }
 
-enum DeliverStep {
-  Sent(CoreResult<(), SendErr<ParallelJob>>),
-  Cancel(CoreResult<u64, RecvErr>),
+/// Waits for a bounded per-job overflow slot while keeping `cancel_rx` armed across polls.
+async fn wait_overflow_slot(
+  state: &mut WorkerState,
+  cancel_rx: &mut Mux<spsc::Ring<u64>>,
+  job_id: u64,
+  overflow: Rc<JobOverflow>,
+  pending_job: ParallelJob,
+) -> bool {
+  'rearm: loop {
+    let mut cancel_fut = pin!(cancel_rx.recv_async());
+    loop {
+      state.drain_done();
+      if overflow.closed.get() || !state.routes.contains_key(&job_id) {
+        state.cancel_route(job_id);
+        return true;
+      }
+      if overflow.queue.borrow().len() < PARALLEL_QUEUE_CAP {
+        overflow.queue.borrow_mut().push_back(pending_job);
+        return true;
+      }
+      let mut wait_fut = pin!(overflow.space_wake.notified());
+      match select(&mut wait_fut, &mut cancel_fut).await {
+        Either::Left(()) => {}
+        Either::Right(Ok(cancel_id)) => {
+          state.cancel_route(cancel_id);
+          if cancel_id == job_id {
+            return true;
+          }
+          continue 'rearm;
+        }
+        Either::Right(Err(_)) => return false,
+      }
+    }
+  }
 }
 
 /// Routes one worker message to a fresh or existing bounded job mailbox.
@@ -175,73 +273,49 @@ async fn dispatch_worker_job(
       true
     }
     job => {
-      let Some(mut route) = state.routes.remove(&job_id) else {
+      let (overflow, tx_slot) = {
+        let Some(route) = state.routes.get(&job_id) else {
+          return true;
+        };
+        (Rc::clone(&route.overflow), Rc::clone(&route.tx))
+      };
+      if overflow.closed.get() {
+        state.cancel_route(job_id);
+        return true;
+      }
+      let mut pending_slot = Some(job);
+      let mut closed = false;
+      if overflow.queue.borrow().is_empty()
+        && let Some(tx) = tx_slot.borrow().as_ref()
+        && let Some(job) = pending_slot.take()
+      {
+        match tx.try_send(job) {
+          Ok(()) => return true,
+          Err(TrySendErr::Closed(_)) => closed = true,
+          Err(TrySendErr::Full(job)) => pending_slot = Some(job),
+        }
+      }
+      if closed {
+        state.cancel_route(job_id);
+        return true;
+      }
+
+      if overflow.queue.borrow().len() < PARALLEL_QUEUE_CAP
+        && let Some(pending_job) = pending_slot.take()
+      {
+        overflow.queue.borrow_mut().push_back(pending_job);
+      }
+      let has_tx = tx_slot.borrow().is_some();
+      if has_tx && let Some(route) = state.routes.get_mut(&job_id) {
+        route.deliver_handle = Some(spawn_local(run_job_forwarder(
+          tx_slot,
+          Rc::clone(&overflow),
+        )));
+      }
+      let Some(pending_job) = pending_slot else {
         return true;
       };
-      let pending_job = match route.tx.try_send(job) {
-        Ok(()) => {
-          state.routes.insert(job_id, route);
-          return true;
-        }
-        Err(TrySendErr::Closed(_)) => {
-          route.handle.cancel();
-          state.sync_route_cnt(0);
-          return true;
-        }
-        Err(TrySendErr::Full(pending_job)) => pending_job,
-      };
-      state.sync_route_cnt(1);
-      enum DeliverOutcome {
-        Sent,
-        Closed,
-        CancelSelf,
-        CancelRxClosed,
-      }
-      let outcome = {
-        let mut send_fut = pin!(route.tx.send(pending_job));
-        loop {
-          let step = poll_fn(|cx| {
-            if let Poll::Ready(res) = send_fut.as_mut().poll(cx) {
-              return Poll::Ready(DeliverStep::Sent(res));
-            }
-            let mut cancel_fut = pin!(cancel_rx.recv_async());
-            if let Poll::Ready(res) = cancel_fut.as_mut().poll(cx) {
-              return Poll::Ready(DeliverStep::Cancel(res));
-            }
-            Poll::Pending
-          })
-          .await;
-          match step {
-            DeliverStep::Sent(Ok(())) => break DeliverOutcome::Sent,
-            DeliverStep::Sent(Err(_)) => break DeliverOutcome::Closed,
-            DeliverStep::Cancel(Ok(cancel_id)) => {
-              if cancel_id == job_id {
-                break DeliverOutcome::CancelSelf;
-              }
-              state.cancel_route(cancel_id);
-              state.sync_route_cnt(1);
-            }
-            DeliverStep::Cancel(Err(_)) => break DeliverOutcome::CancelRxClosed,
-          }
-        }
-      };
-      match outcome {
-        DeliverOutcome::Sent => {
-          state.routes.insert(job_id, route);
-          state.sync_route_cnt(0);
-          true
-        }
-        DeliverOutcome::Closed | DeliverOutcome::CancelSelf => {
-          route.handle.cancel();
-          state.sync_route_cnt(0);
-          true
-        }
-        DeliverOutcome::CancelRxClosed => {
-          state.routes.insert(job_id, route);
-          state.sync_route_cnt(0);
-          false
-        }
-      }
+      wait_overflow_slot(state, cancel_rx, job_id, overflow, pending_job).await
     }
   }
 }

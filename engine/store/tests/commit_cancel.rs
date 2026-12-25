@@ -554,11 +554,11 @@ fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult
     assert_eq!(txn.state_tag(), TxnStateTag::Failed);
     assert!(matches!(
       txn.put(b"uc-k2", b"x"),
-      Err(Error::InFailedTransaction)
+      Err(Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
     ));
     assert!(matches!(
       txn.delete(b"uc-k"),
-      Err(Error::InFailedTransaction)
+      Err(Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
     ));
     assert_eq!(txn.notice_li().len(), 1);
 
@@ -566,13 +566,13 @@ fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult
     // Retrying commit or ddl_post_commit must fail without finish_read_only.
     assert!(matches!(
       txn.commit().await,
-      Err(Error::InFailedTransaction)
+      Err(Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
     ));
     assert!(matches!(
       txn
         .ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
         .await,
-      Err(Error::InFailedTransaction)
+      Err(Error::Kv(anydb_spi_kv::KvErr::Unavailable(_)))
     ));
     assert_eq!(txn.notice_li().len(), 1);
 

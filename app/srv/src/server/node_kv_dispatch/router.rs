@@ -20,7 +20,7 @@ use super::{
   super::{
     bootstrap::ListenerHandle,
     node::plain_cfg,
-    node_kv::{AcquireErr, CoreLeaseCmd, KvNodeMesh, kv_service_peer_addr},
+    node_kv::{AcquireErr, CoreLeaseCmd, DEFAULT_LEASE_TTL_MS, KvNodeMesh, kv_service_peer_addr},
     node_topo::{NodePeerRpcHandler, NodeShardCtrlCmd},
     sched::BACKGROUND_GROUP,
   },
@@ -30,8 +30,9 @@ use super::{
 use crate::error::{Error, Result};
 
 const TAKEOVER_MAX_WORKERS: usize = 4;
-const TAKEOVER_BUDGET: Duration = Duration::from_secs(12);
+const TAKEOVER_BUDGET: Duration = Duration::from_millis(DEFAULT_LEASE_TTL_MS + 5_000);
 const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const TAKEOVER_DOWN_OWNER_BACKOFF: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct TakeoverPool {
@@ -126,7 +127,27 @@ async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shut
     }
     match select(stop.wait(), timeout_at(deadline, rrx.recv())).await {
       Either::Right(Ok(Ok(Ok(_)))) => break,
-      Either::Right(Ok(Ok(Err(AcquireErr::HeldByPeer { .. })))) => break,
+      Either::Right(Ok(Ok(Err(AcquireErr::HeldByPeer { owner, .. })))) => {
+        let Ok((_, _, snap)) = mesh.topo.build_snapshot().await else {
+          break;
+        };
+        let owner_down = snap
+          .member_li
+          .iter()
+          .any(|m| m.id == NodeId(owner) && m.state == MemberState::Down);
+        if !owner_down {
+          break;
+        }
+        let rem = deadline_at.saturating_duration_since(Instant::now());
+        if rem.is_zero()
+          || matches!(
+            select(stop.wait(), sleep(TAKEOVER_DOWN_OWNER_BACKOFF.min(rem))).await,
+            Either::Left(())
+          )
+        {
+          break;
+        }
+      }
       Either::Right(Ok(Ok(Err(err)))) if !retried && err.is_retryable_when_owner(true) => {
         retried = true;
         let rem = deadline_at.saturating_duration_since(Instant::now());

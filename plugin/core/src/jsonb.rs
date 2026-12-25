@@ -117,12 +117,6 @@ pub fn try_jsonb_to_string(doc: JsonbRef<'_>) -> PluginResult<String> {
   Ok(out)
 }
 
-/// Formats a binary [`JsonbRef`] back into canonical JSON text (returning empty string on malformed input).
-#[must_use]
-pub fn jsonb_to_string(doc: JsonbRef<'_>) -> String {
-  try_jsonb_to_string(doc).unwrap_or_default()
-}
-
 enum JsonVal {
   Null,
   Bool(bool),

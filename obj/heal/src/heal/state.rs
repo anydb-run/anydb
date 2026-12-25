@@ -1,0 +1,391 @@
+//! Persistent resume state and isolated staging storage helpers for windowed EC healing.
+
+use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use crc32c_simd::crc32c;
+use icode::{Decode, Encode};
+
+use crate::{
+  error::{HealErr, HealResult},
+  heal::obj_err,
+};
+
+const STATE_MAGIC: [u8; 4] = *b"HLP1";
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawStagePart {
+  pub(crate) target_idx: usize,
+  pub(crate) off: u64,
+  pub(crate) len: u64,
+  pub(crate) host_idx: usize,
+  pub(crate) key: ObjKey,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedPart {
+  pub(crate) off: u64,
+  pub(crate) len: u64,
+  pub(crate) host_idx: usize,
+  pub(crate) key: ObjKey,
+}
+
+pub(crate) type DriveKeyPair = (usize, ObjKey);
+pub(crate) type StagedTargetList = Vec<(Vec<StagedPart>, u64)>;
+pub(crate) type StagedPartition = (StagedTargetList, Vec<DriveKeyPair>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct DriveProbe {
+  pub(crate) raw_parts: Vec<RawStagePart>,
+  pub(crate) orphan_keys: Vec<DriveKeyPair>,
+  pub(crate) state_keys: Vec<DriveKeyPair>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HealResumeState {
+  pub(crate) scan_off: u64,
+  pub(crate) bad_mask: Vec<bool>,
+}
+
+#[derive(Encode, Decode)]
+struct WireResumeState {
+  magic: [u8; 4],
+  scan_off: u64,
+  bad_mask: Vec<u8>,
+  crc: u32,
+}
+
+fn state_crc(scan_off: u64, bad_mask: &[u8]) -> u32 {
+  let mut buf = Vec::with_capacity(8 + bad_mask.len());
+  buf.extend_from_slice(&scan_off.to_le_bytes());
+  buf.extend_from_slice(bad_mask);
+  crc32c(&buf)
+}
+
+impl HealResumeState {
+  fn encode(&self) -> Vec<u8> {
+    let bad_u8: Vec<u8> = self.bad_mask.iter().map(|&b| u8::from(b)).collect();
+    let crc = state_crc(self.scan_off, &bad_u8);
+    icode::encode(&WireResumeState {
+      magic: STATE_MAGIC,
+      scan_off: self.scan_off,
+      bad_mask: bad_u8,
+      crc,
+    })
+  }
+
+  fn decode(raw: &[u8], total: usize) -> Option<Self> {
+    let wire: WireResumeState = icode::decode(raw).ok()?;
+    if wire.magic != STATE_MAGIC || wire.bad_mask.len() != total {
+      return None;
+    }
+    if state_crc(wire.scan_off, &wire.bad_mask) != wire.crc {
+      return None;
+    }
+    Some(Self {
+      scan_off: wire.scan_off,
+      bad_mask: wire.bad_mask.into_iter().map(|b| b != 0).collect(),
+    })
+  }
+}
+
+pub(crate) fn gen_stage_prefix(generation: u64) -> String {
+  format!("sys/heal/stage/{generation:016x}/")
+}
+
+pub(crate) fn stage_key(
+  generation: u64,
+  target_idx: usize,
+  shard_key: &ObjKey,
+  off: u64,
+) -> HealResult<ObjKey> {
+  ObjKey::parse(&format!(
+    "sys/heal/stage/{generation:016x}/{target_idx}/{}/{off:016x}",
+    shard_key.as_str()
+  ))
+  .map_err(obj_err)
+}
+
+fn state_key(generation: u64, key0: &ObjKey) -> HealResult<ObjKey> {
+  ObjKey::parse(&format!(
+    "sys/heal/stage/{generation:016x}/state/{}",
+    key0.as_str()
+  ))
+  .map_err(obj_err)
+}
+
+pub(crate) async fn list_drive_stage<S: ObjStore>(
+  drive: &S,
+  drive_idx: usize,
+  generation: u64,
+  shard_key_li: &[ObjKey],
+  drive_bad: bool,
+) -> HealResult<DriveProbe> {
+  let gen_prefix = gen_stage_prefix(generation);
+  let prefix: Box<str> = gen_prefix.as_str().into();
+  let (mut cursor, mut probe) = (
+    None,
+    DriveProbe {
+      raw_parts: Vec::new(),
+      orphan_keys: Vec::new(),
+      state_keys: Vec::new(),
+    },
+  );
+  loop {
+    let req = ListPageReq {
+      prefix: prefix.clone(),
+      start_after: cursor,
+      limit: 256,
+    };
+    let page = match drive.list_page(&req).await {
+      Ok(p) => p,
+      Err(ObjErr::NotFound | ObjErr::Corrupt { .. }) if drive_bad => return Ok(probe),
+      Err(err) => return Err(obj_err(err)),
+    };
+    for m in page.item_li {
+      let Some(rel) = m.key.as_str().strip_prefix(&gen_prefix) else {
+        continue;
+      };
+      if let Some(state_rest) = rel.strip_prefix("state/") {
+        if state_rest == shard_key_li[0].as_str() {
+          probe.state_keys.push((drive_idx, m.key));
+        }
+        continue;
+      }
+      let Some((target_str, rest)) = rel.split_once('/') else {
+        continue;
+      };
+      let Ok(target_idx) = target_str.parse::<usize>() else {
+        continue;
+      };
+      if target_idx >= shard_key_li.len() {
+        continue;
+      }
+      let Some((obj_part, off_hex)) = rest.rsplit_once('/') else {
+        continue;
+      };
+      if obj_part != shard_key_li[target_idx].as_str() {
+        continue;
+      }
+      if let Ok(off) = u64::from_str_radix(off_hex, 16)
+        && m.size_byte > 0
+      {
+        probe.raw_parts.push(RawStagePart {
+          target_idx,
+          off,
+          len: m.size_byte,
+          host_idx: drive_idx,
+          key: m.key,
+        });
+      } else {
+        probe.orphan_keys.push((drive_idx, m.key));
+      }
+    }
+    if !page.truncated || page.next_cursor.is_none() {
+      break;
+    }
+    cursor = page.next_cursor;
+  }
+  Ok(probe)
+}
+
+pub(crate) async fn load_resume_state<S: ObjStore>(
+  drive_li: &[S],
+  state_keys: &[(usize, ObjKey)],
+  bad: &mut [bool],
+) -> HealResult<u64> {
+  let mut max_scan_off = 0_u64;
+  for (host_idx, key) in state_keys {
+    match drive_li[*host_idx].get(key).await {
+      Ok(obj) => {
+        if let Some(st) = HealResumeState::decode(&obj.data, bad.len()) {
+          max_scan_off = max_scan_off.max(st.scan_off);
+          for (dst, &src) in bad.iter_mut().zip(&st.bad_mask) {
+            *dst |= src;
+          }
+        }
+      }
+      Err(ObjErr::NotFound | ObjErr::Corrupt { .. }) => {}
+      Err(err) => return Err(obj_err(err)),
+    }
+  }
+  Ok(max_scan_off)
+}
+
+pub(crate) async fn persist_resume_state<S: ObjStore>(
+  drive_li: &[S],
+  generation: u64,
+  key0: &ObjKey,
+  scan_off: u64,
+  bad_mask: &[bool],
+) -> HealResult<()> {
+  let skey = state_key(generation, key0)?;
+  let payload = HealResumeState {
+    scan_off,
+    bad_mask: bad_mask.to_vec(),
+  }
+  .encode();
+  let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
+  let mut saved = 0_usize;
+  let mut last_err: Option<HealErr> = None;
+  for (idx, drive) in drive_li.iter().enumerate() {
+    if bad_mask[idx] {
+      continue;
+    }
+    match drive.put(&skey, &payload, cond.clone()).await {
+      Ok(_) => {
+        saved += 1;
+        if saved >= 2 {
+          return Ok(());
+        }
+      }
+      Err(err) => last_err = Some(obj_err(err)),
+    }
+  }
+  if saved > 0 {
+    Ok(())
+  } else {
+    Err(last_err.unwrap_or(HealErr::Unrecoverable))
+  }
+}
+
+pub(crate) async fn clear_resume_state<S: ObjStore>(
+  drive_li: &[S],
+  generation: u64,
+  key0: &ObjKey,
+  state_keys: &[(usize, ObjKey)],
+) -> HealResult<()> {
+  let mut first_err: Option<HealErr> = None;
+  for (host_idx, key) in state_keys {
+    if let Err(err) = drive_li[*host_idx].delete(key).await
+      && first_err.is_none()
+    {
+      first_err = Some(HealErr::Obj(
+        format!("state cleanup failed for {}: {err}", key.as_str()).into(),
+      ));
+    }
+  }
+  if let Ok(skey) = state_key(generation, key0) {
+    for (host_idx, drive) in drive_li.iter().enumerate() {
+      if state_keys.iter().any(|(d, k)| *d == host_idx && k == &skey) {
+        continue;
+      }
+      match drive.delete(&skey).await {
+        Ok(_) | Err(ObjErr::NotFound) => {}
+        Err(err) if first_err.is_none() => {
+          first_err = Some(HealErr::Obj(
+            format!("state cleanup failed for {}: {err}", skey.as_str()).into(),
+          ));
+        }
+        Err(_) => {}
+      }
+    }
+  }
+  first_err.map_or(Ok(()), Err)
+}
+
+pub(crate) fn partition_staged_parts(
+  total: usize,
+  bad_mask: &[bool],
+  raw_parts: Vec<RawStagePart>,
+  mut orphan_keys: Vec<DriveKeyPair>,
+) -> StagedPartition {
+  let mut by_target: Vec<Vec<RawStagePart>> = (0..total).map(|_| Vec::new()).collect();
+  for part in raw_parts {
+    if !bad_mask[part.target_idx] {
+      orphan_keys.push((part.host_idx, part.key));
+    } else if bad_mask[part.host_idx] || part.host_idx == part.target_idx {
+      // Any staging remnant left on a damaged or target drive itself is treated as an orphan.
+      orphan_keys.push((part.host_idx, part.key));
+    } else {
+      by_target[part.target_idx].push(part);
+    }
+  }
+  let mut active = Vec::with_capacity(total);
+  for mut list in by_target {
+    list.sort_by_key(|p| (p.off, p.host_idx));
+    let (mut contiguous, mut expected) = (Vec::new(), 0_u64);
+    for p in list {
+      if p.off == expected {
+        expected = expected.saturating_add(p.len);
+        contiguous.push(StagedPart {
+          off: p.off,
+          len: p.len,
+          host_idx: p.host_idx,
+          key: p.key,
+        });
+      } else {
+        orphan_keys.push((p.host_idx, p.key));
+      }
+    }
+    active.push((contiguous, expected));
+  }
+  (active, orphan_keys)
+}
+
+pub(crate) async fn delete_key_pairs<S: ObjStore>(
+  drive_li: &[S],
+  bad_mask: &[bool],
+  pairs: &[(usize, ObjKey)],
+) -> HealResult<()> {
+  let mut first_err: Option<HealErr> = None;
+  for (host_idx, pkey) in pairs {
+    if let Err(err) = drive_li[*host_idx].delete(pkey).await
+      && !bad_mask[*host_idx]
+      && !matches!(err, ObjErr::NotFound)
+      && first_err.is_none()
+    {
+      first_err = Some(HealErr::Obj(
+        format!("stage cleanup failed for {}: {err}", pkey.as_str()).into(),
+      ));
+    }
+  }
+  first_err.map_or(Ok(()), Err)
+}
+
+pub(crate) async fn delete_staged_parts<S: ObjStore>(
+  drive_li: &[S],
+  parts: &[StagedPart],
+) -> HealResult<()> {
+  let mut first_err: Option<HealErr> = None;
+  for part in parts {
+    if let Err(err) = drive_li[part.host_idx].delete(&part.key).await
+      && first_err.is_none()
+    {
+      first_err = Some(HealErr::Obj(
+        format!("stage cleanup failed for {}: {err}", part.key.as_str()).into(),
+      ));
+    }
+  }
+  first_err.map_or(Ok(()), Err)
+}
+
+/// Writes one staging chunk only to healthy non-target spare drives (`spare_idx != target_idx`).
+pub(crate) async fn put_isolated_stage_chunk<S: ObjStore>(
+  drive_li: &[S],
+  bad_mask: &[bool],
+  target_idx: usize,
+  preferred_spare: Option<usize>,
+  key: &ObjKey,
+  chunk: &[u8],
+) -> HealResult<usize> {
+  let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
+  let mut last_err: Option<HealErr> = None;
+  if let Some(pref) = preferred_spare
+    && pref != target_idx
+    && !bad_mask[pref]
+  {
+    match drive_li[pref].put(key, chunk, cond.clone()).await {
+      Ok(_) => return Ok(pref),
+      Err(err) => last_err = Some(obj_err(err)),
+    }
+  }
+  for (idx, drive) in drive_li.iter().enumerate().rev() {
+    if idx == target_idx || bad_mask[idx] || preferred_spare == Some(idx) {
+      continue;
+    }
+    match drive.put(key, chunk, cond.clone()).await {
+      Ok(_) => return Ok(idx),
+      Err(err) => last_err = Some(obj_err(err)),
+    }
+  }
+  Err(last_err.unwrap_or(HealErr::Unrecoverable))
+}

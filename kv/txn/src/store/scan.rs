@@ -13,7 +13,12 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use loser_tree::LoserTree;
 
-use super::{LsmKvStore, intent::join_concurrent, txn::BufferedWrite, util::map_lsm_err};
+use super::{
+  LsmKvStore,
+  intent::join_concurrent,
+  txn::BufferedWrite,
+  util::{cold_stack, map_lsm_err},
+};
 use crate::{
   mvcc::{
     decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
@@ -74,8 +79,7 @@ async fn scan_shard_mvcc_forward<O: ObjStore, D: FsExtDriver>(
     let page_lim = remaining_needed
       .saturating_mul(2)
       .clamp(MIN_PAGE_WINDOW, MAX_PAGE_WINDOW);
-    let rows = engine
-      .scan(&cur_start, &raw_end, false, page_lim)
+    let rows = cold_stack(engine.scan(&cur_start, &raw_end, false, page_lim))
       .await
       .map_err(map_lsm_err)?;
     let row_cnt = rows.len();
@@ -157,8 +161,7 @@ async fn scan_shard_mvcc_reverse<O: ObjStore, D: FsExtDriver>(
     let page_lim = remaining_needed
       .saturating_mul(2)
       .clamp(MIN_PAGE_WINDOW, MAX_PAGE_WINDOW);
-    let rows = engine
-      .scan(&raw_start, &cur_end, true, page_lim)
+    let rows = cold_stack(engine.scan(&raw_start, &cur_end, true, page_lim))
       .await
       .map_err(map_lsm_err)?;
     let row_cnt = rows.len();
@@ -228,8 +231,7 @@ async fn scan_shard_mvcc_reverse<O: ObjStore, D: FsExtDriver>(
       // Boundary key in a full page may have newer versions just below the page floor; resolve directly.
       let mv_start = encode_mvcc_key(&boundary_k, read_ts);
       let mv_end = encode_user_end(&boundary_k);
-      let exact = engine
-        .scan(&mv_start, &mv_end, false, 1)
+      let exact = cold_stack(engine.scan(&mv_start, &mv_end, false, 1))
         .await
         .map_err(map_lsm_err)?;
       if let Some((_, raw_v)) = exact.into_iter().next() {
@@ -432,9 +434,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       out: Vec::with_capacity(range.limit.min(256)),
       limit: range.limit,
     };
-    self
-      .scan_merge_into_sink(range, read_ts, overlay, &mut sink)
-      .await?;
+    cold_stack(self.scan_merge_into_sink(range, read_ts, overlay, &mut sink)).await?;
     Ok(sink.out)
   }
 
@@ -458,9 +458,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       pushed: 0,
       status: ScanStatus::Exhausted,
     };
-    self
-      .scan_merge_into_sink(range, read_ts, overlay, &mut sink)
-      .await?;
+    cold_stack(self.scan_merge_into_sink(range, read_ts, overlay, &mut sink)).await?;
     Ok(sink.status)
   }
 

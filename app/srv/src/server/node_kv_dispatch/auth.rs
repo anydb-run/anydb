@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(3_500);
 const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(5_000);
+const LOCAL_LEADER_PEER_PREFER: Duration = Duration::from_secs(30);
 
 struct RpcWitnessLeaseInner {
   core_idx: usize,
@@ -216,11 +217,22 @@ impl RpcWitnessLeaseAuthority {
 #[derive(Clone)]
 pub enum NodeLeaseAuthority {
   #[cfg(feature = "role-consensus")]
-  Local(WitnessRelayMesh, Option<RpcWitnessLeaseAuthority>),
+  Local(
+    WitnessRelayMesh,
+    Option<RpcWitnessLeaseAuthority>,
+    Rc<Cell<Option<Instant>>>,
+  ),
   Rpc(RpcWitnessLeaseAuthority),
 }
 
 impl NodeLeaseAuthority {
+  /// Constructs a local-consensus-first lease authority with peer RPC failover.
+  #[cfg(feature = "role-consensus")]
+  #[must_use]
+  pub fn local(relay: WitnessRelayMesh, rpc: Option<RpcWitnessLeaseAuthority>) -> Self {
+    Self::Local(relay, rpc, Rc::new(Cell::new(None)))
+  }
+
   async fn call_raw<Req: icode::Encode>(
     &self,
     method: u32,
@@ -230,14 +242,44 @@ impl NodeLeaseAuthority {
   ) -> DriverResult<LeaseRpcResp> {
     match self {
       #[cfg(feature = "role-consensus")]
-      Self::Local(relay, rpc_opt) => {
+      Self::Local(relay, rpc_opt, prefer_peer_until) => {
+        if let Some(rpc) = rpc_opt
+          && prefer_peer_until
+            .get()
+            .is_some_and(|dl| Instant::now() < dl)
+        {
+          match rpc.call_peer(method, req, failover_sent).await {
+            Ok(LeaseRpcResp::Err(
+              WireLeaseErr::NotLeader { .. } | WireLeaseErr::NoQuorum | WireLeaseErr::Fenced,
+            ))
+            | Err(DriverErr::NoQuorum | DriverErr::Fenced | DriverErr::NotLeader { .. }) => {
+              prefer_peer_until.set(None);
+            }
+            Ok(resp) => {
+              prefer_peer_until.set(Some(Instant::now() + LOCAL_LEADER_PEER_PREFER));
+              return Ok(resp);
+            }
+            Err(err) => return Err(err),
+          }
+        }
         let resp = relay.call_lease(local_op).await;
         if let LeaseRpcResp::Err(
           WireLeaseErr::NotLeader { .. } | WireLeaseErr::NoQuorum | WireLeaseErr::Fenced,
         ) = &resp
           && let Some(rpc) = rpc_opt
         {
-          return rpc.call_peer(method, req, failover_sent).await;
+          let peer_res = rpc.call_peer(method, req, failover_sent).await;
+          if let Ok(ref peer_resp) = peer_res
+            && !matches!(
+              peer_resp,
+              LeaseRpcResp::Err(
+                WireLeaseErr::NotLeader { .. } | WireLeaseErr::NoQuorum | WireLeaseErr::Fenced
+              )
+            )
+          {
+            prefer_peer_until.set(Some(Instant::now() + LOCAL_LEADER_PEER_PREFER));
+          }
+          return peer_res;
         }
         Ok(resp)
       }
