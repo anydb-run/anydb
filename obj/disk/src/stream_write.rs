@@ -548,7 +548,7 @@ impl<'a, V: VolStore> StreamFrameWriter<'a, V> {
     etag_seed[..8].copy_from_slice(&self.raw_len.to_le_bytes());
     etag_seed[8..12].copy_from_slice(&payload_checksum.value.to_le_bytes());
     etag_seed[12..16].copy_from_slice(&record_crc.to_le_bytes());
-    let etag = hash64(&etag_seed);
+    let etag = hash64(&etag_seed) ^ next_gen;
 
     self
       .store
@@ -691,7 +691,7 @@ impl<V: VolStore> DiskObjStore<V> {
         state.synced_wal_len,
       )
     };
-    let etag = hash64(data);
+    let etag = hash64(data) ^ next_gen;
     self
       .publish_frame_locked(PublishFrameReq {
         key,

@@ -421,7 +421,8 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
       .await
       .unwrap();
     let raw_key = ObjKey::parse("s09/direct-raw").unwrap();
-    let raw_data: Vec<u8> = (0..(64 * 1024))
+    // Exceed BITROT_BLOCK_BYTES so raw frames carry per-block bitrot trailers.
+    let raw_data: Vec<u8> = (0..(BITROT_BLOCK_BYTES + 64 * 1024))
       .map(|i| ((i * 73 + 17) & 0xff) as u8)
       .collect();
     let raw_meta = store

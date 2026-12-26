@@ -125,7 +125,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       persist_queue: RefCell::new(PersistQueue::new()),
       persist_notify: Notify::new(),
       persist_sem: Rc::new(Semaphore::new(persist_budget)),
-      persist_in_flight: Cell::new(false),
+      persist_in_flight: Cell::new(0),
       pending_persist_waiters: Rc::new(Cell::new(0)),
       server,
       client_ep,
@@ -564,7 +564,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       .max(self.inner.snap_send_budget.peak_bytes());
     s.live_shutdown_waiters = self.inner.live_shutdown_waiters.get();
     s.persist_queue_len = self.inner.persist_queue.borrow().queue.len();
-    s.pending_persist_jobs = s.persist_queue_len + usize::from(self.inner.persist_in_flight.get());
+    s.pending_persist_jobs = s.persist_queue_len + self.inner.persist_in_flight.get();
     s.pending_persist_waiters = self.inner.pending_persist_waiters.get();
     s.leased_persist_permits = self
       .inner

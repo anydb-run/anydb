@@ -348,6 +348,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         Some(s) => (s.state, Some(s.slot_ver)),
         None => (SlotState::default(), None),
       };
+      if cond.fence.is_some()
+        && let Some(c) = cur.committed
+        && c.ver.epoch > entry.ver.epoch
+      {
+        return Err(ObjErr::StaleEpoch {
+          expected: c.ver.epoch,
+          actual: entry.ver.epoch,
+        });
+      }
       check_prepare_precond(&cur, cond)?;
       if cur.prepared == Some(entry) {
         return Ok(cur);

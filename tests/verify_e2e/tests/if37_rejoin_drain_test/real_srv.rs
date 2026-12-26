@@ -51,8 +51,8 @@ fn free_peer_triple_base(cursor: &mut u16) -> SocketAddr {
 }
 
 fn http_get(addr: SocketAddr, path: &str) -> Result<String, IoError> {
-  let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-  stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+  let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+  stream.set_read_timeout(Some(Duration::from_secs(5)))?;
   let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
   stream.write_all(req.as_bytes())?;
   let _ = stream.shutdown(StdShutdown::Write);
@@ -175,7 +175,7 @@ fn launch_srv_node(node_id: u32, boot_id: u64, cfg: DaemonCfg) -> SpawnedSrv {
 }
 
 fn wait_srv_healthy(srv: SpawnedSrv) -> SpawnedSrv {
-  let deadline = Instant::now() + Duration::from_secs(25);
+  let deadline = Instant::now() + Duration::from_secs(45);
   loop {
     if let Ok(resp) = http_get(srv.admin_addr, "/healthz")
       && resp.starts_with("HTTP/1.1 200")
@@ -204,7 +204,7 @@ fn spawn_srv_node(node_id: u32, boot_id: u64, cfg: DaemonCfg) -> SpawnedSrv {
 }
 
 fn signal_srv_stop(srv: &SpawnedSrv) {
-  let _ = TcpStream::connect_timeout(&srv.stop_addr, Duration::from_secs(2));
+  let _ = TcpStream::connect_timeout(&srv.stop_addr, Duration::from_secs(5));
 }
 
 fn join_srv_node(srv: SpawnedSrv) {

@@ -37,6 +37,8 @@ const SCAN_PAGE_CNT: usize = 256;
 pub const WRITE_BATCH_CNT: usize = 512;
 /// Bounded topology-refresh retry rounds while a shard is relocating or acquiring its lease.
 const MAX_TOPO_STALE_ROUND: u32 = 40;
+/// Safety ceiling on topology-stale retries when governed by an explicit deadline budget.
+const MAX_DEADLINE_TOPO_STALE_ROUND: u32 = 256;
 /// Maximum serialized mutation bytes per chunk to keep batches bounded.
 const WRITE_BATCH_BYTE_LIMIT: usize = 224 * 1024;
 /// Maximum concurrent chunk transactions submitted per wave.
@@ -56,7 +58,7 @@ pub(crate) enum CasAttempt<T> {
   /// The optimistic commit lost a CAS race and may be retried.
   Conflict,
   /// Synchronous routing saw a cold or relocating shard and must wait for lease acquisition.
-  TopoStale,
+  TopoStale(KvErr),
 }
 
 /// Transaction mutation operation used by usage folding and lifecycle updates.
@@ -189,7 +191,9 @@ pub(crate) fn cas_commit_result<T, V>(
 ) -> Result<CasAttempt<T>> {
   match result {
     Ok(_) => Ok(CasAttempt::Done(value)),
-    Err(KvErr::StaleEpoch { .. } | KvErr::NotOwner { .. }) => Ok(CasAttempt::TopoStale),
+    Err(err @ (KvErr::StaleEpoch { .. } | KvErr::NotOwner { .. })) => {
+      Ok(CasAttempt::TopoStale(err))
+    }
     Err(err) if is_cas_conflict(&err) => Ok(CasAttempt::Conflict),
     Err(KvErr::LockTimeout) => Err(Error::Timeout(TimeoutKind::Lock)),
     Err(err) => Err(Error::Kv(err)),
@@ -217,14 +221,15 @@ where
         cas_backoff_wait(next, budget).await?;
         round = next;
       }
-      CasAttempt::TopoStale => {
+      CasAttempt::TopoStale(err) => {
         let next = topo_round.saturating_add(1);
-        if next >= MAX_TOPO_STALE_ROUND {
-          return Err(Error::Conflict {
-            rounds: MAX_CAS_ROUND,
-          });
-        }
-        let step_ms = u64::from(next.min(4)) * 25;
+        let step_ms = match next {
+          1 => 25,
+          2 => 50,
+          3 => 75,
+          4 => 100,
+          _ => 150,
+        };
         let wait_dur = match budget.effective_deadline() {
           Some(dl) => {
             let now = Instant::now();
@@ -233,9 +238,17 @@ where
                 budget.expired_kind_or_default(now, TimeoutKind::Statement),
               ));
             }
+            if next >= MAX_DEADLINE_TOPO_STALE_ROUND {
+              return Err(Error::Kv(err));
+            }
             Duration::from_millis(step_ms).min(dl.saturating_duration_since(now))
           }
-          None => Duration::from_millis(step_ms),
+          None => {
+            if next >= MAX_TOPO_STALE_ROUND {
+              return Err(Error::Kv(err));
+            }
+            Duration::from_millis(step_ms)
+          }
         };
         sleep(wait_dur).await;
         budget.check(Instant::now())?;

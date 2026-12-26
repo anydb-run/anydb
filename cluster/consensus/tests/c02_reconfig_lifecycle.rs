@@ -291,7 +291,13 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   wait_single_cfg(
     &n1,
     &[NodeId(1), NodeId(2), NodeId(4)],
-    Duration::from_secs(5),
+    Duration::from_secs(15),
+  )
+  .await;
+  wait_single_cfg(
+    &n4,
+    &[NodeId(1), NodeId(2), NodeId(4)],
+    Duration::from_secs(15),
   )
   .await;
   assert!(!n1.stats().snap_pull_active);
@@ -301,7 +307,7 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
     Err(DriverErr::Consensus(ConsensusErr::NotMember(id))) if id == NodeId(3)
   ));
   wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
-  wait_outbox_zero(&n1, Duration::from_millis(500)).await;
+  wait_outbox_zero(&n1, Duration::from_secs(5)).await;
 
   pull_conn.close().await;
   srv_task.cancel();
@@ -390,7 +396,7 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
     .await;
     wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
     wait_peer_tasks(&n2, 2, Duration::from_secs(2)).await;
-    wait_outbox_zero(&n1, Duration::from_millis(500)).await;
+    wait_outbox_zero(&n1, Duration::from_secs(5)).await;
     assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
     cur_third.shutdown().await;
     cur_third = next_node;

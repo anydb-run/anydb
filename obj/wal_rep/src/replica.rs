@@ -542,6 +542,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut exists_cnt = 0_usize;
     let mut ver_conflict: Option<ObjErr> = None;
     let mut stale_err: Option<ObjErr> = None;
+    let mut unresolved_err: Option<ObjErr> = None;
+    let mut backend_err: Option<ObjErr> = None;
+    let mut backend_err_cnt = 0_usize;
 
     let res = race_slice(
       prepared,
@@ -563,6 +566,17 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
           Err(err @ ObjErr::StaleEpoch { .. }) => {
             stale_err = pick_higher_stale(stale_err.take(), err);
+          }
+          Err(err @ ObjErr::UnresolvedPrepare(_)) => {
+            if unresolved_err.is_none() {
+              unresolved_err = Some(err);
+            }
+          }
+          Err(err @ ObjErr::Backend(_)) => {
+            backend_err_cnt += 1;
+            if backend_err.is_none() {
+              backend_err = Some(err);
+            }
           }
           Err(_) => {}
         }
@@ -612,6 +626,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut exists_cnt = 0_usize;
     let mut ver_conflict: Option<ObjErr> = None;
     let mut stale_err: Option<ObjErr> = None;
+    let mut unresolved_err: Option<ObjErr> = None;
+    let mut backend_err: Option<ObjErr> = None;
+    let mut backend_err_cnt = 0_usize;
 
     let prep_ok = race_slice(
       &online,
@@ -669,6 +686,17 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           Err(err @ ObjErr::StaleEpoch { .. }) => {
             stale_err = pick_higher_stale(stale_err.take(), err);
           }
+          Err(err @ ObjErr::UnresolvedPrepare(_)) => {
+            if unresolved_err.is_none() {
+              unresolved_err = Some(err);
+            }
+          }
+          Err(err @ ObjErr::Backend(_)) => {
+            backend_err_cnt += 1;
+            if backend_err.is_none() {
+              backend_err = Some(err);
+            }
+          }
           Err(_) => {}
         }
         if prepared.len() + (total - done_cnt) < quorum {
@@ -691,6 +719,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       }
       if exists_cnt > 0 {
         return Err(ObjErr::AlreadyExists);
+      }
+      if let Some(err) = unresolved_err {
+        return Err(err);
+      }
+      if backend_err_cnt >= quorum
+        && let Some(err) = backend_err
+      {
+        return Err(err);
       }
       return Err(ObjErr::QuorumUnavailable("wal quorum prepare failed"));
     }

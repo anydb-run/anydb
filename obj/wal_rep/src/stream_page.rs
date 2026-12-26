@@ -445,18 +445,22 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
                 progress = true;
                 match res {
                   Ok(meta) => {
-                    if let Some(final_checksum) = final_checksum_opt
-                      && verify_replica_meta(&meta, final_checksum, total_bytes)
-                    {
-                      let mut p = pipe.borrow_mut();
-                      p.done[i] = true;
-                      let _ = p.try_evict();
-                      verified.push((online[i].0, online[i].1.clone()));
+                    if let Some(final_checksum) = final_checksum_opt {
+                      if verify_replica_meta(&meta, final_checksum, total_bytes) {
+                        let mut p = pipe.borrow_mut();
+                        p.done[i] = true;
+                        let _ = p.try_evict();
+                        verified.push((online[i].0, online[i].1.clone()));
+                      } else {
+                        let mut p = pipe.borrow_mut();
+                        p.dropped[i] = true;
+                        let _ = p.try_evict();
+                        bad_checksum_seen = true;
+                      }
                     } else {
                       let mut p = pipe.borrow_mut();
                       p.dropped[i] = true;
                       let _ = p.try_evict();
-                      bad_checksum_seen = true;
                     }
                   }
                   Err(err @ ObjErr::StaleEpoch { .. }) => {

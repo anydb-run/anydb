@@ -188,6 +188,27 @@ fn chunk_span(
   Ok((off, end))
 }
 
+fn validate_chunk_bounds(
+  key_domain: FilterKeyDomain,
+  prev_last: Option<&[u8]>,
+  fk: &[u8],
+  lk: &[u8],
+) -> FormatResult<()> {
+  if key_domain.cmp_keys(fk, lk) == Ordering::Greater {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "filter chunk bounds out of order",
+    )));
+  }
+  if let Some(prev) = prev_last
+    && key_domain.cmp_keys(prev, fk) != Ordering::Less
+  {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "filter chunk ranges overlap or are unsorted",
+    )));
+  }
+  Ok(())
+}
+
 impl<'a> SstFilterRef<'a> {
   /// Verifies CRC32C FIRST, then validates chunk offset table and sections with zero heap allocs.
   pub fn decode(raw: &'a [u8]) -> FormatResult<Self> {
@@ -207,18 +228,7 @@ impl<'a> SstFilterRef<'a> {
       if hdr.has_bounds {
         let fk = read_len_prefixed(chunk, &mut pos)?;
         let lk = read_len_prefixed(chunk, &mut pos)?;
-        if fk > lk {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "filter chunk bounds out of order",
-          )));
-        }
-        if let Some(prev) = prev_last
-          && prev >= fk
-        {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "filter chunk ranges overlap or are unsorted",
-          )));
-        }
+        validate_chunk_bounds(hdr.key_domain, prev_last, fk, lk)?;
         prev_last = Some(lk);
       }
       let _ = decode_filter_section(chunk, &mut pos)?;
@@ -559,18 +569,7 @@ pub(crate) fn decode_filter_frame_owned(raw: &[u8]) -> FormatResult<DecodedFilte
     let (first_key, last_key) = if hdr.has_bounds {
       let fk = read_len_prefixed(chunk, &mut pos)?;
       let lk = read_len_prefixed(chunk, &mut pos)?;
-      if fk > lk {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "filter chunk bounds out of order",
-        )));
-      }
-      if let Some(prev) = prev_last
-        && prev >= fk
-      {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "filter chunk ranges overlap or are unsorted",
-        )));
-      }
+      validate_chunk_bounds(hdr.key_domain, prev_last, fk, lk)?;
       prev_last = Some(lk);
       (fk.to_vec(), lk.to_vec())
     } else {

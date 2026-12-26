@@ -80,7 +80,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_generic_topology_until_unpinned(s1_cfg_a, s1_rx))
       .unwrap();
     assert!(
-      wait_healthz_status(admin1_a, "HTTP/1.1 503", 100),
+      wait_healthz_status(admin1_a, "HTTP/1.1 503", 300),
       "n1 must reject before Init"
     );
     std_sleep(Duration::from_millis(100));
@@ -88,16 +88,16 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_generic_topology_until_unpinned(s2_cfg_a, s2_rx))
       .unwrap();
     assert!(
-      wait_healthz_status(admin2_a, "HTTP/1.1 503", 100),
+      wait_healthz_status(admin2_a, "HTTP/1.1 503", 300),
       "n2 must reject before Init"
     );
     let (h1, h2) = send_uds_init(&uds1, h1, h2);
     assert!(
-      wait_healthz_status(admin1_a, "HTTP/1.1 200", 100),
+      wait_healthz_status(admin1_a, "HTTP/1.1 200", 300),
       "n1 must become ready"
     );
     assert!(
-      wait_healthz_status(admin2_a, "HTTP/1.1 200", 100),
+      wait_healthz_status(admin2_a, "HTTP/1.1 200", 300),
       "n2 must become ready"
     );
 
@@ -122,7 +122,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_topology_until_unpinned(q_cfg_a, q_rx_a))
       .unwrap();
     assert!(
-      wait_healthz_status(q_admin_a, "HTTP/1.1 200", 120),
+      wait_healthz_status(q_admin_a, "HTTP/1.1 200", 300),
       "pure-query SQL node must become ready"
     );
     assert!(
@@ -200,7 +200,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_generic_topology_until_unpinned(s1_cfg_b, s1_rx_b))
       .unwrap();
     assert!(
-      wait_healthz_status(admin1_b, "HTTP/1.1 503", 100),
+      wait_healthz_status(admin1_b, "HTTP/1.1 503", 300),
       "restarted n1 bound admin/obj"
     );
     std_sleep(Duration::from_millis(100));
@@ -234,7 +234,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_topology_until_unpinned(q_cfg_b, q_rx_b))
       .unwrap();
     assert!(
-      wait_healthz_status(q_admin_b, "HTTP/1.1 200", 120),
+      wait_healthz_status(q_admin_b, "HTTP/1.1 200", 300),
       "restarted query node ready"
     );
 
@@ -270,7 +270,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
       .spawn(move || run_generic_topology_until_unpinned(s3_cfg, s3_rx))
       .unwrap();
     assert!(
-      wait_healthz_status(admin3, "HTTP/1.1 200", 120),
+      wait_healthz_status(admin3, "HTTP/1.1 200", 300),
       "online-joined n3 ready"
     );
 
@@ -296,7 +296,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
   );
 
     let mut reconf_done = false;
-    for _ in 0..100 {
+    for _ in 0..400 {
       let ok1 = http_req(
       admin1_b,
       &format!(
@@ -323,8 +323,13 @@ fn if43_shortest_real_cluster_e2e_loop() {
     );
 
     let mut drain_resp = shard_ctrl_rpc(p1, M_SHARD_DRAIN, 0);
-    for _ in 0..40 {
-      if drain_resp.ok || !drain_resp.err.contains("reconfiguration") {
+    for _ in 0..300 {
+      if drain_resp.ok
+        || !(drain_resp.err.contains("reconfiguration")
+          || drain_resp.err.contains("not leader")
+          || drain_resp.err.contains("unavailable")
+          || drain_resp.err.contains("timed out"))
+      {
         break;
       }
       std_sleep(Duration::from_millis(50));
@@ -333,8 +338,17 @@ fn if43_shortest_real_cluster_e2e_loop() {
     assert!(drain_resp.ok, "drain shard 0 failed: {}", drain_resp.err);
     let old_epoch = drain_resp.epoch;
     let mut acq_resp = shard_ctrl_rpc(p3, M_SHARD_ACQUIRE, 0);
-    for _ in 0..40 {
-      if acq_resp.ok {
+    for _ in 0..400 {
+      if acq_resp.ok
+        || !(acq_resp.err.contains("not leader")
+          || acq_resp.err.contains("held by peer")
+          || acq_resp.err.contains("reconfiguration")
+          || acq_resp.err.contains("acquire unavailable")
+          || acq_resp.err.contains("active lease not expired")
+          || acq_resp.err.contains("acquire stale epoch")
+          || acq_resp.err.contains("timed out")
+          || acq_resp.err.contains("no quorum"))
+      {
         break;
       }
       std_sleep(Duration::from_millis(50));

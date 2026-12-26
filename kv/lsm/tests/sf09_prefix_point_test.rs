@@ -465,6 +465,7 @@ async fn sf12_same_sst_flush_and_reopen_isolates_prefix_keys_a_and_ab() -> Resul
 
   let region2 = open_region_cache(driver, RegionCfg::new(&dir2, 4, 64 * 1024)).await?;
   let cache2 = HybridCache::new(512 * 1024, region2, obj.clone());
+  cfg.epoch = Epoch(2);
   let engine2 = LsmEngine::open(cfg, obj, cache2).await?;
 
   // Exact point lookups from the single flushed SST under Split order.

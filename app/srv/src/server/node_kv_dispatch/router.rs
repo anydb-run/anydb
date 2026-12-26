@@ -99,7 +99,7 @@ fn collect_local_takeover_candidates(
 async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shutdown, sid: u64) {
   let deadline_at = Instant::now() + TAKEOVER_BUDGET;
   let deadline = Deadline::Instant(deadline_at);
-  let mut retried = false;
+  let mut retry_backoff = TAKEOVER_RETRY_BACKOFF;
   let mut down_backoff = TAKEOVER_DOWN_OWNER_BACKOFF_INIT;
 
   loop {
@@ -158,17 +158,19 @@ async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shut
           .saturating_mul(2)
           .min(TAKEOVER_DOWN_OWNER_BACKOFF_MAX);
       }
-      Either::Right(Ok(Ok(Err(err)))) if !retried && err.is_retryable_when_owner(true) => {
-        retried = true;
+      Either::Right(Ok(Ok(Err(err)))) if err.is_retryable_when_owner(true) => {
         let rem = deadline_at.saturating_duration_since(Instant::now());
         if rem.is_zero()
           || matches!(
-            select(stop.wait(), sleep(TAKEOVER_RETRY_BACKOFF.min(rem))).await,
+            select(stop.wait(), sleep(retry_backoff.min(rem))).await,
             Either::Left(())
           )
         {
           break;
         }
+        retry_backoff = retry_backoff
+          .saturating_mul(2)
+          .min(TAKEOVER_DOWN_OWNER_BACKOFF_MAX);
       }
       _ => break,
     }

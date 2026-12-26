@@ -3,8 +3,9 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::poll_fn,
+  future::{Future, poll_fn},
   net::SocketAddr,
+  pin::Pin,
   rc::Rc,
   task::{Poll, Waker},
   time::Duration,
@@ -44,6 +45,144 @@ pub(super) struct PeerOutbox {
 }
 
 const MAX_CTRL_BURST: u8 = 8;
+const MAX_PEER_INFLIGHT: usize = 8;
+
+type SendFut = Pin<Box<dyn Future<Output = RpcResult<EnvelopeAck>>>>;
+
+struct InFlightSend {
+  item: OutItem,
+  fut: SendFut,
+}
+
+fn coalesce_ctrl(box_mut: &mut PeerOutbox, item: &OutItem) -> bool {
+  match &item.env.msg {
+    Msg::Heartbeat { .. } => {
+      let mut idx = 0;
+      while idx < box_mut.ctrl_queue.len() {
+        if matches!(box_mut.ctrl_queue[idx].env.msg, Msg::Heartbeat { .. }) {
+          if let Some(old) = box_mut.ctrl_queue.remove(idx) {
+            box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(old.approx_bytes);
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      true
+    }
+    Msg::CatchUpReq { from_slot } => {
+      let mut idx = 0;
+      while idx < box_mut.ctrl_queue.len() {
+        if matches!(
+          box_mut.ctrl_queue[idx].env.msg,
+          Msg::CatchUpReq { from_slot: old } if old <= *from_slot
+        ) {
+          if let Some(old) = box_mut.ctrl_queue.remove(idx) {
+            box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(old.approx_bytes);
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      true
+    }
+    Msg::RecordReq {
+      slot,
+      step,
+      cfg_epoch,
+      req_incarnation,
+      ..
+    } => {
+      if box_mut.ctrl_queue.iter().any(|existing| {
+        matches!(
+          existing.env.msg,
+          Msg::Decided { slot: d_slot, .. } if d_slot == *slot
+        )
+      }) {
+        return false;
+      }
+      let mut idx = 0;
+      while idx < box_mut.ctrl_queue.len() {
+        if let Msg::RecordReq {
+          slot: o_slot,
+          step: o_step,
+          cfg_epoch: o_ep,
+          req_incarnation: o_inc,
+          ..
+        } = &box_mut.ctrl_queue[idx].env.msg
+          && *o_slot == *slot
+        {
+          if (*o_ep, *o_inc, *o_step) >= (*cfg_epoch, *req_incarnation, *step) {
+            return false;
+          }
+          if let Some(old) = box_mut.ctrl_queue.remove(idx) {
+            box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(old.approx_bytes);
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      true
+    }
+    Msg::Decided { slot, .. } => {
+      if box_mut.ctrl_queue.iter().any(|existing| {
+        matches!(
+          existing.env.msg,
+          Msg::Decided { slot: d_slot, .. } if d_slot == *slot
+        )
+      }) {
+        return false;
+      }
+      let mut idx = 0;
+      while idx < box_mut.ctrl_queue.len() {
+        if matches!(
+          box_mut.ctrl_queue[idx].env.msg,
+          Msg::RecordReq { slot: o_slot, .. } if o_slot == *slot
+        ) {
+          if let Some(old) = box_mut.ctrl_queue.remove(idx) {
+            box_mut.ctrl_bytes = box_mut.ctrl_bytes.saturating_sub(old.approx_bytes);
+          }
+        } else {
+          idx += 1;
+        }
+      }
+      true
+    }
+    _ => true,
+  }
+}
+
+fn has_covered_catchup(box_mut: &PeerOutbox, item: &OutItem) -> bool {
+  match &item.env.msg {
+    Msg::CatchUpReply {
+      entry_li,
+      snap_slot: None,
+    } if !entry_li.is_empty() => {
+      let first_s = entry_li[0].0;
+      let last_s = entry_li[entry_li.len() - 1].0;
+      box_mut.catchup_queue.iter().any(|existing| {
+        matches!(
+          &existing.env.msg,
+          Msg::CatchUpReply {
+            entry_li: q_li,
+            snap_slot: None,
+          } if !q_li.is_empty() && q_li[0].0 <= first_s && q_li[q_li.len() - 1].0 >= last_s
+        )
+      })
+    }
+    Msg::CatchUpReply {
+      snap_slot: Some(s), ..
+    } => box_mut.catchup_queue.iter().any(|existing| {
+      matches!(
+        existing.env.msg,
+        Msg::CatchUpReply {
+          snap_slot: Some(q_s),
+          ..
+        } if q_s >= *s
+      )
+    }),
+    _ => false,
+  }
+}
 
 pub(super) type PeerConnSlot<D> = RefCell<Option<(u64, PlainConn<D>)>>;
 
@@ -168,6 +307,9 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
     let prev = box_mut.queued_bytes;
     let mut dropped = 0_usize;
     if matches!(item.env.msg, Msg::CatchUpReply { .. }) {
+      if has_covered_catchup(&box_mut, &item) {
+        return (0, box_mut.queued_bytes);
+      }
       // Preserve queued catch-up slices at the head and always allow a single
       // oversized CatchUpReply into an empty catch-up lane.
       if !box_mut.catchup_queue.is_empty()
@@ -179,6 +321,9 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       box_mut.catchup_bytes = box_mut.catchup_bytes.saturating_add(item.approx_bytes);
       box_mut.catchup_queue.push_back(item);
     } else {
+      if !coalesce_ctrl(&mut box_mut, &item) {
+        return (0, box_mut.queued_bytes);
+      }
       let max_b = max_bytes.max(item.approx_bytes);
       while !box_mut.ctrl_queue.is_empty()
         && box_mut.ctrl_bytes.saturating_add(item.approx_bytes) > max_b
@@ -223,6 +368,15 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
     drop(box_mut);
     self.sync_total_bytes(prev, next);
     Some(item)
+  }
+
+  fn set_waker(&self, waker: &Waker) {
+    let mut box_mut = self.outbox.borrow_mut();
+    match &mut box_mut.waker {
+      Some(existing) if existing.will_wake(waker) => {}
+      Some(existing) => existing.clone_from(waker),
+      None => box_mut.waker = Some(waker.clone()),
+    }
   }
 
   async fn wait_item(&self, closed: &Cell<bool>) -> Option<OutItem> {
@@ -275,22 +429,165 @@ pub(super) async fn ensure_conn<D: UdpDriver + 'static, S: SnapSpoolStore>(
   Some(dialed)
 }
 
-async fn send_item_once<D: UdpDriver + 'static, S: SnapSpoolStore>(
+fn start_send<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  conn: &PlainConn<D>,
   inner: &NodeInner<D, S>,
-  link: &PeerLink<D>,
-  item: &OutItem,
-) -> RpcResult<EnvelopeAck> {
-  let Some(conn) = ensure_conn(inner, link).await else {
-    return Err(RpcErr::Closed);
-  };
-  let client = RpcClient::new(conn);
+  item: OutItem,
+) -> InFlightSend {
+  let client = RpcClient::new(conn.clone());
   let wire = envelope_to_wire(&item.env);
   let opts = CallOpts::default()
     .with_timeout(inner.cfg.rpc_timeout)
     .with_idem_key(item.idem_key);
-  client
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &wire, opts)
-    .await
+  let fut = Box::pin(async move {
+    client
+      .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &wire, opts)
+      .await
+  });
+  InFlightSend { item, fut }
+}
+
+struct BurstState {
+  consec_fail: u32,
+  retry_items: Vec<OutItem>,
+  saw_fatal_err: bool,
+}
+
+impl BurstState {
+  fn new(consec_fail: u32) -> Self {
+    Self {
+      consec_fail,
+      retry_items: Vec::new(),
+      saw_fatal_err: false,
+    }
+  }
+}
+
+struct BurstSpec<D: UdpDriver> {
+  conn: PlainConn<D>,
+  conn_gen: u64,
+  allow_pull: bool,
+  allow_retry: bool,
+}
+
+fn handle_send_outcome<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
+  link: &PeerLink<D>,
+  res: RpcResult<EnvelopeAck>,
+  item: OutItem,
+  allow_retry: bool,
+  state: &mut BurstState,
+) {
+  match res {
+    Ok(ack) if ack.ok => {
+      state.consec_fail = 0;
+      inner.update_stats(|s| {
+        s.sent_envelopes = s.sent_envelopes.saturating_add(1);
+      });
+    }
+    Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining)
+      if allow_retry
+        && !inner.closed.get()
+        && !link.is_removed()
+        && !inner.is_blocked(link.peer) =>
+    {
+      link.invalidate_conn();
+      state.retry_items.push(item);
+    }
+    Err(RpcErr::Timeout) | Ok(_) | Err(RpcErr::Status { .. } | RpcErr::Codec(_)) => {
+      state.consec_fail = 0;
+      inner.update_stats(|s| {
+        s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
+      });
+    }
+    Err(_) => {
+      link.invalidate_conn();
+      inner.update_stats(|s| {
+        s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
+      });
+      state.consec_fail = state.consec_fail.saturating_add(1);
+      state.saw_fatal_err = true;
+    }
+  }
+}
+
+async fn send_burst<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
+  link: &PeerLink<D>,
+  spec: BurstSpec<D>,
+  initial: Vec<OutItem>,
+  consec_fail: u32,
+) -> BurstState {
+  let mut in_flight: Vec<InFlightSend> = initial
+    .into_iter()
+    .map(|item| start_send(&spec.conn, inner, item))
+    .collect();
+  let mut state = BurstState::new(consec_fail);
+  poll_fn(|cx| {
+    if inner.closed.get() || link.is_removed() {
+      in_flight.clear();
+      return Poll::Ready(());
+    }
+    loop {
+      let mut progressed = false;
+      let mut idx = 0;
+      while idx < in_flight.len() {
+        match in_flight[idx].fut.as_mut().poll(cx) {
+          Poll::Ready(res) => {
+            let slot = in_flight.swap_remove(idx);
+            progressed = true;
+            handle_send_outcome(inner, link, res, slot.item, spec.allow_retry, &mut state);
+          }
+          Poll::Pending => idx += 1,
+        }
+      }
+      let can_pull = spec.allow_pull
+        && state.retry_items.is_empty()
+        && !state.saw_fatal_err
+        && link.conn_gen.get() == spec.conn_gen
+        && !inner.closed.get()
+        && !link.is_removed()
+        && !inner.is_blocked(link.peer);
+      if can_pull && in_flight.len() < MAX_PEER_INFLIGHT {
+        if let Some(next_item) = link.pop() {
+          in_flight.push(start_send(&spec.conn, inner, next_item));
+          progressed = true;
+        } else {
+          link.set_waker(cx.waker());
+        }
+      }
+      if !progressed {
+        break;
+      }
+    }
+    if in_flight.is_empty() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  state
+}
+
+async fn backoff_sleep<D: UdpDriver + 'static, S: SnapSpoolStore>(
+  inner: &NodeInner<D, S>,
+  link: &PeerLink<D>,
+  consec_fail: u32,
+) -> bool {
+  let shift = consec_fail.saturating_sub(1).min(5);
+  let base = inner.cfg.reconnect_backoff.max(Duration::from_millis(20));
+  let delay = base
+    .saturating_mul(1_u32 << shift)
+    .min(Duration::from_millis(500));
+  matches!(
+    select(
+      sleep(delay),
+      select(inner.wait_shutdown(), link.wait_removed()),
+    )
+    .await,
+    Either::Right(_)
+  )
 }
 
 struct ActiveTaskGuard<'a, D: UdpDriver, S: SnapSpoolStore> {
@@ -334,73 +631,78 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, S: SnapSpoolStore>(
       });
       continue;
     }
-    let mut res = match select(send_item_once(&inner, &link, &item), link.wait_removed()).await {
-      Either::Left(r) => r,
-      Either::Right(()) => break,
-    };
-    if matches!(
-      res,
-      Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining)
-    ) && !inner.closed.get()
-      && !link.is_removed()
-      && !inner.is_blocked(link.peer)
-    {
-      link.invalidate_conn();
-      res = match select(send_item_once(&inner, &link, &item), link.wait_removed()).await {
-        Either::Left(r) => r,
-        Either::Right(()) => break,
-      };
-    }
-    if inner.closed.get() || link.is_removed() {
-      break;
-    }
-    match res {
-      Ok(ack) if ack.ok => {
-        consec_fail = 0;
-        inner.update_stats(|s| {
-          s.sent_envelopes = s.sent_envelopes.saturating_add(1);
-        });
+    let Some(conn) = ensure_conn(&inner, &link).await else {
+      if inner.closed.get() || link.is_removed() {
+        break;
       }
-      Err(RpcErr::Timeout) => {
-        // Keep healthy QUIC connections intact and avoid a blocking 2x timeout retry.
-        consec_fail = 0;
-        inner.update_stats(|s| {
-          s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
-        });
-      }
-      Ok(_) | Err(RpcErr::Status { .. } | RpcErr::Codec(_)) => {
-        consec_fail = 0;
-        inner.update_stats(|s| {
-          s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
-        });
-      }
-      Err(err) => {
-        if matches!(
-          err,
-          RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining
-        ) {
-          link.invalidate_conn();
-        }
+      if !inner.is_blocked(link.peer) {
         inner.update_stats(|s| {
           s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
         });
         consec_fail = consec_fail.saturating_add(1);
-        let shift = consec_fail.saturating_sub(1).min(5);
-        let base = inner.cfg.reconnect_backoff.max(Duration::from_millis(20));
-        let delay = base
-          .saturating_mul(1_u32 << shift)
-          .min(Duration::from_millis(500));
-        if matches!(
-          select(
-            sleep(delay),
-            select(inner.wait_shutdown(), link.wait_removed()),
-          )
-          .await,
-          Either::Right(_)
-        ) {
+        if backoff_sleep(&inner, &link, consec_fail).await {
           break;
         }
       }
+      continue;
+    };
+    let spec = BurstSpec {
+      conn,
+      conn_gen: link.conn_gen.get(),
+      allow_pull: true,
+      allow_retry: true,
+    };
+    let mut state = match select(
+      send_burst(&inner, &link, spec, vec![item], consec_fail),
+      select(inner.wait_shutdown(), link.wait_removed()),
+    )
+    .await
+    {
+      Either::Left(s) => s,
+      Either::Right(_) => break,
+    };
+    consec_fail = state.consec_fail;
+    if inner.closed.get() || link.is_removed() {
+      break;
+    }
+    if !state.retry_items.is_empty() {
+      if let Some(fresh_conn) = ensure_conn(&inner, &link).await {
+        let retry_spec = BurstSpec {
+          conn: fresh_conn,
+          conn_gen: link.conn_gen.get(),
+          allow_pull: false,
+          allow_retry: false,
+        };
+        let retry_state = match select(
+          send_burst(&inner, &link, retry_spec, state.retry_items, consec_fail),
+          select(inner.wait_shutdown(), link.wait_removed()),
+        )
+        .await
+        {
+          Either::Left(s) => s,
+          Either::Right(_) => break,
+        };
+        consec_fail = retry_state.consec_fail;
+        state.saw_fatal_err |= retry_state.saw_fatal_err;
+      } else {
+        if inner.closed.get() || link.is_removed() {
+          break;
+        }
+        if !inner.is_blocked(link.peer) {
+          let cnt = state.retry_items.len() as u64;
+          inner.update_stats(|s| {
+            s.dropped_envelopes = s.dropped_envelopes.saturating_add(cnt);
+          });
+          consec_fail = consec_fail.saturating_add(1);
+          state.saw_fatal_err = true;
+        }
+      }
+    }
+    if inner.closed.get() || link.is_removed() {
+      break;
+    }
+    if state.saw_fatal_err && backoff_sleep(&inner, &link, consec_fail).await {
+      break;
     }
   }
   let _ = link.clear_queue();

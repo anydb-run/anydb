@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg(all(
   feature = "role-obj",
   feature = "role-kv",

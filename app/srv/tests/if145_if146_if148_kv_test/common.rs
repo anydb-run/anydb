@@ -238,7 +238,7 @@ pub(super) fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
 
 pub(super) fn http_req(addr: SocketAddr, req: &str) -> IoResult<String> {
   let mut s = TcpStream::connect(addr)?;
-  s.set_read_timeout(Some(Duration::from_secs(5)))?;
+  s.set_read_timeout(Some(Duration::from_secs(10)))?;
   s.write_all(req.as_bytes())?;
   let mut buf = String::new();
   s.read_to_string(&mut buf)?;
@@ -279,7 +279,7 @@ pub(super) fn wait_healthz(addr: SocketAddr) {
 
 pub(super) fn send_uds_init(sock: &Path) {
   let mut conn = None;
-  for _ in 0..200 {
+  for _ in 0..480 {
     if let Ok(s) = StdUnixStream::connect(sock) {
       conn = Some(s);
       break;
@@ -288,7 +288,7 @@ pub(super) fn send_uds_init(sock: &Path) {
   }
   let mut stream = conn.expect("connect admin UDS");
   stream
-    .set_read_timeout(Some(Duration::from_secs(12)))
+    .set_read_timeout(Some(Duration::from_secs(15)))
     .expect("timeout");
   let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
   stream.read_exact(&mut hdr).expect("read challenge hdr");

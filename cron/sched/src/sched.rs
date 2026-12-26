@@ -624,8 +624,7 @@ impl<C: CronStore + CronWakeSource, T: CronTarget, E: ErrorSink> ShardCronSched<
       let next_wake = self.store.next_wake_ms().await?;
 
       if next_wake.is_some_and(|due| due <= cur_ms) {
-        match self.tick_at(cur_ms, limit).await
-        {
+        match self.tick_at(cur_ms, limit).await {
           Ok(step) => {
             total.merge(step);
             if limit > 0 && step.polled >= limit {

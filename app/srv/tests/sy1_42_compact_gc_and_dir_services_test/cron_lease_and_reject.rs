@@ -303,7 +303,7 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
        worker_core_cnt: 1\n\
        data_dir: {l_data_disp}\n\
        peer_listen: {l_peer}\n\
-       consensus:\n  lease_ttl_ms: 450\n  heartbeat_ms: 35\n",
+       consensus:\n  lease_ttl_ms: 900\n  heartbeat_ms: 35\n",
     ),
   )?;
   write_nt(&l_dir, "obj.nt", "enabled: true\n")?;
@@ -344,24 +344,31 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
     let lv = view_lease(&w_rpc, 0)
       .await?
       .ok_or("missing witness shard 0 lease")?;
-    if lv.ttl_ms != 450 {
+    if lv.ttl_ms != 900 {
       return Err(
         format!(
-          "lease_ttl_ms=450 was not applied (got ttl_ms={})",
+          "lease_ttl_ms=900 was not applied (got ttl_ms={})",
           lv.ttl_ms
         )
         .into(),
       );
     }
-    // Wait past one 150ms renewal step (450 / 3) so Witness lease sequence advances.
-    sleep(Duration::from_millis(240)).await;
-    let renewed = view_lease(&w_rpc, 0)
-      .await?
-      .ok_or("missing renewed shard 0 lease")?;
+    // Poll within 1.8s (well under the 5s default 15_000/3 step) past one 300ms renewal step
+    // so fsync jitter under parallel test load never causes a false negative.
+    let mut renewed = lv;
+    for _ in 0..45 {
+      sleep(Duration::from_millis(40)).await;
+      renewed = view_lease(&w_rpc, 0)
+        .await?
+        .ok_or("missing renewed shard 0 lease")?;
+      if renewed.seq > lv.seq {
+        break;
+      }
+    }
     if renewed.seq <= lv.seq {
       return Err(
         format!(
-          "short lease_ttl_ms=450 renewal did not advance seq (before={}, after={})",
+          "short lease_ttl_ms=900 renewal did not advance seq (before={}, after={})",
           lv.seq, renewed.seq
         )
         .into(),

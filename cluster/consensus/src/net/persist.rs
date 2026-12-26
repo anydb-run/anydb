@@ -3,6 +3,7 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
+  mem::take,
   pin::pin,
   rc::Rc,
   time::Duration,
@@ -244,59 +245,89 @@ impl PersistQueue {
   }
 }
 
-struct InFlightGuard<D: UdpDriver, S: SnapSpoolStore> {
-  inner: Rc<NodeInner<D, S>>,
+const MAX_PERSIST_BATCH: usize = 64;
+
+struct InFlightSlot {
+  id: PersistId,
+  then: Vec<Envelope>,
   waiter: Option<PersistWaiter>,
   permit: Option<PersistPermit>,
 }
 
-impl<D: UdpDriver, S: SnapSpoolStore> InFlightGuard<D, S> {
-  fn new(inner: Rc<NodeInner<D, S>>, waiter: PersistWaiter, permit: PersistPermit) -> Self {
-    Self {
-      inner,
-      waiter: Some(waiter),
-      permit: Some(permit),
+struct BatchInFlightGuard<D: UdpDriver, S: SnapSpoolStore> {
+  inner: Rc<NodeInner<D, S>>,
+  slots: Vec<InFlightSlot>,
+}
+
+impl<D: UdpDriver, S: SnapSpoolStore> BatchInFlightGuard<D, S> {
+  fn new(
+    inner: Rc<NodeInner<D, S>>,
+    jobs: Vec<PersistJob>,
+  ) -> (Self, PersistMode, Vec<Vec<PersistRecord>>) {
+    let mode = jobs[0].mode;
+    let mut records_li = Vec::with_capacity(jobs.len());
+    let mut slots = Vec::with_capacity(jobs.len());
+    for job in jobs {
+      records_li.push(job.records);
+      slots.push(InFlightSlot {
+        id: job.id,
+        then: job.then,
+        waiter: Some(job.waiter),
+        permit: Some(job.permit),
+      });
     }
+    (Self { inner, slots }, mode, records_li)
   }
 
-  fn mark_idle(&self) {
-    self.inner.persist_in_flight.set(false);
-  }
-
-  fn take_permit(&mut self) -> Option<PersistPermit> {
-    self.permit.take()
-  }
-
-  fn finish(&mut self, res: DriverResult<()>) {
-    self.inner.persist_in_flight.set(false);
-    if let Some(w) = self.waiter.take() {
-      w.finish(res);
+  fn finish_all(&mut self, res: DriverResult<()>) {
+    self.inner.persist_in_flight.set(0);
+    for slot in &mut self.slots {
+      if let Some(w) = slot.waiter.take() {
+        w.finish(res.clone());
+      }
+      drop(slot.permit.take());
     }
-    drop(self.permit.take());
   }
 }
 
-impl<D: UdpDriver, S: SnapSpoolStore> Drop for InFlightGuard<D, S> {
+impl<D: UdpDriver, S: SnapSpoolStore> Drop for BatchInFlightGuard<D, S> {
   fn drop(&mut self) {
-    self.inner.persist_in_flight.set(false);
-    if let Some(w) = self.waiter.take() {
-      w.finish(Err(DriverErr::Closed));
+    self.inner.persist_in_flight.set(0);
+    for slot in &mut self.slots {
+      if let Some(w) = slot.waiter.take() {
+        w.finish(Err(DriverErr::Closed));
+      }
+      drop(slot.permit.take());
     }
-    drop(self.permit.take());
   }
 }
 
 impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
-  pub(super) async fn next_persist_job(&self) -> Option<PersistJob> {
+  pub(super) async fn next_persist_batch(&self) -> Option<Vec<PersistJob>> {
     loop {
       if self.closed.get() {
         return None;
       }
       {
         let mut pq = self.persist_queue.borrow_mut();
-        if let Some(job) = pq.queue.pop_front() {
-          self.persist_in_flight.set(true);
-          return Some(job);
+        if let Some(first) = pq.queue.pop_front() {
+          let mut batch = Vec::with_capacity(1);
+          let is_append = matches!(first.mode, PersistMode::Append);
+          batch.push(first);
+          if is_append {
+            while batch.len() < MAX_PERSIST_BATCH
+              && matches!(
+                pq.queue.front().map(|job| job.mode),
+                Some(PersistMode::Append)
+              )
+            {
+              if let Some(next) = pq.queue.pop_front() {
+                batch.push(next);
+              }
+            }
+          }
+          self.persist_in_flight.set(batch.len());
+          return Some(batch);
         }
       }
       let mut fut = pin!(self.persist_notify.notified());
@@ -374,64 +405,89 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
   inner: Rc<NodeInner<D, L::Spool>>,
   mut log: L,
 ) {
-  while let Some(job) = inner.next_persist_job().await {
-    let mut guard = InFlightGuard::new(Rc::clone(&inner), job.waiter, job.permit);
+  while let Some(batch) = inner.next_persist_batch().await {
+    let (mut guard, mode, mut records_li) = BatchInFlightGuard::new(Rc::clone(&inner), batch);
     if inner.closed.get() {
-      guard.finish(Err(DriverErr::Closed));
+      guard.finish_all(Err(DriverErr::Closed));
       break;
     }
-    let res = match job.mode {
-      PersistMode::Append => log.append_batch(&job.records).await,
-      PersistMode::Replace => log.replace_checkpoint(&job.records).await,
+    let res = match mode {
+      PersistMode::Append => {
+        if records_li.len() == 1 {
+          log.append_batch(&records_li[0]).await
+        } else {
+          let total: usize = records_li.iter().map(Vec::len).sum();
+          let mut combined = Vec::with_capacity(total);
+          for mut recs in records_li.drain(..) {
+            combined.append(&mut recs);
+          }
+          let out = log.append_batch(&combined).await;
+          records_li.push(combined);
+          out
+        }
+      }
+      PersistMode::Replace => log.replace_checkpoint(&records_li[0]).await,
     };
     match res {
       Ok(()) => {
         if inner.closed.get() {
-          guard.finish(Err(DriverErr::Closed));
+          guard.finish_all(Err(DriverErr::Closed));
           break;
         }
-        for rec in &job.records {
-          if let PersistRecord::Snapshot(snap) = rec {
-            let mut ls = inner.last_snapshot.borrow_mut();
-            if ls
-              .as_ref()
-              .is_none_or(|prev| snap.through_slot >= prev.through_slot)
-            {
-              *ls = Some(snap.clone());
+        for recs in &records_li {
+          for rec in recs {
+            if let PersistRecord::Snapshot(snap) = rec {
+              let mut ls = inner.last_snapshot.borrow_mut();
+              if ls
+                .as_ref()
+                .is_none_or(|prev| snap.through_slot >= prev.through_slot)
+              {
+                *ls = Some(snap.clone());
+              }
             }
           }
         }
-        inner.send_envelopes(job.then);
-        let mut permits = Vec::new();
-        if let Some(p) = guard.take_permit() {
-          permits.push(p);
-        }
-        let follow_res = {
-          let mut rep = inner.replica.borrow_mut();
-          if rep.is_fenced() {
-            Err(ConsensusErr::Fenced)
-          } else {
-            rep.step_persisted_with(job.id, |emitted| {
-              let needed = emitted.saturating_add(1);
-              while permits.len() < needed {
-                let Some(extra) = inner.try_acquire_persist_permit_unfenced() else {
-                  return false;
-                };
-                permits.push(extra);
+        let total = guard.slots.len();
+        for idx in 0..total {
+          let then = take(&mut guard.slots[idx].then);
+          let id = guard.slots[idx].id;
+          inner.send_envelopes(then);
+          let mut permits = Vec::new();
+          if let Some(p) = guard.slots[idx].permit.take() {
+            permits.push(p);
+          }
+          let follow_res = {
+            let mut rep = inner.replica.borrow_mut();
+            if rep.is_fenced() {
+              Err(ConsensusErr::Fenced)
+            } else {
+              rep.step_persisted_with(id, |emitted| {
+                let needed = emitted.saturating_add(1);
+                while permits.len() < needed {
+                  let Some(extra) = inner.try_acquire_persist_permit_unfenced() else {
+                    return false;
+                  };
+                  permits.push(extra);
+                }
+                true
+              })
+            }
+          };
+          inner
+            .persist_in_flight
+            .set(total.saturating_sub(idx.saturating_add(1)));
+          match follow_res {
+            Ok(follow) => {
+              let _ = inner.apply_actions(follow, permits);
+              if let Some(w) = guard.slots[idx].waiter.take() {
+                w.finish(Ok(()));
               }
-              true
-            })
-          }
-        };
-        match follow_res {
-          Ok(follow) => {
-            guard.mark_idle();
-            let _ = inner.apply_actions(follow, permits);
-            guard.finish(Ok(()));
-          }
-          Err(err) => {
-            drop(permits);
-            guard.finish(Err(DriverErr::from(err)));
+            }
+            Err(err) => {
+              drop(permits);
+              guard.finish_all(Err(DriverErr::from(err)));
+              break;
+            }
           }
         }
       }
@@ -439,7 +495,7 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
         let fence_acts = inner.replica.borrow_mut().fence();
         let _ = inner.apply_actions(fence_acts, Vec::new());
         inner.fail_all_persist(err.clone());
-        guard.finish(Err(err));
+        guard.finish_all(Err(err));
         break;
       }
     }

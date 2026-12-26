@@ -65,7 +65,7 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) persist_queue: RefCell<PersistQueue>,
   pub(super) persist_notify: Notify,
   pub(super) persist_sem: Rc<Semaphore>,
-  pub(super) persist_in_flight: Cell<bool>,
+  pub(super) persist_in_flight: Cell<usize>,
   pub(super) pending_persist_waiters: Rc<Cell<usize>>,
   pub(super) server: RpcServer<D>,
   pub(super) client_ep: PlainEndpoint<D>,
@@ -386,7 +386,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
               waiter: waiter.clone(),
               permit: job_permit,
             });
-            let cur = pq.queue.len() + usize::from(self.persist_in_flight.get());
+            let cur = pq.queue.len() + self.persist_in_flight.get();
             drop(pq);
             self.persist_notify.notify_one();
             self.update_stats(|s| {

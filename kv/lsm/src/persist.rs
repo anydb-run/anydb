@@ -8,8 +8,8 @@ use core::{
 use std::collections::VecDeque;
 
 use anydb_kv_format::{
-  CompressionKind, FormatErr, Manifest, ManifestLimits, ManifestLoadErr, VersionEdit, WalOp,
-  WalRecord, apply_version_edit_with_domain, decode_wal_stream, encode_version_edit_with_domain,
+  CompressionKind, FormatErr, Manifest, ManifestLoadErr, VersionEdit, WalOp, WalRecord,
+  apply_version_edit_with_domain, decode_wal_stream, encode_version_edit_with_domain,
   encode_wal_batch_ref, encode_wal_frame_ref, join_bounded, load_manifest_with_edits_with_domain,
   try_encode_manifest_with_domain,
 };
