@@ -41,7 +41,7 @@ impl MockPluginRegistry {
       self.register_func(func.clone());
     }
     for op in plugin.op_li() {
-      self.op_li.push(op.clone());
+      self.register_op(op.clone());
     }
     for ty in plugin.type_li() {
       self.type_map.insert(norm_key(ty.name.as_ref()), ty.clone());
@@ -61,18 +61,81 @@ impl MockPluginRegistry {
       .insert(norm_key(manifest.name.as_ref()), manifest);
   }
 
-  /// Registers one function overload under its canonical lower-case name.
+  /// Registers or replaces one function overload under its canonical lower-case name.
   pub fn register_func(&mut self, func: PluginFuncDef) {
-    self
+    let entry = self
       .func_map
       .entry(norm_key(func.name.as_ref()))
-      .or_default()
-      .push(func);
+      .or_default();
+    if let Some(existing) = entry
+      .iter_mut()
+      .find(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
+    {
+      *existing = func;
+    } else {
+      entry.push(func);
+    }
   }
 
-  fn match_arity(def: &PluginFuncDef, arg_cnt: usize) -> bool {
-    let expected = def.arg_ty_li.len();
-    arg_cnt == expected || (def.variadic && arg_cnt >= expected)
+  /// Registers or replaces one operator overload by `(symbol, left_ty, right_ty)`.
+  pub fn register_op(&mut self, op: PluginOpDef) {
+    if let Some(existing) = self.op_li.iter_mut().find(|prev| {
+      prev.symbol.as_ref() == op.symbol.as_ref()
+        && prev.left_ty == op.left_ty
+        && prev.right_ty == op.right_ty
+    }) {
+      *existing = op;
+    } else {
+      self.op_li.push(op);
+    }
+  }
+
+  /// Returns total number of registered function overloads across all names.
+  #[inline]
+  #[must_use]
+  pub fn func_cnt(&self) -> usize {
+    self.func_map.values().map(Vec::len).sum()
+  }
+
+  /// Returns total number of registered operator overloads.
+  #[inline]
+  #[must_use]
+  pub const fn op_cnt(&self) -> usize {
+    self.op_li.len()
+  }
+
+  fn resolve_func_ref(&self, name: &str, arg_cnt: usize) -> Option<&PluginFuncDef> {
+    let key = norm_key(name);
+    let cand_li = self.func_map.get(key.as_ref())?;
+    let mut variadic: Option<&PluginFuncDef> = None;
+    for def in cand_li {
+      if !def.variadic && def.arg_ty_li.len() == arg_cnt {
+        return Some(def);
+      }
+      if variadic.is_none() && def.variadic && arg_cnt >= def.arg_ty_li.len() {
+        variadic = Some(def);
+      }
+    }
+    variadic
+  }
+
+  fn match_typed_variadic(def: &PluginFuncDef, arg_ty_li: &[SqlType]) -> bool {
+    if !def.variadic {
+      return false;
+    }
+    let Some((prefix, tail)) = arg_ty_li.split_at_checked(def.arg_ty_li.len()) else {
+      return false;
+    };
+    if *prefix != *def.arg_ty_li {
+      return false;
+    }
+    if tail.is_empty() {
+      return true;
+    }
+    let Some(&tail_ty) = def.arg_ty_li.last() else {
+      return false;
+    };
+    tail.iter().all(|&ty| ty == tail_ty)
   }
 }
 
@@ -83,32 +146,28 @@ impl PluginCatalogView for MockPluginRegistry {
   }
 
   fn resolve_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
-    let key = norm_key(name);
-    self
-      .func_map
-      .get(key.as_ref())?
-      .iter()
-      .find(|def| Self::match_arity(def, arg_cnt))
-      .cloned()
+    self.resolve_func_ref(name, arg_cnt).cloned()
   }
 
   fn func_returns_set(&self, name: &str, arg_cnt: usize) -> bool {
-    let key = norm_key(name);
     self
-      .func_map
-      .get(key.as_ref())
-      .and_then(|li| li.iter().find(|def| Self::match_arity(def, arg_cnt)))
+      .resolve_func_ref(name, arg_cnt)
       .is_some_and(|def| def.returns_set)
   }
 
   fn resolve_func_typed(&self, name: &str, arg_ty_li: &[SqlType]) -> Option<PluginFuncDef> {
     let key = norm_key(name);
-    self
-      .func_map
-      .get(key.as_ref())?
-      .iter()
-      .find(|def| def.arg_ty_li.as_ref() == arg_ty_li)
-      .cloned()
+    let cand_li = self.func_map.get(key.as_ref())?;
+    let mut variadic: Option<&PluginFuncDef> = None;
+    for def in cand_li {
+      if !def.variadic && def.arg_ty_li.as_ref() == arg_ty_li {
+        return Some(def.clone());
+      }
+      if variadic.is_none() && Self::match_typed_variadic(def, arg_ty_li) {
+        variadic = Some(def);
+      }
+    }
+    variadic.cloned()
   }
 
   fn resolve_op(

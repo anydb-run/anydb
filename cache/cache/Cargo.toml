@@ -28,6 +28,7 @@ ihash.workspace = true
 s3fifo.workspace = true
 thiserror.workspace = true
 tinylfu.workspace = true
+zerocopy.workspace = true
 hio_buf.workspace = true
 hio_ctrl.workspace = true
 hio_exec.workspace = true

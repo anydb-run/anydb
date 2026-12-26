@@ -7,10 +7,11 @@ use core::{
   pin::Pin,
   result::Result as CoreResult,
   task::Poll,
+  time::Duration,
 };
 use std::time::Instant;
 
-use anydb_base::{KeyRange, TimeoutBudget, Tso, cas_backoff_wait};
+use anydb_base::{KeyRange, TimeoutBudget, TimeoutKind, Tso, cas_backoff_wait};
 use anydb_rel_sys::{
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsagePubRow,
   UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
@@ -19,7 +20,7 @@ use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, ShardFence, W
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{EngineId, KeyBuf, TableId};
 use anydb_store::KvRelEngine;
-use hio_exec::yield_now;
+use hio_exec::{sleep, yield_now};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ordkey::next_key;
@@ -42,6 +43,8 @@ pub const MAX_CAS_ROUND: u32 = 16;
 const SCAN_PAGE_CNT: usize = 256;
 /// Target row count per blind-overwrite transaction.
 pub const WRITE_BATCH_CNT: usize = 512;
+/// Bounded topology-refresh retry rounds while a shard is relocating or acquiring its lease.
+const MAX_TOPO_STALE_ROUND: u32 = 40;
 /// Maximum serialized mutation bytes per chunk to keep batches bounded.
 const WRITE_BATCH_BYTE_LIMIT: usize = 224 * 1024;
 /// Maximum concurrent chunk transactions submitted per wave.
@@ -61,6 +64,8 @@ pub(crate) enum CasAttempt<T> {
   Done(T),
   /// The optimistic commit lost a CAS race and may be retried.
   Conflict,
+  /// Synchronous routing saw a cold or relocating shard and must wait for lease acquisition.
+  TopoStale,
 }
 
 /// Transaction mutation operation used by usage folding and lifecycle updates.
@@ -193,8 +198,9 @@ pub(crate) fn cas_commit_result<T, V>(
 ) -> Result<CasAttempt<T>> {
   match result {
     Ok(_) => Ok(CasAttempt::Done(value)),
+    Err(KvErr::StaleEpoch { .. } | KvErr::NotOwner { .. }) => Ok(CasAttempt::TopoStale),
     Err(err) if is_cas_conflict(&err) => Ok(CasAttempt::Conflict),
-    Err(KvErr::LockTimeout) => Err(Error::Timeout(anydb_base::TimeoutKind::Lock)),
+    Err(KvErr::LockTimeout) => Err(Error::Timeout(TimeoutKind::Lock)),
     Err(err) => Err(Error::Kv(err)),
   }
 }
@@ -206,6 +212,7 @@ where
   Fut: Future<Output = Result<CasAttempt<T>>>,
 {
   let mut round = 0_u32;
+  let mut topo_round = 0_u32;
   loop {
     match attempt(round).await? {
       CasAttempt::Done(value) => return Ok(value),
@@ -218,6 +225,30 @@ where
         }
         cas_backoff_wait(next, budget).await?;
         round = next;
+      }
+      CasAttempt::TopoStale => {
+        let next = topo_round.saturating_add(1);
+        if next >= MAX_TOPO_STALE_ROUND {
+          return Err(Error::Conflict {
+            rounds: MAX_CAS_ROUND,
+          });
+        }
+        let step_ms = u64::from(next.min(4)) * 25;
+        let wait_dur = match budget.effective_deadline() {
+          Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+              return Err(Error::Timeout(
+                budget.expired_kind_or_default(now, TimeoutKind::Statement),
+              ));
+            }
+            Duration::from_millis(step_ms).min(dl.saturating_duration_since(now))
+          }
+          None => Duration::from_millis(step_ms),
+        };
+        sleep(wait_dur).await;
+        budget.check(Instant::now())?;
+        topo_round = next;
       }
     }
   }

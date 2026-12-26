@@ -1,6 +1,6 @@
 //! R03 static-table key layout and `KvRelEngine` mounting for admin control plane.
 
-use anydb_base::{KeyBound, KeyRange, PrefixRange};
+use anydb_base::KeyRange;
 pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_rel_sys::{
   CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA,
@@ -10,7 +10,7 @@ use anydb_rel_sys::{
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableSchema};
 use anydb_spi_type::{EngineId, KeyBuf, RowCodec, RowScratch, TableId};
-use anydb_store::{KvRelEngine, KvRelTable};
+use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key};
 use anydb_usage::SUBJECT_DB;
 
 use crate::error::{Error, Result};
@@ -82,38 +82,19 @@ pub(crate) fn table_shard_range(schema: &'static TableSchema, shard: ShardKey) -
 
 pub(crate) type RelRowKeyParts<'a> = (u8, u64, TableId, &'a [u8]);
 
-/// Parses `(shard_tag, shard_u64, table_id, handle)` from a colocated/system key.
+/// Parses `(shard_tag, shard_u64, table_id, handle)` from a colocated `b's'` row key.
 #[inline]
 pub(crate) fn parse_rel_row_key(key: &[u8]) -> Option<RelRowKeyParts<'_>> {
-  let &kind = key.first()?;
-  if kind == b's' && key.len() >= 19 && key[1] == 8 && key[18] == b'r' {
-    let shard = u64::from_be_bytes(key[2..10].try_into().ok()?);
-    let table = TableId::new(u64::from_be_bytes(key[10..18].try_into().ok()?));
-    return Some((kind, shard, table, &key[19..]));
-  }
-  if kind == b'g' && key.len() >= 10 && key[9] == b'r' {
-    let table = TableId::new(u64::from_be_bytes(key[1..9].try_into().ok()?));
-    return Some((kind, 0, table, &key[10..]));
-  }
-  None
-}
-
-/// Builds a half-open scan range inside `[start, end)` optionally resuming strictly after `after_key`.
-#[inline]
-pub fn scan_range_from(prefix: &[u8], after: Option<&[u8]>) -> KeyRange {
-  let (_, end_opt) = PrefixRange::new(prefix).into_bound();
-  let start = match after {
-    Some(last) => {
-      let mut key = Vec::with_capacity(prefix.len() + last.len() + 1);
-      key.extend_from_slice(prefix);
-      key.extend_from_slice(last);
-      key.push(0);
-      key
-    }
-    None => prefix.to_vec(),
+  let DecodedKey::Row {
+    table,
+    shard,
+    handle,
+  } = decode_kv_key(key).ok()??
+  else {
+    return None;
   };
-  let end = end_opt.map_or(KeyBound::Unbounded, KeyBound::Excluded);
-  KeyRange::with_bound(KeyBound::Included(start), end)
+  let shard_u64 = u64::from_be_bytes(shard.try_into().ok()?);
+  Some((b's', shard_u64, table, handle))
 }
 
 /// Canonical R03 `usage_pub` (`13`) key for a published database usage manifest.
@@ -126,26 +107,19 @@ pub fn usage_pub_manifest_key(org_id: u64, month: u32, engine: EngineId, db_id: 
     subject_kind: SUBJECT_DB,
     subject_id: db_id,
   };
-  let handle = pk.to_handle();
-  let mut out = Vec::with_capacity(19 + handle.as_slice().len());
-  out.push(b's');
-  out.push(8);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(&USAGE_PUB_SCHEMA.table_id.get().to_be_bytes());
-  out.push(b'r');
-  out.extend_from_slice(handle.as_slice());
-  out
+  rel_row_key(&USAGE_PUB_SCHEMA, &pk)
+    .map(KeyBuf::into_vec)
+    .unwrap_or_default()
 }
 
 /// Extracts `(org_id, month, engine, db_id)` from an encoded R03 `usage_pub` manifest key.
 #[must_use]
 pub fn parse_usage_pub_manifest_key(key: &[u8]) -> Option<(u64, u32, EngineId, u64)> {
-  let (_, tenant_id, table_id, handle) = parse_rel_row_key(key)?;
-  if table_id != UsagePubRow::TABLE {
+  let (kind, tenant_id, table_id, handle) = parse_rel_row_key(key)?;
+  if kind != b's' || tenant_id == 0 || table_id != UsagePubRow::TABLE {
     return None;
   }
-  let mut pk = UsagePubRowKey::decode(handle).ok()?;
-  pk.tenant_id = tenant_id;
+  let pk = UsagePubRowKey::decode(handle).ok()?;
   if pk.subject_kind != SUBJECT_DB || pk.subject_id == 0 {
     return None;
   }

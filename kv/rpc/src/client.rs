@@ -469,8 +469,35 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       if let Err(err) = check_budget_deadline(budget, deadline_ns) {
         break Err(RouteRetryErr::App(err));
       }
-      let target = match state.resolve(&self.router.borrow(), &mut selector, now) {
+      let resolved = {
+        let router = self.router.borrow();
+        state.resolve(&router, &mut selector, now)
+      };
+      let target = match resolved {
         Ok(t) => t,
+        Err(RouteErr::NotRoutable(owner)) if self.topo_refresh.is_some() => {
+          let err_shard = match &selector {
+            RetrySelector::Key(k) => {
+              let router = self.router.borrow();
+              router.shard_for_key(k).unwrap_or_else(|_| ShardId::new(0))
+            }
+            RetrySelector::Shard { shard, .. } => *shard,
+          };
+          let Ok(attempt) = state.bump_attempt(err_shard, self.max_retry) else {
+            break Err(RouteRetryErr::Route(RouteErr::NotRoutable(owner)));
+          };
+          let applied = match self
+            .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
+            .await
+          {
+            Ok(v) => v,
+            Err(err) => break Err(err),
+          };
+          if !applied && (attempt > 3 || !self.retry_backoff(budget, attempt).await) {
+            break Err(RouteRetryErr::Route(RouteErr::NotRoutable(owner)));
+          }
+          continue;
+        }
         Err(err) => break Err(RouteRetryErr::Route(err)),
       };
       last_target = Some(target);
@@ -517,6 +544,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             {
               break Err(RouteRetryErr::Route(err));
             }
+          }
+          if self.topo_refresh.is_some() && state.attempt() >= 2 {
+            let _ = self.retry_backoff(budget, state.attempt()).await;
           }
         }
         Err(RouteRetryErr::App(KvRpcErr::NotHeld(err_shard))) if self.topo_refresh.is_some() => {

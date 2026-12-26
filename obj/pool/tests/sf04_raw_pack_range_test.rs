@@ -157,9 +157,10 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
     .flat_map(|d| d.range_calls.borrow().clone())
     .collect();
   assert!(!ranges.is_empty());
+  let chunk1_marker = format!("c0/{}/", key.as_str());
   for (shard_key, r) in &ranges {
     assert!(
-      shard_key.contains("/c/1/"),
+      shard_key.contains(&chunk1_marker),
       "expected only chunk 1 shard, got {shard_key}"
     );
     assert!(r.len <= len1, "sub-shard read amplified: {r:?}");
@@ -232,11 +233,12 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
     .unwrap();
 
   let mut shard_obj_cnt = 0_usize;
+  let chunk0_marker = format!("o/{}/", pack_key.as_str());
   for d in &drives {
     let page = d.list_page(&ListPageReq::prefix("", 1024)).await.unwrap();
     for item in page.item_li {
       assert!(
-        !item.key.as_str().contains("/c/"),
+        item.key.as_str().contains(&chunk0_marker),
         "packed batch must seal as 1 contiguous Raw chunk, found multi-chunk shard {}",
         item.key.as_str()
       );

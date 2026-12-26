@@ -546,7 +546,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       };
       let rid = slot.region_id();
       let cur_epoch = state.region_li[rid].epoch;
-      if cur_epoch != u64::from(slot.epoch()) {
+      if cur_epoch == 0 || (cur_epoch as u32) != slot.epoch_lo() {
         drop(state);
         self.state.borrow_mut().evict_stale_if_same(kh, slot);
         return Ok(None);
@@ -610,7 +610,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       state.is_slot_live(slot)
         && state.index.get(&kh).is_some_and(|cur| {
           cur.region_id() == slot.region_id()
-            && cur.epoch() == slot.epoch()
+            && cur.epoch_lo() == slot.epoch_lo()
             && cur.off() == slot.off()
         })
     };
@@ -696,7 +696,7 @@ impl<D: FsExtDriver> RegionCache<D> {
   }
 
   async fn reclaim_region_locked(&self, region_id: usize, new_gen: u64) -> DiskCacheResult<()> {
-    if new_gen > u64::from(u32::MAX) {
+    if new_gen == 0 {
       return Err(DiskCacheErr::InvalidCfg);
     }
     let direct_req = self.state.borrow().direct_active;
@@ -724,6 +724,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(evicted_cnt);
       state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);
     }
+    state.purge_before_epoch_wrap(region_id, new_gen);
     state.active_id = region_id;
     state.region_li[region_id] = RegionMeta {
       epoch: new_gen,

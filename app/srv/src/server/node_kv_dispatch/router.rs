@@ -1,7 +1,12 @@
 //! Shard orphan takeover watcher, shard control router, and peer KV RPC server.
 
-use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{collections::VecDeque, net::SocketAddr, rc::Rc, time::Instant};
+use core::{cell::RefCell, mem, pin::pin, time::Duration};
+use std::{
+  collections::{BTreeSet, VecDeque},
+  net::SocketAddr,
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{TopoSnapshot, TopoView};
@@ -29,10 +34,10 @@ use super::{
 };
 use crate::error::{Error, Result};
 
-const TAKEOVER_MAX_WORKERS: usize = 4;
+const TAKEOVER_MAX_WORKERS: usize = 8;
 const TAKEOVER_BUDGET: Duration = Duration::from_millis(DEFAULT_LEASE_TTL_MS + 5_000);
 const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
-const TAKEOVER_DOWN_OWNER_BACKOFF: Duration = Duration::from_millis(500);
+const TAKEOVER_DOWN_OWNER_BACKOFF: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 struct TakeoverPool {
@@ -68,6 +73,7 @@ fn collect_local_takeover_candidates(
   sc: u32,
   snap: &TopoSnapshot,
   known_ov: &HashMap<u64, NodeId>,
+  orphan_sids: &BTreeSet<u64>,
 ) -> Vec<u64> {
   let Ok(mut router) = ClusterRouter::new(spi_node, sc, TopoView::default()) else {
     return Vec::new();
@@ -76,8 +82,8 @@ fn collect_local_takeover_candidates(
     return Vec::new();
   }
   let mut out = Vec::new();
-  for sid in 0..u64::from(sc) {
-    if known_ov.contains_key(&sid) {
+  for &sid in orphan_sids {
+    if sid >= u64::from(sc) || known_ov.contains_key(&sid) {
       continue;
     }
     if let Ok(target) = router.route_shard(ShardId::new(sid), DeadlineMs(0))
@@ -131,10 +137,9 @@ async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shut
         let Ok((_, _, snap)) = mesh.topo.build_snapshot().await else {
           break;
         };
-        let owner_down = snap
-          .member_li
-          .iter()
-          .any(|m| m.id == NodeId(owner) && m.state == MemberState::Down);
+        let owner_down = snap.member_li.iter().any(|m| {
+          m.id == NodeId(owner) && matches!(m.state, MemberState::Down | MemberState::Draining)
+        });
         if !owner_down {
           break;
         }
@@ -223,11 +228,12 @@ pub(super) fn spawn_orphan_takeover_watcher(
 ) -> Result<ListenerHandle> {
   let (w_stop, pool) = (stop.clone(), Rc::new(RefCell::new(TakeoverPool::default())));
   try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let (mut last_ver, mut pending_scan) = (0_u64, false);
-    let (mut known_active, mut down_set, mut known_ov) = (
+    let mut last_ver = 0_u64;
+    let (mut known_active, mut down_set, mut known_ov, mut orphan_sids) = (
       HashSet::new(),
       HashSet::new(),
       HashMap::<u64, NodeId>::new(),
+      BTreeSet::<u64>::new(),
     );
     loop {
       if w_stop.hit() {
@@ -250,15 +256,12 @@ pub(super) fn spawn_orphan_takeover_watcher(
         continue;
       }
       last_ver = snap.ver.0;
-      let mut newly_down = false;
       for m in &snap.member_li {
         if m.id == spi_node {
           continue;
         }
-        if m.state == MemberState::Down {
-          if known_active.contains(&m.id) && down_set.insert(m.id) {
-            newly_down = true;
-          }
+        if matches!(m.state, MemberState::Down | MemberState::Draining) {
+          let _ = down_set.insert(m.id);
           known_active.remove(&m.id);
         } else {
           down_set.remove(&m.id);
@@ -269,23 +272,23 @@ pub(super) fn spawn_orphan_takeover_watcher(
       for &(shard, ov, _) in &snap.shard_override_li {
         cur_ov.insert(shard.0, ov.owner);
       }
-      let cleared_down = known_ov.iter().any(|(sid, &prev)| {
-        prev != spi_node
+      for (sid, &prev) in &known_ov {
+        if prev != spi_node
           && !cur_ov.contains_key(sid)
           && (down_set.contains(&prev) || !known_active.contains(&prev))
-      });
-      known_ov = cur_ov;
-      if newly_down || cleared_down {
-        pending_scan = true;
+        {
+          orphan_sids.insert(*sid);
+        }
       }
+      known_ov = cur_ov;
       let self_active = snap.member_li.iter().any(|m| {
         m.id == spi_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
       });
-      if !self_active || !pending_scan {
+      if !self_active || orphan_sids.is_empty() {
         continue;
       }
-      pending_scan = false;
-      let candidates = collect_local_takeover_candidates(spi_node, sc, &snap, &known_ov);
+      let take_set = mem::take(&mut orphan_sids);
+      let candidates = collect_local_takeover_candidates(spi_node, sc, &snap, &known_ov, &take_set);
       dispatch_bounded_takeovers(spi_node, &mesh, &w_stop, &pool, candidates);
     }
     pool.borrow_mut().queue.clear();

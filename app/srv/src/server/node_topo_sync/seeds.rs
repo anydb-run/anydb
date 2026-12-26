@@ -1,7 +1,7 @@
 //! Seed connection pool, bounded seed retry helper, and topology mutation clients.
 
 #[cfg(feature = "role-kv")]
-use core::future::Future;
+use core::{cell::RefCell, future::Future, mem};
 use core::{result::Result as CoreResult, time::Duration};
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
@@ -11,7 +11,7 @@ use anydb_cluster_topo::encode_endpoint_set;
 #[cfg(feature = "role-kv")]
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
-use hio::{Either, select, time::sleep};
+use hio::{Either, select, time::sleep, try_spawn_local_in};
 use hio::{PlatDriver, current_net_core, time::timeout};
 #[cfg(feature = "role-kv")]
 use hio_exec::{Deadline, timeout_at};
@@ -32,6 +32,7 @@ use crate::{
   server::{
     node::{ephemeral_bind_for, plain_cfg},
     node_topo::{M_TOPO_SNAPSHOT, SVC_TOPO, TopoSyncPayload, WireSnapReq, WireSyncResp},
+    sched::BACKGROUND_GROUP,
   },
 };
 
@@ -473,7 +474,8 @@ pub async fn announce_to_seeds(
   }
 }
 
-/// Sends one bounded non-active drain announcement to seeds on graceful shutdown.
+/// Broadcasts one bounded non-active drain announcement concurrently across seeds on shutdown,
+/// retrying transient leader-election windows until a seed commits or the deadline expires.
 #[cfg(feature = "role-kv")]
 pub(in crate::server) async fn announce_drain_to_seeds(
   cache: &mut SeedConnCache,
@@ -481,20 +483,116 @@ pub(in crate::server) async fn announce_drain_to_seeds(
   core_idx: usize,
   req: &TopoAnnounceReq,
 ) -> Result<(u32, TopoSnapshot)> {
+  if seed_addr_li.is_empty() {
+    return Err(Error::Invalid(String::from(
+      "seed_addr_li cannot be empty for drain_announce",
+    )));
+  }
+  const DRAIN_CONN_TIMEOUT: Duration = Duration::from_millis(250);
+  const DRAIN_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+  const DRAIN_RETRY_BACKOFF: Duration = Duration::from_millis(120);
+  let total_budget = if seed_addr_li.len() > 1 {
+    Duration::from_millis(2_400)
+  } else {
+    Duration::from_millis(900)
+  };
+  let deadline = Deadline::Instant(Instant::now() + total_budget);
   let wire_req = encode_announce_wire(req);
-  send_topo_mutation_to_seeds(
-    cache,
-    seed_addr_li,
-    core_idx,
-    &wire_req,
-    (
-      M_TOPO_ANNOUNCE,
-      "drain_announce",
-      Duration::from_millis(250),
-      Duration::from_millis(400),
-    ),
-  )
-  .await
+  let mut last_err = String::from("no kv peer seeds reached");
+  loop {
+    let results = Rc::new(RefCell::new(Vec::with_capacity(seed_addr_li.len())));
+    let mut handles = Vec::with_capacity(seed_addr_li.len());
+    for &addr in seed_addr_li {
+      let ep = match cached_ep_for(core_idx, addr, &mut cache.v4_ep, &mut cache.v6_ep) {
+        Ok(ep) => ep,
+        Err(err) => {
+          last_err = err.to_string();
+          continue;
+        }
+      };
+      let req_owned = wire_req.clone();
+      let res_out = Rc::clone(&results);
+      if let Ok(h) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+        let outcome = async {
+          let conn = timeout_at(deadline, timeout(DRAIN_CONN_TIMEOUT, ep.connect(addr)))
+            .await
+            .map_err(|_| format!("connect `{addr}` budget elapsed"))?
+            .map_err(|_| format!("connect `{addr}` timed out"))?
+            .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
+          let rpc = RpcClient::new(conn);
+          let wire = timeout_at(
+            deadline,
+            timeout(
+              DRAIN_RPC_TIMEOUT,
+              rpc.unary_with_opts::<WireAnnounceReq, WireSyncResp>(
+                SVC_TOPO,
+                M_TOPO_ANNOUNCE,
+                &req_owned,
+                CallOpts::default().with_timeout(DRAIN_RPC_TIMEOUT),
+              ),
+            ),
+          )
+          .await
+          .map_err(|_| format!("topo drain_announce `{addr}` budget elapsed"))?
+          .map_err(|_| format!("topo drain_announce RPC to `{addr}` timed out"))?
+          .map_err(|e| e.to_string())?;
+          match wire_to_sync_payload(wire)? {
+            TopoSyncPayload::Snapshot {
+              shard_count, snap, ..
+            } => Ok((shard_count, snap)),
+            _ => Err(String::from(
+              "unexpected non-snapshot response for drain_announce",
+            )),
+          }
+        }
+        .await;
+        res_out.borrow_mut().push(outcome);
+        Ok::<(), Error>(())
+      }) {
+        handles.push(h);
+      }
+    }
+    for h in handles {
+      let _ = h.await;
+    }
+    let mut best: Option<(u32, TopoSnapshot)> = None;
+    let mut any_rpc_reached = false;
+    for outcome in mem::take(&mut *results.borrow_mut()) {
+      match outcome {
+        Ok((sc, snap)) => {
+          let replace = best
+            .as_ref()
+            .is_none_or(|(_, prev)| snap.ver.0 > prev.ver.0);
+          if replace {
+            best = Some((sc, snap));
+          }
+        }
+        Err(err) => {
+          if !err.starts_with("connect `") {
+            any_rpc_reached = true;
+          }
+          last_err = err;
+        }
+      }
+    }
+    if let Some(res) = best {
+      return Ok(res);
+    }
+    if !any_rpc_reached {
+      break;
+    }
+    let rem = match deadline {
+      Deadline::Instant(t) => t.saturating_duration_since(Instant::now()),
+      _ => Duration::ZERO,
+    };
+    if rem.is_zero() {
+      break;
+    }
+    sleep(DRAIN_RETRY_BACKOFF.min(rem)).await;
+  }
+  Err(Error::Server(format!(
+    "topo drain_announce failed: {last_err}"
+  )))
 }
 
 /// Submits an authoritative shard grant or clear through Witness consensus using a persistent [`SeedConnCache`] (`IF143`).

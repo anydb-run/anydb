@@ -16,9 +16,11 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{DatabaseMeta, RelCatalog, RelResult, SchemaFence, TableMeta, TableSchema};
+use anydb_spi_rel::{
+  DatabaseMeta, RelCatalog, RelErr, RelResult, SchemaFence, TableMeta, TableSchema,
+};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
-pub use codec::{decode_row, encode_key_col, encode_row};
+pub use codec::{decode_row, encode_row, try_encode_key_col};
 pub use key::shard_prefix_of;
 use state::{AutoIdSlot, RelState};
 pub use txn::{MemRelScan, MemRelTable, MemRelTxn};
@@ -104,13 +106,13 @@ impl MemRelEngine {
     schema: SchemaId,
     table: TableId,
   ) -> RelResult<MemRelTxn> {
-    let ver = self
-      .state
-      .borrow()
-      .table_map
-      .get(&table)
-      .map(|m| m.version)
-      .unwrap_or_else(|| self.state.borrow().schema_ver);
+    let ver = {
+      let state = self.state.borrow();
+      state
+        .table_map
+        .get(&table)
+        .map_or(state.schema_ver, |m| m.version)
+    };
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
     Ok(MemRelTxn::new(
@@ -123,8 +125,12 @@ impl MemRelEngine {
 }
 
 impl RelCatalog for MemRelEngine {
-  async fn table_meta(&self, _db: DatabaseId, id: TableId) -> RelResult<TableMeta> {
-    self.state.borrow().table_meta(id)
+  async fn table_meta(&self, db: DatabaseId, id: TableId) -> RelResult<TableMeta> {
+    let meta = self.state.borrow().table_meta(id)?;
+    if meta.db_id != db {
+      return Err(RelErr::NotFound(format!("table {id} in db {db}").into()));
+    }
+    Ok(meta)
   }
 
   async fn lookup(

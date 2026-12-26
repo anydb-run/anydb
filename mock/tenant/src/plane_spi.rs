@@ -4,7 +4,7 @@ use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, Error, LeasePlaneHost,
   LeaseRenewSpi, Result, SessionIdentity, TenantAuthSpi, TenantDestroySpi, TenantGate, TriggerCtx,
 };
-use anydb_spi_type::{DeadlineMs, ResourceId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, ResourceId, TenantId};
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
@@ -137,11 +137,13 @@ impl EngineAuthSpi for MockTenantPlane {
       return Err(Error::Backend("injected auth failure".into()));
     }
     let resolved = req.resolve();
-    let tenant_name = resolved.tenant_name.ok_or(Error::NotFound)?;
-    let tenant_id = *state
-      .tenant_name_map
-      .get(tenant_name)
-      .ok_or(Error::NotFound)?;
+    let tenant_id = match resolved.tenant_name {
+      Some(tenant_name) => *state
+        .tenant_name_map
+        .get(tenant_name)
+        .ok_or(Error::NotFound)?,
+      None => TenantId::ROOT,
+    };
     let tenant = state.tenant_map.get(&tenant_id).ok_or(Error::NotFound)?;
     if matches!(tenant.destroy_state, DestroyState::Destroyed { .. }) {
       return Err(Error::GateBlocked);
@@ -154,12 +156,6 @@ impl EngineAuthSpi for MockTenantPlane {
     if gate.require_tls && !req.is_tls {
       return Err(Error::PermissionDenied);
     }
-    let db = state
-      .db_map
-      .get(&(tenant_id, req.engine_id, req.database_name.into()))
-      .ok_or(Error::NotFound)?;
-    let db_id = db.db_id;
-    let db_name = db.name.clone();
     let principal_id = *state
       .principal_name_map
       .get(&(tenant_id, resolved.principal_name.into()))
@@ -168,6 +164,17 @@ impl EngineAuthSpi for MockTenantPlane {
       .principal_map
       .get(&(tenant_id, principal_id))
       .ok_or(Error::NotFound)?;
+    if !principal.enabled {
+      return Err(Error::PermissionDenied);
+    }
+    let (db_id, db_name) =
+      match state
+        .db_map
+        .get(&(tenant_id, req.engine_id, req.database_name.into()))
+      {
+        Some(db) => (db.db_id, db.name.clone()),
+        None => (DatabaseId::new(0), Box::from(req.database_name)),
+      };
     let credential = state
       .credential_map
       .get(&(tenant_id, principal_id))

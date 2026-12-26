@@ -29,22 +29,21 @@ impl KeyHash {
 pub(super) struct Slot {
   off: u32,
   len_and_rid: u32,
-  epoch: u32,
+  epoch_lo: u32,
 }
+
+const _: () = assert!(size_of::<Slot>() <= 16);
 
 impl Slot {
   #[inline]
   pub(super) fn new(off: u32, frame_len: usize, region_id: u32, epoch: u64) -> Option<Self> {
-    if frame_len > MAX_FRAME_LEN
-      || region_id as usize >= MAX_REGION_CNT
-      || epoch > u64::from(u32::MAX)
-    {
+    if frame_len > MAX_FRAME_LEN || region_id as usize >= MAX_REGION_CNT || epoch == 0 {
       return None;
     }
     Some(Self {
       off,
       len_and_rid: (frame_len as u32) | (region_id << 22),
-      epoch: epoch as u32,
+      epoch_lo: epoch as u32,
     })
   }
 
@@ -64,8 +63,8 @@ impl Slot {
   }
 
   #[inline]
-  pub(super) const fn epoch(self) -> u32 {
-    self.epoch
+  pub(super) const fn epoch_lo(self) -> u32 {
+    self.epoch_lo
   }
 }
 
@@ -83,6 +82,7 @@ pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) index: HashMap<KeyHash, Slot>,
   pub(super) active_id: usize,
   pub(super) next_gen: u64,
+  pub(super) last_wrap_purge_gen: u64,
   pub(super) total_live_bytes: u64,
   pub(super) total_live_entries: u64,
   pub(super) evicted_region_cnt: u64,
@@ -100,7 +100,8 @@ pub(super) struct CacheState<D: FsExtDriver> {
 impl<D: FsExtDriver> CacheState<D> {
   #[inline]
   pub(super) fn is_slot_live(&self, slot: Slot) -> bool {
-    self.region_li[slot.region_id()].epoch == u64::from(slot.epoch())
+    let cur = self.region_li[slot.region_id()].epoch;
+    cur != 0 && (cur as u32) == slot.epoch_lo()
   }
 
   pub(super) fn insert_slot(&mut self, kh: KeyHash, new_slot: Slot) {
@@ -144,7 +145,7 @@ impl<D: FsExtDriver> CacheState<D> {
   pub(super) fn remove_if_same(&mut self, kh: KeyHash, expected: Slot) {
     if let Some(&cur) = self.index.get(&kh)
       && cur.region_id() == expected.region_id()
-      && cur.epoch() == expected.epoch()
+      && cur.epoch_lo() == expected.epoch_lo()
       && cur.off() == expected.off()
     {
       self.remove_live(kh);
@@ -154,11 +155,24 @@ impl<D: FsExtDriver> CacheState<D> {
   pub(super) fn evict_stale_if_same(&mut self, kh: KeyHash, expected: Slot) {
     if let Some(&cur) = self.index.get(&kh)
       && cur.region_id() == expected.region_id()
-      && cur.epoch() == expected.epoch()
+      && cur.epoch_lo() == expected.epoch_lo()
       && cur.off() == expected.off()
       && !self.is_slot_live(cur)
     {
       self.index.remove(&kh);
+    }
+  }
+
+  pub(super) fn purge_before_epoch_wrap(&mut self, reclaiming_rid: usize, new_gen: u64) {
+    if new_gen.saturating_sub(self.last_wrap_purge_gen) >= (1_u64 << 31) {
+      let regions = &self.region_li;
+      self.index.retain(|_, slot| {
+        let rid = slot.region_id();
+        rid != reclaiming_rid
+          && regions[rid].epoch != 0
+          && (regions[rid].epoch as u32) == slot.epoch_lo()
+      });
+      self.last_wrap_purge_gen = new_gen;
     }
   }
 
@@ -168,9 +182,10 @@ impl<D: FsExtDriver> CacheState<D> {
       .max(COMPACT_MIN_INDEX_LEN);
     if self.index.len() > compact_floor {
       let regions = &self.region_li;
-      self
-        .index
-        .retain(|_, slot| regions[slot.region_id()].epoch == u64::from(slot.epoch()));
+      self.index.retain(|_, slot| {
+        let cur = regions[slot.region_id()].epoch;
+        cur != 0 && (cur as u32) == slot.epoch_lo()
+      });
     }
   }
 

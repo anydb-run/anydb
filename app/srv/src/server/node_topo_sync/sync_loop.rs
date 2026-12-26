@@ -21,7 +21,7 @@ use hio::{
 };
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{CallOpts, RpcClient, RpcErr};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use super::{
   heartbeat::{HEARTBEAT_INTERVAL, send_heartbeats_to_seeds},
@@ -83,6 +83,18 @@ pub struct TrackedPeers {
   desired_map: HashMap<NodeId, (u64, SocketAddr)>,
   connected_map: HashMap<NodeId, (u64, SocketAddr)>,
   connect_fail_until: HashMap<NodeId, Instant>,
+  connect_inflight: HashSet<NodeId>,
+}
+
+struct InflightConnectGuard {
+  id: NodeId,
+  tracked: Rc<RefCell<TrackedPeers>>,
+}
+
+impl Drop for InflightConnectGuard {
+  fn drop(&mut self) {
+    self.tracked.borrow_mut().connect_inflight.remove(&self.id);
+  }
 }
 
 fn peer_pool_needs_sync<S: KvLocalStore + 'static>(
@@ -103,11 +115,73 @@ fn peer_pool_needs_sync<S: KvLocalStore + 'static>(
       && m.state == MemberState::Active
       && member_data_addr(&m).is_some()
       && !client.has_live_peer(m.id)
+      && !tr.connect_inflight.contains(&m.id)
       && tr
         .connect_fail_until
         .get(&m.id)
         .is_none_or(|&until| now >= until)
   })
+}
+
+fn prepare_peer_pool_sync<S: KvLocalStore + 'static>(
+  client: &KvRpcClient<PlatDriver, S>,
+  self_node: NodeId,
+  tracked: &Rc<RefCell<TrackedPeers>>,
+  snap: &TopoSnapshot,
+) -> Vec<(MemberInfo, SocketAddr)> {
+  let active_li: Vec<MemberInfo> = snap
+    .member_li
+    .iter()
+    .filter(|m| {
+      m.id != self_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
+    })
+    .cloned()
+    .collect();
+  let mut tr = tracked.borrow_mut();
+  let prev_desired = mem::take(&mut tr.desired_map);
+  for m in &active_li {
+    if let Some(sock) = member_data_addr(m) {
+      let target = (m.incarnation, sock);
+      if prev_desired.get(&m.id) != Some(&target) {
+        tr.connect_fail_until.remove(&m.id);
+      }
+      tr.desired_map.insert(m.id, target);
+    }
+  }
+  let mut evict_li: Vec<NodeId> = tr
+    .connected_map
+    .iter()
+    .filter(|(id, cur)| tr.desired_map.get(*id) != Some(*cur) || !client.has_live_peer(**id))
+    .map(|(id, _)| *id)
+    .collect();
+  for id in client.peer_ids() {
+    if (!tr.desired_map.contains_key(&id) || !client.has_live_peer(id)) && !evict_li.contains(&id) {
+      evict_li.push(id);
+    }
+  }
+  for id in evict_li {
+    tr.connected_map.remove(&id);
+    let _ = client.remove_peer(id);
+  }
+  let now = Instant::now();
+  let mut dial_li = Vec::new();
+  for m in active_li {
+    let Some(sock) = member_data_addr(&m) else {
+      continue;
+    };
+    let target = (m.incarnation, sock);
+    let already_ready = tr.desired_map.get(&m.id) == Some(&target)
+      && tr.connected_map.get(&m.id) == Some(&target)
+      && client.has_live_peer(m.id);
+    let in_cooldown = tr
+      .connect_fail_until
+      .get(&m.id)
+      .is_some_and(|&until| now < until);
+    if !already_ready && !in_cooldown {
+      dial_li.push((m, sock));
+    }
+  }
+  dial_li
 }
 
 /// Reconciles `KvRpcClient` peer connections against adopted [`TopoSnapshot`] members (`IF89`).
@@ -121,57 +195,9 @@ pub async fn sync_peer_pool<S: KvLocalStore + 'static>(
   if snap.ver.0 < client.topo_ver() {
     return;
   }
-  let active_li: Vec<MemberInfo> = snap
-    .member_li
-    .iter()
-    .filter(|m| {
-      m.id != self_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
-    })
-    .cloned()
-    .collect();
-  {
-    let mut tr = tracked.borrow_mut();
-    let prev_desired = mem::take(&mut tr.desired_map);
-    for m in &active_li {
-      if let Some(sock) = member_data_addr(m) {
-        let target = (m.incarnation, sock);
-        if prev_desired.get(&m.id) != Some(&target) {
-          tr.connect_fail_until.remove(&m.id);
-        }
-        tr.desired_map.insert(m.id, target);
-      }
-    }
-    let mut evict_li: Vec<NodeId> = tr
-      .connected_map
-      .iter()
-      .filter(|(id, cur)| tr.desired_map.get(*id) != Some(*cur) || !client.has_live_peer(**id))
-      .map(|(id, _)| *id)
-      .collect();
-    for id in client.peer_ids() {
-      if (!tr.desired_map.contains_key(&id) || !client.has_live_peer(id)) && !evict_li.contains(&id)
-      {
-        evict_li.push(id);
-      }
-    }
-    for id in evict_li {
-      tr.connected_map.remove(&id);
-      let _ = client.remove_peer(id);
-    }
-  }
-  for m in active_li {
-    let Some(sock) = member_data_addr(&m) else {
-      continue;
-    };
+  let dial_li = prepare_peer_pool_sync(client, self_node, tracked, snap);
+  for (m, sock) in dial_li {
     let target = (m.incarnation, sock);
-    let already_ready = {
-      let tr = tracked.borrow();
-      tr.desired_map.get(&m.id) == Some(&target)
-        && tr.connected_map.get(&m.id) == Some(&target)
-        && client.has_live_peer(m.id)
-    };
-    if already_ready {
-      continue;
-    }
     let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, ep.connect(sock)).await else {
       tracked
         .borrow_mut()
@@ -190,6 +216,58 @@ pub async fn sync_peer_pool<S: KvLocalStore + 'static>(
       tr.connect_fail_until.remove(&m.id);
     } else {
       drop(conn);
+    }
+  }
+}
+
+fn sync_peer_pool_nonblocking<S: KvLocalStore + 'static>(
+  client: &Rc<KvRpcClient<PlatDriver, S>>,
+  ep: &Rc<PlainEndpoint<PlatDriver>>,
+  self_node: NodeId,
+  tracked: &Rc<RefCell<TrackedPeers>>,
+  snap: &TopoSnapshot,
+) {
+  if snap.ver.0 < client.topo_ver() {
+    return;
+  }
+  let dial_li = prepare_peer_pool_sync(client, self_node, tracked, snap);
+  for (m, sock) in dial_li {
+    if !tracked.borrow_mut().connect_inflight.insert(m.id) {
+      continue;
+    }
+    let target = (m.incarnation, sock);
+    let t_client = Rc::clone(client);
+    let t_ep = Rc::clone(ep);
+    let t_tracked = Rc::clone(tracked);
+    if try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let _guard = InflightConnectGuard {
+        id: m.id,
+        tracked: Rc::clone(&t_tracked),
+      };
+      let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, t_ep.connect(sock)).await else {
+        t_tracked
+          .borrow_mut()
+          .connect_fail_until
+          .insert(m.id, Instant::now() + PEER_CONNECT_COOLDOWN);
+        return Ok::<(), Error>(());
+      };
+      let still_desired = t_tracked.borrow().desired_map.get(&m.id) == Some(&target);
+      let still_adopted = t_client.routable_members().iter().any(|cur| {
+        cur.id == m.id && cur.incarnation == m.incarnation && member_data_addr(cur) == Some(sock)
+      });
+      if still_desired && still_adopted {
+        let _ = t_client.add_peer(m.id, RpcClient::new(conn));
+        let mut tr = t_tracked.borrow_mut();
+        tr.connected_map.insert(m.id, target);
+        tr.connect_fail_until.remove(&m.id);
+      } else {
+        drop(conn);
+      }
+      Ok::<(), Error>(())
+    })
+    .is_err()
+    {
+      tracked.borrow_mut().connect_inflight.remove(&m.id);
     }
   }
 }
@@ -261,11 +339,15 @@ async fn poll_any_seed_cached(
   }
   let start_idx = *seed_cursor;
   let len = seed_addr_li.len();
-  let mut had_transport_err = false;
+  let (mut had_transport_err, mut tried_any, now) = (false, false, Instant::now());
   let mut lag_unchanged: Option<TopoSyncPayload> = None;
   for off in 0..len {
     let idx = (start_idx + off) % len;
     let addr = seed_addr_li[idx];
+    if cache.fail_until.get(&addr).is_some_and(|&dl| now < dl) && (off + 1 < len || tried_any) {
+      continue;
+    }
+    tried_any = true;
     let cur_wait = if off == 0 { wait_ms } else { 0 };
     let method = if min_ver == 0 && cur_wait == 0 {
       M_TOPO_SNAPSHOT
@@ -273,8 +355,9 @@ async fn poll_any_seed_cached(
       M_TOPO_WAIT_UPDATE
     };
     let req: WireSnapReq = (min_ver, cur_wait);
-    let wait_dur = Duration::from_millis(cur_wait.saturating_add(2_000));
+    let wait_dur = Duration::from_millis(cur_wait.saturating_add(800));
     let Ok(rpc) = cache.get_or_connect(core_idx, addr).await else {
+      cache.invalidate(addr);
       had_transport_err = true;
       continue;
     };
@@ -315,8 +398,8 @@ async fn poll_any_seed_cached(
 }
 
 struct SyncApplyCtx<'a, S: KvLocalStore + 'static> {
-  client: &'a KvRpcClient<PlatDriver, S>,
-  ep: &'a PlainEndpoint<PlatDriver>,
+  client: &'a Rc<KvRpcClient<PlatDriver, S>>,
+  ep: &'a Rc<PlainEndpoint<PlatDriver>>,
   self_node: NodeId,
   tracked: &'a Rc<RefCell<TrackedPeers>>,
   local_topo: Option<&'a NodeTopoCoord>,
@@ -351,7 +434,7 @@ async fn apply_sync_payload<S: KvLocalStore + 'static>(
           && let Ok((_, _, snap)) = lt.build_snapshot().await
           && matches!(ctx.client.install_snapshot(&snap), Ok(true))
         {
-          sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+          sync_peer_pool_nonblocking(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap);
           return Some(snap);
         }
         let mut snap_cursor = 0_usize;
@@ -372,7 +455,7 @@ async fn apply_sync_payload<S: KvLocalStore + 'static>(
             lt.merge_snapshot(shard_count, snap.clone()).await;
           }
           if matches!(ctx.client.install_snapshot(&snap), Ok(true)) {
-            sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+            sync_peer_pool_nonblocking(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap);
             return Some(snap);
           }
         }
@@ -381,7 +464,7 @@ async fn apply_sync_payload<S: KvLocalStore + 'static>(
           && let Ok((_, _, snap)) = lt.build_snapshot().await
           && matches!(ctx.client.install_snapshot(&snap), Ok(true))
         {
-          sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+          sync_peer_pool_nonblocking(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap);
           return Some(snap);
         }
       }
@@ -390,7 +473,7 @@ async fn apply_sync_payload<S: KvLocalStore + 'static>(
         if !from_local && let Some(lt) = ctx.local_topo {
           lt.merge_snapshot(0, snap.clone()).await;
         }
-        sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+        sync_peer_pool_nonblocking(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap);
         return Some(snap);
       }
       None
@@ -402,7 +485,7 @@ async fn apply_sync_payload<S: KvLocalStore + 'static>(
         lt.merge_snapshot(shard_count, snap.clone()).await;
       }
       if matches!(ctx.client.install_snapshot(&snap), Ok(true)) {
-        sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+        sync_peer_pool_nonblocking(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap);
         return Some(snap);
       }
       None
@@ -541,7 +624,7 @@ pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
               && let Ok((_, _, snap)) = lt.build_snapshot().await
               && matches!(client.install_snapshot(&snap), Ok(true))
             {
-              sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+              sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &snap);
               snap_opt = Some(snap);
             }
             if !seed_addr_li.is_empty()
@@ -575,7 +658,7 @@ pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
             }
             if peer_pool_needs_sync(&client, self_node, &tracked) {
               let snap = client.topo_snapshot();
-              sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+              sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &snap);
             }
             client.finish_topo_refresh_snapshot(req_id, snap_opt);
           }
@@ -626,7 +709,7 @@ pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
         }
         if peer_pool_needs_sync(&client, self_node, &tracked) {
           let snap = client.topo_snapshot();
-          sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+          sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &snap);
         }
       }
       client.close_topo_refresh();

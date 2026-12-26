@@ -4,7 +4,8 @@ use core::result::Result as CoreResult;
 
 use anydb_spi_kv::KvErr;
 use anydb_spi_rel::{
-  Handle, IndexRange, PutMode, RelErr, RelIndex, RelTxn, RowBytes, ShardKey, encode_spi_row,
+  Handle, IndexRange, PutMode, RelErr, RelIndex, RelResult, RelTxn, RowBytes, ShardKey,
+  encode_spi_row,
 };
 use anydb_spi_type::{
   ColId, CompactI128, CompactU128, Datum, IndexId, InetAddr, OwnedArray, OwnedDatum, OwnedDecimal,
@@ -274,7 +275,7 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
 }
 
 /// Function signature encoding borrowed key datums into order-preserving bytes.
-pub type EncodeKeyFn = fn(&[Datum<'_>], &mut Vec<u8>);
+pub type EncodeKeyFn = fn(&[Datum<'_>], &mut Vec<u8>) -> RelResult<()>;
 
 /// Target fixture parameters for [`verify_rel_index_all_datum_range_order`].
 pub struct DatumOrderTarget<'a> {
@@ -368,8 +369,10 @@ pub async fn verify_rel_index_all_datum_range_order<T: RelTxn, I: RelIndex>(
     if cnt >= 2 {
       let mut start_key = Vec::new();
       let mut end_key = Vec::new();
-      (target.encode_key)(&[val_li[0].as_datum()], &mut start_key);
-      (target.encode_key)(&[val_li[cnt - 1].as_datum()], &mut end_key);
+      (target.encode_key)(&[val_li[0].as_datum()], &mut start_key)
+        .map_err(|err| format!("encode start key failed: {err}"))?;
+      (target.encode_key)(&[val_li[cnt - 1].as_datum()], &mut end_key)
+        .map_err(|err| format!("encode end key failed: {err}"))?;
       let slice_hits = index_reader
         .range(
           txn,
@@ -403,8 +406,8 @@ pub async fn verify_rel_unique_index_bounded_range<R: RelIndex, T: RelTxn>(
     return Err("need at least 3 sorted keys for unique bounded range check".into());
   };
   let (mut start, mut end) = (Vec::new(), Vec::new());
-  (target.encode_key)(&[Datum::Text(first)], &mut start);
-  (target.encode_key)(&[Datum::Text(last)], &mut end);
+  (target.encode_key)(&[Datum::Text(first)], &mut start).map_err(|e| format!("{e}"))?;
+  (target.encode_key)(&[Datum::Text(last)], &mut end).map_err(|e| format!("{e}"))?;
   let want = &expected_handles[1..keys.len() - 1];
   let fwd_req = IndexRange::forward(target.shard.clone(), start.clone(), end.clone(), usize::MAX);
   let fwd = index_reader

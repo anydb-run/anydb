@@ -1,6 +1,6 @@
 mod common;
 
-use anydb_mock_rel::{MemRelEngine, conformance, encode_key_col, encode_row};
+use anydb_mock_rel::{MemRelEngine, conformance, encode_row, try_encode_key_col};
 use anydb_spi_kv::{CdcCursor, CdcSource, KeyRange, KvErr, KvStore};
 use anydb_spi_rel::{
   CdcBuf, ColumnMeta, Handle, IndexKind, IndexMeta, IndexRange, PutMode, RelCdc, RelErr, RelIndex,
@@ -98,8 +98,8 @@ fn rv23_02_large_overlay_btree_range_order_and_bounds() {
     // Bounded forward, reverse, unbounded upper bound, and inverted empty range checks.
     let mut start = Vec::new();
     let mut end = Vec::new();
-    encode_key_col(&[Datum::Text("k05000@ex.io")], &mut start);
-    encode_key_col(&[Datum::Text("k05004@ex.io")], &mut end);
+    try_encode_key_col(&[Datum::Text("k05000@ex.io")], &mut start).expect("encode start");
+    try_encode_key_col(&[Datum::Text("k05004@ex.io")], &mut end).expect("encode end");
 
     let fwd = engine
       .range(
@@ -132,7 +132,7 @@ fn rv23_02_large_overlay_btree_range_order_and_bounds() {
     assert_eq!(rev, vec![Handle::from_i64(5_003), Handle::from_i64(5_002)]);
 
     let mut tail_start = Vec::new();
-    encode_key_col(&[Datum::Text("k10008@ex.io")], &mut tail_start);
+    try_encode_key_col(&[Datum::Text("k10008@ex.io")], &mut tail_start).expect("encode tail");
     let unbounded = engine
       .range(
         &txn,

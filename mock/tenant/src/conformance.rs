@@ -187,7 +187,7 @@ pub async fn verify_engine_auth<T: EngineAuthSpi>(
   let missing_res = plane.resolve_auth(missing_login, None, &tok).await;
   check(
     missing_res.is_err(),
-    "missing principal or database resolve_auth must fail",
+    "missing principal or tenant resolve_auth must fail",
   )?;
 
   let cancelled = AbortSource::new();
@@ -203,6 +203,59 @@ pub async fn verify_engine_auth<T: EngineAuthSpi>(
   check(
     matches!(cancel_lease_res, Err(Error::Cancelled)),
     "acquire_conn_lease with aborted token must return Err(Error::Cancelled)",
+  )
+}
+
+/// Verifies disabled-principal rejection, root-tenant fallback, and unregistered database passthrough on [`EngineAuthSpi`].
+pub async fn verify_engine_auth_semantics<T: EngineAuthSpi>(
+  plane: &T,
+  disabled_login: &EngineLoginReq<'_>,
+  root_fallback_login: &EngineLoginReq<'_>,
+  unregistered_db_login: &EngineLoginReq<'_>,
+) -> CoreResult<(), Box<str>> {
+  let active = AbortSource::new();
+  let tok = active.token();
+
+  let disabled_res = plane.resolve_auth(disabled_login, None, &tok).await;
+  check(
+    matches!(disabled_res, Err(Error::PermissionDenied)),
+    "disabled principal resolve_auth must return Err(Error::PermissionDenied)",
+  )?;
+
+  let root_lookup = plane
+    .resolve_auth(root_fallback_login, None, &tok)
+    .await
+    .map_err(|err| format!("root fallback resolve_auth failed: {err}"))?;
+  let root_lease = plane
+    .acquire_conn_lease(&root_lookup, None, &tok)
+    .await
+    .map_err(|err| format!("root fallback acquire_conn_lease failed: {err}"))?;
+  let root_ok = root_lease.tenant_id() == TenantId::ROOT;
+  plane
+    .release_conn_lease(root_lease)
+    .await
+    .map_err(|err| format!("root fallback release_conn_lease failed: {err}"))?;
+  check(
+    root_ok,
+    "resolve_auth without tenant name must fall back to TenantId::ROOT",
+  )?;
+
+  let unreg_lookup = plane
+    .resolve_auth(unregistered_db_login, None, &tok)
+    .await
+    .map_err(|err| format!("unregistered database_name resolve_auth failed: {err}"))?;
+  let unreg_lease = plane
+    .acquire_conn_lease(&unreg_lookup, None, &tok)
+    .await
+    .map_err(|err| format!("unregistered database_name acquire_conn_lease failed: {err}"))?;
+  let unreg_ok = unreg_lease.engine_id() == unregistered_db_login.engine_id;
+  plane
+    .release_conn_lease(unreg_lease)
+    .await
+    .map_err(|err| format!("unregistered database_name release_conn_lease failed: {err}"))?;
+  check(
+    unreg_ok,
+    "unregistered database_name must be accepted by resolve_auth",
   )
 }
 

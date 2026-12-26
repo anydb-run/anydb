@@ -21,7 +21,7 @@ use super::{
 use crate::format::{
   BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, decode_batch_hdr, decode_entry_hdr,
   decode_region_sector, encode_entry_to_slice, encode_region_sector, seal_batch,
-  validate_batch_tail, verify_batch_crc, verify_entry_frame,
+  validate_batch_tail, verify_batch_crc, verify_entry_crc, verify_entry_frame,
 };
 
 #[inline]
@@ -107,13 +107,15 @@ async fn init_region_via_tmp<D: FsExtDriver>(
 ) -> DiskCacheResult<File<D>> {
   let file = open_region_file(driver, tmp_path, true, req.direct).await?;
   let mut aligned = AlignedBuf::with_zeroed(req.align);
-  encode_region_sector(
+  if !encode_region_sector(
     req.region_id,
     req.align as u32,
     req.epoch,
     req.region_byte,
     aligned.as_mut_slice(),
-  );
+  ) {
+    return Err(DiskCacheErr::InvalidCfg);
+  }
   let view = Slice::new(aligned, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   let (res, _) = file.write_all_at(view, 0).await;
   res.map_err(map_io)?;
@@ -138,6 +140,21 @@ pub(super) struct OpenEpochReq<'a> {
   pub(super) mode: RecoverMode,
 }
 
+async fn fail_open_epoch<D: FsExtDriver>(
+  file: File<D>,
+  mode: RecoverMode,
+) -> DiskCacheResult<(u64, Option<Rc<File<D>>>)> {
+  if let Err(close_err) = file.close().await
+    && mode == RecoverMode::Strict
+  {
+    return Err(map_io(close_err));
+  }
+  if mode == RecoverMode::Strict {
+    return Err(DiskCacheErr::Corrupt);
+  }
+  Ok((0, None))
+}
+
 pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
   driver: &Rc<D>,
   req: OpenEpochReq<'_>,
@@ -153,15 +170,7 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
   let view = Slice::new_mut(abuf, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   let (read_res, back) = file.read_exact_at(view, 0).await;
   if read_res.is_err() {
-    if let Err(close_err) = file.close().await
-      && req.mode == RecoverMode::Strict
-    {
-      return Err(map_io(close_err));
-    }
-    if req.mode == RecoverMode::Strict {
-      return Err(DiskCacheErr::Corrupt);
-    }
-    return Ok((0, None));
+    return fail_open_epoch(file, req.mode).await;
   }
   let sector = back.into_inner();
   let Some(hdr) = decode_region_sector(
@@ -170,17 +179,9 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
     req.align as u32,
     req.region_byte,
   ) else {
-    if let Err(close_err) = file.close().await
-      && req.mode == RecoverMode::Strict
-    {
-      return Err(map_io(close_err));
-    }
-    if req.mode == RecoverMode::Strict {
-      return Err(DiskCacheErr::Corrupt);
-    }
-    return Ok((0, None));
+    return fail_open_epoch(file, req.mode).await;
   };
-  Ok((hdr.epoch, Some(Rc::new(file))))
+  Ok((hdr.epoch.get(), Some(Rc::new(file))))
 }
 
 pub(super) enum PreparedWrite<D: FsExtDriver> {
@@ -202,6 +203,44 @@ pub(super) struct BatchWriteReq {
   pub(super) write_len: usize,
 }
 
+fn prepare_with_buf<D: FsExtDriver>(
+  pool: Option<&FixedBufPool<D>>,
+  write_len: usize,
+  init_fixed: impl FnOnce(*mut u8),
+  init_aligned: impl FnOnce(&mut [u8]),
+  seal: impl FnOnce(&mut [u8]) -> DiskCacheResult<u32>,
+) -> DiskCacheResult<PreparedBatch<D>> {
+  if let Some(pool) = pool
+    && write_len <= pool.block_size()
+    && let Some(mut fbuf) = pool.try_acquire()
+  {
+    fbuf.clear();
+    // SAFETY: `write_len <= pool.block_size()` matches fixed buffer capacity and `init_fixed`
+    // initializes the full `0..write_len` range before `set_len`.
+    unsafe {
+      let ptr = IoBufMut::as_uninit(&mut fbuf).as_mut_ptr().cast::<u8>();
+      init_fixed(ptr);
+      SetLen::set_len(&mut fbuf, write_len);
+    }
+    let batch_crc = seal(fbuf.as_mut_slice())?;
+    let view = Slice::new(fbuf, 0, write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+    return Ok(PreparedBatch {
+      write: PreparedWrite::Fixed(view),
+      batch_crc,
+      used_fixed: true,
+    });
+  }
+  let mut abuf = AlignedBuf::with_zeroed(write_len);
+  init_aligned(abuf.as_mut_slice());
+  let batch_crc = seal(abuf.as_mut_slice())?;
+  let view = Slice::new(abuf, 0, write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+  Ok(PreparedBatch {
+    write: PreparedWrite::Aligned(view),
+    batch_crc,
+    used_fixed: false,
+  })
+}
+
 pub(super) fn prepare_batch_write_buf<D: FsExtDriver>(
   pool: Option<&FixedBufPool<D>>,
   stage_buf: &[u8],
@@ -212,50 +251,27 @@ pub(super) fn prepare_batch_write_buf<D: FsExtDriver>(
     .checked_sub(BATCH_HDR_LEN)
     .ok_or(DiskCacheErr::Corrupt)?;
   let sealed_len = stage_buf.len() + BATCH_TAIL_LEN;
-  if let Some(pool) = pool
-    && req.write_len <= pool.block_size()
-    && let Some(mut fbuf) = pool.try_acquire()
-  {
-    fbuf.clear();
-    // SAFETY: `req.write_len <= pool.block_size()` matches fixed buffer capacity.
-    unsafe {
-      let dst = IoBufMut::as_uninit(&mut fbuf);
-      let ptr = dst.as_mut_ptr().cast::<u8>();
+  prepare_with_buf(
+    pool,
+    req.write_len,
+    |ptr| unsafe {
+      // SAFETY: `stage_buf.len() <= sealed_len <= req.write_len <= pool.block_size()`.
       copy_nonoverlapping(stage_buf.as_ptr(), ptr, stage_buf.len());
       write_bytes(ptr.add(stage_buf.len()), 0, req.write_len - stage_buf.len());
-      SetLen::set_len(&mut fbuf, req.write_len);
-    }
-    let batch_crc = seal_batch(
-      &mut fbuf.as_mut_slice()[..sealed_len],
-      req.region_id,
-      req.epoch,
-      req.prev_batch_crc,
-      req.entry_cnt,
-      payload_len as u32,
-    );
-    let view = Slice::new(fbuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-    return Ok(PreparedBatch {
-      write: PreparedWrite::Fixed(view),
-      batch_crc,
-      used_fixed: true,
-    });
-  }
-  let mut abuf = AlignedBuf::with_zeroed(req.write_len);
-  abuf.as_mut_slice()[..stage_buf.len()].copy_from_slice(stage_buf);
-  let batch_crc = seal_batch(
-    &mut abuf.as_mut_slice()[..sealed_len],
-    req.region_id,
-    req.epoch,
-    req.prev_batch_crc,
-    req.entry_cnt,
-    payload_len as u32,
-  );
-  let view = Slice::new(abuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-  Ok(PreparedBatch {
-    write: PreparedWrite::Aligned(view),
-    batch_crc,
-    used_fixed: false,
-  })
+    },
+    |slice| slice[..stage_buf.len()].copy_from_slice(stage_buf),
+    |slice| {
+      seal_batch(
+        &mut slice[..sealed_len],
+        req.region_id,
+        req.epoch,
+        req.prev_batch_crc,
+        req.entry_cnt,
+        payload_len as u32,
+      )
+      .ok_or(DiskCacheErr::Corrupt)
+    },
+  )
 }
 
 pub(super) fn prepare_single_entry_write_buf<D: FsExtDriver>(
@@ -266,74 +282,38 @@ pub(super) fn prepare_single_entry_write_buf<D: FsExtDriver>(
   req: BatchWriteReq,
 ) -> DiskCacheResult<PreparedBatch<D>> {
   let sealed_len = BATCH_HDR_LEN + frame_len + BATCH_TAIL_LEN;
-  if let Some(pool) = pool
-    && req.write_len <= pool.block_size()
-    && let Some(mut fbuf) = pool.try_acquire()
-  {
-    fbuf.clear();
-    // SAFETY: `req.write_len <= pool.block_size()` matches fixed buffer capacity, and
-    // header + entry frame + trailing padding fully initialize `0..req.write_len`.
-    unsafe {
-      let dst = IoBufMut::as_uninit(&mut fbuf);
-      let ptr = dst.as_mut_ptr().cast::<u8>();
+  prepare_with_buf(
+    pool,
+    req.write_len,
+    |ptr| unsafe {
+      // SAFETY: header + entry frame + trailing padding fully cover `0..req.write_len`.
       write_bytes(ptr, 0, BATCH_HDR_LEN);
       write_bytes(ptr.add(sealed_len), 0, req.write_len - sealed_len);
-      SetLen::set_len(&mut fbuf, req.write_len);
-    }
-    let slice = fbuf.as_mut_slice();
-    let actual = encode_entry_to_slice(
-      req.region_id,
-      req.epoch,
-      key,
-      val,
-      &mut slice[BATCH_HDR_LEN..BATCH_HDR_LEN + frame_len],
-    )
-    .ok_or(DiskCacheErr::EntryTooLarge)?;
-    if actual != frame_len {
-      return Err(DiskCacheErr::EntryTooLarge);
-    }
-    let batch_crc = seal_batch(
-      &mut slice[..sealed_len],
-      req.region_id,
-      req.epoch,
-      req.prev_batch_crc,
-      1,
-      frame_len as u32,
-    );
-    let view = Slice::new(fbuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-    return Ok(PreparedBatch {
-      write: PreparedWrite::Fixed(view),
-      batch_crc,
-      used_fixed: true,
-    });
-  }
-  let mut abuf = AlignedBuf::with_zeroed(req.write_len);
-  let slice = abuf.as_mut_slice();
-  let actual = encode_entry_to_slice(
-    req.region_id,
-    req.epoch,
-    key,
-    val,
-    &mut slice[BATCH_HDR_LEN..BATCH_HDR_LEN + frame_len],
+    },
+    |_| {},
+    |slice| {
+      let actual = encode_entry_to_slice(
+        req.region_id,
+        req.epoch,
+        key,
+        val,
+        &mut slice[BATCH_HDR_LEN..BATCH_HDR_LEN + frame_len],
+      )
+      .ok_or(DiskCacheErr::EntryTooLarge)?;
+      if actual != frame_len {
+        return Err(DiskCacheErr::EntryTooLarge);
+      }
+      seal_batch(
+        &mut slice[..sealed_len],
+        req.region_id,
+        req.epoch,
+        req.prev_batch_crc,
+        1,
+        frame_len as u32,
+      )
+      .ok_or(DiskCacheErr::EntryTooLarge)
+    },
   )
-  .ok_or(DiskCacheErr::EntryTooLarge)?;
-  if actual != frame_len {
-    return Err(DiskCacheErr::EntryTooLarge);
-  }
-  let batch_crc = seal_batch(
-    &mut slice[..sealed_len],
-    req.region_id,
-    req.epoch,
-    req.prev_batch_crc,
-    1,
-    frame_len as u32,
-  );
-  let view = Slice::new(abuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-  Ok(PreparedBatch {
-    write: PreparedWrite::Aligned(view),
-    batch_crc,
-    used_fixed: false,
-  })
 }
 
 pub(super) async fn submit_prepared_write<D: FsExtDriver>(
@@ -501,7 +481,7 @@ fn index_batch_entries<D: FsExtDriver>(
     let Some(ehdr) = decode_entry_hdr(&payload[cursor..]) else {
       return false;
     };
-    if ehdr.region_id != ctx.region_id || ehdr.epoch != ctx.epoch {
+    if ehdr.region_id() != ctx.region_id || ehdr.epoch() != ctx.epoch {
       return false;
     }
     let Some(flen) = ehdr.frame_len() else {
@@ -513,17 +493,20 @@ fn index_batch_entries<D: FsExtDriver>(
     let Some(frame) = payload.get(cursor..end) else {
       return false;
     };
+    if !verify_entry_crc(frame, &ehdr) {
+      return false;
+    }
     if ehdr.is_tombstone() {
-      if ehdr.val_len != 0 || ehdr.key_len == 0 {
+      if ehdr.val_len() != 0 || ehdr.key_len() == 0 {
         return false;
       }
       let key = &frame[ENTRY_HDR_LEN..];
       state.remove_live(KeyHash::from_bytes(key));
     } else {
-      if ehdr.key_len == 0 || ehdr.val_len == 0 {
+      if ehdr.key_len() == 0 || ehdr.val_len() == 0 {
         return false;
       }
-      let k_end = ENTRY_HDR_LEN + ehdr.key_len as usize;
+      let k_end = ENTRY_HDR_LEN + ehdr.key_len() as usize;
       let key = &frame[ENTRY_HDR_LEN..k_end];
       let Some(slot_off) = u32::try_from(batch_off + (BATCH_HDR_LEN + cursor) as u64).ok() else {
         return false;
@@ -603,14 +586,14 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
       }
       return Err(DiskCacheErr::Corrupt);
     };
-    if hdr.region_id != ctx.region_id
-      || hdr.epoch != ctx.epoch
-      || hdr.prev_batch_crc != prev_batch_crc
+    if u32::from(hdr.region_id.get()) != ctx.region_id
+      || hdr.epoch.get() != ctx.epoch
+      || hdr.prev_batch_crc.get() != prev_batch_crc
     {
       return Err(DiskCacheErr::Corrupt);
     }
 
-    let plen = hdr.payload_len as usize;
+    let plen = hdr.payload_len.get() as usize;
     let Some(raw_total) = BATCH_HDR_LEN
       .checked_add(plen)
       .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
@@ -651,12 +634,12 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
     }
 
     let payload = &batch[BATCH_HDR_LEN..BATCH_HDR_LEN + plen];
-    if !index_batch_entries(payload, off, hdr.entry_cnt, ctx, state) {
+    if !index_batch_entries(payload, off, hdr.entry_cnt.get(), ctx, state) {
       return Err(DiskCacheErr::Corrupt);
     }
 
     off = off.saturating_add(aligned_len as u64);
-    prev_batch_crc = hdr.batch_crc;
+    prev_batch_crc = hdr.batch_crc.get();
   }
 
   if has_unaligned_tail {
@@ -732,6 +715,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
     index: HashMap::new(),
     active_id: 0,
     next_gen: 1,
+    last_wrap_purge_gen: max_gen.max(1),
     total_live_bytes: 0,
     total_live_entries: 0,
     evicted_region_cnt: 0,

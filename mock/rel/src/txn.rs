@@ -1,6 +1,6 @@
 //! In-memory `RelTable`, `RelScan`, and `RelTxn` implementations backed by `MemKvStore`.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, cmp::Ordering, rc::Rc};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
@@ -431,17 +431,47 @@ impl MemRelTxn {
         if old_tokens == new_tokens {
           continue;
         }
-        for tok in &old_tokens {
-          if !new_tokens.contains(tok) {
-            let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
-            self.stage_delete(fkey.into_vec())?;
+        // Both token slices are sorted and deduplicated by `collect_gin_tokens`.
+        let (mut oi, mut ni) = (0usize, 0usize);
+        while oi < old_tokens.len() && ni < new_tokens.len() {
+          match old_tokens[oi].cmp(&new_tokens[ni]) {
+            Ordering::Less => {
+              let fkey = fts_key(
+                colocated,
+                ctx.shard,
+                table,
+                idx.index_id,
+                &old_tokens[oi],
+                ctx.handle,
+              )?;
+              self.stage_delete(fkey.into_vec())?;
+              oi += 1;
+            }
+            Ordering::Greater => {
+              let fkey = fts_key(
+                colocated,
+                ctx.shard,
+                table,
+                idx.index_id,
+                &new_tokens[ni],
+                ctx.handle,
+              )?;
+              self.stage_put(fkey.into_vec(), Vec::new())?;
+              ni += 1;
+            }
+            Ordering::Equal => {
+              oi += 1;
+              ni += 1;
+            }
           }
         }
-        for tok in &new_tokens {
-          if !old_tokens.contains(tok) {
-            let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
-            self.stage_put(fkey.into_vec(), Vec::new())?;
-          }
+        for tok in &old_tokens[oi..] {
+          let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
+          self.stage_delete(fkey.into_vec())?;
+        }
+        for tok in &new_tokens[ni..] {
+          let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
+          self.stage_put(fkey.into_vec(), Vec::new())?;
         }
         continue;
       }

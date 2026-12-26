@@ -718,7 +718,7 @@ pub async fn boot_node_kv_with_mesh(
           router,
           NodeLocalKv::Sharded(dispatch),
           Duration::from_secs(5),
-          4,
+          8,
         )
         .with_topo_refresh_queue()
         .with_warn_hook(|args| log::warn!("{args}")),
@@ -750,7 +750,7 @@ pub async fn boot_node_kv_with_mesh(
           client.routable_members().len(),
         );
       }
-      let store = RemoteKvStore::new(client)?;
+      let store = RemoteKvStore::new(client)?.with_shard_ctrl_tx(mesh.shard_ctrl_tx());
       let _ = kv_store_cell.set(store.clone());
       kv_store_ready.notify_one();
       return Ok((Some(NodeKvBackend::remote(store)), handles));

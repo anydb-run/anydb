@@ -1,7 +1,7 @@
 mod common;
 
 use anydb_mock_rel::{
-  MemRelEngine, conformance, decode_row, encode_key_col, encode_row, shard_prefix_of,
+  MemRelEngine, conformance, decode_row, encode_row, shard_prefix_of, try_encode_key_col,
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
@@ -663,7 +663,7 @@ fn rel_conformance_suite() {
       &mut idx_txn,
       &engine,
       &conformance::DatumOrderTarget {
-        encode_key: encode_key_col,
+        encode_key: try_encode_key_col,
         table: table_id,
         index: IndexId::new(2),
         pk_col: ColId::new(1),

@@ -149,10 +149,7 @@ struct WireChunkRow {
   raw_len: u32,
   stored_len: u32,
   stored_crc32c: u32,
-  codec: u8,
-  high_entropy_hint: bool,
-  tier_id: u16,
-  dict_id: u32,
+  flags: u8,
 }
 
 #[derive(Encode, Decode)]
@@ -171,16 +168,12 @@ struct WireObjEntry {
   version: u64,
   flags: u8,
   chunks: Vec<WireChunkRow>,
-}
-
-#[derive(Encode, Decode)]
-struct WireObjEntryV4 {
-  base: WireObjEntry,
+  #[icode(default)]
   pack_needle_bytes: Option<u64>,
-  alg_id: u8,
-  incompat_flags: u32,
-  stripe_flags: u8,
+  #[icode(default)]
   inline_data: Option<Vec<u8>>,
+  #[icode(default)]
+  chunk_tiers: Option<Vec<(u16, u32)>>,
 }
 
 struct TestEnv {
@@ -298,16 +291,17 @@ async fn r2l5_08_rejects_orig_len_u32_overflow_without_truncation() {
   assert_eq!(ver, 4);
 
   let body = &raw_entry.data[6..raw_entry.data.len() - 4];
-  let mut v4: WireObjEntryV4 = icode::decode(&body[6..]).unwrap();
-  v4.base.orig_len = u64::from(u32::MAX) + 1;
-  v4.base.chunks.clear();
-  v4.inline_data = None;
+  let mut entry: WireObjEntry = icode::decode(&body[6..]).unwrap();
+  entry.orig_len = u64::from(u32::MAX) + 1;
+  entry.chunks.clear();
+  entry.inline_data = None;
+  entry.chunk_tiers = None;
 
   let mut patched = Vec::with_capacity(128);
   patched.extend_from_slice(b"POBJ");
   patched.extend_from_slice(&4_u16.to_le_bytes());
   patched.extend_from_slice(&body[..6]);
-  patched.extend_from_slice(&icode::encode(&v4));
+  patched.extend_from_slice(&icode::encode(&entry));
   let crc = crc32c(&patched);
   patched.extend_from_slice(&crc.to_le_bytes());
 

@@ -472,3 +472,246 @@ fn r2l3_04_same_arity_different_type_overloads_coexist_and_dispatch() {
   assert!(registry.resolve_func_typed("f", ARG_INT4).is_some());
   assert!(registry.resolve_func_typed("f", ARG_TEXT).is_some());
 }
+
+#[test]
+fn r5l3_05_non_variadic_overload_beats_earlier_variadic_overload() -> PluginResult<()> {
+  fn var_i32(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    let mut sum = 100_i32;
+    for datum in arg_li {
+      let Datum::Int4(v) = datum else {
+        return Err(PluginErr::UnsupportedType("expected int4".into()));
+      };
+      sum += *v;
+    }
+    Ok(OwnedDatum::Int4(sum))
+  }
+
+  fn exact_i32(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    let Some(Datum::Int4(v)) = arg_li.first() else {
+      return Err(PluginErr::UnsupportedType("expected int4".into()));
+    };
+    Ok(OwnedDatum::Int4(*v + 1))
+  }
+
+  fn var_set(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![vec![
+      OwnedDatum::Text("variadic".into()),
+      OwnedDatum::Int4(arg_li.len() as i32),
+    ]])
+  }
+
+  fn exact_set(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![vec![
+      OwnedDatum::Text("exact".into()),
+      OwnedDatum::Int4(arg_li.len() as i32),
+    ]])
+  }
+
+  const ARG_INT4_TEXT: &[SqlType] = &[SqlType::Int4, SqlType::Text];
+  let mut var_fn = PluginFuncDef::static_scalar("f", ARG_INT4, SqlType::Int4)
+    .with_volatility(PluginVolatility::Immutable);
+  var_fn.variadic = true;
+  let exact_fn = PluginFuncDef::static_scalar("f", ARG_INT4, SqlType::Int4)
+    .with_volatility(PluginVolatility::Immutable);
+
+  let mut var_set_def = PluginFuncDef::static_set("s", ARG_INT4, SqlType::Text, OUT_PAIR)
+    .with_volatility(PluginVolatility::Immutable);
+  var_set_def.variadic = true;
+  let exact_set_def = PluginFuncDef::static_set("s", ARG_INT4, SqlType::Text, OUT_PAIR)
+    .with_volatility(PluginVolatility::Immutable);
+
+  let mixed_var_fn = PluginFuncDef::static_scalar("g", ARG_INT4_TEXT, SqlType::Text)
+    .with_volatility(PluginVolatility::Immutable)
+    .with_variadic(true);
+
+  let plugin = MockPlugin::new(PluginManifest::static_simple(
+    "var_prio_ext",
+    "1.0",
+    "variadic priority test",
+  ))
+  .with_scalar(var_fn, var_i32)
+  .with_scalar(exact_fn, exact_i32)
+  .with_set(var_set_def, var_set)
+  .with_set(exact_set_def, exact_set)
+  .with_scalar(mixed_var_fn, var_i32);
+
+  let Some(tenant) = TenantId::new(1) else {
+    return Err(PluginErr::InvalidDef("non-zero tenant".into()));
+  };
+  let db = DatabaseId::new(1);
+  let mut host = MockPluginHost::new(tenant, db);
+
+  assert_eq!(
+    plugin.invoke_scalar("f", &[Datum::Int4(5)], &mut host)?,
+    OwnedDatum::Int4(6)
+  );
+  assert_eq!(
+    plugin.invoke_scalar("f", &[Datum::Int4(5), Datum::Int4(6)], &mut host)?,
+    OwnedDatum::Int4(111)
+  );
+
+  assert_eq!(
+    plugin.invoke_set("s", &[OwnedDatum::Int4(7)], &mut host)?,
+    vec![vec![OwnedDatum::Text("exact".into()), OwnedDatum::Int4(1)]]
+  );
+  assert_eq!(
+    plugin.invoke_set("s", &[OwnedDatum::Int4(7), OwnedDatum::Int4(8)], &mut host)?,
+    vec![vec![
+      OwnedDatum::Text("variadic".into()),
+      OwnedDatum::Int4(2),
+    ]]
+  );
+
+  let mut registry = MockPluginRegistry::new(PluginScope::new(tenant, db));
+  registry.register_plugin(&plugin);
+
+  let Some(resolved_1) = registry.resolve_func("f", 1) else {
+    return Err(PluginErr::NotFound("f/1".into()));
+  };
+  assert!(!resolved_1.variadic);
+  let Some(resolved_typed_1) = registry.resolve_func_typed("f", &[SqlType::Int4]) else {
+    return Err(PluginErr::NotFound("f(int4)".into()));
+  };
+  assert!(!resolved_typed_1.variadic);
+
+  let Some(resolved_2) = registry.resolve_func("f", 2) else {
+    return Err(PluginErr::NotFound("f/2".into()));
+  };
+  assert!(resolved_2.variadic);
+  let Some(resolved_typed_2) = registry.resolve_func_typed("f", &[SqlType::Int4, SqlType::Int4])
+  else {
+    return Err(PluginErr::NotFound("f(int4, int4)".into()));
+  };
+  assert!(resolved_typed_2.variadic);
+  assert!(
+    registry
+      .resolve_func_typed("f", &[SqlType::Int4, SqlType::Text])
+      .is_none()
+  );
+
+  assert!(
+    registry
+      .resolve_func_typed("g", &[SqlType::Int4, SqlType::Text])
+      .is_some()
+  );
+  assert!(
+    registry
+      .resolve_func_typed("g", &[SqlType::Int4, SqlType::Text, SqlType::Text])
+      .is_some()
+  );
+  assert!(
+    registry
+      .resolve_func_typed("g", &[SqlType::Int4, SqlType::Text, SqlType::Int4])
+      .is_none()
+  );
+
+  let mut mixed_set_reg = MockPluginRegistry::new(PluginScope::new(tenant, db));
+  let mut var_scalar = PluginFuncDef::static_scalar("h", ARG_INT4, SqlType::Int4);
+  var_scalar.variadic = true;
+  let exact_set_only = PluginFuncDef::static_set("h", ARG_INT4, SqlType::Int4, OUT_PAIR);
+  mixed_set_reg.register_func(var_scalar);
+  mixed_set_reg.register_func(exact_set_only);
+  assert!(mixed_set_reg.func_returns_set("h", 1));
+  assert!(!mixed_set_reg.func_returns_set("h", 2));
+  Ok(())
+}
+
+#[test]
+fn r5l3_05_register_plugin_and_register_func_deduplicate_by_signature() -> PluginResult<()> {
+  let Some(tenant) = TenantId::new(2) else {
+    return Err(PluginErr::InvalidDef("non-zero tenant".into()));
+  };
+  let scope = PluginScope::new(tenant, DatabaseId::new(9));
+  let plugin = build_demo_plugin()?;
+  let mut registry = MockPluginRegistry::new(scope);
+
+  registry.register_plugin(&plugin);
+  let initial_func_cnt = registry.func_cnt();
+  let initial_op_cnt = registry.op_cnt();
+  assert_eq!(initial_func_cnt, 2);
+  assert_eq!(initial_op_cnt, 1);
+
+  registry.register_plugin(&plugin);
+  assert_eq!(registry.func_cnt(), initial_func_cnt);
+  assert_eq!(registry.op_cnt(), initial_op_cnt);
+
+  registry.register_func(
+    PluginFuncDef::static_scalar("demo_add", ARG_INT4_PAIR, SqlType::Int8)
+      .with_volatility(PluginVolatility::Volatile),
+  );
+  assert_eq!(registry.func_cnt(), initial_func_cnt);
+  let Some(updated_fn) = registry.resolve_func("demo_add", 2) else {
+    return Err(PluginErr::NotFound("demo_add".into()));
+  };
+  assert_eq!(updated_fn.ret_ty, SqlType::Int8);
+
+  registry.register_func(
+    PluginFuncDef::static_scalar("demo_add", ARG_INT4_PAIR, SqlType::Int4).with_variadic(true),
+  );
+  assert_eq!(registry.func_cnt(), initial_func_cnt + 1);
+
+  registry.register_op(PluginOpDef::static_binary(
+    "+#",
+    Some(SqlType::Int4),
+    SqlType::Int4,
+    SqlType::Int8,
+    "demo_add_v2",
+  ));
+  assert_eq!(registry.op_cnt(), initial_op_cnt);
+  let Some(updated_op) = registry.resolve_op("+#", Some(SqlType::Int4), SqlType::Int4) else {
+    return Err(PluginErr::NotFound("+#".into()));
+  };
+  assert_eq!(updated_op.func_name.as_ref(), "demo_add_v2");
+  Ok(())
+}
+
+#[test]
+fn r5l3_05_host_exec_sql_tightens_empty_queue_errors() -> PluginResult<()> {
+  let Some(tenant) = TenantId::new(5) else {
+    return Err(PluginErr::InvalidDef("non-zero tenant".into()));
+  };
+  let db = DatabaseId::new(12);
+
+  let mut default_host = MockPluginHost::new(tenant, db);
+  assert_eq!(
+    default_host.exec_sql("SELECT 1", true, 1)?,
+    PluginSqlResult::default()
+  );
+
+  let mut strict_host = MockPluginHost::new(tenant, db).with_strict_sql_reply(true);
+  assert!(matches!(
+    strict_host.exec_sql("SELECT 1", true, 1),
+    Err(PluginErr::ScriptExec(_))
+  ));
+
+  strict_host.push_sql_reply(Ok(PluginSqlResult::default()));
+  assert_eq!(
+    strict_host.exec_sql("SELECT 1", true, 1)?,
+    PluginSqlResult::default()
+  );
+  assert!(matches!(
+    strict_host.exec_sql("SELECT 2", true, 1),
+    Err(PluginErr::ScriptExec(_))
+  ));
+
+  let mut configured_host = MockPluginHost::new(tenant, db);
+  configured_host.push_sql_reply(Ok(PluginSqlResult {
+    col_name_li: vec!["ok".into()],
+    col_ty_li: vec![SqlType::Bool],
+    row_li: vec![PluginSqlRow {
+      value_li: vec![OwnedDatum::Bool(true)],
+    }],
+    affected_row_cnt: 1,
+  }));
+  assert_eq!(
+    configured_host
+      .exec_sql("SELECT true", true, 1)?
+      .affected_row_cnt,
+    1
+  );
+  assert!(matches!(
+    configured_host.exec_sql("SELECT 2", true, 1),
+    Err(PluginErr::ScriptExec(_))
+  ));
+  Ok(())
+}

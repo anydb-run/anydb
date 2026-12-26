@@ -453,7 +453,7 @@ impl GateDrive {
 
 impl ObjStore for GateDrive {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if self.pause_v1.get() && key.as_str().contains("/v/0000000000000001/") {
+    if self.pause_v1.get() && key.as_str().starts_with("p000o/") {
       while self.pause_v1.get() {
         sleep(Duration::from_millis(2)).await;
       }

@@ -13,6 +13,46 @@ use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
 use hio::spawn_local;
 
+fn push_compact_u64(out: &mut String, mut v: u64) {
+  const SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const B64: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+  if v < SMALL.len() as u64 {
+    out.push(char::from(SMALL[v as usize]));
+    return;
+  }
+  let mut buf = [0_u8; 11];
+  let mut len = 0_usize;
+  while v > 0 {
+    buf[len] = B64[(v & 63) as usize];
+    v >>= 6;
+    len += 1;
+  }
+  out.push(char::from(b'a' + (len as u8 - 1)));
+  for &b in buf[..len].iter().rev() {
+    out.push(char::from(b));
+  }
+}
+
+fn compact_shard_key(
+  pool_id: u32,
+  set_id: u32,
+  version: u64,
+  key: &ObjKey,
+  shard: usize,
+) -> ObjKey {
+  let mut raw = String::with_capacity(24 + key.as_str().len());
+  raw.push('p');
+  push_compact_u64(&mut raw, u64::from(pool_id));
+  push_compact_u64(&mut raw, u64::from(set_id));
+  push_compact_u64(&mut raw, version);
+  raw.push('o');
+  raw.push('/');
+  raw.push_str(key.as_str());
+  raw.push('/');
+  push_compact_u64(&mut raw, shard as u64);
+  ObjKey::parse(&raw).unwrap()
+}
+
 #[derive(Clone)]
 struct RecordingDrive {
   inner: MemObjStore,
@@ -114,12 +154,7 @@ async fn o14_chunked_compress_crc_ec_and_targeted_range_read() {
   assert_eq!(meta.checksum.value, crc32c(&payload));
 
   // Verify shards on disk were stored as Raw without double compression.
-  let c0_shard = ObjKey::parse(&format!(
-    "p/1/s/0/v/{:016x}/o/{}/d/0",
-    meta.version,
-    key.as_str()
-  ))
-  .unwrap();
+  let c0_shard = compact_shard_key(1, 0, meta.version, &key, 0);
   assert_eq!(
     drives[0].head(&c0_shard).await.unwrap().codec,
     CodecKind::Raw
@@ -129,7 +164,7 @@ async fn o14_chunked_compress_crc_ec_and_targeted_range_read() {
   // Full object read matches byte-for-byte.
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
 
-  // Range read strictly inside logical chunk 1 must fetch ONLY `/c/1/` shards, 0 calls for chunk 0 or 2.
+  // Range read strictly inside logical chunk 1 must fetch ONLY chunk 1 shards (`c0/...`), 0 calls for chunk 0 or 2.
   for d in &drives {
     d.get_keys.borrow_mut().clear();
   }
@@ -146,8 +181,12 @@ async fn o14_chunked_compress_crc_ec_and_targeted_range_read() {
     .flat_map(|d| d.get_keys.borrow().clone())
     .collect();
   assert!(!fetched.is_empty());
+  let chunk1_marker = format!("c0/{}/", key.as_str());
   for k in &fetched {
-    assert!(k.contains("/c/1/"), "expected only chunk 1 fetch, got {k}");
+    assert!(
+      k.contains(&chunk1_marker),
+      "expected only chunk 1 fetch, got {k}"
+    );
   }
 
   // Multi-chunk range_read_ec spanning chunks 0, 1, and 2 executes in parallel and matches slice.
@@ -187,12 +226,7 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
     .unwrap();
   assert_eq!(m_jpg.codec, CodecKind::Raw);
   assert!(m_jpg.high_entropy_hint);
-  let jpg_shard = ObjKey::parse(&format!(
-    "p/1/s/0/v/{:016x}/o/{}/d/0",
-    m_jpg.version,
-    k_jpg.as_str()
-  ))
-  .unwrap();
+  let jpg_shard = compact_shard_key(1, 0, m_jpg.version, &k_jpg, 0);
   assert!(drives[0].head(&jpg_shard).await.unwrap().high_entropy_hint);
 
   // 2. Silent bitrot inside a compressed shard must fail CRC32C BEFORE tier_codec decode.
@@ -207,12 +241,7 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
     .await
     .unwrap();
   assert_eq!(m_rot.codec, CodecKind::MzstdFrame);
-  let shard0_key = ObjKey::parse(&format!(
-    "p/1/s/0/v/{:016x}/o/{}/d/0",
-    m_rot.version,
-    k_rot.as_str()
-  ))
-  .unwrap();
+  let shard0_key = compact_shard_key(1, 0, m_rot.version, &k_rot, 0);
   let mut s0 = drives[0].inner.get(&shard0_key).await.unwrap().data;
   s0[0] ^= 0x40;
   drives[0]

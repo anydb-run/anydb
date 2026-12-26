@@ -183,15 +183,28 @@ impl MockPlugin {
         .enumerate()
         .all(|(i, &expected)| i < arg_cnt && arg_type(i).is_none_or(|actual| actual == expected));
       if arg_cnt == def.arg_ty_li.len() {
-        if prefix_matches {
-          return Ok((def, handler));
+        if !def.variadic {
+          if prefix_matches {
+            return Ok((def, handler));
+          }
+          if exact_arity.is_none() {
+            exact_arity = Some((def, handler));
+          }
+        } else if prefix_matches {
+          if variadic_typed.is_none() {
+            variadic_typed = Some((def, handler));
+          }
+        } else if variadic_arity.is_none() {
+          variadic_arity = Some((def, handler));
         }
-        if exact_arity.is_none() {
-          exact_arity = Some((def, handler));
-        }
-      } else if def.variadic && arg_cnt >= def.arg_ty_li.len() {
-        if prefix_matches && variadic_typed.is_none() {
-          variadic_typed = Some((def, handler));
+      } else if def.variadic && arg_cnt > def.arg_ty_li.len() {
+        let tail_matches = def.arg_ty_li.last().is_some_and(|&tail_ty| {
+          (def.arg_ty_li.len()..arg_cnt).all(|i| arg_type(i).is_none_or(|actual| actual == tail_ty))
+        });
+        if prefix_matches && tail_matches {
+          if variadic_typed.is_none() {
+            variadic_typed = Some((def, handler));
+          }
         } else if variadic_arity.is_none() {
           variadic_arity = Some((def, handler));
         }

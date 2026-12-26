@@ -43,15 +43,9 @@ pub fn decode_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
   decode_spi_row(raw)
 }
 
-/// Encodes borrowed key datums in deterministic `ordkey`-aligned byte order.
-pub fn encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) {
-  for datum in col_li {
-    let _ = encode_datum_ord(*datum, out);
-  }
-}
-
-/// Fallible borrowed key encoding rejecting vector dimensions above `u32::MAX`.
-pub(crate) fn try_encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) -> RelResult<()> {
+/// Encodes borrowed key datums in deterministic `ordkey`-aligned byte order,
+/// rejecting vector dimensions above `u32::MAX`.
+pub fn try_encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) -> RelResult<()> {
   for datum in col_li {
     encode_datum_ord(*datum, out)?;
   }

@@ -15,7 +15,7 @@ use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_WAL_FILE, CatalogEntry, CatalogIndex, CheckpointMeta, DiskCfg, DiskObjStore,
   SyncPolicy,
 };
-use anydb_spi_obj::{ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -171,12 +171,14 @@ fn streaming_wal_recovers_eof_zero_and_sector_tear_but_rejects_mid_stream_corrup
       let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
       // Pad with one partial frame starting before next 4096 boundary and zeroed across boundary.
       let rem_in_sec = 4096 - (orig_wal.len() % 4096);
-      let hdr_prefix = &orig_wal[..14];
-      // Copy header of a valid frame with fake length crossing sector boundary, followed by zeros.
+      let hdr_prefix = &orig_wal[..16];
+      // Copy header of a valid frame with updated length and header CRC crossing sector boundary, followed by zeros.
       let mut torn = vec![0_u8; rem_in_sec + 128];
       torn[..hdr_prefix.len()].copy_from_slice(hdr_prefix);
       let fake_len = (rem_in_sec + 64) as u32;
-      torn[6..10].copy_from_slice(&fake_len.to_le_bytes());
+      torn[8..12].copy_from_slice(&fake_len.to_le_bytes());
+      let hdr_crc = Checksum::crc32c(&torn[..12]).value;
+      torn[12..16].copy_from_slice(&hdr_crc.to_le_bytes());
       f.write_all(&torn).unwrap();
       f.sync_all().unwrap();
     }

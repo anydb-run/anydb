@@ -1,6 +1,10 @@
 //! Remote KV RPC client, 2PC coordinator transaction, and bounded concurrent fanout (`P02`).
 
 use core::future::Future;
+#[cfg(feature = "role-kv")]
+use core::time::Duration;
+#[cfg(feature = "role-kv")]
+use std::time::Instant;
 use std::{
   cell::{Cell, RefCell},
   collections::{BTreeMap, VecDeque},
@@ -12,7 +16,14 @@ use anydb_kv_rpc::{ClusterTxnCoord, KvLocalStore, KvRpcClient, KvRpcErr, map_rpc
 use anydb_spi_kv::{KvErr, KvResult, ShardFence, WriteItem};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio::{PlatDriver, try_spawn_local};
+#[cfg(feature = "role-kv")]
+use hio_chan::{MAsyncTx, mpmc};
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, SysWallClock};
+#[cfg(feature = "role-kv")]
+use ihash::{HashMap, HashMapExt};
+
+#[cfg(feature = "role-kv")]
+use super::node_topo::NodeShardCtrlCmd;
 
 mod scan;
 mod txn;
@@ -138,6 +149,10 @@ pub struct RemoteKvStore<S: KvLocalStore + 'static = super::kv_adapter::NodeLoca
   pub(super) clock: Rc<HlcClock<SysWallClock>>,
   pub(super) now_ms: Rc<Cell<u64>>,
   pending_unlock_q: Rc<RefCell<PendingUnlockQueue>>,
+  #[cfg(feature = "role-kv")]
+  shard_ctrl_tx: Option<MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>,
+  #[cfg(feature = "role-kv")]
+  acquire_nudge_until: Rc<RefCell<HashMap<u64, Instant>>>,
 }
 
 impl<S: KvLocalStore + 'static> Clone for RemoteKvStore<S> {
@@ -148,6 +163,10 @@ impl<S: KvLocalStore + 'static> Clone for RemoteKvStore<S> {
       clock: Rc::clone(&self.clock),
       now_ms: Rc::clone(&self.now_ms),
       pending_unlock_q: Rc::clone(&self.pending_unlock_q),
+      #[cfg(feature = "role-kv")]
+      shard_ctrl_tx: self.shard_ctrl_tx.clone(),
+      #[cfg(feature = "role-kv")]
+      acquire_nudge_until: Rc::clone(&self.acquire_nudge_until),
     }
   }
 }
@@ -173,7 +192,41 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
       clock,
       now_ms,
       pending_unlock_q: Rc::new(RefCell::new(PendingUnlockQueue::default())),
+      #[cfg(feature = "role-kv")]
+      shard_ctrl_tx: None,
+      #[cfg(feature = "role-kv")]
+      acquire_nudge_until: Rc::new(RefCell::new(HashMap::new())),
     })
+  }
+
+  /// Attaches the node-local shard control sender so missing local shard fences can trigger
+  /// immediate on-demand lease acquisition instead of waiting behind background takeover queues.
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub(super) fn with_shard_ctrl_tx(mut self, tx: MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>) -> Self {
+    self.shard_ctrl_tx = Some(tx);
+    self
+  }
+
+  #[cfg(feature = "role-kv")]
+  fn nudge_local_acquire(&self, shard: ShardId) {
+    const LOCAL_ACQUIRE_NUDGE_COOLDOWN: Duration = Duration::from_millis(200);
+    let Some(tx) = &self.shard_ctrl_tx else {
+      return;
+    };
+    let now = Instant::now();
+    let mut guard = self.acquire_nudge_until.borrow_mut();
+    if guard.get(&shard.0).is_some_and(|&until| until > now) {
+      return;
+    }
+    guard.retain(|_, until| *until > now);
+    guard.insert(shard.0, now + LOCAL_ACQUIRE_NUDGE_COOLDOWN);
+    drop(guard);
+    let (reply, _rx) = mpmc::one_async();
+    let _ = tx.try_send(NodeShardCtrlCmd::Acquire {
+      shard_id: shard.0,
+      reply,
+    });
   }
 
   /// Returns the count of pending background lock releases on this core (`IF152`).
@@ -332,8 +385,19 @@ pub(super) fn remote_shard_fence<S: KvLocalStore + 'static>(
     .client
     .route_key(key, now_ms)
     .map_err(|err| KvErr::Internal(err.to_string().into()))?;
+  if !target.is_local && !remote.client.has_live_peer(target.owner) {
+    remote.client.nudge_topo_refresh(target.shard);
+    return Err(KvErr::StaleEpoch {
+      expected: Epoch::new(0),
+      actual: Epoch::new(0),
+    });
+  }
   let Some(epoch) = target.shard_epoch else {
     remote.client.nudge_topo_refresh(target.shard);
+    #[cfg(feature = "role-kv")]
+    if target.is_local {
+      remote.nudge_local_acquire(target.shard);
+    }
     return Err(KvErr::StaleEpoch {
       expected: Epoch::new(0),
       actual: Epoch::new(0),

@@ -3342,6 +3342,7 @@ dependencies = [
  "s3fifo",
  "thiserror",
  "tinylfu",
+ "zerocopy",
 ]
 
 [[package]]

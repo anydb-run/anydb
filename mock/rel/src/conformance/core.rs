@@ -29,6 +29,13 @@ pub async fn verify_rel_catalog<C: RelCatalog>(
     "table_meta returned unexpected table_id",
   )?;
 
+  let other_db = DatabaseId::new(db.get().wrapping_add(1));
+  let cross_db = catalog.table_meta(other_db, table_id).await;
+  check(
+    matches!(cross_db, Err(RelErr::NotFound(_))),
+    "cross-db table_meta must return RelErr::NotFound",
+  )?;
+
   let found = catalog
     .lookup(db, schema, name)
     .await

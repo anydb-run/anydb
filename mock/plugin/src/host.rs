@@ -27,10 +27,17 @@ pub struct MockPluginHost {
   guc_map: HashMap<Box<str>, Box<str>>,
   sql_log_li: Vec<SqlLogEntry>,
   sql_reply_li: VecDeque<PluginResult<PluginSqlResult>>,
+  sql_reply_configured: bool,
+  strict_sql_reply: bool,
 }
 
 impl MockPluginHost {
   /// Builds a fresh host scoped to `(tenant_id, db_id)` with generation `0`.
+  ///
+  /// When no SQL replies are queued and [`Self::with_strict_sql_reply`] is not enabled,
+  /// `exec_sql` returns an empty [`PluginSqlResult`] for trait conformance probes.
+  /// Once any reply is queued via [`Self::push_sql_reply`], exhausting the queue
+  /// returns `Err(PluginErr::ScriptExec(..))` so missing test stubs fail explicitly.
   #[must_use]
   pub fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
     Self {
@@ -41,6 +48,8 @@ impl MockPluginHost {
       guc_map: HashMap::new(),
       sql_log_li: Vec::new(),
       sql_reply_li: VecDeque::new(),
+      sql_reply_configured: false,
+      strict_sql_reply: false,
     }
   }
 
@@ -48,6 +57,16 @@ impl MockPluginHost {
   #[must_use]
   pub const fn with_gen(mut self, db_gen: u64) -> Self {
     self.db_gen = db_gen;
+    self
+  }
+
+  /// Configures whether `exec_sql` fails when no mock reply is queued even before any push.
+  ///
+  /// Use `push_sql_reply(Ok(PluginSqlResult::default()))` to represent an intentional empty
+  /// result set when strict reply mode is enabled.
+  #[must_use]
+  pub const fn with_strict_sql_reply(mut self, strict: bool) -> Self {
+    self.strict_sql_reply = strict;
     self
   }
 
@@ -65,7 +84,11 @@ impl MockPluginHost {
   }
 
   /// Enqueues one deterministic reply returned by the next `exec_sql` call.
+  ///
+  /// Calling this marks the host as SQL-stub configured, so subsequent `exec_sql` calls
+  /// after the queue drains return `Err(PluginErr::ScriptExec(..))`.
   pub fn push_sql_reply(&mut self, reply: PluginResult<PluginSqlResult>) {
+    self.sql_reply_configured = true;
     self.sql_reply_li.push_back(reply);
   }
 
@@ -101,6 +124,9 @@ impl PluginHost for MockPluginHost {
     });
     match self.sql_reply_li.pop_front() {
       Some(reply) => reply,
+      None if self.strict_sql_reply || self.sql_reply_configured => {
+        Err(PluginErr::ScriptExec("no mock sql reply queued".into()))
+      }
       None => Ok(PluginSqlResult::default()),
     }
   }

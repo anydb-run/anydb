@@ -6,7 +6,11 @@ use std::{collections::BTreeMap, net::SocketAddr, rc::Rc, time::Instant};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use hio::{Either, select, time::sleep, try_spawn_local_in};
+use hio::{
+  Either, select,
+  time::{sleep, timeout},
+  try_spawn_local_in,
+};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_sync::{AbortSource, Notify, Semaphore};
 use ihash::{HashMap, HashMapExt};
@@ -24,7 +28,7 @@ use super::{
     sched::BACKGROUND_GROUP,
   },
   dispatch::NodeShardMgr,
-  lease_shutdown::{announce_drain_on_shutdown, revoke_grants_on_shutdown},
+  lease_shutdown::{ShutdownLeaseCtx, shutdown_leases_and_drain},
   mailbox::OwnedSemPermit,
   router::spawn_orphan_takeover_watcher,
 };
@@ -111,7 +115,7 @@ async fn sync_grant_topo_with_retry(
   }
 }
 
-const ACQ_MAX_CONCURRENCY: usize = 2;
+const ACQ_MAX_CONCURRENCY: usize = 16;
 
 struct AcqDoneMsg {
   shard_id: u64,
@@ -448,6 +452,14 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
             );
           }
           let out = match acq {
+            Ok(grant) if t_stop.hit() => {
+              t_mgr.remove_held_if_revoked(sid, grant.epoch);
+              let _ = timeout(Duration::from_millis(500), t_client.revoke(grant)).await;
+              Err(AcquireErr::Unavailable {
+                shard_id,
+                detail: String::from("shard acquire interrupted by shutdown"),
+              })
+            }
             Ok(grant) => {
               if t_mgr.engine_live(sid).is_err()
                 || t_mgr.lease(sid).is_none_or(|l| l.epoch != grant.epoch)
@@ -761,24 +773,25 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
     while let Ok(cmd) = ctrl_rx.try_recv() {
       drop(cmd);
     }
-    revoke_grants_on_shutdown(
-      &state.mgr,
-      &state.mesh,
-      &state.lease_client,
-      mem::take(&mut state.active_grant_li),
-    )
-    .await;
+    while let Ok(msg) = done_rx.try_recv() {
+      if let Ok(grant) = msg.res {
+        state.active_grant_li.insert(msg.shard_id, grant);
+      }
+    }
     let store_snap = state
       .kv_store_cell
       .get()
       .map(|store| store.client.topo_snapshot());
-    announce_drain_on_shutdown(
+    shutdown_leases_and_drain(ShutdownLeaseCtx {
       core_idx,
       spi_node,
-      &state.mesh,
-      &state.renew_seed_li,
+      mgr: &state.mgr,
+      mesh: &state.mesh,
+      lease_client: &state.lease_client,
+      grants: mem::take(&mut state.active_grant_li),
+      seed_li: &state.renew_seed_li,
       store_snap,
-    )
+    })
     .await;
     drop(kv_done_tx);
     Ok(())

@@ -6,6 +6,7 @@ use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::Tso;
+use anydb_catalog::MeshLockWake;
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbInstance, EngineCtx, KvOpener,
@@ -225,8 +226,9 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
   #[cfg(feature = "role-s3")]
   let node_kv = roles.s3.then(|| kv_backend.clone());
   let pg_cfg = pg_engine_cfg(&cfg.engine);
+  let lock_wake = Rc::new(MeshLockWake::new().map_err(|err| Error::Server(err.to_string()))?);
   let build_res = async {
-    let engine = EngineCtx::from_backend(kv_backend, &pg_cfg)?;
+    let engine = EngineCtx::from_backend_with_wake(kv_backend, &pg_cfg, node_id, lock_wake)?;
     pinned(|| {
       AnyDbBuilder::new(pg_cfg)
         .with_plugin_set(plugin_set)

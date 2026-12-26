@@ -42,6 +42,7 @@ pub(crate) struct PrincipalRecord {
   pub(crate) is_system: bool,
   pub(crate) is_superuser: bool,
   pub(crate) can_replicate: bool,
+  pub(crate) enabled: bool,
 }
 
 pub(crate) struct DatabaseRecord {
@@ -521,8 +522,25 @@ impl MockTenantPlane {
         is_system,
         is_superuser: is_system,
         can_replicate: false,
+        enabled: true,
       },
     );
+    Ok(())
+  }
+
+  /// Enables or disables a principal within `tenant_id` for login resolution checks.
+  pub fn set_principal_enabled(
+    &self,
+    tenant_id: TenantId,
+    principal_id: PrincipalId,
+    enabled: bool,
+  ) -> Result<()> {
+    let mut state = self.state.borrow_mut();
+    let rec = state
+      .principal_map
+      .get_mut(&(tenant_id, principal_id))
+      .ok_or(Error::NotFound)?;
+    rec.enabled = enabled;
     Ok(())
   }
 

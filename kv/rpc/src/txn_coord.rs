@@ -428,18 +428,20 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
 
     let cleanup_budget = CallBudget::from_timeout(self.client.timeout());
     if let Some(err) = prep_err {
-      self
-        .abort_primary_then_secondaries(
-          &ReconcileCtx {
-            primary_key: &primary_key,
-            txn_id,
-            start_ts,
-            prepared_shards: &prepared_shards,
-            primary_shard: primary_fence.shard,
-          },
-          cleanup_budget,
-        )
-        .await;
+      if !prepared_shards.is_empty() || matches!(err, KvRpcErr::Timeout) {
+        self
+          .abort_primary_then_secondaries(
+            &ReconcileCtx {
+              primary_key: &primary_key,
+              txn_id,
+              start_ts,
+              prepared_shards: &prepared_shards,
+              primary_shard: primary_fence.shard,
+            },
+            cleanup_budget,
+          )
+          .await;
+      }
       return Err(err);
     }
 

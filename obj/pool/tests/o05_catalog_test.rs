@@ -20,6 +20,46 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{spawn_local, time::sleep};
 
+fn push_compact_u64(out: &mut String, mut v: u64) {
+  const SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const B64: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+  if v < SMALL.len() as u64 {
+    out.push(char::from(SMALL[v as usize]));
+    return;
+  }
+  let mut buf = [0_u8; 11];
+  let mut len = 0_usize;
+  while v > 0 {
+    buf[len] = B64[(v & 63) as usize];
+    v >>= 6;
+    len += 1;
+  }
+  out.push(char::from(b'a' + (len as u8 - 1)));
+  for &b in buf[..len].iter().rev() {
+    out.push(char::from(b));
+  }
+}
+
+fn compact_shard_key(
+  pool_id: u32,
+  set_id: u32,
+  version: u64,
+  key: &ObjKey,
+  shard: usize,
+) -> ObjKey {
+  let mut raw = String::with_capacity(24 + key.as_str().len());
+  raw.push('p');
+  push_compact_u64(&mut raw, u64::from(pool_id));
+  push_compact_u64(&mut raw, u64::from(set_id));
+  push_compact_u64(&mut raw, version);
+  raw.push('o');
+  raw.push('/');
+  raw.push_str(key.as_str());
+  raw.push('/');
+  push_compact_u64(&mut raw, shard as u64);
+  ObjKey::parse(&raw).unwrap()
+}
+
 type FenceHook = Rc<RefCell<Option<(String, Epoch)>>>;
 
 #[derive(Clone)]
@@ -287,12 +327,7 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   assert_eq!(head_m2.codec, CodecKind::Raw);
   assert!(head_m2.high_entropy_hint);
   assert_eq!(head_m2.stream_class, StreamClass::ColdRepack);
-  let shard_key = ObjKey::parse(&format!(
-    "p/1/s/0/v/{:016x}/o/{}/d/0",
-    m2.version,
-    key.as_str()
-  ))
-  .unwrap();
+  let shard_key = compact_shard_key(1, 0, m2.version, &key, 0);
   let shard_meta = drives[0].head(&shard_key).await.unwrap();
   assert_eq!(shard_meta.codec, CodecKind::Raw);
   assert!(shard_meta.high_entropy_hint);

@@ -1,12 +1,14 @@
 mod common;
 
-use anydb_mock_rel::{MemRelEngine, conformance, encode_key_col, encode_row};
+use anydb_mock_rel::{MemRelEngine, conformance, encode_row, try_encode_key_col};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_rel::{
-  IndexKind, IndexMeta, IndexRange, PutMode, RelAutoId, RelErr, RelIndex, RelTable, RelTxn,
-  RowBytes, ShardKey,
+  ColumnMeta, IndexKind, IndexMeta, IndexRange, PutMode, RelAutoId, RelCatalog, RelErr, RelIndex,
+  RelTable, RelTxn, RowBytes, ShardKey,
 };
-use anydb_spi_type::{ColId, DatabaseId, Datum, IndexId, OwnedDatum, SchemaId, TableId, TenantId};
+use anydb_spi_type::{
+  ColId, DatabaseId, Datum, IndexId, OwnedDatum, SchemaId, SqlType, TableId, TenantId,
+};
 use common::{block_on, user_table_meta};
 
 #[test]
@@ -266,7 +268,7 @@ fn rv13_01_unique_index_bounded_range_not_found_and_bounded_kv_limit() {
       &engine,
       &txn,
       &conformance::DatumOrderTarget {
-        encode_key: encode_key_col,
+        encode_key: try_encode_key_col,
         table,
         index: idx_email,
         pk_col: ColId::new(1),
@@ -413,8 +415,8 @@ fn rv23_01_single_byte_physical_tags_and_fts_zero_byte_escaping() {
   // Text escaping preserves ordkey prefix-freedom around embedded NUL bytes.
   let mut key_a = Vec::new();
   let mut key_a_nul_b = Vec::new();
-  encode_key_col(&[Datum::Text("a")], &mut key_a);
-  encode_key_col(&[Datum::Text("a\0b")], &mut key_a_nul_b);
+  try_encode_key_col(&[Datum::Text("a")], &mut key_a).expect("encode a");
+  try_encode_key_col(&[Datum::Text("a\0b")], &mut key_a_nul_b).expect("encode a_nul_b");
   assert!(!key_a_nul_b.starts_with(&key_a));
   assert!(!key_a.starts_with(&key_a_nul_b));
 
@@ -462,5 +464,105 @@ fn rv23_01_single_byte_physical_tags_and_fts_zero_byte_escaping() {
       &pairs[0].key[fts_start.len()..],
       expected_tok_suffix.as_slice()
     );
+  });
+}
+
+#[test]
+fn r5l3_04_cross_db_table_meta_and_gin_two_pointer_diff() {
+  let engine = MemRelEngine::new();
+  let db1 = DatabaseId::new(1);
+  let db2 = DatabaseId::new(2);
+  let table = TableId::new(5014);
+  let idx_fts = IndexId::new(3);
+  let mut meta = user_table_meta(table, vec![ColId::new(1)]);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(4), "bio", SqlType::Text));
+  meta.index_li.push(
+    IndexMeta::new(idx_fts, "idx_bio_fts", vec![ColId::new(4)])
+      .with_kind(IndexKind::Gin { raw: Vec::new() }),
+  );
+  engine.register_table(meta);
+
+  block_on(async {
+    assert_eq!(
+      engine
+        .table_meta(db1, table)
+        .await
+        .expect("db1 table")
+        .db_id,
+      db1
+    );
+    assert!(matches!(
+      engine.table_meta(db2, table).await,
+      Err(RelErr::NotFound(_))
+    ));
+
+    let shard = ShardKey::from_u64(17);
+    let handle = anydb_spi_rel::Handle::from_i64(1);
+    let mut txn = engine
+      .begin(TenantId::ROOT, db1, SchemaId::new(1), table)
+      .await
+      .expect("begin");
+    let row_old = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("gin@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("tag".into())),
+      (
+        ColId::new(4),
+        OwnedDatum::Text("alpha gamma epsilon".into()),
+      ),
+    ])
+    .expect("encode old");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(handle.as_slice(), &row_old),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert");
+    let row_new = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("gin@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("tag".into())),
+      (ColId::new(4), OwnedDatum::Text("beta gamma zeta".into())),
+    ])
+    .expect("encode new");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(handle.as_slice(), &row_new),
+        PutMode::Update,
+      )
+      .await
+      .expect("update");
+    txn.commit().await.expect("commit");
+
+    let mut fts_start = vec![b's', 8];
+    fts_start.extend_from_slice(&17_u64.to_be_bytes());
+    fts_start.extend_from_slice(&table.get().to_be_bytes());
+    fts_start.push(b'f');
+    fts_start.extend_from_slice(&idx_fts.get().to_be_bytes());
+    let mut fts_end = fts_start.clone();
+    *fts_end.last_mut().unwrap() += 1;
+    let pairs = engine
+      .kv()
+      .scan(
+        &KeyRange::forward(fts_start.clone(), fts_end, 16),
+        None,
+        None,
+      )
+      .await
+      .expect("scan fts");
+    let suffix_li: Vec<&[u8]> = pairs.iter().map(|p| &p.key[fts_start.len()..]).collect();
+    let expected: Vec<Vec<u8>> = ["beta", "gamma", "zeta"]
+      .into_iter()
+      .map(|tok| [tok.as_bytes(), &[0, 0], handle.as_slice()].concat())
+      .collect();
+    let expected_refs: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+    assert_eq!(suffix_li, expected_refs);
   });
 }

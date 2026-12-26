@@ -35,6 +35,9 @@ pub(super) fn client_err_to_kv(err: ClientErr) -> KvRpcErr {
       expected,
       hint_owner,
     },
+    RouteRetryErr::Route(ref other @ RouteErr::RetryExhausted { .. }) => {
+      KvRpcErr::Unavailable(other.to_string().into())
+    }
     RouteRetryErr::Route(other) => KvRpcErr::Internal(other.to_string().into()),
   }
 }

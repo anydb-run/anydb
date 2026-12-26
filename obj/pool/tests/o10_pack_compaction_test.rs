@@ -15,6 +15,46 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use blob_pack::{CompactionPolicy, PackStat};
 
+fn push_compact_u64(out: &mut String, mut v: u64) {
+  const SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const B64: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+  if v < SMALL.len() as u64 {
+    out.push(char::from(SMALL[v as usize]));
+    return;
+  }
+  let mut buf = [0_u8; 11];
+  let mut len = 0_usize;
+  while v > 0 {
+    buf[len] = B64[(v & 63) as usize];
+    v >>= 6;
+    len += 1;
+  }
+  out.push(char::from(b'a' + (len as u8 - 1)));
+  for &b in buf[..len].iter().rev() {
+    out.push(char::from(b));
+  }
+}
+
+fn compact_shard_key(
+  pool_id: u32,
+  set_id: u32,
+  version: u64,
+  key: &ObjKey,
+  shard: usize,
+) -> ObjKey {
+  let mut raw = String::with_capacity(24 + key.as_str().len());
+  raw.push('p');
+  push_compact_u64(&mut raw, u64::from(pool_id));
+  push_compact_u64(&mut raw, u64::from(set_id));
+  push_compact_u64(&mut raw, version);
+  raw.push('o');
+  raw.push('/');
+  raw.push_str(key.as_str());
+  raw.push('/');
+  push_compact_u64(&mut raw, shard as u64);
+  ObjKey::parse(&raw).unwrap()
+}
+
 type RangeLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;
 
 #[derive(Clone)]
@@ -250,12 +290,7 @@ async fn o10_corrupt_pack_rejected_100_percent() {
     .unwrap();
 
   // Corrupt shard 0 on drive 0 and drive 1 (if needed) or corrupt shard 0 at needle offset.
-  let shard0 = ObjKey::parse(&format!(
-    "p/1/s/0/v/{:016x}/o/{}/d/0",
-    meta.version,
-    pack_key.as_str()
-  ))
-  .unwrap();
+  let shard0 = compact_shard_key(1, 0, meta.version, &pack_key, 0);
   let mut s0 = drives[0].inner.get(&shard0).await.unwrap().data;
   s0[0] ^= 0xff;
   drives[0]

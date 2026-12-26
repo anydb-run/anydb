@@ -16,8 +16,7 @@ use crate::{
   },
   error::{Error, Result},
   key::{
-    decode_rel_row, parse_rel_row_key, parse_usage_pub_manifest_key, schema_to_table_meta,
-    usage_pub_manifest_key,
+    decode_rel_row, parse_usage_pub_manifest_key, schema_to_table_meta, usage_pub_manifest_key,
   },
   model::{
     AdminIdentity, DbReceipt, Page, UsageDetail, UsageDetailRow, UsageField, UsageManifest,
@@ -602,7 +601,6 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     item_li.truncate(limit);
     key_li.truncate(limit);
     let next = if has_more { key_li.pop() } else { None };
-    let _ = parse_rel_row_key(&[]);
     Ok(Page { item_li, next })
   }
 }

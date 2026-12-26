@@ -1,12 +1,18 @@
 //! Resident-handle CRC32C-framed commit WAL (`catalog.wal`) with streaming aligned recovery.
 
+use core::mem::size_of;
 use std::{
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
 };
 
-use anydb_spi_obj::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult};
+use crc32c_simd::crc32c;
 use hio::fs::{File, open_opt};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  little_endian::{U16, U32},
+};
 
 use crate::{
   catalog::{CommitOp, CommitRecord},
@@ -16,16 +22,36 @@ use crate::{
 
 /// Magic prefix identifying a unified catalog WAL frame.
 const WAL_MAGIC: [u8; 4] = *b"CWAL";
-/// WAL frame format version byte (v3 stores `stored_len` + `key_len` in publish records).
-const WAL_VERSION: u8 = 3;
+/// WAL frame format version byte (v4 uses a 16-byte header with independent header CRC32C).
+const WAL_VERSION: u8 = 4;
 /// Reserved flags byte.
 const WAL_FLAGS: u8 = 0;
-/// Fixed header byte length (`magic + ver + flags + len + crc32`).
-const WAL_HEAD_LEN: usize = 4 + 1 + 1 + 4 + 4;
+/// Byte span at the start of [`WalFrameHeader`] covered by `hdr_crc32c`.
+const WAL_HDR_CRC_COVER: usize = 12;
+/// Fixed header byte length (`16` bytes).
+const WAL_HEAD_LEN: usize = size_of::<WalFrameHeader>();
+/// Trailing payload CRC32C byte length (`4` bytes).
+const WAL_TAIL_CRC_LEN: usize = size_of::<U32>();
 /// Upper bound rejecting corrupt oversized frame lengths before allocation.
 const MAX_WAL_FRAME: usize = 16 * 1024 * 1024;
 /// Aligned streaming recovery window size (64 KiB).
 const WAL_STREAM_WINDOW: usize = 64 * 1024;
+
+/// Fixed 16-byte zero-copy header prefixing every `catalog.wal` frame.
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+struct WalFrameHeader {
+  magic: [u8; 4],
+  version: u8,
+  flags: u8,
+  reserved: U16,
+  len: U32,
+  hdr_crc32c: U32,
+}
+
+const _: [(); 1] = [(); (size_of::<WalFrameHeader>() == 16) as usize];
 
 fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   let io = err.into();
@@ -36,15 +62,17 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   }
 }
 
-fn frame_checksum(len: u32, payload: &[u8]) -> u32 {
-  let mut h = ChecksumHasher::new(ChecksumAlg::Crc32c);
-  h.update(&[WAL_VERSION, WAL_FLAGS]);
-  h.update(&len.to_le_bytes());
-  h.update(payload);
-  h.finalize().value
+#[inline]
+fn header_checksum(hdr: &WalFrameHeader) -> u32 {
+  crc32c(&hdr.as_bytes()[..WAL_HDR_CRC_COVER])
 }
 
-/// Encodes one [`CommitRecord`] into a CRC32C-protected WAL frame.
+#[inline]
+fn payload_checksum(payload: &[u8]) -> u32 {
+  crc32c(payload)
+}
+
+/// Encodes one [`CommitRecord`] into a 16-byte header-protected WAL frame.
 pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
   let payload = icode::encode(rec);
   if payload.len() > MAX_WAL_FRAME {
@@ -53,15 +81,20 @@ pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
       actual: payload.len(),
     });
   }
-  let len = payload.len() as u32;
-  let csum = frame_checksum(len, &payload);
-  let mut out = Vec::with_capacity(WAL_HEAD_LEN + payload.len());
-  out.extend_from_slice(&WAL_MAGIC);
-  out.push(WAL_VERSION);
-  out.push(WAL_FLAGS);
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(&csum.to_le_bytes());
+  let mut hdr = WalFrameHeader {
+    magic: WAL_MAGIC,
+    version: WAL_VERSION,
+    flags: WAL_FLAGS,
+    reserved: U16::new(0),
+    len: U32::new(payload.len() as u32),
+    hdr_crc32c: U32::new(0),
+  };
+  hdr.hdr_crc32c = U32::new(header_checksum(&hdr));
+  let payload_crc = U32::new(payload_checksum(&payload));
+  let mut out = Vec::with_capacity(WAL_HEAD_LEN + payload.len() + WAL_TAIL_CRC_LEN);
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(&payload);
+  out.extend_from_slice(payload_crc.as_bytes());
   Ok(out)
 }
 
@@ -151,6 +184,53 @@ pub(crate) async fn truncate_wal(
   writer.truncate(new_len, sync_policy).await
 }
 
+fn validate_torn_header_prefix(prefix: &[u8]) -> ObjResult<()> {
+  let magic_len = prefix.len().min(WAL_MAGIC.len());
+  if prefix[..magic_len] != WAL_MAGIC[..magic_len] {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from_le_bytes(WAL_MAGIC),
+      actual: u32::from(prefix[0]),
+    });
+  }
+  if let Some(&ver) = prefix.get(4)
+    && ver != WAL_VERSION
+  {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from(WAL_VERSION),
+      actual: u32::from(ver),
+    });
+  }
+  if let Some(&flags) = prefix.get(5)
+    && flags != WAL_FLAGS
+  {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from(WAL_FLAGS),
+      actual: u32::from(flags),
+    });
+  }
+  if prefix.get(6).is_some_and(|&b| b != 0) || prefix.get(7).is_some_and(|&b| b != 0) {
+    return Err(ObjErr::Corrupt {
+      expected: 0,
+      actual: 1,
+    });
+  }
+  Ok(())
+}
+
+fn is_eof_header_sector_tear(abs_frame_off: u64, remaining: &[u8], is_at_eof: bool) -> bool {
+  if !is_at_eof {
+    return false;
+  }
+  let align = SECTOR_ALIGN as u64;
+  let start_sec = abs_frame_off / align;
+  let next_sec_abs = (start_sec + 1) * align;
+  let split = (next_sec_abs - abs_frame_off) as usize;
+  split < WAL_HEAD_LEN
+    && remaining.len() > split
+    && validate_torn_header_prefix(&remaining[..split]).is_ok()
+    && remaining[split..].iter().all(|&b| b == 0)
+}
+
 fn is_eof_sector_tear(
   abs_frame_off: u64,
   frame_bytes: &[u8],
@@ -233,41 +313,92 @@ where
     if pos >= win.len() {
       break;
     }
-    let is_at_eof = read_off >= stat.size;
+    let mut is_at_eof = read_off >= stat.size;
     let avail = win.len() - pos;
     if avail < WAL_HEAD_LEN {
       if !is_at_eof {
         continue;
       }
+      let tail = &win[pos..];
+      if !tail.iter().all(|&b| b == 0)
+        && let Err(err) = validate_torn_header_prefix(tail)
+      {
+        let _ = file.close().await;
+        return Err(err);
+      }
       break;
     }
 
-    let hdr = &win[pos..pos + WAL_HEAD_LEN];
-    if hdr[0..4] != WAL_MAGIC {
-      if is_at_eof && win[pos..].iter().all(|&b| b == 0) {
+    let hdr_bytes = &win[pos..pos + WAL_HEAD_LEN];
+    let hdr = match WalFrameHeader::ref_from_bytes(hdr_bytes) {
+      Ok(parsed) => parsed,
+      Err(_) => {
+        let _ = file.close().await;
+        return Err(ObjErr::Corrupt {
+          expected: WAL_HEAD_LEN as u32,
+          actual: hdr_bytes.len() as u32,
+        });
+      }
+    };
+    if hdr.magic != WAL_MAGIC {
+      if (is_at_eof && win[pos..].iter().all(|&b| b == 0))
+        || is_eof_header_sector_tear(valid_len, &win[pos..], is_at_eof)
+      {
         break;
       }
       let _ = file.close().await;
       return Err(ObjErr::Corrupt {
         expected: u32::from_le_bytes(WAL_MAGIC),
-        actual: u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+        actual: u32::from_le_bytes(hdr.magic),
       });
     }
-    if hdr[4] != WAL_VERSION {
+    if hdr.version != WAL_VERSION {
+      if is_eof_header_sector_tear(valid_len, &win[pos..], is_at_eof) {
+        break;
+      }
       let _ = file.close().await;
       return Err(ObjErr::Corrupt {
         expected: u32::from(WAL_VERSION),
-        actual: u32::from(hdr[4]),
+        actual: u32::from(hdr.version),
       });
     }
-    if hdr[5] != WAL_FLAGS {
+    if hdr.flags != WAL_FLAGS {
+      if is_eof_header_sector_tear(valid_len, &win[pos..], is_at_eof) {
+        break;
+      }
       let _ = file.close().await;
       return Err(ObjErr::Corrupt {
         expected: u32::from(WAL_FLAGS),
-        actual: u32::from(hdr[5]),
+        actual: u32::from(hdr.flags),
       });
     }
-    let len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+    if hdr.reserved.get() != 0 {
+      if is_eof_header_sector_tear(valid_len, &win[pos..], is_at_eof) {
+        break;
+      }
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(hdr.reserved.get()),
+      });
+    }
+
+    // Validate the independent header checksum before trusting `len` so a bit-flipped
+    // mid-stream length can never masquerade as a torn EOF tail.
+    let want_hdr_crc = hdr.hdr_crc32c.get();
+    let got_hdr_crc = header_checksum(hdr);
+    if got_hdr_crc != want_hdr_crc {
+      if is_eof_header_sector_tear(valid_len, &win[pos..], is_at_eof) {
+        break;
+      }
+      let _ = file.close().await;
+      return Err(ObjErr::Corrupt {
+        expected: want_hdr_crc,
+        actual: got_hdr_crc,
+      });
+    }
+
+    let len = hdr.len.get() as usize;
     if len > MAX_WAL_FRAME {
       let _ = file.close().await;
       return Err(ObjErr::Corrupt {
@@ -275,43 +406,70 @@ where
         actual: len as u32,
       });
     }
-    let want_crc = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
-    let frame_len = WAL_HEAD_LEN.checked_add(len).ok_or(ObjErr::Corrupt {
-      expected: MAX_WAL_FRAME as u32,
-      actual: u32::MAX,
-    })?;
+    let frame_len = match WAL_HEAD_LEN
+      .checked_add(len)
+      .and_then(|v| v.checked_add(WAL_TAIL_CRC_LEN))
+    {
+      Some(total) => total,
+      None => {
+        let _ = file.close().await;
+        return Err(ObjErr::Corrupt {
+          expected: MAX_WAL_FRAME as u32,
+          actual: u32::MAX,
+        });
+      }
+    };
 
     if avail < frame_len {
-      if is_at_eof {
-        break;
+      if !is_at_eof {
+        // Grow buffer to pull the remainder of this validated oversized frame.
+        if pos > 0 {
+          win.copy_within(pos.., 0);
+          win.truncate(win.len() - pos);
+          pos = 0;
+        }
+        let need = frame_len - win.len();
+        let unread_now = stat.size.saturating_sub(read_off) as usize;
+        let take = need.min(unread_now);
+        if take > 0 {
+          let (res, filled) = file.read_exact_at(vec![0_u8; take], read_off).await;
+          if let Err(err) = res {
+            let _ = file.close().await;
+            return Err(map_io(err));
+          }
+          win.extend_from_slice(&filled);
+          read_off = read_off.saturating_add(take as u64);
+          is_at_eof = read_off >= stat.size;
+        }
       }
-      // Grow buffer to pull the remainder of this oversized frame.
-      if pos > 0 {
-        win.copy_within(pos.., 0);
-        win.truncate(win.len() - pos);
-        pos = 0;
-      }
-      let need = frame_len - win.len();
-      let unread_now = stat.size.saturating_sub(read_off) as usize;
-      let take = need.min(unread_now);
-      if take == 0 {
-        break;
-      }
-      let (res, filled) = file.read_exact_at(vec![0_u8; take], read_off).await;
-      if let Err(err) = res {
+      if win.len() - pos < frame_len {
+        if is_at_eof {
+          break;
+        }
         let _ = file.close().await;
-        return Err(map_io(err));
-      }
-      win.extend_from_slice(&filled);
-      read_off = read_off.saturating_add(take as u64);
-      if win.len() < frame_len {
-        break;
+        return Err(ObjErr::Corrupt {
+          expected: frame_len as u32,
+          actual: (win.len() - pos) as u32,
+        });
       }
     }
 
-    let payload = &win[pos + WAL_HEAD_LEN..pos + frame_len];
-    let got_crc = frame_checksum(len as u32, payload);
-    if got_crc != want_crc {
+    let payload_start = pos + WAL_HEAD_LEN;
+    let payload_end = payload_start + len;
+    let payload = &win[payload_start..payload_end];
+    let tail_crc_bytes = &win[payload_end..pos + frame_len];
+    let want_payload_crc = match U32::ref_from_bytes(tail_crc_bytes) {
+      Ok(parsed) => parsed.get(),
+      Err(_) => {
+        let _ = file.close().await;
+        return Err(ObjErr::Corrupt {
+          expected: WAL_TAIL_CRC_LEN as u32,
+          actual: tail_crc_bytes.len() as u32,
+        });
+      }
+    };
+    let got_payload_crc = payload_checksum(payload);
+    if got_payload_crc != want_payload_crc {
       if is_eof_sector_tear(
         valid_len,
         &win[pos..pos + frame_len],
@@ -322,8 +480,8 @@ where
       }
       let _ = file.close().await;
       return Err(ObjErr::Corrupt {
-        expected: want_crc,
-        actual: got_crc,
+        expected: want_payload_crc,
+        actual: got_payload_crc,
       });
     }
 
@@ -332,7 +490,7 @@ where
       Err(_) => {
         let _ = file.close().await;
         return Err(ObjErr::Corrupt {
-          expected: want_crc,
+          expected: want_payload_crc,
           actual: 0,
         });
       }

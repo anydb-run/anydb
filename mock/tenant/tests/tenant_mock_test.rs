@@ -726,7 +726,7 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
       ..valid_login
     };
     let missing_login = EngineLoginReq {
-      database_name: "missing_db",
+      principal_name: "nobody@org_root",
       ..valid_login
     };
     conformance::verify_engine_auth(&plane, &valid_login, &blocked_login, &missing_login)
