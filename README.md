@@ -101,7 +101,7 @@ For networks in mainland China, you can use the AtomGit URL `https://atomgit.com
 ./init.sh
 cargo build -p anydb_srv
 cargo build -p anydb_srv --no-default-features --features role-sql,role-kv,role-obj
-target/debug/anydbd --conf-dir ./conf --data-dir /var/lib/anydb --worker-core-cnt 2
+target/debug/anydbd --conf-dir docker/anydb/conf --data-dir /var/lib/anydb --worker-core-cnt 2
 ./sh/clippy.sh
 ./test.sh
 ```

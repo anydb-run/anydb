@@ -1,6 +1,7 @@
 //! R2L7_05 regressions: Manifest-backed `SafeGc` production sweep, orphan first-seen
 //! grace-window tracking, fail-closed edit-gap protection, and `run_worker_and_gc_loop`.
 
+use core::future::Future;
 #[path = "support/sst_encode.rs"]
 mod sst_encode;
 
@@ -18,8 +19,8 @@ use anydb_spi_compact::{
   CompactErr, CompactScheduler, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::{
-  ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutCond, RangeSpec,
+  DeleteCond, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio::{
@@ -476,6 +477,24 @@ struct RecordingListObj {
   get_keys: Rc<RefCell<Vec<Box<str>>>>,
 }
 
+impl ObjStreamStore for RecordingListObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for RecordingListObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.inner.put(key, data, cond).await
@@ -494,12 +513,8 @@ impl ObjStore for RecordingListObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

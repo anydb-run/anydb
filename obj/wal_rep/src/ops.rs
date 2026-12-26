@@ -3,8 +3,8 @@
 use std::ops::ControlFlow;
 
 use anydb_spi_obj::{
-  Checksum, CodecKind, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutCond, PutMatch, RangeSpec,
+  Checksum, CodecKind, DeleteCond, DeleteMatch, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use ihash::hash64;
@@ -55,10 +55,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
   }
 
-  async fn delete_inner(&self, key: &ObjKey, expected_version: Option<u64>) -> ObjResult<bool> {
-    if expected_version == Some(0) {
-      return Ok(false);
-    }
+  async fn delete_inner(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    let expected_version = match cond.match_cond {
+      DeleteMatch::Any => None,
+      DeleteMatch::IfVersion(ver) => {
+        if ver == 0 {
+          return Ok(false);
+        }
+        Some(ver)
+      }
+    };
     let (writer_id, alg, gate) = self.snapshot_cfg();
     gate
       .with_lock(key.as_str(), async {
@@ -82,10 +88,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
           return Ok(false);
         }
-        let tomb_cond = match expected_version {
+        let mut tomb_cond = match expected_version {
           Some(want) => PutCond::if_version(want).with_codec(CodecKind::Raw),
           None => PutCond::overwrite().with_codec(CodecKind::Raw),
         };
+        tomb_cond.fence = cond.fence;
         let tomb = StateEntry {
           ver: next_write_ver(&tomb_cond, &disc, writer_id),
           kind: RecordKind::Tombstone,
@@ -225,12 +232,8 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
       .ok_or(ObjErr::NotFound)
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Box::pin(self.delete_inner(key, None)).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    Box::pin(self.delete_inner(key, Some(expected_version))).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    Box::pin(self.delete_inner(key, cond)).await
   }
 
   async fn list_page(
@@ -244,7 +247,7 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     Box::pin(async {
       let (quorum, online) = self.snapshot_online();
       if online.len() < quorum {
-        return Err(ObjErr::Backend("wal quorum unreachable".into()));
+        return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
       }
       let total = online.len();
       let mut ok_cnt = 0_usize;
@@ -282,7 +285,7 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
       if let Some(err) = stale_err {
         return Err(err);
       }
-      Err(ObjErr::Backend("wal quorum fence failed".into()))
+      Err(ObjErr::QuorumUnavailable("wal quorum fence failed"))
     })
     .await
   }

@@ -11,8 +11,8 @@ use ordkey::next_key;
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane,
   gc_prefix_upper,
-  lock::{
-    kv_advance_watermark, kv_barrier_floor_and_expired, kv_barrier_id_from_key,
+  kv_plane::{
+    kv_advance_watermark, kv_barrier_floor, kv_barrier_floor_and_expired, kv_barrier_id_from_key,
     kv_prune_expired_barriers,
   },
 };
@@ -242,39 +242,46 @@ impl GcQueue {
       return Ok(0);
     }
     let now_ms = tso_physical_ms(now_ts);
-    let (kv_floor, expired_keys) =
-      kv_barrier_floor_and_expired(backend, keyspace_id, now_ms, budget).await?;
     let now = Instant::now();
-    if !expired_keys.is_empty() {
-      for key in &expired_keys {
-        if let Some(barrier_id) = kv_barrier_id_from_key(keyspace_id, key) {
-          let _ = safe_point.delete_barrier(keyspace_id, barrier_id, now);
-        }
-      }
-      kv_prune_expired_barriers(backend, expired_keys, budget).await?;
-    }
-    let bounded_candidate = kv_floor.map_or(candidate, |floor| candidate.min(floor));
-    let local_txn = safe_point.advance_txn_safe_point(keyspace_id, bounded_candidate, now)?;
-    let local_gc = safe_point.advance_gc_safe_point(keyspace_id, local_txn, now)?;
-    let safe_bound = kv_advance_watermark(
-      backend,
+    let safe_bound = advance_keyspace_watermark(
+      safe_point,
+      (backend, None),
       keyspace_id,
-      GcBound {
-        txn_safe_point: local_txn,
-        gc_safe_point: local_gc,
-      },
-      now_ms,
+      candidate,
+      (now_ms, now),
       budget,
     )
     .await?;
-    if safe_bound.txn_safe_point > local_txn {
-      let _ = safe_point.advance_txn_safe_point(keyspace_id, safe_bound.txn_safe_point, now)?;
-    }
-    if safe_bound.gc_safe_point > local_gc {
-      let _ = safe_point.advance_gc_safe_point(keyspace_id, safe_bound.gc_safe_point, now)?;
-    }
     self.last_txn_safe_point = self.last_txn_safe_point.max(safe_bound.txn_safe_point);
     self.last_safe_point = self.last_safe_point.max(safe_bound.gc_safe_point);
+    let mut advanced_ks = Vec::with_capacity(1 + target_li.len());
+    advanced_ks.push(keyspace_id);
+    for target in target_li {
+      let target_ks = target.keyspace.id().get();
+      if advanced_ks.contains(&target_ks) {
+        continue;
+      }
+      advanced_ks.push(target_ks);
+      let target_oldest = self.oldest_active_start_ts(target.backend, budget).await?;
+      let merged_oldest = match (oldest, target_oldest) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+      };
+      let target_candidate = policy.safe_point(now_ts, merged_oldest);
+      if target_candidate == 0 {
+        continue;
+      }
+      let _ = advance_keyspace_watermark(
+        safe_point,
+        (target.backend, Some(backend)),
+        target_ks,
+        target_candidate,
+        (now_ms, now),
+        budget,
+      )
+      .await?;
+    }
     let drain_run = GcDrain {
       stamp,
       budget,
@@ -293,6 +300,57 @@ impl GcQueue {
       )
       .await
   }
+}
+
+/// Clamps, advances, and persists one keyspace's `(txn_safe_point, gc_safe_point)` watermark.
+async fn advance_keyspace_watermark<P: SafePointPlane, B: KvStore>(
+  safe_point: &P,
+  (backend, extra_barrier_backend): (&B, Option<&B>),
+  keyspace_id: u32,
+  candidate: u64,
+  (now_ms, now): (u64, Instant),
+  budget: TimeoutBudget,
+) -> Result<GcBound> {
+  let (kv_floor, expired_keys) =
+    kv_barrier_floor_and_expired(backend, keyspace_id, now_ms, budget).await?;
+  if !expired_keys.is_empty() {
+    for key in &expired_keys {
+      if let Some(barrier_id) = kv_barrier_id_from_key(keyspace_id, key) {
+        let _ = safe_point.delete_barrier(keyspace_id, barrier_id, now);
+      }
+    }
+    kv_prune_expired_barriers(backend, expired_keys, budget).await?;
+  }
+  let extra_floor = match extra_barrier_backend {
+    Some(extra) => kv_barrier_floor(extra, keyspace_id, now_ms, budget).await?,
+    None => None,
+  };
+  let merged_floor = match (kv_floor, extra_floor) {
+    (Some(a), Some(b)) => Some(a.min(b)),
+    (Some(a), None) | (None, Some(a)) => Some(a),
+    (None, None) => None,
+  };
+  let bounded_candidate = merged_floor.map_or(candidate, |floor| candidate.min(floor));
+  let local_txn = safe_point.advance_txn_safe_point(keyspace_id, bounded_candidate, now)?;
+  let local_gc = safe_point.advance_gc_safe_point(keyspace_id, local_txn, now)?;
+  let safe_bound = kv_advance_watermark(
+    backend,
+    keyspace_id,
+    GcBound {
+      txn_safe_point: local_txn,
+      gc_safe_point: local_gc,
+    },
+    now_ms,
+    budget,
+  )
+  .await?;
+  if safe_bound.txn_safe_point > local_txn {
+    let _ = safe_point.advance_txn_safe_point(keyspace_id, safe_bound.txn_safe_point, now)?;
+  }
+  if safe_bound.gc_safe_point > local_gc {
+    let _ = safe_point.advance_gc_safe_point(keyspace_id, safe_bound.gc_safe_point, now)?;
+  }
+  Ok(safe_bound)
 }
 
 /// One live node's incarnation and registered oldest snapshot.

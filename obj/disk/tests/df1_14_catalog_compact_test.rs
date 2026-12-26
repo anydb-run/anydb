@@ -16,8 +16,8 @@ use anydb_obj_disk::{
   CheckpointMeta, DiskCfg, DiskObjStore, SyncPolicy,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
-  StreamClass,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore,
+  PutCond, StreamClass,
 };
 use anydb_spi_type::Epoch;
 use hio::Runtime;
@@ -205,7 +205,7 @@ fn df1_14_unfenced_wal_publish_saves_at_least_11_bytes_and_preserves_fence_round
         PutCond::fence("df1_14-scope", Epoch(9)),
       )
       .await?;
-    assert!(store.delete(&k2).await?);
+    assert!(store.delete(&k2, DeleteCond::any()).await?);
     drop(store);
 
     let reopened = DiskObjStore::open(cfg).await?;

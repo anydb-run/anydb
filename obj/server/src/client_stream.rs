@@ -3,7 +3,8 @@
 use std::{cell::Cell, future::Future, time::Duration};
 
 use anydb_spi_obj::{
-  ChecksumHasher, ObjErr, ObjMeta, ObjResult, ObjStreamStore, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, ChecksumHasher, DirectBypassReason, DirectTransferProbe, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
@@ -620,6 +621,24 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         s.get_stream(req, on_chunk).await
       }
       Err(remote) => remote_get_stream(remote, &self.remote_rpc_cnt, req, on_chunk).await,
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self.target.resolve() {
+      Ok(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.probe_direct_transfer(key, range).await
+      }
+      Err(_) => Ok(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::Unsupported,
+        len: range.map_or(0, |r| u64::from(r.len)),
+        checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
+      }),
     }
   }
 }

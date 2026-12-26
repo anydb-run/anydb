@@ -13,7 +13,10 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::admin_uds::sign_recover_request;
+use anydb_base::admin_uds::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+  sign_recover_request,
+};
 use anydb_net::Shutdown;
 use anydb_rel_sys::{CredentialRow, CredentialRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -32,7 +35,7 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream, uds::UnixStream};
-use hio_buf::WriteRentExt;
+use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
@@ -68,22 +71,18 @@ fn is_0600_unix_socket(path: &Path) -> bool {
   meta.file_type().is_socket() && (meta.permissions().mode() & 0o777) == 0o600
 }
 
-async fn read_line_uds(stream: &mut UnixStream) -> Result<String, Box<dyn error::Error>> {
-  let mut collected = Vec::new();
-  loop {
-    let (res, buf) = stream.read(vec![0u8; 1024]).await;
-    let n = res.map_err(|err| err.to_string())?;
-    if n == 0 {
-      break;
-    }
-    let slice = &buf[..n];
-    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-      collected.extend_from_slice(&slice[..pos]);
-      break;
-    }
-    collected.extend_from_slice(slice);
-  }
-  Ok(String::from_utf8(collected)?)
+async fn read_uds_frame(stream: &mut UnixStream) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  let (res, hdr_buf) = stream
+    .read_exact(vec![0u8; UDS_FRAME_LEN_PREFIX_BYTE])
+    .await;
+  res.map_err(|err| err.to_string())?;
+  let hdr: [u8; UDS_FRAME_LEN_PREFIX_BYTE] = hdr_buf
+    .try_into()
+    .map_err(|_| "admin uds header length mismatch")?;
+  let len = decode_uds_frame_len(hdr)?;
+  let (res, payload) = stream.read_exact(vec![0u8; len]).await;
+  res.map_err(|err| err.to_string())?;
+  Ok(payload)
 }
 
 async fn write_all_uds(
@@ -109,15 +108,14 @@ async fn send_uds_req_async(
   let mut stream = UnixStream::connect(current_net_core(), sock)
     .await
     .map_err(|err| err.to_string())?;
-  let challenge_line = read_line_uds(&mut stream).await?;
-  let challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
+  let challenge_buf = read_uds_frame(&mut stream).await?;
+  let challenge: AdminUdsChallenge = decode_uds_payload(&challenge_buf)?;
   let req = build(challenge)?;
-  let mut payload = sonic_rs::to_string(&req)?;
-  payload.push('\n');
-  write_all_uds(&mut stream, payload.into_bytes()).await?;
+  let frame = encode_uds_frame(&req)?;
+  write_all_uds(&mut stream, frame).await?;
   stream.flush().await.map_err(|err| err.to_string())?;
-  let resp_line = read_line_uds(&mut stream).await?;
-  Ok(sonic_rs::from_str(resp_line.trim())?)
+  let resp_buf = read_uds_frame(&mut stream).await?;
+  Ok(decode_uds_payload(&resp_buf)?)
 }
 
 async fn http_get(port: u16, path: &str) -> Result<String, Box<dyn error::Error>> {
@@ -294,11 +292,11 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
     // Invalid signature must be rejected.
     let bad_recover = send_uds_req_async(&uds_path, |ch| {
       Ok(AdminUdsRequest::RecoverRoot {
-        nonce_hex: ch.nonce_hex,
+        nonce: ch.nonce,
         ts_ms: ch.ts_ms,
         admin_user: String::from("root"),
         new_password: String::from("recovered-pass-2"),
-        signature_hex: String::from("deadbeef"),
+        signature: [0xDE; 32],
       })
     })
     .await?;
@@ -306,19 +304,14 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
 
     // Valid node-key HMAC-SHA256 signature must rotate root credential.
     let ok_recover = send_uds_req_async(&uds_path, |ch| {
-      let signature_hex = sign_recover_request(
-        node_key,
-        &ch.nonce_hex,
-        ch.ts_ms,
-        "root",
-        "recovered-pass-2",
-      )?;
+      let signature =
+        sign_recover_request(node_key, &ch.nonce, ch.ts_ms, "root", "recovered-pass-2")?;
       Ok(AdminUdsRequest::RecoverRoot {
-        nonce_hex: ch.nonce_hex,
+        nonce: ch.nonce,
         ts_ms: ch.ts_ms,
         admin_user: String::from("root"),
         new_password: String::from("recovered-pass-2"),
-        signature_hex,
+        signature,
       })
     })
     .await?;
@@ -452,19 +445,14 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
     assert!(second_init.message.contains("bootstrap_completed"));
 
     let ok_recover = send_uds_req_async(&uds_path, |ch| {
-      let signature_hex = sign_recover_request(
-        node_key,
-        &ch.nonce_hex,
-        ch.ts_ms,
-        "root",
-        "recovered-pass-3",
-      )?;
+      let signature =
+        sign_recover_request(node_key, &ch.nonce, ch.ts_ms, "root", "recovered-pass-3")?;
       Ok(AdminUdsRequest::RecoverRoot {
-        nonce_hex: ch.nonce_hex,
+        nonce: ch.nonce,
         ts_ms: ch.ts_ms,
         admin_user: String::from("root"),
         new_password: String::from("recovered-pass-3"),
-        signature_hex,
+        signature,
       })
     })
     .await?;
@@ -549,7 +537,7 @@ fn admin_uds_slow_client_does_not_block_concurrent_admin_requests() -> TestResul
     let mut slow_client = UnixStream::connect(current_net_core(), &uds_path)
       .await
       .map_err(|err| err.to_string())?;
-    let _challenge = read_line_uds(&mut slow_client).await?;
+    let _challenge = read_uds_frame(&mut slow_client).await?;
 
     // Client 2 must be accepted and complete Init immediately (< 1s), not blocked by Client 1!
     let t0 = Instant::now();

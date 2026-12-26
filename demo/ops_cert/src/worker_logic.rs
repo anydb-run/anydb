@@ -2,9 +2,10 @@
 
 use std::time::Duration;
 
+use anydb_spi_type::OwnedDatum;
 use anydb_spi_worker::{
-  HeaderItem, ObjHost, ObjPutOpt, ScheduledEvent, SqlHost, SqlRes, SqlRow, SqlStmt, SqlVal,
-  WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
+  HeaderItem, ObjHost, ObjPutOpt, ScheduledEvent, SqlHost, SqlRes, SqlStmt, WorkerErr, WorkerHost,
+  WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -33,7 +34,7 @@ struct AcmeCertRes {
 pub(crate) async fn sql_run<H: WorkerHost>(
   host: &H,
   sql: &str,
-  param_li: Vec<SqlVal>,
+  param_li: Vec<OwnedDatum>,
 ) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
   let mut res_li = host.sql_binding("OPS")?.batch(&[stmt]).await?;
@@ -45,7 +46,7 @@ pub(crate) async fn sql_run<H: WorkerHost>(
 pub(crate) async fn sql_all<H: WorkerHost>(
   host: &H,
   sql: &str,
-  param_li: Vec<SqlVal>,
+  param_li: Vec<OwnedDatum>,
 ) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
   let mut res_li = host.sql_binding("OPS")?.batch(&[stmt]).await?;
@@ -54,26 +55,26 @@ pub(crate) async fn sql_all<H: WorkerHost>(
     .ok_or_else(|| WorkerErr::Db(Box::from("empty sql result")))
 }
 
-pub(crate) fn row_i64(row: &SqlRow, idx: usize) -> Option<i64> {
+pub(crate) fn row_i64(row: &[OwnedDatum], idx: usize) -> Option<i64> {
   match row.get(idx) {
-    Some(SqlVal::I64(v)) => Some(*v),
-    Some(SqlVal::F64(v)) => Some(*v as i64),
+    Some(OwnedDatum::Int8(v)) => Some(*v),
+    Some(OwnedDatum::Float8(v)) => Some(*v as i64),
     _ => None,
   }
 }
 
-pub(crate) fn row_text(row: &SqlRow, idx: usize) -> Option<String> {
+pub(crate) fn row_text(row: &[OwnedDatum], idx: usize) -> Option<String> {
   match row.get(idx) {
-    Some(SqlVal::Text(v)) => Some(v.as_ref().to_owned()),
-    Some(SqlVal::I64(v)) => Some(v.to_string()),
+    Some(OwnedDatum::Text(v)) => Some(v.as_ref().to_owned()),
+    Some(OwnedDatum::Int8(v)) => Some(v.to_string()),
     _ => None,
   }
 }
 
-pub(crate) fn opt_text(opt: Option<&str>) -> SqlVal {
+pub(crate) fn opt_text(opt: Option<&str>) -> OwnedDatum {
   match opt {
-    Some(v) => SqlVal::Text(v.into()),
-    None => SqlVal::Null,
+    Some(v) => OwnedDatum::Text(v.into()),
+    None => OwnedDatum::Null,
   }
 }
 
@@ -120,11 +121,11 @@ async fn job_upsert<H: WorkerHost>(host: &H, job: JobWrite<'_>) -> WorkerResult<
     host,
     "INSERT INTO cert.job (domain_id, state, state_ts, expire_ts, retry, order_url, finalize_url, cert_url, err) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     vec![
-      SqlVal::I64(job.domain_id),
-      SqlVal::I64(job.state),
-      SqlVal::I64(job.now_sec),
-      SqlVal::I64(job.expire_sec),
-      SqlVal::I64(job.retry),
+      OwnedDatum::Int8(job.domain_id),
+      OwnedDatum::Int8(job.state),
+      OwnedDatum::Int8(job.now_sec),
+      OwnedDatum::Int8(job.expire_sec),
+      OwnedDatum::Int8(job.retry),
       opt_text(job.order_url),
       opt_text(job.finalize_url),
       opt_text(job.cert_url),
@@ -152,12 +153,12 @@ pub(crate) async fn err_log_insert<H: WorkerHost>(
     host,
     "INSERT INTO ops.err_log (module, biz_key, err_code, err_msg, retry, occurred_ts) VALUES ($1, $2, $3, $4, $5, $6)",
     vec![
-      SqlVal::Text(log.module.into()),
-      SqlVal::Text(log.biz_key.into()),
-      SqlVal::Text(log.err_code.into()),
-      SqlVal::Text(log.err_msg.into()),
-      SqlVal::I64(log.retry),
-      SqlVal::I64(log.now_sec),
+      OwnedDatum::Text(log.module.into()),
+      OwnedDatum::Text(log.biz_key.into()),
+      OwnedDatum::Text(log.err_code.into()),
+      OwnedDatum::Text(log.err_msg.into()),
+      OwnedDatum::Int8(log.retry),
+      OwnedDatum::Int8(log.now_sec),
     ],
   )
   .await?;
@@ -170,13 +171,13 @@ pub async fn cert_scan<H: WorkerHost>(host: &H, event: &ScheduledEvent) -> Worke
   sql_run(
     host,
     "UPDATE cert.job SET state = 1, state_ts = $1, expire_ts = $2 WHERE state = 9 AND expire_ts <= $1",
-    vec![SqlVal::I64(now_sec), SqlVal::I64(now_sec + JOB_TIMEOUT_SEC)],
+    vec![OwnedDatum::Int8(now_sec), OwnedDatum::Int8(now_sec + JOB_TIMEOUT_SEC)],
   )
   .await?;
   sql_run(
     host,
     "UPDATE cert.push_job SET state = 1, state_ts = $1, expire_ts = $2 WHERE state = 9 AND expire_ts <= $1",
-    vec![SqlVal::I64(now_sec), SqlVal::I64(now_sec + JOB_TIMEOUT_SEC)],
+    vec![OwnedDatum::Int8(now_sec), OwnedDatum::Int8(now_sec + JOB_TIMEOUT_SEC)],
   )
   .await?;
 
@@ -316,18 +317,18 @@ pub async fn cert_scan<H: WorkerHost>(host: &H, event: &ScheduledEvent) -> Worke
           host,
           "INSERT INTO cert.cert (domain_id, crt_pem, key_pem, expire_ts, update_ts) VALUES ($1, $2, $3, $4, $5)",
           vec![
-            SqlVal::I64(dom_id),
-            SqlVal::Text(dl.crt_pem.into_boxed_str()),
-            SqlVal::Text(dl.key_pem.into_boxed_str()),
-            SqlVal::I64(dl.expire_ts),
-            SqlVal::I64(now_sec),
+            OwnedDatum::Int8(dom_id),
+            OwnedDatum::Text(dl.crt_pem.into_boxed_str()),
+            OwnedDatum::Text(dl.key_pem.into_boxed_str()),
+            OwnedDatum::Int8(dl.expire_ts),
+            OwnedDatum::Int8(now_sec),
           ],
         )
         .await?;
         sql_run(
           host,
           "DELETE FROM cert.job WHERE domain_id = $1",
-          vec![SqlVal::I64(dom_id)],
+          vec![OwnedDatum::Int8(dom_id)],
         )
         .await?;
       }

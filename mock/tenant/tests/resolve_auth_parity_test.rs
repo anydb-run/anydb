@@ -1,44 +1,10 @@
 use core::fmt::Display;
-use std::{future::Future, rc::Rc, time::Duration};
 
 use anydb_mock_tenant::{MockTenantPlane, conformance};
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
-use hio_exec::Executor;
 use hio_sync::AbortSource;
-use hio_trait::{IoDriver, IoResult, RemoteWake};
-
-#[derive(Clone)]
-struct NoopWake;
-
-impl RemoteWake for NoopWake {
-  fn wake(&self) -> IoResult<()> {
-    Ok(())
-  }
-}
-
-struct NoopDriver;
-
-impl IoDriver for NoopDriver {
-  type Wake = NoopWake;
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn submit_wait(&self, _timeout: Option<Duration>) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn local_wake(&self) -> Self::Wake {
-    NoopWake
-  }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let exec = Executor::new(Rc::new(NoopDriver));
-  exec.block_on(fut)
-}
+use hio_test_support::block_on;
 
 fn tid(raw: u64) -> Result<TenantId, Box<str>> {
   TenantId::new(raw).ok_or_else(|| Box::<str>::from("expected non-zero tenant id"))
@@ -137,7 +103,7 @@ fn resolve_auth_aligns_disabled_root_fallback_and_unregistered_db() -> Result<()
     };
     assert_eq!(
       plane.resolve_auth(&disabled_login, None, &tok).await,
-      Err(Error::PermissionDenied)
+      Err(TenantErr::PermissionDenied)
     );
     conformance::verify_engine_auth_semantics(
       &plane,

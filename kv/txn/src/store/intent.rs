@@ -1,15 +1,11 @@
 //! Durable 2PC intent resolution helpers and per-core serialization gates for [`LsmKvStore`].
 
-use core::{
-  cell::RefCell,
-  future::{Future, poll_fn},
-  pin::Pin,
-  task::Poll,
-};
+use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_spi_kv::{KvErr, KvResult};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use hio_exec::cold_stack;
 use hio_sync::Semaphore;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
@@ -17,7 +13,12 @@ use ihash::{HashMap, HashMapExt};
 
 use super::LsmKvStore;
 use crate::{
-  participant::{IntentRecord, TxnDecision, TxnStatus},
+  mvcc::{
+    decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, encode_mvcc_key,
+    encode_user_end, encode_user_prefix,
+  },
+  participant::{IntentRecord, TxnDecision, TxnStatus, map_lsm_err, read_txn_raw},
+  participant_codec::decode_intent_record_with_flag,
   participant_resolve::{
     UnlockGateReq, participant_abort_with_gate, participant_status, participant_unlock_with_gate,
   },
@@ -132,39 +133,7 @@ impl KeyGateMgr {
 
 // Un-gated legacy gate wrappers removed; every store and participant caller owns an explicit `KeyGateMgr`.
 
-/// Polls a batch of `!Send` local futures concurrently to completion without requiring `'static`.
-pub async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
-  type PendingFut<T> = (usize, Pin<Box<T>>);
-  let len = fut_li.len();
-  let mut pending: Vec<PendingFut<F>> = fut_li
-    .into_iter()
-    .enumerate()
-    .map(|(i, f)| (i, Box::pin(f)))
-    .collect();
-  let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
-
-  poll_fn(|cx| {
-    let mut i = 0;
-    while i < pending.len() {
-      if let Poll::Ready(res) = pending[i].1.as_mut().poll(cx) {
-        let (idx, _) = pending.swap_remove(i);
-        out_li[idx] = Some(res);
-      } else {
-        i += 1;
-      }
-    }
-    if pending.is_empty() {
-      Poll::Ready(())
-    } else {
-      Poll::Pending
-    }
-  })
-  .await;
-
-  out_li.into_iter().flatten().collect()
-}
-
-impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   async fn unlock_key(
     &self,
     shard_idx: usize,
@@ -278,6 +247,76 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
           .abort_primary_and_unlock(primary_shard, shard_idx, key, intent)
           .await
       }
+    }
+  }
+
+  /// Performs a single-seek co-located MVCC point lookup (intent + committed versions).
+  pub(super) async fn resolve_and_point_read(
+    &self,
+    shard_idx: usize,
+    key: &[u8],
+    read_ts: HlcTs,
+  ) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
+    let shard = &self.shared.shard_li[shard_idx];
+    let start = encode_user_prefix(key);
+    let end = encode_user_end(key);
+    loop {
+      let rows = cold_stack(shard.scan(&start, &end, false, 2))
+        .await
+        .map_err(map_lsm_err)?;
+      let mut iter = rows.into_iter();
+      let Some((k0, v0)) = iter.next() else {
+        return Ok(None);
+      };
+      let mut data_row = if decode_intent_key_slice(&k0) == Some(key) {
+        let (mut intent, pk_in_txn) = decode_intent_record_with_flag(&v0)?;
+        if intent.start_ts <= read_ts {
+          if pk_in_txn
+            && intent.primary_key.is_empty()
+            && let Some(txn) = read_txn_raw(shard, intent.start_ts, intent.txn_id).await?
+          {
+            intent.primary_key = txn.primary_key;
+          }
+          self.resolve_intent(shard_idx, key, &intent).await?;
+          continue;
+        }
+        iter.next()
+      } else {
+        Some((k0, v0))
+      };
+
+      let Some((raw_k, raw_v)) = data_row.take() else {
+        return Ok(None);
+      };
+      let (uk, ver_ts) = decode_mvcc_key_slice(&raw_k)
+        .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
+      if uk == key && ver_ts <= read_ts {
+        let val = decode_mvcc_val(&raw_v)
+          .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
+          .map(<[u8]>::to_vec);
+        return Ok(Some((ver_ts, val)));
+      }
+      if uk != key {
+        return Ok(None);
+      }
+
+      // Snapshot `read_ts` precedes newer committed versions; seek directly to `read_ts`.
+      let ts_start = encode_mvcc_key(key, read_ts);
+      let ts_rows = cold_stack(shard.scan(&ts_start, &end, false, 1))
+        .await
+        .map_err(map_lsm_err)?;
+      let Some((raw_k, raw_v)) = ts_rows.into_iter().next() else {
+        return Ok(None);
+      };
+      let (uk, ver_ts) = decode_mvcc_key_slice(&raw_k)
+        .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
+      if uk != key {
+        return Ok(None);
+      }
+      let val = decode_mvcc_val(&raw_v)
+        .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
+        .map(<[u8]>::to_vec);
+      return Ok(Some((ver_ts, val)));
     }
   }
 }

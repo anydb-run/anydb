@@ -3,8 +3,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, Error, ProvisionReq, ProvisionRes, Result,
-  RetireReq,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, RetireReq,
+  TenantErr, TenantResult,
 };
 use anydb_spi_type::{EngineId, ResourceId, TenantId};
 use ihash::HashMap;
@@ -83,42 +83,44 @@ impl<const ID: u16> EngineAdapterSpi for MockEngineAdapter<ID> {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> Result<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if name.is_empty() || name.len() > MAX_RESOURCE_NAME_LEN {
-      return Err(Error::InvalidResourceName(name.into()));
+      return Err(TenantErr::InvalidResourceName(name.into()));
     }
     if name.trim() != name {
-      return Err(Error::InvalidResourceName(name.into()));
+      return Err(TenantErr::InvalidResourceName(name.into()));
     }
     let valid = name
       .bytes()
       .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !valid {
-      return Err(Error::InvalidResourceName(name.into()));
+      return Err(TenantErr::InvalidResourceName(name.into()));
     }
     Ok(())
   }
 
-  fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if bytes.first() == Some(&INVALID_CONFIG_TAG) {
-      return Err(Error::InvalidConfig("rejected mock config tag 0xff".into()));
+      return Err(TenantErr::InvalidConfig(
+        "rejected mock config tag 0xff".into(),
+      ));
     }
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> Result<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     if bytes.is_empty() {
-      return Err(Error::InvalidCredential);
+      return Err(TenantErr::InvalidCredential);
     }
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     {
       let mut state = self.state.borrow_mut();
       if state.fail_provision_cnt > 0 {
         state.fail_provision_cnt -= 1;
-        return Err(Error::Backend("injected provision failure".into()));
+        return Err(TenantErr::Backend("injected provision failure".into()));
       }
     }
     Self::validate_resource_name(req.name)?;
@@ -128,7 +130,7 @@ impl<const ID: u16> EngineAdapterSpi for MockEngineAdapter<ID> {
     if let Some(&existing) = state.resource_map.get(&key)
       && req.incarnation <= existing
     {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     state.resource_map.insert(key, req.incarnation);
     Ok(ProvisionRes {
@@ -137,18 +139,18 @@ impl<const ID: u16> EngineAdapterSpi for MockEngineAdapter<ID> {
     })
   }
 
-  async fn retire(&self, req: &RetireReq) -> Result<()> {
+  async fn retire(&self, req: &RetireReq) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     if state.fail_retire_cnt > 0 {
       state.fail_retire_cnt -= 1;
-      return Err(Error::Backend("injected retire failure".into()));
+      return Err(TenantErr::Backend("injected retire failure".into()));
     }
     let key = (req.tenant_id, req.resource_id);
     let Some(&existing) = state.resource_map.get(&key) else {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     };
     if existing != req.incarnation && !req.force {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     state.resource_map.remove(&key);
     state.retired_li.push(*req);

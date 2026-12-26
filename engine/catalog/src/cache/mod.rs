@@ -16,7 +16,8 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, SchemaId, TableId};
+use anydb_cdc::InvalidationKey;
 
 pub use self::epoch::EpochFenceMap;
 use self::state::{EntryIndex, NameIndex, NameKey};
@@ -116,6 +117,43 @@ impl CatalogInvalidation {
         table_id,
       }),
       Self::All { .. } | Self::Schema { .. } | Self::Database { .. } | Self::Org { .. } => None,
+    }
+  }
+
+  /// Projects this catalog invalidation onto its compact CDC wire [`InvalidationKey`].
+  #[inline]
+  pub fn to_invalidation_key(self) -> InvalidationKey {
+    match self {
+      Self::All { .. } => InvalidationKey::All,
+      Self::Table {
+        org_id,
+        db_id,
+        schema_id,
+        table_id,
+        new_epoch,
+      } => InvalidationKey::Table {
+        org_id: OrgId::new(org_id),
+        db_id: DatabaseId::new(db_id),
+        schema_id: SchemaId::new(schema_id),
+        table_id: TableId::new(table_id),
+        new_epoch,
+      },
+      Self::Schema {
+        org_id,
+        db_id,
+        schema_id,
+      } => InvalidationKey::Schema {
+        org_id: OrgId::new(org_id),
+        db_id: DatabaseId::new(db_id),
+        schema_id: SchemaId::new(schema_id),
+      },
+      Self::Database { org_id, db_id } => InvalidationKey::Database {
+        org_id: OrgId::new(org_id),
+        db_id: DatabaseId::new(db_id),
+      },
+      Self::Org { org_id } => InvalidationKey::Org {
+        org_id: OrgId::new(org_id),
+      },
     }
   }
 

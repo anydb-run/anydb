@@ -236,8 +236,8 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
     assert_eq!(
       bare_row_li,
       vec![vec![
-        OwnedDatum::Uint4(create_xid),
-        OwnedDatum::Uint4(merge_xid),
+        OwnedDatum::Uint4(create_xid as u32),
+        OwnedDatum::Uint4(merge_xid as u32),
       ]]
     );
 
@@ -294,8 +294,8 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
     assert_eq!(
       on_row_li,
       vec![vec![
-        OwnedDatum::Uint4(create_xid),
-        OwnedDatum::Uint4(on_xid),
+        OwnedDatum::Uint4(create_xid as u32),
+        OwnedDatum::Uint4(on_xid as u32),
         OwnedDatum::Null,
         OwnedDatum::Null,
       ]]

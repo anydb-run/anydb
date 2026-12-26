@@ -101,7 +101,7 @@ fn service_engine_hub_registers_enabled_services() {
   assert!(!hub.is_registered(EngineId::PG));
   assert_eq!(
     hub.credential_mode(EngineId::PG),
-    Err(anydb_spi_tenant::Error::EngineNotRegistered)
+    Err(anydb_spi_tenant::TenantErr::EngineNotRegistered)
   );
 }
 

@@ -1,21 +1,20 @@
 //! PostgreSQL `unaccent` text search dictionary extension.
 //!
-//! Accent removal is a single static lookup over the full upstream
-//! `unaccent.rules` table (see `table.rs`), so Hangul, kana, Cyrillic and Indic
-//! text is left untouched instead of being decomposed by runtime NFD.
+//! Accent removal delegates directly to [`unaccent_rule::strip_accent`], so
+//! Hangul, kana, Cyrillic and Indic text is left untouched instead of being
+//! decomposed by runtime NFD.
 
-mod table;
-
+use core::marker::PhantomData;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{arity_err, datum_str, plugin_err, sqlstate::SQLSTATE_UNDEFINED_OBJECT};
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
-  PluginScalarDispatch, ScalarPluginFnPtr,
+  PluginScalarDispatch, PluginSetBuf, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
+use crate::dispatch::{GenericScalarFnPtr, invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// PostgreSQL `unaccent` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -38,8 +37,15 @@ const UNACCENT_FUNC_LI: &[SpiPluginFuncDef] = &[
   SpiPluginFuncDef::static_scalar("unaccent", &[SqlType::Text, SqlType::Text], SqlType::Text),
 ];
 
-const UNACCENT_PTR_LI: [ScalarPluginFnPtr; UNACCENT_FUNC_LI.len()] =
-  [fn_unaccent, fn_unaccent_dict];
+struct UnaccentTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> UnaccentTable<H> {
+  const PTR_LI: [GenericScalarFnPtr<H>; UNACCENT_FUNC_LI.len()] =
+    [fn_unaccent::<H>, fn_unaccent_dict::<H>];
+}
+
+const UNACCENT_DYN_PTR_LI: [ScalarPluginFnPtr; UNACCENT_FUNC_LI.len()] =
+  [|a, h| fn_unaccent(a, h), |a, h| fn_unaccent_dict(a, h)];
 
 impl PgPlugin for UnaccentPlugin {
   fn manifest(&self) -> &PluginManifest {
@@ -51,71 +57,58 @@ impl PgPlugin for UnaccentPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_ptr(&UNACCENT_PTR_LI, func_idx)
+    scalar_dispatch_ptr(&UNACCENT_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(UNACCENT_FUNC_LI, &UNACCENT_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_table(
+      UNACCENT_FUNC_LI,
+      &UnaccentTable::<H>::PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
-}
-
-/// Replaces accented characters, borrowing the input when nothing changes.
-fn strip_accent(input: &str) -> Cow<'_, str> {
-  if input.is_ascii() {
-    return Cow::Borrowed(input);
-  }
-  let mut out: Option<String> = None;
-  for (idx, ch) in input.char_indices() {
-    match table::lookup(ch) {
-      Some(replacement) => {
-        let buffer = out.get_or_insert_with(|| {
-          let mut buffer = String::with_capacity(input.len());
-          buffer.push_str(&input[..idx]);
-          buffer
-        });
-        buffer.push_str(replacement);
-      }
-      None => {
-        if let Some(buffer) = out.as_mut() {
-          buffer.push(ch);
-        }
-      }
-    }
-  }
-  out.map_or(Cow::Borrowed(input), Cow::Owned)
 }
 
 /// Applies accent stripping without copying the input slice before modification.
 fn strip_accent_datum(input: &Datum<'_>) -> PluginResult<OwnedDatum> {
   let text = datum_str(input)?;
-  match strip_accent(text) {
+  match unaccent_rule::strip_accent(text) {
     Cow::Borrowed(borrowed) => Ok(OwnedDatum::Text(borrowed.into())),
     Cow::Owned(value) => Ok(OwnedDatum::Text(value.into())),
   }
 }
 
-fn fn_unaccent(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_unaccent<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("unaccent", arg_li.len()));
   };
   strip_accent_datum(input)
 }
 
-fn fn_unaccent_dict(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_unaccent_dict<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [dict, input] = arg_li else {
     return Err(arity_err("unaccent", arg_li.len()));
   };

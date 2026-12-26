@@ -1,7 +1,5 @@
 //! Shared deadline check, stack-isolation, and LSM error mapping helpers for `LsmKvStore`.
 
-use core::{future::Future, pin::Pin};
-
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_type::DeadlineMs;
 
@@ -33,18 +31,4 @@ pub(super) fn deadline_to_ns(deadline: Option<DeadlineMs>) -> KvResult<Option<u6
     return Err(KvErr::LockTimeout);
   }
   Ok(Some(limit_ns))
-}
-
-/// Boxes a heavy future onto the heap in debug builds so callers keep shallow poll frames.
-#[cfg(debug_assertions)]
-#[inline(never)]
-pub(crate) fn cold_stack<F: Future>(fut: F) -> Pin<Box<F>> {
-  Box::pin(fut)
-}
-
-/// Polls the future in place without heap allocation in release builds.
-#[cfg(not(debug_assertions))]
-#[inline]
-pub(crate) fn cold_stack<F: Future>(fut: F) -> F {
-  fut
 }

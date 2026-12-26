@@ -15,7 +15,8 @@ use anydb_spi_compact::{
   PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use sst_encode::{SstEntry, encode_sst};
@@ -233,12 +234,8 @@ impl ObjStore for FaultyWritebackObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -516,5 +513,75 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       .await
       .unwrap();
     assert_eq!(post_commit_gc.deleted_sst_li, vec![SstId(20)]);
+  });
+}
+
+#[test]
+fn os5_21_zombie_safegc_is_rejected_with_stale_epoch_after_compactor_takeover() {
+  let rt = hio::Runtime::new().unwrap();
+  rt.block_on(async {
+    let obj = MemObjStore::new();
+    let scope = "os5-21-zombie-gc";
+    let orphan_key = sst_obj_key(scope, SstId(10)).unwrap();
+    obj
+      .put(
+        &orphan_key,
+        b"orphan-sst-payload",
+        PutCond::fence("shard:21", Epoch(1)),
+      )
+      .await
+      .unwrap();
+
+    // Old SafeGc holds epoch=1 while new compactor advances `compact:{scope}` to Epoch(2).
+    let zombie_gc = SafeGc::new(CompactionsStore::new(obj.clone(), scope).with_epoch(Epoch(1)));
+    let mut active_compactor = CompactionsStore::new(obj.clone(), scope);
+    active_compactor.advance_epoch(Epoch(2)).await.unwrap();
+
+    let res = zombie_gc
+      .sweep_sst(
+        &[(SstId(10), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 1,
+            next_sst_id: 20,
+          })
+        },
+        5_000,
+        1_000,
+      )
+      .await;
+    assert!(matches!(res, Err(CompactErr::StaleEpoch { .. })));
+    assert!(obj.head(&orphan_key).await.is_ok());
+
+    // Even if `.compactions` header hasn't bumped yet, object-store fence on `compact:{scope}` blocks delete.
+    let scope_fence_only = "os5-21-obj-fence-only";
+    let k2 = sst_obj_key(scope_fence_only, SstId(11)).unwrap();
+    obj
+      .put(&k2, b"orphan-sst-2", PutCond::if_absent())
+      .await
+      .unwrap();
+    let zombie_gc2 =
+      SafeGc::new(CompactionsStore::new(obj.clone(), scope_fence_only).with_epoch(Epoch(1)));
+    obj
+      .fence_epoch(&format!("compact:{scope_fence_only}"), Epoch(2))
+      .await
+      .unwrap();
+    let res2 = zombie_gc2
+      .sweep_sst(
+        &[(SstId(11), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 1,
+            next_sst_id: 20,
+          })
+        },
+        5_000,
+        1_000,
+      )
+      .await;
+    assert!(matches!(res2, Err(CompactErr::StaleEpoch { .. })));
+    assert!(obj.head(&k2).await.is_ok());
   });
 }

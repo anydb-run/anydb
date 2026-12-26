@@ -8,7 +8,9 @@ use std::{
 };
 
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
-use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
+};
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -65,7 +67,7 @@ fn if57_disk_atomic_get_matches_meta_across_overwrite_recreate_and_same_content(
       assert_eq!(got_a.data, payload_a);
 
       if mode == 1 {
-        assert!(s1.delete(&key).await.unwrap());
+        assert!(s1.delete(&key, DeleteCond::any()).await.unwrap());
         assert!(matches!(s2.get(&key).await, Err(ObjErr::NotFound)));
       }
 

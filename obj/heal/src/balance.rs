@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore,
+  Checksum, ChecksumHasher, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore,
   ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamPutInit,
 };
 use hio::yield_now;
@@ -61,7 +61,7 @@ async fn recover_committed_switch<S: ObjStore>(
     )));
   }
   let deleted = src
-    .delete_if_version(&pinned.key, pinned.version)
+    .delete(&pinned.key, DeleteCond::if_version(pinned.version))
     .await
     .map_err(|e| HealErr::Obj(e.to_string().into()))?;
   if deleted {
@@ -110,7 +110,7 @@ async fn commit_and_delete_pinned<S: ObjStore, C: LocatorSwitch>(
   switch.commit_switch(&commit).await?;
 
   let deleted = src
-    .delete_if_version(&pinned.key, pinned.version)
+    .delete(&pinned.key, DeleteCond::if_version(pinned.version))
     .await
     .map_err(|e| HealErr::Obj(e.to_string().into()))?;
   if deleted {

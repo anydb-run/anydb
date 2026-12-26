@@ -8,12 +8,18 @@
 //! appends `SYS_SCHEMA_DIFF`, then waits for every live `SYS_NODE_LEASE` to
 //! report the new version before the next phase starts.
 
+mod cdc_meta;
 mod error;
 mod executor;
 mod gc;
 mod job;
 mod matview;
 
+pub use cdc_meta::{
+  CatalogGcQueue, ControlKeyRange, advance_gc, advance_gc_routed, append_global_name_route_ranges,
+  coalesce_batch_invalidation_li, delete_gc_barrier, push_change_invalidation_li, set_gc_barrier,
+  sys_control_cfg, sys_meta_cfg, sys_meta_range,
+};
 pub use error::{BackfillDiag, Error, Result};
 pub use executor::{
   AddColumnJobReq, AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor,
@@ -23,8 +29,9 @@ pub use executor::{
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcBound, GcDrain, GcLeaseStamp, GcPrefix, GcQueue, GcRange, GcRoute,
-  GcRun, GcTarget, GcTask, GcTaskCtx, SafePointPlane, SafePointSet, ValkeyGcTarget, extent_range,
-  physical_range_li, table_range, validate_range, valkey_gen_range, valkey_version_range,
+  GcRun, GcTarget, GcTask, GcTaskCtx, KvSafePointPlane, SafePointPlane, SafePointSet,
+  ValkeyGcTarget, extent_range, kv_delete_barrier, kv_gc_bound, kv_set_barrier, physical_range_li,
+  table_range, validate_range, valkey_gen_range, valkey_version_range,
 };
 pub use job::{
   ActiveJobPage, AddColumnJobSpec, AddColumnMode, DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT,

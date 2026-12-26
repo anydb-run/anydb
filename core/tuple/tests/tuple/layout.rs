@@ -31,7 +31,7 @@ fn layout_encodes_nulls_between_values() -> TestResult {
   let encoded = layout(&col_li)?;
   assert!(matches!(
     RowV2::parse(&encoded, test_aad()),
-    Err(Error::RowFlag(0))
+    Err(Error::RowFlag(_))
   ));
   let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(1)?, Some(first.as_slice()));
@@ -41,7 +41,7 @@ fn layout_encodes_nulls_between_values() -> TestResult {
 }
 
 #[test]
-fn layout_selects_the_big_row_width() -> TestResult {
+fn layout_selects_the_wide_id_mode_when_needed() -> TestResult {
   let value = 1000_i64.to_le_bytes();
   let col_li = [
     (1, Some(value.as_slice())),
@@ -49,10 +49,10 @@ fn layout_selects_the_big_row_width() -> TestResult {
     (301, None),
   ];
   let encoded = layout(&col_li)?;
-  assert_eq!(encoded[1] & 0x01, 1);
+  assert_ne!(encoded[0] & 0x10, 0);
   assert!(matches!(
     RowV2::parse(&encoded, test_aad()),
-    Err(Error::RowFlag(1))
+    Err(Error::RowFlag(_))
   ));
   let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(300)?, Some(value.as_slice()));

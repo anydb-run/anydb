@@ -1,8 +1,8 @@
 //! Per-core DNS control plane over `rel` static tables.
 
-use anydb_rel_sys::{GLOBAL_NAME_SCHEMA, schema_to_table_meta as rel_schema_to_table_meta};
+use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelErr, RelStaticTable, RelTxn, TableMeta, TableSchema};
+use anydb_spi_rel::{RelErr, RelStaticTable, RelTxn};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TableId, TenantId};
 use anydb_store::KvRelEngine;
@@ -17,23 +17,22 @@ pub const DNS_ALLOC_TABLE: TableId = sys_table_id::DNS_ALLOC;
 
 const ALLOC_MAX_RETRY: usize = 8;
 
-/// Converts a compile-time static [`TableSchema`] into a [`TableMeta`] descriptor.
-#[must_use]
-pub fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let mut meta = rel_schema_to_table_meta(schema);
-  meta.db_id = DatabaseId::new(1);
-  meta.schema_id = SchemaId::new(1);
-  meta
-}
-
 /// Registers DNS static table schemas (`16`, `17`, `248`) and `global_name` (`252`).
 pub fn register_dns_schemas<S: KvStore + Clone>(engine: &KvRelEngine<S>) {
   for schema in DNS_SCHEMA_LI {
     engine.register_static_table(schema);
-    engine.register_table(schema_to_table_meta(schema));
+    engine.register_table(
+      schema
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
   }
   engine.register_static_table(&GLOBAL_NAME_SCHEMA);
-  engine.register_table(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
+  engine.register_table(
+    GLOBAL_NAME_SCHEMA
+      .to_table_meta()
+      .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+  );
 }
 
 /// Per-core authoritative DNS control plane backed by [`KvRelEngine`].

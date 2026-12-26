@@ -24,6 +24,7 @@ hio.workspace = true
 hio_sync.workspace = true
 icode.workspace = true
 ihash.workspace = true
+loser_tree.workspace = true
 sd_reload.workspace = true
 
 [dev-dependencies]

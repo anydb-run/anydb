@@ -362,10 +362,9 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
     14, 0, 0, 0, 2, b'h', b'i', // TAG_TEXT + u32 BE length + bytes
     0,    // TAG_NULL
   ];
-  let mut expected = Vec::with_capacity(9 + expected_body.len() + 4);
+  let mut expected = Vec::with_capacity(5 + expected_body.len() + 4);
   expected.extend_from_slice(b"TCF1");
   expected.push(CodecKind::Raw.tag());
-  expected.extend_from_slice(&(expected_body.len() as u32).to_le_bytes());
   expected.extend_from_slice(&expected_body);
   let sum = crc32c(&expected);
   expected.extend_from_slice(&sum.to_le_bytes());

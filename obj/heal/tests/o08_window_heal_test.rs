@@ -10,7 +10,7 @@ use anydb_obj_heal::{
   BitrotHealer, HealCfg, HealDeduplicator, HealErr, RebalanceCheckpoint, SeenGenerations,
   WindowHealCfg, WindowHealReq,
 };
-use anydb_spi_obj::{Checksum, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{Checksum, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
 
 #[hio::test]
@@ -38,7 +38,7 @@ async fn o08_windowed_heal_respects_inflight_window_dedup_and_budget() {
       .await
       .unwrap();
   }
-  drives[2].delete(&keys[2]).await.unwrap();
+  drives[2].delete(&keys[2], DeleteCond::any()).await.unwrap();
   drives[4].hooks.corrupt_bitrot.set(true);
 
   let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
@@ -99,8 +99,8 @@ async fn o08_windowed_heal_respects_inflight_window_dedup_and_budget() {
   assert!(dup.deduplicated);
   assert_eq!(dup.rebuilt_shard, 0);
 
-  drives[0].delete(&keys[0]).await.unwrap();
-  drives[1].delete(&keys[1]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
+  drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap();
   let mut surviving: Vec<Option<Vec<u8>>> = vec![None, None];
   for idx in 2..6 {
     surviving.push(Some(drives[idx].get(&keys[idx]).await.unwrap().data));
@@ -127,7 +127,7 @@ async fn o08_windowed_heal_respects_inflight_window_dedup_and_budget() {
     .put(&keys[1], &shards[1], PutCond::if_absent())
     .await
     .unwrap();
-  drives[3].delete(&keys[3]).await.unwrap();
+  drives[3].delete(&keys[3], DeleteCond::any()).await.unwrap();
 
   let too_tight_wcfg = WindowHealCfg {
     stripe_window_byte: 2048,
@@ -165,7 +165,7 @@ async fn o08_windowed_heal_respects_inflight_window_dedup_and_budget() {
   assert!(!s_retry.deduplicated);
   assert_eq!(drives[3].get(&keys[3]).await.unwrap().data, shards[3]);
 
-  drives[5].delete(&keys[5]).await.unwrap();
+  drives[5].delete(&keys[5], DeleteCond::any()).await.unwrap();
   let tight_healer = BitrotHealer::new(
     EcCodec::new(profile).unwrap(),
     HealCfg {
@@ -218,7 +218,7 @@ async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
       .await
       .unwrap();
   }
-  drives[0].delete(&keys[0]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
   drives[4]
     .inner
     .put(&keys[4], &vec![0xE5; 2560], PutCond::overwrite())
@@ -249,8 +249,8 @@ async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
   assert_eq!(drives[0].get(&keys[0]).await.unwrap().data, shards[0]);
   assert_eq!(drives[4].get(&keys[4]).await.unwrap().data, shards[4]);
 
-  drives[1].delete(&keys[1]).await.unwrap();
-  drives[2].delete(&keys[2]).await.unwrap();
+  drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap();
+  drives[2].delete(&keys[2], DeleteCond::any()).await.unwrap();
   let mut surviving: Vec<Option<Vec<u8>>> = vec![
     Some(drives[0].get(&keys[0]).await.unwrap().data),
     None,
@@ -283,7 +283,10 @@ async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
       .await
       .unwrap();
   }
-  drives2[0].delete(&keys2[0]).await.unwrap();
+  drives2[0]
+    .delete(&keys2[0], DeleteCond::any())
+    .await
+    .unwrap();
   drives2[4].hooks.corrupt_first_window.set(true);
   drives2[4].hooks.dirty_tail_after_corrupt.set(true);
 
@@ -327,7 +330,7 @@ async fn r2l5_04_windowed_heal_skips_completed_scans_across_four_passes() {
       .await
       .unwrap();
   }
-  drives[0].delete(&keys[0]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
 
   let healer = BitrotHealer::new(codec, HealCfg::default());
   let mut dedup = HealDeduplicator::new(16);

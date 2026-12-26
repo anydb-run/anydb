@@ -27,8 +27,7 @@ pub use cluster::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use state::{
-  State, check_deadline, deadline_to_ns, maybe_yield_after_scan, maybe_yield_before_scan,
-  merge_write_cond, wake_all,
+  State, check_deadline, deadline_to_ns, maybe_yield_after_scan, maybe_yield_before_scan, wake_all,
 };
 
 /// Default maximum encoded key length enforced by [`MemKvStore`].
@@ -177,7 +176,7 @@ impl MemKvTxn {
   fn stage(&mut self, key: Vec<u8>, op: WriteOp, cond: WriteCond) -> KvResult<()> {
     self.state.borrow().validate_key(&key)?;
     let merged_cond = match self.write_map.get(&key) {
-      Some(prev) => merge_write_cond(prev.cond, cond)?,
+      Some(prev) => prev.cond.merge(cond)?,
       None => cond,
     };
     self.write_map.insert(

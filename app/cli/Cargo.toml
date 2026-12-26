@@ -31,10 +31,8 @@ anydb_base.workspace = true
 anydb_spi_type.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
-hmac.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
-sha2.workspace = true
 sonic-rs.workspace = true
 thiserror.workspace = true
 ihash.workspace = true

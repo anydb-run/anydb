@@ -174,28 +174,28 @@ fn r8p2_vector_key_composite_following_column_order() -> TestResult {
 
 #[test]
 fn r8p2_vector_key_rejects_malformed_order_payload() -> TestResult {
-  // Truncated memcomparable frame.
-  let raw = vec![0x15_u8, 0x80, 0, 0, 0];
-  assert!(matches!(
-    decode_key(&mut raw.as_slice()),
-    Err(Error::UnexpectedEof("memcomparable bytes"))
-  ));
-  assert!(matches!(
-    key_datum_len(&raw),
-    Err(Error::UnexpectedEof("memcomparable bytes"))
-  ));
+  // Truncated zero-escaped order frame (trailing 0x00 without escape/terminator) and invalid escape byte.
+  for raw in [vec![0x15_u8, 0x80, 0x00], vec![0x15_u8, 0x80, 0x00, 0x01]] {
+    assert!(matches!(
+      decode_key(&mut raw.as_slice()),
+      Err(Error::UnexpectedEof("memcomparable bytes"))
+    ));
+    assert!(matches!(
+      key_datum_len(&raw),
+      Err(Error::UnexpectedEof("memcomparable bytes"))
+    ));
+  }
 
-  // Non-finite element inside a valid frame (marker 0xFB = four-byte payload).
-  let mut non_finite = vec![0x15_u8];
-  non_finite.extend_from_slice(&0x007F_FFFF_u32.to_be_bytes());
-  non_finite.extend_from_slice(&[0, 0, 0, 0]);
-  non_finite.push(0xFB);
+  // Valid order frame with four zero bytes (`[0x00, 0xFF]*4 + [0x00, 0x00]`) missing canonical raw payload.
+  let missing_raw = vec![
+    0x15_u8, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00,
+  ];
   assert!(matches!(
-    decode_key(&mut non_finite.as_slice()),
+    decode_key(&mut missing_raw.as_slice()),
     Err(Error::UnexpectedEof("vector payload"))
   ));
   assert!(matches!(
-    key_datum_len(&non_finite),
+    key_datum_len(&missing_raw),
     Err(Error::UnexpectedEof("vector payload"))
   ));
   Ok(())

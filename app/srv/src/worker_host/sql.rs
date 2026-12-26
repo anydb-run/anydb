@@ -9,9 +9,8 @@ use anydb_pg_engine::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
-use anydb_spi_worker::{
-  SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerResult,
-};
+use anydb_spi_type::OwnedDatum;
+use anydb_spi_worker::{SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, WorkerErr, WorkerResult};
 
 use super::{HostOpGate, HostOpGuard};
 
@@ -33,31 +32,90 @@ fn fmt_pg_f64(val: f64) -> Vec<u8> {
   }
 }
 
-fn encode_bind_params(param_li: &[SqlVal]) -> WorkerResult<Vec<EncodedParam>> {
+fn encode_bind_params(param_li: &[OwnedDatum]) -> WorkerResult<Vec<EncodedParam>> {
   let mut out = Vec::with_capacity(param_li.len());
   for value in param_li {
     let encoded = match value {
-      SqlVal::Null => EncodedParam {
+      OwnedDatum::Null => EncodedParam {
         oid: Oid::new(0),
         binary: false,
         bytes: None,
       },
-      SqlVal::Bool(val) => EncodedParam {
+      OwnedDatum::Bool(val) => EncodedParam {
         oid: OidMap::oid(SqlType::Bool),
         binary: false,
         bytes: Some(if *val { b"t".to_vec() } else { b"f".to_vec() }),
       },
-      SqlVal::I64(val) => EncodedParam {
+      OwnedDatum::Int1(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int2),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Int2(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int2),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Int4(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int4),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Int8(val) => EncodedParam {
         oid: OidMap::oid(SqlType::Int8),
         binary: false,
         bytes: Some(val.to_string().into_bytes()),
       },
-      SqlVal::F64(val) => EncodedParam {
+      OwnedDatum::Uint1(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int2),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Uint2(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int4),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Uint4(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Int8),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Uint8(val) => EncodedParam {
+        oid: if i64::try_from(*val).is_ok() {
+          OidMap::oid(SqlType::Int8)
+        } else {
+          OidMap::oid(SqlType::Numeric)
+        },
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Int128(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Numeric),
+        binary: false,
+        bytes: Some(val.get().to_string().into_bytes()),
+      },
+      OwnedDatum::Uint128(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Numeric),
+        binary: false,
+        bytes: Some(val.get().to_string().into_bytes()),
+      },
+      OwnedDatum::Oid(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Oid),
+        binary: false,
+        bytes: Some(val.to_string().into_bytes()),
+      },
+      OwnedDatum::Float4(val) => EncodedParam {
+        oid: OidMap::oid(SqlType::Float4),
+        binary: false,
+        bytes: Some(fmt_pg_f64(f64::from(*val))),
+      },
+      OwnedDatum::Float8(val) => EncodedParam {
         oid: OidMap::oid(SqlType::Float8),
         binary: false,
         bytes: Some(fmt_pg_f64(*val)),
       },
-      SqlVal::Text(val) => {
+      OwnedDatum::Text(val) => {
         if val.contains('\0') {
           return Err(WorkerErr::Db(Box::from("NUL byte in SQL string parameter")));
         }
@@ -67,11 +125,16 @@ fn encode_bind_params(param_li: &[SqlVal]) -> WorkerResult<Vec<EncodedParam>> {
           bytes: Some(val.as_bytes().to_vec()),
         }
       }
-      SqlVal::Blob(bytes) => EncodedParam {
+      OwnedDatum::Bytea(bytes) => EncodedParam {
         oid: OidMap::oid(SqlType::Bytea),
         binary: true,
-        bytes: Some(bytes.clone()),
+        bytes: Some(bytes.to_vec()),
       },
+      _ => {
+        return Err(WorkerErr::Db(Box::from(
+          "unsupported OwnedDatum variant for worker SQL binding",
+        )));
+      }
     };
     out.push(encoded);
   }
@@ -83,17 +146,17 @@ fn sql_diag_err(diag: Box<SqlDiag>) -> WorkerErr {
   WorkerErr::Db(format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<SqlVal> {
+fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<OwnedDatum> {
   let Some(bytes) = cell else {
-    return Ok(SqlVal::Null);
+    return Ok(OwnedDatum::Null);
   };
   match col_oid.get() {
     OidMap::BOOL => {
       let text = from_utf8(bytes)
         .map_err(|_| WorkerErr::Db(Box::from("invalid UTF-8 in boolean result")))?;
       match text {
-        "t" | "true" | "1" => Ok(SqlVal::Bool(true)),
-        "f" | "false" | "0" => Ok(SqlVal::Bool(false)),
+        "t" | "true" | "1" => Ok(OwnedDatum::Bool(true)),
+        "f" | "false" | "0" => Ok(OwnedDatum::Bool(false)),
         _ => Err(WorkerErr::Db(
           format!("invalid boolean cell `{text}`").into(),
         )),
@@ -105,7 +168,7 @@ fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<SqlVal> {
       let val = text
         .parse::<i64>()
         .map_err(|err| WorkerErr::Db(format!("invalid integer cell `{text}`: {err}").into()))?;
-      Ok(SqlVal::I64(val))
+      Ok(OwnedDatum::Int8(val))
     }
     OidMap::FLOAT4 | OidMap::FLOAT8 => {
       let text =
@@ -118,21 +181,23 @@ fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<SqlVal> {
           .parse::<f64>()
           .map_err(|err| WorkerErr::Db(format!("invalid float cell `{text}`: {err}").into()))?,
       };
-      Ok(SqlVal::F64(val))
+      Ok(OwnedDatum::Float8(val))
     }
-    OidMap::BYTEA => Ok(SqlVal::Blob(
-      decode_pg_bytea_text(bytes).map_err(sql_diag_err)?,
+    OidMap::BYTEA => Ok(OwnedDatum::Bytea(
+      decode_pg_bytea_text(bytes)
+        .map_err(sql_diag_err)?
+        .into_boxed_slice(),
     )),
     _ => {
       let text = from_utf8(bytes).map_err(|_| {
         WorkerErr::Db(format!("invalid UTF-8 in SQL column OID {}", col_oid.get()).into())
       })?;
-      Ok(SqlVal::Text(Box::from(text)))
+      Ok(OwnedDatum::Text(Box::from(text)))
     }
   }
 }
 
-fn decode_row(col_oid_li: &[Oid], row: &[Option<Vec<u8>>]) -> WorkerResult<SqlRow> {
+fn decode_row(col_oid_li: &[Oid], row: &[Option<Vec<u8>>]) -> WorkerResult<Vec<OwnedDatum>> {
   if row.len() != col_oid_li.len() {
     return Err(WorkerErr::Db(
       format!(
@@ -159,7 +224,7 @@ fn decode_row(col_oid_li: &[Oid], row: &[Option<Vec<u8>>]) -> WorkerResult<SqlRo
 pub fn decode_rows(
   col_oid_li: &[Oid],
   row_li: &[Vec<Option<Vec<u8>>>],
-) -> WorkerResult<Vec<SqlRow>> {
+) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
   row_li
     .iter()
     .map(|row| decode_row(col_oid_li, row))
@@ -231,7 +296,7 @@ pub struct ServerSqlTx<B: KvStore + Clone + 'static> {
 }
 
 impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
-  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     let _guard = HostOpGuard::enter(&self.op_gate);
     let (out, _) = exec_stmt_on_session(&mut self.session, stmt).await?;
     decode_rows(&out.col_oid_li, &out.row_li)
@@ -285,7 +350,7 @@ pub struct ServerSqlBinding<B: KvStore + Clone + 'static> {
 impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   type Tx = ServerSqlTx<B>;
 
-  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     let _guard = HostOpGuard::enter(&self.op_gate);
     Ok(
       exec_sql_stmt(&self.engine, &self.identity, self.read_only, stmt)

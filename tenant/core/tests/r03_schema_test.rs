@@ -5,7 +5,6 @@ use core::{
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_rel_sys::{
@@ -18,13 +17,12 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, PutMode, RelCatalog, RelCdc, RelErr,
-  RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange, ShardKey, StaticHandleLayout,
-  TableKind, TableMeta, TableSchema, WritePolicy,
+  CdcBuf, CdcMode, DatabaseMeta, PutMode, RelCatalog, RelCdc, RelErr, RelScan, RelTable, RelTxn,
+  RowBatch, RowBytes, RowOp, RowRange, ShardKey, StaticHandleLayout, TableKind, WritePolicy,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, TableId, TenantId,
+  ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, TableId, TenantId,
 };
 use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_row};
 use ihash::{HashSet, HashSetExt};
@@ -44,42 +42,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: SYS_ORG,
-    db_id: SYS_DB,
-    schema_id: SYS_SCHEMA,
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
-
 fn mount_engine() -> KvRelEngine<MemKvStore> {
   let engine = KvRelEngine::new(MemKvStore::new());
   engine.register_database(DatabaseMeta {
@@ -94,7 +56,7 @@ fn mount_engine() -> KvRelEngine<MemKvStore> {
   });
   for schema in CONTROL_PLANE_SCHEMA_LI {
     engine.register_static_table(schema);
-    engine.register_table(schema_to_table_meta(schema));
+    engine.register_table(schema.to_table_meta().with_db_schema(SYS_DB, SYS_SCHEMA));
   }
   engine
 }

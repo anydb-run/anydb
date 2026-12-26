@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
-  PluginOpDef, PluginResult, PluginTypeDef,
+  PluginOpDef, PluginResult, PluginSetBuf, PluginTypeDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio_sync::AbortToken;
@@ -12,8 +12,8 @@ use hio_sync::AbortToken;
 /// Scalar mock function pointer invoked by [`MockPlugin`].
 pub type MockScalarFn = fn(&[Datum<'_>], AbortToken) -> PluginResult<OwnedDatum>;
 
-/// Set-returning mock function pointer invoked by [`MockPlugin`].
-pub type MockSetFn = fn(&[OwnedDatum], AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>>;
+/// Set-returning mock function pointer invoked by [`MockPlugin`], appending rows into `out`.
+pub type MockSetFn = fn(&[Datum<'_>], AbortToken, &mut PluginSetBuf) -> PluginResult<()>;
 
 #[derive(Clone, Copy)]
 enum FuncHandler {
@@ -245,7 +245,7 @@ impl PgPlugin for MockPlugin {
     &self.index_am_li
   }
 
-  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn on_install<H: PluginHost + ?Sized>(&mut self, host: &mut H) -> PluginResult<()> {
     if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
@@ -256,7 +256,7 @@ impl PgPlugin for MockPlugin {
     Ok(())
   }
 
-  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn on_drop<H: PluginHost + ?Sized>(&mut self, host: &mut H) -> PluginResult<()> {
     if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
@@ -264,11 +264,11 @@ impl PgPlugin for MockPlugin {
     Ok(())
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     if host.is_aborted() {
       return Err(PluginErr::Aborted);
@@ -282,21 +282,23 @@ impl PgPlugin for MockPlugin {
     f(arg_li, token)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    arg_li: &[OwnedDatum],
-    host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    arg_li: &[Datum<'_>],
+    host: &mut H,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    out.clear();
     if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
     let token = host.abort_token();
     let (def, f) = self.resolve_set(name, arg_li.len(), |idx| arg_li[idx].sql_type())?;
     self.call_cnt.set(self.call_cnt.get() + 1);
-    if def.strict && arg_li.iter().any(OwnedDatum::is_null) {
-      return Ok(Vec::new());
+    if def.strict && arg_li.iter().any(|d| d.is_null()) {
+      return Ok(());
     }
-    f(arg_li, token)
+    f(arg_li, token, out)
   }
 }

@@ -12,6 +12,7 @@ pub mod ffi;
 pub(crate) mod fmgr;
 pub(crate) mod guc;
 pub(crate) mod hash;
+mod host_shim;
 mod install_diff;
 mod lib_cache;
 pub(crate) mod loader;
@@ -41,7 +42,8 @@ use anydb_plugin_core::{
   normalize_ext_name,
 };
 use anydb_spi_plugin::{
-  PluginErr, PluginHost, PluginResult as SpiResult, PluginScope, PluginTypeDef, PluginVolatility,
+  PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginScope, PluginTypeDef,
+  PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -63,12 +65,12 @@ use crate::{
     apply_host_guc, set_abi_guc, set_abi_guc_in, sync_library_guc_to_registry,
     sync_opened_library_guc_to_registry,
   },
+  host_shim::run_with_host,
   lib_cache::{DEFAULT_MAX_LIB_CNT, LibCacheEntry},
   loader::PgSharedLib as SharedLib,
   memctx::AbiExclusiveGuard,
   script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li, validate_pg_ident},
   so_path::resolve_module_so,
-  spi_shim::SpiHostGuard,
   srf::context::invoke_v1_srf,
 };
 pub use crate::{
@@ -353,7 +355,7 @@ impl PgAbiHost {
 
     let handler = if spec.returns_set {
       let out_ty_li = vec![ret_ty];
-      PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
+      PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host, out| {
         let _keepalive = &lib_keepalive;
         let _oid_guard = &oid_guard;
         // One scope guard and one process-wide exclusive guard cover the whole
@@ -362,8 +364,15 @@ impl PgAbiHost {
         let _exclusive = AbiExclusiveGuard::enter();
         apply_host_guc(host)?;
         run_with_host(host, || {
-          invoke_v1_srf(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, &out_ty_li, strict)
-            .map_err(PluginErr::from)
+          invoke_v1_srf(
+            fn_ptr,
+            arg_li,
+            &arg_ty_for_call,
+            (ret_ty, &out_ty_li),
+            strict,
+            out,
+          )
+          .map_err(PluginErr::from)
         })
       }))
     } else {
@@ -380,16 +389,19 @@ impl PgAbiHost {
       }))
     };
 
-    Ok(PluginFuncDef {
-      name: Cow::Owned(ascii_lower(spec.sql_name).into_owned()),
-      arg_ty_li: Cow::Owned(spec.arg_ty_li),
-      ret_ty,
-      out_col_li: Cow::Borrowed(&[]),
-      variadic: false,
-      strict,
-      volatility: spec.volatility,
+    Ok(PluginFuncDef::new(
+      SpiPluginFuncDef {
+        name: Cow::Owned(ascii_lower(spec.sql_name).into_owned()),
+        arg_ty_li: Cow::Owned(spec.arg_ty_li),
+        ret_ty,
+        out_col_li: Cow::Borrowed(&[]),
+        variadic: false,
+        strict,
+        volatility: spec.volatility,
+        returns_set: spec.returns_set,
+      },
       handler,
-    })
+    ))
   }
 
   /// Parses `.control` and installation `--ver.sql` statements without holding mutable borrows.
@@ -475,10 +487,10 @@ impl PgAbiHost {
 
   /// Installs a `.control` + `--ver.sql` native extension by running its SQL installation statements
   /// through `host` and recording it in `registry`.
-  pub fn install_control_extension(
+  pub fn install_control_extension<H: PluginHost>(
     &mut self,
     req: ControlInstallReq<'_>,
-    host: &mut dyn PluginHost,
+    host: &mut H,
     registry: &mut PluginRegistry,
   ) -> Result<InstalledExtension> {
     let mut stack = Vec::new();
@@ -486,10 +498,10 @@ impl PgAbiHost {
   }
 
   /// Recursive install body tracking the prerequisite chain to reject dependency cycles.
-  fn install_control_extension_inner(
+  fn install_control_extension_inner<H: PluginHost>(
     &mut self,
     req: ControlInstallReq<'_>,
-    host: &mut dyn PluginHost,
+    host: &mut H,
     registry: &mut PluginRegistry,
     stack: &mut Vec<String>,
   ) -> Result<InstalledExtension> {
@@ -506,10 +518,10 @@ impl PgAbiHost {
     result
   }
 
-  fn install_control_extension_body(
+  fn install_control_extension_body<H: PluginHost>(
     &mut self,
     req: ControlInstallReq<'_>,
-    host: &mut dyn PluginHost,
+    host: &mut H,
     registry: &mut PluginRegistry,
     stack: &mut Vec<String>,
   ) -> Result<InstalledExtension> {
@@ -607,10 +619,10 @@ impl PgAbiHost {
   }
 
   /// Runs an extension upgrade script chain (`ALTER EXTENSION name UPDATE [TO ver]`).
-  pub fn update_control_extension(
+  pub fn update_control_extension<H: PluginHost + ?Sized>(
     &mut self,
     req: ControlUpdateReq<'_>,
-    host: &mut dyn PluginHost,
+    host: &mut H,
     registry: &PluginRegistry,
   ) -> Result<String> {
     let (dest, stmt_li) = self.prepare_control_update(req, registry)?;
@@ -770,11 +782,4 @@ fn build_artifact_path(name: &str, want_dir: bool) -> Option<PathBuf> {
         })
       })
   })
-}
-
-/// Installs `host` as the active SPI backend while `f` runs, then restores the outer state.
-fn run_with_host<T>(host: &mut dyn PluginHost, f: impl FnOnce() -> SpiResult<T>) -> SpiResult<T> {
-  let mut slot: &mut dyn PluginHost = host;
-  let _guard = SpiHostGuard::enter(&mut slot);
-  f()
 }

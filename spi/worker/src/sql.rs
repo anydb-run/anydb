@@ -1,6 +1,6 @@
 //! Cloudflare D1-style in-process SQL binding value and statement types.
 
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 /// Metadata describing one database binding injected into `env.<BINDING>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbBindingSpec {
@@ -13,26 +13,6 @@ pub struct DbBindingSpec {
   /// Restricts queries to read-only operations when `true`.
   pub read_only: bool,
 }
-
-/// Typed SQL parameter or cell value exchanged with in-process `SqlHost`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SqlVal {
-  /// SQL `NULL`.
-  Null,
-  /// Boolean scalar.
-  Bool(bool),
-  /// 64-bit signed integer.
-  I64(i64),
-  /// 64-bit IEEE-754 floating point value.
-  F64(f64),
-  /// UTF-8 text string.
-  Text(Box<str>),
-  /// Raw binary bytes (`BYTEA`).
-  Blob(Vec<u8>),
-}
-
-/// Positional SQL row matching the result column order.
-pub type SqlRow = Vec<SqlVal>;
 
 /// Execution metadata returned alongside D1-style query results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,7 +31,7 @@ pub struct SqlRes {
   /// Column names in projection order.
   pub col_li: Vec<Box<str>>,
   /// Returned rows.
-  pub row_li: Vec<SqlRow>,
+  pub row_li: Vec<Vec<OwnedDatum>>,
   /// Statement execution metadata.
   pub meta: SqlMeta,
 }
@@ -62,7 +42,7 @@ pub struct SqlStmt {
   /// SQL query text.
   pub sql: Box<str>,
   /// Bound positional parameters.
-  pub param_li: Vec<SqlVal>,
+  pub param_li: Vec<OwnedDatum>,
 }
 
 impl SqlStmt {
@@ -75,7 +55,7 @@ impl SqlStmt {
   }
 
   /// Attaches positional bound parameters.
-  pub fn with_param_li(mut self, param_li: Vec<SqlVal>) -> Self {
+  pub fn with_param_li(mut self, param_li: Vec<OwnedDatum>) -> Self {
     self.param_li = param_li;
     self
   }

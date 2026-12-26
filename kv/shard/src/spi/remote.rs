@@ -7,7 +7,7 @@ use anydb_cluster_consensus::lease_sm::{ShardAuthView, not_found, validate_view_
 use anydb_kv_lsm::LsmEngine;
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use ihash::HashMap;
 
@@ -281,8 +281,12 @@ fn classify_acquire_view(
   fallback
 }
 
-impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static, T: LeaseAuthority> LeaseSpi
-  for RemoteLeaseClient<O, D, C, T>
+impl<
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  D,
+  C: BlockCache + Clone + 'static,
+  T: LeaseAuthority,
+> LeaseSpi for RemoteLeaseClient<O, D, C, T>
 {
   async fn acquire(&mut self, shard: ShardId) -> DriverResult<LeaseGrant> {
     let owner = self.mgr.self_node;

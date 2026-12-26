@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
-  ColId, HandleKind, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget, cold_pin,
+  ColId, HandleKind, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget,
 };
 use anydb_index::{
   Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow, compile_expr,
@@ -24,6 +24,7 @@ use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, MIN_COMMON_HANDLE_LEN, NON_UNIQUE_INDEX_VALUE,
 };
+use hio_exec::cold_pin;
 use hio_sync::Mutex;
 use ihash::{HashMap, HashSet};
 

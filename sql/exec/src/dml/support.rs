@@ -129,9 +129,9 @@ pub(crate) struct ReturningSys {
   /// `tableoid` of the store that owns the returned row.
   pub table_oid: u32,
   /// `xmin` of the returned row.
-  pub xmin: u32,
+  pub xmin: u64,
   /// `xmax` of the returned row.
-  pub xmax: u32,
+  pub xmax: u64,
 }
 
 /// Appends the implicit system columns of one returned row.
@@ -150,8 +150,8 @@ fn append_sys_col(
   for entry in sys_col_li {
     row.push(match entry {
       SystemColumn::TableOid => OwnedDatum::Oid(sys.table_oid),
-      SystemColumn::Xmin => OwnedDatum::Uint4(sys.xmin),
-      SystemColumn::Xmax => OwnedDatum::Uint4(sys.xmax),
+      SystemColumn::Xmin => OwnedDatum::Uint4(sys.xmin as u32),
+      SystemColumn::Xmax => OwnedDatum::Uint4(sys.xmax as u32),
       SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
       SystemColumn::Ctid => OwnedDatum::Text("(0,0)".into()),
     });
@@ -239,8 +239,8 @@ pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   eval_row_async(ctx, |ctx| pred.matches_in(row, ctx)).await
 }
 
-/// Allocates and caches the transaction's durable 32-bit write xid.
-pub(crate) async fn ensure_txn_xid<B: KvStore>(txn: &mut SqlTxn<B>) -> Result<u32> {
+/// Returns the transaction's 64-bit write xid derived from its TSO.
+pub(crate) async fn ensure_txn_xid<B: KvStore>(txn: &mut SqlTxn<B>) -> Result<u64> {
   txn.ensure_write_xid().await.map_err(Error::from)
 }
 

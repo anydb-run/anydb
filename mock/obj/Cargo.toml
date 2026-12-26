@@ -19,4 +19,5 @@ anydb_spi_type.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
+hio_test_support.workspace = true
 hio_trait.workspace = true

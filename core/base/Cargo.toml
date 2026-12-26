@@ -23,8 +23,10 @@ ipnet.workspace = true
 jiff.workspace = true
 anydb_int.workspace = true
 anydb_spi_kv.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+icode.workspace = true
 sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true
 itoa.workspace = true

@@ -14,7 +14,7 @@ use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
 
 use crate::{
   error::Result,
-  gc::{SafePointPlane, SafePointSet},
+  gc::{SafePointPlane, kv_delete_barrier, kv_set_barrier},
 };
 
 /// Seconds an online backfill pins the GC safe point below its start.
@@ -25,28 +25,25 @@ pub(super) const BACKFILL_BARRIER_RENEW_SEC: u64 = 300;
 /// Installs one durable KV safe-point barrier and mirrors it into `safe_point`,
 /// rolling back the KV barrier if the local `SafePointPlane` rejects it.
 pub(super) async fn arm_kv_slot<B: KvStore, P: SafePointPlane>(
-  kv_mirror: &SafePointSet,
   backend: &B,
   safe_point: &P,
   (keyspace_id, barrier_id): (u32, &str),
   (barrier_ts, ttl_s): (u64, i64),
   budget: TimeoutBudget,
 ) -> Result<()> {
-  kv_mirror
-    .set_kv_barrier(
-      backend,
-      (keyspace_id, barrier_id),
-      barrier_ts,
-      ttl_s,
-      budget,
-    )
-    .await?;
+  let (installed, _) = kv_set_barrier(
+    backend,
+    (keyspace_id, barrier_id),
+    barrier_ts,
+    ttl_s,
+    budget,
+  )
+  .await?;
   if let Err(err) =
-    safe_point.set_barrier(keyspace_id, barrier_id, barrier_ts, ttl_s, Instant::now())
+    safe_point.set_barrier(keyspace_id, barrier_id, installed, ttl_s, Instant::now())
   {
-    if let Err(release_err) = kv_mirror
-      .delete_kv_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty())
-      .await
+    if let Err(release_err) =
+      kv_delete_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty()).await
     {
       log::warn!(
         "failed to clean up KV barrier {barrier_id} after local arm failure: {release_err}"
@@ -60,14 +57,12 @@ pub(super) async fn arm_kv_slot<B: KvStore, P: SafePointPlane>(
 /// Removes one durable KV safe-point barrier and its local mirror using an
 /// unbounded budget so cancelled or timed-out callers cannot leak KV barriers.
 pub(super) async fn release_kv_slot<B: KvStore, P: SafePointPlane>(
-  kv_mirror: &SafePointSet,
   backend: &B,
   safe_point: &P,
   keyspace_id: u32,
   barrier_id: &str,
 ) -> (Result<()>, Result<()>) {
-  let kv_res = kv_mirror
-    .delete_kv_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty())
+  let kv_res = kv_delete_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty())
     .await
     .map(|_| ());
   let local_res = safe_point
@@ -80,7 +75,6 @@ pub(super) async fn release_kv_slot<B: KvStore, P: SafePointPlane>(
 /// alongside local [`SafePointPlane`] notifications.
 pub(super) struct KvBackfillBarrier<'a, B: KvStore, P: SafePointPlane> {
   backend: &'a B,
-  kv_mirror: SafePointSet,
   safe_point: &'a P,
   keyspace_id: u32,
   registration: SafePointRegistration,
@@ -101,9 +95,7 @@ impl<'a, B: KvStore, P: SafePointPlane> KvBackfillBarrier<'a, B, P> {
   ) -> Result<Self> {
     let registration = SafePointRegistration::new(keyspace, KeyspaceSlot::Sys, 0, nonce);
     let keyspace_id = keyspace.id().get();
-    let kv_mirror = SafePointSet::new();
     arm_kv_slot(
-      &kv_mirror,
       backend,
       safe_point,
       (keyspace_id, registration.service_id()),
@@ -113,7 +105,6 @@ impl<'a, B: KvStore, P: SafePointPlane> KvBackfillBarrier<'a, B, P> {
     .await?;
     Ok(Self {
       backend,
-      kv_mirror,
       safe_point,
       keyspace_id,
       registration,
@@ -130,7 +121,6 @@ impl<'a, B: KvStore, P: SafePointPlane> KvBackfillBarrier<'a, B, P> {
       return Ok(());
     }
     arm_kv_slot(
-      &self.kv_mirror,
       self.backend,
       self.safe_point,
       (self.keyspace_id, self.registration.service_id()),
@@ -145,7 +135,6 @@ impl<'a, B: KvStore, P: SafePointPlane> KvBackfillBarrier<'a, B, P> {
   /// Removes the KV and local barrier and reports the first safe-point failure.
   pub(super) async fn release(mut self) -> Result<()> {
     let (kv_res, local_res) = release_kv_slot(
-      &self.kv_mirror,
       self.backend,
       self.safe_point,
       self.keyspace_id,

@@ -38,37 +38,35 @@ hstore = ["anydb_pg_engine/hstore"]
 pgext = ["anydb_pg_engine/pgext"]
 
 [dependencies]
-anydb_base.workspace = true
-anydb_net.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_repl.workspace = true
 anydb_pg_server.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_net.workspace = true
 anydb_spi_proto.workspace = true
-anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 anydb_pg_engine = { workspace = true, default-features = false }
-hio_sync.workspace = true
 
 [dev-dependencies]
 anydb_autoid.workspace = true
+anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_ddl.workspace = true
 anydb_mock_kv.workspace = true
 anydb_mock_net.workspace = true
 anydb_mock_proto.workspace = true
+anydb_net.workspace = true
 anydb_pg_proto.workspace = true
 anydb_runtime.workspace = true
 anydb_runtime_mock.workspace = true
-anydb_spi_sql.workspace = true
 anydb_spi_tenant.workspace = true
 anydb_tenant.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp"] }
 hio_buf.workspace = true
 hio_conn.workspace = true
 hio_exec.workspace = true
+hio_sync.workspace = true
 hio_trait.workspace = true
 
 # The configuration surface is protocol-agnostic, so this suite builds under

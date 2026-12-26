@@ -1,14 +1,6 @@
 //! Outbound source IP picker, FCrDNS EHLO host name and DKIM material adapters (`ML25`).
 
-use core::{
-  future::poll_fn,
-  marker::PhantomData,
-  mem,
-  net::IpAddr,
-  ops::{Deref, DerefMut},
-  result::Result as StdResult,
-  task::{Poll, Waker},
-};
+use core::{net::IpAddr, result::Result as StdResult};
 use std::{
   cell::RefCell,
   collections::VecDeque,
@@ -28,11 +20,13 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
+use hio_sync::Mutex;
 use s3fifo::S3Fifo;
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   error::{Error, Result},
-  util::{lookup_global_domain, split_mailbox},
+  util::lookup_global_domain,
 };
 
 const ACTIVE_PICK_CAP: usize = 4096;
@@ -45,112 +39,6 @@ struct PickKey {
 }
 
 type ActivePickCache = S3Fifo<PickKey, (TenantId, u64, SourceChoice)>;
-
-#[derive(Default)]
-struct LocalRouterState {
-  router: Option<SourceRouter>,
-  locked: bool,
-  waiters: VecDeque<Waker>,
-  pending_warmups: VecDeque<(u64, u64)>,
-}
-
-struct LocalRouterMutex {
-  state: Rc<RefCell<LocalRouterState>>,
-}
-
-struct LocalRouterGuard<'a> {
-  _marker: PhantomData<&'a ()>,
-  state: Rc<RefCell<LocalRouterState>>,
-  router: SourceRouter,
-}
-
-impl LocalRouterMutex {
-  fn new() -> Self {
-    Self {
-      state: Rc::new(RefCell::new(LocalRouterState {
-        router: Some(SourceRouter::new()),
-        locked: false,
-        waiters: VecDeque::new(),
-        pending_warmups: VecDeque::new(),
-      })),
-    }
-  }
-
-  fn register_warmup(&self, host_id: u64, started_ms: u64) {
-    let mut st = self.state.borrow_mut();
-    if let Some(router) = st.router.as_mut() {
-      router.register_warmup(host_id, started_ms);
-    } else if let Some(entry) = st
-      .pending_warmups
-      .iter_mut()
-      .find(|(queued_host, _)| *queued_host == host_id)
-    {
-      entry.1 = started_ms;
-    } else {
-      if st.pending_warmups.len() >= PENDING_WARMUP_CAP {
-        st.pending_warmups.pop_front();
-      }
-      st.pending_warmups.push_back((host_id, started_ms));
-    }
-  }
-
-  async fn lock(&self) -> LocalRouterGuard<'_> {
-    let state = Rc::clone(&self.state);
-    poll_fn(|cx| {
-      let mut st = state.borrow_mut();
-      if !st.locked
-        && let Some(mut router) = st.router.take()
-      {
-        while let Some((host_id, started_ms)) = st.pending_warmups.pop_front() {
-          router.register_warmup(host_id, started_ms);
-        }
-        st.locked = true;
-        return Poll::Ready(LocalRouterGuard {
-          _marker: PhantomData,
-          state: Rc::clone(&state),
-          router,
-        });
-      }
-      if !st.waiters.iter().any(|queued| queued.will_wake(cx.waker())) {
-        st.waiters.push_back(cx.waker().clone());
-      }
-      Poll::Pending
-    })
-    .await
-  }
-}
-
-impl Deref for LocalRouterGuard<'_> {
-  type Target = SourceRouter;
-
-  fn deref(&self) -> &Self::Target {
-    &self.router
-  }
-}
-
-impl DerefMut for LocalRouterGuard<'_> {
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    &mut self.router
-  }
-}
-
-impl Drop for LocalRouterGuard<'_> {
-  fn drop(&mut self) {
-    let mut router = mem::replace(&mut self.router, SourceRouter::new());
-    let waiters: Vec<Waker> = {
-      let mut st = self.state.borrow_mut();
-      while let Some((host_id, started_ms)) = st.pending_warmups.pop_front() {
-        router.register_warmup(host_id, started_ms);
-      }
-      st.router = Some(router);
-      st.locked = false;
-      st.waiters.drain(..).collect()
-    };
-    for waker in waiters {
-      waker.wake();
-    }
-  }
-}
 
 /// SMTP bounce outcome request applied to outbound source IPv6 health (`ML25`).
 #[derive(Debug, Clone)]
@@ -191,7 +79,8 @@ pub struct SrcIpBounceReq<'a> {
 /// Source picker adapter injected into `hio_smtp::SmtpOutboundSpi`.
 pub struct MailSourcePicker<S: KvStore + Clone, O: ObjStore> {
   plane: Rc<MailPlane<S, O>>,
-  router: LocalRouterMutex,
+  router: Mutex<SourceRouter>,
+  pending_warmups: RefCell<VecDeque<(u64, u64)>>,
   active_picks: RefCell<ActivePickCache>,
   last_choice: RefCell<Option<SourceChoice>>,
   pick_cnt: RefCell<u64>,
@@ -206,7 +95,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   pub fn new(plane: Rc<MailPlane<S, O>>) -> Self {
     Self {
       plane,
-      router: LocalRouterMutex::new(),
+      router: Mutex::new(SourceRouter::new()),
+      pending_warmups: RefCell::new(VecDeque::new()),
       active_picks: RefCell::new(S3Fifo::new(ACTIVE_PICK_CAP)),
       last_choice: RefCell::new(None),
       pick_cnt: RefCell::new(0),
@@ -218,7 +108,26 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
 
   /// Registers warmup ramp tracking on `host_id` starting at `started_ms`.
   pub fn register_warmup(&self, host_id: u64, started_ms: u64) {
-    self.router.register_warmup(host_id, started_ms);
+    if let Ok(mut router) = self.router.try_lock() {
+      let mut q = self.pending_warmups.borrow_mut();
+      while let Some((queued_host, queued_ms)) = q.pop_front() {
+        router.register_warmup(queued_host, queued_ms);
+      }
+      router.register_warmup(host_id, started_ms);
+      return;
+    }
+    let mut q = self.pending_warmups.borrow_mut();
+    if let Some(entry) = q
+      .iter_mut()
+      .find(|(queued_host, _)| *queued_host == host_id)
+    {
+      entry.1 = started_ms;
+    } else {
+      if q.len() >= PENDING_WARMUP_CAP {
+        q.pop_front();
+      }
+      q.push_back((host_id, started_ms));
+    }
   }
 
   /// Returns the number of source picks performed.
@@ -263,7 +172,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   }
 
   async fn pick_for(&self, ctx: &DialContext<'_>) -> Result<Option<IpAddr>> {
-    let Some((_, domain_norm)) = split_mailbox(&format!("postmaster@{}", ctx.sender_domain))?
+    let Some((_, domain_norm)) = split_mailbox_norm(&format!("postmaster@{}", ctx.sender_domain))
     else {
       return Ok(None);
     };
@@ -280,6 +189,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
     let now_ms = anydb_mail_core::current_ms();
 
     let mut router = self.router.lock().await;
+    {
+      let mut q = self.pending_warmups.borrow_mut();
+      while let Some((host_id, started_ms)) = q.pop_front() {
+        router.register_warmup(host_id, started_ms);
+      }
+    }
     let choice = router
       .select_source(
         &self.plane,

@@ -4,12 +4,13 @@ mod coalesce;
 mod sst;
 
 use core::{cell::OnceCell, cmp::Ordering, future::Future, pin::pin};
-use std::{collections::BinaryHeap, rc::Rc};
+use std::rc::Rc;
 
-use anydb_kv_format::{BlockHandle, FilterKeyDomain};
+use anydb_kv_format::{BlockHandle, FilterKeyDomain, mvcc_user_key_split};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use ihash::hash64;
+use loser_tree::LoserTree;
 use ordkey::prefix_end;
 pub(crate) use sst::sst_overlaps;
 use sst::{PrefetchWindow, SstStream, StreamQuery, pop_or_step_stream};
@@ -17,6 +18,7 @@ use sst::{PrefetchWindow, SstStream, StreamQuery, pop_or_step_stream};
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
+  keys::{compare_domain_keys, domain_max, domain_min},
   memtable::MemRangeIter,
   read::{BlockReq, BlockSlice},
   replay::MemTable,
@@ -270,6 +272,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       (resume.as_slice(), cursor.end.as_slice())
     };
     let page = collect_mem_stream_page(
+      self.inner.cfg.filter_key_domain,
       &tables,
       page_start,
       page_end,
@@ -298,10 +301,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       opts,
       coalesce,
     } = cfg;
-    if !end.is_empty() && start > end {
+    let domain = self.inner.cfg.filter_key_domain;
+    if !end.is_empty() && compare_domain_keys(domain, start, end) == Ordering::Greater {
       return Err(LsmErr::InvalidRange);
     }
-    if opts.limit == 0 || (!end.is_empty() && start == end) {
+    if opts.limit == 0
+      || (!end.is_empty() && compare_domain_keys(domain, start, end) == Ordering::Equal)
+    {
       return Ok((Vec::new(), 0));
     }
 
@@ -317,6 +323,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         tables.push(&imm.table);
       }
       let page = collect_mem_stream_page(
+        domain,
         &tables,
         start,
         end,
@@ -335,27 +342,22 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         let next_end = if end.is_empty() {
           cut.as_slice()
         } else {
-          end.min(cut.as_slice())
+          domain_min(domain, end, cut.as_slice())
         };
         (start, next_end, true)
       }
-      (Some(cut), true) => (start.max(cut.as_slice()), end, true),
+      (Some(cut), true) => (domain_max(domain, start, cut.as_slice()), end, true),
       (None, _) => (start, end, false),
     };
 
-    let sst_disabled = skip_eq_cutoff && !eff_end.is_empty() && eff_start >= eff_end;
+    let sst_disabled = skip_eq_cutoff
+      && !eff_end.is_empty()
+      && compare_domain_keys(domain, eff_start, eff_end) != Ordering::Less;
 
     let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::new();
-    let mut heap: BinaryHeap<StreamHeapItem> = BinaryHeap::new();
-
-    if let Some((first_k, _)) = mem_entries.first() {
-      heap.push(StreamHeapItem {
-        key: first_k.clone(),
-        rank: 0,
-        src_idx: 0,
-        reverse: opts.reverse,
-      });
-    }
+    let mut init_items: Vec<Option<Vec<u8>>> =
+      Vec::with_capacity(1 + candidates.len().saturating_add(1));
+    init_items.push(mem_entries.first().map(|(k, _)| k.clone()));
 
     if sst_disabled {
       candidates.clear();
@@ -368,22 +370,21 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       if mem_cutoff.is_some() {
         level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
       }
-      for (rank_idx, &meta) in candidates.iter().enumerate() {
+      for &meta in &candidates {
         let init_key = if opts.reverse {
           if eff_end.is_empty() {
             meta.max_key.clone()
           } else {
-            meta.max_key.as_slice().min(eff_end).to_vec()
+            domain_min(domain, meta.max_key.as_slice(), eff_end).to_vec()
           }
         } else {
-          meta.min_key.as_slice().max(eff_start).to_vec()
+          domain_max(domain, meta.min_key.as_slice(), eff_start).to_vec()
         };
-        let rank = rank_idx + 1;
-        let stream_idx = sst_streams.len();
         sst_streams.push(SstStream::new(
           self,
           meta,
           StreamQuery {
+            domain,
             start: eff_start,
             end: eff_end,
             prefix_hint,
@@ -392,14 +393,17 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
             coalesce,
           },
         ));
-        heap.push(StreamHeapItem {
-          key: init_key,
-          rank,
-          src_idx: stream_idx + 1,
-          reverse: opts.reverse,
-        });
+        init_items.push(Some(init_key));
       }
     }
+    let reverse = opts.reverse;
+    let mut tree = LoserTree::new(init_items, move |a: &Vec<u8>, b: &Vec<u8>| {
+      if reverse {
+        domain.cmp_keys(b.as_slice(), a.as_slice())
+      } else {
+        domain.cmp_keys(a.as_slice(), b.as_slice())
+      }
+    });
 
     let obj_keys: Vec<OnceCell<ObjKey>> = (0..candidates.len()).map(|_| OnceCell::new()).collect();
     let make_fetch = |stream_idx: usize, handle: BlockHandle, hint: CacheHint| {
@@ -442,7 +446,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         next_cursor: mem_next_cursor,
         peak_preload: initial_peak,
       },
-      heap: &mut heap,
+      tree: &mut tree,
       opts,
     };
     let rows = scan_drive_window(&mut merge, make_fetch).await?;
@@ -462,24 +466,25 @@ struct MemCursorState {
   peak_preload: usize,
 }
 
-struct ScanMergeState<'m, 'a, O: ObjStore, D, C: BlockCache> {
+struct ScanMergeState<'m, 'a, O: ObjStore, D, C: BlockCache, Cmp> {
   engine: &'a LsmEngine<O, D, C>,
   obj_keys: &'m [OnceCell<ObjKey>],
   sst_streams: &'m mut [SstStream<'a, O, D, C>],
   mem_entries: &'m mut Vec<DecodedEntry>,
   mem_pos: usize,
   mem_cursor: MemCursorState,
-  heap: &'m mut BinaryHeap<StreamHeapItem>,
+  tree: &'m mut LoserTree<Vec<u8>, Cmp>,
   opts: ScanOpts,
 }
 
-async fn scan_drive_window<O: ObjStore, D, C: BlockCache, Fut, F>(
-  merge: &mut ScanMergeState<'_, '_, O, D, C>,
+async fn scan_drive_window<O: ObjStore, D, C: BlockCache, Fut, F, Cmp>(
+  merge: &mut ScanMergeState<'_, '_, O, D, C, Cmp>,
   make_fetch: F,
 ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>>
 where
   F: FnMut(usize, BlockHandle, CacheHint) -> Fut,
   Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
+  Cmp: FnMut(&Vec<u8>, &Vec<u8>) -> Ordering,
 {
   let mut slot0 = pin!(Option::<Fut>::None);
   let mut slot1 = pin!(Option::<Fut>::None);
@@ -507,9 +512,8 @@ where
   let mut last_emitted: Vec<u8> = Vec::new();
   let mut has_last_emitted = false;
 
-  while let Some(top) = merge.heap.pop() {
-    if top.src_idx == 0 {
-      let key = top.key;
+  while let Some((src_idx, _)) = merge.tree.peek_winner() {
+    if src_idx == 0 {
       let val_opt = merge.mem_entries[merge.mem_pos].1.take();
       merge.mem_pos += 1;
       if val_opt.is_some() {
@@ -521,14 +525,10 @@ where
           .refill_mem_page(merge.mem_entries, &mut merge.mem_cursor);
         merge.mem_pos = 0;
       }
-      if let Some((next_k, _)) = merge.mem_entries.get(merge.mem_pos) {
-        merge.heap.push(StreamHeapItem {
-          key: next_k.clone(),
-          rank: 0,
-          src_idx: 0,
-          reverse: merge.opts.reverse,
-        });
-      }
+      let next_k = merge.mem_entries.get(merge.mem_pos).map(|(k, _)| k.clone());
+      let Some((_, key)) = merge.tree.replace_winner(next_k) else {
+        break;
+      };
       if has_last_emitted && last_emitted.as_slice() == key.as_slice() {
         continue;
       }
@@ -544,14 +544,11 @@ where
       continue;
     }
 
-    let stream_idx = top.src_idx - 1;
+    let stream_idx = src_idx - 1;
     match pop_or_step_stream(merge.sst_streams, stream_idx, merge.obj_keys, &mut window).await? {
       StepResult::ReadyEntry { key, val } => {
-        if let Some(next_item) =
-          merge.sst_streams[stream_idx].peek_next_heap_item(top.rank, top.src_idx)
-        {
-          merge.heap.push(next_item);
-        }
+        let next_k = merge.sst_streams[stream_idx].peek_next_key();
+        let _ = merge.tree.replace_winner(next_k);
         if has_last_emitted && last_emitted.as_slice() == key.as_slice() {
           continue;
         }
@@ -566,13 +563,12 @@ where
         }
       }
       StepResult::Advanced => {
-        if let Some(next_item) =
-          merge.sst_streams[stream_idx].peek_next_heap_item(top.rank, top.src_idx)
-        {
-          merge.heap.push(next_item);
-        }
+        let next_k = merge.sst_streams[stream_idx].peek_next_key();
+        let _ = merge.tree.replace_winner(next_k);
       }
-      StepResult::Exhausted => {}
+      StepResult::Exhausted => {
+        let _ = merge.tree.replace_winner(None);
+      }
     }
   }
 
@@ -599,33 +595,39 @@ struct MemPageOut {
   next_cursor: Option<Vec<u8>>,
 }
 
-#[derive(Eq, PartialEq)]
-struct MemHeapItem<'a> {
-  key: &'a [u8],
-  rank: usize,
-  val: Option<&'a [u8]>,
-  iter_idx: usize,
-  reverse: bool,
-}
-
-impl Ord for MemHeapItem<'_> {
-  fn cmp(&self, other: &Self) -> Ordering {
-    let key_ord = if self.reverse {
-      self.key.cmp(other.key)
-    } else {
-      other.key.cmp(self.key)
-    };
-    key_ord.then_with(|| other.rank.cmp(&self.rank))
-  }
-}
-
-impl PartialOrd for MemHeapItem<'_> {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
+fn next_domain_cursor(domain: FilterKeyDomain, key: &[u8]) -> Vec<u8> {
+  match domain {
+    FilterKeyDomain::FullKey => {
+      let mut next = key.to_vec();
+      next.push(0);
+      next
+    }
+    FilterKeyDomain::UserKeyPrefix => {
+      let split = mvcc_user_key_split(key);
+      if split == key.len() {
+        let mut next = key.to_vec();
+        next.push(0);
+        return next;
+      }
+      let mut next = key.to_vec();
+      for b in next[split..].iter_mut().rev() {
+        if *b < u8::MAX {
+          *b += 1;
+          return next;
+        }
+        *b = 0;
+      }
+      let mut grown = Vec::with_capacity(key.len() + 1);
+      grown.extend_from_slice(&key[..split]);
+      grown.push(0);
+      grown.extend_from_slice(&[0_u8; 13]);
+      grown
+    }
   }
 }
 
 fn collect_mem_stream_page(
+  domain: FilterKeyDomain,
   tables: &[&MemTable],
   start: &[u8],
   end: &[u8],
@@ -637,23 +639,23 @@ fn collect_mem_stream_page(
     entry_cap,
     keep_tombstones,
   } = cfg;
+  type MemKvEntry<'a> = (&'a [u8], Option<&'a [u8]>);
+  type MemInitItem<'a> = Option<MemKvEntry<'a>>;
   let mut iters: Vec<MemRangeIter<'_>> = Vec::with_capacity(tables.len());
-  let mut heap: BinaryHeap<MemHeapItem<'_>> = BinaryHeap::new();
+  let mut init_items: Vec<MemInitItem<'_>> = Vec::with_capacity(tables.len());
 
-  for (rank, table) in tables.iter().enumerate() {
+  for table in tables {
     let mut it = table.range_iter(start, end, reverse);
-    let iter_idx = iters.len();
-    if let Some((k, v)) = it.next() {
-      heap.push(MemHeapItem {
-        key: k,
-        rank,
-        val: v,
-        iter_idx,
-        reverse,
-      });
-    }
+    init_items.push(it.next());
     iters.push(it);
   }
+  let mut tree = LoserTree::new(init_items, move |a: &MemKvEntry<'_>, b: &MemKvEntry<'_>| {
+    if reverse {
+      domain.cmp_keys(b.0, a.0)
+    } else {
+      domain.cmp_keys(a.0, b.0)
+    }
+  });
 
   let mut out = Vec::new();
   let mut last_key: Option<&[u8]> = None;
@@ -661,37 +663,31 @@ fn collect_mem_stream_page(
   let mut cutoff = None;
   let mut next_cursor = None;
 
-  while let Some(top) = heap.pop() {
-    if let Some((nk, nv)) = iters[top.iter_idx].next() {
-      heap.push(MemHeapItem {
-        key: nk,
-        rank: top.rank,
-        val: nv,
-        iter_idx: top.iter_idx,
-        reverse,
-      });
-    }
-    if last_key == Some(top.key) {
+  while let Some((_, (top_key, top_val))) = {
+    let next_item = tree.peek_winner().and_then(|(idx, _)| iters[idx].next());
+    tree.replace_winner(next_item)
+  } {
+    if last_key == Some(top_key) {
       continue;
     }
-    last_key = Some(top.key);
-    if let Some(val) = top.val {
+    last_key = Some(top_key);
+    if let Some(val) = top_val {
       live_cnt += 1;
-      out.push((top.key.to_vec(), Some(val.to_vec())));
+      out.push((top_key.to_vec(), Some(val.to_vec())));
       if live_cnt >= limit {
-        cutoff = Some(top.key.to_vec());
+        cutoff = Some(top_key.to_vec());
         break;
       }
     } else if keep_tombstones {
-      out.push((top.key.to_vec(), None));
+      out.push((top_key.to_vec(), None));
     }
-    if out.len() >= entry_cap && !heap.is_empty() {
+    if out.len() >= entry_cap && tree.peek_winner().is_some() {
       next_cursor = if reverse {
-        (!top.key.is_empty() && top.key > start).then(|| top.key.to_vec())
+        (!top_key.is_empty() && compare_domain_keys(domain, top_key, start) == Ordering::Greater)
+          .then(|| top_key.to_vec())
       } else {
-        let mut next = top.key.to_vec();
-        next.push(0);
-        if !end.is_empty() && next.as_slice() >= end {
+        let next = next_domain_cursor(domain, top_key);
+        if !end.is_empty() && compare_domain_keys(domain, &next, end) != Ordering::Less {
           None
         } else {
           Some(next)
@@ -705,31 +701,6 @@ fn collect_mem_stream_page(
     entries: out,
     cutoff,
     next_cursor,
-  }
-}
-
-#[derive(Eq, PartialEq)]
-struct StreamHeapItem {
-  key: Vec<u8>,
-  rank: usize,
-  src_idx: usize,
-  reverse: bool,
-}
-
-impl Ord for StreamHeapItem {
-  fn cmp(&self, other: &Self) -> Ordering {
-    let key_ord = if self.reverse {
-      self.key.cmp(&other.key)
-    } else {
-      other.key.cmp(&self.key)
-    };
-    key_ord.then_with(|| other.rank.cmp(&self.rank))
-  }
-}
-
-impl PartialOrd for StreamHeapItem {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
   }
 }
 

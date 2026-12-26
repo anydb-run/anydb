@@ -3,7 +3,7 @@
 use core::{cell::RefCell, fmt, mem::take};
 use std::{net::SocketAddr, rc::Rc};
 
-use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
 use mime_stream::MimeParser;
 
 use crate::{
@@ -24,11 +24,7 @@ impl ObjSpool {
   pub(crate) fn create(orphan_queue: Rc<RefCell<Vec<ObjKey>>>) -> Result<Self> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| Error::Config("os entropy failure for mail spool"))?;
-    let mut prefix = String::with_capacity(32);
-    for b in nonce {
-      use core::fmt::Write as _;
-      let _ = write!(prefix, "{b:02x}");
-    }
+    let prefix = pg_bytea::encode_hex(&nonce);
     Ok(Self {
       prefix,
       next_idx: 0,
@@ -58,7 +54,7 @@ impl ObjSpool {
   pub(crate) async fn cleanup_async<O: ObjStore>(&mut self, obj: &O) {
     let keys = take(&mut self.chunk_keys);
     for key in keys {
-      let _ = obj.delete(&key).await;
+      let _ = obj.delete(&key, DeleteCond::any()).await;
     }
   }
 }

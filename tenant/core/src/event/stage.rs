@@ -8,7 +8,7 @@ use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder};
 use anydb_spi_tenant::{
-  AncestorPath, DEFAULT_MAX_DEPTH, EventInput, EventScope, HARD_MAX_DEPTH, TriggerCtx,
+  AncestorPath, DEFAULT_MAX_DEPTH, EventInputRef, EventScope, HARD_MAX_DEPTH, TriggerCtx,
   match_event_pattern,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
@@ -16,7 +16,6 @@ use anydb_store::KvRelTable;
 
 use crate::{
   error::{Error, Result},
-  key::schema_to_table_meta,
   model::{
     ERR_LOOP_DEPTH_EXCEEDED, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TenantMeta, envelope_for_rule,
   },
@@ -57,8 +56,21 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
     if !self.has_rules(origin, req.input.engine_id, is_sys) {
       return Ok(0);
     }
-    self.stage_with_path(sink, ctx, req, &path, true)
+    let target = StageTarget {
+      origin_tenant_id: req.origin_tenant_id,
+      occurred_ms: req.occurred_ms,
+      occurrence_id: req.occurrence_id,
+      input: req.input.as_ref(),
+    };
+    self.stage_with_path(sink, ctx, &target, &path, true)
   }
+}
+
+struct StageTarget<'a> {
+  origin_tenant_id: TenantId,
+  occurred_ms: u64,
+  occurrence_id: u64,
+  input: EventInputRef<'a>,
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
@@ -66,12 +78,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     &self,
     sink: &mut T,
     ctx: &TriggerCtx,
-    req: &EventStageReq<'_>,
+    target: &StageTarget<'_>,
     path: &AncestorPath,
     check_origin_rules: bool,
   ) -> ProtoResult<usize> {
-    let origin = req.origin_tenant_id;
-    let is_sys = req.input.engine_id.get() == EngineId::SYS.get();
+    let origin = target.origin_tenant_id;
+    let is_sys = target.input.engine_id.get() == EngineId::SYS.get();
     let mut staged = 0usize;
     let rule_cache = self.rule_cache.borrow();
     for owner in path.as_slice().iter().copied().rev() {
@@ -84,7 +96,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         ));
       };
       for rule in &entry.rules {
-        if !rule.enabled || !rule_applies(rule, path, owner, req.input, is_sys) {
+        if !rule.enabled || !rule_applies(rule, path, owner, target.input, is_sys) {
           continue;
         }
         let Some(next_ctx) = ctx.next(rule_depth(rule)) else {
@@ -93,18 +105,18 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         };
         let event_id = event_id_of(
           rule,
-          req.input,
-          req.occurred_ms,
-          req.occurrence_id,
+          target.input,
+          target.occurred_ms,
+          target.occurrence_id,
           next_ctx,
         );
         let env = envelope_for_rule(
           origin,
           owner,
-          req.input.engine_id,
-          req.input,
+          target.input.engine_id,
+          target.input,
           next_ctx,
-          req.occurred_ms,
+          target.occurred_ms,
         );
         let target_module = rule.target_path.clone();
         let envelope = OutboxEnvelope {
@@ -124,7 +136,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           is_alert_rule: rule.event_mask != 0,
         };
         let entry = OutboxEntry {
-          next_attempt_ms: req.occurred_ms,
+          next_attempt_ms: target.occurred_ms,
           event_id,
           tenant_id: origin.get(),
           rule_id: rule.rule_id,
@@ -132,7 +144,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           attempt: 1,
           payload: Vec::new(),
           truncated: env.truncated,
-          enqueued_ms: req.occurred_ms,
+          enqueued_ms: target.occurred_ms,
           claim_owner: 0,
           claim_gen: 0,
         }
@@ -151,7 +163,7 @@ pub type OutboxKvRow = (Vec<u8>, Vec<u8>);
 
 /// Encodes one tenant-shard outbox row using the R03 `KvRelTable` key and `SROW` layout.
 pub fn encode_outbox_row(origin: TenantId, entry: &OutboxEntry) -> ProtoResult<OutboxKvRow> {
-  let table = KvRelTable::new(schema_to_table_meta(&OUTBOX_SCHEMA));
+  let table = KvRelTable::new(OUTBOX_SCHEMA.to_table_meta());
   let mut key_parts = entry.key();
   key_parts.tenant_id = origin.get();
   let shard = key_parts.shard_key();
@@ -202,21 +214,20 @@ pub(crate) fn stage_tenant_created_in_txn<S: KvStore + Clone, T: KvTxn>(
   }
   let origin = TenantId::new(meta.tenant_id).ok_or(Error::InvalidRow("zero tenant id"))?;
   let ctx = TriggerCtx::new(meta.tenant_id);
-  let input = EventInput {
-    engine_id: EngineId::SYS,
-    source_path: String::from("sys/tenant"),
-    event_kind: String::from("create"),
-    payload: meta.name.as_bytes().to_vec(),
-  };
-  let req = EventStageReq {
+  let target = StageTarget {
     origin_tenant_id: origin,
     occurred_ms: meta.created_ms,
     occurrence_id: meta.tenant_id,
-    input: &input,
+    input: EventInputRef {
+      engine_id: EngineId::SYS,
+      source_path: "sys/tenant",
+      event_kind: "create",
+      payload: meta.name.as_bytes(),
+    },
   };
   let mut sink = KvTxnEventSink { txn };
   plane
-    .stage_with_path(&mut sink, &ctx, &req, path, false)
+    .stage_with_path(&mut sink, &ctx, &target, path, false)
     .map_err(|err| {
       Error::InvalidRow(if matches!(err, ProtoErr::EmitFailed(_)) {
         "trigger emit failed"
@@ -230,7 +241,7 @@ fn rule_applies(
   rule: &TriggerRuleRecord,
   path: &AncestorPath,
   owner: TenantId,
-  input: &EventInput,
+  input: EventInputRef<'_>,
   is_sys: bool,
 ) -> bool {
   if rule.engine_mask
@@ -253,7 +264,7 @@ fn rule_applies(
   if !path.allows_event_scope(scope, owner, is_sys) {
     return false;
   }
-  match_event_pattern(&rule.source_prefix, &input.source_path, &input.event_kind)
+  match_event_pattern(&rule.source_prefix, input.source_path, input.event_kind)
 }
 
 fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
@@ -267,7 +278,7 @@ fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
 
 fn event_id_of(
   rule: &TriggerRuleRecord,
-  input: &EventInput,
+  input: EventInputRef<'_>,
   commit_ts: u64,
   occurrence_id: u64,
   ctx: TriggerCtx,
@@ -307,7 +318,7 @@ fn stage_loop_error<T: EventTxnSink>(
     message: String::from("LOOP_DEPTH_EXCEEDED"),
     occurred_ms,
   };
-  let table = KvRelTable::new(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  let table = KvRelTable::new(TRIGGER_ERROR_SCHEMA.to_table_meta());
   let key_parts = rec.key();
   let key = table
     .row_key(&key_parts.shard_key(), &key_parts.to_handle())

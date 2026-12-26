@@ -1,10 +1,14 @@
-//! Relative logical keys for KV tables and indexes.
+//! Unified physical keys for KV tables, rows, indexes, and FTS postings.
 //!
-//! Every key produced here starts at the table marker `b't'` and never
-//! carries the keyspace prefix: callers prepend [`anydb_spi_type::KeyspaceId`]
-//! at the storage boundary.
+//! Layout (`SF15` single physical key contract):
+//! - Non-colocated table prefix: `b't' || u64_be(table_id)`
+//! - Colocated table prefix: `b's' || u8(shard_len) || shard || u64_be(table_id)`
+//! - Row key: `<table_prefix> || b'r' || handle`
+//! - Index key: `<table_prefix> || b'i' || u64_be(index_id) || key_bytes`
+//! - FTS posting key: `<table_prefix> || b'f' || u64_be(index_id) || key_bytes`
+//! - SSI epoch key: `<table_prefix> || b's' || ...`
 
-use ordkey::{decode_i64_arr, encode_i64_arr, prefix_end};
+use ordkey::{KeySink, prefix_end};
 use smallvec::{Array, SmallVec};
 
 use crate::error::{Error, Result};
@@ -87,16 +91,42 @@ impl<A: Array<Item = u8>> TupleBuf for SmallVec<A> {
   }
 }
 
-/// Table marker byte.
+/// Zero-cost adapter exposing any [`TupleBuf`] as an `ordkey::KeySink`.
+pub(crate) struct TupleKeySink<'a, B: TupleBuf>(pub &'a mut B);
+
+impl<B: TupleBuf> KeySink for TupleKeySink<'_, B> {
+  #[inline]
+  fn reserve(&mut self, additional: usize) {
+    self.0.reserve(additional);
+  }
+
+  #[inline]
+  fn push(&mut self, byte: u8) {
+    self.0.push(byte);
+  }
+
+  #[inline]
+  fn extend_from_slice(&mut self, raw: &[u8]) {
+    self.0.extend_from_slice(raw);
+  }
+}
+
+/// Non-colocated physical table marker byte.
 pub const TABLE_PREFIX: u8 = b't';
-/// Record key separator between table id and handle.
-pub const RECORD_PREFIX_SEP: [u8; 2] = *b"_r";
-/// Index key separator between table id and index id.
-pub const INDEX_PREFIX_SEP: [u8; 2] = *b"_i";
+/// Colocated physical table marker byte (`b's' || u8(shard_len) || shard || u64_be(table_id)`).
+pub const COLOCATED_PREFIX: u8 = b's';
+/// Single-byte separator before the primary row handle.
+pub const ROW_TAG: u8 = b'r';
+/// Single-byte separator before a secondary index identifier.
+pub const INDEX_TAG: u8 = b'i';
+/// Single-byte separator before a full-text posting identifier.
+pub const FTS_TAG: u8 = b'f';
+/// Single-byte separator before SSI epoch entries of a physical table.
+pub const SSI_TAG: u8 = b's';
 /// Width of a table, index or handle identifier.
 pub const ID_LEN: usize = 8;
-/// Width of `b't' || table_id || separator`.
-pub const PREFIX_LEN: usize = 1 + ID_LEN + 2;
+/// Width of `b't' || u64_be(table_id) || kind_tag`.
+pub const PREFIX_LEN: usize = 1 + ID_LEN + 1;
 /// Width of an `IntHandle`.
 pub const INT_HANDLE_LEN: usize = 8;
 
@@ -119,52 +149,59 @@ pub const CLUSTERED_VALUE_HEAD_LEN: usize = CLUSTERED_VALUE_HEAD.len() + 2;
 /// Minimum common-handle length so `CLUSTERED_VALUE_HEAD_LEN + len > 9`,
 /// keeping every clustered value distinct from legacy 9-byte payloads.
 pub const MIN_COMMON_HANDLE_LEN: usize = 4;
-/// anydb marker written for a non-unique or `NULLS DISTINCT`-demoted
-/// `IntHandle` index entry.
+/// Marker written for a non-unique or `NULLS DISTINCT`-demoted `IntHandle` index entry.
 pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 /// Clustered index v1 marker written for a non-unique or `NULLS DISTINCT`-demoted
 /// `CommonHandle` index entry: `tail_len(0) | 125 | 1`.
 pub const CLUSTERED_NON_UNIQUE_INDEX_VALUE: [u8; 3] = [0, INDEX_VERSION_FLAG, INDEX_VERSION];
 
-/// Bytes per memcomparable group.
-pub(crate) const ENC_GROUP_SIZE: usize = 8;
-/// Marker stored after a full memcomparable group.
-pub(crate) const ENC_MARKER: u8 = 0xFF;
-/// Width of one memcomparable group including its marker.
-pub(crate) const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
-
-/// Decodes a comparable signed integer from the first eight bytes.
+/// Physical table boundary prefix `b't' || u64_be(table_id)`.
 #[inline]
-pub fn decode_i64(raw: &[u8]) -> Result<i64> {
-  let bytes = raw.first_chunk().ok_or(Error::ShortKey("comparable i64"))?;
-  Ok(decode_i64_arr(*bytes))
-}
-
-/// Fixed record prefix for both static system tables and runtime table IDs.
-pub const fn record_prefix_arr(table_id: i64) -> [u8; PREFIX_LEN] {
-  let mut out = [TABLE_PREFIX; PREFIX_LEN];
-  let (_, rest) = out.split_at_mut(1);
-  let (id, sep) = rest.split_at_mut(ID_LEN);
-  id.copy_from_slice(&encode_i64_arr(table_id));
-  sep.copy_from_slice(&RECORD_PREFIX_SEP);
+pub fn table_boundary(table_id: i64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + ID_LEN);
+  out.push(TABLE_PREFIX);
+  out.extend_from_slice(&(table_id as u64).to_be_bytes());
   out
 }
 
-/// Appends a table record prefix to a tuple buffer.
+/// Fixed record prefix `b't' || u64_be(table_id) || b'r'`.
+#[inline]
+pub const fn record_prefix_arr(table_id: i64) -> [u8; PREFIX_LEN] {
+  let id_bytes = (table_id as u64).to_be_bytes();
+  let mut out = [TABLE_PREFIX; PREFIX_LEN];
+  let (_, rest) = out.split_at_mut(1);
+  let (id, sep) = rest.split_at_mut(ID_LEN);
+  id.copy_from_slice(&id_bytes);
+  sep[0] = ROW_TAG;
+  out
+}
+
+/// Appends a table record prefix (`b't' || u64_be(table_id) || b'r'`) to a tuple buffer.
+#[inline]
 pub fn push_record_prefix<B: TupleBuf>(out: &mut B, table_id: i64) {
   out.extend_from_slice(&record_prefix_arr(table_id));
 }
 
-/// Appends `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id)`.
+/// Appends `b't' || u64_be(table_id) || b'i' || u64_be(index_id)`.
+#[inline]
 pub fn push_index_prefix<B: TupleBuf>(out: &mut B, table_id: i64, index_id: i64) {
   out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64_arr(table_id));
-  out.extend_from_slice(&INDEX_PREFIX_SEP);
-  out.extend_from_slice(&encode_i64_arr(index_id));
+  out.extend_from_slice(&(table_id as u64).to_be_bytes());
+  out.push(INDEX_TAG);
+  out.extend_from_slice(&(index_id as u64).to_be_bytes());
 }
 
-/// Builds `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
-/// encoded_col`, optionally followed by the memcomparable handle tail.
+/// Appends `b't' || u64_be(table_id) || b'f' || u64_be(index_id)`.
+#[inline]
+pub fn push_fts_prefix<B: TupleBuf>(out: &mut B, table_id: i64, index_id: i64) {
+  out.push(TABLE_PREFIX);
+  out.extend_from_slice(&(table_id as u64).to_be_bytes());
+  out.push(FTS_TAG);
+  out.extend_from_slice(&(index_id as u64).to_be_bytes());
+}
+
+/// Builds `b't' || u64_be(table_id) || b'i' || u64_be(index_id) || encoded_col`,
+/// optionally followed by the memcomparable handle tail.
 pub fn encode_index_key(
   table_id: i64,
   index_id: i64,
@@ -185,8 +222,6 @@ pub fn encode_index_key(
 /// `IndexValueForClusteredIndexVersion1`:
 /// `tail_len(0) | 125 | 1 | 127 | u16_be(handle_len) | handle`.
 pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
-  // Requiring at least `MIN_COMMON_HANDLE_LEN` bytes keeps the encoded frame
-  // strictly above 9 bytes so it cannot be confused with legacy layouts.
   if handle.len() < MIN_COMMON_HANDLE_LEN {
     return Err(Error::InvalidLength {
       kind: "clustered index value",
@@ -206,9 +241,6 @@ pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
 
 /// Validates and borrows the common handle inside an
 /// `IndexValueForClusteredIndexVersion1` value.
-///
-/// Enforces the exact header, declared length within
-/// `[MIN_COMMON_HANDLE_LEN, u16::MAX]`, no truncation and no trailing bytes.
 pub fn decode_common_handle_index_value(raw: &[u8]) -> Result<&[u8]> {
   let (&head, body) =
     raw
@@ -247,127 +279,59 @@ pub fn decode_common_handle_index_value(raw: &[u8]) -> Result<&[u8]> {
   Ok(handle)
 }
 
-/// Exclusive upper bound of one physical table namespace.
+/// Exclusive upper bound of one non-colocated physical table namespace.
 ///
-/// The range of table `table_id` ends at the full prefix of the next table id.
-/// The last `i64` table has no successor, so its exclusive end is `b'u'`, the
-/// byte immediately above the table namespace marker.
+/// Positive `i64` identifiers saturate at `i64::MAX`, closing at `[TABLE_PREFIX + 1]` (`b"u"`).
 pub fn table_end(table_id: i64) -> Vec<u8> {
+  if table_id < 0 {
+    return match (table_id as u64).checked_add(1) {
+      Some(next) => {
+        let mut out = Vec::with_capacity(1 + ID_LEN);
+        out.push(TABLE_PREFIX);
+        out.extend_from_slice(&next.to_be_bytes());
+        out
+      }
+      None => vec![TABLE_PREFIX + 1],
+    };
+  }
   match table_id.checked_add(1) {
-    Some(next) => {
-      let mut out = Vec::with_capacity(1 + ID_LEN);
-      out.push(TABLE_PREFIX);
-      out.extend_from_slice(&encode_i64_arr(next));
-      out
-    }
+    Some(next) => table_boundary(next),
     None => vec![TABLE_PREFIX + 1],
   }
 }
 
 /// Derives the unique exclusive upper bound of one SQL destroy range.
 ///
-/// The rule is shared with every producer of table, row, index and SSI ranges:
-/// - a bare table boundary `t{id}` ends at [`table_end`];
-/// - a row, index or SSI prefix ends at its lexicographic successor.
-///
-/// Returns `None` for a malformed or unrecognised start, so a tampered bound
-/// can never widen a destruction beyond its own table or domain interval.
+/// Accepts unified physical table prefixes (`b't' || u64_be(table_id)` or
+/// `b's' || u8(shard_len) || shard || u64_be(table_id)`) and single-byte
+/// `b'r' | b'i' | b'f' | b's'` sub-domain suffixes.
 pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
-  let raw = start.strip_prefix(&[TABLE_PREFIX])?;
-  let (id_raw, tail) = raw.split_at_checked(ID_LEN)?;
-  let table_id = decode_i64(id_raw).ok()?;
-  if tail.is_empty() {
-    return Some(table_end(table_id));
-  }
-  let (sep, rest) = tail.split_at_checked(2)?;
-  if sep == RECORD_PREFIX_SEP {
-    return rest.is_empty().then(|| prefix_end(start)).flatten();
-  }
-  if sep == INDEX_PREFIX_SEP {
-    let (index_raw, after_index) = rest.split_at_checked(ID_LEN)?;
-    decode_i64(index_raw).ok()?;
-    return after_index.is_empty().then(|| prefix_end(start)).flatten();
-  }
-  if sep == *b"_s" {
-    return prefix_end(start);
-  }
-  None
-}
-
-/// Writes the memcomparable (ascending) encoding of `raw`.
-///
-/// Eight-byte groups, zero padding, and a marker byte `0xFF - pad`.
-pub fn encode_memcmp<B: TupleBuf>(raw: &[u8], out: &mut B) {
-  out.reserve((raw.len() / ENC_GROUP_SIZE + 1) * ENC_GROUP_LEN);
-  let (chunk_li, tail) = raw.as_chunks::<ENC_GROUP_SIZE>();
-  for chunk in chunk_li {
-    out.extend_from_slice(chunk);
-    out.push(ENC_MARKER);
-  }
-  let pad = ENC_GROUP_SIZE - tail.len();
-  out.extend_from_slice(tail);
-  out.extend_from_slice(&[0_u8; ENC_GROUP_SIZE][..pad]);
-  out.push(ENC_MARKER - pad as u8);
-}
-
-/// One validated memcomparable frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MemcmpSpan {
-  /// Encoded bytes consumed from the input, including group markers.
-  pub total: usize,
-  /// Decoded bytes without the zero padding of the final group.
-  pub exact: usize,
-}
-
-/// Scans the first memcomparable frame in `raw`.
-///
-/// `as_chunks` removes the per-group bounds checks, and a truncated frame or a
-/// malformed padding marker is reported instead of being silently accepted.
-pub(crate) fn memcmp_span(raw: &[u8]) -> Result<MemcmpSpan> {
-  let mut exact = 0_usize;
-  for (index, group) in raw.as_chunks::<ENC_GROUP_LEN>().0.iter().enumerate() {
-    let marker = group[ENC_GROUP_SIZE];
-    let pad = usize::from(ENC_MARKER - marker);
-    if pad == 0 {
-      exact += ENC_GROUP_SIZE;
-      continue;
+  let (&head, rest) = start.split_first()?;
+  let after_prefix = if head == TABLE_PREFIX {
+    let (id_raw, tail) = rest.split_at_checked(ID_LEN)?;
+    if tail.is_empty() {
+      let table_id = u64::from_be_bytes(id_raw.try_into().ok()?) as i64;
+      return Some(table_end(table_id));
     }
-    if pad > ENC_GROUP_SIZE {
-      return Err(Error::KeyPadding(marker));
+    tail
+  } else if head == COLOCATED_PREFIX {
+    let (&shard_len, after_len) = rest.split_first()?;
+    let (_, after_shard) = after_len.split_at_checked(usize::from(shard_len))?;
+    let (_id_raw, tail) = after_shard.split_at_checked(ID_LEN)?;
+    if tail.is_empty() {
+      return prefix_end(start);
     }
-    let keep = ENC_GROUP_SIZE - pad;
-    if group[keep..ENC_GROUP_SIZE].iter().any(|byte| *byte != 0) {
-      return Err(Error::KeyPadding(marker));
+    tail
+  } else {
+    return None;
+  };
+  let (&kind, body) = after_prefix.split_first()?;
+  match kind {
+    ROW_TAG | SSI_TAG => body.is_empty().then(|| prefix_end(start)).flatten(),
+    INDEX_TAG | FTS_TAG => {
+      let (_index_raw, after_index) = body.split_at_checked(ID_LEN)?;
+      after_index.is_empty().then(|| prefix_end(start)).flatten()
     }
-    return Ok(MemcmpSpan {
-      total: (index + 1) * ENC_GROUP_LEN,
-      exact: exact + keep,
-    });
+    _ => None,
   }
-  Err(Error::UnexpectedEof("memcomparable bytes"))
-}
-
-/// Decodes one ascending memcomparable value, returning it and the number of
-/// bytes consumed.
-pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
-  let span = memcmp_span(raw)?;
-  // An empty value still occupies one fully padded group, so skip the heap
-  // allocation the caller would otherwise discard.
-  if span.exact == 0 {
-    return Ok((Vec::new(), span.total));
-  }
-  let (group_li, _) = raw[..span.total].as_chunks::<ENC_GROUP_LEN>();
-  // `span.exact > 0` implies at least one full frame, so the split point is
-  // always inside `group_li` and needs no empty fallback.
-  let last_index = span.total / ENC_GROUP_LEN - 1;
-  let (last, head) = (&group_li[last_index], &group_li[..last_index]);
-  // The final group may be zero padded; copy only its decoded bytes so the
-  // exact-capacity buffer never reallocates or truncates.
-  let tail_len = span.exact - head.len() * ENC_GROUP_SIZE;
-  let mut out = Vec::with_capacity(span.exact);
-  for group in head {
-    out.extend_from_slice(&group[..ENC_GROUP_SIZE]);
-  }
-  out.extend_from_slice(&last[..tail_len]);
-  Ok((out, span.total))
 }

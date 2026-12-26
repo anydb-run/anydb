@@ -5,7 +5,8 @@ use core::{mem::size_of, ops::Deref};
 use anydb_spi_type::{ColId, Datum, KeyBuf, SpanPlanErr, plan_spans, slice_spans};
 
 use crate::{
-  codec::{SPI_ROW_MAGIC, write_datum},
+  codec::{PendingSelfCol, finalize_self_contained_row},
+  codec_wire::{FLAG_DENSE_IDS, ROW_VERSION, TAG_NULL, write_compact_datum},
   error::{RelErr, RelResult},
 };
 
@@ -645,13 +646,27 @@ impl<'a> KeyBuilder<'a> {
 /// Reusable encoder target for [`crate::RelRow`].
 pub struct RowBuilder<'a> {
   buf: &'a mut Vec<u8>,
+  start_off: usize,
+  expected: usize,
+  cols: Vec<PendingSelfCol>,
+  has_null: bool,
+  dense_ids: bool,
+  max_id: u32,
 }
 
 impl<'a> RowBuilder<'a> {
   /// Wraps a mutable byte buffer.
   #[inline]
   pub fn new(buf: &'a mut Vec<u8>) -> Self {
-    Self { buf }
+    Self {
+      buf,
+      start_off: 0,
+      expected: 0,
+      cols: Vec::new(),
+      has_null: false,
+      dense_ids: true,
+      max_id: 0,
+    }
   }
 
   /// Appends one byte.
@@ -666,23 +681,61 @@ impl<'a> RowBuilder<'a> {
     self.buf.extend_from_slice(raw);
   }
 
-  /// Writes the canonical `SROW` header and column count before [`Self::push_col`] calls.
+  /// Starts one compact O(1) self-contained row with `col_count` columns.
   #[inline]
   pub fn start_row(&mut self, col_count: u32) {
-    self.buf.reserve(8 + (col_count as usize) * 12);
-    self.buf.extend_from_slice(&SPI_ROW_MAGIC);
-    self.buf.extend_from_slice(&col_count.to_be_bytes());
+    self.start_off = self.buf.len();
+    self.expected = col_count as usize;
+    self.cols.clear();
+    self.cols.reserve(self.expected);
+    self.has_null = false;
+    self.dense_ids = true;
+    self.max_id = 0;
+    if col_count == 0 {
+      self.buf.push(ROW_VERSION | FLAG_DENSE_IDS);
+      self.buf.push(0);
+    } else {
+      self.buf.reserve(4 + self.expected * 12);
+    }
   }
 
-  /// Appends one tagged `(ColId, Datum)` pair in canonical `SROW` format.
+  /// Appends one `(ColId, Datum)` pair in compact O(1) row format.
   ///
   /// Rolls back any bytes written for this column if encoding fails.
   #[inline]
   pub fn push_col(&mut self, col_id: ColId, datum: Datum<'_>) -> RelResult<()> {
-    let mark = self.buf.len();
-    self.buf.extend_from_slice(&col_id.get().to_be_bytes());
-    if let Err(err) = write_datum(self.buf, datum) {
-      self.buf.truncate(mark);
+    let val_start = self.buf.len();
+    let tag = match write_compact_datum(self.buf, datum) {
+      Ok(tag) => tag,
+      Err(err) => {
+        self.buf.truncate(val_start);
+        return Err(err.into());
+      }
+    };
+    let raw_id = col_id.get();
+    if raw_id as usize != self.cols.len() + 1 {
+      self.dense_ids = false;
+    }
+    self.max_id = self.max_id.max(raw_id);
+    if tag == TAG_NULL {
+      self.has_null = true;
+    }
+    self.cols.push(PendingSelfCol {
+      col_id: raw_id,
+      tag,
+      end_off: self.buf.len() - self.start_off,
+    });
+    if self.cols.len() == self.expected
+      && let Err(err) = finalize_self_contained_row(
+        self.buf,
+        self.start_off,
+        &self.cols,
+        self.has_null,
+        self.dense_ids,
+        self.max_id,
+      )
+    {
+      self.buf.truncate(self.start_off);
       return Err(err.into());
     }
     Ok(())

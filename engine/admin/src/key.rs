@@ -1,7 +1,6 @@
 //! R03 static-table key layout and `KvRelEngine` mounting for admin control plane.
 
 use anydb_base::KeyRange;
-pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_rel_sys::{
   CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA,
   PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA,
@@ -37,29 +36,20 @@ pub(crate) const PRINCIPAL_USER: u8 = 1;
 pub(crate) fn mount_admin_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   thread_local! {
     static ADMIN_REL_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[
-      (&TENANT_SCHEMA, schema_to_table_meta(&TENANT_SCHEMA)),
-      (&PRINCIPAL_SCHEMA, schema_to_table_meta(&PRINCIPAL_SCHEMA)),
-      (&CREDENTIAL_SCHEMA, schema_to_table_meta(&CREDENTIAL_SCHEMA)),
-      (&RESOURCE_SCHEMA, schema_to_table_meta(&RESOURCE_SCHEMA)),
-      (&GRANT_SCHEMA, schema_to_table_meta(&GRANT_SCHEMA)),
-      (
-        &TENANT_CHILD_SCHEMA,
-        schema_to_table_meta(&TENANT_CHILD_SCHEMA),
-      ),
-      (
-        &PRINCIPAL_PG_SCHEMA,
-        schema_to_table_meta(&PRINCIPAL_PG_SCHEMA),
-      ),
-      (&USAGE_PUB_SCHEMA, schema_to_table_meta(&USAGE_PUB_SCHEMA)),
+      (&TENANT_SCHEMA, TENANT_SCHEMA.to_table_meta()),
+      (&PRINCIPAL_SCHEMA, PRINCIPAL_SCHEMA.to_table_meta()),
+      (&CREDENTIAL_SCHEMA, CREDENTIAL_SCHEMA.to_table_meta()),
+      (&RESOURCE_SCHEMA, RESOURCE_SCHEMA.to_table_meta()),
+      (&GRANT_SCHEMA, GRANT_SCHEMA.to_table_meta()),
+      (&TENANT_CHILD_SCHEMA, TENANT_CHILD_SCHEMA.to_table_meta()),
+      (&PRINCIPAL_PG_SCHEMA, PRINCIPAL_PG_SCHEMA.to_table_meta()),
+      (&USAGE_PUB_SCHEMA, USAGE_PUB_SCHEMA.to_table_meta()),
       (
         &PRINCIPAL_MEMBER_SCHEMA,
-        schema_to_table_meta(&PRINCIPAL_MEMBER_SCHEMA),
+        PRINCIPAL_MEMBER_SCHEMA.to_table_meta(),
       ),
-      (
-        &GLOBAL_ALLOC_SCHEMA,
-        schema_to_table_meta(&GLOBAL_ALLOC_SCHEMA),
-      ),
-      (&GLOBAL_NAME_SCHEMA, schema_to_table_meta(&GLOBAL_NAME_SCHEMA)),
+      (&GLOBAL_ALLOC_SCHEMA, GLOBAL_ALLOC_SCHEMA.to_table_meta()),
+      (&GLOBAL_NAME_SCHEMA, GLOBAL_NAME_SCHEMA.to_table_meta()),
     ]);
   }
   ADMIN_REL_TEMPLATE.with(|tpl| tpl.instantiate(store))
@@ -76,7 +66,7 @@ pub(crate) fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Result<R> {
 
 /// Builds the full KV row key for any R03 `RelKey`.
 pub(crate) fn rel_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> Result<KeyBuf> {
-  let tbl = KvRelTable::new(schema_to_table_meta(schema));
+  let tbl = KvRelTable::new(schema.to_table_meta());
   let shard = key.shard_key();
   let handle = key.to_handle();
   let key = tbl.row_key(&shard, &handle).map_err(|_| Error::Corrupt)?;
@@ -85,7 +75,7 @@ pub(crate) fn rel_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> R
 
 /// Half-open KV range over every row of `schema` inside `shard`.
 pub(crate) fn table_shard_range(schema: &'static TableSchema, shard: ShardKey) -> Result<KeyRange> {
-  let tbl = KvRelTable::new(schema_to_table_meta(schema));
+  let tbl = KvRelTable::new(schema.to_table_meta());
   let spi = tbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
   Ok(KeyRange::new(spi.start, spi.end))
 }

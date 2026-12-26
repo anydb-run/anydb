@@ -21,7 +21,8 @@ use crate::{
 
 /// Fixed byte width of `ty` when stored directly in a packed [`SqlArray`](super::SqlArray).
 #[inline]
-pub(super) const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
+#[must_use]
+pub const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
   match ty {
     SqlType::Bool | SqlType::Int1 | SqlType::Uint1 => Some(1),
     SqlType::Int2 | SqlType::Uint2 | SqlType::Year => Some(2),
@@ -53,8 +54,10 @@ pub(super) const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
   }
 }
 
+/// Whether `ty` stores a UTF-8 text-compatible payload in a packed [`SqlArray`](super::SqlArray).
 #[inline]
-pub(super) const fn is_text_like_elem(ty: SqlType) -> bool {
+#[must_use]
+pub const fn is_text_like_elem(ty: SqlType) -> bool {
   matches!(
     ty,
     SqlType::Text

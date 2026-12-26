@@ -11,8 +11,8 @@ use anydb_obj_pool::{
   PoolCluster,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamPutInit,
+  ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::time::sleep;
@@ -61,12 +61,8 @@ impl ObjStore for FaultDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -169,14 +165,20 @@ fn sy1_43_degraded_read_and_range_read_signal_repair_plan() -> TestRes {
 
     // Corrupt drive 0 shard; get_ec recovers payload and signals key for repair.
     let k0 = sole_shard_key(&drives[0]).await?;
-    drives[0].delete(&k0).await.map_err(|e| e.to_string())?;
+    drives[0]
+      .delete(&k0, DeleteCond::any())
+      .await
+      .map_err(|e| e.to_string())?;
     let got = cluster.get_ec(&key).await.map_err(|e| e.to_string())?;
     assert_eq!(got, payload);
     assert_eq!(cluster.drain_repair_keys(8), vec![key.clone()]);
 
     // Delete drive 1 shard as well; degraded range_read_ec signals key cleanly.
     let k1 = sole_shard_key(&drives[1]).await?;
-    drives[1].delete(&k1).await.map_err(|e| e.to_string())?;
+    drives[1]
+      .delete(&k1, DeleteCond::any())
+      .await
+      .map_err(|e| e.to_string())?;
     let slice = cluster
       .range_read_ec(&key, RangeSpec { off: 64, len: 256 })
       .await

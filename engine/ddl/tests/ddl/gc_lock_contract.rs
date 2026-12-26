@@ -4,13 +4,15 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::Catalog;
 use anydb_cdc::Error as CdcError;
 use anydb_ddl::{
-  Error as DdlError, GcAdvance, GcBound, GcLeaseStamp, GcQueue, GcRoute, GcRun, SafePointSet,
-  table_range,
+  Error as DdlError, GcAdvance, GcBound, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget,
+  KvSafePointPlane, SafePointPlane, SafePointSet, table_range,
 };
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use hio::MockRuntime;
 
 use super::common::{
-  TestCluster, TestResult, abort_token, backend, drain_run, gc_run, table_gc_task, test_stamp,
+  TestCluster, TestResult, abort_token, arm_gc_lease, backend, drain_run, gc_run, table_gc_task,
+  test_stamp,
 };
 
 #[test]
@@ -279,6 +281,115 @@ fn sy1_11_cross_core_kv_barrier_clamps_advance_and_ttl_expiry_unlocks_drain() ->
       )
       .await?;
     assert_eq!(queue_core0.last_safe_point(), 400);
+    Ok(())
+  })
+}
+
+#[test]
+fn ddl_kv_safe_point_plane_syncs_watermarks_and_advances_routed_targets() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let sys_codec = cluster.codec("anydb")?;
+    let pg_codec = cluster.add_keyspace("anydb_pg")?;
+    let sys_ks = sys_codec.id().get();
+    let pg_ks = pg_codec.id().get();
+    let sys_kv = backend(&cluster)?;
+    let pg_kv = cluster.scoped(pg_codec.clone());
+    let stamp = arm_gc_lease(&sys_kv, sys_ks).await?;
+    let budget = TimeoutBudget::empty();
+    let abort = abort_token();
+
+    let plane_core0 = KvSafePointPlane::new(sys_kv.clone());
+    let plane_core1 = KvSafePointPlane::new(sys_kv.clone());
+    let pg_plane_core1 = KvSafePointPlane::new(pg_kv.clone());
+
+    // Pin the PG target keyspace at 150 while allowing Sys to advance freely to 300.
+    let pg_barrier = format!("anydb_ks{pg_ks}_pg_node_7_slot_0");
+    assert_eq!(
+      pg_plane_core1
+        .set_kv_barrier(pg_ks, &pg_barrier, 150, 60, budget)
+        .await?,
+      150
+    );
+
+    let target_li = [
+      GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
+    ];
+    let mut queue_core0 = GcQueue::new();
+    queue_core0
+      .advance_and_drain_routed(
+        &target_li,
+        &sys_codec,
+        &plane_core0,
+        &sys_kv,
+        GcRun {
+          policy: GcAdvance {
+            stamp,
+            candidate: 300,
+            ttl: 60,
+          },
+          budget,
+          abort: &abort,
+        },
+      )
+      .await?;
+
+    // Core 1 observes durable KV watermarks and synchronizes them into its local cache.
+    assert_eq!(
+      plane_core1.kv_gc_bound(sys_ks, budget).await?,
+      GcBound {
+        txn_safe_point: 300,
+        gc_safe_point: 300,
+      }
+    );
+    assert_eq!(
+      plane_core1.gc_bound(sys_ks)?,
+      GcBound {
+        txn_safe_point: 300,
+        gc_safe_point: 300,
+      }
+    );
+    assert_eq!(
+      pg_plane_core1.kv_gc_bound(pg_ks, budget).await?,
+      GcBound {
+        txn_safe_point: 150,
+        gc_safe_point: 150,
+      }
+    );
+
+    // Unregistering PG's barrier allows the next routed advance to push PG to 400.
+    assert!(
+      pg_plane_core1
+        .delete_kv_barrier(pg_ks, &pg_barrier, budget)
+        .await?
+        .is_none()
+    );
+    queue_core0
+      .advance_and_drain_routed(
+        &target_li,
+        &sys_codec,
+        &plane_core0,
+        &sys_kv,
+        GcRun {
+          policy: GcAdvance {
+            stamp,
+            candidate: 400,
+            ttl: 60,
+          },
+          budget,
+          abort: &abort,
+        },
+      )
+      .await?;
+    assert_eq!(
+      pg_plane_core1.kv_gc_bound(pg_ks, budget).await?,
+      GcBound {
+        txn_safe_point: 400,
+        gc_safe_point: 400,
+      }
+    );
     Ok(())
   })
 }

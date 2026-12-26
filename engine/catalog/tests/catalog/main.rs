@@ -8,6 +8,7 @@ mod coordination_table_test;
 mod coordination_test;
 mod database_drop_fence_test;
 mod datum_codec_test;
+mod df1_34_icode_codec_test;
 mod enum_tlv_test;
 mod epoch_proof_test;
 mod epoch_publish_test;

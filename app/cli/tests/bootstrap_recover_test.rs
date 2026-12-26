@@ -7,7 +7,7 @@ mod unix_tests {
   use std::{
     env,
     fs::{self, Permissions},
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{
       fs::PermissionsExt,
       net::{UnixListener, UnixStream},
@@ -17,7 +17,10 @@ mod unix_tests {
 
   use anydb_base::now_ms;
   use anydb_cli::command::{
-    admin_uds_proto::MAX_UDS_FRAME_BYTE,
+    admin_uds_proto::{
+      MAX_UDS_FRAME_BYTE, UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload,
+      encode_uds_frame,
+    },
     bootstrap::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, verify_recover_signature},
   };
   use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
@@ -89,26 +92,22 @@ mod unix_tests {
 
   async fn handle_one_uds_conn(
     plane: &TenantPlane<ScopedMemKvStore>,
-    stream: UnixStream,
+    mut stream: UnixStream,
     node_key: &[u8],
-    nonce: &str,
+    nonce: [u8; 16],
   ) {
     let ts_ms = now_ms();
-    let challenge = AdminUdsChallenge {
-      nonce_hex: nonce.to_owned(),
-      ts_ms,
-    };
-    let mut writer = stream.try_clone().expect("clone uds stream");
-    let mut line = sonic_rs::to_string(&challenge).expect("encode challenge");
-    line.push('\n');
-    writer.write_all(line.as_bytes()).expect("write challenge");
-    writer.flush().expect("flush challenge");
+    let challenge = AdminUdsChallenge { nonce, ts_ms };
+    let ch_frame = encode_uds_frame(&challenge).expect("encode challenge");
+    stream.write_all(&ch_frame).expect("write challenge");
+    stream.flush().expect("flush challenge");
 
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let read_cnt = reader.read_line(&mut req_line).expect("read req line");
-    assert!(read_cnt > 0, "expected request payload");
-    let req: AdminUdsRequest = sonic_rs::from_str(req_line.trim()).expect("decode uds request");
+    let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+    stream.read_exact(&mut hdr).expect("read req hdr");
+    let req_len = decode_uds_frame_len(hdr).expect("decode req len");
+    let mut req_buf = vec![0u8; req_len];
+    stream.read_exact(&mut req_buf).expect("read req body");
+    let req: AdminUdsRequest = decode_uds_payload(&req_buf).expect("decode uds request");
 
     let resp = match req {
       AdminUdsRequest::Init {
@@ -139,20 +138,20 @@ mod unix_tests {
         }
       }
       AdminUdsRequest::RecoverRoot {
-        nonce_hex,
+        nonce: req_nonce,
         ts_ms: req_ts,
         admin_user,
         new_password,
-        signature_hex,
+        signature,
       } => {
-        let valid_nonce = nonce_hex == nonce && req_ts == ts_ms;
+        let valid_nonce = req_nonce == nonce && req_ts == ts_ms;
         let valid_sig = verify_recover_signature(
           node_key,
-          &nonce_hex,
+          &req_nonce,
           req_ts,
           &admin_user,
           &new_password,
-          &signature_hex,
+          &signature,
         )
         .unwrap_or(false);
         if !valid_nonce || !valid_sig {
@@ -176,14 +175,15 @@ mod unix_tests {
           }
         }
       }
+      AdminUdsRequest::CacheStats | AdminUdsRequest::CacheResize { .. } => AdminUdsResponse {
+        ok: false,
+        message: String::from("unsupported admin operation in test mock"),
+      },
     };
 
-    let mut out_line = sonic_rs::to_string(&resp).expect("encode response");
-    out_line.push('\n');
-    writer
-      .write_all(out_line.as_bytes())
-      .expect("write response");
-    writer.flush().expect("flush response");
+    let resp_frame = encode_uds_frame(&resp).expect("encode response");
+    stream.write_all(&resp_frame).expect("write response");
+    stream.flush().expect("flush response");
   }
 
   async fn read_root_verifier(plane: &TenantPlane<ScopedMemKvStore>) -> Vec<u8> {
@@ -248,7 +248,7 @@ mod unix_tests {
       "initial-secret-1",
     ]);
     let stream = accept_nonblocking(&listener).await;
-    handle_one_uds_conn(&plane, stream, node_secret, "nonce-1").await;
+    handle_one_uds_conn(&plane, stream, node_secret, [1_u8; 16]).await;
     let exit = wait_proc_exit(child).await.expect("wait init");
     assert!(
       matches!(exit, ProcExitStatus::Exited(0)),
@@ -275,7 +275,7 @@ mod unix_tests {
       "overwrite-attempt",
     ]);
     let stream = accept_nonblocking(&listener).await;
-    handle_one_uds_conn(&plane, stream, node_secret, "nonce-2").await;
+    handle_one_uds_conn(&plane, stream, node_secret, [2_u8; 16]).await;
     let exit = wait_proc_exit(child).await.expect("wait second init");
     assert!(
       matches!(exit, ProcExitStatus::Exited(1)),
@@ -314,7 +314,7 @@ mod unix_tests {
       "attacker-password",
     ]);
     let stream = accept_nonblocking(&listener).await;
-    handle_one_uds_conn(&plane, stream, node_secret, "nonce-3").await;
+    handle_one_uds_conn(&plane, stream, node_secret, [3_u8; 16]).await;
     let exit = wait_proc_exit(child).await.expect("wait bad sig");
     assert!(
       matches!(exit, ProcExitStatus::Exited(1)),
@@ -333,7 +333,7 @@ mod unix_tests {
       "recovered-secret-2",
     ]);
     let stream = accept_nonblocking(&listener).await;
-    handle_one_uds_conn(&plane, stream, node_secret, "nonce-4").await;
+    handle_one_uds_conn(&plane, stream, node_secret, [4_u8; 16]).await;
     let exit = wait_proc_exit(child)
       .await
       .expect("wait valid recover-root");
@@ -379,7 +379,7 @@ mod unix_tests {
       "recovered-secret-3",
     ]);
     let stream = accept_nonblocking(&listener).await;
-    handle_one_uds_conn(&plane, stream, node_secret, "nonce-5").await;
+    handle_one_uds_conn(&plane, stream, node_secret, [5_u8; 16]).await;
     let exit = wait_proc_exit(child)
       .await
       .expect("wait padded recover-root");
@@ -414,8 +414,8 @@ mod unix_tests {
       "initial-secret",
     ]);
     let mut stream = accept_nonblocking(&listener).await;
-    let oversized = vec![b'x'; MAX_UDS_FRAME_BYTE + 128];
-    let _ = stream.write_all(&oversized);
+    let oversized_len = u32::try_from(MAX_UDS_FRAME_BYTE + 128).expect("u32");
+    let _ = stream.write_all(&oversized_len.to_le_bytes());
     let _ = stream.flush();
     drop(stream);
     let exit = wait_proc_exit(child)
@@ -437,20 +437,17 @@ mod unix_tests {
       "--admin-password",
       &huge_password,
     ]);
-    let stream = accept_nonblocking(&listener).await;
-    let mut writer = stream.try_clone().expect("clone stream");
-    let mut ch = sonic_rs::to_string(&AdminUdsChallenge {
-      nonce_hex: String::from("00112233"),
+    let mut stream = accept_nonblocking(&listener).await;
+    let ch_frame = encode_uds_frame(&AdminUdsChallenge {
+      nonce: [0x99; 16],
       ts_ms: now_ms(),
     })
     .expect("encode challenge");
-    ch.push('\n');
-    writer.write_all(ch.as_bytes()).expect("write challenge");
-    writer.flush().expect("flush challenge");
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader
-      .read_line(&mut req_line)
+    stream.write_all(&ch_frame).expect("write challenge");
+    stream.flush().expect("flush challenge");
+    let mut eof_probe = [0u8; 1];
+    let n = stream
+      .read(&mut eof_probe)
       .expect("read eof on oversized req");
     assert_eq!(n, 0, "CLI must not transmit oversized request over UDS");
     let exit = wait_proc_exit(child).await.expect("wait oversized req");

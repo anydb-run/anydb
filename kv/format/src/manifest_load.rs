@@ -8,9 +8,10 @@ use core::{
 
 use crate::{
   error::FormatErr,
+  filter::FilterKeyDomain,
   manifest::{
-    Manifest, ManifestLimits, apply_version_edit, decode_manifest_with_limits,
-    decode_version_edit_with_limits,
+    Manifest, ManifestLimits, apply_version_edit_with_domain,
+    decode_manifest_with_limits_with_domain, decode_version_edit_with_limits_with_domain,
   },
 };
 
@@ -56,6 +57,44 @@ pub async fn load_manifest_with_edits<
 >(
   shard_id: u64,
   limits: ManifestLimits,
+  fetch_ckpt: FGetCkpt,
+  list_edits: FListEdits,
+  fetch_edit: FGetEdit,
+) -> Result<Option<LoadedManifestState>, ManifestLoadErr<E>>
+where
+  K: Ord,
+  FGetCkpt: FnMut() -> FutGetCkpt,
+  FutGetCkpt: Future<Output = Result<Option<(u64, Vec<u8>)>, E>>,
+  FListEdits: FnMut(u64) -> FutListEdits,
+  FutListEdits: Future<Output = Result<Vec<(u64, K)>, E>>,
+  FGetEdit: FnMut(&K) -> FutGetEdit,
+  FutGetEdit: Future<Output = Result<Option<Vec<u8>>, E>>,
+{
+  load_manifest_with_edits_with_domain(
+    shard_id,
+    limits,
+    FilterKeyDomain::FullKey,
+    fetch_ckpt,
+    list_edits,
+    fetch_edit,
+  )
+  .await
+}
+
+/// Loads and folds Manifest checkpoint + incremental edits validating SST key bounds under `domain`.
+pub async fn load_manifest_with_edits_with_domain<
+  K,
+  E,
+  FGetCkpt,
+  FutGetCkpt,
+  FListEdits,
+  FutListEdits,
+  FGetEdit,
+  FutGetEdit,
+>(
+  shard_id: u64,
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
   mut fetch_ckpt: FGetCkpt,
   mut list_edits: FListEdits,
   mut fetch_edit: FGetEdit,
@@ -73,8 +112,8 @@ where
     let ckpt = fetch_ckpt().await.map_err(ManifestLoadErr::Storage)?;
     let (mut manifest, has_checkpoint, ckpt_ver) = match ckpt {
       Some((ver, bytes)) => {
-        let decoded =
-          decode_manifest_with_limits(&bytes, limits).map_err(ManifestLoadErr::Format)?;
+        let decoded = decode_manifest_with_limits_with_domain(&bytes, limits, domain)
+          .map_err(ManifestLoadErr::Format)?;
         if decoded.shard_id != shard_id {
           return Err(ManifestLoadErr::Format(FormatErr::InvalidBlock(
             format!(
@@ -146,8 +185,10 @@ where
           format!("manifest edit gap: missing edit seq {seq}").into(),
         )));
       };
-      let edit = decode_version_edit_with_limits(&raw, limits).map_err(ManifestLoadErr::Format)?;
-      apply_version_edit(&mut manifest, &edit, limits).map_err(ManifestLoadErr::Format)?;
+      let edit = decode_version_edit_with_limits_with_domain(&raw, limits, domain)
+        .map_err(ManifestLoadErr::Format)?;
+      apply_version_edit_with_domain(&mut manifest, &edit, limits, domain)
+        .map_err(ManifestLoadErr::Format)?;
       edits_since_ckpt = edits_since_ckpt.saturating_add(1);
     }
 

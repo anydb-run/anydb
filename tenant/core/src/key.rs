@@ -2,12 +2,10 @@
 
 use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey, ResourceRow, TenantChildRow,
-  schema_to_table_meta as rel_schema_to_table_meta,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   PutMode, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes, ShardKey, SpiRowCodec,
-  TableMeta, TableSchema,
 };
 use anydb_spi_type::{RowCodec, RowScratch, TableId, TenantId};
 use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key, rel_table_range};
@@ -52,17 +50,12 @@ pub(crate) fn alloc_category(category: &[u8]) -> u8 {
   }
 }
 
-/// Converts a static `TableSchema` into a `TableMeta` compatible with `KvRelEngine`.
-pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  rel_schema_to_table_meta(schema)
-}
-
 /// Creates a `KvRelEngine` with all 21 R03 static control-plane schemas mounted.
 pub(crate) fn mount_control_plane_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
   for schema in CONTROL_PLANE_SCHEMA_LI {
     rel.register_static_table(schema);
-    rel.register_table(schema_to_table_meta(schema));
+    rel.register_table(schema.to_table_meta());
   }
   rel
 }
@@ -143,7 +136,7 @@ pub(crate) fn parse_colocated_row_key(key: &[u8]) -> Option<(TenantId, TableId)>
 
 /// Builds the R03 colocated KV row key for an `outbox` (table 99) entry.
 pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Result<Vec<u8>> {
-  let table = KvRelTable::new(schema_to_table_meta(&OUTBOX_SCHEMA));
+  let table = KvRelTable::new(OUTBOX_SCHEMA.to_table_meta());
   let pk = OutboxEntryKey {
     tenant_id: origin.get(),
     next_attempt_ms,

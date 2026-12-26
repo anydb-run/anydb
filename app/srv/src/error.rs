@@ -3,7 +3,6 @@
 use core::result;
 use std::io;
 
-use anydb_admin_core::Error as AdminError;
 use serde_nt::Error as NtError;
 use thiserror::Error;
 
@@ -17,9 +16,6 @@ pub enum Error {
   #[cfg(feature = "role-sql")]
   #[error(transparent)]
   Usage(#[from] anydb_usage::Error),
-  /// Control plane or billing snapshot failure.
-  #[error(transparent)]
-  Admin(#[from] AdminError),
   /// Standard I/O failure.
   #[error(transparent)]
   Io(#[from] io::Error),

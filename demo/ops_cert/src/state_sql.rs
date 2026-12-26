@@ -1,6 +1,7 @@
 //! In-process D1-style SQL execution helpers for [`crate::state::OpsDbState`].
 
-use anydb_spi_worker::{SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, WorkerErr, WorkerResult};
+use anydb_spi_type::OwnedDatum;
+use anydb_spi_worker::{SqlMeta, SqlRes, SqlStmt, WorkerErr, WorkerResult};
 
 use crate::state::{
   CertJobRow, CertJobState, CertRow, ErrLogRow, OpsDbState, PushJobRow, PushJobState, StageReq,
@@ -20,11 +21,11 @@ impl OpsDbState {
         .filter(|d| d.active == 1)
         .map(|d| {
           vec![
-            SqlVal::I64(d.id),
-            SqlVal::Text(d.domain.as_str().into()),
-            SqlVal::Text(d.dns_provider.as_str().into()),
-            SqlVal::Text(d.dns_cred_ref.as_str().into()),
-            SqlVal::I64(d.active),
+            OwnedDatum::Int8(d.id),
+            OwnedDatum::Text(d.domain.as_str().into()),
+            OwnedDatum::Text(d.dns_provider.as_str().into()),
+            OwnedDatum::Text(d.dns_cred_ref.as_str().into()),
+            OwnedDatum::Int8(d.active),
           ]
         })
         .collect();
@@ -43,11 +44,11 @@ impl OpsDbState {
         .filter(|c| filter_id.is_none_or(|id| c.domain_id == id))
         .map(|c| {
           vec![
-            SqlVal::I64(c.domain_id),
-            SqlVal::Text(c.crt_pem.as_str().into()),
-            SqlVal::Text(c.key_pem.as_str().into()),
-            SqlVal::I64(c.expire_ts),
-            SqlVal::I64(c.update_ts),
+            OwnedDatum::Int8(c.domain_id),
+            OwnedDatum::Text(c.crt_pem.as_str().into()),
+            OwnedDatum::Text(c.key_pem.as_str().into()),
+            OwnedDatum::Int8(c.expire_ts),
+            OwnedDatum::Int8(c.update_ts),
           ]
         })
         .collect();
@@ -91,11 +92,11 @@ impl OpsDbState {
         .values()
         .map(|j| {
           vec![
-            SqlVal::I64(j.domain_id),
-            SqlVal::I64(j.state),
-            SqlVal::I64(j.state_ts),
-            SqlVal::I64(j.expire_ts),
-            SqlVal::I64(j.retry),
+            OwnedDatum::Int8(j.domain_id),
+            OwnedDatum::Int8(j.state),
+            OwnedDatum::Int8(j.state_ts),
+            OwnedDatum::Int8(j.expire_ts),
+            OwnedDatum::Int8(j.retry),
             opt_text(&j.order_url),
             opt_text(&j.finalize_url),
             opt_text(&j.cert_url),
@@ -185,12 +186,12 @@ impl OpsDbState {
         .filter(|r| filter_id.is_none_or(|id| r.id == id))
         .map(|r| {
           vec![
-            SqlVal::I64(r.id),
-            SqlVal::I64(r.domain_id),
-            SqlVal::Text(r.kind.as_str().into()),
-            SqlVal::Text(r.endpoint.as_str().into()),
-            SqlVal::Text(r.cred_ref.as_str().into()),
-            SqlVal::I64(r.active),
+            OwnedDatum::Int8(r.id),
+            OwnedDatum::Int8(r.domain_id),
+            OwnedDatum::Text(r.kind.as_str().into()),
+            OwnedDatum::Text(r.endpoint.as_str().into()),
+            OwnedDatum::Text(r.cred_ref.as_str().into()),
+            OwnedDatum::Int8(r.active),
           ]
         })
         .collect();
@@ -213,13 +214,13 @@ impl OpsDbState {
         .filter(|j| filter_tid.is_none_or(|id| j.target_id == id))
         .map(|j| {
           vec![
-            SqlVal::I64(j.target_id),
-            SqlVal::I64(j.domain_id),
-            SqlVal::I64(j.cert_ts),
-            SqlVal::I64(j.state),
-            SqlVal::I64(j.state_ts),
-            SqlVal::I64(j.expire_ts),
-            SqlVal::I64(j.retry),
+            OwnedDatum::Int8(j.target_id),
+            OwnedDatum::Int8(j.domain_id),
+            OwnedDatum::Int8(j.cert_ts),
+            OwnedDatum::Int8(j.state),
+            OwnedDatum::Int8(j.state_ts),
+            OwnedDatum::Int8(j.expire_ts),
+            OwnedDatum::Int8(j.retry),
             opt_text(&j.err),
           ]
         })
@@ -318,14 +319,14 @@ impl OpsDbState {
         .filter(|e| filter_id.is_none_or(|id| e.id == id))
         .map(|e| {
           vec![
-            SqlVal::I64(e.id),
-            SqlVal::Text(e.module.as_str().into()),
-            SqlVal::Text(e.biz_key.as_str().into()),
-            SqlVal::Text(e.err_code.as_str().into()),
-            SqlVal::Text(e.err_msg.as_str().into()),
-            SqlVal::I64(e.retry),
-            SqlVal::I64(e.occurred_ts),
-            SqlVal::I64(e.alert_sent),
+            OwnedDatum::Int8(e.id),
+            OwnedDatum::Text(e.module.as_str().into()),
+            OwnedDatum::Text(e.biz_key.as_str().into()),
+            OwnedDatum::Text(e.err_code.as_str().into()),
+            OwnedDatum::Text(e.err_msg.as_str().into()),
+            OwnedDatum::Int8(e.retry),
+            OwnedDatum::Int8(e.occurred_ts),
+            OwnedDatum::Int8(e.alert_sent),
           ]
         })
         .collect();
@@ -379,43 +380,43 @@ fn norm_sql(raw: &str) -> String {
   out.trim().to_owned()
 }
 
-fn val_i64(v: &SqlVal) -> Option<i64> {
+fn val_i64(v: &OwnedDatum) -> Option<i64> {
   match v {
-    SqlVal::I64(n) => Some(*n),
-    SqlVal::F64(n) => Some(*n as i64),
+    OwnedDatum::Int8(n) => Some(*n),
+    OwnedDatum::Float8(n) => Some(*n as i64),
     _ => None,
   }
 }
 
-fn req_i64(p: &[SqlVal], idx: usize) -> WorkerResult<i64> {
+fn req_i64(p: &[OwnedDatum], idx: usize) -> WorkerResult<i64> {
   p.get(idx)
     .and_then(val_i64)
     .ok_or_else(|| WorkerErr::Db(format!("missing i64 param at {idx}").into()))
 }
 
-fn req_str(p: &[SqlVal], idx: usize) -> WorkerResult<String> {
+fn req_str(p: &[OwnedDatum], idx: usize) -> WorkerResult<String> {
   match p.get(idx) {
-    Some(SqlVal::Text(s)) => Ok(s.as_ref().to_owned()),
-    Some(SqlVal::I64(n)) => Ok(n.to_string()),
+    Some(OwnedDatum::Text(s)) => Ok(s.as_ref().to_owned()),
+    Some(OwnedDatum::Int8(n)) => Ok(n.to_string()),
     _ => Err(WorkerErr::Db(format!("missing text param at {idx}").into())),
   }
 }
 
-fn opt_str(p: &[SqlVal], idx: usize) -> Option<String> {
+fn opt_str(p: &[OwnedDatum], idx: usize) -> Option<String> {
   match p.get(idx) {
-    Some(SqlVal::Text(s)) => Some(s.as_ref().to_owned()),
+    Some(OwnedDatum::Text(s)) => Some(s.as_ref().to_owned()),
     _ => None,
   }
 }
 
-fn opt_text(s: &Option<String>) -> SqlVal {
+fn opt_text(s: &Option<String>) -> OwnedDatum {
   match s {
-    Some(val) => SqlVal::Text(val.as_str().into()),
-    None => SqlVal::Null,
+    Some(val) => OwnedDatum::Text(val.as_str().into()),
+    None => OwnedDatum::Null,
   }
 }
 
-fn res_rows(col_li: &[&str], row_li: Vec<SqlRow>) -> SqlRes {
+fn res_rows(col_li: &[&str], row_li: Vec<Vec<OwnedDatum>>) -> SqlRes {
   SqlRes {
     col_li: col_li.iter().map(|c| Box::from(*c)).collect(),
     row_li,

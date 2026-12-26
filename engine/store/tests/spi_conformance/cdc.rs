@@ -160,7 +160,6 @@ fn cdc_skips_none_and_collapses_gate_mode() -> TestResult {
         version: SchemaVer::new(1),
         handle: s.handle.to_handle_layout(),
         shard_by: s.shard_by.to_vec(),
-        colocation_group: None,
         column_li: s
           .col_li
           .iter()

@@ -1,5 +1,6 @@
 //! Extended job metadata for tiered SST policies, bounded subcompactions, and checkpoints.
 
+use anydb_kv_format::{CompressionKind, FilterKeyDomain, FilterPolicy};
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_type::JobId;
 
@@ -56,99 +57,21 @@ impl CompactionRange {
   }
 }
 
-/// Wire tag selecting the SST data-block compression codec for a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum JobCompressionKind {
-  /// Disable block compression (`CompressionKind::Raw`).
-  Raw = 0,
-  /// Fast light compression for hot levels (`CompressionKind::Lz4Frame`).
-  Lz4Frame = 1,
-  /// Higher-ratio compression for cold bottom levels (`CompressionKind::Mzstd`).
-  Mzstd = 2,
-}
-
-impl JobCompressionKind {
-  /// Decodes a wire tag byte into [`JobCompressionKind`].
-  #[inline]
-  pub const fn from_tag(tag: u8) -> CompactResult<Self> {
-    match tag {
-      0 => Ok(Self::Raw),
-      1 => Ok(Self::Lz4Frame),
-      2 => Ok(Self::Mzstd),
-      _ => Err(CompactErr::CorruptFormat),
-    }
-  }
-}
-
-/// Wire tag selecting the static SST filter strategy for a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum JobFilterKind {
-  /// Disable static filter construction (`FilterPolicy::Omit`).
-  Omit = 0,
-  /// Single-pass cache-line Bloom filter (`FilterPolicy::FastLocalBloom`, L0).
-  FastLocalBloom = 1,
-  /// 8-bit Binary Fuse filter (`FilterPolicy::Bf8`, L1).
-  Bf8 = 2,
-  /// Compact Ribbon filter (`FilterPolicy::Ribbon`, cold L2+).
-  Ribbon = 3,
-}
-
-impl JobFilterKind {
-  /// Decodes a wire tag byte into [`JobFilterKind`].
-  #[inline]
-  pub const fn from_tag(tag: u8) -> CompactResult<Self> {
-    match tag {
-      0 => Ok(Self::Omit),
-      1 => Ok(Self::FastLocalBloom),
-      2 => Ok(Self::Bf8),
-      3 => Ok(Self::Ribbon),
-      _ => Err(CompactErr::CorruptFormat),
-    }
-  }
-}
-
-/// Wire tag selecting the point-filter hash key domain (`FullKey` or `MvccUserKey`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum JobKeyDomain {
-  /// Point filter hashes the full internal key unchanged.
-  #[default]
-  FullKey = 0,
-  /// Point filter hashes the MVCC user key stripping the 12-byte HLC trailer.
-  MvccUserKey = 1,
-}
-
-impl JobKeyDomain {
-  /// Decodes a wire tag byte into [`JobKeyDomain`].
-  #[inline]
-  pub const fn from_tag(tag: u8) -> CompactResult<Self> {
-    match tag {
-      0 => Ok(Self::FullKey),
-      1 => Ok(Self::MvccUserKey),
-      _ => Err(CompactErr::CorruptFormat),
-    }
-  }
-}
-
 /// Deterministic per-job SST encoding, block-size, and static-filter strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTierSpec {
   /// Target uncompressed data block size in bytes (clamped by builder into `4 KiB..=64 KiB`).
   pub block_size_byte: u32,
   /// Selected block compression codec.
-  pub compression: JobCompressionKind,
+  pub compression: CompressionKind,
   /// Selected static filter policy.
-  pub filter: JobFilterKind,
-  /// `bits_per_key` (Bloom/Bf8 fallback) or `result_bits` (Ribbon).
-  pub filter_param: u8,
+  pub filter: FilterPolicy,
   /// `RangeDigest` prefix cap in bytes (`0` disables range digests).
   pub range_digest_max_len: u8,
   /// Omit filter blocks on tiny SSTs (`< 128` keys).
   pub small_sst_omit_filter: bool,
   /// Point-filter key hash domain written into the `AFLT` header.
-  pub key_domain: JobKeyDomain,
+  pub key_domain: FilterKeyDomain,
 }
 
 impl Default for JobTierSpec {
@@ -161,34 +84,19 @@ impl JobTierSpec {
   /// Default deterministic strategy matching `kv/format` hot (L0/L1) and cold (L2+) tiers.
   #[must_use]
   pub const fn for_level(level: u8) -> Self {
-    match level {
-      0 => Self {
-        block_size_byte: 16 * 1024,
-        compression: JobCompressionKind::Lz4Frame,
-        filter: JobFilterKind::FastLocalBloom,
-        filter_param: 10,
-        range_digest_max_len: 16,
-        small_sst_omit_filter: false,
-        key_domain: JobKeyDomain::FullKey,
-      },
-      1 => Self {
-        block_size_byte: 16 * 1024,
-        compression: JobCompressionKind::Lz4Frame,
-        filter: JobFilterKind::Bf8,
-        filter_param: 10,
-        range_digest_max_len: 16,
-        small_sst_omit_filter: false,
-        key_domain: JobKeyDomain::FullKey,
-      },
-      _ => Self {
-        block_size_byte: 32 * 1024,
-        compression: JobCompressionKind::Mzstd,
-        filter: JobFilterKind::Ribbon,
-        filter_param: 8,
-        range_digest_max_len: 16,
-        small_sst_omit_filter: false,
-        key_domain: JobKeyDomain::FullKey,
-      },
+    let block_size_byte = if level <= 1 { 16 * 1024 } else { 32 * 1024 };
+    let compression = if level <= 1 {
+      CompressionKind::Lz4Frame
+    } else {
+      CompressionKind::Mzstd
+    };
+    Self {
+      block_size_byte,
+      compression,
+      filter: FilterPolicy::for_level(level),
+      range_digest_max_len: 16,
+      small_sst_omit_filter: false,
+      key_domain: FilterKeyDomain::FullKey,
     }
   }
 
@@ -197,18 +105,17 @@ impl JobTierSpec {
   pub const fn disabled(block_size_byte: u32) -> Self {
     Self {
       block_size_byte,
-      compression: JobCompressionKind::Raw,
-      filter: JobFilterKind::Omit,
-      filter_param: 0,
+      compression: CompressionKind::Raw,
+      filter: FilterPolicy::Omit,
       range_digest_max_len: 0,
       small_sst_omit_filter: true,
-      key_domain: JobKeyDomain::FullKey,
+      key_domain: FilterKeyDomain::FullKey,
     }
   }
 
   /// Sets the point-filter hash key domain propagated to the SST builder.
   #[must_use]
-  pub const fn with_key_domain(mut self, domain: JobKeyDomain) -> Self {
+  pub const fn with_key_domain(mut self, domain: FilterKeyDomain) -> Self {
     self.key_domain = domain;
     self
   }

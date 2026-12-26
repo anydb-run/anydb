@@ -1,10 +1,11 @@
 //! Pool cluster deletion, epoch fencing, paginated listing, and [`ObjStore`] trait bridge.
 
 use anydb_spi_obj::{
-  CodecKind, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, RangeSpec,
+  CodecKind, DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey,
+  ObjMeta, ObjReadSession, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec,
 };
 use anydb_spi_type::Epoch;
+use hio_exec::join_all;
 
 use crate::{
   catalog::{
@@ -14,7 +15,6 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   gc::GcIntentReq,
-  hedged::join_all_concurrent,
   io::loc_to_meta,
   stats::EntryMetrics,
   types::{ObjLocator, POOL_ALG_EC_SIMD},
@@ -23,14 +23,10 @@ use crate::{
 const LIST_META_BATCH: usize = 32;
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
-  /// Deletes `key` (optionally guarded by exact `expected_version`), removing `sys/pool/obj/`
-  /// and `sys/pool/list/` catalog entries while queueing obsolete EC shards under `sys/pool/gc/`
-  /// for deferred reclamation by [`PoolCluster::run_gc_pass`].
-  pub async fn delete_ec_if_version(
-    &self,
-    key: &ObjKey,
-    expected_version: Option<u64>,
-  ) -> PoolResult<bool> {
+  /// Deletes `key` with atomic `cond` (`fence` epoch and optional exact `expected_version`),
+  /// removing `sys/pool/obj/` and `sys/pool/list/` catalog entries while queueing obsolete EC
+  /// shards under `sys/pool/gc/` for deferred reclamation by [`PoolCluster::run_gc_pass`].
+  pub async fn delete_ec_with_cond(&self, key: &ObjKey, cond: DeleteCond) -> PoolResult<bool> {
     let (meta, key_locks) = {
       let st = self.state.borrow();
       (st.meta_store.clone(), st.key_locks.clone())
@@ -38,24 +34,76 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let ekey = obj_entry_key(key)?;
     loop {
       let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver(key).await? else {
+        if cond.fence.is_some() {
+          let _ = meta
+            .delete(
+              &ekey,
+              DeleteCond {
+                fence: cond.fence.clone(),
+                match_cond: DeleteMatch::IfVersion(0),
+              },
+            )
+            .await?;
+        }
         return Ok(false);
       };
       if existing.kind == EntryKind::Tombstone {
-        let _key_guard = key_locks.acquire(key.as_str()).await;
+        let key_slot = key_locks.slot(key.as_str());
+        let _key_guard = key_slot.lock().await;
         if let Some((cur, cur_ver)) = self.load_latest_entry_with_meta_ver(key).await? {
           if cur.kind != EntryKind::Tombstone {
             drop(_key_guard);
+            drop(key_slot);
             continue;
           }
           if cur_ver == meta_ver {
-            let _ = meta.delete_if_version(&ekey, cur_ver).await?;
+            let _ = meta
+              .delete(
+                &ekey,
+                DeleteCond {
+                  fence: cond.fence.clone(),
+                  match_cond: DeleteMatch::IfVersion(cur_ver),
+                },
+              )
+              .await?;
+          } else if cond.fence.is_some() {
+            let _ = meta
+              .delete(
+                &ekey,
+                DeleteCond {
+                  fence: cond.fence.clone(),
+                  match_cond: DeleteMatch::IfVersion(0),
+                },
+              )
+              .await?;
           }
+        } else if cond.fence.is_some() {
+          let _ = meta
+            .delete(
+              &ekey,
+              DeleteCond {
+                fence: cond.fence.clone(),
+                match_cond: DeleteMatch::IfVersion(0),
+              },
+            )
+            .await?;
         }
         return Ok(false);
       }
-      if let Some(want_ver) = expected_version
+      if let DeleteMatch::IfVersion(want_ver) = cond.match_cond
         && existing.loc.version != want_ver
       {
+        if cond.fence.is_some() {
+          let _ = meta
+            .delete(
+              &ekey,
+              DeleteCond {
+                fence: cond.fence.clone(),
+                match_cond: DeleteMatch::IfVersion(0),
+              },
+            )
+            .await?;
+        }
         return Err(PoolErr::VersionConflict {
           expected: want_ver,
           actual: existing.loc.version,
@@ -77,12 +125,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       .encode();
 
-      let _key_guard = key_locks.acquire(key.as_str()).await;
+      let key_slot = key_locks.slot(key.as_str());
+      let _key_guard = key_slot.lock().await;
       match meta
         .put(
           &ekey,
           &encoded,
-          PutCond::if_version(meta_ver).with_codec(CodecKind::Raw),
+          PutCond {
+            fence: cond.fence.clone(),
+            match_cond: PutMatch::IfVersion(meta_ver),
+            codec: CodecKind::Raw,
+            high_entropy_hint: false,
+            stream_class: Default::default(),
+          },
         )
         .await
       {
@@ -105,15 +160,25 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
               })
               .await?;
           }
-          let _ = meta.delete_if_version(&ekey, tomb_meta.version).await?;
-          let _ = meta.delete(&obj_list_key(key, &existing.loc)?).await;
+          let _ = meta
+            .delete(
+              &ekey,
+              DeleteCond {
+                fence: cond.fence.clone(),
+                match_cond: DeleteMatch::IfVersion(tomb_meta.version),
+              },
+            )
+            .await?;
+          let _ = meta
+            .delete(&obj_list_key(key, &existing.loc)?, DeleteCond::any())
+            .await;
           drop(_key_guard);
           self.flush_aux_if_dirty().await?;
           return Ok(true);
         }
         Err(ObjErr::VersionConflict { actual, .. }) => {
           drop(_key_guard);
-          if let Some(want_ver) = expected_version {
+          if let DeleteMatch::IfVersion(want_ver) = cond.match_cond {
             let logical_actual = self
               .load_latest_entry(key)
               .await
@@ -130,6 +195,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Err(err) => return Err(err.into()),
       }
     }
+  }
+
+  /// Deletes `key` (optionally guarded by exact `expected_version`).
+  pub async fn delete_ec_if_version(
+    &self,
+    key: &ObjKey,
+    expected_version: Option<u64>,
+  ) -> PoolResult<bool> {
+    let cond = match expected_version {
+      Some(ver) => DeleteCond::if_version(ver),
+      None => DeleteCond::any(),
+    };
+    self.delete_ec_with_cond(key, cond).await
   }
 
   /// Removes `key` from `meta_store`'s live object prefix.
@@ -283,7 +361,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         })
         .await?;
       for chunk in page.item_li.chunks(LIST_META_BATCH) {
-        let fetched = join_all_concurrent(
+        let fetched = join_all(
           chunk
             .iter()
             .map(|meta_item| async move { (meta_item, meta.get(&meta_item.key).await) }),
@@ -357,16 +435,44 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
     Box::pin(self.head_ec(key)).await.map_err(ObjErr::from)
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Box::pin(self.delete_ec(key)).await.map_err(ObjErr::from)
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    match Box::pin(self.delete_ec_if_version(key, Some(expected_version))).await {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    match Box::pin(self.delete_ec_with_cond(key, cond)).await {
       Ok(deleted) => Ok(deleted),
       Err(PoolErr::VersionConflict { .. }) => Ok(false),
       Err(err) => Err(ObjErr::from(err)),
     }
+  }
+
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
+    let Some((entry, raw)) = Box::pin(self.load_latest_raw_entry(key))
+      .await
+      .map_err(ObjErr::from)?
+    else {
+      return Err(ObjErr::NotFound);
+    };
+    if entry.kind != EntryKind::Live {
+      return Err(ObjErr::NotFound);
+    }
+    let meta = loc_to_meta(key.clone(), entry.loc);
+    Ok(ObjReadSession::with_locator(key.clone(), meta, raw))
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    let Some(raw) = session.locator_bytes() else {
+      return self.range_read(session.key(), range).await;
+    };
+    let entry = PersistedObjEntry::decode(raw).map_err(ObjErr::from)?;
+    if entry.kind != EntryKind::Live {
+      return Err(ObjErr::NotFound);
+    }
+    let target = self.build_read_target(entry).map_err(ObjErr::from)?;
+    Box::pin(self.range_read_pinned(session.key(), &target, range))
+      .await
+      .map_err(ObjErr::from)
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

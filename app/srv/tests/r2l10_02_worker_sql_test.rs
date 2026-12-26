@@ -237,8 +237,9 @@ mod worker_binding_tests {
   use std::rc::Rc;
 
   use anydb_mock_obj::MemObjStore;
+  use anydb_spi_type::OwnedDatum;
   use anydb_spi_worker::{
-    DbBindingSpec, FnPath, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost,
+    DbBindingSpec, FnPath, SqlHost, SqlStmt, SqlTx, WorkerBundle, WorkerErr, WorkerHost,
     WorkerQuota,
   };
   use anydb_srv::worker_host::ServerWorkerHost;
@@ -300,7 +301,7 @@ mod worker_binding_tests {
       let _ = ro_tx.rollback().await;
 
       let cnt = rw.query_all(&SqlStmt::new("SELECT count(*) FROM t")).await?;
-      assert_eq!(cnt.row_li, vec![vec![SqlVal::I64(0)]]);
+      assert_eq!(cnt.row_li, vec![vec![OwnedDatum::Int8(0)]]);
 
       let typed = rw
         .query_all(&SqlStmt::new(
@@ -310,10 +311,10 @@ mod worker_binding_tests {
       assert_eq!(
         typed.row_li,
         vec![vec![
-          SqlVal::Text(Box::from("42")),
-          SqlVal::I64(42),
-          SqlVal::Text(Box::from("1.5")),
-          SqlVal::F64(1.5),
+          OwnedDatum::Text(Box::from("42")),
+          OwnedDatum::Int8(42),
+          OwnedDatum::Text(Box::from("1.5")),
+          OwnedDatum::Float8(1.5),
         ]]
       );
       Ok(())

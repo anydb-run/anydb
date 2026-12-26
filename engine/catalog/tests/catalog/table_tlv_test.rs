@@ -1,17 +1,13 @@
 //! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
-  ColId, DatabaseId, Error as BaseError, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, Error, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
-  OBJ_HEADER_LEN, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result, SchemaState,
-  TableExt, TableExtList, TableMeta,
+  OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result,
+  SchemaState, TableExt, TableExtList, TableMeta,
 };
-
-/// The one canonical body layout byte.
-const FORMAT: u8 = 3;
 
 type TestResult = Result<()>;
 
@@ -67,7 +63,7 @@ fn all_ext() -> TableExtList {
 fn canonical_body_round_trips_without_a_trailer() -> TestResult {
   let meta = table_meta();
   let raw = meta.encode_with_ext(21, &TableExtList::default())?;
-  assert_eq!(raw[OBJ_HEADER_LEN], FORMAT);
+  assert_eq!(ObjHeader::decode(&raw)?.catalog_epoch, 21);
   assert_eq!(TableMeta::decode(&raw)?, meta);
   let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
@@ -102,58 +98,39 @@ fn dialect_extensions_round_trip_losslessly() -> TestResult {
 }
 
 #[test]
-fn extension_trailer_never_widens_the_fixed_body() -> TestResult {
+fn extension_trailer_round_trips_alongside_fixed_header() -> TestResult {
   let meta = table_meta();
   let plain = meta.encode(21)?;
   let extended = meta.encode_with_ext(21, &all_ext())?;
   assert!(extended.len() > plain.len());
-  assert_eq!(plain[..], extended[..plain.len()]);
-  Ok(())
-}
-
-#[test]
-fn unknown_tlv_record_is_skipped() -> TestResult {
-  let meta = table_meta();
-  let mut raw = meta.encode(21)?;
-  raw.extend_from_slice(&0x7fff_u16.to_be_bytes());
-  raw.extend_from_slice(&3_u32.to_be_bytes());
-  raw.extend_from_slice(b"new");
-  let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
+  assert_eq!(plain[..OBJ_HEADER_LEN], extended[..OBJ_HEADER_LEN]);
+  let (decoded, decoded_ext) = TableMeta::decode_with_ext(&extended)?;
   assert_eq!(decoded, meta);
-  assert!(ext_li.is_empty());
+  assert_eq!(decoded_ext, all_ext());
   Ok(())
 }
 
 #[test]
-fn truncated_tlv_record_is_rejected() -> TestResult {
+fn truncated_payload_is_rejected() -> TestResult {
   let meta = table_meta();
-  let mut raw = meta.encode(21)?;
-  raw.extend_from_slice(&1_u16.to_be_bytes());
-  raw.extend_from_slice(&64_u32.to_be_bytes());
-  raw.extend_from_slice(b"short");
+  let raw = meta.encode(21)?;
+  let truncated = &raw[..raw.len() - 1];
   assert!(matches!(
-    TableMeta::decode_with_ext(&raw),
-    Err(Error::Wire(BaseError::Codec("wire tlv truncated")))
+    TableMeta::decode_with_ext(truncated),
+    Err(Error::CorruptValue)
   ));
   assert!(matches!(
-    TableMeta::decode(&raw),
-    Err(Error::Wire(BaseError::Codec("wire tlv truncated")))
+    TableMeta::decode(truncated),
+    Err(Error::CorruptValue)
   ));
   Ok(())
 }
 
 #[test]
-fn known_record_with_a_trailing_byte_is_rejected() -> TestResult {
+fn trailing_dirty_byte_is_rejected() -> TestResult {
   let meta = table_meta();
   let mut raw = meta.encode(21)?;
-  let mut payload = Vec::new();
-  payload.extend_from_slice(&0_u32.to_be_bytes());
-  payload.extend_from_slice(&0_u32.to_be_bytes());
-  let len = u32::try_from(payload.len() + 1).expect("payload fits u32");
-  payload.push(0xff);
-  raw.extend_from_slice(&1_u16.to_be_bytes());
-  raw.extend_from_slice(&len.to_be_bytes());
-  raw.extend_from_slice(&payload);
+  raw.push(0xff);
   assert!(matches!(
     TableMeta::decode_with_ext(&raw),
     Err(Error::CorruptValue)
@@ -204,13 +181,12 @@ fn column_lifecycle_index_family_and_partition_scheme_round_trip() -> TestResult
 }
 
 #[test]
-fn unknown_format_byte_is_rejected() -> TestResult {
+fn header_only_without_body_is_rejected() -> TestResult {
   let meta = table_meta();
-  let mut raw = meta.encode(21)?;
-  raw[OBJ_HEADER_LEN] = 9;
+  let raw = meta.encode(21)?;
   assert!(matches!(
-    TableMeta::decode(&raw),
-    Err(Error::Wire(BaseError::Codec("wire version")))
+    TableMeta::decode(&raw[..OBJ_HEADER_LEN]),
+    Err(Error::CorruptValue)
   ));
   Ok(())
 }

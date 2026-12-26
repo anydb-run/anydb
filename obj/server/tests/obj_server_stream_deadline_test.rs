@@ -7,8 +7,8 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{ObjRpcServer, PeerObjClient, SVC_OBJ};
 use anydb_spi_obj::{
-  ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
-  StreamGetReq, StreamPutInit,
+  ChecksumAlg, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local};
@@ -245,12 +245,8 @@ async fn streaming_client_times_out_on_stalled_server_and_invalidates_conn() {
       self.inner.head(key).await
     }
 
-    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-      self.inner.delete(key).await
-    }
-
-    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-      self.inner.delete_if_version(key, expected_version).await
+    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+      self.inner.delete(key, cond).await
     }
 
     async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {

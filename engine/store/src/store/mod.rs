@@ -16,14 +16,14 @@ use std::borrow::Cow;
 use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, IndexState, TableMeta};
 use anydb_index::{Handle, IndexSpec, compile_expr, index_range};
-use anydb_tuple::RowKeyAad;
+use anydb_tuple::{RowKeyAad, RowSchema};
 use smallvec::SmallVec;
 
 use crate::{
   datum::{
-    DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row_projected,
-    decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup,
-    decode_row_with_xmin, parse_prepared_row,
+    DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, build_row_schema,
+    decode_row_projected, decode_row_projected_with_xmin, decode_row_sparse,
+    decode_row_with_lookup, decode_row_with_xmin, parse_prepared_row,
   },
   error::{Error, Result},
   scope::{row_prefix, row_range},
@@ -46,6 +46,7 @@ pub struct TableStore {
   cached_row_prefix: SmallVec<[u8; 24]>,
   cached_row_upper: Option<SmallVec<[u8; 24]>>,
   col_slot_by_id: Vec<Option<usize>>,
+  row_schema: RowSchema,
   /// Positions in `meta.index_li` whose index takes part in DML.
   maintain_pos_li: Vec<usize>,
   /// Union of the columns maintained indexes read for a full entry.
@@ -115,6 +116,7 @@ impl TableStore {
         }
       }
     }
+    let row_schema = build_row_schema(&meta)?;
     Ok(Self {
       meta,
       handle_col,
@@ -123,6 +125,7 @@ impl TableStore {
       cached_row_prefix,
       cached_row_upper,
       col_slot_by_id,
+      row_schema,
       maintain_pos_li,
       maintain_projection,
     })
@@ -132,6 +135,12 @@ impl TableStore {
   #[inline]
   pub const fn meta(&self) -> &TableMeta {
     &self.meta
+  }
+
+  /// Precompiled schema layout enabling O(1) dense row encoding and reading.
+  #[inline]
+  pub const fn row_schema(&self) -> &RowSchema {
+    &self.row_schema
   }
 
   /// Rejects a write the tier policy does not admit.
@@ -213,6 +222,7 @@ impl TableStore {
     RowDecodeCtx {
       meta: &self.meta,
       col_slot_by_id: &self.col_slot_by_id,
+      row_schema: Some(&self.row_schema),
     }
   }
 

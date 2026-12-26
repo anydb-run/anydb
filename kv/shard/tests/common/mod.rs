@@ -21,7 +21,8 @@ use anydb_spi_cluster::{
   ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, ProposalTicket, Slot, ValueKey,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, NodeId};
 use hio::{
@@ -110,6 +111,35 @@ impl FaultObjStore {
   }
 }
 
+impl ObjStreamStore for FaultObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    let act = *self.put_fault.borrow();
+    match act {
+      Some(FaultAction::FailOnce) => {
+        *self.put_fault.borrow_mut() = None;
+        return Err(ObjErr::Backend("injected put failure".into()));
+      }
+      Some(FaultAction::HangForever) => {
+        PendingForever.await;
+      }
+      None => {}
+    }
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for FaultObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     let act = *self.put_fault.borrow();
@@ -138,12 +168,8 @@ impl ObjStore for FaultObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

@@ -42,7 +42,11 @@ use crate::{
 #[cfg(feature = "role-obj")]
 mod ec_pool;
 #[cfg(feature = "role-obj")]
+mod heal;
+#[cfg(feature = "role-obj")]
 pub use ec_pool::{EcPoolLayout, decode_ec_pool_layout};
+#[cfg(feature = "role-obj")]
+pub use heal::{ObjHealLoopCfg, spawn_ec_heal_loop_with_cfg};
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -423,6 +427,7 @@ pub async fn boot_node_obj_with_cache(
               }
             };
           pool_handle.set_pool(LocalObjTarget::Pool(pool.clone()));
+          handles.push(heal::spawn_ec_heal_loop(pool.clone(), stop)?);
           return Ok((Some(NodeObjStore::Pool(pool)), handles));
         }
 

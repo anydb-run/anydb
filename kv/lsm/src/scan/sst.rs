@@ -3,6 +3,7 @@
 use core::{
   array,
   cell::OnceCell,
+  cmp::Ordering,
   future::{Future, poll_fn},
   pin::Pin,
   task::{Context, Poll},
@@ -14,7 +15,7 @@ use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
 
 use super::{
-  DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult, StreamHeapItem,
+  DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult,
   coalesce::{
     COALESCE_LOOKAHEAD_BLOCKS, DataWindowReq, fetch_coalesced_data_window, fetch_coalesced_meta,
   },
@@ -22,7 +23,7 @@ use super::{
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::sst_obj_key,
+  keys::{compare_domain_keys, domain_max, domain_min, sst_obj_key},
   read::{BlockSlice, decode_filter_slice, decode_index_slice},
 };
 
@@ -55,6 +56,7 @@ enum SstCursorState<C: BlockCache> {
 
 #[derive(Clone, Copy)]
 pub(super) struct StreamQuery<'a> {
+  pub(super) domain: FilterKeyDomain,
   pub(super) start: &'a [u8],
   pub(super) end: &'a [u8],
   pub(super) prefix_hint: Option<&'a [u8]>,
@@ -66,6 +68,7 @@ pub(super) struct StreamQuery<'a> {
 pub(super) struct SstStream<'a, O: ObjStore, D, C: BlockCache> {
   engine: &'a LsmEngine<O, D, C>,
   meta: &'a SstMeta,
+  domain: FilterKeyDomain,
   start: &'a [u8],
   end: &'a [u8],
   prefix_hint: Option<&'a [u8]>,
@@ -84,6 +87,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     Self {
       engine,
       meta,
+      domain: query.domain,
       start: query.start,
       end: query.end,
       prefix_hint: query.prefix_hint,
@@ -94,7 +98,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     }
   }
 
-  pub(super) fn peek_next_heap_item(&self, rank: usize, src_idx: usize) -> Option<StreamHeapItem> {
+  pub(super) fn peek_next_key(&self) -> Option<Vec<u8>> {
     let SstCursorState::Streaming {
       blocks,
       next_decode_idx,
@@ -106,21 +110,11 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       return None;
     };
     if let Some((key, _)) = cur_entries.get(*cur_pos) {
-      return Some(StreamHeapItem {
-        key: key.clone(),
-        rank,
-        src_idx,
-        reverse: self.opts.reverse,
-      });
+      return Some(key.clone());
     }
     blocks
       .get(*next_decode_idx)
-      .map(|(_, bound_key)| StreamHeapItem {
-        key: bound_key.clone(),
-        rank,
-        src_idx,
-        reverse: self.opts.reverse,
-      })
+      .map(|(_, bound_key)| bound_key.clone())
   }
 
   async fn open_stream(&mut self, obj_key_cell: &OnceCell<ObjKey>) -> LsmResult<()> {
@@ -164,13 +158,15 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       self.state = SstCursorState::Exhausted;
       return Ok(());
     }
-    let lo = self.start.max(self.meta.min_key.as_slice());
+    let lo = domain_max(self.domain, self.start, self.meta.min_key.as_slice());
     let hi = if self.end.is_empty() {
       self.meta.max_key.as_slice()
     } else {
-      self.meta.max_key.as_slice().min(self.end)
+      domain_min(self.domain, self.meta.max_key.as_slice(), self.end)
     };
-    if lo <= hi && !filter.may_have_range(lo, hi) {
+    if compare_domain_keys(self.domain, lo, hi) != Ordering::Greater
+      && !filter.may_have_range(lo, hi)
+    {
       self.state = SstCursorState::Exhausted;
       return Ok(());
     }
@@ -183,10 +179,10 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     let is_partitioned = {
       let index = decode_index_slice(&index_raw)?;
       if index.is_partitioned() {
-        collect_leaf_entries(&index, self.start, self.end, &mut part_handles)?;
+        collect_leaf_entries(self.domain, &index, self.start, self.end, &mut part_handles)?;
         true
       } else {
-        collect_leaf_entries(&index, self.start, self.end, &mut flat_blocks)?;
+        collect_leaf_entries(self.domain, &index, self.start, self.end, &mut flat_blocks)?;
         false
       }
     };
@@ -205,7 +201,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
           .remove(&idx)
           .ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST index partition")))?;
         let part_idx = decode_index_slice(&part_raw)?;
-        collect_leaf_entries(&part_idx, self.start, self.end, &mut out)?;
+        collect_leaf_entries(self.domain, &part_idx, self.start, self.end, &mut out)?;
       }
       out
     } else {
@@ -225,11 +221,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     } else {
       for (idx, (handle, prev_sep, _)) in leaf_entries.into_iter().enumerate() {
         let bound_key = if idx == 0 {
-          if self.start > self.meta.min_key.as_slice() {
-            self.start.to_vec()
-          } else {
-            self.meta.min_key.clone()
-          }
+          domain_max(self.domain, self.start, self.meta.min_key.as_slice()).to_vec()
         } else {
           prev_sep
         };
@@ -548,7 +540,13 @@ where
         };
         let entries = {
           let stream = &sst_streams[stream_idx];
-          decode_filtered_block(&block_raw, stream.start, stream.end, stream.opts.reverse)?
+          decode_filtered_block(
+            stream.domain,
+            &block_raw,
+            stream.start,
+            stream.end,
+            stream.opts.reverse,
+          )?
         };
         if !entries.is_empty() {
           if let SstCursorState::Streaming {
@@ -568,6 +566,7 @@ where
 }
 
 fn decode_filtered_block(
+  domain: FilterKeyDomain,
   block_raw: &[u8],
   start: &[u8],
   end: &[u8],
@@ -577,12 +576,18 @@ fn decode_filtered_block(
   let mut cursor = if start.is_empty() {
     block.cursor()
   } else {
-    block.seek(start)
+    block.seek_with_cmp(start, |a, b| domain.cmp_keys(a, b))
   };
   let mut out = Vec::new();
   while cursor.valid() {
     let (key, kind, val) = cursor.entry()?;
-    if !end.is_empty() && key >= end {
+    if !start.is_empty() && compare_domain_keys(domain, key, start) == Ordering::Less {
+      if !cursor.advance() {
+        break;
+      }
+      continue;
+    }
+    if !end.is_empty() && compare_domain_keys(domain, key, end) != Ordering::Less {
       break;
     }
     let val = match kind {
@@ -603,6 +608,7 @@ fn decode_filtered_block(
 type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);
 
 fn collect_leaf_entries(
+  domain: FilterKeyDomain,
   index: &SstIndexRef<'_>,
   start: &[u8],
   end: &[u8],
@@ -611,15 +617,15 @@ fn collect_leaf_entries(
   let mut cursor = if start.is_empty() {
     index.cursor()
   } else {
-    index.seek(start)
+    index.seek_with_cmp(start, |a, b| domain.cmp_keys(a, b))
   };
   let mut prev_sep = out
     .last()
     .map(|(_, _, sep)| sep.clone())
     .unwrap_or_else(|| start.to_vec());
-  let mut prev_ge_end = out
-    .last()
-    .is_some_and(|(_, _, sep)| !end.is_empty() && sep.as_slice() >= end);
+  let mut prev_ge_end = out.last().is_some_and(|(_, _, sep)| {
+    !end.is_empty() && compare_domain_keys(domain, sep.as_slice(), end) != Ordering::Less
+  });
 
   while cursor.valid() {
     if prev_ge_end {
@@ -628,7 +634,7 @@ fn collect_leaf_entries(
     let (sep_key, handle) = cursor.entry()?;
     let sep_vec = sep_key.to_vec();
     out.push((handle, prev_sep, sep_vec.clone()));
-    prev_ge_end = !end.is_empty() && sep_key >= end;
+    prev_ge_end = !end.is_empty() && compare_domain_keys(domain, sep_key, end) != Ordering::Less;
     prev_sep = sep_vec;
     if !cursor.advance() {
       break;
@@ -637,6 +643,13 @@ fn collect_leaf_entries(
   Ok(())
 }
 
-pub(crate) fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {
-  meta.max_key.as_slice() >= start && (end.is_empty() || meta.min_key.as_slice() < end)
+pub(crate) fn sst_overlaps(
+  domain: FilterKeyDomain,
+  meta: &SstMeta,
+  start: &[u8],
+  end: &[u8],
+) -> bool {
+  compare_domain_keys(domain, meta.max_key.as_slice(), start) != Ordering::Less
+    && (end.is_empty()
+      || compare_domain_keys(domain, meta.min_key.as_slice(), end) == Ordering::Less)
 }

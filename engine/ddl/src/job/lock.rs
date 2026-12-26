@@ -12,6 +12,9 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::CatalogMutation;
 use anydb_spi_kv::KvStore;
 use ihash::HashSet;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U64,
+};
 
 use super::{
   DdlQueue, JobFence, TableSlot,
@@ -20,8 +23,14 @@ use super::{
 };
 use crate::error::{Error, Result};
 
-/// Fixed byte length of one durable table lock (`owner_id(16B) + epoch(8B) + expire_ts_ms(8B)`).
-const TABLE_LOCK_LEN: usize = 32;
+/// Fixed little-endian `zerocopy` wire layout (`owner_id(16B) + epoch(8B) + expire_ts_ms(8B)`).
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct WireTableLock {
+  owner_id: [u8; 16],
+  epoch: U64,
+  expire_ts_ms: U64,
+}
 
 /// Table-level lock codec and strict-liveness specification (`SYS_DDL_JOB`).
 struct TableSpec;
@@ -39,34 +48,22 @@ impl<B: KvStore> LeaseSpec<B> for TableSpec {
   }
 
   fn decode(raw: &[u8]) -> Result<LeaseRecord> {
-    if raw.len() != TABLE_LOCK_LEN {
-      return Err(Error::InvalidJob("invalid table lock length"));
-    }
-    let (owner_raw, tail) = raw
-      .split_at_checked(16)
-      .ok_or(Error::InvalidJob("invalid table lock owner"))?;
-    let owner: [u8; 16] = owner_raw
-      .try_into()
-      .map_err(|_| Error::InvalidJob("invalid table lock owner"))?;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    if !rem.is_empty() || chunks.len() != 2 {
-      return Err(Error::InvalidJob("invalid table lock timestamps"));
-    }
+    let wire = WireTableLock::ref_from_bytes(raw)
+      .map_err(|_| Error::InvalidJob("invalid table lock length"))?;
     Ok(LeaseRecord {
-      owner_id: LeaseOwnerId::new(owner),
-      epoch: u64::from_le_bytes(chunks[0]),
-      expire_ts_ms: u64::from_le_bytes(chunks[1]),
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      epoch: wire.epoch.get(),
+      expire_ts_ms: wire.expire_ts_ms.get(),
     })
   }
 
   fn encode(record: LeaseRecord) -> Result<Vec<u8>> {
-    let mut out = [0_u8; TABLE_LOCK_LEN];
-    let (owner_dst, tail) = out.split_at_mut(16);
-    owner_dst.copy_from_slice(&record.owner_id.get());
-    let (chunks, _) = tail.as_chunks_mut::<8>();
-    chunks[0] = record.epoch.to_le_bytes();
-    chunks[1] = record.expire_ts_ms.to_le_bytes();
-    Ok(out.to_vec())
+    let wire = WireTableLock {
+      owner_id: record.owner_id.get(),
+      epoch: U64::new(record.epoch),
+      expire_ts_ms: U64::new(record.expire_ts_ms),
+    };
+    Ok(wire.as_bytes().to_vec())
   }
 }
 

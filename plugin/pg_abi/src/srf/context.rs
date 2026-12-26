@@ -5,7 +5,8 @@ use core::{
   ptr::{from_mut, null_mut},
 };
 
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_plugin::PluginSetBuf;
+use anydb_spi_type::{Datum, SqlType};
 
 use crate::{
   abi_type::{CallInfoFrame, FmgrInfo, FunctionCallInfoBaseData, PgDatum, PgV1Fn},
@@ -18,7 +19,7 @@ use crate::{
     desc::{PgTupleDesc, create_template_tuple_desc, tuple_desc_free},
     tuple::{PgHeapTuple, PgTuplestore, tuplestore_begin_heap},
   },
-  varlena::{owned_to_pg_datum, pg_datum_to_owned},
+  varlena::{datum_to_pg_datum, pg_datum_to_owned},
 };
 
 unsafe extern "C" {
@@ -134,17 +135,19 @@ unsafe fn take_tuplestore(rsinfo: &mut PgReturnSetInfo) -> Option<Box<PgTuplesto
   Some(store)
 }
 
-/// Drives a PostgreSQL V1 set-returning C function, collecting all yielded rows.
+/// Drives a PostgreSQL V1 set-returning C function, appending all yielded rows into `out`.
 pub fn invoke_v1_srf(
   func: PgV1Fn,
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   arg_ty_li: &[SqlType],
-  ret_ty: SqlType,
-  out_col_ty_li: &[SqlType],
+  out_spec: (SqlType, &[SqlType]),
   strict: bool,
-) -> Result<Vec<Vec<OwnedDatum>>> {
-  if strict && arg_li.iter().any(OwnedDatum::is_null) {
-    return Ok(Vec::new());
+  out: &mut PluginSetBuf,
+) -> Result<()> {
+  let (ret_ty, out_col_ty_li) = out_spec;
+  out.clear();
+  if strict && arg_li.iter().any(|datum| datum.is_null()) {
+    return Ok(());
   }
   let mut arena = CallArenaGuard::try_push()?;
   reset_pending_error();
@@ -177,12 +180,11 @@ pub fn invoke_v1_srf(
   frame.base.resultinfo = from_mut(&mut rsinfo).cast::<c_void>();
   for (idx, val) in arg_li.iter().enumerate() {
     let expected = fmgr_arg_type(arg_ty_li, idx, arg_li.len())?;
-    let (raw, isnull) = owned_to_pg_datum(val, expected)?;
+    let (raw, isnull) = datum_to_pg_datum(val, expected)?;
     frame.set_arg(idx, raw, isnull);
   }
   let _cleanup = SrfCleanupGuard::new(&mut flinfo, &mut rsinfo);
 
-  let mut row_li: Vec<Vec<OwnedDatum>> = Vec::new();
   loop {
     frame.base.isnull = false;
     rsinfo.is_done = EXPR_SINGLE_RESULT;
@@ -198,7 +200,11 @@ pub fn invoke_v1_srf(
     if rsinfo.return_mode == SFRM_MATERIALIZE {
       // SAFETY: Takes materialized rows produced by the extension's tuplestore.
       if let Some(store) = unsafe { take_tuplestore(&mut rsinfo) } {
-        row_li.extend(store.row_li);
+        for row in store.row_li {
+          out
+            .push_row_iter(row)
+            .map_err(|err| AbiError::ScriptExec(err.to_string()))?;
+        }
       }
       break;
     }
@@ -212,11 +218,15 @@ pub fn invoke_v1_srf(
       // SAFETY: The tuple was produced by `heap_form_tuple` / `HeapTupleGetDatum`
       // and is owned by this host, so its columns can move out without cloning.
       let row = unsafe { PgHeapTuple::into_col_li(tuple_ptr) };
-      row_li.push(row);
+      out
+        .push_row_iter(row)
+        .map_err(|err| AbiError::ScriptExec(err.to_string()))?;
     } else {
       // SAFETY: Scalar column value valid inside `_arena`.
       let val = unsafe { pg_datum_to_owned(raw_res, frame.base.isnull, ret_ty) }?;
-      row_li.push(vec![val]);
+      out
+        .push_row_1(val)
+        .map_err(|err| AbiError::ScriptExec(err.to_string()))?;
     }
     if flinfo.fn_extra.is_null() && rsinfo.is_done == EXPR_SINGLE_RESULT {
       break;
@@ -227,7 +237,7 @@ pub fn invoke_v1_srf(
   }
 
   arena.commit();
-  Ok(row_li)
+  Ok(())
 }
 
 /// Exported PostgreSQL `init_MultiFuncCall`.

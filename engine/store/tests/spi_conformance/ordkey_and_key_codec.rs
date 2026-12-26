@@ -343,24 +343,27 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
       ],
     ),
     (
-      "JsonbNumericArrayExt",
+      "JsonbNumericExt",
       &[
         OwnedDatum::Null,
         OwnedDatum::Jsonb(OwnedJsonb::from(vec![])),
         OwnedDatum::Jsonb(OwnedJsonb::from(vec![0])),
         OwnedDatum::Jsonb(OwnedJsonb::from(vec![0, 0xff])),
-        OwnedDatum::Numeric(OwnedDecimal::from(vec![])),
-        OwnedDatum::Numeric(OwnedDecimal::from(vec![0, 1])),
-        OwnedDatum::Array(OwnedArray::from(vec![])),
-        OwnedDatum::Array(OwnedArray::from(vec![0, 1])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0x00])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![1, 0, 0x80])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0xFE])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0xFF])),
       ],
     ),
     (
-      "UuidInetVecExt",
+      "UuidVecInetExt",
       &[
         OwnedDatum::Null,
         OwnedDatum::Uuid(UuidBytes::new([0; 16])),
         OwnedDatum::Uuid(UuidBytes::new([0xff; 16])),
+        OwnedDatum::Vector(Box::from([])),
+        OwnedDatum::Vector(Box::from([0.0_f32])),
+        OwnedDatum::Vector(Box::from([0.0_f32, 1.0_f32])),
         OwnedDatum::Inet(InetAddr::V4 {
           addr: [0; 4],
           prefix: 0,
@@ -369,10 +372,6 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
           addr: [0xff; 16],
           prefix: 128,
         }),
-        OwnedDatum::Vector(Box::from([])),
-        OwnedDatum::Vector(Box::from([-0.0_f32])),
-        OwnedDatum::Vector(Box::from([0.0_f32])),
-        OwnedDatum::Vector(Box::from([0.0_f32, f32::NAN])),
       ],
     ),
   ];
@@ -389,6 +388,38 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
       }
       prev = Some(kv_b);
     }
+  }
+
+  // Verify canonical `-0.0 == 0.0` vector normalization and explicit rejection of
+  // `Array`, malformed `Numeric`, and non-finite vector elements.
+  let mut neg_zero_mock = Vec::new();
+  let mut pos_zero_mock = Vec::new();
+  let mut neg_zero_kv = Vec::new();
+  let mut pos_zero_kv = Vec::new();
+  try_encode_key_col(&[Datum::Vector(&[-0.0_f32])], &mut neg_zero_mock)?;
+  try_encode_key_col(&[Datum::Vector(&[0.0_f32])], &mut pos_zero_mock)?;
+  try_encode_spi_key_col(&[Datum::Vector(&[-0.0_f32])], &mut neg_zero_kv)?;
+  try_encode_spi_key_col(&[Datum::Vector(&[0.0_f32])], &mut pos_zero_kv)?;
+  assert_eq!(neg_zero_mock, pos_zero_mock);
+  assert_eq!(neg_zero_kv, pos_zero_kv);
+  assert_eq!(neg_zero_mock, neg_zero_kv);
+
+  for unsupported in [
+    OwnedDatum::Array(OwnedArray::from(vec![])),
+    OwnedDatum::Array(OwnedArray::from(vec![0, 1])),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![])),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![0, 1])),
+    OwnedDatum::Vector(Box::from([0.0_f32, f32::NAN])),
+    OwnedDatum::Vector(Box::from([f32::INFINITY])),
+  ] {
+    assert!(matches!(
+      try_encode_key_col(&[unsupported.as_datum()], &mut Vec::new()),
+      Err(RelErr::TypeMismatch(_))
+    ));
+    assert!(matches!(
+      try_encode_spi_key_col(&[unsupported.as_datum()], &mut Vec::new()),
+      Err(RelErr::TypeMismatch(_))
+    ));
   }
 
   let composite_seq: Vec<Vec<OwnedDatum>> = vec![
@@ -416,15 +447,15 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
       OwnedDatum::Bytea(Box::from(&b""[..])),
     ],
     vec![
-      OwnedDatum::Vector(Box::from([-0.0_f32])),
-      OwnedDatum::Int4(10),
-    ],
-    vec![
       OwnedDatum::Vector(Box::from([0.0_f32])),
       OwnedDatum::Int4(-10),
     ],
     vec![
-      OwnedDatum::Vector(Box::from([0.0_f32, f32::NAN])),
+      OwnedDatum::Vector(Box::from([-0.0_f32])),
+      OwnedDatum::Int4(10),
+    ],
+    vec![
+      OwnedDatum::Vector(Box::from([0.0_f32, 1.0_f32])),
       OwnedDatum::Int4(i32::MIN),
     ],
   ];
@@ -483,11 +514,27 @@ fn rv6_07_decode_kv_key_rejects_corrupt_index_and_range_propagates_error() -> Te
     )
   );
 
+  let mut bad_fixed8 = Vec::new();
+  bad_fixed8.extend_from_slice(&[b's', 8]);
+  bad_fixed8.extend_from_slice(&77_u64.to_be_bytes());
+  bad_fixed8.extend_from_slice(&5000_u64.to_be_bytes());
+  bad_fixed8.push(b'i');
+  bad_fixed8.extend_from_slice(&2_u64.to_be_bytes());
+  bad_fixed8.push(b'k');
+  bad_fixed8.extend_from_slice(b"short");
+  assert!(
+    matches!(
+      decode_kv_key(&bad_fixed8),
+      Err(RelErr::Internal(msg)) if msg.contains("8-byte handle")
+    ),
+    "truncated fixed8 non-unique index key must fail closed"
+  );
+
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut kv_txn = kv.begin(None).await?;
-    kv_txn.put(bad_non_unique.clone(), vec![1, 2, 3])?;
-    let fence = kv.shard_fence(&bad_non_unique)?;
+    kv_txn.put(bad_fixed8.clone(), vec![1, 2, 3])?;
+    let fence = kv.shard_fence(&bad_fixed8)?;
     kv_txn.commit(&[fence], None).await?;
 
     let rel_txn = engine
@@ -508,7 +555,7 @@ fn rv6_07_decode_kv_key_rejects_corrupt_index_and_range_propagates_error() -> Te
       )
       .await;
     assert!(
-      matches!(range_res, Err(RelErr::Internal(msg)) if msg.contains("separator")),
+      matches!(range_res, Err(RelErr::Internal(msg)) if msg.contains("8-byte handle")),
       "RelIndex::range must propagate corrupt non-unique index key errors"
     );
 

@@ -1,6 +1,6 @@
 //! Pure declarative descriptors for plugins, manifests, functions, and SQL results.
 
-use core::fmt;
+use core::{fmt, slice};
 use std::borrow::Cow;
 
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
@@ -423,4 +423,213 @@ pub struct PluginSqlResult {
   pub row_li: Vec<PluginSqlRow>,
   /// Affected or returned row count.
   pub affected_row_cnt: u64,
+}
+
+/// Reusable flat row buffer for set-returning plugin functions.
+///
+/// Emitting cells directly into one caller-owned [`PluginSetBuf`] avoids
+/// per-row `Vec<OwnedDatum>` allocations across large set-returning calls.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PluginSetBuf {
+  /// Row-major cell backing storage holding `row_cnt * col_cnt` datums.
+  pub cell_li: Vec<OwnedDatum>,
+  /// Scratch staging row cleared and filled by streaming emitters before commit.
+  pub row_scratch: Vec<OwnedDatum>,
+  /// Fixed column width per row (`0` until the first row or [`Self::reset_cols`] sets it).
+  pub col_cnt: usize,
+  /// Number of materialized rows currently held in [`Self::cell_li`].
+  pub row_cnt: usize,
+}
+
+impl PluginSetBuf {
+  /// Allocates an empty set buffer without pre-reserved storage.
+  #[inline]
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Allocates an empty set buffer pre-sized for `row_cap` rows of width `col_cnt`.
+  #[inline]
+  #[must_use]
+  pub fn with_capacity(row_cap: usize, col_cnt: usize) -> Self {
+    Self {
+      cell_li: Vec::with_capacity(row_cap.saturating_mul(col_cnt)),
+      row_scratch: Vec::with_capacity(col_cnt),
+      col_cnt,
+      row_cnt: 0,
+    }
+  }
+
+  /// Clears all rows while retaining backing vector capacities for reuse.
+  #[inline]
+  pub fn clear(&mut self) {
+    self.cell_li.clear();
+    self.row_scratch.clear();
+    self.col_cnt = 0;
+    self.row_cnt = 0;
+  }
+
+  /// Clears all rows and pre-declares a fixed column width for incoming rows.
+  #[inline]
+  pub fn reset_cols(&mut self, col_cnt: usize) {
+    self.clear();
+    self.col_cnt = col_cnt;
+  }
+
+  /// Reserves capacity for at least `additional_rows` rows of width `col_cnt`.
+  #[inline]
+  pub fn reserve_rows(&mut self, additional_rows: usize, col_cnt: usize) {
+    if col_cnt > 0 {
+      self
+        .cell_li
+        .reserve(additional_rows.saturating_mul(col_cnt));
+    }
+  }
+
+  /// Returns `true` when zero rows have been materialized.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(&self) -> bool {
+    self.row_cnt == 0
+  }
+
+  /// Returns the number of materialized rows.
+  #[inline]
+  #[must_use]
+  pub const fn row_cnt(&self) -> usize {
+    self.row_cnt
+  }
+
+  /// Returns the column width of materialized rows (`0` when unset).
+  #[inline]
+  #[must_use]
+  pub const fn col_cnt(&self) -> usize {
+    self.col_cnt
+  }
+
+  fn ensure_width(&mut self, width: usize) -> PluginResult<()> {
+    if width == 0 {
+      return Err(PluginErr::InvalidDef(
+        "plugin set row must contain at least one column".into(),
+      ));
+    }
+    if self.row_cnt == 0 && self.col_cnt == 0 {
+      self.col_cnt = width;
+      return Ok(());
+    }
+    if self.col_cnt != width {
+      return Err(PluginErr::InvalidDef(
+        format!(
+          "plugin set row width mismatch: expected {}, got {width}",
+          self.col_cnt
+        )
+        .into(),
+      ));
+    }
+    Ok(())
+  }
+
+  /// Appends a single-column row.
+  #[inline]
+  pub fn push_row_1(&mut self, col0: OwnedDatum) -> PluginResult<()> {
+    self.ensure_width(1)?;
+    self.cell_li.push(col0);
+    self.row_cnt += 1;
+    Ok(())
+  }
+
+  /// Appends a two-column row.
+  #[inline]
+  pub fn push_row_2(&mut self, col0: OwnedDatum, col1: OwnedDatum) -> PluginResult<()> {
+    self.ensure_width(2)?;
+    self.cell_li.push(col0);
+    self.cell_li.push(col1);
+    self.row_cnt += 1;
+    Ok(())
+  }
+
+  /// Appends one row by cloning elements from `row`.
+  pub fn push_row_slice(&mut self, row: &[OwnedDatum]) -> PluginResult<()> {
+    self.ensure_width(row.len())?;
+    self.cell_li.extend_from_slice(row);
+    self.row_cnt += 1;
+    Ok(())
+  }
+
+  /// Appends one row yielded by `row` directly into flat storage.
+  pub fn push_row_iter<I>(&mut self, row: I) -> PluginResult<()>
+  where
+    I: IntoIterator<Item = OwnedDatum>,
+  {
+    let start = self.cell_li.len();
+    self.cell_li.extend(row);
+    let width = self.cell_li.len() - start;
+    if let Err(err) = self.ensure_width(width) {
+      self.cell_li.truncate(start);
+      return Err(err);
+    }
+    self.row_cnt += 1;
+    Ok(())
+  }
+
+  /// Moves the staged values in [`Self::row_scratch`] into flat storage as one row.
+  pub fn push_row_from_scratch(&mut self) -> PluginResult<()> {
+    let width = self.row_scratch.len();
+    if let Err(err) = self.ensure_width(width) {
+      self.row_scratch.clear();
+      return Err(err);
+    }
+    self.cell_li.append(&mut self.row_scratch);
+    self.row_cnt += 1;
+    Ok(())
+  }
+
+  /// Returns one borrowed row slice by zero-based index.
+  #[inline]
+  #[must_use]
+  pub fn row_at(&self, row_idx: usize) -> Option<&[OwnedDatum]> {
+    if row_idx >= self.row_cnt || self.col_cnt == 0 {
+      return None;
+    }
+    let start = row_idx.checked_mul(self.col_cnt)?;
+    let end = start.checked_add(self.col_cnt)?;
+    self.cell_li.get(start..end)
+  }
+
+  /// Iterates over all materialized rows as borrowed datum slices.
+  #[inline]
+  pub fn row_iter(&self) -> slice::ChunksExact<'_, OwnedDatum> {
+    if self.col_cnt == 0 {
+      [].chunks_exact(1)
+    } else {
+      self.cell_li.chunks_exact(self.col_cnt)
+    }
+  }
+
+  /// Converts the flat buffer into owned row vectors (used primarily by tests).
+  #[must_use]
+  pub fn into_rows(self) -> Vec<Vec<OwnedDatum>> {
+    if self.col_cnt == 0 || self.row_cnt == 0 {
+      return Vec::new();
+    }
+    let mut out = Vec::with_capacity(self.row_cnt);
+    let mut it = self.cell_li.into_iter();
+    for _ in 0..self.row_cnt {
+      let mut row = Vec::with_capacity(self.col_cnt);
+      for _ in 0..self.col_cnt {
+        if let Some(cell) = it.next() {
+          row.push(cell);
+        }
+      }
+      out.push(row);
+    }
+    out
+  }
+
+  /// Clones the flat buffer into owned row vectors (used primarily by tests).
+  #[must_use]
+  pub fn to_rows(&self) -> Vec<Vec<OwnedDatum>> {
+    self.row_iter().map(<[OwnedDatum]>::to_vec).collect()
+  }
 }

@@ -16,7 +16,8 @@ use anydb_obj_heal::{
   SwitchCommit,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, DeleteMatch, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::spawn_local;
@@ -75,18 +76,20 @@ impl ObjStore for RaceSrc {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.blind_delete_cnt.set(self.blind_delete_cnt.get() + 1);
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.cond_delete_cnt.set(self.cond_delete_cnt.get() + 1);
-    if self.pause_del_ver.replace(false) {
-      self.hit_del_ver.fire();
-      self.resume_del_ver.wait().await;
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    match cond.match_cond {
+      DeleteMatch::Any => {
+        self.blind_delete_cnt.set(self.blind_delete_cnt.get() + 1);
+      }
+      DeleteMatch::IfVersion(_) => {
+        self.cond_delete_cnt.set(self.cond_delete_cnt.get() + 1);
+        if self.pause_del_ver.replace(false) {
+          self.hit_del_ver.fire();
+          self.resume_del_ver.wait().await;
+        }
+      }
     }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

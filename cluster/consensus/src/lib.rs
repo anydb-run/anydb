@@ -14,7 +14,11 @@ mod spi;
 mod spool;
 mod store;
 
-pub use codec::{WireProposal, WireValueKey, decode_checkpoint, decode_wal_stream, encode_frame};
+pub use codec::{
+  DecodedWalStream, FrameSpec, WAL_FRAME_HEADER_LEN, WalFrameHeader, WalIdentity, WireProposal,
+  WireValueKey, decode_checkpoint, decode_checkpoint_with, decode_wal_stream,
+  decode_wal_stream_with, encode_frame, encode_wal_frame,
+};
 pub use driver::{CommittedEntry, StepOut, WitnessDriver};
 pub use error::{DriverErr, DriverResult};
 pub use hio_sync;

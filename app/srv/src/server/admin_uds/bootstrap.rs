@@ -14,7 +14,7 @@ use std::{
 use anydb_base::admin_uds::clean_node_private_key;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvErr, KvStore};
-use anydb_spi_tenant::Error as SpiError;
+use anydb_spi_tenant::TenantErr;
 use anydb_spi_type::EngineMask;
 use anydb_tenant::{Error as TenantError, TenantPlane};
 #[cfg(unix)]
@@ -142,7 +142,7 @@ pub(super) fn is_transient_tenant_err(err: &TenantError) -> bool {
               || msg.contains("missing peer")
         )
     }
-    TenantError::Spi(SpiError::Timeout) => true,
+    TenantError::Spi(TenantErr::Timeout) => true,
     _ => false,
   }
 }

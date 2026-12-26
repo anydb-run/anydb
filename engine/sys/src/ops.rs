@@ -2,6 +2,7 @@
 //! transactional outbox, and cron scheduling.
 
 use anydb_spi_rel::{RelErr, RelResult, StaticTable, TableSchema};
+pub use anydb_spi_rel::{TRIGGER_RULE_SCHEMA, TriggerRuleRecord, TriggerRuleRecordKey};
 use anydb_spi_type::IndexId;
 use rel_derive::RelTable;
 
@@ -149,53 +150,6 @@ pub struct UsagePubRow {
 
 /// Static schema constant for `usage_pub` (id 13).
 pub const USAGE_PUB_SCHEMA: TableSchema = UsagePubRow::SCHEMA;
-
-/// Authoritative `trigger_rule` static table row (id 7).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
-#[rel_table(
-  id = 7,
-  name = "trigger_rule",
-  shard_by = "tenant_id",
-  pk = "rule_id",
-  cdc = "row",
-  write_policy = "controlled_direct"
-)]
-#[rel_index(
-  id = 1,
-  name = "idx_trigger_rule_tenant_enabled",
-  cols = ["tenant_id", "enabled"]
-)]
-pub struct TriggerRuleRecord {
-  /// Rule identifier.
-  pub rule_id: u64,
-  /// Owning tenant identifier.
-  pub tenant_id: u64,
-  /// Visibility scope (`0` = self-only, `1` = subtree).
-  pub scope: u8,
-  /// Bitmask of subscribed engines.
-  pub engine_mask: u64,
-  /// Canonical source path prefix filter.
-  pub source_prefix: String,
-  /// Bitmask of matched event kinds.
-  pub event_mask: u64,
-  /// Target worker function path.
-  pub target_path: String,
-  /// Maximum causal hop depth.
-  pub max_depth: u8,
-  /// Invocation timeout in milliseconds.
-  pub timeout_ms: u32,
-  /// Maximum delivery attempts before terminal failure (must be >= 1).
-  pub max_attempts: u32,
-  /// Base exponential backoff delay in milliseconds.
-  pub base_backoff_ms: u64,
-  /// Enabled flag.
-  pub enabled: bool,
-  /// Creation timestamp (epoch ms).
-  pub created_ms: u64,
-}
-
-/// Static schema constant for `trigger_rule` (id 7).
-pub const TRIGGER_RULE_SCHEMA: TableSchema = TriggerRuleRecord::SCHEMA;
 
 /// Authoritative `trigger_error` static table row (id 8).
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]

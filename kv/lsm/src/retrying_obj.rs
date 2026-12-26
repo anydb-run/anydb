@@ -1,11 +1,12 @@
 //! Single-core `!Send`, lock-free retrying [`ObjStore`] wrapper with jittered exponential backoff
 //! and `IfAbsent` timeout idempotency verification via `head`.
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, future::Future, time::Duration};
 
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch,
-  RangeSpec,
+  DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjReadSession, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamGetReq,
+  StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_exec::{sleep, try_now_ns};
@@ -230,12 +231,20 @@ impl<O: ObjStore> ObjStore for RetryingObj<O> {
     retry_idempotent!(self, self.inner.head(key))
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    retry_idempotent!(self, self.inner.delete(key))
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    retry_idempotent!(self, self.inner.delete(key, cond.clone()))
   }
 
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    retry_idempotent!(self, self.inner.delete_if_version(key, expected_version))
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
+    retry_idempotent!(self, self.inner.open_read_session(key))
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    retry_idempotent!(self, self.inner.range_read_with_session(session, range))
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -244,5 +253,51 @@ impl<O: ObjStore> ObjStore for RetryingObj<O> {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     retry_idempotent!(self, self.inner.fence_epoch(scope, epoch))
+  }
+}
+
+impl<O: ObjStore + ObjStreamStore> ObjStreamStore for RetryingObj<O> {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    init.validate()?;
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    req.validate()?;
+    let max_attempts = self.cfg.max_attempts.max(1);
+    let delivered = Cell::new(false);
+    let mut attempt = 0_u32;
+    loop {
+      let mut cb = |chunk: Vec<u8>| {
+        delivered.set(true);
+        on_chunk(chunk)
+      };
+      match self.inner.get_stream(req.clone(), &mut cb).await {
+        Ok(total) => return Ok(total),
+        Err(err)
+          if !delivered.get() && is_retryable_obj_err(&err) && attempt + 1 < max_attempts =>
+        {
+          self.backoff_sleep(attempt).await;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    retry_idempotent!(self, self.inner.probe_direct_transfer(key, range))
   }
 }

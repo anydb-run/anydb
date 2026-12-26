@@ -213,16 +213,16 @@ fn pgp_decrypt(arg_li: &[Datum<'_>]) -> PluginResult<Vec<u8>> {
   Ok(chacha20_xor(&enc_key, &nonce, &blob[33..mac_off]))
 }
 
-pub(crate) fn fn_pgp_sym_encrypt(
+pub(crate) fn fn_pgp_sym_encrypt<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_encrypt(arg_li)?.into()))
 }
 
-pub(crate) fn fn_pgp_sym_decrypt(
+pub(crate) fn fn_pgp_sym_decrypt<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let plain = pgp_decrypt(arg_li)?;
   let text = String::from_utf8(plain).map_err(|_| {
@@ -234,9 +234,9 @@ pub(crate) fn fn_pgp_sym_decrypt(
   Ok(OwnedDatum::Text(text.into()))
 }
 
-pub(crate) fn fn_pgp_sym_decrypt_bytea(
+pub(crate) fn fn_pgp_sym_decrypt_bytea<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_decrypt(arg_li)?.into()))
 }

@@ -3,22 +3,22 @@
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{DurabilityMode, LsmEngine, LsmErr};
 use anydb_spi_kv::{CommitRes, KeyVersion, KvErr, KvResult, WriteCond, WriteOp};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use hio_exec::cold_stack;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcErr, HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   mvcc::{
-    INTENT_KEY_PREFIX, INTENT_KEY_PREFIX_END, decode_intent_key, decode_mvcc_key, decode_mvcc_val,
-    encode_intent_key, encode_mvcc_key, encode_mvcc_val_with_source, encode_txn_key,
-    encode_user_end, encode_user_prefix,
+    decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, encode_intent_key,
+    encode_mvcc_key, encode_mvcc_val_owned, encode_txn_key, encode_user_end, encode_user_prefix,
   },
   participant_codec::{
     decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
     encode_txn_record,
   },
-  store::{KeyGateMgr, cold_stack},
+  store::KeyGateMgr,
 };
 
 /// Operation stored inside a durable 2PC [`IntentRecord`].
@@ -192,27 +192,51 @@ pub(crate) async fn read_txn_raw<O: ObjStore, D: FsExtDriver>(
   decode_txn_record(&raw).map(Some)
 }
 
-async fn latest_mvcc_entry<O: ObjStore, D: FsExtDriver>(
+pub(crate) type LatestMvccEntry = (HlcTs, Option<Vec<u8>>);
+pub(crate) type IntentAndLatest = (Option<(IntentRecord, bool)>, Option<LatestMvccEntry>);
+
+pub(crate) async fn read_intent_and_latest<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   key: &[u8],
-) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
+) -> KvResult<IntentAndLatest> {
   let start = encode_user_prefix(key);
   let end = encode_user_end(key);
-  let rows = cold_stack(engine.scan(&start, &end, false, 1))
+  let rows = cold_stack(engine.scan(&start, &end, false, 2))
     .await
     .map_err(map_lsm_err)?;
-  let Some((raw_k, raw_v)) = rows.into_iter().next() else {
-    return Ok(None);
+  let mut iter = rows.into_iter();
+  let Some((k0, v0)) = iter.next() else {
+    return Ok((None, None));
   };
-  let (_, ts) =
-    decode_mvcc_key(&raw_k).ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
-  let val = decode_mvcc_val(&raw_v)
+  if decode_intent_key_slice(&k0) == Some(key) {
+    let intent = decode_intent_record_with_flag(&v0)?;
+    let latest = match iter.next() {
+      Some((k1, v1)) => {
+        let (uk, ts) = decode_mvcc_key_slice(&k1)
+          .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
+        if uk == key {
+          let val = decode_mvcc_val(&v1)
+            .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
+            .map(<[u8]>::to_vec);
+          Some((ts, val))
+        } else {
+          None
+        }
+      }
+      None => None,
+    };
+    return Ok((Some(intent), latest));
+  }
+  let (uk, ts) =
+    decode_mvcc_key_slice(&k0).ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
+  if uk != key {
+    return Ok((None, None));
+  }
+  let val = decode_mvcc_val(&v0)
     .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
     .map(<[u8]>::to_vec);
-  Ok(Some((ts, val)))
+  Ok((None, Some((ts, val))))
 }
-
-type LatestMvccEntry = (HlcTs, Option<Vec<u8>>);
 
 fn check_write_cond(cond: WriteCond, latest: Option<&LatestMvccEntry>) -> KvResult<()> {
   match cond {
@@ -286,47 +310,77 @@ pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
   if limit == 0 || (!end_key.is_empty() && start_key == end_key) {
     return Ok((Vec::new(), false));
   }
-  let start = if start_key.is_empty() {
-    INTENT_KEY_PREFIX.to_vec()
+  let mut cur_start = if start_key.is_empty() {
+    Vec::new()
   } else {
-    encode_intent_key(start_key)
+    encode_user_prefix(start_key)
   };
-  let end = if end_key.is_empty() {
-    INTENT_KEY_PREFIX_END.to_vec()
+  let mut cur_end = if end_key.is_empty() {
+    Vec::new()
   } else {
-    encode_intent_key(end_key)
+    encode_user_prefix(end_key)
   };
-  let fetch_lim = limit.saturating_add(1);
-  let rows = cold_stack(engine.scan(&start, &end, reverse, fetch_lim))
-    .await
-    .map_err(map_lsm_err)?;
-  let mut out = Vec::with_capacity(limit.min(rows.len()));
-  let mut has_more = false;
+  let mut out = Vec::with_capacity(limit.min(INTENT_SCAN_PAGE_MAX));
   let mut pk_cache: PrimaryKeyCache = HashMap::new();
-  for (raw_k, raw_v) in rows {
-    let Some(user_k) = decode_intent_key(&raw_k) else {
-      continue;
-    };
-    if user_k.as_slice() < start_key || (!end_key.is_empty() && user_k.as_slice() >= end_key) {
-      continue;
+  loop {
+    let fetch_lim = limit
+      .saturating_sub(out.len())
+      .saturating_add(1)
+      .clamp(INTENT_SCAN_PAGE_MIN, INTENT_SCAN_PAGE_MAX);
+    let rows = cold_stack(engine.scan(&cur_start, &cur_end, reverse, fetch_lim))
+      .await
+      .map_err(map_lsm_err)?;
+    let row_cnt = rows.len();
+    if row_cnt == 0 {
+      return Ok((out, false));
     }
-    if out.len() >= limit {
-      has_more = true;
-      break;
+    let mut last_raw_key = Vec::new();
+    for (raw_k, raw_v) in rows {
+      last_raw_key = raw_k;
+      let Some(user_slice) = decode_intent_key_slice(&last_raw_key) else {
+        continue;
+      };
+      if user_slice < start_key || (!end_key.is_empty() && user_slice >= end_key) {
+        continue;
+      }
+      if out.len() >= limit {
+        return Ok((out, true));
+      }
+      let user_k = user_slice.to_vec();
+      let (mut rec, pk_in_txn) = decode_intent_record_with_flag(&raw_v)?;
+      if pk_in_txn && rec.primary_key.is_empty() {
+        let cache_k = (rec.txn_id, rec.start_ts.physical_ms, rec.start_ts.logical);
+        if let Some(pk) = pk_cache.get(&cache_k) {
+          rec.primary_key.clone_from(pk);
+        } else if let Some(txn) = read_txn_raw(engine, rec.start_ts, rec.txn_id).await? {
+          pk_cache.insert(cache_k, txn.primary_key.clone());
+          rec.primary_key = txn.primary_key;
+        }
+      }
+      out.push((user_k, rec));
     }
-    let (mut rec, pk_in_txn) = decode_intent_record_with_flag(&raw_v)?;
-    if pk_in_txn && rec.primary_key.is_empty() {
-      let cache_k = (rec.txn_id, rec.start_ts.physical_ms, rec.start_ts.logical);
-      if let Some(pk) = pk_cache.get(&cache_k) {
-        rec.primary_key.clone_from(pk);
-      } else if let Some(txn) = read_txn_raw(engine, rec.start_ts, rec.txn_id).await? {
-        pk_cache.insert(cache_k, txn.primary_key.clone());
-        rec.primary_key = txn.primary_key;
+    if row_cnt < fetch_lim {
+      return Ok((out, false));
+    }
+    if reverse {
+      if last_raw_key <= cur_start {
+        return Ok((out, false));
+      }
+      cur_end = last_raw_key;
+    } else {
+      cur_start = if let Some(uk) = decode_intent_key_slice(&last_raw_key) {
+        encode_user_end(uk)
+      } else if let Some((uk, _)) = decode_mvcc_key_slice(&last_raw_key) {
+        encode_user_end(uk)
+      } else {
+        last_raw_key.push(0);
+        last_raw_key
+      };
+      if !cur_end.is_empty() && cur_start >= cur_end {
+        return Ok((out, false));
       }
     }
-    out.push((user_k, rec));
   }
-  Ok((out, has_more))
 }
 
 /// Narrows `[start_key, end_key)` to cover up to a full page bounded by `boundary_key`.
@@ -447,7 +501,11 @@ pub struct SingleCommitSpec {
 
 impl PrepareReq {
   /// Atomically commits a single-shard batch under an explicit [`KeyGateMgr`].
-  pub async fn single_commit_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+  pub async fn single_commit_with_gate<
+    O: ObjStore + ObjStreamStore,
+    D: FsExtDriver,
+    W: WallClock,
+  >(
     engine: &LsmEngine<O, D>,
     clock: &HlcClock<W>,
     start_ts: HlcTs,
@@ -473,7 +531,7 @@ impl PrepareReq {
     pre_write_check: F,
   ) -> KvResult<CommitRes>
   where
-    O: ObjStore,
+    O: ObjStore + ObjStreamStore,
     D: FsExtDriver,
     W: WallClock,
     F: FnMut(&[PrepareItem]) -> KvResult<()>,
@@ -491,7 +549,7 @@ impl PrepareReq {
     mut on_checked_item: M,
   ) -> KvResult<CommitRes>
   where
-    O: ObjStore,
+    O: ObjStore + ObjStreamStore,
     D: FsExtDriver,
     W: WallClock,
     F: FnMut(&[PrepareItem]) -> KvResult<()>,
@@ -520,12 +578,11 @@ impl PrepareReq {
     let _key_guard_li = gate.acquire_key_gate_li(engine.shard_id(), &key_li).await;
     pre_write_check(&item_li)?;
 
-    let mut wal_op_li = Vec::with_capacity(item_li.len());
     for item in &item_li {
-      if read_intent_raw_only(engine, &item.key).await?.is_some() {
+      let (intent_opt, latest) = read_intent_and_latest(engine, &item.key).await?;
+      if intent_opt.is_some() {
         return Err(KvErr::KeyLocked);
       }
-      let latest = latest_mvcc_entry(engine, &item.key).await?;
       if let Some((latest_ts, _)) = &latest
         && *latest_ts > item.conflict_ts
       {
@@ -537,9 +594,12 @@ impl PrepareReq {
         &item.op,
         latest.as_ref().and_then(|(_, v)| v.as_deref()),
       );
+    }
+    let mut wal_op_li = Vec::with_capacity(item_li.len());
+    for item in item_li {
       wal_op_li.push(WalOp::put(
         encode_mvcc_key(&item.key, commit_ts),
-        encode_mvcc_val_with_source(&item.op, item.txn_source),
+        encode_mvcc_val_owned(item.op, item.txn_source),
       ));
     }
     engine
@@ -554,7 +614,11 @@ impl PrepareReq {
 ///
 /// Idempotent across retries and restarts; merges `req.start_ts` into `clock` and returns a
 /// strictly larger observed timestamp.
-pub async fn participant_prepare_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+pub async fn participant_prepare_with_gate<
+  O: ObjStore + ObjStreamStore,
+  D: FsExtDriver,
+  W: WallClock,
+>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
   req: PrepareReq,
@@ -573,7 +637,7 @@ pub async fn participant_prepare_with_guard<O, D, W, F>(
   pre_write_check: F,
 ) -> KvResult<HlcTs>
 where
-  O: ObjStore,
+  O: ObjStore + ObjStreamStore,
   D: FsExtDriver,
   W: WallClock,
   F: FnMut(&[PrepareItem]) -> KvResult<()>,
@@ -589,7 +653,7 @@ async fn participant_prepare_inner<O, D, W, F>(
   mut pre_write_check: F,
 ) -> KvResult<HlcTs>
 where
-  O: ObjStore,
+  O: ObjStore + ObjStreamStore,
   D: FsExtDriver,
   W: WallClock,
   F: FnMut(&[PrepareItem]) -> KvResult<()>,
@@ -643,12 +707,12 @@ where
   let mut wal_op_li = Vec::with_capacity(req.item_li.len() + 1);
   let expire_ms = observed_ts.physical_ms.saturating_add(req.lock_ttl_ms);
   for item in &req.item_li {
-    if let Some((intent, _)) = read_intent_raw_only(engine, &item.key).await?
+    let (intent_opt, latest) = read_intent_and_latest(engine, &item.key).await?;
+    if let Some((intent, _)) = intent_opt
       && (intent.txn_id != req.txn_id || intent.start_ts != req.start_ts)
     {
       return Err(KvErr::KeyLocked);
     }
-    let latest = latest_mvcc_entry(engine, &item.key).await?;
     if let Some((latest_ts, _)) = &latest
       && *latest_ts > item.conflict_ts
     {

@@ -13,7 +13,7 @@ use ordkey::next_key;
 use super::KvAdminPlane;
 use crate::{
   error::{Error, Result},
-  key::{ALLOC_PRINCIPAL, PRINCIPAL_USER, decode_rel_row, parse_rel_row_key, schema_to_table_meta},
+  key::{ALLOC_PRINCIPAL, PRINCIPAL_USER, decode_rel_row, parse_rel_row_key},
   model::{AccountFrozen, AdminIdentity, Page},
   spi::FrozenAdminSpi,
 };
@@ -36,7 +36,7 @@ fn check_login(login: &str) -> Result<()> {
 type PrincipalIndexKey = (KvRelTable, ShardKey, Vec<u8>);
 
 fn principal_name_index_key(org_id: u64, login: &str) -> Result<PrincipalIndexKey> {
-  let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+  let tbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
   let shard = ShardKey::from_u64(org_id);
   let idx_key = tbl
     .index_key(
@@ -170,7 +170,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       return Ok(Vec::new());
     }
 
-    let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+    let tbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
     let (mut cursor, end) = if identity.is_platform_admin() {
       match org_filter {
         Some(org_id) => {
@@ -368,7 +368,7 @@ impl<B: KvStore + Clone + 'static> FrozenAdminSpi for KvAdminPlane<B> {
   ) -> Result<Page<AccountFrozen>> {
     identity.require_viewer()?;
     let limit = Self::page_limit(limit);
-    let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+    let tbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
     let (base_start, end) = if identity.is_platform_admin() {
       (b"s".to_vec(), b"t".to_vec())
     } else {

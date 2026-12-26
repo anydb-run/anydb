@@ -7,7 +7,7 @@ use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_spi_plugin::{
   PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
-  PluginVolatility,
+  PluginSetBuf, PluginVolatility,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_srv::app::{PgModule, ServerApp};
@@ -32,11 +32,11 @@ impl PgPlugin for HelloPlugin {
     FUNCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     if name == "hello_ext" {
       return greet(arg_li, host);
@@ -44,17 +44,18 @@ impl PgPlugin for HelloPlugin {
     Ok(OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    Ok(())
   }
 }
 
-fn greet(arg_li: &[Datum<'_>], _ctx: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn greet<H: PluginHost + ?Sized>(arg_li: &[Datum<'_>], _ctx: &mut H) -> PluginResult<OwnedDatum> {
   let who = match arg_li.first() {
     Some(Datum::Text(text)) => *text,
     _ => "world",
@@ -83,11 +84,11 @@ impl PgPlugin for TickPlugin {
     FUNCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     if name == "tick_ext" {
       let value = self.next.get() + 1;
@@ -97,13 +98,14 @@ impl PgPlugin for TickPlugin {
     Ok(OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    Ok(())
   }
 }
 

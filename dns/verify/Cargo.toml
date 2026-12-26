@@ -38,10 +38,12 @@ anydb_store.workspace = true
 hio_dns.workspace = true
 hio_net.workspace = true
 hio_trait.workspace = true
-icode.workspace = true
-ihash.workspace = true
 mail_auth_core.workspace = true
 ordkey.workspace = true
+pg_bytea.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_nt.workspace = true
+sonic-rs.workspace = true
 v6pool.workspace = true
 
 [dev-dependencies]

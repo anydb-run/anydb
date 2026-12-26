@@ -10,10 +10,7 @@ use anydb_catalog::{
   ReplicaIdentity, Result, TableMeta,
 };
 
-/// The one canonical body layout byte.
-const FORMAT: u8 = 3;
-
-/// Constraint OID chosen so its big-endian bytes occur once in the value.
+/// Constraint OID chosen so its four little-endian bytes are distinct inside `icode`.
 const CONSTRAINT_OID: u32 = 0x6A5B_3C1D;
 
 fn meta() -> TableMeta {
@@ -63,11 +60,10 @@ fn version_decode_rejects_a_truncated_header() -> Result<()> {
 }
 
 #[test]
-fn version_decode_rejects_a_foreign_format_byte() -> Result<()> {
-  let mut raw = meta().encode(0)?;
-  raw[OBJ_HEADER_LEN] = FORMAT.wrapping_add(1);
+fn version_decode_rejects_empty_body() -> Result<()> {
+  let raw = meta().encode(0)?;
   assert!(matches!(
-    TableMeta::decode_version(&raw),
+    TableMeta::decode_version(&raw[..OBJ_HEADER_LEN]),
     Err(Error::CorruptValue)
   ));
   Ok(())
@@ -86,7 +82,7 @@ fn version_decode_skips_a_corrupt_body() -> Result<()> {
 #[test]
 fn constraint_decode_rejects_a_zero_oid() -> Result<()> {
   let mut raw = meta().encode(0)?;
-  let needle = CONSTRAINT_OID.to_be_bytes();
+  let needle = CONSTRAINT_OID.to_le_bytes();
   let offset = raw
     .windows(needle.len())
     .position(|window| window == needle)

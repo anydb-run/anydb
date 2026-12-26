@@ -41,8 +41,8 @@ pgcrypto = [
 ]
 uuid_ossp = ["dep:getrandom", "dep:uuid"]
 citext = ["dep:ihash"]
-unaccent = ["dep:ihash"]
-fuzzystrmatch = ["dep:ihash", "dep:myers_dist"]
+unaccent = ["dep:ihash", "dep:unaccent_rule"]
+fuzzystrmatch = ["dep:ihash", "dep:myers_dist", "dep:phonetic_code"]
 pgvector = ["dep:anydb_tuple"]
 hstore = ["dep:ihash"]
 pgext = ["dep:anydb_int", "dep:ihash"]
@@ -59,8 +59,10 @@ hmac = { workspace = true, optional = true }
 ihash = { workspace = true, optional = true }
 myers_dist = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
+phonetic_code = { workspace = true, optional = true }
 pwhash = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+unaccent_rule = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 zmij = { workspace = true, optional = true }
 

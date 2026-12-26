@@ -1,5 +1,6 @@
 //! Regression tests for OS5_27 tail metadata partial eviction coalescing and bounded pagination.
 
+use core::future::Future;
 use std::{
   cell::{Cell, RefCell},
   env,
@@ -19,8 +20,8 @@ use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, wal_key_str};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{BlockCache, BlockKey, BlockKind};
 use anydb_spi_obj::{
-  ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  DeleteCond, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio::PlatDriver;
@@ -46,6 +47,24 @@ impl CountingTailObj {
   }
 }
 
+impl ObjStreamStore for CountingTailObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for CountingTailObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.inner.put(key, data, cond).await
@@ -66,12 +85,8 @@ impl ObjStore for CountingTailObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

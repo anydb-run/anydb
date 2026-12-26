@@ -12,7 +12,7 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::WalRepStore;
 use anydb_spi_obj::{
-  ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec,
+  DeleteCond, ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec,
   StreamGetReq,
 };
 use common::{
@@ -35,7 +35,7 @@ async fn run_gate_op(
     1 => stream_put_bytes(&wal, key, PutCond::overwrite(), payload)
       .await
       .map(|_| ()),
-    _ => wal.delete(&key).await.map(|_| ()),
+    _ => wal.delete(&key, DeleteCond::any()).await.map(|_| ()),
   }
 }
 
@@ -57,12 +57,15 @@ async fn if191_single_committed_tombstone_write_fail_never_reports_absent() {
   assert!(w_del.set_online("r2", false));
 
   let kd = key.clone();
-  let t_del = spawn_local(async move { w_del.delete(&kd).await });
+  let t_del = spawn_local(async move { w_del.delete(&kd, DeleteCond::any()).await });
   commit_gate.wait_entered().await;
   h_del.fail_slot_put_on_rep.set(Some(1));
   commit_gate.open();
   let del_err = t_del.await.unwrap().unwrap_err();
-  assert!(matches!(del_err, ObjErr::Backend(_)), "got {del_err:?}");
+  assert!(
+    matches!(del_err, ObjErr::QuorumUnavailable(_)),
+    "got {del_err:?}"
+  );
 
   // Reader sees (r0=tombstone, r2=live) first, and writes fail on r1 & r2.
   let h_read = WriterHooks::none();
@@ -92,9 +95,15 @@ async fn if191_single_committed_tombstone_write_fail_never_reports_absent() {
     .list_page(&ListPageReq::prefix("if191/", 10))
     .await
     .unwrap_err();
-  assert!(matches!(list_err, ObjErr::Backend(_)), "got {list_err:?}");
-  let del2_err = w_read.delete(&key).await.unwrap_err();
-  assert!(matches!(del2_err, ObjErr::Backend(_)), "got {del2_err:?}");
+  assert!(
+    matches!(list_err, ObjErr::QuorumUnavailable(_)),
+    "got {list_err:?}"
+  );
+  let del2_err = w_read.delete(&key, DeleteCond::any()).await.unwrap_err();
+  assert!(
+    matches!(del2_err, ObjErr::QuorumUnavailable(_)),
+    "got {del2_err:?}"
+  );
 
   // Unblock writes and finish tombstone repair to quorum.
   h_read.fail_put_mask.set(0);
@@ -165,7 +174,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     .await
     .unwrap_err();
   let elapsed1 = t0.elapsed();
-  assert!(matches!(err1, ObjErr::Backend(_)), "got {err1:?}");
+  assert!(
+    matches!(err1, ObjErr::UnresolvedPrepare(_)) && err1.is_transient_conflict(),
+    "got {err1:?}"
+  );
   assert!(
     elapsed1 < Duration::from_millis(180),
     "elapsed={elapsed1:?}"
@@ -210,7 +222,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
     h_p2.fail_slot_put_on_rep.set(Some(1));
     gate2.open();
     let p2_err = t_p2.await.unwrap().unwrap_err();
-    assert!(matches!(p2_err, ObjErr::Backend(_)), "got {p2_err:?}");
+    assert!(
+      matches!(p2_err, ObjErr::QuorumUnavailable(_)),
+      "got {p2_err:?}"
+    );
 
     let h_late = WriterHooks::none();
     h_late
@@ -236,7 +251,10 @@ async fn if192_unresolved_prepare_bounded_100ms_and_slow_replica_recovery() {
         "got {res:?}"
       );
     } else {
-      assert!(matches!(res, Err(ObjErr::Backend(_))), "got {res:?}");
+      assert!(
+        matches!(res, Err(ObjErr::UnresolvedPrepare(_))),
+        "got {res:?}"
+      );
       h_late.meta_get_delay_on_rep.set(None);
     }
     let got = w_late.get(&k2).await.unwrap();

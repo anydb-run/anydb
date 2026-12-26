@@ -74,6 +74,40 @@ impl TriggerCtx {
   }
 }
 
+/// Zero-copy borrowed view of an event payload before rule matching and envelope staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventInputRef<'a> {
+  /// Originating engine.
+  pub engine_id: EngineId,
+  /// Canonical path such as `mail/example.com/info#receive`.
+  pub source_path: &'a str,
+  /// Short event kind such as `receive`, `send`, `bounce`.
+  pub event_kind: &'a str,
+  /// Raw payload bytes.
+  pub payload: &'a [u8],
+}
+
+impl<'a> EventInputRef<'a> {
+  /// Allocates an owned [`EventInput`] from this borrowed view.
+  #[inline]
+  #[must_use]
+  pub fn to_owned(&self) -> EventInput {
+    EventInput {
+      engine_id: self.engine_id,
+      source_path: self.source_path.to_owned(),
+      event_kind: self.event_kind.to_owned(),
+      payload: self.payload.to_vec(),
+    }
+  }
+
+  /// Returns `true` when this event matches `pattern`.
+  #[inline]
+  #[must_use]
+  pub fn matches_pattern(&self, pattern: &str) -> bool {
+    match_event_pattern(pattern, self.source_path, self.event_kind)
+  }
+}
+
 /// Event payload before rule matching and envelope construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventInput {
@@ -85,6 +119,34 @@ pub struct EventInput {
   pub event_kind: String,
   /// Raw payload bytes, truncated by the emitter when over the inline limit.
   pub payload: Vec<u8>,
+}
+
+impl EventInput {
+  /// Borrows this event payload without cloning.
+  #[inline]
+  #[must_use]
+  pub fn as_ref(&self) -> EventInputRef<'_> {
+    EventInputRef {
+      engine_id: self.engine_id,
+      source_path: &self.source_path,
+      event_kind: &self.event_kind,
+      payload: &self.payload,
+    }
+  }
+}
+
+impl<'a> From<&'a EventInput> for EventInputRef<'a> {
+  #[inline]
+  fn from(value: &'a EventInput) -> Self {
+    value.as_ref()
+  }
+}
+
+impl From<EventInputRef<'_>> for EventInput {
+  #[inline]
+  fn from(value: EventInputRef<'_>) -> Self {
+    value.to_owned()
+  }
 }
 
 /// Committed event envelope delivered to the worker runtime.

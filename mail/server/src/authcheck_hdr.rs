@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 
 use ihash::{HashSet as IHashSet, HashSetExt as _};
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   authcheck::MAX_DKIM_SIG_EVALS,
-  util::{HeaderSlice, header_value_str, split_header_lines, split_mailbox},
+  util::{HeaderSlice, header_value_str, split_header_lines},
 };
 
 pub(crate) enum FromHeaderEval {
@@ -268,7 +269,7 @@ pub(crate) fn extract_mailbox_addresses(val: &str) -> Vec<String> {
     } else {
       trimmed
     };
-    if let Ok(Some((local, dom))) = split_mailbox(candidate) {
+    if let Some((local, dom)) = split_mailbox_norm(candidate) {
       out.push(format!("{local}@{dom}"));
     }
   }

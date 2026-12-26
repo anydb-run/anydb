@@ -9,8 +9,8 @@ use core::{
 use std::rc::Rc;
 
 use anydb_spi_tenant::{
-  CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error as SpiError,
-  ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, sys_table_id,
+  CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq,
+  ProvisionRes, RetireReq, TenantErr, TenantResult, sys_table_id,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{
@@ -37,23 +37,23 @@ impl EngineAdapterSpi for PagingProbeAdapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     <HookEngineAdapter as EngineAdapterSpi>::validate_resource_name(name)
   }
 
-  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(raw: &[u8]) -> TenantResult<Vec<u8>> {
     Ok(raw.to_vec())
   }
 
-  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, raw: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, raw.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     self.inner.provision(req).await
   }
 
-  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, req: &RetireReq) -> TenantResult<()> {
     if self.first_retire_scanned_rows.get().is_none() {
       self
         .first_retire_scanned_rows
@@ -113,7 +113,7 @@ fn if110_recover_resources_paginates_exclusively_with_bounded_queue() {
           )
           .await
           .expect_err("leave pending resource");
-        assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+        assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
         expected_pending_cnt += 1;
       } else {
         let _ = plane
@@ -199,23 +199,23 @@ impl EngineAdapterSpi for CancelProbeAdapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     <HookEngineAdapter as EngineAdapterSpi>::validate_resource_name(name)
   }
 
-  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(raw: &[u8]) -> TenantResult<Vec<u8>> {
     Ok(raw.to_vec())
   }
 
-  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, raw: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, raw.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     self.inner.provision(req).await
   }
 
-  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, req: &RetireReq) -> TenantResult<()> {
     if self.suspend_next_retire.replace(false) {
       self.retire_suspended.set(true);
       pending::<()>().await;
@@ -270,7 +270,7 @@ fn if110_recover_resources_stops_on_abort_or_handoff_and_resumes_idempotently() 
           )
           .await
           .expect_err("leave pending resource");
-        assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+        assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
         pending_cnt += 1;
       } else {
         let _ = plane
@@ -302,7 +302,7 @@ fn if110_recover_resources_stops_on_abort_or_handoff_and_resumes_idempotently() 
       .recover_resources_with_abort(&hub, tid, &pre_tok)
       .await
       .expect_err("pre-aborted token must cancel");
-    assert!(matches!(err_pre, Error::Spi(SpiError::Cancelled)));
+    assert!(matches!(err_pre, Error::Spi(TenantErr::Cancelled)));
     assert_eq!(kv.state.resource_scan_cnt.get(), 0);
     assert_eq!(inner.retire_calls(), pre_retires);
 
@@ -322,7 +322,7 @@ fn if110_recover_resources_stops_on_abort_or_handoff_and_resumes_idempotently() 
       })
       .await
       .expect_err("handoff predicate must stop recovery");
-    assert!(matches!(err_handoff, Error::Spi(SpiError::Cancelled)));
+    assert!(matches!(err_handoff, Error::Spi(TenantErr::Cancelled)));
     assert_eq!(inner.retire_calls() - base_retires, 1);
     assert!(kv.state.resource_scan_cnt.get() <= 1);
 
@@ -337,7 +337,7 @@ fn if110_recover_resources_stops_on_abort_or_handoff_and_resumes_idempotently() 
 
     live_abort.abort();
     let err_live = fut.await.expect_err("in-flight abort must cancel");
-    assert!(matches!(err_live, Error::Spi(SpiError::Cancelled)));
+    assert!(matches!(err_live, Error::Spi(TenantErr::Cancelled)));
 
     // 4. Subsequent shard owner resumes cleanly, cleans remaining (pending_cnt - 1) items,
     // preserves all active resources, and is idempotent on replay.
@@ -402,7 +402,7 @@ fn resources_of_and_get_resource_exclude_retired_and_unfinished_across_pages() {
           )
           .await
           .expect_err("leave pending");
-        assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+        assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
         let pending = plane
           .pending_retire_resources_of(tid)
           .await
@@ -441,7 +441,7 @@ fn resources_of_and_get_resource_exclude_retired_and_unfinished_across_pages() {
             .retire_resource(&hub, &sess, rec.resource_id, false)
             .await
             .expect_err("leave retiring");
-          assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+          assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
           retiring_id = Some(rec.resource_id);
         } else {
           active_ids.push(rec.resource_id);

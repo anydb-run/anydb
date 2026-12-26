@@ -11,7 +11,7 @@ use anydb_plugin_core::{
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost,
-  PluginManifest, PluginResult, PluginScope,
+  PluginManifest, PluginResult, PluginScope, PluginSetBuf, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -48,7 +48,7 @@ impl DepPlugin {
   }
 }
 
-fn fn_add(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_add<H: PluginHost + ?Sized>(arg_li: &[Datum<'_>], _host: &mut H) -> PluginResult<OwnedDatum> {
   match arg_li {
     [Datum::Int4(a), Datum::Int4(b)] => Ok(OwnedDatum::Int4(a + b)),
     _ => Ok(OwnedDatum::Null),
@@ -64,11 +64,11 @@ impl PgPlugin for BasePlugin {
     BASE_FUNC_LI
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     if name.eq_ignore_ascii_case("base_add") {
       return fn_add(arg_li, host);
@@ -76,12 +76,13 @@ impl PgPlugin for BasePlugin {
     Err(PluginErr::NotFound(name.into()))
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -91,21 +92,22 @@ impl PgPlugin for DepPlugin {
     &self.manifest
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     Err(PluginErr::NotFound(name.into()))
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -167,7 +169,7 @@ fn local_call_ctx_and_func_invoke() {
     "base_add",
     &[SqlType::Int4, SqlType::Int4],
     SqlType::Int4,
-    fn_add,
+    |arg_li, host| fn_add(arg_li, host),
   );
   let out = def
     .invoke_scalar(&[Datum::Int4(2), Datum::Int4(3)], &mut ctx)
@@ -181,8 +183,21 @@ fn local_call_ctx_and_func_invoke() {
   let mut reg = PluginRegistry::new();
   reg.register_builtin(BasePlugin::default());
   assert_eq!(
-    PluginCatalogView::manifest(&reg, "base_ext").map(|m| m.default_version.into_owned()),
+    PluginCatalogView::with_manifest(&reg, "base_ext", |m| m.default_version.as_ref().to_owned()),
     Some(String::from("1.0"))
+  );
+  reg
+    .install_builtin("base_ext", None, None, false, false)
+    .expect("install base_ext");
+  assert_eq!(
+    PluginCatalogView::with_func(&reg, "base_add", 2, |def| def.ret_ty),
+    Some(SqlType::Int4)
+  );
+  assert_eq!(
+    PluginCatalogView::with_func_typed(&reg, "base_add", &[SqlType::Int4, SqlType::Int4], |def| {
+      def.volatility
+    }),
+    Some(PluginVolatility::Immutable)
   );
 }
 

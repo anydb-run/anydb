@@ -1,20 +1,21 @@
 //! Single-job streaming execution, incremental checkpointing, SST part upload, and CAS helpers.
 
-use core::{cell::Cell, future::Future, time::Duration};
+use core::{cell::Cell, future::Future};
+use std::cell::RefCell;
 
 use anydb_kv_compact_spi::{CompactionsStore, JobExtMeta, SubcompactionCheckpoint, map_obj_err};
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
 };
 use anydb_spi_obj::{
-  CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  PutMatch, RangeSpec,
+  CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjStore, ObjStreamStore, PutCond, PutMatch, StreamPutInit,
 };
-use anydb_spi_type::Epoch;
-use hio::time::{sleep, try_now_ms, try_wall_clock_ms};
+use hio::time::{try_now_ms, try_wall_clock_ms};
 
+pub(crate) use crate::retrying_obj::{ObjRef, WorkerRetryingObj, backoff_cas_sleep};
 use crate::{
-  sst::{MergeStream, PartBuildOpts, PartOutcome, StreamCtx, resolve_input_sst_sizes, sst_obj_key},
+  sst::{MergeStream, PartBuildOpts, PartPrepare, StreamCtx, resolve_input_sst_sizes, sst_obj_key},
+  tier::TierSstReport,
   usage_acc::{
     BottommostSpaceAcc, ProdSpaceClassifier, SpaceUsageDelta, bottommost_usage_key,
     encode_bottommost_usage_report, push_or_merge_space_delta,
@@ -24,222 +25,6 @@ use crate::{
 pub(crate) const CAS_RETRY_LIMIT: u32 = 16;
 const MAX_OUT_ID_RETRY: usize = 64;
 const MARK_COMPACTED_RETRY_LIMIT: u32 = 32;
-const RETRY_MAX_ATTEMPTS: u32 = 5;
-const RETRY_BASE_MS: u64 = 2;
-const RETRY_MAX_MS: u64 = 128;
-
-pub(crate) struct ObjRef<'a, O>(pub(crate) &'a O);
-
-impl<O> Clone for ObjRef<'_, O> {
-  #[inline]
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-impl<O> Copy for ObjRef<'_, O> {}
-
-impl<O: ObjStore> ObjStore for ObjRef<'_, O> {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.0.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.0.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.0.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.0.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected_version).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.0.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.0.fence_epoch(scope, epoch).await
-  }
-}
-
-#[inline]
-fn is_retryable_obj_err(err: &ObjErr) -> bool {
-  match err {
-    ObjErr::Io(_) => true,
-    ObjErr::Backend(msg) => {
-      let lower = msg.to_ascii_lowercase();
-      [
-        "timeout",
-        "timed out",
-        "stalled",
-        "temporar",
-        "unavailable",
-        "retry",
-        "busy",
-        "throttle",
-        "overload",
-        "connection",
-        "reset",
-        "broken pipe",
-        "eof",
-        "offline",
-        "unreachable",
-        "quorum",
-      ]
-      .iter()
-      .any(|m| lower.contains(m))
-    }
-    _ => false,
-  }
-}
-
-fn next_jitter_ms(rng: &Cell<u64>, attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
-  let exp = 1_u64 << attempt.min(16);
-  let cap = base_ms.max(1).saturating_mul(exp).min(max_ms.max(1));
-  let min_wait = (cap / 2).max(1);
-  let span = cap.saturating_sub(min_wait).saturating_add(1);
-  let mut x = rng.get();
-  x ^= x << 13;
-  x ^= x >> 7;
-  x ^= x << 17;
-  if x == 0 {
-    x = 0x9E37_79B9_7F4A_7C15;
-  }
-  rng.set(x);
-  min_wait.saturating_add(x % span)
-}
-
-#[derive(Clone)]
-pub(crate) struct WorkerRetryingObj<O> {
-  inner: O,
-  rng: Cell<u64>,
-}
-
-impl<O> WorkerRetryingObj<O> {
-  pub(crate) fn new(inner: O) -> Self {
-    let seed = try_now_ms().unwrap_or(0x517c_c1b7_2722_0a95) ^ 0x9E37_79B9_7F4A_7C15;
-    Self {
-      inner,
-      rng: Cell::new(if seed == 0 {
-        0x9E37_79B9_7F4A_7C15
-      } else {
-        seed
-      }),
-    }
-  }
-}
-
-macro_rules! worker_retry_op {
-  ($self:expr, $op:expr) => {{
-    let mut attempt = 0_u32;
-    loop {
-      match $op.await {
-        Ok(val) => return Ok(val),
-        Err(err) if is_retryable_obj_err(&err) && attempt + 1 < RETRY_MAX_ATTEMPTS => {
-          let wait = next_jitter_ms(&$self.rng, attempt, RETRY_BASE_MS, RETRY_MAX_MS);
-          sleep(Duration::from_millis(wait)).await;
-          attempt = attempt.saturating_add(1);
-        }
-        Err(err) => return Err(err),
-      }
-    }
-  }};
-}
-
-impl<O: ObjStore> ObjStore for WorkerRetryingObj<O> {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let mut saw_transient = false;
-    let mut attempt = 0_u32;
-    loop {
-      match self.inner.put(key, data, cond.clone()).await {
-        Ok(meta) => return Ok(meta),
-        Err(ObjErr::AlreadyExists) if saw_transient && cond.match_cond == PutMatch::IfAbsent => {
-          let remote = match self.head(key).await {
-            Ok(meta) => meta,
-            Err(ObjErr::NotFound) => return Err(ObjErr::AlreadyExists),
-            Err(head_err) => return Err(head_err),
-          };
-          let same_epoch = cond
-            .fence
-            .as_ref()
-            .is_none_or(|fence| remote.epoch == fence.epoch);
-          if same_epoch
-            && remote.size_byte == data.len() as u64
-            && remote.checksum.verify(data).is_ok()
-          {
-            return Ok(remote);
-          }
-          if let Some(ref fence) = cond.fence
-            && remote.epoch > fence.epoch
-          {
-            return Err(ObjErr::StaleEpoch {
-              expected: remote.epoch,
-              actual: fence.epoch,
-            });
-          }
-          return Err(ObjErr::AlreadyExists);
-        }
-        Err(err) if is_retryable_obj_err(&err) && attempt + 1 < RETRY_MAX_ATTEMPTS => {
-          saw_transient = true;
-          let wait = next_jitter_ms(&self.rng, attempt, RETRY_BASE_MS, RETRY_MAX_MS);
-          sleep(Duration::from_millis(wait)).await;
-          attempt = attempt.saturating_add(1);
-        }
-        Err(err) => return Err(err),
-      }
-    }
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    worker_retry_op!(self, self.inner.get(key))
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    worker_retry_op!(self, self.inner.range_read(key, range))
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    worker_retry_op!(self, self.inner.head(key))
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    worker_retry_op!(self, self.inner.delete(key))
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    worker_retry_op!(self, self.inner.delete_if_version(key, expected_version))
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    worker_retry_op!(self, self.inner.list_page(req))
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    worker_retry_op!(self, self.inner.fence_epoch(scope, epoch))
-  }
-}
-
-pub(crate) async fn backoff_cas_sleep(attempt: u32) {
-  let seed = try_now_ms().unwrap_or(0x517c_c1b7_2722_0a95) ^ u64::from(attempt).wrapping_add(1);
-  let rng = Cell::new(if seed == 0 {
-    0x9E37_79B9_7F4A_7C15
-  } else {
-    seed
-  });
-  let wait = next_jitter_ms(&rng, attempt, RETRY_BASE_MS, 32);
-  sleep(Duration::from_millis(wait)).await;
-}
 
 async fn retry_cas_op<F, Fut>(retry_cas: bool, limit: u32, mut op: F) -> CompactResult<()>
 where
@@ -391,61 +176,151 @@ async fn fail_job<O: ObjStore>(
   .await
 }
 
-async fn upload_sst_part<O: ObjStore>(
+enum PartUploadOutcome {
+  Aborted,
+  EmptyDone,
+  Uploaded {
+    out_id: SstId,
+    last_key: Vec<u8>,
+    report: TierSstReport,
+    encoded_bytes: u64,
+    done: bool,
+  },
+}
+
+async fn upload_sst_part<O: ObjStore + ObjStreamStore, F: FnMut(&[u8], &[u8])>(
   store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  worker_id: &str,
-  payload: &[u8],
+  stream_slot: &mut Option<MergeStream>,
+  ctx: &StreamCtx<'_>,
+  build_opts: PartBuildOpts<'_>,
+  mut on_live: Option<&mut F>,
   explicit_id: Option<u64>,
-  released: Option<&Cell<bool>>,
-) -> CompactResult<Option<SstId>> {
+) -> CompactResult<PartUploadOutcome> {
+  let Some(mut stream) = stream_slot.take() else {
+    return Ok(PartUploadOutcome::EmptyDone);
+  };
+  let prep = stream
+    .prepare_next_part(
+      store,
+      ctx,
+      build_opts,
+      on_live.as_deref_mut(),
+      DEFAULT_CHUNK_BYTE,
+    )
+    .await?;
+  let part_state = match prep {
+    PartPrepare::Aborted => {
+      *stream_slot = Some(stream);
+      return Ok(PartUploadOutcome::Aborted);
+    }
+    PartPrepare::EmptyDone => {
+      *stream_slot = Some(stream);
+      return Ok(PartUploadOutcome::EmptyDone);
+    }
+    PartPrepare::Ready(s) => *s,
+  };
+
   let scope = store.scope();
   let fence_scope = store.fence_scope();
   let epoch = store.epoch();
   let retry_obj = WorkerRetryingObj::new(ObjRef(store.inner()));
-  if let Some(id) = explicit_id {
-    let sid = SstId(id);
-    let out_key = sst_obj_key(scope, sid)?;
-    retry_obj
-      .put(
-        &out_key,
-        payload,
-        PutCond::fence(fence_scope, epoch)
-          .with_match(PutMatch::IfAbsent)
-          .with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(map_obj_err)?;
-    return Ok(Some(sid));
-  }
 
-  if is_released(released) {
-    return Ok(None);
-  }
-  let mut candidate_id = next_output_sst_id(store, job, worker_id).await?;
-  for _ in 0..MAX_OUT_ID_RETRY {
-    if is_released(released) {
-      return Ok(None);
+  let mut candidate_id = match explicit_id {
+    Some(id) => id,
+    None => next_output_sst_id(store, ctx.job, ctx.worker_id).await?,
+  };
+  let max_tries = MAX_OUT_ID_RETRY;
+
+  let live_cb_cell = RefCell::new(on_live);
+  let mut state_opt = Some((stream, part_state));
+
+  for _ in 0..max_tries {
+    if is_released(ctx.released) {
+      if let Some((s, _)) = state_opt.take() {
+        *stream_slot = Some(s);
+      }
+      return Ok(PartUploadOutcome::Aborted);
     }
     let chosen_id = SstId(candidate_id);
     let out_key = sst_obj_key(scope, chosen_id)?;
-    match retry_obj
-      .put(
-        &out_key,
-        payload,
-        PutCond::fence(fence_scope, epoch)
-          .with_match(PutMatch::IfAbsent)
-          .with_codec(CodecKind::Raw),
-      )
-      .await
-    {
-      Ok(_) => return Ok(Some(chosen_id)),
-      Err(ObjErr::AlreadyExists) => {
-        candidate_id = store
-          .alloc_job_output_sst_id(job.id, worker_id, job.epoch, candidate_id.saturating_add(1))
-          .await?;
+    let init = StreamPutInit::new(
+      out_key,
+      PutCond::fence(fence_scope, epoch)
+        .with_match(PutMatch::IfAbsent)
+        .with_codec(CodecKind::Raw),
+    );
+    let pulled_any = Cell::new(false);
+    let released_abort = Cell::new(false);
+    let err_cell: RefCell<Option<CompactErr>> = RefCell::new(None);
+    let state_cell = RefCell::new(state_opt.take());
+    let live_ref = &live_cb_cell;
+    let res = retry_obj
+      .put_stream(init, || async {
+        pulled_any.set(true);
+        let Some((mut s, mut p)) = state_cell.borrow_mut().take() else {
+          return Err(ObjErr::Backend(Box::from("SST stream state unavailable")));
+        };
+        let mut cb_opt = live_ref.borrow_mut().take();
+        let chunk_res = p
+          .next_chunk(&mut s, store, ctx, build_opts, cb_opt.as_deref_mut())
+          .await;
+        *live_ref.borrow_mut() = cb_opt;
+        let _ = state_cell.borrow_mut().replace((s, p));
+        match chunk_res {
+          Ok(chunk) => Ok(chunk),
+          Err(_err) if is_released(ctx.released) => {
+            released_abort.set(true);
+            Err(ObjErr::Cancelled)
+          }
+          Err(err) => {
+            let msg = err.to_string().into();
+            *err_cell.borrow_mut() = Some(err);
+            Err(ObjErr::Backend(msg))
+          }
+        }
+      })
+      .await;
+    match res {
+      Ok(meta) => {
+        let Some((s, mut p)) = state_cell.into_inner() else {
+          return Err(CompactErr::Internal(Box::from("missing SST stream state")));
+        };
+        *stream_slot = Some(s);
+        let last_key = p.last_written_key.take().ok_or_else(|| {
+          CompactErr::Internal(Box::from("uploaded SST part missing last_written_key"))
+        })?;
+        return Ok(PartUploadOutcome::Uploaded {
+          out_id: chosen_id,
+          last_key,
+          report: p.report,
+          encoded_bytes: meta.size_byte,
+          done: p.done,
+        });
       }
-      Err(err) => return Err(map_obj_err(err)),
+      Err(ObjErr::AlreadyExists) if !pulled_any.get() => {
+        state_opt = state_cell.into_inner();
+        candidate_id = if explicit_id.is_some() {
+          candidate_id.saturating_add(1)
+        } else {
+          store
+            .alloc_job_output_sst_id(
+              ctx.job.id,
+              ctx.worker_id,
+              ctx.job.epoch,
+              candidate_id.saturating_add(1),
+            )
+            .await?
+        };
+      }
+      Err(err) => {
+        if released_abort.get() {
+          return Ok(PartUploadOutcome::Aborted);
+        }
+        if let Some(compact_err) = err_cell.into_inner() {
+          return Err(compact_err);
+        }
+        return Err(map_obj_err(err));
+      }
     }
   }
   Err(CompactErr::CasConflict)
@@ -489,7 +364,7 @@ async fn abort_with_fail<O: ObjStore>(
 
 /// Shared single execution path for claimed compaction jobs (used by both
 /// [`crate::CompactionWorker`] and [`crate::run_worker_loop`]).
-pub(crate) async fn execute_one_job<O: ObjStore>(
+pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
   worker_id: &str,
@@ -532,7 +407,7 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
       Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
     };
 
-  let Some(mut stream) = ({
+  let Some(stream) = ({
     let stream_ctx = StreamCtx {
       job,
       worker_id,
@@ -565,11 +440,18 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
     push_or_merge_space_delta(&mut space_deltas, delta);
   });
 
+  let mut stream_opt = Some(stream);
   loop {
     if is_released(opts.released) {
       return Ok(None);
     }
-    let part_out = {
+    let part_explicit = if !used_explicit && flushed_li.is_empty() {
+      used_explicit = true;
+      opts.explicit_out_id
+    } else {
+      None
+    };
+    let upload_res = {
       let stream_ctx = StreamCtx {
         job,
         worker_id,
@@ -585,55 +467,36 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
         heartbeat_outputs: &flushed_li,
       };
       let mut observe = |key: &[u8], val: &[u8]| space_acc.observe_live(key, val);
-      stream
-        .next_part_inner(
-          store,
-          &stream_ctx,
-          PartBuildOpts {
-            tier_spec: tier_spec.as_ref(),
-            tier_cfg: None,
-            max_output_bytes,
-          },
-          record_usage.then_some(&mut observe),
-        )
-        .await
+      upload_sst_part(
+        store,
+        &mut stream_opt,
+        &stream_ctx,
+        PartBuildOpts {
+          tier_spec: tier_spec.as_ref(),
+          tier_cfg: None,
+          max_output_bytes,
+        },
+        record_usage.then_some(&mut observe),
+        part_explicit,
+      )
+      .await
     };
-    let (payload, last_key, report, done) = match part_out {
-      Ok(PartOutcome::Aborted) => return Ok(None),
-      Ok(PartOutcome::EmptyDone) => break,
-      Ok(PartOutcome::Part {
-        bytes,
+    let (out_id, last_key, report, encoded_bytes, done) = match upload_res {
+      Ok(PartUploadOutcome::Aborted) => return Ok(None),
+      Ok(PartUploadOutcome::EmptyDone) => break,
+      Ok(PartUploadOutcome::Uploaded {
+        out_id,
         last_key,
         report,
+        encoded_bytes,
         done,
-      }) => (bytes, last_key, report, done),
-      Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
-    };
-
-    let part_explicit = if !used_explicit && flushed_li.is_empty() {
-      used_explicit = true;
-      opts.explicit_out_id
-    } else {
-      None
-    };
-    let out_id = match upload_sst_part(
-      store,
-      job,
-      worker_id,
-      &payload,
-      part_explicit,
-      opts.released,
-    )
-    .await
-    {
-      Ok(Some(id)) => id,
-      Ok(None) => return Ok(None),
+      }) => (out_id, last_key, report, encoded_bytes, done),
       Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
     };
 
     flushed_li.push(out_id);
     total_entries = total_entries.saturating_add(report.entry_cnt);
-    last_part_bytes = payload.len() as u64;
+    last_part_bytes = encoded_bytes;
     flushed_bytes = flushed_bytes.saturating_add(last_part_bytes);
 
     if !done || max_output_bytes > 0 {

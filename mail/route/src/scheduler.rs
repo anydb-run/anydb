@@ -468,7 +468,7 @@ impl MailOutboxScheduler {
 
     let target = shaping_target(&snapshot).to_owned();
     let throttled =
-      bounce.is_some_and(|v| v.is_throttle) || matches!(report.smtp_code, Some(421 | 450 | 451));
+      bounce.is_some_and(|v| v.throttle) || matches!(report.smtp_code, Some(421 | 450 | 451));
     let next_state = match effective_outcome {
       AttemptOutcome::Delivered => OUTBOX_DELIVERED,
       AttemptOutcome::Permanent => OUTBOX_FAILED,

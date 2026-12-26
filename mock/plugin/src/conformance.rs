@@ -1,7 +1,7 @@
 //! Trait-only contract conformance checks for `anydb_spi_plugin`.
 
 use anydb_spi_plugin::{
-  PgPlugin, PluginCatalogView, PluginErr, PluginHost, PluginRegistryView, PluginScope,
+  PgPlugin, PluginCatalogView, PluginErr, PluginHost, PluginRegistryView, PluginScope, PluginSetBuf,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 
@@ -95,6 +95,28 @@ where
     view.get_guc(guc_name).is_some(),
     "catalog view must return default value for registered GUC",
   )?;
+  check(
+    view
+      .with_manifest(ext_name, |m| m.name.eq_ignore_ascii_case(ext_name))
+      .is_some_and(|ok| ok),
+    "with_manifest must borrow matching manifest",
+  )?;
+  check(
+    view
+      .with_func(scalar_name, scalar_arg_ty_li.len(), |f| !f.returns_set)
+      .is_some_and(|ok| ok),
+    "with_func must borrow matching scalar function",
+  )?;
+  check(
+    view
+      .with_func_typed(scalar_name, scalar_arg_ty_li, |f| !f.returns_set)
+      .is_some_and(|ok| ok),
+    "with_func_typed must borrow matching typed function",
+  )?;
+  check(
+    view.with_guc(guc_name, |v| !v.is_empty()).is_some(),
+    "with_guc must borrow registered GUC value",
+  )?;
   Ok(())
 }
 
@@ -135,11 +157,11 @@ pub fn check_pg_plugin<P, H>(
   scalar_name: &str,
   scalar_arg_li: &[Datum<'_>],
   expected_scalar: &OwnedDatum,
-  set_call: Option<(&str, &[OwnedDatum])>,
+  set_call: Option<(&str, &[Datum<'_>])>,
 ) -> Result<(), Box<str>>
 where
   P: PgPlugin + ?Sized,
-  H: PluginHost,
+  H: PluginHost + ?Sized,
 {
   check(
     !plugin.manifest().name.is_empty(),
@@ -164,8 +186,9 @@ where
   )?;
 
   if let Some((set_name, set_arg_li)) = set_call {
+    let mut set_buf = PluginSetBuf::new();
     plugin
-      .invoke_set(set_name, set_arg_li, host)
+      .invoke_set(set_name, set_arg_li, host, &mut set_buf)
       .map_err(|err| Box::<str>::from(format!("invoke_set failed: {err}")))?;
   }
 

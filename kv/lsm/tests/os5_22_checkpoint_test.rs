@@ -57,7 +57,7 @@ async fn os5_22_lsm_register_reopen_and_release_manifest_checkpoint() -> TestRes
   let sst1 = lsm.flush().await?.ok_or("missing flush sst1")?;
 
   let ckpt = lsm.register_checkpoint(5_000, 1_000).await?;
-  assert_eq!(ckpt.manifest_seq, 1);
+  assert_eq!(ckpt.manifest_seq, 2);
   assert_eq!(ckpt.expire_wall_ms, 6_000);
   assert_eq!(ckpt.sst_id_li, vec![sst1.sst_id]);
 

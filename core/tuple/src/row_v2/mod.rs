@@ -1,17 +1,6 @@
-//! Compact row format v2.
-//!
-//! Persistent frame layout:
-//! `version(0x80) | flag | non_null_cnt(u16_le) | null_cnt(u16_le) |
-//! non_null_id | null_id | offset_li | value | header(0x0a) | crc32_le(4) |
-//! xmin_le(4)`.
-//!
-//! Small rows store identifiers and offsets as `u8`/`u16_le`; big rows use
-//! `u32_le`. Column identifiers start at one. Persistent frames always set
-//! `FLAG_CHECKSUM` and authenticate every byte outside the four-byte CRC32
-//! field together with the canonical [`RowKeyAad`] (keyspace and full
-//! relative logical row key) using hardware CRC32, keeping the fixed nine-byte
-//! trailer unchanged. Plain tail-less frames are restricted to
-//! [`RowV2::parse_plain`] and [`encode_row_layout`].
+//! Compact O(1) row format with optional NULL bitmap, schema-driven fixed/var
+//! partitioning, adaptive `u16`/`u32` offset tables, and 13-byte AAD-bound
+//! whole-frame CRC32 + 64-bit `xmin` trailer.
 
 mod checksum;
 mod decode;
@@ -19,24 +8,25 @@ mod encode;
 
 use anydb_spi_type::KeyspaceId;
 pub use encode::{
-  RowFieldLen, encode_row_layout, encode_row_layout_reserved, encode_row_layout_xmin,
-  encode_row_layout_xmin_reserved, row_header_len,
+  ColSlotLayout, RowFieldLen, RowSchema, dense_row_meta_len, encode_dense_row_layout,
+  encode_dense_row_layout_xmin, encode_dense_row_layout_xmin_reserved, encode_row_layout,
+  encode_row_layout_reserved, encode_row_layout_xmin, encode_row_layout_xmin_reserved,
+  row_header_len,
 };
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  byteorder::little_endian::{U16, U32},
+  byteorder::little_endian::{U32, U64},
 };
 
-/// Canonical row identity authenticated as AAD by a persistent row v2 frame.
+/// Canonical row identity authenticated as AAD by a persistent row frame.
 ///
-/// Binds the keyspace and full relative logical row key
-/// (`t<phys_table_id>_r[scope]<handle>`) into the trailer CRC32 without
-/// widening the nine-byte wire trailer.
+/// Binds the keyspace and full relative logical row key into the trailer CRC32
+/// without widening the wire trailer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowKeyAad<'a> {
   /// Keyspace identifier owning the row.
   pub keyspace_id: KeyspaceId,
-  /// Full relative logical row key (`t<phys_table_id>_r[scope]<handle>`).
+  /// Full relative logical row key.
   pub row_key: &'a [u8],
 }
 
@@ -51,53 +41,47 @@ impl<'a> RowKeyAad<'a> {
   }
 }
 
-/// First byte of every v2 row.
-pub(crate) const ROW_VERSION: u8 = 0x80;
-/// Row uses four-byte identifiers and offsets.
-pub(crate) const FLAG_BIG: u8 = 0x01;
-/// Row carries a checksum trailer.
-pub(crate) const FLAG_CHECKSUM: u8 = 0x02;
-/// Every defined flag bit.
-pub(crate) const FLAG_MASK: u8 = FLAG_BIG | FLAG_CHECKSUM;
-/// Trailer header bit indicating the trailing `xmin` word.
-pub(crate) const FLAG_CHECKSUM_EXTRA: u8 = 0x08;
-/// Whole-frame CRC32 trailer version (version 2).
-pub(crate) const CHECKSUM_VERSION: u8 = 2;
-/// Fixed trailer header byte: `FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION`.
-pub(crate) const CHECKSUM_HEADER: u8 = FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION;
-/// Fixed byte length of the persistent checksum trailer (`header | crc32 | xmin`).
-pub(crate) const CHECKSUM_TRAILER_LEN: usize = 9;
-/// Largest identifier representable by a small row.
-pub(crate) const SMALL_ID_MAX: i64 = u8::MAX as i64;
+/// Top 3-bit version prefix (`0xA0`) of the compact O(1) row format.
+pub(crate) const ROW_VERSION: u8 = 0xA0;
+/// Mask extracting the 3-bit version prefix from header byte 0.
+pub(crate) const ROW_VERSION_MASK: u8 = 0xE0;
+/// Row carries a `ceil(col_cnt / 8)` NULL bitmap (omitted when all non-null).
+pub(crate) const FLAG_HAS_NULL: u8 = 0x01;
+/// Offsets use 4-byte `u32_le` instead of 2-byte `u16_le`.
+pub(crate) const FLAG_BIG_OFF: u8 = 0x02;
+/// Row ends with the 13-byte AAD-bound CRC32 + 64-bit `xmin` trailer.
+pub(crate) const FLAG_CHECKSUM: u8 = 0x04;
+/// Self-contained mode (`1`) vs schema-driven dense fixed/var partition (`0`).
+pub(crate) const FLAG_SELF_CONTAINED: u8 = 0x08;
+/// Self-contained row carries an explicit sorted `col_id` array (`0` = dense `1..=col_cnt`).
+pub(crate) const FLAG_SPARSE_IDS: u8 = 0x10;
+/// Every defined flag bit in header byte 0.
+pub(crate) const FLAG_MASK: u8 =
+  FLAG_HAS_NULL | FLAG_BIG_OFF | FLAG_CHECKSUM | FLAG_SELF_CONTAINED | FLAG_SPARSE_IDS;
+/// Extended `col_cnt` sentinel in header byte 1 followed by `u16_le`.
+pub(crate) const EXT_COL_CNT_SENTINEL: u8 = 0xFF;
+
+/// Fixed trailer header byte (`FLAG_CHECKSUM_EXTRA | version(2)`).
+pub(crate) const CHECKSUM_HEADER: u8 = 0x0A;
+/// Fixed byte length of the persistent checksum trailer (`header(1) | crc32(4) | xmin(8)`).
+pub(crate) const CHECKSUM_TRAILER_LEN: usize = 13;
 /// Smallest legal column identifier.
 pub(crate) const ID_MIN: i64 = 1;
-/// Largest identifier representable by a big row.
+/// Largest identifier representable in sparse 32-bit self-contained rows.
 pub(crate) const ID_MAX: i64 = u32::MAX as i64;
+/// Largest identifier representable in 8-bit sparse column id lists.
+pub(crate) const SMALL_ID_MAX: i64 = u8::MAX as i64;
 
-/// Fixed six-byte row v2 header.
-///
-/// `version | flag | non_null_cnt(u16_le) | null_cnt(u16_le)`.
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-pub(crate) struct RowV2Header {
-  pub version: u8,
-  pub flag: u8,
-  pub non_null_cnt: U16,
-  pub null_cnt: U16,
-}
-
-/// Fixed nine-byte checksum trailer.
-///
-/// `header(0x0a) | crc32_le | xmin_le`.
+/// Fixed 13-byte checksum trailer: `header(0x0a) | crc32_le(4) | xmin_le(8)`.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub(crate) struct RowV2ChecksumTrailer {
   pub header: u8,
   pub crc: U32,
-  pub extra: U32,
+  pub extra: U64,
 }
 
-/// One cell returned by `RowV2::visit_col_li`.
+/// One cell returned by row visit iterators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCell<'a> {
   /// Non-null encoded value.
@@ -108,25 +92,29 @@ pub enum RowCell<'a> {
   Absent,
 }
 
-/// A parsed row v2 payload.
+/// A parsed compact O(1) row payload (either schema-driven dense or self-contained).
 #[derive(Debug, Clone, Copy)]
 pub struct RowV2<'a> {
-  /// Whether identifiers and offsets are four bytes wide.
-  big: bool,
-  /// Number of non-null columns.
-  non_null_cnt: usize,
-  /// Raw non-null identifier list.
-  non_null_id: &'a [u8],
-  /// Raw null identifier list.
-  null_id: &'a [u8],
-  /// Raw cumulative offset list.
+  /// Header flags (`FLAG_*`).
+  flags: u8,
+  /// Number of columns stored in this row (`0..=65535`).
+  col_cnt: usize,
+  /// Optional NULL bitmap (`ceil(col_cnt / 8)` bytes, empty when `FLAG_HAS_NULL` is clear).
+  null_bitmap: &'a [u8],
+  /// Optional explicit column ID width (`1` or `4`) when `FLAG_SPARSE_IDS` is set.
+  id_wide: bool,
+  /// Optional sorted column ID array when `FLAG_SPARSE_IDS` is set.
+  id_raw: &'a [u8],
+  /// Fixed-width section in dense schema mode (empty in self-contained mode).
+  fixed_raw: &'a [u8],
+  /// Offset table (`u16_le` or `u32_le`) for variable columns (dense) or all columns (self-contained).
   offset_raw: &'a [u8],
-  /// Compact value payload.
+  /// Value payload (variable section in dense mode; full value section in self-contained mode).
   value: &'a [u8],
   /// Exact byte length of the validated wire frame.
   byte_len: usize,
-  /// Writing transaction id carried by the nine-byte trailer (`0` for plain frames).
-  extra: u32,
+  /// 64-bit writing transaction id (`TSO`) carried by the 13-byte trailer (`0` for plain frames).
+  extra: u64,
 }
 
 impl RowV2<'_> {
@@ -136,9 +124,21 @@ impl RowV2<'_> {
     self.byte_len
   }
 
-  /// Writing transaction id stored in the persistent trailer (`0` for plain frames).
+  /// 64-bit writing transaction id (`TSO`) stored in the persistent trailer (`0` for plain frames).
   #[inline]
-  pub const fn extra(&self) -> u32 {
+  pub const fn extra(&self) -> u64 {
     self.extra
+  }
+
+  /// Number of column slots stored in this row header.
+  #[inline]
+  pub const fn stored_col_cnt(&self) -> usize {
+    self.col_cnt
+  }
+
+  /// Whether this frame uses schema-driven fixed/var layout rather than self-contained mode.
+  #[inline]
+  pub const fn is_schema_dense(&self) -> bool {
+    (self.flags & FLAG_SELF_CONTAINED) == 0
   }
 }

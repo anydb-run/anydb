@@ -5,19 +5,17 @@ use anydb_obj_s3::{
   BucketNotificationConfig, BucketNotificationRule, EVENT_MASK_PUT, EVENT_OBJECT_CREATED,
   EVENT_OBJECT_CREATED_PUT, EVENT_OBJECT_REMOVED_DELETE, ensure_bucket_resource,
 };
-use anydb_rel_sys::{
-  RESOURCE_SCHEMA, ResourceRow, TENANT_SCHEMA, TRIGGER_RULE_SCHEMA, TenantRow, TenantRowKey,
-  TriggerRuleRecord,
-};
 use anydb_spi_rel::{
-  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_with,
+  RESOURCE_SCHEMA, RelRow, RelScan, RelStaticTable, RelTxn, ResourceRow, RowBatch, RowRange,
+  ShardKey, TENANT_SCHEMA, TRIGGER_RULE_SCHEMA, TenantRow, TenantRowKey, TriggerRuleRecord,
+  decode_static_row_with,
 };
 use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx};
 use anydb_spi_type::{
   DatabaseId, EngineId, EngineMask, PrincipalId, RowScratch, SchemaId, TenantId,
 };
 use anydb_store::KvRelEngine;
-use notify_common::{reg_ctx, schema_to_table_meta, setup_notify_engine};
+use notify_common::{reg_ctx, setup_notify_engine};
 
 async fn collect_tenant_rules<T: RelTxn>(txn: &T, tenant_id: TenantId) -> Vec<TriggerRuleRecord> {
   let shard = ShardKey::from_u64(tenant_id.get());
@@ -350,7 +348,11 @@ async fn bucket_notification_register_uses_tenant_index_and_batches_auto_id() {
   let engine = KvRelEngine::new(kv.clone());
   for schema in [&TENANT_SCHEMA, &RESOURCE_SCHEMA, &TRIGGER_RULE_SCHEMA] {
     engine.register_static_table(schema);
-    engine.register_table(schema_to_table_meta(schema));
+    engine.register_table(
+      schema
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
   }
   let owner = TenantId::new(7).expect("owner");
   let s3_mask = EngineMask::one(EngineId::S3).expect("s3 mask").raw();

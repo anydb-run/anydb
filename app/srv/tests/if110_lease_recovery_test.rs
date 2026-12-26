@@ -1,5 +1,7 @@
 //! Integration checks for `IF110` shard-takeover resource recovery and `P03` S3 gateway config forwarding.
 
+#![recursion_limit = "256"]
+
 use anydb_spi_tenant::EngineHub;
 use anydb_spi_type::EngineId;
 use anydb_srv::server::engine_hub::node_engine_hub;
@@ -108,7 +110,7 @@ mod kv_recovery_tests {
   use anydb_spi_kv::KvStore;
   use anydb_spi_tenant::{
     AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub,
-    ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, TriggerCtx, sys_table_id,
+    ProvisionReq, ProvisionRes, RetireReq, TenantResult, TriggerCtx, sys_table_id,
   };
   use anydb_spi_type::{EngineId, EngineMask, NodeId, PrincipalId, TenantId};
   use anydb_srv::{
@@ -142,23 +144,23 @@ mod kv_recovery_tests {
       CredentialMode::Optional
     }
 
-    fn validate_resource_name(name: &str) -> SpiResult<()> {
+    fn validate_resource_name(name: &str) -> TenantResult<()> {
       PgEngineAdapter::validate_resource_name(name)
     }
 
-    fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
+    fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
       PgEngineAdapter::parse_config(bytes)
     }
 
-    fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
+    fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
       PgEngineAdapter::encode_credential(kind, bytes)
     }
 
-    async fn provision(&self, _req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+    async fn provision(&self, _req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
       pending().await
     }
 
-    async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
+    async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
       Ok(())
     }
   }
@@ -176,26 +178,26 @@ mod kv_recovery_tests {
       CredentialMode::Optional
     }
 
-    fn validate_resource_name(name: &str) -> SpiResult<()> {
+    fn validate_resource_name(name: &str) -> TenantResult<()> {
       PgEngineAdapter::validate_resource_name(name)
     }
 
-    fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
+    fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
       PgEngineAdapter::parse_config(bytes)
     }
 
-    fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
+    fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
       PgEngineAdapter::encode_credential(kind, bytes)
     }
 
-    async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+    async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
       Ok(ProvisionRes {
         resource_id: req.resource_id,
         incarnation: req.incarnation,
       })
     }
 
-    async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
+    async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
       self.retire_calls.set(self.retire_calls.get() + 1);
       Ok(())
     }

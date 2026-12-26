@@ -1,6 +1,5 @@
-//! Compile-time protocol module registration and static-table schema aggregation.
+//! Compile-time protocol module registration.
 
-use anydb_spi_rel::TableSchema;
 use anydb_spi_type::EngineId;
 
 /// Static metadata snapshot describing one registered [`ServerModule`].
@@ -37,11 +36,6 @@ pub trait ServerModule: 'static {
       default_port: Self::DEFAULT_PORT,
     }
   }
-
-  /// Native relational system tables registered by this protocol module.
-  ///
-  /// Modules without static relational tables must explicitly return `&[]`.
-  fn static_schema_li(&self) -> &'static [TableSchema];
 }
 
 /// Compile-time type-level list of [`ServerModule`] registrations with zero `dyn`.
@@ -52,22 +46,11 @@ pub trait ServerModuleSet {
   /// Appends descriptors of all registered modules in registration order.
   fn collect_desc(&self, out: &mut Vec<ServerModuleDesc>);
 
-  /// Appends static relational system table schemas in registration order.
-  fn collect_static_schema(&self, out: &mut Vec<&'static TableSchema>);
-
   /// Returns module descriptors in registration order.
   #[inline]
   fn desc_li(&self) -> Vec<ServerModuleDesc> {
     let mut out = Vec::new();
     self.collect_desc(&mut out);
-    out
-  }
-
-  /// Returns static table schema references in registration order.
-  #[inline]
-  fn static_schema_li(&self) -> Vec<&'static TableSchema> {
-    let mut out = Vec::new();
-    self.collect_static_schema(&mut out);
     out
   }
 
@@ -94,9 +77,6 @@ impl ServerModuleSet for EmptyModule {
 
   #[inline]
   fn collect_desc(&self, _out: &mut Vec<ServerModuleDesc>) {}
-
-  #[inline]
-  fn collect_static_schema(&self, _out: &mut Vec<&'static TableSchema>) {}
 }
 
 /// Compile-time cons cell appending module `T` after module set `H`.
@@ -122,11 +102,5 @@ where
   fn collect_desc(&self, out: &mut Vec<ServerModuleDesc>) {
     self.head.collect_desc(out);
     out.push(self.tail.desc());
-  }
-
-  #[inline]
-  fn collect_static_schema(&self, out: &mut Vec<&'static TableSchema>) {
-    self.head.collect_static_schema(out);
-    out.extend(self.tail.static_schema_li());
   }
 }

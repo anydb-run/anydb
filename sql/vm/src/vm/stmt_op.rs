@@ -1,5 +1,6 @@
-use anydb_base::{OwnedDatum, cold_pin};
+use anydb_base::OwnedDatum;
 use anydb_sql_dialect::SqlDialect;
+use hio_exec::cold_pin;
 use hipstr::LocalHipStr;
 
 use super::{

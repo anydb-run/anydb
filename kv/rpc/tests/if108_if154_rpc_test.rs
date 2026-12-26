@@ -17,7 +17,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::LeaseSpi;
 use anydb_spi_kv::{WriteCond, WriteOp};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio::spawn_local;
@@ -94,6 +95,24 @@ impl PausingObjStore {
   }
 }
 
+impl ObjStreamStore for PausingObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for PausingObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if key.as_str().contains("/wal/") {
@@ -142,12 +161,8 @@ impl ObjStore for PausingObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

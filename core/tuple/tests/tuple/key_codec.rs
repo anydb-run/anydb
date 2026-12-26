@@ -1,41 +1,27 @@
-//! Relative logical key vectors aligned with TiKV `table.rs`.
+//! Unified physical key vectors and range bounds (`SF15`).
 
 use anydb_tuple::{
   CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, Error, KeyBuf, MIN_COMMON_HANDLE_LEN,
-  decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
-  encode_index_key, encode_memcmp, push_record_prefix,
+  decode_common_handle_index_value, encode_common_handle_index_value, encode_index_key,
+  push_fts_prefix, push_record_prefix, sql_range_end, table_boundary, table_end,
 };
-use ordkey::encode_i64_arr;
+use ordkey::{decode_bytes, encode_bytes, encode_i64_arr};
 
 use super::TestResult;
 
-const RECORD_PREFIX: &[u8] = &[0x74, 0x80, 0, 0, 0, 0, 0, 0, 1, 0x5F, 0x72];
-const INDEX_PREFIX: &[u8] = &[0x74, 0x80, 0, 0, 0, 0, 0, 0, 1, 0x5F, 0x69];
+const RECORD_PREFIX: &[u8] = &[0x74, 0, 0, 0, 0, 0, 0, 0, 1, b'r'];
+const INDEX_PREFIX: &[u8] = &[0x74, 0, 0, 0, 0, 0, 0, 0, 1, b'i'];
+const FTS_PREFIX: &[u8] = &[0x74, 0, 0, 0, 0, 0, 0, 0, 1, b'f'];
 
 #[test]
-fn comparable_i64_round_trip() -> TestResult {
-  for value in [i64::MIN, -1, 0, 1, i64::MAX] {
-    let encoded = encode_i64_arr(value);
-    assert_eq!(decode_i64(&encoded)?, value);
-  }
-  assert_eq!(encode_i64_arr(0), [0x80, 0, 0, 0, 0, 0, 0, 0]);
-  assert_eq!(
-    encode_i64_arr(-1),
-    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
-  );
-  assert_eq!(encode_i64_arr(i64::MIN), [0, 0, 0, 0, 0, 0, 0, 0]);
-  Ok(())
-}
-
-#[test]
-fn row_and_index_key_match_tikv() {
+fn row_index_and_fts_keys_follow_single_physical_layout() {
   let mut row = KeyBuf::new();
   push_record_prefix(&mut row, 1);
   row.extend_from_slice(&encode_i64_arr(1));
   assert_eq!(
     row.as_slice(),
     &[
-      0x74, 0x80, 0, 0, 0, 0, 0, 0, 1, 0x5F, 0x72, 0x80, 0, 0, 0, 0, 0, 0, 1,
+      0x74, 0, 0, 0, 0, 0, 0, 0, 1, b'r', 0x80, 0, 0, 0, 0, 0, 0, 1,
     ]
   );
 
@@ -47,16 +33,52 @@ fn row_and_index_key_match_tikv() {
   assert_eq!(common.as_slice(), expected.as_slice());
 
   let index = encode_index_key(1, 2, b"abc", None);
-  let mut expected = INDEX_PREFIX.to_vec();
-  expected.extend_from_slice(&encode_i64_arr(2));
-  expected.extend_from_slice(b"abc");
-  assert_eq!(index.as_slice(), expected.as_slice());
+  let mut expected_idx = INDEX_PREFIX.to_vec();
+  expected_idx.extend_from_slice(&2_u64.to_be_bytes());
+  expected_idx.extend_from_slice(b"abc");
+  assert_eq!(index.as_slice(), expected_idx.as_slice());
+
+  let mut fts = KeyBuf::new();
+  push_fts_prefix(&mut fts, 1, 9);
+  let mut expected_fts = FTS_PREFIX.to_vec();
+  expected_fts.extend_from_slice(&9_u64.to_be_bytes());
+  assert_eq!(fts.as_slice(), expected_fts.as_slice());
+}
+
+#[test]
+fn sql_range_end_covers_table_row_index_fts_and_colocated_prefixes() {
+  let tbl = table_boundary(42);
+  assert_eq!(sql_range_end(&tbl), Some(table_end(42)));
+  let tbl_max = table_boundary(i64::MAX);
+  assert_eq!(table_end(i64::MAX), vec![b'u']);
+  assert_eq!(sql_range_end(&tbl_max), Some(vec![b'u']));
+
+  let mut row_pref = KeyBuf::new();
+  push_record_prefix(&mut row_pref, 42);
+  assert_eq!(
+    sql_range_end(row_pref.as_slice()),
+    Some(vec![b't', 0, 0, 0, 0, 0, 0, 0, 42, b's'])
+  );
+
+  let idx_pref = encode_index_key(42, 7, &[], None);
+  let idx_end = sql_range_end(idx_pref.as_slice());
+  assert!(idx_end.is_some());
+
+  // Legacy double-byte `_r` separator is no longer accepted.
+  let legacy = [b't', 0, 0, 0, 0, 0, 0, 0, 42, b'_', b'r'];
+  assert_eq!(sql_range_end(&legacy), None);
+
+  // Colocated `b's' || u8(shard_len) || shard || u64_be(table_id) || b'r'`.
+  let mut coloc = vec![b's', 2, b'o', b'k'];
+  coloc.extend_from_slice(&42_u64.to_be_bytes());
+  coloc.push(b'r');
+  assert!(sql_range_end(&coloc).is_some());
 }
 
 #[test]
 fn clustered_index_value_layout() -> TestResult {
   let mut handle = Vec::new();
-  encode_memcmp(b"abc", &mut handle);
+  encode_bytes(b"abc", &mut handle);
   let value = encode_common_handle_index_value(&handle)?;
   let mut expected = CLUSTERED_VALUE_HEAD.to_vec();
   expected.extend_from_slice(&(handle.len() as u16).to_be_bytes());
@@ -64,6 +86,10 @@ fn clustered_index_value_layout() -> TestResult {
   assert_eq!(value.as_slice(), expected.as_slice());
   assert!(value.len() > 9);
   assert_eq!(decode_common_handle_index_value(&value)?, handle.as_slice());
+
+  let (decoded_handle, consumed) = decode_bytes(&handle).map_err(|_| Error::VarInt)?;
+  assert_eq!(decoded_handle, b"abc");
+  assert_eq!(consumed, handle.len());
 
   // Minimum valid length (4 bytes => total 10 > 9).
   let min_handle = [1_u8, 2, 3, 4];
@@ -79,7 +105,6 @@ fn clustered_index_value_layout() -> TestResult {
     min_handle.as_slice()
   );
 
-  // Declared lengths 0, 1, 2, 3 are rejected on both encode and decode.
   for len in 0..MIN_COMMON_HANDLE_LEN {
     let short = vec![0xAA_u8; len];
     assert!(matches!(
@@ -101,7 +126,6 @@ fn clustered_index_value_layout() -> TestResult {
     ));
   }
 
-  // Max representable length (u16::MAX) round-trips; overflow fails on encode.
   let max_handle = vec![0x5A_u8; usize::from(u16::MAX)];
   let max_val = encode_common_handle_index_value(&max_handle)?;
   assert_eq!(
@@ -117,7 +141,6 @@ fn clustered_index_value_layout() -> TestResult {
     })
   ));
 
-  // Bad header bytes, short header, truncated body and trailing bytes are rejected.
   for idx in 0..CLUSTERED_VALUE_HEAD.len() {
     let mut bad_head = min_val.clone();
     bad_head[idx] ^= 0x01;
@@ -149,38 +172,5 @@ fn clustered_index_value_layout() -> TestResult {
       ..
     })
   ));
-  Ok(())
-}
-
-#[test]
-fn memcomparable_round_trip() -> TestResult {
-  for value in [
-    b"".as_slice(),
-    b"a",
-    b"abc",
-    b"1234567",
-    b"12345678",
-    b"123456789",
-    b"a-longer-value-with-many-groups",
-  ] {
-    let mut encoded = Vec::new();
-    encode_memcmp(value, &mut encoded);
-    let (decoded, consumed) = decode_memcmp(&encoded)?;
-    assert_eq!(decoded, value);
-    assert_eq!(consumed, encoded.len());
-  }
-
-  let mut encoded = Vec::new();
-  encode_memcmp(b"abc", &mut encoded);
-  assert_eq!(encoded, vec![97, 98, 99, 0, 0, 0, 0, 0, 0xFA]);
-
-  encoded.clear();
-  encode_memcmp(b"12345678", &mut encoded);
-  assert_eq!(
-    encoded,
-    vec![
-      49, 50, 51, 52, 53, 54, 55, 56, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0xF7
-    ]
-  );
   Ok(())
 }

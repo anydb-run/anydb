@@ -1,17 +1,18 @@
 //! Keyspace-scoped ordered CDC pipeline over [`anydb_spi_kv::CdcSource`].
 
+mod repl;
 mod types;
 
 use std::{collections::VecDeque, mem};
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource, KvErr};
-use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_spi_type::{
   CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
+pub use repl::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplicaTag};
 pub use types::{
   CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, OwnedMutation,
   PipelineCfg,

@@ -12,7 +12,7 @@ use std::{
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{Manifest, ManifestCheckpoint, SstMeta, VersionEdit, WalOp, WalRecord};
 use anydb_spi_cache::{BlockCache, CacheStat};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::Epoch;
 use hio_cache::CacheStats;
 use hio_sync::{Mutex, Notify};
@@ -31,10 +31,12 @@ use crate::{
   keys::map_obj_err,
   level_view::{LevelView, LevelViewStats, ManifestHead, validate_edit_against_state},
   persist::{
-    LoadedManifest, load_manifest, prune_obsolete_edits, publish_version_edit, write_sst_once,
+    LoadedManifest, load_manifest, persist_open_epoch_if_needed, prune_obsolete_edits,
+    publish_version_edit,
   },
-  replay::{ReplayOut, replay_wal},
+  replay::{MemTable, ReplayOut, replay_wal},
   retrying_obj::RetryingObj,
+  sst_stream::write_sst_once,
 };
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
@@ -52,7 +54,7 @@ impl<O, D, C> Clone for LsmEngine<O, D, C> {
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
+impl<O: ObjStore + 'static, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
   /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL segments.
   pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
     Self::open_with_cache(cfg, obj, cache).await
@@ -65,7 +67,7 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
   }
 }
 
-impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
+impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
   /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL segments.
   pub async fn open_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
     cfg.validate()?;
@@ -74,9 +76,20 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
-    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch, cfg.manifest_limits).await?;
-    let replayed = replay_wal(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
-    Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
+    let mut loaded = load_manifest(&obj, &cfg).await?;
+    persist_open_epoch_if_needed(&obj, &cfg, &mut loaded).await?;
+    let replayed = replay_wal(
+      &obj,
+      cfg.shard_id,
+      loaded.manifest.wal_flushed_seq,
+      cfg.filter_key_domain,
+    )
+    .await?;
+    let engine = Self::from_parts(cfg, obj, cache, loaded, replayed);
+    if engine.inner.cfg.durability == DurabilityMode::AsyncBatch {
+      engine.enable_bg_wal_flusher();
+    }
+    Ok(engine)
   }
 
   fn from_parts(
@@ -105,7 +118,10 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
 
     let manifest_head = ManifestHead::from_manifest(&manifest);
-    let level_view = Rc::new(LevelView::from_sst_li(manifest.sst_li));
+    let level_view = Rc::new(LevelView::from_sst_li_with_domain(
+      manifest.sst_li,
+      cfg.filter_key_domain,
+    ));
     let wal_seg_cache = cfg.wal_seg_cache.clone().unwrap_or_default();
     Self {
       inner: Rc::new(Inner {
@@ -157,7 +173,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       _marker: PhantomData,
     }
   }
+}
 
+impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   /// Returns the shard identifier owned by this engine.
   #[inline]
   pub fn shard_id(&self) -> u64 {
@@ -182,7 +200,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     self.inner.state.borrow().next_seq
   }
 
-  /// Returns an observable snapshot of the unpersisted async loss window and queue depth.
+  /// Returns diagnostic snapshot of level-view queue depth.
   pub fn async_loss_window(&self) -> AsyncLossWindow {
     let st = self.inner.state.borrow();
     AsyncLossWindow {
@@ -197,12 +215,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         .saturating_add(st.in_flight_wal_bytes),
       closed: st.closed,
     }
-  }
-
-  /// Returns a snapshot of SPI block cache hit, miss, sizing, and singleflight counters.
-  #[inline]
-  pub fn cache_stat(&self) -> CacheStat {
-    self.inner.cache.stat()
   }
 
   /// Returns a snapshot of tiered compression read/write byte and latency telemetry.
@@ -328,13 +340,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let _ = self.commit_version_edit_locked(edit).await?;
     Ok(())
   }
-}
 
-impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   pub(crate) async fn commit_version_edit_locked(&self, edit: VersionEdit) -> LsmResult<u64> {
     let (head_snap, level_view_snap, ckpt_ver, edits_since_ckpt) = {
       let st = self.inner.state.borrow();
       validate_edit_against_state(
+        self.inner.cfg.filter_key_domain,
         &st.manifest_head,
         &st.live_sst_ids,
         &edit,
@@ -366,6 +377,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       ..
     } = *st;
     validate_edit_against_state(
+      self.inner.cfg.filter_key_domain,
       manifest_head,
       live_sst_ids,
       &edit,
@@ -392,6 +404,12 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
 }
 
 impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
+  /// Returns a snapshot of SPI block cache hit, miss, sizing, and singleflight counters.
+  #[inline]
+  pub fn cache_stat(&self) -> CacheStat {
+    self.inner.cache.stat()
+  }
+
   /// Returns the persisted low-watermark WAL sequence protected from GC.
   #[inline]
   pub fn low_watermark_seq(&self) -> u64 {
@@ -414,56 +432,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// Returns the minimum `(physical_ms, logical)` among currently in-flight commits, if any.
   pub fn min_in_flight_commit_ts(&self) -> Option<(u64, u32)> {
     self.inner.in_flight_commits.borrow().keys().next().copied()
-  }
-
-  /// Inserts or overwrites one key using the engine's default durability mode.
-  pub async fn put(&self, key: Vec<u8>, val: Vec<u8>) -> LsmResult<u64> {
-    self.write_batch(vec![WalOp::put(key, val)], None).await
-  }
-
-  /// Deletes one key (writes a tombstone) using the engine's default durability mode.
-  pub async fn delete(&self, key: Vec<u8>) -> LsmResult<u64> {
-    self.write_batch(vec![WalOp::delete(key)], None).await
-  }
-
-  /// Applies an atomic mutation batch with group-commit batching and queue backpressure.
-  pub async fn write_batch(
-    &self,
-    op_li: Vec<WalOp>,
-    durability: Option<DurabilityMode>,
-  ) -> LsmResult<u64> {
-    let approx_bytes = validate_wal_ops(&op_li)?;
-    self.wait_backpressure(approx_bytes).await?;
-
-    let mode = durability.unwrap_or(self.inner.cfg.durability);
-    if mode == DurabilityMode::SyncWal {
-      return submit_sync_write(&self.inner, op_li, approx_bytes).await;
-    }
-
-    // Wait only for in-flight SyncWal I/O so AsyncBatch never overtakes uncommitted SyncWal seqs.
-    wait_sync_wal_io_idle(&self.inner).await;
-
-    let bg_spawn = {
-      let mut st = self.inner.state.borrow_mut();
-      if st.closed {
-        return Err(LsmErr::Closed);
-      }
-      let seq = st.next_seq;
-      let rec = WalRecord::new(seq, op_li)?;
-      self.inner.apply_visible(&mut st, rec.op_li(), seq)?;
-      st.pending_wal.push_back((rec, approx_bytes));
-      st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
-      st.next_seq = seq.saturating_add(1);
-      if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
-        self.inner.bg_wal_spawn.get()
-      } else {
-        None
-      }
-    };
-    if let Some(spawn_fn) = bg_spawn {
-      spawn_fn(&self.inner);
-    }
-    Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
 
   /// Persists queued async WAL records without draining them before durable confirmation.
@@ -502,12 +470,98 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     if up_to_seq == 0 {
       return Ok(0);
     }
-    prune_obsolete_edits(&self.inner.obj, self.inner.cfg.shard_id, up_to_seq).await
+    prune_obsolete_edits(
+      &self.inner.obj,
+      self.inner.cfg.shard_id,
+      &self.inner.cfg.scope,
+      self.inner.cfg.epoch,
+      up_to_seq,
+    )
+    .await
+  }
+
+  /// Immediately marks this engine closed, aborts any queued background WAL flusher handle,
+  /// evicts shard-scoped WAL cache entries, and wakes queued waiters without remote GC I/O.
+  pub fn mark_closed(&self) {
+    let bg_handle = {
+      let mut st = self.inner.state.borrow_mut();
+      st.closed = true;
+      st.force_flush_now = true;
+      st.bg_wal_active = false;
+      st.wal_seg_cache.evict_shard(self.inner.cfg.shard_id);
+      st.bg_wal_handle.take()
+    };
+    if let Some(handle) = bg_handle {
+      handle.abort();
+    }
+    self.inner.bp_notify.notify_waiter_li();
+    self.inner.leader_notify.notify_waiter_li();
+  }
+
+  /// Returns `true` when this engine has been marked closed.
+  #[inline]
+  pub fn is_closed(&self) -> bool {
+    self.inner.state.borrow().closed
+  }
+
+  /// Returns `true` when a background WAL flusher task handle is currently retained.
+  #[inline]
+  pub fn has_bg_wal_handle(&self) -> bool {
+    self.inner.state.borrow().bg_wal_handle.is_some()
+  }
+}
+
+impl<O: ObjStore + ObjStreamStore, D, C: BlockCache> LsmEngine<O, D, C> {
+  /// Inserts or overwrites one key using the engine's default durability mode.
+  pub async fn put(&self, key: Vec<u8>, val: Vec<u8>) -> LsmResult<u64> {
+    self.write_batch(vec![WalOp::put(key, val)], None).await
+  }
+
+  /// Deletes one key (writes a tombstone) using the engine's default durability mode.
+  pub async fn delete(&self, key: Vec<u8>) -> LsmResult<u64> {
+    self.write_batch(vec![WalOp::delete(key)], None).await
+  }
+
+  /// Applies an atomic mutation batch with group-commit batching and queue backpressure.
+  pub async fn write_batch(
+    &self,
+    op_li: Vec<WalOp>,
+    durability: Option<DurabilityMode>,
+  ) -> LsmResult<u64> {
+    let approx_bytes = validate_wal_ops(&op_li)?;
+    self.wait_backpressure(approx_bytes).await?;
+
+    let mode = durability.unwrap_or(self.inner.cfg.durability);
+    if mode == DurabilityMode::SyncWal {
+      return submit_sync_write(&self.inner, op_li, approx_bytes).await;
+    }
+
+    wait_sync_wal_io_idle(&self.inner).await;
+
+    let bg_spawn = {
+      let mut st = self.inner.state.borrow_mut();
+      if st.closed {
+        return Err(LsmErr::Closed);
+      }
+      let seq = st.next_seq;
+      let rec = WalRecord::new(seq, op_li)?;
+      self.inner.apply_visible(&mut st, rec.op_li(), seq)?;
+      st.pending_wal.push_back((rec, approx_bytes));
+      st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
+      st.next_seq = seq.saturating_add(1);
+      if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
+        self.inner.bg_wal_spawn.get()
+      } else {
+        None
+      }
+    };
+    if let Some(spawn_fn) = bg_spawn {
+      spawn_fn(&self.inner);
+    }
+    Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
 
   /// Freezes active memory and atomically publishes SST + Manifest via CAS and EpochFence.
-  ///
-  /// Frozen layers and WAL records stay intact until Manifest publication succeeds.
   pub async fn flush(&self) -> LsmResult<Option<SstMeta>> {
     let _flush_guard = self.inner.flush_gate.lock().await;
     let _busy_guard = FlushBusyGuard::enter(&self.inner);
@@ -517,7 +571,10 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       if st.in_flight_flush.is_none() {
         if !st.active.is_empty() {
           let max_seq = st.active_max_seq;
-          let table = Rc::new(mem::take(&mut st.active));
+          let table = Rc::new(mem::replace(
+            &mut st.active,
+            MemTable::with_domain(self.inner.cfg.filter_key_domain),
+          ));
           st.active_byte = 0;
           st.active_max_seq = 0;
           st.imm_li.push(ImmLayer { max_seq, table });
@@ -572,9 +629,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     };
 
-    // Flush pending async WAL records covered by `inflight.flushed_seq` before
-    // publishing `Manifest.wal_flushed_seq` or trimming `pending_wal`, so CDC
-    // consumers never hit a sequence gap after a manual or backpressure flush.
     if self
       .inner
       .state
@@ -606,36 +660,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
     self.inner.bp_notify.notify_waiter_li();
     Ok(Some(meta))
-  }
-
-  /// Immediately marks this engine closed, aborts any queued background WAL flusher handle,
-  /// evicts shard-scoped WAL cache entries, and wakes queued waiters without remote GC I/O.
-  pub fn mark_closed(&self) {
-    let bg_handle = {
-      let mut st = self.inner.state.borrow_mut();
-      st.closed = true;
-      st.force_flush_now = true;
-      st.bg_wal_active = false;
-      st.wal_seg_cache.evict_shard(self.inner.cfg.shard_id);
-      st.bg_wal_handle.take()
-    };
-    if let Some(handle) = bg_handle {
-      handle.abort();
-    }
-    self.inner.bp_notify.notify_waiter_li();
-    self.inner.leader_notify.notify_waiter_li();
-  }
-
-  /// Returns `true` when this engine has been marked closed.
-  #[inline]
-  pub fn is_closed(&self) -> bool {
-    self.inner.state.borrow().closed
-  }
-
-  /// Returns `true` when a background WAL flusher task handle is currently retained.
-  #[inline]
-  pub fn has_bg_wal_handle(&self) -> bool {
-    self.inner.state.borrow().bg_wal_handle.is_some()
   }
 
   /// Stops accepting new writes and drains queued sync writes, WAL, and all MemTable layers.
@@ -686,31 +710,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     Ok(())
   }
 
-  /// Point read traversing `active -> imm_li -> L0(newest..oldest) -> L1 -> L2 -> ...`.
-  pub async fn get(&self, key: &[u8]) -> LsmResult<Option<Vec<u8>>> {
-    let level_view = {
-      let st = self.inner.state.borrow();
-      if let Some(entry) = st.active.get(key) {
-        return Ok(entry.map(|s| s.to_vec()));
-      }
-      for imm in st.imm_li.iter().rev() {
-        if let Some(entry) = imm.table.get(key) {
-          return Ok(entry.map(|s| s.to_vec()));
-        }
-      }
-      Rc::clone(&st.level_view)
-    };
-
-    let mut candidates = Vec::new();
-    level_view.point_candidates(key, &mut candidates);
-    for meta in candidates {
-      if let Some(found) = self.get_in_sst(meta, key).await? {
-        return Ok(found);
-      }
-    }
-    Ok(None)
-  }
-
   async fn wait_backpressure(&self, incoming_bytes: usize) -> LsmResult<()> {
     loop {
       let action = {
@@ -752,6 +751,32 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         _ => wait_bp_signal(&self.inner).await,
       }
     }
+  }
+}
+
+impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
+  /// Point read traversing `active -> imm_li -> L0(newest..oldest) -> L1 -> L2 -> ...`.
+  pub async fn get(&self, key: &[u8]) -> LsmResult<Option<Vec<u8>>> {
+    let cands: Vec<SstMeta> = {
+      let st = self.inner.state.borrow();
+      if let Some(entry) = st.active.get(key) {
+        return Ok(entry.map(<[u8]>::to_vec));
+      }
+      for layer in st.imm_li.iter().rev() {
+        if let Some(entry) = layer.table.get(key) {
+          return Ok(entry.map(<[u8]>::to_vec));
+        }
+      }
+      let mut refs = Vec::new();
+      st.level_view.point_candidates(key, &mut refs);
+      refs.into_iter().cloned().collect()
+    };
+    for meta in &cands {
+      if let Some(val_opt) = self.get_in_sst(meta, key).await? {
+        return Ok(val_opt);
+      }
+    }
+    Ok(None)
   }
 }
 

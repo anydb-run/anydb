@@ -1,47 +1,31 @@
-//! Per-database durable epoch-tagged 32-bit write transaction-id allocator.
+//! Per-database durable epoch-tagged 64-bit write transaction-id allocator.
 //!
 //! PostgreSQL reserves transaction identifiers `0..=2` (invalid, bootstrap and
-//! frozen). Rather than truncating a 64-bit TSO (which wraps every 16384 ms),
-//! each `(org_id, db_id)` database owns one durable watermark row in
-//! `SYS_AUTOID` under [`crate::AUTOID_KIND_TXID`], storing a fixed 29-byte
-//! versioned, scoped and CRC32-protected frame containing only the granted
-//! batch count `epoch`. The next unallocated transaction identifier is derived
-//! strictly as `FIRST_NORMAL_TXID + TXID_BATCH_SIZE * epoch`. Each compute core
-//! caches disjoint unconsumed batch tails in a lock-free `RefCell`, so
-//! steady-state writes never touch the control plane per transaction or per row.
-//!
-//! When fewer than one batch remains before `u32::MAX` (or `epoch` would
-//! overflow), allocation fails loudly with [`Error::TxIdExhausted`] instead of
-//! wrapping back into reserved or potentially live transaction identifiers.
+//! frozen). Each `(org_id, db_id)` database stores a minimal `epoch: u64`
+//! watermark row in `SYS_AUTOID` under [`crate::AUTOID_KIND_TXID`], relying on
+//! the KV key `txid_watermark_key(org_id, db_id)` for scope and on the KV/LSM
+//! layer for block integrity. The next unallocated 64-bit identifier is derived
+//! strictly as `FIRST_NORMAL_TXID + TXID_BATCH_SIZE * epoch` with no 32-bit
+//! wraparound or exhaustion cap.
 
 use std::{cell::RefCell, time::Duration};
 
 use anydb_base::TimeoutBudget;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
-use crc32c_simd::crc32c;
 use hio_exec::sleep;
 
 use crate::{
-  CatalogMutation, Error, Result, commit_txn_mutations, is_cas_conflict, txid_watermark_key,
+  CatalogMutation, Error, Result, codec::decode_icode, commit_txn_mutations, is_cas_conflict,
+  txid_watermark_key,
 };
 
 /// Smallest normal PostgreSQL-compatible write transaction identifier.
 ///
 /// Identifiers `0` (invalid), `1` (bootstrap) and `2` (frozen) are reserved.
-pub const FIRST_NORMAL_TXID: u32 = 3;
+pub const FIRST_NORMAL_TXID: u64 = 3;
 
-/// Fixed number of transaction identifiers reserved per TiKV CAS round trip.
+/// Fixed number of transaction identifiers reserved per KV CAS round trip.
 pub const TXID_BATCH_SIZE: u64 = 4096;
-
-/// Format version byte of durable transaction-id watermark frames.
-const TXID_WATERMARK_VERSION: u8 = 2;
-
-/// Exact byte length of one durable scoped watermark frame:
-/// `version(1) | org_id(8) | db_id(8) | epoch(8) | crc32c(4)`.
-pub const TXID_WATERMARK_LEN: usize = 1 + 8 + 8 + 8 + 4;
-
-/// Exclusive upper bound of the 32-bit transaction identifier space.
-const TXID_SPACE_END: u64 = (u32::MAX as u64) + 1;
 
 /// Maximum CAS retry rounds when contending on one database's watermark row.
 const MAX_CAS_ROUND: usize = 64;
@@ -52,78 +36,38 @@ const CAS_BACKOFF_BASE_MS: u64 = 1;
 /// Maximum backoff between CAS conflict retries.
 const CAS_BACKOFF_MAX_MS: u64 = 32;
 
-/// Durable per-database write transaction-id watermark.
+/// Durable per-database write transaction-id watermark (`epoch: u64`).
 ///
-/// Only the granted batch count is persisted together with format version,
-/// owning `(org_id, db_id)` scope and a Castagnoli CRC32C checksum. The next
-/// transaction id is always derived from `epoch`, preventing independent
-/// corruption of the id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scope `(org_id, db_id)` lives in the KV key and integrity protection lives
+/// in the underlying KV/LSM layer, avoiding duplicate scope or CRC fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct TxIdWatermark {
-  /// Org owning this watermark row.
-  pub org_id: u64,
-  /// Database owning this watermark row.
-  pub db_id: u64,
   /// Strictly increasing count of granted [`TXID_BATCH_SIZE`] batches.
   pub epoch: u64,
 }
 
 impl TxIdWatermark {
-  /// Derives the next unallocated 32-bit transaction identifier as
-  /// `FIRST_NORMAL_TXID + epoch * TXID_BATCH_SIZE`, bounded by `TXID_SPACE_END`.
+  /// Derives the next unallocated 64-bit transaction identifier as
+  /// `FIRST_NORMAL_TXID + epoch * TXID_BATCH_SIZE`.
   #[inline]
   pub fn next_xid(self) -> Option<u64> {
     let offset = self.epoch.checked_mul(TXID_BATCH_SIZE)?;
-    let next = u64::from(FIRST_NORMAL_TXID).checked_add(offset)?;
-    (next <= TXID_SPACE_END).then_some(next)
+    FIRST_NORMAL_TXID.checked_add(offset)
   }
 
-  /// Encodes `(version, org_id, db_id, epoch, crc32c)` into 29 big-endian bytes.
+  /// Encodes `epoch` using canonical `icode` framing.
   #[inline]
-  pub fn encode(self) -> [u8; TXID_WATERMARK_LEN] {
-    let org = self.org_id.to_be_bytes();
-    let db = self.db_id.to_be_bytes();
-    let epoch = self.epoch.to_be_bytes();
-    let mut out = [0u8; TXID_WATERMARK_LEN];
-    out[0] = TXID_WATERMARK_VERSION;
-    out[1..9].copy_from_slice(&org);
-    out[9..17].copy_from_slice(&db);
-    out[17..25].copy_from_slice(&epoch);
-    let checksum = crc32c(&out[..25]).to_be_bytes();
-    out[25..29].copy_from_slice(&checksum);
-    out
+  pub fn encode(self) -> Vec<u8> {
+    icode::encode(&self)
   }
 
-  /// Decodes a durable watermark, verifying length, version, checksum, scope
-  /// and derived transaction-id bounds.
-  pub fn decode(raw: &[u8], expected_org_id: u64, expected_db_id: u64) -> Result<Self> {
-    if raw.len() != TXID_WATERMARK_LEN {
+  /// Decodes a durable watermark, rejecting empty/corrupt payloads, zero epoch, and `u64` overflow.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let wm: Self = decode_icode(raw)?;
+    if wm.epoch == 0 {
       return Err(Error::CorruptValue);
     }
-    let (body, crc_raw) = raw.split_last_chunk::<4>().ok_or(Error::CorruptValue)?;
-    if crc32c(body) != u32::from_be_bytes(*crc_raw) {
-      return Err(Error::CorruptValue);
-    }
-    let (&version, rest) = body.split_first().ok_or(Error::CorruptValue)?;
-    if version != TXID_WATERMARK_VERSION {
-      return Err(Error::CorruptValue);
-    }
-    let (org_raw, rest) = rest.split_first_chunk::<8>().ok_or(Error::CorruptValue)?;
-    let (db_raw, epoch_raw) = rest.split_first_chunk::<8>().ok_or(Error::CorruptValue)?;
-    let (epoch_raw, _) = epoch_raw
-      .split_first_chunk::<8>()
-      .ok_or(Error::CorruptValue)?;
-    let org_id = u64::from_be_bytes(*org_raw);
-    let db_id = u64::from_be_bytes(*db_raw);
-    let epoch = u64::from_be_bytes(*epoch_raw);
-    if org_id != expected_org_id || db_id != expected_db_id || epoch == 0 {
-      return Err(Error::CorruptValue);
-    }
-    let wm = Self {
-      org_id,
-      db_id,
-      epoch,
-    };
     if wm.next_xid().is_none() {
       return Err(Error::CorruptValue);
     }
@@ -131,7 +75,7 @@ impl TxIdWatermark {
   }
 }
 
-/// Core-local disjoint range `[cur, end)` already persisted in TiKV.
+/// Core-local disjoint range `[cur, end)` already persisted in KV.
 #[derive(Debug, Clone, Copy)]
 struct LocalRange {
   cur: u64,
@@ -150,14 +94,14 @@ struct LocalPool {
 
 impl LocalPool {
   /// Hands out the next identifier from the lowest cached range without touching KV.
-  fn take(&mut self) -> Option<u32> {
+  fn take(&mut self) -> Option<u64> {
     let range = self.range_li.last_mut()?;
     let assigned = range.cur;
-    range.cur += 1;
+    range.cur = range.cur.saturating_add(1);
     if range.cur >= range.end {
       self.range_li.pop();
     }
-    u32::try_from(assigned).ok()
+    Some(assigned)
   }
 
   /// Inserts a newly granted tail range without discarding any cached range.
@@ -172,7 +116,7 @@ impl LocalPool {
   }
 }
 
-/// Per-core, per-database batch allocator for durable 32-bit write transaction ids.
+/// Per-core, per-database batch allocator for durable 64-bit write transaction ids.
 ///
 /// The allocator uses `RefCell` instead of atomics or mutexes because each core
 /// runs on its own single-threaded runtime and owns one `Rc<TxIdAllocator>` per
@@ -184,6 +128,12 @@ pub struct TxIdAllocator<B: KvStore> {
   key: Vec<u8>,
   budget: TimeoutBudget,
   local: RefCell<LocalPool>,
+}
+
+fn txid_u64_overflow() -> Error {
+  Error::Wire(anydb_base::Error::LimitExceeded(
+    "write transaction id u64 overflow",
+  ))
 }
 
 impl<B: KvStore> TxIdAllocator<B> {
@@ -226,37 +176,31 @@ impl<B: KvStore> TxIdAllocator<B> {
 
   /// Allocates from the core-local cached range without issuing any RPC.
   #[inline]
-  pub fn try_alloc_local(&self) -> Option<u32> {
+  pub fn try_alloc_local(&self) -> Option<u64> {
     self.local.borrow_mut().take()
   }
 
-  /// Allocates one unique normal write transaction identifier (`>= FIRST_NORMAL_TXID`).
-  pub async fn alloc(&self) -> Result<u32> {
+  /// Allocates one unique normal 64-bit write transaction identifier (`>= FIRST_NORMAL_TXID`).
+  pub async fn alloc(&self) -> Result<u64> {
     self.alloc_with_budget(self.budget).await
   }
 
-  /// Allocates one unique normal write transaction identifier under `budget`.
+  /// Allocates one unique normal 64-bit write transaction identifier under `budget`.
   ///
   /// The fast path bumps the core-local cursor with zero RPCs. Only when the
-  /// cached batch is exhausted does this issue an optimistic TiKV CAS to claim
+  /// cached batch is exhausted does this issue an optimistic KV CAS to claim
   /// the next disjoint batch.
-  pub async fn alloc_with_budget(&self, budget: TimeoutBudget) -> Result<u32> {
+  pub async fn alloc_with_budget(&self, budget: TimeoutBudget) -> Result<u64> {
     if let Some(xid) = self.try_alloc_local() {
       return Ok(xid);
     }
     let (batch_start, batch_end) = self.reserve_batch(budget).await?;
-    let assigned = u32::try_from(batch_start).map_err(|_| Error::TxIdExhausted {
-      org_id: self.org_id,
-      db_id: self.db_id,
-      epoch: 0,
-      next_xid: batch_start,
-    })?;
     // Install only the unused tail so two concurrent refills on the same core
     // preserve every unconsumed identifier without ever reusing the leader.
     if let Some(tail_start) = batch_start.checked_add(1) {
       self.local.borrow_mut().merge_tail(tail_start, batch_end);
     }
-    Ok(assigned)
+    Ok(batch_start)
   }
 
   /// Reserves one disjoint `[start, end)` batch through optimistic MVCC CAS.
@@ -266,48 +210,13 @@ impl<B: KvStore> TxIdAllocator<B> {
       let txn = self.backend.begin(deadline).await?;
       let raw_opt = txn.get(&self.key, deadline).await?;
       let (seen, prev) = match raw_opt {
-        Some(raw) => (true, TxIdWatermark::decode(&raw, self.org_id, self.db_id)?),
-        None => (
-          false,
-          TxIdWatermark {
-            org_id: self.org_id,
-            db_id: self.db_id,
-            epoch: 0,
-          },
-        ),
+        Some(raw) => (true, TxIdWatermark::decode(&raw)?),
+        None => (false, TxIdWatermark { epoch: 0 }),
       };
-      let prev_next_xid = prev.next_xid().ok_or(Error::TxIdExhausted {
-        org_id: self.org_id,
-        db_id: self.db_id,
-        epoch: prev.epoch,
-        next_xid: TXID_SPACE_END,
-      })?;
-      let remaining = TXID_SPACE_END.saturating_sub(prev_next_xid);
-      if prev_next_xid > u64::from(u32::MAX) || remaining < TXID_BATCH_SIZE {
-        return Err(Error::TxIdExhausted {
-          org_id: self.org_id,
-          db_id: self.db_id,
-          epoch: prev.epoch,
-          next_xid: prev_next_xid,
-        });
-      }
-      let next_epoch = prev.epoch.checked_add(1).ok_or(Error::TxIdExhausted {
-        org_id: self.org_id,
-        db_id: self.db_id,
-        epoch: prev.epoch,
-        next_xid: prev_next_xid,
-      })?;
-      let next = TxIdWatermark {
-        org_id: self.org_id,
-        db_id: self.db_id,
-        epoch: next_epoch,
-      };
-      let end = next.next_xid().ok_or(Error::TxIdExhausted {
-        org_id: self.org_id,
-        db_id: self.db_id,
-        epoch: prev.epoch,
-        next_xid: prev_next_xid,
-      })?;
+      let prev_next_xid = prev.next_xid().ok_or_else(txid_u64_overflow)?;
+      let next_epoch = prev.epoch.checked_add(1).ok_or_else(txid_u64_overflow)?;
+      let next = TxIdWatermark { epoch: next_epoch };
+      let end = next.next_xid().ok_or_else(txid_u64_overflow)?;
       let cond = if seen {
         WriteCond::IfPresent
       } else {

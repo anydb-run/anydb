@@ -1,31 +1,31 @@
 //! Asynchronous durable storage trait, `hio` filesystem WAL/checkpoint log, and suspendable test log.
 
+mod mem;
+
 use std::{
-  cell::{Cell, RefCell},
-  collections::VecDeque,
-  future::{Future, poll_fn},
+  future::Future,
   io::{Error as StdIoError, ErrorKind},
-  mem::take,
   path::{Path, PathBuf},
   rc::Rc,
-  task::{Poll, Waker},
 };
 
+use hio::buf::{ALIGN_4K, AlignedBuf};
 use hio_trait::{FsDriver, IntoPathView, OpenOpt, SyncMode};
 use quepaxa_io::{ConsensusErr, PersistRecord};
 
+pub use self::mem::{CrashPoint, CrashableMemLog};
 use crate::{
-  codec::{decode_checkpoint, decode_wal_stream, encode_frame},
-  error::{DriverErr, DriverResult},
-  spool::{
-    FsSnapSpoolStore, MemSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolStore, cleanup_snap_tmp_dir,
+  codec::{
+    FrameExpect, FrameSpec, FrameStep, WAL_FRAME_HEADER_LEN, WalIdentity, encode_wal_frame,
+    try_decode_wal_frame,
   },
+  error::{DriverErr, DriverResult},
+  spool::{FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolStore, cleanup_snap_tmp_dir},
 };
 
 const CKPT_FILE: &str = "checkpoint.bin";
 const CKPT_TMP_FILE: &str = "checkpoint.tmp";
 const WAL_FILE: &str = "wal.log";
-const READ_CHUNK_BYTE: usize = 64 * 1024;
 
 /// Asynchronous per-core durable write-ahead log and atomic checkpoint store.
 pub trait DurableLog {
@@ -72,24 +72,129 @@ pub(crate) async fn stat_exists<D: FsDriver>(driver: &D, path: &Path) -> DriverR
   }
 }
 
-async fn read_file_all<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<Vec<u8>> {
-  let stat = driver.file_stat(file).await.map_err(map_io)?;
-  let hint = usize::try_from(stat.size)
-    .map_err(|_| DriverErr::CorruptRecord("durable file size overflows usize".into()))?;
-  let mut out = Vec::with_capacity(hint);
-  let mut chunk = Vec::with_capacity(READ_CHUNK_BYTE);
-  let mut off = 0_u64;
-  loop {
-    chunk.clear();
-    let (res, returned) = driver.file_read_at(file, chunk, off).await;
-    chunk = returned;
+struct StreamLoadOut {
+  last_epoch: u64,
+  records: Vec<PersistRecord>,
+  valid_len: u64,
+  next_seq: u64,
+  tail_crc: u32,
+  saw_zero_tail: bool,
+}
+
+async fn read_stream_aligned<D: FsDriver>(
+  driver: &D,
+  file: &D::File,
+  min_epoch: u64,
+  identity: WalIdentity,
+  is_checkpoint: bool,
+) -> DriverResult<StreamLoadOut> {
+  let mut abuf = AlignedBuf::try_with_cap(ALIGN_4K)
+    .map_err(|_| DriverErr::Io("failed to allocate 4KiB aligned read window".into()))?;
+  let mut buf = Vec::new();
+  let mut pos = 0_usize;
+  let mut file_off = 0_u64;
+  let mut valid_len = 0_u64;
+  let mut next_seq = 0_u64;
+  let mut tail_crc = 0_u32;
+  let mut last_epoch = 0_u64;
+  let mut frame_cnt = 0_u64;
+  let mut saw_zero_tail = false;
+  let mut out = Vec::new();
+
+  'read: loop {
+    abuf.clear();
+    let (res, returned) = driver.file_read_at(file, abuf, file_off).await;
+    abuf = returned;
     let n = res.map_err(map_io)?;
     if n == 0 {
-      return Ok(out);
+      break;
     }
-    out.extend_from_slice(&chunk[..n]);
-    off = off.saturating_add(n as u64);
+    file_off = file_off.saturating_add(n as u64);
+    if !is_checkpoint
+      && pos == buf.len()
+      && n >= WAL_FRAME_HEADER_LEN
+      && abuf[..WAL_FRAME_HEADER_LEN] == [0_u8; WAL_FRAME_HEADER_LEN]
+    {
+      saw_zero_tail = true;
+      break;
+    }
+    buf.extend_from_slice(&abuf[..n]);
+
+    while pos < buf.len() {
+      match try_decode_wal_frame(
+        &buf[pos..],
+        FrameExpect {
+          identity,
+          frame_seq: next_seq,
+          parent_crc: tail_crc,
+          require_checkpoint: false,
+          allow_checkpoint: is_checkpoint,
+        },
+      )? {
+        FrameStep::NeedMore => break,
+        FrameStep::ZeroTail => {
+          if is_checkpoint {
+            return Err(DriverErr::CorruptRecord(
+              "truncated checkpoint frame".into(),
+            ));
+          }
+          saw_zero_tail = true;
+          break 'read;
+        }
+        FrameStep::Ok {
+          epoch,
+          frame_seq,
+          hdr_crc,
+          records,
+          consumed,
+        } => {
+          frame_cnt = frame_cnt.saturating_add(1);
+          last_epoch = epoch;
+          if is_checkpoint || epoch >= min_epoch {
+            out.extend(records);
+          }
+          pos = pos.saturating_add(consumed);
+          valid_len = valid_len.saturating_add(consumed as u64);
+          next_seq = frame_seq.saturating_add(1);
+          tail_crc = hdr_crc;
+        }
+      }
+    }
+
+    if pos > 0 {
+      let rem = buf.len() - pos;
+      if rem > 0 {
+        buf.copy_within(pos.., 0);
+      }
+      buf.truncate(rem);
+      pos = 0;
+    }
   }
+
+  let rem = &buf[pos..];
+  if is_checkpoint {
+    if frame_cnt != 1 || !rem.is_empty() {
+      return Err(DriverErr::CorruptRecord(
+        if frame_cnt == 0 {
+          "truncated checkpoint frame"
+        } else {
+          "unexpected trailing bytes in checkpoint"
+        }
+        .into(),
+      ));
+    }
+  } else if !rem.is_empty() && rem.iter().all(|&b| b == 0) {
+    saw_zero_tail = true;
+  }
+
+  Ok(StreamLoadOut {
+    last_epoch,
+    records: out,
+    valid_len,
+    next_seq,
+    tail_crc,
+    saw_zero_tail,
+  })
 }
 
 pub(crate) async fn write_all_at<D: FsDriver>(
@@ -122,6 +227,9 @@ pub struct HioFsDurableLog<D: FsDriver> {
   dir: PathBuf,
   wal_file: Option<D::File>,
   wal_len: u64,
+  wal_next_seq: u64,
+  wal_parent_crc: u32,
+  identity: WalIdentity,
   epoch: u64,
   loaded: bool,
   fenced: bool,
@@ -215,15 +323,30 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       dir,
       wal_file: Some(wal_file),
       wal_len: 0,
+      wal_next_seq: 0,
+      wal_parent_crc: 0,
+      identity: WalIdentity::default(),
       epoch: 0,
       loaded: false,
       fenced: false,
     })
   }
 
+  /// Binds explicit cluster and replica identity enforced across all checkpoint and WAL frames.
+  #[must_use]
+  pub const fn with_identity(mut self, identity: WalIdentity) -> Self {
+    self.identity = identity;
+    self
+  }
+
   /// Returns the current checkpoint epoch tag.
   pub const fn epoch(&self) -> u64 {
     self.epoch
+  }
+
+  /// Returns the next chained WAL `frame_seq` to be written.
+  pub const fn wal_next_seq(&self) -> u64 {
+    self.wal_next_seq
   }
 
   /// Returns `true` when a fatal persistence failure permanently fenced this log.
@@ -280,13 +403,12 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
         )
         .await
         .map_err(map_io)?;
-      let read_res = read_file_all(&*self.driver, &ckpt_file).await;
+      let read_res = read_stream_aligned(&*self.driver, &ckpt_file, 0, self.identity, true).await;
       let close_res = self.driver.file_close(ckpt_file).await.map_err(map_io);
-      let bytes = read_res?;
+      let ckpt_out = read_res?;
       close_res?;
-      let (epoch, ckpt_recs) = decode_checkpoint(&bytes)?;
-      ckpt_epoch = epoch;
-      records.extend(ckpt_recs);
+      ckpt_epoch = ckpt_out.last_epoch;
+      records.extend(ckpt_out.records);
     }
     self.epoch = ckpt_epoch;
 
@@ -294,13 +416,14 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       .wal_file
       .as_ref()
       .ok_or_else(|| DriverErr::InvalidState("wal handle closed".into()))?;
-    let bytes = read_file_all(&*self.driver, wal_file).await?;
-    let (wal_recs, valid_len) = decode_wal_stream(&bytes, ckpt_epoch)?;
-    records.extend(wal_recs);
-    if valid_len < bytes.len() {
+    let stat = self.driver.file_stat(wal_file).await.map_err(map_io)?;
+    let wal_out =
+      read_stream_aligned(&*self.driver, wal_file, ckpt_epoch, self.identity, false).await?;
+    records.extend(wal_out.records);
+    if !wal_out.saw_zero_tail && wal_out.valid_len < stat.size {
       self
         .driver
-        .file_set_len(wal_file, valid_len as u64)
+        .file_set_len(wal_file, wal_out.valid_len)
         .await
         .map_err(map_io)?;
       self
@@ -309,7 +432,9 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
         .await
         .map_err(map_io)?;
     }
-    self.wal_len = valid_len as u64;
+    self.wal_len = wal_out.valid_len;
+    self.wal_next_seq = wal_out.next_seq;
+    self.wal_parent_crc = wal_out.tail_crc;
     self.loaded = true;
     Ok(records)
   }
@@ -324,7 +449,16 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       ));
     }
     verify_records_snapshots(records)?;
-    let frame = encode_frame(self.epoch, records)?;
+    let (frame, hdr_crc) = encode_wal_frame(
+      FrameSpec {
+        epoch: self.epoch,
+        frame_seq: self.wal_next_seq,
+        parent_crc: self.wal_parent_crc,
+        identity: self.identity,
+        is_checkpoint: false,
+      },
+      records,
+    )?;
     let frame_len = frame.len() as u64;
     let wal_off = self.wal_len;
     let Some(wal_file) = self.wal_file.as_ref() else {
@@ -338,6 +472,8 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       .await
       .map_err(map_io)?;
     self.wal_len = wal_off.saturating_add(frame_len);
+    self.wal_next_seq = self.wal_next_seq.saturating_add(1);
+    self.wal_parent_crc = hdr_crc;
     fence.disarm();
     Ok(())
   }
@@ -356,7 +492,16 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     }
     verify_records_snapshots(records)?;
     let next_epoch = self.epoch.saturating_add(1);
-    let frame = encode_frame(next_epoch, records)?;
+    let (frame, _) = encode_wal_frame(
+      FrameSpec {
+        epoch: next_epoch,
+        frame_seq: 0,
+        parent_crc: 0,
+        identity: self.identity,
+        is_checkpoint: true,
+      },
+      records,
+    )?;
     let tmp_path = self.dir.join(CKPT_TMP_FILE);
     let ckpt_path = self.checkpoint_path();
     let tmp_opt = OpenOpt::new()
@@ -411,264 +556,10 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       .map_err(map_io)?;
 
     self.wal_len = 0;
+    self.wal_next_seq = 0;
+    self.wal_parent_crc = 0;
     self.epoch = next_epoch;
     fence.disarm();
-    Ok(())
-  }
-}
-
-/// Fault injection point modeling power loss during WAL or checkpoint transitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CrashPoint {
-  /// Power loss before appending bytes to the WAL.
-  BeforeWalWrite,
-  /// Partial truncated frame written to WAL tail before power loss.
-  TornWalTail,
-  /// WAL frame synced durably, then power loss occurs before releasing outbound reply.
-  AfterWalSyncBeforeReply,
-  /// Checkpoint written to temp file, then power loss occurs before atomic rename.
-  BeforeSnapRename,
-  /// Checkpoint renamed atomically, then power loss occurs before WAL truncation.
-  AfterSnapRenameBeforeWalTruncate,
-}
-
-#[derive(Default)]
-struct PersistGate {
-  paused: bool,
-  in_flight: usize,
-  resume_wakers: VecDeque<Waker>,
-  arrived_wakers: VecDeque<Waker>,
-}
-
-#[derive(Default)]
-struct MemState {
-  checkpoint: Vec<u8>,
-  wal: Vec<u8>,
-  epoch: u64,
-}
-
-/// Deterministic async in-memory durable log supporting power-loss and suspension injection.
-#[derive(Clone)]
-pub struct CrashableMemLog {
-  state: Rc<RefCell<MemState>>,
-  gate: Rc<RefCell<PersistGate>>,
-  epoch: u64,
-  armed: Rc<Cell<Option<CrashPoint>>>,
-  fenced: bool,
-}
-
-impl Default for CrashableMemLog {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-impl CrashableMemLog {
-  /// Creates an empty crash-injectable async durable log.
-  pub fn new() -> Self {
-    Self {
-      state: Rc::new(RefCell::new(MemState::default())),
-      gate: Rc::new(RefCell::new(PersistGate::default())),
-      epoch: 0,
-      armed: Rc::new(Cell::new(None)),
-      fenced: false,
-    }
-  }
-
-  /// Arms a single-shot simulated power loss at `point`.
-  pub fn arm_crash(&self, point: CrashPoint) {
-    self.armed.set(Some(point));
-  }
-
-  /// Pauses future `append_batch` / `replace_checkpoint` completions until [`Self::resume_persist`].
-  pub fn pause_persist(&self) {
-    self.gate.borrow_mut().paused = true;
-  }
-
-  /// Resumes all paused persistence operations and wakes waiting futures.
-  pub fn resume_persist(&self) {
-    let wakers = {
-      let mut g = self.gate.borrow_mut();
-      g.paused = false;
-      take(&mut g.resume_wakers)
-    };
-    for w in wakers {
-      w.wake();
-    }
-  }
-
-  /// Waits until at least one persistence call is suspended inside the pause gate.
-  pub async fn wait_persist_paused(&self) {
-    poll_fn(|cx| {
-      let mut g = self.gate.borrow_mut();
-      if g.in_flight > 0 {
-        return Poll::Ready(());
-      }
-      g.arrived_wakers.push_back(cx.waker().clone());
-      Poll::Pending
-    })
-    .await;
-  }
-
-  /// Creates a fresh log handle observing only previously durable bytes.
-  pub fn reboot(&self) -> Self {
-    Self {
-      state: Rc::clone(&self.state),
-      gate: Rc::new(RefCell::new(PersistGate::default())),
-      epoch: 0,
-      armed: Rc::new(Cell::new(None)),
-      fenced: false,
-    }
-  }
-
-  /// Returns current durable WAL byte length.
-  pub fn wal_len(&self) -> usize {
-    self.state.borrow().wal.len()
-  }
-
-  /// Returns `true` when a durable checkpoint image exists.
-  pub fn has_checkpoint(&self) -> bool {
-    !self.state.borrow().checkpoint.is_empty()
-  }
-
-  /// Returns the current durable checkpoint epoch.
-  pub const fn epoch(&self) -> u64 {
-    self.epoch
-  }
-
-  /// Returns `true` when this log handle self-fenced on a persistence error.
-  pub const fn is_fenced(&self) -> bool {
-    self.fenced
-  }
-
-  fn take_crash(&self, point: CrashPoint) -> bool {
-    if self.armed.get() == Some(point) {
-      self.armed.set(None);
-      true
-    } else {
-      false
-    }
-  }
-
-  async fn wait_gate(&self) {
-    let need_wait = self.gate.borrow().paused;
-    if !need_wait {
-      return;
-    }
-    {
-      let mut g = self.gate.borrow_mut();
-      if !g.paused {
-        return;
-      }
-      g.in_flight += 1;
-      for w in take(&mut g.arrived_wakers) {
-        w.wake();
-      }
-    }
-    struct GateGuard<'a>(&'a Rc<RefCell<PersistGate>>);
-    impl Drop for GateGuard<'_> {
-      fn drop(&mut self) {
-        let mut g = self.0.borrow_mut();
-        g.in_flight = g.in_flight.saturating_sub(1);
-      }
-    }
-    let _guard = GateGuard(&self.gate);
-    poll_fn(|cx| {
-      let mut g = self.gate.borrow_mut();
-      if !g.paused {
-        return Poll::Ready(());
-      }
-      g.resume_wakers.push_back(cx.waker().clone());
-      Poll::Pending
-    })
-    .await;
-  }
-}
-
-impl DurableLog for CrashableMemLog {
-  type Spool = MemSnapSpoolStore;
-
-  fn snap_spool(&self) -> Self::Spool {
-    MemSnapSpoolStore
-  }
-
-  async fn load(&mut self) -> DriverResult<Vec<PersistRecord>> {
-    if self.fenced {
-      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
-    }
-    let mut records = Vec::new();
-    let mut st = self.state.borrow_mut();
-    let ckpt_epoch = if st.checkpoint.is_empty() {
-      0
-    } else {
-      let (epoch, ckpt_recs) = decode_checkpoint(&st.checkpoint)?;
-      records.extend(ckpt_recs);
-      epoch
-    };
-    st.epoch = ckpt_epoch;
-    self.epoch = ckpt_epoch;
-    if !st.wal.is_empty() {
-      let (wal_recs, valid_len) = decode_wal_stream(&st.wal, ckpt_epoch)?;
-      records.extend(wal_recs);
-      if valid_len < st.wal.len() {
-        st.wal.truncate(valid_len);
-      }
-    }
-    Ok(records)
-  }
-
-  async fn append_batch(&mut self, records: &[PersistRecord]) -> DriverResult<()> {
-    if self.fenced {
-      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
-    }
-    verify_records_snapshots(records)?;
-    self.wait_gate().await;
-    if self.take_crash(CrashPoint::BeforeWalWrite) {
-      self.fenced = true;
-      return Err(DriverErr::Io("simulated power loss".into()));
-    }
-    let frame = encode_frame(self.epoch, records)?;
-    if self.take_crash(CrashPoint::TornWalTail) {
-      let half = (frame.len() / 2).max(1);
-      self
-        .state
-        .borrow_mut()
-        .wal
-        .extend_from_slice(&frame[..half]);
-      self.fenced = true;
-      return Err(DriverErr::Io("simulated power loss".into()));
-    }
-    self.state.borrow_mut().wal.extend_from_slice(&frame);
-    if self.take_crash(CrashPoint::AfterWalSyncBeforeReply) {
-      self.fenced = true;
-      return Err(DriverErr::Io("simulated power loss".into()));
-    }
-    Ok(())
-  }
-
-  async fn replace_checkpoint(&mut self, records: &[PersistRecord]) -> DriverResult<()> {
-    if self.fenced {
-      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
-    }
-    verify_records_snapshots(records)?;
-    self.wait_gate().await;
-    let next_epoch = self.epoch.saturating_add(1);
-    let frame = encode_frame(next_epoch, records)?;
-    if self.take_crash(CrashPoint::BeforeSnapRename) {
-      self.fenced = true;
-      return Err(DriverErr::Io("simulated power loss".into()));
-    }
-    {
-      let mut st = self.state.borrow_mut();
-      st.checkpoint = frame;
-      st.epoch = next_epoch;
-    }
-    if self.take_crash(CrashPoint::AfterSnapRenameBeforeWalTruncate) {
-      self.fenced = true;
-      return Err(DriverErr::Io("simulated power loss".into()));
-    }
-    self.state.borrow_mut().wal.clear();
-    self.epoch = next_epoch;
     Ok(())
   }
 }

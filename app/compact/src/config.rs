@@ -18,136 +18,84 @@ pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
 /// Default bottommost LSM level where final tombstones can be dropped.
 pub const DEFAULT_BOTTOMMOST_LEVEL: u8 = 6;
 
-/// Shared TLS defaults parsed from `node.nt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct TlsFileCfg {
-  /// TLS mode (`disabled`, `allow`, or `require`).
-  pub mode: Option<String>,
-  /// Path to server certificate PEM.
-  pub cert: Option<String>,
-  /// Path to server private key PEM.
-  pub key: Option<String>,
+struct CompactTlsSection {
+  mode: Option<String>,
+  cert: Option<String>,
+  key: Option<String>,
 }
 
-/// Shared consensus parameters parsed from `node.nt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ConsensusFileCfg {
-  /// Peer QUIC addresses tried when connecting to the cluster object/consensus service.
-  pub seed_li: Vec<String>,
-  /// Optional witness endpoints configured at cluster level.
-  pub witness_li: Option<Vec<String>>,
-  /// Optional consensus peer list (`node_id@ip:port`).
-  pub consensus_peer_li: Option<Vec<String>>,
-  /// Optional non-voting learner flag.
-  pub learner: Option<bool>,
-  /// Optional shard lease TTL in milliseconds.
-  pub lease_ttl_ms: Option<u64>,
-  /// Optional consensus heartbeat interval in milliseconds.
-  pub heartbeat_ms: Option<u64>,
-  /// Optional consensus election timeout in milliseconds.
-  pub election_timeout_ms: Option<u64>,
-  /// Optional initial shard count.
-  pub shard_count: Option<u32>,
-  /// Optional explicit shard IDs hosted at startup.
-  pub init_shard_li: Option<Vec<u64>>,
+struct CompactConsensusSection {
+  seed_li: Vec<String>,
+  witness_li: Option<Vec<String>>,
+  consensus_peer_li: Option<Vec<String>>,
+  learner: Option<bool>,
+  lease_ttl_ms: Option<u64>,
+  heartbeat_ms: Option<u64>,
+  election_timeout_ms: Option<u64>,
+  shard_count: Option<u32>,
+  init_shard_li: Option<Vec<u64>>,
 }
 
-/// Shared auto-increment cache section allowed in `node.nt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct AutoIdFileCfg {
-  /// Maximum cached key entries.
-  pub max_entry: Option<usize>,
-  /// Minimum allocation step.
-  pub min_step: Option<u64>,
-  /// Maximum 64-bit allocation step.
-  pub max_step: Option<u64>,
-  /// Maximum 32-bit allocation step.
-  pub max_step_i32: Option<u64>,
-  /// Cache entry TTL in milliseconds.
-  pub ttl_ms: Option<u64>,
+struct CompactAutoIdSection {
+  max_entry: Option<usize>,
+  min_step: Option<u64>,
+  max_step: Option<u64>,
+  max_step_i32: Option<u64>,
+  ttl_ms: Option<u64>,
 }
 
-/// Shared usage metering section allowed in `node.nt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct UsageFileCfg {
-  /// Flush interval in milliseconds.
-  pub flush_interval_ms: Option<u64>,
-  /// Hourly roll-up retention in days.
-  pub hourly_retention_day: Option<u32>,
-  /// Daily roll-up retention in months.
-  pub daily_retention_month: Option<u32>,
+struct CompactUsageSection {
+  flush_interval_ms: Option<u64>,
+  hourly_retention_day: Option<u32>,
+  daily_retention_month: Option<u32>,
 }
 
-/// Shared storage runtime section allowed in `node.nt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct StorageFileCfg {
-  /// Local storage directory path.
-  pub data_dir: Option<String>,
-  /// Comma-separated cluster peer endpoints.
-  pub peer_endpoint_li: Option<String>,
+struct CompactStorageSection {
+  data_dir: Option<String>,
+  peer_endpoint_li: Option<String>,
 }
 
-/// Raw `node.nt` configuration shared by all `anydb` node daemons.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NodeFileCfg {
-  /// Globally unique node identifier reused as worker identity prefix.
-  pub node_id: String,
-  /// Internal plaintext QUIC peer listen address.
-  pub peer_listen: String,
-  /// Shared consensus section carrying cluster peer seeds.
-  pub consensus: ConsensusFileCfg,
-  /// Worker core count (defaults to `1` for `anydb-compactd`).
-  pub worker_core_cnt: Option<usize>,
-  /// Optional CPU core pinning list.
-  pub pin_cpu_li: Option<Vec<usize>>,
-  /// Optional node local data directory.
-  pub data_dir: Option<String>,
-  /// Optional comma-separated peer endpoints.
-  pub peer_endpoint_li: Option<String>,
-  /// Optional admin HTTP listen address.
-  pub admin_listen: Option<String>,
-  /// Optional local admin Unix domain socket path.
-  pub admin_uds: Option<String>,
-  /// Optional node private key path.
-  pub node_key: Option<String>,
-  /// Optional Unix socket directory.
-  pub uds_dir: Option<String>,
-  /// Optional default TLS section.
-  pub tls: Option<TlsFileCfg>,
-  /// Optional top-level TLS mode alias.
-  pub tls_mode: Option<String>,
-  /// Optional top-level TLS certificate alias.
-  pub tls_cert: Option<String>,
-  /// Optional top-level TLS private key alias.
-  pub tls_key: Option<String>,
-  /// Optional storage runtime section.
-  pub storage: Option<StorageFileCfg>,
-  /// Optional auto-increment cache section.
-  pub autoid: Option<AutoIdFileCfg>,
-  /// Optional usage metering section.
-  pub usage: Option<UsageFileCfg>,
-  /// Optional graceful shutdown drain timeout in milliseconds.
-  pub shutdown_grace_ms: Option<u64>,
-  /// Optional KV role override flag.
-  pub kv_enabled: Option<bool>,
-  /// Optional consensus role override flag.
-  pub consensus_enabled: Option<bool>,
-  /// Optional peer KV endpoints.
-  pub kv_peer_li: Option<Vec<String>>,
-  /// Optional peer object-store endpoints.
-  pub obj_peer_li: Option<Vec<String>>,
+struct CompactNodeFileCfg {
+  node_id: String,
+  peer_listen: String,
+  consensus: CompactConsensusSection,
+  worker_core_cnt: Option<usize>,
+  pin_cpu_li: Option<Vec<usize>>,
+  data_dir: Option<String>,
+  peer_endpoint_li: Option<String>,
+  admin_listen: Option<String>,
+  admin_uds: Option<String>,
+  node_key: Option<String>,
+  uds_dir: Option<String>,
+  tls: Option<CompactTlsSection>,
+  tls_mode: Option<String>,
+  tls_cert: Option<String>,
+  tls_key: Option<String>,
+  storage: Option<CompactStorageSection>,
+  autoid: Option<CompactAutoIdSection>,
+  usage: Option<CompactUsageSection>,
+  shutdown_grace_ms: Option<u64>,
+  kv_enabled: Option<bool>,
+  consensus_enabled: Option<bool>,
+  kv_peer_li: Option<Vec<String>>,
+  obj_peer_li: Option<Vec<String>>,
 }
 
-/// Raw `compact.nt` configuration dedicated to compaction worker tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CompactFileCfg {
+struct CompactModuleFileCfg {
   /// Whether compaction worker execution is enabled (defaults to `true`).
   pub enabled: Option<bool>,
   /// Local scratch / staging work directory for compaction operations.
@@ -251,11 +199,12 @@ pub fn parse_conf_pair(
   node_raw: &str,
   compact_raw: &str,
 ) -> Result<CompactCfg, ConfigErr> {
-  let node: NodeFileCfg = serde_nt::from_str(node_raw).map_err(|source| ConfigErr::Parse {
-    file: "node.nt",
-    source,
-  })?;
-  let compact: CompactFileCfg =
+  let node: CompactNodeFileCfg =
+    serde_nt::from_str(node_raw).map_err(|source| ConfigErr::Parse {
+      file: "node.nt",
+      source,
+    })?;
+  let compact: CompactModuleFileCfg =
     serde_nt::from_str(compact_raw).map_err(|source| ConfigErr::Parse {
       file: "compact.nt",
       source,

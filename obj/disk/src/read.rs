@@ -90,6 +90,7 @@ impl<V: VolStore> DiskObjStore<V> {
         to_tier_codec(hdr_codec),
         &buf[payload_start..payload_end],
         entry.size_byte as usize,
+        None,
       )
       .map_err(|_| ObjErr::Corrupt {
         expected: entry.checksum.value,

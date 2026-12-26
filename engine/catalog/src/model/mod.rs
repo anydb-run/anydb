@@ -13,7 +13,6 @@ mod object;
 mod partition;
 mod schema;
 mod table;
-pub(crate) mod util;
 
 pub use database::{DatabaseMeta, OrgPolicy};
 pub use ext::{EnumOidExt, MariaDbTableExt, OracleTableExt, PgTableExt, TableExt, TableExtList};

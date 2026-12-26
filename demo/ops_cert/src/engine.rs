@@ -2,12 +2,12 @@
 
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 use anydb_spi_worker::{
   EngineStats, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
-  ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx,
-  TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq,
-  WorkerRes, WorkerResult,
+  ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
+  WorkerResult,
 };
 
 use crate::{
@@ -57,7 +57,7 @@ pub struct DemoSqlTx {
 }
 
 impl SqlTx for DemoSqlTx {
-  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     Ok(self.bridge.exec_sql(stmt)?.row_li)
   }
 
@@ -130,7 +130,7 @@ pub struct DemoSqlBinding {
 impl SqlHost for DemoSqlBinding {
   type Tx = DemoSqlTx;
 
-  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<anydb_spi_worker::SqlRow>> {
+  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     Ok(self.bridge.exec_sql(stmt)?.row_li)
   }
 

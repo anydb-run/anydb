@@ -13,7 +13,7 @@ fn main() -> Result<(), anydb_tuple::Error> {
   row.extend_from_slice(text);
   let aad = RowKeyAad::new(
     KeyspaceId::default(),
-    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x03\x80\x00\x00\x00\x00\x00\x00\x07",
+    b"t\x00\x00\x00\x00\x00\x00\x04\x00r\x03\x80\x00\x00\x00\x00\x00\x00\x07",
   );
   encode_row_layout_xmin(
     &[

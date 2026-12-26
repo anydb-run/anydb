@@ -14,8 +14,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{
-  CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  CodecKind, DeleteCond, DeleteMatch, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{Runtime, spawn_local};
@@ -75,25 +75,26 @@ impl ObjStore for MetaGateStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     if key.as_str().starts_with("sys/pool/obj/") {
-      self.blind_delete_cnt.set(self.blind_delete_cnt.get() + 1);
-    }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    if key.as_str().starts_with("sys/pool/obj/") {
-      self.del_ver_cnt.set(self.del_ver_cnt.get() + 1);
-      if self.fail_next_del_ver.replace(false) {
-        return Err(ObjErr::Backend("injected crash after tombstone".into()));
+      match cond.match_cond {
+        DeleteMatch::Any => {
+          self.blind_delete_cnt.set(self.blind_delete_cnt.get() + 1);
+        }
+        DeleteMatch::IfVersion(ver) if ver > 0 => {
+          self.del_ver_cnt.set(self.del_ver_cnt.get() + 1);
+          if self.fail_next_del_ver.replace(false) {
+            return Err(ObjErr::Backend("injected crash after tombstone".into()));
+          }
+          if self.pause_armed.replace(false) {
+            self.hit.fire();
+            self.resume.wait().await;
+          }
+        }
+        DeleteMatch::IfVersion(_) => {}
       }
-      if self.pause_armed.replace(false) {
-        self.hit.fire();
-        self.resume.wait().await;
-      }
     }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -310,15 +311,25 @@ fn rl5_01_cross_node_and_delete_if_version_preserve_monotonic_versions_without_t
     );
     assert_eq!(node_b.get_ec(&key).await.unwrap(), v3_data);
 
-    // Verify ObjStore::delete_if_version semantics on PoolCluster directly.
+    // Verify ObjStore::delete with DeleteMatch::IfVersion semantics on PoolCluster directly.
     assert!(
       !node_b
-        .delete_if_version(&key, m3.version.saturating_add(1))
+        .delete(&key, DeleteCond::if_version(m3.version.saturating_add(1)))
         .await
         .unwrap()
     );
     assert_eq!(node_b.get_ec(&key).await.unwrap(), v3_data);
-    assert!(node_b.delete_if_version(&key, m3.version).await.unwrap());
-    assert!(!node_b.delete_if_version(&key, m3.version).await.unwrap());
+    assert!(
+      node_b
+        .delete(&key, DeleteCond::if_version(m3.version))
+        .await
+        .unwrap()
+    );
+    assert!(
+      !node_b
+        .delete(&key, DeleteCond::if_version(m3.version))
+        .await
+        .unwrap()
+    );
   });
 }

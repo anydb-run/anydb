@@ -3,7 +3,9 @@ use std::{cell::Cell, mem::size_of, rc::Rc};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealErr, PoolRebalancer, RebalanceCfg};
-use anydb_spi_obj::{ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  DeleteCond, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
 use anydb_spi_type::Epoch;
 
 #[derive(Clone)]
@@ -56,12 +58,8 @@ impl ObjStore for FaultDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(
@@ -97,7 +95,10 @@ async fn bitrot_healer_repairs_corrupt_and_missing_ec_shards() {
       .unwrap();
   }
   // Delete shard 4 to simulate a lost drive alongside corrupt shard 1.
-  drive_li[4].delete(&key_li[4]).await.unwrap();
+  drive_li[4]
+    .delete(&key_li[4], DeleteCond::any())
+    .await
+    .unwrap();
   for d in &drive_li {
     d.reset_put_cnt();
   }

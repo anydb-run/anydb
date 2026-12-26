@@ -43,8 +43,8 @@ use {
   anydb_mock_obj::MemObjStore,
   anydb_obj_server::ObjRpcServer,
   anydb_spi_obj::{
-    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-    RangeSpec, StreamGetReq, StreamPutInit,
+    DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+    ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
   },
 };
 
@@ -574,11 +574,8 @@ impl ObjStore for CountingMemObj {
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.inner.head(key).await
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     self.inner.range_read(key, range).await

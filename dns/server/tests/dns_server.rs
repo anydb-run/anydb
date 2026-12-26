@@ -6,7 +6,7 @@ use core::{
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-use std::{borrow::Cow, net::SocketAddr};
+use std::net::SocketAddr;
 
 use anydb_dns_core::{DNS_SCHEMA_LI, DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
@@ -15,13 +15,11 @@ use anydb_dns_server::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::CdcEvent;
-use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::{
-  ColumnMeta, Handle, IndexMeta, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey, StaticTable,
-  TableMeta, TableSchema,
+  Handle, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey, StaticTable, TableSchema,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
@@ -89,42 +87,6 @@ struct TestHostIpRow {
   v6_ptr_delegated: bool,
   weight: u16,
   reported_ms: u64,
-}
-
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -488,7 +450,11 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
     let mail_rel = KvRelEngine::new(MemKvStore::new());
     for schema in [&MAIL_DOMAIN_SCHEMA, &DKIM_KEY_SCHEMA, &HOST_IP_SCHEMA] {
       mail_rel.register_static_table(schema);
-      mail_rel.register_table(schema_to_table_meta(schema));
+      mail_rel.register_table(
+        schema
+          .to_table_meta()
+          .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+      );
     }
 
     let tenant_id = tenant(2);

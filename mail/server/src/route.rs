@@ -8,11 +8,9 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use mail_auth_core::SrsCodec;
+use smtp_codec::split_mailbox_norm;
 
-use crate::{
-  error::Result,
-  util::{lookup_global_domain, split_mailbox},
-};
+use crate::{error::Result, util::lookup_global_domain};
 
 /// Default SRS bounce acceptance window in UTC days (`ML21`).
 pub const SRS_MAX_AGE_DAYS: u16 = 21;
@@ -112,7 +110,7 @@ pub async fn evaluate_route_with_srs<S: KvStore + Clone, O: ObjStore>(
   srs: Option<&SrsCodec>,
   now_ms: u64,
 ) -> Result<RouteOutcome> {
-  let Some((local_norm, domain_norm)) = split_mailbox(recipient)? else {
+  let Some((local_norm, domain_norm)) = split_mailbox_norm(recipient) else {
     return Ok(RouteOutcome::PermFail {
       code: 550,
       msg: "5.1.1 malformed recipient".to_owned(),
@@ -262,7 +260,7 @@ pub async fn resolve_recipient<S: KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   recipient: &str,
 ) -> Result<Option<(TenantId, u64, String, String)>> {
-  let Some((local_norm, domain_norm)) = split_mailbox(recipient)? else {
+  let Some((local_norm, domain_norm)) = split_mailbox_norm(recipient) else {
     return Ok(None);
   };
   let Some((tenant_id, domain_id)) = lookup_global_domain(plane, &domain_norm).await? else {

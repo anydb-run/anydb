@@ -10,7 +10,8 @@ use anydb_obj_disk::{
   DiskCfg, DiskObjStore, SyncPolicy, probe_raw_or_dir, seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass, VolKind,
+  ChecksumAlg, CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass,
+  VolKind,
 };
 use anydb_spi_type::Epoch;
 use hio::{Runtime, spawn_local};
@@ -107,8 +108,8 @@ fn disk_store_crud_range_and_offset_zero_layout() {
 
     assert!(!dir.0.join("tmp").exists());
     assert!(!dir.0.join("fence").exists());
-    assert!(reopened.delete(&key).await.unwrap());
-    assert!(!reopened.delete(&key).await.unwrap());
+    assert!(reopened.delete(&key, DeleteCond::any()).await.unwrap());
+    assert!(!reopened.delete(&key, DeleteCond::any()).await.unwrap());
   });
 }
 

@@ -104,7 +104,7 @@ pub enum Error {
   #[error("write transaction id {xid} is reserved")]
   ReservedWriteXid {
     /// Rejected transaction identifier.
-    xid: u32,
+    xid: u64,
   },
 
   /// A bound statement, transaction or lock deadline expired.

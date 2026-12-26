@@ -1,51 +1,12 @@
 //! Pure relational catalog, schema, partition, DDL, and fence descriptors.
 
-use alloc::borrow::Cow;
-use core::{fmt, slice};
+use alloc::borrow::{Cow, ToOwned};
+use core::slice;
 
 use anydb_spi_type::{
   ColId, ColSchema, DatabaseId, IndexId, OrgId, OwnedDatum, PartitionId, SchemaId, SchemaVer,
   SqlType, TableId, TenantId,
 };
-
-/// Identifier of one physical colocation group shared by colocated tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct ColocationId(pub u64);
-
-impl ColocationId {
-  /// Wraps a raw colocation identifier.
-  #[inline]
-  pub const fn new(raw: u64) -> Self {
-    Self(raw)
-  }
-
-  /// Returns the raw colocation identifier.
-  #[inline]
-  pub const fn get(self) -> u64 {
-    self.0
-  }
-}
-
-impl fmt::Display for ColocationId {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Display::fmt(&self.0, f)
-  }
-}
-
-impl From<u64> for ColocationId {
-  #[inline]
-  fn from(raw: u64) -> Self {
-    Self(raw)
-  }
-}
-
-impl From<ColocationId> for u64 {
-  #[inline]
-  fn from(value: ColocationId) -> Self {
-    value.0
-  }
-}
 
 /// Logical kind of one catalog table object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -529,8 +490,6 @@ pub struct TableMeta {
   pub handle: HandleLayout,
   /// Columns forming the colocation shard prefix (`b's' || len || shard`).
   pub shard_by: Vec<ColId>,
-  /// Optional logical colocation group identifier.
-  pub colocation_group: Option<ColocationId>,
   /// Column descriptors in `col_id` order.
   pub column_li: Vec<ColumnMeta>,
   /// Secondary index descriptors.
@@ -560,6 +519,15 @@ impl TableMeta {
   #[inline]
   pub fn is_colocated(&self) -> bool {
     !self.shard_by.is_empty()
+  }
+
+  /// Overrides the logical database and schema scope of this table metadata.
+  #[inline]
+  #[must_use]
+  pub const fn with_db_schema(mut self, db_id: DatabaseId, schema_id: SchemaId) -> Self {
+    self.db_id = db_id;
+    self.schema_id = schema_id;
+    self
   }
 }
 
@@ -640,6 +608,43 @@ impl TableSchema {
   #[inline]
   pub fn is_hidden(&self, col_id: ColId) -> bool {
     self.hidden_col_li.contains(&col_id)
+  }
+
+  /// Converts this static table schema into a [`TableMeta`] descriptor.
+  #[must_use]
+  pub fn to_table_meta(&self) -> TableMeta {
+    let column_li = self
+      .col_li
+      .iter()
+      .map(|col| {
+        let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+        meta.not_null = col.not_null;
+        meta
+      })
+      .collect();
+    let index_li = self
+      .index_li
+      .iter()
+      .map(|idx| {
+        IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+      })
+      .collect();
+    TableMeta {
+      org_id: OrgId::new(0),
+      db_id: DatabaseId::new(0),
+      schema_id: SchemaId::new(0),
+      table_id: self.table_id,
+      name: self.name.to_owned(),
+      kind: self.kind,
+      version: SchemaVer::new(1),
+      handle: self.handle.to_handle_layout(),
+      shard_by: self.shard_by.to_vec(),
+      column_li,
+      index_li,
+      partition: None,
+      rls: false,
+      force_rls: false,
+    }
   }
 }
 

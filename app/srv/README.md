@@ -36,23 +36,47 @@ The policy is built only from server configuration and exposes no setter, so a c
 ```rust
 use std::process::ExitCode;
 
-use anydb_srv::{PgPlugin, PluginFuncDef, PluginManifest, ServerApp};
+use anydb_spi_plugin::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginSetBuf,
+};
+use anydb_spi_type::{Datum, OwnedDatum};
+use anydb_srv::app::{PgModule, ServerApp};
 
 #[derive(Clone)]
 struct HelloPlugin;
 
 impl PgPlugin for HelloPlugin {
-  fn manifest(&self) -> PluginManifest {
-    PluginManifest::simple("hello_ext", "1.0", "Custom extension example")
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("hello_ext", "1.0", "Custom extension example");
+    &MANIFEST
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    Vec::new()
+  fn invoke_scalar<H: PluginHost + ?Sized>(
+    &self,
+    _name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+  ) -> PluginResult<OwnedDatum> {
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set<H: PluginHost + ?Sized>(
+    &self,
+    _name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    Ok(())
   }
 }
 
 fn main() -> ExitCode {
-  ServerApp::new().with_auto_plugin(HelloPlugin).run_cli()
+  ServerApp::new()
+    .with_module(PgModule)
+    .with_auto_plugin(HelloPlugin)
+    .run_cli()
 }
 ```
 
@@ -76,10 +100,10 @@ Whichever of `pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`, `fuzzystr
 
 ```bash
 cargo build -p anydb_srv --bin anydbd
-target/debug/anydbd --conf-dir /etc/anydb --data-dir /var/lib/anydb --worker-core-cnt 2
+target/debug/anydbd --conf-dir docker/anydb/conf --data-dir /var/lib/anydb --worker-core-cnt 2
 ```
 
-A single node runs hyperconverged (`sql` + `kv` + `obj`) directly on `data_dir` (or `node.nt` + `obj.nt` + `pg.nt` inside `--conf-dir`), with no external coordinator required. Multi-node clusters connect over QUIC `peer_listen` (`N` for KV RPC, `N+1` for Obj RPC, `N+2` for `quepaxa` consensus) using `consensus.witness_li` and `consensus.seed_li` in `node.nt`.
+A single node runs hyperconverged (`sql` + `kv` + `obj`) from `--conf-dir` (`node.nt` is required, with optional `obj.nt` and `pg.nt` beside it), storing everything under `data_dir` with no external coordinator required. Multi-node clusters connect over QUIC `peer_listen` (`N` for KV RPC, `N+1` for Obj RPC, `N+2` for `quepaxa` consensus) using `consensus.witness_li` and `consensus.seed_li` in `node.nt`.
 
 Stop the process with `SIGTERM` or `SIGINT`: the service stops accepting new connections, idle connections receive `FATAL 57P01` and close; active sessions wait at most `--shutdown-grace-ms` before being rolled back via abort tokens and reclaimed on timeout.
 

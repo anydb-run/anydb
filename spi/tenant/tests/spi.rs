@@ -1,6 +1,7 @@
 use anydb_spi_tenant::{
-  AncestorPath, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error,
-  MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, RetireReq, TenantGate,
+  AncestorPath, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub,
+  EventInput, EventInputRef, MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, RetireReq, TenantErr,
+  TenantGate, TenantResult,
 };
 use anydb_spi_type::{EngineId, EngineMask, Epoch, ResourceId, TenantId};
 
@@ -19,10 +20,12 @@ fn ancestor_path_depth_limit_and_containment() {
   assert!(path.contains(tenant(7)));
   assert_eq!(path.parent_id(), Some(tenant(15)));
   assert_eq!(path.tenant_id(), tenant(16));
-  assert_eq!(path.push(tenant(17)), Err(Error::DepthExceeded));
+  assert_eq!(path.push(tenant(17)), Err(TenantErr::DepthExceeded));
   assert!(
     AncestorPath::from_slice(&[tenant(2)])
-      == Err(Error::InvalidArgument("ancestor path must start at root"))
+      == Err(TenantErr::InvalidArgument(
+        "ancestor path must start at root"
+      ))
   );
 }
 
@@ -33,7 +36,7 @@ fn gate_meet_semilattice_properties() {
     require_tls: true,
     quota_exceeded: false,
     engine_mask: EngineMask::from_raw(0b0111),
-    timeout_ceiling: 500,
+    timeout_ceiling: Some(500),
     epoch: Epoch::new(3),
     has_local_rule_mask: EngineMask::from_raw(0b0001),
     has_subtree_sys_rule: false,
@@ -43,7 +46,7 @@ fn gate_meet_semilattice_properties() {
     require_tls: false,
     quota_exceeded: true,
     engine_mask: EngineMask::from_raw(0b0011),
-    timeout_ceiling: 300,
+    timeout_ceiling: Some(300),
     epoch: Epoch::new(5),
     has_local_rule_mask: EngineMask::from_raw(0b0010),
     has_subtree_sys_rule: true,
@@ -53,7 +56,7 @@ fn gate_meet_semilattice_properties() {
     require_tls: false,
     quota_exceeded: false,
     engine_mask: EngineMask::from_raw(0b1111),
-    timeout_ceiling: 900,
+    timeout_ceiling: None,
     epoch: Epoch::new(1),
     has_local_rule_mask: EngineMask::EMPTY,
     has_subtree_sys_rule: true,
@@ -61,10 +64,12 @@ fn gate_meet_semilattice_properties() {
   assert_eq!(a.meet(b), b.meet(a));
   assert_eq!(a.meet(b).meet(c), a.meet(b.meet(c)));
   assert_eq!(a.meet(a), a);
+  assert_eq!(TenantGate::default().timeout_ceiling, None);
+  assert_eq!(c.meet(a).timeout_ceiling, Some(500));
   let merged = a.meet(b).meet(c);
   assert!(merged.suspended);
   assert!(merged.quota_exceeded);
-  assert_eq!(merged.timeout_ceiling, 300);
+  assert_eq!(merged.timeout_ceiling, Some(300));
   assert_eq!(merged.epoch, Epoch::new(5));
   assert_eq!(merged.engine_mask, EngineMask::from_raw(0b0011));
   assert!(merged.has_subtree_sys_rule);
@@ -82,34 +87,34 @@ impl EngineAdapterSpi for TestAdapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> anydb_spi_tenant::Result<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if name.is_empty() {
-      Err(Error::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     } else {
       Ok(())
     }
   }
 
-  fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if bytes.is_empty() {
-      Err(Error::InvalidConfig("empty".into()))
+      Err(TenantErr::InvalidConfig("empty".into()))
     } else {
       Ok(bytes.to_vec())
     }
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_spi_tenant::Result<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: ResourceId::new(req.name.len() as u64).expect("non-zero"),
       incarnation: 1,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> anydb_spi_tenant::Result<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }
@@ -126,7 +131,7 @@ fn engine_hub_static_dispatch_and_unknown_engine_rejected() {
   );
   assert_eq!(
     hub.validate_resource_name(EngineId::PG, "x"),
-    Err(Error::EngineNotRegistered)
+    Err(TenantErr::EngineNotRegistered)
   );
   assert_eq!(
     hub.parse_config(EngineId::new(40), b"cfg"),
@@ -155,33 +160,33 @@ impl<const ID: u16> EngineAdapterSpi for ConstEngine<ID> {
     }
   }
 
-  fn validate_resource_name(name: &str) -> anydb_spi_tenant::Result<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     let expected = if ID == 32 { "e32-" } else { "e63-" };
     if name.starts_with(expected) {
       Ok(())
     } else {
-      Err(Error::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     }
   }
 
-  fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     let mut out = vec![u8::try_from(ID).unwrap_or(u8::MAX)];
     out.extend_from_slice(bytes);
     Ok(out)
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_spi_tenant::Result<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: ResourceId::new(req.incarnation.max(1)).expect("non-zero"),
       incarnation: req.incarnation,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> anydb_spi_tenant::Result<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }
@@ -207,7 +212,7 @@ fn engine_hub_registration_bound_matches_mask_range() {
   );
   assert_eq!(
     hub.credential_mode(EngineId::new(33)),
-    Err(Error::EngineNotRegistered)
+    Err(TenantErr::EngineNotRegistered)
   );
 
   assert_eq!(
@@ -216,7 +221,7 @@ fn engine_hub_registration_bound_matches_mask_range() {
   );
   assert_eq!(
     hub.validate_resource_name(EngineId::new(32), "e63-ok"),
-    Err(Error::InvalidResourceName("e63-ok".into()))
+    Err(TenantErr::InvalidResourceName("e63-ok".into()))
   );
   assert_eq!(
     hub.validate_resource_name(EngineId::new(63), "e63-ok"),
@@ -224,7 +229,7 @@ fn engine_hub_registration_bound_matches_mask_range() {
   );
   assert_eq!(
     hub.validate_resource_name(EngineId::new(63), "e32-ok"),
-    Err(Error::InvalidResourceName("e32-ok".into()))
+    Err(TenantErr::InvalidResourceName("e32-ok".into()))
   );
   assert_eq!(
     hub.parse_config(EngineId::new(32), b"a"),
@@ -276,4 +281,18 @@ fn if117_engine_hub_with_zero_to_63_multi_chain() {
     hub.parse_config(EngineId::new(63), b"z"),
     Ok(vec![63, b'z'])
   );
+}
+
+#[test]
+fn event_input_ref_round_trips_without_allocating_on_borrow() {
+  let borrowed = EventInputRef {
+    engine_id: EngineId::MAIL,
+    source_path: "mail/example.com/inbox",
+    event_kind: "receive",
+    payload: b"hello",
+  };
+  assert!(borrowed.matches_pattern("mail/*#RECEIVE"));
+  let owned: EventInput = borrowed.into();
+  assert_eq!(owned.as_ref(), borrowed);
+  assert_eq!(EventInputRef::from(&owned), borrowed);
 }

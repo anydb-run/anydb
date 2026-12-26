@@ -23,7 +23,7 @@ fn test_aad() -> RowKeyAad<'static> {
 }
 
 fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
-  let crc_pos = frame.len() - 8;
+  let crc_pos = frame.len() - 12;
   let mut hasher = Hasher::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
@@ -91,7 +91,7 @@ fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   assert_eq!(decoded[1].1, OwnedDatum::Uint4(7));
   assert_eq!(decoded[2].1, OwnedDatum::Uint4(9));
 
-  let trailer = &raw[raw.len() - 9..];
+  let trailer = &raw[raw.len() - 13..];
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
@@ -99,7 +99,7 @@ fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   );
 
   let mut corrupt = raw;
-  let last = corrupt.len() - 10;
+  let last = corrupt.len() - 14;
   corrupt[last] ^= 0xFF;
   assert!(matches!(
     decode_row(&corrupt, &projection, &meta, aad),
@@ -127,7 +127,7 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
     value_li
   );
 
-  let xmin = 0x1234_5678;
+  let xmin: u64 = 0x0001_0000_1234_5678;
   let tagged = encode_row_xmin(&value_li, xmin, aad)?;
   assert!(matches!(
     decode_canonical_row(&tagged, &projection, &meta),
@@ -136,9 +136,9 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
   assert_eq!(RowV2::parse(&tagged, aad)?.extra(), xmin);
   assert_eq!(decode_row(&tagged, &projection, &meta, aad)?, value_li);
 
-  // Flipping the least significant bit of `xmin` must be rejected.
+  // Flipping bits in the 64-bit `xmin` trailer must be rejected.
   let mut corrupt = tagged;
-  let last = corrupt.len() - 4;
+  let last = corrupt.len() - 8;
   corrupt[last] ^= 0x01;
   assert!(matches!(
     decode_row(&corrupt, &projection, &meta, aad),

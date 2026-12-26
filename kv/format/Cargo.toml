@@ -15,10 +15,10 @@ workspace = true
 
 [dependencies]
 crc32c_simd.workspace = true
-eliasfano.workspace = true
 icode.workspace = true
 ihash.workspace = true
 prefix_block.workspace = true
 thiserror.workspace = true
 tier_codec.workspace = true
 xor_filter.workspace = true
+zerocopy.workspace = true

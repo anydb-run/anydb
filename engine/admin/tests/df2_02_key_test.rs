@@ -1,7 +1,7 @@
 //! Regression tests for `anydb_admin_core::key` domain validation and canonical key layout.
 
 use anydb_admin_core::key::{parse_usage_pub_manifest_key, usage_pub_manifest_key};
-use anydb_rel_sys::{USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey, schema_to_table_meta};
+use anydb_rel_sys::{USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey};
 use anydb_spi_rel::{RelKey, RelRow, RelTable};
 use anydb_spi_type::EngineId;
 use anydb_store::{DecodedKey, KvRelTable, decode_kv_key};
@@ -66,7 +66,7 @@ fn usage_pub_manifest_key_matches_rel_row_key_and_roundtrips() {
     subject_kind: SUBJECT_DB,
     subject_id: db_id,
   };
-  let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
+  let tbl = KvRelTable::new(USAGE_PUB_SCHEMA.to_table_meta());
   let expected = tbl
     .row_key(&pk.shard_key(), &pk.to_handle())
     .expect("canonical rel_row_key")
@@ -96,7 +96,7 @@ fn rejects_invalid_subject_zero_db_or_overflow_month() {
     None
   );
 
-  let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
+  let tbl = KvRelTable::new(USAGE_PUB_SCHEMA.to_table_meta());
   let bad_subject = UsagePubRowKey {
     tenant_id: 42,
     period_ts: 202503,

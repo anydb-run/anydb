@@ -1,10 +1,14 @@
 //! Framed CRC32C-protected WAL codec with compact 32B header, sequence compression, and torn-tail recovery.
 
-use core::mem::{size_of, take};
+use core::mem::size_of;
 
 use icode::{
   DEFAULT_LIMIT,
   varint::{decode_var_u64, push_var_u64},
+};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32, U64},
 };
 
 use crate::{
@@ -31,17 +35,18 @@ const WAL_FLAG_SPARSE_SEQ: u8 = 1 << 6;
 const WAL_RESERVED_FLAGS_MASK: u8 = 0b0011_1000;
 
 /// Fixed 32-byte little-endian WAL frame header (`magic(4) + ver(2) + codec_flags(1) + reserved(1) + record_cnt(4) + first_seq(8) + raw_len(4) + stored_len(4) + crc32c(4)`).
-#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 struct WalFrameHeader {
   magic: [u8; 4],
-  ver: [u8; 2],
+  ver: U16,
   codec_flags: u8,
   reserved: u8,
-  record_cnt: [u8; 4],
-  first_seq: [u8; 8],
-  raw_len: [u8; 4],
-  stored_len: [u8; 4],
-  crc32c: [u8; 4],
+  record_cnt: U32,
+  first_seq: U64,
+  raw_len: U32,
+  stored_len: U32,
+  crc32c: U32,
 }
 
 /// Fixed WAL frame header length (`32` bytes).
@@ -168,28 +173,6 @@ pub struct WalRecovery {
 }
 
 #[inline]
-fn put_chunk<const N: usize>(dst: &mut &mut [u8], val: [u8; N]) {
-  if let Some((head, tail)) = take(dst).split_first_chunk_mut::<N>() {
-    *head = val;
-    *dst = tail;
-  }
-}
-
-#[inline]
-fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
-  let (head, tail) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
-  *src = tail;
-  Ok(*head)
-}
-
-#[inline]
-fn take_u8_hdr(src: &mut &[u8]) -> FormatResult<u8> {
-  let (head, tail) = src.split_first().ok_or(FormatErr::Truncated)?;
-  *src = tail;
-  Ok(*head)
-}
-
-#[inline]
 fn take_u8_body(src: &mut &[u8]) -> FormatResult<u8> {
   let (head, tail) = src
     .split_first()
@@ -268,18 +251,6 @@ fn decode_ops_from(src: &mut &[u8], limit: usize) -> FormatResult<Vec<WalOp>> {
   Ok(op_li)
 }
 
-impl WalFrameHeader {
-  fn write_prefix(&self, mut dst: &mut [u8]) {
-    put_chunk(&mut dst, self.magic);
-    put_chunk(&mut dst, self.ver);
-    put_chunk(&mut dst, [self.codec_flags, self.reserved]);
-    put_chunk(&mut dst, self.record_cnt);
-    put_chunk(&mut dst, self.first_seq);
-    put_chunk(&mut dst, self.raw_len);
-    put_chunk(&mut dst, self.stored_len);
-  }
-}
-
 fn append_wal_frame_into(
   raw: &[u8],
   codec: CompressionKind,
@@ -300,29 +271,25 @@ fn append_wal_frame_into(
   let stored_len = checked_u32(payload.len())?;
   let codec_flags = (actual_codec as u8 & WAL_CODEC_MASK) | extra_flags;
 
-  let hdr = WalFrameHeader {
+  let mut hdr = WalFrameHeader {
     magic: WAL_MAGIC,
-    ver: FORMAT_VER.to_le_bytes(),
+    ver: U16::new(FORMAT_VER),
     codec_flags,
     reserved: 0,
-    record_cnt: cnt_u32.to_le_bytes(),
-    first_seq: first_seq.to_le_bytes(),
-    raw_len: raw_len.to_le_bytes(),
-    stored_len: stored_len.to_le_bytes(),
-    crc32c: [0; 4],
+    record_cnt: U32::new(cnt_u32),
+    first_seq: U64::new(first_seq),
+    raw_len: U32::new(raw_len),
+    stored_len: U32::new(stored_len),
+    crc32c: U32::ZERO,
   };
 
-  let mut header_prefix = [0_u8; WAL_HEADER_LEN - 4];
-  hdr.write_prefix(&mut header_prefix);
-
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&header_prefix);
+  hasher.update(&hdr.as_bytes()[..WAL_HEADER_LEN - 4]);
   hasher.update(&payload);
-  let sum = hasher.finalize();
+  hdr.crc32c = U32::new(hasher.finalize());
 
   out.reserve(WAL_HEADER_LEN + payload.len());
-  out.extend_from_slice(&header_prefix);
-  out.extend_from_slice(&sum.to_le_bytes());
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(&payload);
   Ok(())
 }
@@ -451,41 +418,38 @@ fn parse_and_verify_wal_header(
   raw: &[u8],
   limits: WalDecodeLimits,
 ) -> FormatResult<ParsedWalFrame<'_>> {
-  if raw.len() < WAL_HEADER_LEN {
+  let Ok((hdr, after_hdr)) = WalFrameHeader::ref_from_prefix(raw) else {
     return Err(FormatErr::Truncated);
-  }
-  let mut cur = raw;
-  let magic = take_bytes::<4>(&mut cur)?;
-  if magic != WAL_MAGIC {
+  };
+  if hdr.magic != WAL_MAGIC {
     return Err(FormatErr::BadMagic);
   }
-  let ver = u16::from_le_bytes(take_bytes::<2>(&mut cur)?);
+  let ver = hdr.ver.get();
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
-  let codec_flags = take_u8_hdr(&mut cur)?;
+  let codec_flags = hdr.codec_flags;
   if codec_flags & WAL_RESERVED_FLAGS_MASK != 0 {
     return Err(FormatErr::InvalidBlock(
       format!("unsupported WAL flags {codec_flags:#x}").into(),
     ));
   }
   let codec = CompressionKind::from_tag(codec_flags & WAL_CODEC_MASK)?;
-  let reserved = take_u8_hdr(&mut cur)?;
-  if reserved != 0 {
+  if hdr.reserved != 0 {
     return Err(FormatErr::InvalidBlock(Box::from(
       "WAL reserved header byte must be zero",
     )));
   }
-  let record_cnt = u32::from_le_bytes(take_bytes::<4>(&mut cur)?);
+  let record_cnt = hdr.record_cnt.get();
   if record_cnt == 0 {
     return Err(FormatErr::InvalidBlock(Box::from(
       "WAL frame record_cnt must be non-zero",
     )));
   }
-  let first_seq = u64::from_le_bytes(take_bytes::<8>(&mut cur)?);
-  let raw_len = u32::from_le_bytes(take_bytes::<4>(&mut cur)?) as usize;
-  let stored_len = u32::from_le_bytes(take_bytes::<4>(&mut cur)?) as usize;
-  let expected = u32::from_le_bytes(take_bytes::<4>(&mut cur)?);
+  let first_seq = hdr.first_seq.get();
+  let raw_len = hdr.raw_len.get() as usize;
+  let stored_len = hdr.stored_len.get() as usize;
+  let expected = hdr.crc32c.get();
 
   if raw_len > limits.max_frame_raw_bytes {
     return Err(FormatErr::PayloadTooLarge {
@@ -499,15 +463,13 @@ fn parse_and_verify_wal_header(
       limit: limits.max_frame_raw_bytes,
     });
   }
-  let payload_end = WAL_HEADER_LEN
-    .checked_add(stored_len)
-    .ok_or(FormatErr::Truncated)?;
-  let payload = raw
-    .get(WAL_HEADER_LEN..payload_end)
-    .ok_or(FormatErr::Truncated)?;
+  let Some((payload, _)) = after_hdr.split_at_checked(stored_len) else {
+    return Err(FormatErr::Truncated);
+  };
+  let payload_end = WAL_HEADER_LEN + stored_len;
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&raw[..WAL_HEADER_LEN - 4]);
+  hasher.update(&hdr.as_bytes()[..WAL_HEADER_LEN - 4]);
   hasher.update(payload);
   let actual = hasher.finalize();
   if expected != actual {

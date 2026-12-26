@@ -5,7 +5,7 @@ use anydb_kv_format::{
   join_bounded, manifest_edit_prefix, parse_manifest_edit_seq, scope_shard_id,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjKey, ObjStore};
+use anydb_spi_obj::{DeleteCond, ListCursor, ListPageReq, ObjKey, ObjStore};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
@@ -137,7 +137,12 @@ pub async fn sweep_manifest_edits<O: ObjStore>(
   let delete_keys: Vec<ObjKey> = delete_li.iter().map(|(_, k)| k.clone()).collect();
   let outcomes = join_bounded(&delete_keys, EDIT_DELETE_CONCURRENCY, |key| {
     let key = key.clone();
-    async move { obj.delete(&key).await.map_err(map_obj_err) }
+    async move {
+      obj
+        .delete(&key, DeleteCond::any())
+        .await
+        .map_err(map_obj_err)
+    }
   })
   .await?;
   let mut deleted_cnt = 0_usize;

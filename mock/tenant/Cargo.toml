@@ -21,4 +21,5 @@ ihash.workspace = true
 
 [dev-dependencies]
 hio_exec.workspace = true
+hio_test_support.workspace = true
 hio_trait.workspace = true

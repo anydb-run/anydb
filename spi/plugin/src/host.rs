@@ -7,7 +7,7 @@ use hio_sync::AbortToken;
 
 use crate::{
   def::{PluginFuncDef, PluginManifest, PluginOpDef, PluginScope, PluginSqlResult, PluginTypeDef},
-  error::PluginResult,
+  error::{PluginErr, PluginResult},
 };
 
 /// Synchronous session host seam exposed to extensions during lifecycle hooks and SQL calls.
@@ -19,16 +19,22 @@ pub trait PluginHost {
   -> PluginResult<PluginSqlResult>;
 
   /// Evaluates a scalar SQL expression using [`Self::exec_sql`].
+  ///
+  /// Returns [`PluginErr::ScriptExec`] when the statement returns zero rows or
+  /// zero columns instead of silently fabricating `OwnedDatum::Null`.
   fn eval_expr(&mut self, expr_sql: &str) -> PluginResult<OwnedDatum> {
     let result = self.exec_sql(expr_sql, true, 1)?;
-    Ok(
-      result
-        .row_li
-        .into_iter()
-        .next()
-        .and_then(|row| row.value_li.into_iter().next())
-        .unwrap_or(OwnedDatum::Null),
-    )
+    let Some(row) = result.row_li.into_iter().next() else {
+      return Err(PluginErr::ScriptExec(
+        format!("eval_expr returned zero rows for `{expr_sql}`").into(),
+      ));
+    };
+    let Some(val) = row.value_li.into_iter().next() else {
+      return Err(PluginErr::ScriptExec(
+        format!("eval_expr returned zero columns for `{expr_sql}`").into(),
+      ));
+    };
+    Ok(val)
   }
 
   /// Reads one session or extension GUC setting if defined.
@@ -89,6 +95,70 @@ pub trait PluginCatalogView {
 
   /// Reads one extension GUC value.
   fn get_guc(&self, name: &str) -> Option<Box<str>>;
+
+  /// Borrows one extension manifest by canonical name without hot-path cloning.
+  fn with_manifest<R>(&self, name: &str, f: impl FnOnce(&PluginManifest) -> R) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.manifest(name).map(|m| f(&m))
+  }
+
+  /// Borrows one function overload by name and argument count without cloning.
+  fn with_func<R>(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    f: impl FnOnce(&PluginFuncDef) -> R,
+  ) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.resolve_func(name, arg_cnt).map(|def| f(&def))
+  }
+
+  /// Borrows one typed function overload by exact argument types without cloning.
+  fn with_func_typed<R>(
+    &self,
+    name: &str,
+    arg_ty_li: &[SqlType],
+    f: impl FnOnce(&PluginFuncDef) -> R,
+  ) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.resolve_func_typed(name, arg_ty_li).map(|def| f(&def))
+  }
+
+  /// Borrows one operator definition by token and operand types without cloning.
+  fn with_op<R>(
+    &self,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+    f: impl FnOnce(&PluginOpDef) -> R,
+  ) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.resolve_op(symbol, left_ty, right_ty).map(|op| f(&op))
+  }
+
+  /// Borrows one custom type descriptor by canonical name without cloning.
+  fn with_type<R>(&self, name: &str, f: impl FnOnce(&PluginTypeDef) -> R) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.resolve_type(name).map(|ty| f(&ty))
+  }
+
+  /// Borrows one extension GUC value without allocating a `Box<str>`.
+  fn with_guc<R>(&self, name: &str, f: impl FnOnce(&str) -> R) -> Option<R>
+  where
+    Self: Sized,
+  {
+    self.get_guc(name).map(|val| f(&val))
+  }
 }
 
 /// Per-query mutable view over the extension registry and session GUCs.

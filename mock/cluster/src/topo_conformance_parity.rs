@@ -124,7 +124,10 @@ pub fn verify_update_endpoints_topo<T: TopoSpi + TopoMutationSpi>(
     })
     .map_err(|e| format!("inc 7 activate failed: {e}"))?;
 
-  let before = topo.member(node).ok_or("member missing before update")?;
+  let (before_ready_roles, before_locality) = {
+    let before = topo.member(node).ok_or("member missing before update")?;
+    (before.ready_roles, before.locality)
+  };
   let v_before = topo.topo_ver();
 
   let ep_v4 = NodeEndpoint::new(
@@ -167,8 +170,8 @@ pub fn verify_update_endpoints_topo<T: TopoSpi + TopoMutationSpi>(
   check(
     after.incarnation == 7
       && after.state == MemberState::Active
-      && after.ready_roles == before.ready_roles
-      && after.locality == before.locality
+      && after.ready_roles == before_ready_roles
+      && after.locality == before_locality
       && after.endpoint_li == new_ep_set,
     "UpdateEndpoints mutated incarnation/state/ready_roles/locality unexpectedly",
   )?;
@@ -266,7 +269,10 @@ pub fn verify_update_endpoints<T: TopoSpi + TopoMutationSpi + RouteSpi>(
     baseline.push((dec.shard, dec.owner));
   }
 
-  let before = cluster.member(node).ok_or("member missing before update")?;
+  let (before_ready_roles, before_locality) = {
+    let before = cluster.member(node).ok_or("member missing before update")?;
+    (before.ready_roles, before.locality)
+  };
   let v_before = cluster.topo_ver();
 
   let ep_v4 = NodeEndpoint::new(
@@ -309,8 +315,8 @@ pub fn verify_update_endpoints<T: TopoSpi + TopoMutationSpi + RouteSpi>(
   check(
     after.incarnation == 7
       && after.state == MemberState::Active
-      && after.ready_roles == before.ready_roles
-      && after.locality == before.locality
+      && after.ready_roles == before_ready_roles
+      && after.locality == before_locality
       && after.endpoint_li == new_ep_set,
     "UpdateEndpoints mutated incarnation/state/ready_roles/locality unexpectedly",
   )?;

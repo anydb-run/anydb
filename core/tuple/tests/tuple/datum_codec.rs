@@ -3,9 +3,10 @@
 use std::borrow::Cow;
 
 use anydb_base::Error as AnydbBaseError;
+use anydb_spi_type::InetAddr;
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32Ref, decode_bool_i64, decode_key, decode_value, encode_key,
-  encode_key_li, encode_value,
+  Error, KeyDatum, VectorFloat32Ref, decode_bool_i64, decode_key, decode_value,
+  encode_inet_key_into, encode_key, encode_key_li, encode_value,
 };
 use ordkey::decode_f64_arr;
 
@@ -206,25 +207,32 @@ fn memcomparable_byte_golden() -> TestResult {
     &KeyDatum::Bytea(Cow::Borrowed(b"abc".as_slice())),
     &mut encoded,
   )?;
-  assert_eq!(encoded, vec![BYTEA_TAG, 97, 98, 99, 0, 0, 0, 0, 0, 250]);
+  assert_eq!(encoded, vec![BYTEA_TAG, 97, 98, 99, 0, 0]);
 
   let mut eight = Vec::new();
   encode_key(
     &KeyDatum::Bytea(Cow::Borrowed(b"12345678".as_slice())),
     &mut eight,
   )?;
-  assert_eq!(
-    eight,
-    vec![
-      BYTEA_TAG, 49, 50, 51, 52, 53, 54, 55, 56, 255, 0, 0, 0, 0, 0, 0, 0, 0, 247,
-    ]
-  );
+  assert_eq!(eight, vec![BYTEA_TAG, 49, 50, 51, 52, 53, 54, 55, 56, 0, 0]);
+
+  let mut with_nul = Vec::new();
+  encode_key(
+    &KeyDatum::Bytea(Cow::Borrowed(b"a\x00b".as_slice())),
+    &mut with_nul,
+  )?;
+  assert_eq!(with_nul, vec![BYTEA_TAG, 97, 0, 255, 98, 0, 0]);
 
   let decoded = {
     let mut cursor = encoded.as_slice();
     decode_key(&mut cursor)?
   };
   assert_eq!(decoded, KeyDatum::Bytea(Cow::Owned(b"abc".to_vec())));
+  let decoded_nul = {
+    let mut cursor = with_nul.as_slice();
+    decode_key(&mut cursor)?
+  };
+  assert_eq!(decoded_nul, KeyDatum::Bytea(Cow::Owned(b"a\x00b".to_vec())));
   Ok(())
 }
 
@@ -303,7 +311,8 @@ fn invalid_tag_is_rejected() {
 fn decode_rejects_truncated_and_malformed_frame() {
   let bad_eof_li = [
     &[BYTEA_TAG, 1, 2, 3][..],
-    &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF][..],
+    &[BYTEA_TAG, 1, 2, 0x00][..],
+    &[BYTEA_TAG, 1, 2, 0x00, 0xFE][..],
   ];
   for bad in bad_eof_li {
     let mut cursor = bad;
@@ -315,11 +324,6 @@ fn decode_rejects_truncated_and_malformed_frame() {
       "{bad:?}"
     );
   }
-  let mut pad_cursor = &[BYTEA_TAG, 1, 2, 3, 4, 5, 6, 7, 8, 0x00][..];
-  assert!(matches!(
-    decode_key(&mut pad_cursor),
-    Err(Error::KeyPadding(0x00))
-  ));
 }
 
 #[test]
@@ -384,10 +388,44 @@ fn vector_key_rejects_noncanonical_negative_zero() -> TestResult {
     &mut key,
   )?;
   decode_key(&mut key.as_slice())?;
-  key[1..5].copy_from_slice(&ordkey::encode_f32_arr(-0.0));
+
+  // Tamper order section to carry non-canonical `-0.0` bits under ordkey framing.
+  let mut bad_order = vec![VECTOR_KEY_TAG];
+  ordkey::encode_bytes(&ordkey::encode_f32_arr(-0.0), &mut bad_order);
+  bad_order.extend_from_slice(&0.0_f32.to_le_bytes());
+  assert!(matches!(
+    decode_key(&mut bad_order.as_slice()),
+    Err(Error::InvalidLength { .. })
+  ));
+
+  // Tamper canonical raw section to carry `-0.0` while order section stays `+0.0`.
+  let raw_start = key.len() - 4;
+  key[raw_start..].copy_from_slice(&(-0.0_f32).to_le_bytes());
   assert!(matches!(
     decode_key(&mut key.as_slice()),
     Err(Error::InvalidLength { .. })
   ));
+  Ok(())
+}
+
+#[test]
+fn inet_key_preserves_pg_prefix_order() -> TestResult {
+  let mut inet_a = Vec::new();
+  let mut inet_b = Vec::new();
+  encode_inet_key_into(
+    InetAddr::V4 {
+      addr: [10, 0, 0, 1],
+      prefix: 8,
+    },
+    &mut inet_a,
+  )?;
+  encode_inet_key_into(
+    InetAddr::V4 {
+      addr: [10, 0, 0, 0],
+      prefix: 32,
+    },
+    &mut inet_b,
+  )?;
+  assert!(inet_a < inet_b);
   Ok(())
 }

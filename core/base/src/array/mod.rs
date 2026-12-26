@@ -28,7 +28,8 @@ use hipstr::LocalHipByt;
 pub use parse::{ParsedArrayText, parse_array_text};
 pub use reader::SqlArrayRef;
 
-use self::elem::{fixed_elem_width, is_valid_varlen_elem};
+use self::elem::is_valid_varlen_elem;
+pub use self::elem::{fixed_elem_width, is_text_like_elem};
 use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,

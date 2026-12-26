@@ -1,8 +1,14 @@
 //! Contiguous byte-arena MemTable with leaf prefix compression and zero-copy cursors.
 
-use core::mem::size_of;
+use core::{cmp::Ordering, mem::size_of};
 
-use crate::error::{LsmErr, LsmResult};
+use anydb_kv_format::FilterKeyDomain;
+use prefix_block::common_prefix_len;
+
+use crate::{
+  error::{LsmErr, LsmResult},
+  keys::compare_domain_keys,
+};
 
 const LEAF_CAP: usize = 128;
 const TOMBSTONE_LEN: u32 = u32::MAX;
@@ -45,8 +51,8 @@ impl Leaf {
     self.entries[0].key(arena)
   }
 
-  fn refresh_prefix(&mut self, arena: &[u8]) {
-    if self.entries.len() < 2 {
+  fn refresh_prefix(&mut self, arena: &[u8], domain: FilterKeyDomain) {
+    if domain != FilterKeyDomain::FullKey || self.entries.len() < 2 {
       self.prefix_len = 0;
       return;
     }
@@ -56,7 +62,12 @@ impl Leaf {
     self.prefix_len = lcp as u16;
   }
 
-  fn search(&self, arena: &[u8], probe: &[u8]) -> Result<usize, usize> {
+  fn search(&self, arena: &[u8], domain: FilterKeyDomain, probe: &[u8]) -> Result<usize, usize> {
+    if domain != FilterKeyDomain::FullKey {
+      return self
+        .entries
+        .binary_search_by(|entry| compare_domain_keys(domain, entry.key(arena), probe));
+    }
     let pfx = self.prefix_len as usize;
     if pfx > 0 && !self.entries.is_empty() {
       let first = self.entries[0].key(arena);
@@ -76,26 +87,27 @@ impl Leaf {
   }
 }
 
-#[inline]
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
 /// Ordered in-memory KV table backed by one contiguous byte arena and compact 2-level B-Tree leaves.
 ///
 /// Eliminates per-key and per-value heap allocations as well as per-node destructor walks, reducing
 /// short-entry metadata to 16 bytes per entry and releasing the whole table in O(1) arena drops.
 #[derive(Default)]
 pub(crate) struct ArenaMemTable {
+  domain: FilterKeyDomain,
   arena: Vec<u8>,
   leaves: Vec<Leaf>,
   len: usize,
 }
 
 impl ArenaMemTable {
-  /// Creates an empty arena-backed MemTable.
-  pub(crate) fn new() -> Self {
-    Self::default()
+  /// Creates an empty arena-backed MemTable with explicit key ordering `domain`.
+  pub(crate) fn with_domain(domain: FilterKeyDomain) -> Self {
+    Self {
+      domain,
+      arena: Vec::new(),
+      leaves: Vec::new(),
+      len: 0,
+    }
   }
 
   /// Returns `true` when zero distinct keys are present.
@@ -121,7 +133,7 @@ impl ArenaMemTable {
     }
     let leaf_idx = self.locate_leaf(key);
     let leaf = &self.leaves[leaf_idx];
-    let slot_idx = leaf.search(&self.arena, key).ok()?;
+    let slot_idx = leaf.search(&self.arena, self.domain, key).ok()?;
     Some(leaf.entries[slot_idx].val(&self.arena))
   }
 
@@ -138,7 +150,7 @@ impl ArenaMemTable {
     }
 
     let leaf_idx = self.locate_leaf(key);
-    match self.leaves[leaf_idx].search(&self.arena, key) {
+    match self.leaves[leaf_idx].search(&self.arena, self.domain, key) {
       Ok(slot_idx) => {
         let cur = self.leaves[leaf_idx].entries[slot_idx];
         let (val_off, val_len) = self.update_val_slot(cur, val)?;
@@ -148,20 +160,21 @@ impl ArenaMemTable {
       }
       Err(ins_idx) => {
         let entry = self.alloc_entry(key, val)?;
+        let domain = self.domain;
         let leaf = &mut self.leaves[leaf_idx];
         leaf.entries.insert(ins_idx, entry);
         self.len += 1;
         if leaf.entries.len() > LEAF_CAP {
           let right_entries = leaf.entries.split_off(LEAF_CAP / 2);
-          leaf.refresh_prefix(&self.arena);
+          leaf.refresh_prefix(&self.arena, domain);
           let mut right = Leaf {
             prefix_len: 0,
             entries: right_entries,
           };
-          right.refresh_prefix(&self.arena);
+          right.refresh_prefix(&self.arena, domain);
           self.leaves.insert(leaf_idx + 1, right);
         } else {
-          leaf.refresh_prefix(&self.arena);
+          leaf.refresh_prefix(&self.arena, domain);
         }
       }
     }
@@ -180,7 +193,9 @@ impl ArenaMemTable {
     end: &'a [u8],
     reverse: bool,
   ) -> MemRangeIter<'a> {
-    if self.leaves.is_empty() || (!end.is_empty() && start >= end) {
+    if self.leaves.is_empty()
+      || (!end.is_empty() && compare_domain_keys(self.domain, start, end) != Ordering::Less)
+    {
       return MemRangeIter {
         table: self,
         pos: None,
@@ -205,7 +220,13 @@ impl ArenaMemTable {
           }
         }
       };
-      let valid_pos = pos.filter(|&(li, si)| self.leaves[li].entries[si].key(&self.arena) >= start);
+      let valid_pos = pos.filter(|&(li, si)| {
+        compare_domain_keys(
+          self.domain,
+          self.leaves[li].entries[si].key(&self.arena),
+          start,
+        ) != Ordering::Less
+      });
       MemRangeIter {
         table: self,
         pos: valid_pos,
@@ -214,9 +235,14 @@ impl ArenaMemTable {
         reverse: true,
       }
     } else {
-      let pos = self
-        .find_ge(start)
-        .filter(|&(li, si)| end.is_empty() || self.leaves[li].entries[si].key(&self.arena) < end);
+      let pos = self.find_ge(start).filter(|&(li, si)| {
+        end.is_empty()
+          || compare_domain_keys(
+            self.domain,
+            self.leaves[li].entries[si].key(&self.arena),
+            end,
+          ) == Ordering::Less
+      });
       MemRangeIter {
         table: self,
         pos,
@@ -229,9 +255,9 @@ impl ArenaMemTable {
 
   #[inline]
   fn locate_leaf(&self, key: &[u8]) -> usize {
-    let part = self
-      .leaves
-      .partition_point(|leaf| leaf.first_key(&self.arena) <= key);
+    let part = self.leaves.partition_point(|leaf| {
+      compare_domain_keys(self.domain, leaf.first_key(&self.arena), key) != Ordering::Greater
+    });
     part.saturating_sub(1)
   }
 
@@ -240,7 +266,7 @@ impl ArenaMemTable {
       return None;
     }
     let leaf_idx = self.locate_leaf(key);
-    let slot_idx = match self.leaves[leaf_idx].search(&self.arena, key) {
+    let slot_idx = match self.leaves[leaf_idx].search(&self.arena, self.domain, key) {
       Ok(idx) | Err(idx) => idx,
     };
     if slot_idx < self.leaves[leaf_idx].entries.len() {
@@ -333,11 +359,20 @@ impl<'a> Iterator for MemRangeIter<'a> {
 
     if self.reverse {
       self.pos = self.table.step_prev(li, si).filter(|&(nli, nsi)| {
-        self.table.leaves[nli].entries[nsi].key(&self.table.arena) >= self.start
+        compare_domain_keys(
+          self.table.domain,
+          self.table.leaves[nli].entries[nsi].key(&self.table.arena),
+          self.start,
+        ) != Ordering::Less
       });
     } else {
       self.pos = self.table.step_next(li, si).filter(|&(nli, nsi)| {
-        self.end.is_empty() || self.table.leaves[nli].entries[nsi].key(&self.table.arena) < self.end
+        self.end.is_empty()
+          || compare_domain_keys(
+            self.table.domain,
+            self.table.leaves[nli].entries[nsi].key(&self.table.arena),
+            self.end,
+          ) == Ordering::Less
       });
     }
 

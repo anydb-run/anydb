@@ -3,23 +3,11 @@
 mod read_scan;
 
 use core::{cell::Cell, ptr, time::Duration};
-#[cfg(not(feature = "server"))]
-use core::{
-  future::{Future, poll_fn},
-  pin::Pin,
-  task::Poll,
-};
 use std::{collections::BTreeMap, rc::Rc};
 
-#[cfg(feature = "server")]
-use anydb_kv_txn::join_concurrent;
-#[cfg(feature = "server")]
-pub use anydb_kv_txn::merge_write_cond;
 use anydb_spi_kv::{CommitRes, ShardFence, WriteItem};
-#[cfg(not(feature = "server"))]
-use anydb_spi_kv::{KvErr, KvResult, WriteCond};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
-use hio_exec::sleep;
+use hio_exec::{join_all, sleep};
 use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
@@ -75,19 +63,6 @@ const BG_RETRY_MAX: u32 = 8;
 const BG_RETRY_DELAY: Duration = Duration::from_millis(10);
 const INTENT_RESOLVE_MAX_RETRY: u32 = 8;
 
-/// Merges two write preconditions for the same key within one transaction.
-///
-/// Re-exports `anydb_kv_txn::merge_write_cond` when `feature = "server"` is enabled;
-/// consolidation into `anydb_spi_kv::WriteCond::merge` awaits cross-crate `spi/kv` changes.
-#[cfg(not(feature = "server"))]
-pub fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
-  match (prev, next) {
-    (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),
-    (a, b) if a == b => Ok(a),
-    _ => Err(KvErr::Conflict),
-  }
-}
-
 /// Structured commit context preserving original transaction identity, snapshot, locks, fences, and budget.
 #[derive(Debug, Clone)]
 pub struct TxnCommitCtx {
@@ -105,40 +80,6 @@ pub struct TxnCommitCtx {
   pub txn_source: u8,
   /// Optional monotonic runtime deadline bounding the entire commit.
   pub deadline: Option<DeadlineMs>,
-}
-
-#[cfg(not(feature = "server"))]
-type IndexedFut<F> = (usize, Pin<Box<F>>);
-
-#[cfg(not(feature = "server"))]
-async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
-  let len = fut_li.len();
-  let mut pending: Vec<IndexedFut<F>> = fut_li
-    .into_iter()
-    .enumerate()
-    .map(|(i, f)| (i, Box::pin(f)))
-    .collect();
-  let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
-
-  poll_fn(|cx| {
-    let mut i = 0;
-    while i < pending.len() {
-      if let Poll::Ready(res) = pending[i].1.as_mut().poll(cx) {
-        let (idx, _) = pending.swap_remove(i);
-        out_li[idx] = Some(res);
-      } else {
-        i += 1;
-      }
-    }
-    if pending.is_empty() {
-      Poll::Ready(())
-    } else {
-      Poll::Pending
-    }
-  })
-  .await;
-
-  out_li.into_iter().flatten().collect()
 }
 
 /// Cross-node 2PC transaction coordinator with single-bucket local fast path and crash recovery.
@@ -262,11 +203,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       });
     }
 
-    // Merge duplicate keys preserving preconditions (`merge_write_cond`) before prepare.
+    // Merge duplicate keys preserving preconditions (`WriteCond::merge`) before prepare.
     let mut merged: BTreeMap<Vec<u8>, WriteItem> = BTreeMap::new();
     for item in ctx.item_li {
       if let Some(prev) = merged.get_mut(&item.key) {
-        let next_cond = merge_write_cond(prev.cond, item.cond).map_err(|_| KvRpcErr::Conflict)?;
+        let next_cond = prev.cond.merge(item.cond).map_err(|_| KvRpcErr::Conflict)?;
         prev.op = item.op;
         prev.cond = next_cond;
       } else {
@@ -403,7 +344,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       });
     }
 
-    let prep_res_li = join_concurrent(prep_fut_li).await;
+    let prep_res_li = join_all(prep_fut_li).await;
     let mut prepared_shards = Vec::with_capacity(prep_res_li.len());
     let mut prep_err: Option<KvRpcErr> = None;
     for res in prep_res_li {
@@ -518,7 +459,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         }
       });
     }
-    let _ = join_concurrent(sec_fut_li).await;
+    let _ = join_all(sec_fut_li).await;
     Ok(CommitRes {
       commit_ts: final_commit_ts,
     })

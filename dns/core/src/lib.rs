@@ -17,7 +17,7 @@ pub use model::{
   DnsAllocRow, DnsAllocRowKey, RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord,
   ZoneRecordKey,
 };
-pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas, schema_to_table_meta};
+pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas};
 pub use synth::{
   FcrdnsSynthesis, SpfSynthesis, SynthRecord, cname_slug, encode_name_wire, explicit_first,
   parse_cname_slug, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,

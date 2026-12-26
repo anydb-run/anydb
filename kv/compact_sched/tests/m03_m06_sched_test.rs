@@ -2,30 +2,35 @@ use anydb_kv_compact_sched::{
   CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta, SubcompactCfg, TierPolicy,
   split_subcompactions,
 };
-use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind};
+use anydb_kv_format::{CompressionKind, FilterPolicy};
 use anydb_spi_compact::SstId;
 
 #[test]
 fn m03_tier_policy_fixes_hot_cold_and_disabled_specs_on_plan() {
   let default_tier = TierPolicy::default().with_cold_block_byte(64 * 1024);
   let l0 = default_tier.resolve(0);
-  assert_eq!(l0.compression, JobCompressionKind::Lz4Frame);
-  assert_eq!(l0.filter, JobFilterKind::FastLocalBloom);
+  assert_eq!(l0.compression, CompressionKind::Lz4Frame);
+  assert_eq!(l0.filter, FilterPolicy::FastLocalBloom { bits_per_key: 10 });
   assert_eq!(l0.block_size_byte, 16 * 1024);
 
   let l1 = default_tier.resolve(1);
-  assert_eq!(l1.compression, JobCompressionKind::Lz4Frame);
-  assert_eq!(l1.filter, JobFilterKind::Bf8);
+  assert_eq!(l1.compression, CompressionKind::Lz4Frame);
+  assert_eq!(
+    l1.filter,
+    FilterPolicy::Bf8 {
+      fallback_bits_per_key: 10
+    }
+  );
 
   let cold = default_tier.resolve(2);
-  assert_eq!(cold.compression, JobCompressionKind::Mzstd);
-  assert_eq!(cold.filter, JobFilterKind::Ribbon);
+  assert_eq!(cold.compression, CompressionKind::Mzstd);
+  assert_eq!(cold.filter, FilterPolicy::Ribbon { result_bits: 8 });
   assert_eq!(cold.block_size_byte, 64 * 1024);
   assert_eq!(cold.range_digest_max_len, 16);
 
   let disabled = TierPolicy::disabled(32 * 1024).resolve(5);
-  assert_eq!(disabled.compression, JobCompressionKind::Raw);
-  assert_eq!(disabled.filter, JobFilterKind::Omit);
+  assert_eq!(disabled.compression, CompressionKind::Raw);
+  assert_eq!(disabled.filter, FilterPolicy::Omit);
   assert_eq!(disabled.range_digest_max_len, 0);
   assert_eq!(disabled.block_size_byte, 32 * 1024);
 

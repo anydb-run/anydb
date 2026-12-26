@@ -17,8 +17,8 @@ use anydb_spi_compact::{
   PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, PutMatch, RangeSpec,
+  Checksum, ChecksumAlg, DeleteCond, DeleteMatch, ListPage, ListPageReq, ObjData, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec,
 };
 use anydb_spi_type::{Epoch, ShardId};
 
@@ -99,16 +99,14 @@ impl ObjStore for MemObj {
       .ok_or(ObjErr::NotFound)
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Ok(self.map.borrow_mut().remove(key.as_str()).is_some())
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     let mut guard = self.map.borrow_mut();
     let Some(entry) = guard.get(key.as_str()) else {
       return Ok(false);
     };
-    if entry.meta.version != expected_version {
+    if let DeleteMatch::IfVersion(expected_version) = cond.match_cond
+      && entry.meta.version != expected_version
+    {
       return Ok(false);
     }
     guard.remove(key.as_str());

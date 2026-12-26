@@ -1,16 +1,17 @@
 //! Hierarchical level index organizing L0 (newest-first) and L1+ sorted runs for O(log M) reads.
 
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
 use std::rc::Rc;
 
 use anydb_kv_format::{
-  DEFAULT_MAX_MANIFEST_CHECKPOINTS, FormatErr, Manifest, ManifestCheckpoint, ManifestLimits,
-  SstMeta, VersionEdit, apply_checkpoint_delta,
+  DEFAULT_MAX_MANIFEST_CHECKPOINTS, FilterKeyDomain, FormatErr, Manifest, ManifestCheckpoint,
+  ManifestLimits, SstMeta, VersionEdit, apply_checkpoint_delta,
 };
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{LsmErr, LsmResult},
+  keys::compare_domain_keys,
   scan::sst_overlaps,
 };
 
@@ -145,20 +146,18 @@ impl SortedRunLevel {
     }
   }
 
-  fn sort_and_check(&mut self, cmp_cnt: &mut u64) {
+  fn sort_and_check(&mut self, domain: FilterKeyDomain, cmp_cnt: &mut u64) {
     Rc::make_mut(&mut self.sst_li).sort_by(|a, b| {
       *cmp_cnt = cmp_cnt.saturating_add(1);
-      a.min_key
-        .cmp(&b.min_key)
-        .then_with(|| b.sst_id.cmp(&a.sst_id))
+      compare_domain_keys(domain, &a.min_key, &b.min_key).then_with(|| b.sst_id.cmp(&a.sst_id))
     });
-    self.recompute_non_overlapping(cmp_cnt);
+    self.recompute_non_overlapping(domain, cmp_cnt);
   }
 
-  fn recompute_non_overlapping(&mut self, cmp_cnt: &mut u64) {
+  fn recompute_non_overlapping(&mut self, domain: FilterKeyDomain, cmp_cnt: &mut u64) {
     self.non_overlapping = self.sst_li.windows(2).all(|w| {
       *cmp_cnt = cmp_cnt.saturating_add(1);
-      w[0].max_key < w[1].min_key
+      compare_domain_keys(domain, &w[0].max_key, &w[1].min_key) == Ordering::Less
     });
   }
 }
@@ -166,15 +165,19 @@ impl SortedRunLevel {
 /// Authoritative in-memory level view holding shared `Rc<SstMeta>` entries with per-level COW.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LevelView {
+  domain: FilterKeyDomain,
   l0_li: Rc<Vec<Rc<SstMeta>>>,
   levels: Vec<SortedRunLevel>,
   edit_cmp_cnt: u64,
 }
 
 impl LevelView {
-  /// Builds the authoritative level view by moving `SstMeta` entries into shared `Rc` handles.
-  pub(crate) fn from_sst_li(sst_li: Vec<SstMeta>) -> Self {
-    let mut view = Self::default();
+  /// Builds the authoritative level view by moving `SstMeta` entries under explicit key `domain`.
+  pub(crate) fn from_sst_li_with_domain(sst_li: Vec<SstMeta>, domain: FilterKeyDomain) -> Self {
+    let mut view = Self {
+      domain,
+      ..Self::default()
+    };
     let mut l0 = Vec::new();
     for meta in sst_li {
       let rc = Rc::new(meta);
@@ -195,7 +198,7 @@ impl LevelView {
     view.l0_li = Rc::new(l0);
     let mut dummy_cmp = 0_u64;
     for lvl in &mut view.levels {
-      lvl.sort_and_check(&mut dummy_cmp);
+      lvl.sort_and_check(domain, &mut dummy_cmp);
     }
     view
   }
@@ -276,7 +279,7 @@ impl LevelView {
           &mut self.edit_cmp_cnt,
         );
         if changed && !lvl.non_overlapping {
-          lvl.recompute_non_overlapping(&mut self.edit_cmp_cnt);
+          lvl.recompute_non_overlapping(self.domain, &mut self.edit_cmp_cnt);
         }
       }
       self.levels.retain(|lvl| !lvl.sst_li.is_empty());
@@ -404,12 +407,12 @@ impl LevelView {
         Ok(idx) => {
           let lvl = &mut self.levels[idx];
           Rc::make_mut(&mut lvl.sst_li).extend(batch);
-          lvl.sort_and_check(&mut self.edit_cmp_cnt);
+          lvl.sort_and_check(self.domain, &mut self.edit_cmp_cnt);
         }
         Err(idx) => {
           let mut lvl = SortedRunLevel::new(lvl_num);
           lvl.sst_li = Rc::new(batch);
-          lvl.sort_and_check(&mut self.edit_cmp_cnt);
+          lvl.sort_and_check(self.domain, &mut self.edit_cmp_cnt);
           self.levels.insert(idx, lvl);
         }
       }
@@ -417,6 +420,7 @@ impl LevelView {
   }
 
   fn insert_single_sorted(&mut self, meta: Rc<SstMeta>) {
+    let domain = self.domain;
     match self.levels.binary_search_by_key(&meta.level, |l| l.level) {
       Ok(idx) => {
         let lvl = &mut self.levels[idx];
@@ -424,19 +428,27 @@ impl LevelView {
         let cmp_cnt = &mut self.edit_cmp_cnt;
         let pos = vec.partition_point(|m| {
           *cmp_cnt = cmp_cnt.saturating_add(1);
-          m.min_key < meta.min_key || (m.min_key == meta.min_key && m.sst_id > meta.sst_id)
+          match compare_domain_keys(domain, &m.min_key, &meta.min_key) {
+            Ordering::Less => true,
+            Ordering::Equal => m.sst_id > meta.sst_id,
+            Ordering::Greater => false,
+          }
         });
         vec.insert(pos, meta);
         if lvl.non_overlapping {
           if pos > 0 {
             self.edit_cmp_cnt = self.edit_cmp_cnt.saturating_add(1);
-            if vec[pos - 1].max_key >= vec[pos].min_key {
+            if compare_domain_keys(domain, &vec[pos - 1].max_key, &vec[pos].min_key)
+              != Ordering::Less
+            {
               lvl.non_overlapping = false;
             }
           }
           if lvl.non_overlapping && pos + 1 < vec.len() {
             self.edit_cmp_cnt = self.edit_cmp_cnt.saturating_add(1);
-            if vec[pos].max_key >= vec[pos + 1].min_key {
+            if compare_domain_keys(domain, &vec[pos].max_key, &vec[pos + 1].min_key)
+              != Ordering::Less
+            {
               lvl.non_overlapping = false;
             }
           }
@@ -454,27 +466,32 @@ impl LevelView {
   /// L0 (newest -> oldest), followed by L1, L2, ... via O(log M) binary search when disjoint.
   pub(crate) fn point_candidates<'a>(&'a self, key: &[u8], out: &mut Vec<&'a SstMeta>) {
     out.clear();
+    let domain = self.domain;
     for meta in self.l0_li.iter() {
-      if key >= meta.min_key.as_slice() && key <= meta.max_key.as_slice() {
+      if compare_domain_keys(domain, key, &meta.min_key) != Ordering::Less
+        && compare_domain_keys(domain, key, &meta.max_key) != Ordering::Greater
+      {
         out.push(meta.as_ref());
       }
     }
     for lvl in &self.levels {
       if lvl.non_overlapping {
-        let idx = lvl.sst_li.partition_point(|m| m.min_key.as_slice() <= key);
+        let idx = lvl
+          .sst_li
+          .partition_point(|m| compare_domain_keys(domain, &m.min_key, key) != Ordering::Greater);
         if idx > 0 {
           let meta = &lvl.sst_li[idx - 1];
-          if key <= meta.max_key.as_slice() {
+          if compare_domain_keys(domain, key, &meta.max_key) != Ordering::Greater {
             out.push(meta.as_ref());
           }
         }
       } else {
         let base = out.len();
         for meta in lvl.sst_li.iter() {
-          if meta.min_key.as_slice() > key {
+          if compare_domain_keys(domain, &meta.min_key, key) == Ordering::Greater {
             break;
           }
-          if key <= meta.max_key.as_slice() {
+          if compare_domain_keys(domain, key, &meta.max_key) != Ordering::Greater {
             out.push(meta.as_ref());
           }
         }
@@ -492,9 +509,11 @@ impl LevelView {
     out: &mut Vec<&'a SstMeta>,
   ) {
     out.clear();
+    let domain = self.domain;
     for meta in self.l0_li.iter() {
-      if sst_overlaps(meta, eff_start, eff_end)
-        && !reverse_cutoff.is_some_and(|cut| meta.max_key.as_slice() <= cut)
+      if sst_overlaps(domain, meta, eff_start, eff_end)
+        && !reverse_cutoff
+          .is_some_and(|cut| compare_domain_keys(domain, &meta.max_key, cut) != Ordering::Greater)
       {
         out.push(meta.as_ref());
       }
@@ -504,16 +523,18 @@ impl LevelView {
         let start_idx = if eff_start.is_empty() {
           0
         } else {
-          lvl
-            .sst_li
-            .partition_point(|m| m.max_key.as_slice() < eff_start)
+          lvl.sst_li.partition_point(|m| {
+            compare_domain_keys(domain, &m.max_key, eff_start) == Ordering::Less
+          })
         };
         for meta in &lvl.sst_li[start_idx..] {
-          if !eff_end.is_empty() && meta.min_key.as_slice() >= eff_end {
+          if !eff_end.is_empty()
+            && compare_domain_keys(domain, &meta.min_key, eff_end) != Ordering::Less
+          {
             break;
           }
           if let Some(cut) = reverse_cutoff
-            && meta.max_key.as_slice() <= cut
+            && compare_domain_keys(domain, &meta.max_key, cut) != Ordering::Greater
           {
             continue;
           }
@@ -522,11 +543,15 @@ impl LevelView {
       } else {
         let base = out.len();
         for meta in lvl.sst_li.iter() {
-          if !eff_end.is_empty() && meta.min_key.as_slice() >= eff_end {
+          if !eff_end.is_empty()
+            && compare_domain_keys(domain, &meta.min_key, eff_end) != Ordering::Less
+          {
             break;
           }
-          if sst_overlaps(meta, eff_start, eff_end)
-            && !reverse_cutoff.is_some_and(|cut| meta.max_key.as_slice() <= cut)
+          if sst_overlaps(domain, meta, eff_start, eff_end)
+            && !reverse_cutoff.is_some_and(|cut| {
+              compare_domain_keys(domain, &meta.max_key, cut) != Ordering::Greater
+            })
           {
             out.push(meta.as_ref());
           }
@@ -539,6 +564,7 @@ impl LevelView {
 
 /// Validates a [`VersionEdit`] against `(head, live_ids)` in `O(|edit|)` without cloning `Manifest`.
 pub(crate) fn validate_edit_against_state(
+  domain: FilterKeyDomain,
   head: &ManifestHead,
   live_ids: &HashSet<u64>,
   edit: &VersionEdit,
@@ -608,7 +634,7 @@ pub(crate) fn validate_edit_against_state(
         limit: limits.max_key_bytes,
       }));
     }
-    if meta.min_key > meta.max_key {
+    if compare_domain_keys(domain, &meta.min_key, &meta.max_key) == Ordering::Greater {
       return Err(LsmErr::Format(FormatErr::InvalidBlock(
         format!("sst {} min_key exceeds max_key", meta.sst_id).into(),
       )));

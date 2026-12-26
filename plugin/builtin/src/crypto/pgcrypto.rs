@@ -17,7 +17,7 @@
 //! The text and `_bytea` overloads share this container, differing only in
 //! whether the decrypted payload must be valid UTF-8.
 
-use core::str::from_utf8;
+use core::{marker::PhantomData, str::from_utf8};
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
@@ -25,7 +25,7 @@ use anydb_plugin_core::{
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
-  PluginScalarDispatch, PluginVolatility, ScalarPluginFnPtr,
+  PluginScalarDispatch, PluginSetBuf, PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType, UuidBytes};
 use pwhash::unix::crypt as crypt_password;
@@ -36,7 +36,7 @@ use super::{
   pgp::{fn_pgp_sym_decrypt, fn_pgp_sym_decrypt_bytea, fn_pgp_sym_encrypt},
   rng::{fill_random, random_vec},
 };
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
+use crate::dispatch::{GenericScalarFnPtr, invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// Maximum synchronous CSPRNG burst accepted by `gen_random_bytes`.
 const MAX_RANDOM_LEN: i32 = 1024;
@@ -127,22 +127,44 @@ const PGCRYPTO_FUNC_LI: &[SpiPluginFuncDef] = &[
   ),
 ];
 
-const PGCRYPTO_PTR_LI: [ScalarPluginFnPtr; PGCRYPTO_FUNC_LI.len()] = [
-  fn_gen_random_uuid,
-  fn_gen_random_bytes,
-  fn_digest,
-  fn_hmac,
-  fn_gen_salt,
-  fn_gen_salt,
-  fn_crypt,
-  fn_pgp_sym_encrypt,
-  fn_pgp_sym_encrypt,
-  fn_pgp_sym_encrypt,
-  fn_pgp_sym_encrypt,
-  fn_pgp_sym_decrypt,
-  fn_pgp_sym_decrypt,
-  fn_pgp_sym_decrypt_bytea,
-  fn_pgp_sym_decrypt_bytea,
+struct PgcryptoTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> PgcryptoTable<H> {
+  const PTR_LI: [GenericScalarFnPtr<H>; PGCRYPTO_FUNC_LI.len()] = [
+    fn_gen_random_uuid::<H>,
+    fn_gen_random_bytes::<H>,
+    fn_digest::<H>,
+    fn_hmac::<H>,
+    fn_gen_salt::<H>,
+    fn_gen_salt::<H>,
+    fn_crypt::<H>,
+    fn_pgp_sym_encrypt::<H>,
+    fn_pgp_sym_encrypt::<H>,
+    fn_pgp_sym_encrypt::<H>,
+    fn_pgp_sym_encrypt::<H>,
+    fn_pgp_sym_decrypt::<H>,
+    fn_pgp_sym_decrypt::<H>,
+    fn_pgp_sym_decrypt_bytea::<H>,
+    fn_pgp_sym_decrypt_bytea::<H>,
+  ];
+}
+
+const PGCRYPTO_DYN_PTR_LI: [ScalarPluginFnPtr; PGCRYPTO_FUNC_LI.len()] = [
+  |a, h| fn_gen_random_uuid(a, h),
+  |a, h| fn_gen_random_bytes(a, h),
+  |a, h| fn_digest(a, h),
+  |a, h| fn_hmac(a, h),
+  |a, h| fn_gen_salt(a, h),
+  |a, h| fn_gen_salt(a, h),
+  |a, h| fn_crypt(a, h),
+  |a, h| fn_pgp_sym_encrypt(a, h),
+  |a, h| fn_pgp_sym_encrypt(a, h),
+  |a, h| fn_pgp_sym_encrypt(a, h),
+  |a, h| fn_pgp_sym_encrypt(a, h),
+  |a, h| fn_pgp_sym_decrypt(a, h),
+  |a, h| fn_pgp_sym_decrypt(a, h),
+  |a, h| fn_pgp_sym_decrypt_bytea(a, h),
+  |a, h| fn_pgp_sym_decrypt_bytea(a, h),
 ];
 
 impl PgPlugin for PgCryptoPlugin {
@@ -155,31 +177,38 @@ impl PgPlugin for PgCryptoPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_ptr(&PGCRYPTO_PTR_LI, func_idx)
+    scalar_dispatch_ptr(&PGCRYPTO_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(PGCRYPTO_FUNC_LI, &PGCRYPTO_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_table(
+      PGCRYPTO_FUNC_LI,
+      &PgcryptoTable::<H>::PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
 
-fn fn_gen_random_uuid(
+fn fn_gen_random_uuid<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("gen_random_uuid", arg_li.len()));
@@ -187,9 +216,9 @@ fn fn_gen_random_uuid(
   Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
-fn fn_gen_random_bytes(
+fn fn_gen_random_bytes<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [cnt] = arg_li else {
     return Err(arity_err("gen_random_bytes", arg_li.len()));
@@ -284,7 +313,10 @@ fn push_salt(out: &mut String, salt: &[u8]) {
   }
 }
 
-fn fn_gen_salt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_gen_salt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let (kind, round_opt) = match arg_li {
     [kind] => (datum_str(kind)?, None),
     [kind, round_cnt] => (datum_str(kind)?, Some(datum_i32(round_cnt)?)),
@@ -487,7 +519,10 @@ fn validate_salt(salt: &str) -> PluginResult<()> {
   Ok(())
 }
 
-fn fn_crypt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_crypt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [password, salt] = arg_li else {
     return Err(arity_err("crypt", arg_li.len()));
   };

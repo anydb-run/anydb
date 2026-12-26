@@ -5,11 +5,12 @@ use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq};
 use anydb_spi_tenant::{
-  AuthReq, CapMask, DEFAULT_MAX_DEPTH, Error as SpiError, EventInput, EventScope, TenantAuthSpi,
-  TenantDestroySpi, TriggerCtx,
+  CapMask, DEFAULT_MAX_DEPTH, EngineAuthSpi, EngineLoginReq, EventInput, EventScope,
+  TenantDestroySpi, TenantErr, TriggerCtx,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, RuleArgs, TenantPlane};
+use hio_sync::AbortSource;
 
 use super::common::{
   TestSink, block_on, drain_cdc, is_r03_outbox_key, outbox_entries, session, trigger_errors,
@@ -140,7 +141,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       .expect_err("subtree only control plane");
     assert!(matches!(
       subtree_business,
-      Error::Spi(SpiError::PermissionDenied)
+      Error::Spi(TenantErr::PermissionDenied)
     ));
     let subtree_sys = plane
       .register_rule(&RuleArgs {
@@ -394,21 +395,25 @@ fn rel_cdc_gate_sync_under_1ms_and_stale_over_50ms_fail_closed() {
     assert!(plane_b.cached_gate(child).suspended);
     assert!(elapsed < Duration::from_millis(50));
 
-    // Stale >= 50ms must fail closed on check_gate & authenticate until refreshed.
+    // Stale >= 50ms must fail closed on check_gate & resolve_auth until refreshed.
     sleep(Duration::from_millis(55));
     assert!(plane_b.gate_is_stale());
     assert!(plane_b.check_gate(child).suspended);
-    let req = AuthReq {
-      tenant_hint: Some(parent),
-      route_slug: None,
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let req = EngineLoginReq {
+      tenant_hint: Some("parent-cdc"),
       sni_host: None,
       engine_id: EngineId::PG,
       principal_name: "alice",
-      credential_kind: 1,
-      credential: b"pw",
+      database_name: "",
       is_tls: true,
+      default_tenant: None,
     };
-    assert_eq!(plane_b.authenticate(&req).await, Err(SpiError::GateBlocked));
+    assert_eq!(
+      plane_b.resolve_auth(&req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
+    );
 
     let _ = plane_b.sync_gate_cdc().await.expect("refresh");
     assert!(!plane_b.gate_is_stale());

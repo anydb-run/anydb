@@ -47,7 +47,7 @@ const ADD_COL_PTR_TAG: u8 = b'c';
 /// Fixed number of jobs read per page.
 const JOB_PAGE: u32 = 256;
 /// Offset of the row marker inside a record key.
-const RECORD_TAG_POS: usize = 1 + 8 + 2;
+const RECORD_TAG_POS: usize = anydb_tuple::PREFIX_LEN;
 /// Smallest raw payload one active-job page returns before yielding.
 const ACTIVE_PAGE_MIN_BYTES: usize = 1;
 

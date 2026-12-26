@@ -64,7 +64,7 @@ pub struct InsertExec<B: KvStore> {
   returning_row_li: Vec<DataRow>,
   returning_cursor: usize,
   /// Transaction xid fixed at statement begin.
-  cur_xid: u32,
+  cur_xid: u64,
   begun: bool,
   /// Whether the statement-level `BEFORE UPDATE` chain already ran.
   before_update_fired: bool,

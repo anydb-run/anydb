@@ -15,7 +15,8 @@ use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_cache::{MockCacheCfg, MockHybridCache};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -33,6 +34,24 @@ impl Future for PendingOnce {
 
   fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
     Poll::Pending
+  }
+}
+
+impl ObjStreamStore for WalFaultObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
   }
 }
 
@@ -60,12 +79,8 @@ impl ObjStore for WalFaultObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -247,9 +262,9 @@ async fn rl7_06_commit_version_edit_rejects_limit_overflow_before_remote_put() {
   let s1 = eng.flush().await.unwrap().unwrap();
   eng.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
   let s2 = eng.flush().await.unwrap().unwrap();
-  assert_eq!(eng.manifest_snapshot().edit_seq, 2);
+  assert_eq!(eng.manifest_snapshot().edit_seq, 3);
 
-  // Adding a 3rd SST violates manifest_limits.max_sst_cnt=2 BEFORE publishing manifest.edit/0003.
+  // Adding a 3rd SST violates manifest_limits.max_sst_cnt=2 BEFORE publishing manifest.edit/0004.
   eng.put(b"c".to_vec(), b"3".to_vec()).await.unwrap();
   let res = eng.flush().await;
   assert!(matches!(
@@ -259,14 +274,14 @@ async fn rl7_06_commit_version_edit_rejects_limit_overflow_before_remote_put() {
       limit: 2
     }))
   ));
-  let edit3_key = ObjKey::parse("shard/52/manifest.edit/00000000000000000003").unwrap();
+  let edit4_key = ObjKey::parse("shard/52/manifest.edit/00000000000000000004").unwrap();
   assert!(matches!(
-    obj.inner.head(&edit3_key).await,
+    obj.inner.head(&edit4_key).await,
     Err(ObjErr::NotFound)
   ));
-  assert_eq!(eng.manifest_snapshot().edit_seq, 2);
+  assert_eq!(eng.manifest_snapshot().edit_seq, 3);
 
-  // Compaction reducing 2 SSTs -> 1 SST fits max_sst_cnt=2 and reuses edit_seq=3 without ManifestConflict.
+  // Compaction reducing 2 SSTs -> 1 SST fits max_sst_cnt=2 and reuses edit_seq=4 without ManifestConflict.
   let mut b = SstBuilder::new(4096).with_level(1).unwrap();
   b.push(b"a", EntryKind::Put, b"1").unwrap();
   b.push(b"b", EntryKind::Put, b"2").unwrap();
@@ -290,6 +305,6 @@ async fn rl7_06_commit_version_edit_rejects_limit_overflow_before_remote_put() {
     .publish_compaction(&[s1.sst_id, s2.sst_id], vec![l1_meta])
     .await
     .unwrap();
-  assert_eq!(ver, 3);
+  assert_eq!(ver, 4);
   assert_eq!(eng.manifest_snapshot().sst_li.len(), 1);
 }

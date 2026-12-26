@@ -16,7 +16,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   DatabaseMeta, RelCatalog, RelErr, RelResult, SchemaFence, TableMeta, TableSchema,
 };
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
+use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
 pub use cap::MAX_LOOKUP_HANDLES;
 pub use codec::{decode_spi_row, encode_spi_row};
 use ihash::{HashMap, HashMapExt};
@@ -30,20 +30,19 @@ pub(crate) struct TxnOverlay {
   pub write_map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
-/// Single-threaded catalog and uncommitted index overlay state shared by one engine clone group.
+/// Shareable catalog metadata cloned copy-on-write across [`KvRelCatalogTemplate`] instances.
 #[derive(Clone)]
-pub(crate) struct CatalogState {
+pub(crate) struct CatalogMeta {
   schema_ver: SchemaVer,
   database_map: HashMap<DatabaseId, DatabaseMeta>,
   org_db_map: HashMap<OrgId, Vec<DatabaseId>>,
-  table_map: HashMap<TableId, TableMeta>,
+  pub(crate) table_map: HashMap<TableId, TableMeta>,
   table_name_map: HashMap<DatabaseId, HashMap<Box<str>, TableId>>,
   db_table_map: HashMap<DatabaseId, Vec<TableId>>,
-  static_map: HashMap<TableId, &'static TableSchema>,
-  overlay_map: HashMap<Tso, TxnOverlay>,
+  pub(crate) static_map: HashMap<TableId, &'static TableSchema>,
 }
 
-impl CatalogState {
+impl CatalogMeta {
   fn new() -> Self {
     Self {
       schema_ver: SchemaVer::new(1),
@@ -53,7 +52,6 @@ impl CatalogState {
       table_name_map: HashMap::new(),
       db_table_map: HashMap::new(),
       static_map: HashMap::new(),
-      overlay_map: HashMap::new(),
     }
   }
 
@@ -66,11 +64,10 @@ impl CatalogState {
       table_name_map: HashMap::with_capacity(usize::from(table_cap > 0)),
       db_table_map: HashMap::with_capacity(usize::from(table_cap > 0)),
       static_map: HashMap::with_capacity(table_cap),
-      overlay_map: HashMap::new(),
     }
   }
 
-  pub(crate) fn table_meta(&self, table: TableId) -> RelResult<TableMeta> {
+  fn table_meta(&self, table: TableId) -> RelResult<TableMeta> {
     self
       .table_map
       .get(&table)
@@ -130,27 +127,58 @@ impl CatalogState {
     self.table_map.insert(table_id, meta);
     self.schema_ver = SchemaVer::new(self.schema_ver.get().saturating_add(1));
   }
+}
 
-  pub(crate) fn stage_overlay_put(&mut self, ts: Tso, key: Vec<u8>, val: Vec<u8>) {
+/// Single-threaded catalog and uncommitted index overlay state shared by one engine clone group.
+pub(crate) struct CatalogState {
+  pub(crate) meta: Rc<CatalogMeta>,
+  next_txn_id: u64,
+  overlay_map: HashMap<u64, TxnOverlay>,
+}
+
+impl CatalogState {
+  fn from_meta(meta: Rc<CatalogMeta>) -> Self {
+    Self {
+      meta,
+      next_txn_id: 1,
+      overlay_map: HashMap::new(),
+    }
+  }
+
+  fn new() -> Self {
+    Self::from_meta(Rc::new(CatalogMeta::new()))
+  }
+
+  pub(crate) fn table_meta(&self, table: TableId) -> RelResult<TableMeta> {
+    self.meta.table_meta(table)
+  }
+
+  pub(crate) fn alloc_txn_id(&mut self) -> u64 {
+    let id = self.next_txn_id;
+    self.next_txn_id = self.next_txn_id.wrapping_add(1).max(1);
+    id
+  }
+
+  pub(crate) fn stage_overlay_put(&mut self, txn_id: u64, key: Vec<u8>, val: Vec<u8>) {
     self
       .overlay_map
-      .entry(ts)
+      .entry(txn_id)
       .or_default()
       .write_map
       .insert(key, Some(val));
   }
 
-  pub(crate) fn stage_overlay_delete(&mut self, ts: Tso, key: Vec<u8>) {
+  pub(crate) fn stage_overlay_delete(&mut self, txn_id: u64, key: Vec<u8>) {
     self
       .overlay_map
-      .entry(ts)
+      .entry(txn_id)
       .or_default()
       .write_map
       .insert(key, None);
   }
 
-  pub(crate) fn drop_overlay(&mut self, ts: Tso) {
-    self.overlay_map.remove(&ts);
+  pub(crate) fn drop_overlay(&mut self, txn_id: u64) {
+    self.overlay_map.remove(&txn_id);
   }
 }
 
@@ -158,27 +186,29 @@ impl CatalogState {
 /// instantiated over any [`KvStore`] handle without rebuilding descriptors.
 #[derive(Clone)]
 pub struct KvRelCatalogTemplate {
-  state: CatalogState,
+  meta: Rc<CatalogMeta>,
 }
 
 impl KvRelCatalogTemplate {
   /// Builds a template from pre-compiled `(TableSchema, TableMeta)` static pairs.
   #[must_use]
   pub fn from_static_tables(entries: &[(&'static TableSchema, TableMeta)]) -> Self {
-    let mut state = CatalogState::with_static_capacity(entries.len());
-    for (schema, meta) in entries {
-      state.static_map.insert(schema.table_id, *schema);
-      state.register_table(meta.clone());
+    let mut meta = CatalogMeta::with_static_capacity(entries.len());
+    for (schema, table_meta) in entries {
+      meta.static_map.insert(schema.table_id, *schema);
+      meta.register_table(table_meta.clone());
     }
-    Self { state }
+    Self {
+      meta: Rc::new(meta),
+    }
   }
 
-  /// Instantiates a fresh [`KvRelEngine`] over `kv` using this template's catalog.
+  /// Instantiates a fresh [`KvRelEngine`] over `kv` sharing this template's catalog metadata.
   #[must_use]
   pub fn instantiate<S: KvStore + Clone>(&self, kv: S) -> KvRelEngine<S> {
     KvRelEngine {
       kv,
-      state: Rc::new(RefCell::new(self.state.clone())),
+      state: Rc::new(RefCell::new(CatalogState::from_meta(Rc::clone(&self.meta)))),
     }
   }
 }
@@ -212,19 +242,20 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
 
   /// Registers or replaces a database descriptor in the engine catalog.
   pub fn register_database(&self, db: DatabaseMeta) {
-    self.state.borrow_mut().register_database(db);
+    let mut state = self.state.borrow_mut();
+    Rc::make_mut(&mut state.meta).register_database(db);
   }
 
   /// Registers or replaces a table descriptor and advances the schema version.
   pub fn register_table(&self, meta: TableMeta) {
-    self.state.borrow_mut().register_table(meta);
+    let mut state = self.state.borrow_mut();
+    Rc::make_mut(&mut state.meta).register_table(meta);
   }
 
   /// Registers a compile-time reserved static table schema.
   pub fn register_static_table(&self, schema: &'static TableSchema) {
-    self
-      .state
-      .borrow_mut()
+    let mut state = self.state.borrow_mut();
+    Rc::make_mut(&mut state.meta)
       .static_map
       .insert(schema.table_id, schema);
   }
@@ -236,7 +267,8 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
 
   /// Overrides the global catalog schema version.
   pub fn set_schema_ver(&self, ver: SchemaVer) {
-    self.state.borrow_mut().schema_ver = ver;
+    let mut state = self.state.borrow_mut();
+    Rc::make_mut(&mut state.meta).schema_ver = ver;
   }
 
   /// Opens a snapshot-isolated relational transaction pinned to `table`'s schema version.
@@ -247,12 +279,15 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     schema: SchemaId,
     table: TableId,
   ) -> RelResult<KvRelTxn<S>> {
-    let ver = {
-      let state = self.state.borrow();
-      state
+    let (ver, txn_id) = {
+      let mut state = self.state.borrow_mut();
+      let ver = state
+        .meta
         .table_map
         .get(&table)
-        .map_or(state.schema_ver, |meta| meta.version)
+        .map_or(state.meta.schema_ver, |meta| meta.version);
+      let txn_id = state.alloc_txn_id();
+      (ver, txn_id)
     };
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
@@ -260,6 +295,7 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
       self.kv.clone(),
       Rc::clone(&self.state),
       kv_txn,
+      txn_id,
       fence,
     ))
   }
@@ -283,45 +319,46 @@ impl<S: KvStore + Clone> RelCatalog for KvRelEngine<S> {
     let state = self.state.borrow();
     Ok(
       state
+        .meta
         .table_name_map
         .get(&db)
         .and_then(|by_name| by_name.get(name))
-        .and_then(|id| state.table_map.get(id))
+        .and_then(|id| state.meta.table_map.get(id))
         .cloned(),
     )
   }
 
   async fn list_table(&self, db: DatabaseId) -> RelResult<Vec<TableMeta>> {
     let state = self.state.borrow();
-    let Some(id_li) = state.db_table_map.get(&db) else {
+    let Some(id_li) = state.meta.db_table_map.get(&db) else {
       return Ok(Vec::new());
     };
     Ok(
       id_li
         .iter()
-        .filter_map(|id| state.table_map.get(id).cloned())
+        .filter_map(|id| state.meta.table_map.get(id).cloned())
         .collect(),
     )
   }
 
   async fn list_database(&self, org: OrgId) -> RelResult<Vec<DatabaseMeta>> {
     let state = self.state.borrow();
-    let Some(id_li) = state.org_db_map.get(&org) else {
+    let Some(id_li) = state.meta.org_db_map.get(&org) else {
       return Ok(Vec::new());
     };
     Ok(
       id_li
         .iter()
-        .filter_map(|id| state.database_map.get(id).cloned())
+        .filter_map(|id| state.meta.database_map.get(id).cloned())
         .collect(),
     )
   }
 
   fn static_schema(&self, id: TableId) -> Option<&'static TableSchema> {
-    self.state.borrow().static_map.get(&id).copied()
+    self.state.borrow().meta.static_map.get(&id).copied()
   }
 
   fn schema_ver(&self) -> SchemaVer {
-    self.state.borrow().schema_ver
+    self.state.borrow().meta.schema_ver
   }
 }

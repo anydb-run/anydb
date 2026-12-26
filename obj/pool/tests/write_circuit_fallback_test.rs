@@ -13,7 +13,8 @@ use anydb_obj_pool::{
   ClusterCfg, DriveHealth, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::time::sleep;
@@ -57,12 +58,8 @@ impl ObjStore for SlowWriteDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -399,7 +396,13 @@ async fn read_falls_back_to_circuit_open_drives_when_active_drives_lack_shards()
     .item_li;
   assert_eq!(d3_entries.len(), 2);
   for e in d3_entries {
-    assert!(drives[3].inner.delete(&e.key).await.unwrap());
+    assert!(
+      drives[3]
+        .inner
+        .delete(&e.key, DeleteCond::any())
+        .await
+        .unwrap()
+    );
   }
 
   // Trip d4 and d5 into CircuitOpen while leaving d0..d3 Healthy (4 >= k).

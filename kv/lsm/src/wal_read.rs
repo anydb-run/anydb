@@ -5,7 +5,9 @@ use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_kv_format::{FormatErr, VersionEdit, WalRecord, decode_wal_stream};
 use anydb_spi_cache::BlockCache;
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
+use anydb_spi_obj::{
+  DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore,
+};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -390,6 +392,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   /// needed) and deletes sealed WAL segments whose records all precede `min_retained_seq`.
   pub async fn truncate_wal_before(&self, min_retained_seq: u64) -> LsmResult<u64>
   where
+    O: ObjStreamStore,
     C: BlockCache,
   {
     let needs_flush = {
@@ -447,7 +450,15 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
           .await?
           .is_some_and(|last| last < wm)
       };
-      if fully_below_wm && self.inner.obj.delete(key).await.map_err(map_obj_err)? {
+      let del_cond = DeleteCond::fence(self.inner.cfg.scope.clone(), self.inner.cfg.epoch);
+      if fully_below_wm
+        && self
+          .inner
+          .obj
+          .delete(key, del_cond)
+          .await
+          .map_err(map_obj_err)?
+      {
         deleted_cnt = deleted_cnt.saturating_add(1);
         let mut st = self.inner.state.borrow_mut();
         st.wal_seg_cache.remove(self.inner.cfg.shard_id, *first_seq);

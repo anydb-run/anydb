@@ -1,8 +1,3 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_mock_cluster::{
@@ -18,20 +13,11 @@ use anydb_spi_cluster::{
 use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
 };
+use hio_test_support::block_on_once as poll_ready;
 
 fn ep(last_octet: u8, port: u16) -> NodeEndpointSet {
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), port);
   NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap()
-}
-
-fn poll_ready<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(out) => out,
-    Poll::Pending => panic!("mock cluster future unexpectedly returned Pending"),
-  }
 }
 
 struct MemLeaseCtrl {

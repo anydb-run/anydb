@@ -13,6 +13,7 @@ use core::{
   slice,
 };
 
+use anydb_kv_format::{CompressionKind, FilterKeyDomain, FilterPolicy};
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactState, CompactionJob, CompactionJobState,
   CompactionManifestFence, GcWatermark, SstId,
@@ -20,11 +21,12 @@ use anydb_spi_compact::{
 use anydb_spi_type::{Epoch, JobId, ShardId};
 use crc32c_simd::Crc32cHasher;
 use icode::{Decode, Encode};
-
-use crate::subtask::{
-  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobKeyDomain, JobTierSpec,
-  SubcompactionCheckpoint,
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32, U64},
 };
+
+use crate::subtask::{CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint};
 
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
@@ -41,61 +43,32 @@ const _: () = {
 };
 
 /// Fixed 34-byte `.compactions` CAS header layout (`magic | ver | epoch | manifest_ver | min_l0_ulid_ms | crc32c`).
-///
-/// TODO: derive `zerocopy::{FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned}` once
-/// `zerocopy` is added to `kv/compact_spi/Cargo.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C, packed)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
 struct AcmpHeader {
   magic: [u8; 4],
-  ver: [u8; 2],
-  compactor_epoch: [u8; 8],
-  manifest_ver: [u8; 8],
-  min_l0_ulid_ms: [u8; 8],
-  crc32c: [u8; 4],
+  ver: U16,
+  compactor_epoch: U64,
+  manifest_ver: U64,
+  min_l0_ulid_ms: U64,
+  crc32c: U32,
 }
 
 const _: () = assert!(size_of::<AcmpHeader>() == HEADER_LEN);
 
 impl AcmpHeader {
   #[inline]
-  const fn encode_prefix(fence: CompactionManifestFence) -> [u8; HEADER_CRC_COVER] {
-    let ver = COMPACTIONS_VER.to_le_bytes();
-    let ep = fence.compactor_epoch.0.to_le_bytes();
-    let mv = fence.manifest_ver.to_le_bytes();
-    let ulid = fence.min_l0_ulid_ms.to_le_bytes();
-    [
-      COMPACTIONS_MAGIC[0],
-      COMPACTIONS_MAGIC[1],
-      COMPACTIONS_MAGIC[2],
-      COMPACTIONS_MAGIC[3],
-      ver[0],
-      ver[1],
-      ep[0],
-      ep[1],
-      ep[2],
-      ep[3],
-      ep[4],
-      ep[5],
-      ep[6],
-      ep[7],
-      mv[0],
-      mv[1],
-      mv[2],
-      mv[3],
-      mv[4],
-      mv[5],
-      mv[6],
-      mv[7],
-      ulid[0],
-      ulid[1],
-      ulid[2],
-      ulid[3],
-      ulid[4],
-      ulid[5],
-      ulid[6],
-      ulid[7],
-    ]
+  const fn new(fence: CompactionManifestFence) -> Self {
+    Self {
+      magic: COMPACTIONS_MAGIC,
+      ver: U16::new(COMPACTIONS_VER),
+      compactor_epoch: U64::new(fence.compactor_epoch.0),
+      manifest_ver: U64::new(fence.manifest_ver),
+      min_l0_ulid_ms: U64::new(fence.min_l0_ulid_ms),
+      crc32c: U32::ZERO,
+    }
   }
 }
 
@@ -210,9 +183,9 @@ struct KeyRangeWireView<'a> {
 pub struct TierSpecWire {
   /// Target uncompressed data block size in bytes.
   pub block_size_byte: u32,
-  /// Block compression codec tag ([`JobCompressionKind`]).
+  /// Block compression codec tag (`CompressionKind`).
   pub compression: u8,
-  /// Static point-filter strategy tag ([`JobFilterKind`]).
+  /// Static point-filter strategy tag (`FilterPolicy`).
   pub filter: u8,
   /// `bits_per_key` or `result_bits`.
   pub filter_param: u8,
@@ -220,9 +193,36 @@ pub struct TierSpecWire {
   pub range_digest_max_len: u8,
   /// Omit static filter blocks on small SSTs.
   pub small_sst_omit_filter: bool,
-  /// Point-filter key hash domain tag ([`JobKeyDomain`]).
+  /// Point-filter key hash domain tag (`FilterKeyDomain`).
   #[icode(default)]
   pub key_domain: u8,
+}
+
+#[inline]
+const fn filter_policy_to_wire(policy: FilterPolicy) -> (u8, u8) {
+  match policy {
+    FilterPolicy::Omit => (0, 0),
+    FilterPolicy::FastLocalBloom { bits_per_key } => (1, bits_per_key),
+    FilterPolicy::Bf8 {
+      fallback_bits_per_key,
+    } => (2, fallback_bits_per_key),
+    FilterPolicy::Ribbon { result_bits } => (3, result_bits),
+  }
+}
+
+#[inline]
+const fn filter_policy_from_wire(tag: u8, param: u8) -> Result<FilterPolicy, AcmpCorruptKind> {
+  match tag {
+    0 => Ok(FilterPolicy::Omit),
+    1 if param >= 1 && param <= 64 => Ok(FilterPolicy::FastLocalBloom {
+      bits_per_key: param,
+    }),
+    2 if param >= 1 && param <= 64 => Ok(FilterPolicy::Bf8 {
+      fallback_bits_per_key: param,
+    }),
+    3 if param >= 1 && param <= 8 => Ok(FilterPolicy::Ribbon { result_bits: param }),
+    _ => Err(AcmpCorruptKind::InvalidTierTag),
+  }
 }
 
 /// Named `icode` wire representation of [`SubcompactionCheckpoint`] with `#[icode(default)]` tail evolution.
@@ -453,14 +453,17 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
     .job_ext_li
     .iter()
     .map(|ext| {
-      let tier_spec = ext.tier_spec.map(|t| TierSpecWire {
-        block_size_byte: t.block_size_byte,
-        compression: t.compression as u8,
-        filter: t.filter as u8,
-        filter_param: t.filter_param,
-        range_digest_max_len: t.range_digest_max_len,
-        small_sst_omit_filter: t.small_sst_omit_filter,
-        key_domain: t.key_domain as u8,
+      let tier_spec = ext.tier_spec.map(|t| {
+        let (filter, filter_param) = filter_policy_to_wire(t.filter);
+        TierSpecWire {
+          block_size_byte: t.block_size_byte,
+          compression: t.compression as u8,
+          filter,
+          filter_param,
+          range_digest_max_len: t.range_digest_max_len,
+          small_sst_omit_filter: t.small_sst_omit_filter,
+          key_domain: t.key_domain as u8,
+        }
       });
       let checkpoint = ext.checkpoint.as_ref().map(|c| CheckpointWireView {
         resume_after_key: c.resume_after_key.as_deref(),
@@ -506,16 +509,15 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
     job_ext_li,
   };
   let body = icode::encode(&wire);
-  let prefix = AcmpHeader::encode_prefix(state.manifest_fence);
+  let mut hdr = AcmpHeader::new(state.manifest_fence);
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&prefix);
+  hasher.update(&hdr.as_bytes()[..HEADER_CRC_COVER]);
   hasher.update(&body);
-  let crc = hasher.finalize();
+  hdr.crc32c = U32::new(hasher.finalize());
 
   let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-  out.extend_from_slice(&prefix);
-  out.extend_from_slice(&crc.to_le_bytes());
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(&body);
   Ok(out)
 }
@@ -532,20 +534,19 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
 
 /// Decodes and verifies an `ACMP` CAS payload, returning a structured [`AcmpCorruptKind`] on failure.
 pub fn decode_record_detailed(raw: &[u8]) -> Result<CompactionsRecord, AcmpCorruptKind> {
-  let Some((hdr, body)) = raw.split_first_chunk::<HEADER_LEN>() else {
+  let Ok((hdr, body)) = AcmpHeader::ref_from_prefix(raw) else {
     return Err(AcmpCorruptKind::TruncatedHeader {
       need: HEADER_LEN,
       got: raw.len(),
     });
   };
-  if hdr[0..4] != COMPACTIONS_MAGIC {
+  if hdr.magic != COMPACTIONS_MAGIC {
     return Err(AcmpCorruptKind::InvalidMagic);
   }
-  let (hdr_prefix, crc_tail) = hdr.split_at(HEADER_CRC_COVER);
-  let expected_crc = u32::from_le_bytes([crc_tail[0], crc_tail[1], crc_tail[2], crc_tail[3]]);
+  let expected_crc = hdr.crc32c.get();
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(hdr_prefix);
+  hasher.update(&hdr.as_bytes()[..HEADER_CRC_COVER]);
   hasher.update(body);
   let actual_crc = hasher.finalize();
   if actual_crc != expected_crc {
@@ -555,16 +556,16 @@ pub fn decode_record_detailed(raw: &[u8]) -> Result<CompactionsRecord, AcmpCorru
     });
   }
 
-  let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+  let ver = hdr.ver.get();
   if ver != COMPACTIONS_VER {
     return Err(AcmpCorruptKind::UnsupportedVersion {
       expected: COMPACTIONS_VER,
       actual: ver,
     });
   }
-  let compactor_epoch = Epoch(read_u64_at(hdr, 6)?);
-  let manifest_ver = read_u64_at(hdr, 14)?;
-  let min_l0_ulid_ms = read_u64_at(hdr, 22)?;
+  let compactor_epoch = Epoch(hdr.compactor_epoch.get());
+  let manifest_ver = hdr.manifest_ver.get();
+  let min_l0_ulid_ms = hdr.min_l0_ulid_ms.get();
 
   let wire =
     icode::decode::<CompactionsBodyWire>(body).map_err(|_| AcmpCorruptKind::PayloadDecode)?;
@@ -635,13 +636,12 @@ fn decode_ext_li(ext_raw: Vec<JobExtWire>) -> Result<Vec<JobExtMeta>, AcmpCorrup
       None => None,
       Some(t) => Some(JobTierSpec {
         block_size_byte: t.block_size_byte,
-        compression: JobCompressionKind::from_tag(t.compression)
+        compression: CompressionKind::from_tag(t.compression)
           .map_err(|_| AcmpCorruptKind::InvalidTierTag)?,
-        filter: JobFilterKind::from_tag(t.filter).map_err(|_| AcmpCorruptKind::InvalidTierTag)?,
-        filter_param: t.filter_param,
+        filter: filter_policy_from_wire(t.filter, t.filter_param)?,
         range_digest_max_len: t.range_digest_max_len,
         small_sst_omit_filter: t.small_sst_omit_filter,
-        key_domain: JobKeyDomain::from_tag(t.key_domain)
+        key_domain: FilterKeyDomain::from_tag(t.key_domain)
           .map_err(|_| AcmpCorruptKind::InvalidTierTag)?,
       }),
     };
@@ -670,21 +670,4 @@ fn decode_ext_li(ext_raw: Vec<JobExtWire>) -> Result<Vec<JobExtMeta>, AcmpCorrup
     });
   }
   Ok(out)
-}
-
-#[inline]
-fn read_u64_at(hdr: &[u8; HEADER_LEN], off: usize) -> Result<u64, AcmpCorruptKind> {
-  let Some(slice) = hdr.get(off..off + 8) else {
-    return Err(AcmpCorruptKind::TruncatedHeader {
-      need: off + 8,
-      got: hdr.len(),
-    });
-  };
-  let arr: [u8; 8] = slice
-    .try_into()
-    .map_err(|_| AcmpCorruptKind::TruncatedHeader {
-      need: off + 8,
-      got: hdr.len(),
-    })?;
-  Ok(u64::from_le_bytes(arr))
 }

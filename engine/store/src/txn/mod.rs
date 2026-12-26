@@ -24,14 +24,14 @@ mod xid;
 use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{
-  LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack, hlc_to_tso_u64,
-  tso_to_hlc_u64,
+  LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, hlc_to_tso_u64, tso_to_hlc_u64,
 };
-use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
+use anydb_catalog::{SchemaFence, SchemaValidator};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_type::KeyspaceId;
 use anydb_tuple::KeyBuf;
 use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
+use hio_exec::cold_stack;
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 use overlay::{SavepointLog, TxnShardFences, TxnWriteState};
@@ -79,8 +79,7 @@ pub struct SqlTxn<B: KvStore> {
   /// Running sum of `usage_stack`, so commit emits its delta in O(1).
   usage_total: RawUsageDelta,
   owner: Option<u64>,
-  txid_alloc: Option<Rc<TxIdAllocator<B>>>,
-  write_xid: Option<u32>,
+  write_xid: Option<u64>,
   outer_lock_lost: bool,
 }
 
@@ -138,7 +137,6 @@ impl<B: KvStore> SqlTxn<B> {
       usage_stack: SmallVec::new(),
       usage_total: RawUsageDelta::default(),
       owner: cfg.owner,
-      txid_alloc: None,
       write_xid: None,
       outer_lock_lost: false,
     }

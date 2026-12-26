@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, rc::Rc};
 use anydb_kv_compact_spi::map_obj_err;
 use anydb_kv_format::crc32c;
 use anydb_spi_compact::{CompactResult, SstId};
-use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
 
 const GC_PENDING_MAGIC: [u8; 4] = *b"AGCP";
@@ -392,7 +392,10 @@ pub(crate) async fn sync_gc_pending<O: ObjStore>(
   let key = gc_pending_key(scope)?;
   if entries.is_empty() {
     if tracker.persisted_digests.remove(scope).is_some() {
-      let _ = obj.delete(&key).await.map_err(map_obj_err)?;
+      let _ = obj
+        .delete(&key, DeleteCond::any())
+        .await
+        .map_err(map_obj_err)?;
     }
     return Ok(());
   }

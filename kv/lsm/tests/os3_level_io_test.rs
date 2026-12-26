@@ -6,7 +6,8 @@ use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_cache::{MockCacheCfg, MockHybridCache};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{PlatDriver, time::sleep};
@@ -82,7 +83,7 @@ impl ObjStore for TrackingObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     let fail = {
       let mut s = self.stats.borrow_mut();
       s.delete_calls += 1;
@@ -91,19 +92,7 @@ impl ObjStore for TrackingObj {
     if fail {
       return Err(ObjErr::Backend(Box::from("injected delete failure")));
     }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    let fail = {
-      let mut s = self.stats.borrow_mut();
-      s.delete_calls += 1;
-      s.inject_delete_err
-    };
-    if fail {
-      return Err(ObjErr::Backend(Box::from("injected delete failure")));
-    }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -113,6 +102,36 @@ impl ObjStore for TrackingObj {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+impl ObjStreamStore for TrackingObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    let delay = self.stats.borrow().put_delay_ms;
+    if delay > 0 {
+      sleep(Duration::from_millis(delay)).await;
+    }
+    let key_str = init.key.as_str().to_owned();
+    let meta = self.inner.put_stream(init, next_chunk).await?;
+    let mut s = self.stats.borrow_mut();
+    if key_str.contains("/sst/") {
+      s.sst_puts += 1;
+    } else if key_str.contains("/wal/") {
+      s.wal_put_sizes.push(meta.size_byte as usize);
+    }
+    Ok(meta)
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
   }
 }
 
@@ -445,8 +464,9 @@ async fn os3_05_async_batch_splits_wal_puts_by_group_max_bytes_and_flushes_in_bg
     assert_eq!(reopened.get(&k).await.unwrap(), Some(val.clone()));
   }
 
-  // Also verify default open() without enable_bg_wal_flusher bounds WAL puts on threshold/flush_wal.
+  // Verify default open() automatically enables background WAL flusher for AsyncBatch.
   let obj2 = TrackingObj::default();
+  obj2.stats.borrow_mut().put_delay_ms = 2;
   let mut cfg2 = LsmCfg::new(37, Epoch(1));
   cfg2.wal_group_max_bytes = 2048;
   cfg2.wal_pending_max_bytes = 128 * 1024;
@@ -454,7 +474,20 @@ async fn os3_05_async_batch_splits_wal_puts_by_group_max_bytes_and_flushes_in_bg
   for i in 0_u32..80 {
     let k = format!("fg_k_{i:04}").into_bytes();
     let _ = eng2.put(k, val.clone()).await.unwrap();
+    if i % 8 == 7 {
+      hio::yield_now().await;
+    }
   }
+  for _ in 0..20 {
+    if !obj2.snapshot().wal_put_sizes.is_empty() {
+      break;
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+  assert!(
+    !obj2.snapshot().wal_put_sizes.is_empty(),
+    "default AsyncBatch open must flush WAL batches in background before close()"
+  );
   eng2.close().await.unwrap();
   let stats2 = obj2.snapshot();
   assert!(stats2.wal_put_sizes.len() >= 10);

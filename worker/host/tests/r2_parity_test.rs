@@ -2,8 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{
@@ -61,14 +61,9 @@ impl ObjStore for CountingObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     self.delete_cnt.set(self.delete_cnt.get() + 1);
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.delete_cnt.set(self.delete_cnt.get() + 1);
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -346,12 +341,8 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
       self.inner.head(key).await
     }
 
-    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-      self.inner.delete(key).await
-    }
-
-    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-      self.inner.delete_if_version(key, expected_version).await
+    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+      self.inner.delete(key, cond).await
     }
 
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

@@ -27,7 +27,7 @@ icode.workspace = true
 ihash.workspace = true
 loser_tree.workspace = true
 memento_hash.workspace = true
-ordkey.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

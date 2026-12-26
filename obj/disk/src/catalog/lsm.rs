@@ -1,8 +1,7 @@
 //! Tiered immutable LSM catalog segments (`catalog.man` + `L0..Ln` `CatalogIndex` compaction).
 
 use std::{
-  cmp::Ordering,
-  collections::{BTreeMap, BinaryHeap, VecDeque},
+  collections::{BTreeMap, VecDeque},
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
   rc::Rc,
@@ -11,6 +10,7 @@ use std::{
 use anydb_spi_obj::{ObjErr, ObjResult};
 use hio::fs::{open_opt, read as hio_read, read_dir, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
+use loser_tree::LoserTree;
 
 use crate::{
   catalog::{
@@ -196,36 +196,6 @@ impl LeafStreamReader {
   }
 }
 
-struct HeapItem {
-  key: Vec<u8>,
-  rank: usize,
-  slot: CatalogSlot,
-}
-
-impl PartialEq for HeapItem {
-  fn eq(&self, other: &Self) -> bool {
-    self.rank == other.rank && self.key == other.key
-  }
-}
-
-impl Eq for HeapItem {}
-
-impl PartialOrd for HeapItem {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for HeapItem {
-  fn cmp(&self, other: &Self) -> Ordering {
-    // Min-heap by key ascending, then rank ascending (newest segment first).
-    other
-      .key
-      .cmp(&self.key)
-      .then_with(|| other.rank.cmp(&self.rank))
-  }
-}
-
 struct CompactJob<'a> {
   inputs: Vec<Rc<CatalogIndex>>,
   drop_tombstones: bool,
@@ -236,53 +206,48 @@ struct CompactJob<'a> {
   sync_policy: SyncPolicy,
 }
 
+type InitLeafItem = Option<(Vec<u8>, CatalogSlot)>;
+
 async fn compact_segments(job: CompactJob<'_>) -> ObjResult<(CatalogIndex, u64)> {
   let mut readers: Vec<LeafStreamReader> =
     job.inputs.into_iter().map(LeafStreamReader::new).collect();
-  let mut heap = BinaryHeap::new();
-  for (rank, reader) in readers.iter_mut().enumerate() {
-    if let Some((key, slot)) = reader.pop_next().await? {
-      heap.push(HeapItem { key, rank, slot });
-    }
+  let mut init_items: Vec<InitLeafItem> = Vec::with_capacity(readers.len());
+  for reader in &mut readers {
+    init_items.push(reader.pop_next().await?);
   }
+  let mut tree = LoserTree::new(
+    init_items,
+    |a: &(Vec<u8>, CatalogSlot), b: &(Vec<u8>, CatalogSlot)| a.0.cmp(&b.0),
+  );
 
   let mut writer = SortedSegmentWriter::create(job.tmp_path, job.dst_path).await?;
   let mut live_cnt = 0_u64;
 
-  while let Some(top) = heap.pop() {
-    let cur_key = top.key;
-    let winner_slot = top.slot;
-    if let Some((k, s)) = match readers[top.rank].pop_next().await {
+  while let Some((winner_idx, _)) = tree.peek_winner() {
+    let next_item = match readers[winner_idx].pop_next().await {
       Ok(v) => v,
       Err(err) => {
         writer.abort().await;
         return Err(err);
       }
-    } {
-      heap.push(HeapItem {
-        key: k,
-        rank: top.rank,
-        slot: s,
-      });
-    }
+    };
+    let Some((_, (cur_key, winner_slot))) = tree.replace_winner(next_item) else {
+      break;
+    };
 
     // Drain any older segment duplicates for the exact same key.
-    while heap.peek().is_some_and(|item| item.key == cur_key) {
-      if let Some(dup) = heap.pop()
-        && let Some((k, s)) = match readers[dup.rank].pop_next().await {
-          Ok(v) => v,
-          Err(err) => {
-            writer.abort().await;
-            return Err(err);
-          }
+    while tree.peek_winner().is_some_and(|(_, (k, _))| k == &cur_key) {
+      let Some((dup_idx, _)) = tree.peek_winner() else {
+        break;
+      };
+      let dup_next = match readers[dup_idx].pop_next().await {
+        Ok(v) => v,
+        Err(err) => {
+          writer.abort().await;
+          return Err(err);
         }
-      {
-        heap.push(HeapItem {
-          key: k,
-          rank: dup.rank,
-          slot: s,
-        });
-      }
+      };
+      let _ = tree.replace_winner(dup_next);
     }
 
     if job.drop_tombstones && matches!(winner_slot, CatalogSlot::Tombstone { .. }) {

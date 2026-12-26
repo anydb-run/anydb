@@ -22,7 +22,9 @@ use anydb_sql_dialect::SqlDialect;
 use crc32c_simd::crc32c;
 use hio::fs::remove_file;
 use ihash::HashMap;
-use tier_codec::{DEFAULT_MAX_FRAME_RAW_BYTES, TierProfile, pack_crc_frame, unpack_crc_frame};
+use tier_codec::{
+  DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile, pack_crc_frame, unpack_crc_frame,
+};
 
 use crate::{
   chunk::{DataChunk, DataRow},
@@ -34,11 +36,12 @@ use crate::{
 
 /// Packs one spill block into a CRC32C-verified `tier_codec` frame.
 pub(crate) fn pack_spill_frame(payload: &[u8]) -> Result<Vec<u8>> {
+  let policy = DefaultCodecPolicy::new();
   Ok(pack_crc_frame(
     &[],
     TierProfile::Hot,
     payload,
-    DEFAULT_MAX_FRAME_RAW_BYTES,
+    &policy,
     crc32c,
   )?)
 }

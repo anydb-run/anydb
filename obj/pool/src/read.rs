@@ -6,6 +6,7 @@ use std::time::Duration;
 use anydb_obj_ec::{EcErr, map_range};
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
 use crc32c_simd::crc32c;
+use hio_exec::join_wave;
 
 use crate::{
   catalog::make_chunk_shard_key,
@@ -13,7 +14,7 @@ use crate::{
   error::{PoolErr, PoolResult},
   hedged::{
     CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, find_valid_k_subset,
-    join_boxed_concurrent, merge_shard_slots, read_quorum_hedged, read_with_timeout,
+    merge_shard_slots, read_quorum_hedged, read_with_timeout,
   },
   io::{ReadTarget, loc_to_meta, to_tier_codec, verify_chunk_crc_and_raw_len},
   types::{ChunkMeta, ObjLocator, PoolCodec},
@@ -351,32 +352,30 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }));
     }
     let mut out = vec![0_u8; target.loc.orig_len as usize];
-    let mut base_idx = 0_usize;
     let mut cursor = 0_usize;
     let full_crc32c = target.loc.checksum.alg == ChecksumAlg::Crc32c;
-    for wave in target.chunks.chunks(CONCURRENT_BATCH_MAX) {
-      let wave_results = join_boxed_concurrent(
-        wave
-          .iter()
-          .enumerate()
-          .map(|(off, &chunk)| self.read_chunk_reconstructed(key, &target, base_idx + off, chunk)),
-      )
-      .await;
-      for (&chunk, res) in wave.iter().zip(wave_results) {
-        let stored = res?;
-        let raw_len = chunk.raw_len as usize;
-        // Skip redundant per-chunk CRC32C on Raw chunks because full-object CRC32C verifies `out`.
-        let verify_stored_crc = !(chunk.codec == CodecKind::Raw && full_crc32c);
-        self.decode_chunk_slice_into(
-          chunk,
-          &stored,
-          0..raw_len,
-          &mut out[cursor..cursor + raw_len],
-          verify_stored_crc,
-        )?;
-        cursor += raw_len;
-      }
-      base_idx += wave.len();
+    let wave_results = join_wave(
+      target
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, &chunk)| self.read_chunk_reconstructed(key, &target, idx, chunk)),
+      CONCURRENT_BATCH_MAX,
+    )
+    .await;
+    for (&chunk, res) in target.chunks.iter().zip(wave_results) {
+      let stored = res?;
+      let raw_len = chunk.raw_len as usize;
+      // Skip redundant per-chunk CRC32C on Raw chunks because full-object CRC32C verifies `out`.
+      let verify_stored_crc = !(chunk.codec == CodecKind::Raw && full_crc32c);
+      self.decode_chunk_slice_into(
+        chunk,
+        &stored,
+        0..raw_len,
+        &mut out[cursor..cursor + raw_len],
+        verify_stored_crc,
+      )?;
+      cursor += raw_len;
     }
     target.loc.checksum.verify(&out)?;
     Ok((target.loc, out))
@@ -453,8 +452,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .iter()
       .filter(|h| h.chunk.codec == CodecKind::Raw)
       .collect();
-    for wave in raw_hits.chunks(CONCURRENT_BATCH_MAX) {
-      let wave_results = join_boxed_concurrent(wave.iter().map(|hit| {
+    let raw_results = join_wave(
+      raw_hits.iter().map(|hit| {
         let slice_len = hit.slice_end - hit.slice_start;
         self.range_read_raw_chunk(
           key,
@@ -466,37 +465,37 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             len: slice_len as u32,
           },
         )
-      }))
-      .await;
-      for (hit, res) in wave.iter().zip(wave_results) {
-        let part = res?;
-        let slice_len = hit.slice_end - hit.slice_start;
-        out[hit.out_off..hit.out_off + slice_len].copy_from_slice(&part);
-      }
+      }),
+      CONCURRENT_BATCH_MAX,
+    )
+    .await;
+    for (hit, res) in raw_hits.iter().zip(raw_results) {
+      let part = res?;
+      let slice_len = hit.slice_end - hit.slice_start;
+      out[hit.out_off..hit.out_off + slice_len].copy_from_slice(&part);
     }
 
     let comp_hits: Vec<&HitChunk> = hits
       .iter()
       .filter(|h| h.chunk.codec != CodecKind::Raw)
       .collect();
-    for wave in comp_hits.chunks(CONCURRENT_BATCH_MAX) {
-      let wave_results = join_boxed_concurrent(
-        wave
-          .iter()
-          .map(|hit| self.read_chunk_reconstructed(key, target, hit.chunk_idx, hit.chunk)),
-      )
-      .await;
-      for (hit, res) in wave.iter().zip(wave_results) {
-        let stored = res?;
-        let slice_len = hit.slice_end - hit.slice_start;
-        self.decode_chunk_slice_into(
-          hit.chunk,
-          &stored,
-          hit.slice_start..hit.slice_end,
-          &mut out[hit.out_off..hit.out_off + slice_len],
-          true,
-        )?;
-      }
+    let comp_results = join_wave(
+      comp_hits
+        .iter()
+        .map(|hit| self.read_chunk_reconstructed(key, target, hit.chunk_idx, hit.chunk)),
+      CONCURRENT_BATCH_MAX,
+    )
+    .await;
+    for (hit, res) in comp_hits.iter().zip(comp_results) {
+      let stored = res?;
+      let slice_len = hit.slice_end - hit.slice_start;
+      self.decode_chunk_slice_into(
+        hit.chunk,
+        &stored,
+        hit.slice_start..hit.slice_end,
+        &mut out[hit.out_off..hit.out_off + slice_len],
+        true,
+      )?;
     }
     Ok(out)
   }
@@ -770,7 +769,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           })?;
       } else {
         let raw = codec_ref
-          .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
+          .decode_ref(
+            to_tier_codec(chunk.codec),
+            stored,
+            chunk.raw_len as usize,
+            None,
+          )
           .map_err(|_| {
             PoolErr::Obj(ObjErr::Corrupt {
               expected: chunk.stored_crc32c,

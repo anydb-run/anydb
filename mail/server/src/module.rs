@@ -14,9 +14,13 @@ impl ServerModule for MailServerModule {
   const NAME: &'static str = "mail";
   const CONF_KEY: &'static str = "mail";
   const DEFAULT_PORT: u16 = 25;
+}
 
+impl MailServerModule {
+  /// Native relational system tables registered by the mail service.
   #[inline]
-  fn static_schema_li(&self) -> &'static [TableSchema] {
+  #[must_use]
+  pub const fn static_schema_li(&self) -> &'static [TableSchema] {
     MAIL_SCHEMA_LI
   }
 }

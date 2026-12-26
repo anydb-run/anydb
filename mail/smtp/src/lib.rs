@@ -20,6 +20,9 @@ mod session;
 mod spi;
 
 #[cfg(feature = "send")]
+pub use dane_tlsa::{DaneCertVerifier, TlsaEntry, matches_tlsa};
+
+#[cfg(feature = "send")]
 pub use self::client::SmtpClient;
 #[cfg(feature = "send")]
 pub use self::client_cfg::{
@@ -30,7 +33,7 @@ pub use self::client_cfg::{
   SendOutcome, SmtpClientCfg, SmtpClientTimeouts,
 };
 #[cfg(feature = "send")]
-pub use self::dane::{DaneCertVerifier, DanePolicy, matches_tlsa_record, resolve_dane_policy};
+pub use self::dane::{DanePolicy, resolve_dane_policy};
 #[cfg(feature = "send")]
 pub use self::proto::{EhloCaps, decode_auth_plain, decode_b64_raw, ehlo_has_starttls};
 #[cfg(any(feature = "recv", feature = "send"))]

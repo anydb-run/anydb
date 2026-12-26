@@ -24,7 +24,8 @@ use anydb_kv_format::{
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -40,6 +41,24 @@ struct RaceInterceptObj {
   manifest_get_cnt: Rc<Cell<usize>>,
   on_edit_list_once: ListHook,
   edit_list_calls: Rc<Cell<usize>>,
+}
+
+impl ObjStreamStore for RaceInterceptObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
 }
 
 impl ObjStore for RaceInterceptObj {
@@ -64,12 +83,8 @@ impl ObjStore for RaceInterceptObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -183,7 +198,7 @@ async fn os5_24_lsm_open_converges_on_concurrent_checkpoint_prune() -> TestResul
       let ek65 = ObjKey::parse(&manifest_edit_key(shard_id, 65))?;
       let ek129 = ObjKey::parse(&manifest_edit_key(shard_id, 129))?;
       inner_c.put(&mk, &ckpt_bytes, PutCond::overwrite()).await?;
-      let _ = inner_c.delete(&ek65).await?;
+      let _ = inner_c.delete(&ek65, DeleteCond::any()).await?;
       inner_c
         .put(&ek129, &edit_bytes, PutCond::overwrite())
         .await?;
@@ -194,7 +209,8 @@ async fn os5_24_lsm_open_converges_on_concurrent_checkpoint_prune() -> TestResul
   let (dir, cache) = open_test_cache("converge", obj.clone()).await?;
   let eng = LsmEngine::open(LsmCfg::new(shard_id, Epoch(2)), obj.clone(), cache).await?;
   let snap = eng.manifest_snapshot();
-  assert_eq!(snap.edit_seq, 129);
+  assert_eq!(snap.edit_seq, 130);
+  assert_eq!(snap.epoch, 2);
   let mut ids: Vec<u64> = snap.sst_li.iter().map(|m| m.sst_id).collect();
   ids.sort_unstable();
   assert_eq!(ids, vec![128, 129]);

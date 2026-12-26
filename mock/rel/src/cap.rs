@@ -2,8 +2,8 @@
 
 use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{
-  CdcBuf, Handle, IdRange, IndexRange, RelAutoId, RelCdc, RelErr, RelIndex, RelResult, RelTxn,
-  ShardKey,
+  CdcBuf, Handle, HandleLayout, IdRange, IndexRange, RelAutoId, RelCdc, RelErr, RelIndex,
+  RelResult, RelTxn, ShardKey,
 };
 use anydb_spi_type::{CommitTs, Datum, IndexId, TableId, Tso};
 
@@ -89,6 +89,7 @@ impl RelIndex for MemRelEngine {
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
     let colocated = meta.is_colocated();
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     if colocated && shard.is_empty() {
       return Err(RelErr::TypeMismatch(Box::from(
         "colocated index lookup requires non-empty shard key",
@@ -104,7 +105,14 @@ impl RelIndex for MemRelEngine {
       }
       return Ok(out);
     }
-    let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+    let prefix = non_unique_key_prefix(
+      colocated,
+      shard.as_slice(),
+      table,
+      index,
+      fixed8,
+      &key_bytes,
+    )?;
     let end = prefix_upper(&prefix)?;
     let mut cursor = prefix;
     let mut out = Vec::new();
@@ -115,7 +123,7 @@ impl RelIndex for MemRelEngine {
       let page_len = pair_li.len();
       let mut last_key = None;
       for (k, v) in pair_li {
-        match decode_kv_key(&k) {
+        match decode_kv_key(&k)? {
           Some(DecodedKey::Index { handle, .. }) => {
             let resolved = if handle.is_empty() {
               v
@@ -162,31 +170,40 @@ impl RelIndex for MemRelEngine {
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
     let colocated = meta.is_colocated();
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     let shard = range.shard.as_slice();
     let bounds = (range.start.as_slice(), range.end.as_slice());
 
     if !idx_meta.unique || idx_meta.null_not_distinct {
-      let (start, end) =
-        index_range_bounds(colocated, shard, table, index, idx_meta.unique, bounds)?;
+      let (start, end) = index_range_bounds(
+        colocated,
+        shard,
+        table,
+        index,
+        (idx_meta.unique, fixed8),
+        bounds,
+      )?;
       let pair_li = self
         .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
         .await?;
-      return Ok(decode_index_handles(&pair_li));
+      return decode_index_handles(&pair_li);
     }
 
-    let (u_start, u_end) = index_range_bounds(colocated, shard, table, index, true, bounds)?;
+    let (u_start, u_end) =
+      index_range_bounds(colocated, shard, table, index, (true, fixed8), bounds)?;
     let unique_pairs = self
       .scan_merged(txn.start_ts(), u_start, u_end, range.reverse, range.limit)
       .await?;
-    let (n_start, n_end) = index_range_bounds(colocated, shard, table, index, false, bounds)?;
+    let (n_start, n_end) =
+      index_range_bounds(colocated, shard, table, index, (false, fixed8), bounds)?;
     let null_pairs = self
       .scan_merged(txn.start_ts(), n_start, n_end, range.reverse, range.limit)
       .await?;
     if null_pairs.is_empty() {
-      return Ok(decode_index_handles(&unique_pairs));
+      return decode_index_handles(&unique_pairs);
     }
-    let mut merged = collect_index_entries(&unique_pairs);
-    merged.extend(collect_index_entries(&null_pairs));
+    let mut merged = collect_index_entries(&unique_pairs)?;
+    merged.extend(collect_index_entries(&null_pairs)?);
     merged.sort_by(|a, b| {
       let ord = a.0.cmp(b.0).then_with(|| a.1.cmp(b.1));
       if range.reverse { ord.reverse() } else { ord }
@@ -198,26 +215,35 @@ impl RelIndex for MemRelEngine {
 
 type IndexSlice<'a> = (&'a [u8], &'a [u8]);
 
-fn collect_index_entries(pair_li: &[KvEntry]) -> Vec<IndexSlice<'_>> {
+fn collect_index_entries(pair_li: &[KvEntry]) -> RelResult<Vec<IndexSlice<'_>>> {
   let mut out = Vec::with_capacity(pair_li.len());
   for (k, v) in pair_li {
-    if let Some(DecodedKey::Index { key, handle, .. }) = decode_kv_key(k) {
-      let resolved = if handle.is_empty() {
-        v.as_slice()
-      } else {
-        handle
-      };
-      out.push((key, resolved));
+    match decode_kv_key(k)? {
+      Some(DecodedKey::Index { key, handle, .. }) => {
+        let resolved = if handle.is_empty() {
+          v.as_slice()
+        } else {
+          handle
+        };
+        out.push((key, resolved));
+      }
+      Some(_) | None => {
+        return Err(RelErr::Internal(Box::from(
+          "unexpected non-index key in index range scan",
+        )));
+      }
     }
   }
-  out
+  Ok(out)
 }
 
-fn decode_index_handles(pair_li: &[KvEntry]) -> Vec<Handle> {
-  collect_index_entries(pair_li)
-    .into_iter()
-    .map(|(_, h)| Handle::new(h))
-    .collect()
+fn decode_index_handles(pair_li: &[KvEntry]) -> RelResult<Vec<Handle>> {
+  Ok(
+    collect_index_entries(pair_li)?
+      .into_iter()
+      .map(|(_, h)| Handle::new(h))
+      .collect(),
+  )
 }
 
 impl RelAutoId for MemRelEngine {
@@ -255,7 +281,7 @@ impl RelCdc for MemRelEngine {
         if ev.commit_ts > max_ts {
           max_ts = ev.commit_ts;
         }
-        match decode_kv_key(&ev.key) {
+        match decode_kv_key(&ev.key)? {
           Some(DecodedKey::Row {
             table,
             shard,
@@ -274,6 +300,7 @@ impl RelCdc for MemRelEngine {
             index,
             key,
             handle,
+            ..
           }) => {
             match (ev.op, ev.val.as_deref()) {
               (CdcOp::Put, Some(val)) => {
@@ -286,7 +313,7 @@ impl RelCdc for MemRelEngine {
             }
             written += 1;
           }
-          None => {}
+          Some(DecodedKey::Fts { .. }) | None => {}
         }
       }
       if written > 0 || !page.has_more || cursor <= prev {

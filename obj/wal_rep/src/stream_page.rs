@@ -176,7 +176,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn list_page_impl(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     let (quorum, online) = self.snapshot_online();
     if online.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
     }
     let pfx = meta_prefix(&req.prefix);
     let mut phys_cursor = req
@@ -228,7 +228,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       .await;
 
       if ok != Some(true) {
-        return Err(ObjErr::Backend("wal quorum list_page failed".into()));
+        return Err(ObjErr::QuorumUnavailable("wal quorum list_page failed"));
       }
       if req.limit == 0 {
         return Ok(ListPage {
@@ -349,7 +349,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
 
         let (quorum, online) = self.snapshot_online();
         if online.len() < quorum {
-          return Err(ObjErr::Backend("wal quorum unreachable".into()));
+          return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
         }
 
         let ver = next_write_ver(&init.cond, &disc, writer_id);
@@ -479,14 +479,11 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
             }
             if pipe.borrow().alive_or_done_cnt() < quorum {
               return Poll::Ready(Err(stale_err.take().unwrap_or_else(|| {
-                ObjErr::Backend(
-                  if bad_checksum_seen {
-                    "wal quorum put_stream checksum verification failed"
-                  } else {
-                    "wal quorum put_stream failed"
-                  }
-                  .into(),
-                )
+                if bad_checksum_seen {
+                  ObjErr::Backend("wal quorum put_stream checksum verification failed".into())
+                } else {
+                  ObjErr::QuorumUnavailable("wal quorum put_stream failed")
+                }
               })));
             }
 
@@ -527,14 +524,11 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
                   }
                   if p.alive_or_done_cnt() < quorum {
                     return Poll::Ready(Err(stale_err.take().unwrap_or_else(|| {
-                      ObjErr::Backend(
-                        if bad_checksum_seen {
-                          "wal quorum put_stream checksum verification failed"
-                        } else {
-                          "wal quorum put_stream failed"
-                        }
-                        .into(),
-                      )
+                      if bad_checksum_seen {
+                        ObjErr::Backend("wal quorum put_stream checksum verification failed".into())
+                      } else {
+                        ObjErr::QuorumUnavailable("wal quorum put_stream failed")
+                      }
                     })));
                   }
                 }
@@ -612,7 +606,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       .map(|(_, s)| s.clone())
       .collect();
     if holder_stores.is_empty() {
-      return Err(ObjErr::Backend("wal quorum holder unreachable".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum holder unreachable"));
     }
 
     let sub_req = StreamGetReq {
@@ -649,6 +643,9 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
         Err(err) => return Err(err),
       }
     }
-    Err(last_err.unwrap_or_else(|| ObjErr::Backend("wal quorum holder unreachable".into())))
+    match last_err {
+      Some(err) => Err(err),
+      None => Err(ObjErr::QuorumUnavailable("wal quorum holder unreachable")),
+    }
   }
 }

@@ -1,23 +1,16 @@
 //! Persistent storage telemetry checkpointing, offline paged reconciliation, and per-key metadata gates.
 
-use std::{
-  cell::RefCell,
-  collections::BTreeMap,
-  future::poll_fn,
-  rc::Rc,
-  task::{Poll, Waker},
-  time::Duration,
-};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
-use hio_exec::sleep;
+use hio_exec::{join_wave, sleep};
+use hio_sync::{Mutex, MutexGuard};
 use ihash::HashMap;
 
 use crate::{
   catalog::{EntryKind, OBJ_ENTRY_PREFIX, PersistedAuxStats, PersistedObjEntry, stats_aux_key},
   cluster::{ClusterState, PoolCluster},
   error::{PoolErr, PoolResult},
-  hedged::join_all_concurrent,
   types::{PoolStorageStats, entry_storage_metrics},
 };
 
@@ -80,56 +73,60 @@ fn apply_delta_i128(base: u64, delta: i128) -> u64 {
   }
 }
 
-#[derive(Default)]
-struct KeyGate {
-  held: bool,
-  next_ticket: u64,
-  waiters: BTreeMap<u64, Option<Waker>>,
-}
-
-type KeyLockMap = Rc<RefCell<HashMap<Box<str>, KeyGate>>>;
+type KeyLockMap = HashMap<Rc<str>, Rc<Mutex<()>>>;
 
 /// Single-core per-key async FIFO lock serializing metadata CAS + tombstone cleanup on the same key.
 #[derive(Clone, Default)]
 pub(crate) struct KeyLock {
-  map: KeyLockMap,
+  map: Rc<RefCell<KeyLockMap>>,
 }
 
-pub(crate) struct KeyLockGuard {
-  key: Box<str>,
-  map: KeyLockMap,
+pub(crate) struct KeySlotGuard {
+  map: Rc<RefCell<KeyLockMap>>,
+  key: Rc<str>,
+  mutex: Rc<Mutex<()>>,
 }
 
-struct WaitTicketDrop {
-  key: Box<str>,
-  map: KeyLockMap,
-  ticket: Option<u64>,
+impl KeySlotGuard {
+  #[inline]
+  pub(crate) async fn lock(&self) -> MutexGuard<'_, ()> {
+    self.mutex.lock().await
+  }
 }
 
-impl Drop for WaitTicketDrop {
+impl Drop for KeySlotGuard {
   fn drop(&mut self) {
-    let Some(ticket) = self.ticket.take() else {
-      return;
+    let mut map = self.map.borrow_mut();
+    if Rc::strong_count(&self.mutex) == 2
+      && map
+        .get(self.key.as_ref())
+        .is_some_and(|cur| Rc::ptr_eq(cur, &self.mutex))
+    {
+      map.remove(self.key.as_ref());
+    }
+  }
+}
+
+impl KeyLock {
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.map.borrow().len()
+  }
+
+  pub(crate) fn slot(&self, key: &str) -> KeySlotGuard {
+    let mut map = self.map.borrow_mut();
+    let (key_rc, mutex) = if let Some((existing_k, existing_m)) = map.get_key_value(key) {
+      (Rc::clone(existing_k), Rc::clone(existing_m))
+    } else {
+      let key_rc: Rc<str> = Rc::from(key);
+      let created = Rc::new(Mutex::new(()));
+      map.insert(Rc::clone(&key_rc), Rc::clone(&created));
+      (key_rc, created)
     };
-    let wake = {
-      let mut map = self.map.borrow_mut();
-      let Some(gate) = map.get_mut(self.key.as_ref()) else {
-        return;
-      };
-      gate.waiters.remove(&ticket);
-      if !gate.held {
-        if let Some((_, w_opt)) = gate.waiters.iter_mut().next() {
-          w_opt.take()
-        } else {
-          map.remove(self.key.as_ref());
-          None
-        }
-      } else {
-        None
-      }
-    };
-    if let Some(waker) = wake {
-      waker.wake();
+    KeySlotGuard {
+      map: Rc::clone(&self.map),
+      key: key_rc,
+      mutex,
     }
   }
 }
@@ -152,81 +149,6 @@ impl EntryMetrics {
       phys,
       pack_needle_bytes: entry.pack_needle_bytes,
     }
-  }
-}
-
-impl Drop for KeyLockGuard {
-  fn drop(&mut self) {
-    let wake = {
-      let mut map = self.map.borrow_mut();
-      let Some(gate) = map.get_mut(self.key.as_ref()) else {
-        return;
-      };
-      gate.held = false;
-      if let Some((_, w_opt)) = gate.waiters.iter_mut().next() {
-        w_opt.take()
-      } else {
-        map.remove(self.key.as_ref());
-        None
-      }
-    };
-    if let Some(waker) = wake {
-      waker.wake();
-    }
-  }
-}
-
-impl KeyLock {
-  pub(crate) async fn acquire(&self, key: &str) -> KeyLockGuard {
-    let owned_key: Box<str> = key.into();
-    let mut ticket_drop = WaitTicketDrop {
-      key: owned_key.clone(),
-      map: Rc::clone(&self.map),
-      ticket: None,
-    };
-    poll_fn(|cx| {
-      let mut map = ticket_drop.map.borrow_mut();
-      let gate = map.entry(owned_key.clone()).or_default();
-      match ticket_drop.ticket {
-        None => {
-          if !gate.held && gate.waiters.is_empty() {
-            gate.held = true;
-            return Poll::Ready(KeyLockGuard {
-              key: owned_key.clone(),
-              map: Rc::clone(&ticket_drop.map),
-            });
-          }
-          let ticket = gate.next_ticket;
-          gate.next_ticket = ticket.saturating_add(1);
-          gate.waiters.insert(ticket, Some(cx.waker().clone()));
-          ticket_drop.ticket = Some(ticket);
-          Poll::Pending
-        }
-        Some(ticket) => {
-          let is_head = gate
-            .waiters
-            .first_key_value()
-            .is_some_and(|(&head, _)| head == ticket);
-          if !gate.held && is_head {
-            gate.waiters.remove(&ticket);
-            gate.held = true;
-            ticket_drop.ticket = None;
-            return Poll::Ready(KeyLockGuard {
-              key: owned_key.clone(),
-              map: Rc::clone(&ticket_drop.map),
-            });
-          }
-          if let Some(slot) = gate.waiters.get_mut(&ticket) {
-            let replace = slot.as_ref().is_none_or(|w| !w.will_wake(cx.waker()));
-            if replace {
-              *slot = Some(cx.waker().clone());
-            }
-          }
-          Poll::Pending
-        }
-      }
-    })
-    .await
   }
 }
 
@@ -448,7 +370,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       return Ok(ver);
     }
     let key_locks = self.state.borrow().key_locks.clone();
-    let _epoch_guard = key_locks.acquire(VER_EPOCH_LOCK_KEY).await;
+    let epoch_slot = key_locks.slot(VER_EPOCH_LOCK_KEY);
+    let _epoch_guard = epoch_slot.lock().await;
     if let Some(ver) = Self::try_allocate_ver_fast(&mut self.state.borrow_mut(), min_prev_ver) {
       return Ok(ver);
     }
@@ -470,7 +393,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Merges local storage telemetry deltas and monotonic version watermark via CAS on `meta_store`.
   pub async fn flush_storage_stats(&self) -> PoolResult<()> {
     let key_locks = self.state.borrow().key_locks.clone();
-    let _flush_guard = key_locks.acquire(STATS_FLUSH_LOCK_KEY).await;
+    let flush_slot = key_locks.slot(STATS_FLUSH_LOCK_KEY);
+    let _flush_guard = flush_slot.lock().await;
     self.flush_storage_stats_locked().await
   }
 
@@ -604,7 +528,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       0
     };
     let key_locks = self.state.borrow().key_locks.clone();
-    let _epoch_guard = key_locks.acquire(VER_EPOCH_LOCK_KEY).await;
+    let epoch_slot = key_locks.slot(VER_EPOCH_LOCK_KEY);
+    let _epoch_guard = epoch_slot.lock().await;
     self.claim_next_node_epoch(min_epoch).await?;
     Ok(())
   }
@@ -638,7 +563,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let st = self.state.borrow();
       (st.meta_store.clone(), st.key_locks.clone())
     };
-    let _flush_guard = key_locks.acquire(STATS_FLUSH_LOCK_KEY).await;
+    let flush_slot = key_locks.slot(STATS_FLUSH_LOCK_KEY);
+    let _flush_guard = flush_slot.lock().await;
     // Persist pre-scan deltas first so scan-window deltas remain isolated in `st.stats_delta`.
     self.flush_storage_stats_locked().await?;
     let limit = page_limit.clamp(1, 256);
@@ -659,35 +585,35 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           limit,
         })
         .await?;
-      for chunk in page.item_li.chunks(RECONCILE_META_BATCH) {
-        let fetched = join_all_concurrent(chunk.iter().map(|item| {
+      let fetched = join_wave(
+        page.item_li.iter().map(|item| {
           let meta_ref = &meta;
           async move { meta_ref.get(&item.key).await }
-        }))
-        .await;
-        for res in fetched {
-          let obj = match res {
-            Ok(obj) => obj,
-            Err(ObjErr::NotFound) => continue,
-            Err(err) => return Err(err.into()),
-          };
-          let entry = PersistedObjEntry::decode(&obj.data)?;
-          max_ver = max_ver.max(entry.loc.version);
-          if entry.kind != EntryKind::Live {
-            continue;
-          }
-          if let Some(needle_bytes) = entry.pack_needle_bytes {
-            pack_total_bytes = pack_total_bytes.saturating_add(entry.loc.orig_len);
-            pack_raw_needle_bytes = pack_raw_needle_bytes.saturating_add(needle_bytes);
-          } else {
-            let inline_len = entry.inline_data.as_deref().map(<[u8]>::len);
-            let (stored, phys) =
-              entry_storage_metrics(entry.loc.profile, &entry.chunks, inline_len);
-            live_obj_cnt = live_obj_cnt.saturating_add(1);
-            logical_bytes = logical_bytes.saturating_add(entry.loc.orig_len);
-            stored_bytes = stored_bytes.saturating_add(stored);
-            physical_shard_bytes = physical_shard_bytes.saturating_add(phys);
-          }
+        }),
+        RECONCILE_META_BATCH,
+      )
+      .await;
+      for res in fetched {
+        let obj = match res {
+          Ok(obj) => obj,
+          Err(ObjErr::NotFound) => continue,
+          Err(err) => return Err(err.into()),
+        };
+        let entry = PersistedObjEntry::decode(&obj.data)?;
+        max_ver = max_ver.max(entry.loc.version);
+        if entry.kind != EntryKind::Live {
+          continue;
+        }
+        if let Some(needle_bytes) = entry.pack_needle_bytes {
+          pack_total_bytes = pack_total_bytes.saturating_add(entry.loc.orig_len);
+          pack_raw_needle_bytes = pack_raw_needle_bytes.saturating_add(needle_bytes);
+        } else {
+          let inline_len = entry.inline_data.as_deref().map(<[u8]>::len);
+          let (stored, phys) = entry_storage_metrics(entry.loc.profile, &entry.chunks, inline_len);
+          live_obj_cnt = live_obj_cnt.saturating_add(1);
+          logical_bytes = logical_bytes.saturating_add(entry.loc.orig_len);
+          stored_bytes = stored_bytes.saturating_add(stored);
+          physical_shard_bytes = physical_shard_bytes.saturating_add(phys);
         }
       }
       if !page.truncated {

@@ -41,3 +41,19 @@ pub fn normalize_fn_module_path(raw: &str) -> TypeResult<String> {
   }
   Ok(out)
 }
+
+/// Returns the deterministic stateless CNAME selector slug of a domain id.
+#[must_use]
+pub fn cname_slug(domain_id: u64) -> String {
+  format!("c{domain_id:x}")
+}
+
+/// Parses one deterministic stateless CNAME selector slug back into `domain_id`.
+#[must_use]
+pub fn parse_cname_slug(slug: &str) -> Option<u64> {
+  let hex = slug.strip_prefix('c')?;
+  if hex.is_empty() {
+    return None;
+  }
+  u64::from_str_radix(hex, 16).ok()
+}

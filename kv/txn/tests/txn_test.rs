@@ -1,3 +1,4 @@
+use core::future::Future;
 use std::{
   cell::Cell,
   env, fs,
@@ -9,21 +10,24 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
-use anydb_kv_txn::{LsmKvStore, decode_mvcc_key, encode_mvcc_key};
+use anydb_kv_txn::{
+  LsmKvStore, MVCC_KIND_DATA, MVCC_KIND_INTENT, decode_mvcc_key, encode_intent_key, encode_mvcc_key,
+};
 use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_cache::RegionCfg;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
 
-fn all_fences<O: ObjStore, C: WallClock, D: FsExtDriver>(
+fn all_fences<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver>(
   store: &LsmKvStore<O, C, D>,
   shards: u64,
 ) -> Vec<ShardFence> {
@@ -82,16 +86,21 @@ fn mvcc_key_ordering_and_round_trip() {
 
 #[test]
 fn mvcc_key_layout_is_frozen_and_corruption_is_rejected() {
-  // Zero escapes to `00 FF`, the terminator is `00 00`, then two inverted
-  // big-endian timestamps follow.
+  // Raw `user_key` (no escaping) followed by inverted 8B ms + 4B logical + 1B kind flag.
   let key = encode_mvcc_key(b"a\x00b", HlcTs::new(100, 1));
-  let mut want = vec![b'a', 0, 0xFF, b'b', 0, 0];
+  let mut want = vec![b'a', 0, b'b'];
   want.extend_from_slice(&(!100_u64).to_be_bytes());
   want.extend_from_slice(&(!1_u32).to_be_bytes());
+  want.push(MVCC_KIND_DATA);
   assert_eq!(key, want);
 
+  let intent_k = encode_intent_key(b"a\x00b");
+  let max_data_k = encode_mvcc_key(b"a\x00b", HlcTs::new(u64::MAX, u32::MAX));
+  assert!(intent_k < max_data_k);
+  assert_eq!(*intent_k.last().unwrap_or(&0xFF), MVCC_KIND_INTENT);
+
   let empty = encode_mvcc_key(b"", HlcTs::new(0, 0));
-  assert_eq!(&empty[..2], &[0, 0]);
+  assert_eq!(empty.len(), 13);
   assert_eq!(
     decode_mvcc_key(&empty),
     Some((Vec::new(), HlcTs::new(0, 0)))
@@ -99,16 +108,20 @@ fn mvcc_key_layout_is_frozen_and_corruption_is_rejected() {
 
   assert_eq!(decode_mvcc_key(&[0, 0]), None, "trailer is missing");
   assert_eq!(decode_mvcc_key(&key[..key.len() - 1]), None);
-  let mut bad_escape = key.clone();
-  bad_escape[2] = 1;
+  let mut bad_kind = key.clone();
+  if let Some(last) = bad_kind.last_mut() {
+    *last = 0x7F;
+  }
   assert_eq!(
-    decode_mvcc_key(&bad_escape),
+    decode_mvcc_key(&bad_kind),
     None,
-    "only 00 FF escapes zero"
+    "unknown kind_flags byte must be rejected"
   );
-  let mut misplaced = key.clone();
-  misplaced[4] = 0xFF;
-  assert_eq!(decode_mvcc_key(&misplaced), None, "terminator moved");
+  assert_eq!(
+    decode_mvcc_key(&intent_k),
+    None,
+    "intent key must not decode as data key"
+  );
 }
 
 #[hio::test]
@@ -447,6 +460,24 @@ impl FaultWalObjStore {
   }
 }
 
+impl ObjStreamStore for FaultWalObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for FaultWalObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if key.as_str().contains("/wal/") {
@@ -471,12 +502,8 @@ impl ObjStore for FaultWalObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

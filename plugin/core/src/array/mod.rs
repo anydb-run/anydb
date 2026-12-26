@@ -17,6 +17,7 @@ mod parse;
 
 use core::str::from_utf8;
 
+pub use anydb_base::{fixed_elem_width, is_text_like_elem as is_text_elem};
 use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{ArrayRef, OwnedArray, OwnedDatum, SqlType};
 use parse::parse_pg_array_text;
@@ -33,61 +34,6 @@ const FLAG_HAS_NULL: u8 = 1;
 const FLAG_FIXED: u8 = 2;
 const FLAG_HAS_DIM: u8 = 4;
 const MAX_ARRAY_DIM: usize = 6;
-
-/// Returns fixed byte width for fixed-width SQL array elements, or `None` for varlen.
-#[inline]
-#[must_use]
-pub const fn fixed_elem_width(ty: SqlType) -> Option<usize> {
-  match ty {
-    SqlType::Bool | SqlType::Int1 | SqlType::Uint1 => Some(1),
-    SqlType::Int2 | SqlType::Uint2 | SqlType::Year => Some(2),
-    SqlType::Int4
-    | SqlType::Uint4
-    | SqlType::Xid
-    | SqlType::Cid
-    | SqlType::Float4
-    | SqlType::BinaryFloat
-    | SqlType::Date
-    | SqlType::Oid
-    | SqlType::Regclass
-    | SqlType::Regtype
-    | SqlType::Regproc
-    | SqlType::Regnamespace
-    | SqlType::Regrole => Some(4),
-    SqlType::Int8
-    | SqlType::Uint8
-    | SqlType::PgLsn
-    | SqlType::Float8
-    | SqlType::Set64
-    | SqlType::BinaryDouble
-    | SqlType::Timestamp
-    | SqlType::TimestampTz
-    | SqlType::Time => Some(8),
-    SqlType::TimeTz => Some(12),
-    SqlType::Int128 | SqlType::Uint128 | SqlType::Uuid | SqlType::Interval => Some(16),
-    _ => None,
-  }
-}
-
-/// Whether `ty` has a text-compatible varlen representation inside a flat array.
-#[inline]
-#[must_use]
-pub const fn is_text_elem(ty: SqlType) -> bool {
-  matches!(
-    ty,
-    SqlType::Text
-      | SqlType::Varchar
-      | SqlType::Bpchar
-      | SqlType::Name
-      | SqlType::Char
-      | SqlType::Cstring
-      | SqlType::Unknown
-      | SqlType::VarBit
-      | SqlType::Bit
-      | SqlType::Clob
-      | SqlType::Json
-  )
-}
 
 #[inline]
 const fn is_valid_varlen_elem(ty: SqlType) -> bool {

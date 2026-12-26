@@ -4,18 +4,18 @@ use std::{
   cell::{Cell, RefCell},
   fs::File as StdFile,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
-  mem::take,
   path::Path,
 };
 
 use anydb_spi_obj::{
-  Checksum, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
+  Checksum, CodecKind, DeleteCond, DeleteMatch, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData,
+  ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, StreamClass,
+  VolStore,
 };
 use anydb_spi_type::Epoch;
 use hio::{fs::create_dir_all, sync::Mutex};
-use ihash::{HashMap, hash64};
-use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
+use ihash::HashMap;
+use tier_codec::LocalTierCodec;
 
 use crate::{
   catalog::{
@@ -24,16 +24,12 @@ use crate::{
   },
   catalog_sync::{CatalogState, apply_wal_record, collect_active_seg_entries, load_catalog_state},
   cfg::{CatalogHandleLease, DiskCfg, SyncPolicy, acquire_cached_lock_file, open_lock_file},
-  format::{
-    DEFAULT_BLOCK_BYTE, from_tier_codec, pack_meta_flags, prepare_frame_write,
-    tier_profile_for_codec,
-  },
+  format::{DEFAULT_BLOCK_BYTE, pack_meta_flags},
   seal::estimate_seal_reserve,
   seg_io::{
-    AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, FrameWriteParts,
-    SEGMENT_HEADER_LEN, TailPageBuf, advance_active_seg_tail, append_frame_at, lookup_segment_seal,
-    map_vol_err, open_fresh_segment, read_and_verify_segment_header, read_frame_header_at,
-    write_seal_to_segment,
+    DEFAULT_SEG_BYTES, SEGMENT_HEADER_LEN, TailPageBuf, advance_active_seg_tail,
+    lookup_segment_seal, map_vol_err, open_fresh_segment, read_and_verify_segment_header,
+    read_frame_header_at, write_seal_to_segment,
   },
   seg_proto::{SealMetaExt, Superblock},
   stream::StreamReadStats,
@@ -392,7 +388,7 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(cur_fence)
   }
 
-  async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
+  pub(crate) async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
     let (seg_id, active_off, seg_bytes, next_seg_id) = {
       let vm = self.vol_meta.borrow();
       (
@@ -433,7 +429,7 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(seg_id)
   }
 
-  async fn allocate_frame_space_locked(&self, needed: u64) -> ObjResult<(u64, u64)> {
+  pub(crate) async fn allocate_frame_space_locked(&self, needed: u64) -> ObjResult<(u64, u64)> {
     let (seg_id, off, seg_bytes) = {
       let vm = self.vol_meta.borrow();
       (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes)
@@ -467,122 +463,53 @@ impl<V: VolStore> DiskObjStore<V> {
   ) -> ObjResult<ObjMeta> {
     let _guard = self.acquire_write_lock_and_refresh().await?;
     let cur_fence = self.check_put_cond_locked(key, &cond).await?;
+    self
+      .put_inner_locked(key, data, cond, payload_checksum, cur_fence)
+      .await
+  }
+}
 
-    let mut comp_buf = Vec::new();
-    let (stored_codec, stored_high_entropy) = if cond.codec == CodecKind::Raw {
-      (CodecKind::Raw, cond.high_entropy_hint)
-    } else {
-      let policy = DefaultCodecPolicy::default();
-      let tier = tier_profile_for_codec(cond.codec);
-      comp_buf = take(&mut *self.comp_scratch.borrow_mut());
-      let res = {
-        let mut codec_guard = self.codec.borrow_mut();
-        codec_guard
-          .encode_ref_with_policy(data, tier, cond.high_entropy_hint, &policy, None)
-          .map(|frame| {
-            let out_codec = from_tier_codec(frame.codec);
-            if out_codec != CodecKind::Raw {
-              comp_buf.clear();
-              comp_buf.extend_from_slice(frame.payload);
-            }
-            (out_codec, frame.high_entropy_hint)
-          })
-      };
-      match res {
-        Ok(v) => v,
-        Err(e) => {
-          restore_scratch(&self.comp_scratch, comp_buf);
-          return Err(ObjErr::Backend(Box::from(e.to_string())));
-        }
-      }
-    };
-    let stored_slice: &[u8] = if stored_codec == CodecKind::Raw {
-      data
-    } else {
-      &comp_buf
-    };
-    let key_bytes = key.as_str().as_bytes();
-    let prep = match prepare_frame_write(
-      key_bytes,
-      data.len(),
-      stored_slice,
-      stored_codec,
-      cond.stream_class,
-      stored_high_entropy,
-    ) {
-      Ok(v) => v,
-      Err(err) => {
-        restore_scratch(&self.comp_scratch, comp_buf);
-        return Err(err);
-      }
-    };
-    let stored_len_u32 = prep.stored_len;
-    let frame_total = FRAME_HEADER_LEN + key_bytes.len() as u64 + u64::from(stored_len_u32);
-    let (seg_id, frame_off) = match self.allocate_frame_space_locked(frame_total).await {
-      Ok(v) => v,
-      Err(err) => {
-        restore_scratch(&self.comp_scratch, comp_buf);
-        return Err(err);
-      }
-    };
-    let seg_bytes = self.vol_meta.borrow().seg_bytes;
-    let (next_lsn, next_gen, cur_wal_len) = {
-      let s = self.catalog.borrow();
-      (
-        s.next_lsn.saturating_add(1),
-        s.max_version.saturating_add(1),
-        s.synced_wal_len,
-      )
-    };
-    let etag = hash64(data) ^ next_gen;
+pub(crate) struct PublishFrameReq<'a> {
+  pub(crate) key: &'a ObjKey,
+  pub(crate) seg_id: u64,
+  pub(crate) frame_off: u64,
+  pub(crate) new_end: u64,
+  pub(crate) size_byte: u64,
+  pub(crate) stored_len: u32,
+  pub(crate) etag: u64,
+  pub(crate) payload_checksum: Checksum,
+  pub(crate) epoch: Epoch,
+  pub(crate) stored_codec: CodecKind,
+  pub(crate) stream_class: StreamClass,
+  pub(crate) high_entropy: bool,
+  pub(crate) next_lsn: u64,
+  pub(crate) next_gen: u64,
+  pub(crate) cur_wal_len: u64,
+}
 
-    let mut tail = self.tail_page.borrow_mut().take();
-    let mut scratch = take(&mut *self.write_scratch.borrow_mut());
-    let write_res = append_frame_at(
-      &self.vol,
-      FrameWriteLoc {
-        seg_id,
-        seg_bytes,
-        frame_off,
-      },
-      FrameWriteParts {
-        hdr: &prep.hdr,
-        key_bytes,
-        stored_payload: stored_slice,
-        trailer: &prep.trailer,
-      },
-      AppendTailCtx {
-        tail: &mut tail,
-        write_scratch: &mut scratch,
-      },
-    )
-    .await;
-    *self.tail_page.borrow_mut() = tail;
-    restore_scratch(&self.write_scratch, scratch);
-    restore_scratch(&self.comp_scratch, comp_buf);
-    let new_end = write_res?;
+impl<V: VolStore> DiskObjStore<V> {
+  pub(crate) async fn publish_frame_locked(&self, req: PublishFrameReq<'_>) -> ObjResult<ObjMeta> {
     if self.cfg.sync_policy != SyncPolicy::Buffered {
       self.vol.flush().await.map_err(map_vol_err)?;
     }
-
     let rec = CommitRecord {
-      lsn: next_lsn,
+      lsn: req.next_lsn,
       fence: None,
       op: CommitOp::Publish {
-        key: key.as_str().to_owned(),
-        vol_id: seg_id + 1,
-        offset: frame_off,
-        size_byte: data.len() as u64,
-        stored_len: stored_len_u32,
-        obj_gen: next_gen,
-        etag,
-        checksum_val: payload_checksum.value,
-        epoch: cur_fence.0,
+        key: req.key.as_str().to_owned(),
+        vol_id: req.seg_id + 1,
+        offset: req.frame_off,
+        size_byte: req.size_byte,
+        stored_len: req.stored_len,
+        obj_gen: req.next_gen,
+        etag: req.etag,
+        checksum_val: req.payload_checksum.value,
+        epoch: req.epoch.0,
         meta_flags: pack_meta_flags(
-          payload_checksum.alg,
-          stored_codec,
-          cond.stream_class,
-          stored_high_entropy,
+          req.payload_checksum.alg,
+          req.stored_codec,
+          req.stream_class,
+          req.high_entropy,
         ),
       },
     };
@@ -590,10 +517,10 @@ impl<V: VolStore> DiskObjStore<V> {
       .wal_writer
       .lock()
       .await
-      .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+      .append_record(req.cur_wal_len, &rec, self.cfg.sync_policy)
       .await?;
     let need_checkpoint = {
-      self.vol_meta.borrow_mut().active_seg_off = new_end;
+      self.vol_meta.borrow_mut().active_seg_off = req.new_end;
       let mut state = self.catalog.borrow_mut();
       apply_wal_record(&mut state, rec, None)?;
       state.synced_wal_len = new_wal_len;
@@ -605,15 +532,15 @@ impl<V: VolStore> DiskObjStore<V> {
     }
 
     Ok(ObjMeta {
-      key: key.clone(),
-      size_byte: data.len() as u64,
-      etag,
-      checksum: payload_checksum,
-      epoch: cur_fence,
-      version: next_gen,
-      codec: stored_codec,
-      high_entropy_hint: stored_high_entropy,
-      stream_class: cond.stream_class,
+      key: req.key.clone(),
+      size_byte: req.size_byte,
+      etag: req.etag,
+      checksum: req.payload_checksum,
+      epoch: req.epoch,
+      version: req.next_gen,
+      codec: req.stored_codec,
+      high_entropy_hint: req.high_entropy,
+      stream_class: req.stream_class,
     })
   }
 
@@ -643,13 +570,29 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(())
   }
 
-  async fn delete_inner(&self, key: &ObjKey, expected_version: Option<u64>) -> ObjResult<bool> {
+  async fn delete_inner(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     let _guard = self.acquire_write_lock_and_refresh().await?;
+
+    if let Some(f) = &cond.fence {
+      let cur_fence = self
+        .fence_cache
+        .borrow()
+        .get(&*f.scope)
+        .map_or(Epoch(0), |&epoch| epoch);
+      if f.epoch < cur_fence {
+        return Err(ObjErr::StaleEpoch {
+          expected: cur_fence,
+          actual: f.epoch,
+        });
+      }
+    }
 
     let Some(entry) = self.lookup_live_entry_locked(key).await? else {
       return Ok(false);
     };
-    if expected_version.is_some_and(|want| entry.obj_gen != want) {
+    if let DeleteMatch::IfVersion(want) = cond.match_cond
+      && entry.obj_gen != want
+    {
       return Ok(false);
     }
 
@@ -735,12 +678,8 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
     .await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Box::pin(self.delete_inner(key, None)).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    Box::pin(self.delete_inner(key, Some(expected_version))).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    Box::pin(self.delete_inner(key, cond)).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

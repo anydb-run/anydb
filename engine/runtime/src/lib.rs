@@ -26,6 +26,6 @@ pub use config::{
 pub use error::{Error, Result};
 pub use metric::RuntimeMetric;
 pub use runtime::{
-  BackgroundCdcFeed, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, RuntimeCdcFeed,
-  SafePointRegistration,
+  BackgroundCdcFeed, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, KvSafePointPlane,
+  KvSafePointRegistration, RuntimeCdcFeed,
 };

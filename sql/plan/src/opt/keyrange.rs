@@ -6,8 +6,8 @@ use std::{borrow::Cow, str};
 use anydb_base::{Datum, KeyBound, KeyRange, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
-use anydb_tuple::{INT_TAG, UINT_TAG, decode_i64, encode_key};
-use ordkey::{encode_i64_arr, prefix_end};
+use anydb_tuple::{INT_TAG, UINT_TAG, encode_key};
+use ordkey::{decode_i64_arr, encode_i64_arr, prefix_end};
 
 mod extract;
 mod value;
@@ -220,7 +220,8 @@ pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
     if key.len() != FIXED_KEY_LEN || key.first() != Some(&INT_TAG) {
       return None;
     }
-    let value = decode_i64(&key[1..]).ok()?;
+    let buf: [u8; 8] = key[1..].try_into().ok()?;
+    let value = decode_i64_arr(buf);
     if i128::from(value) >= signed_max(col_ty)? {
       return None;
     }
@@ -292,10 +293,8 @@ pub fn comparison_column_range(
 
 /// Advances one raw `IntHandle` key (big-endian `encode_i64`) by one value.
 pub fn int_handle_successor(key: &[u8]) -> Option<Vec<u8>> {
-  if key.len() != mem::size_of::<u64>() {
-    return None;
-  }
-  let value = decode_i64(key).ok()?;
+  let buf: [u8; 8] = key.try_into().ok()?;
+  let value = decode_i64_arr(buf);
   let next = value.checked_add(1)?;
   Some(encode_i64_arr(next).to_vec())
 }

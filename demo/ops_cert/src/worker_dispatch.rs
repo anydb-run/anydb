@@ -1,8 +1,9 @@
 use std::time::Duration;
 
+use anydb_spi_type::OwnedDatum;
 use anydb_spi_worker::{
-  HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, SocketStream, SqlVal, TriggerEvent, TriggerOutcome,
-  WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
+  HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, SocketStream, TriggerEvent, TriggerOutcome, WorkerErr,
+  WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,13 +53,13 @@ async fn push_upsert<H: WorkerHost>(host: &H, push: PushWrite<'_>) -> WorkerResu
     host,
     "INSERT INTO cert.push_job (target_id, domain_id, cert_ts, state, state_ts, expire_ts, retry, err) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     vec![
-      SqlVal::I64(push.target_id),
-      SqlVal::I64(push.domain_id),
-      SqlVal::I64(push.cert_ts),
-      SqlVal::I64(push.state),
-      SqlVal::I64(push.now_sec),
-      SqlVal::I64(push.expire_sec),
-      SqlVal::I64(push.retry),
+      OwnedDatum::Int8(push.target_id),
+      OwnedDatum::Int8(push.domain_id),
+      OwnedDatum::Int8(push.cert_ts),
+      OwnedDatum::Int8(push.state),
+      OwnedDatum::Int8(push.now_sec),
+      OwnedDatum::Int8(push.expire_sec),
+      OwnedDatum::Int8(push.retry),
       opt_text(push.err),
     ],
   )
@@ -148,7 +149,7 @@ pub async fn cert_dispatch<H: WorkerHost>(
   let cert_li = sql_all(
     host,
     "SELECT domain_id, crt_pem, key_pem, expire_ts, update_ts FROM cert.cert WHERE domain_id = $1",
-    vec![SqlVal::I64(dom_id)],
+    vec![OwnedDatum::Int8(dom_id)],
   )
   .await?
   .row_li;
@@ -184,7 +185,7 @@ pub async fn cert_dispatch<H: WorkerHost>(
   let target_li = sql_all(
     host,
     "SELECT id, domain_id, kind, endpoint, cred_ref, active FROM cert.target WHERE domain_id = $1 AND active = 1",
-    vec![SqlVal::I64(dom_id)],
+    vec![OwnedDatum::Int8(dom_id)],
   )
   .await?
   .row_li;
@@ -201,7 +202,7 @@ pub async fn cert_dispatch<H: WorkerHost>(
     let p_row_li = sql_all(
       host,
       "SELECT target_id, domain_id, cert_ts, state, state_ts, expire_ts, retry, err FROM cert.push_job WHERE target_id = $1",
-      vec![SqlVal::I64(target_id)],
+      vec![OwnedDatum::Int8(target_id)],
     )
     .await?
     .row_li;
@@ -389,7 +390,7 @@ pub async fn alert_notify<H: WorkerHost>(
   let row_li = sql_all(
     host,
     "SELECT id, module, biz_key, err_code, err_msg, retry, occurred_ts, alert_sent FROM ops.err_log WHERE id = $1",
-    vec![SqlVal::I64(err_id)],
+    vec![OwnedDatum::Int8(err_id)],
   )
   .await?
   .row_li;
@@ -436,7 +437,7 @@ pub async fn alert_notify<H: WorkerHost>(
   sql_run(
     host,
     "UPDATE ops.err_log SET alert_sent = 1 WHERE id = $1",
-    vec![SqlVal::I64(err_id)],
+    vec![OwnedDatum::Int8(err_id)],
   )
   .await?;
   Ok(TriggerOutcome::Ack)

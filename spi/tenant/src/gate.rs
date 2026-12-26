@@ -40,12 +40,12 @@ impl AncestorPath {
   ///
   /// Rejects empty paths, non-root heads, duplicate entries and paths deeper
   /// than [`MAX_TENANT_DEPTH`].
-  pub fn from_slice(node_li: &[TenantId]) -> crate::Result<Self> {
+  pub fn from_slice(node_li: &[TenantId]) -> crate::TenantResult<Self> {
     if node_li.is_empty() || node_li.len() > MAX_TENANT_DEPTH {
-      return Err(crate::Error::DepthExceeded);
+      return Err(crate::TenantErr::DepthExceeded);
     }
     if !node_li[0].is_root() {
-      return Err(crate::Error::InvalidArgument(
+      return Err(crate::TenantErr::InvalidArgument(
         "ancestor path must start at root",
       ));
     }
@@ -60,10 +60,10 @@ impl AncestorPath {
   ///
   /// # Errors
   ///
-  /// Returns [`crate::Error::DepthExceeded`] for a 17th level.
-  pub fn push(&self, child: TenantId) -> crate::Result<Self> {
+  /// Returns [`crate::TenantErr::DepthExceeded`] for a 17th level.
+  pub fn push(&self, child: TenantId) -> crate::TenantResult<Self> {
     if self.contains(child) || self.depth as usize >= MAX_TENANT_DEPTH {
-      return Err(crate::Error::DepthExceeded);
+      return Err(crate::TenantErr::DepthExceeded);
     }
     let mut out = *self;
     let slot = out.depth as usize;
@@ -77,9 +77,9 @@ impl AncestorPath {
   /// # Errors
   ///
   /// Rejects `depth == 0` or `depth` greater than the current depth.
-  pub fn truncate(&self, depth: usize) -> crate::Result<Self> {
+  pub fn truncate(&self, depth: usize) -> crate::TenantResult<Self> {
     if depth == 0 || depth > self.depth as usize {
-      return Err(crate::Error::DepthExceeded);
+      return Err(crate::TenantErr::DepthExceeded);
     }
     let mut out = Self::root();
     for node in self.node_li.iter().take(depth).skip(1) {
@@ -163,8 +163,8 @@ pub struct TenantGate {
   pub quota_exceeded: bool,
   /// Bitwise intersection of allowed engines across the ancestor path.
   pub engine_mask: EngineMask,
-  /// Minimum timeout ceiling in milliseconds (`u64::MAX` means unset).
-  pub timeout_ceiling: u64,
+  /// Minimum timeout ceiling in milliseconds (`None` means unset).
+  pub timeout_ceiling: Option<u64>,
   /// Highest policy epoch observed.
   pub epoch: Epoch,
   /// Local trigger rule bitmap on this tenant node.
@@ -181,7 +181,7 @@ impl Default for TenantGate {
       require_tls: false,
       quota_exceeded: false,
       engine_mask: EngineMask::ALL,
-      timeout_ceiling: u64::MAX,
+      timeout_ceiling: None,
       epoch: Epoch::new(0),
       has_local_rule_mask: EngineMask::EMPTY,
       has_subtree_sys_rule: false,
@@ -194,10 +194,11 @@ impl TenantGate {
   #[inline]
   #[must_use]
   pub const fn meet(self, other: Self) -> Self {
-    let timeout_ceiling = if self.timeout_ceiling < other.timeout_ceiling {
-      self.timeout_ceiling
-    } else {
-      other.timeout_ceiling
+    let timeout_ceiling = match (self.timeout_ceiling, other.timeout_ceiling) {
+      (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+      (Some(a), None) => Some(a),
+      (None, Some(b)) => Some(b),
+      (None, None) => None,
     };
     let epoch = if self.epoch.get() > other.epoch.get() {
       self.epoch

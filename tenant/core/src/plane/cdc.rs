@@ -43,7 +43,7 @@ pub(crate) fn retired_gate() -> TenantGate {
     require_tls: false,
     quota_exceeded: false,
     engine_mask: EngineMask::EMPTY,
-    timeout_ceiling: 0,
+    timeout_ceiling: Some(0),
     epoch: Epoch::new(0),
     has_local_rule_mask: EngineMask::EMPTY,
     has_subtree_sys_rule: false,

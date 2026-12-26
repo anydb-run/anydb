@@ -2,10 +2,10 @@
 
 use core::{future::Future, net::IpAddr};
 
-use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, PrincipalId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId};
 use hio_sync::AbortToken;
 
-use crate::{ConnLease, Result};
+use crate::{AuthSession, CapMask, ConnLease, TenantGate, TenantResult};
 
 /// Login parameters extracted before engine-specific authentication runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,10 +132,13 @@ impl SessionIdentity {
   }
 }
 
-/// Protocol-agnostic authentication lookup and connection-slot accounting boundary.
+/// Protocol-agnostic authentication lookup, authorization, and connection-slot accounting boundary.
 pub trait EngineAuthSpi {
   /// Engine-specific lookup payload containing tenant, database, principal metadata, and verifier.
   type Lookup;
+
+  /// Synchronous O(1) gate fast path with zero IO.
+  fn check_gate(&self, tenant_id: TenantId) -> TenantGate;
 
   /// Resolves metadata and credential verifier for a login attempt.
   fn resolve_auth(
@@ -143,7 +146,17 @@ pub trait EngineAuthSpi {
     req: &EngineLoginReq<'_>,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = Result<Self::Lookup>>;
+  ) -> impl Future<Output = TenantResult<Self::Lookup>>;
+
+  /// Checks whether `session` may perform `cap` on `resource_id`.
+  fn authorize(
+    &self,
+    session: &AuthSession,
+    resource_id: ResourceId,
+    cap: CapMask,
+    deadline: Option<DeadlineMs>,
+    abort: &AbortToken,
+  ) -> impl Future<Output = TenantResult<bool>>;
 
   /// Reserves one connection slot using the caps resolved in [`Self::Lookup`].
   fn acquire_conn_lease(
@@ -151,10 +164,10 @@ pub trait EngineAuthSpi {
     lookup: &Self::Lookup,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = Result<ConnLease>>;
+  ) -> impl Future<Output = TenantResult<ConnLease>>;
 
   /// Releases a previously acquired [`ConnLease`].
-  fn release_conn_lease(&self, lease: ConnLease) -> impl Future<Output = Result<()>>;
+  fn release_conn_lease(&self, lease: ConnLease) -> impl Future<Output = TenantResult<()>>;
 }
 
 /// Periodic durable connection-lease renewal contract of one control plane.
@@ -167,14 +180,14 @@ pub trait LeaseRenewSpi {
     &self,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = Result<usize>>;
+  ) -> impl Future<Output = TenantResult<usize>>;
 
   /// Releases every idle slice whose disconnect grace has elapsed.
   fn flush_grace(
     &self,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = Result<usize>>;
+  ) -> impl Future<Output = TenantResult<usize>>;
 }
 
 /// Borrows the lease plane of one engine authentication adapter.
@@ -193,7 +206,7 @@ pub trait TenantDestroySpi {
     &self,
     tenant_id: TenantId,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = Result<u64>>;
+  ) -> impl Future<Output = TenantResult<u64>>;
 
   /// Reclaims the exact engine state named by `reclaim_token`.
   fn finish_tenant_destroy(
@@ -201,5 +214,5 @@ pub trait TenantDestroySpi {
     tenant_id: TenantId,
     reclaim_token: u64,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = Result<()>>;
+  ) -> impl Future<Output = TenantResult<()>>;
 }

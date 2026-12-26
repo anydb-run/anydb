@@ -380,3 +380,50 @@ async fn socket_host_tcp_half_close_and_tls() {
   assert_eq!(tls_reply, b"secure-hi");
   let _ = tls_srv.await;
 }
+
+#[test]
+fn r2l1_05_blocks_reserved_doc_and_ipv6_transition_prefixes() {
+  let strict = EgressPolicy::strict();
+  for denied in [
+    "198.51.100.1",
+    "203.0.113.1",
+    "::169.254.169.254",
+    "::127.0.0.1",
+    "64:ff9b::169.254.169.254",
+    "64:ff9b:1::10.0.0.1",
+    "2001::1",
+    "2002:a9fe:a9fe::1",
+    "::",
+    "::ffff:198.51.100.1",
+    "::ffff:169.254.169.254",
+    "::ffff:10.0.0.1",
+  ] {
+    assert!(
+      matches!(strict.check_host(denied), Err(WorkerErr::EgressDenied(_))),
+      "expected EgressDenied for {denied}"
+    );
+  }
+  for allowed in [
+    "93.184.216.34",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+  ] {
+    assert_eq!(
+      strict.check_host(allowed),
+      Ok(()),
+      "expected public address {allowed} to pass"
+    );
+  }
+
+  let loopback = EgressPolicy::loopback_only();
+  assert_eq!(loopback.check_host("127.0.0.1"), Ok(()));
+  assert_eq!(loopback.check_host("::1"), Ok(()));
+  assert!(matches!(
+    loopback.check_host("::169.254.169.254"),
+    Err(WorkerErr::EgressDenied(_))
+  ));
+  assert!(matches!(
+    loopback.check_host("::127.0.0.1"),
+    Err(WorkerErr::EgressDenied(_))
+  ));
+}

@@ -1,7 +1,7 @@
 //! Generic per-core server driver backed by [`hio_conn::CoreServer`].
 
 use core::{convert::Infallible, future::Future, marker::PhantomData, time::Duration};
-use std::{io::Error as StdIoError, rc::Rc};
+use std::rc::Rc;
 
 use anydb_spi_net::{
   HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls, NetErr,
@@ -144,7 +144,7 @@ fn net_err_to_hio(err: NetErr) -> HioError {
     NetErr::Closed => HioError::UnexpectedEof,
     NetErr::Aborted => HioError::Cancelled,
     NetErr::TimedOut => HioError::IdleTimeout,
-    NetErr::Io(msg) => HioError::Io(IoError::from(StdIoError::other(msg.into_string()))),
+    NetErr::Io(err) => HioError::Io(IoError::from(err)),
     NetErr::Tls(msg) | NetErr::Protocol(msg) | NetErr::Internal(msg) => HioError::Protocol(msg),
   }
 }

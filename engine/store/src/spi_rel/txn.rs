@@ -6,7 +6,7 @@ use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ScanStop, ShardFence, WriteCond,
 };
 use anydb_spi_rel::{
-  Handle, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
+  Handle, HandleLayout, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
   RowBatchPushErr, RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, SpiRowCodec, TableMeta,
   project_spi_row,
 };
@@ -200,6 +200,7 @@ pub struct KvRelTxn<S: KvStore> {
   state: Rc<RefCell<CatalogState>>,
   kv_txn: Option<S::Txn>,
   fence_li: Vec<ShardFence>,
+  txn_id: u64,
   start_ts: Tso,
   fence: SchemaFence,
   row_scratch: RowScratch,
@@ -209,7 +210,7 @@ pub struct KvRelTxn<S: KvStore> {
 
 impl<S: KvStore> Drop for KvRelTxn<S> {
   fn drop(&mut self) {
-    self.state.borrow_mut().drop_overlay(self.start_ts);
+    self.state.borrow_mut().drop_overlay(self.txn_id);
   }
 }
 
@@ -218,6 +219,7 @@ impl<S: KvStore> KvRelTxn<S> {
     kv: S,
     state: Rc<RefCell<CatalogState>>,
     kv_txn: S::Txn,
+    txn_id: u64,
     fence: SchemaFence,
   ) -> Self {
     let start_ts = Tso::new(kv_txn.start_ts());
@@ -226,6 +228,7 @@ impl<S: KvStore> KvRelTxn<S> {
       state,
       kv_txn: Some(kv_txn),
       fence_li: Vec::new(),
+      txn_id,
       start_ts,
       fence,
       row_scratch: RowScratch::new(),
@@ -274,19 +277,31 @@ impl<S: KvStore> KvRelTxn<S> {
     self.state.borrow().table_meta(table)
   }
 
-  fn stage_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
+  fn stage_row_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
     self.record_fence(&key)?;
-    let ts = self.start_ts;
-    self.kv_mut()?.put(key.clone(), val.clone())?;
-    self.state.borrow_mut().stage_overlay_put(ts, key, val);
+    self.kv_mut()?.put(key, val)?;
     Ok(())
   }
 
-  fn stage_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
+  fn stage_row_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
     self.record_fence(&key)?;
-    let ts = self.start_ts;
+    self.kv_mut()?.delete(key)?;
+    Ok(())
+  }
+
+  fn stage_index_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
+    self.record_fence(&key)?;
+    let txn_id = self.txn_id;
+    self.kv_mut()?.put(key.clone(), val.clone())?;
+    self.state.borrow_mut().stage_overlay_put(txn_id, key, val);
+    Ok(())
+  }
+
+  fn stage_index_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
+    self.record_fence(&key)?;
+    let txn_id = self.txn_id;
     self.kv_mut()?.delete(key.clone())?;
-    self.state.borrow_mut().stage_overlay_delete(ts, key);
+    self.state.borrow_mut().stage_overlay_delete(txn_id, key);
     Ok(())
   }
 
@@ -304,6 +319,7 @@ impl<S: KvStore> KvRelTxn<S> {
       return Ok((probes, entries));
     }
     let colocated = meta.is_colocated();
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     let mut datums: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
     for idx in &meta.index_li {
       if !idx.state.maintains_write() {
@@ -322,6 +338,7 @@ impl<S: KvStore> KvRelTxn<S> {
       }
       let ctx = IndexKeyCtx {
         colocated,
+        fixed8,
         shard,
         table: meta.table_id,
         handle,
@@ -349,6 +366,7 @@ impl<S: KvStore> KvRelTxn<S> {
       return Ok(delete_keys);
     }
     let colocated = meta.is_colocated();
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     let mut datums: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
     for idx in &meta.index_li {
       if !idx.state.maintains_delete() {
@@ -367,6 +385,7 @@ impl<S: KvStore> KvRelTxn<S> {
       }
       let ctx = IndexKeyCtx {
         colocated,
+        fixed8,
         shard,
         table: meta.table_id,
         handle,
@@ -385,7 +404,7 @@ impl<S: KvStore> KvRelTxn<S> {
       } else {
         Vec::new()
       };
-      self.stage_put(entry_key.into_vec(), val)?;
+      self.stage_index_put(entry_key.into_vec(), val)?;
     }
     Ok(())
   }
@@ -417,6 +436,7 @@ fn collect_key_datums<'a>(
 
 struct IndexKeyCtx<'a> {
   colocated: bool,
+  fixed8: bool,
   shard: &'a [u8],
   table: TableId,
   handle: &'a [u8],
@@ -444,8 +464,8 @@ fn build_index_key_borrowed<'a>(
         ctx.shard,
         ctx.table,
         idx.index_id,
-        key_bytes,
-        ctx.handle,
+        ctx.fixed8,
+        (key_bytes, ctx.handle),
       )?,
       false,
     ))
@@ -461,6 +481,11 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
   #[inline]
   fn start_ts(&self) -> Tso {
     self.start_ts
+  }
+
+  #[inline]
+  fn txn_id(&self) -> u64 {
+    self.txn_id
   }
 
   async fn get(
@@ -553,7 +578,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
           }
         }
         self.stage_prepared_index_puts(row.handle, entries)?;
-        self.stage_put(rkey.into_vec(), row.val.to_vec())
+        self.stage_row_put(rkey.into_vec(), row.val.to_vec())
       }
       (PutMode::Update | PutMode::Upsert, Some(old_val)) => {
         let delete_keys =
@@ -568,10 +593,10 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
           }
         }
         for entry_key in delete_keys {
-          self.stage_delete(entry_key.into_vec())?;
+          self.stage_index_delete(entry_key.into_vec())?;
         }
         self.stage_prepared_index_puts(row.handle, entries)?;
-        self.stage_put(rkey.into_vec(), row.val.to_vec())
+        self.stage_row_put(rkey.into_vec(), row.val.to_vec())
       }
     }
   }
@@ -592,9 +617,9 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
     let delete_keys =
       self.prepare_old_index_deletes(&meta, shard.as_slice(), handle.as_slice(), &old_val)?;
     for entry_key in delete_keys {
-      self.stage_delete(entry_key.into_vec())?;
+      self.stage_index_delete(entry_key.into_vec())?;
     }
-    self.stage_delete(rkey.into_vec())
+    self.stage_row_delete(rkey.into_vec())
   }
 
   #[inline]
@@ -611,7 +636,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     let res = kv_txn.commit(&self.fence_li, None).await?;
-    self.state.borrow_mut().drop_overlay(self.start_ts);
+    self.state.borrow_mut().drop_overlay(self.txn_id);
     Ok(res)
   }
 
@@ -621,7 +646,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     kv_txn.rollback().await?;
-    self.state.borrow_mut().drop_overlay(self.start_ts);
+    self.state.borrow_mut().drop_overlay(self.txn_id);
     Ok(())
   }
 }

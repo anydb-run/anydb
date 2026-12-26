@@ -2,6 +2,7 @@
 //! pack vs ordinary object isolation, and PoolCluster::open storage stats recovery.
 
 use core::{
+  error::Error,
   future::{Future, poll_fn},
   pin::pin,
   task::{Context, Poll, Waker},
@@ -12,8 +13,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{
-  CodecKind, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{Runtime, spawn_local, time::sleep};
@@ -95,18 +96,11 @@ impl ObjStore for HookMetaStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     if key.as_str().starts_with("sys/pool/obj/") && self.yield_on_obj_delete.get() {
       sleep(Duration::from_millis(5)).await;
     }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    if key.as_str().starts_with("sys/pool/obj/") && self.yield_on_obj_delete.get() {
-      sleep(Duration::from_millis(5)).await;
-    }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -473,12 +467,8 @@ impl ObjStore for GateDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -682,5 +672,80 @@ fn os1_05_key_lock_fifo_prevents_barging_and_cleans_cancelled_waiters() {
     assert!(matches!(t3.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     assert!(matches!(t4.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     assert_eq!(cluster.get_ec(&key).await.unwrap(), b"t4-data");
+    assert_eq!(
+      cluster.key_lock_table_len(),
+      0,
+      "idle key lock table must be empty after all waiters finish"
+    );
   });
+}
+
+#[test]
+fn os1_05_key_lock_repeated_barging_during_hold_and_zero_residue() -> Result<(), Box<dyn Error>> {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let meta = HookMetaStore::new();
+    let drives: Vec<MemObjStore> = (0..6).map(|_| MemObjStore::new()).collect();
+    let cluster = PoolCluster::open(
+      meta.clone(),
+      ClusterCfg::default(),
+      vec![make_pool(&drives)],
+    )
+    .await?;
+    assert_eq!(cluster.key_lock_table_len(), 0);
+
+    let key = ObjKey::parse("os1_05/repeated-barge")?;
+    meta.hold_obj_put.set(true);
+    let noop = Waker::noop();
+    let mut cx = Context::from_waker(noop);
+
+    // T1 acquires lock and stalls inside meta.put.
+    let mut t1 = pin!(cluster.put_ec(&key, b"t1-seq", PutCond::overwrite()));
+    assert!(t1.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(cluster.key_lock_table_len(), 1);
+
+    // T2 and T3 queue in strict FIFO order behind T1.
+    let mut t2 = Some(Box::pin(cluster.put_ec(
+      &key,
+      b"t2-seq",
+      PutCond::overwrite(),
+    )));
+    assert!(
+      t2.as_mut()
+        .is_some_and(|fut| fut.as_mut().poll(&mut cx).is_pending())
+    );
+    let mut t3 = pin!(cluster.put_ec(&key, b"t3-seq", PutCond::overwrite()));
+    assert!(t3.as_mut().poll(&mut cx).is_pending());
+
+    // While T1 holds the lock, T4 repeatedly attempts to barge and is dropped before release.
+    for _ in 0..5 {
+      let mut t4_probe = pin!(cluster.put_ec(&key, b"t4-barge", PutCond::overwrite()));
+      assert!(t4_probe.as_mut().poll(&mut cx).is_pending());
+    }
+
+    // Cancel T2 while T1 still holds the lock, then release T1.
+    drop(t2.take());
+    meta.hold_obj_put.set(false);
+    assert!(matches!(t1.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+
+    // Fresh T4 attempting to barge after T1 releases must still queue behind T3.
+    let mut t4 = pin!(cluster.put_ec(&key, b"t4-seq", PutCond::overwrite()));
+    assert!(
+      t4.as_mut().poll(&mut cx).is_pending(),
+      "T4 must wait behind T3 rather than barging into the released slot"
+    );
+
+    // T3 runs strictly before T4.
+    assert!(matches!(t3.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    assert_eq!(cluster.get_ec(&key).await?, b"t3-seq");
+
+    assert!(matches!(t4.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    assert_eq!(cluster.get_ec(&key).await?, b"t4-seq");
+    assert_eq!(
+      cluster.key_lock_table_len(),
+      0,
+      "key lock table must reclaim idle entries down to zero"
+    );
+    Ok(())
+  })
 }

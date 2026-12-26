@@ -1,10 +1,9 @@
-//! Shared constants, key hygiene, and HMAC-SHA256 helpers for the local `0600` admin UDS protocol.
+//! Shared constants, `icode` wire types, key hygiene, and HMAC-SHA256 helpers for the local `0600` admin UDS protocol.
 
 use core::str;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use itoa::Buffer as ItoaBuf;
-use pg_bytea::{decode_hex, encode_hex};
 
 use crate::{
   Error, Result,
@@ -14,11 +13,108 @@ use crate::{
 /// Default Unix domain socket path for `anydbd`'s local `0600` bootstrap/recovery admin endpoint.
 pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/anydb/admin.sock";
 
-/// Maximum request/response frame size accepted over the local admin UDS endpoint.
+/// Maximum request/response payload size accepted over the local admin UDS endpoint.
 pub const MAX_UDS_FRAME_BYTE: usize = 64 * 1024;
 
-/// Challenge nonce byte length before hex encoding.
+/// Challenge nonce byte length.
 pub const ADMIN_CHALLENGE_NONCE_LEN: usize = 16;
+
+/// Length-prefix header size (`u32` little-endian) for binary UDS frames.
+pub const UDS_FRAME_LEN_PREFIX_BYTE: usize = 4;
+
+/// Greeting challenge emitted by `anydbd` immediately after accepting a local UDS connection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct AdminUdsChallenge {
+  /// Random 16-byte challenge nonce.
+  pub nonce: [u8; ADMIN_CHALLENGE_NONCE_LEN],
+  /// Node timestamp (epoch ms) bound to the challenge.
+  pub ts_ms: u64,
+}
+
+/// Request sent over the local `0600` admin UDS socket.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[icode(extensible)]
+pub enum AdminUdsRequest {
+  /// Atomic 5-item cluster initialization request (`bootstrap_completed`).
+  Init {
+    /// Root administrator principal name.
+    admin_user: String,
+    /// Initial root password.
+    password: String,
+    /// Enabled engine mask bits (`u64::MAX` for all built-in engines).
+    engine_mask: u64,
+  },
+  /// Signed local recovery request resetting the root credential.
+  RecoverRoot {
+    /// Challenge nonce echoed from [`AdminUdsChallenge`].
+    nonce: [u8; ADMIN_CHALLENGE_NONCE_LEN],
+    /// Challenge timestamp echoed from [`AdminUdsChallenge`].
+    ts_ms: u64,
+    /// Root administrator principal name (must resolve to root principal id `1`).
+    admin_user: String,
+    /// Replacement password.
+    new_password: String,
+    /// Raw HMAC-SHA256 signature computed with the node private key.
+    signature: [u8; SHA256_LEN],
+  },
+  /// Read-only snapshot of per-node hybrid cache metrics (`SY1_33`).
+  CacheStats,
+  /// Dynamic per-core `S3Fifo` memory limit resize request (`SY1_33`).
+  CacheResize {
+    /// Target per-core memory limit in bytes.
+    mem_max_byte: u64,
+  },
+}
+
+/// Response returned by `anydbd` over the local `0600` admin UDS socket.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct AdminUdsResponse {
+  /// Whether the requested admin operation succeeded.
+  pub ok: bool,
+  /// Human-readable status or error message.
+  pub message: String,
+}
+
+/// Encodes an admin UDS wire message into a `u32_le` length-prefixed `icode` frame.
+pub fn encode_uds_frame<T: icode::Encode>(msg: &T) -> Result<Vec<u8>> {
+  let payload = icode::encode(msg);
+  if payload.is_empty() || payload.len() > MAX_UDS_FRAME_BYTE {
+    return Err(Error::LimitExceeded(
+      "admin uds frame exceeded maximum length",
+    ));
+  }
+  let len = u32::try_from(payload.len())
+    .map_err(|_| Error::LimitExceeded("admin uds frame exceeded u32 length"))?;
+  let mut out = Vec::with_capacity(UDS_FRAME_LEN_PREFIX_BYTE + payload.len());
+  out.extend_from_slice(&len.to_le_bytes());
+  out.extend_from_slice(&payload);
+  Ok(out)
+}
+
+/// Validates and decodes the `u32_le` payload length header of a binary UDS frame.
+pub fn decode_uds_frame_len(hdr: [u8; UDS_FRAME_LEN_PREFIX_BYTE]) -> Result<usize> {
+  let len = usize::try_from(u32::from_le_bytes(hdr))
+    .map_err(|_| Error::Protocol("admin uds frame length exceeds platform usize"))?;
+  if len == 0 || len > MAX_UDS_FRAME_BYTE {
+    return Err(Error::LimitExceeded(
+      "admin uds frame exceeded maximum length",
+    ));
+  }
+  Ok(len)
+}
+
+/// Decodes a bounded `icode` binary UDS payload with allocation limit `MAX_UDS_FRAME_BYTE`.
+pub fn decode_uds_payload<'a, T: icode::Decode<'a>>(payload: &'a [u8]) -> Result<T> {
+  if payload.is_empty() || payload.len() > MAX_UDS_FRAME_BYTE {
+    return Err(Error::LimitExceeded(
+      "admin uds frame exceeded maximum length",
+    ));
+  }
+  icode::decode_with_budget(payload, MAX_UDS_FRAME_BYTE, MAX_UDS_FRAME_BYTE)
+    .map_err(|_| Error::Codec("invalid admin uds icode payload"))
+}
 
 /// Returns the current wall-clock timestamp in Unix epoch milliseconds.
 pub fn current_epoch_ms() -> Result<u64> {
@@ -28,17 +124,17 @@ pub fn current_epoch_ms() -> Result<u64> {
   u64::try_from(dur.as_millis()).map_err(|_| Error::Internal("system clock epoch ms overflow"))
 }
 
-/// Generates a fresh hex-encoded random challenge nonce for the admin UDS handshake.
-pub fn random_challenge_nonce() -> Result<String> {
+/// Generates a fresh random 16-byte challenge nonce for the admin UDS handshake.
+pub fn random_challenge_nonce() -> Result<[u8; ADMIN_CHALLENGE_NONCE_LEN]> {
   let mut bytes = [0u8; ADMIN_CHALLENGE_NONCE_LEN];
   random_fill(&mut bytes)?;
-  Ok(encode_hex(&bytes))
+  Ok(bytes)
 }
 
 /// Canonical domain-separated payload signed for `recover-root`.
 #[must_use]
 pub fn recover_signing_message(
-  nonce_hex: &str,
+  nonce: &[u8; ADMIN_CHALLENGE_NONCE_LEN],
   ts_ms: u64,
   admin_user: &str,
   new_password: &str,
@@ -46,7 +142,7 @@ pub fn recover_signing_message(
   let mut ts_buf = ItoaBuf::new();
   let ts_text = ts_buf.format(ts_ms);
   let total = "recover-root:".len()
-    + nonce_hex.len()
+    + nonce.len()
     + 1
     + ts_text.len()
     + 1
@@ -55,7 +151,7 @@ pub fn recover_signing_message(
     + new_password.len();
   let mut out = Vec::with_capacity(total);
   out.extend_from_slice(b"recover-root:");
-  out.extend_from_slice(nonce_hex.as_bytes());
+  out.extend_from_slice(nonce);
   out.push(b':');
   out.extend_from_slice(ts_text.as_bytes());
   out.push(b':');
@@ -67,7 +163,7 @@ pub fn recover_signing_message(
 
 fn recover_hmac(
   node_key: &[u8],
-  nonce_hex: &str,
+  nonce: &[u8; ADMIN_CHALLENGE_NONCE_LEN],
   ts_ms: u64,
   admin_user: &str,
   new_password: &str,
@@ -84,7 +180,7 @@ fn recover_hmac(
     &digest_key,
     &[
       b"recover-root:",
-      nonce_hex.as_bytes(),
+      nonce,
       b":",
       ts_text.as_bytes(),
       b":",
@@ -95,39 +191,28 @@ fn recover_hmac(
   ))
 }
 
-/// Computes the hex-encoded HMAC-SHA256 `recover-root` signature using `node_key`.
+/// Computes the raw HMAC-SHA256 `recover-root` signature using `node_key`.
 pub fn sign_recover_request(
   node_key: &[u8],
-  nonce_hex: &str,
+  nonce: &[u8; ADMIN_CHALLENGE_NONCE_LEN],
   ts_ms: u64,
   admin_user: &str,
   new_password: &str,
-) -> Result<String> {
-  let tag = recover_hmac(node_key, nonce_hex, ts_ms, admin_user, new_password)?;
-  Ok(encode_hex(&tag))
+) -> Result<[u8; SHA256_LEN]> {
+  recover_hmac(node_key, nonce, ts_ms, admin_user, new_password)
 }
 
-/// Constant-time verification of a `recover-root` node-key signature.
+/// Constant-time verification of a raw `recover-root` node-key signature.
 pub fn verify_recover_signature(
   node_key: &[u8],
-  nonce_hex: &str,
+  nonce: &[u8; ADMIN_CHALLENGE_NONCE_LEN],
   ts_ms: u64,
   admin_user: &str,
   new_password: &str,
-  signature_hex: &str,
+  signature: &[u8; SHA256_LEN],
 ) -> Result<bool> {
-  let expected = recover_hmac(node_key, nonce_hex, ts_ms, admin_user, new_password)?;
-  let trimmed = signature_hex.trim();
-  if trimmed.is_empty() {
-    return Ok(false);
-  }
-  let Ok(sig_bytes) = decode_hex(trimmed.as_bytes()) else {
-    return Ok(false);
-  };
-  if sig_bytes.len() != expected.len() {
-    return Ok(false);
-  }
-  Ok(ct_eq(&expected, &sig_bytes))
+  let expected = recover_hmac(node_key, nonce, ts_ms, admin_user, new_password)?;
+  Ok(ct_eq(&expected, signature))
 }
 
 /// Normalizes a raw node private key file buffer (trims UTF-8 whitespace, preserves raw binary).

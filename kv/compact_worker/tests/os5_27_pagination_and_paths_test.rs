@@ -14,8 +14,8 @@ use anydb_kv_format::{
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactScheduler, SstId};
 use anydb_spi_obj::{
-  ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  DeleteCond, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::Runtime;
@@ -46,12 +46,8 @@ impl ObjStore for SpuriousCursorObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

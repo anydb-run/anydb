@@ -1,14 +1,6 @@
 //! R03 `KvUsageStore` over `KvRelEngine` / `KvStore` with bounded sorted blind puts.
 
-use core::{
-  array,
-  cell::Cell,
-  future::{Future, poll_fn},
-  pin::Pin,
-  result::Result as CoreResult,
-  task::Poll,
-  time::Duration,
-};
+use core::{array, cell::Cell, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{KeyRange, TimeoutBudget, TimeoutKind, Tso, cas_backoff_wait};
@@ -20,7 +12,7 @@ use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, ShardFence, W
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{EngineId, KeyBuf, TableId};
 use anydb_store::KvRelEngine;
-use hio_exec::{sleep, yield_now};
+use hio_exec::{join_all, sleep, yield_now};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ordkey::next_key;
@@ -51,7 +43,6 @@ const WRITE_BATCH_BYTE_LIMIT: usize = 224 * 1024;
 pub const WRITE_CONCURRENCY: usize = 8;
 /// Number of engine keyspace slots (`SYS`, `PG`, `S3`, `MAIL`, `DNS`, `WORKER`, reserved).
 pub const ENGINE_CNT: usize = 8;
-type ChunkFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
 #[inline]
 const fn engine_slot_idx(engine: EngineId) -> usize {
@@ -331,12 +322,14 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     let chunk_range_li = chunk_ranges(&target_row_li);
     for wave in chunk_range_li.chunks(WRITE_CONCURRENCY) {
       ensure_live(budget, abort)?;
-      let mut fut_li: Vec<ChunkFut<'_>> = Vec::with_capacity(wave.len());
-      for &(start, end) in wave {
-        let slice = &target_row_li[start..end];
-        fut_li.push(Box::pin(write_chunk(backend, slice, budget, abort)));
-      }
-      join_all_results(fut_li).await?;
+      join_all(
+        wave
+          .iter()
+          .map(|&(start, end)| write_chunk(backend, &target_row_li[start..end], budget, abort)),
+      )
+      .await
+      .into_iter()
+      .try_fold((), |(), res| res)?;
     }
     Ok(())
   }
@@ -600,37 +593,5 @@ async fn write_chunk<B: KvStore + 'static>(
     cas_commit_result(result, ())
   })
   .await?;
-  Ok(())
-}
-
-/// Polls a bounded wave of chunk write futures concurrently without `Arc`/`Mutex`.
-async fn join_all_results(mut fut_li: Vec<ChunkFut<'_>>) -> Result<()> {
-  let mut done_li = vec![false; fut_li.len()];
-  let mut first_err: Option<Error> = None;
-  poll_fn(|cx| {
-    let mut pending = false;
-    for (idx, fut) in fut_li.iter_mut().enumerate() {
-      if done_li[idx] {
-        continue;
-      }
-      match fut.as_mut().poll(cx) {
-        Poll::Ready(Ok(())) => done_li[idx] = true,
-        Poll::Ready(Err(err)) => {
-          done_li[idx] = true;
-          first_err.get_or_insert(err);
-        }
-        Poll::Pending => pending = true,
-      }
-    }
-    if pending {
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  })
-  .await;
-  if let Some(err) = first_err {
-    return Err(err);
-  }
   Ok(())
 }

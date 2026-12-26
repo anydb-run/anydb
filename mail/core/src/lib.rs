@@ -32,13 +32,14 @@ mod sync;
 mod thread;
 
 pub use adapter::MailEngineAdapter;
+pub use anydb_spi_type::cname_slug;
 pub use dkim::{
   DKIM_AAD_LEN, DkimKeyring, ED25519_SEED_LEN, RSA_PQ_SECRET_LEN, SECRET_OVERHEAD_LEN,
   decrypt_rsa_secret, decrypt_secret, dkim_aad, encrypt_secret, generate_ed25519_secret,
   generate_rsa_secret,
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
-pub use domain::{DKIM_RETIRE_MS, cname_slug, normalize_domain};
+pub use domain::{DKIM_RETIRE_MS, normalize_domain};
 pub use email_binding::{
   DomainRecipientGroup, MailEmailBinding, group_recipients_by_domain, split_mailbox_norm,
 };
@@ -88,9 +89,7 @@ pub use model_sync::{
 pub use outbox::{
   ClaimOutboxReq, CompleteOutboxReq, DeadLetterOutboxReq, TransferOutboxReq, is_outbox_claimable,
 };
-pub use platform::{
-  MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas, schema_to_table_meta,
-};
+pub use platform::{MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas};
 pub use quota::{MS_PER_UTC_DAY, utc_day_bucket};
 pub use reclaim::{
   MAIL_EVENT_PAYLOAD_MAGIC, MAIL_EVENT_PAYLOAD_VERSION, MailEventPayload, ReclaimReport,

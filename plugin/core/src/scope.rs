@@ -4,9 +4,11 @@ use core::mem::take;
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use anydb_spi_plugin::{
-  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginScope, PluginTypeDef,
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
+  PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch, PluginScope, PluginSetBuf,
+  PluginTypeDef,
 };
-use anydb_spi_type::SqlType;
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -14,6 +16,100 @@ use crate::{
   name::{ExtName, NameFold},
   registry::InstalledExtension,
 };
+
+/// Object-safe erasure adapter over generic [`PgPlugin`] providers stored in [`BuiltinCatalog`].
+pub trait ErasedPlugin {
+  /// Extension manifest metadata.
+  fn manifest(&self) -> &PluginManifest;
+  /// SQL functions exported on install.
+  fn func_li(&self) -> &[SpiPluginFuncDef];
+  /// SQL operators exported on install.
+  fn op_li(&self) -> &[PluginOpDef];
+  /// Custom SQL types exported on install.
+  fn type_li(&self) -> &[PluginTypeDef];
+  /// Custom GUCs exported on install.
+  fn guc_li(&self) -> &[PluginGucDef];
+  /// Custom index access methods exported on install.
+  fn index_am_li(&self) -> &[PluginIndexAmDef];
+  /// Lifecycle hook executed during `CREATE EXTENSION`.
+  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()>;
+  /// Lifecycle hook executed during `DROP EXTENSION`.
+  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()>;
+  /// Optional static scalar dispatch target for `func_li()[func_idx]`.
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch>;
+  /// Invokes one exported scalar function by canonical name.
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum>;
+  /// Invokes one exported set-returning function into `out`.
+  fn invoke_set(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()>;
+}
+
+impl<P: PgPlugin + ?Sized> ErasedPlugin for P {
+  fn manifest(&self) -> &PluginManifest {
+    PgPlugin::manifest(self)
+  }
+
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    PgPlugin::func_li(self)
+  }
+
+  fn op_li(&self) -> &[PluginOpDef] {
+    PgPlugin::op_li(self)
+  }
+
+  fn type_li(&self) -> &[PluginTypeDef] {
+    PgPlugin::type_li(self)
+  }
+
+  fn guc_li(&self) -> &[PluginGucDef] {
+    PgPlugin::guc_li(self)
+  }
+
+  fn index_am_li(&self) -> &[PluginIndexAmDef] {
+    PgPlugin::index_am_li(self)
+  }
+
+  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+    PgPlugin::on_install(self, host)
+  }
+
+  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+    PgPlugin::on_drop(self, host)
+  }
+
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
+    PgPlugin::scalar_dispatch(self, func_idx)
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum> {
+    PgPlugin::invoke_scalar(self, name, arg_li, host)
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    PgPlugin::invoke_set(self, name, arg_li, host, out)
+  }
+}
 
 /// Single compiled-in extension entry backed by a shared [`PgPlugin`] instance.
 #[derive(Clone)]
@@ -31,7 +127,7 @@ pub struct BuiltinEntry {
   /// Index access methods and operator classes contributed by the extension.
   pub index_am_li: Vec<PluginIndexAmDef>,
   /// Canonical SPI plugin instance supplying lifecycle hooks and handlers.
-  pub plugin: Rc<RefCell<dyn PgPlugin>>,
+  pub plugin: Rc<RefCell<dyn ErasedPlugin>>,
 }
 
 /// Complete snapshot of one installed extension and all objects it contributed.
@@ -393,7 +489,7 @@ impl BuiltinCatalog {
   }
 
   /// Registers or replaces a compiled-in [`PgPlugin`] instance in the catalog.
-  pub fn register(&mut self, plugin: Rc<RefCell<dyn PgPlugin>>) {
+  pub fn register(&mut self, plugin: Rc<RefCell<dyn ErasedPlugin>>) {
     let borrowed = plugin.borrow();
     let mut manifest = borrowed.manifest().clone();
     let key = normalize_ext_name(manifest.name.as_ref());

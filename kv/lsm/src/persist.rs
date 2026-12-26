@@ -1,72 +1,59 @@
 //! Durable WAL segment encoding, write-once SST publication, and CAS Manifest commit helpers.
 
 use core::{
-  cmp::Ordering,
   future::{Future, poll_fn},
-  pin::Pin,
+  pin::{Pin, pin},
   task::Poll,
 };
-use std::{
-  cell::RefCell,
-  collections::{BinaryHeap, VecDeque},
-  rc::Rc,
-};
+use std::collections::VecDeque;
 
 use anydb_kv_format::{
-  CompressionKind, EntryKind, FormatErr, Manifest, ManifestLimits, ManifestLoadErr, SstBuilder,
-  SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit, decode_wal_stream,
-  encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref, join_bounded,
-  load_manifest_with_edits, try_encode_manifest,
+  CompressionKind, FormatErr, Manifest, ManifestLimits, ManifestLoadErr, VersionEdit, WalOp,
+  WalRecord, apply_version_edit_with_domain, decode_wal_stream, encode_version_edit_with_domain,
+  encode_wal_batch_ref, encode_wal_frame_ref, join_bounded, load_manifest_with_edits_with_domain,
+  try_encode_manifest_with_domain,
 };
 use anydb_spi_obj::{
-  CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
+  CodecKind, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond,
+  PutMatch,
 };
 use anydb_spi_type::Epoch;
-use hio_exec::try_now_ns;
 
 use crate::{
-  config::{LsmCfg, TierStatSnapshot},
+  config::LsmCfg,
   error::{LsmErr, LsmResult},
   group::SyncWaiter,
   keys::{
     WAL_LIST_PAGE_SIZE, manifest_edit_key, manifest_edit_key_str, manifest_edit_prefix,
-    manifest_key, map_obj_err, next_list_cursor, parse_key, parse_manifest_edit_seq, sst_key_str,
-    wal_key,
+    manifest_key, map_obj_err, next_list_cursor, parse_manifest_edit_seq, wal_key,
   },
   level_view::{LevelView, ManifestHead},
-  memtable::MemRangeIter,
-  replay::MemTable,
 };
 
 pub(crate) type WalSegment = (u64, u64, Vec<u8>);
 type PreparedWalSeg = Option<(u64, u64, ObjKey, Vec<u8>)>;
 type WalUploadItem = (u64, u64, ObjKey);
 type WalUploadDone = Option<LsmResult<WalUploadItem>>;
-type WalUploadSlot<'a> = (
-  usize,
-  Pin<Box<dyn Future<Output = LsmResult<WalUploadItem>> + 'a>>,
-);
 
 pub(crate) struct LoadedManifest {
   pub(crate) manifest: Manifest,
   pub(crate) ckpt_ver: Option<u64>,
   pub(crate) edits_since_ckpt: u64,
+  pub(crate) is_initial: bool,
 }
 
 const EDIT_DELETE_CONCURRENCY: usize = 16;
 
-pub(crate) async fn load_manifest<O: ObjStore>(
-  obj: &O,
-  shard_id: u64,
-  epoch: Epoch,
-  limits: ManifestLimits,
-) -> LsmResult<LoadedManifest> {
+pub(crate) async fn load_manifest<O: ObjStore>(obj: &O, cfg: &LsmCfg) -> LsmResult<LoadedManifest> {
+  let shard_id = cfg.shard_id;
+  let epoch = cfg.epoch;
   let m_key = manifest_key(shard_id)?;
   let prefix = manifest_edit_prefix(shard_id);
 
-  let loaded = load_manifest_with_edits(
+  let loaded = load_manifest_with_edits_with_domain(
     shard_id,
-    limits,
+    cfg.manifest_limits,
+    cfg.filter_key_domain,
     || async {
       match obj.get(&m_key).await {
         Ok(obj_data) => Ok(Some((obj_data.meta.version, obj_data.data))),
@@ -126,7 +113,7 @@ pub(crate) async fn load_manifest<O: ObjStore>(
     return Ok(LoadedManifest {
       manifest: Manifest {
         shard_id,
-        epoch: epoch.0,
+        epoch: 0,
         edit_seq: 0,
         next_sst_id: 1,
         wal_flushed_seq: 0,
@@ -136,21 +123,55 @@ pub(crate) async fn load_manifest<O: ObjStore>(
       },
       ckpt_ver: None,
       edits_since_ckpt: 0,
+      is_initial: true,
     });
   };
-  let mut manifest = state.manifest;
+  let manifest = state.manifest;
   if epoch.0 < manifest.epoch {
     return Err(LsmErr::Fenced {
       expected: Epoch(manifest.epoch),
       actual: epoch,
     });
   }
-  manifest.epoch = epoch.0;
   Ok(LoadedManifest {
     manifest,
     ckpt_ver: state.ckpt_ver,
     edits_since_ckpt: state.edits_since_ckpt,
+    is_initial: false,
   })
+}
+
+pub(crate) async fn persist_open_epoch_if_needed<O: ObjStore>(
+  obj: &O,
+  cfg: &LsmCfg,
+  loaded: &mut LoadedManifest,
+) -> LsmResult<()> {
+  if !loaded.is_initial && loaded.manifest.epoch >= cfg.epoch.0 {
+    return Ok(());
+  }
+  let head = ManifestHead::from_manifest(&loaded.manifest);
+  let level_view =
+    LevelView::from_sst_li_with_domain(loaded.manifest.sst_li.clone(), cfg.filter_key_domain);
+  let edit = head.new_edit(cfg.epoch.0);
+  let (new_ckpt_ver, new_edits_since_ckpt) = publish_version_edit(
+    obj,
+    cfg,
+    head,
+    &level_view,
+    &edit,
+    (loaded.ckpt_ver, loaded.edits_since_ckpt),
+  )
+  .await?;
+  apply_version_edit_with_domain(
+    &mut loaded.manifest,
+    &edit,
+    cfg.manifest_limits,
+    cfg.filter_key_domain,
+  )?;
+  loaded.ckpt_ver = new_ckpt_ver;
+  loaded.edits_since_ckpt = new_edits_since_ckpt;
+  loaded.is_initial = false;
+  Ok(())
 }
 
 fn verify_existing_immutable(
@@ -200,55 +221,65 @@ pub(crate) async fn write_immutable_once<O: ObjStore>(
 }
 
 const WAL_UPLOAD_CONCURRENCY: usize = 4;
+const _: () = assert!(WAL_UPLOAD_CONCURRENCY == 4);
 
-/// Uploads sealed WAL segments with bounded 4-way concurrency while invoking `on_prefix_commit`
-/// strictly in contiguous segment order so cancellations or mid-batch errors never skip sequences.
-pub(crate) async fn upload_wal_segments<O: ObjStore>(
-  obj: &O,
-  cfg: &LsmCfg,
-  segments: Vec<WalSegment>,
+async fn drive_wal_upload_window<Fut>(
+  prepared: &mut [PreparedWalSeg],
   mut on_launch: impl FnMut(u64),
   mut on_prefix_commit: impl FnMut(u64, u64, ObjKey),
-) -> LsmResult<()> {
-  if segments.is_empty() {
-    return Ok(());
-  }
-  let mut prepared: Vec<PreparedWalSeg> = Vec::with_capacity(segments.len());
-  for (first_seq, last_seq, payload) in segments {
-    let key = wal_key(cfg.shard_id, first_seq)?;
-    prepared.push(Some((first_seq, last_seq, key, payload)));
-  }
-
+  mut make_fut: impl FnMut(u64, u64, ObjKey, Vec<u8>) -> Fut,
+) -> LsmResult<()>
+where
+  Fut: Future<Output = LsmResult<WalUploadItem>>,
+{
   let total = prepared.len();
   let mut done_slots: Vec<WalUploadDone> = (0..total).map(|_| None).collect();
-  let mut active: Vec<WalUploadSlot<'_>> = Vec::with_capacity(WAL_UPLOAD_CONCURRENCY);
+  let mut slot0 = pin!(Option::<Fut>::None);
+  let mut slot1 = pin!(Option::<Fut>::None);
+  let mut slot2 = pin!(Option::<Fut>::None);
+  let mut slot3 = pin!(Option::<Fut>::None);
+  let mut slot_futs: [Pin<&mut Option<Fut>>; WAL_UPLOAD_CONCURRENCY] = [
+    slot0.as_mut(),
+    slot1.as_mut(),
+    slot2.as_mut(),
+    slot3.as_mut(),
+  ];
+  let mut slot_idx_map: [Option<usize>; WAL_UPLOAD_CONCURRENCY] = [None; WAL_UPLOAD_CONCURRENCY];
   let mut next_launch = 0_usize;
   let mut next_commit = 0_usize;
 
   poll_fn(|cx| {
     loop {
-      while active.len() < WAL_UPLOAD_CONCURRENCY && next_launch < total {
+      for (slot_pos, seg_slot) in slot_idx_map.iter_mut().enumerate() {
+        if seg_slot.is_some() {
+          continue;
+        }
+        if next_launch >= total {
+          break;
+        }
         if let Some((first_seq, last_seq, key, payload)) = prepared[next_launch].take() {
           on_launch(first_seq);
-          let fut = Box::pin(async move {
-            let _ = write_wal_segment_once(obj, cfg, &key, &payload, first_seq).await?;
-            Ok((first_seq, last_seq, key))
-          });
-          active.push((next_launch, fut));
+          slot_futs[slot_pos]
+            .as_mut()
+            .set(Some(make_fut(first_seq, last_seq, key, payload)));
+          *seg_slot = Some(next_launch);
         }
         next_launch += 1;
       }
 
       let mut progressed = false;
-      let mut idx = 0_usize;
-      while idx < active.len() {
-        match active[idx].1.as_mut().poll(cx) {
-          Poll::Ready(res) => {
-            let (slot_idx, _) = active.swap_remove(idx);
-            done_slots[slot_idx] = Some(res);
-            progressed = true;
-          }
-          Poll::Pending => idx += 1,
+      for (slot_pos, seg_slot) in slot_idx_map.iter_mut().enumerate() {
+        let Some(seg_idx) = *seg_slot else {
+          continue;
+        };
+        let Some(fut) = slot_futs[slot_pos].as_mut().as_pin_mut() else {
+          continue;
+        };
+        if let Poll::Ready(res) = fut.poll(cx) {
+          slot_futs[slot_pos].as_mut().set(None);
+          *seg_slot = None;
+          done_slots[seg_idx] = Some(res);
+          progressed = true;
         }
       }
 
@@ -262,7 +293,10 @@ pub(crate) async fn upload_wal_segments<O: ObjStore>(
             next_commit += 1;
           }
           Err(err) => {
-            active.clear();
+            for fut in &mut slot_futs {
+              fut.as_mut().set(None);
+            }
+            slot_idx_map = [None; WAL_UPLOAD_CONCURRENCY];
             return Poll::Ready(Err(err));
           }
         }
@@ -271,11 +305,42 @@ pub(crate) async fn upload_wal_segments<O: ObjStore>(
       if next_commit == total {
         return Poll::Ready(Ok(()));
       }
-      if !progressed || active.len() == WAL_UPLOAD_CONCURRENCY || next_launch == total {
+      let active_cnt = slot_idx_map.iter().filter(|s| s.is_some()).count();
+      if !progressed || active_cnt == WAL_UPLOAD_CONCURRENCY || next_launch == total {
         return Poll::Pending;
       }
     }
   })
+  .await
+}
+
+/// Uploads sealed WAL segments with bounded 4-way concurrency while invoking `on_prefix_commit`
+/// strictly in contiguous segment order so cancellations or mid-batch errors never skip sequences.
+pub(crate) async fn upload_wal_segments<O: ObjStore>(
+  obj: &O,
+  cfg: &LsmCfg,
+  segments: Vec<WalSegment>,
+  on_launch: impl FnMut(u64),
+  on_prefix_commit: impl FnMut(u64, u64, ObjKey),
+) -> LsmResult<()> {
+  if segments.is_empty() {
+    return Ok(());
+  }
+  let mut prepared: Vec<PreparedWalSeg> = Vec::with_capacity(segments.len());
+  for (first_seq, last_seq, payload) in segments {
+    let key = wal_key(cfg.shard_id, first_seq)?;
+    prepared.push(Some((first_seq, last_seq, key, payload)));
+  }
+
+  drive_wal_upload_window(
+    &mut prepared,
+    on_launch,
+    on_prefix_commit,
+    |first_seq, last_seq, key, payload| async move {
+      let _ = write_wal_segment_once(obj, cfg, &key, &payload, first_seq).await?;
+      Ok((first_seq, last_seq, key))
+    },
+  )
   .await
 }
 
@@ -327,131 +392,6 @@ pub(crate) async fn write_wal_segment_once<O: ObjStore>(
   }
 }
 
-struct LayerHeapItem<'a> {
-  key: &'a [u8],
-  val: Option<&'a [u8]>,
-  rank: usize,
-  iter_idx: usize,
-}
-
-impl Eq for LayerHeapItem<'_> {}
-
-impl PartialEq for LayerHeapItem<'_> {
-  fn eq(&self, other: &Self) -> bool {
-    self.key == other.key && self.rank == other.rank
-  }
-}
-
-impl Ord for LayerHeapItem<'_> {
-  fn cmp(&self, other: &Self) -> Ordering {
-    other
-      .key
-      .cmp(self.key)
-      .then_with(|| other.rank.cmp(&self.rank))
-  }
-}
-
-impl PartialOrd for LayerHeapItem<'_> {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-pub(crate) async fn write_sst_once<O: ObjStore>(
-  obj: &O,
-  cfg: &LsmCfg,
-  tier_stats: &RefCell<TierStatSnapshot>,
-  gen_id: u64,
-  layers: &[Rc<MemTable>],
-) -> LsmResult<SstMeta> {
-  let shard_id = cfg.shard_id;
-  let epoch = cfg.epoch;
-  let t0 = try_now_ns().unwrap_or(0);
-  let mut builder = SstBuilder::new(cfg.block_size_byte)
-    .with_level(0)?
-    .with_key_domain(cfg.filter_key_domain);
-  if let Some(codec) = cfg.l0_compression {
-    builder = builder.with_compression(codec);
-  }
-  let mut tombstone_cnt = 0_u64;
-  if layers.len() == 1 {
-    for (k, v) in layers[0].iter() {
-      match v {
-        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
-        None => {
-          tombstone_cnt = tombstone_cnt.saturating_add(1);
-          builder.push(k, EntryKind::Delete, &[])?;
-        }
-      }
-    }
-  } else {
-    let mut iters: Vec<MemRangeIter<'_>> = Vec::with_capacity(layers.len());
-    let mut heap = BinaryHeap::with_capacity(layers.len());
-    for (rank, layer) in layers.iter().rev().enumerate() {
-      let mut it = layer.iter();
-      let iter_idx = iters.len();
-      if let Some((k, v)) = it.next() {
-        heap.push(LayerHeapItem {
-          key: k,
-          val: v,
-          rank,
-          iter_idx,
-        });
-      }
-      iters.push(it);
-    }
-    let mut last_key: Option<&[u8]> = None;
-    while let Some(top) = heap.pop() {
-      if let Some((nk, nv)) = iters[top.iter_idx].next() {
-        heap.push(LayerHeapItem {
-          key: nk,
-          val: nv,
-          rank: top.rank,
-          iter_idx: top.iter_idx,
-        });
-      }
-      if last_key == Some(top.key) {
-        continue;
-      }
-      last_key = Some(top.key);
-      match top.val {
-        Some(bytes) => builder.push(top.key, EntryKind::Put, bytes)?,
-        None => {
-          tombstone_cnt = tombstone_cnt.saturating_add(1);
-          builder.push(top.key, EntryKind::Delete, &[])?;
-        }
-      }
-    }
-  }
-  let built = builder.finish()?;
-  let obj_key_str = sst_key_str(shard_id, gen_id);
-  let obj_key = parse_key(&obj_key_str)?;
-
-  let _ = write_immutable_once(obj, &obj_key, &built.bytes, &cfg.scope, epoch, gen_id).await?;
-
-  let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
-  let size = built.bytes.len() as u64;
-  {
-    let mut ts = tier_stats.borrow_mut();
-    match cfg.l0_compression {
-      Some(CompressionKind::Raw) => ts.off_write.record(size, elapsed_ns),
-      Some(CompressionKind::Mzstd) => ts.cold_write.record(size, elapsed_ns),
-      _ => ts.hot_write.record(size, elapsed_ns),
-    }
-  }
-
-  let mut meta = SstMeta::new(
-    gen_id,
-    0,
-    built.min_key,
-    built.max_key,
-    size,
-    built.entry_cnt,
-  );
-  meta.tombstone_cnt = tombstone_cnt;
-  Ok(meta)
-}
-
 pub(crate) async fn publish_version_edit<O: ObjStore>(
   obj: &O,
   cfg: &LsmCfg,
@@ -464,8 +404,13 @@ pub(crate) async fn publish_version_edit<O: ObjStore>(
   let next_edits = edits_since_ckpt.saturating_add(1);
   if next_edits >= cfg.manifest_checkpoint_interval {
     let mut folded = head.to_manifest(level_view.export_sst_li());
-    apply_version_edit(&mut folded, edit, cfg.manifest_limits)?;
-    let ckpt_bytes = try_encode_manifest(&folded)?;
+    apply_version_edit_with_domain(
+      &mut folded,
+      edit,
+      cfg.manifest_limits,
+      cfg.filter_key_domain,
+    )?;
+    let ckpt_bytes = try_encode_manifest_with_domain(&folded, cfg.filter_key_domain)?;
     let new_ver = publish_cas_object(
       obj,
       cfg,
@@ -478,7 +423,7 @@ pub(crate) async fn publish_version_edit<O: ObjStore>(
     return Ok((Some(new_ver), 0));
   }
 
-  let edit_bytes = encode_version_edit(edit)?;
+  let edit_bytes = encode_version_edit_with_domain(edit, cfg.filter_key_domain)?;
   let edit_key = manifest_edit_key(cfg.shard_id, edit.edit_seq)?;
   let _ = publish_cas_object(obj, cfg, edit_key, edit.edit_seq, &edit_bytes, None).await?;
   Ok((expected_ckpt_ver, next_edits))
@@ -522,6 +467,8 @@ async fn publish_cas_object<O: ObjStore>(
 pub(crate) async fn prune_obsolete_edits<O: ObjStore>(
   obj: &O,
   shard_id: u64,
+  scope: &str,
+  epoch: Epoch,
   up_to_seq: u64,
 ) -> LsmResult<usize> {
   let prefix = manifest_edit_prefix(shard_id);
@@ -550,7 +497,8 @@ pub(crate) async fn prune_obsolete_edits<O: ObjStore>(
     if !delete_batch.is_empty() {
       let outcomes = join_bounded(&delete_batch, EDIT_DELETE_CONCURRENCY, |key| {
         let key = key.clone();
-        async move { obj.delete(&key).await.map_err(map_obj_err) }
+        let cond = DeleteCond::fence(scope, epoch);
+        async move { obj.delete(&key, cond).await.map_err(map_obj_err) }
       })
       .await?;
       deleted_cnt = deleted_cnt.saturating_add(outcomes.into_iter().filter(|&ok| ok).count());

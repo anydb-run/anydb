@@ -7,7 +7,7 @@ use anydb_rel_sys::OutboxEntry;
 use anydb_spi_kv::{
   KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore};
 use anydb_spi_rel::{RelRow, decode_static_row_with};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{EngineId, RowScratch, TenantId};
@@ -641,7 +641,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           part_idx,
         );
         let obj_key = ObjKey::parse(&key_text)?;
-        if self.obj.delete(&obj_key).await? {
+        if self.obj.delete(&obj_key, DeleteCond::any()).await? {
           report.deleted_obj_cnt += 1;
         }
       }
@@ -666,7 +666,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           continue;
         }
         let raw_key = ObjKey::parse(&raw_key_text)?;
-        if self.obj.delete(&raw_key).await? {
+        if self.obj.delete(&raw_key, DeleteCond::any()).await? {
           report.deleted_obj_cnt += 1;
         }
         entry.raw_pending = false;

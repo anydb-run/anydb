@@ -9,6 +9,7 @@ use anydb_spi_tenant::{
 };
 use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashMap, HashMapExt};
+use ordkey::KeyEncoder;
 
 /// Key-value pair staged into [`MockEventTxnSink`].
 pub type StagedKv = (Vec<u8>, Vec<u8>);
@@ -224,49 +225,66 @@ const fn effective_max_depth(raw: u8) -> u8 {
   }
 }
 
+#[derive(icode::Encode)]
+struct WireErrorValue {
+  error_id: u64,
+  tenant_id: u64,
+  runner_tenant_id: u64,
+  event_id: u64,
+  hop_depth: u8,
+  max_depth: u8,
+  occurred_ms: u64,
+}
+
+#[derive(icode::Encode)]
+struct WireOutboxValue<'a> {
+  runner_tenant_id: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  truncated: bool,
+  inline_payload: &'a [u8],
+}
+
 fn encode_error_key(tenant_id: TenantId, error_id: u64) -> Vec<u8> {
-  let mut key = Vec::with_capacity(27);
-  key.push(b's');
-  key.push(8);
-  key.extend_from_slice(&tenant_id.get().to_be_bytes());
-  key.extend_from_slice(&sys_table_id::TRIGGER_ERROR.get().to_be_bytes());
-  key.push(b'r');
-  key.extend_from_slice(&error_id.to_be_bytes());
-  key
+  KeyEncoder::with_capacity(27)
+    .u8(b's')
+    .u8(8)
+    .u64(tenant_id.get())
+    .u64(sys_table_id::TRIGGER_ERROR.get())
+    .u8(b'r')
+    .u64(error_id)
+    .finish()
 }
 
 fn encode_error_value(rec: &MockTriggerErrorRecord) -> Vec<u8> {
-  let mut val = Vec::with_capacity(42);
-  val.extend_from_slice(&rec.error_id.to_be_bytes());
-  val.extend_from_slice(&rec.tenant_id.get().to_be_bytes());
-  val.extend_from_slice(&rec.runner_tenant_id.get().to_be_bytes());
-  val.extend_from_slice(&rec.event_id.to_be_bytes());
-  val.push(rec.hop_depth);
-  val.push(rec.max_depth);
-  val.extend_from_slice(&rec.occurred_ms.to_be_bytes());
-  val
+  icode::encode(&WireErrorValue {
+    error_id: rec.error_id,
+    tenant_id: rec.tenant_id.get(),
+    runner_tenant_id: rec.runner_tenant_id.get(),
+    event_id: rec.event_id,
+    hop_depth: rec.hop_depth,
+    max_depth: rec.max_depth,
+    occurred_ms: rec.occurred_ms,
+  })
 }
 
 fn encode_outbox_key(tenant_id: TenantId, commit_ts: u64, seq: u64) -> Vec<u8> {
-  let mut key = Vec::with_capacity(25);
-  key.push(b'o');
-  key.extend_from_slice(&tenant_id.get().to_be_bytes());
-  key.extend_from_slice(&commit_ts.to_be_bytes());
-  key.extend_from_slice(&seq.to_be_bytes());
-  key
+  KeyEncoder::with_capacity(25)
+    .u8(b'o')
+    .u64(tenant_id.get())
+    .u64(commit_ts)
+    .u64(seq)
+    .finish()
 }
 
-fn encode_outbox_value(env: &EventEnvelope) -> ProtoResult<Vec<u8>> {
-  let payload_len = u32::try_from(env.inline_payload.len())
-    .map_err(|_| ProtoErr::InvalidConfig(Box::from("inline payload length exceeds u32")))?;
-  let mut val = Vec::with_capacity(32 + env.inline_payload.len());
-  val.extend_from_slice(&env.runner_tenant_id.get().to_be_bytes());
-  val.extend_from_slice(&env.trace_id.to_be_bytes());
-  val.push(env.hop_depth);
-  val.push(u8::from(env.truncated));
-  val.extend_from_slice(&payload_len.to_be_bytes());
-  val.extend_from_slice(&env.inline_payload);
-  Ok(val)
+fn encode_outbox_value(env: &EventEnvelope) -> Vec<u8> {
+  icode::encode(&WireOutboxValue {
+    runner_tenant_id: env.runner_tenant_id.get(),
+    trace_id: env.trace_id,
+    hop_depth: env.hop_depth,
+    truncated: env.truncated,
+    inline_payload: &env.inline_payload,
+  })
 }
 
 impl EventEmitSpi for MockEventEmit {
@@ -358,15 +376,13 @@ impl EventEmitSpi for MockEventEmit {
         let seq = self.next_seq.get();
         self.next_seq.set(seq.saturating_add(1));
 
-        let locator = if truncated {
-          let mut loc = Vec::with_capacity(24);
-          loc.extend_from_slice(&req.origin_tenant_id.get().to_be_bytes());
-          loc.extend_from_slice(&req.occurred_ms.to_be_bytes());
-          loc.extend_from_slice(&seq.to_be_bytes());
-          Some(loc)
-        } else {
-          None
-        };
+        let locator = truncated.then(|| {
+          KeyEncoder::with_capacity(24)
+            .u64(req.origin_tenant_id.get())
+            .u64(req.occurred_ms)
+            .u64(seq)
+            .finish()
+        });
 
         let envelope = EventEnvelope {
           origin_tenant_id: req.origin_tenant_id,
@@ -382,7 +398,7 @@ impl EventEmitSpi for MockEventEmit {
           inline_payload: req.input.payload[..inline_len].to_vec(),
         };
         let key = encode_outbox_key(req.origin_tenant_id, req.occurred_ms, seq);
-        let value = encode_outbox_value(&envelope)?;
+        let value = encode_outbox_value(&envelope);
         staged_cnt += 1;
         staged_li.push(StagedMutation::Outbox {
           key,

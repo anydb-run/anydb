@@ -207,7 +207,7 @@ pub(crate) fn compile_probe_li(
     };
     let meta = store.meta();
     let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)?
-    .with_handle_kind(store.handle_layout().handle_kind());
+      .with_handle_kind(store.handle_layout().handle_kind());
     out.push(UniqueProbe {
       meta: index.clone(),
       spec,
@@ -419,7 +419,7 @@ pub(crate) struct FreshRow {
   /// Dense projection-order values.
   pub row: DataRow,
   /// Writing transaction id recorded in the persistent row trailer.
-  pub xmin: u32,
+  pub xmin: u64,
 }
 
 /// Decodes one payload already fetched under the write lock.

@@ -11,7 +11,7 @@ use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
   CRON_RUN_ORPHANED, CRON_RUN_SCHEMA, CredentialRow, CronDbCmdPayload, CronJobRow, CronWireAction,
   CronWorkerFnPayload, GlobalNameRow, OutboxEntry, OutboxEnvelope, PrincipalPgRow, PrincipalRow,
-  TENANT_SCHEMA, TenantRow, TriggerRuleRecord, control_plane_schema, schema_to_table_meta,
+  TENANT_SCHEMA, TenantRow, TriggerRuleRecord, control_plane_schema,
 };
 use anydb_spi_rel::{
   CdcMode, KeyBuilder, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, ShardKey, SpiRowCodec,
@@ -118,7 +118,7 @@ fn derived_rel_static_table_crud_over_mem_rel_engine() {
   let engine = MemRelEngine::new();
   for schema in CONTROL_PLANE_SCHEMA_LI {
     engine.register_static_table(schema);
-    engine.register_table(schema_to_table_meta(schema));
+    engine.register_table(schema.to_table_meta());
   }
 
   block_on(async {

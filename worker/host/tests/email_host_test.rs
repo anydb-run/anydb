@@ -3,17 +3,17 @@
 
 use core::{
   cell::RefCell,
+  error::Error,
   future::Future,
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey};
-use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, TableMeta, TableSchema};
+use anydb_spi_rel::RelStaticTable;
 use anydb_spi_tenant::{TriggerCtx, sys_table_id};
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBindingSpec, EmailBlobRef, OutboundEmailReq, OutboundEmailRes, WorkerErr,
   WorkerResult,
@@ -130,42 +130,6 @@ impl EmailBinding for MockEmailBackend {
   }
 }
 
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
-
 #[test]
 fn email_binding_send_gate_allowlist_and_loop_depth() {
   block_on(async {
@@ -241,7 +205,7 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
 
     let rel = KvRelEngine::new(store);
     rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-    rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+    rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
     let txn = rel
       .begin(
         tenant_id,
@@ -343,4 +307,68 @@ fn email_binding_blocks_disabled_domain_and_streams_raw_chunks() {
     assert!(matches!(blocked, Err(WorkerErr::EmailDenied(_))));
     assert_eq!(MockEmailBackend::new().sent_count(), 0);
   });
+}
+
+#[test]
+fn email_binding_rejects_malformed_mailboxes_via_smtp_codec() -> Result<(), Box<dyn Error>> {
+  block_on(async {
+    let store = MemKvStore::new();
+    let tenant_id = TenantId::new(2).ok_or("valid tenant")?;
+    let backend = MockEmailBackend::new();
+    let adapter = EmailHostAdapter::new(
+      backend,
+      store,
+      tenant_id,
+      vec![EmailBindingSpec {
+        binding: Box::from("EMAIL"),
+        allow_domain_li: vec![Box::from("example.com")],
+        max_send_per_call: 2,
+      }],
+    );
+    let normalized = adapter
+      .send_email(
+        "EMAIL",
+        OutboundEmailReq {
+          from: Box::from(" <Worker@EXAMPLE.COM.> "),
+          to: Box::from("rcpt@remote.test"),
+          subject: Box::from("ok"),
+          body: b"hi".to_vec(),
+          header_li: Vec::new(),
+        },
+        TriggerCtx::new(40),
+      )
+      .await?;
+    assert_eq!(normalized.accepted, 1);
+
+    for bad_addr in [
+      "bad..dot@example.com",
+      "worker@evil..example.com",
+      "worker@[127.0.0.1]",
+      "@example.com",
+    ] {
+      let send_res = adapter
+        .send_email(
+          "EMAIL",
+          OutboundEmailReq {
+            from: Box::from(bad_addr),
+            to: Box::from("rcpt@remote.test"),
+            subject: Box::from("bad"),
+            body: b"x".to_vec(),
+            header_li: Vec::new(),
+          },
+          TriggerCtx::new(41),
+        )
+        .await;
+      assert!(
+        matches!(send_res, Err(WorkerErr::EmailDenied(_))),
+        "expected EmailDenied for {bad_addr}"
+      );
+      let acct_res = adapter.create_account(tenant_id, bad_addr).await;
+      assert!(
+        matches!(acct_res, Err(WorkerErr::EmailDenied(_))),
+        "expected create_account EmailDenied for {bad_addr}"
+      );
+    }
+    Ok(())
+  })
 }

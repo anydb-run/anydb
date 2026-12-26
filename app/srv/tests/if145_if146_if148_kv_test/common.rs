@@ -1,7 +1,7 @@
 use core::{cell::Cell, future::Future, time::Duration};
 use std::{
   env, fs,
-  io::{BufRead, BufReader, Read, Result as IoResult, Write},
+  io::{Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
   panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -11,6 +11,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_base::admin_uds::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+};
 use anydb_kv_shard::lease_rpc::{
   LeaseRpcResp, LeaseViewReq, M_LEASE_VIEW, SVC_LEASE, WireLeaseView,
 };
@@ -283,27 +286,29 @@ pub(super) fn send_uds_init(sock: &Path) {
     }
     std_sleep(Duration::from_millis(50));
   }
-  let stream = conn.expect("connect admin UDS");
+  let mut stream = conn.expect("connect admin UDS");
   stream
     .set_read_timeout(Some(Duration::from_secs(12)))
     .expect("timeout");
-  let mut writer = stream.try_clone().expect("clone uds");
-  let mut reader = BufReader::new(stream);
-  let mut challenge = String::new();
-  reader.read_line(&mut challenge).expect("read challenge");
-  let _parsed: AdminUdsChallenge = sonic_rs::from_str(challenge.trim()).expect("challenge json");
+  let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  stream.read_exact(&mut hdr).expect("read challenge hdr");
+  let ch_len = decode_uds_frame_len(hdr).expect("decode challenge len");
+  let mut ch_buf = vec![0u8; ch_len];
+  stream.read_exact(&mut ch_buf).expect("read challenge");
+  let _parsed: AdminUdsChallenge = decode_uds_payload(&ch_buf).expect("decode challenge");
   let req = AdminUdsRequest::Init {
     admin_user: String::from("admin"),
     password: String::from("TestPassw0rd!"),
     engine_mask: u64::MAX,
   };
-  let mut line = sonic_rs::to_string(&req).expect("encode init");
-  line.push('\n');
-  writer.write_all(line.as_bytes()).expect("write init");
-  writer.flush().expect("flush init");
-  let mut resp = String::new();
-  reader.read_line(&mut resp).expect("read resp");
-  let parsed: AdminUdsResponse = sonic_rs::from_str(resp.trim()).expect("resp json");
+  let frame = encode_uds_frame(&req).expect("encode init");
+  stream.write_all(&frame).expect("write init");
+  stream.flush().expect("flush init");
+  stream.read_exact(&mut hdr).expect("read resp hdr");
+  let resp_len = decode_uds_frame_len(hdr).expect("decode resp len");
+  let mut resp_buf = vec![0u8; resp_len];
+  stream.read_exact(&mut resp_buf).expect("read resp");
+  let parsed: AdminUdsResponse = decode_uds_payload(&resp_buf).expect("decode resp");
   assert!(parsed.ok, "init failed: {:?}", parsed.message);
 }
 

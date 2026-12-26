@@ -2,6 +2,7 @@
 
 use anydb_spi_kv::KvErr;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
+use pg_bytea::{decode_hex, encode_hex};
 use thiserror::Error;
 
 /// Status code indicating a shard ownership epoch mismatch with optional `hint_owner`.
@@ -149,47 +150,12 @@ struct CdcCursorExpiredWire {
   cursor_seq: u32,
 }
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-fn encode_hex(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX_LOWER[(b >> 4) as usize] as char);
-    out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-  let bytes = s.as_bytes();
-  if !bytes.len().is_multiple_of(2) {
-    return None;
-  }
-  let mut out = Vec::with_capacity(bytes.len() / 2);
-  let (pairs, _) = bytes.as_chunks::<2>();
-  for pair in pairs {
-    let hi = hex_nibble(pair[0])?;
-    let lo = hex_nibble(pair[1])?;
-    out.push((hi << 4) | lo);
-  }
-  Some(out)
-}
-
 fn encode_wire<T: icode::Encode>(v: &T) -> String {
   encode_hex(&icode::encode(v))
 }
 
 fn decode_wire<T: for<'a> icode::Decode<'a>>(msg: &str) -> Result<T, KvRpcErr> {
-  let Some(raw) = decode_hex(msg) else {
+  let Ok(raw) = decode_hex(msg.as_bytes()) else {
     return Err(KvRpcErr::Internal(Box::from(
       "corrupt kv rpc error payload",
     )));

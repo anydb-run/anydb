@@ -63,7 +63,7 @@ fn main() -> Result<(), Error> {
 
 - `OrgId`: a `u64` organization identifier; `SYS` maps to 0, reserved for system catalogs. `check_user` rejects the system organization.
 - `DatabaseId`, `SchemaId`, `TableId`, `ColId`, `IndexId`, `RoleId`, `Oid`: identifiers for four-level namespaces and catalog objects.
-- `UserOrgId`, `OrgScope`: compiler-enforced non-zero tenant identifiers (`OrgScope::System` vs `OrgScope::Org(UserOrgId)`). Multi-level tenant hierarchy and authorization gates (`TenantPlane`, `TenantAuthSpi`, `GateSlot`) live in `anydb_tenant` and `anydb_spi_tenant`.
+- `UserOrgId`, `OrgScope`: compiler-enforced non-zero tenant identifiers (`OrgScope::System` vs `OrgScope::Org(UserOrgId)`). Multi-level tenant hierarchy, authorization contracts (`EngineAuthSpi`), and gates (`TenantPlane`, `GateSlot`) live in `anydb_tenant` and `anydb_spi_tenant`.
 - `StorageEpoch`: storage epoch. `advance` enables O(1) truncation and isolates stale tasks.
 - `PrivFlag`: privilege bits corresponding to `USAGE`, `CREATE`, `CONNECT`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, and `MAINTAIN`, supporting bitwise operations and the `ALL` combination.
 

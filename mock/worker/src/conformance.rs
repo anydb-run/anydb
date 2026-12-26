@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use anydb_spi_obj::{PutCond, RangeSpec};
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
-  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerMethod, WorkerReq,
+  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, WorkerErr, WorkerMethod, WorkerReq,
 };
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
@@ -198,13 +198,13 @@ pub async fn verify_obj_host_reject<H: ObjHost>(host: &H) -> Result<(), Box<str>
   Ok(())
 }
 
-fn check_select_one_rows(row_li: &[Vec<SqlVal>], context: &str) -> Result<(), Box<str>> {
+fn check_select_one_rows(row_li: &[Vec<OwnedDatum>], context: &str) -> Result<(), Box<str>> {
   let row = row_li
     .first()
     .ok_or_else(|| Box::from(format!("{context}: SELECT 1 returned zero rows")))?;
   check(
-    row_li.len() == 1 && row.first() == Some(&SqlVal::I64(1)),
-    &format!("{context}: SELECT 1 must return single row with SqlVal::I64(1)"),
+    row_li.len() == 1 && row.first() == Some(&OwnedDatum::Int8(1)),
+    &format!("{context}: SELECT 1 must return single row with OwnedDatum::Int8(1)"),
   )
 }
 

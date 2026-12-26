@@ -6,17 +6,16 @@ use core::{
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-use std::borrow::Cow;
 
 use anydb_dns_core::cname_slug;
 use anydb_dns_server::{DynamicZoneSpi, MailDynamic};
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::WriteCond;
 use anydb_spi_rel::{
-  ColumnMeta, Handle, IndexMeta, PutMode, RelErr, RelKey, RelRow, RelStaticTable, RelTxn,
-  RowBuilder, RowBytes, ShardKey, StaticTable, TableMeta, TableSchema,
+  Handle, PutMode, RelErr, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey,
+  StaticTable, TableSchema,
 };
-use anydb_spi_type::{DatabaseId, Datum, OrgId, SchemaId, SchemaVer, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, Datum, SchemaId, TableId, TenantId};
 use anydb_store::{KvRelEngine, rel_table_range};
 use rel_derive::RelTable;
 
@@ -84,42 +83,6 @@ struct TestHostIpRow {
   reported_ms: u64,
 }
 
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
-
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
   let mut cx = Context::from_waker(Waker::noop());
@@ -138,7 +101,11 @@ fn mail_rel() -> KvRelEngine<MemKvStore> {
   let rel = KvRelEngine::new(MemKvStore::new());
   for schema in [&MAIL_DOMAIN_SCHEMA, &DKIM_KEY_SCHEMA, &HOST_IP_SCHEMA] {
     rel.register_static_table(schema);
-    rel.register_table(schema_to_table_meta(schema));
+    rel.register_table(
+      schema
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
   }
   rel
 }
@@ -279,7 +246,7 @@ fn ex2_04_corrupt_host_row_surfaces_through_synth_err() {
       &key.shard_key(),
       TestHostIpRow::TABLE,
       key.to_handle().as_slice(),
-      b"SROW\x00\x00\x00\x40garbage",
+      b"\xA0\x40garbage",
     )
     .await;
     let corrupt = dynamic
@@ -365,7 +332,7 @@ fn ex2_04_corrupt_dkim_key_row_surfaces_through_synth_err() {
       &key.shard_key(),
       TestDkimKeyRow::TABLE,
       key.to_handle().as_slice(),
-      b"not-an-SROW-row",
+      b"not-a-compact-row",
     )
     .await;
     let corrupt = dynamic.synthesize(tenant_id, &owner, 16).await;

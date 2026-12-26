@@ -24,7 +24,7 @@ fn cname_base_dns_read_and_email_binding_work() {
   const DNS_RECORD_SCHEMA: TableSchema = TestDnsRecordRow::SCHEMA;
 
   block_on(async {
-    use anydb_spi_tenant::Error as SpiError;
+    use anydb_spi_tenant::TenantErr;
 
     assert_eq!(EngineId::MAIL.get(), 9);
     assert_eq!(
@@ -33,11 +33,11 @@ fn cname_base_dns_read_and_email_binding_work() {
     );
     assert!(matches!(
       <MailEngineAdapter as EngineAdapterSpi>::validate_resource_name("bad_name"),
-      Err(SpiError::InvalidResourceName(_))
+      Err(TenantErr::InvalidResourceName(_))
     ));
     assert!(matches!(
       <MailEngineAdapter as EngineAdapterSpi>::parse_config(b""),
-      Err(SpiError::InvalidConfig(_))
+      Err(TenantErr::InvalidConfig(_))
     ));
     assert_eq!(
       <MailEngineAdapter as EngineAdapterSpi>::parse_config(b"v1"),
@@ -90,8 +90,11 @@ fn cname_base_dns_read_and_email_binding_work() {
     );
 
     p.rel().register_static_table(&DNS_RECORD_SCHEMA);
-    p.rel()
-      .register_table(schema_to_table_meta(&DNS_RECORD_SCHEMA));
+    p.rel().register_table(
+      DNS_RECORD_SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
     let cols = DnsRecordCols::from_catalog(p.rel()).expect("dns cols");
     let mut txn = p
       .rel()
@@ -270,7 +273,9 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
 
   use anydb_mail_core::{AccountRecord, AttachmentRecord, OutboundMessageInput};
   use anydb_spi_kv::{KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp};
-  use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjMeta, ObjResult, PutCond, RangeSpec};
+  use anydb_spi_obj::{
+    DeleteCond, ListPage, ListPageReq, ObjData, ObjMeta, ObjResult, PutCond, RangeSpec,
+  };
   use anydb_spi_rel::{RelKey, RelRow, RelTable};
   use anydb_spi_type::Epoch;
 
@@ -312,12 +317,8 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
       self.inner.head(key).await
     }
 
-    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-      self.inner.delete(key).await
-    }
-
-    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-      self.inner.delete_if_version(key, expected_version).await
+    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+      self.inner.delete(key, cond).await
     }
 
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

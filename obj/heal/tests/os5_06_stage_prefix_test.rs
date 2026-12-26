@@ -9,8 +9,8 @@ use std::{cell::Cell, rc::Rc};
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealDeduplicator, WindowHealCfg, WindowHealReq};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use common::SpyMemStore;
@@ -55,12 +55,8 @@ impl ObjStore for CountingStageDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -148,8 +144,8 @@ async fn run_os5_06_prefix_isolation() -> TestResult {
   }
 
   // Damage shard 0 and shard 1, then run a partial budget pass followed by resume.
-  drives[0].delete(&keys[0]).await?;
-  drives[1].delete(&keys[1]).await?;
+  drives[0].delete(&keys[0], DeleteCond::any()).await?;
+  drives[1].delete(&keys[1], DeleteCond::any()).await?;
 
   let total_shard_len = profile.shard_len(orig_len as u64);
   let healer = BitrotHealer::new(codec, HealCfg::default());

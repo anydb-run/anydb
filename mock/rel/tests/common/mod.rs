@@ -1,21 +1,6 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
-
 use anydb_spi_rel::{ColumnMeta, HandleLayout, IndexMeta, TableKind, TableMeta};
 use anydb_spi_type::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SchemaVer, SqlType, TableId};
-
-pub fn block_on<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("mock future unexpectedly returned Pending"),
-  }
-}
+pub use hio_test_support::block_on_once as block_on;
 
 pub fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
   let email_idx =
@@ -31,7 +16,6 @@ pub fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
     version: SchemaVer::new(1),
     handle: HandleLayout::IntPk(ColId::new(1)),
     shard_by,
-    colocation_group: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "email", SqlType::Text),

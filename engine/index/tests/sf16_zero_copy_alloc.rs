@@ -6,7 +6,7 @@ use std::{
   error,
 };
 
-use anydb_index::{Error, VectorMetric, encode_vector};
+use anydb_index::{Error, VectorMetric, decode_node_layers, encode_node_layers, encode_vector};
 
 thread_local! {
   static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -118,5 +118,33 @@ fn sf16_zero_copy_distance_bytes_performs_zero_heap_allocations()
     VectorMetric::L2.distance_bytes(&bad, &right_raw[..8]),
     Err(Error::InvalidVector)
   ));
+  Ok(())
+}
+
+#[test]
+fn df1_39_encode_node_layers_performs_single_output_allocation() -> Result<(), Box<dyn error::Error>>
+{
+  let l0 = [15_u64, 3, 1, 7, 3];
+  let l1 = [14_u64, 2, 6];
+  let l2 = [12_u64, 4];
+  let l3 = [8_u64];
+
+  ALLOC_N.with(|count| count.set(0));
+  COUNTING.with(|counting| counting.set(true));
+  let encoded = encode_node_layers(false, &[&l0, &l1, &l2, &l3]);
+  COUNTING.with(|counting| counting.set(false));
+  let alloc_n = ALLOC_N.with(Cell::get);
+
+  let raw = encoded?;
+  assert_eq!(
+    alloc_n, 1,
+    "encode_node_layers must perform only 1 heap allocation for the final buffer"
+  );
+  let decoded = decode_node_layers(&raw)?;
+  assert!(!decoded.tombstone);
+  assert_eq!(
+    decoded.layer_li,
+    vec![vec![1, 3, 7, 15], vec![2, 6, 14], vec![4, 12], vec![8]]
+  );
   Ok(())
 }

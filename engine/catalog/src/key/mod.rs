@@ -1,6 +1,6 @@
 //! Reserved system tables and their comparable key layout.
 //!
-//! Every catalog row follows `b't' || encode_i64(sys_table_id) || b"_r"` so
+//! Every catalog row follows `b't' || u64_be(sys_table_id) || b'r'` so
 //! TiKV Row v2, transactions and CDC see the catalog as ordinary tables.
 //! Identifiers inside a row are fixed-width big-endian, which keeps point
 //! lookups and prefix scans byte-comparable. Every builder reserves its exact
@@ -17,10 +17,12 @@ mod meta;
 use core::str;
 
 use anydb_base::{KeyBound, KeyRange};
-use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, push_record_prefix, table_end};
+use anydb_tuple::{
+  ID_LEN, PREFIX_LEN, ROW_TAG, TABLE_PREFIX, push_record_prefix,
+  table_boundary as tuple_table_boundary, table_end,
+};
 pub use coord::*;
 pub use meta::*;
-use ordkey::encode_i64_arr;
 
 /// `pg_database` metadata table.
 pub const SYS_META_DB: i64 = 1;
@@ -237,19 +239,16 @@ const GC_LEASE_ROW_TAG: u8 = b'l';
 /// Marker byte of one `SYS_DDL_LEASE` shard row.
 const DDL_SHARD_LEASE_TAG: u8 = b'l';
 
-/// Builds `b't' || encode_i64(table_id)` with no record marker.
+/// Builds `b't' || u64_be(table_id)` with no record marker.
 ///
 /// The nine-byte bound is the exact half-open boundary of one physical table:
-/// it covers both the `_r` row space and the `_i` index space.
+/// it covers both the `b'r'` row space and the `b'i'` index space.
 #[inline]
 pub fn table_boundary(table_id: i64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + ID_LEN);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64_arr(table_id));
-  out
+  tuple_table_boundary(table_id)
 }
 
-/// Builds `b't' || encode_i64(table_id) || b"_r"`.
+/// Builds `b't' || u64_be(table_id) || b'r'`.
 pub(super) fn table_prefix(table_id: i64) -> Vec<u8> {
   table_prefix_with(table_id, 0)
 }
@@ -287,13 +286,14 @@ pub(super) fn push_u32(out: &mut Vec<u8>, value: u32) {
   out.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Strips `b't' || encode_i64(table_id) || b"_r"` without allocating.
+/// Strips `b't' || u64_be(table_id) || b'r'` without allocating.
 #[inline]
 pub(super) fn strip_table_prefix(key: &[u8], table_id: i64) -> Option<&[u8]> {
-  if key.len() < PREFIX_LEN || key[0] != TABLE_PREFIX || &key[1 + ID_LEN..PREFIX_LEN] != b"_r" {
+  if key.len() < PREFIX_LEN || key[0] != TABLE_PREFIX || key[1 + ID_LEN] != ROW_TAG {
     return None;
   }
-  let encoded = decode_i64(&key[1..1 + ID_LEN]).ok()?;
+  let buf: [u8; ID_LEN] = key[1..1 + ID_LEN].try_into().ok()?;
+  let encoded = u64::from_be_bytes(buf) as i64;
   (encoded == table_id).then_some(&key[PREFIX_LEN..])
 }
 
@@ -306,5 +306,6 @@ pub(super) fn read_u64(raw: &[u8]) -> Option<u64> {
 /// Physical table id encoded at the start of `key`.
 pub fn table_id_of(key: &[u8]) -> Option<i64> {
   let raw = key.strip_prefix(&[TABLE_PREFIX])?;
-  decode_i64(raw).ok()
+  let buf: [u8; ID_LEN] = raw.get(..ID_LEN)?.try_into().ok()?;
+  Some(u64::from_be_bytes(buf) as i64)
 }

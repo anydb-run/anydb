@@ -477,6 +477,7 @@ pub async fn boot_node_kv_with_mesh(
       )
       .await?;
       let cache_for_close = cache.clone();
+      let compact_obj = obj_store.clone();
       let lease_ttl_ms = super::resolve_lease_ttl_ms(cfg)?;
       let mgr = Rc::new(
         ShardMgr::new(spi_node, lease_ttl_ms, obj_store, cache, HotCfg::default())
@@ -608,6 +609,16 @@ pub async fn boot_node_kv_with_mesh(
         },
         stop,
       )?;
+      let compact_h =
+        super::compact_sched::spawn_shard_compact_loop(cfg, compact_obj, Rc::clone(&mgr), stop)?;
+      let mut drain = cache_budget::CacheDrainHandles {
+        cache: cache_for_close,
+        ctrl_h: cache_ctrl_h,
+        mailbox_h,
+        lease_h,
+        compact_h: Some(compact_h),
+        rpc_h: None,
+      };
 
       mesh.mark_core_ready().await;
 
@@ -616,13 +627,7 @@ pub async fn boot_node_kv_with_mesh(
           mesh.wait_all_cores_ready(stop).await;
         }
         if stop.hit() {
-          handles.push(cache_budget::spawn_cache_shutdown_drain(
-            cache_for_close,
-            cache_ctrl_h,
-            mailbox_h,
-            lease_h,
-            None,
-          )?);
+          handles.push(cache_budget::spawn_cache_shutdown_drain(drain)?);
           return Ok((None, handles));
         }
         let mut all_grant_li: Vec<WireShardGrant> = grant_li
@@ -640,7 +645,7 @@ pub async fn boot_node_kv_with_mesh(
           }
         }
         handles.push(spawn_shard_ctrl_router(&mesh, stop)?);
-        let rpc_h = if let Some(peer_base) = cfg.node.peer_listen {
+        drain.rpc_h = if let Some(peer_base) = cfg.node.peer_listen {
           Some(spawn_kv_rpc_server(
             core_idx,
             peer_base,
@@ -651,13 +656,7 @@ pub async fn boot_node_kv_with_mesh(
         } else {
           None
         };
-        handles.push(cache_budget::spawn_cache_shutdown_drain(
-          cache_for_close,
-          cache_ctrl_h,
-          mailbox_h,
-          lease_h,
-          rpc_h,
-        )?);
+        handles.push(cache_budget::spawn_cache_shutdown_drain(drain)?);
         if let Err(err) =
           announce_core0_ready(cfg, (core_idx, spi_node), &plan, &mesh, &all_grant_li, stop).await
         {
@@ -675,13 +674,7 @@ pub async fn boot_node_kv_with_mesh(
           let _ = tx.try_send(true);
         }
       } else {
-        handles.push(cache_budget::spawn_cache_shutdown_drain(
-          cache_for_close,
-          cache_ctrl_h,
-          mailbox_h,
-          lease_h,
-          None,
-        )?);
+        handles.push(cache_budget::spawn_cache_shutdown_drain(drain)?);
         if let Some(rx) = mesh.announced_rx_li.get(core_idx - 1) {
           let ann = select(stop.wait(), rx.recv()).await;
           if core_idx == 1 {

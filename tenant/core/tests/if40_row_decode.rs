@@ -15,10 +15,10 @@ use anydb_rel_sys::{
   UsageDeltaRow,
 };
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, PutMode, RelKey, RelRow, RelScan, RelTxn, RowBatch, RowBuilder, RowBytes,
-  RowRange, ShardKey, TableMeta, TableSchema, decode_static_row_with,
+  PutMode, RelKey, RelRow, RelScan, RelTxn, RowBatch, RowBuilder, RowBytes, RowRange, ShardKey,
+  decode_static_row_with,
 };
-use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 
 struct CountingAlloc;
@@ -58,42 +58,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
       return out;
     }
     spin_loop();
-  }
-}
-
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, col.name, col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: anydb_spi_type::OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
   }
 }
 
@@ -151,7 +115,7 @@ fn if40_ten_thousand_fixed_width_non_null_rows_zero_decode_allocs() {
     let rel = KvRelEngine::new(store);
     for schema in CONTROL_PLANE_SCHEMA_LI {
       rel.register_static_table(schema);
-      rel.register_table(schema_to_table_meta(schema));
+      rel.register_table(schema.to_table_meta());
     }
     let tid = TenantId::new(7).expect("tid");
     let mut wtxn = rel

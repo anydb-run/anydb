@@ -6,7 +6,7 @@ use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   ClusterTxnCoord, KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer, KvTxnCommitReq,
-  M_TXN_COMMIT, SVC_KV, TxnCommitCtx, map_rpc_to_kv_err, merge_write_cond,
+  M_TXN_COMMIT, SVC_KV, TxnCommitCtx, map_rpc_to_kv_err,
 };
 use anydb_kv_txn::scan_intents_in_range;
 use anydb_mock_obj::MemObjStore;
@@ -110,27 +110,25 @@ async fn total_intents(store: &TestLsmStore) -> usize {
 #[hio::test]
 async fn if17_fenced_commit_snapshot_isolation_and_cond_merge() {
   assert_eq!(
-    merge_write_cond(WriteCond::None, WriteCond::IfAbsent).unwrap(),
+    WriteCond::None.merge(WriteCond::IfAbsent).unwrap(),
     WriteCond::IfAbsent
   );
   assert_eq!(
-    merge_write_cond(WriteCond::IfAbsent, WriteCond::None).unwrap(),
+    WriteCond::IfAbsent.merge(WriteCond::None).unwrap(),
     WriteCond::IfAbsent
   );
   assert_eq!(
-    merge_write_cond(WriteCond::IfPresent, WriteCond::IfPresent).unwrap(),
+    WriteCond::IfPresent.merge(WriteCond::IfPresent).unwrap(),
     WriteCond::IfPresent
   );
   assert_eq!(
-    merge_write_cond(WriteCond::IfAbsent, WriteCond::IfPresent).unwrap_err(),
+    WriteCond::IfAbsent.merge(WriteCond::IfPresent).unwrap_err(),
     KvErr::Conflict
   );
   assert_eq!(
-    merge_write_cond(
-      WriteCond::IfVersion(KeyVersion::new(HlcTs::new(10, 0))),
-      WriteCond::IfVersion(KeyVersion::new(HlcTs::new(11, 0))),
-    )
-    .unwrap_err(),
+    WriteCond::IfVersion(KeyVersion::new(HlcTs::new(10, 0)))
+      .merge(WriteCond::IfVersion(KeyVersion::new(HlcTs::new(11, 0))))
+      .unwrap_err(),
     KvErr::Conflict
   );
 

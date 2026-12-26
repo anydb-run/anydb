@@ -7,19 +7,19 @@ use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(all(feature = "role-obj", feature = "role-kv"))]
-use std::{
-  io::{BufRead, BufReader},
-  os::unix::net::UnixStream as StdUnixStream,
-  path::Path,
-};
 #[cfg(feature = "role-obj")]
 use std::{
   io::{Error as IoError, Read, Write},
   net::{Shutdown as StdShutdown, TcpStream},
   thread::sleep,
 };
+#[cfg(all(feature = "role-obj", feature = "role-kv"))]
+use std::{os::unix::net::UnixStream as StdUnixStream, path::Path};
 
+#[cfg(all(feature = "role-obj", feature = "role-kv"))]
+use anydb_base::admin_uds::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+};
 use anydb_srv::config::{self, DaemonCfg, FileCfg};
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 use anydb_srv::server::admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse};
@@ -68,31 +68,28 @@ pub(super) fn send_uds_init(sock: &Path) {
     }
     sleep(Duration::from_millis(25));
   }
-  let conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
+  let mut conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
   conn
     .set_read_timeout(Some(Duration::from_secs(3)))
     .expect("set uds timeout");
-  let mut writer = conn.try_clone().expect("clone uds stream");
-  let mut reader = BufReader::new(conn);
-  let mut challenge_line = String::new();
-  reader
-    .read_line(&mut challenge_line)
-    .expect("read uds challenge");
-  let _challenge: AdminUdsChallenge =
-    sonic_rs::from_str(challenge_line.trim()).expect("decode uds challenge");
+  let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  conn.read_exact(&mut hdr).expect("read uds challenge hdr");
+  let ch_len = decode_uds_frame_len(hdr).expect("decode uds challenge len");
+  let mut ch_buf = vec![0u8; ch_len];
+  conn.read_exact(&mut ch_buf).expect("read uds challenge");
+  let _challenge: AdminUdsChallenge = decode_uds_payload(&ch_buf).expect("decode uds challenge");
   let req = AdminUdsRequest::Init {
     admin_user: String::from("admin"),
     password: String::from("TestPassw0rd!"),
     engine_mask: u64::MAX,
   };
-  let mut payload = sonic_rs::to_string(&req).expect("encode init req");
-  payload.push('\n');
-  writer
-    .write_all(payload.as_bytes())
-    .expect("write init req");
-  writer.flush().expect("flush init req");
-  let mut resp_line = String::new();
-  reader.read_line(&mut resp_line).expect("read init resp");
-  let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim()).expect("decode uds response");
+  let frame = encode_uds_frame(&req).expect("encode init req");
+  conn.write_all(&frame).expect("write init req");
+  conn.flush().expect("flush init req");
+  conn.read_exact(&mut hdr).expect("read init resp hdr");
+  let resp_len = decode_uds_frame_len(hdr).expect("decode init resp len");
+  let mut resp_buf = vec![0u8; resp_len];
+  conn.read_exact(&mut resp_buf).expect("read init resp");
+  let resp: AdminUdsResponse = decode_uds_payload(&resp_buf).expect("decode uds response");
   assert!(resp.ok, "admin uds init failed: {:?}", resp.message);
 }

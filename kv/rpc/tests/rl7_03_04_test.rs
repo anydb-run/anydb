@@ -7,8 +7,9 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::DurabilityMode;
 use anydb_kv_rpc::{
-  KV_WIRE_VERSION, KvLocalStore, KvRpcErr, KvTxnLockReq, KvTxnPrepareItem, KvTxnPrepareReq,
-  KvTxnScanReq, LOCK_MODE_EXCLUSIVE, LOCK_WAIT_NO_WAIT, ShardKvStore, TXN_SCAN_LOCKED, TXN_SCAN_OK,
+  KV_WIRE_VERSION, KvLocalStore, KvRpcErr, KvTxnGetReq, KvTxnLockReq, KvTxnPrepareItem,
+  KvTxnPrepareReq, KvTxnScanReq, LOCK_MODE_EXCLUSIVE, LOCK_WAIT_NO_WAIT, ShardKvStore,
+  TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED, TXN_SCAN_OK,
 };
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_kv_txn::{IntentOp, IntentRecord, encode_intent_key, encode_intent_record};
@@ -276,6 +277,46 @@ async fn rl7_03_shard_txn_scan_isolates_tail_locks_and_checks_first_write_intent
     .unwrap();
   assert_eq!(locked_resp.state, TXN_SCAN_LOCKED);
   assert_eq!(locked_resp.lock_key, b"a_00".to_vec());
+
+  // Single-seek co-located `txn_get` reads committed `a_01` and detects `a_00` intent.
+  let ok_get = env
+    .store
+    .txn_get(
+      shard,
+      Some(env.epoch),
+      KvTxnGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: shard.0,
+        epoch: Some(env.epoch.0),
+        key: b"a_01".to_vec(),
+        read_ms: read_ts.physical_ms,
+        read_log: read_ts.logical,
+      },
+    )
+    .await
+    .unwrap();
+  assert_eq!(ok_get.state, TXN_GET_OK);
+  assert!(ok_get.found);
+  assert_eq!(ok_get.val, b"va_01".to_vec());
+
+  let locked_get = env
+    .store
+    .txn_get(
+      shard,
+      Some(env.epoch),
+      KvTxnGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: shard.0,
+        epoch: Some(env.epoch.0),
+        key: b"a_00".to_vec(),
+        read_ms: read_ts.physical_ms,
+        read_log: read_ts.logical,
+      },
+    )
+    .await
+    .unwrap();
+  assert_eq!(locked_get.state, TXN_GET_LOCKED);
+  assert_eq!(locked_get.lock_primary, b"a_00".to_vec());
 
   let _ = fs::remove_dir_all(&env.dir);
 }

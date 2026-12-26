@@ -4,7 +4,7 @@ use core::future::Future;
 
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 
-use crate::{CredentialMode, CredentialPayload, Error, Result};
+use crate::{CredentialMode, CredentialPayload, TenantErr, TenantResult};
 
 /// Resource provisioning request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,19 +60,19 @@ pub trait EngineAdapterSpi {
   fn credential_mode() -> CredentialMode;
 
   /// Validates one resource name.
-  fn validate_resource_name(name: &str) -> Result<()>;
+  fn validate_resource_name(name: &str) -> TenantResult<()>;
 
   /// Parses and normalizes versioned configuration bytes.
-  fn parse_config(bytes: &[u8]) -> Result<Vec<u8>>;
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>>;
 
   /// Encodes a protocol credential payload.
-  fn encode_credential(kind: u8, bytes: &[u8]) -> Result<CredentialPayload>;
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload>;
 
   /// Provisions one logical resource.
-  fn provision(&self, req: &ProvisionReq<'_>) -> impl Future<Output = Result<ProvisionRes>>;
+  fn provision(&self, req: &ProvisionReq<'_>) -> impl Future<Output = TenantResult<ProvisionRes>>;
 
   /// Retires one logical resource generation.
-  fn retire(&self, req: &RetireReq) -> impl Future<Output = Result<()>>;
+  fn retire(&self, req: &RetireReq) -> impl Future<Output = TenantResult<()>>;
 }
 
 /// End marker of a static engine chain.
@@ -98,13 +98,13 @@ pub trait EngineChain {
   fn is_registered(&self, engine_id: EngineId) -> bool;
 
   /// Validates a resource name through the owning adapter.
-  fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> Result<()>;
+  fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> TenantResult<()>;
 
   /// Parses config through the owning adapter.
-  fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> Result<Vec<u8>>;
+  fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> TenantResult<Vec<u8>>;
 
   /// Returns credential policy through the owning adapter.
-  fn credential_mode(&self, engine_id: EngineId) -> Result<CredentialMode>;
+  fn credential_mode(&self, engine_id: EngineId) -> TenantResult<CredentialMode>;
 
   /// Encodes a credential through the owning adapter.
   fn encode_credential(
@@ -112,17 +112,17 @@ pub trait EngineChain {
     engine_id: EngineId,
     kind: u8,
     bytes: &[u8],
-  ) -> Result<CredentialPayload>;
+  ) -> TenantResult<CredentialPayload>;
 
   /// Provisions through the owning adapter.
   fn provision(
     &self,
     engine_id: EngineId,
     req: &ProvisionReq<'_>,
-  ) -> impl Future<Output = Result<ProvisionRes>>;
+  ) -> impl Future<Output = TenantResult<ProvisionRes>>;
 
   /// Retires through the owning adapter.
-  fn retire(&self, engine_id: EngineId, req: &RetireReq) -> impl Future<Output = Result<()>>;
+  fn retire(&self, engine_id: EngineId, req: &RetireReq) -> impl Future<Output = TenantResult<()>>;
 }
 
 impl EngineChain for EngineEnd {
@@ -136,16 +136,16 @@ impl EngineChain for EngineEnd {
     false
   }
 
-  fn validate_resource_name(&self, _engine_id: EngineId, _name: &str) -> Result<()> {
-    Err(Error::EngineNotRegistered)
+  fn validate_resource_name(&self, _engine_id: EngineId, _name: &str) -> TenantResult<()> {
+    Err(TenantErr::EngineNotRegistered)
   }
 
-  fn parse_config(&self, _engine_id: EngineId, _bytes: &[u8]) -> Result<Vec<u8>> {
-    Err(Error::EngineNotRegistered)
+  fn parse_config(&self, _engine_id: EngineId, _bytes: &[u8]) -> TenantResult<Vec<u8>> {
+    Err(TenantErr::EngineNotRegistered)
   }
 
-  fn credential_mode(&self, _engine_id: EngineId) -> Result<CredentialMode> {
-    Err(Error::EngineNotRegistered)
+  fn credential_mode(&self, _engine_id: EngineId) -> TenantResult<CredentialMode> {
+    Err(TenantErr::EngineNotRegistered)
   }
 
   fn encode_credential(
@@ -153,16 +153,20 @@ impl EngineChain for EngineEnd {
     _engine_id: EngineId,
     _kind: u8,
     _bytes: &[u8],
-  ) -> Result<CredentialPayload> {
-    Err(Error::EngineNotRegistered)
+  ) -> TenantResult<CredentialPayload> {
+    Err(TenantErr::EngineNotRegistered)
   }
 
-  async fn provision(&self, _engine_id: EngineId, _req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
-    Err(Error::EngineNotRegistered)
+  async fn provision(
+    &self,
+    _engine_id: EngineId,
+    _req: &ProvisionReq<'_>,
+  ) -> TenantResult<ProvisionRes> {
+    Err(TenantErr::EngineNotRegistered)
   }
 
-  async fn retire(&self, _engine_id: EngineId, _req: &RetireReq) -> Result<()> {
-    Err(Error::EngineNotRegistered)
+  async fn retire(&self, _engine_id: EngineId, _req: &RetireReq) -> TenantResult<()> {
+    Err(TenantErr::EngineNotRegistered)
   }
 }
 
@@ -189,7 +193,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     engine_id.get() == A::ENGINE_ID.get() || self.tail.is_registered(engine_id)
   }
 
-  fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> Result<()> {
+  fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> TenantResult<()> {
     if engine_id.get() == A::ENGINE_ID.get() {
       A::validate_resource_name(name)
     } else {
@@ -197,7 +201,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     }
   }
 
-  fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> Result<Vec<u8>> {
+  fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if engine_id.get() == A::ENGINE_ID.get() {
       A::parse_config(bytes)
     } else {
@@ -205,7 +209,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     }
   }
 
-  fn credential_mode(&self, engine_id: EngineId) -> Result<CredentialMode> {
+  fn credential_mode(&self, engine_id: EngineId) -> TenantResult<CredentialMode> {
     if engine_id.get() == A::ENGINE_ID.get() {
       Ok(A::credential_mode())
     } else {
@@ -218,7 +222,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     engine_id: EngineId,
     kind: u8,
     bytes: &[u8],
-  ) -> Result<CredentialPayload> {
+  ) -> TenantResult<CredentialPayload> {
     if engine_id.get() == A::ENGINE_ID.get() {
       A::encode_credential(kind, bytes)
     } else {
@@ -226,7 +230,11 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     }
   }
 
-  async fn provision(&self, engine_id: EngineId, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+  async fn provision(
+    &self,
+    engine_id: EngineId,
+    req: &ProvisionReq<'_>,
+  ) -> TenantResult<ProvisionRes> {
     if engine_id.get() == A::ENGINE_ID.get() {
       self.adapter.provision(req).await
     } else {
@@ -234,7 +242,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     }
   }
 
-  async fn retire(&self, engine_id: EngineId, req: &RetireReq) -> Result<()> {
+  async fn retire(&self, engine_id: EngineId, req: &RetireReq) -> TenantResult<()> {
     if engine_id.get() == A::ENGINE_ID.get() {
       self.adapter.retire(req).await
     } else {
@@ -250,7 +258,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 /// ```compile_fail
 /// use anydb_spi_tenant::{
 ///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
-///   Result, RetireReq,
+///   RetireReq, TenantResult,
 /// };
 /// use anydb_spi_type::{EngineId, ResourceId};
 ///
@@ -259,15 +267,15 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 ///   const ENGINE_ID: EngineId = EngineId::new(ID);
 ///   const ENGINE_NAME: &'static str = "e";
 ///   fn credential_mode() -> CredentialMode { CredentialMode::None }
-///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
-///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
-///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///   fn validate_resource_name(_: &str) -> TenantResult<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> TenantResult<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> TenantResult<CredentialPayload> {
 ///     Ok(CredentialPayload::new(k, b.to_vec()))
 ///   }
-///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
 ///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
 ///   }
-///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+///   async fn retire(&self, _: &RetireReq) -> TenantResult<()> { Ok(()) }
 /// }
 ///
 /// let _ = EngineHub::new(E::<64>);
@@ -276,7 +284,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 /// ```compile_fail
 /// use anydb_spi_tenant::{
 ///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
-///   Result, RetireReq,
+///   RetireReq, TenantResult,
 /// };
 /// use anydb_spi_type::{EngineId, ResourceId};
 ///
@@ -285,15 +293,15 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 ///   const ENGINE_ID: EngineId = EngineId::new(ID);
 ///   const ENGINE_NAME: &'static str = "e";
 ///   fn credential_mode() -> CredentialMode { CredentialMode::None }
-///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
-///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
-///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///   fn validate_resource_name(_: &str) -> TenantResult<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> TenantResult<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> TenantResult<CredentialPayload> {
 ///     Ok(CredentialPayload::new(k, b.to_vec()))
 ///   }
-///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
 ///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
 ///   }
-///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+///   async fn retire(&self, _: &RetireReq) -> TenantResult<()> { Ok(()) }
 /// }
 ///
 /// let _ = EngineHub::new(E::<32>).with(E::<32>);
@@ -302,7 +310,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 /// ```compile_fail
 /// use anydb_spi_tenant::{
 ///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
-///   Result, RetireReq,
+///   RetireReq, TenantResult,
 /// };
 /// use anydb_spi_type::{EngineId, ResourceId};
 ///
@@ -311,15 +319,15 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 ///   const ENGINE_ID: EngineId = EngineId::new(ID);
 ///   const ENGINE_NAME: &'static str = "e";
 ///   fn credential_mode() -> CredentialMode { CredentialMode::None }
-///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
-///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
-///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///   fn validate_resource_name(_: &str) -> TenantResult<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> TenantResult<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> TenantResult<CredentialPayload> {
 ///     Ok(CredentialPayload::new(k, b.to_vec()))
 ///   }
-///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
 ///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
 ///   }
-///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+///   async fn retire(&self, _: &RetireReq) -> TenantResult<()> { Ok(()) }
 /// }
 ///
 /// let _ = EngineHub::new(E::<32>).with(E::<64>);
@@ -384,19 +392,19 @@ impl<H: EngineChain> EngineHub<H> {
 
   /// Validates a resource name on the owning adapter.
   #[inline]
-  pub fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> Result<()> {
+  pub fn validate_resource_name(&self, engine_id: EngineId, name: &str) -> TenantResult<()> {
     self.chain.validate_resource_name(engine_id, name)
   }
 
   /// Parses configuration bytes on the owning adapter.
   #[inline]
-  pub fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> Result<Vec<u8>> {
+  pub fn parse_config(&self, engine_id: EngineId, bytes: &[u8]) -> TenantResult<Vec<u8>> {
     self.chain.parse_config(engine_id, bytes)
   }
 
   /// Returns credential policy on the owning adapter.
   #[inline]
-  pub fn credential_mode(&self, engine_id: EngineId) -> Result<CredentialMode> {
+  pub fn credential_mode(&self, engine_id: EngineId) -> TenantResult<CredentialMode> {
     self.chain.credential_mode(engine_id)
   }
 
@@ -407,7 +415,7 @@ impl<H: EngineChain> EngineHub<H> {
     engine_id: EngineId,
     kind: u8,
     bytes: &[u8],
-  ) -> Result<CredentialPayload> {
+  ) -> TenantResult<CredentialPayload> {
     self.chain.encode_credential(engine_id, kind, bytes)
   }
 
@@ -417,13 +425,17 @@ impl<H: EngineChain> EngineHub<H> {
     &self,
     engine_id: EngineId,
     req: &ProvisionReq<'_>,
-  ) -> impl Future<Output = Result<ProvisionRes>> {
+  ) -> impl Future<Output = TenantResult<ProvisionRes>> {
     self.chain.provision(engine_id, req)
   }
 
   /// Retires a resource generation on the owning adapter.
   #[inline]
-  pub fn retire(&self, engine_id: EngineId, req: &RetireReq) -> impl Future<Output = Result<()>> {
+  pub fn retire(
+    &self,
+    engine_id: EngineId,
+    req: &RetireReq,
+  ) -> impl Future<Output = TenantResult<()>> {
     self.chain.retire(engine_id, req)
   }
 }

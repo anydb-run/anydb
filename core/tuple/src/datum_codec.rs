@@ -3,15 +3,18 @@
 use std::borrow::Cow;
 
 use anydb_base::Datum;
+use anydb_spi_type::InetAddr;
 use icode::varint::{
   MAX_VARINT_LEN, decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64,
 };
-use ordkey::{decode_f64_arr, encode_f64_arr, encode_i64_arr};
+use ordkey::{
+  decode_bytes_cow, decode_f64_arr, decode_i64_arr, encode_bytes, encode_f64_arr, encode_i64_arr,
+};
 
 use crate::{
   decimal,
   error::{Error, Result},
-  key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_memcmp, memcmp_span},
+  key_codec::{TupleBuf, TupleKeySink},
   row_int::encode_date_wire,
   vector::{self, VectorFloat32Ref},
 };
@@ -91,7 +94,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
     KeyDatum::Bytea(raw) => {
       if comparable {
         out.push(BYTEA_TAG);
-        encode_memcmp(raw, out);
+        encode_bytes(raw, &mut TupleKeySink(out));
       } else {
         out.push(COMPACT_BYTEA_TAG);
         let mut buf = [0_u8; MAX_VARINT_LEN];
@@ -195,16 +198,19 @@ fn decode<'a, const KEY: bool>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
   let (value, consumed) = match tag {
     NIL_TAG => (KeyDatum::Null, 0),
     BYTEA_TAG if KEY => {
-      let (raw, used) = decode_memcmp(rest)?;
-      (KeyDatum::Bytea(Cow::Owned(raw)), used)
+      let (raw, used) =
+        decode_bytes_cow(rest).map_err(|_| Error::UnexpectedEof("memcomparable bytes"))?;
+      (KeyDatum::Bytea(raw), used)
     }
     COMPACT_BYTEA_TAG if !KEY => {
       let (raw, end) = compact_bytea_slice(rest)?;
       (KeyDatum::Bytea(Cow::Borrowed(raw)), end)
     }
     INT_TAG if KEY => {
-      let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("i64 datum"))?;
-      (KeyDatum::Int(decode_i64(chunk)?), 8)
+      let chunk = rest
+        .first_chunk::<8>()
+        .ok_or(Error::UnexpectedEof("i64 datum"))?;
+      (KeyDatum::Int(decode_i64_arr(*chunk)), 8)
     }
     UINT_TAG if KEY => {
       let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("u64 datum"))?;
@@ -224,9 +230,9 @@ fn decode<'a, const KEY: bool>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
     }
     DURATION_TAG => {
       let chunk = rest
-        .get(..8)
+        .first_chunk::<8>()
         .ok_or(Error::UnexpectedEof("duration datum"))?;
-      (KeyDatum::Duration(decode_i64(chunk)?), 8)
+      (KeyDatum::Duration(decode_i64_arr(*chunk)), 8)
     }
     VAR_INT_TAG if !KEY => {
       let (value, used) = decode_var_i64(rest).map_err(|_| Error::VarInt)?;
@@ -278,7 +284,11 @@ fn datum_len<const KEY: bool>(raw: &[u8]) -> Result<usize> {
   let (&tag, rest) = raw.split_first().ok_or(Error::UnexpectedEof("datum tag"))?;
   let width = match tag {
     NIL_TAG => 0,
-    BYTEA_TAG if KEY => memcmp_span(rest)?.total,
+    BYTEA_TAG if KEY => {
+      decode_bytes_cow(rest)
+        .map_err(|_| Error::UnexpectedEof("memcomparable bytes"))?
+        .1
+    }
     COMPACT_BYTEA_TAG if !KEY => compact_bytea_slice(rest)?.1,
     INT_TAG | UINT_TAG if KEY => {
       if rest.len() < 8 {
@@ -382,4 +392,50 @@ pub fn histogram_value(datum: Datum<'_>) -> Option<f64> {
     Datum::Timestamp(ts) => Some(ts.as_microsecond() as f64),
     _ => None,
   }
+}
+
+/// Appends canonical PostgreSQL `inet` comparison bytes:
+/// `family (0=V4, 1=V6) || masked_network || prefix (1B) || addr`.
+pub fn encode_inet_key_into<B: TupleBuf>(addr: InetAddr, out: &mut B) -> Result<()> {
+  match addr {
+    InetAddr::V4 { addr, prefix } => {
+      if prefix > 32 {
+        return Err(Error::InvalidLength {
+          kind: "ipv4 prefix",
+          actual: usize::from(prefix),
+        });
+      }
+      let mask = if prefix == 0 {
+        0_u32
+      } else {
+        !0_u32 << (32 - prefix)
+      };
+      let masked = (u32::from_be_bytes(addr) & mask).to_be_bytes();
+      out.reserve(10);
+      out.push(0);
+      out.extend_from_slice(&masked);
+      out.push(prefix);
+      out.extend_from_slice(&addr);
+    }
+    InetAddr::V6 { addr, prefix } => {
+      if prefix > 128 {
+        return Err(Error::InvalidLength {
+          kind: "ipv6 prefix",
+          actual: usize::from(prefix),
+        });
+      }
+      let mask = if prefix == 0 {
+        0_u128
+      } else {
+        !0_u128 << (128 - prefix)
+      };
+      let masked = (u128::from_be_bytes(addr) & mask).to_be_bytes();
+      out.reserve(34);
+      out.push(1);
+      out.extend_from_slice(&masked);
+      out.push(prefix);
+      out.extend_from_slice(&addr);
+    }
+  }
+  Ok(())
 }

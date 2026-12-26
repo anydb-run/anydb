@@ -1,6 +1,7 @@
 //! Streaming SST cursor with manifest size hints, coalesced block prefetch, and single-pass
 //! filter-domain resolution.
 
+use core::cmp::Ordering;
 use std::collections::VecDeque;
 
 use anydb_kv_compact_spi::{CompactionRange, map_obj_err};
@@ -8,12 +9,15 @@ pub(crate) use anydb_kv_format::BlockEntry;
 use anydb_kv_format::{
   BlockHandle, DataBlock, DataBlockScanState, FILTER_HEADER_LEN, FOOTER_LEN, FilterKeyDomain,
   Manifest, ManifestLimits, SST_TAIL_PREFETCH_BYTES, SstFooter, SstIndexRef, apply_version_edit,
-  decode_manifest_with_limits, decode_version_edit_with_limits, parse_filter_header_key_domain,
-  slice_in_window,
+  decode_manifest_with_limits, decode_version_edit_with_limits, manifest_edit_key,
+  manifest_edit_prefix, parse_filter_header_key_domain, parse_manifest_edit_seq, scope_shard_id,
+  shard_manifest_key, slice_in_window,
 };
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, RangeSpec};
 use ihash::{HashSet, HashSetExt};
+
+use crate::gc::next_list_cursor;
 
 const SMALL_SST_GET_BYTES: u64 = SST_TAIL_PREFETCH_BYTES as u64;
 const SMALL_SST_BATCH_CUTOFF: u64 = 256 * 1024;
@@ -102,28 +106,6 @@ pub(crate) fn coalesce_ranges(
   out
 }
 
-fn scope_shard_id(scope: &str) -> Option<u64> {
-  let seg = scope
-    .strip_prefix("shard/")
-    .or_else(|| scope.strip_prefix("shard:"))
-    .map_or(scope, |s| s);
-  if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
-    return None;
-  }
-  if seg != "0" && seg.starts_with('0') {
-    return None;
-  }
-  seg.parse::<u64>().ok()
-}
-
-fn parse_manifest_edit_seq(prefix: &str, key: &str) -> CompactResult<u64> {
-  let suffix = key.strip_prefix(prefix).ok_or(CompactErr::CorruptFormat)?;
-  if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-    return Err(CompactErr::CorruptFormat);
-  }
-  suffix.parse::<u64>().map_err(|_| CompactErr::CorruptFormat)
-}
-
 /// Resolves known `SstMeta.size_byte` values from the shard's Manifest when present so
 /// `StreamCursor::open` skips redundant `ObjStore::head` probes.
 pub(crate) async fn resolve_input_sst_sizes<O: ObjStore>(
@@ -134,10 +116,10 @@ pub(crate) async fn resolve_input_sst_sizes<O: ObjStore>(
   if input_sst_li.is_empty() {
     return Ok(Vec::new());
   }
-  let Some(shard_id) = scope_shard_id(scope) else {
+  let Ok(shard_id) = scope_shard_id(scope) else {
     return Ok(Vec::new());
   };
-  let manifest_key = ObjKey::parse(&format!("shard/{shard_id}/manifest")).map_err(map_obj_err)?;
+  let manifest_key = ObjKey::parse(&shard_manifest_key(shard_id)).map_err(map_obj_err)?;
   let limits = ManifestLimits::default();
   let (mut manifest, has_checkpoint) = match obj.get(&manifest_key).await {
     Ok(raw) => {
@@ -164,12 +146,12 @@ pub(crate) async fn resolve_input_sst_sizes<O: ObjStore>(
     Err(err) => return Err(map_obj_err(err)),
   };
 
-  let edit_prefix = format!("shard/{shard_id}/manifest.edit/");
+  let edit_prefix = manifest_edit_prefix(shard_id);
   let mut edit_keys: Vec<(u64, ObjKey)> = Vec::new();
   let mut cursor: Option<ListCursor> = if has_checkpoint && manifest.edit_seq > 0 {
-    Some(ListCursor::new(format!(
-      "{edit_prefix}{:020}",
-      manifest.edit_seq
+    Some(ListCursor::new(manifest_edit_key(
+      shard_id,
+      manifest.edit_seq,
     )))
   } else {
     None
@@ -184,21 +166,17 @@ pub(crate) async fn resolve_input_sst_sizes<O: ObjStore>(
       .await
       .map_err(map_obj_err)?;
     for meta in page.item_li {
-      let seq = parse_manifest_edit_seq(&edit_prefix, meta.key.as_str())?;
+      let seq = parse_manifest_edit_seq(&edit_prefix, meta.key.as_str())
+        .map_err(|_| CompactErr::CorruptFormat)?;
       if seq == 0 {
         return Err(CompactErr::CorruptFormat);
       }
       edit_keys.push((seq, meta.key));
     }
-    if !page.truncated {
-      break;
+    match next_list_cursor(page.truncated, page.next_cursor, &edit_prefix)? {
+      Some(next) => cursor = Some(next),
+      None => break,
     }
-    let Some(next) = page.next_cursor else {
-      return Err(CompactErr::Unavailable(Box::from(
-        "truncated manifest.edit list_page missing next_cursor",
-      )));
-    };
-    cursor = Some(next);
   }
 
   if !has_checkpoint && edit_keys.is_empty() {
@@ -237,22 +215,29 @@ pub(crate) async fn resolve_input_sst_sizes<O: ObjStore>(
   Ok(sizes)
 }
 
+type BoundPair<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
 pub(crate) fn collect_range_blocks(
+  domain: FilterKeyDomain,
   index: &SstIndexRef<'_>,
   resume_after: Option<&[u8]>,
-  start_bound: Option<&[u8]>,
-  end_bound: Option<&[u8]>,
+  bounds: BoundPair<'_>,
   prev_ge_end: &mut bool,
   out: &mut Vec<BlockHandle>,
 ) -> CompactResult<()> {
+  let (start_bound, end_bound) = bounds;
   let seek_target = match (resume_after, start_bound) {
-    (Some(r), Some(s)) => Some(if r >= s { r } else { s }),
+    (Some(r), Some(s)) => Some(if domain.cmp_keys(r, s) != Ordering::Less {
+      r
+    } else {
+      s
+    }),
     (Some(r), None) => Some(r),
     (None, Some(s)) => Some(s),
     (None, None) => None,
   };
   let mut cursor = match seek_target {
-    Some(target) => index.seek(target),
+    Some(target) => index.seek_with_cmp(target, |a, b| domain.cmp_keys(a, b)),
     None => index.cursor(),
   };
   while cursor.valid() {
@@ -260,12 +245,13 @@ pub(crate) fn collect_range_blocks(
       break;
     }
     let (sep_key, handle) = cursor.entry().map_err(|_| CompactErr::CorruptFormat)?;
-    let skip_resume = resume_after.is_some_and(|r| sep_key <= r);
-    let skip_start = start_bound.is_some_and(|s| sep_key < s);
+    let skip_resume =
+      resume_after.is_some_and(|r| domain.cmp_keys(sep_key, r) != Ordering::Greater);
+    let skip_start = start_bound.is_some_and(|s| domain.cmp_keys(sep_key, s) == Ordering::Less);
     if !skip_resume && !skip_start {
       out.push(handle);
     }
-    if end_bound.is_some_and(|e| sep_key >= e) {
+    if end_bound.is_some_and(|e| domain.cmp_keys(sep_key, e) != Ordering::Less) {
       *prev_ge_end = true;
     }
     if !cursor.advance() {
@@ -460,10 +446,44 @@ impl StreamCursor {
     let index = SstIndexRef::decode_checked(&index_bytes).map_err(|_| CompactErr::CorruptFormat)?;
     let start_bound = range.and_then(|r| r.start_key.as_deref());
     let end_bound = range.and_then(|r| r.end_key.as_deref());
+    let domain = if let Some(d) = key_domain {
+      d
+    } else if resume_after.is_some() || start_bound.is_some() || end_bound.is_some() {
+      let d = if footer.filter_len < FILTER_HEADER_LEN as u32 {
+        FilterKeyDomain::FullKey
+      } else {
+        let probe_len = tail_off
+          .checked_sub(footer.filter_off)
+          .and_then(|gap| u32::try_from(gap).ok())
+          .filter(|&gap| gap >= MIN_FILTER_PROBE_BYTES && gap <= SMALL_SST_GET_BYTES as u32)
+          .unwrap_or_else(|| footer.filter_len.min(MIN_FILTER_PROBE_BYTES));
+        let hdr = range_read_handle(
+          obj,
+          &obj_key,
+          BlockHandle {
+            off: footer.filter_off,
+            len: probe_len,
+          },
+        )
+        .await?;
+        decode_filter_domain(&hdr)?
+      };
+      key_domain = Some(d);
+      d
+    } else {
+      FilterKeyDomain::FullKey
+    };
     let mut blocks = Vec::new();
     let mut prev_ge_end = false;
     let collect = |idx: &SstIndexRef<'_>, stop: &mut bool, out: &mut Vec<BlockHandle>| {
-      collect_range_blocks(idx, resume_after, start_bound, end_bound, stop, out)
+      collect_range_blocks(
+        domain,
+        idx,
+        resume_after,
+        (start_bound, end_bound),
+        stop,
+        out,
+      )
     };
 
     if index.is_partitioned() {
@@ -651,7 +671,10 @@ impl StreamCursor {
           .next_from(&mut self.scan_state)
           .map_err(|_| CompactErr::CorruptFormat)?
         {
-          if self.has_cur_key && key <= self.last_block_key.as_slice() {
+          let domain = self.key_domain.unwrap_or(FilterKeyDomain::FullKey);
+          if self.has_cur_key
+            && domain.cmp_keys(key, self.last_block_key.as_slice()) != Ordering::Greater
+          {
             return Err(CompactErr::CorruptFormat);
           }
           let entry = BlockEntry {

@@ -9,9 +9,9 @@ pub mod vol_conformance;
 use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE,
-  ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, ChecksumHasher, DeleteCond, DeleteMatch, ListCursor, ListPage,
+  ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use ihash::{HashMap, HashMapExt, hash64};
@@ -177,23 +177,26 @@ impl ObjStore for MemObjStore {
     Ok(entry.meta.clone())
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    Ok(
-      self
-        .state
-        .borrow_mut()
-        .obj_map
-        .remove(key.as_str())
-        .is_some(),
-    )
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     let mut state = self.state.borrow_mut();
+    if let Some(fence) = &cond.fence {
+      let cur = state
+        .fence_map
+        .get(&*fence.scope)
+        .map_or(Epoch(0), |&epoch| epoch);
+      if fence.epoch < cur {
+        return Err(ObjErr::StaleEpoch {
+          expected: cur,
+          actual: fence.epoch,
+        });
+      }
+    }
     let Some(entry) = state.obj_map.get(key.as_str()) else {
       return Ok(false);
     };
-    if entry.meta.version != expected_version {
+    if let DeleteMatch::IfVersion(expected_version) = cond.match_cond
+      && entry.meta.version != expected_version
+    {
       return Ok(false);
     }
     state.obj_map.remove(key.as_str());

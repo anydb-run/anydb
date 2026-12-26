@@ -14,7 +14,7 @@ use anydb_spi_rel::{
   RowRange, ShardKey,
 };
 use anydb_spi_tenant::{
-  AuthSession, CredentialMode, EngineChain, EngineHub, Error as SpiError, ProvisionReq, RetireReq,
+  AuthSession, CredentialMode, EngineChain, EngineHub, ProvisionReq, RetireReq, TenantErr,
 };
 use anydb_spi_type::{EngineId, ResourceId, RowScratch, TenantId};
 use hio_sync::AbortToken;
@@ -109,14 +109,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(Error::GateBlocked);
     }
     if !hub.is_registered(args.engine_id) {
-      return Err(Error::Spi(SpiError::EngineNotRegistered));
+      return Err(Error::Spi(TenantErr::EngineNotRegistered));
     }
     hub.validate_resource_name(args.engine_id, args.name)?;
     let config = hub.parse_config(args.engine_id, args.config)?;
     let mode = hub.credential_mode(args.engine_id)?;
     let encoded_cred = match (mode, args.password) {
       (CredentialMode::None, Some(_)) | (CredentialMode::Required, None) => {
-        return Err(Error::Spi(SpiError::InvalidCredential));
+        return Err(Error::Spi(TenantErr::InvalidCredential));
       }
       (_, Some(password)) => Some(hub.encode_credential(args.engine_id, 1, password)?),
       (_, None) => None,
@@ -163,7 +163,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       let used = decode_quota_cnt(raw_used.as_deref())?;
       if meta.resource_limit > 0 && used >= u64::from(meta.resource_limit) {
         txn.rollback().await?;
-        return Err(Error::Spi(SpiError::QuotaExceeded));
+        return Err(Error::Spi(TenantErr::QuotaExceeded));
       }
       let next_used = used.saturating_add(1).to_be_bytes().to_vec();
       let qcond = if raw_used.is_some() {
@@ -492,7 +492,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       )
       .await;
     match retire_res {
-      Ok(()) | Err(SpiError::NotFound) => {
+      Ok(()) | Err(TenantErr::NotFound) => {
         let mut ftxn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
         let Some(mut curr) = ResourceRow::get(&ftxn, &key).await? else {
           ftxn.rollback().await?;
@@ -599,7 +599,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .await;
     match retire_res {
       Ok(()) => {}
-      Err(SpiError::NotFound) if was_retiring => {}
+      Err(TenantErr::NotFound) if was_retiring => {}
       Err(err) => return Err(Error::Spi(err)),
     }
 
@@ -714,14 +714,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     abort: &AbortToken,
   ) -> Result<usize> {
     if abort.is_aborted() {
-      return Err(Error::Spi(SpiError::Cancelled));
+      return Err(Error::Spi(TenantErr::Cancelled));
     }
     let fut = self.recover_resources_until(hub, tenant_id, || abort.is_aborted());
     let mut fut = pin!(fut);
     let mut aborted = pin!(abort.aborted());
     poll_fn(|cx| {
       if abort.is_aborted() || aborted.as_mut().poll(cx).is_ready() {
-        return Poll::Ready(Err(Error::Spi(SpiError::Cancelled)));
+        return Poll::Ready(Err(Error::Spi(TenantErr::Cancelled)));
       }
       fut.as_mut().poll(cx)
     })
@@ -739,18 +739,18 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut recovered = 0usize;
     loop {
       if should_stop() {
-        return Err(Error::Spi(SpiError::Cancelled));
+        return Err(Error::Spi(TenantErr::Cancelled));
       }
       let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
       if should_stop() {
-        return Err(Error::Spi(SpiError::Cancelled));
+        return Err(Error::Spi(TenantErr::Cancelled));
       }
       for row in rows {
         if !matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
           continue;
         }
         if should_stop() {
-          return Err(Error::Spi(SpiError::Cancelled));
+          return Err(Error::Spi(TenantErr::Cancelled));
         }
         if self
           .cleanup_incomplete_resource(

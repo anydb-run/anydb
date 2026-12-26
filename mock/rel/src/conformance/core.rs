@@ -206,8 +206,8 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
   Ok(())
 }
 
-/// Corrupt `SROW` payload claiming 1 column with no following column bytes.
-pub const CORRUPT_SROW_BYTES: [u8; 8] = [b'S', b'R', b'O', b'W', 0, 0, 0, 1];
+/// Corrupt compact row payload claiming 1 column with no following offsets or payload bytes.
+pub const CORRUPT_ROW_BYTES: [u8; 2] = [0xA0, 0x01];
 
 /// Target fixture parameters for [`verify_rel_corrupt_static_row_write`].
 pub struct CorruptRowTarget<'a> {
@@ -242,7 +242,7 @@ pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
     .put(
       target.table,
       target.shard,
-      RowBytes::new(target.missing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      RowBytes::new(target.missing_handle.as_slice(), &CORRUPT_ROW_BYTES),
       PutMode::Insert,
     )
     .await;
@@ -263,7 +263,7 @@ pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
     .put(
       target.table,
       target.shard,
-      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_ROW_BYTES),
       PutMode::Upsert,
     )
     .await;
@@ -276,7 +276,7 @@ pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
     .put(
       target.table,
       target.shard,
-      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_ROW_BYTES),
       PutMode::Update,
     )
     .await;
@@ -373,7 +373,7 @@ pub async fn verify_rel_corrupt_existing_row<T: RelTxn>(
     .map_err(|err| format!("get corrupt row failed: {err}"))?
     .ok_or_else(|| Box::<str>::from("corrupt row disappeared after rejected mutation"))?;
   check(
-    still_there.val() == CORRUPT_SROW_BYTES,
+    still_there.val() == CORRUPT_ROW_BYTES,
     "corrupt row payload changed after rejected mutation",
   )?;
   Ok(())

@@ -8,10 +8,8 @@ use zerocopy::{
 };
 
 use crate::{
-  codec::{open_value, seal_value},
+  codec,
   error::{Error, Result},
-  model::util::read_opt_u64,
-  wire,
 };
 
 /// Encoded width of one schema version fence row.
@@ -92,46 +90,13 @@ pub struct SchemaDiff {
 }
 
 impl SchemaDiff {
-  /// Encodes one diff record inside the shared catalog envelope.
+  /// Encodes one diff record using the catalog `icode` codec.
   pub fn encode(&self) -> Result<Vec<u8>> {
-    let mut w = wire::Writer::with_capacity(62 + self.payload.len());
-    w.u64(self.version);
-    w.u8(self.kind as u8);
-    w.u64(self.org_id.get());
-    w.u64(self.db_id.get());
-    w.u64(self.schema_id.get());
-    w.opt_u64(self.old_schema_id.map(SchemaId::get))?;
-    w.u64(self.table_id.get());
-    w.opt_u64(self.old_table_id.map(TableId::get))?;
-    w.raw(&self.payload)?;
-    seal_value(w.buf)
+    codec::encode_schema_diff(self)
   }
 
-  /// Decodes one diff record, rejecting an unknown critical extension.
+  /// Decodes one diff record from the catalog `icode` codec.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let mut r = wire::Reader::new(open_value(raw)?);
-    let version = r.u64()?;
-    let kind = SchemaDiffKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-    let org_id = OrgId::new(r.u64()?);
-    let db_id = DatabaseId::new(r.u64()?);
-    let schema_id = SchemaId::new(r.u64()?);
-    let old_schema_id = read_opt_u64(&mut r)?.map(SchemaId::new);
-    let table_id = TableId::new(r.u64()?);
-    let old_table_id = read_opt_u64(&mut r)?.map(TableId::new);
-    let payload = r.raw()?.to_vec();
-    if !r.is_empty() {
-      return Err(Error::CorruptValue);
-    }
-    Ok(Self {
-      version,
-      kind,
-      org_id,
-      db_id,
-      schema_id,
-      old_schema_id,
-      table_id,
-      old_table_id,
-      payload,
-    })
+    codec::decode_schema_diff(raw)
   }
 }

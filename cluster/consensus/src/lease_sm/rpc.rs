@@ -158,6 +158,8 @@ pub enum WireLeaseErr {
   },
   /// Internal error message.
   Internal(String),
+  /// Shard lease is still active before expiry and cannot be handed off yet.
+  LeaseActive,
 }
 
 impl From<&DriverErr> for WireLeaseErr {
@@ -166,6 +168,7 @@ impl From<&DriverErr> for WireLeaseErr {
       DriverErr::NoQuorum => Self::NoQuorum,
       DriverErr::Fenced => Self::Fenced,
       DriverErr::LeaseExpired => Self::LeaseExpired,
+      DriverErr::LeaseActive => Self::LeaseActive,
       DriverErr::StaleEpoch { expected, actual } => Self::StaleEpoch {
         expected: expected.0,
         actual: actual.0,
@@ -195,6 +198,7 @@ impl From<WireLeaseErr> for DriverErr {
       WireLeaseErr::NoQuorum => Self::NoQuorum,
       WireLeaseErr::Fenced => Self::Fenced,
       WireLeaseErr::LeaseExpired => Self::LeaseExpired,
+      WireLeaseErr::LeaseActive => Self::LeaseActive,
       WireLeaseErr::StaleEpoch { expected, actual } => Self::StaleEpoch {
         expected: Epoch(expected),
         actual: Epoch(actual),

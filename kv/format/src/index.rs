@@ -1,15 +1,20 @@
 //! Prefix-compressed two-level SST block index backed by `prefix_block` and varint `BlockHandle`s.
 
-use core::mem;
+use core::{cmp::Ordering, mem};
 
 use icode::varint::{decode_var_u64, push_var_u64, varint_len};
 use prefix_block::{
   BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
 };
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32},
+};
 
 use crate::{
   codec::{checked_u32, crc32c},
   error::{FormatErr, FormatResult},
+  filter::FilterKeyDomain,
   sst::FORMAT_VER,
 };
 
@@ -92,6 +97,32 @@ pub fn shortest_separator(prev_last: &[u8], next_first: &[u8]) -> Vec<u8> {
   prev_last.to_vec()
 }
 
+/// Computes a separator key `sep` satisfying `prev_last <= sep < next_first` under `domain`.
+///
+/// For `FilterKeyDomain::UserKeyPrefix`, when `prev_uk < next_uk`, appends a 13-byte max trailer
+/// (`[0xFF; 13]`) after `prev_uk` so `split_key` still isolates the user key cleanly.
+pub fn shortest_separator_for_domain(
+  domain: FilterKeyDomain,
+  prev_last: &[u8],
+  next_first: &[u8],
+) -> Vec<u8> {
+  match domain {
+    FilterKeyDomain::FullKey => shortest_separator(prev_last, next_first),
+    FilterKeyDomain::UserKeyPrefix => {
+      let prev_uk = domain.split_key(prev_last);
+      let next_uk = domain.split_key(next_first);
+      if prev_uk < next_uk {
+        let mut sep = Vec::with_capacity(prev_uk.len() + 13);
+        sep.extend_from_slice(prev_uk);
+        sep.extend_from_slice(&[0xFF_u8; 13]);
+        sep
+      } else {
+        prev_last.to_vec()
+      }
+    }
+  }
+}
+
 fn estimate_flat_index_bytes(entries: &[IndexEntry]) -> usize {
   let mut data_len = 0_usize;
   let mut prev: &[u8] = &[];
@@ -139,65 +170,30 @@ fn decode_handle_val(val: &[u8]) -> FormatResult<BlockHandle> {
   Ok(BlockHandle { off, len })
 }
 
-#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 struct IndexHeader {
   magic: [u8; 4],
-  ver: [u8; 2],
+  ver: U16,
   flags: u8,
-  entry_cnt: [u8; 4],
-  payload_len: [u8; 4],
+  entry_cnt: U32,
+  payload_len: U32,
 }
 
 const _: () = assert!(mem::size_of::<IndexHeader>() == INDEX_HEADER_LEN);
-
-#[inline]
-fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
-  let (head, rest) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(*head)
-}
-
-#[inline]
-fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
-  let (&b, rest) = src.split_first().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(b)
-}
-
-impl IndexHeader {
-  #[inline]
-  fn write_to(&self, out: &mut Vec<u8>) {
-    out.extend_from_slice(&self.magic);
-    out.extend_from_slice(&self.ver);
-    out.push(self.flags);
-    out.extend_from_slice(&self.entry_cnt);
-    out.extend_from_slice(&self.payload_len);
-  }
-
-  #[inline]
-  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
-    Ok(Self {
-      magic: take_bytes::<4>(src)?,
-      ver: take_bytes::<2>(src)?,
-      flags: take_u8(src)?,
-      entry_cnt: take_bytes::<4>(src)?,
-      payload_len: take_bytes::<4>(src)?,
-    })
-  }
-}
 
 fn encode_frame(flags: u8, total_entry_cnt: usize, payload: &[u8]) -> FormatResult<Vec<u8>> {
   let cnt_u32 = checked_u32(total_entry_cnt)?;
   let payload_len = checked_u32(payload.len())?;
   let hdr = IndexHeader {
     magic: INDEX_MAGIC,
-    ver: FORMAT_VER.to_le_bytes(),
+    ver: U16::new(FORMAT_VER),
     flags,
-    entry_cnt: cnt_u32.to_le_bytes(),
-    payload_len: payload_len.to_le_bytes(),
+    entry_cnt: U32::new(cnt_u32),
+    payload_len: U32::new(payload_len),
   };
   let mut out = Vec::with_capacity(INDEX_HEADER_LEN + payload.len() + 4);
-  hdr.write_to(&mut out);
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(payload);
   let sum = crc32c(&out);
   out.extend_from_slice(&sum.to_le_bytes());
@@ -256,12 +252,13 @@ impl<'a> SstIndexRef<'a> {
     max_entries: usize,
     max_bytes: usize,
   ) -> FormatResult<Self> {
-    let mut cur = body;
-    let hdr = IndexHeader::read_from(&mut cur)?;
+    let Ok((hdr, cur)) = IndexHeader::ref_from_prefix(body) else {
+      return Err(FormatErr::Truncated);
+    };
     if hdr.magic != INDEX_MAGIC {
       return Err(FormatErr::BadMagic);
     }
-    let ver = u16::from_le_bytes(hdr.ver);
+    let ver = hdr.ver.get();
     if ver != FORMAT_VER {
       return Err(FormatErr::UnsupportedVer(ver));
     }
@@ -276,14 +273,14 @@ impl<'a> SstIndexRef<'a> {
         limit: max_bytes,
       });
     }
-    let entry_cnt = u32::from_le_bytes(hdr.entry_cnt) as usize;
+    let entry_cnt = hdr.entry_cnt.get() as usize;
     if entry_cnt > max_entries {
       return Err(FormatErr::PayloadTooLarge {
         len: entry_cnt,
         limit: max_entries,
       });
     }
-    let payload_len = u32::from_le_bytes(hdr.payload_len) as usize;
+    let payload_len = hdr.payload_len.get() as usize;
     if payload_len != cur.len() {
       return Err(FormatErr::InvalidBlock(Box::from(
         "index payload length does not match frame size",
@@ -330,7 +327,15 @@ impl<'a> SstIndexRef<'a> {
 
   /// Zero-allocation binary search returning the first block handle whose `sep_key >= target`.
   pub fn find_handle(&self, target: &[u8]) -> FormatResult<Option<BlockHandle>> {
-    let Some(val) = self.block.lower_bound(target) else {
+    self.find_handle_with_cmp(target, Ord::cmp)
+  }
+
+  /// Zero-allocation binary search returning the first block handle whose `sep_key >= target` under `cmp`.
+  pub fn find_handle_with_cmp<F>(&self, target: &[u8], cmp: F) -> FormatResult<Option<BlockHandle>>
+  where
+    F: FnMut(&[u8], &[u8]) -> Ordering,
+  {
+    let Some(val) = self.block.lower_bound_with_cmp(target, cmp) else {
       return Ok(None);
     };
     decode_handle_val(val).map(Some)
@@ -349,6 +354,17 @@ impl<'a> SstIndexRef<'a> {
   pub fn seek(&self, target: &[u8]) -> SstIndexCursor<'a> {
     SstIndexCursor {
       inner: self.block.seek(target),
+    }
+  }
+
+  /// Returns a borrowed cursor positioned at the first entry with `sep_key >= target` under `cmp`.
+  #[inline]
+  pub fn seek_with_cmp<F>(&self, target: &[u8], cmp: F) -> SstIndexCursor<'a>
+  where
+    F: FnMut(&[u8], &[u8]) -> Ordering,
+  {
+    SstIndexCursor {
+      inner: self.block.seek_with_cmp(target, cmp),
     }
   }
 
@@ -433,10 +449,12 @@ pub struct SstIndex {
 }
 
 impl SstIndex {
-  fn validate_entries(&self) -> FormatResult<()> {
+  fn validate_entries_with_domain(&self, domain: FilterKeyDomain) -> FormatResult<()> {
     let mut prev_sep: Option<&[u8]> = None;
     for entry in &self.entry_li {
-      if prev_sep.is_some_and(|prev| prev >= entry.sep_key.as_slice()) {
+      if prev_sep
+        .is_some_and(|prev| domain.cmp_keys(prev, entry.sep_key.as_slice()) != Ordering::Less)
+      {
         return Err(FormatErr::InvalidBlock(Box::from(
           "index separator keys are not strictly ascending",
         )));
@@ -446,39 +464,65 @@ impl SstIndex {
     Ok(())
   }
 
-  fn encode_slice(entries: &[IndexEntry], flags: u8, total_cnt: usize) -> FormatResult<Vec<u8>> {
+  fn encode_slice_with_domain(
+    domain: FilterKeyDomain,
+    entries: &[IndexEntry],
+    flags: u8,
+    total_cnt: usize,
+  ) -> FormatResult<Vec<u8>> {
     let mut builder = PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL);
     let mut val_buf = Vec::with_capacity(16);
     for entry in entries {
       encode_handle_val(&mut val_buf, entry.handle);
       builder
-        .push(&entry.sep_key, &val_buf)
+        .push_with_cmp(&entry.sep_key, &val_buf, |a, b| domain.cmp_keys(a, b))
         .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
     }
     let payload = builder.finish();
     encode_frame(flags, total_cnt, &payload)
   }
 
-  /// Encodes as a flat single-level `AIDX` frame validated by CRC32C.
+  /// Encodes as a flat single-level `AIDX` frame validated by CRC32C under `FullKey` ordering.
   pub fn encode_checked(&self) -> FormatResult<Vec<u8>> {
-    self.validate_entries()?;
-    Self::encode_slice(&self.entry_li, 0, self.entry_li.len())
+    self.encode_checked_with_domain(FilterKeyDomain::FullKey)
+  }
+
+  /// Encodes as a flat single-level `AIDX` frame validated by CRC32C under `domain` ordering.
+  pub fn encode_checked_with_domain(&self, domain: FilterKeyDomain) -> FormatResult<Vec<u8>> {
+    self.validate_entries_with_domain(domain)?;
+    Self::encode_slice_with_domain(domain, &self.entry_li, 0, self.entry_li.len())
   }
 
   /// Encodes inline when small (`<= inline_threshold_bytes`), otherwise emits ~`partition_target_bytes`
   /// second-level leaf partition frames positioned starting at `partitions_base_off` plus a compact
-  /// top-level partitioned `AIDX` frame.
+  /// top-level partitioned `AIDX` frame under `FullKey` ordering.
   pub fn encode_partitioned_at(
     &self,
     partitions_base_off: u64,
     partition_target_bytes: usize,
     inline_threshold_bytes: usize,
   ) -> FormatResult<EncodedIndex> {
-    self.validate_entries()?;
+    self.encode_partitioned_at_with_domain(
+      FilterKeyDomain::FullKey,
+      partitions_base_off,
+      partition_target_bytes,
+      inline_threshold_bytes,
+    )
+  }
+
+  /// Encodes inline or two-level partitioned `AIDX` frames validating separator ordering under `domain`.
+  pub fn encode_partitioned_at_with_domain(
+    &self,
+    domain: FilterKeyDomain,
+    partitions_base_off: u64,
+    partition_target_bytes: usize,
+    inline_threshold_bytes: usize,
+  ) -> FormatResult<EncodedIndex> {
+    self.validate_entries_with_domain(domain)?;
     if self.entry_li.len() <= 1
       || estimate_flat_index_bytes(&self.entry_li) <= inline_threshold_bytes
     {
-      let flat = Self::encode_slice(&self.entry_li, 0, self.entry_li.len())?;
+      let flat = Self::encode_slice_with_domain(domain, &self.entry_li, 0, self.entry_li.len())?;
       return Ok(EncodedIndex {
         top_bytes: flat,
         partitions: Vec::new(),
@@ -519,7 +563,7 @@ impl SstIndex {
 
       encode_handle_val(&mut val_buf, entry.handle);
       part_builder
-        .push(&entry.sep_key, &val_buf)
+        .push_with_cmp(&entry.sep_key, &val_buf, |a, b| domain.cmp_keys(a, b))
         .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
       last_sep = &entry.sep_key;
       cur_count += 1;
@@ -539,7 +583,12 @@ impl SstIndex {
       });
     }
 
-    let top_bytes = Self::encode_slice(&top_entries, INDEX_FLAG_PARTITIONED, self.entry_li.len())?;
+    let top_bytes = Self::encode_slice_with_domain(
+      domain,
+      &top_entries,
+      INDEX_FLAG_PARTITIONED,
+      self.entry_li.len(),
+    )?;
     Ok(EncodedIndex {
       top_bytes,
       partitions,
@@ -562,9 +611,18 @@ impl SstIndex {
 
   /// Binary-searches for the first block handle whose `sep_key >= target`.
   pub fn find_handle(&self, target: &[u8]) -> Option<BlockHandle> {
+    self.find_handle_with_domain(FilterKeyDomain::FullKey, target)
+  }
+
+  /// Binary-searches for the first block handle whose `sep_key >= target` under `domain`.
+  pub fn find_handle_with_domain(
+    &self,
+    domain: FilterKeyDomain,
+    target: &[u8],
+  ) -> Option<BlockHandle> {
     let idx = self
       .entry_li
-      .partition_point(|entry| entry.sep_key.as_slice() < target);
+      .partition_point(|entry| domain.cmp_keys(entry.sep_key.as_slice(), target) == Ordering::Less);
     self.entry_li.get(idx).map(|entry| entry.handle)
   }
 }

@@ -15,7 +15,7 @@ use anydb_spi_tenant::EngineChain;
 use anydb_spi_tenant::EngineLink;
 use anydb_spi_tenant::{EngineEnd, EngineHub};
 #[cfg(feature = "role-kv")]
-use anydb_spi_tenant::{Error as SpiTenantErr, sys_table_id};
+use anydb_spi_tenant::{TenantErr as SpiTenantErr, sys_table_id};
 #[cfg(feature = "role-kv")]
 use anydb_spi_type::{ShardId, TenantId};
 #[cfg(feature = "role-kv")]

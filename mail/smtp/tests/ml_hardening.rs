@@ -25,8 +25,8 @@ use hio_net::NetCore;
 use hio_smtp::{
   DaneCertVerifier, DeliverReply, DkimSignMaterial, EnvelopeVerdict, InboundMeta, RouteDecision,
   SendOutcome, SmtpAuthSpi, SmtpClient, SmtpClientCfg, SmtpDeliverSpi, SmtpOutboundSpi,
-  SmtpRouteSpi, SmtpServer, SmtpServerCfg, SubmitMeta, decode_auth_plain, extract_size_param,
-  format_ehlo_reply, parse_cmd_line, parse_envelope_addr,
+  SmtpRouteSpi, SmtpServer, SmtpServerCfg, SubmitMeta, TlsaEntry, decode_auth_plain,
+  extract_size_param, format_ehlo_reply, parse_cmd_line, parse_envelope_addr,
 };
 use hio_sync::AbortSource;
 use hio_tcp::{TcpListener, TcpStream};

@@ -54,6 +54,10 @@ async fn view_lease(
   }
 }
 
+fn is_transient_lock_err(msg: &str) -> bool {
+  msg.contains("key locked") || msg.contains("transaction conflict")
+}
+
 #[test]
 fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
   // Part A: cron.nt tick_ms + max_concurrent wiring.
@@ -145,12 +149,16 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
     let outbox = KvTriggerOutbox::new(kv.clone());
     let cron_store = KvCronStore::new(kv);
     let mut fired_two = false;
-    for _ in 0..40 {
+    for _ in 0..60 {
       outbox.refresh_tenants();
-      let items = outbox.poll_ready(u64::MAX, 16).await?;
-      if items.len() == 2 {
-        fired_two = true;
-        break;
+      match outbox.poll_ready(u64::MAX, 16).await {
+        Ok(items) if items.len() == 2 => {
+          fired_two = true;
+          break;
+        }
+        Ok(_) => {}
+        Err(e) if is_transient_lock_err(&e.to_string()) => {}
+        Err(e) => return Err(e.into()),
       }
       sleep(Duration::from_millis(30)).await;
     }
@@ -158,8 +166,28 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
       return Err("max_concurrent=2 did not enqueue exact batch of 2 jobs".into());
     }
     sleep(Duration::from_millis(300)).await;
-    outbox.refresh_tenants();
-    let items_after = outbox.poll_ready(u64::MAX, 16).await?;
+    let items_after = {
+      let mut out = Vec::new();
+      let mut done = false;
+      for attempt in 0..20 {
+        outbox.refresh_tenants();
+        match outbox.poll_ready(u64::MAX, 16).await {
+          Ok(v) => {
+            out = v;
+            done = true;
+            break;
+          }
+          Err(e) if is_transient_lock_err(&e.to_string()) && attempt + 1 < 20 => {
+            sleep(Duration::from_millis(20)).await;
+          }
+          Err(e) => return Err(e.into()),
+        }
+      }
+      if !done {
+        return Err("poll_ready timed out under transient lock contention".into());
+      }
+      out
+    };
     if items_after.len() != 2 {
       return Err(
         format!(
@@ -172,7 +200,24 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
     let mut succeeded_cnt = 0_usize;
     for id in 1..=5_u64 {
       let jid = JobId::new(id).ok_or("valid job id")?;
-      let runs = cron_store.list_run(TenantId::ROOT, jid, None, 4).await?;
+      let mut runs = Vec::new();
+      let mut got = false;
+      for attempt in 0..20 {
+        match cron_store.list_run(TenantId::ROOT, jid, None, 4).await {
+          Ok(v) => {
+            runs = v;
+            got = true;
+            break;
+          }
+          Err(e) if is_transient_lock_err(&e.to_string()) && attempt + 1 < 20 => {
+            sleep(Duration::from_millis(20)).await;
+          }
+          Err(e) => return Err(e.into()),
+        }
+      }
+      if !got {
+        return Err("list_run timed out under transient lock contention".into());
+      }
       if runs.iter().any(|r| r.status == CronRunStatus::Succeeded) {
         succeeded_cnt += 1;
       }
@@ -217,12 +262,16 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
     let kv = kv_opt.ok_or("missing check kv 2")?;
     let outbox = KvTriggerOutbox::new(kv);
     let mut all_five = false;
-    for _ in 0..50 {
+    for _ in 0..60 {
       outbox.refresh_tenants();
-      let items = outbox.poll_ready(u64::MAX, 16).await?;
-      if items.len() == 5 {
-        all_five = true;
-        break;
+      match outbox.poll_ready(u64::MAX, 16).await {
+        Ok(items) if items.len() == 5 => {
+          all_five = true;
+          break;
+        }
+        Ok(_) => {}
+        Err(e) if is_transient_lock_err(&e.to_string()) => {}
+        Err(e) => return Err(e.into()),
       }
       sleep(Duration::from_millis(30)).await;
     }

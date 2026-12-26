@@ -17,12 +17,13 @@ use anydb_spi_kv::{
   WriteItem,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
-use anydb_spi_type::{DeadlineMs, EngineId, Epoch, JobId, NodeId, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, JobId, NodeId, OwnedDatum, TenantId};
 use anydb_spi_worker::{
   FetchHost, FnPath, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
-  ScheduledEvent, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, TriggerEvent,
+  ScheduledEvent, SocketHost, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, TriggerEvent,
   TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
   WorkerResult,
 };
@@ -148,7 +149,7 @@ fn no_sql<T>() -> WorkerResult<T> {
 }
 
 impl SqlTx for NoSqlTx {
-  async fn query_raw(&mut self, _: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&mut self, _: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     no_sql()
   }
   async fn query_all(&mut self, _: &SqlStmt) -> WorkerResult<SqlRes> {
@@ -169,7 +170,7 @@ struct NoSqlHost;
 
 impl SqlHost for NoSqlHost {
   type Tx = NoSqlTx;
-  async fn query_raw(&self, _: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&self, _: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     no_sql()
   }
   async fn query_all(&self, _: &SqlStmt) -> WorkerResult<SqlRes> {
@@ -222,11 +223,8 @@ impl ObjStore for ParkObjStore {
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.inner.head(key).await
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await

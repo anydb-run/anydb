@@ -1,4 +1,4 @@
-//! Fine-grained SST block, chunked `xor_filter`, flat `eliasfano` index, WAL, and Manifest format.
+//! Fine-grained SST block, chunked `xor_filter`, `prefix_block` index, WAL, and Manifest format.
 
 mod block;
 mod codec;
@@ -30,18 +30,22 @@ pub use index::{
   BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES,
   DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_ENTRIES, EncodedIndex, INDEX_HEADER_LEN, INDEX_MAGIC,
   IndexEntry, SstIndex, SstIndexCursor, SstIndexRef, shortest_separator,
+  shortest_separator_for_domain,
 };
 pub use manifest::{
   DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_MANIFEST_CHECKPOINTS, DEFAULT_MAX_MANIFEST_KEY_BYTES,
   DEFAULT_MAX_MANIFEST_SSTS, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, Manifest, ManifestCheckpoint,
   ManifestLimits, SstMeta, VERSION_EDIT_HEADER_LEN, VERSION_EDIT_MAGIC, VersionEdit,
-  apply_checkpoint_delta, apply_version_edit, apply_version_edit_indexed, decode_manifest,
-  decode_manifest_with_limits, decode_version_edit, decode_version_edit_with_limits,
-  encode_manifest, encode_version_edit, try_encode_manifest, validate_edit_against_indexed,
+  apply_checkpoint_delta, apply_version_edit, apply_version_edit_indexed,
+  apply_version_edit_with_domain, decode_manifest, decode_manifest_with_limits,
+  decode_manifest_with_limits_with_domain, decode_version_edit, decode_version_edit_with_limits,
+  decode_version_edit_with_limits_with_domain, encode_manifest, encode_version_edit,
+  encode_version_edit_with_domain, try_encode_manifest, try_encode_manifest_with_domain,
+  validate_edit_against_indexed,
 };
 pub use manifest_load::{
   LoadedManifestState, MAX_MANIFEST_LOAD_ATTEMPTS, ManifestLoadErr, join_bounded,
-  load_manifest_with_edits,
+  load_manifest_with_edits, load_manifest_with_edits_with_domain,
 };
 pub use paths::{
   manifest_edit_key, manifest_edit_prefix, parse_manifest_edit_seq, parse_sst_key_id,

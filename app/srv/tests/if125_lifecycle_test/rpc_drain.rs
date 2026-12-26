@@ -5,8 +5,8 @@ use anydb_net::Shutdown;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
 use anydb_obj_server::{ObjRpcServer, PeerObjClient};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use anydb_srv::error::Error;
@@ -44,12 +44,8 @@ impl ObjStore for DelayDiskObj {
     self.disk.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.disk.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.disk.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.disk.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

@@ -37,7 +37,8 @@ fn insert_without_primary_key_uses_the_host_handle() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = synthetic_host(host_store.meta().clone(), 100, Rc::clone(&log));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -60,7 +61,11 @@ fn insert_without_primary_key_uses_the_host_handle() -> TestResult {
   Ok(())
 }
 
-async fn seed_no_pk(store: &TableStore, txn: &mut SqlTxn<ScopedMemKvStore>, handle: Handle) -> TestResult {
+async fn seed_no_pk(
+  store: &TableStore,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
+  handle: Handle,
+) -> TestResult {
   store.insert(
     txn,
     &handle,
@@ -101,7 +106,8 @@ fn update_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("b")))]),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -144,7 +150,8 @@ fn delete_without_primary_key_decodes_the_scanned_handle() -> TestResult {
       input,
       cfg,
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -178,7 +185,10 @@ fn update_from_evaluates_assignments_over_the_extra_row() -> TestResult {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       pk_col_li: vec![ColId::new(1)],
       out_ty: Vec::new(),
-      where_pred: Some(Predicate::Eq(ScalarExpr::Col(3), ScalarExpr::Const(int(42)))),
+      where_pred: Some(Predicate::Eq(
+        ScalarExpr::Col(3),
+        ScalarExpr::Const(int(42)),
+      )),
     };
     let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
@@ -189,7 +199,8 @@ fn update_from_evaluates_assignments_over_the_extra_row() -> TestResult {
       )?
       .with_assignment_li(vec![(2, ScalarExpr::Col(3))]),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -232,7 +243,8 @@ fn delete_using_filters_over_the_extra_row() -> TestResult {
       input,
       cfg,
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -280,12 +292,17 @@ fn returning_appends_system_columns() -> TestResult {
         store,
         Rc::clone(&txn),
         input,
-        insert_cfg(vec![SqlType::Oid, SqlType::Uint4, SqlType::Uint4, SqlType::Text]),
+        insert_cfg(vec![
+          SqlType::Oid,
+          SqlType::Uint4,
+          SqlType::Uint4,
+          SqlType::Text,
+        ]),
       )?
       .with_returning(returning),
     ));
     let row_li = collect(&mut exec).await?;
-    let xid = FIRST_NORMAL_TXID;
+    let xid = FIRST_NORMAL_TXID as u32;
     assert_eq!(
       row_li[0],
       vec![
@@ -347,7 +364,8 @@ fn route_partition_remaps_column_ids_and_captures_transitions() -> TestResult {
       child_table_meta(),
       Rc::clone(&captured),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let target_store = TableStore::new(child_table_meta(), ColId::new(11))?;
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -383,7 +401,8 @@ fn copy_to_formats_the_child_pipeline() -> TestResult {
       vec![vec![int(1), text("a")], vec![int(2), text("b")]],
     )));
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut payload = String::new();
     while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
       for row in chunk.row_iter().collect::<Vec<_>>() {

@@ -52,23 +52,19 @@ pub fn parse_action(db_name: &str, cmd: &str) -> CronResult<CronAction> {
   })
 }
 
-/// Validates engine-agnostic cron job identity, non-empty name, and cron schedule syntax.
+/// Validates typed cron job identity, non-empty name, and cron schedule syntax.
 pub fn validate_cron_job_spec(
-  job_id: u64,
-  tenant_id: u64,
+  _job_id: JobId,
+  _tenant_id: TenantId,
   name: &str,
   expr: &str,
-) -> CronResult<(JobId, TenantId)> {
-  let job_id =
-    JobId::new(job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
-  let tenant_id =
-    TenantId::new(tenant_id).ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
+) -> CronResult<()> {
   if name.trim().is_empty() {
     return Err(CronErr::Store(Box::from("cron job name cannot be empty")));
   }
   cron_tick::CronExpr::parse(expr)
     .map_err(|err| CronErr::Store(format!("invalid cron expression: {err}").into()))?;
-  Ok((job_id, tenant_id))
+  Ok(())
 }
 
 /// Persistent metadata describing one scheduled job.

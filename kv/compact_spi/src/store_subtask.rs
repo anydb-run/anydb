@@ -7,7 +7,9 @@ use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactState, CompactionJob, CompactionJobState,
   CompactionManifestFence, PublishedManifestProof, SstId,
 };
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{
+  DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch,
+};
 use anydb_spi_type::{Epoch, JobId, ShardId};
 
 use crate::{
@@ -221,7 +223,11 @@ impl<B: ObjStore> CompactionsStore<B> {
     for (_ver, ts_ms, key) in entries {
       if now_ms >= ts_ms
         && now_ms.saturating_sub(ts_ms) >= min_age_ms
-        && self.inner().delete(&key).await.map_err(map_obj_err)?
+        && self
+          .inner()
+          .delete(&key, DeleteCond::fence(self.fence_scope(), self.epoch()))
+          .await
+          .map_err(map_obj_err)?
       {
         deleted += 1;
       }

@@ -6,7 +6,8 @@ use anydb_spi_type::{Datum, OwnedDatum};
 
 use crate::{
   def::{
-    PluginFuncDef, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginTypeDef,
+    PluginFuncDef, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginSetBuf,
+    PluginTypeDef,
   },
   error::PluginResult,
   host::PluginHost,
@@ -70,37 +71,38 @@ pub trait PgPlugin {
   }
 
   /// Runs during `CREATE EXTENSION`.
-  fn on_install(&mut self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn on_install<H: PluginHost + ?Sized>(&mut self, _host: &mut H) -> PluginResult<()> {
     Ok(())
   }
 
   /// Runs during `DROP EXTENSION`.
-  fn on_drop(&mut self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn on_drop<H: PluginHost + ?Sized>(&mut self, _host: &mut H) -> PluginResult<()> {
     Ok(())
   }
 
   /// Optional static scalar dispatch target for `self.func_li()[func_idx]`.
   ///
   /// Stateless and `Copy`-tagged built-in plugins return `Some(...)` so callers
-  /// bind directly to static function pointers without `Rc<RefCell<dyn PgPlugin>>`
+  /// bind directly to static function pointers without `Rc<RefCell<..>>`
   /// or per-row name lookup; returning `None` falls back to [`Self::invoke_scalar`].
   fn scalar_dispatch(&self, _func_idx: usize) -> Option<PluginScalarDispatch> {
     None
   }
 
   /// Invokes one exported scalar function by canonical name.
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum>;
 
-  /// Invokes one exported set-returning function by canonical name.
-  fn invoke_set(
+  /// Invokes one exported set-returning function by canonical name, appending rows into `out`.
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    arg_li: &[OwnedDatum],
-    host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>>;
+    arg_li: &[Datum<'_>],
+    host: &mut H,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()>;
 }

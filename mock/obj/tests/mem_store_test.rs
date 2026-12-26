@@ -1,30 +1,13 @@
-use std::{
-  cell::Cell,
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-  thread,
-};
+use std::cell::Cell;
 
 use anydb_mock_obj::{MemObjStore, MemVolStore, conformance, vol_conformance};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamGetReq, StreamPutInit,
-  VolKind, VolStore,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, ListPageReq, MAX_INFLIGHT_CHUNKS,
+  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass,
+  StreamGetReq, StreamPutInit, VolKind, VolStore,
 };
 use anydb_spi_type::Epoch;
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  loop {
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(out) => return out,
-      Poll::Pending => thread::yield_now(),
-    }
-  }
-}
+use hio_test_support::block_on;
 
 #[test]
 fn obj_key_validation() {
@@ -126,8 +109,8 @@ fn mem_store_crud_and_range() {
     assert_eq!(raw_meta.codec, CodecKind::Raw);
     assert_eq!(raw_meta.stream_class, StreamClass::ColdRepack);
 
-    assert!(store.delete(&k1).await.unwrap());
-    assert!(!store.delete(&k1).await.unwrap());
+    assert!(store.delete(&k1, DeleteCond::any()).await.unwrap());
+    assert!(!store.delete(&k1, DeleteCond::any()).await.unwrap());
     assert!(matches!(store.get(&k1).await, Err(ObjErr::NotFound)));
   });
 }
@@ -502,7 +485,7 @@ fn rl3_04_get_stream_isolates_snapshot_across_concurrent_delete() {
           let k = key.clone();
           async move {
             if del_now {
-              assert!(st.delete(&k).await.unwrap());
+              assert!(st.delete(&k, DeleteCond::any()).await.unwrap());
             }
             Ok(())
           }

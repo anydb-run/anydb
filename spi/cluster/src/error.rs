@@ -52,6 +52,9 @@ pub enum DriverErr {
   /// Shard ownership lease has expired past its deadline.
   #[error("lease expired")]
   LeaseExpired,
+  /// Shard ownership lease is still active and has not expired yet.
+  #[error("active lease not expired")]
+  LeaseActive,
   /// Caller supplied an invalid argument, state transition, or malformed key.
   #[error("invalid input: {0}")]
   InvalidInput(Box<str>),

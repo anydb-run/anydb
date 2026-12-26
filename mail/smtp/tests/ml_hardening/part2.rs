@@ -314,28 +314,13 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
   let name = ServerName::try_from("localhost").expect("server name");
   let now = UnixTime::now();
 
-  let verifier_ok = DaneCertVerifier::new(
-    vec![hio_dns::TlsaRecord {
-      usage: 3,
-      selector: 1,
-      matching_type: 1,
-      cert_data: good_digest.clone(),
-    }],
-    alg,
-  );
+  let verifier_ok = DaneCertVerifier::new(vec![TlsaEntry::new(3, 1, 1, good_digest.clone())], alg);
   let _: ServerCertVerified = verifier_ok
     .verify_server_cert(&ee_cert, &[], &name, &[], now)
     .expect("3 1 1 match");
 
-  let verifier_bad = DaneCertVerifier::new(
-    vec![hio_dns::TlsaRecord {
-      usage: 3,
-      selector: 1,
-      matching_type: 1,
-      cert_data: wrong_digest.clone(),
-    }],
-    alg,
-  );
+  let verifier_bad =
+    DaneCertVerifier::new(vec![TlsaEntry::new(3, 1, 1, wrong_digest.clone())], alg);
   assert!(matches!(
     verifier_bad.verify_server_cert(&ee_cert, &[], &name, &[], now),
     Err(RustlsError::InvalidCertificate(
@@ -343,15 +328,7 @@ fn ml16_dane_verifier_and_end_to_end_dnssec_policy() {
     ))
   ));
 
-  let ta_ok = DaneCertVerifier::new(
-    vec![hio_dns::TlsaRecord {
-      usage: 2,
-      selector: 1,
-      matching_type: 1,
-      cert_data: good_digest.clone(),
-    }],
-    alg,
-  );
+  let ta_ok = DaneCertVerifier::new(vec![TlsaEntry::new(2, 1, 1, good_digest.clone())], alg);
   let _: ServerCertVerified = ta_ok
     .verify_server_cert(&ee_cert, &[], &name, &[], now)
     .expect("2 1 1 match");

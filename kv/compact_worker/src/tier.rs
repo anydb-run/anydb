@@ -1,8 +1,8 @@
 //! Tiered SST builder policy wiring and output encoding/filter metrics.
 
-use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind, JobKeyDomain, JobTierSpec};
+use anydb_kv_compact_spi::JobTierSpec;
 use anydb_kv_format::{
-  CompressionKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, FilterPolicy, FormatErr, SstBuilder,
+  CompressionKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, FilterPolicy, FormatErr, SstStreamBuilder,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 
@@ -77,27 +77,12 @@ pub fn resolve_builder_params(
     let compression = if cfg.is_some_and(|c| c.disable_compression) {
       CompressionKind::Raw
     } else {
-      match spec.compression {
-        JobCompressionKind::Raw => CompressionKind::Raw,
-        JobCompressionKind::Lz4Frame => CompressionKind::Lz4Frame,
-        JobCompressionKind::Mzstd => CompressionKind::Mzstd,
-      }
+      spec.compression
     };
     let filter = if cfg.is_some_and(|c| c.disable_filter) {
       FilterPolicy::Omit
     } else {
-      match spec.filter {
-        JobFilterKind::Omit => FilterPolicy::Omit,
-        JobFilterKind::FastLocalBloom => FilterPolicy::FastLocalBloom {
-          bits_per_key: spec.filter_param.clamp(1, 64),
-        },
-        JobFilterKind::Bf8 => FilterPolicy::Bf8 {
-          fallback_bits_per_key: spec.filter_param.clamp(1, 64),
-        },
-        JobFilterKind::Ribbon => FilterPolicy::Ribbon {
-          result_bits: spec.filter_param.clamp(1, 8),
-        },
-      }
+      spec.filter
     };
     let range_max = cfg
       .and_then(|c| c.range_digest_max_len)
@@ -153,13 +138,13 @@ pub fn resolve_builder_params(
   (block_size, compression, filter, range_max, false)
 }
 
-/// Constructs an [`SstBuilder`] honoring [`JobTierSpec`] / [`TierCompactCfg`], returning the
-/// resolved `(SstBuilder, CompressionKind, FilterPolicy, block_size_byte)`.
+/// Constructs an [`SstStreamBuilder`] honoring [`JobTierSpec`] / [`TierCompactCfg`], returning the
+/// resolved `(SstStreamBuilder, CompressionKind, FilterPolicy, block_size_byte)`.
 pub fn build_sst_builder(
   target_level: u8,
   ext_spec: Option<&JobTierSpec>,
   cfg: Option<&TierCompactCfg>,
-) -> CompactResult<(SstBuilder, CompressionKind, FilterPolicy, usize)> {
+) -> CompactResult<(SstStreamBuilder, CompressionKind, FilterPolicy, usize)> {
   build_sst_builder_with_domain(target_level, ext_spec, cfg, FilterKeyDomain::FullKey)
 }
 
@@ -168,11 +153,11 @@ pub(crate) fn build_sst_builder_with_domain(
   ext_spec: Option<&JobTierSpec>,
   cfg: Option<&TierCompactCfg>,
   inherited_domain: FilterKeyDomain,
-) -> CompactResult<(SstBuilder, CompressionKind, FilterPolicy, usize)> {
+) -> CompactResult<(SstStreamBuilder, CompressionKind, FilterPolicy, usize)> {
   let (block_size, compression, filter, range_max, small_omit) =
     resolve_builder_params(target_level, ext_spec, cfg);
   let key_domain = if let Some(spec) = ext_spec
-    && spec.key_domain == JobKeyDomain::MvccUserKey
+    && spec.key_domain == FilterKeyDomain::UserKeyPrefix
   {
     FilterKeyDomain::UserKeyPrefix
   } else if let Some(domain) = cfg.and_then(|c| c.key_domain) {
@@ -180,7 +165,7 @@ pub(crate) fn build_sst_builder_with_domain(
   } else {
     inherited_domain
   };
-  let mut builder = SstBuilder::new(block_size)
+  let mut builder = SstStreamBuilder::new(block_size)
     .with_compression(compression)
     .with_filter_policy(filter)
     .map_err(map_fmt_err)?

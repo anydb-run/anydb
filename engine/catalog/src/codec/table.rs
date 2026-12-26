@@ -1,19 +1,544 @@
-//! Table, column, index, foreign-key and dialect-extension codec.
+//! Table, column, constraint, index, foreign-key, and dialect-extension `icode` codecs.
 
 use core::num::NonZeroU32;
 
 use super::*;
 
-/// Tags decoded by the table envelope.
-const TABLE_TLV_LI: [u16; 7] = [
-  TAG_VALUE_BODY,
-  TAG_PG_TABLE_EXT,
-  TAG_MARIADB_TABLE_EXT,
-  TAG_ORACLE_TABLE_EXT,
-  TAG_ENUM_OID_EXT,
-  TAG_PARTITION_EXT,
-  TAG_NON_FINITE_NUMERIC_EXT,
-];
+#[derive(icode::Encode)]
+struct ColumnWireRef<'a> {
+  col_id: u32,
+  name: &'a str,
+  pg_type: u32,
+  elem_type: Option<u32>,
+  typmod: i32,
+  not_null: bool,
+  default_val: Option<Vec<u8>>,
+  missing_val: Option<Vec<u8>>,
+  attgenerated: u8,
+  dropped: bool,
+  state: u8,
+  #[icode(default)]
+  enum_type_oid: Option<u32>,
+  #[icode(default)]
+  has_non_finite_numeric: bool,
+}
+
+#[derive(icode::Decode)]
+struct ColumnWireDec {
+  col_id: u32,
+  name: String,
+  pg_type: u32,
+  elem_type: Option<u32>,
+  typmod: i32,
+  not_null: bool,
+  default_val: Option<Vec<u8>>,
+  missing_val: Option<Vec<u8>>,
+  attgenerated: u8,
+  dropped: bool,
+  state: u8,
+  #[icode(default)]
+  enum_type_oid: Option<u32>,
+  #[icode(default)]
+  has_non_finite_numeric: bool,
+}
+
+#[derive(icode::Encode)]
+struct ConstraintWireRef<'a> {
+  name: &'a str,
+  pg_oid: u32,
+  kind: u8,
+  conenforced: bool,
+  convalidated: bool,
+  conperiod: bool,
+  col_li: Vec<u32>,
+  #[icode(default)]
+  expr_raw: Option<&'a [u8]>,
+}
+
+#[derive(icode::Decode)]
+struct ConstraintWireDec {
+  name: String,
+  pg_oid: u32,
+  kind: u8,
+  conenforced: bool,
+  convalidated: bool,
+  conperiod: bool,
+  col_li: Vec<u32>,
+  #[icode(default)]
+  expr_raw: Option<Vec<u8>>,
+}
+
+#[derive(icode::Encode)]
+struct ForeignKeyWireRef<'a> {
+  name: &'a str,
+  pg_oid: u32,
+  ref_schema_id: u64,
+  ref_table_id: u64,
+  col_li: Vec<u32>,
+  ref_col_li: Vec<u32>,
+  on_delete: u8,
+  on_update: u8,
+  match_type: u8,
+  deferrable: bool,
+  #[icode(default)]
+  initially_deferred: bool,
+}
+
+#[derive(icode::Decode)]
+struct ForeignKeyWireDec {
+  name: String,
+  pg_oid: u32,
+  ref_schema_id: u64,
+  ref_table_id: u64,
+  col_li: Vec<u32>,
+  ref_col_li: Vec<u32>,
+  on_delete: u8,
+  on_update: u8,
+  match_type: u8,
+  deferrable: bool,
+  #[icode(default)]
+  initially_deferred: bool,
+}
+
+#[derive(icode::Encode)]
+struct IndexKeyAttrWireRef<'a> {
+  collation: &'a str,
+  opclass: &'a str,
+}
+
+#[derive(icode::Decode)]
+struct IndexKeyAttrWireDec {
+  collation: String,
+  opclass: String,
+}
+
+#[derive(icode::Encode)]
+struct IndexWireRef<'a> {
+  index_id: u64,
+  name: &'a str,
+  pg_oid: u32,
+  key_col_li: Vec<u32>,
+  key_attr_li: Vec<IndexKeyAttrWireRef<'a>>,
+  include_col_li: Vec<u32>,
+  unique: bool,
+  nulls_not_distinct: bool,
+  expr_raw: Option<&'a [u8]>,
+  pred_raw: Option<&'a [u8]>,
+  state: u8,
+  kind_tag: u8,
+  #[icode(default)]
+  kind_raw: &'a [u8],
+}
+
+#[derive(icode::Decode)]
+struct IndexWireDec {
+  index_id: u64,
+  name: String,
+  pg_oid: u32,
+  key_col_li: Vec<u32>,
+  key_attr_li: Vec<IndexKeyAttrWireDec>,
+  include_col_li: Vec<u32>,
+  unique: bool,
+  nulls_not_distinct: bool,
+  expr_raw: Option<Vec<u8>>,
+  pred_raw: Option<Vec<u8>>,
+  state: u8,
+  kind_tag: u8,
+  #[icode(default)]
+  kind_raw: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default, icode::Encode, icode::Decode)]
+struct TierPolicyWire {
+  tier: u8,
+  write_policy: u8,
+  cold_after_sec: u64,
+  cold_watermark_ts: u64,
+  #[icode(default)]
+  cold_epoch: u64,
+}
+
+#[derive(icode::Encode)]
+enum TableExtWireRef<'a> {
+  Pg {
+    reloption_raw: &'a [u8],
+    toast_rel_id: u32,
+  },
+  MariaDb {
+    engine: &'a str,
+    row_format: u8,
+    charset: &'a str,
+    collate: &'a str,
+  },
+  Oracle {
+    tablespace: &'a str,
+    pdb_id: u64,
+    compress: bool,
+    parallel_degree: u16,
+  },
+  Partition {
+    strategy: u8,
+    hash_modulus: u32,
+    key_col_li: Vec<u32>,
+    tree_raw: &'a [u8],
+    schema_epoch: u64,
+  },
+}
+
+#[derive(icode::Decode)]
+enum TableExtWireDec {
+  Pg {
+    reloption_raw: Vec<u8>,
+    toast_rel_id: u32,
+  },
+  MariaDb {
+    engine: String,
+    row_format: u8,
+    charset: String,
+    collate: String,
+  },
+  Oracle {
+    tablespace: String,
+    pdb_id: u64,
+    compress: bool,
+    parallel_degree: u16,
+  },
+  Partition {
+    strategy: u8,
+    hash_modulus: u32,
+    key_col_li: Vec<u32>,
+    tree_raw: Vec<u8>,
+    schema_epoch: u64,
+  },
+}
+
+#[derive(icode::Encode)]
+struct TableWireRef<'a> {
+  org_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  table_id: u64,
+  name: &'a str,
+  pg_oid: u32,
+  phys_table_id: i64,
+  temporary: bool,
+  unlogged: bool,
+  replica_identity: u8,
+  replica_identity_index_id: Option<u64>,
+  relallfrozen: i64,
+  identity_col: Option<u32>,
+  column_li: Vec<ColumnWireRef<'a>>,
+  constraint_li: Vec<ConstraintWireRef<'a>>,
+  foreign_key_li: Vec<ForeignKeyWireRef<'a>>,
+  index_li: Vec<IndexWireRef<'a>>,
+  tier_policy: TierPolicyWire,
+  #[icode(default)]
+  rls: bool,
+  #[icode(default)]
+  force_rls: bool,
+  #[icode(default)]
+  owner: u64,
+  #[icode(default)]
+  ext_li: Vec<TableExtWireRef<'a>>,
+}
+
+#[derive(icode::Decode)]
+struct TableWireDec {
+  org_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  table_id: u64,
+  name: String,
+  pg_oid: u32,
+  phys_table_id: i64,
+  temporary: bool,
+  unlogged: bool,
+  replica_identity: u8,
+  replica_identity_index_id: Option<u64>,
+  relallfrozen: i64,
+  identity_col: Option<u32>,
+  column_li: Vec<ColumnWireDec>,
+  constraint_li: Vec<ConstraintWireDec>,
+  foreign_key_li: Vec<ForeignKeyWireDec>,
+  index_li: Vec<IndexWireDec>,
+  tier_policy: TierPolicyWire,
+  #[icode(default)]
+  rls: bool,
+  #[icode(default)]
+  force_rls: bool,
+  #[icode(default)]
+  owner: u64,
+  #[icode(default)]
+  ext_li: Vec<TableExtWireDec>,
+}
+
+fn column_to_wire(column: &ColumnMeta) -> Result<ColumnWireRef<'_>> {
+  let default_val = column
+    .default_val
+    .as_ref()
+    .map(datum_to_bytes)
+    .transpose()?;
+  let missing_val = column
+    .missing_val
+    .as_ref()
+    .map(datum_to_bytes)
+    .transpose()?;
+  Ok(ColumnWireRef {
+    col_id: column.col_id.get(),
+    name: column.name.as_str(),
+    pg_type: column.pg_type.type_id(),
+    elem_type: column.elem_type.map(SqlType::type_id),
+    typmod: column.typmod,
+    not_null: column.not_null,
+    default_val,
+    missing_val,
+    attgenerated: column.attgenerated as u8,
+    dropped: column.dropped,
+    state: column.state.as_u8(),
+    enum_type_oid: column.enum_type_oid,
+    has_non_finite_numeric: column.has_non_finite_numeric,
+  })
+}
+
+fn column_from_wire(w: ColumnWireDec) -> Result<ColumnMeta> {
+  let pg_type = SqlType::from_type_id(w.pg_type).ok_or(Error::CorruptValue)?;
+  let elem_type = match w.elem_type {
+    Some(id) => Some(SqlType::from_type_id(id).ok_or(Error::CorruptValue)?),
+    None => None,
+  };
+  let default_val = w.default_val.as_deref().map(datum_from_bytes).transpose()?;
+  let missing_val = w.missing_val.as_deref().map(datum_from_bytes).transpose()?;
+  let attgenerated = GeneratedKind::from_repr(w.attgenerated).ok_or(Error::CorruptValue)?;
+  let state = SchemaState::from_repr(w.state).ok_or(Error::CorruptValue)?;
+  Ok(ColumnMeta {
+    col_id: ColId::new(w.col_id),
+    name: LocalHipStr::from(w.name),
+    pg_type,
+    elem_type,
+    typmod: w.typmod,
+    not_null: w.not_null,
+    default_val,
+    missing_val,
+    attgenerated,
+    dropped: w.dropped,
+    enum_type_oid: w.enum_type_oid,
+    state,
+    has_non_finite_numeric: w.has_non_finite_numeric,
+  })
+}
+
+fn index_to_wire(index: &IndexMeta) -> IndexWireRef<'_> {
+  IndexWireRef {
+    index_id: index.index_id.get(),
+    name: index.name.as_str(),
+    pg_oid: index.pg_oid,
+    key_col_li: index.key_col_li.iter().map(|c| c.get()).collect(),
+    key_attr_li: index
+      .key_attr_li
+      .iter()
+      .map(|a| IndexKeyAttrWireRef {
+        collation: a.collation.as_str(),
+        opclass: a.opclass.as_str(),
+      })
+      .collect(),
+    include_col_li: index.include_col_li.iter().map(|c| c.get()).collect(),
+    unique: index.unique,
+    nulls_not_distinct: index.nulls_not_distinct,
+    expr_raw: index.expr_raw.as_deref(),
+    pred_raw: index.pred_raw.as_deref(),
+    state: index.state.as_u8(),
+    kind_tag: index.kind.tag(),
+    kind_raw: index.kind.raw(),
+  }
+}
+
+fn index_from_wire(w: IndexWireDec) -> Result<IndexMeta> {
+  let state = IndexState::from_repr(w.state).ok_or(Error::CorruptValue)?;
+  let kind = IndexKind::from_tag_raw(w.kind_tag, w.kind_raw)?;
+  Ok(IndexMeta {
+    index_id: IndexId::new(w.index_id),
+    name: LocalHipStr::from(w.name),
+    pg_oid: w.pg_oid,
+    key_col_li: w.key_col_li.into_iter().map(ColId::new).collect(),
+    key_attr_li: w
+      .key_attr_li
+      .into_iter()
+      .map(|a| IndexKeyAttr {
+        collation: LocalHipStr::from(a.collation),
+        opclass: LocalHipStr::from(a.opclass),
+      })
+      .collect(),
+    include_col_li: w.include_col_li.into_iter().map(ColId::new).collect(),
+    unique: w.unique,
+    nulls_not_distinct: w.nulls_not_distinct,
+    expr_raw: w.expr_raw,
+    pred_raw: w.pred_raw,
+    state,
+    kind,
+  })
+}
+
+fn constraint_to_wire(c: &ConstraintMeta) -> ConstraintWireRef<'_> {
+  ConstraintWireRef {
+    name: c.name.as_str(),
+    pg_oid: c.pg_oid.get(),
+    kind: c.kind as u8,
+    conenforced: c.conenforced,
+    convalidated: c.convalidated,
+    conperiod: c.conperiod,
+    col_li: c.col_li.iter().map(|col| col.get()).collect(),
+    expr_raw: c.expr_raw.as_deref(),
+  }
+}
+
+fn constraint_from_wire(w: ConstraintWireDec) -> Result<ConstraintMeta> {
+  let pg_oid = NonZeroU32::new(w.pg_oid).ok_or(Error::CorruptValue)?;
+  let kind = ConstraintKind::from_repr(w.kind).ok_or(Error::CorruptValue)?;
+  Ok(ConstraintMeta {
+    name: LocalHipStr::from(w.name),
+    pg_oid,
+    kind,
+    conenforced: w.conenforced,
+    convalidated: w.convalidated,
+    conperiod: w.conperiod,
+    col_li: w.col_li.into_iter().map(ColId::new).collect(),
+    expr_raw: w.expr_raw,
+  })
+}
+
+fn foreign_key_to_wire(f: &ForeignKeyMeta) -> ForeignKeyWireRef<'_> {
+  ForeignKeyWireRef {
+    name: f.name.as_str(),
+    pg_oid: f.pg_oid,
+    ref_schema_id: f.ref_schema_id.get(),
+    ref_table_id: f.ref_table_id.get(),
+    col_li: f.col_li.iter().map(|c| c.get()).collect(),
+    ref_col_li: f.ref_col_li.iter().map(|c| c.get()).collect(),
+    on_delete: f.on_delete as u8,
+    on_update: f.on_update as u8,
+    match_type: f.match_type as u8,
+    deferrable: f.deferrable,
+    initially_deferred: f.initially_deferred,
+  }
+}
+
+fn foreign_key_from_wire(w: ForeignKeyWireDec) -> Result<ForeignKeyMeta> {
+  let on_delete = FkAction::from_repr(w.on_delete).ok_or(Error::CorruptValue)?;
+  let on_update = FkAction::from_repr(w.on_update).ok_or(Error::CorruptValue)?;
+  let match_type = FkMatch::from_repr(w.match_type).ok_or(Error::CorruptValue)?;
+  Ok(ForeignKeyMeta {
+    name: LocalHipStr::from(w.name),
+    pg_oid: w.pg_oid,
+    ref_schema_id: SchemaId::new(w.ref_schema_id),
+    ref_table_id: TableId::new(w.ref_table_id),
+    col_li: w.col_li.into_iter().map(ColId::new).collect(),
+    ref_col_li: w.ref_col_li.into_iter().map(ColId::new).collect(),
+    on_delete,
+    on_update,
+    match_type,
+    deferrable: w.deferrable,
+    initially_deferred: w.initially_deferred,
+  })
+}
+
+fn tier_to_wire(policy: TierPolicy) -> TierPolicyWire {
+  TierPolicyWire {
+    tier: policy.tier.as_u8(),
+    write_policy: policy.write_policy.as_u8(),
+    cold_after_sec: policy.cold_after_sec,
+    cold_watermark_ts: policy.cold_watermark_ts.get(),
+    cold_epoch: policy.cold_epoch.get(),
+  }
+}
+
+fn tier_from_wire(w: TierPolicyWire) -> Result<TierPolicy> {
+  let tier = StorageTier::from_u8(w.tier).ok_or(Error::CorruptValue)?;
+  let write_policy = TierWritePolicy::from_u8(w.write_policy).ok_or(Error::CorruptValue)?;
+  Ok(TierPolicy {
+    tier,
+    write_policy,
+    cold_after_sec: w.cold_after_sec,
+    cold_watermark_ts: Tso::new(w.cold_watermark_ts),
+    cold_epoch: StorageEpoch::new(w.cold_epoch),
+  })
+}
+
+fn ext_to_wire(ext: &TableExt) -> Option<TableExtWireRef<'_>> {
+  match ext {
+    TableExt::Pg(pg) => Some(TableExtWireRef::Pg {
+      reloption_raw: &pg.reloption_raw,
+      toast_rel_id: pg.toast_rel_id,
+    }),
+    TableExt::MariaDb(mdb) => Some(TableExtWireRef::MariaDb {
+      engine: mdb.engine.as_str(),
+      row_format: mdb.row_format,
+      charset: mdb.charset.as_str(),
+      collate: mdb.collate.as_str(),
+    }),
+    TableExt::Oracle(ora) => Some(TableExtWireRef::Oracle {
+      tablespace: ora.tablespace.as_str(),
+      pdb_id: ora.pdb_id,
+      compress: ora.compress,
+      parallel_degree: ora.parallel_degree,
+    }),
+    // Enum bindings are self-contained directly inside `ColumnMeta`.
+    TableExt::EnumOid(_) => None,
+    TableExt::Partition(part) => Some(TableExtWireRef::Partition {
+      strategy: part.strategy,
+      hash_modulus: part.hash_modulus,
+      key_col_li: part.key_col_li.iter().map(|c| c.get()).collect(),
+      tree_raw: &part.tree_raw,
+      schema_epoch: part.schema_epoch,
+    }),
+  }
+}
+
+fn ext_from_wire(w: TableExtWireDec) -> TableExt {
+  match w {
+    TableExtWireDec::Pg {
+      reloption_raw,
+      toast_rel_id,
+    } => TableExt::Pg(PgTableExt {
+      reloption_raw,
+      toast_rel_id,
+    }),
+    TableExtWireDec::MariaDb {
+      engine,
+      row_format,
+      charset,
+      collate,
+    } => TableExt::MariaDb(MariaDbTableExt {
+      engine: LocalHipStr::from(engine),
+      row_format,
+      charset: LocalHipStr::from(charset),
+      collate: LocalHipStr::from(collate),
+    }),
+    TableExtWireDec::Oracle {
+      tablespace,
+      pdb_id,
+      compress,
+      parallel_degree,
+    } => TableExt::Oracle(OracleTableExt {
+      tablespace: LocalHipStr::from(tablespace),
+      pdb_id,
+      compress,
+      parallel_degree,
+    }),
+    TableExtWireDec::Partition {
+      strategy,
+      hash_modulus,
+      key_col_li,
+      tree_raw,
+      schema_epoch,
+    } => TableExt::Partition(PartitionMeta {
+      strategy,
+      hash_modulus,
+      key_col_li: key_col_li.into_iter().map(ColId::new).collect(),
+      tree_raw,
+      schema_epoch,
+    }),
+  }
+}
 
 /// Encodes one table descriptor with no dialect extension.
 pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<Vec<u8>> {
@@ -29,12 +554,6 @@ pub(crate) fn encode_table_meta_with_ext(
   encode_table_body(meta, catalog_epoch, ext_li)
 }
 
-/// Encodes the canonical fixed body plus the optional TLV trailer.
-///
-/// The [`ObjHeader`] prefix stays first so the CDC path decodes the published
-/// version and epoch without materializing the body. The rest of the value is
-/// one envelope whose critical body item carries the fixed descriptor and
-/// whose optional items carry the dialect extensions.
 fn encode_table_body(
   meta: &TableMeta,
   catalog_epoch: u64,
@@ -45,271 +564,49 @@ fn encode_table_body(
     catalog_epoch,
   }
   .encode();
-  let mut w = wire::Writer::with_capacity(256);
-  w.u64(meta.org_id.get());
-  w.u64(meta.db_id.get());
-  w.u64(meta.schema_id.get());
-  w.u64(meta.table_id.get());
-  w.text(meta.name.as_str())?;
-  w.u32(meta.pg_oid);
-  w.i64(meta.phys_table_id);
-  w.u8(u8::from(meta.temporary));
-  w.u8(u8::from(meta.unlogged));
-  w.u8(meta.replica_identity as u8);
-  match meta.replica_identity_index_id {
-    Some(index_id) => {
-      w.u8(1);
-      w.u64(index_id.get());
-    }
-    None => w.u8(0),
-  }
-  w.i64(meta.relallfrozen);
-  match meta.identity_col {
-    Some(col_id) => {
-      w.u8(1);
-      w.u32(col_id.get());
-    }
-    None => w.u8(0),
-  }
-  w.u32(u32::try_from(meta.column_li.len()).map_err(|_| Error::CorruptValue)?);
+  let mut column_li = Vec::with_capacity(meta.column_li.len());
   for column in &meta.column_li {
-    encode_column(&mut w, column)?;
+    column_li.push(column_to_wire(column)?);
   }
-  w.u32(u32::try_from(meta.constraint_li.len()).map_err(|_| Error::CorruptValue)?);
-  for constraint in &meta.constraint_li {
-    encode_constraint(&mut w, constraint)?;
-  }
-  w.u32(u32::try_from(meta.foreign_key_li.len()).map_err(|_| Error::CorruptValue)?);
-  for foreign in &meta.foreign_key_li {
-    encode_foreign_key(&mut w, foreign)?;
-  }
-  w.u32(u32::try_from(meta.index_li.len()).map_err(|_| Error::CorruptValue)?);
-  for index in &meta.index_li {
-    encode_index(&mut w, index)?;
-  }
-  encode_tier(&mut w, meta.tier_policy);
-  w.u8(u8::from(meta.rls));
-  w.u8(u8::from(meta.force_rls));
-  w.u64(meta.owner.get());
-  let mut envelope = EnvelopeWriter::new(FORMAT, 0);
-  envelope.tlv(tlv_critical(TAG_VALUE_BODY), &w.buf)?;
-  encode_table_ext_li(&mut envelope, ext_li, meta)?;
-  let sealed = envelope.finish()?;
-  let mut out = Vec::with_capacity(OBJ_HEADER_LEN + sealed.len());
+  let wire = TableWireRef {
+    org_id: meta.org_id.get(),
+    db_id: meta.db_id.get(),
+    schema_id: meta.schema_id.get(),
+    table_id: meta.table_id.get(),
+    name: meta.name.as_str(),
+    pg_oid: meta.pg_oid,
+    phys_table_id: meta.phys_table_id,
+    temporary: meta.temporary,
+    unlogged: meta.unlogged,
+    replica_identity: meta.replica_identity as u8,
+    replica_identity_index_id: meta.replica_identity_index_id.map(IndexId::get),
+    relallfrozen: meta.relallfrozen,
+    identity_col: meta.identity_col.map(ColId::get),
+    column_li,
+    constraint_li: meta.constraint_li.iter().map(constraint_to_wire).collect(),
+    foreign_key_li: meta
+      .foreign_key_li
+      .iter()
+      .map(foreign_key_to_wire)
+      .collect(),
+    index_li: meta.index_li.iter().map(index_to_wire).collect(),
+    tier_policy: tier_to_wire(meta.tier_policy),
+    rls: meta.rls,
+    force_rls: meta.force_rls,
+    owner: meta.owner.get(),
+    ext_li: ext_li.ext_li.iter().filter_map(ext_to_wire).collect(),
+  };
+  let body = icode::encode(&wire);
+  let mut out = Vec::with_capacity(OBJ_HEADER_LEN + body.len());
   out.extend_from_slice(&header);
-  out.extend_from_slice(&sealed);
+  out.extend_from_slice(&body);
   Ok(out)
 }
 
-/// Appends every optional dialect extension as one TLV item, letting the
-/// shared envelope carry its own length.
-fn encode_table_ext_li(
-  envelope: &mut EnvelopeWriter,
-  ext_li: &TableExtList,
-  meta: &TableMeta,
-) -> Result<()> {
-  for ext in &ext_li.ext_li {
-    // The enum binding is always re-derived from the column descriptors, so a
-    // stale copy in the caller's list is never written twice.
-    if !matches!(ext, TableExt::EnumOid(_)) {
-      encode_one_ext(envelope, ext)?;
-    }
-  }
-  if meta.column_li.iter().any(|col| col.enum_type_oid.is_some()) {
-    encode_enum_oid_li(envelope, meta)?;
-  }
-  if meta.column_li.iter().any(|col| col.has_non_finite_numeric) {
-    encode_non_finite_numeric_li(envelope, meta)?;
-  }
-  Ok(())
-}
-
-/// Appends the `has_non_finite_numeric` column list when any column is marked.
-fn encode_non_finite_numeric_li(envelope: &mut EnvelopeWriter, meta: &TableMeta) -> Result<()> {
-  let mut payload = wire::Writer::with_capacity(8);
-  let cnt = meta
-    .column_li
-    .iter()
-    .filter(|col| col.has_non_finite_numeric)
-    .count();
-  payload.u32(u32::try_from(cnt).map_err(|_| Error::CorruptValue)?);
-  for col in &meta.column_li {
-    if col.has_non_finite_numeric {
-      payload.u32(col.col_id.get());
-    }
-  }
-  envelope.tlv(TAG_NON_FINITE_NUMERIC_EXT, &payload.buf)?;
-  Ok(())
-}
-
-/// Appends the enum binding record straight from the column descriptors.
-///
-/// Writing the list inline avoids building a temporary [`EnumOidExt`] (and its
-/// heap buffer) on every table encode.
-fn encode_enum_oid_li(envelope: &mut EnvelopeWriter, meta: &TableMeta) -> Result<()> {
-  let mut payload = wire::Writer::with_capacity(8);
-  let cnt = meta
-    .column_li
-    .iter()
-    .filter(|col| col.enum_type_oid.is_some())
-    .count();
-  payload.u32(u32::try_from(cnt).map_err(|_| Error::CorruptValue)?);
-  for col in &meta.column_li {
-    if let Some(oid) = col.enum_type_oid {
-      payload.u32(col.col_id.get());
-      payload.u32(oid);
-    }
-  }
-  envelope.tlv(TAG_ENUM_OID_EXT, &payload.buf)?;
-  Ok(())
-}
-
-/// Appends one dialect extension record through the envelope.
-fn encode_one_ext(envelope: &mut EnvelopeWriter, ext: &TableExt) -> Result<()> {
-  let tag = match ext {
-    TableExt::Pg(_) => TAG_PG_TABLE_EXT,
-    TableExt::MariaDb(_) => TAG_MARIADB_TABLE_EXT,
-    TableExt::Oracle(_) => TAG_ORACLE_TABLE_EXT,
-    TableExt::EnumOid(_) => TAG_ENUM_OID_EXT,
-    TableExt::Partition(_) => TAG_PARTITION_EXT,
-  };
-  let mut w = wire::Writer::with_capacity(32);
-  match ext {
-    TableExt::Pg(pg) => {
-      w.raw(&pg.reloption_raw)?;
-      w.u32(pg.toast_rel_id);
-    }
-    TableExt::MariaDb(mdb) => {
-      w.text(mdb.engine.as_str())?;
-      w.u8(mdb.row_format);
-      w.text(mdb.charset.as_str())?;
-      w.text(mdb.collate.as_str())?;
-    }
-    TableExt::Oracle(oracle) => {
-      w.text(oracle.tablespace.as_str())?;
-      w.u64(oracle.pdb_id);
-      w.u8(u8::from(oracle.compress));
-      w.u16(oracle.parallel_degree);
-    }
-    TableExt::EnumOid(enum_ext) => {
-      w.u32(u32::try_from(enum_ext.entry_li.len()).map_err(|_| Error::CorruptValue)?);
-      for (col_id, oid) in &enum_ext.entry_li {
-        w.u32(col_id.get());
-        w.u32(*oid);
-      }
-    }
-    TableExt::Partition(part) => {
-      w.u8(part.strategy);
-      w.u32(part.hash_modulus);
-      w.u32(u32::try_from(part.key_col_li.len()).map_err(|_| Error::CorruptValue)?);
-      for col_id in &part.key_col_li {
-        w.u32(col_id.get());
-      }
-      w.u8(1);
-      w.raw(part.tree_raw.as_slice())?;
-      w.u64(part.schema_epoch);
-    }
-  }
-  envelope.tlv(tag, &w.buf)?;
-  Ok(())
-}
-
-/// Decodes one dialect extension payload.
-fn decode_one_ext(tag: u16, payload: &[u8]) -> Result<TableExt> {
-  let mut payload = wire::Reader::new(payload);
-  let ext = match tag {
-    TAG_PG_TABLE_EXT => {
-      let reloption_raw = payload.raw()?.to_vec();
-      let toast_rel_id = payload.u32()?;
-      TableExt::Pg(PgTableExt {
-        reloption_raw,
-        toast_rel_id,
-      })
-    }
-    TAG_MARIADB_TABLE_EXT => TableExt::MariaDb(MariaDbTableExt {
-      engine: payload.text()?,
-      row_format: payload.u8()?,
-      charset: payload.text()?,
-      collate: payload.text()?,
-    }),
-    TAG_ORACLE_TABLE_EXT => TableExt::Oracle(OracleTableExt {
-      tablespace: payload.text()?,
-      pdb_id: payload.u64()?,
-      compress: read_bool(&mut payload)?,
-      parallel_degree: payload.u16()?,
-    }),
-    TAG_ENUM_OID_EXT => {
-      let entry_n = bounded_len(payload.u32()?, payload.remaining(), ENUM_ENTRY_WIRE)?;
-      let mut entry_li = Vec::with_capacity(entry_n);
-      for _ in 0..entry_n {
-        entry_li.push((ColId::new(payload.u32()?), payload.u32()?));
-      }
-      TableExt::EnumOid(EnumOidExt { entry_li })
-    }
-    TAG_PARTITION_EXT => {
-      let strategy = payload.u8()?;
-      let hash_modulus = payload.u32()?;
-      let key_n = bounded_len(payload.u32()?, payload.remaining(), COL_ID_WIRE)?;
-      let mut key_col_li = Vec::with_capacity(key_n);
-      for _ in 0..key_n {
-        key_col_li.push(ColId::new(payload.u32()?));
-      }
-      let has_tree = read_bool(&mut payload)?;
-      let tree_raw = if has_tree {
-        payload.raw()?.to_vec()
-      } else {
-        Vec::new()
-      };
-      let schema_epoch = payload.u64()?;
-      TableExt::Partition(PartitionMeta {
-        strategy,
-        hash_modulus,
-        key_col_li,
-        tree_raw,
-        schema_epoch,
-      })
-    }
-    _ => return Err(Error::CorruptValue),
-  };
-  if !payload.is_empty() {
-    return Err(Error::CorruptValue);
-  }
-  Ok(ext)
-}
-
-/// Appends the 26-byte tier trailer.
-fn encode_tier(w: &mut wire::Writer, policy: TierPolicy) {
-  w.u8(policy.tier.as_u8());
-  w.u8(policy.write_policy.as_u8());
-  w.u64(policy.cold_after_sec);
-  w.u64(policy.cold_watermark_ts.get());
-  w.u64(policy.cold_epoch.get());
-}
-
-/// Decodes the 26-byte tier trailer.
-fn decode_tier(r: &mut wire::Reader<'_>) -> Result<TierPolicy> {
-  let tier = StorageTier::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
-  let write_policy = TierWritePolicy::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
-  Ok(TierPolicy {
-    tier,
-    write_policy,
-    cold_after_sec: r.u64()?,
-    cold_watermark_ts: Tso::new(r.u64()?),
-    cold_epoch: StorageEpoch::new(r.u64()?),
-  })
-}
-
-/// Decodes only the object header and returns the published table version.
-///
-/// Reading a version never needs the column, constraint, index or extension
-/// payloads, so a fence check avoids materializing the whole descriptor. The
-/// envelope version is still validated: a value written by a different format
-/// must fail here instead of reaching a full decode.
+/// Decodes only the 16-byte `ObjHeader` and returns the published table version.
 pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
   let header = ObjHeader::decode(raw)?;
-  // The envelope version is the first byte after the object header, so a
-  // version probe never parses the descriptor body.
-  if raw.get(OBJ_HEADER_LEN).copied() != Some(FORMAT) {
+  if raw.len() <= OBJ_HEADER_LEN {
     return Err(Error::CorruptValue);
   }
   Ok(header.table_version)
@@ -326,369 +623,92 @@ pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtLi
   Ok((meta, ext_li))
 }
 
-/// Decodes one table descriptor, its dialect extensions and the catalog epoch
-/// it was published under in a single pass.
+/// Decodes one table descriptor, its dialect extensions, and the catalog epoch in one pass.
 pub(crate) fn decode_table_meta_ext_epoch(raw: &[u8]) -> Result<(TableMeta, TableExtList, u64)> {
   let (header, meta, ext_li) = decode_table_meta_inner(raw)?;
   Ok((meta, ext_li, header.catalog_epoch))
 }
 
-/// Decodes the fixed body plus the optional TLV trailer.
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
-  let mut envelope = EnvelopeReader::parse(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?)?;
-  envelope.expect_ver(FORMAT)?;
-  let mut body = None;
-  let mut ext_li = Vec::new();
-  let mut non_finite_col_li = Vec::new();
-  while let Some(item) = envelope.next_tlv(&TABLE_TLV_LI)? {
-    match item.id() {
-      TAG_VALUE_BODY if body.replace(item.payload()).is_none() => {}
-      TAG_VALUE_BODY => return Err(Error::CorruptValue),
-      TAG_NON_FINITE_NUMERIC_EXT => {
-        let mut payload = wire::Reader::new(item.payload());
-        let cnt = bounded_len(payload.u32()?, payload.remaining(), COL_ID_WIRE)?;
-        for _ in 0..cnt {
-          non_finite_col_li.push(ColId::new(payload.u32()?));
-        }
-        if !payload.is_empty() {
-          return Err(Error::CorruptValue);
-        }
-      }
-      tag => ext_li.push(decode_one_ext(tag, item.payload())?),
-    }
+  let body_raw = raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?;
+  let w: TableWireDec = decode_icode(body_raw)?;
+  let replica_identity =
+    ReplicaIdentity::from_repr(w.replica_identity).ok_or(Error::CorruptValue)?;
+  let mut column_li = Vec::with_capacity(w.column_li.len());
+  for col in w.column_li {
+    column_li.push(column_from_wire(col)?);
   }
-  let mut r = wire::Reader::new(body.ok_or(Error::CorruptValue)?);
-  let org_id = OrgId::new(r.u64()?);
-  let db_id = DatabaseId::new(r.u64()?);
-  let schema_id = SchemaId::new(r.u64()?);
-  let table_id = TableId::new(r.u64()?);
-  let name = r.text()?;
-  let pg_oid = r.u32()?;
-  let phys_table_id = r.i64()?;
-  let temporary = read_bool(&mut r)?;
-  let unlogged = read_bool(&mut r)?;
-  let replica_identity = ReplicaIdentity::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let replica_identity_index_id = match r.u8()? {
-    0 => None,
-    1 => Some(IndexId::new(r.u64()?)),
-    _ => return Err(Error::CorruptValue),
+  let mut constraint_li = Vec::with_capacity(w.constraint_li.len());
+  for c in w.constraint_li {
+    constraint_li.push(constraint_from_wire(c)?);
+  }
+  let mut foreign_key_li = Vec::with_capacity(w.foreign_key_li.len());
+  for fk in w.foreign_key_li {
+    foreign_key_li.push(foreign_key_from_wire(fk)?);
+  }
+  let mut index_li = Vec::with_capacity(w.index_li.len());
+  for idx in w.index_li {
+    index_li.push(index_from_wire(idx)?);
+  }
+  let tier_policy = tier_from_wire(w.tier_policy)?;
+  let ext_li = TableExtList {
+    ext_li: w.ext_li.into_iter().map(ext_from_wire).collect(),
   };
-  let relallfrozen = r.i64()?;
-  let identity_col = match r.u8()? {
-    0 => None,
-    1 => Some(ColId::new(r.u32()?)),
-    _ => return Err(Error::CorruptValue),
-  };
-  let column_n = bounded_len(r.u32()?, r.remaining(), COLUMN_MIN_WIRE)?;
-  let mut column_li = Vec::with_capacity(column_n);
-  for _ in 0..column_n {
-    column_li.push(decode_column(&mut r)?);
-  }
-  let constraint_n = bounded_len(r.u32()?, r.remaining(), CONSTRAINT_MIN_WIRE)?;
-  let mut constraint_li = Vec::with_capacity(constraint_n);
-  for _ in 0..constraint_n {
-    constraint_li.push(decode_constraint(&mut r)?);
-  }
-  let foreign_n = bounded_len(r.u32()?, r.remaining(), FOREIGN_KEY_MIN_WIRE)?;
-  let mut foreign_key_li = Vec::with_capacity(foreign_n);
-  for _ in 0..foreign_n {
-    foreign_key_li.push(decode_foreign_key(&mut r)?);
-  }
-  let index_n = bounded_len(r.u32()?, r.remaining(), INDEX_MIN_WIRE)?;
-  let mut index_li = Vec::with_capacity(index_n);
-  for _ in 0..index_n {
-    index_li.push(decode_index(&mut r)?);
-  }
-  if r.remaining() < TIER_TRAILER_LEN {
-    return Err(Error::CorruptValue);
-  }
-  let tier_policy = decode_tier(&mut r)?;
-  let rls = read_bool(&mut r)?;
-  let force_rls = read_bool(&mut r)?;
-  let owner = RoleId::new(r.u64()?);
-  if !r.is_empty() {
-    return Err(Error::CorruptValue);
-  }
-  let ext_li = TableExtList { ext_li };
-  if let Some(enum_ext) = ext_li.enum_oid() {
-    for (col_id, oid) in &enum_ext.entry_li {
-      if let Some(column) = column_li.iter_mut().find(|column| column.col_id == *col_id) {
-        column.enum_type_oid = Some(*oid);
-      }
-    }
-  }
-  for col_id in non_finite_col_li {
-    if let Some(column) = column_li.iter_mut().find(|column| column.col_id == col_id) {
-      column.has_non_finite_numeric = true;
-    }
-  }
   let meta = TableMeta {
-    org_id,
-    db_id,
-    schema_id,
-    table_id,
-    name,
-    pg_oid,
-    phys_table_id,
-    temporary,
-    unlogged,
+    org_id: OrgId::new(w.org_id),
+    db_id: DatabaseId::new(w.db_id),
+    schema_id: SchemaId::new(w.schema_id),
+    table_id: TableId::new(w.table_id),
+    name: LocalHipStr::from(w.name),
+    pg_oid: w.pg_oid,
+    phys_table_id: w.phys_table_id,
+    temporary: w.temporary,
+    unlogged: w.unlogged,
     replica_identity,
-    replica_identity_index_id,
-    relallfrozen,
+    replica_identity_index_id: w.replica_identity_index_id.map(IndexId::new),
+    relallfrozen: w.relallfrozen,
     table_version: header.table_version,
-    identity_col,
+    identity_col: w.identity_col.map(ColId::new),
     column_li,
     constraint_li,
     foreign_key_li,
     index_li,
     tier_policy,
-    rls,
-    force_rls,
-    owner,
+    rls: w.rls,
+    force_rls: w.force_rls,
+    owner: RoleId::new(w.owner),
   };
   let _ = meta.handle_layout()?;
   Ok((header, meta, ext_li))
 }
 
+/// Encodes one column descriptor into `w` using `icode`.
 pub fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
-  w.u32(column.col_id.get());
-  w.text(column.name.as_str())?;
-  w.u32(column.pg_type.type_id());
-  match column.elem_type {
-    Some(elem) => {
-      w.u8(1);
-      w.u32(elem.type_id());
-    }
-    None => w.u8(0),
-  }
-  w.i32(column.typmod);
-  w.u8(u8::from(column.not_null));
-  match &column.default_val {
-    Some(value) => {
-      w.u8(1);
-      encode_datum(w, value)?;
-    }
-    None => w.u8(0),
-  }
-  match &column.missing_val {
-    Some(value) => {
-      w.u8(1);
-      encode_datum(w, value)?;
-    }
-    None => w.u8(0),
-  }
-  w.u8(column.attgenerated as u8);
-  w.u8(u8::from(column.dropped));
-  w.u8(column.state.as_u8());
+  let wire = column_to_wire(column)?;
+  w.buf.extend_from_slice(&icode::encode(&wire));
   Ok(())
 }
 
+/// Decodes one column descriptor from `r` using `icode`.
 pub fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
-  let col_id = ColId::new(r.u32()?);
-  let name = r.text()?;
-  let pg_type = SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?;
-  let elem_type = match r.u8()? {
-    0 => None,
-    1 => Some(SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?),
-    _ => return Err(Error::CorruptValue),
-  };
-  let typmod = r.i32()?;
-  let not_null = read_bool(r)?;
-  let default_val = match r.u8()? {
-    0 => None,
-    1 => Some(decode_datum(r)?),
-    _ => return Err(Error::CorruptValue),
-  };
-  let missing_val = match r.u8()? {
-    0 => None,
-    1 => Some(decode_datum(r)?),
-    _ => return Err(Error::CorruptValue),
-  };
-  let attgenerated = GeneratedKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let dropped = read_bool(r)?;
-  let state = SchemaState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  Ok(ColumnMeta {
-    col_id,
-    name,
-    pg_type,
-    elem_type,
-    typmod,
-    not_null,
-    default_val,
-    missing_val,
-    attgenerated,
-    dropped,
-    enum_type_oid: None,
-    state,
-    has_non_finite_numeric: false,
-  })
+  let len = r.remaining();
+  let raw = r.take(len)?;
+  let wire: ColumnWireDec = decode_icode(raw)?;
+  column_from_wire(wire)
 }
 
-fn encode_constraint(w: &mut wire::Writer, constraint: &ConstraintMeta) -> Result<()> {
-  w.text(constraint.name.as_str())?;
-  w.u32(constraint.pg_oid.get());
-  w.u8(constraint.kind as u8);
-  w.u8(u8::from(constraint.conenforced));
-  w.u8(u8::from(constraint.convalidated));
-  w.u8(u8::from(constraint.conperiod));
-  w.u32(u32::try_from(constraint.col_li.len()).map_err(|_| Error::CorruptValue)?);
-  for column in &constraint.col_li {
-    w.u32(column.get());
-  }
-  w.opt_raw(constraint.expr_raw.as_deref())?;
-  Ok(())
-}
-
-fn decode_constraint(r: &mut wire::Reader<'_>) -> Result<ConstraintMeta> {
-  let name = r.text()?;
-  let pg_oid = NonZeroU32::new(r.u32()?).ok_or(Error::CorruptValue)?;
-  let kind = ConstraintKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let conenforced = read_bool(r)?;
-  let convalidated = read_bool(r)?;
-  let conperiod = read_bool(r)?;
-  let column_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
-  let mut col_li = Vec::with_capacity(column_n);
-  for _ in 0..column_n {
-    col_li.push(ColId::new(r.u32()?));
-  }
-  let expr_raw = r.opt_raw()?;
-  Ok(ConstraintMeta {
-    name,
-    pg_oid,
-    kind,
-    conenforced,
-    convalidated,
-    conperiod,
-    col_li,
-    expr_raw,
-  })
-}
-
-fn encode_foreign_key(w: &mut wire::Writer, foreign: &ForeignKeyMeta) -> Result<()> {
-  w.text(foreign.name.as_str())?;
-  w.u32(foreign.pg_oid);
-  w.u64(foreign.ref_schema_id.get());
-  w.u64(foreign.ref_table_id.get());
-  w.u32(u32::try_from(foreign.col_li.len()).map_err(|_| Error::CorruptValue)?);
-  for column in &foreign.col_li {
-    w.u32(column.get());
-  }
-  w.u32(u32::try_from(foreign.ref_col_li.len()).map_err(|_| Error::CorruptValue)?);
-  for column in &foreign.ref_col_li {
-    w.u32(column.get());
-  }
-  w.u8(foreign.on_delete as u8);
-  w.u8(foreign.on_update as u8);
-  w.u8(foreign.match_type as u8);
-  w.u8(u8::from(foreign.deferrable));
-  w.u8(u8::from(foreign.initially_deferred));
-  Ok(())
-}
-
-fn decode_foreign_key(r: &mut wire::Reader<'_>) -> Result<ForeignKeyMeta> {
-  let name = r.text()?;
-  let pg_oid = r.u32()?;
-  let ref_schema_id = SchemaId::new(r.u64()?);
-  let ref_table_id = TableId::new(r.u64()?);
-  let col_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
-  let mut col_li = Vec::with_capacity(col_n);
-  for _ in 0..col_n {
-    col_li.push(ColId::new(r.u32()?));
-  }
-  let ref_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
-  let mut ref_col_li = Vec::with_capacity(ref_n);
-  for _ in 0..ref_n {
-    ref_col_li.push(ColId::new(r.u32()?));
-  }
-  let on_delete = FkAction::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let on_update = FkAction::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let match_type = FkMatch::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let deferrable = read_bool(r)?;
-  let initially_deferred = read_bool(r)?;
-  Ok(ForeignKeyMeta {
-    name,
-    pg_oid,
-    ref_schema_id,
-    ref_table_id,
-    col_li,
-    ref_col_li,
-    on_delete,
-    on_update,
-    match_type,
-    deferrable,
-    initially_deferred,
-  })
-}
-
-/// Encodes one index descriptor into the shared catalog wire format.
+/// Encodes one index descriptor into `w` using `icode`.
 pub fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
-  w.u64(index.index_id.get());
-  w.text(index.name.as_str())?;
-  w.u32(index.pg_oid);
-  w.u32(u32::try_from(index.key_col_li.len()).map_err(|_| Error::CorruptValue)?);
-  for column in &index.key_col_li {
-    w.u32(column.get());
-  }
-  w.u32(u32::try_from(index.key_attr_li.len()).map_err(|_| Error::CorruptValue)?);
-  for attr in &index.key_attr_li {
-    w.text(attr.collation.as_str())?;
-    w.text(attr.opclass.as_str())?;
-  }
-  w.u32(u32::try_from(index.include_col_li.len()).map_err(|_| Error::CorruptValue)?);
-  for column in &index.include_col_li {
-    w.u32(column.get());
-  }
-  w.u8(u8::from(index.unique));
-  w.u8(u8::from(index.nulls_not_distinct));
-  w.opt_raw(index.expr_raw.as_deref())?;
-  w.opt_raw(index.pred_raw.as_deref())?;
-  w.u8(index.state.as_u8());
-  w.u8(index.kind.tag());
-  w.raw(index.kind.raw())?;
+  let wire = index_to_wire(index);
+  w.buf.extend_from_slice(&icode::encode(&wire));
   Ok(())
 }
 
-/// Decodes one index descriptor from the shared catalog wire format.
+/// Decodes one index descriptor from `r` using `icode`.
 pub fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
-  let index_id = IndexId::new(r.u64()?);
-  let name = r.text()?;
-  let pg_oid = r.u32()?;
-  let key_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
-  let mut key_col_li = Vec::with_capacity(key_n);
-  for _ in 0..key_n {
-    key_col_li.push(ColId::new(r.u32()?));
-  }
-  let attr_n = bounded_len(r.u32()?, r.remaining(), 8)?;
-  let mut key_attr_li = Vec::with_capacity(attr_n);
-  for _ in 0..attr_n {
-    let collation = r.text()?;
-    let opclass = r.text()?;
-    key_attr_li.push(IndexKeyAttr { collation, opclass });
-  }
-  let include_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
-  let mut include_col_li = Vec::with_capacity(include_n);
-  for _ in 0..include_n {
-    include_col_li.push(ColId::new(r.u32()?));
-  }
-  let unique = read_bool(r)?;
-  let nulls_not_distinct = read_bool(r)?;
-  let expr_raw = r.opt_raw()?;
-  let pred_raw = r.opt_raw()?;
-  let state = IndexState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let kind = IndexKind::from_tag_raw(r.u8()?, r.raw()?.to_vec())?;
-  Ok(IndexMeta {
-    index_id,
-    name,
-    pg_oid,
-    key_col_li,
-    key_attr_li,
-    include_col_li,
-    unique,
-    nulls_not_distinct,
-    expr_raw,
-    pred_raw,
-    state,
-    kind,
-  })
+  let len = r.remaining();
+  let raw = r.take(len)?;
+  let wire: IndexWireDec = decode_icode(raw)?;
+  index_from_wire(wire)
 }

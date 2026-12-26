@@ -3,9 +3,9 @@
 use std::cell::Cell;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamClass, StreamGetReq,
-  StreamPutInit,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, ListPageReq, MAX_INFLIGHT_CHUNKS,
+  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec,
+  StreamClass, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 
@@ -111,10 +111,14 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     "get metadata size_byte must match payload length",
   )?;
 
-  let slice = store
-    .range_read(&k1, RangeSpec { off: 4, len: 6 })
+  let read_sess = store
+    .open_read_session(&k1)
     .await
-    .map_err(|e| format!("range_read failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("open_read_session failed: {e}").into_boxed_str())?;
+  let slice = store
+    .range_read_with_session(&read_sess, RangeSpec { off: 4, len: 6 })
+    .await
+    .map_err(|e| format!("range_read_with_session failed: {e}").into_boxed_str())?;
   check(slice == b"456789", "range_read payload mismatch")?;
 
   let oob = store.range_read(&k1, RangeSpec { off: 12, len: 8 }).await;
@@ -129,56 +133,56 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
   )?;
 
   let stale_del = store
-    .delete_if_version(&k1, cas_ok.version.saturating_add(9))
+    .delete(
+      &k1,
+      DeleteCond::if_version(cas_ok.version.saturating_add(9)),
+    )
     .await
-    .map_err(|e| format!("stale delete_if_version failed: {e}").into_boxed_str())?;
-  check(!stale_del, "mismatched delete_if_version must return false")?;
+    .map_err(|e| format!("stale version delete failed: {e}").into_boxed_str())?;
+  check(!stale_del, "mismatched version delete must return false")?;
   let preserved = store
     .head(&k1)
     .await
-    .map_err(|e| format!("head after stale delete_if_version failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("head after stale version delete failed: {e}").into_boxed_str())?;
   check(
     preserved == cas_ok,
-    "mismatched delete_if_version must preserve live object",
+    "mismatched version delete must preserve live object",
   )?;
 
   let removed = store
-    .delete(&k1)
+    .delete(&k1, DeleteCond::any())
     .await
     .map_err(|e| format!("delete failed: {e}").into_boxed_str())?;
   check(removed, "first delete must return true")?;
   let removed_again = store
-    .delete(&k1)
+    .delete(&k1, DeleteCond::any())
     .await
     .map_err(|e| format!("second delete failed: {e}").into_boxed_str())?;
   check(!removed_again, "second delete must return false")?;
   let missing_del_ver = store
-    .delete_if_version(&k1, cas_ok.version)
+    .delete(&k1, DeleteCond::if_version(cas_ok.version))
     .await
-    .map_err(|e| format!("missing delete_if_version failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("missing version delete failed: {e}").into_boxed_str())?;
   check(
     !missing_del_ver,
-    "delete_if_version on missing key must return false",
+    "version delete on missing key must return false",
   )?;
 
   let k_ver_del = parse_key("conf/obj/del-ver")?;
   let ver_del_meta = store
     .put(&k_ver_del, b"cond-del-payload", PutCond::if_absent())
     .await
-    .map_err(|e| format!("put for delete_if_version failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("put for version delete failed: {e}").into_boxed_str())?;
   let cond_deleted = store
-    .delete_if_version(&k_ver_del, ver_del_meta.version)
+    .delete(&k_ver_del, DeleteCond::if_version(ver_del_meta.version))
     .await
-    .map_err(|e| format!("matching delete_if_version failed: {e}").into_boxed_str())?;
-  check(cond_deleted, "matching delete_if_version must return true")?;
+    .map_err(|e| format!("matching version delete failed: {e}").into_boxed_str())?;
+  check(cond_deleted, "matching version delete must return true")?;
   let replay_del_ver = store
-    .delete_if_version(&k_ver_del, ver_del_meta.version)
+    .delete(&k_ver_del, DeleteCond::if_version(ver_del_meta.version))
     .await
-    .map_err(|e| format!("replay delete_if_version failed: {e}").into_boxed_str())?;
-  check(
-    !replay_del_ver,
-    "replay delete_if_version must return false",
-  )?;
+    .map_err(|e| format!("replay version delete failed: {e}").into_boxed_str())?;
+  check(!replay_del_ver, "replay version delete must return false")?;
   let missing = store.get(&k1).await;
   check(
     matches!(missing, Err(ObjErr::NotFound)),
@@ -251,16 +255,34 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     matches!(dup_fenced, Err(ObjErr::AlreadyExists)),
     "duplicate fenced IfAbsent must return AlreadyExists",
   )?;
-  // `put` must never implicitly advance fence_epoch: Epoch(4) must still be accepted by `fence_epoch`.
+  let stale_fenced_del = store
+    .delete(&fence_key, DeleteCond::fence(scope, Epoch(2)))
+    .await;
+  check(
+    matches!(stale_fenced_del, Err(ObjErr::StaleEpoch { .. })),
+    "stale fenced delete must return StaleEpoch",
+  )?;
+  check(
+    matches!(store.head(&fence_key).await, Ok(m) if m == fresh_meta),
+    "rejected stale fenced delete must preserve live object",
+  )?;
+  // `delete` must never implicitly advance fence_epoch: Epoch(4) must still be accepted.
+  let high_fenced_del = store
+    .delete(
+      &fence_key,
+      DeleteCond::if_version(fresh_meta.version).with_fence(scope, Epoch(6)),
+    )
+    .await
+    .map_err(|e| format!("fenced delete failed: {e}").into_boxed_str())?;
+  check(high_fenced_del, "fenced delete must remove live object")?;
   let after_put_fence = store
     .fence_epoch(scope, Epoch(4))
     .await
     .map_err(|e| format!("fence_epoch(4) after Epoch(5) put failed: {e}").into_boxed_str())?;
   check(
     after_put_fence == Epoch(4),
-    "put implicitly bumped fence_epoch",
+    "put or delete implicitly bumped fence_epoch",
   )?;
-  let _ = store.delete(&fence_key).await;
 
   // Paginated prefix listing.
   let key_name_li = ["conf/page/01", "conf/page/02", "conf/page/03"];
@@ -321,10 +343,10 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
 
   for name in key_name_li {
     if let Ok(k) = ObjKey::parse(name) {
-      let _ = store.delete(&k).await;
+      let _ = store.delete(&k, DeleteCond::any()).await;
     }
   }
-  let _ = store.delete(&other_key).await;
+  let _ = store.delete(&other_key, DeleteCond::any()).await;
   Ok(())
 }
 
@@ -564,7 +586,7 @@ pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
       "concurrent overwrite did not publish new version",
     )?;
 
-    let _ = store.delete(&key).await;
+    let _ = store.delete(&key, DeleteCond::any()).await;
   }
 
   for bad_get in [

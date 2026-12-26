@@ -19,9 +19,11 @@ pub mod seg_proto;
 mod shrink;
 mod store;
 mod stream;
+mod stream_write;
 pub mod vol;
 mod vol_bind;
 
+pub use anydb_spi_obj::DirectBypassReason;
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogScanStats,
@@ -33,5 +35,5 @@ pub use cfg::{
 };
 pub use format::{DEFAULT_BLOCK_BYTE, OBJ_VERSION, SECTOR_ALIGN};
 pub use store::DiskObjStore;
-pub use stream::{DirectBypassReason, DirectTransferPlan, StreamReadStats};
+pub use stream::{DirectTransferPlan, StreamReadStats};
 pub use vol::DirCacheMode;

@@ -28,6 +28,7 @@ anydb_mail_core.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
+smtp_bounce.workspace = true
 v6pool.workspace = true
 
 [dev-dependencies]

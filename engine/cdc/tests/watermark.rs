@@ -3,9 +3,8 @@
 use std::error;
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, PipelineCfg};
+use anydb_cdc::{CdcPipeline, LogicalBatch, PipelineCfg, ReplSinkSpi, Result as CdcResult};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr};
-use anydb_spi_sql::{LogicalBatch, ReplSinkSpi, SqlResult};
 use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -60,11 +59,11 @@ impl ReplSinkSpi for EmptySink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     _batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> CdcResult<()> {
     Ok(())
   }
 }

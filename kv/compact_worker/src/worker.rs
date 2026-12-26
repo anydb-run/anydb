@@ -2,7 +2,7 @@
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::JobId;
 
 use crate::runner_exec::{JobExecOpts, execute_one_job};
@@ -41,7 +41,7 @@ pub struct CompactionWorker<B> {
   next_out_id: u64,
 }
 
-impl<B: ObjStore> CompactionWorker<B> {
+impl<B: ObjStore + ObjStreamStore> CompactionWorker<B> {
   /// Constructs a worker attached to `store`.
   pub fn new(store: CompactionsStore<B>, cfg: WorkerCfg) -> Self {
     let next_out_id = cfg.next_output_sst_id;

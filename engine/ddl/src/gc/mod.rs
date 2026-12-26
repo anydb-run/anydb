@@ -22,7 +22,7 @@ use anydb_catalog::{
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
-use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use ordkey::{next_key, prefix_end};
 
@@ -30,9 +30,11 @@ use crate::error::{Error, Result, commit_ddl_mutations, commit_ddl_txn_mutations
 
 mod advance;
 mod drain;
+mod kv_plane;
 mod lock;
 mod task;
 mod usage;
+pub use kv_plane::{KvSafePointPlane, kv_delete_barrier, kv_gc_bound, kv_set_barrier};
 pub use lock::{GcBound, GcLeaseStamp, SafePointPlane, SafePointSet};
 pub use task::{GcPrefix, GcTask, GcTaskCtx, ValkeyGcTarget};
 
@@ -163,7 +165,11 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
   let raw = start
     .strip_prefix(&[TABLE_PREFIX])
     .ok_or(Error::UnsafeRange("range does not start at a table"))?;
-  let table = decode_i64(raw).map_err(|_| Error::UnsafeRange("malformed table key"))?;
+  let table_buf: [u8; ID_LEN] = raw
+    .get(..ID_LEN)
+    .and_then(|slice| slice.try_into().ok())
+    .ok_or(Error::UnsafeRange("malformed table key"))?;
+  let table = u64::from_be_bytes(table_buf) as i64;
   if table < min_phys_table_id {
     return Err(Error::UnsafeRange("range touches a reserved table"));
   }
@@ -173,7 +179,8 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
       && end
         .strip_prefix(&[TABLE_PREFIX])
         .filter(|tail| tail.len() == ID_LEN)
-        .and_then(|tail| decode_i64(tail).ok())
+        .and_then(|tail| <[u8; ID_LEN]>::try_from(tail).ok())
+        .map(|buf| u64::from_be_bytes(buf) as i64)
         .is_some_and(|end_id| is_valid_phys_extent_range(table, end_id, min_phys_table_id));
     if !extent_ok {
       return Err(Error::UnsafeRange(

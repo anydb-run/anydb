@@ -43,8 +43,8 @@ impl TopoSpi for TopoView {
   }
 
   #[inline]
-  fn member(&self, id: NodeId) -> Option<MemberInfo> {
-    self.member_map.get(&id).cloned()
+  fn member(&self, id: NodeId) -> Option<&MemberInfo> {
+    self.member_map.get(&id)
   }
 
   #[inline]

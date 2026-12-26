@@ -3,6 +3,7 @@
 mod gc;
 mod gc_tracker;
 mod manifest_gc;
+mod retrying_obj;
 mod runner;
 mod runner_exec;
 mod sst;

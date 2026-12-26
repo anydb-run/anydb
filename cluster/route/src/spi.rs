@@ -52,7 +52,7 @@ impl TopoSpi for ClusterRouter {
   }
 
   #[inline]
-  fn member(&self, id: NodeId) -> Option<MemberInfo> {
+  fn member(&self, id: NodeId) -> Option<&MemberInfo> {
     TopoSpi::member(&self.topo, id)
   }
 

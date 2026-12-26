@@ -22,7 +22,7 @@ use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
 use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient};
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use anydb_spi_obj::{
-  ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamGetReq, StreamPutInit,
+  ChecksumAlg, DeleteCond, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamGetReq, StreamPutInit,
 };
 #[cfg(feature = "role-obj")]
 use anydb_spi_type::Epoch;
@@ -150,7 +150,12 @@ fn local_disk_obj_serializes_concurrent_writes_and_survives_cancellation() {
       assert_eq!(fence.get(), 7);
 
       let del_key = ObjKey::parse("obj/k-0").expect("k0");
-      assert!(store.delete(&del_key).await.expect("delete k0"));
+      assert!(
+        store
+          .delete(&del_key, DeleteCond::any())
+          .await
+          .expect("delete k0")
+      );
 
       // Re-open the DiskObjStore from disk to confirm WAL and segment offsets stayed uncorrupted.
       drop(store);

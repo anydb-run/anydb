@@ -15,7 +15,9 @@ use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_WAL_FILE, CatalogEntry, CatalogIndex, CheckpointMeta, DiskCfg, DiskObjStore,
   SyncPolicy,
 };
-use anydb_spi_obj::{Checksum, ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
+};
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -71,7 +73,7 @@ fn lsm_tiered_checkpoints_preserve_overwrites_tombstones_and_bounds_io() {
 
         let k_del_str = format!("lsm/key/{:05}", (round - 1) * 600 + 20);
         let k_del = ObjKey::parse(&k_del_str).unwrap();
-        assert!(store.delete(&k_del).await.unwrap());
+        assert!(store.delete(&k_del, DeleteCond::any()).await.unwrap());
         expected.remove(&k_del_str);
       }
       let _ = store.checkpoint_catalog().await.unwrap();

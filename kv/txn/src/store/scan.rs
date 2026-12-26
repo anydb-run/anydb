@@ -7,13 +7,14 @@ use anydb_kv_lsm::LsmEngine;
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, ScanStatus, ScanStop, WriteOp,
 };
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{COLOCATION_KEY_TAG, colocation_shard_slice};
+use hio_exec::{cold_stack, join_all};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use loser_tree::LoserTree;
 
-use super::{LsmKvStore, intent::join_concurrent, txn::BufferedWrite, util::cold_stack};
+use super::{LsmKvStore, txn::BufferedWrite};
 use crate::{
   mvcc::{
     decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
@@ -60,7 +61,11 @@ async fn scan_shard_mvcc_forward<O: ObjStore, D: FsExtDriver>(
   read_ts: HlcTs,
   limit: usize,
 ) -> KvResult<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-  let mut cur_start = encode_user_prefix(start);
+  let mut cur_start = if start.is_empty() {
+    Vec::new()
+  } else {
+    encode_user_prefix(start)
+  };
   let raw_end = if end.is_empty() {
     Vec::new()
   } else {
@@ -143,7 +148,11 @@ async fn scan_shard_mvcc_reverse<O: ObjStore, D: FsExtDriver>(
   read_ts: HlcTs,
   limit: usize,
 ) -> KvResult<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-  let raw_start = encode_user_prefix(start);
+  let raw_start = if start.is_empty() {
+    Vec::new()
+  } else {
+    encode_user_prefix(start)
+  };
   let mut cur_end = if end.is_empty() {
     Vec::new()
   } else {
@@ -336,7 +345,7 @@ impl ScanSink for BatchSink<'_> {
   }
 }
 
-impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   pub(super) fn shards_for_range(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<usize>> {
     if start.first() == Some(&COLOCATION_KEY_TAG)
       && end.first() == Some(&COLOCATION_KEY_TAG)
@@ -482,7 +491,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
           self.fetch_checked_shard_page(st.shard_idx, (start, end), read_ts, reverse, init_window)
         })
         .collect();
-      let res_li = join_concurrent(fut_li).await;
+      let res_li = join_all(fut_li).await;
       for (st, res) in streams.iter_mut().zip(res_li) {
         let (rows, has_more) = res?;
         st.has_more = has_more;

@@ -5,61 +5,26 @@
 //! keyspace, slot and node nonce by [`anydb_cdc::SafePointRegistration`], so two
 //! deployments never overwrite each other's protected timestamp.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_cdc::SafePointRegistration as CdcSafePoint;
-use anydb_ddl::{GcBound, SafePointPlane, SafePointSet};
+use anydb_ddl::GcBound;
+pub use anydb_ddl::KvSafePointPlane;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::KeyspaceSlot;
 
 use super::{cdc::CdcFeedSpi, cluster::CoreClusterRuntime};
-use crate::error::{Error, Result};
+use crate::error::Result;
 
-/// Installs or renews one keyspace-namespaced GC barrier.
-///
-/// # Errors
-///
-/// Forwards safe-point validation or floor rejections.
-pub fn set_gc_barrier<P: SafePointPlane>(
-  plane: &P,
-  keyspace_id: u32,
-  service_id: &str,
-  safe_point: Tso,
-  ttl_s: i64,
-) -> Result<Tso> {
-  let installed = plane.set_barrier(
-    keyspace_id,
-    service_id,
-    safe_point.get(),
-    ttl_s,
-    Instant::now(),
-  )?;
-  Ok(Tso::new(installed))
-}
-
-/// Removes one keyspace-namespaced GC barrier and returns the remaining floor.
-///
-/// # Errors
-///
-/// Forwards service-id validation failures.
-pub fn delete_gc_barrier<P: SafePointPlane>(
-  plane: &P,
-  keyspace_id: u32,
-  service_id: &str,
-) -> Result<Option<Tso>> {
-  let floor = plane.delete_barrier(keyspace_id, service_id, Instant::now())?;
-  Ok(floor.map(Tso::new))
-}
-
-/// Registered GC barrier handle bound to the runtime safe-point plane.
+/// Durable KV-authoritative GC barrier registration bound to one resolved slot backend.
 #[derive(Clone)]
-pub struct SafePointRegistration {
+pub struct KvSafePointRegistration<B: KvStore> {
   inner: CdcSafePoint,
-  safe_point: Rc<SafePointSet>,
+  plane: KvSafePointPlane<B>,
 }
 
-impl SafePointRegistration {
+impl<B: KvStore> KvSafePointRegistration<B> {
   /// Namespaced barrier identifier.
   #[inline]
   pub fn service_id(&self) -> &str {
@@ -78,59 +43,29 @@ impl SafePointRegistration {
     self.inner.slot()
   }
 
-  /// Installs or renews the barrier at `safe_point` for `ttl_s` seconds.
+  /// Durable KV-authoritative safe-point plane bound to this slot.
+  #[inline]
+  pub const fn plane(&self) -> &KvSafePointPlane<B> {
+    &self.plane
+  }
+
+  /// Installs or renews this barrier in `SYS_GC_LEASE` and syncs the local floor hook.
   ///
   /// # Errors
   ///
-  /// Rejects a non-positive TTL, a zero safe point, or a barrier behind the floor.
-  pub fn update(&self, safe_point: Tso, ttl_s: i64) -> Result<Tso> {
+  /// Rejects non-positive TTL, zero safe points, or barriers behind durable/local floors.
+  pub async fn update(&self, safe_point: Tso, ttl_s: i64, budget: TimeoutBudget) -> Result<Tso> {
     if ttl_s <= 0 {
       return Err(anydb_cdc::Error::InvalidSafePointTtl.into());
     }
     if safe_point == Tso::ZERO {
       return Err(anydb_cdc::Error::ZeroSafePoint.into());
     }
-    let installed = self.safe_point.set_barrier(
-      self.inner.keyspace_id(),
-      self.inner.service_id(),
-      safe_point.get(),
-      ttl_s,
-      Instant::now(),
-    )?;
-    Ok(Tso::new(installed))
-  }
-
-  /// Removes the registration and returns the remaining barrier floor.
-  ///
-  /// # Errors
-  ///
-  /// Forwards barrier removal errors.
-  pub fn unregister(&self) -> Result<Tso> {
-    let floor = self.safe_point.delete_barrier(
-      self.inner.keyspace_id(),
-      self.inner.service_id(),
-      Instant::now(),
-    )?;
-    Ok(floor.map_or(Tso::ZERO, Tso::new))
-  }
-
-  /// Persists or renews this barrier in durable KV storage (`SYS_GC_LEASE`) and local state.
-  ///
-  /// # Errors
-  ///
-  /// Rejects non-positive TTL, zero safe points, or barriers behind local or durable floors.
-  pub async fn update_kv<B: KvStore>(
-    &self,
-    backend: &B,
-    safe_point: Tso,
-    ttl_s: i64,
-    budget: TimeoutBudget,
-  ) -> Result<Tso> {
     let installed = self
-      .safe_point
+      .plane
       .set_kv_barrier(
-        backend,
-        (self.inner.keyspace_id(), self.inner.service_id()),
+        self.inner.keyspace_id(),
+        self.inner.service_id(),
         safe_point.get(),
         ttl_s,
         budget,
@@ -139,79 +74,35 @@ impl SafePointRegistration {
     Ok(Tso::new(installed))
   }
 
-  /// Removes this barrier from durable KV storage (`SYS_GC_LEASE`) and returns the merged floor.
+  /// Removes this barrier from `SYS_GC_LEASE` and returns the remaining live barrier floor.
   ///
   /// # Errors
   ///
-  /// Forwards KV deletion or validation errors.
-  pub async fn unregister_kv<B: KvStore>(&self, backend: &B, budget: TimeoutBudget) -> Result<Tso> {
+  /// Forwards backend deletion or validation errors.
+  pub async fn unregister(&self, budget: TimeoutBudget) -> Result<Option<Tso>> {
     let floor = self
-      .safe_point
-      .delete_kv_barrier(
-        backend,
-        self.inner.keyspace_id(),
-        self.inner.service_id(),
-        budget,
-      )
+      .plane
+      .delete_kv_barrier(self.inner.keyspace_id(), self.inner.service_id(), budget)
       .await?;
-    Ok(floor.map_or(Tso::ZERO, Tso::new))
+    Ok(floor.map(Tso::new))
+  }
+
+  /// Loads the durable `(txn_safe_point, gc_safe_point)` watermark merged with local state.
+  ///
+  /// # Errors
+  ///
+  /// Forwards backend read or decode failures.
+  pub async fn gc_bound(&self, budget: TimeoutBudget) -> Result<GcBound> {
+    Ok(
+      self
+        .plane
+        .kv_gc_bound(self.inner.keyspace_id(), budget)
+        .await?,
+    )
   }
 }
 
 impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
-  /// Registers one keyspace GC barrier and returns its renewable handle.
-  ///
-  /// The barrier identifier is derived from the resolved keyspace, the slot and
-  /// the caller's node nonce, so it names a keyspace this runtime owns by
-  /// construction and never depends on an ad-hoc string.
-  ///
-  /// # Errors
-  ///
-  /// Returns an unresolved slot, an invalid lease, or a floor rejection.
-  pub fn register_safe_point(
-    &self,
-    slot: KeyspaceSlot,
-    slot_id: u64,
-    node_nonce: u64,
-    safe_point: Tso,
-    ttl_sec: i64,
-  ) -> Result<SafePointRegistration> {
-    let keyspace = self
-      .keyspace
-      .codec(slot)
-      .ok_or_else(|| Error::config("safe-point slot names no owned keyspace"))?;
-    let registration = SafePointRegistration {
-      inner: CdcSafePoint::new(keyspace, slot, slot_id, node_nonce),
-      safe_point: Rc::clone(&self.safe_point),
-    };
-    registration.update(safe_point, ttl_sec)?;
-    Ok(registration)
-  }
-
-  /// Registers and durably persists one keyspace GC barrier in `SYS_GC_LEASE`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an unresolved slot, invalid lease, or durable floor rejection.
-  pub async fn register_kv_safe_point(
-    &self,
-    slot: KeyspaceSlot,
-    (slot_id, node_nonce): (u64, u64),
-    safe_point: Tso,
-    ttl_sec: i64,
-    budget: TimeoutBudget,
-  ) -> Result<SafePointRegistration> {
-    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
-    let registration = SafePointRegistration {
-      inner: CdcSafePoint::new(keyspace, slot, slot_id, node_nonce),
-      safe_point: Rc::clone(&self.safe_point),
-    };
-    registration
-      .update_kv(backend, safe_point, ttl_sec, budget)
-      .await?;
-    Ok(registration)
-  }
-
   /// Persists or renews an explicit keyspace-namespaced GC barrier in `SYS_GC_LEASE`.
   ///
   /// # Errors
@@ -256,6 +147,50 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
       .delete_kv_barrier(backend, keyspace.id().get(), service_id, budget)
       .await?;
     Ok(floor.map(Tso::new))
+  }
+
+  /// Returns a KV-authoritative safe-point plane bound to the backend of `slot`.
+  ///
+  /// The returned handle shares the runtime's local floor-hook cache while
+  /// reading and writing durable `SYS_GC_LEASE` barriers and watermarks.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot error when `slot` names a disabled engine.
+  pub fn kv_safe_point(&self, slot: KeyspaceSlot) -> Result<KvSafePointPlane<B>>
+  where
+    B: Clone,
+  {
+    let (backend, _) = self.slot_store_and_codec(slot)?;
+    Ok(KvSafePointPlane::with_cache(
+      backend.clone(),
+      Rc::clone(&self.safe_point),
+    ))
+  }
+
+  /// Registers and durably persists one keyspace GC barrier bound directly to `slot`'s KV backend.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot, invalid lease, or durable floor rejection.
+  pub async fn register_kv_barrier(
+    &self,
+    slot: KeyspaceSlot,
+    (slot_id, node_nonce): (u64, u64),
+    safe_point: Tso,
+    ttl_sec: i64,
+    budget: TimeoutBudget,
+  ) -> Result<KvSafePointRegistration<B>>
+  where
+    B: Clone,
+  {
+    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
+    let registration = KvSafePointRegistration {
+      inner: CdcSafePoint::new(keyspace, slot, slot_id, node_nonce),
+      plane: KvSafePointPlane::with_cache(backend.clone(), Rc::clone(&self.safe_point)),
+    };
+    registration.update(safe_point, ttl_sec, budget).await?;
+    Ok(registration)
   }
 
   /// Loads the durable `(txn_safe_point, gc_safe_point)` watermark merged with local state.

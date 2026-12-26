@@ -1,9 +1,9 @@
 //! Configuration, change record and ordered batch types for [`super::CdcPipeline`].
 
 use anydb_base::{Tso, tso_to_hlc};
-use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MutationChange};
 use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceSlot, TableId, TenantId};
 
+use super::repl::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange};
 use crate::{Error, Result};
 
 /// Default maximum number of changes emitted by one [`crate::CdcPipeline::poll`].
@@ -100,16 +100,6 @@ pub enum OwnedMutation {
 }
 
 impl OwnedMutation {
-  /// Operation kind of this change.
-  #[inline]
-  #[must_use]
-  pub const fn op(&self) -> ChangeOp {
-    match self {
-      Self::Put(_) => ChangeOp::Put,
-      Self::Delete => ChangeOp::Delete,
-    }
-  }
-
   /// Committed after-image, or `None` for a deletion.
   #[inline]
   #[must_use]
@@ -120,7 +110,7 @@ impl OwnedMutation {
     }
   }
 
-  /// Borrows this payload as an SPI [`MutationChange`].
+  /// Borrows this payload as a [`MutationChange`].
   #[inline]
   #[must_use]
   pub fn as_mutation(&self) -> MutationChange<'_> {
@@ -175,13 +165,6 @@ impl CdcChange {
     }
   }
 
-  /// Operation kind derived from [`Self::change`].
-  #[inline]
-  #[must_use]
-  pub const fn op(&self) -> ChangeOp {
-    self.change.op()
-  }
-
   /// Committed after-image, or `None` for a deletion.
   #[inline]
   #[must_use]
@@ -189,7 +172,7 @@ impl CdcChange {
     self.change.value()
   }
 
-  /// Borrows this change as an SPI payload.
+  /// Borrows this change as a [`MutationChange`].
   #[inline]
   #[must_use]
   pub fn mutation_change(&self) -> MutationChange<'_> {

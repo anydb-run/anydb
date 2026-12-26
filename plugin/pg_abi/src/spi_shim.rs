@@ -66,11 +66,15 @@ pub struct PgSpiTupTable {
   pub val_ptr_li: Vec<*mut PgHeapTuple>,
 }
 
-type HostExecFn = unsafe fn(*mut c_void, &str, bool, u64) -> Result<PluginSqlResult, PluginErr>;
+type HostExecFn = unsafe fn(*mut c_void, &str, bool, u64) -> StdResult<PluginSqlResult, PluginErr>;
+type HostAbortFn = unsafe fn(*mut c_void) -> Option<PluginAbort>;
+type HostSetGucFn = unsafe fn(*mut c_void, &str, &str);
 
 struct ActiveSpiState {
   host_ptr: *mut c_void,
   vtable_exec: HostExecFn,
+  vtable_abort: HostAbortFn,
+  vtable_set_guc: HostSetGucFn,
   connected: bool,
   last_tuptable: *mut PgSpiTupTable,
   last_processed: u64,
@@ -78,15 +82,36 @@ struct ActiveSpiState {
   tuptable_li: Vec<*mut PgSpiTupTable>,
 }
 
-unsafe fn call_host_exec(
+unsafe fn call_host_exec<H: PluginHost>(
   raw: *mut c_void,
   sql: &str,
   read_only: bool,
   max_row: u64,
-) -> Result<PluginSqlResult, PluginErr> {
-  // SAFETY: `SpiHostGuard` keeps `&mut dyn PluginHost` alive on the calling stack.
-  let host: &mut &mut dyn PluginHost = unsafe { &mut *raw.cast::<&mut dyn PluginHost>() };
-  (*host).exec_sql(sql, read_only, max_row)
+) -> StdResult<PluginSqlResult, PluginErr> {
+  // SAFETY: `SpiHostGuard::enter::<H>` keeps `H` alive on the calling stack.
+  let host: &mut H = unsafe { &mut *raw.cast::<H>() };
+  host.exec_sql(sql, read_only, max_row)
+}
+
+unsafe fn call_host_abort<H: PluginHost>(raw: *mut c_void) -> Option<PluginAbort> {
+  // SAFETY: `SpiHostGuard::enter::<H>` keeps `H` alive on the calling stack.
+  let host: &H = unsafe { &*raw.cast::<H>() };
+  if !host.is_aborted() {
+    return None;
+  }
+  let token = host.abort_token();
+  if token.is_aborted() {
+    Some(PluginAbort::from_token(token))
+  } else {
+    // `is_aborted()` fired while the token remains unset, indicating statement deadline expiry.
+    Some(PluginAbort::from_deadline(Instant::now()))
+  }
+}
+
+unsafe fn call_host_set_guc<H: PluginHost>(raw: *mut c_void, name: &str, value: &str) {
+  // SAFETY: `SpiHostGuard::enter::<H>` keeps `H` alive on the calling stack.
+  let host: &mut H = unsafe { &mut *raw.cast::<H>() };
+  host.set_guc(name, value);
 }
 
 thread_local! {
@@ -101,34 +126,36 @@ thread_local! {
 /// CPU meter because the caller already polled it.
 #[must_use]
 pub(crate) fn active_host_abort() -> Option<PluginAbort> {
-  let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
-  let host_ptr = host_ptr?;
+  let pair = SPI_CTX.with(|cell| {
+    cell
+      .borrow()
+      .as_ref()
+      .map(|state| (state.host_ptr, state.vtable_abort))
+  });
+  let (host_ptr, abort_fn) = pair?;
   if host_ptr.is_null() {
     return None;
   }
   // SAFETY: `SpiHostGuard` keeps the borrowed host alive for the whole C call.
-  let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
-  if !(**host).is_aborted() {
-    return None;
-  }
-  let token = (**host).abort_token();
-  if token.is_aborted() {
-    Some(PluginAbort::from_token(token))
-  } else {
-    // `is_aborted()` fired while the token remains unset, indicating statement deadline expiry.
-    Some(PluginAbort::from_deadline(Instant::now()))
-  }
+  unsafe { abort_fn(host_ptr) }
 }
 
 /// Forwards a GUC change made inside C extension code to the active SQL host.
 pub(crate) fn notify_host_guc(name: &str, value: &str) {
-  let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
-  let Some(host_ptr) = host_ptr else {
+  let pair = SPI_CTX.with(|cell| {
+    cell
+      .borrow()
+      .as_ref()
+      .map(|state| (state.host_ptr, state.vtable_set_guc))
+  });
+  let Some((host_ptr, set_guc_fn)) = pair else {
     return;
   };
+  if host_ptr.is_null() {
+    return;
+  }
   // SAFETY: `SpiHostGuard` keeps the borrowed host alive on this stack.
-  let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
-  (*host).set_guc(name, value);
+  unsafe { set_guc_fn(host_ptr, name, value) };
 }
 
 /// Scopes an active [`PluginHost`] onto the current thread for C `SPI_*` calls.
@@ -139,12 +166,14 @@ pub struct SpiHostGuard<'a> {
 
 impl<'a> SpiHostGuard<'a> {
   /// Installs `host` as the SPI SQL backend on this thread until dropped (or unwound cleanly).
-  pub fn enter(host_slot: &'a mut &'a mut (dyn PluginHost + 'a)) -> Self {
-    let raw_ptr = (&raw mut *host_slot).cast::<c_void>();
+  pub fn enter<H: PluginHost>(host: &'a mut H) -> Self {
+    let raw_ptr = (&raw mut *host).cast::<c_void>();
     let prev = SPI_CTX.with(|cell| {
       cell.borrow_mut().replace(ActiveSpiState {
         host_ptr: raw_ptr,
-        vtable_exec: call_host_exec,
+        vtable_exec: call_host_exec::<H>,
+        vtable_abort: call_host_abort::<H>,
+        vtable_set_guc: call_host_set_guc::<H>,
         connected: false,
         last_tuptable: null_mut(),
         last_processed: 0,

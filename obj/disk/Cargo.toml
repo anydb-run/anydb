@@ -21,9 +21,9 @@ eliasfano.workspace = true
 getrandom.workspace = true
 hio = { workspace = true, features = ["fs", "sync"] }
 hio_buf.workspace = true
-hio_fs.workspace = true
 icode.workspace = true
 ihash.workspace = true
+loser_tree.workspace = true
 prefix_block.workspace = true
 ptr_mph = { version = "0.1.1", path = "../../alg/struct/ptr_mph" }
 thiserror.workspace = true

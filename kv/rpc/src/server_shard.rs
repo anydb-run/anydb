@@ -8,12 +8,13 @@ use std::{
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
-  CdcPollErr, IntentReadAction, KeyGateMgr, ShardWalCdcCache, bound_intent_window,
-  check_intent_for_read, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end,
-  find_blocking_intent_in_window, poll_shard_cdc_cached, scan_shard_mvcc_page,
+  CdcPollErr, KeyGateMgr, ShardWalCdcCache, TxnStatus, bound_intent_window, decode_intent_key,
+  decode_intent_record, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end,
+  encode_user_prefix, find_blocking_intent_in_window, participant_status, poll_shard_cdc_cached,
+  scan_shard_mvcc_page,
 };
 use anydb_spi_kv::{CdcCursor, WriteCond, WriteOp};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock, WallClock};
@@ -273,7 +274,11 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
+}
 
+impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallClock>
+  ShardKvStore<O, D, W>
+{
   async fn commit_point_ops(
     &self,
     shard: ShardId,
@@ -311,7 +316,7 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
   }
 }
 
-impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
+impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
   for ShardKvStore<O, D, W>
 {
   async fn get(
@@ -457,42 +462,85 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
       lock_primary: Vec::new(),
       lock_expire_ms: 0,
     };
-    if let IntentReadAction::Resolve(intent) = check_intent_for_read(&engine, &req.key, read_ts)
-      .await
-      .map_err(map_kv_to_rpc_err)?
-    {
-      return Ok(KvTxnGetResp {
-        state: TXN_GET_LOCKED,
-        lock_txn_id: intent.txn_id,
-        lock_start_ms: intent.start_ts.physical_ms,
-        lock_start_log: intent.start_ts.logical,
-        lock_primary: intent.primary_key,
-        lock_expire_ms: intent.expire_ms,
-        ..base
-      });
-    }
-    let Some((raw_k, raw_v)) = engine
+    let mut rows = engine
       .scan(
-        &encode_mvcc_key(&req.key, read_ts),
+        &encode_user_prefix(&req.key),
         &encode_user_end(&req.key),
         false,
-        1,
+        2,
       )
       .await
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
-      .into_iter()
-      .next()
-    else {
+      .into_iter();
+    let Some((k0, v0)) = rows.next() else {
       return Ok(base);
     };
-    let (_, ver_ts) =
+    let data_row = if decode_intent_key(&k0).as_deref() == Some(req.key.as_slice()) {
+      let intent = decode_intent_record(&v0).map_err(map_kv_to_rpc_err)?;
+      if intent.start_ts <= read_ts {
+        let lock_primary = if intent.primary_key.is_empty()
+          && let TxnStatus::Pending { primary_key, .. } =
+            participant_status(&engine, intent.txn_id, intent.start_ts)
+              .await
+              .map_err(map_kv_to_rpc_err)?
+        {
+          primary_key
+        } else {
+          intent.primary_key
+        };
+        return Ok(KvTxnGetResp {
+          state: TXN_GET_LOCKED,
+          lock_txn_id: intent.txn_id,
+          lock_start_ms: intent.start_ts.physical_ms,
+          lock_start_log: intent.start_ts.logical,
+          lock_primary,
+          lock_expire_ms: intent.expire_ms,
+          ..base
+        });
+      }
+      rows.next()
+    } else {
+      Some((k0, v0))
+    };
+
+    let Some((raw_k, raw_v)) = data_row else {
+      return Ok(base);
+    };
+    let (uk, ver_ts) =
       decode_mvcc_key(&raw_k).ok_or_else(|| KvRpcErr::Internal("corrupt mvcc key".into()))?;
-    match decode_mvcc_val(&raw_v) {
+    if uk != req.key {
+      return Ok(base);
+    }
+    let (resolved_ts, resolved_val) = if ver_ts <= read_ts {
+      (ver_ts, raw_v)
+    } else {
+      let Some((ts_k, ts_v)) = engine
+        .scan(
+          &encode_mvcc_key(&req.key, read_ts),
+          &encode_user_end(&req.key),
+          false,
+          1,
+        )
+        .await
+        .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
+        .into_iter()
+        .next()
+      else {
+        return Ok(base);
+      };
+      let (ts_uk, ts) =
+        decode_mvcc_key(&ts_k).ok_or_else(|| KvRpcErr::Internal("corrupt mvcc key".into()))?;
+      if ts_uk != req.key {
+        return Ok(base);
+      }
+      (ts, ts_v)
+    };
+    match decode_mvcc_val(&resolved_val) {
       Some(Some(val)) => Ok(KvTxnGetResp {
         found: true,
         val: val.to_vec(),
-        ver_ms: ver_ts.physical_ms,
-        ver_log: ver_ts.logical,
+        ver_ms: resolved_ts.physical_ms,
+        ver_log: resolved_ts.logical,
         ..base
       }),
       Some(None) => Ok(base),

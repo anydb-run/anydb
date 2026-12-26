@@ -46,9 +46,7 @@ itoa.workspace = true
 zmij.workspace = true
 pg_bytea.workspace = true
 record_boundary.workspace = true
-hlc_clock.workspace = true
 anydb_spi_kv.workspace = true
-anydb_spi_type.workspace = true
 crc32c_simd.workspace = true
 sampled_ndv.workspace = true
 equi_depth.workspace = true
@@ -63,7 +61,9 @@ loser_tree.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
+anydb_spi_type.workspace = true
 hio = { workspace = true, features = ["mesh", "mock", "fs"] }
+hlc_clock.workspace = true
 
 # Oracle built-ins only evaluate when the shared expression kernel compiles its
 # Oracle module, so this consolidated suite opts into the forwarded feature.

@@ -36,6 +36,8 @@ hio_req.workspace = true
 hio_tls.workspace = true
 hio_trait.workspace = true
 ihash.workspace = true
+mapped_cidr.workspace = true
+smtp_codec.workspace = true
 
 [dev-dependencies]
 anydb_mock_obj.workspace = true

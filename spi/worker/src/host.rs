@@ -4,7 +4,7 @@ use std::{future::Future, time::Duration};
 
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 
 use crate::{
   email::{EmailBlobRef, OutboundEmailReq, OutboundEmailRes},
@@ -12,7 +12,7 @@ use crate::{
   event::ErrorRecord,
   http::{WorkerReq, WorkerRes},
   obj::{ObjGetOpt, ObjGetRes, ObjListOpt, ObjListRes, ObjPutOpt},
-  sql::{SqlMeta, SqlRes, SqlRow, SqlStmt},
+  sql::{SqlMeta, SqlRes, SqlStmt},
 };
 
 /// Outbound HTTP capability equivalent to Web `fetch()`.
@@ -101,7 +101,10 @@ pub trait ObjHost {
 /// Interactive in-process SQL transaction handle for D1-style `begin(tx => ...)`.
 pub trait SqlTx {
   /// Executes a statement and returns positional rows without column metadata.
-  fn query_raw(&mut self, stmt: &SqlStmt) -> impl Future<Output = WorkerResult<Vec<SqlRow>>>;
+  fn query_raw(
+    &mut self,
+    stmt: &SqlStmt,
+  ) -> impl Future<Output = WorkerResult<Vec<Vec<OwnedDatum>>>>;
 
   /// Executes a statement and returns columns, rows, and metadata.
   fn query_all(&mut self, stmt: &SqlStmt) -> impl Future<Output = WorkerResult<SqlRes>>;
@@ -122,7 +125,7 @@ pub trait SqlHost {
   type Tx: SqlTx;
 
   /// Executes a statement and returns positional rows (D1 `.raw()`).
-  fn query_raw(&self, stmt: &SqlStmt) -> impl Future<Output = WorkerResult<Vec<SqlRow>>>;
+  fn query_raw(&self, stmt: &SqlStmt) -> impl Future<Output = WorkerResult<Vec<Vec<OwnedDatum>>>>;
 
   /// Executes a statement and returns columns, rows, and metadata (D1 `.all()`).
   fn query_all(&self, stmt: &SqlStmt) -> impl Future<Output = WorkerResult<SqlRes>>;

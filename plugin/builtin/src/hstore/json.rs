@@ -11,9 +11,9 @@ use anydb_spi_type::{Datum, OwnedDatum};
 
 use crate::hstore::codec::{Pair, sorted_pair_li};
 
-pub(crate) fn fn_hstore_to_json(
+pub(crate) fn fn_hstore_to_json<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json", arg_li.len()));
@@ -22,9 +22,9 @@ pub(crate) fn fn_hstore_to_json(
   Ok(OwnedDatum::Text(hstore_json_text(&pair_li)?.into()))
 }
 
-pub(crate) fn fn_hstore_to_json_loose(
+pub(crate) fn fn_hstore_to_json_loose<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json_loose", arg_li.len()));
@@ -33,9 +33,9 @@ pub(crate) fn fn_hstore_to_json_loose(
   Ok(OwnedDatum::Text(hstore_json_loose_text(&pair_li)?.into()))
 }
 
-pub(crate) fn fn_hstore_to_jsonb(
+pub(crate) fn fn_hstore_to_jsonb<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb", arg_li.len()));
@@ -53,9 +53,9 @@ pub(crate) fn fn_hstore_to_jsonb(
   Ok(OwnedDatum::Jsonb(doc))
 }
 
-pub(crate) fn fn_hstore_to_jsonb_loose(
+pub(crate) fn fn_hstore_to_jsonb_loose<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb_loose", arg_li.len()));

@@ -15,8 +15,8 @@ use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 #[cfg(feature = "role-obj")]
 use anydb_spi_obj::{ChecksumHasher, ObjErr};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjReadSession,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -102,19 +102,21 @@ impl ObjStore for LocalDiskObj {
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.disk.head(key).await
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     let key = key.clone();
     self
-      .run_shielded_mut(move |disk| async move { disk.delete(&key).await })
+      .run_shielded_mut(move |disk| async move { disk.delete(&key, cond).await })
       .await
   }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    let key = key.clone();
-    self
-      .run_shielded_mut(
-        move |disk| async move { disk.delete_if_version(&key, expected_version).await },
-      )
-      .await
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
+    self.disk.open_read_session(key).await
+  }
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    self.disk.range_read_with_session(session, range).await
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.disk.list_page(req).await
@@ -144,6 +146,14 @@ impl ObjStreamStore for LocalDiskObj {
     Fut: Future<Output = ObjResult<()>>,
   {
     self.disk.get_stream(req, on_chunk).await
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    self.disk.probe_direct_transfer(key, range).await
   }
 }
 
@@ -215,16 +225,26 @@ impl ObjStore for NodeObjDrive {
       Self::Remote(c) => remote_drive_call(c.head(key)).await,
     }
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self {
-      Self::Local(s) => s.delete(key).await,
-      Self::Remote(c) => remote_drive_call(c.delete(key)).await,
+      Self::Local(s) => s.delete(key, cond).await,
+      Self::Remote(c) => remote_drive_call(c.delete(key, cond)).await,
     }
   }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self {
-      Self::Local(s) => s.delete_if_version(key, expected_version).await,
-      Self::Remote(c) => remote_drive_call(c.delete_if_version(key, expected_version)).await,
+      Self::Local(s) => s.open_read_session(key).await,
+      Self::Remote(c) => remote_drive_call(c.open_read_session(key)).await,
+    }
+  }
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self {
+      Self::Local(s) => s.range_read_with_session(session, range).await,
+      Self::Remote(c) => remote_drive_call(c.range_read_with_session(session, range)).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -237,6 +257,42 @@ impl ObjStore for NodeObjDrive {
     match self {
       Self::Local(s) => s.fence_epoch(scope, epoch).await,
       Self::Remote(c) => remote_drive_call(c.fence_epoch(scope, epoch)).await,
+    }
+  }
+}
+
+#[cfg(feature = "role-obj")]
+impl ObjStreamStore for NodeObjDrive {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    match self {
+      Self::Local(s) => s.put_stream(init, next_chunk).await,
+      Self::Remote(c) => c.put_stream(init, next_chunk).await,
+    }
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    match self {
+      Self::Local(s) => s.get_stream(req, on_chunk).await,
+      Self::Remote(c) => c.get_stream(req, on_chunk).await,
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self {
+      Self::Local(s) => s.probe_direct_transfer(key, range).await,
+      Self::Remote(c) => c.probe_direct_transfer(key, range).await,
     }
   }
 }
@@ -327,16 +383,26 @@ impl ObjStore for NodePoolMetaStore {
       Self::Replicated(w) => w.head(key).await,
     }
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self {
-      Self::Single(s) => s.delete(key).await,
-      Self::Replicated(w) => w.delete(key).await,
+      Self::Single(s) => s.delete(key, cond).await,
+      Self::Replicated(w) => w.delete(key, cond).await,
     }
   }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self {
-      Self::Single(s) => s.delete_if_version(key, expected_version).await,
-      Self::Replicated(w) => w.delete_if_version(key, expected_version).await,
+      Self::Single(s) => s.open_read_session(key).await,
+      Self::Replicated(w) => w.open_read_session(key).await,
+    }
+  }
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self {
+      Self::Single(s) => s.range_read_with_session(session, range).await,
+      Self::Replicated(w) => w.range_read_with_session(session, range).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -446,16 +512,26 @@ impl ObjStore for LocalObjTarget {
       Self::Pool(pool) => pool.head(key).await,
     }
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self {
-      Self::Local(store) => store.delete(key).await,
-      Self::Pool(pool) => pool.delete(key).await,
+      Self::Local(store) => store.delete(key, cond).await,
+      Self::Pool(pool) => pool.delete(key, cond).await,
     }
   }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self {
-      Self::Local(store) => store.delete_if_version(key, expected_version).await,
-      Self::Pool(pool) => pool.delete_if_version(key, expected_version).await,
+      Self::Local(store) => store.open_read_session(key).await,
+      Self::Pool(pool) => pool.open_read_session(key).await,
+    }
+  }
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self {
+      Self::Local(store) => store.range_read_with_session(session, range).await,
+      Self::Pool(pool) => pool.range_read_with_session(session, range).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -492,6 +568,16 @@ impl ObjStreamStore for LocalObjTarget {
     match self {
       Self::Local(store) => store.get_stream(req, on_chunk).await,
       Self::Pool(pool) => pool_get_stream(pool, req, on_chunk).await,
+    }
+  }
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self {
+      Self::Local(store) => store.probe_direct_transfer(key, range).await,
+      Self::Pool(pool) => pool.probe_direct_transfer_drive(key, range).await,
     }
   }
 }
@@ -546,22 +632,35 @@ impl ObjStore for NodeObjStore {
       Self::Remote(client) => client.head(key).await,
     }
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self {
       #[cfg(feature = "role-obj")]
-      Self::Local(store) => store.delete(key).await,
+      Self::Local(store) => store.delete(key, cond).await,
       #[cfg(feature = "role-obj")]
-      Self::Pool(pool) => pool.delete(key).await,
-      Self::Remote(client) => client.delete(key).await,
+      Self::Pool(pool) => pool.delete(key, cond).await,
+      Self::Remote(client) => client.delete(key, cond).await,
     }
   }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self {
       #[cfg(feature = "role-obj")]
-      Self::Local(store) => store.delete_if_version(key, expected_version).await,
+      Self::Local(store) => store.open_read_session(key).await,
       #[cfg(feature = "role-obj")]
-      Self::Pool(pool) => pool.delete_if_version(key, expected_version).await,
-      Self::Remote(client) => client.delete_if_version(key, expected_version).await,
+      Self::Pool(pool) => pool.open_read_session(key).await,
+      Self::Remote(client) => client.open_read_session(key).await,
+    }
+  }
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self {
+      #[cfg(feature = "role-obj")]
+      Self::Local(store) => store.range_read_with_session(session, range).await,
+      #[cfg(feature = "role-obj")]
+      Self::Pool(pool) => pool.range_read_with_session(session, range).await,
+      Self::Remote(client) => client.range_read_with_session(session, range).await,
     }
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -610,6 +709,20 @@ impl ObjStreamStore for NodeObjStore {
       #[cfg(feature = "role-obj")]
       Self::Pool(pool) => pool_get_stream(pool, req, on_chunk).await,
       Self::Remote(client) => client.get_stream(req, on_chunk).await,
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self {
+      #[cfg(feature = "role-obj")]
+      Self::Local(store) => store.probe_direct_transfer(key, range).await,
+      #[cfg(feature = "role-obj")]
+      Self::Pool(pool) => pool.probe_direct_transfer_drive(key, range).await,
+      Self::Remote(client) => client.probe_direct_transfer(key, range).await,
     }
   }
 }

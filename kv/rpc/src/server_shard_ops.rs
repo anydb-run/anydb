@@ -8,7 +8,7 @@ use anydb_kv_txn::{
   participant_prepare_with_guard, participant_status, participant_unlock_with_gate,
 };
 use anydb_spi_kv::{LockMode, LockWaitPolicy};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
@@ -25,7 +25,9 @@ use crate::{
   server_shard::{MAX_KEY_LEN, ShardKvStore},
 };
 
-impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
+impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallClock>
+  ShardKvStore<O, D, W>
+{
   pub(super) async fn txn_prepare_impl(
     &self,
     shard: ShardId,

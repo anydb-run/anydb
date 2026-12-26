@@ -16,7 +16,9 @@ use std::{
 };
 
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
-use anydb_spi_obj::{ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  ChecksumAlg, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
+};
 use anydb_spi_type::Epoch;
 use hio::{Runtime, select, spawn_local, yield_now};
 
@@ -97,7 +99,7 @@ fn same_core_concurrent_writes_fences_deletes_and_reads_never_corrupt_wal() {
               .put(&k_del, b"ephemeral", PutCond::overwrite())
               .await
               .unwrap();
-            let _ = s.delete(&k_del).await.unwrap();
+            let _ = s.delete(&k_del, DeleteCond::any()).await.unwrap();
           }
           if round % 40 == 39 {
             let _ = s.checkpoint_catalog().await.unwrap();
@@ -123,7 +125,7 @@ fn same_core_concurrent_writes_fences_deletes_and_reads_never_corrupt_wal() {
             .await
             .unwrap();
           if step % 10 == 9 {
-            let _ = s.delete(&k).await.unwrap();
+            let _ = s.delete(&k, DeleteCond::any()).await.unwrap();
           }
           if step % 35 == 34 {
             let _ = s.seal_active_segment().await.unwrap();
@@ -384,7 +386,7 @@ fn step_poll_cancel_get_head_range_list_during_dense_mut_and_checkpoint_reopen_c
             .unwrap();
         }
         if step % 5 == 4 {
-          let _ = s1_mut.delete(&k).await.unwrap();
+          let _ = s1_mut.delete(&k, DeleteCond::any()).await.unwrap();
           out.insert(k_str, None);
         } else {
           let val = format!("step-v{step:03}-epoch-{epoch}-{}", "z".repeat(48)).into_bytes();
@@ -541,7 +543,7 @@ fn cross_handle_checkpoint_truncate_never_corrupts_concurrent_readers() {
           .await
           .unwrap();
         if round % 2 == 0 {
-          assert!(s1_w.delete(&k_ephem).await.unwrap());
+          assert!(s1_w.delete(&k_ephem, DeleteCond::any()).await.unwrap());
           expected.insert(k_ephem_str, None);
         } else {
           expected.insert(k_ephem_str, Some(b"ephemeral-payload".to_vec()));

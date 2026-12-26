@@ -79,7 +79,11 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
 
     let rel = KvRelEngine::new(kv.clone());
     rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
+    rel.register_table(
+      OUTBOX_SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
     let out_key_text = raw_object_key(tid.get(), acct.account_id, out_msg.message_id);
     let out_blob_ref = blob_ref(
       1,
@@ -347,7 +351,11 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       .expect("domain");
     let rel = KvRelEngine::new(kv.clone());
     rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
+    rel.register_table(
+      OUTBOX_SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
 
     // 1. Two distinct forward tasks produce distinct unique object keys (even for identical bytes).
     let raw_a = raw_mail("fwd-a", b"shared-payload");
@@ -665,7 +673,11 @@ fn mail_reclaim_rejects_corrupt_event_payload_without_fallback() {
 
     let rel = KvRelEngine::new(kv);
     rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
+    rel.register_table(
+      OUTBOX_SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
     let mut legacy_payload = MailEventPayload::default().encode();
     legacy_payload[4] = 99;
     let ev_entry = OutboxEntry {

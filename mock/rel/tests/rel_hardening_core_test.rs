@@ -200,7 +200,7 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
     let fence = engine.kv().shard_fence(raw_key.as_slice()).expect("fence");
     let mut kv_txn = engine.kv().begin(None).await.expect("kv begin");
     kv_txn
-      .put(raw_key.into_vec(), conformance::CORRUPT_SROW_BYTES.to_vec())
+      .put(raw_key.into_vec(), conformance::CORRUPT_ROW_BYTES.to_vec())
       .expect("kv put");
     kv_txn
       .put(b"opaque/key".to_vec(), b"opaque-val".to_vec())

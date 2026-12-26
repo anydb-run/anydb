@@ -12,7 +12,7 @@ use anydb_kv_lsm::{
   DEFAULT_MEMTABLE_MAX_BYTE, LsmCfg, LsmEngine, LsmErr, SharedWalSegCache, WalSegCacheStats,
 };
 use anydb_spi_cache::BlockCache;
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
@@ -313,21 +313,6 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     Ok(held.engine.clone())
   }
 
-  /// Gracefully drains `shard_id`, flushing WAL and MemTable to fenced object storage.
-  pub async fn drain_shard(&self, shard_id: ShardId) -> ShardResult<()> {
-    let engine = {
-      let mut map = self.held_map.borrow_mut();
-      let held = map
-        .get_mut(&shard_id)
-        .ok_or(ShardErr::ShardNotHeld(shard_id))?;
-      held.draining = true;
-      held.engine.clone()
-    };
-    engine.close().await?;
-    self.held_map.borrow_mut().remove(&shard_id);
-    Ok(())
-  }
-
   /// Records one key access inside the sliding-window hotspot tracker.
   ///
   /// The tracker is allocated lazily on the first recorded access, so a manager
@@ -380,5 +365,22 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       new_owner,
       topo_op,
     })
+  }
+}
+
+impl<O: ObjStore + ObjStreamStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
+  /// Gracefully drains `shard_id`, flushing WAL and MemTable to fenced object storage.
+  pub async fn drain_shard(&self, shard_id: ShardId) -> ShardResult<()> {
+    let engine = {
+      let mut map = self.held_map.borrow_mut();
+      let held = map
+        .get_mut(&shard_id)
+        .ok_or(ShardErr::ShardNotHeld(shard_id))?;
+      held.draining = true;
+      held.engine.clone()
+    };
+    engine.close().await?;
+    self.held_map.borrow_mut().remove(&shard_id);
+    Ok(())
   }
 }

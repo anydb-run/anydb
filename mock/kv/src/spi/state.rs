@@ -329,14 +329,6 @@ pub(super) fn wake_all(waker_li: Vec<Waker>) {
   }
 }
 
-pub(super) fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
-  match (prev, next) {
-    (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),
-    (a, b) if a == b => Ok(a),
-    _ => Err(KvErr::Conflict),
-  }
-}
-
 pub(super) fn latest_from_ver(ver_li: &VerLi, read_ts: HlcTs) -> Option<Vec<u8>> {
   for (ts, val) in ver_li.iter().rev() {
     if *ts <= read_ts {

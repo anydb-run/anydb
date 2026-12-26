@@ -11,8 +11,8 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{spawn_local, time::sleep};
@@ -77,14 +77,9 @@ impl ObjStore for FaultStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     self.maybe_delay().await;
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.maybe_delay().await;
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -139,7 +134,7 @@ async fn o02_delete_never_resurrects_after_reconnect_on_3_and_5_replicas() {
     for i in 0..fail_cnt {
       assert!(wal.set_online(&format!("r{i}"), false));
     }
-    assert!(wal.delete(&key).await.unwrap());
+    assert!(wal.delete(&key, DeleteCond::any()).await.unwrap());
     for i in 0..fail_cnt {
       assert!(wal.set_online(&format!("r{i}"), true));
     }
@@ -195,31 +190,35 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
 
     assert!(matches!(
       wal.put(&key, b"x", PutCond::overwrite()).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal.get(&key).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal.head(&key).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal.range_read(&key, RangeSpec { off: 0, len: 1 }).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
-      wal.delete(&key).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      wal.delete(&key, DeleteCond::any()).await,
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
-      wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10)).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      wal
+        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10))
+        .await,
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
-      wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0)).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      wal
+        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0))
+        .await,
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal
@@ -229,7 +228,7 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
           limit: 10,
         })
         .await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal
@@ -239,7 +238,7 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
           limit: 0,
         })
         .await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal
@@ -248,17 +247,17 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
           || async { Ok(None) }
         )
         .await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal
         .get_stream(StreamGetReq::new(key.clone()), |_| async { Ok(()) })
         .await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
     assert!(matches!(
       wal.fence_epoch("scope", Epoch(9)).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
   }
 }
@@ -320,7 +319,7 @@ async fn o02_slow_tail_does_not_block_confirmed_quorum() {
       .unwrap();
     assert_eq!(total, 128);
     assert_eq!(got.len(), 128);
-    assert!(wal.delete(&key).await.unwrap());
+    assert!(wal.delete(&key, DeleteCond::any()).await.unwrap());
     let elapsed = t0.elapsed();
     assert!(
       elapsed < Duration::from_millis(250),
@@ -375,7 +374,7 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
       .await
       .unwrap();
     if i % 4 == 1 {
-      assert!(wal.delete(&k).await.unwrap());
+      assert!(wal.delete(&k, DeleteCond::any()).await.unwrap());
     } else {
       expected.push(name);
     }
@@ -545,7 +544,7 @@ async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
               (OpKind::PutIfAbsent(val), ret)
             }
             2 => {
-              let r = w.delete(&k).await;
+              let r = w.delete(&k, DeleteCond::any()).await;
               let ret = match r {
                 Ok(b) => OpRet::Deleted(b),
                 Err(_) => OpRet::Err,
@@ -553,7 +552,7 @@ async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
               (OpKind::Delete, ret)
             }
             3 => {
-              let r = w.delete_if_version(&k, want_ver).await;
+              let r = w.delete(&k, DeleteCond::if_version(want_ver)).await;
               let ret = match r {
                 Ok(b) => OpRet::Deleted(b),
                 Err(_) => OpRet::Err,

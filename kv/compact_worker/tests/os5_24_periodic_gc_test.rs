@@ -28,7 +28,8 @@ use anydb_kv_format::{
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactErr, CompactScheduler, GcWatermark, SstId};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{
@@ -59,6 +60,24 @@ struct RaceObj {
   on_edit_list_once: ListHook,
 }
 
+impl ObjStreamStore for RaceObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for RaceObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.inner.put(key, data, cond).await
@@ -81,12 +100,8 @@ impl ObjStore for RaceObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -209,7 +224,7 @@ fn os5_24_concurrent_checkpoint_prune_converges_without_corrupt_format() -> Test
       let ek65 = ObjKey::parse(&manifest_edit_key(shard_id, 65))?;
       let ek129 = ObjKey::parse(&manifest_edit_key(shard_id, 129))?;
       poll_ready(inner_c.put(&mk, &ckpt_bytes, PutCond::overwrite()))?;
-      let _ = poll_ready(inner_c.delete(&ek65))?;
+      let _ = poll_ready(inner_c.delete(&ek65, DeleteCond::any()))?;
       poll_ready(inner_c.put(&ek129, &edit_bytes, PutCond::overwrite()))?;
       Ok(())
     }));

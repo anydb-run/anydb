@@ -4,7 +4,7 @@ use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
 use anydb_spi_kv::KvErr;
 use anydb_spi_rel::RelErr;
-use anydb_spi_tenant::Error as SpiError;
+use anydb_spi_tenant::TenantErr;
 
 /// Result alias for tenant core operations.
 pub type Result<T> = CoreResult<T, Error>;
@@ -13,7 +13,7 @@ pub type Result<T> = CoreResult<T, Error>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
   /// Tenant SPI contract error.
-  Spi(SpiError),
+  Spi(TenantErr),
   /// Relational static-table engine error.
   Rel(RelErr),
   /// Underlying KV error.
@@ -50,8 +50,8 @@ impl fmt::Display for Error {
 
 impl CoreError for Error {}
 
-impl From<SpiError> for Error {
-  fn from(value: SpiError) -> Self {
+impl From<TenantErr> for Error {
+  fn from(value: TenantErr) -> Self {
     Self::Spi(value)
   }
 }

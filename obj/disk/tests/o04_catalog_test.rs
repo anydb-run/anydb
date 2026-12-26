@@ -15,8 +15,8 @@ use anydb_obj_disk::{
   DiskCfg, DiskObjStore, STANDALONE_VOL_ID, SyncPolicy, prefix_upper_bound,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
-  StreamClass,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore,
+  PutCond, StreamClass,
 };
 use anydb_spi_type::Epoch;
 use hio::Runtime;
@@ -226,7 +226,7 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
 
     // 6. Overlay live put + delete over the 1M-key index and reopen.
     let k_del = ObjKey::parse("pfx/a/018").unwrap();
-    assert!(store.delete(&k_del).await.unwrap());
+    assert!(store.delete(&k_del, DeleteCond::any()).await.unwrap());
     let k_new = ObjKey::parse("pfx/a/018b").unwrap();
     store
       .put(&k_new, b"overlay", PutCond::if_absent())
@@ -282,7 +282,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     for i in [2_u32, 7, 15] {
       let key_s = format!("rec/k{i:02}");
       let key = ObjKey::parse(&key_s).unwrap();
-      assert!(store.delete(&key).await.unwrap());
+      assert!(store.delete(&key, DeleteCond::any()).await.unwrap());
       published.remove(&key_s);
     }
     let ckpt = store.checkpoint_catalog().await.unwrap();
@@ -297,7 +297,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     published.insert("rec/k25".to_owned(), b"fenced-v1".to_vec());
 
     let rm_post = ObjKey::parse("rec/k04").unwrap();
-    assert!(store.delete(&rm_post).await.unwrap());
+    assert!(store.delete(&rm_post, DeleteCond::any()).await.unwrap());
     published.remove("rec/k04");
     drop(store);
 

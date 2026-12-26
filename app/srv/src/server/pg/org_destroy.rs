@@ -6,7 +6,7 @@
 
 use anydb_pg_engine::{EngineCtx, PgTenantDestroy};
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{Result as SpiResult, TenantDestroySpi};
+use anydb_spi_tenant::{TenantDestroySpi, TenantResult};
 use anydb_spi_type::{DeadlineMs, TenantId};
 
 /// Static-dispatch PostgreSQL + control-plane tenant destroy coordinator.
@@ -28,7 +28,7 @@ impl<B: KvStore + Clone + 'static> TenantDestroySpi for StaticTenantDestroy<'_, 
     &self,
     tenant_id: TenantId,
     deadline: Option<DeadlineMs>,
-  ) -> SpiResult<u64> {
+  ) -> TenantResult<u64> {
     let _pg = PgTenantDestroy::new(self.engine)
       .prepare_tenant_destroy(tenant_id, deadline)
       .await?;
@@ -45,7 +45,7 @@ impl<B: KvStore + Clone + 'static> TenantDestroySpi for StaticTenantDestroy<'_, 
     tenant_id: TenantId,
     reclaim_token: u64,
     deadline: Option<DeadlineMs>,
-  ) -> SpiResult<()> {
+  ) -> TenantResult<()> {
     PgTenantDestroy::new(self.engine)
       .finish_tenant_destroy(tenant_id, reclaim_token, deadline)
       .await?;

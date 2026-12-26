@@ -3,15 +3,16 @@
 use core::future::Future;
 
 use anydb_spi_obj::{
-  ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjMeta, ObjResult, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  ChecksumAlg, ChecksumHasher, CodecKind, DirectBypassReason, DirectTransferProbe, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 
 use crate::{
+  catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   gc::GcIntentReq,
-  io::{CasCommitInput, ChunkWriteReq},
-  types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, chunk_limit_for_profile},
+  io::{CasCommitInput, ChunkWriteReq, ReadTarget},
+  types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, PoolCodec, chunk_limit_for_profile},
 };
 
 const MAX_RANGE_WINDOW_BYTES: usize = DEFAULT_HOT_CHUNK_BYTE;
@@ -212,14 +213,14 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       return Ok(0);
     }
 
-    if let Some(inline) = target.inline_data.take() {
+    if let Some(mut inline) = target.inline_data.take() {
       if req.range.is_none() {
         target.loc.checksum.verify(&inline)?;
       }
-      if req_start == 0 && req_end == inline.len() as u64 && inline.len() <= req.chunk_byte {
-        let len = inline.len() as u64;
+      if req_start == 0 && req_end <= req.chunk_byte as u64 {
+        inline.truncate(req_end as usize);
         on_chunk(inline).await?;
-        return Ok(len);
+        return Ok(req_end);
       }
       let mut total = 0_u64;
       for slice in inline[req_start as usize..req_end as usize].chunks(req.chunk_byte) {
@@ -296,7 +297,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
         break;
       }
 
-      let plain = self
+      let mut plain = self
         .read_chunk_verified(&req.key, &target, chunk_idx, chunk)
         .await
         .map_err(ObjErr::from)?;
@@ -312,8 +313,10 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
 
       let slice_start = req_start.saturating_sub(cursor) as usize;
       let slice_end = (req_end.min(chunk_end) - cursor) as usize;
-      if slice_start == 0 && slice_end == plain.len() && plain.len() <= req.chunk_byte {
-        total_sent = total_sent.saturating_add(plain.len() as u64);
+      if slice_start == 0 && slice_end <= req.chunk_byte {
+        let out_len = slice_end as u64;
+        plain.truncate(slice_end);
+        total_sent = total_sent.saturating_add(out_len);
         on_chunk(plain).await?;
       } else {
         for out_slice in plain[slice_start..slice_end].chunks(req.chunk_byte) {
@@ -335,5 +338,97 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     }
 
     Ok(total_sent)
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self.prepare_direct_target(key, range).await? {
+      Ok(_target) => Ok(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::Unsupported,
+        len: match range {
+          Some(r) => u64::from(r.len),
+          None => _target.loc.orig_len,
+        },
+        checksum: _target.loc.checksum,
+      }),
+      Err(bypass) => Ok(bypass),
+    }
+  }
+}
+
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  async fn prepare_direct_target(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<Result<ReadTarget<B>, DirectTransferProbe>> {
+    let target = self.resolve_for_read(key).await.map_err(ObjErr::from)?;
+    let (req_start, req_end) = match range {
+      Some(r) => r.resolve(target.loc.orig_len)?,
+      None => (0, target.loc.orig_len),
+    };
+    let len = req_end.saturating_sub(req_start);
+    if len == 0 {
+      return Ok(Err(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::EmptyRange,
+        len: 0,
+        checksum: target.loc.checksum,
+      }));
+    }
+    if target.inline_data.is_some()
+      || target.chunks.len() != 1
+      || !matches!(target.codec, PoolCodec::Direct { .. })
+    {
+      return Ok(Err(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::NotSingleRawDrive,
+        len,
+        checksum: target.loc.checksum,
+      }));
+    }
+    let chunk = target.chunks[0];
+    if target.loc.codec != CodecKind::Raw || chunk.codec != CodecKind::Raw {
+      return Ok(Err(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::CompressedCodec(chunk.codec),
+        len,
+        checksum: target.loc.checksum,
+      }));
+    }
+    Ok(Ok(target))
+  }
+}
+
+impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  /// Probes direct pinned-handle transfer for single-drive `1+0 Raw` objects when the backing
+  /// drive store implements [`ObjStreamStore`].
+  pub async fn probe_direct_transfer_drive(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    let target = match self.prepare_direct_target(key, range).await? {
+      Ok(target) => target,
+      Err(bypass) => return Ok(bypass),
+    };
+    let Some((_, Some(drive))) = target
+      .drive_li
+      .first()
+      .filter(|(_, d)| d.is_some())
+      .or_else(|| target.fallback_li.first().filter(|(_, d)| d.is_some()))
+    else {
+      return Err(ObjErr::Backend("single drive unavailable".into()));
+    };
+    let shard_key = make_chunk_shard_key(
+      target.loc.pool_id,
+      target.loc.set_id,
+      target.loc.version,
+      0,
+      key,
+      0,
+    )
+    .map_err(ObjErr::from)?;
+    drive.probe_direct_transfer(&shard_key, range).await
   }
 }

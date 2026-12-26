@@ -1,21 +1,11 @@
-//! Epoch-tagged CRC32-framed binary codec for `quepaxa_io::PersistRecord` batches.
+//! Zero-copy borrowed wire views and `icode` record representations for consensus WAL frames.
 
 use memento_hash::NodeId;
 use quepaxa_io::{
   PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey, VoterConfig, VoterPhase,
-  crc32_slices,
 };
 
 use crate::error::{DriverErr, DriverResult};
-
-/// Magic prefix identifying a witness durable log frame.
-const FRAME_MAGIC: [u8; 4] = *b"QPXW";
-/// Wire format version byte.
-const FRAME_VER: u8 = 2;
-/// Fixed frame header byte length (`magic + ver + epoch + len + crc32`).
-const FRAME_HEAD_LEN: usize = 4 + 1 + 8 + 4 + 4;
-/// Upper bound rejecting corrupt oversized frame payloads before allocation.
-const MAX_FRAME_BYTE: usize = 64 * 1024 * 1024;
 
 /// Wire representation of a globally unique consensus value identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
@@ -41,13 +31,60 @@ pub struct WireProposal {
   pub payload: Vec<u8>,
 }
 
-#[derive(Default, icode::Encode, icode::Decode)]
+#[derive(icode::Encode)]
+pub(super) struct WireProposalRef<'a> {
+  priority: u64,
+  key: WireValueKey,
+  payload: &'a [u8],
+}
+
+impl<'a> From<&'a Proposal> for WireProposalRef<'a> {
+  #[inline]
+  fn from(p: &'a Proposal) -> Self {
+    Self {
+      priority: p.priority,
+      key: WireValueKey {
+        origin: p.key.origin.0,
+        incarnation: p.key.incarnation,
+        seq: p.key.seq,
+      },
+      payload: p.payload.as_slice(),
+    }
+  }
+}
+
+#[derive(icode::Encode)]
+pub(super) enum WireRegSlotRef<'a> {
+  None,
+  Value(WireProposalRef<'a>),
+  SameAsFirst,
+  SameAsAgg,
+}
+
+#[derive(Default, icode::Decode)]
+pub(super) enum WireRegSlot {
+  #[default]
+  None,
+  Value(WireProposal),
+  SameAsFirst,
+  SameAsAgg,
+}
+
+#[derive(icode::Encode)]
+pub(super) struct WireRegisterRef<'a> {
+  step: u32,
+  first: Option<WireProposalRef<'a>>,
+  agg: WireRegSlotRef<'a>,
+  prev_agg: WireRegSlotRef<'a>,
+}
+
+#[derive(Default, icode::Decode)]
 #[icode(default)]
-struct WireRegister {
+pub(super) struct WireRegister {
   step: u32,
   first: Option<WireProposal>,
-  agg: Option<WireProposal>,
-  prev_agg: Option<WireProposal>,
+  agg: WireRegSlot,
+  prev_agg: WireRegSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
@@ -110,9 +147,19 @@ pub(crate) fn from_wire_voter_cfg(w: WireVoterConfig) -> DriverResult<VoterConfi
   Ok(vc)
 }
 
-#[derive(Default, icode::Encode, icode::Decode)]
+#[derive(icode::Encode)]
+pub(super) struct WireSnapshotRef<'a> {
+  through_slot: u64,
+  state_byte: &'a [u8],
+  crc32: u32,
+  voter_cfg: Option<WireVoterConfig>,
+  pending_cfg: Option<WireVoterConfig>,
+  origin_watermarks: Vec<(u64, u64, u64)>,
+}
+
+#[derive(Default, icode::Decode)]
 #[icode(default)]
-struct WireSnapshot {
+pub(super) struct WireSnapshot {
   through_slot: u64,
   state_byte: Vec<u8>,
   crc32: u32,
@@ -121,8 +168,39 @@ struct WireSnapshot {
   origin_watermarks: Vec<(u64, u64, u64)>,
 }
 
-#[derive(icode::Encode, icode::Decode)]
-enum WireRecord {
+#[derive(icode::Encode)]
+pub(super) enum WireRecordRef<'a> {
+  Register {
+    slot: u64,
+    cfg_epoch: u64,
+    register: WireRegisterRef<'a>,
+  },
+  Decided {
+    slot: u64,
+    proposal: WireProposalRef<'a>,
+  },
+  CommitFrontier {
+    next_commit_slot: u64,
+  },
+  Seq {
+    next_seq: u64,
+  },
+  Incarnation {
+    incarnation: u64,
+  },
+  Snapshot(WireSnapshotRef<'a>),
+  Meta {
+    member_li: Vec<u64>,
+    tick_now: u64,
+    next_seq: u64,
+    next_commit_slot: u64,
+    snap_through: Option<u64>,
+    voter_cfg: Option<WireVoterConfig>,
+  },
+}
+
+#[derive(icode::Decode)]
+pub(super) enum WireRecord {
   Register {
     slot: u64,
     cfg_epoch: u64,
@@ -176,38 +254,60 @@ pub(crate) fn from_wire_proposal(w: WireProposal) -> Proposal {
   }
 }
 
-fn to_wire_record(rec: &PersistRecord) -> WireRecord {
+fn borrow_register(reg: &Register) -> WireRegisterRef<'_> {
+  let agg = if reg.agg_matches_first() {
+    WireRegSlotRef::SameAsFirst
+  } else {
+    match reg.agg.as_ref() {
+      Some(p) => WireRegSlotRef::Value(WireProposalRef::from(p)),
+      None => WireRegSlotRef::None,
+    }
+  };
+  let prev_agg = if reg.prev_agg_matches_first() {
+    WireRegSlotRef::SameAsFirst
+  } else if reg.prev_agg_matches_agg() {
+    WireRegSlotRef::SameAsAgg
+  } else {
+    match reg.prev_agg.as_ref() {
+      Some(p) => WireRegSlotRef::Value(WireProposalRef::from(p)),
+      None => WireRegSlotRef::None,
+    }
+  };
+  WireRegisterRef {
+    step: reg.step,
+    first: reg.first.as_ref().map(WireProposalRef::from),
+    agg,
+    prev_agg,
+  }
+}
+
+pub(super) fn borrow_record(rec: &PersistRecord) -> WireRecordRef<'_> {
   match rec {
     PersistRecord::Register {
       slot,
       cfg_epoch,
       register,
-    } => WireRecord::Register {
+    } => WireRecordRef::Register {
       slot: slot.0,
       cfg_epoch: *cfg_epoch,
-      register: WireRegister {
-        step: register.step,
-        first: register.first.as_ref().map(to_wire_proposal),
-        agg: register.agg.as_ref().map(to_wire_proposal),
-        prev_agg: register.prev_agg.as_ref().map(to_wire_proposal),
-      },
+      register: borrow_register(register),
     },
-    PersistRecord::Decided { slot, proposal } => WireRecord::Decided {
+    PersistRecord::Decided { slot, proposal } => WireRecordRef::Decided {
       slot: slot.0,
-      proposal: to_wire_proposal(proposal),
+      proposal: WireProposalRef::from(proposal),
     },
-    PersistRecord::CommitFrontier { next_commit_slot } => WireRecord::CommitFrontier {
+    PersistRecord::CommitFrontier { next_commit_slot } => WireRecordRef::CommitFrontier {
       next_commit_slot: *next_commit_slot,
     },
-    PersistRecord::Seq { next_seq } => WireRecord::Seq {
+    PersistRecord::Seq { next_seq } => WireRecordRef::Seq {
       next_seq: *next_seq,
     },
-    PersistRecord::Incarnation(incarnation) => WireRecord::Incarnation {
+    PersistRecord::Incarnation(incarnation) => WireRecordRef::Incarnation {
       incarnation: *incarnation,
     },
-    PersistRecord::Snapshot(snap) => WireRecord::Snapshot(WireSnapshot {
+    PersistRecord::Snapshot(snap) => WireRecordRef::Snapshot(WireSnapshotRef {
       through_slot: snap.through_slot.0,
-      state_byte: snap.state_byte.clone(),
+      state_byte: snap.state_byte.as_slice(),
       crc32: snap.crc32,
       voter_cfg: snap.voter_cfg.as_ref().map(to_wire_voter_cfg),
       pending_cfg: snap.pending_cfg.as_ref().map(to_wire_voter_cfg),
@@ -224,7 +324,7 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
       next_commit_slot,
       snap_through,
       voter_cfg,
-    } => WireRecord::Meta {
+    } => WireRecordRef::Meta {
       member_li: member_li.iter().map(|n| n.0).collect(),
       tick_now: *tick_now,
       next_seq: *next_seq,
@@ -235,7 +335,45 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
   }
 }
 
-fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
+fn from_wire_register(w: WireRegister) -> DriverResult<Register> {
+  let first = w.first.map(from_wire_proposal);
+  let agg = match w.agg {
+    WireRegSlot::None => None,
+    WireRegSlot::Value(p) => Some(from_wire_proposal(p)),
+    WireRegSlot::SameAsFirst => Some(
+      first
+        .clone()
+        .ok_or_else(|| DriverErr::CorruptRecord("agg SameAsFirst without first".into()))?,
+    ),
+    WireRegSlot::SameAsAgg => {
+      return Err(DriverErr::CorruptRecord(
+        "agg cannot reference SameAsAgg".into(),
+      ));
+    }
+  };
+  let prev_agg = match w.prev_agg {
+    WireRegSlot::None => None,
+    WireRegSlot::Value(p) => Some(from_wire_proposal(p)),
+    WireRegSlot::SameAsFirst => Some(
+      first
+        .clone()
+        .ok_or_else(|| DriverErr::CorruptRecord("prev_agg SameAsFirst without first".into()))?,
+    ),
+    WireRegSlot::SameAsAgg => Some(
+      agg
+        .clone()
+        .ok_or_else(|| DriverErr::CorruptRecord("prev_agg SameAsAgg without agg".into()))?,
+    ),
+  };
+  Ok(Register {
+    step: w.step,
+    first,
+    agg,
+    prev_agg,
+  })
+}
+
+pub(super) fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
   match w {
     WireRecord::Register {
       slot,
@@ -244,12 +382,7 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
     } => Ok(PersistRecord::Register {
       slot: Slot(slot),
       cfg_epoch,
-      register: Register {
-        step: register.step,
-        first: register.first.map(from_wire_proposal),
-        agg: register.agg.map(from_wire_proposal),
-        prev_agg: register.prev_agg.map(from_wire_proposal),
-      },
+      register: from_wire_register(register)?,
     }),
     WireRecord::Decided { slot, proposal } => Ok(PersistRecord::Decided {
       slot: Slot(slot),
@@ -297,145 +430,4 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
       voter_cfg: voter_cfg.map(from_wire_voter_cfg).transpose()?,
     }),
   }
-}
-
-fn compute_frame_crc(epoch: u64, len: u32, payload: &[u8]) -> u32 {
-  let mut head = [0_u8; 13];
-  head[0] = FRAME_VER;
-  head[1..9].copy_from_slice(&epoch.to_le_bytes());
-  head[9..13].copy_from_slice(&len.to_le_bytes());
-  crc32_slices(&[&head, payload])
-}
-
-/// Encodes one epoch-tagged CRC32-framed batch of [`PersistRecord`] entries.
-pub fn encode_frame(epoch: u64, records: &[PersistRecord]) -> DriverResult<Vec<u8>> {
-  let wire: Vec<WireRecord> = records.iter().map(to_wire_record).collect();
-  let payload = icode::encode(&wire);
-  if payload.len() > MAX_FRAME_BYTE {
-    return Err(DriverErr::Codec(
-      "witness frame exceeds 64 MiB limit".into(),
-    ));
-  }
-  let len = payload.len() as u32;
-  let checksum = compute_frame_crc(epoch, len, &payload);
-  let mut out = Vec::with_capacity(FRAME_HEAD_LEN + payload.len());
-  out.extend_from_slice(&FRAME_MAGIC);
-  out.push(FRAME_VER);
-  out.extend_from_slice(&epoch.to_le_bytes());
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(&checksum.to_le_bytes());
-  out.extend_from_slice(&payload);
-  Ok(out)
-}
-
-enum DecodeFrameOut {
-  Ok {
-    epoch: u64,
-    records: Vec<PersistRecord>,
-    consumed: usize,
-  },
-  Truncated,
-}
-
-fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
-  if bytes.len() < 4 {
-    if bytes != &FRAME_MAGIC[..bytes.len()] {
-      return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
-    }
-    return Ok(DecodeFrameOut::Truncated);
-  }
-  if bytes[0..4] != FRAME_MAGIC {
-    return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
-  }
-  if bytes.len() < FRAME_HEAD_LEN {
-    return Ok(DecodeFrameOut::Truncated);
-  }
-  if bytes[4] != FRAME_VER {
-    return Err(DriverErr::CorruptRecord(
-      format!("unsupported frame version {}", bytes[4]).into(),
-    ));
-  }
-  let epoch = u64::from_le_bytes([
-    bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
-  ]);
-  let len = u32::from_le_bytes([bytes[13], bytes[14], bytes[15], bytes[16]]) as usize;
-  if len > MAX_FRAME_BYTE {
-    return Err(DriverErr::CorruptRecord(
-      "frame payload exceeds limit".into(),
-    ));
-  }
-  let want_crc = u32::from_le_bytes([bytes[17], bytes[18], bytes[19], bytes[20]]);
-  let end = FRAME_HEAD_LEN
-    .checked_add(len)
-    .ok_or_else(|| DriverErr::CorruptRecord("frame length overflow".into()))?;
-  if bytes.len() < end {
-    return Ok(DecodeFrameOut::Truncated);
-  }
-  let payload = &bytes[FRAME_HEAD_LEN..end];
-  let got_crc = crc32_slices(&[&bytes[4..17], payload]);
-  if got_crc != want_crc {
-    return Err(DriverErr::CorruptRecord(
-      format!("frame crc mismatch: expected 0x{want_crc:08x}, got 0x{got_crc:08x}").into(),
-    ));
-  }
-  let wire: Vec<WireRecord> =
-    icode::decode(payload).map_err(|e| DriverErr::Codec(e.to_string().into()))?;
-  let mut records = Vec::with_capacity(wire.len());
-  for item in wire {
-    records.push(from_wire_record(item)?);
-  }
-  Ok(DecodeFrameOut::Ok {
-    epoch,
-    records,
-    consumed: end,
-  })
-}
-
-/// Strictly decodes a single checkpoint frame, rejecting trailing bytes or truncation.
-pub fn decode_checkpoint(bytes: &[u8]) -> DriverResult<(u64, Vec<PersistRecord>)> {
-  match decode_one_frame(bytes)? {
-    DecodeFrameOut::Truncated => Err(DriverErr::CorruptRecord(
-      "truncated checkpoint frame".into(),
-    )),
-    DecodeFrameOut::Ok {
-      epoch,
-      records,
-      consumed,
-    } => {
-      if consumed != bytes.len() {
-        return Err(DriverErr::CorruptRecord(
-          "unexpected trailing bytes in checkpoint".into(),
-        ));
-      }
-      Ok((epoch, records))
-    }
-  }
-}
-
-/// Replays WAL frames with `epoch >= min_epoch`, returning `(records, valid_byte_len)`.
-///
-/// A torn partial final frame at EOF is treated as crash truncation rather than
-/// corruption, while any mid-stream magic/version/CRC mismatch fails explicitly.
-pub fn decode_wal_stream(
-  bytes: &[u8],
-  min_epoch: u64,
-) -> DriverResult<(Vec<PersistRecord>, usize)> {
-  let mut off = 0_usize;
-  let mut out = Vec::new();
-  while off < bytes.len() {
-    match decode_one_frame(&bytes[off..])? {
-      DecodeFrameOut::Truncated => break,
-      DecodeFrameOut::Ok {
-        epoch,
-        records,
-        consumed,
-      } => {
-        if epoch >= min_epoch {
-          out.extend(records);
-        }
-        off += consumed;
-      }
-    }
-  }
-  Ok((out, off))
 }

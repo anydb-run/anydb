@@ -17,9 +17,9 @@ use crate::hstore::codec::{
   sorted_pair_li,
 };
 
-pub(crate) fn fn_exist(
+pub(crate) fn fn_exist<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("exist", arg_li.len()));
@@ -34,9 +34,9 @@ pub(crate) fn fn_exist(
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_defined(
+pub(crate) fn fn_defined<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("defined", arg_li.len()));
@@ -51,9 +51,9 @@ pub(crate) fn fn_defined(
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_delete(
+pub(crate) fn fn_delete<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("delete", arg_li.len()));
@@ -67,9 +67,9 @@ pub(crate) fn fn_delete(
   Ok(OwnedDatum::Text(format_pair_li(&kept).into()))
 }
 
-pub(crate) fn fn_slice(
+pub(crate) fn fn_slice<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("slice", arg_li.len()));
@@ -101,9 +101,9 @@ pub(crate) fn fn_slice(
   Ok(OwnedDatum::Text(format_pair_li(&selected).into()))
 }
 
-pub(crate) fn fn_slice_array(
+pub(crate) fn fn_slice_array<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("slice_array", arg_li.len()));
@@ -171,9 +171,9 @@ pub(crate) fn fn_slice_array(
   Ok(OwnedDatum::Array(array))
 }
 
-pub(crate) fn fn_fetchval(
+pub(crate) fn fn_fetchval<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("fetchval", arg_li.len()));
@@ -188,9 +188,9 @@ pub(crate) fn fn_fetchval(
   Ok(OwnedDatum::Null)
 }
 
-pub(crate) fn fn_exists_any(
+pub(crate) fn fn_exists_any<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("exists_any", arg_li.len()));
@@ -223,9 +223,9 @@ pub(crate) fn fn_exists_any(
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_exists_all(
+pub(crate) fn fn_exists_all<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("exists_all", arg_li.len()));
@@ -258,9 +258,9 @@ pub(crate) fn fn_exists_all(
   Ok(OwnedDatum::Bool(true))
 }
 
-pub(crate) fn fn_hs_contains(
+pub(crate) fn fn_hs_contains<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("hs_contains", arg_li.len()));
@@ -270,9 +270,9 @@ pub(crate) fn fn_hs_contains(
   Ok(OwnedDatum::Bool(is_subset(&right, &left)))
 }
 
-pub(crate) fn fn_hs_contained(
+pub(crate) fn fn_hs_contained<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("hs_contained", arg_li.len()));
@@ -304,9 +304,9 @@ fn is_subset(subset: &[Pair<'_>], superset: &[Pair<'_>]) -> bool {
   true
 }
 
-pub(crate) fn fn_hs_concat(
+pub(crate) fn fn_hs_concat<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("hs_concat", arg_li.len()));

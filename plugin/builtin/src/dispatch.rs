@@ -7,6 +7,19 @@ use anydb_spi_plugin::{
 };
 use anydb_spi_type::{Datum, OwnedDatum};
 
+/// Generic zero-allocation scalar function pointer used for static-host `invoke_scalar` dispatch.
+#[cfg(any(
+  feature = "pg_trgm",
+  feature = "pgcrypto",
+  feature = "uuid_ossp",
+  feature = "citext",
+  feature = "unaccent",
+  feature = "fuzzystrmatch",
+  feature = "pgvector",
+  feature = "hstore"
+))]
+pub(crate) type GenericScalarFnPtr<H> = fn(&[Datum<'_>], &mut H) -> PluginResult<OwnedDatum>;
+
 #[cfg(any(
   feature = "pg_trgm",
   feature = "pgcrypto",
@@ -46,12 +59,12 @@ pub(crate) fn scalar_dispatch_opt_ptr(
   feature = "fuzzystrmatch",
   feature = "pgvector"
 ))]
-pub(crate) fn invoke_scalar_by_table(
+pub(crate) fn invoke_scalar_by_table<H: PluginHost + ?Sized>(
   func_li: &[SpiPluginFuncDef],
-  ptr_li: &[ScalarPluginFnPtr],
+  ptr_li: &[GenericScalarFnPtr<H>],
   name: &str,
   arg_li: &[Datum<'_>],
-  host: &mut dyn PluginHost,
+  host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let mut matched_name: Option<&str> = None;
   for (def, &ptr) in func_li.iter().zip(ptr_li) {
@@ -73,12 +86,12 @@ pub(crate) fn invoke_scalar_by_table(
 }
 
 #[cfg(feature = "hstore")]
-pub(crate) fn invoke_scalar_by_opt_table(
+pub(crate) fn invoke_scalar_by_opt_table<H: PluginHost + ?Sized>(
   func_li: &[SpiPluginFuncDef],
-  ptr_li: &[Option<ScalarPluginFnPtr>],
+  ptr_li: &[Option<GenericScalarFnPtr<H>>],
   name: &str,
   arg_li: &[Datum<'_>],
-  host: &mut dyn PluginHost,
+  host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let mut matched_name: Option<&str> = None;
   for (def, &ptr) in func_li.iter().zip(ptr_li) {

@@ -16,7 +16,6 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_spi_kv.workspace = true
-anydb_spi_sql.workspace = true
 anydb_spi_type.workspace = true
 hio.workspace = true
 hio_chan = { workspace = true, features = ["rt"] }

@@ -9,7 +9,7 @@ pub type Result<T> = CoreResult<T, Error>;
 #[derive(Debug)]
 pub enum Error {
   /// Tenant SPI contract error.
-  Spi(anydb_spi_tenant::Error),
+  Spi(anydb_spi_tenant::TenantErr),
   /// Relational engine error.
   Rel(anydb_spi_rel::RelErr),
   /// KV storage error.
@@ -49,8 +49,8 @@ impl fmt::Display for Error {
 
 impl CoreError for Error {}
 
-impl From<anydb_spi_tenant::Error> for Error {
-  fn from(value: anydb_spi_tenant::Error) -> Self {
+impl From<anydb_spi_tenant::TenantErr> for Error {
+  fn from(value: anydb_spi_tenant::TenantErr) -> Self {
     Self::Spi(value)
   }
 }

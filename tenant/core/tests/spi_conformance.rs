@@ -8,15 +8,15 @@ use core::{
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_tenant::conformance::{
-  verify_authorize_intersection, verify_bad_credential, verify_cascade_tenant_destroy,
-  verify_engine_auth, verify_gate_blocked_auth, verify_lease_renew, verify_tenant_auth,
-  verify_tenant_destroy, verify_tenant_destroy_ownership,
+  verify_authorize_intersection, verify_cascade_tenant_destroy, verify_engine_auth,
+  verify_gate_blocked_auth, verify_lease_renew, verify_tenant_destroy,
+  verify_tenant_destroy_ownership,
 };
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
 use anydb_spi_tenant::{
-  AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub,
-  EngineLoginReq, Error as SpiError, EventInput, EventScope, LeaseRenewSpi, ProvisionReq,
-  ProvisionRes, Result as SpiResult, RetireReq, TenantAuthSpi, TenantDestroySpi, TriggerCtx,
+  AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineAuthSpi,
+  EngineHub, EngineLoginReq, EventInput, EventScope, LeaseRenewSpi, ProvisionReq, ProvisionRes,
+  RetireReq, TenantDestroySpi, TenantErr, TenantResult, TriggerCtx,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 use anydb_tenant::{ResourceArgs, RuleArgs, TenantPlane};
@@ -44,7 +44,7 @@ impl EngineAdapterSpi for PgAdapter {
     CredentialMode::Required
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if !name.is_empty()
       && name
         .bytes()
@@ -52,29 +52,29 @@ impl EngineAdapterSpi for PgAdapter {
     {
       Ok(())
     } else {
-      Err(SpiError::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     }
   }
 
-  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(raw: &[u8]) -> TenantResult<Vec<u8>> {
     if raw.is_empty() {
-      return Err(SpiError::InvalidConfig("empty pg config".into()));
+      return Err(TenantErr::InvalidConfig("empty pg config".into()));
     }
     Ok(raw.to_vec())
   }
 
-  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, raw: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, raw.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: req.resource_id,
       incarnation: req.incarnation,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }
@@ -172,44 +172,57 @@ fn tenant_plane_passes_auth_spi_conformance() {
       .await
       .expect("grant_only grant");
 
-    let valid_req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let valid_req = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: None,
-      route_slug: Some("acme"),
-      principal_name: "alice",
-      credential_kind: 1,
-      credential: b"s3cr3t",
-      is_tls: true,
+      tenant_hint: Some("acme"),
       sni_host: None,
-    };
-    let bad_req = AuthReq {
-      credential: b"wrong",
-      ..valid_req
+      principal_name: "alice",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
     };
     let resource_id = ResourceId::new(resource.resource_id).expect("resource id");
     let ungranted_id = ResourceId::new(ungranted_resource.resource_id).expect("ungranted id");
 
-    verify_tenant_auth(&plane, &valid_req, &bad_req, resource_id, cap)
+    let lookup = plane
+      .resolve_auth(&valid_req, None, &tok)
       .await
-      .expect("verify_tenant_auth conformance");
-    verify_bad_credential(&plane, &bad_req)
-      .await
-      .expect("verify_bad_credential conformance");
+      .expect("resolve valid");
+    assert_eq!(lookup.tenant.tenant_id, tenant_id.get());
+    assert!(lookup.cred_li.iter().any(|c| c.secret == b"s3cr3t"));
+    assert!(!lookup.cred_li.iter().any(|c| c.secret == b"wrong"));
+    assert_eq!(
+      plane
+        .resolve_auth(
+          &EngineLoginReq {
+            principal_name: "nobody@acme",
+            ..valid_req
+          },
+          None,
+          &tok
+        )
+        .await,
+      Err(TenantErr::NotFound)
+    );
 
-    let both_session = plane
-      .authenticate(&valid_req)
-      .await
-      .expect("auth both")
-      .expect("session");
-    let grant_only_session = plane
-      .authenticate(&AuthReq {
-        principal_name: "grant_only",
-        credential: b"pw",
-        ..valid_req
-      })
-      .await
-      .expect("auth grant_only")
-      .expect("grant_only session");
+    let both_session = AuthSession {
+      tenant_id,
+      principal_id: PrincipalId::new(principal.principal_id).expect("pid"),
+      engine_id: EngineId::PG,
+      cap_mask: cap,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    let grant_only_session = AuthSession {
+      tenant_id,
+      principal_id: PrincipalId::new(grant_only_principal.principal_id).expect("pid"),
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::EMPTY,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
     verify_authorize_intersection(
       &plane,
       &both_session,
@@ -221,31 +234,37 @@ fn tenant_plane_passes_auth_spi_conformance() {
     .await
     .expect("verify_authorize_intersection conformance");
 
-    // SNI precedence > route_slug and require_tls error code alignment.
-    let sni_req = AuthReq {
-      route_slug: Some("nonexistent"),
+    // SNI precedence > tenant_hint and require_tls error code alignment.
+    let sni_req = EngineLoginReq {
+      tenant_hint: Some("nonexistent"),
       sni_host: Some("acme.anydb.local"),
       ..valid_req
     };
-    let sni_sess = plane
-      .authenticate(&sni_req)
+    let sni_lookup = plane
+      .resolve_auth(&sni_req, None, &tok)
       .await
-      .expect("sni auth")
-      .expect("sni session");
-    assert_eq!(sni_sess.tenant_id, tenant_id);
-    assert_eq!(sni_sess.principal_id, both_session.principal_id);
+      .expect("sni auth");
+    assert_eq!(sni_lookup.tenant.tenant_id, tenant_id.get());
+    assert_eq!(
+      sni_lookup.principal.principal_id,
+      both_session.principal_id.get()
+    );
     plane
       .mutate_tenant(TenantId::ROOT, tenant_id, |meta| meta.require_tls = true)
       .await
       .expect("require_tls");
     assert_eq!(
       plane
-        .authenticate(&AuthReq {
-          is_tls: false,
-          ..valid_req
-        })
+        .resolve_auth(
+          &EngineLoginReq {
+            is_tls: false,
+            ..valid_req
+          },
+          None,
+          &tok
+        )
         .await,
-      Err(SpiError::PermissionDenied)
+      Err(TenantErr::PermissionDenied)
     );
     plane
       .mutate_tenant(TenantId::ROOT, tenant_id, |meta| meta.require_tls = false)
@@ -339,17 +358,16 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
     verify_gate_blocked_auth(
       &plane,
       blocked_tid,
-      &AuthReq {
+      &EngineLoginReq {
         engine_id: EngineId::S3,
-        tenant_hint: Some(blocked_tid),
-        route_slug: None,
-        principal_name: "alice",
-        credential_kind: 1,
-        credential: b"s3key",
-        is_tls: true,
+        tenant_hint: Some("frozen"),
         sni_host: None,
+        principal_name: "alice",
+        database_name: "",
+        is_tls: true,
+        default_tenant: None,
       },
-      Some(&blocked_session),
+      (None, Some(&blocked_session)),
       rid,
       CapMask::from_raw(0b01),
     )
@@ -390,7 +408,7 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
         &tok
       )
       .await,
-      Err(SpiError::Timeout)
+      Err(TenantErr::Timeout)
     );
     let lookup = <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::resolve_auth(
       &plane,
@@ -405,7 +423,7 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
         &plane, &lookup, expired, &tok
       )
       .await,
-      Err(SpiError::Timeout)
+      Err(TenantErr::Timeout)
     );
 
     // Lease TTL renewal, expiry eviction, and grace eviction parity.
@@ -443,7 +461,7 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
     assert_eq!(plane.renew_li(None, &tok).await.expect("evict expired"), 0);
     assert_eq!(
       <TenantPlane<_> as anydb_spi_tenant::EngineAuthSpi>::release_conn_lease(&plane, lease2).await,
-      Err(SpiError::NotFound)
+      Err(TenantErr::NotFound)
     );
     plane.set_lease_clock_ms(None);
     verify_lease_renew(&plane)
@@ -513,20 +531,20 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
       .expect("cc");
     let c_child = TenantId::new(c_child_meta.tenant_id).expect("cc id");
     plane.prepare_tenant(c_child).await.expect("prep child");
+    let child_hint = format!("#{}", c_child.get());
     verify_cascade_tenant_destroy(
       &plane,
       c_parent,
       c_child,
       EngineId::PG,
-      &AuthReq {
+      &EngineLoginReq {
         engine_id: EngineId::PG,
-        tenant_hint: Some(c_child),
-        route_slug: None,
-        principal_name: "alice",
-        credential_kind: 1,
-        credential: b"pw",
-        is_tls: true,
+        tenant_hint: Some(&child_hint),
         sni_host: None,
+        principal_name: "alice",
+        database_name: "",
+        is_tls: true,
+        default_tenant: None,
       },
     )
     .await

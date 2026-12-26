@@ -8,7 +8,7 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
 
@@ -31,7 +31,7 @@ pub fn next_dir(tag: &str) -> PathBuf {
   dir
 }
 
-pub async fn open_lsm<O: ObjStore + Clone + 'static>(
+pub async fn open_lsm<O: ObjStore + ObjStreamStore + Clone + 'static>(
   dir: &Path,
   shard_id: u64,
   epoch: u64,

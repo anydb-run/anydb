@@ -1,8 +1,8 @@
 //! Static `EngineAdapterSpi` implementation for the authoritative DNS engine.
 
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, Result,
-  RetireReq,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, RetireReq,
+  TenantErr, TenantResult,
 };
 use anydb_spi_type::EngineId;
 
@@ -18,35 +18,33 @@ impl EngineAdapterSpi for DnsEngineAdapter {
     CredentialMode::None
   }
 
-  fn validate_resource_name(name: &str) -> Result<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     dns_wire::normalize_name(name)
       .ok()
       .filter(|norm| !norm.is_empty())
       .map(|_| ())
-      .ok_or_else(|| anydb_spi_tenant::Error::InvalidResourceName(name.into()))
+      .ok_or_else(|| TenantErr::InvalidResourceName(name.into()))
   }
 
-  fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(anydb_spi_tenant::Error::InvalidConfig(
-        "empty dns zone config".into(),
-      ));
+      return Err(TenantErr::InvalidConfig("empty dns zone config".into()));
     }
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> Result<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: req.resource_id,
       incarnation: req.incarnation,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> Result<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }

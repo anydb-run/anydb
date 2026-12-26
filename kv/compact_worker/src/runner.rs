@@ -11,7 +11,7 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use anydb_kv_compact_spi::{ClaimedJob, CompactionsStore, JobExtMeta, map_obj_err};
 use anydb_spi_compact::{CompactErr, CompactResult, CompactionJob};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjStore};
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjStore, ObjStreamStore};
 use anydb_spi_type::{Epoch, JobId};
 use hio::{
   Either, JoinHandle, select, spawn_local,
@@ -232,7 +232,7 @@ pub async fn discover_scope_li<O: ObjStore>(obj: &O) -> CompactResult<Vec<String
   Ok(scope_set.into_iter().collect())
 }
 
-async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
+async fn execute_claimed_job<O: ObjStore + ObjStreamStore + Clone>(task: ExecTask<O>) {
   if task.released.get() {
     return;
   }
@@ -424,7 +424,7 @@ pub async fn run_worker_and_gc_loop<O, S, F>(
   on_event: F,
 ) -> CompactResult<S::Output>
 where
-  O: ObjStore + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
   S: Future,
   F: FnMut(WorkerLoopEvent<'_>) + 'static,
 {
@@ -541,7 +541,7 @@ where
 /// `Submitted` via [`CompactionsStore::release_worker_jobs`].
 pub async fn run_worker_loop<O, S>(obj: O, cfg: &LoopCfg, stop_fut: S) -> CompactResult<S::Output>
 where
-  O: ObjStore + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
   S: Future,
 {
   let discovery = ObjPrefixDiscovery {
@@ -560,7 +560,7 @@ pub async fn run_worker_loop_with<O, S, D>(
   mut discovery: D,
 ) -> CompactResult<S::Output>
 where
-  O: ObjStore + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
   S: Future,
   D: ScopeDiscovery,
 {

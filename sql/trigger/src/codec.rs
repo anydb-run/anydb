@@ -9,7 +9,8 @@
 use anydb_base::{Error as BaseError, decode_datum, encode_datum};
 use crc32c_simd::crc32c;
 use tier_codec::{
-  CodecError, DEFAULT_MAX_FRAME_RAW_BYTES, TierProfile, pack_crc_frame, unpack_crc_frame,
+  CodecError, DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile, pack_crc_frame,
+  unpack_crc_frame,
 };
 
 use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
@@ -17,14 +18,8 @@ use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
 const FRAME_MAGIC: [u8; 4] = *b"TCF1";
 
 fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError> {
-  pack_crc_frame(
-    &FRAME_MAGIC,
-    TierProfile::Hot,
-    raw,
-    DEFAULT_MAX_FRAME_RAW_BYTES,
-    crc32c,
-  )
-  .map_err(|err| match err {
+  let policy = DefaultCodecPolicy::new();
+  pack_crc_frame(&FRAME_MAGIC, TierProfile::Hot, raw, &policy, crc32c).map_err(|err| match err {
     CodecError::RawLenExceeded { .. } => {
       EngineError::SpillCodec("transition segment exceeds max frame size")
     }

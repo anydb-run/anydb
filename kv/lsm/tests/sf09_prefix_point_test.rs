@@ -1,6 +1,8 @@
-use core::{cell::Cell, mem::size_of};
+use core::{cell::Cell, future::Future, mem::size_of};
 use std::{
-  env, fs,
+  env,
+  error::Error,
+  fs,
   path::PathBuf,
   process,
   rc::Rc,
@@ -15,7 +17,8 @@ use anydb_kv_format::{
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
@@ -43,6 +46,24 @@ impl ReadCounterObj {
   }
 }
 
+impl ObjStreamStore for ReadCounterObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for ReadCounterObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.inner.put(key, data, cond).await
@@ -65,12 +86,8 @@ impl ObjStore for ReadCounterObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -83,17 +100,25 @@ impl ObjStore for ReadCounterObj {
 }
 
 fn encode_mvcc_test_key(user_key: &[u8], ts: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(user_key.len() + 12);
+  let mut out = Vec::with_capacity(user_key.len() + 13);
   out.extend_from_slice(user_key);
   out.extend_from_slice(&(!ts).to_be_bytes());
   out.extend_from_slice(&(!0_u32).to_be_bytes());
+  out.push(0x01);
+  out
+}
+
+fn encode_mvcc_start(user_key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(user_key.len() + 13);
+  out.extend_from_slice(user_key);
+  out.extend_from_slice(&[0x00; 13]);
   out
 }
 
 fn encode_mvcc_end(user_key: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(user_key.len() + 12);
+  let mut out = Vec::with_capacity(user_key.len() + 13);
   out.extend_from_slice(user_key);
-  out.extend_from_slice(&[0xFF; 12]);
+  out.extend_from_slice(&[0xFF; 13]);
   out
 }
 
@@ -322,4 +347,161 @@ async fn rv55_01_default_full_key_cfg_get_latest_by_prefix_no_false_negatives() 
   ));
 
   let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn sf12_split_comparer_isolates_prefix_keys_a_and_ab() -> Result<(), Box<dyn Error>> {
+  let obj = ReadCounterObj::new();
+  let dir = temp_cache_dir("sf12_split_prefix");
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+  let driver = hio::try_current_driver().ok_or("active hio driver")?;
+  let region = open_region_cache(driver, RegionCfg::new(&dir, 4, 64 * 1024)).await?;
+  let cache = HybridCache::new(512 * 1024, region, obj.clone());
+  let mut cfg = LsmCfg::new(72, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.filter_key_domain = FilterKeyDomain::UserKeyPrefix;
+  let engine = LsmEngine::open(cfg, obj, cache).await?;
+
+  let k_a_100 = encode_mvcc_test_key(b"a", 100);
+  let k_a_200 = encode_mvcc_test_key(b"a", 200);
+  let k_a0_150 = encode_mvcc_test_key(b"a\x00", 150);
+  let k_ab_300 = encode_mvcc_test_key(b"ab", 300);
+
+  engine
+    .write_batch(
+      vec![
+        WalOp::put(k_ab_300.clone(), b"val_ab_300".to_vec()),
+        WalOp::put(k_a0_150.clone(), b"val_a0_150".to_vec()),
+        WalOp::put(k_a_100.clone(), b"val_a_100".to_vec()),
+        WalOp::put(k_a_200.clone(), b"val_a_200".to_vec()),
+      ],
+      None,
+    )
+    .await?;
+
+  // Range `[a||0x00*13, a||0xFF*13)` must never include `b"a\x00"` or `b"ab"`.
+  let rows_a = engine
+    .scan(&encode_mvcc_start(b"a"), &encode_mvcc_end(b"a"), false, 16)
+    .await?;
+  assert_eq!(
+    rows_a,
+    vec![
+      (k_a_200.clone(), b"val_a_200".to_vec()),
+      (k_a_100.clone(), b"val_a_100".to_vec()),
+    ]
+  );
+
+  // Prefix point lookup at ts=150 for `b"a"` must hit `k_a_100`, isolated from `b"a\x00"` and `b"ab"`.
+  let seek_a_150 = encode_mvcc_test_key(b"a", 150);
+  assert_eq!(
+    engine
+      .get_latest_by_prefix(b"a", &seek_a_150, &encode_mvcc_end(b"a"))
+      .await?,
+    Some((k_a_100.clone(), b"val_a_100".to_vec()))
+  );
+
+  let seek_ab_500 = encode_mvcc_test_key(b"ab", 500);
+  assert_eq!(
+    engine
+      .get_latest_by_prefix(b"ab", &seek_ab_500, &encode_mvcc_end(b"ab"))
+      .await?,
+    Some((k_ab_300.clone(), b"val_ab_300".to_vec()))
+  );
+
+  // Full scan preserves `user_key` ascending then timestamp descending order.
+  let all = engine.scan(&[], &[], false, 16).await?;
+  let keys: Vec<&[u8]> = all.iter().map(|(k, _)| k.as_slice()).collect();
+  assert_eq!(
+    keys,
+    vec![
+      k_a_200.as_slice(),
+      k_a_100.as_slice(),
+      k_a0_150.as_slice(),
+      k_ab_300.as_slice(),
+    ]
+  );
+
+  let _ = fs::remove_dir_all(dir);
+  Ok(())
+}
+
+#[hio::test]
+async fn sf12_same_sst_flush_and_reopen_isolates_prefix_keys_a_and_ab() -> Result<(), Box<dyn Error>>
+{
+  let obj = ReadCounterObj::new();
+  let dir1 = temp_cache_dir("sf12_same_sst_1");
+  let dir2 = temp_cache_dir("sf12_same_sst_2");
+  let _ = fs::remove_dir_all(&dir1);
+  let _ = fs::remove_dir_all(&dir2);
+  let _ = fs::create_dir_all(&dir1);
+  let _ = fs::create_dir_all(&dir2);
+  let driver = hio::try_current_driver().ok_or("active hio driver")?;
+  let region1 = open_region_cache(driver.clone(), RegionCfg::new(&dir1, 4, 64 * 1024)).await?;
+  let cache1 = HybridCache::new(512 * 1024, region1, obj.clone());
+  let mut cfg = LsmCfg::new(73, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.filter_key_domain = FilterKeyDomain::UserKeyPrefix;
+  let engine1 = LsmEngine::open(cfg.clone(), obj.clone(), cache1).await?;
+
+  let k_a_100 = encode_mvcc_test_key(b"a", 100);
+  let k_a_200 = encode_mvcc_test_key(b"a", 200);
+  let k_a0_150 = encode_mvcc_test_key(b"a\x00", 150);
+  let k_ab_300 = encode_mvcc_test_key(b"ab", 300);
+
+  engine1
+    .write_batch(
+      vec![
+        WalOp::put(k_ab_300.clone(), b"val_ab_300".to_vec()),
+        WalOp::put(k_a0_150.clone(), b"val_a0_150".to_vec()),
+        WalOp::put(k_a_100.clone(), b"val_a_100".to_vec()),
+        WalOp::put(k_a_200.clone(), b"val_a_200".to_vec()),
+      ],
+      None,
+    )
+    .await?;
+  engine1.flush().await?;
+  drop(engine1);
+
+  let region2 = open_region_cache(driver, RegionCfg::new(&dir2, 4, 64 * 1024)).await?;
+  let cache2 = HybridCache::new(512 * 1024, region2, obj.clone());
+  let engine2 = LsmEngine::open(cfg, obj, cache2).await?;
+
+  // Exact point lookups from the single flushed SST under Split order.
+  assert_eq!(engine2.get(&k_a_200).await?, Some(b"val_a_200".to_vec()));
+  assert_eq!(engine2.get(&k_a_100).await?, Some(b"val_a_100".to_vec()));
+  assert_eq!(engine2.get(&k_a0_150).await?, Some(b"val_a0_150".to_vec()));
+  assert_eq!(engine2.get(&k_ab_300).await?, Some(b"val_ab_300".to_vec()));
+
+  // Prefix range scan and prefix point lookup on reopened SST.
+  let rows_a = engine2
+    .scan(&encode_mvcc_start(b"a"), &encode_mvcc_end(b"a"), false, 16)
+    .await?;
+  assert_eq!(
+    rows_a,
+    vec![
+      (k_a_200.clone(), b"val_a_200".to_vec()),
+      (k_a_100.clone(), b"val_a_100".to_vec()),
+    ]
+  );
+
+  let seek_a_150 = encode_mvcc_test_key(b"a", 150);
+  assert_eq!(
+    engine2
+      .get_latest_by_prefix(b"a", &seek_a_150, &encode_mvcc_end(b"a"))
+      .await?,
+    Some((k_a_100.clone(), b"val_a_100".to_vec()))
+  );
+
+  let seek_ab_500 = encode_mvcc_test_key(b"ab", 500);
+  assert_eq!(
+    engine2
+      .get_latest_by_prefix(b"ab", &seek_ab_500, &encode_mvcc_end(b"ab"))
+      .await?,
+    Some((k_ab_300.clone(), b"val_ab_300".to_vec()))
+  );
+
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
+  Ok(())
 }

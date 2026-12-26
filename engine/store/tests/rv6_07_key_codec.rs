@@ -43,7 +43,6 @@ fn colocated_fts_table() -> TableMeta {
     version: SchemaVer::new(1),
     handle: HandleLayout::IntPk(ColId::new(1)),
     shard_by: vec![ColId::new(1)],
-    colocation_group: None,
     column_li: vec![col_id, col_body],
     index_li: vec![idx],
     partition: None,
@@ -184,13 +183,16 @@ fn decode_kv_key_rejects_malformed_and_classifies_foreign_domains() -> TestResul
     Err(RelErr::Internal(msg)) if msg.contains("truncated")
   ));
 
-  // Foreign domain and legacy catalog keys return Ok(None).
+  // Foreign domain keys return Ok(None).
   assert_eq!(decode_kv_key(b"autoid_key")?, None);
-  let mut legacy = Vec::new();
-  legacy.push(b't');
-  legacy.extend_from_slice(&1_i64.to_be_bytes());
-  legacy.extend_from_slice(b"_r\x01");
-  assert_eq!(decode_kv_key(&legacy)?, None);
+  let mut bad_table_kind = Vec::new();
+  bad_table_kind.push(b't');
+  bad_table_kind.extend_from_slice(&1_u64.to_be_bytes());
+  bad_table_kind.extend_from_slice(b"_r\x01");
+  assert!(matches!(
+    decode_kv_key(&bad_table_kind),
+    Err(RelErr::Internal(msg)) if msg.contains("unknown record kind")
+  ));
 
   // Auxiliary colocated quota (`b'q'`) and object-reclaim (`b'g'`) tags return Ok(None).
   for tag in *b"qg" {

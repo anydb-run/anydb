@@ -294,7 +294,7 @@ fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clo
     )
     .unwrap()
     .unwrap_err();
-  assert!(matches!(unexpired_handoff, DriverErr::InvalidInput(_)));
+  assert!(matches!(unexpired_handoff, DriverErr::LeaseActive));
   assert_eq!(sm.view(ShardId(7)).unwrap().fenced_epoch, Epoch(1));
   assert!(matches!(
     sm.lease_state(ShardId(7)),
@@ -749,7 +749,7 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
     WireLeaseView::default(),
   );
 
-  // 3. Exhaustive lossless WireLeaseErr <-> DriverErr roundtrip for all 13 variants.
+  // 3. Exhaustive lossless WireLeaseErr <-> DriverErr roundtrip for all 14 variants.
   let all_errs = [
     DriverErr::Fenced,
     DriverErr::StaleEpoch {
@@ -769,6 +769,7 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
     DriverErr::NoQuorum,
     DriverErr::NotRoutable(SpiNodeId(8)),
     DriverErr::LeaseExpired,
+    DriverErr::LeaseActive,
     DriverErr::InvalidInput("bad shard".into()),
     DriverErr::NotFound("missing grant".into()),
     DriverErr::Io("disk offline".into()),

@@ -24,7 +24,7 @@ type LayoutCol<'a> = (i64, Option<&'a [u8]>);
 
 fn encode_layout_row(
   col_li: &[LayoutCol<'_>],
-  xmin: u32,
+  xmin: u64,
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
   let mut sorted = col_li.to_vec();
@@ -94,7 +94,9 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
     ],
     aad,
   )?;
-  assert_eq!(raw[1] & 0x01, 1);
+  assert_eq!(raw[0] & 0x04, 0x04);
+  assert_eq!(raw[0] & 0x10, 0x10);
+  assert_eq!(raw[2], 1);
   let value_li = decode_row(
     &raw,
     &[ColId::new(1), ColId::new(2), ColId::new(300)],
@@ -113,7 +115,7 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
   assert_eq!(backfilled[0].0, ColId::new(300));
 
   let mut corrupt = encode_row(&row_a(), aad)?;
-  let last = corrupt.len() - 10;
+  let last = corrupt.len() - 14;
   corrupt[last] ^= 0xFF;
   let err = decode_row(&corrupt, &[ColId::new(1)], &meta, aad).err();
   assert!(matches!(
@@ -147,14 +149,14 @@ fn row_v2_payloads_are_tagless_and_crc32_covers_entire_frame() -> TestResult {
   expected_vector.extend_from_slice(&(-2.0_f32).to_le_bytes());
   assert_eq!(vector_raw, expected_vector.as_slice());
 
-  let crc_pos = row.len() - 8;
+  let crc_pos = row.len() - 12;
   let mut hasher = Hasher::new();
   hasher.update(&row[..crc_pos]);
   hasher.update(&row[crc_pos + 4..]);
   hasher.update(&aad.keyspace_id.prefix_bytes());
   hasher.update(aad.row_key);
   hasher.update(&(aad.row_key.len() as u32).to_le_bytes());
-  let trailer = &row[row.len() - 9..];
+  let trailer = &row[row.len() - 13..];
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
@@ -239,7 +241,7 @@ fn float_v2_payload_requires_eight_byte_width() -> TestResult {
   encode_row_layout_xmin(&[RowFieldLen::new(1, Some(raw.len()))], &mut raw, 0, aad)?;
   assert!(matches!(
     decode_row(&raw, &[ColId::new(1)], &meta, aad),
-    Err(anydb_store::Error::CorruptRow("float v2 payload"))
+    Err(anydb_store::Error::CorruptRow("float8 v2 payload"))
   ));
   Ok(())
 }

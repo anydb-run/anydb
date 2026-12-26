@@ -7,8 +7,8 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{ColdStack, TimeoutBudget, cold_stack};
-use hio_exec::sleep_until;
+use anydb_base::TimeoutBudget;
+use hio_exec::{ColdStack, cold_stack, sleep_until};
 use hio_sync::AbortToken;
 
 use crate::error::{Error, Result};

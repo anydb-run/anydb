@@ -1,6 +1,9 @@
 //! Compress -> CRC32C -> EC pipeline writes, per-key CAS lock, and metadata helpers.
 
-use std::time::{Duration, Instant};
+use std::{
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
@@ -8,7 +11,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
 use ihash::hash64;
-use tier_codec::{CodecKind as TierCodecKind, DefaultCodecPolicy, TierProfile};
+use tier_codec::DefaultCodecPolicy;
 
 use crate::{
   catalog::{EntryKind, PersistedObjEntry, make_chunk_shard_key, obj_entry_key},
@@ -94,31 +97,7 @@ pub(crate) fn loc_to_meta(key: ObjKey, loc: ObjLocator) -> ObjMeta {
   }
 }
 
-pub(crate) fn tier_for_cond(codec: CodecKind) -> TierProfile {
-  match codec {
-    CodecKind::Raw | CodecKind::Lz4Fast => TierProfile::Hot,
-    CodecKind::MzstdFrame => TierProfile::Warm,
-    CodecKind::MzstdSolidSubBlock => TierProfile::Cold,
-  }
-}
-
-pub(crate) fn to_tier_codec(codec: CodecKind) -> TierCodecKind {
-  match codec {
-    CodecKind::Raw => TierCodecKind::Raw,
-    CodecKind::Lz4Fast => TierCodecKind::Lz4Fast,
-    CodecKind::MzstdFrame => TierCodecKind::MzstdFrame,
-    CodecKind::MzstdSolidSubBlock => TierCodecKind::MzstdSolidSubBlock,
-  }
-}
-
-fn from_tier_codec(codec: TierCodecKind) -> CodecKind {
-  match codec {
-    TierCodecKind::Raw => CodecKind::Raw,
-    TierCodecKind::Lz4Fast => CodecKind::Lz4Fast,
-    TierCodecKind::MzstdFrame => CodecKind::MzstdFrame,
-    TierCodecKind::MzstdSolidSubBlock => CodecKind::MzstdSolidSubBlock,
-  }
-}
+anydb_spi_obj::define_tier_codec_map!(tier_codec::CodecKind, tier_codec::TierProfile);
 
 type EncodedShardPlan = (CodecKind, bool, u32, u32, Vec<Vec<u8>>);
 
@@ -141,7 +120,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         shard_li,
       ));
     }
-    let tier = tier_for_cond(cond.codec);
+    let tier = tier_profile_for_codec(cond.codec);
     let policy = DefaultCodecPolicy::new();
     let encoded = self.with_codec(|codec_ref| {
       let frame = codec_ref
@@ -172,6 +151,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let ekey = obj_entry_key(key)?;
     match meta.get(&ekey).await {
       Ok(obj) => Ok(Some(PersistedObjEntry::decode(&obj.data)?)),
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
+  }
+
+  pub(crate) async fn load_latest_raw_entry(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<(PersistedObjEntry, Rc<[u8]>)>> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    match meta.get(&ekey).await {
+      Ok(obj) => {
+        let entry = PersistedObjEntry::decode(&obj.data)?;
+        Ok(Some((entry, Rc::from(obj.data))))
+      }
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
@@ -248,6 +243,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       Some(entry) if entry.kind == EntryKind::Live => entry,
       Some(_) | None => return Err(PoolErr::Obj(ObjErr::NotFound)),
     };
+    self.build_read_target(entry)
+  }
+
+  pub(crate) fn build_read_target(&self, entry: PersistedObjEntry) -> PoolResult<ReadTarget<B>> {
     let loc = entry.loc;
     let (pool_idx, set_idx, codec, pstate) = {
       let st = self.state.borrow();
@@ -711,14 +710,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       return Ok(stored);
     }
     self.with_codec(|codec_ref| {
+      let mut out = Vec::new();
       codec_ref
-        .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
+        .decode_to_vec(
+          to_tier_codec(chunk.codec),
+          &stored,
+          chunk.raw_len as usize,
+          &mut out,
+          None,
+        )
         .map_err(|_| {
           PoolErr::Obj(ObjErr::Corrupt {
             expected: chunk.stored_crc32c,
             actual: 0,
           })
-        })
+        })?;
+      Ok(out)
     })
   }
 }

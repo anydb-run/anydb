@@ -11,6 +11,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   MailServer, OutboxFailNotice,
@@ -18,7 +19,6 @@ use crate::{
   dsn::DsnOutcome,
   error::{Error, Result},
   outbound::SrcIpBounceReq,
-  util::split_mailbox,
 };
 
 #[cfg(feature = "send")]
@@ -143,7 +143,7 @@ where
       .trim_start_matches('<')
       .trim_end_matches('>');
     if !trimmed.is_empty()
-      && let Some((_, dom)) = split_mailbox(trimmed)?
+      && let Some((_, dom)) = split_mailbox_norm(trimmed)
     {
       return Ok(Some(dom));
     }

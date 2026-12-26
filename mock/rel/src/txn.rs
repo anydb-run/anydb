@@ -7,7 +7,7 @@ use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ScanStop, ShardFence,
 };
 use anydb_spi_rel::{
-  Handle, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
+  Handle, HandleLayout, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
   RowBatchPushErr, RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
@@ -327,6 +327,7 @@ impl MemRelTxn {
     decoded: &[(ColId, OwnedDatum)],
   ) -> RelResult<EncodedIndexKey> {
     let colocated = ctx.meta.is_colocated();
+    let fixed8 = matches!(ctx.meta.handle, HandleLayout::IntPk(_));
     let table = ctx.meta.table_id;
     let key_val_li = extract_key_li(decoded, &idx.key_col_li);
     let mut key_bytes = Vec::new();
@@ -340,8 +341,8 @@ impl MemRelTxn {
         ctx.shard,
         table,
         idx.index_id,
-        &key_bytes,
-        ctx.handle,
+        fixed8,
+        (&key_bytes, ctx.handle),
       )?
     };
     Ok((key_bytes, use_unique, kv_key))

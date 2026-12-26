@@ -156,7 +156,8 @@ pub(crate) fn push_db_summary_mutations(
   Ok(())
 }
 
-pub(crate) fn user_space_from_rollups(
+/// Converts lifetime and meta-extra rollup rows into a [`UserSpaceSummary`].
+pub fn user_space_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
 ) -> UserSpaceSummary {
@@ -233,7 +234,8 @@ pub(crate) fn push_user_space_mutations(
   Ok(())
 }
 
-pub(crate) fn org_space_from_rollups(
+/// Converts lifetime and meta-extra rollup rows into an [`OrgSpaceSummary`].
+pub fn org_space_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
 ) -> OrgSpaceSummary {

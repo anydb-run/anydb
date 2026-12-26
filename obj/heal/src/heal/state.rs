@@ -1,6 +1,6 @@
 //! Persistent resume state and isolated staging storage helpers for windowed EC healing.
 
-use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use crc32c_simd::crc32c;
 use icode::{Decode, Encode};
 
@@ -267,7 +267,7 @@ pub(crate) async fn clear_resume_state<S: ObjStore>(
 ) -> HealResult<()> {
   let mut first_err: Option<HealErr> = None;
   for (host_idx, key) in state_keys {
-    if let Err(err) = drive_li[*host_idx].delete(key).await
+    if let Err(err) = drive_li[*host_idx].delete(key, DeleteCond::any()).await
       && first_err.is_none()
     {
       first_err = Some(HealErr::Obj(
@@ -280,7 +280,7 @@ pub(crate) async fn clear_resume_state<S: ObjStore>(
       if state_keys.iter().any(|(d, k)| *d == host_idx && k == &skey) {
         continue;
       }
-      match drive.delete(&skey).await {
+      match drive.delete(&skey, DeleteCond::any()).await {
         Ok(_) | Err(ObjErr::NotFound) => {}
         Err(err) if first_err.is_none() => {
           first_err = Some(HealErr::Obj(
@@ -340,7 +340,7 @@ pub(crate) async fn delete_key_pairs<S: ObjStore>(
 ) -> HealResult<()> {
   let mut first_err: Option<HealErr> = None;
   for (host_idx, pkey) in pairs {
-    if let Err(err) = drive_li[*host_idx].delete(pkey).await
+    if let Err(err) = drive_li[*host_idx].delete(pkey, DeleteCond::any()).await
       && !bad_mask[*host_idx]
       && !matches!(err, ObjErr::NotFound)
       && first_err.is_none()
@@ -359,7 +359,9 @@ pub(crate) async fn delete_staged_parts<S: ObjStore>(
 ) -> HealResult<()> {
   let mut first_err: Option<HealErr> = None;
   for part in parts {
-    if let Err(err) = drive_li[part.host_idx].delete(&part.key).await
+    if let Err(err) = drive_li[part.host_idx]
+      .delete(&part.key, DeleteCond::any())
+      .await
       && first_err.is_none()
     {
       first_err = Some(HealErr::Obj(

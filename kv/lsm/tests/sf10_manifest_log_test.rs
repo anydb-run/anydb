@@ -1,4 +1,4 @@
-use core::cell::RefCell;
+use core::{cell::RefCell, future::Future};
 use std::{
   collections::BTreeSet,
   env, fs,
@@ -13,7 +13,8 @@ use anydb_kv_format::{EntryKind, Manifest, SstBuilder, SstMeta, encode_manifest}
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
@@ -33,6 +34,24 @@ impl TrackingObj {
 
   fn manifest_puts(&self) -> Vec<(String, usize)> {
     self.manifest_puts.borrow().clone()
+  }
+}
+
+impl ObjStreamStore for TrackingObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
   }
 }
 
@@ -59,12 +78,8 @@ impl ObjStore for TrackingObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -205,7 +220,8 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   let snap_reopen = e2.manifest_snapshot();
   let reopen_ids: BTreeSet<u64> = snap_reopen.sst_li.iter().map(|m| m.sst_id).collect();
   assert_eq!(reopen_ids, online_ids);
-  assert_eq!(snap_reopen.edit_seq, snap_online.edit_seq);
+  assert_eq!(snap_reopen.edit_seq, snap_online.edit_seq + 1);
+  assert_eq!(snap_reopen.epoch, 2);
   assert_eq!(snap_reopen.wal_flushed_seq, snap_online.wal_flushed_seq);
   assert_eq!(snap_reopen.low_watermark_seq, 5);
   assert_eq!(

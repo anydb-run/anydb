@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use super::{MUTATION_INLINE, TableStore};
 use crate::{
-  datum::{encode_row_xmin, encode_row_xmin_with_cap},
+  datum::encode_table_row_xmin_with_cap,
   error::{Error, Result},
   txn::{SqlTxn, types::LocalKeyState},
 };
@@ -47,10 +47,13 @@ impl TableStore {
     let aad = RowKeyAad::new(txn.keyspace_id(), &row_key);
     let (raw, row_opt) =
       if self.maintain_pos_li.is_empty() && self.matches_live_columns_ordered(value_li) {
-        (encode_row_xmin_with_cap(value_li, xmin, aad, 0)?, None)
+        (
+          encode_table_row_xmin_with_cap(&self.row_schema, value_li, xmin, aad, 0)?,
+          None,
+        )
       } else {
         let row = self.build_row(value_li);
-        let raw = encode_row_xmin(row.field_li(), xmin, aad)?;
+        let raw = encode_table_row_xmin_with_cap(&self.row_schema, row.field_li(), xmin, aad, 0)?;
         (raw, Some(row))
       };
     let row_cond = strict_insert_cond(txn, &row_key)?;
@@ -238,17 +241,17 @@ impl TableStore {
     &self,
     txn: &mut SqlTxn<B>,
     key: Vec<u8>,
-    xmin: u32,
+    xmin: u64,
     value_li: &[(ColId, OwnedDatum)],
     old_raw_len: u64,
   ) -> Result<()> {
     let aad = RowKeyAad::new(txn.keyspace_id(), &key);
     let cap_hint = usize::try_from(old_raw_len).unwrap_or(0).saturating_add(64);
     let new_raw = if self.matches_live_columns_ordered(value_li) {
-      encode_row_xmin_with_cap(value_li, xmin, aad, cap_hint)?
+      encode_table_row_xmin_with_cap(&self.row_schema, value_li, xmin, aad, cap_hint)?
     } else {
       let new_row = self.build_row(value_li);
-      encode_row_xmin_with_cap(new_row.field_li(), xmin, aad, cap_hint)?
+      encode_table_row_xmin_with_cap(&self.row_schema, new_row.field_li(), xmin, aad, cap_hint)?
     };
     let new_raw_len = len_u64(new_raw.len())?;
     let key_len = len_u64(key.len())?;
@@ -343,7 +346,8 @@ impl TableStore {
         cond_li.push(cond);
       }
     }
-    let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
+    let new_raw =
+      encode_table_row_xmin_with_cap(&self.row_schema, new_row.field_li(), xmin, aad, 0)?;
     let key_len = len_u64(key.len())?;
     let before_byte = checked_byte_add(checked_byte_add(key_len, old_raw_len)?, old_index_byte)?;
     let after_byte = checked_byte_add(
@@ -482,6 +486,9 @@ impl TableStore {
         .or_else(|| column.missing_val.clone())
         .unwrap_or(OwnedDatum::Null);
       field_li.push((column.col_id, value));
+    }
+    if !field_li.is_sorted_by_key(|(col_id, _)| col_id.get()) {
+      field_li.sort_unstable_by_key(|(col_id, _)| col_id.get());
     }
     Row::from_field_li(field_li)
   }

@@ -8,7 +8,7 @@ use anydb_mock_plugin::{
 use anydb_plugin_core::{ExtName, LocalPluginCallCtx, PluginRegistry, PluginSet};
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
-  PluginResult, PluginScope, PluginVolatility,
+  PluginResult, PluginScope, PluginSetBuf, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortToken;
@@ -48,11 +48,11 @@ impl PgPlugin for SamplePlugin {
     SAMPLE_GUC_LI
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     if name.eq_ignore_ascii_case("sample_echo") {
       return Ok(arg_li.first().map_or(OwnedDatum::Null, Datum::to_owned));
@@ -60,12 +60,13 @@ impl PgPlugin for SamplePlugin {
     Err(PluginErr::NotFound(name.into()))
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }

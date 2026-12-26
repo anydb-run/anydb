@@ -2,6 +2,12 @@
 
 use core::mem;
 
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32, U64},
+  transmute,
+};
+
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   codec::{CompressionKind, checked_u32, crc32c},
@@ -9,7 +15,7 @@ use crate::{
   filter::{FilterKeyDomain, FilterPolicy, KeySplitFn, SstFilterBuilder},
   index::{
     BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES, EncodedIndex,
-    IndexEntry, SstIndex, shortest_separator,
+    IndexEntry, SstIndex, shortest_separator_for_domain,
   },
 };
 
@@ -51,143 +57,65 @@ pub struct SstFooter {
   pub max_ts: u64,
 }
 
-#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 struct SstFooterWire {
   magic: [u8; 4],
-  ver: [u8; 2],
+  ver: U16,
   checksum_type: u8,
   reserved: u8,
-  incompat_flags: [u8; 4],
-  compat_flags: [u8; 4],
-  filter_off: [u8; 8],
-  entry_cnt: [u8; 8],
-  min_ts: [u8; 8],
-  max_ts: [u8; 8],
-  filter_len: [u8; 4],
-  index_len: [u8; 4],
+  incompat_flags: U32,
+  compat_flags: U32,
+  filter_off: U64,
+  entry_cnt: U64,
+  min_ts: U64,
+  max_ts: U64,
+  filter_len: U32,
+  index_len: U32,
   reserved_tail: [u8; 4],
-  crc32c: [u8; 4],
+  crc32c: U32,
 }
 
 const _: () = assert!(mem::size_of::<SstFooterWire>() == FOOTER_LEN);
 
-#[inline]
-fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
-  let (head, rest) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(*head)
-}
-
-#[inline]
-fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
-  let (&b, rest) = src.split_first().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(b)
-}
-
-#[inline]
-fn put_bytes<const N: usize>(dst: &mut &mut [u8], val: &[u8; N]) {
-  let slice = mem::take(dst);
-  if let Some((head, rest)) = slice.split_first_chunk_mut::<N>() {
-    *head = *val;
-    *dst = rest;
-  }
-}
-
-#[inline]
-fn put_u8(dst: &mut &mut [u8], val: u8) {
-  let slice = mem::take(dst);
-  if let Some((head, rest)) = slice.split_first_mut() {
-    *head = val;
-    *dst = rest;
-  }
-}
-
-impl SstFooterWire {
-  fn from_footer(footer: &SstFooter) -> Self {
-    Self {
-      magic: SST_MAGIC,
-      ver: footer.ver.to_le_bytes(),
-      checksum_type: footer.checksum_type,
-      reserved: 0,
-      incompat_flags: footer.incompat_flags.to_le_bytes(),
-      compat_flags: footer.compat_flags.to_le_bytes(),
-      filter_off: footer.filter_off.to_le_bytes(),
-      entry_cnt: footer.entry_cnt.to_le_bytes(),
-      min_ts: footer.min_ts.to_le_bytes(),
-      max_ts: footer.max_ts.to_le_bytes(),
-      filter_len: footer.filter_len.to_le_bytes(),
-      index_len: footer.index_len.to_le_bytes(),
-      reserved_tail: [0; 4],
-      crc32c: [0; 4],
-    }
-  }
-
-  fn encode_array(&self) -> [u8; FOOTER_LEN] {
-    let mut out = [0_u8; FOOTER_LEN];
-    let (body, crc_b) = out.split_at_mut(FOOTER_LEN - 4);
-    let mut cur: &mut [u8] = body;
-    put_bytes(&mut cur, &self.magic);
-    put_bytes(&mut cur, &self.ver);
-    put_u8(&mut cur, self.checksum_type);
-    put_u8(&mut cur, self.reserved);
-    put_bytes(&mut cur, &self.incompat_flags);
-    put_bytes(&mut cur, &self.compat_flags);
-    put_bytes(&mut cur, &self.filter_off);
-    put_bytes(&mut cur, &self.entry_cnt);
-    put_bytes(&mut cur, &self.min_ts);
-    put_bytes(&mut cur, &self.max_ts);
-    put_bytes(&mut cur, &self.filter_len);
-    put_bytes(&mut cur, &self.index_len);
-    put_bytes(&mut cur, &self.reserved_tail);
-    let sum = crc32c(body);
-    crc_b.copy_from_slice(&sum.to_le_bytes());
-    out
-  }
-
-  fn read_body(src: &mut &[u8]) -> FormatResult<Self> {
-    Ok(Self {
-      magic: take_bytes::<4>(src)?,
-      ver: take_bytes::<2>(src)?,
-      checksum_type: take_u8(src)?,
-      reserved: take_u8(src)?,
-      incompat_flags: take_bytes::<4>(src)?,
-      compat_flags: take_bytes::<4>(src)?,
-      filter_off: take_bytes::<8>(src)?,
-      entry_cnt: take_bytes::<8>(src)?,
-      min_ts: take_bytes::<8>(src)?,
-      max_ts: take_bytes::<8>(src)?,
-      filter_len: take_bytes::<4>(src)?,
-      index_len: take_bytes::<4>(src)?,
-      reserved_tail: take_bytes::<4>(src)?,
-      crc32c: [0; 4],
-    })
-  }
-}
-
 impl SstFooter {
   /// Serializes into an exact contiguous 64-byte array protected by CRC32C.
   pub fn encode(&self) -> [u8; FOOTER_LEN] {
-    SstFooterWire::from_footer(self).encode_array()
+    let mut wire = SstFooterWire {
+      magic: SST_MAGIC,
+      ver: U16::new(self.ver),
+      checksum_type: self.checksum_type,
+      reserved: 0,
+      incompat_flags: U32::new(self.incompat_flags),
+      compat_flags: U32::new(self.compat_flags),
+      filter_off: U64::new(self.filter_off),
+      entry_cnt: U64::new(self.entry_cnt),
+      min_ts: U64::new(self.min_ts),
+      max_ts: U64::new(self.max_ts),
+      filter_len: U32::new(self.filter_len),
+      index_len: U32::new(self.index_len),
+      reserved_tail: [0; 4],
+      crc32c: U32::ZERO,
+    };
+    let sum = crc32c(&wire.as_bytes()[..FOOTER_LEN - 4]);
+    wire.crc32c = U32::new(sum);
+    transmute!(wire)
   }
 
   /// Validates length, magic, version, CRC32C, `incompat_flags`, section bounds, and timestamp order.
   pub fn decode(raw: &[u8]) -> FormatResult<Self> {
-    if raw.len() != FOOTER_LEN {
+    let Ok(wire) = SstFooterWire::ref_from_bytes(raw) else {
       return Err(FormatErr::Truncated);
-    }
-    let (body, crc_b) = raw.split_last_chunk::<4>().ok_or(FormatErr::Truncated)?;
-    let mut cur = body;
-    let wire = SstFooterWire::read_body(&mut cur)?;
+    };
     if wire.magic != SST_MAGIC {
       return Err(FormatErr::BadMagic);
     }
-    let ver = u16::from_le_bytes(wire.ver);
+    let ver = wire.ver.get();
     if ver != FORMAT_VER {
       return Err(FormatErr::UnsupportedVer(ver));
     }
-    let expected = u32::from_le_bytes(*crc_b);
-    let actual = crc32c(body);
+    let expected = wire.crc32c.get();
+    let actual = crc32c(&raw[..FOOTER_LEN - 4]);
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
@@ -199,19 +127,19 @@ impl SstFooter {
         "footer reserved byte must be zero",
       )));
     }
-    let incompat_flags = u32::from_le_bytes(wire.incompat_flags);
+    let incompat_flags = wire.incompat_flags.get();
     if incompat_flags != 0 {
       return Err(FormatErr::InvalidBlock(
         format!("unsupported SST incompat_flags {incompat_flags:#x}").into(),
       ));
     }
-    let compat_flags = u32::from_le_bytes(wire.compat_flags);
-    let filter_off = u64::from_le_bytes(wire.filter_off);
-    let entry_cnt = u64::from_le_bytes(wire.entry_cnt);
-    let min_ts = u64::from_le_bytes(wire.min_ts);
-    let max_ts = u64::from_le_bytes(wire.max_ts);
-    let filter_len = u32::from_le_bytes(wire.filter_len);
-    let index_len = u32::from_le_bytes(wire.index_len);
+    let compat_flags = wire.compat_flags.get();
+    let filter_off = wire.filter_off.get();
+    let entry_cnt = wire.entry_cnt.get();
+    let min_ts = wire.min_ts.get();
+    let max_ts = wire.max_ts.get();
+    let filter_len = wire.filter_len.get();
+    let index_len = wire.index_len.get();
     if wire.reserved_tail != [0; 4] {
       return Err(FormatErr::InvalidBlock(Box::from(
         "footer trailing reserved bytes must be zero",
@@ -309,6 +237,7 @@ pub struct SstStreamBuilder {
   index_inline_threshold: usize,
   index_partition_bytes: usize,
   compression: CompressionKind,
+  key_domain: FilterKeyDomain,
   filter_builder: SstFilterBuilder,
   written_off: u64,
   cur_block: BlockBuilder,
@@ -338,6 +267,7 @@ impl SstStreamBuilder {
       index_inline_threshold: DEFAULT_INDEX_INLINE_THRESHOLD,
       index_partition_bytes: DEFAULT_INDEX_PARTITION_BYTES,
       compression: CompressionKind::Lz4Frame,
+      key_domain: FilterKeyDomain::FullKey,
       filter_builder: SstFilterBuilder::new_default(),
       written_off: 0,
       cur_block: BlockBuilder::new(),
@@ -402,6 +332,7 @@ impl SstStreamBuilder {
   /// Configures both the wire `FilterKeyDomain` tag and matching point-filter key splitter.
   #[inline]
   pub fn with_key_domain(mut self, domain: FilterKeyDomain) -> Self {
+    self.key_domain = domain;
     self.filter_builder = self.filter_builder.with_key_domain(domain);
     self
   }
@@ -409,6 +340,7 @@ impl SstStreamBuilder {
   /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
   #[inline]
   pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
+    self.key_domain = FilterKeyDomain::UserKeyPrefix;
     self.filter_builder = self.filter_builder.with_key_split(key_split);
     self
   }
@@ -457,7 +389,10 @@ impl SstStreamBuilder {
     }
     self.cur_last.clear();
     self.cur_last.extend_from_slice(key);
-    self.cur_block.push(key, kind, val)?;
+    let domain = self.key_domain;
+    self
+      .cur_block
+      .push_with_cmp(key, kind, val, |a, b| domain.cmp_keys(a, b))?;
     self.entry_cnt = self.entry_cnt.saturating_add(1);
 
     if self.cur_block.estimated_size() >= self.target_block_byte {
@@ -482,7 +417,7 @@ impl SstStreamBuilder {
     let first_key = mem::take(&mut self.cur_first);
     let last_key = mem::take(&mut self.cur_last);
     if let Some((prev_last, prev_handle)) = self.pending_index.replace((last_key, handle)) {
-      let sep_key = shortest_separator(&prev_last, &first_key);
+      let sep_key = shortest_separator_for_domain(self.key_domain, &prev_last, &first_key);
       self.index.entry_li.push(IndexEntry {
         sep_key,
         handle: prev_handle,
@@ -508,7 +443,8 @@ impl SstStreamBuilder {
     let EncodedIndex {
       top_bytes: index_bytes,
       partitions: index_partitions,
-    } = self.index.encode_partitioned_at(
+    } = self.index.encode_partitioned_at_with_domain(
+      self.key_domain,
       self.written_off,
       self.index_partition_bytes,
       self.index_inline_threshold,

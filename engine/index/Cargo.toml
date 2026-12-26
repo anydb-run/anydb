@@ -31,7 +31,7 @@ uuid.workspace = true
 hlc_clock.workspace = true
 ordkey.workspace = true
 vec_dist.workspace = true
-hio_exec.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

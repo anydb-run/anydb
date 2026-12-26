@@ -11,7 +11,7 @@ fn ml25_bounce_classifier_weighted_warmup_router_and_lease_feedback() {
   let invalid = classify_bounce(Some(550), None, "5.1.1 The email account does not exist");
   assert_eq!(invalid.class, BounceClass::InvalidRecipient);
   assert_eq!(invalid.action, BounceAction::PermanentBounce);
-  assert!(!invalid.should_retire_v6);
+  assert!(!should_retire_v6(&invalid));
 
   let split = classify_bounce(Some(452), None, "4.5.3 Too many recipients");
   assert_eq!(split.class, BounceClass::TooManyRecipients);
@@ -24,17 +24,17 @@ fn ml25_bounce_classifier_weighted_warmup_router_and_lease_feedback() {
   );
   assert_eq!(rdns.class, BounceClass::RdnsRejected);
   assert_eq!(rdns.action, BounceAction::SwitchSource);
-  assert!(rdns.should_retire_v6);
+  assert!(should_retire_v6(&rdns));
 
   let rate = classify_bounce(Some(421), None, "4.7.0 Our system detected unusual rate");
   assert_eq!(rate.class, BounceClass::RateLimited);
-  assert!(rate.is_throttle);
-  assert!(rate.should_cooldown_v6);
-  assert!(!rate.should_retire_v6);
+  assert!(rate.throttle);
+  assert!(should_cooldown_v6(&rate));
+  assert!(!should_retire_v6(&rate));
 
   let spam = classify_bounce(Some(554), None, "5.7.1 blocked by DNSBL policy");
   assert_eq!(spam.class, BounceClass::IpReputation);
-  assert!(spam.should_retire_v6);
+  assert!(should_retire_v6(&spam));
 
   assert_eq!(
     classify_bounce(Some(552), None, "5.2.2 Over quota mailbox full").class,

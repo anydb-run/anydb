@@ -461,9 +461,9 @@ fn pg_server_module_set_passes_proto_conformance() {
   let set = server_module_set();
   let expected_schemas = PgModule.static_schema_li().len();
   assert_eq!(expected_schemas, 1);
-  check_server_module_set(&set, EngineId::PG, EngineId::VALKEY, 1, expected_schemas)
+  check_server_module_set(&set, EngineId::PG, EngineId::VALKEY, 1)
     .expect("pg server module set conformance");
-  check_server_module_set(&set, EngineId::PG, EngineId::S3, 1, expected_schemas)
+  check_server_module_set(&set, EngineId::PG, EngineId::S3, 1)
     .expect("pg server module set excludes s3");
 
   let desc_li = set.desc_li();

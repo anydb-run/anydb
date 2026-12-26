@@ -19,7 +19,9 @@ use anydb_kv_compact_worker::{
 use anydb_obj_server::PeerObjClient;
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjReadSession, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq,
+  StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{
@@ -87,12 +89,20 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
     self.0.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.0.delete(key).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.0.delete(key, cond).await
   }
 
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.0.delete_if_version(key, expected_version).await
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
+    self.0.open_read_session(key).await
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    self.0.range_read_with_session(session, range).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -101,6 +111,32 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.0.fence_epoch(scope, epoch).await
+  }
+}
+
+impl<O: ObjStreamStore> ObjStreamStore for SharedObj<O> {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.0.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.0.get_stream(req, on_chunk).await
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    self.0.probe_direct_transfer(key, range).await
   }
 }
 
@@ -168,17 +204,31 @@ impl ObjStore for FailoverObjClient {
       .await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     self
       .inner
-      .run_op(|client| async move { client.delete(key).await })
+      .run_op(|client| {
+        let cond = cond.clone();
+        async move { client.delete(key, cond).await }
+      })
       .await
   }
 
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     self
       .inner
-      .run_op(|client| async move { client.delete_if_version(key, expected_version).await })
+      .run_op(|client| async move { client.open_read_session(key).await })
+      .await
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    self
+      .inner
+      .run_op(|client| async move { client.range_read_with_session(session, range).await })
       .await
   }
 
@@ -193,6 +243,53 @@ impl ObjStore for FailoverObjClient {
     self
       .inner
       .run_op(|client| async move { client.fence_epoch(scope, epoch).await })
+      .await
+  }
+}
+
+impl ObjStreamStore for FailoverObjClient {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    let (gen_id, seed_idx, rpc, client) = self.inner.active_or_reconnect().await?;
+    match client.put_stream(init, next_chunk).await {
+      Ok(meta) => Ok(meta),
+      Err(err) => {
+        if is_failover_err(&rpc, &err) {
+          let _ = self.inner.failover_from(Some(gen_id), Some(seed_idx)).await;
+        }
+        Err(err)
+      }
+    }
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    let (gen_id, seed_idx, rpc, client) = self.inner.active_or_reconnect().await?;
+    match client.get_stream(req, on_chunk).await {
+      Ok(bytes) => Ok(bytes),
+      Err(err) => {
+        if is_failover_err(&rpc, &err) {
+          let _ = self.inner.failover_from(Some(gen_id), Some(seed_idx)).await;
+        }
+        Err(err)
+      }
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    self
+      .inner
+      .run_op(|client| async move { client.probe_direct_transfer(key, range).await })
       .await
   }
 }
@@ -532,7 +629,7 @@ pub async fn run_service_loop<O, F>(
   on_ready: F,
 ) -> Result<RunExit, WorkerErr>
 where
-  O: ObjStore + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
   F: FnOnce(),
 {
   let mut ctrl = open_control()?;

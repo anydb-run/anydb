@@ -218,6 +218,7 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     let ctx = anydb_store::RowDecodeCtx {
       meta: &meta,
       col_slot_by_id: &[],
+      row_schema: None,
     };
     assert!(matches!(
       decode_row_projected(&corrupt_empty, &[], ctx, aad),

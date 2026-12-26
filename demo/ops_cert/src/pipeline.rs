@@ -8,10 +8,10 @@ use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
 use anydb_spi_type::NodeId;
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
-  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
+  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerEngine, WorkerQuota,
 };
 use anydb_worker_deploy::{
-  BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest,
+  BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, ChunkEncoding, ChunkKind,
   WorkerDeployer,
 };
 use anydb_worker_host::{KvErrorSink, ObjHostAdapter};
@@ -71,13 +71,14 @@ fn load_bundle_from_obj(
       .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
     chunk_li.push(WorkerChunk {
       path: Box::from(chunk.path.as_str()),
-      kind: chunk.kind,
+      kind: chunk.kind.into(),
       data,
     });
   }
   let tid = anydb_spi_type::TenantId::new(tenant_id)
     .ok_or_else(|| OpsCertErr::Deploy(Box::from("zero tenant_id")))?;
-  let path = FnPath::parse_single(tid, name, Some(&manifest.etag))
+  let etag_s = manifest.etag_str();
+  let path = FnPath::parse_single(tid, name, Some(&etag_s))
     .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
   Ok(WorkerBundle {
     path,
@@ -234,17 +235,18 @@ impl OpsCertDemo {
 
     let deploy_one = |name: &str, src: &str, cron_li: Vec<String>| -> OpsCertResult<()> {
       let bytes = src.as_bytes().to_vec();
+      let size = u64::try_from(bytes.len())
+        .map_err(|_| OpsCertErr::Deploy(Box::from("chunk size overflows u64")))?;
       let manifest = BundleManifest {
-        schema_ver: BUNDLE_SCHEMA_VER,
         tenant_id: DEMO_TENANT_ID,
         name: name.to_owned(),
         entry: String::from("index.js"),
         chunk_li: vec![BundleChunk {
           path: String::from("index.js"),
-          kind: WorkerChunkKind::Esm,
-          size: bytes.len(),
-          crc32: String::new(),
-          encoding: String::new(),
+          kind: ChunkKind::Esm,
+          size,
+          crc32: 0,
+          encoding: ChunkEncoding::Identity,
         }],
         binding_li: vec![BundleBinding {
           binding: String::from("OPS"),
@@ -259,7 +261,7 @@ impl OpsCertDemo {
         cron_li,
         compat_date: String::from("2026-01-01"),
         compat_flag_li: Vec::new(),
-        etag: String::new(),
+        etag: [0; 32],
       };
       io.block_on(deployer.deploy(manifest, &[(String::from("index.js"), bytes)], start_sec))
         .map(|_| ())

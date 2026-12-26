@@ -465,17 +465,21 @@ fn rv15_proto_err_icode_roundtrip_and_corrupt_rejection() {
 
   for err in cases {
     let (code, msg) = encode_err(&err);
+    let is_structured_hex = matches!(
+      err,
+      KvRpcErr::StaleEpoch { .. }
+        | KvRpcErr::NotHeld(_)
+        | KvRpcErr::NotOwner { .. }
+        | KvRpcErr::CdcCursorExpired { .. }
+    );
     assert!(
-      !matches!(
-        err,
-        KvRpcErr::StaleEpoch { .. }
-          | KvRpcErr::NotHeld(_)
-          | KvRpcErr::NotOwner { .. }
-          | KvRpcErr::CdcCursorExpired { .. }
-      ) || !msg.contains(':'),
+      !is_structured_hex || !msg.contains(':'),
       "structured KvRpcErr must use colon-free icode+hex wire encoding: {msg}"
     );
     assert_eq!(decode_err(code, &msg), err);
+    if is_structured_hex {
+      assert_eq!(decode_err(code, &msg.to_ascii_uppercase()), err);
+    }
   }
 
   for bad_code in [

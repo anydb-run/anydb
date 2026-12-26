@@ -20,8 +20,8 @@ use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, RetryCfg, RetryingObj};
 use anydb_mock_cache::{MockCacheCfg, MockHybridCache};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch,
-  RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -88,6 +88,52 @@ impl Drop for InFlightGuard {
   fn drop(&mut self) {
     let mut c = self.0.borrow_mut();
     c.in_flight_wal_puts = c.in_flight_wal_puts.saturating_sub(1);
+  }
+}
+
+impl ObjStreamStore for InjectObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.counts.borrow_mut().put_calls += 1;
+    if let Some(err) = self.cfg.borrow_mut().next_err.take() {
+      return Err(err);
+    }
+
+    let commit_then_io = {
+      let mut cfg = self.cfg.borrow_mut();
+      if cfg.commit_then_io_put {
+        cfg.commit_then_io_put = false;
+        true
+      } else if cfg.fail_put_io > 0 {
+        cfg.fail_put_io -= 1;
+        return Err(ObjErr::Io(Box::new(IoError::new(
+          ErrorKind::TimedOut,
+          "injected transient put timeout",
+        ))));
+      } else {
+        false
+      }
+    };
+
+    let meta = self.inner.put_stream(init, next_chunk).await?;
+    if commit_then_io {
+      return Err(ObjErr::Io(Box::new(IoError::new(
+        ErrorKind::TimedOut,
+        "response lost after remote commit",
+      ))));
+    }
+    Ok(meta)
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
   }
 }
 
@@ -197,7 +243,7 @@ impl ObjStore for InjectObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     self.counts.borrow_mut().delete_calls += 1;
     if self.cfg.borrow().fail_delete_io > 0 {
       self.cfg.borrow_mut().fail_delete_io -= 1;
@@ -206,11 +252,7 @@ impl ObjStore for InjectObjStore {
         "injected transient delete failure",
       ))));
     }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -410,6 +452,7 @@ async fn os5_23_eight_wal_segments_upload_4_way_and_cancel_preserves_prefix() ->
   cfg.wal_group_max_bytes = 64;
   let engine: LsmEngine<InjectObjStore, PlatDriver, MockHybridCache> =
     LsmEngine::open_with_cache(cfg, obj.clone(), mock_cache()).await?;
+  obj.counts.borrow_mut().put_calls = 0;
 
   for i in 1_u64..=8 {
     let k = format!("k_{i:02}").into_bytes();

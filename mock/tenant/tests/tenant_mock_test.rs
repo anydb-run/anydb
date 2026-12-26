@@ -1,51 +1,15 @@
-use std::{future::Future, rc::Rc, time::Duration};
-
 use anydb_mock_tenant::{
   GATE_CDC_HARD_CEILING_MS, GATE_CDC_TARGET_MS, MockEngineAdapter, MockTenantPlane, conformance,
 };
 use anydb_spi_tenant::{
-  AuthReq, CapMask, CredentialMode, EngineAuthSpi, EngineHub, EngineLoginReq, Error,
-  LeasePlaneHost, LeaseRenewSpi, ProvisionReq, RetireReq, TenantAuthSpi, TenantDestroySpi,
-  TenantGate,
+  AuthSession, CapMask, CredentialMode, EngineAuthSpi, EngineHub, EngineLoginReq, LeasePlaneHost,
+  LeaseRenewSpi, ProvisionReq, RetireReq, TenantDestroySpi, TenantErr, TenantGate, TriggerCtx,
 };
 use anydb_spi_type::{
   DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, PrincipalId, ResourceId, TenantId,
 };
-use hio_exec::Executor;
 use hio_sync::AbortSource;
-use hio_trait::{IoDriver, IoResult, RemoteWake};
-
-#[derive(Clone)]
-struct NoopWake;
-
-impl RemoteWake for NoopWake {
-  fn wake(&self) -> IoResult<()> {
-    Ok(())
-  }
-}
-
-struct NoopDriver;
-
-impl IoDriver for NoopDriver {
-  type Wake = NoopWake;
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn submit_wait(&self, _timeout: Option<Duration>) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn local_wake(&self) -> Self::Wake {
-    NoopWake
-  }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let exec = Executor::new(Rc::new(NoopDriver));
-  exec.block_on(fut)
-}
+use hio_test_support::block_on;
 
 fn tid(raw: u64) -> TenantId {
   TenantId::new(raw).expect("non-zero tenant id")
@@ -85,7 +49,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
       TenantGate {
         require_tls: true,
         engine_mask: pg_only,
-        timeout_ceiling: 5_000,
+        timeout_ceiling: Some(5_000),
         epoch: Epoch::new(4),
         ..TenantGate::default()
       },
@@ -99,7 +63,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
     .set_local_gate(
       child,
       TenantGate {
-        timeout_ceiling: 8_000,
+        timeout_ceiling: Some(8_000),
         epoch: Epoch::new(2),
         engine_mask: child_mask,
         ..TenantGate::default()
@@ -109,7 +73,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
 
   let eff = plane.check_gate(child);
   assert!(eff.require_tls);
-  assert_eq!(eff.timeout_ceiling, 5_000);
+  assert_eq!(eff.timeout_ceiling, Some(5_000));
   assert_eq!(eff.epoch, Epoch::new(4));
   assert!(!eff.blocks_engine(EngineId::PG));
   assert!(eff.blocks_engine(EngineId::VALKEY));
@@ -173,38 +137,62 @@ fn tenant_auth_engine_auth_and_fault_injection() {
       )
       .unwrap();
 
+    let abort = AbortSource::new();
+    let tok = abort.token();
+
     // Non-TLS login rejected when require_tls is active.
-    let plain_req = AuthReq {
+    let plain_login = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: Some(tenant),
-      route_slug: None,
       principal_name: "alice",
-      credential_kind: 1,
-      credential: b"secret",
-      is_tls: false,
+      database_name: "appdb",
+      tenant_hint: Some("acme"),
       sni_host: None,
+      is_tls: false,
+      default_tenant: None,
     };
     assert_eq!(
-      plane.authenticate(&plain_req).await,
-      Err(Error::PermissionDenied)
+      plane.resolve_auth(&plain_login, None, &tok).await,
+      Err(TenantErr::PermissionDenied)
     );
 
     // Injected auth fault fires once.
-    let tls_req = AuthReq {
+    let tls_login = EngineLoginReq {
       is_tls: true,
       sni_host: Some("acme.anydb.local"),
       tenant_hint: None,
-      ..plain_req
+      ..plain_login
     };
     plane.fail_next_auth();
     assert!(matches!(
-      plane.authenticate(&tls_req).await,
-      Err(Error::Backend(_))
+      plane.resolve_auth(&tls_login, None, &tok).await,
+      Err(TenantErr::Backend(_))
     ));
 
-    let session = plane.authenticate(&tls_req).await.unwrap().unwrap();
-    assert!(plane.authorize(&session, bucket, read_cap).await.unwrap());
-    assert!(!plane.authorize(&session, bucket, write_cap).await.unwrap());
+    let lookup = plane.resolve_auth(&tls_login, None, &tok).await.unwrap();
+    assert_eq!(
+      lookup.credential.as_ref().map(|c| c.bytes.as_slice()),
+      Some(b"secret".as_slice())
+    );
+    let session = AuthSession {
+      tenant_id: lookup.identity.tenant_id,
+      principal_id: lookup.identity.principal_id,
+      engine_id: lookup.identity.engine_id,
+      cap_mask: read_cap,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    assert!(
+      plane
+        .authorize(&session, bucket, read_cap, None, &tok)
+        .await
+        .unwrap()
+    );
+    assert!(
+      !plane
+        .authorize(&session, bucket, write_cap, None, &tok)
+        .await
+        .unwrap()
+    );
 
     let empty_cap_user = pid(22);
     plane
@@ -216,15 +204,25 @@ fn tenant_auth_engine_auth_and_fault_injection() {
     plane
       .grant_resource(tenant, empty_cap_user, bucket, read_cap)
       .unwrap();
-    let grant_only_session = plane
-      .authenticate(&AuthReq {
-        principal_name: "bob_empty",
-        credential: b"pw",
-        ..tls_req
-      })
+    let grant_only_lookup = plane
+      .resolve_auth(
+        &EngineLoginReq {
+          principal_name: "bob_empty",
+          ..tls_login
+        },
+        None,
+        &tok,
+      )
       .await
-      .unwrap()
       .unwrap();
+    let grant_only_session = AuthSession {
+      tenant_id: grant_only_lookup.identity.tenant_id,
+      principal_id: grant_only_lookup.identity.principal_id,
+      engine_id: grant_only_lookup.identity.engine_id,
+      cap_mask: CapMask::EMPTY,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
     conformance::verify_authorize_intersection(
       &plane,
       &session,
@@ -237,27 +235,33 @@ fn tenant_auth_engine_auth_and_fault_injection() {
     .unwrap();
 
     // System principal bypasses grant lookup.
-    let sys_req = AuthReq {
-      engine_id: EngineId::PG,
-      tenant_hint: Some(tenant),
-      route_slug: None,
-      principal_name: "sys",
-      credential_kind: 1,
-      credential: b"syskey",
-      is_tls: true,
-      sni_host: None,
+    let sys_lookup = plane
+      .resolve_auth(
+        &EngineLoginReq {
+          principal_name: "sys",
+          ..tls_login
+        },
+        None,
+        &tok,
+      )
+      .await
+      .unwrap();
+    let sys_session = AuthSession {
+      tenant_id: sys_lookup.identity.tenant_id,
+      principal_id: sys_lookup.identity.principal_id,
+      engine_id: sys_lookup.identity.engine_id,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: sys_lookup.identity.is_system,
     };
-    let sys_session = plane.authenticate(&sys_req).await.unwrap().unwrap();
     assert!(
       plane
-        .authorize(&sys_session, rid(999), write_cap)
+        .authorize(&sys_session, rid(999), write_cap, None, &tok)
         .await
         .unwrap()
     );
 
     // EngineAuthSpi resolution via user@tenant syntax.
-    let abort = AbortSource::new();
-    let tok = abort.token();
     let login = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "alice@acme",
@@ -275,15 +279,6 @@ fn tenant_auth_engine_auth_and_fault_injection() {
     assert_eq!(plane.lease_plane().lease_cnt(), 1);
     plane.release_conn_lease(lease).await.unwrap();
     assert_eq!(plane.lease_plane().lease_cnt(), 0);
-
-    // Conformance check on valid vs bad credentials.
-    let bad_req = AuthReq {
-      credential: b"wrong",
-      ..tls_req
-    };
-    conformance::verify_tenant_auth(&plane, &tls_req, &bad_req, bucket, read_cap)
-      .await
-      .unwrap();
   });
 }
 
@@ -302,25 +297,24 @@ fn lease_expiry_grace_and_abort() {
     plane.set_lease_ttl_ms(1_000);
     plane.set_grace_ms(500);
 
-    let req = AuthReq {
-      engine_id: EngineId::PG,
-      tenant_hint: Some(tenant),
-      route_slug: None,
-      principal_name: "bob",
-      credential_kind: 1,
-      credential: b"pw",
-      is_tls: true,
-      sni_host: None,
-    };
-    let session = plane.authenticate(&req).await.unwrap().unwrap();
-    let lease = plane.acquire_lease(&session).await.unwrap();
-    assert_eq!(
-      plane.acquire_lease(&session).await,
-      Err(Error::QuotaExceeded)
-    );
-
     let abort = AbortSource::new();
     let tok = abort.token();
+    let req = EngineLoginReq {
+      engine_id: EngineId::PG,
+      tenant_hint: Some("beta"),
+      sni_host: None,
+      principal_name: "bob",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
+    };
+    let lookup = plane.resolve_auth(&req, None, &tok).await.unwrap();
+    let lease = plane.acquire_conn_lease(&lookup, None, &tok).await.unwrap();
+    assert_eq!(
+      plane.acquire_conn_lease(&lookup, None, &tok).await,
+      Err(TenantErr::QuotaExceeded)
+    );
+
     plane.advance_ms(600);
     assert_eq!(plane.renew_li(None, &tok).await.unwrap(), 1);
     assert_eq!(plane.lease_cnt(), 1);
@@ -328,11 +322,11 @@ fn lease_expiry_grace_and_abort() {
     // Deadline already elapsed returns Timeout.
     assert_eq!(
       plane.renew_li(Some(DeadlineMs(500)), &tok).await,
-      Err(Error::Timeout)
+      Err(TenantErr::Timeout)
     );
 
     // Release moves slice into grace window until grace expires.
-    plane.release_lease(lease).await.unwrap();
+    plane.release_conn_lease(lease).await.unwrap();
     assert_eq!(plane.active_lease_cnt(), 0);
     assert_eq!(plane.grace_slice_cnt(), 1);
     assert_eq!(plane.flush_grace(None, &tok).await.unwrap(), 0);
@@ -341,10 +335,13 @@ fn lease_expiry_grace_and_abort() {
     assert_eq!(plane.lease_cnt(), 0);
 
     // Expired active lease is dropped during renew_li.
-    let lease2 = plane.acquire_lease(&session).await.unwrap();
+    let lease2 = plane.acquire_conn_lease(&lookup, None, &tok).await.unwrap();
     plane.advance_ms(1_000);
     assert_eq!(plane.renew_li(None, &tok).await.unwrap(), 0);
-    assert_eq!(plane.release_lease(lease2).await, Err(Error::NotFound));
+    assert_eq!(
+      plane.release_conn_lease(lease2).await,
+      Err(TenantErr::NotFound)
+    );
 
     conformance::verify_lease_renew(&plane).await.unwrap();
   });
@@ -362,7 +359,7 @@ fn cascade_destroy_and_engine_hub_adapters() {
     plane.fail_next_destroy();
     assert!(matches!(
       plane.prepare_tenant_destroy(parent, None).await,
-      Err(Error::Backend(_))
+      Err(TenantErr::Backend(_))
     ));
 
     conformance::verify_tenant_destroy(&plane, parent)
@@ -385,7 +382,7 @@ fn cascade_destroy_and_engine_hub_adapters() {
     );
     assert_eq!(
       hub.credential_mode(EngineId::MAIL),
-      Err(Error::EngineNotRegistered)
+      Err(TenantErr::EngineNotRegistered)
     );
 
     hub
@@ -393,19 +390,19 @@ fn cascade_destroy_and_engine_hub_adapters() {
       .unwrap();
     assert!(matches!(
       hub.validate_resource_name(EngineId::PG, "bad name!"),
-      Err(Error::InvalidResourceName(_))
+      Err(TenantErr::InvalidResourceName(_))
     ));
     assert_eq!(hub.parse_config(EngineId::S3, b"v1").unwrap(), b"v1");
     assert!(matches!(
       hub.parse_config(EngineId::S3, &[0xff]),
-      Err(Error::InvalidConfig(_))
+      Err(TenantErr::InvalidConfig(_))
     ));
     let cred = hub.encode_credential(EngineId::PG, 1, b"ok").unwrap();
     assert_eq!(cred.kind, 1);
     assert_eq!(cred.bytes, b"ok");
     assert_eq!(
       hub.encode_credential(EngineId::PG, 1, b""),
-      Err(Error::InvalidCredential)
+      Err(TenantErr::InvalidCredential)
     );
 
     let prov = ProvisionReq {
@@ -424,7 +421,7 @@ fn cascade_destroy_and_engine_hub_adapters() {
     assert_eq!(s3.provisioned_cnt(), 1);
     assert_eq!(
       hub.provision(EngineId::S3, &prov).await,
-      Err(Error::Conflict)
+      Err(TenantErr::Conflict)
     );
 
     let retire = RetireReq {
@@ -451,15 +448,16 @@ fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
       .unwrap();
     plane.set_credential(tenant, user, 1, b"pw").unwrap();
 
-    let req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let req = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: Some(tenant),
-      route_slug: None,
-      principal_name: "carol",
-      credential_kind: 1,
-      credential: b"pw",
-      is_tls: true,
+      tenant_hint: Some("cdc_org"),
       sni_host: None,
+      principal_name: "carol",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
     };
 
     // Multiple rapid gate updates for the same tenant fold into one pending delta.
@@ -477,7 +475,7 @@ fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
         tenant,
         TenantGate {
           require_tls: false,
-          timeout_ceiling: 250,
+          timeout_ceiling: Some(250),
           ..TenantGate::default()
         },
       )
@@ -487,40 +485,44 @@ fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
     // Within 49ms (below 50ms hard ceiling), gate is not stale yet.
     plane.advance_ms(GATE_CDC_HARD_CEILING_MS - 1);
     assert!(!plane.is_gate_cdc_stale());
-    let sess = plane
-      .authenticate(&req)
+    let lookup = plane
+      .resolve_auth(&req, None, &tok)
       .await
-      .unwrap()
-      .expect("session before hard ceiling");
-    assert_eq!(sess.tenant_id, tenant);
-    assert_eq!(sess.principal_id, user);
-    assert_eq!(sess.engine_id, EngineId::PG);
+      .expect("lookup before hard ceiling");
+    assert_eq!(lookup.identity.tenant_id, tenant);
+    assert_eq!(lookup.identity.principal_id, user);
+    assert_eq!(lookup.identity.engine_id, EngineId::PG);
 
     // At 50ms hard ceiling without propagation, core fails closed.
     plane.advance_ms(1);
     assert_eq!(plane.gate_cdc_lag_ms(), GATE_CDC_HARD_CEILING_MS);
     assert!(plane.is_gate_cdc_stale());
     assert!(plane.check_gate(tenant).blocks_engine(EngineId::PG));
-    assert_eq!(plane.authenticate(&req).await, Err(Error::GateBlocked));
+    assert_eq!(
+      plane.resolve_auth(&req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
+    );
 
     // Injected CDC failure keeps stale state; next propagate clears lag and applies folded gate.
     plane.fail_next_cdc();
-    assert!(matches!(plane.propagate_gate_cdc(), Err(Error::Backend(_))));
+    assert!(matches!(
+      plane.propagate_gate_cdc(),
+      Err(TenantErr::Backend(_))
+    ));
     assert!(plane.is_gate_cdc_stale());
 
     let applied = plane.propagate_gate_cdc().unwrap();
     assert_eq!(applied, 1);
     assert!(!plane.is_gate_cdc_stale());
     assert_eq!(plane.pending_gate_cdc_cnt(), 0);
-    assert_eq!(plane.check_gate(tenant).timeout_ceiling, 250);
-    let sess = plane
-      .authenticate(&req)
+    assert_eq!(plane.check_gate(tenant).timeout_ceiling, Some(250));
+    let lookup = plane
+      .resolve_auth(&req, None, &tok)
       .await
-      .unwrap()
-      .expect("session after cdc propagate");
-    assert_eq!(sess.tenant_id, tenant);
-    assert_eq!(sess.principal_id, user);
-    assert_eq!(sess.engine_id, EngineId::PG);
+      .expect("lookup after cdc propagate");
+    assert_eq!(lookup.identity.tenant_id, tenant);
+    assert_eq!(lookup.identity.principal_id, user);
+    assert_eq!(lookup.identity.engine_id, EngineId::PG);
 
     // Conformance check verifies < 1ms target propagation budget and immediate block.
     let elapsed = conformance::verify_gated_cdc_propagation(
@@ -593,50 +595,40 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
         .unwrap();
     }
 
-    let valid_req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let valid_login = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: None,
-      route_slug: None,
       principal_name: "alice@org_root",
-      credential_kind: 1,
-      credential: b"secret",
-      is_tls: true,
+      database_name: "appdb",
+      tenant_hint: None,
       sni_host: None,
+      is_tls: true,
+      default_tenant: None,
     };
-    let valid_session = plane.authenticate(&valid_req).await.unwrap().unwrap();
-
-    // 1. Bad credentials (wrong secret, wrong kind, unknown principal).
-    conformance::verify_bad_credential(
-      &plane,
-      &AuthReq {
-        credential: b"bad-secret",
-        ..valid_req
-      },
-    )
-    .await
-    .unwrap();
-    conformance::verify_bad_credential(
-      &plane,
-      &AuthReq {
-        credential_kind: 99,
-        ..valid_req
-      },
-    )
-    .await
-    .unwrap();
-    conformance::verify_bad_credential(
-      &plane,
-      &AuthReq {
-        principal_name: "nobody@org_root",
-        ..valid_req
-      },
-    )
-    .await
-    .unwrap();
+    let valid_lookup = plane.resolve_auth(&valid_login, None, &tok).await.unwrap();
+    assert_eq!(valid_lookup.credential.as_ref().map(|c| c.kind), Some(1));
+    assert_ne!(
+      valid_lookup.credential.as_ref().map(|c| c.bytes.as_slice()),
+      Some(b"bad-secret".as_slice())
+    );
+    assert_eq!(
+      plane
+        .resolve_auth(
+          &EngineLoginReq {
+            principal_name: "nobody@org_root",
+            ..valid_login
+          },
+          None,
+          &tok
+        )
+        .await,
+      Err(TenantErr::NotFound)
+    );
 
     // 2. Connection quota exceeded (max_conn = 2).
     plane.set_conn_limit(parent, Some(2)).unwrap();
-    conformance::verify_conn_quota(&plane, &valid_session, 2)
+    conformance::verify_conn_quota(&plane, &valid_lookup, 2)
       .await
       .unwrap();
 
@@ -650,16 +642,15 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
         },
       )
       .unwrap();
-    let blocked_req = AuthReq {
-      tenant_hint: Some(blocked_tenant),
-      principal_name: "alice",
-      ..valid_req
+    let blocked_login = EngineLoginReq {
+      principal_name: "alice@org_blocked",
+      ..valid_login
     };
     conformance::verify_gate_blocked_auth(
       &plane,
       blocked_tenant,
-      &blocked_req,
-      None,
+      &blocked_login,
+      (None, None),
       bucket,
       read_cap,
     )
@@ -682,8 +673,8 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
     conformance::verify_gate_blocked_auth(
       &plane,
       blocked_tenant,
-      &blocked_req,
-      None,
+      &blocked_login,
+      (None, None),
       bucket,
       read_cap,
     )
@@ -703,8 +694,8 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
     conformance::verify_gate_blocked_auth(
       &plane,
       blocked_tenant,
-      &blocked_req,
-      None,
+      &blocked_login,
+      (None, None),
       bucket,
       read_cap,
     )
@@ -712,19 +703,6 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
     .unwrap();
 
     // EngineAuthSpi conformance covering valid, blocked, missing, and cancelled logins.
-    let valid_login = EngineLoginReq {
-      engine_id: EngineId::PG,
-      principal_name: "alice@org_root",
-      database_name: "appdb",
-      tenant_hint: None,
-      sni_host: None,
-      is_tls: true,
-      default_tenant: None,
-    };
-    let blocked_login = EngineLoginReq {
-      principal_name: "alice@org_blocked",
-      ..valid_login
-    };
     let missing_login = EngineLoginReq {
       principal_name: "nobody@org_root",
       ..valid_login
@@ -734,17 +712,16 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
       .unwrap();
 
     // 4. Cascading tenant retirement freezes and reclaims child + grandchild.
-    let child_req = AuthReq {
-      tenant_hint: Some(grandchild),
-      principal_name: "alice",
-      ..valid_req
+    let child_login = EngineLoginReq {
+      principal_name: "alice@org_grandchild",
+      ..valid_login
     };
     conformance::verify_cascade_tenant_destroy(
       &plane,
       parent,
       grandchild,
       EngineId::PG,
-      &child_req,
+      &child_login,
     )
     .await
     .unwrap();

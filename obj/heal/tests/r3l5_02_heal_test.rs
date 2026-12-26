@@ -12,8 +12,8 @@ use anydb_obj_heal::{
   BitrotHealer, HealCfg, HealDeduplicator, HealErr, WindowHealCfg, WindowHealReq,
 };
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use common::SpyMemStore;
@@ -85,15 +85,11 @@ impl ObjStore for FaultStageDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     if key.as_str().starts_with("sys/heal/stage/") && self.stage_delete_err.get() {
       return Err(ObjErr::Backend("injected stage delete error".into()));
     }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -154,7 +150,7 @@ async fn r3l5_02_staging_isolated_away_from_faulty_target_drive() {
   let total_shard_len = profile.shard_len(orig_len as u64);
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/iso", orig_len).await;
 
-  drives[0].delete(&keys[0]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
   drives[0].reject_stage_put.set(true);
 
   let healer = BitrotHealer::new(codec, HealCfg::default());
@@ -210,8 +206,14 @@ async fn r3l5_02_dedup_capacity_pressure_resumes_without_rescan() {
 
   let (shards_a, drives_a, keys_a) = setup_fault_drives(&codec, "r3l5_02/obj_a", orig_len).await;
   let (shards_b, drives_b, keys_b) = setup_fault_drives(&codec, "r3l5_02/obj_b", 8192).await;
-  drives_a[0].delete(&keys_a[0]).await.unwrap();
-  drives_b[0].delete(&keys_b[0]).await.unwrap();
+  drives_a[0]
+    .delete(&keys_a[0], DeleteCond::any())
+    .await
+    .unwrap();
+  drives_b[0]
+    .delete(&keys_b[0], DeleteCond::any())
+    .await
+    .unwrap();
 
   let healer = BitrotHealer::new(codec, HealCfg::default());
   let mut dedup = HealDeduplicator::new(1);
@@ -307,7 +309,7 @@ async fn r3l5_02_mixed_healthy_and_bad_drives_cleans_healthy_orphans_immediately
     .put(&orphan_key, &shards[0][..512], PutCond::overwrite())
     .await
     .unwrap();
-  drives[1].delete(&keys[1]).await.unwrap();
+  drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap();
 
   let healer = BitrotHealer::new(codec, HealCfg::default());
   let mut dedup = HealDeduplicator::new(8);
@@ -351,7 +353,7 @@ async fn r3l5_02_stage_range_read_propagates_non_corrupt_errors_and_recovers_cor
   let total_shard_len = profile.shard_len(orig_len as u64);
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/stage_err", orig_len).await;
 
-  drives[0].delete(&keys[0]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
   let staged_key =
     ObjKey::parse("sys/heal/stage/0000000000000195/obj/r3l5_02/stage_err/s0/0/0000000000000000")
       .unwrap();
@@ -404,8 +406,8 @@ async fn r3l5_02_stage_cleanup_error_preserves_remaining_bad_drive_progress() {
   let total_shard_len = profile.shard_len(orig_len as u64);
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/cleanup_err", orig_len).await;
 
-  drives[0].delete(&keys[0]).await.unwrap();
-  drives[1].delete(&keys[1]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
+  drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap();
   let staged_0 =
     ObjKey::parse("sys/heal/stage/00000000000001f4/obj/r3l5_02/cleanup_err/s0/0/0000000000000000")
       .unwrap();

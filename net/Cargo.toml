@@ -37,7 +37,6 @@ hio_conn.workspace = true
 hio_slab.workspace = true
 hio_sync.workspace = true
 hio_trait.workspace = true
-hipstr.workspace = true
 ihash.workspace = true
 log.workspace = true
 thiserror.workspace = true

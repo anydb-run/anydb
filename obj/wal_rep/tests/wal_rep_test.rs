@@ -9,8 +9,8 @@ use std::{
 use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::time::sleep;
@@ -117,7 +117,7 @@ fn quorum_survives_single_replica_fault_and_enforces_epoch_fence() {
     assert!(wal.set_online("r1", false));
     assert!(matches!(
       wal.put(&key, b"no-quorum", PutCond::overwrite()).await,
-      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+      Err(ObjErr::QuorumUnavailable(_))
     ));
 
     // Bringing r2 back restores quorum (r0 + r2); fence advances to epoch 6.
@@ -191,12 +191,8 @@ impl ObjStore for TrackReplica {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -428,7 +424,7 @@ async fn rv34_01_two_early_truncated_replicas_fail_quorum_immediately() {
     })
     .await
     .unwrap_err();
-  assert!(matches!(err, ObjErr::Backend(_)));
+  assert!(matches!(err, ObjErr::QuorumUnavailable(_)));
   // Quorum broke right after chunk 0 before EOF/tail chunks were pulled.
   assert!(
     idx.get() <= 2,

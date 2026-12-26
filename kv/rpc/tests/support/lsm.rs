@@ -22,8 +22,8 @@ use anydb_kv_rpc::{
 };
 use anydb_kv_txn::{
   CdcPollErr, IntentReadAction, KeyGateMgr, PrepareReq, TxnDecision, TxnStatus, UnlockGateReq,
-  check_intent_for_read, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key,
-  encode_mvcc_val_with_source, encode_user_end, encode_user_prefix, is_meta_key,
+  check_intent_for_read, decode_intent_key, decode_intent_record, decode_mvcc_key, decode_mvcc_val,
+  encode_mvcc_key, encode_mvcc_val_with_source, encode_user_end, encode_user_prefix, is_meta_key,
   participant_abort_with_gate, participant_commit_with_gate, participant_prepare_with_gate,
   participant_status, participant_unlock_with_gate, poll_shard_cdc_raw,
 };
@@ -383,44 +383,82 @@ impl KvLocalStore for TestLsmStore {
     }
     let eng = self.engine_checked(shard, epoch)?;
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    if let IntentReadAction::Resolve(intent) = check_intent_for_read(&eng, &req.key, read_ts)
-      .await
-      .map_err(map_kv_err_rpc)?
-    {
-      return Ok(KvTxnGetResp {
-        state: TXN_GET_LOCKED,
-        found: false,
-        val: Vec::new(),
-        ver_ms: 0,
-        ver_log: 0,
-        lock_txn_id: intent.txn_id,
-        lock_start_ms: intent.start_ts.physical_ms,
-        lock_start_log: intent.start_ts.logical,
-        lock_primary: intent.primary_key,
-        lock_expire_ms: intent.expire_ms,
-      });
-    }
-    let rows = eng
+    let mut rows = eng
       .scan(
         &encode_user_prefix(&req.key),
         &encode_user_end(&req.key),
         false,
-        usize::MAX,
+        2,
       )
       .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-    for (rk, rv) in rows {
-      if let Some((uk, ts)) = decode_mvcc_key(&rk)
-        && uk == req.key
-        && ts <= read_ts
-      {
-        return Ok(match decode_mvcc_val(&rv).flatten() {
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
+      .into_iter();
+    let data_row = match rows.next() {
+      None => None,
+      Some((k0, v0)) => {
+        if decode_intent_key(&k0).as_deref() == Some(req.key.as_slice()) {
+          let intent = decode_intent_record(&v0).map_err(map_kv_err_rpc)?;
+          if intent.start_ts <= read_ts {
+            let lock_primary = if intent.primary_key.is_empty()
+              && let TxnStatus::Pending { primary_key, .. } =
+                participant_status(&eng, intent.txn_id, intent.start_ts)
+                  .await
+                  .map_err(map_kv_err_rpc)?
+            {
+              primary_key
+            } else {
+              intent.primary_key
+            };
+            return Ok(KvTxnGetResp {
+              state: TXN_GET_LOCKED,
+              found: false,
+              val: Vec::new(),
+              ver_ms: 0,
+              ver_log: 0,
+              lock_txn_id: intent.txn_id,
+              lock_start_ms: intent.start_ts.physical_ms,
+              lock_start_log: intent.start_ts.logical,
+              lock_primary,
+              lock_expire_ms: intent.expire_ms,
+            });
+          }
+          rows.next()
+        } else {
+          Some((k0, v0))
+        }
+      }
+    };
+
+    if let Some((rk, rv)) = data_row
+      && let Some((uk, ts)) = decode_mvcc_key(&rk)
+      && uk == req.key
+    {
+      let picked = if ts <= read_ts {
+        Some((ts, rv))
+      } else {
+        eng
+          .scan(
+            &encode_mvcc_key(&req.key, read_ts),
+            &encode_user_end(&req.key),
+            false,
+            1,
+          )
+          .await
+          .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
+          .into_iter()
+          .find_map(|(k, v)| {
+            let (k_uk, k_ts) = decode_mvcc_key(&k)?;
+            (k_uk == req.key && k_ts <= read_ts).then_some((k_ts, v))
+          })
+      };
+      if let Some((ver_ts, raw_v)) = picked {
+        return Ok(match decode_mvcc_val(&raw_v).flatten() {
           Some(v) => KvTxnGetResp {
             state: TXN_GET_OK,
             found: true,
             val: v.to_vec(),
-            ver_ms: ts.physical_ms,
-            ver_log: ts.logical,
+            ver_ms: ver_ts.physical_ms,
+            ver_log: ver_ts.logical,
             lock_txn_id: 0,
             lock_start_ms: 0,
             lock_start_log: 0,
@@ -492,18 +530,18 @@ impl KvLocalStore for TestLsmStore {
     }
     let eng = self.engine_checked(shard, epoch)?;
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
+    let start_bound = if req.start.is_empty() {
+      Vec::new()
+    } else {
+      encode_user_prefix(&req.start)
+    };
     let end_bound = if req.end.is_empty() {
       Vec::new()
     } else {
       encode_user_prefix(&req.end)
     };
     let rows = eng
-      .scan(
-        &encode_user_prefix(&req.start),
-        &end_bound,
-        false,
-        usize::MAX,
-      )
+      .scan(&start_bound, &end_bound, false, usize::MAX)
       .await
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
     let mut visible: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();

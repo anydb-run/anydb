@@ -347,11 +347,12 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
     assert!(err.to_string().contains("bad fixture input: boom"));
 
     // 6. Set-Returning Function (init_MultiFuncCall / per_MultiFuncCall / end_MultiFuncCall)
-    let rows = srf_fn
-      .eval_set(&[OwnedDatum::Int4(4)], &mut host)
+    let mut srf_buf = anydb_spi_plugin::PluginSetBuf::new();
+    srf_fn
+      .eval_set(&[OwnedDatum::Int4(4)], &mut host, &mut srf_buf)
       .map_err(AbiError::from)?;
     assert_eq!(
-      rows,
+      srf_buf.to_rows(),
       vec![
         vec![OwnedDatum::Int4(1)],
         vec![OwnedDatum::Int4(4)],

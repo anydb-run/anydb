@@ -1,19 +1,22 @@
 //! Row v2 decoding, checksum verification and column-default resolution.
 
-use core::str::from_utf8;
+use core::{
+  net::{Ipv4Addr, Ipv6Addr},
+  str::from_utf8,
+};
 
 use anydb_base::{
   ColId, JsonbDoc, OwnedDatum, SqlArray, SqlInterval, SqlType, apply_numeric_scale,
 };
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_tuple::{RowCell, RowKeyAad, RowV2, decode_bool_i64, decode_decimal};
+use anydb_tuple::{RowCell, RowKeyAad, RowSchema, RowV2, decode_bool_i64, decode_decimal};
 use hipstr::{LocalHipByt, LocalHipStr};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use jiff::Timestamp;
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use super::{decode_v2_col, default_value};
+use super::{decode_v2_col, default_value, fixed_col_width};
 use crate::error::{Error, Result};
 
 /// Interprets a signed datum through the declared type.
@@ -104,12 +107,7 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
         .ok_or(Error::CorruptRow("jsonb payload"))?;
       OwnedDatum::Jsonb(doc)
     }
-    SqlType::Inet | SqlType::Cidr => OwnedDatum::Inet(
-      from_utf8(raw)
-        .ok()
-        .and_then(|text| text.parse::<IpNet>().ok())
-        .ok_or(Error::CorruptRow("inet payload"))?,
-    ),
+    SqlType::Inet | SqlType::Cidr => OwnedDatum::Inet(decode_inet_bin(raw)?),
     // `money` uses the numeric payload; casts and arithmetic treat it that way.
     SqlType::Numeric | SqlType::Money => decode_decimal_datum(raw)?,
     SqlType::TimeTz => {
@@ -132,27 +130,52 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
   })
 }
 
+/// Decodes one compact binary `inet` / `cidr` payload (`family(1) | prefix(1) | addr(4|16)`).
+pub(super) fn decode_inet_bin(raw: &[u8]) -> Result<IpNet> {
+  let (&family, rest) = raw.split_first().ok_or(Error::CorruptRow("inet payload"))?;
+  let (&prefix, addr) = rest.split_first().ok_or(Error::CorruptRow("inet prefix"))?;
+  match family {
+    4 => {
+      let octets: [u8; 4] = addr
+        .try_into()
+        .map_err(|_| Error::CorruptRow("ipv4 addr"))?;
+      let net = Ipv4Net::new(Ipv4Addr::from(octets), prefix)
+        .map_err(|_| Error::CorruptRow("ipv4 prefix"))?;
+      Ok(IpNet::V4(net))
+    }
+    6 => {
+      let octets: [u8; 16] = addr
+        .try_into()
+        .map_err(|_| Error::CorruptRow("ipv6 addr"))?;
+      let net = Ipv6Net::new(Ipv6Addr::from(octets), prefix)
+        .map_err(|_| Error::CorruptRow("ipv6 prefix"))?;
+      Ok(IpNet::V6(net))
+    }
+    _ => Err(Error::CorruptRow("inet family")),
+  }
+}
+
 /// Unpacks one wire `timestamp` microsecond count.
 pub(super) fn unpack_timestamp(micros: i64) -> Result<Timestamp> {
   Timestamp::from_microsecond(micros).map_err(|_| Error::CorruptRow("timestamp value"))
 }
 
-/// Splits the sixteen-byte interval payload.
-fn split_interval(raw: &[u8]) -> Result<(i32, i32, i64)> {
+/// Splits the sixteen-byte little-endian interval payload.
+pub(super) fn split_interval(raw: &[u8]) -> Result<(i32, i32, i64)> {
   let chunk: [u8; 16] = raw
     .try_into()
     .map_err(|_| Error::CorruptRow("interval payload"))?;
-  let month = i32::from_be_bytes(
+  let month = i32::from_le_bytes(
     chunk[0..4]
       .try_into()
       .map_err(|_| Error::CorruptRow("interval month"))?,
   );
-  let day = i32::from_be_bytes(
+  let day = i32::from_le_bytes(
     chunk[4..8]
       .try_into()
       .map_err(|_| Error::CorruptRow("interval day"))?,
   );
-  let micro = i64::from_be_bytes(
+  let micro = i64::from_le_bytes(
     chunk[8..16]
       .try_into()
       .map_err(|_| Error::CorruptRow("interval microsecond"))?,
@@ -160,17 +183,17 @@ fn split_interval(raw: &[u8]) -> Result<(i32, i32, i64)> {
   Ok((month, day, micro))
 }
 
-/// Splits the twelve-byte `timetz` payload.
-fn split_time_tz(raw: &[u8]) -> Result<(i64, i32)> {
+/// Splits the twelve-byte little-endian `timetz` payload.
+pub(super) fn split_time_tz(raw: &[u8]) -> Result<(i64, i32)> {
   let chunk: [u8; 12] = raw
     .try_into()
     .map_err(|_| Error::CorruptRow("timetz payload"))?;
-  let micro = i64::from_be_bytes(
+  let micro = i64::from_le_bytes(
     chunk[0..8]
       .try_into()
       .map_err(|_| Error::CorruptRow("timetz microsecond"))?,
   );
-  let offset = i32::from_be_bytes(
+  let offset = i32::from_le_bytes(
     chunk[8..12]
       .try_into()
       .map_err(|_| Error::CorruptRow("timetz offset"))?,
@@ -194,6 +217,8 @@ pub struct RowDecodeCtx<'a> {
   pub meta: &'a TableMeta,
   /// Catalog slot of every column id, or `None` when the id is absent.
   pub col_slot_by_id: &'a [Option<usize>],
+  /// Optional schema layout enabling O(1) dense fixed/var decoding.
+  pub row_schema: Option<&'a RowSchema>,
 }
 
 /// Parsed Row v2 view supporting multi-phase selective column decoding.
@@ -202,6 +227,7 @@ pub struct PreparedRow<'a> {
   meta: &'a TableMeta,
   /// Catalog slot of every column id, or `None` when the id is absent.
   col_slot_by_id: &'a [Option<usize>],
+  schema: Option<&'a RowSchema>,
 }
 
 impl<'a> PreparedRow<'a> {
@@ -211,9 +237,9 @@ impl<'a> PreparedRow<'a> {
     self.row.byte_len()
   }
 
-  /// Writing transaction id stored in the persistent row trailer.
+  /// Writing 64-bit transaction id stored in the persistent row trailer.
   #[inline]
-  pub const fn xmin(&self) -> u32 {
+  pub const fn xmin(&self) -> u64 {
     self.row.extra()
   }
 
@@ -221,13 +247,33 @@ impl<'a> PreparedRow<'a> {
   #[inline]
   pub fn has_col(&self, col_id: ColId) -> Result<bool> {
     let id = i64::from(col_id.get());
+    if self.row.is_schema_dense()
+      && let Some(schema) = self.schema
+    {
+      let Some(slot) = schema.slot_of(id) else {
+        return Ok(false);
+      };
+      return Ok(!matches!(self.row.get_slot(schema, slot)?, RowCell::Absent));
+    }
     Ok(self.row.get(id)?.is_some() || self.row.is_null(id))
   }
 
   /// Whether `col_id` is physically stored in this row as a non-null value.
   #[inline]
   pub fn has_non_null(&self, col_id: ColId) -> Result<bool> {
-    Ok(self.row.get(i64::from(col_id.get()))?.is_some())
+    let id = i64::from(col_id.get());
+    if self.row.is_schema_dense()
+      && let Some(schema) = self.schema
+    {
+      let Some(slot) = schema.slot_of(id) else {
+        return Ok(false);
+      };
+      return Ok(matches!(
+        self.row.get_slot(schema, slot)?,
+        RowCell::Value(_)
+      ));
+    }
+    Ok(self.row.get(id)?.is_some())
   }
 
   /// Decodes `projection` into `(ColId, OwnedDatum)` pairs in projection order.
@@ -241,6 +287,22 @@ impl<'a> PreparedRow<'a> {
   pub fn decode_col(&self, col_id: ColId) -> Result<OwnedDatum> {
     let id = i64::from(col_id.get());
     let (pg_type, column) = self.column_for(col_id)?;
+    if self.row.is_schema_dense()
+      && let Some(schema) = self.schema
+    {
+      let cell = match schema.slot_of(id) {
+        Some(slot) => self.row.get_slot(schema, slot)?,
+        None => RowCell::Absent,
+      };
+      return match cell {
+        RowCell::Value(value) => Ok(declared_numeric_scale(
+          decode_v2_col(value, pg_type)?,
+          column,
+        )),
+        RowCell::Null => Ok(OwnedDatum::Null),
+        RowCell::Absent => Ok(declared_numeric_scale(default_value(column)?, column)),
+      };
+    }
     match self.row.get(id)? {
       Some(value) => Ok(declared_numeric_scale(
         decode_v2_col(value, pg_type)?,
@@ -256,7 +318,7 @@ impl<'a> PreparedRow<'a> {
     let mut id_li: SmallVec<[i64; 16]> = SmallVec::with_capacity(slot_li.len());
     id_li.extend(slot_li.iter().map(|(col_id, _)| i64::from(col_id.get())));
     let mut pos = 0_usize;
-    self.row.visit_col_li::<Error, _>(&id_li, |_, cell| {
+    let visit = |_: i64, cell: RowCell<'_>| -> Result<()> {
       let &(col_id, slot) = slot_li
         .get(pos)
         .ok_or(Error::CorruptRow("projection slot"))?;
@@ -276,7 +338,14 @@ impl<'a> PreparedRow<'a> {
         *target = value;
       }
       Ok(())
-    })
+    };
+    if self.row.is_schema_dense()
+      && let Some(schema) = self.schema
+    {
+      self.row.visit_dense_col_li(schema, &id_li, visit)
+    } else {
+      self.row.visit_col_li(&id_li, visit)
+    }
   }
 
   /// Decodes only `slot_li` indices from `projection` directly into `out[slot]`.
@@ -319,12 +388,24 @@ pub fn parse_prepared_row<'a>(
   ctx: RowDecodeCtx<'a>,
   aad: RowKeyAad<'_>,
 ) -> Result<PreparedRow<'a>> {
-  let row = RowV2::parse(raw, aad)?;
+  let row = RowV2::parse_auto(raw, ctx.row_schema, aad)?;
   Ok(PreparedRow {
     row,
     meta: ctx.meta,
     col_slot_by_id: ctx.col_slot_by_id,
+    schema: ctx.row_schema,
   })
+}
+
+/// Builds a sorted [`RowSchema`] for `meta` in ascending `ColId` order.
+pub(crate) fn build_row_schema(meta: &TableMeta) -> Result<RowSchema> {
+  let mut schema_cols: Vec<(i64, Option<u8>)> = meta
+    .column_li
+    .iter()
+    .map(|col| (i64::from(col.col_id.get()), fixed_col_width(col.pg_type)))
+    .collect();
+  schema_cols.sort_unstable_by_key(|(id, _)| *id);
+  Ok(RowSchema::from_cols(&schema_cols)?)
 }
 
 /// Decodes a persistent row, verifying its AAD-bound whole-frame CRC32 and
@@ -335,9 +416,15 @@ pub fn decode_row(
   meta: &TableMeta,
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
+  let schema = if RowV2::is_dense_frame(raw) {
+    Some(build_row_schema(meta)?)
+  } else {
+    None
+  };
   let ctx = RowDecodeCtx {
     meta,
     col_slot_by_id: &[],
+    row_schema: schema.as_ref(),
   };
   decode_row_with_lookup(raw, projection, ctx, aad)
 }
@@ -355,6 +442,7 @@ pub fn decode_canonical_row(
     row: RowV2::parse_plain(raw)?,
     meta,
     col_slot_by_id: &[],
+    schema: None,
   };
   prepared.decode_row_li(projection)
 }
@@ -370,11 +458,11 @@ pub fn decode_row_with_lookup(
   prepared.decode_row_li(projection)
 }
 
-/// Decoded `(column, value)` pairs plus the row's writing transaction id.
-pub type DecodedRowXmin = (Vec<(ColId, OwnedDatum)>, u32);
+/// Decoded `(column, value)` pairs plus the row's 64-bit writing transaction id.
+pub type DecodedRowXmin = (Vec<(ColId, OwnedDatum)>, u64);
 
-/// Decoded dense values plus the row's writing transaction id.
-pub type DecodedValueXmin = (Vec<OwnedDatum>, u32);
+/// Decoded dense values plus the row's 64-bit writing transaction id.
+pub type DecodedValueXmin = (Vec<OwnedDatum>, u64);
 
 /// Decodes selected columns together with the row's writing transaction id.
 pub fn decode_row_with_xmin(
@@ -438,13 +526,19 @@ fn decode_projection(prepared: &PreparedRow<'_>, projection: &[ColId]) -> Result
 
 /// Looks up one catalog column by identifier.
 ///
-/// `TableMeta::column_li` is declared in ascending `col_id` order, so the
-/// lookup is a binary search with no linear fallback.
+/// Uses `O(log C)` binary search when `TableMeta::column_li` is sorted by `col_id`,
+/// falling back to a scan for reordered child partition descriptors.
 fn column_of(meta: &TableMeta, col_id: ColId) -> Result<&ColumnMeta> {
   let key = col_id.get();
-  meta
+  if let Ok(index) = meta
     .column_li
     .binary_search_by_key(&key, |column| column.col_id.get())
-    .map(|index| &meta.column_li[index])
-    .map_err(|_| Error::MissingColumn(col_id))
+  {
+    return Ok(&meta.column_li[index]);
+  }
+  meta
+    .column_li
+    .iter()
+    .find(|column| column.col_id == col_id)
+    .ok_or(Error::MissingColumn(col_id))
 }

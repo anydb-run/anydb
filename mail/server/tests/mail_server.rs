@@ -22,9 +22,7 @@ use anydb_mail_server::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_proto::{
-  EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult, ServerModule,
-};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey};
 use anydb_spi_tenant::{TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};

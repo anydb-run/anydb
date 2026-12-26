@@ -5,12 +5,12 @@ use core::{mem::size_of, result::Result as CoreResult};
 use thiserror::Error;
 
 /// Result alias for tenant SPI operations.
-pub type Result<T> = CoreResult<T, Error>;
+pub type TenantResult<T> = CoreResult<T, TenantErr>;
 
 /// Typed contract errors (`<= 24` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
-pub enum Error {
+pub enum TenantErr {
   /// Identifier zero or otherwise invalid.
   #[error("invalid {0} identifier")]
   InvalidId(&'static str),
@@ -64,4 +64,4 @@ pub enum Error {
   Timeout,
 }
 
-const _: () = assert!(size_of::<Error>() <= 24);
+const _: () = assert!(size_of::<TenantErr>() <= 24);

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::{NodeId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, node_lease_key};
 use anydb_pg_engine::PgOrgAuth;
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::EngineId;
 use hio::Runtime;
 use hio_exec::sleep;

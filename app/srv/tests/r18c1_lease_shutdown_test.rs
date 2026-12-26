@@ -12,7 +12,7 @@ use anydb_cli::{
 };
 use anydb_net::Shutdown;
 use anydb_pg_proto::ServerSecret;
-use anydb_spi_tenant::{LeaseRenewSpi, Result as TenantResult};
+use anydb_spi_tenant::{LeaseRenewSpi, TenantResult};
 use anydb_spi_type::DeadlineMs;
 use anydb_srv::{
   config,

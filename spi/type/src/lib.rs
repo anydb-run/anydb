@@ -31,7 +31,7 @@ pub use keyspace::{
   MAX_KEYSPACE_ID, colocation_shard_slice,
 };
 pub use locality::{DcId, Jurisdiction, LinkScope, Locality, RackId, RegionId};
-pub use path::{normalize_fn_module_path, validate_fn_module_path};
+pub use path::{cname_slug, normalize_fn_module_path, parse_cname_slug, validate_fn_module_path};
 pub use row::{
   CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch, SpanPlan, SpanPlanErr, plan_spans,
   slice_spans,

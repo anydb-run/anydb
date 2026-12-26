@@ -12,7 +12,7 @@ use anydb_spi_type::TenantId;
 use v6pool::Prefix64;
 
 use crate::{
-  bounce::BounceVerdict,
+  bounce::{BounceVerdict, should_cooldown_v6, should_retire_v6},
   error::{Error, Result},
   lease::{ensure_v6_lease, lease_retire, lease_soft_fail},
 };
@@ -500,10 +500,10 @@ pub async fn report_source_outcome<S: anydb_spi_kv::KvStore + Clone, O: ObjStore
       Ok(SourceOutcomeAction::Retired)
     }
     SourceOutcome::FromBounce(verdict) => {
-      if verdict.should_retire_v6 {
+      if should_retire_v6(&verdict) {
         lease_retire(plane, tenant_id, domain_id, host_id, now_ms).await?;
         Ok(SourceOutcomeAction::Retired)
-      } else if verdict.should_cooldown_v6 {
+      } else if should_cooldown_v6(&verdict) {
         lease_soft_fail(
           plane,
           tenant_id,

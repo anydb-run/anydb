@@ -215,8 +215,9 @@ fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
     },
     &mut host.registry,
   )?;
+  let mut stats_buf = anydb_spi_plugin::PluginSetBuf::new();
   let srf_err = stats
-    .eval_set(&[OwnedDatum::Bool(true)], &mut host)
+    .eval_set(&[OwnedDatum::Bool(true)], &mut host, &mut stats_buf)
     .map_err(AbiError::from)
     .expect_err("pg_stat_statements SRF must reject calls without shared preload");
   assert_eq!(abi_sqlstate(&srf_err), "55000");

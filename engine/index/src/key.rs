@@ -1,6 +1,6 @@
 //! Index keys, clustered-index values and handle decoding.
 //!
-//! Keys are `t{phys_id}_i{index_id}{key columns}{handle?}`. Unique
+//! Keys are `b't' || u64_be(phys_id) || b'i' || u64_be(index_id) || {key columns}{handle?}`. Unique
 //! common-handle values always carry the versioned
 //! `IndexValueForClusteredIndexVersion1` header, even when the handle is short.
 //!
@@ -15,13 +15,14 @@ use std::{borrow::Cow, net::IpAddr};
 use anydb_base::{Datum, HandleKind, IndexId, KeyRange, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
+use anydb_spi_type::InetAddr;
 use anydb_tuple::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE,
-  TupleBuf, VectorFloat32Ref, decode_common_handle_index_value, decode_i64, decode_key,
-  decode_value, encode_common_handle_index_value, encode_date_wire, encode_key,
+  TupleBuf, VectorFloat32Ref, decode_common_handle_index_value, decode_key, decode_value,
+  encode_common_handle_index_value, encode_date_wire, encode_inet_key_into, encode_key,
   encode_numeric_key_into, encode_value, key_datum_len, push_index_prefix, value_datum_len,
 };
-use ordkey::encode_i64_arr;
+use ordkey::{decode_i64_arr, encode_i64_arr};
 use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
@@ -83,10 +84,10 @@ impl Handle {
   pub fn from_pk_suffix(pk_tuple: &[u8], kind: HandleKind) -> Result<Self> {
     match kind {
       HandleKind::IntHandle => {
-        if pk_tuple.len() != INT_HANDLE_LEN {
-          return Err(Error::CorruptEntry("integer handle suffix width"));
-        }
-        Ok(Self::Int(decode_i64(pk_tuple)?))
+        let raw: [u8; INT_HANDLE_LEN] = pk_tuple
+          .try_into()
+          .map_err(|_| Error::CorruptEntry("integer handle suffix width"))?;
+        Ok(Self::Int(decode_i64_arr(raw)))
       }
       HandleKind::CommonHandle => Ok(Self::Common(pk_tuple.to_vec())),
     }
@@ -196,7 +197,12 @@ pub(crate) fn validate_index_tail(tail: &[u8], kind: HandleKind) -> Result<()> {
 pub fn decode_index_tail(tail: &[u8], kind: HandleKind) -> Result<Handle> {
   validate_index_tail(tail, kind)?;
   match kind {
-    HandleKind::IntHandle => Ok(Handle::Int(decode_i64(&tail[1..])?)),
+    HandleKind::IntHandle => {
+      let raw: [u8; INT_HANDLE_LEN] = tail[1..]
+        .try_into()
+        .map_err(|_| Error::CorruptEntry("integer index handle suffix width"))?;
+      Ok(Handle::Int(decode_i64_arr(raw)))
+    }
     HandleKind::CommonHandle => Ok(Handle::Common(tail.to_vec())),
   }
 }
@@ -298,24 +304,20 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
       KeyDatum::Bytea(Cow::Owned(out))
     }
     Datum::Inet(value) => {
-      // The byte order mirrors `anydb_base::inet_cmp`: family, masked network
-      // prefix, mask length, then the whole unmasked address.
-      let mut raw = Vec::with_capacity(40);
-      match value.network() {
-        IpAddr::V4(addr) => {
-          raw.push(0);
-          raw.extend_from_slice(&addr.octets());
-        }
-        IpAddr::V6(addr) => {
-          raw.push(1);
-          raw.extend_from_slice(&addr.octets());
-        }
-      }
-      raw.push(value.prefix_len());
-      match value.addr() {
-        IpAddr::V4(addr) => raw.extend_from_slice(&addr.octets()),
-        IpAddr::V6(addr) => raw.extend_from_slice(&addr.octets()),
-      }
+      // Reuse `anydb_tuple::encode_inet_key_into` so family, masked network,
+      // prefix length, and host address stay byte-identical across engines.
+      let spi_inet = match value.addr() {
+        IpAddr::V4(addr) => InetAddr::V4 {
+          addr: addr.octets(),
+          prefix: value.prefix_len(),
+        },
+        IpAddr::V6(addr) => InetAddr::V6 {
+          addr: addr.octets(),
+          prefix: value.prefix_len(),
+        },
+      };
+      let mut raw = Vec::with_capacity(34);
+      encode_inet_key_into(spi_inet, &mut raw)?;
       KeyDatum::Bytea(Cow::Owned(raw))
     }
     // Canonical equality bytes make numerically equal documents share one key,

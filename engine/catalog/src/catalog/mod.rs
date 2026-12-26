@@ -11,10 +11,11 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
-  TimeoutCeiling, Tso, cold_stack, hlc_to_tso_u64, tso_to_hlc_u64,
+  TimeoutCeiling, Tso, hlc_to_tso_u64, tso_to_hlc_u64,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
+use hio_exec::cold_stack;
 use ordkey::{next_key, prefix_end};
 
 use crate::{

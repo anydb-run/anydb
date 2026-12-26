@@ -61,33 +61,12 @@ async fn finish_write<S: KvStore, T>(txn: KvRelTxn<S>, res: Result<T>) -> Result
   }
 }
 
-/// Returns the deterministic stateless CNAME selector slug of a domain id.
-pub fn cname_slug(domain_id: u64) -> String {
-  format!("c{domain_id:x}")
-}
-
 /// DKIM retiring grace period of 48 hours.
 pub const DKIM_RETIRE_MS: u64 = 48 * 3600 * 1000;
 
 /// Normalizes one domain name and rejects empty or malformed values.
 pub fn normalize_domain(raw: &str) -> Result<String> {
-  let trimmed = raw.trim_end_matches('.');
-  if trimmed.is_empty() || trimmed.len() > 253 {
-    return Err(Error::InvalidArgument("domain name length"));
-  }
-  let norm = trimmed.to_ascii_lowercase();
-  if norm.split('.').any(|label| {
-    label.is_empty()
-      || label.len() > 63
-      || label.starts_with('-')
-      || label.ends_with('-')
-      || !label
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-  }) {
-    return Err(Error::InvalidArgument("domain name syntax"));
-  }
-  Ok(norm)
+  smtp_codec::normalize_domain(raw).ok_or(Error::InvalidArgument("domain name syntax"))
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {

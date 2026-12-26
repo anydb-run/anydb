@@ -9,8 +9,8 @@ use anydb_spi_rel::{
   RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
 };
 use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineChain, EngineEnd, EngineHub, Error as SpiError, Result as SpiResult,
-  TenantDestroySpi, TriggerCtx,
+  AuthSession, CapMask, EngineChain, EngineEnd, EngineHub, TenantDestroySpi, TenantErr,
+  TenantResult, TriggerCtx,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, PrincipalId, RowScratch, TenantId};
 use ihash::{HashSet, HashSetExt};
@@ -309,7 +309,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
       if !pending_li.is_empty() {
         let Some(engine_hub) = hub else {
-          return Err(Error::Spi(SpiError::EngineNotRegistered));
+          return Err(Error::Spi(TenantErr::EngineNotRegistered));
         };
         pending_li.sort_unstable_by_key(|(id, _, inc, _)| (*id, *inc));
         for (resource_id, engine_id, incarnation, state) in pending_li {
@@ -517,7 +517,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut subtree_set = HashSet::new();
     for &node_id in &order {
       if !self.pending_retire_resources_of(node_id).await?.is_empty() {
-        return Err(Error::Spi(SpiError::EngineNotRegistered));
+        return Err(Error::Spi(TenantErr::EngineNotRegistered));
       }
       subtree_set.insert(node_id.get());
       self.finalize_tenant(node_id).await?;
@@ -570,14 +570,14 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
     &self,
     tenant_id: TenantId,
     deadline: Option<DeadlineMs>,
-  ) -> SpiResult<u64> {
+  ) -> TenantResult<u64> {
     if let Some(dl) = deadline
       && now_ms() > dl.get()
     {
-      return Err(SpiError::Timeout);
+      return Err(TenantErr::Timeout);
     }
     if tenant_id.is_root() {
-      return Err(SpiError::PermissionDenied);
+      return Err(TenantErr::PermissionDenied);
     }
     if self
       .load_retire_done_token(tenant_id)
@@ -585,7 +585,7 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
       .map_err(to_spi_err)?
       .is_some()
     {
-      return Err(SpiError::Conflict);
+      return Err(TenantErr::Conflict);
     }
     let _ = self
       .set_suspended(TenantId::ROOT, tenant_id, true)
@@ -640,17 +640,17 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
     tenant_id: TenantId,
     reclaim_token: u64,
     deadline: Option<DeadlineMs>,
-  ) -> SpiResult<()> {
+  ) -> TenantResult<()> {
     if let Some(dl) = deadline
       && now_ms() > dl.get()
     {
-      return Err(SpiError::Timeout);
+      return Err(TenantErr::Timeout);
     }
     if tenant_id.is_root() {
-      return Err(SpiError::PermissionDenied);
+      return Err(TenantErr::PermissionDenied);
     }
     if reclaim_token == 0 {
-      return Err(SpiError::InvalidArgument("reclaim token must be non-zero"));
+      return Err(TenantErr::InvalidArgument("reclaim token must be non-zero"));
     }
     let task_txn = self
       .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
@@ -679,7 +679,7 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
         return if done_token == reclaim_token {
           Ok(())
         } else {
-          Err(SpiError::Conflict)
+          Err(TenantErr::Conflict)
         };
       }
       return if self
@@ -688,14 +688,14 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
         .map_err(to_spi_err)?
         .is_some()
       {
-        Err(SpiError::Conflict)
+        Err(TenantErr::Conflict)
       } else {
-        Err(SpiError::NotFound)
+        Err(TenantErr::NotFound)
       };
     };
 
     if task.tenant_id != tenant_id.get() {
-      return Err(SpiError::Conflict);
+      return Err(TenantErr::Conflict);
     }
 
     self

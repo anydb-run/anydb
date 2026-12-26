@@ -4,7 +4,8 @@ use std::error;
 
 use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{
-  ColumnMeta, EnumOidExt, OBJ_HEADER_LEN, ReplicaIdentity, TableExt, TableExtList, TableMeta,
+  ColumnMeta, EnumOidExt, OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, TableExt, TableExtList,
+  TableMeta,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -41,20 +42,22 @@ fn table(enum_oid: Option<u32>) -> TableMeta {
 }
 
 #[test]
-fn enum_oid_round_trips_through_the_tlv_trailer() -> TestResult {
+fn enum_oid_round_trips_directly_inside_column_meta() -> TestResult {
   let meta = table(Some(40_001));
   let raw = meta.encode(9)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 3);
+  assert!(raw.len() > OBJ_HEADER_LEN);
+  assert_eq!(ObjHeader::decode(&raw)?.catalog_epoch, 9);
   let (decoded, ext_li) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded, meta);
+  assert!(ext_li.is_empty());
   assert_eq!(
     decoded.column_li[1].enum_type_oid,
     Some(40_001),
-    "enum binding must survive the TLV record"
+    "enum binding must round-trip inside ColumnMeta"
   );
   assert_eq!(
-    ext_li.enum_oid(),
-    Some(&EnumOidExt {
+    EnumOidExt::of(&decoded),
+    Some(EnumOidExt {
       entry_li: vec![(ColId::new(2), 40_001)],
     })
   );
@@ -65,26 +68,26 @@ fn enum_oid_round_trips_through_the_tlv_trailer() -> TestResult {
 fn a_table_without_enums_keeps_the_core_body() -> TestResult {
   let meta = table(None);
   let raw = meta.encode(9)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 3);
+  assert_eq!(ObjHeader::decode(&raw)?.catalog_epoch, 9);
   assert_eq!(TableMeta::decode(&raw)?, meta);
   Ok(())
 }
 
 #[test]
-fn caller_extensions_and_enum_bindings_share_one_trailer() -> TestResult {
+fn caller_extensions_and_enum_bindings_coexist_cleanly() -> TestResult {
   let meta = table(Some(40_002));
   let ext_li = TableExtList::new(vec![TableExt::Pg(anydb_catalog::PgTableExt {
     reloption_raw: Vec::new(),
     toast_rel_id: 12,
   })]);
   let raw = meta.encode_with_ext(4, &ext_li)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 3);
+  assert_eq!(ObjHeader::decode(&raw)?.catalog_epoch, 4);
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
   assert_eq!(decoded.column_li[1].enum_type_oid, Some(40_002));
   assert_eq!(decoded_ext.pg().map(|ext| ext.toast_rel_id), Some(12));
   assert_eq!(
-    decoded_ext.enum_oid(),
-    Some(&EnumOidExt {
+    EnumOidExt::of(&decoded),
+    Some(EnumOidExt {
       entry_li: vec![(ColId::new(2), 40_002)],
     })
   );

@@ -10,7 +10,7 @@ use anydb_admin_core::{
 };
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_rel_sys::{PRINCIPAL_SCHEMA, PrincipalRowKey, schema_to_table_meta};
+use anydb_rel_sys::{PRINCIPAL_SCHEMA, PrincipalRowKey};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
@@ -319,7 +319,7 @@ fn lookup_principal_by_name_txn_stays_inside_txn_snapshot() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].login, "bob");
 
-    let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+    let tbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(org_a.get());
     let bob_idx = tbl
       .index_key(

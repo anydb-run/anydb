@@ -198,16 +198,12 @@ fn os5_04_gc_reclaims_cas_conflict_orphans_and_retries_offline_drive() {
         self.inner.head(key).await
       }
 
-      async fn delete(&self, key: &ObjKey) -> anydb_spi_obj::ObjResult<bool> {
-        self.inner.delete(key).await
-      }
-
-      async fn delete_if_version(
+      async fn delete(
         &self,
         key: &ObjKey,
-        expected_version: u64,
+        cond: anydb_spi_obj::DeleteCond,
       ) -> anydb_spi_obj::ObjResult<bool> {
-        self.inner.delete_if_version(key, expected_version).await
+        self.inner.delete(key, cond).await
       }
 
       async fn list_page(

@@ -1,7 +1,7 @@
 //! Deterministic topology view and three-tier key router double.
 
-use core::num::NonZeroU32;
-use std::rc::Rc;
+use core::{cell::OnceCell, num::NonZeroU32};
+use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, MemberState, NodeRoleMask,
@@ -9,7 +9,9 @@ use anydb_spi_cluster::{
   TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
-use ihash::{HashMap, HashMapExt, hash64};
+use byte_ancestor::PrefixIndex;
+use ihash::{HashMap, HashMapExt};
+use memento_hash::{NodeRing, bucket_in};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShardOverrideEntry {
@@ -34,8 +36,9 @@ pub struct MemTopoRouter {
   shard_count: NonZeroU32,
   topo_ver: TopoVer,
   member_map: HashMap<NodeId, MemberInfo>,
-  routable_data_li: Vec<NodeId>,
-  prefix_override_li: Vec<(Vec<u8>, PrefixOverrideEntry)>,
+  ring: Option<NodeRing>,
+  prefix_override_map: BTreeMap<Vec<u8>, PrefixOverrideEntry>,
+  prefix_index: OnceCell<PrefixIndex<PrefixOverrideEntry>>,
   prefix_tombstone_epoch: HashMap<Vec<u8>, Epoch>,
   shard_override_map: HashMap<ShardId, ShardOverrideEntry>,
   shard_max_epoch: HashMap<ShardId, Epoch>,
@@ -52,8 +55,9 @@ impl MemTopoRouter {
       shard_count: nz,
       topo_ver: TopoVer(0),
       member_map: HashMap::new(),
-      routable_data_li: Vec::new(),
-      prefix_override_li: Vec::new(),
+      ring: None,
+      prefix_override_map: BTreeMap::new(),
+      prefix_index: OnceCell::new(),
       prefix_tombstone_epoch: HashMap::new(),
       shard_override_map: HashMap::new(),
       shard_max_epoch: HashMap::new(),
@@ -68,8 +72,45 @@ impl MemTopoRouter {
   pub fn shard_for_key(&self, key: &[u8]) -> DriverResult<ShardId> {
     let route_slice = colocation_shard_slice(key)
       .map_err(|_| DriverErr::InvalidInput("invalid colocation key".into()))?;
-    let bucket = hash64(route_slice) % u64::from(self.shard_count.get());
-    Ok(ShardId(bucket))
+    let bucket = bucket_in(route_slice, self.shard_count.get())
+      .map_err(|_| DriverErr::InvalidInput("invalid shard_count".into()))?;
+    Ok(ShardId(u64::from(bucket)))
+  }
+
+  fn sync_ring(&mut self, list: &[MemberInfo]) {
+    let desired: Vec<memento_hash::NodeId> = list
+      .iter()
+      .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
+      .map(|member| memento_hash::NodeId(member.id.0))
+      .collect();
+    if desired.is_empty() {
+      self.ring = None;
+      return;
+    }
+    let Some(mut ring) = self.ring.take() else {
+      self.ring = NodeRing::new(&desired).ok();
+      return;
+    };
+    let prev_nodes = ring.active_node_li();
+    // `NodeRing::remove_node` forbids removing the final node, so rebuild when disjoint.
+    let has_overlap = prev_nodes
+      .iter()
+      .any(|node| desired.binary_search(node).is_ok());
+    if !has_overlap {
+      self.ring = NodeRing::new(&desired).ok();
+      return;
+    }
+    for node in prev_nodes {
+      if desired.binary_search(&node).is_err() {
+        let _ = ring.remove_node(node);
+      }
+    }
+    for node in desired {
+      if !ring.contains(node) {
+        let _ = ring.add_node(node);
+      }
+    }
+    self.ring = Some(ring);
   }
 
   fn bump_ver(&mut self, member_changed: bool) -> TopoVer {
@@ -77,13 +118,7 @@ impl MemTopoRouter {
     let member_li = if member_changed {
       let mut list: Vec<MemberInfo> = self.member_map.values().cloned().collect();
       list.sort_unstable_by_key(|member| member.id);
-      self.routable_data_li.clear();
-      self.routable_data_li.extend(
-        list
-          .iter()
-          .filter(|member| member.is_role_routable(NodeRoleMask::DATA))
-          .map(|member| member.id),
-      );
+      self.sync_ring(&list);
       Rc::from(list)
     } else {
       Rc::clone(&self.cached_topo.member_li)
@@ -127,49 +162,43 @@ impl MemTopoRouter {
   fn prefix_override_watermark(&self, prefix: &[u8], target_shard: ShardId) -> Option<Epoch> {
     let shard_ep = self.shard_max_epoch.get(&target_shard).copied();
     let active_ep = self
-      .prefix_override_li
-      .binary_search_by(|(existing_prefix, _)| existing_prefix.as_slice().cmp(prefix))
-      .ok()
-      .map(|idx| self.prefix_override_li[idx].1.epoch);
+      .prefix_override_map
+      .get(prefix)
+      .map(|entry| entry.epoch);
     let tomb_ep = self.prefix_tombstone_epoch.get(prefix).copied();
     [shard_ep, active_ep, tomb_ep].into_iter().flatten().max()
   }
 
   fn match_prefix_override(&self, key: &[u8], now_ms: DeadlineMs) -> Option<PrefixOverrideEntry> {
-    let first = *key.first()?;
-    // `prefix_override_li` is kept sorted lexicographically and excludes empty prefixes,
-    // so every prefix of `key` lies in `..upper` and shares `key[0]`.
-    let upper = self
-      .prefix_override_li
-      .partition_point(|(prefix, _)| prefix.as_slice() <= key);
-    for (prefix, entry) in self.prefix_override_li[..upper].iter().rev() {
-      if prefix[0] < first {
-        break;
-      }
-      if entry.expire_ms.is_some_and(|exp| now_ms >= exp) {
-        continue;
-      }
-      if key.starts_with(prefix) {
-        // `prefix_override_li` is lexicographically sorted and deduplicated, so the first
-        // active match in reverse order from `upper` is guaranteed to be the longest prefix.
-        return Some(*entry);
-      }
+    if self.prefix_override_map.is_empty() {
+      return None;
     }
-    None
+    if self.prefix_override_map.len() == 1 {
+      let (prefix, entry) = self.prefix_override_map.first_key_value()?;
+      return (entry.expire_ms.is_none_or(|exp| now_ms < exp) && key.starts_with(prefix))
+        .then_some(*entry);
+    }
+    let index = self.prefix_index.get_or_init(|| {
+      self
+        .prefix_override_map
+        .iter()
+        .map(|(k, v)| (k, *v))
+        .collect()
+    });
+    index
+      .matching(key)
+      .filter(|(_, entry)| entry.expire_ms.is_none_or(|exp| now_ms < exp))
+      .last()
+      .map(|(_, entry)| *entry)
   }
 
   fn default_owner(&self, shard: ShardId) -> DriverResult<NodeId> {
-    let len = self.routable_data_li.len();
-    if len == 0 {
-      return Err(DriverErr::NotFound("no active data member".into()));
-    }
-    let idx = usize::try_from(shard.0 % (len as u64))
-      .map_err(|_| DriverErr::Internal("shard index overflow".into()))?;
-    self
-      .routable_data_li
-      .get(idx)
-      .copied()
-      .ok_or_else(|| DriverErr::NotFound("no active data member".into()))
+    let node = self
+      .ring
+      .as_ref()
+      .ok_or_else(|| DriverErr::NotFound("no active data member".into()))?
+      .route_shard(memento_hash::ShardId(shard.0));
+    Ok(NodeId(node.0))
   }
 
   fn decision_for(
@@ -195,8 +224,8 @@ impl TopoSpi for MemTopoRouter {
   }
 
   #[inline]
-  fn member(&self, id: NodeId) -> Option<MemberInfo> {
-    self.member_map.get(&id).cloned()
+  fn member(&self, id: NodeId) -> Option<&MemberInfo> {
+    self.member_map.get(&id)
   }
 
   #[inline]
@@ -494,15 +523,8 @@ impl RouteOverrideSpi for MemTopoRouter {
       epoch: lease.epoch,
       expire_ms: lease.expire_ms,
     };
-    match self
-      .prefix_override_li
-      .binary_search_by(|(existing_prefix, _)| existing_prefix.as_slice().cmp(prefix))
-    {
-      Ok(idx) => self.prefix_override_li[idx].1 = entry,
-      Err(idx) => self
-        .prefix_override_li
-        .insert(idx, (prefix.to_vec(), entry)),
-    }
+    self.prefix_override_map.insert(prefix.to_vec(), entry);
+    self.prefix_index.take();
     Ok(self.bump_ver(false))
   }
 
@@ -541,13 +563,10 @@ impl RouteOverrideSpi for MemTopoRouter {
     self.check_ver(expected_ver)?;
     match target {
       OverrideTarget::Prefix(prefix) => {
-        let Ok(idx) = self
-          .prefix_override_li
-          .binary_search_by(|(p, _)| p.as_slice().cmp(prefix))
-        else {
+        let Some(removed) = self.prefix_override_map.remove(prefix) else {
           return Err(DriverErr::NotFound("prefix override not found".into()));
         };
-        let (_, removed) = self.prefix_override_li.remove(idx);
+        self.prefix_index.take();
         self
           .prefix_tombstone_epoch
           .insert(prefix.to_vec(), removed.epoch);

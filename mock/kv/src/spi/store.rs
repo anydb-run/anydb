@@ -12,10 +12,7 @@ use ihash::{HashSet, HashSetExt};
 
 use super::{
   LiveDataIter, MemKvStore, MemKvTxn,
-  state::{
-    check_deadline, latest_from_ver, maybe_yield_after_scan, maybe_yield_before_scan,
-    merge_write_cond,
-  },
+  state::{check_deadline, latest_from_ver, maybe_yield_after_scan, maybe_yield_before_scan},
 };
 
 impl MemKvStore {
@@ -83,7 +80,7 @@ impl MemKvStore {
       state.validate_key(&item.key)?;
       state.check_write_lock(&item.key, None)?;
       if let Some(prev) = merged.get_mut(item.key.as_slice()) {
-        prev.1 = merge_write_cond(prev.1, item.cond)?;
+        prev.1 = prev.1.merge(item.cond)?;
         prev.0 = &item.op;
       } else {
         merged.insert(item.key.as_slice(), (&item.op, item.cond));

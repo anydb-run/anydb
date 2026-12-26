@@ -16,7 +16,8 @@ use anydb_mail_route::{
   AttemptOutcome, AttemptReport, BounceAction, BounceClass, MailIpConfig, MailOutboxScheduler,
   ProviderKind, ProviderRule, SchedulerCfg, SourceChoice, SourceOutcome, SourceOutcomeAction,
   SourceReq, SourceRouter, apply_ip_config, classify_bounce, complete_recovery, ensure_v6_lease,
-  jittered_backoff_ms, parse_enhanced_code, rollup_provider, warmup_daily_cap,
+  jittered_backoff_ms, parse_enhanced_code, rollup_provider, should_cooldown_v6, should_retire_v6,
+  warmup_daily_cap,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;

@@ -2,9 +2,7 @@
 
 use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget, tso_to_hlc_u64};
 use anydb_catalog::{CatalogMutation, gc_task_done_key, is_cas_conflict};
-use anydb_rel_sys::{
-  USAGE_DELTA_SCHEMA, USAGE_SUBJECT_DB, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta,
-};
+use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_SUBJECT_DB, UsageDeltaRow, UsageDeltaRowKey};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec};
 use anydb_spi_type::{EngineId, RowCodec, RowScratch};
@@ -30,7 +28,7 @@ struct UsageDeltaSpec {
 
 /// Builds the R03 `usage_delta` (table 6) physical row key for `row_key`.
 fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Result<Vec<u8>> {
-  let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_DELTA_SCHEMA));
+  let tbl = KvRelTable::new(USAGE_DELTA_SCHEMA.to_table_meta());
   Ok(
     tbl
       .row_key(&row_key.shard_key(), &row_key.to_handle())

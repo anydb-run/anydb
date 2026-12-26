@@ -2,7 +2,7 @@
 //! point filtering to `SstFilterRef::may_contain` for `O(log C)` chunk narrowing without
 //! multi-chunk false-positive amplification or `UserKeyPrefix` false negatives.
 
-use core::{cell::Cell, error::Error};
+use core::{cell::Cell, error::Error, future::Future};
 use std::rc::Rc;
 
 use anydb_kv_format::{
@@ -12,7 +12,8 @@ use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_mock_cache::{MockCacheCfg, MockHybridCache};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -38,6 +39,24 @@ impl CountingObjStore {
   }
 }
 
+impl ObjStreamStore for CountingObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for CountingObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.inner.put(key, data, cond).await
@@ -56,12 +75,8 @@ impl ObjStore for CountingObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -74,10 +89,11 @@ impl ObjStore for CountingObjStore {
 }
 
 fn mvcc_key(prefix: &str, ts: u64, logical: u32) -> Vec<u8> {
-  let mut key = Vec::with_capacity(prefix.len() + 12);
+  let mut key = Vec::with_capacity(prefix.len() + 13);
   key.extend_from_slice(prefix.as_bytes());
   key.extend_from_slice(&ts.to_be_bytes());
   key.extend_from_slice(&logical.to_be_bytes());
+  key.push(0x01);
   key
 }
 
@@ -153,7 +169,7 @@ async fn df1_23_read_path_16_chunk_may_contain_prunes_at_single_chunk_fpr() -> T
     assert_eq!(lsm.get(&present).await?, Some(expected));
   }
 
-  // An interior user_key with a different 12-byte MVCC trailer must still pass the UserKeyPrefix
+  // An interior user_key with a different 13-byte MVCC trailer must still pass the UserKeyPrefix
   // filter via O(log C) chunk narrowing and inspect its data block once.
   obj.reset();
   let diff_ts_probe = mvcc_key(&format!("k:{:06}:present", (5 * 512 + 200) * 2), 999, 1);

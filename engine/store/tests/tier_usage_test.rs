@@ -11,7 +11,7 @@ use anydb_catalog::{
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_type::KeyspaceId;
-use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, encode_table_row_xmin_with_cap};
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 
@@ -74,13 +74,12 @@ async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<
 }
 
 fn row_byte(row: &[(ColId, OwnedDatum)]) -> Result<u64, Box<dyn error::Error>> {
-  let key_len = row_key_byte()?;
-  let aad = RowKeyAad::new(
-    KeyspaceId::default(),
-    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
-  );
-  let len = encode_row_xmin(row, 1, aad)?.len();
-  Ok(key_len + u64::try_from(len)?)
+  let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
+  let key = store.row_key(&Handle::Int(1));
+  let aad = RowKeyAad::new(KeyspaceId::default(), &key);
+  let len =
+    encode_table_row_xmin_with_cap(store.row_schema(), row, FIRST_NORMAL_TXID, aad, 0)?.len();
+  Ok(u64::try_from(key.len() + len)?)
 }
 
 fn row_key_byte() -> Result<u64, Box<dyn error::Error>> {

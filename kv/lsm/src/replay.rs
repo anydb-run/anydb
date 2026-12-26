@@ -1,6 +1,8 @@
 //! Sequence-continuous WAL replay via bounded cursor pagination.
 
-use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream};
+use anydb_kv_format::{
+  FilterKeyDomain, FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream,
+};
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
 
 use crate::{
@@ -154,8 +156,9 @@ pub(crate) async fn replay_wal<O: ObjStore>(
   obj: &O,
   shard_id: u64,
   wal_flushed_seq: u64,
+  domain: FilterKeyDomain,
 ) -> LsmResult<ReplayOut> {
-  let mut active = MemTable::new();
+  let mut active = MemTable::with_domain(domain);
   let mut active_byte = 0_usize;
   let prefix = wal_prefix(shard_id);
   let mut cursor_seq = wal_flushed_seq.saturating_add(1);

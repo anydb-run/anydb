@@ -5,7 +5,9 @@ use std::{cell::RefCell, fs, rc::Rc};
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult};
-use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  DeleteCond, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
 use anydb_spi_type::Epoch;
 use common::{GateState, GateWait, make_key, temp_dir};
 use hio_buf::AlignedBuf;
@@ -54,12 +56,8 @@ impl ObjStore for CountingObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(

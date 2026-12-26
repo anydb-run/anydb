@@ -1,10 +1,17 @@
 //! Versioned `icode` Manifest checkpoints and incremental `VersionEdit` log with CRC32C framing.
 
+use core::{cmp::Ordering, mem::size_of};
+
 use ihash::{HashSet, HashSetExt};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32},
+};
 
 use crate::{
-  codec::{Crc32cHasher, checked_u32, read_u16_le, read_u32_le},
+  codec::{Crc32cHasher, checked_u32},
   error::{FormatErr, FormatResult},
+  filter::FilterKeyDomain,
   paths::shard_sst_key,
   sst::FORMAT_VER,
 };
@@ -209,7 +216,11 @@ pub struct VersionEdit {
   pub del_checkpoint_id_li: Vec<u64>,
 }
 
-fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usize> {
+fn validate_sst_meta(
+  meta: &SstMeta,
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
+) -> FormatResult<usize> {
   if meta.min_key.len() > limits.max_key_bytes {
     return Err(FormatErr::PayloadTooLarge {
       len: meta.min_key.len(),
@@ -222,7 +233,7 @@ fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usi
       limit: limits.max_key_bytes,
     });
   }
-  if meta.min_key > meta.max_key {
+  if domain.cmp_keys(&meta.min_key, &meta.max_key) == Ordering::Greater {
     return Err(FormatErr::InvalidBlock(
       format!("sst {} min_key exceeds max_key", meta.sst_id).into(),
     ));
@@ -247,7 +258,11 @@ fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usi
     })
 }
 
-fn validate_sst_li(sst_li: &[SstMeta], limits: ManifestLimits) -> FormatResult<()> {
+fn validate_sst_li(
+  sst_li: &[SstMeta],
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
+) -> FormatResult<()> {
   if sst_li.len() > limits.max_sst_cnt {
     return Err(FormatErr::PayloadTooLarge {
       len: sst_li.len(),
@@ -256,7 +271,7 @@ fn validate_sst_li(sst_li: &[SstMeta], limits: ManifestLimits) -> FormatResult<(
   }
   let mut expanded = 0_usize;
   for meta in sst_li {
-    let key_bytes = validate_sst_meta(meta, limits)?;
+    let key_bytes = validate_sst_meta(meta, limits, domain)?;
     expanded = expanded
       .checked_add(key_bytes)
       .ok_or(FormatErr::PayloadTooLarge {
@@ -273,6 +288,18 @@ fn validate_sst_li(sst_li: &[SstMeta], limits: ManifestLimits) -> FormatResult<(
   Ok(())
 }
 
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct ManifestFrameHeader {
+  magic: [u8; 4],
+  ver: U16,
+  len: U32,
+  crc32c: U32,
+}
+
+const _: () = assert!(size_of::<ManifestFrameHeader>() == MANIFEST_HEADER_LEN);
+const MANIFEST_HEADER_CRC_COVER: usize = MANIFEST_HEADER_LEN - 4;
+
 fn frame_payload(magic: [u8; 4], payload: &[u8], limits: ManifestLimits) -> FormatResult<Vec<u8>> {
   if payload.len() > limits.max_total_bytes {
     return Err(FormatErr::PayloadTooLarge {
@@ -281,19 +308,20 @@ fn frame_payload(magic: [u8; 4], payload: &[u8], limits: ManifestLimits) -> Form
     });
   }
   let len = checked_u32(payload.len())?;
-  let mut header_prefix = [0_u8; 10];
-  header_prefix[0..4].copy_from_slice(&magic);
-  header_prefix[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
-  header_prefix[6..10].copy_from_slice(&len.to_le_bytes());
+  let mut hdr = ManifestFrameHeader {
+    magic,
+    ver: U16::new(FORMAT_VER),
+    len: U32::new(len),
+    crc32c: U32::ZERO,
+  };
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&header_prefix);
+  hasher.update(&hdr.as_bytes()[..MANIFEST_HEADER_CRC_COVER]);
   hasher.update(payload);
-  let sum = hasher.finalize();
+  hdr.crc32c = U32::new(hasher.finalize());
 
   let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN + payload.len());
-  out.extend_from_slice(&header_prefix);
-  out.extend_from_slice(&sum.to_le_bytes());
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(payload);
   Ok(out)
 }
@@ -303,25 +331,24 @@ fn unframe_payload(
   expected_magic: [u8; 4],
   limits: ManifestLimits,
 ) -> FormatResult<&[u8]> {
-  if raw.len() < MANIFEST_HEADER_LEN {
+  let Ok((hdr, payload)) = ManifestFrameHeader::ref_from_prefix(raw) else {
     return Err(FormatErr::Truncated);
-  }
-  if raw[0..4] != expected_magic {
+  };
+  if hdr.magic != expected_magic {
     return Err(FormatErr::BadMagic);
   }
-  let ver = read_u16_le(raw, 4)?;
+  let ver = hdr.ver.get();
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
-  let declared_len = read_u32_le(raw, 6)? as usize;
-  let expected = read_u32_le(raw, 10)?;
+  let declared_len = hdr.len.get() as usize;
+  let expected = hdr.crc32c.get();
   if declared_len > limits.max_total_bytes {
     return Err(FormatErr::PayloadTooLarge {
       len: declared_len,
       limit: limits.max_total_bytes,
     });
   }
-  let payload = &raw[MANIFEST_HEADER_LEN..];
   if payload.len() < declared_len {
     return Err(FormatErr::Truncated);
   }
@@ -332,7 +359,7 @@ fn unframe_payload(
   }
 
   let mut hasher = Crc32cHasher::new();
-  hasher.update(&raw[0..10]);
+  hasher.update(&hdr.as_bytes()[..MANIFEST_HEADER_CRC_COVER]);
   hasher.update(payload);
   let actual = hasher.finalize();
   if expected != actual {
@@ -379,8 +406,16 @@ fn validate_checkpoints(
 
 /// Encodes a full [`Manifest`] checkpoint with checked `u32` bounds and default [`ManifestLimits`].
 pub fn try_encode_manifest(manifest: &Manifest) -> FormatResult<Vec<u8>> {
+  try_encode_manifest_with_domain(manifest, FilterKeyDomain::FullKey)
+}
+
+/// Encodes a full [`Manifest`] checkpoint validating SST key bounds under `domain`.
+pub fn try_encode_manifest_with_domain(
+  manifest: &Manifest,
+  domain: FilterKeyDomain,
+) -> FormatResult<Vec<u8>> {
   let limits = ManifestLimits::default();
-  validate_sst_li(&manifest.sst_li, limits)?;
+  validate_sst_li(&manifest.sst_li, limits, domain)?;
   validate_checkpoints(&manifest.checkpoints, limits)?;
   let payload = icode::encode(manifest);
   frame_payload(MANIFEST_MAGIC, &payload, limits)
@@ -398,8 +433,17 @@ pub fn decode_manifest(raw: &[u8]) -> FormatResult<Manifest> {
 
 /// Verifies magic, version, exact length, CRC32C, and expanded memory/column limits.
 pub fn decode_manifest_with_limits(raw: &[u8], limits: ManifestLimits) -> FormatResult<Manifest> {
+  decode_manifest_with_limits_with_domain(raw, limits, FilterKeyDomain::FullKey)
+}
+
+/// Decodes a [`Manifest`] while validating SST `min_key..=max_key` ordering under `domain`.
+pub fn decode_manifest_with_limits_with_domain(
+  raw: &[u8],
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
+) -> FormatResult<Manifest> {
   let manifest: Manifest = decode_framed_icode(raw, MANIFEST_MAGIC, limits)?;
-  validate_sst_li(&manifest.sst_li, limits)?;
+  validate_sst_li(&manifest.sst_li, limits, domain)?;
   validate_checkpoints(&manifest.checkpoints, limits)?;
   let mut seen = HashSet::with_capacity(manifest.sst_li.len());
   for meta in &manifest.sst_li {
@@ -414,8 +458,16 @@ pub fn decode_manifest_with_limits(raw: &[u8], limits: ManifestLimits) -> Format
 
 /// Encodes an incremental [`VersionEdit`] as `[magic: 4][ver: 2][len: 4][crc32c: 4][icode payload]`.
 pub fn encode_version_edit(edit: &VersionEdit) -> FormatResult<Vec<u8>> {
+  encode_version_edit_with_domain(edit, FilterKeyDomain::FullKey)
+}
+
+/// Encodes an incremental [`VersionEdit`] validating SST key bounds under `domain`.
+pub fn encode_version_edit_with_domain(
+  edit: &VersionEdit,
+  domain: FilterKeyDomain,
+) -> FormatResult<Vec<u8>> {
   let limits = ManifestLimits::default();
-  validate_sst_li(&edit.add_sst_li, limits)?;
+  validate_sst_li(&edit.add_sst_li, limits, domain)?;
   validate_checkpoints(&edit.add_checkpoints, limits)?;
   if edit.del_sst_id_li.len() > limits.max_sst_cnt {
     return Err(FormatErr::PayloadTooLarge {
@@ -437,8 +489,17 @@ pub fn decode_version_edit_with_limits(
   raw: &[u8],
   limits: ManifestLimits,
 ) -> FormatResult<VersionEdit> {
+  decode_version_edit_with_limits_with_domain(raw, limits, FilterKeyDomain::FullKey)
+}
+
+/// Decodes a [`VersionEdit`] while validating SST `min_key..=max_key` ordering under `domain`.
+pub fn decode_version_edit_with_limits_with_domain(
+  raw: &[u8],
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
+) -> FormatResult<VersionEdit> {
   let edit: VersionEdit = decode_framed_icode(raw, VERSION_EDIT_MAGIC, limits)?;
-  validate_sst_li(&edit.add_sst_li, limits)?;
+  validate_sst_li(&edit.add_sst_li, limits, domain)?;
   validate_checkpoints(&edit.add_checkpoints, limits)?;
   if edit.del_sst_id_li.len() > limits.max_sst_cnt {
     return Err(FormatErr::PayloadTooLarge {
@@ -455,6 +516,7 @@ fn validate_edit_basics(
   manifest: &Manifest,
   edit: &VersionEdit,
   limits: ManifestLimits,
+  domain: FilterKeyDomain,
 ) -> FormatResult<EditIdSets> {
   if edit.shard_id != manifest.shard_id {
     return Err(FormatErr::InvalidBlock(
@@ -494,7 +556,7 @@ fn validate_edit_basics(
     }
   }
 
-  validate_sst_li(&edit.add_sst_li, limits)?;
+  validate_sst_li(&edit.add_sst_li, limits, domain)?;
   let mut add_set = HashSet::with_capacity(edit.add_sst_li.len());
   for meta in &edit.add_sst_li {
     if !add_set.insert(meta.sst_id) {
@@ -564,7 +626,17 @@ pub fn apply_version_edit(
   edit: &VersionEdit,
   limits: ManifestLimits,
 ) -> FormatResult<()> {
-  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
+  apply_version_edit_with_domain(manifest, edit, limits, FilterKeyDomain::FullKey)
+}
+
+/// Applies one verified [`VersionEdit`] onto `manifest` validating SST key bounds under `domain`.
+pub fn apply_version_edit_with_domain(
+  manifest: &mut Manifest,
+  edit: &VersionEdit,
+  limits: ManifestLimits,
+  domain: FilterKeyDomain,
+) -> FormatResult<()> {
+  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits, domain)?;
   let mut del_found = 0_usize;
   for existing in &manifest.sst_li {
     if del_set.contains(&existing.sst_id) {
@@ -600,7 +672,7 @@ fn validate_edit_sets_indexed(
   live_ids: &HashSet<u64>,
   limits: ManifestLimits,
 ) -> FormatResult<EditIdSets> {
-  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
+  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits, FilterKeyDomain::FullKey)?;
   for &del_id in &edit.del_sst_id_li {
     if !live_ids.contains(&del_id) {
       return Err(FormatErr::InvalidBlock(Box::from(

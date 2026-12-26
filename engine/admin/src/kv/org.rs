@@ -15,7 +15,7 @@ use crate::{
   error::{Error, Result},
   key::{
     ALLOC_TENANT, GLOBAL_NAME_PRINCIPAL_ORG, GLOBAL_NAME_RESOURCE_ORG, GLOBAL_NAME_SOURCE_BINDING,
-    decode_rel_row, rel_row_key, schema_to_table_meta,
+    decode_rel_row, rel_row_key,
   },
   model::{
     AdminIdentity, DbEngine, DbReceipt, DbRequest, DbView, MutationCommit, OrgView, Page, UserView,
@@ -360,7 +360,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
       });
     }
 
-    let tbl = KvRelTable::new(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
+    let tbl = KvRelTable::new(GLOBAL_NAME_SCHEMA.to_table_meta());
     let full = tbl
       .row_range(&ShardKey::empty())
       .map_err(|_| Error::Corrupt)?;

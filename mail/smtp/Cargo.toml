@@ -23,10 +23,10 @@ all-features = true
 [features]
 default = ["recv", "send"]
 recv = ["mail_auth_core/verify"]
-send = ["dep:hio_dns", "mail_auth_core/send"]
+send = ["dep:dane_tlsa", "dep:hio_dns", "mail_auth_core/send"]
 
 [dependencies]
-base64 = "0.23.1"
+dane_tlsa = { workspace = true, optional = true }
 hio_buf.workspace = true
 hio_cert.workspace = true
 hio_cert_trait.workspace = true
@@ -46,9 +46,11 @@ rustls = { workspace = true, default-features = false, features = [
   "std",
   "tls12"
 ] }
+smtp_codec = { workspace = true, features = ["auth", "std"] }
 thiserror.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 dns_wire.workspace = true
 hio_fixture.workspace = true
 hio_mock.workspace = true

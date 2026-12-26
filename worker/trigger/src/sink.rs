@@ -9,7 +9,6 @@ use std::{
 
 use anydb_rel_sys::{
   OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
-  schema_to_table_meta,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore};
 use anydb_spi_rel::{RelErr, RelStaticTable, RelTxn, RowBatch, ShardKey, decode_static_row_with};
@@ -147,9 +146,9 @@ impl OutboxTenantHub {
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
   rel.register_static_table(&OUTBOX_SCHEMA);
-  rel.register_table(schema_to_table_meta(&OUTBOX_SCHEMA));
+  rel.register_table(OUTBOX_SCHEMA.to_table_meta());
   rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
   rel
 }
 

@@ -4,7 +4,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_tenant::{
-  AncestorPath, CapMask, ConnLease, CredentialPayload, Error, Result, SessionIdentity, TenantGate,
+  AncestorPath, CapMask, ConnLease, CredentialPayload, SessionIdentity, TenantErr, TenantGate,
+  TenantResult,
 };
 use anydb_spi_type::{
   DatabaseId, DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId,
@@ -38,7 +39,6 @@ pub(crate) struct TenantRecord {
 pub(crate) struct PrincipalRecord {
   pub(crate) principal_id: PrincipalId,
   pub(crate) name: Box<str>,
-  pub(crate) cap_mask: CapMask,
   pub(crate) is_system: bool,
   pub(crate) is_superuser: bool,
   pub(crate) can_replicate: bool,
@@ -143,14 +143,14 @@ impl PlaneState {
     &self,
     deadline: Option<DeadlineMs>,
     abort: Option<&AbortToken>,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     if abort.is_some_and(AbortToken::is_aborted) {
-      return Err(Error::Cancelled);
+      return Err(TenantErr::Cancelled);
     }
     if let Some(dl) = deadline
       && self.clock_ms > dl.get()
     {
-      return Err(Error::Timeout);
+      return Err(TenantErr::Timeout);
     }
     Ok(())
   }
@@ -239,18 +239,18 @@ impl PlaneState {
     tenant_id: TenantId,
     principal_id: PrincipalId,
     engine_id: EngineId,
-  ) -> Result<ConnLease> {
+  ) -> TenantResult<ConnLease> {
     let gate = self.effective_gate(tenant_id);
     if gate.blocks_engine(engine_id) {
-      return Err(Error::GateBlocked);
+      return Err(TenantErr::GateBlocked);
     }
     let Some(tenant) = self.tenant_map.get(&tenant_id) else {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     };
     if let Some(limit) = tenant.max_conn
       && self.active_conn_cnt(tenant_id) >= limit
     {
-      return Err(Error::QuotaExceeded);
+      return Err(TenantErr::QuotaExceeded);
     }
     let lease_id = self.next_lease_id;
     self.next_lease_id = self.next_lease_id.saturating_add(1);
@@ -266,9 +266,9 @@ impl PlaneState {
     Ok(ConnLease::new(tenant_id, principal_id, engine_id, lease_id))
   }
 
-  pub(crate) fn release_lease_inner(&mut self, lease: ConnLease) -> Result<()> {
+  pub(crate) fn release_lease_inner(&mut self, lease: ConnLease) -> TenantResult<()> {
     let Some(rec) = self.active_lease_map.remove(&lease.lease_id()) else {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     };
     if self.grace_ms > 0 {
       self.grace_slice_li.push(GraceSlice {
@@ -354,12 +354,12 @@ impl MockTenantPlane {
   }
 
   /// Configures an optional maximum concurrent connection count for `tenant_id`.
-  pub fn set_conn_limit(&self, tenant_id: TenantId, max_conn: Option<usize>) -> Result<()> {
+  pub fn set_conn_limit(&self, tenant_id: TenantId, max_conn: Option<usize>) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     let rec = state
       .tenant_map
       .get_mut(&tenant_id)
-      .ok_or(Error::NotFound)?;
+      .ok_or(TenantErr::NotFound)?;
     rec.max_conn = max_conn;
     Ok(())
   }
@@ -370,22 +370,22 @@ impl MockTenantPlane {
     tenant_id: TenantId,
     parent_id: TenantId,
     name: impl Into<Box<str>>,
-  ) -> Result<AncestorPath> {
+  ) -> TenantResult<AncestorPath> {
     let mut state = self.state.borrow_mut();
     if state.tenant_map.contains_key(&tenant_id) {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     let name: Box<str> = name.into();
     if name.is_empty() {
-      return Err(Error::InvalidArgument("tenant name must not be empty"));
+      return Err(TenantErr::InvalidArgument("tenant name must not be empty"));
     }
     if state.tenant_name_map.contains_key(&name) {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     let parent_path = state
       .tenant_map
       .get(&parent_id)
-      .ok_or(Error::NotFound)?
+      .ok_or(TenantErr::NotFound)?
       .path;
     let path = parent_path.push(tenant_id)?;
     state.tenant_name_map.insert(name.clone(), tenant_id);
@@ -404,21 +404,21 @@ impl MockTenantPlane {
   }
 
   /// Replaces the local policy gate of `tenant_id` (effective gate inherits ancestors).
-  pub fn set_local_gate(&self, tenant_id: TenantId, gate: TenantGate) -> Result<()> {
+  pub fn set_local_gate(&self, tenant_id: TenantId, gate: TenantGate) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     let rec = state
       .tenant_map
       .get_mut(&tenant_id)
-      .ok_or(Error::NotFound)?;
+      .ok_or(TenantErr::NotFound)?;
     rec.local_gate = gate;
     Ok(())
   }
 
   /// Stages a gate change in the per-core pending CDC stream, folding multiple updates per tenant.
-  pub fn stage_gate_cdc(&self, tenant_id: TenantId, gate: TenantGate) -> Result<()> {
+  pub fn stage_gate_cdc(&self, tenant_id: TenantId, gate: TenantGate) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     if !state.tenant_map.contains_key(&tenant_id) {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     }
     let now = state.clock_ms;
     state
@@ -430,11 +430,11 @@ impl MockTenantPlane {
   }
 
   /// Applies all folded pending gate CDC updates to the local core cache.
-  pub fn propagate_gate_cdc(&self) -> Result<usize> {
+  pub fn propagate_gate_cdc(&self) -> TenantResult<usize> {
     let mut state = self.state.borrow_mut();
     if state.fail_cdc_cnt > 0 {
       state.fail_cdc_cnt -= 1;
-      return Err(Error::Backend("injected gate cdc failure".into()));
+      return Err(TenantErr::Backend("injected gate cdc failure".into()));
     }
     let delta_li: Vec<(TenantId, TenantGate)> = state
       .pending_gate_cdc_map
@@ -493,24 +493,26 @@ impl MockTenantPlane {
     tenant_id: TenantId,
     principal_id: PrincipalId,
     name: impl Into<Box<str>>,
-    cap_mask: CapMask,
+    _cap_mask: CapMask,
     is_system: bool,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     if !state.tenant_map.contains_key(&tenant_id) {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     }
     let key = (tenant_id, principal_id);
     if state.principal_map.contains_key(&key) {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     let name: Box<str> = name.into();
     if name.is_empty() {
-      return Err(Error::InvalidArgument("principal name must not be empty"));
+      return Err(TenantErr::InvalidArgument(
+        "principal name must not be empty",
+      ));
     }
     let name_key = (tenant_id, name.clone());
     if state.principal_name_map.contains_key(&name_key) {
-      return Err(Error::Conflict);
+      return Err(TenantErr::Conflict);
     }
     state.principal_name_map.insert(name_key, principal_id);
     state.principal_map.insert(
@@ -518,7 +520,6 @@ impl MockTenantPlane {
       PrincipalRecord {
         principal_id,
         name,
-        cap_mask,
         is_system,
         is_superuser: is_system,
         can_replicate: false,
@@ -534,12 +535,12 @@ impl MockTenantPlane {
     tenant_id: TenantId,
     principal_id: PrincipalId,
     enabled: bool,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     let rec = state
       .principal_map
       .get_mut(&(tenant_id, principal_id))
-      .ok_or(Error::NotFound)?;
+      .ok_or(TenantErr::NotFound)?;
     rec.enabled = enabled;
     Ok(())
   }
@@ -551,12 +552,12 @@ impl MockTenantPlane {
     principal_id: PrincipalId,
     is_superuser: bool,
     can_replicate: bool,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     let rec = state
       .principal_map
       .get_mut(&(tenant_id, principal_id))
-      .ok_or(Error::NotFound)?;
+      .ok_or(TenantErr::NotFound)?;
     rec.is_superuser = is_superuser;
     rec.can_replicate = can_replicate;
     Ok(())
@@ -569,14 +570,16 @@ impl MockTenantPlane {
     engine_id: EngineId,
     db_id: DatabaseId,
     name: impl Into<Box<str>>,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     if !state.tenant_map.contains_key(&tenant_id) {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     }
     let name: Box<str> = name.into();
     if name.is_empty() {
-      return Err(Error::InvalidArgument("database name must not be empty"));
+      return Err(TenantErr::InvalidArgument(
+        "database name must not be empty",
+      ));
     }
     state.db_map.insert(
       (tenant_id, engine_id, name.clone()),
@@ -592,11 +595,11 @@ impl MockTenantPlane {
     principal_id: PrincipalId,
     kind: u8,
     secret: &[u8],
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     let key = (tenant_id, principal_id);
     if !state.principal_map.contains_key(&key) {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     }
     state
       .credential_map
@@ -611,10 +614,10 @@ impl MockTenantPlane {
     principal_id: PrincipalId,
     resource_id: ResourceId,
     cap: CapMask,
-  ) -> Result<()> {
+  ) -> TenantResult<()> {
     let mut state = self.state.borrow_mut();
     if !state.principal_map.contains_key(&(tenant_id, principal_id)) {
-      return Err(Error::NotFound);
+      return Err(TenantErr::NotFound);
     }
     let slot = state
       .grant_map

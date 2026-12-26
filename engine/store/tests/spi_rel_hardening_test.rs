@@ -1,5 +1,4 @@
-//! Hardening tests for `KvRelEngine`: IF26 multi-page cursor scan, IF28 auto-id,
-//! IF68 single-read `static_put`, and IF71 corrupt static row rejection.
+//! Hardening tests for `KvRelEngine`: multi-page cursor scan, auto-id, `static_put`, and corrupt row rejection.
 
 use std::{cell::RefCell, error, rc::Rc};
 
@@ -294,7 +293,6 @@ fn test_table_meta() -> TableMeta {
     version: SchemaVer::new(1),
     handle: HandleLayout::IntPk(ColId::new(1)),
     shard_by: vec![ColId::new(1)],
-    colocation_group: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "tenant_id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "email", SqlType::Text),
@@ -644,7 +642,7 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
     let bad_key = tbl.row_key(&shard, &bad_handle)?;
     let fence = kv.shard_fence(bad_key.as_slice())?;
     let mut raw_kv = kv.begin(None).await?;
-    raw_kv.put(bad_key.into_vec(), conformance::CORRUPT_SROW_BYTES.to_vec())?;
+    raw_kv.put(bad_key.into_vec(), conformance::CORRUPT_ROW_BYTES.to_vec())?;
     raw_kv.commit(&[fence], None).await?;
     let mut btxn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)

@@ -11,14 +11,11 @@ use {
 };
 #[cfg(feature = "role-kv")]
 use {
-  anydb_kv_rpc::{KvRpcErr, ShardKvStore},
+  anydb_kv_rpc::ShardKvStore,
   anydb_net::Shutdown,
   anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi},
   anydb_spi_type::{NodeId, ShardId},
-  core::{
-    cell::RefCell, error::Error as CoreError, fmt, future::Future, result::Result as CoreResult,
-    time::Duration,
-  },
+  core::{cell::RefCell, future::Future, result::Result as CoreResult, time::Duration},
   hio::{Either, select, time::sleep},
   hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc},
   hio_exec::{Deadline, timeout_at},
@@ -61,122 +58,6 @@ pub(super) fn resolve_lease_ttl_ms(cfg: &DaemonCfg) -> Result<u64> {
 const ACQUIRE_RETRY_INIT: Duration = Duration::from_millis(25);
 #[cfg(feature = "role-kv")]
 const ACQUIRE_RETRY_MAX: Duration = Duration::from_millis(250);
-
-/// Structured shard lease acquisition failure (`RV19_05` + `RV29_01`).
-#[cfg(feature = "role-kv")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AcquireErr {
-  /// Ownership was fenced permanently (`KvRpcErr::NotHeld`).
-  Fenced { shard_id: u64, detail: String },
-  /// Lease epoch moved ahead concurrently during handoff (`KvRpcErr::NotHeld`;
-  /// retryable only when topology still assigns ownership to this node).
-  StaleEpoch { shard_id: u64, detail: String },
-  /// Active shard lease is already held by another peer node (`KvRpcErr::NotHeld`).
-  HeldByPeer {
-    shard_id: u64,
-    owner: u64,
-    detail: String,
-  },
-  /// Transient leadership, quorum, lease expiry, IO, or routing unavailability.
-  Unavailable { shard_id: u64, detail: String },
-  /// Non-retryable internal or invalid-argument failure.
-  Internal { shard_id: u64, detail: String },
-}
-
-#[cfg(feature = "role-kv")]
-impl fmt::Display for AcquireErr {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Fenced { shard_id, detail } => write!(f, "shard `{shard_id}` acquire fenced: {detail}"),
-      Self::StaleEpoch { shard_id, detail } => {
-        write!(f, "shard `{shard_id}` acquire stale epoch: {detail}")
-      }
-      Self::HeldByPeer {
-        shard_id,
-        owner,
-        detail,
-      } => write!(f, "shard `{shard_id}` held by peer `{owner}`: {detail}"),
-      Self::Unavailable { shard_id, detail } => {
-        write!(f, "shard `{shard_id}` acquire unavailable: {detail}")
-      }
-      Self::Internal { shard_id, detail } => {
-        write!(f, "shard `{shard_id}` acquire failed: {detail}")
-      }
-    }
-  }
-}
-
-#[cfg(feature = "role-kv")]
-impl CoreError for AcquireErr {}
-
-#[cfg(feature = "role-kv")]
-impl AcquireErr {
-  #[must_use]
-  pub fn from_driver(shard_id: u64, err: &DriverErr) -> Self {
-    let detail = err.to_string();
-    match err {
-      DriverErr::Fenced => Self::Fenced { shard_id, detail },
-      DriverErr::StaleEpoch { .. } => Self::StaleEpoch { shard_id, detail },
-      DriverErr::NotLeader { .. }
-      | DriverErr::NoQuorum
-      | DriverErr::LeaseExpired
-      | DriverErr::Partitioned(_)
-      | DriverErr::NotRoutable(_)
-      | DriverErr::Io(_) => Self::Unavailable { shard_id, detail },
-      DriverErr::StaleVer { .. }
-      | DriverErr::TornLog { .. }
-      | DriverErr::InvalidInput(_)
-      | DriverErr::NotFound(_)
-      | DriverErr::Internal(_) => Self::Internal { shard_id, detail },
-      _ => Self::Internal { shard_id, detail },
-    }
-  }
-
-  #[must_use]
-  pub fn from_srv_err(shard_id: u64, err: Error) -> Self {
-    match err {
-      Error::Invalid(detail) => Self::Internal { shard_id, detail },
-      other => Self::Unavailable {
-        shard_id,
-        detail: other.to_string(),
-      },
-    }
-  }
-
-  #[inline]
-  #[must_use]
-  pub const fn is_retryable(&self) -> bool {
-    matches!(self, Self::Unavailable { .. })
-  }
-
-  #[inline]
-  #[must_use]
-  pub const fn is_retryable_when_owner(&self, same_owner: bool) -> bool {
-    matches!(self, Self::Unavailable { .. })
-      || (same_owner && matches!(self, Self::StaleEpoch { .. }))
-  }
-
-  #[must_use]
-  pub fn into_kv_rpc_err(self, shard: ShardId) -> KvRpcErr {
-    match self {
-      Self::Fenced { .. } | Self::StaleEpoch { .. } | Self::HeldByPeer { .. } => {
-        KvRpcErr::NotHeld(shard)
-      }
-      Self::Unavailable { .. } => KvRpcErr::Unavailable(self.to_string().into()),
-      Self::Internal { .. } => KvRpcErr::Internal(self.to_string().into()),
-    }
-  }
-}
-
-/// Options controlling bounded shard lease acquisition retries (`RV29_01`).
-#[cfg(feature = "role-kv")]
-#[derive(Debug, Clone, Copy)]
-pub struct AcquireLeaseOpts {
-  pub shard: ShardId,
-  pub self_node: NodeId,
-  pub budget: Duration,
-  pub retry_quorum: bool,
-}
 
 /// Acquires `opts.shard` lease with a single structured retry policy bounded by `opts.budget` (`RV29_01`).
 #[cfg(feature = "role-kv")]
@@ -278,7 +159,7 @@ where
     }
 
     let retry_unexpired = retry_quorum
-      && matches!(&err, AcquireErr::Internal { detail, .. } if detail.contains("active lease not expired"))
+      && matches!(err, AcquireErr::LeaseActive { .. })
       && matches!(check_owner(shard).await, Ok(Some((owner, _))) if owner == self_node);
     let same_owner = if matches!(err, AcquireErr::StaleEpoch { .. }) {
       matches!(check_owner(shard).await, Ok(Some((owner, _))) if owner == self_node)
@@ -785,6 +666,10 @@ pub(super) fn kv_service_peer_addr(base: SocketAddr, port_offset: u16) -> Socket
 mod boot;
 #[cfg(feature = "role-kv")]
 mod cache_budget;
+#[cfg(feature = "role-kv")]
+pub mod compact_sched;
+#[cfg(feature = "role-kv")]
+mod error;
 pub use boot::{boot_node_kv, boot_node_kv_with_mesh};
 #[cfg(feature = "role-kv")]
 pub use cache_budget::{
@@ -792,3 +677,7 @@ pub use cache_budget::{
   NodeCacheStats, clamp_budget_for_dir, clamp_budget_with_avail_disk, plan_cache_budget,
   plan_cache_budget_with_regions, probe_dir_avail_bytes, spawn_core_cache_ctrl_loop,
 };
+#[cfg(feature = "role-kv")]
+pub use compact_sched::{ShardCompactPolicy, drive_shard_compaction_once, scope_for_shard};
+#[cfg(feature = "role-kv")]
+pub use error::{AcquireErr, AcquireLeaseOpts};

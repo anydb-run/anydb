@@ -5,9 +5,11 @@ use core::future::Future;
 use anydb_spi_type::Epoch;
 
 use crate::{
+  checksum::{Checksum, ChecksumAlg},
+  direct::{DirectBypassReason, DirectTransferProbe, ObjReadSession, PinnedDirectFile},
   error::{ObjResult, VolResult},
   types::{
-    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, PutCond, RangeSpec, StreamGetReq,
+    DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, PutCond, RangeSpec, StreamGetReq,
     StreamPutInit, VolKind,
   },
 };
@@ -34,15 +36,24 @@ pub trait ObjStore {
   /// Reads metadata for `key` without fetching payload bytes.
   fn head(&self, key: &ObjKey) -> impl Future<Output = ObjResult<ObjMeta>>;
 
-  /// Deletes `key`, returning `true` when an entry was removed.
-  fn delete(&self, key: &ObjKey) -> impl Future<Output = ObjResult<bool>>;
+  /// Atomically verifies `cond` (`fence` epoch and version match) and deletes `key`,
+  /// returning `true` when removed or `false` when absent or version-mismatched.
+  fn delete(&self, key: &ObjKey, cond: DeleteCond) -> impl Future<Output = ObjResult<bool>>;
 
-  /// Deletes `key` atomically only when its current live version equals `expected_version`.
-  fn delete_if_version(
+  /// Opens a reusable read session for `key` so repeated range reads share resolved placement state.
+  fn open_read_session(&self, key: &ObjKey) -> impl Future<Output = ObjResult<ObjReadSession>> {
+    let key = key.clone();
+    async move { Ok(ObjReadSession::fallback(key)) }
+  }
+
+  /// Reads `range` using a previously opened `session`, reusing cached placement state when present.
+  fn range_read_with_session(
     &self,
-    key: &ObjKey,
-    expected_version: u64,
-  ) -> impl Future<Output = ObjResult<bool>>;
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> impl Future<Output = ObjResult<Vec<u8>>> {
+    async move { self.range_read(session.key(), range).await }
+  }
 
   /// Returns one lexicographically ordered page matching `req` strictly after `req.start_after`.
   fn list_page(&self, req: &ListPageReq) -> impl Future<Output = ObjResult<ListPage>>;
@@ -82,6 +93,17 @@ pub trait VolStore {
 
   /// Returns the backing storage volume kind.
   fn vol_kind(&self) -> VolKind;
+
+  /// Resolves a contiguous byte span `[offset, offset + len)` to a pinned open segment handle
+  /// and byte offset within that file, returning `Ok(None)` for non-file or multi-segment spans.
+  fn resolve_pinned_file_span(
+    &self,
+    offset: u64,
+    len: u64,
+  ) -> impl Future<Output = VolResult<Option<(PinnedDirectFile, u64)>>> {
+    let _ = (offset, len);
+    async move { Ok(None) }
+  }
 }
 
 /// Bounded-window chunked streaming contract supporting backpressure and cancellation.
@@ -107,4 +129,20 @@ pub trait ObjStreamStore {
   where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = ObjResult<()>>;
+
+  /// Probes whether `(key, range)` can bypass userspace streaming via a pinned segment handle.
+  fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> impl Future<Output = ObjResult<DirectTransferProbe>> {
+    let _ = (key, range);
+    async move {
+      Ok(DirectTransferProbe::StreamTransform {
+        reason: DirectBypassReason::Unsupported,
+        len: 0,
+        checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
+      })
+    }
+  }
 }

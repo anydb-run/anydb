@@ -2,17 +2,17 @@
 
 use std::{
   cell::RefCell,
-  collections::BTreeMap,
   future::{Future, poll_fn},
   ops::ControlFlow,
   pin::{Pin, pin},
   rc::Rc,
-  task::{Poll, Waker},
+  task::Poll,
   time::Duration,
 };
 
 use anydb_spi_obj::ObjErr;
 use hio::time::{Sleep, sleep};
+use hio_sync::Mutex;
 use ihash::HashMap;
 
 pub(crate) const INLINE_QUORUM_SLOTS: usize = 8;
@@ -231,77 +231,29 @@ where
   .await
 }
 
-#[derive(Default)]
-struct KeyGateEntry {
-  held: bool,
-  next_ticket: u64,
-  waiters: BTreeMap<u64, Option<Waker>>,
-}
+type KeyLockMap = HashMap<Rc<str>, Rc<Mutex<()>>>;
 
-type KeyLockMap = HashMap<Box<str>, KeyGateEntry>;
-
-/// Per-key `!Send` asynchronous FIFO gate serializing writers on the same handle.
+/// Per-key `!Send` asynchronous FIFO gate backed by `hio_sync::Mutex`.
 #[derive(Clone, Default)]
 pub(crate) struct KeyGate {
   map: Rc<RefCell<KeyLockMap>>,
 }
 
-struct KeyGateGuard {
+struct KeySlotGuard {
   map: Rc<RefCell<KeyLockMap>>,
-  key: Box<str>,
+  key: Rc<str>,
+  mutex: Rc<Mutex<()>>,
 }
 
-impl Drop for KeyGateGuard {
+impl Drop for KeySlotGuard {
   fn drop(&mut self) {
-    let wake = {
-      let mut map = self.map.borrow_mut();
-      let Some(entry) = map.get_mut(self.key.as_ref()) else {
-        return;
-      };
-      entry.held = false;
-      if let Some((_, w_opt)) = entry.waiters.iter_mut().next() {
-        w_opt.take()
-      } else {
-        map.remove(self.key.as_ref());
-        None
-      }
-    };
-    if let Some(waker) = wake {
-      waker.wake();
-    }
-  }
-}
-
-struct KeyWaitDrop {
-  map: Rc<RefCell<KeyLockMap>>,
-  key: Box<str>,
-  ticket: Option<u64>,
-}
-
-impl Drop for KeyWaitDrop {
-  fn drop(&mut self) {
-    let Some(ticket) = self.ticket.take() else {
-      return;
-    };
-    let wake = {
-      let mut map = self.map.borrow_mut();
-      let Some(entry) = map.get_mut(self.key.as_ref()) else {
-        return;
-      };
-      entry.waiters.remove(&ticket);
-      if !entry.held {
-        if let Some((_, w_opt)) = entry.waiters.iter_mut().next() {
-          w_opt.take()
-        } else {
-          map.remove(self.key.as_ref());
-          None
-        }
-      } else {
-        None
-      }
-    };
-    if let Some(waker) = wake {
-      waker.wake();
+    let mut map = self.map.borrow_mut();
+    if Rc::strong_count(&self.mutex) == 2
+      && map
+        .get(self.key.as_ref())
+        .is_some_and(|cur| Rc::ptr_eq(cur, &self.mutex))
+    {
+      map.remove(self.key.as_ref());
     }
   }
 }
@@ -309,60 +261,31 @@ impl Drop for KeyWaitDrop {
 impl KeyGate {
   pub(crate) fn stats(&self) -> (usize, usize) {
     let map = self.map.borrow();
-    let waiter_cnt: usize = map.values().map(|e| e.waiters.len()).sum();
+    let waiter_cnt: usize = map
+      .values()
+      .map(|m| Rc::strong_count(m).saturating_sub(2))
+      .sum();
     (map.len(), waiter_cnt)
   }
 
   pub(crate) async fn with_lock<R>(&self, key: &str, f: impl Future<Output = R>) -> R {
-    let key_box: Box<str> = key.into();
-    let mut wait_drop = KeyWaitDrop {
-      map: Rc::clone(&self.map),
-      key: key_box.clone(),
-      ticket: None,
-    };
-    let _guard = poll_fn(|cx| {
-      let mut map = wait_drop.map.borrow_mut();
-      let entry = map.entry(key_box.clone()).or_default();
-      match wait_drop.ticket {
-        None => {
-          if !entry.held && entry.waiters.is_empty() {
-            entry.held = true;
-            return Poll::Ready(KeyGateGuard {
-              map: Rc::clone(&wait_drop.map),
-              key: key_box.clone(),
-            });
-          }
-          let ticket = entry.next_ticket;
-          entry.next_ticket = ticket.saturating_add(1);
-          entry.waiters.insert(ticket, Some(cx.waker().clone()));
-          wait_drop.ticket = Some(ticket);
-          Poll::Pending
-        }
-        Some(ticket) => {
-          let is_head = entry
-            .waiters
-            .first_key_value()
-            .is_some_and(|(&head, _)| head == ticket);
-          if !entry.held && is_head {
-            entry.waiters.remove(&ticket);
-            entry.held = true;
-            wait_drop.ticket = None;
-            return Poll::Ready(KeyGateGuard {
-              map: Rc::clone(&wait_drop.map),
-              key: key_box.clone(),
-            });
-          }
-          if let Some(slot) = entry.waiters.get_mut(&ticket) {
-            let replace = slot.as_ref().is_none_or(|w| !w.will_wake(cx.waker()));
-            if replace {
-              *slot = Some(cx.waker().clone());
-            }
-          }
-          Poll::Pending
-        }
+    let slot = {
+      let mut map = self.map.borrow_mut();
+      let (key_rc, mutex) = if let Some((existing_k, existing_m)) = map.get_key_value(key) {
+        (Rc::clone(existing_k), Rc::clone(existing_m))
+      } else {
+        let key_rc: Rc<str> = Rc::from(key);
+        let created = Rc::new(Mutex::new(()));
+        map.insert(Rc::clone(&key_rc), Rc::clone(&created));
+        (key_rc, created)
+      };
+      KeySlotGuard {
+        map: Rc::clone(&self.map),
+        key: key_rc,
+        mutex,
       }
-    })
-    .await;
+    };
+    let _guard = slot.mutex.lock().await;
     f.await
   }
 }

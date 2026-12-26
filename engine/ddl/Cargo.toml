@@ -16,8 +16,8 @@ workspace = true
 [dependencies]
 crc32c_simd.workspace = true
 hio.workspace = true
-hio_fs.workspace = true
 hio_sync.workspace = true
+zerocopy.workspace = true
 hipstr.workspace = true
 icode.workspace = true
 ihash.workspace = true

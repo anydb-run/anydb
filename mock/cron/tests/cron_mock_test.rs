@@ -1,53 +1,9 @@
-use std::{future::Future, rc::Rc, thread, time::Duration};
-
 use anydb_mock_cron::{MockCronClock, MockCronStore, MockCronTarget, conformance};
 use anydb_spi_cron::{
   CronAction, CronClaimReq, CronErr, CronJobMeta, CronRunStatus, CronStore, CronTarget,
 };
 use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
-use hio_exec::Executor;
-use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
-
-#[derive(Clone)]
-struct SleepWake;
-
-impl RemoteWake for SleepWake {
-  fn wake(&self) -> IoResult<()> {
-    Ok(())
-  }
-
-  fn wake_from_core(&self, _core: CoreId) -> IoResult<()> {
-    Ok(())
-  }
-}
-
-struct SleepDriver;
-
-impl IoDriver for SleepDriver {
-  type Wake = SleepWake;
-
-  fn local_wake(&self) -> Self::Wake {
-    SleepWake
-  }
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
-    if let Some(dur) = timeout {
-      thread::sleep(dur);
-    }
-    Ok(0)
-  }
-
-  fn reclaim_idle(&self) {}
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let exec = Executor::new(Rc::new(SleepDriver));
-  exec.block_on(fut)
-}
+use hio_test_support::block_on;
 
 fn make_job(tenant: u64, job_id: u64, enabled: bool, next_fire_sec: i64) -> CronJobMeta {
   CronJobMeta {

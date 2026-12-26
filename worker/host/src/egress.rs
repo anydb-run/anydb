@@ -8,6 +8,60 @@ use std::{
 use anydb_spi_worker::{WorkerErr, WorkerResult};
 use hio::dns::{AddrList, AddrQType};
 use hio_exec::timeout;
+use mapped_cidr::CidrNet;
+
+const fn v4_cidr(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Option<CidrNet> {
+  CidrNet::v4(Ipv4Addr::new(a, b, c, d), prefix)
+}
+
+const fn v6_cidr(seg: [u16; 8], prefix: u8) -> Option<CidrNet> {
+  CidrNet::v6(
+    Ipv6Addr::new(
+      seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
+    ),
+    prefix,
+  )
+}
+
+const LOOPBACK_NET_LI: [Option<CidrNet>; 2] = [
+  v4_cidr(127, 0, 0, 0, 8),
+  v6_cidr([0, 0, 0, 0, 0, 0, 0, 1], 128),
+];
+
+const PRIVATE_NET_LI: [Option<CidrNet>; 4] = [
+  v4_cidr(10, 0, 0, 0, 8),
+  v4_cidr(172, 16, 0, 0, 12),
+  v4_cidr(192, 168, 0, 0, 16),
+  v6_cidr([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
+];
+
+// Always-denied non-routable, metadata, documentation, benchmarking, reserved,
+// and IPv6 transition/embedded prefixes. `::1/128` is evaluated in `LOOPBACK_NET_LI`
+// beforehand so `::/96` denies `::` and deprecated `::w.x.y.z` without hiding `::1`.
+const RESERVED_NET_LI: [Option<CidrNet>; 18] = [
+  v4_cidr(0, 0, 0, 0, 8),
+  v4_cidr(100, 64, 0, 0, 10),
+  v4_cidr(169, 254, 0, 0, 16),
+  v4_cidr(192, 0, 0, 0, 24),
+  v4_cidr(192, 0, 2, 0, 24),
+  v4_cidr(198, 18, 0, 0, 15),
+  v4_cidr(198, 51, 100, 0, 24),
+  v4_cidr(203, 0, 113, 0, 24),
+  v4_cidr(224, 0, 0, 0, 4),
+  v4_cidr(240, 0, 0, 0, 4),
+  v6_cidr([0, 0, 0, 0, 0, 0, 0, 0], 96),
+  v6_cidr([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96),
+  v6_cidr([0x0064, 0xff9b, 1, 0, 0, 0, 0, 0], 48),
+  v6_cidr([0x2001, 0, 0, 0, 0, 0, 0, 0], 32),
+  v6_cidr([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32),
+  v6_cidr([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),
+  v6_cidr([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+  v6_cidr([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
+];
+
+fn matches_cidr_li(net_li: &[Option<CidrNet>], ip: IpAddr) -> bool {
+  net_li.iter().flatten().any(|net| net.contains(ip))
+}
 
 /// Monotonic deadline shared by every step of one outbound operation.
 #[derive(Debug, Clone, Copy)]
@@ -96,10 +150,25 @@ impl EgressPolicy {
 
   /// Validates a resolved IP address against SSRF blocks.
   pub fn check_ip(&self, ip: IpAddr) -> WorkerResult<()> {
-    match ip {
-      IpAddr::V4(v4) => self.check_v4(v4),
-      IpAddr::V6(v6) => self.check_v6(v6),
+    if matches_cidr_li(&LOOPBACK_NET_LI, ip) {
+      if self.allow_loopback {
+        return Ok(());
+      }
+      return Err(WorkerErr::EgressDenied(
+        format!("loopback ip `{ip}` denied").into(),
+      ));
     }
+    if !self.allow_private && matches_cidr_li(&PRIVATE_NET_LI, ip) {
+      return Err(WorkerErr::EgressDenied(
+        format!("private ip `{ip}` denied").into(),
+      ));
+    }
+    if matches_cidr_li(&RESERVED_NET_LI, ip) {
+      return Err(WorkerErr::EgressDenied(
+        format!("reserved ip `{ip}` denied").into(),
+      ));
+    }
+    Ok(())
   }
 
   /// Validates a host and every resolved address before any socket dial occurs.
@@ -112,71 +181,6 @@ impl EgressPolicy {
     }
     for addr in addr_li {
       self.check_ip(*addr)?;
-    }
-    Ok(())
-  }
-
-  fn check_v4(&self, ip: Ipv4Addr) -> WorkerResult<()> {
-    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-      return Err(WorkerErr::EgressDenied(format!("ip `{ip}` denied").into()));
-    }
-    // Always block cloud metadata / link-local (169.254.0.0/16).
-    if ip.is_link_local() {
-      return Err(WorkerErr::EgressDenied(
-        format!("link-local/metadata ip `{ip}` denied").into(),
-      ));
-    }
-    if ip.is_loopback() && !self.allow_loopback {
-      return Err(WorkerErr::EgressDenied(
-        format!("loopback ip `{ip}` denied").into(),
-      ));
-    }
-    if ip.is_private() && !self.allow_private {
-      return Err(WorkerErr::EgressDenied(
-        format!("private ip `{ip}` denied").into(),
-      ));
-    }
-    let octet = ip.octets();
-    // Block carrier-grade NAT, benchmark, reserved, and documentation ranges.
-    if (octet[0] == 100 && (octet[1] & 0xc0) == 64)
-      || (octet[0] == 198 && (octet[1] & 0xfe) == 18)
-      || (octet[0] == 192 && octet[1] == 0 && octet[2] == 0)
-      || (octet[0] == 192 && octet[1] == 0 && octet[2] == 2)
-      || octet[0] >= 240
-    {
-      return Err(WorkerErr::EgressDenied(
-        format!("reserved ip `{ip}` denied").into(),
-      ));
-    }
-    Ok(())
-  }
-
-  fn check_v6(&self, ip: Ipv6Addr) -> WorkerResult<()> {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-      return self.check_v4(v4);
-    }
-    if ip.is_unspecified() || ip.is_multicast() {
-      return Err(WorkerErr::EgressDenied(format!("ip `{ip}` denied").into()));
-    }
-    if ip.is_unicast_link_local() {
-      return Err(WorkerErr::EgressDenied(
-        format!("link-local ip `{ip}` denied").into(),
-      ));
-    }
-    if ip.is_loopback() && !self.allow_loopback {
-      return Err(WorkerErr::EgressDenied(
-        format!("loopback ip `{ip}` denied").into(),
-      ));
-    }
-    if ip.is_unique_local() && !self.allow_private {
-      return Err(WorkerErr::EgressDenied(
-        format!("private ULA ip `{ip}` denied").into(),
-      ));
-    }
-    if ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8 {
-      return Err(WorkerErr::EgressDenied(
-        format!("documentation ip `{ip}` denied").into(),
-      ));
     }
     Ok(())
   }

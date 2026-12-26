@@ -6,12 +6,13 @@ use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
-use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId, cname_slug};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use hio_dns::dns_wire::{QType, normalize_name};
 use mail_auth_core::{
   DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret, select_dmarc_txt,
 };
+use serde::Serialize;
 use v6pool::Prefix64;
 
 use crate::{
@@ -39,7 +40,7 @@ pub const DIAG_DMARC: u16 = 1 << 4;
 pub const DIAG_MX: u16 = 1 << 5;
 
 /// Structured payload attached to domain verification transition events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DomainEventPayload {
   /// Tenant identifier.
   pub tenant_id: u64,
@@ -57,46 +58,10 @@ pub struct DomainEventPayload {
   pub now_ms: u64,
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-  use core::fmt::Write as _;
-  out.push('"');
-  for ch in s.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\u{08}' => out.push_str("\\b"),
-      '\u{0C}' => out.push_str("\\f"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if c < ' ' => {
-        let _ = write!(out, "\\u{:04x}", c as u32);
-      }
-      c => out.push(c),
-    }
-  }
-  out.push('"');
-}
-
 impl DomainEventPayload {
   /// Encodes the payload as compact JSON bytes for trigger delivery.
   pub fn encode_json(&self) -> Vec<u8> {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(128 + self.domain_norm.len() + self.event_kind.len());
-    let _ = write!(
-      out,
-      "{{\"tenant_id\":{},\"domain_id\":{},\"domain_norm\":",
-      self.tenant_id, self.domain_id
-    );
-    push_json_str(&mut out, &self.domain_norm);
-    out.push_str(",\"event_kind\":");
-    push_json_str(&mut out, &self.event_kind);
-    let _ = write!(
-      out,
-      ",\"last_check_code\":{},\"grace_until_ms\":{},\"now_ms\":{}}}",
-      self.last_check_code, self.grace_until_ms, self.now_ms
-    );
-    out.into_bytes()
+    sonic_rs::to_vec(self).unwrap_or_default()
   }
 }
 
@@ -176,20 +141,6 @@ pub fn dkim_public_txt_from_secret(secret: &[u8]) -> Result<String> {
 pub fn reverse_name(addr: Ipv6Addr) -> String {
   let mut buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
   v6pool::encode_ip6_arpa(addr, &mut buf).to_owned()
-}
-
-fn cname_slug(domain_id: u64) -> String {
-  format!("c{domain_id:x}")
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(char::from(HEX[usize::from(b >> 4)]));
-    out.push(char::from(HEX[usize::from(b & 0x0f)]));
-  }
-  out
 }
 
 fn count_spf_record_lookups(
@@ -385,7 +336,7 @@ where
   read_txn.rollback().await?;
 
   // Stage 2: run all external DNS lookups with zero active KV transactions.
-  let expected_token = hex_lower(&domain.verify_token);
+  let expected_token = pg_bytea::encode_hex(&domain.verify_token);
   let verify_host = format!("_anydb-verify.{}", domain.domain_norm);
   let mut ownership_ok = lookup
     .txt(&verify_host)

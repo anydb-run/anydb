@@ -13,7 +13,8 @@ use std::{
 };
 
 use anydb_base::admin_uds::{
-  self as base_admin_uds, MAX_UDS_FRAME_BYTE, current_epoch_ms, random_challenge_nonce,
+  self as base_admin_uds, ADMIN_CHALLENGE_NONCE_LEN, UDS_FRAME_LEN_PREFIX_BYTE, current_epoch_ms,
+  decode_uds_frame_len, decode_uds_payload, encode_uds_frame, random_challenge_nonce,
 };
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
@@ -23,7 +24,7 @@ use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{
   Either, IoResult,
-  buf::WriteRentExt,
+  buf::{ReadRentExt, WriteRentExt},
   fs as hio_fs,
   net::retry_accept,
   select, try_spawn_local_in,
@@ -31,8 +32,6 @@ use hio::{
 };
 use hio_exec::timeout;
 use hio_sync::Gate;
-use hio_trait::AsyncReadRent;
-use serde::{Deserialize, Serialize};
 
 mod bootstrap;
 #[cfg(feature = "role-kv")]
@@ -53,8 +52,6 @@ use crate::error::{Error, Result};
 #[cfg(feature = "mail_send")]
 use crate::service::init_root_mail_base;
 
-/// Maximum request payload bytes accepted per admin UDS connection.
-const MAX_UDS_REQ_BYTE: usize = MAX_UDS_FRAME_BYTE;
 /// Maximum handshake duration per accepted admin UDS connection.
 const ADMIN_UDS_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent admin UDS connections accepted per core.
@@ -88,58 +85,7 @@ async fn accept_uds_step(listener: &UnixListener) -> IoResult<UnixStream> {
   }
 }
 
-/// Greeting challenge emitted by the local `0600` admin UDS listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminUdsChallenge {
-  /// Hex-encoded random challenge nonce.
-  pub nonce_hex: String,
-  /// Node timestamp (epoch ms) bound to the challenge.
-  pub ts_ms: u64,
-}
-
-/// Request sent by `anydb init` / `anydb recover-root` over the local `0600` UDS socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "kebab-case")]
-pub enum AdminUdsRequest {
-  /// Atomic 5-item cluster initialization request (`bootstrap_completed`).
-  Init {
-    /// Root administrator principal name.
-    admin_user: String,
-    /// Initial root password.
-    password: String,
-    /// Enabled engine mask bits (`u64::MAX` for all built-in engines).
-    engine_mask: u64,
-  },
-  /// Signed local recovery request resetting the root credential.
-  RecoverRoot {
-    /// Challenge nonce echoed from [`AdminUdsChallenge`].
-    nonce_hex: String,
-    /// Challenge timestamp echoed from [`AdminUdsChallenge`].
-    ts_ms: u64,
-    /// Root administrator principal name (must resolve to root principal id `1`).
-    admin_user: String,
-    /// Replacement password.
-    new_password: String,
-    /// Hex-encoded HMAC-SHA256 signature computed with the node private key.
-    signature_hex: String,
-  },
-  /// Read-only snapshot of per-node hybrid cache metrics (`SY1_33`).
-  CacheStats,
-  /// Dynamic per-core `S3Fifo` memory limit resize request (`SY1_33`).
-  CacheResize {
-    /// Target per-core memory limit in bytes.
-    mem_max_byte: u64,
-  },
-}
-
-/// Response returned by the local `0600` admin UDS listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminUdsResponse {
-  /// Whether the operation succeeded.
-  pub ok: bool,
-  /// Human-readable status or error message.
-  pub message: String,
-}
+pub use anydb_base::admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse};
 
 /// Optional root `mail_cname_base` bootstrap parameters wired into `anydb init` (`ML10`).
 #[cfg(feature = "mail_send")]
@@ -225,22 +171,22 @@ impl<B: KvStore + Clone, O: ObjStore + Clone> PostInitHook for MailPostInit<B, O
   }
 }
 
-/// Constant-time verification of a `recover-root` HMAC-SHA256 node-key signature.
+/// Constant-time verification of a raw `recover-root` HMAC-SHA256 node-key signature.
 pub fn verify_recover_signature(
   node_key: &[u8],
-  nonce_hex: &str,
+  nonce: &[u8; ADMIN_CHALLENGE_NONCE_LEN],
   ts_ms: u64,
   admin_user: &str,
   new_password: &str,
-  signature_hex: &str,
+  signature: &[u8; 32],
 ) -> Result<bool> {
   base_admin_uds::verify_recover_signature(
     node_key,
-    nonce_hex,
+    nonce,
     ts_ms,
     admin_user,
     new_password,
-    signature_hex,
+    signature,
   )
   .map_err(|err| Error::Invalid(err.to_string()))
 }
@@ -251,29 +197,18 @@ async fn write_all_uds(stream: &mut UnixStream, data: Vec<u8>) -> Result<()> {
   Ok(())
 }
 
-async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
-  let mut collected = Vec::new();
-  let mut buf = vec![0u8; 1024];
-  loop {
-    let (res, returned) = stream.read(buf).await;
-    buf = returned;
-    let n = res.map_err(|err| Error::Server(format!("admin uds read failed: {err}")))?;
-    if n == 0 {
-      break;
-    }
-    let slice = &buf[..n];
-    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-      collected.extend_from_slice(&slice[..pos]);
-      break;
-    }
-    if collected.len().saturating_add(n) > MAX_UDS_REQ_BYTE {
-      return Err(Error::Invalid(String::from(
-        "admin uds request exceeded maximum length",
-      )));
-    }
-    collected.extend_from_slice(slice);
-  }
-  String::from_utf8(collected).map_err(|_| Error::Invalid(String::from("non-utf8 uds request")))
+async fn read_uds_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
+  let (res, hdr_buf) = stream
+    .read_exact(vec![0u8; UDS_FRAME_LEN_PREFIX_BYTE])
+    .await;
+  res.map_err(|err| Error::Server(format!("admin uds read failed: {err}")))?;
+  let hdr: [u8; UDS_FRAME_LEN_PREFIX_BYTE] = hdr_buf
+    .try_into()
+    .map_err(|_| Error::Server(String::from("admin uds header length mismatch")))?;
+  let len = decode_uds_frame_len(hdr).map_err(|err| Error::Invalid(err.to_string()))?;
+  let (res, payload) = stream.read_exact(vec![0u8; len]).await;
+  res.map_err(|err| Error::Server(format!("admin uds read failed: {err}")))?;
+  Ok(payload)
 }
 
 struct AdminChallengeCtx<'a, B, P> {
@@ -283,7 +218,7 @@ struct AdminChallengeCtx<'a, B, P> {
   post_init: &'a P,
   #[cfg(feature = "role-kv")]
   cache_ctrl: Option<&'a NodeCacheCtrl>,
-  expected_nonce: &'a str,
+  expected_nonce: [u8; ADMIN_CHALLENGE_NONCE_LEN],
   expected_ts_ms: u64,
 }
 
@@ -353,11 +288,11 @@ async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
       }
     }
     AdminUdsRequest::RecoverRoot {
-      nonce_hex,
+      nonce,
       ts_ms,
       admin_user,
       new_password,
-      signature_hex,
+      signature,
     } => {
       if admin_user.is_empty() || new_password.is_empty() {
         return AdminUdsResponse {
@@ -395,14 +330,14 @@ async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
           };
         }
       };
-      let valid_nonce = nonce_hex == expected_nonce && ts_ms == expected_ts_ms;
+      let valid_nonce = nonce == expected_nonce && ts_ms == expected_ts_ms;
       let valid_sig = match verify_recover_signature(
         &node_key,
-        &nonce_hex,
+        &nonce,
         ts_ms,
         &admin_user,
         &new_password,
-        &signature_hex,
+        &signature,
       ) {
         Ok(valid) => valid,
         Err(err) => {
@@ -478,19 +413,15 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   post_init: &P,
   #[cfg(feature = "role-kv")] cache_ctrl: Option<&NodeCacheCtrl>,
 ) -> Result<()> {
-  let nonce_hex = random_challenge_nonce().map_err(|err| Error::Server(err.to_string()))?;
+  let nonce = random_challenge_nonce().map_err(|err| Error::Server(err.to_string()))?;
   let ts_ms = current_epoch_ms().map_err(|err| Error::Server(err.to_string()))?;
-  let challenge = AdminUdsChallenge {
-    nonce_hex: nonce_hex.clone(),
-    ts_ms,
-  };
-  let mut challenge_line = sonic_rs::to_string(&challenge)
+  let challenge = AdminUdsChallenge { nonce, ts_ms };
+  let ch_frame = encode_uds_frame(&challenge)
     .map_err(|err| Error::Server(format!("challenge encode failed: {err}")))?;
-  challenge_line.push('\n');
-  write_all_uds(&mut stream, challenge_line.into_bytes()).await?;
+  write_all_uds(&mut stream, ch_frame).await?;
 
-  let req_line = read_line_uds(&mut stream).await?;
-  let resp = match sonic_rs::from_str::<AdminUdsRequest>(req_line.trim()) {
+  let req_buf = read_uds_frame(&mut stream).await?;
+  let resp = match decode_uds_payload::<AdminUdsRequest>(&req_buf) {
     Ok(req) => {
       process_admin_request(
         AdminChallengeCtx {
@@ -500,7 +431,7 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
           post_init,
           #[cfg(feature = "role-kv")]
           cache_ctrl,
-          expected_nonce: &nonce_hex,
+          expected_nonce: nonce,
           expected_ts_ms: ts_ms,
         },
         req,
@@ -512,10 +443,9 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
       message: format!("invalid admin request: {err}"),
     },
   };
-  let mut out_line = sonic_rs::to_string(&resp)
+  let out_frame = encode_uds_frame(&resp)
     .map_err(|err| Error::Server(format!("response encode failed: {err}")))?;
-  out_line.push('\n');
-  write_all_uds(&mut stream, out_line.into_bytes()).await?;
+  write_all_uds(&mut stream, out_frame).await?;
   let _ = stream.shutdown(hio_trait::Shutdown::Both).await;
   let _ = stream.close().await;
   Ok(())

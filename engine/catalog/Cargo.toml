@@ -21,18 +21,18 @@ ihash.workspace = true
 anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_spi_kv.workspace = true
-anydb_spi_type.workspace = true
 anydb_tuple.workspace = true
+icode.workspace = true
 strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 zerocopy.workspace = true
-hlc_clock.workspace = true
-crc32c_simd.workspace = true
 hio_exec.workspace = true
 ordkey.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
+hlc_clock.workspace = true
 
 hio = { workspace = true, features = ["mock"] }

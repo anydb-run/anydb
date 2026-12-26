@@ -8,7 +8,7 @@ use core::{
   net::SocketAddr,
   task::{Context, Poll, Waker},
 };
-use std::{borrow::Cow, rc::Rc};
+use std::rc::Rc;
 
 use anydb_dns_core::DnsPlane;
 use anydb_dns_server::{
@@ -16,11 +16,9 @@ use anydb_dns_server::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource};
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelRow, RelStaticTable, RelTxn, StaticTable, TableMeta, TableSchema,
-};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn, StaticTable, TableSchema};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, decode_kv_key, rel_table_range};
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
@@ -91,42 +89,6 @@ struct TestHostIpRow {
   reported_ms: u64,
 }
 
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
-
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
   let mut cx = Context::from_waker(Waker::noop());
@@ -158,7 +120,11 @@ fn r2l10_05_dual_active_dkim_serves_both_s1_and_s2() {
     let mail_rel = KvRelEngine::new(MemKvStore::new());
     for schema in [&MAIL_DOMAIN_SCHEMA, &DKIM_KEY_SCHEMA, &HOST_IP_SCHEMA] {
       mail_rel.register_static_table(schema);
-      mail_rel.register_table(schema_to_table_meta(schema));
+      mail_rel.register_table(
+        schema
+          .to_table_meta()
+          .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+      );
     }
 
     let tenant_id = TenantId::new(2).expect("tenant");
@@ -376,7 +342,11 @@ fn r3l10_03_cdc_invalidates_mail_dkim_domain_and_host_ip_cache() {
     let mail_rel = KvRelEngine::new(kv.clone());
     for schema in [&MAIL_DOMAIN_SCHEMA, &DKIM_KEY_SCHEMA, &HOST_IP_SCHEMA] {
       mail_rel.register_static_table(schema);
-      mail_rel.register_table(schema_to_table_meta(schema));
+      mail_rel.register_table(
+        schema
+          .to_table_meta()
+          .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+      );
     }
 
     let t2 = TenantId::new(2).expect("tenant 2");

@@ -3,13 +3,13 @@
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{DurabilityMode, LsmEngine};
 use anydb_spi_kv::{CommitRes, KvErr, KvResult, WriteOp};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, SysWallClock, WallClock};
 
 use crate::{
   mvcc::{
-    encode_intent_key, encode_mvcc_key, encode_mvcc_put_slice, encode_mvcc_val_with_source,
+    encode_intent_key, encode_mvcc_key, encode_mvcc_put_owned, encode_mvcc_val_with_source,
     encode_txn_key,
   },
   participant::{
@@ -164,7 +164,7 @@ fn build_resolve_plan(
   }
 }
 
-async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
+async fn resolve_txn_serialized<O: ObjStore + ObjStreamStore, D: FsExtDriver, W: WallClock>(
   engine: &LsmEngine<O, D>,
   clock: Option<&HlcClock<W>>,
   gate: &KeyGateMgr,
@@ -246,7 +246,11 @@ async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
 /// Atomically commits a prepared shard participant at `commit_ts` under an explicit [`KeyGateMgr`].
 ///
 /// Mutually exclusive with `participant_abort_with_gate` and idempotent across retries and restarts.
-pub async fn participant_commit_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+pub async fn participant_commit_with_gate<
+  O: ObjStore + ObjStreamStore,
+  D: FsExtDriver,
+  W: WallClock,
+>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
   txn_id: u64,
@@ -277,7 +281,7 @@ fn push_commit_intent_ops(
     IntentOp::Put(val) => {
       wal_op_li.push(WalOp::put(
         encode_mvcc_key(key, commit_ts),
-        encode_mvcc_put_slice(&val, intent.txn_source),
+        encode_mvcc_put_owned(val, intent.txn_source),
       ));
     }
     IntentOp::Delete => {
@@ -293,7 +297,7 @@ fn push_commit_intent_ops(
 /// Atomically aborts `(txn_id, start_ts)` and removes its shard-local intents under an explicit [`KeyGateMgr`].
 ///
 /// Mutually exclusive with `participant_commit_with_gate` and idempotent across retries and restarts.
-pub async fn participant_abort_with_gate<O: ObjStore, D: FsExtDriver>(
+pub async fn participant_abort_with_gate<O: ObjStore + ObjStreamStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   txn_id: u64,
   start_ts: HlcTs,
@@ -356,7 +360,11 @@ pub struct UnlockGateReq<'a> {
 /// Resolves and unlocks `req.key_li` belonging to `(req.txn_id, req.start_ts)` under an explicit [`KeyGateMgr`].
 ///
 /// Idempotent across repeated calls and restarts; enforces commit/abort mutual exclusion.
-pub async fn participant_unlock_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
+pub async fn participant_unlock_with_gate<
+  O: ObjStore + ObjStreamStore,
+  D: FsExtDriver,
+  W: WallClock,
+>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
   req: UnlockGateReq<'_>,

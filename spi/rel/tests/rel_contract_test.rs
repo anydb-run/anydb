@@ -1,31 +1,17 @@
-use core::{
-  cell::Cell,
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::cell::Cell;
 
 use anydb_spi_kv::{CdcCursor, CommitRes};
 use anydb_spi_rel::{
   CdcBuf, Handle, IdRange, KeyBuilder, PutMode, RelErr, RelKey, RelResult, RelRow, RelScan, RelTxn,
   RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes, RowOp, RowRange, SchemaFence, ShardKey,
-  decode_row_ref_with, decode_static_row_with, get_bool, get_bytes, get_opt_bytes, get_str, get_u8,
-  get_u16, get_u32, get_u64, static_get, static_put,
+  SpiRowCodec, decode_row_ref_with, decode_static_row_with, get_bool, get_bytes, get_opt_bytes,
+  get_str, get_u8, get_u16, get_u32, get_u64, static_get, static_put,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, DecodedRow, IndexId, RowScratch, SchemaId, SchemaVer,
   TableId, TenantId, Tso, TypeErr,
 };
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("contract test future unexpectedly returned Pending"),
-  }
-}
+use hio_test_support::block_on_once as block_on;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SampleKey {
@@ -473,12 +459,78 @@ fn ex2_04_row_ref_reader_separates_absent_null_and_type_drift() {
   .expect_err("trailing byte must fail the decode");
   assert!(matches!(trailing, RelErr::TypeMismatch(_)));
   assert!(!touched.get());
-  let garbage = decode_row_ref_with(b"SROW", &mut scratch, |row| get_u64(row, ColId::new(1)))
-    .expect_err("header-only payload must fail the decode");
+  let garbage = decode_row_ref_with(&[0xA0, 0x01], &mut scratch, |row| {
+    get_u64(row, ColId::new(1))
+  })
+  .expect_err("header-only payload must fail the decode");
   assert!(matches!(garbage, RelErr::TypeMismatch(_)));
   assert_eq!(
     decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(1)))
       .expect("scratch survives a failed decode"),
     7
   );
+}
+
+#[test]
+fn sf15_dense_schema_32_col_row_header_at_most_40_bytes() {
+  use anydb_spi_type::{ColSchema, RowCodec, RowRef, SqlType};
+
+  let mut schema = Vec::with_capacity(32);
+  let mut col_ids = Vec::with_capacity(32);
+  let mut datums = Vec::with_capacity(32);
+  for i in 1..=32_u32 {
+    let cid = ColId::new(i);
+    col_ids.push(cid);
+    if i <= 20 {
+      schema.push(ColSchema {
+        col_id: cid,
+        name: "f",
+        ty: if i % 2 == 0 {
+          SqlType::Int8
+        } else {
+          SqlType::Float4
+        },
+        not_null: false,
+      });
+      if i == 2 || i == 8 {
+        datums.push(Datum::Null);
+      } else if i % 2 == 0 {
+        datums.push(Datum::Int8(i as i64));
+      } else {
+        datums.push(Datum::Float4(i as f32 * 0.5));
+      }
+    } else {
+      schema.push(ColSchema {
+        col_id: cid,
+        name: "v",
+        ty: SqlType::Text,
+        not_null: false,
+      });
+      if i == 22 || i == 31 {
+        datums.push(Datum::Null);
+      } else {
+        datums.push(Datum::Text("ok"));
+      }
+    }
+  }
+  let mut encoded = Vec::new();
+  let row = RowRef::new(&col_ids, &datums);
+  SpiRowCodec
+    .encode_row(&schema, &row, &mut encoded)
+    .expect("encode 32-col dense row");
+  // Header(2) + Bitmap(4) + Fixed(10*8 + 10*4 = 120) + VarOff(12*2 = 24) + VarData(10*2 = 20) = 170;
+  // Metadata overhead = 170 - 120 - 20 = 30 <= 40 bytes.
+  assert_eq!(encoded.len() - 120 - 20, 30);
+
+  let mut scratch = RowScratch::new();
+  let view = SpiRowCodec
+    .decode_row(
+      &schema,
+      &encoded,
+      &[ColId::new(3), ColId::new(32)],
+      &mut scratch,
+    )
+    .expect("projected decode");
+  assert_eq!(view.get(ColId::new(3)), Some(Datum::Float4(1.5)));
+  assert_eq!(view.get(ColId::new(32)), Some(Datum::Text("ok")));
 }

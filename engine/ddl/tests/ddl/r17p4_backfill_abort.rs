@@ -33,7 +33,7 @@ async fn raw_has_col_li(
   cluster: &TestCluster,
   store: &TableStore,
   col_id: ColId,
-) -> TestResult<Vec<(bool, u32)>> {
+) -> TestResult<Vec<(bool, u64)>> {
   let kv = backend(cluster)?;
   let keyspace_id = kv.codec().id();
   let span = store.row_range().to_kv_bounds();

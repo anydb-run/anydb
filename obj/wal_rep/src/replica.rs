@@ -228,14 +228,14 @@ where
       return Err(err);
     }
   }
-  Err(ObjErr::Backend(fallback_err.into()))
+  Err(ObjErr::QuorumUnavailable(fallback_err))
 }
 
 impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn discover_quorum(&self, key: &ObjKey) -> ObjResult<DiscoverRes> {
     let (quorum, online) = self.snapshot_online();
     if online.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
     }
     let mkey = meta_key(key)?;
     let total = online.len();
@@ -269,7 +269,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     .await;
 
     if outcome != Some(true) {
-      return Err(ObjErr::Backend("wal quorum read failed".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum read failed"));
     }
 
     let initial_best = responses
@@ -360,13 +360,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         if !saw_commit && total_replicas.saturating_sub(without_prep) >= quorum {
           match outcome {
             RaceBudgetOutcome::TimedOut => {
-              return Err(ObjErr::Backend(
-                "wal unresolved prepare pending timeout".into(),
+              return Err(ObjErr::UnresolvedPrepare(
+                "wal unresolved prepare pending timeout",
               ));
             }
             RaceBudgetOutcome::Exhausted if err_cnt > 0 => {
-              return Err(ObjErr::Backend(
-                "wal unresolved prepare pending error".into(),
+              return Err(ObjErr::UnresolvedPrepare(
+                "wal unresolved prepare pending error",
               ));
             }
             _ => {}
@@ -461,7 +461,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       .filter(|(i, _)| !holder_set.contains(i))
       .collect();
     if confirmed + targets.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable for repair".into()));
+      return Err(ObjErr::QuorumUnavailable(
+        "wal quorum unreachable for repair",
+      ));
     }
     let owned_payload = if entry.kind == RecordKind::Live {
       match payload {
@@ -519,7 +521,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if res == Some(true) {
       Ok(())
     } else {
-      Err(ObjErr::Backend("wal quorum repair failed".into()))
+      Err(ObjErr::QuorumUnavailable("wal quorum repair failed"))
     }
   }
 
@@ -533,7 +535,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   ) -> ObjResult<()> {
     let total = prepared.len();
     if total < quorum {
-      return Err(ObjErr::Backend("wal quorum commit failed".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum commit failed"));
     }
     let mut ok_cnt = 0_usize;
     let mut done_cnt = 0_usize;
@@ -584,7 +586,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if exists_cnt > 0 {
       return Err(ObjErr::AlreadyExists);
     }
-    Err(ObjErr::Backend("wal quorum commit failed".into()))
+    Err(ObjErr::QuorumUnavailable("wal quorum commit failed"))
   }
 
   pub(crate) async fn prepare_and_commit_meta(
@@ -600,7 +602,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       None => self.snapshot_online(),
     };
     if online.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
     }
     let mkey = meta_key(key)?;
     let bkey = blob_key(key, entry.ver)?;
@@ -690,7 +692,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       if exists_cnt > 0 {
         return Err(ObjErr::AlreadyExists);
       }
-      return Err(ObjErr::Backend("wal quorum prepare failed".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum prepare failed"));
     }
 
     self

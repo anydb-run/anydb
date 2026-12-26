@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, Error as BaseError, IndexId, TimeoutBudget, cold_pin, hlc_to_tso_u64, tso_physical_ms,
+  ColId, Error as BaseError, IndexId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms,
 };
 use anydb_catalog::{
   CatalogMutation, IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key,
@@ -13,6 +13,7 @@ use anydb_cdc::Error as CdcError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_store::{Error as StoreError, index_range};
+use hio_exec::cold_pin;
 use hio_sync::AbortToken;
 
 use super::{

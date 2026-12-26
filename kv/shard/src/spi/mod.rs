@@ -11,7 +11,7 @@ use anydb_cluster_consensus::{DurableLog, SpiConsensusDriver, WitnessNode, hio_s
 use anydb_kv_lsm::LsmErr;
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{ConsensusDriver, DriverErr, DriverResult, LeaseGrant, LeaseSpi};
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::ShardId;
 use hio_trait::UdpDriver;
 
@@ -121,8 +121,12 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
   }
 }
 
-impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static, W: ConsensusDriver> LeaseSpi
-  for ShardLeaseClient<O, D, C, W>
+impl<
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  D,
+  C: BlockCache + Clone + 'static,
+  W: ConsensusDriver,
+> LeaseSpi for ShardLeaseClient<O, D, C, W>
 {
   async fn acquire(&mut self, shard: ShardId) -> DriverResult<LeaseGrant> {
     let grant = self.inner.acquire(shard).await?;

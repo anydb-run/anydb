@@ -11,7 +11,7 @@ use core::{
 };
 use std::collections::{BTreeSet, VecDeque};
 
-use anydb_obj_ec::EcCodec;
+use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 
 use crate::error::{HealErr, HealResult};
@@ -212,6 +212,12 @@ impl BitrotHealer {
   /// Constructs a healer for the given erasure profile and rate limits.
   pub fn new(codec: EcCodec, cfg: HealCfg) -> Self {
     Self { codec, cfg }
+  }
+
+  /// Constructs a healer directly from an [`EcProfile`].
+  pub fn from_profile(profile: EcProfile, cfg: HealCfg) -> HealResult<Self> {
+    let codec = EcCodec::new(profile).map_err(|e| HealErr::Ec(e.to_string().into()))?;
+    Ok(Self::new(codec, cfg))
   }
 
   /// Inspects all shards of one EC object concurrently and repairs only corrupt or missing drives.

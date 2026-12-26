@@ -6,7 +6,7 @@
 //! concurrent orgs never share or observe each other's clock state. The
 //! v1mc variant additionally sets the multicast and local-admin node bits.
 
-use core::{cell::RefCell, str::from_utf8};
+use core::{cell::RefCell, marker::PhantomData, str::from_utf8};
 use std::{
   borrow::Cow,
   collections::BTreeMap,
@@ -21,12 +21,12 @@ use anydb_plugin_core::{
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
-  PluginScalarDispatch, PluginScope, PluginVolatility, ScalarPluginFnPtr,
+  PluginScalarDispatch, PluginScope, PluginSetBuf, PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId, UuidBytes};
 use uuid::Uuid;
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
+use crate::dispatch::{GenericScalarFnPtr, invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.
 const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;
@@ -163,17 +163,34 @@ const UUID_OSSP_FUNC_LI: &[SpiPluginFuncDef] = &[
   SpiPluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid),
 ];
 
-const UUID_OSSP_PTR_LI: [ScalarPluginFnPtr; UUID_OSSP_FUNC_LI.len()] = [
-  fn_uuid_v1,
-  fn_uuid_v1mc,
-  fn_uuid_v3,
-  fn_uuid_v4,
-  fn_uuid_v5,
-  fn_uuid_nil,
-  fn_uuid_ns_dns,
-  fn_uuid_ns_url,
-  fn_uuid_ns_oid,
-  fn_uuid_ns_x500,
+struct UuidOsspTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> UuidOsspTable<H> {
+  const PTR_LI: [GenericScalarFnPtr<H>; UUID_OSSP_FUNC_LI.len()] = [
+    fn_uuid_v1::<H>,
+    fn_uuid_v1mc::<H>,
+    fn_uuid_v3::<H>,
+    fn_uuid_v4::<H>,
+    fn_uuid_v5::<H>,
+    fn_uuid_nil::<H>,
+    fn_uuid_ns_dns::<H>,
+    fn_uuid_ns_url::<H>,
+    fn_uuid_ns_oid::<H>,
+    fn_uuid_ns_x500::<H>,
+  ];
+}
+
+const UUID_OSSP_DYN_PTR_LI: [ScalarPluginFnPtr; UUID_OSSP_FUNC_LI.len()] = [
+  |a, h| fn_uuid_v1(a, h),
+  |a, h| fn_uuid_v1mc(a, h),
+  |a, h| fn_uuid_v3(a, h),
+  |a, h| fn_uuid_v4(a, h),
+  |a, h| fn_uuid_v5(a, h),
+  |a, h| fn_uuid_nil(a, h),
+  |a, h| fn_uuid_ns_dns(a, h),
+  |a, h| fn_uuid_ns_url(a, h),
+  |a, h| fn_uuid_ns_oid(a, h),
+  |a, h| fn_uuid_ns_x500(a, h),
 ];
 
 /// Built-in PostgreSQL `uuid-ossp` extension provider.
@@ -189,30 +206,37 @@ impl PgPlugin for UuidOsspPlugin {
     UUID_OSSP_FUNC_LI
   }
 
-  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+  fn on_drop<H: PluginHost + ?Sized>(&mut self, host: &mut H) -> PluginResult<()> {
     clear_uuid_v1_scope(host.scope());
     Ok(())
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_ptr(&UUID_OSSP_PTR_LI, func_idx)
+    scalar_dispatch_ptr(&UUID_OSSP_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(UUID_OSSP_FUNC_LI, &UUID_OSSP_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_table(
+      UUID_OSSP_FUNC_LI,
+      &UuidOsspTable::<H>::PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -287,7 +311,10 @@ fn uuid_from_v1(state: V1State, multicast: bool) -> Uuid {
   Uuid::from_bytes(byte_buf)
 }
 
-fn fn_uuid_v1(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_v1<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1", arg_li.len()));
   };
@@ -295,7 +322,10 @@ fn fn_uuid_v1(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<O
   Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
-fn fn_uuid_v1mc(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_v1mc<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1mc", arg_li.len()));
   };
@@ -303,7 +333,10 @@ fn fn_uuid_v1mc(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult
   Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
-fn fn_uuid_v4(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_v4<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v4", arg_li.len()));
   };
@@ -317,23 +350,38 @@ fn uuid_const(arg_li: &[Datum<'_>], name: &str, value: Uuid) -> PluginResult<Own
   Ok(OwnedDatum::Uuid(UuidBytes::new(*value.as_bytes())))
 }
 
-fn fn_uuid_nil(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_nil<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_nil", Uuid::nil())
 }
 
-fn fn_uuid_ns_dns(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_ns_dns<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_dns", Uuid::NAMESPACE_DNS)
 }
 
-fn fn_uuid_ns_url(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_ns_url<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_url", Uuid::NAMESPACE_URL)
 }
 
-fn fn_uuid_ns_oid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_ns_oid<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_oid", Uuid::NAMESPACE_OID)
 }
 
-fn fn_uuid_ns_x500(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_ns_x500<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_x500", Uuid::NAMESPACE_X500)
 }
 
@@ -355,7 +403,10 @@ fn parse_namespace(datum: &Datum<'_>) -> PluginResult<Uuid> {
   }
 }
 
-fn fn_uuid_v3(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_v3<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [namespace, name] = arg_li else {
     return Err(arity_err("uuid_generate_v3", arg_li.len()));
   };
@@ -372,7 +423,10 @@ fn fn_uuid_v3(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<
   Ok(OwnedDatum::Uuid(UuidBytes::new(byte_buf)))
 }
 
-fn fn_uuid_v5(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_uuid_v5<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [namespace, name] = arg_li else {
     return Err(arity_err("uuid_generate_v5", arg_li.len()));
   };

@@ -6,7 +6,7 @@ use core::{cell::Cell, time::Duration};
 use std::{error, rc::Rc};
 
 use anydb_net::Shutdown;
-use anydb_spi_tenant::Result as TenantResult;
+use anydb_spi_tenant::TenantResult;
 use anydb_spi_type::DeadlineMs;
 use anydb_srv::{
   config,

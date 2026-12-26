@@ -9,13 +9,12 @@ fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
   if cond { Ok(()) } else { Err(Box::from(msg)) }
 }
 
-/// Verifies engine membership and descriptor/schema aggregation on [`ServerModuleSet`].
+/// Verifies engine membership and descriptor aggregation on [`ServerModuleSet`].
 pub fn check_server_module_set<S>(
   set: &S,
   present: EngineId,
   absent: EngineId,
   expected_desc_cnt: usize,
-  expected_schema_cnt: usize,
 ) -> Result<(), Box<str>>
 where
   S: ServerModuleSet,
@@ -60,24 +59,6 @@ where
     }
   }
 
-  let schema_li = set.static_schema_li();
-  let mut collected_schema_li = Vec::new();
-  set.collect_static_schema(&mut collected_schema_li);
-  check(
-    schema_li.len() == expected_schema_cnt,
-    "static_schema_li count did not match expectation",
-  )?;
-  check(
-    schema_li.len() == collected_schema_li.len(),
-    "static_schema_li length must match collect_static_schema output",
-  )?;
-  let mut table_id_set = HashSet::with_capacity(schema_li.len());
-  for schema in &schema_li {
-    check(
-      table_id_set.insert(schema.table_id.get()),
-      "duplicate static TableId detected in ServerModuleSet",
-    )?;
-  }
   Ok(())
 }
 

@@ -41,6 +41,49 @@ impl PluginCatalogView for PluginRegistry {
   fn get_guc(&self, name: &str) -> Option<Box<str>> {
     PluginRegistry::get_guc(self, name).map(Box::from)
   }
+
+  fn with_manifest<R>(&self, name: &str, f: impl FnOnce(&PluginManifest) -> R) -> Option<R> {
+    self
+      .builtin_catalog()
+      .get(name)
+      .map(|entry| f(&entry.manifest))
+  }
+
+  fn with_func<R>(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    f: impl FnOnce(&SpiPluginFuncDef) -> R,
+  ) -> Option<R> {
+    PluginRegistry::resolve_func(self, name, arg_cnt).map(|def| f(&def.meta))
+  }
+
+  fn with_func_typed<R>(
+    &self,
+    name: &str,
+    arg_ty_li: &[SqlType],
+    f: impl FnOnce(&SpiPluginFuncDef) -> R,
+  ) -> Option<R> {
+    PluginRegistry::resolve_func_typed(self, name, arg_ty_li).map(|def| f(&def.meta))
+  }
+
+  fn with_op<R>(
+    &self,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+    f: impl FnOnce(&PluginOpDef) -> R,
+  ) -> Option<R> {
+    PluginRegistry::resolve_op(self, symbol, left_ty, right_ty).map(f)
+  }
+
+  fn with_type<R>(&self, name: &str, f: impl FnOnce(&PluginTypeDef) -> R) -> Option<R> {
+    PluginRegistry::resolve_type(self, name).map(f)
+  }
+
+  fn with_guc<R>(&self, name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+    PluginRegistry::get_guc(self, name).map(f)
+  }
 }
 
 impl PluginRegistryView for PluginRegistry {

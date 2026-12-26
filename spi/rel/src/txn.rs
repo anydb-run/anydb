@@ -99,6 +99,12 @@ pub trait RelTxn {
   /// Snapshot timestamp observed by all reads in this transaction.
   fn start_ts(&self) -> Tso;
 
+  /// Monotonic per-engine transaction identifier isolating overlays sharing `start_ts`.
+  #[inline]
+  fn txn_id(&self) -> u64 {
+    0
+  }
+
   /// Point read returning an owned [`RowBuf`] to avoid borrowing across async polls.
   fn get(
     &self,
@@ -192,7 +198,7 @@ pub trait RelStaticTable: RelRow {
   fn remove<T: RelTxn>(txn: &mut T, key: &Self::Key) -> impl Future<Output = RelResult<()>>;
 }
 
-/// Decodes one canonical `SROW` payload into typed row `R` using caller-reused `scratch`.
+/// Decodes one compact SPI row payload into typed row `R` using caller-reused `scratch`.
 pub fn decode_static_row_with<R: RelRow>(raw: &[u8], scratch: &mut RowScratch) -> RelResult<R> {
   decode_row_ref_with(raw, scratch, R::decode)
 }

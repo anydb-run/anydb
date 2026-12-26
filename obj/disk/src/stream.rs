@@ -1,18 +1,23 @@
 //! Streaming `ObjStreamStore` implementation for [`DiskObjStore`].
 
-use core::future::Future;
-use std::path::PathBuf;
+use core::{
+  fmt::{Debug, Formatter, Result as FmtResult},
+  future::Future,
+};
+use std::rc::Rc;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit, VolKind, VolStore,
+  BitrotSpanMeta, Checksum, ChecksumAlg, ChecksumHasher, CodecKind, DirectBypassReason,
+  DirectTransferProbe, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStreamStore, RangeSpec, StreamGetReq,
+  StreamPutInit, VolStore,
 };
 use crc32c_simd::crc32c;
+use hio::fs::File;
 
 use crate::{
   format::raw_expected_stored_len,
   read::{fetch_bitrot_crcs, verify_bitrot_block},
-  seg_io::{FRAME_HEADER_LEN, read_vol_exact, seg_base_offset},
+  seg_io::{FRAME_HEADER_LEN, map_vol_err, read_vol_exact, seg_base_offset},
   seg_proto::{BITROT_BLOCK_BYTES, FrameHeader},
   store::DiskObjStore,
   vol::VolBackend,
@@ -31,32 +36,21 @@ pub struct StreamReadStats {
   pub transform_stream_bytes: u64,
 }
 
-/// Reason a range cannot bypass userspace streaming via direct segment-file `sendfile`/splice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirectBypassReason {
-  /// Requested range is empty (`len == 0`).
-  EmptyRange,
-  /// Payload is stored compressed and requires codec decompression.
-  CompressedCodec(CodecKind),
-  /// Underlying volume backend has no per-segment filesystem path (e.g., raw block device).
-  NonFileBackedVolume(VolKind),
-  /// Payload span straddles two backing segment files.
-  MultiSegmentSpan,
-}
-
 /// Resolution plan for serving an object byte range directly from a segment file vs transformed streaming.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum DirectTransferPlan {
-  /// Contiguous uncompressed payload span inside a single segment file suitable for direct file transfer.
+  /// Contiguous uncompressed payload span pinned to an open segment file handle (`Rc<File>`).
   Direct {
-    /// Backing segment file path (`seg_XXXXXX.dat`).
-    path: PathBuf,
-    /// Exact byte offset within `path`.
+    /// Pinned open segment file handle (`Rc<hio::fs::File>`).
+    file: Rc<File>,
+    /// Exact byte offset within `file`.
     file_offset: u64,
     /// Byte length to transfer.
     len: u64,
     /// Expected whole-object payload checksum stored in the catalog.
     checksum: Checksum,
+    /// Optional block-level bitrot CRC32C trailer span (`None` when frame lacks block CRCs).
+    bitrot: Option<BitrotSpanMeta>,
   },
   /// Direct file transfer bypassed; caller should fall back to `get_stream`.
   StreamTransform {
@@ -69,13 +63,95 @@ pub enum DirectTransferPlan {
   },
 }
 
-impl DiskObjStore<VolBackend> {
-  /// Plans whether `(key, range)` can be served via direct segment-file transfer or requires `get_stream`.
-  pub async fn plan_direct_transfer(
+impl Debug for DirectTransferPlan {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    match self {
+      Self::Direct {
+        file_offset,
+        len,
+        checksum,
+        bitrot,
+        ..
+      } => f
+        .debug_struct("Direct")
+        .field("file", &"<pinned File>")
+        .field("file_offset", file_offset)
+        .field("len", len)
+        .field("checksum", checksum)
+        .field("bitrot", bitrot)
+        .finish(),
+      Self::StreamTransform {
+        reason,
+        len,
+        checksum,
+      } => f
+        .debug_struct("StreamTransform")
+        .field("reason", reason)
+        .field("len", len)
+        .field("checksum", checksum)
+        .finish(),
+    }
+  }
+}
+
+impl PartialEq for DirectTransferPlan {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (
+        Self::Direct {
+          file: f1,
+          file_offset: o1,
+          len: l1,
+          checksum: c1,
+          bitrot: b1,
+        },
+        Self::Direct {
+          file: f2,
+          file_offset: o2,
+          len: l2,
+          checksum: c2,
+          bitrot: b2,
+        },
+      ) => Rc::ptr_eq(f1, f2) && o1 == o2 && l1 == l2 && c1 == c2 && b1 == b2,
+      (
+        Self::StreamTransform {
+          reason: r1,
+          len: l1,
+          checksum: c1,
+        },
+        Self::StreamTransform {
+          reason: r2,
+          len: l2,
+          checksum: c2,
+        },
+      ) => r1 == r2 && l1 == l2 && c1 == c2,
+      _ => false,
+    }
+  }
+}
+
+impl Eq for DirectTransferPlan {}
+
+enum DirectSpanPrep {
+  Ready {
+    payload_abs: u64,
+    len: u64,
+    checksum: Checksum,
+    bitrot: Option<BitrotSpanMeta>,
+  },
+  Bypass {
+    reason: DirectBypassReason,
+    len: u64,
+    checksum: Checksum,
+  },
+}
+
+impl<V: VolStore> DiskObjStore<V> {
+  async fn prepare_direct_span(
     &self,
     key: &ObjKey,
     range: Option<RangeSpec>,
-  ) -> ObjResult<DirectTransferPlan> {
+  ) -> ObjResult<DirectSpanPrep> {
     let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
     if entry.vol_id == 0 {
       return Err(ObjErr::Corrupt {
@@ -89,24 +165,17 @@ impl DiskObjStore<VolBackend> {
     };
     let len = req_end.saturating_sub(req_start);
     if len == 0 {
-      return Ok(DirectTransferPlan::StreamTransform {
+      return Ok(DirectSpanPrep::Bypass {
         reason: DirectBypassReason::EmptyRange,
         len: 0,
         checksum: entry.checksum,
       });
     }
     if entry.codec != CodecKind::Raw {
-      return Ok(DirectTransferPlan::StreamTransform {
+      return Ok(DirectSpanPrep::Bypass {
         reason: DirectBypassReason::CompressedCodec(entry.codec),
         len,
         checksum: entry.checksum,
-      });
-    }
-    let has_block_crc = u64::from(entry.stored_len) > entry.size_byte;
-    if u64::from(entry.stored_len) != raw_expected_stored_len(entry.size_byte, has_block_crc) {
-      return Err(ObjErr::Corrupt {
-        expected: entry.size_byte as u32,
-        actual: entry.stored_len,
       });
     }
     let seg_id = entry.vol_id - 1;
@@ -114,69 +183,138 @@ impl DiskObjStore<VolBackend> {
     let frame_abs = seg_base_offset(seg_id, seg_bytes)?
       .checked_add(entry.offset)
       .ok_or_else(|| ObjErr::Backend("frame offset overflow".into()))?;
-    let payload_off = frame_abs
-      .checked_add(FRAME_HEADER_LEN)
-      .and_then(|v| v.checked_add(u64::from(entry.key_len)))
-      .and_then(|v| v.checked_add(req_start))
-      .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
-    let VolBackend::Dir(ref dir_vol) = self.vol else {
-      return Ok(DirectTransferPlan::StreamTransform {
-        reason: DirectBypassReason::NonFileBackedVolume(self.vol.vol_kind()),
-        len,
-        checksum: entry.checksum,
+    let klen = usize::from(entry.key_len);
+    let hdr_key_len = (FRAME_HEADER_LEN as usize)
+      .checked_add(klen)
+      .ok_or_else(|| ObjErr::Backend("frame header length overflow".into()))?;
+    let hdr_and_key = read_vol_exact(&self.vol, frame_abs, hdr_key_len).await?;
+    let hdr = FrameHeader::decode(&hdr_and_key[..FRAME_HEADER_LEN as usize]).map_err(|_| {
+      ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      }
+    })?;
+    if hdr.key_len.get() != entry.key_len || hdr.stored_len.get() != entry.stored_len {
+      return Err(ObjErr::Corrupt {
+        expected: entry.stored_len,
+        actual: hdr.stored_len.get(),
       });
+    }
+    let key_slice = &hdr_and_key[FRAME_HEADER_LEN as usize..];
+    if key_slice != key.as_str().as_bytes() {
+      return Err(ObjErr::Corrupt {
+        expected: crc32c(key.as_str().as_bytes()),
+        actual: crc32c(key_slice),
+      });
+    }
+    let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+      expected: u32::from(entry.codec.tag()),
+      actual: u32::from(hdr.codec),
+    })?;
+    if hdr_codec != entry.codec || u64::from(hdr.raw_len.get()) != entry.size_byte {
+      return Err(ObjErr::Corrupt {
+        expected: entry.size_byte as u32,
+        actual: hdr.raw_len.get(),
+      });
+    }
+    let has_block_crc = hdr.has_block_crc32c();
+    if u64::from(entry.stored_len) != raw_expected_stored_len(entry.size_byte, has_block_crc) {
+      return Err(ObjErr::Corrupt {
+        expected: entry.size_byte as u32,
+        actual: entry.stored_len,
+      });
+    }
+    let payload_base = frame_abs
+      .checked_add(hdr_key_len as u64)
+      .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
+    let payload_abs = payload_base
+      .checked_add(req_start)
+      .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
+    let bitrot = if has_block_crc {
+      let trailer_abs = payload_base
+        .checked_add(entry.size_byte)
+        .ok_or_else(|| ObjErr::Backend("trailer offset overflow".into()))?;
+      let block_u64 = BITROT_BLOCK_BYTES as u64;
+      Some(BitrotSpanMeta {
+        trailer_file_off: trailer_abs % seg_bytes,
+        payload_file_off: payload_base % seg_bytes,
+        obj_size_byte: entry.size_byte,
+        block_bytes: BITROT_BLOCK_BYTES as u32,
+        first_blk: (req_start / block_u64) as u32,
+        last_blk: ((req_end - 1) / block_u64) as u32,
+      })
+    } else {
+      None
     };
-    match dir_vol.resolve_file_span(payload_off, len) {
-      Some((path, file_offset)) => Ok(DirectTransferPlan::Direct {
-        path,
-        file_offset,
+    Ok(DirectSpanPrep::Ready {
+      payload_abs,
+      len,
+      checksum: entry.checksum,
+      bitrot,
+    })
+  }
+}
+
+impl DiskObjStore<VolBackend> {
+  /// Plans whether `(key, range)` can be served via pinned direct segment-file transfer or requires `get_stream`.
+  pub async fn plan_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferPlan> {
+    match self.prepare_direct_span(key, range).await? {
+      DirectSpanPrep::Bypass {
+        reason,
         len,
-        checksum: entry.checksum,
-      }),
-      None => Ok(DirectTransferPlan::StreamTransform {
-        reason: DirectBypassReason::MultiSegmentSpan,
+        checksum,
+      } => Ok(DirectTransferPlan::StreamTransform {
+        reason,
         len,
-        checksum: entry.checksum,
+        checksum,
       }),
+      DirectSpanPrep::Ready {
+        payload_abs,
+        len,
+        checksum,
+        bitrot,
+      } => {
+        let VolBackend::Dir(ref dir_vol) = self.vol else {
+          return Ok(DirectTransferPlan::StreamTransform {
+            reason: DirectBypassReason::NonFileBackedVolume(self.vol.vol_kind()),
+            len,
+            checksum,
+          });
+        };
+        match dir_vol
+          .resolve_pinned_file_span(payload_abs, len)
+          .await
+          .map_err(map_vol_err)?
+        {
+          Some((file, file_offset)) => Ok(DirectTransferPlan::Direct {
+            file,
+            file_offset,
+            len,
+            checksum,
+            bitrot,
+          }),
+          None => Ok(DirectTransferPlan::StreamTransform {
+            reason: DirectBypassReason::MultiSegmentSpan,
+            len,
+            checksum,
+          }),
+        }
+      }
     }
   }
 }
 
 impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
-    Box::pin(async move {
-      init.validate()?;
-      let mut buf = Vec::with_capacity(init.chunk_byte.min(MAX_SMALL_OBJ_BYTE));
-      let mut hasher = ChecksumHasher::new(init.checksum_alg);
-      while let Some(chunk) = next_chunk().await? {
-        if chunk.len() > init.chunk_byte {
-          return Err(ObjErr::InvalidArg(
-            format!(
-              "chunk length {} exceeds chunk_byte {}",
-              chunk.len(),
-              init.chunk_byte
-            )
-            .into(),
-          ));
-        }
-        let next_total = buf.len().saturating_add(chunk.len());
-        if next_total > MAX_SMALL_OBJ_BYTE {
-          return Err(ObjErr::PayloadTooLarge {
-            limit: MAX_SMALL_OBJ_BYTE,
-            actual: next_total,
-          });
-        }
-        hasher.update(&chunk);
-        buf.extend_from_slice(&chunk);
-      }
-      let digest = hasher.finalize();
-      self.put_inner(&init.key, &buf, init.cond, digest).await
-    })
-    .await
+    Box::pin(self.put_stream_inner(init, next_chunk)).await
   }
 
   async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
@@ -310,9 +448,14 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
 
           let slice_start = start_usize.saturating_sub(blk_start);
           let slice_end = end_usize.min(blk_end) - blk_start;
-          for chunk in blk_data[slice_start..slice_end].chunks(req.chunk_byte) {
-            total = total.saturating_add(chunk.len() as u64);
-            on_chunk(chunk.to_vec()).await?;
+          if slice_start == 0 && slice_end == blk_data.len() && blk_data.len() <= req.chunk_byte {
+            total = total.saturating_add(blk_data.len() as u64);
+            on_chunk(blk_data).await?;
+          } else {
+            for chunk in blk_data[slice_start..slice_end].chunks(req.chunk_byte) {
+              total = total.saturating_add(chunk.len() as u64);
+              on_chunk(chunk.to_vec()).await?;
+            }
           }
         }
         if let Some(mut rh) = rec_hasher {
@@ -347,9 +490,14 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
         .read_entry_slice(&req.key, &entry, Some((start_usize, end_usize)))
         .await?;
       let mut total = 0_u64;
-      for chunk in bytes.chunks(req.chunk_byte) {
-        total = total.saturating_add(chunk.len() as u64);
-        on_chunk(chunk.to_vec()).await?;
+      if bytes.len() <= req.chunk_byte {
+        total = bytes.len() as u64;
+        on_chunk(bytes).await?;
+      } else {
+        for chunk in bytes.chunks(req.chunk_byte) {
+          total = total.saturating_add(chunk.len() as u64);
+          on_chunk(chunk.to_vec()).await?;
+        }
       }
       let mut st = self.stream_stats.get();
       if entry.codec == CodecKind::Raw {
@@ -363,5 +511,56 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
       Ok(total)
     })
     .await
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self.prepare_direct_span(key, range).await? {
+      DirectSpanPrep::Bypass {
+        reason,
+        len,
+        checksum,
+      } => Ok(DirectTransferProbe::StreamTransform {
+        reason,
+        len,
+        checksum,
+      }),
+      DirectSpanPrep::Ready {
+        payload_abs,
+        len,
+        checksum,
+        bitrot,
+      } => {
+        if self.vol.vol_kind() != anydb_spi_obj::VolKind::DirSeg {
+          return Ok(DirectTransferProbe::StreamTransform {
+            reason: DirectBypassReason::NonFileBackedVolume(self.vol.vol_kind()),
+            len,
+            checksum,
+          });
+        }
+        match self
+          .vol
+          .resolve_pinned_file_span(payload_abs, len)
+          .await
+          .map_err(map_vol_err)?
+        {
+          Some((file, file_offset)) => Ok(DirectTransferProbe::Direct {
+            file,
+            file_offset,
+            len,
+            checksum,
+            bitrot,
+          }),
+          None => Ok(DirectTransferProbe::StreamTransform {
+            reason: DirectBypassReason::MultiSegmentSpan,
+            len,
+            checksum,
+          }),
+        }
+      }
+    }
   }
 }

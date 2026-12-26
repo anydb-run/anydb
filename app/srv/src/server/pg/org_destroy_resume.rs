@@ -20,7 +20,7 @@ use anydb_spi_tenant::TenantDestroySpi;
 use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
-use hio_ctrl::{BackoffState, ExpBackoff};
+use hio_ctrl::ExpBackoff;
 use hio_exec::sleep;
 
 use super::{org_destroy::StaticTenantDestroy, sched::BACKGROUND_GROUP};
@@ -127,28 +127,15 @@ where
   }
 }
 
-/// Builds a microsecond [`BackoffState`] bounded by `[min, max]`.
-fn duration_backoff(min: Duration, max: Duration) -> BackoffState {
-  let base_us = u64::try_from(min.as_micros()).unwrap_or(u64::MAX).max(1);
-  let cap_us = u64::try_from(max.as_micros())
-    .unwrap_or(u64::MAX)
-    .max(base_us);
-  ExpBackoff::new(base_us, cap_us, 63).state()
-}
-
-/// Draws the next backoff delay clamped into `[min.min(max), max]`.
-fn next_bounded_delay(backoff: &mut BackoffState, min: Duration, max: Duration) -> Duration {
-  let floor = min.min(max);
-  backoff.next_delay().min(max).max(floor)
-}
-
 /// Drives recovery only while this compute node owns the live GC lease.
 async fn gc_recovery_loop<B>(engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
   B: KvStore + Clone + 'static,
 {
-  let mut idle_backoff = duration_backoff(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX);
-  let mut local_backoff = duration_backoff(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX);
+  let mut idle_backoff =
+    ExpBackoff::from_duration(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX).state();
+  let mut local_backoff =
+    ExpBackoff::from_duration(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX).state();
   loop {
     if stop.hit() {
       return;
@@ -165,11 +152,7 @@ where
         idle_backoff.reset();
         GC_RECOVERY_IDLE_MIN
       } else {
-        next_bounded_delay(
-          &mut idle_backoff,
-          GC_RECOVERY_IDLE_MIN,
-          GC_RECOVERY_IDLE_MAX,
-        )
+        idle_backoff.next_equal_jitter()
       };
       if wait_backoff(stop, delay).await {
         return;
@@ -179,11 +162,7 @@ where
       let delay = if summary.is_some() {
         GC_LEASE_SUMMARY_POLL
       } else {
-        next_bounded_delay(
-          &mut local_backoff,
-          GC_RECOVERY_IDLE_MIN,
-          GC_RECOVERY_IDLE_MAX,
-        )
+        local_backoff.next_equal_jitter()
       };
       if wait_backoff(stop, delay).await {
         return;
@@ -357,7 +336,7 @@ pub async fn resume_org_destroy_loop<B>(
 ) where
   B: KvStore + Clone + 'static,
 {
-  let mut backoff = duration_backoff(backoff_min, backoff_max);
+  let mut backoff = ExpBackoff::from_duration(backoff_min, backoff_max).state();
   loop {
     if stop.hit() {
       return;
@@ -366,7 +345,7 @@ pub async fn resume_org_destroy_loop<B>(
       Ok(task_li) => task_li,
       Err(err) => {
         log::warn!("tenant retire resume could not list pending tasks: {err}");
-        let delay = next_bounded_delay(&mut backoff, backoff_min, backoff_max);
+        let delay = backoff.next_equal_jitter();
         if wait_backoff(stop, delay).await {
           return;
         }
@@ -405,7 +384,7 @@ pub async fn resume_org_destroy_loop<B>(
     } else {
       log::warn!("tenant retire resume left {pending} pending task(s)");
     }
-    let delay = next_bounded_delay(&mut backoff, backoff_min, backoff_max);
+    let delay = backoff.next_equal_jitter();
     if wait_backoff(stop, delay).await {
       return;
     }

@@ -7,7 +7,7 @@
 //! limits (1..=16000 finite dimensions) before a kernel runs, and text
 //! literals follow pgvector's `[1, 2, 3]` syntax.
 
-use core::result::Result as CoreResult;
+use core::{marker::PhantomData, result::Result as CoreResult};
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
@@ -20,13 +20,13 @@ use anydb_plugin_core::{
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost,
-  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch, PluginTypeDef,
-  ScalarPluginFnPtr,
+  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch, PluginSetBuf,
+  PluginTypeDef, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_tuple::{Error, VectorFloat32Ref};
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
+use crate::dispatch::{GenericScalarFnPtr, invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// Minimum accepted element count; pgvector rejects empty vectors.
 const MIN_DIM: usize = 1;
@@ -174,17 +174,34 @@ const VEC_INDEX_AM_LI: &[PluginIndexAmDef] = &[
   PluginIndexAmDef::static_def("ivfflat", VEC_IVFFLAT),
 ];
 
-const VEC_PTR_LI: [ScalarPluginFnPtr; VEC_FUNC_LI.len()] = [
-  fn_l2_distance,
-  fn_cosine_distance,
-  fn_inner_product,
-  fn_negative_inner_product,
-  fn_l1_distance,
-  fn_vector_dim,
-  fn_vector_norm,
-  fn_l2_normalize,
-  fn_subvector,
-  fn_binary_quantize,
+struct VecTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> VecTable<H> {
+  const PTR_LI: [GenericScalarFnPtr<H>; VEC_FUNC_LI.len()] = [
+    fn_l2_distance::<H>,
+    fn_cosine_distance::<H>,
+    fn_inner_product::<H>,
+    fn_negative_inner_product::<H>,
+    fn_l1_distance::<H>,
+    fn_vector_dim::<H>,
+    fn_vector_norm::<H>,
+    fn_l2_normalize::<H>,
+    fn_subvector::<H>,
+    fn_binary_quantize::<H>,
+  ];
+}
+
+const VEC_DYN_PTR_LI: [ScalarPluginFnPtr; VEC_FUNC_LI.len()] = [
+  |a, h| fn_l2_distance(a, h),
+  |a, h| fn_cosine_distance(a, h),
+  |a, h| fn_inner_product(a, h),
+  |a, h| fn_negative_inner_product(a, h),
+  |a, h| fn_l1_distance(a, h),
+  |a, h| fn_vector_dim(a, h),
+  |a, h| fn_vector_norm(a, h),
+  |a, h| fn_l2_normalize(a, h),
+  |a, h| fn_subvector(a, h),
+  |a, h| fn_binary_quantize(a, h),
 ];
 
 impl PgPlugin for PgVectorPlugin {
@@ -213,24 +230,25 @@ impl PgPlugin for PgVectorPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_ptr(&VEC_PTR_LI, func_idx)
+    scalar_dispatch_ptr(&VEC_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(VEC_FUNC_LI, &VEC_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_table(VEC_FUNC_LI, &VecTable::<H>::PTR_LI, name, arg_li, host)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -388,35 +406,47 @@ fn metric(
     .map_err(tuple_err)
 }
 
-fn fn_l2_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_l2_distance<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   metric(arg_li, "l2_distance", |a, b| a.l2_distance(b))
 }
 
-fn fn_cosine_distance(
+fn fn_cosine_distance<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   metric(arg_li, "cosine_distance", |a, b| a.cosine_distance(b))
 }
 
-fn fn_inner_product(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_inner_product<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   metric(arg_li, "inner_product", |a, b| a.inner_product(b))
 }
 
-fn fn_negative_inner_product(
+fn fn_negative_inner_product<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   metric(arg_li, "vector_negative_inner_product", |a, b| {
     a.negative_inner_product(b)
   })
 }
 
-fn fn_l1_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_l1_distance<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   metric(arg_li, "l1_distance", |a, b| a.l1_distance(b))
 }
 
-fn fn_vector_dim(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_vector_dim<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("vector_dims", arg_li.len()));
   };
@@ -426,7 +456,10 @@ fn fn_vector_dim(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   Ok(OwnedDatum::Int4(dim))
 }
 
-fn fn_vector_norm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_vector_norm<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("vector_norm", arg_li.len()));
   };
@@ -436,7 +469,10 @@ fn fn_vector_norm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginRes
   ))
 }
 
-fn fn_l2_normalize(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_l2_normalize<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("l2_normalize", arg_li.len()));
   };
@@ -472,7 +508,10 @@ fn int_arg(datum: &Datum<'_>, label: &str) -> PluginResult<i32> {
   }
 }
 
-fn fn_subvector(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_subvector<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value, start_datum, count_datum] = arg_li else {
     return Err(arity_err("subvector", arg_li.len()));
   };
@@ -499,9 +538,9 @@ fn fn_subvector(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   Ok(OwnedDatum::Vector(value[from..to].to_vec().into()))
 }
 
-fn fn_binary_quantize(
+fn fn_binary_quantize<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("binary_quantize", arg_li.len()));

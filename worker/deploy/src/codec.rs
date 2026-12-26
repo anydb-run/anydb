@@ -1,36 +1,43 @@
 //! Explicit chunk payload encoding with a 10 percent text compression threshold.
 
-use anydb_spi_worker::WorkerChunkKind;
 use crc32c_simd::crc32c;
-use tier_codec::{TierProfile, pack_crc_frame, unpack_crc_frame};
+use tier_codec::{
+  CODEC_TAG_MASK, CodecKind, DefaultCodecPolicy, MIN_COMPRESS_INPUT_BYTES, TierProfile,
+  pack_crc_frame, unpack_crc_frame,
+};
 
-use crate::manifest::{DeployErr, DeployResult, ENCODING_IDENTITY, ENCODING_LZ4, is_text_chunk};
+use crate::manifest::{ChunkEncoding, ChunkKind, DeployErr, DeployResult, is_text_chunk};
 
 const MAX_CHUNK_RAW_BYTES: usize = u32::MAX as usize;
+const CHUNK_SAVING_BPS: u16 = 1_000;
 
 /// Encodes one chunk payload, storing text verbatim unless compression saves at least 10 percent.
-pub fn encode_chunk(data: &[u8], kind: WorkerChunkKind) -> DeployResult<(Vec<u8>, String)> {
-  if !is_text_chunk(kind) || data.is_empty() {
-    return Ok((data.to_vec(), String::from(ENCODING_IDENTITY)));
+pub fn encode_chunk(
+  data: &[u8],
+  kind: impl Into<ChunkKind>,
+) -> DeployResult<(Vec<u8>, ChunkEncoding)> {
+  if !is_text_chunk(kind) || data.len() < MIN_COMPRESS_INPUT_BYTES {
+    return Ok((data.to_vec(), ChunkEncoding::Identity));
   }
-  let frame = pack_crc_frame(&[], TierProfile::Hot, data, MAX_CHUNK_RAW_BYTES, crc32c)
+  let policy = DefaultCodecPolicy {
+    max_frame_raw_bytes: MAX_CHUNK_RAW_BYTES,
+    min_saving_bps: CHUNK_SAVING_BPS,
+    ..DefaultCodecPolicy::new()
+  };
+  let frame = pack_crc_frame(&[], TierProfile::Hot, data, &policy, crc32c)
     .map_err(|err| DeployErr::Codec(format!("lz4 encode failed: {err}").into()))?;
-  let saving_enough = frame.len().saturating_mul(100) <= data.len().saturating_mul(90);
-  if saving_enough {
-    Ok((frame, String::from(ENCODING_LZ4)))
+  if (frame[0] & CODEC_TAG_MASK) == CodecKind::Raw.tag() {
+    Ok((data.to_vec(), ChunkEncoding::Identity))
   } else {
-    Ok((data.to_vec(), String::from(ENCODING_IDENTITY)))
+    Ok((frame, ChunkEncoding::Lz4))
   }
 }
 
-/// Decodes one stored chunk payload according to its explicit encoding marker.
-pub fn decode_chunk(raw: &[u8], encoding: &str) -> DeployResult<Vec<u8>> {
+/// Decodes one stored chunk payload according to its explicit single-byte encoding marker.
+pub fn decode_chunk(raw: &[u8], encoding: ChunkEncoding) -> DeployResult<Vec<u8>> {
   match encoding {
-    "" | ENCODING_IDENTITY => Ok(raw.to_vec()),
-    ENCODING_LZ4 => unpack_crc_frame(&[], raw, MAX_CHUNK_RAW_BYTES, crc32c)
+    ChunkEncoding::Identity => Ok(raw.to_vec()),
+    ChunkEncoding::Lz4 => unpack_crc_frame(&[], raw, MAX_CHUNK_RAW_BYTES, crc32c)
       .map_err(|err| DeployErr::Codec(format!("lz4 decode failed: {err}").into())),
-    other => Err(DeployErr::ChunkMismatch(
-      format!("unsupported chunk encoding `{other}`").into(),
-    )),
   }
 }

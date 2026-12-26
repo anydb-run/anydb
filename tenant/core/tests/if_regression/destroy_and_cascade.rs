@@ -10,8 +10,8 @@ use anydb_rel_sys::{ResourceRow, ResourceRowKey, TenantRetireTaskRow, TenantRow}
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_rel::RelRow;
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error as SpiError, ProvisionReq,
-  ProvisionRes, Result as SpiResult, RetireReq, TenantDestroySpi, sys_table_id,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
+  RetireReq, TenantDestroySpi, TenantErr, TenantResult, sys_table_id,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, RESOURCE_RETIRING, ResourceArgs, TenantPlane};
@@ -138,7 +138,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       )
       .await
       .expect_err("cleanup retire failure must be observable");
-    assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+    assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
     assert_eq!(adapter.retire_calls(), 1);
     assert_eq!(adapter.resource_cnt(), 3);
 
@@ -185,7 +185,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       )
       .await
       .expect_err("quota held until retire finishes");
-    assert!(matches!(blocked, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(blocked, Error::Spi(TenantErr::QuotaExceeded)));
 
     // Two recovery rounds: round 1 cleans engine instance and refunds 1 quota; round 2 is a no-op.
     assert_eq!(
@@ -227,7 +227,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       )
       .await
       .expect_err("4th must exceed quota");
-    assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(over, Error::Spi(TenantErr::QuotaExceeded)));
   });
 }
 
@@ -282,15 +282,15 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
 
     assert!(matches!(
       plane.finish_tenant_destroy(a, tok_b, None).await,
-      Err(SpiError::Conflict)
+      Err(TenantErr::Conflict)
     ));
     assert!(matches!(
       plane.finish_tenant_destroy(c, 0, None).await,
-      Err(SpiError::InvalidArgument(_))
+      Err(TenantErr::InvalidArgument(_))
     ));
     assert!(matches!(
       plane.finish_tenant_destroy(c, 999_999, None).await,
-      Err(SpiError::Conflict)
+      Err(TenantErr::Conflict)
     ));
     assert_eq!(
       snapshot_rows(&kv),
@@ -305,7 +305,7 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
     let after_reprep = snapshot_rows(&kv);
     assert!(matches!(
       plane.finish_tenant_destroy(a, tok_a1, None).await,
-      Err(SpiError::Conflict)
+      Err(TenantErr::Conflict)
     ));
     assert_eq!(
       snapshot_rows(&kv),
@@ -321,7 +321,7 @@ fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged()
       .finish_tenant_destroy(a, tok_a2, None)
       .await
       .expect_err("delete_retire_task error must be observable");
-    assert!(matches!(del_err, SpiError::Backend(_)));
+    assert!(matches!(del_err, TenantErr::Backend(_)));
     let remaining_tasks: Vec<_> = snapshot_rows(&kv)
       .into_iter()
       .filter_map(|(k, v)| {
@@ -377,23 +377,23 @@ impl EngineAdapterSpi for RecordingPgAdapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     <HookEngineAdapter as EngineAdapterSpi>::validate_resource_name(name)
   }
 
-  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(raw: &[u8]) -> TenantResult<Vec<u8>> {
     Ok(raw.to_vec())
   }
 
-  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, raw: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, raw.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     self.inner.provision(req).await
   }
 
-  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, req: &RetireReq) -> TenantResult<()> {
     self.inner.retire(req).await
   }
 }
@@ -464,7 +464,7 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
       .drain_retire_with_hub(&hub)
       .await
       .expect_err("second engine retire failure must abort step and keep task");
-    assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+    assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
 
     // While incomplete: pending/retiring resource is still locatable, task remains, shortcut without hub is rejected.
     let pending = plane
@@ -484,7 +484,7 @@ fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
     );
     assert!(matches!(
       plane.retire_step().await,
-      Err(Error::Spi(SpiError::EngineNotRegistered))
+      Err(Error::Spi(TenantErr::EngineNotRegistered))
     ));
 
     // Restart: new TenantPlane drives remaining retirement to completion.

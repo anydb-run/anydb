@@ -48,7 +48,6 @@ fn colocated_table_meta() -> TableMeta {
     version: SchemaVer::new(1),
     handle: HandleLayout::IntPk(ColId::new(1)),
     shard_by: vec![ColId::new(1)],
-    colocation_group: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "tenant_id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "email", SqlType::Text),

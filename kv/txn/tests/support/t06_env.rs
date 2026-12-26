@@ -19,7 +19,8 @@ use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcSource, KvStore, ShardFence};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
@@ -106,6 +107,24 @@ impl PauseWalObj {
   }
 }
 
+impl ObjStreamStore for PauseWalObj {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
 impl ObjStore for PauseWalObj {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if key.as_str().contains("/wal/") {
@@ -150,11 +169,8 @@ impl ObjStore for PauseWalObj {
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.inner.head(key).await
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
@@ -164,7 +180,7 @@ impl ObjStore for PauseWalObj {
   }
 }
 
-pub async fn open_store<O: ObjStore + Clone + 'static>(
+pub async fn open_store<O: ObjStore + ObjStreamStore + Clone + 'static>(
   dir: &Path,
   shard_cnt: u64,
   epoch: u64,
@@ -188,7 +204,7 @@ pub async fn open_store<O: ObjStore + Clone + 'static>(
   LsmKvStore::new(clock, shard_li, epoch).unwrap()
 }
 
-pub fn collect_fences<O: ObjStore, W: hlc_clock::WallClock>(
+pub fn collect_fences<O: ObjStore + ObjStreamStore, W: hlc_clock::WallClock>(
   store: &LsmKvStore<O, W, hio::PlatDriver>,
   shard_cnt: usize,
 ) -> Vec<ShardFence> {

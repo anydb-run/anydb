@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anydb_rel_sys::{
   CRON_JOB_SCHEMA, CRON_RUN_FAILED, CRON_RUN_ORPHANED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA,
   CRON_RUN_SUCCEEDED, CronDbCmdPayload, CronJobRow, CronRunRow, CronWireAction,
-  CronWorkerFnPayload, schema_to_table_meta,
+  CronWorkerFnPayload,
 };
 use anydb_spi_cron::{
   CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
@@ -19,9 +19,9 @@ use anydb_store::KvRelEngine;
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
   rel.register_static_table(&CRON_JOB_SCHEMA);
-  rel.register_table(schema_to_table_meta(&CRON_JOB_SCHEMA));
+  rel.register_table(CRON_JOB_SCHEMA.to_table_meta());
   rel.register_static_table(&CRON_RUN_SCHEMA);
-  rel.register_table(schema_to_table_meta(&CRON_RUN_SCHEMA));
+  rel.register_table(CRON_RUN_SCHEMA.to_table_meta());
   rel
 }
 
@@ -177,7 +177,11 @@ pub(crate) fn is_lease_conflict(err: &RelErr) -> bool {
 
 /// Validates a `CronJobRow` before a `ControlledDirect` DML mutation inside `RelTxn`.
 pub fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
-  let _ = validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;
+  let job_id =
+    JobId::new(row.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
+  let tenant_id = TenantId::new(row.tenant_id)
+    .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
+  validate_cron_job_spec(job_id, tenant_id, &row.name, &row.expr)?;
   row_to_job(row.clone())
 }
 

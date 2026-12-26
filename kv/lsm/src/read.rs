@@ -20,7 +20,8 @@ use hio_exec::try_now_ns;
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::{ObjBlockLoader, map_obj_err, sst_obj_key},
+  keys::{ObjBlockLoader, SstReadSession, map_obj_err, sst_obj_key},
+  retrying_obj::RetryingObj,
 };
 
 pub(crate) struct BlockReq {
@@ -67,6 +68,7 @@ pub(crate) fn decode_index_slice<B: Deref<Target = [u8]>>(
 struct TailFooterLoader<'a, O, C> {
   obj: &'a O,
   obj_key: &'a ObjKey,
+  session: Option<&'a SstReadSession<'a, O>>,
   shard: ShardId,
   meta: &'a SstMeta,
   footer_off: u64,
@@ -141,17 +143,14 @@ impl<O: ObjStore, C: BlockCache> BlockLoader for TailFooterLoader<'_, O, C> {
       *self.raw_err.borrow_mut() = Some(err);
       CacheErr::InvalidKey
     })?;
-    let tail_bytes = match self
-      .obj
-      .range_read(
-        self.obj_key,
-        RangeSpec {
-          off: tail_off,
-          len: tail_len,
-        },
-      )
-      .await
-    {
+    let tail_range = RangeSpec {
+      off: tail_off,
+      len: tail_len,
+    };
+    let tail_bytes = match match self.session {
+      Some(sess) => sess.range_read(tail_range).await,
+      None => self.obj.range_read(self.obj_key, tail_range).await,
+    } {
       Ok(bytes) => bytes,
       Err(obj_err) => {
         let err = map_obj_err(obj_err);
@@ -229,14 +228,14 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     key: &[u8],
   ) -> LsmResult<Option<Option<Vec<u8>>>> {
     let obj_key = sst_obj_key(self.inner.cfg.shard_id, meta)?;
-    let footer = self.fetch_footer(&obj_key, meta).await?;
+    let sess = SstReadSession::new(&self.inner.obj, &obj_key);
+    let footer = self.fetch_footer_inner(&obj_key, meta, Some(&sess)).await?;
     let filter_raw = self
-      .fetch_block(
+      .fetch_block_in_session(
         &obj_key,
         meta.sst_id,
-        footer.filter_off,
-        footer.filter_len,
-        BlockKind::Filter,
+        (footer.filter_off, footer.filter_len, BlockKind::Filter),
+        Some(&sess),
       )
       .await?;
     let filter = decode_filter_slice(&filter_raw)?;
@@ -245,30 +244,31 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
 
     let index_raw = self
-      .fetch_block(
+      .fetch_block_in_session(
         &obj_key,
         meta.sst_id,
-        footer.index_off,
-        footer.index_len,
-        BlockKind::Index,
+        (footer.index_off, footer.index_len, BlockKind::Index),
+        Some(&sess),
       )
       .await?;
+    let domain = self.inner.cfg.filter_key_domain;
     let top_index = decode_index_slice(&index_raw)?;
-    let Some(mut handle) = top_index.find_handle(key)? else {
+    let Some(mut handle) = top_index.find_handle_with_cmp(key, |a, b| domain.cmp_keys(a, b))?
+    else {
       return Ok(None);
     };
     if top_index.is_partitioned() {
       let part_raw = self
-        .fetch_block(
+        .fetch_block_in_session(
           &obj_key,
           meta.sst_id,
-          handle.off,
-          handle.len,
-          BlockKind::Index,
+          (handle.off, handle.len, BlockKind::Index),
+          Some(&sess),
         )
         .await?;
       let part_index = decode_index_slice(&part_raw)?;
-      let Some(leaf_handle) = part_index.find_handle(key)? else {
+      let Some(leaf_handle) = part_index.find_handle_with_cmp(key, |a, b| domain.cmp_keys(a, b))?
+      else {
         return Ok(None);
       };
       handle = leaf_handle;
@@ -276,12 +276,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let t0 = try_now_ns().unwrap_or(0);
     let block_raw = self
-      .fetch_block(
+      .fetch_block_in_session(
         &obj_key,
         meta.sst_id,
-        handle.off,
-        handle.len,
-        BlockKind::Data,
+        (handle.off, handle.len, BlockKind::Data),
+        Some(&sess),
       )
       .await?;
     let codec = peek_block_codec(&block_raw).ok();
@@ -298,7 +297,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         ts.hot_read.record(len, elapsed_ns);
       }
     }
-    match block.get(key)? {
+    match block.get_with_cmp(key, |a, b| domain.cmp_keys(a, b))? {
       Some((EntryKind::Put, val)) => Ok(Some(Some(val))),
       Some((EntryKind::Delete, _)) => Ok(Some(None)),
       None => Ok(None),
@@ -310,6 +309,15 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     &self,
     obj_key: &ObjKey,
     meta: &SstMeta,
+  ) -> LsmResult<SstFooter> {
+    self.fetch_footer_inner(obj_key, meta, None).await
+  }
+
+  async fn fetch_footer_inner(
+    &self,
+    obj_key: &ObjKey,
+    meta: &SstMeta,
+    session: Option<&SstReadSession<'_, RetryingObj<O>>>,
   ) -> LsmResult<SstFooter> {
     if meta.size_byte < FOOTER_LEN as u64 {
       return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
@@ -326,6 +334,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let loader = TailFooterLoader {
       obj: &self.inner.obj,
       obj_key,
+      session,
       shard,
       meta,
       footer_off,
@@ -351,7 +360,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let footer = SstFooter::decode(&block)?;
     if !loader.loaded.get() {
       self
-        .coalesce_evicted_tail_meta(obj_key, shard, meta, footer_off, &footer)
+        .coalesce_evicted_tail_meta(obj_key, shard, meta, (footer_off, &footer), session)
         .await?;
     }
     Ok(footer)
@@ -362,9 +371,10 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     obj_key: &ObjKey,
     shard: ShardId,
     meta: &SstMeta,
-    footer_off: u64,
-    footer: &SstFooter,
+    footer: (u64, &SstFooter),
+    session: Option<&SstReadSession<'_, RetryingObj<O>>>,
   ) -> LsmResult<()> {
+    let (footer_off, footer) = footer;
     let tail_off = meta
       .size_byte
       .saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
@@ -421,6 +431,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let tail_loader = TailFooterLoader {
       obj: &self.inner.obj,
       obj_key,
+      session,
       shard,
       meta,
       footer_off,
@@ -443,20 +454,20 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     Ok(())
   }
 
-  pub(crate) async fn fetch_block(
+  async fn fetch_block_in_session(
     &self,
     obj_key: &ObjKey,
     sst_id: u64,
-    block_off: u64,
-    block_len: u32,
-    kind: BlockKind,
+    loc: (u64, u32, BlockKind),
+    session: Option<&SstReadSession<'_, RetryingObj<O>>>,
   ) -> LsmResult<BlockSlice<C::Block>> {
+    let (block_off, block_len, kind) = loc;
     let hint = match kind {
       BlockKind::Data => CacheHint::Normal,
       BlockKind::Index | BlockKind::Filter | BlockKind::Meta => CacheHint::MetaHigh,
     };
     self
-      .fetch_block_with_hint(
+      .fetch_block_with_hint_session(
         obj_key,
         BlockReq {
           sst_id,
@@ -465,6 +476,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           kind,
         },
         hint,
+        session,
       )
       .await
   }
@@ -475,22 +487,31 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     req: BlockReq,
     hint: CacheHint,
   ) -> LsmResult<BlockSlice<C::Block>> {
+    self
+      .fetch_block_with_hint_session(obj_key, req, hint, None)
+      .await
+  }
+
+  async fn fetch_block_with_hint_session(
+    &self,
+    obj_key: &ObjKey,
+    req: BlockReq,
+    hint: CacheHint,
+    session: Option<&SstReadSession<'_, RetryingObj<O>>>,
+  ) -> LsmResult<BlockSlice<C::Block>> {
     if req.len == 0 {
       return Err(LsmErr::Obj(Box::from("empty SST block fetch")));
     }
     if req.len > MAX_BLOCK_BYTE {
-      let bytes = self
-        .inner
-        .obj
-        .range_read(
-          obj_key,
-          RangeSpec {
-            off: req.off,
-            len: req.len,
-          },
-        )
-        .await
-        .map_err(map_obj_err)?;
+      let range = RangeSpec {
+        off: req.off,
+        len: req.len,
+      };
+      let bytes = match session {
+        Some(sess) => sess.range_read(range).await,
+        None => self.inner.obj.range_read(obj_key, range).await,
+      }
+      .map_err(map_obj_err)?;
       if bytes.len() != req.len as usize {
         return Err(LsmErr::Obj(Box::from("short SST bypass block read")));
       }
@@ -503,7 +524,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       block_len: req.len,
       kind: req.kind,
     };
-    let loader = ObjBlockLoader::new(&self.inner.obj, obj_key);
+    let loader = ObjBlockLoader::with_session(&self.inner.obj, obj_key, session);
     self
       .inner
       .cache

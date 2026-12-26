@@ -22,7 +22,8 @@ use anydb_kv_lsm::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -157,12 +158,8 @@ impl ObjStore for FaultObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -171,6 +168,47 @@ impl ObjStore for FaultObjStore {
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
+  }
+}
+
+impl ObjStreamStore for FaultObjStore {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    let key = init.key.clone();
+    if let Some(target) = classify_key(&key) {
+      if let Some(fault) = self.take_fault(target) {
+        match fault {
+          FaultMode::Fail => {
+            return Err(ObjErr::Backend(Box::from("injected put failure")));
+          }
+          FaultMode::Pending => {
+            PendingOnce.await;
+            return Err(ObjErr::Cancelled);
+          }
+          FaultMode::CommitThenPending => {
+            let _ = self.inner.put_stream(init, next_chunk).await?;
+            self.record_put(target, &key);
+            PendingOnce.await;
+            return Err(ObjErr::Cancelled);
+          }
+        }
+      }
+      let meta = self.inner.put_stream(init, next_chunk).await?;
+      self.record_put(target, &key);
+      return Ok(meta);
+    }
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
   }
 }
 
@@ -384,10 +422,10 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
 
   // Concurrent remote manifest change triggers ManifestConflict.
   assert_eq!(e1.put(b"m2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
-  let e_key = ObjKey::parse("shard/4/manifest.edit/00000000000000000002").unwrap();
+  let e_key = ObjKey::parse("shard/4/manifest.edit/00000000000000000003").unwrap();
   let conflicting_edit = encode_version_edit(&VersionEdit {
     shard_id: 4,
-    edit_seq: 2,
+    edit_seq: 3,
     epoch: 1,
     next_sst_id: 99,
     wal_flushed_seq: 0,
@@ -484,7 +522,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
     .await
     .unwrap();
   let gap_key = ObjKey::parse(&wal_key_str(5, 20)).unwrap();
-  obj.delete(&gap_key).await.unwrap();
+  obj.delete(&gap_key, DeleteCond::any()).await.unwrap();
   let (dir3, disk3) = temp_disk_cache("rep3").await;
   let cache3 = HybridCache::new(512 * 1024, disk3, obj.clone());
   let gap_err = LsmEngine::open(LsmCfg::new(5, Epoch(3)), obj, cache3)

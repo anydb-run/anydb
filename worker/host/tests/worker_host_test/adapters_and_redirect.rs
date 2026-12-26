@@ -2,9 +2,7 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
-use anydb_rel_sys::{
-  TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey, schema_to_table_meta,
-};
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{PutCond, RangeSpec};
 use anydb_spi_rel::{RelStaticTable, RelTxn};
@@ -182,7 +180,7 @@ async fn obj_db_and_error_sink_adapters() {
 
   let rel = KvRelEngine::new(kv.clone());
   rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
   let rtxn = rel
     .begin(
       t7,

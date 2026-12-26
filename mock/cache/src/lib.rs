@@ -1,7 +1,7 @@
 //! Deterministic fault-injecting hybrid block cache double for single-core tests.
 //!
 //! Models a unidirectional memory -> disk block cache using `hio_buf::AlignedBuf`,
-//! `crc32fast` checksums, `ihash::HashMap`, and `hio_ctrl::SingleFlight` miss
+//! `crc32c_simd` checksums, `ihash::HashMap`, and `hio_ctrl::SingleFlight` miss
 //! coalescing.
 
 #![forbid(unsafe_code)]
@@ -15,7 +15,7 @@ use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult, CacheStat,
 };
 use anydb_spi_type::ShardId;
-use crc32fast::hash as crc32;
+use crc32c_simd::crc32c;
 use hio_buf::AlignedBuf;
 use hio_ctrl::SingleFlight;
 use ihash::{HashMap, HashMapExt};
@@ -110,7 +110,7 @@ struct StoredBlock {
 
 impl StoredBlock {
   fn from_rc(buf: Rc<AlignedBuf>, byte_len: u32) -> Self {
-    let checksum = crc32(buf.as_slice());
+    let checksum = crc32c(buf.as_slice());
     Self {
       buf,
       checksum,
@@ -119,7 +119,7 @@ impl StoredBlock {
   }
 
   fn verify(&self) -> bool {
-    crc32(self.buf.as_slice()) == self.checksum
+    crc32c(self.buf.as_slice()) == self.checksum
   }
 }
 

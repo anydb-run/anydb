@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
   error::{Error, Result, commit_ddl_txn_mutations},
-  gc::{SafePointPlane, SafePointSet},
+  gc::{SafePointPlane, kv_gc_bound},
 };
 
 /// Seconds a flashback barrier pins the GC safe point below its target.
@@ -45,7 +45,6 @@ const FLASHBACK_TABLE_LOCK_HOLDER: u64 = 0;
 struct SharedFlashbackBarrier<'a, B: KvStore, P: SafePointPlane> {
   data_backend: &'a B,
   sys_backend: &'a B,
-  kv_mirror: SafePointSet,
   safe_point: &'a P,
   keyspace_id: u32,
   data_reg: SafePointRegistration,
@@ -65,7 +64,6 @@ impl<B: KvStore, P: SafePointPlane> SharedFlashbackBarrier<'_, B, P> {
       return Ok(());
     }
     arm_kv_slot(
-      &self.kv_mirror,
       self.data_backend,
       self.safe_point,
       (self.keyspace_id, self.data_reg.service_id()),
@@ -75,7 +73,6 @@ impl<B: KvStore, P: SafePointPlane> SharedFlashbackBarrier<'_, B, P> {
     .await?;
     if let Some((sys_ks, sys_reg)) = &self.sys {
       arm_kv_slot(
-        &self.kv_mirror,
         self.sys_backend,
         self.safe_point,
         (*sys_ks, sys_reg.service_id()),
@@ -91,7 +88,6 @@ impl<B: KvStore, P: SafePointPlane> SharedFlashbackBarrier<'_, B, P> {
   /// Releases all armed KV and local barriers and returns the first error if any fails.
   async fn release(mut self) -> Result<()> {
     let (data_kv_res, data_local_res) = release_kv_slot(
-      &self.kv_mirror,
       self.data_backend,
       self.safe_point,
       self.keyspace_id,
@@ -103,7 +99,6 @@ impl<B: KvStore, P: SafePointPlane> SharedFlashbackBarrier<'_, B, P> {
     let (sys_kv_res, sys_local_res) = match &self.sys {
       Some((sys_ks, sys_reg)) => {
         let (kv_res, local_res) = release_kv_slot(
-          &self.kv_mirror,
           self.sys_backend,
           self.safe_point,
           *sys_ks,
@@ -218,13 +213,12 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     let keyspace_id = self.keyspace().id().get();
     let sys_keyspace_id = self.sys_keyspace().id().get();
-    let kv_mirror = SafePointSet::new();
     for (ks, ks_backend) in [
       (keyspace_id, self.backend()),
       (sys_keyspace_id, self.sys_backend()),
     ] {
       let local_bound = safe_point.gc_bound(ks)?;
-      let kv_bound = kv_mirror.kv_gc_bound(ks_backend, ks, budget).await?;
+      let kv_bound = kv_gc_bound(ks_backend, ks, budget).await?;
       if target_ts < local_bound.min() || target_ts < kv_bound.min() {
         return Err(Error::FlashbackRejected(
           "target timestamp is below the GC safe point",
@@ -236,7 +230,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let nonce = self.next_task_id(current_ts, budget).await?;
     let data_reg = SafePointRegistration::new(self.keyspace(), KeyspaceSlot::Sys, 0, nonce);
     arm_kv_slot(
-      &kv_mirror,
       self.backend(),
       safe_point,
       (keyspace_id, data_reg.service_id()),
@@ -252,7 +245,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     });
     if let Some((sys_ks, sys_reg)) = &sys
       && let Err(err) = arm_kv_slot(
-        &kv_mirror,
         self.sys_backend(),
         safe_point,
         (*sys_ks, sys_reg.service_id()),
@@ -262,7 +254,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .await
     {
       let (kv_rel, local_rel) = release_kv_slot(
-        &kv_mirror,
         self.backend(),
         safe_point,
         keyspace_id,
@@ -277,7 +268,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = SharedFlashbackBarrier {
       data_backend: self.backend(),
       sys_backend: self.sys_backend(),
-      kv_mirror,
       safe_point,
       keyspace_id,
       data_reg,
@@ -295,10 +285,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       (sys_keyspace_id, self.sys_backend()),
     ] {
       let protected = safe_point.gc_bound(ks)?;
-      let kv_protected = barrier
-        .kv_mirror
-        .kv_gc_bound(ks_backend, ks, budget)
-        .await?;
+      let kv_protected = kv_gc_bound(ks_backend, ks, budget).await?;
       if protected.txn_safe_point > target_ts
         || protected.min() > target_ts
         || kv_protected.txn_safe_point > target_ts

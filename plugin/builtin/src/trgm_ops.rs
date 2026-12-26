@@ -174,7 +174,8 @@ fn trigram_word_similarity(
   }
 
   let doc_cap = (document.len() / 2).saturating_add(4).min(4096);
-  let mut id_map: HashMap<Trgm, u32> = HashMap::with_capacity(query_cnt.saturating_add(doc_cap / 2));
+  let mut id_map: HashMap<Trgm, u32> =
+    HashMap::with_capacity(query_cnt.saturating_add(doc_cap / 2));
   for (id, &trgm) in query_trgm_li.iter().enumerate() {
     id_map.insert(trgm, id as u32);
   }
@@ -470,7 +471,10 @@ fn trigram_word_similarity(
   best
 }
 
-fn fn_show_trgm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_show_trgm<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let value = text_one(arg_li, "show_trgm")?;
   let trgm_li = unique_trgm_li(value);
   let mut builder =
@@ -493,7 +497,10 @@ fn fn_show_trgm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   Ok(OwnedDatum::Array(array))
 }
 
-fn fn_show_limit(_arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_show_limit<H: PluginHost + ?Sized>(
+  _arg_li: &[Datum<'_>],
+  host: &mut H,
+) -> PluginResult<OwnedDatum> {
   eval_show_limit_thresh(&[], read_thresh(host, GUC_SIM_THRESH, DEFAULT_SIM_THRESH)?)
 }
 
@@ -504,7 +511,10 @@ fn invalid_set_limit_err() -> PluginErr {
   )
 }
 
-fn fn_set_limit(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_set_limit<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("set_limit", arg_li.len()));
   };

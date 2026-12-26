@@ -48,11 +48,11 @@ impl ReadCounter {
 }
 
 fn is_index_key(key: &[u8]) -> bool {
-  key.windows(2).any(|win| win == b"_i")
+  key.first() == Some(&b't') && key.get(9) == Some(&b'i')
 }
 
 fn is_base_key(key: &[u8]) -> bool {
-  key.windows(2).any(|win| win == b"_r") && !is_index_key(key)
+  key.first() == Some(&b't') && key.get(9) == Some(&b'r')
 }
 
 pub(super) struct CountingTxn {

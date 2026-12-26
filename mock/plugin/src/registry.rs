@@ -105,8 +105,7 @@ impl MockPluginRegistry {
   }
 
   fn resolve_func_ref(&self, name: &str, arg_cnt: usize) -> Option<&PluginFuncDef> {
-    let key = norm_key(name);
-    let cand_li = self.func_map.get(key.as_ref())?;
+    let cand_li = lookup_ci(&self.func_map, name)?;
     let mut variadic: Option<&PluginFuncDef> = None;
     for def in cand_li {
       if !def.variadic && def.arg_ty_li.len() == arg_cnt {
@@ -117,6 +116,32 @@ impl MockPluginRegistry {
       }
     }
     variadic
+  }
+
+  fn resolve_func_typed_ref(&self, name: &str, arg_ty_li: &[SqlType]) -> Option<&PluginFuncDef> {
+    let cand_li = lookup_ci(&self.func_map, name)?;
+    let mut variadic: Option<&PluginFuncDef> = None;
+    for def in cand_li {
+      if !def.variadic && def.arg_ty_li.as_ref() == arg_ty_li {
+        return Some(def);
+      }
+      if variadic.is_none() && Self::match_typed_variadic(def, arg_ty_li) {
+        variadic = Some(def);
+      }
+    }
+    variadic
+  }
+
+  fn resolve_op_ref(
+    &self,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+  ) -> Option<&PluginOpDef> {
+    self
+      .op_li
+      .iter()
+      .find(|op| op.symbol.as_ref() == symbol && op.left_ty == left_ty && op.right_ty == right_ty)
   }
 
   fn match_typed_variadic(def: &PluginFuncDef, arg_ty_li: &[SqlType]) -> bool {
@@ -141,8 +166,7 @@ impl MockPluginRegistry {
 
 impl PluginCatalogView for MockPluginRegistry {
   fn manifest(&self, name: &str) -> Option<PluginManifest> {
-    let key = norm_key(name);
-    self.manifest_map.get(key.as_ref()).cloned()
+    lookup_ci(&self.manifest_map, name).cloned()
   }
 
   fn resolve_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
@@ -156,18 +180,7 @@ impl PluginCatalogView for MockPluginRegistry {
   }
 
   fn resolve_func_typed(&self, name: &str, arg_ty_li: &[SqlType]) -> Option<PluginFuncDef> {
-    let key = norm_key(name);
-    let cand_li = self.func_map.get(key.as_ref())?;
-    let mut variadic: Option<&PluginFuncDef> = None;
-    for def in cand_li {
-      if !def.variadic && def.arg_ty_li.as_ref() == arg_ty_li {
-        return Some(def.clone());
-      }
-      if variadic.is_none() && Self::match_typed_variadic(def, arg_ty_li) {
-        variadic = Some(def);
-      }
-    }
-    variadic.cloned()
+    self.resolve_func_typed_ref(name, arg_ty_li).cloned()
   }
 
   fn resolve_op(
@@ -176,21 +189,55 @@ impl PluginCatalogView for MockPluginRegistry {
     left_ty: Option<SqlType>,
     right_ty: SqlType,
   ) -> Option<PluginOpDef> {
-    self
-      .op_li
-      .iter()
-      .find(|op| op.symbol.as_ref() == symbol && op.left_ty == left_ty && op.right_ty == right_ty)
-      .cloned()
+    self.resolve_op_ref(symbol, left_ty, right_ty).cloned()
   }
 
   fn resolve_type(&self, name: &str) -> Option<PluginTypeDef> {
-    let key = norm_key(name);
-    self.type_map.get(key.as_ref()).cloned()
+    lookup_ci(&self.type_map, name).cloned()
   }
 
   fn get_guc(&self, name: &str) -> Option<Box<str>> {
-    let key = norm_key(name);
-    self.guc_map.get(key.as_ref()).cloned()
+    lookup_ci(&self.guc_map, name).cloned()
+  }
+
+  fn with_manifest<R>(&self, name: &str, f: impl FnOnce(&PluginManifest) -> R) -> Option<R> {
+    lookup_ci(&self.manifest_map, name).map(f)
+  }
+
+  fn with_func<R>(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    f: impl FnOnce(&PluginFuncDef) -> R,
+  ) -> Option<R> {
+    self.resolve_func_ref(name, arg_cnt).map(f)
+  }
+
+  fn with_func_typed<R>(
+    &self,
+    name: &str,
+    arg_ty_li: &[SqlType],
+    f: impl FnOnce(&PluginFuncDef) -> R,
+  ) -> Option<R> {
+    self.resolve_func_typed_ref(name, arg_ty_li).map(f)
+  }
+
+  fn with_op<R>(
+    &self,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+    f: impl FnOnce(&PluginOpDef) -> R,
+  ) -> Option<R> {
+    self.resolve_op_ref(symbol, left_ty, right_ty).map(f)
+  }
+
+  fn with_type<R>(&self, name: &str, f: impl FnOnce(&PluginTypeDef) -> R) -> Option<R> {
+    lookup_ci(&self.type_map, name).map(f)
+  }
+
+  fn with_guc<R>(&self, name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+    lookup_ci(&self.guc_map, name).map(|val| f(val.as_ref()))
   }
 }
 
@@ -201,6 +248,16 @@ impl PluginRegistryView for MockPluginRegistry {
 
   fn active_scope(&self) -> PluginScope {
     self.scope
+  }
+}
+
+#[inline]
+fn lookup_ci<'a, V>(map: &'a ihash::HashMap<Box<str>, V>, name: &str) -> Option<&'a V> {
+  if name.bytes().any(|b| b.is_ascii_uppercase()) {
+    let key = name.to_ascii_lowercase();
+    map.get(key.as_str())
+  } else {
+    map.get(name)
   }
 }
 

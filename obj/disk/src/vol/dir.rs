@@ -2,23 +2,26 @@
 
 use std::{
   cell::{Cell, RefCell},
+  fs::OpenOptions,
+  io::{Error as StdIoError, ErrorKind as StdErrorKind},
   path::{Path, PathBuf},
   rc::Rc,
 };
 
-use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{PinnedDirectFile, VolErr, VolKind, VolResult, VolStore};
 use hio::{
   ErrorKind, IoResult,
   fs::{File, create_dir_all, remove_file, sync_dir},
 };
-use hio_buf::{ALIGN_4K, AlignedBuf, io_align};
+use hio_buf::{AlignedBuf, io_align};
 
 pub use crate::vol::DirFlushStats;
 use crate::vol::{
   AlignedVolStore, CachedSeg, DirCacheMode, DirtyState, FdCache, SegReadScratchReq,
-  close_evicted_files, map_vol_io, open_seg_io_with_mode, read_file_aligned_exact,
-  read_seg_with_scratch, scan_max_seg_cap_async, seg_file_path, validate_aligned_buf,
-  validate_aligned_range, write_file_aligned_all, write_seg_with_scratch, zero_fill_discard_range,
+  close_evicted_files, discard_or_zero_seg, map_vol_io, open_seg_io_with_mode,
+  read_file_aligned_exact, read_seg_with_scratch, scan_max_seg_cap_async, seg_file_path,
+  validate_aligned_buf, validate_aligned_range, validate_dir_vol_open, write_file_aligned_all,
+  write_seg_with_scratch,
 };
 
 /// Default uniform segment size for `DirSegVol` (4 MiB).
@@ -73,38 +76,7 @@ impl DirSegVol {
     min_cap_bytes: u64,
     cache_mode: DirCacheMode,
   ) -> VolResult<Self> {
-    let align = if align == 0 || !align.is_power_of_two() {
-      ALIGN_4K as u32
-    } else {
-      align
-    };
-    let align_u64 = u64::from(align);
-    if seg_bytes == 0 || !seg_bytes.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset: seg_bytes,
-        align,
-      });
-    }
-    if min_cap_bytes < align_u64.saturating_mul(2) || !min_cap_bytes.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset: min_cap_bytes,
-        align,
-      });
-    }
-
-    let host_align = io_align();
-    let align_ok_for_direct =
-      (align as usize) >= host_align && (align as usize).is_multiple_of(host_align);
-    if cache_mode == DirCacheMode::StrictDirect && !align_ok_for_direct {
-      return Err(VolErr::Unaligned {
-        offset: align_u64,
-        align: host_align as u32,
-      });
-    }
-    let direct_io = matches!(
-      cache_mode,
-      DirCacheMode::StrictDirect | DirCacheMode::DirectPreferred
-    ) && align_ok_for_direct;
+    let (align, direct_io) = validate_dir_vol_open(align, seg_bytes, min_cap_bytes, cache_mode)?;
 
     let dir_path = dir.as_ref().to_path_buf();
     create_dir_all(&dir_path).await.map_err(map_vol_io)?;
@@ -736,23 +708,7 @@ impl VolStore for DirSegVol {
         Err(e) => return Err(map_vol_io(e)),
       };
       self.mark_seg_dirty(seg_idx);
-      let discard_res = file.discard_range(local_off, take).await;
-      match discard_res {
-        Ok(()) => {
-          file.close().await.map_err(map_vol_io)?;
-        }
-        Err(e) if e.kind() == ErrorKind::Unsupported => {
-          let req_align = (self.align as usize).max(io_align());
-          let z_res = zero_fill_discard_range(&file, local_off, take, req_align).await;
-          let close_res = file.close().await;
-          z_res?;
-          close_res.map_err(map_vol_io)?;
-        }
-        Err(e) => {
-          let _ = file.close().await;
-          return Err(map_vol_io(e));
-        }
-      }
+      discard_or_zero_seg(file, local_off, take, self.align).await?;
       self.mark_seg_dirty(seg_idx);
       done += take;
     }
@@ -777,22 +733,49 @@ impl VolStore for DirSegVol {
   fn vol_kind(&self) -> VolKind {
     VolKind::DirSeg
   }
+
+  async fn resolve_pinned_file_span(
+    &self,
+    offset: u64,
+    len: u64,
+  ) -> VolResult<Option<(PinnedDirectFile, u64)>> {
+    let Some((file, off)) = Self::resolve_pinned_file_span(self, offset, len).await? else {
+      return Ok(None);
+    };
+    let seg_path = seg_file_path(&self.dir, offset / self.seg_bytes);
+    let pinned = PinnedDirectFile::with_std_cloner(file, move |_| {
+      OpenOptions::new().read(true).open(&seg_path)
+    });
+    Ok(Some((pinned, off)))
+  }
 }
 
 impl DirSegVol {
-  /// Resolves a contiguous byte span `[offset, offset + len)` to a single segment file path
-  /// and byte offset within that file, returning `None` for empty or multi-segment spans.
-  #[must_use]
-  pub fn resolve_file_span(&self, offset: u64, len: u64) -> Option<(PathBuf, u64)> {
+  /// Resolves a contiguous byte span `[offset, offset + len)` to a pinned cached segment
+  /// [`Rc<File>`] handle and byte offset within that file, returning `Ok(None)` for empty or
+  /// multi-segment spans.
+  pub async fn resolve_pinned_file_span(
+    &self,
+    offset: u64,
+    len: u64,
+  ) -> VolResult<Option<(Rc<File>, u64)>> {
     if len == 0 {
-      return None;
+      return Ok(None);
     }
-    let end = offset.checked_add(len)?;
+    let Some(end) = offset.checked_add(len) else {
+      return Ok(None);
+    };
     let seg_idx = offset / self.seg_bytes;
     let end_seg_idx = (end - 1) / self.seg_bytes;
     if seg_idx != end_seg_idx {
-      return None;
+      return Ok(None);
     }
-    Some((seg_file_path(&self.dir, seg_idx), offset % self.seg_bytes))
+    let Some((file, _)) = self.acquire_seg_for_read(seg_idx).await? else {
+      return Err(VolErr::Io(Box::new(StdIoError::new(
+        StdErrorKind::NotFound,
+        format!("segment file {seg_idx} missing for pinned span"),
+      ))));
+    };
+    Ok(Some((file, offset % self.seg_bytes)))
   }
 }

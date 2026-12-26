@@ -4,7 +4,7 @@ use core::{cell::Cell, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-use anydb_spi_tenant::Result as TenantResult;
+use anydb_spi_tenant::TenantResult;
 use anydb_spi_type::DeadlineMs;
 use anydb_srv::server::{LeaseAuth, spawn_lease_renew_task};
 use hio::{mock::MockDriver, yield_now};
@@ -303,7 +303,7 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
 fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::{
       IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
     },
@@ -312,6 +312,9 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
     thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
   };
 
+  use anydb_base::admin_uds::{
+    UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+  };
   use anydb_cli::{
     cfg::SslMode,
     wire::{ClientCfg, PgClient},
@@ -389,29 +392,26 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
       }
       std_sleep(Duration::from_millis(25));
     }
-    let conn = stream.expect("connect storage admin UDS");
-    conn
-      .set_read_timeout(Some(Duration::from_secs(3)))
-      .expect("uds timeout");
-    let mut writer = conn.try_clone().expect("clone uds");
-    let mut reader = BufReader::new(conn);
-    let mut challenge_line = String::new();
-    reader
-      .read_line(&mut challenge_line)
-      .expect("read challenge");
-    let _challenge: AdminUdsChallenge =
-      sonic_rs::from_str(challenge_line.trim()).expect("decode challenge");
-    let req = AdminUdsRequest::Init {
+    let mut conn = stream.expect("connect storage admin UDS");
+    let timeout_ok = conn.set_read_timeout(Some(Duration::from_secs(3)));
+    timeout_ok.expect("uds timeout");
+    let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+    conn.read_exact(&mut hdr).expect("read challenge hdr");
+    let mut ch_buf = vec![0u8; decode_uds_frame_len(hdr).expect("decode challenge len")];
+    conn.read_exact(&mut ch_buf).expect("read challenge");
+    let _challenge: AdminUdsChallenge = decode_uds_payload(&ch_buf).expect("decode challenge");
+    let frame = encode_uds_frame(&AdminUdsRequest::Init {
       admin_user: String::from("admin"),
       password: String::from("TestPassw0rd!"),
       engine_mask: u64::MAX,
-    };
-    let mut payload = sonic_rs::to_string(&req).expect("encode init");
-    payload.push('\n');
-    writer.write_all(payload.as_bytes()).expect("write init");
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).expect("read init resp");
-    let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim()).expect("decode init resp");
+    })
+    .expect("encode init");
+    conn.write_all(&frame).expect("write init");
+    conn.flush().expect("flush init");
+    conn.read_exact(&mut hdr).expect("read resp hdr");
+    let mut resp_buf = vec![0u8; decode_uds_frame_len(hdr).expect("decode resp len")];
+    conn.read_exact(&mut resp_buf).expect("read init resp");
+    let resp: AdminUdsResponse = decode_uds_payload(&resp_buf).expect("decode init resp");
     assert!(resp.ok, "UDS Init failed: {resp:?}");
   }
 

@@ -69,21 +69,26 @@ role-kv = [
   "dep:hio_rpc",
   "dep:hlc_clock",
   "dep:icode",
-  "dep:memento_hash"
+  "dep:memento_hash",
+  "dep:anydb_kv_compact_sched",
+  "dep:anydb_kv_compact_spi",
+  "dep:anydb_spi_compact"
 ]
 role-obj = [
   "dep:anydb_obj_disk",
+  "dep:anydb_obj_heal",
   "dep:anydb_obj_pool",
   "dep:anydb_obj_wal_rep",
   "dep:anydb_obj_server",
   "dep:anydb_spi_obj",
+  "dep:crc32c_simd",
   "dep:hio_quic_plain",
-  "dep:hio_rpc"
+  "dep:hio_rpc",
+  "dep:icode"
 ]
 role-s3 = [
   "dep:anydb_spi_obj",
   "dep:anydb_obj_server",
-  "dep:anydb_obj_s3",
   "dep:anydb_s3_gateway",
   "dep:anydb_rel_sys",
   "dep:anydb_kv_rpc",
@@ -120,6 +125,7 @@ role-worker = [
   "dep:anydb_worker_deploy",
   "dep:anydb_spi_cron",
   "dep:anydb_cron_sched",
+  "dep:base64",
   "dep:icode"
 ]
 role-cron = [
@@ -229,7 +235,6 @@ required-features = ["role-sql"]
 [dependencies]
 clap_args.workspace = true
 log.workspace = true
-anydb_admin_core.workspace = true
 anydb_base.workspace = true
 anydb_catalog = { workspace = true, optional = true }
 anydb_net.workspace = true
@@ -249,9 +254,6 @@ sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
 sonic-rs.workspace = true
-hmac.workspace = true
-sha2.workspace = true
-getrandom.workspace = true
 thiserror.workspace = true
 hio_ctrl.workspace = true
 hio_conn.workspace = true
@@ -269,16 +271,19 @@ anydb_spi_type.workspace = true
 anydb_spi_worker = { workspace = true, optional = true }
 anydb_spi_obj = { workspace = true, optional = true }
 anydb_obj_disk = { workspace = true, optional = true }
+anydb_obj_heal = { workspace = true, optional = true }
 anydb_obj_pool = { workspace = true, optional = true }
 anydb_obj_wal_rep = { workspace = true, optional = true }
 anydb_obj_server = { workspace = true, optional = true }
-anydb_obj_s3 = { workspace = true, optional = true }
 anydb_s3_gateway = { workspace = true, optional = true }
+crc32c_simd = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 anydb_kv_format = { workspace = true, optional = true }
 anydb_kv_lsm = { workspace = true, optional = true }
 anydb_kv_txn = { workspace = true, optional = true }
 anydb_kv_shard = { workspace = true, optional = true }
 anydb_kv_rpc = { workspace = true, default-features = false, optional = true }
+anydb_kv_compact_sched = { workspace = true, optional = true }
 anydb_kv_compact_spi = { workspace = true, optional = true }
 anydb_kv_compact_worker = { workspace = true, optional = true }
 anydb_spi_compact = { workspace = true, optional = true }

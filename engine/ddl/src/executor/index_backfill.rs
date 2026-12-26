@@ -1,12 +1,6 @@
 //! Concurrent table scan, local external merge sort and bulk import of one
 //! B-tree index backfill.
 
-use core::{
-  future::{Future, poll_fn},
-  pin::Pin,
-  result::Result as StdResult,
-  task::Poll,
-};
 use std::time::Instant;
 
 use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind, hlc_to_tso_u64};
@@ -19,7 +13,7 @@ use anydb_spi_type::{DeadlineMs, KeyspaceId};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
-use hio_exec::try_join;
+use hio_exec::{try_join, try_join_all};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ordkey::next_key;
@@ -349,11 +343,11 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           vec![page_a, page_b]
         }
         _ => {
-          let mut fut_li = Vec::with_capacity(active_idx_li.len());
+          let mut req_li = Vec::with_capacity(active_idx_li.len());
           for &idx in &active_idx_li {
-            fut_li.push(Box::pin(scan_page(scan_ctx, make_req(idx)?)));
+            req_li.push(make_req(idx)?);
           }
-          try_poll_all(fut_li).await?
+          try_join_all(req_li.into_iter().map(move |req| scan_page(scan_ctx, req))).await?
         }
       };
       for (idx, page) in active_idx_li.into_iter().zip(page_li) {
@@ -709,35 +703,6 @@ async fn scan_page<B: KvStore>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Page
     filled: scanned == usize::try_from(limit).unwrap_or(usize::MAX),
     last_key,
   })
-}
-
-/// Polls fallible boxed futures concurrently in input order, returning on the
-/// first error and dropping slower siblings immediately.
-async fn try_poll_all<T, E, F>(mut fut_li: Vec<Pin<Box<F>>>) -> StdResult<Vec<T>, E>
-where
-  F: Future<Output = StdResult<T, E>>,
-{
-  let mut out_li: Vec<Option<T>> = fut_li.iter().map(|_| None).collect();
-  poll_fn(|cx| {
-    let mut pending = false;
-    for (fut, out) in fut_li.iter_mut().zip(out_li.iter_mut()) {
-      if out.is_some() {
-        continue;
-      }
-      match fut.as_mut().poll(cx) {
-        Poll::Ready(Ok(value)) => *out = Some(value),
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-        Poll::Pending => pending = true,
-      }
-    }
-    if pending {
-      Poll::Pending
-    } else {
-      Poll::Ready(Ok(()))
-    }
-  })
-  .await?;
-  Ok(out_li.into_iter().flatten().collect())
 }
 
 /// Clips the task ranges to the persisted resume cursor.

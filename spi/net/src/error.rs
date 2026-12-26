@@ -1,6 +1,7 @@
 //! Error types for per-core transport, framing, session, and TLS reload SPIs.
 
 use core::mem::size_of;
+use std::io;
 
 use hio_sync::AbortedError;
 use thiserror::Error;
@@ -20,9 +21,9 @@ pub enum NetErr {
   /// TLS handshake, record, or certificate reload failure.
   #[error("tls error: {0}")]
   Tls(Box<str>),
-  /// Underlying transport I/O failure.
-  #[error("io error: {0}")]
-  Io(Box<str>),
+  /// Underlying transport I/O failure preserving the original [`io::Error`].
+  #[error(transparent)]
+  Io(#[from] io::Error),
   /// Wire protocol framing or state violation.
   #[error("protocol error: {0}")]
   Protocol(Box<str>),

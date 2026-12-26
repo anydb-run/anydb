@@ -1,14 +1,42 @@
 //! Object storage key helpers and error mapping for shard-scoped LSM engines.
 
-use anydb_kv_format::{FormatErr, SstFilterRef, SstIndexRef, SstMeta};
+use core::{cell::RefCell, cmp::Ordering};
+
+use anydb_kv_format::{FilterKeyDomain, FormatErr, SstFilterRef, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockKey, BlockKind, BlockLoader, CacheErr, CacheResult};
-use anydb_spi_obj::{ListCursor, ObjErr, ObjKey, ObjStore, RangeSpec};
+use anydb_spi_obj::{ListCursor, ObjErr, ObjKey, ObjReadSession, ObjResult, ObjStore, RangeSpec};
 use hio_buf::AlignedBuf;
 
 use crate::error::{LsmErr, LsmResult};
 
 /// Page size used when replaying sealed WAL segments via [`anydb_spi_obj::ObjStore`].
 pub const WAL_LIST_PAGE_SIZE: usize = 64;
+
+/// Compares internal keys according to `domain` (`user_key` first + 13B suffix for `UserKeyPrefix`).
+#[inline]
+pub(crate) fn compare_domain_keys(domain: FilterKeyDomain, a: &[u8], b: &[u8]) -> Ordering {
+  domain.cmp_keys(a, b)
+}
+
+/// Returns the smaller key under `domain` ordering.
+#[inline]
+pub(crate) fn domain_min<'a>(domain: FilterKeyDomain, a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
+  if compare_domain_keys(domain, a, b) == Ordering::Greater {
+    b
+  } else {
+    a
+  }
+}
+
+/// Returns the larger key under `domain` ordering.
+#[inline]
+pub(crate) fn domain_max<'a>(domain: FilterKeyDomain, a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
+  if compare_domain_keys(domain, a, b) == Ordering::Less {
+    b
+  } else {
+    a
+  }
+}
 
 /// Formats the canonical object key for a shard's authoritative Manifest checkpoint.
 pub(crate) fn manifest_key(shard_id: u64) -> LsmResult<ObjKey> {
@@ -105,17 +133,59 @@ pub(crate) fn map_obj_err(err: ObjErr) -> LsmErr {
   }
 }
 
+/// Lazily opens and caches one [`ObjReadSession`] across all range reads of a point lookup.
+pub(crate) struct SstReadSession<'a, O> {
+  obj: &'a O,
+  obj_key: &'a ObjKey,
+  session: RefCell<Option<ObjReadSession>>,
+}
+
+impl<'a, O: ObjStore> SstReadSession<'a, O> {
+  /// Creates a lazy read session wrapper bound to `obj` and `obj_key`.
+  #[inline]
+  pub(crate) const fn new(obj: &'a O, obj_key: &'a ObjKey) -> Self {
+    Self {
+      obj,
+      obj_key,
+      session: RefCell::new(None),
+    }
+  }
+
+  /// Performs `range_read` reusing a cached [`ObjReadSession`] opened on the first miss.
+  pub(crate) async fn range_read(&self, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    let existing = self.session.borrow().clone();
+    let sess = match existing {
+      Some(s) => s,
+      None => {
+        let opened = self.obj.open_read_session(self.obj_key).await?;
+        *self.session.borrow_mut() = Some(opened.clone());
+        opened
+      }
+    };
+    self.obj.range_read_with_session(&sess, range).await
+  }
+}
+
 /// Origin block loader fetching SST byte ranges from [`ObjStore`] into [`AlignedBuf`].
 pub(crate) struct ObjBlockLoader<'a, O> {
   obj: &'a O,
   obj_key: &'a ObjKey,
+  session: Option<&'a SstReadSession<'a, O>>,
 }
 
 impl<'a, O> ObjBlockLoader<'a, O> {
-  /// Creates an origin block loader bound to `obj` and `obj_key`.
+  /// Creates an origin block loader reusing an [`SstReadSession`] when present.
   #[inline]
-  pub(crate) const fn new(obj: &'a O, obj_key: &'a ObjKey) -> Self {
-    Self { obj, obj_key }
+  pub(crate) const fn with_session(
+    obj: &'a O,
+    obj_key: &'a ObjKey,
+    session: Option<&'a SstReadSession<'a, O>>,
+  ) -> Self {
+    Self {
+      obj,
+      obj_key,
+      session,
+    }
   }
 }
 
@@ -125,11 +195,11 @@ impl<O: ObjStore> BlockLoader for ObjBlockLoader<'_, O> {
       off: key.block_off,
       len: key.block_len,
     };
-    let bytes = self
-      .obj
-      .range_read(self.obj_key, range)
-      .await
-      .map_err(|e| CacheErr::OriginUnavailable(e.to_string().into()))?;
+    let read_res = match self.session {
+      Some(sess) => sess.range_read(range).await,
+      None => self.obj.range_read(self.obj_key, range).await,
+    };
+    let bytes = read_res.map_err(|e| CacheErr::OriginUnavailable(e.to_string().into()))?;
     if bytes.len() != key.block_len as usize {
       return Err(CacheErr::OriginUnavailable(
         format!(

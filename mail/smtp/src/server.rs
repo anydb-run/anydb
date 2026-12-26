@@ -24,12 +24,14 @@ use crate::io::run_accept_loop;
 use crate::{
   error::{Result, SmtpError},
   io::{BufferedConn, ConnGuard, ConnLimiter},
-  proto::{DEFAULT_MAX_CONN, DEFAULT_MAX_CONN_PER_IP, ServerRole, SmtpServerCfg},
+  proto::{
+    DEFAULT_MAX_CONN, DEFAULT_MAX_CONN_PER_IP, MAX_CMD_LINE_BYTE, ServerRole, SmtpServerCfg,
+  },
   spi::SmtpDeliverSpi,
 };
 #[cfg(any(feature = "recv", feature = "send"))]
 use crate::{
-  proto::{format_ehlo_reply, format_reply_line, is_starttls_allowed, parse_cmd_line},
+  proto::{format_ehlo_reply, format_reply_line, is_starttls_allowed, parse_cmd_line_with_limit},
   session::{bump_bad_cmd, read_cmd_or_reject, stream_data, write_deliver_err},
 };
 #[cfg(feature = "send")]
@@ -274,7 +276,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
       let mut do_data = false;
 
       loop {
-        match parse_cmd_line(&line_buf) {
+        match parse_cmd_line_with_limit(&line_buf, MAX_CMD_LINE_BYTE) {
           None => {
             reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
             if bump_bad_cmd(&mut bad_cmd_cnt, self.cfg.max_bad_cmd, &mut reply_buf) {
@@ -530,7 +532,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
       let mut do_data = false;
 
       loop {
-        match parse_cmd_line(&line_buf) {
+        match parse_cmd_line_with_limit(&line_buf, MAX_CMD_LINE_BYTE) {
           None => {
             reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
             if bump_bad_cmd(&mut bad_cmd_cnt, self.cfg.max_bad_cmd, &mut reply_buf) {

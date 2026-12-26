@@ -14,6 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
 ihash.workspace = true
 libc.workspace = true
 anydb_plugin_core = { path = "../core" }

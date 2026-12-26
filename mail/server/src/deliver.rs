@@ -8,12 +8,13 @@ use anydb_mail_core::{
   MailDomainRecord, MessageRecord, OutboundMessageInput, OutboxRecord, ParsedInboundReq,
   SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_VERIFIED, group_recipients_by_domain,
 };
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{DeleteCond, ObjStore};
 use anydb_spi_rel::RelRow;
 use anydb_spi_tenant::TriggerCtx;
 use ihash::{HashSet as IHashSet, HashSetExt as _};
 use mail_auth_core::DmarcPolicyAction;
 use mime_stream::{MimeParser, ParsedMail, ParserCfg};
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   MailPrincipal, MailServer,
@@ -34,7 +35,7 @@ use crate::{
   },
   route::{MailRouteCtx, RouteAction, is_authorized_sender_alias, resolve_recipient},
   spool::{DeliverMode, DeliverTx, InboundTxReq, ObjSpool, SubmitTxReq},
-  util::{build_attachments, split_mailbox},
+  util::build_attachments,
 };
 
 /// Quarantine message flag bit persisted when DMARC evaluates `p=quarantine` (`ML15`).
@@ -110,7 +111,7 @@ where
   pub async fn drain_orphan_spool(&self) {
     let keys = take(&mut *self.orphan_spool_keys.borrow_mut());
     for key in keys {
-      let _ = self.plane.obj().delete(&key).await;
+      let _ = self.plane.obj().delete(&key, DeleteCond::any()).await;
     }
   }
 
@@ -604,7 +605,7 @@ where
     {
       return Err(Error::PermissionDenied);
     }
-    let Some((sender_local, _)) = split_mailbox(ctx.sender)? else {
+    let Some((sender_local, _)) = split_mailbox_norm(ctx.sender) else {
       return Err(Error::Config("invalid submission sender"));
     };
 

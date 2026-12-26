@@ -5,7 +5,6 @@ use anydb_mock_cron::conformance;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_cron::{CronAction, CronClaimReq, CronJobMeta, CronRunStatus, CronStore};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_rel::SPI_ROW_MAGIC;
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 use hio_exec::Executor;
@@ -159,7 +158,8 @@ fn kv_cron_store_uses_r03_binary_keys_and_handles_signed_bounds() {
       assert!(table_id == sys_table_id::CRON_JOB.get() || table_id == sys_table_id::CRON_RUN.get());
       assert!(!pair.key.starts_with(b"cron/"));
       if pair.key[18] == b'r' {
-        assert!(pair.val.starts_with(&SPI_ROW_MAGIC));
+        assert!(!pair.val.is_empty());
+        assert_eq!(pair.val[0] & 0xE0, 0xA0);
       }
     }
   });

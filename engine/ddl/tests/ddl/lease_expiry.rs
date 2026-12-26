@@ -21,10 +21,9 @@ use anydb_index::Handle;
 use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
 use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_store::TableStore;
-use anydb_tuple::TABLE_PREFIX;
+use anydb_tuple::push_record_prefix;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
-use ordkey::encode_i64_arr;
 
 use super::common::{
   DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, TestStore, TestTxn, abort_token,
@@ -97,10 +96,8 @@ impl StealBackend {
   /// The row is written with a future expiry and a bumped epoch, which is the
   /// exact state a real takeover leaves behind for the previous owner.
   async fn takeover(&self) {
-    let mut key = Vec::with_capacity(14 + 24);
-    key.push(TABLE_PREFIX);
-    key.extend_from_slice(&encode_i64_arr(SYS_DDL_JOB));
-    key.extend_from_slice(b"_r");
+    let mut key = Vec::with_capacity(11 + 24);
+    push_record_prefix(&mut key, SYS_DDL_JOB);
     key.push(b'l');
     for part in [self.table.0, self.table.1, self.table.2] {
       key.extend_from_slice(&part.to_be_bytes());

@@ -7,11 +7,11 @@ use core::{
 use std::rc::Rc;
 
 use anydb_spi_obj::{ObjMeta, ObjStore};
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
-  SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, WorkerBundle, WorkerErr,
-  WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  SocketHost, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, WorkerBundle, WorkerErr, WorkerHost,
+  WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_host::{
   EgressPolicy, HioFetchHost, HioSocketHost, HioSocketStream, ObjHostAdapter,
@@ -88,7 +88,7 @@ fn no_sql<T>() -> WorkerResult<T> {
 }
 
 impl SqlTx for NoSqlTx {
-  async fn query_raw(&mut self, _: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&mut self, _: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     no_sql()
   }
 
@@ -115,7 +115,7 @@ pub struct NoSqlHost;
 impl SqlHost for NoSqlHost {
   type Tx = NoSqlTx;
 
-  async fn query_raw(&self, _: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&self, _: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     no_sql()
   }
 

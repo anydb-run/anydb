@@ -16,6 +16,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_spi_rel::{RelCatalog, RelStaticTable, StaticTable};
 use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, SqlType, TableId, TenantId};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -232,6 +233,22 @@ fn spf_split_depth_and_mx_dkim_synthesis() {
   let dkim_text =
     String::from_utf8(dns_wire::decode_txt(&dkim.rdata_wire).expect("txt")).expect("utf8");
   assert_eq!(dkim_text, "v=DKIM1; k=rsa; p=AQID");
+  for key in [
+    [0x01_u8].as_slice(),
+    [0x01, 0x02].as_slice(),
+    [0x01, 0x02, 0x03].as_slice(),
+    [0x01, 0x02, 0x03, 0x04].as_slice(),
+    &[0xab_u8; 32],
+    &[0xcd_u8; 64],
+  ] {
+    let rec = synth_dkim_txt("base.example", "c2a", 2, key).expect("dkim key");
+    let rec_txt =
+      String::from_utf8(dns_wire::decode_txt(&rec.rdata_wire).expect("txt")).expect("utf8");
+    assert_eq!(
+      rec_txt,
+      format!("v=DKIM1; k=rsa; p={}", STANDARD.encode(key))
+    );
+  }
   assert!(matches!(
     synth_dkim_txt("base.example", "c2a", 0, &[1]),
     Err(Error::InvalidArgument(_))
@@ -335,7 +352,7 @@ fn cascade_purge_releases_global_keys_and_mounts_static_schemas() {
 
 #[test]
 fn dns_engine_adapter_validates_and_registers() {
-  use anydb_spi_tenant::Error as SpiError;
+  use anydb_spi_tenant::TenantErr;
 
   assert_eq!(EngineId::DNS.get(), 8);
   assert_eq!(
@@ -344,11 +361,11 @@ fn dns_engine_adapter_validates_and_registers() {
   );
   assert!(matches!(
     <DnsEngineAdapter as EngineAdapterSpi>::validate_resource_name(""),
-    Err(SpiError::InvalidResourceName(_))
+    Err(TenantErr::InvalidResourceName(_))
   ));
   assert!(matches!(
     <DnsEngineAdapter as EngineAdapterSpi>::parse_config(b""),
-    Err(SpiError::InvalidConfig(_))
+    Err(TenantErr::InvalidConfig(_))
   ));
   assert_eq!(
     <DnsEngineAdapter as EngineAdapterSpi>::parse_config(b"v1"),

@@ -5,9 +5,9 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use anydb_spi_plugin::{PgPlugin, PluginResult};
 
-use crate::registry::PluginRegistry;
+use crate::{registry::PluginRegistry, scope::ErasedPlugin};
 
-type BoxFactory = Box<dyn Fn() -> PluginResult<Rc<RefCell<dyn PgPlugin>>> + Send + Sync>;
+type BoxFactory = Box<dyn Fn() -> PluginResult<Rc<RefCell<dyn ErasedPlugin>>> + Send + Sync>;
 
 struct PluginEntry {
   factory: BoxFactory,

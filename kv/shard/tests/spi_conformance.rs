@@ -355,7 +355,7 @@ async fn if08_same_node_restart_and_grant_replay_rejection() {
     .await;
   let pre_ttl_res = c1_restarted.acquire(shard).await;
   assert!(
-    matches!(&pre_ttl_res, Err(DriverErr::InvalidInput(msg)) if msg.contains("active lease not expired")),
+    matches!(&pre_ttl_res, Err(DriverErr::LeaseActive)),
     "expected pre-TTL same-owner acquire rejection, got: {pre_ttl_res:?}"
   );
 

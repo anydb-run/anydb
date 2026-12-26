@@ -4,9 +4,8 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, EnvelopeReader, EnvelopeWriter, KeyBound, LeaseOwnerId, NodeId, OrgId,
-  OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutCeiling, encode_datum,
-  tlv_critical,
+  ColId, DatabaseId, KeyBound, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
+  TableId, TierPolicy, TimeoutCeiling, encode_datum,
 };
 use anydb_catalog::{
   ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, ColumnMeta, DatabaseMeta, Error, LeaseOwnerKind,
@@ -16,25 +15,13 @@ use anydb_catalog::{
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Appends one trailing dirty byte inside the `TAG_VALUE_BODY` TLV item.
-fn append_dirty_body_byte(raw: &[u8], prefix_len: usize) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  let (prefix, envelope_raw) = raw.split_at(prefix_len);
-  let mut reader = EnvelopeReader::parse(envelope_raw)?;
-  let ver = reader.version();
-  let mut writer = EnvelopeWriter::new(ver, 0);
-  while let Some(item) = reader.next_tlv(&[0])? {
-    if item.id() == 0 {
-      let mut body = item.payload().to_vec();
-      body.push(0xAA);
-      writer.tlv(tlv_critical(0), &body)?;
-    } else {
-      writer.tlv(item.tag(), item.payload())?;
-    }
-  }
-  let sealed = writer.finish()?;
-  let mut out = Vec::with_capacity(prefix.len() + sealed.len());
-  out.extend_from_slice(prefix);
-  out.extend_from_slice(&sealed);
+/// Appends one trailing dirty byte onto an encoded `icode` catalog value.
+fn append_dirty_body_byte(
+  raw: &[u8],
+  _prefix_len: usize,
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  let mut out = raw.to_vec();
+  out.push(0xAA);
   Ok(out)
 }
 

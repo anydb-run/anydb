@@ -65,7 +65,7 @@ pub struct UpdateExec<B: KvStore> {
   returning_row_li: Vec<DataRow>,
   returning_cursor: usize,
   /// Transaction xid fixed at statement begin.
-  cur_xid: u32,
+  cur_xid: u64,
   begun: bool,
   flushed: bool,
   done: bool,

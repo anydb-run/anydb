@@ -7,8 +7,8 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, RangeSpec, StreamClass,
+  ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::Epoch;
 
@@ -40,12 +40,8 @@ impl ObjStore for RecordingReplica {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -114,7 +110,7 @@ async fn run_compact_slot_and_flags() -> TestResult {
     );
 
     // Tombstone round-trip preserves packed Tombstone bit cleanly.
-    assert!(wal.delete(&key).await?);
+    assert!(wal.delete(&key, DeleteCond::any()).await?);
     assert!(matches!(wal.head(&key).await, Err(ObjErr::NotFound)));
     let tomb_meta = backing[0].head(&mkey).await?;
     assert!(

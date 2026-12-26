@@ -20,3 +20,4 @@ hio_sync.workspace = true
 
 [dev-dependencies]
 hio_exec.workspace = true
+hio_test_support.workspace = true

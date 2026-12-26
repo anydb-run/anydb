@@ -1,6 +1,6 @@
 //! Per-key CAS catalog commit and obsolete/orphan EC shard GC enqueueing.
 
-use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch};
 
 use crate::{
   catalog::{EntryKind, PersistedObjEntry, obj_entry_key, obj_list_key},
@@ -51,7 +51,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       (st.meta_store.clone(), st.key_locks.clone())
     };
     let ekey = obj_entry_key(key)?;
-    let _key_guard = key_locks.acquire(key.as_str()).await;
+    let key_slot = key_locks.slot(key.as_str());
+    let _key_guard = key_slot.lock().await;
     let mut cur_match = input.ekey_match;
     let mut prev_live_entry = input.prev_live_entry;
     let mut prev_live_metrics = input.prev_live_metrics;
@@ -160,7 +161,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     if let Some((old_loc, old_chunks)) = prev_live_entry {
       let old_list_key = obj_list_key(key, &old_loc)?;
       if old_list_key != list_key {
-        let _ = meta.delete(&old_list_key).await;
+        let _ = meta.delete(&old_list_key, DeleteCond::any()).await;
       }
       if old_chunks > 0 && old_loc.version != loc.version {
         let _ = self

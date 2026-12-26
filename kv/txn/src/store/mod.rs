@@ -17,11 +17,12 @@ use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcPage, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult,
   KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal, WriteItem, WriteOp,
 };
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
+use hio_exec::{cold_stack, join_all};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
-pub use intent::{GatePermit, KeyGateMgr, join_concurrent};
+pub use intent::{GatePermit, KeyGateMgr};
 pub use lock_mgr::{
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
   PessWaiterGuard,
@@ -29,8 +30,7 @@ pub use lock_mgr::{
 use memento_hash::bucket_in;
 pub use meter::{CommitUsageMeter, KvNamespace, NamespaceUsageDelta};
 pub use scan::scan_shard_mvcc_page;
-pub use txn::{LsmKvTxn, merge_write_cond};
-pub(crate) use util::cold_stack;
+pub use txn::LsmKvTxn;
 use util::{check_deadline, deadline_to_ns};
 
 const BATCH_CONCURRENCY: usize = 32;
@@ -43,8 +43,7 @@ use crate::{
     ShardWalCdcCache, compute_shard_resolved_bound_cached, merge_shard_cdc_pages_with_ts_cache,
     poll_shard_cdc_cached,
   },
-  mvcc::{decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix},
-  participant::{IntentReadAction, check_intent_for_read, map_lsm_err, scan_intents_in_range},
+  participant::scan_intents_in_range,
 };
 
 /// Default maximum encoded key length enforced by [`LsmKvStore`].
@@ -299,32 +298,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     }
     Ok(total)
   }
+}
 
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   async fn latest_version(&self, key: &[u8]) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
     let shard_idx = self.shard_for(key)?;
-    if let IntentReadAction::Resolve(intent) = check_intent_for_read(
-      &self.shared.shard_li[shard_idx],
-      key,
-      HlcTs::new(u64::MAX, u32::MAX),
-    )
-    .await?
-    {
-      self.resolve_intent(shard_idx, key, &intent).await?;
-    }
-    let start = encode_user_prefix(key);
-    let end = encode_user_end(key);
-    let rows = cold_stack(self.shared.shard_li[shard_idx].scan(&start, &end, false, 1))
+    self
+      .resolve_and_point_read(shard_idx, key, HlcTs::new(u64::MAX, u32::MAX))
       .await
-      .map_err(map_lsm_err)?;
-    let Some((raw_k, raw_v)) = rows.into_iter().next() else {
-      return Ok(None);
-    };
-    let (_, ts) =
-      decode_mvcc_key(&raw_k).ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
-    let val = decode_mvcc_val(&raw_v)
-      .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
-      .map(<[u8]>::to_vec);
-    Ok(Some((ts, val)))
   }
 
   pub(super) async fn latest_version_batch(
@@ -334,7 +315,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     let mut out = Vec::with_capacity(key_li.len());
     for chunk in key_li.chunks(BATCH_CONCURRENCY) {
       let fut_li: Vec<_> = chunk.iter().map(|key| self.latest_version(key)).collect();
-      for res in join_concurrent(fut_li).await {
+      for res in join_all(fut_li).await {
         out.push(res?);
       }
     }
@@ -343,28 +324,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
   async fn get_versioned_at(&self, key: &[u8], read_ts: HlcTs) -> KvResult<Option<VersionedVal>> {
     let shard_idx = self.shard_for(key)?;
-    if let IntentReadAction::Resolve(intent) =
-      check_intent_for_read(&self.shared.shard_li[shard_idx], key, read_ts).await?
-    {
-      self.resolve_intent(shard_idx, key, &intent).await?;
-    }
-    let start = encode_mvcc_key(key, read_ts);
-    let end = encode_user_end(key);
-    let rows = cold_stack(self.shared.shard_li[shard_idx].scan(&start, &end, false, 1))
-      .await
-      .map_err(map_lsm_err)?;
-    let Some((raw_k, raw_v)) = rows.into_iter().next() else {
-      return Ok(None);
-    };
-    let (_, ver_ts) =
-      decode_mvcc_key(&raw_k).ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
-    match decode_mvcc_val(&raw_v) {
-      Some(Some(val)) => Ok(Some(VersionedVal {
-        val: val.to_vec(),
+    match self.resolve_and_point_read(shard_idx, key, read_ts).await? {
+      Some((ver_ts, Some(val))) => Ok(Some(VersionedVal {
+        val,
         version: KeyVersion::from_hlc(ver_ts),
       })),
-      Some(None) => Ok(None),
-      None => Err(KvErr::Internal(Box::from("corrupt mvcc val"))),
+      Some((_, None)) | None => Ok(None),
     }
   }
 
@@ -386,7 +351,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   ) -> KvResult<ScanStatus> {
     cold_stack(self.scan_batch_with_overlay(range, read_ts, None, out)).await
   }
-
   async fn delete_range_inner(
     &self,
     fence_li: &[ShardFence],
@@ -460,7 +424,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   }
 }
 
-impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> {
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> {
   type Txn = LsmKvTxn<O, C, D>;
 
   fn epoch(&self) -> Epoch {
@@ -534,7 +498,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
     let mut out = Vec::with_capacity(key_li.len());
     for chunk in key_li.chunks(BATCH_CONCURRENCY) {
       let fut_li: Vec<_> = chunk.iter().map(|key| self.get_at(key, ts)).collect();
-      for res in join_concurrent(fut_li).await {
+      for res in join_all(fut_li).await {
         out.push(res?);
       }
     }
@@ -765,7 +729,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
         Ok::<_, KvErr>(sp)
       })
       .collect();
-    let res_li = join_concurrent(fut_li).await;
+    let res_li = join_all(fut_li).await;
     let mut shard_pages = Vec::with_capacity(res_li.len());
     for res in res_li {
       shard_pages.push(res?);

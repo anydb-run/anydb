@@ -6,8 +6,9 @@ use anydb_obj_s3::{
   EVENT_MASK_DELETE, EVENT_MASK_PUT, EVENT_OBJECT_CREATED, EVENT_OBJECT_CREATED_PUT,
   EVENT_OBJECT_REMOVED_DELETE, Error, ensure_bucket_resource, stage_bucket_event,
 };
-use anydb_rel_sys::{ResourceRow, TenantRow, TenantRowKey, TriggerRuleRecord};
-use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::{
+  RelRow, RelStaticTable, RelTxn, ResourceRow, TenantRow, TenantRowKey, TriggerRuleRecord,
+};
 use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx};
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, SchemaId, TenantId};
 use notify_common::{reg_ctx, setup_notify_engine};

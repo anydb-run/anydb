@@ -14,22 +14,19 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_pg_err.workspace = true
-anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
-anydb_pg_server.workspace = true
-anydb_spi_net.workspace = true
-anydb_spi_sql.workspace = true
-anydb_spi_tenant.workspace = true
-anydb_net.workspace = true
 anydb_pg_engine = { workspace = true, features = ["builtin_all", "pg_abi"] }
 anydb_spi_kv.workspace = true
-anydb_spi_type.workspace = true
 hio_sync.workspace = true
 hio = { workspace = true, features = ["tcp", "tls", "idle", "proc", "mock"] }
 anydb_catalog.workspace = true
 
 [dev-dependencies]
+anydb_net.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_server.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
 anydb_srv.workspace = true
 anydb_store.workspace = true
 anydb_cdc.workspace = true

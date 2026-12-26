@@ -7,10 +7,10 @@ use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::{EngineMask, TenantId};
+use anydb_spi_type::{EngineMask, OwnedDatum, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBindingSpec, EmailBlobRef, FnPath,
-  OutboundEmailReq, SqlVal, WorkerBundle, WorkerErr, WorkerHost, WorkerQuota,
+  OutboundEmailReq, WorkerBundle, WorkerErr, WorkerHost, WorkerQuota,
 };
 use anydb_srv::worker_host::{ServerWorkerHost, decode_rows};
 use anydb_tenant::TenantPlane;
@@ -216,8 +216,8 @@ fn r3l10_04_sql_decode_rows_rejects_oid_mismatch_and_invalid_utf8() {
   assert_eq!(
     valid,
     vec![vec![
-      SqlVal::I64(7),
-      SqlVal::Blob(vec![0xde, 0xad, 0xbe, 0xef]),
+      OwnedDatum::Int8(7),
+      OwnedDatum::Bytea(Box::from([0xde_u8, 0xad, 0xbe, 0xef])),
     ]]
   );
 }

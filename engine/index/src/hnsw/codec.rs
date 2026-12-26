@@ -9,6 +9,10 @@
 use anydb_base::{IndexId, KeyRange};
 use icode::varint::{decode_var_u64, push_var_u64};
 use smallvec::SmallVec;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U32, U64},
+};
 
 use crate::{
   error::{Error, Result},
@@ -243,6 +247,26 @@ pub(crate) fn mark_node_tombstone_bytes(existing: Option<&[u8]>) -> Result<Vec<u
   }
 }
 
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct WireHnswConfig {
+  metric: u8,
+  m: U32,
+  ef_construction: U32,
+  max_level: U32,
+  dim: U32,
+}
+
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct WireHnswState {
+  flags: u8,
+  top_level: U32,
+  entry: U64,
+  delete_epoch: U64,
+  graph_epoch: U64,
+}
+
 /// Immutable configuration of one persisted vector index.
 ///
 /// The configuration never changes after the first write, so every node may
@@ -278,40 +302,30 @@ impl HnswConfig {
 
   /// Encodes the configuration row into a fixed 17-byte stack array.
   pub(crate) fn encode(self) -> Result<[u8; CONFIG_LEN]> {
+    let wire = WireHnswConfig {
+      metric: self.metric.code(),
+      m: U32::new(u32::try_from(self.m).map_err(|_| Error::IdOverflow)?),
+      ef_construction: U32::new(
+        u32::try_from(self.ef_construction).map_err(|_| Error::IdOverflow)?,
+      ),
+      max_level: U32::new(u32::try_from(self.max_level).map_err(|_| Error::IdOverflow)?),
+      dim: U32::new(u32::try_from(self.dim).map_err(|_| Error::IdOverflow)?),
+    };
     let mut out = [0_u8; CONFIG_LEN];
-    let (head, tail) = out.split_at_mut(1);
-    head[0] = self.metric.code();
-    let (chunks, _) = tail.as_chunks_mut::<4>();
-    for (dst, value) in
-      chunks
-        .iter_mut()
-        .zip([self.m, self.ef_construction, self.max_level, self.dim])
-    {
-      *dst = u32::try_from(value)
-        .map_err(|_| Error::IdOverflow)?
-        .to_le_bytes();
-    }
+    out.copy_from_slice(wire.as_bytes());
     Ok(out)
   }
 
   /// Decodes the configuration row from a fixed 17-byte slice.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != CONFIG_LEN {
-      return Err(Error::CorruptEntry("hnsw config length"));
-    }
-    let (&metric_code, tail) = raw
-      .split_first()
-      .ok_or(Error::CorruptEntry("hnsw config metric"))?;
+    let wire =
+      WireHnswConfig::ref_from_bytes(raw).map_err(|_| Error::CorruptEntry("hnsw config length"))?;
     let metric =
-      VectorMetric::from_code(metric_code).ok_or(Error::CorruptEntry("hnsw config metric"))?;
-    let (chunks, rem) = tail.as_chunks::<4>();
-    if !rem.is_empty() || chunks.len() != 4 {
-      return Err(Error::CorruptEntry("hnsw config field"));
-    }
-    let m = u32::from_le_bytes(chunks[0]) as usize;
-    let ef_construction = u32::from_le_bytes(chunks[1]) as usize;
-    let max_level = u32::from_le_bytes(chunks[2]) as usize;
-    let dim = u32::from_le_bytes(chunks[3]) as usize;
+      VectorMetric::from_code(wire.metric).ok_or(Error::CorruptEntry("hnsw config metric"))?;
+    let m = wire.m.get() as usize;
+    let ef_construction = wire.ef_construction.get() as usize;
+    let max_level = wire.max_level.get() as usize;
+    let dim = wire.dim.get() as usize;
     if m < 2 || ef_construction < m || !(1..=MAX_LEVEL_CAP).contains(&max_level) {
       return Err(Error::CorruptEntry("hnsw config parameters"));
     }
@@ -344,7 +358,6 @@ pub(crate) struct HnswState {
 impl HnswState {
   /// Encodes the mutable state row in a fixed 29-byte little-endian stack array.
   pub(crate) fn encode(self) -> Result<[u8; STATE_LEN]> {
-    let mut out = [0_u8; STATE_LEN];
     let mut flags = 0_u8;
     if self.entry.is_some() {
       flags |= STATE_ENTRY_PRESENT;
@@ -352,53 +365,37 @@ impl HnswState {
     if self.delta_empty {
       flags |= STATE_DELTA_EMPTY;
     }
-    let (head, rest) = out.split_at_mut(5);
-    head[0] = flags;
-    head[1..5].copy_from_slice(
-      &u32::try_from(self.top_level)
-        .map_err(|_| Error::IdOverflow)?
-        .to_le_bytes(),
-    );
-    let (chunks, _) = rest.as_chunks_mut::<8>();
-    chunks[0] = self.entry.unwrap_or_default().to_le_bytes();
-    chunks[1] = self.delete_epoch.to_le_bytes();
-    chunks[2] = self.graph_epoch.to_le_bytes();
+    let wire = WireHnswState {
+      flags,
+      top_level: U32::new(u32::try_from(self.top_level).map_err(|_| Error::IdOverflow)?),
+      entry: U64::new(self.entry.unwrap_or_default()),
+      delete_epoch: U64::new(self.delete_epoch),
+      graph_epoch: U64::new(self.graph_epoch),
+    };
+    let mut out = [0_u8; STATE_LEN];
+    out.copy_from_slice(wire.as_bytes());
     Ok(out)
   }
 
   /// Decodes the mutable state row from fixed 29-byte little-endian layout.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != STATE_LEN {
-      return Err(Error::CorruptEntry("hnsw state length"));
-    }
-    let (&flags, rest) = raw
-      .split_first()
-      .ok_or(Error::CorruptEntry("hnsw state flags"))?;
-    if flags & !(STATE_ENTRY_PRESENT | STATE_DELTA_EMPTY) != 0 {
+    let wire =
+      WireHnswState::ref_from_bytes(raw).map_err(|_| Error::CorruptEntry("hnsw state length"))?;
+    if wire.flags & !(STATE_ENTRY_PRESENT | STATE_DELTA_EMPTY) != 0 {
       return Err(Error::CorruptEntry("hnsw state flags"));
     }
-    let (top_raw, tail) = rest
-      .split_at_checked(4)
-      .ok_or(Error::CorruptEntry("hnsw state length"))?;
-    let top_arr: [u8; 4] = top_raw
-      .try_into()
-      .map_err(|_| Error::CorruptEntry("hnsw state length"))?;
-    let top_level = u32::from_le_bytes(top_arr) as usize;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    if !rem.is_empty() || chunks.len() != 3 {
-      return Err(Error::CorruptEntry("hnsw state length"));
-    }
-    let entry_raw = u64::from_le_bytes(chunks[0]);
-    let entry = if (flags & STATE_ENTRY_PRESENT) != 0 {
+    let top_level = wire.top_level.get() as usize;
+    let entry_raw = wire.entry.get();
+    let entry = if (wire.flags & STATE_ENTRY_PRESENT) != 0 {
       Some(entry_raw)
     } else if entry_raw != 0 {
       return Err(Error::CorruptEntry("hnsw state absent entry nonzero"));
     } else {
       None
     };
-    let delete_epoch = u64::from_le_bytes(chunks[1]);
-    let graph_epoch = u64::from_le_bytes(chunks[2]);
-    let delta_empty = (flags & STATE_DELTA_EMPTY) != 0;
+    let delete_epoch = wire.delete_epoch.get();
+    let graph_epoch = wire.graph_epoch.get();
+    let delta_empty = (wire.flags & STATE_DELTA_EMPTY) != 0;
     Ok(Self {
       entry,
       top_level,

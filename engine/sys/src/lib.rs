@@ -7,10 +7,8 @@
 mod identity;
 mod ops;
 
-use std::borrow::Cow;
-
-use anydb_spi_rel::{ColumnMeta, IndexMeta, StaticTable, TableMeta, TableSchema};
-use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId};
+use anydb_spi_rel::{StaticTable, TableSchema};
+use anydb_spi_type::{ColId, TableId};
 pub use identity::{
   CREDENTIAL_SCHEMA, CredentialRow, CredentialRowKey, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA,
   GLOBAL_ROUTE_SCHEMA, GRANT_SCHEMA, GlobalAllocRow, GlobalAllocRowKey, GlobalNameRow,
@@ -74,42 +72,4 @@ pub fn control_plane_schema(id: TableId) -> Option<&'static TableSchema> {
   CONTROL_PLANE_SCHEMA_LI
     .iter()
     .find(|schema| schema.table_id == id)
-}
-
-/// Converts a static R03 [`TableSchema`] into a [`TableMeta`] descriptor.
-#[must_use]
-pub fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
 }

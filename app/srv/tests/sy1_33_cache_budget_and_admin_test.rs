@@ -12,6 +12,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_base::admin_uds::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+};
 use anydb_cache_hybrid::{HybridAdmit, HybridCache, TinyLfuAdmission, open_region_cache};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -32,10 +35,10 @@ use anydb_srv::server::{
 };
 use anydb_tenant::TenantPlane;
 use hio::{Runtime, current_driver, current_net_core, uds::UnixStream};
-use hio_buf::{AlignedBuf, WriteRentExt};
+use hio_buf::{AlignedBuf, ReadRentExt, WriteRentExt};
 use hio_cache::{HybridCfg, RegionCfg};
 use hio_exec::sleep;
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use hio_trait::AsyncWriteRent;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -64,22 +67,18 @@ fn unique_temp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
   Ok(dir)
 }
 
-async fn read_line_uds(stream: &mut UnixStream) -> Result<String, Box<dyn Error>> {
-  let mut collected = Vec::new();
-  loop {
-    let (res, buf) = stream.read(vec![0u8; 2048]).await;
-    let n = res.map_err(|err| err.to_string())?;
-    if n == 0 {
-      break;
-    }
-    let slice = &buf[..n];
-    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-      collected.extend_from_slice(&slice[..pos]);
-      break;
-    }
-    collected.extend_from_slice(slice);
-  }
-  Ok(String::from_utf8(collected)?)
+async fn read_uds_frame(stream: &mut UnixStream) -> Result<Vec<u8>, Box<dyn Error>> {
+  let (res, hdr_buf) = stream
+    .read_exact(vec![0u8; UDS_FRAME_LEN_PREFIX_BYTE])
+    .await;
+  res.map_err(|err| err.to_string())?;
+  let hdr: [u8; UDS_FRAME_LEN_PREFIX_BYTE] = hdr_buf
+    .try_into()
+    .map_err(|_| "admin uds header length mismatch")?;
+  let len = decode_uds_frame_len(hdr)?;
+  let (res, payload) = stream.read_exact(vec![0u8; len]).await;
+  res.map_err(|err| err.to_string())?;
+  Ok(payload)
 }
 
 async fn write_all_uds(stream: &mut UnixStream, data: Vec<u8>) -> Result<(), Box<dyn Error>> {
@@ -95,14 +94,13 @@ async fn send_admin_req(
   let mut stream = UnixStream::connect(current_net_core(), sock)
     .await
     .map_err(|err| err.to_string())?;
-  let challenge_line = read_line_uds(&mut stream).await?;
-  let _challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
-  let mut line = sonic_rs::to_string(req)?;
-  line.push('\n');
-  write_all_uds(&mut stream, line.into_bytes()).await?;
+  let challenge_buf = read_uds_frame(&mut stream).await?;
+  let _challenge: AdminUdsChallenge = decode_uds_payload(&challenge_buf)?;
+  let frame = encode_uds_frame(req)?;
+  write_all_uds(&mut stream, frame).await?;
   stream.flush().await.map_err(|err| err.to_string())?;
-  let resp_line = read_line_uds(&mut stream).await?;
-  Ok(sonic_rs::from_str(resp_line.trim())?)
+  let resp_buf = read_uds_frame(&mut stream).await?;
+  Ok(decode_uds_payload(&resp_buf)?)
 }
 
 #[test]

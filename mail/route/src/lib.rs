@@ -10,7 +10,10 @@ mod scheduler;
 mod select;
 mod shaping;
 
-pub use bounce::{BounceAction, BounceClass, BounceVerdict, classify_bounce, parse_enhanced_code};
+pub use bounce::{
+  BounceAction, BounceClass, BounceVerdict, classify_bounce, parse_enhanced_code,
+  should_cooldown_v6, should_retire_v6,
+};
 pub use config::{Ipv6PrefixCfg, MailIpConfig, load_ip_config, parse_ip_config};
 pub use error::{Error, Result};
 pub use lease::{ensure_v6_lease, lease_recover, lease_retire, lease_soft_fail};

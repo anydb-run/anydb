@@ -4,7 +4,6 @@ use std::{
   cell::{Cell, RefCell},
   env::temp_dir,
   fs,
-  io::{Read, Seek, SeekFrom},
   path::PathBuf,
   process,
   rc::Rc,
@@ -17,10 +16,10 @@ use anydb_obj_disk::{
   seg_proto::{BITROT_BLOCK_BYTES, SUPERBLOCK_GUARD_SIZE},
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
-  StreamGetReq, VolKind, VolResult, VolStore,
+  Checksum, ChecksumAlg, CodecKind, DirectTransferProbe, ObjErr, ObjKey, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, VolKind, VolResult, VolStore,
 };
-use hio::Runtime;
+use hio::{Runtime, fs::File};
 
 fn temp_root(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()
@@ -445,24 +444,27 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
       .await
       .unwrap();
 
-    match store.plan_direct_transfer(&raw_key, None).await.unwrap() {
+    let pinned_file = match store.plan_direct_transfer(&raw_key, None).await.unwrap() {
       DirectTransferPlan::Direct {
-        path,
+        file,
         file_offset,
         len,
         checksum,
+        bitrot,
       } => {
         assert_eq!(len, raw_data.len() as u64);
         assert_eq!(checksum, raw_meta.checksum);
-        let mut f = fs::File::open(&path).unwrap();
-        f.seek(SeekFrom::Start(file_offset)).unwrap();
-        let mut direct_buf = vec![0_u8; len as usize];
-        f.read_exact(&mut direct_buf).unwrap();
+        assert!(bitrot.is_some());
+        let (read_res, direct_buf) = file
+          .read_exact_at(vec![0_u8; len as usize], file_offset)
+          .await;
+        assert!(read_res.is_ok());
         assert_eq!(direct_buf, raw_data);
         assert_eq!(Checksum::crc32c(&direct_buf), checksum);
+        (file, file_offset, len)
       }
       other => panic!("expected Direct plan for Raw object, got {other:?}"),
-    }
+    };
 
     match store
       .plan_direct_transfer(
@@ -476,19 +478,41 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
       .unwrap()
     {
       DirectTransferPlan::Direct {
-        path,
+        file,
         file_offset,
         len,
         ..
       } => {
         assert_eq!(len, 7777);
-        let mut f = fs::File::open(&path).unwrap();
-        f.seek(SeekFrom::Start(file_offset)).unwrap();
-        let mut slice_buf = vec![0_u8; 7777];
-        f.read_exact(&mut slice_buf).unwrap();
+        assert!(Rc::ptr_eq(&file, &pinned_file.0));
+        let (read_res, slice_buf) = file.read_exact_at(vec![0_u8; 7777], file_offset).await;
+        assert!(read_res.is_ok());
         assert_eq!(slice_buf, raw_data[1234..9011]);
       }
       other => panic!("expected Direct plan for subrange, got {other:?}"),
+    }
+
+    match store.probe_direct_transfer(&raw_key, None).await.unwrap() {
+      DirectTransferProbe::Direct {
+        file,
+        file_offset,
+        len,
+        checksum,
+        bitrot,
+      } => {
+        assert_eq!(len, raw_data.len() as u64);
+        assert_eq!(checksum, raw_meta.checksum);
+        assert!(bitrot.is_some());
+        let Some(hio_file) = file.downcast_ref::<File>() else {
+          panic!("expected downcast to pinned hio File");
+        };
+        let (read_res, probed_buf) = hio_file
+          .read_exact_at(vec![0_u8; len as usize], file_offset)
+          .await;
+        assert!(read_res.is_ok());
+        assert_eq!(probed_buf, raw_data);
+      }
+      other => panic!("expected Direct probe for Raw object, got {other:?}"),
     }
 
     let empty_key = ObjKey::parse("s09/direct-empty").unwrap();
@@ -517,5 +541,17 @@ fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_ca
         ..
       }
     ));
+
+    // Pinned Rc<File> continues reading cleanly even if segment file path is unlinked concurrently.
+    let seg0_path = dir.0.join("seg_000000.dat");
+    if seg0_path.exists() {
+      fs::remove_file(&seg0_path).unwrap();
+    }
+    let (post_unlink_res, post_unlink_buf) = pinned_file
+      .0
+      .read_exact_at(vec![0_u8; pinned_file.2 as usize], pinned_file.1)
+      .await;
+    assert!(post_unlink_res.is_ok());
+    assert_eq!(post_unlink_buf, raw_data);
   });
 }

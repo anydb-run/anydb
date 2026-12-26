@@ -487,7 +487,7 @@ fn ml24_provider_mx_rollup_shaping_throttle_suspension_and_jitter() {
       )
       .await
       .expect("throttle 1");
-    assert!(c0.bounce.expect("verdict").is_throttle);
+    assert!(c0.bounce.expect("verdict").throttle);
 
     let c1 = sched
       .complete_attempt_with_diag(

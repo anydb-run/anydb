@@ -67,6 +67,7 @@ fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
   RowDecodeCtx {
     meta,
     col_slot_by_id: &[],
+    row_schema: None,
   }
 }
 
@@ -78,12 +79,21 @@ fn swap_ids(row: &mut [u8], left: usize, right: usize, width: usize) {
 
 #[test]
 fn r8k9_swapped_ids_error_instead_of_backfilling_defaults() -> TestResult {
-  let meta = table_meta();
+  let mut meta = table_meta();
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+    ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4),
+  ];
   let aad = test_aad();
-  let raw = encode_row(&row_a(), aad)?;
-  // Small row: header(6) | id 1 | id 2 | offsets | values.
+  let sparse_row = vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(3), OwnedDatum::Int4(42)),
+  ];
+  let raw = encode_row(&sparse_row, aad)?;
+  // Sparse self-contained row: header(2) | id_wide(1) | id 1 | id 3 | offsets | values.
+  assert_eq!(raw[0] & 0x10, 0x10);
   let mut corrupt = raw.clone();
-  swap_ids(&mut corrupt, 6, 7, 1);
+  swap_ids(&mut corrupt, 3, 4, 1);
 
   let ctx = decode_ctx(&meta);
   assert!(matches!(
@@ -119,16 +129,17 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
     (ColId::new(300), OwnedDatum::Int8(300)),
   ];
   let raw = encode_row_xmin(&value_li, 0x1234_5678, aad)?;
-  // Big row: header(6) | id 1(4) | id 300(4) | offsets | values | trailer(9).
-  assert_eq!(raw[1] & 0x01, 0x01);
-  assert_eq!(raw[1] & 0x02, 0x02);
+  // Big sparse row: header(2) | id_wide=1(1) | id 1(4) | id 300(4) | offsets | values | trailer(13).
+  assert_eq!(raw[0] & 0x04, 0x04);
+  assert_eq!(raw[0] & 0x10, 0x10);
+  assert_eq!(raw[2], 1);
   let projection = [ColId::new(1), ColId::new(300)];
   let ctx = decode_ctx(&meta);
   assert_eq!(decode_row(&raw, &projection, &meta, aad)?, value_li);
   assert_eq!(RowV2::parse(&raw, aad)?.extra(), 0x1234_5678);
 
   let mut corrupt = raw;
-  swap_ids(&mut corrupt, 6, 10, 4);
+  swap_ids(&mut corrupt, 3, 7, 4);
   assert!(matches!(
     decode_row(&corrupt, &projection, &meta, aad),
     Err(anydb_store::Error::Tuple(

@@ -4,14 +4,13 @@ use core::{cell::Cell, fmt::Write as _, net::IpAddr, str::from_utf8};
 use std::rc::Rc;
 
 use mime_stream::{MimeParser, ParsedMail, ParserCfg};
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   auth::MailPrincipal,
   authcheck::extract_mailbox_addresses,
   error::{Error, Result},
-  util::{
-    format_rfc2822_utc, header_value_str, sanitize_header_value, split_header_lines, split_mailbox,
-  },
+  util::{format_rfc2822_utc, header_value_str, sanitize_header_value, split_header_lines},
 };
 
 /// Default inline spool buffer cap (256 KiB) before spilling streaming chunks asynchronously (`ML13`, `RV38_01`).
@@ -151,7 +150,7 @@ pub fn count_received_headers(raw_eml: &[u8]) -> usize {
 
 fn canonical_base_mailbox(addr: &str) -> Result<Option<(String, String)>> {
   let clean = addr.trim().trim_start_matches('<').trim_end_matches('>');
-  let Some((local, dom)) = split_mailbox(clean)? else {
+  let Some((local, dom)) = split_mailbox_norm(clean) else {
     return Ok(None);
   };
   let base_local = local.split('+').next().unwrap_or("").to_owned();
@@ -235,9 +234,7 @@ pub fn prepare_submit_message(
   } else {
     clean_helo.as_str()
   };
-  let sender_dom = split_mailbox(sender)
-    .ok()
-    .flatten()
+  let sender_dom = split_mailbox_norm(sender)
     .map(|(_, d)| d)
     .unwrap_or_else(|| host_use.to_owned());
 

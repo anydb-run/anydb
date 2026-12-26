@@ -25,7 +25,9 @@ hio_exec.workspace = true
 hio_sync.workspace = true
 hio_trait.workspace = true
 ihash.workspace = true
+loser_tree.workspace = true
 ordkey.workspace = true
+prefix_block.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

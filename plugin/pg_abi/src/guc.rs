@@ -83,7 +83,7 @@ fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: b
 /// A single `.so` is shared by every org on a worker core, so the C global
 /// must be re-seeded from the calling session (or that scope's default) before
 /// each native invocation.
-pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {
+pub fn apply_host_guc<H: PluginHost + ?Sized>(host: &H) -> Result<(), AbiError> {
   let scope = active_scope();
   let value_li: Vec<(String, String, bool)> = GUC_STORE.with(|store| {
     let store = store.borrow();

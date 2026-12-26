@@ -26,10 +26,11 @@ pub const fn full_key_split(key: &[u8]) -> usize {
   key.len()
 }
 
-/// Canonical MVCC key splitter stripping the fixed 12-byte HLC timestamp+logical trailer.
+/// Canonical MVCC key splitter stripping the fixed 13-byte trailer
+/// (`!physical_ms: u64_be || !logical: u32_be || kind_flags: u8`).
 #[inline]
 pub const fn mvcc_user_key_split(key: &[u8]) -> usize {
-  key.len().saturating_sub(12)
+  key.len().saturating_sub(13)
 }
 
 /// Self-describing point-filter hash domain recorded inside every `AFLT` header.
@@ -67,6 +68,19 @@ impl FilterKeyDomain {
   #[inline]
   pub fn hash_key(self, key: &[u8]) -> u64 {
     hash64(self.split_key(key))
+  }
+
+  /// Compares two keys under this domain (`FullKey` uses raw bytes; `UserKeyPrefix` orders by `user_key` then trailer).
+  #[inline]
+  pub fn cmp_keys(self, a: &[u8], b: &[u8]) -> Ordering {
+    match self {
+      Self::FullKey => a.cmp(b),
+      Self::UserKeyPrefix => {
+        let sa = mvcc_user_key_split(a);
+        let sb = mvcc_user_key_split(b);
+        a[..sa].cmp(&b[..sb]).then_with(|| a[sa..].cmp(&b[sb..]))
+      }
+    }
   }
 
   /// Returns the canonical split function for this key domain.
@@ -263,7 +277,7 @@ impl SstFilterBuilder {
   /// Appends one sorted key and its precomputed `ihash::hash64` digest.
   pub fn push(&mut self, key: &[u8], hash: u64) -> FormatResult<()> {
     if self.has_chunk_key {
-      if key < self.chunk_last.as_slice() {
+      if self.key_domain.cmp_keys(key, self.chunk_last.as_slice()) == Ordering::Less {
         return Err(FormatErr::InvalidBlock(Box::from("filter keys not sorted")));
       }
       if self.range_max_len > 0 {
@@ -546,9 +560,9 @@ impl SstFilter {
     let hash = self.key_domain.hash_key(key);
     if self.has_bounds {
       let idx = self.chunk_li.binary_search_by(|c| {
-        if key < c.first_key.as_slice() {
+        if self.key_domain.cmp_keys(key, c.first_key.as_slice()) == Ordering::Less {
           Ordering::Greater
-        } else if key > c.last_key.as_slice() {
+        } else if self.key_domain.cmp_keys(key, c.last_key.as_slice()) == Ordering::Greater {
           Ordering::Less
         } else {
           Ordering::Equal
@@ -572,9 +586,9 @@ impl SstFilter {
     if self.has_bounds {
       let start_idx = self
         .chunk_li
-        .partition_point(|c| c.last_key.as_slice() < prefix);
+        .partition_point(|c| self.key_domain.split_key(c.last_key.as_slice()) < prefix);
       for chunk in &self.chunk_li[start_idx..] {
-        if !end.is_empty() && chunk.first_key.as_slice() >= end {
+        if !end.is_empty() && self.key_domain.split_key(chunk.first_key.as_slice()) >= end {
           break;
         }
         if chunk.inner.may_contain_hash(prefix_hash) {
@@ -605,14 +619,17 @@ impl SstFilter {
     if self.omitted {
       return true;
     }
-    if self.chunk_li.is_empty() || lo > hi {
+    if self.chunk_li.is_empty() || self.key_domain.cmp_keys(lo, hi) == Ordering::Greater {
       return false;
     }
     let mut hi_excl = Vec::with_capacity(hi.len() + 1);
     hi_excl.extend_from_slice(hi);
     hi_excl.push(0);
     self.chunk_li.iter().any(|c| {
-      if self.has_bounds && (c.last_key.as_slice() < lo || c.first_key.as_slice() > hi) {
+      if self.has_bounds
+        && (self.key_domain.cmp_keys(c.last_key.as_slice(), lo) == Ordering::Less
+          || self.key_domain.cmp_keys(c.first_key.as_slice(), hi) == Ordering::Greater)
+      {
         return false;
       }
       match &c.range_digest {

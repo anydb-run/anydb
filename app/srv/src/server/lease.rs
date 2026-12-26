@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, Result as TenantResult};
+use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, TenantResult};
 use anydb_spi_type::DeadlineMs;
 use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};

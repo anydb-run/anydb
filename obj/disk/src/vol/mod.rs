@@ -12,13 +12,13 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{PinnedDirectFile, VolErr, VolKind, VolResult, VolStore};
 pub use dir::{DEFAULT_FD_CACHE_CAP, DirSegVol};
 use hio::{
   ErrorKind, IoResult,
   fs::{File, metadata, open_opt, read_dir},
 };
-use hio_buf::{AlignedBuf, Slice};
+use hio_buf::{AlignedBuf, Slice, io_align};
 use ihash::HashMap;
 pub use raw::RawBlockVol;
 
@@ -549,6 +549,79 @@ impl VolStore for VolBackend {
     match self {
       Self::Raw(r) => r.vol_kind(),
       Self::Dir(d) => d.vol_kind(),
+    }
+  }
+
+  async fn resolve_pinned_file_span(
+    &self,
+    offset: u64,
+    len: u64,
+  ) -> VolResult<Option<(PinnedDirectFile, u64)>> {
+    match self {
+      Self::Raw(_) => Ok(None),
+      Self::Dir(d) => <DirSegVol as VolStore>::resolve_pinned_file_span(d, offset, len).await,
+    }
+  }
+}
+
+pub(crate) fn validate_dir_vol_open(
+  align: u32,
+  seg_bytes: u64,
+  min_cap_bytes: u64,
+  cache_mode: DirCacheMode,
+) -> VolResult<(u32, bool)> {
+  let align = if align == 0 || !align.is_power_of_two() {
+    hio_buf::ALIGN_4K as u32
+  } else {
+    align
+  };
+  let align_u64 = u64::from(align);
+  if seg_bytes == 0 || !seg_bytes.is_multiple_of(align_u64) {
+    return Err(VolErr::Unaligned {
+      offset: seg_bytes,
+      align,
+    });
+  }
+  if min_cap_bytes < align_u64.saturating_mul(2) || !min_cap_bytes.is_multiple_of(align_u64) {
+    return Err(VolErr::Unaligned {
+      offset: min_cap_bytes,
+      align,
+    });
+  }
+  let host_align = io_align();
+  let align_ok_for_direct =
+    (align as usize) >= host_align && (align as usize).is_multiple_of(host_align);
+  if cache_mode == DirCacheMode::StrictDirect && !align_ok_for_direct {
+    return Err(VolErr::Unaligned {
+      offset: align_u64,
+      align: host_align as u32,
+    });
+  }
+  let direct_io = matches!(
+    cache_mode,
+    DirCacheMode::StrictDirect | DirCacheMode::DirectPreferred
+  ) && align_ok_for_direct;
+  Ok((align, direct_io))
+}
+
+pub(crate) async fn discard_or_zero_seg(
+  file: File,
+  local_off: u64,
+  take: u64,
+  align: u32,
+) -> VolResult<()> {
+  match file.discard_range(local_off, take).await {
+    Ok(()) => file.close().await.map_err(map_vol_io),
+    Err(e) if e.kind() == ErrorKind::Unsupported => {
+      let req_align = (align as usize).max(io_align());
+      let z_res = zero_fill_discard_range(&file, local_off, take, req_align).await;
+      let close_res = file.close().await;
+      z_res?;
+      close_res.map_err(map_vol_io)
+    }
+    Err(e) => {
+      let _ = file.close().await;
+      Err(map_vol_io(e))
     }
   }
 }

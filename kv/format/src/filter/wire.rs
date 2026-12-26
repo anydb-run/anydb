@@ -1,6 +1,12 @@
 //! Zero-copy, zero-allocation CRC32C-verified wire encoding and decoding for chunked `AFLT` filters.
 
+use core::{cmp::Ordering, mem::size_of};
+
 use xor_filter::RangeDigestRef;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32},
+};
 
 use super::{
   FilterKeyDomain,
@@ -10,7 +16,7 @@ use super::{
   },
 };
 use crate::{
-  codec::{checked_u32, crc32c, read_u32_le},
+  codec::{checked_u32, crc32c},
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
 };
@@ -52,6 +58,18 @@ struct ChunkBounds<'a> {
   sec_off: usize,
 }
 
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct FilterHeader {
+  magic: [u8; 4],
+  ver: U16,
+  flags: u8,
+  key_domain: u8,
+  chunk_cnt: U32,
+}
+
+const _: () = assert!(size_of::<FilterHeader>() == FILTER_HEADER_LEN);
+
 struct ParsedHeader {
   body_end: usize,
   chunk_cnt: usize,
@@ -62,35 +80,25 @@ struct ParsedHeader {
   key_domain: FilterKeyDomain,
 }
 
-fn parse_header_fields(hdr: &[u8]) -> FormatResult<(u8, FilterKeyDomain, usize)> {
-  if hdr.len() < FILTER_HEADER_LEN {
+fn parse_header_fields(hdr_bytes: &[u8]) -> FormatResult<(u8, FilterKeyDomain, usize)> {
+  let Ok((hdr, _)) = FilterHeader::ref_from_prefix(hdr_bytes) else {
     return Err(FormatErr::Truncated);
-  }
-  let mut cur = hdr;
-  let (magic, rest) = cur.split_first_chunk::<4>().ok_or(FormatErr::Truncated)?;
-  cur = rest;
-  if *magic != FILTER_MAGIC {
+  };
+  if hdr.magic != FILTER_MAGIC {
     return Err(FormatErr::BadMagic);
   }
-  let (ver_bytes, rest) = cur.split_first_chunk::<2>().ok_or(FormatErr::Truncated)?;
-  cur = rest;
-  let ver = u16::from_le_bytes(*ver_bytes);
+  let ver = hdr.ver.get();
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
-  let (&flags, rest) = cur.split_first().ok_or(FormatErr::Truncated)?;
-  cur = rest;
-  if flags & !KNOWN_FLAGS != 0 {
+  if hdr.flags & !KNOWN_FLAGS != 0 {
     return Err(FormatErr::InvalidBlock(
-      format!("unknown filter flags {flags:#x}").into(),
+      format!("unknown filter flags {:#x}", hdr.flags).into(),
     ));
   }
-  let (&domain_tag, rest) = cur.split_first().ok_or(FormatErr::Truncated)?;
-  cur = rest;
-  let key_domain = FilterKeyDomain::from_tag(domain_tag)?;
-  let (cnt_bytes, _) = cur.split_first_chunk::<4>().ok_or(FormatErr::Truncated)?;
-  let chunk_cnt = u32::from_le_bytes(*cnt_bytes) as usize;
-  Ok((flags, key_domain, chunk_cnt))
+  let key_domain = FilterKeyDomain::from_tag(hdr.key_domain)?;
+  let chunk_cnt = hdr.chunk_cnt.get() as usize;
+  Ok((hdr.flags, key_domain, chunk_cnt))
 }
 
 /// Validates an `AFLT` header prefix (`>= FILTER_HEADER_LEN` bytes) and returns its [`FilterKeyDomain`].
@@ -100,13 +108,16 @@ pub fn parse_filter_header_key_domain(hdr: &[u8]) -> FormatResult<FilterKeyDomai
 }
 
 fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
-  if raw.len() < FILTER_HEADER_LEN + FILTER_CRC_LEN {
+  let Some((body, crc_tail)) = raw.split_last_chunk::<FILTER_CRC_LEN>() else {
+    return Err(FormatErr::Truncated);
+  };
+  if body.len() < FILTER_HEADER_LEN {
     return Err(FormatErr::Truncated);
   }
-  let body_end = raw.len() - FILTER_CRC_LEN;
+  let body_end = body.len();
   if verify_crc {
-    let expected = read_u32_le(raw, body_end)?;
-    let actual = crc32c(&raw[..body_end]);
+    let expected = u32::from_le_bytes(*crc_tail);
+    let actual = crc32c(body);
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
@@ -156,13 +167,19 @@ fn chunk_span(
       "filter chunk index out of range",
     )));
   }
-  let off = read_u32_le(raw, FILTER_HEADER_LEN + idx * 4)? as usize;
+  let min_off = FILTER_HEADER_LEN + chunk_cnt * 4;
+  let table_bytes = raw
+    .get(FILTER_HEADER_LEN..min_off)
+    .ok_or(FormatErr::Truncated)?;
+  let Ok(table) = <[U32]>::ref_from_bytes(table_bytes) else {
+    return Err(FormatErr::Truncated);
+  };
+  let off = table[idx].get() as usize;
   let end = if idx + 1 < chunk_cnt {
-    read_u32_le(raw, FILTER_HEADER_LEN + (idx + 1) * 4)? as usize
+    table[idx + 1].get() as usize
   } else {
     body_end
   };
-  let min_off = FILTER_HEADER_LEN + chunk_cnt * 4;
   if off < min_off || off > end || end > body_end {
     return Err(FormatErr::InvalidBlock(Box::from(
       "invalid filter chunk offset table",
@@ -362,9 +379,9 @@ impl<'a> SstFilterRef<'a> {
       let Ok(bounds) = self.chunk_bounds_and_sec_off(mid) else {
         return true;
       };
-      if key < bounds.first_key {
+      if self.key_domain.cmp_keys(key, bounds.first_key) == Ordering::Less {
         hi = mid;
-      } else if key > bounds.last_key {
+      } else if self.key_domain.cmp_keys(key, bounds.last_key) == Ordering::Greater {
         lo = mid + 1;
       } else {
         return self.chunk_sec_may_contain(mid, bounds.sec_off, hash);
@@ -394,7 +411,7 @@ impl<'a> SstFilterRef<'a> {
       let Ok(bounds) = self.chunk_bounds_and_sec_off(mid) else {
         return true;
       };
-      if bounds.last_key < prefix {
+      if self.key_domain.split_key(bounds.last_key) < prefix {
         lo = mid + 1;
       } else {
         hi = mid;
@@ -404,7 +421,7 @@ impl<'a> SstFilterRef<'a> {
       let Ok(bounds) = self.chunk_bounds_and_sec_off(idx) else {
         return true;
       };
-      if !end.is_empty() && bounds.first_key >= end {
+      if !end.is_empty() && self.key_domain.split_key(bounds.first_key) >= end {
         break;
       }
       if self.chunk_sec_may_contain(idx, bounds.sec_off, prefix_hash) {
@@ -439,7 +456,7 @@ impl<'a> SstFilterRef<'a> {
     if self.omitted {
       return true;
     }
-    if self.chunk_cnt == 0 || lo > hi {
+    if self.chunk_cnt == 0 || self.key_domain.cmp_keys(lo, hi) == Ordering::Greater {
       return false;
     }
     let mut stack_hi = [0_u8; 256];
@@ -457,7 +474,8 @@ impl<'a> SstFilterRef<'a> {
     for idx in 0..self.chunk_cnt {
       if self.has_bounds
         && let Ok(bounds) = self.chunk_bounds_and_sec_off(idx)
-        && (bounds.last_key < lo || bounds.first_key > hi)
+        && (self.key_domain.cmp_keys(bounds.last_key, lo) == Ordering::Less
+          || self.key_domain.cmp_keys(bounds.first_key, hi) == Ordering::Greater)
       {
         continue;
       }
@@ -493,12 +511,15 @@ pub(crate) fn encode_filter_frame(
   let chunk_cnt = checked_u32(chunks.len())?;
   let table_start = FILTER_HEADER_LEN;
   let data_start = table_start + chunks.len() * 4;
+  let hdr = FilterHeader {
+    magic: FILTER_MAGIC,
+    ver: U16::new(FORMAT_VER),
+    flags,
+    key_domain: key_domain as u8,
+    chunk_cnt: U32::new(chunk_cnt),
+  };
   let mut out = Vec::with_capacity(data_start + 64);
-  out.extend_from_slice(&FILTER_MAGIC);
-  out.extend_from_slice(&FORMAT_VER.to_le_bytes());
-  out.push(flags);
-  out.push(key_domain as u8);
-  out.extend_from_slice(&chunk_cnt.to_le_bytes());
+  out.extend_from_slice(hdr.as_bytes());
   out.resize(data_start, 0);
 
   for (idx, chunk) in chunks.iter().enumerate() {
@@ -590,10 +611,14 @@ fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> FormatResult<()> {
 }
 
 fn read_len_prefixed<'a>(buf: &'a [u8], pos: &mut usize) -> FormatResult<&'a [u8]> {
-  let len = read_u32_le(buf, *pos)? as usize;
-  let start = pos.checked_add(4).ok_or(FormatErr::Truncated)?;
-  let end = start.checked_add(len).ok_or(FormatErr::Truncated)?;
-  let slice = buf.get(start..end).ok_or(FormatErr::Truncated)?;
-  *pos = end;
+  let rest = buf.get(*pos..).ok_or(FormatErr::Truncated)?;
+  let Ok((len_le, after_len)) = U32::ref_from_prefix(rest) else {
+    return Err(FormatErr::Truncated);
+  };
+  let len = len_le.get() as usize;
+  let Some((slice, _)) = after_len.split_at_checked(len) else {
+    return Err(FormatErr::Truncated);
+  };
+  *pos += 4 + len;
   Ok(slice)
 }

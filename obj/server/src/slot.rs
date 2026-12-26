@@ -3,8 +3,8 @@
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjReadSession,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_rpc::{DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL, IdemTable};
@@ -105,17 +105,28 @@ impl<S: ObjStore, P: ObjStore> ObjStore for SlotStore<S, P> {
     }
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self {
-      Self::Drive(s) => s.delete(key).await,
-      Self::Pool(p) => p.delete(key).await,
+      Self::Drive(s) => s.delete(key, cond).await,
+      Self::Pool(p) => p.delete(key, cond).await,
     }
   }
 
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self {
-      Self::Drive(s) => s.delete_if_version(key, expected_version).await,
-      Self::Pool(p) => p.delete_if_version(key, expected_version).await,
+      Self::Drive(s) => s.open_read_session(key).await,
+      Self::Pool(p) => p.open_read_session(key).await,
+    }
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self {
+      Self::Drive(s) => s.range_read_with_session(session, range).await,
+      Self::Pool(p) => p.range_read_with_session(session, range).await,
     }
   }
 
@@ -154,6 +165,17 @@ impl<S: ObjStreamStore, P: ObjStreamStore> ObjStreamStore for SlotStore<S, P> {
     match self {
       Self::Drive(s) => s.get_stream(req, on_chunk).await,
       Self::Pool(p) => p.get_stream(req, on_chunk).await,
+    }
+  }
+
+  async fn probe_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferProbe> {
+    match self {
+      Self::Drive(s) => s.probe_direct_transfer(key, range).await,
+      Self::Pool(p) => p.probe_direct_transfer(key, range).await,
     }
   }
 }

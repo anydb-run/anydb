@@ -1,11 +1,4 @@
-use std::{
-  cell::RefCell,
-  collections::BTreeMap,
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-  time::Duration,
-};
+use std::{cell::RefCell, collections::BTreeMap, time::Duration};
 
 use anydb_mock_worker::{
   NoopEmailBinding, NoopObjHost, NoopSocketStream, NoopSqlHost, NoopSqlTx, NoopWorkerHost,
@@ -13,22 +6,13 @@ use anydb_mock_worker::{
 };
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjKey, ObjMeta, PutMatch};
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::{Epoch, TenantId};
+use anydb_spi_type::{Epoch, OwnedDatum, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt,
   ObjListRes, ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost,
-  SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
+  SqlMeta, SqlRes, SqlStmt, SqlTx, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("worker mock future unexpectedly returned Pending"),
-  }
-}
+use hio_test_support::block_on_once as block_on;
 
 struct OkFetchHost;
 
@@ -139,14 +123,14 @@ impl ObjHost for MemObjHost {
 struct OkSqlTx;
 
 impl SqlTx for OkSqlTx {
-  async fn query_raw(&mut self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
-    Ok(vec![vec![SqlVal::I64(1)]])
+  async fn query_raw(&mut self, _stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![vec![OwnedDatum::Int8(1)]])
   }
 
   async fn query_all(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
     Ok(SqlRes {
       col_li: vec![Box::from("?column?")],
-      row_li: vec![vec![SqlVal::I64(1)]],
+      row_li: vec![vec![OwnedDatum::Int8(1)]],
       meta: SqlMeta::default(),
     })
   }
@@ -169,14 +153,14 @@ struct OkSqlHost;
 impl SqlHost for OkSqlHost {
   type Tx = OkSqlTx;
 
-  async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
-    Ok(vec![vec![SqlVal::I64(1)]])
+  async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![vec![OwnedDatum::Int8(1)]])
   }
 
   async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
     Ok(SqlRes {
       col_li: vec![Box::from("?column?")],
-      row_li: vec![vec![SqlVal::I64(1)]],
+      row_li: vec![vec![OwnedDatum::Int8(1)]],
       meta: SqlMeta::default(),
     })
   }
@@ -191,7 +175,7 @@ impl SqlHost for OkSqlHost {
         .iter()
         .map(|_| SqlRes {
           col_li: vec![Box::from("?column?")],
-          row_li: vec![vec![SqlVal::I64(1)]],
+          row_li: vec![vec![OwnedDatum::Int8(1)]],
           meta: SqlMeta::default(),
         })
         .collect(),
@@ -314,7 +298,7 @@ fn happy_path_worker_hosts_pass_allow_and_reject_empty_sql_conformance() {
   struct EmptySqlHost;
   impl SqlHost for EmptySqlHost {
     type Tx = OkSqlTx;
-    async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
       Ok(Vec::new())
     }
     async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {

@@ -284,7 +284,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
           )
         })?;
       let mut next = path.clone();
-      next.version = Some(m.etag.into_boxed_str());
+      next.version = Some(m.etag_str().into_boxed_str());
       next
     };
     let bundle = self
@@ -561,7 +561,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
   /// Parses and persists one worker deploy request.
   pub async fn deploy_json(&self, body: &[u8], now_sec: i64) -> Result<String, String> {
     let inv = self.invoker.as_ref().ok_or_else(disabled_err)?;
-    inv.loader.deploy_json(body, now_sec).await.map(|m| m.etag)
+    inv
+      .loader
+      .deploy_json(body, now_sec)
+      .await
+      .map(|m| m.etag_str())
   }
 
   /// Invokes the deployed bundle's `fetch` handler for one tenant module.

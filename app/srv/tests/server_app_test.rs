@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use anydb_spi_proto::ServerModule;
-use anydb_spi_rel::TableSchema;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   app::{PgModule, ServerApp},
@@ -18,10 +17,6 @@ impl ServerModule for MockValkeyModule {
   const NAME: &'static str = "valkey";
   const CONF_KEY: &'static str = "valkey";
   const DEFAULT_PORT: u16 = 6379;
-
-  fn static_schema_li(&self) -> &'static [TableSchema] {
-    &[]
-  }
 }
 
 struct MockMariaModule;
@@ -31,10 +26,6 @@ impl ServerModule for MockMariaModule {
   const NAME: &'static str = "mariadb";
   const CONF_KEY: &'static str = "mariadb";
   const DEFAULT_PORT: u16 = 13306;
-
-  fn static_schema_li(&self) -> &'static [TableSchema] {
-    &[]
-  }
 }
 
 #[test]

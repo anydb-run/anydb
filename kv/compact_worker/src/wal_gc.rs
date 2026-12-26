@@ -3,7 +3,7 @@
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
 use anydb_kv_format::{decode_wal_stream, join_bounded, parse_wal_seq, scope_shard_id, wal_prefix};
 use anydb_spi_compact::{CompactErr, CompactResult};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
+use anydb_spi_obj::{DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
 
 use crate::{
   gc::{load_shard_manifest_state, next_list_cursor},
@@ -92,7 +92,12 @@ pub async fn sweep_wal_segments<O: ObjStore>(obj: &O, scope: &str) -> CompactRes
   }
   let outcomes = join_bounded(&delete_keys, WAL_DELETE_CONCURRENCY, |key| {
     let key = key.clone();
-    async move { obj.delete(&key).await.map_err(map_obj_err) }
+    async move {
+      obj
+        .delete(&key, DeleteCond::any())
+        .await
+        .map_err(map_obj_err)
+    }
   })
   .await?;
   Ok(outcomes.into_iter().filter(|&ok| ok).count())

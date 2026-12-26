@@ -91,9 +91,7 @@ pub use table_lock::{
   TABLE_LOCK_HOLDER_LEN, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
   table_lock_mode_conflict,
 };
-pub use txid::{
-  FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN, TxIdAllocator, TxIdWatermark,
-};
+pub use txid::{FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TxIdAllocator, TxIdWatermark};
 pub use txn::{
   CatalogMutation, CatalogOp, commit_mutation_li, commit_txn_mutations, is_cas_conflict,
 };

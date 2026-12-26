@@ -19,20 +19,12 @@ use sst_decode::decode_sst;
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn encode_mvcc_key(user_key: &[u8], ts: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(user_key.len() + 14);
-  for &byte in user_key {
-    if byte == 0x00 {
-      out.push(0x00);
-      out.push(0xFF);
-    } else {
-      out.push(byte);
-    }
-  }
-  out.push(0x00);
-  out.push(0x00);
+  let mut out = Vec::with_capacity(user_key.len() + 13);
+  out.extend_from_slice(user_key);
   let hlc = tso_to_hlc_u64(ts);
   out.extend_from_slice(&(!hlc.physical_ms).to_be_bytes());
   out.extend_from_slice(&(!hlc.logical).to_be_bytes());
+  out.push(0x01);
   out
 }
 
@@ -47,47 +39,31 @@ type FixtureEntry<'a> = (&'a [u8], u64, Vec<u8>);
 fn decode_mvcc_key(raw: &[u8]) -> Result<DecodedMvccKey, Box<dyn Error>> {
   let split = raw
     .len()
-    .checked_sub(12)
-    .ok_or("mvcc key shorter than timestamp trailer")?;
-  let encoded_user = &raw[..split];
-  let mut user = Vec::with_capacity(encoded_user.len());
-  let mut idx = 0_usize;
-  while idx < encoded_user.len() {
-    if encoded_user[idx] == 0x00 {
-      let next = *encoded_user.get(idx + 1).ok_or("truncated ordkey escape")?;
-      match next {
-        0x00 if idx + 2 == encoded_user.len() => break,
-        0xFF => {
-          user.push(0x00);
-          idx += 2;
-        }
-        _ => return Err("invalid ordkey escape sequence".into()),
-      }
-    } else {
-      user.push(encoded_user[idx]);
-      idx += 1;
-    }
+    .checked_sub(13)
+    .ok_or("mvcc key shorter than 13B MVCC trailer")?;
+  if raw[split + 12] != 0x01 {
+    return Err("unexpected mvcc kind flag".into());
   }
   let ms_arr = <[u8; 8]>::try_from(raw.get(split..split + 8).ok_or("missing ms bytes")?)?;
   let ms = !u64::from_be_bytes(ms_arr);
-  Ok((user, ms))
+  Ok((raw[..split].to_vec(), ms))
 }
 
 fn build_fixture_sst() -> Result<FixtureSst, Box<dyn Error>> {
   let entries: Vec<FixtureEntry<'_>> = vec![
-    (b"alpha", ts_ms(700), b"\x01v700".to_vec()),
-    (b"alpha", ts_ms(500), b"\x01v500".to_vec()),
-    (b"alpha", ts_ms(400), b"\x01v400".to_vec()),
-    (b"alpha", ts_ms(300), b"\x01v300".to_vec()),
-    (b"beta", ts_ms(600), b"\x01v600".to_vec()),
-    (b"beta", ts_ms(450), b"\x01v450".to_vec()),
-    (b"beta", ts_ms(250), b"\x01v250".to_vec()),
-    (b"delta", ts_ms(400), vec![2, b'r']),
-    (b"delta", ts_ms(100), vec![3, b'r', b'v']),
+    (b"alpha", ts_ms(700), b"v700\x01".to_vec()),
+    (b"alpha", ts_ms(500), b"v500\x01".to_vec()),
+    (b"alpha", ts_ms(400), b"v400\x01".to_vec()),
+    (b"alpha", ts_ms(300), b"v300\x01".to_vec()),
+    (b"beta", ts_ms(600), b"v600\x01".to_vec()),
+    (b"beta", ts_ms(450), b"v450\x01".to_vec()),
+    (b"beta", ts_ms(250), b"v250\x01".to_vec()),
+    (b"delta", ts_ms(400), vec![b'r', 2]),
+    (b"delta", ts_ms(100), vec![b'v', b'r', 3]),
     (b"epsilon", ts_ms(600), vec![0]),
-    (b"epsilon", ts_ms(400), b"\x01keep_for_550".to_vec()),
+    (b"epsilon", ts_ms(400), b"keep_for_550\x01".to_vec()),
     (b"gamma", ts_ms(450), vec![0]),
-    (b"gamma", ts_ms(200), b"\x01v200".to_vec()),
+    (b"gamma", ts_ms(200), b"v200\x01".to_vec()),
   ];
 
   let mut builder = SstBuilder::new(MIN_BLOCK_SIZE).with_level(1)?;
@@ -182,12 +158,12 @@ fn sy1_11_mvcc_compaction_folds_old_versions_and_reclaims_tombstones() -> TestRe
     }
 
     let expected = vec![
-      ("alpha".to_owned(), 700, b"\x01v700".to_vec()),
-      ("alpha".to_owned(), 500, b"\x01v500".to_vec()),
-      ("beta".to_owned(), 600, b"\x01v600".to_vec()),
-      ("beta".to_owned(), 450, b"\x01v450".to_vec()),
+      ("alpha".to_owned(), 700, b"v700\x01".to_vec()),
+      ("alpha".to_owned(), 500, b"v500\x01".to_vec()),
+      ("beta".to_owned(), 600, b"v600\x01".to_vec()),
+      ("beta".to_owned(), 450, b"v450\x01".to_vec()),
       ("epsilon".to_owned(), 600, vec![0]),
-      ("epsilon".to_owned(), 400, b"\x01keep_for_550".to_vec()),
+      ("epsilon".to_owned(), 400, b"keep_for_550\x01".to_vec()),
     ];
     assert_eq!(got, expected);
     Ok::<(), Box<dyn Error>>(())

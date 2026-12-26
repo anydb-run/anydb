@@ -175,7 +175,7 @@ fn admin_http_deploy_persists_bundle_for_worker_runtime() {
       .await
       .expect("load")
       .expect("manifest");
-    assert!(!manifest.etag.is_empty());
+    assert_ne!(manifest.etag, [0_u8; 32]);
     stop.trigger();
   });
 }

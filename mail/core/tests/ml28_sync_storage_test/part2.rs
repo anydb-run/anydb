@@ -21,6 +21,19 @@ fn ml28_email_threading_by_message_id_in_reply_to_references_and_subject_base() 
   );
   assert_eq!(hdrs.sent_at_ms, 1_735_129_800_000);
 
+  // Invalid calendar dates (such as Feb 31 in 2026) are rejected by `civil_date` and fall back to internal date.
+  assert_eq!(
+    civil_date::parse_rfc2822_ms("31 Feb 2026 00:00:00 +0000"),
+    None
+  );
+  let invalid_date_hdrs = parse_thread_headers(
+    b"From: a@example.com\r\nDate: 31 Feb 2026 00:00:00 +0000\r\n\r\nhi",
+    "",
+    "",
+    999,
+  );
+  assert_eq!(invalid_date_hdrs.sent_at_ms, 999);
+
   block_on(async {
     let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
     let tid = tenant(9);

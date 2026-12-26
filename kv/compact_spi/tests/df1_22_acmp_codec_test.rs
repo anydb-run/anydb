@@ -3,10 +3,11 @@
 
 use anydb_kv_compact_spi::{
   AcmpCorruptKind, COMPACTIONS_MAGIC, COMPACTIONS_VER, CheckpointWire, CompactionRange,
-  CompactionsBodyWire, CompactionsRecord, HEADER_LEN, JobCompressionKind, JobExtMeta, JobExtWire,
-  JobFilterKind, JobKeyDomain, JobTierSpec, JobWire, KeyRangeWire, LevelSstWire,
-  SubcompactionCheckpoint, TierSpecWire, decode_record, decode_record_detailed, encode_record,
+  CompactionsBodyWire, CompactionsRecord, HEADER_LEN, JobExtMeta, JobExtWire, JobTierSpec, JobWire,
+  KeyRangeWire, LevelSstWire, SubcompactionCheckpoint, TierSpecWire, decode_record,
+  decode_record_detailed, encode_record,
 };
+use anydb_kv_format::{CompressionKind, FilterKeyDomain};
 use anydb_spi_compact::{
   CompactErr, CompactState, CompactionJob, CompactionJobState, CompactionManifestFence,
   GcWatermark, SstId,
@@ -89,7 +90,7 @@ fn df1_22_header_34_bytes_no_flags_and_full_record_roundtrip() {
         start_key: Some(b"k0".to_vec()),
         end_key: Some(b"k9".to_vec()),
       },
-      tier_spec: Some(JobTierSpec::for_level(2).with_key_domain(JobKeyDomain::MvccUserKey)),
+      tier_spec: Some(JobTierSpec::for_level(2).with_key_domain(FilterKeyDomain::UserKeyPrefix)),
       max_output_bytes: 8 * 1024 * 1024,
       can_drop_tombstones: true,
       input_level_li: vec![(0, SstId(11)), (1, SstId(12)), (1, SstId(13))],
@@ -220,8 +221,8 @@ fn df1_22_icode_default_bidirectional_evolution() {
     },
     tier_spec: Some(TierSpecWirePrev {
       block_size_byte: 16 * 1024,
-      compression: JobCompressionKind::Lz4Frame as u8,
-      filter: JobFilterKind::Bf8 as u8,
+      compression: CompressionKind::Lz4Frame as u8,
+      filter: 2,
       filter_param: 10,
       range_digest_max_len: 16,
       small_sst_omit_filter: false,

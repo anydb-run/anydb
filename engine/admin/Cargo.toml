@@ -23,6 +23,7 @@ anydb_spi_type.workspace = true
 anydb_store.workspace = true
 anydb_usage.workspace = true
 hlc_clock.workspace = true
+icode.workspace = true
 ihash.workspace = true
 itoa.workspace = true
 jiff.workspace = true

@@ -1,8 +1,9 @@
 //! Online `CREATE INDEX` entry points.
 
-use anydb_base::{ColId, cold_pin, hlc_to_tso_u64};
+use anydb_base::{ColId, hlc_to_tso_u64};
 use anydb_catalog::{IndexKind, IndexMeta, TableMeta, handle_col};
 use anydb_spi_kv::{KvStore, KvTxn};
+use hio_exec::cold_pin;
 
 use super::{
   CreateIndexReport, DdlCall, DdlExecutor, GinBackfillHost, HnswBuildCall, HnswBuildTarget,

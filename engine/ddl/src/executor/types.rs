@@ -10,7 +10,7 @@ use anydb_catalog::{
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_type::DeadlineMs;
-use anydb_store::{TableStore, decode_row, index_range};
+use anydb_store::{TableStore, index_range};
 use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -572,5 +572,5 @@ pub(crate) fn decode_projected(
   projection: &[ColId],
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
-  Ok(decode_row(raw, projection, store.meta(), aad)?)
+  Ok(store.decode(raw, projection, aad)?)
 }

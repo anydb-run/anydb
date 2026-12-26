@@ -1,8 +1,8 @@
 //! Table rows and the SQL transaction router.
 //!
 //! The crate is the last mile between SQL DML and the KV storage layer: it
-//! encodes persistent rows in the authenticated Row Format v2 layout (fixed
-//! nine-byte trailer with whole-frame CRC32 and `xmin`), keeps every read and
+//! encodes persistent rows in the compact O(1) Row v2 layout (fixed 13-byte
+//! trailer with whole-frame CRC32 and 64-bit `xmin`), keeps every read and
 //! write inside one physical table namespace, and drives pessimistic,
 //! optimistic and pipelined transactions through [`SqlTxn`].
 //!
@@ -13,21 +13,30 @@
 
 mod datum;
 mod error;
+mod resource_group;
 mod scope;
 mod spi_rel;
 mod store;
 mod txn;
 mod usage;
 
+pub use anydb_tuple::SSI_TAG;
 pub use datum::{
-  DecodedCell, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
-  decode_row_sparse, decode_row_with_lookup, decode_v2_col_borrowed, default_value,
-  encode_canonical_row, encode_row, encode_row_xmin, encode_row_xmin_with_cap, encode_v2_col,
-  parse_prepared_row,
+  DecodedCell, DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row,
+  decode_row, decode_row_projected, decode_row_projected_with_xmin, decode_row_sparse,
+  decode_row_with_lookup, decode_row_with_xmin, decode_v2_col_borrowed, default_value,
+  encode_canonical_row, encode_row, encode_row_xmin, encode_row_xmin_with_cap,
+  encode_table_row_xmin_with_cap, encode_v2_col, fixed_col_width, parse_prepared_row,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
+pub use resource_group::{
+  DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL,
+  DEFAULT_RESOURCE_GROUP_INTERNAL_BG, DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
+  DEFAULT_RESOURCE_GROUP_OLTP_HIGH, DEFAULT_RESOURCE_GROUP_THROTTLED, ResourceGroupPolicy,
+  TrafficClass,
+};
 pub use scope::{
-  SSI_PREFIX_SEP, SsiInterval, decode_epoch, index_range, row_prefix, row_range, ssi_range_bounds,
+  SsiInterval, decode_epoch, index_range, row_prefix, row_range, ssi_range_bounds,
   ssi_range_interval_li, ssi_table_range, ssi_write_key,
 };
 pub use spi_rel::{

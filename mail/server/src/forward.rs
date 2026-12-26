@@ -5,7 +5,7 @@ use anydb_mail_core::{
   forward_object_key, placement_for_size, worker_object_key,
 };
 use anydb_spi_kv::KvStore;
-use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
 use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_rel::RelRow;
 use anydb_spi_tenant::TriggerCtx;
@@ -13,6 +13,7 @@ use anydb_spi_type::TenantId;
 #[cfg(feature = "send")]
 use mail_auth_core::ArcSealer;
 use mail_auth_core::SrsCodec;
+use smtp_codec::split_mailbox_norm;
 
 #[cfg(feature = "send")]
 use crate::outbound::dkim_material_for;
@@ -20,7 +21,6 @@ use crate::{
   authcheck::AuthReport,
   error::{Error, Result},
   events::{MailEventPayload, MailEventStage, encode_arc_status, stage_mail_event_in_txn},
-  util::split_mailbox,
 };
 
 /// Inbound `RouteAction::Forward` execution parameters.
@@ -76,7 +76,7 @@ where
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);
   }
-  let Some((_, target_domain)) = split_mailbox(req.target)? else {
+  let Some((_, target_domain)) = split_mailbox_norm(req.target) else {
     return Err(Error::Config("invalid forward target"));
   };
   if plane
@@ -164,7 +164,7 @@ where
   {
     Ok(outbox) => Ok(outbox),
     Err(err) => {
-      let _ = plane.obj().delete(&canon_key).await;
+      let _ = plane.obj().delete(&canon_key, DeleteCond::any()).await;
       Err(err)
     }
   }
@@ -180,7 +180,7 @@ fn rewrite_forward_sender(
   if clean.is_empty() {
     return Ok(String::new());
   }
-  if let Ok(Some((_, dom))) = split_mailbox(clean)
+  if let Some((_, dom)) = split_mailbox_norm(clean)
     && dom == forwarder_domain
   {
     return Ok(clean.to_owned());
@@ -297,7 +297,7 @@ where
     .await;
 
   if let Err(err) = res {
-    let _ = plane.obj().delete(&obj_key).await;
+    let _ = plane.obj().delete(&obj_key, DeleteCond::any()).await;
     return Err(err);
   }
   Ok(message_id)

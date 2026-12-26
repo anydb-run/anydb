@@ -11,10 +11,11 @@ use anydb_kv_format::{
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn mvcc_key(prefix: &str, ts: u64, logical: u32) -> Vec<u8> {
-  let mut key = Vec::with_capacity(prefix.len() + 12);
+  let mut key = Vec::with_capacity(prefix.len() + 13);
   key.extend_from_slice(prefix.as_bytes());
   key.extend_from_slice(&ts.to_be_bytes());
   key.extend_from_slice(&logical.to_be_bytes());
+  key.push(0x01);
   key
 }
 
@@ -50,7 +51,7 @@ fn df1_23_user_key_prefix_multi_chunk_zero_false_negatives() -> TestResult {
     assert_eq!(decoded.key_domain(), FilterKeyDomain::UserKeyPrefix);
     assert_eq!(view.key_domain(), FilterKeyDomain::UserKeyPrefix);
 
-    // Query interior keys in every chunk using a different 12-byte MVCC trailer;
+    // Query interior keys in every chunk using a different 13-byte MVCC trailer;
     // both owned and borrowed filters must strip the trailer per `key_domain`.
     for i in 0_usize..1024 {
       if i % 256 == 0 || i % 256 == 255 {

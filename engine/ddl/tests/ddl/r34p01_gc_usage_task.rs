@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{gc_task_key, gc_task_prefix};
 use anydb_ddl::{Error as DdlError, GcBound, GcQueue, GcRoute, GcTask, GcTaskCtx, table_range};
-use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta};
+use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageDeltaRowKey};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, WriteCond, WriteItem,
@@ -31,7 +31,7 @@ fn usage_row_key(org_id: u64, db_id: u64, hour_ts: u64) -> TestResult<Vec<u8>> {
     engine_id: EngineId::PG.get(),
     hour_ts,
   };
-  let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_DELTA_SCHEMA));
+  let tbl = KvRelTable::new(USAGE_DELTA_SCHEMA.to_table_meta());
   Ok(
     tbl
       .row_key(&usage_key.shard_key(), &usage_key.to_handle())

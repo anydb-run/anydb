@@ -18,7 +18,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
   ColId, Datum, JsonbDoc, JsonbRef, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum,
-  SqlDecimal, SqlType, TableId, cold_stack, splitmix64,
+  SqlDecimal, SqlType, TableId, splitmix64,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
@@ -30,6 +30,7 @@ use anydb_plan::{
 use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{SqlTxn, TableStore};
+use hio_exec::cold_stack;
 use hio_sync::Mutex;
 use hipstr::{LocalHipByt, LocalHipStr};
 use ihash::{HashMap, HashSet};

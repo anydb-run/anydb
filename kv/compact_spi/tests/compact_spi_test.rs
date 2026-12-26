@@ -389,16 +389,12 @@ impl anydb_spi_obj::ObjStore for CountingObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &anydb_spi_obj::ObjKey) -> anydb_spi_obj::ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(
+  async fn delete(
     &self,
     key: &anydb_spi_obj::ObjKey,
-    expected_version: u64,
+    cond: anydb_spi_obj::DeleteCond,
   ) -> anydb_spi_obj::ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(

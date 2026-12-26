@@ -1,11 +1,15 @@
 //! Prefix-compressed SST data block backed by `prefix_block` with explicit compression framing.
 
-use core::mem;
+use core::{cmp::Ordering, mem};
 use std::borrow::Cow;
 
 use prefix_block::{
   Block, BlockBuilder as PrefixBuilder, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
   ScanState as PrefixScanState,
+};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32},
 };
 
 use crate::{
@@ -82,6 +86,20 @@ impl BlockBuilder {
 
   /// Appends one strictly sorted entry `(key, kind, val)` to the block.
   pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<()> {
+    self.push_with_cmp(key, kind, val, Ord::cmp)
+  }
+
+  /// Appends one entry strictly ordered according to `cmp` to the block.
+  pub fn push_with_cmp<F>(
+    &mut self,
+    key: &[u8],
+    kind: EntryKind,
+    val: &[u8],
+    cmp: F,
+  ) -> FormatResult<()>
+  where
+    F: FnMut(&[u8], &[u8]) -> Ordering,
+  {
     let val_bytes = if kind == EntryKind::Delete {
       &[][..]
     } else {
@@ -93,7 +111,7 @@ impl BlockBuilder {
     self.val_scratch.extend_from_slice(val_bytes);
     self
       .inner
-      .push(key, &self.val_scratch)
+      .push_with_cmp(key, &self.val_scratch, cmp)
       .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
     Ok(())
   }
@@ -142,46 +160,15 @@ impl BlockBuilder {
   }
 }
 
-#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 struct BlockHeader {
-  ver: [u8; 2],
+  ver: U16,
   codec: u8,
-  raw_len: [u8; 4],
+  raw_len: U32,
 }
 
 const _: () = assert!(mem::size_of::<BlockHeader>() == BLOCK_HEADER_LEN);
-
-#[inline]
-fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
-  let (head, rest) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(*head)
-}
-
-#[inline]
-fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
-  let (&b, rest) = src.split_first().ok_or(FormatErr::Truncated)?;
-  *src = rest;
-  Ok(b)
-}
-
-impl BlockHeader {
-  #[inline]
-  fn write_to(&self, out: &mut Vec<u8>) {
-    out.extend_from_slice(&self.ver);
-    out.push(self.codec);
-    out.extend_from_slice(&self.raw_len);
-  }
-
-  #[inline]
-  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
-    Ok(Self {
-      ver: take_bytes::<2>(src)?,
-      codec: take_u8(src)?,
-      raw_len: take_bytes::<4>(src)?,
-    })
-  }
-}
 
 fn finish_block_bytes(
   actual_codec: CompressionKind,
@@ -190,12 +177,12 @@ fn finish_block_bytes(
 ) -> FormatResult<Vec<u8>> {
   let _ = checked_u32(payload.len())?;
   let hdr = BlockHeader {
-    ver: FORMAT_VER.to_le_bytes(),
+    ver: U16::new(FORMAT_VER),
     codec: actual_codec as u8,
-    raw_len: raw_len.to_le_bytes(),
+    raw_len: U32::new(raw_len),
   };
   let mut out = Vec::with_capacity(BLOCK_HEADER_LEN + payload.len() + 4);
-  hdr.write_to(&mut out);
+  out.extend_from_slice(hdr.as_bytes());
   out.extend_from_slice(payload);
   let sum = crc32c(&out);
   out.extend_from_slice(&sum.to_le_bytes());
@@ -223,14 +210,15 @@ fn verify_block_header(raw: &[u8]) -> FormatResult<(CompressionKind, usize, usiz
   if expected != actual {
     return Err(FormatErr::CorruptCrc { expected, actual });
   }
-  let mut cur = body;
-  let hdr = BlockHeader::read_from(&mut cur)?;
-  let ver = u16::from_le_bytes(hdr.ver);
+  let Ok((hdr, _)) = BlockHeader::ref_from_prefix(body) else {
+    return Err(FormatErr::Truncated);
+  };
+  let ver = hdr.ver.get();
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
   let codec = CompressionKind::from_tag(hdr.codec)?;
-  let raw_len = u32::from_le_bytes(hdr.raw_len) as usize;
+  let raw_len = hdr.raw_len.get() as usize;
   Ok((codec, raw_len, crc_off))
 }
 
@@ -268,7 +256,15 @@ impl DataBlock {
 
   /// Binary-searches restart points and scans at most one group to find `target`.
   pub fn get(&self, target: &[u8]) -> FormatResult<Option<BlockLookup>> {
-    let Some(val) = self.block.get(target) else {
+    self.get_with_cmp(target, Ord::cmp)
+  }
+
+  /// Binary-searches restart points and scans one group under custom key order `cmp`.
+  pub fn get_with_cmp<F>(&self, target: &[u8], cmp: F) -> FormatResult<Option<BlockLookup>>
+  where
+    F: FnMut(&[u8], &[u8]) -> Ordering,
+  {
+    let Some(val) = self.block.get_with_cmp(target, cmp) else {
       return Ok(None);
     };
     decode_val(val).map(Some)
@@ -287,6 +283,17 @@ impl DataBlock {
   pub fn seek(&self, target: &[u8]) -> DataBlockCursor<'_> {
     DataBlockCursor {
       inner: self.block.seek(target),
+    }
+  }
+
+  /// Returns a borrowed zero-allocation cursor positioned at the first key `>= target` under `cmp`.
+  #[inline]
+  pub fn seek_with_cmp<F>(&self, target: &[u8], cmp: F) -> DataBlockCursor<'_>
+  where
+    F: FnMut(&[u8], &[u8]) -> Ordering,
+  {
+    DataBlockCursor {
+      inner: self.block.seek_with_cmp(target, cmp),
     }
   }
 

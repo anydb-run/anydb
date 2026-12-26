@@ -4,70 +4,15 @@ use anydb_mock_proto::{MockEventEmit, MockEventTxnSink, MockModule, MockTriggerR
 use anydb_spi_proto::{
   EmptyModule, EventEmitSpi, EventStageReq, ModuleChain, ProtoErr, ServerModuleSet,
 };
-use anydb_spi_rel::{CdcMode, StaticHandleLayout, TableKind, TableSchema, WritePolicy};
 use anydb_spi_tenant::{
   DEFAULT_MAX_DEPTH, EventInput, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
-use anydb_spi_type::{ColId, ColSchema, EngineId, SqlType, TableId, TenantId};
-
-const PG_COL_LI: &[ColSchema] = &[ColSchema {
-  col_id: ColId::new(1),
-  name: "oid",
-  ty: SqlType::Oid,
-  not_null: true,
-}];
-
-const PG_SCHEMA_LI: &[TableSchema] = &[TableSchema {
-  table_id: TableId::new(100),
-  name: "pg_mock_catalog",
-  kind: TableKind::Static,
-  shard_by: &[],
-  col_li: PG_COL_LI,
-  handle: StaticHandleLayout::IntPk(ColId::new(1)),
-  index_li: &[],
-  cdc_mode: CdcMode::Row,
-  write_policy: WritePolicy::ReadOnly,
-  hidden_col_li: &[],
-}];
-
-const VALKEY_COL_LI: &[ColSchema] = &[ColSchema {
-  col_id: ColId::new(1),
-  name: "slot",
-  ty: SqlType::Int4,
-  not_null: true,
-}];
-
-const VALKEY_SCHEMA_LI: &[TableSchema] = &[
-  TableSchema {
-    table_id: TableId::new(200),
-    name: "vk_slot_map",
-    kind: TableKind::Static,
-    shard_by: &[],
-    col_li: VALKEY_COL_LI,
-    handle: StaticHandleLayout::IntPk(ColId::new(1)),
-    index_li: &[],
-    cdc_mode: CdcMode::Row,
-    write_policy: WritePolicy::ReadOnly,
-    hidden_col_li: &[],
-  },
-  TableSchema {
-    table_id: TableId::new(201),
-    name: "vk_acl_rule",
-    kind: TableKind::Static,
-    shard_by: &[],
-    col_li: VALKEY_COL_LI,
-    handle: StaticHandleLayout::IntPk(ColId::new(1)),
-    index_li: &[],
-    cdc_mode: CdcMode::Row,
-    write_policy: WritePolicy::ReadOnly,
-    hidden_col_li: &[],
-  },
-];
+use anydb_spi_type::{EngineId, TenantId};
 
 #[test]
-fn module_chain_aggregates_desc_and_static_schemas() {
-  let pg_mod = MockModule::<0>::new("pg", 5432, PG_SCHEMA_LI);
-  let vk_mod = MockModule::<3>::new("valkey", 6379, VALKEY_SCHEMA_LI);
+fn module_chain_aggregates_desc() {
+  let pg_mod = MockModule::<0>::new("pg", 5432);
+  let vk_mod = MockModule::<3>::new("valkey", 6379);
   let chain: ModuleChain<ModuleChain<EmptyModule, MockModule<0>>, MockModule<3>> =
     EmptyModule.chain(pg_mod).chain(vk_mod);
 
@@ -81,12 +26,6 @@ fn module_chain_aggregates_desc_and_static_schemas() {
   assert_eq!(desc_li[0].default_port, 5432);
   assert_eq!(desc_li[1].name, "valkey");
   assert_eq!(desc_li[1].default_port, 6379);
-
-  let schema_li = chain.static_schema_li();
-  assert_eq!(schema_li.len(), 3);
-  assert_eq!(schema_li[0].name, "pg_mock_catalog");
-  assert_eq!(schema_li[1].name, "vk_slot_map");
-  assert_eq!(schema_li[2].name, "vk_acl_rule");
 }
 
 #[test]
@@ -264,10 +203,10 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
 
 #[test]
 fn proto_conformance_suite_passes() {
-  let pg_mod = MockModule::<0>::new("pg", 5432, PG_SCHEMA_LI);
-  let vk_mod = MockModule::<3>::new("valkey", 6379, VALKEY_SCHEMA_LI);
+  let pg_mod = MockModule::<0>::new("pg", 5432);
+  let vk_mod = MockModule::<3>::new("valkey", 6379);
   let chain = EmptyModule.chain(pg_mod).chain(vk_mod);
-  conformance::check_server_module_set(&chain, EngineId::PG, EngineId::S3, 2, 3)
+  conformance::check_server_module_set(&chain, EngineId::PG, EngineId::S3, 2)
     .expect("server module set conformance");
 
   let tenant = TenantId::new(13).expect("non-zero tenant");
@@ -293,28 +232,19 @@ fn proto_conformance_suite_passes() {
 }
 
 #[test]
-fn check_server_module_set_rejects_engine_port_and_table_conflicts() {
-  let pg_mod = MockModule::<0>::new("pg", 5432, PG_SCHEMA_LI);
-  let dup_engine = MockModule::<0>::new("pg_dup", 5433, &[]);
+fn check_server_module_set_rejects_engine_and_port_conflicts() {
+  let pg_mod = MockModule::<0>::new("pg", 5432);
+  let dup_engine = MockModule::<0>::new("pg_dup", 5433);
   let dup_chain = EmptyModule.chain(pg_mod).chain(dup_engine);
   assert_eq!(
-    conformance::check_server_module_set(&dup_chain, EngineId::PG, EngineId::S3, 2, 1).unwrap_err(),
+    conformance::check_server_module_set(&dup_chain, EngineId::PG, EngineId::S3, 2).unwrap_err(),
     Box::from("duplicate EngineId detected in ServerModuleSet")
   );
 
-  let dup_port_mod = MockModule::<3>::new("valkey_dup_port", 5432, &[]);
+  let dup_port_mod = MockModule::<3>::new("valkey_dup_port", 5432);
   let port_chain = EmptyModule.chain(pg_mod).chain(dup_port_mod);
   assert_eq!(
-    conformance::check_server_module_set(&port_chain, EngineId::PG, EngineId::S3, 2, 1)
-      .unwrap_err(),
+    conformance::check_server_module_set(&port_chain, EngineId::PG, EngineId::S3, 2).unwrap_err(),
     Box::from("duplicate default_port detected in ServerModuleSet")
-  );
-
-  let dup_table_mod = MockModule::<3>::new("valkey_dup_table", 6379, PG_SCHEMA_LI);
-  let table_chain = EmptyModule.chain(pg_mod).chain(dup_table_mod);
-  assert_eq!(
-    conformance::check_server_module_set(&table_chain, EngineId::PG, EngineId::S3, 2, 2)
-      .unwrap_err(),
-    Box::from("duplicate static TableId detected in ServerModuleSet")
   );
 }

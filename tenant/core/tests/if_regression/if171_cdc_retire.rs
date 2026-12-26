@@ -10,12 +10,13 @@ use std::thread::sleep;
 use anydb_spi_kv::CdcSource;
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, ProtoErr};
 use anydb_spi_tenant::{
-  AuthReq, Error as SpiError, EventInput, EventScope, TenantAuthSpi, TriggerCtx,
+  EngineAuthSpi, EngineLoginReq, EventInput, EventScope, TenantErr, TriggerCtx,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, RuleArgs, TenantPlane};
+use hio_sync::AbortSource;
 
-use crate::helpers::{HookKvStore, TestSink, block_on, session};
+use crate::helpers::{HookKvStore, TestSink, auth_lookup, block_on, session};
 
 #[test]
 fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
@@ -193,17 +194,22 @@ fn if171_raw_apply_cdc_invalidates_retired_gate_meta_and_rules() {
     assert!(matches!(post_stage, Err(ProtoErr::EmitFailed(_))));
     assert!(post_sink.puts.is_empty());
 
-    let req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let t1_hint = format!("#{}", t1.get());
+    let req = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: Some(t1),
-      route_slug: None,
-      principal_name: "root",
-      credential_kind: 1,
-      credential: b"",
-      is_tls: true,
+      tenant_hint: Some(&t1_hint),
       sni_host: None,
+      principal_name: "root",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
     };
-    assert_eq!(remote.authenticate(&req).await, Err(SpiError::GateBlocked));
+    assert_eq!(
+      remote.resolve_auth(&req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
+    );
   });
 }
 
@@ -409,8 +415,10 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
     let _ = remote.load_gate(child).await.expect("load child gate only");
     let _ = remote.load_gate(t1).await.expect("load t1 gate only");
     remote.prepare_tenant(t2).await.expect("warm t2");
+    let abort_t2 = AbortSource::new();
+    let tok_t2 = abort_t2.token();
     let _lease_t2 = remote
-      .acquire_lease(&session(t2, 1, EngineId::PG))
+      .acquire_conn_lease(&auth_lookup(t2, 1, EngineId::PG), None, &tok_t2)
       .await
       .expect("t2 lease");
     let _ = remote.sync_gate_cdc().await.expect("initial sync");
@@ -483,19 +491,21 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
     assert!(remote.cached_tenant(child).is_none());
     assert!(matches!(remote.load_gate(t1).await, Err(Error::NotFound)));
 
-    let auth_req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let t1_hint = format!("#{}", t1.get());
+    let auth_req = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: Some(t1),
-      route_slug: None,
-      principal_name: "root",
-      credential_kind: 1,
-      credential: b"",
-      is_tls: true,
+      tenant_hint: Some(&t1_hint),
       sni_host: None,
+      principal_name: "root",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
     };
     assert_eq!(
-      remote.authenticate(&auth_req).await,
-      Err(SpiError::GateBlocked)
+      remote.resolve_auth(&auth_req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
     );
 
     // Sibling t2's gate, rules, and active connection lease remain completely intact.

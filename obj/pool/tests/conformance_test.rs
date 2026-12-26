@@ -1,7 +1,7 @@
 use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
-use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 
 fn make_ec_pool(pool_id: u32, prefix: &str, profile: EcProfile) -> PoolCfg<MemObjStore> {
@@ -55,19 +55,19 @@ async fn pool_cluster_list_page_skips_tombstones_accurately() {
   }
   assert!(
     cluster
-      .delete(&ObjKey::parse("p/02").unwrap())
+      .delete(&ObjKey::parse("p/02").unwrap(), DeleteCond::any())
       .await
       .unwrap()
   );
   assert!(
     cluster
-      .delete(&ObjKey::parse("p/04").unwrap())
+      .delete(&ObjKey::parse("p/04").unwrap(), DeleteCond::any())
       .await
       .unwrap()
   );
   assert!(
     cluster
-      .delete(&ObjKey::parse("p/05").unwrap())
+      .delete(&ObjKey::parse("p/05").unwrap(), DeleteCond::any())
       .await
       .unwrap()
   );

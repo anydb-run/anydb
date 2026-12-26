@@ -17,6 +17,7 @@ workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 hio.workspace = true
+hio_sync.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]

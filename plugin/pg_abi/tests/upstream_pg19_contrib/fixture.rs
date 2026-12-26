@@ -84,11 +84,12 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
   );
 
   let srf = host.func("c_gen_squares", 1);
-  let square_row_li = srf
-    .eval_set(&[OwnedDatum::Int4(4)], &mut host)
+  let mut square_buf = anydb_spi_plugin::PluginSetBuf::new();
+  srf
+    .eval_set(&[OwnedDatum::Int4(4)], &mut host, &mut square_buf)
     .map_err(AbiError::from)?;
   assert_eq!(
-    square_row_li,
+    square_buf.to_rows(),
     vec![
       vec![OwnedDatum::Int4(1)],
       vec![OwnedDatum::Int4(4)],

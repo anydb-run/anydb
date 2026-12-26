@@ -2,6 +2,7 @@
 
 use core::{cell::Cell, future::Future, time::Duration};
 
+use crc32c_simd::Crc32cHasher;
 use hio::{Either, select, time::timeout};
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
@@ -10,7 +11,7 @@ use hio_rpc::{
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
-use quepaxa_io::{Slot, Snapshot, crc32};
+use quepaxa_io::{Slot, Snapshot};
 
 use crate::{
   codec::{from_wire_voter_cfg, to_wire_voter_cfg},
@@ -20,7 +21,7 @@ use crate::{
     SVC_WITNESS, SnapChunkMsg, SnapCreditMsg, SnapEndMsg, SnapStreamMeta, SnapStreamReq,
   },
   snap_budget::{SnapBudget, SnapBudgetGuard},
-  spool::{Crc32Stream, SnapSpoolStore},
+  spool::SnapSpoolStore,
 };
 
 /// Snapshot streaming limits shared by sender and receiver.
@@ -491,7 +492,7 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
     cleanup_errs,
   } = ctx;
   let mut state_byte = Vec::new();
-  let mut spool_crc = Crc32Stream::new();
+  let mut stream_crc = Crc32cHasher::new();
   let mut total_guard = SnapBudgetGuard::empty(budget);
   let mut received_bytes = 0_usize;
   let mut expected_seq = 0_u64;
@@ -527,6 +528,7 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
         }
 
         let guard = acquire_chunk_with_budget(budget, use_mem, chunk_len, call_budget).await?;
+        stream_crc.update(&chunk.data);
         if use_mem {
           total_guard.merge(guard);
           state_byte.extend_from_slice(&chunk.data);
@@ -541,7 +543,6 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
               spool.insert(created)
             }
           };
-          spool_crc.update(&chunk.data);
           spool_store
             .write_chunk(dst, chunk.data)
             .await
@@ -580,25 +581,20 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
           || received_bytes != total_bytes
           || end.chunk_cnt != expected_seq
           || end.crc32 != meta.crc32
+          || stream_crc.finalize() != meta.crc32
         {
+          if let Some(file) = spool.take() {
+            spool_store.cleanup_file(file, cleanup_errs).await;
+          }
           return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
         }
         let assembled = match spool.take() {
-          Some(file) => {
-            if spool_crc.finalize() != meta.crc32 {
-              spool_store.cleanup_file(file, cleanup_errs).await;
-              return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
-            }
-            spool_store
-              .finish_read(file, cleanup_errs)
-              .await
-              .map_err(PullBodyErr::Stream)?
-          }
+          Some(file) => spool_store
+            .finish_read(file, cleanup_errs)
+            .await
+            .map_err(PullBodyErr::Stream)?,
           None => state_byte,
         };
-        if crc32(&assembled) != meta.crc32 {
-          return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
-        }
         let voter_cfg = meta
           .voter_cfg
           .clone()
@@ -624,7 +620,7 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
           pending_cfg,
           origin_watermarks,
         };
-        if !snap.verify() {
+        if !snap.verify_meta() {
           return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));
         }
         return Ok(snap);

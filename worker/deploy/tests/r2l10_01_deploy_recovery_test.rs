@@ -1,6 +1,6 @@
 //! Regression tests for `R2L10_01`:
 //! - `recover()` must never roll back a committed higher version (`v2`) when a
-//!   stale `jobs/v1.json` marker survives;
+//!   stale `jobs/v1` marker survives;
 //! - `reconcile_crons()` must converge incrementally via upserts before removing
 //!   obsolete jobs so a mid-upgrade failure never leaves crons wiped.
 
@@ -15,37 +15,35 @@ use anydb_spi_cron::{
 };
 use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{JobId, TenantId};
-use anydb_spi_worker::WorkerChunkKind;
 use anydb_worker_deploy::{
-  BUNDLE_SCHEMA_VER, BundleChunk, BundleManifest, DEFAULT_COMPAT_DATE, DeployErr,
-  ENCODING_IDENTITY, WorkerDeployer, chunk_crc32_hex,
+  BundleChunk, BundleManifest, ChunkEncoding, ChunkKind, DEFAULT_COMPAT_DATE, DeployErr, DeployJob,
+  WorkerDeployer, chunk_crc32,
 };
 
 type BuiltManifest = (BundleManifest, Vec<(String, Vec<u8>)>);
 
 fn build_manifest(name: &str, entry: &[u8], chunk: &[u8], cron_li: Vec<String>) -> BuiltManifest {
   let mut manifest = BundleManifest {
-    schema_ver: BUNDLE_SCHEMA_VER,
     tenant_id: 7,
     name: name.to_owned(),
-    etag: String::new(),
+    etag: [0_u8; 32],
     compat_date: String::from(DEFAULT_COMPAT_DATE),
     compat_flag_li: Vec::new(),
     entry: String::from("index.js"),
     chunk_li: vec![
       BundleChunk {
         path: String::from("index.js"),
-        kind: WorkerChunkKind::Esm,
-        size: entry.len(),
-        crc32: chunk_crc32_hex(entry),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Esm,
+        size: entry.len() as u64,
+        crc32: chunk_crc32(entry),
+        encoding: ChunkEncoding::Identity,
       },
       BundleChunk {
         path: String::from("mod.js"),
-        kind: WorkerChunkKind::Esm,
-        size: chunk.len(),
-        crc32: chunk_crc32_hex(chunk),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Esm,
+        size: chunk.len() as u64,
+        crc32: chunk_crc32(chunk),
+        encoding: ChunkEncoding::Identity,
       },
     ],
     binding_li: Vec::new(),
@@ -157,16 +155,23 @@ async fn recover_ignores_stale_v1_job_after_v2_committed_and_cleans_marker() {
     .deploy(manifest_v2, &payload_v2, 1_700_000_200)
     .await
     .unwrap();
+  let v2_etag_s = v2.etag_str();
 
-  // Re-plant a stale jobs/{v1_etag}.json with target_rev = 1 (simulating v1
+  // Re-plant a stale jobs/{v1_etag} with target_rev = 1 (simulating v1
   // crashing before cleaning its job marker while v2 has already committed rev=2).
-  let stale_job_key = ObjKey::parse(&format!("worker/7/ops/jobs/{}.json", v1.etag)).unwrap();
-  let stale_job = format!(
-    r#"{{"etag":"{}","entry":"index.js","created_sec":1700000100,"target_rev":1}}"#,
-    v1.etag
-  );
+  let stale_job_key = ObjKey::parse(&format!("worker/7/ops/jobs/{}", v1.etag_str())).unwrap();
+  let stale_job = DeployJob {
+    etag: v1.etag,
+    entry: String::from("index.js"),
+    created_sec: 1_700_000_100,
+    target_rev: 1,
+  };
   obj
-    .put(&stale_job_key, stale_job.as_bytes(), PutCond::overwrite())
+    .put(
+      &stale_job_key,
+      &stale_job.encode_frame(),
+      PutCond::overwrite(),
+    )
     .await
     .unwrap();
 
@@ -187,12 +192,12 @@ async fn recover_ignores_stale_v1_job_after_v2_committed_and_cleans_marker() {
   let cron_li = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   assert_eq!(cron_li.len(), 2);
   assert!(cron_li.iter().all(|job| match &job.action {
-    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{}", v2.etag)),
+    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{v2_etag_s}")),
     CronAction::DbCmd { .. } => false,
   }));
 
   // Also cover the case where v1 crashed BEFORE swap_pointer (target_rev = 1)
-  // and v2 then deployed cleanly at rev = 1, leaving stale jobs/{v1_etag}.json.
+  // and v2 then deployed cleanly at rev = 1, leaving stale jobs/{v1_etag}.
   let obj2 = MemObjStore::new();
   let cron2 = KvCronStore::new(MemKvStore::new());
   let deployer2 = WorkerDeployer::new(obj2.clone(), cron2.clone());
@@ -204,15 +209,11 @@ async fn recover_ignores_stale_v1_job_after_v2_committed_and_cleans_marker() {
     )
     .await
     .unwrap();
-  let stale_before_swap = ObjKey::parse(&format!("worker/7/api/jobs/{}.json", v1.etag)).unwrap();
-  let stale_before_swap_json = format!(
-    r#"{{"etag":"{}","entry":"index.js","created_sec":1700000100,"target_rev":1}}"#,
-    v1.etag
-  );
+  let stale_before_swap = ObjKey::parse(&format!("worker/7/api/jobs/{}", v1.etag_str())).unwrap();
   obj2
     .put(
       &stale_before_swap,
-      stale_before_swap_json.as_bytes(),
+      &stale_job.encode_frame(),
       PutCond::overwrite(),
     )
     .await
@@ -305,7 +306,9 @@ async fn reconcile_crons_second_upsert_failure_preserves_existing_jobs_without_p
     .expect("existing 2nd cron must remain intact on 2nd upsert failure");
   assert_eq!(surviving_job1.expr.as_ref(), "*/2 * * * *");
   match &surviving_job1.action {
-    CronAction::WorkerFn { target, .. } => assert!(target.ends_with(&format!("@{}", v1.etag))),
+    CronAction::WorkerFn { target, .. } => {
+      assert!(target.ends_with(&format!("@{}", v1.etag_str())));
+    }
     CronAction::DbCmd { .. } => panic!("expected WorkerFn"),
   }
 
@@ -326,7 +329,9 @@ async fn reconcile_crons_second_upsert_failure_preserves_existing_jobs_without_p
   assert_eq!(remove_cnt.get(), 1);
   assert_eq!(final_jobs[0].expr.as_ref(), "*/10 * * * *");
   match &final_jobs[0].action {
-    CronAction::WorkerFn { target, .. } => assert!(target.ends_with(&format!("@{}", v3.etag))),
+    CronAction::WorkerFn { target, .. } => {
+      assert!(target.ends_with(&format!("@{}", v3.etag_str())));
+    }
     CronAction::DbCmd { .. } => panic!("expected WorkerFn"),
   }
 }

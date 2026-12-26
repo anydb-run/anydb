@@ -3,11 +3,11 @@
 
 use core::net::Ipv4Addr;
 
-use anydb_rel_sys::{
-  ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
-};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
-use anydb_spi_rel::{RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_rel::{
+  RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ResourceRow, ResourceRowKey,
+  ShardKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
+};
 use anydb_spi_tenant::{AuthSession, EventInput, EventScope, TriggerCtx};
 use anydb_spi_type::{
   ColId, Datum, EngineId, EngineMask, IndexId, TenantId, normalize_fn_module_path,

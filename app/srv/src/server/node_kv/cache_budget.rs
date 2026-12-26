@@ -525,14 +525,25 @@ pub(super) async fn open_core_hybrid_cache(
   Ok((cache, ctrl_handle))
 }
 
-/// Flushes and closes [`RegionCache`] only after RPC, mailbox, lease drain, and ctrl loops exit.
-pub(super) fn spawn_cache_shutdown_drain(
-  cache: HybridCache<NodeObjStore, PlatDriver, HybridAdmit>,
-  ctrl_h: ListenerHandle,
-  mailbox_h: Option<ListenerHandle>,
-  lease_h: ListenerHandle,
-  rpc_h: Option<ListenerHandle>,
-) -> Result<ListenerHandle> {
+pub(super) struct CacheDrainHandles {
+  pub(super) cache: HybridCache<NodeObjStore, PlatDriver, HybridAdmit>,
+  pub(super) ctrl_h: ListenerHandle,
+  pub(super) mailbox_h: Option<ListenerHandle>,
+  pub(super) lease_h: ListenerHandle,
+  pub(super) compact_h: Option<ListenerHandle>,
+  pub(super) rpc_h: Option<ListenerHandle>,
+}
+
+/// Flushes and closes [`RegionCache`] only after RPC, mailbox, lease, compaction, and ctrl loops exit.
+pub(super) fn spawn_cache_shutdown_drain(drain: CacheDrainHandles) -> Result<ListenerHandle> {
+  let CacheDrainHandles {
+    cache,
+    ctrl_h,
+    mailbox_h,
+    lease_h,
+    compact_h,
+    rpc_h,
+  } = drain;
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     if let Some(h) = rpc_h {
       let _ = h.await;
@@ -541,6 +552,9 @@ pub(super) fn spawn_cache_shutdown_drain(
       let _ = h.await;
     }
     let _ = lease_h.await;
+    if let Some(h) = compact_h {
+      let _ = h.await;
+    }
     let _ = ctrl_h.await;
     if let Err(err) = cache.close().await {
       log::warn!("hybrid cache shutdown close failed: {err}");

@@ -14,8 +14,8 @@ use anydb_obj_pool::{
   PoolState, PutEcOpts, single_drive_profile,
 };
 use anydb_spi_obj::{
-  Checksum, CodecKind, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec, StreamClass,
+  Checksum, CodecKind, DeleteCond, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{spawn_local, time::sleep};
@@ -150,12 +150,8 @@ impl ObjStore for HookStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(
@@ -767,7 +763,13 @@ async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
   cluster.commit_expand_persisted(t3).await.unwrap();
 
   let head_key = ObjKey::parse("sys/pool/topo/head").unwrap();
-  assert!(meta.inner.delete(&head_key).await.unwrap());
+  assert!(
+    meta
+      .inner
+      .delete(&head_key, DeleteCond::any())
+      .await
+      .unwrap()
+  );
 
   let (p1r, _) = make_pool(1, "lp", EcProfile::new(4, 2, 256).unwrap(), "standard");
   let (p2r, _) = make_pool(2, "lp2", EcProfile::new(4, 2, 256).unwrap(), "hot");

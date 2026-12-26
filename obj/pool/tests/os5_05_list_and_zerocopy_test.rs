@@ -7,8 +7,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
 use anydb_spi_obj::{
-  CodecKind, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamClass, StreamGetReq,
+  CodecKind, DeleteCond, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamGetReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::Runtime;
@@ -49,12 +49,8 @@ impl ObjStore for CountMetaStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
@@ -203,7 +199,12 @@ fn os5_05_list_page_ec_corrupt_summary_falls_back_to_single_meta_get() -> TestRe
       .list_page(&ListPageReq::prefix("sys/pool/list/fb/02", 8))
       .await?;
     assert_eq!(raw_list.item_li.len(), 1);
-    assert!(meta.inner.delete(&raw_list.item_li[0].key).await?);
+    assert!(
+      meta
+        .inner
+        .delete(&raw_list.item_li[0].key, DeleteCond::any())
+        .await?
+    );
     let corrupt_summary = ObjKey::parse("sys/pool/list/fb/02\x01corrupt")?;
     meta
       .inner

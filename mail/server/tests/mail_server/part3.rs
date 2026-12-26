@@ -4,10 +4,11 @@ use super::*;
 fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
   use core::cell::Cell;
 
-  use anydb_mail_core::{OutboxRecord, schema_to_table_meta};
+  use anydb_mail_core::OutboxRecord;
   use anydb_spi_kv::KeyRange;
   use anydb_spi_obj::{
-    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+    DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+    RangeSpec,
   };
   use anydb_spi_rel::StaticTable;
   use anydb_spi_type::{ColId, Epoch, IndexId};
@@ -48,12 +49,8 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       self.inner.head(key).await
     }
 
-    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-      self.inner.delete(key).await
-    }
-
-    async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-      self.inner.delete_if_version(key, expected_version).await
+    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+      self.inner.delete(key, cond).await
     }
 
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -166,7 +163,9 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
 
     // Outbound submit fault 1: fail outbox write (via unique constraint on tenant_id after 1 seed row)
     // -> message, outbox, account, event all absent/unchanged.
-    let mut bad_outbox_meta = schema_to_table_meta(&OutboxRecord::SCHEMA);
+    let mut bad_outbox_meta = OutboxRecord::SCHEMA
+      .to_table_meta()
+      .with_db_schema(DatabaseId::new(1), SchemaId::new(1));
     bad_outbox_meta.index_li.push(
       anydb_spi_rel::IndexMeta::new(
         IndexId::new(2),
@@ -212,10 +211,11 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       server.commit_tx(sub_fail_outbox).await,
       Err(Error::Mail(_))
     ));
-    server
-      .plane()
-      .rel()
-      .register_table(schema_to_table_meta(&OutboxRecord::SCHEMA));
+    server.plane().rel().register_table(
+      OutboxRecord::SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
     assert_eq!(
       count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await,
       0

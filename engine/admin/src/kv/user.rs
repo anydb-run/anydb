@@ -20,7 +20,7 @@ use crate::{
   error::{Error, Result},
   key::{
     ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, GLOBAL_NAME_PRINCIPAL_ORG, PRINCIPAL_USER, decode_rel_row,
-    rel_row_key, schema_to_table_meta,
+    rel_row_key,
   },
   model::{AdminIdentity, DbEngine, DbGrantView, MutationCommit, Page, UserView},
   spi::{UserAdminSpi, UserBindReq, UserRotateReq},
@@ -40,8 +40,8 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       return Ok(Vec::new());
     }
     let tenant = self.lookup_tenant_row(org_id.get(), budget).await?;
-    let ptbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
-    let pgl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_PG_SCHEMA));
+    let ptbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
+    let pgl = KvRelTable::new(PRINCIPAL_PG_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(org_id.get());
 
     let mut p_keys = Vec::with_capacity(uid_li.len());
@@ -236,7 +236,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       .begin_rel(target.get(), CredentialRow::TABLE, budget)
       .await?;
 
-    let ctbl = KvRelTable::new(schema_to_table_meta(&CREDENTIAL_SCHEMA));
+    let ctbl = KvRelTable::new(CREDENTIAL_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(target.get());
     let mut idx_prefix = ctbl
       .index_key(
@@ -417,7 +417,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     identity.require_viewer()?;
     let target = identity.resolve_org(org_id)?;
     let limit = Self::page_limit(limit);
-    let ptbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+    let ptbl = KvRelTable::new(PRINCIPAL_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(target.get());
     let full = ptbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
     let begin = match after {
@@ -451,7 +451,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     let has_more = pair_li.len() > limit;
     let mut principal_li = Vec::with_capacity(limit);
     let mut pg_keys = Vec::with_capacity(limit);
-    let pgl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_PG_SCHEMA));
+    let pgl = KvRelTable::new(PRINCIPAL_PG_SCHEMA.to_table_meta());
     for pair in pair_li.into_iter().take(limit) {
       let mut row: PrincipalRow = decode_rel_row(&pair.val)?;
       row.tenant_id = target.get();
@@ -506,7 +506,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       return Err(Error::InvalidInput("db_id and user_id must be positive"));
     }
     let target = identity.resolve_org(org_id)?;
-    let rkey = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA))
+    let rkey = KvRelTable::new(RESOURCE_SCHEMA.to_table_meta())
       .row_key(
         &ShardKey::from_u64(target.get()),
         &ResourceRowKey {
@@ -620,7 +620,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
   ) -> Result<Vec<DbGrantView>> {
     identity.require_viewer()?;
     let target = identity.resolve_org(org_id)?;
-    let tbl = KvRelTable::new(schema_to_table_meta(&GRANT_SCHEMA));
+    let tbl = KvRelTable::new(GRANT_SCHEMA.to_table_meta());
     let full = tbl
       .row_range(&ShardKey::from_u64(target.get()))
       .map_err(|_| Error::Corrupt)?;

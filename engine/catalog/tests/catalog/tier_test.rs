@@ -3,22 +3,18 @@
 use std::error::Error;
 
 use anydb_base::{
-  ColId, DatabaseId, Error as BaseError, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch,
-  StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch, StorageTier, TableId,
+  TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, Error as CatalogError, FIRST_USER_OID, IndexKeyAttr, IndexMeta,
-  MetaObject, OBJ_HEADER_LEN, ReplicaIdentity, Result as CatalogResult, SYS_NODE_LEASE,
-  SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SchemaDiff, SchemaDiffKind, TableMeta, is_meta_key,
-  is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key,
+  MetaObject, ObjHeader, ReplicaIdentity, Result as CatalogResult, SYS_NODE_LEASE, SYS_SCHEMA_DIFF,
+  SYS_SCHEMA_VER, SchemaDiff, SchemaDiffKind, TableMeta, is_meta_key, is_system_key,
+  node_lease_key, repl_slot_key, repl_snapshot_key, table_prefix_with,
 };
-use ordkey::encode_i64_arr;
 
 fn table_key(table_id: i64) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64_arr(table_id));
-  key.extend_from_slice(b"_r");
-  key
+  table_prefix_with(table_id, 0)
 }
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
@@ -85,7 +81,7 @@ fn coordination_bookkeeping_is_system_but_not_metadata() {
 fn table_meta_canonical_format_round_trips_tier_policy() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 3);
+  assert_eq!(ObjHeader::decode(&raw)?.catalog_epoch, 11);
   assert_eq!(TableMeta::decode(&raw)?, meta);
 
   let mut with_attr = meta.clone();
@@ -143,7 +139,7 @@ fn truncated_table_value_is_rejected_before_allocation() -> Result<(), Box<dyn E
   let raw = meta.encode(11)?;
   assert!(matches!(
     TableMeta::decode(&raw[..raw.len() - 1]),
-    Err(CatalogError::Wire(BaseError::Codec("wire tlv truncated")))
+    Err(CatalogError::CorruptValue)
   ));
   Ok(())
 }
@@ -180,25 +176,9 @@ fn database_flags_round_trip_both_bits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn database_legacy_bytes_without_flags_are_rejected() -> Result<(), Box<dyn Error>> {
+fn database_truncated_bytes_are_rejected() -> Result<(), Box<dyn Error>> {
   let mut raw = base_database().encode()?;
-  // Legacy rows end before the flags byte and the format no longer accepts them.
   raw.pop();
-  assert!(matches!(
-    DatabaseMeta::decode(&raw),
-    Err(CatalogError::Wire(BaseError::Codec("wire tlv truncated")))
-  ));
-  Ok(())
-}
-
-#[test]
-fn database_reserved_flag_bits_are_rejected() -> Result<(), Box<dyn Error>> {
-  let mut raw = base_database().encode()?;
-  let flags_pos = raw
-    .len()
-    .checked_sub(1 + 4 + 8)
-    .ok_or("encoded database is too short")?;
-  raw[flags_pos] |= 0b0000_0100;
   assert!(matches!(
     DatabaseMeta::decode(&raw),
     Err(CatalogError::CorruptValue)
@@ -206,35 +186,41 @@ fn database_reserved_flag_bits_are_rejected() -> Result<(), Box<dyn Error>> {
   Ok(())
 }
 
-fn assert_format_rejected<T>(
-  raw: &[u8],
-  format_offset: usize,
-  decode: impl Fn(&[u8]) -> CatalogResult<T>,
-) {
-  for version in [1_u8, 2_u8, 4_u8] {
-    let mut bad = raw.to_vec();
-    bad[format_offset] = version;
-    assert!(
-      matches!(
-        decode(&bad),
-        Err(CatalogError::Wire(BaseError::Codec("wire version")))
-      ),
-      "format version {version} must be rejected"
-    );
-  }
+#[test]
+fn database_corrupt_trailer_is_rejected() -> Result<(), Box<dyn Error>> {
+  let mut raw = base_database().encode()?;
+  raw.push(0xAA);
+  assert!(matches!(
+    DatabaseMeta::decode(&raw),
+    Err(CatalogError::CorruptValue)
+  ));
+  Ok(())
+}
+
+fn assert_corrupt_rejected<T>(raw: &[u8], decode: impl Fn(&[u8]) -> CatalogResult<T>) {
+  assert!(matches!(
+    decode(&raw[..raw.len().saturating_sub(1)]),
+    Err(CatalogError::CorruptValue)
+  ));
+  let mut with_tail = raw.to_vec();
+  with_tail.push(0xFF);
+  assert!(matches!(
+    decode(&with_tail),
+    Err(CatalogError::CorruptValue)
+  ));
 }
 
 #[test]
-fn catalog_values_reject_old_and_unknown_formats() -> Result<(), Box<dyn Error>> {
+fn catalog_values_reject_truncated_and_trailing_frames() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
   assert_eq!(TableMeta::decode(&raw)?, meta);
-  assert_format_rejected(&raw, OBJ_HEADER_LEN, TableMeta::decode);
+  assert_corrupt_rejected(&raw, TableMeta::decode);
 
   let db = base_database();
   let raw = db.encode()?;
   assert_eq!(DatabaseMeta::decode(&raw)?, db);
-  assert_format_rejected(&raw, 0, DatabaseMeta::decode);
+  assert_corrupt_rejected(&raw, DatabaseMeta::decode);
 
   let obj = MetaObject {
     org_id: OrgId::new(1),
@@ -248,7 +234,7 @@ fn catalog_values_reject_old_and_unknown_formats() -> Result<(), Box<dyn Error>>
   };
   let raw = obj.encode()?;
   assert_eq!(MetaObject::decode(&raw)?, obj);
-  assert_format_rejected(&raw, 0, MetaObject::decode);
+  assert_corrupt_rejected(&raw, MetaObject::decode);
 
   let diff = SchemaDiff {
     version: 5,
@@ -263,6 +249,6 @@ fn catalog_values_reject_old_and_unknown_formats() -> Result<(), Box<dyn Error>>
   };
   let raw = diff.encode()?;
   assert_eq!(SchemaDiff::decode(&raw)?, diff);
-  assert_format_rejected(&raw, 0, SchemaDiff::decode);
+  assert_corrupt_rejected(&raw, SchemaDiff::decode);
   Ok(())
 }

@@ -25,7 +25,7 @@ pub type TestCol<'a> = (i64, Option<&'a [u8]>);
 pub fn test_aad() -> RowKeyAad<'static> {
   RowKeyAad::new(
     KeyspaceId::default(),
-    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+    b"t\x00\x00\x00\x00\x00\x00\x04\x00r\x01",
   )
 }
 
@@ -55,7 +55,7 @@ pub fn encode_plain(col_li: &[TestCol<'_>]) -> Result<Vec<u8>, Error> {
 /// Encodes a persistent authenticated row through the single production layout API.
 pub fn encode_checked(
   col_li: &[TestCol<'_>],
-  xmin: u32,
+  xmin: u64,
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<u8>, Error> {
   let (field_li, mut payload) = prepare_layout(col_li);

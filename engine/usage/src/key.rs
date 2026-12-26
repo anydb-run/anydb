@@ -5,7 +5,6 @@
 //! - `usage_pub` (`13`): `shard_by = tenant_id`, `pk = (tenant_id, period_ts, engine_id, subject_kind, subject_id)`
 
 use anydb_base::KeyRange;
-pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA,
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsagePubRow,
@@ -50,13 +49,13 @@ const CYCLE_ANCHOR_YEAR: i64 = 2_000;
 pub(crate) fn mount_usage_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   thread_local! {
     static USAGE_REL_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[
-      (&USAGE_DELTA_SCHEMA, schema_to_table_meta(&USAGE_DELTA_SCHEMA)),
+      (&USAGE_DELTA_SCHEMA, USAGE_DELTA_SCHEMA.to_table_meta()),
       (
         &USAGE_META_DELTA_SCHEMA,
-        schema_to_table_meta(&USAGE_META_DELTA_SCHEMA),
+        USAGE_META_DELTA_SCHEMA.to_table_meta(),
       ),
-      (&USAGE_ROLLUP_SCHEMA, schema_to_table_meta(&USAGE_ROLLUP_SCHEMA)),
-      (&USAGE_PUB_SCHEMA, schema_to_table_meta(&USAGE_PUB_SCHEMA)),
+      (&USAGE_ROLLUP_SCHEMA, USAGE_ROLLUP_SCHEMA.to_table_meta()),
+      (&USAGE_PUB_SCHEMA, USAGE_PUB_SCHEMA.to_table_meta()),
     ]);
   }
   USAGE_REL_TEMPLATE.with(|tpl| tpl.instantiate(store))

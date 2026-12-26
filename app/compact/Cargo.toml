@@ -18,7 +18,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-anydb_kv_compact_spi.workspace = true
 anydb_kv_compact_worker.workspace = true
 anydb_obj_server.workspace = true
 anydb_spi_compact.workspace = true
@@ -32,10 +31,8 @@ hio = { workspace = true, features = [
   "signal",
   "sync"
 ] }
-hio_exec.workspace = true
 hio_quic_plain.workspace = true
 hio_rpc.workspace = true
-hio_trait.workspace = true
 ihash.workspace = true
 log.workspace = true
 log_init.workspace = true
@@ -45,8 +42,10 @@ serde_nt.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-anydb_kv_compact_sched.workspace = true
+anydb_kv_compact_spi.workspace = true
 anydb_mock_obj.workspace = true
+hio_exec.workspace = true
+hio_trait.workspace = true
 hio = { workspace = true, features = [
   "udp",
   "net",

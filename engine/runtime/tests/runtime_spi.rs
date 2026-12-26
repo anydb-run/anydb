@@ -8,11 +8,13 @@ use std::{
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::db_key;
-use anydb_ddl::{GC_LIFE_TIME_MS, GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
+use anydb_ddl::{
+  GC_LIFE_TIME_MS, GcAdvance, GcBound, GcLeaseStamp, GcQueue, GcRun, GcTarget, SafePointPlane,
+};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet, Error as RuntimeError,
-  runtime::{advance_gc, delete_gc_barrier, set_gc_barrier, slot_li},
+  runtime::{advance_gc, advance_gc_routed, slot_li},
 };
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot};
@@ -53,39 +55,39 @@ fn runtime_assembles_keyspaces_stores_and_safe_points() -> TestResult {
     let (_hub, _port_li) = rt.cancel_hub(2)?;
     let _reg = rt.cancel_registry()?;
 
+    let budget = TimeoutBudget::empty();
     let sys_id = rt
       .keyspace()
       .keyspace_id(KeyspaceSlot::Sys)
       .ok_or("missing sys id")?
       .get();
-    let reg = rt.register_safe_point(KeyspaceSlot::Sys, 1, 9, Tso::new(100), 60)?;
+    let kv_plane = rt.kv_safe_point(KeyspaceSlot::Sys)?;
+    let reg = rt
+      .register_kv_barrier(KeyspaceSlot::Sys, (1, 9), Tso::new(100), 60, budget)
+      .await?;
     assert_eq!(reg.keyspace_id(), sys_id);
     let manual_barrier = format!("anydb_ks{sys_id}_manual");
-    set_gc_barrier(
-      rt.safe_point().as_ref(),
-      sys_id,
+    rt.set_kv_barrier(
+      KeyspaceSlot::Sys,
       &manual_barrier,
       Tso::new(120),
       60,
-    )?;
+      budget,
+    )
+    .await?;
 
     // Barrier at 100 clamps safe-point advancement until unregistered.
     let now = Instant::now();
-    assert_eq!(
-      rt.safe_point().advance_txn_safe_point(sys_id, 200, now)?,
-      100
+    assert_eq!(kv_plane.advance_txn_safe_point(sys_id, 200, now)?, 100);
+    assert_eq!(reg.unregister(budget).await?, Some(Tso::new(120)));
+    assert_eq!(kv_plane.advance_txn_safe_point(sys_id, 200, now)?, 120);
+    assert!(
+      rt.delete_kv_barrier(KeyspaceSlot::Sys, &manual_barrier, budget)
+        .await?
+        .is_none()
     );
-    assert_eq!(reg.unregister()?, Tso::new(120));
-    assert_eq!(
-      rt.safe_point().advance_txn_safe_point(sys_id, 200, now)?,
-      120
-    );
-    assert!(delete_gc_barrier(rt.safe_point().as_ref(), sys_id, &manual_barrier)?.is_none());
-    assert_eq!(
-      rt.safe_point().advance_txn_safe_point(sys_id, 200, now)?,
-      200
-    );
-    let bound = rt.safe_point().gc_bound(sys_id)?;
+    assert_eq!(kv_plane.advance_txn_safe_point(sys_id, 200, now)?, 200);
+    let bound = kv_plane.gc_bound(sys_id)?;
     assert_eq!(bound.txn_safe_point, 200);
 
     let queue = RefCell::new(GcQueue::new());
@@ -94,7 +96,7 @@ fn runtime_assembles_keyspaces_stores_and_safe_points() -> TestResult {
     let res = advance_gc(
       &queue,
       rt.keyspace().sys_codec(),
-      rt.safe_point().as_ref(),
+      &kv_plane,
       rt.keyspace().sys(),
       GcRun {
         policy: GcAdvance {
@@ -239,10 +241,10 @@ fn kv_safe_point_persists_across_independent_node_runtimes() -> TestResult {
 
     // Node B registers a durable KV safe-point barrier at ts = 100 in `SYS_GC_LEASE`.
     let reg_b = rt_node_b
-      .register_kv_safe_point(KeyspaceSlot::Sys, (1, 9), Tso::new(100), 60, budget)
+      .register_kv_barrier(KeyspaceSlot::Sys, (1, 9), Tso::new(100), 60, budget)
       .await?;
 
-    // Node A acquires `SYS_GC_LEASE` and runs `advance_gc` using its own isolated `SafePointSet`.
+    // Node A acquires `SYS_GC_LEASE` and runs `advance_gc` using its own isolated runtime plane.
     let owner_a = LeaseOwnerId::new([0x11_u8; 16]);
     let lease_a = rt_node_a
       .catalog()
@@ -257,10 +259,11 @@ fn kv_safe_point_persists_across_independent_node_runtimes() -> TestResult {
     let queue_a = RefCell::new(GcQueue::new());
     let abort = AbortSource::new();
     let token = abort.token();
+    let plane_a = rt_node_a.kv_safe_point(KeyspaceSlot::Sys)?;
     let _ = advance_gc(
       &queue_a,
       rt_node_a.keyspace().sys_codec(),
-      rt_node_a.safe_point().as_ref(),
+      &plane_a,
       rt_node_a.keyspace().sys(),
       GcRun {
         policy: GcAdvance {
@@ -278,16 +281,11 @@ fn kv_safe_point_persists_across_independent_node_runtimes() -> TestResult {
     assert_eq!(bound_clamped.txn_safe_point, 100);
 
     // After Node B unregisters its KV barrier, Node A advances the persisted watermark to 500.
-    assert_eq!(
-      reg_b
-        .unregister_kv(rt_node_b.keyspace().sys(), budget)
-        .await?,
-      Tso::ZERO
-    );
+    assert!(reg_b.unregister(budget).await?.is_none());
     let _ = advance_gc(
       &queue_a,
       rt_node_a.keyspace().sys_codec(),
-      rt_node_a.safe_point().as_ref(),
+      &plane_a,
       rt_node_a.keyspace().sys(),
       GcRun {
         policy: GcAdvance {
@@ -303,6 +301,145 @@ fn kv_safe_point_persists_across_independent_node_runtimes() -> TestResult {
     let bound_after = rt_node_b.kv_gc_bound(KeyspaceSlot::Sys, budget).await?;
     assert_eq!(bound_after.gc_safe_point, 500);
     assert_eq!(bound_after.txn_safe_point, 500);
+    Ok(())
+  }))
+}
+
+#[test]
+fn runtime_kv_safe_point_plane_and_routed_gc_persist_across_nodes() -> TestResult {
+  let runtime = Runtime::new()?;
+  runtime.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    cluster
+      .store()
+      .set_clock(HlcTs::new(GC_LIFE_TIME_MS + 10_000, 0));
+    let rt_node_a = build_runtime(&cluster)?;
+    let rt_node_b = build_runtime(&cluster)?;
+    let budget = TimeoutBudget::empty();
+
+    let sys_codec = rt_node_a.keyspace().sys_codec();
+    let sys_id = sys_codec.id().get();
+    let pg_codec = rt_node_a
+      .keyspace()
+      .codec(KeyspaceSlot::Engine(EngineId::PG))
+      .ok_or("PG keyspace codec")?;
+    let pg_store_a = rt_node_a
+      .keyspace()
+      .engine(EngineId::PG)
+      .ok_or("PG keyspace store")?;
+
+    // Node B installs a durable KV barrier on Engine(PG) through KvSafePointRegistration.
+    let reg_pg = rt_node_b
+      .register_kv_barrier(
+        KeyspaceSlot::Engine(EngineId::PG),
+        (1, 99),
+        Tso::new(150),
+        60,
+        budget,
+      )
+      .await?;
+
+    let owner_a = LeaseOwnerId::new([0x21_u8; 16]);
+    let lease_a = rt_node_a
+      .catalog()
+      .acquire_gc_lease(sys_id, owner_a, 0, 5_000, budget)
+      .await?
+      .ok_or("node A gc lease")?;
+    let stamp_a = GcLeaseStamp {
+      keyspace_id: sys_id,
+      owner_id: owner_a.get(),
+      lease_epoch: lease_a.lease_epoch,
+    };
+    let queue_a = RefCell::new(GcQueue::new());
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let plane_a = rt_node_a.kv_safe_point(KeyspaceSlot::Sys)?;
+    let target_li = [
+      GcTarget::new(
+        KeyspaceSlot::Sys,
+        sys_codec.clone(),
+        rt_node_a.keyspace().sys(),
+      ),
+      GcTarget::new(
+        KeyspaceSlot::Engine(EngineId::PG),
+        pg_codec.clone(),
+        pg_store_a,
+      ),
+    ];
+
+    let _ = advance_gc_routed(
+      &queue_a,
+      &target_li,
+      sys_codec,
+      &plane_a,
+      rt_node_a.keyspace().sys(),
+      GcRun {
+        policy: GcAdvance {
+          stamp: stamp_a,
+          candidate: 500,
+          ttl: 60,
+        },
+        budget,
+        abort: &token,
+      },
+    )
+    .await?;
+
+    assert_eq!(
+      rt_node_b.kv_gc_bound(KeyspaceSlot::Sys, budget).await?,
+      GcBound {
+        txn_safe_point: 500,
+        gc_safe_point: 500,
+      }
+    );
+    assert_eq!(
+      reg_pg.gc_bound(budget).await?,
+      GcBound {
+        txn_safe_point: 150,
+        gc_safe_point: 150,
+      }
+    );
+
+    // Renewing above 500 and releasing lets PG catch up to 500 across both nodes.
+    assert_eq!(
+      reg_pg.update(Tso::new(600), 60, budget).await?,
+      Tso::new(600)
+    );
+    assert!(reg_pg.unregister(budget).await?.is_none());
+    let _ = advance_gc_routed(
+      &queue_a,
+      &target_li,
+      sys_codec,
+      &plane_a,
+      rt_node_a.keyspace().sys(),
+      GcRun {
+        policy: GcAdvance {
+          stamp: stamp_a,
+          candidate: 500,
+          ttl: 60,
+        },
+        budget,
+        abort: &token,
+      },
+    )
+    .await?;
+
+    assert_eq!(
+      reg_pg.gc_bound(budget).await?,
+      GcBound {
+        txn_safe_point: 500,
+        gc_safe_point: 500,
+      }
+    );
+    assert_eq!(
+      rt_node_a
+        .kv_gc_bound(KeyspaceSlot::Engine(EngineId::PG), budget)
+        .await?,
+      GcBound {
+        txn_safe_point: 500,
+        gc_safe_point: 500,
+      }
+    );
     Ok(())
   }))
 }

@@ -7,15 +7,13 @@ use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, WriteCond, WriteOp,
 };
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, ShardId};
+use hio_exec::{cold_stack, join_all};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
-use super::{
-  LsmKvStore, NamespaceUsageDelta, check_deadline, cold_stack, intent::join_concurrent,
-  lock_mgr::LockReq,
-};
+use super::{LsmKvStore, NamespaceUsageDelta, check_deadline, lock_mgr::LockReq};
 use crate::{
   participant::{
     IntentReadAction, PrepareItem, PrepareReq, SingleCommitSpec, TxnStatus, check_intent_for_read,
@@ -64,20 +62,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
   }
 }
 
-/// Merges two write preconditions for the same key within one transaction.
-pub fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
-  match (prev, next) {
-    (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),
-    (a, b) if a == b => Ok(a),
-    _ => Err(KvErr::Conflict),
-  }
-}
-
-impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
   fn stage(&mut self, key: Vec<u8>, op: WriteOp, cond: WriteCond) -> KvResult<()> {
     self.store.validate_key(&key)?;
     let merged_cond = match self.buf.get(&key) {
-      Some(prev) => merge_write_cond(prev.cond, cond)?,
+      Some(prev) => prev.cond.merge(cond)?,
       None => cond,
     };
     self.buf.insert(
@@ -254,7 +243,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       });
     }
 
-    let prep_res_li = join_concurrent(prep_fut_li).await;
+    let prep_res_li = join_all(prep_fut_li).await;
     let mut prepared_li = Vec::with_capacity(prep_res_li.len());
     let mut total_delta = NamespaceUsageDelta::default();
     let mut prep_err: Option<KvErr> = None;
@@ -403,7 +392,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .await
       });
     }
-    let _sec_res_li = join_concurrent(sec_fut_li).await;
+    let _sec_res_li = join_all(sec_fut_li).await;
 
     self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
@@ -471,14 +460,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       })
       .collect();
     if !abort_fut_li.is_empty() {
-      let _ = join_concurrent(abort_fut_li).await;
+      let _ = join_all(abort_fut_li).await;
     }
     self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
   }
 }
 
-impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
+impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   fn start_ts(&self) -> HlcTs {
     self.start_ts
   }
@@ -521,7 +510,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
         .iter()
         .map(|(_, key)| self.store.get_at(key, self.start_ts))
         .collect();
-      for ((idx, _), res) in chunk.iter().zip(join_concurrent(fut_li).await) {
+      for ((idx, _), res) in chunk.iter().zip(join_all(fut_li).await) {
         out[*idx] = res?;
       }
     }

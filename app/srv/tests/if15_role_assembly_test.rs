@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg(all(
   feature = "role-obj",
   feature = "role-kv",
@@ -19,6 +20,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_base::admin_uds::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+};
 use anydb_cron_sched::KvCronStore;
 use anydb_dns_core::{DnsPlane, RecordReq};
 use anydb_net::Shutdown;
@@ -117,24 +121,27 @@ fn send_uds_init(sock: &Path) {
     }
     std_sleep(Duration::from_millis(25));
   }
-  let conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
+  let mut conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
   conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-  let mut writer = conn.try_clone().unwrap();
-  let mut reader = BufReader::new(conn);
-  let mut challenge_line = String::new();
-  reader.read_line(&mut challenge_line).unwrap();
-  let _challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim()).unwrap();
+  let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  conn.read_exact(&mut hdr).unwrap();
+  let ch_len = decode_uds_frame_len(hdr).unwrap();
+  let mut ch_buf = vec![0u8; ch_len];
+  conn.read_exact(&mut ch_buf).unwrap();
+  let _challenge: AdminUdsChallenge = decode_uds_payload(&ch_buf).unwrap();
   let req = AdminUdsRequest::Init {
     admin_user: String::from("admin"),
     password: String::from("TestPassw0rd!"),
     engine_mask: u64::MAX,
   };
-  let mut payload = sonic_rs::to_string(&req).unwrap();
-  payload.push('\n');
-  writer.write_all(payload.as_bytes()).unwrap();
-  let mut resp_line = String::new();
-  reader.read_line(&mut resp_line).unwrap();
-  let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim()).unwrap();
+  let frame = encode_uds_frame(&req).unwrap();
+  conn.write_all(&frame).unwrap();
+  conn.flush().unwrap();
+  conn.read_exact(&mut hdr).unwrap();
+  let resp_len = decode_uds_frame_len(hdr).unwrap();
+  let mut resp_buf = vec![0u8; resp_len];
+  conn.read_exact(&mut resp_buf).unwrap();
+  let resp: AdminUdsResponse = decode_uds_payload(&resp_buf).unwrap();
   assert!(resp.ok, "UDS Init failed: {resp:?}");
 }
 

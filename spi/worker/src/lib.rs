@@ -28,4 +28,4 @@ pub use obj::{
   BucketBindingSpec, ObjBody, ObjGetOpt, ObjGetRes, ObjListOpt, ObjListRes, ObjOnlyIf, ObjPutOpt,
 };
 pub use path::FnPath;
-pub use sql::{DbBindingSpec, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal};
+pub use sql::{DbBindingSpec, SqlMeta, SqlRes, SqlStmt};

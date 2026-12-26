@@ -1,7 +1,7 @@
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealDeduplicator, WindowHealCfg, WindowHealReq};
-use anydb_spi_obj::{Checksum, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{Checksum, DeleteCond, ObjKey, ObjStore, PutCond};
 
 async fn setup_shards(
   codec: &EcCodec,
@@ -34,8 +34,8 @@ async fn os1_01_windowed_heal_repairs_multi_window_unaligned_1500b_object() {
   assert_eq!(shards[0].len() as u64, expected_shard_len);
 
   // Drop 1 data shard and 1 parity shard so tail-stripe reconstruction is mandatory.
-  assert!(drives[1].delete(&keys[1]).await.unwrap());
-  assert!(drives[5].delete(&keys[5]).await.unwrap());
+  assert!(drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap());
+  assert!(drives[5].delete(&keys[5], DeleteCond::any()).await.unwrap());
 
   let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
   let mut dedup = HealDeduplicator::new(16);
@@ -91,8 +91,8 @@ async fn os1_01_windowed_heal_repairs_sub_stripe_300b_object() {
   assert_eq!(expected_shard_len, 80);
   assert_eq!(shards[0].len() as u64, expected_shard_len);
 
-  assert!(drives[0].delete(&keys[0]).await.unwrap());
-  assert!(drives[4].delete(&keys[4]).await.unwrap());
+  assert!(drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap());
+  assert!(drives[4].delete(&keys[4], DeleteCond::any()).await.unwrap());
 
   let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
   let mut dedup = HealDeduplicator::new(16);
@@ -134,8 +134,8 @@ async fn os1_01_windowed_heal_budget_pause_and_resume_on_2500b_object() {
   let expected_shard_len = profile.shard_len(payload.len() as u64);
   assert_eq!(expected_shard_len, 640);
 
-  assert!(drives[2].delete(&keys[2]).await.unwrap());
-  assert!(drives[3].delete(&keys[3]).await.unwrap());
+  assert!(drives[2].delete(&keys[2], DeleteCond::any()).await.unwrap());
+  assert!(drives[3].delete(&keys[3], DeleteCond::any()).await.unwrap());
 
   let healer = BitrotHealer::new(codec, HealCfg::default());
   let mut dedup = HealDeduplicator::new(16);

@@ -3,13 +3,13 @@
 use std::io::Error as StdIoError;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, FenceReq as SpiFenceReq, ObjErr, ObjKey, ObjMeta, ObjResult,
-  PutCond, PutMatch, StreamClass,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, DeleteMatch, FenceReq as SpiFenceReq, ObjErr,
+  ObjKey, ObjMeta, ObjResult, PutCond, PutMatch, StreamClass,
 };
 use anydb_spi_type::Epoch;
 
-/// Wire format version for object RPC messages (v4 adds native `drive_id` request routing).
-pub const OBJ_WIRE_VERSION: u16 = 4;
+/// Wire format version for object RPC messages (v5 adds fenced conditional `DeleteReq`).
+pub const OBJ_WIRE_VERSION: u16 = 5;
 
 /// Service identifier for peer object-storage RPCs.
 pub const SVC_OBJ: u32 = 0x10;
@@ -23,7 +23,7 @@ pub const M_GET: u32 = 2;
 pub const M_RANGE_READ: u32 = 3;
 /// `head(key) -> ObjMeta`.
 pub const M_HEAD: u32 = 4;
-/// `delete(key) -> bool`.
+/// `delete(key, cond) -> bool`.
 pub const M_DELETE: u32 = 5;
 /// `fence_epoch(scope, epoch) -> Epoch`.
 pub const M_FENCE_EPOCH: u32 = 7;
@@ -37,8 +37,6 @@ pub const M_GET_STREAM: u32 = 10;
 pub const M_QUERY_IDEM: u32 = 11;
 /// `describe_drives() -> DescribeDrivesResp`.
 pub const M_DESCRIBE_DRIVES: u32 = 12;
-/// `delete_if_version(key, expected_version) -> bool`.
-pub const M_DELETE_IF_VERSION: u32 = 13;
 
 /// Idempotency state: unknown or expired.
 pub const IDEM_UNKNOWN: u8 = hio_rpc::IDEM_UNKNOWN;
@@ -292,10 +290,65 @@ pub struct KeyReq {
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
-pub struct DeleteIfVersionReq {
+pub struct DeleteReq {
   pub drive_id: u16,
+  pub wire_ver: u16,
   pub key: String,
+  /// `0 = Any`, `1 = IfVersion`.
+  pub match_tag: u8,
   pub expected_version: u64,
+  pub has_fence: bool,
+  pub fence_scope: String,
+  pub fence_epoch: u64,
+}
+
+impl DeleteReq {
+  pub fn from_cond(drive_id: u16, key: &ObjKey, cond: &DeleteCond) -> Self {
+    let (match_tag, expected_version) = match cond.match_cond {
+      DeleteMatch::Any => (0, 0),
+      DeleteMatch::IfVersion(ver) => (1, ver),
+    };
+    let (has_fence, fence_scope, fence_epoch) = match &cond.fence {
+      Some(f) => (true, f.scope.as_ref().to_owned(), f.epoch.0),
+      None => (false, String::new(), 0),
+    };
+    Self {
+      drive_id,
+      wire_ver: OBJ_WIRE_VERSION,
+      key: key.as_str().to_owned(),
+      match_tag,
+      expected_version,
+      has_fence,
+      fence_scope,
+      fence_epoch,
+    }
+  }
+
+  /// Strictly decodes `DeleteCond`, rejecting unknown wire versions or match tags.
+  pub fn to_cond(&self) -> ObjResult<DeleteCond> {
+    validate_wire_version(self.wire_ver)?;
+    let match_cond = match self.match_tag {
+      0 => DeleteMatch::Any,
+      1 => DeleteMatch::IfVersion(self.expected_version),
+      other => {
+        return Err(ObjErr::Protocol(
+          format!("unknown delete match tag {other}").into(),
+        ));
+      }
+    };
+    let fence = if self.has_fence {
+      if self.fence_scope.is_empty() {
+        return Err(ObjErr::InvalidArg("fence scope cannot be empty".into()));
+      }
+      Some(SpiFenceReq::new(
+        self.fence_scope.as_str(),
+        Epoch(self.fence_epoch),
+      ))
+    } else {
+      None
+    };
+    Ok(DeleteCond { fence, match_cond })
+  }
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]

@@ -38,7 +38,8 @@ const EC_LAYOUT_HDR_LEN: usize = 8;
 const EC_LAYOUT_CRC_LEN: usize = 4;
 
 /// Decoded metadata header and drive UUID slots from persisted `sys/node/pool_layout` (`DF1_11`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct EcPoolLayout {
   /// Configured data shard count (`k`).
   pub ec_k: u8,
@@ -54,23 +55,6 @@ struct SlotStore {
   store: NodeObjDrive,
 }
 
-#[inline]
-const fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
-  let mut crc = !0_u32;
-  let mut idx = 0_usize;
-  while idx < bytes.len() {
-    crc ^= bytes[idx] as u32;
-    let mut bit = 0_u8;
-    while bit < 8 {
-      let mask = (crc & 1).wrapping_neg();
-      crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-      bit += 1;
-    }
-    idx += 1;
-  }
-  !crc
-}
-
 fn encode_ec_layout(layout: &EcPoolLayout) -> Vec<u8> {
   let payload = icode::encode(&layout.slots);
   let mut out = Vec::with_capacity(EC_LAYOUT_HDR_LEN + payload.len() + EC_LAYOUT_CRC_LEN);
@@ -80,7 +64,7 @@ fn encode_ec_layout(layout: &EcPoolLayout) -> Vec<u8> {
   out.push(layout.ec_m);
   out.push(0);
   out.extend_from_slice(&payload);
-  let crc = crc32c_castagnoli(&out);
+  let crc = crc32c_simd::crc32c(&out);
   out.extend_from_slice(&crc.to_le_bytes());
   out
 }
@@ -110,7 +94,7 @@ pub fn decode_ec_pool_layout(raw: &[u8]) -> Result<EcPoolLayout> {
   }
   let (body, crc_tail) = raw.split_at(raw.len() - EC_LAYOUT_CRC_LEN);
   let expected_crc = u32::from_le_bytes([crc_tail[0], crc_tail[1], crc_tail[2], crc_tail[3]]);
-  let actual_crc = crc32c_castagnoli(body);
+  let actual_crc = crc32c_simd::crc32c(body);
   if actual_crc != expected_crc {
     return Err(Error::Server(format!(
       "corrupt {POOL_LAYOUT_KEY}: crc32c mismatch (expected {expected_crc:#010x}, actual {actual_crc:#010x})"
@@ -430,8 +414,7 @@ fn derive_meta_writer_id(cfg: &DaemonCfg, primary: &LocalDiskObj) -> u64 {
 }
 
 fn is_transient_cold_start_err(err: &ObjErr) -> bool {
-  matches!(err, ObjErr::AlreadyExists | ObjErr::VersionConflict { .. })
-    || matches!(err, ObjErr::Backend(msg) if msg.contains("unresolved prepare") || msg.contains("wal quorum") || msg.contains("wal prepared slot"))
+  err.is_transient_conflict()
 }
 
 async fn cold_start_backoff(writer_id: u64, attempt: usize, stop: &Shutdown) -> Result<()> {

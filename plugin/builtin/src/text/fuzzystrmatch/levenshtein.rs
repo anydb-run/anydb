@@ -71,9 +71,9 @@ fn eval_distance(
   narrow_distance(value)
 }
 
-pub fn fn_levenshtein(
+pub fn fn_levenshtein<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("levenshtein", arg_li.len()));
@@ -84,9 +84,9 @@ pub fn fn_levenshtein(
   eval_distance(left, right, Cost::UNIT, None)
 }
 
-pub fn fn_levenshtein_cost(
+pub fn fn_levenshtein_cost<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right, ins, del, sub] = arg_li else {
     return Err(arity_err("levenshtein", arg_li.len()));
@@ -98,9 +98,9 @@ pub fn fn_levenshtein_cost(
   eval_distance(left, right, cost, None)
 }
 
-pub fn fn_levenshtein_less_equal(
+pub fn fn_levenshtein_less_equal<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right, max_d] = arg_li else {
     return Err(arity_err("levenshtein_less_equal", arg_li.len()));
@@ -111,9 +111,9 @@ pub fn fn_levenshtein_less_equal(
   eval_distance(left, right, Cost::UNIT, Some(datum_i32(max_d)?))
 }
 
-pub fn fn_levenshtein_less_equal_cost(
+pub fn fn_levenshtein_less_equal_cost<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [left, right, ins, del, sub, max_d] = arg_li else {
     return Err(arity_err("levenshtein_less_equal", arg_li.len()));

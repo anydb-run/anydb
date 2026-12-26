@@ -1,17 +1,16 @@
-//! Byte-exact row v2 vectors and whole-frame AAD-bound CRC32 trailer tests.
-
-use core::mem::size_of;
+//! Compact O(1) row vectors, 32-column header budget check, and 13-byte AAD CRC32 + u64 xmin tests.
 
 use anydb_spi_type::KeyspaceId;
-use anydb_tuple::{Error, RowFieldLen, RowKeyAad, RowV2, encode_row_layout_xmin};
+use anydb_tuple::{
+  Error, RowCell, RowFieldLen, RowKeyAad, RowSchema, RowV2, dense_row_meta_len,
+  encode_dense_row_layout_xmin, encode_row_layout_xmin,
+};
 use crc32fast::Hasher as Crc32;
 
 use super::{TestCol, TestResult, encode_checked, encode_plain, test_aad};
 
-const _: () = assert!(size_of::<RowV2<'static>>() == 88);
-
 fn expected_frame_crc(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
-  let crc_pos = frame.len() - 8;
+  let crc_pos = frame.len() - 12;
   let mut hasher = Crc32::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
@@ -22,7 +21,7 @@ fn expected_frame_crc(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
 }
 
 #[test]
-fn encode_unsigned_golden() -> TestResult {
+fn encode_dense_self_contained_omits_ids_and_bitmap_when_non_null() -> TestResult {
   let unsigned = [0xFF_u8; 8];
   let negative_one = [0xFF_u8];
   let col_li = [
@@ -30,93 +29,87 @@ fn encode_unsigned_golden() -> TestResult {
     (2, Some(negative_one.as_slice())),
   ];
   let encoded = encode_plain(&col_li)?;
+  // 2B header (0xA0 | FLAG_SELF_CONTAINED = 0xA8, cnt=2) + two u16 offsets + 9B payload.
   assert_eq!(
     encoded,
     vec![
-      128, 0, 2, 0, 0, 0, 1, 2, 8, 0, 9, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+      0xA8, 2, 8, 0, 9, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     ]
   );
+  let row = RowV2::parse_plain(&encoded)?;
+  assert_eq!(row.get(1)?, Some(unsigned.as_slice()));
+  assert_eq!(row.get(2)?, Some(negative_one.as_slice()));
+  assert_eq!(row.get(3)?, None);
   Ok(())
 }
 
 #[test]
-fn encode_small_golden() -> TestResult {
-  let id1 = 1000_i64.to_le_bytes()[..2].to_vec();
-  let id3 = vec![3_u8];
-  let id6 = vec![64, 3, 51, 51, 51, 51, 51, 50];
-  let id7 = b"abc".to_vec();
-  let id8 = 32767_i16.to_le_bytes().to_vec();
-  let id9 = vec![191, 252, 204, 204, 204, 204, 204, 205];
-  let id12 = vec![2_u8];
-  let id13 = vec![0, 0, 0, 135, 51, 230, 158, 25];
-  let id14 = vec![1, 0, 129];
-  let id15 = vec![
-    1, 1, 0, 0, 0, 28, 0, 0, 0, 19, 0, 0, 0, 3, 0, 12, 22, 0, 0, 0, 107, 101, 121, 5, 118, 97, 108,
-    117, 101,
-  ];
-  let id16 = vec![0, 202, 154, 59];
-  let col_li = [
-    (1, Some(id1.as_slice())),
-    (12, Some(id12.as_slice())),
-    (33, None),
-    (3, Some(id3.as_slice())),
-    (8, Some(id8.as_slice())),
-    (7, Some(id7.as_slice())),
-    (9, Some(id9.as_slice())),
-    (6, Some(id6.as_slice())),
-    (13, Some(id13.as_slice())),
-    (14, Some(id14.as_slice())),
-    (15, Some(id15.as_slice())),
-    (16, Some(id16.as_slice())),
-  ];
-  let expected = vec![
-    128, 0, 11, 0, 1, 0, 1, 3, 6, 7, 8, 9, 12, 13, 14, 15, 16, 33, 2, 0, 3, 0, 11, 0, 14, 0, 16, 0,
-    24, 0, 25, 0, 33, 0, 36, 0, 65, 0, 69, 0, 232, 3, 3, 64, 3, 51, 51, 51, 51, 51, 50, 97, 98, 99,
-    255, 127, 191, 252, 204, 204, 204, 204, 204, 205, 2, 0, 0, 0, 135, 51, 230, 158, 25, 1, 0, 129,
-    1, 1, 0, 0, 0, 28, 0, 0, 0, 19, 0, 0, 0, 3, 0, 12, 22, 0, 0, 0, 107, 101, 121, 5, 118, 97, 108,
-    117, 101, 0, 202, 154, 59,
-  ];
-  let encoded = encode_plain(&col_li)?;
-  assert_eq!(encoded, expected);
+fn dense_schema_32col_row_header_at_most_40_bytes_and_o1_access() -> TestResult {
+  // 32 columns: 20 fixed (8B/4B) + 12 variable-width, 4 NULLs -> 2B header + 4B bitmap + 24B var offsets = 30 B.
+  let mut col_defs = Vec::with_capacity(32);
+  for idx in 1..=32_i64 {
+    if idx <= 20 {
+      col_defs.push((idx, Some(if idx % 2 == 0 { 8 } else { 4 })));
+    } else {
+      col_defs.push((idx, None));
+    }
+  }
+  let schema = RowSchema::from_cols(&col_defs)?;
+  let meta_bytes = dense_row_meta_len(32, true, 12, false);
+  assert_eq!(meta_bytes, 30);
+  assert!(meta_bytes <= 40);
 
-  let row = RowV2::parse_plain(&encoded)?;
-  assert_eq!(encoded[1] & 0x01, 0);
-  assert!(row.is_null(33));
-  assert_eq!(row.get(1)?, Some(id1.as_slice()));
-  assert_eq!(row.get(3)?, Some(id3.as_slice()));
-  assert_eq!(row.get(16)?, Some(id16.as_slice()));
-  assert_eq!(row.get(33)?, None);
-  assert_eq!(row.get(34)?, None);
-  Ok(())
-}
+  let mut bitmap = [0_u8; 4];
+  for null_slot in [1_usize, 7, 21, 30] {
+    bitmap[null_slot >> 3] |= 1_u8 << (null_slot & 7);
+  }
+  let fixed_len = schema.fixed_len_for(32).ok_or(Error::OffsetOverflow)?;
+  let mut buf = vec![0_u8; fixed_len];
+  // Populate slot 0 (col 1, 4B fixed) and slot 19 (col 20, 8B fixed).
+  buf[..4].copy_from_slice(&42_i32.to_le_bytes());
+  let slot19_off = match schema.slot_layout(19) {
+    Some(anydb_tuple::ColSlotLayout::Fixed { offset, len: 8 }) => offset,
+    _ => return Err(Error::OffsetOverflow),
+  };
+  buf[slot19_off..slot19_off + 8].copy_from_slice(&9_999_999_i64.to_le_bytes());
 
-#[test]
-fn encode_big_golden() -> TestResult {
-  let id1 = vec![232, 3];
-  let id3 = vec![3];
-  let id8 = vec![255, 127];
-  let id12 = vec![2];
-  let col_li = [
-    (1, Some(id1.as_slice())),
-    (12, Some(id12.as_slice())),
-    (335, None),
-    (3, Some(id3.as_slice())),
-    (8, Some(id8.as_slice())),
-  ];
-  let expected = vec![
-    128, 1, 4, 0, 1, 0, 1, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 79, 1, 0, 0, 2, 0, 0, 0,
-    3, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 232, 3, 3, 255, 127, 2,
-  ];
-  let encoded = encode_plain(&col_li)?;
-  assert_eq!(encoded, expected);
+  let mut var_len_li = Vec::with_capacity(12);
+  for v in 0..12_usize {
+    let slot = 20 + v;
+    if slot == 21 || slot == 30 {
+      var_len_li.push(0);
+    } else {
+      let val = format!("var-{slot:02}");
+      var_len_li.push(val.len());
+      buf.extend_from_slice(val.as_bytes());
+    }
+  }
 
-  let row = RowV2::parse_plain(&encoded)?;
-  assert_eq!(encoded[1] & 0x01, 1);
-  assert!(row.is_null(335));
-  assert_eq!(row.get(1)?, Some(id1.as_slice()));
-  assert_eq!(row.get(3)?, Some(id3.as_slice()));
-  assert_eq!(row.get(8)?, Some(id8.as_slice()));
-  assert_eq!(row.get(12)?, Some(id12.as_slice()));
+  let aad = test_aad();
+  let tso_xmin: u64 = 0x0001_0000_1234_5678;
+  encode_dense_row_layout_xmin(&schema, 32, &bitmap, &var_len_li, &mut buf, (tso_xmin, aad))?;
+  assert_eq!(
+    buf.len(),
+    meta_bytes + fixed_len + var_len_li.iter().sum::<usize>() + 13
+  );
+
+  let row = RowV2::parse_dense(&buf, &schema, aad)?;
+  assert_eq!(row.extra(), tso_xmin);
+  assert_eq!(
+    row.get_slot(&schema, 0)?,
+    RowCell::Value(&42_i32.to_le_bytes())
+  );
+  assert_eq!(row.get_slot(&schema, 1)?, RowCell::Null);
+  assert_eq!(row.get_slot(&schema, 7)?, RowCell::Null);
+  assert_eq!(
+    row.get_slot(&schema, 19)?,
+    RowCell::Value(&9_999_999_i64.to_le_bytes())
+  );
+  assert_eq!(row.get_slot(&schema, 20)?, RowCell::Value(b"var-20"));
+  assert_eq!(row.get_slot(&schema, 21)?, RowCell::Null);
+  assert_eq!(row.get_slot(&schema, 30)?, RowCell::Null);
+  assert_eq!(row.get_slot(&schema, 31)?, RowCell::Value(b"var-31"));
+  assert_eq!(row.get_slot(&schema, 32)?, RowCell::Absent);
   Ok(())
 }
 
@@ -144,41 +137,45 @@ fn value_null_and_absent_are_distinct() -> TestResult {
 }
 
 #[test]
-fn whole_frame_crc32_trailer_binds_aad_and_keeps_nine_bytes() -> TestResult {
+fn whole_frame_crc32_trailer_binds_aad_and_64bit_xmin() -> TestResult {
   let first = [1_u8, 2];
   let second = [3_u8];
   let aad = test_aad();
   let mut encoded = [first.as_slice(), second.as_slice()].concat();
+  let tso_xmin: u64 = 0x1122_3344_5566_7788;
   encode_row_layout_xmin(
     &[
       RowFieldLen::new(1, Some(first.len())),
       RowFieldLen::new(2, Some(second.len())),
     ],
     &mut encoded,
-    0x1234_5678,
+    tso_xmin,
     aad,
   )?;
-  assert_eq!(encoded[1], 0x02);
 
-  let trailer = &encoded[encoded.len() - 9..];
+  let trailer = &encoded[encoded.len() - 13..];
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
     expected_frame_crc(&encoded, aad)
   );
   assert_eq!(
-    u32::from_le_bytes([trailer[5], trailer[6], trailer[7], trailer[8]]),
-    0x1234_5678
+    u64::from_le_bytes(
+      trailer[5..13]
+        .try_into()
+        .map_err(|_| Error::ChecksumLength(0))?
+    ),
+    tso_xmin
   );
 
   let row = RowV2::parse(&encoded, aad)?;
-  assert_eq!(row.extra(), 0x1234_5678);
+  assert_eq!(row.extra(), tso_xmin);
   assert!(matches!(
     RowV2::parse_plain(&encoded),
-    Err(Error::RowFlag(0x02))
+    Err(Error::RowFlag(_))
   ));
 
-  let other_key = RowKeyAad::new(aad.keyspace_id, b"t\x80\x00\x00\x00\x00\x00\x04\x01_r\x01");
+  let other_key = RowKeyAad::new(aad.keyspace_id, b"t\x00\x00\x00\x00\x00\x00\x04\x01r\x01");
   assert!(matches!(
     RowV2::parse(&encoded, other_key),
     Err(Error::ChecksumMismatch { .. })
@@ -198,11 +195,11 @@ fn whole_frame_crc32_trailer_binds_aad_and_keeps_nine_bytes() -> TestResult {
 }
 
 #[test]
-fn rejects_unknown_trailer_version_plain_and_five_byte_frames() -> TestResult {
+fn rejects_unknown_trailer_version_plain_and_short_frames() -> TestResult {
   let value = [7_u8];
   let aad = test_aad();
   let encoded = encode_checked(&[(1, Some(value.as_slice()))], 9, aad)?;
-  let trailer_pos = encoded.len() - 9;
+  let trailer_pos = encoded.len() - 13;
 
   for bad_header in [0x00_u8, 0x08, 0x09, 0x0b, 0x1a, 0xff] {
     let mut bad = encoded.clone();
@@ -213,23 +210,21 @@ fn rejects_unknown_trailer_version_plain_and_five_byte_frames() -> TestResult {
     );
   }
 
-  // Five-byte trailer without `xmin` is strictly rejected.
-  let five_byte = encoded[..encoded.len() - 4].to_vec();
+  let short_trailer = encoded[..encoded.len() - 4].to_vec();
   assert!(matches!(
-    RowV2::parse(&five_byte, aad),
-    Err(Error::ChecksumLength(5))
+    RowV2::parse(&short_trailer, aad),
+    Err(Error::ChecksumLength(9))
   ));
 
-  // Plain unchecksummed frame is strictly rejected by `RowV2::parse`.
   let plain = encode_plain(&[(1, Some(value.as_slice()))])?;
-  assert!(matches!(RowV2::parse(&plain, aad), Err(Error::RowFlag(0))));
+  assert!(matches!(RowV2::parse(&plain, aad), Err(Error::RowFlag(_))));
   Ok(())
 }
 
 #[test]
 fn rejects_any_single_bit_flip_across_entire_frame() -> TestResult {
   let aad = test_aad();
-  let cases: Vec<(Vec<TestCol<'_>>, u32)> = vec![
+  let cases: Vec<(Vec<TestCol<'_>>, u64)> = vec![
     (vec![], 0),
     (vec![(1, None), (3, None)], 1),
     (
@@ -238,7 +233,7 @@ fn rejects_any_single_bit_flip_across_entire_frame() -> TestResult {
         (2, None),
         (300, Some(b"wide".as_slice())),
       ],
-      0xCAFE_BAB1,
+      0xDEAD_BEEF_CAFE_BAB1,
     ),
   ];
   for (col_li, xmin) in cases {
@@ -263,7 +258,7 @@ fn rejects_any_single_bit_flip_across_entire_frame() -> TestResult {
                 | Error::UnexpectedEof(_)
             )
           ),
-          "bit {bit} at byte {byte_idx} (len {}) was not rejected with structural/checksum error",
+          "bit {bit} at byte {byte_idx} (len {}) was not rejected",
           frame.len()
         );
       }
@@ -292,22 +287,12 @@ fn rejects_invalid_identifier() {
 fn rejects_truncated_and_bad_version() {
   let aad = test_aad();
   assert!(matches!(
-    RowV2::parse(&[0x81, 2, 0, 0, 0, 0], aad),
-    Err(Error::RowVersion(0x81, 0x80))
+    RowV2::parse(&[0x80, 2], aad),
+    Err(Error::RowVersion(0x80, 0xA0))
   ));
   assert!(matches!(
-    RowV2::parse(&[0x80, 2, 1, 0], aad),
+    RowV2::parse(&[0xAC, 2], aad),
     Err(Error::UnexpectedEof(_))
-  ));
-}
-
-#[test]
-fn r8k9_overlap_is_rejected_by_parse() {
-  // version | flag | non-null cnt | null cnt | value id | null id | offset | value
-  let malformed = [0x80, 0, 1, 0, 1, 0, 1, 1, 1, 0, 7];
-  assert!(matches!(
-    RowV2::parse_plain(&malformed),
-    Err(Error::ColumnOrder(1))
   ));
 }
 
@@ -317,7 +302,7 @@ fn big_row_offsets_use_four_bytes() -> TestResult {
   let aad = test_aad();
   let col_li = [(1, Some(payload.as_slice()))];
   let encoded = encode_checked(&col_li, 42, aad)?;
-  assert_eq!(encoded[1], 0x03);
+  assert_ne!(encoded[0] & 0x02, 0);
   let row = RowV2::parse(&encoded, aad)?;
   assert_eq!(row.get(1)?, Some(payload.as_slice()));
   assert_eq!(row.extra(), 42);

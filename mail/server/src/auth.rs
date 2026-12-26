@@ -9,10 +9,11 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use ihash::HashMap as IHashMap;
 use s3fifo::S3Fifo;
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   error::{Error, Result},
-  util::{lookup_global_domain, split_mailbox},
+  util::lookup_global_domain,
 };
 
 /// DRS scratch block count required by the default hash tier.
@@ -289,7 +290,7 @@ impl AuthState {
     {
       return Ok(None);
     }
-    let Some((local_norm, domain_norm)) = split_mailbox(user)? else {
+    let Some((local_norm, domain_norm)) = split_mailbox_norm(user) else {
       self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };

@@ -8,36 +8,15 @@ use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
 use ihash::{HashSet as IHashSet, HashSetExt};
+pub use smtp_codec::split_mailbox_norm;
 
 use crate::{
   Error, MAX_MAIL_HOP_DEPTH, MailPlane, OutboundMessageInput, Result, VERIFY_SUSPENDED,
-  domain::normalize_domain, mailbox::CreateAccountReq, platform::current_ms,
+  mailbox::CreateAccountReq, platform::current_ms,
 };
 
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
 const DEFAULT_QUOTA_BYTE: u64 = 1024 * 1024 * 1024;
-
-/// Splits and normalizes an email address into `(local_norm, domain_norm)`.
-pub fn split_mailbox_norm(raw: &str) -> Option<(String, String)> {
-  let trimmed = raw.trim();
-  let stripped = trimmed
-    .strip_prefix('<')
-    .and_then(|inner| inner.strip_suffix('>'))
-    .unwrap_or(trimmed)
-    .trim();
-  let (local, domain) = stripped.rsplit_once('@')?;
-  let local_norm = local.trim().to_ascii_lowercase();
-  if local_norm.is_empty()
-    || local_norm.len() > 64
-    || local_norm
-      .bytes()
-      .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b','))
-  {
-    return None;
-  }
-  let domain_norm = normalize_domain(domain).ok()?;
-  Some((local_norm, domain_norm))
-}
 
 /// Target domain paired with normalized, deduplicated recipient addresses (`(domain_norm, rcpt_li)`).
 pub type DomainRecipientGroup = (String, Vec<String>);

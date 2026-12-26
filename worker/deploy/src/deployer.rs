@@ -1,7 +1,7 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
-use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, FnPath, WorkerBundle, WorkerChunk, WorkerErr,
@@ -9,31 +9,63 @@ use anydb_spi_worker::{
 };
 use cron_tick::CronExpr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
-use serde::{Deserialize, Serialize};
 
 use crate::{
   codec::{decode_chunk, encode_chunk},
   manifest::{
-    BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, chunk_crc32_hex, validate_version,
+    BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, JOB_MAGIC_VER, POINTER_MAGIC_VER,
+    chunk_crc32, decode_etag, decode_frame, encode_etag, encode_frame,
   },
 };
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CurrentPointer {
-  etag: String,
-  entry: String,
-  #[serde(default)]
-  rev: u64,
+/// Active bundle pointer persisted at `worker/{tenant_id}/{name}/current`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct CurrentPointer {
+  /// Active 256-bit bundle ETag digest.
+  pub etag: [u8; 32],
+  /// Entry module relative path.
+  pub entry: String,
+  /// Monotonic fence revision.
+  pub rev: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DeployJob {
-  etag: String,
-  entry: String,
-  #[serde(default)]
-  created_sec: i64,
-  #[serde(default)]
-  target_rev: u64,
+impl CurrentPointer {
+  /// Encodes this pointer with its fixed magic and version frame prefix.
+  pub fn encode_frame(&self) -> Vec<u8> {
+    encode_frame(POINTER_MAGIC_VER, self)
+  }
+
+  /// Decodes a framed binary pointer, rejecting invalid magic or version headers.
+  pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
+    decode_frame(POINTER_MAGIC_VER, "current pointer", raw)
+  }
+}
+
+/// Recoverable deploy marker persisted at `worker/{tenant_id}/{name}/jobs/{etag}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct DeployJob {
+  /// Target 256-bit bundle ETag digest.
+  pub etag: [u8; 32],
+  /// Entry module relative path.
+  pub entry: String,
+  /// Creation timestamp in Unix seconds.
+  pub created_sec: i64,
+  /// Target pointer revision.
+  pub target_rev: u64,
+}
+
+impl DeployJob {
+  /// Encodes this job record with its fixed magic and version frame prefix.
+  pub fn encode_frame(&self) -> Vec<u8> {
+    encode_frame(JOB_MAGIC_VER, self)
+  }
+
+  /// Decodes a framed binary job record, rejecting invalid magic or version headers.
+  pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
+    decode_frame(JOB_MAGIC_VER, "deploy job", raw)
+  }
 }
 
 /// Deploys multi-chunk typed bundles into `ObjStore` and reconciles `CronStore`.
@@ -48,7 +80,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     Self { obj, cron }
   }
 
-  /// Atomically uploads typed chunks, writes an immutable manifest, swaps `current.json`, and reconciles cron jobs.
+  /// Atomically uploads typed chunks, writes an immutable binary manifest, swaps `current`, and reconciles cron jobs.
   pub async fn deploy(
     &self,
     mut manifest: BundleManifest,
@@ -80,13 +112,16 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
           format!("missing payload for chunk `{}`", chunk.path).into(),
         ));
       };
-      if bytes.len() != chunk.size {
+      let expected_len = usize::try_from(chunk.size).map_err(|_| {
+        DeployErr::ChunkMismatch(format!("size mismatch for chunk `{}`", chunk.path).into())
+      })?;
+      if bytes.len() != expected_len {
         return Err(DeployErr::ChunkMismatch(
           format!("size mismatch for chunk `{}`", chunk.path).into(),
         ));
       }
-      let actual_crc = chunk_crc32_hex(bytes);
-      if !chunk.crc32.is_empty() && actual_crc != chunk.crc32 {
+      let actual_crc = chunk_crc32(bytes);
+      if chunk.crc32 != 0 && actual_crc != chunk.crc32 {
         return Err(DeployErr::ChunkMismatch(
           format!("crc32 mismatch for chunk `{}`", chunk.path).into(),
         ));
@@ -99,10 +134,8 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
     manifest.etag = manifest.compute_etag();
     manifest.validate()?;
-    let base = format!(
-      "worker/{}/{}/@{}",
-      manifest.tenant_id, manifest.name, manifest.etag
-    );
+    let etag_s = manifest.etag_str();
+    let base = format!("worker/{}/{}/@{etag_s}", manifest.tenant_id, manifest.name);
 
     // Immutable content-addressed chunk writes use IfAbsent and never overwrite existing bytes.
     for (chunk, stored) in manifest.chunk_li.iter().zip(stored_li.iter()) {
@@ -110,10 +143,9 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       self.put_immutable(&key, stored).await?;
     }
 
-    let manifest_json =
-      sonic_rs::to_vec(&manifest).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
-    let manifest_key = parse_key(&format!("{base}/manifest.json"))?;
-    self.put_immutable(&manifest_key, &manifest_json).await?;
+    let manifest_bytes = manifest.encode_frame();
+    let manifest_key = parse_key(&format!("{base}/manifest"))?;
+    self.put_immutable(&manifest_key, &manifest_bytes).await?;
 
     let current_rev = self
       .load_current_pointer(manifest.tenant_id, &manifest.name)
@@ -123,16 +155,16 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
     // Persist a recoverable job record before the pointer flip so cron convergence can resume.
     let job = DeployJob {
-      etag: manifest.etag.clone(),
+      etag: manifest.etag,
       entry: manifest.entry.clone(),
       created_sec: now_sec,
       target_rev,
     };
-    let job_key = self.job_key(manifest.tenant_id, &manifest.name, &manifest.etag)?;
-    let job_json = sonic_rs::to_vec(&job).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+    let job_key = self.job_key(manifest.tenant_id, &manifest.name, &etag_s)?;
+    let job_bytes = job.encode_frame();
     self
       .obj
-      .put(&job_key, &job_json, PutCond::overwrite())
+      .put(&job_key, &job_bytes, PutCond::overwrite())
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
 
@@ -140,7 +172,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .swap_pointer(
         manifest.tenant_id,
         &manifest.name,
-        &manifest.etag,
+        manifest.etag,
         &manifest.entry,
         None,
       )
@@ -156,7 +188,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       self.reconcile_crons(&current, now_sec).await?;
     }
 
-    match self.obj.delete(&job_key).await {
+    match self.obj.delete(&job_key, DeleteCond::any()).await {
       Ok(_) | Err(ObjErr::NotFound) => {}
       Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
     }
@@ -213,9 +245,12 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         Err(ObjErr::NotFound) => continue,
         Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       };
-      let job: DeployJob =
-        sonic_rs::from_slice(&obj_data.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
-      validate_version(&job.etag)?;
+      let job = DeployJob::decode_frame(&obj_data.data)?;
+      if job.etag == [0_u8; 32] {
+        return Err(DeployErr::InvalidManifest(Box::from(
+          "empty deploy job etag",
+        )));
+      }
       pending_li.push(job);
     }
     pending_li.sort_by(|a, b| {
@@ -242,7 +277,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         .swap_pointer(
           tenant_id,
           name,
-          &manifest.etag,
+          manifest.etag,
           &manifest.entry,
           Some(expected_rev),
         )
@@ -262,7 +297,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
     // Delete pending job markers only after pointer swap and cron convergence succeed.
     for meta in job_meta_li {
-      match self.obj.delete(&meta.key).await {
+      match self.obj.delete(&meta.key, DeleteCond::any()).await {
         Ok(_) | Err(ObjErr::NotFound) => {}
         Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       }
@@ -275,15 +310,18 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     tenant_id: u64,
     name: &str,
   ) -> DeployResult<Option<CurrentPointer>> {
-    let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current.json"))?;
+    let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current"))?;
     let raw_ptr = match self.obj.get(&pointer_key).await {
       Ok(bytes) => bytes,
       Err(ObjErr::NotFound) => return Ok(None),
       Err(e) => return Err(DeployErr::Obj(e.to_string().into())),
     };
-    let ptr: CurrentPointer =
-      sonic_rs::from_slice(&raw_ptr.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
-    validate_version(&ptr.etag)?;
+    let ptr = CurrentPointer::decode_frame(&raw_ptr.data)?;
+    if ptr.etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "empty current pointer etag",
+      )));
+    }
     Ok(Some(ptr))
   }
 
@@ -308,7 +346,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     &self,
     tenant_id: u64,
     name: &str,
-    etag: &str,
+    etag: &[u8; 32],
     rel_path: &str,
   ) -> DeployResult<Vec<u8>> {
     let manifest = self.load_manifest_version(tenant_id, name, etag).await?;
@@ -317,19 +355,20 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .iter()
       .find(|chunk| chunk.path == rel_path)
       .ok_or_else(|| DeployErr::ChunkMismatch(format!("missing chunk `{rel_path}`").into()))?;
-    let raw_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag}/{rel_path}"))?;
+    let etag_s = encode_etag(etag);
+    let raw_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag_s}/{rel_path}"))?;
     let stored = self
       .obj
       .get(&raw_key)
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
-    let data = decode_chunk(&stored.data, &chunk.encoding)?;
-    if data.len() != chunk.size {
+    let data = decode_chunk(&stored.data, chunk.encoding)?;
+    if data.len() as u64 != chunk.size {
       return Err(DeployErr::ChunkMismatch(
         format!("decoded size mismatch for chunk `{rel_path}`").into(),
       ));
     }
-    if chunk.crc32.is_empty() || chunk_crc32_hex(&data) != chunk.crc32 {
+    if chunk_crc32(&data) != chunk.crc32 {
       return Err(DeployErr::ChunkMismatch(
         format!("digest mismatch for chunk `{rel_path}`").into(),
       ));
@@ -341,28 +380,28 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     &self,
     tenant_id: u64,
     name: &str,
-    etag: &str,
+    etag: &[u8; 32],
   ) -> DeployResult<BundleManifest> {
-    validate_version(etag)?;
-    let manifest_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag}/manifest.json"))?;
+    if *etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from("empty manifest etag")));
+    }
+    let etag_s = encode_etag(etag);
+    let manifest_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag_s}/manifest"))?;
     let raw = self
       .obj
       .get(&manifest_key)
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
-    let mut manifest: BundleManifest =
-      sonic_rs::from_slice(&raw.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+    let mut manifest = BundleManifest::decode_frame(&raw.data)?;
     if manifest.tenant_id != tenant_id || manifest.name != name {
       return Err(DeployErr::InvalidManifest(
-        format!("manifest identity mismatch for `{name}@{etag}`").into(),
+        format!("manifest identity mismatch for `{name}@{etag_s}`").into(),
       ));
     }
-    if manifest.etag.is_empty() {
-      manifest.etag = etag.to_owned();
-    } else if manifest.etag != etag {
-      return Err(DeployErr::InvalidManifest(
-        format!("manifest etag mismatch `{}` vs `{etag}`", manifest.etag).into(),
-      ));
+    if manifest.etag != *etag {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "manifest etag mismatch",
+      )));
     }
     if manifest.compat_date.trim().is_empty() {
       manifest.compat_date = String::from(DEFAULT_COMPAT_DATE);
@@ -396,20 +435,16 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     &self,
     tenant_id: u64,
     name: &str,
-    etag: &str,
+    etag: [u8; 32],
     entry: &str,
     expected_rev: Option<u64>,
   ) -> DeployResult<bool> {
-    let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current.json"))?;
-    let scope = format!("worker/{tenant_id}/{name}/current.json");
+    let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current"))?;
+    let scope = format!("worker/{tenant_id}/{name}/current");
     let mut floor_rev = 0_u64;
     for _ in 0..16 {
       let rev = match self.obj.get(&pointer_key).await {
-        Ok(raw) => {
-          let ptr: CurrentPointer =
-            sonic_rs::from_slice(&raw.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
-          ptr.rev
-        }
+        Ok(raw) => CurrentPointer::decode_frame(&raw.data)?.rev,
         Err(ObjErr::NotFound) => 0,
         Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       };
@@ -432,17 +467,16 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       }
       let pointer = CurrentPointer {
-        etag: etag.to_owned(),
+        etag,
         entry: entry.to_owned(),
         rev: next_rev,
       };
-      let pointer_json =
-        sonic_rs::to_vec(&pointer).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+      let pointer_bytes = pointer.encode_frame();
       match self
         .obj
         .put(
           &pointer_key,
-          &pointer_json,
+          &pointer_bytes,
           PutCond::fence(scope.clone(), epoch),
         )
         .await
@@ -460,7 +494,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
   }
 
   fn job_key(&self, tenant_id: u64, name: &str, etag: &str) -> DeployResult<ObjKey> {
-    parse_key(&format!("worker/{tenant_id}/{name}/jobs/{etag}.json"))
+    parse_key(&format!("worker/{tenant_id}/{name}/jobs/{etag}"))
   }
 
   async fn reconcile_crons(&self, manifest: &BundleManifest, now_sec: i64) -> DeployResult<()> {
@@ -469,6 +503,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .ok_or_else(|| DeployErr::InvalidManifest(Box::from("tenant_id must be non-zero")))?;
     let mut target_li = Vec::with_capacity(manifest.cron_li.len());
     let mut target_id_set = HashSet::with_capacity(manifest.cron_li.len());
+    let etag_s = manifest.etag_str();
     for (idx, expr_str) in manifest.cron_li.iter().enumerate() {
       let expr = CronExpr::parse(expr_str).map_err(|e| DeployErr::Cron(e.to_string().into()))?;
       let next_fire_sec = expr
@@ -476,7 +511,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
       let job_id = JobId::new(stable_job_id(manifest.tenant_id, &manifest.name, idx))
         .ok_or_else(|| DeployErr::Cron(Box::from("invalid generated job_id")))?;
-      let target = format!("{}/__scheduled@{}", manifest.name, manifest.etag);
+      let target = format!("{}/__scheduled@{etag_s}", manifest.name);
       target_id_set.insert(job_id);
       target_li.push(CronJobMeta {
         job_id,
@@ -523,22 +558,22 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
       .version
       .as_deref()
       .ok_or_else(|| WorkerErr::InvalidPath(Box::from("bundle path missing immutable version")))?;
-    validate_version(version).map_err(|_| {
+    let etag = decode_etag(version).map_err(|_| {
       WorkerErr::InvalidPath(format!("invalid immutable version `{version}`").into())
     })?;
     let manifest = self
-      .load_manifest_version(path.tenant_id.get(), &path.module, version)
+      .load_manifest_version(path.tenant_id.get(), &path.module, &etag)
       .await
       .map_err(deploy_to_worker)?;
     let mut chunk_li = Vec::with_capacity(manifest.chunk_li.len());
     for chunk in &manifest.chunk_li {
       let data = self
-        .load_chunk(path.tenant_id.get(), &path.module, version, &chunk.path)
+        .load_chunk(path.tenant_id.get(), &path.module, &etag, &chunk.path)
         .await
         .map_err(deploy_to_worker)?;
       chunk_li.push(WorkerChunk {
         path: Box::from(chunk.path.as_str()),
-        kind: chunk.kind,
+        kind: chunk.kind.into(),
         data,
       });
     }

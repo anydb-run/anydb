@@ -12,7 +12,7 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::WalRepStore;
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
 use common::{
   AsyncGate, HookReplica, HookWaitFn, WriterHooks, cancel_on_gate_entered, make_writer,
@@ -222,7 +222,10 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
     .unwrap();
   clear_gate.open();
   let t1_err = t1.await.unwrap().unwrap_err();
-  assert!(matches!(t1_err, ObjErr::Backend(_)), "got {t1_err:?}");
+  assert!(
+    matches!(t1_err, ObjErr::QuorumUnavailable(_)),
+    "got {t1_err:?}"
+  );
   verify_all_majorities_read(&backing, &key, b"committed-winner", m_win.version).await;
 
   // 2. Fence elevated after prepare must reject commit with StaleEpoch and 0 regressions (both put & put_stream).
@@ -286,7 +289,10 @@ async fn if18_delayed_clear_post_prepare_fence_idempotent_replay_and_uninstalled
   h_fail.fail_slot_put_on_rep.set(Some(1));
   commit_gate3.open();
   let fail_err = fail_task.await.unwrap().unwrap_err();
-  assert!(matches!(fail_err, ObjErr::Backend(_)), "got {fail_err:?}");
+  assert!(
+    matches!(fail_err, ObjErr::QuorumUnavailable(_)),
+    "got {fail_err:?}"
+  );
 
   // 4. Idempotent slot replay check: reading committed slot does not bump underlying m/{key} version.
   let b4 = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
@@ -434,7 +440,10 @@ async fn if103_one_slot_committed_recovery_small_and_stream() {
       h1.fail_slot_put_on_rep.set(Some(1));
       commit_gate.open();
       let t1_err = t1.await.unwrap().unwrap_err();
-      assert!(matches!(t1_err, ObjErr::Backend(_)), "got {t1_err:?}");
+      assert!(
+        matches!(t1_err, ObjErr::QuorumUnavailable(_)),
+        "got {t1_err:?}"
+      );
 
       // Delay replica 0 metadata reads so discover_quorum first sees (r1=prepared, r2=base).
       let h2 = WriterHooks::none();
@@ -597,7 +606,9 @@ async fn if103_delayed_old_request_overwrite_rejected_small_and_stream() {
     assert!(
       matches!(
         old2_err,
-        ObjErr::VersionConflict { .. } | ObjErr::Backend(_)
+        ObjErr::VersionConflict { .. }
+          | ObjErr::QuorumUnavailable(_)
+          | ObjErr::UnresolvedPrepare(_)
       ),
       "got {old2_err:?}"
     );
@@ -621,7 +632,11 @@ async fn r3l5_03_delete_if_version_prepared_preempted_by_overwrite_returns_false
   hooks_a.hold_commit_gate = Some(commit_gate.clone());
   let writer_a = make_writer(&backing, hooks_a, 101);
   let k_a = key.clone();
-  let del_task = spawn_local(async move { writer_a.delete_if_version(&k_a, m1.version).await });
+  let del_task = spawn_local(async move {
+    writer_a
+      .delete(&k_a, DeleteCond::if_version(m1.version))
+      .await
+  });
   commit_gate.wait_entered().await;
 
   // Writer B overwrites the key, clearing Writer A's unresolved prepare and committing v2.

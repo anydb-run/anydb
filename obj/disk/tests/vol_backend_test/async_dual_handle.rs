@@ -2,7 +2,9 @@ use std::{cell::Cell, fs::File, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
-use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{
+  CodecKind, DeleteCond, ObjKey, ObjStore, PutCond, VolKind, VolResult, VolStore,
+};
 use hio::{spawn_local, time::sleep};
 
 use super::TempDir;
@@ -111,7 +113,7 @@ async fn if194_dual_handle_rotation_and_nonblocking_async_writes() {
   ds.put(&k_delay, b"async-ok", PutCond::if_absent())
     .await
     .unwrap();
-  ds.delete(&k_delay).await.unwrap();
+  ds.delete(&k_delay, DeleteCond::any()).await.unwrap();
   stop.set(true);
   timer_task.await.unwrap();
   assert!(

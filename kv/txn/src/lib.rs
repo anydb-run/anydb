@@ -12,10 +12,11 @@ pub use cdc::{
   poll_shard_cdc_cached, poll_shard_cdc_raw,
 };
 pub use mvcc::{
-  INTENT_KEY_PREFIX, INTENT_KEY_PREFIX_END, TXN_KEY_PREFIX, decode_intent_key, decode_mvcc_key,
-  decode_mvcc_ts_only, decode_mvcc_val, decode_mvcc_val_with_source, encode_intent_key,
-  encode_mvcc_key, encode_mvcc_val, encode_mvcc_val_with_source, encode_txn_key, encode_user_end,
-  encode_user_prefix, is_meta_key,
+  MVCC_KIND_DATA, MVCC_KIND_INTENT, MVCC_KIND_TXN, MVCC_TRAILER_LEN, TXN_KEY_PREFIX,
+  decode_intent_key, decode_mvcc_key, decode_mvcc_ts_only, decode_mvcc_val,
+  decode_mvcc_val_with_source, encode_intent_key, encode_mvcc_key, encode_mvcc_put_owned,
+  encode_mvcc_val, encode_mvcc_val_owned, encode_mvcc_val_with_source, encode_txn_key,
+  encode_user_end, encode_user_prefix, is_meta_key,
 };
 pub use participant::{
   IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, SingleCommitSpec, TxnDecision,
@@ -33,5 +34,5 @@ pub use participant_resolve::{
 pub use store::{
   CommitUsageMeter, GatePermit, KeyGateMgr, KvNamespace, LsmKvStore, LsmKvTxn, NamespaceUsageDelta,
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
-  PessWaiterGuard, join_concurrent, merge_write_cond, scan_shard_mvcc_page,
+  PessWaiterGuard, scan_shard_mvcc_page,
 };

@@ -158,7 +158,7 @@ impl LeaseStateMachine {
               actual: Epoch(expected_epoch),
             })
           } else {
-            Err(DriverErr::InvalidInput("active lease not expired".into()))
+            Err(DriverErr::LeaseActive)
           }
         } else if !matches!(entry.auth.state, ShardLeaseState::Serviceable { .. })
           && expected_epoch != entry.auth.fenced_epoch

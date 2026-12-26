@@ -10,8 +10,8 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
-  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 
@@ -73,12 +73,8 @@ impl ObjStore for SwitchingReplica {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -166,7 +162,7 @@ async fn if57_wal_rep_atomic_get_never_mixes_generation_across_100_rounds() {
       let eb = Rc::clone(&eb_clone);
       hio::spawn_local(async move {
         if mode == 1 {
-          let _ = w_bg.delete(&k_bg).await;
+          let _ = w_bg.delete(&k_bg, DeleteCond::any()).await;
         }
         if let Ok(m_b) = w_bg.put(&k_bg, &pb, PutCond::overwrite()).await {
           *eb.borrow_mut() = Some(m_b);

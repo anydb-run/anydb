@@ -5,13 +5,13 @@ use anydb_rel_sys::{TenantRow, TenantRowKey};
 use anydb_spi_kv::{CdcEvent, CdcOp, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder};
 use anydb_spi_tenant::{
-  AuthReq, AuthSession, CapMask, Error as SpiError, LeaseRenewSpi, TenantAuthSpi, sys_table_id,
+  AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, TenantErr, sys_table_id,
 };
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
 use anydb_tenant::{CAP_TENANT_ADMIN, DEFAULT_CACHE_CAP, Error, TenantPlane};
 use hio_sync::AbortSource;
 
-use super::helpers::{HookKvStore, block_on, join2, session};
+use super::helpers::{HookKvStore, auth_lookup, block_on, join2};
 
 async fn seed_synthetic_tenants(plane: &TenantPlane<MemKvStore>, ids: impl Iterator<Item = u64>) {
   let table = plane
@@ -132,19 +132,21 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
       assert!(cached.blocks_engine(EngineId::S3));
       let fresh = remote.check_gate_fresh(probe).expect("fresh gate");
       assert!(fresh.blocks_engine(EngineId::PG));
-      let auth_req = AuthReq {
+      let abort = AbortSource::new();
+      let tok = abort.token();
+      let probe_hint = format!("#{}", probe.get());
+      let auth_req = EngineLoginReq {
         engine_id: EngineId::PG,
-        tenant_hint: Some(probe),
-        route_slug: None,
-        principal_name: "root",
-        credential_kind: 1,
-        credential: b"",
-        is_tls: true,
+        tenant_hint: Some(&probe_hint),
         sni_host: None,
+        principal_name: "root",
+        database_name: "",
+        is_tls: true,
+        default_tenant: None,
       };
       assert_eq!(
-        remote.authenticate(&auth_req).await,
-        Err(SpiError::GateBlocked)
+        remote.resolve_auth(&auth_req, None, &tok).await,
+        Err(TenantErr::GateBlocked)
       );
     }
 
@@ -339,13 +341,18 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
     remote.set_lease_clock_ms(Some(1_000));
     remote.set_lease_ttl_ms(1_000);
     remote.set_grace_ms(500);
+    let abort = AbortSource::new();
+    let tok = abort.token();
     let mut victim_leases = Vec::new();
     let mut other_leases = Vec::new();
     for raw in base..(base + tenant_cnt) {
       let tid = TenantId::new(raw).expect("tid");
-      let sess = session(tid, 1, EngineId::PG);
+      let lookup = auth_lookup(tid, 1, EngineId::PG);
       for k in 0..10 {
-        let lease = remote.acquire_lease(&sess).await.expect("acquire");
+        let lease = remote
+          .acquire_conn_lease(&lookup, None, &tok)
+          .await
+          .expect("acquire");
         if raw == base {
           victim_leases.push(lease);
         } else if k == 0 && other_leases.len() < 100 {
@@ -358,16 +365,20 @@ fn rv8_02_cdc_8192_dedup_and_100k_lease_retire_o1() {
 
     // Move 1 victim lease and 100 sibling leases into grace.
     let v_grace = victim_leases.pop().expect("victim lease");
-    remote.release_lease(v_grace).await.expect("release victim");
+    remote
+      .release_conn_lease(v_grace)
+      .await
+      .expect("release victim");
     for lease in other_leases {
-      remote.release_lease(lease).await.expect("release sibling");
+      remote
+        .release_conn_lease(lease)
+        .await
+        .expect("release sibling");
     }
     assert_eq!(remote.active_lease_cnt(), 99_899);
     assert_eq!(remote.grace_slice_cnt(), 101);
 
     // Steady-state renew keeps all 99,899 surviving leases alive.
-    let abort = AbortSource::new();
-    let tok = abort.token();
     remote.set_lease_clock_ms(Some(1_200));
     assert_eq!(remote.renew_li(None, &tok).await.expect("renew"), 99_899);
 

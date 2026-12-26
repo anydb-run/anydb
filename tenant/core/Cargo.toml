@@ -32,11 +32,10 @@ anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_store.workspace = true
 hio_sync.workspace = true
-hlc_clock.workspace = true
-icode.workspace = true
 ihash.workspace = true
 ordkey.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_mock_tenant.workspace = true
+hlc_clock.workspace = true

@@ -22,13 +22,11 @@ pub use engine::{
   EngineAdapterSpi, EngineChain, EngineEnd, EngineHub, EngineLink, ProvisionReq, ProvisionRes,
   RetireReq,
 };
-pub use error::{Error, Result};
+pub use error::{TenantErr, TenantResult};
 pub use event::{
-  CapMask, DEFAULT_MAX_DEPTH, EventEnvelope, EventInput, EventScope, HARD_MAX_DEPTH,
+  CapMask, DEFAULT_MAX_DEPTH, EventEnvelope, EventInput, EventInputRef, EventScope, HARD_MAX_DEPTH,
   MAX_INLINE_PAYLOAD_BYTE, TriggerCtx, match_event_pattern,
 };
 pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
 pub use schema_id::sys_table_id;
-pub use session::{
-  AuthReq, AuthSession, ConnLease, CredentialMode, CredentialPayload, TenantAuthSpi,
-};
+pub use session::{AuthSession, ConnLease, CredentialMode, CredentialPayload};

@@ -82,10 +82,12 @@ fn df1_28_decode_mvcc_ts_only_matches_decode_mvcc_key_and_rejects_malformed() {
     decode_mvcc_ts_only(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01]),
     None
   );
-  let mut bad_escape = encode_mvcc_key(b"ab", HlcTs::new(9, 1));
-  bad_escape[1] = 0x00;
-  assert_eq!(decode_mvcc_ts_only(&bad_escape), None);
-  assert_eq!(decode_mvcc_key(&bad_escape), None);
+  let mut bad_kind = encode_mvcc_key(b"ab", HlcTs::new(9, 1));
+  if let Some(last) = bad_kind.last_mut() {
+    *last = 0xFF;
+  }
+  assert_eq!(decode_mvcc_ts_only(&bad_kind), None);
+  assert_eq!(decode_mvcc_key(&bad_kind), None);
 }
 
 #[hio::test]

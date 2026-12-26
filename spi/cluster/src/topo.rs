@@ -103,8 +103,8 @@ pub trait TopoSpi {
   /// Returns a shared immutable snapshot of the current cluster topology without cloning members.
   fn snapshot(&self) -> Rc<ClusterTopo>;
 
-  /// Looks up a single member by node identifier.
-  fn member(&self, id: NodeId) -> Option<MemberInfo>;
+  /// Looks up a single member by node identifier without cloning.
+  fn member(&self, id: NodeId) -> Option<&MemberInfo>;
 
   /// Returns the current monotonic topology commit version.
   fn topo_ver(&self) -> TopoVer;

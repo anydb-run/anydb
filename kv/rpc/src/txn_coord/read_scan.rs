@@ -7,7 +7,7 @@ use anydb_spi_kv::{
   KeyRange, KeyVersion, KvErr, KvPair, KvResult, ScanStatus, ScanStop, ShardFence, VersionedVal,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
-use hio_exec::sleep;
+use hio_exec::{join_all, sleep};
 use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
@@ -15,9 +15,7 @@ use hlc_clock::{HlcTs, WallClock};
 const LOCK_BACKOFF_RETRY_MAX: u32 = 3;
 const LOCK_BACKOFF_MS: u64 = 1;
 
-use super::{
-  ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef, ReconcileCtx, join_concurrent,
-};
+use super::{ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef, ReconcileCtx};
 use crate::{
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvTxnAbortReq, KvTxnScanReq, KvTxnUnlockReq, TXN_DECISION_ABORTED,
@@ -184,7 +182,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       })
       .collect();
 
-    let res_li = join_concurrent(fut_li).await;
+    let res_li = join_all(fut_li).await;
     let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut any_shard_more = false;
     for res in res_li {
@@ -545,7 +543,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         )
       })
       .collect();
-    let _ = join_concurrent(abort_fut_li).await;
+    let _ = join_all(abort_fut_li).await;
   }
 }
 

@@ -16,4 +16,8 @@ workspace = true
 [dependencies]
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
+ordkey.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hio_test_support.workspace = true

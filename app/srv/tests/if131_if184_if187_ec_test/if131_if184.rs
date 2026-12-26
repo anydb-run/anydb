@@ -8,7 +8,7 @@ use std::{
 
 use anydb_net::Shutdown;
 use anydb_obj_server::PeerObjClient;
-use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_srv::{
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, ResolvedRoles, validate_node_roles},
   server::{node::boot_node_obj, run_generic_topology_until_unpinned},
@@ -366,7 +366,12 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
           assert_eq!(obj.get(&kr).await.map_err(|e| e.to_string())?.data, v_upd);
 
           // Delete k1 via remote and confirm gone on core 0.
-          assert!(rem.delete(&k1).await.map_err(|e| e.to_string())?);
+          assert!(
+            rem
+              .delete(&k1, DeleteCond::any())
+              .await
+              .map_err(|e| e.to_string())?
+          );
           assert!(matches!(obj.get(&k1).await, Err(ObjErr::NotFound)));
 
           // Verify data+parity shards exist across all 3 physical drives and survive deleting 1 drive's shard!
@@ -400,7 +405,11 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
           if let Some(skey) = shard_d2 {
             let d2: PeerObjClient<PlatDriver> =
               PeerObjClient::remote_drive(rpc, 2, Duration::from_secs(3));
-            assert!(d2.delete(&skey).await.map_err(|e| e.to_string())?);
+            assert!(
+              d2.delete(&skey, DeleteCond::any())
+                .await
+                .map_err(|e| e.to_string())?
+            );
             assert_eq!(obj.get(&k0).await.map_err(|e| e.to_string())?.data, v0);
             assert_eq!(rem.get(&k0).await.map_err(|e| e.to_string())?.data, v0);
           }

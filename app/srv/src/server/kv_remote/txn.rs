@@ -4,7 +4,7 @@ use std::{cell::Cell, collections::BTreeMap, mem, rc::Rc};
 
 use anydb_kv_rpc::{
   KV_WIRE_VERSION, KvLocalStore, KvTxnLockReq, LOCK_MODE_EXCLUSIVE, LOCK_MODE_SHARED,
-  LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, TxnCommitCtx, map_rpc_to_kv_err, merge_write_cond,
+  LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, TxnCommitCtx, map_rpc_to_kv_err,
 };
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvTxn, LockMode,
@@ -90,7 +90,7 @@ impl<S: KvLocalStore + 'static> RemoteKvTxn<S> {
   fn stage(&mut self, key: Vec<u8>, op: WriteOp, cond: WriteCond) -> KvResult<()> {
     Self::validate_key(&key)?;
     let merged_cond = match self.write_map.get(&key) {
-      Some(prev) => merge_write_cond(prev.cond, cond)?,
+      Some(prev) => prev.cond.merge(cond)?,
       None => cond,
     };
     self.write_map.insert(

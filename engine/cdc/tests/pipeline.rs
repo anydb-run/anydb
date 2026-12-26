@@ -6,9 +6,11 @@ mod emit;
 use std::{cell::Cell, error};
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, Error, OwnedMutation, PipelineCfg, hlc_to_tso, tso_to_hlc};
+use anydb_cdc::{
+  CdcOrigin, CdcPipeline, Error, LogicalBatch, OwnedMutation, PipelineCfg, ReplSinkSpi,
+  Result as CdcResult, hlc_to_tso, tso_to_hlc,
+};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr, KvStore, KvTxn};
-use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, SqlErr, SqlResult};
 use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -71,13 +73,12 @@ fn strict_resolved_order_and_mutation_projection() -> TestResult {
       .iter()
       .find(|change| change.key == first && change.value() == Some(b"v1b"))
       .ok_or("missing update change")?;
-    assert_eq!(update_change.op(), ChangeOp::Put);
     assert_eq!(update_change.change, OwnedMutation::Put(b"v1b".to_vec()));
     assert_eq!(update_change.commit_ts, update_ts);
 
     let delete_change = change_li
       .iter()
-      .find(|change| change.key == second && change.op() == ChangeOp::Delete)
+      .find(|change| change.key == second && matches!(change.change, OwnedMutation::Delete))
       .ok_or("missing delete change")?;
     assert_eq!(delete_change.commit_ts, delete_ts);
     assert!(delete_change.value().is_none());
@@ -260,10 +261,10 @@ impl ReplSinkSpi for FailOnceSink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     if !self.failed.get() {
       self.failed.set(true);
-      return Err(SqlErr::ReplFail("sink rejected the batch".into()));
+      return Err(Error::ReplFail("sink rejected the batch".into()));
     }
     self.key_li.extend(
       batch
@@ -274,7 +275,7 @@ impl ReplSinkSpi for FailOnceSink {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> CdcResult<()> {
     Ok(())
   }
 }
@@ -297,7 +298,7 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
     };
     assert!(matches!(
       pipeline.emit(&mut sink, TimeoutBudget::empty()).await,
-      Err(Error::Sql(SqlErr::ReplFail(_)))
+      Err(Error::ReplFail(_))
     ));
     assert_eq!(pipeline.spill_cnt(), 1);
     let emitted = pipeline.emit(&mut sink, TimeoutBudget::empty()).await?;
@@ -431,7 +432,7 @@ impl ReplSinkSpi for CollectSink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     self
       .ts_li
       .push(hlc_to_tso(batch.resolved_ts.get()).unwrap());
@@ -444,7 +445,7 @@ impl ReplSinkSpi for CollectSink {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> CdcResult<()> {
     Ok(())
   }
 }

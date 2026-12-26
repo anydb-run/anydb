@@ -9,8 +9,9 @@ use anydb_kv_format::{
   scope_shard_id, shard_manifest_key, sst_obj_key, sst_prefix_for_scope,
 };
 use anydb_spi_compact::{CompactErr, CompactResult, CompactionJobState, SstId};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
-use ihash::{HashSet, HashSetExt};
+use anydb_spi_obj::{DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
+use anydb_spi_type::Epoch;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 pub use crate::gc_tracker::ScopeGcTracker;
 use crate::{
@@ -76,11 +77,14 @@ pub(crate) fn next_list_cursor(
   }
 }
 
-async fn list_scope_sst_ids<O: ObjStore>(obj: &O, scope: &str) -> CompactResult<Vec<SstId>> {
+async fn list_scope_sst_entries<O: ObjStore>(
+  obj: &O,
+  scope: &str,
+) -> CompactResult<Vec<(SstId, u64)>> {
   let retry_obj = WorkerRetryingObj::new(ObjRef(obj));
   let prefix = sst_prefix_for_scope(scope);
   let mut cursor: Option<ListCursor> = None;
-  let mut ids = Vec::new();
+  let mut entries = Vec::new();
   loop {
     let page = retry_obj
       .list_page(&ListPageReq {
@@ -92,7 +96,7 @@ async fn list_scope_sst_ids<O: ObjStore>(obj: &O, scope: &str) -> CompactResult<
       .map_err(map_obj_err)?;
     for meta in &page.item_li {
       if let Ok(id) = parse_sst_key_id(&prefix, meta.key.as_str()) {
-        ids.push(SstId(id));
+        entries.push((SstId(id), meta.version));
       }
     }
     match next_list_cursor(page.truncated, page.next_cursor, &prefix)? {
@@ -100,7 +104,7 @@ async fn list_scope_sst_ids<O: ObjStore>(obj: &O, scope: &str) -> CompactResult<
       None => break,
     }
   }
-  Ok(ids)
+  Ok(entries)
 }
 
 /// Reconstructs the shard's [`LiveSstSnapshot`] from `shard/<id>/manifest` and incremental
@@ -304,6 +308,9 @@ struct SweepPolicy<'a> {
   safe_sst_cutoff: u64,
   now_ms: u64,
   grace_ms: u64,
+  fence_scope: &'a str,
+  compactor_epoch: Epoch,
+  version_map: Option<&'a HashMap<SstId, u64>>,
 }
 
 async fn delete_unprotected_candidates<O: ObjStore>(
@@ -323,7 +330,13 @@ async fn delete_unprotected_candidates<O: ObjStore>(
       continue;
     }
     let key = ObjKey::parse(&sst_obj_key(scope, id.0)).map_err(map_obj_err)?;
-    if retry_obj.delete(&key).await.map_err(map_obj_err)? {
+    let cond = match policy.version_map.and_then(|m| m.get(&id).copied()) {
+      Some(ver) => {
+        DeleteCond::if_version(ver).with_fence(policy.fence_scope, policy.compactor_epoch)
+      }
+      None => DeleteCond::fence(policy.fence_scope, policy.compactor_epoch),
+    };
+    if retry_obj.delete(&key, cond).await.map_err(map_obj_err)? {
       report.deleted_sst_li.push(id);
     } else {
       report.kept_cnt += 1;
@@ -410,6 +423,9 @@ impl<B: ObjStore> SafeGc<B> {
         safe_sst_cutoff,
         now_ms,
         grace_ms,
+        fence_scope: retry_store.fence_scope(),
+        compactor_epoch: retry_store.epoch(),
+        version_map: None,
       },
     )
     .await
@@ -432,7 +448,13 @@ impl<B: ObjStore> SafeGc<B> {
     let retry_store = CompactionsStore::new(retry_obj.clone(), scope)
       .with_shard(self.store.shard())
       .with_epoch(self.store.epoch());
-    let candidate_ids = list_scope_sst_ids(&retry_obj, scope).await?;
+    let candidate_entries = list_scope_sst_entries(&retry_obj, scope).await?;
+    let mut candidate_ids = Vec::with_capacity(candidate_entries.len());
+    let mut version_map = HashMap::with_capacity(candidate_entries.len());
+    for (id, ver) in candidate_entries {
+      candidate_ids.push(id);
+      version_map.insert(id, ver);
+    }
     let rec = retry_store.load_record().await?;
     let Some((live, ckpt_sst_li)) =
       load_live_sst_with_checkpoints(&retry_obj, scope, now_ms).await?
@@ -444,12 +466,17 @@ impl<B: ObjStore> SafeGc<B> {
       let persisted = load_gc_pending(&retry_obj, scope).await?;
       tracker.hydrate_scope(scope, persisted);
     }
+    let fence_scope = retry_store.fence_scope();
+    let compactor_epoch = retry_store.epoch();
     if candidate_ids.is_empty() {
       let had_file = tracker.has_persisted_file(scope);
       tracker.clear_scope(scope);
       if had_file {
         let _ = retry_obj
-          .delete(&gc_pending_key(scope)?)
+          .delete(
+            &gc_pending_key(scope)?,
+            DeleteCond::fence(fence_scope, compactor_epoch),
+          )
           .await
           .map_err(map_obj_err)?;
       }
@@ -467,6 +494,9 @@ impl<B: ObjStore> SafeGc<B> {
         safe_sst_cutoff,
         now_ms,
         grace_ms,
+        fence_scope,
+        compactor_epoch,
+        version_map: Some(&version_map),
       },
     )
     .await?;

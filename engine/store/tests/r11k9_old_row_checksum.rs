@@ -7,7 +7,7 @@ use anydb_index::{Handle, Row};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
-use anydb_tuple::{Error as TupleError, RowKeyAad, RowV2};
+use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowSchema, RowV2};
 use hio::MockRuntime;
 
 mod support;
@@ -36,12 +36,21 @@ fn indexed_meta() -> anydb_catalog::TableMeta {
 fn payload_offset(
   raw: &[u8],
   col_id: ColId,
+  schema: Option<&RowSchema>,
   aad: RowKeyAad<'_>,
 ) -> Result<usize, Box<dyn error::Error>> {
-  let row = RowV2::parse(raw, aad)?;
-  let payload = row
-    .get(i64::from(col_id.get()))?
-    .ok_or("missing row payload for column")?;
+  let row = RowV2::parse_auto(raw, schema, aad)?;
+  let id = i64::from(col_id.get());
+  let payload = match schema {
+    Some(schema) => {
+      let slot = schema.slot_of(id).ok_or("missing schema slot")?;
+      match row.get_slot(schema, slot)? {
+        RowCell::Value(bytes) => bytes,
+        _ => return Err("missing row payload for column".into()),
+      }
+    }
+    None => row.get(id)?.ok_or("missing row payload for column")?,
+  };
   Ok(payload.as_ptr() as usize - raw.as_ptr() as usize)
 }
 
@@ -50,9 +59,10 @@ fn flipped(
   col_id: ColId,
   old: u8,
   new: u8,
+  schema: Option<&RowSchema>,
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  let offset = payload_offset(raw, col_id, aad)?;
+  let offset = payload_offset(raw, col_id, schema, aad)?;
   let mut out = raw.to_vec();
   if out[offset] != old {
     return Err("unexpected payload byte".into());
@@ -88,7 +98,7 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
       .ok_or("missing new index entry")?;
 
     // Corrupt v from 2 to 3 while leaving the trailer and index intact.
-    let corrupt = flipped(&old_raw, ColId::new(2), 2, 3, aad)?;
+    let corrupt = flipped(&old_raw, ColId::new(2), 2, 3, Some(store.row_schema()), aad)?;
     let projection = [ColId::new(1), ColId::new(2)];
     let err = decode_row(&corrupt, &projection, store.meta(), aad)
       .err()
@@ -220,14 +230,14 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
   assert_eq!(sparse[2], OwnedDatum::Null);
 
   // Corruption in a dropped column is still inside checksum coverage.
-  let dropped_corrupt = flipped(&raw, ColId::new(3), 5, 6, aad)?;
+  let dropped_corrupt = flipped(&raw, ColId::new(3), 5, 6, None, aad)?;
   assert!(matches!(
     store.decode(&dropped_corrupt, &[ColId::new(1)], aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
 
   // Sparse projection and empty projection also authenticate the full row.
-  let value_corrupt = flipped(&raw, ColId::new(2), 2, 3, aad)?;
+  let value_corrupt = flipped(&raw, ColId::new(2), 2, 3, None, aad)?;
   assert!(matches!(
     store.decode_sparse(&value_corrupt, &live_projection, &[0], aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))

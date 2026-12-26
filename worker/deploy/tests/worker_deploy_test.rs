@@ -12,42 +12,35 @@ use anydb_spi_cron::{
   CronRunStatus, CronStore,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{
-  BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
-  ENCODING_IDENTITY, ENCODING_LZ4, WorkerDeployer,
+  BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, ChunkEncoding, ChunkKind,
+  DEFAULT_COMPAT_DATE, DeployErr, DeployJob, WorkerDeployer, chunk_crc32, decode_etag,
 };
-use crc32fast::Hasher;
-
-fn crc_hex(data: &[u8]) -> String {
-  let mut h = Hasher::new();
-  h.update(data);
-  format!("{:08x}", h.finalize())
-}
 
 fn sample_manifest(name: &str, entry_js: &[u8], chunk_js: &[u8]) -> BundleManifest {
   BundleManifest {
-    schema_ver: BUNDLE_SCHEMA_VER,
     tenant_id: 7,
     name: String::from(name),
     entry: String::from("index.js"),
     chunk_li: vec![
       BundleChunk {
         path: String::from("index.js"),
-        kind: WorkerChunkKind::Esm,
-        size: entry_js.len(),
-        crc32: crc_hex(entry_js),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Esm,
+        size: entry_js.len() as u64,
+        crc32: chunk_crc32(entry_js),
+        encoding: ChunkEncoding::Identity,
       },
       BundleChunk {
         path: String::from("chunks/cert.js"),
-        kind: WorkerChunkKind::Esm,
-        size: chunk_js.len(),
-        crc32: crc_hex(chunk_js),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Esm,
+        size: chunk_js.len() as u64,
+        crc32: chunk_crc32(chunk_js),
+        encoding: ChunkEncoding::Identity,
       },
     ],
     binding_li: vec![BundleBinding {
@@ -61,9 +54,9 @@ fn sample_manifest(name: &str, entry_js: &[u8], chunk_js: &[u8]) -> BundleManife
       read_only: false,
     }],
     cron_li: vec![String::from("* * * * *")],
-    compat_date: String::from("2026-01-01"),
+    compat_date: String::from(DEFAULT_COMPAT_DATE),
     compat_flag_li: vec![String::from("nodejs_compat")],
-    etag: String::new(),
+    etag: [0_u8; 32],
   }
 }
 
@@ -91,7 +84,8 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     .deploy(manifest.clone(), &payload_li, 1_700_000_000)
     .await
     .unwrap();
-  assert!(!deployed.etag.is_empty());
+  assert_ne!(deployed.etag, [0_u8; 32]);
+  let deployed_etag_s = deployed.etag_str();
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
   assert_eq!(current.etag, deployed.etag);
   assert_eq!(
@@ -112,10 +106,13 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
 
   // Explicit BundleLoader carries immutable version, compat metadata, and chunk kind.
   let bundle_path =
-    FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some(&deployed.etag)).unwrap();
+    FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some(&deployed_etag_s)).unwrap();
   let bundle = deployer.load_bundle(&bundle_path).await.unwrap();
-  assert_eq!(bundle.path.version.as_deref(), Some(deployed.etag.as_str()));
-  assert_eq!(bundle.compat_date.as_ref(), "2026-01-01");
+  assert_eq!(
+    bundle.path.version.as_deref(),
+    Some(deployed_etag_s.as_str())
+  );
+  assert_eq!(bundle.compat_date.as_ref(), DEFAULT_COMPAT_DATE);
   assert_eq!(bundle.compat_flag_li.len(), 1);
   assert_eq!(bundle.chunk_li[0].kind, WorkerChunkKind::Esm);
   assert!(matches!(
@@ -127,6 +124,14 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   assert!(matches!(
     deployer
       .load_bundle(&FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some("latest")).unwrap())
+      .await,
+    Err(WorkerErr::InvalidPath(_))
+  ));
+  assert!(matches!(
+    deployer
+      .load_bundle(
+        &FnPath::parse_single(TenantId::new(7).unwrap(), "ops", Some("deadbeef")).unwrap()
+      )
       .await,
     Err(WorkerErr::InvalidPath(_))
   ));
@@ -158,7 +163,7 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     Err(DeployErr::ChunkMismatch(_))
   ));
   let mut bad_crc = manifest.clone();
-  bad_crc.chunk_li[0].crc32 = String::from("deadbeef");
+  bad_crc.chunk_li[0].crc32 = bad_crc.chunk_li[0].crc32.wrapping_add(1).max(1);
   assert!(matches!(
     deployer.deploy(bad_crc, &payload_li, 1_700_000_002).await,
     Err(DeployErr::ChunkMismatch(_))
@@ -198,39 +203,38 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
   let tiny = b"hi".to_vec();
   let wasm_like = vec![0_u8; 4096];
   let manifest = BundleManifest {
-    schema_ver: BUNDLE_SCHEMA_VER,
     tenant_id: 7,
     name: String::from("coder"),
     entry: String::from("index.js"),
     chunk_li: vec![
       BundleChunk {
         path: String::from("index.js"),
-        kind: WorkerChunkKind::Json,
-        size: compressible.len(),
-        crc32: crc_hex(&compressible),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Json,
+        size: compressible.len() as u64,
+        crc32: chunk_crc32(&compressible),
+        encoding: ChunkEncoding::Identity,
       },
       BundleChunk {
         path: String::from("tiny.txt"),
-        kind: WorkerChunkKind::Text,
-        size: tiny.len(),
-        crc32: crc_hex(&tiny),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Text,
+        size: tiny.len() as u64,
+        crc32: chunk_crc32(&tiny),
+        encoding: ChunkEncoding::Identity,
       },
       BundleChunk {
         path: String::from("mod.wasm"),
-        kind: WorkerChunkKind::Wasm,
-        size: wasm_like.len(),
-        crc32: crc_hex(&wasm_like),
-        encoding: String::from(ENCODING_IDENTITY),
+        kind: ChunkKind::Wasm,
+        size: wasm_like.len() as u64,
+        crc32: chunk_crc32(&wasm_like),
+        encoding: ChunkEncoding::Identity,
       },
     ],
     binding_li: Vec::new(),
     bucket_li: Vec::new(),
     cron_li: Vec::new(),
-    compat_date: String::from("2026-01-01"),
+    compat_date: String::from(DEFAULT_COMPAT_DATE),
     compat_flag_li: Vec::new(),
-    etag: String::new(),
+    etag: [0_u8; 32],
   };
   let payload_li = vec![
     (String::from("index.js"), compressible.clone()),
@@ -241,9 +245,9 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
     .deploy(manifest, &payload_li, 1_700_000_000)
     .await
     .unwrap();
-  assert_eq!(deployed.chunk_li[0].encoding, ENCODING_LZ4);
-  assert_eq!(deployed.chunk_li[1].encoding, ENCODING_IDENTITY);
-  assert_eq!(deployed.chunk_li[2].encoding, ENCODING_IDENTITY);
+  assert_eq!(deployed.chunk_li[0].encoding, ChunkEncoding::Lz4);
+  assert_eq!(deployed.chunk_li[1].encoding, ChunkEncoding::Identity);
+  assert_eq!(deployed.chunk_li[2].encoding, ChunkEncoding::Identity);
   assert_eq!(
     deployer
       .load_chunk(7, "coder", &deployed.etag, "index.js")
@@ -258,11 +262,8 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
       .unwrap(),
     tiny
   );
-  let stored_key = format!("worker/7/coder/@{}/mod.wasm", deployed.etag);
-  let stored = obj
-    .get(&anydb_spi_obj::ObjKey::parse(&stored_key).unwrap())
-    .await
-    .unwrap();
+  let stored_key = format!("worker/7/coder/@{}/mod.wasm", deployed.etag_str());
+  let stored = obj.get(&ObjKey::parse(&stored_key).unwrap()).await.unwrap();
   assert_eq!(stored.data, wasm_like);
 }
 
@@ -362,7 +363,8 @@ async fn interrupted_deploy_recovers_pointer_and_cron_consistency() {
   // Pointer already advanced even though cron reconciliation was interrupted.
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
   assert_ne!(current.etag, v1.etag);
-  let v2_etag = current.etag.clone();
+  let v2_etag = current.etag;
+  let v2_etag_s = current.etag_str();
   fail_upsert.set(false);
   let recovered = deployer
     .recover(7, "ops", 1_700_000_060)
@@ -374,7 +376,7 @@ async fn interrupted_deploy_recovers_pointer_and_cron_consistency() {
   assert_eq!(jobs.len(), 1);
   match &jobs[0].action {
     CronAction::WorkerFn { target, .. } => {
-      assert!(target.ends_with(&format!("@{v2_etag}")));
+      assert!(target.ends_with(&format!("@{v2_etag_s}")));
     }
     CronAction::DbCmd { .. } => panic!("expected worker cron action"),
   }
@@ -404,11 +406,12 @@ async fn concurrent_two_version_deploy_converges_pointer_and_crons() {
   let out_b = res_b.expect("deploy b succeeds");
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
   assert!(current.etag == out_a.etag || current.etag == out_b.etag);
+  let current_etag_s = current.etag_str();
   let jobs = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   let expected_cnt = if current.etag == out_a.etag { 1 } else { 2 };
   assert_eq!(jobs.len(), expected_cnt);
   assert!(jobs.iter().all(|job| match &job.action {
-    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{}", current.etag)),
+    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{current_etag_s}")),
     CronAction::DbCmd { .. } => false,
   }));
 }
@@ -484,12 +487,8 @@ impl ObjStore for FailObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -524,8 +523,8 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
   manifest_v2.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
   let payload_v2 = deploy_payloads(&entry_v2, &chunk_v2);
 
-  // Interrupt v2 before pointer swap so jobs/{v2_etag}.json remains while current.json stays at v1.
-  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current.json"));
+  // Interrupt v2 before pointer swap so jobs/{v2_etag} remains while current stays at v1.
+  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current"));
   let interrupted = deployer
     .deploy(manifest_v2, &payload_v2, 1_700_000_030)
     .await;
@@ -539,13 +538,12 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
     .item_li;
   assert_eq!(jobs_before.len(), 1);
   let v2_job_key = jobs_before[0].key.clone();
-  let v2_etag = v2_job_key
+  let v2_etag_s = v2_job_key
     .as_str()
     .strip_prefix("worker/7/ops/jobs/")
     .unwrap()
-    .strip_suffix(".json")
-    .unwrap()
     .to_owned();
+  let v2_etag = decode_etag(&v2_etag_s).unwrap();
 
   // Transient error reading job record must propagate and preserve pending job files.
   *obj.fail_get_contains.borrow_mut() = Some(String::from("/jobs/"));
@@ -561,7 +559,7 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
   );
 
   // Transient error loading target manifest must also propagate and preserve pending job files.
-  *obj.fail_get_contains.borrow_mut() = Some(format!("@{v2_etag}/manifest.json"));
+  *obj.fail_get_contains.borrow_mut() = Some(format!("@{v2_etag_s}/manifest"));
   let err_manifest = deployer.recover(7, "ops", 1_700_000_070).await;
   assert!(matches!(err_manifest, Err(DeployErr::Obj(_))));
   assert!(matches!(
@@ -592,7 +590,7 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
   let cron_li = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   assert_eq!(cron_li.len(), 2);
   assert!(cron_li.iter().all(|job| match &job.action {
-    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{v2_etag}")),
+    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{v2_etag_s}")),
     CronAction::DbCmd { .. } => false,
   }));
 }
@@ -616,9 +614,9 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
     .await
     .unwrap();
 
-  let corrupt_key = ObjKey::parse("worker/7/ops/jobs/corrupt.json").unwrap();
+  let corrupt_key = ObjKey::parse("worker/7/ops/jobs/corrupt").unwrap();
   inner
-    .put(&corrupt_key, b"{invalid-json", PutCond::overwrite())
+    .put(&corrupt_key, b"{invalid-binary-frame", PutCond::overwrite())
     .await
     .unwrap();
 
@@ -629,16 +627,18 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
     inner.head(&corrupt_key).await,
     Ok(meta) if meta.key == corrupt_key
   ));
-  inner.delete(&corrupt_key).await.unwrap();
+  inner.delete(&corrupt_key, DeleteCond::any()).await.unwrap();
 
-  // Invalid immutable version (`latest`) must also propagate instead of being dropped.
-  let bad_ver_key = ObjKey::parse("worker/7/ops/jobs/bad-ver.json").unwrap();
+  // Empty zero-digest immutable version must also propagate instead of being dropped.
+  let bad_ver_key = ObjKey::parse("worker/7/ops/jobs/bad-ver").unwrap();
+  let bad_job = DeployJob {
+    etag: [0_u8; 32],
+    entry: String::from("index.js"),
+    created_sec: 1_700_000_015,
+    target_rev: 2,
+  };
   inner
-    .put(
-      &bad_ver_key,
-      br#"{"etag":"latest","entry":"index.js","created_sec":1700000015}"#,
-      PutCond::overwrite(),
-    )
+    .put(&bad_ver_key, &bad_job.encode_frame(), PutCond::overwrite())
     .await
     .unwrap();
   let err_ver = deployer.recover(7, "ops", 1_700_000_016).await;
@@ -647,19 +647,21 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
     inner.head(&bad_ver_key).await,
     Ok(meta) if meta.key == bad_ver_key
   ));
-  inner.delete(&bad_ver_key).await.unwrap();
+  inner.delete(&bad_ver_key, DeleteCond::any()).await.unwrap();
 
   // Simulating a concurrently deleted job still converges cleanly.
-  let race_key = ObjKey::parse("worker/7/ops/jobs/raced.json").unwrap();
-  let race_json = format!(
-    r#"{{"etag":"{}","entry":"index.js","created_sec":1700000020}}"#,
-    v1.etag
-  );
+  let race_key = ObjKey::parse("worker/7/ops/jobs/raced").unwrap();
+  let race_job = DeployJob {
+    etag: v1.etag,
+    entry: String::from("index.js"),
+    created_sec: 1_700_000_020,
+    target_rev: 1,
+  };
   inner
-    .put(&race_key, race_json.as_bytes(), PutCond::overwrite())
+    .put(&race_key, &race_job.encode_frame(), PutCond::overwrite())
     .await
     .unwrap();
-  *obj.not_found_get_once.borrow_mut() = Some(String::from("raced.json"));
+  *obj.not_found_get_once.borrow_mut() = Some(String::from("raced"));
   let recovered = deployer
     .recover(7, "ops", 1_700_000_030)
     .await
@@ -693,7 +695,7 @@ async fn recover_paginates_past_1024_pending_jobs_and_cleans_all() {
   let chunk_v2 = b"export const run = () => 2;".to_vec();
   let mut manifest_v2 = sample_manifest("ops", &entry_v2, &chunk_v2);
   manifest_v2.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
-  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current.json"));
+  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current"));
   let interrupted = deployer
     .deploy(
       manifest_v2,
@@ -710,25 +712,25 @@ async fn recover_paginates_past_1024_pending_jobs_and_cleans_all() {
     .unwrap()
     .item_li;
   assert_eq!(existing_jobs.len(), 1);
-  let v2_etag = existing_jobs[0]
+  let v2_etag_s = existing_jobs[0]
     .key
     .as_str()
     .strip_prefix("worker/7/ops/jobs/")
     .unwrap()
-    .strip_suffix(".json")
-    .unwrap()
     .to_owned();
+  let v2_etag = decode_etag(&v2_etag_s).unwrap();
 
-  // Pre-seed 1025 earlier jobs with `!` prefix so they all sort lexicographically before `{v2_etag}`.
+  // Pre-seed 1025 earlier jobs with `!` prefix so they all sort lexicographically before `{v2_etag_s}`.
   for i in 0..1025_u32 {
-    let key = ObjKey::parse(&format!("worker/7/ops/jobs/!filler-{i:04}.json")).unwrap();
-    let body = format!(
-      r#"{{"etag":"{}","entry":"index.js","created_sec":{}}}"#,
-      v1.etag,
-      1_700_000_001 + i64::from(i)
-    );
+    let key = ObjKey::parse(&format!("worker/7/ops/jobs/!filler-{i:04}")).unwrap();
+    let filler = DeployJob {
+      etag: v1.etag,
+      entry: String::from("index.js"),
+      created_sec: 1_700_000_001 + i64::from(i),
+      target_rev: 0,
+    };
     inner
-      .put(&key, body.as_bytes(), PutCond::overwrite())
+      .put(&key, &filler.encode_frame(), PutCond::overwrite())
       .await
       .unwrap();
   }

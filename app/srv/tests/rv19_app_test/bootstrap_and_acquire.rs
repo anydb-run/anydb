@@ -348,6 +348,15 @@ fn rv19_05_acquire_err_structured_classification_without_string_parsing() {
   assert!(stale.is_retryable_when_owner(true));
   assert_eq!(stale.into_kv_rpc_err(shard), KvRpcErr::NotHeld(shard));
 
+  let lease_active = AcquireErr::from_driver(shard.0, &DriverErr::LeaseActive);
+  assert!(matches!(lease_active, AcquireErr::LeaseActive { .. }));
+  assert!(!lease_active.is_retryable());
+  assert!(!lease_active.is_retryable_when_owner(false));
+  assert_eq!(
+    lease_active.into_kv_rpc_err(shard),
+    KvRpcErr::NotHeld(shard)
+  );
+
   let adv_invalid = DriverErr::InvalidInput("not held no quorum stale epoch".into());
   let err_invalid = AcquireErr::from_driver(shard.0, &adv_invalid);
   assert!(!err_invalid.is_retryable());
@@ -524,6 +533,49 @@ fn rv29_01_acquire_bounded_distinguishes_fenced_stale_epoch_owner_and_deadline()
       started.elapsed()
     );
     assert!(matches!(err_slow, AcquireErr::Unavailable { .. }));
+
+    let mut lease_active_same_spi = FaultAcquireSpi::new(vec![
+      (Duration::ZERO, Err(DriverErr::LeaseActive)),
+      (Duration::ZERO, Ok(grant_ok)),
+    ]);
+    let lease_active_same_calls = Rc::clone(&lease_active_same_spi.calls);
+    let active_res = acquire_lease_bounded(
+      &mut lease_active_same_spi,
+      AcquireLeaseOpts {
+        shard,
+        self_node,
+        budget: Duration::from_secs(1),
+        retry_quorum: true,
+      },
+      &stop,
+      |_| async move { Ok(Some((self_node, 5))) },
+    )
+    .await?;
+    assert_eq!(lease_active_same_calls.get(), 2);
+    assert_eq!(active_res.epoch, Epoch::new(3));
+
+    let mut lease_active_peer_spi = FaultAcquireSpi::new(vec![
+      (Duration::ZERO, Err(DriverErr::LeaseActive)),
+      (Duration::ZERO, Ok(grant_ok)),
+    ]);
+    let lease_active_peer_calls = Rc::clone(&lease_active_peer_spi.calls);
+    let Err(err_lease_active) = acquire_lease_bounded(
+      &mut lease_active_peer_spi,
+      AcquireLeaseOpts {
+        shard,
+        self_node,
+        budget: Duration::from_secs(1),
+        retry_quorum: true,
+      },
+      &stop,
+      |_| async move { Ok(Some((other_node, 5))) },
+    )
+    .await
+    else {
+      return Err("LeaseActive held by peer must stop immediately".into());
+    };
+    assert_eq!(lease_active_peer_calls.get(), 1);
+    assert!(matches!(err_lease_active, AcquireErr::LeaseActive { .. }));
 
     Ok::<(), Box<dyn error::Error>>(())
   })

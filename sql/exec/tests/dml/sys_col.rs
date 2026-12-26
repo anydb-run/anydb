@@ -17,7 +17,7 @@ fn sys_out_ty() -> Vec<SqlType> {
 }
 
 fn expected_xid() -> u32 {
-  FIRST_NORMAL_TXID
+  FIRST_NORMAL_TXID as u32
 }
 
 #[test]
@@ -89,18 +89,20 @@ fn delete_returning_reports_system_columns() -> TestResult {
       where_pred: None,
       out_ty: sys_out_ty(),
     };
-    let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(
-      TableStore::new(table_meta(), ColId::new(1))?,
-      txn,
-      input,
-      cfg,
-    )
-    .with_returning(returning_sys(vec![
-      ScalarExpr::Col(3),
-      ScalarExpr::Col(4),
-      ScalarExpr::Col(5),
-      ScalarExpr::Col(6),
-    ]))));
+    let mut exec = PhysExec::Delete(Box::new(
+      DeleteExec::new(
+        TableStore::new(table_meta(), ColId::new(1))?,
+        txn,
+        input,
+        cfg,
+      )
+      .with_returning(returning_sys(vec![
+        ScalarExpr::Col(3),
+        ScalarExpr::Col(4),
+        ScalarExpr::Col(5),
+        ScalarExpr::Col(6),
+      ])),
+    ));
     let row_li = collect(&mut exec).await?;
     let xid = expected_xid();
     assert_eq!(

@@ -1,4 +1,4 @@
-//! Castagnoli CRC32C checksums, adaptive compression framing, and LE read helpers.
+//! Castagnoli CRC32C checksums and adaptive compression framing.
 
 use std::borrow::Cow;
 
@@ -46,7 +46,7 @@ impl FormatCodec {
     };
     let policy = DefaultCodecPolicy {
       min_compress_bytes: COMPRESS_MIN_BYTES,
-      savings_shift: 5,
+      min_saving_bps: MIN_SAVING_BPS,
       ..DefaultCodecPolicy::new()
     };
     let encoded = self
@@ -58,11 +58,7 @@ impl FormatCodec {
       CodecKind::Lz4Fast => CompressionKind::Lz4Frame,
       CodecKind::MzstdFrame | CodecKind::MzstdSolidSubBlock => CompressionKind::Mzstd,
     };
-    if kind == CompressionKind::Raw || !meets_saving_threshold(raw.len(), encoded.payload.len()) {
-      Ok((CompressionKind::Raw, raw))
-    } else {
-      Ok((kind, encoded.payload))
-    }
+    Ok((kind, encoded.payload))
   }
 
   /// Decodes `payload` into `Cow::Borrowed` for Raw or an owned `Vec<u8>` using reusable tables.
@@ -95,11 +91,12 @@ impl FormatCodec {
       .inner
       .set_limits(max_raw_len.max(1), DEFAULT_MAX_WINDOW_LOG)
       .map_err(|err| FormatErr::Codec(format!("{err}").into()))?;
+    let mut out = Vec::new();
     self
       .inner
-      .decode(kind, payload, raw_len)
-      .map(Cow::Owned)
-      .map_err(|err| FormatErr::Codec(format!("{err}").into()))
+      .decode_to_vec(kind, payload, raw_len, &mut out, None)
+      .map_err(|err| FormatErr::Codec(format!("{err}").into()))?;
+    Ok(Cow::Owned(out))
   }
 }
 
@@ -220,24 +217,4 @@ pub fn decode_payload(
 
 pub(crate) fn checked_u32(len: usize) -> FormatResult<u32> {
   u32::try_from(len).map_err(|_| FormatErr::InvalidBlock(Box::from(EXCEEDS_U32)))
-}
-
-// Unified fixed-width LE reader (pending DF1_27 `zerocopy` header structs).
-#[inline]
-fn read_le_arr<const N: usize>(buf: &[u8], off: usize) -> FormatResult<[u8; N]> {
-  let end = off.checked_add(N).ok_or(FormatErr::Truncated)?;
-  let slice = buf.get(off..end).ok_or(FormatErr::Truncated)?;
-  let mut arr = [0_u8; N];
-  arr.copy_from_slice(slice);
-  Ok(arr)
-}
-
-#[inline]
-pub(crate) fn read_u16_le(buf: &[u8], off: usize) -> FormatResult<u16> {
-  Ok(u16::from_le_bytes(read_le_arr(buf, off)?))
-}
-
-#[inline]
-pub(crate) fn read_u32_le(buf: &[u8], off: usize) -> FormatResult<u32> {
-  Ok(u32::from_le_bytes(read_le_arr(buf, off)?))
 }

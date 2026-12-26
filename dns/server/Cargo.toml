@@ -29,7 +29,6 @@ workspace = true
 
 [dependencies]
 anydb_dns_core.workspace = true
-anydb_rel_sys.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_proto.workspace = true
 anydb_spi_rel.workspace = true
@@ -46,6 +45,8 @@ ihash.workspace = true
 mail_auth_core.workspace = true
 ordkey.workspace = true
 s3fifo.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_nt.workspace = true
 v6pool.workspace = true
 
 [dev-dependencies]

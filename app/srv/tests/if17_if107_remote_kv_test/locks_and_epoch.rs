@@ -489,7 +489,12 @@ async fn if152_remote_unlock_retains_unconfirmed_and_drains_bg() {
     .addr;
   let conn_new = cluster.cli_ep.connect(addr_new).await.unwrap();
   client.add_peer(new_grant.owner, RpcClient::new(conn_new));
-  sleep(Duration::from_millis(40)).await;
+  for _ in 0..50 {
+    if backend.pending_unlock_cnt() == 0 {
+      break;
+    }
+    sleep(Duration::from_millis(10)).await;
+  }
   assert_eq!(backend.pending_unlock_cnt(), 0);
 
   let b_peer = cluster

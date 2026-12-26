@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginOpDef,
-  PluginResult, PluginScalarDispatch, PluginTypeDef,
+  PluginResult, PluginScalarDispatch, PluginSetBuf, PluginTypeDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
@@ -192,18 +192,19 @@ impl PgPlugin for PgextPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    self
-      .dispatch_li
-      .get(func_idx)
-      .copied()
-      .map(|entry| PluginScalarDispatch::Tagged(dispatch_pgext_tagged, entry.encode()))
+    self.dispatch_li.get(func_idx).copied().map(|entry| {
+      PluginScalarDispatch::Tagged(
+        |tag, args, _host| dispatch_pgext_dyn(tag, args),
+        entry.encode(),
+      )
+    })
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> PluginResult<OwnedDatum> {
     let key = ascii_lower(name);
     let Some(&entry) = self.dispatch_map.get(key.as_ref()) else {
@@ -212,21 +213,18 @@ impl PgPlugin for PgextPlugin {
     dispatch_pgext(entry, key.as_ref(), arg_li)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
 
-fn dispatch_pgext_tagged(
-  tag: u64,
-  args: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<OwnedDatum> {
+fn dispatch_pgext_dyn(tag: u64, args: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
   let Some(entry) = PgextDispatch::decode(tag) else {
     return Err(PluginErr::NotFound("pgext".into()));
   };

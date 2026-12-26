@@ -82,14 +82,23 @@ impl<B: KvStore> TableScanExec<B> {
 
   /// Injects bounded join runtime filter predicates into this local table scan.
   pub(crate) fn inject_runtime_filter(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
-    if pred_li.is_empty() || self.emitted > 0 || self.pending.row_len() > 0 || self.page_cursor.is_some() || !self.runtime_filter_li.is_empty() {
+    if pred_li.is_empty()
+      || self.emitted > 0
+      || self.pending.row_len() > 0
+      || self.page_cursor.is_some()
+      || !self.runtime_filter_li.is_empty()
+    {
       return false;
     }
-    let prepared = prepare_scan_runtime_filters(pred_li, &mut self.decode_slot_li, &mut self.filter_slot_li);
+    let prepared =
+      prepare_scan_runtime_filters(pred_li, &mut self.decode_slot_li, &mut self.filter_slot_li);
     if prepared.is_empty() {
       return false;
     }
-    if prepared.iter().any(|p| matches!(p, ProbeFilterPred::AlwaysFalse)) {
+    if prepared
+      .iter()
+      .any(|p| matches!(p, ProbeFilterPred::AlwaysFalse))
+    {
       self.done = true;
     }
     self.runtime_filter_li = prepared;
@@ -344,7 +353,10 @@ impl<B: KvStore> TableScanExec<B> {
       // every scanned row, so bounding the page by the remaining output rows
       // would shrink it to one row per RPC. Keep a full page and let the
       // executor stop once enough rows survived instead.
-      let scan_lim = if self.residual.is_some() || !self.filter_slot_li.is_empty() || !self.runtime_filter_li.is_empty() {
+      let scan_lim = if self.residual.is_some()
+        || !self.filter_slot_li.is_empty()
+        || !self.runtime_filter_li.is_empty()
+      {
         u32::try_from(DEFAULT_CHUNK_ROW_CNT).unwrap_or(u32::MAX)
       } else {
         u32::try_from(DEFAULT_CHUNK_ROW_CNT.min(remaining_lim)).unwrap_or(u32::MAX)
@@ -393,7 +405,14 @@ impl<B: KvStore> TableScanExec<B> {
           self.row_seq = self.row_seq.saturating_add(1);
           let row_no = self.row_seq;
           let aad = anydb_tuple::RowKeyAad::new(keyspace_id, &raw_key);
-          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, aad, row_no, &self.runtime_filter_li, ctx)?
+          let Some(mut row) = decode_and_filter_row(
+            &decode_spec,
+            &raw_val,
+            aad,
+            row_no,
+            &self.runtime_filter_li,
+            ctx,
+          )?
           else {
             continue;
           };
@@ -409,8 +428,14 @@ impl<B: KvStore> TableScanExec<B> {
             continue;
           };
           if is_rc {
-            let Some(fresh_row) =
-              decode_and_filter_row(&decode_spec, &fresh_raw, aad, row_no, &self.runtime_filter_li, ctx)?
+            let Some(fresh_row) = decode_and_filter_row(
+              &decode_spec,
+              &fresh_raw,
+              aad,
+              row_no,
+              &self.runtime_filter_li,
+              ctx,
+            )?
             else {
               continue;
             };
@@ -476,7 +501,9 @@ impl<B: KvStore> TableScanExec<B> {
             {
               continue;
             }
-            if !self.runtime_filter_li.is_empty() && !probe_filter_matches_row(&self.runtime_filter_li, &row) {
+            if !self.runtime_filter_li.is_empty()
+              && !probe_filter_matches_row(&self.runtime_filter_li, &row)
+            {
               continue;
             }
             prepared
@@ -696,7 +723,7 @@ impl<B: KvStore> TableScanExec<B> {
             if slot_li.contains(&slot) {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => OwnedDatum::Uint4(xmin),
+                SystemColumn::Xmin => OwnedDatum::Uint4(xmin as u32),
                 SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
                   OwnedDatum::Uint4(0)
                 }

@@ -767,7 +767,7 @@ fn cs3_03_host_same_owner_active_handoff_rejected_without_self_fence() {
     .await;
     assert!(matches!(
       self_fence_attempt,
-      LeaseRpcResp::Err(WireLeaseErr::InvalidInput(_))
+      LeaseRpcResp::Err(WireLeaseErr::LeaseActive)
     ));
     assert!(matches!(
       host.borrow().view_resp(ShardId(5)),

@@ -7,7 +7,7 @@ use core::{
 };
 
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_tenant::{Error as SpiError, EventScope, TenantDestroySpi, sys_table_id};
+use anydb_spi_tenant::{EventScope, TenantDestroySpi, TenantErr, sys_table_id};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error, ResourceArgs, RuleArgs, TenantPlane};
 
@@ -163,7 +163,7 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
       .create_tenant(TenantId::ROOT, parent, "c3", None)
       .await
       .expect_err("0 -> 2 upgrade rejects 3rd");
-    assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(over, Error::Spi(TenantErr::QuotaExceeded)));
     let _ = plane_a
       .delete_tenant(
         TenantId::ROOT,
@@ -245,7 +245,7 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
       )
       .await
       .expect_err("empty password rejected");
-    assert!(matches!(bad_pw, Error::Spi(SpiError::InvalidCredential)));
+    assert!(matches!(bad_pw, Error::Spi(TenantErr::InvalidCredential)));
     assert_eq!(adapter.provision_calls(), 0);
 
     // Suspend 1st provision in EngineAdapterSpi::provision -> 2nd concurrent call must hit QuotaExceeded without entering engine.
@@ -279,7 +279,7 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
       )
       .await
       .expect_err("quota exceeded");
-    assert!(matches!(err2, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(err2, Error::Spi(TenantErr::QuotaExceeded)));
     assert_eq!(adapter.provision_calls(), 1);
     assert_eq!(kv.state.resource_scan_cnt.get(), 0);
     assert_eq!(kv.state.global_name_get_cnt.get(), 0);
@@ -349,7 +349,7 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
       )
       .await
       .expect_err("half-provision still consumes quota");
-    assert!(matches!(blocked, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(blocked, Error::Spi(TenantErr::QuotaExceeded)));
 
     // Reconstruct control plane and run idempotent recover_resources twice.
     let cold = TenantPlane::new(kv.clone()).expect("cold");
@@ -413,7 +413,7 @@ fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
       .retire_resource(&hub, &s1, rec.resource_id, false)
       .await
       .expect_err("retire must report engine failure");
-    assert!(matches!(retire_err, Error::Spi(SpiError::Backend(_))));
+    assert!(matches!(retire_err, Error::Spi(TenantErr::Backend(_))));
     assert!(
       plane
         .get_resource(t1, rec.resource_id)
@@ -486,7 +486,7 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
     assert!(matches!(
       plane.finish_tenant_destroy(t1, token1, None).await,
-      Err(SpiError::Backend(_))
+      Err(TenantErr::Backend(_))
     ));
 
     // Parent edge & quota were freed; create same-name T2 with second slug while T1 still exists.
@@ -523,7 +523,7 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .create_tenant(TenantId::ROOT, parent, "third-1", None)
       .await
       .expect_err("quota=1 must reject extra child after case 1");
-    assert!(matches!(over1, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(over1, Error::Spi(TenantErr::QuotaExceeded)));
 
     // Case 2: Error injected after route txn (on delete_range) while T2 is retiring.
     let token2 = plane
@@ -533,7 +533,7 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
     kv.state.fail_delete_range_once.set(true);
     assert!(matches!(
       plane.finish_tenant_destroy(t2, token2, None).await,
-      Err(SpiError::Backend(_))
+      Err(TenantErr::Backend(_))
     ));
 
     // Both edge and slug-b were freed; create T3 reusing BOTH same name and same slug.
@@ -563,6 +563,6 @@ fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota()
       .create_tenant(TenantId::ROOT, parent, "third-2", None)
       .await
       .expect_err("quota=1 must reject 3rd child after case 2");
-    assert!(matches!(over2, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(over2, Error::Spi(TenantErr::QuotaExceeded)));
   });
 }

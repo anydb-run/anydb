@@ -6,14 +6,15 @@
 //! delegate to `vec_dist` SIMD kernels with pgvector-compatible accumulation
 //! widths and reduction semantics.
 
-use ordkey::encode_f32_arr;
+use ordkey::{decode_bytes_cow, encode_bytes, encode_f32_arr};
+use smallvec::SmallVec;
 use vec_dist::{
   Error as DistError, cosine_f32_le, dot_f32_le, l1_f32_le, l2_norm_f32_le, l2_sq_f32_le,
 };
 
 use crate::{
   error::{Error, Result},
-  key_codec::{ENC_GROUP_LEN, ENC_GROUP_SIZE, ENC_MARKER, TupleBuf, memcmp_span},
+  key_codec::{TupleBuf, TupleKeySink},
 };
 
 /// Width of one `f32` element.
@@ -34,47 +35,40 @@ fn order_key(raw: [u8; F32_LEN]) -> [u8; F32_LEN] {
 /// little-endian payload of the decoded dimension; the returned reference
 /// borrows that payload and the cursor advances past both sections.
 pub(crate) fn decode_order_key(data: &[u8]) -> Result<(VectorFloat32Ref<'_>, usize)> {
-  let span = memcmp_span(data)?;
-  if !span.exact.is_multiple_of(F32_LEN) {
-    return Err(Error::VectorLength(span.exact));
+  let (order_bytes, order_used) =
+    decode_bytes_cow(data).map_err(|_| Error::UnexpectedEof("memcomparable bytes"))?;
+  let exact = order_bytes.len();
+  if !exact.is_multiple_of(F32_LEN) {
+    return Err(Error::VectorLength(exact));
   }
-  let dim = span.exact / F32_LEN;
+  let dim = exact / F32_LEN;
   if u32::try_from(dim).is_err() {
     return Err(Error::VectorDimTooLarge(dim));
   }
-  let raw_end = span
-    .total
-    .checked_add(span.exact)
-    .ok_or(Error::VectorLength(span.exact))?;
+  let raw_end = order_used
+    .checked_add(exact)
+    .ok_or(Error::VectorLength(exact))?;
   let raw = data
-    .get(span.total..raw_end)
+    .get(order_used..raw_end)
     .ok_or(Error::UnexpectedEof("vector payload"))?;
   let vector = VectorFloat32Ref::new(raw)?;
-  validate_order_matches_raw(&data[..span.total], raw)?;
+  validate_order_matches_raw(&order_bytes, raw)?;
   Ok((vector, raw_end))
 }
 
-/// Ensures the framed order section and canonical payload describe one vector.
+/// Ensures the decoded order section and canonical payload describe one vector.
 fn validate_order_matches_raw(order: &[u8], raw: &[u8]) -> Result<()> {
-  // memcmp_span already checked framing and determined the exact payload length.
-  for (group, values) in order
-    .as_chunks::<ENC_GROUP_LEN>()
+  for (key, value) in order
+    .as_chunks::<F32_LEN>()
     .0
     .iter()
-    .zip(raw.chunks(ENC_GROUP_SIZE))
+    .zip(raw.as_chunks::<F32_LEN>().0)
   {
-    for (key, value) in group
-      .as_chunks::<F32_LEN>()
-      .0
-      .iter()
-      .zip(values.as_chunks::<F32_LEN>().0)
-    {
-      if *value == (-0.0_f32).to_le_bytes() || *key != order_key(*value) {
-        return Err(Error::InvalidLength {
-          kind: "vector key payload",
-          actual: raw.len(),
-        });
-      }
+    if *value == (-0.0_f32).to_le_bytes() || *key != order_key(*value) {
+      return Err(Error::InvalidLength {
+        kind: "vector key payload",
+        actual: raw.len(),
+      });
     }
   }
   Ok(())
@@ -228,20 +222,12 @@ impl<'a> VectorFloat32Ref<'a> {
   /// stay zero-copy.
   pub(crate) fn encode_order<B: TupleBuf>(&self, out: &mut B) {
     let elem_li = self.chunk_li();
-    let (pair_li, tail_li) = elem_li.as_chunks::<2>();
-    out.reserve((pair_li.len() + 1) * ENC_GROUP_LEN + elem_li.len() * F32_LEN);
-    for pair in pair_li {
-      out.extend_from_slice(&order_key(pair[0]));
-      out.extend_from_slice(&order_key(pair[1]));
-      out.push(ENC_MARKER);
+    let mut order_buf: SmallVec<[u8; 64]> = SmallVec::with_capacity(elem_li.len() * F32_LEN);
+    for chunk in elem_li {
+      order_buf.extend_from_slice(&order_key(*chunk));
     }
-    let mut tail = [0_u8; ENC_GROUP_SIZE];
-    if let Some(elem) = tail_li.first() {
-      tail[..F32_LEN].copy_from_slice(&order_key(*elem));
-    }
-    let pad = ENC_GROUP_SIZE - tail_li.len() * F32_LEN;
-    out.extend_from_slice(&tail);
-    out.push(ENC_MARKER - pad as u8);
+    encode_bytes(&order_buf, &mut TupleKeySink(out));
+    out.reserve(elem_li.len() * F32_LEN);
     for chunk in elem_li {
       let value = f32::from_le_bytes(*chunk);
       let canonical = if value == 0.0 { 0.0_f32 } else { value };

@@ -7,7 +7,7 @@ use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_rel_sys::{
   CRON_JOB_SCHEMA, CRON_RUN_ORPHANED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
-  CronJobRow, CronRunRow, CronRunRowKey, schema_to_table_meta,
+  CronJobRow, CronRunRow, CronRunRowKey,
 };
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronRunStatus, CronStore};
 use anydb_spi_kv::{
@@ -280,9 +280,9 @@ impl KvStore for CountingKvStore {
 fn build_rel(kv: CountingKvStore) -> KvRelEngine<CountingKvStore> {
   let rel = KvRelEngine::new(kv);
   rel.register_static_table(&CRON_JOB_SCHEMA);
-  rel.register_table(schema_to_table_meta(&CRON_JOB_SCHEMA));
+  rel.register_table(CRON_JOB_SCHEMA.to_table_meta());
   rel.register_static_table(&CRON_RUN_SCHEMA);
-  rel.register_table(schema_to_table_meta(&CRON_RUN_SCHEMA));
+  rel.register_table(CRON_RUN_SCHEMA.to_table_meta());
   rel
 }
 

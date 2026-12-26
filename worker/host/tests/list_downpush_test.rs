@@ -1,8 +1,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, RangeSpec,
+  Checksum, ChecksumAlg, DeleteCond, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{ObjHost, ObjListOpt};
@@ -31,12 +31,8 @@ impl ObjStore for MillionStore {
     panic!("head must not be used by list")
   }
 
-  async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, _key: &ObjKey, _cond: DeleteCond) -> ObjResult<bool> {
     panic!("delete must not be used by list")
-  }
-
-  async fn delete_if_version(&self, _key: &ObjKey, _expected_version: u64) -> ObjResult<bool> {
-    panic!("delete_if_version must not be used by list")
   }
 
   async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {

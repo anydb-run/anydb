@@ -83,6 +83,67 @@ impl CodecKind {
       _ => None,
     }
   }
+
+  /// Maps this object codec tag to its canonical [`CodecTier`].
+  #[inline]
+  pub const fn codec_tier(self) -> CodecTier {
+    match self {
+      Self::Raw | Self::Lz4Fast => CodecTier::Hot,
+      Self::MzstdFrame => CodecTier::Warm,
+      Self::MzstdSolidSubBlock => CodecTier::Cold,
+    }
+  }
+}
+
+/// Canonical storage tier category associated with an object [`CodecKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CodecTier {
+  /// Low-latency foreground tier (`Raw` / `Lz4Fast`).
+  #[default]
+  Hot,
+  /// Balanced compression-ratio tier (`MzstdFrame`).
+  Warm,
+  /// High-ratio archival tier (`MzstdSolidSubBlock`).
+  Cold,
+}
+
+/// Generates `tier_profile_for_codec`, `to_tier_codec`, and `from_tier_codec`
+/// for crates bridging `anydb_spi_obj::CodecKind` to concrete `tier_codec` types.
+#[macro_export]
+macro_rules! define_tier_codec_map {
+  ($tier_codec:path, $tier_profile:path) => {
+    #[inline]
+    pub(crate) fn tier_profile_for_codec(codec: $crate::CodecKind) -> $tier_profile {
+      use $tier_profile as TierProfile;
+      match codec.codec_tier() {
+        $crate::CodecTier::Hot => TierProfile::Hot,
+        $crate::CodecTier::Warm => TierProfile::Warm,
+        $crate::CodecTier::Cold => TierProfile::Cold,
+      }
+    }
+
+    #[inline]
+    pub(crate) fn to_tier_codec(codec: $crate::CodecKind) -> $tier_codec {
+      use $tier_codec as TierCodec;
+      match codec {
+        $crate::CodecKind::Raw => TierCodec::Raw,
+        $crate::CodecKind::Lz4Fast => TierCodec::Lz4Fast,
+        $crate::CodecKind::MzstdFrame => TierCodec::MzstdFrame,
+        $crate::CodecKind::MzstdSolidSubBlock => TierCodec::MzstdSolidSubBlock,
+      }
+    }
+
+    #[inline]
+    pub(crate) fn from_tier_codec(codec: $tier_codec) -> $crate::CodecKind {
+      use $tier_codec as TierCodec;
+      match codec {
+        TierCodec::Raw => $crate::CodecKind::Raw,
+        TierCodec::Lz4Fast => $crate::CodecKind::Lz4Fast,
+        TierCodec::MzstdFrame => $crate::CodecKind::MzstdFrame,
+        TierCodec::MzstdSolidSubBlock => $crate::CodecKind::MzstdSolidSubBlock,
+      }
+    }
+  };
 }
 
 /// Write workload lifecycle classification for segment placement and tiering hints.
@@ -392,6 +453,68 @@ impl PutCond {
       self.codec = stream_class.default_codec();
     }
     self.stream_class = stream_class;
+    self
+  }
+}
+
+/// Existence or exact version precondition enforced atomically on deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeleteMatch {
+  /// Deletes any live object at `key`, returning `false` when already absent.
+  #[default]
+  Any,
+  /// Deletes only when the current live version equals the expected value (`false` otherwise).
+  IfVersion(u64),
+}
+
+/// Atomic preconditions enforced by [`crate::store::ObjStore::delete`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeleteCond {
+  /// Optional fencing epoch check; `delete` never implicitly advances the stored fence epoch.
+  pub fence: Option<FenceReq>,
+  /// Existence or exact version precondition.
+  pub match_cond: DeleteMatch,
+}
+
+impl DeleteCond {
+  /// Unconditional delete returning `false` if no live object exists.
+  #[inline]
+  pub const fn any() -> Self {
+    Self {
+      fence: None,
+      match_cond: DeleteMatch::Any,
+    }
+  }
+
+  /// Compare-and-delete that removes the object only when its live version equals `expected`.
+  #[inline]
+  pub const fn if_version(expected: u64) -> Self {
+    Self {
+      fence: None,
+      match_cond: DeleteMatch::IfVersion(expected),
+    }
+  }
+
+  /// Fenced unconditional delete bound to `(scope, epoch)` without bumping the stored fence.
+  pub fn fence(scope: impl Into<Box<str>>, epoch: Epoch) -> Self {
+    Self {
+      fence: Some(FenceReq::new(scope, epoch)),
+      match_cond: DeleteMatch::Any,
+    }
+  }
+
+  /// Attaches an epoch fence precondition.
+  #[must_use]
+  pub fn with_fence(mut self, scope: impl Into<Box<str>>, epoch: Epoch) -> Self {
+    self.fence = Some(FenceReq::new(scope, epoch));
+    self
+  }
+
+  /// Sets the existence or version match precondition.
+  #[inline]
+  #[must_use]
+  pub const fn with_match(mut self, match_cond: DeleteMatch) -> Self {
+    self.match_cond = match_cond;
     self
   }
 }

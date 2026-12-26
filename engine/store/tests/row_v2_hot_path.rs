@@ -22,15 +22,15 @@ use anydb_tuple::{
 use crc32fast::Hasher;
 use hio::MockRuntime;
 use hipstr::LocalHipByt;
+use ipnet::IpNet;
 use jiff::Timestamp;
-use ordkey::encode_f64_arr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn test_aad() -> RowKeyAad<'static> {
   RowKeyAad::new(
     KeyspaceId::default(),
-    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+    b"t\x00\x00\x00\x00\x00\x00\x10\x00r\x01",
   )
 }
 
@@ -38,11 +38,12 @@ fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
   RowDecodeCtx {
     meta,
     col_slot_by_id: &[],
+    row_schema: None,
   }
 }
 
 fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
-  let crc_pos = frame.len() - 8;
+  let crc_pos = frame.len() - 12;
   let mut hasher = Hasher::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
@@ -100,10 +101,10 @@ fn encode_row_xmin_writes_whole_frame_crc32_and_detects_every_bit_flip() -> Test
   let aad = test_aad();
   let tagged = encode_row_xmin(&value_li, xmin, aad)?;
 
-  // Layout: 6-byte header, one id byte, one u16 offset, 5 payload bytes,
-  // then the nine-byte trailer `header(0x0a) | crc32_le | xmin_le`.
-  let trailer_pos = tagged.len() - 9;
-  assert_eq!(trailer_pos - 5, 9);
+  // Layout: 2-byte header, one u16 offset, 5 payload bytes,
+  // then the 13-byte trailer `header(0x0a) | crc32_le(4) | xmin_le(8)`.
+  let trailer_pos = tagged.len() - 13;
+  assert_eq!(trailer_pos - 5, 4);
   let trailer = &tagged[trailer_pos..];
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
@@ -111,7 +112,16 @@ fn encode_row_xmin_writes_whole_frame_crc32_and_detects_every_bit_flip() -> Test
     frame_crc32(&tagged, aad)
   );
   assert_eq!(
-    u32::from_le_bytes([trailer[5], trailer[6], trailer[7], trailer[8]]),
+    u64::from_le_bytes([
+      trailer[5],
+      trailer[6],
+      trailer[7],
+      trailer[8],
+      trailer[9],
+      trailer[10],
+      trailer[11],
+      trailer[12],
+    ]),
     xmin
   );
 
@@ -163,8 +173,8 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
   let proj = [ColId::new(1), ColId::new(2), ColId::new(300)];
   for value_li in rows {
     let frame = encode_row_xmin(&value_li, 0x0102_0305, aad)?;
-    assert_eq!(frame[1] & 0x02, 0x02);
-    assert_eq!(frame[frame.len() - 9], 0x0a);
+    assert_eq!(frame[0] & 0x04, 0x04);
+    assert_eq!(frame[frame.len() - 13], 0x0a);
     let prepared = parse_prepared_row(&frame, decode_ctx(&meta), aad)?;
     assert_eq!(prepared.xmin(), 0x0102_0305);
 
@@ -190,8 +200,8 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
     9,
     aad,
   )?;
-  let inf_bits = encode_f64_arr(f64::INFINITY);
-  let qnan_bits = encode_f64_arr(f64::NAN);
+  let inf_bits = f64::INFINITY.to_le_bytes();
+  let qnan_bits = f64::NAN.to_le_bytes();
   let pos = inf_row
     .windows(8)
     .position(|window| window == inf_bits)
@@ -213,7 +223,7 @@ fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
   let row = row_a();
   let aad = test_aad();
   let canonical = encode_canonical_row(&row)?;
-  assert_eq!(canonical[1] & 0x02, 0);
+  assert_eq!(canonical[0] & 0x04, 0);
   assert_eq!(
     decode_canonical_row(
       &canonical,
@@ -228,30 +238,30 @@ fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
   ));
 
   let persistent = encode_row(&row, aad)?;
-  assert_eq!(persistent[1] & 0x02, 0x02);
-  assert_eq!(persistent.len(), canonical.len() + 9);
+  assert_eq!(persistent[0] & 0x04, 0x04);
+  assert_eq!(persistent.len(), canonical.len() + 13);
   assert_eq!(RowV2::parse(&persistent, aad)?.extra(), 0);
   assert!(matches!(
     decode_canonical_row(&persistent, &[ColId::new(1)], &meta),
     Err(anydb_store::Error::Tuple(TupleError::RowFlag(_)))
   ));
 
-  let tagged = encode_row_xmin(&row, 0x1234_5678, aad)?;
-  assert_eq!(tagged[1] & 0x02, 0x02);
-  assert_eq!(tagged.len(), canonical.len() + 9);
-  assert_eq!(RowV2::parse(&tagged, aad)?.extra(), 0x1234_5678);
+  let tagged = encode_row_xmin(&row, 0x1234_5678_9ABC_DEF0, aad)?;
+  assert_eq!(tagged[0] & 0x04, 0x04);
+  assert_eq!(tagged.len(), canonical.len() + 13);
+  assert_eq!(RowV2::parse(&tagged, aad)?.extra(), 0x1234_5678_9ABC_DEF0);
 
   // Unknown trailer versions and 5-byte trailer without xmin are rejected.
   for bad_header in [0x08_u8, 0x09, 0x0b] {
     let mut bad = tagged.clone();
-    let trailer_pos = bad.len() - 9;
+    let trailer_pos = bad.len() - 13;
     bad[trailer_pos] = bad_header;
     assert!(matches!(
       decode_row(&bad, &[], &meta, aad),
       Err(anydb_store::Error::Tuple(TupleError::ChecksumHeader(h))) if h == bad_header
     ));
   }
-  let five_byte = tagged[..tagged.len() - 4].to_vec();
+  let five_byte = tagged[..tagged.len() - 8].to_vec();
   assert!(matches!(
     decode_row(&five_byte, &[], &meta, aad),
     Err(anydb_store::Error::Tuple(TupleError::ChecksumLength(5)))
@@ -283,7 +293,7 @@ fn temporal_whole_frame_crc32_round_trips() -> TestResult {
   let parsed = RowV2::parse(&raw, aad)?;
   assert_eq!(decode_v2_i64(parsed.get(3)?.ok_or("missing time")?)?, clock);
 
-  let trailer = &raw[raw.len() - 9..];
+  let trailer = &raw[raw.len() - 13..];
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
@@ -569,6 +579,103 @@ fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
     assert_eq!(row[1].1, OwnedDatum::Text("only-two".into()));
     assert_eq!(row[2].1, OwnedDatum::Null);
     assert_eq!(row[3].1, OwnedDatum::Int4(9));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn sf15_dense_table_store_32_col_row_header_compact_and_tso_xmin_crosses_32bit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let mut meta = table_meta();
+    let mut col_li = Vec::with_capacity(32);
+    for idx in 1..=32_u32 {
+      let ty = match idx % 6 {
+        0 => SqlType::Text,
+        1 => SqlType::Int8,
+        2 => SqlType::Float4,
+        3 => SqlType::Inet,
+        4 => SqlType::TimeTz,
+        _ => SqlType::Interval,
+      };
+      col_li.push(ColumnMeta::new(ColId::new(idx), &format!("c{idx}"), ty));
+    }
+    meta.column_li = col_li;
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let handle = Handle::Int(77);
+    let key = store.row_key(&handle);
+
+    let scoped = cluster.scoped_by_name("anydb")?;
+    let mut txn = SqlTxn::begin(scoped, SqlTxnCfg::new()).await?;
+    let large_xmin = u64::from(u32::MAX) + 42;
+    txn.set_write_xid(large_xmin)?;
+
+    let mut row_vals = Vec::with_capacity(32);
+    for (pos, col) in meta.column_li.iter().enumerate() {
+      let datum = if pos > 0 && pos % 8 == 0 {
+        OwnedDatum::Null
+      } else {
+        match col.pg_type {
+          SqlType::Text => OwnedDatum::Text(format!("val-{pos}").into()),
+          SqlType::Int8 => OwnedDatum::Int8(pos as i64),
+          SqlType::Float4 => OwnedDatum::Float4(1.25_f32),
+          SqlType::Inet => OwnedDatum::Inet("10.1.2.0/24".parse::<IpNet>()?),
+          SqlType::TimeTz => OwnedDatum::TimeTz(9_000_000, -1800),
+          _ => OwnedDatum::Interval(SqlInterval {
+            month: 2,
+            day: 3,
+            micro: 4_000,
+          }),
+        }
+      };
+      row_vals.push((col.col_id, datum));
+    }
+    store.insert(&mut txn, &handle, &row_vals)?;
+    txn.commit().await?;
+
+    let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
+    let raw = reader.get(&key).await?.ok_or("missing dense row")?;
+    // 32 cols with 10 variable columns => 2 (header) + 4 (null bitmap) + 20 (u16 offsets) = 26 <= 40.
+    let meta_bytes = anydb_tuple::dense_row_meta_len(
+      32,
+      true,
+      store.row_schema().var_cnt_for(32).unwrap_or(0),
+      false,
+    );
+    assert!(meta_bytes <= 40);
+    assert_eq!(
+      raw.len() - 13,
+      RowV2::parse_dense(
+        &raw,
+        store.row_schema(),
+        RowKeyAad::new(reader.keyspace_id(), &key)
+      )?
+      .byte_len()
+        - 13
+    );
+
+    let (decoded, xmin) = store.decode_with_xmin(
+      &raw,
+      &[
+        ColId::new(1),
+        ColId::new(2),
+        ColId::new(3),
+        ColId::new(4),
+        ColId::new(5),
+        ColId::new(6),
+      ],
+      RowKeyAad::new(reader.keyspace_id(), &key),
+    )?;
+    assert_eq!(xmin, large_xmin);
+    assert_eq!(decoded[1].1, OwnedDatum::Float4(1.25_f32));
+    assert_eq!(
+      decoded[2].1,
+      OwnedDatum::Inet("10.1.2.0/24".parse::<IpNet>()?)
+    );
+    assert_eq!(decoded[3].1, OwnedDatum::TimeTz(9_000_000, -1800));
+    reader.rollback().await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

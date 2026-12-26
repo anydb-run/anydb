@@ -24,8 +24,8 @@ use anydb_kv_format::{
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactionManifestFence, SstId};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio::Runtime;
@@ -76,12 +76,8 @@ impl ObjStore for TrackedObj {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -419,6 +415,7 @@ fn os5_26_large_filter_outside_tail_window_never_issues_8b_range_read() {
       let mut key = format!("mvcc/{i:05}").into_bytes();
       key.extend_from_slice(&(!100_u64).to_be_bytes());
       key.extend_from_slice(&(!0_u32).to_be_bytes());
+      key.push(0x01);
       let val = vec![0x77_u8; 8];
       expected.push((key.clone(), val.clone()));
       builder

@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, PutCond, RangeSpec,
+  DeleteCond, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
+  ObjMeta, ObjReadSession, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio_rpc::{CallOpts, RpcClient, RpcResult};
@@ -20,11 +20,11 @@ use crate::{
   client_stream::map_err,
   conn::{ObjPeerConn, RemoteEndpoint, is_reconnectable_err},
   proto::{
-    BytesResp, DeleteIfVersionReq, DeleteResp, DescribeDrivesResp, DriveInfoMsg, FenceReq,
-    FenceResp, IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE,
-    M_DELETE_IF_VERSION, M_DESCRIBE_DRIVES, M_FENCE_EPOCH, M_GET, M_HEAD, M_LIST_PAGE, M_PUT,
-    M_QUERY_IDEM, M_RANGE_READ, MetaMsg, OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq,
-    ObjIdemQueryResp, POOL_DRIVE_ID, PutReq, RangeReq, SVC_OBJ, check_wire_version,
+    BytesResp, DeleteReq, DeleteResp, DescribeDrivesResp, DriveInfoMsg, FenceReq, FenceResp,
+    IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE, M_DESCRIBE_DRIVES,
+    M_FENCE_EPOCH, M_GET, M_HEAD, M_LIST_PAGE, M_PUT, M_QUERY_IDEM, M_RANGE_READ, MetaMsg,
+    OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq, ObjIdemQueryResp, POOL_DRIVE_ID, PutReq,
+    RangeReq, SVC_OBJ, check_wire_version,
   },
 };
 
@@ -49,11 +49,7 @@ impl ObjStore for RemoteOnly {
     match *self {}
   }
 
-  async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
-    match *self {}
-  }
-
-  async fn delete_if_version(&self, _key: &ObjKey, _expected_version: u64) -> ObjResult<bool> {
+  async fn delete(&self, _key: &ObjKey, _cond: DeleteCond) -> ObjResult<bool> {
     match *self {}
   }
 
@@ -382,12 +378,14 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
     meta.into_meta()
   }
 
-  async fn remote_delete(&self, remote: RemoteTarget<'_, D>, key: &ObjKey) -> ObjResult<bool> {
+  async fn remote_delete(
+    &self,
+    remote: RemoteTarget<'_, D>,
+    key: &ObjKey,
+    cond: &DeleteCond,
+  ) -> ObjResult<bool> {
     let idem_key = self.alloc_idem_key();
-    let req = KeyReq {
-      drive_id: remote.drive_id,
-      key: key.as_str().to_owned(),
-    };
+    let req = DeleteReq::from_cond(remote.drive_id, key, cond);
     let resp: DeleteResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
       let opts = CallOpts::default()
         .with_timeout(remote.timeout)
@@ -396,33 +394,6 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
       async move {
         client
           .unary_with_opts(SVC_OBJ, M_DELETE, req_ref, opts)
-          .await
-      }
-    })
-    .await?;
-    Ok(resp.deleted)
-  }
-
-  async fn remote_delete_if_version(
-    &self,
-    remote: RemoteTarget<'_, D>,
-    key: &ObjKey,
-    expected_version: u64,
-  ) -> ObjResult<bool> {
-    let idem_key = self.alloc_idem_key();
-    let req = DeleteIfVersionReq {
-      drive_id: remote.drive_id,
-      key: key.as_str().to_owned(),
-      expected_version,
-    };
-    let resp: DeleteResp = call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
-      let opts = CallOpts::default()
-        .with_timeout(remote.timeout)
-        .with_idem_key(idem_key);
-      let req_ref = &req;
-      async move {
-        client
-          .unary_with_opts(SVC_OBJ, M_DELETE_IF_VERSION, req_ref, opts)
           .await
       }
     })
@@ -568,27 +539,37 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
     }
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     match self.target.resolve() {
       Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.delete(key).await
+        s.delete(key, cond).await
       }
-      Err(remote) => self.remote_delete(remote, key).await,
+      Err(remote) => self.remote_delete(remote, key, &cond).await,
     }
   }
 
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
     match self.target.resolve() {
       Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.delete_if_version(key, expected_version).await
+        s.open_read_session(key).await
       }
-      Err(remote) => {
-        self
-          .remote_delete_if_version(remote, key, expected_version)
-          .await
+      Err(_) => Ok(ObjReadSession::fallback(key.clone())),
+    }
+  }
+
+  async fn range_read_with_session(
+    &self,
+    session: &ObjReadSession,
+    range: RangeSpec,
+  ) -> ObjResult<Vec<u8>> {
+    match self.target.resolve() {
+      Ok(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.range_read_with_session(session, range).await
       }
+      Err(remote) => self.remote_range_read(remote, session.key(), range).await,
     }
   }
 

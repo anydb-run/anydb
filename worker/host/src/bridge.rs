@@ -1,9 +1,10 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
-use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, schema_to_table_meta};
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
+  DeleteCond, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore,
+  PutCond, PutMatch,
 };
 use anydb_spi_rel::{RelStaticTable, RelTxn};
 use anydb_spi_tenant::sys_table_id;
@@ -214,13 +215,13 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       let obj_key = self.resolve_key(raw)?;
       // Delete sidecar first so a failed sidecar removal cannot leave an orphaned `~r2meta/` row.
       let sidecar_key = Self::sidecar_key(&obj_key)?;
-      match self.store.delete(&sidecar_key).await {
+      match self.store.delete(&sidecar_key, DeleteCond::any()).await {
         Ok(_) | Err(ObjErr::NotFound) => {}
         Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
       }
       let existed = self
         .store
-        .delete(&obj_key)
+        .delete(&obj_key, DeleteCond::any())
         .await
         .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
       if existed {
@@ -355,11 +356,11 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
         .await
       {
         // Compensate on sidecar failure so the main object and metadata never diverge silently.
-        let _ = self.store.delete(&obj_key).await;
+        let _ = self.store.delete(&obj_key, DeleteCond::any()).await;
         return Err(WorkerErr::Obj(err.to_string().into()));
       }
     } else if !is_if_absent {
-      let _ = self.store.delete(&sidecar_key).await;
+      let _ = self.store.delete(&sidecar_key, DeleteCond::any()).await;
     }
     Ok(self.to_meta(meta))
   }
@@ -510,7 +511,7 @@ impl<S: KvStore + Clone> KvErrorSink<S> {
   pub fn new(store: S) -> Self {
     let rel = KvRelEngine::new(store);
     rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-    rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+    rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
     Self { rel }
   }
 }

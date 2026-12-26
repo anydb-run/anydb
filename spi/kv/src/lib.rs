@@ -15,3 +15,14 @@ pub use types::{
   KvPair, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond,
   WriteItem, WriteOp,
 };
+
+impl WriteCond {
+  /// Merges two write preconditions for the same key within one transaction.
+  pub fn merge(self, next: Self) -> KvResult<Self> {
+    match (self, next) {
+      (Self::None, cond) | (cond, Self::None) => Ok(cond),
+      (a, b) if a == b => Ok(a),
+      _ => Err(KvErr::Conflict),
+    }
+  }
+}

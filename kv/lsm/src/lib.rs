@@ -13,6 +13,7 @@ mod read;
 mod replay;
 mod retrying_obj;
 mod scan;
+mod sst_stream;
 mod wal_read;
 
 pub use anydb_kv_format::{

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{OwnedDatum, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
   ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost, SqlMeta,
-  SqlRes, SqlRow, SqlStmt, SqlTx, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  SqlRes, SqlStmt, SqlTx, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 
 /// Zero-allocation socket stub rejecting all outbound socket operations.
@@ -44,7 +44,7 @@ impl SocketStream for NoopSocketStream {
 pub struct NoopSqlTx;
 
 impl SqlTx for NoopSqlTx {
-  async fn query_raw(&mut self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&mut self, _stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     Err(WorkerErr::Db(Box::from("sql binding disabled")))
   }
 
@@ -98,7 +98,7 @@ pub struct NoopSqlHost;
 impl SqlHost for NoopSqlHost {
   type Tx = NoopSqlTx;
 
-  async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+  async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
     Err(WorkerErr::Db(Box::from("sql binding disabled")))
   }
 

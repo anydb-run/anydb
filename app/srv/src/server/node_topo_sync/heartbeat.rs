@@ -1,14 +1,10 @@
 //! Stack-allocated static-dispatch periodic topology heartbeats across witness seeds (`RV39_05`).
 
-use core::{
-  future::{Future, poll_fn},
-  pin::{Pin, pin},
-  task::Poll,
-  time::Duration,
-};
+use core::time::Duration;
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use hio::{PlatDriver, time::timeout};
+use hio_exec::join_all;
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{CallOpts, RpcClient};
 use ihash::HashMap;
@@ -61,36 +57,6 @@ async fn send_one_heartbeat(
   (addr, ok.then_some(rpc), ok)
 }
 
-async fn poll_hb_quad<F: Future<Output = HbOut>>(
-  mut f0: Option<Pin<&mut F>>,
-  mut f1: Option<Pin<&mut F>>,
-  mut f2: Option<Pin<&mut F>>,
-  mut f3: Option<Pin<&mut F>>,
-  out: &mut [Option<HbOut>; 4],
-) {
-  poll_fn(|cx| {
-    let mut pending = false;
-    let [o0, o1, o2, o3] = out;
-    for (slot, dst) in [(&mut f0, o0), (&mut f1, o1), (&mut f2, o2), (&mut f3, o3)] {
-      if let Some(fut) = slot.as_mut() {
-        match fut.as_mut().poll(cx) {
-          Poll::Ready(v) => {
-            *dst = Some(v);
-            *slot = None;
-          }
-          Poll::Pending => pending = true,
-        }
-      }
-    }
-    if pending {
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  })
-  .await;
-}
-
 fn prepare_hb_slot(cache: &mut SeedConnCache, core_idx: usize, addr: SocketAddr) -> HbSlot {
   let cached = cache
     .conn_map
@@ -130,36 +96,14 @@ pub(super) async fn send_heartbeats_to_seeds(
     if count == 0 {
       continue;
     }
-    let mut f0 = pin!(
-      batch[0]
-        .take()
-        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
-    );
-    let mut f1 = pin!(
-      batch[1]
-        .take()
-        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
-    );
-    let mut f2 = pin!(
-      batch[2]
-        .take()
-        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
-    );
-    let mut f3 = pin!(
-      batch[3]
-        .take()
-        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
-    );
-    let mut out = [None, None, None, None];
-    poll_hb_quad(
-      f0.as_mut().as_pin_mut(),
-      f1.as_mut().as_pin_mut(),
-      f2.as_mut().as_pin_mut(),
-      f3.as_mut().as_pin_mut(),
-      &mut out,
+    let out = join_all(
+      batch
+        .into_iter()
+        .flatten()
+        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e)),
     )
     .await;
-    for (addr, rpc_opt, ok) in out.into_iter().flatten() {
+    for (addr, rpc_opt, ok) in out {
       if ok {
         backoff_map.remove(&addr);
         if let Some(rpc) = rpc_opt {

@@ -31,6 +31,7 @@ pub use registry::{
   AvailableExtension, FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry,
 };
 pub use scope::{
-  BuiltinCatalog, BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp,
+  BuiltinCatalog, BuiltinEntry, DbPluginState, ErasedPlugin, InstalledSnapshot, PluginDelta,
+  PluginUndoOp,
 };
 pub use set::PluginSet;

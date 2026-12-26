@@ -1,22 +1,12 @@
-//! Unknown critical TLV records must fail instead of being dropped.
+//! Truncated and empty catalog `icode` frames must fail cleanly with `Error::CorruptValue`.
 
 use anydb_base::{
-  ColId, DatabaseId, Error as BaseError, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutCeiling, tlv_critical,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutCeiling,
 };
 use anydb_catalog::{
-  ColumnMeta, DatabaseMeta, Error, MetaObject, ReplicaIdentity, Result, SchemaDiff, SchemaDiffKind,
-  TableMeta,
+  ColumnMeta, DatabaseMeta, Error, MetaObject, OBJ_HEADER_LEN, ReplicaIdentity, Result, SchemaDiff,
+  SchemaDiffKind, TableMeta,
 };
-
-/// An identifier no catalog codec knows.
-const UNKNOWN_TAG: u16 = 0x1234;
-
-fn append_tlv(raw: &mut Vec<u8>, tag: u16, payload: &[u8]) {
-  raw.extend_from_slice(&tag.to_be_bytes());
-  raw.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_be_bytes());
-  raw.extend_from_slice(payload);
-}
 
 fn table() -> TableMeta {
   TableMeta {
@@ -93,63 +83,59 @@ fn diff() -> SchemaDiff {
 }
 
 #[test]
-fn every_catalog_value_rejects_an_unknown_critical_tlv() -> Result<()> {
-  let mut raw = table().encode(0)?;
-  append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
+fn every_catalog_value_rejects_empty_and_truncated_frames() -> Result<()> {
+  let raw = table().encode(0)?;
+  assert!(matches!(TableMeta::decode(&[]), Err(Error::CorruptValue)));
   assert!(matches!(
-    TableMeta::decode(&raw),
-    Err(Error::Wire(BaseError::Codec(
-      "wire unknown critical tlv tag"
-    )))
+    TableMeta::decode(&raw[..OBJ_HEADER_LEN]),
+    Err(Error::CorruptValue)
   ));
   assert!(matches!(
-    TableMeta::decode_with_ext(&raw),
-    Err(Error::Wire(BaseError::Codec(
-      "wire unknown critical tlv tag"
-    )))
+    TableMeta::decode_with_ext(&raw[..raw.len() - 1]),
+    Err(Error::CorruptValue)
   ));
 
-  let mut raw = database().encode()?;
-  append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
+  let raw = database().encode()?;
   assert!(matches!(
-    DatabaseMeta::decode(&raw),
-    Err(Error::Wire(BaseError::Codec(
-      "wire unknown critical tlv tag"
-    )))
+    DatabaseMeta::decode(&[]),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    DatabaseMeta::decode(&raw[..raw.len() - 1]),
+    Err(Error::CorruptValue)
   ));
 
-  let mut raw = meta_object().encode()?;
-  append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
+  let raw = meta_object().encode()?;
+  assert!(matches!(MetaObject::decode(&[]), Err(Error::CorruptValue)));
   assert!(matches!(
-    MetaObject::decode(&raw),
-    Err(Error::Wire(BaseError::Codec(
-      "wire unknown critical tlv tag"
-    )))
+    MetaObject::decode(&raw[..raw.len() - 1]),
+    Err(Error::CorruptValue)
   ));
 
-  let mut raw = diff().encode()?;
-  append_tlv(&mut raw, tlv_critical(UNKNOWN_TAG), b"future");
+  let raw = diff().encode()?;
+  assert!(matches!(SchemaDiff::decode(&[]), Err(Error::CorruptValue)));
   assert!(matches!(
-    SchemaDiff::decode(&raw),
-    Err(Error::Wire(BaseError::Codec(
-      "wire unknown critical tlv tag"
-    )))
+    SchemaDiff::decode(&raw[..raw.len() - 1]),
+    Err(Error::CorruptValue)
   ));
   Ok(())
 }
 
 #[test]
-fn an_unknown_optional_tlv_is_skipped() -> Result<()> {
+fn corrupt_trailer_bytes_are_rejected_across_catalog_types() -> Result<()> {
   let mut raw = table().encode(0)?;
-  append_tlv(&mut raw, UNKNOWN_TAG, b"hint");
-  assert_eq!(TableMeta::decode(&raw)?, table());
+  raw.push(0xFF);
+  assert!(matches!(TableMeta::decode(&raw), Err(Error::CorruptValue)));
 
   let mut raw = database().encode()?;
-  append_tlv(&mut raw, UNKNOWN_TAG, b"hint");
-  assert_eq!(DatabaseMeta::decode(&raw)?, database());
+  raw.push(0xFF);
+  assert!(matches!(
+    DatabaseMeta::decode(&raw),
+    Err(Error::CorruptValue)
+  ));
 
   let mut raw = diff().encode()?;
-  append_tlv(&mut raw, UNKNOWN_TAG, b"hint");
-  assert_eq!(SchemaDiff::decode(&raw)?, diff());
+  raw.push(0xFF);
+  assert!(matches!(SchemaDiff::decode(&raw), Err(Error::CorruptValue)));
   Ok(())
 }

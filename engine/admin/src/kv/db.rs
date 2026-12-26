@@ -18,7 +18,7 @@ use crate::{
   key::{
     ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, ALLOC_RESOURCE, GLOBAL_NAME_DB_REQ,
     GLOBAL_NAME_PRINCIPAL_ORG, GLOBAL_NAME_RESOURCE_ORG, PRINCIPAL_USER, decode_rel_row,
-    rel_row_key, schema_to_table_meta,
+    rel_row_key,
   },
   model::{AdminIdentity, DbEngine, DbReceipt, DbRequest, DbResourceState, DbView, Page, UserView},
   spi::DbCreateReq,
@@ -46,7 +46,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     resource_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DbReceipt>> {
-    let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
+    let tbl = KvRelTable::new(RESOURCE_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(tenant_id);
     let rkey = tbl
       .row_key(
@@ -320,7 +320,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       return Ok(None);
     };
     let target = identity.resolve_org(Some(OrgId::new(owner)))?;
-    let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
+    let tbl = KvRelTable::new(RESOURCE_SCHEMA.to_table_meta());
     let key = tbl
       .row_key(
         &ShardKey::from_u64(target.get()),
@@ -351,7 +351,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     identity.require_viewer()?;
     let target = identity.resolve_org(org_id)?;
     let limit = Self::page_limit(limit);
-    let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
+    let tbl = KvRelTable::new(RESOURCE_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(target.get());
     let full = tbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
     let begin = match after {
@@ -412,7 +412,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     };
     let target = identity.resolve_org(Some(OrgId::new(owner)))?;
     let limit = Self::page_limit(limit);
-    let tbl = KvRelTable::new(schema_to_table_meta(&GRANT_SCHEMA));
+    let tbl = KvRelTable::new(GRANT_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(target.get());
     let first_handle = GrantRowKey {
       tenant_id: target.get(),
@@ -477,7 +477,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     };
     let target = identity.resolve_org(Some(OrgId::new(owner)))?;
     let limit = Self::page_limit(limit);
-    let tbl = KvRelTable::new(schema_to_table_meta(&GRANT_SCHEMA));
+    let tbl = KvRelTable::new(GRANT_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(target.get());
     let idx_prefix = tbl
       .index_key(
@@ -509,7 +509,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     db_ids.dedup();
     let has_more = db_ids.len() > limit;
     db_ids.truncate(limit);
-    let rtbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
+    let rtbl = KvRelTable::new(RESOURCE_SCHEMA.to_table_meta());
     let mut keys = Vec::with_capacity(db_ids.len());
     for &rid in &db_ids {
       keys.push(

@@ -26,7 +26,7 @@ use anydb_plan::{
   SysViewScanNode,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error as TenantError};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, TenantErr as TenantError};
 use anydb_spi_type::{EngineId, TenantId};
 use anydb_sql_dialect::PgDialect;
 use anydb_tuple::sql_range_end;

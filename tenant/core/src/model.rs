@@ -87,7 +87,7 @@ impl TenantMeta {
       require_tls: self.require_tls,
       quota_exceeded: self.quota_exceeded,
       engine_mask: EngineMask::from_raw(self.engine_mask),
-      timeout_ceiling: self.timeout_ceiling,
+      timeout_ceiling: (self.timeout_ceiling != u64::MAX).then_some(self.timeout_ceiling),
       epoch: Epoch::new(self.epoch),
       has_local_rule_mask: EngineMask::from_raw(self.has_local_rule_mask),
       has_subtree_sys_rule: self.has_subtree_sys_rule,
@@ -408,23 +408,23 @@ pub fn envelope_for_rule(
   origin_tenant_id: TenantId,
   runner_tenant_id: TenantId,
   engine_id: anydb_spi_type::EngineId,
-  input: &anydb_spi_tenant::EventInput,
+  input: anydb_spi_tenant::EventInputRef<'_>,
   ctx: TriggerCtx,
   commit_ts: u64,
 ) -> anydb_spi_tenant::EventEnvelope {
   let limit = anydb_spi_tenant::MAX_INLINE_PAYLOAD_BYTE;
   let (truncated, locator, inline_payload) = if input.payload.len() > limit {
-    let hash = ihash::hash64(&input.payload);
+    let hash = ihash::hash64(input.payload);
     (true, Some(hash.to_be_bytes().to_vec()), Vec::new())
   } else {
-    (false, None, input.payload.clone())
+    (false, None, input.payload.to_vec())
   };
   anydb_spi_tenant::EventEnvelope {
     origin_tenant_id,
     runner_tenant_id,
     engine_id,
-    source_path: input.source_path.clone(),
-    event_kind: input.event_kind.clone(),
+    source_path: input.source_path.to_owned(),
+    event_kind: input.event_kind.to_owned(),
     commit_ts,
     trace_id: ctx.trace_id,
     hop_depth: ctx.hop_depth,

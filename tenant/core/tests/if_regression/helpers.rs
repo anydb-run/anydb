@@ -18,10 +18,11 @@ use anydb_spi_proto::{EventTxnSink, ProtoResult};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
-  EngineLink, Error as SpiError, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq,
-  TriggerCtx, sys_table_id,
+  EngineLink, ProvisionReq, ProvisionRes, RetireReq, TenantErr, TenantResult, TriggerCtx,
+  sys_table_id,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, PrincipalId, RowCodec, RowScratch, TenantId};
+use anydb_tenant::{EngineAuthLookup, PrincipalRecord, TenantMeta};
 use hlc_clock::HlcTs;
 
 pub fn block_on<F: Future>(fut: F) -> F::Output {
@@ -73,6 +74,32 @@ pub fn session(tenant_id: TenantId, principal_id: u64, engine_id: EngineId) -> A
     cap_mask: CapMask::ALL,
     trigger_ctx: TriggerCtx::new(0),
     is_system: false,
+  }
+}
+
+pub fn auth_lookup(
+  tenant_id: TenantId,
+  principal_id: u64,
+  engine_id: EngineId,
+) -> EngineAuthLookup {
+  let tenant = TenantMeta {
+    tenant_id: tenant_id.get(),
+    ..TenantMeta::default()
+  };
+  let gate = tenant.gate();
+  EngineAuthLookup {
+    engine_id,
+    tenant,
+    gate,
+    principal: PrincipalRecord {
+      principal_id,
+      tenant_id: tenant_id.get(),
+      enabled: true,
+      ..PrincipalRecord::default()
+    },
+    pg: None,
+    cred_li: Vec::new(),
+    database_name: Box::from(""),
   }
 }
 
@@ -591,27 +618,27 @@ impl EngineAdapterSpi for HookEngineAdapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if name.is_empty() || name.len() > 64 {
-      return Err(SpiError::InvalidResourceName(name.into()));
+      return Err(TenantErr::InvalidResourceName(name.into()));
     }
     Ok(())
   }
 
-  fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     if bytes.is_empty() {
-      return Err(SpiError::InvalidCredential);
+      return Err(TenantErr::InvalidCredential);
     }
     let mut encoded = b"HASH:".to_vec();
     encoded.extend_from_slice(bytes);
     Ok(CredentialPayload::new(kind, encoded))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     let should_suspend = {
       let mut st = self.state.borrow_mut();
       st.provision_calls += 1;
@@ -643,19 +670,19 @@ impl EngineAdapterSpi for HookEngineAdapter {
     })
   }
 
-  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, req: &RetireReq) -> TenantResult<()> {
     let mut st = self.state.borrow_mut();
     st.retire_calls += 1;
     if st.fail_retire_cnt > 0 {
       st.fail_retire_cnt -= 1;
-      return Err(SpiError::Backend("injected retire failure".into()));
+      return Err(TenantErr::Backend("injected retire failure".into()));
     }
     let key = (req.tenant_id, req.resource_id);
     let Some(&existing) = st.resources.get(&key) else {
-      return Err(SpiError::NotFound);
+      return Err(TenantErr::NotFound);
     };
     if existing != req.incarnation && !req.force {
-      return Err(SpiError::Conflict);
+      return Err(TenantErr::Conflict);
     }
     st.resources.remove(&key);
     Ok(())

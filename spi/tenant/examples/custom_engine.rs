@@ -1,6 +1,6 @@
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error, ProvisionReq,
-  ProvisionRes, RetireReq,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
+  RetireReq, TenantErr, TenantResult,
 };
 use anydb_spi_type::{EngineId, ResourceId};
 
@@ -15,30 +15,30 @@ impl EngineAdapterSpi for CustomEngine {
     CredentialMode::Required
   }
 
-  fn validate_resource_name(name: &str) -> anydb_spi_tenant::Result<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if name.bytes().all(|byte| byte.is_ascii_lowercase()) {
       Ok(())
     } else {
-      Err(Error::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     }
   }
 
-  fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_spi_tenant::Result<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: ResourceId::new(req.name.len() as u64).expect("non-zero"),
       incarnation: 1,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> anydb_spi_tenant::Result<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }
@@ -58,6 +58,6 @@ fn main() {
   );
   assert!(matches!(
     hub.credential_mode(EngineId::new(43)),
-    Err(Error::EngineNotRegistered)
+    Err(TenantErr::EngineNotRegistered)
   ));
 }

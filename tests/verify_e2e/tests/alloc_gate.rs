@@ -24,6 +24,7 @@
 use core::{alloc::Layout, cell::Cell};
 use std::{
   alloc::{GlobalAlloc, System},
+  borrow::Cow,
   env,
   fs::OpenOptions,
   io::Write,
@@ -32,7 +33,7 @@ use std::{
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_store::{SqlTxn, SqlTxnCfg};
-use anydb_tuple::encode_memcmp;
+use anydb_tuple::{KeyDatum, encode_key};
 use anydb_verify_e2e::{loopback_pair, mock_runtime};
 use hio::idle::idle_set_with;
 
@@ -139,12 +140,13 @@ fn memcomparable_encode_into_a_warm_buffer_allocates_nothing() {
   out.extend_from_slice(b"warm");
   // Warm the encoder with the exact shape used by the measured call.
   out.clear();
-  encode_memcmp(b"verify/encode", &mut out);
+  encode_key(&KeyDatum::Bytea(Cow::Borrowed(b"verify/encode")), &mut out)
+    .expect("encode key datum");
   assert!(!out.is_empty());
 
   let (_, count) = measure(|| {
     out.clear();
-    encode_memcmp(b"verify/encode", &mut out);
+    let _ = encode_key(&KeyDatum::Bytea(Cow::Borrowed(b"verify/encode")), &mut out);
   });
   report("memcmp_encode", count);
   assert_eq!(count, 0, "warm buffer must be reused without allocating");

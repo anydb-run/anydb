@@ -25,7 +25,7 @@ use ordkey::prefix_end;
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
   SafePointPlane,
-  lock::{kv_barrier_floor, kv_load_watermark},
+  kv_plane::{kv_barrier_floor, kv_load_watermark},
   validate_task,
 };
 use crate::error::{Error, Result, commit_ddl_mutations};

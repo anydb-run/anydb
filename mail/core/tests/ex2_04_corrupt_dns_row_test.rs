@@ -7,7 +7,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mail_core::{DnsRecordCols, Error, read_dns_records_for_owner, schema_to_table_meta};
+use anydb_mail_core::{DnsRecordCols, Error, read_dns_records_for_owner};
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::WriteCond;
 use anydb_spi_rel::{
@@ -138,7 +138,11 @@ fn ex2_04_tampered_dns_record_row_fails_the_read() {
     const DNS_RECORD_SCHEMA: TableSchema = TestDnsRecordRow::SCHEMA;
     let rel = KvRelEngine::new(MemKvStore::new());
     rel.register_static_table(&DNS_RECORD_SCHEMA);
-    rel.register_table(schema_to_table_meta(&DNS_RECORD_SCHEMA));
+    rel.register_table(
+      DNS_RECORD_SCHEMA
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
     let cols = DnsRecordCols::from_catalog(&rel).expect("dns cols");
 
     // Control: a healthy row is returned.

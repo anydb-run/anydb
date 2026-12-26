@@ -1,8 +1,7 @@
 //! Regression tests for `DF1_26`:
-//! - Leading 2-byte magic at offset `0..2` on both `IntentRecord` (40B header) and
-//!   `TxnRecord` (44B header without dead `_reserved: u32`).
-//! - Canonical `icode::varint` per-key length compression saving 3 bytes per `< 128B` key
-//!   while supporting `>= 128B` keys and rejecting corrupted frames.
+//! - Leading 2-byte magic at offset `0..2` on both `IntentRecord` (40B `zerocopy` header) and
+//!   `TxnRecord` (44B `zerocopy` header without dead `_reserved: u32`).
+//! - Compact `icode::varint` key-length prefixes saving 3B per typical `< 128 B` key.
 
 use std::error::Error;
 
@@ -79,11 +78,11 @@ fn df1_26_txn_header_removes_reserved_places_magic_first_and_compresses_key_len(
 
   let raw = encode_txn_record(&rec)?;
   assert_eq!(&raw[0..2], b"TX");
-  // 44B header (4B `_reserved` removed) + 8B primary + 10 * (1B varint + 12B key) = 182B (vs 216B legacy).
+  // 44B header + 8B primary + 10 * (1B varint len + 12B key) = 182B (saving 30B vs u32 lengths).
   assert_eq!(raw.len(), 44 + 8 + 10 * (1 + 12));
   assert_eq!(decode_txn_record(&raw)?, rec);
 
-  // Verify `>= 128B` keys use 2-byte varint cleanly.
+  // Verify large `>= 128B` keys encode multi-byte varints alongside short `< 128B` keys.
   let long_rec = TxnRecord {
     txn_id: 77,
     start_ts: HlcTs::new(200, 1),

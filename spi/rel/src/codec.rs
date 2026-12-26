@@ -1,45 +1,27 @@
-//! Canonical `SROW` row binary codec implementing [`anydb_spi_type::RowCodec`].
+//! Unified compact O(1) row binary codec implementing [`anydb_spi_type::RowCodec`].
+//!
+//! Layout (`SF15`):
+//! - Schema-driven dense mode (`!schema.is_empty()`):
+//!   `2B header | opt NULL bitmap | fixed section | var offset table (u16/u32 LE) | var data`
+//! - Self-contained mode (`schema.is_empty()`, `RowBuilder` / `encode_spi_row`):
+//!   `2B header | opt NULL bitmap | opt col_id_li | non-null type tags | offset table (u16/u32 LE) | payload`
 
-use core::{mem::take, str::from_utf8};
+use core::mem::take;
 
 use anydb_spi_type::{
-  ArrayRef, ColId, ColSchema, CompactI128, CompactU128, Datum, DecodedRow, InetAddr, OwnedDatum,
-  RowCodec, RowRef, RowScratch, SqlInterval, SqlType, TypeErr, TypeResult, UuidBytes,
+  ArrayRef, ColId, ColSchema, Datum, DecodedRow, OwnedDatum, RowCodec, RowRef, RowScratch, SqlType,
+  TypeErr, TypeResult,
 };
 
-use crate::error::{RelErr, RelResult};
-
-/// Magic header tagging canonical SPI relational rows.
-pub const SPI_ROW_MAGIC: [u8; 4] = *b"SROW";
-
-const TAG_NULL: u8 = 0;
-const TAG_BOOL: u8 = 1;
-const TAG_INT1: u8 = 2;
-const TAG_UINT1: u8 = 3;
-const TAG_INT2: u8 = 4;
-const TAG_UINT2: u8 = 5;
-const TAG_INT4: u8 = 6;
-const TAG_UINT4: u8 = 7;
-const TAG_INT8: u8 = 8;
-const TAG_UINT8: u8 = 9;
-const TAG_INT128: u8 = 10;
-const TAG_UINT128: u8 = 11;
-const TAG_FLOAT4: u8 = 12;
-const TAG_FLOAT8: u8 = 13;
-const TAG_TEXT: u8 = 14;
-const TAG_BYTEA: u8 = 15;
-const TAG_UUID: u8 = 16;
-const TAG_TIMESTAMP: u8 = 17;
-const TAG_DATE: u8 = 18;
-const TAG_TIME: u8 = 19;
-const TAG_TIMETZ: u8 = 20;
-const TAG_INTERVAL: u8 = 21;
-const TAG_VECTOR: u8 = 22;
-const TAG_OID: u8 = 23;
-const TAG_JSONB: u8 = 24;
-const TAG_INET: u8 = 25;
-const TAG_NUMERIC: u8 = 26;
-const TAG_ARRAY: u8 = 27;
+use crate::{
+  codec_wire::{
+    EXT_COL_CNT_SENTINEL, FLAG_BIG_IDS, FLAG_BIG_OFF, FLAG_DENSE_IDS, FLAG_HAS_NULL, FLAG_MASK,
+    FLAG_SCHEMA_DENSE, ROW_VERSION, ROW_VERSION_MASK, TAG_NULL, base_header_len,
+    check_schema_dense_meta, fixed_byte_width, id_at_le, offset_at_le, push_decoded_span,
+    tag_for_sql_type, write_compact_datum, write_header, write_offset_le,
+  },
+  error::{RelErr, RelResult},
+};
 
 /// Zero-state canonical implementation of [`RowCodec`] for SPI relational rows.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,62 +30,517 @@ pub struct SpiRowCodec;
 impl RowCodec for SpiRowCodec {
   fn encode_row(
     &self,
-    _schema: &[ColSchema],
+    schema: &[ColSchema],
     row: &RowRef<'_>,
     out: &mut Vec<u8>,
   ) -> TypeResult<()> {
-    let count = u32::try_from(row.len()).map_err(|_| TypeErr::Overflow)?;
-    out.reserve(8 + row.len() * 12);
-    out.extend_from_slice(&SPI_ROW_MAGIC);
-    out.extend_from_slice(&count.to_be_bytes());
-    for (col_id, datum) in row.iter() {
-      out.extend_from_slice(&col_id.get().to_be_bytes());
-      write_datum(out, datum)?;
+    if schema.is_empty() {
+      return encode_self_contained_iter(row.len(), row.iter(), out);
     }
-    Ok(())
+    encode_schema_dense(schema, row, out)
   }
 
   fn decode_row<'a>(
     &self,
-    _schema: &[ColSchema],
+    schema: &[ColSchema],
     bytes: &'a [u8],
     col_li: &[ColId],
     scratch: &'a mut RowScratch,
   ) -> TypeResult<DecodedRow<'a>> {
     scratch.clear();
-    if bytes.len() < 8 || bytes.get(..4) != Some(&SPI_ROW_MAGIC) {
-      return Err(TypeErr::InvalidValue("invalid SROW magic header"));
+    if bytes.len() < 2 {
+      return Err(TypeErr::Truncated);
     }
-    let mut pos = 4usize;
-    let count = read_u32_at(bytes, &mut pos)? as usize;
-    let want_all = col_li.is_empty();
-    for _ in 0..count {
-      let col_id = ColId::new(read_u32_at(bytes, &mut pos)?);
-      let keep = want_all || col_li.contains(&col_id);
-      decode_cell_at(bytes, &mut pos, col_id, keep, scratch)?;
+    let ver_flags = bytes[0];
+    if (ver_flags & ROW_VERSION_MASK) != ROW_VERSION {
+      return Err(TypeErr::InvalidValue("invalid compact row version header"));
     }
-    if pos != bytes.len() {
-      return Err(TypeErr::InvalidValue("trailing bytes in SROW payload"));
+    let flags = ver_flags & !ROW_VERSION_MASK;
+    if (flags & !FLAG_MASK) != 0 {
+      return Err(TypeErr::InvalidValue("unknown compact row header flags"));
     }
-    Ok(scratch.view(bytes))
+    if (flags & FLAG_SCHEMA_DENSE) != 0 {
+      if schema.is_empty() {
+        return Err(TypeErr::InvalidValue(
+          "schema-driven compact row requires non-empty schema",
+        ));
+      }
+      return decode_schema_dense(schema, flags, bytes, col_li, scratch);
+    }
+    decode_self_contained(flags, bytes, col_li, scratch)
   }
 }
 
-/// Encodes `(ColId, OwnedDatum)` pairs into a canonical `SROW` buffer.
-pub fn encode_spi_row(col_li: &[(ColId, OwnedDatum)]) -> RelResult<Vec<u8>> {
-  let count = u32::try_from(col_li.len())
-    .map_err(|_| RelErr::TypeMismatch(Box::from("row column count overflow")))?;
-  let mut out = Vec::with_capacity(8 + col_li.len() * 16);
-  out.extend_from_slice(&SPI_ROW_MAGIC);
-  out.extend_from_slice(&count.to_be_bytes());
-  for (col_id, val) in col_li {
-    out.extend_from_slice(&col_id.get().to_be_bytes());
-    write_datum(&mut out, val.as_datum())?;
+#[inline]
+fn read_col_cnt(bytes: &[u8]) -> TypeResult<(usize, usize)> {
+  if bytes.len() < 2 {
+    return Err(TypeErr::Truncated);
   }
+  if bytes[1] < EXT_COL_CNT_SENTINEL {
+    Ok((usize::from(bytes[1]), 2))
+  } else {
+    let raw = bytes.get(2..4).ok_or(TypeErr::Truncated)?;
+    Ok((usize::from(u16::from_le_bytes([raw[0], raw[1]])), 4))
+  }
+}
+
+fn encode_schema_dense(
+  schema: &[ColSchema],
+  row: &RowRef<'_>,
+  out: &mut Vec<u8>,
+) -> TypeResult<()> {
+  let col_cnt = schema.len();
+  if col_cnt > u16::MAX as usize {
+    return Err(TypeErr::Overflow);
+  }
+  let has_null = schema
+    .iter()
+    .any(|col| matches!(row.get(col.col_id), None | Some(Datum::Null)));
+  let bitmap_len = if has_null { col_cnt.div_ceil(8) } else { 0 };
+  let base_len = base_header_len(col_cnt);
+
+  let mut fixed_len = 0_usize;
+  let mut var_cnt = 0_usize;
+  for col in schema {
+    if let Some(w) = fixed_byte_width(col.ty) {
+      fixed_len = fixed_len.checked_add(w).ok_or(TypeErr::Overflow)?;
+    } else {
+      var_cnt += 1;
+    }
+  }
+
+  let start = out.len();
+  let front_len = base_len + bitmap_len;
+  out.resize(start + front_len + fixed_len, 0);
+
+  let mut var_end_li = Vec::with_capacity(var_cnt);
+  let mut var_buf = Vec::new();
+  let mut cur_fixed = start + front_len;
+
+  for (slot, col) in schema.iter().enumerate() {
+    let val = row.get(col.col_id).unwrap_or(Datum::Null);
+    if matches!(val, Datum::Null) {
+      if has_null {
+        out[start + base_len + (slot >> 3)] |= 1_u8 << (slot & 7);
+      }
+      if let Some(w) = fixed_byte_width(col.ty) {
+        cur_fixed += w;
+      } else {
+        var_end_li.push(var_buf.len());
+      }
+      continue;
+    }
+
+    if let Some(w) = fixed_byte_width(col.ty) {
+      let val_start = out.len();
+      let _ = write_compact_datum(out, val)?;
+      let written = out.len() - val_start;
+      if written != w {
+        out.truncate(start);
+        return Err(TypeErr::InvalidValue(
+          "fixed schema column payload width mismatch",
+        ));
+      }
+      out.copy_within(val_start..val_start + w, cur_fixed);
+      out.truncate(val_start);
+      cur_fixed += w;
+    } else {
+      let _ = write_compact_datum(&mut var_buf, val)?;
+      var_end_li.push(var_buf.len());
+    }
+  }
+
+  let big_off = var_buf.len() > u16::MAX as usize;
+  let off_w = if big_off { 4 } else { 2 };
+  let off_start = out.len();
+  out.resize(off_start + var_cnt * off_w, 0);
+  let mut off_pos = off_start;
+  for end in var_end_li {
+    write_offset_le(out, &mut off_pos, big_off, end);
+  }
+  out.extend_from_slice(&var_buf);
+
+  let mut flags = FLAG_SCHEMA_DENSE;
+  if has_null {
+    flags |= FLAG_HAS_NULL;
+  }
+  if big_off {
+    flags |= FLAG_BIG_OFF;
+  }
+  let mut hdr_pos = start;
+  write_header(out, &mut hdr_pos, flags, col_cnt);
+  Ok(())
+}
+
+fn decode_schema_dense<'a>(
+  schema: &[ColSchema],
+  flags: u8,
+  bytes: &'a [u8],
+  col_li: &[ColId],
+  scratch: &'a mut RowScratch,
+) -> TypeResult<DecodedRow<'a>> {
+  let (col_cnt, mut pos) = read_col_cnt(bytes)?;
+  check_schema_dense_meta(schema, col_cnt)?;
+  let has_null = (flags & FLAG_HAS_NULL) != 0;
+  let big_off = (flags & FLAG_BIG_OFF) != 0;
+  let off_w = if big_off { 4 } else { 2 };
+
+  let bitmap = if has_null {
+    let b_len = col_cnt.div_ceil(8);
+    let end = pos.checked_add(b_len).ok_or(TypeErr::Overflow)?;
+    let slice = bytes.get(pos..end).ok_or(TypeErr::Truncated)?;
+    pos = end;
+    slice
+  } else {
+    &[]
+  };
+  if !bitmap.is_empty() && !col_cnt.is_multiple_of(8) {
+    let unused_mask = !((1_u8 << (col_cnt % 8)) - 1);
+    if (bitmap[bitmap.len() - 1] & unused_mask) != 0 {
+      return Err(TypeErr::InvalidValue("non-zero null bitmap padding"));
+    }
+  }
+
+  let mut fixed_total = 0_usize;
+  let mut var_cnt = 0_usize;
+  for col in &schema[..col_cnt] {
+    if let Some(w) = fixed_byte_width(col.ty) {
+      fixed_total = fixed_total.checked_add(w).ok_or(TypeErr::Overflow)?;
+    } else {
+      var_cnt += 1;
+    }
+  }
+
+  let fixed_base = pos;
+  let off_base = fixed_base
+    .checked_add(fixed_total)
+    .ok_or(TypeErr::Overflow)?;
+  let var_off_bytes = var_cnt.checked_mul(off_w).ok_or(TypeErr::Overflow)?;
+  let var_data_base = off_base
+    .checked_add(var_off_bytes)
+    .ok_or(TypeErr::Overflow)?;
+  let offset_raw = bytes
+    .get(off_base..var_data_base)
+    .ok_or(TypeErr::Truncated)?;
+  let var_payload_len = if var_cnt == 0 {
+    0
+  } else {
+    offset_at_le(offset_raw, big_off, var_cnt - 1).ok_or(TypeErr::Truncated)?
+  };
+  let expected_end = var_data_base
+    .checked_add(var_payload_len)
+    .ok_or(TypeErr::Overflow)?;
+  if expected_end != bytes.len() {
+    return Err(TypeErr::InvalidValue("compact dense row length mismatch"));
+  }
+
+  let want_all = col_li.is_empty();
+  let mut cur_fixed = fixed_base;
+  let mut cur_var = 0_usize;
+  for (slot, col) in schema[..col_cnt].iter().enumerate() {
+    let keep = want_all || col_li.contains(&col.col_id);
+    let is_null = !bitmap.is_empty() && ((bitmap[slot >> 3] >> (slot & 7)) & 1 != 0);
+    if let Some(w) = fixed_byte_width(col.ty) {
+      if keep {
+        if is_null {
+          scratch.push_scalar(col.col_id, Datum::Null)?;
+        } else {
+          let tag = tag_for_sql_type(col.ty)?;
+          push_decoded_span(bytes, cur_fixed, cur_fixed + w, col.col_id, tag, scratch)?;
+        }
+      }
+      cur_fixed += w;
+    } else {
+      let end = offset_at_le(offset_raw, big_off, cur_var).ok_or(TypeErr::Truncated)?;
+      let start = if cur_var == 0 {
+        0
+      } else {
+        offset_at_le(offset_raw, big_off, cur_var - 1).ok_or(TypeErr::Truncated)?
+      };
+      if end < start || var_data_base + end > bytes.len() {
+        return Err(TypeErr::Truncated);
+      }
+      if keep {
+        if is_null {
+          if start != end {
+            return Err(TypeErr::InvalidValue("null variable column must be empty"));
+          }
+          scratch.push_scalar(col.col_id, Datum::Null)?;
+        } else {
+          let tag = tag_for_sql_type(col.ty)?;
+          push_decoded_span(
+            bytes,
+            var_data_base + start,
+            var_data_base + end,
+            col.col_id,
+            tag,
+            scratch,
+          )?;
+        }
+      }
+      cur_var += 1;
+    }
+  }
+  Ok(scratch.view(bytes))
+}
+
+/// Metadata entry staged before patching a self-contained compact row header.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingSelfCol {
+  pub(crate) col_id: u32,
+  pub(crate) tag: u8,
+  pub(crate) end_off: usize,
+}
+
+/// Writes a self-contained compact row header in front of `buf[payload_start..]` already holding payload bytes.
+pub(crate) fn finalize_self_contained_row(
+  buf: &mut Vec<u8>,
+  payload_start: usize,
+  cols: &[PendingSelfCol],
+  has_null: bool,
+  dense_ids: bool,
+  max_id: u32,
+) -> TypeResult<()> {
+  let col_cnt = cols.len();
+  if col_cnt > u16::MAX as usize {
+    return Err(TypeErr::Overflow);
+  }
+  let payload_len = buf.len().saturating_sub(payload_start);
+  let big_off = payload_len > u16::MAX as usize;
+  let big_ids = !dense_ids && max_id > u32::from(u8::MAX);
+  let mut flags = 0_u8;
+  if has_null {
+    flags |= FLAG_HAS_NULL;
+  }
+  if big_off {
+    flags |= FLAG_BIG_OFF;
+  }
+  if dense_ids {
+    flags |= FLAG_DENSE_IDS;
+  }
+  if big_ids {
+    flags |= FLAG_BIG_IDS;
+  }
+
+  let base_len = base_header_len(col_cnt);
+  let bitmap_len = if has_null { col_cnt.div_ceil(8) } else { 0 };
+  let id_len = if dense_ids {
+    0
+  } else {
+    col_cnt * if big_ids { 4 } else { 1 }
+  };
+  let non_null_cnt = cols.iter().filter(|c| c.tag != TAG_NULL).count();
+  let off_w = if big_off { 4 } else { 2 };
+  let head_len = base_len + bitmap_len + id_len + non_null_cnt + col_cnt * off_w;
+
+  let total_len = payload_start + head_len + payload_len;
+  buf.resize(total_len, 0);
+  if payload_len > 0 {
+    buf.copy_within(
+      payload_start..payload_start + payload_len,
+      payload_start + head_len,
+    );
+  }
+  buf[payload_start..payload_start + head_len].fill(0);
+
+  let mut pos = payload_start;
+  write_header(buf, &mut pos, flags, col_cnt);
+  if has_null {
+    for (slot, col) in cols.iter().enumerate() {
+      if col.tag == TAG_NULL {
+        buf[pos + (slot >> 3)] |= 1_u8 << (slot & 7);
+      }
+    }
+    pos += bitmap_len;
+  }
+  if !dense_ids {
+    for col in cols {
+      if big_ids {
+        buf[pos..pos + 4].copy_from_slice(&col.col_id.to_le_bytes());
+        pos += 4;
+      } else {
+        buf[pos] = col.col_id as u8;
+        pos += 1;
+      }
+    }
+  }
+  for col in cols {
+    if col.tag != TAG_NULL {
+      buf[pos] = col.tag;
+      pos += 1;
+    }
+  }
+  for col in cols {
+    write_offset_le(buf, &mut pos, big_off, col.end_off);
+  }
+  Ok(())
+}
+
+pub(crate) fn encode_self_contained_iter<'a>(
+  col_cnt: usize,
+  iter: impl Iterator<Item = (ColId, Datum<'a>)>,
+  out: &mut Vec<u8>,
+) -> TypeResult<()> {
+  if col_cnt > u16::MAX as usize {
+    return Err(TypeErr::Overflow);
+  }
+  let payload_start = out.len();
+  let mut cols = Vec::with_capacity(col_cnt);
+  let mut has_null = false;
+  let mut dense_ids = true;
+  let mut max_id = 0_u32;
+
+  for (idx, (col_id, datum)) in iter.enumerate() {
+    let raw_id = col_id.get();
+    if raw_id as usize != idx + 1 {
+      dense_ids = false;
+    }
+    max_id = max_id.max(raw_id);
+    let tag = write_compact_datum(out, datum)?;
+    if tag == TAG_NULL {
+      has_null = true;
+    }
+    cols.push(PendingSelfCol {
+      col_id: raw_id,
+      tag,
+      end_off: out.len() - payload_start,
+    });
+  }
+  finalize_self_contained_row(out, payload_start, &cols, has_null, dense_ids, max_id)
+}
+
+fn decode_self_contained<'a>(
+  flags: u8,
+  bytes: &'a [u8],
+  col_li: &[ColId],
+  scratch: &'a mut RowScratch,
+) -> TypeResult<DecodedRow<'a>> {
+  let (col_cnt, mut pos) = read_col_cnt(bytes)?;
+  let has_null = (flags & FLAG_HAS_NULL) != 0;
+  let big_off = (flags & FLAG_BIG_OFF) != 0;
+  let dense_ids = (flags & FLAG_DENSE_IDS) != 0;
+  let big_ids = (flags & FLAG_BIG_IDS) != 0;
+  if dense_ids && big_ids {
+    return Err(TypeErr::InvalidValue(
+      "dense self-contained row cannot set FLAG_BIG_IDS",
+    ));
+  }
+  let off_w = if big_off { 4 } else { 2 };
+
+  let bitmap = if has_null {
+    let b_len = col_cnt.div_ceil(8);
+    let end = pos.checked_add(b_len).ok_or(TypeErr::Overflow)?;
+    let slice = bytes.get(pos..end).ok_or(TypeErr::Truncated)?;
+    pos = end;
+    slice
+  } else {
+    &[]
+  };
+  if !bitmap.is_empty() && !col_cnt.is_multiple_of(8) {
+    let unused_mask = !((1_u8 << (col_cnt % 8)) - 1);
+    if (bitmap[bitmap.len() - 1] & unused_mask) != 0 {
+      return Err(TypeErr::InvalidValue("non-zero null bitmap padding"));
+    }
+  }
+
+  let id_raw = if dense_ids {
+    &[]
+  } else {
+    let id_w = if big_ids { 4 } else { 1 };
+    let id_len = col_cnt.checked_mul(id_w).ok_or(TypeErr::Overflow)?;
+    let end = pos.checked_add(id_len).ok_or(TypeErr::Overflow)?;
+    let slice = bytes.get(pos..end).ok_or(TypeErr::Truncated)?;
+    pos = end;
+    slice
+  };
+
+  let null_cnt = if has_null {
+    (0..col_cnt)
+      .filter(|&slot| (bitmap[slot >> 3] >> (slot & 7)) & 1 != 0)
+      .count()
+  } else {
+    0
+  };
+  let non_null_cnt = col_cnt - null_cnt;
+  let tags_end = pos.checked_add(non_null_cnt).ok_or(TypeErr::Overflow)?;
+  let tags = bytes.get(pos..tags_end).ok_or(TypeErr::Truncated)?;
+  pos = tags_end;
+
+  let off_len = col_cnt.checked_mul(off_w).ok_or(TypeErr::Overflow)?;
+  let off_end = pos.checked_add(off_len).ok_or(TypeErr::Overflow)?;
+  let offset_raw = bytes.get(pos..off_end).ok_or(TypeErr::Truncated)?;
+  let payload_base = off_end;
+
+  let expected_payload = if col_cnt == 0 {
+    0
+  } else {
+    offset_at_le(offset_raw, big_off, col_cnt - 1).ok_or(TypeErr::Truncated)?
+  };
+  let expected_end = payload_base
+    .checked_add(expected_payload)
+    .ok_or(TypeErr::Overflow)?;
+  if expected_end != bytes.len() {
+    return Err(TypeErr::InvalidValue(
+      "trailing or missing bytes in compact row",
+    ));
+  }
+
+  let want_all = col_li.is_empty();
+  let mut tag_idx = 0_usize;
+  let mut prev_end = 0_usize;
+  for slot in 0..col_cnt {
+    let col_id = if dense_ids {
+      ColId::new((slot + 1) as u32)
+    } else {
+      ColId::new(id_at_le(id_raw, big_ids, slot).ok_or(TypeErr::Truncated)?)
+    };
+    let end = offset_at_le(offset_raw, big_off, slot).ok_or(TypeErr::Truncated)?;
+    if end < prev_end {
+      return Err(TypeErr::InvalidValue("regressing column offset"));
+    }
+    let is_null = has_null && ((bitmap[slot >> 3] >> (slot & 7)) & 1 != 0);
+    let tag = if is_null {
+      if end != prev_end {
+        return Err(TypeErr::InvalidValue("null column must have zero span"));
+      }
+      TAG_NULL
+    } else {
+      let t = *tags.get(tag_idx).ok_or(TypeErr::Truncated)?;
+      if t == TAG_NULL {
+        return Err(TypeErr::InvalidValue("non-null column carried null tag"));
+      }
+      tag_idx += 1;
+      t
+    };
+    let keep = want_all || col_li.contains(&col_id);
+    if keep {
+      push_decoded_span(
+        bytes,
+        payload_base + prev_end,
+        payload_base + end,
+        col_id,
+        tag,
+        scratch,
+      )?;
+    }
+    prev_end = end;
+  }
+  Ok(scratch.view(bytes))
+}
+
+/// Encodes `(ColId, OwnedDatum)` pairs into the compact O(1) SPI row buffer.
+pub fn encode_spi_row(col_li: &[(ColId, OwnedDatum)]) -> RelResult<Vec<u8>> {
+  let mut out = Vec::with_capacity(8 + col_li.len() * 12);
+  encode_self_contained_iter(
+    col_li.len(),
+    col_li.iter().map(|(id, v)| (*id, v.as_datum())),
+    &mut out,
+  )
+  .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
   Ok(out)
 }
 
-/// Decodes a canonical `SROW` buffer into owned `(ColId, OwnedDatum)` pairs.
+/// Decodes a compact SPI row buffer into owned `(ColId, OwnedDatum)` pairs.
 pub fn decode_spi_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec
@@ -116,21 +553,15 @@ pub fn decode_spi_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
   Ok(out)
 }
 
-/// Decodes a `SROW` payload into `scratch` and projects only `col_li` (or all if empty).
+/// Projects `col_li` (or all columns if empty) directly from raw self-contained compact row bytes.
 pub fn project_spi_row(raw: &[u8], col_li: &[ColId]) -> RelResult<Vec<u8>> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec
     .decode_row(&[], raw, col_li, &mut scratch)
     .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
-  let count = u32::try_from(decoded.len())
-    .map_err(|_| RelErr::TypeMismatch(Box::from("projected column count overflow")))?;
   let mut out = Vec::with_capacity(8 + decoded.len() * 12);
-  out.extend_from_slice(&SPI_ROW_MAGIC);
-  out.extend_from_slice(&count.to_be_bytes());
-  for (col_id, datum) in decoded.iter() {
-    out.extend_from_slice(&col_id.get().to_be_bytes());
-    write_datum(&mut out, datum)?;
-  }
+  encode_self_contained_iter(decoded.len(), decoded.iter(), &mut out)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
   Ok(out)
 }
 
@@ -146,9 +577,11 @@ pub fn encode_u64_array(val_li: &[u64]) -> Vec<u8> {
 
 /// Decodes a flat `SqlType::Uint8Array` payload back into `Vec<u64>`.
 pub fn decode_u64_array(raw: &[u8]) -> RelResult<Vec<u64>> {
-  let mut pos = 0usize;
-  let count = read_u32_at(raw, &mut pos)
-    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))? as usize;
+  let len_raw: [u8; 4] = raw
+    .get(..4)
+    .and_then(|s| s.try_into().ok())
+    .ok_or_else(|| RelErr::TypeMismatch(Box::from("truncated u64 array")))?;
+  let count = u32::from_be_bytes(len_raw) as usize;
   let expected = count
     .checked_mul(8)
     .and_then(|n| n.checked_add(4))
@@ -170,12 +603,7 @@ pub fn decode_u64_array(raw: &[u8]) -> RelResult<Vec<u64>> {
   Ok(out)
 }
 
-/// Decodes one canonical `SROW` payload into caller-reused `scratch` and maps the
-/// zero-copy row through `f`.
-///
-/// Unlike [`decode_spi_row`] nothing is owned per row: scan loops keep one
-/// [`RowScratch`] alive across batches and read columns through [`get_u64`] and
-/// its siblings. A malformed payload fails before `f` runs.
+/// Decodes one compact SPI row payload into caller-reused `scratch` and maps the zero-copy view.
 pub fn decode_row_ref_with<'a, T>(
   raw: &'a [u8],
   scratch: &'a mut RowScratch,
@@ -187,13 +615,11 @@ pub fn decode_row_ref_with<'a, T>(
   f(&decoded)
 }
 
-/// Builds the error for a required column that is absent from the row or SQL `NULL`.
 #[inline]
 fn absent_col(col: ColId) -> RelErr {
   RelErr::Type(Box::new(TypeErr::ColumnNotFound(col.get())))
 }
 
-/// Builds the error for a column whose datum is not the expected SQL type.
 fn wrong_col(col: ColId, expect: &'static str, datum: Datum<'_>) -> RelErr {
   let actual = datum.sql_type().map_or("null", SqlType::name);
   RelErr::TypeMismatch(
@@ -202,9 +628,6 @@ fn wrong_col(col: ColId, expect: &'static str, datum: Datum<'_>) -> RelErr {
 }
 
 /// Reads a required `u8` column.
-///
-/// An absent or `NULL` column fails with [`TypeErr::ColumnNotFound`] so callers
-/// can tell schema drift from a wrong datum, which fails with [`RelErr::TypeMismatch`].
 #[inline]
 pub fn get_u8(row: &DecodedRow<'_>, col: ColId) -> RelResult<u8> {
   match row.get(col) {
@@ -214,7 +637,7 @@ pub fn get_u8(row: &DecodedRow<'_>, col: ColId) -> RelResult<u8> {
   }
 }
 
-/// Reads a required `u16` column under the same error contract as [`get_u8`].
+/// Reads a required `u16` column.
 #[inline]
 pub fn get_u16(row: &DecodedRow<'_>, col: ColId) -> RelResult<u16> {
   match row.get(col) {
@@ -224,7 +647,7 @@ pub fn get_u16(row: &DecodedRow<'_>, col: ColId) -> RelResult<u16> {
   }
 }
 
-/// Reads a required `u32` column under the same error contract as [`get_u8`].
+/// Reads a required `u32` column.
 #[inline]
 pub fn get_u32(row: &DecodedRow<'_>, col: ColId) -> RelResult<u32> {
   match row.get(col) {
@@ -234,7 +657,7 @@ pub fn get_u32(row: &DecodedRow<'_>, col: ColId) -> RelResult<u32> {
   }
 }
 
-/// Reads a required `u64` column under the same error contract as [`get_u8`].
+/// Reads a required `u64` column.
 #[inline]
 pub fn get_u64(row: &DecodedRow<'_>, col: ColId) -> RelResult<u64> {
   match row.get(col) {
@@ -244,7 +667,7 @@ pub fn get_u64(row: &DecodedRow<'_>, col: ColId) -> RelResult<u64> {
   }
 }
 
-/// Reads a required `bool` column under the same error contract as [`get_u8`].
+/// Reads a required `bool` column.
 #[inline]
 pub fn get_bool(row: &DecodedRow<'_>, col: ColId) -> RelResult<bool> {
   match row.get(col) {
@@ -282,384 +705,6 @@ pub fn get_opt_bytes<'a>(row: &DecodedRow<'a>, col: ColId) -> RelResult<Option<&
     Some(Datum::Bytea(v)) => Ok(Some(v)),
     Some(other) => Err(wrong_col(col, "bytea", other)),
   }
-}
-
-/// Appends one tagged [`Datum`] into `out`.
-pub(crate) fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>) -> TypeResult<()> {
-  match datum {
-    Datum::Null => out.push(TAG_NULL),
-    Datum::Bool(v) => {
-      out.push(TAG_BOOL);
-      out.push(u8::from(v));
-    }
-    Datum::Int1(v) => {
-      out.push(TAG_INT1);
-      out.push(v as u8);
-    }
-    Datum::Uint1(v) => {
-      out.push(TAG_UINT1);
-      out.push(v);
-    }
-    Datum::Int2(v) => {
-      out.push(TAG_INT2);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Uint2(v) => {
-      out.push(TAG_UINT2);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Int4(v) => {
-      out.push(TAG_INT4);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Uint4(v) => {
-      out.push(TAG_UINT4);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Int8(v) => {
-      out.push(TAG_INT8);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Uint8(v) => {
-      out.push(TAG_UINT8);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Int128(v) => {
-      out.push(TAG_INT128);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Uint128(v) => {
-      out.push(TAG_UINT128);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Float4(v) => {
-      out.push(TAG_FLOAT4);
-      out.extend_from_slice(&v.to_bits().to_be_bytes());
-    }
-    Datum::Float8(v) => {
-      out.push(TAG_FLOAT8);
-      out.extend_from_slice(&v.to_bits().to_be_bytes());
-    }
-    Datum::Text(v) => write_tagged_bytes(out, TAG_TEXT, v.as_bytes())?,
-    Datum::Bytea(v) => write_tagged_bytes(out, TAG_BYTEA, v)?,
-    Datum::Uuid(v) => {
-      out.push(TAG_UUID);
-      out.extend_from_slice(v.as_bytes());
-    }
-    Datum::Timestamp(v) => {
-      out.push(TAG_TIMESTAMP);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Date(v) => {
-      out.push(TAG_DATE);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Time(v) => {
-      out.push(TAG_TIME);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::TimeTz(v, off) => {
-      out.push(TAG_TIMETZ);
-      out.extend_from_slice(&v.to_be_bytes());
-      out.extend_from_slice(&off.to_be_bytes());
-    }
-    Datum::Interval(v) => {
-      out.push(TAG_INTERVAL);
-      out.extend_from_slice(&v.month.to_be_bytes());
-      out.extend_from_slice(&v.day.to_be_bytes());
-      out.extend_from_slice(&v.micro.to_be_bytes());
-    }
-    Datum::Vector(v) => {
-      let len = u32::try_from(v.len()).map_err(|_| TypeErr::Overflow)?;
-      out.push(TAG_VECTOR);
-      out.extend_from_slice(&len.to_be_bytes());
-      out.reserve(v.len() * 4);
-      for &elem in v {
-        out.extend_from_slice(&elem.to_le_bytes());
-      }
-    }
-    Datum::Oid(v) => {
-      out.push(TAG_OID);
-      out.extend_from_slice(&v.to_be_bytes());
-    }
-    Datum::Jsonb(v) => write_tagged_bytes(out, TAG_JSONB, v.as_bytes())?,
-    Datum::Inet(v) => {
-      out.push(TAG_INET);
-      match v {
-        InetAddr::V4 { addr, prefix } => {
-          out.push(4);
-          out.push(prefix);
-          out.extend_from_slice(&addr);
-        }
-        InetAddr::V6 { addr, prefix } => {
-          out.push(6);
-          out.push(prefix);
-          out.extend_from_slice(&addr);
-        }
-      }
-    }
-    Datum::Numeric(v) => write_tagged_bytes(out, TAG_NUMERIC, v.as_bytes())?,
-    Datum::Array(v) => write_tagged_bytes(out, TAG_ARRAY, v.as_bytes())?,
-  }
-  Ok(())
-}
-
-#[inline]
-fn write_tagged_bytes(out: &mut Vec<u8>, tag: u8, raw: &[u8]) -> TypeResult<()> {
-  let len = u32::try_from(raw.len()).map_err(|_| TypeErr::Overflow)?;
-  out.push(tag);
-  out.extend_from_slice(&len.to_be_bytes());
-  out.extend_from_slice(raw);
-  Ok(())
-}
-
-#[inline]
-fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> TypeResult<&'a [u8]> {
-  let end = pos.checked_add(len).ok_or(TypeErr::Overflow)?;
-  let slice = bytes.get(*pos..end).ok_or(TypeErr::Truncated)?;
-  *pos = end;
-  Ok(slice)
-}
-
-#[inline]
-fn read_u8_at(bytes: &[u8], pos: &mut usize) -> TypeResult<u8> {
-  let s = read_slice(bytes, pos, 1)?;
-  Ok(s[0])
-}
-
-#[inline]
-fn read_u16_at(bytes: &[u8], pos: &mut usize) -> TypeResult<u16> {
-  let s = read_slice(bytes, pos, 2)?;
-  Ok(u16::from_be_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn read_u32_at(bytes: &[u8], pos: &mut usize) -> TypeResult<u32> {
-  let s = read_slice(bytes, pos, 4)?;
-  Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn read_u64_at(bytes: &[u8], pos: &mut usize) -> TypeResult<u64> {
-  let s = read_slice(bytes, pos, 8)?;
-  Ok(u64::from_be_bytes([
-    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-  ]))
-}
-
-fn decode_cell_at(
-  bytes: &[u8],
-  pos: &mut usize,
-  col_id: ColId,
-  keep: bool,
-  scratch: &mut RowScratch,
-) -> TypeResult<()> {
-  let tag = read_u8_at(bytes, pos)?;
-  match tag {
-    TAG_NULL => {
-      if keep {
-        scratch.push_scalar(col_id, Datum::Null)?;
-      }
-    }
-    TAG_BOOL => {
-      let v = read_u8_at(bytes, pos)? != 0;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Bool(v))?;
-      }
-    }
-    TAG_INT1 => {
-      let v = read_u8_at(bytes, pos)? as i8;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Int1(v))?;
-      }
-    }
-    TAG_UINT1 => {
-      let v = read_u8_at(bytes, pos)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uint1(v))?;
-      }
-    }
-    TAG_INT2 => {
-      let v = read_u16_at(bytes, pos)? as i16;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Int2(v))?;
-      }
-    }
-    TAG_UINT2 => {
-      let v = read_u16_at(bytes, pos)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uint2(v))?;
-      }
-    }
-    TAG_INT4 => {
-      let v = read_u32_at(bytes, pos)? as i32;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Int4(v))?;
-      }
-    }
-    TAG_UINT4 => {
-      let v = read_u32_at(bytes, pos)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uint4(v))?;
-      }
-    }
-    TAG_INT8 => {
-      let v = read_u64_at(bytes, pos)? as i64;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Int8(v))?;
-      }
-    }
-    TAG_UINT8 => {
-      let v = read_u64_at(bytes, pos)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uint8(v))?;
-      }
-    }
-    TAG_INT128 => {
-      let s = read_slice(bytes, pos, 16)?;
-      let arr: [u8; 16] = s.try_into().map_err(|_| TypeErr::Truncated)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Int128(CompactI128::from_le_bytes(arr)))?;
-      }
-    }
-    TAG_UINT128 => {
-      let s = read_slice(bytes, pos, 16)?;
-      let arr: [u8; 16] = s.try_into().map_err(|_| TypeErr::Truncated)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uint128(CompactU128::from_le_bytes(arr)))?;
-      }
-    }
-    TAG_FLOAT4 => {
-      let v = f32::from_bits(read_u32_at(bytes, pos)?);
-      if keep {
-        scratch.push_scalar(col_id, Datum::Float4(v))?;
-      }
-    }
-    TAG_FLOAT8 => {
-      let v = f64::from_bits(read_u64_at(bytes, pos)?);
-      if keep {
-        scratch.push_scalar(col_id, Datum::Float8(v))?;
-      }
-    }
-    TAG_TEXT => {
-      let len = read_u32_at(bytes, pos)?;
-      let off = u32::try_from(*pos).map_err(|_| TypeErr::Overflow)?;
-      let raw = read_slice(bytes, pos, len as usize)?;
-      if keep {
-        scratch.push_text_span(col_id, off, len, bytes)?;
-      } else {
-        from_utf8(raw).map_err(|_| TypeErr::InvalidUtf8)?;
-      }
-    }
-    TAG_BYTEA => {
-      let len = read_u32_at(bytes, pos)?;
-      let off = u32::try_from(*pos).map_err(|_| TypeErr::Overflow)?;
-      read_slice(bytes, pos, len as usize)?;
-      if keep {
-        scratch.push_bytea_span(col_id, off, len, bytes)?;
-      }
-    }
-    TAG_UUID => {
-      let s = read_slice(bytes, pos, 16)?;
-      let arr: [u8; 16] = s.try_into().map_err(|_| TypeErr::Truncated)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Uuid(UuidBytes::new(arr)))?;
-      }
-    }
-    TAG_TIMESTAMP => {
-      let v = read_u64_at(bytes, pos)? as i64;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Timestamp(v))?;
-      }
-    }
-    TAG_DATE => {
-      let v = read_u32_at(bytes, pos)? as i32;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Date(v))?;
-      }
-    }
-    TAG_TIME => {
-      let v = read_u64_at(bytes, pos)? as i64;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Time(v))?;
-      }
-    }
-    TAG_TIMETZ => {
-      let v = read_u64_at(bytes, pos)? as i64;
-      let off = read_u32_at(bytes, pos)? as i32;
-      if keep {
-        scratch.push_scalar(col_id, Datum::TimeTz(v, off))?;
-      }
-    }
-    TAG_INTERVAL => {
-      let month = read_u32_at(bytes, pos)? as i32;
-      let day = read_u32_at(bytes, pos)? as i32;
-      let micro = read_u64_at(bytes, pos)? as i64;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Interval(SqlInterval { month, day, micro }))?;
-      }
-    }
-    TAG_VECTOR => {
-      let count = read_u32_at(bytes, pos)? as usize;
-      let byte_len = count.checked_mul(4).ok_or(TypeErr::Overflow)?;
-      let raw = read_slice(bytes, pos, byte_len)?;
-      if keep {
-        scratch.push_vector_le_bytes(col_id, raw)?;
-      }
-    }
-    TAG_OID => {
-      let v = read_u32_at(bytes, pos)?;
-      if keep {
-        scratch.push_scalar(col_id, Datum::Oid(v))?;
-      }
-    }
-    TAG_JSONB => {
-      let len = read_u32_at(bytes, pos)?;
-      let off = u32::try_from(*pos).map_err(|_| TypeErr::Overflow)?;
-      read_slice(bytes, pos, len as usize)?;
-      if keep {
-        scratch.push_jsonb_span(col_id, off, len, bytes)?;
-      }
-    }
-    TAG_INET => {
-      let family = read_u8_at(bytes, pos)?;
-      let prefix = read_u8_at(bytes, pos)?;
-      let inet = match family {
-        4 => {
-          let s = read_slice(bytes, pos, 4)?;
-          let addr: [u8; 4] = s.try_into().map_err(|_| TypeErr::Truncated)?;
-          InetAddr::v4(addr, prefix)?
-        }
-        6 => {
-          let s = read_slice(bytes, pos, 16)?;
-          let addr: [u8; 16] = s.try_into().map_err(|_| TypeErr::Truncated)?;
-          InetAddr::v6(addr, prefix)?
-        }
-        _ => return Err(TypeErr::InvalidValue("unknown inet family tag")),
-      };
-      if keep {
-        scratch.push_scalar(col_id, Datum::Inet(inet))?;
-      }
-    }
-    TAG_NUMERIC => {
-      let len = read_u32_at(bytes, pos)?;
-      let off = u32::try_from(*pos).map_err(|_| TypeErr::Overflow)?;
-      read_slice(bytes, pos, len as usize)?;
-      if keep {
-        scratch.push_numeric_span(col_id, off, len, bytes)?;
-      }
-    }
-    TAG_ARRAY => {
-      let len = read_u32_at(bytes, pos)?;
-      let off = u32::try_from(*pos).map_err(|_| TypeErr::Overflow)?;
-      read_slice(bytes, pos, len as usize)?;
-      if keep {
-        scratch.push_array_span(col_id, off, len, bytes)?;
-      }
-    }
-    _ => return Err(TypeErr::InvalidValue("unknown SROW datum tag")),
-  }
-  Ok(())
 }
 
 /// Wraps borrowed array bytes into [`ArrayRef`].

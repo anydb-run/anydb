@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_sql_dialect.workspace = true
+hio_exec.workspace = true
 hipstr.workspace = true
 thiserror.workspace = true
 hio_sync.workspace = true

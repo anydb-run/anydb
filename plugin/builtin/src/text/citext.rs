@@ -1,16 +1,17 @@
 //! PostgreSQL `citext` case-insensitive text extension.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, marker::PhantomData};
 use std::borrow::Cow;
 
 use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginIndexAmDef,
-  PluginManifest, PluginResult, PluginScalarDispatch, PluginTypeDef, ScalarPluginFnPtr,
+  PluginManifest, PluginResult, PluginScalarDispatch, PluginSetBuf, PluginTypeDef,
+  ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
-use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
+use crate::dispatch::{GenericScalarFnPtr, invoke_scalar_by_table, scalar_dispatch_ptr};
 
 /// PostgreSQL `citext` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -69,23 +70,46 @@ const CITEXT_INDEX_AM_LI: &[PluginIndexAmDef] = &[
   PluginIndexAmDef::static_def("hash", CITEXT_HASH),
 ];
 
-const CITEXT_PTR_LI: [ScalarPluginFnPtr; CITEXT_FUNC_LI.len()] = [
-  fn_citext_eq,
-  fn_citext_ne,
-  fn_citext_lt,
-  fn_citext_le,
-  fn_citext_gt,
-  fn_citext_ge,
-  fn_citext_cmp,
-  fn_pattern_lt,
-  fn_pattern_le,
-  fn_pattern_gt,
-  fn_pattern_ge,
-  fn_pattern_cmp,
-  fn_citext_smaller,
-  fn_citext_larger,
-  fn_citext_hash,
-  fn_citext_hash_extended,
+struct CitextTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> CitextTable<H> {
+  const PTR_LI: [GenericScalarFnPtr<H>; CITEXT_FUNC_LI.len()] = [
+    fn_citext_eq::<H>,
+    fn_citext_ne::<H>,
+    fn_citext_lt::<H>,
+    fn_citext_le::<H>,
+    fn_citext_gt::<H>,
+    fn_citext_ge::<H>,
+    fn_citext_cmp::<H>,
+    fn_pattern_lt::<H>,
+    fn_pattern_le::<H>,
+    fn_pattern_gt::<H>,
+    fn_pattern_ge::<H>,
+    fn_pattern_cmp::<H>,
+    fn_citext_smaller::<H>,
+    fn_citext_larger::<H>,
+    fn_citext_hash::<H>,
+    fn_citext_hash_extended::<H>,
+  ];
+}
+
+const CITEXT_DYN_PTR_LI: [ScalarPluginFnPtr; CITEXT_FUNC_LI.len()] = [
+  |a, h| fn_citext_eq(a, h),
+  |a, h| fn_citext_ne(a, h),
+  |a, h| fn_citext_lt(a, h),
+  |a, h| fn_citext_le(a, h),
+  |a, h| fn_citext_gt(a, h),
+  |a, h| fn_citext_ge(a, h),
+  |a, h| fn_citext_cmp(a, h),
+  |a, h| fn_pattern_lt(a, h),
+  |a, h| fn_pattern_le(a, h),
+  |a, h| fn_pattern_gt(a, h),
+  |a, h| fn_pattern_ge(a, h),
+  |a, h| fn_pattern_cmp(a, h),
+  |a, h| fn_citext_smaller(a, h),
+  |a, h| fn_citext_larger(a, h),
+  |a, h| fn_citext_hash(a, h),
+  |a, h| fn_citext_hash_extended(a, h),
 ];
 
 impl PgPlugin for CitextPlugin {
@@ -106,24 +130,31 @@ impl PgPlugin for CitextPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_ptr(&CITEXT_PTR_LI, func_idx)
+    scalar_dispatch_ptr(&CITEXT_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_table(CITEXT_FUNC_LI, &CITEXT_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_table(
+      CITEXT_FUNC_LI,
+      &CitextTable::<H>::PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -175,14 +206,20 @@ fn cmp_pattern(left: &str, right: &str) -> Ordering {
   left.as_bytes().cmp(right.as_bytes())
 }
 
-fn fn_citext_eq(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_eq<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_eq", arg_li.len()));
   };
   Ok(OwnedDatum::Bool(eq_ci(datum_str(left)?, datum_str(right)?)))
 }
 
-fn fn_citext_ne(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_ne<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_ne", arg_li.len()));
   };
@@ -192,7 +229,10 @@ fn fn_citext_ne(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   )))
 }
 
-fn fn_citext_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_lt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_lt", arg_li.len()));
   };
@@ -201,7 +241,10 @@ fn fn_citext_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   ))
 }
 
-fn fn_citext_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_le<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_le", arg_li.len()));
   };
@@ -210,7 +253,10 @@ fn fn_citext_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   ))
 }
 
-fn fn_citext_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_gt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_gt", arg_li.len()));
   };
@@ -219,7 +265,10 @@ fn fn_citext_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResul
   ))
 }
 
-fn fn_citext_ge(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_ge<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_ge", arg_li.len()));
   };
@@ -236,7 +285,10 @@ fn ordering_code(ordering: Ordering) -> i32 {
   }
 }
 
-fn fn_citext_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_cmp<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_cmp", arg_li.len()));
   };
@@ -246,7 +298,10 @@ fn fn_citext_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   ))))
 }
 
-fn fn_pattern_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_pattern_lt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_lt", arg_li.len()));
   };
@@ -255,7 +310,10 @@ fn fn_pattern_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   ))
 }
 
-fn fn_pattern_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_pattern_le<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_le", arg_li.len()));
   };
@@ -264,7 +322,10 @@ fn fn_pattern_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   ))
 }
 
-fn fn_pattern_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_pattern_gt<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_gt", arg_li.len()));
   };
@@ -273,7 +334,10 @@ fn fn_pattern_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   ))
 }
 
-fn fn_pattern_ge(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_pattern_ge<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_ge", arg_li.len()));
   };
@@ -282,7 +346,10 @@ fn fn_pattern_ge(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResu
   ))
 }
 
-fn fn_pattern_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_pattern_cmp<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_cmp", arg_li.len()));
   };
@@ -292,7 +359,10 @@ fn fn_pattern_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginRes
   ))))
 }
 
-fn fn_citext_smaller(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_smaller<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_smaller", arg_li.len()));
   };
@@ -303,7 +373,10 @@ fn fn_citext_smaller(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Plugin
   }
 }
 
-fn fn_citext_larger(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_larger<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_larger", arg_li.len()));
   };
@@ -314,7 +387,10 @@ fn fn_citext_larger(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginR
   }
 }
 
-fn fn_citext_hash(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn fn_citext_hash<H: PluginHost + ?Sized>(
+  arg_li: &[Datum<'_>],
+  _host: &mut H,
+) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("citext_hash", arg_li.len()));
   };
@@ -322,9 +398,9 @@ fn fn_citext_hash(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginRes
   Ok(OwnedDatum::Int4(ihash::hash32(folded.as_bytes()) as i32))
 }
 
-fn fn_citext_hash_extended(
+fn fn_citext_hash_extended<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> PluginResult<OwnedDatum> {
   let [value, seed] = arg_li else {
     return Err(arity_err("citext_hash_extended", arg_li.len()));

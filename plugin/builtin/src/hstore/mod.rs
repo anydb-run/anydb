@@ -15,18 +15,19 @@ mod func;
 mod json;
 mod op;
 
+use core::marker::PhantomData;
 use std::borrow::Cow;
 
 use anydb_plugin_core::ascii_lower;
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginIndexAmDef,
-  PluginManifest, PluginOpDef, PluginOutCol, PluginResult, PluginScalarDispatch, PluginTypeDef,
-  PluginVolatility, ScalarPluginFnPtr,
+  PluginManifest, PluginOpDef, PluginOutCol, PluginResult, PluginScalarDispatch, PluginSetBuf,
+  PluginTypeDef, PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
 use crate::{
-  dispatch::{invoke_scalar_by_opt_table, scalar_dispatch_opt_ptr},
+  dispatch::{GenericScalarFnPtr, invoke_scalar_by_opt_table, scalar_dispatch_opt_ptr},
   hstore::{
     func::{
       fn_akeys, fn_avals, fn_each, fn_hstore_arr, fn_hstore_in, fn_hstore_kv, fn_hstore_out,
@@ -149,33 +150,66 @@ const HSTORE_INDEX_AM_LI: &[PluginIndexAmDef] = &[
   PluginIndexAmDef::static_def("gist", HSTORE_GIST),
 ];
 
-const HSTORE_PTR_LI: [Option<ScalarPluginFnPtr>; HSTORE_FUNC_LI.len()] = [
-  Some(fn_hstore_in),
-  Some(fn_hstore_out),
-  Some(fn_hstore_kv),
-  Some(fn_hstore_arr),
-  Some(fn_akeys),
-  Some(fn_avals),
+struct HstoreTable<H: ?Sized>(PhantomData<fn(&mut H)>);
+
+impl<H: PluginHost + ?Sized> HstoreTable<H> {
+  const PTR_LI: [Option<GenericScalarFnPtr<H>>; HSTORE_FUNC_LI.len()] = [
+    Some(fn_hstore_in::<H>),
+    Some(fn_hstore_out::<H>),
+    Some(fn_hstore_kv::<H>),
+    Some(fn_hstore_arr::<H>),
+    Some(fn_akeys::<H>),
+    Some(fn_avals::<H>),
+    None, // skeys (SRF)
+    None, // svals (SRF)
+    None, // each (SRF)
+    Some(fn_hstore_to_json::<H>),
+    Some(fn_hstore_to_json_loose::<H>),
+    Some(fn_hstore_to_jsonb::<H>),
+    Some(fn_hstore_to_jsonb_loose::<H>),
+    Some(fn_exist::<H>),
+    Some(fn_defined::<H>),
+    Some(fn_delete::<H>),
+    Some(fn_slice::<H>),
+    Some(fn_slice_array::<H>),
+    Some(fn_fetchval::<H>),
+    Some(fn_exists_any::<H>),
+    Some(fn_exists_all::<H>),
+    Some(fn_hs_contains::<H>),
+    Some(fn_hs_contained::<H>),
+    Some(fn_hs_concat::<H>),
+    Some(fn_hstore_to_array::<H>),
+    Some(fn_hstore_to_matrix::<H>),
+  ];
+}
+
+const HSTORE_DYN_PTR_LI: [Option<ScalarPluginFnPtr>; HSTORE_FUNC_LI.len()] = [
+  Some(|a, h| fn_hstore_in(a, h)),
+  Some(|a, h| fn_hstore_out(a, h)),
+  Some(|a, h| fn_hstore_kv(a, h)),
+  Some(|a, h| fn_hstore_arr(a, h)),
+  Some(|a, h| fn_akeys(a, h)),
+  Some(|a, h| fn_avals(a, h)),
   None, // skeys (SRF)
   None, // svals (SRF)
   None, // each (SRF)
-  Some(fn_hstore_to_json),
-  Some(fn_hstore_to_json_loose),
-  Some(fn_hstore_to_jsonb),
-  Some(fn_hstore_to_jsonb_loose),
-  Some(fn_exist),
-  Some(fn_defined),
-  Some(fn_delete),
-  Some(fn_slice),
-  Some(fn_slice_array),
-  Some(fn_fetchval),
-  Some(fn_exists_any),
-  Some(fn_exists_all),
-  Some(fn_hs_contains),
-  Some(fn_hs_contained),
-  Some(fn_hs_concat),
-  Some(fn_hstore_to_array),
-  Some(fn_hstore_to_matrix),
+  Some(|a, h| fn_hstore_to_json(a, h)),
+  Some(|a, h| fn_hstore_to_json_loose(a, h)),
+  Some(|a, h| fn_hstore_to_jsonb(a, h)),
+  Some(|a, h| fn_hstore_to_jsonb_loose(a, h)),
+  Some(|a, h| fn_exist(a, h)),
+  Some(|a, h| fn_defined(a, h)),
+  Some(|a, h| fn_delete(a, h)),
+  Some(|a, h| fn_slice(a, h)),
+  Some(|a, h| fn_slice_array(a, h)),
+  Some(|a, h| fn_fetchval(a, h)),
+  Some(|a, h| fn_exists_any(a, h)),
+  Some(|a, h| fn_exists_all(a, h)),
+  Some(|a, h| fn_hs_contains(a, h)),
+  Some(|a, h| fn_hs_contained(a, h)),
+  Some(|a, h| fn_hs_concat(a, h)),
+  Some(|a, h| fn_hstore_to_array(a, h)),
+  Some(|a, h| fn_hstore_to_matrix(a, h)),
 ];
 
 impl PgPlugin for HstorePlugin {
@@ -200,28 +234,35 @@ impl PgPlugin for HstorePlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    scalar_dispatch_opt_ptr(&HSTORE_PTR_LI, func_idx)
+    scalar_dispatch_opt_ptr(&HSTORE_DYN_PTR_LI, func_idx)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<OwnedDatum> {
-    invoke_scalar_by_opt_table(HSTORE_FUNC_LI, &HSTORE_PTR_LI, name, arg_li, host)
+    invoke_scalar_by_opt_table(
+      HSTORE_FUNC_LI,
+      &HstoreTable::<H>::PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     name: &str,
-    arg_li: &[OwnedDatum],
-    host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    arg_li: &[Datum<'_>],
+    host: &mut H,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     match ascii_lower(name).as_ref() {
-      "skeys" => fn_skeys(arg_li, host),
-      "svals" => fn_svals(arg_li, host),
-      "each" => fn_each(arg_li, host),
+      "skeys" => fn_skeys(arg_li, host, out),
+      "svals" => fn_svals(arg_li, host, out),
+      "each" => fn_each(arg_li, host, out),
       _ => Err(PluginErr::NotFound(name.into())),
     }
   }

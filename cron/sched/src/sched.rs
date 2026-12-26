@@ -16,6 +16,7 @@ use anydb_spi_cron::{
 use anydb_spi_type::{Epoch, NodeId, TenantId as WorkerTenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
+use hio_exec::{Either, select};
 use hio_sync::{AbortSource, AbortToken, Notify, Watch};
 use hlc_clock::HlcTs;
 
@@ -331,51 +332,30 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     S: FnMut(Duration) -> F,
     F: Future<Output = ()>,
   {
-    struct TargetRace<'a, E, S, F> {
-      exec: Pin<Box<E>>,
-      deadline: Instant,
-      budget: Duration,
-      sleep_for: Option<&'a RefCell<S>>,
-      timer: Option<Pin<Box<F>>>,
-    }
-
-    impl<E, S, F> Future for TargetRace<'_, E, S, F>
-    where
-      E: Future<Output = CronResult<()>>,
-      S: FnMut(Duration) -> F,
-      F: Future<Output = ()>,
-    {
-      type Output = Result<CronResult<()>, ()>;
-
-      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let me = &mut *self;
-        if let Poll::Ready(res) = me.exec.as_mut().poll(cx) {
-          return Poll::Ready(Ok(res));
+    let budget = self.exec_timeout_budget();
+    let race_out = match sleep_for {
+      Some(make_sleep) => {
+        let timer = (make_sleep.borrow_mut())(budget);
+        match select(self.target.execute(&job, claim.fire_sec), timer).await {
+          Either::Left(res) => Ok(res),
+          Either::Right(()) => Err(()),
         }
-        if Instant::now() >= me.deadline {
-          return Poll::Ready(Err(()));
-        }
-        if let Some(make_sleep) = me.sleep_for {
-          let timer = me
-            .timer
-            .get_or_insert_with(|| Box::pin((make_sleep.borrow_mut())(me.budget)));
-          if timer.as_mut().poll(cx).is_ready() {
+      }
+      None => {
+        let mut exec = pin!(self.target.execute(&job, claim.fire_sec));
+        let deadline = Instant::now() + budget;
+        poll_fn(|cx| {
+          if let Poll::Ready(res) = exec.as_mut().poll(cx) {
+            return Poll::Ready(Ok(res));
+          }
+          if Instant::now() >= deadline {
             return Poll::Ready(Err(()));
           }
-        }
-        Poll::Pending
+          Poll::Pending
+        })
+        .await
       }
-    }
-
-    let budget = self.exec_timeout_budget();
-    let race_out = TargetRace {
-      exec: Box::pin(self.target.execute(&job, claim.fire_sec)),
-      deadline: Instant::now() + budget,
-      budget,
-      sleep_for,
-      timer: None,
-    }
-    .await;
+    };
 
     let now_sec = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
     let target_path: Box<str> = match &job.action {
@@ -644,9 +624,7 @@ impl<C: CronStore + CronWakeSource, T: CronTarget, E: ErrorSink> ShardCronSched<
       let next_wake = self.store.next_wake_ms().await?;
 
       if next_wake.is_some_and(|due| due <= cur_ms) {
-        match self
-          .tick_at_with_timeout(cur_ms, limit, &mut sleep_for)
-          .await
+        match self.tick_at(cur_ms, limit).await
         {
           Ok(step) => {
             total.merge(step);
@@ -680,16 +658,7 @@ impl<C: CronStore + CronWakeSource, T: CronTarget, E: ErrorSink> ShardCronSched<
           continue;
         }
         let dur = Duration::from_millis(due - cur_after);
-        let mut wake_fut = pin!(wake.notified());
-        let mut sleep_fut = pin!(sleep_for(dur));
-        poll_fn(|cx| {
-          if wake_fut.as_mut().poll(cx).is_ready() || sleep_fut.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
-          } else {
-            Poll::Pending
-          }
-        })
-        .await;
+        let _ = select(wake.notified(), sleep_for(dur)).await;
       } else {
         wake.notified().await;
       }

@@ -10,11 +10,12 @@ use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx, sys_table_id};
-use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, SchemaId, TenantId};
+use anydb_spi_type::{
+  DatabaseId, EngineId, EngineMask, OwnedDatum, PrincipalId, SchemaId, TenantId,
+};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBindingSpec, FnPath, ObjHost, ObjPutOpt,
-  OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost,
-  WorkerQuota,
+  OutboundEmailReq, SqlHost, SqlStmt, SqlTx, WorkerBundle, WorkerErr, WorkerHost, WorkerQuota,
 };
 use anydb_srv::worker_host::{
   S3_EVENT_PAYLOAD_MAGIC, S3_EVENT_PAYLOAD_VERSION, S3EventKind, S3EventPayload, ServerWorkerHost,
@@ -153,37 +154,35 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_icode() {
       .query_all(&SqlStmt::new("SELECT current_setting('is_superuser')"))
       .await
       .expect("is_superuser query");
-    assert_eq!(su.row_li[0][0], SqlVal::Text(Box::from("off")));
+    assert_eq!(su.row_li[0][0], OwnedDatum::Text(Box::from("off")));
 
     let lex_res = rw
-      .query_all(&SqlStmt::with_params(
+      .query_all(&SqlStmt::new(
         "SELECT '$1' AS lit, E'it\\'s $1' AS esc, '-- $1' AS c_str, $tag$ $1 $tag$ AS dq, 'NaN'::text AS nan_t, 'inf'::text AS inf_t, $1::text AS val /* $1 /* nested */ */ -- trailing $1",
-        vec![SqlVal::Text(Box::from("00123"))],
-      ))
+      ).with_param_li(vec![OwnedDatum::Text(Box::from("00123"))]))
       .await
       .expect("lexed sql");
-    assert_eq!(lex_res.row_li[0][0], SqlVal::Text(Box::from("$1")));
-    assert_eq!(lex_res.row_li[0][1], SqlVal::Text(Box::from("it's $1")));
-    assert_eq!(lex_res.row_li[0][2], SqlVal::Text(Box::from("-- $1")));
-    assert_eq!(lex_res.row_li[0][3], SqlVal::Text(Box::from(" $1 ")));
-    assert_eq!(lex_res.row_li[0][4], SqlVal::Text(Box::from("NaN")));
-    assert_eq!(lex_res.row_li[0][5], SqlVal::Text(Box::from("inf")));
-    assert_eq!(lex_res.row_li[0][6], SqlVal::Text(Box::from("00123")));
+    assert_eq!(lex_res.row_li[0][0], OwnedDatum::Text(Box::from("$1")));
+    assert_eq!(lex_res.row_li[0][1], OwnedDatum::Text(Box::from("it's $1")));
+    assert_eq!(lex_res.row_li[0][2], OwnedDatum::Text(Box::from("-- $1")));
+    assert_eq!(lex_res.row_li[0][3], OwnedDatum::Text(Box::from(" $1 ")));
+    assert_eq!(lex_res.row_li[0][4], OwnedDatum::Text(Box::from("NaN")));
+    assert_eq!(lex_res.row_li[0][5], OwnedDatum::Text(Box::from("inf")));
+    assert_eq!(lex_res.row_li[0][6], OwnedDatum::Text(Box::from("00123")));
 
     let blob_cmp = rw
-      .query_all(&SqlStmt::with_params(
-        "SELECT $1::bytea = '\\xff00fe'::bytea AS eq_blob",
-        vec![SqlVal::Blob(vec![0xff, 0x00, 0xfe])],
-      ))
+      .query_all(
+        &SqlStmt::new("SELECT $1::bytea = '\\xff00fe'::bytea AS eq_blob")
+          .with_param_li(vec![OwnedDatum::Bytea(Box::from([0xff_u8, 0x00, 0xfe]))]),
+      )
       .await
       .expect("blob literal param");
-    assert_eq!(blob_cmp.row_li[0][0], SqlVal::Bool(true));
+    assert_eq!(blob_cmp.row_li[0][0], OwnedDatum::Bool(true));
 
     let unbound = rw
-      .query_all(&SqlStmt::with_params(
-        "SELECT $1::int8, $2::int8",
-        vec![SqlVal::I64(7)],
-      ))
+      .query_all(
+        &SqlStmt::new("SELECT $1::int8, $2::int8").with_param_li(vec![OwnedDatum::Int8(7)]),
+      )
       .await
       .expect_err("unbound $2 must error");
     assert!(matches!(unbound, WorkerErr::Db(_)));
@@ -197,7 +196,7 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_icode() {
       ro.query_raw(&SqlStmt::new("SELECT 1"))
         .await
         .expect("ro select")[0][0],
-      SqlVal::I64(1)
+      OwnedDatum::Int8(1)
     );
     assert!(matches!(
       ro.exec(&SqlStmt::new("INSERT INTO items VALUES (1, 'x')"))

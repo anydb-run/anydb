@@ -6,8 +6,8 @@ use anydb_rel_sys::{GlobalRouteRow, GlobalRouteRowKey, PrincipalPgRow, Principal
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::{
-  AuthReq, AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, Error as SpiError,
-  LeaseRenewSpi, Result as SpiResult, TenantAuthSpi, TenantGate, TriggerCtx,
+  AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, TenantErr,
+  TenantGate, TenantResult,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, PrincipalId, ResourceId, TenantId};
 use hio_sync::AbortToken;
@@ -37,20 +37,22 @@ pub struct EngineAuthLookup {
   pub database_name: Box<str>,
 }
 
-pub(crate) fn to_spi_err(err: Error) -> SpiError {
+pub(crate) fn to_spi_err(err: Error) -> TenantErr {
   match err {
     Error::Spi(inner) => inner,
-    Error::Conflict => SpiError::Conflict,
-    Error::NotFound => SpiError::NotFound,
-    Error::GateBlocked => SpiError::GateBlocked,
-    Error::PermissionDenied => SpiError::PermissionDenied,
-    Error::InvalidRow(reason) => SpiError::InvalidRow(Box::from(reason)),
-    Error::Unsupported(reason) => SpiError::InvalidArgument(reason),
-    other => SpiError::Backend(other.to_string().into_boxed_str()),
+    Error::Conflict => TenantErr::Conflict,
+    Error::NotFound => TenantErr::NotFound,
+    Error::GateBlocked => TenantErr::GateBlocked,
+    Error::PermissionDenied => TenantErr::PermissionDenied,
+    Error::InvalidRow(reason) => TenantErr::InvalidRow(Box::from(reason)),
+    Error::Unsupported(reason) => TenantErr::InvalidArgument(reason),
+    other => TenantErr::Backend(other.to_string().into_boxed_str()),
   }
 }
 
-impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
+impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
+  type Lookup = EngineAuthLookup;
+
   fn check_gate(&self, tenant_id: TenantId) -> TenantGate {
     if self.gate_is_stale() {
       return TenantGate {
@@ -58,7 +60,7 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
         require_tls: false,
         quota_exceeded: true,
         engine_mask: EngineMask::EMPTY,
-        timeout_ceiling: 0,
+        timeout_ceiling: Some(0),
         epoch: Epoch::new(0),
         has_local_rule_mask: EngineMask::EMPTY,
         has_subtree_sys_rule: false,
@@ -67,68 +69,74 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     self.cached_gate(tenant_id)
   }
 
-  async fn authenticate(&self, req: &AuthReq<'_>) -> SpiResult<Option<AuthSession>> {
-    let login = EngineLoginReq {
-      engine_id: req.engine_id,
-      principal_name: req.principal_name,
-      database_name: "",
-      tenant_hint: req.route_slug,
-      sni_host: req.sni_host,
-      is_tls: req.is_tls,
-      default_tenant: Some("root"),
+  async fn resolve_auth(
+    &self,
+    req: &EngineLoginReq<'_>,
+    deadline: Option<DeadlineMs>,
+    abort: &AbortToken,
+  ) -> TenantResult<Self::Lookup> {
+    self.check_abort_deadline(deadline, Some(abort))?;
+    if self.gate_is_stale() {
+      return Err(TenantErr::GateBlocked);
+    }
+    let resolved = req.resolve();
+    let tenant_id = match resolved.tenant_name {
+      Some(name) => self
+        .resolve_tenant_name(name)
+        .await
+        .map_err(to_spi_err)?
+        .ok_or(TenantErr::NotFound)?,
+      None => TenantId::ROOT,
     };
-    let resolved = login.resolve();
-    let tenant_id = if let Some(tid) = req.tenant_hint {
-      tid
-    } else {
-      let Some(name) = resolved.tenant_name else {
-        return Ok(None);
-      };
-      let Some(tid) = self.resolve_tenant_name(name).await.map_err(to_spi_err)? else {
-        return Ok(None);
-      };
-      tid
-    };
-    let Some((_, gate)) = self
+    let Some((tenant, gate)) = self
       .check_active_tenant_gate(tenant_id, req.engine_id, true)
       .await?
     else {
-      return Ok(None);
+      return Err(TenantErr::NotFound);
     };
     if gate.require_tls && !req.is_tls {
-      return Err(SpiError::PermissionDenied);
+      return Err(TenantErr::PermissionDenied);
     }
-    let Some(principal) = self
+    let principal = self
       .principal_by_name(tenant_id, resolved.principal_name)
       .await
       .map_err(to_spi_err)?
-    else {
-      return Ok(None);
-    };
+      .ok_or(TenantErr::NotFound)?;
     if !principal.enabled {
-      return Ok(None);
+      return Err(TenantErr::PermissionDenied);
     }
+    let ptxn = self
+      .begin_rel(tenant_id, PrincipalPgRow::TABLE)
+      .await
+      .map_err(to_spi_err)?;
+    let pg = PrincipalPgRow::get(
+      &ptxn,
+      &PrincipalPgRowKey {
+        tenant_id: tenant_id.get(),
+        principal_id: principal.principal_id,
+      },
+    )
+    .await
+    .map_err(Into::into)
+    .map_err(to_spi_err)?;
+    ptxn
+      .rollback()
+      .await
+      .map_err(Into::into)
+      .map_err(to_spi_err)?;
     let cred_li = self
       .credentials_of(tenant_id, principal.principal_id, req.engine_id)
       .await
       .map_err(to_spi_err)?;
-    let matched = cred_li.iter().any(|cred| {
-      cred.enabled && cred.kind == req.credential_kind && ct_eq(&cred.secret, req.credential)
-    });
-    if !matched {
-      return Ok(None);
-    }
-    let Some(principal_id) = PrincipalId::new(principal.principal_id) else {
-      return Err(SpiError::InvalidRow(Box::from("zero principal id")));
-    };
-    Ok(Some(AuthSession {
-      tenant_id,
-      principal_id,
+    Ok(EngineAuthLookup {
       engine_id: req.engine_id,
-      cap_mask: CapMask::from_raw(principal.cap_mask),
-      trigger_ctx: TriggerCtx::new(0),
-      is_system: false,
-    }))
+      tenant,
+      gate,
+      principal,
+      pg,
+      cred_li,
+      database_name: Box::from(req.database_name),
+    })
   }
 
   async fn authorize(
@@ -136,7 +144,10 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     session: &AuthSession,
     resource_id: ResourceId,
     cap: CapMask,
-  ) -> SpiResult<bool> {
+    deadline: Option<DeadlineMs>,
+    abort: &AbortToken,
+  ) -> TenantResult<bool> {
+    self.check_abort_deadline(deadline, Some(abort))?;
     let Some(_) = self
       .check_active_tenant_gate(session.tenant_id, session.engine_id, false)
       .await?
@@ -176,109 +187,25 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     Ok(CapMask::from_raw(grant.cap_mask).contains(cap))
   }
 
-  async fn acquire_lease(&self, session: &AuthSession) -> SpiResult<ConnLease> {
-    self
-      .acquire_lease_inner(session.tenant_id, session.principal_id, session.engine_id)
-      .await
-  }
-
-  async fn release_lease(&self, lease: ConnLease) -> SpiResult<()> {
-    self.release_lease_inner(lease)
-  }
-}
-
-impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
-  type Lookup = EngineAuthLookup;
-
-  async fn resolve_auth(
-    &self,
-    req: &EngineLoginReq<'_>,
-    deadline: Option<DeadlineMs>,
-    abort: &AbortToken,
-  ) -> SpiResult<Self::Lookup> {
-    self.check_abort_deadline(deadline, Some(abort))?;
-    if self.gate_is_stale() {
-      return Err(SpiError::GateBlocked);
-    }
-    let resolved = req.resolve();
-    let tenant_id = match resolved.tenant_name {
-      Some(name) => self
-        .resolve_tenant_name(name)
-        .await
-        .map_err(to_spi_err)?
-        .ok_or(SpiError::NotFound)?,
-      None => TenantId::ROOT,
-    };
-    let Some((tenant, gate)) = self
-      .check_active_tenant_gate(tenant_id, req.engine_id, true)
-      .await?
-    else {
-      return Err(SpiError::NotFound);
-    };
-    if gate.require_tls && !req.is_tls {
-      return Err(SpiError::PermissionDenied);
-    }
-    let principal = self
-      .principal_by_name(tenant_id, resolved.principal_name)
-      .await
-      .map_err(to_spi_err)?
-      .ok_or(SpiError::NotFound)?;
-    if !principal.enabled {
-      return Err(SpiError::PermissionDenied);
-    }
-    let ptxn = self
-      .begin_rel(tenant_id, PrincipalPgRow::TABLE)
-      .await
-      .map_err(to_spi_err)?;
-    let pg = PrincipalPgRow::get(
-      &ptxn,
-      &PrincipalPgRowKey {
-        tenant_id: tenant_id.get(),
-        principal_id: principal.principal_id,
-      },
-    )
-    .await
-    .map_err(Into::into)
-    .map_err(to_spi_err)?;
-    ptxn
-      .rollback()
-      .await
-      .map_err(Into::into)
-      .map_err(to_spi_err)?;
-    let cred_li = self
-      .credentials_of(tenant_id, principal.principal_id, req.engine_id)
-      .await
-      .map_err(to_spi_err)?;
-    Ok(EngineAuthLookup {
-      engine_id: req.engine_id,
-      tenant,
-      gate,
-      principal,
-      pg,
-      cred_li,
-      database_name: Box::from(req.database_name),
-    })
-  }
-
   async fn acquire_conn_lease(
     &self,
     lookup: &Self::Lookup,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> SpiResult<ConnLease> {
+  ) -> TenantResult<ConnLease> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let Some(principal_id) = PrincipalId::new(lookup.principal.principal_id) else {
-      return Err(SpiError::InvalidRow(Box::from("zero principal id")));
+      return Err(TenantErr::InvalidRow(Box::from("zero principal id")));
     };
     let Some(tenant_id) = TenantId::new(lookup.tenant.tenant_id) else {
-      return Err(SpiError::InvalidRow(Box::from("zero tenant id")));
+      return Err(TenantErr::InvalidRow(Box::from("zero tenant id")));
     };
     self
       .acquire_lease_inner(tenant_id, principal_id, lookup.engine_id)
       .await
   }
 
-  async fn release_conn_lease(&self, lease: ConnLease) -> SpiResult<()> {
+  async fn release_conn_lease(&self, lease: ConnLease) -> TenantResult<()> {
     self.release_lease_inner(lease)
   }
 }
@@ -288,7 +215,11 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     self.leases.borrow().scope_cnt()
   }
 
-  async fn renew_li(&self, deadline: Option<DeadlineMs>, abort: &AbortToken) -> SpiResult<usize> {
+  async fn renew_li(
+    &self,
+    deadline: Option<DeadlineMs>,
+    abort: &AbortToken,
+  ) -> TenantResult<usize> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     let ttl = self.lease_ttl_ms.get();
@@ -299,7 +230,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     &self,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> SpiResult<usize> {
+  ) -> TenantResult<usize> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     Ok(self.leases.borrow_mut().flush_grace(now))
@@ -333,14 +264,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     &self,
     deadline: Option<DeadlineMs>,
     abort: Option<&AbortToken>,
-  ) -> SpiResult<()> {
+  ) -> TenantResult<()> {
     if abort.is_some_and(AbortToken::is_aborted) {
-      return Err(SpiError::Cancelled);
+      return Err(TenantErr::Cancelled);
     }
     if let Some(dl) = deadline
       && self.lease_now_ms() > dl.get()
     {
-      return Err(SpiError::Timeout);
+      return Err(TenantErr::Timeout);
     }
     Ok(())
   }
@@ -351,17 +282,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     tenant_id: TenantId,
     engine_id: EngineId,
     retired_is_err: bool,
-  ) -> SpiResult<Option<(TenantMeta, TenantGate)>> {
+  ) -> TenantResult<Option<(TenantMeta, TenantGate)>> {
     if self.gate_is_stale() {
       return if retired_is_err {
-        Err(SpiError::GateBlocked)
+        Err(TenantErr::GateBlocked)
       } else {
         Ok(None)
       };
     }
     if self.is_retired_gate(tenant_id) {
       return if retired_is_err {
-        Err(SpiError::GateBlocked)
+        Err(TenantErr::GateBlocked)
       } else {
         Ok(None)
       };
@@ -379,7 +310,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       {
         self.mark_retired_gate(tenant_id);
         return if retired_is_err {
-          Err(SpiError::GateBlocked)
+          Err(TenantErr::GateBlocked)
         } else {
           Ok(None)
         };
@@ -389,7 +320,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let slot = self.install_gate_chain(&meta).await.map_err(to_spi_err)?;
     let gate = if self.gate_is_stale() {
       return if retired_is_err {
-        Err(SpiError::GateBlocked)
+        Err(TenantErr::GateBlocked)
       } else {
         Ok(None)
       };
@@ -398,7 +329,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
     if gate.blocks_engine(engine_id) {
       return if retired_is_err {
-        Err(SpiError::GateBlocked)
+        Err(TenantErr::GateBlocked)
       } else {
         Ok(None)
       };
@@ -411,12 +342,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     tenant_id: TenantId,
     principal_id: PrincipalId,
     engine_id: EngineId,
-  ) -> SpiResult<ConnLease> {
+  ) -> TenantResult<ConnLease> {
     let Some(_) = self
       .check_active_tenant_gate(tenant_id, engine_id, true)
       .await?
     else {
-      return Err(SpiError::NotFound);
+      return Err(TenantErr::NotFound);
     };
     let seq = self.lease_seq.get();
     self.lease_seq.set(seq.saturating_add(1));
@@ -428,7 +359,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(ConnLease::new(tenant_id, principal_id, engine_id, seq))
   }
 
-  fn release_lease_inner(&self, lease: ConnLease) -> SpiResult<()> {
+  fn release_lease_inner(&self, lease: ConnLease) -> TenantResult<()> {
     let grace = self.grace_ms.get();
     let release_at = (grace > 0).then(|| self.lease_now_ms().saturating_add(grace));
     if !self
@@ -436,7 +367,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .borrow_mut()
       .release(lease.lease_id(), release_at)
     {
-      return Err(SpiError::NotFound);
+      return Err(TenantErr::NotFound);
     }
     Ok(())
   }
@@ -455,15 +386,4 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     txn.rollback().await?;
     Ok(row.and_then(|r| TenantId::new(r.tenant_id)))
   }
-}
-
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-  if left.len() != right.len() {
-    return false;
-  }
-  let mut diff = 0u8;
-  for (a, b) in left.iter().zip(right.iter()) {
-    diff |= a ^ b;
-  }
-  diff == 0
 }

@@ -2,6 +2,8 @@
 
 use std::{fs, io::ErrorKind, path::Path};
 
+use serde::Deserialize;
+
 use crate::error::{Error, Result};
 
 /// Default SOA negative-cache parameters.
@@ -70,6 +72,45 @@ impl Default for DnsServerConfig {
   }
 }
 
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NtDnsServerConfig {
+  listen_addr: String,
+  listen_port: u16,
+  max_udp_payload: u16,
+  rrl_per_sec: u32,
+  cache_max_byte: usize,
+  soa_mname: String,
+  soa_rname: String,
+  soa_serial: u32,
+  soa_refresh: u32,
+  soa_retry: u32,
+  soa_expire: u32,
+  soa_minimum: u32,
+  root_base: Option<String>,
+}
+
+impl Default for NtDnsServerConfig {
+  fn default() -> Self {
+    let base = DnsServerConfig::default();
+    Self {
+      listen_addr: base.listen_addr,
+      listen_port: base.listen_port,
+      max_udp_payload: base.max_udp_payload,
+      rrl_per_sec: base.rrl_per_sec,
+      cache_max_byte: base.cache_max_byte,
+      soa_mname: base.soa.mname,
+      soa_rname: base.soa.rname,
+      soa_serial: base.soa.serial,
+      soa_refresh: base.soa.refresh,
+      soa_retry: base.soa.retry,
+      soa_expire: base.soa.expire,
+      soa_minimum: base.soa.minimum,
+      root_base: base.root_base,
+    }
+  }
+}
+
 /// Loads `dns.nt` when present, otherwise returns defaults.
 pub fn load_dns_config(path: &Path) -> Result<DnsServerConfig> {
   match fs::read_to_string(path) {
@@ -81,72 +122,34 @@ pub fn load_dns_config(path: &Path) -> Result<DnsServerConfig> {
 
 /// Parses `dns.nt` text into strict server configuration.
 pub fn parse_dns_config(input: &str) -> Result<DnsServerConfig> {
-  let mut cfg = DnsServerConfig::default();
-  for raw_line in input.lines() {
-    let line = raw_line.trim();
-    if line.is_empty() || line.starts_with('#') {
-      continue;
-    }
-    let Some((key, value)) = line.split_once(':') else {
-      return Err(Error::Config("expected key: value in dns.nt"));
-    };
-    let key = key.trim();
-    let value = value.trim();
-    match key {
-      "listen_addr" => cfg.listen_addr = value.to_owned(),
-      "listen_port" => {
-        cfg.listen_port = value
-          .parse::<u16>()
-          .map_err(|_| Error::Config("invalid listen_port"))?;
-      }
-      "max_udp_payload" => {
-        cfg.max_udp_payload = value
-          .parse::<u16>()
-          .map_err(|_| Error::Config("invalid max_udp_payload"))?;
-      }
-      "rrl_per_sec" => {
-        cfg.rrl_per_sec = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid rrl_per_sec"))?;
-      }
-      "cache_max_byte" => {
-        cfg.cache_max_byte = value
-          .parse::<usize>()
-          .map_err(|_| Error::Config("invalid cache_max_byte"))?;
-      }
-      "soa_mname" => cfg.soa.mname = value.to_owned(),
-      "soa_rname" => cfg.soa.rname = value.to_owned(),
-      "soa_serial" => {
-        cfg.soa.serial = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid soa_serial"))?;
-      }
-      "soa_refresh" => {
-        cfg.soa.refresh = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid soa_refresh"))?;
-      }
-      "soa_retry" => {
-        cfg.soa.retry = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid soa_retry"))?;
-      }
-      "soa_expire" => {
-        cfg.soa.expire = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid soa_expire"))?;
-      }
-      "soa_minimum" => {
-        cfg.soa.minimum = value
-          .parse::<u32>()
-          .map_err(|_| Error::Config("invalid soa_minimum"))?;
-      }
-      "root_base" => cfg.root_base = (!value.is_empty()).then(|| value.to_owned()),
-      _ => return Err(Error::Config("unknown dns.nt key")),
-    }
-  }
-  if cfg.max_udp_payload < 512 {
+  let raw = serde_nt::from_str::<Option<NtDnsServerConfig>>(input)
+    .map_err(|_| Error::Config("invalid dns.nt"))?
+    .unwrap_or_default();
+
+  if raw.max_udp_payload < 512 {
     return Err(Error::Config("max_udp_payload below 512"));
   }
-  Ok(cfg)
+
+  let root_base = raw
+    .root_base
+    .map(|val| val.trim().to_owned())
+    .filter(|val| !val.is_empty());
+
+  Ok(DnsServerConfig {
+    listen_addr: raw.listen_addr.trim().to_owned(),
+    listen_port: raw.listen_port,
+    max_udp_payload: raw.max_udp_payload,
+    rrl_per_sec: raw.rrl_per_sec,
+    cache_max_byte: raw.cache_max_byte,
+    soa: SoaConfig {
+      mname: raw.soa_mname.trim().to_owned(),
+      rname: raw.soa_rname.trim().to_owned(),
+      serial: raw.soa_serial,
+      refresh: raw.soa_refresh,
+      retry: raw.soa_retry,
+      expire: raw.soa_expire,
+      minimum: raw.soa_minimum,
+    },
+    root_base,
+  })
 }

@@ -82,9 +82,30 @@ pub enum ObjErr {
   /// Underlying filesystem or network I/O error.
   #[error("object io error: {0}")]
   Io(#[from] Box<StdIoError>),
+  /// Quorum could not be reached for the replicated operation.
+  #[error("quorum unavailable: {0}")]
+  QuorumUnavailable(&'static str),
+  /// An unresolved prepared write or slot clear retry blocked resolution.
+  #[error("unresolved prepare conflict: {0}")]
+  UnresolvedPrepare(&'static str),
   /// Backend-specific failure message.
   #[error("object backend error: {0}")]
   Backend(Box<str>),
+}
+
+impl ObjErr {
+  /// Returns `true` when this error represents a retryable concurrency conflict,
+  /// unresolved prepare state, or temporary quorum unavailability.
+  #[inline]
+  pub const fn is_transient_conflict(&self) -> bool {
+    matches!(
+      self,
+      Self::AlreadyExists
+        | Self::VersionConflict { .. }
+        | Self::QuorumUnavailable(_)
+        | Self::UnresolvedPrepare(_)
+    )
+  }
 }
 
 /// Convenience result alias for object storage calls.

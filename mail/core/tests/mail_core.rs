@@ -14,7 +14,6 @@ use anydb_mail_core::{
   Placement, RSA_PQ_SECRET_LEN, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN,
   V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret, decrypt_secret, dkim_aad,
   encrypt_secret, placement_for_size, raw_object_key, read_dns_records_for_owner,
-  schema_to_table_meta,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;

@@ -13,6 +13,7 @@ use anydb_spi_cache::{
 };
 use anydb_spi_type::ShardId;
 use hio_buf::AlignedBuf;
+use hio_test_support::block_on as drive;
 
 const TEST_BLOCK_BYTE: u32 = 4096;
 
@@ -30,16 +31,6 @@ fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Poll<F::Output> {
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
   fut.poll(&mut cx)
-}
-
-fn drive<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  for _ in 0..256 {
-    if let Poll::Ready(val) = poll_once(fut.as_mut()) {
-      return val;
-    }
-  }
-  panic!("future did not complete within poll budget");
 }
 
 struct GateState {

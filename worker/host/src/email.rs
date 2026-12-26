@@ -6,7 +6,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, schema_to_table_meta};
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelStaticTable, RelTxn};
 use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, TriggerCtx, sys_table_id};
@@ -17,35 +17,17 @@ use anydb_spi_worker::{
 };
 use anydb_store::KvRelEngine;
 use ihash::{HashMap, HashMapExt};
+use smtp_codec::split_mailbox_norm;
 
 const LOOP_DEPTH_ERROR_CODE: u16 = 1001;
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
 
 type SendCounter = HashMap<Box<str>, u32>;
 
-fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
-  let trimmed = raw
-    .trim()
-    .trim_start_matches('<')
-    .trim_end_matches('>')
-    .trim();
-  let Some((local, domain)) = trimmed.rsplit_once('@') else {
-    return Err(WorkerErr::EmailDenied(Box::from("invalid mailbox address")));
-  };
-  let local = local.trim().to_ascii_lowercase();
-  let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-  if local.is_empty() || domain.is_empty() {
-    return Err(WorkerErr::EmailDenied(Box::from(
-      "empty local part or domain",
-    )));
-  }
-  Ok((local, domain))
-}
-
 fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
   rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
   rel
 }
 
@@ -158,7 +140,8 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
         "email binding send limit is zero",
       )));
     }
-    let (_from_local, from_domain) = split_mailbox(&req.from)?;
+    let (_from_local, from_domain) = split_mailbox_norm(&req.from)
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("invalid mailbox address")))?;
     if !self.domain_allowed(spec, &from_domain) {
       return Err(WorkerErr::EmailDenied(Box::from(
         "sender domain not in binding allowlist",
@@ -272,7 +255,8 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
         "email account tenant mismatch",
       )));
     }
-    let (_local, domain) = split_mailbox(address)?;
+    let (_local, domain) = split_mailbox_norm(address)
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("invalid mailbox address")))?;
     if !self
       .binding_li
       .iter()

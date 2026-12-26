@@ -7,12 +7,12 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_rel_sys::{GLOBAL_NAME_SCHEMA, schema_to_table_meta as rel_schema_to_table_meta};
+use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
-  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowRange, ShardKey, TableMeta,
-  TableSchema, decode_static_row_with,
+  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowRange, ShardKey,
+  decode_static_row_with,
 };
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
@@ -29,22 +29,22 @@ const DEFAULT_DB_ID: DatabaseId = DatabaseId::new(1);
 const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
 const SCAN_BATCH_SIZE: usize = 256;
 
-/// Converts a static [`TableSchema`] into a mutable [`TableMeta`] descriptor.
-pub fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let mut meta = rel_schema_to_table_meta(schema);
-  meta.db_id = DEFAULT_DB_ID;
-  meta.schema_id = DEFAULT_SCHEMA_ID;
-  meta
-}
-
 /// Registers all static mail control-plane schemas plus `global_name` (252) on `rel`.
 pub fn register_mail_schemas<S: KvStore + Clone>(rel: &KvRelEngine<S>) {
   for schema in MAIL_SCHEMA_LI {
     rel.register_static_table(schema);
-    rel.register_table(schema_to_table_meta(schema));
+    rel.register_table(
+      schema
+        .to_table_meta()
+        .with_db_schema(DEFAULT_DB_ID, DEFAULT_SCHEMA_ID),
+    );
   }
   rel.register_static_table(&GLOBAL_NAME_SCHEMA);
-  rel.register_table(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
+  rel.register_table(
+    GLOBAL_NAME_SCHEMA
+      .to_table_meta()
+      .with_db_schema(DEFAULT_DB_ID, DEFAULT_SCHEMA_ID),
+  );
 }
 
 /// Per-core mail control plane over a `KvRelEngine` and object store.

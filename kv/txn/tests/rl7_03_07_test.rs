@@ -277,7 +277,7 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
         },
         PrepareItem {
           key: b"k_sec_2".to_vec(),
-          op: WriteOp::Put(b"v2".to_vec()),
+          op: WriteOp::Put(b"v2_longer".to_vec()),
           cond: WriteCond::None,
           txn_source: 0,
           conflict_ts: start_ts,
@@ -289,13 +289,19 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
   .await
   .unwrap();
 
-  // Stored intent value must be compact (40B fixed header + 2B val, zero duplicated primary_key).
-  let raw_intent = shard
+  // Short values <= 4B inline directly into the 40B fixed header; longer values omit primary_key.
+  let raw_short = shard
     .get(&encode_intent_key(b"k_sec_1"))
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(raw_intent.len(), 40 + 2);
+  assert_eq!(raw_short.len(), 40);
+  let raw_long = shard
+    .get(&encode_intent_key(b"k_sec_2"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(raw_long.len(), 40 + b"v2_longer".len());
 
   // `check_intent_for_read` and `scan_intents_page` still recover the full `primary_key` from `TxnRecord`.
   let read_ts = clock.now().unwrap();
@@ -324,7 +330,7 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
   );
   assert_eq!(
     store.get(b"k_sec_2", Some(commit_ts), None).await.unwrap(),
-    Some(b"v2".to_vec())
+    Some(b"v2_longer".to_vec())
   );
 
   drop(store);

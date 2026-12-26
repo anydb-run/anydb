@@ -83,7 +83,10 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
   assert_eq!(prefix_end(&[0xFF, 0xFF]), None);
   assert_eq!(prefix_end(b"abc\xff"), Some(b"abd".to_vec()));
   let (start, end) = table_range(i64::MAX);
-  assert_eq!(start, [vec![b't'], vec![0xFF; 8]].concat());
+  assert_eq!(
+    start,
+    [vec![b't'], i64::MAX.to_be_bytes().to_vec()].concat()
+  );
   assert_eq!(end, vec![b'u']);
   let (start, end) = table_range(4096);
   assert!(start < end);

@@ -1,4 +1,4 @@
-//! Whole-frame CRC32 trailer for persistent row v2 frames.
+//! Whole-frame CRC32 trailer for persistent compact row frames.
 
 use crc32fast::Hasher as Crc32;
 use zerocopy::{FromBytes, IntoBytes};
@@ -8,10 +8,6 @@ use crate::error::{Error, Result};
 
 /// Computes IEEE CRC32 over every byte of `frame` outside `frame[crc_pos..crc_pos + 4]`
 /// together with `aad` (`prefix_bytes | row_key | row_key_len_u32_le`).
-///
-/// Writers and readers share this helper so the authenticated byte spans and
-/// bound row identity can never drift apart. The nine-byte trailer format stays
-/// fixed across storage engines.
 #[inline]
 pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize, aad: RowKeyAad<'_>) -> Result<u32> {
   let (head, rest) = frame
@@ -28,14 +24,11 @@ pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize, aad: RowKeyAad<'_>) -> R
   Ok(hasher.finalize())
 }
 
-/// Writes the fixed nine-byte trailer at `trailer_pos` and populates its AAD-bound CRC32.
-///
-/// The caller must already have sized `frame` to `trailer_pos + CHECKSUM_TRAILER_LEN`
-/// and filled every preceding byte.
+/// Writes the fixed 13-byte trailer at `trailer_pos` and populates its AAD-bound CRC32.
 pub(super) fn write_checksum_trailer(
   frame: &mut [u8],
   trailer_pos: usize,
-  xmin: u32,
+  xmin: u64,
   aad: RowKeyAad<'_>,
 ) -> Result<()> {
   let frame_len = frame.len();
@@ -60,12 +53,12 @@ pub(super) fn write_checksum_trailer(
   Ok(())
 }
 
-/// Validates the fixed nine-byte trailer against `aad` and returns its `xmin` word.
+/// Validates the fixed 13-byte trailer against `aad` and returns its 64-bit `xmin`.
 pub(super) fn verify_checksum_trailer(
   frame: &[u8],
   trailer_pos: usize,
   aad: RowKeyAad<'_>,
-) -> Result<u32> {
+) -> Result<u64> {
   let trailer = frame.get(trailer_pos..).ok_or(Error::ChecksumLength(0))?;
   if trailer.len() != CHECKSUM_TRAILER_LEN {
     return Err(Error::ChecksumLength(trailer.len()));

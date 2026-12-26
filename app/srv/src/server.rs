@@ -1,6 +1,5 @@
 //! Per-core daemon assembly: engine listeners, admin endpoint and drain.
 
-pub(crate) use anydb_base::cold_pin as pinned;
 #[cfg(feature = "role-sql")]
 use anydb_net::Shutdown;
 #[cfg(feature = "role-sql")]
@@ -9,6 +8,7 @@ use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_core::PluginSet;
 use anydb_spi_proto::ServerModuleSet;
 use hio_chan::{MAsyncRx, mpmc};
+pub(crate) use hio_exec::cold_pin as pinned;
 
 use crate::{
   config::DaemonCfg,

@@ -8,8 +8,8 @@ use anydb_spi_rel::{
   encode_spi_row,
 };
 use anydb_spi_type::{
-  ColId, CompactI128, CompactU128, Datum, IndexId, InetAddr, OwnedArray, OwnedDatum, OwnedDecimal,
-  OwnedJsonb, SqlInterval, TableId, UuidBytes,
+  ColId, CompactI128, CompactU128, Datum, IndexId, InetAddr, OwnedDatum, OwnedDecimal, OwnedJsonb,
+  SqlInterval, TableId, UuidBytes,
 };
 
 use super::check;
@@ -211,6 +211,14 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
       ],
     ),
     (
+      "Vector",
+      vec![
+        OwnedDatum::Vector(Box::from([-1.0_f32, 0.0])),
+        OwnedDatum::Vector(Box::from([0.0_f32, 1.0])),
+        OwnedDatum::Vector(Box::from([1.0_f32, 2.0])),
+      ],
+    ),
+    (
       "Oid",
       vec![
         OwnedDatum::Oid(0),
@@ -250,25 +258,14 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
     (
       "Numeric",
       vec![
-        OwnedDatum::Numeric(OwnedDecimal::from(vec![0x00, 0x10])),
-        OwnedDatum::Numeric(OwnedDecimal::from(vec![0x01, 0x00])),
-        OwnedDatum::Numeric(OwnedDecimal::from(vec![0x01, 0x01])),
-      ],
-    ),
-    (
-      "Array",
-      vec![
-        OwnedDatum::Array(OwnedArray::from(vec![0x00, 0x01])),
-        OwnedDatum::Array(OwnedArray::from(vec![0x00, 0x02])),
-        OwnedDatum::Array(OwnedArray::from(vec![0x01, 0x00])),
-      ],
-    ),
-    (
-      "Vector",
-      vec![
-        OwnedDatum::Vector(Box::from([-1.0_f32, 0.0])),
-        OwnedDatum::Vector(Box::from([0.0_f32, 1.0])),
-        OwnedDatum::Vector(Box::from([1.0_f32, 2.0])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0x00])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![3, 1, 0x75, 0xFA])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![2, 1, 0x7E, 0xFA])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![1, 0, 0x80])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![2, 1, 0x81, 0x05])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![2, 0, 0x8A])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0xFE])),
+        OwnedDatum::Numeric(OwnedDecimal::from(vec![0xFF])),
       ],
     ),
   ]

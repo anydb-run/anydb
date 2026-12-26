@@ -6,7 +6,6 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_rel_sys::{
   OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey,
-  schema_to_table_meta,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_spi_rel::{RelKey, RelRow, RelStaticTable, RelTxn};
@@ -223,7 +222,7 @@ async fn if40_outbox_scan_reuses_scratch_across_tenants_varlen_and_corrupt_rows(
     );
   }
 
-  // Corrupt SROW payload in outbox rejects cleanly via TriggerErr::Codec.
+  // Corrupt compact row payload in outbox rejects cleanly via TriggerErr::Codec.
   let bad_entry = OutboxEntry {
     next_attempt_ms: 1000,
     event_id: 999_999,
@@ -236,12 +235,12 @@ async fn if40_outbox_scan_reuses_scratch_across_tenants_varlen_and_corrupt_rows(
     bad_entry.key().to_handle().as_slice(),
   );
   let mut wtxn = kv.begin(None).await.unwrap();
-  wtxn.put(bad_key, b"SROW\x00".to_vec()).unwrap();
+  wtxn.put(bad_key, vec![0xA0, 0x01]).unwrap();
   wtxn
     .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
-  // Corrupt SROW payload in outbox does not trip key-only next_due_ms, and is rejected on poll_ready.
+  // Corrupt compact row payload in outbox does not trip key-only next_due_ms, and is rejected on poll_ready.
   let bad_entry = OutboxEntry {
     next_attempt_ms: 1000,
     event_id: 999_999,
@@ -254,7 +253,7 @@ async fn if40_outbox_scan_reuses_scratch_across_tenants_varlen_and_corrupt_rows(
     bad_entry.key().to_handle().as_slice(),
   );
   let mut wtxn = kv.begin(None).await.unwrap();
-  wtxn.put(bad_key, b"SROW\x00".to_vec()).unwrap();
+  wtxn.put(bad_key, vec![0xA0, 0x01]).unwrap();
   wtxn
     .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
     .await
@@ -360,7 +359,7 @@ async fn rv18_04_outbox_caches_tenants_zero_payload_decode_and_hop_depth_code() 
 
   let rel = KvRelEngine::new(kv.clone());
   rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
   let rtxn = rel
     .begin(
       t1,

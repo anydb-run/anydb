@@ -15,7 +15,7 @@ use anydb_store::KvRelEngine;
 use v6pool::Prefix64;
 
 use crate::common::{
-  FakeLookup, TestDkimKeyRow, TestHostIpRow, TestMailDomainRow, block_on, hex_lower,
+  FakeLookup, TestDkimKeyRow, TestHostIpRow, TestMailDomainRow, block_on,
   register_test_mail_schemas,
 };
 
@@ -321,7 +321,7 @@ fn rl10_05_external_dns_lookups_hold_zero_active_kv_transactions() {
     let tenant_id = TenantId::new(2).expect("tenant");
     let domain_id = 101_u64;
     let verify_token = vec![0xAB_u8; 16];
-    let token_hex = hex_lower(&verify_token);
+    let token_hex = pg_bytea::encode_hex(&verify_token);
 
     let rsa = mail_auth_core::RsaKeyPair::generate().expect("rsa");
     let seed_rsa = rsa.to_pq_bytes().expect("pq");

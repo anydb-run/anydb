@@ -15,9 +15,7 @@ use crate::{
     decode_usage_detail_map, decode_usage_manifest, encode_usage_detail_map, encode_usage_manifest,
   },
   error::{Error, Result},
-  key::{
-    decode_rel_row, parse_usage_pub_manifest_key, schema_to_table_meta, usage_pub_manifest_key,
-  },
+  key::{decode_rel_row, parse_usage_pub_manifest_key, usage_pub_manifest_key},
   model::{
     AdminIdentity, DbReceipt, Page, UsageDetail, UsageDetailRow, UsageField, UsageManifest,
     UsageManifestRow, UsageReading,
@@ -83,7 +81,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   }
 
   fn build_pub_month_range(org_id: OrgId, month: u32) -> Result<PubMonthBounds> {
-    let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
+    let tbl = KvRelTable::new(USAGE_PUB_SCHEMA.to_table_meta());
     let shard = ShardKey::from_u64(org_id.get());
     let start_pk = UsagePubRowKey {
       tenant_id: org_id.get(),
@@ -265,7 +263,9 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
         }
         next_revision = prev_manifest.revision.saturating_add(1).max(1);
       }
-      prev_details = decode_usage_detail_map(&prev_row.detail)?;
+      if prev_manifest.usage.is_some() || !prev_row.detail.is_empty() {
+        prev_details = decode_usage_detail_map(&prev_row.detail)?;
+      }
     }
 
     for &(uid, usage) in &sorted_shares {
@@ -355,6 +355,12 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     };
     let pub_row: UsagePubRow = decode_rel_row(&raw)?;
     let manifest = decode_manifest(&pub_row.manifest, month)?;
+    if manifest.usage.is_none() {
+      if !pub_row.detail.is_empty() {
+        let _ = decode_usage_detail_map(&pub_row.detail)?;
+      }
+      return Ok(Some(UsageManifestDetail::Pending));
+    }
     let detail_li = decode_usage_detail_map(&pub_row.detail)?;
     let detail = detail_li
       .into_iter()
@@ -400,7 +406,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     let (base_start, end) = match (resolved_org, month) {
       (Some(org), Some(m)) => Self::build_pub_month_range(org, m)?,
       (Some(org), None) => {
-        let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
+        let tbl = KvRelTable::new(USAGE_PUB_SCHEMA.to_table_meta());
         let r = tbl
           .row_range(&ShardKey::from_u64(org.get()))
           .map_err(|_| Error::Corrupt)?;
@@ -505,7 +511,7 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     let (base_start, end) = match (resolved_org, month) {
       (Some(org), Some(m)) => Self::build_pub_month_range(org, m)?,
       (Some(org), None) => {
-        let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
+        let tbl = KvRelTable::new(USAGE_PUB_SCHEMA.to_table_meta());
         let r = tbl
           .row_range(&ShardKey::from_u64(org.get()))
           .map_err(|_| Error::Corrupt)?;
@@ -553,6 +559,12 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
         }
         let pub_row: UsagePubRow = decode_rel_row(&pair.val)?;
         let manifest = decode_manifest(&pub_row.manifest, m)?;
+        if manifest.usage.is_none() {
+          if !pub_row.detail.is_empty() {
+            let _ = decode_usage_detail_map(&pub_row.detail)?;
+          }
+          continue;
+        }
         let detail_li = decode_usage_detail_map(&pub_row.detail)?;
         let field = UsageField {
           engine,

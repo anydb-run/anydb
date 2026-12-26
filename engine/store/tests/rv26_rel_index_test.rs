@@ -187,7 +187,6 @@ fn table_meta() -> TableMeta {
     version: SchemaVer::new(1),
     handle: HandleLayout::IntPk(ColId::new(2)),
     shard_by: vec![ColId::new(1)],
-    colocation_group: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "tenant_id", SqlType::Uint8),
       ColumnMeta::new(ColId::new(2), "id", SqlType::Int8),

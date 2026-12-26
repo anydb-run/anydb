@@ -21,7 +21,7 @@ use crate::{
   datum::plugin_err,
   def::{PluginFuncDef, normalize_ext_name},
   name::{ExtName, NameFold},
-  scope::{BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta},
+  scope::{BuiltinCatalog, DbPluginState, ErasedPlugin, InstalledSnapshot, PluginDelta},
   sqlstate::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 
@@ -240,7 +240,7 @@ impl PluginRegistry {
   }
 
   /// Registers a shared compiled-in [`PgPlugin`] handle in the shared catalog.
-  pub fn register_builtin_rc(&mut self, plugin: Rc<RefCell<dyn PgPlugin>>) {
+  pub fn register_builtin_rc(&mut self, plugin: Rc<RefCell<dyn ErasedPlugin>>) {
     self.builtin.register(plugin);
   }
 

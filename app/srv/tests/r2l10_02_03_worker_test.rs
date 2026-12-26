@@ -157,9 +157,9 @@ mod sql_tests {
   use anydb_mock_kv::spi::MemKvStore;
   use anydb_mock_obj::MemObjStore;
   use anydb_pg_engine::{AnyDbConfig, EngineCtx};
-  use anydb_spi_type::TenantId;
+  use anydb_spi_type::{OwnedDatum, TenantId};
   use anydb_spi_worker::{
-    DbBindingSpec, FnPath, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost,
+    DbBindingSpec, FnPath, SqlHost, SqlStmt, SqlTx, WorkerBundle, WorkerErr, WorkerHost,
     WorkerQuota,
   };
   use anydb_srv::worker_host::ServerWorkerHost;
@@ -294,7 +294,7 @@ mod sql_tests {
         .query_all(&SqlStmt::new("SELECT count(*) FROM t"))
         .await
         .expect("count rows");
-      assert_eq!(cnt.row_li, vec![vec![SqlVal::I64(0)]]);
+      assert_eq!(cnt.row_li, vec![vec![OwnedDatum::Int8(0)]]);
     });
   }
 
@@ -311,13 +311,13 @@ mod sql_tests {
       assert_eq!(
         typed.row_li,
         vec![vec![
-          SqlVal::Text(Box::from("42")),
-          SqlVal::I64(42),
-          SqlVal::Text(Box::from("1.5")),
-          SqlVal::F64(1.5),
-          SqlVal::Bool(true),
-          SqlVal::Text(Box::from("00123")),
-          SqlVal::Null,
+          OwnedDatum::Text(Box::from("42")),
+          OwnedDatum::Int8(42),
+          OwnedDatum::Text(Box::from("1.5")),
+          OwnedDatum::Float8(1.5),
+          OwnedDatum::Bool(true),
+          OwnedDatum::Text(Box::from("00123")),
+          OwnedDatum::Null,
         ]]
       );
 
@@ -328,54 +328,55 @@ mod sql_tests {
       .expect("create kv_typed");
 
       let injection = "'; DROP TABLE kv_typed; -- $1";
-      let raw_blob = vec![0x00, 0x7f, 0xff, 0x10];
+      let raw_blob = Box::<[u8]>::from([0x00_u8, 0x7f, 0xff, 0x10]);
       let meta = rw
-        .exec(&SqlStmt::with_params(
-          "INSERT INTO kv_typed (id, body, ok, payload, score) VALUES ($1, $2, $3, $4, $5)",
-          vec![
-            SqlVal::I64(7),
-            SqlVal::Text(Box::from(injection)),
-            SqlVal::Bool(false),
-            SqlVal::Blob(raw_blob.clone()),
-            SqlVal::F64(3.25),
-          ],
-        ))
+        .exec(
+          &SqlStmt::new(
+            "INSERT INTO kv_typed (id, body, ok, payload, score) VALUES ($1, $2, $3, $4, $5)",
+          )
+          .with_param_li(vec![
+            OwnedDatum::Int8(7),
+            OwnedDatum::Text(Box::from(injection)),
+            OwnedDatum::Bool(false),
+            OwnedDatum::Bytea(raw_blob.clone()),
+            OwnedDatum::Float8(3.25),
+          ]),
+        )
         .await
         .expect("parameterized insert");
       assert_eq!(meta.changes, 1);
 
       let selected = rw
-        .query_all(&SqlStmt::with_params(
-          "SELECT id, body, ok, payload, score FROM kv_typed WHERE id = $1",
-          vec![SqlVal::I64(7)],
-        ))
+        .query_all(
+          &SqlStmt::new("SELECT id, body, ok, payload, score FROM kv_typed WHERE id = $1")
+            .with_param_li(vec![OwnedDatum::Int8(7)]),
+        )
         .await
         .expect("parameterized select");
       assert_eq!(
         selected.row_li,
         vec![vec![
-          SqlVal::I64(7),
-          SqlVal::Text(Box::from(injection)),
-          SqlVal::Bool(false),
-          SqlVal::Blob(raw_blob),
-          SqlVal::F64(3.25),
+          OwnedDatum::Int8(7),
+          OwnedDatum::Text(Box::from(injection)),
+          OwnedDatum::Bool(false),
+          OwnedDatum::Bytea(raw_blob),
+          OwnedDatum::Float8(3.25),
         ]]
       );
 
       let specials = rw
-        .query_all(&SqlStmt::with_params(
-          "SELECT $1::float8, $2::float8, $3::float8",
-          vec![
-            SqlVal::F64(f64::NAN),
-            SqlVal::F64(f64::INFINITY),
-            SqlVal::F64(f64::NEG_INFINITY),
-          ],
-        ))
+        .query_all(
+          &SqlStmt::new("SELECT $1::float8, $2::float8, $3::float8").with_param_li(vec![
+            OwnedDatum::Float8(f64::NAN),
+            OwnedDatum::Float8(f64::INFINITY),
+            OwnedDatum::Float8(f64::NEG_INFINITY),
+          ]),
+        )
         .await
         .expect("special f64 params");
-      assert!(matches!(specials.row_li[0][0], SqlVal::F64(v) if v.is_nan()));
-      assert_eq!(specials.row_li[0][1], SqlVal::F64(f64::INFINITY));
-      assert_eq!(specials.row_li[0][2], SqlVal::F64(f64::NEG_INFINITY));
+      assert!(matches!(specials.row_li[0][0], OwnedDatum::Float8(v) if v.is_nan()));
+      assert_eq!(specials.row_li[0][1], OwnedDatum::Float8(f64::INFINITY));
+      assert_eq!(specials.row_li[0][2], OwnedDatum::Float8(f64::NEG_INFINITY));
     });
   }
 }

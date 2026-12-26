@@ -1,11 +1,12 @@
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::CdcSource;
-use anydb_spi_tenant::{AuthReq, CapMask, Error as SpiError, MAX_TENANT_DEPTH, TenantAuthSpi};
-use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, MAX_TENANT_DEPTH, TenantErr};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs,
   TenantPlane, is_valid_route_slug, parse_tenant_route,
 };
+use hio_sync::AbortSource;
 
 use super::common::{block_on, drain_cdc, hub, session};
 
@@ -28,7 +29,7 @@ fn tenant_tree_depth_conflict_and_immutable_move() {
       .create_tenant(TenantId::ROOT, current, "too-deep", None)
       .await
       .expect_err("depth limit");
-    assert!(matches!(err, Error::Spi(SpiError::DepthExceeded)));
+    assert!(matches!(err, Error::Spi(TenantErr::DepthExceeded)));
 
     let first = plane
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "alpha", Some("slug-a"))
@@ -54,7 +55,10 @@ fn tenant_tree_depth_conflict_and_immutable_move() {
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "badsl", Some("Bad_Slug"))
       .await
       .expect_err("invalid route slug");
-    assert!(matches!(bad_slug, Error::Spi(SpiError::InvalidArgument(_))));
+    assert!(matches!(
+      bad_slug,
+      Error::Spi(TenantErr::InvalidArgument(_))
+    ));
     assert_eq!(parse_tenant_route("#42"), TenantId::new(42));
     assert!(parse_tenant_route("42").is_none());
     assert!(parse_tenant_route("#0").is_none());
@@ -77,7 +81,7 @@ fn tenant_tree_depth_conflict_and_immutable_move() {
       .create_tenant(TenantId::ROOT, quota_parent, "second", None)
       .await
       .expect_err("child quota exceeded");
-    assert!(matches!(over_quota, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(over_quota, Error::Spi(TenantErr::QuotaExceeded)));
     assert!(matches!(
       plane
         .set_suspended(TenantId::ROOT, TenantId::ROOT, true)
@@ -188,59 +192,60 @@ fn authentication_authorization_and_gate_policy() {
       )
       .await
       .expect("credential");
-    let req = AuthReq {
+    let abort = AbortSource::new();
+    let tok = abort.token();
+    let req = EngineLoginReq {
       engine_id: EngineId::PG,
-      tenant_hint: None,
-      route_slug: Some("acme"),
-      principal_name: "user",
-      credential_kind: 1,
-      credential: b"s3cr3t",
-      is_tls: true,
+      tenant_hint: Some("acme"),
       sni_host: None,
+      principal_name: "user",
+      database_name: "",
+      is_tls: true,
+      default_tenant: None,
     };
-    let user_session = plane
-      .authenticate(&req)
-      .await
-      .expect("auth")
-      .expect("session");
-    assert_eq!(user_session.tenant_id, child);
-    assert_eq!(user_session.principal_id.get(), principal.principal_id);
-    let bad = AuthReq {
-      credential: b"wrong",
-      ..req
-    };
-    assert!(plane.authenticate(&bad).await.expect("auth").is_none());
-    let plain = AuthReq {
+    let lookup = plane.resolve_auth(&req, None, &tok).await.expect("resolve");
+    assert_eq!(lookup.tenant.tenant_id, child.get());
+    assert_eq!(lookup.principal.principal_id, principal.principal_id);
+    assert!(lookup.cred_li.iter().any(|c| c.secret == b"s3cr3t"));
+    assert!(!lookup.cred_li.iter().any(|c| c.secret == b"wrong"));
+    let user_session = session(
+      child,
+      principal.principal_id,
+      EngineId::PG,
+      CapMask::from_raw(0b11),
+    );
+    let plain = EngineLoginReq {
       is_tls: false,
       ..req
     };
-    let plain_sess = plane
-      .authenticate(&plain)
+    let plain_lookup = plane
+      .resolve_auth(&plain, None, &tok)
       .await
-      .expect("auth")
-      .expect("plain session");
-    assert_eq!(plain_sess.tenant_id, child);
-    assert_eq!(plain_sess.principal_id.get(), principal.principal_id);
+      .expect("plain resolve");
+    assert_eq!(plain_lookup.tenant.tenant_id, child.get());
+    assert_eq!(plain_lookup.principal.principal_id, principal.principal_id);
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.require_tls = true)
       .await
       .expect("tls policy");
     assert_eq!(
-      plane.authenticate(&plain).await,
-      Err(SpiError::PermissionDenied)
+      plane.resolve_auth(&plain, None, &tok).await,
+      Err(TenantErr::PermissionDenied)
     );
-    let tls_sess = plane
-      .authenticate(&req)
+    let tls_lookup = plane
+      .resolve_auth(&req, None, &tok)
       .await
-      .expect("auth")
-      .expect("tls session");
-    assert_eq!(tls_sess.tenant_id, child);
-    assert_eq!(tls_sess.principal_id.get(), principal.principal_id);
+      .expect("tls resolve");
+    assert_eq!(tls_lookup.tenant.tenant_id, child.get());
+    assert_eq!(tls_lookup.principal.principal_id, principal.principal_id);
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.quota_exceeded = true)
       .await
       .expect("quota");
-    assert_eq!(plane.authenticate(&req).await, Err(SpiError::GateBlocked));
+    assert_eq!(
+      plane.resolve_auth(&req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
+    );
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| {
         meta.quota_exceeded = false;
@@ -249,7 +254,10 @@ fn authentication_authorization_and_gate_policy() {
       })
       .await
       .expect("mask");
-    assert_eq!(plane.authenticate(&req).await, Err(SpiError::GateBlocked));
+    assert_eq!(
+      plane.resolve_auth(&req, None, &tok).await,
+      Err(TenantErr::GateBlocked)
+    );
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| {
         meta.engine_mask = EngineMask::ALL.raw()
@@ -293,19 +301,37 @@ fn authentication_authorization_and_gate_policy() {
     let resource_id = anydb_spi_type::ResourceId::new(resource.resource_id).expect("rid");
     assert!(
       plane
-        .authorize(&reader_session, resource_id, CapMask::from_raw(0b01))
+        .authorize(
+          &reader_session,
+          resource_id,
+          CapMask::from_raw(0b01),
+          None,
+          &tok
+        )
         .await
         .expect("authorize")
     );
     assert!(
       !plane
-        .authorize(&grant_only_session, resource_id, CapMask::from_raw(0b01))
+        .authorize(
+          &grant_only_session,
+          resource_id,
+          CapMask::from_raw(0b01),
+          None,
+          &tok
+        )
         .await
         .expect("single-sided grant without session cap must be denied")
     );
     assert!(
       !plane
-        .authorize(&reader_session, resource_id, CapMask::from_raw(0b10))
+        .authorize(
+          &reader_session,
+          resource_id,
+          CapMask::from_raw(0b10),
+          None,
+          &tok
+        )
         .await
         .expect("authorize")
     );
@@ -317,12 +343,24 @@ fn authentication_authorization_and_gate_policy() {
     let sibling_session = session(sibling, 1, EngineId::S3, CapMask::ALL);
     assert!(
       !plane
-        .authorize(&sibling_session, resource_id, CapMask::from_raw(0b01))
+        .authorize(
+          &sibling_session,
+          resource_id,
+          CapMask::from_raw(0b01),
+          None,
+          &tok
+        )
         .await
         .expect("authorize")
     );
-    let lease = plane.acquire_lease(&user_session).await.expect("lease");
-    plane.release_lease(lease).await.expect("release");
+    let mut lease_lookup = tls_lookup;
+    lease_lookup.principal.principal_id =
+      PrincipalId::new(principal.principal_id).expect("pid").get();
+    let lease = plane
+      .acquire_conn_lease(&lease_lookup, None, &tok)
+      .await
+      .expect("lease");
+    plane.release_conn_lease(lease).await.expect("release");
     let root_admin = session(TenantId::ROOT, 1, EngineId::PG, CapMask::ALL);
     let admin_one = plane
       .create_principal(
@@ -470,7 +508,7 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
       .expect_err("required password");
     assert!(matches!(
       no_password,
-      Error::Spi(SpiError::InvalidCredential)
+      Error::Spi(TenantErr::InvalidCredential)
     ));
     let unknown = plane
       .provision_resource(
@@ -486,7 +524,10 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
       )
       .await
       .expect_err("unregistered engine");
-    assert!(matches!(unknown, Error::Spi(SpiError::EngineNotRegistered)));
+    assert!(matches!(
+      unknown,
+      Error::Spi(TenantErr::EngineNotRegistered)
+    ));
     let old_incarnation = bucket_a.incarnation;
     let retired = plane
       .retire_resource(&hub, &session_a, bucket_a.resource_id, false)
@@ -534,7 +575,10 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
       )
       .await
       .expect_err("resource quota exceeded");
-    assert!(matches!(over_resource, Error::Spi(SpiError::QuotaExceeded)));
+    assert!(matches!(
+      over_resource,
+      Error::Spi(TenantErr::QuotaExceeded)
+    ));
   });
 }
 

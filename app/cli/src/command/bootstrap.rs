@@ -4,7 +4,7 @@
 #[cfg(unix)]
 use core::time::Duration;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::{
   fs::{FileTypeExt, MetadataExt},
@@ -15,11 +15,13 @@ use std::{fs, io::Write, path::Path};
 use anydb_spi_type::EngineMask;
 use clap_args::clap::ArgMatches;
 
-#[cfg(unix)]
-use super::admin_uds_proto::MAX_UDS_FRAME_BYTE;
 pub use super::admin_uds_proto::{
   AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, DEFAULT_ADMIN_SOCKET,
   recover_signing_message, sign_recover_request, verify_recover_signature,
+};
+#[cfg(unix)]
+use super::admin_uds_proto::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
 };
 use super::{admin_uds_proto::clean_node_private_key, write_set};
 use crate::{
@@ -87,19 +89,23 @@ fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
 const UDS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(unix)]
-fn read_uds_frame<R: BufRead>(reader: &mut R) -> Result<String> {
-  let mut line = String::new();
-  let limit = u64::try_from(MAX_UDS_FRAME_BYTE.saturating_add(1)).unwrap_or(u64::MAX);
-  let read_cnt = reader.by_ref().take(limit).read_line(&mut line)?;
-  if read_cnt == 0 {
-    return Err(Error::Closed);
+fn read_uds_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+  let mut hdr = [0u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  if let Err(err) = reader.read_exact(&mut hdr) {
+    if err.kind() == ErrorKind::UnexpectedEof {
+      return Err(Error::Closed);
+    }
+    return Err(Error::Io(err));
   }
-  if line.len() > MAX_UDS_FRAME_BYTE {
-    return Err(Error::Invalid(format!(
-      "admin uds frame exceeded maximum length of {MAX_UDS_FRAME_BYTE} bytes"
-    )));
+  let len = decode_uds_frame_len(hdr).map_err(|err| Error::Invalid(err.to_string()))?;
+  let mut payload = vec![0u8; len];
+  if let Err(err) = reader.read_exact(&mut payload) {
+    if err.kind() == ErrorKind::UnexpectedEof {
+      return Err(Error::Closed);
+    }
+    return Err(Error::Io(err));
   }
-  Ok(line)
+  Ok(payload)
 }
 
 #[cfg(unix)]
@@ -108,29 +114,20 @@ fn exchange_uds(
   build_req: impl FnOnce(AdminUdsChallenge) -> Result<AdminUdsRequest>,
 ) -> Result<AdminUdsResponse> {
   check_admin_socket_mode(socket_path)?;
-  let stream = UnixStream::connect(socket_path)?;
+  let mut stream = UnixStream::connect(socket_path)?;
   stream.set_read_timeout(Some(UDS_IO_TIMEOUT))?;
   stream.set_write_timeout(Some(UDS_IO_TIMEOUT))?;
-  let reader_stream = stream.try_clone()?;
-  let mut reader = BufReader::new(reader_stream);
-  let mut writer = stream;
 
-  let challenge_line = read_uds_frame(&mut reader)?;
-  let challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
+  let challenge_buf = read_uds_frame(&mut stream)?;
+  let challenge: AdminUdsChallenge =
+    decode_uds_payload(&challenge_buf).map_err(|err| Error::Invalid(err.to_string()))?;
   let req = build_req(challenge)?;
-  let mut payload = sonic_rs::to_string(&req)?;
-  payload.push('\n');
-  if payload.len() > MAX_UDS_FRAME_BYTE {
-    return Err(Error::Invalid(format!(
-      "admin uds request exceeded maximum length of {MAX_UDS_FRAME_BYTE} bytes"
-    )));
-  }
-  writer.write_all(payload.as_bytes())?;
-  writer.flush()?;
+  let frame = encode_uds_frame(&req).map_err(|err| Error::Invalid(err.to_string()))?;
+  stream.write_all(&frame)?;
+  stream.flush()?;
 
-  let resp_line = read_uds_frame(&mut reader)?;
-  let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim())?;
-  Ok(resp)
+  let resp_buf = read_uds_frame(&mut stream)?;
+  decode_uds_payload(&resp_buf).map_err(|err| Error::Invalid(err.to_string()))
 }
 
 #[cfg(not(unix))]
@@ -220,19 +217,19 @@ pub fn run_recover_root<W: Write>(
   // Enforce strict key permissions and non-empty key before opening the socket.
   let node_key = load_node_private_key(Path::new(key_path))?;
   let resp = exchange_uds(Path::new(socket_path), |challenge| {
-    let signature_hex = sign_recover_request(
+    let signature = sign_recover_request(
       &node_key,
-      &challenge.nonce_hex,
+      &challenge.nonce,
       challenge.ts_ms,
       &admin_user,
       &new_password,
     )?;
     Ok(AdminUdsRequest::RecoverRoot {
-      nonce_hex: challenge.nonce_hex,
+      nonce: challenge.nonce,
       ts_ms: challenge.ts_ms,
       admin_user,
       new_password,
-      signature_hex,
+      signature,
     })
   })?;
   write_uds_outcome("recover-root", resp, cfg, out)

@@ -2,15 +2,16 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
+use hio_exec::join_wave;
 use icode::{Decode, Encode};
 
 use crate::{
   catalog::{finish_frame, make_chunk_shard_key, verify_frame},
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  hedged::{CONCURRENT_BATCH_MAX, join_boxed_concurrent},
+  hedged::CONCURRENT_BATCH_MAX,
 };
 
 pub(crate) const OBJ_GC_PREFIX: &str = "sys/pool/gc/";
@@ -183,7 +184,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
         if intent.chunk_cnt == 0 {
           let _ = meta
-            .delete_if_version(&meta_item.key, obj.meta.version)
+            .delete(&meta_item.key, DeleteCond::if_version(obj.meta.version))
             .await?;
           stats.reclaimed_intents += 1;
           continue;
@@ -235,29 +236,28 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           }
         }
 
-        for wave in delete_jobs.chunks(CONCURRENT_BATCH_MAX) {
-          let results = join_boxed_concurrent(
-            wave
-              .iter()
-              .map(|(drv, shard_key)| async move { drv.delete(shard_key).await }),
-          )
-          .await;
-          for res in results {
-            match res {
-              Ok(removed) => {
-                if removed {
-                  stats.deleted_shards += 1;
-                }
+        let results = join_wave(
+          delete_jobs
+            .iter()
+            .map(|(drv, shard_key)| async move { drv.delete(shard_key, DeleteCond::any()).await }),
+          CONCURRENT_BATCH_MAX,
+        )
+        .await;
+        for res in results {
+          match res {
+            Ok(removed) => {
+              if removed {
+                stats.deleted_shards += 1;
               }
-              Err(ObjErr::NotFound) => {}
-              Err(_) => all_ok = false,
             }
+            Err(ObjErr::NotFound) => {}
+            Err(_) => all_ok = false,
           }
         }
 
         if all_ok {
           let _ = meta
-            .delete_if_version(&meta_item.key, obj.meta.version)
+            .delete(&meta_item.key, DeleteCond::if_version(obj.meta.version))
             .await?;
           stats.reclaimed_intents += 1;
         } else {

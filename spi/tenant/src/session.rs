@@ -1,10 +1,10 @@
 //! Authentication sessions, protocol-neutral credentials and linear leases.
 
-use core::{fmt, future::Future};
+use core::fmt;
 
-use anydb_spi_type::{EngineId, PrincipalId, ResourceId, TenantId};
+use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 
-use crate::{CapMask, Result, TenantGate, TriggerCtx};
+use crate::{CapMask, TriggerCtx};
 
 /// Credential policy advertised by one engine adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,30 +63,9 @@ pub struct AuthSession {
   pub is_system: bool,
 }
 
-/// Login request passed to [`TenantAuthSpi::authenticate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthReq<'a> {
-  /// Engine receiving the login.
-  pub engine_id: EngineId,
-  /// Optional explicit tenant hint.
-  pub tenant_hint: Option<TenantId>,
-  /// Optional route slug used for global entry lookup.
-  pub route_slug: Option<&'a str>,
-  /// Principal name.
-  pub principal_name: &'a str,
-  /// Protocol credential kind tag.
-  pub credential_kind: u8,
-  /// Raw protocol credential bytes.
-  pub credential: &'a [u8],
-  /// Whether the transport is TLS protected.
-  pub is_tls: bool,
-  /// Optional TLS SNI host.
-  pub sni_host: Option<&'a str>,
-}
-
 /// Linear connection lease token.
 #[derive(Debug, PartialEq, Eq)]
-#[must_use = "release the lease with TenantAuthSpi::release_lease"]
+#[must_use = "release the lease with EngineAuthSpi::release_conn_lease"]
 pub struct ConnLease {
   tenant_id: TenantId,
   principal_id: PrincipalId,
@@ -134,27 +113,4 @@ impl ConnLease {
   pub const fn lease_id(&self) -> u64 {
     self.lease_id
   }
-}
-
-/// Per-core `!Send` tenant authentication and authorization contract.
-pub trait TenantAuthSpi {
-  /// Synchronous gate fast path with zero IO.
-  fn check_gate(&self, tenant_id: TenantId) -> TenantGate;
-
-  /// Authenticates one protocol credential against a principal.
-  fn authenticate(&self, req: &AuthReq<'_>) -> impl Future<Output = Result<Option<AuthSession>>>;
-
-  /// Checks whether `session` may perform `cap` on `resource_id`.
-  fn authorize(
-    &self,
-    session: &AuthSession,
-    resource_id: ResourceId,
-    cap: CapMask,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Acquires a connection lease for an authenticated session.
-  fn acquire_lease(&self, session: &AuthSession) -> impl Future<Output = Result<ConnLease>>;
-
-  /// Releases a previously acquired linear lease.
-  fn release_lease(&self, lease: ConnLease) -> impl Future<Output = Result<()>>;
 }

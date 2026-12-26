@@ -7,7 +7,6 @@ use anydb_base::{
   SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind, kv_err_to_base,
 };
 use anydb_spi_kv::KvErr;
-use anydb_spi_sql::SqlErr;
 use anydb_spi_type::{EngineId, TypeErr};
 use hio_mesh::MeshError;
 use thiserror::Error;
@@ -21,9 +20,9 @@ pub enum Error {
   /// Shared base-layer failure returned by a replication sink.
   #[error(transparent)]
   Base(#[from] BaseError),
-  /// Shared SQL SPI failure returned by a replication sink.
-  #[error(transparent)]
-  Sql(#[from] SqlErr),
+  /// Outbound replication sink encoding or acknowledgement failure.
+  #[error("replication error: {0}")]
+  ReplFail(Box<str>),
   /// Shared core type or keyspace range validation failure.
   #[error(transparent)]
   Type(#[from] TypeErr),
@@ -153,10 +152,7 @@ impl Error {
       Self::Kv(err) => err.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Type(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::Sql(err) => match err {
-        SqlErr::InvalidReplicaTag(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-        _ => SQLSTATE_INTERNAL_ERROR,
-      },
+      Self::ReplFail(_) => SQLSTATE_INTERNAL_ERROR,
       Self::Mesh(_) => SQLSTATE_IO_ERROR,
       Self::ResolvedTsRegressed { .. } | Self::SafePointMismatch => SQLSTATE_INTERNAL_ERROR,
       Self::Aborted => SQLSTATE_QUERY_CANCELED,
@@ -191,7 +187,7 @@ impl Error {
           | io::ErrorKind::ConnectionAborted
           | io::ErrorKind::BrokenPipe
       ),
-      Self::Base(_) | Self::Sql(_) | Self::Type(_) => false,
+      Self::Base(_) | Self::ReplFail(_) | Self::Type(_) => false,
       Self::Mesh(MeshError::QueueFull { .. }) => true,
       Self::Mesh(_)
       | Self::ResolvedTsRegressed { .. }
@@ -237,7 +233,7 @@ impl From<Error> for BaseError {
         TypeErr::Unsupported(msg) => Self::Unsupported(msg),
         _ => Self::Codec("cdc keyspace type failure"),
       },
-      Error::Sql(_) => Self::Sql("cdc replication sink failed"),
+      Error::ReplFail(_) => Self::Sql("cdc replication sink failed"),
       Error::Mesh(inner) => Self::Io(io::Error::from(inner)),
       Error::ResolvedTsRegressed { .. } => Self::Internal("cdc resolved timestamp regressed"),
       Error::Aborted => Self::Canceled,

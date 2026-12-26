@@ -204,8 +204,8 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         Err(err) => return Err(err),
       }
     }
-    Err(ObjErr::Backend(
-      "wal prepared slot clear retry exhausted".into(),
+    Err(ObjErr::UnresolvedPrepare(
+      "wal prepared slot clear retry exhausted",
     ))
   }
 
@@ -217,7 +217,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   ) -> ObjResult<ProbeOutcome> {
     let (quorum, online) = self.snapshot_online();
     if online.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
     }
     let total_replicas = self.replica_cnt();
     let mut ok_cnt = 0_usize;
@@ -301,19 +301,19 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
 
     if !saw_commit && total_replicas.saturating_sub(without_prep) >= quorum {
       if matches!(outcome, RaceBudgetOutcome::TimedOut) {
-        return Err(ObjErr::Backend(
-          "wal unresolved prepare pending timeout".into(),
+        return Err(ObjErr::UnresolvedPrepare(
+          "wal unresolved prepare pending timeout",
         ));
       }
       if err_cnt > 0 {
-        return Err(ObjErr::Backend(
-          "wal unresolved prepare pending error".into(),
+        return Err(ObjErr::UnresolvedPrepare(
+          "wal unresolved prepare pending error",
         ));
       }
     }
 
     if ok_cnt < quorum {
-      return Err(ObjErr::Backend("wal quorum read failed".into()));
+      return Err(ObjErr::QuorumUnavailable("wal quorum read failed"));
     }
 
     for peer in snap_li {

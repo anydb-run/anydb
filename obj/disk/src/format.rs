@@ -2,7 +2,6 @@
 
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjResult, StreamClass};
 use crc32c_simd::crc32c;
-use tier_codec::{CodecKind as TierCodecKind, TierProfile};
 
 use crate::seg_proto::{
   BITROT_BLOCK_BYTES, FRAME_FLAG_BLOCK_CRC32C, FRAME_FLAG_HIGH_ENTROPY, FrameHeader, FrameMeta,
@@ -65,31 +64,7 @@ pub(crate) fn prepare_frame_write(
   })
 }
 
-pub(crate) fn tier_profile_for_codec(codec: CodecKind) -> TierProfile {
-  match codec {
-    CodecKind::Raw | CodecKind::Lz4Fast => TierProfile::Hot,
-    CodecKind::MzstdFrame => TierProfile::Warm,
-    CodecKind::MzstdSolidSubBlock => TierProfile::Cold,
-  }
-}
-
-pub(crate) fn to_tier_codec(codec: CodecKind) -> TierCodecKind {
-  match codec {
-    CodecKind::Raw => TierCodecKind::Raw,
-    CodecKind::Lz4Fast => TierCodecKind::Lz4Fast,
-    CodecKind::MzstdFrame => TierCodecKind::MzstdFrame,
-    CodecKind::MzstdSolidSubBlock => TierCodecKind::MzstdSolidSubBlock,
-  }
-}
-
-pub(crate) fn from_tier_codec(codec: TierCodecKind) -> CodecKind {
-  match codec {
-    TierCodecKind::Raw => CodecKind::Raw,
-    TierCodecKind::Lz4Fast => CodecKind::Lz4Fast,
-    TierCodecKind::MzstdFrame => CodecKind::MzstdFrame,
-    TierCodecKind::MzstdSolidSubBlock => CodecKind::MzstdSolidSubBlock,
-  }
-}
+anydb_spi_obj::define_tier_codec_map!(tier_codec::CodecKind, tier_codec::TierProfile);
 
 /// Builds per-128 KiB 4-byte LE CRC32C trailer when a raw payload exceeds one block.
 pub(crate) fn build_raw_bitrot_trailer(data: &[u8]) -> Vec<u8> {

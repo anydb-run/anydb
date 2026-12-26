@@ -790,4 +790,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     st.cluster_gen = next_gen;
     Ok(next_gen)
   }
+
+  /// Returns the number of active entries currently retained in the per-key lock table.
+  pub fn key_lock_table_len(&self) -> usize {
+    self.state.borrow().key_locks.len()
+  }
 }

@@ -330,7 +330,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if let Some(slug) = route_slug
       && !is_valid_route_slug(slug)
     {
-      return Err(Error::Spi(anydb_spi_tenant::Error::InvalidArgument(
+      return Err(Error::Spi(anydb_spi_tenant::TenantErr::InvalidArgument(
         "invalid tenant route slug",
       )));
     }
@@ -340,7 +340,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(Error::PermissionDenied);
     }
     if cached_parent.ancestor_path()?.depth() >= MAX_TENANT_DEPTH {
-      return Err(Error::Spi(anydb_spi_tenant::Error::DepthExceeded));
+      return Err(Error::Spi(anydb_spi_tenant::TenantErr::DepthExceeded));
     }
 
     let child_raw = self.alloc_global_u8(ALLOC_TENANT).await?;
@@ -369,14 +369,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let parent_path = parent.ancestor_path()?;
     if parent_path.depth() >= MAX_TENANT_DEPTH {
       txn.rollback().await?;
-      return Err(Error::Spi(anydb_spi_tenant::Error::DepthExceeded));
+      return Err(Error::Spi(anydb_spi_tenant::TenantErr::DepthExceeded));
     }
     let qkey = child_quota_key(parent_id);
     let raw_used = txn.get(&qkey, None).await?;
     let used = decode_quota_cnt(raw_used.as_deref())?;
     if parent.child_limit > 0 && used >= u64::from(parent.child_limit) {
       txn.rollback().await?;
-      return Err(Error::Spi(anydb_spi_tenant::Error::QuotaExceeded));
+      return Err(Error::Spi(anydb_spi_tenant::TenantErr::QuotaExceeded));
     }
     let next_used = used.saturating_add(1).to_be_bytes().to_vec();
     let qcond = if raw_used.is_some() {

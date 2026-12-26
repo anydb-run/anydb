@@ -20,4 +20,4 @@ pub use cluster::{CoreClusterRuntime, pid_node_field, unique_node_id};
 pub use gc::{advance_gc, advance_gc_routed};
 pub use keyspace::{CoreKeyspaceSet, slot_li};
 pub use resource_group::validate_resource_groups;
-pub use safepoint::{SafePointRegistration, delete_gc_barrier, set_gc_barrier};
+pub use safepoint::{KvSafePointPlane, KvSafePointRegistration};

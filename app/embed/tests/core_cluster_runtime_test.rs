@@ -12,19 +12,18 @@ use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
   table_id_of, table_prefix_with,
 };
-use anydb_cdc::{CdcChange, InvalidationKey, OwnedMutation};
+use anydb_cdc::{CdcChange, CdcOrigin, InvalidationKey, OwnedMutation};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   Error as RuntimeError,
   config::AnyDbConfig,
-  runtime::{BackgroundCdcFeed, CoreClusterRuntime, SafePointRegistration, advance_gc},
+  runtime::{BackgroundCdcFeed, CoreClusterRuntime, KvSafePointRegistration, advance_gc},
 };
 use anydb_runtime_mock::{
   MockCdcFeed, mock_cluster_runtime, mock_cluster_runtime_with, mock_keyspace_set,
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
-use anydb_spi_sql::CdcOrigin;
 use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -296,19 +295,31 @@ fn safe_point_register_update_and_unregister() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let runtime = poller_runtime(&cluster, &EngineId::CORE)?;
+    let budget = TimeoutBudget::empty();
     let keyspace_id = runtime.keyspace().sys_codec().id().get();
-    let registration: SafePointRegistration =
-      runtime.register_safe_point(KeyspaceSlot::Sys, 1, 1, Tso::new(100), 60)?;
+    let registration: KvSafePointRegistration<ScopedMemKvStore> = runtime
+      .register_kv_barrier(KeyspaceSlot::Sys, (1, 1), Tso::new(100), 60, budget)
+      .await?;
     assert_eq!(
       registration.service_id(),
       format!("anydb_ks{keyspace_id}_sys_node_1_slot_1")
     );
     assert_eq!(registration.keyspace_id(), keyspace_id);
-    assert_eq!(registration.update(Tso::new(200), 60)?, Tso::new(200));
-    assert_eq!(registration.unregister()?, Tso::ZERO);
+    assert_eq!(
+      registration.update(Tso::new(200), 60, budget).await?,
+      Tso::new(200)
+    );
+    assert!(registration.unregister(budget).await?.is_none());
     // The same runtime also protects an engine plane under its own keyspace.
-    let engine_registration =
-      runtime.register_safe_point(KeyspaceSlot::Engine(EngineId::PG), 5, 2, Tso::new(100), 60)?;
+    let engine_registration = runtime
+      .register_kv_barrier(
+        KeyspaceSlot::Engine(EngineId::PG),
+        (5, 2),
+        Tso::new(100),
+        60,
+        budget,
+      )
+      .await?;
     let engine_keyspace_id = runtime
       .keyspace()
       .engine_codec(EngineId::PG)
@@ -318,25 +329,26 @@ fn safe_point_register_update_and_unregister() -> TestResult {
     assert!(engine_registration.service_id().contains("_pg_"));
     assert_eq!(engine_registration.keyspace_id(), engine_keyspace_id);
     assert_ne!(engine_keyspace_id, keyspace_id);
-    assert_eq!(
-      engine_registration.unregister()?,
-      Tso::ZERO,
+    assert!(
+      engine_registration.unregister(budget).await?.is_none(),
       "removing one barrier must leave no floor on an otherwise idle keyspace"
     );
     // A slot this runtime did not resolve owns no keyspace to protect.
     let restricted_cluster = MockKvCluster::new();
     let restricted = poller_runtime(&restricted_cluster, &[EngineId::PG])?;
-    match restricted.register_safe_point(
-      KeyspaceSlot::Engine(EngineId::VALKEY),
-      1,
-      1,
-      Tso::new(100),
-      60,
-    ) {
-      Err(RuntimeError::Config(msg)) if msg.contains("safe-point slot names no owned keyspace") => {
-      }
-      Err(other) => panic!("unexpected runtime error: {other:?}"),
-      Ok(_) => panic!("unowned safe-point slot must be rejected"),
+    match restricted
+      .register_kv_barrier(
+        KeyspaceSlot::Engine(EngineId::VALKEY),
+        (1, 1),
+        Tso::new(100),
+        60,
+        budget,
+      )
+      .await
+    {
+      Err(RuntimeError::Config(msg)) if msg.contains("slot names no resolved engine") => {}
+      Err(other) => return Err(format!("unexpected runtime error: {other:?}").into()),
+      Ok(_) => return Err("unowned safe-point slot must be rejected".into()),
     }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -396,10 +408,11 @@ fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
       budget,
       abort: &token,
     };
+    let kv_plane = runtime.kv_safe_point(KeyspaceSlot::Sys)?;
     let result = advance_gc(
       &RefCell::new(GcQueue::new()),
       runtime.keyspace().sys_codec(),
-      runtime.safe_point().as_ref(),
+      &kv_plane,
       runtime.keyspace().sys(),
       run,
     )

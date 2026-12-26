@@ -13,8 +13,8 @@ use anydb_spi_proto::{EventTxnSink, ProtoResult};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
-  EngineLink, Error as SpiError, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq,
-  TriggerCtx, sys_table_id,
+  EngineLink, ProvisionReq, ProvisionRes, RetireReq, TenantErr, TenantResult, TriggerCtx,
+  sys_table_id,
 };
 use anydb_spi_type::{EngineId, PrincipalId, RowCodec, RowScratch, TenantId};
 
@@ -40,7 +40,7 @@ impl EngineAdapterSpi for PgAdapter {
     CredentialMode::Required
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if !name.is_empty()
       && name
         .bytes()
@@ -48,29 +48,29 @@ impl EngineAdapterSpi for PgAdapter {
     {
       Ok(())
     } else {
-      Err(SpiError::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     }
   }
 
-  fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(SpiError::InvalidConfig("empty pg config".into()));
+      return Err(TenantErr::InvalidConfig("empty pg config".into()));
     }
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: req.resource_id,
       incarnation: req.incarnation,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }
@@ -86,7 +86,7 @@ impl EngineAdapterSpi for S3Adapter {
     CredentialMode::Optional
   }
 
-  fn validate_resource_name(name: &str) -> SpiResult<()> {
+  fn validate_resource_name(name: &str) -> TenantResult<()> {
     if !name.is_empty()
       && name
         .bytes()
@@ -94,31 +94,31 @@ impl EngineAdapterSpi for S3Adapter {
     {
       Ok(())
     } else {
-      Err(SpiError::InvalidResourceName(name.into()))
+      Err(TenantErr::InvalidResourceName(name.into()))
     }
   }
 
-  fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(SpiError::InvalidConfig("empty s3 config".into()));
+      return Err(TenantErr::InvalidConfig("empty s3 config".into()));
     }
     Ok(bytes.to_vec())
   }
 
-  fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
     let mut out = b"s3:".to_vec();
     out.extend_from_slice(bytes);
     Ok(CredentialPayload::new(kind, out))
   }
 
-  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
     Ok(ProvisionRes {
       resource_id: req.resource_id,
       incarnation: req.incarnation,
     })
   }
 
-  async fn retire(&self, _req: &RetireReq) -> SpiResult<()> {
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
     Ok(())
   }
 }

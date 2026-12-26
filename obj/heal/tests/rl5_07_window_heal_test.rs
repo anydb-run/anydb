@@ -9,8 +9,8 @@ use std::{cell::Cell, rc::Rc};
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealDeduplicator, WindowHealCfg, WindowHealReq};
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use common::SpyMemStore;
@@ -70,12 +70,8 @@ impl ObjStore for DynamicCorruptDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -131,7 +127,7 @@ async fn rl5_07_dynamic_mid_rebuild_corruption_never_marks_dedup_and_recovers() 
       .await
       .unwrap();
   }
-  drives[0].delete(&keys[0]).await.unwrap();
+  drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
 
   let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
   let mut dedup = HealDeduplicator::new(16);
@@ -186,7 +182,10 @@ async fn rl5_07_dynamic_mid_rebuild_corruption_never_marks_dedup_and_recovers() 
       .await
       .unwrap();
   }
-  drives_full[0].delete(&keys[0]).await.unwrap();
+  drives_full[0]
+    .delete(&keys[0], DeleteCond::any())
+    .await
+    .unwrap();
   let wcfg_ample = WindowHealCfg {
     stripe_window_byte: 2048,
     max_inflight: 2,
@@ -234,7 +233,7 @@ async fn rl5_07_oversized_object_twice_budget_heals_across_bounded_passes() {
       .await
       .unwrap();
   }
-  drives[2].delete(&keys[2]).await.unwrap();
+  drives[2].delete(&keys[2], DeleteCond::any()).await.unwrap();
   drives[2].put_bytes.set(0);
 
   let healer = BitrotHealer::new(codec, HealCfg::default());

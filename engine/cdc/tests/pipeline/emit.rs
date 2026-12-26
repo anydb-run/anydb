@@ -3,9 +3,11 @@
 use std::{cell::Cell, error};
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcChange, CdcChangeBatch, CdcPipeline, Error, PipelineCfg, hlc_to_tso};
+use anydb_cdc::{
+  CdcChange, CdcChangeBatch, CdcPipeline, Error, LogicalBatch, LogicalMutation, MutationChange,
+  PipelineCfg, ReplSinkSpi, Result as CdcResult, hlc_to_tso,
+};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr, KvStore, KvTxn};
-use anydb_spi_sql::{LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SqlResult};
 use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId, KeyspaceSlot};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -58,11 +60,11 @@ impl ReplSinkSpi for BorrowSink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     _batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     Ok(Some(self.data.as_slice()))
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> CdcResult<()> {
     Ok(())
   }
 }
@@ -78,11 +80,11 @@ impl ReplSinkSpi for MariaSink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     _batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> CdcResult<()> {
     Ok(())
   }
 }
@@ -100,11 +102,11 @@ impl ReplSinkSpi for AckSink {
   async fn encode_batch<'a, 'b>(
     &'a mut self,
     _batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Self::Frame<'a>>> {
+  ) -> CdcResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> CdcResult<()> {
     self.confirmed = Some(hlc_to_tso(confirmed_ts.get()).unwrap());
     Ok(())
   }

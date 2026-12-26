@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::{fs, thread::Builder as ThreadBuilder};
 
 use anydb_obj_server::PeerObjClient;
-use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_srv::server::run_generic_topology_until_unpinned;
 use hio::PlatDriver;
 use hio_chan::mpmc;
@@ -189,7 +189,10 @@ fn if195_primary_drive0_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
           "node A drive 0 must hold {pfx} keys before wipe"
         );
         for m in page.item_li {
-          let _ = drive0_a.delete(&m.key).await.expect("delete d0 key");
+          let _ = drive0_a
+            .delete(&m.key, DeleteCond::any())
+            .await
+            .expect("delete d0 key");
         }
       }
 
@@ -251,7 +254,12 @@ fn if195_primary_drive0_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
 
       // Delete one key via C, confirm gone on B.
       let del_key = records.pop().expect("pop").0;
-      assert!(cli_c.delete(&del_key).await.expect("delete on C"));
+      assert!(
+        cli_c
+          .delete(&del_key, DeleteCond::any())
+          .await
+          .expect("delete on C")
+      );
       assert!(matches!(cli_b.get(&del_key).await, Err(ObjErr::NotFound)));
 
       // Fresh write on C, read + list on B.

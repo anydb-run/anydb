@@ -185,7 +185,7 @@ pub fn parse_thread_headers(
   let sent_at_ms = parsed
     .date
     .as_deref()
-    .and_then(parse_rfc2822_date_ms)
+    .and_then(civil_date::parse_rfc2822_ms)
     .unwrap_or(now_ms);
 
   ParsedThreadMeta {
@@ -204,70 +204,6 @@ fn parse_header_hints(raw_eml: &[u8]) -> mime_stream::ParsedMail {
     return mime_stream::ParsedMail::default();
   }
   parser.finish().unwrap_or_default()
-}
-
-fn parse_rfc2822_date_ms(raw: &str) -> Option<u64> {
-  let clean = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
-  let mut parts = clean.split_whitespace();
-  let day = parts.next()?.parse::<i64>().ok()?;
-  let mon_str = parts.next()?;
-  let year = parts.next()?.parse::<i64>().ok()?;
-  let time_str = parts.next()?;
-  let tz_str = parts.next().unwrap_or("+0000");
-
-  let month: i64 = match mon_str.to_ascii_lowercase().as_str() {
-    "jan" => 1,
-    "feb" => 2,
-    "mar" => 3,
-    "apr" => 4,
-    "may" => 5,
-    "jun" => 6,
-    "jul" => 7,
-    "aug" => 8,
-    "sep" => 9,
-    "oct" => 10,
-    "nov" => 11,
-    "dec" => 12,
-    _ => return None,
-  };
-  let mut tparts = time_str.split(':');
-  let hour = tparts.next()?.parse::<i64>().ok()?;
-  let min = tparts.next()?.parse::<i64>().ok()?;
-  let sec = tparts.next().unwrap_or("0").parse::<i64>().ok()?;
-  if !(1..=31).contains(&day)
-    || !(1970..=9999).contains(&year)
-    || !(0..24).contains(&hour)
-    || !(0..60).contains(&min)
-    || !(0..61).contains(&sec)
-  {
-    return None;
-  }
-
-  let tz_offset_secs: i64 = if tz_str.len() == 5
-    && (tz_str.starts_with('+') || tz_str.starts_with('-'))
-    && let (Ok(th), Ok(tm)) = (tz_str[1..3].parse::<i64>(), tz_str[3..5].parse::<i64>())
-  {
-    let total = th * 3_600 + tm * 60;
-    if tz_str.starts_with('-') {
-      -total
-    } else {
-      total
-    }
-  } else {
-    0
-  };
-
-  // Howard Hinnant days-from-civil algorithm.
-  let y = year - i64::from(month <= 2);
-  let era = if y >= 0 { y } else { y - 399 } / 400;
-  let yoe = y - era * 400;
-  let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  let days = era * 146_097 + doe - 719_468;
-  let secs = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
-  u64::try_from(secs.max(0))
-    .ok()
-    .map(|s| s.saturating_mul(1_000))
 }
 
 fn thread_meta_from_req(req: &ThreadAssignReq<'_>) -> ParsedThreadMeta {
@@ -290,7 +226,7 @@ fn thread_meta_from_req(req: &ThreadAssignReq<'_>) -> ParsedThreadMeta {
     let sent_at_ms = parsed
       .date
       .as_deref()
-      .and_then(parse_rfc2822_date_ms)
+      .and_then(civil_date::parse_rfc2822_ms)
       .unwrap_or(req.internal_date_ms);
     let references_li = parsed
       .references

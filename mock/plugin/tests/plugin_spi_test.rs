@@ -4,7 +4,7 @@ use anydb_mock_plugin::{MockPlugin, MockPluginHost, MockPluginRegistry, conforma
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef, PluginGucDef, PluginHost,
   PluginIndexAmDef, PluginManifest, PluginOpDef, PluginOutCol, PluginRegistryView, PluginResult,
-  PluginScope, PluginSqlResult, PluginSqlRow, PluginTypeDef, PluginVolatility,
+  PluginScope, PluginSetBuf, PluginSqlResult, PluginSqlRow, PluginTypeDef, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortToken;
@@ -28,21 +28,26 @@ fn add_i32(arg_li: &[Datum<'_>], token: AbortToken) -> PluginResult<OwnedDatum> 
   }
 }
 
-fn expand_rows(arg_li: &[OwnedDatum], token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+fn expand_rows(
+  arg_li: &[Datum<'_>],
+  token: AbortToken,
+  out: &mut PluginSetBuf,
+) -> PluginResult<()> {
   if token.is_aborted() {
     return Err(PluginErr::Aborted);
   }
-  let Some(OwnedDatum::Int4(cnt)) = arg_li.first() else {
+  let Some(Datum::Int4(cnt)) = arg_li.first() else {
     return Err(PluginErr::UnsupportedType("expected int4 count".into()));
   };
-  let mut out = Vec::new();
+  let rows = (*cnt).max(0) as usize;
+  out.reserve_rows(rows, 2);
   for idx in 0..(*cnt).max(0) {
-    out.push(vec![
+    out.push_row_2(
       OwnedDatum::Int4(idx),
       OwnedDatum::Text(format!("row_{idx}").into_boxed_str()),
-    ]);
+    )?;
   }
-  Ok(out)
+  Ok(())
 }
 
 fn build_demo_plugin() -> PluginResult<MockPlugin> {
@@ -182,10 +187,11 @@ fn plugin_lifecycle_and_function_invocation() {
     })
   ));
 
-  let row_li = plugin
-    .invoke_set("demo_rows", &[OwnedDatum::Int4(2)], &mut host)
+  let mut set_buf = PluginSetBuf::new();
+  plugin
+    .invoke_set("demo_rows", &[Datum::Int4(2)], &mut host, &mut set_buf)
     .expect("invoke demo_rows");
-  assert_eq!(row_li.len(), 2);
+  assert_eq!(set_buf.row_cnt(), 2);
   assert_eq!(plugin.call_cnt(), 3);
 
   plugin.on_drop(&mut host).expect("drop");
@@ -227,7 +233,7 @@ fn plugin_conformance_suite_passes() {
   )
   .expect("plugin registry view conformance");
 
-  let set_arg = [OwnedDatum::Int4(2)];
+  let set_arg = [Datum::Int4(2)];
   conformance::check_pg_plugin(
     &mut plugin,
     &mut host,
@@ -266,12 +272,14 @@ fn rl3_06_overloaded_scalar_and_set_handlers_dispatch_by_arity() {
     Ok(OwnedDatum::Int4(sum))
   }
 
-  fn set_one(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(vec![arg_li.to_vec()])
+  fn set_one(arg_li: &[Datum<'_>], _token: AbortToken, out: &mut PluginSetBuf) -> PluginResult<()> {
+    let owned: Vec<OwnedDatum> = arg_li.iter().map(Datum::to_owned).collect();
+    out.push_row_slice(&owned)
   }
 
-  fn set_two(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(vec![vec![arg_li[0].clone()], vec![arg_li[1].clone()]])
+  fn set_two(arg_li: &[Datum<'_>], _token: AbortToken, out: &mut PluginSetBuf) -> PluginResult<()> {
+    out.push_row_1(arg_li[0].to_owned())?;
+    out.push_row_1(arg_li[1].to_owned())
   }
 
   const ARG_INT4_TRIPLE: &[SqlType] = &[SqlType::Int4, SqlType::Int4, SqlType::Int4];
@@ -348,19 +356,21 @@ fn rl3_06_overloaded_scalar_and_set_handlers_dispatch_by_arity() {
     Err(PluginErr::NotFound(_))
   ));
 
-  let rows_1 = plugin
-    .invoke_set("poly_set", &[OwnedDatum::Int4(7)], &mut host)
+  let mut set_buf = PluginSetBuf::new();
+  plugin
+    .invoke_set("poly_set", &[Datum::Int4(7)], &mut host, &mut set_buf)
     .expect("1-arg set overload");
-  assert_eq!(rows_1, vec![vec![OwnedDatum::Int4(7)]]);
-  let rows_2 = plugin
+  assert_eq!(set_buf.to_rows(), vec![vec![OwnedDatum::Int4(7)]]);
+  plugin
     .invoke_set(
       "POLY_SET",
-      &[OwnedDatum::Int4(7), OwnedDatum::Int4(8)],
+      &[Datum::Int4(7), Datum::Int4(8)],
       &mut host,
+      &mut set_buf,
     )
     .expect("2-arg set overload");
   assert_eq!(
-    rows_2,
+    set_buf.to_rows(),
     vec![vec![OwnedDatum::Int4(7)], vec![OwnedDatum::Int4(8)]]
   );
 }
@@ -381,22 +391,23 @@ fn r2l3_04_same_arity_different_type_overloads_coexist_and_dispatch() {
     }
   }
 
-  fn set_int(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+  fn set_int(arg_li: &[Datum<'_>], _token: AbortToken, out: &mut PluginSetBuf) -> PluginResult<()> {
     match arg_li.first() {
-      Some(OwnedDatum::Int4(v)) => Ok(vec![vec![
-        OwnedDatum::Int4(*v),
-        OwnedDatum::Text("int".into()),
-      ]]),
+      Some(Datum::Int4(v)) => out.push_row_2(OwnedDatum::Int4(*v), OwnedDatum::Text("int".into())),
       _ => Err(PluginErr::UnsupportedType("expected int4".into())),
     }
   }
 
-  fn set_text(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+  fn set_text(
+    arg_li: &[Datum<'_>],
+    _token: AbortToken,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
     match arg_li.first() {
-      Some(OwnedDatum::Text(s)) => Ok(vec![vec![
+      Some(Datum::Text(s)) => out.push_row_2(
         OwnedDatum::Int4(s.len() as i32),
-        OwnedDatum::Text(s.clone()),
-      ]]),
+        OwnedDatum::Text((*s).into()),
+      ),
       _ => Err(PluginErr::UnsupportedType("expected text".into())),
     }
   }
@@ -452,16 +463,19 @@ fn r2l3_04_same_arity_different_type_overloads_coexist_and_dispatch() {
     OwnedDatum::Text("text:abc".into())
   );
 
+  let mut set_buf = PluginSetBuf::new();
+  plugin
+    .invoke_set("g", &[Datum::Int4(7)], &mut host, &mut set_buf)
+    .expect("g(int4)");
   assert_eq!(
-    plugin
-      .invoke_set("g", &[OwnedDatum::Int4(7)], &mut host)
-      .expect("g(int4)"),
+    set_buf.to_rows(),
     vec![vec![OwnedDatum::Int4(7), OwnedDatum::Text("int".into())]]
   );
+  plugin
+    .invoke_set("G", &[Datum::Text("ok")], &mut host, &mut set_buf)
+    .expect("g(text)");
   assert_eq!(
-    plugin
-      .invoke_set("G", &[OwnedDatum::Text("ok".into())], &mut host)
-      .expect("g(text)"),
+    set_buf.to_rows(),
     vec![vec![OwnedDatum::Int4(2), OwnedDatum::Text("ok".into())]]
   );
 
@@ -493,18 +507,22 @@ fn r5l3_05_non_variadic_overload_beats_earlier_variadic_overload() -> PluginResu
     Ok(OwnedDatum::Int4(*v + 1))
   }
 
-  fn var_set(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(vec![vec![
+  fn var_set(arg_li: &[Datum<'_>], _token: AbortToken, out: &mut PluginSetBuf) -> PluginResult<()> {
+    out.push_row_2(
       OwnedDatum::Text("variadic".into()),
       OwnedDatum::Int4(arg_li.len() as i32),
-    ]])
+    )
   }
 
-  fn exact_set(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(vec![vec![
+  fn exact_set(
+    arg_li: &[Datum<'_>],
+    _token: AbortToken,
+    out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    out.push_row_2(
       OwnedDatum::Text("exact".into()),
       OwnedDatum::Int4(arg_li.len() as i32),
-    ]])
+    )
   }
 
   const ARG_INT4_TEXT: &[SqlType] = &[SqlType::Int4, SqlType::Text];
@@ -550,12 +568,20 @@ fn r5l3_05_non_variadic_overload_beats_earlier_variadic_overload() -> PluginResu
     OwnedDatum::Int4(111)
   );
 
+  let mut set_buf = PluginSetBuf::new();
+  plugin.invoke_set("s", &[Datum::Int4(7)], &mut host, &mut set_buf)?;
   assert_eq!(
-    plugin.invoke_set("s", &[OwnedDatum::Int4(7)], &mut host)?,
+    set_buf.to_rows(),
     vec![vec![OwnedDatum::Text("exact".into()), OwnedDatum::Int4(1)]]
   );
+  plugin.invoke_set(
+    "s",
+    &[Datum::Int4(7), Datum::Int4(8)],
+    &mut host,
+    &mut set_buf,
+  )?;
   assert_eq!(
-    plugin.invoke_set("s", &[OwnedDatum::Int4(7), OwnedDatum::Int4(8)], &mut host)?,
+    set_buf.to_rows(),
     vec![vec![
       OwnedDatum::Text("variadic".into()),
       OwnedDatum::Int4(2),

@@ -15,8 +15,8 @@ use anydb_obj_pool::{
   ClusterCfg, DriveHealth, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PutEcOpts,
 };
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::time::sleep;
@@ -79,12 +79,8 @@ impl ObjStore for HookMeta {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -173,12 +169,8 @@ impl ObjStore for TrackedDrive {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -316,7 +308,7 @@ async fn if57_pool_atomic_get_zero_meta_head_calls_and_no_version_mixing_100_rou
       let nm = Rc::clone(&nm_clone);
       hio::spawn_local(async move {
         if mode == 1 {
-          let _ = c.delete(&k).await;
+          let _ = c.delete(&k, DeleteCond::any()).await;
         }
         if let Ok(m) = c.put(&k, &b, PutCond::overwrite()).await {
           *nm.borrow_mut() = Some(m);

@@ -1,60 +1,12 @@
 //! R03 static control-plane tables for tenant tree, RBAC, credentials,
 //! resources, and global lookup directories.
 
+pub use anydb_spi_rel::{
+  RESOURCE_SCHEMA, RESOURCE_STATE_ACTIVE, RESOURCE_STATE_PROVISIONING, RESOURCE_STATE_RETIRED,
+  RESOURCE_STATE_RETIRING, ResourceRow, ResourceRowKey, TENANT_SCHEMA, TenantRow, TenantRowKey,
+};
 use anydb_spi_rel::{StaticTable, TableSchema};
 use rel_derive::RelTable;
-
-/// `tenant` static table row (id 1).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
-#[rel_table(
-  id = 1,
-  name = "tenant",
-  shard_by = "tenant_id",
-  pk = "tenant_id",
-  cdc = "gate",
-  write_policy = "control_plane_only"
-)]
-pub struct TenantRow {
-  /// Tenant identifier (root is `1`).
-  pub tenant_id: u64,
-  /// Parent tenant identifier (`0` or `1` for root).
-  pub parent_id: u64,
-  /// Tree depth (`0` for root).
-  pub depth: u8,
-  /// Fixed ancestor chain from root to parent.
-  pub ancestor_path: Vec<u64>,
-  /// Tenant name unique under `parent_id`.
-  pub name: String,
-  /// Optional globally unique route slug.
-  pub route_slug: Option<String>,
-  /// Whether the tenant is suspended.
-  pub suspended: bool,
-  /// Whether TLS is mandatory.
-  pub require_tls: bool,
-  /// Whether quota enforcement blocks new writes.
-  pub quota_exceeded: bool,
-  /// Enabled engine bitmask.
-  pub engine_mask: u64,
-  /// Maximum query timeout in milliseconds.
-  pub timeout_ceiling: u64,
-  /// Maximum child tenants allowed.
-  pub child_limit: u32,
-  /// Maximum resources allowed.
-  pub resource_limit: u32,
-  /// Monotonic tenant metadata epoch.
-  pub epoch: u64,
-  /// Bitmask of engines with active local trigger rules.
-  pub has_local_rule_mask: u64,
-  /// Whether any ancestor carries a subtree system trigger rule.
-  pub has_subtree_sys_rule: bool,
-  /// Creation timestamp (epoch ms).
-  pub created_ms: u64,
-  /// Last update timestamp (epoch ms).
-  pub updated_ms: u64,
-}
-
-/// Static schema constant for `tenant` (id 1).
-pub const TENANT_SCHEMA: TableSchema = TenantRow::SCHEMA;
 
 /// `tenant_child` static table row (id 9).
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
@@ -302,64 +254,6 @@ pub struct GrantRow {
 
 /// Static schema constant for `grant` (id 5).
 pub const GRANT_SCHEMA: TableSchema = GrantRow::SCHEMA;
-
-/// Resource lifecycle state: active and routable.
-pub const RESOURCE_STATE_ACTIVE: u8 = 0;
-/// Resource lifecycle state: retiring or cleanup retry pending.
-pub const RESOURCE_STATE_RETIRING: u8 = 1;
-/// Resource lifecycle state: retired and quota returned.
-pub const RESOURCE_STATE_RETIRED: u8 = 2;
-/// Resource lifecycle state: quota reserved while engine provisioning is in flight.
-pub const RESOURCE_STATE_PROVISIONING: u8 = 3;
-
-/// `resource` static table row (id 4).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
-#[rel_table(
-  id = 4,
-  name = "resource",
-  shard_by = "tenant_id",
-  pk = "resource_id",
-  cdc = "row",
-  write_policy = "controlled_direct"
-)]
-#[rel_index(
-  id = 1,
-  name = "idx_resource_tenant_ns_engine_name",
-  cols = ["tenant_id", "namespace", "engine_id", "name"],
-  unique = true
-)]
-#[rel_index(
-  id = 2,
-  name = "idx_resource_tenant_engine_state",
-  cols = ["tenant_id", "engine_id", "state"]
-)]
-pub struct ResourceRow {
-  /// Resource identifier (bucket id or database id).
-  pub resource_id: u64,
-  /// Owning tenant identifier.
-  pub tenant_id: u64,
-  /// Namespace within the engine.
-  pub namespace: String,
-  /// Owning engine identifier.
-  pub engine_id: u16,
-  /// Resource name unique within `(tenant_id, namespace, engine_id)`.
-  pub name: String,
-  /// Monotonic incarnation counter.
-  pub incarnation: u64,
-  /// Lifecycle state tag.
-  pub state: u8,
-  /// Storage tier tag.
-  pub tier: u8,
-  /// Serialized engine-specific resource configuration.
-  pub config: Vec<u8>,
-  /// Creation timestamp (epoch ms).
-  pub created_ms: u64,
-  /// Optional retirement timestamp (epoch ms).
-  pub retired_ms: Option<u64>,
-}
-
-/// Static schema constant for `resource` (id 4).
-pub const RESOURCE_SCHEMA: TableSchema = ResourceRow::SCHEMA;
 
 /// `global_name` static table row (id 252).
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]

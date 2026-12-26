@@ -101,7 +101,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       EventScope::Subtree => RULE_SCOPE_SUBTREE,
     };
     if args.scope == EventScope::Subtree && args.engine_id.get() != EngineId::SYS.get() {
-      return Err(Error::Spi(anydb_spi_tenant::Error::PermissionDenied));
+      return Err(Error::Spi(anydb_spi_tenant::TenantErr::PermissionDenied));
     }
     if args.max_attempts == 0 {
       return Err(Error::InvalidRow(

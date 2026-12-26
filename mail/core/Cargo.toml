@@ -32,6 +32,7 @@ anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_spi_worker.workspace = true
 anydb_store.workspace = true
+civil_date.workspace = true
 drs_kdf.workspace = true
 getrandom.workspace = true
 icode.workspace = true
@@ -40,6 +41,7 @@ mail_auth_core.workspace = true
 mime_stream.workspace = true
 ordkey.workspace = true
 rel_derive.workspace = true
+smtp_codec.workspace = true
 v6pool.workspace = true
 
 [dev-dependencies]

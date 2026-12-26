@@ -17,7 +17,6 @@ use anydb_spi_kv::{CdcEvent, CdcOp};
 use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
-use ordkey::encode_i64_arr;
 
 use super::support::TestCluster;
 
@@ -51,9 +50,7 @@ fn table_meta(org: u64, db: u64, schema: u64, table: u64, phys: i64) -> TableMet
 }
 
 fn row_key(phys: i64, handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64_arr(phys));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(phys, handle.len());
   key.extend_from_slice(handle);
   key
 }

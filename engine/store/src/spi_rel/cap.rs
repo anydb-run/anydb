@@ -5,7 +5,8 @@ use std::{cmp::Ordering, ops::Bound};
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key as catalog_autoid_key};
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{
-  CdcMode, Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, RelTxn, ShardKey,
+  CdcMode, Handle, HandleLayout, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult,
+  RelTxn, ShardKey,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, TableId, Tso};
 use ordkey::next_key;
@@ -43,8 +44,8 @@ fn autoid_key_for(org_id: u64, db_id: u64, table: TableId, col: ColId) -> Vec<u8
 }
 
 impl<S: KvStore + Clone> KvRelEngine<S> {
-  async fn get_merged(&self, read_ts: Tso, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
-    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts)
+  async fn get_merged(&self, txn_id: u64, read_ts: Tso, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
+    if let Some(overlay) = self.state.borrow().overlay_map.get(&txn_id)
       && let Some(val_opt) = overlay.write_map.get(key)
     {
       return Ok(val_opt.clone());
@@ -54,19 +55,20 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
 
   async fn scan_merged(
     &self,
+    txn_id: u64,
     read_ts: Tso,
-    start: Vec<u8>,
-    end: Vec<u8>,
+    bounds: (Vec<u8>, Vec<u8>),
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<KvEntry>> {
+    let (start, end) = bounds;
     if limit == 0 {
       return Ok(Vec::new());
     }
     let mut overlay_hits: Vec<OverlayEntry> = Vec::new();
     let mut delete_count: usize = 0;
     if (end.is_empty() || start.as_slice() < end.as_slice())
-      && let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts)
+      && let Some(overlay) = self.state.borrow().overlay_map.get(&txn_id)
     {
       let upper = if end.is_empty() {
         Bound::Unbounded
@@ -158,13 +160,14 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
 
   async fn scan_index_band(
     &self,
+    txn_id: u64,
     read_ts: Tso,
     bounds: (Vec<u8>, Vec<u8>),
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<DecodedIndexHit>> {
     let pair_li = self
-      .scan_merged(read_ts, bounds.0, bounds.1, reverse, limit)
+      .scan_merged(txn_id, read_ts, bounds, reverse, limit)
       .await?;
     let mut hit_li = Vec::with_capacity(pair_li.len());
     for (k, v) in pair_li {
@@ -212,9 +215,13 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
         "colocated index lookup requires non-empty shard key",
       )));
     }
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
       let ukey = unique_index_key(colocated, shard.as_slice(), table, index, &key_bytes)?;
-      let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? else {
+      let Some(handle_raw) = self
+        .get_merged(txn.txn_id(), txn.start_ts(), ukey.as_slice())
+        .await?
+      else {
         return Ok((Vec::new(), false));
       };
       if limit == 0 {
@@ -223,14 +230,28 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
       return Ok((vec![Handle::new(handle_raw)], false));
     }
     if limit == 0 {
-      let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+      let prefix = non_unique_key_prefix(
+        colocated,
+        shard.as_slice(),
+        table,
+        index,
+        fixed8,
+        &key_bytes,
+      )?;
       let end = prefix_upper(&prefix)?;
       let probe = self
-        .scan_merged(txn.start_ts(), prefix, end, false, 1)
+        .scan_merged(txn.txn_id(), txn.start_ts(), (prefix, end), false, 1)
         .await?;
       return Ok((Vec::new(), !probe.is_empty()));
     }
-    let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+    let prefix = non_unique_key_prefix(
+      colocated,
+      shard.as_slice(),
+      table,
+      index,
+      fixed8,
+      &key_bytes,
+    )?;
     let end = prefix_upper(&prefix)?;
     let mut cursor = prefix;
     let mut out = Vec::new();
@@ -239,7 +260,13 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
       let remaining = limit.saturating_sub(out.len());
       let page_req = LOOKUP_SCAN_PAGE.min(remaining.saturating_add(1));
       let pair_li = self
-        .scan_merged(txn.start_ts(), cursor, end.clone(), false, page_req)
+        .scan_merged(
+          txn.txn_id(),
+          txn.start_ts(),
+          (cursor, end.clone()),
+          false,
+          page_req,
+        )
         .await?;
       let page_len = pair_li.len();
       let mut last_key = None;
@@ -297,6 +324,7 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     self
       .state
       .borrow()
+      .meta
       .static_map
       .get(&table)
       .map_or(CdcMode::Row, |schema| schema.cdc_mode)
@@ -330,24 +358,50 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
     let colocated = meta.is_colocated();
+    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     let shard = range.shard.as_slice();
     let bounds = (range.start.as_slice(), range.end.as_slice());
 
     if !idx_meta.unique || idx_meta.null_not_distinct {
-      let kv_bounds = index_range_bounds(colocated, shard, table, index, idx_meta.unique, bounds)?;
+      let kv_bounds = index_range_bounds(
+        colocated,
+        shard,
+        table,
+        index,
+        (idx_meta.unique, fixed8),
+        bounds,
+      )?;
       let hit_li = self
-        .scan_index_band(txn.start_ts(), kv_bounds, range.reverse, range.limit)
+        .scan_index_band(
+          txn.txn_id(),
+          txn.start_ts(),
+          kv_bounds,
+          range.reverse,
+          range.limit,
+        )
         .await?;
       return Ok(hit_li.into_iter().map(|h| Handle::new(h.handle)).collect());
     }
 
-    let unique_bounds = index_range_bounds(colocated, shard, table, index, true, bounds)?;
+    let unique_bounds = index_range_bounds(colocated, shard, table, index, (true, fixed8), bounds)?;
     let mut hit_li = self
-      .scan_index_band(txn.start_ts(), unique_bounds, range.reverse, range.limit)
+      .scan_index_band(
+        txn.txn_id(),
+        txn.start_ts(),
+        unique_bounds,
+        range.reverse,
+        range.limit,
+      )
       .await?;
-    let null_bounds = index_range_bounds(colocated, shard, table, index, false, bounds)?;
+    let null_bounds = index_range_bounds(colocated, shard, table, index, (false, fixed8), bounds)?;
     let null_hit_li = self
-      .scan_index_band(txn.start_ts(), null_bounds, range.reverse, range.limit)
+      .scan_index_band(
+        txn.txn_id(),
+        txn.start_ts(),
+        null_bounds,
+        range.reverse,
+        range.limit,
+      )
       .await?;
     if !null_hit_li.is_empty() {
       hit_li.extend(null_hit_li);
@@ -372,6 +426,7 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
     let (org_id, db_id) = {
       let state = self.state.borrow();
       state
+        .meta
         .table_map
         .get(&table)
         .map_or((0, 0), |meta| (meta.org_id.get(), meta.db_id.get()))

@@ -9,6 +9,7 @@ use anydb_plugin_core::{
   jsonb::try_jsonb_to_string,
   sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR},
 };
+use anydb_spi_plugin::PluginSetBuf;
 use anydb_spi_type::{OwnedDatum, SqlType};
 /// PostgreSQL `null_value_not_allowed`.
 const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
@@ -523,4 +524,73 @@ fn flat_1d_text_array_without_dim_header_constructs_and_slices_hstore() {
     .eval_scalar(&[sliced, OwnedDatum::Text("b".into())], &mut ctx)
     .expect("fetchval('b') after slice");
   assert_eq!(slice_fetched, OwnedDatum::Text("hello".into()));
+}
+
+#[test]
+fn rv3_01_hstore_set_buf_flat_emission_and_reuse() {
+  let registry = registry();
+  let mut ctx = LocalPluginCallCtx::default();
+  let mut pairs = String::new();
+  for idx in 0..10_000_usize {
+    if idx > 0 {
+      pairs.push(',');
+    }
+    pairs.push_str(&format!("k{idx:05}=>v{idx}"));
+  }
+  let big = OwnedDatum::Text(pairs.into_boxed_str());
+
+  let each_fn = registry.resolve_func("each", 1).expect("each");
+  let skeys_fn = registry.resolve_func("skeys", 1).expect("skeys");
+  let svals_fn = registry.resolve_func("svals", 1).expect("svals");
+
+  let mut buf = PluginSetBuf::new();
+  each_fn
+    .eval_set(from_ref(&big), &mut ctx, &mut buf)
+    .expect("each 10000 rows");
+  assert_eq!(buf.row_cnt(), 10_000);
+  assert_eq!(buf.col_cnt(), 2);
+  assert_eq!(
+    buf.row_at(0),
+    Some(
+      &[
+        OwnedDatum::Text("k00000".into()),
+        OwnedDatum::Text("v0".into())
+      ][..]
+    )
+  );
+  let cap_after_big = buf.cell_li.capacity();
+
+  let small = text("a=>1, b=>NULL");
+  each_fn
+    .eval_set(from_ref(&small), &mut ctx, &mut buf)
+    .expect("each 2 rows");
+  assert_eq!(buf.row_cnt(), 2);
+  assert_eq!(buf.col_cnt(), 2);
+  assert_eq!(buf.cell_li.capacity(), cap_after_big);
+  assert_eq!(
+    buf.to_rows(),
+    vec![
+      vec![OwnedDatum::Text("a".into()), OwnedDatum::Text("1".into())],
+      vec![OwnedDatum::Text("b".into()), OwnedDatum::Null],
+    ]
+  );
+
+  skeys_fn
+    .eval_set(from_ref(&small), &mut ctx, &mut buf)
+    .expect("skeys");
+  assert_eq!(
+    buf.to_rows(),
+    vec![
+      vec![OwnedDatum::Text("a".into())],
+      vec![OwnedDatum::Text("b".into())],
+    ]
+  );
+
+  svals_fn
+    .eval_set(from_ref(&small), &mut ctx, &mut buf)
+    .expect("svals");
+  assert_eq!(
+    buf.to_rows(),
+    vec![vec![OwnedDatum::Text("1".into())], vec![OwnedDatum::Null]]
+  );
 }

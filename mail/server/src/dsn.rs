@@ -8,13 +8,14 @@ use anydb_mail_core::{
 };
 use anydb_mail_route::{BounceClass, classify_bounce};
 use anydb_spi_kv::KvStore;
-use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::TenantId;
+use smtp_codec::split_mailbox_norm;
 
 use crate::{
   error::{Error, Result},
   route::{RouteAction, RouteOutcome, evaluate_route},
-  util::{format_rfc2822_utc, lookup_global_domain, sanitize_header_value, split_mailbox},
+  util::{format_rfc2822_utc, lookup_global_domain, sanitize_header_value},
 };
 
 /// Input parameters for RFC 3464 DSN message synthesis.
@@ -243,7 +244,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
     });
   }
 
-  let Some((_, sender_domain)) = split_mailbox(orig_sender)? else {
+  let Some((_, sender_domain)) = split_mailbox_norm(orig_sender) else {
     return Ok(DsnOutcome {
       bounce_class: verdict.class,
       suppressed_cnt,
@@ -361,7 +362,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   {
     Ok(row) => row,
     Err(err) => {
-      let _ = plane.obj().delete(&canon_key).await;
+      let _ = plane.obj().delete(&canon_key, DeleteCond::any()).await;
       return Err(err);
     }
   };

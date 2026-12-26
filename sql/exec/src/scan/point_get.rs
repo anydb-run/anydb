@@ -212,12 +212,12 @@ fn append_sys_col(
   sys_col_li: &[SystemColumn],
   oid: u32,
   row_no: u64,
-  xmin: u32,
+  xmin: u64,
 ) {
   for sys in sys_col_li {
     row.push(match sys {
       SystemColumn::TableOid => OwnedDatum::Oid(oid),
-      SystemColumn::Xmin => OwnedDatum::Uint4(xmin),
+      SystemColumn::Xmin => OwnedDatum::Uint4(xmin as u32),
       SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
       SystemColumn::Ctid => OwnedDatum::Text(ctid_text(row_no)),
     });

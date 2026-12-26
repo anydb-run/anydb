@@ -42,7 +42,7 @@ pub enum TestError {
   /// Tenant control-plane failure.
   Tenant(anydb_tenant::Error),
   /// SPI tenant control-plane failure.
-  SpiTenant(anydb_spi_tenant::Error),
+  SpiTenant(anydb_spi_tenant::TenantErr),
   /// Auto-id allocator failure.
   AutoId(anydb_autoid::AutoIdErr),
   /// PostgreSQL protocol failure.
@@ -127,8 +127,8 @@ impl From<anydb_tenant::Error> for TestError {
   }
 }
 
-impl From<anydb_spi_tenant::Error> for TestError {
-  fn from(err: anydb_spi_tenant::Error) -> Self {
+impl From<anydb_spi_tenant::TenantErr> for TestError {
+  fn from(err: anydb_spi_tenant::TenantErr) -> Self {
     Self::SpiTenant(err)
   }
 }

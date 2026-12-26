@@ -93,7 +93,7 @@ fn scalar_dispatch_and_case_insensitive_invoke_scalar_agree() {
     }
   }
 
-  fn check_plugin(plugin: &dyn PgPlugin) {
+  fn check_plugin<P: PgPlugin>(plugin: &P) {
     let mut host = LocalPluginCallCtx::default();
     for (idx, def) in plugin.func_li().iter().enumerate() {
       if def.returns_set {
@@ -135,18 +135,13 @@ fn scalar_dispatch_and_case_insensitive_invoke_scalar_agree() {
   }
 
   let pgext = PgextPlugin::new();
-  let plugins: [&dyn PgPlugin; 9] = [
-    &PgTrgmPlugin,
-    &PgCryptoPlugin,
-    &UuidOsspPlugin,
-    &CitextPlugin,
-    &UnaccentPlugin,
-    &FuzzyStrMatchPlugin,
-    &PgVectorPlugin,
-    &HstorePlugin,
-    &pgext,
-  ];
-  for plugin in plugins {
-    check_plugin(plugin);
-  }
+  check_plugin(&PgTrgmPlugin);
+  check_plugin(&PgCryptoPlugin);
+  check_plugin(&UuidOsspPlugin);
+  check_plugin(&CitextPlugin);
+  check_plugin(&UnaccentPlugin);
+  check_plugin(&FuzzyStrMatchPlugin);
+  check_plugin(&PgVectorPlugin);
+  check_plugin(&HstorePlugin);
+  check_plugin(&pgext);
 }
