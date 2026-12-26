@@ -14,7 +14,7 @@ use std::{
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
   DirectBypassReason, DirectTransferPlan, DiskCfg, DiskObjStore, StreamReadStats, SyncPolicy,
-  seg_proto::SUPERBLOCK_GUARD_SIZE,
+  seg_proto::{BITROT_BLOCK_BYTES, SUPERBLOCK_GUARD_SIZE},
 };
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
@@ -301,13 +301,15 @@ fn stream_get_never_prereads_raw_payload_and_cancels_cleanly_across_codecs() {
     assert_eq!(chunk_cnt, 64);
     assert_eq!(streamed, raw_payload);
     assert_eq!(Checksum::crc32c(&streamed), raw_meta.checksum);
+    // Block-level bitrot verification must read and verify block 0 (128 KiB) before delivering
+    // chunk 1, while still stopping strictly before reading block 1 (256 KiB total object).
     assert!(
-      first_chunk_vol_bytes.get() <= 16 * 1024,
+      first_chunk_vol_bytes.get() <= BITROT_BLOCK_BYTES + 12 * 1024,
       "get_stream pre-read {} bytes before delivering first 4 KiB chunk",
       first_chunk_vol_bytes.get()
     );
 
-    // 2. Short-write / caller cancellation on chunk 2 aborts early without reading full object.
+    // 2. Short-write / caller cancellation on chunk 2 aborts early without reading block 1.
     vol.reset_counts();
     let mut abort_chunks = 0_usize;
     let abort_res = store
@@ -331,7 +333,7 @@ fn stream_get_never_prereads_raw_payload_and_cancels_cleanly_across_codecs() {
     assert!(matches!(abort_res, Err(ObjErr::Cancelled)));
     let aborted_bytes: usize = vol.read_spans.borrow().iter().map(|(_, len)| *len).sum();
     assert!(
-      aborted_bytes <= 24 * 1024,
+      aborted_bytes <= BITROT_BLOCK_BYTES + 12 * 1024,
       "cancelled get_stream read too much tail data: {aborted_bytes}"
     );
     // Subsequent full get still works with zero dangling scratch corruption.

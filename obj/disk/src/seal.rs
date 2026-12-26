@@ -38,48 +38,26 @@ pub fn build_seal_blob(
   entries: &[(String, u64)],
   ext: &SealMetaExt,
 ) -> ObjResult<(Vec<u8>, u64)> {
-  let (filter_bytes, mph_bytes, entries_bytes) = if entries.is_empty() {
-    (Vec::new(), Vec::new(), Vec::new())
+  let ext_bytes = ext.encode();
+  let (bf, mph, mph_bytes, filter_len, mph_len, entries_len) = if entries.is_empty() {
+    (None, None, Vec::new(), 0_usize, 0_usize, 0_usize)
   } else {
     let key_slices: Vec<&[u8]> = entries.iter().map(|(k, _)| k.as_bytes()).collect();
     let bf = Bf8::from_keys(&key_slices)
       .map_err(|e| ObjErr::Backend(format!("bf8 build failed: {e:?}").into()))?;
-    let desc = bf.desc();
-    let hdr = Bf8Header {
-      len: U32::new(bf.len() as u32),
-      seed: U64::new(desc.seed),
-      seg_len: U32::new(desc.seg_len),
-      seg_count_len: U32::new(desc.seg_count_len),
-    };
-    let mut f_buf = Vec::with_capacity(BF8_HEADER_LEN + bf.fingerprint_li().len());
-    f_buf.extend_from_slice(hdr.as_bytes());
-    f_buf.extend_from_slice(bf.fingerprint_li());
-
     let mph = PtrMph::from_keys(&key_slices)
       .map_err(|e| ObjErr::Backend(format!("ptr_mph build failed: {e:?}").into()))?;
+    let filter_len = BF8_HEADER_LEN + bf.fingerprint_li().len();
     let m_buf = mph.to_bytes();
-
-    let mut slots: Vec<SealSlot> = vec![
-      SealSlot {
-        key_hash: U64::new(0),
-        frame_off: U64::new(0),
-      };
-      entries.len()
-    ];
-    for (k, frame_off) in entries {
-      let kb = k.as_bytes();
-      let idx = mph.index_key(kb);
-      if let Some(slot) = slots.get_mut(idx) {
-        slot.key_hash = U64::new(hash64(kb));
-        slot.frame_off = U64::new(*frame_off);
-      }
-    }
-    let e_buf = slots.as_slice().as_bytes().to_vec();
-    (f_buf, m_buf, e_buf)
+    let mph_len = m_buf.len();
+    let entries_len = entries
+      .len()
+      .checked_mul(SEAL_SLOT_LEN)
+      .ok_or_else(|| ObjErr::Backend("seal slot table length overflow".into()))?;
+    (Some(bf), Some(mph), m_buf, filter_len, mph_len, entries_len)
   };
 
-  let ext_bytes = ext.encode();
-  let meta_body_len = filter_bytes.len() + mph_bytes.len() + entries_bytes.len() + ext_bytes.len();
+  let meta_body_len = filter_len + mph_len + entries_len + ext_bytes.len();
   let meta_len = meta_body_len + SEAL_FOOTER_LEN;
   let meta_len_u64 = meta_len as u64;
   if active_off.saturating_add(meta_len_u64) > seg_bytes {
@@ -93,9 +71,33 @@ pub fn build_seal_blob(
 
   let start_off = seg_bytes - meta_len_u64;
   let mut blob = Vec::with_capacity(meta_len);
-  blob.extend_from_slice(&filter_bytes);
-  blob.extend_from_slice(&mph_bytes);
-  blob.extend_from_slice(&entries_bytes);
+  if let (Some(bf), Some(mph)) = (bf, mph) {
+    let desc = bf.desc();
+    let hdr = Bf8Header {
+      len: U32::new(bf.len() as u32),
+      seed: U64::new(desc.seed),
+      seg_len: U32::new(desc.seg_len),
+      seg_count_len: U32::new(desc.seg_count_len),
+    };
+    blob.extend_from_slice(hdr.as_bytes());
+    blob.extend_from_slice(bf.fingerprint_li());
+    blob.extend_from_slice(&mph_bytes);
+
+    let slots_start = blob.len();
+    blob.resize(slots_start + entries_len, 0);
+    for (k, frame_off) in entries {
+      let kb = k.as_bytes();
+      let idx = mph.index_key(kb);
+      let off = slots_start + idx * SEAL_SLOT_LEN;
+      if let Some(dst) = blob.get_mut(off..off + SEAL_SLOT_LEN) {
+        let slot = SealSlot {
+          key_hash: U64::new(hash64(kb)),
+          frame_off: U64::new(*frame_off),
+        };
+        dst.copy_from_slice(slot.as_bytes());
+      }
+    }
+  }
   blob.extend_from_slice(&ext_bytes);
 
   let meta_crc32c = crc32c(&blob[..meta_body_len]);
@@ -106,9 +108,9 @@ pub fn build_seal_blob(
     seg_id: U64::new(seg_id),
     meta_start: U64::new(start_off),
     live_count: U32::new(entries.len() as u32),
-    filter_len: U32::new(filter_bytes.len() as u32),
-    mph_len: U32::new(mph_bytes.len() as u32),
-    entries_len: U32::new(entries_bytes.len() as u32),
+    filter_len: U32::new(filter_len as u32),
+    mph_len: U32::new(mph_len as u32),
+    entries_len: U32::new(entries_len as u32),
     ext_len: U32::new(ext_bytes.len() as u32),
     meta_crc32c: U32::new(meta_crc32c),
     reserved: U32::new(0),

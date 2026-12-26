@@ -165,6 +165,7 @@ async fn rl7_01_truncate_wal_before_never_deletes_unflushed_overwritten_wal() {
       built.bytes.len() as u64,
       built.entry_cnt,
     )],
+    checkpoints: Vec::new(),
   };
   let m_bytes = encode_manifest(&manifest).unwrap();
   let m_key = ObjKey::parse("shard/53/manifest").unwrap();

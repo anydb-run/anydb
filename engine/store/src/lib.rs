@@ -31,8 +31,9 @@ pub use scope::{
   ssi_range_interval_li, ssi_table_range, ssi_write_key,
 };
 pub use spi_rel::{
-  DecodedKey, KvRelEngine, KvRelScan, KvRelTable, KvRelTxn, decode_kv_key, decode_spi_row,
-  encode_spi_row, rel_colocated_domain_range, rel_table_range, try_encode_spi_key_col,
+  DecodedKey, KvRelCatalogTemplate, KvRelEngine, KvRelScan, KvRelTable, KvRelTxn,
+  MAX_LOOKUP_HANDLES, decode_kv_key, decode_spi_row, encode_spi_row, rel_colocated_domain_range,
+  rel_table_range, try_encode_spi_key_col,
 };
 pub use store::TableStore;
 pub use txn::{

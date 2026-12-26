@@ -688,7 +688,7 @@ fn pending_li_rejects_malformed_gc_task_row_until_drain_cleans_it() -> TestResul
       .err()
       .ok_or("pending_li must fail on malformed SYS_GC_TASK row")?;
     assert!(
-      matches!(&err, DdlError::Base(base) if matches!(&**base, anydb_base::Error::Codec(_))),
+      matches!(&err, DdlError::InvalidJob(_)),
       "unexpected error: {err}"
     );
 

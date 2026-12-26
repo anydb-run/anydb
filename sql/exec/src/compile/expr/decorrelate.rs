@@ -182,7 +182,7 @@ where
         cur = *input;
       }
       let Some((
-        (inner, inner_key_li, outer_key_li, corr_ty_li, residual, prefix_probe, partial_agg),
+        (inner, inner_key_li, outer_key_li, corr_ty_li, residual, prefix_probe),
         outer_corr_ty_li,
       )) = self.build_decorrelated_inner_full(cur, outer, true, true)?
       else {
@@ -206,7 +206,6 @@ where
           payload_li,
           residual,
           row_map: None,
-          partial_agg,
           prefix_probe,
           int_key_kind,
           int_table: None,
@@ -271,9 +270,6 @@ where
         ),
         None => return Ok(None),
       };
-    let partial_layout = self
-      .partial_aggregate_input(agg.input)
-      .map(|(_, layout)| layout);
 
     let group_slice = plan_ref
       .expr_ref_li
@@ -344,7 +340,6 @@ where
         empty_value: OwnedDatum::Null,
         empty_agg_row: None,
         fast_probe,
-        partial_layout,
       },
     ))))
   }

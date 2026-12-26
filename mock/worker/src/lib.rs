@@ -12,10 +12,9 @@ use anydb_spi_obj::ObjMeta;
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
-  EmailBinding, EmailBlobRef, EngineStats, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt,
-  ObjListRes, ObjPutOpt, OutboundEmailReq, OutboundEmailRes, ScheduledEvent, SocketHost,
-  SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, TriggerEvent, TriggerOutcome,
-  WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
+  ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost, SqlMeta,
+  SqlRes, SqlRow, SqlStmt, SqlTx, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 
 /// Zero-allocation socket stub rejecting all outbound socket operations.
@@ -219,120 +218,5 @@ impl EmailBinding for NoopWorkerHost {
 
   async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
     Err(WorkerErr::EmailDenied(Box::from("create_account disabled")))
-  }
-}
-
-struct MockEntry {
-  tenant_id: u64,
-  module: Box<str>,
-  version: Box<str>,
-  weight_byte: usize,
-}
-
-/// Minimal `!Send` mock [`WorkerEngine`] for isolated tests (`IF197`).
-pub struct MockWorkerEngine {
-  cached_li: Vec<MockEntry>,
-  budget_byte: usize,
-  evict_cnt: u64,
-  call_cnt: u64,
-}
-
-impl Default for MockWorkerEngine {
-  fn default() -> Self {
-    Self {
-      cached_li: Vec::new(),
-      budget_byte: 64 * 1024 * 1024,
-      evict_cnt: 0,
-      call_cnt: 0,
-    }
-  }
-}
-
-impl MockWorkerEngine {
-  /// Creates an empty mock engine.
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-}
-
-impl WorkerEngine for MockWorkerEngine {
-  fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
-    let version = bundle
-      .path
-      .version
-      .as_deref()
-      .ok_or_else(|| WorkerErr::Bundle(Box::from("missing bundle version")))?;
-    let tenant_id = bundle.path.tenant_id.get();
-    if self.cached_li.iter().any(|entry| {
-      entry.tenant_id == tenant_id
-        && entry.module.as_ref() == bundle.path.module.as_ref()
-        && entry.version.as_ref() == version
-    }) {
-      return Ok(());
-    }
-    self.cached_li.push(MockEntry {
-      tenant_id,
-      module: bundle.path.module.clone(),
-      version: Box::from(version),
-      weight_byte: usize::try_from(bundle.estimated_weight_byte()).unwrap_or(usize::MAX),
-    });
-    Ok(())
-  }
-
-  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
-    let before = self.cached_li.len();
-    self
-      .cached_li
-      .retain(|entry| !(entry.tenant_id == tenant_id.get() && entry.module.as_ref() == module));
-    let removed = before - self.cached_li.len();
-    self.evict_cnt += removed as u64;
-    removed
-  }
-
-  fn set_mem_budget(&mut self, budget_byte: usize) {
-    self.budget_byte = budget_byte;
-  }
-
-  fn stats(&self) -> EngineStats {
-    EngineStats {
-      cached_bundle_cnt: self.cached_li.len(),
-      cached_byte: self.cached_li.iter().map(|entry| entry.weight_byte).sum(),
-      budget_byte: self.budget_byte,
-      evict_cnt: self.evict_cnt,
-      call_cnt: self.call_cnt,
-    }
-  }
-
-  async fn call_fetch<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    _req: WorkerReq,
-    _host: &H,
-  ) -> WorkerResult<WorkerRes> {
-    self.call_cnt += 1;
-    Err(WorkerErr::Engine(Box::from(
-      "mock worker engine does not execute bundles",
-    )))
-  }
-
-  async fn call_scheduled<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    _event: &ScheduledEvent,
-    _host: &H,
-  ) -> WorkerResult<()> {
-    self.call_cnt += 1;
-    Ok(())
-  }
-
-  async fn call_trigger_batch<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    event_li: &[TriggerEvent],
-    _host: &H,
-  ) -> WorkerResult<Vec<TriggerOutcome>> {
-    self.call_cnt += 1;
-    Ok(vec![TriggerOutcome::Ack; event_li.len()])
   }
 }

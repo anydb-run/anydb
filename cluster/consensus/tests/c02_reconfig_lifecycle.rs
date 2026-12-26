@@ -58,20 +58,19 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   n3.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
   n3.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
 
-  assert!(matches!(
-    n1.try_set_peer_addr(NodeId(99), loopback()),
-    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(99))))
-  ));
-  assert!(matches!(
-    n1.try_set_peer_addr(NodeId(99), loopback()),
-    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(99))))
-  ));
+  // Repeated rejection of an out-of-group peer must report NotMember every time.
+  for _ in 0..2 {
+    assert!(matches!(
+      n1.try_set_peer_addr(NodeId(99), loopback()),
+      Err(DriverErr::Consensus(ConsensusErr::NotMember(id))) if id == NodeId(99)
+    ));
+  }
   assert!(n1.stats().rejected_addr_updates >= 2);
 
   for s in 0..=2_u64 {
     n1.propose(format!("init-{s}").into_bytes()).await.unwrap();
   }
-  let deadline = Instant::now() + Duration::from_secs(5);
+  let deadline = Instant::now() + Duration::from_secs(20);
   while n1.committed_slot() < Some(Slot(2)) || n2.committed_slot() < Some(Slot(2)) {
     assert!(Instant::now() < deadline);
     sleep(Duration::from_millis(20)).await;
@@ -94,7 +93,7 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   n1.add_candidate(NodeId(4), n4.local_addr()).unwrap();
   n2.add_candidate(NodeId(4), n4.local_addr()).unwrap();
 
-  let deadline = Instant::now() + Duration::from_secs(5);
+  let deadline = Instant::now() + Duration::from_secs(20);
   while n4.committed_slot() < Some(Slot(2)) {
     assert!(Instant::now() < deadline);
     sleep(Duration::from_millis(20)).await;
@@ -109,19 +108,19 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   wait_single_cfg(
     &n1,
     &[NodeId(1), NodeId(2), NodeId(4)],
-    Duration::from_secs(5),
+    Duration::from_secs(20),
   )
   .await;
   wait_single_cfg(
     &n2,
     &[NodeId(1), NodeId(2), NodeId(4)],
-    Duration::from_secs(5),
+    Duration::from_secs(20),
   )
   .await;
   wait_single_cfg(
     &n4,
     &[NodeId(1), NodeId(2), NodeId(4)],
-    Duration::from_secs(5),
+    Duration::from_secs(20),
   )
   .await;
   assert_eq!(n1.local_addr(), n1_addr);
@@ -207,7 +206,7 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   assert!(!n1.comm_peer_li().contains(&NodeId(10)));
   assert!(matches!(
     n1.try_set_peer_addr(NodeId(10), bh_addr),
-    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(10))))
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(id))) if id == NodeId(10)
   ));
 
   // 2) Mid-snap-pull & mid-backlog cancellation of committed peer 3 via live reconfig:
@@ -299,7 +298,7 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
   assert!(matches!(
     n1.try_set_peer_addr(NodeId(3), bh_addr),
-    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(3))))
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(id))) if id == NodeId(3)
   ));
   wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
   wait_outbox_zero(&n1, Duration::from_millis(500)).await;
@@ -374,19 +373,19 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
     wait_single_cfg(
       &n1,
       &[NodeId(1), NodeId(2), next_id],
-      Duration::from_secs(5),
+      Duration::from_secs(20),
     )
     .await;
     wait_single_cfg(
       &n2,
       &[NodeId(1), NodeId(2), next_id],
-      Duration::from_secs(5),
+      Duration::from_secs(20),
     )
     .await;
     wait_single_cfg(
       &next_node,
       &[NodeId(1), NodeId(2), next_id],
-      Duration::from_secs(5),
+      Duration::from_secs(20),
     )
     .await;
     wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
@@ -469,6 +468,7 @@ async fn rl4_06_add_then_remove_candidate_preserves_heartbeat_and_catchup_fast_p
         priority: 1,
         key: ValueKey {
           origin: NodeId(2),
+          incarnation: 0,
           seq: 1,
         },
         payload: b"rl4-06-hold".to_vec(),

@@ -7,8 +7,8 @@ use anydb_fts::{
   key::{CHUNK_DOC_CNT, GinConfig},
   store::{GinStore, KvGinStore},
 };
-use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_mock_kv::spi::MockKvCluster;
+use fts_kernel::{TsConfig, TsQuery, TsVector};
 use hio::MockRuntime;
 
 use crate::support::{seq::SeqAlloc, *};

@@ -70,21 +70,24 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
 }
 
 #[test]
-fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
+fn gc_task_icode_round_trips_and_rejects_old_envelope() -> TestResult {
   let mut task = GcTask::new(7, 3, 90, 4096, vec![(vec![b'a'], vec![b'z'])]);
   task.drop_ts = 100;
   let raw = task.encode()?;
-  assert_eq!(raw[0], 8, "version 8 envelope");
-  assert_eq!(raw[4..12], 7_u64.to_be_bytes(), "big-endian task id");
   assert_eq!(GcTask::decode(&raw)?, task);
 
-  // Older envelope versions and raw non-envelope payloads must be rejected.
+  // Legacy versioned envelopes and raw non-icode payloads must be rejected.
   let mut old_shell = Vec::new();
   old_shell.extend_from_slice(b"GCTK");
   old_shell.push(4);
   assert!(matches!(
     GcTask::decode(&old_shell),
-    Err(Error::InvalidJob(_) | Error::Base(_))
+    Err(Error::InvalidJob(_))
+  ));
+  let legacy_v8 = [8_u8, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 7];
+  assert!(matches!(
+    GcTask::decode(&legacy_v8),
+    Err(Error::InvalidJob(_))
   ));
   Ok(())
 }
@@ -95,9 +98,10 @@ fn valkey_bounds_match_the_shared_biject_definition() {
     for org_gen in [0_u64, 9, u64::MAX] {
       for version in [0_u64, 1, u64::MAX - 1, u64::MAX, unbiject64(u64::MAX)] {
         let (start, end) = anydb_ddl::valkey_version_range(org, org_gen, 0, 9, version);
-        let want = anydb_base::valkey_version_bounds(OrgId::new(org), org_gen, 0, 9, version);
-        assert_eq!(start, want.0);
-        assert_eq!(end, want.1);
+        let (want_start, want_end) =
+          anydb_base::valkey_version_bounds_stack(OrgId::new(org), org_gen, 0, 9, version);
+        assert_eq!(start.as_slice(), want_start.as_slice());
+        assert_eq!(end.as_slice(), want_end.as_slice());
         let key = biject64(version);
         assert_eq!(start[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
         assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &key.to_be_bytes());

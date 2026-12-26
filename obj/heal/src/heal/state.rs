@@ -42,7 +42,16 @@ pub(crate) struct DriveProbe {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HealResumeState {
   pub(crate) scan_off: u64,
+  pub(crate) seq: u64,
   pub(crate) bad_mask: Vec<bool>,
+}
+
+pub(crate) struct ResumeWrite<'a> {
+  pub(crate) generation: u64,
+  pub(crate) key0: &'a ObjKey,
+  pub(crate) seq: u64,
+  pub(crate) scan_off: u64,
+  pub(crate) bad_mask: &'a [bool],
 }
 
 #[derive(Encode, Decode)]
@@ -51,11 +60,14 @@ struct WireResumeState {
   scan_off: u64,
   bad_mask: Vec<u8>,
   crc: u32,
+  #[icode(default)]
+  seq: u64,
 }
 
-fn state_crc(scan_off: u64, bad_mask: &[u8]) -> u32 {
-  let mut buf = Vec::with_capacity(8 + bad_mask.len());
+fn state_crc(scan_off: u64, seq: u64, bad_mask: &[u8]) -> u32 {
+  let mut buf = Vec::with_capacity(16 + bad_mask.len());
   buf.extend_from_slice(&scan_off.to_le_bytes());
+  buf.extend_from_slice(&seq.to_le_bytes());
   buf.extend_from_slice(bad_mask);
   crc32c(&buf)
 }
@@ -63,12 +75,13 @@ fn state_crc(scan_off: u64, bad_mask: &[u8]) -> u32 {
 impl HealResumeState {
   fn encode(&self) -> Vec<u8> {
     let bad_u8: Vec<u8> = self.bad_mask.iter().map(|&b| u8::from(b)).collect();
-    let crc = state_crc(self.scan_off, &bad_u8);
+    let crc = state_crc(self.scan_off, self.seq, &bad_u8);
     icode::encode(&WireResumeState {
       magic: STATE_MAGIC,
       scan_off: self.scan_off,
       bad_mask: bad_u8,
       crc,
+      seq: self.seq,
     })
   }
 
@@ -77,36 +90,37 @@ impl HealResumeState {
     if wire.magic != STATE_MAGIC || wire.bad_mask.len() != total {
       return None;
     }
-    if state_crc(wire.scan_off, &wire.bad_mask) != wire.crc {
+    if state_crc(wire.scan_off, wire.seq, &wire.bad_mask) != wire.crc {
       return None;
     }
     Some(Self {
       scan_off: wire.scan_off,
+      seq: wire.seq,
       bad_mask: wire.bad_mask.into_iter().map(|b| b != 0).collect(),
     })
   }
 }
 
-pub(crate) fn gen_stage_prefix(generation: u64) -> String {
-  format!("sys/heal/stage/{generation:016x}/")
+pub(crate) fn obj_stage_prefix(generation: u64, key0: &ObjKey) -> String {
+  format!("sys/heal/stage/{generation:016x}/obj/{}/", key0.as_str())
 }
 
 pub(crate) fn stage_key(
   generation: u64,
   target_idx: usize,
-  shard_key: &ObjKey,
+  key0: &ObjKey,
   off: u64,
 ) -> HealResult<ObjKey> {
   ObjKey::parse(&format!(
-    "sys/heal/stage/{generation:016x}/{target_idx}/{}/{off:016x}",
-    shard_key.as_str()
+    "sys/heal/stage/{generation:016x}/obj/{}/{target_idx}/{off:016x}",
+    key0.as_str()
   ))
   .map_err(obj_err)
 }
 
 fn state_key(generation: u64, key0: &ObjKey) -> HealResult<ObjKey> {
   ObjKey::parse(&format!(
-    "sys/heal/stage/{generation:016x}/state/{}",
+    "sys/heal/stage/{generation:016x}/obj/{}/state",
     key0.as_str()
   ))
   .map_err(obj_err)
@@ -119,16 +133,17 @@ pub(crate) async fn list_drive_stage<S: ObjStore>(
   shard_key_li: &[ObjKey],
   drive_bad: bool,
 ) -> HealResult<DriveProbe> {
-  let gen_prefix = gen_stage_prefix(generation);
-  let prefix: Box<str> = gen_prefix.as_str().into();
-  let (mut cursor, mut probe) = (
-    None,
-    DriveProbe {
-      raw_parts: Vec::new(),
-      orphan_keys: Vec::new(),
-      state_keys: Vec::new(),
-    },
-  );
+  let mut probe = DriveProbe {
+    raw_parts: Vec::new(),
+    orphan_keys: Vec::new(),
+    state_keys: Vec::new(),
+  };
+  if shard_key_li.is_empty() {
+    return Ok(probe);
+  }
+  let obj_prefix = obj_stage_prefix(generation, &shard_key_li[0]);
+  let prefix: Box<str> = obj_prefix.as_str().into();
+  let mut cursor = None;
   loop {
     let req = ListPageReq {
       prefix: prefix.clone(),
@@ -141,28 +156,20 @@ pub(crate) async fn list_drive_stage<S: ObjStore>(
       Err(err) => return Err(obj_err(err)),
     };
     for m in page.item_li {
-      let Some(rel) = m.key.as_str().strip_prefix(&gen_prefix) else {
+      let Some(rel) = m.key.as_str().strip_prefix(&obj_prefix) else {
         continue;
       };
-      if let Some(state_rest) = rel.strip_prefix("state/") {
-        if state_rest == shard_key_li[0].as_str() {
-          probe.state_keys.push((drive_idx, m.key));
-        }
+      if rel == "state" {
+        probe.state_keys.push((drive_idx, m.key));
         continue;
       }
-      let Some((target_str, rest)) = rel.split_once('/') else {
+      let Some((target_str, off_hex)) = rel.split_once('/') else {
         continue;
       };
       let Ok(target_idx) = target_str.parse::<usize>() else {
         continue;
       };
-      if target_idx >= shard_key_li.len() {
-        continue;
-      }
-      let Some((obj_part, off_hex)) = rest.rsplit_once('/') else {
-        continue;
-      };
-      if obj_part != shard_key_li[target_idx].as_str() {
+      if target_idx >= shard_key_li.len() || off_hex.contains('/') {
         continue;
       }
       if let Ok(off) = u64::from_str_radix(off_hex, 16)
@@ -191,51 +198,56 @@ pub(crate) async fn load_resume_state<S: ObjStore>(
   drive_li: &[S],
   state_keys: &[(usize, ObjKey)],
   bad: &mut [bool],
-) -> HealResult<u64> {
-  let mut max_scan_off = 0_u64;
+) -> HealResult<(u64, u64)> {
+  let mut decoded_li = Vec::with_capacity(state_keys.len());
   for (host_idx, key) in state_keys {
     match drive_li[*host_idx].get(key).await {
       Ok(obj) => {
         if let Some(st) = HealResumeState::decode(&obj.data, bad.len()) {
-          max_scan_off = max_scan_off.max(st.scan_off);
-          for (dst, &src) in bad.iter_mut().zip(&st.bad_mask) {
-            *dst |= src;
-          }
+          decoded_li.push(st);
         }
       }
       Err(ObjErr::NotFound | ObjErr::Corrupt { .. }) => {}
       Err(err) => return Err(obj_err(err)),
     }
   }
-  Ok(max_scan_off)
+  let Some(best_seq) = decoded_li.iter().map(|st| st.seq).max() else {
+    return Ok((0, 0));
+  };
+  let mut max_scan_off = 0_u64;
+  for st in decoded_li {
+    if st.seq != best_seq {
+      continue;
+    }
+    max_scan_off = max_scan_off.max(st.scan_off);
+    for (dst, &src) in bad.iter_mut().zip(&st.bad_mask) {
+      *dst |= src;
+    }
+  }
+  Ok((max_scan_off, best_seq))
 }
 
 pub(crate) async fn persist_resume_state<S: ObjStore>(
   drive_li: &[S],
-  generation: u64,
-  key0: &ObjKey,
-  scan_off: u64,
-  bad_mask: &[bool],
+  req: ResumeWrite<'_>,
 ) -> HealResult<()> {
-  let skey = state_key(generation, key0)?;
+  let skey = state_key(req.generation, req.key0)?;
   let payload = HealResumeState {
-    scan_off,
-    bad_mask: bad_mask.to_vec(),
+    scan_off: req.scan_off,
+    seq: req.seq,
+    bad_mask: req.bad_mask.to_vec(),
   }
   .encode();
   let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
   let mut saved = 0_usize;
   let mut last_err: Option<HealErr> = None;
   for (idx, drive) in drive_li.iter().enumerate() {
-    if bad_mask[idx] {
+    if req.bad_mask[idx] {
       continue;
     }
     match drive.put(&skey, &payload, cond.clone()).await {
       Ok(_) => {
         saved += 1;
-        if saved >= 2 {
-          return Ok(());
-        }
       }
       Err(err) => last_err = Some(obj_err(err)),
     }

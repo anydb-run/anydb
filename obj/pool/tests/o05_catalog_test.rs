@@ -750,8 +750,8 @@ async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
     .unwrap();
   assert_eq!(
     meta.obj_meta_get_cnt.get() - meta_gets_before,
-    50,
-    "list_page_ec must incur zero tombstone meta.get lookups"
+    0,
+    "list_page_ec must incur zero meta.get lookups"
   );
   assert_eq!(page.item_li.len(), 50);
   assert!(!page.truncated);

@@ -1,7 +1,7 @@
 //! Thin `SVC_LEASE` wire protocol shared between witness RPC server and remote KV lease clients.
 
 use anydb_spi_cluster::DriverErr;
-use anydb_spi_type::{Epoch, NodeId};
+use anydb_spi_type::{Epoch, NodeId, TopoVer};
 
 /// `hio_rpc` service identifier for external shard lease operations on `peer_listen + 2`.
 pub const SVC_LEASE: u32 = 0x31;
@@ -20,7 +20,8 @@ pub const M_LEASE_VERIFY: u32 = 5;
 pub const M_LEASE_VIEW: u32 = 6;
 
 /// Wire request for [`M_LEASE_BEGIN_HANDOFF`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeaseBeginHandoffReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -29,7 +30,8 @@ pub struct LeaseBeginHandoffReq {
 }
 
 /// Wire request for [`M_LEASE_PUBLISH`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeasePublishReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -42,7 +44,8 @@ pub struct LeasePublishReq {
 }
 
 /// Wire request for [`M_LEASE_RENEW`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeaseRenewReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -57,7 +60,8 @@ pub struct LeaseRenewReq {
 }
 
 /// Wire request for [`M_LEASE_REVOKE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeaseRevokeReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -70,7 +74,8 @@ pub struct LeaseRevokeReq {
 }
 
 /// Wire request for [`M_LEASE_VERIFY`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeaseVerifyReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -83,7 +88,8 @@ pub struct LeaseVerifyReq {
 }
 
 /// Wire request for [`M_LEASE_VIEW`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct LeaseViewReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -92,7 +98,8 @@ pub struct LeaseViewReq {
 }
 
 /// Wire representation of [`super::ShardAuthView`] plus authoritative lease sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct WireLeaseView {
   /// Highest fenced epoch recorded for the shard.
   pub fenced_epoch: u64,
@@ -122,11 +129,22 @@ pub enum WireLeaseErr {
     /// Actual epoch provided.
     actual: u64,
   },
+  /// Precondition topology version mismatch.
+  StaleVer {
+    /// Authoritative topology version.
+    expected: u64,
+    /// Supplied precondition topology version.
+    actual: u64,
+  },
   /// Another node holds the lease.
   NotLeader {
     /// Known owner hint.
     hint: Option<u64>,
   },
+  /// Peer or quorum isolated by a network partition.
+  Partitioned(u64),
+  /// Target node is unknown or not routable.
+  NotRoutable(u64),
   /// Resource or lease not found.
   NotFound(String),
   /// Invalid caller input.
@@ -152,15 +170,21 @@ impl From<&DriverErr> for WireLeaseErr {
         expected: expected.0,
         actual: actual.0,
       },
+      DriverErr::StaleVer { expected, actual } => Self::StaleVer {
+        expected: expected.0,
+        actual: actual.0,
+      },
       DriverErr::NotLeader { hint } => Self::NotLeader {
         hint: hint.map(|n| n.0),
       },
+      DriverErr::Partitioned(node) => Self::Partitioned(node.0),
+      DriverErr::NotRoutable(node) => Self::NotRoutable(node.0),
       DriverErr::NotFound(m) => Self::NotFound(m.to_string()),
       DriverErr::InvalidInput(m) => Self::InvalidInput(m.to_string()),
       DriverErr::Io(m) => Self::Io(m.to_string()),
       DriverErr::TornLog { offset } => Self::TornLog { offset: *offset },
       DriverErr::Internal(m) => Self::Internal(m.to_string()),
-      _ => Self::Internal(err.to_string()),
+      other => Self::Internal(other.to_string()),
     }
   }
 }
@@ -175,9 +199,15 @@ impl From<WireLeaseErr> for DriverErr {
         expected: Epoch(expected),
         actual: Epoch(actual),
       },
+      WireLeaseErr::StaleVer { expected, actual } => Self::StaleVer {
+        expected: TopoVer(expected),
+        actual: TopoVer(actual),
+      },
       WireLeaseErr::NotLeader { hint } => Self::NotLeader {
         hint: hint.map(NodeId),
       },
+      WireLeaseErr::Partitioned(node) => Self::Partitioned(NodeId(node)),
+      WireLeaseErr::NotRoutable(node) => Self::NotRoutable(NodeId(node)),
       WireLeaseErr::NotFound(m) => Self::NotFound(m.into()),
       WireLeaseErr::InvalidInput(m) => Self::InvalidInput(m.into()),
       WireLeaseErr::Io(m) => Self::Io(m.into()),

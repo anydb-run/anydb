@@ -1,11 +1,11 @@
 //! Built-in PostgreSQL `vector` (`pgvector`) extension for `anydb`.
 //!
-//! Every distance kernel delegates to [`anydb_tuple::VectorFloat32Ref`] so the
-//! plugin agrees bit-for-bit with TiKV coprocessor pushdown and the expression
-//! layer: accumulation happens in `f32`, the final root/projection widens to
-//! `f64`. Inputs are validated against pgvector's limits (1..=16000 finite
-//! dimensions) before a kernel runs, and text literals follow pgvector's
-//! `[1, 2, 3]` syntax.
+//! Every distance kernel delegates to [`anydb_tuple::VectorFloat32Ref`]
+//! (`vec_dist` SIMD kernels) so the plugin agrees with the expression layer
+//! and pgvector semantics: accumulation happens in `f32`, the final
+//! root/projection widens to `f64`. Inputs are validated against pgvector's
+//! limits (1..=16000 finite dimensions) before a kernel runs, and text
+//! literals follow pgvector's `[1, 2, 3]` syntax.
 
 use core::result::Result as CoreResult;
 use std::borrow::Cow;

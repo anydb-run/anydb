@@ -1,8 +1,10 @@
-use super::*;
-use super::exists::exists_ne_outer_col_ty;
-use super::key::{direct_col_slot, eval_key_expr_sync, scalar_expr_may_signal};
-use super::plan::{DecorrelatedExists, OuterKeyExpr};
-use super::prefix::fill_outer_stack;
+use super::{
+  exists::exists_ne_outer_col_ty,
+  key::{direct_col_slot, eval_key_expr_sync, scalar_expr_may_signal},
+  plan::{DecorrelatedExists, OuterKeyExpr},
+  prefix::fill_outer_stack,
+  *,
+};
 
 /// Charged memory bytes per distinct key in [`ExistsIntSet`].
 ///
@@ -94,9 +96,9 @@ pub(super) fn non_null_i64_datum(value: Datum<'_>, kind: ExistsIntKey) -> Result
   if value.is_null() {
     return Ok(None);
   }
-  datum_as_i64(value, kind)
-    .map(Some)
-    .ok_or(Error::Invalid("exists integer value does not match key domain"))
+  datum_as_i64(value, kind).map(Some).ok_or(Error::Invalid(
+    "exists integer value does not match key domain",
+  ))
 }
 
 /// Extracts a non-null `i64` from an owned datum, rejecting domain conflicts.
@@ -105,9 +107,9 @@ fn non_null_i64_owned(value: &OwnedDatum, kind: ExistsIntKey) -> Result<Option<i
   if value.is_null() {
     return Ok(None);
   }
-  owned_as_i64(value, kind)
-    .map(Some)
-    .ok_or(Error::Invalid("exists integer value does not match key domain"))
+  owned_as_i64(value, kind).map(Some).ok_or(Error::Invalid(
+    "exists integer value does not match key domain",
+  ))
 }
 
 /// Compact per-key state for an exact integer `<>` residual.

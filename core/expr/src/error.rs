@@ -8,8 +8,8 @@ use anydb_base::{
   SQLSTATE_INVALID_REGULAR_EXPRESSION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
   SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_UNDEFINED_FUNCTION,
 };
-use anydb_fts_core::TsError;
 use anydb_int::ExtIntError;
+use fts_kernel::TsError;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].

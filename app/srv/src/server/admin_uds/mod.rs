@@ -4,19 +4,17 @@
 //! (challenge/HMAC-SHA256 node-key signed root password reset) matching
 //! `anydb_cli`'s local UDS protocol.
 
-use core::{cell::Cell, future::Future, str, time::Duration};
-#[cfg(unix)]
-use std::{
-  fs,
-  io::ErrorKind,
-  os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-};
+#[cfg(feature = "mail_send")]
+use core::str;
+use core::{cell::Cell, future::Future, time::Duration};
 use std::{
   path::{Path, PathBuf},
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_base::admin_uds::{
+  self as base_admin_uds, MAX_UDS_FRAME_BYTE, current_epoch_ms, random_challenge_nonce,
+};
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
 #[cfg(feature = "mail_send")]
@@ -24,33 +22,39 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{
-  Either, IoResult, current_net_core, fs as hio_fs,
+  Either, IoResult,
+  buf::WriteRentExt,
+  fs as hio_fs,
   net::retry_accept,
-  select, spawn_blocking, try_spawn_local_in,
+  select, try_spawn_local_in,
   uds::{UnixListener, UnixStream},
 };
 use hio_exec::timeout;
 use hio_sync::Gate;
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
-use hmac::{Hmac, KeyInit, Mac};
+use hio_trait::AsyncReadRent;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 mod bootstrap;
+#[cfg(feature = "role-kv")]
+pub(crate) use bootstrap::register_local_cache_ctrl;
 pub use bootstrap::{
   BootGate, ensure_startup_bootstrap, ensure_startup_bootstrap_wait,
   ensure_startup_bootstrap_wait_with, spawn_bootstrap_poll_watcher,
 };
+use bootstrap::{
+  bind_0600_admin_uds, enforce_socket_mode_async, handle_cache_resize_req, handle_cache_stats_req,
+  load_node_private_key,
+};
 
+#[cfg(feature = "role-kv")]
+use super::node_kv::NodeCacheCtrl;
 use super::sched::BACKGROUND_GROUP;
 use crate::error::{Error, Result};
 #[cfg(feature = "mail_send")]
 use crate::service::init_root_mail_base;
 
-type HmacSha256 = Hmac<Sha256>;
-
 /// Maximum request payload bytes accepted per admin UDS connection.
-const MAX_UDS_REQ_BYTE: usize = 64 * 1024;
+const MAX_UDS_REQ_BYTE: usize = MAX_UDS_FRAME_BYTE;
 /// Maximum handshake duration per accepted admin UDS connection.
 const ADMIN_UDS_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent admin UDS connections accepted per core.
@@ -118,6 +122,13 @@ pub enum AdminUdsRequest {
     new_password: String,
     /// Hex-encoded HMAC-SHA256 signature computed with the node private key.
     signature_hex: String,
+  },
+  /// Read-only snapshot of per-node hybrid cache metrics (`SY1_33`).
+  CacheStats,
+  /// Dynamic per-core `S3Fifo` memory limit resize request (`SY1_33`).
+  CacheResize {
+    /// Target per-core memory limit in bytes.
+    mem_max_byte: u64,
   },
 }
 
@@ -214,45 +225,6 @@ impl<B: KvStore + Clone, O: ObjStore + Clone> PostInitHook for MailPostInit<B, O
   }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
-fn decode_hex(raw: &str) -> Option<Vec<u8>> {
-  let bytes = raw.trim().as_bytes();
-  if !bytes.len().is_multiple_of(2) || bytes.is_empty() {
-    return None;
-  }
-  let mut out = Vec::with_capacity(bytes.len() / 2);
-  for chunk in bytes.as_chunks::<2>().0 {
-    let hi = (chunk[0] as char).to_digit(16)? as u8;
-    let lo = (chunk[1] as char).to_digit(16)? as u8;
-    out.push((hi << 4) | lo);
-  }
-  Some(out)
-}
-
-fn current_epoch_ms() -> Result<u64> {
-  let dur = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_err(|err| Error::Server(format!("system clock before unix epoch: {err}")))?;
-  u64::try_from(dur.as_millis())
-    .map_err(|_| Error::Server(String::from("system clock epoch ms overflow")))
-}
-
-fn random_challenge_nonce() -> Result<String> {
-  let mut bytes = [0u8; 16];
-  getrandom::fill(&mut bytes)
-    .map_err(|err| Error::Server(format!("challenge rng failed: {err}")))?;
-  Ok(encode_hex(&bytes))
-}
-
 /// Constant-time verification of a `recover-root` HMAC-SHA256 node-key signature.
 pub fn verify_recover_signature(
   node_key: &[u8],
@@ -262,150 +234,29 @@ pub fn verify_recover_signature(
   new_password: &str,
   signature_hex: &str,
 ) -> Result<bool> {
-  if node_key.is_empty() {
-    return Err(Error::Invalid(String::from(
-      "node private key must not be empty",
-    )));
-  }
-  let Some(sig_bytes) = decode_hex(signature_hex) else {
-    return Ok(false);
-  };
-  let digest_key = Sha256::digest(node_key);
-  let mut mac = HmacSha256::new_from_slice(&digest_key)
-    .map_err(|_| Error::Invalid(String::from("invalid node private key length")))?;
-  let msg = format!("recover-root:{nonce_hex}:{ts_ms}:{admin_user}:{new_password}");
-  mac.update(msg.as_bytes());
-  Ok(mac.verify_slice(&sig_bytes).is_ok())
+  base_admin_uds::verify_recover_signature(
+    node_key,
+    nonce_hex,
+    ts_ms,
+    admin_user,
+    new_password,
+    signature_hex,
+  )
+  .map_err(|err| Error::Invalid(err.to_string()))
 }
 
-#[cfg(unix)]
-fn check_socket_mode_sync(path: &Path) -> Result<()> {
-  let meta = fs::symlink_metadata(path).map_err(|err| {
-    Error::Server(format!(
-      "admin socket `{}` is unavailable: {err}",
-      path.display()
-    ))
-  })?;
-  if !meta.file_type().is_socket() {
-    return Err(Error::Server(format!(
-      "admin endpoint `{}` is not a unix socket",
-      path.display()
-    )));
-  }
-  let mode = meta.mode() & 0o777;
-  if mode != 0o600 {
-    return Err(Error::Server(format!(
-      "admin socket `{}` must keep 0600 permissions, got {:04o}",
-      path.display(),
-      mode
-    )));
-  }
-  Ok(())
-}
-
-#[cfg(unix)]
-async fn is_existing_unix_socket(path: &Path) -> Result<bool> {
-  let owned = path.to_path_buf();
-  spawn_blocking(move || match fs::symlink_metadata(&owned) {
-    Ok(meta) => Ok(meta.file_type().is_socket()),
-    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-    Err(err) => Err(Error::Server(format!(
-      "failed to stat admin socket `{}`: {err}",
-      owned.display()
-    ))),
-  })
-  .await
-  .map_err(|err| Error::Server(format!("admin socket probe task failed: {err}")))?
-}
-
-#[cfg(unix)]
-async fn enforce_socket_mode_async(path: &Path) -> Result<()> {
-  let owned = path.to_path_buf();
-  spawn_blocking(move || check_socket_mode_sync(&owned))
-    .await
-    .map_err(|err| Error::Server(format!("admin socket mode check failed: {err}")))?
-}
-
-#[cfg(not(unix))]
-async fn enforce_socket_mode_async(_path: &Path) -> Result<()> {
-  Err(Error::Server(String::from(
-    "local unix domain socket admin protocol requires a unix host",
-  )))
-}
-
-#[cfg(unix)]
-async fn set_socket_mode_0600_async(path: &Path) -> Result<()> {
-  let owned = path.to_path_buf();
-  spawn_blocking(move || {
-    fs::set_permissions(&owned, fs::Permissions::from_mode(0o600)).map_err(|err| {
-      Error::Server(format!(
-        "failed to chmod 0600 admin uds `{}`: {err}",
-        owned.display()
-      ))
-    })?;
-    check_socket_mode_sync(&owned)
-  })
-  .await
-  .map_err(|err| Error::Server(format!("admin socket chmod task failed: {err}")))?
-}
-
-async fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
-  #[cfg(unix)]
-  {
-    let stat = hio_fs::metadata(path).await.map_err(|err| {
-      Error::Invalid(format!(
-        "node private key `{}` is unreadable: {err}",
-        path.display()
-      ))
-    })?;
-    let mode = stat.mode & 0o077;
-    if mode != 0 {
-      return Err(Error::Invalid(format!(
-        "node private key `{}` must not be group/world accessible (got {:04o})",
-        path.display(),
-        stat.mode & 0o777
-      )));
-    }
-  }
-  let raw = hio_fs::read(path).await.map_err(|err| {
-    Error::Invalid(format!(
-      "node private key `{}` read failed: {err}",
-      path.display()
-    ))
-  })?;
-  let cleaned = match str::from_utf8(&raw) {
-    Ok(text) => text.trim().as_bytes().to_vec(),
-    Err(_) => raw,
-  };
-  if cleaned.is_empty() {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` is empty",
-      path.display()
-    )));
-  }
-  Ok(cleaned)
-}
-
-async fn write_all_uds(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
-  let mut offset = 0usize;
-  while offset < data.len() {
-    let chunk = data[offset..].to_vec();
-    let (res, _) = stream.write(chunk).await;
-    let wrote = res.map_err(|err| Error::Server(format!("admin uds write failed: {err}")))?;
-    if wrote == 0 {
-      return Err(Error::Server(String::from(
-        "admin uds closed while writing",
-      )));
-    }
-    offset = offset.saturating_add(wrote);
-  }
+async fn write_all_uds(stream: &mut UnixStream, data: Vec<u8>) -> Result<()> {
+  let (res, _) = stream.write_all(data).await;
+  res.map_err(|err| Error::Server(format!("admin uds write failed: {err}")))?;
   Ok(())
 }
 
 async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
   let mut collected = Vec::new();
+  let mut buf = vec![0u8; 1024];
   loop {
-    let (res, buf) = stream.read(vec![0u8; 1024]).await;
+    let (res, returned) = stream.read(buf).await;
+    buf = returned;
     let n = res.map_err(|err| Error::Server(format!("admin uds read failed: {err}")))?;
     if n == 0 {
       break;
@@ -430,6 +281,8 @@ struct AdminChallengeCtx<'a, B, P> {
   node_key_path: Option<&'a Path>,
   gate: &'a BootGate,
   post_init: &'a P,
+  #[cfg(feature = "role-kv")]
+  cache_ctrl: Option<&'a NodeCacheCtrl>,
   expected_nonce: &'a str,
   expected_ts_ms: u64,
 }
@@ -443,6 +296,8 @@ async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
     node_key_path,
     gate,
     post_init,
+    #[cfg(feature = "role-kv")]
+    cache_ctrl,
     expected_nonce,
     expected_ts_ms,
   } = ctx;
@@ -474,7 +329,10 @@ async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
       .await
       {
         bootstrap::InitOutcome::Initialized(message) => {
-          let now_ms = current_epoch_ms().unwrap_or(expected_ts_ms);
+          let now_ms = match current_epoch_ms() {
+            Ok(ms) => ms,
+            Err(_) => expected_ts_ms,
+          };
           if let Err(err) = post_init.run(now_ms).await {
             return AdminUdsResponse {
               ok: false,
@@ -589,6 +447,26 @@ async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
         },
       }
     }
+    AdminUdsRequest::CacheStats => {
+      #[cfg(feature = "role-kv")]
+      {
+        handle_cache_stats_req(cache_ctrl).await
+      }
+      #[cfg(not(feature = "role-kv"))]
+      {
+        handle_cache_stats_req().await
+      }
+    }
+    AdminUdsRequest::CacheResize { mem_max_byte } => {
+      #[cfg(feature = "role-kv")]
+      {
+        handle_cache_resize_req(cache_ctrl, mem_max_byte).await
+      }
+      #[cfg(not(feature = "role-kv"))]
+      {
+        handle_cache_resize_req(mem_max_byte).await
+      }
+    }
   }
 }
 
@@ -598,9 +476,10 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   node_key_path: Option<&Path>,
   gate: &BootGate,
   post_init: &P,
+  #[cfg(feature = "role-kv")] cache_ctrl: Option<&NodeCacheCtrl>,
 ) -> Result<()> {
-  let nonce_hex = random_challenge_nonce()?;
-  let ts_ms = current_epoch_ms()?;
+  let nonce_hex = random_challenge_nonce().map_err(|err| Error::Server(err.to_string()))?;
+  let ts_ms = current_epoch_ms().map_err(|err| Error::Server(err.to_string()))?;
   let challenge = AdminUdsChallenge {
     nonce_hex: nonce_hex.clone(),
     ts_ms,
@@ -608,7 +487,7 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   let mut challenge_line = sonic_rs::to_string(&challenge)
     .map_err(|err| Error::Server(format!("challenge encode failed: {err}")))?;
   challenge_line.push('\n');
-  write_all_uds(&mut stream, challenge_line.as_bytes()).await?;
+  write_all_uds(&mut stream, challenge_line.into_bytes()).await?;
 
   let req_line = read_line_uds(&mut stream).await?;
   let resp = match sonic_rs::from_str::<AdminUdsRequest>(req_line.trim()) {
@@ -619,6 +498,8 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
           node_key_path,
           gate,
           post_init,
+          #[cfg(feature = "role-kv")]
+          cache_ctrl,
           expected_nonce: &nonce_hex,
           expected_ts_ms: ts_ms,
         },
@@ -634,7 +515,7 @@ async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
   let mut out_line = sonic_rs::to_string(&resp)
     .map_err(|err| Error::Server(format!("response encode failed: {err}")))?;
   out_line.push('\n');
-  write_all_uds(&mut stream, out_line.as_bytes()).await?;
+  write_all_uds(&mut stream, out_line.into_bytes()).await?;
   let _ = stream.shutdown(hio_trait::Shutdown::Both).await;
   let _ = stream.close().await;
   Ok(())
@@ -648,7 +529,43 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
   gate: BootGate,
   stop: &Shutdown,
 ) -> Result<()> {
-  spawn_admin_uds_inner(plane, socket_path, node_key_path, gate, stop, NoPostInit).await
+  spawn_admin_uds_inner(
+    plane,
+    AdminUdsOpts {
+      socket_path,
+      node_key_path,
+      gate,
+      post_init: NoPostInit,
+      #[cfg(feature = "role-kv")]
+      cache_ctrl: None,
+    },
+    stop,
+  )
+  .await
+}
+
+/// Binds the strict `0600` local admin Unix socket with an explicit [`NodeCacheCtrl`] (`SY1_33`).
+#[cfg(feature = "role-kv")]
+pub async fn spawn_admin_uds_task_with_cache<B: KvStore + Clone + 'static>(
+  plane: Rc<TenantPlane<B>>,
+  socket_path: PathBuf,
+  node_key_path: Option<PathBuf>,
+  gate: BootGate,
+  stop: &Shutdown,
+  cache_ctrl: NodeCacheCtrl,
+) -> Result<()> {
+  spawn_admin_uds_inner(
+    plane,
+    AdminUdsOpts {
+      socket_path,
+      node_key_path,
+      gate,
+      post_init: NoPostInit,
+      cache_ctrl: Some(cache_ctrl),
+    },
+    stop,
+  )
+  .await
 }
 
 /// Binds the strict `0600` local admin Unix socket with optional root `mail_cname_base` init (`ML10`).
@@ -668,49 +585,44 @@ pub async fn spawn_admin_uds_task_with_mail<
     backend: plane.store().clone(),
     cfg: mail_init,
   };
-  spawn_admin_uds_inner(plane, socket_path, node_key_path, gate, stop, post_init).await
+  spawn_admin_uds_inner(
+    plane,
+    AdminUdsOpts {
+      socket_path,
+      node_key_path,
+      gate,
+      post_init,
+      #[cfg(feature = "role-kv")]
+      cache_ctrl: None,
+    },
+    stop,
+  )
+  .await
+}
+
+struct AdminUdsOpts<P> {
+  socket_path: PathBuf,
+  node_key_path: Option<PathBuf>,
+  gate: BootGate,
+  post_init: P,
+  #[cfg(feature = "role-kv")]
+  cache_ctrl: Option<NodeCacheCtrl>,
 }
 
 async fn spawn_admin_uds_inner<B: KvStore + Clone + 'static, P: PostInitHook + Clone + 'static>(
   plane: Rc<TenantPlane<B>>,
-  socket_path: PathBuf,
-  node_key_path: Option<PathBuf>,
-  gate: BootGate,
+  opts: AdminUdsOpts<P>,
   stop: &Shutdown,
-  post_init: P,
 ) -> Result<()> {
-  if let Some(parent) = socket_path.parent()
-    && !parent.as_os_str().is_empty()
-  {
-    hio_fs::create_dir_all(parent).await.map_err(|err| {
-      Error::Server(format!(
-        "failed to create admin socket dir `{}`: {err}",
-        parent.display()
-      ))
-    })?;
-  }
-  #[cfg(unix)]
-  if is_existing_unix_socket(&socket_path).await? {
-    match UnixStream::connect(current_net_core(), &socket_path).await {
-      Ok(probe) => {
-        let _ = probe.close().await;
-      }
-      Err(_) => {
-        let _ = hio_fs::remove_file(&socket_path).await;
-      }
-    }
-  }
-  let listener = UnixListener::bind(current_net_core(), &socket_path).map_err(|err| {
-    Error::Server(format!(
-      "failed to bind admin uds `{}`: {err}",
-      socket_path.display()
-    ))
-  })?;
-  #[cfg(unix)]
-  if let Err(err) = set_socket_mode_0600_async(&socket_path).await {
-    let _ = hio_fs::remove_file(&socket_path).await;
-    return Err(err);
-  }
+  let AdminUdsOpts {
+    socket_path,
+    node_key_path,
+    gate,
+    post_init,
+    #[cfg(feature = "role-kv")]
+    cache_ctrl,
+  } = opts;
+  let listener = bind_0600_admin_uds(&socket_path).await?;
   let task_stop = stop.clone();
   let active_conns = Rc::new(Cell::new(0usize));
   let conn_gate = Rc::new(Gate::new());
@@ -734,6 +646,8 @@ async fn spawn_admin_uds_inner<B: KvStore + Clone + 'static, P: PostInitHook + C
           let client_gate = gate.clone();
           let client_stop = task_stop.clone();
           let client_post_init = post_init.clone();
+          #[cfg(feature = "role-kv")]
+          let client_cache_ctrl = cache_ctrl.clone();
           if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             let _permit = permit;
             let _guard = guard;
@@ -752,6 +666,8 @@ async fn spawn_admin_uds_inner<B: KvStore + Clone + 'static, P: PostInitHook + C
                   client_key.as_deref(),
                   &client_gate,
                   &client_post_init,
+                  #[cfg(feature = "role-kv")]
+                  client_cache_ctrl.as_ref(),
                 ),
               ),
             )

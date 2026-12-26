@@ -52,13 +52,14 @@ pub(super) struct PendingUnlockQueue {
   buckets: HashMap<u64, TxnUnlockBucket>,
   order: VecDeque<u64>,
   total_items: usize,
+  in_flight: usize,
   dropped_overflow_cnt: u64,
   draining: bool,
 }
 
 impl PendingUnlockQueue {
   pub(super) fn len(&self) -> usize {
-    self.total_items
+    self.total_items.saturating_add(self.in_flight)
   }
 
   pub(super) fn dropped_overflow_cnt(&self) -> u64 {
@@ -66,7 +67,7 @@ impl PendingUnlockQueue {
   }
 
   fn push_item(&mut self, txn_id: u64, item: PendingUnlockItem, now_ms: u64) {
-    if self.total_items >= MAX_PENDING_UNLOCK_ENTRY {
+    if self.len() >= MAX_PENDING_UNLOCK_ENTRY && self.total_items > 0 {
       self.evict_one(now_ms);
     }
     if let Some(bucket) = self.buckets.get_mut(&txn_id) {
@@ -122,7 +123,7 @@ impl PendingUnlockQueue {
       if empty {
         let _ = self.order.pop_front();
         self.buckets.remove(&oldest_tid);
-        if self.total_items < MAX_PENDING_UNLOCK_ENTRY {
+        if self.len() < MAX_PENDING_UNLOCK_ENTRY {
           return;
         }
       }
@@ -147,6 +148,7 @@ impl PendingUnlockQueue {
         self.buckets.insert(txn_id, bucket);
       }
       if !out.is_empty() {
+        self.in_flight = self.in_flight.saturating_add(out.len());
         return Some((txn_id, out));
       }
     }
@@ -231,8 +233,10 @@ async fn drain_pending_unlock_q<S: KvLocalStore + 'static>(
     let progressed = !confirmed.is_empty();
     let mut requeue = false;
     let now_ms = hio_exec::try_now_ms().unwrap_or_else(|_| store.now_ms.get());
+    let batch_len = batch_li.len();
     {
       let mut q = pending_unlock_q.borrow_mut();
+      q.in_flight = q.in_flight.saturating_sub(batch_len);
       for item in batch_li {
         if !confirmed.contains(&item.key) && item.attempt + 1 < MAX_BG_UNLOCK_ATTEMPT {
           q.push_item(
@@ -246,7 +250,7 @@ async fn drain_pending_unlock_q<S: KvLocalStore + 'static>(
           requeue = true;
         }
       }
-      if q.len() == 0 {
+      if q.total_items == 0 {
         q.draining = false;
         return;
       }

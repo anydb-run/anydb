@@ -1,21 +1,25 @@
 //! Resident-handle CRC32C-framed commit WAL (`catalog.wal`) with streaming aligned recovery.
 
-use core::mem::size_of;
+use core::mem::{size_of, take};
 use std::{
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
 };
 
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult};
+use anydb_spi_obj::{ObjErr, ObjResult};
 use crc32c_simd::crc32c;
 use hio::fs::{File, open_opt};
+use hio_buf::Slice;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32},
 };
 
 use crate::{
-  catalog::{CommitOp, CommitRecord},
+  catalog::{
+    CommitOp, CommitRecord,
+    format::{encode_header_crc_frame, verify_crc32c_tail},
+  },
   cfg::SyncPolicy,
   format::{SECTOR_ALIGN, unpack_meta_flags},
 };
@@ -67,11 +71,6 @@ fn header_checksum(hdr: &WalFrameHeader) -> u32 {
   crc32c(&hdr.as_bytes()[..WAL_HDR_CRC_COVER])
 }
 
-#[inline]
-fn payload_checksum(payload: &[u8]) -> u32 {
-  crc32c(payload)
-}
-
 /// Encodes one [`CommitRecord`] into a 16-byte header-protected WAL frame.
 pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
   let payload = icode::encode(rec);
@@ -90,12 +89,7 @@ pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
     hdr_crc32c: U32::new(0),
   };
   hdr.hdr_crc32c = U32::new(header_checksum(&hdr));
-  let payload_crc = U32::new(payload_checksum(&payload));
-  let mut out = Vec::with_capacity(WAL_HEAD_LEN + payload.len() + WAL_TAIL_CRC_LEN);
-  out.extend_from_slice(hdr.as_bytes());
-  out.extend_from_slice(&payload);
-  out.extend_from_slice(payload_crc.as_bytes());
-  Ok(out)
+  Ok(encode_header_crc_frame(hdr.as_bytes(), &payload))
 }
 
 /// Resident async write handle for `catalog.wal` eliminating per-write `open`/`close` churn.
@@ -214,6 +208,17 @@ fn validate_torn_header_prefix(prefix: &[u8]) -> ObjResult<()> {
       actual: 1,
     });
   }
+  if prefix.len() >= 12
+    && let Ok(len_val) = U32::ref_from_bytes(&prefix[8..12])
+  {
+    let len = len_val.get() as usize;
+    if len == 0 || len > MAX_WAL_FRAME {
+      return Err(ObjErr::Corrupt {
+        expected: MAX_WAL_FRAME as u32,
+        actual: len_val.get(),
+      });
+    }
+  }
   Ok(())
 }
 
@@ -242,14 +247,47 @@ fn is_eof_sector_tear(
   }
   let align = SECTOR_ALIGN as u64;
   let end_off = abs_frame_off.saturating_add(frame_bytes.len() as u64);
-  let start_sec = abs_frame_off / align;
-  let end_sec = end_off.saturating_sub(1) / align;
-  if end_sec <= start_sec {
-    return false;
+  let min_tear_off = abs_frame_off.saturating_add(WAL_HEAD_LEN as u64);
+  let mut sec_off = ((abs_frame_off / align) + 1).saturating_mul(align);
+  while sec_off < end_off {
+    if sec_off >= min_tear_off {
+      let split = (sec_off - abs_frame_off) as usize;
+      if frame_bytes[split..].iter().all(|&b| b == 0) {
+        return true;
+      }
+    }
+    sec_off = sec_off.saturating_add(align);
   }
-  let next_sec_abs = (start_sec + 1) * align;
-  let split = (next_sec_abs - abs_frame_off) as usize;
-  split < frame_bytes.len() && frame_bytes[split..].iter().all(|&b| b == 0)
+  false
+}
+
+async fn read_append_in_place(
+  file: &File,
+  win: &mut Vec<u8>,
+  read_off: u64,
+  take_len: usize,
+) -> ObjResult<()> {
+  if take_len == 0 {
+    return Ok(());
+  }
+  let existing = win.len();
+  let mut buf = take(win);
+  buf.resize(existing + take_len, 0);
+  let view = match Slice::new_mut_keep(buf, existing, existing + take_len) {
+    Ok(v) => v,
+    Err((err, back)) => {
+      *win = back;
+      win.truncate(existing);
+      return Err(ObjErr::Backend(Box::from(err.to_string())));
+    }
+  };
+  let (res, ret) = file.read_exact_at(view, read_off).await;
+  *win = ret.into_inner();
+  if let Err(err) = res {
+    win.truncate(existing);
+    return Err(map_io(err));
+  }
+  Ok(())
 }
 
 /// Streams WAL frames at or after `from_off` using a bounded 64 KiB aligned window.
@@ -298,14 +336,10 @@ where
       let existing = win.len();
       let want = (WAL_STREAM_WINDOW - existing).min(unread as usize);
       if want > 0 {
-        let mut chunk = vec![0_u8; want];
-        let (res, filled) = file.read_exact_at(chunk, read_off).await;
-        if let Err(err) = res {
+        if let Err(err) = read_append_in_place(&file, &mut win, read_off, want).await {
           let _ = file.close().await;
-          return Err(map_io(err));
+          return Err(err);
         }
-        chunk = filled;
-        win.extend_from_slice(&chunk);
         read_off = read_off.saturating_add(want as u64);
       }
     }
@@ -430,15 +464,13 @@ where
         }
         let need = frame_len - win.len();
         let unread_now = stat.size.saturating_sub(read_off) as usize;
-        let take = need.min(unread_now);
-        if take > 0 {
-          let (res, filled) = file.read_exact_at(vec![0_u8; take], read_off).await;
-          if let Err(err) = res {
+        let take_len = need.min(unread_now);
+        if take_len > 0 {
+          if let Err(err) = read_append_in_place(&file, &mut win, read_off, take_len).await {
             let _ = file.close().await;
-            return Err(map_io(err));
+            return Err(err);
           }
-          win.extend_from_slice(&filled);
-          read_off = read_off.saturating_add(take as u64);
+          read_off = read_off.saturating_add(take_len as u64);
           is_at_eof = read_off >= stat.size;
         }
       }
@@ -458,18 +490,7 @@ where
     let payload_end = payload_start + len;
     let payload = &win[payload_start..payload_end];
     let tail_crc_bytes = &win[payload_end..pos + frame_len];
-    let want_payload_crc = match U32::ref_from_bytes(tail_crc_bytes) {
-      Ok(parsed) => parsed.get(),
-      Err(_) => {
-        let _ = file.close().await;
-        return Err(ObjErr::Corrupt {
-          expected: WAL_TAIL_CRC_LEN as u32,
-          actual: tail_crc_bytes.len() as u32,
-        });
-      }
-    };
-    let got_payload_crc = payload_checksum(payload);
-    if got_payload_crc != want_payload_crc {
+    if let Err(err) = verify_crc32c_tail(payload, tail_crc_bytes) {
       if is_eof_sector_tear(
         valid_len,
         &win[pos..pos + frame_len],
@@ -479,10 +500,7 @@ where
         break;
       }
       let _ = file.close().await;
-      return Err(ObjErr::Corrupt {
-        expected: want_payload_crc,
-        actual: got_payload_crc,
-      });
+      return Err(err);
     }
 
     let record: CommitRecord = match icode::decode(payload) {
@@ -490,20 +508,21 @@ where
       Err(_) => {
         let _ = file.close().await;
         return Err(ObjErr::Corrupt {
-          expected: want_payload_crc,
+          expected: u32::from(WAL_VERSION),
           actual: 0,
         });
       }
     };
     if let CommitOp::Publish {
-      checksum_alg,
-      meta_flags,
-      ..
+      key, meta_flags, ..
     } = &record.op
     {
-      if let Err(err) = ChecksumAlg::from_tag(*checksum_alg) {
+      if key.len() > usize::from(u16::MAX) {
         let _ = file.close().await;
-        return Err(err);
+        return Err(ObjErr::Corrupt {
+          expected: u32::from(u16::MAX),
+          actual: key.len().min(u32::MAX as usize) as u32,
+        });
       }
       if let Err(err) = unpack_meta_flags(*meta_flags) {
         let _ = file.close().await;

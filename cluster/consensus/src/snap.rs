@@ -17,8 +17,7 @@ use crate::{
   error::{DriverErr, DriverResult},
   proto::{
     ERR_BAD_REQUEST, ERR_NO_SNAPSHOT, ERR_SNAPSHOT_BUDGET, ERR_WITNESS_INTERNAL, M_SNAP_STREAM,
-    SVC_WITNESS, SnapChunkMsg, SnapChunkSend, SnapCreditMsg, SnapEndMsg, SnapStreamMeta,
-    SnapStreamReq,
+    SVC_WITNESS, SnapChunkMsg, SnapCreditMsg, SnapEndMsg, SnapStreamMeta, SnapStreamReq,
   },
   snap_budget::{SnapBudget, SnapBudgetGuard},
   spool::{Crc32Stream, SnapSpoolStore},
@@ -166,6 +165,12 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
     crc32: snap.crc32,
     chunk_byte: chunk_byte as u32,
     voter_cfg: snap.voter_cfg.as_ref().map(to_wire_voter_cfg),
+    pending_cfg: snap.pending_cfg.as_ref().map(to_wire_voter_cfg),
+    origin_watermarks: snap
+      .origin_watermarks
+      .iter()
+      .map(|&(origin, inc, seq)| (origin.0, inc, seq))
+      .collect(),
   };
   let meta_payload = encode_msg(&meta)?;
   write_frame(
@@ -267,7 +272,7 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
     };
     held_guard.merge(chunk_guard);
 
-    let payload = encode_msg(&SnapChunkSend {
+    let payload = encode_msg(&SnapChunkMsg {
       seq,
       offset,
       data: chunk,
@@ -600,11 +605,24 @@ async fn pull_snap_body<D: UdpDriver + 'static, S: SnapSpoolStore>(
           .map(from_wire_voter_cfg)
           .transpose()
           .map_err(|_| PullBodyErr::Stream(DriverErr::CorruptSnapshot))?;
+        let pending_cfg = meta
+          .pending_cfg
+          .clone()
+          .map(from_wire_voter_cfg)
+          .transpose()
+          .map_err(|_| PullBodyErr::Stream(DriverErr::CorruptSnapshot))?;
+        let origin_watermarks = meta
+          .origin_watermarks
+          .iter()
+          .map(|&(origin, inc, seq)| (NodeId(origin), inc, seq))
+          .collect();
         let snap = Snapshot {
           through_slot: Slot(meta.through_slot),
           state_byte: assembled,
           crc32: meta.crc32,
           voter_cfg,
+          pending_cfg,
+          origin_watermarks,
         };
         if !snap.verify() {
           return Err(PullBodyErr::Stream(DriverErr::CorruptSnapshot));

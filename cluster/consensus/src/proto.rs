@@ -27,7 +27,8 @@ pub const ERR_SNAPSHOT_BUDGET: u16 = 503;
 const CATCHUP_ENTRY_OVERHEAD: usize = 32;
 
 /// Wire representation of `quepaxa_io::Summary`.
-#[derive(Debug, Clone, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct WireSummary {
   /// Recorder step after processing the request.
   pub step: u32,
@@ -48,6 +49,8 @@ pub enum WireMsg {
     step: Step,
     /// Voter configuration epoch governing `slot`.
     cfg_epoch: u64,
+    /// Proposer replica incarnation (`UR1_01`).
+    req_incarnation: u64,
     /// Proposed value with per-peer priority.
     proposal: WireProposal,
   },
@@ -59,6 +62,8 @@ pub enum WireMsg {
     req_step: Step,
     /// Voter configuration epoch governing `slot`.
     cfg_epoch: u64,
+    /// Echoed proposer replica incarnation from `RecordReq` (`UR1_01`).
+    req_incarnation: u64,
     /// Recorder summary after applying the request.
     summary: WireSummary,
   },
@@ -88,19 +93,18 @@ pub enum WireMsg {
     /// Highest contiguously committed slot, if any.
     committed_slot: Option<u64>,
   },
-  /// Explicit rejection of a configuration proposal at `rejected_slot` due to active `higher_slot`.
-  HigherSlotReject {
-    /// Configuration proposal slot rejected by the peer.
-    rejected_slot: u64,
-    /// Active slot above `rejected_slot` observed on the sender.
-    higher_slot: u64,
-    /// Voter configuration epoch governing `rejected_slot`.
-    cfg_epoch: u64,
-  },
+}
+
+impl Default for WireMsg {
+  #[inline]
+  fn default() -> Self {
+    Self::CatchUpReq { from_slot: 0 }
+  }
 }
 
 /// Addressed witness envelope carried by `M_ENVELOPE`.
-#[derive(Debug, Clone, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct EnvelopeMsg {
   /// Origin replica identifier.
   pub from: u64,
@@ -111,7 +115,8 @@ pub struct EnvelopeMsg {
 }
 
 /// Acknowledgment returned by `M_ENVELOPE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct EnvelopeAck {
   /// `true` when the envelope was accepted (or safely deduplicated).
   pub ok: bool,
@@ -120,7 +125,8 @@ pub struct EnvelopeAck {
 }
 
 /// Initial request frame opening an `M_SNAP_STREAM` transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct SnapStreamReq {
   /// Requesting replica identifier.
   pub from_node: u64,
@@ -133,7 +139,8 @@ pub struct SnapStreamReq {
 }
 
 /// Metadata header sent by the snapshot server before any data chunks.
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct SnapStreamMeta {
   /// Inclusive slot covered by this snapshot.
   pub through_slot: u64,
@@ -145,6 +152,10 @@ pub struct SnapStreamMeta {
   pub chunk_byte: u32,
   /// Committed voter configuration governing slots after `through_slot`, when recorded.
   pub(crate) voter_cfg: Option<WireVoterConfig>,
+  /// Scheduled future voter configuration taking effect within `through_slot + CFG_LAG`, when pending.
+  pub(crate) pending_cfg: Option<WireVoterConfig>,
+  /// Origin incarnation/seq watermarks accumulated through `through_slot`.
+  pub(crate) origin_watermarks: Vec<(u64, u64, u64)>,
 }
 
 impl SnapStreamMeta {
@@ -156,38 +167,35 @@ impl SnapStreamMeta {
       crc32,
       chunk_byte,
       voter_cfg: None,
+      pending_cfg: None,
+      origin_watermarks: Vec::new(),
     }
   }
 }
 
-/// One sequential snapshot payload chunk.
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-pub struct SnapChunkMsg {
+/// One sequential snapshot payload chunk (`&[u8]` on send, `Vec<u8>` on decode).
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct SnapChunkMsg<B = Vec<u8>> {
   /// Zero-based chunk sequence number.
   pub seq: u64,
   /// Byte offset within the snapshot payload.
   pub offset: u64,
   /// Raw chunk payload bytes.
-  pub data: Vec<u8>,
-}
-
-/// Zero-copy borrowed encoder mirror of [`SnapChunkMsg`].
-#[derive(icode::Encode)]
-pub(crate) struct SnapChunkSend<'a> {
-  pub(crate) seq: u64,
-  pub(crate) offset: u64,
-  pub(crate) data: &'a [u8],
+  pub data: B,
 }
 
 /// Credit grant returning flow-control bytes to the snapshot sender.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct SnapCreditMsg {
   /// Number of acknowledged bytes freed on the receiver side.
   pub grant_bytes: u32,
 }
 
 /// Final integrity trailer confirming snapshot stream completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct SnapEndMsg {
   /// Total bytes transmitted.
   pub total_bytes: u64,
@@ -204,22 +212,26 @@ pub fn envelope_to_wire(env: &Envelope) -> EnvelopeMsg {
       slot,
       step,
       cfg_epoch,
+      req_incarnation,
       proposal,
     } => WireMsg::RecordReq {
       slot: slot.0,
       step: *step,
       cfg_epoch: *cfg_epoch,
+      req_incarnation: *req_incarnation,
       proposal: to_wire_proposal(proposal),
     },
     Msg::RecordReply {
       slot,
       req_step,
       cfg_epoch,
+      req_incarnation,
       summary,
     } => WireMsg::RecordReply {
       slot: slot.0,
       req_step: *req_step,
       cfg_epoch: *cfg_epoch,
+      req_incarnation: *req_incarnation,
       summary: WireSummary {
         step: summary.step,
         first: summary.first.as_ref().map(to_wire_proposal),
@@ -250,15 +262,6 @@ pub fn envelope_to_wire(env: &Envelope) -> EnvelopeMsg {
       sender: sender.0,
       committed_slot: committed_slot.map(|s| s.0),
     },
-    Msg::HigherSlotReject {
-      rejected_slot,
-      higher_slot,
-      cfg_epoch,
-    } => WireMsg::HigherSlotReject {
-      rejected_slot: rejected_slot.0,
-      higher_slot: higher_slot.0,
-      cfg_epoch: *cfg_epoch,
-    },
   };
   EnvelopeMsg {
     from: env.from.0,
@@ -274,22 +277,26 @@ pub fn envelope_from_wire(wire: EnvelopeMsg) -> Envelope {
       slot,
       step,
       cfg_epoch,
+      req_incarnation,
       proposal,
     } => Msg::RecordReq {
       slot: Slot(slot),
       step,
       cfg_epoch,
+      req_incarnation,
       proposal: from_wire_proposal(proposal),
     },
     WireMsg::RecordReply {
       slot,
       req_step,
       cfg_epoch,
+      req_incarnation,
       summary,
     } => Msg::RecordReply {
       slot: Slot(slot),
       req_step,
       cfg_epoch,
+      req_incarnation,
       summary: Summary {
         step: summary.step,
         first: summary.first.map(from_wire_proposal),
@@ -320,15 +327,6 @@ pub fn envelope_from_wire(wire: EnvelopeMsg) -> Envelope {
       sender: NodeId(sender),
       committed_slot: committed_slot.map(Slot),
     },
-    WireMsg::HigherSlotReject {
-      rejected_slot,
-      higher_slot,
-      cfg_epoch,
-    } => Msg::HigherSlotReject {
-      rejected_slot: Slot(rejected_slot),
-      higher_slot: Slot(higher_slot),
-      cfg_epoch,
-    },
   };
   Envelope {
     from: NodeId(wire.from),
@@ -354,7 +352,6 @@ pub(crate) fn approx_envelope_bytes(env: &Envelope) -> usize {
         .saturating_add(p.payload.len())
     }),
     Msg::CatchUpReq { .. } | Msg::Heartbeat { .. } => 24,
-    Msg::HigherSlotReject { .. } => CATCHUP_ENTRY_OVERHEAD,
   }
 }
 

@@ -392,19 +392,19 @@ impl PessLockMgr {
     wake_all(wakers);
   }
 
-  /// Atomically reserves exclusive write locks on pre-sorted keys on shard 0.
-  pub fn try_reserve_exclusive_sorted(
+  /// Atomically reserves exclusive write locks across real `(shard, key)` pairs.
+  pub fn try_reserve_exclusive_sharded(
     &self,
     txn_id: u64,
-    sorted_keys: &[Vec<u8>],
+    sorted_items: &[(ShardId, Vec<u8>)],
     primary: &[u8],
   ) -> KvResult<()> {
     let (wakers, res) = {
       let mut inner = self.inner.borrow_mut();
       let expired_wakers = inner.purge_expired();
       let mut conflict = false;
-      for key in sorted_keys {
-        if let Some(slot) = inner.slots.get(&ShardId(0)).and_then(|m| m.get(key))
+      for (shard, key) in sorted_items {
+        if let Some(slot) = inner.slots.get(shard).and_then(|m| m.get(key))
           && holders_conflict(&slot.holder_li, txn_id, LockMode::Exclusive)
         {
           conflict = true;
@@ -414,9 +414,9 @@ impl PessLockMgr {
       if conflict {
         (expired_wakers, Err(KvErr::KeyLocked))
       } else {
-        for key in sorted_keys {
+        for (shard, key) in sorted_items {
           let ctx = PessAcquireCtx {
-            shard: ShardId(0),
+            shard: *shard,
             epoch: None,
             txn_id,
             key,
@@ -434,37 +434,45 @@ impl PessLockMgr {
     res
   }
 
-  /// Acquires locks on shard 0 in canonical sorted key order with rollback on error or cancellation.
-  pub(in crate::store) async fn lock_batch_sorted(
+  /// Acquires locks across real `(shard, key)` targets in canonical order with atomic rollback.
+  pub(in crate::store) async fn lock_batch_sharded(
     &self,
     req: &LockReq,
-    key_li: &[&[u8]],
+    shard_keys: &[(ShardId, &[u8])],
   ) -> KvResult<()> {
-    for key in key_li {
+    for (_, key) in shard_keys {
       if key.is_empty() {
         return Err(KvErr::InvalidRange);
       }
     }
-    if key_li.is_empty() {
+    if shard_keys.is_empty() {
       return Ok(());
     }
-    let mut sorted_keys: Vec<Vec<u8>> = key_li.iter().map(|k| (*k).to_vec()).collect();
-    sorted_keys.sort();
-    sorted_keys.dedup();
+    let mut sorted_items: Vec<(ShardId, Vec<u8>)> = shard_keys
+      .iter()
+      .map(|(shard, key)| (*shard, (*key).to_vec()))
+      .collect();
+    sorted_items.sort();
+    sorted_items.dedup();
 
-    let mut guard = self.begin_batch(ShardId(0), req.txn_id, sorted_keys.len());
-    for key in &sorted_keys {
-      let prev_mode = self.lock_one_key(req, key).await?;
-      guard.push(key.clone(), prev_mode);
+    let mut guard = self.begin_batch(sorted_items[0].0, req.txn_id, sorted_items.len());
+    for (shard, key) in &sorted_items {
+      let prev_mode = self.lock_one_key(*shard, req, key).await?;
+      guard.push_on(*shard, key.clone(), prev_mode);
     }
     guard.commit();
     Ok(())
   }
 
-  async fn lock_one_key(&self, req: &LockReq, key: &[u8]) -> KvResult<Option<LockMode>> {
+  async fn lock_one_key(
+    &self,
+    shard: ShardId,
+    req: &LockReq,
+    key: &[u8],
+  ) -> KvResult<Option<LockMode>> {
     check_deadline(req.deadline)?;
     let ctx = PessAcquireCtx {
-      shard: ShardId(0),
+      shard,
       epoch: None,
       txn_id: req.txn_id,
       key,
@@ -490,7 +498,7 @@ impl PessLockMgr {
           waiter_guard = Some(wg);
           self
             .wait_for_key(&PessWaitCtx {
-              shard: ShardId(0),
+              shard,
               key,
               waiter_id,
               txn_id: req.txn_id,
@@ -505,7 +513,7 @@ impl PessLockMgr {
           };
           self
             .wait_for_key(&PessWaitCtx {
-              shard: ShardId(0),
+              shard,
               key,
               waiter_id,
               txn_id: req.txn_id,

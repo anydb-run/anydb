@@ -131,7 +131,8 @@ fn partial_avg_rejects_a_non_numeric_sum_column() -> TestResult {
       vec![spec],
       vec![SqlType::Float8],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut exec, &mut ctx)
       .await
       .expect_err("a non-numeric avg sum column must fail");
@@ -204,7 +205,8 @@ fn partial_state_supports_every_two_stage_family() -> TestResult {
         vec![spec],
         vec![SqlType::Int8],
       )));
-      let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+      let mut ctx =
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
       let row_li = collect(&mut exec, &mut ctx).await?;
       assert_eq!(row_li, vec![vec![case.expected]], "{:?}", case.func);
     }
@@ -318,8 +320,8 @@ fn partial_empty_and_all_null_merge_semantics() -> TestResult {
     .await?;
     assert_eq!(count_zero, vec![vec![int(0)]]);
 
-    // An empty region contributes no rows to `avg`; a populated region
-    // after it still finalizes with the exact scale.
+    // An empty partial state contributes no rows to `avg`; a populated
+    // partial state after it still finalizes with the exact scale.
     let avg = run_partial_merge(
       AggFunc::Avg,
       SqlType::Numeric,
@@ -391,7 +393,8 @@ fn partial_grouped_merge_repeats_and_null_group_keys() -> TestResult {
       vec![count, sum],
       vec![SqlType::Text, SqlType::Int8, SqlType::Numeric],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(
       row_li,
@@ -409,148 +412,6 @@ fn partial_grouped_merge_repeats_and_null_group_keys() -> TestResult {
         vec![OwnedDatum::Text("b".into()), int(0), OwnedDatum::Null,],
       ]
     );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-struct PartialLeaf {
-  scan_id: PlanId,
-  rows: Vec<DataRow>,
-}
-
-impl LeafBuilder<ScopedMemKvStore> for PartialLeaf {
-  fn build_leaf(
-    &mut self,
-    _plan: &PlanRef<'_>,
-    id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
-    if id != self.scan_id {
-      return Ok(None);
-    }
-    Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-      vec![SqlType::Uint8, SqlType::Numeric],
-      self.rows.clone(),
-    )))))
-  }
-
-  fn partial_agg_layout(&self, scan_id: PlanId) -> Option<PartialAggLayout> {
-    (scan_id == self.scan_id).then(|| PartialAggLayout {
-      out_ty: vec![SqlType::Uint8, SqlType::Numeric],
-      agg_state_li: vec![PartialStateCol {
-        count: 0,
-        sum: 1,
-        variance: None,
-      }],
-      group_col_li: Vec::new(),
-      group_expr_li: Vec::new(),
-      streamed: false,
-    })
-  }
-}
-
-type PartialPlan = (PlanIr, PlanId);
-
-fn partial_avg_plan(having_threshold: Option<&str>) -> Result<PartialPlan, Box<dyn error::Error>> {
-  let mut plan = PlanIr::new();
-  plan.col_ref_li.push(ColId::new(1));
-  let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
-    table_id: TableId::new(1),
-    schema_sig: 0,
-    col_li: 0..1,
-    key_slot: None,
-    sys_col_li: Vec::new(),
-    filter: None,
-    tier_policy: TierPolicy::HOT_ONLY,
-    order_li: Vec::new(),
-  })))?;
-  let int8_ty = ExprTy {
-    sql_type: SqlType::Int8,
-    nullable: true,
-  };
-  let bool_ty = ExprTy {
-    sql_type: SqlType::Bool,
-    nullable: true,
-  };
-  let num_ty = ExprTy {
-    sql_type: SqlType::Numeric,
-    nullable: true,
-  };
-  let col = plan.push_expr(ExprNode::Column(0), int8_ty)?;
-  let zero = plan.push_expr(ExprNode::Int8(0), int8_ty)?;
-  let pred = plan.push_expr(
-    ExprNode::Binary {
-      op: PlanBinaryOp::Gt,
-      left: col,
-      right: zero,
-    },
-    bool_ty,
-  )?;
-  let filter = plan.push_node(PlanNode::Filter { input: scan, pred })?;
-  let item = plan.push_agg_item(AggItem {
-    func: AggFunc::Avg,
-    arg: Some(col),
-    delim: None,
-    distinct: false,
-    filter: None,
-    order_li: 0..0,
-    within_group_dir: None,
-  })?;
-  let agg_ref = plan.push_agg_ref(item)?;
-  let having = match having_threshold {
-    Some(text) => {
-      let slot = plan.push_slot(Slot::Aggregate(0))?;
-      let agg_value = plan.push_expr(ExprNode::Param(slot), num_ty)?;
-      let lit_slot = plan.push_slot(Slot::Literal(BoundValue::Numeric(text.to_owned())))?;
-      let lit = plan.push_expr(ExprNode::Param(lit_slot), num_ty)?;
-      Some(plan.push_expr(
-        ExprNode::Binary {
-          op: PlanBinaryOp::Gt,
-          left: agg_value,
-          right: lit,
-        },
-        bool_ty,
-      )?)
-    }
-    None => None,
-  };
-  let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
-    input: filter,
-    group_li: 0..0,
-    agg_li: agg_ref..agg_ref.saturating_add(1),
-    having,
-    grouping_set_li: Vec::new(),
-  })))?;
-  plan.root = agg;
-  Ok((plan, scan))
-}
-
-#[test]
-fn compiled_partial_aggregate_skips_pushed_filter_and_keeps_having() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let decimal = |text: &str| -> SqlDecimal { text.parse().expect("numeric literal") };
-    let rows = vec![
-      vec![OwnedDatum::Uint8(2), OwnedDatum::Numeric(decimal("10.00"))],
-      vec![OwnedDatum::Uint8(3), OwnedDatum::Numeric(decimal("20.00"))],
-    ];
-    for (threshold, expected) in [
-      (
-        Some("4"),
-        vec![vec![OwnedDatum::Numeric(decimal("6.0000000000000000"))]],
-      ),
-      (Some("7"), Vec::new()),
-    ] {
-      let (plan, scan_id) = partial_avg_plan(threshold)?;
-      let leaf = Rc::new(RefCell::new(PartialLeaf {
-        scan_id,
-        rows: rows.clone(),
-      }));
-      let mut exec = compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
-      let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
-      let out = collect(&mut exec, &mut ctx).await?;
-      assert_eq!(out, expected, "threshold={threshold:?}");
-    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

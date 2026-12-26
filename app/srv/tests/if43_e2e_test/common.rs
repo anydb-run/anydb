@@ -27,7 +27,7 @@ use anydb_srv::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
     kv_adapter::NodeKvBackend,
     node_kv::boot_node_kv,
-    node_topo::{SVC_TOPO, ShardCtrlReq, ShardCtrlResp},
+    node_topo::{M_SHARD_DRAIN, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq},
   },
 };
 use clap_args::clap::Command;
@@ -361,17 +361,31 @@ pub(super) fn shard_ctrl_rpc(
     )
     .expect("ep");
     let rpc = RpcClient::new(ep.connect(target_kv).await.expect("connect target kv"));
-    let raw = sonic_rs::to_vec(&ShardCtrlReq { shard_id }).expect("encode ctrl req");
-    let resp_raw: Vec<u8> = rpc
-      .unary_with_opts(
-        SVC_TOPO,
-        method_id,
-        &raw,
-        CallOpts::default().with_timeout(Duration::from_secs(5)),
-      )
-      .await
-      .expect("shard ctrl rpc");
-    sonic_rs::from_slice(&resp_raw).expect("decode ctrl resp")
+    if method_id == M_SHARD_DRAIN {
+      rpc
+        .unary_with_opts(
+          SVC_TOPO,
+          method_id,
+          &ShardDrainReq {
+            shard_id,
+            expected_owner: None,
+            expected_epoch: None,
+          },
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("shard drain rpc")
+    } else {
+      rpc
+        .unary_with_opts(
+          SVC_TOPO,
+          method_id,
+          &ShardCtrlReq { shard_id },
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("shard ctrl rpc")
+    }
   })
 }
 
@@ -482,5 +496,3 @@ pub(super) async fn wait_shard_fence_retry(kv: &NodeKvBackend, key: &[u8]) -> Op
   }
   None
 }
-
-pub(super) type WireSyncTuple = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);

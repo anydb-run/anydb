@@ -57,7 +57,7 @@ pub async fn verify_compact_scheduler<S: CompactScheduler>(
   }
 
   let job = sched
-    .plan_jobs(shard, input_sst_li, 1, fence, 10)
+    .plan_jobs(shard, input_sst_li.clone(), 1, fence, 10)
     .await
     .map_err(|err| format!("plan_jobs failed: {err}"))?;
   check(
@@ -238,6 +238,91 @@ pub async fn verify_compact_scheduler<S: CompactScheduler>(
   check(
     final_state.job_li.iter().any(|j| j.id == claimed.id),
     "final load_state missing committed job",
+  )?;
+
+  // Verify catch-up validation order (`published <= base` -> InvalidInput even on stale base)
+  // and catch-up rejection below `watermark.min_manifest_ver` (`ManifestVersionMismatch`).
+  let catchup_base_ver = final_state.manifest_fence.manifest_ver;
+  let catchup_job = sched
+    .plan_jobs(
+      shard,
+      input_sst_li.clone(),
+      1,
+      final_state.manifest_fence,
+      70,
+    )
+    .await
+    .map_err(|err| format!("catchup plan_jobs failed: {err}"))?;
+  let catchup_claimed = sched
+    .claim_job(worker_id, 71)
+    .await
+    .map_err(|err| format!("catchup claim_job failed: {err}"))?
+    .ok_or_else(|| Box::<str>::from("catchup claim_job returned None"))?;
+  let _ = sched
+    .mark_compacted(
+      catchup_claimed.id,
+      worker_id,
+      catchup_claimed.epoch,
+      output_sst_li.clone(),
+      72,
+    )
+    .await
+    .map_err(|err| format!("catchup mark_compacted failed: {err}"))?;
+  let adv_ver = catchup_base_ver.saturating_add(3);
+  let _ = sched
+    .plan_jobs(
+      shard,
+      input_sst_li,
+      1,
+      CompactionManifestFence {
+        manifest_ver: adv_ver,
+        ..final_state.manifest_fence
+      },
+      73,
+    )
+    .await
+    .map_err(|err| format!("advance fence plan_jobs failed: {err}"))?;
+
+  let stale_non_advancing = PublishedManifestProof {
+    shard,
+    job_id: catchup_job.id,
+    job_epoch: catchup_claimed.epoch,
+    base_manifest_ver: catchup_base_ver,
+    published_manifest_ver: catchup_base_ver,
+    output_sst_li: output_sst_li.clone(),
+  };
+  let stale_non_adv_res = sched.commit_job(stale_non_advancing, 74).await;
+  check(
+    matches!(stale_non_adv_res, Err(CompactErr::InvalidInput(_))),
+    "stale catchup with published_manifest_ver <= base_manifest_ver must return InvalidInput",
+  )?;
+
+  let wm_floor = catchup_base_ver.saturating_add(1);
+  let _ = sched
+    .update_gc_watermark(GcWatermark {
+      min_wal_seq: final_state.watermark.min_wal_seq,
+      min_manifest_ver: wm_floor.max(final_state.watermark.min_manifest_ver),
+    })
+    .await
+    .map_err(|err| format!("catchup watermark advance failed: {err}"))?;
+  let below_wm_proof = PublishedManifestProof {
+    shard,
+    job_id: catchup_job.id,
+    job_epoch: catchup_claimed.epoch,
+    base_manifest_ver: catchup_base_ver,
+    published_manifest_ver: wm_floor,
+    output_sst_li,
+  };
+  let below_wm_res = sched.commit_job(below_wm_proof, 75).await;
+  check(
+    matches!(
+      below_wm_res,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected,
+        actual,
+      }) if expected == adv_ver && actual == catchup_base_ver
+    ),
+    "catchup publish below watermark.min_manifest_ver must return ManifestVersionMismatch",
   )?;
   Ok(())
 }

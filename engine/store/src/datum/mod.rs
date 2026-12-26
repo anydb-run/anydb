@@ -1,15 +1,15 @@
 //! Row v2 codec and SQL datum conversion.
 //!
-//! Encoding writes the TiKV compact value form for every non-null column and
+//! Encoding writes the compact Row v2 value form for every non-null column and
 //! a CRC32 trailer, then decoding verifies that trailer before presenting the
 //! projected columns. A column absent from the row is filled from
 //! [`ColumnMeta::missing_val`](anydb_catalog::ColumnMeta::missing_val), which
 //! is what makes `ADD COLUMN DEFAULT <const>` a zero-rewrite operation.
 //!
-//! Temporal and decimal columns use the native TiKV Row v2 payloads: signed
-//! Unix days for `date`, Unix microseconds for `timestamp`/`time` and a binary
-//! `MyDecimal` for `numeric`. `jsonb` is stored as its validated indexed binary
-//! form and the coprocessor guard excludes it from pushdown.
+//! Temporal and decimal columns use native Row v2 payloads: signed
+//! Unix days for `date`, Unix microseconds for `timestamp`/`time` and a compact
+//! binary decimal for `numeric`. `jsonb` is stored as its validated indexed
+//! binary form and the pushdown guard excludes it from pushdown.
 
 mod decode;
 
@@ -48,10 +48,9 @@ const INET_STACK_CAP: usize = 64;
 
 /// Encodes one column value in Row Format v2's tagless payload form.
 ///
-/// TiKV's `TableScanExecutor::process_v2` feeds the raw `values` slice into
-/// `write_v2_as_datum`, which expects the type-specific v2 layout rather than
-/// the v1 datum tag + payload produced by `encode_value`. Integers therefore
-/// use the minimal little-endian width selected by their value, floats use the
+/// Row v2 stores the type-specific tagless layout rather than the v1 datum
+/// tag + payload produced by `encode_value`. Integers therefore use the
+/// minimal little-endian width selected by their value, floats use the
 /// eight-byte `encode_f64_arr` form, and variable-length values are raw.
 pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
   match value {

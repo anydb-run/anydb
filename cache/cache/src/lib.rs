@@ -14,10 +14,7 @@ pub use format::{
   ENTRY_FLAG_TOMBSTONE, ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC,
   REGION_VER,
 };
-pub use hybrid::{
-  CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridLoadErr, HybridResult,
-  RangeLoader,
-};
+pub use hybrid::{CacheBytes, CacheStats, HybridCache, HybridCfg, HybridLoadErr, PutOutcome};
 pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind};
 pub use policy::{
   AdmissionPicker, AlwaysAdmit, CacheHint, RejectAllAdmit, Throttle, TinyLfuAdmit, WritePolicy,

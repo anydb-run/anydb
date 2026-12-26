@@ -119,7 +119,7 @@ impl EventEmitSpi for EvLog {
     ctx: &TriggerCtx,
     req: &EventStageReq<'_>,
   ) -> ProtoResult<usize> {
-    let payload: MailEventPayload = icode::decode(&req.input.payload).unwrap_or_default();
+    let payload = MailEventPayload::decode(&req.input.payload).expect("decode mail event payload");
     self.0.borrow_mut().push((
       req.input.source_path.clone(),
       req.input.event_kind.clone(),

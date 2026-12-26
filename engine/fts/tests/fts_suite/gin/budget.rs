@@ -9,8 +9,8 @@ use anydb_fts::{
   key::GinConfig,
   store::{KvGinStore, SCAN_PAGE},
 };
-use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_mock_kv::spi::MockKvCluster;
+use fts_kernel::{TsConfig, TsQuery, TsVector};
 use hio::MockRuntime;
 
 use crate::support::*;

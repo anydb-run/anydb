@@ -615,7 +615,6 @@ impl<B: KvStore> SqlTxn<B> {
       Ok(outcome) => {
         let commit_ts = hlc_to_tso_u64(outcome.commit_ts)?;
         self.commit_ts = Some(commit_ts);
-        self.publish_ddl_commit_epochs();
         Ok(self.finish_committed(commit_ts))
       }
       Err(err) => {

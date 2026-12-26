@@ -1,6 +1,9 @@
 //! Bounded async NVMe write queue and watermarked drain logic for [`super::HybridCache`].
 
-use core::{cell::RefCell, mem::replace};
+use core::{
+  cell::{Cell, RefCell},
+  mem::{replace, take},
+};
 use std::{collections::VecDeque, io::Error as StdIoError, time::Instant};
 
 use hio_exec::try_now_ns;
@@ -42,37 +45,87 @@ pub(super) struct WriteQueueState {
   pub(super) next_seq: u64,
   pub(super) draining: bool,
   pub(super) last_err: Option<(u64, DiskCacheErr)>,
+  pub(super) staged_entries: u64,
   pub(super) spawn_err: Option<Box<str>>,
   pub(super) closed: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SinkClock {
-  Exec,
-  Monotonic(Instant),
+fn record_err(slot: &mut Option<(u64, DiskCacheErr)>, seq: u64, err: DiskCacheErr) {
+  match slot {
+    Some((prev_seq, _)) if *prev_seq <= seq => {}
+    _ => *slot = Some((seq, err)),
+  }
+}
+
+pub(super) struct SinkClock {
+  prefer_exec: bool,
+  last_ns: Cell<u64>,
+  fallback_anchor: Cell<Option<(Instant, u64)>>,
 }
 
 impl SinkClock {
   #[inline]
   pub(super) fn select() -> Self {
-    if try_now_ns().is_ok() {
-      Self::Exec
-    } else {
-      Self::Monotonic(Instant::now())
+    match try_now_ns() {
+      Ok(ns) => Self {
+        prefer_exec: true,
+        last_ns: Cell::new(ns),
+        fallback_anchor: Cell::new(None),
+      },
+      Err(_) => Self {
+        prefer_exec: false,
+        last_ns: Cell::new(0),
+        fallback_anchor: Cell::new(Some((Instant::now(), 0))),
+      },
     }
   }
 
   #[inline]
-  fn now_ns(self) -> u64 {
-    match self {
-      Self::Exec => {
-        let Ok(ns) = try_now_ns() else {
-          return 0;
-        };
-        ns
+  fn try_now_ns(&self) -> Option<u64> {
+    if self.prefer_exec {
+      if let Ok(ns) = try_now_ns() {
+        self.last_ns.set(ns);
+        return Some(ns);
       }
-      Self::Monotonic(base) => u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX),
+      return None;
     }
+    let (anchor, base_ns) = match self.fallback_anchor.get() {
+      Some(pair) => pair,
+      None => (Instant::now(), self.last_ns.get()),
+    };
+    let nanos = anchor.elapsed().as_nanos();
+    let delta = if nanos > u128::from(u64::MAX) {
+      u64::MAX
+    } else {
+      nanos as u64
+    };
+    let now = base_ns.saturating_add(delta);
+    self.last_ns.set(now);
+    Some(now)
+  }
+
+  #[inline]
+  fn now_ns(&self) -> u64 {
+    if let Some(ns) = self.try_now_ns() {
+      return ns;
+    }
+    let (anchor, base_ns) = match self.fallback_anchor.get() {
+      Some(pair) => pair,
+      None => {
+        let pair = (Instant::now(), self.last_ns.get());
+        self.fallback_anchor.set(Some(pair));
+        pair
+      }
+    };
+    let nanos = anchor.elapsed().as_nanos();
+    let delta = if nanos > u128::from(u64::MAX) {
+      u64::MAX
+    } else {
+      nanos as u64
+    };
+    let now = base_ns.saturating_add(delta);
+    self.last_ns.set(now);
+    now
   }
 }
 
@@ -296,9 +349,12 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       batch
     };
     if batch.is_empty() {
-      if flush_only && let Err(err) = self.disk.flush().await {
-        self.stats.borrow_mut().write_failed += 1;
-        return Err(err);
+      if flush_only {
+        if let Err(err) = self.disk.flush().await {
+          self.stats.borrow_mut().write_failed += 1;
+          return Err(err);
+        }
+        self.commit_flushed_entries();
       }
       return Ok(0);
     }
@@ -325,19 +381,27 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         })
         .await
     };
-    let batch_ok = outcome.is_ok();
-    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.batch, outcome);
-
-    if batch_ok
+    let mut flush_err: Option<DiskCacheErr> = None;
+    if outcome.is_ok()
       && flush_disk
       && self.disk.has_unflushed()
       && let Err(err) = self.disk.flush().await
     {
-      self.queue.borrow_mut().last_err = Some((max_seq, err.clone_err()));
+      flush_err = Some(err);
+    }
+    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.batch, outcome);
+
+    if let Some(err) = flush_err {
+      let mut q = self.queue.borrow_mut();
+      q.staged_entries = 0;
+      record_err(&mut q.last_err, max_seq, err.clone_err());
+      drop(q);
       self.stats.borrow_mut().write_failed += 1;
       if first_err.is_none() {
         first_err = Some(err);
       }
+    } else if !self.disk.has_unflushed() {
+      self.commit_flushed_entries();
     }
 
     guard.active = false;
@@ -347,6 +411,13 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     match first_err {
       Some(err) => Err(err),
       None => Ok(wrote),
+    }
+  }
+
+  fn commit_flushed_entries(&self) {
+    let flushed = take(&mut self.queue.borrow_mut().staged_entries);
+    if flushed > 0 {
+      self.stats.borrow_mut().write_flushed += flushed;
     }
   }
 
@@ -378,12 +449,12 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
             match res {
               Ok(true) => {
                 wrote += 1;
-                st.write_flushed += 1;
+                q.staged_entries = q.staged_entries.saturating_add(1);
                 st.disk_write_bytes = st.disk_write_bytes.saturating_add(entry.len as u64);
               }
               Ok(false) => {}
               Err(err) => {
-                q.last_err = Some((entry.seq, err.clone_err()));
+                record_err(&mut q.last_err, entry.seq, err.clone_err());
                 st.write_failed += 1;
                 if first_err.is_none() {
                   first_err = Some(err);
@@ -395,18 +466,21 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         Err(err) => {
           // Batch aborted before writing any entry (e.g. pending tombstone drain failed);
           // settle all inflight items without requeueing so failed writes never livelock.
+          let mut failed_cnt = 0_u64;
           for entry in batch.drain(..) {
             max_seq = max_seq.max(entry.seq);
-            let _ = settle_inflight(
+            if settle_inflight(
               &mut q,
               entry.raw_key,
               entry.seq,
               entry.len,
               &mut stale_key_li,
-            );
+            ) {
+              failed_cnt += 1;
+            }
           }
-          q.last_err = Some((max_seq, err.clone_err()));
-          st.write_failed += 1;
+          record_err(&mut q.last_err, max_seq, err.clone_err());
+          st.write_failed += failed_cnt.max(1);
           first_err = Some(err);
         }
       }
@@ -467,11 +541,12 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     if let Some(err) = queued_err {
       return Err(err);
     }
-    if self.disk.has_unflushed()
-      && let Err(err) = self.disk.flush().await
-    {
-      self.stats.borrow_mut().write_failed += 1;
-      return Err(err);
+    if self.disk.has_unflushed() {
+      if let Err(err) = self.disk.flush().await {
+        self.stats.borrow_mut().write_failed += 1;
+        return Err(err);
+      }
+      self.commit_flushed_entries();
     }
     Ok(total_wrote)
   }
@@ -480,6 +555,8 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     self.queue.borrow_mut().closed = true;
     self.notify.notify_waiter_li();
     self.drain_to_watermark().await?;
-    self.disk.flush().await
+    self.disk.flush().await?;
+    self.commit_flushed_entries();
+    Ok(())
   }
 }

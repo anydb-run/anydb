@@ -113,3 +113,48 @@ pub struct EventEnvelope {
   /// Inline payload bytes, at most [`MAX_INLINE_PAYLOAD_BYTE`].
   pub inline_payload: Vec<u8>,
 }
+
+/// Returns `true` when `(source_path, event_kind)` satisfies one trigger rule pattern.
+///
+/// This is the single authoritative pattern matcher shared by tenant staging,
+/// worker rule routing and protocol mocks. The grammar is `<path>[#<event>]`,
+/// and the exact contract is:
+///
+/// - The pattern splits at the first `#`. When `#` is present both sides must
+///   be non-empty; when `#` is absent the rule matches every event kind.
+/// - The event side is either `*` (any kind) or a kind compared against
+///   `event_kind` ASCII case-insensitively.
+/// - The path side must be non-empty and must not contain an empty `/`
+///   separated segment, so `""`, `"mail/"`, `"/mail"` and `"mail//box"` are
+///   rejected before any matching happens.
+/// - The path side matches only by exact equality with `source_path` or by one
+///   trailing `*` acting as a prefix wildcard: `"pg/db#write"` matches only
+///   `"pg/db"`, `"obj/certs/*"` matches every path starting with `"obj/certs/"`
+///   and `"*"` matches every path. A `*` at any other position is a literal
+///   character, so `"obj/*/certs"` matches only that exact path text.
+///
+/// The function is pure, allocation-free and total: rejected patterns and
+/// non-matching inputs both return `false`.
+#[inline]
+#[must_use]
+pub fn match_event_pattern(pattern: &str, source_path: &str, event_kind: &str) -> bool {
+  let (path_pat, kind_pat) = match pattern.split_once('#') {
+    Some((path, kind)) => (path, Some(kind)),
+    None => (pattern, None),
+  };
+  if path_pat.is_empty() || path_pat.split('/').any(str::is_empty) {
+    return false;
+  }
+  if let Some(kind) = kind_pat
+    && (kind.is_empty() || (kind != "*" && !kind.eq_ignore_ascii_case(event_kind)))
+  {
+    return false;
+  }
+  if path_pat == source_path {
+    return true;
+  }
+  match path_pat.strip_suffix('*') {
+    Some(prefix) => source_path.starts_with(prefix),
+    None => false,
+  }
+}

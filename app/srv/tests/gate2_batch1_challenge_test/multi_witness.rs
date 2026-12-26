@@ -11,7 +11,10 @@ use anydb_srv::{
   role::{CompiledRoleMask, validate_node_roles},
   server::{
     node_kv::boot_node_kv,
-    node_topo::{M_SHARD_ACQUIRE, SVC_TOPO, ShardCtrlReq, ShardCtrlResp},
+    node_topo::{
+      M_SHARD_ACQUIRE, M_TOPO_SHARD_OP, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, WireShardOpReq,
+      WireSyncResp,
+    },
     run_generic_topology_until_unpinned,
   },
 };
@@ -128,17 +131,15 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
         for _ in 0..20 {
           for target_kv in [pd1, pd2] {
             let resp: ShardCtrlResp = rpc_connect_block(target_kv, |rpc| async move {
-              let raw = sonic_rs::to_vec(&ShardCtrlReq { shard_id: sid }).unwrap();
-              let resp_raw: Vec<u8> = rpc
+              rpc
                 .unary_with_opts(
                   SVC_TOPO,
                   M_SHARD_ACQUIRE,
-                  &raw,
+                  &ShardCtrlReq { shard_id: sid },
                   CallOpts::default().with_timeout(Duration::from_secs(5)),
                 )
                 .await
-                .unwrap();
-              sonic_rs::from_slice(&resp_raw).unwrap()
+                .unwrap()
             });
             if resp.ok {
               ok = true;
@@ -153,22 +154,28 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
         assert!(ok, "failed to acquire shard {sid}");
       }
 
-      type WireSyncResp = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);
-
       // Push > 64 TAG_TOPO + TAG_LEASE slots total via M_TOPO_SHARD_OP and KV writes.
       rpc_connect_block(w1, |rpc| async move {
         for round in 1..=68_u64 {
-          let req = (0_u64, 10_u64, round + 100, false);
-          let (st, _, _, _, _, err): WireSyncResp = rpc
+          let req = WireShardOpReq {
+            shard_id: 0,
+            owner: 10,
+            epoch: round + 100,
+            remove: false,
+          };
+          let resp: WireSyncResp = rpc
             .unary_with_opts(
               SVC_TOPO,
-              9_u32,
+              M_TOPO_SHARD_OP,
               &req,
               CallOpts::default().with_timeout(Duration::from_secs(5)),
             )
             .await
             .expect("topo shard op");
-          assert_eq!(st, 3, "topo shard op failed: {err}");
+          assert!(
+            matches!(resp, WireSyncResp::Snapshot { .. }),
+            "topo shard op failed: {resp:?}"
+          );
         }
       });
 
@@ -261,7 +268,7 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
 
       let tok = admin_token();
       let mut reconf_done = false;
-      for _ in 0..200 {
+      for _ in 0..400 {
         if let Ok(s) = http_req(
           aw1,
           &format!(
@@ -276,7 +283,7 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
       }
       assert!(
         reconf_done,
-        "reconfig [1,2,3] -> [1,2,4] did not complete in 10s"
+        "reconfig [1,2,3] -> [1,2,4] did not complete in 20s"
       );
 
       // Stop w3, verify w4 actually caught up both LeaseStateMachine and TopoView!

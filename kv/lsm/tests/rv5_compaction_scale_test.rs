@@ -30,6 +30,7 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
     wal_flushed_seq: 0,
     low_watermark_seq: 0,
     sst_li,
+    checkpoints: Vec::new(),
   };
   let encoded = encode_manifest(&seed_manifest).unwrap();
   let m_key = ObjKey::parse("shard/99/manifest").unwrap();

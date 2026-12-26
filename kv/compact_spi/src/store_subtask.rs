@@ -4,21 +4,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_spi_compact::{
-  CompactErr, CompactProgress, CompactResult, CompactionJob, CompactionJobState,
+  CompactErr, CompactProgress, CompactResult, CompactState, CompactionJob, CompactionJobState,
   CompactionManifestFence, PublishedManifestProof, SstId,
 };
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::{Epoch, JobId, ShardId};
 
 use crate::{
-  codec::CompactionsRecord,
-  store::{CompactionsStore, find_owned_running, validate_manifest_publish_fence},
+  codec::{CompactionsRecord, encode_record},
+  store::{
+    ALLOC_CAS_RETRY_LIMIT, CompactionsStore, find_owned_running, map_obj_err, max_sst_id_in_state,
+    validate_manifest_publish_fence,
+  },
   subtask::{
     CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint, SubcompactionPlanSpec,
   },
 };
 
 const TERMINAL_AUDIT_WINDOW: usize = 64;
+const HISTORY_LIST_LIMIT: usize = 256;
 
 /// Input parameters for [`CompactionsStore::plan_job_with_meta`].
 #[derive(Debug, Clone)]
@@ -46,6 +50,239 @@ pub struct PlanJobOpts {
 }
 
 impl<B: ObjStore> CompactionsStore<B> {
+  /// Returns the dedicated CAS object key storing the monotonic output SST ID counter.
+  pub fn next_sst_id_key(&self) -> CompactResult<ObjKey> {
+    ObjKey::parse(&format!("compactions/{}/next_sst_id", self.scope())).map_err(map_obj_err)
+  }
+
+  fn history_prefix(&self) -> String {
+    format!("compactions/{}/history/", self.scope())
+  }
+
+  fn history_key(&self, version: u64, ts_ms: u64) -> CompactResult<ObjKey> {
+    ObjKey::parse(&format!(
+      "{}{version:020}_{ts_ms:020}.acmp",
+      self.history_prefix()
+    ))
+    .map_err(map_obj_err)
+  }
+
+  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
+  /// in a dedicated 8-byte CAS object without rewriting `head.acmp` or terminal audit history.
+  pub async fn alloc_output_sst_id(&self, min_floor_id: u64) -> CompactResult<u64> {
+    let key = self.next_sst_id_key()?;
+    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
+      let (cur_next, match_cond) = match self.inner().get(&key).await {
+        Ok(raw) => {
+          let bytes =
+            <[u8; 8]>::try_from(raw.data.as_slice()).map_err(|_| CompactErr::CorruptFormat)?;
+          (
+            u64::from_be_bytes(bytes),
+            PutMatch::IfVersion(raw.meta.version),
+          )
+        }
+        Err(ObjErr::NotFound) => {
+          let (_, rec) = self.load_record_with_obj_ver().await?;
+          let seed = rec
+            .next_sst_id
+            .max(max_sst_id_in_state(&rec.state).saturating_add(1))
+            .max(1);
+          (seed, PutMatch::IfAbsent)
+        }
+        Err(err) => return Err(map_obj_err(err)),
+      };
+      let alloc_id = cur_next.max(min_floor_id).max(1);
+      let next_val = alloc_id.saturating_add(1);
+      let cond = PutCond::fence(self.fence_scope(), self.epoch()).with_match(match_cond);
+      match self.inner().put(&key, &next_val.to_be_bytes(), cond).await {
+        Ok(_) => return Ok(alloc_id),
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+        Err(err) => return Err(map_obj_err(err)),
+      }
+    }
+    Err(CompactErr::CasConflict)
+  }
+
+  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
+  /// and records the reservation on `job_id` before object upload begins so `SafeGc`
+  /// immediately protects the in-flight ID.
+  pub async fn alloc_job_output_sst_id(
+    &self,
+    job_id: JobId,
+    worker_id: &str,
+    expected_epoch: Epoch,
+    min_floor_id: u64,
+  ) -> CompactResult<u64> {
+    let (_, initial_rec) = self.load_record_with_obj_ver().await?;
+    let mut initial_state = initial_rec.state;
+    let _ = find_owned_running(&mut initial_state, job_id, worker_id, expected_epoch)?;
+    let floor = initial_rec
+      .next_sst_id
+      .max(max_sst_id_in_state(&initial_state).saturating_add(1))
+      .max(min_floor_id)
+      .max(1);
+    let alloc_id = self.alloc_output_sst_id(floor).await?;
+    let sid = SstId(alloc_id);
+
+    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
+      let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
+      let ver = rec.state.version;
+      rec.next_sst_id = rec.next_sst_id.max(alloc_id.saturating_add(1));
+      {
+        let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
+        if !job.output_sst_li.contains(&sid) {
+          job.output_sst_li.push(sid);
+        }
+      }
+      match self.commit_record_cas(ver, obj_ver, rec).await {
+        Ok(_) => return Ok(alloc_id),
+        Err(CompactErr::CasConflict) => continue,
+        Err(err) => return Err(err),
+      }
+    }
+    Err(CompactErr::CasConflict)
+  }
+
+  pub(crate) async fn archive_history_record(
+    &self,
+    version: u64,
+    ts_ms: u64,
+    rec: &CompactionsRecord,
+  ) -> CompactResult<ObjKey> {
+    let key = self.history_key(version, ts_ms)?;
+    let payload = encode_record(rec)?;
+    let cond = PutCond::fence(self.fence_scope(), self.epoch()).with_match(PutMatch::Overwrite);
+    self
+      .inner()
+      .put(&key, &payload, cond)
+      .await
+      .map_err(map_obj_err)?;
+    Ok(key)
+  }
+
+  /// Persists a versioned `.compactions` checkpoint snapshot at `history/{version}_{now_ms}.acmp`
+  /// for asynchronous retention and `sweep_compactions_gc` pruning.
+  pub async fn save_versioned_checkpoint(&self, now_ms: u64) -> CompactResult<ObjKey> {
+    let (_, rec) = self.load_record_with_obj_ver().await?;
+    self
+      .archive_history_record(rec.state.version, now_ms, &rec)
+      .await
+  }
+
+  /// Lists archived `.compactions` checkpoints sorted from oldest to newest `(version, ts_ms, key)`.
+  pub async fn list_versioned_checkpoints(&self) -> CompactResult<Vec<(u64, u64, ObjKey)>> {
+    let prefix = self.history_prefix();
+    let mut cursor: Option<ListCursor> = None;
+    let mut out = Vec::new();
+    loop {
+      let page = self
+        .inner()
+        .list_page(&ListPageReq {
+          prefix: Box::from(prefix.as_str()),
+          start_after: cursor.take(),
+          limit: HISTORY_LIST_LIMIT,
+        })
+        .await
+        .map_err(map_obj_err)?;
+      for meta in page.item_li {
+        if let Some((ver, ts_ms)) = parse_history_key(&prefix, meta.key.as_str()) {
+          out.push((ver, ts_ms, meta.key));
+        }
+      }
+      if !page.truncated {
+        break;
+      }
+      let Some(next) = page.next_cursor else {
+        return Err(CompactErr::Unavailable(Box::from(
+          "truncated compactions history list_page missing next_cursor",
+        )));
+      };
+      cursor = Some(next);
+    }
+    out.sort_unstable_by(|a, b| {
+      a.0
+        .cmp(&b.0)
+        .then_with(|| a.1.cmp(&b.1))
+        .then_with(|| a.2.as_str().cmp(b.2.as_str()))
+    });
+    Ok(out)
+  }
+
+  /// Reclaims archived `.compactions` versions older than `min_age_ms` at `now_ms` while
+  /// unconditionally retaining at least the newest checkpoint version.
+  pub async fn sweep_compactions_gc(&self, now_ms: u64, min_age_ms: u64) -> CompactResult<usize> {
+    let mut entries = self.list_versioned_checkpoints().await?;
+    if entries.len() <= 1 {
+      return Ok(0);
+    }
+    // Never delete the latest valid checkpoint version.
+    let _latest = entries.pop();
+    let mut deleted = 0_usize;
+    for (_ver, ts_ms, key) in entries {
+      if now_ms >= ts_ms
+        && now_ms.saturating_sub(ts_ms) >= min_age_ms
+        && self.inner().delete(&key).await.map_err(map_obj_err)?
+      {
+        deleted += 1;
+      }
+    }
+    Ok(deleted)
+  }
+
+  /// Returns the object storage key storing this scope's monotonic MVCC GC safe-point watermark.
+  pub fn mvcc_safe_point_key(&self) -> CompactResult<ObjKey> {
+    ObjKey::parse(&format!("compactions/{}/mvcc_safe_point", self.scope())).map_err(map_obj_err)
+  }
+
+  /// Loads the persisted MVCC GC safe-point TSO watermark for this scope (`None` when absent or zero).
+  pub async fn load_mvcc_safe_point(&self) -> CompactResult<Option<u64>> {
+    let key = self.mvcc_safe_point_key()?;
+    match self.inner().get(&key).await {
+      Ok(raw) => {
+        let bytes =
+          <[u8; 8]>::try_from(raw.data.as_slice()).map_err(|_| CompactErr::CorruptFormat)?;
+        let ts = u64::from_be_bytes(bytes);
+        Ok((ts != 0).then_some(ts))
+      }
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(map_obj_err(err)),
+    }
+  }
+
+  /// Monotonically advances the persisted MVCC GC safe-point TSO watermark via object CAS.
+  pub async fn publish_mvcc_safe_point(&self, safe_point_ts: u64) -> CompactResult<u64> {
+    if safe_point_ts == 0 {
+      return self
+        .load_mvcc_safe_point()
+        .await
+        .map(Option::unwrap_or_default);
+    }
+    let key = self.mvcc_safe_point_key()?;
+    let payload = safe_point_ts.to_be_bytes();
+    for _ in 0..32 {
+      let match_cond = match self.inner().get(&key).await {
+        Ok(raw) => {
+          let bytes =
+            <[u8; 8]>::try_from(raw.data.as_slice()).map_err(|_| CompactErr::CorruptFormat)?;
+          let cur = u64::from_be_bytes(bytes);
+          if cur >= safe_point_ts {
+            return Ok(cur);
+          }
+          PutMatch::IfVersion(raw.meta.version)
+        }
+        Err(ObjErr::NotFound) => PutMatch::IfAbsent,
+        Err(err) => return Err(map_obj_err(err)),
+      };
+      let cond = PutCond::fence(self.fence_scope(), self.epoch()).with_match(match_cond);
+      match self.inner().put(&key, &payload, cond).await {
+        Ok(_) => return Ok(safe_point_ts),
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+        Err(err) => return Err(map_obj_err(err)),
+      }
+    }
+    Err(CompactErr::CasConflict)
+  }
+
   /// Loads optional extended metadata (`key_range`, `tier_spec`, `checkpoint`) for `job_id`.
   pub async fn load_job_ext(&self, job_id: JobId) -> CompactResult<Option<JobExtMeta>> {
     let (_, rec) = self.load_record_with_obj_ver().await?;
@@ -380,7 +617,9 @@ impl<B: ObjStore> CompactionsStore<B> {
   }
 }
 
-pub(crate) fn prune_terminal_records(rec: &mut CompactionsRecord) {
+pub(crate) fn prune_terminal_records(
+  rec: &mut CompactionsRecord,
+) -> Option<(u64, CompactionsRecord)> {
   let mut job_group = BTreeMap::new();
   for ext in &rec.job_ext_li {
     if let Some(gid) = ext.group_id {
@@ -427,16 +666,66 @@ pub(crate) fn prune_terminal_records(rec: &mut CompactionsRecord) {
     }
   }
 
-  if must_keep.iter().any(|&k| !k) {
-    let mut keep_iter = must_keep.into_iter();
-    rec
-      .state
-      .job_li
-      .retain(|_| keep_iter.next().unwrap_or(false));
+  if must_keep.iter().all(|&k| k) {
+    return None;
   }
 
+  let mut kept_jobs = Vec::with_capacity(rec.state.job_li.len());
+  let mut evicted_jobs = Vec::new();
+  let mut max_ts_ms = 0_u64;
+  for (job, keep) in rec.state.job_li.drain(..).zip(must_keep) {
+    if keep {
+      kept_jobs.push(job);
+    } else {
+      max_ts_ms = max_ts_ms.max(job.heartbeat_ms);
+      evicted_jobs.push(job);
+    }
+  }
+  rec.state.job_li = kept_jobs;
+
   let kept_ids: BTreeSet<JobId> = rec.state.job_li.iter().map(|j| j.id).collect();
-  rec.job_ext_li.retain(|e| kept_ids.contains(&e.job_id));
+  let mut kept_ext = Vec::with_capacity(rec.job_ext_li.len());
+  let mut evicted_ext = Vec::new();
+  for ext in rec.job_ext_li.drain(..) {
+    if kept_ids.contains(&ext.job_id) {
+      kept_ext.push(ext);
+    } else {
+      evicted_ext.push(ext);
+    }
+  }
+  rec.job_ext_li = kept_ext;
+
+  if evicted_jobs.is_empty() {
+    return None;
+  }
+  let evicted_rec = CompactionsRecord {
+    state: CompactState {
+      version: rec.state.version,
+      epoch: rec.state.epoch,
+      manifest_fence: rec.state.manifest_fence,
+      next_job_id: rec.state.next_job_id,
+      job_li: evicted_jobs,
+      watermark: rec.state.watermark,
+    },
+    protected_sst_li: Vec::new(),
+    next_sst_id: rec.next_sst_id,
+    next_group_id: rec.next_group_id,
+    job_ext_li: evicted_ext,
+  };
+  Some((max_ts_ms, evicted_rec))
+}
+
+fn parse_history_key(prefix: &str, key: &str) -> Option<(u64, u64)> {
+  let rest = key.strip_prefix(prefix)?.strip_suffix(".acmp")?;
+  let (ver_s, ts_s) = rest.split_once('_')?;
+  if ver_s.len() != 20
+    || ts_s.len() != 20
+    || !ver_s.bytes().all(|b| b.is_ascii_digit())
+    || !ts_s.bytes().all(|b| b.is_ascii_digit())
+  {
+    return None;
+  }
+  Some((ver_s.parse::<u64>().ok()?, ts_s.parse::<u64>().ok()?))
 }
 
 fn validate_plan_fence(

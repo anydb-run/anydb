@@ -271,19 +271,6 @@ pub struct IndexBuildReq<'a, G> {
   pub gin: &'a mut G,
 }
 
-/// Inputs of one caller-transaction B-tree index backfill.
-#[derive(Debug, Clone)]
-pub struct TxnIndexReq<'a> {
-  /// Table descriptor the caller expects to extend.
-  pub meta: &'a TableMeta,
-  /// New B-tree index descriptor to backfill and publish inside the caller's transaction.
-  pub index: IndexMeta,
-  /// Row handle column of the table.
-  pub handle_col: ColId,
-  /// Maximum rows scanned per page.
-  pub batch: u32,
-}
-
 /// One online DDL request bound to the safe-point plane that pins history.
 ///
 /// Keeping the plane beside the request keeps the entry-point argument list

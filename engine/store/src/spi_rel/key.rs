@@ -9,7 +9,7 @@
 //! - FTS posting key: `<table_prefix> || b'f' || u64_be(index_id) || ordkey_bytes(token) || handle`
 
 use anydb_spi_rel::{RelErr, RelResult};
-use anydb_spi_type::{Datum, IndexId, KeyBuf, OwnedDatum, TableId};
+use anydb_spi_type::{Datum, IndexId, KeyBuf, TableId};
 use ordkey::{
   encode_bytes, encode_f32_arr, encode_f64_arr, encode_i8_arr, encode_i16_arr, encode_i32_arr,
   encode_i64_arr, encode_i128_arr, encode_u8_arr, encode_u16_arr, encode_u32_arr, encode_u64_arr,
@@ -224,14 +224,6 @@ pub(crate) fn fts_key(
 pub fn try_encode_spi_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) -> RelResult<()> {
   for datum in col_li {
     encode_datum_ord(*datum, out)?;
-  }
-  Ok(())
-}
-
-/// Encodes owned index key datums in order-preserving byte order using `ordkey`.
-pub(crate) fn encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) -> RelResult<()> {
-  for datum in col_li {
-    encode_datum_ord(datum.as_datum(), out)?;
   }
   Ok(())
 }

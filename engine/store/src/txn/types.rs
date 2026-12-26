@@ -79,11 +79,11 @@ pub enum ScanScope {
 
 /// Monotonic physical-millisecond projection of the latest observed TSO.
 ///
-/// A TiKV TSO packs the PD physical clock into its upper bits. Anchoring the
-/// local monotonic clock at the newest observed timestamp and adding the
-/// elapsed time yields a projection that tracks TSO time without ever stepping
-/// backwards with the node wall clock, so a local clock rollback cannot make an
-/// expired schema lease look live at commit.
+/// A TSO packs the physical clock into its upper bits. Anchoring the local
+/// monotonic clock at the newest observed timestamp and adding the elapsed time
+/// yields a projection that tracks TSO time without ever stepping backwards
+/// with the node wall clock, so a local clock rollback cannot make an expired
+/// schema lease look live at commit.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TsoClock {
   /// Physical milliseconds of the newest observed TSO.
@@ -124,7 +124,7 @@ impl TsoClock {
 /// Current lock mode held on one logical key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HeldLockMode {
-  /// TiKV 9 shared lock (`FOR SHARE` / `FOR KEY SHARE`).
+  /// Shared lock (`FOR SHARE` / `FOR KEY SHARE`).
   Shared,
   /// Exclusive pessimistic lock (`FOR UPDATE` / `FOR NO KEY UPDATE`).
   Exclusive,
@@ -308,8 +308,8 @@ pub enum LocalKeyState {
 /// Result of a successful commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxnOutcome {
-  /// Commit timestamp assigned by TiKV, or the start timestamp when no write
-  /// reached the storage layer.
+  /// Commit timestamp assigned by the store, or the start timestamp when no
+  /// write reached the storage layer.
   pub commit_ts: u64,
   /// Notifications that become visible after the commit.
   pub notice_li: Vec<Notice>,
@@ -416,7 +416,7 @@ impl SqlTxnCfg {
     self
   }
 
-  /// Forbids the async-commit fast path so multi-region writes use classic 2PC.
+  /// Forbids the async-commit fast path so multi-shard writes use classic 2PC.
   #[inline]
   pub const fn with_forbid_async_commit(mut self, forbid: bool) -> Self {
     self.forbid_async_commit = forbid;
@@ -439,8 +439,8 @@ impl SqlTxnCfg {
 
   /// Marks the transaction as an inbound replication write.
   ///
-  /// Only the low eight bits participate, matching TiKV CDC
-  /// `txn_source & 0xFF != 0` loop filtering.
+  /// Only the low eight bits participate, matching the CDC
+  /// `txn_source & 0xFF != 0` loop filter.
   #[inline]
   pub const fn with_txn_source(mut self, txn_source: u64) -> Self {
     self.txn_source = txn_source & 0xFF;

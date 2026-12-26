@@ -3,13 +3,14 @@ use std::{cell::Cell, path::Path, rc::Rc};
 
 use hio_cache::{
   AlwaysAdmit, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg, HybridLoadErr,
-  RangeLoader, RecoverMode, RegionCache, RegionCfg, WritePolicy,
+  RecoverMode, RegionCache, RegionCfg, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 
 use crate::{
   common::mk_key,
-  harness::{FixedMockDriver, GatedLoader, IoGate},
+  gated::GatedLoader,
+  harness::{FixedMockDriver, IoGate},
 };
 
 #[test]
@@ -27,7 +28,6 @@ fn os4_02_cold_disk_read_coalesces_under_singleflight() {
     let cache = Rc::new(HybridCache::with_cfg(
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     ));
 
@@ -89,7 +89,6 @@ fn os4_02_low_bypass_leader_upgrades_when_normal_follower_coalesces() {
     let cache = Rc::new(HybridCache::with_cfg(
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      loader.clone(),
       AlwaysAdmit,
     ));
 
@@ -163,7 +162,6 @@ fn rl6_01_fifo_compact_does_not_skip_active_items_in_drain_to_watermark() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(256, 4 * 1024 * 1024),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -323,7 +321,6 @@ fn rl6_03_invalidated_write_item_releases_payload_immediately_before_compact() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(256, 4 * 1024 * 1024),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -369,7 +366,6 @@ fn rl6_04_concurrent_disk_fill_preserves_live_mem_entry_without_fake_evict() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(64 * 1024).with_write_policy(WritePolicy::WriteOnEviction),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -444,7 +440,6 @@ fn rl6_06_singleflight_coalesced_followers_count_hits_and_hit_rate() {
     let cache = Rc::new(HybridCache::with_cfg(
       HybridCfg::new(64 * 1024).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      loader.clone(),
       AlwaysAdmit,
     ));
 
@@ -498,7 +493,6 @@ fn rl6_04_close_flushes_pending_writes_and_tombstones_cleanly() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      GatedLoader::new(true, 256),
       AlwaysAdmit,
     );
 

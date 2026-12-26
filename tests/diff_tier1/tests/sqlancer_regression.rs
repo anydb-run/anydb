@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_diff_tier1::{execute, text_row_li, value};
-use anydb_pg_engine::{AnyDbConfig, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, auth::try_auth_lookup};
 use hio::MockRuntime;
 use test_support::TestError;
 
@@ -25,7 +25,10 @@ async fn new_session() -> Result<test_support::MockSession, TestError> {
     .await?;
   Ok(test_support::MockSession::new(
     engine,
-    auth_lookup(org, database, role).identity.clone(),
+    try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone(),
   ))
 }
 

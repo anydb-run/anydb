@@ -6,14 +6,10 @@ use std::{
   net::SocketAddr,
   path::PathBuf,
   thread,
-  time::Duration,
 };
 
 use anydb_base::TimeoutCeiling;
-use anydb_runtime::{
-  AnyDbConfig,
-  config::{BackoffCfg, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
-};
+use anydb_runtime::AnyDbConfig;
 use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
@@ -285,10 +281,6 @@ pub(super) fn build_cfg_with_services(
     peer_endpoint_li,
     keyspace,
     node_id,
-    auto_create_keyspace: match text(matches, "auto-create-keyspace") {
-      Some(raw) => parse_bool(&raw, "auto-create-keyspace")?,
-      None => file.auto_create_keyspace.unwrap_or(true),
-    },
     worker_core_cnt,
     pin_cpu_li,
     default_org_timeout,
@@ -296,19 +288,6 @@ pub(super) fn build_cfg_with_services(
     tls_cert,
     tls_key,
     autoid,
-    enable_rc_check_ts: storage.enable_rc_check_ts.unwrap_or(true),
-    resource_group_external: text(matches, "resource-group-external")
-      .or(storage.resource_group_external)
-      .unwrap_or_else(|| String::from(DEFAULT_RESOURCE_GROUP_EXTERNAL)),
-    resource_group_internal: text(matches, "resource-group-internal")
-      .or(storage.resource_group_internal)
-      .unwrap_or_else(|| String::from(DEFAULT_RESOURCE_GROUP_INTERNAL)),
-    backoff_cfg: BackoffCfg {
-      base_delay: Duration::from_millis(storage.backoff_base_ms.unwrap_or(2)),
-      max_delay: Duration::from_millis(storage.backoff_max_ms.unwrap_or(2_000)),
-      max_attempt: storage.backoff_max_attempt.unwrap_or(12),
-      jitter_pct: 20,
-    },
     usage_flush_interval_ms: usage
       .flush_interval_ms
       .unwrap_or(base.usage_flush_interval_ms),

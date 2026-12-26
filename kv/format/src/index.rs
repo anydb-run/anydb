@@ -8,15 +8,15 @@ use prefix_block::{
 };
 
 use crate::{
-  codec::{checked_u32, crc32c, read_u16_le, read_u32_le},
+  codec::{checked_u32, crc32c},
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
 };
 
 /// Explicit SST index frame magic bytes (`AIDX`).
 pub const INDEX_MAGIC: [u8; 4] = *b"AIDX";
-/// Fixed index header length (`magic(4) + ver(2) + flags(1) + reserved(1) + entry_cnt(4) + payload_len(4)`).
-pub const INDEX_HEADER_LEN: usize = 16;
+/// Fixed index header length (`magic(4) + ver(2) + flags(1) + entry_cnt(4) + payload_len(4)`).
+pub const INDEX_HEADER_LEN: usize = 15;
 /// Default maximum number of index entries accepted during decoding.
 pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 1_048_576;
 /// Default maximum byte length accepted for an encoded index frame (64 MiB).
@@ -29,7 +29,7 @@ pub const DEFAULT_INDEX_PARTITION_BYTES: usize = 4 * 1024;
 const INDEX_FLAG_PARTITIONED: u8 = 1 << 0;
 
 /// Byte range pointer to one block inside an immutable SST object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockHandle {
   /// Starting byte offset in the SST object.
   pub off: u64,
@@ -48,7 +48,7 @@ impl BlockHandle {
 }
 
 /// Owned index entry recording the separator key (`>= block.last_key`, `< next.first_key`).
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
   /// Shortest separator key strictly below the next block's first key (`last_key` on final block).
   pub sep_key: Vec<u8>,
@@ -139,16 +139,65 @@ fn decode_handle_val(val: &[u8]) -> FormatResult<BlockHandle> {
   Ok(BlockHandle { off, len })
 }
 
+#[repr(C, packed)]
+struct IndexHeader {
+  magic: [u8; 4],
+  ver: [u8; 2],
+  flags: u8,
+  entry_cnt: [u8; 4],
+  payload_len: [u8; 4],
+}
+
+const _: () = assert!(mem::size_of::<IndexHeader>() == INDEX_HEADER_LEN);
+
+#[inline]
+fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
+  let (head, rest) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
+  *src = rest;
+  Ok(*head)
+}
+
+#[inline]
+fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
+  let (&b, rest) = src.split_first().ok_or(FormatErr::Truncated)?;
+  *src = rest;
+  Ok(b)
+}
+
+impl IndexHeader {
+  #[inline]
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.extend_from_slice(&self.magic);
+    out.extend_from_slice(&self.ver);
+    out.push(self.flags);
+    out.extend_from_slice(&self.entry_cnt);
+    out.extend_from_slice(&self.payload_len);
+  }
+
+  #[inline]
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      magic: take_bytes::<4>(src)?,
+      ver: take_bytes::<2>(src)?,
+      flags: take_u8(src)?,
+      entry_cnt: take_bytes::<4>(src)?,
+      payload_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
 fn encode_frame(flags: u8, total_entry_cnt: usize, payload: &[u8]) -> FormatResult<Vec<u8>> {
   let cnt_u32 = checked_u32(total_entry_cnt)?;
   let payload_len = checked_u32(payload.len())?;
+  let hdr = IndexHeader {
+    magic: INDEX_MAGIC,
+    ver: FORMAT_VER.to_le_bytes(),
+    flags,
+    entry_cnt: cnt_u32.to_le_bytes(),
+    payload_len: payload_len.to_le_bytes(),
+  };
   let mut out = Vec::with_capacity(INDEX_HEADER_LEN + payload.len() + 4);
-  out.extend_from_slice(&INDEX_MAGIC);
-  out.extend_from_slice(&FORMAT_VER.to_le_bytes());
-  out.push(flags);
-  out.push(0);
-  out.extend_from_slice(&cnt_u32.to_le_bytes());
-  out.extend_from_slice(&payload_len.to_le_bytes());
+  hdr.write_to(&mut out);
   out.extend_from_slice(payload);
   let sum = crc32c(&out);
   out.extend_from_slice(&sum.to_le_bytes());
@@ -178,13 +227,13 @@ impl<'a> SstIndexRef<'a> {
     if raw.len() < INDEX_HEADER_LEN + 4 {
       return Err(FormatErr::Truncated);
     }
-    let crc_off = raw.len() - 4;
-    let expected = read_u32_le(raw, crc_off)?;
-    let actual = crc32c(&raw[..crc_off]);
+    let (body, crc_b) = raw.split_last_chunk::<4>().ok_or(FormatErr::Truncated)?;
+    let expected = u32::from_le_bytes(*crc_b);
+    let actual = crc32c(body);
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
-    Self::parse_body_with_limit(raw, crc_off, max_entries, max_bytes)
+    Self::parse_body_with_limit(raw.len(), body, max_entries, max_bytes)
   }
 
   /// Parses an index frame whose CRC32C was already validated upon cache admission.
@@ -192,64 +241,57 @@ impl<'a> SstIndexRef<'a> {
     if raw.len() < INDEX_HEADER_LEN + 4 {
       return Err(FormatErr::Truncated);
     }
-    let crc_off = raw.len() - 4;
+    let (body, _) = raw.split_last_chunk::<4>().ok_or(FormatErr::Truncated)?;
     Self::parse_body_with_limit(
-      raw,
-      crc_off,
+      raw.len(),
+      body,
       DEFAULT_MAX_INDEX_ENTRIES,
       DEFAULT_MAX_INDEX_BYTES,
     )
   }
 
   fn parse_body_with_limit(
-    raw: &'a [u8],
-    crc_off: usize,
+    frame_len: usize,
+    body: &'a [u8],
     max_entries: usize,
     max_bytes: usize,
   ) -> FormatResult<Self> {
-    if raw[0..4] != INDEX_MAGIC {
+    let mut cur = body;
+    let hdr = IndexHeader::read_from(&mut cur)?;
+    if hdr.magic != INDEX_MAGIC {
       return Err(FormatErr::BadMagic);
     }
-    let ver = read_u16_le(raw, 4)?;
+    let ver = u16::from_le_bytes(hdr.ver);
     if ver != FORMAT_VER {
       return Err(FormatErr::UnsupportedVer(ver));
     }
-    let flags = raw[6];
-    if flags & !INDEX_FLAG_PARTITIONED != 0 {
+    if hdr.flags & !INDEX_FLAG_PARTITIONED != 0 {
       return Err(FormatErr::InvalidBlock(
-        format!("unknown index flags {flags:#x}").into(),
+        format!("unknown index flags {:#x}", hdr.flags).into(),
       ));
     }
-    if raw[7] != 0 {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "index header reserved byte must be zero",
-      )));
-    }
-    if raw.len() > max_bytes {
+    if frame_len > max_bytes {
       return Err(FormatErr::PayloadTooLarge {
-        len: raw.len(),
+        len: frame_len,
         limit: max_bytes,
       });
     }
-    let entry_cnt = read_u32_le(raw, 8)? as usize;
+    let entry_cnt = u32::from_le_bytes(hdr.entry_cnt) as usize;
     if entry_cnt > max_entries {
       return Err(FormatErr::PayloadTooLarge {
         len: entry_cnt,
         limit: max_entries,
       });
     }
-    let payload_len = read_u32_le(raw, 12)? as usize;
-    let payload_end = INDEX_HEADER_LEN
-      .checked_add(payload_len)
-      .ok_or(FormatErr::Truncated)?;
-    if payload_end != crc_off {
+    let payload_len = u32::from_le_bytes(hdr.payload_len) as usize;
+    if payload_len != cur.len() {
       return Err(FormatErr::InvalidBlock(Box::from(
         "index payload length does not match frame size",
       )));
     }
-    let block = BlockRef::from_bytes(&raw[INDEX_HEADER_LEN..payload_end])
+    let block = BlockRef::from_bytes(cur)
       .map_err(|e| FormatErr::InvalidBlock(format!("invalid index prefix block: {e}").into()))?;
-    let partitioned = flags & INDEX_FLAG_PARTITIONED != 0;
+    let partitioned = hdr.flags & INDEX_FLAG_PARTITIONED != 0;
     if !partitioned && block.len() != entry_cnt {
       return Err(FormatErr::InvalidBlock(Box::from(
         "flat index entry_cnt mismatch",

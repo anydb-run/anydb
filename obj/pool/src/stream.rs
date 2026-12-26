@@ -9,6 +9,7 @@ use anydb_spi_obj::{
 
 use crate::{
   cluster::PoolCluster,
+  gc::GcIntentReq,
   io::{CasCommitInput, ChunkWriteReq},
   types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, chunk_limit_for_profile},
 };
@@ -37,6 +38,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
     let mut any_compressed_codec: Option<CodecKind> = None;
     let mut all_high_entropy = true;
+    let mut any_partial_write = false;
     let mut chunk_idx = 0_usize;
 
     while let Some(piece) = next_chunk().await? {
@@ -64,7 +66,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
         off += take;
 
         if work_buf.len() == chunk_limit {
-          let cmeta = self
+          let (cmeta, all_written) = match self
             .write_chunk_shards(
               &init.key,
               &prep,
@@ -76,7 +78,25 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
               },
             )
             .await
-            .map_err(ObjErr::from)?;
+          {
+            Ok(res) => res,
+            Err(err) => {
+              if let Ok(attempted) = u32::try_from(chunk_idx.saturating_add(1)) {
+                let _ = self
+                  .enqueue_gc_intent(GcIntentReq {
+                    pool_id: prep.target.pool_id,
+                    set_id: prep.target.set_id,
+                    version: prep.new_ver,
+                    chunk_cnt: attempted,
+                    key: &init.key,
+                    defer_grace: false,
+                  })
+                  .await;
+              }
+              return Err(ObjErr::from(err));
+            }
+          };
+          any_partial_write |= !all_written;
           all_high_entropy &= cmeta.high_entropy_hint;
           if cmeta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
             any_compressed_codec = Some(cmeta.codec);
@@ -92,7 +112,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     if !work_buf.is_empty() || chunk_metas.is_empty() {
       let precomputed_crc =
         (chunk_metas.is_empty() && digest.alg == ChecksumAlg::Crc32c).then_some(digest.value);
-      let cmeta = self
+      let (cmeta, all_written) = match self
         .write_chunk_shards(
           &init.key,
           &prep,
@@ -104,7 +124,25 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
           },
         )
         .await
-        .map_err(ObjErr::from)?;
+      {
+        Ok(res) => res,
+        Err(err) => {
+          if let Ok(attempted) = u32::try_from(chunk_idx.saturating_add(1)) {
+            let _ = self
+              .enqueue_gc_intent(GcIntentReq {
+                pool_id: prep.target.pool_id,
+                set_id: prep.target.set_id,
+                version: prep.new_ver,
+                chunk_cnt: attempted,
+                key: &init.key,
+                defer_grace: false,
+              })
+              .await;
+          }
+          return Err(ObjErr::from(err));
+        }
+      };
+      any_partial_write |= !all_written;
       all_high_entropy &= cmeta.high_entropy_hint;
       if cmeta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
         any_compressed_codec = Some(cmeta.codec);
@@ -122,13 +160,14 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       high_entropy_hint: obj_high_entropy,
       stream_class: init.cond.stream_class,
     };
-    self
+    let meta = self
       .commit_cas_entry(
         &init.key,
         CasCommitInput {
           cond,
           ekey_match: prep.ekey_match,
           prev_logical_ver: prep.prev_logical_ver,
+          prev_live_entry: prep.prev_live_entry,
           prev_live_metrics: prep.prev_live_metrics,
           target: prep.target,
           orig_len,
@@ -144,7 +183,11 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
         },
       )
       .await
-      .map_err(ObjErr::from)
+      .map_err(ObjErr::from)?;
+    if any_partial_write {
+      self.enqueue_repair_key(&init.key);
+    }
+    Ok(meta)
   }
 
   async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
@@ -153,7 +196,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
     Fut: Future<Output = ObjResult<()>>,
   {
     req.validate()?;
-    let target = self
+    let mut target = self
       .resolve_for_read(&req.key)
       .await
       .map_err(ObjErr::from)?;
@@ -169,9 +212,14 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       return Ok(0);
     }
 
-    if let Some(inline) = target.inline_data.as_deref() {
+    if let Some(inline) = target.inline_data.take() {
       if req.range.is_none() {
-        target.loc.checksum.verify(inline)?;
+        target.loc.checksum.verify(&inline)?;
+      }
+      if req_start == 0 && req_end == inline.len() as u64 && inline.len() <= req.chunk_byte {
+        let len = inline.len() as u64;
+        on_chunk(inline).await?;
+        return Ok(len);
       }
       let mut total = 0_u64;
       for slice in inline[req_start as usize..req_end as usize].chunks(req.chunk_byte) {
@@ -211,9 +259,14 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
           .range_read_pinned(&req.key, &target, RangeSpec { off: pos, len })
           .await
           .map_err(ObjErr::from)?;
-        for slice in window.chunks(req.chunk_byte) {
-          total = total.saturating_add(slice.len() as u64);
-          on_chunk(slice.to_vec()).await?;
+        if window.len() <= req.chunk_byte {
+          total = total.saturating_add(window.len() as u64);
+          on_chunk(window).await?;
+        } else {
+          for slice in window.chunks(req.chunk_byte) {
+            total = total.saturating_add(slice.len() as u64);
+            on_chunk(slice.to_vec()).await?;
+          }
         }
         pos = pos.saturating_add(u64::from(len));
       }
@@ -259,9 +312,14 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
 
       let slice_start = req_start.saturating_sub(cursor) as usize;
       let slice_end = (req_end.min(chunk_end) - cursor) as usize;
-      for out_slice in plain[slice_start..slice_end].chunks(req.chunk_byte) {
-        total_sent = total_sent.saturating_add(out_slice.len() as u64);
-        on_chunk(out_slice.to_vec()).await?;
+      if slice_start == 0 && slice_end == plain.len() && plain.len() <= req.chunk_byte {
+        total_sent = total_sent.saturating_add(plain.len() as u64);
+        on_chunk(plain).await?;
+      } else {
+        for out_slice in plain[slice_start..slice_end].chunks(req.chunk_byte) {
+          total_sent = total_sent.saturating_add(out_slice.len() as u64);
+          on_chunk(out_slice.to_vec()).await?;
+        }
       }
       cursor = chunk_end;
     }

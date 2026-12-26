@@ -13,10 +13,15 @@ use hio_trait::FsExtDriver;
 use hlc_clock::HlcTs;
 pub use merge::merge_shard_cdc_pages;
 pub(crate) use merge::merge_shard_cdc_pages_with_ts_cache;
-use merge::{CdcPollFilter, drain_ordered_events, has_enough_ordered_events};
+use merge::{
+  CdcPollFilter, count_ordered_events_before, drain_ordered_events, merge_decoded_seg_into_grouped,
+};
 
 use crate::{
-  mvcc::{decode_intent_key, decode_mvcc_key, decode_mvcc_val_with_source, is_meta_key},
+  mvcc::{
+    decode_intent_key, decode_mvcc_key_into, decode_mvcc_ts_only, decode_mvcc_val_with_source,
+    is_meta_key,
+  },
   participant::{map_lsm_err, scan_intents_in_range},
   participant_codec::decode_intent_record,
 };
@@ -24,6 +29,9 @@ use crate::{
 const MAX_WAL_SEG_SUMMARIES: usize = 8192;
 const MAX_DECODED_SEG_CACHE: usize = 4;
 const MAX_DECODED_SEG_EVENTS: usize = 16_384;
+const NO_VAL_LEN: u32 = u32::MAX;
+/// Cached decoded WAL segment summary tuple `(first_seq, last_seq, min_ts, max_ts)`.
+pub type SegSummary = (u64, u64, Option<HlcTs>, Option<HlcTs>);
 
 /// Single-shard persistent CDC poll response paired with its `resolved_ts` watermark.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,12 +74,38 @@ struct WalSegSummary {
   max_ts: Option<HlcTs>,
 }
 
-type DecodedWalEvent = (HlcTs, Vec<u8>, u8, CdcOp, Option<Vec<u8>>);
+#[derive(Clone, Copy)]
+pub(super) struct DecodedEventEntry {
+  pub(super) commit_ts: HlcTs,
+  key_off: u32,
+  key_len: u32,
+  val_off: u32,
+  val_len: u32,
+  pub(super) txn_source: u8,
+  pub(super) op: CdcOp,
+}
 
 #[derive(Clone)]
-struct CachedDecodedSeg {
+pub(super) struct CachedDecodedSeg {
   min_seq: u64,
-  events: Rc<[DecodedWalEvent]>,
+  pub(super) entries: Rc<[DecodedEventEntry]>,
+  arena: Rc<[u8]>,
+}
+
+impl CachedDecodedSeg {
+  #[inline]
+  pub(super) fn key_bytes(&self, entry: &DecodedEventEntry) -> &[u8] {
+    arena_key(&self.arena, entry)
+  }
+
+  #[inline]
+  pub(super) fn val_bytes(&self, entry: &DecodedEventEntry) -> Option<&[u8]> {
+    if entry.val_len == NO_VAL_LEN {
+      return None;
+    }
+    let start = entry.val_off as usize;
+    Some(&self.arena[start..start + entry.val_len as usize])
+  }
 }
 
 /// Bounded per-shard summary, recent-segment decode cache, and incremental intent tracker for CDC.
@@ -130,24 +164,45 @@ impl ShardWalCdcCache {
     self.seg_map.insert(summary.first_seq, summary);
   }
 
-  fn get_decoded(&self, first_seq: u64, min_retained_seq: u64) -> Option<Rc<[DecodedWalEvent]>> {
+  /// Returns `(event_cnt, arena_bytes, heap_alloc_cnt)` for a cached decoded segment, if resident.
+  #[must_use]
+  pub fn decoded_seg_alloc_stats(&self, first_seq: u64) -> Option<(usize, usize, usize)> {
+    let seg = self.decoded_map.get(&first_seq).or_else(|| {
+      self
+        .oversized_seg
+        .as_ref()
+        .filter(|(s, _)| *s == first_seq)
+        .map(|(_, seg)| seg)
+    })?;
+    Some((seg.entries.len(), seg.arena.len(), 2))
+  }
+
+  /// Returns the cached segment summary `(first_seq, last_seq, min_ts, max_ts)` if resident.
+  #[must_use]
+  pub fn seg_summary(&self, first_seq: u64) -> Option<SegSummary> {
+    self
+      .seg_map
+      .get(&first_seq)
+      .map(|s| (s.first_seq, s.last_seq, s.min_ts, s.max_ts))
+  }
+
+  fn get_decoded(&self, first_seq: u64, min_retained_seq: u64) -> Option<CachedDecodedSeg> {
     if let Some(seg) = self.decoded_map.get(&first_seq)
       && (seg.min_seq == min_retained_seq || min_retained_seq <= first_seq)
     {
-      return Some(Rc::clone(&seg.events));
+      return Some(seg.clone());
     }
     if let Some((seq, seg)) = &self.oversized_seg
       && *seq == first_seq
       && (seg.min_seq == min_retained_seq || min_retained_seq <= first_seq)
     {
-      return Some(Rc::clone(&seg.events));
+      return Some(seg.clone());
     }
     None
   }
 
-  fn insert_decoded(&mut self, first_seq: u64, min_seq: u64, events: Rc<[DecodedWalEvent]>) {
-    let entry = CachedDecodedSeg { min_seq, events };
-    if entry.events.len() > MAX_DECODED_SEG_EVENTS {
+  fn insert_decoded(&mut self, first_seq: u64, entry: CachedDecodedSeg) {
+    if entry.entries.len() > MAX_DECODED_SEG_EVENTS {
       self.oversized_seg = Some((first_seq, entry));
       return;
     }
@@ -208,51 +263,116 @@ fn resolved_ts_from_bounds(min_intent_ts: Option<HlcTs>, min_in_flight: Option<H
   resolved_ts
 }
 
+fn mvcc_put_ops(rec_li: &[WalRecord], min_seq: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
+  rec_li
+    .iter()
+    .filter(move |r| r.seq >= min_seq)
+    .flat_map(WalRecord::op_li)
+    .filter(|op| op.kind == WAL_OP_PUT && !is_meta_key(&op.key))
+    .map(|op| (op.key.as_slice(), op.val.as_slice()))
+}
+
 fn push_wal_records_into_grouped(
   rec_li: &[WalRecord],
   min_seq: u64,
   grouped: &mut MvccGroupedMap,
 ) -> Result<(), CdcPollErr> {
-  for rec in rec_li {
-    if rec.seq < min_seq {
+  let mut key_buf = Vec::new();
+  for (raw_k, raw_v) in mvcc_put_ops(rec_li, min_seq) {
+    let Some(commit_ts) = decode_mvcc_key_into(raw_k, &mut key_buf) else {
       continue;
-    }
-    for op in rec.op_li() {
-      if op.kind != WAL_OP_PUT || is_meta_key(&op.key) {
-        continue;
-      }
-      let Some((user_key, commit_ts)) = decode_mvcc_key(&op.key) else {
-        continue;
-      };
-      let (val_opt, txn_source) = decode_mvcc_val_with_source(&op.val)
-        .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal"))))?;
-      let (cdc_op, val) = match val_opt {
-        Some(v) => (CdcOp::Put, Some(v.to_vec())),
-        None => (CdcOp::Delete, None),
-      };
-      grouped
-        .entry(commit_ts)
-        .or_default()
-        .insert(user_key, (txn_source, cdc_op, val));
-    }
+    };
+    let (val_opt, txn_source) = decode_mvcc_val_with_source(raw_v)
+      .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal"))))?;
+    let (cdc_op, val) = match val_opt {
+      Some(v) => (CdcOp::Put, Some(v.to_vec())),
+      None => (CdcOp::Delete, None),
+    };
+    grouped
+      .entry(commit_ts)
+      .or_default()
+      .insert(key_buf.clone(), (txn_source, cdc_op, val));
   }
   Ok(())
+}
+
+#[inline]
+fn arena_key<'a>(arena: &'a [u8], entry: &DecodedEventEntry) -> &'a [u8] {
+  let start = entry.key_off as usize;
+  let end = start + entry.key_len as usize;
+  &arena[start..end]
+}
+
+fn to_u32_len(n: usize) -> Result<u32, CdcPollErr> {
+  if n >= NO_VAL_LEN as usize {
+    return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
+      "cdc arena offset overflow",
+    ))));
+  }
+  Ok(n as u32)
 }
 
 fn decode_segment_sorted(
   rec_li: &[WalRecord],
   min_seq: u64,
-) -> Result<Rc<[DecodedWalEvent]>, CdcPollErr> {
-  let mut grouped = MvccGroupedMap::new();
-  push_wal_records_into_grouped(rec_li, min_seq, &mut grouped)?;
-  let total: usize = grouped.values().map(BTreeMap::len).sum();
-  let mut out = Vec::with_capacity(total);
-  for (commit_ts, key_map) in grouped {
-    for (user_key, (txn_source, cdc_op, val)) in key_map {
-      out.push((commit_ts, user_key, txn_source, cdc_op, val));
-    }
+) -> Result<CachedDecodedSeg, CdcPollErr> {
+  let (est_ops, est_bytes) = mvcc_put_ops(rec_li, min_seq)
+    .fold((0_usize, 0_usize), |(cnt, bytes), (k, v)| {
+      (cnt + 1, bytes + k.len() + v.len())
+    });
+
+  let mut arena = Vec::with_capacity(est_bytes);
+  let mut entries: Vec<DecodedEventEntry> = Vec::with_capacity(est_ops);
+  let mut key_buf = Vec::with_capacity(128);
+
+  for (raw_k, raw_v) in mvcc_put_ops(rec_li, min_seq) {
+    let Some(commit_ts) = decode_mvcc_key_into(raw_k, &mut key_buf) else {
+      continue;
+    };
+    let (val_opt, txn_source) = decode_mvcc_val_with_source(raw_v)
+      .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal"))))?;
+    let key_off = to_u32_len(arena.len())?;
+    let key_len = to_u32_len(key_buf.len())?;
+    arena.extend_from_slice(&key_buf);
+    let (op, val_off, val_len) = match val_opt {
+      Some(v) => {
+        let off = to_u32_len(arena.len())?;
+        let len = to_u32_len(v.len())?;
+        arena.extend_from_slice(v);
+        (CdcOp::Put, off, len)
+      }
+      None => (CdcOp::Delete, 0, NO_VAL_LEN),
+    };
+    entries.push(DecodedEventEntry {
+      commit_ts,
+      key_off,
+      key_len,
+      val_off,
+      val_len,
+      txn_source,
+      op,
+    });
   }
-  Ok(Rc::from(out))
+
+  entries.sort_by(|a, b| {
+    a.commit_ts
+      .cmp(&b.commit_ts)
+      .then_with(|| arena_key(&arena, a).cmp(arena_key(&arena, b)))
+  });
+  entries.dedup_by(|dup, kept| {
+    if dup.commit_ts == kept.commit_ts && arena_key(&arena, dup) == arena_key(&arena, kept) {
+      *kept = *dup;
+      true
+    } else {
+      false
+    }
+  });
+
+  Ok(CachedDecodedSeg {
+    min_seq,
+    entries: Rc::from(entries),
+    arena: Rc::from(arena),
+  })
 }
 
 type DecodedWalSegMap = BTreeMap<u64, (u64, Rc<[WalRecord]>)>;
@@ -263,6 +383,7 @@ struct IntentSyncCtx<'a> {
   newly_read_segs: &'a DecodedWalSegMap,
   tail_rec_li: &'a [WalRecord],
   last_wal_seq: u64,
+  force_reseed: bool,
 }
 
 async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
@@ -270,7 +391,7 @@ async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
   cache: &RefCell<ShardWalCdcCache>,
   ctx: &IntentSyncCtx<'_>,
 ) -> Result<(), CdcPollErr> {
-  let need_seed = {
+  let need_seed = ctx.force_reseed || {
     let c = cache.borrow();
     !c.intents_seeded || c.intent_seq < ctx.meta.min_retained_seq.saturating_sub(1)
   };
@@ -386,6 +507,7 @@ pub(crate) async fn compute_shard_resolved_bound_cached<O: ObjStore, D: FsExtDri
       newly_read_segs: &empty_read,
       tail_rec_li: &tail_li,
       last_wal_seq: last_seq,
+      force_reseed: false,
     },
   )
   .await?;
@@ -403,18 +525,10 @@ fn summarize_wal_records(first_seq: u64, rec_li: &[WalRecord], min_seq: u64) -> 
   let last_seq = rec_li.last().map_or(first_seq, |r| r.seq);
   let mut min_ts: Option<HlcTs> = None;
   let mut max_ts: Option<HlcTs> = None;
-  for rec in rec_li {
-    if rec.seq < min_seq {
-      continue;
-    }
-    for op in rec.op_li() {
-      if op.kind != WAL_OP_PUT || is_meta_key(&op.key) {
-        continue;
-      }
-      if let Some((_, ts)) = decode_mvcc_key(&op.key) {
-        min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
-        max_ts = Some(max_ts.map_or(ts, |prev| prev.max(ts)));
-      }
+  for (raw_k, _) in mvcc_put_ops(rec_li, min_seq) {
+    if let Some(ts) = decode_mvcc_ts_only(raw_k) {
+      min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
+      max_ts = Some(max_ts.map_or(ts, |prev| prev.max(ts)));
     }
   }
   WalSegSummary {
@@ -462,6 +576,7 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
     .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?;
 
   let mut has_prefix_gap = meta.has_prefix_gap;
+  let mut sealed_seg_read_missed = false;
   let live_seqs: Vec<u64> = meta.sealed_seg_li.iter().map(|(s, _)| *s).collect();
   {
     let mut c = cache.borrow_mut();
@@ -484,6 +599,7 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
           .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
         else {
           has_prefix_gap = true;
+          sealed_seg_read_missed = true;
           continue;
         };
         let s = summarize_wal_records(*first_seq, &rec_li, meta.min_retained_seq);
@@ -539,6 +655,7 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
       newly_read_segs: &newly_read_segs,
       tail_rec_li: &tail_rec_li,
       last_wal_seq,
+      force_reseed: sealed_seg_read_missed,
     },
   )
   .await?;
@@ -599,11 +716,12 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
   candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
   let needed_plus_one = limit.saturating_add(1);
-  let filter = CdcPollFilter {
+  let mut filter = CdcPollFilter {
     after,
     include_same_ts,
     resolved_ts,
     strict_lt_ts,
+    after_ts_seq_base: 0,
   };
   for (cand_pos, &(_, first_seq, idx)) in candidates.iter().enumerate() {
     let cached_hit = cache.borrow().get_decoded(first_seq, meta.min_retained_seq);
@@ -624,55 +742,30 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
           rec_li
         };
         let evs = decode_segment_sorted(&rec_li, meta.min_retained_seq)?;
-        cache
-          .borrow_mut()
-          .insert_decoded(first_seq, meta.min_retained_seq, Rc::clone(&evs));
+        cache.borrow_mut().insert_decoded(first_seq, evs.clone());
         evs
       }
     };
     let next_seg_min_ts = candidates.get(cand_pos + 1).map(|&(ts, ..)| ts);
-    let start_idx = decoded_li.partition_point(|e| e.0 < after.commit_ts);
-    let mut cur_ts: Option<HlcTs> = None;
-    let mut early_stopped = false;
-    for (commit_ts, user_key, txn_source, cdc_op, val) in &decoded_li[start_idx..] {
-      if *commit_ts > resolved_ts || strict_lt_ts.is_some_and(|b| *commit_ts >= b) {
-        break;
-      }
-      if let Some(prev_ts) = cur_ts
-        && *commit_ts > prev_ts
-        && next_seg_min_ts.is_none_or(|nm| nm > prev_ts)
-        && has_enough_ordered_events(&grouped, &filter, needed_plus_one, *commit_ts)
-      {
-        early_stopped = true;
-        break;
-      }
-      cur_ts = Some(*commit_ts);
-      grouped
-        .entry(*commit_ts)
-        .or_default()
-        .insert(user_key.clone(), (*txn_source, *cdc_op, val.clone()));
-    }
-    if early_stopped {
+    if merge_decoded_seg_into_grouped(
+      &decoded_li,
+      &mut grouped,
+      &mut filter,
+      needed_plus_one,
+      next_seg_min_ts,
+    ) {
       break;
     }
 
     if let Some(next_min_ts) = next_seg_min_ts
-      && has_enough_ordered_events(&grouped, &filter, needed_plus_one, next_min_ts)
+      && count_ordered_events_before(&grouped, &filter, needed_plus_one, next_min_ts)
+        >= needed_plus_one
     {
       break;
     }
   }
 
-  let (event_li, has_more) = drain_ordered_events(
-    grouped,
-    &CdcPollFilter {
-      after,
-      include_same_ts,
-      resolved_ts,
-      strict_lt_ts,
-    },
-    limit,
-  );
+  let (event_li, has_more) = drain_ordered_events(grouped, &filter, limit);
   let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
   Ok(ShardCdcPage {
     page: CdcPage {

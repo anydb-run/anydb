@@ -6,7 +6,7 @@
 
 use core::ops::BitOr;
 
-use crate::policy::{DivByZeroMode, PushdownFeature};
+use crate::policy::DivByZeroMode;
 
 /// A bitset of the MariaDB `sql_mode` flags that affect expression semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -165,30 +165,6 @@ impl MariaDbSqlMode {
       DivByZeroMode::Error
     } else {
       DivByZeroMode::NullWarning
-    }
-  }
-
-  /// Whether TiKV may evaluate `feature` identically under this mode.
-  ///
-  /// The static [`crate::SqlDialect::tikv_pushdown_safe`] answer is the
-  /// default-mode projection of this method.
-  #[inline]
-  pub const fn pushdown_safe(self, feature: PushdownFeature) -> bool {
-    match feature {
-      // TiKV `||` always concatenates; MariaDB only agrees under
-      // `PIPES_AS_CONCAT`, otherwise `||` is logical `OR`.
-      PushdownFeature::ConcatExpr => self.pipes_as_concat(),
-      // TiKV treats division by zero as `NULL`; strict MariaDB with
-      // `ERROR_FOR_DIVISION_BY_ZERO` reports `ER_DIVISION_BY_ZERO` instead.
-      PushdownFeature::DivExpr => !(self.is_strict() && self.error_for_division_by_zero()),
-      PushdownFeature::EmptyStringNull | PushdownFeature::UnsignedInt => true,
-      // Integer `/` must produce an exact `DECIMAL`, case-insensitive `LIKE`
-      // depends on the collation DFA and non-binary collations have no byte
-      // order TiKV can reproduce.
-      PushdownFeature::IntDiv
-      | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::FloatOrderNaN
-      | PushdownFeature::NonBinaryCollation => false,
     }
   }
 

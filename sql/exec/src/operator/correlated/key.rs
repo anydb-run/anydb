@@ -1,8 +1,10 @@
 use anydb_expr::FuncId;
 
+use super::{
+  plan::{OuterKeyExpr, ScalarAggKey},
+  *,
+};
 use crate::eq_key::append_eq_key_datum;
-use super::*;
-use super::plan::{OuterKeyExpr, ScalarAggKey};
 
 /// Direct column slot read by an expression, if any.
 pub(crate) fn direct_col_slot(expr: &ScalarExpr) -> Option<usize> {
@@ -197,9 +199,7 @@ pub(super) fn scalar_expr_has_outer(expr: &ScalarExpr) -> bool {
       let plan_ref = PlanIr::as_ref(&bound.plan);
       expr_node_has_outer(&plan_ref, bound.expr, 0)
     }
-    ScalarExpr::ColOffset { inner, .. } | ScalarExpr::Unnest(inner) => {
-      scalar_expr_has_outer(inner)
-    }
+    ScalarExpr::ColOffset { inner, .. } | ScalarExpr::Unnest(inner) => scalar_expr_has_outer(inner),
     ScalarExpr::LaneBound(lane) => scalar_expr_has_outer(&lane.inner),
     ScalarExpr::Const(_) | ScalarExpr::Col(_) => false,
   }

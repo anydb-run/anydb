@@ -2,10 +2,11 @@ use core::mem::size_of;
 
 use anydb_kv_format::{
   BlockBuilder, BlockHandle, CompressionKind, Crc32cHasher, DataBlock, EntryKind, FOOTER_LEN,
-  FORMAT_VER, FormatErr, INDEX_HEADER_LEN, IndexEntry, MIN_BLOCK_SIZE, Manifest, ManifestLimits,
-  SstBuilder, SstFilter, SstFooter, SstIndex, SstIndexRef, SstMeta, VersionEdit, WAL_HEADER_LEN,
-  WAL_MAGIC, WalOp, WalRecord, apply_version_edit, decode_manifest, decode_version_edit,
-  decode_wal_stream, encode_manifest, encode_version_edit, encode_wal_frame,
+  FORMAT_VER, FormatErr, INDEX_HEADER_LEN, IndexEntry, MIN_BLOCK_SIZE, Manifest,
+  ManifestCheckpoint, ManifestLimits, SstBuilder, SstFilter, SstFooter, SstIndex, SstIndexRef,
+  SstMeta, VersionEdit, WAL_HEADER_LEN, WAL_MAGIC, WalOp, WalRecord, apply_version_edit,
+  decode_manifest, decode_version_edit, decode_wal_stream, encode_manifest, encode_version_edit,
+  encode_wal_frame,
 };
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
@@ -16,8 +17,12 @@ struct ManifestV2 {
   next_sst_id: u64,
   wal_flushed_seq: u64,
   low_watermark_seq: u64,
+  #[icode(default)]
   sst_li: Vec<SstMeta>,
+  #[icode(default)]
+  checkpoints: Vec<ManifestCheckpoint>,
   // Forward-compatible extra field added in a newer release.
+  #[icode(default)]
   region_tag: String,
 }
 
@@ -182,6 +187,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
     wal_flushed_seq: 99,
     low_watermark_seq: 50,
     sst_li: vec![sst11],
+    checkpoints: Vec::new(),
   };
   let encoded = encode_manifest(&m).unwrap();
   let decoded = decode_manifest(&encoded).unwrap();
@@ -196,6 +202,8 @@ fn manifest_icode_round_trip_and_v2_evolution() {
     low_watermark_seq: 50,
     add_sst_li: vec![virtual_sst],
     del_sst_id_li: vec![11],
+    add_checkpoints: Vec::new(),
+    del_checkpoint_id_li: Vec::new(),
   };
   let edit_bytes = encode_version_edit(&edit).unwrap();
   assert!(edit_bytes.len() <= 512);
@@ -215,6 +223,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
     wal_flushed_seq: 100,
     low_watermark_seq: 55,
     sst_li: m.sst_li.clone(),
+    checkpoints: Vec::new(),
     region_tag: String::from("ap-east-1"),
   };
   let v2_bytes = icode::encode(&v2);
@@ -223,6 +232,13 @@ fn manifest_icode_round_trip_and_v2_evolution() {
   assert_eq!(compat.edit_seq, 5);
   assert_eq!(compat.wal_flushed_seq, 100);
   assert_eq!(compat.sst_li, m.sst_li);
+
+  // Newer ManifestV2 reader decodes an older Manifest payload with default `region_tag`.
+  let v1_raw = icode::encode(&m);
+  let upgraded: ManifestV2 = icode::decode(&v1_raw).unwrap();
+  assert_eq!(upgraded.epoch, m.epoch);
+  assert_eq!(upgraded.sst_li, m.sst_li);
+  assert!(upgraded.region_tag.is_empty());
 }
 
 #[test]
@@ -242,27 +258,17 @@ fn wal_column_limit_is_inclusive_and_per_column() {
 
 #[test]
 fn valid_checksum_does_not_authorize_unknown_mutation() {
-  #[derive(icode::Encode)]
-  struct Wire {
-    seq: u64,
-    op_li: Vec<WalOp>,
-  }
-  let mut op = WalOp::delete(vec![1]);
-  op.kind = u8::MAX;
-  let payload = icode::encode(&Wire {
-    seq: 1,
-    op_li: vec![op],
-  });
+  // Compact record payload: op_cnt=1, kind=u8::MAX, key_len=1, key=[1].
+  let payload = [1_u8, u8::MAX, 1_u8, 1_u8];
   let mut header_prefix = [0_u8; WAL_HEADER_LEN - 4];
   header_prefix[0..4].copy_from_slice(&WAL_MAGIC);
   header_prefix[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
-  header_prefix[6..8].copy_from_slice(&0_u16.to_le_bytes());
-  header_prefix[8] = CompressionKind::Raw as u8;
-  header_prefix[12..16].copy_from_slice(&1_u32.to_le_bytes());
-  header_prefix[16..24].copy_from_slice(&1_u64.to_le_bytes());
-  header_prefix[24..32].copy_from_slice(&1_u64.to_le_bytes());
-  header_prefix[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-  header_prefix[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  header_prefix[6] = CompressionKind::Raw as u8;
+  header_prefix[7] = 0;
+  header_prefix[8..12].copy_from_slice(&1_u32.to_le_bytes());
+  header_prefix[12..20].copy_from_slice(&1_u64.to_le_bytes());
+  header_prefix[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  header_prefix[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
   let mut hasher = Crc32cHasher::new();
   hasher.update(&header_prefix);
   hasher.update(&payload);

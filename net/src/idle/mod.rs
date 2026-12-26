@@ -168,11 +168,14 @@ pub struct IdleConnPool<S: IdleSessionSpi> {
 impl<S: IdleSessionSpi + 'static> IdleConnPool<S> {
   /// Creates an empty idle connection pool on the calling core.
   ///
+  /// The legacy `_sweep` duration is retained only for downstream API compatibility;
+  /// `hio_conn::IdleConnPool` drives expirations via its timing wheel.
+  ///
   /// # Errors
   ///
   /// Returns the driver failure of the underlying idle set.
-  pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
-    let inner = HioIdleConnPool::new(current_net_core(), sweep, batch)?;
+  pub fn new(_sweep: Duration, batch: usize) -> Result<Self> {
+    let inner = HioIdleConnPool::new(current_net_core(), batch)?;
     let slots = IdleSlotHandle::from_hio(inner.slot_handle());
     Ok(Self { inner, slots })
   }

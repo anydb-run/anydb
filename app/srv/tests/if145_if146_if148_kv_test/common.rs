@@ -323,23 +323,21 @@ where
   })
 }
 
-pub(super) fn shard_ctrl_rpc<Req: serde::Serialize>(
+pub(super) fn shard_ctrl_rpc<Req: icode::Encode>(
   target_kv: SocketAddr,
   method_id: u32,
   req: &Req,
 ) -> ShardCtrlResp {
   rpc_connect_block(target_kv, |rpc| async move {
-    let raw = sonic_rs::to_vec(req).expect("encode ctrl req");
-    let resp_raw: Vec<u8> = rpc
+    rpc
       .unary_with_opts(
         SVC_TOPO,
         method_id,
-        &raw,
+        req,
         CallOpts::default().with_timeout(Duration::from_secs(12)),
       )
       .await
-      .expect("shard ctrl rpc");
-    sonic_rs::from_slice(&resp_raw).expect("decode ctrl resp")
+      .expect("shard ctrl rpc")
   })
 }
 

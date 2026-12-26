@@ -5,6 +5,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  error::Error,
   time::Duration,
 };
 use std::{
@@ -40,11 +41,13 @@ use hio_rpc::{
   read_frame, send_err, write_frame,
 };
 
+type TestResult = Result<(), Box<dyn Error>>;
+
 thread_local! {
   static RV39_01_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-fn unique_dir(tag: &str) -> PathBuf {
+fn unique_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
   let seq = RV39_01_SEQ.with(|c| {
     let n = c.get() + 1;
     c.set(n);
@@ -58,36 +61,36 @@ fn unique_dir(tag: &str) -> PathBuf {
     process::id()
   ));
   let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(&dir).expect("create temp dir");
-  dir
+  fs::create_dir_all(&dir)?;
+  Ok(dir)
 }
 
-fn free_tcp_addr() -> SocketAddr {
-  let l = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
-  l.local_addr().expect("tcp addr")
+fn free_tcp_addr() -> Result<SocketAddr, Box<dyn Error>> {
+  let listener = TcpListener::bind("127.0.0.1:0")?;
+  Ok(listener.local_addr()?)
 }
 
-fn free_peer_block() -> SocketAddr {
+fn free_peer_block() -> Result<SocketAddr, Box<dyn Error>> {
   for _ in 0..48 {
     if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
-      let base = u0.local_addr().expect("u0").port();
+      let base = u0.local_addr()?.port();
       if base < 65000
         && let Ok(u1) = UdpSocket::bind(("127.0.0.1", base + 1))
         && let Ok(u2) = UdpSocket::bind(("127.0.0.1", base + 2))
       {
         drop((u0, u1, u2));
-        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
       }
     }
   }
-  panic!("failed to allocate 3 consecutive UDP ports")
+  Err("failed to allocate 3 consecutive UDP ports".into())
 }
 
 fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
   SocketAddr::new(base.ip(), base.port() + off)
 }
 
-fn base_cfg(dir: &Path) -> DaemonCfg {
+fn base_cfg(dir: &Path) -> Result<DaemonCfg, Box<dyn Error>> {
   let engine = AnyDbConfig {
     data_dir: Some(dir.to_path_buf()),
     worker_core_cnt: 1,
@@ -98,7 +101,7 @@ fn base_cfg(dir: &Path) -> DaemonCfg {
     mail_enabled: Some(false),
     ..Default::default()
   };
-  DaemonCfg {
+  Ok(DaemonCfg {
     engine,
     engine_li: Vec::new(),
     valkey: ValkeyCfg {
@@ -109,7 +112,7 @@ fn base_cfg(dir: &Path) -> DaemonCfg {
       maxmemory_policy: String::from("noeviction"),
       notify_keyspace_events: String::new(),
     },
-    admin_listen: free_tcp_addr(),
+    admin_listen: free_tcp_addr()?,
     uds_dir: None,
     admin_uds: None,
     node_key: None,
@@ -117,7 +120,7 @@ fn base_cfg(dir: &Path) -> DaemonCfg {
     shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
     node,
     dir_services: ConfDirServicesCfg::default(),
-  }
+  })
 }
 
 #[derive(Default)]
@@ -207,8 +210,11 @@ impl RpcHandler<PlatDriver> for FaultTopoProxyHandler {
   }
 }
 
-async fn view_lease(rpc: &RpcClient<PlatDriver>, shard: u64) -> Option<WireLeaseView> {
-  match rpc
+async fn view_lease(
+  rpc: &RpcClient<PlatDriver>,
+  shard: u64,
+) -> Result<Option<WireLeaseView>, Box<dyn Error>> {
+  let resp = rpc
     .unary_with_opts(
       SVC_LEASE,
       M_LEASE_VIEW,
@@ -216,36 +222,36 @@ async fn view_lease(rpc: &RpcClient<PlatDriver>, shard: u64) -> Option<WireLease
       CallOpts::default().with_timeout(Duration::from_secs(3)),
     )
     .await
-    .expect("view rpc")
-  {
-    LeaseRpcResp::View(v) => v,
-    other => panic!("unexpected lease view resp: {other:?}"),
+    .map_err(|err| format!("lease view rpc failed: {err}"))?;
+  match resp {
+    LeaseRpcResp::View(view) => Ok(view),
+    other => Err(format!("unexpected lease view resp: {other:?}").into()),
   }
 }
 
 #[test]
-fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_failure() {
-  let dw = unique_dir("witness");
-  let dd = unique_dir("data");
-  let pw = free_peer_block();
-  let pd = free_peer_block();
+fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_failure() -> TestResult
+{
+  let dw = unique_dir("witness")?;
+  let dd = unique_dir("data")?;
+  let pw = free_peer_block()?;
+  let pd = free_peer_block()?;
   let witness_addr = peer_offset(pw, 2);
 
-  let mut cw = base_cfg(&dw);
+  let mut cw = base_cfg(&dw)?;
   cw.engine.node_id = Some(1);
   cw.node.enabled_role_li = vec![NodeRole::Consensus];
   cw.node.peer_listen = Some(pw);
   cw.node.shard_count = Some(8);
-  let rw = validate_node_roles(&cw, CompiledRoleMask::current(), &[]).expect("rw");
+  let rw = validate_node_roles(&cw, CompiledRoleMask::current(), &[])?;
 
-  hio::Runtime::new().expect("rt").block_on(async {
+  hio::Runtime::new()?.block_on(async {
     let stop = Shutdown::new();
     let mw = KvNodeMesh::new(1, 8);
     let mut handles = Vec::new();
     let wh = boot_node_witness_with_relay(&cw, rw, 1, 0, Some(mw.witness().clone()), &stop)
-      .await
-      .expect("witness boot")
-      .expect("witness handle");
+      .await?
+      .ok_or("witness boot must return a listener handle")?;
     handles.push(wh);
 
     let proxy_ep = PlainEndpoint::bind(
@@ -253,14 +259,16 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
       SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
       PlainCfg::new(DcidRoute::new(0, 41)),
     )
-    .expect("bind proxy");
-    let proxy_addr = proxy_ep.local_addr().expect("proxy addr");
+    .map_err(|err| format!("bind proxy endpoint failed: {err}"))?;
+    let proxy_addr = proxy_ep
+      .local_addr()
+      .map_err(|err| format!("proxy endpoint local addr failed: {err}"))?;
     let up_ep = PlainEndpoint::bind(
       current_net_core(),
       SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
       PlainCfg::new(DcidRoute::new(0, 42)),
     )
-    .expect("bind proxy upstream");
+    .map_err(|err| format!("bind proxy upstream endpoint failed: {err}"))?;
     let proxy_state = Rc::new(RefCell::new(ProxyState::default()));
     let proxy_handler = FaultTopoProxyHandler {
       upstream_addr: witness_addr,
@@ -276,17 +284,17 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
       Ok(())
     }));
 
-    let mut cd = base_cfg(&dd);
+    let mut cd = base_cfg(&dd)?;
     cd.engine.node_id = Some(2);
     cd.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv];
     cd.node.peer_listen = Some(pd);
     cd.node.consensus_peer_li = vec![(1, proxy_addr)];
     cd.node.shard_count = Some(8);
     cd.node.init_shard_li = Some(Vec::new());
-    let rd = validate_node_roles(&cd, CompiledRoleMask::current(), &[]).expect("rd");
+    let rd = validate_node_roles(&cd, CompiledRoleMask::current(), &[])?;
 
     let md = KvNodeMesh::new(1, 8);
-    let (od, mut h_d) = boot_node_obj(&cd, rd, 0, &stop).await.expect("obj");
+    let (od, mut h_d) = boot_node_obj(&cd, rd, 0, &stop).await?;
     handles.append(&mut h_d);
     let (_kvd, mut h_kv) = boot_node_kv_with_mesh(
       &cd,
@@ -299,8 +307,7 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
       },
       &stop,
     )
-    .await
-    .expect("kv");
+    .await?;
     handles.append(&mut h_kv);
 
     // Inject persistent sync_grant_topo (`M_TOPO_SHARD_OP`) failure right after boot.
@@ -314,12 +321,14 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
         reply: tx1,
       })
       .await
-      .expect("send acquire");
+      .map_err(|_| "send shard acquire control command failed")?;
     let acq_ep = rx1
       .recv()
       .await
-      .expect("recv acquire")
-      .expect("acquire must commit active_grant_li even when sync_grant_topo fails");
+      .map_err(|_| "receive shard acquire reply failed")?
+      .map_err(|err| {
+        format!("acquire must commit active_grant_li even when sync_grant_topo fails: {err}")
+      })?;
     assert_eq!(md.lookup_shard_owner(0).await, Some(0));
 
     // Allow background topo_sync_tx initial + 50ms retry to observe the injected failure.
@@ -339,8 +348,12 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
         reply: tx2,
       })
       .await
-      .expect("send second acquire");
-    let acq_ep_2 = rx2.recv().await.expect("recv second acquire").expect("ok");
+      .map_err(|_| "send second shard acquire control command failed")?;
+    let acq_ep_2 = rx2
+      .recv()
+      .await
+      .map_err(|_| "receive second shard acquire reply failed")?
+      .map_err(|err| format!("second acquire must reuse active_grant_li: {err}"))?;
     assert_eq!(acq_ep_2, acq_ep);
     assert_eq!(proxy_state.borrow().publish_cnt, 1);
 
@@ -355,9 +368,15 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
       SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
       PlainCfg::new(DcidRoute::new(0, 43)),
     )
-    .expect("view ep");
-    let w_rpc = RpcClient::new(view_ep.connect(witness_addr).await.expect("conn w"));
-    let lv = view_lease(&w_rpc, 0).await.expect("witness lease");
+    .map_err(|err| format!("bind lease view endpoint failed: {err}"))?;
+    let w_conn = view_ep
+      .connect(witness_addr)
+      .await
+      .map_err(|err| format!("connect witness for lease view failed: {err}"))?;
+    let w_rpc = RpcClient::new(w_conn);
+    let lv = view_lease(&w_rpc, 0)
+      .await?
+      .ok_or("witness lease view must carry a lease entry")?;
     assert_eq!(lv.owner, Some(2));
     assert_eq!(lv.epoch, acq_ep);
     assert!(lv.seq >= 2, "expected seq >= 2 after renew, got {}", lv.seq);
@@ -373,12 +392,12 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
         reply: dtx,
       })
       .await
-      .expect("send drain");
+      .map_err(|_| "send shard drain control command failed")?;
     let drained_ep = drx
       .recv()
       .await
-      .expect("recv drain")
-      .expect("drain must find grant in active_grant_li");
+      .map_err(|_| "receive shard drain reply failed")?
+      .map_err(|err| format!("drain must find grant in active_grant_li: {err}"))?;
     assert_eq!(drained_ep, acq_ep);
     assert_eq!(proxy_state.borrow().revoke_cnt, 1);
     assert!(proxy_state.borrow().shard_op_ok_cnt >= 1);
@@ -391,12 +410,12 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
         reply: tx3,
       })
       .await
-      .expect("send re-acquire");
+      .map_err(|_| "send shard re-acquire control command failed")?;
     let acq_ep_3 = rx3
       .recv()
       .await
-      .expect("recv re-acquire")
-      .expect("re-acquire ok");
+      .map_err(|_| "receive shard re-acquire reply failed")?
+      .map_err(|err| format!("re-acquire must return a new epoch: {err}"))?;
     assert!(acq_ep_3 > acq_ep);
     sleep(Duration::from_millis(80)).await;
     assert!(proxy_state.borrow().shard_op_ok_cnt >= 2);
@@ -405,7 +424,9 @@ fn rv39_01_acquire_retains_active_grant_renews_and_drains_on_sync_grant_topo_fai
     for h in handles {
       let _ = h.await;
     }
-  });
+    Ok::<(), Box<dyn Error>>(())
+  })?;
   let _ = fs::remove_dir_all(&dw);
   let _ = fs::remove_dir_all(&dd);
+  Ok(())
 }

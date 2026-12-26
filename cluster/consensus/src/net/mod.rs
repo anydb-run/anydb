@@ -90,6 +90,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     let (replica, log, last_snapshot, recovered_out) = driver.into_parts();
     let snap_spool = log.snap_spool();
     let self_id = replica.self_id();
+    let init_cfg_epoch = replica.committed_cfg().cfg_epoch;
     let initial_peers = replica.comm_peer_li();
     let server = RpcServer::with_limits(server_ep, cfg.server_limits);
     let snap_recv_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
@@ -116,6 +117,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       local_addr,
       cfg,
       replica: RefCell::new(replica),
+      last_cfg_epoch: Cell::new(init_cfg_epoch),
       last_snapshot: RefCell::new(last_snapshot),
       events: RefCell::new(events),
       event_notify,

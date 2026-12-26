@@ -13,17 +13,14 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
 };
 use anydb_spi_type::Epoch;
-use hio::{
-  fs::{create_dir_all, remove_file},
-  sync::Mutex,
-};
+use hio::{fs::create_dir_all, sync::Mutex};
 use ihash::{HashMap, hash64};
 use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
 
 use crate::{
   catalog::{
-    CATALOG_DIR, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_MAN_TMP_FILE, CATALOG_WAL_FILE,
-    CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, WalWriter,
+    CATALOG_DIR, CATALOG_LOCK_FILE, CATALOG_WAL_FILE, CatalogEntry, CatalogScanStats, CommitOp,
+    CommitRecord, DeltaOp, WalWriter, clean_catalog_leftovers,
   },
   catalog_sync::{CatalogState, apply_wal_record, collect_active_seg_entries, load_catalog_state},
   cfg::{CatalogHandleLease, DiskCfg, SyncPolicy, acquire_cached_lock_file, open_lock_file},
@@ -38,7 +35,7 @@ use crate::{
     map_vol_err, open_fresh_segment, read_and_verify_segment_header, read_frame_header_at,
     write_seal_to_segment,
   },
-  seg_proto::{SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE, SealMetaExt, Superblock},
+  seg_proto::{SealMetaExt, Superblock},
   stream::StreamReadStats,
   vol::VolBackend,
   vol_bind::{BindIdentity, load_or_format_bound_superblock, reject_unbound_existing_catalog},
@@ -137,8 +134,6 @@ impl<V: VolStore> DiskObjStore<V> {
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     reject_unbound_existing_catalog(&catalog_dir).await?;
     create_dir_all(&catalog_dir).await.map_err(map_io)?;
-    let _ = remove_file(&catalog_dir.join(CATALOG_IDX_TMP_FILE)).await;
-    let _ = remove_file(&catalog_dir.join(CATALOG_MAN_TMP_FILE)).await;
 
     let lock_path = catalog_dir.join(CATALOG_LOCK_FILE);
     let lock_file = open_lock_file(&lock_path, map_io).await?;
@@ -227,6 +222,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let local_codec =
       LocalTierCodec::new().map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
     let handle_lease = CatalogHandleLease::acquire(&catalog_dir);
+    clean_catalog_leftovers(&catalog_dir, &cat.lsm, !handle_lease.is_shared()).await?;
     drop(_guard);
     let store = Self {
       cfg,
@@ -248,13 +244,13 @@ impl<V: VolStore> DiskObjStore<V> {
       probe_cnt: Cell::new(0),
     };
 
-    if sb.shrink_state.get() != SHRINK_STATE_NONE {
-      let target_seg = sb.shrink_target_seg.get();
-      if target_seg != u64::MAX {
-        let target_bytes = SUPERBLOCK_GUARD_SIZE as u64 + target_seg * effective_seg_bytes;
-        store.shrink_to_generic(target_bytes).await?;
-      }
-    }
+    store
+      .resume_pending_shrink_on_open(
+        sb.shrink_state.get(),
+        sb.shrink_target_seg.get(),
+        effective_seg_bytes,
+      )
+      .await?;
     Ok(store)
   }
 
@@ -371,8 +367,7 @@ impl<V: VolStore> DiskObjStore<V> {
         .fence_cache
         .borrow()
         .get(&*f.scope)
-        .copied()
-        .unwrap_or(Epoch(0));
+        .map_or(Epoch(0), |&epoch| epoch);
       if f.epoch < cur_fence {
         return Err(ObjErr::StaleEpoch {
           expected: cur_fence,
@@ -417,7 +412,6 @@ impl<V: VolStore> DiskObjStore<V> {
     let ext = SealMetaExt {
       tier_id: Some(0),
       dict_id: None,
-      unknown_tlvs: Vec::new(),
     };
     let _ = write_seal_to_segment(&self.vol, seg_id, seg_bytes, active_off, &entries, &ext).await?;
 
@@ -523,7 +517,6 @@ impl<V: VolStore> DiskObjStore<V> {
       }
     };
     let stored_len_u32 = prep.stored_len;
-    let key_len_u16 = prep.key_len;
     let frame_total = FRAME_HEADER_LEN + key_bytes.len() as u64 + u64::from(stored_len_u32);
     let (seg_id, frame_off) = match self.allocate_frame_space_locked(frame_total).await {
       Ok(v) => v,
@@ -574,21 +567,23 @@ impl<V: VolStore> DiskObjStore<V> {
 
     let rec = CommitRecord {
       lsn: next_lsn,
-      fence_scope: None,
-      fence_epoch: 0,
+      fence: None,
       op: CommitOp::Publish {
         key: key.as_str().to_owned(),
         vol_id: seg_id + 1,
         offset: frame_off,
         size_byte: data.len() as u64,
         stored_len: stored_len_u32,
-        key_len: key_len_u16,
         obj_gen: next_gen,
         etag,
-        checksum_alg: payload_checksum.alg.tag(),
         checksum_val: payload_checksum.value,
         epoch: cur_fence.0,
-        meta_flags: pack_meta_flags(stored_codec, cond.stream_class, stored_high_entropy),
+        meta_flags: pack_meta_flags(
+          payload_checksum.alg,
+          stored_codec,
+          cond.stream_class,
+          stored_high_entropy,
+        ),
       },
     };
     let new_wal_len = self
@@ -661,8 +656,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let next_lsn = self.catalog.borrow().next_lsn.saturating_add(1);
     let rec = CommitRecord {
       lsn: next_lsn,
-      fence_scope: None,
-      fence_epoch: 0,
+      fence: None,
       op: CommitOp::Tombstone {
         key: key.as_str().to_owned(),
         epoch: entry.epoch.0,
@@ -762,8 +756,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
         .fence_cache
         .borrow()
         .get(scope)
-        .copied()
-        .unwrap_or(Epoch(0));
+        .map_or(Epoch(0), |&cur| cur);
       if epoch <= current {
         return Err(ObjErr::StaleEpoch {
           expected: Epoch(current.0.saturating_add(1)),
@@ -773,8 +766,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
       let next_lsn = self.catalog.borrow().next_lsn.saturating_add(1);
       let rec = CommitRecord {
         lsn: next_lsn,
-        fence_scope: Some(scope.to_owned()),
-        fence_epoch: epoch.0,
+        fence: Some((scope.to_owned(), epoch.0)),
         op: CommitOp::EpochFence {
           scope: scope.to_owned(),
           epoch: epoch.0,

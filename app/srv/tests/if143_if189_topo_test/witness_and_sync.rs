@@ -11,7 +11,8 @@ use anydb_srv::server::{
   kv_adapter::NodeLocalKv,
   node_topo::{
     M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, NodePeerRpcHandler, NodeTopoCoord,
-    SVC_TOPO, TopoSyncArgs, TrackedPeers, bind_client_ep_for, fetch_snapshot_from_seeds,
+    SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
+    WireShardGrant, WireShardOpReq, WireSyncResp, bind_client_ep_for, fetch_snapshot_from_seeds,
     spawn_topo_sync_loops,
   },
   node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
@@ -20,8 +21,8 @@ use hio::{select, spawn_local, time::sleep};
 use hio_rpc::{CallOpts, RpcClient, RpcServer};
 
 use super::support::{
-  MockKvStore, WireAllocResp, WireSyncResp, ep_wire, free_peer_block_3, loc_w, loopback_ep,
-  mk_witness_cfg, net_sock, net_str, witness_test_dir,
+  MockKvStore, ep_wire, free_peer_block_3, loc_w, loopback_ep, mk_witness_cfg, net_sock, net_str,
+  witness_test_dir,
 };
 
 #[test]
@@ -39,16 +40,16 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
       .expect("witness handle 1");
     let cli_ep = loopback_ep(8);
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await.expect("connect witness 1"));
-    let alloc_req = (
-      11_u64,
-      loc_w(),
-      ep_wire("127.0.0.1:19511"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::EMPTY.raw(),
-      false,
-      1_u64,
-    );
-    let (ok, inc1, _, _, _, err): WireAllocResp = rpc
+    let alloc_req = WireAllocIncReq {
+      id: 11,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19511"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::EMPTY.raw(),
+      active: false,
+      now_ms: 1,
+    };
+    let alloc_resp: WireAllocIncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -57,18 +58,23 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
       )
       .await
       .expect("alloc inc 1");
-    assert!(ok, "{err}");
-    let ann_req = (
-      11_u64,
-      inc1,
-      loc_w(),
-      ep_wire("127.0.0.1:19511"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::DATA.raw(),
-      true,
-      vec![(0_u64, 11_u64, 2_u64)],
-    );
-    let (st, _, sc, _, snap_bytes, ann_err): WireSyncResp = rpc
+    assert!(alloc_resp.ok, "{}", alloc_resp.err);
+    let inc1 = alloc_resp.incarnation;
+    let ann_req = WireAnnounceReq {
+      id: 11,
+      incarnation: inc1,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19511"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      grant_li: vec![WireShardGrant {
+        shard_id: 0,
+        owner: 11,
+        epoch: 2,
+      }],
+    };
+    let ann_resp: WireSyncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ANNOUNCE,
@@ -77,7 +83,10 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
       )
       .await
       .expect("announce 1");
-    assert!(st == 3 && sc == 8 && !snap_bytes.is_empty(), "{ann_err}");
+    assert!(
+      matches!(ann_resp, WireSyncResp::Snapshot { shard_count: 8, .. }),
+      "unexpected announce resp: {ann_resp:?}"
+    );
     stop.trigger();
     let _ = wh.await;
     inc1
@@ -111,16 +120,16 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
 
     let cli_ep = loopback_ep(9);
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await.expect("connect witness 2"));
-    let alloc_req = (
-      11_u64,
-      loc_w(),
-      ep_wire("127.0.0.1:19512"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::EMPTY.raw(),
-      false,
-      1_u64,
-    );
-    let (ok, inc2, _, _, _, err): WireAllocResp = rpc
+    let alloc_req = WireAllocIncReq {
+      id: 11,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19512"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::EMPTY.raw(),
+      active: false,
+      now_ms: 1,
+    };
+    let alloc_resp: WireAllocIncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -130,21 +139,23 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
       .await
       .expect("alloc inc 2");
     assert!(
-      ok && inc2 > inc1,
-      "monotonic inc2={inc2} vs inc1={inc1}: {err}"
+      alloc_resp.ok && alloc_resp.incarnation > inc1,
+      "monotonic inc2={} vs inc1={inc1}: {}",
+      alloc_resp.incarnation,
+      alloc_resp.err
     );
 
-    let stale_req = (
-      11_u64,
-      inc1,
-      loc_w(),
-      ep_wire("127.0.0.1:19511"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::DATA.raw(),
-      true,
-      Vec::<(u64, u64, u64)>::new(),
-    );
-    let (st, _, _, _, _, err_msg): WireSyncResp = rpc
+    let stale_req = WireAnnounceReq {
+      id: 11,
+      incarnation: inc1,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19511"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      grant_li: Vec::new(),
+    };
+    let stale_resp: WireSyncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ANNOUNCE,
@@ -154,8 +165,8 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
       .await
       .expect("stale announce rpc");
     assert!(
-      st == 0 && !err_msg.is_empty(),
-      "stale incarnation after restart must fail"
+      matches!(stale_resp, WireSyncResp::Err { ref message } if !message.is_empty()),
+      "stale incarnation after restart must fail: {stale_resp:?}"
     );
 
     stop.trigger();
@@ -381,25 +392,25 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
       RpcClient::new(ep_a.connect(wa).await.expect("ca")),
       RpcClient::new(ep_b.connect(wb).await.expect("cb")),
     );
-    let req_a = (
-      1_u64,
-      loc_w(),
-      ep_wire("127.0.0.1:19701"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::DATA.raw(),
-      true,
-      1_u64,
-    );
-    let req_b = (
-      2_u64,
-      loc_w(),
-      ep_wire("127.0.0.1:19702"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::DATA.raw(),
-      true,
-      1_u64,
-    );
-    let _: WireAllocResp = rpc_a
+    let req_a = WireAllocIncReq {
+      id: 1,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19701"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      now_ms: 1,
+    };
+    let req_b = WireAllocIncReq {
+      id: 2,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19702"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      now_ms: 1,
+    };
+    let _: WireAllocIncResp = rpc_a
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -408,7 +419,7 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
       )
       .await
       .expect("a1");
-    let _: WireAllocResp = rpc_a
+    let _: WireAllocIncResp = rpc_a
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -417,7 +428,7 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
       )
       .await
       .expect("a2");
-    let _: WireAllocResp = rpc_b
+    let _: WireAllocIncResp = rpc_b
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -426,7 +437,7 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
       )
       .await
       .expect("b2");
-    let _: WireAllocResp = rpc_b
+    let _: WireAllocIncResp = rpc_b
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ALLOC_INC,
@@ -444,8 +455,13 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
     );
 
     for ep_n in 1..=66_u64 {
-      let req = (0_u64, (ep_n % 2) + 1, ep_n, false);
-      let (st, _, _, _, _, err): WireSyncResp = rpc_a
+      let req = WireShardOpReq {
+        shard_id: 0,
+        owner: (ep_n % 2) + 1,
+        epoch: ep_n,
+        remove: false,
+      };
+      let resp: WireSyncResp = rpc_a
         .unary_with_opts(
           SVC_TOPO,
           M_TOPO_SHARD_OP,
@@ -454,7 +470,10 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
         )
         .await
         .expect("shard op");
-      assert_eq!(st, 3, "{err}");
+      assert!(
+        matches!(resp, WireSyncResp::Snapshot { .. }),
+        "unexpected shard op resp: {resp:?}"
+      );
     }
     let (_, snap_before) = fetch_snapshot_from_seeds(&[wa], 0)
       .await

@@ -1,7 +1,5 @@
 //! Dialect policy enumerations and protocol-neutral diagnostic carrier.
 
-use crate::mariadb_mode::MariaDbSqlMode;
-
 /// Quote character delimiting SQL identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteStyle {
@@ -142,54 +140,6 @@ pub enum DmlCoercion {
   Error,
   /// Clamp the stored value and emit a warning.
   SaturateWarning,
-}
-
-/// Expression or operator family checked before TiKV coprocessor DAG pushdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PushdownFeature {
-  /// Division / modulo operators (`/`, `%`, `MOD`).
-  DivExpr,
-  /// String concatenation (`||`, `CONCAT`).
-  ConcatExpr,
-  /// Empty string literal or comparison (`''`, `IS NULL`).
-  EmptyStringNull,
-  /// Case-insensitive `LIKE` / `ILIKE` matching.
-  CaseInsensitiveLike,
-  /// Unsigned integer widths (`TINYINT..BIGINT UNSIGNED`).
-  UnsignedInt,
-  /// Floating-point `NaN` ordering relative to finite values.
-  FloatOrderNaN,
-  /// Non-binary collations (`COLLATE`, accent- and case-insensitive compare).
-  NonBinaryCollation,
-  /// Integer `/` semantics (`IntDivideInt` vs exact decimal division).
-  IntDiv,
-}
-
-/// Session-scoped expression mode consulted before TiKV pushdown.
-///
-/// PostgreSQL and Oracle have no session-tunable expression semantics and
-/// ignore the value; MariaDB projects its `sql_mode` bitset through
-/// [`SessionMode::maria_sql`]. The default is the compiled-in default mode, so
-/// `D::tikv_pushdown_safe(feature, SessionMode::default())` answers exactly
-/// what the former static-only signature answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionMode {
-  /// MariaDB `sql_mode` bitset in force for the statement.
-  pub maria_sql: MariaDbSqlMode,
-}
-
-impl Default for SessionMode {
-  fn default() -> Self {
-    Self {
-      maria_sql: MariaDbSqlMode::DEFAULT,
-    }
-  }
-}
-
-impl From<MariaDbSqlMode> for SessionMode {
-  fn from(maria_sql: MariaDbSqlMode) -> Self {
-    Self { maria_sql }
-  }
 }
 
 /// Native SQL dialect diagnostic mapped from [`anydb_base::Error`].

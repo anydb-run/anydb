@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 
 use anydb_mail_core::{
-  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailPlane, OutboxRecord, OutboxReq,
+  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailPlane, OutboxRecord, OutboxReq,
   SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref, forward_object_key, placement_for_size,
 };
 use anydb_mail_route::{BounceClass, classify_bounce};
@@ -317,7 +317,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);
   }
-  let outbox_id = plane.alloc_id("mail_outbox_id").await?;
+  let outbox_id = plane.alloc_id(MailAllocCategory::Outbox).await?;
   let canon_key_text = forward_object_key(req.tenant_id.get(), outbox_id);
   let canon_key = ObjKey::parse(&canon_key_text)?;
   let _ = plane

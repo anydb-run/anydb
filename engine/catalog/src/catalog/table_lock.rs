@@ -5,8 +5,8 @@
 //! through the existing advisory invalidation wakeup. The guard row carries the
 //! active mode mask so point conflict checks avoid a holder prefix scan unless
 //! a potentially conflicting mode is present. Every durable transition reads
-//! the holder set and the guard at one `start_ts` and writes both, so TiKV
-//! optimistic conflict detection serializes concurrent acquisitions and
+//! the holder set and the guard at one `start_ts` and writes both, so the
+//! store's optimistic conflict detection serializes concurrent acquisitions and
 //! releases instead of relying on any process-global lock.
 //!
 //! Autocommit statements whose modes are mutually compatible at the weak end
@@ -138,7 +138,7 @@ impl<B: KvStore> Catalog<B> {
   ///
   /// `Some(0)` marks the scope empty, `Some(mask)` installs the guard's active
   /// mode mask, and `None` invalidates the scope so the next check verifies
-  /// against TiKV.
+  /// against the store.
   pub fn apply_table_lock_cdc(&self, scope: TableLockScope, guard_mask: Option<u16>) {
     let key = table_lock_scope_key(scope);
     match guard_mask {
@@ -495,7 +495,7 @@ impl<B: KvStore> Catalog<B> {
   /// `scope` has no conflicting lock for a weak mode (`ACCESS SHARE`,
   /// `ROW SHARE`, `ROW EXCLUSIVE`), skips pending draining, `tso()` and
   /// `get_at`. Cold tables, active conflicts, strong modes and expired leases
-  /// verify against TiKV.
+  /// verify against the store.
   pub async fn check_table_lock_conflict(
     &self,
     scope: TableLockScope,

@@ -7,7 +7,7 @@ use std::{
 };
 
 use anydb_rel_sys::{
-  CRON_JOB_IDX_DUE, CRON_RUN_FAILED, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_RUNNING,
+  CRON_JOB_IDX_DUE, CRON_RUN_FAILED, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_ORPHANED, CRON_RUN_RUNNING,
   CRON_RUN_SUCCEEDED, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey,
 };
 use anydb_spi_cron::{
@@ -30,7 +30,7 @@ use crate::{
   },
   discovery::{
     discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for, get_job_by_name_in,
-    remove_job_in, tenant_has_cron_state,
+    remove_job_in, retire_expired_orphans, tenant_has_cron_state,
   },
 };
 
@@ -180,6 +180,7 @@ impl<S: KvStore + Clone> KvCronStore<S> {
     limit: usize,
     batch_limit: usize,
   ) -> CronResult<Vec<(u64, CronRunRecord)>> {
+    retire_expired_orphans(&self.rel, tenant_id, now_ms, batch_limit).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
     try_encode_spi_key_col(
@@ -246,17 +247,16 @@ impl<S: KvStore + Clone> KvCronStore<S> {
         if row.state != CRON_RUN_RUNNING || row.lease_until_ms > now_ms {
           continue;
         }
-        let is_live = !row.ok
-          && CronJobRow::get(
-            &txn,
-            &CronJobRowKey {
-              tenant_id: tenant_id.get(),
-              job_id: row.job_id,
-            },
-          )
-          .await
-          .map_err(map_rel_err)?
-          .is_some();
+        let is_live = CronJobRow::get(
+          &txn,
+          &CronJobRowKey {
+            tenant_id: tenant_id.get(),
+            job_id: row.job_id,
+          },
+        )
+        .await
+        .map_err(map_rel_err)?
+        .is_some();
         if is_live {
           let lease_ms = row.lease_until_ms;
           tenant_expired.push((lease_ms, row_to_run(row)?));
@@ -264,14 +264,13 @@ impl<S: KvStore + Clone> KvCronStore<S> {
             break;
           }
         } else {
-          // Transition orphan expired run to terminal Failed inside the same txn so it leaves
-          // IDX_RUN_STATE_LEASE without deleting prior completed history or starving live runs.
-          row.state = CRON_RUN_FAILED;
-          row.ok = false;
-          row.finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
+          // Transition orphan expired run to terminal CRON_RUN_ORPHANED inside the same txn so it
+          // leaves the Running slice of IDX_RUN_STATE_LEASE without deleting history.
+          row.state = CRON_RUN_ORPHANED;
+          row.finished_sec = now_ms.saturating_div(1000).min(i64::MAX as u64) as i64;
           row.lease_until_ms = 0;
           if row.err_msg.is_none() {
-            row.err_msg = Some(String::from("job removed"));
+            row.err_msg = Some(String::from("orphaned"));
           }
           CronRunRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
           mutated = true;
@@ -660,15 +659,13 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       txn.rollback().await.map_err(map_rel_err)?;
       return Err(CronErr::ClaimFenced);
     };
-    if row.state != CRON_RUN_RUNNING
-      || row.claim_gen != claim.claim_gen
-      || row.node_id != claim.owner_node.get()
-    {
+    let in_flight =
+      row.state == CRON_RUN_RUNNING || (row.state == CRON_RUN_ORPHANED && row.lease_until_ms > 0);
+    if !in_flight || row.claim_gen != claim.claim_gen || row.node_id != claim.owner_node.get() {
       txn.rollback().await.map_err(map_rel_err)?;
       return Err(CronErr::ClaimFenced);
     }
     row.state = state;
-    row.ok = matches!(status, CronRunStatus::Succeeded);
     row.finished_sec = finished_sec;
     row.err_msg = err_msg.map(String::from);
     row.lease_until_ms = 0;

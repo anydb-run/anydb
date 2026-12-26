@@ -6,7 +6,9 @@ mod support;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup, own_output,
+};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_verify_e2e::{TestResult, VerifyError, mock_runtime, pg_error};
 use hio_sync::AbortSource;
@@ -58,7 +60,10 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         .await?
     );
 
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 

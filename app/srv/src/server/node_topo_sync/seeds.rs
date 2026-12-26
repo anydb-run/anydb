@@ -7,7 +7,7 @@ use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_cluster_topo::TopoSnapshot;
 #[cfg(feature = "role-kv")]
-use anydb_cluster_topo::encode_endpoint_set;
+use anydb_cluster_topo::{to_wire_endpoint_li, to_wire_locality};
 #[cfg(feature = "role-kv")]
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
@@ -160,7 +160,10 @@ pub async fn fetch_snapshot_from_seeds(
       rpc.unary_with_opts::<WireSnapReq, WireSyncResp>(
         SVC_TOPO,
         M_TOPO_SNAPSHOT,
-        &(0, 0),
+        &WireSnapReq {
+          min_ver: 0,
+          wait_ms: 0,
+        },
         CallOpts::default().with_timeout(dur),
       ),
     )
@@ -278,15 +281,15 @@ pub async fn allocate_incarnation_from_seeds(
       "seed_addr_li cannot be empty for incarnation allocation",
     )));
   }
-  let req: WireAllocIncReq = (
-    update.id.0,
-    update.locality.to_raw_parts(),
-    encode_endpoint_set(&update.endpoint_li),
-    update.roles.raw(),
-    update.ready_roles.raw(),
-    update.active,
-    now_ms(),
-  );
+  let req = WireAllocIncReq {
+    id: update.id.0,
+    locality: to_wire_locality(update.locality),
+    endpoint_li: to_wire_endpoint_li(&update.endpoint_li),
+    roles: update.roles.raw(),
+    ready_roles: update.ready_roles.raw(),
+    active: update.active,
+    now_ms: now_ms(),
+  };
   let (mut cache, mut retry) = (
     SeedConnCache::new(),
     SeedRetry::new(Duration::from_secs(20)),
@@ -315,12 +318,21 @@ pub async fn allocate_incarnation_from_seeds(
         )
         .await
         {
-          Ok(Ok((true, inc, _ver, sc, snap_bytes, _))) => {
-            let snap = TopoSnapshot::decode(&snap_bytes)
+          Ok(Ok(WireAllocIncResp {
+            ok: true,
+            incarnation: inc,
+            shard_count: sc,
+            snap: Some(wire_snap),
+            ..
+          })) => {
+            let snap = TopoSnapshot::from_wire(wire_snap)
               .map_err(|e| Error::Server(format!("invalid topo snapshot after alloc_inc: {e}")))?;
             return Ok((inc, sc, snap));
           }
-          Ok(Ok((false, _, _, _, _, err))) => last_err = err,
+          Ok(Ok(WireAllocIncResp { ok: true, .. })) => {
+            last_err = String::from("alloc_inc succeeded without topology snapshot");
+          }
+          Ok(Ok(WireAllocIncResp { err, .. })) => last_err = err,
           Ok(Err(err)) => {
             cache.invalidate(seed);
             last_err = err.to_string();
@@ -425,21 +437,16 @@ async fn send_topo_mutation_to_seeds<Req: icode::Encode>(
 
 #[cfg(feature = "role-kv")]
 fn encode_announce_wire(req: &TopoAnnounceReq) -> WireAnnounceReq {
-  let raw_grant_li: Vec<(u64, u64, u64)> = req
-    .shard_li
-    .iter()
-    .map(|g| (g.shard_id, g.owner, g.epoch))
-    .collect();
-  (
-    req.node_id,
-    req.incarnation,
-    req.locality.to_raw_parts(),
-    encode_endpoint_set(&req.endpoint_li),
-    req.role_bits,
-    req.ready_role_bits,
-    req.active,
-    raw_grant_li,
-  )
+  WireAnnounceReq {
+    id: req.node_id,
+    incarnation: req.incarnation,
+    locality: to_wire_locality(req.locality),
+    endpoint_li: to_wire_endpoint_li(&req.endpoint_li),
+    roles: req.role_bits,
+    ready_roles: req.ready_role_bits,
+    active: req.active,
+    grant_li: req.shard_li.clone(),
+  }
 }
 
 #[cfg(feature = "role-kv")]
@@ -604,7 +611,12 @@ pub(in super::super) async fn sync_shard_grant_to_seeds_cached(
   grant: (u64, u64, u64),
   remove: bool,
 ) -> Result<(u32, TopoSnapshot)> {
-  let req: WireShardOpReq = (grant.0, grant.1, grant.2, remove);
+  let req = WireShardOpReq {
+    shard_id: grant.0,
+    owner: grant.1,
+    epoch: grant.2,
+    remove,
+  };
   let (ct, rt) = if seed_addr_li.len() > 1 {
     (CONNECT_TIMEOUT, Duration::from_secs(3))
   } else {

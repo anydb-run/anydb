@@ -16,36 +16,59 @@ use anydb_spi_type::Epoch;
 use hio::time::sleep;
 
 fn make_group() -> WalRepStore<MemObjStore> {
-  WalRepStore::new(vec![
-    ReplicaNode::new("r0", MemObjStore::new()),
-    ReplicaNode::new("r1", MemObjStore::new()),
-    ReplicaNode::new("r2", MemObjStore::new()),
-  ])
+  WalRepStore::with_writer_id(
+    vec![
+      ReplicaNode::new("r0", MemObjStore::new()),
+      ReplicaNode::new("r1", MemObjStore::new()),
+      ReplicaNode::new("r2", MemObjStore::new()),
+    ],
+    1,
+  )
   .unwrap()
 }
 
 #[test]
 fn rejects_invalid_replica_topology() {
-  let even_err = WalRepStore::new(vec![
-    ReplicaNode::new("r0", MemObjStore::new()),
-    ReplicaNode::new("r1", MemObjStore::new()),
-  ])
+  let even_err = WalRepStore::with_writer_id(
+    vec![
+      ReplicaNode::new("r0", MemObjStore::new()),
+      ReplicaNode::new("r1", MemObjStore::new()),
+    ],
+    1,
+  )
   .err()
   .unwrap();
   assert!(matches!(
     even_err,
     ObjErr::Backend(ref msg) if msg.contains("odd and >= 3")
   ));
-  let dup_err = WalRepStore::new(vec![
-    ReplicaNode::new("r0", MemObjStore::new()),
-    ReplicaNode::new("r0", MemObjStore::new()),
-    ReplicaNode::new("r2", MemObjStore::new()),
-  ])
+  let dup_err = WalRepStore::with_writer_id(
+    vec![
+      ReplicaNode::new("r0", MemObjStore::new()),
+      ReplicaNode::new("r0", MemObjStore::new()),
+      ReplicaNode::new("r2", MemObjStore::new()),
+    ],
+    1,
+  )
   .err()
   .unwrap();
   assert!(matches!(
     dup_err,
     ObjErr::Backend(ref msg) if msg.contains("duplicate or empty replica id")
+  ));
+  let zero_err = WalRepStore::with_writer_id(
+    vec![
+      ReplicaNode::new("r0", MemObjStore::new()),
+      ReplicaNode::new("r1", MemObjStore::new()),
+      ReplicaNode::new("r2", MemObjStore::new()),
+    ],
+    0,
+  )
+  .err()
+  .unwrap();
+  assert!(matches!(
+    zero_err,
+    ObjErr::InvalidArg(ref msg) if msg.contains("writer_id")
   ));
 }
 
@@ -258,7 +281,7 @@ fn make_tracked_group() -> (WalRepStore<TrackReplica>, Vec<TrackReplica>) {
     .enumerate()
     .map(|(i, s)| ReplicaNode::new(format!("r{i}"), s.clone()))
     .collect();
-  (WalRepStore::new(nodes).unwrap(), reps)
+  (WalRepStore::with_writer_id(nodes, 1).unwrap(), reps)
 }
 
 #[hio::test]

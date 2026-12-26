@@ -13,8 +13,9 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine};
 use anydb_kv_txn::{
-  CdcPollErr, LsmKvStore, PrepareItem, PrepareReq, ShardWalCdcCache, encode_mvcc_key,
-  encode_mvcc_val, participant_commit, participant_prepare, poll_shard_cdc_cached,
+  CdcPollErr, KeyGateMgr, LsmKvStore, PrepareItem, PrepareReq, ShardWalCdcCache, encode_mvcc_key,
+  encode_mvcc_val, participant_commit_with_gate, participant_prepare_with_gate,
+  poll_shard_cdc_cached,
 };
 use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
@@ -124,8 +125,9 @@ async fn r3l7_01_tail_error_and_newer_segment_preserves_pending_intent_and_resol
   assert!(!p1.page.has_more);
 
   // Seal a segment containing a pending 2PC Prepare intent `(pending_k, start_ts = 10)`.
+  let gates = KeyGateMgr::new();
   let start_ts = HlcTs::new(10, 0);
-  participant_prepare(
+  participant_prepare_with_gate(
     &eng,
     &clock,
     PrepareReq {
@@ -142,6 +144,7 @@ async fn r3l7_01_tail_error_and_newer_segment_preserves_pending_intent_and_resol
         conflict_ts: start_ts,
       }],
     },
+    &gates,
   )
   .await
   .unwrap();
@@ -190,7 +193,7 @@ async fn r3l7_01_tail_error_and_newer_segment_preserves_pending_intent_and_resol
 
   // Commit the pending intent at commit_ts=12; CDC must deliver `pending_k` before `post:*`.
   let commit_ts = HlcTs::new(12, 0);
-  participant_commit(&eng, &clock, 777, start_ts, commit_ts)
+  participant_commit_with_gate(&eng, &clock, 777, start_ts, commit_ts, &gates)
     .await
     .unwrap();
 

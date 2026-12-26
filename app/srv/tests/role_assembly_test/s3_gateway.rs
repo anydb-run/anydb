@@ -5,6 +5,8 @@
   feature = "role-compact"
 ))]
 use core::time::Duration;
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+use std::{fs, net::SocketAddr, path::PathBuf, thread::JoinHandle};
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
@@ -12,10 +14,8 @@ use core::time::Duration;
   feature = "role-compact"
 ))]
 use std::{
-  fs,
-  io::{Read, Write},
-  net::{Shutdown as StdShutdown, SocketAddr, TcpStream},
-  path::PathBuf,
+  io::{ErrorKind, Read, Write},
+  net::{Shutdown as StdShutdown, TcpStream},
   process,
   thread::{Builder as ThreadBuilder, sleep},
 };
@@ -24,36 +24,21 @@ use std::{
 use anydb_spi_type::EngineId;
 #[cfg(feature = "role-s3")]
 use anydb_srv::role::{CompiledRoleMask, NodeRole, validate_node_roles};
-#[cfg(all(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-s3",
-  feature = "role-compact"
-))]
-use anydb_srv::server::run_generic_topology_until_unpinned;
-#[cfg(all(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-s3",
-  feature = "role-compact"
-))]
-use hio_chan::mpmc;
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+use anydb_srv::{error::Result as SrvResult, server::run_generic_topology_until_unpinned};
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+use hio_chan::{CloseHandle, mpmc};
 
 #[cfg(feature = "role-s3")]
 use crate::common::{base_cfg, free_addr};
-#[cfg(all(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-s3",
-  feature = "role-compact"
-))]
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use crate::common::{http_roundtrip, send_uds_init, unique_dir};
 
 #[cfg(feature = "role-s3")]
 #[test]
 fn spawn_s3_gateway_requires_listen_kv_and_obj() {
   use anydb_net::Shutdown;
-  use anydb_srv::server::node::spawn_s3_gateway;
+  use anydb_srv::{error::Error as SrvError, server::node::spawn_s3_gateway};
 
   let mut cfg = base_cfg();
   cfg.node.enabled_role_li = vec![NodeRole::S3];
@@ -70,20 +55,43 @@ fn spawn_s3_gateway_requires_listen_kv_and_obj() {
   cfg.node.s3_listen = None;
   hio::Runtime::new().expect("rt s3 check").block_on(async {
     let stop = Shutdown::new();
+    for core_idx in [0, 1] {
+      let Err(err) = spawn_s3_gateway(&cfg, roles, core_idx, None, None, &stop) else {
+        panic!("missing s3_listen must fail on every core");
+      };
+      assert!(
+        matches!(
+          &err,
+          SrvError::Invalid(msg) if msg.as_str() == "role-s3 requires s3_listen address"
+        ),
+        "unexpected missing s3_listen error on core {core_idx}: {err}"
+      );
+    }
+    cfg.node.s3_listen = Some(free_addr());
+    for core_idx in [0, 1] {
+      let Err(err_kv) = spawn_s3_gateway(&cfg, roles, core_idx, None, None, &stop) else {
+        panic!("missing kv must fail on every core");
+      };
+      assert!(
+        matches!(
+          &err_kv,
+          SrvError::Invalid(msg)
+            if msg.as_str() == "role-s3 gateway requires local role-kv or remote kv_peer_li"
+        ),
+        "unexpected missing kv error on core {core_idx}: {err_kv}"
+      );
+    }
+    let mut no_s3_cfg = cfg.clone();
+    no_s3_cfg.node.enabled_role_li = vec![NodeRole::Kv];
+    no_s3_cfg.node.s3_enabled = false;
+    no_s3_cfg.node.peer_listen = Some(free_addr());
+    let no_s3_roles =
+      validate_node_roles(&no_s3_cfg, CompiledRoleMask::current(), &[]).expect("no-s3 roles");
     assert!(
-      spawn_s3_gateway(&cfg, roles, 1, None, None, &stop)
-        .expect("core!=0 noop")
+      spawn_s3_gateway(&no_s3_cfg, no_s3_roles, 1, None, None, &stop)
+        .expect("s3 disabled noop")
         .is_empty()
     );
-    let err_listen = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop)
-      .err()
-      .expect("missing s3_listen");
-    assert!(err_listen.to_string().contains("s3_listen"), "{err_listen}");
-    cfg.node.s3_listen = Some(free_addr());
-    let err_kv = spawn_s3_gateway(&cfg, roles, 0, None, None, &stop)
-      .err()
-      .expect("missing kv");
-    assert!(err_kv.to_string().contains("role-kv"), "{err_kv}");
   });
 }
 
@@ -219,10 +227,9 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
     "admin /healthz must reject uninitialized node with 503"
   );
   for _ in 0..8 {
-    assert!(
-      TcpStream::connect(s3_addr).is_err(),
-      "S3 listener must not bind before boot_gate Init"
-    );
+    let err =
+      TcpStream::connect(s3_addr).expect_err("S3 listener must not bind before boot_gate Init");
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     sleep(Duration::from_millis(25));
   }
 
@@ -373,5 +380,308 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
     .expect("topology thread join")
     .expect("clean non-PG shutdown");
   let _ = fs::remove_file(&sock_path);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+struct BackingStorage {
+  kv_peer: SocketAddr,
+  obj_peer: SocketAddr,
+  dir: PathBuf,
+  stop_tx: Option<CloseHandle<mpmc::Null>>,
+  handle: Option<JoinHandle<SrvResult<()>>>,
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+impl BackingStorage {
+  fn spawn(tag: &str) -> Self {
+    use core::time::Duration;
+    use std::{
+      net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+      thread::{Builder as ThreadBuilder, sleep},
+    };
+
+    let mut peer_base = None;
+    for _ in 0..32 {
+      if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
+        let base = u0.local_addr().expect("u0").port();
+        if base < 65_000
+          && UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 1)).is_ok()
+          && UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 2)).is_ok()
+        {
+          peer_base = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+          break;
+        }
+      }
+    }
+    let kv_peer = peer_base.expect("3 consecutive v4 UDP ports");
+    let obj_peer = SocketAddr::new(kv_peer.ip(), kv_peer.port() + 1);
+    let dir = unique_dir(tag);
+    let sock_path = dir.join("admin.sock");
+    let _ = fs::remove_file(&sock_path);
+    let admin_addr = free_addr();
+    let mut cfg = base_cfg();
+    cfg.conf_dir = dir.clone();
+    cfg.admin_listen = admin_addr;
+    cfg.admin_uds = Some(sock_path.clone());
+    cfg.engine.data_dir = Some(dir.clone());
+    cfg.engine.worker_core_cnt = 1;
+    cfg.engine.node_id = Some(1);
+    cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv];
+    cfg.node.peer_listen = Some(kv_peer);
+    cfg.node.shard_count = Some(1);
+    cfg.node.init_shard_li = Some(vec![0]);
+    cfg.node.s3_enabled = false;
+    cfg.node.dns_enabled = Some(false);
+    cfg.node.mail_enabled = Some(false);
+    if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+      pg.enabled = false;
+    }
+    let (stop_tx, stop_rx) = mpmc::null_async();
+    let handle = ThreadBuilder::new()
+      .name(format!("anydb_bk_{tag}"))
+      .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
+      .expect("spawn backing storage");
+    send_uds_init(&sock_path);
+    let _ = fs::remove_file(&sock_path);
+    let mut ready = false;
+    for _ in 0..120 {
+      if let Ok(resp) = http_roundtrip(
+        admin_addr,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+      ) && resp.starts_with("HTTP/1.1 200")
+      {
+        ready = true;
+        break;
+      }
+      sleep(Duration::from_millis(25));
+    }
+    assert!(ready, "backing storage failed to become ready");
+    Self {
+      kv_peer,
+      obj_peer,
+      dir,
+      stop_tx: Some(stop_tx),
+      handle: Some(handle),
+    }
+  }
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+impl Drop for BackingStorage {
+  fn drop(&mut self) {
+    drop(self.stop_tx.take());
+    if let Some(h) = self.handle.take() {
+      let _ = h.join();
+    }
+    let _ = fs::remove_dir_all(&self.dir);
+  }
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+#[test]
+fn multicore_spawn_s3_gateway_binds_reuseport_and_drains() {
+  use core::str::from_utf8;
+  use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
+
+  use anydb_net::Shutdown;
+  use anydb_srv::server::{
+    node::{boot_node_obj, spawn_s3_gateway},
+    node_kv::boot_node_kv,
+  };
+  use hio::{buf::LocalBuf, current_net_core, rt::run_each_unpinned_with, tcp::TcpStream};
+  use hio_trait::{AsyncReadRent, AsyncWriteRent};
+
+  let backing = BackingStorage::spawn("mc_s3_drain");
+  let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe s3 port");
+  let s3_addr = probe.local_addr().expect("probe addr");
+  drop(probe);
+
+  let mut cfg = base_cfg();
+  cfg.engine.worker_core_cnt = 2;
+  cfg.engine.node_id = Some(2);
+  cfg.node.enabled_role_li = vec![NodeRole::S3];
+  cfg.node.kv_peer_li = vec![backing.kv_peer];
+  cfg.node.obj_peer_li = vec![backing.obj_peer];
+  cfg.node.s3_enabled = true;
+  cfg.node.s3_listen = Some(s3_addr);
+  cfg.node.dns_enabled = Some(false);
+  cfg.node.mail_enabled = Some(false);
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
+  let (c1_ready_tx, c1_ready_rx) = mpmc::one_async::<()>();
+  let (done_tx, done_rx) = mpmc::one_async::<()>();
+
+  let outcomes = run_each_unpinned_with(
+    2,
+    |_idx, _cpu, builder| builder,
+    move |ctx| {
+      let cfg = cfg.clone();
+      let ready_tx = (ctx.core_idx == 1).then(|| c1_ready_tx.clone());
+      let ready_rx = (ctx.core_idx == 0).then(|| c1_ready_rx.clone());
+      let done_tx = (ctx.core_idx == 0).then(|| done_tx.clone());
+      let done_rx = (ctx.core_idx == 1).then(|| done_rx.clone());
+      async move {
+        let stop = Shutdown::new();
+        let (obj_opt, obj_hs) = boot_node_obj(&cfg, roles, ctx.core_idx, &stop)
+          .await
+          .expect("boot obj");
+        let (kv_opt, kv_hs) = boot_node_kv(&cfg, roles, 2, ctx.core_idx, obj_opt.clone(), &stop)
+          .await
+          .expect("boot kv");
+        let s3_hs = spawn_s3_gateway(&cfg, roles, ctx.core_idx, kv_opt.as_ref(), obj_opt, &stop)
+          .expect("spawn multicore s3");
+        assert_eq!(s3_hs.len(), 1);
+        if ctx.core_idx == 0 {
+          if let Some(rx) = ready_rx {
+            let _ = rx.recv().await;
+          }
+          let mut stream = TcpStream::connect(current_net_core(), s3_addr)
+            .await
+            .expect("connect multicore s3");
+          let req = format!("GET / HTTP/1.1\r\nHost: {s3_addr}\r\nConnection: close\r\n\r\n");
+          let (wr, _) = stream.write(LocalBuf::from_vec(req.into_bytes())).await;
+          wr.expect("write s3 req");
+          let (rr, buf) = stream.read(vec![0u8; 4096]).await;
+          let n = rr.expect("read s3 resp");
+          let text = from_utf8(&buf[..n]).expect("utf8 resp");
+          assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+          assert!(
+            text.contains("x-amz-request-id: req-0000-")
+              || text.contains("x-amz-request-id: req-0001-"),
+            "{text}"
+          );
+          let _ = stream.close().await;
+          if let Some(tx) = done_tx {
+            let _ = tx.try_send(());
+          }
+        } else {
+          if let Some(tx) = ready_tx {
+            let _ = tx.try_send(());
+          }
+          if let Some(rx) = done_rx {
+            let _ = rx.recv().await;
+          }
+        }
+        stop.trigger();
+        for h in s3_hs {
+          h.await.expect("s3 join").expect("s3 task ok");
+        }
+        for h in kv_hs {
+          h.await.expect("kv join").expect("kv task ok");
+        }
+        for h in obj_hs {
+          h.await.expect("obj join").expect("obj task ok");
+        }
+        Ok::<(), String>(())
+      }
+    },
+  )
+  .expect("run_each_unpinned_with");
+  for outcome in outcomes {
+    outcome.expect("multicore s3 worker ok");
+  }
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+#[test]
+fn generic_topology_multicore_s3_routes_across_cores() {
+  use core::time::Duration;
+  use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Read, Write},
+    net::{Shutdown as StdShutdown, TcpStream},
+    thread::{Builder as ThreadBuilder, sleep},
+  };
+
+  let backing = BackingStorage::spawn("generic_mc_s3_bk");
+  let dir = unique_dir("generic_mc_s3");
+  let s3_addr = free_addr();
+  let admin_addr = free_addr();
+  let mut cfg = base_cfg();
+  cfg.conf_dir = dir.clone();
+  cfg.admin_listen = admin_addr;
+  cfg.engine.data_dir = None;
+  cfg.engine.worker_core_cnt = 2;
+  cfg.engine.node_id = Some(3);
+  cfg.node.enabled_role_li = vec![NodeRole::S3];
+  cfg.node.kv_peer_li = vec![backing.kv_peer];
+  cfg.node.obj_peer_li = vec![backing.obj_peer];
+  cfg.node.s3_listen = Some(s3_addr);
+  cfg.node.s3_enabled = true;
+  cfg.node.dns_enabled = Some(false);
+  cfg.node.mail_enabled = Some(false);
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
+
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let handle = ThreadBuilder::new()
+    .name(String::from("anydb_generic_mc_s3"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
+    .expect("spawn generic multicore s3");
+
+  let mut ready = false;
+  for _ in 0..80 {
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(s3_addr).is_ok()
+    {
+      ready = true;
+      break;
+    }
+    sleep(Duration::from_millis(25));
+  }
+  assert!(
+    ready,
+    "generic multicore S3 node did not become ready on {s3_addr}"
+  );
+
+  let mut req_ids = BTreeSet::new();
+  let mut core_prefixes = BTreeSet::new();
+  let raw_req = format!("GET / HTTP/1.1\r\nHost: {s3_addr}\r\nConnection: close\r\n\r\n");
+  for _ in 0..120 {
+    let mut stream = TcpStream::connect(s3_addr).expect("connect generic multicore s3");
+    stream
+      .set_read_timeout(Some(Duration::from_secs(5)))
+      .expect("timeout");
+    stream.write_all(raw_req.as_bytes()).expect("write");
+    let _ = stream.shutdown(StdShutdown::Write);
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    let req_id_line = resp
+      .lines()
+      .find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+          .eq_ignore_ascii_case("x-amz-request-id")
+          .then(|| v.trim().to_owned())
+      })
+      .expect("x-amz-request-id");
+    if let Some(rest) = req_id_line.strip_prefix("req-")
+      && let Some((core_hex, _)) = rest.split_once('-')
+    {
+      core_prefixes.insert(core_hex.to_owned());
+    }
+    assert!(req_ids.insert(req_id_line), "duplicate x-amz-request-id");
+  }
+  assert_eq!(req_ids.len(), 120);
+  assert_eq!(
+    core_prefixes.len(),
+    2,
+    "expected both generic worker cores to serve S3 requests, saw {core_prefixes:?}"
+  );
+
+  drop(stop_tx);
+  handle
+    .join()
+    .expect("join generic multicore s3")
+    .expect("clean generic shutdown");
   let _ = fs::remove_dir_all(&dir);
 }

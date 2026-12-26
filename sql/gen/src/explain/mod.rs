@@ -12,10 +12,7 @@ use anydb_base::LockStrength;
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef};
 pub use name::{ExplainName, NamedExplain, RelationName};
 pub use option::{ExplainFormat, ExplainOption, SerializeMode};
-pub use scan::{
-  ExecStat, KeyRangeDetail, LockResolver, Paging, ReplicaRead, ReplicaReadMode, ScanCache,
-  ScanDetail, ScanExplain, ScanOperator,
-};
+pub use scan::ScanExplain;
 pub use stat::{ExplainStat, NodeStat, RuntimeExplain};
 
 use crate::error::{Error, Result};

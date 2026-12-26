@@ -25,9 +25,6 @@ pub const SSI_PREFIX_SEP: [u8; 2] = *b"_s";
 /// Domain tag prefix for predicate epochs of one table.
 const SSI_KEY_TAG: u8 = 0x00;
 
-/// Domain tag prefix for in-transaction DDL version fences of one table.
-const DDL_FENCE_TAG: u8 = 0x01;
-
 /// Domain tag for base-table row write epochs.
 const SSI_DOMAIN_ROW: u8 = b'r';
 
@@ -78,17 +75,6 @@ fn ssi_base_prefix(phys_table_id: i64) -> Vec<u8> {
 /// Half-open range covering every SSI epoch key of one physical table.
 pub fn ssi_table_range(phys_table_id: i64) -> KeyRange {
   KeyRange::prefix_range(&ssi_base_prefix(phys_table_id))
-}
-
-/// Key storing the committed table-version fence written by in-transaction DDL.
-///
-/// Lives under `_s\x01` inside `phys_table_id` so it shares the table's shard
-/// while remaining disjoint from `_s\x00` SSI write-epoch keys.
-pub fn table_ddl_fence_key(phys_table_id: i64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(PREFIX_LEN + 1);
-  push_ssi_prefix(&mut out, phys_table_id);
-  out.push(DDL_FENCE_TAG);
-  out
 }
 
 /// Classifies a logical key belonging to `phys_table_id` into its SSI domain

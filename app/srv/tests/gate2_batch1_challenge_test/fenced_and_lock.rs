@@ -17,7 +17,9 @@ use anydb_cluster_consensus::{
   },
 };
 use anydb_net::Shutdown;
-use anydb_spi_cluster::{DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_spi_cluster::{
+  DriverResult as SpiDriverResult, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey,
+};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_type::DeadlineMs;
 use anydb_srv::{
@@ -41,9 +43,13 @@ struct NoopTopoSink {
 }
 
 impl WitnessTopoSink for NoopTopoSink {
-  fn on_snapshot(&self, _through: SpiSlot, _state_byte: Vec<u8>) {}
+  fn on_snapshot(&self, _through: SpiSlot, _state_byte: Vec<u8>) -> SpiDriverResult<()> {
+    Ok(())
+  }
   fn on_config_changed(&self, _slot: SpiSlot) {}
-  fn on_commit(&self, _slot: SpiSlot, _payload: Vec<u8>) {}
+  fn on_commit(&self, _slot: SpiSlot, _payload: Vec<u8>) -> SpiDriverResult<()> {
+    Ok(())
+  }
   fn on_state(&self, _committed_slot: Option<SpiSlot>, fenced: bool) {
     if fenced {
       self.fenced_seen.set(true);

@@ -20,9 +20,9 @@ use std::{
   vec::IntoIter,
 };
 
-use anydb_tuple::{decode_var_u64, encode_var_u64};
 use crc32c_simd::crc32c;
 use hio::try_spawn_blocking;
+use icode::varint::{decode_var_u64, push_var_u64};
 use loser_tree::LoserTree;
 
 /// Maximum run files merged by one merge round.
@@ -66,8 +66,8 @@ fn corrupt_spill() -> SortError {
 
 fn encode_record(key: &[u8], value: &[u8], out: &mut Vec<u8>) {
   let start = out.len();
-  encode_var_u64(key.len() as u64, out);
-  encode_var_u64(value.len() as u64, out);
+  push_var_u64(out, key.len() as u64);
+  push_var_u64(out, value.len() as u64);
   out.extend_from_slice(key);
   out.extend_from_slice(value);
   let crc = crc32c(&out[start..]);

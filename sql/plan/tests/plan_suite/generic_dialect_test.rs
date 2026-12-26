@@ -1,10 +1,9 @@
-//! `IrBinder<D>` and `PushdownSplitter<D>` across the three SQL dialects.
+//! `IrBinder<D>` across the three SQL dialects.
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, TableSnapshot,
-  opt::{LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
@@ -153,77 +152,6 @@ fn default_null_ordering_follows_dialect() {
   let oracle =
     bind::<OracleDialect>(&fixture, ctx("anydb", "alice"), &select(true)).expect("oracle bind");
   assert_eq!(sort_null_order(&oracle), NullOrder::Last);
-}
-
-#[test]
-fn splitter_uses_dialect_pushdown_safety() {
-  let fixture = Fixture::new();
-  // `||` concatenates under PostgreSQL. MariaDB only agrees when
-  // `PIPES_AS_CONCAT` is set, so its default-mode `||` is logical `OR`; Oracle
-  // additionally treats the empty string as NULL. Both dialects must keep the
-  // predicate on the host instead of lowering it to the TiKV Coprocessor.
-  for (pushed, split) in [
-    (
-      true,
-      split_filter::<PgDialect>(&fixture, OFFLINE_DB_NAME, "alice"),
-    ),
-    (
-      false,
-      split_filter::<MariaDbDialect>(&fixture, "public", "alice"),
-    ),
-    (
-      false,
-      split_filter::<OracleDialect>(&fixture, "anydb", "alice"),
-    ),
-  ] {
-    let has_selection = split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. }));
-    let has_local = split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. }));
-    assert_eq!(has_selection, pushed);
-    assert_eq!(has_local, !pushed);
-  }
-}
-
-fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> PushdownPlan {
-  let stmt = IrStmt::Select(Box::new(QueryStmt {
-    body: SetExpr::Select(Box::new(SelectCore {
-      item_li: vec![SelectItem {
-        expr: IrExpr::Column {
-          qualifier_li: Vec::new(),
-          name: Ident::new("id"),
-        },
-        alias: None,
-      }],
-      from_li: vec![FromItem::Table {
-        name: ObjectName::simple("t"),
-        alias: None,
-      }],
-      where_clause: Some(Box::new(IrExpr::Binary {
-        op: BinaryOp::Eq,
-        left: Box::new(IrExpr::Binary {
-          op: BinaryOp::Concat,
-          left: Box::new(IrExpr::Column {
-            qualifier_li: Vec::new(),
-            name: Ident::new("name"),
-          }),
-          right: Box::new(IrExpr::Column {
-            qualifier_li: Vec::new(),
-            name: Ident::new("name"),
-          }),
-        }),
-        right: Box::new(IrExpr::Column {
-          qualifier_li: Vec::new(),
-          name: Ident::new("name"),
-        }),
-      })),
-      ..SelectCore::default()
-    })),
-    ..QueryStmt::default()
-  }));
-  let plan = bind::<D>(fixture, ctx(db_name, user), &stmt).expect("bind");
-  let reference = plan.as_ref();
-  PushdownSplitter::<D>::new(reference, SplitterCtx::default())
-    .split(plan.root())
-    .expect("split")
 }
 
 #[test]

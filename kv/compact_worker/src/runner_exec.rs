@@ -1,19 +1,263 @@
 //! Single-job streaming execution, incremental checkpointing, SST part upload, and CAS helpers.
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, future::Future, time::Duration};
 
 use anydb_kv_compact_spi::{CompactionsStore, JobExtMeta, SubcompactionCheckpoint, map_obj_err};
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
 };
-use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{
+  CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  PutMatch, RangeSpec,
+};
+use anydb_spi_type::Epoch;
 use hio::time::{sleep, try_now_ms, try_wall_clock_ms};
 
-use crate::sst::{MergeStream, PartBuildOpts, PartOutcome, StreamCtx, sst_obj_key};
+use crate::{
+  sst::{MergeStream, PartBuildOpts, PartOutcome, StreamCtx, resolve_input_sst_sizes, sst_obj_key},
+  usage_acc::{
+    BottommostSpaceAcc, ProdSpaceClassifier, SpaceUsageDelta, bottommost_usage_key,
+    encode_bottommost_usage_report, push_or_merge_space_delta,
+  },
+};
 
 pub(crate) const CAS_RETRY_LIMIT: u32 = 16;
 const MAX_OUT_ID_RETRY: usize = 64;
 const MARK_COMPACTED_RETRY_LIMIT: u32 = 32;
+const RETRY_MAX_ATTEMPTS: u32 = 5;
+const RETRY_BASE_MS: u64 = 2;
+const RETRY_MAX_MS: u64 = 128;
+
+pub(crate) struct ObjRef<'a, O>(pub(crate) &'a O);
+
+impl<O> Clone for ObjRef<'_, O> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<O> Copy for ObjRef<'_, O> {}
+
+impl<O: ObjStore> ObjStore for ObjRef<'_, O> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.0.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.0.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.0.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.0.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.0.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self.0.delete_if_version(key, expected_version).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.0.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.0.fence_epoch(scope, epoch).await
+  }
+}
+
+#[inline]
+fn is_retryable_obj_err(err: &ObjErr) -> bool {
+  match err {
+    ObjErr::Io(_) => true,
+    ObjErr::Backend(msg) => {
+      let lower = msg.to_ascii_lowercase();
+      [
+        "timeout",
+        "timed out",
+        "stalled",
+        "temporar",
+        "unavailable",
+        "retry",
+        "busy",
+        "throttle",
+        "overload",
+        "connection",
+        "reset",
+        "broken pipe",
+        "eof",
+        "offline",
+        "unreachable",
+        "quorum",
+      ]
+      .iter()
+      .any(|m| lower.contains(m))
+    }
+    _ => false,
+  }
+}
+
+fn next_jitter_ms(rng: &Cell<u64>, attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+  let exp = 1_u64 << attempt.min(16);
+  let cap = base_ms.max(1).saturating_mul(exp).min(max_ms.max(1));
+  let min_wait = (cap / 2).max(1);
+  let span = cap.saturating_sub(min_wait).saturating_add(1);
+  let mut x = rng.get();
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  if x == 0 {
+    x = 0x9E37_79B9_7F4A_7C15;
+  }
+  rng.set(x);
+  min_wait.saturating_add(x % span)
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkerRetryingObj<O> {
+  inner: O,
+  rng: Cell<u64>,
+}
+
+impl<O> WorkerRetryingObj<O> {
+  pub(crate) fn new(inner: O) -> Self {
+    let seed = try_now_ms().unwrap_or(0x517c_c1b7_2722_0a95) ^ 0x9E37_79B9_7F4A_7C15;
+    Self {
+      inner,
+      rng: Cell::new(if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+      } else {
+        seed
+      }),
+    }
+  }
+}
+
+macro_rules! worker_retry_op {
+  ($self:expr, $op:expr) => {{
+    let mut attempt = 0_u32;
+    loop {
+      match $op.await {
+        Ok(val) => return Ok(val),
+        Err(err) if is_retryable_obj_err(&err) && attempt + 1 < RETRY_MAX_ATTEMPTS => {
+          let wait = next_jitter_ms(&$self.rng, attempt, RETRY_BASE_MS, RETRY_MAX_MS);
+          sleep(Duration::from_millis(wait)).await;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }};
+}
+
+impl<O: ObjStore> ObjStore for WorkerRetryingObj<O> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    let mut saw_transient = false;
+    let mut attempt = 0_u32;
+    loop {
+      match self.inner.put(key, data, cond.clone()).await {
+        Ok(meta) => return Ok(meta),
+        Err(ObjErr::AlreadyExists) if saw_transient && cond.match_cond == PutMatch::IfAbsent => {
+          let remote = match self.head(key).await {
+            Ok(meta) => meta,
+            Err(ObjErr::NotFound) => return Err(ObjErr::AlreadyExists),
+            Err(head_err) => return Err(head_err),
+          };
+          let same_epoch = cond
+            .fence
+            .as_ref()
+            .is_none_or(|fence| remote.epoch == fence.epoch);
+          if same_epoch
+            && remote.size_byte == data.len() as u64
+            && remote.checksum.verify(data).is_ok()
+          {
+            return Ok(remote);
+          }
+          if let Some(ref fence) = cond.fence
+            && remote.epoch > fence.epoch
+          {
+            return Err(ObjErr::StaleEpoch {
+              expected: remote.epoch,
+              actual: fence.epoch,
+            });
+          }
+          return Err(ObjErr::AlreadyExists);
+        }
+        Err(err) if is_retryable_obj_err(&err) && attempt + 1 < RETRY_MAX_ATTEMPTS => {
+          saw_transient = true;
+          let wait = next_jitter_ms(&self.rng, attempt, RETRY_BASE_MS, RETRY_MAX_MS);
+          sleep(Duration::from_millis(wait)).await;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    worker_retry_op!(self, self.inner.get(key))
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    worker_retry_op!(self, self.inner.range_read(key, range))
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    worker_retry_op!(self, self.inner.head(key))
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    worker_retry_op!(self, self.inner.delete(key))
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    worker_retry_op!(self, self.inner.delete_if_version(key, expected_version))
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    worker_retry_op!(self, self.inner.list_page(req))
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    worker_retry_op!(self, self.inner.fence_epoch(scope, epoch))
+  }
+}
+
+pub(crate) async fn backoff_cas_sleep(attempt: u32) {
+  let seed = try_now_ms().unwrap_or(0x517c_c1b7_2722_0a95) ^ u64::from(attempt).wrapping_add(1);
+  let rng = Cell::new(if seed == 0 {
+    0x9E37_79B9_7F4A_7C15
+  } else {
+    seed
+  });
+  let wait = next_jitter_ms(&rng, attempt, RETRY_BASE_MS, 32);
+  sleep(Duration::from_millis(wait)).await;
+}
+
+async fn retry_cas_op<F, Fut>(retry_cas: bool, limit: u32, mut op: F) -> CompactResult<()>
+where
+  F: FnMut() -> Fut,
+  Fut: Future<Output = CompactResult<()>>,
+{
+  let max_attempts = if retry_cas { limit.max(1) } else { 1 };
+  for attempt in 0..max_attempts {
+    match op().await {
+      Ok(()) => return Ok(()),
+      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < max_attempts => {
+        backoff_cas_sleep(attempt).await;
+      }
+      Err(err) => return Err(err),
+    }
+  }
+  Err(CompactErr::CasConflict)
+}
 
 pub(crate) struct JobExecOpts<'a> {
   pub(crate) bottommost_level: u8,
@@ -76,25 +320,17 @@ async fn mark_compacted_cas<O: ObjStore>(
   output_sst_li: Vec<SstId>,
   opts: &JobExecOpts<'_>,
 ) -> CompactResult<()> {
-  let limit = if opts.retry_cas {
-    MARK_COMPACTED_RETRY_LIMIT
-  } else {
-    1
-  };
-  for attempt in 0..limit {
-    let ts = job_wall_ms(opts.clock_override)?;
-    match store
-      .mark_compacted(job.id, worker_id, job.epoch, output_sst_li.clone(), ts)
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if opts.retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
+  retry_cas_op(opts.retry_cas, MARK_COMPACTED_RETRY_LIMIT, || {
+    let outputs = output_sst_li.clone();
+    async move {
+      let ts = job_wall_ms(opts.clock_override)?;
+      store
+        .mark_compacted(job.id, worker_id, job.epoch, outputs, ts)
+        .await
+        .map(|_| ())
     }
-  }
-  Err(CompactErr::CasConflict)
+  })
+  .await
 }
 
 pub(crate) async fn heartbeat_cas<O: ObjStore>(
@@ -104,20 +340,16 @@ pub(crate) async fn heartbeat_cas<O: ObjStore>(
   progress: CompactProgress,
   retry_cas: bool,
 ) -> CompactResult<()> {
-  let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
-  for attempt in 0..limit {
-    match store
-      .heartbeat_job(job.id, worker_id, job.epoch, progress.clone())
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
+  retry_cas_op(retry_cas, CAS_RETRY_LIMIT, || {
+    let p = progress.clone();
+    async move {
+      store
+        .heartbeat_job(job.id, worker_id, job.epoch, p)
+        .await
+        .map(|_| ())
     }
-  }
-  Err(CompactErr::CasConflict)
+  })
+  .await
 }
 
 async fn checkpoint_cas<O: ObjStore>(
@@ -128,26 +360,17 @@ async fn checkpoint_cas<O: ObjStore>(
   checkpoint: SubcompactionCheckpoint,
   retry_cas: bool,
 ) -> CompactResult<()> {
-  let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
-  for attempt in 0..limit {
-    match store
-      .checkpoint_subcompaction(
-        job.id,
-        worker_id,
-        job.epoch,
-        progress.clone(),
-        checkpoint.clone(),
-      )
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
+  retry_cas_op(retry_cas, CAS_RETRY_LIMIT, || {
+    let p = progress.clone();
+    let cp = checkpoint.clone();
+    async move {
+      store
+        .checkpoint_subcompaction(job.id, worker_id, job.epoch, p, cp)
+        .await
+        .map(|_| ())
     }
-  }
-  Err(CompactErr::CasConflict)
+  })
+  .await
 }
 
 async fn fail_job<O: ObjStore>(
@@ -158,21 +381,14 @@ async fn fail_job<O: ObjStore>(
   clock_override: Option<u64>,
   retry_cas: bool,
 ) -> CompactResult<()> {
-  let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
-  for attempt in 0..limit {
+  retry_cas_op(retry_cas, CAS_RETRY_LIMIT, || async move {
     let ts = job_wall_ms(clock_override)?;
-    match store
+    store
       .mark_failed(job.id, worker_id, job.epoch, reason, ts)
       .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if retry_cas && attempt + 1 < limit => {
-        sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
-      }
-      Err(err) => return Err(err),
-    }
-  }
-  Err(CompactErr::CasConflict)
+      .map(|_| ())
+  })
+  .await
 }
 
 async fn upload_sst_part<O: ObjStore>(
@@ -186,11 +402,11 @@ async fn upload_sst_part<O: ObjStore>(
   let scope = store.scope();
   let fence_scope = store.fence_scope();
   let epoch = store.epoch();
+  let retry_obj = WorkerRetryingObj::new(ObjRef(store.inner()));
   if let Some(id) = explicit_id {
     let sid = SstId(id);
     let out_key = sst_obj_key(scope, sid)?;
-    store
-      .inner()
+    retry_obj
       .put(
         &out_key,
         payload,
@@ -213,8 +429,7 @@ async fn upload_sst_part<O: ObjStore>(
     }
     let chosen_id = SstId(candidate_id);
     let out_key = sst_obj_key(scope, chosen_id)?;
-    match store
-      .inner()
+    match retry_obj
       .put(
         &out_key,
         payload,
@@ -301,13 +516,31 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
   let mut flushed_bytes = ckpt.flushed_byte;
   let resume_after = ckpt.resume_after_key.as_deref();
 
+  let mvcc_safe_point_ts = if can_drop_tombstones && job.target_level >= opts.bottommost_level {
+    match store.load_mvcc_safe_point().await {
+      Ok(ts) => ts,
+      Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
+    }
+  } else {
+    None
+  };
+
+  let retry_obj = WorkerRetryingObj::new(ObjRef(store.inner()));
+  let input_size_li =
+    match resolve_input_sst_sizes(&retry_obj, store.scope(), &job.input_sst_li).await {
+      Ok(sizes) => sizes,
+      Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
+    };
+
   let Some(mut stream) = ({
     let stream_ctx = StreamCtx {
       job,
       worker_id,
       bottommost_level: opts.bottommost_level,
       can_drop_tombstones,
+      mvcc_safe_point_ts,
       input_level_li,
+      input_size_li: &input_size_li,
       heartbeat_ms: opts.heartbeat_ms,
       clock_override: opts.clock_override,
       released: opts.released,
@@ -324,6 +557,13 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
 
   let mut used_explicit = false;
   let mut last_part_bytes = 0_u64;
+  let record_usage =
+    can_drop_tombstones && job.target_level >= opts.bottommost_level && resume_after.is_none();
+  let mut space_deltas: Vec<SpaceUsageDelta> = Vec::new();
+  let classifier = ProdSpaceClassifier;
+  let mut space_acc = BottommostSpaceAcc::new(&classifier, |delta| {
+    push_or_merge_space_delta(&mut space_deltas, delta);
+  });
 
   loop {
     if is_released(opts.released) {
@@ -335,15 +575,18 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
         worker_id,
         bottommost_level: opts.bottommost_level,
         can_drop_tombstones,
+        mvcc_safe_point_ts,
         input_level_li,
+        input_size_li: &input_size_li,
         heartbeat_ms: opts.heartbeat_ms,
         clock_override: opts.clock_override,
         released: opts.released,
         retry_cas: opts.retry_cas,
         heartbeat_outputs: &flushed_li,
       };
+      let mut observe = |key: &[u8], val: &[u8]| space_acc.observe_live(key, val);
       stream
-        .next_part(
+        .next_part_inner(
           store,
           &stream_ctx,
           PartBuildOpts {
@@ -351,6 +594,7 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
             tier_cfg: None,
             max_output_bytes,
           },
+          record_usage.then_some(&mut observe),
         )
         .await
     };
@@ -426,6 +670,24 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
 
   if is_released(opts.released) {
     return Ok(None);
+  }
+  space_acc.finish();
+  if record_usage && !space_deltas.is_empty() {
+    let usage_key = match bottommost_usage_key(store.scope(), job.id) {
+      Ok(k) => k,
+      Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
+    };
+    let report = encode_bottommost_usage_report(job.id, &space_deltas);
+    let cond = PutCond::fence(store.fence_scope(), store.epoch())
+      .with_match(PutMatch::Overwrite)
+      .with_codec(CodecKind::Raw);
+    if let Err(err) = WorkerRetryingObj::new(ObjRef(store.inner()))
+      .put(&usage_key, &report, cond)
+      .await
+      .map_err(map_obj_err)
+    {
+      return Err(abort_with_fail(store, job, worker_id, err, opts).await);
+    }
   }
 
   let Some(&final_id) = flushed_li.last() else {

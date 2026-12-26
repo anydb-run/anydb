@@ -111,7 +111,6 @@ pub(crate) async fn serve_with_plugin_set(
 
 /// Heap-boxed production body of [`serve_with_plugin_set`].
 async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
-  let _ = cfg.engine.resource_group_policy()?;
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[EngineId::PG])?;
   let node_id = cluster_node_id(&cfg)?;
   if !cfg.engine.pin_cpu_li.is_empty() {

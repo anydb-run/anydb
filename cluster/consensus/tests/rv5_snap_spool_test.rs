@@ -307,7 +307,7 @@ impl RpcHandler<PlatDriver> for ZeroChunkSnapHandler {
       false,
     )
     .await?;
-    let empty_chunk = SnapChunkMsg {
+    let empty_chunk: SnapChunkMsg<Vec<u8>> = SnapChunkMsg {
       seq: 0,
       offset: 0,
       data: Vec::new(),

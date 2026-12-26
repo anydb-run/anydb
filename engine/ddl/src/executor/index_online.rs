@@ -1,35 +1,21 @@
-//! Online and caller-transaction `CREATE INDEX` entry points.
+//! Online `CREATE INDEX` entry points.
 
-use std::time::Instant;
-
-use anydb_base::{ColId, TimeoutKind, cold_pin, hlc_to_tso_u64};
-use anydb_catalog::{
-  CatalogMutation, CatalogOp, IndexKind, IndexMeta, IndexState, SchemaDiffKind, SchemaFence,
-  SchemaPublishReq, SchemaVerState, TableMeta, handle_col, obj_key, schema_publish_li,
-  schema_ver_key,
-};
-use anydb_index::Error as IndexError;
-use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
-use anydb_store::{Error as StoreError, LocalKeyState, SqlTxn, TableStore};
-use anydb_tuple::RowKeyAad;
-use hio::maybe_yield;
-use ordkey::next_key;
+use anydb_base::{ColId, cold_pin, hlc_to_tso_u64};
+use anydb_catalog::{IndexKind, IndexMeta, TableMeta, handle_col};
+use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::{
   CreateIndexReport, DdlCall, DdlExecutor, GinBackfillHost, HnswBuildCall, HnswBuildTarget,
-  IndexBuildReq, NoGinHost, SafePointReq, TxnIndexReq, detached_abort,
+  IndexBuildReq, NoGinHost, SafePointReq, detached_abort,
   index::{ResumeIndexCall, cleanup_budget},
-  index_build::{HnswUsageLog, IndexBuild, backfill_projection, validate_build},
-  validate_column_li, validate_same_identity, validate_table,
+  index_build::{HnswUsageLog, IndexBuild, validate_build},
+  validate_column_li, validate_table,
 };
 use crate::{
   error::{Error, Result},
   gc::SafePointPlane,
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint},
 };
-
-/// Rows decoded between cooperative cancellation checks during in-txn backfill.
-const TXN_ABORT_CHECK_STRIDE: usize = 64;
 
 /// Inputs of one online index build call.
 struct CreateIndexCall<'a> {
@@ -94,213 +80,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         req,
       )
       .await
-  }
-
-  /// Builds and publishes one plain B-tree index inside the caller's open [`SqlTxn`].
-  ///
-  /// Both the table scan (merging uncommitted overlay rows and flushed chunks)
-  /// and the index/catalog writes execute inside `txn` under an internal
-  /// savepoint and a table-level write fence, so mid-backfill failures roll
-  /// back cleanly without polluting `txn` and concurrent DML writers never
-  /// commit unseen rows into a `Public` index.
-  pub async fn create_index_in_txn(
-    &self,
-    txn: &mut SqlTxn<B>,
-    req: TxnIndexReq<'_>,
-    call: DdlCall<'_>,
-  ) -> Result<CreateIndexReport> {
-    let TxnIndexReq {
-      meta,
-      mut index,
-      handle_col,
-      batch,
-    } = req;
-    let DdlCall { budget, abort } = call;
-    if abort.is_aborted() {
-      return Err(Error::Timeout(TimeoutKind::Statement));
-    }
-    if let Some(kind) = budget.expired_kind(Instant::now()) {
-      return Err(Error::Timeout(kind));
-    }
-    if txn.is_flushed() {
-      return Err(Error::Unsupported(
-        "in-transaction index backfill cannot run after a pipelined flush",
-      ));
-    }
-    validate_table(meta)?;
-    validate_column_li(meta)?;
-    validate_build(meta, &index, handle_col, batch)?;
-    if !matches!(index.kind, IndexKind::BTree) {
-      return Err(Error::Unsupported(
-        "in-transaction index backfill supports B-tree indexes only",
-      ));
-    }
-    let pinned_rc_snapshot = txn.isolation().is_read_committed() && !txn.has_stmt_snapshot();
-    if pinned_rc_snapshot {
-      txn.begin_stmt_snapshot().await.map_err(map_txn_store_err)?;
-    }
-    let scan_ts = txn.stmt_read_ts();
-    let sp_name = format!("__anydb_ddl_idx_sp_{}", txn.depth());
-    if let Err(err) = txn.savepoint(&sp_name).map_err(map_txn_store_err) {
-      if pinned_rc_snapshot {
-        txn.end_stmt_snapshot();
-      }
-      return Err(err);
-    }
-
-    let outcome: Result<CreateIndexReport> = async {
-      let obj = obj_key(
-        meta.org_id.get(),
-        meta.db_id.get(),
-        meta.schema_id.get(),
-        meta.table_id.get(),
-      );
-      let raw = txn
-        .get(&obj)
-        .await
-        .map_err(map_txn_store_err)?
-        .ok_or(Error::TableNotFound(meta.table_id.get()))?;
-      let (mut current, ext_li, epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
-      self.observe_catalog_epoch(current.org_id, current.db_id, epoch);
-      validate_same_identity(&current, meta)?;
-      validate_table(&current)?;
-      validate_column_li(&current)?;
-      if current.index(index.index_id).is_some()
-        || current
-          .index_li
-          .iter()
-          .any(|existing| existing.name == index.name)
-      {
-        return Err(Error::InvalidTable("index already exists"));
-      }
-      for column in index.key_col_li.iter().chain(index.include_col_li.iter()) {
-        let Some(col) = current.column(*column) else {
-          return Err(Error::InvalidTable("index column is not part of the table"));
-        };
-        if col.dropped {
-          return Err(Error::InvalidTable("cannot index a dropped column"));
-        }
-      }
-
-      txn
-        .track_ddl_table_fence_abortable(current.phys_table_id, scan_ts, || abort.is_aborted())
-        .await
-        .map_err(map_txn_store_err)?;
-
-      index.state = IndexState::Public;
-      let store = TableStore::new(current.clone(), handle_col).map_err(map_txn_store_err)?;
-      let spec = store.prepare_backfill(&index).map_err(map_txn_store_err)?;
-      let projection = backfill_projection(&current, &index, &store)?;
-      let keyspace_id = txn.keyspace_id();
-      let before_write_byte = txn.usage_pending().write_byte;
-      let (mut cursor, end) = store.row_range().to_kv_bounds();
-      let mut backfilled_n = 0_usize;
-      let batch_usize = usize::try_from(batch).unwrap_or(usize::MAX);
-      loop {
-        if abort.is_aborted() {
-          return Err(Error::Timeout(TimeoutKind::Statement));
-        }
-        if let Some(kind) = budget.expired_kind(Instant::now()) {
-          return Err(Error::Timeout(kind));
-        }
-        if !end.is_empty() && cursor >= end {
-          break;
-        }
-        let pair_li = txn
-          .scan_scoped(current.phys_table_id, (&cursor, &end), batch, false)
-          .await
-          .map_err(map_txn_store_err)?;
-        if pair_li.is_empty() {
-          break;
-        }
-        let page_len = pair_li.len();
-        let last_key = pair_li
-          .last()
-          .map(|(key, _)| key.clone())
-          .ok_or(Error::InvalidTable("backfill scan lost its last key"))?;
-        let mut row_li = Vec::with_capacity(page_len);
-        for (pos, (raw_key, raw_val)) in pair_li.into_iter().enumerate() {
-          if pos % TXN_ABORT_CHECK_STRIDE == 0 && abort.is_aborted() {
-            return Err(Error::Timeout(TimeoutKind::Statement));
-          }
-          let handle = store
-            .decode_row_handle(&raw_key)
-            .map_err(map_txn_store_err)?;
-          let aad = RowKeyAad::new(keyspace_id, &raw_key);
-          let value_li = store
-            .decode_projected(&raw_val, &projection, aad)
-            .map_err(map_txn_store_err)?;
-          row_li.push((handle, value_li));
-        }
-        backfilled_n = backfilled_n.saturating_add(page_len);
-        store
-          .backfill_index_page(txn, &spec, &projection, row_li)
-          .await
-          .map_err(map_txn_store_err)?;
-        if page_len < batch_usize {
-          break;
-        }
-        cursor = next_key(&last_key);
-        maybe_yield().await;
-      }
-      let backfilled_byte = txn
-        .usage_pending()
-        .write_byte
-        .saturating_sub(before_write_byte);
-
-      current.index_li.push(index);
-      current.table_version = current.table_version.saturating_add(1);
-      let ver_key = schema_ver_key(current.org_id.get(), current.db_id.get());
-      let db_raw = txn.get(&ver_key).await.map_err(map_txn_store_err)?;
-      let state = SchemaVerState::decode(db_raw.as_deref())?;
-      let publish = schema_publish_li(SchemaPublishReq {
-        org_id: current.org_id,
-        db_id: current.db_id,
-        schema_id: current.schema_id,
-        table_id: current.table_id,
-        kind: SchemaDiffKind::Alter,
-        start_ts: txn.start_ts(),
-        state,
-      })?;
-      for mutation in &publish.mutation_li {
-        apply_catalog_mutation_in_sql_txn(txn, mutation).map_err(map_txn_store_err)?;
-      }
-      let encoded =
-        current.encode_with_ext(self.catalog_epoch(current.org_id, current.db_id), &ext_li)?;
-      let obj_mutation = CatalogMutation::put(&obj, &encoded).with_cond(WriteCond::IfPresent);
-      apply_catalog_mutation_in_sql_txn(txn, &obj_mutation).map_err(map_txn_store_err)?;
-      txn
-        .put_ddl_table_fence(current.phys_table_id, SchemaFence::from_meta(&current))
-        .map_err(map_txn_store_err)?;
-
-      Ok(CreateIndexReport {
-        meta: current,
-        commit_ts: 0,
-        backfilled_n,
-        backfilled_byte,
-        job_id: 0,
-        shard: 0,
-      })
-    }
-    .await;
-
-    if pinned_rc_snapshot {
-      txn.end_stmt_snapshot();
-    }
-    match outcome {
-      Ok(report) => {
-        txn.release_savepoint(&sp_name).map_err(map_txn_store_err)?;
-        Ok(report)
-      }
-      Err(err) => {
-        if let Err(rb_err) = txn.rollback_to_savepoint(&sp_name).await {
-          log::warn!("in-txn index backfill savepoint rollback failed: {rb_err}");
-        } else if let Err(rel_err) = txn.release_savepoint(&sp_name) {
-          log::warn!("in-txn index backfill savepoint release failed: {rel_err}");
-        }
-        Err(err)
-      }
-    }
   }
 
   /// Builds one secondary index online through the forward-only phases.
@@ -555,44 +334,5 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         }
       },
     }
-  }
-}
-
-/// Applies one catalog mutation inside a caller's [`SqlTxn`] without losing
-/// prior local preconditions.
-fn apply_catalog_mutation_in_sql_txn<B: KvStore>(
-  txn: &mut SqlTxn<B>,
-  mutation: &CatalogMutation,
-) -> anydb_store::Result<()> {
-  let local = txn.local_key_state(&mutation.key);
-  let drop_cond = local == LocalKeyState::Occupied
-    || (local == LocalKeyState::Deleted && mutation.cond == WriteCond::IfAbsent);
-  match &mutation.op {
-    CatalogOp::Put(val) => {
-      if drop_cond || mutation.cond == WriteCond::None {
-        txn.put(&mutation.key, val)
-      } else {
-        txn.put_with_cond(&mutation.key, val, mutation.cond)
-      }
-    }
-    CatalogOp::Delete => {
-      if drop_cond || mutation.cond == WriteCond::None {
-        txn.delete(&mutation.key)
-      } else {
-        txn.delete_with_cond(&mutation.key, mutation.cond)
-      }
-    }
-    CatalogOp::Lock | CatalogOp::SharedLock => Err(StoreError::Unsupported(
-      "lock catalog op is unsupported inside SqlTxn",
-    )),
-  }
-}
-
-/// Maps storage failures from an in-transaction backfill onto DDL errors.
-fn map_txn_store_err(err: StoreError) -> Error {
-  match err {
-    StoreError::Index(IndexError::UniqueViolation(id)) => Error::UniqueViolation(id.get()),
-    StoreError::Timeout(kind) => Error::Timeout(kind),
-    other => Error::from(other),
   }
 }

@@ -22,8 +22,8 @@ use crate::{
   catalog::StatsCatalogSpi,
   ir::{AggregateNode, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode},
   opt::{
+    expr_util::{conjunct_li, visit_expr},
     join::{JoinKindPlan, index_lookup_join_cost},
-    splitter::{conjunct_li, visit_expr},
   },
 };
 
@@ -488,7 +488,7 @@ fn is_pure_filter_pred(plan: &PlanRef<'_>, pred: ExprId) -> bool {
 /// A predicate that reads only the inner side rejects the same inner rows in
 /// the join condition as in a filter on that input, while unmatched outer rows
 /// still survive with NULL extension. Filtering the inner child runs through
-/// the vectorized filter and TiKV DAG selection instead of the per-row join
+/// the vectorized filter and local scan selection instead of the per-row join
 /// residual path.
 fn push_left_join_inner_filter(
   plan: &mut PlanIr,

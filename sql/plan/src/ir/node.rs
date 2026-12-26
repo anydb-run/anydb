@@ -151,9 +151,9 @@ fn order_heap_bytes(order_li: &[ScanOrder]) -> usize {
 pub enum TableSampleMethod {
   /// Row-level Bernoulli sampling.
   Bernoulli,
-  /// Region-level system sampling.
+  /// Range-level system sampling.
   System,
-  /// One sampled row per storage region.
+  /// One sampled row per physical key range.
   Regions,
 }
 
@@ -310,7 +310,7 @@ pub struct ViewScanNode {
 /// Scan of one synthesized system or billing view.
 ///
 /// The executor synthesizes rows from catalog metadata and usage counters
-/// instead of reading TiKV, so the node carries the filters the synthesizer
+/// instead of reading storage, so the node carries the filters the synthesizer
 /// needs: the view OID, the caller's administrative scope, the database the
 /// session may read and an optional bucket time range.
 #[derive(Debug, Clone, PartialEq)]

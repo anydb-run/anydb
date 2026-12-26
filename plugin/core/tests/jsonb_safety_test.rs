@@ -5,7 +5,17 @@ use anydb_plugin_core::{
   },
   sqlstate::SQLSTATE_DATA_EXCEPTION,
 };
-use anydb_spi_type::{Datum, JsonbRef};
+use anydb_spi_type::{Datum, JsonbRef, OwnedJsonb};
+
+const COUNT_MASK: u32 = (1 << 30) - 1;
+const OFF_MASK: u32 = (1 << 29) - 1;
+const TAG_SHIFT: u32 = 29;
+const KIND_ARRAY: u32 = 1;
+const KIND_OBJECT: u32 = 2;
+const KIND_SCALAR: u32 = 3;
+const TAG_INT64: u32 = 3;
+const TAG_STRING: u32 = 5;
+const TAG_CONTAINER: u32 = 6;
 
 fn build_deep_array_json(depth: usize) -> String {
   let mut out = String::with_capacity(depth * 2);
@@ -32,11 +42,12 @@ fn build_deep_object_json(depth: usize) -> String {
 
 fn build_deep_binary_container(depth: usize) -> Vec<u8> {
   // Innermost empty array `[0x01 << 30]` wrapped inside `depth - 1` outer single-element arrays.
-  let mut inner = (1_u32 << 30).to_le_bytes().to_vec();
+  let mut inner = (KIND_ARRAY << 30).to_le_bytes().to_vec();
   for _ in 1..depth {
     let mut wrapped = Vec::with_capacity(8 + inner.len());
-    let hdr = (1_u32 << 30) | 1;
-    let entry = (6_u32 << 29) | (inner.len() as u32);
+    let hdr = (KIND_ARRAY << 30) | 1;
+    let entry_len = u32::try_from(inner.len()).unwrap_or(u32::MAX);
+    let entry = (TAG_CONTAINER << TAG_SHIFT) | entry_len;
     wrapped.extend_from_slice(&hdr.to_le_bytes());
     wrapped.extend_from_slice(&entry.to_le_bytes());
     wrapped.extend_from_slice(&inner);
@@ -48,44 +59,80 @@ fn build_deep_binary_container(depth: usize) -> Vec<u8> {
   doc
 }
 
+fn parse_doc(raw: &str) -> Option<OwnedJsonb> {
+  jsonb_from_json_str(raw).ok()
+}
+
+fn parse_err_sqlstate(raw: &str) -> Option<&'static str> {
+  jsonb_from_json_str(raw).err().map(|e| err_sqlstate(&e))
+}
+
+fn render_err_sqlstate(raw: &[u8]) -> Option<&'static str> {
+  try_jsonb_to_string(JsonbRef::new(raw))
+    .err()
+    .map(|e| err_sqlstate(&e))
+}
+
+fn render_doc(raw: &[u8]) -> Option<String> {
+  try_jsonb_to_string(JsonbRef::new(raw)).ok()
+}
+
 #[test]
 fn r2l8_03_rejects_excessive_nesting_without_stack_overflow() {
   // Exact MAX_JSONB_DEPTH nested arrays and objects remain accepted.
   let ok_arr = build_deep_array_json(MAX_JSONB_DEPTH);
-  let doc_arr = jsonb_from_json_str(&ok_arr).expect("depth 256 arrays should succeed");
-  assert_eq!(try_jsonb_to_string(doc_arr.as_view()).unwrap(), ok_arr);
+  let doc_arr = parse_doc(&ok_arr);
+  assert!(doc_arr.is_some(), "depth 256 arrays should parse");
+  if let Some(doc) = doc_arr {
+    assert_eq!(render_doc(doc.as_view().as_bytes()), Some(ok_arr));
+  }
 
   let ok_obj = build_deep_object_json(MAX_JSONB_DEPTH);
-  let doc_obj = jsonb_from_json_str(&ok_obj).expect("depth 256 objects should succeed");
-  assert_eq!(try_jsonb_to_string(doc_obj.as_view()).unwrap(), ok_obj);
+  let doc_obj = parse_doc(&ok_obj);
+  assert!(doc_obj.is_some(), "depth 256 objects should parse");
+  if let Some(doc) = doc_obj {
+    assert_eq!(render_doc(doc.as_view().as_bytes()), Some(ok_obj));
+  }
 
   // Depth > MAX_JSONB_DEPTH (including 1,000 and 10,000 nesting) fails cleanly with SQLSTATE_DATA_EXCEPTION.
   for bad_depth in [MAX_JSONB_DEPTH + 1, 1_000, 10_000] {
     let deep_arr = build_deep_array_json(bad_depth);
-    let err = jsonb_from_json_str(&deep_arr).unwrap_err();
-    assert_eq!(err_sqlstate(&err), SQLSTATE_DATA_EXCEPTION);
+    assert_eq!(parse_err_sqlstate(&deep_arr), Some(SQLSTATE_DATA_EXCEPTION));
 
     let deep_obj = build_deep_object_json(bad_depth);
-    let err_obj = jsonb_from_json_str(&deep_obj).unwrap_err();
-    assert_eq!(err_sqlstate(&err_obj), SQLSTATE_DATA_EXCEPTION);
+    assert_eq!(parse_err_sqlstate(&deep_obj), Some(SQLSTATE_DATA_EXCEPTION));
   }
 
+  // Binary container nesting up to MAX_JSONB_DEPTH round-trips.
+  let ok_bin = build_deep_binary_container(MAX_JSONB_DEPTH);
+  let ok_bin_doc = jsonb_from_vec(ok_bin.clone());
+  assert!(ok_bin_doc.is_some());
+  assert_eq!(
+    render_doc(&ok_bin),
+    Some(build_deep_array_json(MAX_JSONB_DEPTH))
+  );
+
   // Binary container nesting past MAX_JSONB_DEPTH is rejected by both jsonb_from_vec and try_jsonb_to_string.
-  let deep_bin = build_deep_binary_container(MAX_JSONB_DEPTH + 2);
-  assert!(jsonb_from_vec(deep_bin.clone()).is_none());
-  let doc_ref = JsonbRef::new(&deep_bin);
-  let err = try_jsonb_to_string(doc_ref).unwrap_err();
-  assert_eq!(err_sqlstate(&err), SQLSTATE_DATA_EXCEPTION);
+  for bad_depth in [MAX_JSONB_DEPTH + 1, 1_000, 10_000] {
+    let deep_bin = build_deep_binary_container(bad_depth);
+    assert!(jsonb_from_vec(deep_bin.clone()).is_none());
+    assert_eq!(
+      render_err_sqlstate(&deep_bin),
+      Some(SQLSTATE_DATA_EXCEPTION)
+    );
+  }
 }
 
 #[test]
 fn r2l8_03_object_dedup_key_order_and_roundtrip_consistency() {
-  let parsed = jsonb_from_json_str("{\"zz\": 1, \"a\": \"hi\\n\", \"zz\": 3, \"b\": true}")
-    .expect("dedup object");
-  assert_eq!(
-    try_jsonb_to_string(parsed.as_view()).unwrap(),
-    "{\"a\":\"hi\\n\",\"b\":true,\"zz\":3}"
-  );
+  let parsed = parse_doc("{\"zz\": 1, \"a\": \"hi\\n\", \"zz\": 3, \"b\": true}");
+  assert!(parsed.is_some(), "dedup object should parse");
+  if let Some(parsed) = parsed {
+    assert_eq!(
+      render_doc(parsed.as_view().as_bytes()),
+      Some(String::from("{\"a\":\"hi\\n\",\"b\":true,\"zz\":3}"))
+    );
+  }
 
   let built = jsonb_build_object(&[
     ("zz", Datum::Int8(1)),
@@ -93,11 +140,34 @@ fn r2l8_03_object_dedup_key_order_and_roundtrip_consistency() {
     ("zz", Datum::Int4(9)),
     ("mid", Datum::Null),
   ])
-  .expect("build object");
-  assert_eq!(
-    try_jsonb_to_string(built.as_view()).unwrap(),
-    "{\"a\":false,\"zz\":9,\"mid\":null}"
-  );
+  .ok();
+  assert!(built.is_some(), "build object should succeed");
+  if let Some(built) = built {
+    assert_eq!(
+      render_doc(built.as_view().as_bytes()),
+      Some(String::from("{\"a\":false,\"zz\":9,\"mid\":null}"))
+    );
+  }
+}
+
+#[test]
+fn r2l8_03_valid_scalar_and_empty_containers_roundtrip() {
+  let mut int_doc = vec![0x01];
+  int_doc.extend_from_slice(&((KIND_SCALAR << 30) | 1).to_le_bytes());
+  int_doc.extend_from_slice(&((TAG_INT64 << TAG_SHIFT) | 8).to_le_bytes());
+  int_doc.extend_from_slice(&42_i64.to_le_bytes());
+  assert!(jsonb_from_vec(int_doc.clone()).is_some());
+  assert_eq!(render_doc(&int_doc), Some(String::from("42")));
+
+  let mut empty_arr = vec![0x01];
+  empty_arr.extend_from_slice(&(KIND_ARRAY << 30).to_le_bytes());
+  assert!(jsonb_from_vec(empty_arr.clone()).is_some());
+  assert_eq!(render_doc(&empty_arr), Some(String::from("[]")));
+
+  let mut empty_obj = vec![0x01];
+  empty_obj.extend_from_slice(&(KIND_OBJECT << 30).to_le_bytes());
+  assert!(jsonb_from_vec(empty_obj.clone()).is_some());
+  assert_eq!(render_doc(&empty_obj), Some(String::from("{}")));
 }
 
 #[test]
@@ -105,40 +175,115 @@ fn r2l8_03_rejects_malformed_containers_without_partial_output() {
   // Invalid magic byte.
   assert!(jsonb_from_vec(vec![0x02, 0, 0, 0, 64]).is_none());
 
+  // Truncated container header.
+  assert!(jsonb_from_vec(vec![0x01]).is_none());
+  assert_eq!(render_err_sqlstate(&[0x01]), Some(SQLSTATE_DATA_EXCEPTION));
+
   // Object with unsorted keys (`"bb"` before `"a"`).
   let mut unsorted = vec![0x01];
-  unsorted.extend_from_slice(&((2_u32 << 30) | 2).to_le_bytes());
-  unsorted.extend_from_slice(&((5_u32 << 29) | 2).to_le_bytes()); // "bb"
-  unsorted.extend_from_slice(&((5_u32 << 29) | 3).to_le_bytes()); // "a"
+  unsorted.extend_from_slice(&((KIND_OBJECT << 30) | 2).to_le_bytes());
+  unsorted.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 2).to_le_bytes()); // "bb"
+  unsorted.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 3).to_le_bytes()); // "a"
   unsorted.extend_from_slice(&3_u32.to_le_bytes()); // null
   unsorted.extend_from_slice(&3_u32.to_le_bytes()); // null
   unsorted.extend_from_slice(b"bba");
   assert!(jsonb_from_vec(unsorted).is_none());
 
+  // Object whose first key slot exceeds the final key slot offset.
+  let mut key_beyond_zone = vec![0x01];
+  key_beyond_zone.extend_from_slice(&((KIND_OBJECT << 30) | 2).to_le_bytes());
+  key_beyond_zone.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 3).to_le_bytes());
+  key_beyond_zone.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 2).to_le_bytes());
+  key_beyond_zone.extend_from_slice(&3_u32.to_le_bytes());
+  key_beyond_zone.extend_from_slice(&3_u32.to_le_bytes());
+  key_beyond_zone.extend_from_slice(b"abc");
+  assert!(jsonb_from_vec(key_beyond_zone.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&key_beyond_zone),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Object key slot carrying a non-string tag.
+  let mut bad_key_tag = vec![0x01];
+  bad_key_tag.extend_from_slice(&((KIND_OBJECT << 30) | 1).to_le_bytes());
+  bad_key_tag.extend_from_slice(&0_u32.to_le_bytes());
+  bad_key_tag.extend_from_slice(&0_u32.to_le_bytes());
+  assert!(jsonb_from_vec(bad_key_tag.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&bad_key_tag),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
   // Array with non-monotonic offsets (entry 0 ends at 3, entry 1 ends at 1).
   let mut non_mono = vec![0x01];
-  non_mono.extend_from_slice(&((1_u32 << 30) | 2).to_le_bytes());
-  non_mono.extend_from_slice(&((5_u32 << 29) | 3).to_le_bytes());
-  non_mono.extend_from_slice(&((5_u32 << 29) | 1).to_le_bytes());
+  non_mono.extend_from_slice(&((KIND_ARRAY << 30) | 2).to_le_bytes());
+  non_mono.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 3).to_le_bytes());
+  non_mono.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 1).to_le_bytes());
   non_mono.extend_from_slice(b"abc");
   assert!(jsonb_from_vec(non_mono.clone()).is_none());
-  let view = JsonbRef::new(&non_mono);
-  let err = try_jsonb_to_string(view).unwrap_err();
-  assert_eq!(err_sqlstate(&err), SQLSTATE_DATA_EXCEPTION);
+  assert_eq!(
+    render_err_sqlstate(&non_mono),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
 
   // Trailing bytes after empty object.
   let mut trailing = vec![0x01];
-  trailing.extend_from_slice(&(2_u32 << 30).to_le_bytes());
+  trailing.extend_from_slice(&(KIND_OBJECT << 30).to_le_bytes());
   trailing.extend_from_slice(b"junk");
-  assert!(jsonb_from_vec(trailing).is_none());
-
-  // Huge count overflowing entry table calculation without panicking.
-  let mut huge_count = vec![0x01];
-  huge_count.extend_from_slice(&((2_u32 << 30) | ((1_u32 << 30) - 1)).to_le_bytes());
-  assert!(jsonb_from_vec(huge_count.clone()).is_none());
-  let huge_ref = JsonbRef::new(&huge_count);
+  assert!(jsonb_from_vec(trailing.clone()).is_none());
   assert_eq!(
-    err_sqlstate(&try_jsonb_to_string(huge_ref).unwrap_err()),
-    SQLSTATE_DATA_EXCEPTION
+    render_err_sqlstate(&trailing),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Huge object count overflowing entry table calculation without panicking.
+  let mut huge_count = vec![0x01];
+  huge_count.extend_from_slice(&((KIND_OBJECT << 30) | COUNT_MASK).to_le_bytes());
+  assert!(jsonb_from_vec(huge_count.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&huge_count),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Huge array count at the 30-bit ceiling rejecting the truncated entry table.
+  let mut huge_array = vec![0x01];
+  huge_array.extend_from_slice(&((KIND_ARRAY << 30) | COUNT_MASK).to_le_bytes());
+  assert!(jsonb_from_vec(huge_array.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&huge_array),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Scalar wrapper whose payload end hits the 29-bit offset ceiling.
+  let mut scalar_overflow = vec![0x01];
+  scalar_overflow.extend_from_slice(&((KIND_SCALAR << 30) | 1).to_le_bytes());
+  scalar_overflow.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | OFF_MASK).to_le_bytes());
+  scalar_overflow.extend_from_slice(b"abc");
+  assert!(jsonb_from_vec(scalar_overflow.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&scalar_overflow),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Scalar int64 payload with a short length.
+  let mut short_int = vec![0x01];
+  short_int.extend_from_slice(&((KIND_SCALAR << 30) | 1).to_le_bytes());
+  short_int.extend_from_slice(&((TAG_INT64 << TAG_SHIFT) | 4).to_le_bytes());
+  short_int.extend_from_slice(&[1, 2, 3, 4]);
+  assert!(jsonb_from_vec(short_int.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&short_int),
+    Some(SQLSTATE_DATA_EXCEPTION)
+  );
+
+  // Array element carrying invalid UTF-8 bytes.
+  let mut bad_utf8 = vec![0x01];
+  bad_utf8.extend_from_slice(&((KIND_ARRAY << 30) | 1).to_le_bytes());
+  bad_utf8.extend_from_slice(&((TAG_STRING << TAG_SHIFT) | 2).to_le_bytes());
+  bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+  assert!(jsonb_from_vec(bad_utf8.clone()).is_none());
+  assert_eq!(
+    render_err_sqlstate(&bad_utf8),
+    Some(SQLSTATE_DATA_EXCEPTION)
   );
 }

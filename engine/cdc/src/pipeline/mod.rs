@@ -17,9 +17,7 @@ pub use types::{
   PipelineCfg,
 };
 
-use crate::{
-  Error, GcSafePoint, ResolvedHeap, Result, SafePointRegistration, hlc_to_tso, tso_to_hlc,
-};
+use crate::{Error, ResolvedHeap, Result, SafePointRegistration, hlc_to_tso, tso_to_hlc};
 
 /// Ordered change pipeline for one API v2 keyspace.
 pub struct CdcPipeline<S> {
@@ -151,19 +149,15 @@ impl<S: CdcSource> CdcPipeline<S> {
     self.abort.abort();
   }
 
-  /// Renews `registration` at the last emitted watermark minus one.
-  pub fn arm_safe_point(
-    &self,
-    gc: &mut GcSafePoint,
-    registration: &SafePointRegistration,
-  ) -> Result<Tso> {
+  /// Computes the safe-point watermark floor for `registration` (`emitted_ts - 1`).
+  pub fn safe_point_floor(&self, registration: &SafePointRegistration) -> Result<Tso> {
     if !registration.matches(&self.keyspace, self.slot) {
       return Err(Error::SafePointMismatch);
     }
     if self.emitted_ts == Tso::ZERO {
       return Err(Error::ZeroSafePoint);
     }
-    registration.arm_default(gc, Tso::new(self.emitted_ts.get().saturating_sub(1)))
+    Ok(Tso::new(self.emitted_ts.get().saturating_sub(1)))
   }
 
   fn push_filtered_to_spill(&mut self, change: CdcChange) {

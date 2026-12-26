@@ -96,6 +96,7 @@ fn r2l7_05_load_manifest_replays_checkpoint_and_edits() {
         wal_flushed_seq: 100,
         low_watermark_seq: 50,
         sst_li: vec![meta(2, 0), meta(5, 1), backing_meta],
+        checkpoints: Vec::new(),
       },
     )
     .await;
@@ -112,6 +113,8 @@ fn r2l7_05_load_manifest_replays_checkpoint_and_edits() {
         low_watermark_seq: 40,
         add_sst_li: vec![meta(5, 1)],
         del_sst_id_li: Vec::new(),
+        add_checkpoints: Vec::new(),
+        del_checkpoint_id_li: Vec::new(),
       },
     )
     .await;
@@ -128,6 +131,8 @@ fn r2l7_05_load_manifest_replays_checkpoint_and_edits() {
         low_watermark_seq: 60,
         add_sst_li: vec![meta(11, 0)],
         del_sst_id_li: vec![2],
+        add_checkpoints: Vec::new(),
+        del_checkpoint_id_li: Vec::new(),
       },
     )
     .await;
@@ -187,6 +192,7 @@ fn r2l7_05_manifest_edit_gap_fails_closed_without_deleting_ssts() {
         wal_flushed_seq: 0,
         low_watermark_seq: 0,
         sst_li: vec![meta(2, 0)],
+        checkpoints: Vec::new(),
       },
     )
     .await;
@@ -202,6 +208,8 @@ fn r2l7_05_manifest_edit_gap_fails_closed_without_deleting_ssts() {
         low_watermark_seq: 0,
         add_sst_li: Vec::new(),
         del_sst_id_li: Vec::new(),
+        add_checkpoints: Vec::new(),
+        del_checkpoint_id_li: Vec::new(),
       },
     )
     .await;
@@ -255,6 +263,7 @@ fn r2l7_05_sweep_respects_grace_window_after_sst_becomes_unreferenced() {
         wal_flushed_seq: 0,
         low_watermark_seq: 0,
         sst_li: vec![meta(10, 0), meta(20, 1)],
+        checkpoints: Vec::new(),
       },
     )
     .await;
@@ -293,6 +302,8 @@ fn r2l7_05_sweep_respects_grace_window_after_sst_becomes_unreferenced() {
         low_watermark_seq: 0,
         add_sst_li: Vec::new(),
         del_sst_id_li: vec![10],
+        add_checkpoints: Vec::new(),
+        del_checkpoint_id_li: Vec::new(),
       },
     )
     .await;
@@ -379,6 +390,7 @@ fn r2l7_05_run_worker_and_gc_loop_sweeps_manifest_scope_and_skips_uninitialized(
         wal_flushed_seq: 0,
         low_watermark_seq: 0,
         sst_li: vec![meta(2, 1)],
+        checkpoints: Vec::new(),
       },
     )
     .await;
@@ -518,6 +530,7 @@ fn r3l7_05_load_manifest_passes_start_after_and_skips_checkpointed_edits() {
         wal_flushed_seq: 500,
         low_watermark_seq: 400,
         sst_li: vec![meta(40, 1)],
+        checkpoints: Vec::new(),
       },
     )
     .await;
@@ -534,6 +547,8 @@ fn r3l7_05_load_manifest_passes_start_after_and_skips_checkpointed_edits() {
           low_watermark_seq: seq * 8,
           add_sst_li: vec![meta(seq, 0)],
           del_sst_id_li: Vec::new(),
+          add_checkpoints: Vec::new(),
+          del_checkpoint_id_li: Vec::new(),
         },
       )
       .await;
@@ -550,6 +565,8 @@ fn r3l7_05_load_manifest_passes_start_after_and_skips_checkpointed_edits() {
         low_watermark_seq: 410,
         add_sst_li: vec![meta(55, 0)],
         del_sst_id_li: vec![40],
+        add_checkpoints: Vec::new(),
+        del_checkpoint_id_li: Vec::new(),
       },
     )
     .await;
@@ -627,6 +644,7 @@ fn r3l7_05_sweep_reports_concrete_scope_error_and_continues_healthy_scope() {
         wal_flushed_seq: 0,
         low_watermark_seq: 0,
         sst_li: vec![meta(2, 1)],
+        checkpoints: Vec::new(),
       },
     )
     .await;

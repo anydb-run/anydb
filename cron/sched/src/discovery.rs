@@ -1,13 +1,13 @@
 //! Active colocated shard discovery and due/lease index probes for `KvCronStore`.
 
 use anydb_rel_sys::{
-  CRON_JOB_IDX_DUE, CRON_JOB_IDX_NAME, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_RUNNING, CronJobRow,
-  CronJobRowKey, CronRunRow, CronRunRowKey,
+  CRON_JOB_IDX_DUE, CRON_JOB_IDX_NAME, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_ORPHANED,
+  CRON_RUN_RUNNING, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey,
 };
 use anydb_spi_cron::{CronErr, CronJobMeta, CronResult};
-use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
 use anydb_spi_rel::{
-  IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey,
+  IndexRange, RelErr, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, JobId, SchemaId, TableId, TenantId};
@@ -16,7 +16,7 @@ use anydb_store::{
   try_encode_spi_key_col,
 };
 
-use crate::codec::{map_kv_err, map_rel_err, row_to_job};
+use crate::codec::{is_lease_conflict, map_kv_err, map_rel_err, row_to_job};
 
 const ORPHAN_SCAN_PAGE: usize = 256;
 
@@ -81,6 +81,9 @@ pub(crate) async fn tenant_has_cron_state<S: KvStore + Clone>(
     return Ok(true);
   }
   if earliest_lease_ms_for(rel, &[tenant_id]).await?.is_some() {
+    return Ok(true);
+  }
+  if has_unretired_orphan(rel, tenant_id).await? {
     return Ok(true);
   }
   let txn = rel
@@ -213,6 +216,175 @@ pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
   Ok(earliest)
 }
 
+/// Reports whether `tenant_id` holds any unretired `CRON_RUN_ORPHANED` run (`lease_until_ms >= 1`).
+async fn has_unretired_orphan<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_id: TenantId,
+) -> CronResult<bool> {
+  let txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::CRON_RUN,
+    )
+    .await
+    .map_err(map_rel_err)?;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let mut prefix = Vec::new();
+  try_encode_spi_key_col(
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Uint1(CRON_RUN_ORPHANED),
+    ],
+    &mut prefix,
+  )
+  .map_err(map_rel_err)?;
+  let mut start = Vec::new();
+  try_encode_spi_key_col(
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Uint1(CRON_RUN_ORPHANED),
+      Datum::Uint8(1),
+    ],
+    &mut start,
+  )
+  .map_err(map_rel_err)?;
+  let end = ordkey::prefix_end(&prefix)
+    .ok_or_else(|| CronErr::Store(Box::from("invalid orphan probe upper bound")))?;
+  let handle_li = RelIndex::range(
+    rel,
+    &txn,
+    sys_table_id::CRON_RUN,
+    CRON_RUN_IDX_STATE_LEASE,
+    &IndexRange {
+      shard,
+      start,
+      end,
+      reverse: false,
+      limit: 1,
+    },
+  )
+  .await
+  .map_err(map_rel_err)?;
+  txn.rollback().await.map_err(map_rel_err)?;
+  Ok(!handle_li.is_empty())
+}
+
+/// Retires all expired `CRON_RUN_ORPHANED` runs (`1 <= lease_until_ms <= now_ms`) for `tenant_id`.
+pub(crate) async fn retire_expired_orphans<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_id: TenantId,
+  now_ms: u64,
+  batch_limit: usize,
+) -> CronResult<()> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let mut prefix = Vec::new();
+  try_encode_spi_key_col(
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Uint1(CRON_RUN_ORPHANED),
+    ],
+    &mut prefix,
+  )
+  .map_err(map_rel_err)?;
+  let mut start = Vec::new();
+  try_encode_spi_key_col(
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Uint1(CRON_RUN_ORPHANED),
+      Datum::Uint8(1),
+    ],
+    &mut start,
+  )
+  .map_err(map_rel_err)?;
+  let end = if let Some(next_ms) = now_ms.checked_add(1) {
+    let mut buf = Vec::new();
+    try_encode_spi_key_col(
+      &[
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint1(CRON_RUN_ORPHANED),
+        Datum::Uint8(next_ms),
+      ],
+      &mut buf,
+    )
+    .map_err(map_rel_err)?;
+    buf
+  } else {
+    ordkey::prefix_end(&prefix)
+      .ok_or_else(|| CronErr::Store(Box::from("invalid orphan retire upper bound")))?
+  };
+  let finished_sec = now_ms.saturating_div(1000).min(i64::MAX as u64) as i64;
+  let mut conflict_attempt = 0usize;
+  loop {
+    let mut txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::CRON_RUN,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let handle_li = RelIndex::range(
+      rel,
+      &txn,
+      sys_table_id::CRON_RUN,
+      CRON_RUN_IDX_STATE_LEASE,
+      &IndexRange {
+        shard: shard.clone(),
+        start: start.clone(),
+        end: end.clone(),
+        reverse: false,
+        limit: batch_limit,
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    let fetched = handle_li.len();
+    let mut mutated = false;
+    for handle in handle_li {
+      let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+      pk.tenant_id = tenant_id.get();
+      let Some(mut row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)? else {
+        continue;
+      };
+      if row.state != CRON_RUN_ORPHANED || row.lease_until_ms == 0 || row.lease_until_ms > now_ms {
+        continue;
+      }
+      row.lease_until_ms = 0;
+      row.finished_sec = finished_sec;
+      if row.err_msg.is_none() {
+        row.err_msg = Some(String::from("orphaned"));
+      }
+      CronRunRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
+      mutated = true;
+    }
+    if mutated {
+      match txn.commit().await {
+        Ok(_) => {
+          if fetched < batch_limit {
+            return Ok(());
+          }
+          conflict_attempt = 0;
+        }
+        Err(RelErr::Kv(kv)) if matches!(kv.as_ref(), KvErr::KeyLocked) => {
+          return Err(CronErr::KeyLocked);
+        }
+        Err(err) if is_lease_conflict(&err) && conflict_attempt < 3 => {
+          conflict_attempt += 1;
+          continue;
+        }
+        Err(err) if is_lease_conflict(&err) => return Ok(()),
+        Err(err) => return Err(map_rel_err(err)),
+      }
+    } else {
+      txn.rollback().await.map_err(map_rel_err)?;
+      return Ok(());
+    }
+  }
+}
+
 /// Marks active `Running` runs of a deleted job as orphaned without scanning completed history.
 pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
   rel: &KvRelEngine<S>,
@@ -263,10 +435,8 @@ pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
       if is_last {
         cursor_row = Some((handle.as_slice(), row.lease_until_ms));
       }
-      if pk.job_id == job_id.get() && row.state == CRON_RUN_RUNNING && !row.ok {
-        // `ok` is unused while `state == CRON_RUN_RUNNING` and marks the lease orphaned so an
-        // immediate same-ID recreate cannot resurrect it in `poll_expired_run` or deadlock `claim_due`.
-        row.ok = true;
+      if pk.job_id == job_id.get() && row.state == CRON_RUN_RUNNING {
+        row.state = CRON_RUN_ORPHANED;
         CronRunRow::put(txn, &row).await.map_err(map_rel_err)?;
       }
     }

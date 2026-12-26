@@ -7,10 +7,13 @@ use anydb_cluster_consensus::{
   WitnessExtHandler,
   lease_sm::{host::WitnessLeaseOp, rpc::LeaseRpcResp},
 };
-use anydb_cluster_topo::{TopoSnapshot, decode_endpoint_set};
+use anydb_cluster_topo::{
+  TopoSnapshot, WireEndpoint, WireLocality, WireTopoSnapshot, from_wire_endpoint_li,
+};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{
-  DropReason, MemberState, NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
+  DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason, MemberState,
+  NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
 use hio::{Either, PlatDriver, select, time::sleep, try_spawn_local_in};
@@ -21,9 +24,9 @@ use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  DEFAULT_VIRTUAL_SHARD_CNT, MemberUpdate, WireHeartbeatResp, WireLoc, WireShardGrant,
-  decode_wire_net,
+  DEFAULT_VIRTUAL_SHARD_CNT, MemberUpdate, WireHeartbeatReject, WireHeartbeatResp, WireShardGrant,
   state::{MutReply, TopoMut, TopoMutOut, TopoState},
+  wire_net_to_domain,
   witness_rpc::WitnessTopoRpcHandler,
 };
 use crate::{
@@ -42,7 +45,8 @@ const CONSENSUS_PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(4_000);
 const HEARTBEAT_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Clone, icode::Encode, icode::Decode)]
+#[derive(Clone, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub(super) struct WireTopoLog {
   req_id: u64,
   cmd: WireTopoCmd,
@@ -55,8 +59,8 @@ pub(super) enum WireTopoCmd {
   },
   AllocInc {
     id: u64,
-    loc: WireLoc,
-    ep_bytes: Vec<u8>,
+    locality: WireLocality,
+    endpoint_li: Vec<WireEndpoint>,
     roles: u16,
     ready_roles: u16,
     active: bool,
@@ -65,18 +69,18 @@ pub(super) enum WireTopoCmd {
   Announce {
     id: u64,
     incarnation: u64,
-    loc: WireLoc,
-    ep_bytes: Vec<u8>,
+    locality: WireLocality,
+    endpoint_li: Vec<WireEndpoint>,
     roles: u16,
     ready_roles: u16,
     active: bool,
     now_ms: u64,
-    grant_li: Vec<(u64, u64, u64)>,
+    grant_li: Vec<WireShardGrant>,
   },
   UpdateEndpoints {
     id: u64,
     incarnation: u64,
-    ep_bytes: Vec<u8>,
+    endpoint_li: Vec<WireEndpoint>,
     expected_ver: u64,
     now_ms: u64,
   },
@@ -101,11 +105,33 @@ pub(super) enum WireTopoCmd {
   },
 }
 
-#[derive(Clone, icode::Encode, icode::Decode)]
-struct WireTopoSnapshotBlob {
-  shard_count: u32,
-  snap_bytes: Vec<u8>,
-  hwm_li: Vec<(u64, u64)>,
+impl Default for WireTopoCmd {
+  #[inline]
+  fn default() -> Self {
+    Self::SetShardCount { shard_count: 0 }
+  }
+}
+
+/// Persisted node incarnation high-water mark inside [`WireTopoSnapshotBlob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireIncarnationHwm {
+  /// Target node id.
+  pub node_id: u64,
+  /// Highest allocated incarnation for `node_id`.
+  pub hwm: u64,
+}
+
+/// Consensus witness snapshot state blob for topology recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireTopoSnapshotBlob {
+  /// Current virtual shard count.
+  pub shard_count: u32,
+  /// Typed topology snapshot.
+  pub snap: WireTopoSnapshot,
+  /// Persisted per-node incarnation high-water marks.
+  pub hwm_li: Vec<WireIncarnationHwm>,
 }
 
 fn send_mut_reply(tx: MutReply, res: Result<TopoMutOut>) {
@@ -128,8 +154,8 @@ impl WitnessTopoHooks {
     self.host.borrow().encode_snapshot()
   }
 
-  pub(in crate::server) fn apply_sync_event(&self, ev: WitnessTopoSync) {
-    self.host.borrow_mut().apply_sync_event(ev);
+  pub(in crate::server) fn apply_sync_event(&self, ev: WitnessTopoSync) -> SpiDriverResult<()> {
+    self.host.borrow_mut().apply_sync_event(ev)
   }
 
   pub(in crate::server) fn handles_service(&self, service_id: u32) -> bool {
@@ -179,14 +205,14 @@ impl WitnessTopoHost {
       WireTopoCmd::SetShardCount { shard_count } => TopoMut::SetShardCount(shard_count),
       WireTopoCmd::AllocInc {
         id,
-        loc,
-        ep_bytes,
+        locality,
+        endpoint_li,
         roles,
         ready_roles,
         active,
         now_ms,
       } => {
-        let (locality, endpoint_li) = decode_wire_net(loc, &ep_bytes)?;
+        let (locality, endpoint_li) = wire_net_to_domain(locality, endpoint_li)?;
         TopoMut::AllocInc {
           id: NodeId::new(id),
           locality,
@@ -200,15 +226,15 @@ impl WitnessTopoHost {
       WireTopoCmd::Announce {
         id,
         incarnation,
-        loc,
-        ep_bytes,
+        locality,
+        endpoint_li,
         roles,
         ready_roles,
         active,
         now_ms,
         grant_li,
       } => {
-        let (locality, endpoint_li) = decode_wire_net(loc, &ep_bytes)?;
+        let (locality, endpoint_li) = wire_net_to_domain(locality, endpoint_li)?;
         let update = MemberUpdate {
           id: NodeId::new(id),
           incarnation,
@@ -220,14 +246,7 @@ impl WitnessTopoHost {
         };
         TopoMut::Announce {
           update,
-          grant_li: grant_li
-            .into_iter()
-            .map(|(shard_id, owner, epoch)| WireShardGrant {
-              shard_id,
-              owner,
-              epoch,
-            })
-            .collect(),
+          grant_li,
           shard_count: 0,
           now: now_ms,
         }
@@ -235,13 +254,14 @@ impl WitnessTopoHost {
       WireTopoCmd::UpdateEndpoints {
         id,
         incarnation,
-        ep_bytes,
+        endpoint_li,
         expected_ver,
         now_ms,
       } => TopoMut::UpdateEndpoints {
         id: NodeId::new(id),
         incarnation,
-        endpoint_li: decode_endpoint_set(&ep_bytes).map_err(|e| Error::Invalid(e.to_string()))?,
+        endpoint_li: from_wire_endpoint_li(endpoint_li)
+          .map_err(|e| Error::Invalid(e.to_string()))?,
         expected_ver: TopoVer(expected_ver),
         now: now_ms,
       },
@@ -286,82 +306,115 @@ impl WitnessTopoHost {
       .state
       .incarnation_hwm_map
       .iter()
-      .map(|(k, v)| (k.0, *v))
+      .map(|(k, v)| WireIncarnationHwm {
+        node_id: k.0,
+        hwm: *v,
+      })
       .collect();
     icode::encode(&WireTopoSnapshotBlob {
       shard_count: sc,
-      snap_bytes: snap.encode(),
+      snap: snap.to_wire(),
       hwm_li,
     })
   }
 
-  fn install_snapshot_blob(&mut self, bytes: &[u8]) {
-    if !bytes.is_empty()
-      && let Ok(blob) = icode::decode::<WireTopoSnapshotBlob>(bytes)
-      && let Ok(snap) = TopoSnapshot::decode(&blob.snap_bytes)
-    {
-      let _ = self.state.exec(TopoMut::MergeSnapshot {
-        shard_count: blob.shard_count,
-        snap: Box::new(snap),
-      });
-      for (nid, hwm) in blob.hwm_li {
-        let id = NodeId::new(nid);
-        if hwm
-          > self
-            .state
-            .incarnation_hwm_map
-            .get(&id)
-            .copied()
-            .unwrap_or(0)
-        {
-          self.state.incarnation_hwm_map.insert(id, hwm);
-        }
+  fn install_snapshot_blob(&mut self, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+      return Err(Error::Invalid(String::from(
+        "empty witness topology snapshot",
+      )));
+    }
+    let blob = icode::decode::<WireTopoSnapshotBlob>(bytes)
+      .map_err(|e| Error::Invalid(format!("decode witness topo snapshot blob: {e}")))?;
+    let snap = TopoSnapshot::from_wire(blob.snap)
+      .map_err(|e| Error::Invalid(format!("decode witness topo snapshot: {e}")))?;
+    self.state.exec(TopoMut::MergeSnapshot {
+      shard_count: blob.shard_count,
+      snap: Box::new(snap),
+    })?;
+    for item in blob.hwm_li {
+      let id = NodeId::new(item.node_id);
+      if item.hwm > self.state.incarnation_hwm_map.get(&id).map_or(0, |&v| v) {
+        self.state.incarnation_hwm_map.insert(id, item.hwm);
       }
     }
+    Ok(())
   }
 
-  fn apply_sync_event(&mut self, ev: WitnessTopoSync) {
+  fn fail_closed(&mut self, reason: &str) {
+    self.fenced = true;
+    self.key_req_map.clear();
+    self.early_drop_map.clear();
+    self.hb_map.clear();
+    self.inflight_down_map.clear();
+    for (_, tx) in self.pending_map.drain() {
+      send_mut_reply(tx, Err(Error::Server(reason.to_owned())));
+    }
+    self.state.clear_waiters(reason);
+  }
+
+  fn apply_sync_event(&mut self, ev: WitnessTopoSync) -> SpiDriverResult<()> {
     match ev {
       WitnessTopoSync::Commit { slot, payload } => {
-        self.committed_slot = Some(slot);
-        if let Ok(log) = icode::decode::<WireTopoLog>(&payload) {
-          let out = self.apply_wire_cmd(log.cmd);
-          self.key_req_map.retain(|_, v| *v != log.req_id);
-          if let Some(tx) = self.pending_map.remove(&log.req_id) {
-            send_mut_reply(tx, out);
-          }
+        if self.fenced {
+          return Err(SpiDriverErr::Fenced);
         }
+        let log = match icode::decode::<WireTopoLog>(&payload) {
+          Ok(log) => log,
+          Err(err) => {
+            let msg = format!("corrupt witness topo log at slot {}: {err}", slot.0);
+            self.fail_closed(&msg);
+            return Err(SpiDriverErr::TornLog { offset: slot.0 });
+          }
+        };
+        let out = self.apply_wire_cmd(log.cmd);
+        self.committed_slot = Some(slot);
+        self.key_req_map.retain(|_, v| *v != log.req_id);
+        if let Some(tx) = self.pending_map.remove(&log.req_id) {
+          send_mut_reply(tx, out);
+        }
+        Ok(())
       }
       WitnessTopoSync::Snapshot {
         through,
         state_byte,
       } => {
+        if self.fenced {
+          return Err(SpiDriverErr::Fenced);
+        }
+        if let Err(err) = self.install_snapshot_blob(&state_byte) {
+          let msg = format!("corrupt witness topo snapshot at slot {}: {err}", through.0);
+          self.fail_closed(&msg);
+          return Err(SpiDriverErr::TornLog { offset: through.0 });
+        }
         self.committed_slot = Some(through);
-        self.install_snapshot_blob(&state_byte);
+        Ok(())
       }
       WitnessTopoSync::ConfigChanged { slot } => {
-        self.committed_slot = Some(slot);
+        if !self.fenced {
+          self.committed_slot = Some(slot);
+        }
+        Ok(())
       }
       WitnessTopoSync::State {
         committed_slot,
         fenced,
       } => {
-        if let Some(slot) = committed_slot {
+        if !self.fenced
+          && !fenced
+          && let Some(slot) = committed_slot
+        {
           self.committed_slot = Some(slot);
         }
         if fenced && !self.fenced {
-          self.fenced = true;
-          self.key_req_map.clear();
-          self.early_drop_map.clear();
-          self.hb_map.clear();
-          self.inflight_down_map.clear();
-          for (_, tx) in self.pending_map.drain() {
-            send_mut_reply(tx, Err(Error::Server(String::from("witness fenced"))));
-          }
-          self.state.clear_waiters("witness fenced");
+          self.fail_closed("witness fenced");
         }
+        Ok(())
       }
       WitnessTopoSync::ProposalDropped { key, reason } => {
+        if self.fenced {
+          return Ok(());
+        }
         if let Some(req_id) = self.key_req_map.remove(&key) {
           if let Some(tx) = self.pending_map.remove(&req_id) {
             send_mut_reply(
@@ -377,13 +430,17 @@ impl WitnessTopoHost {
           }
           self.early_drop_map.insert(key, reason);
         }
+        Ok(())
       }
     }
   }
 
   pub(super) fn record_heartbeat(&mut self, nid: u64, inc: u64) -> WireHeartbeatResp {
     if self.fenced {
-      return (false, String::from("witness fenced"));
+      return WireHeartbeatResp {
+        ok: false,
+        reason: WireHeartbeatReject::WitnessFenced,
+      };
     }
     match self.state.view.member(NodeId::new(nid)) {
       Some(m) if m.incarnation == inc && m.state != MemberState::Down => {
@@ -392,9 +449,15 @@ impl WitnessTopoHost {
         if was_empty {
           self.hb_wake.notify_one();
         }
-        (true, String::new())
+        WireHeartbeatResp {
+          ok: true,
+          reason: WireHeartbeatReject::None,
+        }
       }
-      _ => (false, String::from("stale or down member heartbeat")),
+      _ => WireHeartbeatResp {
+        ok: false,
+        reason: WireHeartbeatReject::StaleOrDownMember,
+      },
     }
   }
 }

@@ -2,17 +2,17 @@
 
 use std::{
   cell::{Cell, RefCell},
+  collections::VecDeque,
   rc::Rc,
 };
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
-  CdcPollErr, IntentReadAction, ShardWalCdcCache, TxnDecision, TxnStatus, bound_intent_window,
+  CdcPollErr, IntentReadAction, KeyGateMgr, ShardWalCdcCache, bound_intent_window,
   check_intent_for_read, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end,
-  find_blocking_intent_in_window, participant_abort, participant_commit, participant_status,
-  participant_unlock, poll_shard_cdc_cached, scan_shard_mvcc_page,
+  find_blocking_intent_in_window, poll_shard_cdc_cached, scan_shard_mvcc_page,
 };
-use anydb_spi_kv::CdcCursor;
+use anydb_spi_kv::{CdcCursor, WriteCond, WriteOp};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
@@ -24,11 +24,9 @@ use crate::{
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
     KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
-    KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, TXN_DECISION_ABORTED,
-    TXN_DECISION_COMMITTED, TXN_DECISION_PENDING, TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED,
-    TXN_SCAN_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN,
-    map_kv_to_rpc_err,
+    KvTxnLockReq, KvTxnLockResp, KvTxnPrepareItem, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+    KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
+    TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED, TXN_SCAN_OK, map_kv_to_rpc_err,
   },
   proto_cdc::{KvCdcEvent, KvPollCdcReq, KvPollCdcResp},
   server::KvLocalStore,
@@ -36,8 +34,74 @@ use crate::{
 
 pub(crate) const MAX_KEY_LEN: usize = 4096;
 const MAX_CDC_CACHE_SHARDS: usize = 4096;
+const DELETE_RANGE_BATCH: u32 = 4096;
 type CdcCacheEntry = Rc<RefCell<ShardWalCdcCache>>;
-type CdcCacheMap = Rc<RefCell<HashMap<ShardId, CdcCacheEntry>>>;
+
+/// Deterministic LRU table of per-shard CDC decoders with lazy stamp compaction.
+/// The front of `order` names the coldest resident shard, each queued stamp is
+/// popped at most once, and stale runs compact at twice the capacity.
+struct CdcCacheLru {
+  cap: usize,
+  seq: u64,
+  index: HashMap<ShardId, (CdcCacheEntry, u64)>,
+  order: VecDeque<(ShardId, u64)>,
+}
+
+impl CdcCacheLru {
+  fn new(cap: usize) -> Self {
+    Self {
+      cap,
+      seq: 0,
+      index: HashMap::new(),
+      order: VecDeque::new(),
+    }
+  }
+  fn touch_entry(&mut self, shard: ShardId) -> Option<CdcCacheEntry> {
+    let (slot, stamp) = self.index.get_mut(&shard)?;
+    self.seq = self.seq.wrapping_add(1);
+    *stamp = self.seq;
+    let cache = Rc::clone(slot);
+    self.push_order(shard);
+    Some(cache)
+  }
+  fn insert(&mut self, shard: ShardId, cache: CdcCacheEntry) {
+    self.seq = self.seq.wrapping_add(1);
+    if let Some((slot, stamp)) = self.index.get_mut(&shard) {
+      *slot = cache;
+      *stamp = self.seq;
+    } else {
+      if self.index.len() >= self.cap {
+        self.evict_one();
+      }
+      self.index.insert(shard, (cache, self.seq));
+    }
+    self.push_order(shard);
+  }
+  fn evict_one(&mut self) {
+    while let Some((shard, stamp)) = self.order.pop_front() {
+      if self.index.get(&shard).is_some_and(|(_, cur)| *cur == stamp) {
+        let _ = self.index.remove(&shard);
+        return;
+      }
+    }
+  }
+  fn retain(&mut self, mut keep: impl FnMut(ShardId) -> bool) {
+    self.index.retain(|shard, _| keep(*shard));
+    self.compact_order();
+  }
+  fn push_order(&mut self, shard: ShardId) {
+    self.order.push_back((shard, self.seq));
+    if self.order.len() > self.cap.saturating_mul(2) {
+      self.compact_order();
+    }
+  }
+  fn compact_order(&mut self) {
+    let index = &self.index;
+    self
+      .order
+      .retain(|(shard, stamp)| index.get(shard).is_some_and(|(_, cur)| cur == stamp));
+  }
+}
 
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`] and durable 2PC participant logs.
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
@@ -45,7 +109,8 @@ pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
   clock: Rc<HlcClock<W>>,
   clock_override: Option<Rc<Cell<u64>>>,
   pub(crate) pess_locks: PessLockMgr,
-  cdc_cache_map: CdcCacheMap,
+  pub(crate) key_gates: KeyGateMgr,
+  cdc_cache_map: Rc<RefCell<CdcCacheLru>>,
 }
 
 impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
@@ -55,6 +120,7 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
       clock: Rc::clone(&self.clock),
       clock_override: self.clock_override.as_ref().map(Rc::clone),
       pess_locks: self.pess_locks.clone(),
+      key_gates: self.key_gates.clone(),
       cdc_cache_map: Rc::clone(&self.cdc_cache_map),
     }
   }
@@ -70,7 +136,8 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardKvStore<O, D, SysWallCl
       clock: Rc::new(clock),
       clock_override: None,
       pess_locks: PessLockMgr::new(),
-      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
+      key_gates: KeyGateMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(CdcCacheLru::new(MAX_CDC_CACHE_SHARDS))),
     })
   }
 }
@@ -87,8 +154,14 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
       clock,
       clock_override: Some(Rc::clone(&now_ms)),
       pess_locks: PessLockMgr::with_clock(PessLockClock::Custom(now_ms)),
-      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
+      key_gates: KeyGateMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(CdcCacheLru::new(MAX_CDC_CACHE_SHARDS))),
     }
+  }
+
+  /// Exposes this store's isolated per-core serialization gate manager.
+  pub fn key_gates(&self) -> &KeyGateMgr {
+    &self.key_gates
   }
 
   pub(crate) fn clock(&self) -> &HlcClock<W> {
@@ -96,33 +169,40 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
   }
 
   fn cdc_cache_for(&self, shard: ShardId) -> Rc<RefCell<ShardWalCdcCache>> {
-    let mut map = self.cdc_cache_map.borrow_mut();
-    if let Some(cache) = map.get(&shard) {
-      return Rc::clone(cache);
-    }
-    if map.len() >= MAX_CDC_CACHE_SHARDS {
-      map.retain(|sid, _| self.mgr.lease(*sid).is_some());
-      if map.len() >= MAX_CDC_CACHE_SHARDS
-        && let Some(&evict_sid) = map.keys().next()
-      {
-        map.remove(&evict_sid);
-      }
+    let mut lru = self.cdc_cache_map.borrow_mut();
+    if let Some(cache) = lru.touch_entry(shard) {
+      return cache;
     }
     let cache = Rc::new(RefCell::new(ShardWalCdcCache::new()));
-    map.insert(shard, Rc::clone(&cache));
+    lru.insert(shard, Rc::clone(&cache));
     cache
   }
 
+  /// Touches or creates the cached shard CDC decoder for `shard`, marking it most recently used.
+  pub fn cdc_cache_touch(&self, shard: ShardId) {
+    let _ = self.cdc_cache_for(shard);
+  }
+
+  /// Lists resident shard CDC decoder cache keys (used by eviction tests).
+  pub fn cdc_cache_shard_li(&self) -> Vec<ShardId> {
+    self.cdc_cache_map.borrow().index.keys().copied().collect()
+  }
+
+  fn retain_leased_cdc_cache(&self, now_ms: u64) {
+    self
+      .cdc_cache_map
+      .borrow_mut()
+      .retain(|shard| self.mgr.engine(shard, now_ms).is_ok());
+  }
+
   pub(crate) fn live_now_ms(&self) -> Result<u64, KvRpcErr> {
-    self.clock_override.as_ref().map_or_else(
-      || {
-        self
-          .mgr
-          .try_current_now_ms()
-          .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
-      },
-      |c| Ok(c.get()),
-    )
+    match &self.clock_override {
+      Some(c) => Ok(c.get()),
+      None => self
+        .mgr
+        .try_current_now_ms()
+        .map_err(|e| KvRpcErr::Internal(e.to_string().into())),
+    }
   }
 
   /// Number of keys currently holding active pessimistic locks on this store.
@@ -152,16 +232,13 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
       let Some(lease) = self.mgr.lease(shard) else {
         return true;
       };
-      if let Some(ep) = lock_epoch
-        && ep != lease.epoch
-      {
-        return true;
-      }
-      matches!(
-        self.mgr.engine(shard, now_ms),
-        Err(ShardErr::Draining(_) | ShardErr::ShardNotHeld(_) | ShardErr::LeaseExpired(_))
-      )
+      lock_epoch.is_some_and(|ep| ep != lease.epoch)
+        || matches!(
+          self.mgr.engine(shard, now_ms),
+          Err(ShardErr::Draining(_) | ShardErr::ShardNotHeld(_) | ShardErr::LeaseExpired(_))
+        )
     });
+    self.retain_leased_cdc_cache(now_ms);
   }
 
   fn check_epoch(&self, shard: ShardId, req_epoch: Option<Epoch>) -> Result<(), KvRpcErr> {
@@ -183,10 +260,54 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
     req_epoch: Option<Epoch>,
   ) -> Result<anydb_kv_lsm::LsmEngine<O, D>, KvRpcErr> {
     self.check_epoch(shard, req_epoch)?;
+    let now_ms = self.live_now_ms()?;
+    self.mgr.engine(shard, now_ms).map_err(|err| {
+      self.retain_leased_cdc_cache(now_ms);
+      map_shard_err(err)
+    })
+  }
+
+  pub(super) fn clock_now(&self) -> Result<HlcTs, KvRpcErr> {
     self
-      .mgr
-      .engine(shard, self.live_now_ms()?)
-      .map_err(map_shard_err)
+      .clock()
+      .now()
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+  }
+
+  async fn commit_point_ops(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    ops: Vec<(Vec<u8>, WriteOp)>,
+  ) -> Result<(), KvRpcErr> {
+    let Some((primary_key, _)) = ops.first() else {
+      return Ok(());
+    };
+    let _ = self.engine_for(shard, epoch)?;
+    let primary_key = primary_key.clone();
+    let (start_ts, commit_ts) = (self.clock_now()?, self.clock_now()?);
+    let _ = self
+      .txn_single_commit_impl(
+        shard,
+        epoch,
+        KvTxnPrepareReq {
+          shard_id: shard.0,
+          epoch: epoch.map(|e| e.0),
+          txn_id: 0,
+          start_ms: start_ts.physical_ms,
+          start_log: start_ts.logical,
+          primary_key,
+          is_primary: true,
+          lock_ttl_ms: 0,
+          item_li: ops
+            .into_iter()
+            .map(|(k, op)| KvTxnPrepareItem::from_parts(k, op, WriteCond::None, 0, commit_ts))
+            .collect(),
+        },
+        commit_ts,
+      )
+      .await?;
+    Ok(())
   }
 }
 
@@ -199,18 +320,24 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     key: &[u8],
   ) -> Result<Option<Vec<u8>>, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    if let IntentReadAction::Resolve(_) =
-      check_intent_for_read(&engine, key, HlcTs::new(u64::MAX, u32::MAX))
-        .await
-        .map_err(map_kv_to_rpc_err)?
-    {
+    let resp = self
+      .txn_get(
+        shard,
+        epoch,
+        KvTxnGetReq {
+          wire_ver: KV_WIRE_VERSION,
+          shard_id: shard.0,
+          epoch: epoch.map(|e| e.0),
+          key: key.to_vec(),
+          read_ms: u64::MAX,
+          read_log: u32::MAX,
+        },
+      )
+      .await?;
+    if resp.state == TXN_GET_LOCKED {
       return Err(KvRpcErr::KeyLocked);
     }
-    engine
-      .get(key)
-      .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+    Ok(if resp.found { Some(resp.val) } else { None })
   }
 
   async fn put(
@@ -220,12 +347,9 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     key: Vec<u8>,
     val: Vec<u8>,
   ) -> Result<(), KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    engine
-      .put(key, val)
+    self
+      .commit_point_ops(shard, epoch, vec![(key, WriteOp::Put(val))])
       .await
-      .map(|_| ())
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
 
   async fn delete(
@@ -234,12 +358,9 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     key: Vec<u8>,
   ) -> Result<(), KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    engine
-      .delete(key)
+    self
+      .commit_point_ops(shard, epoch, vec![(key, WriteOp::Delete)])
       .await
-      .map(|_| ())
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
 
   async fn scan(
@@ -286,20 +407,7 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     req: KvTxnCommitReq,
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    let res = participant_commit(
-      &engine,
-      self.clock(),
-      req.txn_id,
-      HlcTs::new(req.start_ms, req.start_log),
-      HlcTs::new(req.commit_ms, req.commit_log),
-    )
-    .await
-    .map_err(map_kv_to_rpc_err)?;
-    Ok(KvTxnCommitResp {
-      commit_ms: res.commit_ts.physical_ms,
-      commit_log: res.commit_ts.logical,
-    })
+    self.txn_commit_impl(shard, epoch, req).await
   }
 
   async fn txn_abort(
@@ -308,15 +416,7 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     req: KvTxnAbortReq,
   ) -> Result<(), KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    participant_abort(
-      &engine,
-      req.txn_id,
-      HlcTs::new(req.start_ms, req.start_log),
-      &req.primary_key,
-    )
-    .await
-    .map_err(map_kv_to_rpc_err)
+    self.txn_abort_impl(shard, epoch, req).await
   }
 
   async fn txn_status(
@@ -325,52 +425,7 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     req: KvTxnStatusReq,
   ) -> Result<KvTxnStatusResp, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    let st = participant_status(&engine, req.txn_id, HlcTs::new(req.start_ms, req.start_log))
-      .await
-      .map_err(map_kv_to_rpc_err)?;
-    let hlc_now_ms = self
-      .clock()
-      .now()
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
-      .physical_ms;
-    Ok(match st {
-      TxnStatus::Unknown => KvTxnStatusResp {
-        status: TXN_STATUS_UNKNOWN,
-        commit_ms: 0,
-        commit_log: 0,
-        expire_ms: 0,
-        hlc_now_ms,
-        primary_key: Vec::new(),
-      },
-      TxnStatus::Pending {
-        expire_ms,
-        primary_key,
-      } => KvTxnStatusResp {
-        status: TXN_STATUS_PENDING,
-        commit_ms: 0,
-        commit_log: 0,
-        expire_ms,
-        hlc_now_ms,
-        primary_key,
-      },
-      TxnStatus::Committed { commit_ts } => KvTxnStatusResp {
-        status: TXN_STATUS_COMMITTED,
-        commit_ms: commit_ts.physical_ms,
-        commit_log: commit_ts.logical,
-        expire_ms: 0,
-        hlc_now_ms,
-        primary_key: Vec::new(),
-      },
-      TxnStatus::Aborted => KvTxnStatusResp {
-        status: TXN_STATUS_ABORTED,
-        commit_ms: 0,
-        commit_log: 0,
-        expire_ms: 0,
-        hlc_now_ms,
-        primary_key: Vec::new(),
-      },
-    })
+    self.txn_status_impl(shard, epoch, req).await
   }
 
   async fn txn_unlock(
@@ -379,25 +434,7 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     epoch: Option<Epoch>,
     req: KvTxnUnlockReq,
   ) -> Result<(), KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    let hint = match req.decision_kind {
-      TXN_DECISION_PENDING => Some(TxnDecision::Pending),
-      TXN_DECISION_COMMITTED => Some(TxnDecision::Committed {
-        commit_ts: HlcTs::new(req.commit_ms, req.commit_log),
-      }),
-      TXN_DECISION_ABORTED => Some(TxnDecision::Aborted),
-      _ => None,
-    };
-    participant_unlock(
-      &engine,
-      self.clock(),
-      req.txn_id,
-      HlcTs::new(req.start_ms, req.start_log),
-      &req.key_li,
-      hint,
-    )
-    .await
-    .map_err(map_kv_to_rpc_err)
+    self.txn_unlock_impl(shard, epoch, req).await
   }
 
   async fn txn_get(
@@ -408,70 +445,57 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
   ) -> Result<KvTxnGetResp, KvRpcErr> {
     let engine = self.engine_for(shard, epoch)?;
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
+    let base = KvTxnGetResp {
+      state: TXN_GET_OK,
+      found: false,
+      val: Vec::new(),
+      ver_ms: 0,
+      ver_log: 0,
+      lock_txn_id: 0,
+      lock_start_ms: 0,
+      lock_start_log: 0,
+      lock_primary: Vec::new(),
+      lock_expire_ms: 0,
+    };
     if let IntentReadAction::Resolve(intent) = check_intent_for_read(&engine, &req.key, read_ts)
       .await
       .map_err(map_kv_to_rpc_err)?
     {
       return Ok(KvTxnGetResp {
         state: TXN_GET_LOCKED,
-        found: false,
-        val: Vec::new(),
-        ver_ms: 0,
-        ver_log: 0,
         lock_txn_id: intent.txn_id,
         lock_start_ms: intent.start_ts.physical_ms,
         lock_start_log: intent.start_ts.logical,
         lock_primary: intent.primary_key,
         lock_expire_ms: intent.expire_ms,
+        ..base
       });
     }
-    let start = encode_mvcc_key(&req.key, read_ts);
-    let end = encode_user_end(&req.key);
-    let rows = engine
-      .scan(&start, &end, false, 1)
+    let Some((raw_k, raw_v)) = engine
+      .scan(
+        &encode_mvcc_key(&req.key, read_ts),
+        &encode_user_end(&req.key),
+        false,
+        1,
+      )
       .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-    let Some((raw_k, raw_v)) = rows.into_iter().next() else {
-      return Ok(KvTxnGetResp {
-        state: TXN_GET_OK,
-        found: false,
-        val: Vec::new(),
-        ver_ms: 0,
-        ver_log: 0,
-        lock_txn_id: 0,
-        lock_start_ms: 0,
-        lock_start_log: 0,
-        lock_primary: Vec::new(),
-        lock_expire_ms: 0,
-      });
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
+      .into_iter()
+      .next()
+    else {
+      return Ok(base);
     };
     let (_, ver_ts) =
       decode_mvcc_key(&raw_k).ok_or_else(|| KvRpcErr::Internal("corrupt mvcc key".into()))?;
     match decode_mvcc_val(&raw_v) {
       Some(Some(val)) => Ok(KvTxnGetResp {
-        state: TXN_GET_OK,
         found: true,
         val: val.to_vec(),
         ver_ms: ver_ts.physical_ms,
         ver_log: ver_ts.logical,
-        lock_txn_id: 0,
-        lock_start_ms: 0,
-        lock_start_log: 0,
-        lock_primary: Vec::new(),
-        lock_expire_ms: 0,
+        ..base
       }),
-      Some(None) => Ok(KvTxnGetResp {
-        state: TXN_GET_OK,
-        found: false,
-        val: Vec::new(),
-        ver_ms: 0,
-        ver_log: 0,
-        lock_txn_id: 0,
-        lock_start_ms: 0,
-        lock_start_log: 0,
-        lock_primary: Vec::new(),
-        lock_expire_ms: 0,
-      }),
+      Some(None) => Ok(base),
       None => Err(KvRpcErr::Internal("corrupt mvcc val".into())),
     }
   }
@@ -498,18 +522,19 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     if !req.end.is_empty() && req.start > req.end {
       return Err(KvRpcErr::InvalidRange);
     }
+    let base = KvTxnScanResp {
+      state: TXN_SCAN_OK,
+      item_li: Vec::new(),
+      has_more: false,
+      lock_key: Vec::new(),
+      lock_txn_id: 0,
+      lock_start_ms: 0,
+      lock_start_log: 0,
+      lock_primary: Vec::new(),
+      lock_expire_ms: 0,
+    };
     if req.limit == 0 || (!req.end.is_empty() && req.start == req.end) {
-      return Ok(KvTxnScanResp {
-        state: TXN_SCAN_OK,
-        item_li: Vec::new(),
-        has_more: false,
-        lock_key: Vec::new(),
-        lock_txn_id: 0,
-        lock_start_ms: 0,
-        lock_start_log: 0,
-        lock_primary: Vec::new(),
-        lock_expire_ms: 0,
-      });
+      return Ok(base);
     }
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
     let limit = req.limit as usize;
@@ -517,9 +542,10 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
       scan_shard_mvcc_page(&engine, &req.start, &req.end, read_ts, req.reverse, limit)
         .await
         .map_err(map_kv_to_rpc_err)?;
-    let boundary = (pairs.len() >= limit)
-      .then(|| pairs.last().map(|(k, _)| k.as_slice()))
-      .flatten();
+    let boundary = pairs
+      .last()
+      .filter(|_| pairs.len() >= limit)
+      .map(|(k, _)| k.as_slice());
     let (win_start, win_end) = bound_intent_window(&req.start, &req.end, boundary, req.reverse);
     if let Some((lock_key, intent)) =
       find_blocking_intent_in_window(&engine, &win_start, &win_end, read_ts, req.reverse, limit)
@@ -528,30 +554,22 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     {
       return Ok(KvTxnScanResp {
         state: TXN_SCAN_LOCKED,
-        item_li: Vec::new(),
-        has_more: false,
         lock_key,
         lock_txn_id: intent.txn_id,
         lock_start_ms: intent.start_ts.physical_ms,
         lock_start_log: intent.start_ts.logical,
         lock_primary: intent.primary_key,
         lock_expire_ms: intent.expire_ms,
+        ..base
       });
     }
-    let item_li = pairs
-      .into_iter()
-      .map(|(key, val)| KvScanItem { key, val })
-      .collect();
     Ok(KvTxnScanResp {
-      state: TXN_SCAN_OK,
-      item_li,
+      item_li: pairs
+        .into_iter()
+        .map(|(key, val)| KvScanItem { key, val })
+        .collect(),
       has_more,
-      lock_key: Vec::new(),
-      lock_txn_id: 0,
-      lock_start_ms: 0,
-      lock_start_log: 0,
-      lock_primary: Vec::new(),
-      lock_expire_ms: 0,
+      ..base
     })
   }
 
@@ -574,12 +592,11 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     let _now_ms = self.live_now_ms()?;
     self.pess_locks.purge_expired();
     if let Err(err) = self.engine_for(shard, epoch) {
-      if let Some(lease) = self.mgr.lease(shard) {
-        self
+      match self.mgr.lease(shard) {
+        Some(lease) => self
           .pess_locks
-          .purge_shard_mismatched_epoch(shard, lease.epoch);
-      } else {
-        self.pess_locks.purge_shard(shard);
+          .purge_shard_mismatched_epoch(shard, lease.epoch),
+        None => self.pess_locks.purge_shard(shard),
       }
       return Err(err);
     }
@@ -601,20 +618,60 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> KvLocalStore
     if !req.end.is_empty() && req.start > req.end {
       return Err(KvRpcErr::InvalidRange);
     }
-    let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
-    let _ = self.live_now_ms()?;
-    if self
-      .pess_locks
-      .has_lock_in_range(shard, &req.start, &req.end, lease_epoch)
-    {
+    if self.pess_locks.has_lock_in_range(
+      shard,
+      &req.start,
+      &req.end,
+      self.mgr.lease(shard).map(|l| l.epoch),
+    ) {
       return Err(KvRpcErr::KeyLocked);
     }
-    if !req.check_only {
-      return Err(KvRpcErr::Internal(
-        "direct shard delete_range requires check_only=true with 2pc".into(),
-      ));
+    if req.check_only || (!req.end.is_empty() && req.start == req.end) {
+      return Ok(KvTxnDeleteRangeResp { deleted: 0 });
     }
-    Ok(KvTxnDeleteRangeResp { deleted: 0 })
+    let read_ts = self.clock_now()?;
+    let mut cur_start = req.start;
+    let mut deleted = 0_u64;
+    loop {
+      let resp = self
+        .txn_scan(
+          shard,
+          epoch,
+          KvTxnScanReq {
+            wire_ver: KV_WIRE_VERSION,
+            shard_id: shard.0,
+            epoch: epoch.map(|e| e.0),
+            start: cur_start,
+            end: req.end.clone(),
+            reverse: false,
+            limit: DELETE_RANGE_BATCH,
+            read_ms: read_ts.physical_ms,
+            read_log: read_ts.logical,
+          },
+        )
+        .await?;
+      if resp.state == TXN_SCAN_LOCKED {
+        return Err(KvRpcErr::KeyLocked);
+      }
+      let Some(last) = resp.item_li.last() else {
+        break;
+      };
+      let mut next_start = last.key.clone();
+      next_start.push(0);
+      let (batch_cnt, has_more) = (resp.item_li.len() as u64, resp.has_more);
+      let ops = resp
+        .item_li
+        .into_iter()
+        .map(|i| (i.key, WriteOp::Delete))
+        .collect();
+      self.commit_point_ops(shard, epoch, ops).await?;
+      deleted = deleted.saturating_add(batch_cnt);
+      if !has_more || (!req.end.is_empty() && next_start >= req.end) {
+        break;
+      }
+      cur_start = next_start;
+    }
+    Ok(KvTxnDeleteRangeResp { deleted })
   }
 
   async fn poll_cdc(

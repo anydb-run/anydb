@@ -168,10 +168,10 @@ impl ObjStore for FaultObjStore {
 
 pub fn net_cfg() -> WitnessNetCfg {
   WitnessNetCfg {
-    tick_interval: Duration::from_millis(12),
+    tick_interval: Duration::from_millis(25),
     rpc_timeout: Duration::from_millis(200),
     connect_timeout: Duration::from_millis(200),
-    reconnect_backoff: Duration::from_millis(12),
+    reconnect_backoff: Duration::from_millis(25),
     ..WitnessNetCfg::default()
   }
 }
@@ -188,6 +188,7 @@ impl ConsensusDriver for SharedWitnessDriver {
     Ok(ProposalTicket {
       key: ValueKey {
         origin: NodeId(key.origin.0),
+        incarnation: key.incarnation,
         seq: key.seq,
       },
       slot: Slot(slot.0),

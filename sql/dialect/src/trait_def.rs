@@ -5,7 +5,7 @@ use anydb_spi_type::EngineId;
 
 use crate::policy::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
-  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, SessionMode, TriggerOrder, TxnDdlMode,
+  NamespaceModel, OverflowMode, QuoteStyle, TriggerOrder, TxnDdlMode,
 };
 
 /// Static-dispatch dialect policy shared by `sql/plan`, `sql/gen`, and `sql/exec`.
@@ -125,14 +125,6 @@ pub trait SqlDialect: 'static {
   fn is_reserved_keyword(_word: &str) -> bool {
     false
   }
-
-  /// Returns `true` only when TiKV Coprocessor DAG evaluates `feature` identically to this dialect.
-  ///
-  /// `mode` carries the statement's session mode, so a dialect whose
-  /// expression semantics move with a dynamic `sql_mode` (MariaDB) can enable
-  /// or disable a feature per session. The static projection is
-  /// `D::tikv_pushdown_safe(feature, SessionMode::default())`.
-  fn tikv_pushdown_safe(feature: PushdownFeature, mode: SessionMode) -> bool;
 
   /// Maps an engine-neutral [`Error`] into this dialect's wire diagnostic code and message.
   fn map_error(err: &Error) -> DialectDiag;

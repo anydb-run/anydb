@@ -116,7 +116,7 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
       .unwrap();
     assert_eq!(jobs.len(), 2);
 
-    // ACMP v6 codec roundtrip preserves extended subjob metadata.
+    // ACMP codec roundtrip preserves extended subjob metadata.
     let rec: CompactionsRecord = store.load_record().await.unwrap();
     let raw = encode_record(&rec).unwrap();
     assert_eq!(&raw[..4], &COMPACTIONS_MAGIC);
@@ -257,23 +257,23 @@ fn sf14_acmp_crc_covers_prefix_bytes_0_to_8_and_rejects_v5() {
   let encoded = encode_record(&rec).unwrap();
   assert_eq!(decode_record(&encoded).unwrap(), rec);
 
-  // Flip bit inside raw[6..8] (header flags) without updating CRC: MUST return CorruptFormat.
-  let mut bitflip_flags = encoded.clone();
-  bitflip_flags[6] ^= 0x01;
+  // Flip bit inside raw[6..14] (compactor_epoch in 34B header) without updating CRC: MUST return CorruptFormat.
+  let mut bitflip_hdr = encoded.clone();
+  bitflip_hdr[6] ^= 0x01;
   assert!(matches!(
-    decode_record(&bitflip_flags),
+    decode_record(&bitflip_hdr),
     Err(CompactErr::CorruptFormat)
   ));
 
-  // Rewrite ver = 5 (legacy removed format) and recompute CRC over raw[0..32] + body:
+  // Rewrite ver = 5 (legacy removed format) and recompute CRC over raw[0..30] + body:
   // decode_record MUST reject v5 cleanly.
   let mut v5 = encoded;
   v5[4..6].copy_from_slice(&5_u16.to_le_bytes());
   let mut hasher = crc32c_simd::Crc32cHasher::new();
-  hasher.update(&v5[..32]);
-  hasher.update(&v5[36..]);
+  hasher.update(&v5[..30]);
+  hasher.update(&v5[34..]);
   let sum = hasher.finalize();
-  v5[32..36].copy_from_slice(&sum.to_le_bytes());
+  v5[30..34].copy_from_slice(&sum.to_le_bytes());
   assert!(matches!(decode_record(&v5), Err(CompactErr::CorruptFormat)));
 }
 

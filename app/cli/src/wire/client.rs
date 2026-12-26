@@ -40,7 +40,7 @@ pub struct ClientCfg {
   pub database: Option<String>,
   /// Explicit org hint.
   pub org: Option<String>,
-  /// Explicit API v2 keyspace hint.
+  /// Explicit logical keyspace hint.
   pub keyspace: Option<String>,
   /// Reported application name.
   pub application_name: String,

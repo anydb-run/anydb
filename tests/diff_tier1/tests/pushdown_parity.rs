@@ -1,14 +1,11 @@
-//! Scan pushdown ON versus local-fallback OFF self-diff.
+//! Storage scan versus local-operator execution parity self-diff.
 //!
 //! Both execution paths consume the same four-row dataset:
 //!
-//! 1. the **pushdown path** plans through [`PushdownSplitter::split`], runs
-//!    storage-side scan pushdown (`TableScanExec` with projection, reverse
-//!    scan, and limit over [`MockKvCluster`]), then applies the remaining
-//!    coordinator [`PhysExec`] operators;
+//! 1. the **storage scan path** runs `TableScanExec` over [`MockKvCluster`]
+//!    together with local coordinator [`PhysExec`] operators;
 //! 2. the **local-fallback path** runs the same operators as local [`PhysExec`]
-//!    nodes over the raw rows and is cross-checked against the embedded
-//!    session, which reads the table through `TableStore`.
+//!    nodes over raw rows and is cross-checked against the embedded session.
 //!
 //! Filters, SQL three-valued logic, arithmetic, aggregates, `ORDER BY` and
 //! `LIMIT` must produce byte-identical rows on both paths.
@@ -19,8 +16,8 @@ use core::num::NonZeroU32;
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TimeoutBudget,
+  TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
@@ -34,10 +31,9 @@ use anydb_exec::{
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_engine::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome, auth::try_auth_lookup};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaSnapshot, TableSnapshot,
-  opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -63,7 +59,7 @@ fn dataset_ty() -> Vec<SqlType> {
 }
 
 /// Catalog table descriptor with `id` as the integer primary key.
-fn table_snapshot(cold: bool) -> TableSnapshot {
+fn table_snapshot() -> TableSnapshot {
   let mut table = shared_table(SharedTableSpec {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
@@ -88,19 +84,13 @@ fn table_snapshot(cold: bool) -> TableSnapshot {
     col_li: vec![ColId::new(1)],
     expr_raw: None,
   }];
-  if cold {
-    table.meta.tier_policy = TierPolicy {
-      tier: StorageTier::Cold,
-      ..TierPolicy::HOT_ONLY
-    };
-  }
   table
 }
 
-/// Catalog facts shared by the hot and cold bindings.
-fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
+/// Catalog facts shared by bound test expressions.
+fn snapshot() -> Result<SchemaSnapshot, TestError> {
   let mut snapshot = SchemaSnapshot::from_ddl("")?;
-  snapshot.with_table(table_snapshot(cold));
+  snapshot.with_table(table_snapshot());
   Ok(snapshot)
 }
 
@@ -159,7 +149,7 @@ async fn seeded_table_scan(
 ) -> Result<PhysExec<ScopedMemKvStore>, TestError> {
   let cluster = MockKvCluster::new();
   let backend = cluster.scoped_by_name("anydb")?;
-  let meta = table_snapshot(false).meta;
+  let meta = table_snapshot().meta;
   let store = TableStore::new(meta, ColId::new(1)).map_err(store_err)?;
   let cfg = SqlTxnCfg::new().with_keyspace_id(backend.codec().id());
   let mut write_txn = SqlTxn::begin(backend.clone(), cfg.clone())
@@ -218,7 +208,10 @@ async fn seeded_session() -> Result<test_support::MockSession, TestError> {
   let (org, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let mut session = test_support::MockSession::new(engine, auth);
   run_sql(
     &mut session,
@@ -257,78 +250,13 @@ fn agg_spec_li() -> Vec<AggSpec> {
 }
 
 #[test]
-fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
-  let query_li = [
-    "SELECT id, id + 1 FROM m WHERE v > 10 ORDER BY id",
-    "SELECT count(*), sum(v), min(v), max(v) FROM m",
-    "SELECT id FROM m ORDER BY id DESC LIMIT 2",
-    "SELECT id FROM m WHERE v > 10 OR v IS NULL",
-  ];
-  for sql in query_li {
-    let hot = snapshot(false)?;
-    let cold = snapshot(true)?;
-    let hot_plan = bind(&hot, sql)?;
-    let cold_plan = bind(&cold, sql)?;
-    let on = PushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
-      .split(hot_plan.root())?;
-    let off = PushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
-      .split(cold_plan.root())?;
-
-    assert!(on.has_pushdown(), "pushdown ON must push scan stage: {sql}");
-    assert!(!off.has_pushdown(), "local fallback must stay local: {sql}");
-    assert_eq!(on.out_field_li, off.out_field_li, "{sql}");
-  }
-
-  let hot = snapshot(false)?;
-  let plan = bind(&hot, "SELECT id, id + 1 FROM m WHERE id > 1 ORDER BY id")?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
-
-  let plan = bind(&hot, "SELECT sum(id) FROM m")?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(
-    split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. })),
-    "an integer SUM pushes with an exact decimal partial state"
-  );
-  assert!(
-    split.has_local(|exec| matches!(exec, LocalExec::FinalAgg)),
-    "the final aggregate stays on the coordinator"
-  );
-
-  // A plain scalar `ORDER BY` stays on the coordinator; the storage
-  // scan reverse/limit path is exercised against the local sort/limit below.
-  let plan = bind(&hot, "SELECT id FROM m ORDER BY id DESC LIMIT 2")?;
-  let on =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(on.has_pushdown(), "the scan still enters pushdown");
-
-  // A join is a coordinator barrier: the splitter must keep the join local in
-  // both shapes while preserving the same output contract.
-  let join_sql = "SELECT m.id FROM m m JOIN m n ON m.id = n.id";
-  let hot = snapshot(false)?;
-  let cold = snapshot(true)?;
-  let hot_plan = bind(&hot, join_sql)?;
-  let cold_plan = bind(&cold, join_sql)?;
-  let on = PushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
-    .split(hot_plan.root())?;
-  let off = PushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
-    .split(cold_plan.root())?;
-  assert!(on.has_join);
-  assert!(!off.has_pushdown(), "the local fallback must stay local");
-  assert_eq!(on.out_field_li, off.out_field_li);
-  Ok(())
-}
-
-#[test]
 fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(Box::pin(async {
     let mut session = seeded_session().await?;
 
     // `id + 1` bound once and shared by both projections.
-    let bound = Rc::new(bind(&snapshot(false)?, "SELECT id + 1 FROM m")?);
+    let bound = Rc::new(bind(&snapshot()?, "SELECT id + 1 FROM m")?);
     let item = item_expr(&bound).ok_or("bound arithmetic expression is missing")?;
     let plus = ScalarExpr::Bound(Box::new(BoundScalar {
       plan: Rc::clone(&bound),

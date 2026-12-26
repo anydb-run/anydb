@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 
 use crate::{
   ir::{PlanRef, Slot},
-  opt::{keyrange::is_lossless_widening_cast, splitter::binary_leakproof},
+  opt::{expr_util::binary_leakproof, keyrange::is_lossless_widening_cast},
 };
 
 /// Three-valued logic proof for an expression with a nullified column range.

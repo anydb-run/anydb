@@ -4,19 +4,14 @@ use core::str::FromStr;
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, MICRO_PER_DAY, OwnedDatum, SqlDecimal, SqlType};
-use anydb_expr::{
-  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
-};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   BoundValue, Error as PlanError, ExprTy, OuterRef, ParamInfo, PlanId, PlanIr, Slot, SubqueryKind,
   SubqueryRef,
-  opt::{
-    LocalExec, OptimizerPipeline, ScanPushdown, SplitterCtx, fold::specialize_params,
-    fold_constants, param_schema_hint,
-  },
+  opt::{OptimizerPipeline, fold::specialize_params, fold_constants},
 };
 
-use crate::support::{build_scan, expr, split_plan};
+use crate::support::{build_scan, expr};
 
 const BOOL_TY: SqlType = SqlType::Bool;
 
@@ -30,7 +25,7 @@ fn text_literal(plan: &mut PlanIr, text: &str, ty: SqlType) -> Result<ExprId, Pl
 }
 
 #[test]
-fn date_interval_range_folds_and_pushes_to_tikv() -> Result<(), Box<dyn StdError>> {
+fn date_interval_range_folds_and_pushes_to_scan() -> Result<(), Box<dyn StdError>> {
   let mut plan = PlanIr::new();
   let col_li = plan.push_expr(
     ExprNode::Column(0),
@@ -151,37 +146,6 @@ fn date_interval_range_folds_and_pushes_to_tikv() -> Result<(), Box<dyn StdError
       ));
     }
     other => panic!("upper predicate stayed unfolded: {other:?}"),
-  }
-
-  let ctx = SplitterCtx {
-    col_hint_li: vec![ColumnHint::new(SqlType::Date)],
-    ..SplitterCtx::default()
-  };
-  let split = split_plan(&plan, ctx)?;
-  let pred_li = split
-    .exec_li
-    .iter()
-    .find_map(|exec| match exec {
-      ScanPushdown::Selection { pred_li } => Some(pred_li),
-      _ => None,
-    })
-    .expect("date range must produce a pushed selection");
-  assert_eq!(pred_li.len(), 2);
-  assert!(
-    !split
-      .local_li
-      .iter()
-      .any(|local| matches!(local, LocalExec::LocalFilter { .. })),
-    "both date bounds must leave the coordinator: {:?}",
-    split.local_li
-  );
-
-  let (param_hint_li, value_li) = param_schema_hint(&plan.slot_li, &plan.param_li);
-  let col_hint_li = [ColumnHint::new(SqlType::Date)];
-  let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &value_li);
-  let ir = plan.expr_ir();
-  for pred in pred_li {
-    assert!(!is_tikv_pushable(&ir, *pred, &hint, EvalPolicy::PG).is_local());
   }
   Ok(())
 }

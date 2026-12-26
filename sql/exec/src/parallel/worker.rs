@@ -95,6 +95,17 @@ struct WorkerState {
 }
 
 impl WorkerState {
+  fn ensure_forwarder(&mut self, job_id: u64) {
+    let Some(route) = self.routes.get_mut(&job_id) else {
+      return;
+    };
+    if route.tx.borrow().is_some() {
+      let tx_slot = Rc::clone(&route.tx);
+      let overflow = Rc::clone(&route.overflow);
+      route.deliver_handle = Some(spawn_local(run_job_forwarder(tx_slot, overflow)));
+    }
+  }
+
   fn sync_route_cnt(&self) {
     self
       .route_cnt
@@ -234,6 +245,7 @@ async fn wait_overflow_slot(
       }
       if overflow.queue.borrow().len() < PARALLEL_QUEUE_CAP {
         overflow.queue.borrow_mut().push_back(pending_job);
+        state.ensure_forwarder(job_id);
         return true;
       }
       let mut wait_fut = pin!(overflow.space_wake.notified());
@@ -305,13 +317,7 @@ async fn dispatch_worker_job(
       {
         overflow.queue.borrow_mut().push_back(pending_job);
       }
-      let has_tx = tx_slot.borrow().is_some();
-      if has_tx && let Some(route) = state.routes.get_mut(&job_id) {
-        route.deliver_handle = Some(spawn_local(run_job_forwarder(
-          tx_slot,
-          Rc::clone(&overflow),
-        )));
-      }
+      state.ensure_forwarder(job_id);
       let Some(pending_job) = pending_slot else {
         return true;
       };

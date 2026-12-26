@@ -17,6 +17,7 @@ use crate::{
   catalog::StatsCatalogSpi,
   ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot, StmtKind, SubqueryKind},
   opt::{
+    cost::PlanCost,
     decorrelate::decorrelate_subqueries,
     factor_or_predicates, fold,
     index::{
@@ -29,7 +30,6 @@ use crate::{
     limit_pushdown, predicate_pushdown,
     prune::prune_columns,
     reorder::{ReorderReport, estimate_plan_cost, reorder_join},
-    splitter::PlanCost,
   },
 };
 
@@ -212,7 +212,7 @@ impl OptimizerPipeline {
   /// Runs the ordered catalog-free logical optimization sequence over the main
   /// root and all reachable subquery and CTE roots.
   ///
-  /// Order matches TiDB's logical rule pipeline:
+  /// Order follows the logical rewrite pipeline:
   /// 1. `prune_columns`
   /// 2. `fold_constants_with_policy`
   /// 3. `decorrelate_subqueries`
@@ -233,8 +233,7 @@ impl OptimizerPipeline {
     changed
   }
 
-  /// Runs the full logical and statistics-aware optimization sequence before
-  /// pushdown splitting.
+  /// Runs the full logical and statistics-aware optimization sequence.
   ///
   /// Unlike earlier callers that gated optimization behind `has_join`, single-table
   /// queries also run `decorrelate`, `factor_or`, `push_predicate_down`,
@@ -287,7 +286,7 @@ fn push_predicate_down_all_roots(plan: &mut PlanIr) -> bool {
   // Optimize every non-side-table `Slot::Subquery` root, updating all slots
   // that share the rewritten root id.
   let mut sub_roots: Vec<PlanId> = Vec::new();
-  for (sub_plan, _) in super::splitter::collect_reachable_subquery_li(&plan.as_ref()) {
+  for (sub_plan, _) in super::expr_util::collect_reachable_subquery_li(&plan.as_ref()) {
     if sub_plan != plan.root
       && sub_plan.index() < plan.node_li.len()
       && !predicate_pushdown::is_side_table_root(plan, sub_plan)

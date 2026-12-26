@@ -13,7 +13,7 @@ use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 
-use super::{keyrange::strip_lossless_cast, splitter::literal_u64};
+use super::{expr_util::literal_u64, keyrange::strip_lossless_cast};
 use crate::ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, SortKey};
 
 const COUNT_TY: ExprTy = ExprTy {

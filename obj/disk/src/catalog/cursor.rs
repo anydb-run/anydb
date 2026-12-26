@@ -115,16 +115,22 @@ impl CatalogCursor {
       while leaf_id < leaf_cnt {
         let leaf = idx.load_leaf(leaf_id, &mut self.stats).await?;
         let block = leaf.block_ref()?;
-        let mut c = block.seek(&seek_key);
+        let mut c = block.iter();
+        let mut row_idx = 0_usize;
         let mut items = VecDeque::new();
+        let mut ended_past_upper = false;
         while c.valid() {
-          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+          if let Some(k) = c.key() {
             if !self.within_upper(k) {
+              ended_past_upper = true;
               break;
             }
-            let slot = leaf.slot_from_val(v, k.len())?;
-            items.push_back((k.to_vec(), slot));
+            if k >= seek_key.as_slice() {
+              let slot = leaf.slot_at(row_idx, k.len())?;
+              items.push_back((k.to_vec(), slot));
+            }
           }
+          row_idx += 1;
           if !c.advance() {
             break;
           }
@@ -138,9 +144,7 @@ impl CatalogCursor {
           break;
         }
         // If this leaf ended before `seek_key` (not upper_bound truncation), check next leaf.
-        let mut last_c = block.iter();
-        last_c.seek_to_last();
-        if last_c.key().is_some_and(|k| !self.within_upper(k)) {
+        if ended_past_upper {
           break;
         }
         leaf_id = leaf_id.saturating_add(1);
@@ -171,17 +175,19 @@ impl CatalogCursor {
         let leaf = idx.load_leaf(leaf_id, &mut self.stats).await?;
         let block = leaf.block_ref()?;
         let mut c = block.iter();
+        let mut row_idx = 0_usize;
         let mut items = VecDeque::new();
         while c.valid() {
-          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+          if let Some(k) = c.key() {
             if !self.within_upper(k) {
               break;
             }
             if k >= self.prefix.as_slice() {
-              let slot = leaf.slot_from_val(v, k.len())?;
+              let slot = leaf.slot_at(row_idx, k.len())?;
               items.push_back((k.to_vec(), slot));
             }
           }
+          row_idx += 1;
           if !c.advance() {
             break;
           }
@@ -269,16 +275,18 @@ impl CatalogCursor {
         let leaf = seg.idx.load_leaf(next_leaf_id, &mut self.stats).await?;
         let block = leaf.block_ref()?;
         let mut c = block.iter();
+        let mut row_idx = 0_usize;
         while c.valid() {
-          if let (Some(k), Some(v)) = (c.key(), c.val()) {
+          if let Some(k) = c.key() {
             if let Some(ref ub) = self.upper_bound
               && k >= ub.as_slice()
             {
               break;
             }
-            let slot = leaf.slot_from_val(v, k.len())?;
+            let slot = leaf.slot_at(row_idx, k.len())?;
             seg.items.push_back((k.to_vec(), slot));
           }
+          row_idx += 1;
           if !c.advance() {
             break;
           }
@@ -297,13 +305,15 @@ impl CatalogCursor {
       let leaf = seg.idx.load_leaf(prev_leaf_id, &mut self.stats).await?;
       let block = leaf.block_ref()?;
       let mut c = block.iter();
+      let mut row_idx = 0_usize;
       while c.valid() {
-        if let (Some(k), Some(v)) = (c.key(), c.val())
+        if let Some(k) = c.key()
           && k >= self.prefix.as_slice()
         {
-          let slot = leaf.slot_from_val(v, k.len())?;
+          let slot = leaf.slot_at(row_idx, k.len())?;
           seg.items.push_back((k.to_vec(), slot));
         }
+        row_idx += 1;
         if !c.advance() {
           break;
         }

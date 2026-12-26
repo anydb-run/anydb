@@ -591,10 +591,10 @@ fn p03_spawn_s3_gateway_honors_s3_module_listen_and_virtual_host_domain() {
     listen: Some(s3_addr),
     tls_listen: None,
     tls: ResolvedTlsCfg::default(),
-    region: Some(String::from("us-east-1")),
+    region: None,
     virtual_host_domain_li: vec![String::from("s3.example.test")],
-    inline_max_byte: Some(64 * 1024),
-    pack_volume_byte: Some(1024 * 1024),
+    inline_max_byte: None,
+    pack_volume_byte: None,
     storage_class_li: Vec::new(),
   });
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");

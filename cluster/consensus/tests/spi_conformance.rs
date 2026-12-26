@@ -114,6 +114,7 @@ impl ConsensusDriver for SharedWitnessDriver {
     Ok(anydb_spi_cluster::ProposalTicket {
       key: anydb_spi_cluster::ValueKey {
         origin: SpiNodeId(key.origin.0),
+        incarnation: key.incarnation,
         seq: key.seq,
       },
       slot: SpiSlot(slot.0),

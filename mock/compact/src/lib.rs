@@ -11,10 +11,11 @@ use std::{
 
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
-  CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
+  CompactionJobState, CompactionManifestFence, GcWatermark, ManifestPublishFenceReq,
+  PublishedManifestProof, SstId, is_publish_version_claimed, validate_manifest_publish_fence,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 
 /// Fault-injection knobs for [`MockCompactScheduler`].
 #[derive(Debug, Clone, Default)]
@@ -44,8 +45,6 @@ struct SchedulerState {
   job_order_li: Vec<JobId>,
   submitted_q: VecDeque<JobId>,
   running_set: BTreeSet<JobId>,
-  committed_base_ver_set: HashSet<u64>,
-  committed_pub_ver_set: HashSet<u64>,
   progress_map: HashMap<JobId, CompactProgress>,
   fault: MockCompactFault,
 }
@@ -121,8 +120,6 @@ impl MockCompactScheduler {
         job_order_li: Vec::new(),
         submitted_q: VecDeque::new(),
         running_set: BTreeSet::new(),
-        committed_base_ver_set: HashSet::new(),
-        committed_pub_ver_set: HashSet::new(),
         progress_map: HashMap::new(),
         fault: MockCompactFault::default(),
       }),
@@ -402,12 +399,13 @@ impl CompactScheduler for MockCompactScheduler {
     }
     let override_ver = state.fault.manifest_ver_override;
     let cur_manifest_ver = state.manifest_fence.manifest_ver;
-    let version_claimed = state
-      .committed_pub_ver_set
-      .contains(&proof.published_manifest_ver)
-      || state
-        .committed_base_ver_set
-        .contains(&proof.base_manifest_ver);
+    let min_wm_ver = state.watermark.min_manifest_ver;
+    let version_claimed = is_publish_version_claimed(
+      state.job_map.values(),
+      &[proof.job_id],
+      proof.base_manifest_ver,
+      proof.published_manifest_ver,
+    );
     enum Outcome {
       Replay(CompactionJob),
       Committed(CompactionJob),
@@ -469,30 +467,20 @@ impl CompactScheduler for MockCompactScheduler {
               actual: job.manifest_ver,
             });
           }
+          if proof.published_manifest_ver <= proof.base_manifest_ver {
+            return Err(CompactErr::InvalidInput(
+              "published_manifest_ver must advance beyond base_manifest_ver".into(),
+            ));
+          }
         } else {
-          if proof.base_manifest_ver != job.manifest_ver {
-            let (expected, actual) = if proof.base_manifest_ver == cur_manifest_ver {
-              (cur_manifest_ver, job.manifest_ver)
-            } else {
-              (job.manifest_ver, proof.base_manifest_ver)
-            };
-            return Err(CompactErr::ManifestVersionMismatch { expected, actual });
-          }
-          let is_fresh_publish = job.manifest_ver == cur_manifest_ver;
-          let is_catchup_publish = job.manifest_ver < cur_manifest_ver
-            && proof.published_manifest_ver <= cur_manifest_ver
-            && !version_claimed;
-          if !is_fresh_publish && !is_catchup_publish {
-            return Err(CompactErr::ManifestVersionMismatch {
-              expected: cur_manifest_ver,
-              actual: job.manifest_ver,
-            });
-          }
-        }
-        if proof.published_manifest_ver <= proof.base_manifest_ver {
-          return Err(CompactErr::InvalidInput(
-            "published_manifest_ver must advance beyond base_manifest_ver".into(),
-          ));
+          validate_manifest_publish_fence(ManifestPublishFenceReq {
+            cur_manifest_ver,
+            min_wm_ver,
+            job_manifest_ver: job.manifest_ver,
+            base_manifest_ver: proof.base_manifest_ver,
+            published_manifest_ver: proof.published_manifest_ver,
+            version_claimed,
+          })?;
         }
         if job.state != CompactionJobState::Compacted {
           return Err(CompactErr::InvalidInput(
@@ -509,10 +497,6 @@ impl CompactScheduler for MockCompactScheduler {
       Outcome::Replay(job) => Ok(job),
       Outcome::Committed(committed) => {
         state.running_set.remove(&committed.id);
-        state.committed_base_ver_set.insert(committed.manifest_ver);
-        if let Some(pub_ver) = committed.published_manifest_ver {
-          state.committed_pub_ver_set.insert(pub_ver);
-        }
         if override_ver.is_none() {
           state.manifest_fence.manifest_ver = cur_manifest_ver.max(proof.published_manifest_ver);
         }

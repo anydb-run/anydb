@@ -19,7 +19,7 @@ use super::LsmKvStore;
 use crate::{
   participant::{IntentRecord, TxnDecision, TxnStatus},
   participant_resolve::{
-    participant_abort_with_gate, participant_status, participant_unlock_with_gate,
+    UnlockGateReq, participant_abort_with_gate, participant_status, participant_unlock_with_gate,
   },
 };
 
@@ -130,45 +130,7 @@ impl KeyGateMgr {
   }
 }
 
-thread_local! {
-  // Transitional fallback only for legacy un-gated free functions called by external crates
-  // until `ShardKvStore` (`kv/rpc`) passes its own `KeyGateMgr` in Stage C.
-  static LEGACY_GATE_MGR: KeyGateMgr = KeyGateMgr::new();
-}
-
-pub(crate) async fn acquire_txn_gate(
-  gate: Option<&KeyGateMgr>,
-  shard_id: u64,
-  txn_id: u64,
-  start_ts: HlcTs,
-) -> GatePermit {
-  match gate {
-    Some(g) => g.acquire_txn_gate(shard_id, txn_id, start_ts).await,
-    None => {
-      let g = LEGACY_GATE_MGR.with(KeyGateMgr::clone);
-      g.acquire_txn_gate(shard_id, txn_id, start_ts).await
-    }
-  }
-}
-
-pub(crate) async fn acquire_key_gate_li_in(
-  gate: Option<&KeyGateMgr>,
-  shard_id: u64,
-  sorted_key_li: &[Vec<u8>],
-) -> Vec<GatePermit> {
-  match gate {
-    Some(g) => g.acquire_key_gate_li(shard_id, sorted_key_li).await,
-    None => {
-      let g = LEGACY_GATE_MGR.with(KeyGateMgr::clone);
-      g.acquire_key_gate_li(shard_id, sorted_key_li).await
-    }
-  }
-}
-
-/// Acquires per-core exclusive `(shard_id, key)` serialization gates in sorted key order.
-pub async fn acquire_key_gate_li(shard_id: u64, sorted_key_li: &[Vec<u8>]) -> Vec<GatePermit> {
-  acquire_key_gate_li_in(None, shard_id, sorted_key_li).await
-}
+// Un-gated legacy gate wrappers removed; every store and participant caller owns an explicit `KeyGateMgr`.
 
 /// Polls a batch of `!Send` local futures concurrently to completion without requiring `'static`.
 pub async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
@@ -210,12 +172,16 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     intent: &IntentRecord,
     decision: TxnDecision,
   ) -> KvResult<()> {
+    let keys = [key.to_vec()];
     participant_unlock_with_gate(
       &self.shared.shard_li[shard_idx],
-      intent.txn_id,
-      intent.start_ts,
-      &[key.to_vec()],
-      Some(decision),
+      &self.shared.clock,
+      UnlockGateReq {
+        txn_id: intent.txn_id,
+        start_ts: intent.start_ts,
+        key_li: &keys,
+        decision_hint: Some(decision),
+      },
       &self.shared.key_gates,
     )
     .await

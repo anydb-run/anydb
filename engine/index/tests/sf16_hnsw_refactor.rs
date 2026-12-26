@@ -304,13 +304,12 @@ fn sf16_sequential_node_keys_without_biject64_and_fixed_le_state() -> TestResult
       "vector keys must stay in sequential node_id order"
     );
 
-    // State row must be fixed 30-byte version 4 in little-endian.
+    // State row must be fixed 29-byte layout in little-endian without legacy version byte.
     let state_raw = kv
       .get(&spec.state_key()?, None, None)
       .await?
       .ok_or("missing state row")?;
-    assert_eq!(state_raw.first(), Some(&4), "state row must be version 4");
-    assert_eq!(state_raw.len(), 30, "state row must be fixed 30 bytes");
+    assert_eq!(state_raw.len(), 29, "state row must be fixed 29 bytes");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

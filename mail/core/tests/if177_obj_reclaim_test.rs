@@ -10,9 +10,10 @@ use core::{
 use std::rc::Rc;
 
 use anydb_mail_core::{
-  AttachmentInput, CreateAccountReq, Error, InboundMessageInput, MailEmailBinding, MailPlane,
-  OUTBOX_DELIVERED, ObjBlobRef, OutboundMessageInput, ReclaimReport, attachment_object_key,
-  blob_ref, placement_for_size, raw_object_key,
+  AttachmentInput, CreateAccountReq, Error, InboundMessageInput, MAIL_EVENT_PAYLOAD_MAGIC,
+  MAIL_EVENT_PAYLOAD_VERSION, MailAllocCategory, MailAllocRow, MailAllocRowKey, MailEmailBinding,
+  MailEventPayload, MailPlane, OUTBOX_DELIVERED, ObjBlobRef, OutboundMessageInput, Placement,
+  ReclaimReport, attachment_object_key, blob_ref, placement_for_size, raw_object_key,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -21,9 +22,9 @@ use anydb_spi_kv::{KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
-use anydb_spi_rel::{PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes};
+use anydb_spi_rel::{PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, StaticTable};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, EngineId, Epoch, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, Epoch, SchemaId, SqlType, TenantId};
 use anydb_spi_worker::{EmailBinding, EmailBlobRef};
 use anydb_store::KvRelEngine;
 
@@ -119,17 +120,6 @@ impl ObjStore for FaultObjStore {
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
-}
-
-#[derive(Debug, Clone, icode::Encode, icode::Decode)]
-struct MailEventPayloadMirror {
-  message_id: u64,
-  outbox_id: u64,
-  account_id: u64,
-  raw_blob_ref: ObjBlobRef,
-  total_size_byte: u64,
-  trace_id: u64,
-  hop_depth: u8,
 }
 
 async fn count_tenant_objects(obj: &MemObjStore, tenant_id: TenantId) -> usize {

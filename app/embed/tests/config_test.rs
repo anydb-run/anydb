@@ -1,6 +1,6 @@
 //! Configuration validation tests for `AnyDbConfig`.
 
-use anydb_runtime::AnyDbConfig;
+use anydb_runtime::{AnyDbConfig, Error as RuntimeError};
 use hio_conn::TlsMode;
 
 #[test]
@@ -12,9 +12,10 @@ fn validation_rejects_inverted_window_and_zero_core() {
   .validate()
   .expect_err("zero worker_core_cnt must fail validation");
   assert!(
-    err
-      .to_string()
-      .contains("worker_core_cnt must be at least one"),
+    matches!(
+      &err,
+      RuntimeError::Config(msg) if msg.contains("worker_core_cnt must be at least one")
+    ),
     "unexpected validation error: {err}"
   );
 
@@ -26,9 +27,10 @@ fn validation_rejects_inverted_window_and_zero_core() {
   .validate()
   .expect_err("inverted paging window must fail validation");
   assert!(
-    err
-      .to_string()
-      .contains("paging_min must not exceed paging_max"),
+    matches!(
+      &err,
+      RuntimeError::Config(msg) if msg.contains("paging_min must not exceed paging_max")
+    ),
     "unexpected validation error: {err}"
   );
 }
@@ -53,5 +55,11 @@ fn tls_mode_requires_a_certificate_pair() {
   }
   .validate()
   .expect_err("TLS without a certificate pair must be rejected");
-  assert!(err.to_string().contains("tls_cert"));
+  assert!(
+    matches!(
+      &err,
+      RuntimeError::Config(msg) if msg.contains("tls_cert and tls_key are required")
+    ),
+    "unexpected validation error: {err}"
+  );
 }

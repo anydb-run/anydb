@@ -1,33 +1,48 @@
 //! Catalog-to-volume identity binding (`vol_bind.bin`) and `VolBackend` mount resolution.
 
-use core::str::from_utf8;
+use core::{mem::size_of, str::from_utf8};
 use std::{
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult, VolKind, VolStore};
-use crc32c_simd::crc32c;
 use hio::fs::{
   metadata as hio_metadata, open_opt, read as hio_read, remove_file, rename as hio_rename, sync_dir,
 };
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{
-  catalog::{CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_MAN_FILE, CATALOG_WAL_FILE},
+  catalog::{
+    CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_MAN_FILE, CATALOG_WAL_FILE,
+    format::{decode_frame, encode_frame},
+  },
   cfg::{DiskCfg, probe_raw_or_dir},
   seg_io::{DEFAULT_SEG_BYTES, guard_and_format_superblock, map_vol_err, read_superblocks},
   seg_proto::{SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_OFFSETS, Superblock},
   store::{DiskObjStore, map_io},
-  vol::{DirSegVol, RawBlockVol, VolBackend, dir::DEFAULT_DIR_INIT_BYTES},
+  vol::{DirCacheMode, DirSegVol, RawBlockVol, VolBackend, dir::DEFAULT_DIR_INIT_BYTES},
 };
 
 const SEGMENTS_DIR: &str = "segments";
 const BLOCK_ALIGN_FALLBACK: u32 = 4096;
 const CATALOG_VOL_BIND_FILE: &str = "vol_bind.bin";
 const CATALOG_VOL_BIND_TMP_FILE: &str = "vol_bind.bin.tmp";
-const VOL_BIND_MAGIC: [u8; 8] = *b"ANYDBVB1";
-const VOL_BIND_VERSION: u32 = 2;
-const VOL_BIND_HEAD_LEN: usize = 8 + 4 + 1 + 3 + 16 + 16 + 4;
+const VOL_BIND_MAGIC: [u8; 4] = *b"CVOL";
+const VOL_BIND_VERSION: u16 = 3;
+const VOL_BIND_BODY_HEAD_LEN: usize = size_of::<VolBindWireHead>();
+
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+struct VolBindWireHead {
+  vol_kind: u8,
+  cluster_uuid: [u8; 16],
+  vol_uuid: [u8; 16],
+}
+
+const _: [(); 1] = [(); (size_of::<VolBindWireHead>() == 33) as usize];
 
 pub(crate) struct VolBinding {
   pub(crate) vol_kind: VolKind,
@@ -44,98 +59,49 @@ fn encode_vol_binding(bind: &VolBinding) -> ObjResult<Vec<u8>> {
       .as_bytes(),
     None => &[],
   };
-  let path_len = u32::try_from(path_bytes.len())
-    .map_err(|_| ObjErr::InvalidArg("raw volume path too long".into()))?;
-  let mut buf = Vec::with_capacity(VOL_BIND_HEAD_LEN + path_bytes.len() + 4);
-  buf.extend_from_slice(&VOL_BIND_MAGIC);
-  buf.extend_from_slice(&VOL_BIND_VERSION.to_le_bytes());
-  buf.push(bind.vol_kind.tag());
-  buf.extend_from_slice(&[0u8; 3]);
-  buf.extend_from_slice(&bind.cluster_uuid);
-  buf.extend_from_slice(&bind.vol_uuid);
-  buf.extend_from_slice(&path_len.to_le_bytes());
-  buf.extend_from_slice(path_bytes);
-  let crc = crc32c(&buf);
-  buf.extend_from_slice(&crc.to_le_bytes());
-  Ok(buf)
+  let head = VolBindWireHead {
+    vol_kind: bind.vol_kind.tag(),
+    cluster_uuid: bind.cluster_uuid,
+    vol_uuid: bind.vol_uuid,
+  };
+  let mut payload = Vec::with_capacity(VOL_BIND_BODY_HEAD_LEN + path_bytes.len());
+  payload.extend_from_slice(head.as_bytes());
+  payload.extend_from_slice(path_bytes);
+  encode_frame(VOL_BIND_MAGIC, VOL_BIND_VERSION, &payload)
 }
 
 fn decode_vol_binding(raw: &[u8]) -> ObjResult<VolBinding> {
-  if raw.len() < VOL_BIND_HEAD_LEN + 4 {
+  let payload = decode_frame(raw, VOL_BIND_MAGIC, VOL_BIND_VERSION)?;
+  if payload.len() < VOL_BIND_BODY_HEAD_LEN {
     return Err(ObjErr::Corrupt {
-      expected: (VOL_BIND_HEAD_LEN + 4) as u32,
-      actual: raw.len() as u32,
+      expected: VOL_BIND_BODY_HEAD_LEN as u32,
+      actual: payload.len().min(u32::MAX as usize) as u32,
     });
   }
-  if raw[..8] != VOL_BIND_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from_le_bytes([
-        VOL_BIND_MAGIC[0],
-        VOL_BIND_MAGIC[1],
-        VOL_BIND_MAGIC[2],
-        VOL_BIND_MAGIC[3],
-      ]),
-      actual: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-    });
-  }
-  let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-  if ver != VOL_BIND_VERSION {
-    return Err(ObjErr::Corrupt {
-      expected: VOL_BIND_VERSION,
-      actual: ver,
-    });
-  }
-  let payload_end = raw.len() - 4;
-  let want_crc = u32::from_le_bytes([
-    raw[payload_end],
-    raw[payload_end + 1],
-    raw[payload_end + 2],
-    raw[payload_end + 3],
-  ]);
-  let got_crc = crc32c(&raw[..payload_end]);
-  if got_crc != want_crc {
-    return Err(ObjErr::Corrupt {
-      expected: want_crc,
-      actual: got_crc,
-    });
-  }
-  let vol_kind = VolKind::from_tag(raw[12]).ok_or(ObjErr::Corrupt {
-    expected: 1,
-    actual: u32::from(raw[12]),
+  let head = VolBindWireHead::ref_from_bytes(&payload[..VOL_BIND_BODY_HEAD_LEN]).map_err(|_| {
+    ObjErr::Corrupt {
+      expected: VOL_BIND_BODY_HEAD_LEN as u32,
+      actual: payload.len().min(u32::MAX as usize) as u32,
+    }
   })?;
-  let mut cluster_uuid = [0u8; 16];
-  cluster_uuid.copy_from_slice(&raw[16..32]);
-  let mut vol_uuid = [0u8; 16];
-  vol_uuid.copy_from_slice(&raw[32..48]);
-  let path_len = u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]) as usize;
-  let expected_total = VOL_BIND_HEAD_LEN
-    .checked_add(path_len)
-    .and_then(|v| v.checked_add(4))
-    .ok_or(ObjErr::Corrupt {
-      expected: u32::MAX,
-      actual: raw.len() as u32,
-    })?;
-  if raw.len() != expected_total {
-    return Err(ObjErr::Corrupt {
-      expected: expected_total as u32,
-      actual: raw.len() as u32,
-    });
-  }
-  let raw_path = if path_len == 0 {
+  let vol_kind = VolKind::from_tag(head.vol_kind).ok_or(ObjErr::Corrupt {
+    expected: 1,
+    actual: u32::from(head.vol_kind),
+  })?;
+  let path_bytes = &payload[VOL_BIND_BODY_HEAD_LEN..];
+  let raw_path = if path_bytes.is_empty() {
     None
   } else {
-    let s = from_utf8(&raw[VOL_BIND_HEAD_LEN..VOL_BIND_HEAD_LEN + path_len]).map_err(|_| {
-      ObjErr::Corrupt {
-        expected: 0,
-        actual: path_len as u32,
-      }
+    let s = from_utf8(path_bytes).map_err(|_| ObjErr::Corrupt {
+      expected: 0,
+      actual: path_bytes.len().min(u32::MAX as usize) as u32,
     })?;
     Some(PathBuf::from(s))
   };
   Ok(VolBinding {
     vol_kind,
-    cluster_uuid,
-    vol_uuid,
+    cluster_uuid: head.cluster_uuid,
+    vol_uuid: head.vol_uuid,
     raw_path,
   })
 }
@@ -367,7 +333,10 @@ pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
           "bound volume superblock missing; refusing to format over existing catalog".into(),
         ));
       }
-      let cluster_uuid = expected_cluster_uuid.unwrap_or(fresh_cluster_uuid);
+      let cluster_uuid = match expected_cluster_uuid {
+        Some(uuid) => uuid,
+        None => fresh_cluster_uuid,
+      };
       let sb = guard_and_format_superblock(vol, cluster_uuid, fresh_vol_uuid, seg_bytes).await?;
       let new_bind = VolBinding {
         vol_kind: vol.vol_kind(),
@@ -399,8 +368,14 @@ impl DiskObjStore<VolBackend> {
     raw_dev: &Path,
     cluster_uuid: [u8; 16],
   ) -> ObjResult<Self> {
-    Self::open_with_raw_probe_cluster(cfg, Some(raw_dev), DEFAULT_SEG_BYTES, Some(cluster_uuid))
-      .await
+    Self::open_with_raw_probe_cluster(
+      cfg,
+      Some(raw_dev),
+      DEFAULT_SEG_BYTES,
+      Some(cluster_uuid),
+      DirCacheMode::DirectPreferred,
+    )
+    .await
   }
 
   /// Opens with an explicit optional raw-block path and segment stride.
@@ -409,7 +384,18 @@ impl DiskObjStore<VolBackend> {
     raw_dev: Option<&Path>,
     seg_bytes: u64,
   ) -> ObjResult<Self> {
-    Self::open_with_raw_probe_cluster(cfg, raw_dev, seg_bytes, None).await
+    Self::open_with_raw_probe_cluster(cfg, raw_dev, seg_bytes, None, DirCacheMode::DirectPreferred)
+      .await
+  }
+
+  /// Opens with an explicit directory segment page-cache policy (`DirCacheMode`).
+  pub async fn open_with_dir_cache_mode(
+    cfg: DiskCfg,
+    raw_dev: Option<&Path>,
+    seg_bytes: u64,
+    cache_mode: DirCacheMode,
+  ) -> ObjResult<Self> {
+    Self::open_with_raw_probe_cluster(cfg, raw_dev, seg_bytes, None, cache_mode).await
   }
 
   async fn open_with_raw_probe_cluster(
@@ -417,6 +403,7 @@ impl DiskObjStore<VolBackend> {
     raw_dev: Option<&Path>,
     seg_bytes: u64,
     expected_cluster_uuid: Option<[u8; 16]>,
+    dir_cache_mode: DirCacheMode,
   ) -> ObjResult<Self> {
     let seg_dir = cfg.root.join(SEGMENTS_DIR);
     let catalog_dir = cfg.root.join(CATALOG_DIR);
@@ -477,11 +464,12 @@ impl DiskObjStore<VolBackend> {
         } else {
           seg_bytes
         };
-        let dir_vol = DirSegVol::open(
+        let dir_vol = DirSegVol::open_with_cache_mode(
           &seg_dir,
           BLOCK_ALIGN_FALLBACK,
           probed_stride,
           DEFAULT_DIR_INIT_BYTES.max(SUPERBLOCK_GUARD_SIZE as u64 + probed_stride),
+          dir_cache_mode,
         )
         .await
         .map_err(map_vol_err)?;

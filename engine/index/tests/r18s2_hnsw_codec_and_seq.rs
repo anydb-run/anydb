@@ -10,7 +10,6 @@ use anydb_index::{
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_tuple::Error as TupleError;
 use hio::MockRuntime;
 use ihash::hash64;
 
@@ -28,7 +27,7 @@ fn decode_node_layers_rejects_non_canonical_varint_and_duplicate_delta() -> Test
   // Flags 0, 1 layer, offset 3, count 1, value 0 encoded redundantly as [0x80, 0x00].
   let redundant_varint = [0_u8, 1, 3, 0, 1, 0x80, 0x00];
   let err = decode_node_layers(&redundant_varint).expect_err("redundant varint must fail");
-  assert!(matches!(err, Error::Tuple(TupleError::VarInt)));
+  assert!(matches!(err, Error::CorruptEntry("hnsw row varint")));
 
   // Flags 0, 1 layer, offset 3, count 2, first node 5, second delta 0 (duplicate neighbor).
   let duplicate_neighbor = [0_u8, 1, 3, 0, 2, 5, 0];
@@ -68,7 +67,7 @@ fn node_of_rejects_trailing_bytes_on_delta_key() -> TestResult {
 }
 
 #[test]
-fn config_rejects_legacy_version_3() -> TestResult {
+fn config_rejects_legacy_versions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
@@ -77,22 +76,19 @@ fn config_rejects_legacy_version_3() -> TestResult {
     let budget = TimeoutBudget::empty();
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 8)?;
 
-    // Legacy 19-byte version-3 config row with quant tag at byte 2.
-    let mut legacy = Vec::with_capacity(19);
-    legacy.push(3);
-    legacy.push(0);
-    legacy.push(2);
-    for value in [16_u32, 64, 12, 2] {
-      legacy.extend_from_slice(&value.to_le_bytes());
-    }
-    let meta_key = spec.meta_key()?;
-    commit_mutation_li(&kv, vec![CatalogMutation::put(&meta_key, &legacy)], budget).await?;
+    // Legacy 19-byte version-3 and 18-byte version-4 config rows must both fail.
+    for len in [19_usize, 18] {
+      let mut legacy = vec![0_u8; len];
+      legacy[0] = if len == 19 { 3 } else { 4 };
+      let meta_key = spec.meta_key()?;
+      commit_mutation_li(&kv, vec![CatalogMutation::put(&meta_key, &legacy)], budget).await?;
 
-    let err = index
-      .put_node(1, &[1.0, 2.0], &[], budget)
-      .await
-      .expect_err("legacy v3 config must fail");
-    assert!(matches!(err, Error::CorruptEntry(_)));
+      let err = index
+        .put_node(1, &[1.0, 2.0], &[], budget)
+        .await
+        .expect_err("legacy config row must fail");
+      assert!(matches!(err, Error::CorruptEntry(_)));
+    }
     Ok::<(), Error>(())
   })?;
   Ok(())

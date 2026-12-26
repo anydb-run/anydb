@@ -7,7 +7,7 @@ use super::{CHECKSUM_HEADER, CHECKSUM_TRAILER_LEN, RowKeyAad, RowV2ChecksumTrail
 use crate::error::{Error, Result};
 
 /// Computes IEEE CRC32 over every byte of `frame` outside `frame[crc_pos..crc_pos + 4]`
-/// together with `aad` (`api_v2_prefix | row_key | row_key_len_u32_le`).
+/// together with `aad` (`prefix_bytes | row_key | row_key_len_u32_le`).
 ///
 /// Writers and readers share this helper so the authenticated byte spans and
 /// bound row identity can never drift apart. The nine-byte trailer format stays
@@ -22,7 +22,7 @@ pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize, aad: RowKeyAad<'_>) -> R
   let mut hasher = Crc32::new();
   hasher.update(head);
   hasher.update(tail);
-  hasher.update(&aad.keyspace_id.api_v2_prefix());
+  hasher.update(&aad.keyspace_id.prefix_bytes());
   hasher.update(aad.row_key);
   hasher.update(&key_len.to_le_bytes());
   Ok(hasher.finalize())

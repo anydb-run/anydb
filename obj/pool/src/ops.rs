@@ -7,9 +7,13 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 
 use crate::{
-  catalog::{EntryKind, OBJ_ENTRY_PREFIX, PersistedObjEntry, obj_entry_key},
+  catalog::{
+    EntryKind, OBJ_ENTRY_PREFIX, OBJ_LIST_CURSOR_SEP, OBJ_LIST_PREFIX, PersistedObjEntry,
+    obj_entry_key, obj_list_key, parse_obj_list_key,
+  },
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  gc::GcIntentReq,
   hedged::join_all_concurrent,
   io::loc_to_meta,
   stats::EntryMetrics,
@@ -19,8 +23,9 @@ use crate::{
 const LIST_META_BATCH: usize = 32;
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
-  /// Deletes `key` (optionally guarded by exact `expected_version`), removing `sys/pool/obj/` so
-  /// prefix listings never pay tombstone scan or `meta.get` amplification.
+  /// Deletes `key` (optionally guarded by exact `expected_version`), removing `sys/pool/obj/`
+  /// and `sys/pool/list/` catalog entries while queueing obsolete EC shards under `sys/pool/gc/`
+  /// for deferred reclamation by [`PoolCluster::run_gc_pass`].
   pub async fn delete_ec_if_version(
     &self,
     key: &ObjKey,
@@ -86,7 +91,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             let mut st = self.state.borrow_mut();
             st.record_entry_delete(EntryMetrics::from_entry(&existing));
           }
+          let chunk_cnt = u32::try_from(existing.chunks.len())
+            .map_err(|_| PoolErr::Obj(ObjErr::InvalidArg("chunk count overflow".into())))?;
+          if chunk_cnt > 0 {
+            self
+              .enqueue_gc_intent(GcIntentReq {
+                pool_id: existing.loc.pool_id,
+                set_id: existing.loc.set_id,
+                version: existing.loc.version,
+                chunk_cnt,
+                key,
+                defer_grace: true,
+              })
+              .await?;
+          }
           let _ = meta.delete_if_version(&ekey, tomb_meta.version).await?;
+          let _ = meta.delete(&obj_list_key(key, &existing.loc)?).await;
           drop(_key_guard);
           self.flush_aux_if_dirty().await?;
           return Ok(true);
@@ -141,6 +161,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.
+  ///
+  /// Uses compact `sys/pool/list/` summary keys so a single `meta.list_page` call suffices
+  /// with zero per-key `meta.get` round-trips, falling back to `sys/pool/obj/` only when
+  /// no summary entries exist yet or an individual summary key requires `meta.get` repair.
   pub async fn list_page_ec(&self, req: &ListPageReq) -> PoolResult<ListPage> {
     if req.limit == 0 {
       return Ok(ListPage {
@@ -150,6 +174,97 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       });
     }
     let meta = self.state.borrow().meta_store.clone();
+    let list_prefix: Box<str> = format!("{OBJ_LIST_PREFIX}{}", req.prefix).into();
+    let mut cursor = req.start_after.as_ref().map(|c| {
+      ListCursor::new(format!(
+        "{OBJ_LIST_PREFIX}{}{OBJ_LIST_CURSOR_SEP}",
+        c.as_str()
+      ))
+    });
+    let want = req.limit.saturating_add(1);
+    let fetch_limit = want.min(256);
+    let mut item_li: Vec<ObjMeta> = Vec::with_capacity(fetch_limit);
+    let mut saw_any_summary = false;
+
+    while item_li.len() < want {
+      let page = meta
+        .list_page(&ListPageReq {
+          prefix: list_prefix.clone(),
+          start_after: cursor,
+          limit: fetch_limit,
+        })
+        .await?;
+      for meta_item in page.item_li {
+        let Some((logical, maybe_summary)) = parse_obj_list_key(meta_item.key.as_str()) else {
+          continue;
+        };
+        saw_any_summary = true;
+        let key = ObjKey::parse(logical)?;
+        let item_meta = match maybe_summary {
+          Some(summary) => ObjMeta {
+            key,
+            size_byte: summary.orig_len,
+            etag: summary.etag,
+            checksum: summary.checksum,
+            epoch: summary.epoch,
+            version: summary.version,
+            codec: summary.codec,
+            high_entropy_hint: summary.high_entropy_hint,
+            stream_class: summary.stream_class,
+          },
+          None => match meta.get(&obj_entry_key(&key)?).await {
+            Ok(obj) => {
+              let entry = PersistedObjEntry::decode(&obj.data)?;
+              if entry.kind != EntryKind::Live {
+                continue;
+              }
+              loc_to_meta(key, entry.loc)
+            }
+            Err(ObjErr::NotFound) => continue,
+            Err(err) => return Err(err.into()),
+          },
+        };
+        if let Some(prev) = item_li.last_mut()
+          && prev.key == item_meta.key
+        {
+          if item_meta.version >= prev.version {
+            *prev = item_meta;
+          }
+          continue;
+        }
+        item_li.push(item_meta);
+        if item_li.len() == want {
+          break;
+        }
+      }
+      if !page.truncated {
+        break;
+      }
+      cursor = page.next_cursor;
+      if cursor.is_none() {
+        break;
+      }
+    }
+
+    if !saw_any_summary {
+      return self.list_page_from_obj_entries(&meta, req).await;
+    }
+
+    let truncated = item_li.len() > req.limit;
+    if truncated {
+      item_li.pop();
+    }
+    let next_cursor = truncated
+      .then(|| item_li.last().map(|m| ListCursor::new(m.key.as_str())))
+      .flatten();
+    Ok(ListPage {
+      item_li,
+      next_cursor,
+      truncated,
+    })
+  }
+
+  async fn list_page_from_obj_entries(&self, meta: &M, req: &ListPageReq) -> PoolResult<ListPage> {
     let meta_prefix: Box<str> = format!("{OBJ_ENTRY_PREFIX}{}", req.prefix).into();
     let mut cursor = req
       .start_after
@@ -168,10 +283,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         })
         .await?;
       for chunk in page.item_li.chunks(LIST_META_BATCH) {
-        let fetched = join_all_concurrent(chunk.iter().map(|meta_item| {
-          let meta_ref = &meta;
-          async move { (meta_item, meta_ref.get(&meta_item.key).await) }
-        }))
+        let fetched = join_all_concurrent(
+          chunk
+            .iter()
+            .map(|meta_item| async move { (meta_item, meta.get(&meta_item.key).await) }),
+        )
         .await;
         for (meta_item, res) in fetched {
           let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
@@ -187,17 +303,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             continue;
           }
           let key = ObjKey::parse(logical)?;
-          item_li.push(ObjMeta {
-            key,
-            size_byte: entry.loc.orig_len,
-            etag: entry.loc.etag,
-            checksum: entry.loc.checksum,
-            epoch: entry.loc.epoch,
-            version: entry.loc.version,
-            codec: entry.loc.codec,
-            high_entropy_hint: entry.loc.high_entropy_hint,
-            stream_class: entry.loc.stream_class,
-          });
+          item_li.push(loc_to_meta(key, entry.loc));
           if item_li.len() == want {
             break;
           }

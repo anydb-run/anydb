@@ -3,8 +3,9 @@
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  codec::{Crc32cHasher, checked_u32, read_u16_le, read_u32_le, read_u64_le},
+  codec::{Crc32cHasher, checked_u32, read_u16_le, read_u32_le},
   error::{FormatErr, FormatResult},
+  paths::shard_sst_key,
   sst::FORMAT_VER,
 };
 
@@ -22,6 +23,8 @@ pub const DEFAULT_MAX_MANIFEST_SSTS: usize = 1_048_576;
 pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum key byte length inside [`SstMeta`].
 pub const DEFAULT_MAX_MANIFEST_KEY_BYTES: usize = 64 * 1024;
+/// Maximum bounded read-view checkpoints retained in one [`Manifest`].
+pub const DEFAULT_MAX_MANIFEST_CHECKPOINTS: usize = 64;
 
 /// Bounds enforced when encoding or decoding a [`Manifest`] or [`VersionEdit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,25 +63,26 @@ pub struct SstMeta {
   /// Number of entries inside this SST.
   pub entry_cnt: u64,
   /// Minimum MVCC/commit timestamp observed in this SST (`0` if unset).
+  #[icode(default)]
   pub min_ts: u64,
   /// Maximum MVCC/commit timestamp observed in this SST (`0` if unset).
+  #[icode(default)]
   pub max_ts: u64,
   /// Lowest sequence number contained in this SST (`0` if unset).
+  #[icode(default)]
   pub smallest_seq: u64,
   /// Highest sequence number contained in this SST (`0` if unset).
+  #[icode(default)]
   pub largest_seq: u64,
   /// Number of delete tombstones contained in this SST.
+  #[icode(default)]
   pub tombstone_cnt: u64,
-  /// Number of range deletion tombstones contained in this SST.
-  pub range_del_cnt: u64,
   /// Bitflags recording SST properties (`0` default).
+  #[icode(default)]
   pub flags: u32,
   /// Optional virtual SST backing `(backing_shard_id, backing_sst_id)` for zero-copy split/clone.
+  #[icode(default)]
   pub backing: Option<(u64, u64)>,
-  /// Storage pool identifier (`0` default; reserved for multi-pool tiering).
-  pub pool_id: u32,
-  /// Origin shard identifier (`0` default; reserved for cross-shard/clone provenance).
-  pub origin_shard: u32,
 }
 
 impl SstMeta {
@@ -103,11 +107,8 @@ impl SstMeta {
       smallest_seq: 0,
       largest_seq: 0,
       tombstone_cnt: 0,
-      range_del_cnt: 0,
       flags: 0,
       backing: None,
-      pool_id: 0,
-      origin_shard: 0,
     }
   }
 
@@ -115,8 +116,22 @@ impl SstMeta {
   #[inline]
   pub fn sst_obj_key(&self, shard_id: u64) -> String {
     let (target_shard, target_id) = self.backing.unwrap_or((shard_id, self.sst_id));
-    format!("shard/{target_shard}/sst/{target_id:020}")
+    shard_sst_key(target_shard, target_id)
   }
+}
+
+/// Bounded read-view checkpoint pinning historical SST references inside a [`Manifest`].
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct ManifestCheckpoint {
+  /// Monotonic checkpoint identifier within the shard.
+  pub id: u64,
+  /// Manifest `edit_seq` captured when this checkpoint was created.
+  pub manifest_seq: u64,
+  /// Wall-clock expiration timestamp in milliseconds (`now_wall_ms >= expire_wall_ms` expires).
+  pub expire_wall_ms: u64,
+  /// SST identifiers pinned by this checkpoint across compaction replacements.
+  #[icode(default)]
+  pub sst_id_li: Vec<u64>,
 }
 
 /// Authoritative shard LSM manifest state (persisted as checkpoint + incremental [`VersionEdit`] log).
@@ -135,7 +150,34 @@ pub struct Manifest {
   /// Lowest sequence protected from GC (e.g. active snapshot / compaction pin).
   pub low_watermark_seq: u64,
   /// Active SST tables sorted by level / flush order.
+  #[icode(default)]
   pub sst_li: Vec<SstMeta>,
+  /// Bounded read-view checkpoints protecting snapshot SSTs from premature GC.
+  #[icode(default)]
+  pub checkpoints: Vec<ManifestCheckpoint>,
+}
+
+impl Manifest {
+  /// Yields every SST identifier pinned by unexpired checkpoints at `now_wall_ms`.
+  #[inline]
+  pub fn active_checkpoint_sst_ids(&self, now_wall_ms: u64) -> impl Iterator<Item = u64> + '_ {
+    self
+      .checkpoints
+      .iter()
+      .filter(move |cp| now_wall_ms < cp.expire_wall_ms)
+      .flat_map(|cp| cp.sst_id_li.iter().copied())
+  }
+
+  /// Returns the minimum `manifest_seq` protected by unexpired checkpoints at `now_wall_ms`.
+  #[inline]
+  pub fn min_active_checkpoint_manifest_seq(&self, now_wall_ms: u64) -> Option<u64> {
+    self
+      .checkpoints
+      .iter()
+      .filter(|cp| now_wall_ms < cp.expire_wall_ms)
+      .map(|cp| cp.manifest_seq)
+      .min()
+  }
 }
 
 /// Immutable incremental Manifest delta written per flush, compaction, or watermark advance.
@@ -154,9 +196,17 @@ pub struct VersionEdit {
   /// Monotonic `low_watermark_seq` after applying this edit.
   pub low_watermark_seq: u64,
   /// Newly published SST entries added by this edit.
+  #[icode(default)]
   pub add_sst_li: Vec<SstMeta>,
   /// Obsolete SST identifiers removed by this edit.
+  #[icode(default)]
   pub del_sst_id_li: Vec<u64>,
+  /// Read-view checkpoints added or refreshed by this edit.
+  #[icode(default)]
+  pub add_checkpoints: Vec<ManifestCheckpoint>,
+  /// Read-view checkpoint identifiers released or expired by this edit.
+  #[icode(default)]
+  pub del_checkpoint_id_li: Vec<u64>,
 }
 
 fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usize> {
@@ -291,10 +341,47 @@ fn unframe_payload(
   Ok(payload)
 }
 
+fn decode_framed_icode<T: icode::DecodeOwned>(
+  raw: &[u8],
+  expected_magic: [u8; 4],
+  limits: ManifestLimits,
+) -> FormatResult<T> {
+  let payload = unframe_payload(raw, expected_magic, limits)?;
+  icode::decode_with_limit(payload, limits.max_total_bytes).map_err(|e| match e {
+    icode::Error::Len => FormatErr::PayloadTooLarge {
+      len: limits.max_total_bytes.saturating_add(1),
+      limit: limits.max_total_bytes,
+    },
+    other => FormatErr::Codec(format!("{other:?}").into()),
+  })
+}
+
+fn validate_checkpoints(
+  checkpoints: &[ManifestCheckpoint],
+  limits: ManifestLimits,
+) -> FormatResult<()> {
+  if checkpoints.len() > DEFAULT_MAX_MANIFEST_CHECKPOINTS {
+    return Err(FormatErr::PayloadTooLarge {
+      len: checkpoints.len(),
+      limit: DEFAULT_MAX_MANIFEST_CHECKPOINTS,
+    });
+  }
+  for cp in checkpoints {
+    if cp.sst_id_li.len() > limits.max_sst_cnt {
+      return Err(FormatErr::PayloadTooLarge {
+        len: cp.sst_id_li.len(),
+        limit: limits.max_sst_cnt,
+      });
+    }
+  }
+  Ok(())
+}
+
 /// Encodes a full [`Manifest`] checkpoint with checked `u32` bounds and default [`ManifestLimits`].
 pub fn try_encode_manifest(manifest: &Manifest) -> FormatResult<Vec<u8>> {
   let limits = ManifestLimits::default();
   validate_sst_li(&manifest.sst_li, limits)?;
+  validate_checkpoints(&manifest.checkpoints, limits)?;
   let payload = icode::encode(manifest);
   frame_payload(MANIFEST_MAGIC, &payload, limits)
 }
@@ -311,10 +398,9 @@ pub fn decode_manifest(raw: &[u8]) -> FormatResult<Manifest> {
 
 /// Verifies magic, version, exact length, CRC32C, and expanded memory/column limits.
 pub fn decode_manifest_with_limits(raw: &[u8], limits: ManifestLimits) -> FormatResult<Manifest> {
-  let payload = unframe_payload(raw, MANIFEST_MAGIC, limits)?;
-  let manifest: Manifest =
-    icode::decode(payload).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
+  let manifest: Manifest = decode_framed_icode(raw, MANIFEST_MAGIC, limits)?;
   validate_sst_li(&manifest.sst_li, limits)?;
+  validate_checkpoints(&manifest.checkpoints, limits)?;
   let mut seen = HashSet::with_capacity(manifest.sst_li.len());
   for meta in &manifest.sst_li {
     if !seen.insert(meta.sst_id) {
@@ -326,198 +412,40 @@ pub fn decode_manifest_with_limits(raw: &[u8], limits: ManifestLimits) -> Format
   Ok(manifest)
 }
 
-const EDIT_TAG_SHARD_ID: u8 = 128;
-const EDIT_TAG_EDIT_SEQ: u8 = 129;
-const EDIT_TAG_EPOCH: u8 = 130;
-const EDIT_TAG_NEXT_SST_ID: u8 = 131;
-const EDIT_TAG_WAL_FLUSHED_SEQ: u8 = 132;
-const EDIT_TAG_LOW_WATERMARK_SEQ: u8 = 133;
-const EDIT_TAG_ADD_SST: u8 = 134;
-const EDIT_TAG_DEL_SST: u8 = 135;
-
-fn push_tlv(out: &mut Vec<u8>, tag: u8, val: &[u8]) -> FormatResult<()> {
-  let len = checked_u32(val.len())?;
-  out.push(tag);
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(val);
-  Ok(())
-}
-
-/// Encodes an incremental [`VersionEdit`] as tagged TLV records (`tag >= 128` incompatible) with CRC32C framing.
+/// Encodes an incremental [`VersionEdit`] as `[magic: 4][ver: 2][len: 4][crc32c: 4][icode payload]`.
 pub fn encode_version_edit(edit: &VersionEdit) -> FormatResult<Vec<u8>> {
   let limits = ManifestLimits::default();
   validate_sst_li(&edit.add_sst_li, limits)?;
-  let mut payload = Vec::with_capacity(128 + edit.add_sst_li.len() * 64);
-  push_tlv(
-    &mut payload,
-    EDIT_TAG_SHARD_ID,
-    &edit.shard_id.to_le_bytes(),
-  )?;
-  push_tlv(
-    &mut payload,
-    EDIT_TAG_EDIT_SEQ,
-    &edit.edit_seq.to_le_bytes(),
-  )?;
-  push_tlv(&mut payload, EDIT_TAG_EPOCH, &edit.epoch.to_le_bytes())?;
-  push_tlv(
-    &mut payload,
-    EDIT_TAG_NEXT_SST_ID,
-    &edit.next_sst_id.to_le_bytes(),
-  )?;
-  push_tlv(
-    &mut payload,
-    EDIT_TAG_WAL_FLUSHED_SEQ,
-    &edit.wal_flushed_seq.to_le_bytes(),
-  )?;
-  push_tlv(
-    &mut payload,
-    EDIT_TAG_LOW_WATERMARK_SEQ,
-    &edit.low_watermark_seq.to_le_bytes(),
-  )?;
-  for meta in &edit.add_sst_li {
-    let encoded = icode::encode(meta);
-    push_tlv(&mut payload, EDIT_TAG_ADD_SST, &encoded)?;
+  validate_checkpoints(&edit.add_checkpoints, limits)?;
+  if edit.del_sst_id_li.len() > limits.max_sst_cnt {
+    return Err(FormatErr::PayloadTooLarge {
+      len: edit.del_sst_id_li.len(),
+      limit: limits.max_sst_cnt,
+    });
   }
-  for del_id in &edit.del_sst_id_li {
-    push_tlv(&mut payload, EDIT_TAG_DEL_SST, &del_id.to_le_bytes())?;
-  }
+  let payload = icode::encode(edit);
   frame_payload(VERSION_EDIT_MAGIC, &payload, limits)
 }
 
-/// Verifies CRC32C and decodes an incremental [`VersionEdit`] with default bounds.
+/// Verifies magic, version, length, and CRC32C and decodes a [`VersionEdit`] with default bounds.
 pub fn decode_version_edit(raw: &[u8]) -> FormatResult<VersionEdit> {
   decode_version_edit_with_limits(raw, ManifestLimits::default())
 }
 
-/// Verifies CRC32C and decodes a TLV [`VersionEdit`], rejecting unknown `tag >= 128` and skipping unknown `tag < 128`.
+/// Verifies magic, version, exact length, CRC32C, and memory/column limits for [`VersionEdit`].
 pub fn decode_version_edit_with_limits(
   raw: &[u8],
   limits: ManifestLimits,
 ) -> FormatResult<VersionEdit> {
-  let payload = unframe_payload(raw, VERSION_EDIT_MAGIC, limits)?;
-  let mut edit = VersionEdit {
-    shard_id: 0,
-    edit_seq: 0,
-    epoch: 0,
-    next_sst_id: 0,
-    wal_flushed_seq: 0,
-    low_watermark_seq: 0,
-    add_sst_li: Vec::new(),
-    del_sst_id_li: Vec::new(),
-  };
-  let mut seen_singletons = 0_u8;
-  let mut pos = 0_usize;
-
-  let mut claim_singleton = |bit: u8, name: &str| -> FormatResult<()> {
-    let mask = 1_u8 << bit;
-    if seen_singletons & mask != 0 {
-      return Err(FormatErr::InvalidBlock(
-        format!("duplicate singleton {name} TLV in version edit").into(),
-      ));
-    }
-    seen_singletons |= mask;
-    Ok(())
-  };
-
-  while pos < payload.len() {
-    let tag = *payload.get(pos).ok_or(FormatErr::Truncated)?;
-    let len = read_u32_le(payload, pos + 1)? as usize;
-    let val_start = pos + 5;
-    let val_end = val_start.checked_add(len).ok_or(FormatErr::Truncated)?;
-    let val = payload
-      .get(val_start..val_end)
-      .ok_or(FormatErr::Truncated)?;
-    pos = val_end;
-
-    match tag {
-      EDIT_TAG_SHARD_ID => {
-        claim_singleton(0, "shard_id")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from("invalid shard_id TLV")));
-        }
-        edit.shard_id = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_EDIT_SEQ => {
-        claim_singleton(1, "edit_seq")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from("invalid edit_seq TLV")));
-        }
-        edit.edit_seq = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_EPOCH => {
-        claim_singleton(2, "epoch")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from("invalid epoch TLV")));
-        }
-        edit.epoch = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_NEXT_SST_ID => {
-        claim_singleton(3, "next_sst_id")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "invalid next_sst_id TLV",
-          )));
-        }
-        edit.next_sst_id = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_WAL_FLUSHED_SEQ => {
-        claim_singleton(4, "wal_flushed_seq")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "invalid wal_flushed_seq TLV",
-          )));
-        }
-        edit.wal_flushed_seq = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_LOW_WATERMARK_SEQ => {
-        claim_singleton(5, "low_watermark_seq")?;
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from(
-            "invalid low_watermark_seq TLV",
-          )));
-        }
-        edit.low_watermark_seq = read_u64_le(val, 0)?;
-      }
-      EDIT_TAG_ADD_SST => {
-        if edit.add_sst_li.len() >= limits.max_sst_cnt {
-          return Err(FormatErr::PayloadTooLarge {
-            len: edit.add_sst_li.len() + 1,
-            limit: limits.max_sst_cnt,
-          });
-        }
-        let meta: SstMeta =
-          icode::decode(val).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
-        edit.add_sst_li.push(meta);
-      }
-      EDIT_TAG_DEL_SST => {
-        if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from("invalid del_sst TLV")));
-        }
-        if edit.del_sst_id_li.len() >= limits.max_sst_cnt {
-          return Err(FormatErr::PayloadTooLarge {
-            len: edit.del_sst_id_li.len() + 1,
-            limit: limits.max_sst_cnt,
-          });
-        }
-        edit.del_sst_id_li.push(read_u64_le(val, 0)?);
-      }
-      other if other >= 128 => {
-        return Err(FormatErr::InvalidBlock(
-          format!("unknown incompatible version edit TLV tag {other}").into(),
-        ));
-      }
-      _ => {
-        // Optional compatible extension (`tag < 128`): safely skipped by older readers.
-      }
-    }
-  }
-
-  if seen_singletons & 0b11 != 0b11 {
-    return Err(FormatErr::InvalidBlock(Box::from(
-      "version edit missing required shard_id or edit_seq TLV",
-    )));
-  }
+  let edit: VersionEdit = decode_framed_icode(raw, VERSION_EDIT_MAGIC, limits)?;
   validate_sst_li(&edit.add_sst_li, limits)?;
+  validate_checkpoints(&edit.add_checkpoints, limits)?;
+  if edit.del_sst_id_li.len() > limits.max_sst_cnt {
+    return Err(FormatErr::PayloadTooLarge {
+      len: edit.del_sst_id_li.len(),
+      limit: limits.max_sst_cnt,
+    });
+  }
   Ok(edit)
 }
 
@@ -587,7 +515,32 @@ fn validate_edit_basics(
       limit: limits.max_sst_cnt,
     });
   }
+  validate_checkpoints(&edit.add_checkpoints, limits)?;
+  if !edit.add_checkpoints.is_empty() || !edit.del_checkpoint_id_li.is_empty() {
+    let mut after_cp = manifest.checkpoints.clone();
+    apply_checkpoint_delta(&mut after_cp, edit);
+    if after_cp.len() > DEFAULT_MAX_MANIFEST_CHECKPOINTS {
+      return Err(FormatErr::PayloadTooLarge {
+        len: after_cp.len(),
+        limit: DEFAULT_MAX_MANIFEST_CHECKPOINTS,
+      });
+    }
+  }
   Ok((del_set, add_set))
+}
+
+/// Applies checkpoint additions and removals from `edit` onto `checkpoints` in place.
+pub fn apply_checkpoint_delta(checkpoints: &mut Vec<ManifestCheckpoint>, edit: &VersionEdit) {
+  if !edit.del_checkpoint_id_li.is_empty() {
+    checkpoints.retain(|cp| !edit.del_checkpoint_id_li.contains(&cp.id));
+  }
+  for cp in &edit.add_checkpoints {
+    if let Some(existing) = checkpoints.iter_mut().find(|c| c.id == cp.id) {
+      *existing = cp.clone();
+    } else {
+      checkpoints.push(cp.clone());
+    }
+  }
 }
 
 fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, max_added: u64) {
@@ -599,6 +552,7 @@ fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, max_added: u64)
     .max(max_added.saturating_add(1));
   manifest.wal_flushed_seq = manifest.wal_flushed_seq.max(edit.wal_flushed_seq);
   manifest.low_watermark_seq = manifest.low_watermark_seq.max(edit.low_watermark_seq);
+  apply_checkpoint_delta(&mut manifest.checkpoints, edit);
 }
 
 /// Applies one verified [`VersionEdit`] onto `manifest` using `O(|edit|)` allocations without

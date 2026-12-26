@@ -46,7 +46,7 @@ fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
   let mut hasher = Hasher::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
-  hasher.update(&aad.keyspace_id.api_v2_prefix());
+  hasher.update(&aad.keyspace_id.prefix_bytes());
   hasher.update(aad.row_key);
   hasher.update(&(aad.row_key.len() as u32).to_le_bytes());
   hasher.finalize()

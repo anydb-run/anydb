@@ -104,7 +104,7 @@ impl<B: KvStore> KvHnswIndex<B> {
           return Err(err);
         }
       };
-      if state.delta_empty || encoded != raw_state {
+      if state.delta_empty || encoded.as_slice() != raw_state {
         mutation_li
           .push(CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent));
       }
@@ -565,7 +565,7 @@ impl<B: KvStore> KvHnswIndex<B> {
           return Err(err);
         }
       };
-      if state.delta_empty || encoded != raw_state {
+      if state.delta_empty || encoded.as_slice() != raw_state {
         mutation_li
           .push(CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent));
       }

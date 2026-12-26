@@ -22,20 +22,6 @@ pub struct CoreStatReport {
   pub billing_request_cnt: u64,
   /// Usage slices flushed from this core.
   pub usage_flush_cnt: u64,
-  /// Latest TSO round-trip time in microseconds observed on this core.
-  pub tso_us: u64,
-  /// Latest CDC lag in milliseconds observed on this core.
-  pub cdc_lag_ms: u64,
-  /// Coprocessor paging splits observed on this core.
-  pub paging_split_cnt: u64,
-  /// Bucket-skip scans observed on this core.
-  pub skip_bucket_cnt: u64,
-  /// Lock resolutions observed on this core.
-  pub lock_resolve_cnt: u64,
-  /// Region retries observed on this core.
-  pub region_retry_cnt: u64,
-  /// Replication lag in milliseconds observed on this core.
-  pub replication_lag_ms: u64,
   /// Worker uptime in seconds.
   pub uptime_s: u64,
 }
@@ -64,13 +50,6 @@ impl CoreStatReport {
       idle_conn,
       billing_request_cnt: metrics.request_cnt(),
       usage_flush_cnt: metrics.usage_flush_cnt(),
-      tso_us: metrics.tso_us(),
-      cdc_lag_ms: metrics.cdc_lag_ms(),
-      paging_split_cnt: metrics.paging_split_cnt(),
-      skip_bucket_cnt: metrics.skip_bucket_cnt(),
-      lock_resolve_cnt: metrics.lock_resolve_cnt(),
-      region_retry_cnt: metrics.region_retry_cnt(),
-      replication_lag_ms: metrics.replication_lag_ms(),
       uptime_s: metrics.uptime_s(),
     }
   }
@@ -89,24 +68,10 @@ pub struct MetricsSnapshot {
   pub idle_conn: u64,
   /// Connections currently running a statement.
   pub active_conn: u64,
-  /// Mean TSO round trip in microseconds.
-  pub tso_us: u64,
-  /// CDC resolved-timestamp lag in milliseconds.
-  pub cdc_lag_ms: u64,
   /// Usage slices flushed to the Infra core.
   pub usage_flush_cnt: u64,
   /// Billed requests observed by the Infra core.
   pub billing_request_cnt: u64,
-  /// Coprocessor paging splits.
-  pub paging_split_cnt: u64,
-  /// Scans that fell back from region buckets to a range scan.
-  pub skip_bucket_cnt: u64,
-  /// Resolved lock transactions.
-  pub lock_resolve_cnt: u64,
-  /// Region retries after `NotLeader` or `EpochNotMatch`.
-  pub region_retry_cnt: u64,
-  /// Replication lag in milliseconds.
-  pub replication_lag_ms: u64,
   /// Creation-time org timeout template, if configured.
   pub default_org_timeout_ms: Option<u64>,
   /// Seconds since the process started.
@@ -120,13 +85,6 @@ impl MetricsSnapshot {
     self.idle_conn = metrics.idle_conn();
     self.billing_request_cnt = metrics.request_cnt();
     self.usage_flush_cnt = metrics.usage_flush_cnt();
-    self.tso_us = metrics.tso_us();
-    self.cdc_lag_ms = metrics.cdc_lag_ms();
-    self.paging_split_cnt = metrics.paging_split_cnt();
-    self.skip_bucket_cnt = metrics.skip_bucket_cnt();
-    self.lock_resolve_cnt = metrics.lock_resolve_cnt();
-    self.region_retry_cnt = metrics.region_retry_cnt();
-    self.replication_lag_ms = metrics.replication_lag_ms();
     self.uptime_s = metrics.uptime_s();
   }
 
@@ -152,13 +110,6 @@ impl MetricsSnapshot {
     let mut idle_conn = 0_u64;
     let mut billing_request_cnt = 0_u64;
     let mut usage_flush_cnt = 0_u64;
-    let mut paging_split_cnt = 0_u64;
-    let mut skip_bucket_cnt = 0_u64;
-    let mut lock_resolve_cnt = 0_u64;
-    let mut region_retry_cnt = 0_u64;
-    let mut tso_us = 0_u64;
-    let mut cdc_lag_ms = 0_u64;
-    let mut replication_lag_ms = 0_u64;
     let mut uptime_s = 0_u64;
     let mut ready = true;
     let mut reporting = false;
@@ -169,26 +120,12 @@ impl MetricsSnapshot {
       idle_conn = idle_conn.saturating_add(report.idle_conn);
       billing_request_cnt = billing_request_cnt.saturating_add(report.billing_request_cnt);
       usage_flush_cnt = usage_flush_cnt.saturating_add(report.usage_flush_cnt);
-      paging_split_cnt = paging_split_cnt.saturating_add(report.paging_split_cnt);
-      skip_bucket_cnt = skip_bucket_cnt.saturating_add(report.skip_bucket_cnt);
-      lock_resolve_cnt = lock_resolve_cnt.saturating_add(report.lock_resolve_cnt);
-      region_retry_cnt = region_retry_cnt.saturating_add(report.region_retry_cnt);
-      tso_us = tso_us.max(report.tso_us);
-      cdc_lag_ms = cdc_lag_ms.max(report.cdc_lag_ms);
-      replication_lag_ms = replication_lag_ms.max(report.replication_lag_ms);
       uptime_s = uptime_s.max(report.uptime_s);
     }
     self.active_conn = active_conn;
     self.idle_conn = idle_conn;
     self.billing_request_cnt = billing_request_cnt;
     self.usage_flush_cnt = usage_flush_cnt;
-    self.paging_split_cnt = paging_split_cnt;
-    self.skip_bucket_cnt = skip_bucket_cnt;
-    self.lock_resolve_cnt = lock_resolve_cnt;
-    self.region_retry_cnt = region_retry_cnt;
-    self.tso_us = tso_us;
-    self.cdc_lag_ms = cdc_lag_ms;
-    self.replication_lag_ms = replication_lag_ms;
     self.uptime_s = uptime_s;
     !reporting || ready
   }
@@ -216,10 +153,6 @@ impl MetricsSnapshot {
     out.push_str("# TYPE anydb_conn gauge\n");
     let _ = writeln!(out, "anydb_conn{{state=\"idle\"}} {}", self.idle_conn);
     let _ = writeln!(out, "anydb_conn{{state=\"active\"}} {}", self.active_conn);
-    out.push_str("# TYPE anydb_tso_rtt_us gauge\n");
-    let _ = writeln!(out, "anydb_tso_rtt_us {}", self.tso_us);
-    out.push_str("# TYPE anydb_cdc_lag_ms gauge\n");
-    let _ = writeln!(out, "anydb_cdc_lag_ms {}", self.cdc_lag_ms);
     out.push_str("# TYPE anydb_billing_flush_total counter\n");
     let _ = writeln!(out, "anydb_billing_flush_total {}", self.usage_flush_cnt);
     out.push_str("# TYPE anydb_billing_request_total counter\n");
@@ -228,16 +161,6 @@ impl MetricsSnapshot {
       "anydb_billing_request_total {}",
       self.billing_request_cnt
     );
-    out.push_str("# TYPE anydb_paging_split_total counter\n");
-    let _ = writeln!(out, "anydb_paging_split_total {}", self.paging_split_cnt);
-    out.push_str("# TYPE anydb_skip_bucket_total counter\n");
-    let _ = writeln!(out, "anydb_skip_bucket_total {}", self.skip_bucket_cnt);
-    out.push_str("# TYPE anydb_lock_resolve_total counter\n");
-    let _ = writeln!(out, "anydb_lock_resolve_total {}", self.lock_resolve_cnt);
-    out.push_str("# TYPE anydb_region_retry_total counter\n");
-    let _ = writeln!(out, "anydb_region_retry_total {}", self.region_retry_cnt);
-    out.push_str("# TYPE anydb_replication_lag_ms gauge\n");
-    let _ = writeln!(out, "anydb_replication_lag_ms {}", self.replication_lag_ms);
     if let Some(ms) = self.default_org_timeout_ms {
       out.push_str("# TYPE anydb_default_org_timeout_ms gauge\n");
       let _ = writeln!(out, "anydb_default_org_timeout_ms {ms}");

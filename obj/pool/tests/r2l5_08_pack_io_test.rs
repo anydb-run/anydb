@@ -6,8 +6,8 @@ use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, MIN_PACKED_ITEM_BYTES, PackAccumulator, PackIndexCache,
-  PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DriveSpec, ErasureSetCfg, MIN_PACKED_ITEM_BYTES, PackAccumulator, PoolCfg,
+  PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
@@ -261,11 +261,10 @@ async fn r2l5_08_compact_packed_volume_64_needles_bounded_concurrent() {
     "expected bounded concurrent needle reads in 2..=16, got max_in_flight={peak_per_drive_max}"
   );
 
-  let mut cache = PackIndexCache::new(8);
   for idx in 0..needle_cnt {
     let byte = ((idx * 37 + 11) % 251) as u8;
     let got = cluster
-      .get_ec_packed_needle_cached(&mut cache, &new_pack, 1000 + idx)
+      .get_ec_packed_needle(&new_pack, 1000 + idx)
       .await
       .unwrap();
     assert_eq!(got.len(), needle_len);

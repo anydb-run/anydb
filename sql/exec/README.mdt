@@ -4,12 +4,12 @@
 
 # anydb_exec
 
-Vectorized pull executor for PostgreSQL 19 on TiKV 9.
+Vectorized pull executor for PostgreSQL 19 on the unified KV storage interface.
 
-The crate turns a bound plan into a single-core pipeline: TiKV DAG and point
-lookups feed row batches, local operators handle joins, aggregation, windows,
-recursive CTEs, DML, `COPY` and spill, and every batch boundary observes
-cancellation and statement/transaction deadlines.
+The crate turns a bound plan into a single-core pipeline: storage scans and
+point lookups feed row batches, local operators handle joins, aggregation,
+windows, recursive CTEs, DML, `COPY` and spill, and every batch boundary
+observes cancellation and statement/transaction deadlines.
 
 ## Usage
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `DataChunk` keeps one typed lane per column: fixed-width scalars in a
   contiguous native array, text, `bytea` and `jsonb` in one byte buffer with a
   `u32` offset table, and a compact null bitmap per lane. A filter installs a
-  `SelVec` selection without copying column data, and `CoprBatch` projects
+  `SelVec` selection without copying column data, and `ProjectExec` projects
   straight into these lanes.
 - `InsertExec` supports `ON CONFLICT DO NOTHING / DO UPDATE / DO SELECT`,
   `RETURNING WITH (OLD, NEW)`, primary and secondary unique conflict probes,
@@ -67,9 +67,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   by more than one source row.
 - `IndexLookUpExec` streams ordered, deduplicated index pages into a bounded
   `batch_get`, ramps the page size and applies the residual selection.
-- `TableSampleExec` intersects each `LocalRegionCache` boundary with the table
-  range before stripping the keyspace prefix; `REGIONS()` reads one row per
-  region, `BERNOULLI` and `SYSTEM` sample rows or whole regions.
+- `TableSampleExec` samples the physical key ranges of each table store:
+  `BERNOULLI` keeps a row by hashing its key, `SYSTEM` hashes the start of a
+  whole range and skips a rejected range without scanning it, and `REGIONS()`
+  reads one row per range. A leaf injects ranges through
+  `TableSampleExec::with_range_li`; without them the whole store is one range,
+  so `SYSTEM` decides on the store as a whole instead of per row.
 - `AnalyzeExec` samples local table or index rows and publishes histograms, distinct estimates and frequent keys to `SYS_STATS`.
 - `CopyFromExec` parses text and CSV rows incrementally, including quoted
   multiline fields and doubled quotes, and uses pipelined flushes only for
@@ -83,8 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `Anti`.
 - `xor_filter` is never used for exact deduplication.
 - `PointGet` and `IndexLookUp` always apply the residual selection and keep
-  Mode A scope prefixes and pessimistic locks; every TiKV, KV and lock-wait
-  await is raced against cancellation and the deadline.
+  Mode A scope prefixes and pessimistic locks; every KV wait and lock wait
+  races against cancellation and the deadline.
 
 - Cross-core scheduling lives in the `parallel` module: topology creates one
   bounded `hio::chan::mpmc` request queue and one `hio_mesh::inbox_channel`

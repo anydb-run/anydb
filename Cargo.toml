@@ -6,7 +6,6 @@ exclude = ["db/pg", "hio", "proto/s3", "worker/workerd"]
 members = [
   "core/int",
   "core/base",
-  "core/fts",
   "core/tuple",
   "core/expr",
   "spi/type",
@@ -137,9 +136,9 @@ version = "0.1.0"
 path = "core/base"
 version = "0.1.4"
 
-[workspace.dependencies.anydb_fts_core]
-path = "core/fts"
-version = "0.1.2"
+[workspace.dependencies.fts_kernel]
+path = "alg/text/fts_kernel"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_spi_tenant]
 path = "spi/tenant"

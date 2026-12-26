@@ -1,19 +1,18 @@
-//! Small-to-medium object `blob_pack` aggregation, bounded index cache,
+//! Small-to-medium object `blob_pack` aggregation, bounded range reads,
 //! integrity scan, and compaction over `PoolCluster` (`O10` + `O14`).
-
-use std::collections::VecDeque;
 
 use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, RangeSpec};
 use blob_pack::{
   CompactionPicker, CompactionPolicy, MIN_ALIGN_SHIFT, NeedleSpan, PackBuilder, PackIndexRef,
   PackStat, PackTrailer, PackView, TRAILER_LEN, decode_needle_record,
 };
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::{CONCURRENT_BATCH_MAX, join_boxed_concurrent},
+  io::ReadTarget,
   types::MAX_INLINE_ITEM_BYTES,
 };
 
@@ -136,128 +135,6 @@ impl PackAccumulator {
   }
 }
 
-struct CachedPackIndex {
-  trailer: PackTrailer,
-  index_bytes: Vec<u8>,
-  gen_id: u64,
-}
-
-/// Bounded-byte per-core cache of sealed `BlobPack` trailer and footer index bytes
-/// with O(1) generation-stamped lazy eviction and invalidation.
-pub struct PackIndexCache {
-  max_bytes: usize,
-  used_bytes: usize,
-  next_gen: u64,
-  order: VecDeque<(Box<str>, u64)>,
-  entries: HashMap<Box<str>, CachedPackIndex>,
-}
-
-impl PackIndexCache {
-  /// Creates an index cache bounded to `max_bytes`.
-  #[must_use]
-  pub fn new(max_bytes: usize) -> Self {
-    Self {
-      max_bytes,
-      used_bytes: 0,
-      next_gen: 0,
-      order: VecDeque::new(),
-      entries: HashMap::new(),
-    }
-  }
-
-  /// Currently cached index bytes across all resident pack volumes.
-  #[must_use]
-  pub const fn used_bytes(&self) -> usize {
-    self.used_bytes
-  }
-
-  /// Number of pack indexes currently cached.
-  #[must_use]
-  pub fn len(&self) -> usize {
-    self.entries.len()
-  }
-
-  /// Whether no pack index is cached.
-  #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.entries.is_empty()
-  }
-
-  fn get(&self, key: &str) -> Option<(&PackTrailer, &[u8])> {
-    self
-      .entries
-      .get(key)
-      .map(|entry| (&entry.trailer, entry.index_bytes.as_slice()))
-  }
-
-  fn insert(&mut self, key: &str, trailer: PackTrailer, index_bytes: Vec<u8>) {
-    let entry_bytes = TRAILER_LEN + index_bytes.len();
-    if entry_bytes > self.max_bytes {
-      return;
-    }
-    if let Some(old) = self.entries.remove(key) {
-      self.used_bytes = self
-        .used_bytes
-        .saturating_sub(TRAILER_LEN + old.index_bytes.len());
-    }
-    while self.used_bytes.saturating_add(entry_bytes) > self.max_bytes {
-      let Some((evict_key, evict_gen)) = self.order.pop_front() else {
-        break;
-      };
-      if self
-        .entries
-        .get(evict_key.as_ref())
-        .is_some_and(|e| e.gen_id == evict_gen)
-        && let Some(old) = self.entries.remove(evict_key.as_ref())
-      {
-        self.used_bytes = self
-          .used_bytes
-          .saturating_sub(TRAILER_LEN + old.index_bytes.len());
-      }
-    }
-    self.next_gen = self.next_gen.saturating_add(1);
-    let gen_id = self.next_gen;
-    let boxed: Box<str> = key.into();
-    self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
-    self.order.push_back((boxed.clone(), gen_id));
-    self.entries.insert(
-      boxed,
-      CachedPackIndex {
-        trailer,
-        index_bytes,
-        gen_id,
-      },
-    );
-    self.compact_order_if_bloated();
-  }
-
-  fn compact_order_if_bloated(&mut self) {
-    let limit = self.entries.len().saturating_mul(2).max(256);
-    if self.order.len() <= limit {
-      return;
-    }
-    let mut live_order = VecDeque::with_capacity(self.entries.len());
-    while let Some((k, g)) = self.order.pop_front() {
-      if self.entries.get(k.as_ref()).is_some_and(|e| e.gen_id == g) {
-        live_order.push_back((k, g));
-      }
-    }
-    self.order = live_order;
-  }
-
-  /// Removes `pack_key` from the index cache in O(1) (e.g. after pack reclamation).
-  pub fn invalidate(&mut self, pack_key: &str) -> bool {
-    if let Some(old) = self.entries.remove(pack_key) {
-      self.used_bytes = self
-        .used_bytes
-        .saturating_sub(TRAILER_LEN + old.index_bytes.len());
-      true
-    } else {
-      false
-    }
-  }
-}
-
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Packs `items` (`(blob_id, bytes)`) via `blob_pack` and stores the aligned pack under `pack_key`.
   pub async fn put_ec_packed_batch(
@@ -294,24 +171,32 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   async fn fetch_pack_trailer_and_index(
     &self,
     pack_key: &ObjKey,
-  ) -> PoolResult<(PackTrailer, Vec<u8>)> {
-    let meta = self.head_ec(pack_key).await?;
+  ) -> PoolResult<(ReadTarget<B>, PackTrailer, Vec<u8>)> {
+    const fn sat_u32(v: u64) -> u32 {
+      if v > u32::MAX as u64 {
+        u32::MAX
+      } else {
+        v as u32
+      }
+    }
+    let target = self.resolve_for_read(pack_key).await?;
     let trailer_len_u32 = u32::try_from(TRAILER_LEN).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::MAX,
         actual: 0,
       })
     })?;
-    if meta.size_byte < TRAILER_LEN as u64 {
+    if target.loc.orig_len < TRAILER_LEN as u64 {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
         expected: trailer_len_u32,
-        actual: u32::try_from(meta.size_byte).unwrap_or(u32::MAX),
+        actual: sat_u32(target.loc.orig_len),
       }));
     }
-    let trailer_off = meta.size_byte - TRAILER_LEN as u64;
+    let trailer_off = target.loc.orig_len - TRAILER_LEN as u64;
     let trailer_bytes = self
-      .range_read_ec(
+      .range_read_pinned(
         pack_key,
+        &target,
         RangeSpec {
           off: trailer_off,
           len: trailer_len_u32,
@@ -324,7 +209,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         actual: 0,
       })
     })?;
-    let index_len = u32::try_from(trailer.index_len).map_err(|_| {
+    let Some(raw_index_len) = trailer_off.checked_sub(trailer.index_offset) else {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: sat_u32(trailer_off),
+        actual: sat_u32(trailer.index_offset),
+      }));
+    };
+    if raw_index_len == 0 {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      }));
+    }
+    let index_len = u32::try_from(raw_index_len).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::MAX,
         actual: 0,
@@ -332,8 +229,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     })?;
 
     let idx_bytes = self
-      .range_read_ec(
+      .range_read_pinned(
         pack_key,
+        &target,
         RangeSpec {
           off: trailer.index_offset,
           len: index_len,
@@ -346,42 +244,21 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         actual: 0,
       })
     })?;
-    Ok((trailer, idx_bytes))
+    Ok((target, trailer, idx_bytes))
   }
 
   /// Fetches a single `blob_id` needle from a packed EC object via bounded trailer + needle range reads.
   pub async fn get_ec_packed_needle(&self, pack_key: &ObjKey, blob_id: u64) -> PoolResult<Vec<u8>> {
-    let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(pack_key).await?;
+    let (target, trailer, idx_bytes) = self.fetch_pack_trailer_and_index(pack_key).await?;
     self
-      .read_needle_with_index(pack_key, blob_id, trailer, &idx_bytes)
+      .read_needle_with_index(pack_key, &target, blob_id, trailer, &idx_bytes)
       .await
-  }
-
-  /// Fetches a single `blob_id` needle using a bounded [`PackIndexCache`] so repeated
-  /// reads on the same immutable pack issue only one range read for the target needle.
-  pub async fn get_ec_packed_needle_cached(
-    &self,
-    cache: &mut PackIndexCache,
-    pack_key: &ObjKey,
-    blob_id: u64,
-  ) -> PoolResult<Vec<u8>> {
-    if let Some((trailer, idx_bytes)) = cache.get(pack_key.as_str()) {
-      return self
-        .read_needle_with_index(pack_key, blob_id, *trailer, idx_bytes)
-        .await;
-    }
-
-    let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(pack_key).await?;
-    let out = self
-      .read_needle_with_index(pack_key, blob_id, trailer, &idx_bytes)
-      .await?;
-    cache.insert(pack_key.as_str(), trailer, idx_bytes);
-    Ok(out)
   }
 
   async fn read_needle_with_index(
     &self,
     pack_key: &ObjKey,
+    target: &ReadTarget<B>,
     blob_id: u64,
     trailer: PackTrailer,
     idx_bytes: &[u8],
@@ -393,21 +270,23 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       })
     })?;
     self
-      .read_needle_with_parsed_index(pack_key, blob_id, &idx)
+      .read_needle_with_parsed_index(pack_key, target, blob_id, &idx)
       .await
   }
 
   async fn read_needle_with_parsed_index(
     &self,
     pack_key: &ObjKey,
+    target: &ReadTarget<B>,
     blob_id: u64,
     idx: &PackIndexRef<'_>,
   ) -> PoolResult<Vec<u8>> {
     let span = idx.locate(blob_id).ok_or(PoolErr::Obj(ObjErr::NotFound))?;
 
     let needle_raw = self
-      .range_read_ec(
+      .range_read_pinned(
         pack_key,
+        target,
         RangeSpec {
           off: span.offset,
           len: span.record_len,
@@ -478,7 +357,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       )));
     }
 
-    let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(old_pack_key).await?;
+    let (target, trailer, idx_bytes) = self.fetch_pack_trailer_and_index(old_pack_key).await?;
     let idx = PackIndexRef::from_parts(trailer, &idx_bytes).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: 1,
@@ -511,7 +390,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let wave_results = join_boxed_concurrent(
         wave
           .iter()
-          .map(|&id| self.read_needle_with_parsed_index(old_pack_key, id, &idx)),
+          .map(|&id| self.read_needle_with_parsed_index(old_pack_key, &target, id, &idx)),
       )
       .await;
       for (&id, res) in wave.iter().zip(wave_results) {

@@ -7,9 +7,9 @@ use anydb_base::{
   Error as AnydbBaseError, SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag, TimeoutKind,
 };
-use anydb_fts_core::TsError;
 use anydb_index::Error as AnydbIndexError;
 use anydb_spi_kv::KvErr;
+use fts_kernel::TsError;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].

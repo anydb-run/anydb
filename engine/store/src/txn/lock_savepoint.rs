@@ -320,21 +320,6 @@ impl<B: KvStore> SqlTxn<B> {
           *written_depth = parent;
         }
       }
-      for (written_depth, _) in write.ddl_write_fence_li.values_mut() {
-        if *written_depth >= depth {
-          *written_depth = parent;
-        }
-      }
-      for entry in &mut write.ddl_range_fence_li {
-        if entry.depth >= depth {
-          entry.depth = parent;
-        }
-      }
-      for entry in &mut write.ddl_published_li {
-        if entry.depth >= depth {
-          entry.depth = parent;
-        }
-      }
     }
     for notice in &mut self.notice_li {
       if notice.depth >= depth {
@@ -538,11 +523,6 @@ impl<B: KvStore> SqlTxn<B> {
       write
         .epoch_write_li
         .retain(|_, written_depth| *written_depth < depth);
-      write
-        .ddl_write_fence_li
-        .retain(|_, (written_depth, _)| *written_depth < depth);
-      write.ddl_range_fence_li.retain(|entry| entry.depth < depth);
-      write.ddl_published_li.retain(|entry| entry.depth < depth);
     }
     if let Some(savepoint_log) = self.savepoint_log.as_deref_mut() {
       savepoint_log

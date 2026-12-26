@@ -44,6 +44,46 @@ async fn r7d18_run_sample(
   collect(&mut phys).await.map_err(Into::into)
 }
 
+type KeyRangePair = (Vec<u8>, Vec<u8>);
+
+/// Runs one sample on single-row key ranges and returns the rows together with
+/// the number of storage scan requests it issued.
+async fn r7d18_run_sample_stat(
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
+  method: SampleMethod,
+  seed: u64,
+  range_li: Vec<KeyRangePair>,
+) -> Result<(Vec<DataRow>, u64), Box<dyn error::Error>> {
+  let store = TableStore::new(table_meta(), ColId::new(1))?;
+  let mut exec = TableSampleExec::new(store, txn, method, vec![ColId::new(1)], vec![SqlType::Int8])
+    .with_seed(seed);
+  if !range_li.is_empty() {
+    exec = exec.with_range_li(range_li);
+  }
+  let mut phys = PhysExec::Scan(Box::new(ScanExec::Sample(exec)));
+  let stat = Rc::new(RefCell::new(anydb_exec::ScanStat::default()));
+  let mut ctx = ctx().with_scan_stat(Rc::clone(&stat));
+  let mut rows = Vec::new();
+  while let Some(chunk) = phys.next_chunk(&mut ctx).await? {
+    rows.extend(chunk.row_iter());
+  }
+  let request_cnt = stat.borrow().request_cnt;
+  Ok((rows, request_cnt))
+}
+
+/// One key range per seeded row of `id`.
+fn r7d18_row_range_li(row_cnt: i64) -> Result<Vec<KeyRangePair>, Box<dyn error::Error>> {
+  let store = TableStore::new(table_meta(), ColId::new(1))?;
+  let mut range_li = Vec::new();
+  for id in 1..=row_cnt {
+    range_li.push((
+      store.row_key(&Handle::Int(id)),
+      store.row_key(&Handle::Int(id + 1)),
+    ));
+  }
+  Ok(range_li)
+}
+
 #[test]
 fn table_sample_bernoulli_rate_bounds_and_projection() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -153,7 +193,7 @@ fn table_sample_empty_table_yields_no_rows() -> TestResult {
 }
 
 #[test]
-fn table_sample_regions_returns_one_row_per_store_region() -> TestResult {
+fn table_sample_ranges_returns_one_row_per_store() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
@@ -181,7 +221,7 @@ fn table_sample_regions_returns_one_row_per_store_region() -> TestResult {
     let exec = TableSampleExec::new(
       store_a,
       Rc::clone(&txn),
-      SampleMethod::Regions,
+      SampleMethod::Ranges,
       vec![ColId::new(1)],
       vec![SqlType::Int8],
     )
@@ -190,6 +230,167 @@ fn table_sample_regions_returns_one_row_per_store_region() -> TestResult {
     let mut phys = PhysExec::Scan(Box::new(ScanExec::Sample(exec)));
     let rows = collect(&mut phys).await?;
     assert_eq!(rows.len(), 2);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_sample_system_skips_rejected_ranges() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, txn) = r7d18_seed_rows(20).await?;
+    let range_li = r7d18_row_range_li(20)?;
+    let (rows, request_cnt) = r7d18_run_sample_stat(
+      Rc::clone(&txn),
+      SampleMethod::System(0.0),
+      1,
+      range_li.clone(),
+    )
+    .await?;
+    assert!(rows.is_empty(), "a zero rate must keep no range");
+    assert_eq!(request_cnt, 0, "a rejected range must issue no scan");
+    let (rows, request_cnt) = r7d18_run_sample_stat(
+      Rc::clone(&txn),
+      SampleMethod::System(1.0),
+      1,
+      range_li.clone(),
+    )
+    .await?;
+    assert_eq!(rows.len(), 20);
+    assert_eq!(request_cnt, 20);
+    let mut partial = false;
+    for seed in 1..=16 {
+      let (rows, request_cnt) = r7d18_run_sample_stat(
+        Rc::clone(&txn),
+        SampleMethod::System(0.5),
+        seed,
+        range_li.clone(),
+      )
+      .await?;
+      assert_eq!(
+        request_cnt,
+        u64::try_from(rows.len())?,
+        "every kept range scans once and yields its single row"
+      );
+      if !rows.is_empty() && rows.len() < 20 {
+        partial = true;
+      }
+    }
+    assert!(partial, "SYSTEM must keep a strict subset of the ranges");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_sample_system_keeps_a_single_range_whole() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, txn) = r7d18_seed_rows(20).await?;
+    let mut kept = 0usize;
+    let mut dropped = 0usize;
+    for seed in 1..=32 {
+      let (rows, request_cnt) =
+        r7d18_run_sample_stat(Rc::clone(&txn), SampleMethod::System(0.5), seed, Vec::new()).await?;
+      assert!(
+        rows.is_empty() || rows.len() == 20,
+        "SYSTEM must decide on whole ranges, never on single rows"
+      );
+      assert_eq!(request_cnt, u64::from(!rows.is_empty()));
+      if rows.is_empty() {
+        dropped = dropped.saturating_add(1);
+      } else {
+        kept = kept.saturating_add(1);
+      }
+    }
+    assert!(
+      kept > 0 && dropped > 0,
+      "the range decision must follow the seed"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_sample_ranges_reads_one_row_per_injected_range() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, txn) = r7d18_seed_rows(6).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let mut range_li = Vec::new();
+    for id in [1_i64, 3, 5] {
+      range_li.push((
+        store.row_key(&Handle::Int(id)),
+        store.row_key(&Handle::Int(id + 2)),
+      ));
+    }
+    let (rows, request_cnt) =
+      r7d18_run_sample_stat(Rc::clone(&txn), SampleMethod::Ranges, 1, range_li).await?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(request_cnt, 3);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_sample_rejects_a_range_outside_the_store() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, txn) = r7d18_seed_rows(4).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let exec = TableSampleExec::new(
+      store,
+      txn,
+      SampleMethod::Bernoulli(1.0),
+      vec![ColId::new(1)],
+      vec![SqlType::Int8],
+    )
+    .with_range_li(vec![(b"z".to_vec(), b"zz".to_vec())]);
+    let mut phys = PhysExec::Scan(Box::new(ScanExec::Sample(exec)));
+    let err = collect(&mut phys)
+      .await
+      .expect_err("a range outside the store span must be rejected");
+    assert!(matches!(err, Error::Invalid(_)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn table_sample_rejects_injected_ranges_on_partitions() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let meta1 = table_meta();
+    let mut meta2 = table_meta();
+    meta2.table_id = TableId::new(5);
+    meta2.phys_table_id = 4097;
+    meta2.name = "t2".into();
+    let store1 = TableStore::new(meta1.clone(), ColId::new(1))?;
+    let store2 = TableStore::new(meta2, ColId::new(1))?;
+    let range_start = store1.row_key(&Handle::Int(1));
+    let range_end = store1.row_key(&Handle::Int(2));
+    let store3 = TableStore::new(meta1.clone(), ColId::new(1))?;
+    let txn = Rc::new(Mutex::new(txn));
+    let exec = TableSampleExec::new(
+      store3,
+      Rc::clone(&txn),
+      SampleMethod::System(0.5),
+      vec![ColId::new(1)],
+      vec![SqlType::Int8],
+    )
+    .with_parent_meta(meta1)
+    .with_store_li(vec![store1, store2])
+    .with_range_li(vec![(range_start, range_end)]);
+    let mut phys = PhysExec::Scan(Box::new(ScanExec::Sample(exec)));
+    let err = collect(&mut phys)
+      .await
+      .expect_err("explicit ranges need a single store");
+    assert!(matches!(err, Error::Unsupported(_)));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -337,7 +538,8 @@ fn compiled_tablesample_plan_wraps_table_scan_leaf() -> TestResult {
     let leaf = Rc::new(RefCell::new(R7d18SampleLeaf {
       txn: Rc::clone(&txn),
     }));
-    let mut exec = anydb_exec::compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
+    let mut exec =
+      anydb_exec::compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
     let compiled = collect(&mut exec).await?;
     let direct = r7d18_run_sample(
       txn,

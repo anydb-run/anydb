@@ -11,6 +11,10 @@ use ordkey::next_key;
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane,
   gc_prefix_upper,
+  lock::{
+    kv_advance_watermark, kv_barrier_floor_and_expired, kv_barrier_id_from_key,
+    kv_prune_expired_barriers,
+  },
 };
 use crate::error::Result;
 
@@ -237,15 +241,40 @@ impl GcQueue {
     if candidate == 0 {
       return Ok(0);
     }
+    let now_ms = tso_physical_ms(now_ts);
+    let (kv_floor, expired_keys) =
+      kv_barrier_floor_and_expired(backend, keyspace_id, now_ms, budget).await?;
     let now = Instant::now();
-    let txn_safe_point = safe_point.advance_txn_safe_point(keyspace_id, candidate, now)?;
-    self.last_txn_safe_point = self.last_txn_safe_point.max(txn_safe_point);
-    let gc_safe_point = safe_point.advance_gc_safe_point(keyspace_id, txn_safe_point, now)?;
-    self.last_safe_point = self.last_safe_point.max(gc_safe_point);
-    let safe_bound = GcBound {
-      txn_safe_point,
-      gc_safe_point,
-    };
+    if !expired_keys.is_empty() {
+      for key in &expired_keys {
+        if let Some(barrier_id) = kv_barrier_id_from_key(keyspace_id, key) {
+          let _ = safe_point.delete_barrier(keyspace_id, barrier_id, now);
+        }
+      }
+      kv_prune_expired_barriers(backend, expired_keys, budget).await?;
+    }
+    let bounded_candidate = kv_floor.map_or(candidate, |floor| candidate.min(floor));
+    let local_txn = safe_point.advance_txn_safe_point(keyspace_id, bounded_candidate, now)?;
+    let local_gc = safe_point.advance_gc_safe_point(keyspace_id, local_txn, now)?;
+    let safe_bound = kv_advance_watermark(
+      backend,
+      keyspace_id,
+      GcBound {
+        txn_safe_point: local_txn,
+        gc_safe_point: local_gc,
+      },
+      now_ms,
+      budget,
+    )
+    .await?;
+    if safe_bound.txn_safe_point > local_txn {
+      let _ = safe_point.advance_txn_safe_point(keyspace_id, safe_bound.txn_safe_point, now)?;
+    }
+    if safe_bound.gc_safe_point > local_gc {
+      let _ = safe_point.advance_gc_safe_point(keyspace_id, safe_bound.gc_safe_point, now)?;
+    }
+    self.last_txn_safe_point = self.last_txn_safe_point.max(safe_bound.txn_safe_point);
+    self.last_safe_point = self.last_safe_point.max(safe_bound.gc_safe_point);
     let drain_run = GcDrain {
       stamp,
       budget,
@@ -340,7 +369,7 @@ async fn collect_ssi_node_proof_in_txn<T: KvTxn>(
       .as_deref()
       .map(GcLease::decode_counter)
       .transpose()?
-      .unwrap_or(0);
+      .unwrap_or_default();
     proof_li.push(SsiNodeProof {
       node_id: lease.node_id.get(),
       owner_id: lease.owner_id.get(),

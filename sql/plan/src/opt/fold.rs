@@ -5,7 +5,7 @@
 //! as a typed plan literal. Keeping the original expression type and leaving
 //! any throwing or volatile subtree untouched preserves NULL, three-valued
 //! logic and error semantics. Date and timestamp midnight comparisons are
-//! normalized so the splitter can push a pure date filter into TiKV.
+//! normalized so range pruning and scan filters can use a pure date predicate.
 
 use anydb_base::{Datum, MICRO_PER_DAY, OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprNode, FuncId, eval_row};

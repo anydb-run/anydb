@@ -1,7 +1,7 @@
 //! Byte accounting helper for Tier-2 sidecar rows.
 //!
 //! Storage billing operates on database-level in-memory deltas (`owner: None`)
-//! without persisting separate per-row ownership keys in TiKV. For a Tier-2
+//! without persisting separate per-row ownership keys in the KV store. For a Tier-2
 //! sidecar row, such as a GIN posting/document row or an HNSW graph/mapping
 //! row, the billed width is its encoded physical key bytes plus value bytes.
 

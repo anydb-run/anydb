@@ -34,10 +34,11 @@ use super::{
 };
 use crate::error::{Error, Result};
 
-const TAKEOVER_MAX_WORKERS: usize = 8;
+const TAKEOVER_MAX_WORKERS: usize = 4;
 const TAKEOVER_BUDGET: Duration = Duration::from_millis(DEFAULT_LEASE_TTL_MS + 5_000);
 const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
-const TAKEOVER_DOWN_OWNER_BACKOFF: Duration = Duration::from_millis(150);
+const TAKEOVER_DOWN_OWNER_BACKOFF_INIT: Duration = Duration::from_millis(150);
+const TAKEOVER_DOWN_OWNER_BACKOFF_MAX: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct TakeoverPool {
@@ -99,6 +100,7 @@ async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shut
   let deadline_at = Instant::now() + TAKEOVER_BUDGET;
   let deadline = Deadline::Instant(deadline_at);
   let mut retried = false;
+  let mut down_backoff = TAKEOVER_DOWN_OWNER_BACKOFF_INIT;
 
   loop {
     if stop.hit() || Instant::now() >= deadline_at {
@@ -146,12 +148,15 @@ async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shut
         let rem = deadline_at.saturating_duration_since(Instant::now());
         if rem.is_zero()
           || matches!(
-            select(stop.wait(), sleep(TAKEOVER_DOWN_OWNER_BACKOFF.min(rem))).await,
+            select(stop.wait(), sleep(down_backoff.min(rem))).await,
             Either::Left(())
           )
         {
           break;
         }
+        down_backoff = down_backoff
+          .saturating_mul(2)
+          .min(TAKEOVER_DOWN_OWNER_BACKOFF_MAX);
       }
       Either::Right(Ok(Ok(Err(err)))) if !retried && err.is_retryable_when_owner(true) => {
         retried = true;

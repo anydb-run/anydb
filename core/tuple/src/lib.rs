@@ -9,9 +9,8 @@ mod decimal;
 mod decimal_key;
 mod error;
 mod key_codec;
+mod row_int;
 mod row_v2;
-mod time;
-mod varint;
 mod vector;
 
 pub use datum_codec::{
@@ -19,8 +18,8 @@ pub use datum_codec::{
   encode_key_li, encode_value, histogram_value, key_datum_len, value_datum_len,
 };
 pub use decimal::{
-  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal,
-  decode_chunk_decimal_parts, decode_decimal, decode_numeric, encode_decimal, encode_decimal_value,
+  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_decimal, decode_numeric,
+  encode_decimal, encode_decimal_value,
 };
 pub use decimal_key::encode_numeric_key_into;
 pub use error::Error;
@@ -31,13 +30,11 @@ pub use key_codec::{
   decode_i64, decode_memcmp, encode_common_handle_index_value, encode_index_key, encode_memcmp,
   push_index_prefix, push_record_prefix, record_prefix_arr, sql_range_end, table_end,
 };
+pub use row_int::{
+  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_v2_i64, encode_v2_u64,
+};
 pub use row_v2::{
   RowCell, RowFieldLen, RowKeyAad, RowV2, encode_row_layout, encode_row_layout_reserved,
   encode_row_layout_xmin, encode_row_layout_xmin_reserved, row_header_len,
 };
-pub use time::{
-  MyTime, NANO_PER_MICRO, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,
-  encode_v2_i64, encode_v2_u64,
-};
-pub use varint::{decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64};
 pub use vector::{VectorFloat32, VectorFloat32Ref};

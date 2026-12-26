@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use ihash::hash64;
 pub use section::FilterKind;
 use section::{FilterInner, OwnedChunk, OwnedRangeDigest};
-pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, SstFilterRef};
+pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, SstFilterRef, parse_filter_header_key_domain};
 use wire::{decode_filter_frame_owned, encode_filter_frame};
 use xor_filter::{
   Bf8, DEFAULT_BITS_PER_KEY, DEFAULT_MAX_LEN, DEFAULT_RESULT_BITS, FastLocalBloom, RangeDigest,
@@ -534,7 +534,7 @@ impl SstFilter {
     self.chunk_li.iter().any(|c| c.inner.may_contain_hash(hash))
   }
 
-  /// Probes a raw key by hashing once with `ihash::hash64`.
+  /// Probes a raw key using `self.key_domain` hashing and `O(log C)` chunk narrowing.
   #[inline]
   pub fn may_contain(&self, key: &[u8]) -> bool {
     if self.omitted {
@@ -543,7 +543,7 @@ impl SstFilter {
     if self.chunk_li.is_empty() {
       return false;
     }
-    let hash = hash64(key);
+    let hash = self.key_domain.hash_key(key);
     if self.has_bounds {
       let idx = self.chunk_li.binary_search_by(|c| {
         if key < c.first_key.as_slice() {

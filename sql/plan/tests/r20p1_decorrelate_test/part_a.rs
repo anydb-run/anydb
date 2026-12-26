@@ -1,12 +1,9 @@
-use anydb_base::{ColId, SqlType};
-use anydb_expr::{BinaryOp, ColumnHint, ExprNode};
+use anydb_base::SqlType;
+use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, JoinNode, PlanIr, PlanNode, ProjectItem, Slot,
-  opt::{
-    ExistsPartialAggKind, ExistsPartialAggSpec, OptimizerPipeline, ReadStrategy, ScanPushdown,
-  },
+  opt::OptimizerPipeline,
 };
-use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
 
 use super::{
@@ -263,113 +260,5 @@ fn scalar_count_rewrites_to_left_join_with_coalesce_zero() -> TestResult {
     }
     other => return Err(format!("expected COALESCE(col, 0), got {other:?}").into()),
   }
-  Ok(())
-}
-
-#[test]
-fn exists_partial_agg_supports_monotonic_bounds_or_multi_and_minimal_split() -> TestResult {
-  let mut plan = PlanIr::new();
-  let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
-  let c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int4, true))?;
-  let c2 = plan.push_expr(ExprNode::Column(2), ty(SqlType::Int4, true))?;
-  let o1 = push_outer_ref(&mut plan, 1, 0, SqlType::Int4)?;
-  let o2 = push_outer_ref(&mut plan, 1, 1, SqlType::Int4)?;
-  let ten = plan.push_expr(ExprNode::Int8(10), ty(SqlType::Int8, false))?;
-  let local_pred = plan.push_expr(
-    ExprNode::Binary {
-      op: BinaryOp::Gt,
-      left: c0,
-      right: ten,
-    },
-    ty(SqlType::Bool, true),
-  )?;
-  let scan_id = push_scan(&mut plan, 10, &[1, 2, 3], Some(local_pred))?;
-  // Add unrelated noise nodes to verify split_dag does not clone the whole plan.
-  for _ in 0..50 {
-    let _ = plan.push_expr(ExprNode::Int4(7), ty(SqlType::Int4, false))?;
-  }
-  let hints = vec![
-    ColumnHint::new(SqlType::Int8),
-    ColumnHint::new(SqlType::Int4),
-    ColumnHint::new(SqlType::Int4),
-  ];
-
-  let cases = [
-    (BinaryOp::Lt, c1, o1, ExistsPartialAggKind::Min),
-    (BinaryOp::Le, c1, o1, ExistsPartialAggKind::Min),
-    (BinaryOp::Gt, c1, o1, ExistsPartialAggKind::Max),
-    (BinaryOp::Ge, c1, o1, ExistsPartialAggKind::Max),
-    (BinaryOp::Ne, c1, o1, ExistsPartialAggKind::MinMax),
-    // Reversed orientation flips Min <-> Max.
-    (BinaryOp::Lt, o1, c1, ExistsPartialAggKind::Max),
-    (BinaryOp::Gt, o1, c1, ExistsPartialAggKind::Min),
-  ];
-  for (op, left, right, expected_kind) in cases {
-    let expr = plan.push_expr(
-      ExprNode::Binary { op, left, right },
-      ty(SqlType::Bool, true),
-    )?;
-    let targets =
-      ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), expr, &[0, 1, 2], 3)
-        .ok_or("expected bound target")?;
-    let spec =
-      ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &targets, &hints)
-        .ok_or("expected partial agg spec")?;
-    assert_eq!(spec.kind, expected_kind);
-
-    let Some(PlanNode::Scan(scan)) = plan.node(scan_id) else {
-      return Err("expected scan".into());
-    };
-    let (mini, pushdown) = spec
-      .split_dag::<PgDialect>(
-        &plan.as_ref(),
-        scan,
-        (&hints, &[ColId::new(1)], &[]),
-        ReadStrategy::default(),
-      )
-      .ok_or("expected split_dag success")?;
-    assert_eq!(mini.node_li.len(), 1);
-    assert!(mini.expr_node_li.len() < 12, "mini IR should stay minimal");
-    assert!(
-      pushdown
-        .exec_li
-        .iter()
-        .any(|e| matches!(e, ScanPushdown::PartialAgg { .. }))
-    );
-  }
-
-  // Lossless multi-column OR: c1 > o1 OR c2 < o2 -> Multi.
-  let b1 = plan.push_expr(
-    ExprNode::Binary {
-      op: BinaryOp::Gt,
-      left: c1,
-      right: o1,
-    },
-    ty(SqlType::Bool, true),
-  )?;
-  let b2 = plan.push_expr(
-    ExprNode::Binary {
-      op: BinaryOp::Lt,
-      left: c2,
-      right: o2,
-    },
-    ty(SqlType::Bool, true),
-  )?;
-  let or_expr = plan.push_expr(ExprNode::Or(b1, b2), ty(SqlType::Bool, true))?;
-  let or_targets =
-    ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), or_expr, &[0, 1, 2], 3)
-      .ok_or("expected lossless OR targets")?;
-  let multi_spec =
-    ExistsPartialAggSpec::analyze_bounds(&plan.as_ref(), scan_id, &[0], &or_targets, &hints)
-      .ok_or("expected multi spec")?;
-  assert_eq!(multi_spec.kind, ExistsPartialAggKind::Multi);
-  assert_eq!(multi_spec.target_li.len(), 2);
-
-  // Cross-column AND must be rejected (extremum rows may differ).
-  let and_expr = plan.push_expr(ExprNode::And(b1, b2), ty(SqlType::Bool, true))?;
-  assert!(
-    ExistsPartialAggSpec::extract_residual_targets(&plan.as_ref(), and_expr, &[0, 1, 2], 3)
-      .is_none()
-  );
   Ok(())
 }

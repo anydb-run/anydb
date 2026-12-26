@@ -42,6 +42,8 @@ pub(super) struct Core0RelayCfg {
   pub(super) cfg: DaemonCfg,
   #[cfg(any(feature = "role-compact", feature = "role-s3"))]
   pub(super) roles: ResolvedRoles,
+  #[cfg(any(feature = "role-compact", feature = "role-s3"))]
+  pub(super) worker_core_idx: usize,
   pub(super) expected_pg_stat_cnt: usize,
   pub(super) boot_gate: BootGate,
   pub(super) stop: Shutdown,
@@ -114,10 +116,98 @@ pub(super) fn spawn_core0_coord(
   }
 }
 
-/// Bridges `core_stop` with the worker core and watches `extra_handles` on the boot core.
+/// Bridges `core_stop` and delayed post-flush `b_stop_rx` onto `backend_stop`.
+pub(super) fn spawn_backend_stop_bridges(
+  core_stop: &Shutdown,
+  backend_stop: &Shutdown,
+  b_stop_rx: MAsyncRx<mpmc::One<()>>,
+) -> CoreResult<MAsyncTx<mpmc::One<()>>, EngineError> {
+  if core_stop.hit() {
+    backend_stop.trigger();
+  }
+  let (boot_ok_tx, boot_ok_rx) = mpmc::one_async::<()>();
+  let boot_core_stop = core_stop.clone();
+  let boot_backend_stop = backend_stop.clone();
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+    if !matches!(
+      select(boot_ok_rx.recv(), boot_core_stop.wait()).await,
+      Either::Left(Ok(()))
+    ) {
+      boot_backend_stop.trigger();
+    }
+  }) {
+    core_stop.trigger();
+    backend_stop.trigger();
+    return Err(EngineError::Runtime(Box::new(format!(
+      "failed to spawn backend boot-abort bridge: {err}"
+    ))));
+  }
+
+  let post_stop = backend_stop.clone();
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+    let _ = select(post_stop.wait(), b_stop_rx.recv()).await;
+    post_stop.trigger();
+  }) {
+    core_stop.trigger();
+    backend_stop.trigger();
+    return Err(EngineError::Runtime(Box::new(format!(
+      "failed to spawn backend post-flush bridge: {err}"
+    ))));
+  }
+  Ok(boot_ok_tx)
+}
+
+/// Watches per-core backend listener handles until `backend_stop` fires after Infra usage flush.
+pub(super) fn spawn_backend_extra_watcher(
+  core_stop: &Shutdown,
+  backend_stop: &Shutdown,
+  extra_handles: Vec<ListenerHandle>,
+  b_done_tx: MAsyncTx<mpmc::One<Result<()>>>,
+  stop_tx_all: &[StopTx],
+  core0_err_sender: Option<MAsyncTx<mpmc::One<Error>>>,
+) -> CoreResult<(), EngineError> {
+  if extra_handles.is_empty() {
+    let _ = b_done_tx.try_send(Ok(()));
+    return Ok(());
+  }
+  let watch_b_stop = backend_stop.clone();
+  let watch_c_stop = core_stop.clone();
+  let stop_tx_err = stop_tx_all.to_vec();
+  try_spawn_local_in(BACKGROUND_GROUP, async move {
+    match await_listener_li(&watch_b_stop, extra_handles).await {
+      Ok(()) => {
+        let _ = b_done_tx.try_send(Ok(()));
+      }
+      Err(err) => {
+        if !watch_b_stop.hit() {
+          watch_b_stop.trigger();
+          watch_c_stop.trigger();
+          send_stop_all(&stop_tx_err, false);
+        }
+        if let Some(err_tx) = core0_err_sender {
+          let msg = err.to_string();
+          let _ = err_tx.try_send(err);
+          let _ = b_done_tx.try_send(Err(Error::Server(msg)));
+        } else {
+          let _ = b_done_tx.try_send(Err(err));
+        }
+      }
+    }
+  })
+  .map(|_| ())
+  .map_err(|err| {
+    core_stop.trigger();
+    backend_stop.trigger();
+    send_stop_all(stop_tx_all, false);
+    EngineError::Runtime(Box::new(format!(
+      "failed to spawn backend listener watcher: {err}"
+    )))
+  })
+}
+
+/// Bridges `core_stop` with the worker core.
 pub(super) fn spawn_core_stop_relay(
   core_stop: &Shutdown,
-  extra_handles: Vec<ListenerHandle>,
   w_exit_tx: Option<MAsyncTx<mpmc::Ring<()>>>,
 ) -> CoreResult<CoreBootHandoff, EngineError> {
   let (boot_stop_tx, boot_stop_rx) = mpmc::one_async::<()>();
@@ -143,25 +233,7 @@ pub(super) fn spawn_core_stop_relay(
     ))));
   }
 
-  let extra_watch_rx = if extra_handles.is_empty() {
-    None
-  } else {
-    let (extra_watch_tx, extra_watch_rx) = mpmc::one_async::<Result<()>>();
-    let e_stop = core_stop.clone();
-    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      let res = await_listener_li(&e_stop, extra_handles).await;
-      let _ = extra_watch_tx.try_send(res);
-    }) {
-      core_stop.trigger();
-      return Err(EngineError::Runtime(Box::new(format!(
-        "failed to spawn backend listener watcher: {err}"
-      ))));
-    }
-    Some(extra_watch_rx)
-  };
-
   Ok(CoreBootHandoff {
-    extra_watch_rx,
     w_exit_tx,
     boot_stop_rx,
     worker_stop_tx,
@@ -256,6 +328,28 @@ pub(super) async fn init_worker_boot_gate(
   Ok(gate)
 }
 
+/// Ensures worker-core relay services consume core 0's shared object client, never a split local store.
+#[cfg(any(feature = "role-compact", feature = "role-s3"))]
+fn resolve_shared_relay_obj(
+  roles: ResolvedRoles,
+  worker_core_idx: usize,
+  obj: Option<NodeObjStore>,
+) -> Result<Option<NodeObjStore>> {
+  if !roles.obj || worker_core_idx == 0 {
+    return Ok(obj);
+  }
+  match obj {
+    Some(NodeObjStore::Remote(_)) => Ok(obj),
+    #[cfg(feature = "role-obj")]
+    Some(NodeObjStore::Local(_) | NodeObjStore::Pool(_)) => Err(Error::Invalid(format!(
+      "worker core {worker_core_idx} must route via core 0 ObjRpcServer rather than a split local store"
+    ))),
+    None => Err(Error::Invalid(String::from(
+      "role-obj worker relay requires shared core 0 object client",
+    ))),
+  }
+}
+
 pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
   let stop = relay.stop.clone();
   let fut = async move {
@@ -294,13 +388,14 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
       return;
     }
     #[cfg(any(feature = "role-compact", feature = "role-s3"))]
+    const SINGLE_INSTANCE_GATE_CORE: usize = 0;
+    #[cfg(any(feature = "role-compact", feature = "role-s3"))]
     let mut bg_handles = Vec::new();
     #[cfg(not(any(feature = "role-compact", feature = "role-s3")))]
     let bg_handles: Vec<ListenerHandle> = Vec::new();
-    #[cfg(feature = "role-compact")]
-    match node::spawn_compact_worker(&relay.cfg, relay.roles, 0, relay.obj.clone(), &relay.stop) {
-      Ok(Some(compact_handle)) => bg_handles.push(compact_handle),
-      Ok(None) => {}
+    #[cfg(any(feature = "role-compact", feature = "role-s3"))]
+    let shared_obj = match resolve_shared_relay_obj(relay.roles, relay.worker_core_idx, relay.obj) {
+      Ok(obj) => obj,
       Err(err) => {
         let mut slot = relay.failure.borrow_mut();
         if slot.is_none() {
@@ -309,14 +404,43 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
         relay.stop.trigger();
         return;
       }
+    };
+    #[cfg(feature = "role-compact")]
+    {
+      #[cfg(feature = "role-s3")]
+      let compact_obj = shared_obj.clone();
+      #[cfg(not(feature = "role-s3"))]
+      let compact_obj = shared_obj;
+      match node::spawn_compact_worker(
+        &relay.cfg,
+        relay.roles,
+        // `node::spawn_compact_worker` gates single-instance startup on `core_idx == 0`,
+        // while `compact_obj` routes through core 0's authoritative `ObjRpcServer`.
+        SINGLE_INSTANCE_GATE_CORE,
+        compact_obj,
+        &relay.stop,
+      ) {
+        Ok(Some(compact_handle)) => bg_handles.push(compact_handle),
+        Ok(None) => {}
+        Err(err) => {
+          let mut slot = relay.failure.borrow_mut();
+          if slot.is_none() {
+            *slot = Some(err);
+          }
+          relay.stop.trigger();
+          return;
+        }
+      }
     }
     #[cfg(feature = "role-s3")]
     match node::spawn_s3_gateway(
       &relay.cfg,
       relay.roles,
-      0,
+      // `node::spawn_s3_gateway` gates single-instance startup on `core_idx == 0`,
+      // while `shared_obj` routes through core 0's authoritative `ObjRpcServer`.
+      SINGLE_INSTANCE_GATE_CORE,
       Some(&relay.kv),
-      relay.obj,
+      shared_obj,
       &relay.stop,
     ) {
       Ok(s3_li) => bg_handles.extend(s3_li),

@@ -10,7 +10,7 @@ use ordkey::next_key;
 
 use super::{
   DdlExecutor, GinBackfillHost, GinPage, GinRow, family::FamilyBuild, index::cleanup_budget,
-  index_build::BackfillRun, safepoint::BackfillBarrier,
+  index_build::BackfillRun, safepoint::KvBackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -52,12 +52,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = match safe_point {
       Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(
-          safe_point,
-          self.keyspace(),
-          read_ts,
-          nonce,
-        )?)
+        Some(
+          KvBackfillBarrier::arm(
+            self.backend(),
+            safe_point,
+            self.keyspace(),
+            (read_ts, nonce),
+            budget,
+          )
+          .await?,
+        )
       }
       None => None,
     };
@@ -105,7 +109,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           // that ends the build.
           lease.renew(budget).await?;
           if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due()?;
+            barrier.renew_if_due(budget).await?;
           }
           let page_len = pair_li.len();
           let Some(last_key) = pair_li.last().map(|pair| pair.key.clone()) else {
@@ -187,7 +191,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       log::warn!("GIN backfill checkpoint of committed pages failed: {err}");
     }
     let released = match barrier {
-      Some(barrier) => barrier.release(),
+      Some(barrier) => barrier.release().await,
       None => Ok(()),
     };
     match (result, released) {

@@ -376,7 +376,7 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
       .deploy_json(deploy_body("should_fail").as_bytes(), 2_000)
       .await;
     assert!(
-      matches!(deploy_err, Err(anydb_worker_deploy::DeployErr::Obj(_))),
+      matches!(&deploy_err, Err(msg) if msg.starts_with("object store error:")),
       "WorkerDeployService must propagate object backend failure: {deploy_err:?}"
     );
   });

@@ -18,8 +18,8 @@ use crate::{
     AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot,
   },
   opt::{
-    keyrange::is_lossless_widening_cast, predicate_pushdown::is_pushdown_safe_expr,
-    splitter::visit_expr,
+    expr_util::visit_expr, keyrange::is_lossless_widening_cast,
+    predicate_pushdown::is_pushdown_safe_expr,
   },
 };
 

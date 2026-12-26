@@ -24,7 +24,8 @@ use crate::{
   },
   model_infra::{
     HostHealthRecord, HostHealthRecordKey, HostIpRecord, HostIpRecordKey, IpPoolMemberRecord,
-    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6LeaseRecord, V6LeaseRecordKey,
+    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, MailAllocCategory, V6LeaseRecord,
+    V6LeaseRecordKey,
   },
   platform::MailPlane,
   reclaim::{MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE, reclaim_key},
@@ -107,7 +108,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     {
       return Err(Error::Conflict);
     }
-    let domain_id = self.alloc_id("mail_domain_id").await?;
+    let domain_id = self.alloc_id(MailAllocCategory::Domain).await?;
     let mut verify_token = [0u8; 16];
     getrandom::fill(&mut verify_token)?;
     let domain = MailDomainRecord {

@@ -1,9 +1,11 @@
-use super::*;
-use super::plan::{
-  CorrelatedExecMode, CorrelatedSubqueryPlan, DecorrelatedScalarAgg, ResultAggMap, ScalarAggKey,
-};
-use super::scalar_agg::{
-  ScalarAggFinalized, finalize_scalar_agg_groups, init_scalar_agg_empty, scan_scalar_agg_groups,
+use super::{
+  plan::{
+    CorrelatedExecMode, CorrelatedSubqueryPlan, DecorrelatedScalarAgg, ResultAggMap, ScalarAggKey,
+  },
+  scalar_agg::{
+    ScalarAggFinalized, finalize_scalar_agg_groups, init_scalar_agg_empty, scan_scalar_agg_groups,
+  },
+  *,
 };
 
 /// Memory charged for one inline key entry, including the map slot overhead.
@@ -78,7 +80,10 @@ pub(super) fn scalar_agg_map_contains<B: KvStore>(
   agg: &DecorrelatedScalarAgg<B>,
   key: &[u8],
 ) -> bool {
-  agg.result_map.as_ref().is_some_and(|map| map.contains_key(key))
+  agg
+    .result_map
+    .as_ref()
+    .is_some_and(|map| map.contains_key(key))
     || agg
       .result_agg_map
       .as_ref()
@@ -363,9 +368,7 @@ impl<'a, 'b> ScalarAggNeeded<'a, 'b> {
       Self::Owned(keys) => keys
         .iter()
         .all(|key| scalar_agg_map_contains(agg, key.as_slice())),
-      Self::Borrowed(keys) => keys
-        .iter()
-        .all(|key| scalar_agg_map_contains(agg, key)),
+      Self::Borrowed(keys) => keys.iter().all(|key| scalar_agg_map_contains(agg, key)),
     }
   }
 
@@ -485,4 +488,3 @@ pub(super) async fn ensure_decorrelated_scalar_agg_keys_owned<
   )
   .await
 }
-

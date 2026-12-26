@@ -1,5 +1,5 @@
-//! O10 acceptance tests: lockless `PackAccumulator` aggregation, bounded `PackIndexCache`
-//! single-range needle reads, `PackView::iter` corruption rejection, and `CompactionPicker` reclaim.
+//! O10 acceptance tests: lockless `PackAccumulator` aggregation, bounded needle
+//! range reads, `PackView::iter` corruption rejection, and `CompactionPicker` reclaim.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -7,7 +7,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{
   ClusterCfg, DriveSpec, ErasureSetCfg, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,
-  PackAccumulator, PackIndexCache, PoolCfg, PoolCluster, PoolErr,
+  PackAccumulator, PoolCfg, PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
@@ -182,31 +182,21 @@ async fn o10_pack_accumulator_cached_range_read_verify_and_compact() {
   let spans = cluster.verify_packed_volume(&old_pack).await.unwrap();
   assert_eq!(spans.len(), 3);
 
-  // Bounded index cache warms on first needle read and serves subsequent needles
-  // with zero whole-volume reads and only 1 needle range read.
-  let mut cache = PackIndexCache::new(16 * 1024);
-  let got_b = cluster
-    .get_ec_packed_needle_cached(&mut cache, &old_pack, 2)
-    .await
-    .unwrap();
+  // Bounded needle reads serve individual needles with zero whole-volume reads.
+  let got_b = cluster.get_ec_packed_needle(&old_pack, 2).await.unwrap();
   assert_eq!(got_b, item_b);
-  assert_eq!(cache.len(), 1);
-  assert!(cache.used_bytes() <= 16 * 1024);
 
   for d in &drives {
     d.clear();
   }
-  let got_c = cluster
-    .get_ec_packed_needle_cached(&mut cache, &old_pack, 3)
-    .await
-    .unwrap();
+  let got_c = cluster.get_ec_packed_needle(&old_pack, 3).await.unwrap();
   assert_eq!(got_c, item_c);
   assert!(
     drives.iter().all(|d| d.get_calls.borrow().is_empty()),
-    "cached needle read must not trigger whole-pack get()"
+    "packed needle read must not trigger whole-pack get()"
   );
-  // Cached needle read fetches only the needle byte span, never re-reading trailer or index.
-  let cached_bytes: u64 = drives
+  // Bounded needle read fetches only trailer + index + needle span, never the whole pack.
+  let fetched_bytes: u64 = drives
     .iter()
     .flat_map(|d| {
       d.range_calls
@@ -217,8 +207,8 @@ async fn o10_pack_accumulator_cached_range_read_verify_and_compact() {
     })
     .sum();
   assert!(
-    cached_bytes <= item_c.len() as u64 + 64,
-    "cached needle read must only fetch needle record bytes, fetched {cached_bytes}"
+    fetched_bytes <= item_c.len() as u64 + 512,
+    "packed needle read must only fetch bounded trailer/index/needle bytes, fetched {fetched_bytes}"
   );
 
   // CompactionPicker ranks low-survival packs and migrates only live needles to new pack.
@@ -246,7 +236,6 @@ async fn o10_pack_accumulator_cached_range_read_verify_and_compact() {
     .unwrap()
     .unwrap();
   assert!(new_meta.size_byte < meta.size_byte);
-  cache.invalidate(old_pack.as_str());
 
   // Old pack removed; live needles intact in new pack; dead needle 2 absent.
   assert!(matches!(
@@ -254,23 +243,15 @@ async fn o10_pack_accumulator_cached_range_read_verify_and_compact() {
     Err(ObjErr::NotFound)
   ));
   assert_eq!(
-    cluster
-      .get_ec_packed_needle_cached(&mut cache, &new_pack, 1)
-      .await
-      .unwrap(),
+    cluster.get_ec_packed_needle(&new_pack, 1).await.unwrap(),
     item_a
   );
   assert_eq!(
-    cluster
-      .get_ec_packed_needle_cached(&mut cache, &new_pack, 3)
-      .await
-      .unwrap(),
+    cluster.get_ec_packed_needle(&new_pack, 3).await.unwrap(),
     item_c
   );
   assert!(matches!(
-    cluster
-      .get_ec_packed_needle_cached(&mut cache, &new_pack, 2)
-      .await,
+    cluster.get_ec_packed_needle(&new_pack, 2).await,
     Err(PoolErr::Obj(ObjErr::NotFound))
   ));
 }
@@ -289,66 +270,22 @@ async fn o10_corrupt_pack_rejected_100_percent() {
     .await
     .unwrap();
 
-  // Corrupt shard 0 on drive 0 and drive 1 (if needed) or corrupt shard 0 at needle offset.
-  let shard0 = compact_shard_key(1, 0, meta.version, &pack_key, 0);
-  let mut s0 = drives[0].inner.get(&shard0).await.unwrap().data;
-  s0[0] ^= 0xff;
-  drives[0]
-    .inner
-    .put(&shard0, &s0, PutCond::overwrite())
-    .await
-    .unwrap();
+  // Corrupt 3 shards (> parity M=2 in 4+2) so EC recovery exhausts redundancy and rejects.
+  for (shard_idx, drive) in drives[0..=2].iter().enumerate() {
+    let shard_k = compact_shard_key(1, 0, meta.version, &pack_key, shard_idx);
+    let mut s0 = drive.inner.get(&shard_k).await.unwrap().data;
+    s0[0] ^= 0xff;
+    drive
+      .inner
+      .put(&shard_k, &s0, PutCond::overwrite())
+      .await
+      .unwrap();
+  }
 
   assert!(matches!(
     cluster.verify_packed_volume(&pack_key).await,
     Err(PoolErr::Obj(ObjErr::Corrupt { .. }))
   ));
-}
-
-#[hio::test]
-async fn o10_pack_index_cache_eviction_and_invalidation_stay_accurate() {
-  let (cluster, drives) = make_cluster();
-  let mut pack_keys = Vec::new();
-  for i in 0..8_u64 {
-    let key = ObjKey::parse(&format!("pack/cache_{i:02}")).unwrap();
-    let p1 = vec![(i as u8).wrapping_add(1); MIN_PACKED_ITEM_BYTES];
-    let p2 = vec![(i as u8).wrapping_add(17); MIN_PACKED_ITEM_BYTES];
-    cluster
-      .put_ec_packed_batch(&key, 300 + i, &[(1, &p1), (2, &p2)], PutCond::if_absent())
-      .await
-      .unwrap();
-    pack_keys.push((key, p1, p2));
-  }
-
-  // Budget accommodates only ~3 pack indexes (~160B each) so older ones evict cleanly.
-  let mut cache = PackIndexCache::new(512);
-  for (key, p1, _) in &pack_keys {
-    assert_eq!(
-      cluster
-        .get_ec_packed_needle_cached(&mut cache, key, 1)
-        .await
-        .unwrap(),
-      *p1
-    );
-  }
-  assert!(cache.used_bytes() <= 512);
-  assert!(cache.len() < pack_keys.len());
-
-  // Most recent pack stays cached (no trailer/index re-fetch); invalidate evicts it cleanly.
-  let last = pack_keys.last().unwrap();
-  for d in &drives {
-    d.clear();
-  }
-  assert_eq!(
-    cluster
-      .get_ec_packed_needle_cached(&mut cache, &last.0, 2)
-      .await
-      .unwrap(),
-    last.2
-  );
-  assert!(drives.iter().all(|d| d.get_calls.borrow().is_empty()));
-  assert!(cache.invalidate(last.0.as_str()));
-  assert!(!cache.invalidate(last.0.as_str()));
 }
 
 #[hio::test]

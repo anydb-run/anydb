@@ -151,7 +151,7 @@ fn row_v2_payloads_are_tagless_and_crc32_covers_entire_frame() -> TestResult {
   let mut hasher = Hasher::new();
   hasher.update(&row[..crc_pos]);
   hasher.update(&row[crc_pos + 4..]);
-  hasher.update(&aad.keyspace_id.api_v2_prefix());
+  hasher.update(&aad.keyspace_id.prefix_bytes());
   hasher.update(aad.row_key);
   hasher.update(&(aad.row_key.len() as u32).to_le_bytes());
   let trailer = &row[row.len() - 9..];

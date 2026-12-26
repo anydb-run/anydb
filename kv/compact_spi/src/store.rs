@@ -13,7 +13,7 @@ use crate::{
   subtask::JobExtMeta,
 };
 
-const ALLOC_CAS_RETRY_LIMIT: u32 = 32;
+pub(crate) const ALLOC_CAS_RETRY_LIMIT: u32 = 32;
 
 /// Claimed compaction job paired with its extended coordination metadata from the same snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,62 +218,6 @@ impl<B: ObjStore> CompactionsStore<B> {
     )
   }
 
-  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
-  /// without scanning `sst/` prefixes.
-  pub async fn alloc_output_sst_id(&self, min_floor_id: u64) -> CompactResult<u64> {
-    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
-      let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
-      let ver = rec.state.version;
-      let floor = max_sst_id_in_state(&rec.state)
-        .saturating_add(1)
-        .max(min_floor_id)
-        .max(1);
-      let alloc_id = rec.next_sst_id.max(floor);
-      rec.next_sst_id = alloc_id.saturating_add(1);
-      match self.commit_record_cas(ver, obj_ver, rec).await {
-        Ok(_) => return Ok(alloc_id),
-        Err(CompactErr::CasConflict) => continue,
-        Err(err) => return Err(err),
-      }
-    }
-    Err(CompactErr::CasConflict)
-  }
-
-  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
-  /// and records the reservation on `job_id` before object upload begins so `SafeGc`
-  /// immediately protects the in-flight ID.
-  pub async fn alloc_job_output_sst_id(
-    &self,
-    job_id: JobId,
-    worker_id: &str,
-    expected_epoch: Epoch,
-    min_floor_id: u64,
-  ) -> CompactResult<u64> {
-    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
-      let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
-      let ver = rec.state.version;
-      let floor = max_sst_id_in_state(&rec.state)
-        .saturating_add(1)
-        .max(min_floor_id)
-        .max(1);
-      let alloc_id = rec.next_sst_id.max(floor);
-      rec.next_sst_id = alloc_id.saturating_add(1);
-      {
-        let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
-        let sid = SstId(alloc_id);
-        if !job.output_sst_li.contains(&sid) {
-          job.output_sst_li.push(sid);
-        }
-      }
-      match self.commit_record_cas(ver, obj_ver, rec).await {
-        Ok(_) => return Ok(alloc_id),
-        Err(CompactErr::CasConflict) => continue,
-        Err(err) => return Err(err),
-      }
-    }
-    Err(CompactErr::CasConflict)
-  }
-
   pub(crate) async fn commit_record_cas(
     &self,
     expected_ver: u64,
@@ -286,7 +230,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       .next_sst_id
       .max(max_sst_id_in_state(&rec.state).saturating_add(1))
       .max(1);
-    prune_terminal_records(&mut rec);
+    let evicted_audit = prune_terminal_records(&mut rec);
     let payload = encode_record(&rec)?;
     let key = self.head_key()?;
     let match_cond = if expected_obj_ver == 0 {
@@ -296,7 +240,14 @@ impl<B: ObjStore> CompactionsStore<B> {
     };
     let cond = PutCond::fence(self.fence_scope.as_ref(), self.epoch).with_match(match_cond);
     match self.store.put(&key, &payload, cond).await {
-      Ok(_) => Ok(rec),
+      Ok(_) => {
+        if let Some((ts_ms, evicted)) = evicted_audit {
+          self
+            .archive_history_record(next_ver, ts_ms, &evicted)
+            .await?;
+        }
+        Ok(rec)
+      }
       Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => Err(CompactErr::CasConflict),
       Err(err) => Err(map_obj_err(err)),
     }
@@ -728,40 +679,20 @@ pub(crate) fn validate_manifest_publish_fence(
   base_manifest_ver: u64,
   published_manifest_ver: u64,
 ) -> CompactResult<()> {
-  let cur_manifest_ver = state.manifest_fence.manifest_ver;
-  if base_manifest_ver != job_manifest_ver {
-    let (expected, actual) = if base_manifest_ver == cur_manifest_ver {
-      (cur_manifest_ver, job_manifest_ver)
-    } else {
-      (job_manifest_ver, base_manifest_ver)
-    };
-    return Err(CompactErr::ManifestVersionMismatch { expected, actual });
-  }
-  if published_manifest_ver <= base_manifest_ver {
-    return Err(CompactErr::InvalidInput(
-      "published_manifest_ver must advance beyond base_manifest_ver".into(),
-    ));
-  }
-  let min_wm_ver = state.watermark.min_manifest_ver;
-  let version_claimed = state.job_li.iter().any(|j| {
-    !exclude_ids.contains(&j.id)
-      && j.state == CompactionJobState::Committed
-      && (j.published_manifest_ver == Some(published_manifest_ver)
-        || j.manifest_ver == base_manifest_ver)
-  });
-  let is_fresh_publish = job_manifest_ver == cur_manifest_ver;
-  let is_catchup_publish = job_manifest_ver < cur_manifest_ver
-    && published_manifest_ver <= cur_manifest_ver
-    && published_manifest_ver > min_wm_ver
-    && base_manifest_ver >= min_wm_ver
-    && !version_claimed;
-  if !is_fresh_publish && !is_catchup_publish {
-    return Err(CompactErr::ManifestVersionMismatch {
-      expected: cur_manifest_ver,
-      actual: job_manifest_ver,
-    });
-  }
-  Ok(())
+  let version_claimed = anydb_spi_compact::is_publish_version_claimed(
+    &state.job_li,
+    exclude_ids,
+    base_manifest_ver,
+    published_manifest_ver,
+  );
+  anydb_spi_compact::validate_manifest_publish_fence(anydb_spi_compact::ManifestPublishFenceReq {
+    cur_manifest_ver: state.manifest_fence.manifest_ver,
+    min_wm_ver: state.watermark.min_manifest_ver,
+    job_manifest_ver,
+    base_manifest_ver,
+    published_manifest_ver,
+    version_claimed,
+  })
 }
 
 /// Maps an [`ObjErr`] into [`CompactErr`], preserving stale epoch, CAS, format, and input errors.
@@ -780,7 +711,7 @@ pub fn map_obj_err(err: ObjErr) -> CompactErr {
   }
 }
 
-fn max_sst_id_in_state(state: &CompactState) -> u64 {
+pub(crate) fn max_sst_id_in_state(state: &CompactState) -> u64 {
   let mut max_id = 0_u64;
   for job in &state.job_li {
     for id in &job.input_sst_li {

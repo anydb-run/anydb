@@ -10,7 +10,7 @@ mod scan;
 pub mod write;
 
 use anydb_base::KeyRange;
-use anydb_fts_core::TsConfig;
+use fts_kernel::TsConfig;
 
 use crate::{
   error::Result,

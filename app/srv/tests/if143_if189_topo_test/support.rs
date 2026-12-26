@@ -8,7 +8,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cluster_topo::{encode_endpoint_set, single_endpoint_set};
+use anydb_cluster_topo::{
+  WireEndpoint, WireLocality, single_endpoint_set, to_wire_endpoint_li, to_wire_locality,
+};
 use anydb_kv_rpc::{
   KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq,
   KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
@@ -25,9 +27,6 @@ use anydb_srv::{
 use clap_args::clap::Command;
 use hio::{PlatDriver, current_net_core};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
-
-pub(super) type WireAllocResp = (bool, u64, u64, u32, Vec<u8>, String);
-pub(super) type WireSyncResp = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);
 
 #[derive(Clone, Default)]
 pub(super) struct MockKvStore {
@@ -184,11 +183,11 @@ pub(super) fn ep_sock(addr: SocketAddr) -> NodeEndpointSet {
 pub(super) fn ep_str(s: &str) -> NodeEndpointSet {
   ep_sock(s.parse().expect("parse sock"))
 }
-pub(super) fn ep_wire(s: &str) -> Vec<u8> {
-  encode_endpoint_set(&ep_str(s))
+pub(super) fn ep_wire(s: &str) -> Vec<WireEndpoint> {
+  to_wire_endpoint_li(&ep_str(s))
 }
-pub(super) fn loc_w() -> (u16, u16, u16, u8, u8) {
-  Locality::default().to_raw_parts()
+pub(super) fn loc_w() -> WireLocality {
+  to_wire_locality(Locality::default())
 }
 pub(super) fn net_str(s: &str) -> (Locality, NodeEndpointSet) {
   (Locality::default(), ep_str(s))

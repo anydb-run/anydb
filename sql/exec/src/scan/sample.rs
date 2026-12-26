@@ -17,6 +17,7 @@ impl<B: KvStore> TableSampleExec<B> {
         projection,
         out_ty,
         sys_col_li: Vec::new(),
+        range_li: Vec::new(),
       },
       method,
     )
@@ -36,6 +37,7 @@ impl<B: KvStore> TableSampleExec<B> {
       residual: None,
       seed: 0,
       range_li: Vec::new(),
+      inject_range_li: part.range_li,
       range_index: 0,
       page_start: Vec::new(),
       initialized: false,
@@ -75,6 +77,23 @@ impl<B: KvStore> TableSampleExec<B> {
     self
   }
 
+  /// Injects the physical key ranges the sample is taken from.
+  ///
+  /// Every range is an inclusive start and exclusive end key of the sampled
+  /// store, expressed in the table key domain returned by
+  /// `TableStore::row_span`. Empty bounds fall back to the store span, and a
+  /// range that escapes it is rejected instead of being clamped. An empty list
+  /// keeps the single range covering the whole store. Explicit ranges need a
+  /// single store, so a partitioned relation reports an error rather than
+  /// guessing which child a range belongs to.
+  pub fn with_range_li(mut self, range_li: Vec<KeyPair>) -> Self {
+    self.inject_range_li = range_li;
+    self.range_li.clear();
+    self.range_index = 0;
+    self.store_ready = false;
+    self
+  }
+
   /// Restarts the sampled ranges from their first page.
   pub fn reset(&mut self) {
     self.initialized = false;
@@ -86,70 +105,117 @@ impl<B: KvStore> TableSampleExec<B> {
     self.range_li.clear();
   }
 
-  /// Loads the current store's full range when no explicit region layout exists.
-  fn prepare_store(&mut self) {
+  /// Builds the physical key ranges of the current store.
+  ///
+  /// Injected ranges keep their order and are bounded by the store span; when
+  /// nothing was injected the whole store is one range, which is the single
+  /// segment contract of the storage layer rather than a fabricated
+  /// multi-range split.
+  fn prepare_store(&mut self) -> Result<()> {
     if self.store_ready {
-      return;
+      return Ok(());
     }
     self.store_ready = true;
-    if !self.range_li.is_empty() {
-      return;
-    }
+    self.range_li.clear();
     let Some(store) = self.store_li.get(self.store_idx) else {
-      return;
+      return Ok(());
     };
-    self.range_li.push(table_span(store));
+    let span = table_span(store);
+    if self.inject_range_li.is_empty() {
+      self.range_li.push(span);
+      return Ok(());
+    }
+    for (start, end) in &self.inject_range_li {
+      let start = if start.is_empty() {
+        span.0.clone()
+      } else {
+        start.clone()
+      };
+      let end = if end.is_empty() {
+        span.1.clone()
+      } else {
+        end.clone()
+      };
+      let escapes = start < span.0
+        || (!end.is_empty() && start >= end)
+        || (!span.1.is_empty() && (start > span.1 || end > span.1));
+      if escapes {
+        return Err(Error::Invalid(
+          "TABLESAMPLE key range escapes the table store",
+        ));
+      }
+      self.range_li.push((start, end));
+    }
+    Ok(())
   }
 
-  fn initialize(&mut self) {
+  fn initialize(&mut self) -> Result<()> {
     if self.initialized {
-      return;
+      return Ok(());
     }
     self.initialized = true;
-    self.prepare_store();
-    if let SampleMethod::System(rate) = self.method {
-      // Without region metadata, approximate block sampling per row instead
-      // of degenerating into an all-or-nothing whole-table decision.
-      self.method = SampleMethod::Bernoulli(rate);
+    if !self.inject_range_li.is_empty() && self.store_li.len() > 1 {
+      return Err(Error::Unsupported(
+        "TABLESAMPLE explicit key ranges require a single table store",
+      ));
     }
+    self.prepare_store()?;
     self.page_start = self
       .range_li
       .first()
       .map_or_else(Vec::new, |(start, _)| start.clone());
+    Ok(())
+  }
+
+  /// Decides whether one physical range takes part in the sample.
+  ///
+  /// `System` hashes the range start under the seed and skips a rejected
+  /// range without issuing any storage scan, so the request count follows the
+  /// sampling rate. `Bernoulli` and `Ranges` always visit their ranges.
+  fn range_selected(&self, range_start: &[u8]) -> bool {
+    match self.method {
+      SampleMethod::System(rate) => keep(rate, range_start, self.seed),
+      SampleMethod::Bernoulli(_) | SampleMethod::Ranges => true,
+    }
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
-    self.initialize();
+    self.initialize()?;
     let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), DEFAULT_CHUNK_ROW_CNT);
     let mut row_cnt = 0usize;
     while row_cnt < DEFAULT_CHUNK_ROW_CNT && self.store_idx < self.store_li.len() {
       if !self.store_ready {
-        self.prepare_store();
+        self.prepare_store()?;
         self.page_start = self
           .range_li
           .first()
           .map_or_else(Vec::new, |(start, _)| start.clone());
       }
       if self.range_index >= self.range_li.len() {
-        self.advance_store();
+        self.advance_store()?;
         continue;
       }
       ctx.checkpoint().await?;
-      let Some((_, end)) = self.range_li.get(self.range_index).cloned() else {
+      let Some((range_start, end)) = self.range_li.get(self.range_index).cloned() else {
         break;
       };
-      let begin = self.page_start.clone();
-      if begin >= end {
+      if !self.range_selected(&range_start) {
         self.advance_range();
         continue;
       }
-      let limit = match self.method {
-        SampleMethod::Regions => 1,
-        _ => u32::try_from(DEFAULT_CHUNK_ROW_CNT).unwrap_or(u32::MAX),
+      let begin = self.page_start.clone();
+      if !end.is_empty() && begin >= end {
+        self.advance_range();
+        continue;
+      }
+      let page_max = match self.method {
+        SampleMethod::Ranges => 1,
+        SampleMethod::Bernoulli(_) | SampleMethod::System(_) => DEFAULT_CHUNK_ROW_CNT,
       };
+      let limit = u32::try_from(page_max).unwrap_or(u32::MAX);
       let store_idx = self.store_idx;
       let outcome = {
         let Self {
@@ -168,12 +234,8 @@ impl<B: KvStore> TableSampleExec<B> {
           let meta = store.meta();
           let target = meta.phys_table_id;
           let oid = meta.pg_oid;
-          let eff_proj = effective_projection::<D>(
-            projection,
-            parent_meta.as_ref(),
-            store,
-            proj_cache,
-          )?;
+          let eff_proj =
+            effective_projection::<D>(projection, parent_meta.as_ref(), store, proj_cache)?;
           let (keyspace_id, pair_li) = {
             let mut txn = ctx.race(txn.lock()).await?;
             let keyspace_id = txn.keyspace_id();
@@ -220,19 +282,25 @@ impl<B: KvStore> TableSampleExec<B> {
         }
       };
       let Some((pair_cnt, last_seen)) = outcome else {
-        self.advance_store();
+        self.advance_store()?;
         continue;
       };
       if pair_cnt == 0 {
         self.advance_range();
         continue;
       }
+      // A short page means the range holds nothing more, so the next pull must
+      // not issue another scan for the same range.
+      if pair_cnt < page_max {
+        self.advance_range();
+        continue;
+      }
       match self.method {
-        SampleMethod::Regions => self.advance_range(),
-        _ => {
+        SampleMethod::Ranges => self.advance_range(),
+        SampleMethod::Bernoulli(_) | SampleMethod::System(_) => {
           let mut next = last_seen.unwrap_or_default();
           next.push(0);
-          if next <= begin || next >= end {
+          if next <= begin || (!end.is_empty() && next >= end) {
             self.advance_range();
           } else {
             self.page_start = next;
@@ -254,16 +322,17 @@ impl<B: KvStore> TableSampleExec<B> {
       .map_or_else(Vec::new, |(start, _)| start.clone());
   }
 
-  fn advance_store(&mut self) {
+  fn advance_store(&mut self) -> Result<()> {
     self.store_idx = self.store_idx.saturating_add(1);
     self.range_index = 0;
     self.store_ready = false;
     self.page_start.clear();
     self.range_li.clear();
-    self.prepare_store();
+    self.prepare_store()?;
     if let Some((start, _)) = self.range_li.first() {
       self.page_start = start.clone();
     }
+    Ok(())
   }
 }
 
@@ -296,7 +365,7 @@ fn table_span(store: &TableStore) -> (Vec<u8>, Vec<u8>) {
   (begin, end)
 }
 
-/// Keeps a row or region with probability `rate` under one seed.
+/// Keeps one row or one whole range with probability `rate` under one seed.
 fn keep(rate: f64, key: &[u8], seed: u64) -> bool {
   if rate >= 1.0 {
     return true;
@@ -441,6 +510,15 @@ pub struct TableScanExec<B: KvStore> {
 impl<B: KvStore> TableScanExec<B> {
   /// Releases the scan pieces a `TABLESAMPLE` executor wraps.
   pub(crate) fn into_sample_part(self) -> TableSamplePart<B> {
+    let range_li = match self.store_li.as_slice() {
+      [store] => scan_range_li(
+        store,
+        &self.range_li,
+        self.start.as_deref(),
+        self.stop.as_deref(),
+      ),
+      _ => Vec::new(),
+    };
     TableSamplePart {
       store_li: self.store_li,
       parent_meta: self.parent_meta,
@@ -448,6 +526,30 @@ impl<B: KvStore> TableScanExec<B> {
       projection: self.projection,
       out_ty: self.out_ty,
       sys_col_li: self.sys_col_li,
+      range_li,
     }
   }
+}
+
+/// Converts the handle ranges of one plain scan into sampled key ranges.
+///
+/// The scan binds its ranges to handles while the sampler hashes whole key
+/// blocks, so each handle range is widened to its exact row span. A single
+/// store without ranges keeps the default whole-store range.
+fn scan_range_li(
+  store: &TableStore,
+  range_li: &TableRangeLi,
+  start: Option<&[u8]>,
+  stop: Option<&[u8]>,
+) -> Vec<KeyPair> {
+  if !range_li.is_empty() {
+    return range_li
+      .iter()
+      .map(|(begin, end)| store.row_span(begin.as_deref(), end.as_deref()))
+      .collect();
+  }
+  if start.is_some() || stop.is_some() {
+    return vec![store.row_span(start, stop)];
+  }
+  Vec::new()
 }

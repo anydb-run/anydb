@@ -1,6 +1,5 @@
 //! Zero-copy, zero-allocation CRC32C-verified wire encoding and decoding for chunked `AFLT` filters.
 
-use ihash::hash64;
 use xor_filter::RangeDigestRef;
 
 use super::{
@@ -11,7 +10,7 @@ use super::{
   },
 };
 use crate::{
-  codec::{checked_u32, crc32c, read_u16_le, read_u32_le},
+  codec::{checked_u32, crc32c, read_u32_le},
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
 };
@@ -63,6 +62,43 @@ struct ParsedHeader {
   key_domain: FilterKeyDomain,
 }
 
+fn parse_header_fields(hdr: &[u8]) -> FormatResult<(u8, FilterKeyDomain, usize)> {
+  if hdr.len() < FILTER_HEADER_LEN {
+    return Err(FormatErr::Truncated);
+  }
+  let mut cur = hdr;
+  let (magic, rest) = cur.split_first_chunk::<4>().ok_or(FormatErr::Truncated)?;
+  cur = rest;
+  if *magic != FILTER_MAGIC {
+    return Err(FormatErr::BadMagic);
+  }
+  let (ver_bytes, rest) = cur.split_first_chunk::<2>().ok_or(FormatErr::Truncated)?;
+  cur = rest;
+  let ver = u16::from_le_bytes(*ver_bytes);
+  if ver != FORMAT_VER {
+    return Err(FormatErr::UnsupportedVer(ver));
+  }
+  let (&flags, rest) = cur.split_first().ok_or(FormatErr::Truncated)?;
+  cur = rest;
+  if flags & !KNOWN_FLAGS != 0 {
+    return Err(FormatErr::InvalidBlock(
+      format!("unknown filter flags {flags:#x}").into(),
+    ));
+  }
+  let (&domain_tag, rest) = cur.split_first().ok_or(FormatErr::Truncated)?;
+  cur = rest;
+  let key_domain = FilterKeyDomain::from_tag(domain_tag)?;
+  let (cnt_bytes, _) = cur.split_first_chunk::<4>().ok_or(FormatErr::Truncated)?;
+  let chunk_cnt = u32::from_le_bytes(*cnt_bytes) as usize;
+  Ok((flags, key_domain, chunk_cnt))
+}
+
+/// Validates an `AFLT` header prefix (`>= FILTER_HEADER_LEN` bytes) and returns its [`FilterKeyDomain`].
+pub fn parse_filter_header_key_domain(hdr: &[u8]) -> FormatResult<FilterKeyDomain> {
+  let (_, key_domain, _) = parse_header_fields(hdr)?;
+  Ok(key_domain)
+}
+
 fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
   if raw.len() < FILTER_HEADER_LEN + FILTER_CRC_LEN {
     return Err(FormatErr::Truncated);
@@ -75,24 +111,10 @@ fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
   }
-  if raw[0..4] != FILTER_MAGIC {
-    return Err(FormatErr::BadMagic);
-  }
-  let ver = read_u16_le(raw, 4)?;
-  if ver != FORMAT_VER {
-    return Err(FormatErr::UnsupportedVer(ver));
-  }
-  let flags = raw[6];
-  if flags & !KNOWN_FLAGS != 0 {
-    return Err(FormatErr::InvalidBlock(
-      format!("unknown filter flags {flags:#x}").into(),
-    ));
-  }
-  let key_domain = FilterKeyDomain::from_tag(raw[7])?;
+  let (flags, key_domain, chunk_cnt) = parse_header_fields(raw)?;
   let has_bounds = flags & FLAG_HAS_BOUNDS != 0;
   let has_range = flags & FLAG_HAS_RANGE_DIGEST != 0;
   let omitted = flags & FLAG_OMITTED != 0;
-  let chunk_cnt = read_u32_le(raw, 8)? as usize;
   if omitted && chunk_cnt != 0 {
     return Err(FormatErr::InvalidBlock(Box::from(
       "omitted filter must contain zero chunks",
@@ -320,7 +342,7 @@ impl<'a> SstFilterRef<'a> {
     false
   }
 
-  /// Probes a raw key by hashing once with `ihash::hash64` and `O(log C)` chunk narrowing.
+  /// Probes a raw key using `self.key_domain` hashing and `O(log C)` chunk narrowing.
   #[inline]
   pub fn may_contain(&self, key: &[u8]) -> bool {
     if self.omitted {
@@ -329,7 +351,7 @@ impl<'a> SstFilterRef<'a> {
     if self.chunk_cnt == 0 {
       return false;
     }
-    let hash = hash64(key);
+    let hash = self.key_domain.hash_key(key);
     if !self.has_bounds {
       return self.may_contain_hash(hash);
     }

@@ -1,18 +1,17 @@
-//! Tests for `r20p4`: descending `TableScan` pushdown split, mixed-direction
-//! `StreamAgg` execution (`O(1)` memory), and redundant outer `Sort` elimination.
+//! Tests for `r20p4`: mixed-direction `StreamAgg` execution (`O(1)` memory)
+//! and redundant outer `Sort` elimination.
 
 #![recursion_limit = "256"]
 
 use std::{cell::RefCell, error, rc::Rc};
 
-use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{ExecContext, ExecutorMeta, LeafBuilder, PhysExec, compile};
 use anydb_expr::ExprNode;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
-  AggFunc, AggItem, AggregateNode, ExprTy, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
+  AggFunc, AggItem, AggregateNode, ExprTy, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
   ir::SortKey,
-  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
@@ -30,48 +29,6 @@ impl LeafBuilder<ScopedMemKvStore> for NoDefaultLeaf {
   ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     Ok(None)
   }
-}
-
-#[test]
-fn splitter_propagates_descending_table_scan_order() -> TestResult {
-  let mut plan = PlanIr::new();
-  let i8_ty = ExprTy {
-    sql_type: SqlType::Int8,
-    nullable: false,
-  };
-  plan.col_ref_li = vec![ColId::new(1), ColId::new(2)];
-  let c0 = plan.push_expr(ExprNode::Column(0), i8_ty)?;
-  let s = plan.mark_sort_key();
-  plan.push_sort_key(SortKey {
-    expr: c0,
-    dir: SortDir::Desc,
-    null_order: NullOrder::First,
-  })?;
-  let order_li = plan.sort_range_tail(s)?;
-  let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
-    table_id: TableId::new(4),
-    schema_sig: 0,
-    col_li: 0..2,
-    key_slot: Some(0),
-    sys_col_li: Vec::new(),
-    filter: None,
-    tier_policy: TierPolicy::HOT_ONLY,
-    order_li: Vec::new(),
-  })))?;
-  let sort = plan.push_node(PlanNode::Sort {
-    input: scan,
-    key_li: order_li,
-  })?;
-  let plan = plan.with_root(sort);
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
-  assert!(
-    split
-      .exec_li
-      .iter()
-      .any(|op| matches!(op, ScanPushdown::TableScan { .. }))
-  );
-  Ok(())
 }
 
 #[test]

@@ -6,11 +6,12 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, PutMode, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch,
-  RowBuilder, RowBytes, RowRange, ShardKey, SpiRowCodec, TableSchema,
+  Handle, PutMode, RelCatalog, RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch,
+  RowBuilder, RowBytes, RowRange, ShardKey, TableSchema, decode_row_ref_with, get_bool, get_bytes,
+  get_opt_bytes, get_str, get_u8, get_u16, get_u32, get_u64,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{ColId, Datum, DecodedRow, EngineId, RowCodec, RowScratch, TenantId};
+use anydb_spi_type::{ColId, Datum, EngineId, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
 
 use crate::error::{Error, Result};
@@ -287,71 +288,6 @@ impl MailVerifyCols {
   }
 }
 
-fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&DecodedRow<'_>) -> Result<T>) -> Result<T> {
-  let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec
-    .decode_row(&[], val, &[], &mut scratch)
-    .map_err(|_| Error::Config("malformed mail row encoding"))?;
-  f(&decoded)
-}
-
-fn get_u64(row: &DecodedRow<'_>, col: ColId) -> Result<u64> {
-  match row.get(col) {
-    Some(Datum::Uint8(v)) => Ok(v),
-    _ => Err(Error::Config("expected u64 mail column")),
-  }
-}
-
-fn get_u32(row: &DecodedRow<'_>, col: ColId) -> Result<u32> {
-  match row.get(col) {
-    Some(Datum::Uint4(v)) => Ok(v),
-    _ => Err(Error::Config("expected u32 mail column")),
-  }
-}
-
-fn get_u16(row: &DecodedRow<'_>, col: ColId) -> Result<u16> {
-  match row.get(col) {
-    Some(Datum::Uint2(v)) => Ok(v),
-    _ => Err(Error::Config("expected u16 mail column")),
-  }
-}
-
-fn get_u8(row: &DecodedRow<'_>, col: ColId) -> Result<u8> {
-  match row.get(col) {
-    Some(Datum::Uint1(v)) => Ok(v),
-    _ => Err(Error::Config("expected u8 mail column")),
-  }
-}
-
-fn get_bool(row: &DecodedRow<'_>, col: ColId) -> Result<bool> {
-  match row.get(col) {
-    Some(Datum::Bool(v)) => Ok(v),
-    _ => Err(Error::Config("expected bool mail column")),
-  }
-}
-
-fn get_str(row: &DecodedRow<'_>, col: ColId) -> Result<String> {
-  match row.get(col) {
-    Some(Datum::Text(v)) => Ok(v.to_owned()),
-    _ => Err(Error::Config("expected text mail column")),
-  }
-}
-
-fn get_bytes(row: &DecodedRow<'_>, col: ColId) -> Result<Vec<u8>> {
-  match row.get(col) {
-    Some(Datum::Bytea(v)) => Ok(v.to_vec()),
-    _ => Err(Error::Config("expected bytea mail column")),
-  }
-}
-
-fn get_opt_bytes(row: &DecodedRow<'_>, col: ColId) -> Result<Option<Vec<u8>>> {
-  match row.get(col) {
-    None | Some(Datum::Null) => Ok(None),
-    Some(Datum::Bytea(v)) => Ok(Some(v.to_vec())),
-    _ => Err(Error::Config("expected optional bytea mail column")),
-  }
-}
-
 pub(crate) fn dkim_key_handle(domain_id: u64, slot: u8) -> Handle {
   let mut buf = Vec::with_capacity(9);
   buf.extend_from_slice(&ordkey::encode_u64_arr(domain_id));
@@ -374,13 +310,14 @@ pub(crate) async fn read_domain<T: RelTxn>(
   else {
     return Ok(None);
   };
-  decode_row_ref(buf.val(), |row| {
-    Ok(Some(MailDomainView {
+  let mut scratch = RowScratch::new();
+  Ok(Some(decode_row_ref_with(buf.val(), &mut scratch, |row| {
+    Ok(MailDomainView {
       tenant_id: get_u64(row, cols.tenant_id)?,
-      domain_norm: get_str(row, cols.domain_norm)?,
-      verify_token: get_bytes(row, cols.verify_token)?,
-    }))
-  })
+      domain_norm: get_str(row, cols.domain_norm)?.to_owned(),
+      verify_token: get_bytes(row, cols.verify_token)?.to_vec(),
+    })
+  })?))
 }
 
 pub(crate) async fn read_dkim_key<T: RelTxn>(
@@ -406,16 +343,17 @@ pub(crate) async fn read_dkim_key<T: RelTxn>(
   else {
     return Ok(None);
   };
-  decode_row_ref(buf.val(), |row| {
-    Ok(Some(MailDkimKeyView {
+  let mut scratch = RowScratch::new();
+  Ok(Some(decode_row_ref_with(buf.val(), &mut scratch, |row| {
+    Ok(MailDkimKeyView {
       domain_id: get_u64(row, cols.domain_id)?,
       slot: get_u8(row, cols.slot)?,
       generation: get_u32(row, cols.generation)?,
       state: get_u8(row, cols.state)?,
       enc_key_ver: get_u8(row, cols.enc_key_ver)?,
-      enc_secret: get_bytes(row, cols.enc_secret)?,
-    }))
-  })
+      enc_secret: get_bytes(row, cols.enc_secret)?.to_vec(),
+    })
+  })?))
 }
 
 pub(crate) async fn read_domain_check<T: RelTxn>(
@@ -432,8 +370,9 @@ pub(crate) async fn read_domain_check<T: RelTxn>(
   else {
     return Ok(None);
   };
-  decode_row_ref(buf.val(), |row| {
-    Ok(Some(VerifyDomainCheck {
+  let mut scratch = RowScratch::new();
+  Ok(Some(decode_row_ref_with(buf.val(), &mut scratch, |row| {
+    Ok(VerifyDomainCheck {
       domain_id: get_u64(row, cols.domain_id)?,
       tenant_id: get_u64(row, cols.tenant_id)?,
       verify_state: get_u8(row, cols.verify_state)?,
@@ -451,8 +390,8 @@ pub(crate) async fn read_domain_check<T: RelTxn>(
       next_check_ms: get_u64(row, cols.next_check_ms)?,
       last_check_code: get_u16(row, cols.last_check_code)?,
       last_check_ms: get_u64(row, cols.last_check_ms)?,
-    }))
-  })
+    })
+  })?))
 }
 
 pub(crate) async fn write_domain_check<T: RelTxn>(
@@ -510,6 +449,8 @@ pub(crate) async fn scan_host_ips<S: KvStore + Clone>(
     )
     .await?;
   let mut batch = RowBatch::new();
+  // One scratch buffer decodes every row of the scan without per-row allocation.
+  let mut scratch = RowScratch::new();
   let mut out = Vec::new();
   loop {
     let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
@@ -517,20 +458,14 @@ pub(crate) async fn scan_host_ips<S: KvStore + Clone>(
       break;
     }
     for raw in batch.iter() {
-      let host = decode_row_ref(raw.val, |row| {
-        let v6_prefix = match get_opt_bytes(row, cols.v6_prefix)? {
-          Some(bytes) => {
-            let arr: [u8; 8] = bytes
-              .as_slice()
-              .try_into()
-              .map_err(|_| Error::Config("malformed host v6_prefix"))?;
-            Some(arr)
-          }
-          None => None,
-        };
+      let host = decode_row_ref_with(raw.val, &mut scratch, |row| {
+        let v6_prefix = get_opt_bytes(row, cols.v6_prefix)?
+          .map(<[u8; 8]>::try_from)
+          .transpose()
+          .map_err(|_| RelErr::TypeMismatch(Box::from("malformed host v6_prefix")))?;
         Ok(MailHostIpView {
           host_id: get_u64(row, cols.host_id)?,
-          host_name: get_str(row, cols.host_name)?,
+          host_name: get_str(row, cols.host_name)?.to_owned(),
           v6_prefix,
         })
       })?;
@@ -552,8 +487,9 @@ pub(crate) async fn update_host_ptr_ready<T: RelTxn>(
   let existing = txn
     .get(sys_table_id::MAIL_HOST_HEALTH, &shard, &handle, &[])
     .await?;
+  let mut scratch = RowScratch::new();
   let (health_state, v6_egress_ok, last_heartbeat_ms, last_self_check_ms) = match existing {
-    Some(buf) => decode_row_ref(buf.val(), |row| {
+    Some(buf) => decode_row_ref_with(buf.val(), &mut scratch, |row| {
       Ok((
         get_u8(row, cols.health_state)?,
         get_bool(row, cols.v6_egress_ok)?,

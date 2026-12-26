@@ -25,7 +25,7 @@ const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 /// Validated 24-bit keyspace identifier (`0..=0x00FF_FFFF`).
 ///
 /// The inner field is private so callers cannot construct an out-of-range id
-/// that would truncate inside [`Self::api_v2_prefix`] and widen a scan range.
+/// that would truncate inside [`Self::prefix_bytes`] and widen a scan range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct KeyspaceId(u32);
@@ -51,8 +51,11 @@ impl KeyspaceId {
   }
 
   /// Encodes the 4-byte physical prefix: `[b'x', id[2], id[1], id[0]]`.
+  ///
+  /// AnyDB's native symmetric storage keeps each 24-bit keyspace ordered as the
+  /// half-open byte interval `[x<id>, next_prefix)`.
   #[inline]
-  pub const fn api_v2_prefix(self) -> [u8; 4] {
+  pub const fn prefix_bytes(self) -> [u8; 4] {
     let be = self.0.to_be_bytes();
     [KEYSPACE_MARKER, be[1], be[2], be[3]]
   }
@@ -60,13 +63,13 @@ impl KeyspaceId {
   /// Exclusive upper bound of this keyspace.
   ///
   /// Every keyspace below the 24-bit maximum ends at the prefix of the next
-  /// identifier; the final keyspace ends at `b'y'`.
+  /// identifier; the final keyspace `xFFFFFF` ends at `b'y'`.
   #[inline]
-  pub const fn api_v2_upper_bound(self) -> KeyspaceUpperBound {
+  pub const fn upper_bound(self) -> KeyspaceUpperBound {
     if self.0 >= MAX_KEYSPACE_ID {
       return KeyspaceUpperBound::from_tag(KEYSPACE_END);
     }
-    KeyspaceUpperBound::from_prefix(Self(self.0 + 1).api_v2_prefix())
+    KeyspaceUpperBound::from_prefix(Self(self.0 + 1).prefix_bytes())
   }
 }
 
@@ -242,8 +245,8 @@ impl KeyspaceCodec {
     Self {
       id,
       name: Box::from(name),
-      prefix: id.api_v2_prefix(),
-      end_key: id.api_v2_upper_bound(),
+      prefix: id.prefix_bytes(),
+      end_key: id.upper_bound(),
     }
   }
 
@@ -253,8 +256,8 @@ impl KeyspaceCodec {
     Self {
       id,
       name: Box::from(""),
-      prefix: id.api_v2_prefix(),
-      end_key: id.api_v2_upper_bound(),
+      prefix: id.prefix_bytes(),
+      end_key: id.upper_bound(),
     }
   }
 

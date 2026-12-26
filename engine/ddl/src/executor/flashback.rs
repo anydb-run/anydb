@@ -22,11 +22,13 @@ use log::warn;
 
 use super::{
   BackfillRange, DdlCall, DdlExecutor, FLASHBACK_COMMIT_BATCH, FLASHBACK_SCAN_PAGE,
-  FlashbackOutcome, index_range_li, read_table_at, validate_column_li, validate_table,
+  FlashbackOutcome, index_range_li, read_table_at,
+  safepoint::{arm_kv_slot, release_kv_slot},
+  validate_column_li, validate_table,
 };
 use crate::{
   error::{Error, Result, commit_ddl_txn_mutations},
-  gc::SafePointPlane,
+  gc::{SafePointPlane, SafePointSet},
 };
 
 /// Seconds a flashback barrier pins the GC safe point below its target.
@@ -38,82 +40,107 @@ const FLASHBACK_TABLE_LOCK_MODE: u8 = 7;
 /// Holder identifier of the single flashback table-lock owner.
 const FLASHBACK_TABLE_LOCK_HOLDER: u64 = 0;
 
-/// GC barriers pinning both the data keyspace and the control-plane keyspace.
-struct SharedFlashbackBarrier<'a, P: SafePointPlane> {
+/// GC barriers pinning both the data keyspace and the control-plane keyspace
+/// in durable KV (`SYS_GC_LEASE`) alongside local [`SafePointPlane`] state.
+struct SharedFlashbackBarrier<'a, B: KvStore, P: SafePointPlane> {
+  data_backend: &'a B,
+  sys_backend: &'a B,
+  kv_mirror: SafePointSet,
   safe_point: &'a P,
   keyspace_id: u32,
   data_reg: SafePointRegistration,
   sys: Option<(u32, SafePointRegistration)>,
   target_ts: u64,
   last_renew: Instant,
-  data_armed: bool,
-  sys_armed: bool,
+  data_kv_armed: bool,
+  data_local_armed: bool,
+  sys_kv_armed: bool,
+  sys_local_armed: bool,
 }
 
-impl<P: SafePointPlane> SharedFlashbackBarrier<'_, P> {
-  /// Renews every held barrier once its renewal interval elapses.
-  fn renew_if_due(&mut self) -> Result<()> {
+impl<B: KvStore, P: SafePointPlane> SharedFlashbackBarrier<'_, B, P> {
+  /// Renews every held KV and local barrier once its renewal interval elapses.
+  async fn renew_if_due(&mut self, budget: TimeoutBudget) -> Result<()> {
     if self.last_renew.elapsed().as_secs() < FLASHBACK_BARRIER_RENEW_SEC {
       return Ok(());
     }
-    let now = Instant::now();
-    self.safe_point.set_barrier(
-      self.keyspace_id,
-      self.data_reg.service_id(),
-      self.target_ts,
-      FLASHBACK_BARRIER_TTL_SEC,
-      now,
-    )?;
+    arm_kv_slot(
+      &self.kv_mirror,
+      self.data_backend,
+      self.safe_point,
+      (self.keyspace_id, self.data_reg.service_id()),
+      (self.target_ts, FLASHBACK_BARRIER_TTL_SEC),
+      budget,
+    )
+    .await?;
     if let Some((sys_ks, sys_reg)) = &self.sys {
-      self.safe_point.set_barrier(
-        *sys_ks,
-        sys_reg.service_id(),
-        self.target_ts,
-        FLASHBACK_BARRIER_TTL_SEC,
-        now,
-      )?;
+      arm_kv_slot(
+        &self.kv_mirror,
+        self.sys_backend,
+        self.safe_point,
+        (*sys_ks, sys_reg.service_id()),
+        (self.target_ts, FLASHBACK_BARRIER_TTL_SEC),
+        budget,
+      )
+      .await?;
     }
-    self.last_renew = now;
+    self.last_renew = Instant::now();
     Ok(())
   }
 
-  /// Releases all armed barriers and returns the first error if any fails.
-  fn release(mut self) -> Result<()> {
-    let now = Instant::now();
-    let data_res =
-      self
-        .safe_point
-        .delete_barrier(self.keyspace_id, self.data_reg.service_id(), now);
-    self.data_armed = data_res.is_err();
-    let sys_res = match &self.sys {
+  /// Releases all armed KV and local barriers and returns the first error if any fails.
+  async fn release(mut self) -> Result<()> {
+    let (data_kv_res, data_local_res) = release_kv_slot(
+      &self.kv_mirror,
+      self.data_backend,
+      self.safe_point,
+      self.keyspace_id,
+      self.data_reg.service_id(),
+    )
+    .await;
+    self.data_kv_armed = data_kv_res.is_err();
+    self.data_local_armed = data_local_res.is_err();
+    let (sys_kv_res, sys_local_res) = match &self.sys {
       Some((sys_ks, sys_reg)) => {
-        let res = self
-          .safe_point
-          .delete_barrier(*sys_ks, sys_reg.service_id(), now);
-        self.sys_armed = res.is_err();
-        res.map(|_| ())
+        let (kv_res, local_res) = release_kv_slot(
+          &self.kv_mirror,
+          self.sys_backend,
+          self.safe_point,
+          *sys_ks,
+          sys_reg.service_id(),
+        )
+        .await;
+        self.sys_kv_armed = kv_res.is_err();
+        self.sys_local_armed = local_res.is_err();
+        (kv_res, local_res)
       }
-      None => Ok(()),
+      None => (Ok(()), Ok(())),
     };
-    data_res?;
-    sys_res
+    data_kv_res?;
+    data_local_res?;
+    sys_kv_res?;
+    sys_local_res
   }
 }
 
-impl<P: SafePointPlane> Drop for SharedFlashbackBarrier<'_, P> {
+impl<B: KvStore, P: SafePointPlane> Drop for SharedFlashbackBarrier<'_, B, P> {
   fn drop(&mut self) {
-    if self.data_armed {
+    if self.data_kv_armed || self.data_local_armed {
       warn!(
-        "flashback data barrier {} was dropped before release",
-        self.data_reg.service_id()
+        "flashback data barrier {} was dropped before release (kv_armed={}, local_armed={})",
+        self.data_reg.service_id(),
+        self.data_kv_armed,
+        self.data_local_armed
       );
     }
-    if self.sys_armed
+    if (self.sys_kv_armed || self.sys_local_armed)
       && let Some((_, sys_reg)) = &self.sys
     {
       warn!(
-        "flashback sys barrier {} was dropped before release",
-        sys_reg.service_id()
+        "flashback sys barrier {} was dropped before release (kv_armed={}, local_armed={})",
+        sys_reg.service_id(),
+        self.sys_kv_armed,
+        self.sys_local_armed
       );
     }
   }
@@ -191,9 +218,14 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     let keyspace_id = self.keyspace().id().get();
     let sys_keyspace_id = self.sys_keyspace().id().get();
-    for ks in [keyspace_id, sys_keyspace_id] {
-      let bound = safe_point.gc_bound(ks)?;
-      if target_ts < bound.min() {
+    let kv_mirror = SafePointSet::new();
+    for (ks, ks_backend) in [
+      (keyspace_id, self.backend()),
+      (sys_keyspace_id, self.sys_backend()),
+    ] {
+      let local_bound = safe_point.gc_bound(ks)?;
+      let kv_bound = kv_mirror.kv_gc_bound(ks_backend, ks, budget).await?;
+      if target_ts < local_bound.min() || target_ts < kv_bound.min() {
         return Err(Error::FlashbackRejected(
           "target timestamp is below the GC safe point",
         ));
@@ -202,15 +234,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     // A task identifier makes the barrier unique per call, so two concurrent
     // flashbacks never overwrite each other's protected timestamp.
     let nonce = self.next_task_id(current_ts, budget).await?;
-    let now = Instant::now();
     let data_reg = SafePointRegistration::new(self.keyspace(), KeyspaceSlot::Sys, 0, nonce);
-    safe_point.set_barrier(
-      keyspace_id,
-      data_reg.service_id(),
-      target_ts,
-      FLASHBACK_BARRIER_TTL_SEC,
-      now,
-    )?;
+    arm_kv_slot(
+      &kv_mirror,
+      self.backend(),
+      safe_point,
+      (keyspace_id, data_reg.service_id()),
+      (target_ts, FLASHBACK_BARRIER_TTL_SEC),
+      budget,
+    )
+    .await?;
     let sys = (sys_keyspace_id != keyspace_id).then(|| {
       (
         sys_keyspace_id,
@@ -218,39 +251,65 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       )
     });
     if let Some((sys_ks, sys_reg)) = &sys
-      && let Err(err) = safe_point.set_barrier(
-        *sys_ks,
-        sys_reg.service_id(),
-        target_ts,
-        FLASHBACK_BARRIER_TTL_SEC,
-        now,
+      && let Err(err) = arm_kv_slot(
+        &kv_mirror,
+        self.sys_backend(),
+        safe_point,
+        (*sys_ks, sys_reg.service_id()),
+        (target_ts, FLASHBACK_BARRIER_TTL_SEC),
+        budget,
       )
+      .await
     {
-      if let Err(release_err) = safe_point.delete_barrier(keyspace_id, data_reg.service_id(), now) {
+      let (kv_rel, local_rel) = release_kv_slot(
+        &kv_mirror,
+        self.backend(),
+        safe_point,
+        keyspace_id,
+        data_reg.service_id(),
+      )
+      .await;
+      if let Err(release_err) = kv_rel.and(local_rel) {
         warn!("flashback data barrier released after sys arm failure: {release_err}");
       }
       return Err(err);
     }
     let mut barrier = SharedFlashbackBarrier {
+      data_backend: self.backend(),
+      sys_backend: self.sys_backend(),
+      kv_mirror,
       safe_point,
       keyspace_id,
       data_reg,
       sys,
       target_ts,
-      last_renew: now,
-      data_armed: true,
-      sys_armed: sys_keyspace_id != keyspace_id,
+      last_renew: Instant::now(),
+      data_kv_armed: true,
+      data_local_armed: true,
+      sys_kv_armed: sys_keyspace_id != keyspace_id,
+      sys_local_armed: sys_keyspace_id != keyspace_id,
     };
     let mut pin_ok = true;
-    for ks in [keyspace_id, sys_keyspace_id] {
+    for (ks, ks_backend) in [
+      (keyspace_id, self.backend()),
+      (sys_keyspace_id, self.sys_backend()),
+    ] {
       let protected = safe_point.gc_bound(ks)?;
-      if protected.txn_safe_point > target_ts || protected.min() > target_ts {
+      let kv_protected = barrier
+        .kv_mirror
+        .kv_gc_bound(ks_backend, ks, budget)
+        .await?;
+      if protected.txn_safe_point > target_ts
+        || protected.min() > target_ts
+        || kv_protected.txn_safe_point > target_ts
+        || kv_protected.min() > target_ts
+      {
         pin_ok = false;
         break;
       }
     }
     if !pin_ok {
-      if let Err(err) = barrier.release() {
+      if let Err(err) = barrier.release().await {
         warn!("flashback barrier released without pinning the safe point: {err}");
       }
       return Err(Error::FlashbackRejected(
@@ -271,7 +330,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       .await;
     // A barrier that cannot be released keeps the safe point pinned, so the
     // failure is reported instead of being swallowed by the diff result.
-    let release_result = barrier.release();
+    let release_result = barrier.release().await;
     match (result, release_result) {
       (Ok(outcome), Ok(())) => Ok(outcome),
       (Ok(_), Err(err)) => Err(err),
@@ -282,7 +341,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Streams the row and index diffs and commits them in bounded batches.
   async fn apply_shared_diff<P: SafePointPlane>(
     &self,
-    barrier: &mut SharedFlashbackBarrier<'_, P>,
+    barrier: &mut SharedFlashbackBarrier<'_, B, P>,
     ctx: SharedDiff<'_>,
   ) -> Result<FlashbackOutcome> {
     let SharedDiff {
@@ -356,7 +415,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut deleted_n = 0;
     for range in &range_li {
       let span = range.to_kv_bounds();
-      barrier.renew_if_due()?;
+      barrier.renew_if_due(budget).await?;
       let (applied, deleted) = self
         .diff_snapshot_chunked(
           &span,
@@ -375,7 +434,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let autoid_span = autoid_range.to_kv_bounds();
     let mut autoid_writer = DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
     let autoid_before = applied_n + deleted_n;
-    barrier.renew_if_due()?;
+    barrier.renew_if_due(budget).await?;
     let (applied, deleted) = self
       .diff_snapshot_chunked(
         &autoid_span,
@@ -408,7 +467,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     hlc_pair: (HlcTs, HlcTs),
     writer: &mut DiffWriter<'_, B>,
     abort: &AbortToken,
-    barrier: &mut SharedFlashbackBarrier<'_, P>,
+    barrier: &mut SharedFlashbackBarrier<'_, B, P>,
   ) -> Result<(usize, usize)> {
     let (target_hlc, current_hlc) = hlc_pair;
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());
@@ -422,7 +481,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       if let Some(kind) = writer.budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
       }
-      barrier.renew_if_due()?;
+      barrier.renew_if_due(writer.budget).await?;
       let stale_li = scan_at_limit(writer.backend, &cursor, end, target_hlc, writer.budget).await?;
       let current_li =
         scan_at_limit(writer.backend, &cursor, end, current_hlc, writer.budget).await?;

@@ -1,10 +1,12 @@
 use anydb_catalog::TableMeta;
 
-use super::*;
+use super::{
+  exists::{TwoDistinctState, exists_ne_outer_col, init_decorrelated_exists},
+  key::direct_col_slot,
+  plan::*,
+  *,
+};
 use crate::scan::encode_pk_prefix_ordered;
-use super::exists::{TwoDistinctState, exists_ne_outer_col, init_decorrelated_exists};
-use super::key::direct_col_slot;
-use super::plan::*;
 
 /// Inline encoded primary-key prefix (`l_orderkey` is 9 bytes, keeping the
 /// common single-column key off the heap).
@@ -355,11 +357,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ProbeResidual<'_, D, P, B> {
       return Ok(());
     }
     for &row_index in group_row_li {
-      fill_outer_stack(
-        self.outer,
-        self.parent_outer,
-        &self.rows[row_index],
-      );
+      fill_outer_stack(self.outer, self.parent_outer, &self.rows[row_index]);
       let mut hit = false;
       for (step, payload) in payload_rows.iter().enumerate() {
         self.ctx.tick(step)?;
@@ -618,19 +616,16 @@ impl<B: KvStore> DecorrelatedExists<B> {
           .iter()
           .map(|state| (Some(state.cursor.as_slice()), state.end.as_deref()))
           .collect();
-        let page_li = {
-          let mut txn = ctx.race(txn.lock()).await?;
-          ctx
-            .race(store.scan_projected_row_range_page_li(
-              &mut txn,
-              &bound_li,
-              row_limit,
-              budget,
-              projection,
-            ))
-            .await?
-            .map_err(Error::from)?
-        };
+        let page_li =
+          {
+            let mut txn = ctx.race(txn.lock()).await?;
+            ctx
+              .race(store.scan_projected_row_range_page_li(
+                &mut txn, &bound_li, row_limit, budget, projection,
+              ))
+              .await?
+              .map_err(Error::from)?
+          };
         let mut next_active_li = Vec::with_capacity(active_li.len());
         for (mut state, (page_rows, next_begin)) in active_li.into_iter().zip(page_li) {
           for row in &page_rows {

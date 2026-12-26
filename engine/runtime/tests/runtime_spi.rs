@@ -6,9 +6,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, Tso};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::db_key;
-use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
+use anydb_ddl::{GC_LIFE_TIME_MS, GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet, Error as RuntimeError,
@@ -19,6 +19,7 @@ use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot};
 use hio::Runtime;
 use hio_exec::timeout;
 use hio_sync::AbortSource;
+use hlc_clock::HlcTs;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 type TestRuntime = CoreClusterRuntime<ScopedMemKvStore, BackgroundCdcFeed>;
@@ -214,6 +215,94 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
 
     sys_feed.abort();
     pg_feed.abort();
+    Ok(())
+  }))
+}
+
+#[test]
+fn kv_safe_point_persists_across_independent_node_runtimes() -> TestResult {
+  let runtime = Runtime::new()?;
+  runtime.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    // Advance physical clock past GC_LIFE_TIME_MS so GcAdvance horizon > 0.
+    cluster
+      .store()
+      .set_clock(HlcTs::new(GC_LIFE_TIME_MS + 10_000, 0));
+    let rt_node_a = build_runtime(&cluster)?;
+    let rt_node_b = build_runtime(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let sys_id = rt_node_a
+      .keyspace()
+      .keyspace_id(KeyspaceSlot::Sys)
+      .ok_or("missing sys id")?
+      .get();
+
+    // Node B registers a durable KV safe-point barrier at ts = 100 in `SYS_GC_LEASE`.
+    let reg_b = rt_node_b
+      .register_kv_safe_point(KeyspaceSlot::Sys, (1, 9), Tso::new(100), 60, budget)
+      .await?;
+
+    // Node A acquires `SYS_GC_LEASE` and runs `advance_gc` using its own isolated `SafePointSet`.
+    let owner_a = LeaseOwnerId::new([0x11_u8; 16]);
+    let lease_a = rt_node_a
+      .catalog()
+      .acquire_gc_lease(sys_id, owner_a, 0, 60_000, budget)
+      .await?
+      .ok_or("node A gc lease")?;
+    let stamp_a = GcLeaseStamp {
+      keyspace_id: sys_id,
+      owner_id: owner_a.get(),
+      lease_epoch: lease_a.lease_epoch,
+    };
+    let queue_a = RefCell::new(GcQueue::new());
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let _ = advance_gc(
+      &queue_a,
+      rt_node_a.keyspace().sys_codec(),
+      rt_node_a.safe_point().as_ref(),
+      rt_node_a.keyspace().sys(),
+      GcRun {
+        policy: GcAdvance {
+          stamp: stamp_a,
+          candidate: 500,
+          ttl: 60,
+        },
+        budget,
+        abort: &token,
+      },
+    )
+    .await?;
+    let bound_clamped = rt_node_a.kv_gc_bound(KeyspaceSlot::Sys, budget).await?;
+    assert_eq!(bound_clamped.gc_safe_point, 100);
+    assert_eq!(bound_clamped.txn_safe_point, 100);
+
+    // After Node B unregisters its KV barrier, Node A advances the persisted watermark to 500.
+    assert_eq!(
+      reg_b
+        .unregister_kv(rt_node_b.keyspace().sys(), budget)
+        .await?,
+      Tso::ZERO
+    );
+    let _ = advance_gc(
+      &queue_a,
+      rt_node_a.keyspace().sys_codec(),
+      rt_node_a.safe_point().as_ref(),
+      rt_node_a.keyspace().sys(),
+      GcRun {
+        policy: GcAdvance {
+          stamp: stamp_a,
+          candidate: 500,
+          ttl: 60,
+        },
+        budget,
+        abort: &token,
+      },
+    )
+    .await?;
+    let bound_after = rt_node_b.kv_gc_bound(KeyspaceSlot::Sys, budget).await?;
+    assert_eq!(bound_after.gc_safe_point, 500);
+    assert_eq!(bound_after.txn_safe_point, 500);
     Ok(())
   }))
 }

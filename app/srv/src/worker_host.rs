@@ -2,6 +2,8 @@
 
 mod generic;
 #[cfg(feature = "role-sql")]
+mod s3_event;
+#[cfg(feature = "role-sql")]
 mod sql;
 
 pub use self::generic::{GenericWorkerHost, HostOpGate};
@@ -39,10 +41,10 @@ mod sql_host {
   use anydb_tenant::ResourceRecord;
   use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
   use ihash::{HashMap, HashMapExt};
-  use serde::Serialize;
 
   use super::{
     HostOpGate, HostOpGuard, build_obj_adapters,
+    s3_event::S3EventPayload,
     sql::{ServerSqlBinding, ServerSqlTx},
   };
   #[cfg(feature = "mail_send")]
@@ -54,13 +56,6 @@ mod sql_host {
     obj: HashMap<Box<str>, ObjHostAdapter<O>>,
     bucket_spec_li: Vec<BucketBindingSpec>,
     email: HashMap<Box<str>, EmailBindingSpec>,
-  }
-
-  #[derive(Serialize)]
-  struct S3PutEventPayload<'a> {
-    bucket: &'a str,
-    key: &'a str,
-    size: usize,
   }
 
   /// Per-core `!Send` host used by one server worker runtime.
@@ -188,9 +183,9 @@ mod sql_host {
       tenant_id: u64,
       binding: &str,
       key: &str,
-      event_kind: &str,
-      payload: Vec<u8>,
+      event_payload: &S3EventPayload,
     ) -> WorkerResult<()> {
+      let event_kind = event_payload.event_kind()?.as_str();
       let Some(tenant) = TenantId::new(tenant_id) else {
         return Ok(());
       };
@@ -205,6 +200,7 @@ mod sql_host {
       if !plane.has_rules(tenant, EngineId::S3, false) {
         return Ok(());
       }
+      let payload = event_payload.encode()?;
       let input = EventInput {
         engine_id: EngineId::S3,
         source_path: format!("s3/{binding}/{}", key.trim_start_matches('/')),
@@ -214,7 +210,10 @@ mod sql_host {
       let occurred_ms = match self.trigger_ts.get() {
         0 => SystemTime::now()
           .duration_since(UNIX_EPOCH)
-          .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)),
+          .map_or(0, |dur| match u64::try_from(dur.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => u64::MAX,
+          }),
         ts => ts,
       };
       let occ_seq = self.event_seq.get().wrapping_add(1);
@@ -474,21 +473,10 @@ mod sql_host {
       let _guard = HostOpGuard::enter(&self.host.op_gate);
       let res = self.adapter.put(key, data, opt).await?;
       if res.is_some() {
-        let payload = sonic_rs::to_vec(&S3PutEventPayload {
-          bucket: &self.binding,
-          key,
-          size: data.len(),
-        })
-        .map_err(|err| WorkerErr::Obj(format!("encode s3 put event failed: {err}").into()))?;
+        let payload = S3EventPayload::put(data.len() as u64);
         self
           .host
-          .emit_s3_event(
-            self.host.active_tenant_raw(),
-            &self.binding,
-            key,
-            "put",
-            payload,
-          )
+          .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
           .await?;
       }
       Ok(res)
@@ -500,11 +488,12 @@ mod sql_host {
       let deleted = deleted_idx_li.len();
       if deleted > 0 {
         let tenant_id = self.host.active_tenant_raw();
+        let payload = S3EventPayload::delete();
         for idx in deleted_idx_li {
           if let Some(key) = key_li.get(idx) {
             self
               .host
-              .emit_s3_event(tenant_id, &self.binding, key, "delete", b"{}".to_vec())
+              .emit_s3_event(tenant_id, &self.binding, key, &payload)
               .await?;
           }
         }
@@ -691,5 +680,9 @@ mod sql_host {
   }
 }
 
+#[cfg(feature = "role-sql")]
+pub use self::s3_event::{
+  S3_EVENT_PAYLOAD_MAGIC, S3_EVENT_PAYLOAD_VERSION, S3EventKind, S3EventPayload,
+};
 #[cfg(feature = "role-sql")]
 pub use self::sql_host::{ServerObjBinding, ServerWorkerHost};

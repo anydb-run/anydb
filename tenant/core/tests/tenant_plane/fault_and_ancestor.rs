@@ -144,7 +144,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
     let cold_entries = outbox_entries(&cold_sink);
     assert_eq!(cold_entries.len(), 1);
     assert_eq!(cold_entries[0].2.runner_tenant_id, parent.get());
-    assert_eq!(cold_entries[0].2.origin_tenant_id, child.get());
+    assert_eq!(cold_entries[0].1.tenant_id, child.get());
     assert_ne!(cold_entries[0].2.runner_tenant_id, sibling.get());
 
     // Non-SYS event on child only matches child's PG rule, never ancestor/sibling rules.
@@ -524,7 +524,7 @@ fn if22_create_tenant_and_outbox_event_commit_or_rollback_atomically() {
       .collect();
     assert_eq!(outbox_rows.len(), 1);
     let env = outbox_rows[0].1.decode_envelope().expect("env");
-    assert_eq!(env.origin_tenant_id, created_id.get());
+    assert_eq!(outbox_rows[0].1.tenant_id, created_id.get());
     assert_eq!(env.runner_tenant_id, TenantId::ROOT.get());
     assert_eq!(env.source_path, "sys/tenant");
     assert_eq!(env.event_kind, "create");

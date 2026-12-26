@@ -8,13 +8,13 @@ use anydb_pg_engine::{
   cdc_feed::BackgroundCdcFeed,
   config::RetryCfg as PgRetryCfg,
   instance::topology::{
-    run_topology_unpinned_with_boot_io_seeded, run_topology_with_resolved_io_seeded,
+    run_topology_unpinned_with_boot_io_seeded_with_stop,
+    run_topology_with_resolved_io_seeded_with_stop,
   },
   resolve_topology_plan,
 };
 use anydb_plugin_core::PluginSet;
 use anydb_spi_type::EngineId;
-use hio::try_spawn_local_in;
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::Notify;
 
@@ -26,7 +26,9 @@ mod worker_boot;
 use bus::{CoreBuses, WorkerExitGuard, send_stop_all};
 pub(super) use cancel::{CancelPlan, WorkerCancel};
 pub use cancel::{cancel_server_cnt, check_cancel_core_cnt};
-use core0_relay::{spawn_core_stop_relay, spawn_core0_coord};
+use core0_relay::{
+  spawn_backend_extra_watcher, spawn_backend_stop_bridges, spawn_core_stop_relay, spawn_core0_coord,
+};
 use worker_boot::{SqlWorkerInputs, WorkerTopoFlags, drive_sql_worker};
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
@@ -45,7 +47,6 @@ use crate::{
     node,
     node_kv::{KvNodeMesh, NodeKvBootOpts},
     node_obj::{boot_node_obj_with_cache, core_io_ctx_cfg_for_core_with_cache},
-    pg::sched::BACKGROUND_GROUP,
   },
 };
 
@@ -310,12 +311,16 @@ fn topology_until_impl(
   let worker_exit_rx_slot = buses.worker_exit_rx_slot;
   let worker_exit_slots = buses.worker_exit_slots;
   let core_boot_tx_slots = buses.core_boot_tx_slots;
+  let backend_boot_slots = buses.backend_boot_slots;
+  let backend_booted_tx_li = buses.backend_booted_tx_li;
 
   let runtime = TopologyRuntime {
     plugin_set,
     boot: move |e_cfg, core_idx: usize| {
       let d_cfg = boot_cfg.clone();
       let c_rx = take_slot(&core_stop_slots, core_idx, "stop_rx");
+      let b_pair = take_slot(&backend_boot_slots, core_idx, "backend_boot");
+      let booted_tx = backend_booted_tx_li.get(core_idx).cloned();
       let e_rx = boot_ext_stop_rx.clone();
       let stop_tx_all = boot_stop_tx_li.clone();
       let core0_err_sender = core0_err_tx.clone();
@@ -331,6 +336,7 @@ fn topology_until_impl(
         .and_then(|i| core_boot_tx_slots.get(i).cloned());
       async move {
         let core_stop = Shutdown::new();
+        let backend_stop = Shutdown::new();
         let c_rx = match c_rx {
           Ok(rx) => rx,
           Err(err) => {
@@ -339,6 +345,18 @@ fn topology_until_impl(
             return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
           }
         };
+        let (b_stop_rx, b_done_tx) = match b_pair {
+          Ok(pair) => pair,
+          Err(err) => {
+            core_stop.trigger();
+            send_stop_all(&stop_tx_all, false);
+            return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
+          }
+        };
+        if let Some(tx) = booted_tx {
+          let _ = tx.try_send(());
+        }
+        let mut b_done_opt = Some(b_done_tx);
         let mut w_exit_guard = WorkerExitGuard(match w_exit_slot {
           Some(Ok(tx)) => Some(tx),
           Some(Err(err)) => {
@@ -349,6 +367,7 @@ fn topology_until_impl(
           None => None,
         });
         spawn_stop_bridge(core_stop.clone(), Some(c_rx), e_rx);
+        let boot_ok_tx = spawn_backend_stop_bridges(&core_stop, &backend_stop, b_stop_rx)?;
         if core_idx == 0
           && let (Some(i_stop_res), Some(w_exit_res)) = (i_stop_tx, w_exit_rx)
         {
@@ -356,6 +375,7 @@ fn topology_until_impl(
             (Ok(tx), Ok(rx)) => (tx, rx),
             (Err(err), _) | (_, Err(err)) => {
               core_stop.trigger();
+              backend_stop.trigger();
               send_stop_all(&stop_tx_all, false);
               return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
             }
@@ -376,7 +396,7 @@ fn topology_until_impl(
           core_idx,
           mesh: &core_mesh,
           raw_cache: &raw_cache,
-          stop: &core_stop,
+          stop: &backend_stop,
         })
         .await
         .map_err(|err| {
@@ -384,37 +404,42 @@ fn topology_until_impl(
             log::error!("anydbd: core {core_idx} backend boot failed: {err}");
           }
           core_stop.trigger();
+          backend_stop.trigger();
           send_stop_all(&stop_tx_all, false);
           anydb_pg_engine::Error::Runtime(Box::new(err.to_string()))
         })?;
-        let engine_ctx = EngineCtx::from_backend(kv_backend, &e_cfg).inspect_err(|err| {
-          if !core_stop.hit() {
-            log::error!("anydbd: core {core_idx} engine init failed: {err}");
-          }
-          core_stop.trigger();
-          send_stop_all(&stop_tx_all, false);
-        })?;
-        if core_idx == 0 {
-          if !extra_handles.is_empty() {
-            let (handle_stop, stop_tx_err) = (core_stop.clone(), stop_tx_all.clone());
-            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              if let Err(err) = await_listener_li(&handle_stop, extra_handles).await {
-                handle_stop.trigger();
-                let _ = core0_err_sender.try_send(err);
-                send_stop_all(&stop_tx_err, false);
+        let engine_ctx =
+          match EngineCtx::from_backend_for_core(kv_backend, &e_cfg, node_id, core_idx) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+              if !core_stop.hit() {
+                log::error!("anydbd: core {core_idx} engine init failed: {err}");
               }
-            }) {
               core_stop.trigger();
+              backend_stop.trigger();
               send_stop_all(&stop_tx_all, false);
-              return Err(anydb_pg_engine::Error::Runtime(Box::new(format!(
-                "failed to spawn infra backend listener watcher: {err}"
-              ))));
+              let _ = await_listener_li(&backend_stop, extra_handles).await;
+              return Err(err);
             }
-          }
-        } else if let Some(boot_tx) = core_boot_tx {
-          let handoff = spawn_core_stop_relay(&core_stop, extra_handles, w_exit_guard.0.take())?;
+          };
+        let _ = boot_ok_tx.try_send(());
+        if let Some(b_done_tx) = b_done_opt.take() {
+          spawn_backend_extra_watcher(
+            &core_stop,
+            &backend_stop,
+            extra_handles,
+            b_done_tx,
+            &stop_tx_all,
+            (core_idx == 0).then_some(core0_err_sender),
+          )?;
+        }
+        if core_idx > 0
+          && let Some(boot_tx) = core_boot_tx
+        {
+          let handoff = spawn_core_stop_relay(&core_stop, w_exit_guard.0.take())?;
           if boot_tx.try_send(handoff).is_err() {
             core_stop.trigger();
+            backend_stop.trigger();
             send_stop_all(&stop_tx_all, false);
             return Err(anydb_pg_engine::Error::Runtime(Box::new(String::from(
               "SQL worker handoff slot rejected boot state",
@@ -474,30 +499,71 @@ fn topology_until_impl(
     }
   };
 
-  let boot_li = match (topo, cpu_li) {
-    (Some(topo), Some(cpu_li)) => {
-      run_topology_with_resolved_io_seeded::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
-        engine_cfg,
-        (&topo, &cpu_li, io_cfg, seed_catalog),
-        runtime,
-        &buses.infra_stop_rx,
-        &buses.src_rx,
-        worker_fn,
-      )
+  let post_stop_slots = buses.backend_stop_slots;
+  let post_booted_rx_li = buses.backend_booted_rx_li;
+  let post_flush_stop = move |core_idx: usize| {
+    let stop_slot = post_stop_slots.get(core_idx).cloned();
+    let booted_rx = post_booted_rx_li.get(core_idx).cloned();
+    async move {
+      let Some(slot) = stop_slot else {
+        return Ok(());
+      };
+      let (b_stop_tx, b_done_rx) = match slot.try_recv() {
+        Ok(pair) => pair,
+        Err(_) => return Ok(()),
+      };
+      let _ = b_stop_tx.try_send(());
+      let booted = booted_rx.is_some_and(|rx| rx.try_recv().is_ok());
+      if !booted {
+        return Ok(());
+      }
+      match b_done_rx.recv().await {
+        Ok(Ok(())) | Err(_) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+      }
     }
-    _ => run_topology_unpinned_with_boot_io_seeded::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
+  };
+
+  let boot_res = match (topo, cpu_li) {
+    (Some(topo), Some(cpu_li)) => run_topology_with_resolved_io_seeded_with_stop::<
+      NodeKvBackend,
+      BackgroundCdcFeed,
+      _,
+      _,
+      _,
+      _,
+      _,
+      _,
+    >(
+      engine_cfg,
+      (&topo, &cpu_li, io_cfg, seed_catalog),
+      runtime,
+      &buses.infra_stop_rx,
+      &buses.src_rx,
+      (worker_fn, post_flush_stop),
+    ),
+    _ => run_topology_unpinned_with_boot_io_seeded_with_stop::<
+      NodeKvBackend,
+      BackgroundCdcFeed,
+      _,
+      _,
+      _,
+      _,
+      _,
+      _,
+    >(
       engine_cfg,
       (io_cfg, seed_catalog),
       runtime,
       &buses.infra_stop_rx,
       &buses.src_rx,
-      worker_fn,
+      (worker_fn, post_flush_stop),
     ),
-  }
-  .map_err(|err| Error::Server(err.to_string()))?;
+  };
   if let Ok(err) = buses.core0_err_rx.try_recv() {
     return Err(err);
   }
+  let boot_li = boot_res.map_err(|err| Error::Server(err.to_string()))?;
   log::info!("anydbd: topology booted on {} cores", boot_li.len());
   Ok(())
 }

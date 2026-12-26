@@ -15,7 +15,9 @@ pub struct Slot(pub u64);
 pub struct ValueKey {
   /// Cluster node that originated the proposal.
   pub origin: NodeId,
-  /// Strictly increasing sequence number at `origin`.
+  /// Monotonically increasing instance incarnation at `origin`.
+  pub incarnation: u64,
+  /// Strictly increasing sequence number within `(origin, incarnation)`.
   pub seq: u64,
 }
 

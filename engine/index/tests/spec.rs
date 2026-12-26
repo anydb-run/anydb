@@ -1,13 +1,12 @@
-//! Index specification, expression, pushdown and admin-check tests.
+//! Index specification, expression and admin-check tests.
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, JsonbDoc, OrgId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
+use anydb_base::{ColId, IndexId, JsonbDoc, OrgId, OwnedDatum, SqlArray, SqlDecimal};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
   Error as IndexError, Handle, IndexSpec, Maintainer, Row, ScalarValue, compile_expr, encode_expr,
-  is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
 };
 
 mod support;
@@ -83,18 +82,6 @@ fn include_col_decode_without_table_lookup() -> TestResult {
   assert_eq!(decoded.key_li, vec![ScalarValue::Int(5)]);
   assert_eq!(decoded.include_li, vec![ScalarValue::Raw(b"abc".to_vec())]);
   assert_eq!(decoded.handle, Handle::Int(5));
-
-  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
-  meta.include_col_li = vec![ColId::new(2)];
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  meta.include_col_li.clear();
-  assert!(supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
   Ok(())
 }
 
@@ -252,73 +239,6 @@ fn case_with_odd_branch_count_is_rejected() -> TestResult {
     compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()),
     Err(IndexError::InvalidSpec("CASE branch count is odd"))
   ));
-  Ok(())
-}
-
-#[test]
-fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
-  let mut meta = IndexMeta::new(IndexId::new(3), "cover", 16_384, vec![ColId::new(1)]);
-  assert!(supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8, SqlType::Text]
-  ));
-  assert!(is_tikv_index_wire(SqlType::Uuid));
-  // Temporal, decimal, network, unknown and container encodings stay on the local path.
-  for kind in [
-    SqlType::Date,
-    SqlType::Time,
-    SqlType::Timestamp,
-    SqlType::Numeric,
-    SqlType::Jsonb,
-    SqlType::Inet,
-    SqlType::Int128,
-    SqlType::Int4Array,
-    SqlType::Unknown,
-  ] {
-    assert!(!is_tikv_index_wire(kind), "{kind:?}");
-    assert!(!supports_tikv_index_pushdown_type_li(&meta, &[kind]));
-  }
-
-  meta.state = IndexState::WriteOnly;
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  meta.state = IndexState::Public;
-  meta.key_attr_li.push(IndexKeyAttr::new("c", ""));
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  meta.key_attr_li.clear();
-  meta.expr_raw = Some(vec![0x58, 0x45]);
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  meta.expr_raw = None;
-  meta.include_col_li.push(ColId::new(2));
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8]
-  ));
-  meta.include_col_li.clear();
-  assert!(!supports_tikv_index_pushdown_type_li(&meta, &[]));
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta,
-    &[SqlType::Int8, SqlType::Text]
-  ));
-
-  let meta_empty = IndexMeta::new(IndexId::new(4), "empty", 16_384, Vec::new());
-  assert!(!supports_tikv_index_pushdown_type_li(
-    &meta_empty,
-    &[SqlType::Int8]
-  ));
-  assert!(!supports_tikv_index_pushdown_type_li(&meta_empty, &[]));
   Ok(())
 }
 

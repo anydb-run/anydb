@@ -1,10 +1,12 @@
-//! Cost-based optimizer: range pruning, pushdown splitting, statistics
+//! Cost-based optimizer: range pruning, expression utilities, statistics
 //! and join reordering.
 
 pub mod analyze;
+pub mod cost;
 pub mod decorrelate;
 pub mod elide;
 mod expr_remap;
+pub mod expr_util;
 pub mod fold;
 pub mod index;
 pub mod index_merge;
@@ -13,18 +15,17 @@ pub mod keyrange;
 pub mod limit_pushdown;
 pub mod or_factor;
 pub mod order;
-pub mod param_hint;
 pub mod pipeline;
 pub mod predicate_pushdown;
 pub mod prune;
-pub mod read;
 pub mod reorder;
-pub mod splitter;
 pub mod stat;
 
 pub use analyze::AnalyzePlan;
+pub use cost::PlanCost;
 pub use decorrelate::decorrelate_subqueries;
 pub use elide::elide_conjunct;
+pub use expr_util::{conjunct_li, expr_eq, supports_probe_runtime_filter};
 pub use fold::{fold_constants, fold_constants_with_policy};
 pub use index::{
   AccessBound, AccessChoice, AccessCost, AccessPath, AccessProbe, AccessSource, BoundCount,
@@ -34,21 +35,15 @@ pub use index::{
   select_index_merge_path, select_scan_access, select_scan_access_with_limit,
 };
 pub use index_merge::{TableMetaLookup, plan_index_merge};
-pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};
+pub use join::{
+  JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, RuntimeFilterHint,
+  RuntimeFilterKind, reorder,
+};
 pub use keyrange::{PruneResult, intersect_list, literal_key_bytes, normalize, prune_scan};
 pub use limit_pushdown::push_limit_down;
 pub use or_factor::factor_or_predicates;
-pub use param_hint::{param_schema_hint, param_schema_hint_with_value};
 pub use pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, OptimizerPipeline};
 pub use predicate_pushdown::push_predicate_down;
 pub use prune::{ColumnTyLookup, prune_columns, prune_columns_narrow_filters};
-pub use read::{CoprDispatch, ReadStrategy, ReplicaRead, StaleRead};
 pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join};
-pub use splitter::{
-  AggAnalysis, ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, LeafPushdown, LocalExec,
-  PartialAggKind, PartialColumn, PartitionTopN, PlanCost, PushdownPlan, PushdownSplitter,
-  RuntimeFilterHint, RuntimeFilterKind, ScanPushdown, ScanRuntimeStat, SplitterCtx, VectorTopN,
-  analyze_aggregate, analyze_exists_partial_agg, binary_ne_minmax_safe, conjunct_li,
-  detect_partition_top_n, detect_vector_top_n, expr_eq,
-};
 pub use stat::{ColumnStat, TOP_N_K, TableStat, TopN};

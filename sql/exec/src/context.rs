@@ -17,7 +17,6 @@ use anydb_base::{
   TimeoutBudget, TimeoutKind, now_us,
 };
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_plan::opt::ScanRuntimeStat;
 use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect};
 use hio::Either;
@@ -80,6 +79,19 @@ pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
 #[inline]
 pub fn is_internal_request_source(request_source: Option<&str>) -> bool {
   request_source.is_some_and(|source| source.starts_with("internal_"))
+}
+
+/// Runtime counters collected from local storage scan execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStat {
+  /// Storage scan or point-lookup requests issued.
+  pub request_cnt: u64,
+  /// Keys scanned.
+  pub key_scanned: u64,
+  /// Bytes read from storage.
+  pub byte_read: u64,
+  /// Cache hits.
+  pub cache_hit: u64,
 }
 
 /// One org-database usage bucket.
@@ -231,7 +243,7 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> {
   /// Optional cross-core scheduler client shared by analytic operators.
   pub parallel: Option<Rc<ParallelClient>>,
   /// Shared sink for the scan runtime counters of the last execution.
-  pub scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  pub scan_stat: Option<Rc<RefCell<ScanStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
   policy: EvalPolicy,
   /// Optional system-view host for system functions and `::regclass`.
@@ -395,7 +407,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> ExecContext<D, P, B> {
   }
 
   /// Attaches the shared scan runtime counter sink.
-  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanRuntimeStat>>) -> Self {
+  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanStat>>) -> Self {
     self.scan_stat = Some(scan_stat);
     self
   }
@@ -501,7 +513,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> ExecContext<D, P, B> {
 
   /// Races one storage wait against both cancellation and the deadline.
   ///
-  /// Every TiKV, KV and lock-wait await goes through this entry so a
+  /// Every storage, KV and lock-wait await goes through this entry so a
   /// `CancelRequest` interrupts the RPC instead of waiting for the round trip.
   ///
   /// In debug builds the returned future is boxed so large storage futures

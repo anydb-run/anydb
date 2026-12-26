@@ -9,9 +9,9 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinStore, KvGinStore},
 };
-use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
+use fts_kernel::TsQuery;
 
 use crate::support::{
   TestError, allocator, begin, compact, generation_start, run, scan::page_li, search,

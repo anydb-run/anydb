@@ -116,22 +116,16 @@ async fn if11_shutdown_settles_inflight_append_replace_cancel_and_write_failure(
   log2.wait_persist_paused().await;
   let n2_b = Rc::clone(&n2);
   let t_q = spawn_local(async move { n2_b.propose(b"queued-after-ckpt".to_vec()).await });
-  let dl2 = Instant::now() + Duration::from_secs(2);
-  while n2.stats().persist_queue_len < 1 {
-    assert!(Instant::now() < dl2, "timed out waiting for t_q enqueue");
-    sleep(Duration::from_millis(1)).await;
-  }
+  assert!(matches!(
+    t_q.await.unwrap(),
+    Err(ConsensusDriverErr::Consensus(
+      quepaxa_io::ConsensusErr::ReconfigInProgress
+    ))
+  ));
 
   let n2_s = Rc::clone(&n2);
   let shut2 = spawn_local(async move { n2_s.shutdown().await });
-  while n2.stats().persist_queue_len > 0 {
-    assert!(Instant::now() < dl2, "timed out waiting for shut2 drain");
-    sleep(Duration::from_millis(1)).await;
-  }
-  assert!(matches!(
-    t_q.await.unwrap(),
-    Err(ConsensusDriverErr::Closed)
-  ));
+  sleep(Duration::from_millis(2)).await;
   assert!(matches!(
     n2.compact_through(Slot(0), b"after-close".to_vec()).await,
     Err(ConsensusDriverErr::Closed)

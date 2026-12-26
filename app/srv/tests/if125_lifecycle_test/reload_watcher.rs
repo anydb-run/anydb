@@ -20,7 +20,10 @@ use hio_chan::mpmc;
 use hio_conn::CoreStat as ServerStat;
 use hio_exec::{sleep, timeout};
 use hio_trait::{SignalKind, SignalSet};
-use sd_reload::{DrainGate, Error as ReloadErr, GracefulReload, Signal};
+use sd_reload::{
+  DrainGate, Error as ReloadErr, GracefulReload, Signal, resolve_reexec_bin as shared_resolve_bin,
+  resolve_reexec_bin_from as shared_resolve_bin_from,
+};
 
 use crate::common::{MockReload, MockState, TestResult, unique_dir};
 
@@ -191,7 +194,7 @@ fn deleted_exe_suffix_stripping_and_resolve_reexec_bin() -> TestResult {
   let resolved = resolve_reexec_bin_from(
     None,
     Some(PathBuf::from("anydbd")),
-    Some(deleted_path),
+    Some(deleted_path.clone()),
     fallback,
   );
   assert_eq!(resolved, live_bin);
@@ -203,6 +206,19 @@ fn deleted_exe_suffix_stripping_and_resolve_reexec_bin() -> TestResult {
     fallback,
   );
   assert_eq!(fallback_resolved, fallback);
+
+  // Verify shared `sd_reload` entrypoints used by both `anydbd` and `anydb-compactd` agree.
+  assert_eq!(
+    shared_resolve_bin_from(
+      None,
+      Some(PathBuf::from("anydbd")),
+      Some(deleted_path.clone()),
+      fallback
+    ),
+    live_bin
+  );
+  let shared_cli_bin = shared_resolve_bin(Some(deleted_path), fallback);
+  assert_eq!(shared_cli_bin, live_bin);
 
   let env_cfg = ReloadCfg::from_env(Duration::from_millis(250));
   assert_eq!(env_cfg.drain_timeout, Duration::from_millis(250));

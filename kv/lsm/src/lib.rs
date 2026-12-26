@@ -11,6 +11,7 @@ mod memtable;
 mod persist;
 mod read;
 mod replay;
+mod retrying_obj;
 mod scan;
 mod wal_read;
 
@@ -18,10 +19,16 @@ pub use anydb_kv_format::{
   CompressionKind, FilterKeyDomain, KeySplitFn, full_key_split, mvcc_user_key_split,
 };
 pub use anydb_spi_cache::CacheHint;
-pub use config::{AsyncLossWindow, DurabilityMode, LsmCfg, TierIoStats, TierStatSnapshot};
+pub use config::{
+  AsyncLossWindow, DEFAULT_MEMTABLE_MAX_BYTE, DurabilityMode, LsmCfg, TierIoStats, TierStatSnapshot,
+};
 pub use engine::LsmEngine;
 pub use error::{LsmErr, LsmResult};
 pub use group_commit::CommitTsGuard;
 pub use keys::{WAL_LIST_PAGE_SIZE, wal_key_str, wal_tail_key_str};
-pub use scan::ScanOpts;
-pub use wal_read::WalWindowMeta;
+pub use level_view::LevelViewStats;
+pub use retrying_obj::{RetryCfg, RetryingObj};
+pub use scan::{LOW_BYPASS_SCAN_LIMIT, ScanOpts};
+pub use wal_read::{
+  DEFAULT_WAL_CACHE_MAX_BYTES, SharedWalSegCache, WalSegCacheStats, WalWindowMeta,
+};

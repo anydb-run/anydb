@@ -1,6 +1,9 @@
 //! Valkey GC task validation, encoding and drain tests.
 
-use anydb_base::{OrgId, TimeoutBudget, VALKEY_GEN_PREFIX_LEN, ValkeyDbHead, valkey_sub_key};
+use anydb_base::{
+  OrgId, TimeoutBudget, VALKEY_ADMIN_ORG_GEN, VALKEY_GEN_PREFIX_LEN, VALKEY_SPACE_ADMIN,
+  ValkeyDbHead, valkey_gen_range_stack, valkey_sub_key, valkey_version_bounds_stack,
+};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_ddl::{
   Error as DdlError, GcQueue, GcTask, ValkeyGcTarget, valkey_gen_range, valkey_version_range,
@@ -175,6 +178,54 @@ fn valkey_gen_gc_drains_old_generation_and_preserves_adjacent_generation() -> Te
         val: b"v1".to_vec(),
       }]
     );
+    Ok(())
+  })
+}
+
+#[test]
+fn valkey_admin_generation_and_space_are_rejected_on_persist() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let queue = GcQueue::new();
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+
+    let (ag_start, ag_end) = valkey_gen_range_stack(OrgId::new(1), VALKEY_ADMIN_ORG_GEN);
+    let mut admin_gen_task = GcTask::valkey_gen(
+      11,
+      1,
+      1_000,
+      VALKEY_ADMIN_ORG_GEN,
+      vec![(ag_start.to_vec(), ag_end.to_vec())],
+    );
+    admin_gen_task.drop_ts = 1_000;
+    assert!(matches!(
+      queue.persist(&codec, &kv, &admin_gen_task, budget).await,
+      Err(DdlError::UnsafeRange(_))
+    ));
+
+    let (as_start, as_end) =
+      valkey_version_bounds_stack(OrgId::new(1), 0, VALKEY_SPACE_ADMIN, 2, 7);
+    let admin_target = ValkeyGcTarget {
+      org_gen: 0,
+      space: VALKEY_SPACE_ADMIN,
+      db_id: 2,
+      version: 7,
+    };
+    let mut admin_space_task = GcTask::valkey(
+      12,
+      1,
+      1_000,
+      admin_target,
+      vec![(as_start.to_vec(), as_end.to_vec())],
+    );
+    admin_space_task.drop_ts = 1_000;
+    assert!(matches!(
+      queue.persist(&codec, &kv, &admin_space_task, budget).await,
+      Err(DdlError::UnsafeRange(_))
+    ));
     Ok(())
   })
 }

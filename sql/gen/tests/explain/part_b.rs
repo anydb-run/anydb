@@ -1,13 +1,8 @@
 use anydb_base::{ColId, IndexId, TableId, TierPolicy};
-use anydb_gen::{
-  ExplainOption, NamedExplain, RelationName, ReplicaReadMode, RuntimeExplain, ScanExplain, explain,
-};
+use anydb_gen::{ExplainOption, NamedExplain, RelationName, RuntimeExplain, ScanExplain, explain};
 use anydb_plan::{
   JoinNode, PlanIr, PlanNode, ScanNode,
-  opt::{
-    JoinKindPlan, PlanCost, PushdownSplitter, ReplicaRead as PlanReplicaRead, ScanRuntimeStat,
-    SplitterCtx,
-  },
+  opt::{JoinKindPlan, PlanCost},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
@@ -252,48 +247,6 @@ fn iterative_explain_renders_max_allowed_depth_and_sibling_reuse() {
 }
 
 #[test]
-fn scan_explain_maps_read_strategy_and_exec_detail() {
-  let mut plan = PlanIr::new();
-  let node = plan
-    .push_node(PlanNode::Scan(Box::new(ScanNode {
-      table_id: TableId::new(1),
-      schema_sig: 1,
-      col_li: 0..0,
-      key_slot: Some(0),
-      sys_col_li: Vec::new(),
-      filter: None,
-      tier_policy: TierPolicy::HOT_ONLY,
-      order_li: Vec::new(),
-    })))
-    .expect("scan");
-  let plan = plan.with_root(node);
-  let plan_ref = plan.as_ref();
-  let ctx = SplitterCtx {
-    replica_read: PlanReplicaRead::Follower,
-    busy_threshold_ms: 5,
-    rc_check_ts: true,
-    paging_size: 128,
-    ..SplitterCtx::default()
-  };
-  let push = PushdownSplitter::<PgDialect>::new(plan_ref, ctx)
-    .split(plan.root())
-    .expect("split");
-  let stat = ScanRuntimeStat {
-    region_cnt: 3,
-    cpu_us: 77,
-    rc_check_ts: 4_200,
-    ..ScanRuntimeStat::default()
-  };
-  let scan = ScanExplain::from_pushdown(&push, Some(&stat));
-  assert_eq!(scan.replica_read.mode, ReplicaReadMode::Follower);
-  assert_eq!(scan.replica_read.busy_threshold_ms, 5);
-  assert_eq!(scan.rc_check_ts, 4_200);
-  assert_eq!(scan.exec.cpu_us, 77);
-  assert_eq!(scan.paging.first_batch_row, 128);
-  assert_eq!(scan.paging.max_batch_row, 128);
-}
-
-#[test]
 fn missing_cbo_cost_omits_cost_field() {
   let plan = sample_plan();
   let text = explain(
@@ -392,6 +345,7 @@ fn empty_scan_pushdown_is_omitted_from_text_and_json() {
       Some(&empty_scan),
     )
     .expect("explain");
+    assert!(!rendered.contains("ScanStats"), "{fmt}: {rendered}");
     assert!(!rendered.contains("ScanPushdown"), "{fmt}: {rendered}");
   }
 }

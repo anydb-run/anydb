@@ -9,7 +9,7 @@ use anydb_sql_ir::JoinKind;
 use super::normalize::visit_children;
 use crate::{
   ir::{ExprTy, PlanId, PlanIr, PlanNode, Slot},
-  opt::{keyrange::is_lossless_widening_cast, splitter::visit_expr},
+  opt::{expr_util::visit_expr, keyrange::is_lossless_widening_cast},
 };
 
 pub(super) fn remap_corr_expr(

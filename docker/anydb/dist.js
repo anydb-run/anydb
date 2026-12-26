@@ -41,7 +41,7 @@ const FALLBACK_BUILDER = 'anydb-multiarch'
 const CONTEXT_CANDIDATES = ['orbstack', 'default', 'kiri', 'vm64']
 const DOCKER_HUB_README_MAX_BYTES = 25000
 const DOCKER_HUB_SHORT_DESC =
-  'Multi-protocol distributed database (PostgreSQL, MariaDB, Valkey) on TiKV'
+  'Multi-protocol distributed database (PostgreSQL, Valkey) with symmetric storage'
 
 const PLATFORM_MAP = {
   'linux/amd64': 'x86_64-unknown-linux-gnu',
@@ -70,7 +70,9 @@ Options:
 function nativePlatform() {
   if (process.arch === 'x64') return 'linux/amd64'
   if (process.arch === 'arm64') return 'linux/arm64'
-  throw new Error(`Unsupported host arch "${process.arch}" for native Docker build`)
+  throw new Error(
+    `Unsupported host arch "${process.arch}" for native Docker build`
+  )
 }
 
 function parseArgs(argv) {

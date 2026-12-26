@@ -91,6 +91,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> SpiConsensusDriver<D, L> {
       ProposeOutcome::Persisted { key, slot } => Ok(ProposalTicket {
         key: SpiValueKey {
           origin: SpiNodeId(key.origin.0),
+          incarnation: key.incarnation,
           seq: key.seq,
         },
         slot: SpiSlot(slot.0),
@@ -130,6 +131,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> ConsensusDriver for SpiCon
     Ok(ProposalTicket {
       key: SpiValueKey {
         origin: SpiNodeId(key.origin.0),
+        incarnation: key.incarnation,
         seq: key.seq,
       },
       slot: SpiSlot(slot.0),

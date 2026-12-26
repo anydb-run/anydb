@@ -1,12 +1,6 @@
 //! Linearizable quorum replication, tombstones, version-bound payloads, and read-repair.
 
-use std::{
-  cell::{Cell, RefCell},
-  future::Future,
-  ops::ControlFlow,
-  rc::Rc,
-  time::Duration,
-};
+use std::{cell::RefCell, future::Future, ops::ControlFlow, rc::Rc, time::Duration};
 
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
@@ -23,18 +17,6 @@ use crate::{
 const DEFAULT_RESOLVE_BUDGET: Duration = Duration::from_millis(100);
 
 pub(crate) type OnlineList<B> = Vec<(usize, B)>;
-
-thread_local! {
-  static NEXT_WRITER_ID: Cell<u64> = const { Cell::new(1) };
-}
-
-fn alloc_writer_id() -> u64 {
-  NEXT_WRITER_ID.with(|cell| {
-    let cur = cell.get();
-    cell.set(cur.wrapping_add(1).max(1));
-    cur
-  })
-}
 
 /// Single storage replica participating in a WAL/Manifest quorum group.
 #[derive(Debug, Clone)]
@@ -88,13 +70,13 @@ pub(crate) struct SlotSnapshot {
 }
 
 impl<B> WalRepStore<B> {
-  /// Validates an odd replica group of size `>= 3` with unique node IDs.
-  pub fn new(replica_li: Vec<ReplicaNode<B>>) -> ObjResult<Self> {
-    Self::with_writer_id(replica_li, alloc_writer_id())
-  }
-
-  /// Validates an odd replica group with an explicit unique `writer_id`.
+  /// Validates an odd replica group of size `>= 3` with unique node IDs and non-zero `writer_id`.
   pub fn with_writer_id(replica_li: Vec<ReplicaNode<B>>, writer_id: u64) -> ObjResult<Self> {
+    if writer_id == 0 {
+      return Err(ObjErr::InvalidArg(
+        "wal replica writer_id must be non-zero".into(),
+      ));
+    }
     let cnt = replica_li.len();
     if cnt < 3 || cnt % 2 == 0 {
       return Err(ObjErr::Backend(

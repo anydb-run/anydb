@@ -19,6 +19,7 @@ pub enum BlockKind {
 
 /// Cache key uniquely addressing one exact byte range inside an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
 pub struct BlockKey {
   /// Owning shard or partition identifier.
   pub shard_id: u64,

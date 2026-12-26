@@ -12,6 +12,7 @@ use crate::{
   domain::normalize_domain,
   error::{Error, Result},
   model::{CnameBaseRecord, CnameBaseRecordKey, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL},
+  model_infra::MailAllocCategory,
   platform::MailPlane,
 };
 
@@ -41,7 +42,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     {
       return Err(Error::Conflict);
     }
-    let base_id = self.alloc_id("mail_cname_base_id").await?;
+    let base_id = self.alloc_id(MailAllocCategory::CnameBase).await?;
     let record = CnameBaseRecord {
       base_id,
       tenant_id: tenant_id.get(),

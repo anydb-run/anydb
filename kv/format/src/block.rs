@@ -1,14 +1,15 @@
 //! Prefix-compressed SST data block backed by `prefix_block` with explicit compression framing.
 
+use core::mem;
+use std::borrow::Cow;
+
 use prefix_block::{
   Block, BlockBuilder as PrefixBuilder, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
   ScanState as PrefixScanState,
 };
 
 use crate::{
-  codec::{
-    CompressionKind, checked_u32, crc32c, decode_payload, encode_payload, read_u16_le, read_u32_le,
-  },
+  codec::{CompressionKind, FormatCodec, checked_u32, crc32c, decode_payload, encode_payload},
   error::{FormatErr, FormatResult},
   sst::FORMAT_VER,
 };
@@ -19,8 +20,8 @@ pub const MIN_BLOCK_SIZE: usize = 4 * 1024;
 pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 /// Maximum recommended data block size (64 KiB).
 pub const MAX_BLOCK_SIZE: usize = 64 * 1024;
-/// Fixed block frame header length (`ver: u16 + codec: u8 + reserved: u8 + raw_len: u32`).
-pub const BLOCK_HEADER_LEN: usize = 8;
+/// Fixed block frame header length (`ver: u16 + codec: u8 + raw_len: u32`).
+pub const BLOCK_HEADER_LEN: usize = 7;
 /// Default ceiling on decoded uncompressed data block size (16 MiB).
 pub const DEFAULT_MAX_BLOCK_RAW_LEN: usize = 16 * 1024 * 1024;
 
@@ -125,17 +126,80 @@ impl BlockBuilder {
     let raw = self.inner.finish();
     let raw_len = checked_u32(raw.len())?;
     let (actual_codec, payload) = encode_payload(codec, &raw)?;
-    let _ = checked_u32(payload.len())?;
-    let mut out = Vec::with_capacity(BLOCK_HEADER_LEN + payload.len() + 4);
-    out.extend_from_slice(&FORMAT_VER.to_le_bytes());
-    out.push(actual_codec as u8);
-    out.push(0);
-    out.extend_from_slice(&raw_len.to_le_bytes());
-    out.extend_from_slice(&payload);
-    let sum = crc32c(&out);
-    out.extend_from_slice(&sum.to_le_bytes());
-    Ok(out)
+    finish_block_bytes(actual_codec, raw_len, &payload)
   }
+
+  /// Finalizes the block reusing a caller-owned [`FormatCodec`] without temporary payload copies.
+  pub fn finish_with_codec(
+    self,
+    codec: CompressionKind,
+    ctx: &mut FormatCodec,
+  ) -> FormatResult<Vec<u8>> {
+    let raw = self.inner.finish();
+    let raw_len = checked_u32(raw.len())?;
+    let (actual_codec, payload) = ctx.encode_payload_ref(codec, &raw)?;
+    finish_block_bytes(actual_codec, raw_len, payload)
+  }
+}
+
+#[repr(C, packed)]
+struct BlockHeader {
+  ver: [u8; 2],
+  codec: u8,
+  raw_len: [u8; 4],
+}
+
+const _: () = assert!(mem::size_of::<BlockHeader>() == BLOCK_HEADER_LEN);
+
+#[inline]
+fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
+  let (head, rest) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
+  *src = rest;
+  Ok(*head)
+}
+
+#[inline]
+fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
+  let (&b, rest) = src.split_first().ok_or(FormatErr::Truncated)?;
+  *src = rest;
+  Ok(b)
+}
+
+impl BlockHeader {
+  #[inline]
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.extend_from_slice(&self.ver);
+    out.push(self.codec);
+    out.extend_from_slice(&self.raw_len);
+  }
+
+  #[inline]
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      ver: take_bytes::<2>(src)?,
+      codec: take_u8(src)?,
+      raw_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
+fn finish_block_bytes(
+  actual_codec: CompressionKind,
+  raw_len: u32,
+  payload: &[u8],
+) -> FormatResult<Vec<u8>> {
+  let _ = checked_u32(payload.len())?;
+  let hdr = BlockHeader {
+    ver: FORMAT_VER.to_le_bytes(),
+    codec: actual_codec as u8,
+    raw_len: raw_len.to_le_bytes(),
+  };
+  let mut out = Vec::with_capacity(BLOCK_HEADER_LEN + payload.len() + 4);
+  hdr.write_to(&mut out);
+  out.extend_from_slice(payload);
+  let sum = crc32c(&out);
+  out.extend_from_slice(&sum.to_le_bytes());
+  Ok(out)
 }
 
 /// Value payload decoded for a single entry lookup.
@@ -153,22 +217,20 @@ fn verify_block_header(raw: &[u8]) -> FormatResult<(CompressionKind, usize, usiz
     return Err(FormatErr::Truncated);
   }
   let crc_off = raw.len() - 4;
-  let expected = read_u32_le(raw, crc_off)?;
-  let actual = crc32c(&raw[..crc_off]);
+  let (body, crc_b) = raw.split_last_chunk::<4>().ok_or(FormatErr::Truncated)?;
+  let expected = u32::from_le_bytes(*crc_b);
+  let actual = crc32c(body);
   if expected != actual {
     return Err(FormatErr::CorruptCrc { expected, actual });
   }
-  let ver = read_u16_le(raw, 0)?;
+  let mut cur = body;
+  let hdr = BlockHeader::read_from(&mut cur)?;
+  let ver = u16::from_le_bytes(hdr.ver);
   if ver != FORMAT_VER {
     return Err(FormatErr::UnsupportedVer(ver));
   }
-  if raw[3] != 0 {
-    return Err(FormatErr::InvalidBlock(Box::from(
-      "block header reserved byte must be zero",
-    )));
-  }
-  let codec = CompressionKind::from_tag(raw[2])?;
-  let raw_len = read_u32_le(raw, 4)? as usize;
+  let codec = CompressionKind::from_tag(hdr.codec)?;
+  let raw_len = u32::from_le_bytes(hdr.raw_len) as usize;
   Ok((codec, raw_len, crc_off))
 }
 
@@ -189,8 +251,12 @@ impl DataBlock {
   pub fn decode_with_limit(raw: &[u8], max_raw_len: usize) -> FormatResult<Self> {
     let (codec, raw_len, crc_off) = verify_block_header(raw)?;
     let decoded = decode_payload(codec, &raw[BLOCK_HEADER_LEN..crc_off], raw_len, max_raw_len)?;
-    let block = Block::from_bytes(decoded.into())
-      .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
+    let boxed = match decoded {
+      Cow::Borrowed(slice) => Box::from(slice),
+      Cow::Owned(vec) => vec.into_boxed_slice(),
+    };
+    let block =
+      Block::from_bytes(boxed).map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
     Ok(Self { block, codec })
   }
 

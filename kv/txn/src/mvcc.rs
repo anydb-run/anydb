@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::WriteOp;
 use hlc_clock::HlcTs;
-use ordkey::{decode_bytes, encode_bytes};
+use ordkey::{decode_bytes, decode_bytes_into, encode_bytes};
 
 const TS_TRAILER_LEN: usize = 12;
 /// Disjoint prefix for durable 2PC lock/intent records inside shard LSM storage.
@@ -72,6 +72,15 @@ pub fn encode_user_end(user_key: &[u8]) -> Vec<u8> {
   out
 }
 
+#[inline]
+fn read_ts_trailer(raw: &[u8], ts_off: usize) -> HlcTs {
+  let mut ms_arr = [0_u8; 8];
+  ms_arr.copy_from_slice(&raw[ts_off..ts_off + 8]);
+  let mut log_arr = [0_u8; 4];
+  log_arr.copy_from_slice(&raw[ts_off + 8..ts_off + 12]);
+  HlcTs::new(!u64::from_be_bytes(ms_arr), !u32::from_be_bytes(log_arr))
+}
+
 /// Decodes an MVCC key back into `(user_key, ts)`.
 pub fn decode_mvcc_key(raw: &[u8]) -> Option<(Vec<u8>, HlcTs)> {
   let ts_off = raw.len().checked_sub(TS_TRAILER_LEN)?;
@@ -79,12 +88,41 @@ pub fn decode_mvcc_key(raw: &[u8]) -> Option<(Vec<u8>, HlcTs)> {
   if used != ts_off {
     return None;
   }
-  let mut ms_arr = [0_u8; 8];
-  ms_arr.copy_from_slice(&raw[ts_off..ts_off + 8]);
-  let mut log_arr = [0_u8; 4];
-  log_arr.copy_from_slice(&raw[ts_off + 8..ts_off + 12]);
-  let ts = HlcTs::new(!u64::from_be_bytes(ms_arr), !u32::from_be_bytes(log_arr));
-  Some((user_key, ts))
+  Some((user_key, read_ts_trailer(raw, ts_off)))
+}
+
+/// Decodes an MVCC key into a caller-owned reusable `out` buffer and returns its [`HlcTs`].
+pub(crate) fn decode_mvcc_key_into(raw: &[u8], out: &mut Vec<u8>) -> Option<HlcTs> {
+  let ts_off = raw.len().checked_sub(TS_TRAILER_LEN)?;
+  let used = decode_bytes_into(raw, out).ok()?;
+  if used != ts_off {
+    out.clear();
+    return None;
+  }
+  Some(read_ts_trailer(raw, ts_off))
+}
+
+/// Extracts only the [`HlcTs`] trailer from an MVCC key without allocating a decoded key buffer.
+pub fn decode_mvcc_ts_only(raw: &[u8]) -> Option<HlcTs> {
+  let ts_off = raw.len().checked_sub(TS_TRAILER_LEN)?;
+  let prefix = &raw[..ts_off];
+  let mut off = 0_usize;
+  loop {
+    let rel = prefix.get(off..)?.iter().position(|&b| b == 0x00)?;
+    let esc_pos = off + rel;
+    let next = *prefix.get(esc_pos + 1)?;
+    match next {
+      0x00 => {
+        if esc_pos + 2 != ts_off {
+          return None;
+        }
+        break;
+      }
+      0xFF => off = esc_pos + 2,
+      _ => return None,
+    }
+  }
+  Some(read_ts_trailer(raw, ts_off))
 }
 
 /// Encodes an MVCC value tag (`0x01 || val` for Put, `0x00` for Delete tombstone).

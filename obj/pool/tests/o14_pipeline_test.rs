@@ -229,7 +229,7 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
   let jpg_shard = compact_shard_key(1, 0, m_jpg.version, &k_jpg, 0);
   assert!(drives[0].head(&jpg_shard).await.unwrap().high_entropy_hint);
 
-  // 2. Silent bitrot inside a compressed shard must fail CRC32C BEFORE tier_codec decode.
+  // 2. Silent bitrot exceeding EC parity (3 of 4+2 shards) must fail CRC32C BEFORE tier_codec decode.
   let rep = vec![b'Z'; 4096];
   let k_rot = ObjKey::parse("o14/bitrot.bin").unwrap();
   let m_rot = cluster
@@ -241,14 +241,16 @@ async fn o14_entropy_bypass_bitrot_before_decompress_cas_and_blob_pack() {
     .await
     .unwrap();
   assert_eq!(m_rot.codec, CodecKind::MzstdFrame);
-  let shard0_key = compact_shard_key(1, 0, m_rot.version, &k_rot, 0);
-  let mut s0 = drives[0].inner.get(&shard0_key).await.unwrap().data;
-  s0[0] ^= 0x40;
-  drives[0]
-    .inner
-    .put(&shard0_key, &s0, PutCond::overwrite())
-    .await
-    .unwrap();
+  for (shard_idx, drv) in drives[0..=2].iter().enumerate() {
+    let shard_key = compact_shard_key(1, 0, m_rot.version, &k_rot, shard_idx);
+    let mut bad = drv.inner.get(&shard_key).await.unwrap().data;
+    bad[0] ^= 0x40;
+    drv
+      .inner
+      .put(&shard_key, &bad, PutCond::overwrite())
+      .await
+      .unwrap();
+  }
   assert!(matches!(
     cluster.get_ec(&k_rot).await,
     Err(PoolErr::Obj(ObjErr::Corrupt { .. }))

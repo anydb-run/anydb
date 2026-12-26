@@ -38,7 +38,7 @@ pub struct ValkeyFileCfg {
   pub notify_keyspace_events: Option<String>,
 }
 
-/// Nested `.nt` keys of the storage runtime and QoS retry policy.
+/// Nested `.nt` keys of the storage runtime.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageFileCfg {
@@ -46,18 +46,6 @@ pub struct StorageFileCfg {
   pub data_dir: Option<String>,
   /// Comma separated peer node endpoints for cluster assembly.
   pub peer_endpoint_li: Option<String>,
-  /// Whether read-committed retries perform a fresh latest timestamp check.
-  pub enable_rc_check_ts: Option<bool>,
-  /// External QoS resource group.
-  pub resource_group_external: Option<String>,
-  /// Internal QoS resource group.
-  pub resource_group_internal: Option<String>,
-  /// First retry backoff in milliseconds.
-  pub backoff_base_ms: Option<u64>,
-  /// Maximum retry backoff in milliseconds.
-  pub backoff_max_ms: Option<u64>,
-  /// Maximum retry attempts.
-  pub backoff_max_attempt: Option<u32>,
 }
 
 /// Nested `.nt` keys of the auto-increment cache.
@@ -140,7 +128,7 @@ pub struct NodeFileCfg {
 pub struct FileCfg {
   /// Service configuration directory containing `dns.nt` and `mail.nt`.
   pub conf_dir: Option<String>,
-  /// API v2 keyspace prefix shared by every engine.
+  /// Logical keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
   /// Local storage directory path.
   pub data_dir: Option<String>,
@@ -148,8 +136,6 @@ pub struct FileCfg {
   pub peer_endpoint_li: Option<String>,
   /// Globally unique compute-node identifier.
   pub node_id: Option<u32>,
-  /// Register missing keyspaces on startup.
-  pub auto_create_keyspace: Option<bool>,
   /// SQL worker cores.
   pub worker_core_cnt: Option<usize>,
   /// Comma separated CPU ids.

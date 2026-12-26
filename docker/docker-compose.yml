@@ -1,4 +1,4 @@
-# Local TiKV 9 + PD 9 development cluster.
+# Local 3-node symmetric anydbd development cluster (KV + Obj + quepaxa + SQL).
 #
 # Every ${VAR} below is defined in docker/.env; this file intentionally has no
 # inline defaults.
@@ -8,176 +8,114 @@
 #   docker compose --env-file docker/.env -f docker/docker-compose.yml up -d
 #   docker/wait_ready.sh
 #
-# PD and TiKV use host networking, so the endpoints they advertise are the
-# same loopback addresses published in docker/.env: every node and every host
-# process reaches the cluster through 127.0.0.1:<port>.
+# Nodes use host networking, so peer endpoints and client ports are reachable
+# through 127.0.0.1:<port>. Wipe volumes with:
 #
-# Wipe it and start over with tool/env/reset_tikv.sh.
+#   docker compose --env-file docker/.env -f docker/docker-compose.yml down -v --remove-orphans
 
-name: anydb-tikv
+name: anydb
 
-x-pd-common: &pd-common
-  image: ${PD_IMAGE:?set PD_IMAGE in docker/.env}
-  pull_policy: always
+x-anydb-common: &anydb-common
+  image: ${ANYDB_IMAGE:?set ANYDB_IMAGE in docker/.env}
+  mem_limit: ${ANYDB_MEMORY_LIMIT}
   restart: unless-stopped
   network_mode: host
-
-x-tikv-common: &tikv-common
-  image: ${TIKV_IMAGE:?set TIKV_IMAGE in docker/.env}
-  security_opt:
-    - seccomp=./seccomp/tikv.json
-  environment:
-    - ANYDB_TIKV_IO_URING
-    - ANYDB_TIKV_SCAN_READAHEAD
-  mem_limit: ${TIKV_MEMORY_LIMIT}
-  pull_policy: always
-  restart: unless-stopped
-  network_mode: host
-  depends_on:
-    pd1:
-      condition: service_healthy
-    pd2:
-      condition: service_healthy
-    pd3:
-      condition: service_healthy
 
 services:
-  pd1:
-    <<: *pd-common
-    container_name: anydb-pd1
+  anydb1:
+    <<: *anydb-common
+    container_name: anydb-node1
     command:
-      - --name=pd1
-      - --data-dir=/pd-data
-      - --client-urls=http://127.0.0.1:${PD1_PORT}
-      - --peer-urls=http://127.0.0.1:${PD1_PEER_PORT}
-      - --advertise-client-urls=http://127.0.0.1:${PD1_PORT}
-      - --advertise-peer-urls=http://127.0.0.1:${PD1_PEER_PORT}
-      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
-      - --config=/pd.toml
+      - --conf-dir=/etc/anydb
+      - --node-id=1
+      - --data-dir=/var/lib/anydb
+      - --admin-listen=127.0.0.1:${ANYDB1_ADMIN_PORT}
+      - --peer-listen=127.0.0.1:${ANYDB1_PEER_PORT}
+      - --pg-plain-listen=127.0.0.1:${ANYDB1_PG_PORT}
     healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD1_PORT}/health']
+      test:
+        [
+          'CMD',
+          '/usr/local/bin/anydb',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '${ANYDB1_PG_PORT}',
+          'doctor',
+          '--engine',
+          'pg'
+        ]
       interval: 5s
       timeout: 3s
       retries: 30
       start_period: 10s
     volumes:
-      - ./pd.toml:/pd.toml:ro
-      - pd1_master:/pd-data
+      - ./conf:/etc/anydb:ro
+      - anydb1_data:/var/lib/anydb
 
-  pd2:
-    <<: *pd-common
-    container_name: anydb-pd2
+  anydb2:
+    <<: *anydb-common
+    container_name: anydb-node2
     command:
-      - --name=pd2
-      - --data-dir=/pd-data
-      - --client-urls=http://127.0.0.1:${PD2_PORT}
-      - --peer-urls=http://127.0.0.1:${PD2_PEER_PORT}
-      - --advertise-client-urls=http://127.0.0.1:${PD2_PORT}
-      - --advertise-peer-urls=http://127.0.0.1:${PD2_PEER_PORT}
-      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
-      - --config=/pd.toml
+      - --conf-dir=/etc/anydb
+      - --node-id=2
+      - --data-dir=/var/lib/anydb
+      - --admin-listen=127.0.0.1:${ANYDB2_ADMIN_PORT}
+      - --peer-listen=127.0.0.1:${ANYDB2_PEER_PORT}
+      - --pg-plain-listen=127.0.0.1:${ANYDB2_PG_PORT}
     healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD2_PORT}/health']
+      test:
+        [
+          'CMD',
+          '/usr/local/bin/anydb',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '${ANYDB2_PG_PORT}',
+          'doctor',
+          '--engine',
+          'pg'
+        ]
       interval: 5s
       timeout: 3s
       retries: 30
       start_period: 10s
     volumes:
-      - ./pd.toml:/pd.toml:ro
-      - pd2_master:/pd-data
+      - ./conf:/etc/anydb:ro
+      - anydb2_data:/var/lib/anydb
 
-  pd3:
-    <<: *pd-common
-    container_name: anydb-pd3
+  anydb3:
+    <<: *anydb-common
+    container_name: anydb-node3
     command:
-      - --name=pd3
-      - --data-dir=/pd-data
-      - --client-urls=http://127.0.0.1:${PD3_PORT}
-      - --peer-urls=http://127.0.0.1:${PD3_PEER_PORT}
-      - --advertise-client-urls=http://127.0.0.1:${PD3_PORT}
-      - --advertise-peer-urls=http://127.0.0.1:${PD3_PEER_PORT}
-      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
-      - --config=/pd.toml
+      - --conf-dir=/etc/anydb
+      - --node-id=3
+      - --data-dir=/var/lib/anydb
+      - --admin-listen=127.0.0.1:${ANYDB3_ADMIN_PORT}
+      - --peer-listen=127.0.0.1:${ANYDB3_PEER_PORT}
+      - --pg-plain-listen=127.0.0.1:${ANYDB3_PG_PORT}
     healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD3_PORT}/health']
+      test:
+        [
+          'CMD',
+          '/usr/local/bin/anydb',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '${ANYDB3_PG_PORT}',
+          'doctor',
+          '--engine',
+          'pg'
+        ]
       interval: 5s
       timeout: 3s
       retries: 30
       start_period: 10s
     volumes:
-      - ./pd.toml:/pd.toml:ro
-      - pd3_master:/pd-data
-
-  tikv1:
-    <<: *tikv-common
-    container_name: anydb-tikv1
-    command:
-      - --config=/tikv.toml
-      - --data-dir=/tikv-data
-      - --addr=127.0.0.1:${TIKV1_PORT}
-      - --advertise-addr=127.0.0.1:${TIKV1_PORT}
-      - --status-addr=127.0.0.1:${TIKV1_STATUS_PORT}
-      - --advertise-status-addr=127.0.0.1:${TIKV1_STATUS_PORT}
-      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
-    healthcheck:
-      test:
-        ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV1_STATUS_PORT}/status']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 15s
-    volumes:
-      - ./tikv.toml:/tikv.toml:ro
-      - tikv1_master:/tikv-data
-
-  tikv2:
-    <<: *tikv-common
-    container_name: anydb-tikv2
-    command:
-      - --config=/tikv.toml
-      - --data-dir=/tikv-data
-      - --addr=127.0.0.1:${TIKV2_PORT}
-      - --advertise-addr=127.0.0.1:${TIKV2_PORT}
-      - --status-addr=127.0.0.1:${TIKV2_STATUS_PORT}
-      - --advertise-status-addr=127.0.0.1:${TIKV2_STATUS_PORT}
-      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
-    healthcheck:
-      test:
-        ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV2_STATUS_PORT}/status']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 15s
-    volumes:
-      - ./tikv.toml:/tikv.toml:ro
-      - tikv2_master:/tikv-data
-
-  tikv3:
-    <<: *tikv-common
-    container_name: anydb-tikv3
-    command:
-      - --config=/tikv.toml
-      - --data-dir=/tikv-data
-      - --addr=127.0.0.1:${TIKV3_PORT}
-      - --advertise-addr=127.0.0.1:${TIKV3_PORT}
-      - --status-addr=127.0.0.1:${TIKV3_STATUS_PORT}
-      - --advertise-status-addr=127.0.0.1:${TIKV3_STATUS_PORT}
-      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
-    healthcheck:
-      test:
-        ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV3_STATUS_PORT}/status']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 15s
-    volumes:
-      - ./tikv.toml:/tikv.toml:ro
-      - tikv3_master:/tikv-data
+      - ./conf:/etc/anydb:ro
+      - anydb3_data:/var/lib/anydb
 
 volumes:
-  pd1_master:
-  pd2_master:
-  pd3_master:
-  tikv1_master:
-  tikv2_master:
-  tikv3_master:
+  anydb1_data:
+  anydb2_data:
+  anydb3_data:

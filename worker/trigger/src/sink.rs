@@ -227,12 +227,10 @@ pub(crate) fn item_to_entry(
   .map_err(|e| TriggerErr::InvalidRule(format!("invalid target_path: {e}").into()))?;
   let event = &item.event;
   let envelope = OutboxEnvelope {
-    origin_tenant_id: event.origin_tenant_id.get(),
     runner_tenant_id: event.runner_tenant_id.get(),
     engine_id: event.source.get(),
     source_path: event.source_path.as_ref().to_owned(),
     event_kind: event.event_kind.as_ref().to_owned(),
-    commit_ts: event.ts.physical_ms,
     trace_id: event.trace_id,
     inline_payload: event.payload.clone(),
     locator: event.locator.clone().unwrap_or_default(),
@@ -274,13 +272,7 @@ pub(crate) fn entry_to_item(
   let env = entry
     .decode_envelope()
     .map_err(|_| TriggerErr::Codec(Box::from("invalid outbox envelope")))?;
-  let origin_tenant_id = TenantId::new(env.origin_tenant_id)
-    .ok_or_else(|| TriggerErr::Codec(Box::from("zero origin_tenant_id in outbox envelope")))?;
-  if origin_tenant_id != shard_tenant {
-    return Err(TriggerErr::Codec(Box::from(
-      "origin_tenant_id does not match shard tenant",
-    )));
-  }
+  let origin_tenant_id = shard_tenant;
   let runner_tenant_id = TenantId::new(env.runner_tenant_id)
     .ok_or_else(|| TriggerErr::Codec(Box::from("zero runner_tenant_id in outbox envelope")))?;
   if env.max_attempts == 0 {
@@ -320,7 +312,7 @@ pub(crate) fn entry_to_item(
       source: EngineId::new(env.engine_id),
       source_path: env.source_path.into_boxed_str(),
       event_kind: env.event_kind.into_boxed_str(),
-      ts: HlcTs::new(env.commit_ts, 0),
+      ts: HlcTs::new(entry.enqueued_ms, 0),
       attempt: entry.attempt.max(1),
       payload: env.inline_payload,
       origin_tenant_id,

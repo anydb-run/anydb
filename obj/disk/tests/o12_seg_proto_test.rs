@@ -1,11 +1,10 @@
 use core::mem::size_of;
 
 use anydb_obj_disk::seg_proto::{
-  Bf8Header, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_HIGH_ENTROPY, ForeignFsKind, FormatGuardError,
-  FrameHeader, FrameMeta, SB_COMPAT_GEO_LOCALITY, SB_INCOMPAT_ENVELOPE_ENC,
-  SB_INCOMPAT_MULTI_REGION, SEAL_PROTO_VERSION, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC,
-  SUPERBLOCK_SLOT_OFFSETS, SealFooter, SealMetaExt, SealSlot, SegProtoErr, SegmentHeader,
-  Superblock, select_superblock_quorum, verify_raw_volume_safe_to_format,
+  Bf8Header, FRAME_FLAG_HIGH_ENTROPY, ForeignFsKind, FormatGuardError, FrameHeader, FrameMeta,
+  SEAL_PROTO_VERSION, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_OFFSETS, SealFooter,
+  SealMetaExt, SealSlot, SegProtoErr, SegmentHeader, Superblock, select_superblock_quorum,
+  verify_raw_volume_safe_to_format,
 };
 use anydb_spi_obj::{CodecKind, StreamClass};
 use zerocopy::IntoBytes;
@@ -61,10 +60,10 @@ fn superblock_four_slot_quorum_and_corruption() {
     Err(SegProtoErr::InvalidField("copy"))
   );
 
-  // Unknown/Phase-2 incompat flags must fail; compat geo locality flag mounts cleanly.
+  // Unknown incompat flags must fail; compat flags mount cleanly.
   assert_eq!(sb1.incompat_flags.get(), 0);
   assert_eq!(sb1.compat_flags.get(), 0);
-  for incompat in [SB_INCOMPAT_ENVELOPE_ENC, SB_INCOMPAT_MULTI_REGION, 1 << 3] {
+  for incompat in [1_u32 << 0, 1_u32 << 1, 1_u32 << 3] {
     let mut incompat_sb = sb1;
     incompat_sb.incompat_flags.set(incompat);
     let bad_flags = incompat_sb.to_bytes_for_copy(0);
@@ -74,11 +73,11 @@ fn superblock_four_slot_quorum_and_corruption() {
     );
   }
   let mut compat_sb = sb1;
-  compat_sb.compat_flags.set(SB_COMPAT_GEO_LOCALITY);
+  compat_sb.compat_flags.set(1_u32 << 0);
   compat_sb.reserved[..8].copy_from_slice(&[1, 0, 2, 0, 3, 0, 1, 0]);
   let compat_bytes = compat_sb.to_bytes_for_copy(0);
   let compat_dec = Superblock::decode_slot(&compat_bytes, 0).unwrap();
-  assert_eq!(compat_dec.compat_flags.get(), SB_COMPAT_GEO_LOCALITY);
+  assert_eq!(compat_dec.compat_flags.get(), 1_u32 << 0);
 
   // Truncated buffer rejected.
   assert!(matches!(
@@ -141,33 +140,68 @@ fn segment_frame_and_seal_ext_roundtrip() {
     Err(SegProtoErr::ChecksumMismatch)
   );
 
-  // Reserved Phase-2 FRAME_FLAG_ENCRYPTED must fail decode in Phase 1.
-  let enc_fh = FrameHeader::new(
+  // Unknown frame flag bits must fail decode cleanly.
+  let unknown_flag = 1_u32 << 2;
+  let bad_flag_fh = FrameHeader::new(
     FrameMeta {
       key_len: key.len() as u16,
       codec: CodecKind::Raw,
       stream_class: StreamClass::Fresh,
       tier_id: 0,
       dict_id: 0,
-      flags: FRAME_FLAG_ENCRYPTED,
+      flags: unknown_flag,
       raw_len: payload.len() as u32,
     },
     key,
     payload,
   );
   assert_eq!(
-    FrameHeader::decode(enc_fh.as_bytes()),
-    Err(SegProtoErr::IncompatibleFlags(FRAME_FLAG_ENCRYPTED))
+    FrameHeader::decode(bad_flag_fh.as_bytes()),
+    Err(SegProtoErr::IncompatibleFlags(unknown_flag))
   );
+
+  let empty_ext = SealMetaExt::default();
+  assert!(empty_ext.encode().is_empty());
+  assert_eq!(SealMetaExt::decode(&[]), Ok(SealMetaExt::default()));
 
   let ext = SealMetaExt {
     tier_id: Some(4),
     dict_id: Some(55),
-    unknown_tlvs: vec![(999, vec![1, 2, 3, 4])],
   };
   let ext_bytes = ext.encode();
+  assert!(ext_bytes.len() <= 12, "compact ext len {}", ext_bytes.len());
   let ext_dec = SealMetaExt::decode(&ext_bytes).unwrap();
   assert_eq!(ext_dec, ext);
+
+  // Native #[icode(default)] forward/backward schema compatibility.
+  #[derive(icode::Encode)]
+  struct SealMetaExtVPrev {
+    tier_id: Option<u16>,
+  }
+  #[derive(icode::Encode)]
+  struct SealMetaExtVNext {
+    tier_id: Option<u16>,
+    dict_id: Option<u32>,
+    extra_epoch: Option<u64>,
+  }
+  let v_prev_bytes = icode::encode(&SealMetaExtVPrev { tier_id: Some(9) });
+  assert_eq!(
+    SealMetaExt::decode(&v_prev_bytes),
+    Ok(SealMetaExt {
+      tier_id: Some(9),
+      dict_id: None,
+    })
+  );
+  let v_next_bytes = icode::encode(&SealMetaExtVNext {
+    tier_id: Some(4),
+    dict_id: Some(55),
+    extra_epoch: Some(777),
+  });
+  assert_eq!(SealMetaExt::decode(&v_next_bytes), Ok(ext));
+  assert_eq!(
+    SealMetaExt::decode(&[0x01]),
+    Err(SegProtoErr::CorruptExtTlv)
+  );
 
   let mut sf = SealFooter {
     magic: *b"ANYDBSL1",

@@ -394,6 +394,8 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
     low_watermark_seq: 0,
     add_sst_li: Vec::new(),
     del_sst_id_li: Vec::new(),
+    add_checkpoints: Vec::new(),
+    del_checkpoint_id_li: Vec::new(),
   })
   .unwrap();
   obj
@@ -452,7 +454,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
 
   let (dir1, disk1) = temp_disk_cache("rep1").await;
   let cache1 = HybridCache::new(512 * 1024, disk1, obj.clone());
-  let e1 = LsmEngine::open_paginated(LsmCfg::new(5, Epoch(1)), obj.clone(), cache1)
+  let e1 = LsmEngine::open(LsmCfg::new(5, Epoch(1)), obj.clone(), cache1)
     .await
     .unwrap();
   assert_eq!(obj.list_prefix_calls(), 0);
@@ -471,12 +473,12 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
     .unwrap();
   let (dir2, disk2) = temp_disk_cache("rep2").await;
   let cache2 = HybridCache::new(512 * 1024, disk2, obj.clone());
-  let err = LsmEngine::open_paginated(LsmCfg::new(5, Epoch(2)), obj.clone(), cache2)
+  let err = LsmEngine::open(LsmCfg::new(5, Epoch(2)), obj.clone(), cache2)
     .await
     .err();
   assert_eq!(err, Some(LsmErr::Format(FormatErr::Truncated)));
 
-  // Deleting a middle sealed segment creates a gap detected by open_paginated.
+  // Deleting a middle sealed segment creates a gap detected by open.
   obj
     .put(&sealed_key, &saved_sealed, PutCond::overwrite())
     .await
@@ -485,7 +487,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
   obj.delete(&gap_key).await.unwrap();
   let (dir3, disk3) = temp_disk_cache("rep3").await;
   let cache3 = HybridCache::new(512 * 1024, disk3, obj.clone());
-  let gap_err = LsmEngine::open_paginated(LsmCfg::new(5, Epoch(3)), obj, cache3)
+  let gap_err = LsmEngine::open(LsmCfg::new(5, Epoch(3)), obj, cache3)
     .await
     .err();
   assert_eq!(

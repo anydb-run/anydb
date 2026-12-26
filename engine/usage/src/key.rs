@@ -14,7 +14,7 @@ use anydb_rel_sys::{
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RowBuilder, SpiRowCodec, TableSchema};
 use anydb_spi_type::{KeyBuf, RowCodec, RowScratch, TableId};
-use anydb_store::KvRelEngine;
+use anydb_store::{KvRelCatalogTemplate, KvRelEngine};
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 
 use crate::{Error, Result};
@@ -48,17 +48,18 @@ const CYCLE_ANCHOR_YEAR: i64 = 2_000;
 
 /// Mounts all four R03 usage static tables onto a `KvRelEngine`.
 pub(crate) fn mount_usage_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
-  let rel = KvRelEngine::new(store);
-  for schema in [
-    &USAGE_DELTA_SCHEMA,
-    &USAGE_META_DELTA_SCHEMA,
-    &USAGE_ROLLUP_SCHEMA,
-    &USAGE_PUB_SCHEMA,
-  ] {
-    rel.register_static_table(schema);
-    rel.register_table(schema_to_table_meta(schema));
+  thread_local! {
+    static USAGE_REL_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[
+      (&USAGE_DELTA_SCHEMA, schema_to_table_meta(&USAGE_DELTA_SCHEMA)),
+      (
+        &USAGE_META_DELTA_SCHEMA,
+        schema_to_table_meta(&USAGE_META_DELTA_SCHEMA),
+      ),
+      (&USAGE_ROLLUP_SCHEMA, schema_to_table_meta(&USAGE_ROLLUP_SCHEMA)),
+      (&USAGE_PUB_SCHEMA, schema_to_table_meta(&USAGE_PUB_SCHEMA)),
+    ]);
   }
-  rel
+  USAGE_REL_TEMPLATE.with(|tpl| tpl.instantiate(store))
 }
 
 /// Encodes one R03 row struct into `SROW` bytes.

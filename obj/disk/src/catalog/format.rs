@@ -6,15 +6,20 @@ use std::{
   mem::take,
 };
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjResult, StreamClass};
+use anydb_spi_obj::{Checksum, ObjErr, ObjResult};
 use anydb_spi_type::Epoch;
+use crc32c_simd::crc32c;
 use hio::fs::File;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32, U64},
 };
 
-use crate::{catalog::CatalogEntry, cfg::SyncPolicy};
+use crate::{
+  catalog::CatalogEntry,
+  cfg::SyncPolicy,
+  format::{pack_meta_flags, unpack_meta_flags},
+};
 
 const WRITE_BUF_CAP: usize = 1024 * 1024;
 
@@ -94,16 +99,119 @@ impl AsyncSeqWriter {
   }
 }
 
+pub(crate) const FRAME_HEAD_LEN: usize = size_of::<FrameHead>();
+pub(crate) const FRAME_CRC_LEN: usize = size_of::<U32>();
 pub(crate) const IDX_MAGIC: [u8; 4] = *b"CATX";
 pub(crate) const IDX_VERSION: u16 = 5;
 pub(crate) const IDX_FOOTER_LEN: usize = 64;
 const MAX_U48: u64 = (1_u64 << 48) - 1;
 
 const FLAG_TOMBSTONE: u8 = 1 << 7;
-const FLAG_HIGH_ENTROPY: u8 = 1 << 6;
 
+const _: [(); 1] = [(); (size_of::<FrameHead>() == 10) as usize];
 const _: [(); 1] = [(); (size_of::<IdxFooterWire>() == IDX_FOOTER_LEN) as usize];
-const _: [(); 1] = [(); (size_of::<LeafRow>() == 60) as usize];
+const _: [(); 1] = [(); (size_of::<LeafRow>() == 59) as usize];
+
+/// Fixed 10-byte zero-copy header shared by small framed metadata blobs (`catalog.man`, `vol_bind.bin`).
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub(crate) struct FrameHead {
+  pub(crate) magic: [u8; 4],
+  pub(crate) version: U16,
+  pub(crate) payload_len: U32,
+}
+
+/// Appends `payload` and a 4-byte CRC32C trailer over `payload` after `head_bytes`.
+pub(crate) fn encode_header_crc_frame(head_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+  let crc = U32::new(crc32c(payload));
+  let mut out = Vec::with_capacity(head_bytes.len() + payload.len() + FRAME_CRC_LEN);
+  out.extend_from_slice(head_bytes);
+  out.extend_from_slice(payload);
+  out.extend_from_slice(crc.as_bytes());
+  out
+}
+
+/// Verifies a trailing 4-byte CRC32C over `covered`.
+pub(crate) fn verify_crc32c_tail(covered: &[u8], tail_crc_bytes: &[u8]) -> ObjResult<()> {
+  let want_crc = U32::ref_from_bytes(tail_crc_bytes)
+    .map_err(|_| ObjErr::Corrupt {
+      expected: FRAME_CRC_LEN as u32,
+      actual: tail_crc_bytes.len() as u32,
+    })?
+    .get();
+  let got_crc = crc32c(covered);
+  if got_crc != want_crc {
+    return Err(ObjErr::Corrupt {
+      expected: want_crc,
+      actual: got_crc,
+    });
+  }
+  Ok(())
+}
+
+/// Encodes `payload` into `[FrameHead | payload | crc32c(head || payload)]`.
+pub(crate) fn encode_frame(magic: [u8; 4], version: u16, payload: &[u8]) -> ObjResult<Vec<u8>> {
+  let payload_len = u32::try_from(payload.len())
+    .map_err(|_| ObjErr::Backend("framed metadata payload exceeds u32".into()))?;
+  let head = FrameHead {
+    magic,
+    version: U16::new(version),
+    payload_len: U32::new(payload_len),
+  };
+  let mut out = Vec::with_capacity(FRAME_HEAD_LEN + payload.len() + FRAME_CRC_LEN);
+  out.extend_from_slice(head.as_bytes());
+  out.extend_from_slice(payload);
+  let crc = U32::new(crc32c(&out));
+  out.extend_from_slice(crc.as_bytes());
+  Ok(out)
+}
+
+/// Decodes and validates `[FrameHead | payload | crc32c(head || payload)]`, returning `payload`.
+pub(crate) fn decode_frame(raw: &[u8], magic: [u8; 4], version: u16) -> ObjResult<&[u8]> {
+  let min_len = FRAME_HEAD_LEN + FRAME_CRC_LEN;
+  if raw.len() < min_len {
+    return Err(ObjErr::Corrupt {
+      expected: min_len as u32,
+      actual: raw.len() as u32,
+    });
+  }
+  let head = FrameHead::ref_from_bytes(&raw[..FRAME_HEAD_LEN]).map_err(|_| ObjErr::Corrupt {
+    expected: FRAME_HEAD_LEN as u32,
+    actual: raw.len() as u32,
+  })?;
+  if head.magic != magic {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from_le_bytes(magic),
+      actual: u32::from_le_bytes(head.magic),
+    });
+  }
+  let got_ver = head.version.get();
+  if got_ver != version {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from(version),
+      actual: u32::from(got_ver),
+    });
+  }
+  let payload_len = head.payload_len.get() as usize;
+  let expected_len = FRAME_HEAD_LEN
+    .checked_add(payload_len)
+    .and_then(|v| v.checked_add(FRAME_CRC_LEN))
+    .ok_or(ObjErr::Corrupt {
+      expected: u32::MAX,
+      actual: raw.len().min(u32::MAX as usize) as u32,
+    })?;
+  if raw.len() != expected_len {
+    return Err(ObjErr::Corrupt {
+      expected: expected_len.min(u32::MAX as usize) as u32,
+      actual: raw.len().min(u32::MAX as usize) as u32,
+    });
+  }
+  let crc_off = FRAME_HEAD_LEN + payload_len;
+  verify_crc32c_tail(&raw[..crc_off], &raw[crc_off..])?;
+  Ok(&raw[FRAME_HEAD_LEN..crc_off])
+}
 
 /// Fixed 64-byte zero-copy footer anchored at the end of every catalog LSM segment.
 #[derive(
@@ -148,7 +256,7 @@ pub(crate) enum CatalogSlot {
   Tombstone { lsn: u64, epoch: Epoch },
 }
 
-/// Fixed 60-byte zero-copy columnar/packed row stored in each catalog leaf block.
+/// Fixed 59-byte zero-copy unaligned row stored in each catalog leaf block.
 ///
 /// `key_len` is omitted because the paired `prefix_block` already provides exact key bytes.
 /// `checksum_alg`, `codec`, `stream_class`, `high_entropy_hint`, and `is_tombstone` are packed
@@ -167,7 +275,6 @@ pub(crate) struct LeafRow {
   pub(crate) off_hi: U16,
   pub(crate) size_hi: U16,
   pub(crate) packed_flags: u8,
-  pub(crate) reserved: u8,
   pub(crate) obj_gen: U64,
   pub(crate) etag: U64,
   pub(crate) epoch: U64,
@@ -189,54 +296,6 @@ const fn join_u48(lo: U32, hi: U16) -> u64 {
   (lo.get() as u64) | ((hi.get() as u64) << 32)
 }
 
-#[inline]
-fn pack_slot_flags(
-  alg: ChecksumAlg,
-  codec: CodecKind,
-  stream_class: StreamClass,
-  high_entropy_hint: bool,
-  is_tombstone: bool,
-) -> u8 {
-  let alg_bits = alg.tag() & 0x03;
-  let codec_bits = (codec.tag() & 0x03) << 2;
-  let stream_bits = (stream_class.tag() & 0x03) << 4;
-  let ent_bit = if high_entropy_hint {
-    FLAG_HIGH_ENTROPY
-  } else {
-    0
-  };
-  let tomb_bit = if is_tombstone { FLAG_TOMBSTONE } else { 0 };
-  alg_bits | codec_bits | stream_bits | ent_bit | tomb_bit
-}
-
-struct UnpackedSlotFlags {
-  alg: ChecksumAlg,
-  codec: CodecKind,
-  stream_class: StreamClass,
-  high_entropy_hint: bool,
-  is_tombstone: bool,
-}
-
-#[inline]
-fn unpack_slot_flags(byte: u8) -> ObjResult<UnpackedSlotFlags> {
-  let alg = ChecksumAlg::from_tag(byte & 0x03)?;
-  let codec = CodecKind::from_tag((byte >> 2) & 0x03).ok_or(ObjErr::Corrupt {
-    expected: 0,
-    actual: u32::from(byte),
-  })?;
-  let stream_class = StreamClass::from_tag((byte >> 4) & 0x03).ok_or(ObjErr::Corrupt {
-    expected: 0,
-    actual: u32::from(byte),
-  })?;
-  Ok(UnpackedSlotFlags {
-    alg,
-    codec,
-    stream_class,
-    high_entropy_hint: (byte & FLAG_HIGH_ENTROPY) != 0,
-    is_tombstone: (byte & FLAG_TOMBSTONE) != 0,
-  })
-}
-
 impl LeafRow {
   pub(crate) fn from_slot(slot: &CatalogSlot) -> ObjResult<Self> {
     match *slot {
@@ -244,12 +303,11 @@ impl LeafRow {
         let (vol_lo, vol_hi) = split_u48(entry.vol_id, "vol_id")?;
         let (off_lo, off_hi) = split_u48(entry.offset, "offset")?;
         let (size_lo, size_hi) = split_u48(entry.size_byte, "size_byte")?;
-        let packed_flags = pack_slot_flags(
+        let packed_flags = pack_meta_flags(
           entry.checksum.alg,
           entry.codec,
           entry.stream_class,
           entry.high_entropy_hint,
-          false,
         );
         Ok(Self {
           vol_lo,
@@ -261,55 +319,38 @@ impl LeafRow {
           off_hi,
           size_hi,
           packed_flags,
-          reserved: 0,
           obj_gen: U64::new(entry.obj_gen),
           etag: U64::new(entry.etag),
           epoch: U64::new(entry.epoch.0),
           lsn: U64::new(entry.lsn),
         })
       }
-      CatalogSlot::Tombstone { lsn, epoch } => {
-        let packed_flags = pack_slot_flags(
-          ChecksumAlg::Crc32c,
-          CodecKind::Raw,
-          StreamClass::Fresh,
-          false,
-          true,
-        );
-        Ok(Self {
-          vol_lo: U32::new(0),
-          off_lo: U32::new(0),
-          size_lo: U32::new(0),
-          stored_len: U32::new(0),
-          checksum_val: U32::new(0),
-          vol_hi: U16::new(0),
-          off_hi: U16::new(0),
-          size_hi: U16::new(0),
-          packed_flags,
-          reserved: 0,
-          obj_gen: U64::new(0),
-          etag: U64::new(0),
-          epoch: U64::new(epoch.0),
-          lsn: U64::new(lsn),
-        })
-      }
+      CatalogSlot::Tombstone { lsn, epoch } => Ok(Self {
+        vol_lo: U32::new(0),
+        off_lo: U32::new(0),
+        size_lo: U32::new(0),
+        stored_len: U32::new(0),
+        checksum_val: U32::new(0),
+        vol_hi: U16::new(0),
+        off_hi: U16::new(0),
+        size_hi: U16::new(0),
+        packed_flags: FLAG_TOMBSTONE,
+        obj_gen: U64::new(0),
+        etag: U64::new(0),
+        epoch: U64::new(epoch.0),
+        lsn: U64::new(lsn),
+      }),
     }
   }
 
   pub(crate) fn to_slot(self, key_len: usize) -> ObjResult<CatalogSlot> {
-    if self.reserved != 0 {
-      return Err(ObjErr::Corrupt {
-        expected: 0,
-        actual: u32::from(self.reserved),
-      });
-    }
-    let flags = unpack_slot_flags(self.packed_flags)?;
-    if flags.is_tombstone {
+    if (self.packed_flags & FLAG_TOMBSTONE) != 0 {
       return Ok(CatalogSlot::Tombstone {
         lsn: self.lsn.get(),
         epoch: Epoch(self.epoch.get()),
       });
     }
+    let (alg, codec, stream_class, high_entropy_hint) = unpack_meta_flags(self.packed_flags)?;
     let key_len_u16 = u16::try_from(key_len).map_err(|_| ObjErr::Corrupt {
       expected: u32::from(u16::MAX),
       actual: key_len.min(u32::MAX as usize) as u32,
@@ -322,12 +363,12 @@ impl LeafRow {
       key_len: key_len_u16,
       obj_gen: self.obj_gen.get(),
       etag: self.etag.get(),
-      checksum: Checksum::new(flags.alg, self.checksum_val.get()),
+      checksum: Checksum::new(alg, self.checksum_val.get()),
       epoch: Epoch(self.epoch.get()),
       lsn: self.lsn.get(),
-      codec: flags.codec,
-      high_entropy_hint: flags.high_entropy_hint,
-      stream_class: flags.stream_class,
+      codec,
+      high_entropy_hint,
+      stream_class,
     }))
   }
 }

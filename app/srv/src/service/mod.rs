@@ -3,8 +3,12 @@
 mod config;
 #[cfg(feature = "dns")]
 mod dns;
+#[cfg(all(feature = "dns", feature = "mail_send"))]
+mod dns_cdc;
 #[cfg(feature = "mail_send")]
 mod mail;
+#[cfg(feature = "mail_send")]
+mod mail_bridge;
 
 #[cfg(feature = "mail_send")]
 use core::{fmt::Display, future::Future, result::Result as CoreResult};

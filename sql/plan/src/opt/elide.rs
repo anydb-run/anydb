@@ -10,7 +10,7 @@ use anydb_expr::{ExprId, ExprNode};
 use crate::{
   Error, Result,
   ir::{ExprTy, PlanId, PlanIr, PlanNode},
-  opt::splitter::conjunct_li,
+  opt::expr_util::conjunct_li,
 };
 
 /// Boolean expression type shared by generated residuals.

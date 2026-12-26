@@ -25,7 +25,8 @@ pub(in crate::server) use relay::{WitnessTopoSync, cluster_memento_node_id};
 #[cfg(feature = "role-consensus")]
 use {
   anydb_cluster_consensus::{
-    HioFsDurableLog, WitnessDriver, WitnessExtHandler, WitnessNetCfg, WitnessNode,
+    DriverErr as ConsensusDriverErr, HioFsDurableLog, WitnessDriver, WitnessExtHandler,
+    WitnessNetCfg, WitnessNode,
     lease_sm::{
       host::{TAG_TOPO, WitnessLeaseHost},
       rpc::{LeaseRpcResp, WireLeaseErr},
@@ -33,14 +34,19 @@ use {
   },
   anydb_net::Shutdown,
   anydb_spi_cluster::{
-    DriverErr as SpiDriverErr, ProposalTicket, Slot as SpiSlot, ValueKey as SpiValueKey,
+    DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, ProposalTicket, Slot as SpiSlot,
+    ValueKey as SpiValueKey,
   },
   anydb_spi_type::NodeId as SpiNodeId,
-  hio::{Either, PlatDriver, current_net_core, select, time::timeout, try_spawn_local_in},
+  hio::{
+    Either, PlatDriver, current_net_core, select,
+    time::{sleep, timeout},
+    try_spawn_local_in,
+  },
   hio_chan::{MAsyncTx, mpmc},
   hio_quic_plain::PlainEndpoint,
   hio_sync::AbortSource,
-  quepaxa_io::ConsensusCfg,
+  quepaxa_io::{ConsensusCfg, ConsensusErr},
 };
 
 #[cfg(feature = "role-consensus")]
@@ -198,11 +204,31 @@ async fn start_witness_node(
       "consensus_learner requires at least one initial voter in consensus_peer_li",
     )));
   }
+  if cfg.dir_services.election_timeout_ms.is_some() {
+    return Err(Error::Invalid(String::from(
+      "consensus.election_timeout_ms is not supported by leaderless witness consensus",
+    )));
+  }
+  let mut net_cfg = WitnessNetCfg::default();
+  let (heartbeat_tick, retransmit_tick) = match cfg.dir_services.heartbeat_ms {
+    Some(0) => {
+      return Err(Error::Invalid(String::from(
+        "consensus.heartbeat_ms must be greater than zero",
+      )));
+    }
+    Some(hb_ms) => {
+      let tick_ms = (hb_ms / 2).clamp(1, 50);
+      net_cfg.tick_interval = Duration::from_millis(tick_ms);
+      let hb_ticks = (hb_ms / tick_ms).max(1);
+      (hb_ticks, hb_ticks.saturating_mul(2))
+    }
+    None => (2_u64, 4_u64),
+  };
   let cons_cfg = ConsensusCfg {
     self_id,
     member_li,
-    retransmit_tick: 4,
-    heartbeat_tick: 2,
+    retransmit_tick,
+    heartbeat_tick,
     max_payload_byte: 64 * 1024,
   };
   let driver = if learner_mode {
@@ -220,7 +246,7 @@ async fn start_witness_node(
   )
   .map_err(|err| Error::Server(format!("witness client ep bind failed: {err}")))?;
   let witness = Rc::new(
-    WitnessNode::start(driver, server_ep, client_ep, WitnessNetCfg::default())
+    WitnessNode::start(driver, server_ep, client_ep, net_cfg)
       .map_err(|err| Error::Server(format!("witness node start failed: {err}")))?,
   );
   let comm_peers = witness.comm_peer_li();
@@ -237,6 +263,44 @@ async fn start_witness_node(
     }
   }
   Ok(witness)
+}
+
+#[cfg(feature = "role-consensus")]
+async fn propose_topo_with_retry(
+  witness: &WitnessNode<PlatDriver, HioFsDurableLog<PlatDriver>>,
+  stop: &Shutdown,
+  payload: Vec<u8>,
+) -> SpiDriverResult<ProposalTicket> {
+  const RETRY_BUDGET: Duration = Duration::from_secs(5);
+  let dl = Instant::now() + RETRY_BUDGET;
+  let mut backoff_ms = 2_u64;
+  loop {
+    match select(stop.wait(), witness.propose(payload.clone())).await {
+      Either::Left(()) => return Err(SpiDriverErr::Fenced),
+      Either::Right(Ok((key, slot))) => {
+        return Ok(ProposalTicket {
+          key: SpiValueKey {
+            origin: SpiNodeId(key.origin.0),
+            incarnation: key.incarnation,
+            seq: key.seq,
+          },
+          slot: SpiSlot(slot.0),
+        });
+      }
+      Either::Right(Err(ConsensusDriverErr::Consensus(ConsensusErr::ReconfigInProgress))) => {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+          return Err(SpiDriverErr::NoQuorum);
+        }
+        let step = Duration::from_millis(backoff_ms).min(rem);
+        backoff_ms = backoff_ms.saturating_mul(2).min(128);
+        if matches!(select(stop.wait(), sleep(step)).await, Either::Left(())) {
+          return Err(SpiDriverErr::Fenced);
+        }
+      }
+      Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
+    }
+  }
 }
 
 #[cfg(feature = "role-consensus")]
@@ -300,17 +364,7 @@ fn spawn_witness_loops(
             let mut tagged = Vec::with_capacity(1 + topo_payload.len());
             tagged.push(TAG_TOPO);
             tagged.extend_from_slice(&topo_payload);
-            let res = match select(s.wait(), w.propose(tagged)).await {
-              Either::Left(()) => Err(SpiDriverErr::Fenced),
-              Either::Right(Ok((key, slot))) => Ok(ProposalTicket {
-                key: SpiValueKey {
-                  origin: SpiNodeId(key.origin.0),
-                  seq: key.seq,
-                },
-                slot: SpiSlot(slot.0),
-              }),
-              Either::Right(Err(err)) => Err(SpiDriverErr::from(err)),
-            };
+            let res = propose_topo_with_retry(&w, &s, tagged).await;
             h.borrow_mut().drain_events();
             Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
             if let Some(tx) = reply {
@@ -475,7 +529,10 @@ pub async fn boot_node_witness_with_relay(
     return Ok(None);
   };
 
-  let relay_mesh = relay.unwrap_or_else(|| WitnessRelayMesh::new(1));
+  let relay_mesh = match relay {
+    Some(mesh) => mesh,
+    None => WitnessRelayMesh::new(1),
+  };
   let peer_li: &[(u32, SocketAddr)] = if roles.consensus {
     &cfg.node.consensus_peer_li
   } else {

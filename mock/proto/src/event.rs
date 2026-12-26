@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{
   AncestorPath, DEFAULT_MAX_DEPTH, EventEnvelope, EventScope, HARD_MAX_DEPTH,
-  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx, sys_table_id,
+  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx, match_event_pattern, sys_table_id,
 };
 use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -73,12 +73,15 @@ pub struct MockTriggerRule {
   pub scope: EventScope,
   /// Maximum trigger hop depth allowed for this rule (`0` selects [`DEFAULT_MAX_DEPTH`]).
   pub max_depth: u8,
-  /// Optional source path prefix filter (`""` matches all paths).
+  /// Event pattern evaluated by [`match_event_pattern`]: an exact path or a
+  /// trailing `*` prefix filter, optionally followed by `#<event>` (or `#*`)
+  /// to restrict the event kind. `"*"` matches every path and kind, while an
+  /// empty pattern matches nothing.
   pub source_prefix: &'static str,
 }
 
 impl MockTriggerRule {
-  /// Creates a `SelfOnly` rule matching any source path under `runner_tenant_id`.
+  /// Creates a `SelfOnly` rule matching any source path and event kind under `runner_tenant_id`.
   #[inline]
   #[must_use]
   pub const fn new(runner_tenant_id: TenantId, max_depth: u8) -> Self {
@@ -86,7 +89,7 @@ impl MockTriggerRule {
       runner_tenant_id,
       scope: EventScope::SelfOnly,
       max_depth,
-      source_prefix: "",
+      source_prefix: "*",
     }
   }
 
@@ -98,7 +101,7 @@ impl MockTriggerRule {
     self
   }
 
-  /// Restricts this rule to events whose `source_path` starts with `source_prefix`.
+  /// Sets the shared `<path>[#<event>]` pattern matched by [`match_event_pattern`].
   #[inline]
   #[must_use]
   pub const fn with_source_prefix(mut self, source_prefix: &'static str) -> Self {
@@ -221,32 +224,6 @@ const fn effective_max_depth(raw: u8) -> u8 {
   }
 }
 
-fn pattern_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
-  if pattern.is_empty() {
-    return true;
-  }
-  if !pattern.contains('#') && !pattern.contains('*') {
-    return source_path.starts_with(pattern);
-  }
-  let (path_pat, kind_pat) = match pattern.split_once('#') {
-    Some((path, kind)) => (path, Some(kind)),
-    None => (pattern, None),
-  };
-  if let Some(kind) = kind_pat
-    && kind != "*"
-    && !kind.eq_ignore_ascii_case(event_kind)
-  {
-    return false;
-  }
-  if path_pat == "*" || path_pat == source_path {
-    return true;
-  }
-  match path_pat.strip_suffix('*') {
-    Some(prefix) => source_path.starts_with(prefix),
-    None => false,
-  }
-}
-
 fn encode_error_key(tenant_id: TenantId, error_id: u64) -> Vec<u8> {
   let mut key = Vec::with_capacity(27);
   key.push(b's');
@@ -279,15 +256,17 @@ fn encode_outbox_key(tenant_id: TenantId, commit_ts: u64, seq: u64) -> Vec<u8> {
   key
 }
 
-fn encode_outbox_value(env: &EventEnvelope) -> Vec<u8> {
+fn encode_outbox_value(env: &EventEnvelope) -> ProtoResult<Vec<u8>> {
+  let payload_len = u32::try_from(env.inline_payload.len())
+    .map_err(|_| ProtoErr::InvalidConfig(Box::from("inline payload length exceeds u32")))?;
   let mut val = Vec::with_capacity(32 + env.inline_payload.len());
   val.extend_from_slice(&env.runner_tenant_id.get().to_be_bytes());
   val.extend_from_slice(&env.trace_id.to_be_bytes());
   val.push(env.hop_depth);
   val.push(u8::from(env.truncated));
-  val.extend_from_slice(&(env.inline_payload.len() as u32).to_be_bytes());
+  val.extend_from_slice(&payload_len.to_be_bytes());
   val.extend_from_slice(&env.inline_payload);
-  val
+  Ok(val)
 }
 
 impl EventEmitSpi for MockEventEmit {
@@ -349,7 +328,7 @@ impl EventEmitSpi for MockEventEmit {
         if !scope_ok {
           continue;
         }
-        if !pattern_matches(
+        if !match_event_pattern(
           rule.source_prefix,
           &req.input.source_path,
           &req.input.event_kind,
@@ -403,7 +382,7 @@ impl EventEmitSpi for MockEventEmit {
           inline_payload: req.input.payload[..inline_len].to_vec(),
         };
         let key = encode_outbox_key(req.origin_tenant_id, req.occurred_ms, seq);
-        let value = encode_outbox_value(&envelope);
+        let value = encode_outbox_value(&envelope)?;
         staged_cnt += 1;
         staged_li.push(StagedMutation::Outbox {
           key,

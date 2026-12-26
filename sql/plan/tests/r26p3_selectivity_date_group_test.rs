@@ -319,7 +319,7 @@ fn date_interval_fold_and_closed_range_histogram() -> TestResult {
     "folded ({rows_byte}) and unfolded ({rows_unfolded}) must match"
   );
 
-  // Float histogram (matching PST0 / TiKV decoded day-number histograms).
+  // Float histogram (matching PST0 decoded day-number histograms).
   let f64_samples: Vec<f64> = (0..total_days).map(|i| f64::from(base_day + i)).collect();
   let mut stats_hist = StatsCatalog::new();
   stats_hist.insert_with_col_li(

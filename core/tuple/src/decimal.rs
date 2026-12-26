@@ -1,54 +1,42 @@
-//! TiKV 9 `MyDecimal` wire codec and PostgreSQL `numeric` key ordering.
+//! Compact nine-word decimal wire codec and PostgreSQL `numeric` key ordering.
 //!
-//! The binary payload is `precision(1) | fraction(1) | words`, with nine
-//! digits per big-endian word and a sign bit in the first payload byte.
-use core::{mem::size_of, str::from_utf8};
+//! The compact binary payload is `precision(1) | fraction(1) | words`, with
+//! nine digits per big-endian word and a sign bit in the first payload byte.
+
+use core::str::from_utf8;
 
 use anydb_base::SqlDecimal;
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32,
-};
+use icode::varint::{MAX_VARINT_LEN, decode_var_u64, encode_var_u64};
 
 use crate::{
   error::{Error, Result},
   key_codec::TupleBuf,
-  varint::{decode_var_u64, encode_var_u64},
 };
-/// Largest precision the TiKV nine-word buffer can represent.
+
+/// Largest precision the compact nine-word buffer can represent.
 const DECIMAL_MAX_PRECISION: u8 = 81;
-/// Largest fractional digit count a MySQL `DECIMAL` column accepts.
+/// Largest fractional digit count the compact nine-word payload accepts.
 const DECIMAL_MAX_FRACTION: u8 = 30;
-/// Marker byte for a lossless extended payload outside the TiKV 9 domain.
+/// Marker byte for a lossless extended payload outside the compact nine-word domain.
 const DECIMAL_EXTENDED: u8 = DECIMAL_MAX_PRECISION + 1;
 /// Width of the `precision | fraction` header.
 const DECIMAL_HEAD_LEN: usize = 2;
 /// Decimal digits stored in one word.
 const DIGIT_PER_WORD: usize = 9;
-/// Words in the fixed TiKV decimal buffer.
+/// Words in the fixed nine-word decimal buffer.
 const WORD_BUF_LEN: usize = 9;
-/// Width of one word.
+/// Width of one word in bytes.
 const WORD_SIZE: usize = 4;
 /// Largest value one full word can carry.
 const WORD_MAX: u32 = 999_999_999;
-/// Bytes in one TiKV chunk `#[repr(C)]` decimal struct.
-const CHUNK_DECIMAL_LEN: usize = 40;
-/// Stack buffer for one chunk decimal's canonical text.
-const CHUNK_TEXT_LEN: usize = 84;
-type ChunkParts = (i128, i16, u8);
-type ChunkWords = ([u32; WORD_BUF_LEN], usize, usize, usize);
-/// The fixed 40-byte TiKV 9 chunk `Decimal` struct, words little-endian.
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-struct ChunkDecimal {
-  int_cnt: u8,
-  frac_cnt: u8,
-  result_frac_cnt: u8,
-  negative: u8,
-  word_buf: [U32; WORD_BUF_LEN],
-}
-const _: () = assert!(size_of::<ChunkDecimal>() == CHUNK_DECIMAL_LEN);
+/// Base of each nine-digit decimal word.
+const WORD_BASE_U128: u128 = 1_000_000_000;
+/// Maximum `BigInt::bits()` whose decimal representation can stay within 81 digits (`10^81 < 2^270`).
+const MAX_COMPACT_BITS: u64 = 270;
+
 /// Bytes needed for `0..=9` leading digits.
 const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+
 const TEN_POW: [u32; 10] = [
   1,
   10,
@@ -61,30 +49,30 @@ const TEN_POW: [u32; 10] = [
   100_000_000,
   1_000_000_000,
 ];
-/// Barrett reciprocals for the common fractional widths `0..=8`.
-///
-/// Multiplying a chunk word by `ceil(2^64 / 10^exp)` and shifting right by 64
-/// is exact for every word value below `1_000_000_000`.
-const TEN_POW_RECIP: [u64; 9] = [
-  0,
-  1_844_674_407_370_955_162,
-  184_467_440_737_095_517,
-  18_446_744_073_709_552,
-  1_844_674_407_370_956,
-  184_467_440_737_096,
-  18_446_744_073_710,
-  1_844_674_407_371,
-  184_467_440_738,
-];
-/// A validated borrowed `MyDecimal` payload.
+
+/// Powers of ten `10^0..=10^30` used to split inline `i128` decimals without text formatting.
+const TEN_POW_U128: [u128; 31] = build_ten_pow_u128();
+
+const fn build_ten_pow_u128() -> [u128; 31] {
+  let mut table = [1_u128; 31];
+  let mut idx = 1;
+  while idx < 31 {
+    table[idx] = table[idx - 1] * 10;
+    idx += 1;
+  }
+  table
+}
+
+/// A validated borrowed compact decimal payload.
 #[derive(Debug, Clone, Copy)]
 struct DecimalRef<'a> {
   raw: &'a [u8],
   precision: u8,
   fraction: u8,
 }
+
 impl<'a> DecimalRef<'a> {
-  /// Validates one complete `MyDecimal` payload.
+  /// Validates one complete compact decimal payload.
   fn new(raw: &'a [u8]) -> Result<Self> {
     let (precision, fraction, len) = header(raw)?;
     if len != raw.len() {
@@ -96,11 +84,13 @@ impl<'a> DecimalRef<'a> {
       fraction,
     })
   }
+
   /// Borrowed payload after the header.
   #[inline]
   fn payload(&self) -> &'a [u8] {
     &self.raw[DECIMAL_HEAD_LEN..]
   }
+
   /// Writes the canonical plain decimal text without an exponent.
   fn write_text(&self, out: &mut Vec<u8>) -> Result<()> {
     let mut int_buf = [b'0'; DECIMAL_MAX_PRECISION as usize];
@@ -122,10 +112,10 @@ impl<'a> DecimalRef<'a> {
     if int_len == 0 {
       out.push(b'0');
     } else {
-      let start = int_buf[..int_len]
-        .iter()
-        .position(|digit| *digit != b'0')
-        .unwrap_or(int_len - 1);
+      let start = match int_buf[..int_len].iter().position(|digit| *digit != b'0') {
+        Some(idx) => idx,
+        None => int_len - 1,
+      };
       out.extend_from_slice(&int_buf[start..int_len]);
     }
     if frac_len > 0 {
@@ -134,6 +124,7 @@ impl<'a> DecimalRef<'a> {
     }
     Ok(())
   }
+
   /// Returns the unscaled coefficient and scale when they fit `i128`.
   ///
   /// This is the allocation-free path for ordinary values; callers fall back
@@ -157,6 +148,7 @@ impl<'a> DecimalRef<'a> {
       i16::from(self.fraction),
     ))
   }
+
   /// Validates and visits every word group in payload order.
   ///
   /// `visit` receives the decoded value, its digit width and whether the group
@@ -207,12 +199,19 @@ impl<'a> DecimalRef<'a> {
     Ok(negative)
   }
 }
-/// Encodes canonical finite decimal text into a `MyDecimal` payload.
-///
-/// The text must be an optional `-` followed by ASCII digits and an optional
-/// `.` with ASCII digits. The function validates and sizes the payload before
-/// writing, so a rejected value leaves `out` untouched.
-pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
+
+/// Validated ASCII decimal slices ready to emit in the compact nine-word layout.
+struct CompactLayout<'a> {
+  negative: bool,
+  int_digit_li: &'a [u8],
+  frac: &'a [u8],
+  precision: u8,
+  fraction: u8,
+  int_cnt: usize,
+}
+
+/// Parses and validates canonical finite decimal text for the compact nine-word layout.
+fn parse_compact_layout(text: &[u8]) -> Result<CompactLayout<'_>> {
   let (mut negative, body) = match text.split_first() {
     Some((b'-', rest)) => (true, rest),
     _ => (false, text),
@@ -227,13 +226,12 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   {
     return Err(Error::Decimal);
   }
-  let int_start = int_raw
-    .iter()
-    .position(|byte| *byte != b'0')
-    .unwrap_or(int_raw.len());
+  let int_start = match int_raw.iter().position(|byte| *byte != b'0') {
+    Some(idx) => idx,
+    None => int_raw.len(),
+  };
   let int_digit_li = &int_raw[int_start..];
-  // TiKV `write_decimal` clears the sign of a zero magnitude, so `-0` and
-  // `-0.00` carry the positive zero mask and sort with `0`.
+  // Zero magnitudes always use the positive zero mask so `-0` and `0` share bytes.
   if int_digit_li.is_empty() && frac.iter().all(|byte| *byte == b'0') {
     negative = false;
   }
@@ -242,8 +240,7 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
     .len()
     .checked_add(frac_cnt)
     .ok_or(Error::Decimal)?;
-  // TiKV's `prec_and_frac` only forces precision to one when the value is the
-  // zero digit, so `0.5` is `precision = 1, fraction = 1` rather than `2, 1`.
+  // Precision is forced to one only for zero; `0.5` encodes as `precision = 1, fraction = 1`.
   let precision = significant.max(1);
   if precision > usize::from(DECIMAL_MAX_PRECISION) || frac_cnt > usize::from(DECIMAL_MAX_FRACTION)
   {
@@ -255,54 +252,177 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   if int_cnt.div_ceil(DIGIT_PER_WORD) + frac_cnt.div_ceil(DIGIT_PER_WORD) > WORD_BUF_LEN {
     return Err(Error::Decimal);
   }
-  out.push(precision);
-  out.push(fraction);
-  let mask = if negative { u32::MAX } else { 0 };
+  Ok(CompactLayout {
+    negative,
+    int_digit_li,
+    frac,
+    precision,
+    fraction,
+    int_cnt,
+  })
+}
+
+/// Writes a validated [`CompactLayout`] directly into `out`.
+fn write_compact_layout<B: TupleBuf>(layout: &CompactLayout<'_>, out: &mut B) {
+  out.push(layout.precision);
+  out.push(layout.fraction);
+  let mask = if layout.negative { u32::MAX } else { 0 };
   let mut written = 0_usize;
-  let (int_word, int_left) = split_word_cnt(int_cnt);
+  let (int_word, int_left) = split_word_cnt(layout.int_cnt);
   if int_left > 0 {
-    let value = group_value(if int_digit_li.is_empty() {
+    let value = group_value(if layout.int_digit_li.is_empty() {
       b"0"
     } else {
-      &int_digit_li[..int_left]
+      &layout.int_digit_li[..int_left]
     });
     write_word(out, value, DIG_TO_BYTE[int_left], mask, &mut written);
   }
   let mut cursor = int_left;
   for _ in 0..int_word {
     // `int_word > 0` implies at least one full nine-digit integer group.
-    let value = group_value(&int_digit_li[cursor..cursor + DIGIT_PER_WORD]);
+    let value = group_value(&layout.int_digit_li[cursor..cursor + DIGIT_PER_WORD]);
     write_word(out, value, WORD_SIZE, mask, &mut written);
     cursor += DIGIT_PER_WORD;
   }
+  let frac_cnt = layout.frac.len();
   let (frac_word, frac_left) = split_word_cnt(frac_cnt);
   for index in 0..frac_word {
     let start = index * DIGIT_PER_WORD;
-    let value = group_value(&frac[start..start + DIGIT_PER_WORD]);
+    let value = group_value(&layout.frac[start..start + DIGIT_PER_WORD]);
     write_word(out, value, WORD_SIZE, mask, &mut written);
   }
   if frac_left > 0 {
     let start = frac_word * DIGIT_PER_WORD;
-    let value = group_value(&frac[start..start + frac_left]);
+    let value = group_value(&layout.frac[start..start + frac_left]);
     write_word(out, value, DIG_TO_BYTE[frac_left], mask, &mut written);
   }
+}
+
+/// Encodes an inline `i128` decimal with `0 <= frac_cnt <= DECIMAL_MAX_FRACTION`
+/// directly into the compact nine-word payload without formatting ASCII text.
+fn encode_small_decimal<B: TupleBuf>(coef: i128, frac_cnt: usize, out: &mut B) {
+  let abs = coef.unsigned_abs();
+  if abs == 0 {
+    if frac_cnt == 0 {
+      out.push(1);
+      out.push(0);
+      out.push(0x80);
+      return;
+    }
+    let count = frac_cnt as u8;
+    out.push(count);
+    out.push(count);
+    let (frac_word, frac_left) = split_word_cnt(frac_cnt);
+    let mut written = 0_usize;
+    for _ in 0..frac_word {
+      write_word(out, 0, WORD_SIZE, 0, &mut written);
+    }
+    if frac_left > 0 {
+      write_word(out, 0, DIG_TO_BYTE[frac_left], 0, &mut written);
+    }
+    return;
+  }
+  let pow_scale = TEN_POW_U128[frac_cnt];
+  let int_part = abs / pow_scale;
+  let frac_part = abs % pow_scale;
+  let mut int_words = [0_u32; 5];
+  let mut int_words_len = 0_usize;
+  let int_cnt = if int_part == 0 {
+    0
+  } else {
+    let mut rem = int_part;
+    while rem > 0 {
+      int_words[int_words_len] = (rem % WORD_BASE_U128) as u32;
+      rem /= WORD_BASE_U128;
+      int_words_len += 1;
+    }
+    let lead_digits = int_words[int_words_len - 1].ilog10() as usize + 1;
+    (int_words_len - 1) * DIGIT_PER_WORD + lead_digits
+  };
+  let precision = (int_cnt + frac_cnt) as u8;
+  let fraction = frac_cnt as u8;
+  out.push(precision);
+  out.push(fraction);
+  let mask = if coef < 0 { u32::MAX } else { 0 };
+  let mut written = 0_usize;
+  if int_cnt > 0 {
+    let (int_word, int_left) = split_word_cnt(int_cnt);
+    if int_left > 0 {
+      write_word(
+        out,
+        int_words[int_words_len - 1],
+        DIG_TO_BYTE[int_left],
+        mask,
+        &mut written,
+      );
+    }
+    for idx in (0..int_word).rev() {
+      write_word(out, int_words[idx], WORD_SIZE, mask, &mut written);
+    }
+  }
+  if frac_cnt > 0 {
+    let (frac_word, frac_left) = split_word_cnt(frac_cnt);
+    let mut frac_rem = frac_part;
+    let frac_tail = if frac_left > 0 {
+      let div = u128::from(TEN_POW[frac_left]);
+      let tail = (frac_rem % div) as u32;
+      frac_rem /= div;
+      tail
+    } else {
+      0
+    };
+    let mut frac_words = [0_u32; 4];
+    for slot in &mut frac_words[..frac_word] {
+      *slot = (frac_rem % WORD_BASE_U128) as u32;
+      frac_rem /= WORD_BASE_U128;
+    }
+    for idx in (0..frac_word).rev() {
+      write_word(out, frac_words[idx], WORD_SIZE, mask, &mut written);
+    }
+    if frac_left > 0 {
+      write_word(out, frac_tail, DIG_TO_BYTE[frac_left], mask, &mut written);
+    }
+  }
+}
+
+/// Writes an extended numeric payload (`DECIMAL_EXTENDED` + LEB128 length + text).
+fn encode_extended_text<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
+  out.push(DECIMAL_EXTENDED);
+  let len = u64::try_from(text.len()).map_err(|_| Error::Decimal)?;
+  let mut len_buf = [0_u8; MAX_VARINT_LEN];
+  out.extend_from_slice(encode_var_u64(len, &mut len_buf));
+  out.extend_from_slice(text);
   Ok(())
 }
+
+/// Encodes canonical finite decimal text into a compact nine-word payload.
+///
+/// The text must be an optional `-` followed by ASCII digits and an optional
+/// `.` with ASCII digits. The function validates and sizes the payload before
+/// writing, so a rejected value leaves `out` untouched.
+pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
+  let layout = parse_compact_layout(text)?;
+  write_compact_layout(&layout, out);
+  Ok(())
+}
+
 /// Marker byte for negative infinity in a stored datum payload.
 pub const DECIMAL_NEG_INFINITY: u8 = 0x00;
 /// Marker byte for positive infinity in a stored datum payload.
 pub const DECIMAL_INFINITY: u8 = 0xFE;
 /// Marker byte for `NaN` in a stored datum payload.
 pub const DECIMAL_NAN: u8 = 0xFF;
+
 /// Encodes every `numeric` value into one self-describing datum payload.
 ///
-/// A finite value keeps the exact TiKV `MyDecimal` bytes, whose first byte is
-/// always a precision in `1..=81`, whenever it fits the TiKV nine-word domain.
-/// Values outside that domain use marker `82`, a LEB128 byte length and the
-/// canonical plain text, so any PostgreSQL `numeric` survives unchanged. The
-/// three non-finite values use marker bytes outside that precision range, so a
-/// decoder classifies the payload from its first byte alone and no side tag is
-/// needed. The marker order preserves `-Infinity < finite < Infinity < NaN`.
+/// A finite value uses the compact nine-word layout whenever it fits the
+/// `precision <= 81, fraction <= 30, words <= 9` domain (encoded directly in
+/// binary from `i128` on the inline `Small` path). Values outside that domain
+/// use marker `82`, a LEB128 byte length and canonical plain text, so any
+/// PostgreSQL `numeric` survives unchanged. The three non-finite values use
+/// marker bytes outside that precision range, so a decoder classifies the
+/// payload from its first byte alone and no side tag is needed. The marker
+/// order preserves `-Infinity < finite < Infinity < NaN`.
 pub fn encode_decimal_value<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Result<()> {
   out.clear();
   match value {
@@ -318,21 +438,36 @@ pub fn encode_decimal_value<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Res
       out.push(DECIMAL_NEG_INFINITY);
       Ok(())
     }
-    SqlDecimal::Small(_) | SqlDecimal::Big(_) => {
+    SqlDecimal::Small(small) => {
+      if let Ok(frac_cnt) = usize::try_from(small.scale())
+        && frac_cnt <= usize::from(DECIMAL_MAX_FRACTION)
+      {
+        encode_small_decimal(small.coef(), frac_cnt, out);
+        Ok(())
+      } else {
+        let mut text = Vec::with_capacity(64);
+        value.write_text_bytes(&mut text);
+        encode_extended_text(&text, out)
+      }
+    }
+    SqlDecimal::Big(big) => {
+      let (bigint, exp) = big.as_bigint_and_exponent();
+      let may_fit_compact = bigint.bits() == 0
+        || (exp <= i64::from(DECIMAL_MAX_FRACTION)
+          && exp >= -i64::from(DECIMAL_MAX_PRECISION)
+          && bigint.bits() <= MAX_COMPACT_BITS);
       let mut text = Vec::with_capacity(96);
       value.write_text_bytes(&mut text);
-      if encode_decimal(&text, out).is_ok() {
-        return Ok(());
+      if may_fit_compact && let Ok(layout) = parse_compact_layout(&text) {
+        write_compact_layout(&layout, out);
+        Ok(())
+      } else {
+        encode_extended_text(&text, out)
       }
-      out.clear();
-      out.push(DECIMAL_EXTENDED);
-      let len = u64::try_from(text.len()).map_err(|_| Error::Decimal)?;
-      encode_var_u64(len, out);
-      out.extend_from_slice(&text);
-      Ok(())
     }
   }
 }
+
 /// Decodes one self-describing datum payload produced by [`encode_decimal_value`].
 ///
 /// The three non-finite markers must be the complete payload. A compact or
@@ -347,6 +482,7 @@ pub fn decode_decimal(raw: &[u8]) -> Result<SqlDecimal> {
     _ => decode_numeric(raw),
   }
 }
+
 /// Decodes the length-prefixed canonical text of an extended numeric payload.
 fn decode_extended(raw: &[u8]) -> Result<SqlDecimal> {
   let (len, used) = decode_var_u64(raw).map_err(|_| Error::Decimal)?;
@@ -365,8 +501,9 @@ fn decode_extended(raw: &[u8]) -> Result<SqlDecimal> {
   }
   Ok(value)
 }
-/// Decodes a `MyDecimal` payload into a [`SqlDecimal`] without re-parsing text
-/// for values whose unscaled coefficient fits `i128`.
+
+/// Decodes a compact nine-word decimal payload into a [`SqlDecimal`] without
+/// re-parsing text for values whose unscaled coefficient fits `i128`.
 pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
   let decimal = DecimalRef::new(raw)?;
   if let Some((coef, scale)) = decimal.small_coefficient() {
@@ -379,229 +516,14 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
     .parse()
     .map_err(|_| Error::Decimal)
 }
-/// Decodes one 40-byte TiKV 9 chunk `Decimal` struct into a [`SqlDecimal`].
-#[inline]
-pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
-  let chunk = ChunkDecimal::ref_from_bytes(raw).map_err(|_| Error::Decimal)?;
-  decode_chunk_cell(chunk)
-}
-/// Decodes one 40-byte TiKV 9 chunk `Decimal` into fixed coefficient parts.
-///
-/// Returns `Ok(None)` for valid values whose precision exceeds 38 digits or
-/// whose coefficient cannot fit `i128`; callers must then fall back to
-/// [`decode_chunk_decimal`]. Malformed cells still return [`Error::Decimal`].
-#[inline]
-pub fn decode_chunk_decimal_parts(raw: &[u8]) -> Result<Option<ChunkParts>> {
-  let chunk = ChunkDecimal::ref_from_bytes(raw).map_err(|_| Error::Decimal)?;
-  let int_cnt = usize::from(chunk.int_cnt);
-  let frac_cnt = usize::from(chunk.frac_cnt);
-  let negative = chunk.negative;
-  if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
-    let (coef, scale) = decode_small_chunk_parts(chunk, int_cnt, frac_cnt)?;
-    return Ok(Some((coef, scale, precision_u8(int_cnt + frac_cnt)?)));
-  }
-  let (word_li, used, int_word_total, lead) =
-    chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
-  let Some((coef, scale)) = fixed_chunk_value(
-    &word_li[..used],
-    int_word_total,
-    int_cnt,
-    frac_cnt,
-    lead,
-    negative,
-  ) else {
-    return Ok(None);
-  };
-  Ok(Some((coef, scale, precision_u8(int_cnt + frac_cnt)?)))
-}
-/// Validates a chunk decimal's precision field and floors it at one digit.
-#[inline]
-fn precision_u8(digit_cnt: usize) -> Result<u8> {
-  Ok(u8::try_from(digit_cnt).map_err(|_| Error::Decimal)?.max(1))
-}
-/// Decodes a validated chunk cell, keeping the common two-word path inline.
-#[inline]
-fn decode_chunk_cell(chunk: &ChunkDecimal) -> Result<SqlDecimal> {
-  let int_cnt = usize::from(chunk.int_cnt);
-  let frac_cnt = usize::from(chunk.frac_cnt);
-  let negative = chunk.negative;
-  if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
-    let (coef, scale) = decode_small_chunk_parts(chunk, int_cnt, frac_cnt)?;
-    return Ok(SqlDecimal::small(coef, scale));
-  }
-  decode_large_chunk(chunk, int_cnt, frac_cnt, negative)
-}
-/// Common two-word chunk decimal path using multiply-add and Barrett shifts.
-#[inline]
-fn decode_small_chunk_parts(
-  chunk: &ChunkDecimal,
-  int_cnt: usize,
-  frac_cnt: usize,
-) -> Result<(i128, i16)> {
-  let mut mag = 0_i64;
-  let mut frac_idx = 0_usize;
-  if int_cnt > 0 {
-    let w0 = chunk.word_buf[0].get();
-    if w0 >= TEN_POW[int_cnt] {
-      return Err(Error::Decimal);
-    }
-    mag = i64::from(w0);
-    frac_idx = 1;
-  }
-  if frac_cnt > 0 {
-    let wf = chunk.word_buf[frac_idx].get();
-    if wf > WORD_MAX {
-      return Err(Error::Decimal);
-    }
-    let frac_val = match DIGIT_PER_WORD - frac_cnt {
-      0 => wf,
-      exp @ 1..=8 => ((u128::from(wf) * u128::from(TEN_POW_RECIP[exp])) >> 64) as u32,
-      _ => return Err(Error::Decimal),
-    };
-    mag = mag * i64::from(TEN_POW[frac_cnt]) + i64::from(frac_val);
-  }
-  let coef = if chunk.negative == 1 { -mag } else { mag };
-  Ok((i128::from(coef), i16::from(chunk.frac_cnt)))
-}
-/// Validates and unpacks the word groups of a multi-word decimal cell.
-fn chunk_large_words(
-  chunk: &ChunkDecimal,
-  int_cnt: usize,
-  frac_cnt: usize,
-  negative: u8,
-) -> Result<ChunkWords> {
-  if negative > 1
-    || int_cnt > usize::from(DECIMAL_MAX_PRECISION)
-    || frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
-    || int_cnt + frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
-  {
-    return Err(Error::Decimal);
-  }
-  let (int_word_cnt, lead) = split_word_cnt(int_cnt);
-  let (frac_word_cnt, frac_left) = split_word_cnt(frac_cnt);
-  let int_word_total = int_word_cnt + usize::from(lead > 0);
-  let frac_word_total = frac_word_cnt + usize::from(frac_left > 0);
-  let used = int_word_total + frac_word_total;
-  if used > WORD_BUF_LEN {
-    return Err(Error::Decimal);
-  }
-  let mut word_li = [0_u32; WORD_BUF_LEN];
-  for (index, word) in word_li[..used].iter_mut().enumerate() {
-    let value = chunk.word_buf[index].get();
-    if value > WORD_MAX {
-      return Err(Error::Decimal);
-    }
-    *word = value;
-  }
-  if lead > 0 && word_li[0] >= TEN_POW[lead] {
-    return Err(Error::Decimal);
-  }
-  Ok((word_li, used, int_word_total, lead))
-}
-/// Multi-word chunk decimal path using `u128` coefficients or canonical text.
-fn decode_large_chunk(
-  chunk: &ChunkDecimal,
-  int_cnt: usize,
-  frac_cnt: usize,
-  negative: u8,
-) -> Result<SqlDecimal> {
-  let (word_li, used, int_word_total, lead) =
-    chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
-  if let Some((coef, scale)) = fixed_chunk_value(
-    &word_li[..used],
-    int_word_total,
-    int_cnt,
-    frac_cnt,
-    lead,
-    negative,
-  ) {
-    return Ok(SqlDecimal::small(coef, scale));
-  }
-  let zero = word_li[..used].iter().all(|word| *word == 0);
-  let mut text = [0_u8; CHUNK_TEXT_LEN];
-  let mut len = 0_usize;
-  if negative == 1 && !zero {
-    text[0] = b'-';
-    len = 1;
-  }
-  if int_cnt == 0 {
-    push_digit_li(&mut text, &mut len, 0, 1)?;
-  } else {
-    for (index, word) in word_li[..int_word_total].iter().enumerate() {
-      let width = if index == 0 && lead > 0 {
-        lead
-      } else {
-        DIGIT_PER_WORD
-      };
-      push_digit_li(&mut text, &mut len, *word, width)?;
-    }
-  }
-  if frac_cnt > 0 {
-    if len >= CHUNK_TEXT_LEN {
-      return Err(Error::Decimal);
-    }
-    text[len] = b'.';
-    len += 1;
-    let frac_start = len;
-    for word in &word_li[int_word_total..used] {
-      push_digit_li(&mut text, &mut len, *word, DIGIT_PER_WORD)?;
-    }
-    len = frac_start + frac_cnt;
-  }
-  from_utf8(&text[..len])
-    .map_err(|_| Error::Decimal)?
-    .parse()
-    .map_err(|_| Error::Decimal)
-}
-/// Builds the exact `i128` coefficient of a chunk decimal when it fits.
-fn fixed_chunk_value(
-  word_li: &[u32],
-  int_word_total: usize,
-  int_cnt: usize,
-  frac_cnt: usize,
-  lead: usize,
-  negative: u8,
-) -> Option<(i128, i16)> {
-  if int_cnt + frac_cnt > 38 {
-    return None;
-  }
-  let mut coef = 0_u128;
-  for (index, word) in word_li[..int_word_total].iter().enumerate() {
-    let width = if index == 0 && lead > 0 {
-      lead
-    } else {
-      DIGIT_PER_WORD
-    };
-    coef = coef
-      .checked_mul(u128::from(TEN_POW[width]))?
-      .checked_add(u128::from(*word))?;
-  }
-  for word in &word_li[int_word_total..] {
-    coef = coef
-      .checked_mul(u128::from(TEN_POW[DIGIT_PER_WORD]))?
-      .checked_add(u128::from(*word))?;
-  }
-  // The final fraction word may hold digits past `frac_cnt`; they are dropped.
-  let frac_words = word_li.len() - int_word_total;
-  let extra = frac_words * DIGIT_PER_WORD - frac_cnt;
-  if extra > 0 {
-    coef /= u128::from(TEN_POW[extra]);
-  }
-  let coef = i128::try_from(coef).ok()?;
-  let coef = if negative == 1 {
-    coef.checked_neg()?
-  } else {
-    coef
-  };
-  Some((coef, i16::try_from(frac_cnt).ok()?))
-}
+
 /// Borrows the first complete decimal from a sequence of encoded datums.
 pub(crate) fn encoded(raw: &[u8]) -> Result<&[u8]> {
   let (_, _, len) = header(raw)?;
   raw.get(..len).ok_or(Error::UnexpectedEof("decimal datum"))
 }
 
-/// Parses and validates the header of one `MyDecimal` payload.
+/// Parses and validates the header of one compact nine-word decimal payload.
 fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   let (&precision, tail) = raw.split_first().ok_or(Error::Decimal)?;
   let (&fraction, _) = tail.split_first().ok_or(Error::Decimal)?;
@@ -630,13 +552,15 @@ fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   }
   Ok((precision, fraction, len))
 }
+
 /// Splits a digit count into full nine-digit words and a leading remainder.
 #[inline]
 const fn split_word_cnt(cnt: usize) -> (usize, usize) {
   let word = cnt / DIGIT_PER_WORD;
   (word, cnt - word * DIGIT_PER_WORD)
 }
-/// Reads one word, sign-extending sub-word widths like TiKV `read_word`.
+
+/// Reads one big-endian word, sign-extending sub-word widths.
 fn read_word(raw: &[u8], cursor: &mut usize, size: usize, first: &mut bool) -> Result<u32> {
   if size == 0 {
     return Err(Error::Decimal);
@@ -669,6 +593,7 @@ fn read_word(raw: &[u8], cursor: &mut usize, size: usize, first: &mut bool) -> R
   };
   Ok(value)
 }
+
 /// Writes one word of `width` bytes, applying the complement mask and the
 /// leading sign-bit flip.
 fn write_word<B: TupleBuf>(out: &mut B, value: u32, width: usize, mask: u32, written: &mut usize) {
@@ -682,12 +607,14 @@ fn write_word<B: TupleBuf>(out: &mut B, value: u32, width: usize, mask: u32, wri
   }
   *written += width;
 }
+
 /// Parses one group of at most nine ASCII digits.
 fn group_value(digit_li: &[u8]) -> u32 {
   digit_li
     .iter()
     .fold(0_u32, |value, digit| value * 10 + u32::from(digit - b'0'))
 }
+
 /// Writes exactly `width` zero-padded digits of `value`.
 fn push_digit_li(buf: &mut [u8], len: &mut usize, value: u32, width: usize) -> Result<()> {
   if *len + width > buf.len() {

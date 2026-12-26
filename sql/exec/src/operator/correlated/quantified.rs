@@ -1,8 +1,10 @@
-use super::*;
-use super::key::encode_inner_key_into;
-use super::plan::{
-  DecorrelatedQuantified, DecorrelatedQuantifiedState, DistinctTwoGroup, ExtremeGroup, PatternGroup,
-  QuantifiedStrategy,
+use super::{
+  key::encode_inner_key_into,
+  plan::{
+    DecorrelatedQuantified, DecorrelatedQuantifiedState, DistinctTwoGroup, ExtremeGroup,
+    PatternGroup, QuantifiedStrategy,
+  },
+  *,
 };
 
 fn quantified_code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {

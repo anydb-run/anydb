@@ -19,11 +19,11 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
 };
-use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::RowKeyAad;
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 

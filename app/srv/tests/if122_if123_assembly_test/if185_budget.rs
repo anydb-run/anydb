@@ -82,6 +82,7 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
     },
   };
   use hio::rt::run_each_unpinned_with;
+  use hio_chan::mpmc;
 
   use crate::common::{base_cfg_without_dir, free_peer_block, free_tcp_port};
 
@@ -140,45 +141,83 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
   });
   assert_eq!(probe_cnt.get(), 1);
 
+  let (c0_tx, c0_rx) = mpmc::one_async::<bool>();
+  let (c1_tx, c1_rx) = mpmc::one_async::<bool>();
   let out_li = run_each_unpinned_with(
     2,
     |_, _, b| b,
     move |ctx| {
       let c = cfg.clone();
       let m = mesh.clone();
+      let tx = if ctx.core_idx == 0 {
+        c0_tx.clone()
+      } else {
+        c1_tx.clone()
+      };
+      let rx = if ctx.core_idx == 0 {
+        c1_rx.clone()
+      } else {
+        c0_rx.clone()
+      };
       async move {
         let stop = Shutdown::new();
-        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
+        let mut hs = Vec::new();
+        let boot_res: Result<(), String> = async {
+          let (obj_opt, obj_hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
+            .await
+            .map_err(|e| e.to_string())?;
+          hs.extend(obj_hs);
+          if let Some(wh) = boot_node_witness_with_relay(
+            &c,
+            roles,
+            1,
+            ctx.core_idx,
+            Some(m.witness().clone()),
+            &stop,
+          )
+          .await
+          .map_err(|e| e.to_string())?
+          {
+            hs.push(wh);
+          }
+          let (kv_opt, khs) = boot_node_kv_with_mesh(
+            &c,
+            roles,
+            NodeKvBootOpts {
+              node_id: 1,
+              core_idx: ctx.core_idx,
+              obj: obj_opt,
+              mesh: Some(m),
+            },
+            &stop,
+          )
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-          hs.push(wh);
+          hs.extend(khs);
+          let kv = kv_opt.ok_or_else(|| String::from("expected KV backend"))?;
+          let _ = kv.epoch();
+          Ok(())
         }
-        let (kv_opt, khs) = boot_node_kv_with_mesh(
-          &c,
-          roles,
-          NodeKvBootOpts {
-            node_id: 1,
-            core_idx: ctx.core_idx,
-            obj: obj_opt,
-            mesh: Some(m),
-          },
-          &stop,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        let kv = kv_opt.ok_or_else(|| String::from("expected KV backend"))?;
-        let _ = kv.epoch();
-        hs.extend(khs);
-        stop.trigger();
-        for h in hs {
-          let _ = h.await;
+        .await;
+        match boot_res {
+          Ok(()) => {
+            let _ = tx.try_send(true);
+            let _ = rx.recv().await;
+            stop.trigger();
+            for h in hs {
+              let _ = h.await;
+            }
+            Ok::<(), String>(())
+          }
+          Err(err) => {
+            let _ = tx.try_send(false);
+            stop.trigger();
+            for h in hs {
+              let _ = h.await;
+            }
+            Err(err)
+          }
         }
-        Ok::<(), String>(())
       }
     },
   )

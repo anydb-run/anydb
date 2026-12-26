@@ -2,6 +2,8 @@
 
 #[path = "common/lease_fixture.rs"]
 mod fixture;
+#[path = "common/noop_sink.rs"]
+mod noop_sink;
 
 use core::cell::{Cell, RefCell};
 use std::{net::SocketAddr, rc::Rc, time::Duration};
@@ -11,13 +13,18 @@ use anydb_cluster_consensus::{
   envelope_from_wire, envelope_to_wire,
   lease_sm::{
     LeaseCmd, encode_cmd,
-    host::{TAG_LEASE, TAG_TOPO, WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
+    host::{
+      TAG_LEASE, TAG_TOPO, WireJointSnapshot, WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink,
+    },
     rpc::{LeaseRpcResp, WireLeaseErr},
   },
 };
-use anydb_spi_cluster::{DriverErr, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_spi_cluster::{
+  DriverErr, DriverResult as SpiDriverResult, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey,
+};
 use anydb_spi_type::ShardId;
-use fixture::{NoopTopoSink, loopback, new_mock_runtime, start_single_witness};
+use fixture::{loopback, new_mock_runtime, start_single_witness};
+use noop_sink::NoopTopoSink;
 
 #[derive(Default)]
 struct RecordingTopoSink {
@@ -27,12 +34,14 @@ struct RecordingTopoSink {
 }
 
 impl WitnessTopoSink for RecordingTopoSink {
-  fn on_snapshot(&self, _through: SpiSlot, _state_byte: Vec<u8>) {
+  fn on_snapshot(&self, _through: SpiSlot, _state_byte: Vec<u8>) -> SpiDriverResult<()> {
     self.snapshots.set(self.snapshots.get().saturating_add(1));
+    Ok(())
   }
   fn on_config_changed(&self, _slot: SpiSlot) {}
-  fn on_commit(&self, _slot: SpiSlot, _payload: Vec<u8>) {
+  fn on_commit(&self, _slot: SpiSlot, _payload: Vec<u8>) -> SpiDriverResult<()> {
     self.commits.set(self.commits.get().saturating_add(1));
+    Ok(())
   }
   fn on_state(&self, _committed_slot: Option<SpiSlot>, _fenced: bool) {}
   fn on_proposal_dropped(&self, _key: SpiValueKey, _reason: DropReason) {
@@ -271,6 +280,7 @@ impl RpcHandler<MockDriver> for PreemptPeerHandler {
             priority: LEADER_PRIORITY,
             key: ValueKey {
               origin: self.node_id,
+              incarnation: 0,
               seq: next_seq,
             },
             payload: barrier_payload,
@@ -652,11 +662,11 @@ fn cs3_02_empty_lease_bytes_snapshot_latches_error_and_blocks_compact() {
     let log = CrashableMemLog::new();
     let w1 = start_single_witness(log.clone(), mock_core.clone()).await;
 
-    // Construct a `"WS"` joint snapshot with empty `lease_bytes` (`lease_len == 0`).
-    let mut bad_ws = Vec::new();
-    bad_ws.extend_from_slice(b"WS");
-    bad_ws.extend_from_slice(&0_u32.to_le_bytes());
-    bad_ws.extend_from_slice(b"topo-only");
+    // Construct a WireJointSnapshot with empty `lease_bytes`.
+    let bad_ws = icode::encode(&WireJointSnapshot {
+      lease_bytes: b"".as_slice(),
+      topo_bytes: b"topo-only".as_slice(),
+    });
 
     w1.propose(vec![TAG_LEASE, 4]).await.unwrap();
     w1.compact_through(Slot(0), bad_ws.clone()).await.unwrap();

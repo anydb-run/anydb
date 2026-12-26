@@ -247,7 +247,7 @@ fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
       mutation_li.push(CatalogMutation::put(&spec.delta_key(node)?, &[1_u8]));
     }
     let state_key = spec.state_key()?;
-    let mut state = vec![4_u8, 1_u8];
+    let mut state = vec![1_u8];
     state.extend_from_slice(&0_u32.to_le_bytes());
     state.extend_from_slice(&0_u64.to_le_bytes());
     state.extend_from_slice(&0_u64.to_le_bytes());

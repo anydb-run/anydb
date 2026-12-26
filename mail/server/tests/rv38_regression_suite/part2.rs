@@ -17,7 +17,7 @@ impl EventEmitSpi for StageObjectVerifierEmitter {
     _ctx: &TriggerCtx,
     req: &EventStageReq<'_>,
   ) -> ProtoResult<usize> {
-    let payload: MailEventPayload = icode::decode(&req.input.payload).expect("decode payload");
+    let payload = MailEventPayload::decode(&req.input.payload).expect("decode payload");
     let key = ObjKey::parse(&anydb_mail_core::forward_object_key(
       req.origin_tenant_id.get(),
       payload.outbox_id,

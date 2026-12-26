@@ -15,8 +15,9 @@ use std::{
 };
 
 use anydb_net::{
-  CANCEL_INBOX_CAP, CancelHub, CancelReq, CoreHook, CoreServer, IdleSlotHandle, NetListener,
-  NetTcpStream, NetUdsStream, Shutdown, TlsAcceptorSlot,
+  CANCEL_INBOX_CAP, CancelHub, CancelReq, CoreHook, CoreServer, IdleConnPool,
+  IdleParkReq as PoolIdleParkReq, NetListener, NetTcpStream, NetUdsStream, Shutdown,
+  TlsAcceptorSlot,
 };
 use anydb_spi_net::{
   DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleSlotMeta, IdleTls,
@@ -36,7 +37,7 @@ use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
 use hio_conn::{CoreCfg, ListenerCfg, TlsSource};
 use hio_exec::{sleep, timeout};
-use hio_sync::{AbortSource, AbortToken};
+use hio_sync::{AbortSource, AbortToken, Notify};
 use hio_trait::{AsyncReadRent, AsyncWriteRent, DriverCfg};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{RootCertStore, pki_types::CertificateDer};
@@ -592,38 +593,98 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
   Ok(())
 }
 
-#[test]
-fn non_pg_idle_slot_table_filters_without_org_or_db() {
-  let table: IdleSlotHandle<NonPgIdle> = IdleSlotHandle::new_test();
-  let abort = AbortSource::new();
-  table.test_insert(
-    1,
-    NonPgIdle {
-      pid: 10,
-      secret: *b"secA",
-      deadline_ms: 100,
-    },
-    abort.token(),
-  );
-  table.test_insert(
-    2,
-    NonPgIdle {
-      pid: 20,
-      secret: *b"secB",
-      deadline_ms: 200,
-    },
-    abort.token(),
-  );
+#[hio::test]
+async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let done = Rc::new(Notify::new());
+  let client_done = Rc::clone(&done);
 
-  assert!(table.contains_pid(10));
-  assert!(table.verify_cancel(10, b"secA"));
-  assert!(!table.verify_cancel(10, b"wrong"));
-  assert_eq!(table.count_where(|s| s.deadline_ms >= 200), 1);
-  assert_eq!(table.abort_where(|s| s.pid == 20), 1);
-  assert!(table.test_is_aborted(20));
-  assert!(!table.test_is_aborted(10));
-  assert!(table.test_remove_pid(10));
-  assert!(table.test_remove_pid(20));
-  assert!(!table.contains_pid(10));
-  assert!(!table.contains_pid(20));
+  let server = async move {
+    let mut pool: IdleConnPool<NonPgIdle> =
+      IdleConnPool::new(Duration::from_secs(60), 16).map_err(io::Error::other)?;
+    let table = pool.slot_handle();
+    let abort = AbortSource::new();
+
+    let c1 = listener.accept_plain().await.map_err(io::Error::other)?;
+    let t1 = c1.into_idle_transport().map_err(io::Error::other)?;
+    pool
+      .park(
+        1,
+        PoolIdleParkReq {
+          io: t1.io,
+          tls: t1.tls,
+          abort: abort.token(),
+          session: NonPgIdle {
+            pid: 10,
+            secret: *b"secA",
+            deadline_ms: 100,
+          },
+          idle_timeout_ms: 60_000,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )
+      .map_err(io::Error::other)?;
+
+    let c2 = listener.accept_plain().await.map_err(io::Error::other)?;
+    let t2 = c2.into_idle_transport().map_err(io::Error::other)?;
+    pool
+      .park(
+        2,
+        PoolIdleParkReq {
+          io: t2.io,
+          tls: t2.tls,
+          abort: abort.token(),
+          session: NonPgIdle {
+            pid: 20,
+            secret: *b"secB",
+            deadline_ms: 200,
+          },
+          idle_timeout_ms: 60_000,
+          deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
+        },
+      )
+      .map_err(io::Error::other)?;
+
+    assert!(table.contains_pid(10));
+    assert!(table.verify_cancel(10, b"secA"));
+    assert!(!table.verify_cancel(10, b"wrong"));
+    assert_eq!(table.count_where(|s| s.deadline_ms >= 200), 1);
+    assert_eq!(table.abort_where(|s| s.pid == 20), 1);
+    let swept = pool.sweep();
+    assert!(swept.first_err.is_none());
+    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![2]);
+    assert!(table.contains_pid(10));
+    assert!(!table.contains_pid(20));
+
+    assert!(table.abort_pid(10));
+    let swept_rest = pool.sweep();
+    assert!(swept_rest.first_err.is_none());
+    assert_eq!(swept_rest.resumed_ids().collect::<Vec<_>>(), vec![1]);
+    assert!(!table.contains_pid(10));
+    assert!(pool.is_empty());
+    done.notify_one();
+    Ok(())
+  };
+
+  let client = async move {
+    let _s1 = TcpStream::connect(current_net_core(), addr).await?;
+    let _s2 = TcpStream::connect(current_net_core(), addr).await?;
+    client_done.notified().await;
+    Ok(())
+  };
+
+  timeout(TEST_TIMEOUT, async { hio::try_join(server, client).await })
+    .await
+    .map_err(|_| io::Error::other("timeout"))?
+    .map(|_| ())
 }

@@ -9,7 +9,7 @@ ARG VERSION=0.1.0
 ARG REVISION=unknown
 
 LABEL org.opencontainers.image.title="anydb" \
-      org.opencontainers.image.description="Multi-engine distributed database powered by TiKV 9 and hio" \
+      org.opencontainers.image.description="Multi-protocol distributed database powered by symmetric storage and hio" \
       org.opencontainers.image.source="https://atomgit.com/anydb/anydb" \
       org.opencontainers.image.url="https://anydb.run" \
       org.opencontainers.image.version="${VERSION}" \
@@ -19,12 +19,12 @@ LABEL org.opencontainers.image.title="anydb" \
 COPY --chmod=0755 .dist/${TARGETPLATFORM}/anydbd /usr/local/bin/anydbd
 COPY --chmod=0755 .dist/${TARGETPLATFORM}/anydb /usr/local/bin/anydb
 WORKDIR /etc/anydb
-COPY --chmod=0644 conf/anydb.nt /etc/anydb/anydb.nt
+COPY --chmod=0644 conf/ /etc/anydb/
 WORKDIR /
 
-EXPOSE 5432 3306 6379 9187
+EXPOSE 5432 3306 6379 9187 9200/udp 9201/udp 9202/udp
 
 USER nonroot:nonroot
 
 ENTRYPOINT ["/usr/local/bin/anydbd"]
-CMD ["-c", "/etc/anydb/anydb.nt"]
+CMD ["--conf-dir", "/etc/anydb"]

@@ -18,7 +18,10 @@ use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, FnPath, ObjHost, ObjPutOpt, TriggerEvent, WorkerBundle,
   WorkerChunk, WorkerChunkKind, WorkerErr, WorkerHost, WorkerQuota,
 };
-use anydb_srv::{worker_host::ServerWorkerHost, worker_runtime::WorkerdRuntime};
+use anydb_srv::{
+  worker_host::{S3EventPayload, ServerWorkerHost},
+  worker_runtime::WorkerdRuntime,
+};
 use anydb_tenant::{RuleArgs, TenantPlane};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hlc_clock::HlcTs;
@@ -577,6 +580,23 @@ fn if178_host_dynamic_rules_exact_path_batch_delete_and_atomic_bindings() {
         .iter()
         .all(|ev| ev.event.source_path.as_ref() == "s3/ASSETS/a")
     );
+    let mut saw_put = false;
+    let mut saw_delete = false;
+    for ev in &t2_events {
+      let decoded = S3EventPayload::decode(&ev.event.payload).expect("decode s3 event payload");
+      match ev.event.event_kind.as_ref() {
+        "put" => {
+          assert_eq!(decoded, S3EventPayload::put(1));
+          saw_put = true;
+        }
+        "delete" => {
+          assert_eq!(decoded, S3EventPayload::delete());
+          saw_delete = true;
+        }
+        other => panic!("unexpected event kind: {other}"),
+      }
+    }
+    assert!(saw_put && saw_delete);
 
     host
       .prepare_bundle(&make_bundle(t1, &["DB1"], &[("ASSETS", "v2")]))

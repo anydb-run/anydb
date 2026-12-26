@@ -81,23 +81,34 @@ impl DriveHealthTracker {
     false
   }
 
-  /// Records a completed I/O with its elapsed duration.
-  pub(crate) fn record_ok(&mut self, elapsed: Duration, now: Instant, cfg: &HealthCfg) {
+  /// Records a completed I/O with its elapsed duration and returns `true` when health recovers to `Healthy`.
+  pub(crate) fn record_ok(&mut self, elapsed: Duration, now: Instant, cfg: &HealthCfg) -> bool {
     if elapsed >= cfg.slow_threshold {
       self.consecutive_slow = self.consecutive_slow.saturating_add(1);
       let pressure = self.consecutive_slow.max(self.consecutive_faults);
       self.update_state(pressure, now, cfg);
+      false
     } else {
+      let recovered = self.health != DriveHealth::Healthy;
       self.consecutive_faults = 0;
       self.consecutive_slow = 0;
       self.health = DriveHealth::Healthy;
       self.opened_at = None;
+      recovered
     }
   }
 
   /// Records a failed I/O attempt.
   pub(crate) fn record_err(&mut self, now: Instant, cfg: &HealthCfg) {
     self.consecutive_faults = self.consecutive_faults.saturating_add(1);
+    let pressure = self.consecutive_faults.max(self.consecutive_slow);
+    self.update_state(pressure, now, cfg);
+  }
+
+  /// Records proven silent data corruption, moving `Healthy` drives directly to `Degraded`.
+  pub(crate) fn record_corrupt(&mut self, now: Instant, cfg: &HealthCfg) {
+    let min_degraded = cfg.degraded_threshold.max(1);
+    self.consecutive_faults = self.consecutive_faults.saturating_add(1).max(min_degraded);
     let pressure = self.consecutive_faults.max(self.consecutive_slow);
     self.update_state(pressure, now, cfg);
   }

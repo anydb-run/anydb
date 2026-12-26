@@ -1,27 +1,25 @@
-//! Region file open, v2 aligned-batch recovery scan, and fixed/aligned positional I/O helpers.
+//! Region file open, initialization, zero-UB `FixedBuf` preparation, and positional I/O helpers.
 
+use core::{
+  mem::MaybeUninit,
+  ptr::{copy_nonoverlapping, write_bytes},
+  slice::from_raw_parts_mut,
+};
 use std::{
-  collections::VecDeque,
   io::Error as StdIoError,
   path::{Path, PathBuf},
-  ptr::{copy_nonoverlapping, write_bytes},
   rc::Rc,
 };
 
 use hio_buf::{AlignedBuf, Slice};
 use hio_fs::{File, FixedBuf, FixedBufPool, OpenOpt, sync_dir};
 use hio_trait::{ErrorKind, FsExtDriver, IoBufMut, IoError as HioIoError, PathView, SetLen};
-use ihash::{HashMap, HashMapExt};
+use zerocopy::IntoBytes;
 
-use super::{
-  DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg,
-  index::{CacheState, KeyHash, RegionMeta, Slot},
-  map_io, round_up,
-};
+use super::{DiskCacheErr, DiskCacheResult, RecoverMode, map_io, round_up};
 use crate::format::{
-  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, decode_batch_hdr, decode_entry_hdr,
-  decode_region_sector, encode_entry_to_slice, encode_region_sector, seal_batch,
-  validate_batch_tail, verify_batch_crc, verify_entry_crc, verify_entry_frame,
+  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, decode_region_sector,
+  encode_region_sector, encode_single_entry_parts, seal_batch_parts, verify_entry_frame,
 };
 
 #[inline]
@@ -34,7 +32,10 @@ pub(super) fn region_tmp_path(root: &Path, id: usize) -> PathBuf {
   root.join(format!("region_{id:04}.acache.tmp"))
 }
 
-async fn unlink_if_exists<D: FsExtDriver>(driver: &Rc<D>, path: &Path) -> DiskCacheResult<()> {
+pub(super) async fn unlink_if_exists<D: FsExtDriver>(
+  driver: &Rc<D>,
+  path: &Path,
+) -> DiskCacheResult<()> {
   if let Err(err) = driver
     .fs_unlink(PathView::new(path.as_os_str().as_encoded_bytes()))
     .await
@@ -93,19 +94,19 @@ pub(super) async fn init_region<D: FsExtDriver>(
   match init_region_via_tmp(driver, &tmp_path, &path, req).await {
     Ok(file) => Ok(file),
     Err(err) => {
-      let _ = unlink_if_exists(driver, &tmp_path).await;
+      unlink_if_exists(driver, &tmp_path).await?;
       Err(err)
     }
   }
 }
 
-async fn init_region_via_tmp<D: FsExtDriver>(
+async fn populate_tmp_region<D: FsExtDriver>(
   driver: &Rc<D>,
   tmp_path: &Path,
   path: &Path,
+  file: &File<D>,
   req: InitRegionReq<'_>,
-) -> DiskCacheResult<File<D>> {
-  let file = open_region_file(driver, tmp_path, true, req.direct).await?;
+) -> DiskCacheResult<()> {
   let mut aligned = AlignedBuf::with_zeroed(req.align);
   if !encode_region_sector(
     req.region_id,
@@ -127,8 +128,25 @@ async fn init_region_via_tmp<D: FsExtDriver>(
     )
     .await
     .map_err(map_io)?;
-  sync_dir(&**driver, req.root).await.map_err(map_io)?;
-  Ok(file)
+  sync_dir(&**driver, req.root).await.map_err(map_io)
+}
+
+async fn init_region_via_tmp<D: FsExtDriver>(
+  driver: &Rc<D>,
+  tmp_path: &Path,
+  path: &Path,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<File<D>> {
+  let file = open_region_file(driver, tmp_path, true, req.direct).await?;
+  match populate_tmp_region(driver, tmp_path, path, &file, req).await {
+    Ok(()) => Ok(file),
+    Err(err) => {
+      if file.close().await.is_err() {
+        return Err(err);
+      }
+      Err(err)
+    }
+  }
 }
 
 pub(super) struct OpenEpochReq<'a> {
@@ -169,8 +187,11 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
   let abuf = AlignedBuf::with_zeroed(req.align);
   let view = Slice::new_mut(abuf, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   let (read_res, back) = file.read_exact_at(view, 0).await;
-  if read_res.is_err() {
-    return fail_open_epoch(file, req.mode).await;
+  if let Err(io_err) = read_res {
+    if file.close().await.is_err() {
+      return Err(map_io(io_err));
+    }
+    return Err(map_io(io_err));
   }
   let sector = back.into_inner();
   let Some(hdr) = decode_region_sector(
@@ -203,26 +224,54 @@ pub(super) struct BatchWriteReq {
   pub(super) write_len: usize,
 }
 
+#[inline]
+fn write_slice_uninit(dst: &mut [MaybeUninit<u8>], off: usize, src: &[u8]) {
+  assert!(
+    off
+      .checked_add(src.len())
+      .is_some_and(|end| end <= dst.len())
+  );
+  // SAFETY: `MaybeUninit<u8>` matches `u8` layout and bounds are verified above.
+  unsafe {
+    copy_nonoverlapping(
+      src.as_ptr(),
+      dst.as_mut_ptr().add(off).cast::<u8>(),
+      src.len(),
+    );
+  }
+}
+
+#[inline]
+fn write_zero_uninit(dst: &mut [MaybeUninit<u8>], off: usize, len: usize) {
+  assert!(off.checked_add(len).is_some_and(|end| end <= dst.len()));
+  // SAFETY: `dst[off..off + len]` is a valid contiguous writable byte range.
+  unsafe {
+    write_bytes(dst.as_mut_ptr().add(off).cast::<u8>(), 0, len);
+  }
+}
+
 fn prepare_with_buf<D: FsExtDriver>(
   pool: Option<&FixedBufPool<D>>,
   write_len: usize,
-  init_fixed: impl FnOnce(*mut u8),
-  init_aligned: impl FnOnce(&mut [u8]),
-  seal: impl FnOnce(&mut [u8]) -> DiskCacheResult<u32>,
+  batch_crc: u32,
+  fill: impl FnOnce(&mut [MaybeUninit<u8>]),
 ) -> DiskCacheResult<PreparedBatch<D>> {
   if let Some(pool) = pool
     && write_len <= pool.block_size()
     && let Some(mut fbuf) = pool.try_acquire()
   {
     fbuf.clear();
-    // SAFETY: `write_len <= pool.block_size()` matches fixed buffer capacity and `init_fixed`
-    // initializes the full `0..write_len` range before `set_len`.
+    // SAFETY: `FixedBuf` owns `block_size()` contiguous bytes; `dst` is only written via
+    // `MaybeUninit<u8>` until `set_len` is called below.
+    let raw = unsafe { IoBufMut::as_uninit(&mut fbuf) };
+    let dst = raw
+      .get_mut(..write_len)
+      .ok_or(DiskCacheErr::EntryTooLarge)?;
+    fill(dst);
+    // SAFETY: `fill` initializes every byte in `0..write_len` before exposing length.
     unsafe {
-      let ptr = IoBufMut::as_uninit(&mut fbuf).as_mut_ptr().cast::<u8>();
-      init_fixed(ptr);
       SetLen::set_len(&mut fbuf, write_len);
     }
-    let batch_crc = seal(fbuf.as_mut_slice())?;
     let view = Slice::new(fbuf, 0, write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
     return Ok(PreparedBatch {
       write: PreparedWrite::Fixed(view),
@@ -231,8 +280,10 @@ fn prepare_with_buf<D: FsExtDriver>(
     });
   }
   let mut abuf = AlignedBuf::with_zeroed(write_len);
-  init_aligned(abuf.as_mut_slice());
-  let batch_crc = seal(abuf.as_mut_slice())?;
+  let raw = abuf.as_mut_slice();
+  // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and `fill` only writes valid `u8`s.
+  let dst = unsafe { from_raw_parts_mut(raw.as_mut_ptr().cast::<MaybeUninit<u8>>(), raw.len()) };
+  fill(dst);
   let view = Slice::new(abuf, 0, write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
   Ok(PreparedBatch {
     write: PreparedWrite::Aligned(view),
@@ -246,32 +297,30 @@ pub(super) fn prepare_batch_write_buf<D: FsExtDriver>(
   stage_buf: &[u8],
   req: BatchWriteReq,
 ) -> DiskCacheResult<PreparedBatch<D>> {
-  let payload_len = stage_buf
-    .len()
-    .checked_sub(BATCH_HDR_LEN)
+  let payload = stage_buf
+    .get(BATCH_HDR_LEN..)
     .ok_or(DiskCacheErr::Corrupt)?;
-  let sealed_len = stage_buf.len() + BATCH_TAIL_LEN;
-  prepare_with_buf(
-    pool,
-    req.write_len,
-    |ptr| unsafe {
-      // SAFETY: `stage_buf.len() <= sealed_len <= req.write_len <= pool.block_size()`.
-      copy_nonoverlapping(stage_buf.as_ptr(), ptr, stage_buf.len());
-      write_bytes(ptr.add(stage_buf.len()), 0, req.write_len - stage_buf.len());
-    },
-    |slice| slice[..stage_buf.len()].copy_from_slice(stage_buf),
-    |slice| {
-      seal_batch(
-        &mut slice[..sealed_len],
-        req.region_id,
-        req.epoch,
-        req.prev_batch_crc,
-        req.entry_cnt,
-        payload_len as u32,
-      )
-      .ok_or(DiskCacheErr::Corrupt)
-    },
+  let sealed_len = stage_buf
+    .len()
+    .checked_add(BATCH_TAIL_LEN)
+    .ok_or(DiskCacheErr::EntryTooLarge)?;
+  if sealed_len > req.write_len {
+    return Err(DiskCacheErr::EntryTooLarge);
+  }
+  let (hdr, tail, batch_crc) = seal_batch_parts(
+    req.region_id,
+    req.epoch,
+    req.prev_batch_crc,
+    req.entry_cnt,
+    payload,
   )
+  .ok_or(DiskCacheErr::Corrupt)?;
+  prepare_with_buf(pool, req.write_len, batch_crc, |dst| {
+    write_slice_uninit(dst, 0, hdr.as_bytes());
+    write_slice_uninit(dst, BATCH_HDR_LEN, payload);
+    write_slice_uninit(dst, stage_buf.len(), tail.as_bytes());
+    write_zero_uninit(dst, sealed_len, req.write_len - sealed_len);
+  })
 }
 
 pub(super) fn prepare_single_entry_write_buf<D: FsExtDriver>(
@@ -281,39 +330,30 @@ pub(super) fn prepare_single_entry_write_buf<D: FsExtDriver>(
   frame_len: usize,
   req: BatchWriteReq,
 ) -> DiskCacheResult<PreparedBatch<D>> {
-  let sealed_len = BATCH_HDR_LEN + frame_len + BATCH_TAIL_LEN;
-  prepare_with_buf(
-    pool,
-    req.write_len,
-    |ptr| unsafe {
-      // SAFETY: header + entry frame + trailing padding fully cover `0..req.write_len`.
-      write_bytes(ptr, 0, BATCH_HDR_LEN);
-      write_bytes(ptr.add(sealed_len), 0, req.write_len - sealed_len);
-    },
-    |_| {},
-    |slice| {
-      let actual = encode_entry_to_slice(
-        req.region_id,
-        req.epoch,
-        key,
-        val,
-        &mut slice[BATCH_HDR_LEN..BATCH_HDR_LEN + frame_len],
-      )
-      .ok_or(DiskCacheErr::EntryTooLarge)?;
-      if actual != frame_len {
-        return Err(DiskCacheErr::EntryTooLarge);
-      }
-      seal_batch(
-        &mut slice[..sealed_len],
-        req.region_id,
-        req.epoch,
-        req.prev_batch_crc,
-        1,
-        frame_len as u32,
-      )
-      .ok_or(DiskCacheErr::EntryTooLarge)
-    },
-  )
+  let sealed_len = BATCH_HDR_LEN
+    .checked_add(frame_len)
+    .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
+    .ok_or(DiskCacheErr::EntryTooLarge)?;
+  if sealed_len > req.write_len {
+    return Err(DiskCacheErr::EntryTooLarge);
+  }
+  let parts = encode_single_entry_parts(req.region_id, req.epoch, req.prev_batch_crc, key, val)
+    .ok_or(DiskCacheErr::EntryTooLarge)?;
+  if parts.frame_len != frame_len {
+    return Err(DiskCacheErr::EntryTooLarge);
+  }
+  let entry_off = BATCH_HDR_LEN;
+  let key_off = entry_off + ENTRY_HDR_LEN;
+  let val_off = key_off + key.len();
+  let tail_off = entry_off + frame_len;
+  prepare_with_buf(pool, req.write_len, parts.batch_crc, |dst| {
+    write_slice_uninit(dst, 0, parts.batch_hdr.as_bytes());
+    write_slice_uninit(dst, entry_off, parts.entry_hdr.as_bytes());
+    write_slice_uninit(dst, key_off, key);
+    write_slice_uninit(dst, val_off, val);
+    write_slice_uninit(dst, tail_off, parts.batch_tail.as_bytes());
+    write_zero_uninit(dst, sealed_len, req.write_len - sealed_len);
+  })
 }
 
 pub(super) async fn submit_prepared_write<D: FsExtDriver>(
@@ -347,7 +387,10 @@ pub(super) enum ReadOutcome {
 }
 
 fn verify_read_slice(slice: &[u8], req: ReadVerifyReq, expected_key: &[u8]) -> ReadOutcome {
-  let Some(frame) = slice.get(req.delta..req.delta + req.frame_len) else {
+  let Some(frame_end) = req.delta.checked_add(req.frame_len) else {
+    return ReadOutcome::Corrupt;
+  };
+  let Some(frame) = slice.get(req.delta..frame_end) else {
     return ReadOutcome::Corrupt;
   };
   match verify_entry_frame(frame, req.region_id, req.epoch, expected_key) {
@@ -389,393 +432,4 @@ pub(super) async fn read_and_verify_rc<D: FsExtDriver>(
   }
   let abuf = back.into_inner();
   (verify_read_slice(abuf.as_slice(), req, expected_key), false)
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ScanCtx {
-  pub(super) region_id: u32,
-  pub(super) epoch: u64,
-  pub(super) region_byte: u64,
-  pub(super) window_byte: usize,
-  pub(super) mode: RecoverMode,
-  pub(super) align: usize,
-}
-
-pub(super) struct ScanOut {
-  pub(super) end_off: u64,
-  pub(super) last_batch_crc: u32,
-  pub(super) peak_bytes: usize,
-}
-
-async fn read_exact_aligned<D: FsExtDriver>(
-  file: &File<D>,
-  buf: AlignedBuf,
-  off: u64,
-  len: usize,
-  align: usize,
-) -> Option<AlignedBuf> {
-  if len == 0 || !off.is_multiple_of(align as u64) || !len.is_multiple_of(align) {
-    return None;
-  }
-  let view = Slice::new_mut(buf, 0, len).ok()?;
-  let (res, back) = file.read_exact_at(view, off).await;
-  let inner = back.into_inner();
-  res.ok()?;
-  Some(inner)
-}
-
-async fn verify_trailing_zeroes<D: FsExtDriver>(
-  file: &File<D>,
-  mut win_buf: AlignedBuf,
-  mut off: u64,
-  aligned_max: u64,
-  win: usize,
-  align: usize,
-) -> bool {
-  if !off.is_multiple_of(align as u64) || !aligned_max.is_multiple_of(align as u64) {
-    return false;
-  }
-  while off < aligned_max {
-    let want = ((aligned_max - off) as usize).min(win);
-    let Some(next_buf) = read_exact_aligned(file, win_buf, off, want, align).await else {
-      return false;
-    };
-    win_buf = next_buf;
-    if !win_buf.as_slice()[..want].iter().all(|&b| b == 0) {
-      return false;
-    }
-    off = off.saturating_add(want as u64);
-  }
-  true
-}
-
-async fn truncate_torn_tail<D: FsExtDriver>(
-  file: &File<D>,
-  off: u64,
-  last_batch_crc: u32,
-  peak_bytes: usize,
-  mode: RecoverMode,
-) -> DiskCacheResult<ScanOut> {
-  if mode == RecoverMode::Strict {
-    return Err(DiskCacheErr::Corrupt);
-  }
-  file.set_len(off).await.map_err(map_io)?;
-  file.sync_data().await.map_err(map_io)?;
-  Ok(ScanOut {
-    end_off: off,
-    last_batch_crc,
-    peak_bytes,
-  })
-}
-
-fn index_batch_entries<D: FsExtDriver>(
-  payload: &[u8],
-  batch_off: u64,
-  entry_cnt: u32,
-  ctx: ScanCtx,
-  state: &mut CacheState<D>,
-) -> bool {
-  let mut cursor = 0_usize;
-  let mut parsed = 0_u32;
-  while cursor < payload.len() {
-    let Some(ehdr) = decode_entry_hdr(&payload[cursor..]) else {
-      return false;
-    };
-    if ehdr.region_id() != ctx.region_id || ehdr.epoch() != ctx.epoch {
-      return false;
-    }
-    let Some(flen) = ehdr.frame_len() else {
-      return false;
-    };
-    let Some(end) = cursor.checked_add(flen) else {
-      return false;
-    };
-    let Some(frame) = payload.get(cursor..end) else {
-      return false;
-    };
-    if !verify_entry_crc(frame, &ehdr) {
-      return false;
-    }
-    if ehdr.is_tombstone() {
-      if ehdr.val_len() != 0 || ehdr.key_len() == 0 {
-        return false;
-      }
-      let key = &frame[ENTRY_HDR_LEN..];
-      state.remove_live(KeyHash::from_bytes(key));
-    } else {
-      if ehdr.key_len() == 0 || ehdr.val_len() == 0 {
-        return false;
-      }
-      let k_end = ENTRY_HDR_LEN + ehdr.key_len() as usize;
-      let key = &frame[ENTRY_HDR_LEN..k_end];
-      let Some(slot_off) = u32::try_from(batch_off + (BATCH_HDR_LEN + cursor) as u64).ok() else {
-        return false;
-      };
-      let Some(new_slot) = Slot::new(slot_off, flen, ctx.region_id, ctx.epoch) else {
-        return false;
-      };
-      state.insert_slot(KeyHash::from_bytes(key), new_slot);
-    }
-    cursor = end;
-    parsed = parsed.saturating_add(1);
-  }
-  parsed == entry_cnt
-}
-
-pub(super) async fn scan_region_into_index<D: FsExtDriver>(
-  file: &File<D>,
-  ctx: ScanCtx,
-  state: &mut CacheState<D>,
-) -> DiskCacheResult<ScanOut> {
-  let stat = file.stat().await.map_err(map_io)?;
-  let max_off = stat.size.min(ctx.region_byte);
-  let align_u64 = ctx.align as u64;
-  let start_off = align_u64;
-  if max_off < start_off {
-    if ctx.mode == RecoverMode::Strict {
-      return Err(DiskCacheErr::Corrupt);
-    }
-    return Ok(ScanOut {
-      end_off: start_off,
-      last_batch_crc: 0,
-      peak_bytes: 0,
-    });
-  }
-
-  let aligned_max = max_off - (max_off % align_u64);
-  let has_unaligned_tail = max_off > aligned_max;
-  let win = round_up(ctx.window_byte.max(ctx.align), ctx.align);
-  let mut win_buf = AlignedBuf::with_zeroed(win);
-  let mut peak_bytes = win;
-  let mut off = start_off;
-  let mut prev_batch_crc = 0_u32;
-
-  while off < aligned_max {
-    let avail = ((aligned_max - off) as usize).min(win);
-    let Some(next_buf) = read_exact_aligned(file, win_buf, off, avail, ctx.align).await else {
-      return Err(DiskCacheErr::Corrupt);
-    };
-    win_buf = next_buf;
-
-    if win_buf.as_slice()[..BATCH_HDR_LEN].iter().all(|&b| b == 0) {
-      if !win_buf.as_slice()[BATCH_HDR_LEN..avail]
-        .iter()
-        .all(|&b| b == 0)
-      {
-        return Err(DiskCacheErr::Corrupt);
-      }
-      let next_off = off.saturating_add(avail as u64);
-      if next_off < aligned_max
-        && !verify_trailing_zeroes(file, win_buf, next_off, aligned_max, win, ctx.align).await
-      {
-        return Err(DiskCacheErr::Corrupt);
-      }
-      if has_unaligned_tail {
-        return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-      }
-      return Ok(ScanOut {
-        end_off: off,
-        last_batch_crc: prev_batch_crc,
-        peak_bytes,
-      });
-    }
-
-    let Some(hdr) = decode_batch_hdr(&win_buf.as_slice()[..BATCH_HDR_LEN]) else {
-      if off + align_u64 >= aligned_max {
-        return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-      }
-      return Err(DiskCacheErr::Corrupt);
-    };
-    if u32::from(hdr.region_id.get()) != ctx.region_id
-      || hdr.epoch.get() != ctx.epoch
-      || hdr.prev_batch_crc.get() != prev_batch_crc
-    {
-      return Err(DiskCacheErr::Corrupt);
-    }
-
-    let plen = hdr.payload_len.get() as usize;
-    let Some(raw_total) = BATCH_HDR_LEN
-      .checked_add(plen)
-      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
-    else {
-      return Err(DiskCacheErr::Corrupt);
-    };
-    let aligned_len = round_up(raw_total, ctx.align);
-    if off.saturating_add(aligned_len as u64) > aligned_max {
-      return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-    }
-
-    let extra_buf = if aligned_len <= avail {
-      None
-    } else {
-      peak_bytes = peak_bytes.max(win + aligned_len);
-      let b = AlignedBuf::with_zeroed(aligned_len);
-      let Some(filled) = read_exact_aligned(file, b, off, aligned_len, ctx.align).await else {
-        return Err(DiskCacheErr::Corrupt);
-      };
-      Some(filled)
-    };
-    let batch = match &extra_buf {
-      Some(b) => &b.as_slice()[..aligned_len],
-      None => &win_buf.as_slice()[..aligned_len],
-    };
-
-    let tail_slice = &batch[BATCH_HDR_LEN + plen..BATCH_HDR_LEN + plen + BATCH_TAIL_LEN];
-    if tail_slice.iter().all(|&b| b == 0) {
-      return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-    }
-    if !validate_batch_tail(tail_slice, &hdr)
-      || !verify_batch_crc(batch, &hdr)
-      || !batch[BATCH_HDR_LEN + plen + BATCH_TAIL_LEN..]
-        .iter()
-        .all(|&b| b == 0)
-    {
-      return Err(DiskCacheErr::Corrupt);
-    }
-
-    let payload = &batch[BATCH_HDR_LEN..BATCH_HDR_LEN + plen];
-    if !index_batch_entries(payload, off, hdr.entry_cnt.get(), ctx, state) {
-      return Err(DiskCacheErr::Corrupt);
-    }
-
-    off = off.saturating_add(aligned_len as u64);
-    prev_batch_crc = hdr.batch_crc.get();
-  }
-
-  if has_unaligned_tail {
-    return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-  }
-
-  Ok(ScanOut {
-    end_off: off,
-    last_batch_crc: prev_batch_crc,
-    peak_bytes,
-  })
-}
-
-pub(super) async fn recover_state<D: FsExtDriver>(
-  driver: &Rc<D>,
-  cfg: &RegionCfg,
-  align: usize,
-) -> DiskCacheResult<CacheState<D>> {
-  let direct_active = cfg.direct;
-  let effective_region_byte = cfg.region_byte;
-  let mut region_li = Vec::with_capacity(cfg.region_cnt);
-  let mut replay_order = Vec::new();
-  let mut max_gen = 0_u64;
-
-  if cfg.recover_mode == RecoverMode::None {
-    unlink_stale_regions(driver, &cfg.root, cfg.region_cnt).await?;
-    for _ in 0..cfg.region_cnt {
-      region_li.push(RegionMeta {
-        epoch: 0,
-        write_off: align as u64,
-        last_batch_crc: 0,
-        live_bytes: 0,
-        live_entries: 0,
-        file: None,
-      });
-    }
-  } else {
-    for id in 0..cfg.region_cnt {
-      unlink_if_exists(driver, &region_tmp_path(&cfg.root, id)).await?;
-      let path = region_path(&cfg.root, id);
-      let (epoch, file) = open_and_read_epoch(
-        driver,
-        OpenEpochReq {
-          path: &path,
-          region_id: id as u32,
-          align,
-          region_byte: effective_region_byte,
-          direct: direct_active,
-          mode: cfg.recover_mode,
-        },
-      )
-      .await?;
-      if epoch > max_gen {
-        max_gen = epoch;
-      }
-      if epoch > 0 {
-        replay_order.push((epoch, id));
-      }
-      region_li.push(RegionMeta {
-        epoch,
-        write_off: align as u64,
-        last_batch_crc: 0,
-        live_bytes: 0,
-        live_entries: 0,
-        file,
-      });
-    }
-  }
-
-  replay_order.sort_by_key(|&(epoch, id)| (epoch, id));
-  let mut state = CacheState {
-    region_li,
-    index: HashMap::new(),
-    active_id: 0,
-    next_gen: 1,
-    last_wrap_purge_gen: max_gen.max(1),
-    total_live_bytes: 0,
-    total_live_entries: 0,
-    evicted_region_cnt: 0,
-    evicted_entry_cnt: 0,
-    last_recover_peak_bytes: 0,
-    stage_base_off: align as u64,
-    stage_buf: Vec::new(),
-    stage_entry_cnt: 0,
-    dirty_stage: false,
-    flushing_stage: false,
-    pending_tombstones: VecDeque::new(),
-    direct_active,
-  };
-  let mut scan_ctx = ScanCtx {
-    region_id: 0,
-    epoch: 0,
-    region_byte: effective_region_byte,
-    window_byte: cfg.recover_window_byte.max(align),
-    mode: cfg.recover_mode,
-    align,
-  };
-  for &(epoch, id) in &replay_order {
-    if let Some(file) = state.region_li[id].file.clone() {
-      scan_ctx.region_id = id as u32;
-      scan_ctx.epoch = epoch;
-      let out = scan_region_into_index(&file, scan_ctx, &mut state).await?;
-      state.last_recover_peak_bytes = state.last_recover_peak_bytes.max(out.peak_bytes);
-      state.region_li[id].write_off = out.end_off;
-      state.region_li[id].last_batch_crc = out.last_batch_crc;
-      state.active_id = id;
-    }
-  }
-
-  if max_gen == 0 {
-    let file = init_region(
-      driver,
-      InitRegionReq {
-        root: &cfg.root,
-        region_id: 0,
-        epoch: 1,
-        region_byte: effective_region_byte,
-        direct: direct_active,
-        align,
-      },
-    )
-    .await?;
-    state.region_li[0] = RegionMeta {
-      epoch: 1,
-      write_off: align as u64,
-      last_batch_crc: 0,
-      live_bytes: 0,
-      live_entries: 0,
-      file: Some(Rc::new(file)),
-    };
-    state.active_id = 0;
-    state.next_gen = 2;
-    state.stage_base_off = align as u64;
-  } else {
-    state.next_gen = max_gen.saturating_add(1);
-    state.stage_base_off = state.region_li[state.active_id].write_off;
-  }
-  Ok(state)
 }

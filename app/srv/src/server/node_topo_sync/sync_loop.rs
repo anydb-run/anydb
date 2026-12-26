@@ -354,7 +354,10 @@ async fn poll_any_seed_cached(
     } else {
       M_TOPO_WAIT_UPDATE
     };
-    let req: WireSnapReq = (min_ver, cur_wait);
+    let req = WireSnapReq {
+      min_ver,
+      wait_ms: cur_wait,
+    };
     let wait_dur = Duration::from_millis(cur_wait.saturating_add(800));
     let Ok(rpc) = cache.get_or_connect(core_idx, addr).await else {
       cache.invalidate(addr);

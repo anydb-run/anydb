@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
   ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot},
-  opt::splitter::visit_expr,
+  opt::expr_util::visit_expr,
 };
 
 /// Predicate slice bound to a specific subtree column range.

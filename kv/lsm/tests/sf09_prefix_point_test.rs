@@ -159,9 +159,7 @@ async fn sf09_get_latest_by_prefix_prunes_100_mvcc_ssts_via_user_key_filter() {
   let mut cfg = LsmCfg::new(71, Epoch(1));
   cfg.durability = DurabilityMode::AsyncBatch;
   cfg.filter_key_domain = FilterKeyDomain::UserKeyPrefix;
-  let engine = LsmEngine::open_paginated(cfg, obj.clone(), cache)
-    .await
-    .unwrap();
+  let engine = LsmEngine::open(cfg, obj.clone(), cache).await.unwrap();
 
   // Flush 100 distinct SSTs; every SST spans "tenant_01:0000" .. "tenant_01:ffff" so min/max
   // bounds overlap, sharing an identical 10-byte prefix, with disjoint user keys inside each SST.
@@ -267,7 +265,7 @@ async fn rv55_01_default_full_key_cfg_get_latest_by_prefix_no_false_negatives() 
   // Explicitly keep default `FilterKeyDomain::FullKey`.
   assert_eq!(cfg.filter_key_domain, FilterKeyDomain::FullKey);
 
-  let engine = LsmEngine::open_paginated(cfg, obj, cache).await.unwrap();
+  let engine = LsmEngine::open(cfg, obj, cache).await.unwrap();
 
   let uk = b"tenant:user_001";
   let k_old = encode_mvcc_test_key(uk, 100);

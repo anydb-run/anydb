@@ -3,16 +3,16 @@
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, PlanJobOpts};
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactScheduler, CompactionJob, CompactionJobState,
-  PublishedManifestProof, SstId,
+  CompactionManifestFence, PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, JobId};
 
 use crate::{
-  planner::{CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta},
+  planner::{CompactionPlan, CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta},
   subcompact::{SubcompactCfg, split_subcompactions},
   tier::TierPolicy,
 };
@@ -32,9 +32,48 @@ impl<B: ObjStore> CompactionScheduler<B> {
     }
   }
 
+  /// Attaches an authoritative MVCC `gc_safe_point` TSO watermark for bottommost folding.
+  #[must_use]
+  pub fn with_gc_safe_point(mut self, safe_point_ts: u64) -> Self {
+    self.planner = self.planner.with_gc_safe_point(safe_point_ts);
+    self
+  }
+
+  /// Updates the authoritative MVCC `gc_safe_point` TSO watermark on this scheduler.
+  pub const fn set_gc_safe_point(&mut self, safe_point_ts: Option<u64>) {
+    self.planner.set_gc_safe_point(safe_point_ts);
+  }
+
   /// Borrows the underlying coordination store.
   pub fn store(&self) -> &CompactionsStore<B> {
     &self.store
+  }
+
+  async fn submit_plan(
+    &self,
+    plan: CompactionPlan,
+    tier_spec: Option<JobTierSpec>,
+    fence: CompactionManifestFence,
+    now_ms: u64,
+  ) -> CompactResult<CompactionJob> {
+    if let Some(sp_ts) = plan.gc_safe_point_ts {
+      self.store.publish_mvcc_safe_point(sp_ts).await?;
+    }
+    self
+      .store
+      .plan_job_with_meta(PlanJobOpts {
+        shard: self.store.shard(),
+        input_sst_li: plan.input_sst_li,
+        target_level: plan.target_level,
+        fence,
+        tier_spec,
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        can_drop_tombstones: plan.can_drop_tombstones,
+        input_level_li: plan.input_level_li,
+        now_ms,
+      })
+      .await
   }
 
   /// Plans and submits a compaction job when `snap` exceeds policy thresholds.
@@ -53,19 +92,29 @@ impl<B: ObjStore> CompactionScheduler<B> {
       return Ok(None);
     };
     let job = self
-      .store
-      .plan_job_with_meta(PlanJobOpts {
-        shard: self.store.shard(),
-        input_sst_li: plan.input_sst_li,
-        target_level: plan.target_level,
-        fence: state.manifest_fence,
-        tier_spec: None,
-        key_range: CompactionRange::full(),
-        max_output_bytes: 0,
-        can_drop_tombstones: plan.can_drop_tombstones,
-        input_level_li: plan.input_level_li,
-        now_ms,
-      })
+      .submit_plan(plan, None, state.manifest_fence, now_ms)
+      .await?;
+    Ok(Some(job))
+  }
+
+  /// Plans and submits a compaction job with an explicit per-round MVCC `gc_safe_point` watermark.
+  pub async fn maybe_schedule_with_safe_point(
+    &self,
+    snap: &LevelSnapshot,
+    safe_point_ts: Option<u64>,
+    now_ms: u64,
+  ) -> CompactResult<Option<CompactionJob>> {
+    validate_sst_bounds(&snap.sst_li)?;
+    let state = self.store.load_state().await?;
+    let in_flight = collect_in_flight_ssts(&state.job_li);
+    let Some(plan) = self
+      .planner
+      .plan_with_gc_safe_point(snap, &in_flight, safe_point_ts)
+    else {
+      return Ok(None);
+    };
+    let job = self
+      .submit_plan(plan, None, state.manifest_fence, now_ms)
       .await?;
     Ok(Some(job))
   }
@@ -209,19 +258,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
       return Ok(None);
     };
     let job = self
-      .store
-      .plan_job_with_meta(PlanJobOpts {
-        shard: self.store.shard(),
-        input_sst_li: plan.input_sst_li,
-        target_level: plan.target_level,
-        fence: state.manifest_fence,
-        tier_spec: Some(tier_spec),
-        key_range: CompactionRange::full(),
-        max_output_bytes: 0,
-        can_drop_tombstones: plan.can_drop_tombstones,
-        input_level_li: plan.input_level_li,
-        now_ms,
-      })
+      .submit_plan(plan, Some(tier_spec), state.manifest_fence, now_ms)
       .await?;
     Ok(Some(job))
   }
@@ -259,6 +296,11 @@ impl<B: ObjStore> CompactionScheduler<B> {
       spec.can_drop_tombstones = !snap.iter().any(|s| {
         s.level > plan.target_level && spec.key_range.overlaps_sst(&s.min_key, &s.max_key)
       });
+    }
+    if let Some(sp_ts) = self.planner.gc_safe_point()
+      && specs.iter().any(|s| s.can_drop_tombstones)
+    {
+      self.store.publish_mvcc_safe_point(sp_ts).await?;
     }
     let group = self
       .store

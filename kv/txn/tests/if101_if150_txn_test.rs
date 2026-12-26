@@ -15,8 +15,8 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::{
-  LsmKvStore, PrepareItem, PrepareReq, TxnStatus, participant_abort, participant_prepare,
-  participant_status,
+  KeyGateMgr, LsmKvStore, PrepareItem, PrepareReq, TxnStatus, participant_abort_with_gate,
+  participant_prepare_with_gate, participant_status,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond, WriteOp};
@@ -235,8 +235,9 @@ async fn if150_participant_prepare_computes_hlc_expire_from_ttl() {
   let clock = HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap();
   let eng = open_lsm(&dir, 0, 1, obj).await;
 
+  let gates = KeyGateMgr::new();
   let start_ts = clock.now().unwrap();
-  let obs = participant_prepare(
+  let obs = participant_prepare_with_gate(
     &eng,
     &clock,
     PrepareReq {
@@ -253,6 +254,7 @@ async fn if150_participant_prepare_computes_hlc_expire_from_ttl() {
         conflict_ts: start_ts,
       }],
     },
+    &gates,
   )
   .await
   .unwrap();
@@ -263,6 +265,8 @@ async fn if150_participant_prepare_computes_hlc_expire_from_ttl() {
       primary_key: b"k1".to_vec(),
     }
   );
-  participant_abort(&eng, 77, start_ts, b"k1").await.unwrap();
+  participant_abort_with_gate(&eng, 77, start_ts, b"k1", &gates)
+    .await
+    .unwrap();
   let _ = fs::remove_dir_all(&dir);
 }

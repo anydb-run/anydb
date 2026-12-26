@@ -147,8 +147,8 @@ pub fn prune_scan(
 
 /// Extracts SARGable ranges while resolving runtime parameter slots.
 ///
-/// Auto-parameterized queries bind plain literals to `$n`, so the splitter
-/// must consult the parameter values of the current execution before pruning
+/// Auto-parameterized queries bind plain literals to `$n`, so range pruning
+/// must consult the parameter values of the current execution before narrowing
 /// a primary-key range. A missing or unsupported value falls back to the full
 /// scan range rather than narrowing with an unknown bound.
 pub fn prune_scan_with_params(

@@ -74,8 +74,8 @@ pub use model_folder::{
 };
 pub use model_infra::{
   HEALTH_DEGRADED, HEALTH_DRAINING, HEALTH_OFFLINE, HEALTH_ONLINE, HostHealthRecord, HostIpRecord,
-  IpPoolMemberRecord, IpPoolRecord, MAIL_ALLOC_SCHEMA, MailAllocRow, V6_ACTIVE, V6_COOLDOWN,
-  V6_RETIRED, V6LeaseRecord,
+  IpPoolMemberRecord, IpPoolRecord, MAIL_ALLOC_SCHEMA, MailAllocCategory, MailAllocRow,
+  MailAllocRowKey, V6_ACTIVE, V6_COOLDOWN, V6_RETIRED, V6LeaseRecord,
 };
 pub use model_meta::{
   MAIL_KEYWORD_DICT_SCHEMA, MAIL_MESSAGE_META_SCHEMA, MAIL_THREAD_SCHEMA, MAX_CUSTOM_KEYWORDS,
@@ -92,7 +92,9 @@ pub use platform::{
   MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas, schema_to_table_meta,
 };
 pub use quota::{MS_PER_UTC_DAY, utc_day_bucket};
-pub use reclaim::ReclaimReport;
+pub use reclaim::{
+  MAIL_EVENT_PAYLOAD_MAGIC, MAIL_EVENT_PAYLOAD_VERSION, MailEventPayload, ReclaimReport,
+};
 pub use suppression::{SuppressRecipientReq, normalize_suppression_rcpt};
 pub use sync::{MoveMessageReq, SetMessageFlagsReq, VanishedChanges};
 pub use thread::{

@@ -284,14 +284,15 @@ fn cas_conflict_corrupt_codec_and_header_fencing_verified() {
 
     let latest = store.load_latest().await.unwrap();
     let raw = encode_state(&latest).unwrap();
+    assert_eq!(HEADER_LEN, 34);
     assert_eq!(&raw[..4], &COMPACTIONS_MAGIC);
     assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), COMPACTIONS_VER);
     assert_eq!(
-      u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+      u64::from_le_bytes(raw[6..14].try_into().unwrap()),
       latest.epoch.0
     );
-    assert_eq!(u64::from_le_bytes(raw[16..24].try_into().unwrap()), 7);
-    assert_eq!(u64::from_le_bytes(raw[24..32].try_into().unwrap()), 500);
+    assert_eq!(u64::from_le_bytes(raw[14..22].try_into().unwrap()), 7);
+    assert_eq!(u64::from_le_bytes(raw[22..30].try_into().unwrap()), 500);
     assert!(raw.len() >= HEADER_LEN);
 
     let mut tampered_hdr = raw.clone();

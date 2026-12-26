@@ -375,7 +375,7 @@ impl CronStore for MockCronStore {
         slot
           .rec
           .err_msg
-          .get_or_insert_with(|| Box::from("job removed"));
+          .get_or_insert_with(|| Box::from("orphaned"));
         slot.lease_until_ms = 0;
       }
     }

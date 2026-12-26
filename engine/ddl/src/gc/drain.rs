@@ -7,7 +7,8 @@
 //! is never read to decide its track.
 
 use anydb_base::{
-  KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind, hlc_to_tso_u64, tso_to_hlc_u64,
+  KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind, hlc_to_tso_u64, tso_physical_ms,
+  tso_to_hlc_u64,
 };
 use anydb_catalog::{
   CatalogMutation, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
@@ -23,7 +24,9 @@ use ordkey::prefix_end;
 
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
-  SafePointPlane, validate_task,
+  SafePointPlane,
+  lock::{kv_barrier_floor, kv_load_watermark},
+  validate_task,
 };
 use crate::error::{Error, Result, commit_ddl_mutations};
 
@@ -234,14 +237,34 @@ impl GcQueue {
     let hlc_ts = probe_txn.start_ts();
     let _ = probe_txn.rollback().await;
     let ts = hlc_to_tso_u64(hlc_ts)?;
+    let now_ms = tso_physical_ms(ts);
+    let scan_floor = kv_barrier_floor(backend, scan_keyspace, now_ms, budget).await?;
+    let clamped_scan_bound = match scan_floor {
+      Some(floor) => GcBound {
+        txn_safe_point: safe_point.txn_safe_point.min(floor),
+        gc_safe_point: safe_point.gc_safe_point.min(floor),
+      },
+      None => safe_point,
+    };
     let mut segment_li = Vec::with_capacity(1 + target_li.len());
-    segment_li.push((scan_keyspace, safe_point));
+    segment_li.push((scan_keyspace, clamped_scan_bound));
     for target in target_li {
       let keyspace_id = target.keyspace.id().get();
       if segment_li.iter().any(|(id, _)| *id == keyspace_id) {
         continue;
       }
-      let bound = plane.gc_bound(keyspace_id)?;
+      let mut bound = plane.gc_bound(keyspace_id)?;
+      let kv_bound = kv_load_watermark(target.backend, keyspace_id, budget).await?;
+      bound.txn_safe_point = bound.txn_safe_point.max(kv_bound.txn_safe_point);
+      bound.gc_safe_point = bound.gc_safe_point.max(kv_bound.gc_safe_point);
+      if let Some(floor) = kv_barrier_floor(target.backend, keyspace_id, now_ms, budget).await? {
+        bound.txn_safe_point = bound.txn_safe_point.min(floor);
+        bound.gc_safe_point = bound.gc_safe_point.min(floor);
+      }
+      if let Some(floor) = kv_barrier_floor(backend, keyspace_id, now_ms, budget).await? {
+        bound.txn_safe_point = bound.txn_safe_point.min(floor);
+        bound.gc_safe_point = bound.gc_safe_point.min(floor);
+      }
       segment_li.push((keyspace_id, bound));
     }
     segment_li.sort_unstable_by_key(|(keyspace_id, _)| *keyspace_id);
@@ -506,10 +529,7 @@ impl GcQueue {
       if self.retire_range(retire, start, end).await? {
         continue;
       }
-      let (phys_start, phys_end) = retire.keyspace.pack_range(start, end);
-      retire
-        .keyspace
-        .validate_physical_range(&phys_start, &phys_end)
+      anydb_cdc::validate_keyspace_range(retire.keyspace, start, end)
         .map_err(|_| anydb_base::Error::KeyRange("physical range outside configured keyspace"))?;
       let fence = retire.backend.shard_fence(start)?;
       retire

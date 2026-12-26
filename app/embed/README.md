@@ -63,7 +63,7 @@ fn build_pg_server<B: KvStore + Clone + 'static>(
 
 ## 配置与存储架构
 
-嵌入式与运行时配置 `AnyDbConfig` 由 `anydb_runtime`（及 `anydb_pg_engine` 重导出）定义，覆盖本地数据目录 `data_dir`、多节点对等端点 `peer_endpoint_li`、键空间前缀 `keyspace` 与 `auto_create_keyspace`、核心规划 `worker_core_cnt` / `pin_cpu_li`、算子内存 `work_mem` 与分页窗口 `paging_min` / `paging_max`、默认超时模板 `default_org_timeout`、AutoID 缓存 `autoid`、`on_conflict_defer_autoid`、TLS 监听策略（`tls_mode` / `tls_cert` / `tls_key` / `plain_listen` / `tls_listen`）以及计量刷写参数 `usage_flush_interval_ms` / `usage_hourly_retention_day`。
+嵌入式与运行时配置 `AnyDbConfig` 由 `anydb_runtime`（及 `anydb_pg_engine` 重导出）定义，覆盖本地数据目录 `data_dir`、多节点对等端点 `peer_endpoint_li`、键空间前缀 `keyspace`、核心规划 `worker_core_cnt` / `pin_cpu_li`、算子内存 `work_mem` 与分页窗口 `paging_min` / `paging_max`、默认超时模板 `default_org_timeout`、AutoID 缓存 `autoid`、`on_conflict_defer_autoid`、TLS 监听策略（`tls_mode` / `tls_cert` / `tls_key` / `plain_listen` / `tls_listen`）以及计量刷写参数 `usage_flush_interval_ms` / `usage_hourly_retention_day`。
 
 所有键空间视图与事务读写均通过 `anydb_spi_kv::KvStore` 静态泛化接入：
 
@@ -75,4 +75,3 @@ fn build_pg_server<B: KvStore + Clone + 'static>(
 - `default_org_timeout` 仅作为 `CREATE ORG` 建租户时的默认模板，默认 `0` 表示不限制；会话有效超时取租户、数据库、角色与会话四层非零配置中的最小值。
 - `tls_mode` 默认为 `TlsMode::Disabled`；仅配置证书对 `tls_cert` / `tls_key` 不会自动开启 TLS，`TlsMode::Require` 须同时提供证书与私钥。
 - `worker_core_cnt` 须大于等于 `1`，`paging_min` 不得超过 `paging_max`。
-

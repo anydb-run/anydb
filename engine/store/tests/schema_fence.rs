@@ -3,19 +3,21 @@
 use std::{cell::Cell, error::Error as StdError, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
-  SchemaValidator, TableMeta, obj_key,
+  ColumnMeta, Error as CatalogError, FIRST_NORMAL_TXID, FIRST_USER_OID, NodeLease, ReplicaIdentity,
+  SchemaFence, SchemaValidator, TableMeta, obj_key,
 };
+use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{
-  KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
-use anydb_store::{Error, SqlTxn, SqlTxnCfg, TxnDdlPolicy};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -241,10 +243,98 @@ struct FenceCountStore {
   inner: ScopedMemKvStore,
   get_cnt: Rc<Cell<usize>>,
   last_get_key_li: Rc<Cell<usize>>,
+  lock_cnt: Rc<Cell<usize>>,
+}
+
+struct FenceCountTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  get_cnt: Rc<Cell<usize>>,
+  last_get_key_li: Rc<Cell<usize>>,
+  lock_cnt: Rc<Cell<usize>>,
+}
+
+impl KvTxn for FenceCountTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.get_cnt.set(self.get_cnt.get().saturating_add(1));
+    self.last_get_key_li.set(key_li.len());
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.lock_cnt.set(self.lock_cnt.get().saturating_add(1));
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit(fence_li, deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
 }
 
 impl KvStore for FenceCountStore {
-  type Txn = <ScopedMemKvStore as KvStore>::Txn;
+  type Txn = FenceCountTxn;
 
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
@@ -325,7 +415,13 @@ impl KvStore for FenceCountStore {
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    self.inner.begin(deadline).await
+    let inner = self.inner.begin(deadline).await?;
+    Ok(FenceCountTxn {
+      inner,
+      get_cnt: Rc::clone(&self.get_cnt),
+      last_get_key_li: Rc::clone(&self.last_get_key_li),
+      lock_cnt: Rc::clone(&self.lock_cnt),
+    })
   }
 }
 
@@ -342,10 +438,12 @@ fn multiple_uncached_fences_batch_into_one_tso_and_get() -> TestResult {
 
     let get_cnt = Rc::new(Cell::new(0));
     let last_get_key_li = Rc::new(Cell::new(0));
+    let lock_cnt = Rc::new(Cell::new(0));
     let client = FenceCountStore {
       inner: cluster.scoped(codec.clone()),
       get_cnt: Rc::clone(&get_cnt),
       last_get_key_li: Rc::clone(&last_get_key_li),
+      lock_cnt: Rc::clone(&lock_cnt),
     };
     let mut txn = SqlTxn::begin(
       client,
@@ -360,11 +458,224 @@ fn multiple_uncached_fences_batch_into_one_tso_and_get() -> TestResult {
 
     get_cnt.set(0);
     last_get_key_li.set(0);
+    lock_cnt.set(0);
     txn.commit().await?;
 
-    // One batched `batch_get` for all 3 fences.
+    // One batched `batch_get` for all 3 fences, zero DDL fence locks.
     assert_eq!(get_cnt.get(), 1);
     assert_eq!(last_get_key_li.get(), 3);
+    assert_eq!(lock_cnt.get(), 0);
+    Ok(())
+  })
+}
+
+#[test]
+fn dml_commit_with_validator_skips_ddl_fence_locks_and_reads() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let meta = table_meta(TABLE_ID, 2);
+    let store = TableStore::new(meta, ColId::new(1))?;
+
+    let owner = LeaseOwnerId::new([9_u8; 16]);
+    let node = NodeId::new(1).ok_or("node id must be non-zero")?;
+    let validator = Rc::new(SchemaValidator::new(node, owner));
+    validator.observe_lease(
+      &NodeLease {
+        node_id: node,
+        owner_id: owner,
+        expire_ts_ms: u64::MAX,
+        applied_control_ts: 1,
+        oldest_active_start_ts: 0,
+      },
+      1,
+    );
+    assert!(validator.record_table_verified(owner, &fence(TABLE_ID, 2), 1, u64::MAX));
+
+    let get_cnt = Rc::new(Cell::new(0));
+    let last_get_key_li = Rc::new(Cell::new(0));
+    let lock_cnt = Rc::new(Cell::new(0));
+    let client = FenceCountStore {
+      inner: cluster.scoped(codec.clone()),
+      get_cnt: Rc::clone(&get_cnt),
+      last_get_key_li: Rc::clone(&last_get_key_li),
+      lock_cnt: Rc::clone(&lock_cnt),
+    };
+
+    let mut txn = SqlTxn::begin(
+      client.clone(),
+      SqlTxnCfg::new()
+        .with_keyspace_id(codec.id())
+        .with_budget(TimeoutBudget::empty()),
+    )
+    .await?;
+    txn.attach_schema_validator(Rc::clone(&validator));
+    txn.set_schema_fence(fence(TABLE_ID, 2));
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(1),
+      &[(ColId::new(1), OwnedDatum::Int8(1))],
+    )?;
+
+    get_cnt.set(0);
+    lock_cnt.set(0);
+    txn.commit().await?;
+    assert_eq!(
+      get_cnt.get(),
+      0,
+      "DML commit must perform zero batch_get RPCs"
+    );
+    assert_eq!(
+      lock_cnt.get(),
+      0,
+      "DML commit must perform zero DDL fence lock_keys RPCs"
+    );
+
+    let mut txn2 = SqlTxn::begin(
+      client,
+      SqlTxnCfg::new()
+        .with_keyspace_id(codec.id())
+        .with_budget(TimeoutBudget::empty()),
+    )
+    .await?;
+    txn2.attach_schema_validator(validator);
+    txn2.set_schema_fence(fence(TABLE_ID, 2));
+    txn2.set_write_xid(FIRST_NORMAL_TXID + 1)?;
+    assert!(
+      store
+        .update(
+          &mut txn2,
+          &Handle::Int(1),
+          &[(ColId::new(1), OwnedDatum::Int8(2))]
+        )
+        .await?
+    );
+    assert!(store.delete(&mut txn2, &Handle::Int(1)).await?);
+
+    get_cnt.set(0);
+    lock_cnt.set(0);
+    txn2.commit().await?;
+    assert_eq!(
+      get_cnt.get(),
+      0,
+      "update/delete commit must perform zero batch_get RPCs"
+    );
+    assert_eq!(
+      lock_cnt.get(),
+      0,
+      "update/delete commit must perform zero DDL fence lock_keys RPCs"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn same_table_id_across_org_db_schema_fences_do_not_collide() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let scopes = [
+      (ORG_ID, DB_ID, SCHEMA_ID, 2_u64),
+      (OrgId::new(11), DB_ID, SCHEMA_ID, 5_u64),
+      (ORG_ID, DatabaseId::new(22), SCHEMA_ID, 7_u64),
+      (ORG_ID, DB_ID, SchemaId::new(33), 9_u64),
+    ];
+    for (org_id, db_id, schema_id, version) in scopes {
+      let mut meta = table_meta(TABLE_ID, version);
+      meta.org_id = org_id;
+      meta.db_id = db_id;
+      meta.schema_id = schema_id;
+      let mut seed = begin(&cluster, &codec).await?;
+      let key = obj_key(org_id.get(), db_id.get(), schema_id.get(), TABLE_ID.get());
+      seed.put(&key, &meta.encode(0)?)?;
+      seed.commit().await?;
+    }
+
+    // All four descriptors share `TABLE_ID` under distinct `(org, db, schema)`
+    // tuples and must validate without false mismatches or DDL locks.
+    let mut matching = begin(&cluster, &codec).await?;
+    for (org_id, db_id, schema_id, version) in scopes {
+      matching.set_schema_fence(SchemaFence {
+        org_id,
+        db_id,
+        schema_id,
+        table_id: TABLE_ID,
+        version,
+      });
+    }
+    matching.put(b"k-multi-scope", b"v")?;
+    matching.commit().await?;
+
+    // A stale version on a sibling org sharing `TABLE_ID` must still fail
+    // instead of passing against the primary org's version.
+    let mut stale_sibling = begin(&cluster, &codec).await?;
+    stale_sibling.set_schema_fence(SchemaFence {
+      org_id: ORG_ID,
+      db_id: DB_ID,
+      schema_id: SCHEMA_ID,
+      table_id: TABLE_ID,
+      version: 2,
+    });
+    stale_sibling.set_schema_fence(SchemaFence {
+      org_id: OrgId::new(11),
+      db_id: DB_ID,
+      schema_id: SCHEMA_ID,
+      table_id: TABLE_ID,
+      version: 2,
+    });
+    stale_sibling.put(b"k-multi-scope-stale", b"v")?;
+    let Err(err) = stale_sibling.commit().await else {
+      return Err("stale sibling org fence sharing table_id must fail".into());
+    };
+    assert!(matches!(
+      err,
+      Error::Catalog(CatalogError::SchemaFence {
+        table_id,
+        expected: 2,
+        actual: 5,
+      }) if table_id == TABLE_ID
+    ));
+
+    // Local `SchemaValidator` proofs must likewise isolate full 4-tuple identities.
+    let owner = LeaseOwnerId::new([12_u8; 16]);
+    let node = NodeId::new(1).ok_or("node id must be non-zero")?;
+    let validator = Rc::new(SchemaValidator::new(node, owner));
+    validator.observe_lease(
+      &NodeLease {
+        node_id: node,
+        owner_id: owner,
+        expire_ts_ms: u64::MAX,
+        applied_control_ts: 1,
+        oldest_active_start_ts: 0,
+      },
+      1,
+    );
+    for (org_id, db_id, schema_id, version) in scopes {
+      let f = SchemaFence {
+        org_id,
+        db_id,
+        schema_id,
+        table_id: TABLE_ID,
+        version,
+      };
+      assert!(validator.record_table_verified(owner, &f, 1, u64::MAX));
+    }
+    let mut local_txn = begin(&cluster, &codec).await?;
+    local_txn.attach_schema_validator(validator);
+    for (org_id, db_id, schema_id, version) in scopes {
+      local_txn.set_schema_fence(SchemaFence {
+        org_id,
+        db_id,
+        schema_id,
+        table_id: TABLE_ID,
+        version,
+      });
+    }
+    local_txn.put(b"k-local-multi-scope", b"v")?;
+    local_txn.commit().await?;
     Ok(())
   })
 }

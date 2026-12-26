@@ -3,7 +3,7 @@
 use anydb_base::{ColId, IndexId, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
-use anydb_index::{EXPR_MAGIC, EXPR_VERSION};
+use anydb_index::{BinaryOp, ExprId, ExprNode, encode_expr};
 use hio::MockRuntime;
 
 use super::super::common::{
@@ -12,22 +12,17 @@ use super::super::common::{
 
 #[test]
 fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResult {
-  fn pred_bytes(col: u32) -> Vec<u8> {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&EXPR_MAGIC.to_le_bytes());
-    raw.push(EXPR_VERSION);
-    raw.extend_from_slice(&3_u32.to_le_bytes());
-    raw.extend_from_slice(&0_u32.to_le_bytes());
-    raw.push(17);
-    raw.extend_from_slice(&col.to_le_bytes());
-    raw.push(8);
-    raw.extend_from_slice(&0_i64.to_le_bytes());
-    raw.push(20);
-    raw.push(15);
-    raw.extend_from_slice(&0_u32.to_le_bytes());
-    raw.extend_from_slice(&1_u32.to_le_bytes());
-    raw.extend_from_slice(&2_u32.to_le_bytes());
-    raw
+  fn pred_bytes(col: u32) -> anydb_index::Result<Vec<u8>> {
+    let node_li = [
+      ExprNode::Column(col),
+      ExprNode::Int8(0),
+      ExprNode::Binary {
+        op: BinaryOp::Gt,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    encode_expr(&node_li, &[], ExprId(2))
   }
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -46,7 +41,7 @@ fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResul
       FIRST_USER_OID + 22,
       vec![ColId::new(1)],
     );
-    index.pred_raw = Some(pred_bytes(3));
+    index.pred_raw = Some(pred_bytes(3)?);
     meta.index_li.push(index);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;

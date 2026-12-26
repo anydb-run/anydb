@@ -12,8 +12,8 @@ use crate::{
   expr::{ExprPlan, compile_expr},
 };
 
-/// Remaps serialized `EXPR_MAGIC` expression bytes from a parent table's column
-/// layout into a child partition's column layout.
+/// Remaps serialized expression bytes from a parent table's column layout
+/// into a child partition's column layout.
 pub fn remap_expr_slots(
   raw: &[u8],
   src_col_id_li: &[ColId],

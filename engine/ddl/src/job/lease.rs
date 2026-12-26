@@ -20,6 +20,7 @@ use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Unified in-memory representation of a durable shard or table lease row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub(super) struct LeaseRecord {
   pub(super) owner_id: LeaseOwnerId,
   pub(super) epoch: u64,

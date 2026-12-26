@@ -11,15 +11,12 @@ use std::{
   time::Duration,
 };
 
-use hio_cache::RangeLoader;
 use hio_mock::{MockDriver, MockFile, MockWake};
 use hio_trait::{
   Advise, BufResult, Cap, Clock, DirEntry, DriverCfg, FileStat, FsDriver, FsExtDriver, IoBuf,
   IoBufMut, IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
   OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
 };
-
-use crate::common::{GateState, GateWait};
 
 pub const MAX_FIXED_SLOTS: usize = 64;
 
@@ -352,39 +349,5 @@ impl FsExtDriver for FixedMockDriver {
     mtime_ns: Option<i64>,
   ) -> IoResult<()> {
     self.inner.fs_set_time(path, atime_ns, mtime_ns).await
-  }
-}
-
-#[derive(Clone)]
-pub struct GatedLoader {
-  pub calls: Rc<Cell<usize>>,
-  gate: Rc<RefCell<GateState>>,
-  val_len: usize,
-}
-
-impl GatedLoader {
-  pub fn new(open: bool, val_len: usize) -> Self {
-    Self {
-      calls: Rc::new(Cell::new(0)),
-      gate: GateState::new(open),
-      val_len,
-    }
-  }
-
-  pub fn open(&self) {
-    GateState::open_all(&self.gate);
-  }
-}
-
-impl RangeLoader for GatedLoader {
-  type Err = IoError;
-
-  async fn range_read(&self, _key: &[u8], off: u64, len: usize) -> Result<Vec<u8>, Self::Err> {
-    self.calls.set(self.calls.get() + 1);
-    GateWait {
-      state: Rc::clone(&self.gate),
-    }
-    .await;
-    Ok(vec![(off & 0xFF) as u8; len.max(self.val_len)])
   }
 }

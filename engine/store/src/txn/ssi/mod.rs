@@ -21,7 +21,6 @@
 //! appear in a key the probe already covers. [`SqlTxn::track_read`] makes that
 //! read shape explicit instead of letting a layer infer it from key bytes.
 
-pub(super) mod ddl_fence;
 mod validate;
 
 use anydb_base::{LeaseOwnerId, cas_backoff_wait, hlc_to_tso_u64, tso_physical_ms, tso_to_hlc_u64};
@@ -609,5 +608,29 @@ impl<B: KvStore> SqlTxn<B> {
       }
       return Ok((deleted, Some(next)));
     }
+  }
+
+  /// Validates SSI read/predicate sets before overlay staging.
+  pub(in super::super) async fn validate_commit_fences(&mut self, start_ts: u64) -> Result<()> {
+    if self.isolation.is_serializable()
+      && self
+        .write_ref()
+        .is_some_and(|state| !state.read_key_li.is_empty() || !state.range_epoch_li.is_empty())
+    {
+      self.validate_ssi(start_ts).await?;
+    }
+    Ok(())
+  }
+
+  /// Re-validates schema fences and predicate ranges right before `KvTxn::commit`.
+  pub(in super::super) async fn validate_staged_fences(&mut self, start_ts: u64) -> Result<()> {
+    self.validate_schema_fence_li().await?;
+    if self.isolation.is_serializable()
+      && let Some(state) = self.write.as_deref()
+      && !state.range_epoch_li.is_empty()
+    {
+      validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget).await?;
+    }
+    Ok(())
   }
 }

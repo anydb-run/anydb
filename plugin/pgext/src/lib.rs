@@ -5,7 +5,7 @@
 //! `anydb_int`, while the PostgreSQL hash folds live in this crate.
 //!
 //! The `vector` type adds pgvector-compatible text and binary representations
-//! over the TiKV `VectorFloat32` distance kernels.
+//! matching pgvector semantics and `anydb_tuple::VectorFloat32` (`vec_dist` SIMD kernels).
 
 mod aggregate;
 mod error;

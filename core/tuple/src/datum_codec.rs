@@ -3,14 +3,16 @@
 use std::borrow::Cow;
 
 use anydb_base::Datum;
+use icode::varint::{
+  MAX_VARINT_LEN, decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64,
+};
 use ordkey::{decode_f64_arr, encode_f64_arr, encode_i64_arr};
 
 use crate::{
   decimal,
   error::{Error, Result},
   key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_memcmp, memcmp_span},
-  time::encode_date_wire,
-  varint::{decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64},
+  row_int::encode_date_wire,
   vector::{self, VectorFloat32Ref},
 };
 
@@ -26,7 +28,7 @@ pub const INT_TAG: u8 = 0x03;
 pub const UINT_TAG: u8 = 0x04;
 /// Comparable float, normalized for PostgreSQL `NaN` ordering.
 const FLOAT_TAG: u8 = 0x05;
-/// TiKV `MyDecimal` payload.
+/// Compact decimal payload.
 const DECIMAL_TAG: u8 = 0x06;
 /// Duration in nanoseconds.
 const DURATION_TAG: u8 = 0x07;
@@ -54,7 +56,7 @@ pub enum KeyDatum<'a> {
   Uint(u64),
   /// Comparable float.
   Float(f64),
-  /// TiKV `MyDecimal` payload starting with `[precision, fraction]`.
+  /// Compact decimal payload starting with `[precision, fraction]`.
   Decimal(&'a [u8]),
   /// Duration in nanoseconds.
   Duration(i64),
@@ -92,7 +94,8 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
         encode_memcmp(raw, out);
       } else {
         out.push(COMPACT_BYTEA_TAG);
-        encode_var_i64(raw.len() as i64, out);
+        let mut buf = [0_u8; MAX_VARINT_LEN];
+        out.extend_from_slice(encode_var_i64(raw.len() as i64, &mut buf));
         out.extend_from_slice(raw);
       }
     }
@@ -102,7 +105,8 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
         out.extend_from_slice(&encode_i64_arr(*value));
       } else {
         out.push(VAR_INT_TAG);
-        encode_var_i64(*value, out);
+        let mut buf = [0_u8; MAX_VARINT_LEN];
+        out.extend_from_slice(encode_var_i64(*value, &mut buf));
       }
     }
     KeyDatum::Uint(value) => {
@@ -111,7 +115,8 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
         out.extend_from_slice(&value.to_be_bytes());
       } else {
         out.push(VAR_UINT_TAG);
-        encode_var_u64(*value, out);
+        let mut buf = [0_u8; MAX_VARINT_LEN];
+        out.extend_from_slice(encode_var_u64(*value, &mut buf));
       }
     }
     KeyDatum::Float(value) => {
@@ -157,7 +162,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
 
 /// Validates a `COMPACT_BYTEA_TAG` payload and returns `(slice, total_width)`.
 fn compact_bytea_slice(rest: &[u8]) -> Result<(&[u8], usize)> {
-  let (len, prefix_len) = decode_var_i64(rest)?;
+  let (len, prefix_len) = decode_var_i64(rest).map_err(|_| Error::VarInt)?;
   let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
     kind: "compact bytes",
     actual: rest.len(),
@@ -224,11 +229,11 @@ fn decode<'a, const KEY: bool>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       (KeyDatum::Duration(decode_i64(chunk)?), 8)
     }
     VAR_INT_TAG if !KEY => {
-      let (value, used) = decode_var_i64(rest)?;
+      let (value, used) = decode_var_i64(rest).map_err(|_| Error::VarInt)?;
       (KeyDatum::Int(value), used)
     }
     VAR_UINT_TAG if !KEY => {
-      let (value, used) = decode_var_u64(rest)?;
+      let (value, used) = decode_var_u64(rest).map_err(|_| Error::VarInt)?;
       (KeyDatum::Uint(value), used)
     }
     JSON_TAG => {
@@ -288,7 +293,7 @@ fn datum_len<const KEY: bool>(raw: &[u8]) -> Result<usize> {
       8
     }
     DECIMAL_TAG => decimal::encoded(rest)?.len(),
-    VAR_INT_TAG | VAR_UINT_TAG if !KEY => decode_var_u64(rest)?.1,
+    VAR_INT_TAG | VAR_UINT_TAG if !KEY => decode_var_u64(rest).map_err(|_| Error::VarInt)?.1,
     JSON_TAG => json_len(rest)?,
     VECTOR_FLOAT32_TAG if !KEY => {
       let mut tail = rest;
@@ -328,7 +333,7 @@ fn json_len(raw: &[u8]) -> Result<usize> {
     }
     // String: varint length followed by UTF-8 bytes.
     0x0C => {
-      let (len, prefix) = decode_var_u64(value)?;
+      let (len, prefix) = decode_var_u64(value).map_err(|_| Error::VarInt)?;
       prefix
         .checked_add(usize::try_from(len).map_err(|_| Error::Json)?)
         .ok_or(Error::Json)?
@@ -340,7 +345,7 @@ fn json_len(raw: &[u8]) -> Result<usize> {
     // Opaque: MySQL type byte, varint length, bytes.
     0x0D => {
       let (_, prefix) = value.split_first().ok_or(Error::Json)?;
-      let (len, prefix_len) = decode_var_u64(prefix)?;
+      let (len, prefix_len) = decode_var_u64(prefix).map_err(|_| Error::VarInt)?;
       let len = usize::try_from(len).map_err(|_| Error::Json)?;
       prefix_len
         .checked_add(len)
@@ -372,7 +377,7 @@ pub fn histogram_value(datum: Datum<'_>) -> Option<f64> {
     Datum::Float4(v) => Some(f64::from(v)),
     Datum::Float8(v) => Some(v),
     Datum::Numeric(v) => v.to_f64_lossy(),
-    // Match `encode_date_wire` so `Date` projections align with TiKV histograms.
+    // Match `encode_date_wire` so `Date` projections align with stored index/histogram bounds.
     Datum::Date(day) => Some(encode_date_wire(day) as f64),
     Datum::Timestamp(ts) => Some(ts.as_microsecond() as f64),
     _ => None,

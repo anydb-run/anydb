@@ -6,8 +6,8 @@ use anydb_base::{DatabaseId, Error, SchemaId, TimeoutKind};
 use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{
   DefaultNullOrder, DmlCoercion, LiteralEscape, MariaDbDialect, NamespaceModel, NoSysView,
-  OracleDialect, OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SessionMode, SqlDialect,
-  SysViewProviderSpi, TriggerOrder, TxnDdlMode,
+  OracleDialect, OverflowMode, PgDialect, QuoteStyle, SqlDialect, SysViewProviderSpi, TriggerOrder,
+  TxnDdlMode,
 };
 
 fn normalize_ident<D: SqlDialect>(raw: &str, quoted: bool) -> String {
@@ -74,7 +74,7 @@ fn identifier_folding_and_quote_style() {
 }
 
 #[test]
-fn null_namespace_ddl_and_pushdown_policy() {
+fn null_namespace_ddl_policy() {
   const {
     assert!(!OracleDialect::CONCAT_NULL_PROPAGATES);
     assert!(PgDialect::CONCAT_NULL_PROPAGATES);
@@ -142,46 +142,6 @@ fn null_namespace_ddl_and_pushdown_policy() {
   assert!(!MariaDbDialect::is_empty_str_null(""));
   assert!(OracleDialect::is_empty_str_null(""));
   assert!(!OracleDialect::is_empty_str_null("x"));
-
-  assert!(!OracleDialect::tikv_pushdown_safe(
-    PushdownFeature::EmptyStringNull,
-    SessionMode::default()
-  ));
-  // `NaN` orders above finite values in both dialects, so TiKV may evaluate
-  // that ordering for Oracle.
-  assert!(OracleDialect::tikv_pushdown_safe(
-    PushdownFeature::FloatOrderNaN,
-    SessionMode::default()
-  ));
-  for feature in [
-    PushdownFeature::DivExpr,
-    PushdownFeature::ConcatExpr,
-    PushdownFeature::CaseInsensitiveLike,
-    PushdownFeature::UnsignedInt,
-    PushdownFeature::NonBinaryCollation,
-    PushdownFeature::IntDiv,
-  ] {
-    assert!(
-      !OracleDialect::tikv_pushdown_safe(feature, SessionMode::default()),
-      "Oracle cannot push {feature:?} into TiKV"
-    );
-  }
-  assert!(PgDialect::tikv_pushdown_safe(
-    PushdownFeature::EmptyStringNull,
-    SessionMode::default()
-  ));
-  assert!(MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::UnsignedInt,
-    SessionMode::default()
-  ));
-  assert!(!MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::DivExpr,
-    SessionMode::default()
-  ));
-  assert!(!PgDialect::tikv_pushdown_safe(
-    PushdownFeature::UnsignedInt,
-    SessionMode::default()
-  ));
 }
 
 #[test]

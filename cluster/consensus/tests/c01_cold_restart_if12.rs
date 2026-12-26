@@ -18,13 +18,14 @@ use std::{
 
 use anydb_cluster_consensus::{
   CrashableMemLog, DriverErr, DurableLog, FsDurableLog, SpiConsensusDriver, WitnessDriver,
+  decode_checkpoint, encode_frame,
 };
 use anydb_spi_cluster::{ConsensusDriver, ConsensusEvent, Slot as SpiSlot};
 use hio::{spawn_local, time::sleep};
 use mem_node::start_mem_node;
 use memento_hash::NodeId;
 use quepaxa_io::{
-  ConsensusErr, Envelope, PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey,
+  ConsensusErr, Envelope, Msg, PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey,
 };
 use sim_net::{SimNet, cfg_for};
 use sm::TestStateMachine;
@@ -137,6 +138,7 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
       priority: 1,
       key: ValueKey {
         origin: NodeId(1),
+        incarnation: 0,
         seq: 99,
       },
       payload: b"uncommitted-6".to_vec(),
@@ -146,6 +148,7 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
     .append_batch(&[
       PersistRecord::Register {
         slot: Slot(6),
+        cfg_epoch: 0,
         register: reg6,
       },
       PersistRecord::Decided {
@@ -154,6 +157,7 @@ async fn if12_cold_restart_replays_snapshot_and_committed_prefix_only() {
           priority: 1,
           key: ValueKey {
             origin: NodeId(1),
+            incarnation: 0,
             seq: 100,
           },
           payload: b"out-of-frontier-7".to_vec(),
@@ -284,6 +288,7 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
           slot: SpiSlot(c.slot.0),
           key: anydb_spi_cluster::ValueKey {
             origin: anydb_spi_type::NodeId(c.key.origin.0),
+            incarnation: c.key.incarnation,
             seq: c.key.seq,
           },
           payload: c.payload,
@@ -393,4 +398,67 @@ async fn if12_spi_driver_cold_restart_replays_snapshot_pending_compact_and_prefi
   w1_re.into_inner().shutdown().await;
   w2.shutdown().await;
   w3.shutdown().await;
+}
+
+#[hio::test]
+async fn rl4_02_codec_v2_and_clean_disk_rejoin_incarnation_isolation() {
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let cfg = cfg_for(NodeId(1), &members);
+
+  // 1. Seed a durable checkpoint on node 1 carrying origin_watermarks.
+  let mut drv1 = WitnessDriver::open(cfg.clone(), CrashableMemLog::new(), 0)
+    .await
+    .unwrap();
+  let (k1, _) = drv1.propose(b"before-wipe".to_vec()).await.unwrap();
+  assert_eq!(k1.incarnation, 1);
+  assert_eq!(k1.seq, 1);
+  let _ = drv1
+    .deliver(Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::Decided {
+        slot: Slot(0),
+        proposal: Proposal {
+          priority: 1,
+          key: k1,
+          payload: b"before-wipe".to_vec(),
+        },
+      },
+    })
+    .await
+    .unwrap();
+  drv1
+    .compact_through(Slot(0), b"snap-rl4-02".to_vec())
+    .await
+    .unwrap();
+  let snap = drv1.last_snapshot().unwrap().clone();
+  assert!(snap.origin_watermarks.contains(&(NodeId(1), 1, 1)));
+
+  // 2. Codec v2 round-trips PersistRecord::Incarnation and Snapshot origin_watermarks.
+  let recs = drv1.replica().export_checkpoint(Some(snap.clone()));
+  let frame = encode_frame(7, &recs).unwrap();
+  let (ep, decoded) = decode_checkpoint(&frame).unwrap();
+  assert_eq!(ep, 7);
+  assert!(
+    decoded
+      .iter()
+      .any(|r| matches!(r, PersistRecord::Incarnation(1)))
+  );
+
+  // 3. Clean-disk node 1 installs snapshot -> incarnation jumps to 2 while seq resets cleanly.
+  let clean_log = CrashableMemLog::new();
+  let mut drv_rejoin = WitnessDriver::open(cfg.clone(), clean_log.clone(), 10)
+    .await
+    .unwrap();
+  let _ = drv_rejoin.install_snapshot(snap).await.unwrap();
+  let (k2, _) = drv_rejoin.propose(b"after-wipe".to_vec()).await.unwrap();
+  assert_eq!(k2.incarnation, 2);
+  assert_eq!(k2.seq, 1);
+  assert_ne!(k1, k2);
+
+  // 4. Crash reopen after clean-disk rejoin raises incarnation further to 3.
+  let reopened = WitnessDriver::open(cfg, clean_log.reboot(), 20)
+    .await
+    .unwrap();
+  assert_eq!(reopened.replica().incarnation(), 3);
 }

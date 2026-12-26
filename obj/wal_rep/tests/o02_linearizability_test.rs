@@ -125,7 +125,7 @@ fn make_fault_group(n: usize) -> (WalRepStore<FaultStore>, Vec<FaultStore>) {
     .enumerate()
     .map(|(i, s)| ReplicaNode::new(format!("r{i}"), s.clone()))
     .collect();
-  (WalRepStore::new(nodes).unwrap(), raw)
+  (WalRepStore::with_writer_id(nodes, 1).unwrap(), raw)
 }
 
 #[hio::test]

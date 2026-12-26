@@ -226,6 +226,7 @@ impl ConsensusDriver for ScriptedConsensusDriver {
     self.next_slot.set(slot.0.saturating_add(1));
     let key = ValueKey {
       origin: NodeId(1),
+      incarnation: 1,
       seq: s,
     };
     self
@@ -312,6 +313,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
       slot: Slot(2),
       key: ValueKey {
         origin: NodeId(1),
+        incarnation: 1,
         seq: 99,
       },
       payload: encode_cmd(LeaseCmd::Barrier),
@@ -346,6 +348,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
         slot: Slot(slot),
         key: ValueKey {
           origin: NodeId(1),
+          incarnation: 1,
           seq: slot + 1,
         },
         payload: encode_cmd(LeaseCmd::Barrier),
@@ -454,6 +457,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
             slot,
             key: ValueKey {
               origin: NodeId(2),
+              incarnation: 1,
               seq: 1,
             },
             payload: p,
@@ -477,6 +481,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
             slot,
             key: ValueKey {
               origin: NodeId(1),
+              incarnation: 1,
               seq: 99,
             },
             payload: p,

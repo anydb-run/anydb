@@ -13,7 +13,10 @@ use anydb_spi_type::{
 
 use crate::{
   error::{Error, Result},
-  model::{RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord, ZoneRecordKey},
+  model::{
+    DnsAllocCategory, RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord,
+    ZoneRecordKey,
+  },
   platform::DnsPlane,
 };
 
@@ -89,7 +92,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     if zone_norm.is_empty() {
       return Err(Error::InvalidArgument("empty zone name"));
     }
-    let zone_id = self.alloc_id("dns_zone_id").await?;
+    let zone_id = self.alloc_id(DnsAllocCategory::Zone).await?;
     let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
     let global_row = GlobalNameRow {
       kind: GLOBAL_NAME_KIND_ZONE,
@@ -294,7 +297,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     if owner_norm.is_empty() {
       return Err(Error::InvalidArgument("empty owner name"));
     }
-    let record_id = self.alloc_id("dns_record_id").await?;
+    let record_id = self.alloc_id(DnsAllocCategory::Record).await?;
     let record = RecordRecord {
       record_id,
       tenant_id: req.tenant_id.get(),

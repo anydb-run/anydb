@@ -12,7 +12,10 @@ use std::{fs, path::Path, rc::Rc};
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_cache::{
   MockCacheCfg, MockHybridCache,
-  conformance::{verify_block_cache, verify_block_cache_inflight_contract},
+  conformance::{
+    ConformanceWritePolicy, verify_block_cache, verify_block_cache_inflight_contract,
+    verify_write_policy_put_contract,
+  },
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{
@@ -50,6 +53,18 @@ fn hybrid_cache_passes_spi_conformance() {
     verify_block_cache_inflight_contract(&cache, k_a, k_b, &data_a, &data_b, &override_b)
       .await
       .unwrap();
+
+    let loader_pol = ScriptedLoader::new(data_a.clone());
+    verify_write_policy_put_contract(
+      &cache,
+      &loader_pol,
+      ConformanceWritePolicy::WriteOnEviction,
+      make_key(10, 0, 4096),
+      make_key(10, 4096, 4096),
+      &data_a,
+    )
+    .await
+    .unwrap();
   });
   let _ = fs::remove_dir_all(&dir);
 }

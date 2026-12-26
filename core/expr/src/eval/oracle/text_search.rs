@@ -5,7 +5,7 @@
 //! relevance percentage in `1..=100`; a document with no match scores `0`.
 
 use anydb_base::Datum;
-use anydb_fts_core::{TsConfig, TsQuery, to_tsvector, ts_rank_cd};
+use fts_kernel::{TsConfig, TsQuery, to_tsvector, ts_rank_cd};
 
 use super::req;
 use crate::{

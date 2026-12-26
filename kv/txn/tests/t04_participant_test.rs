@@ -4,8 +4,9 @@ mod t04_env;
 use std::fs;
 
 use anydb_kv_txn::{
-  LsmKvStore, PrepareItem, PrepareReq, TxnDecision, TxnStatus, participant_abort,
-  participant_commit, participant_prepare, participant_status, participant_unlock,
+  KeyGateMgr, LsmKvStore, PrepareItem, PrepareReq, TxnDecision, TxnStatus, UnlockGateReq,
+  participant_abort_with_gate, participant_commit_with_gate, participant_prepare_with_gate,
+  participant_status, participant_unlock_with_gate,
 };
 use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
@@ -19,6 +20,7 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
   let obj = MemObjStore::new();
   let mut epoch = 1_u64;
   let clock = HlcClock::new(MockWallClock::new(10_000), 500).unwrap();
+  let gates = KeyGateMgr::new();
 
   let eng = open_lsm(&dir, 0, epoch, obj.clone()).await;
   let start_ts = HlcTs::new(10_050, 7);
@@ -47,13 +49,13 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
   };
 
   // Remote timestamp merge strictly monotonic across 3x prepare retries.
-  let obs1 = participant_prepare(&eng, &clock, req.clone())
+  let obs1 = participant_prepare_with_gate(&eng, &clock, req.clone(), &gates)
     .await
     .unwrap();
-  let obs2 = participant_prepare(&eng, &clock, req.clone())
+  let obs2 = participant_prepare_with_gate(&eng, &clock, req.clone(), &gates)
     .await
     .unwrap();
-  let obs3 = participant_prepare(&eng, &clock, req.clone())
+  let obs3 = participant_prepare_with_gate(&eng, &clock, req.clone(), &gates)
     .await
     .unwrap();
   assert!(obs1 > start_ts);
@@ -108,23 +110,27 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
   // Commit 3x idempotent & surviving restart; abort afterwards is mutually exclusive.
   let commit_ts = clock.now().unwrap();
   for _ in 0..3 {
-    let res = participant_commit(&eng, &clock, 101, start_ts, commit_ts)
+    let res = participant_commit_with_gate(&eng, &clock, 101, start_ts, commit_ts, &gates)
       .await
       .unwrap();
     assert_eq!(res.commit_ts, commit_ts);
   }
   assert_eq!(
-    participant_abort(&eng, 101, start_ts, b"pk").await,
+    participant_abort_with_gate(&eng, 101, start_ts, b"pk", &gates).await,
     Err(KvErr::Conflict)
   );
+  let unlock_pk = [b"pk".to_vec()];
   assert_eq!(
-    participant_unlock(
+    participant_unlock_with_gate(
       &eng,
       &clock,
-      101,
-      start_ts,
-      &[b"pk".to_vec()],
-      Some(TxnDecision::Aborted),
+      UnlockGateReq {
+        txn_id: 101,
+        start_ts,
+        key_li: &unlock_pk,
+        decision_hint: Some(TxnDecision::Aborted),
+      },
+      &gates,
     )
     .await,
     Err(KvErr::Conflict)
@@ -139,13 +145,17 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
       participant_status(&eng, 101, start_ts).await.unwrap(),
       TxnStatus::Committed { commit_ts }
     );
-    participant_unlock(
+    let unlock_both = [b"pk".to_vec(), b"vk".to_vec()];
+    participant_unlock_with_gate(
       &eng,
       &clock,
-      101,
-      start_ts,
-      &[b"pk".to_vec(), b"vk".to_vec()],
-      Some(TxnDecision::Committed { commit_ts }),
+      UnlockGateReq {
+        txn_id: 101,
+        start_ts,
+        key_li: &unlock_both,
+        decision_hint: Some(TxnDecision::Committed { commit_ts }),
+      },
+      &gates,
     )
     .await
     .unwrap();
@@ -182,12 +192,16 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
       conflict_ts: s2,
     }],
   };
-  participant_prepare(&eng, &clock, req2).await.unwrap();
+  participant_prepare_with_gate(&eng, &clock, req2, &gates)
+    .await
+    .unwrap();
   for _ in 0..3 {
-    participant_abort(&eng, 102, s2, b"k_ab").await.unwrap();
+    participant_abort_with_gate(&eng, 102, s2, b"k_ab", &gates)
+      .await
+      .unwrap();
   }
   assert_eq!(
-    participant_commit(&eng, &clock, 102, s2, clock.now().unwrap()).await,
+    participant_commit_with_gate(&eng, &clock, 102, s2, clock.now().unwrap(), &gates).await,
     Err(KvErr::Conflict)
   );
   assert_eq!(
@@ -205,6 +219,7 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
   let dir = next_dir("read-resolve");
   let obj = MemObjStore::new();
   let clock = HlcClock::new(MockWallClock::new(20_000), 500).unwrap();
+  let gates = KeyGateMgr::new();
 
   let eng0 = open_lsm(&dir, 0, 1, obj.clone()).await;
   let eng1 = open_lsm(&dir, 1, 1, obj.clone()).await;
@@ -240,7 +255,7 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
 
   // Prewrite both shards, commit ONLY primary, then crash & reopen both shards at epoch 2.
   let start_ts = clock.now().unwrap();
-  participant_prepare(
+  participant_prepare_with_gate(
     p_eng,
     &clock,
     PrepareReq {
@@ -257,10 +272,11 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
         conflict_ts: start_ts,
       }],
     },
+    &gates,
   )
   .await
   .unwrap();
-  participant_prepare(
+  participant_prepare_with_gate(
     s_eng,
     &clock,
     PrepareReq {
@@ -277,11 +293,12 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
         conflict_ts: start_ts,
       }],
     },
+    &gates,
   )
   .await
   .unwrap();
   let commit_ts = clock.now().unwrap();
-  participant_commit(p_eng, &clock, 7, start_ts, commit_ts)
+  participant_commit_with_gate(p_eng, &clock, 7, start_ts, commit_ts, &gates)
     .await
     .unwrap();
 

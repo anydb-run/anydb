@@ -1,21 +1,21 @@
-use super::*;
-use super::exists::{exists_ne_outer_col, init_decorrelated_exists};
-use super::in_probe::init_decorrelated_in;
-use super::key::{
-  predicate_has_outer, predicate_may_signal, scalar_expr_has_outer, scalar_expr_may_signal,
-};
-use super::plan::{
-  CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
-  DecorrelatedInStateInner, ScalarAggKey,
-};
-use super::prefix::fill_outer_stack;
-use super::scalar_agg_result::{
-  ensure_decorrelated_scalar_agg_keys_owned, release_filtered_scalar_agg, scalar_agg_full_done,
-  scalar_agg_total_result_byte,
-};
-use super::schedule::{
-  CorrelatedRowSlice, SyncInBatch, collect_scalar_agg_keys, eval_correlated_project,
-  publish_subquery,
+use super::{
+  exists::{exists_ne_outer_col, init_decorrelated_exists},
+  in_probe::init_decorrelated_in,
+  key::{predicate_has_outer, predicate_may_signal, scalar_expr_has_outer, scalar_expr_may_signal},
+  plan::{
+    CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
+    DecorrelatedInStateInner, ScalarAggKey,
+  },
+  prefix::fill_outer_stack,
+  scalar_agg_result::{
+    ensure_decorrelated_scalar_agg_keys_owned, release_filtered_scalar_agg, scalar_agg_full_done,
+    scalar_agg_total_result_byte,
+  },
+  schedule::{
+    CorrelatedRowSlice, SyncInBatch, collect_scalar_agg_keys, eval_correlated_project,
+    publish_subquery,
+  },
+  *,
 };
 
 /// Evaluates correlated scalar, `EXISTS`, and `IN` subqueries per outer row or in one pass.
@@ -376,8 +376,9 @@ impl<B: KvStore> CorrelatedSubqueryExec<B> {
     allow_ahead: bool,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
-    let (ahead_li, all_outer_known) =
-      self.pull_scalar_agg_ahead(chunk.byte_len(), allow_ahead, ctx).await?;
+    let (ahead_li, all_outer_known) = self
+      .pull_scalar_agg_ahead(chunk.byte_len(), allow_ahead, ctx)
+      .await?;
     let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
     let ahead_byte: usize = ahead_li.iter().map(DataChunk::byte_len).sum();
     let reserved = self
@@ -639,13 +640,7 @@ impl<B: KvStore> CorrelatedSubqueryExec<B> {
               row_cnt
             };
             self
-              .ensure_scalar_agg_key_sets(
-                collected.sets,
-                false,
-                reserved,
-                collected.byte,
-                ctx,
-              )
+              .ensure_scalar_agg_key_sets(collected.sets, false, reserved, collected.byte, ctx)
               .await?;
             let mut used_byte =
               reserved.saturating_add(scalar_agg_total_result_byte(&self.plan_li));
@@ -668,8 +663,7 @@ impl<B: KvStore> CorrelatedSubqueryExec<B> {
           }
         } else {
           let reserved = self.prefetch_byte.saturating_add(chunk.byte_len());
-          let mut used_byte =
-            reserved.saturating_add(scalar_agg_total_result_byte(&self.plan_li));
+          let mut used_byte = reserved.saturating_add(scalar_agg_total_result_byte(&self.plan_li));
           self
             .eval_correlated_rows(
               &chunk,
@@ -696,4 +690,3 @@ impl<B: KvStore> CorrelatedSubqueryExec<B> {
     Ok(None)
   }
 }
-

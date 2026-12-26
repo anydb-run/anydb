@@ -113,7 +113,26 @@ pub(super) async fn connect_peer_obj_rpc(
   stop: Option<&Shutdown>,
   retry_budget: Option<Duration>,
 ) -> Result<Rc<ObjPeerConn<PlatDriver>>> {
-  let ep_cfg = plain_cfg(core_idx).with_handshake_timeout(Duration::from_millis(1_500));
+  connect_peer_obj_rpc_with_timeout(
+    addr,
+    core_idx,
+    stop,
+    retry_budget,
+    Duration::from_millis(1_500),
+    Duration::from_millis(30),
+  )
+  .await
+}
+
+async fn connect_peer_obj_rpc_with_timeout(
+  addr: SocketAddr,
+  core_idx: usize,
+  stop: Option<&Shutdown>,
+  retry_budget: Option<Duration>,
+  handshake_timeout: Duration,
+  retry_pause: Duration,
+) -> Result<Rc<ObjPeerConn<PlatDriver>>> {
+  let ep_cfg = plain_cfg(core_idx).with_handshake_timeout(handshake_timeout);
   let ep = Rc::new(
     PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(addr), ep_cfg)
       .map_err(|err| Error::Server(format!("obj client bind failed: {err}")))?,
@@ -155,7 +174,7 @@ pub(super) async fn connect_peer_obj_rpc(
         if Instant::now() >= dl {
           break;
         }
-        let pause = Duration::from_millis(30).min(dl.saturating_duration_since(Instant::now()));
+        let pause = retry_pause.min(dl.saturating_duration_since(Instant::now()));
         if sleep_stop(stop, pause).await {
           return Err(Error::Server(String::from(
             "obj client connect aborted on stop",
@@ -225,20 +244,33 @@ pub(super) async fn connect_local_ec_pool_client(
   {
     let cli = match client.take() {
       Some(cli) => Some(cli),
-      None => match connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(rem)).await {
-        Ok(conn) => {
-          let cli = PeerObjClient::remote_pool_reconnect(conn, Duration::from_secs(5));
-          if !wait_pool_ready {
-            return Ok(cli);
+      None => {
+        // Use a short loopback handshake timeout so sibling cores racing ahead of
+        // core 0's UDP bind recover quickly instead of stalling 1.5s on shutdown/boot.
+        match connect_peer_obj_rpc_with_timeout(
+          addr,
+          core_idx,
+          Some(stop),
+          Some(rem),
+          Duration::from_millis(100),
+          Duration::from_millis(10),
+        )
+        .await
+        {
+          Ok(conn) => {
+            let cli = PeerObjClient::remote_pool_reconnect(conn, Duration::from_secs(5));
+            if !wait_pool_ready {
+              return Ok(cli);
+            }
+            Some(cli)
           }
-          Some(cli)
+          Err(err) if stop.hit() => return Err(err),
+          Err(err) => {
+            last_err = Some(err.to_string());
+            None
+          }
         }
-        Err(err) if stop.hit() => return Err(err),
-        Err(err) => {
-          last_err = Some(err.to_string());
-          None
-        }
-      },
+      }
     };
     if let Some(cli) = cli {
       let rem = deadline.saturating_duration_since(Instant::now());

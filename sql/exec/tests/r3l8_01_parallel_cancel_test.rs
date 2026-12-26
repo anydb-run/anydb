@@ -419,3 +419,53 @@ fn r3l8_01_cancel_bounded_pending_queue_and_async_drop_accounting() -> TestResul
   })?;
   Ok(())
 }
+
+#[test]
+fn r3l8_01_overflow_burst_above_double_queue_cap_wakes_and_completes() -> TestResult {
+  let rt = Runtime::new()?;
+  let temp = TempDir::new("overflow-burst")?;
+  rt.block_on(async {
+    // Exercise more than `2 * PARALLEL_QUEUE_CAP` streamed build chunks before probe/finish so
+    // `wait_overflow_slot` + `ensure_forwarder` respawn path is covered end-to-end.
+    let mut endpoints = ParallelEndpoint::build(2, PARALLEL_QUEUE_CAP);
+    let e1 = endpoints.pop().ok_or("missing endpoint 1")?;
+    let e0 = endpoints.pop().ok_or("missing endpoint 0")?;
+    let (client0, worker0) = e0.split();
+    let (client1, worker1) = e1.split();
+    let route_cnt1 = worker1.route_cnt_handle();
+    spawn_worker(worker0);
+    spawn_worker(worker1);
+    let client0 = Rc::new(client0);
+
+    let build: Vec<(i64, i64)> = (0..2_400).map(|i| (i % 32, i)).collect();
+    let probe: Vec<(i64, i64)> = (0..256).map(|i| (i % 32, i * 2)).collect();
+
+    let mut local_join = build_join_exec(&build, &probe);
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let expected = collect_rows(&mut local_join, &mut local_ctx).await?;
+
+    let mut par_join = build_join_exec(&build, &probe);
+    let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty())
+      .with_parallel(Rc::clone(&client0))
+      .with_work_mem(64 * 1024)
+      .with_spill_dir(temp.0.clone());
+    let actual = timeout(
+      Duration::from_secs(3),
+      collect_rows(&mut par_join, &mut par_ctx),
+    )
+    .await
+    .map_err(|_| "overflow burst parallel join timed out")??;
+    assert_eq!(actual, expected);
+
+    for _ in 0..64 {
+      if route_cnt1.get() == 0 {
+        break;
+      }
+      yield_now().await;
+    }
+    assert_eq!(route_cnt1.get(), 0);
+    drop(client1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

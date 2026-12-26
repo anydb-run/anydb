@@ -7,8 +7,8 @@ use crate::{
   seal::{SEAL_FOOTER_LEN, build_seal_blob, query_sealed_meta},
   seg_proto::{
     FrameHeader, SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_COUNT,
-    SUPERBLOCK_SLOT_OFFSETS, SUPERBLOCK_SLOT_SIZE, SealFooter, SealMetaExt, SegmentHeader,
-    Superblock, select_superblock_quorum, verify_raw_volume_safe_to_format,
+    SUPERBLOCK_SLOT_OFFSETS, SealFooter, SealMetaExt, SegmentHeader, Superblock,
+    select_superblock_quorum, verify_raw_volume_safe_to_format,
   },
 };
 
@@ -56,14 +56,12 @@ pub(crate) fn usable_seg_count(vol_bytes: u64, seg_bytes: u64) -> u64 {
     .unwrap_or(0)
 }
 
-pub(crate) async fn read_vol_exact<V: VolStore>(
+async fn read_vol_exact_aligned<V: VolStore>(
   vol: &V,
   offset: u64,
   len: usize,
-) -> ObjResult<Vec<u8>> {
-  if len == 0 {
-    return Ok(Vec::new());
-  }
+  scratch: &mut Vec<u8>,
+) -> ObjResult<usize> {
   let align = u64::from(vol.align_byte().max(1));
   let aligned_start = (offset / align) * align;
   let end = offset
@@ -72,9 +70,9 @@ pub(crate) async fn read_vol_exact<V: VolStore>(
   let aligned_end = end.div_ceil(align) * align;
   let read_len = usize::try_from(aligned_end - aligned_start)
     .map_err(|_| ObjErr::Backend("aligned read length overflow".into()))?;
-  let mut buf = vec![0u8; read_len];
+  scratch.resize(read_len, 0);
   let got = vol
-    .read_at(aligned_start, &mut buf)
+    .read_at(aligned_start, &mut scratch[..read_len])
     .await
     .map_err(map_vol_err)?;
   if got < read_len {
@@ -83,8 +81,38 @@ pub(crate) async fn read_vol_exact<V: VolStore>(
       actual: got as u32,
     });
   }
-  let head = (offset - aligned_start) as usize;
-  Ok(buf[head..head + len].to_vec())
+  Ok((offset - aligned_start) as usize)
+}
+
+pub(crate) async fn read_vol_exact_into<'a, V: VolStore>(
+  vol: &V,
+  offset: u64,
+  len: usize,
+  scratch: &'a mut Vec<u8>,
+) -> ObjResult<&'a [u8]> {
+  if len == 0 {
+    scratch.clear();
+    return Ok(&scratch[..0]);
+  }
+  let head = read_vol_exact_aligned(vol, offset, len, scratch).await?;
+  Ok(&scratch[head..head + len])
+}
+
+pub(crate) async fn read_vol_exact<V: VolStore>(
+  vol: &V,
+  offset: u64,
+  len: usize,
+) -> ObjResult<Vec<u8>> {
+  if len == 0 {
+    return Ok(Vec::new());
+  }
+  let mut buf = Vec::new();
+  let head = read_vol_exact_aligned(vol, offset, len, &mut buf).await?;
+  if head > 0 {
+    buf.copy_within(head..head + len, 0);
+  }
+  buf.truncate(len);
+  Ok(buf)
 }
 
 async fn write_superblock_copy<V: VolStore>(
@@ -158,7 +186,7 @@ pub(crate) async fn read_superblocks<V: VolStore>(vol: &V) -> ObjResult<Option<S
 
   if quorum.needs_repair.iter().any(|&dirty| dirty) {
     let mut repaired_sb = quorum.sb;
-    let mut slot_buf = vec![0_u8; SUPERBLOCK_SLOT_SIZE];
+    let mut slot_buf = vec![0_u8; read_len];
     let mut repaired_any = false;
     for (idx, &dirty) in quorum.needs_repair.iter().enumerate() {
       if dirty
@@ -181,7 +209,8 @@ pub(crate) async fn write_superblock_quorum<V: VolStore>(
   vol: &V,
   sb: &mut Superblock,
 ) -> ObjResult<()> {
-  let mut slot_buf = vec![0_u8; SUPERBLOCK_SLOT_SIZE];
+  let slot_write_len = (vol.align_byte() as usize).max(DEFAULT_BLOCK_ALIGN as usize);
+  let mut slot_buf = vec![0_u8; slot_write_len];
   let mut ok_cnt = 0_usize;
   let mut last_err: Option<VolErr> = None;
 
@@ -566,8 +595,9 @@ pub(crate) async fn lookup_segment_seal<V: VolStore>(
       expected: SEAL_FOOTER_LEN as u32,
       actual: seg_bytes.min(u32::MAX as u64) as u32,
     })?;
-  let f_bytes = read_vol_exact(vol, base + footer_rel, SEAL_FOOTER_LEN).await?;
-  let footer = SealFooter::decode(&f_bytes).map_err(|_| ObjErr::Corrupt {
+  let mut scratch = Vec::new();
+  let f_bytes = read_vol_exact_into(vol, base + footer_rel, SEAL_FOOTER_LEN, &mut scratch).await?;
+  let footer = SealFooter::decode(f_bytes).map_err(|_| ObjErr::Corrupt {
     expected: 1,
     actual: 0,
   })?;
@@ -580,6 +610,6 @@ pub(crate) async fn lookup_segment_seal<V: VolStore>(
   if footer.live_count.get() == 0 {
     return Ok(None);
   }
-  let meta_slice = read_vol_exact(vol, base + meta_start, meta_len).await?;
-  query_sealed_meta(&footer, &meta_slice, key)
+  let meta_slice = read_vol_exact_into(vol, base + meta_start, meta_len, &mut scratch).await?;
+  query_sealed_meta(&footer, meta_slice, key)
 }

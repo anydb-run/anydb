@@ -1,11 +1,8 @@
 //! Secondary O(k) invalidation indexes and tenant-isolated scope fences for [`CatalogCache`].
 
-use std::{
-  cell::Cell,
-  hash::{Hash, Hasher},
-};
+use std::hash::{Hash, Hasher};
 
-use anydb_base::{BoundedLru, TableId};
+use anydb_base::TableId;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
@@ -402,93 +399,5 @@ impl NameIndex {
     self.table_db.clear();
     self.absent_schema.clear();
     self.absent_db.clear();
-  }
-}
-
-/// One dropped scope whose cold loads must be fenced.
-pub(super) enum FenceScope {
-  Org(u64),
-  Db(u64, u64),
-  Schema(u64, u64, u64),
-  Table(u64, u64, u64),
-}
-
-/// Bounded hierarchical scope watermarks.
-///
-/// Evictions roll strictly upward into the parent scope (`table/schema -> db -> org`),
-/// keeping one noisy tenant's DDL churn isolated inside its own org floor without
-/// advancing `global_floor` against healthy sibling tenants.
-pub(super) struct ScopeFloor {
-  org: BoundedLru<u64, u64>,
-  db: BoundedLru<(u64, u64), u64>,
-  schema: BoundedLru<NameScope, u64>,
-  table: BoundedLru<(u64, u64, u64), u64>,
-}
-
-impl ScopeFloor {
-  pub(super) fn new(max_track: usize) -> Self {
-    Self {
-      org: BoundedLru::with_capacity_clamped(max_track),
-      db: BoundedLru::with_capacity_clamped(max_track),
-      schema: BoundedLru::with_capacity_clamped(max_track),
-      table: BoundedLru::with_capacity_clamped(max_track),
-    }
-  }
-
-  #[inline]
-  pub(super) fn clear(&self) {
-    self.org.clear();
-    self.db.clear();
-    self.schema.clear();
-    self.table.clear();
-  }
-
-  /// Highest floor of every scope that contains `key`.
-  pub(super) fn floor(&self, key: TableKey) -> u64 {
-    let org = self.org.peek(&key.org_id).unwrap_or(0);
-    let db = self.db.peek(&(key.org_id, key.db_id)).unwrap_or(0);
-    let schema = self
-      .schema
-      .peek(&(key.org_id, key.db_id, key.schema_id))
-      .unwrap_or(0);
-    let table = self
-      .table
-      .peek(&(key.org_id, key.db_id, key.table_id))
-      .unwrap_or(0);
-    org.max(db).max(schema).max(table)
-  }
-
-  pub(super) fn record(&self, scope: FenceScope, tick: u64, global_floor: &Cell<u64>) {
-    match scope {
-      FenceScope::Org(org_id) => self.record_org(org_id, tick, global_floor),
-      FenceScope::Db(org_id, db_id) => self.record_db(org_id, db_id, tick, global_floor),
-      FenceScope::Schema(org_id, db_id, schema_id) => {
-        if let Some(((eo, ed, _), ev_tick)) = self.schema.insert((org_id, db_id, schema_id), tick) {
-          self.record_db(eo, ed, ev_tick, global_floor);
-        }
-      }
-      FenceScope::Table(org_id, db_id, table_id) => {
-        if let Some(((eo, ed, _), ev_tick)) = self.table.insert((org_id, db_id, table_id), tick) {
-          self.record_db(eo, ed, ev_tick, global_floor);
-        }
-      }
-    }
-  }
-
-  pub(super) fn record_db(&self, org_id: u64, db_id: u64, tick: u64, global_floor: &Cell<u64>) {
-    let merged = self
-      .db
-      .peek(&(org_id, db_id))
-      .map_or(tick, |prev| prev.max(tick));
-    if let Some(((eo, _), ev_tick)) = self.db.insert((org_id, db_id), merged) {
-      self.record_org(eo, ev_tick, global_floor);
-    }
-  }
-
-  pub(super) fn record_org(&self, org_id: u64, tick: u64, global_floor: &Cell<u64>) {
-    let merged = self.org.peek(&org_id).map_or(tick, |prev| prev.max(tick));
-    if let Some((_, ev_tick)) = self.org.insert(org_id, merged) {
-      global_floor.set(global_floor.get().max(ev_tick));
-    }
   }
 }

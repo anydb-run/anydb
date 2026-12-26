@@ -297,7 +297,6 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
     meta.table_id = table;
     meta.name = "doc".into();
     engine.register_table(meta);
-    engine.set_autoid_cap(table, ColId::new(1), 1, 10);
 
     let shard = ShardKey::from_u64(5);
     let h1 = Handle::from_i64(1);
@@ -366,6 +365,8 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
 
     let r1 = RelAutoId::fetch_range(&engine, &mut txn, table, ColId::new(1), 6).await?;
     assert_eq!((r1.start(), r1.end()), (1, 7));
+    let r2 = RelAutoId::fetch_range(&engine, &mut txn, table, ColId::new(1), 4).await?;
+    assert_eq!((r2.start(), r2.end()), (7, 11));
     txn.commit().await?;
     Ok(())
   })

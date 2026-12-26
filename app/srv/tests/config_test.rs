@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use anydb_net::PID_NODE_MASK;
-use anydb_runtime::Error as RuntimeErr;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   DaemonCfg,
@@ -191,17 +190,44 @@ fn explicit_disabled_tls_wins_over_certificate_pair() {
 }
 
 #[test]
-fn auto_create_keyspace_accepts_an_explicit_false() {
-  let file: FileCfg = serde_nt::from_str("auto_create_keyspace: false\n").expect("nested text");
-  let cfg = config::build_cfg(&matches(&["anydb"]), file).expect("file override");
-  assert!(!cfg.engine.auto_create_keyspace);
+fn removed_legacy_tikv_and_keyspace_options_are_rejected() {
+  for (nt, key) in [
+    ("auto_create_keyspace: false\n", "auto_create_keyspace"),
+    ("resource_group: client_pick\n", "resource_group"),
+    (
+      "storage:\n  enable_rc_check_ts: false\n",
+      "enable_rc_check_ts",
+    ),
+    (
+      "storage:\n  resource_group_external: ext\n",
+      "resource_group_external",
+    ),
+    (
+      "storage:\n  resource_group_internal: int\n",
+      "resource_group_internal",
+    ),
+    ("storage:\n  backoff_base_ms: 10\n", "backoff_base_ms"),
+    ("storage:\n  backoff_max_ms: 100\n", "backoff_max_ms"),
+    (
+      "storage:\n  backoff_max_attempt: 3\n",
+      "backoff_max_attempt",
+    ),
+  ] {
+    let err = serde_nt::from_str::<FileCfg>(nt).expect_err("removed key must be rejected");
+    assert!(err.to_string().contains(key), "{nt:?}: {err}");
+  }
 
-  let cfg = config::build_cfg(
-    &matches(&["anydb", "--auto-create-keyspace", "false"]),
-    FileCfg::default(),
-  )
-  .expect("cli override");
-  assert!(!cfg.engine.auto_create_keyspace);
+  for (flag, val) in [
+    ("--auto-create-keyspace", "false"),
+    ("--resource-group-external", "ext"),
+    ("--resource-group-internal", "int"),
+    ("--resource-group", "client_pick"),
+  ] {
+    let err = configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(["anydbd", flag, val])
+      .expect_err("removed CLI flag must be rejected");
+    assert!(err.to_string().contains(flag), "{flag}: {err}");
+  }
 }
 
 #[test]
@@ -603,81 +629,6 @@ fn oracle_is_disabled_until_explicitly_enabled() {
   )
   .expect("explicit oracle");
   assert!(cfg.engine_cfg(EngineId::ORACLE).expect("oracle").enabled);
-}
-
-#[test]
-fn resource_groups_resolve_from_cli_file_and_defaults() {
-  let cfg = config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("default groups");
-  assert_eq!(cfg.engine.resource_group_external, "anydb_external");
-  assert_eq!(cfg.engine.resource_group_internal, "anydb_internal");
-
-  let file: FileCfg = serde_nt::from_str(
-    "storage:\n  resource_group_external: file_ext\n  resource_group_internal: file_int\n",
-  )
-  .expect("storage section");
-  let cfg = config::build_cfg(
-    &matches(&[
-      "anydbd",
-      "--resource-group-external",
-      "cli_ext",
-      "--resource-group-internal",
-      "cli_int",
-    ]),
-    file,
-  )
-  .expect("cli overrides file");
-  assert_eq!(cfg.engine.resource_group_external, "cli_ext");
-  assert_eq!(cfg.engine.resource_group_internal, "cli_int");
-}
-
-#[test]
-fn unusable_resource_groups_are_rejected_at_startup() {
-  let default_err = config::build_cfg(
-    &matches(&["anydbd", "--resource-group-external", "default"]),
-    FileCfg::default(),
-  )
-  .expect_err("default group must be rejected");
-  assert!(
-    matches!(
-      &default_err,
-      SrvError::Runtime(RuntimeErr::Config(msg)) if msg.contains("resource_group")
-    ),
-    "{default_err}"
-  );
-
-  let dup_err = config::build_cfg(
-    &matches(&[
-      "anydbd",
-      "--resource-group-external",
-      "shared",
-      "--resource-group-internal",
-      "shared",
-    ]),
-    FileCfg::default(),
-  )
-  .expect_err("identical groups must be rejected");
-  assert!(
-    matches!(
-      &dup_err,
-      SrvError::Runtime(RuntimeErr::Config(msg)) if msg.contains("resource_group")
-    ),
-    "{dup_err}"
-  );
-}
-
-#[test]
-fn client_style_resource_group_override_is_rejected() {
-  let nt_err = serde_nt::from_str::<FileCfg>("resource_group: client_pick\n")
-    .expect_err("a generic resource group field must not reach the server configuration");
-  assert!(nt_err.to_string().contains("resource_group"), "{nt_err}");
-
-  let cli_err = configure_cmd(Command::new("anydbd"))
-    .try_get_matches_from(["anydbd", "--resource-group", "client_pick"])
-    .expect_err("only the server-side external/internal groups are configurable");
-  assert!(
-    cli_err.to_string().contains("--resource-group"),
-    "{cli_err}"
-  );
 }
 
 #[test]

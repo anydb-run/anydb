@@ -1,4 +1,4 @@
-//! Storage-agnostic GC safe-point barriers and `delete_range` guard over `HlcTs`.
+//! Storage-agnostic GC safe-point barriers and keyspace range validation over `HlcTs`.
 //!
 //! A barrier identifier is namespaced by keyspace, slot and compute-node
 //! nonce: `anydb_ks{keyspace_id}_{slot}_node_{nonce}_slot_{slot_id}`. Two
@@ -8,8 +8,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{Tso, hlc_to_tso, tso_to_hlc};
-use anydb_spi_kv::KvStore;
-use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceSlot};
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
@@ -18,18 +17,17 @@ use crate::{Error, Result};
 /// Default GC barrier lease in seconds.
 pub const SAFE_POINT_TTL_S: i64 = 60;
 
-/// Builds one keyspace-namespaced barrier identifier.
-fn barrier_id(keyspace_id: u32, label: &str, slot: u64, node_nonce: Option<u64>) -> String {
-  match node_nonce {
-    Some(nonce) => format!("anydb_ks{keyspace_id}_{label}_node_{nonce}_slot_{slot}"),
-    None => format!("anydb_ks{keyspace_id}_{label}_slot_{slot}"),
-  }
+/// Validates that logical half-open range `[start, end)` packs into a valid
+/// non-empty physical range inside `keyspace`.
+pub fn validate_keyspace_range(keyspace: &KeyspaceCodec, start: &[u8], end: &[u8]) -> Result<()> {
+  let (phys_start, phys_end) = keyspace.pack_range(start, end);
+  keyspace.validate_physical_range(&phys_start, &phys_end)?;
+  Ok(())
 }
 
-/// Builds the stable barrier identifier of a wide (64-bit) slot.
-#[must_use]
-pub fn service_id_wide(keyspace_id: u32, engine: EngineId, slot: u64) -> String {
-  barrier_id(keyspace_id, engine.keyspace_suffix(), slot, None)
+/// Builds one keyspace-namespaced barrier identifier for a compute node slot.
+fn barrier_id(keyspace_id: u32, label: &str, slot: u64, node_nonce: u64) -> String {
+  format!("anydb_ks{keyspace_id}_{label}_node_{node_nonce}_slot_{slot}")
 }
 
 /// One registered GC barrier pinned by a keyspace consumer.
@@ -43,7 +41,7 @@ pub struct GcBarrier {
   pub expires_at: Instant,
 }
 
-/// Pure `HlcTs` GC safe-point state and `delete_range` coordinator for one keyspace.
+/// Pure `HlcTs` GC safe-point state for one keyspace.
 #[derive(Debug, Clone)]
 pub struct GcSafePoint {
   keyspace_id: u32,
@@ -157,27 +155,6 @@ impl GcSafePoint {
     self.gc_safe_point
   }
 
-  /// Validates that `[start, end)` stays inside `keyspace` and executes `KvStore::delete_range`.
-  pub async fn delete_range<K: KvStore>(
-    &self,
-    store: &K,
-    keyspace: &KeyspaceCodec,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> Result<u64> {
-    if keyspace.id().get() != self.keyspace_id {
-      return Err(Error::SafePointMismatch);
-    }
-    let (phys_start, phys_end) = keyspace.pack_range(start, end);
-    keyspace.validate_physical_range(&phys_start, &phys_end)?;
-    let fence = store.shard_fence(&phys_start)?;
-    let deleted = store
-      .delete_range(&[fence], &phys_start, &phys_end, deadline)
-      .await?;
-    Ok(deleted)
-  }
-
   fn prune_expired(&mut self, now: Instant) {
     self
       .barrier_map
@@ -205,7 +182,7 @@ impl SafePointRegistration {
       slot,
       slot_id,
       node_nonce,
-      service_id: barrier_id(keyspace_id, slot.suffix(), slot_id, Some(node_nonce)),
+      service_id: barrier_id(keyspace_id, slot.suffix(), slot_id, node_nonce),
     }
   }
 
@@ -312,49 +289,5 @@ impl SafePointRegistration {
       Some(hlc) => Ok(hlc_to_tso(hlc)?),
       None => Ok(Tso::ZERO),
     }
-  }
-}
-
-/// Throttled lease over one registered GC barrier.
-pub struct SafePointLease {
-  registration: SafePointRegistration,
-  safe_point: Tso,
-  ttl_s: i64,
-  renew_after_s: u64,
-  last_renew: Instant,
-}
-
-impl SafePointLease {
-  /// Wraps one armed registration.
-  #[must_use]
-  pub fn new(
-    registration: SafePointRegistration,
-    safe_point: Tso,
-    ttl_s: i64,
-    renew_after_s: u64,
-  ) -> Self {
-    Self {
-      registration,
-      safe_point,
-      ttl_s,
-      renew_after_s,
-      last_renew: Instant::now(),
-    }
-  }
-
-  /// Borrows the wrapped registration.
-  #[inline]
-  pub fn registration(&self) -> &SafePointRegistration {
-    &self.registration
-  }
-
-  /// Renews the barrier once `renew_after_s` have elapsed.
-  pub fn renew_if_due(&mut self, gc: &mut GcSafePoint) -> Result<()> {
-    if self.last_renew.elapsed().as_secs() < self.renew_after_s {
-      return Ok(());
-    }
-    self.registration.arm(gc, self.safe_point, self.ttl_s)?;
-    self.last_renew = Instant::now();
-    Ok(())
   }
 }

@@ -4,7 +4,10 @@
 
 mod catalog;
 mod cluster;
+mod commit;
 mod error;
+mod gc;
+mod heal_signal;
 mod health;
 mod hedged;
 mod io;
@@ -17,16 +20,18 @@ mod types;
 
 pub use cluster::PoolCluster;
 pub use error::{PoolErr, PoolResult};
+pub use gc::GcPassStats;
+pub use heal_signal::DEFAULT_REPAIR_QUEUE_CAP;
 pub use health::{DriveHealth, HealthCfg};
 pub use io::PutEcOpts;
 pub use pack::{
   DEFAULT_PACK_TARGET_BYTES, MAX_PACK_TARGET_BYTES, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,
-  PackAccumulator, PackIndexCache,
+  PackAccumulator,
 };
 pub use types::{
   ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH,
-  DEFAULT_POOL_TIER, DriveSpec, ErasureSetCfg, ExpandTicket, HARD_MAX_EC_WIDTH,
-  MAX_INLINE_ITEM_BYTES, ObjLocator, ObjStorageTier, POOL_ALG_EC_SIMD, POOL_STRIPE_FLAG_ENCRYPTED,
-  PoolCfg, PoolState, PoolStorageStats, chunk_limit_for_profile, classify_obj_tier,
-  host_interleaved_set, interleave_host_drives, single_drive_profile,
+  DEFAULT_POOL_TIER, DriveSpec, EcChunkHealSpec, EcObjHealPlan, ErasureSetCfg, ExpandTicket,
+  HARD_MAX_EC_WIDTH, MAX_INLINE_ITEM_BYTES, ObjLocator, ObjStorageTier, POOL_ALG_EC_SIMD,
+  POOL_STRIPE_FLAG_ENCRYPTED, PoolCfg, PoolState, PoolStorageStats, chunk_limit_for_profile,
+  classify_obj_tier, host_interleaved_set, interleave_host_drives, single_drive_profile,
 };

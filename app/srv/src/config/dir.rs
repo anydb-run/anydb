@@ -21,21 +21,14 @@ use super::{
   env_nonempty,
 };
 use crate::{
-  config::{DEFAULT_POOL_STRIPE_BYTE, DEFAULT_POOL_TIER, DEFAULT_POOL_WEIGHT, cli::parse_tls_mode},
+  config::cli::parse_tls_mode,
   error::{Error, Result},
-  role::{CompiledRoleMask, DEFAULT_COMPACT_POLL_MS, NodeRole},
+  role::{
+    CompiledRoleMask, DEFAULT_COMPACT_BOTTOMMOST_LEVEL, DEFAULT_COMPACT_GC_GRACE_MS,
+    DEFAULT_COMPACT_HEARTBEAT_MS, DEFAULT_COMPACT_LEASE_TIMEOUT_MS, DEFAULT_COMPACT_MAX_JOB_CNT,
+    DEFAULT_COMPACT_POLL_MS, DEFAULT_CRON_MAX_CONCURRENT, DEFAULT_CRON_TICK_MS, NodeRole,
+  },
 };
-
-const DEFAULT_COMPACT_HEARTBEAT_MS: u64 = 2_000;
-const DEFAULT_COMPACT_LEASE_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_COMPACT_GC_GRACE_MS: u64 = 60_000;
-const DEFAULT_COMPACT_MAX_JOB_CNT: usize = 4;
-const DEFAULT_COMPACT_BOTTOMMOST_LEVEL: u8 = 6;
-const DEFAULT_WORKER_MAX: usize = 64;
-const DEFAULT_WORKER_MEM_LIMIT_MB: u64 = 128;
-const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_CRON_TICK_MS: u64 = 1_000;
-const DEFAULT_CRON_MAX_CONCURRENT: usize = 16;
 
 /// Resolves a configuration directory from explicit CLI path, `ANYDB_CONF_DIR` value,
 /// or the built-in `/etc/anydb` fallback (`CLI > ENV > default`).
@@ -152,7 +145,7 @@ fn read_nt_file<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
 }
 
 fn is_section_enabled(enabled: Option<bool>) -> bool {
-  enabled.unwrap_or(true)
+  enabled.is_none_or(|flag| flag)
 }
 
 fn assemble_dir_cfg(
@@ -178,52 +171,39 @@ fn assemble_dir_cfg(
     None => None,
   };
 
-  let pg_enabled = cli_bool(matches, "pg-enabled")?.unwrap_or_else(|| {
-    raw
-      .pg
-      .as_ref()
-      .is_some_and(|pg| is_section_enabled(pg.enabled))
-  });
-  let valkey_enabled = cli_bool(matches, "valkey-enabled")?.unwrap_or_else(|| {
-    raw
-      .valkey
-      .as_ref()
-      .is_some_and(|valkey| is_section_enabled(valkey.enabled))
-  });
-  let mariadb_enabled = cli_bool(matches, "mariadb-enabled")?.unwrap_or_else(|| {
-    raw
-      .mariadb
-      .as_ref()
-      .is_some_and(|cfg| is_section_enabled(cfg.enabled))
-  });
-  let oracle_enabled = cli_bool(matches, "oracle-enabled")?.unwrap_or_else(|| {
-    raw
-      .oracle
-      .as_ref()
-      .is_some_and(|cfg| is_section_enabled(cfg.enabled))
-  });
-  let obj_enabled = raw
-    .obj
-    .as_ref()
-    .is_some_and(|obj| is_section_enabled(obj.enabled));
-  let s3_enabled = cli_bool(matches, "s3-enabled")?.unwrap_or_else(|| {
-    raw
-      .s3
-      .as_ref()
-      .is_some_and(|s3| is_section_enabled(s3.enabled))
-  });
-  let compact_enabled = raw
-    .compact
-    .as_ref()
-    .is_some_and(|compact| is_section_enabled(compact.enabled));
-  let worker_enabled = raw
-    .worker
-    .as_ref()
-    .is_some_and(|worker| is_section_enabled(worker.enabled));
-  let cron_enabled = raw
-    .cron
-    .as_ref()
-    .is_some_and(|cron| is_section_enabled(cron.enabled));
+  let sec_on = |opt: Option<bool>, present: bool| present && is_section_enabled(opt);
+  let pg_default = sec_on(raw.pg.as_ref().and_then(|c| c.enabled), raw.pg.is_some());
+  let vk_default = sec_on(
+    raw.valkey.as_ref().and_then(|c| c.enabled),
+    raw.valkey.is_some(),
+  );
+  let ma_default = sec_on(
+    raw.mariadb.as_ref().and_then(|c| c.enabled),
+    raw.mariadb.is_some(),
+  );
+  let or_default = sec_on(
+    raw.oracle.as_ref().and_then(|c| c.enabled),
+    raw.oracle.is_some(),
+  );
+  let s3_default = sec_on(raw.s3.as_ref().and_then(|c| c.enabled), raw.s3.is_some());
+  let pg_enabled = cli_bool(matches, "pg-enabled")?.unwrap_or(pg_default);
+  let valkey_enabled = cli_bool(matches, "valkey-enabled")?.unwrap_or(vk_default);
+  let mariadb_enabled = cli_bool(matches, "mariadb-enabled")?.unwrap_or(ma_default);
+  let oracle_enabled = cli_bool(matches, "oracle-enabled")?.unwrap_or(or_default);
+  let obj_enabled = sec_on(raw.obj.as_ref().and_then(|c| c.enabled), raw.obj.is_some());
+  let s3_enabled = cli_bool(matches, "s3-enabled")?.unwrap_or(s3_default);
+  let compact_enabled = sec_on(
+    raw.compact.as_ref().and_then(|c| c.enabled),
+    raw.compact.is_some(),
+  );
+  let worker_enabled = sec_on(
+    raw.worker.as_ref().and_then(|c| c.enabled),
+    raw.worker.is_some(),
+  );
+  let cron_enabled = sec_on(
+    raw.cron.as_ref().and_then(|c| c.enabled),
+    raw.cron.is_some(),
+  );
   let dns_enabled = cli_bool(matches, "dns-enabled")?.unwrap_or(raw.has_dns);
   let mail_enabled = cli_bool(matches, "mail-enabled")?.unwrap_or(raw.has_mail);
   let consensus_enabled = raw
@@ -338,7 +318,7 @@ fn assemble_dir_cfg(
     None
   };
   let worker_cfg = if worker_enabled {
-    Some(resolve_worker_section(raw.worker.as_ref())?)
+    resolve_worker_section(raw.worker.as_ref())?
   } else {
     None
   };
@@ -348,7 +328,7 @@ fn assemble_dir_cfg(
     None
   };
 
-  let mut obj_peer_li = raw.node.obj_peer_li.clone().unwrap_or_default();
+  let mut obj_peer_li = raw.node.obj_peer_li.unwrap_or_default();
   obj_peer_li.extend(obj_extra_peers);
   if !nvme_li.is_empty() && !pool_li.is_empty() {
     let first = &pool_li[0];
@@ -360,33 +340,66 @@ fn assemble_dir_cfg(
     }
   }
 
-  let consensus = raw.node.consensus.clone().unwrap_or_default();
+  let consensus = raw.node.consensus.unwrap_or_default();
+  if consensus.election_timeout_ms.is_some() {
+    return Err(Error::Invalid(String::from(
+      "node.nt consensus.election_timeout_ms is not supported by leaderless witness consensus",
+    )));
+  }
+  if consensus.lease_ttl_ms == Some(0) {
+    return Err(Error::Invalid(String::from(
+      "node.nt consensus.lease_ttl_ms must be greater than zero",
+    )));
+  }
+  if consensus.heartbeat_ms == Some(0) {
+    return Err(Error::Invalid(String::from(
+      "node.nt consensus.heartbeat_ms must be greater than zero",
+    )));
+  }
   let mut consensus_peer_li = consensus.consensus_peer_li.unwrap_or_default();
   let seed_li = consensus.seed_li.unwrap_or_default();
   let witness_li = consensus.witness_li.unwrap_or_default();
+  for entry in &witness_li {
+    if !entry.contains('@') {
+      return Err(Error::Invalid(format!(
+        "node.nt consensus.witness_li entry `{entry}` must use `node_id@host:port` syntax"
+      )));
+    }
+  }
   if consensus_peer_li.is_empty() {
-    consensus_peer_li = witness_li
-      .iter()
-      .filter(|entry| entry.contains('@'))
-      .cloned()
-      .collect();
+    consensus_peer_li.clone_from(&witness_li);
+  } else if !witness_li.is_empty() && consensus_peer_li != witness_li {
+    return Err(Error::Invalid(String::from(
+      "node.nt specifies conflicting consensus_peer_li and witness_li",
+    )));
   }
 
-  let peer_endpoint_li = raw.node.peer_endpoint_li.or_else(|| {
-    let storage_peers = raw
-      .node
-      .storage
-      .as_ref()
-      .and_then(|storage| storage.peer_endpoint_li.clone());
-    storage_peers.or_else(|| (!seed_li.is_empty()).then(|| seed_li.join(",")))
-  });
+  let storage_peers = raw
+    .node
+    .storage
+    .as_ref()
+    .and_then(|storage| storage.peer_endpoint_li.clone());
+  let explicit_peers = raw.node.peer_endpoint_li.or(storage_peers);
+  let peer_endpoint_li = match (explicit_peers, seed_li.is_empty()) {
+    (Some(explicit), false) => {
+      let joined = seed_li.join(",");
+      if explicit != joined {
+        return Err(Error::Invalid(String::from(
+          "node.nt specifies conflicting peer_endpoint_li and consensus.seed_li",
+        )));
+      }
+      Some(explicit)
+    }
+    (Some(explicit), true) => Some(explicit),
+    (None, false) => Some(seed_li.join(",")),
+    (None, true) => None,
+  };
 
   let file = FileCfg {
     data_dir: raw.node.data_dir,
     peer_endpoint_li,
     keyspace_prefix: raw.node.keyspace_prefix,
     node_id: raw.node.node_id,
-    auto_create_keyspace: raw.node.auto_create_keyspace,
     worker_core_cnt: raw.node.worker_core_cnt,
     pin_cpu_li: raw.node.pin_cpu_li,
     default_org_timeout: raw.pg.as_ref().and_then(|pg| pg.default_org_timeout),
@@ -545,54 +558,15 @@ fn resolve_obj_section(obj_opt: Option<&ObjDirCfg>) -> Result<ResolvedObjSection
   let Some(obj) = obj_opt else {
     return Ok((Vec::new(), Vec::new(), Vec::new()));
   };
-  let mut pools = Vec::new();
-  for pool in obj.pool_li.as_deref().unwrap_or(&[]) {
-    if pool.name.trim().is_empty() {
-      return Err(Error::Invalid(String::from(
-        "obj.nt pool entry requires a non-empty name",
-      )));
-    }
-    if pools.iter().any(|p: &PoolCfg| p.name == pool.name) {
-      return Err(Error::Invalid(format!(
-        "obj.nt contains duplicate pool `{}`",
-        pool.name
-      )));
-    }
-    let (ec_k, ec_m) = parse_ec_km(&pool.ec, pool.allow_wide_ec.unwrap_or(false))?;
-    let stripe_byte = pool.stripe_byte.unwrap_or(DEFAULT_POOL_STRIPE_BYTE);
-    if stripe_byte == 0 {
-      return Err(Error::Invalid(format!(
-        "obj.nt pool `{}` stripe_byte must be greater than zero",
-        pool.name
-      )));
-    }
-    let weight = pool.weight.unwrap_or(DEFAULT_POOL_WEIGHT);
-    if weight == 0 {
-      return Err(Error::Invalid(format!(
-        "obj.nt pool `{}` weight must be greater than zero",
-        pool.name
-      )));
-    }
-    let tier = pool
-      .tier
-      .clone()
-      .unwrap_or_else(|| String::from(DEFAULT_POOL_TIER));
-    if tier.trim().is_empty() {
-      return Err(Error::Invalid(format!(
-        "obj.nt pool `{}` tier must not be empty",
-        pool.name
-      )));
-    }
-    pools.push(PoolCfg {
-      name: pool.name.clone(),
-      ec_k,
-      ec_m,
-      stripe_byte,
-      weight,
-      tier,
-    });
+  if obj.pool_li.as_ref().is_some_and(|li| !li.is_empty()) {
+    return Err(Error::Invalid(String::from(
+      "obj.nt pool_li is not yet supported by node_obj storage pools",
+    )));
   }
-  let disks = obj.nvme_li.clone().unwrap_or_default();
+  let disks = match obj.nvme_li {
+    Some(ref list) => list.clone(),
+    None => Vec::new(),
+  };
   for disk in &disks {
     if disk.path.trim().is_empty() {
       return Err(Error::Invalid(String::from(
@@ -604,8 +578,11 @@ fn resolve_obj_section(obj_opt: Option<&ObjDirCfg>) -> Result<ResolvedObjSection
       let _ = parse_ec_km(&spec, false)?;
     }
   }
-  let peers = obj.obj_peer_li.clone().unwrap_or_default();
-  Ok((pools, disks, peers))
+  let peers = match obj.obj_peer_li {
+    Some(ref list) => list.clone(),
+    None => Vec::new(),
+  };
+  Ok((Vec::new(), disks, peers))
 }
 
 fn resolve_s3_section(
@@ -635,48 +612,55 @@ fn resolve_s3_section(
       "s3.nt specifies conflicting listen `{a}` and plain_listen `{b}`"
     )));
   }
-  let listen = match text(matches, "s3-listen")
+  for (present, field) in [
+    (s3.tls_listen.is_some(), "tls_listen"),
+    (s3.tls.is_some(), "tls override"),
+    (s3.region.is_some(), "region"),
+    (s3.inline_max_byte.is_some(), "inline_max_byte"),
+    (s3.pack_volume_byte.is_some(), "pack_volume_byte"),
+    (
+      s3.storage_class_li
+        .as_ref()
+        .is_some_and(|li| !li.is_empty()),
+      "storage_class_li",
+    ),
+  ] {
+    if present {
+      return Err(Error::Invalid(format!(
+        "s3.nt {field} is not yet supported by the embedded S3 gateway"
+      )));
+    }
+  }
+  let listen: Option<SocketAddr> = match text(matches, "s3-listen")
     .or_else(|| s3.listen.clone())
     .or_else(|| s3.plain_listen.clone())
   {
     Some(raw) => Some(parse_addr(raw, "s3.nt listen")?),
     None => None,
   };
-  let tls_listen: Option<SocketAddr> = match &s3.tls_listen {
-    Some(raw) => Some(parse_addr(raw.clone(), "s3.nt tls_listen")?),
-    None => None,
+  let domain_li = match s3.virtual_host_domain_li {
+    Some(ref list) => list.clone(),
+    None => Vec::new(),
   };
-  let tls = ResolvedTlsCfg::resolve_with(node_tls, s3.tls.as_ref(), tls_listen.is_some(), "s3.nt")?;
-  if s3.inline_max_byte == Some(0) {
+  if domain_li.len() > 1 {
     return Err(Error::Invalid(String::from(
-      "s3.nt inline_max_byte must be greater than zero",
+      "s3.nt supports at most one virtual_host_domain_li entry",
     )));
   }
-  if s3.pack_volume_byte == Some(0) {
+  if domain_li.iter().any(|domain| domain.trim().is_empty()) {
     return Err(Error::Invalid(String::from(
-      "s3.nt pack_volume_byte must be greater than zero",
+      "s3.nt virtual_host_domain_li entries must not be empty",
     )));
-  }
-  let classes = s3.storage_class_li.clone().unwrap_or_default();
-  for class in &classes {
-    if class.name.trim().is_empty() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt storage_class_li entry requires a non-empty name",
-      )));
-    }
-    if let Some(ec) = &class.ec {
-      let _ = parse_ec_km(ec, class.allow_wide_ec.unwrap_or(false))?;
-    }
   }
   Ok(S3ModuleCfg {
     listen,
-    tls_listen,
-    tls,
-    region: s3.region.clone(),
-    virtual_host_domain_li: s3.virtual_host_domain_li.clone().unwrap_or_default(),
-    inline_max_byte: s3.inline_max_byte,
-    pack_volume_byte: s3.pack_volume_byte,
-    storage_class_li: classes,
+    tls_listen: None,
+    tls: node_tls.clone(),
+    region: None,
+    virtual_host_domain_li: domain_li,
+    inline_max_byte: None,
+    pack_volume_byte: None,
+    storage_class_li: Vec::new(),
   })
 }
 
@@ -702,9 +686,14 @@ fn resolve_compact_section(compact_opt: Option<&CompactDirCfg>) -> Result<Compac
   let bottommost_level = cfg
     .bottommost_level
     .unwrap_or(DEFAULT_COMPACT_BOTTOMMOST_LEVEL);
-  if poll_ms == 0 || heartbeat_ms == 0 || max_job_cnt == 0 || bottommost_level == 0 {
+  if poll_ms == 0
+    || heartbeat_ms == 0
+    || gc_grace_ms == 0
+    || max_job_cnt == 0
+    || bottommost_level == 0
+  {
     return Err(Error::Invalid(String::from(
-      "compact.nt poll_ms, heartbeat_ms, max_job_cnt, and bottommost_level must be > 0",
+      "compact.nt poll_ms, heartbeat_ms, gc_grace_ms, max_job_cnt, and bottommost_level must be > 0",
     )));
   }
   if lease_timeout_ms <= heartbeat_ms {
@@ -735,27 +724,26 @@ fn resolve_compact_section(compact_opt: Option<&CompactDirCfg>) -> Result<Compac
   })
 }
 
-fn resolve_worker_section(worker_opt: Option<&WorkerDirCfg>) -> Result<WorkerModuleCfg> {
-  let cfg = worker_opt.cloned().unwrap_or_default();
-  let max_workers = cfg.max_workers.unwrap_or(DEFAULT_WORKER_MAX);
-  let mem_limit_mb = cfg.mem_limit_mb.unwrap_or(DEFAULT_WORKER_MEM_LIMIT_MB);
-  let timeout_ms = cfg.timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
-  if max_workers == 0 || mem_limit_mb == 0 || timeout_ms == 0 {
+fn resolve_worker_section(worker_opt: Option<&WorkerDirCfg>) -> Result<Option<WorkerModuleCfg>> {
+  let Some(cfg) = worker_opt else {
+    return Ok(None);
+  };
+  if cfg.max_workers.is_some() || cfg.mem_limit_mb.is_some() || cfg.timeout_ms.is_some() {
     return Err(Error::Invalid(String::from(
-      "worker.nt max_workers, mem_limit_mb, and timeout_ms must be > 0",
+      "worker.nt max_workers, mem_limit_mb, and timeout_ms are not yet supported by the embedded workerd runtime",
     )));
   }
-  Ok(WorkerModuleCfg {
-    max_workers,
-    mem_limit_mb,
-    timeout_ms,
-  })
+  Ok(None)
 }
 
 fn resolve_cron_section(cron_opt: Option<&CronDirCfg>) -> Result<CronModuleCfg> {
-  let cfg = cron_opt.cloned().unwrap_or_default();
-  let tick_ms = cfg.tick_ms.unwrap_or(DEFAULT_CRON_TICK_MS);
-  let max_concurrent = cfg.max_concurrent.unwrap_or(DEFAULT_CRON_MAX_CONCURRENT);
+  let (tick_ms, max_concurrent) = match cron_opt {
+    Some(cfg) => (
+      cfg.tick_ms.unwrap_or(DEFAULT_CRON_TICK_MS),
+      cfg.max_concurrent.unwrap_or(DEFAULT_CRON_MAX_CONCURRENT),
+    ),
+    None => (DEFAULT_CRON_TICK_MS, DEFAULT_CRON_MAX_CONCURRENT),
+  };
   if tick_ms == 0 || max_concurrent == 0 {
     return Err(Error::Invalid(String::from(
       "cron.nt tick_ms and max_concurrent must be > 0",

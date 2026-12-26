@@ -460,6 +460,7 @@ impl ConsensusDriver for MemConsensusDriver {
     st.next_open_slot = st.next_open_slot.saturating_add(1);
     let key = ValueKey {
       origin: self.id,
+      incarnation: 1,
       seq,
     };
     st.pending.insert(

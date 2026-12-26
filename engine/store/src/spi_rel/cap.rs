@@ -2,7 +2,8 @@
 
 use std::{cmp::Ordering, ops::Bound};
 
-use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key as catalog_autoid_key};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{
   CdcMode, Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, RelTxn, ShardKey,
 };
@@ -21,20 +22,24 @@ use super::{
 type KvEntry = (Vec<u8>, Vec<u8>);
 type OverlayEntry = (Vec<u8>, Option<Vec<u8>>);
 
-const AUTOID_PREFIX: u8 = b'a';
 const LOOKUP_SCAN_PAGE: usize = 1_024;
+const MAX_AUTOID_CAS_ROUND: usize = 8;
+/// Maximum row handles materialized by one unbounded [`KvRelEngine::lookup_in_shard`] call.
+pub const MAX_LOOKUP_HANDLES: usize = 65_536;
 
 struct DecodedIndexHit {
   key: Vec<u8>,
   handle: Vec<u8>,
 }
 
-fn autoid_key(table: TableId, col: ColId) -> Vec<u8> {
-  let mut key = Vec::with_capacity(13);
-  key.push(AUTOID_PREFIX);
-  key.extend_from_slice(&table.get().to_be_bytes());
-  key.extend_from_slice(&col.get().to_be_bytes());
-  key
+fn autoid_key_for(org_id: u64, db_id: u64, table: TableId, col: ColId) -> Vec<u8> {
+  catalog_autoid_key(
+    org_id,
+    db_id,
+    AUTOID_KIND_COLUMN,
+    table.get(),
+    u64::from(col.get()),
+  )
 }
 
 impl<S: KvStore + Clone> KvRelEngine<S> {
@@ -185,15 +190,16 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     Ok(hit_li)
   }
 
-  /// Looks up matching row handles within an explicit `shard` without any shard registry.
-  pub async fn lookup_in_shard<T: RelTxn>(
+  /// Looks up at most `limit` matching row handles within `shard`, returning
+  /// `(handles, has_more)` so non-unique scans remain memory-bounded.
+  pub async fn lookup_in_shard_bounded<T: RelTxn>(
     &self,
     txn: &T,
-    table: TableId,
+    (table, index): (TableId, IndexId),
     shard: &ShardKey,
-    index: IndexId,
     key_li: &[Datum<'_>],
-  ) -> RelResult<Vec<Handle>> {
+    limit: usize,
+  ) -> RelResult<(Vec<Handle>, bool)> {
     let meta = self.state.borrow().table_meta(table)?;
     let idx_meta = meta
       .index(index)
@@ -208,23 +214,40 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     }
     if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
       let ukey = unique_index_key(colocated, shard.as_slice(), table, index, &key_bytes)?;
-      let mut out = Vec::new();
-      if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
-        out.push(Handle::new(handle_raw));
+      let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? else {
+        return Ok((Vec::new(), false));
+      };
+      if limit == 0 {
+        return Ok((Vec::new(), true));
       }
-      return Ok(out);
+      return Ok((vec![Handle::new(handle_raw)], false));
+    }
+    if limit == 0 {
+      let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+      let end = prefix_upper(&prefix)?;
+      let probe = self
+        .scan_merged(txn.start_ts(), prefix, end, false, 1)
+        .await?;
+      return Ok((Vec::new(), !probe.is_empty()));
     }
     let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
     let end = prefix_upper(&prefix)?;
     let mut cursor = prefix;
     let mut out = Vec::new();
+    let mut has_more = false;
     loop {
+      let remaining = limit.saturating_sub(out.len());
+      let page_req = LOOKUP_SCAN_PAGE.min(remaining.saturating_add(1));
       let pair_li = self
-        .scan_merged(txn.start_ts(), cursor, end.clone(), false, LOOKUP_SCAN_PAGE)
+        .scan_merged(txn.start_ts(), cursor, end.clone(), false, page_req)
         .await?;
       let page_len = pair_li.len();
       let mut last_key = None;
       for (k, _) in pair_li {
+        if out.len() >= limit {
+          has_more = true;
+          break;
+        }
         match decode_kv_key(&k)? {
           Some(DecodedKey::Index { handle, .. }) => out.push(Handle::new(handle)),
           Some(_) | None => {
@@ -235,7 +258,7 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
         }
         last_key = Some(k);
       }
-      if page_len < LOOKUP_SCAN_PAGE {
+      if has_more || page_len < page_req {
         break;
       }
       let Some(prev) = last_key else {
@@ -247,7 +270,27 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
       }
       cursor = next;
     }
-    Ok(out)
+    Ok((out, has_more))
+  }
+
+  /// Looks up matching row handles within an explicit `shard` up to [`MAX_LOOKUP_HANDLES`].
+  pub async fn lookup_in_shard<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    shard: &ShardKey,
+    index: IndexId,
+    key_li: &[Datum<'_>],
+  ) -> RelResult<Vec<Handle>> {
+    let (handles, has_more) = self
+      .lookup_in_shard_bounded(txn, (table, index), shard, key_li, MAX_LOOKUP_HANDLES)
+      .await?;
+    if has_more {
+      return Err(RelErr::Internal(Box::from(
+        "index lookup exceeded handle limit; use bounded scan",
+      )));
+    }
+    Ok(handles)
   }
 
   pub(super) fn cdc_mode_of(&self, table: TableId) -> CdcMode {
@@ -326,15 +369,15 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
     col: ColId,
     budget: u32,
   ) -> RelResult<IdRange> {
-    let has_cap = self.state.borrow().autoid_map.contains_key(&(table, col));
-    if has_cap {
-      return self
-        .state
-        .borrow_mut()
-        .check_autoid_budget(table, col, budget);
-    }
-    let key = autoid_key(table, col);
-    for _ in 0..8 {
+    let (org_id, db_id) = {
+      let state = self.state.borrow();
+      state
+        .table_map
+        .get(&table)
+        .map_or((0, 0), |meta| (meta.org_id.get(), meta.db_id.get()))
+    };
+    let key = autoid_key_for(org_id, db_id, table, col);
+    for _ in 0..MAX_AUTOID_CAS_ROUND {
       let mut kv_txn = self.kv.begin(None).await?;
       let cur_raw = kv_txn.get(&key, None).await?;
       let start = match &cur_raw {
@@ -349,13 +392,19 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
       };
       let range = IdRange::new(start, budget)?;
       if budget == 0 {
+        kv_txn.rollback().await?;
         return Ok(range);
       }
       let fence = self.kv.shard_fence(&key)?;
-      kv_txn.put(key.clone(), range.end().to_be_bytes().to_vec())?;
+      let cond = if cur_raw.is_some() {
+        WriteCond::IfPresent
+      } else {
+        WriteCond::IfAbsent
+      };
+      kv_txn.put_cond(key.clone(), range.end().to_be_bytes().to_vec(), cond)?;
       match kv_txn.commit(&[fence], None).await {
         Ok(_) => return Ok(range),
-        Err(anydb_spi_kv::KvErr::Conflict | anydb_spi_kv::KvErr::AlreadyExists) => continue,
+        Err(KvErr::Conflict | KvErr::AlreadyExists | KvErr::KeyNotFound) => continue,
         Err(err) => return Err(err.into()),
       }
     }

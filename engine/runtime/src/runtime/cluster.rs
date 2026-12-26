@@ -11,11 +11,11 @@ use std::rc::Rc;
 
 use anydb_base::{LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
-use anydb_cdc::{Error as CdcError, PipelineCfg};
+use anydb_cdc::{PipelineCfg, validate_keyspace_range};
 use anydb_ddl::SafePointSet;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceSlot};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceSlot};
 use anydb_tenant::TenantPlane;
 use anydb_usage::{KvUsageStore, UsageReceiver, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
@@ -149,6 +149,28 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     channel_pair(cap)
   }
 
+  /// Resolves the storage backend and keyspace codec owned by `slot`.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration error when `slot` names a disabled engine.
+  pub(crate) fn slot_store_and_codec(&self, slot: KeyspaceSlot) -> Result<(&B, &KeyspaceCodec)> {
+    match slot {
+      KeyspaceSlot::Sys => Ok((self.keyspace.sys(), self.keyspace.sys_codec())),
+      KeyspaceSlot::Engine(engine) => {
+        let backend = self
+          .keyspace
+          .engine(engine)
+          .ok_or_else(|| Error::config("slot names no resolved engine"))?;
+        let codec = self
+          .keyspace
+          .engine_codec(engine)
+          .ok_or_else(|| Error::config("slot names no resolved codec"))?;
+        Ok((backend, codec))
+      }
+    }
+  }
+
   /// Validates that `[start, end)` remains inside `slot`'s keyspace and calls
   /// `KvStore::delete_range`.
   ///
@@ -163,24 +185,8 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> Result<u64> {
-    let (backend, codec) = match slot {
-      KeyspaceSlot::Sys => (self.keyspace.sys(), self.keyspace.sys_codec()),
-      KeyspaceSlot::Engine(engine) => {
-        let backend = self
-          .keyspace
-          .engine(engine)
-          .ok_or_else(|| Error::config("delete_range slot names no resolved engine"))?;
-        let codec = self
-          .keyspace
-          .engine_codec(engine)
-          .ok_or_else(|| Error::config("delete_range slot names no resolved codec"))?;
-        (backend, codec)
-      }
-    };
-    let (phys_start, phys_end) = codec.pack_range(start, end);
-    codec
-      .validate_physical_range(&phys_start, &phys_end)
-      .map_err(CdcError::from)?;
+    let (backend, codec) = self.slot_store_and_codec(slot)?;
+    validate_keyspace_range(codec, start, end)?;
     let fence = backend.shard_fence(start)?;
     Ok(backend.delete_range(&[fence], start, end, deadline).await?)
   }

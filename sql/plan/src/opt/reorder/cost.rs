@@ -16,9 +16,10 @@ use crate::{
   catalog::StatsCatalogSpi,
   ir::{PlanId, PlanNode, PlanRef},
   opt::{
+    cost::PlanCost,
+    expr_util::conjunct_li,
     join::{JoinKindPlan, hash_join_work},
     pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT},
-    splitter::{PlanCost, conjunct_li},
   },
 };
 

@@ -1,5 +1,4 @@
-use super::{in_plan::InSpillWriter, util::*, *};
-use super::plan::*;
+use super::{in_plan::InSpillWriter, plan::*, util::*, *};
 
 pub(super) async fn init_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   in_state: &mut DecorrelatedIn<B>,

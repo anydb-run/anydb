@@ -77,6 +77,13 @@ pub(super) struct RegionMeta<D: FsExtDriver> {
   pub(super) file: Option<Rc<File<D>>>,
 }
 
+pub(super) struct InflightDirect {
+  pub(super) kh: KeyHash,
+  pub(super) region_id: usize,
+  pub(super) epoch: u64,
+  pub(super) removed: bool,
+}
+
 pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) region_li: Vec<RegionMeta<D>>,
   pub(super) index: HashMap<KeyHash, Slot>,
@@ -93,6 +100,9 @@ pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) stage_entry_cnt: u32,
   pub(super) dirty_stage: bool,
   pub(super) flushing_stage: bool,
+  pub(super) active_tainted: bool,
+  pub(super) inflight_direct: Option<InflightDirect>,
+  pub(super) unconfirmed_direct: Option<(KeyHash, usize, u64)>,
   pub(super) pending_tombstones: VecDeque<Box<[u8]>>,
   pub(super) direct_active: bool,
 }
@@ -199,7 +209,7 @@ impl<D: FsExtDriver> CacheState<D> {
     if key.is_empty() {
       return;
     }
-    if self.flushing_stage {
+    if self.flushing_stage || self.active_tainted {
       self.pending_tombstones.push_back(Box::from(key));
       return;
     }
@@ -229,12 +239,18 @@ impl<D: FsExtDriver> CacheState<D> {
     }
     let active_id = self.active_id;
     let epoch = self.region_li[active_id].epoch;
-    if self.stage_buf.is_empty() {
+    let was_empty = self.stage_buf.is_empty();
+    if was_empty {
       self.stage_buf.resize(BATCH_HDR_LEN, 0);
     }
     if encode_tombstone_into(active_id as u32, epoch, key, &mut self.stage_buf).is_some() {
       self.dirty_stage = true;
       self.stage_entry_cnt = self.stage_entry_cnt.saturating_add(1);
+    } else {
+      if was_empty {
+        self.stage_buf.clear();
+      }
+      self.pending_tombstones.push_back(Box::from(key));
     }
   }
 

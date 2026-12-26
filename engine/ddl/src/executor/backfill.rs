@@ -12,7 +12,8 @@ use hio::maybe_yield;
 use ordkey::next_key;
 
 use super::{
-  BackfillJob, BackfillRange, DdlCall, DdlExecutor, is_retryable_write, safepoint::BackfillBarrier,
+  BackfillJob, BackfillRange, DdlCall, DdlExecutor, is_retryable_write,
+  safepoint::KvBackfillBarrier,
 };
 use crate::{
   error::{Error, Result, commit_ddl_txn_mutations},
@@ -119,12 +120,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         let _ = probe.rollback().await;
         let start_ts = start_ts?;
         let nonce = self.next_task_id(start_ts, budget).await?;
-        Some(BackfillBarrier::arm(
-          safe_point,
-          self.keyspace(),
-          start_ts,
-          nonce,
-        )?)
+        Some(
+          KvBackfillBarrier::arm(
+            self.backend(),
+            safe_point,
+            self.keyspace(),
+            (start_ts, nonce),
+            budget,
+          )
+          .await?,
+        )
       }
       None => None,
     };
@@ -179,7 +184,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
             return Err(Error::Timeout(kind));
           }
           if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due()?;
+            barrier.renew_if_due(budget).await?;
           }
           let deadline = budget.effective_deadline_checked()?;
           let txn = self.backend().begin(deadline).await?;
@@ -327,7 +332,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     .await;
     let released = match barrier {
-      Some(barrier) => barrier.release(),
+      Some(barrier) => barrier.release().await,
       None => Ok(()),
     };
     match (result, released) {

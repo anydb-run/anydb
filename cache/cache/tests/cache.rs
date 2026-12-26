@@ -3,23 +3,27 @@
 mod common;
 #[path = "cache/direct_tests.rs"]
 mod direct_tests;
+#[path = "common/gate.rs"]
+mod gate;
 #[path = "cache/hybrid_recover_tests.rs"]
 mod hybrid_recover_tests;
 
 use core::cell::RefCell;
 use std::{
   env, fs,
-  io::Error as IoError,
   path::{Path, PathBuf},
   process,
   rc::Rc,
 };
 
-use common::{GateState, GateWait};
-use hio_cache::{DiskCacheErr, RangeLoader, RecoverMode, RegionCache, RegionCfg};
+use gate::{GateState, GateWait};
+use hio_cache::{
+  AdmissionPicker, BlockKey, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridLoadErr,
+  RecoverMode, RegionCache, RegionCfg,
+};
 use hio_exec::Executor;
 use hio_mock::MockDriver;
-use hio_trait::DriverCfg;
+use hio_trait::{DriverCfg, FsExtDriver};
 
 fn temp_dir(tag: &str) -> PathBuf {
   let dir = env::temp_dir().join(format!("hio-cache-{tag}-{}", process::id()));
@@ -48,20 +52,39 @@ impl MemLoader {
   fn open_gate(&self) {
     GateState::open_all(&self.gate);
   }
-}
 
-impl RangeLoader for MemLoader {
-  type Err = IoError;
+  async fn fetch_block_rc<D: FsExtDriver, A: AdmissionPicker>(
+    &self,
+    cache: &HybridCache<D, A>,
+    obj_key: &[u8],
+    key: BlockKey,
+  ) -> Result<CacheBytes, HybridLoadErr> {
+    self
+      .fetch_block_rc_with(cache, obj_key, key, CacheHint::Normal)
+      .await
+  }
 
-  async fn range_read(&self, key: &[u8], off: u64, len: usize) -> Result<Vec<u8>, Self::Err> {
-    self.calls.borrow_mut().push((key.to_vec(), off, len));
-    GateWait {
-      state: Rc::clone(&self.gate),
-    }
-    .await;
-    let start = off as usize;
-    let end = start.saturating_add(len).min(self.data.len());
-    Ok(self.data[start..end].to_vec())
+  async fn fetch_block_rc_with<D: FsExtDriver, A: AdmissionPicker>(
+    &self,
+    cache: &HybridCache<D, A>,
+    obj_key: &[u8],
+    key: BlockKey,
+    hint: CacheHint,
+  ) -> Result<CacheBytes, HybridLoadErr> {
+    cache
+      .get_or_load_with(key, hint, || async {
+        let off = key.block_off;
+        let len = key.block_len as usize;
+        self.calls.borrow_mut().push((obj_key.to_vec(), off, len));
+        GateWait {
+          state: Rc::clone(&self.gate),
+        }
+        .await;
+        let start = off as usize;
+        let end = start.saturating_add(len).min(self.data.len());
+        Ok(CacheBytes::Slice(Rc::from(&self.data[start..end])))
+      })
+      .await
   }
 }
 

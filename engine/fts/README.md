@@ -23,7 +23,7 @@ use std::{
 
 use anydb_base::IndexId;
 use anydb_fts::{gin::ShardedGin, key::GinConfig};
-use anydb_fts_core::{TsConfig, TsQuery, TsVector};
+use fts_kernel::{TsConfig, TsQuery, TsVector};
 
 fn main() -> Result<(), Box<dyn Error>> {
   let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(7)))?;

@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use anydb_base::TimeoutBudget;
-use anydb_fts_core::TsVector;
 use anydb_index::Handle;
 use anydb_spi_kv::WriteCond;
+use fts_kernel::TsVector;
 use ordkey::next_key;
 use roaring::RoaringBitmap;
 

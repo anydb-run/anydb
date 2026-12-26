@@ -7,7 +7,7 @@ use crate::{
   keyword::is_oracle_reserved,
   policy::{
     CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, LiteralEscape, NamespaceModel,
-    OverflowMode, PushdownFeature, QuoteStyle, SessionMode, TriggerOrder, TxnDdlMode,
+    OverflowMode, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -43,28 +43,6 @@ impl SqlDialect for OracleDialect {
   #[inline]
   fn is_reserved_keyword(word: &str) -> bool {
     is_oracle_reserved(word)
-  }
-
-  #[inline]
-  fn tikv_pushdown_safe(feature: PushdownFeature, _mode: SessionMode) -> bool {
-    match feature {
-      // Oracle sorts `NaN` above every finite value, exactly like the ordering
-      // the TiKV coprocessor reproduces for PostgreSQL.
-      PushdownFeature::FloatOrderNaN => true,
-      // TiKV treats '' as non-NULL, propagates NULL on concat and returns
-      // NULL on division by zero, while Oracle folds '' into NULL, keeps the
-      // non-NULL concat operand and raises ORA-01476. Integer `/` must produce
-      // an exact NUMBER, case-insensitive `LIKE` is not the binary comparison
-      // TiKV performs, a `NUMBER` literal beyond `i128` reaches TiKV as an
-      // unsigned value, and non-binary collations have no TiKV analogue.
-      PushdownFeature::DivExpr
-      | PushdownFeature::ConcatExpr
-      | PushdownFeature::EmptyStringNull
-      | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::UnsignedInt
-      | PushdownFeature::NonBinaryCollation
-      | PushdownFeature::IntDiv => false,
-    }
   }
 
   fn map_error(err: &Error) -> DialectDiag {

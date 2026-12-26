@@ -1,19 +1,16 @@
 //! Binder semantics: folding, symmetric BETWEEN, limit scope and types.
 
-use anydb_base::{
-  DatabaseId, Error as BaseError, KeyRange, OrgId, RoleId, SchemaId, SqlType, TableId,
-};
+use anydb_base::{DatabaseId, Error as BaseError, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
-  opt::{LocalExec, PushdownSplitter, SplitterCtx},
 };
 use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
-  MariaDbDialect, NamespaceModel, OverflowMode, PgDialect, PushdownFeature, QuoteStyle,
-  SessionMode, SqlDialect, SysViewProviderSpi, TriggerOrder, TxnDdlMode,
+  MariaDbDialect, NamespaceModel, OverflowMode, PgDialect, QuoteStyle, SqlDialect,
+  SysViewProviderSpi, TriggerOrder, TxnDdlMode,
 };
 use anydb_sql_ir::{
   BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, JoinCondition, JoinKind, NullOrder,
@@ -318,11 +315,12 @@ fn table_without_primary_key_keeps_its_range_and_sort() {
   });
   let scan = scan.expect("missing scan");
   assert_eq!(scan.key_slot, None);
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())
-    .expect("split");
-  assert_eq!(split.range_li, vec![KeyRange::all()]);
-  assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
+  assert!(
+    plan
+      .node_li
+      .iter()
+      .any(|node| matches!(node, PlanNode::Sort { .. }))
+  );
 }
 
 struct TestSys;
@@ -431,10 +429,6 @@ impl SqlDialect for CaseInsensitiveTableDialect {
   const DIV_BY_ZERO: DivByZeroMode = MariaDbDialect::DIV_BY_ZERO;
   const OVERFLOW_MODE: OverflowMode = MariaDbDialect::OVERFLOW_MODE;
   const DML_OVERFLOW_MODE: DmlCoercion = MariaDbDialect::DML_OVERFLOW_MODE;
-
-  fn tikv_pushdown_safe(feature: PushdownFeature, mode: SessionMode) -> bool {
-    MariaDbDialect::tikv_pushdown_safe(feature, mode)
-  }
 
   fn map_error(err: &BaseError) -> DialectDiag {
     MariaDbDialect::map_error(err)

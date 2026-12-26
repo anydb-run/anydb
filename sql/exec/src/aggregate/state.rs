@@ -256,9 +256,7 @@ impl AggState {
 
   /// Counts one borrowed non-null contribution.
   pub(crate) fn feed_count_borrowed(&mut self, is_null: bool) {
-    if !is_null
-      && let Self::Count(count) = self
-    {
+    if !is_null && let Self::Count(count) = self {
       *count = count.saturating_add(1);
     }
   }
@@ -640,7 +638,7 @@ impl AggState {
 
   /// Merges one pushed-down partial `avg` state.
   ///
-  /// The partial sum keeps TiKV's exact integer or decimal value instead of
+  /// The partial sum keeps the exact integer or decimal value instead of
   /// being widened through `f64`, so `avg` over `numeric` and `bigint` stays
   /// exact after the merge.
   pub(crate) fn merge_partial_avg(&mut self, count: u64, sum: &OwnedDatum) -> Result<()> {

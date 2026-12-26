@@ -126,15 +126,38 @@ fn rv9_03_lease_sweeper_stays_timerless_with_active_conns_and_zero_grace() {
 }
 
 #[cfg(feature = "role-obj")]
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(feature = "role-obj")]
+struct CleanDir(PathBuf);
+
+#[cfg(feature = "role-obj")]
+impl Drop for CleanDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+#[cfg(feature = "role-obj")]
+fn rv9_temp_dir(tag: &str) -> CleanDir {
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let path = env::temp_dir().join(format!("anydb-{tag}-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&path);
+  fs::create_dir_all(&path).expect("create temp dir");
+  CleanDir(path)
+}
+
+#[cfg(feature = "role-obj")]
 #[test]
 fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
   use core::cell::RefCell;
-  use std::{
-    env, fs,
-    path::PathBuf,
-    process,
-    time::{SystemTime, UNIX_EPOCH},
-  };
 
   use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
   use anydb_spi_obj::{ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamPutInit};
@@ -143,19 +166,7 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
   use hio_exec::timeout;
   use hio_sync::Notify;
 
-  struct CleanDir(PathBuf);
-  impl Drop for CleanDir {
-    fn drop(&mut self) {
-      let _ = fs::remove_dir_all(&self.0);
-    }
-  }
-
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = CleanDir(env::temp_dir().join(format!("anydb-rv9-01-{}-{nonce}", process::id())));
-  let _ = fs::remove_dir_all(&dir.0);
-  fs::create_dir_all(&dir.0).expect("create temp dir");
+  let dir = rv9_temp_dir("rv9-01");
 
   Runtime::new().expect("create runtime").block_on(async {
     let cfg = DiskCfg {
@@ -291,16 +302,14 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
 #[test]
 fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   use std::{
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{
       IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
     },
     os::unix::net::UnixStream as StdUnixStream,
-    path::{Path, PathBuf},
-    process,
+    path::Path,
     thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
-    time::{SystemTime, UNIX_EPOCH},
   };
 
   use anydb_cli::{
@@ -320,13 +329,6 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
   use clap_args::clap::Command;
   use hio::Runtime;
   use hio_chan::mpmc;
-
-  struct CleanDir(PathBuf);
-  impl Drop for CleanDir {
-    fn drop(&mut self) {
-      let _ = fs::remove_dir_all(&self.0);
-    }
-  }
 
   fn free_tcp_addr() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0")
@@ -413,17 +415,8 @@ fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
     assert!(resp.ok, "UDS Init failed: {resp:?}");
   }
 
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let storage_dir =
-    CleanDir(env::temp_dir().join(format!("anydb-rv9-04-st-{}-{nonce}", process::id())));
-  let sql_dir =
-    CleanDir(env::temp_dir().join(format!("anydb-rv9-04-sql-{}-{nonce}", process::id())));
-  let _ = fs::remove_dir_all(&storage_dir.0);
-  let _ = fs::remove_dir_all(&sql_dir.0);
-  fs::create_dir_all(&storage_dir.0).expect("create storage dir");
-  fs::create_dir_all(&sql_dir.0).expect("create sql dir");
+  let storage_dir = rv9_temp_dir("rv9-04-st");
+  let sql_dir = rv9_temp_dir("rv9-04-sql");
 
   let peer_base = free_peer_block();
   let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
@@ -527,6 +520,7 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
   use anydb_spi_type::EngineId;
   use anydb_srv::{
     config::{self, FileCfg},
+    error::Error as SrvError,
     role::NodeRole,
     server::{
       pg::{cancel_server_cnt, check_cancel_core_cnt},
@@ -544,10 +538,14 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
   check_cancel_core_cnt(PID_CORE_CNT).expect("max PID_CORE_CNT listeners must be accepted");
   let cap_err = check_cancel_core_cnt(PID_CORE_CNT + 1)
     .expect_err("exceeding PID_CORE_CNT listeners must fail explicitly");
-  let cap_msg = cap_err.to_string();
+  let expected_cap = format!(
+    "{} listeners exceed the {} pid core field",
+    PID_CORE_CNT + 1,
+    PID_CORE_CNT
+  );
   assert!(
-    cap_msg.contains("exceed") && cap_msg.contains("pid core field"),
-    "unexpected cancel cap error: {cap_msg}"
+    matches!(&cap_err, SrvError::Server(msg) if msg.as_str() == expected_cap.as_str()),
+    "unexpected cancel cap error: {cap_err}"
   );
 
   // Consecutive `run_topology_until_unpinned` failures on the same thread leave zero stale state.
@@ -572,7 +570,12 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
     let err = run_topology_until_unpinned(cfg, stop_rx)
       .expect_err("query-only SQL without KV backend must fail cleanly");
     assert!(
-      err.to_string().contains("kv_peer_li"),
+      matches!(
+        &err,
+        SrvError::Invalid(msg)
+          if msg.as_str()
+            == "role-sql requires either local role-kv/data_dir or remote kv_peer_li endpoints"
+      ),
       "unexpected missing-KV SQL error: {err}"
     );
   }

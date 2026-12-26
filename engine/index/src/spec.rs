@@ -1,14 +1,14 @@
 //! Static description of one index and its key/value codec.
 //!
-//! The codec follows TiKV 9 `IndexScanExecutor`: unique integer handles store
-//! eight raw big-endian bytes, unique common handles store the versioned
-//! clustered value, and non-unique entries append `[INT_TAG, handle]` (or the
-//! common memcomparable handle) to the key. PostgreSQL `NULLS DISTINCT` is
-//! implemented with `any_col_is_null`: any `NULL` key column demotes the entry
-//! to non-unique and appends the handle, while `NULLS NOT DISTINCT` keeps the
+//! Unique integer handles store eight raw big-endian bytes, unique common
+//! handles store the versioned clustered value, and non-unique entries append
+//! `[INT_TAG, handle]` (or the common memcomparable handle) to the key.
+//! PostgreSQL `NULLS DISTINCT` is implemented with `any_col_is_null`: any
+//! `NULL` key column demotes the entry to non-unique and appends the handle,
+//! while `NULLS NOT DISTINCT` keeps the
 //! strict key and enforces uniqueness across `NULL` groups.
 
-use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, SqlType};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{CLUSTERED_NON_UNIQUE_INDEX_VALUE, NON_UNIQUE_INDEX_VALUE};
 
@@ -675,33 +675,6 @@ fn decode_include(spec: &IndexSpec, raw: &[u8]) -> Result<Vec<ScalarValue>> {
   Ok(include_li)
 }
 
-/// Whether TiKV `IndexScanExecutor` can decode every returned column.
-///
-/// Callers that only hold [`IndexMeta`] cannot prove the key column wire
-/// format, so this checks every index-level fact and stays crate-private. Use
-/// [`supports_tikv_index_pushdown_type_li`] with the table column types.
-#[inline]
-pub(crate) fn supports_tikv_index_pushdown(meta: &IndexMeta) -> bool {
-  !meta.key_col_li.is_empty()
-    && meta.state.is_public()
-    && meta.include_col_li.is_empty()
-    && meta.expr_raw.is_none()
-    && meta.key_attr_li.iter().all(|attr| attr.is_default())
-}
-
-/// Whether TiKV can decode this index given the key column types.
-///
-/// Only types whose datum encoding matches the TiKV 9 `FieldType` wire format
-/// are admitted; temporal, decimal, JSON, network, wide-integer, vector and
-/// container keys stay on the local scan path. The type list must cover exactly
-/// one type per key column, so a truncated or empty list is rejected instead of
-/// being treated as a column-less index.
-pub fn supports_tikv_index_pushdown_type_li(meta: &IndexMeta, key_type_li: &[SqlType]) -> bool {
-  key_type_li.len() == meta.key_col_li.len()
-    && supports_tikv_index_pushdown(meta)
-    && key_type_li.iter().all(|kind| is_tikv_index_wire(*kind))
-}
-
 /// Canonical value payload for a non-unique or `NULLS DISTINCT`-demoted
 /// index entry without `INCLUDE` columns.
 #[inline]
@@ -710,30 +683,4 @@ const fn non_unique_index_value(handle_kind: HandleKind) -> &'static [u8] {
     HandleKind::IntHandle => NON_UNIQUE_INDEX_VALUE.as_slice(),
     HandleKind::CommonHandle => CLUSTERED_NON_UNIQUE_INDEX_VALUE.as_slice(),
   }
-}
-
-/// Whether one key column type uses the TiKV index wire encoding unchanged.
-#[inline]
-pub const fn is_tikv_index_wire(kind: SqlType) -> bool {
-  matches!(
-    kind,
-    SqlType::Bool
-      | SqlType::Int1
-      | SqlType::Uint1
-      | SqlType::Int2
-      | SqlType::Uint2
-      | SqlType::Int4
-      | SqlType::Uint4
-      | SqlType::Int8
-      | SqlType::Uint8
-      | SqlType::Float4
-      | SqlType::Float8
-      | SqlType::Text
-      | SqlType::Varchar
-      | SqlType::Char
-      | SqlType::Bpchar
-      | SqlType::Name
-      | SqlType::Bytea
-      | SqlType::Uuid
-  )
 }

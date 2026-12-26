@@ -5,8 +5,8 @@
 //! (`OrgId -> DatabaseId -> SchemaId -> TableId`), applying `D::fold_ident`,
 //! the dialect namespace model and its default null ordering. The PostgreSQL
 //! AST binder lives in `anydb_pg_binder`. The optimizer prunes key ranges,
-//! clamps them inside the Mode A scope, and splits a logical pipeline into a
-//! storage scan pushdown chain plus the local vectorized operators.
+//! clamps them inside the Mode A scope, and optimizes plans for the local
+//! vectorized operators.
 
 pub mod catalog;
 mod context;

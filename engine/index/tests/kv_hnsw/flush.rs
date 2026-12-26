@@ -144,11 +144,11 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
       .await?
       .ok_or(Error::CorruptEntry("missing hnsw config row"))?;
     let m_raw: [u8; 4] = raw
-      .get(2..6)
+      .get(1..5)
       .and_then(|slice| slice.try_into().ok())
       .ok_or(Error::CorruptEntry("config m"))?;
     let ef_raw: [u8; 4] = raw
-      .get(6..10)
+      .get(5..9)
       .and_then(|slice| slice.try_into().ok())
       .ok_or(Error::CorruptEntry("config ef"))?;
     let m = u32::from_le_bytes(m_raw);

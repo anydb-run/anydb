@@ -13,17 +13,13 @@ use hio::{
 };
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_sync::{AbortSource, Notify, Semaphore};
-use ihash::{HashMap, HashMapExt};
 
 use super::{
   super::{
     bootstrap::ListenerHandle,
     engine_hub::{ShardRecoveryArgs, recover_shard_resources},
     kv_adapter::RemoteKvStore,
-    node_kv::{
-      AcquireErr, AcquireLeaseOpts, CoreLeaseCmd, DEFAULT_LEASE_TTL_MS, KvNodeMesh,
-      acquire_lease_bounded,
-    },
+    node_kv::{AcquireErr, AcquireLeaseOpts, CoreLeaseCmd, KvNodeMesh, acquire_lease_bounded},
     node_topo::{NodeTopoCoord, SeedConnCache, sync_shard_grant_to_seeds_cached},
     sched::BACKGROUND_GROUP,
   },
@@ -37,6 +33,7 @@ use crate::error::{Error, Result};
 pub struct LeaseRenewArgs<L> {
   pub core_idx: usize,
   pub spi_node: NodeId,
+  pub lease_ttl_ms: u64,
   pub mesh: KvNodeMesh,
   pub mgr: NodeShardMgr,
   pub grant_li: BTreeMap<u64, LeaseGrant>,
@@ -206,7 +203,7 @@ fn is_terminal_lease_err(err: &DriverErr) -> bool {
   )
 }
 
-type AcqWaiterMap = HashMap<u64, Vec<MAsyncTx<mpmc::One<CoreResult<u64, AcquireErr>>>>>;
+type AcqWaiterMap = BTreeMap<u64, Vec<MAsyncTx<mpmc::One<CoreResult<u64, AcquireErr>>>>>;
 type TopoSyncMsg = (u64, u64, u64, bool);
 
 struct LeaseLoopState<L> {
@@ -225,10 +222,10 @@ struct LeaseLoopState<L> {
   done_tx: MAsyncTx<mpmc::Ring<AcqDoneMsg>>,
   topo_sync_tx: Option<MAsyncTx<mpmc::Ring<TopoSyncMsg>>>,
   inflight_acq: AcqWaiterMap,
-  shard_gen: HashMap<u64, u64>,
+  shard_gen: BTreeMap<u64, u64>,
   kv_store_cell: Rc<OnceCell<RemoteKvStore>>,
   kv_store_ready: Rc<Notify>,
-  recovery_tasks: HashMap<u64, (AbortSource, ListenerHandle)>,
+  recovery_tasks: BTreeMap<u64, (AbortSource, ListenerHandle)>,
 }
 
 const DEFAULT_ACQUIRE_BUDGET: Duration = Duration::from_millis(10_000);
@@ -532,6 +529,7 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
   let LeaseRenewArgs {
     core_idx,
     spi_node,
+    lease_ttl_ms,
     mesh,
     mgr,
     grant_li,
@@ -550,7 +548,8 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
   mesh.witness().register_kv_lease_loop(kv_done_rx);
   let (renew_stop, renew_mesh) = (stop.clone(), mesh);
   try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let renew_step = Duration::from_millis((DEFAULT_LEASE_TTL_MS / 3).max(200));
+    let renew_step =
+      Duration::from_millis((lease_ttl_ms / 3).max(20).min((lease_ttl_ms / 2).max(1)));
     let (done_tx, done_rx) = mpmc::bounded_async::<AcqDoneMsg>(1024);
     let acq_sem = Rc::new(Semaphore::new(ACQ_MAX_CONCURRENCY));
     let (topo_sync_tx, topo_sync_h) = if !renew_seed_li.is_empty() {
@@ -603,10 +602,10 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
       done_tx,
       topo_sync_tx,
       inflight_acq: AcqWaiterMap::new(),
-      shard_gen: HashMap::new(),
+      shard_gen: BTreeMap::new(),
       kv_store_cell,
       kv_store_ready,
-      recovery_tasks: HashMap::new(),
+      recovery_tasks: BTreeMap::new(),
     };
     let startup_shards: Vec<u64> = state.active_grant_li.keys().copied().collect();
     for sid in startup_shards {
@@ -749,7 +748,7 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
       }
     }
     state.acq_sem.close();
-    for (shard_id, waiters) in state.inflight_acq.drain() {
+    for (shard_id, waiters) in mem::take(&mut state.inflight_acq) {
       let err = Err(AcquireErr::Unavailable {
         shard_id,
         detail: String::from("shard lease loop stopped"),
@@ -759,7 +758,7 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
       }
     }
     state.seed_cache.clear();
-    for (_, (abort_src, handle)) in state.recovery_tasks.drain() {
+    for (_, (abort_src, handle)) in mem::take(&mut state.recovery_tasks) {
       abort_src.abort();
       let _ = handle.await;
     }

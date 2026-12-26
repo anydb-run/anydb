@@ -6,7 +6,7 @@
 
 Provides multi-architecture container image definitions, base service configurations, and automated build-and-push tooling for AnyDB.
 
-The image is built on a minimal dynamic runtime base, shrinking its footprint while retaining the ability to dynamically load external extension modules. It integrates with distributed key-value storage clusters out of the box and serves compatible protocol endpoints.
+The image is built on a minimal dynamic runtime base, shrinking its footprint while retaining the ability to dynamically load external extension modules. It embeds self-developed symmetric storage (`obj`, `kv`, `HybridCache`, and `quepaxa` witness consensus) out of the box and serves compatible protocol endpoints.
 
 - [Directory Layout](#directory-layout)
 - [Quick-Start Container Cluster](#quick-start-container-cluster)
@@ -22,7 +22,7 @@ The image is built on a minimal dynamic runtime base, shrinking its footprint wh
 - `Dockerfile`: Lightweight runtime image definition for cross-architecture artifact packaging
 - `Dockerfile.source`: Standalone multi-stage source build definition for environments without a cross-compiler
 - `dist.js`: A Bun-based script for cross-architecture compilation, public registry push, and description-page sync.
-- `conf/anydb.nt`: Default server-side configuration template baked into the image.
+- `conf/`: Default server-side configuration directory (`node.nt`, `pg.nt`, `obj.nt`, and `anydb.nt` template) baked into `/etc/anydb`.
 
 ## Quick-Start Container Cluster
 
@@ -32,7 +32,7 @@ The day-to-day experience, demo orchestration, and one-click local development e
 git clone --depth 1 https://github.com/anydb-run/docker.git anydb-docker
 cd anydb-docker
 
-# Start the minimal demo cluster (auto-mounts ./data/pd and ./data/tikv)
+# Start the minimal single-node or symmetric cluster deployment (auto-mounts ./data/anydb)
 ./up.js
 
 # Or start the one-click local dev environment with password-free pgAdmin and phpMyAdmin consoles (auto-adapts to system language)

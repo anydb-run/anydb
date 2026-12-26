@@ -4,7 +4,7 @@ use core::{mem::take, str::from_utf8};
 
 use anydb_spi_type::{
   ArrayRef, ColId, ColSchema, CompactI128, CompactU128, Datum, DecodedRow, InetAddr, OwnedDatum,
-  RowCodec, RowRef, RowScratch, SqlInterval, TypeErr, TypeResult, UuidBytes,
+  RowCodec, RowRef, RowScratch, SqlInterval, SqlType, TypeErr, TypeResult, UuidBytes,
 };
 
 use crate::error::{RelErr, RelResult};
@@ -168,6 +168,120 @@ pub fn decode_u64_array(raw: &[u8]) -> RelResult<Vec<u64>> {
     out.push(u64::from_be_bytes(*chunk));
   }
   Ok(out)
+}
+
+/// Decodes one canonical `SROW` payload into caller-reused `scratch` and maps the
+/// zero-copy row through `f`.
+///
+/// Unlike [`decode_spi_row`] nothing is owned per row: scan loops keep one
+/// [`RowScratch`] alive across batches and read columns through [`get_u64`] and
+/// its siblings. A malformed payload fails before `f` runs.
+pub fn decode_row_ref_with<'a, T>(
+  raw: &'a [u8],
+  scratch: &'a mut RowScratch,
+  f: impl FnOnce(&DecodedRow<'a>) -> RelResult<T>,
+) -> RelResult<T> {
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
+  f(&decoded)
+}
+
+/// Builds the error for a required column that is absent from the row or SQL `NULL`.
+#[inline]
+fn absent_col(col: ColId) -> RelErr {
+  RelErr::Type(Box::new(TypeErr::ColumnNotFound(col.get())))
+}
+
+/// Builds the error for a column whose datum is not the expected SQL type.
+fn wrong_col(col: ColId, expect: &'static str, datum: Datum<'_>) -> RelErr {
+  let actual = datum.sql_type().map_or("null", SqlType::name);
+  RelErr::TypeMismatch(
+    format!("column {} holds {actual}, expected {expect}", col.get()).into_boxed_str(),
+  )
+}
+
+/// Reads a required `u8` column.
+///
+/// An absent or `NULL` column fails with [`TypeErr::ColumnNotFound`] so callers
+/// can tell schema drift from a wrong datum, which fails with [`RelErr::TypeMismatch`].
+#[inline]
+pub fn get_u8(row: &DecodedRow<'_>, col: ColId) -> RelResult<u8> {
+  match row.get(col) {
+    Some(Datum::Uint1(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "u8", other)),
+  }
+}
+
+/// Reads a required `u16` column under the same error contract as [`get_u8`].
+#[inline]
+pub fn get_u16(row: &DecodedRow<'_>, col: ColId) -> RelResult<u16> {
+  match row.get(col) {
+    Some(Datum::Uint2(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "u16", other)),
+  }
+}
+
+/// Reads a required `u32` column under the same error contract as [`get_u8`].
+#[inline]
+pub fn get_u32(row: &DecodedRow<'_>, col: ColId) -> RelResult<u32> {
+  match row.get(col) {
+    Some(Datum::Uint4(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "u32", other)),
+  }
+}
+
+/// Reads a required `u64` column under the same error contract as [`get_u8`].
+#[inline]
+pub fn get_u64(row: &DecodedRow<'_>, col: ColId) -> RelResult<u64> {
+  match row.get(col) {
+    Some(Datum::Uint8(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "u64", other)),
+  }
+}
+
+/// Reads a required `bool` column under the same error contract as [`get_u8`].
+#[inline]
+pub fn get_bool(row: &DecodedRow<'_>, col: ColId) -> RelResult<bool> {
+  match row.get(col) {
+    Some(Datum::Bool(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "bool", other)),
+  }
+}
+
+/// Reads a required `text` column, borrowing the UTF-8 bytes of the source row.
+#[inline]
+pub fn get_str<'a>(row: &DecodedRow<'a>, col: ColId) -> RelResult<&'a str> {
+  match row.get(col) {
+    Some(Datum::Text(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "text", other)),
+  }
+}
+
+/// Reads a required `bytea` column, borrowing the bytes of the source row.
+#[inline]
+pub fn get_bytes<'a>(row: &DecodedRow<'a>, col: ColId) -> RelResult<&'a [u8]> {
+  match row.get(col) {
+    Some(Datum::Bytea(v)) => Ok(v),
+    Some(Datum::Null) | None => Err(absent_col(col)),
+    Some(other) => Err(wrong_col(col, "bytea", other)),
+  }
+}
+
+/// Reads a nullable `bytea` column; an absent column counts as `NULL`.
+#[inline]
+pub fn get_opt_bytes<'a>(row: &DecodedRow<'a>, col: ColId) -> RelResult<Option<&'a [u8]>> {
+  match row.get(col) {
+    None | Some(Datum::Null) => Ok(None),
+    Some(Datum::Bytea(v)) => Ok(Some(v)),
+    Some(other) => Err(wrong_col(col, "bytea", other)),
+  }
 }
 
 /// Appends one tagged [`Datum`] into `out`.

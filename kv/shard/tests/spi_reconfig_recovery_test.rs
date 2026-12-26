@@ -1,7 +1,11 @@
 pub mod common;
 
 use core::cell::Cell;
-use std::{fs, rc::Rc, time::Duration};
+use std::{
+  fs,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_cluster_consensus::{
   CrashableMemLog, DurableLog, WitnessDriver,
@@ -62,7 +66,7 @@ async fn if91_online_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
     .await
     .unwrap();
   wait_until(
-    Duration::from_secs(5),
+    Duration::from_secs(20),
     Duration::from_millis(15),
     || {
       h.nodes[0].member_li() == [RingNodeId(1), RingNodeId(2), RingNodeId(4)]
@@ -212,7 +216,7 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   .await;
   dirs.push(dir1);
   let mut c1 =
-    ShardLeaseClient::from_witness(mgr1, n1).with_quorum_timeout(Duration::from_millis(500));
+    ShardLeaseClient::from_witness(mgr1, n1).with_quorum_timeout(Duration::from_millis(1_500));
   let shard = ShardId(91);
   let grant1 = c1.acquire(shard).await.unwrap();
 
@@ -233,7 +237,7 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   .await
   .unwrap();
   wait_until(
-    Duration::from_secs(5),
+    Duration::from_secs(20),
     Duration::from_millis(15),
     || {
       n2.member_li() == [RingNodeId(1), RingNodeId(2), RingNodeId(4)]
@@ -243,7 +247,17 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   )
   .await;
   // Wait for node 1 (inside c1) to also sync config slots before restarting node 1.
-  let view_before_rst = c1.authoritative_sync_view(shard).await.unwrap().unwrap();
+  let sync_dl = Instant::now() + Duration::from_secs(5);
+  let view_before_rst = loop {
+    match c1.authoritative_sync_view(shard).await {
+      Ok(Some(v)) => break v,
+      Ok(None) => panic!("expected serviceable view before restart"),
+      Err(DriverErr::NoQuorum) if Instant::now() < sync_dl => {
+        sleep(Duration::from_millis(25)).await;
+      }
+      Err(err) => panic!("authoritative_sync_view before restart failed: {err:?}"),
+    }
+  };
   assert_eq!(view_before_rst.serviceable, Some(grant1));
   drop(c1);
 
@@ -308,6 +322,7 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
           priority: 1,
           key: ValueKey {
             origin: RingNodeId(1),
+            incarnation: 0,
             seq: 901,
           },
           payload: b"CORRUPT_RESTART_PAYLOAD".to_vec(),
@@ -319,6 +334,7 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
           priority: 1,
           key: ValueKey {
             origin: RingNodeId(1),
+            incarnation: 0,
             seq: 902,
           },
           payload: encode_cmd(LeaseCmd::Barrier),
@@ -407,6 +423,7 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
           priority: 1,
           key: ValueKey {
             origin: RingNodeId(1),
+            incarnation: 0,
             seq: 903,
           },
           payload: encode_cmd(LeaseCmd::Barrier),

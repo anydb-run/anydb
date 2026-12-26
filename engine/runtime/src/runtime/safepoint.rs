@@ -7,9 +7,9 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::Tso;
+use anydb_base::{TimeoutBudget, Tso};
 use anydb_cdc::SafePointRegistration as CdcSafePoint;
-use anydb_ddl::{SafePointPlane, SafePointSet};
+use anydb_ddl::{GcBound, SafePointPlane, SafePointSet};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::KeyspaceSlot;
 
@@ -113,6 +113,49 @@ impl SafePointRegistration {
     )?;
     Ok(floor.map_or(Tso::ZERO, Tso::new))
   }
+
+  /// Persists or renews this barrier in durable KV storage (`SYS_GC_LEASE`) and local state.
+  ///
+  /// # Errors
+  ///
+  /// Rejects non-positive TTL, zero safe points, or barriers behind local or durable floors.
+  pub async fn update_kv<B: KvStore>(
+    &self,
+    backend: &B,
+    safe_point: Tso,
+    ttl_s: i64,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    let installed = self
+      .safe_point
+      .set_kv_barrier(
+        backend,
+        (self.inner.keyspace_id(), self.inner.service_id()),
+        safe_point.get(),
+        ttl_s,
+        budget,
+      )
+      .await?;
+    Ok(Tso::new(installed))
+  }
+
+  /// Removes this barrier from durable KV storage (`SYS_GC_LEASE`) and returns the merged floor.
+  ///
+  /// # Errors
+  ///
+  /// Forwards KV deletion or validation errors.
+  pub async fn unregister_kv<B: KvStore>(&self, backend: &B, budget: TimeoutBudget) -> Result<Tso> {
+    let floor = self
+      .safe_point
+      .delete_kv_barrier(
+        backend,
+        self.inner.keyspace_id(),
+        self.inner.service_id(),
+        budget,
+      )
+      .await?;
+    Ok(floor.map_or(Tso::ZERO, Tso::new))
+  }
 }
 
 impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
@@ -143,5 +186,90 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     };
     registration.update(safe_point, ttl_sec)?;
     Ok(registration)
+  }
+
+  /// Registers and durably persists one keyspace GC barrier in `SYS_GC_LEASE`.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot, invalid lease, or durable floor rejection.
+  pub async fn register_kv_safe_point(
+    &self,
+    slot: KeyspaceSlot,
+    (slot_id, node_nonce): (u64, u64),
+    safe_point: Tso,
+    ttl_sec: i64,
+    budget: TimeoutBudget,
+  ) -> Result<SafePointRegistration> {
+    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
+    let registration = SafePointRegistration {
+      inner: CdcSafePoint::new(keyspace, slot, slot_id, node_nonce),
+      safe_point: Rc::clone(&self.safe_point),
+    };
+    registration
+      .update_kv(backend, safe_point, ttl_sec, budget)
+      .await?;
+    Ok(registration)
+  }
+
+  /// Persists or renews an explicit keyspace-namespaced GC barrier in `SYS_GC_LEASE`.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot, validation failure, or durable floor rejection.
+  pub async fn set_kv_barrier(
+    &self,
+    slot: KeyspaceSlot,
+    service_id: &str,
+    safe_point: Tso,
+    ttl_sec: i64,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
+    let installed = self
+      .safe_point
+      .set_kv_barrier(
+        backend,
+        (keyspace.id().get(), service_id),
+        safe_point.get(),
+        ttl_sec,
+        budget,
+      )
+      .await?;
+    Ok(Tso::new(installed))
+  }
+
+  /// Removes an explicit GC barrier from `SYS_GC_LEASE` and returns the remaining floor.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot, validation failure, or backend deletion error.
+  pub async fn delete_kv_barrier(
+    &self,
+    slot: KeyspaceSlot,
+    service_id: &str,
+    budget: TimeoutBudget,
+  ) -> Result<Option<Tso>> {
+    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
+    let floor = self
+      .safe_point
+      .delete_kv_barrier(backend, keyspace.id().get(), service_id, budget)
+      .await?;
+    Ok(floor.map(Tso::new))
+  }
+
+  /// Loads the durable `(txn_safe_point, gc_safe_point)` watermark merged with local state.
+  ///
+  /// # Errors
+  ///
+  /// Returns an unresolved slot or backend read/decode error.
+  pub async fn kv_gc_bound(&self, slot: KeyspaceSlot, budget: TimeoutBudget) -> Result<GcBound> {
+    let (backend, keyspace) = self.slot_store_and_codec(slot)?;
+    Ok(
+      self
+        .safe_point
+        .kv_gc_bound(backend, keyspace.id().get(), budget)
+        .await?,
+    )
   }
 }

@@ -1,6 +1,7 @@
 //! Transactional mail path event staging helpers.
 
-use anydb_mail_core::{ObjBlobRef, RelTxnRawWriter};
+pub use anydb_mail_core::MailEventPayload;
+use anydb_mail_core::RelTxnRawWriter;
 use anydb_spi_kv::KvStore;
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{EventInput, TriggerCtx};
@@ -29,29 +30,6 @@ pub const fn encode_arc_status(status: ArcChainStatus, arc_temp_err: bool) -> u8
     ArcChainStatus::Pass => ARC_STATUS_PASS,
     ArcChainStatus::Fail => ARC_STATUS_FAIL,
   }
-}
-
-/// Compact binary event payload attached to mail path triggers.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct MailEventPayload {
-  /// Message identifier when one was stored.
-  pub message_id: u64,
-  /// Outbox identifier when one was queued.
-  pub outbox_id: u64,
-  /// Account identifier when known.
-  pub account_id: u64,
-  /// Raw message blob locator.
-  pub raw_blob_ref: ObjBlobRef,
-  /// Message byte size.
-  pub total_size_byte: u64,
-  /// Causal trace identifier.
-  pub trace_id: u64,
-  /// Causal hop depth.
-  pub hop_depth: u8,
-  /// Inbound SPF/DKIM/DMARC/ARC pass bitmask (`ML21`).
-  pub auth_result_mask: u16,
-  /// Encoded RFC 8617 ARC validation status (`ARC_STATUS_*`, `ML21`).
-  pub arc_status: u8,
 }
 
 /// Parameters for staging one mail path event.
@@ -104,7 +82,7 @@ pub fn stage_mail_event_in_txn<E: EventEmitSpi, S: KvStore>(
     engine_id: EngineId::MAIL,
     source_path: stage.path.clone(),
     event_kind: stage.kind.to_owned(),
-    payload: icode::encode(stage.payload),
+    payload: stage.payload.encode(),
   };
   let req = EventStageReq {
     origin_tenant_id: stage.tenant_id,

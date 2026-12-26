@@ -6,7 +6,7 @@ use core::{
 };
 
 use anydb_obj_ec::{EcCodec, EcProfile};
-use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, StreamClass};
+use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjKey, StreamClass};
 use anydb_spi_type::{Epoch, PoolId, SetId};
 
 use crate::{
@@ -130,6 +130,8 @@ pub struct ClusterCfg {
   pub read_timeout: Duration,
   /// Optional delay before launching hedged parity reads (`None` uses `health.slow_threshold`).
   pub hedge_delay: Option<Duration>,
+  /// Grace window keeping deleted/overwritten EC shards until in-flight readers drain.
+  pub gc_grace: Duration,
 }
 
 impl Default for ClusterCfg {
@@ -140,6 +142,7 @@ impl Default for ClusterCfg {
       health: HealthCfg::default(),
       read_timeout: Duration::from_secs(2),
       hedge_delay: None,
+      gc_grace: Duration::from_secs(30),
     }
   }
 }
@@ -489,6 +492,34 @@ impl PoolStorageStats {
       self.dedup_logical_bytes as f64 / self.dedup_unique_bytes as f64
     }
   }
+}
+
+/// Chunk-level shard layout resolved for background EC healing (`SY1_43`).
+#[derive(Debug, Clone)]
+pub struct EcChunkHealSpec {
+  /// Zero-based logical chunk index.
+  pub chunk_idx: usize,
+  /// Post-compression stored length passed to `EcCodec::reconstruct_shards`.
+  pub stored_len: usize,
+  /// Ordered shard keys aligned 1-to-1 with [`EcObjHealPlan::drive_li`].
+  pub shard_key_li: Vec<ObjKey>,
+}
+
+/// Resolved erasure-set heal plan for one live non-inline object (`SY1_43`).
+#[derive(Debug, Clone)]
+pub struct EcObjHealPlan<B> {
+  /// Committed catalog version of the object.
+  pub version: u64,
+  /// Erasure profile governing all chunks of the object.
+  pub profile: EcProfile,
+  /// Ordered erasure-set drives (length equals `profile.total_cnt()`).
+  pub drive_li: Vec<B>,
+  /// `true` when every drive in the erasure set is configured online.
+  pub all_online: bool,
+  /// `true` when every drive is online and not circuit-broken.
+  pub all_healthy: bool,
+  /// Ordered chunk specifications to scrub or repair.
+  pub chunks: Vec<EcChunkHealSpec>,
 }
 
 pub(crate) fn entry_storage_metrics(

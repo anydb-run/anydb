@@ -9,7 +9,8 @@ use anydb_spi_kv::{CdcCursor, CommitRes};
 use anydb_spi_rel::{
   CdcBuf, Handle, IdRange, KeyBuilder, PutMode, RelErr, RelKey, RelResult, RelRow, RelScan, RelTxn,
   RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes, RowOp, RowRange, SchemaFence, ShardKey,
-  decode_static_row_with, static_get, static_put,
+  decode_row_ref_with, decode_static_row_with, get_bool, get_bytes, get_opt_bytes, get_str, get_u8,
+  get_u16, get_u32, get_u64, static_get, static_put,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, DecodedRow, IndexId, RowScratch, SchemaId, SchemaVer,
@@ -404,4 +405,80 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
     assert_eq!(decoded, fixed);
     assert_eq!(scratch.capacity(), cap_after_warmup);
   }
+}
+
+#[test]
+fn ex2_04_row_ref_reader_separates_absent_null_and_type_drift() {
+  let mut raw = Vec::new();
+  {
+    let mut b = RowBuilder::new(&mut raw);
+    b.start_row(8);
+    b.push_col(ColId::new(1), Datum::Uint8(7)).expect("u64 col");
+    b.push_col(ColId::new(2), Datum::Null).expect("null col");
+    b.push_col(ColId::new(3), Datum::Text("edge1"))
+      .expect("text col");
+    b.push_col(ColId::new(4), Datum::Bytea(&[1, 2, 3, 4]))
+      .expect("bytea col");
+    b.push_col(ColId::new(5), Datum::Uint2(300))
+      .expect("u16 col");
+    b.push_col(ColId::new(6), Datum::Uint4(70_000))
+      .expect("u32 col");
+    b.push_col(ColId::new(7), Datum::Bool(true))
+      .expect("bool col");
+    b.push_col(ColId::new(8), Datum::Uint1(9)).expect("u8 col");
+  }
+  let mut scratch = RowScratch::new();
+  let decoded = decode_row_ref_with(&raw, &mut scratch, |row| {
+    Ok((
+      get_u64(row, ColId::new(1))?,
+      get_u16(row, ColId::new(5))?,
+      get_u32(row, ColId::new(6))?,
+      get_bool(row, ColId::new(7))?,
+      get_u8(row, ColId::new(8))?,
+      get_str(row, ColId::new(3))?,
+      get_bytes(row, ColId::new(4))?,
+      get_opt_bytes(row, ColId::new(2))?,
+    ))
+  })
+  .expect("decode row");
+  assert_eq!(
+    decoded,
+    (7, 300, 70_000, true, 9, "edge1", &[1, 2, 3, 4][..], None)
+  );
+
+  // NULL and an absent column report the missing column, never NotFound.
+  let null = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(2)))
+    .expect_err("null in required column");
+  assert_eq!(null, RelErr::Type(Box::new(TypeErr::ColumnNotFound(2))));
+  let absent = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(9)))
+    .expect_err("absent column");
+  assert_eq!(absent, RelErr::Type(Box::new(TypeErr::ColumnNotFound(9))));
+
+  // A wrong datum is a type mismatch naming both types.
+  let drift = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(3)))
+    .expect_err("text stored in u64 slot");
+  let RelErr::TypeMismatch(reason) = &drift else {
+    panic!("expected type mismatch, got {drift:?}");
+  };
+  assert_eq!(reason.as_ref(), "column 3 holds text, expected u64");
+
+  // A tampered payload fails before the projection runs and leaves the scratch reusable.
+  let mut tampered = raw.clone();
+  tampered.push(0);
+  let touched = Cell::new(false);
+  let trailing = decode_row_ref_with(&tampered, &mut scratch, |row| {
+    touched.set(true);
+    get_u64(row, ColId::new(1))
+  })
+  .expect_err("trailing byte must fail the decode");
+  assert!(matches!(trailing, RelErr::TypeMismatch(_)));
+  assert!(!touched.get());
+  let garbage = decode_row_ref_with(b"SROW", &mut scratch, |row| get_u64(row, ColId::new(1)))
+    .expect_err("header-only payload must fail the decode");
+  assert!(matches!(garbage, RelErr::TypeMismatch(_)));
+  assert_eq!(
+    decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(1)))
+      .expect("scratch survives a failed decode"),
+    7
+  );
 }

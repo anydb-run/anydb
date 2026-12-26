@@ -3,6 +3,7 @@
 
 use std::{cell::RefCell, error, rc::Rc};
 
+use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_rel::conformance;
 use anydb_spi_kv::{
@@ -10,9 +11,9 @@ use anydb_spi_kv::{
   LockWaitPolicy, ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_rel::{
-  ColumnMeta, Handle, HandleLayout, IndexMeta, KeyBuilder, PutMode, RelAutoId, RelErr, RelIndex,
-  RelKey, RelResult, RelRow, RelScan, RelTable, RelTxn, RowBatch, RowBuilder, RowBytes, RowRange,
-  ShardKey, TableKind, TableMeta, static_get, static_put,
+  ColumnMeta, Handle, HandleLayout, IndexMeta, KeyBuilder, PutMode, RelAutoId, RelCatalog, RelErr,
+  RelIndex, RelKey, RelResult, RelRow, RelScan, RelTable, RelTxn, RowBatch, RowBuilder, RowBytes,
+  RowRange, ShardKey, TableKind, TableMeta, static_get, static_put,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, DeadlineMs, DecodedRow, Epoch, IndexId, OrgId, OwnedDatum, SchemaId,
@@ -660,7 +661,11 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
     btxn.rollback().await?;
 
     // IF28: real allocator i64::MAX + 1 exhausted leaves watermark unchanged.
-    engine.set_autoid_cap(TBL_ID, ColId::new(1), i64::MAX, i64::MAX);
+    let autoid_kv_key = autoid_key(1, DB_ID.get(), AUTOID_KIND_COLUMN, TBL_ID.get(), 1);
+    let autoid_fence = kv.shard_fence(&autoid_kv_key)?;
+    let mut seed_kv = kv.begin(None).await?;
+    seed_kv.put(autoid_kv_key, i64::MAX.to_be_bytes().to_vec())?;
+    seed_kv.commit(&[autoid_fence], None).await?;
     let mut atxn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TBL_ID)
       .await?;
@@ -675,6 +680,122 @@ fn if68_if71_if28_single_pk_read_corrupt_rejection_and_autoid() -> TestResult {
       Err(RelErr::AutoIdExhausted)
     );
     atxn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn sy1_13_bounded_lookup_catalog_indexes_and_durable_autoid() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let kv = MemKvStore::new();
+    let engine = KvRelEngine::new(kv.clone());
+    let mut meta_a = test_table_meta();
+    engine.register_table(meta_a.clone());
+
+    // Re-registering the same table_id with a new name and db updates lookup indexes cleanly.
+    meta_a.name = "acct_renamed".into();
+    let db_2 = DatabaseId::new(20);
+    meta_a.db_id = db_2;
+    engine.register_table(meta_a);
+    assert!(
+      RelCatalog::lookup(&engine, DB_ID, "public", "acct")
+        .await?
+        .is_none()
+    );
+    assert!(engine.list_table(DB_ID).await?.is_empty());
+    let found = RelCatalog::lookup(&engine, db_2, "public", "acct_renamed")
+      .await?
+      .ok_or("renamed table must be indexed under new db")?;
+    assert_eq!(found.table_id, TBL_ID);
+    assert_eq!(engine.list_table(db_2).await?.len(), 1);
+
+    // Bounded shard lookup caps handle materialization and reports `has_more`.
+    let shard = ShardKey::from_u64(1);
+    let mut w = engine
+      .begin(TenantId::ROOT, db_2, SCHEMA_ID, TBL_ID)
+      .await?;
+    for id in 1..=4_i64 {
+      let row = encode_spi_row(&[
+        (ColId::new(1), OwnedDatum::Int8(1)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("e{id}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("shared-tag".into())),
+      ])?;
+      w.put(
+        TBL_ID,
+        &shard,
+        RowBytes::new(Handle::from_i64(id).as_slice(), &row),
+        PutMode::Insert,
+      )
+      .await?;
+    }
+    w.commit().await?;
+
+    let r = engine
+      .begin(TenantId::ROOT, db_2, SCHEMA_ID, TBL_ID)
+      .await?;
+    let (zero_hits, zero_more) = engine
+      .lookup_in_shard_bounded(
+        &r,
+        (TBL_ID, IDX_TAG),
+        &shard,
+        &[Datum::Text("shared-tag")],
+        0,
+      )
+      .await?;
+    assert!(zero_hits.is_empty());
+    assert!(zero_more);
+
+    let (page_hits, page_more) = engine
+      .lookup_in_shard_bounded(
+        &r,
+        (TBL_ID, IDX_TAG),
+        &shard,
+        &[Datum::Text("shared-tag")],
+        2,
+      )
+      .await?;
+    assert_eq!(page_hits.len(), 2);
+    assert!(page_more);
+
+    let (all_hits, all_more) = engine
+      .lookup_in_shard_bounded(
+        &r,
+        (TBL_ID, IDX_TAG),
+        &shard,
+        &[Datum::Text("shared-tag")],
+        4,
+      )
+      .await?;
+    assert_eq!(all_hits.len(), 4);
+    assert!(!all_more);
+    r.rollback().await?;
+
+    // AutoID watermarks persist durably in KV across fresh KvRelEngine instances.
+    let mut txn1 = engine
+      .begin(TenantId::ROOT, db_2, SCHEMA_ID, TBL_ID)
+      .await?;
+    let r1 = engine
+      .fetch_range(&mut txn1, TBL_ID, ColId::new(1), 5)
+      .await?;
+    assert_eq!((r1.start(), r1.end()), (1, 6));
+    txn1.rollback().await?;
+
+    let restarted = KvRelEngine::new(kv);
+    let mut restart_meta = test_table_meta();
+    restart_meta.db_id = db_2;
+    restarted.register_table(restart_meta);
+    let mut txn2 = restarted
+      .begin(TenantId::ROOT, db_2, SCHEMA_ID, TBL_ID)
+      .await?;
+    let r2 = restarted
+      .fetch_range(&mut txn2, TBL_ID, ColId::new(1), 4)
+      .await?;
+    assert_eq!((r2.start(), r2.end()), (6, 10));
+    txn2.rollback().await?;
     Ok(())
   })
 }

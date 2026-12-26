@@ -7,7 +7,7 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use super::expr::{extract_int_const, unwrap_array_subquery_slot, visit_node_exprs};
 use crate::{
   ir::{ExprTy, PlanId, PlanIr, PlanNode, Slot, SubqueryKind, SubqueryRef},
-  opt::splitter::visit_expr,
+  opt::expr_util::visit_expr,
 };
 
 pub(super) struct UsageCounts {

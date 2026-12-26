@@ -1,6 +1,6 @@
 //! Declarative path-based trigger subscription rules and matcher.
 
-use anydb_spi_tenant::{AncestorPath, EventScope};
+use anydb_spi_tenant::{AncestorPath, EventScope, match_event_pattern};
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::FnPath;
 
@@ -15,7 +15,10 @@ pub struct TriggerRule {
   pub tenant_id: u64,
   /// Visibility scope (`SelfOnly` or control-plane `Subtree`).
   pub scope: EventScope,
-  /// Event pattern such as `pg/ops/cert/cert#insert` or `obj/certs/prod/*#put`.
+  /// Event pattern in the shared `<path>[#<event>]` form, such as
+  /// `pg/ops/cert/cert#insert`, `obj/certs/prod/*#put`, or `sys/*` (no
+  /// `#<event>` suffix, so every event kind matches). See
+  /// [`match_event_pattern`] for the authoritative syntax.
   pub source_pattern: Box<str>,
   /// Target worker function path invoked asynchronously after commit.
   pub target_path: FnPath,
@@ -28,16 +31,27 @@ pub struct TriggerRule {
 }
 
 impl TriggerRule {
-  /// Validates rule syntax (`<path>#<event>`) and scope constraints.
+  /// Validates the shared pattern syntax (`<path>[#<event>]`) and scope constraints.
   pub fn validate(&self) -> TriggerResult<()> {
-    let Some((path, kind)) = self.source_pattern.split_once('#') else {
-      return Err(TriggerErr::InvalidRule(
-        format!("missing `#event` suffix in `{}`", self.source_pattern).into(),
-      ));
+    let path = match self.source_pattern.split_once('#') {
+      Some((path, kind)) => {
+        if path.is_empty() || kind.is_empty() {
+          return Err(TriggerErr::InvalidRule(
+            format!("empty path or event in `{}`", self.source_pattern).into(),
+          ));
+        }
+        path
+      }
+      None if self.source_pattern.is_empty() => {
+        return Err(TriggerErr::InvalidRule(Box::from(
+          "source pattern cannot be empty",
+        )));
+      }
+      None => self.source_pattern.as_ref(),
     };
-    if path.is_empty() || kind.is_empty() {
+    if path.split('/').any(str::is_empty) {
       return Err(TriggerErr::InvalidRule(
-        format!("empty path or event in `{}`", self.source_pattern).into(),
+        format!("empty path segment in `{}`", self.source_pattern).into(),
       ));
     }
     if self.scope == EventScope::Subtree && !path.starts_with("sys/") {
@@ -69,7 +83,7 @@ impl TriggerRule {
     if self.tenant_id != tenant_id || self.scope != EventScope::SelfOnly {
       return false;
     }
-    self.pattern_matches(source_path, event_kind)
+    match_event_pattern(&self.source_pattern, source_path, event_kind)
   }
 
   /// Returns `true` when an event originating at `path` matches this rule under `AncestorPath`.
@@ -86,21 +100,7 @@ impl TriggerRule {
     if !path.allows_event_scope(self.scope, owner, is_sys) {
       return false;
     }
-    self.pattern_matches(source_path, event_kind)
-  }
-
-  fn pattern_matches(&self, source_path: &str, event_kind: &str) -> bool {
-    let Some((pat_path, pat_kind)) = self.source_pattern.split_once('#') else {
-      return false;
-    };
-    if pat_kind != "*" && !pat_kind.eq_ignore_ascii_case(event_kind) {
-      return false;
-    }
-    if let Some(prefix) = pat_path.strip_suffix('*') {
-      source_path.starts_with(prefix)
-    } else {
-      source_path == pat_path
-    }
+    match_event_pattern(&self.source_pattern, source_path, event_kind)
   }
 }
 

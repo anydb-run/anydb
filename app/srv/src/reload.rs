@@ -36,6 +36,7 @@ use hio_exec::{Deadline, sleep, timeout_at};
 use hio_trait::SignalDriver;
 use log::warn;
 use sd_reload::{DrainGate, Error as ReloadErr, GracefulReload, PlatformReload, Signal, platform};
+pub use sd_reload::{resolve_reexec_bin_from, strip_deleted_suffix, usable_bin_path};
 
 use crate::{
   error::{Error, Result as SrvResult},
@@ -154,53 +155,6 @@ impl Drop for UnpinnedReexecGuard {
       let _ = handle.join();
     }
   }
-}
-
-/// Strips Linux's ` (deleted)` suffix from an overwritten executable path.
-#[must_use]
-pub fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
-  #[cfg(unix)]
-  {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-    path
-      .as_os_str()
-      .as_bytes()
-      .strip_suffix(b" (deleted)")
-      .map(|trimmed| PathBuf::from(OsString::from_vec(trimmed.to_vec())))
-  }
-  #[cfg(not(unix))]
-  {
-    path
-      .to_str()
-      .and_then(|s| s.strip_suffix(" (deleted)"))
-      .map(PathBuf::from)
-  }
-}
-
-/// Validates an executable path, stripping trailing ` (deleted)` when replaced in place.
-#[must_use]
-pub fn usable_bin_path(path: PathBuf) -> Option<PathBuf> {
-  if path.is_file() {
-    Some(path)
-  } else {
-    strip_deleted_suffix(&path).filter(|candidate| candidate.is_file())
-  }
-}
-
-/// Resolves target `reexec` executable (`cli_bin_path` -> `argv0` -> `current_exe` -> `fallback`).
-#[must_use]
-pub fn resolve_reexec_bin_from(
-  cli_bin_path: Option<PathBuf>,
-  argv0: Option<PathBuf>,
-  current_exe: Option<PathBuf>,
-  fallback: &Path,
-) -> PathBuf {
-  cli_bin_path
-    .and_then(usable_bin_path)
-    .or_else(|| argv0.and_then(usable_bin_path))
-    .or_else(|| current_exe.and_then(usable_bin_path))
-    .unwrap_or_else(|| fallback.to_path_buf())
 }
 
 /// Binary location, original argv, and drain grace window used during reload.
@@ -509,12 +463,7 @@ pub fn drain_bus(worker_cnt: usize) -> (Vec<DrainTx>, Vec<DrainRx>) {
 pub type CoreStatLi = Rc<RefCell<Vec<ServerStat>>>;
 
 fn sum_stat_active(stat_li: &CoreStatLi) -> usize {
-  stat_li
-    .borrow()
-    .iter()
-    .map(ServerStat::active)
-    .sum::<u64>()
-    .try_into()
+  usize::try_from(stat_li.borrow().iter().map(ServerStat::active).sum::<u64>())
     .unwrap_or(usize::MAX)
 }
 
@@ -772,7 +721,10 @@ pub fn arm_reload_watcher(
           async move {
             match client {
               Some(c) => c.reexec(path, args).await,
-              None => direct.unwrap_or(Err(ReloadErr::UnsupportedPlatform)),
+              None => match direct {
+                Some(res) => res,
+                None => Err(ReloadErr::UnsupportedPlatform),
+              },
             }
           }
         })

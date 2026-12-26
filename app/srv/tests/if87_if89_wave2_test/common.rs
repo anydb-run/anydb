@@ -178,6 +178,7 @@ impl ConsensusDriver for LocalConsensusDriver {
     self.3 += 1;
     let key = ValueKey {
       origin: self.0,
+      incarnation: 1,
       seq,
     };
     self.1.push(ConsensusEvent::Commit(CommittedEntry {

@@ -1,4 +1,4 @@
-//! `VectorFloat32` distance built-ins.
+//! `VectorFloat32` distance built-ins backed by `vec_dist` SIMD kernels with pgvector semantics.
 
 use anydb_base::Datum;
 use anydb_tuple::VectorFloat32Ref;

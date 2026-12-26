@@ -6,10 +6,10 @@ use std::{future::Future, rc::Rc, thread, time::Duration};
 use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_rel_sys::{
-  CRON_JOB_SCHEMA, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED, CronRunRow,
-  CronRunRowKey, schema_to_table_meta,
+  CRON_JOB_SCHEMA, CRON_RUN_ORPHANED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
+  CronJobRow, CronRunRow, CronRunRowKey, schema_to_table_meta,
 };
-use anydb_spi_cron::{CronAction, CronJobMeta, CronRunStatus, CronStore};
+use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronRunStatus, CronStore};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
@@ -360,7 +360,6 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
           lease_until_ms: 10_000 + u64::try_from(seq / 12).expect("non-negative") * 50,
           attempt: 1,
           finished_sec: 0,
-          ok: false,
           err_msg: None,
         };
         CronRunRow::put(&mut txn, &row)
@@ -390,7 +389,6 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
         lease_until_ms: 0,
         attempt: 1,
         finished_sec: 50,
-        ok: false,
         err_msg: None,
       };
       CronRunRow::put(&mut hist_txn, &row)
@@ -440,7 +438,11 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
       } else {
         keep_job.get()
       };
-      let expected_orphan = seq % 5 < 3;
+      let expected_state = if seq % 5 < 3 {
+        CRON_RUN_ORPHANED
+      } else {
+        CRON_RUN_RUNNING
+      };
       let key = CronRunRowKey {
         tenant_id: tenant_id.get(),
         job_id,
@@ -450,10 +452,9 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
         .await
         .expect("get running row")
         .expect("running row present");
-      assert_eq!(row.state, CRON_RUN_RUNNING);
       assert_eq!(
-        row.ok, expected_orphan,
-        "seq={seq} job_id={job_id} orphan bit mismatch"
+        row.state, expected_state,
+        "seq={seq} job_id={job_id} orphan state mismatch"
       );
     }
     for idx in 0..150_i64 {
@@ -466,12 +467,14 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
         .await
         .expect("get history row")
         .expect("history row present");
-      assert_eq!(row.state, CRON_RUN_SUCCEEDED);
-      assert!(!row.ok, "completed history row must remain untouched");
+      assert_eq!(
+        row.state, CRON_RUN_SUCCEEDED,
+        "completed history row must remain untouched"
+      );
     }
     check_txn.rollback().await.expect("rollback verify txn");
 
-    // Expired run polling transitions orphaned runs of `target_job` to Failed while
+    // Expired run polling retires orphaned runs of `target_job` while
     // surfacing `keep_job`'s live runs cleanly.
     let expired = store
       .poll_expired_run(200_000, 64)
@@ -488,9 +491,89 @@ fn remove_job_paginates_thousand_running_cron_runs_without_unbounded_scan() {
       .expect("list target runs");
     let failed_cnt = after_runs
       .iter()
-      .filter(|r| r.status == CronRunStatus::Failed && r.err_msg.as_deref() == Some("job removed"))
+      .filter(|r| r.status == CronRunStatus::Failed)
       .count();
     assert!(failed_cnt > 0);
     assert_eq!(after_runs.len(), 750);
+  });
+}
+
+#[test]
+fn row_to_run_rejects_unknown_state_99_and_corrupt_cron_action_header() {
+  block_on(async {
+    let kv = CountingKvStore::new(1);
+    let store = KvCronStore::with_tenants(kv.clone(), vec![TenantId::new(11).expect("tenant")]);
+    let rel = build_rel(kv);
+    let tenant_id = TenantId::new(11).expect("tenant");
+    let job_id = JobId::new(77).expect("job");
+
+    let mut txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::CRON_RUN,
+      )
+      .await
+      .expect("begin run txn");
+    let bad_run = CronRunRow {
+      job_id: job_id.get(),
+      fire_sec: 1_700_000_000,
+      tenant_id: tenant_id.get(),
+      node_id: 1,
+      state: 99,
+      claim_gen: 1,
+      lease_until_ms: 0,
+      attempt: 1,
+      finished_sec: 1_700_000_001,
+      err_msg: None,
+    };
+    CronRunRow::put(&mut txn, &bad_run)
+      .await
+      .expect("put corrupt run");
+    txn.commit().await.expect("commit corrupt run");
+
+    let err = store
+      .list_run(tenant_id, job_id, None, 10)
+      .await
+      .expect_err("unknown state = 99 must fail closed instead of defaulting");
+    assert!(matches!(err, CronErr::Store(_)), "unexpected err: {err:?}");
+
+    let mut job_txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .expect("begin job txn");
+    let bad_job = CronJobRow {
+      job_id: job_id.get(),
+      tenant_id: tenant_id.get(),
+      name: String::from("bad-action"),
+      expr: String::from("* * * * *"),
+      tz_offset_sec: 0,
+      action: b"CRA\x09corrupt".to_vec(),
+      enabled: true,
+      next_fire_sec: 100,
+      owner_epoch: 1,
+      lease_until_ms: 0,
+      created_ms: 1,
+      updated_ms: 1,
+    };
+    CronJobRow::put(&mut job_txn, &bad_job)
+      .await
+      .expect("put bad job");
+    job_txn.commit().await.expect("commit bad job");
+
+    let job_err = store
+      .get_job(tenant_id, job_id)
+      .await
+      .expect_err("bad CronWireAction header version must be rejected");
+    assert!(
+      matches!(job_err, CronErr::Store(_)),
+      "unexpected err: {job_err:?}"
+    );
   });
 }

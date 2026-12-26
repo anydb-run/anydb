@@ -9,20 +9,18 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{
-  ColId, OwnedDatum, SchemaId, SqlArray, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
-};
+use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, BoundScalar, DataRow, DeltaExec, Error, ExecContext, FilterExec,
-  FrameBound, FrameSpec, LeafBuilder, PartialAggLayout, PartialStateCol, PartialVar, PhysExec,
-  Predicate, ProjectExec, RecursiveCteExec, ScalarExpr, SlotValue, SortKeySpec, ValuesExec,
-  WindowExec, WindowFuncSpec, WindowSpec, compile, rollup_set_li,
+  FrameBound, FrameSpec, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec,
+  RecursiveCteExec, ScalarExpr, SlotValue, SortKeySpec, ValuesExec, WindowExec, WindowFuncSpec,
+  WindowSpec, compile, rollup_set_li,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
-  AggFunc, AggItem, AggregateNode, BoundValue, ExprTy, FrameBoundKind, PlanId, PlanIr, PlanNode,
-  PlanRef, ScanNode, Slot, SortKey, ValuesNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
+  AggFunc, ExprTy, FrameBoundKind, PlanId, PlanIr, PlanNode, PlanRef, SortKey, ValuesNode,
+  WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};

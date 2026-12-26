@@ -1,13 +1,13 @@
 //! MariaDB `MATCH(col, ...) AGAINST(expr ...)` evaluation.
 //!
-//! The operator reuses the shared `anydb_fts_core` tokenizer (`mcut` + `lexf`)
+//! The operator reuses the shared `fts_kernel` tokenizer (`mcut` + `lexf`)
 //! instead of carrying a second full-text implementation. Boolean mode maps
 //! the MariaDB `+`/`-`/`~`/`>`/`<` markers and `"phrase"`/`term*` operators onto
 //! the shared [`TsQuery`] tree; natural language mode scores the union of the
 //! normalized query tokens.
 
 use anydb_base::Datum;
-use anydb_fts_core::{
+use fts_kernel::{
   TsConfig, TsQuery, TsVector, phraseto_tsquery, plainto_tsquery, to_tsvector, ts_rank,
 };
 

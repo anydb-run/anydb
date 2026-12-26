@@ -19,6 +19,7 @@ hio.workspace = true
 hio_fs.workspace = true
 hio_sync.workspace = true
 hipstr.workspace = true
+icode.workspace = true
 ihash.workspace = true
 thiserror.workspace = true
 anydb_base.workspace = true
@@ -41,6 +42,6 @@ loser_tree.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
-anydb_fts_core.workspace = true
+fts_kernel.workspace = true
 hio = { workspace = true, features = ["mock"] }
 hio_chan = { workspace = true, features = ["rt"] }

@@ -1,7 +1,7 @@
 //! Single-threaded two-tier hybrid block cache with singleflight coalescing,
 //! watermarked async NVMe writes, TinyLFU/hint admission, and throttling.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::size_of};
 use std::{
   collections::VecDeque,
   future::Future,
@@ -26,36 +26,37 @@ mod sink;
 mod types;
 
 use sink::{SinkClock, WriteQueueState, WriteSink};
-pub use types::{
-  CacheBytes, CacheStats, HybridCfg, HybridErr, HybridLoadErr, HybridResult, RangeLoader,
-};
+pub use types::{CacheBytes, CacheStats, HybridCfg, HybridLoadErr, PutOutcome};
 
 struct MemVal<D: FsExtDriver, A: AdmissionPicker> {
   key: BlockKey,
   val: CacheBytes,
   hint: CacheHint,
-  on_evict: Option<Weak<WriteSink<D, A>>>,
-  track_evict: Option<Weak<WriteSink<D, A>>>,
+  spill_on_evict: bool,
+  sink: Option<Weak<WriteSink<D, A>>>,
 }
 
 impl<D: FsExtDriver, A: AdmissionPicker> MemVal<D, A> {
   #[inline]
   fn suppress_evict(&mut self) {
-    self.on_evict = None;
-    self.track_evict = None;
+    self.spill_on_evict = false;
+    self.sink = None;
   }
 }
 
 impl<D: FsExtDriver, A: AdmissionPicker> Drop for MemVal<D, A> {
   fn drop(&mut self) {
-    if let Some(sink_weak) = self.track_evict.take()
-      && let Some(sink) = sink_weak.upgrade()
-    {
-      sink.stats.borrow_mut().mem_evicted += 1;
+    let Some(sink_weak) = self.sink.take() else {
+      return;
+    };
+    let Some(sink) = sink_weak.upgrade() else {
+      return;
+    };
+    if sink.queue.borrow().closed {
+      return;
     }
-    if let Some(sink_weak) = self.on_evict.take()
-      && let Some(sink) = sink_weak.upgrade()
-    {
+    sink.stats.borrow_mut().mem_evicted += 1;
+    if self.spill_on_evict {
       sink.enqueue(self.key, self.val.clone(), self.hint);
     }
   }
@@ -126,29 +127,28 @@ impl Drop for FlightActiveGuard<'_> {
 
 type MemCache<D, A> = RefCell<S3Fifo<BlockKey, MemVal<D, A>>>;
 
-struct Inner<B, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
+struct Inner<D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   mem: MemCache<D, A>,
   sink: Rc<WriteSink<D, A>>,
-  loader: B,
   write_policy: WritePolicy,
   flight: SingleFlight<FlightKey>,
   flight_state: RefCell<FlightState>,
 }
 
-impl<B, D: FsExtDriver, A: AdmissionPicker> Drop for Inner<B, D, A> {
+impl<D: FsExtDriver, A: AdmissionPicker> Drop for Inner<D, A> {
   fn drop(&mut self) {
     self.sink.queue.borrow_mut().closed = true;
     self.sink.notify.notify_waiter_li();
   }
 }
 
-/// Per-core `!Send` two-tier cache over generic [`RangeLoader`] with zero-copy
-/// `Rc<[u8]>` memory hits, singleflight coalescing, and watermarked NVMe admission.
-pub struct HybridCache<B, D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
-  inner: Rc<Inner<B, D, A>>,
+/// Per-core `!Send` two-tier cache with zero-copy `Rc<[u8]>`/`AlignedBuf` memory hits,
+/// singleflight coalescing via [`HybridCache::get_or_load_with`], and watermarked NVMe admission.
+pub struct HybridCache<D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
+  inner: Rc<Inner<D, A>>,
 }
 
-impl<B, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<B, D, A> {
+impl<D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<D, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -157,7 +157,7 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<B, D, A> {
   }
 }
 
-impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
+impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
   /// Snapshot of hit, byte-hit, coalescing, admission, write-amplification, and latency counters.
   #[must_use]
   pub fn stats(&self) -> CacheStats {
@@ -189,9 +189,16 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
     self.inner.sink.drain_to_watermark().await
   }
 
-  /// Flushes all pending/in-flight writes and disk staging buffers for clean shutdown.
+  /// Flushes all pending/in-flight writes, disk staging buffers, and region handles for clean shutdown.
   pub async fn close(&self) -> DiskCacheResult<()> {
-    self.inner.sink.close().await
+    let sink_res = self.inner.sink.close().await;
+    let close_res = if sink_res.is_ok() {
+      self.disk().close_handles().await
+    } else {
+      self.disk().close_handles_only().await
+    };
+    sink_res?;
+    close_res
   }
 
   /// Records a cache access in the configured [`AdmissionPicker`].
@@ -205,11 +212,6 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
   /// Increments the `LowBypass` counter for callers managing their own loader.
   pub fn record_bypass(&self) {
     self.inner.sink.stats.borrow_mut().bypass_cnt += 1;
-  }
-
-  /// Increments `admit_reject_cnt` when a direct `put` is rejected by policy or admission.
-  pub fn record_admit_reject(&self) {
-    self.inner.sink.stats.borrow_mut().admit_reject_cnt += 1;
   }
 
   /// Number of active generation-tracked singleflight entries currently resident.
@@ -247,28 +249,43 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
     }
   }
 
-  /// Evaluates admission for a direct `put` without writing to disk.
-  pub fn admit_for_put(&self, key: BlockKey, byte_len: usize, hint: CacheHint) -> bool {
+  /// Single-entry write path unifying `BlockCache::put` and `get_or_load_with` semantics.
+  ///
+  /// Under `WriteOnEviction`, non-bypass writes record one access and enter memory `S3Fifo`
+  /// immediately without triggering eviction on replacement; `AdmissionPicker` and `Throttle`
+  /// execute once at the eviction/spill boundary (`WriteSink::enqueue`).
+  /// Under `WriteThrough`, admission and bandwidth throttling run synchronously once at entry
+  /// before queueing an admitted disk write.
+  pub fn put_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) -> PutOutcome {
+    if hint == CacheHint::LowBypass {
+      self.inner.sink.stats.borrow_mut().admit_reject_cnt += 1;
+      return PutOutcome::Reject;
+    }
     self.inner.sink.admission.record_access(key);
-    self.inner.sink.admission.admit(key, byte_len, hint)
-  }
-
-  /// Checks write-through bandwidth throttling for a direct `put`, returning retry delay in ms when throttled.
-  pub fn try_throttle_for_put(&self, byte_len: usize) -> Option<u64> {
-    if self.inner.write_policy != WritePolicy::WriteThrough {
-      return None;
-    }
-    let now_ns = self.inner.sink.now_ns();
-    if let Some(retry_ms) = self
-      .inner
-      .sink
-      .throttle
-      .try_consume_or_retry_ms(byte_len, now_ns)
-    {
-      self.inner.sink.stats.borrow_mut().write_throttled += 1;
-      return Some(retry_ms);
-    }
-    None
+    let admitted = if self.inner.write_policy == WritePolicy::WriteThrough {
+      if !self.inner.sink.admission.admit(key, val.len(), hint) {
+        self.inner.sink.stats.borrow_mut().admit_reject_cnt += 1;
+        return PutOutcome::Reject;
+      }
+      let now_ns = self.inner.sink.now_ns();
+      if let Some(retry_ms) = self
+        .inner
+        .sink
+        .throttle
+        .try_consume_or_retry_ms(val.len(), now_ns)
+      {
+        self.inner.sink.stats.borrow_mut().write_throttled += 1;
+        return PutOutcome::Throttled { retry_ms };
+      }
+      true
+    } else {
+      false
+    };
+    self.inner.flight_state.borrow_mut().bump_gen(key);
+    let raw_key = key.encode();
+    self.inner.sink.remove(&raw_key);
+    self.insert_with_policy(key, val, hint, admitted);
+    PutOutcome::Admit
   }
 
   fn get_mem_or_queued_bytes(&self, key: BlockKey, hint: CacheHint) -> Option<CacheBytes> {
@@ -306,7 +323,7 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
     None
   }
 
-  /// Looks up `key` across memory, pending write queue, and NVMe disk without invoking `RangeLoader`.
+  /// Looks up `key` across memory, pending write queue, and NVMe disk without invoking a miss loader.
   pub async fn get_cached_bytes(
     &self,
     key: BlockKey,
@@ -571,14 +588,11 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
   }
 
   fn insert_mem(&self, key: BlockKey, val: CacheBytes, hint: CacheHint, from_disk: bool) {
+    debug_assert!(size_of::<MemVal<D, A>>() <= 64);
     self.remove_mem_no_evict(key);
     let weight = val.len();
-    let on_evict = if !from_disk && self.inner.write_policy == WritePolicy::WriteOnEviction {
-      Some(Rc::downgrade(&self.inner.sink))
-    } else {
-      None
-    };
-    let track_evict = Some(Rc::downgrade(&self.inner.sink));
+    let spill_on_evict = !from_disk && self.inner.write_policy == WritePolicy::WriteOnEviction;
+    let sink = Some(Rc::downgrade(&self.inner.sink));
     let mut mem = self.inner.mem.borrow_mut();
     let inserted = mem.insert(
       key,
@@ -586,8 +600,8 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
         key,
         val,
         hint,
-        on_evict,
-        track_evict,
+        spill_on_evict,
+        sink,
       },
       weight,
     );
@@ -598,18 +612,17 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
   }
 }
 
-impl<B: RangeLoader, D: FsExtDriver> HybridCache<B, D, AlwaysAdmit> {
+impl<D: FsExtDriver> HybridCache<D, AlwaysAdmit> {
   /// Constructs a hybrid cache with default Foyer-aligned policies and static zero-vtable admission.
-  pub fn new(mem_max_byte: usize, disk: RegionCache<D>, loader: B) -> Self {
-    Self::with_cfg(HybridCfg::new(mem_max_byte), disk, loader, AlwaysAdmit)
+  pub fn new(mem_max_byte: usize, disk: RegionCache<D>) -> Self {
+    Self::with_cfg(HybridCfg::new(mem_max_byte), disk, AlwaysAdmit)
   }
 }
 
-impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B, D, A> {
+impl<D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<D, A> {
   fn build_with_cfg(
     cfg: HybridCfg,
     disk: RegionCache<D>,
-    loader: B,
     admission: A,
   ) -> (Self, Option<DiskCacheErr>) {
     let sink = Rc::new(WriteSink {
@@ -626,6 +639,7 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
         next_seq: 0,
         draining: false,
         last_err: None,
+        staged_entries: 0,
         spawn_err: None,
         closed: false,
       }),
@@ -672,7 +686,6 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
       inner: Rc::new(Inner {
         mem: RefCell::new(S3Fifo::new(cfg.mem_max_byte)),
         sink,
-        loader,
         write_policy: cfg.write_policy,
         flight: SingleFlight::new(),
         flight_state: RefCell::new(FlightState::new()),
@@ -683,13 +696,8 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
 
   /// Constructs a hybrid cache with explicit configuration, returning an error when called
   /// outside an active `hio_exec` executor context.
-  pub fn try_with_cfg(
-    cfg: HybridCfg,
-    disk: RegionCache<D>,
-    loader: B,
-    admission: A,
-  ) -> DiskCacheResult<Self> {
-    let (cache, spawn_err) = Self::build_with_cfg(cfg, disk, loader, admission);
+  pub fn try_with_cfg(cfg: HybridCfg, disk: RegionCache<D>, admission: A) -> DiskCacheResult<Self> {
+    let (cache, spawn_err) = Self::build_with_cfg(cfg, disk, admission);
     if let Some(err) = spawn_err {
       return Err(err);
     }
@@ -697,39 +705,11 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
   }
 
   /// Constructs a hybrid cache with explicit configuration and static [`AdmissionPicker`].
-  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, loader: B, admission: A) -> Self {
-    let (cache, spawn_err) = Self::build_with_cfg(cfg, disk, loader, admission);
+  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, admission: A) -> Self {
+    let (cache, spawn_err) = Self::build_with_cfg(cfg, disk, admission);
     if let Some(err) = spawn_err {
       cache.inner.sink.queue.borrow_mut().spawn_err = Some(err.to_string().into());
     }
     cache
-  }
-
-  /// Fetches an exact block with default [`CacheHint::Normal`], returning zero-copy [`CacheBytes`].
-  pub async fn fetch_block_rc(&self, obj_key: &[u8], key: BlockKey) -> HybridResult<CacheBytes> {
-    self
-      .fetch_block_rc_with(obj_key, key, CacheHint::Normal)
-      .await
-  }
-
-  /// Fetches an exact block with an explicit [`CacheHint`], returning zero-copy [`CacheBytes`].
-  pub async fn fetch_block_rc_with(
-    &self,
-    obj_key: &[u8],
-    key: BlockKey,
-    hint: CacheHint,
-  ) -> HybridResult<CacheBytes> {
-    self
-      .get_or_load_with(key, hint, || async {
-        self
-          .inner
-          .loader
-          .range_read(obj_key, key.block_off, key.block_len as usize)
-          .await
-          .map(|buf| CacheBytes::Slice(Rc::<[u8]>::from(buf)))
-          .map_err(|err| HybridLoadErr::Other(err.to_string().into()))
-      })
-      .await
-      .map_err(|err| HybridErr::Loader(err.to_string().into()))
   }
 }

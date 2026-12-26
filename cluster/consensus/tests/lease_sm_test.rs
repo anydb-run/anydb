@@ -2,26 +2,33 @@
 
 #[path = "common/lease_fixture.rs"]
 mod fixture;
+#[path = "common/noop_sink.rs"]
+mod noop_sink;
 
 use core::cell::{Cell, RefCell};
 use std::{rc::Rc, time::Duration};
 
 use anydb_cluster_consensus::{
-  CrashableMemLog,
+  CrashableMemLog, EnvelopeAck, EnvelopeMsg, SnapChunkMsg, SnapCreditMsg, SnapEndMsg,
+  SnapStreamMeta, SnapStreamReq, WireProposal, WireSummary, WireValueKey,
   lease_sm::{
     LeaseCmd, LeaseStateMachine, ShardAuthEntry, ShardLeaseState, encode_cmd,
-    host::{TAG_LEASE, TAG_TOPO, WitnessLeaseHost},
-    rpc::{LeaseRpcResp, WireLeaseErr},
+    host::{TAG_LEASE, TAG_TOPO, WireJointSnapshot, WitnessLeaseHost},
+    rpc::{
+      LeaseBeginHandoffReq, LeasePublishReq, LeaseRenewReq, LeaseRevokeReq, LeaseRpcResp,
+      LeaseVerifyReq, LeaseViewReq, WireLeaseErr, WireLeaseView,
+    },
     try_encode_snapshot,
   },
 };
 use anydb_spi_cluster::{DriverErr, Slot as SpiSlot};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId as SpiNodeId, ShardId};
-use fixture::{NoopTopoSink, new_mock_runtime, start_single_witness};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId as SpiNodeId, ShardId, TopoVer};
+use fixture::{new_mock_runtime, start_single_witness};
 use hio::time::sleep;
 use hio_net::NetCore;
 use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
+use noop_sink::NoopTopoSink;
 use quepaxa_io::Slot;
 
 #[test]
@@ -632,4 +639,147 @@ fn rl4_05_maybe_compact_rechecks_seen_topo_after_yield() {
 
     w.shutdown().await;
   });
+}
+
+#[test]
+fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
+  use icode::{Decode, Encode};
+
+  // 1. Unified SnapChunkMsg zero-copy borrowed encode == owned encode & decodes identically.
+  let raw_chunk = vec![0xA5_u8; 64];
+  let borrowed_bytes = icode::encode(&SnapChunkMsg {
+    seq: 3,
+    offset: 192,
+    data: raw_chunk.as_slice(),
+  });
+  let owned_bytes = icode::encode(&SnapChunkMsg {
+    seq: 3,
+    offset: 192,
+    data: raw_chunk.clone(),
+  });
+  assert_eq!(borrowed_bytes, owned_bytes);
+  let decoded_chunk: SnapChunkMsg = icode::decode(&borrowed_bytes).unwrap();
+  assert_eq!(
+    (decoded_chunk.seq, decoded_chunk.offset, decoded_chunk.data),
+    (3, 192, raw_chunk)
+  );
+
+  // 2. Old reads new & new reads old across WireJointSnapshot, SnapChunkMsg, codec & rpc structs.
+  #[derive(Encode, Decode)]
+  struct WireJointPrev {
+    lease_bytes: Vec<u8>,
+  }
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct WireJointNext {
+    lease_bytes: Vec<u8>,
+    topo_bytes: Vec<u8>,
+    extra_meta: Vec<u8>,
+  }
+  let cur_joint: WireJointSnapshot = icode::decode(&icode::encode(&WireJointPrev {
+    lease_bytes: vec![1, 2, 3],
+  }))
+  .unwrap();
+  assert_eq!(
+    (cur_joint.lease_bytes, cur_joint.topo_bytes),
+    (vec![1, 2, 3], Vec::new())
+  );
+
+  let next_joint_raw = icode::encode(&WireJointNext {
+    lease_bytes: vec![4, 5],
+    topo_bytes: vec![6, 7],
+    extra_meta: vec![8, 9],
+  });
+  let decoded_joint: WireJointSnapshot = icode::decode(&next_joint_raw).unwrap();
+  assert_eq!(
+    (decoded_joint.lease_bytes, decoded_joint.topo_bytes),
+    (vec![4, 5], vec![6, 7])
+  );
+
+  #[derive(Encode, Decode)]
+  struct LeasePublishPrev {
+    shard: u64,
+    owner: u64,
+  }
+  let cur_pub: LeasePublishReq =
+    icode::decode(&icode::encode(&LeasePublishPrev { shard: 9, owner: 2 })).unwrap();
+  assert_eq!(
+    (cur_pub.shard, cur_pub.owner, cur_pub.epoch, cur_pub.ttl_ms),
+    (9, 2, 0, 0)
+  );
+
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct WireValueKeyNext {
+    origin: u64,
+    incarnation: u64,
+    seq: u64,
+    trace_id: u64,
+  }
+  let dec_vk: WireValueKey = icode::decode(&icode::encode(&WireValueKeyNext {
+    origin: 1,
+    incarnation: 2,
+    seq: 3,
+    trace_id: 99,
+  }))
+  .unwrap();
+  assert_eq!(
+    dec_vk,
+    WireValueKey {
+      origin: 1,
+      incarnation: 2,
+      seq: 3
+    }
+  );
+
+  let _ = (
+    WireProposal::default(),
+    WireSummary::default(),
+    EnvelopeMsg::default(),
+    EnvelopeAck::default(),
+    SnapStreamReq::default(),
+    SnapStreamMeta::default(),
+    SnapCreditMsg::default(),
+    SnapEndMsg::default(),
+    LeaseBeginHandoffReq::default(),
+    LeaseRenewReq::default(),
+    LeaseRevokeReq::default(),
+    LeaseVerifyReq::default(),
+    LeaseViewReq::default(),
+    WireLeaseView::default(),
+  );
+
+  // 3. Exhaustive lossless WireLeaseErr <-> DriverErr roundtrip for all 13 variants.
+  let all_errs = [
+    DriverErr::Fenced,
+    DriverErr::StaleEpoch {
+      expected: Epoch(12),
+      actual: Epoch(7),
+    },
+    DriverErr::StaleVer {
+      expected: TopoVer(9),
+      actual: TopoVer(4),
+    },
+    DriverErr::NotLeader {
+      hint: Some(SpiNodeId(3)),
+    },
+    DriverErr::NotLeader { hint: None },
+    DriverErr::TornLog { offset: 4096 },
+    DriverErr::Partitioned(SpiNodeId(5)),
+    DriverErr::NoQuorum,
+    DriverErr::NotRoutable(SpiNodeId(8)),
+    DriverErr::LeaseExpired,
+    DriverErr::InvalidInput("bad shard".into()),
+    DriverErr::NotFound("missing grant".into()),
+    DriverErr::Io("disk offline".into()),
+    DriverErr::Internal("bug".into()),
+  ];
+  for err in all_errs {
+    let wire = WireLeaseErr::from(&err);
+    let wire_bytes = icode::encode(&wire);
+    let dec_wire: WireLeaseErr = icode::decode(&wire_bytes).unwrap();
+    assert_eq!(dec_wire, wire);
+    let back = DriverErr::from(dec_wire);
+    assert_eq!(back, err);
+  }
 }

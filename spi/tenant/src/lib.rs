@@ -25,7 +25,7 @@ pub use engine::{
 pub use error::{Error, Result};
 pub use event::{
   CapMask, DEFAULT_MAX_DEPTH, EventEnvelope, EventInput, EventScope, HARD_MAX_DEPTH,
-  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
+  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx, match_event_pattern,
 };
 pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
 pub use schema_id::sys_table_id;

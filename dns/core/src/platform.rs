@@ -9,7 +9,7 @@ use anydb_store::KvRelEngine;
 
 use crate::{
   error::{Error, Result},
-  model::{DNS_SCHEMA_LI, DnsAllocRow, DnsAllocRowKey},
+  model::{DNS_SCHEMA_LI, DnsAllocCategory, DnsAllocRow, DnsAllocRowKey},
 };
 
 /// Internal allocator table id.
@@ -71,10 +71,9 @@ impl<S: KvStore + Clone> DnsPlane<S> {
   }
 
   /// Allocates a monotonic id for one category inside `dns_alloc` (table 248).
-  pub async fn alloc_id(&self, category: &str) -> Result<u64> {
-    let key = DnsAllocRowKey {
-      category: category.to_owned(),
-    };
+  pub async fn alloc_id(&self, category: DnsAllocCategory) -> Result<u64> {
+    let code = category.code();
+    let key = DnsAllocRowKey { category: code };
     for attempt in 0..ALLOC_MAX_RETRY {
       let mut txn = self
         .rel
@@ -90,7 +89,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         None => 1,
       };
       let row = DnsAllocRow {
-        category: category.to_owned(),
+        category: code,
         next_id: next,
       };
       DnsAllocRow::put(&mut txn, &row).await?;

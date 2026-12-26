@@ -8,24 +8,25 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult};
-use hio::fs::{open_opt, read as hio_read, remove_file, rename, sync_dir};
+use anydb_spi_obj::{ObjErr, ObjResult};
+use hio::fs::{open_opt, read as hio_read, read_dir, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
 
 use crate::{
   catalog::{
     CATALOG_IDX_FILE, CatalogCheckpointStats, CatalogEntry, CatalogIndex, CatalogScanStats,
-    CheckpointMeta, DeltaOp, format::CatalogSlot, index::SortedSegmentWriter,
+    CheckpointMeta, DeltaOp,
+    format::{CatalogSlot, decode_frame, encode_frame},
+    index::SortedSegmentWriter,
   },
   cfg::SyncPolicy,
 };
 
 pub(crate) const CATALOG_MAN_FILE: &str = "catalog.man";
-pub(crate) const CATALOG_MAN_TMP_FILE: &str = "catalog.man.tmp";
+const CATALOG_MAN_TMP_FILE: &str = "catalog.man.tmp";
 
 const MAN_MAGIC: [u8; 4] = *b"CMAN";
 const MAN_VERSION: u16 = 2;
-const MAN_HEAD_LEN: usize = 20;
 const L0_MAX_SEGMENTS: usize = 4;
 const L1_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 const LEVEL_SIZE_RATIO: u64 = 10;
@@ -81,6 +82,15 @@ fn seg_file_name(seg_gen: u64) -> String {
 }
 
 #[inline]
+fn parse_lsm_seg_name(name: &str) -> Option<u64> {
+  name
+    .strip_prefix("lsm_")?
+    .strip_suffix(".idx")?
+    .parse::<u64>()
+    .ok()
+}
+
+#[inline]
 fn seg_tmp_file_name(seg_gen: u64) -> String {
   format!("lsm_{seg_gen:06}.idx.tmp")
 }
@@ -95,68 +105,15 @@ fn level_budget_bytes(level: u8) -> u64 {
 
 fn encode_manifest(body: &ManifestBody) -> ObjResult<Vec<u8>> {
   let payload = icode::encode(body);
-  let payload_len = u32::try_from(payload.len())
-    .map_err(|_| ObjErr::Backend("catalog manifest exceeds u32".into()))?;
-  let mut out = Vec::with_capacity(MAN_HEAD_LEN + payload.len() + 4);
-  out.extend_from_slice(&MAN_MAGIC);
-  out.extend_from_slice(&MAN_VERSION.to_le_bytes());
-  out.extend_from_slice(&0_u16.to_le_bytes());
-  out.extend_from_slice(&body.manifest_gen.to_le_bytes());
-  out.extend_from_slice(&payload_len.to_le_bytes());
-  out.extend_from_slice(&payload);
-  let crc = Checksum::crc32c(&out).value;
-  out.extend_from_slice(&crc.to_le_bytes());
-  Ok(out)
+  encode_frame(MAN_MAGIC, MAN_VERSION, &payload)
 }
 
 fn decode_manifest(raw: &[u8]) -> ObjResult<ManifestBody> {
-  if raw.len() < MAN_HEAD_LEN + 4 {
-    return Err(ObjErr::Corrupt {
-      expected: (MAN_HEAD_LEN + 4) as u32,
-      actual: raw.len() as u32,
-    });
-  }
-  if raw[0..4] != MAN_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from_le_bytes(MAN_MAGIC),
-      actual: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-    });
-  }
-  let ver = u16::from_le_bytes([raw[4], raw[5]]);
-  if ver != MAN_VERSION {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(MAN_VERSION),
-      actual: u32::from(ver),
-    });
-  }
-  let payload_len = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
-  let expected_len = MAN_HEAD_LEN
-    .checked_add(payload_len)
-    .and_then(|v| v.checked_add(4))
-    .ok_or(ObjErr::Corrupt {
-      expected: u32::MAX,
-      actual: raw.len() as u32,
-    })?;
-  if raw.len() != expected_len {
-    return Err(ObjErr::Corrupt {
-      expected: expected_len.min(u32::MAX as usize) as u32,
-      actual: raw.len().min(u32::MAX as usize) as u32,
-    });
-  }
-  let crc_off = MAN_HEAD_LEN + payload_len;
-  let want_crc = u32::from_le_bytes([
-    raw[crc_off],
-    raw[crc_off + 1],
-    raw[crc_off + 2],
-    raw[crc_off + 3],
-  ]);
-  Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(&raw[..crc_off])?;
-  let body: ManifestBody =
-    icode::decode(&raw[MAN_HEAD_LEN..crc_off]).map_err(|_| ObjErr::Corrupt {
-      expected: want_crc,
-      actual: 0,
-    })?;
-  Ok(body)
+  let payload = decode_frame(raw, MAN_MAGIC, MAN_VERSION)?;
+  icode::decode(payload).map_err(|_| ObjErr::Corrupt {
+    expected: u32::from(MAN_VERSION),
+    actual: 0,
+  })
 }
 
 async fn write_manifest_atomic(
@@ -223,11 +180,13 @@ impl LeafStreamReader {
       self.next_leaf_id = self.next_leaf_id.saturating_add(1);
       let block = leaf.block_ref()?;
       let mut c = block.iter();
+      let mut row_idx = 0_usize;
       while c.valid() {
-        if let (Some(k), Some(v)) = (c.key(), c.val()) {
-          let slot = leaf.slot_from_val(v, k.len())?;
+        if let Some(k) = c.key() {
+          let slot = leaf.slot_at(row_idx, k.len())?;
           self.buf.push_back((k.to_vec(), slot));
         }
+        row_idx += 1;
         if !c.advance() {
           break;
         }
@@ -354,30 +313,8 @@ pub(crate) struct FlushReq<'a> {
 impl CatalogLsm {
   pub(crate) async fn peek_gen(catalog_dir: &Path) -> ObjResult<u64> {
     let man_path = catalog_dir.join(CATALOG_MAN_FILE);
-    match open_opt().read(true).open(&man_path).await {
-      Ok(file) => {
-        let stat = file.stat().await.map_err(map_io)?;
-        if stat.size < (MAN_HEAD_LEN + 4) as u64 {
-          let _ = file.close().await;
-          return Err(ObjErr::Corrupt {
-            expected: (MAN_HEAD_LEN + 4) as u32,
-            actual: stat.size as u32,
-          });
-        }
-        let (res, head) = file.read_exact_at(vec![0_u8; MAN_HEAD_LEN], 0).await;
-        let close_res = file.close().await;
-        res.map_err(map_io)?;
-        close_res.map_err(map_io)?;
-        if head[0..4] != MAN_MAGIC {
-          return Err(ObjErr::Corrupt {
-            expected: u32::from_le_bytes(MAN_MAGIC),
-            actual: u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
-          });
-        }
-        Ok(u64::from_le_bytes([
-          head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-        ]))
-      }
+    match hio_read(&man_path).await {
+      Ok(raw) => Ok(decode_manifest(&raw)?.manifest_gen),
       Err(err) => {
         let io: StdIoError = err.into();
         if io.kind() == ErrorKind::NotFound {
@@ -479,6 +416,11 @@ impl CatalogLsm {
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.segments.is_empty()
+  }
+
+  #[inline]
+  pub(crate) fn contains_seg_gen(&self, seg_gen: u64) -> bool {
+    self.segments.iter().any(|seg| seg.seg_gen == seg_gen)
   }
 
   pub(crate) fn indexes_newest_first(&self) -> Vec<Rc<CatalogIndex>> {
@@ -689,7 +631,11 @@ impl CatalogLsm {
     write_manifest_atomic(catalog_dir, &man_body, sync_policy).await?;
 
     for old_path in obsolete_paths {
-      let _ = remove_file(&old_path).await;
+      match remove_file(&old_path).await {
+        Ok(()) => {}
+        Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(map_io(err)),
+      }
     }
 
     let stats = if let Some(first) = segments.first() {
@@ -732,4 +678,33 @@ impl CatalogLsm {
       stats,
     ))
   }
+}
+
+/// Removes stale `.tmp` artifacts (and orphaned `lsm_*.idx` segments when solo) under `catalog.lock`.
+pub(crate) async fn clean_catalog_leftovers(
+  catalog_dir: &Path,
+  lsm: &CatalogLsm,
+  remove_orphan_lsm: bool,
+) -> ObjResult<()> {
+  let entries = read_dir(catalog_dir).await.map_err(map_io)?;
+  for entry in entries {
+    if entry.is_dir {
+      continue;
+    }
+    let Some(name) = entry.name_str() else {
+      continue;
+    };
+    let should_remove = name.ends_with(".tmp")
+      || (remove_orphan_lsm
+        && parse_lsm_seg_name(name).is_some_and(|seg_gen| !lsm.contains_seg_gen(seg_gen)));
+    if !should_remove {
+      continue;
+    }
+    match remove_file(&catalog_dir.join(name)).await {
+      Ok(()) => {}
+      Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
+      Err(err) => return Err(map_io(err)),
+    }
+  }
+  Ok(())
 }

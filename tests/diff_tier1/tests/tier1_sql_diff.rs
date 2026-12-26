@@ -17,7 +17,7 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ValuesExec, cube_set_li, rollup_set_li,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, auth::try_auth_lookup};
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
 use anydb_pg_parser::{ErrorKind, Stmt, parse};
 use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
@@ -35,7 +35,10 @@ async fn new_seed() -> Result<(Rc<test_support::MockEngine>, SessionIdentity), T
     .await?;
   Ok((
     Rc::clone(&engine),
-    auth_lookup(org, database, role).identity.clone(),
+    try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone(),
   ))
 }
 

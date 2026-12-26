@@ -249,8 +249,8 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       && runs_d[0]
         .err_msg
         .as_deref()
-        .is_some_and(|msg| msg.contains("job removed")),
-    "recreated job_d old orphan run must retire as Failed(job removed)",
+        .is_some_and(|msg| msg.contains("orphaned")),
+    "recreated job_d old orphan run must retire as Failed(orphaned)",
   )?;
 
   store

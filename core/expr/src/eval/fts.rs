@@ -1,7 +1,7 @@
 //! Full-text search scalar built-in evaluation.
 
 use anydb_base::Datum;
-use anydb_fts_core::{
+use fts_kernel::{
   TsConfig, eval_tsvector_match, parse_or_build_query, parse_or_tokenize_vector, phraseto_tsquery,
   plainto_tsquery, to_tsquery, to_tsvector, ts_rank, ts_rank_cd, websearch_to_tsquery,
 };

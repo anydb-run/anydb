@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, KvOpener, QueryOutcome, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, KvOpener, QueryOutcome, auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed, cluster::EmbedClusterHook, own_output,
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -107,7 +107,9 @@ impl NodeSet {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut node_li = Vec::with_capacity(count);
     node_li.push(Rc::clone(&first));
     for _ in 1..count {

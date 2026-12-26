@@ -8,6 +8,7 @@
 //! Invalidation travels as a plain `Copy` POD with no `Arc`, atomic or
 //! thread-local storage, which keeps every SQL worker core single-owner.
 
+mod epoch;
 mod state;
 
 use std::{
@@ -17,7 +18,8 @@ use std::{
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
 
-use self::state::{EntryIndex, FenceScope, NameIndex, NameKey, ScopeFloor};
+pub use self::epoch::EpochFenceMap;
+use self::state::{EntryIndex, NameIndex, NameKey};
 use crate::{
   error::{Error, Result},
   model::{TableExtList, TableKey, TableMeta},
@@ -158,66 +160,131 @@ impl CatalogInvalidation {
   }
 }
 
-/// Per-core L1 metadata cache.
-pub struct CatalogCache {
+struct PayloadCache {
   entry: BoundedLru<TableKey, Rc<CachedTable>>,
   entry_idx: RefCell<EntryIndex>,
-  epoch_tick: Cell<u64>,
-  global_floor: Cell<u64>,
-  min_epoch: BoundedLru<TableKey, u64>,
-  scope: ScopeFloor,
   name_lru: BoundedLru<NameKey, Option<TableId>>,
   name_idx: RefCell<NameIndex>,
-  name_gen: Cell<u64>,
 }
 
-impl CatalogCache {
-  /// Creates a cache with the given entry capacity.
-  pub fn new(cap: usize) -> Result<Self> {
+impl PayloadCache {
+  fn new(cap: usize) -> Result<Self> {
     let entry = BoundedLru::with_reclaim(cap).map_err(|_| Error::Capacity { cap })?;
-    let max_track = cap.saturating_mul(4).max(1024);
     let name_cap = cap.saturating_mul(4).max(64);
     Ok(Self {
       entry,
       entry_idx: RefCell::new(EntryIndex::default()),
-      epoch_tick: Cell::new(0),
-      global_floor: Cell::new(0),
-      min_epoch: BoundedLru::with_capacity_clamped(max_track),
-      scope: ScopeFloor::new(max_track),
       name_lru: BoundedLru::with_capacity_clamped(name_cap),
       name_idx: RefCell::new(NameIndex::default()),
+    })
+  }
+}
+
+/// Per-core L1 metadata cache backed by a lightweight `EpochFenceMap`.
+///
+/// The payload LRU and secondary name indexes are allocated lazily on first
+/// write and can be disabled altogether via [`Self::disable_payload_cache`]
+/// when the caller owns a separate authoritative directory.
+pub struct CatalogCache {
+  capacity: usize,
+  fence: EpochFenceMap,
+  payload_enabled: Cell<bool>,
+  payload: RefCell<Option<Box<PayloadCache>>>,
+  name_gen: Cell<u64>,
+}
+
+impl CatalogCache {
+  /// Creates a cache with the given entry capacity (payload storage allocated lazily).
+  pub fn new(cap: usize) -> Result<Self> {
+    if cap == 0 {
+      return Err(Error::Capacity { cap });
+    }
+    let max_track = cap.saturating_mul(4).max(1024);
+    Ok(Self {
+      capacity: cap,
+      fence: EpochFenceMap::new(max_track),
+      payload_enabled: Cell::new(true),
+      payload: RefCell::new(None),
       name_gen: Cell::new(0),
     })
+  }
+
+  /// Creates a fence-only cache that never allocates payload LRU tables.
+  #[must_use]
+  pub fn new_fence_only(max_track: usize) -> Self {
+    Self {
+      capacity: 0,
+      fence: EpochFenceMap::new(max_track),
+      payload_enabled: Cell::new(false),
+      payload: RefCell::new(None),
+      name_gen: Cell::new(0),
+    }
+  }
+
+  /// Borrows the lightweight zero-payload invalidation fence map.
+  #[inline]
+  pub fn fence(&self) -> &EpochFenceMap {
+    &self.fence
+  }
+
+  /// Disables payload caching and releases any allocated LRU/secondary indexes.
+  #[inline]
+  pub fn disable_payload_cache(&self) {
+    self.payload_enabled.set(false);
+    *self.payload.borrow_mut() = None;
+  }
+
+  /// Returns `true` when payload LRU tables are currently allocated.
+  #[inline]
+  pub fn has_payload_cache(&self) -> bool {
+    self.payload.borrow().is_some()
+  }
+
+  fn with_payload<R>(&self, f: impl FnOnce(&PayloadCache) -> R) -> Option<R> {
+    let slot = self.payload.borrow();
+    slot.as_deref().map(f)
+  }
+
+  fn ensure_payload<R>(&self, f: impl FnOnce(&PayloadCache) -> R) -> Option<R> {
+    if !self.payload_enabled.get() {
+      return None;
+    }
+    let mut slot = self.payload.borrow_mut();
+    if slot.is_none() {
+      let created = PayloadCache::new(self.capacity).ok()?;
+      *slot = Some(Box::new(created));
+    }
+    slot.as_deref().map(f)
   }
 
   /// Number of resident tables.
   #[inline]
   pub fn len(&self) -> usize {
-    self.entry.len()
+    self.with_payload(|p| p.entry.len()).unwrap_or_default()
   }
 
   /// Whether no table is resident.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.entry.is_empty()
+    self.with_payload(|p| p.entry.is_empty()).is_none_or(|b| b)
   }
 
   /// Capacity in entries.
   #[inline]
   pub fn capacity(&self) -> usize {
-    self.entry.capacity()
+    self.capacity
   }
 
   /// Reads one table and marks it most recently used.
   #[inline]
   pub fn get(&self, key: TableKey) -> Option<Rc<TableMeta>> {
-    self.entry.get(&key).map(|cached| Rc::clone(&cached.meta))
+    self.with_payload(|p| p.entry.get(&key).map(|cached| Rc::clone(&cached.meta)))?
   }
 
   /// Reads one cached entry, extension list included, with zero copy.
   #[inline]
   pub fn get_cached(&self, key: TableKey) -> Option<Rc<CachedTable>> {
-    self.entry.get(&key)
+    self.with_payload(|p| p.entry.get(&key))?
   }
 
   /// Reads one `(org, db, schema, name)` hint without allocating.
@@ -232,16 +299,18 @@ impl CatalogCache {
     name: &str,
   ) -> Option<Option<TableId>> {
     let hash = BoundedLru::<NameKey, Option<TableId>>::hash_key(&(org_id, db_id, schema_id, name));
-    self.name_lru.touch_hashed(
-      hash,
-      |stored| {
-        stored.org_id == org_id
-          && stored.db_id == db_id
-          && stored.schema_id == schema_id
-          && stored.name.as_str() == name
-      },
-      |&hint| hint,
-    )
+    self.with_payload(|p| {
+      p.name_lru.touch_hashed(
+        hash,
+        |stored| {
+          stored.org_id == org_id
+            && stored.db_id == db_id
+            && stored.schema_id == schema_id
+            && stored.name.as_str() == name
+        },
+        |&hint| hint,
+      )
+    })?
   }
 
   /// Remembers one resolved table name.
@@ -294,42 +363,19 @@ impl CatalogCache {
     self.name_gen.get()
   }
 
+  #[inline]
+  fn bump_name_gen(&self) {
+    self.name_gen.set(self.name_gen.get().saturating_add(1));
+  }
+
   /// Removes a batch of `NameKey`s produced by `NameIndex::take_*` from `name_lru`.
-  fn remove_taken_names(&self, keys: Vec<NameKey>) {
-    let mut idx = self.name_idx.borrow_mut();
+  fn remove_taken_names(p: &PayloadCache, keys: Vec<NameKey>) {
+    let mut idx = p.name_idx.borrow_mut();
     for key in keys {
-      if let Some(hint) = self.name_lru.remove(&key) {
+      if let Some(hint) = p.name_lru.remove(&key) {
         idx.untrack_with_hint(&key, hint);
       }
     }
-    self.name_gen.set(self.name_gen.get().saturating_add(1));
-  }
-
-  /// Drops the name hints of one schema in O(k).
-  fn forget_name_schema(&self, org_id: u64, db_id: u64, schema_id: u64) {
-    let keys = self
-      .name_idx
-      .borrow_mut()
-      .take_schema(org_id, db_id, schema_id);
-    self.remove_taken_names(keys);
-  }
-
-  /// Drops the name hints of one database in O(k).
-  fn forget_name_db(&self, org_id: u64, db_id: u64) {
-    let keys = self.name_idx.borrow_mut().take_db(org_id, db_id);
-    self.remove_taken_names(keys);
-  }
-
-  /// Drops the name hints of one schema affected by a table change in O(k).
-  fn forget_name_table(&self, org_id: u64, db_id: u64, schema_id: u64, table_id: u64) {
-    let keys = self
-      .name_idx
-      .borrow_mut()
-      .take_table_in_schema(org_id, db_id, schema_id, table_id);
-    for key in keys {
-      let _ = self.name_lru.remove(&key);
-    }
-    self.name_gen.set(self.name_gen.get().saturating_add(1));
   }
 
   /// Bounded O(1) LRU insert of one name hint (never wipes sibling tenants).
@@ -341,46 +387,44 @@ impl CatalogCache {
     name: &str,
     table_id: Option<TableId>,
   ) {
-    let key = NameKey::new(org_id, db_id, schema_id, name);
-    let mut idx = self.name_idx.borrow_mut();
-    if let Some(prev) = self.name_lru.peek(&key) {
-      if prev != table_id {
-        idx.untrack_kind(&key, prev);
-        idx.track_kind(&key, table_id);
+    self.ensure_payload(|p| {
+      let key = NameKey::new(org_id, db_id, schema_id, name);
+      let mut idx = p.name_idx.borrow_mut();
+      if let Some(prev) = p.name_lru.peek(&key) {
+        if prev != table_id {
+          idx.untrack_kind(&key, prev);
+          idx.track_kind(&key, table_id);
+        }
+        let _ = p.name_lru.insert(key, table_id);
+        return;
       }
-      let _ = self.name_lru.insert(key, table_id);
-      return;
-    }
-    idx.track(&key, table_id);
-    if let Some((ev_key, ev_val)) = self.name_lru.insert(key, table_id) {
-      idx.untrack(&ev_key, ev_val);
-    }
+      idx.track(&key, table_id);
+      if let Some((ev_key, ev_val)) = p.name_lru.insert(key, table_id) {
+        idx.untrack(&ev_key, ev_val);
+      }
+    });
   }
 
   /// Drops one name hint so the next lookup rescans the directory.
   pub fn name_forget(&self, org_id: u64, db_id: u64, schema_id: u64, name: &str) -> bool {
-    let key = NameKey::new(org_id, db_id, schema_id, name);
-    let removed = self.name_lru.remove(&key);
-    if let Some(hint) = removed {
-      self.name_idx.borrow_mut().untrack(&key, hint);
-    }
-    self.name_gen.set(self.name_gen.get().saturating_add(1));
-    removed.is_some()
-  }
-
-  /// Drops every name hint.
-  fn clear_name(&self) {
-    self.name_lru.clear();
-    self.name_idx.borrow_mut().clear();
-    self.name_gen.set(self.name_gen.get().saturating_add(1));
+    let removed = self
+      .with_payload(|p| {
+        let key = NameKey::new(org_id, db_id, schema_id, name);
+        let removed = p.name_lru.remove(&key);
+        if let Some(hint) = removed {
+          p.name_idx.borrow_mut().untrack(&key, hint);
+        }
+        removed.is_some()
+      })
+      .is_some_and(|b| b);
+    self.bump_name_gen();
+    removed
   }
 
   /// Returns the current invalidation watermark observed for `key`.
   #[inline]
   pub fn observed_epoch(&self, key: TableKey) -> u64 {
-    let key_floor = self.min_epoch.peek(&key).unwrap_or(0);
-    let scope_floor = self.scope.floor(key);
-    self.global_floor.get().max(key_floor).max(scope_floor)
+    self.fence.observed_epoch(key)
   }
 
   /// Inserts or refreshes one table unconditionally.
@@ -394,6 +438,9 @@ impl CatalogCache {
     meta: TableMeta,
     ext_li: TableExtList,
   ) -> Option<(TableKey, Rc<CachedTable>)> {
+    if !self.payload_enabled.get() {
+      return None;
+    }
     let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     self.insert_entry(key, Rc::new(CachedTable::new(meta, ext_li)))
   }
@@ -411,10 +458,12 @@ impl CatalogCache {
     observed: u64,
   ) -> bool {
     let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
-    if self.observed_epoch(key) != observed {
+    if self.fence.observed_epoch(key) != observed {
       return false;
     }
-    let _ = self.insert_entry(key, Rc::new(CachedTable::new(meta, ext_li)));
+    if self.payload_enabled.get() {
+      let _ = self.insert_entry(key, Rc::new(CachedTable::new(meta, ext_li)));
+    }
     true
   }
 
@@ -426,10 +475,12 @@ impl CatalogCache {
       cached.meta.schema_id,
       cached.meta.table_id,
     );
-    if self.observed_epoch(key) != observed {
+    if self.fence.observed_epoch(key) != observed {
       return false;
     }
-    let _ = self.insert_entry(key, cached);
+    if self.payload_enabled.get() {
+      let _ = self.insert_entry(key, cached);
+    }
     true
   }
 
@@ -438,13 +489,17 @@ impl CatalogCache {
     key: TableKey,
     cached: Rc<CachedTable>,
   ) -> Option<(TableKey, Rc<CachedTable>)> {
-    let evicted = self.entry.insert(key, cached);
-    let mut idx = self.entry_idx.borrow_mut();
-    idx.track(key);
-    if let Some((ev_key, _)) = &evicted {
-      idx.untrack(*ev_key);
-    }
-    evicted
+    self
+      .ensure_payload(|p| {
+        let evicted = p.entry.insert(key, cached);
+        let mut idx = p.entry_idx.borrow_mut();
+        idx.track(key);
+        if let Some((ev_key, _)) = &evicted {
+          idx.untrack(*ev_key);
+        }
+        evicted
+      })
+      .flatten()
   }
 
   /// Drops one table.
@@ -455,24 +510,26 @@ impl CatalogCache {
 
   /// Drops one table and advances its invalidation watermark.
   fn remove_advancing(&self, key: TableKey) -> Option<Rc<CachedTable>> {
-    let removed = self.entry.remove(&key);
-    if removed.is_some() {
-      self.entry_idx.borrow_mut().untrack(key);
-    }
-    self.advance_key_to(key);
-    self.forget_name_table(key.org_id, key.db_id, key.schema_id, key.table_id);
-    removed
-  }
-
-  /// Advances one key watermark by one local tick without clearing sibling tenants.
-  fn advance_key_to(&self, key: TableKey) {
-    let tick = self.epoch_tick.get().saturating_add(1);
-    self.epoch_tick.set(tick);
-    if let Some((ev_key, ev_tick)) = self.min_epoch.insert(key, tick) {
-      self
-        .scope
-        .record_org(ev_key.org_id, ev_tick, &self.global_floor);
-    }
+    self.fence.advance_key(key);
+    self.bump_name_gen();
+    self
+      .with_payload(|p| {
+        let removed = p.entry.remove(&key);
+        if removed.is_some() {
+          p.entry_idx.borrow_mut().untrack(key);
+        }
+        let keys = p.name_idx.borrow_mut().take_table_in_schema(
+          key.org_id,
+          key.db_id,
+          key.schema_id,
+          key.table_id,
+        );
+        for name_key in keys {
+          let _ = p.name_lru.remove(&name_key);
+        }
+        removed
+      })
+      .flatten()
   }
 
   /// Applies one cross-core invalidation message.
@@ -488,21 +545,12 @@ impl CatalogCache {
         schema_id,
         table_id,
         ..
-      } => {
-        let key = TableKey {
-          org_id,
-          db_id,
-          schema_id,
-          table_id,
-        };
-        let removed = self.entry.remove(&key);
-        if removed.is_some() {
-          self.entry_idx.borrow_mut().untrack(key);
-        }
-        self.advance_key_to(key);
-        self.forget_name_table(org_id, db_id, schema_id, table_id);
-        removed
-      }
+      } => self.remove_advancing(TableKey {
+        org_id,
+        db_id,
+        schema_id,
+        table_id,
+      }),
       CatalogInvalidation::Schema {
         org_id,
         db_id,
@@ -523,10 +571,10 @@ impl CatalogCache {
   }
 
   /// Removes a pre-indexed key batch from `entry` and returns the count removed.
-  fn remove_indexed_entries(&self, keys: Vec<TableKey>) -> usize {
+  fn remove_indexed_entries(p: &PayloadCache, keys: Vec<TableKey>) -> usize {
     let mut removed = 0_usize;
     for key in keys {
-      if self.entry.remove(&key).is_some() {
+      if p.entry.remove(&key).is_some() {
         removed = removed.saturating_add(1);
       }
     }
@@ -535,83 +583,85 @@ impl CatalogCache {
 
   /// Drops every table of one schema in O(k) and returns the evicted count.
   pub fn remove_schema(&self, org_id: u64, db_id: u64, schema_id: u64) -> usize {
-    self.fence_scope(FenceScope::Schema(org_id, db_id, schema_id));
-    self.forget_name_schema(org_id, db_id, schema_id);
-    let keys = self
-      .entry_idx
-      .borrow_mut()
-      .take_schema(org_id, db_id, schema_id);
-    self.remove_indexed_entries(keys)
+    self.fence.advance_schema(org_id, db_id, schema_id);
+    self.bump_name_gen();
+    self
+      .with_payload(|p| {
+        let name_keys = p
+          .name_idx
+          .borrow_mut()
+          .take_schema(org_id, db_id, schema_id);
+        Self::remove_taken_names(p, name_keys);
+        let keys = p
+          .entry_idx
+          .borrow_mut()
+          .take_schema(org_id, db_id, schema_id);
+        Self::remove_indexed_entries(p, keys)
+      })
+      .unwrap_or_default()
   }
 
   /// Drops every table of one database in O(k) and returns the evicted count.
   pub fn remove_db(&self, org_id: u64, db_id: u64) -> usize {
-    self.fence_scope(FenceScope::Db(org_id, db_id));
-    self.forget_name_db(org_id, db_id);
-    let keys = self.entry_idx.borrow_mut().take_db(org_id, db_id);
-    self.remove_indexed_entries(keys)
+    self.fence.advance_db(org_id, db_id);
+    self.bump_name_gen();
+    self
+      .with_payload(|p| {
+        let name_keys = p.name_idx.borrow_mut().take_db(org_id, db_id);
+        Self::remove_taken_names(p, name_keys);
+        let keys = p.entry_idx.borrow_mut().take_db(org_id, db_id);
+        Self::remove_indexed_entries(p, keys)
+      })
+      .unwrap_or_default()
   }
 
   /// Drops every cached table and name hint of one org in O(k).
   pub fn remove_org(&self, org_id: u64) -> usize {
-    self.fence_scope(FenceScope::Org(org_id));
-    self.forget_name_db_org(org_id);
-    let keys = self.entry_idx.borrow_mut().take_org(org_id);
-    self.remove_indexed_entries(keys)
+    self.fence.advance_org(org_id);
+    self.bump_name_gen();
+    self
+      .with_payload(|p| {
+        let name_keys = p.name_idx.borrow_mut().take_org(org_id);
+        Self::remove_taken_names(p, name_keys);
+        let keys = p.entry_idx.borrow_mut().take_org(org_id);
+        Self::remove_indexed_entries(p, keys)
+      })
+      .unwrap_or_default()
   }
 
   /// Drops every cached schema entry of one table in O(k) and returns the evicted count.
   pub fn remove_table_id(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) -> usize {
-    self.fence_scope(FenceScope::Table(org_id.get(), db_id.get(), table_id.get()));
-    self.forget_name_all_of_table(org_id.get(), db_id.get(), table_id.get());
-    let keys = self
-      .entry_idx
-      .borrow_mut()
-      .take_table(org_id.get(), db_id.get(), table_id.get());
-    self.remove_indexed_entries(keys)
-  }
-
-  /// Drops every name hint of one org in O(k).
-  fn forget_name_db_org(&self, org_id: u64) {
-    let keys = self.name_idx.borrow_mut().take_org(org_id);
-    self.remove_taken_names(keys);
-  }
-
-  /// Drops every name hint pointing at one table across schemas in O(k).
-  fn forget_name_all_of_table(&self, org_id: u64, db_id: u64, table_id: u64) {
-    let keys = self
-      .name_idx
-      .borrow_mut()
-      .take_table_in_db(org_id, db_id, table_id);
-    for key in keys {
-      let _ = self.name_lru.remove(&key);
-    }
-    self.name_gen.set(self.name_gen.get().saturating_add(1));
-  }
-
-  /// Advances the floor of one dropped scope without global clear storms.
-  fn fence_scope(&self, scope: FenceScope) {
-    let tick = self.epoch_tick.get().saturating_add(1);
-    self.epoch_tick.set(tick);
-    self.scope.record(scope, tick, &self.global_floor);
-  }
-
-  /// Advances the global watermark and drops the tracking map.
-  fn fence_all(&self) {
-    let tick = self.epoch_tick.get().saturating_add(1);
-    self.epoch_tick.set(tick);
-    self.global_floor.set(tick);
-    self.min_epoch.clear();
-    self.scope.clear();
+    self
+      .fence
+      .advance_table_id(org_id.get(), db_id.get(), table_id.get());
+    self.bump_name_gen();
+    self
+      .with_payload(|p| {
+        let name_keys =
+          p.name_idx
+            .borrow_mut()
+            .take_table_in_db(org_id.get(), db_id.get(), table_id.get());
+        for name_key in name_keys {
+          let _ = p.name_lru.remove(&name_key);
+        }
+        let keys = p
+          .entry_idx
+          .borrow_mut()
+          .take_table(org_id.get(), db_id.get(), table_id.get());
+        Self::remove_indexed_entries(p, keys)
+      })
+      .unwrap_or_default()
   }
 
   /// Trims the cache to half its capacity while keeping secondary indexes exact.
   pub fn reclaim(&self) {
-    let evicted = self.entry.reclaim();
-    let mut idx = self.entry_idx.borrow_mut();
-    for (key, _) in evicted {
-      idx.untrack(key);
-    }
+    self.with_payload(|p| {
+      let evicted = p.entry.reclaim();
+      let mut idx = p.entry_idx.borrow_mut();
+      for (key, _) in evicted {
+        idx.untrack(key);
+      }
+    });
   }
 
   /// Drops every resident table and advances the invalidation watermark.
@@ -621,9 +671,13 @@ impl CatalogCache {
 
   /// Drops every resident table and advances the local fence by one tick.
   fn clear_at(&self) {
-    self.fence_all();
-    self.clear_name();
-    self.entry.clear();
-    self.entry_idx.borrow_mut().clear();
+    self.fence.advance_all();
+    self.bump_name_gen();
+    self.with_payload(|p| {
+      p.name_lru.clear();
+      p.name_idx.borrow_mut().clear();
+      p.entry.clear();
+      p.entry_idx.borrow_mut().clear();
+    });
   }
 }

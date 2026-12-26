@@ -14,7 +14,7 @@ use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::{
   IntentOp, IntentReadAction, IntentRecord, LsmKvStore, PessAcquireCtx, PessLockClock, PessLockMgr,
   PessTryAcquire, PrepareItem, PrepareReq, check_intent_for_read, encode_intent_key,
-  encode_intent_record, find_blocking_intent_in_window, participant_commit, participant_prepare,
+  encode_intent_record, find_blocking_intent_in_window, participant_commit_with_gate,
   participant_prepare_with_gate, scan_intents_page,
 };
 use anydb_mock_obj::MemObjStore;
@@ -258,7 +258,7 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
 
   let start_ts = clock.now().unwrap();
   let primary_key = b"primary_route_key_0123456789abcdef".to_vec();
-  participant_prepare(
+  participant_prepare_with_gate(
     &shard,
     &clock,
     PrepareReq {
@@ -284,6 +284,7 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
         },
       ],
     },
+    store.key_gates(),
   )
   .await
   .unwrap();
@@ -314,7 +315,7 @@ async fn sf12_compact_intent_omits_primary_key_and_resolves_via_txn_record() {
   assert_eq!(page[1].1.primary_key, primary_key);
 
   let commit_ts = clock.now().unwrap();
-  participant_commit(&shard, &clock, 901, start_ts, commit_ts)
+  participant_commit_with_gate(&shard, &clock, 901, start_ts, commit_ts, store.key_gates())
     .await
     .unwrap();
   assert_eq!(
@@ -435,11 +436,12 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
     );
   }
 
-  // Case 3: try_reserve_exclusive_sorted purges expired TTL locks on ShardId(0).
+  // Case 3: try_reserve_exclusive_sharded purges expired TTL locks on real non-zero shard IDs.
   let lock_clk = Rc::new(Cell::new(1_000_u64));
   let lock_mgr = PessLockMgr::with_clock(PessLockClock::Custom(Rc::clone(&lock_clk)));
+  let shard = ShardId(3);
   let ttl_ctx = PessAcquireCtx {
-    shard: ShardId(0),
+    shard,
     epoch: None,
     txn_id: 1,
     key: b"ttl_key",
@@ -452,15 +454,16 @@ async fn rl7_07_single_shard_fast_path_serializes_with_key_gate_and_purges_expir
     lock_mgr.try_acquire_key(&ttl_ctx, None, None),
     PessTryAcquire::Granted(None)
   ));
+  let sharded_items = [(shard, b"ttl_key".to_vec())];
   assert_eq!(
-    lock_mgr.try_reserve_exclusive_sorted(2, &[b"ttl_key".to_vec()], b"ttl_key"),
+    lock_mgr.try_reserve_exclusive_sharded(2, &sharded_items, b"ttl_key"),
     Err(KvErr::KeyLocked)
   );
 
-  // Advance clock past TTL (50ms) and verify try_reserve_exclusive_sorted purges and succeeds.
+  // Advance clock past TTL (50ms) and verify try_reserve_exclusive_sharded purges and succeeds.
   lock_clk.set(1_100);
   lock_mgr
-    .try_reserve_exclusive_sorted(2, &[b"ttl_key".to_vec()], b"ttl_key")
+    .try_reserve_exclusive_sharded(2, &sharded_items, b"ttl_key")
     .unwrap();
   assert_eq!(lock_mgr.active_lock_cnt(), 1);
 

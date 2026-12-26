@@ -90,18 +90,6 @@ pub struct StorageFileCfg {
   pub data_dir: Option<String>,
   /// Comma-separated cluster peer endpoints.
   pub peer_endpoint_li: Option<String>,
-  /// Whether read-committed retries check latest timestamps.
-  pub enable_rc_check_ts: Option<bool>,
-  /// External QoS resource group.
-  pub resource_group_external: Option<String>,
-  /// Internal QoS resource group.
-  pub resource_group_internal: Option<String>,
-  /// First retry backoff in milliseconds.
-  pub backoff_base_ms: Option<u64>,
-  /// Maximum retry backoff in milliseconds.
-  pub backoff_max_ms: Option<u64>,
-  /// Maximum retry attempts.
-  pub backoff_max_attempt: Option<u32>,
 }
 
 /// Raw `node.nt` configuration shared by all `anydb` node daemons.
@@ -120,10 +108,6 @@ pub struct NodeFileCfg {
   pub pin_cpu_li: Option<Vec<usize>>,
   /// Optional node local data directory.
   pub data_dir: Option<String>,
-  /// Optional logical keyspace prefix.
-  pub keyspace_prefix: Option<String>,
-  /// Optional auto-create keyspace flag.
-  pub auto_create_keyspace: Option<bool>,
   /// Optional comma-separated peer endpoints.
   pub peer_endpoint_li: Option<String>,
   /// Optional admin HTTP listen address.

@@ -27,8 +27,8 @@ use {
   anydb_obj_disk::{DiskCfg, DiskObjStore, probe_raw_drive_li},
   anydb_obj_server::PoolSlotHandle,
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore},
-  ihash::{HashMap, HashMapExt},
   std::{
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
   },
@@ -41,6 +41,8 @@ use crate::{
 
 #[cfg(feature = "role-obj")]
 mod ec_pool;
+#[cfg(feature = "role-obj")]
+pub use ec_pool::{EcPoolLayout, decode_ec_pool_layout};
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -298,10 +300,11 @@ async fn open_core0_drive_li(
   }
   if cfg.node.nvme_li.len() > 1 {
     let mut drive_li = Vec::with_capacity(cfg.node.nvme_li.len());
-    let mut seen_dir: HashMap<PathBuf, usize> = HashMap::with_capacity(cfg.node.nvme_li.len());
+    let mut seen_dir: BTreeMap<PathBuf, usize> = BTreeMap::new();
     for nvme in &cfg.node.nvme_li {
-      let dup_idx = seen_dir.get(&nvme.path).copied().unwrap_or(0);
-      seen_dir.insert(nvme.path.clone(), dup_idx + 1);
+      let entry = seen_dir.entry(nvme.path.clone()).or_insert(0);
+      let dup_idx = *entry;
+      *entry += 1;
       let name = if dup_idx == 0 {
         String::from("obj-core-0")
       } else {
@@ -438,35 +441,30 @@ pub async fn boot_node_obj_with_cache(
         return Ok((Some(NodeObjStore::Local(primary)), handles));
       }
 
-      if ec_cfg.is_some() || is_raw {
-        let peer_base = cfg.node.peer_listen.ok_or_else(|| {
-          Error::Invalid(String::from(
-            "multi-core EC/raw block mode requires peer_listen on core 0",
-          ))
-        })?;
-        let client = rpc::connect_local_ec_pool_client(
-          connect_local_service_addr(peer_base, 1),
-          core_idx,
-          stop,
-          ec_cfg.is_some(),
-        )
-        .await?;
-        return Ok((Some(NodeObjStore::Remote(Rc::new(client))), handles));
+      let peer_base = cfg.node.peer_listen.ok_or_else(|| {
+        let mode = if ec_cfg.is_some() || is_raw {
+          "EC/raw block"
+        } else {
+          "directory"
+        };
+        Error::Invalid(format!(
+          "multi-core {mode} mode requires peer_listen on core 0"
+        ))
+      })?;
+      if peer_base.port() == 0 {
+        return Err(Error::Invalid(String::from(
+          "multi-core role-obj mode requires a non-zero peer_listen port on core 0",
+        )));
       }
-
-      let base_dir = cfg
-        .node
-        .nvme_li
-        .get(core_idx % cfg.node.nvme_li.len().max(1))
-        .map(|nvme| nvme.path.clone())
-        .or_else(|| cfg.engine.data_dir.clone())
-        .ok_or_else(|| Error::Invalid(String::from("role-obj requires data_dir or nvme_li")))?;
-      let disk = DiskObjStore::open(DiskCfg::new(base_dir.join(format!("obj-core-{core_idx}"))))
-        .await
-        .map_err(|err| Error::Server(format!("DiskObjStore open failed: {err}")))?;
-      let local = LocalDiskObj::new(disk);
-      ensure_no_persisted_ec_pool(&local).await?;
-      return Ok((Some(NodeObjStore::Local(local)), handles));
+      // Share core 0's authoritative ObjRpcServer namespace across all sibling cores.
+      let client = rpc::connect_local_ec_pool_client(
+        connect_local_service_addr(peer_base, 1),
+        core_idx,
+        stop,
+        ec_cfg.is_some(),
+      )
+      .await?;
+      return Ok((Some(NodeObjStore::Remote(Rc::new(client))), handles));
     }
     #[cfg(not(feature = "role-obj"))]
     {
@@ -488,9 +486,10 @@ pub async fn boot_node_obj_with_cache(
         Err(err) => last_err = Some(err),
       }
     }
-    return Err(
-      last_err.unwrap_or_else(|| Error::Server(String::from("no reachable obj_peer_li endpoints"))),
-    );
+    return Err(match last_err {
+      Some(err) => err,
+      None => Error::Server(String::from("no reachable obj_peer_li endpoints")),
+    });
   }
 
   if requires_obj_backend(cfg, roles) {

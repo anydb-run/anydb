@@ -1,6 +1,9 @@
 //! Point SST reads, 64 KiB tail metadata coalescing, and hinted block loading.
 
-use core::{cell::RefCell, ops::Deref};
+use core::{
+  cell::{Cell, RefCell},
+  ops::Deref,
+};
 
 use anydb_kv_format::{
   CompressionKind, DataBlock, EntryKind, FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFilterRef,
@@ -68,10 +71,41 @@ struct TailFooterLoader<'a, O, C> {
   meta: &'a SstMeta,
   footer_off: u64,
   cache: &'a C,
+  return_kind: BlockKind,
+  loaded: Cell<bool>,
   raw_err: RefCell<Option<LsmErr>>,
 }
 
 impl<O: ObjStore, C: BlockCache> TailFooterLoader<'_, O, C> {
+  fn extract_tail_section<'b>(
+    &self,
+    tail_off: u64,
+    tail_bytes: &'b [u8],
+    section: (u64, u32, BlockKind),
+  ) -> CacheResult<Option<&'b [u8]>> {
+    let (sec_off, sec_len, kind) = section;
+    let sec_end = sec_off.saturating_add(u64::from(sec_len));
+    if sec_len == 0 || sec_len > MAX_BLOCK_BYTE || sec_off < tail_off || sec_end > self.footer_off {
+      return Ok(None);
+    }
+    let Some(slice) = slice_in_window(tail_bytes, tail_off, sec_off, sec_len) else {
+      return Ok(None);
+    };
+    if kind == BlockKind::Filter
+      && let Err(fmt_err) = SstFilterRef::decode(slice)
+    {
+      *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
+      return Err(CacheErr::CorruptChecksum);
+    }
+    if kind == BlockKind::Index
+      && let Err(fmt_err) = SstIndexRef::decode_checked(slice)
+    {
+      *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
+      return Err(CacheErr::CorruptChecksum);
+    }
+    Ok(Some(slice))
+  }
+
   fn cache_tail_section(
     &self,
     tail_off: u64,
@@ -79,23 +113,7 @@ impl<O: ObjStore, C: BlockCache> TailFooterLoader<'_, O, C> {
     section: (u64, u32, BlockKind),
   ) -> CacheResult<()> {
     let (sec_off, sec_len, kind) = section;
-    let sec_end = sec_off.saturating_add(u64::from(sec_len));
-    if sec_len == 0 || sec_len > MAX_BLOCK_BYTE || sec_off < tail_off || sec_end > self.footer_off {
-      return Ok(());
-    }
-    if let Some(slice) = slice_in_window(tail_bytes, tail_off, sec_off, sec_len) {
-      if kind == BlockKind::Filter
-        && let Err(fmt_err) = SstFilterRef::decode(slice)
-      {
-        *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
-        return Err(CacheErr::CorruptChecksum);
-      }
-      if kind == BlockKind::Index
-        && let Err(fmt_err) = SstIndexRef::decode_checked(slice)
-      {
-        *self.raw_err.borrow_mut() = Some(LsmErr::Format(fmt_err));
-        return Err(CacheErr::CorruptChecksum);
-      }
+    if let Some(slice) = self.extract_tail_section(tail_off, tail_bytes, section)? {
       let key = BlockKey {
         shard: self.shard,
         sst_id: self.meta.sst_id,
@@ -113,6 +131,7 @@ impl<O: ObjStore, C: BlockCache> TailFooterLoader<'_, O, C> {
 
 impl<O: ObjStore, C: BlockCache> BlockLoader for TailFooterLoader<'_, O, C> {
   async fn load(&self, _key: BlockKey) -> CacheResult<AlignedBuf> {
+    self.loaded.set(true);
     let tail_off = self
       .meta
       .size_byte
@@ -158,6 +177,37 @@ impl<O: ObjStore, C: BlockCache> BlockLoader for TailFooterLoader<'_, O, C> {
       }
     };
 
+    if self.return_kind == BlockKind::Filter {
+      self.cache_tail_section(
+        tail_off,
+        &tail_bytes,
+        (footer.index_off, footer.index_len, BlockKind::Index),
+      )?;
+      let filter_slice = self
+        .extract_tail_section(
+          tail_off,
+          &tail_bytes,
+          (footer.filter_off, footer.filter_len, BlockKind::Filter),
+        )?
+        .ok_or(CacheErr::CorruptChecksum)?;
+      return Ok(AlignedBuf::from_slice(filter_slice));
+    }
+    if self.return_kind == BlockKind::Index {
+      self.cache_tail_section(
+        tail_off,
+        &tail_bytes,
+        (footer.filter_off, footer.filter_len, BlockKind::Filter),
+      )?;
+      let index_slice = self
+        .extract_tail_section(
+          tail_off,
+          &tail_bytes,
+          (footer.index_off, footer.index_len, BlockKind::Index),
+        )?
+        .ok_or(CacheErr::CorruptChecksum)?;
+      return Ok(AlignedBuf::from_slice(index_slice));
+    }
+
     self.cache_tail_section(
       tail_off,
       &tail_bytes,
@@ -190,8 +240,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       )
       .await?;
     let filter = decode_filter_slice(&filter_raw)?;
-    let key_hash = filter.key_domain().hash_key(key);
-    if !filter.may_contain_hash(key_hash) {
+    if !filter.may_contain(key) {
       return Ok(None);
     }
 
@@ -281,6 +330,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       meta,
       footer_off,
       cache: &self.inner.cache,
+      return_kind: BlockKind::Meta,
+      loaded: Cell::new(false),
       raw_err: RefCell::new(None),
     };
     let block = match self
@@ -297,7 +348,99 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         return Err(LsmErr::Cache(cache_err.to_string().into()));
       }
     };
-    Ok(SstFooter::decode(&block)?)
+    let footer = SstFooter::decode(&block)?;
+    if !loader.loaded.get() {
+      self
+        .coalesce_evicted_tail_meta(obj_key, shard, meta, footer_off, &footer)
+        .await?;
+    }
+    Ok(footer)
+  }
+
+  async fn coalesce_evicted_tail_meta(
+    &self,
+    obj_key: &ObjKey,
+    shard: ShardId,
+    meta: &SstMeta,
+    footer_off: u64,
+    footer: &SstFooter,
+  ) -> LsmResult<()> {
+    let tail_off = meta
+      .size_byte
+      .saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
+    let filter_in_tail = footer.filter_len > 0
+      && footer.filter_len <= MAX_BLOCK_BYTE
+      && footer.filter_off >= tail_off
+      && footer
+        .filter_off
+        .saturating_add(u64::from(footer.filter_len))
+        <= footer_off;
+    let index_in_tail = footer.index_len > 0
+      && footer.index_len <= MAX_BLOCK_BYTE
+      && footer.index_off >= tail_off
+      && footer.index_off.saturating_add(u64::from(footer.index_len)) <= footer_off;
+    if !(filter_in_tail && index_in_tail) {
+      return Ok(());
+    }
+    let filter_key = BlockKey {
+      shard,
+      sst_id: meta.sst_id,
+      block_off: footer.filter_off,
+      block_len: footer.filter_len,
+      kind: BlockKind::Filter,
+    };
+    let index_key = BlockKey {
+      shard,
+      sst_id: meta.sst_id,
+      block_off: footer.index_off,
+      block_len: footer.index_len,
+      kind: BlockKind::Index,
+    };
+    let filter_missing = self
+      .inner
+      .cache
+      .get(filter_key)
+      .await
+      .map_err(|e| LsmErr::Cache(e.to_string().into()))?
+      .is_none();
+    let index_missing = self
+      .inner
+      .cache
+      .get(index_key)
+      .await
+      .map_err(|e| LsmErr::Cache(e.to_string().into()))?
+      .is_none();
+    if !filter_missing && !index_missing {
+      return Ok(());
+    }
+    let (target_key, return_kind) = if filter_missing {
+      (filter_key, BlockKind::Filter)
+    } else {
+      (index_key, BlockKind::Index)
+    };
+    let tail_loader = TailFooterLoader {
+      obj: &self.inner.obj,
+      obj_key,
+      shard,
+      meta,
+      footer_off,
+      cache: &self.inner.cache,
+      return_kind,
+      loaded: Cell::new(false),
+      raw_err: RefCell::new(None),
+    };
+    if let Err(cache_err) = self
+      .inner
+      .cache
+      .get_or_load(target_key, &tail_loader, CacheHint::MetaHigh)
+      .await
+    {
+      if let Some(raw_err) = tail_loader.raw_err.borrow_mut().take() {
+        return Err(raw_err);
+      }
+      return Err(LsmErr::Cache(cache_err.to_string().into()));
+    }
+    Ok(())
   }
 
   pub(crate) async fn fetch_block(

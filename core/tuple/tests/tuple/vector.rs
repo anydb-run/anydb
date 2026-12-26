@@ -1,4 +1,4 @@
-//! `VectorFloat32` wire layout and TiKV distance kernels.
+//! `VectorFloat32` wire layout and `vec_dist` distance kernels.
 
 use core::mem::size_of;
 
@@ -10,7 +10,7 @@ const DIM_LEN: usize = size_of::<u32>();
 const ELEMENT_LEN: usize = size_of::<f32>();
 
 #[test]
-fn layout_matches_tikv() -> TestResult {
+fn layout_matches_wire_spec() -> TestResult {
   let vector = VectorFloat32::from_f32(&[1.0, 2.0])?;
   let mut encoded = Vec::new();
   vector.encode(&mut encoded);
@@ -83,7 +83,7 @@ fn reject_non_finite_vector() {
 }
 
 #[test]
-fn distance_kernel_matches_tikv() -> TestResult {
+fn distance_kernel_matches_vec_dist() -> TestResult {
   let left = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
   let right = VectorFloat32Ref::from_f32(&[4.0, 6.0])?;
 

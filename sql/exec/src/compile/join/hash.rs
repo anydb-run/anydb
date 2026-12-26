@@ -112,18 +112,6 @@ where
     };
     let raw_residual = (!residual_li.is_empty())
       .then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect()));
-    let semi_opt = (!build_left && matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi))
-      .then(|| {
-        self.try_build_semi_partial_agg(
-          join.right,
-          left.schema(),
-          right.schema(),
-          &build_key_li,
-          &residual_li,
-        )
-      })
-      .transpose()?
-      .flatten();
     let (build_exec, probe_exec, build_keys, probe_keys, exec_kind, residual_pred) = if build_left {
       let left_len = left.schema().len();
       let right_len = right.schema().len();
@@ -141,8 +129,8 @@ where
         );
       }
       let col_map = Rc::new(col_map);
-      let residual_pred = raw_residual
-        .map(|pred| self.remap_predicate_col_map(pred, Rc::clone(&col_map)));
+      let residual_pred =
+        raw_residual.map(|pred| self.remap_predicate_col_map(pred, Rc::clone(&col_map)));
       let flipped = match join.kind {
         AstJoinKind::Semi => JoinKind::RightSemi,
         AstJoinKind::AntiSemi => JoinKind::RightAnti,
@@ -157,24 +145,17 @@ where
         residual_pred,
       )
     } else {
-      let (build_exec, build_keys, residual_pred) =
-        semi_opt.unwrap_or_else(|| (Box::new(right), build_key_li, raw_residual));
       (
-        build_exec,
+        Box::new(right),
         Box::new(left),
-        build_keys,
+        build_key_li,
         probe_key_li,
         kind,
-        residual_pred,
+        raw_residual,
       )
     };
     let mut exec = HashJoinExec::new(
-      build_exec,
-      probe_exec,
-      build_keys,
-      probe_keys,
-      exec_kind,
-      out_ty,
+      build_exec, probe_exec, build_keys, probe_keys, exec_kind, out_ty,
     )
     .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
     .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
@@ -193,11 +174,7 @@ where
   }
 
   /// Remaps residual expression columns from `left || right` to `probe || build`.
-  fn remap_predicate_col_map(
-    &self,
-    pred: Predicate,
-    col_map: Rc<Vec<u32>>,
-  ) -> Predicate {
+  fn remap_predicate_col_map(&self, pred: Predicate, col_map: Rc<Vec<u32>>) -> Predicate {
     fn remap_scalar(expr: ScalarExpr, col_map: &Rc<Vec<u32>>) -> ScalarExpr {
       match expr {
         ScalarExpr::Col(col) => ScalarExpr::Col(

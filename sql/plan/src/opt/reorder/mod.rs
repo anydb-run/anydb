@@ -34,7 +34,7 @@ use tree::{
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, StmtKind},
-  opt::{join::JoinKindPlan, splitter::RuntimeFilterHint},
+  opt::join::{JoinKindPlan, RuntimeFilterHint},
 };
 
 /// Result of running [`reorder_join`] on a bound plan.

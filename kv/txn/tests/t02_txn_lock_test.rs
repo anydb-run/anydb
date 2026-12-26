@@ -571,7 +571,7 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
     let mut holder = store.begin(None).await.unwrap();
     holder
       .lock_keys(
-        &[b"sim_k"],
+        &[b"k_sim"],
         LockMode::Exclusive,
         LockWaitPolicy::NoWait,
         None,
@@ -588,7 +588,7 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
       let mut waiter = s1.begin(None).await.unwrap();
       let res = waiter
         .lock_keys(
-          &[b"sim_k"],
+          &[b"k_sim"],
           LockMode::Exclusive,
           LockWaitPolicy::Block,
           Some(deadline),
@@ -602,7 +602,7 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
     yield_now().await;
     sleep(Duration::from_millis(15)).await;
     assert_eq!(try_now_ms(), Ok(115));
-    assert_eq!(store.waiter_cnt_on(b"sim_k"), 1);
+    assert_eq!(store.waiter_cnt_on(b"k_sim"), 1);
 
     // Advance to 119ms and unlock -> waiter succeeds before 120ms deadline.
     sleep(Duration::from_millis(4)).await;
@@ -614,7 +614,7 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
     let mut holder2 = store.begin(None).await.unwrap();
     holder2
       .lock_keys(
-        &[b"sim_k2"],
+        &[b"k_sim2"],
         LockMode::Exclusive,
         LockWaitPolicy::NoWait,
         None,
@@ -626,7 +626,7 @@ fn t02_if39_controllable_clock_exact_deadline_boundary() {
     assert_eq!(
       waiter2
         .lock_keys(
-          &[b"sim_k2"],
+          &[b"k_sim2"],
           LockMode::Exclusive,
           LockWaitPolicy::Block,
           Some(deadline2),

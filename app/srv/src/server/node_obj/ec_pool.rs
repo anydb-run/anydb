@@ -1,7 +1,11 @@
 //! Cluster-wide erasure-coded pool discovery, layout persistence, and cold-start recovery (`IF131` + `IF184` + `IF187`).
 
 use core::{fmt::Write as _, time::Duration};
-use std::{net::SocketAddr, rc::Rc, time::Instant};
+use std::{
+  net::{IpAddr, SocketAddr},
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_net::Shutdown;
 use anydb_obj_pool::{
@@ -13,7 +17,6 @@ use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use hio::spawn_local;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
-use serde::{Deserialize, Serialize};
 
 use super::{
   POOL_LAYOUT_KEY,
@@ -29,12 +32,100 @@ use crate::{
 };
 
 const EC_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const EC_LAYOUT_MAGIC: [u8; 4] = *b"PECL";
+const EC_LAYOUT_VERSION: u8 = 1;
+const EC_LAYOUT_HDR_LEN: usize = 8;
+const EC_LAYOUT_CRC_LEN: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedEcLayout {
-  ec_k: u8,
-  ec_m: u8,
-  slots: Vec<String>,
+/// Decoded metadata header and drive UUID slots from persisted `sys/node/pool_layout` (`DF1_11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcPoolLayout {
+  /// Configured data shard count (`k`).
+  pub ec_k: u8,
+  /// Configured parity shard count (`m`).
+  pub ec_m: u8,
+  /// Ordered 16-byte drive volume UUIDs across all erasure sets.
+  pub slots: Vec<[u8; 16]>,
+}
+
+#[derive(Clone)]
+struct SlotStore {
+  uuid: [u8; 16],
+  store: NodeObjDrive,
+}
+
+#[inline]
+const fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
+  let mut crc = !0_u32;
+  let mut idx = 0_usize;
+  while idx < bytes.len() {
+    crc ^= bytes[idx] as u32;
+    let mut bit = 0_u8;
+    while bit < 8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+      bit += 1;
+    }
+    idx += 1;
+  }
+  !crc
+}
+
+fn encode_ec_layout(layout: &EcPoolLayout) -> Vec<u8> {
+  let payload = icode::encode(&layout.slots);
+  let mut out = Vec::with_capacity(EC_LAYOUT_HDR_LEN + payload.len() + EC_LAYOUT_CRC_LEN);
+  out.extend_from_slice(&EC_LAYOUT_MAGIC);
+  out.push(EC_LAYOUT_VERSION);
+  out.push(layout.ec_k);
+  out.push(layout.ec_m);
+  out.push(0);
+  out.extend_from_slice(&payload);
+  let crc = crc32c_castagnoli(&out);
+  out.extend_from_slice(&crc.to_le_bytes());
+  out
+}
+
+/// Decodes and verifies a `PECL` binary `sys/node/pool_layout` payload (`DF1_11`).
+///
+/// # Errors
+///
+/// Returns [`Error::Server`] if magic, version, flags, CRC32C, or `icode` decoding fails.
+pub fn decode_ec_pool_layout(raw: &[u8]) -> Result<EcPoolLayout> {
+  if raw.len() < EC_LAYOUT_HDR_LEN + EC_LAYOUT_CRC_LEN {
+    return Err(Error::Server(format!(
+      "corrupt {POOL_LAYOUT_KEY}: truncated layout frame ({} bytes)",
+      raw.len()
+    )));
+  }
+  if raw[..4] != EC_LAYOUT_MAGIC {
+    return Err(Error::Server(format!(
+      "corrupt {POOL_LAYOUT_KEY}: invalid layout magic"
+    )));
+  }
+  if raw[4] != EC_LAYOUT_VERSION || raw[7] != 0 {
+    return Err(Error::Server(format!(
+      "corrupt {POOL_LAYOUT_KEY}: unsupported layout version {} flags {:#x}",
+      raw[4], raw[7]
+    )));
+  }
+  let (body, crc_tail) = raw.split_at(raw.len() - EC_LAYOUT_CRC_LEN);
+  let expected_crc = u32::from_le_bytes([crc_tail[0], crc_tail[1], crc_tail[2], crc_tail[3]]);
+  let actual_crc = crc32c_castagnoli(body);
+  if actual_crc != expected_crc {
+    return Err(Error::Server(format!(
+      "corrupt {POOL_LAYOUT_KEY}: crc32c mismatch (expected {expected_crc:#010x}, actual {actual_crc:#010x})"
+    )));
+  }
+  let slots: Vec<[u8; 16]> = icode::decode(&body[EC_LAYOUT_HDR_LEN..]).map_err(|err| {
+    Error::Server(format!(
+      "corrupt {POOL_LAYOUT_KEY}: icode decode failed: {err}"
+    ))
+  })?;
+  Ok(EcPoolLayout {
+    ec_k: raw[5],
+    ec_m: raw[6],
+    slots,
+  })
 }
 
 fn format_vol_endpoint(vol_uuid: [u8; 16]) -> String {
@@ -50,7 +141,7 @@ fn register_drive_uuid(
   seen: &mut HashSet<[u8; 16]>,
   uuid: [u8; 16],
   label: &str,
-) -> Result<String> {
+) -> Result<[u8; 16]> {
   if uuid == [0; 16] {
     return Err(Error::Invalid(format!(
       "drive `{label}` reported uninitialized zero vol_uuid"
@@ -62,14 +153,14 @@ fn register_drive_uuid(
       format_vol_endpoint(uuid)
     )));
   }
-  Ok(format_vol_endpoint(uuid))
+  Ok(uuid)
 }
 
 fn build_initial_ec_sets(
-  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
   ec_k: u8,
   ec_m: u8,
-) -> Result<Vec<ErasureSetCfg<NodeObjDrive>>> {
+) -> Result<Vec<ErasureSetCfg<SlotStore>>> {
   let set_width = usize::from(ec_k) + usize::from(ec_m);
   let total_drives: usize = host_drive_li.iter().map(Vec::len).sum();
   if total_drives < set_width || !total_drives.is_multiple_of(set_width) {
@@ -77,39 +168,10 @@ fn build_initial_ec_sets(
       "EC profile ({ec_k}+{ec_m}={set_width} drives/set) mismatches mounted cluster drive count {total_drives}"
     )));
   }
-  if host_drive_li.len() == 1 {
-    let set = host_interleaved_set(SetId(1), host_drive_li)
-      .map_err(|err| Error::Invalid(format!("EC host_interleaved_set failed: {err}")))?;
-    return Ok(vec![set]);
-  }
-  let per_host = host_drive_li[0].len();
-  if set_width.is_multiple_of(per_host) {
-    if host_drive_li.iter().any(|h| h.len() != per_host) {
-      return Err(Error::Invalid(format!(
-        "remote host drive count mismatch against local drive count {per_host}"
-      )));
-    }
-    let hosts_per_set = (set_width / per_host).max(1);
-    if !host_drive_li.len().is_multiple_of(hosts_per_set) {
-      return Err(Error::Invalid(format!(
-        "cluster host count {} is not divisible by {hosts_per_set} hosts/set",
-        host_drive_li.len()
-      )));
-    }
-    host_drive_li
-      .chunks_exact(hosts_per_set)
-      .enumerate()
-      .map(|(sidx, chunk)| {
-        let sid = SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX));
-        host_interleaved_set(sid, chunk.to_vec()).map_err(|err| {
-          Error::Invalid(format!("EC host_interleaved_set `{}` failed: {err}", sid.0))
-        })
-      })
-      .collect()
-  } else {
+  if host_drive_li.len() == 1 || !set_width.is_multiple_of(host_drive_li[0].len()) {
     let interleaved = host_interleaved_set(SetId(1), host_drive_li)
       .map_err(|err| Error::Invalid(format!("EC host_interleaved_set failed: {err}")))?;
-    Ok(
+    return Ok(
       interleaved
         .drive_li
         .chunks_exact(set_width)
@@ -119,8 +181,30 @@ fn build_initial_ec_sets(
           drive_li: chunk.to_vec(),
         })
         .collect(),
-    )
+    );
   }
+  let per_host = host_drive_li[0].len();
+  if host_drive_li.iter().any(|h| h.len() != per_host) {
+    return Err(Error::Invalid(format!(
+      "remote host drive count mismatch against local drive count {per_host}"
+    )));
+  }
+  let hosts_per_set = (set_width / per_host).max(1);
+  if !host_drive_li.len().is_multiple_of(hosts_per_set) {
+    return Err(Error::Invalid(format!(
+      "cluster host count {} is not divisible by {hosts_per_set} hosts/set",
+      host_drive_li.len()
+    )));
+  }
+  host_drive_li
+    .chunks_exact(hosts_per_set)
+    .enumerate()
+    .map(|(sidx, chunk)| {
+      let sid = SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX));
+      host_interleaved_set(sid, chunk.to_vec())
+        .map_err(|err| Error::Invalid(format!("EC host_interleaved_set `{}` failed: {err}", sid.0)))
+    })
+    .collect()
 }
 
 async fn gather_cluster_ec_drives(
@@ -128,7 +212,7 @@ async fn gather_cluster_ec_drives(
   core_idx: usize,
   local_drives: &[LocalDiskObj],
   stop: &Shutdown,
-) -> Result<Vec<Vec<DriveSpec<NodeObjDrive>>>> {
+) -> Result<Vec<Vec<DriveSpec<SlotStore>>>> {
   let self_obj_addr = cfg.node.peer_listen.map(|b| service_peer_addr(b, 1));
   let mut host_addr_li = cfg.node.obj_peer_li.clone();
   let single_local = host_addr_li.is_empty();
@@ -139,14 +223,26 @@ async fn gather_cluster_ec_drives(
   {
     host_addr_li.push(self_addr);
   }
-  host_addr_li.sort_by_key(|a| (a.ip().to_string(), a.port()));
+  host_addr_li.sort_by_key(|a| {
+    let ip_key = match a.ip() {
+      IpAddr::V4(v4) => (0_u8, u128::from(u32::from(v4))),
+      IpAddr::V6(v6) => (1_u8, u128::from(v6)),
+    };
+    (ip_key, a.port())
+  });
   host_addr_li.dedup();
 
   let mut seen_uuid = HashSet::new();
   let mut local_specs = Vec::with_capacity(local_drives.len());
   for (idx, d) in local_drives.iter().enumerate() {
-    let ep = register_drive_uuid(&mut seen_uuid, d.vol_uuid(), &format!("local-d{idx}"))?;
-    local_specs.push(DriveSpec::new(ep, NodeObjDrive::Local(d.clone())));
+    let uuid = register_drive_uuid(&mut seen_uuid, d.vol_uuid(), &format!("local-d{idx}"))?;
+    local_specs.push(DriveSpec::new(
+      format_vol_endpoint(uuid),
+      SlotStore {
+        uuid,
+        store: NodeObjDrive::Local(d.clone()),
+      },
+    ));
   }
   if single_local {
     return Ok(vec![local_specs]);
@@ -214,7 +310,7 @@ async fn gather_cluster_ec_drives(
     }
     let mut remote_specs = Vec::with_capacity(desc.drive_li.len());
     for info in desc.drive_li {
-      let ep = register_drive_uuid(
+      let uuid = register_drive_uuid(
         &mut seen_uuid,
         info.vol_uuid,
         &format!("peer#{peer_addr}-d{}", info.drive_id),
@@ -224,7 +320,13 @@ async fn gather_cluster_ec_drives(
         info.drive_id,
         Duration::from_secs(5),
       );
-      remote_specs.push(DriveSpec::new(ep, NodeObjDrive::Remote(Rc::new(cli))));
+      remote_specs.push(DriveSpec::new(
+        format_vol_endpoint(uuid),
+        SlotStore {
+          uuid,
+          store: NodeObjDrive::Remote(Rc::new(cli)),
+        },
+      ));
     }
     host_drive_li.push(remote_specs);
   }
@@ -234,17 +336,35 @@ async fn gather_cluster_ec_drives(
   if host_drive_li.len() > 1 {
     host_drive_li.sort_by(|a, b| {
       a.iter()
-        .map(|d| d.endpoint.as_ref())
+        .map(|d| d.store.uuid)
         .min()
-        .cmp(&b.iter().map(|d| d.endpoint.as_ref()).min())
+        .cmp(&b.iter().map(|d| d.store.uuid).min())
     });
   }
   Ok(host_drive_li)
 }
 
+fn unwrap_ec_sets(sets: Vec<ErasureSetCfg<SlotStore>>) -> Vec<ErasureSetCfg<NodeObjDrive>> {
+  sets
+    .into_iter()
+    .map(|set| ErasureSetCfg {
+      set_id: set.set_id,
+      drive_li: set
+        .drive_li
+        .into_iter()
+        .map(|d| DriveSpec {
+          endpoint: d.endpoint,
+          online: d.online,
+          store: d.store.store,
+        })
+        .collect(),
+    })
+    .collect()
+}
+
 fn restore_ec_sets(
-  stored: &PersistedEcLayout,
-  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  stored: &EcPoolLayout,
+  host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
   ec_k: u8,
   ec_m: u8,
 ) -> Result<Vec<ErasureSetCfg<NodeObjDrive>>> {
@@ -265,20 +385,29 @@ fn restore_ec_sets(
       "EC profile ({ec_k}+{ec_m}={set_width} drives/set) mismatches mounted cluster drive count {total_drives}"
     )));
   }
-  let mut drive_map: HashMap<String, NodeObjDrive> = HashMap::with_capacity(total_drives);
+  let mut drive_map: HashMap<[u8; 16], DriveSpec<NodeObjDrive>> =
+    HashMap::with_capacity(total_drives);
   for host in host_drive_li {
     for spec in host {
-      drive_map.insert(spec.endpoint.as_ref().to_owned(), spec.store);
+      drive_map.insert(
+        spec.store.uuid,
+        DriveSpec {
+          endpoint: spec.endpoint,
+          online: spec.online,
+          store: spec.store.store,
+        },
+      );
     }
   }
   let mut ordered_li = Vec::with_capacity(stored.slots.len());
-  for slot_ep in &stored.slots {
-    let Some(store) = drive_map.remove(slot_ep.as_str()) else {
+  for &slot_uuid in &stored.slots {
+    let Some(spec) = drive_map.remove(&slot_uuid) else {
       return Err(Error::Invalid(format!(
-        "persisted EC pool layout mismatch: slot `{slot_ep}` missing or duplicated among mounted volumes"
+        "persisted EC pool layout mismatch: slot `{}` missing or duplicated among mounted volumes",
+        format_vol_endpoint(slot_uuid)
       )));
     };
-    ordered_li.push(DriveSpec::new(slot_ep.as_str(), store));
+    ordered_li.push(spec);
   }
   Ok(
     ordered_li
@@ -318,19 +447,18 @@ async fn cold_start_backoff(writer_id: u64, attempt: usize, stop: &Shutdown) -> 
 
 fn decode_and_restore_layout(
   raw: &[u8],
-  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
   ec_k: u8,
   ec_m: u8,
 ) -> Result<Vec<ErasureSetCfg<NodeObjDrive>>> {
-  let stored: PersistedEcLayout = sonic_rs::from_slice(raw)
-    .map_err(|err| Error::Server(format!("corrupt {POOL_LAYOUT_KEY}: {err}")))?;
+  let stored = decode_ec_pool_layout(raw)?;
   restore_ec_sets(&stored, host_drive_li, ec_k, ec_m)
 }
 
 async fn resolve_or_persist_ec_layout(
   meta_store: &NodePoolMetaStore,
   local_drives: &[LocalDiskObj],
-  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
   ec: (u8, u8),
   writer_id: u64,
   stop: &Shutdown,
@@ -362,15 +490,14 @@ async fn resolve_or_persist_ec_layout(
         let initial_sets = build_initial_ec_sets(host_drive_li.clone(), ec_k, ec_m)?;
         let slots = initial_sets
           .iter()
-          .flat_map(|s| s.drive_li.iter().map(|d| d.endpoint.as_ref().to_owned()))
+          .flat_map(|s| s.drive_li.iter().map(|d| d.store.uuid))
           .collect();
-        let encoded = sonic_rs::to_vec(&PersistedEcLayout { ec_k, ec_m, slots })
-          .map_err(|err| Error::Server(format!("encode pool_layout failed: {err}")))?;
+        let encoded = encode_ec_layout(&EcPoolLayout { ec_k, ec_m, slots });
         match meta_store
           .put(&layout_key, &encoded, PutCond::if_absent())
           .await
         {
-          Ok(_) => return Ok(initial_sets),
+          Ok(_) => return Ok(unwrap_ec_sets(initial_sets)),
           Err(ref err) if is_transient_cold_start_err(err) => {
             match meta_store.get(&layout_key).await {
               Ok(obj) => return decode_and_restore_layout(&obj.data, host_drive_li, ec_k, ec_m),
@@ -412,7 +539,20 @@ pub(super) async fn open_persisted_ec_pool(
   let host_drive_li = gather_cluster_ec_drives(cfg, core_idx, local_drives, stop).await?;
   let writer_id = derive_meta_writer_id(cfg, &primary);
   let meta_store = if host_drive_li.len() > 1 {
-    NodePoolMetaStore::replicated_from_hosts(&host_drive_li, writer_id)
+    let raw_hosts: Vec<Vec<DriveSpec<NodeObjDrive>>> = host_drive_li
+      .iter()
+      .map(|host| {
+        host
+          .iter()
+          .map(|d| DriveSpec {
+            endpoint: d.endpoint.clone(),
+            online: d.online,
+            store: d.store.store.clone(),
+          })
+          .collect()
+      })
+      .collect();
+    NodePoolMetaStore::replicated_from_hosts(&raw_hosts, writer_id)
       .map_err(|err| Error::Invalid(format!("init replicated pool metadata failed: {err}")))?
   } else {
     NodePoolMetaStore::Single(primary)

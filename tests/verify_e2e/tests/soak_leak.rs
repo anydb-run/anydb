@@ -22,7 +22,7 @@ use anydb_base::{
   TimeoutBudget, TimeoutCeiling,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, tier2::Tier2State};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
@@ -66,7 +66,10 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role.clone()).identity.clone();
+    let auth = try_auth_lookup(org, database, role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut listener_session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;

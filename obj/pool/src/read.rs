@@ -1,9 +1,9 @@
 //! Hedged chunked EC reads, post-compression CRC32C verification, decompression, and range reads.
 
-use core::ops::Range;
+use core::{cell::RefCell, ops::Range};
 use std::time::Duration;
 
-use anydb_obj_ec::map_range;
+use anydb_obj_ec::{EcErr, map_range};
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
 use crc32c_simd::crc32c;
 
@@ -12,12 +12,43 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::{
-    CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, join_boxed_concurrent,
-    read_quorum_hedged, read_with_timeout,
+    CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, find_valid_k_subset,
+    join_boxed_concurrent, merge_shard_slots, read_quorum_hedged, read_with_timeout,
   },
-  io::{ReadTarget, loc_to_meta, to_tier_codec},
+  io::{ReadTarget, loc_to_meta, to_tier_codec, verify_chunk_crc_and_raw_len},
   types::{ChunkMeta, ObjLocator, PoolCodec},
 };
+
+const MAX_SUBSET_TRIALS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ShardReadReq<'a> {
+  key: &'a ObjKey,
+  loc: ObjLocator,
+  chunk_idx: usize,
+  range: Option<RangeSpec>,
+  expected_len: usize,
+}
+
+fn try_reconstruct_verified_subset(
+  codec: &PoolCodec,
+  shard_li: &[Option<Vec<u8>>],
+  work_li: &mut [Option<Vec<u8>>],
+  subset: &[usize],
+  stored_len: usize,
+  expected: u32,
+) -> PoolResult<Vec<u8>> {
+  work_li.iter_mut().for_each(|s| *s = None);
+  for &idx in subset {
+    work_li[idx] = shard_li[idx].clone();
+  }
+  let data = codec.reconstruct_data(work_li, stored_len)?;
+  let actual = crc32c(&data);
+  if actual != expected {
+    return Err(PoolErr::Obj(ObjErr::Corrupt { expected, actual }));
+  }
+  Ok(data)
+}
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Atomically reads payload and metadata for `key` from one committed generation.
@@ -35,6 +66,143 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(data)
   }
 
+  async fn fetch_shard_candidates(
+    &self,
+    req: ShardReadReq<'_>,
+    opts: HedgeOpts,
+    candidates: &[HedgeCandidate<'_, &B>],
+    tried: Option<&RefCell<Vec<bool>>>,
+  ) -> Vec<Option<Vec<u8>>> {
+    read_quorum_hedged(
+      opts,
+      candidates,
+      |drive, shard_idx| {
+        if let Some(flags) = tried {
+          flags.borrow_mut()[shard_idx] = true;
+        }
+        async move {
+          let shard_key = make_chunk_shard_key(
+            req.loc.pool_id,
+            req.loc.set_id,
+            req.loc.version,
+            req.chunk_idx,
+            req.key,
+            shard_idx,
+          )?;
+          let data = match req.range {
+            Some(spec) => drive.range_read(&shard_key, spec).await?,
+            None => drive.get(&shard_key).await?.data,
+          };
+          if data.len() != req.expected_len {
+            return Err(ObjErr::Corrupt {
+              expected: req.expected_len as u32,
+              actual: data.len() as u32,
+            });
+          }
+          Ok(data)
+        }
+      },
+      |ep, elapsed| self.record_drive_ok(ep, elapsed),
+      |ep| self.record_drive_slow(ep),
+      |ep| self.record_drive_err(ep),
+    )
+    .await
+  }
+
+  async fn fill_remaining_and_fallback(
+    &self,
+    req: ShardReadReq<'_>,
+    target: &ReadTarget<B>,
+    shard_li: &mut [Option<Vec<u8>>],
+    skip_primary: &[bool],
+  ) {
+    let (read_timeout, _, slow_threshold) = self.read_timings();
+    for (drives, skip) in [
+      (&target.drive_li, Some(skip_primary)),
+      (&target.fallback_li, None),
+    ] {
+      let extra: Vec<_> = drives
+        .iter()
+        .enumerate()
+        .filter_map(|(shard_idx, (ep, drive_opt))| {
+          let skipped = skip.is_some_and(|flags| flags[shard_idx]);
+          if shard_li[shard_idx].is_some() || skipped {
+            return None;
+          }
+          drive_opt.as_ref().map(|ctx| HedgeCandidate {
+            shard_idx,
+            endpoint: ep.as_ref(),
+            ctx,
+          })
+        })
+        .collect();
+      if extra.is_empty() {
+        continue;
+      }
+      let opts = HedgeOpts {
+        quorum: extra.len(),
+        total_slots: shard_li.len(),
+        read_timeout,
+        hedge_delay: Duration::ZERO,
+        slow_threshold,
+      };
+      let mut fetched = self.fetch_shard_candidates(req, opts, &extra, None).await;
+      merge_shard_slots(shard_li, &mut fetched);
+    }
+  }
+
+  fn flag_corrupt_excluded_drives(
+    &self,
+    target: &ReadTarget<B>,
+    shard_li: &[Option<Vec<u8>>],
+    present: &[usize],
+    chosen: &[usize],
+    chunk: ChunkMeta,
+  ) -> bool {
+    if chosen.is_empty() || present.len() <= chosen.len() {
+      return false;
+    }
+    let mut found_corrupt = false;
+    let mut chosen_mask = vec![false; shard_li.len()];
+    for &idx in chosen {
+      chosen_mask[idx] = true;
+    }
+    let mut probe = chosen.to_vec();
+    let mut work = vec![None; shard_li.len()];
+    for &bad_idx in present {
+      if chosen_mask[bad_idx] {
+        continue;
+      }
+      probe[0] = bad_idx;
+      if try_reconstruct_verified_subset(
+        &target.codec,
+        shard_li,
+        &mut work,
+        &probe,
+        chunk.stored_len as usize,
+        chunk.stored_crc32c,
+      )
+      .is_err()
+      {
+        found_corrupt = true;
+        if let Some(ep) = target
+          .drive_li
+          .get(bad_idx)
+          .and_then(|(ep, d)| d.as_ref().map(|_| ep.as_ref()))
+          .or_else(|| {
+            target
+              .fallback_li
+              .get(bad_idx)
+              .and_then(|(ep, d)| d.as_ref().map(|_| ep.as_ref()))
+          })
+        {
+          self.record_drive_corrupt(ep);
+        }
+      }
+    }
+    found_corrupt
+  }
+
   pub(crate) async fn read_chunk_reconstructed(
     &self,
     key: &ObjKey,
@@ -44,103 +212,95 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   ) -> PoolResult<Vec<u8>> {
     let total_slots = target.drive_li.len();
     let quorum = usize::from(target.codec.profile().data_cnt);
+    let expected_len = match &target.codec {
+      PoolCodec::Direct { .. } => chunk.stored_len as usize,
+      PoolCodec::Ec(ec) => ec.profile().shard_len(u64::from(chunk.stored_len)) as usize,
+    };
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
     let mut candidates = Vec::with_capacity(total_slots);
     for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
-      if let Some(drive) = drive_opt.as_ref() {
+      if let Some(ctx) = drive_opt.as_ref() {
         candidates.push(HedgeCandidate {
           shard_idx,
           endpoint: ep.as_ref(),
-          ctx: drive,
+          ctx,
         });
       }
     }
 
-    let loc = target.loc;
-    let mut shard_li = read_quorum_hedged(
-      HedgeOpts {
-        quorum,
-        total_slots,
-        read_timeout,
-        hedge_delay,
-        slow_threshold,
-      },
-      &candidates,
-      |drive, shard_idx| async move {
-        let shard_key = make_chunk_shard_key(
-          loc.pool_id,
-          loc.set_id,
-          loc.version,
-          chunk_idx,
-          key,
-          shard_idx,
-        )?;
-        drive.get(&shard_key).await.map(|obj| obj.data)
-      },
-      |ep, elapsed| self.record_drive_ok(ep, elapsed),
-      |ep| self.record_drive_slow(ep),
-      |ep| self.record_drive_err(ep),
-    )
-    .await;
-    match target
-      .codec
-      .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+    let req = ShardReadReq {
+      key,
+      loc: target.loc,
+      chunk_idx,
+      range: None,
+      expected_len,
+    };
+    let tried_primary = RefCell::new(vec![false; total_slots]);
+    let opts = HedgeOpts {
+      quorum,
+      total_slots,
+      read_timeout,
+      hedge_delay,
+      slow_threshold,
+    };
+    let mut shard_li = self
+      .fetch_shard_candidates(req, opts, &candidates, Some(&tried_primary))
+      .await;
+
+    let raw_present: Vec<bool> = shard_li.iter().map(Option::is_some).collect();
+    if raw_present.iter().filter(|b| **b).count() >= quorum
+      && let Ok(stored) = target
+        .codec
+        .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+      && crc32c(&stored) == chunk.stored_crc32c
     {
-      Ok(data) => Ok(data),
-      Err(PoolErr::Ec(anydb_obj_ec::EcErr::TooManyMissing { .. })) => {
-        let mut fb_candidates = Vec::new();
-        for (shard_idx, (ep, drive_opt)) in target.fallback_li.iter().enumerate() {
-          if shard_li[shard_idx].is_none()
-            && let Some(drive) = drive_opt.as_ref()
-          {
-            fb_candidates.push(HedgeCandidate {
-              shard_idx,
-              endpoint: ep.as_ref(),
-              ctx: drive,
-            });
-          }
-        }
-        if !fb_candidates.is_empty() {
-          let have_cnt = shard_li.iter().filter(|s| s.is_some()).count();
-          let missing_needed = quorum.saturating_sub(have_cnt).max(1);
-          let mut fb_shards = read_quorum_hedged(
-            HedgeOpts {
-              quorum: missing_needed,
-              total_slots,
-              read_timeout,
-              hedge_delay,
-              slow_threshold,
-            },
-            &fb_candidates,
-            |drive, shard_idx| async move {
-              let shard_key = make_chunk_shard_key(
-                loc.pool_id,
-                loc.set_id,
-                loc.version,
-                chunk_idx,
-                key,
-                shard_idx,
-              )?;
-              drive.get(&shard_key).await.map(|obj| obj.data)
-            },
-            |ep, elapsed| self.record_drive_ok(ep, elapsed),
-            |ep| self.record_drive_slow(ep),
-            |ep| self.record_drive_err(ep),
-          )
-          .await;
-          for (dst, src) in shard_li.iter_mut().zip(fb_shards.iter_mut()) {
-            if dst.is_none() {
-              *dst = src.take();
-            }
-          }
-        }
-        target
-          .codec
-          .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+      if raw_present.iter().any(|&ok| !ok) {
+        self.enqueue_repair_key(key);
       }
-      Err(err) => Err(err),
+      return Ok(stored);
     }
+    for (slot, had) in shard_li.iter_mut().zip(&raw_present) {
+      if !*had {
+        *slot = None;
+      }
+    }
+
+    let skip_primary = tried_primary.into_inner();
+    self
+      .fill_remaining_and_fallback(req, target, &mut shard_li, &skip_primary)
+      .await;
+
+    let present: Vec<usize> = shard_li
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx))
+      .collect();
+    let init_err = PoolErr::Ec(EcErr::TooManyMissing {
+      missing: total_slots.saturating_sub(present.len()),
+      max_parity: total_slots.saturating_sub(quorum),
+    });
+    if present.len() < quorum {
+      return Err(init_err);
+    }
+    let mut work = vec![None; total_slots];
+    let (data, chosen) =
+      find_valid_k_subset(&present, quorum, MAX_SUBSET_TRIALS, init_err, |sub| {
+        try_reconstruct_verified_subset(
+          &target.codec,
+          &shard_li,
+          &mut work,
+          sub,
+          chunk.stored_len as usize,
+          chunk.stored_crc32c,
+        )
+      })?;
+    let found_corrupt =
+      self.flag_corrupt_excluded_drives(target, &shard_li, &present, &chosen, chunk);
+    if found_corrupt || present.len() < total_slots {
+      self.enqueue_repair_key(key);
+    }
+    Ok(data)
   }
 
   pub(crate) async fn read_chunk_verified(
@@ -300,7 +460,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           key,
           target,
           hit.chunk_idx,
-          u64::from(hit.chunk.raw_len),
+          hit.chunk,
           RangeSpec {
             off: hit.slice_start as u64,
             len: slice_len as u32,
@@ -346,9 +506,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     key: &ObjKey,
     target: &ReadTarget<B>,
     chunk_idx: usize,
-    chunk_raw_len: u64,
+    chunk: ChunkMeta,
     range: RangeSpec,
   ) -> PoolResult<Vec<u8>> {
+    let chunk_raw_len = u64::from(chunk.raw_len);
     let loc = target.loc;
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
@@ -389,11 +550,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       read_timeout
     };
     let mut out = vec![0_u8; range.len as usize];
+    let mut chunk_failed = vec![false; target.drive_li.len()];
 
     for plan in plan_li {
       let mut slice_candidates = Vec::with_capacity(plan.slice_li.len());
       let mut slice_complete = true;
       for slice in &plan.slice_li {
+        if chunk_failed.get(slice.shard_idx).copied().unwrap_or(false) {
+          slice_complete = false;
+          break;
+        }
         let Some((ep, Some(drive))) = target.drive_li.get(slice.shard_idx) else {
           slice_complete = false;
           break;
@@ -409,7 +575,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         });
       }
 
-      let mut failed_shards = vec![false; target.drive_li.len()];
       if slice_complete {
         let slice_res = read_quorum_hedged(
           HedgeOpts {
@@ -431,7 +596,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             )?;
             let chunk = drive.range_read(&shard_key, req).await?;
             if chunk.len() != expected_len {
-              return Err(ObjErr::Backend("short shard slice read".into()));
+              return Err(ObjErr::Corrupt {
+                expected: expected_len as u32,
+                actual: chunk.len() as u32,
+              });
             }
             Ok(chunk)
           },
@@ -444,13 +612,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           if let Some(chunk) = &slice_res[slice.shard_idx] {
             out[slice.out_off..slice.out_off + slice.len].copy_from_slice(chunk);
           } else {
-            failed_shards[slice.shard_idx] = true;
+            chunk_failed[slice.shard_idx] = true;
             slice_complete = false;
           }
         }
       }
 
       if !slice_complete {
+        self.enqueue_repair_key(key);
         let total_stripes = chunk_raw_len.div_ceil(u64::from(profile.stripe_byte));
         let is_tail = plan.stripe_idx + 1 == total_stripes;
         let stripe_shard_len = if is_tail {
@@ -463,9 +632,24 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           len: stripe_shard_len as u32,
         };
         let mut stripe_candidates = Vec::with_capacity(target.drive_li.len());
-        for prioritize_failed in [false, true] {
+        let mut healthy_avail = 0_usize;
+        for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
+          if chunk_failed[shard_idx] {
+            continue;
+          }
+          let Some(drive) = drive_opt.as_ref() else {
+            continue;
+          };
+          healthy_avail += 1;
+          stripe_candidates.push(HedgeCandidate {
+            shard_idx,
+            endpoint: ep.as_ref(),
+            ctx: drive,
+          });
+        }
+        if healthy_avail < quorum {
           for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
-            if failed_shards[shard_idx] != prioritize_failed {
+            if !chunk_failed[shard_idx] {
               continue;
             }
             let Some(drive) = drive_opt.as_ref() else {
@@ -478,92 +662,71 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             });
           }
         }
-        let mut stripe_shards = read_quorum_hedged(
-          HedgeOpts {
-            quorum,
-            total_slots: target.drive_li.len(),
-            read_timeout,
-            hedge_delay,
-            slow_threshold,
-          },
-          &stripe_candidates,
-          |drive, shard_idx| async move {
-            let shard_key = make_chunk_shard_key(
-              loc.pool_id,
-              loc.set_id,
-              loc.version,
-              chunk_idx,
-              key,
-              shard_idx,
-            )?;
-            let chunk = drive.range_read(&shard_key, stripe_req).await?;
-            if chunk.len() != stripe_shard_len {
-              return Err(ObjErr::Backend("short stripe read".into()));
-            }
-            Ok(chunk)
-          },
-          |ep, elapsed| self.record_drive_ok(ep, elapsed),
-          |ep| self.record_drive_slow(ep),
-          |ep| self.record_drive_err(ep),
-        )
-        .await;
-        let have_cnt = stripe_shards.iter().filter(|s| s.is_some()).count();
-        if have_cnt < quorum {
-          let mut fb_candidates = Vec::new();
-          for (shard_idx, (ep, drive_opt)) in target.fallback_li.iter().enumerate() {
-            if stripe_shards[shard_idx].is_none()
-              && let Some(drive) = drive_opt.as_ref()
-            {
-              fb_candidates.push(HedgeCandidate {
-                shard_idx,
-                endpoint: ep.as_ref(),
-                ctx: drive,
-              });
-            }
+        let want_quorum = if healthy_avail > quorum {
+          quorum + 1
+        } else {
+          quorum
+        };
+        let req = ShardReadReq {
+          key,
+          loc,
+          chunk_idx,
+          range: Some(stripe_req),
+          expected_len: stripe_shard_len,
+        };
+        let tried_stripe = RefCell::new(vec![false; target.drive_li.len()]);
+        let mut stripe_shards = self
+          .fetch_shard_candidates(
+            req,
+            HedgeOpts {
+              quorum: want_quorum.min(stripe_candidates.len()),
+              total_slots: target.drive_li.len(),
+              read_timeout,
+              hedge_delay,
+              slow_threshold,
+            },
+            &stripe_candidates,
+            Some(&tried_stripe),
+          )
+          .await;
+        let skip_stripe = tried_stripe.into_inner();
+        for idx in 0..chunk_failed.len() {
+          if skip_stripe[idx] && stripe_shards[idx].is_none() {
+            chunk_failed[idx] = true;
           }
-          if !fb_candidates.is_empty() {
-            let mut fb_shards = read_quorum_hedged(
-              HedgeOpts {
-                quorum: quorum - have_cnt,
-                total_slots: target.drive_li.len(),
-                read_timeout,
-                hedge_delay,
-                slow_threshold,
-              },
-              &fb_candidates,
-              |drive, shard_idx| async move {
-                let shard_key = make_chunk_shard_key(
-                  loc.pool_id,
-                  loc.set_id,
-                  loc.version,
-                  chunk_idx,
-                  key,
-                  shard_idx,
-                )?;
-                let chunk = drive.range_read(&shard_key, stripe_req).await?;
-                if chunk.len() != stripe_shard_len {
-                  return Err(ObjErr::Backend("short stripe read".into()));
-                }
-                Ok(chunk)
-              },
-              |ep, elapsed| self.record_drive_ok(ep, elapsed),
-              |ep| self.record_drive_slow(ep),
-              |ep| self.record_drive_err(ep),
-            )
+        }
+        let mut have_cnt = stripe_shards.iter().filter(|s| s.is_some()).count();
+        if have_cnt < want_quorum {
+          self
+            .fill_remaining_and_fallback(req, target, &mut stripe_shards, &skip_stripe)
             .await;
-            for (dst, src) in stripe_shards.iter_mut().zip(fb_shards.iter_mut()) {
-              if dst.is_none() {
-                *dst = src.take();
-              }
-            }
-          }
+          have_cnt = stripe_shards.iter().filter(|s| s.is_some()).count();
         }
         let stripe_len = (profile.stripe_byte as usize).min(
           chunk_raw_len.saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize,
         );
+        let had_stripe: Vec<bool> = stripe_shards.iter().map(Option::is_some).collect();
         let rebuilt = target
           .codec
-          .reconstruct_data(&mut stripe_shards, stripe_len)?;
+          .reconstruct_data(&mut stripe_shards, stripe_len);
+        let verified = rebuilt.ok().filter(|buf| {
+          have_cnt <= quorum
+            || target.codec.encode(buf).is_ok_and(|canonical| {
+              had_stripe.iter().enumerate().all(|(idx, &had)| {
+                !had
+                  || stripe_shards[idx].as_deref().is_some_and(|got| {
+                    canonical
+                      .get(idx)
+                      .is_some_and(|want| got == want.as_slice())
+                  })
+              })
+            })
+        });
+        let Some(rebuilt) = verified else {
+          let full = Box::pin(self.read_chunk_reconstructed(key, target, chunk_idx, chunk)).await?;
+          let r_off = range.off as usize;
+          return Ok(full[r_off..r_off + range.len as usize].to_vec());
+        };
         for slice in &plan.slice_li {
           let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
           let src_start = slice.shard_idx * stripe_shard_len + inner_off;
@@ -576,39 +739,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(out)
   }
 
-  pub(crate) fn decode_chunk_owned(
-    &self,
-    chunk: ChunkMeta,
-    stored: Vec<u8>,
-  ) -> PoolResult<Vec<u8>> {
-    let actual_crc = crc32c(&stored);
-    if actual_crc != chunk.stored_crc32c {
-      return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: chunk.stored_crc32c,
-        actual: actual_crc,
-      }));
-    }
-    if chunk.codec == CodecKind::Raw {
-      if stored.len() != chunk.raw_len as usize {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.raw_len,
-          actual: stored.len() as u32,
-        }));
-      }
-      return Ok(stored);
-    }
-    self.with_codec(|codec_ref| {
-      codec_ref
-        .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
-        .map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: chunk.stored_crc32c,
-            actual: 0,
-          })
-        })
-    })
-  }
-
   pub(crate) fn decode_chunk_slice_into(
     &self,
     chunk: ChunkMeta,
@@ -617,22 +747,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     dst: &mut [u8],
     verify_stored_crc: bool,
   ) -> PoolResult<()> {
-    if verify_stored_crc {
-      let actual_crc = crc32c(stored);
-      if actual_crc != chunk.stored_crc32c {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.stored_crc32c,
-          actual: actual_crc,
-        }));
-      }
-    }
+    verify_chunk_crc_and_raw_len(chunk, stored, verify_stored_crc)?;
     if chunk.codec == CodecKind::Raw {
-      if stored.len() != chunk.raw_len as usize {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.raw_len,
-          actual: stored.len() as u32,
-        }));
-      }
       dst.copy_from_slice(&stored[slice]);
       return Ok(());
     }

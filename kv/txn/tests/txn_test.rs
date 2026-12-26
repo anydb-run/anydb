@@ -1,6 +1,6 @@
 use std::{
   cell::Cell,
-  env, fs, io,
+  env, fs,
   path::PathBuf,
   process,
   rc::Rc,
@@ -453,9 +453,7 @@ impl ObjStore for FaultWalObjStore {
       let idx = self.wal_puts.get().saturating_add(1);
       self.wal_puts.set(idx);
       if self.fail_on_wal_put.get() == Some(idx) {
-        return Err(ObjErr::Io(Box::new(io::Error::other(
-          "injected wal failure",
-        ))));
+        return Err(ObjErr::Backend(Box::from("injected wal failure")));
       }
     }
     self.inner.put(key, data, cond).await

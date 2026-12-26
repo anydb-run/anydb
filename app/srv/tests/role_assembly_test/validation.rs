@@ -2,11 +2,19 @@ use std::{fs, path::PathBuf};
 
 use anydb_spi_type::EngineId;
 use anydb_srv::{
+  config::DaemonCfg,
+  error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
   server::{core_io_ctx_cfg_for_core, run_generic_topology},
 };
 
 use crate::common::{base_cfg, free_addr, unique_dir};
+
+fn disable_pg(cfg: &mut DaemonCfg) {
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
+}
 
 #[test]
 fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
@@ -25,14 +33,30 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
     mail: false,
   };
   let err = validate_node_roles(&cfg, no_sql_mask, &[]).expect_err("uncompiled role-sql must fail");
-  assert!(err.to_string().contains("sql"), "{err}");
+  assert!(
+    matches!(
+      &err,
+      SrvError::Invalid(msg)
+        if msg.as_str()
+          == "role `sql` is enabled in configuration but this binary was built without its feature"
+    ),
+    "unexpected uncompiled role-sql error: {err}"
+  );
 
   let module_err = validate_node_roles(&base_cfg(), no_sql_mask, &[EngineId::PG])
     .expect_err("PG module without role-sql must fail");
-  assert!(module_err.to_string().contains("compiled"), "{module_err}");
+  assert!(
+    matches!(
+      &module_err,
+      SrvError::Invalid(msg)
+        if msg.as_str() == "registered module `pg` is not compiled into this binary"
+    ),
+    "unexpected uncompiled module error: {module_err}"
+  );
 
   // Illegal combinations fail explicitly before binding listeners or opening disk stores.
   let mut s3_no_addr = base_cfg();
+  disable_pg(&mut s3_no_addr);
   s3_no_addr.node.enabled_role_li = vec![NodeRole::S3, NodeRole::Kv, NodeRole::Obj];
   s3_no_addr.engine.data_dir = Some(PathBuf::from("/tmp/unused"));
   let s3_mask = CompiledRoleMask {
@@ -43,15 +67,27 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
   };
   let s3_err = validate_node_roles(&s3_no_addr, s3_mask, &[])
     .expect_err("role-s3 without s3_listen must fail");
-  assert!(s3_err.to_string().contains("s3_listen"), "{s3_err}");
+  assert!(
+    matches!(
+      &s3_err,
+      SrvError::Invalid(msg) if msg.as_str() == "role-s3 requires s3_listen address"
+    ),
+    "unexpected missing s3_listen error: {s3_err}"
+  );
 
   let mut kv_no_obj = base_cfg();
+  disable_pg(&mut kv_no_obj);
   kv_no_obj.node.enabled_role_li = vec![NodeRole::Kv];
   let kv_err = validate_node_roles(&kv_no_obj, s3_mask, &[])
     .expect_err("role-kv without obj backend must fail");
   assert!(
-    kv_err.to_string().contains("role-obj") || kv_err.to_string().contains("obj_peer_li"),
-    "{kv_err}"
+    matches!(
+      &kv_err,
+      SrvError::Invalid(msg)
+        if msg.as_str()
+          == "role-kv requires either local role-obj or remote obj_peer_li endpoints"
+    ),
+    "unexpected missing obj backend error: {kv_err}"
   );
 
   let mut sql_no_kv = base_cfg();
@@ -63,11 +99,17 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
   let sql_err = validate_node_roles(&sql_no_kv, full_mask, &[])
     .expect_err("role-sql without kv backend must fail");
   assert!(
-    sql_err.to_string().contains("role-kv") || sql_err.to_string().contains("kv_peer_li"),
-    "{sql_err}"
+    matches!(
+      &sql_err,
+      SrvError::Invalid(msg)
+        if msg.as_str()
+          == "role-sql requires either local role-kv/data_dir or remote kv_peer_li endpoints"
+    ),
+    "unexpected missing kv backend error: {sql_err}"
   );
 
   let mut cons_no_peer = base_cfg();
+  disable_pg(&mut cons_no_peer);
   cons_no_peer.node.enabled_role_li = vec![NodeRole::Consensus];
   cons_no_peer.engine.data_dir = Some(PathBuf::from("/tmp/unused"));
   let cons_mask = CompiledRoleMask {
@@ -77,8 +119,11 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
   let cons_err = validate_node_roles(&cons_no_peer, cons_mask, &[])
     .expect_err("role-consensus without peer_listen must fail");
   assert!(
-    cons_err.to_string().contains("data_dir and peer_listen"),
-    "{cons_err}"
+    matches!(
+      &cons_err,
+      SrvError::Invalid(msg) if msg.as_str() == "role-consensus requires data_dir and peer_listen"
+    ),
+    "unexpected consensus dependency error: {cons_err}"
   );
 }
 
@@ -145,8 +190,11 @@ fn explicit_hard_pin_rejects_unavailable_cpu_or_unsupported_pinning_before_readi
   cfg.engine.pin_cpu_li = vec![65_000];
   let err = run_generic_topology(cfg).expect_err("unavailable explicit CPU ID must reject startup");
   assert!(
-    err.to_string().contains("CPU") || err.to_string().contains("topology"),
-    "{err}"
+    matches!(
+      &err,
+      SrvError::Invalid(msg) if msg.starts_with("topology CPU plan rejected:")
+    ),
+    "unexpected unavailable CPU error: {err}"
   );
   // Zero local disk stores or listeners were opened before topology validation failed.
   assert!(!dir.join("obj-core-0").exists());
@@ -177,7 +225,11 @@ fn query_only_sql_config_opens_zero_local_disk_stores_if43() {
   let err = run_topology_unpinned(cfg)
     .expect_err("unreachable remote KV must fail instead of falling back to MemKvStore");
   assert!(
-    err.to_string().contains("kv topology discovery failed"),
+    matches!(
+      &err,
+      SrvError::Server(msg)
+        if msg.contains("kv topology discovery failed across seeds:")
+    ),
     "unexpected unreachable remote KV error: {err}"
   );
   assert!(
@@ -227,7 +279,15 @@ fn option_a_dual_raw_nvme_requires_data_dir_and_shares_budget() {
   ];
   let err = validate_node_roles(&no_data, mask, &[])
     .expect_err("raw block nvme_li without data_dir must fail validation");
-  assert!(err.to_string().contains("data_dir"), "{err}");
+  assert!(
+    matches!(
+      &err,
+      SrvError::Invalid(msg)
+        if msg.as_str()
+          == "role-obj raw block nvme_li entries require data_dir for catalog metadata"
+    ),
+    "unexpected raw nvme data_dir error: {err}"
+  );
 
   let mut with_data = no_data;
   with_data.engine.data_dir = Some(PathBuf::from("/tmp/anydb_opt_a_meta"));

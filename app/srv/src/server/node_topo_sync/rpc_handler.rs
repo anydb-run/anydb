@@ -2,26 +2,25 @@
 
 use core::time::Duration;
 
+use anydb_cluster_topo::from_wire_endpoint_li;
 use anydb_kv_rpc::{KvLocalStore, KvRpcHandler};
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
 use hio::PlatDriver;
 use hio_chan::{MAsyncTx, mpmc};
 use hio_quic_plain::PlainStream;
-use hio_rpc::{CallCtx, RpcErr, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg, send_err};
+use hio_rpc::{CallCtx, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg, send_err};
 
 use super::{sync_payload_to_wire, write_topo_frame};
 use crate::{
   error::Result,
   server::node_topo::{
-    ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, LIFECYCLE_BEGIN_DRAIN, LIFECYCLE_MARK_DOWN,
-    LIFECYCLE_REMOVE_GRANT, LIFECYCLE_SET_SHARD_COUNT, LIFECYCLE_UPSERT_GRANT, M_SHARD_ACQUIRE,
-    M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE,
-    M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate,
-    NodeShardCtrlCmd, NodeTopoCoord, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
-    TopoSyncPayload, TopoWaitErr, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
-    WireHeartbeatReq, WireLifecycleReq, WireShardGrant, WireShardOpReq, WireSnapReq,
-    WireUpdateEndpointsReq, decode_wire_net,
+    ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, M_SHARD_ACQUIRE, M_SHARD_DRAIN, M_TOPO_ALLOC_INC,
+    M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT,
+    M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord,
+    SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq, TopoSyncPayload, TopoWaitErr,
+    WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireHeartbeatReq, WireLifecycleReq,
+    WireShardOpReq, WireSnapReq, WireUpdateEndpointsReq, wire_net_to_domain,
   },
 };
 
@@ -61,9 +60,9 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
     }
     match first.method_id {
       M_TOPO_SNAPSHOT => {
-        let req: WireSnapReq = decode_msg(&first.payload).unwrap_or((0, 0));
+        let req = decode_msg::<WireSnapReq>(&first.payload).unwrap_or_default();
         let res = self.topo.build_snapshot().await.map(|(ver, sc, snap)| {
-          if req.0 > 0 && ver <= req.0 {
+          if req.min_ver > 0 && ver <= req.min_ver {
             TopoSyncPayload::Unchanged {
               ver,
               shard_count: sc,
@@ -96,7 +95,10 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         };
         let res = match self
           .topo
-          .wait_for_sync(req.0, Duration::from_millis(req.1.clamp(10, 10_000)))
+          .wait_for_sync(
+            req.min_ver,
+            Duration::from_millis(req.wait_ms.clamp(10, 10_000)),
+          )
           .await
         {
           Ok(payload) => Ok(payload),
@@ -120,9 +122,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_ANNOUNCE => {
-        let Ok((nid, inc, loc, ep_bytes, rb, rrb, active, raw_grant_li)) =
-          decode_msg::<WireAnnounceReq>(&first.payload)
-        else {
+        let Ok(req) = decode_msg::<WireAnnounceReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -132,7 +132,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
+        let Ok((locality, endpoint_li)) = wire_net_to_domain(req.locality, req.endpoint_li) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -142,26 +142,18 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        let grant_li = raw_grant_li
-          .into_iter()
-          .map(|(shard_id, owner, epoch)| WireShardGrant {
-            shard_id,
-            owner,
-            epoch,
-          })
-          .collect();
         let update = MemberUpdate {
-          id: NodeId::new(nid),
-          incarnation: inc,
+          id: NodeId::new(req.id),
+          incarnation: req.incarnation,
           locality,
           endpoint_li,
-          roles: NodeRoleMask::from_raw(rb),
-          ready_roles: NodeRoleMask::from_raw(rrb),
-          active,
+          roles: NodeRoleMask::from_raw(req.roles),
+          ready_roles: NodeRoleMask::from_raw(req.ready_roles),
+          active: req.active,
         };
         let res = self
           .topo
-          .authoritative_announce(update, grant_li, 0)
+          .authoritative_announce(update, req.grant_li, 0)
           .await
           .map(|(sc, snap)| TopoSyncPayload::Snapshot {
             ver: snap.ver.0,
@@ -176,7 +168,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_HEARTBEAT => {
-        let Ok((..)) = decode_msg::<WireHeartbeatReq>(&first.payload) else {
+        let Ok(_) = decode_msg::<WireHeartbeatReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -196,9 +188,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_ALLOC_INC => {
-        let Ok((nid, loc, ep_bytes, r, rr, active, _)) =
-          decode_msg::<WireAllocIncReq>(&first.payload)
-        else {
+        let Ok(req) = decode_msg::<WireAllocIncReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -208,7 +198,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
+        let Ok((locality, endpoint_li)) = wire_net_to_domain(req.locality, req.endpoint_li) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -221,26 +211,45 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         let resp: WireAllocIncResp = match self
           .topo
           .allocate_incarnation(
-            NodeId::new(nid),
+            NodeId::new(req.id),
             (locality, endpoint_li),
-            NodeRoleMask::from_raw(r),
-            NodeRoleMask::from_raw(rr),
-            active,
+            NodeRoleMask::from_raw(req.roles),
+            NodeRoleMask::from_raw(req.ready_roles),
+            req.active,
           )
           .await
         {
           Ok(inc) => match self.topo.build_snapshot().await {
-            Ok((ver, sc, snap)) => (true, inc, ver, sc, snap.encode(), String::new()),
-            Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
+            Ok((ver, sc, snap)) => WireAllocIncResp {
+              ok: true,
+              incarnation: inc,
+              ver,
+              shard_count: sc,
+              snap: Some(snap.to_wire()),
+              err: String::new(),
+            },
+            Err(e) => WireAllocIncResp {
+              ok: false,
+              incarnation: 0,
+              ver: 0,
+              shard_count: 0,
+              snap: None,
+              err: e.to_string(),
+            },
           },
-          Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
+          Err(e) => WireAllocIncResp {
+            ok: false,
+            incarnation: 0,
+            ver: 0,
+            shard_count: 0,
+            snap: None,
+            err: e.to_string(),
+          },
         };
         write_topo_frame(&mut stream, M_TOPO_ALLOC_INC, encode_msg(&resp)?).await
       }
       M_TOPO_UPDATE_ENDPOINTS => {
-        let Ok((nid, inc, ep_bytes, expected_ver, _)) =
-          decode_msg::<WireUpdateEndpointsReq>(&first.payload)
-        else {
+        let Ok(req) = decode_msg::<WireUpdateEndpointsReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -250,7 +259,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        let Ok(ep_li) = anydb_cluster_topo::decode_endpoint_set(&ep_bytes) else {
+        let Ok(ep_li) = from_wire_endpoint_li(req.endpoint_li) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -262,7 +271,12 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         };
         let sync = match self
           .topo
-          .update_member_endpoints(NodeId::new(nid), inc, ep_li, TopoVer(expected_ver))
+          .update_member_endpoints(
+            NodeId::new(req.id),
+            req.incarnation,
+            ep_li,
+            TopoVer(req.expected_ver),
+          )
           .await
         {
           Ok(_) => {
@@ -286,8 +300,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_LIFECYCLE => {
-        let Ok((op_kind, arg0, arg1, arg2, _, sc)) = decode_msg::<WireLifecycleReq>(&first.payload)
-        else {
+        let Ok(req) = decode_msg::<WireLifecycleReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -297,36 +310,52 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        let res: Result<()> = match op_kind {
-          LIFECYCLE_BEGIN_DRAIN => self.topo.begin_drain_member(NodeId::new(arg0), arg1).await,
-          LIFECYCLE_MARK_DOWN => self.topo.mark_down_member(NodeId::new(arg0), arg1).await,
-          LIFECYCLE_UPSERT_GRANT => {
+        let res: Result<()> = match req {
+          WireLifecycleReq::BeginDrain {
+            node_id,
+            incarnation,
+            ..
+          } => {
             self
               .topo
-              .upsert_shard_grant(ShardId::new(arg0), NodeId::new(arg1), Epoch::new(arg2))
+              .begin_drain_member(NodeId::new(node_id), incarnation)
+              .await
+          }
+          WireLifecycleReq::MarkDown {
+            node_id,
+            incarnation,
+            ..
+          } => {
+            self
+              .topo
+              .mark_down_member(NodeId::new(node_id), incarnation)
+              .await
+          }
+          WireLifecycleReq::UpsertGrant {
+            shard_id,
+            owner,
+            epoch,
+          } => {
+            self
+              .topo
+              .upsert_shard_grant(
+                ShardId::new(shard_id),
+                NodeId::new(owner),
+                Epoch::new(epoch),
+              )
               .await;
             Ok(())
           }
-          LIFECYCLE_REMOVE_GRANT => {
+          WireLifecycleReq::RemoveGrant { shard_id, owner } => {
             self
               .topo
-              .remove_shard_grant(ShardId::new(arg0), NodeId::new(arg1))
+              .remove_shard_grant(ShardId::new(shard_id), NodeId::new(owner))
               .await;
             Ok(())
           }
-          LIFECYCLE_SET_SHARD_COUNT => {
-            self.topo.set_shard_count(sc).await;
+          WireLifecycleReq::SetShardCount { shard_count } => {
+            self.topo.set_shard_count(shard_count).await;
             Ok(())
-          }
-          _ => {
-            return send_err(
-              &mut stream,
-              SVC_TOPO,
-              M_TOPO_LIFECYCLE,
-              ERR_TOPO_BAD_REQ,
-              "unknown lifecycle op",
-            )
-            .await;
           }
         };
         let sync = match res {
@@ -351,7 +380,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_SHARD_OP => {
-        let Ok((shard, owner, epoch, remove)) = decode_msg::<WireShardOpReq>(&first.payload) else {
+        let Ok(req) = decode_msg::<WireShardOpReq>(&first.payload) else {
           return send_err(
             &mut stream,
             SVC_TOPO,
@@ -361,15 +390,19 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
           )
           .await;
         };
-        if remove {
+        if req.remove {
           self
             .topo
-            .remove_shard_grant(ShardId::new(shard), NodeId::new(owner))
+            .remove_shard_grant(ShardId::new(req.shard_id), NodeId::new(req.owner))
             .await;
         } else {
           self
             .topo
-            .upsert_shard_grant(ShardId::new(shard), NodeId::new(owner), Epoch::new(epoch))
+            .upsert_shard_grant(
+              ShardId::new(req.shard_id),
+              NodeId::new(req.owner),
+              Epoch::new(req.epoch),
+            )
             .await;
         }
         let sync =
@@ -418,19 +451,6 @@ async fn handle_shard_ctrl(
   payload: &[u8],
   stream: &mut PlainStream<PlatDriver>,
 ) -> RpcResult<()> {
-  let raw: Vec<u8> = match decode_msg(payload) {
-    Ok(r) => r,
-    Err(e) => {
-      return send_err(
-        stream,
-        SVC_TOPO,
-        method_id,
-        ERR_TOPO_BAD_REQ,
-        &e.to_string(),
-      )
-      .await;
-    }
-  };
   let Some(tx) = ctrl else {
     return send_err(
       stream,
@@ -443,18 +463,15 @@ async fn handle_shard_ctrl(
   };
   let (reply_tx, reply_rx) = mpmc::one_async();
   let cmd = if method_id == M_SHARD_DRAIN {
-    let req: ShardDrainReq = match sonic_rs::from_slice(&raw) {
-      Ok(r) => r,
-      Err(e) => {
-        return send_err(
-          stream,
-          SVC_TOPO,
-          method_id,
-          ERR_TOPO_BAD_REQ,
-          &e.to_string(),
-        )
-        .await;
-      }
+    let Ok(req) = decode_msg::<ShardDrainReq>(payload) else {
+      return send_err(
+        stream,
+        SVC_TOPO,
+        method_id,
+        ERR_TOPO_BAD_REQ,
+        "bad shard drain req",
+      )
+      .await;
     };
     NodeShardCtrlCmd::Drain {
       shard_id: req.shard_id,
@@ -463,18 +480,15 @@ async fn handle_shard_ctrl(
       reply: reply_tx,
     }
   } else {
-    let req: ShardCtrlReq = match sonic_rs::from_slice(&raw) {
-      Ok(r) => r,
-      Err(e) => {
-        return send_err(
-          stream,
-          SVC_TOPO,
-          method_id,
-          ERR_TOPO_BAD_REQ,
-          &e.to_string(),
-        )
-        .await;
-      }
+    let Ok(req) = decode_msg::<ShardCtrlReq>(payload) else {
+      return send_err(
+        stream,
+        SVC_TOPO,
+        method_id,
+        ERR_TOPO_BAD_REQ,
+        "bad shard acquire req",
+      )
+      .await;
     };
     NodeShardCtrlCmd::Acquire {
       shard_id: req.shard_id,
@@ -508,6 +522,5 @@ async fn handle_shard_ctrl(
       err: String::from("shard control reply dropped"),
     },
   };
-  let json = sonic_rs::to_vec(&resp).map_err(|e| RpcErr::Codec(e.to_string().into()))?;
-  write_topo_frame(stream, method_id, encode_msg(&json)?).await
+  write_topo_frame(stream, method_id, encode_msg(&resp)?).await
 }

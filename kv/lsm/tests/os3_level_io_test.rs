@@ -242,6 +242,7 @@ async fn os3_01_l1_non_overlapping_binary_search_touches_at_most_one_sst() {
     wal_flushed_seq: 0,
     low_watermark_seq: 0,
     sst_li,
+    checkpoints: Vec::new(),
   };
   let m_bytes = encode_manifest(&manifest).unwrap();
   let m_key = ObjKey::parse("shard/32/manifest").unwrap();

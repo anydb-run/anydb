@@ -2,7 +2,7 @@
 
 use anydb_kv_format::{FormatErr, SstFilterRef, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockKey, BlockKind, BlockLoader, CacheErr, CacheResult};
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
+use anydb_spi_obj::{ListCursor, ObjErr, ObjKey, ObjStore, RangeSpec};
 use hio_buf::AlignedBuf;
 
 use crate::error::{LsmErr, LsmResult};
@@ -12,17 +12,17 @@ pub const WAL_LIST_PAGE_SIZE: usize = 64;
 
 /// Formats the canonical object key for a shard's authoritative Manifest checkpoint.
 pub(crate) fn manifest_key(shard_id: u64) -> LsmResult<ObjKey> {
-  parse_key(&format!("shard/{shard_id}/manifest"))
+  parse_key(&anydb_kv_format::shard_manifest_key(shard_id))
 }
 
 /// Formats the lexicographical prefix covering incremental Manifest edits of `shard_id`.
 pub(crate) fn manifest_edit_prefix(shard_id: u64) -> String {
-  format!("shard/{shard_id}/manifest.edit/")
+  anydb_kv_format::manifest_edit_prefix(shard_id)
 }
 
 /// Formats the immutable incremental Manifest edit key string for `edit_seq`.
 pub(crate) fn manifest_edit_key_str(shard_id: u64, edit_seq: u64) -> String {
-  format!("shard/{shard_id}/manifest.edit/{edit_seq:020}")
+  anydb_kv_format::manifest_edit_key(shard_id, edit_seq)
 }
 
 /// Formats and validates the immutable incremental Manifest edit key for `edit_seq`.
@@ -32,16 +32,12 @@ pub(crate) fn manifest_edit_key(shard_id: u64, edit_seq: u64) -> LsmResult<ObjKe
 
 /// Extracts the numeric edit sequence from a `manifest.edit/{seq:020}` key.
 pub(crate) fn parse_manifest_edit_seq(prefix: &str, key: &str) -> Option<u64> {
-  let suffix = key.strip_prefix(prefix)?;
-  if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-    return None;
-  }
-  suffix.parse::<u64>().ok()
+  anydb_kv_format::parse_manifest_edit_seq(prefix, key).ok()
 }
 
 /// Formats the object key string for one immutable SST generation.
 pub(crate) fn sst_key_str(shard_id: u64, sst_id: u64) -> String {
-  format!("shard/{shard_id}/sst/{sst_id:020}")
+  anydb_kv_format::shard_sst_key(shard_id, sst_id)
 }
 
 /// Derives and parses the immutable SST object key from `(shard_id, meta)`.
@@ -51,12 +47,12 @@ pub(crate) fn sst_obj_key(shard_id: u64, meta: &SstMeta) -> LsmResult<ObjKey> {
 
 /// Formats the lexicographical key prefix for all sealed WAL segments of `shard_id`.
 pub(crate) fn wal_prefix(shard_id: u64) -> String {
-  format!("shard/{shard_id}/wal/")
+  anydb_kv_format::wal_prefix(shard_id)
 }
 
 /// Formats the sealed WAL segment key starting at `first_seq`.
 pub fn wal_key_str(shard_id: u64, first_seq: u64) -> String {
-  format!("shard/{shard_id}/wal/{first_seq:020}")
+  anydb_kv_format::wal_key(shard_id, first_seq)
 }
 
 /// Parses the sealed WAL segment key starting at `first_seq`.
@@ -66,7 +62,7 @@ pub(crate) fn wal_key(shard_id: u64, first_seq: u64) -> LsmResult<ObjKey> {
 
 /// Formats the explicit unsealed WAL tail key starting at `first_seq`.
 pub fn wal_tail_key_str(shard_id: u64, first_seq: u64) -> String {
-  format!("shard/{shard_id}/wal_tail/{first_seq:020}")
+  anydb_kv_format::wal_tail_key(shard_id, first_seq)
 }
 
 /// Parses the explicit unsealed WAL tail key starting at `first_seq`.
@@ -76,21 +72,24 @@ pub(crate) fn wal_tail_key(shard_id: u64, first_seq: u64) -> LsmResult<ObjKey> {
 
 /// Extracts the exact 20-digit starting sequence number from a sealed WAL object key.
 pub(crate) fn parse_wal_seq(prefix: &str, key: &str) -> LsmResult<u64> {
-  let suffix = key.strip_prefix(prefix).ok_or_else(|| {
-    LsmErr::Format(FormatErr::InvalidBlock(
-      format!("wal key missing expected prefix: {key}").into(),
-    ))
-  })?;
-  if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-    return Err(LsmErr::Format(FormatErr::InvalidBlock(
-      format!("invalid wal sequence suffix: {suffix}").into(),
-    )));
+  anydb_kv_format::parse_wal_seq(prefix, key).map_err(LsmErr::Format)
+}
+
+/// Advances bounded `list_page` pagination strictly when `truncated == true`.
+pub(crate) fn next_list_cursor(
+  truncated: bool,
+  next_cursor: Option<ListCursor>,
+  prefix: &str,
+) -> LsmResult<Option<ListCursor>> {
+  if !truncated {
+    return Ok(None);
   }
-  suffix.parse::<u64>().map_err(|_| {
-    LsmErr::Format(FormatErr::InvalidBlock(
-      format!("wal sequence out of u64 range: {suffix}").into(),
-    ))
-  })
+  match next_cursor {
+    Some(next) => Ok(Some(next)),
+    None => Err(LsmErr::Format(FormatErr::InvalidBlock(
+      format!("truncated list_page missing next_cursor for prefix {prefix}").into(),
+    ))),
+  }
 }
 
 /// Validates and constructs an [`ObjKey`].

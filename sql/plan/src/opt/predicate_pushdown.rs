@@ -11,9 +11,9 @@ use anydb_sql_ir::{JoinKind, SetOpKind};
 use ihash::{HashMap, HashSet};
 
 use super::{
+  expr_util::{binary_leakproof, conjunct_li, unary_leakproof, visit_expr},
   keyrange::is_lossless_widening_cast,
   reorder::remap::{ExprRemapper, and_conjunct_li},
-  splitter::{binary_leakproof, conjunct_li, unary_leakproof, visit_expr},
 };
 use crate::ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode};
 

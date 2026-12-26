@@ -7,7 +7,8 @@
 //! ordered sequentially by `node_id` for SST prefix compression and locality.
 
 use anydb_base::{IndexId, KeyRange};
-use anydb_tuple::{decode_var_u64, encode_var_u64};
+use icode::varint::{decode_var_u64, push_var_u64};
+use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
@@ -36,12 +37,10 @@ pub const REVERSE_TAG: u8 = b'r';
 pub const SEQ_TAG: u8 = b'n';
 /// Payload of one pending-merge row.
 pub(crate) const MARKER_VALUE: [u8; 1] = [1];
-/// Version of the immutable index configuration row.
-const CONFIG_VERSION: u8 = 4;
-/// Version of the mutable graph state row.
-const STATE_VERSION: u8 = 4;
-/// Fixed wire length of [`HnswState`].
-const STATE_LEN: usize = 30;
+/// Fixed wire length of [`HnswConfig`] (`metric(1B) + 4 * u32_le`).
+const CONFIG_LEN: usize = 17;
+/// Fixed wire length of [`HnswState`] (`flags(1B) + top_level(4B) + 3 * u64_le`).
+const STATE_LEN: usize = 29;
 /// Bit in [`HnswState`] flags indicating `entry` is `Some`.
 const STATE_ENTRY_PRESENT: u8 = 0x01;
 /// Bit in [`HnswState`] flags indicating `delta_empty` is `true`.
@@ -85,22 +84,28 @@ pub struct NodeLayers {
   pub layer_li: Vec<Vec<u64>>,
 }
 
-/// Appends one sorted, deduplicated layer neighbor list in delta-varint form.
-fn encode_layer_into(neighbor_li: &[u64], out: &mut Vec<u8>) -> Result<()> {
+/// Appends one sorted, deduplicated layer neighbor list in delta-varint form
+/// using `scratch` to avoid per-layer heap copies.
+fn encode_layer_into(
+  neighbor_li: &[u64],
+  scratch: &mut SmallVec<[u64; 32]>,
+  out: &mut Vec<u8>,
+) -> Result<()> {
   if neighbor_li.is_empty() {
     return Ok(());
   }
-  let mut sorted = neighbor_li.to_vec();
-  sorted.sort_unstable();
-  sorted.dedup();
-  if sorted.len() > MAX_ROW_DEGREE {
+  scratch.clear();
+  scratch.extend_from_slice(neighbor_li);
+  scratch.sort_unstable();
+  scratch.dedup();
+  if scratch.len() > MAX_ROW_DEGREE {
     return Err(Error::IdOverflow);
   }
-  encode_var_u64(sorted.len() as u64, out);
+  push_var_u64(out, scratch.len() as u64);
   let mut prev = 0_u64;
-  for (index, node) in sorted.iter().copied().enumerate() {
+  for (index, node) in scratch.iter().copied().enumerate() {
     let delta = if index == 0 { node } else { node - prev };
-    encode_var_u64(delta, out);
+    push_var_u64(out, delta);
     prev = node;
   }
   Ok(())
@@ -116,20 +121,19 @@ pub fn encode_node_layers(tombstone: bool, layer_li: &[&[u64]]) -> Result<Vec<u8
   if level_cnt > MAX_LEVEL_CAP + 1 {
     return Err(Error::IdOverflow);
   }
-  let mut offset_li = Vec::with_capacity(level_cnt);
-  let mut payload = Vec::with_capacity(level_cnt * 16);
-  for layer in layer_li {
-    encode_layer_into(layer, &mut payload)?;
-    let end = u16::try_from(payload.len()).map_err(|_| Error::IdOverflow)?;
-    offset_li.push(end);
+  let payload_start = 2 + level_cnt * 2;
+  let est_neighbors: usize = layer_li.iter().map(|layer| layer.len()).sum();
+  let mut out = Vec::with_capacity(payload_start + est_neighbors * 2);
+  out.resize(payload_start, 0);
+  out[0] = u8::from(tombstone);
+  out[1] = level_cnt as u8;
+  let mut scratch = SmallVec::new();
+  for (idx, layer) in layer_li.iter().enumerate() {
+    encode_layer_into(layer, &mut scratch, &mut out)?;
+    let end = u16::try_from(out.len() - payload_start).map_err(|_| Error::IdOverflow)?;
+    let off = 2 + idx * 2;
+    out[off..off + 2].copy_from_slice(&end.to_le_bytes());
   }
-  let mut out = Vec::with_capacity(2 + level_cnt * 2 + payload.len());
-  out.push(u8::from(tombstone));
-  out.push(level_cnt as u8);
-  for end in offset_li {
-    out.extend_from_slice(&end.to_le_bytes());
-  }
-  out.extend_from_slice(&payload);
   Ok(out)
 }
 
@@ -172,7 +176,7 @@ fn decode_layer_slice(slice: &[u8]) -> Result<Vec<u64>> {
   if slice.is_empty() {
     return Ok(Vec::new());
   }
-  let (count, used) = decode_var_u64(slice)?;
+  let (count, used) = decode_var_u64(slice).map_err(|_| Error::CorruptEntry("hnsw row varint"))?;
   let mut rest = &slice[used..];
   let count = usize::try_from(count).map_err(|_| Error::CorruptEntry("hnsw row degree"))?;
   if count == 0 || count > MAX_ROW_DEGREE || count > rest.len() {
@@ -181,7 +185,7 @@ fn decode_layer_slice(slice: &[u8]) -> Result<Vec<u64>> {
   let mut neighbor_li = Vec::with_capacity(count);
   let mut prev = 0_u64;
   for index in 0..count {
-    let (delta, used) = decode_var_u64(rest)?;
+    let (delta, used) = decode_var_u64(rest).map_err(|_| Error::CorruptEntry("hnsw row varint"))?;
     rest = &rest[used..];
     let node = if index == 0 {
       delta
@@ -244,6 +248,7 @@ pub(crate) fn mark_node_tombstone_bytes(existing: Option<&[u8]>) -> Result<Vec<u
 /// The configuration never changes after the first write, so every node may
 /// read it without participating in the merge CAS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub(crate) struct HnswConfig {
   pub(crate) metric: VectorMetric,
   pub(crate) m: usize,
@@ -271,49 +276,44 @@ impl HnswConfig {
     }
   }
 
-  /// Encodes the configuration row.
-  pub(crate) fn encode(self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(18);
-    out.push(CONFIG_VERSION);
-    out.push(self.metric.code());
-    for value in [self.m, self.ef_construction, self.max_level, self.dim] {
-      out.extend_from_slice(
-        &u32::try_from(value)
-          .map_err(|_| Error::IdOverflow)?
-          .to_le_bytes(),
-      );
+  /// Encodes the configuration row into a fixed 17-byte stack array.
+  pub(crate) fn encode(self) -> Result<[u8; CONFIG_LEN]> {
+    let mut out = [0_u8; CONFIG_LEN];
+    let (head, tail) = out.split_at_mut(1);
+    head[0] = self.metric.code();
+    let (chunks, _) = tail.as_chunks_mut::<4>();
+    for (dst, value) in
+      chunks
+        .iter_mut()
+        .zip([self.m, self.ef_construction, self.max_level, self.dim])
+    {
+      *dst = u32::try_from(value)
+        .map_err(|_| Error::IdOverflow)?
+        .to_le_bytes();
     }
     Ok(out)
   }
 
-  /// Decodes the configuration row.
+  /// Decodes the configuration row from a fixed 17-byte slice.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.first() != Some(&CONFIG_VERSION) {
-      return Err(Error::CorruptEntry("hnsw config version"));
+    if raw.len() != CONFIG_LEN {
+      return Err(Error::CorruptEntry("hnsw config length"));
     }
-    let metric = VectorMetric::from_code(
-      *raw
-        .get(1)
-        .ok_or(Error::CorruptEntry("hnsw config metric"))?,
-    )
-    .ok_or(Error::CorruptEntry("hnsw config metric"))?;
-    let field = |index: usize| -> Result<usize> {
-      let start = 2 + index * 4;
-      raw
-        .get(start..start + 4)
-        .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
-        .map(|chunk| u32::from_le_bytes(chunk) as usize)
-        .ok_or(Error::CorruptEntry("hnsw config field"))
-    };
-    let m = field(0)?;
-    let ef_construction = field(1)?;
-    let max_level = field(2)?;
-    let dim = field(3)?;
+    let (&metric_code, tail) = raw
+      .split_first()
+      .ok_or(Error::CorruptEntry("hnsw config metric"))?;
+    let metric =
+      VectorMetric::from_code(metric_code).ok_or(Error::CorruptEntry("hnsw config metric"))?;
+    let (chunks, rem) = tail.as_chunks::<4>();
+    if !rem.is_empty() || chunks.len() != 4 {
+      return Err(Error::CorruptEntry("hnsw config field"));
+    }
+    let m = u32::from_le_bytes(chunks[0]) as usize;
+    let ef_construction = u32::from_le_bytes(chunks[1]) as usize;
+    let max_level = u32::from_le_bytes(chunks[2]) as usize;
+    let dim = u32::from_le_bytes(chunks[3]) as usize;
     if m < 2 || ef_construction < m || !(1..=MAX_LEVEL_CAP).contains(&max_level) {
       return Err(Error::CorruptEntry("hnsw config parameters"));
-    }
-    if raw.len() != 2 + 4 * 4 {
-      return Err(Error::CorruptEntry("hnsw config trailing bytes"));
     }
     Ok(Self {
       metric,
@@ -327,9 +327,10 @@ impl HnswConfig {
 
 /// Mutable entry point, top level and deletion frontier of one graph.
 ///
-/// Encoded in fixed 30-byte little-endian layout so every field uses a uniform
-/// byte order without legacy compatibility branches.
+/// Encoded in fixed 29-byte little-endian layout so every field uses a uniform
+/// byte order without legacy version tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
 pub(crate) struct HnswState {
   pub(crate) entry: Option<u64>,
   pub(crate) top_level: usize,
@@ -341,10 +342,9 @@ pub(crate) struct HnswState {
 }
 
 impl HnswState {
-  /// Encodes the mutable state row in fixed 30-byte little-endian layout.
-  pub(crate) fn encode(self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(STATE_LEN);
-    out.push(STATE_VERSION);
+  /// Encodes the mutable state row in a fixed 29-byte little-endian stack array.
+  pub(crate) fn encode(self) -> Result<[u8; STATE_LEN]> {
+    let mut out = [0_u8; STATE_LEN];
     let mut flags = 0_u8;
     if self.entry.is_some() {
       flags |= STATE_ENTRY_PRESENT;
@@ -352,34 +352,43 @@ impl HnswState {
     if self.delta_empty {
       flags |= STATE_DELTA_EMPTY;
     }
-    out.push(flags);
-    out.extend_from_slice(
+    let (head, rest) = out.split_at_mut(5);
+    head[0] = flags;
+    head[1..5].copy_from_slice(
       &u32::try_from(self.top_level)
         .map_err(|_| Error::IdOverflow)?
         .to_le_bytes(),
     );
-    out.extend_from_slice(&self.entry.unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&self.delete_epoch.to_le_bytes());
-    out.extend_from_slice(&self.graph_epoch.to_le_bytes());
+    let (chunks, _) = rest.as_chunks_mut::<8>();
+    chunks[0] = self.entry.unwrap_or_default().to_le_bytes();
+    chunks[1] = self.delete_epoch.to_le_bytes();
+    chunks[2] = self.graph_epoch.to_le_bytes();
     Ok(out)
   }
 
-  /// Decodes the mutable state row from fixed 30-byte little-endian layout.
+  /// Decodes the mutable state row from fixed 29-byte little-endian layout.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.first() != Some(&STATE_VERSION) {
-      return Err(Error::CorruptEntry("hnsw state version"));
-    }
     if raw.len() != STATE_LEN {
       return Err(Error::CorruptEntry("hnsw state length"));
     }
-    let flags = raw[1];
+    let (&flags, rest) = raw
+      .split_first()
+      .ok_or(Error::CorruptEntry("hnsw state flags"))?;
     if flags & !(STATE_ENTRY_PRESENT | STATE_DELTA_EMPTY) != 0 {
       return Err(Error::CorruptEntry("hnsw state flags"));
     }
-    let top_level = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
-    let entry_raw = u64::from_le_bytes([
-      raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13],
-    ]);
+    let (top_raw, tail) = rest
+      .split_at_checked(4)
+      .ok_or(Error::CorruptEntry("hnsw state length"))?;
+    let top_arr: [u8; 4] = top_raw
+      .try_into()
+      .map_err(|_| Error::CorruptEntry("hnsw state length"))?;
+    let top_level = u32::from_le_bytes(top_arr) as usize;
+    let (chunks, rem) = tail.as_chunks::<8>();
+    if !rem.is_empty() || chunks.len() != 3 {
+      return Err(Error::CorruptEntry("hnsw state length"));
+    }
+    let entry_raw = u64::from_le_bytes(chunks[0]);
     let entry = if (flags & STATE_ENTRY_PRESENT) != 0 {
       Some(entry_raw)
     } else if entry_raw != 0 {
@@ -387,12 +396,8 @@ impl HnswState {
     } else {
       None
     };
-    let delete_epoch = u64::from_le_bytes([
-      raw[14], raw[15], raw[16], raw[17], raw[18], raw[19], raw[20], raw[21],
-    ]);
-    let graph_epoch = u64::from_le_bytes([
-      raw[22], raw[23], raw[24], raw[25], raw[26], raw[27], raw[28], raw[29],
-    ]);
+    let delete_epoch = u64::from_le_bytes(chunks[1]);
+    let graph_epoch = u64::from_le_bytes(chunks[2]);
     let delta_empty = (flags & STATE_DELTA_EMPTY) != 0;
     Ok(Self {
       entry,
@@ -404,7 +409,7 @@ impl HnswState {
   }
 }
 
-/// One partitioned vector index inside TiKV.
+/// One partitioned vector index inside the KV store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvHnsw {
   /// Physical table id.

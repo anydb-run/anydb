@@ -1,6 +1,6 @@
 //! Valkey keyspace prefix, key layout, and destroy-range validation helpers.
 
-use ordkey::{prefix_end, prefix_end_in_place};
+use core::ops::Deref;
 
 use crate::{
   error::{Error, Result},
@@ -11,8 +11,11 @@ use crate::{
 /// Leading byte of every Valkey logical user data key.
 pub const VALKEY_PREFIX: u8 = b'v';
 
-/// Leading prefix shared by every Valkey control-plane system table.
-pub const SYS_VALKEY_DOMAIN_PREFIX: &[u8] = b"SYS_VALKEY_";
+/// Compact 2-byte binary prefix shared by every Valkey control-plane key.
+///
+/// Leading byte `0x01` stays disjoint from all user/table/colocation ASCII
+/// domain markers (`b's'`, `b't'`, `b'u'`, `b'v'`, `b'w'`).
+pub const SYS_VALKEY_DOMAIN_PREFIX: &[u8] = &[0x01, VALKEY_PREFIX];
 
 /// Identity physical database space marker (`0`).
 pub const VALKEY_SPACE_IDENTITY: u8 = 0;
@@ -62,10 +65,59 @@ pub const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_HEAD_LEN + 1 + 8;
 /// Encoded width of `v{org}{gen}{space}{database}V{version}{sub_tag}`.
 pub const VALKEY_SUB_PREFIX_LEN: usize = VALKEY_VERSION_START_LEN + 1;
 
+/// Fixed-capacity stack buffer holding one Valkey prefix or exclusive upper bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValkeyKeyBuf<const N: usize> {
+  buf: [u8; N],
+  len: usize,
+}
+
+impl<const N: usize> ValkeyKeyBuf<N> {
+  /// Borrows the initialized key bytes without heap allocation.
+  #[inline]
+  pub fn as_slice(&self) -> &[u8] {
+    &self.buf[..self.len]
+  }
+
+  /// Number of initialized bytes in the key.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Whether the key buffer is empty.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  /// Copies the initialized bytes into an owned `Vec<u8>`.
+  #[inline]
+  pub fn to_vec(&self) -> Vec<u8> {
+    self.as_slice().to_vec()
+  }
+}
+
+impl<const N: usize> Deref for ValkeyKeyBuf<N> {
+  type Target = [u8];
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.as_slice()
+  }
+}
+
+impl<const N: usize> AsRef<[u8]> for ValkeyKeyBuf<N> {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.as_slice()
+  }
+}
+
 /// Domain separating Valkey control metadata from org data keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValkeyDomain {
-  /// Control-plane metadata (`SYS_VALKEY_*`), outside every data destroy range.
+  /// Control-plane metadata (`SYS_VALKEY_DOMAIN_PREFIX`), outside every data destroy range.
   Control,
   /// Org user, search, or container-version data (`v...`).
   Data,
@@ -112,37 +164,12 @@ impl ValkeyDbHead {
   /// Encodes the fixed 26-byte prefix into a stack array.
   #[inline]
   pub const fn encode(self) -> [u8; VALKEY_DB_HEAD_LEN] {
-    let oid = self.org_id.get().to_be_bytes();
-    let gen_be = self.org_gen.to_be_bytes();
-    let db = self.db_id.to_be_bytes();
-    [
-      VALKEY_PREFIX,
-      oid[0],
-      oid[1],
-      oid[2],
-      oid[3],
-      oid[4],
-      oid[5],
-      oid[6],
-      oid[7],
-      gen_be[0],
-      gen_be[1],
-      gen_be[2],
-      gen_be[3],
-      gen_be[4],
-      gen_be[5],
-      gen_be[6],
-      gen_be[7],
-      self.space,
-      db[0],
-      db[1],
-      db[2],
-      db[3],
-      db[4],
-      db[5],
-      db[6],
-      db[7],
-    ]
+    let mut out = [0_u8; VALKEY_DB_HEAD_LEN];
+    out[0] = VALKEY_PREFIX;
+    out = put_be_u64(out, 1, self.org_id.get());
+    out = put_be_u64(out, VALKEY_ORG_PREFIX_LEN, self.org_gen);
+    out[VALKEY_GEN_PREFIX_LEN] = self.space;
+    put_be_u64(out, VALKEY_GEN_PREFIX_LEN + 1, self.db_id)
   }
 }
 
@@ -185,90 +212,226 @@ pub enum ValkeyDestroyScope {
   },
 }
 
+/// Computes the strict exclusive prefix successor of a fixed-size Valkey prefix on the stack.
+#[inline]
+const fn valkey_prefix_end<const N: usize>(mut buf: [u8; N]) -> ValkeyKeyBuf<N> {
+  let mut pos = N;
+  while pos > 0 {
+    pos -= 1;
+    if buf[pos] != u8::MAX {
+      buf[pos] += 1;
+      return ValkeyKeyBuf { buf, len: pos + 1 };
+    }
+  }
+  ValkeyKeyBuf { buf, len: 0 }
+}
+
+/// Writes a big-endian `u64` into a fixed-size stack array at `offset`.
+#[inline]
+const fn put_be_u64<const N: usize>(mut out: [u8; N], offset: usize, value: u64) -> [u8; N] {
+  let bytes = value.to_be_bytes();
+  let mut idx = 0;
+  while idx < 8 && offset + idx < N {
+    out[offset + idx] = bytes[idx];
+    idx += 1;
+  }
+  out
+}
+
+/// Appends one byte to a fixed-size stack prefix without heap allocation.
+#[inline]
+const fn append_byte<const N: usize, const M: usize>(head: [u8; N], tail: u8) -> [u8; M] {
+  let mut out = [0_u8; M];
+  let mut idx = 0;
+  while idx < N && idx < M {
+    out[idx] = head[idx];
+    idx += 1;
+  }
+  if N < M {
+    out[N] = tail;
+  }
+  out
+}
+
+/// Builds the fixed `v{org}` prefix on the stack.
+#[inline]
+pub const fn valkey_org_prefix_arr(org_id: OrgId) -> [u8; VALKEY_ORG_PREFIX_LEN] {
+  let mut out = [0_u8; VALKEY_ORG_PREFIX_LEN];
+  out[0] = VALKEY_PREFIX;
+  put_be_u64(out, 1, org_id.get())
+}
+
+/// Builds the strict exclusive end of one org namespace on the stack.
+#[inline]
+pub const fn valkey_org_end_stack(org_id: OrgId) -> ValkeyKeyBuf<VALKEY_ORG_PREFIX_LEN> {
+  valkey_prefix_end(valkey_org_prefix_arr(org_id))
+}
+
+/// Builds the half-open `[v{org}, end)` org namespace on the stack.
+#[inline]
+pub const fn valkey_org_bounds_stack(
+  org_id: OrgId,
+) -> (
+  [u8; VALKEY_ORG_PREFIX_LEN],
+  ValkeyKeyBuf<VALKEY_ORG_PREFIX_LEN>,
+) {
+  let start = valkey_org_prefix_arr(org_id);
+  let end = valkey_prefix_end(start);
+  (start, end)
+}
+
 /// Builds the `v{org}` prefix of one org namespace.
 pub fn valkey_org_prefix(org_id: OrgId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_ORG_PREFIX_LEN);
-  out.push(VALKEY_PREFIX);
-  out.extend_from_slice(&org_id.get().to_be_bytes());
-  out
+  valkey_org_prefix_arr(org_id).to_vec()
 }
 
 /// Builds the strict exclusive end of one org namespace.
 pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
-  let mut out = valkey_org_prefix(org_id);
-  prefix_end_in_place(&mut out);
-  out
+  valkey_org_end_stack(org_id).to_vec()
 }
 
 /// Builds the half-open `[v{org}, end)` org namespace.
 pub fn valkey_org_bounds(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_org_prefix(org_id);
-  let mut end = start.clone();
-  prefix_end_in_place(&mut end);
+  let (start, end) = valkey_org_bounds_stack(org_id);
+  (start.to_vec(), end.to_vec())
+}
+
+/// Builds the fixed `v{org}{gen}` prefix on the stack.
+#[inline]
+pub const fn valkey_gen_prefix_arr(org_id: OrgId, org_gen: u64) -> [u8; VALKEY_GEN_PREFIX_LEN] {
+  let mut out = [0_u8; VALKEY_GEN_PREFIX_LEN];
+  out[0] = VALKEY_PREFIX;
+  out = put_be_u64(out, 1, org_id.get());
+  put_be_u64(out, VALKEY_ORG_PREFIX_LEN, org_gen)
+}
+
+/// Builds the strict exclusive end of one org generation on the stack.
+#[inline]
+pub const fn valkey_gen_end_stack(
+  org_id: OrgId,
+  org_gen: u64,
+) -> ValkeyKeyBuf<VALKEY_GEN_PREFIX_LEN> {
+  valkey_prefix_end(valkey_gen_prefix_arr(org_id, org_gen))
+}
+
+/// Builds the half-open `[v{org}{gen}, end)` interval of one org generation on the stack.
+#[inline]
+pub const fn valkey_gen_range_stack(
+  org_id: OrgId,
+  org_gen: u64,
+) -> (
+  [u8; VALKEY_GEN_PREFIX_LEN],
+  ValkeyKeyBuf<VALKEY_GEN_PREFIX_LEN>,
+) {
+  let start = valkey_gen_prefix_arr(org_id, org_gen);
+  let end = valkey_prefix_end(start);
   (start, end)
 }
 
 /// Builds the `v{org}{gen}` prefix of one org generation.
 pub fn valkey_gen_prefix(org_id: OrgId, org_gen: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_GEN_PREFIX_LEN);
-  out.push(VALKEY_PREFIX);
-  out.extend_from_slice(&org_id.get().to_be_bytes());
-  out.extend_from_slice(&org_gen.to_be_bytes());
-  out
+  valkey_gen_prefix_arr(org_id, org_gen).to_vec()
 }
 
 /// Builds the strict exclusive end of one org generation.
 pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
-  let mut out = valkey_gen_prefix(org_id, org_gen);
-  prefix_end_in_place(&mut out);
-  out
+  valkey_gen_end_stack(org_id, org_gen).to_vec()
 }
 
 /// Builds the half-open `[v{org}{gen}, end)` interval of one org generation.
 pub fn valkey_gen_range(org_id: OrgId, org_gen: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_gen_prefix(org_id, org_gen);
-  let mut end = start.clone();
-  prefix_end_in_place(&mut end);
+  let (start, end) = valkey_gen_range_stack(org_id, org_gen);
+  (start.to_vec(), end.to_vec())
+}
+
+/// Builds the fixed `v{org}{gen}{space}{database}` head on the stack.
+#[inline]
+pub const fn valkey_db_head_arr(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+) -> [u8; VALKEY_DB_HEAD_LEN] {
+  ValkeyDbHead::new(org_id, org_gen, space, db_id).encode()
+}
+
+/// Builds the strict exclusive end of one physical database on the stack.
+#[inline]
+pub const fn valkey_db_end_stack(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+) -> ValkeyKeyBuf<VALKEY_DB_HEAD_LEN> {
+  valkey_prefix_end(valkey_db_head_arr(org_id, org_gen, space, db_id))
+}
+
+/// Builds the half-open interval covering one physical database on the stack.
+#[inline]
+pub const fn valkey_db_bounds_stack(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+) -> ([u8; VALKEY_DB_HEAD_LEN], ValkeyKeyBuf<VALKEY_DB_HEAD_LEN>) {
+  let start = valkey_db_head_arr(org_id, org_gen, space, db_id);
+  let end = valkey_prefix_end(start);
   (start, end)
 }
 
 /// Builds the `v{org}{gen}{space}{database}` head shared by every row of one
 /// physical database.
 pub fn valkey_db_head(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  ValkeyDbHead::new(org_id, org_gen, space, db_id)
-    .encode()
-    .to_vec()
+  valkey_db_head_arr(org_id, org_gen, space, db_id).to_vec()
 }
 
 /// Builds the strict exclusive end of one physical database.
 pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  let mut out = valkey_db_head(org_id, org_gen, space, db_id);
-  prefix_end_in_place(&mut out);
-  out
+  valkey_db_end_stack(org_id, org_gen, space, db_id).to_vec()
 }
 
 /// Builds the half-open interval covering one physical database.
 pub fn valkey_db_bounds(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_db_head(org_id, org_gen, space, db_id);
-  let mut end = start.clone();
-  prefix_end_in_place(&mut end);
-  (start, end)
+  let (start, end) = valkey_db_bounds_stack(org_id, org_gen, space, db_id);
+  (start.to_vec(), end.to_vec())
+}
+
+/// Builds the inclusive metadata prefix `v{org}{gen}{space}{database}M` on the stack.
+#[inline]
+pub const fn valkey_meta_prefix_arr(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+) -> [u8; VALKEY_META_PREFIX_LEN] {
+  append_byte::<VALKEY_DB_HEAD_LEN, VALKEY_META_PREFIX_LEN>(
+    ValkeyDbHead::new(org_id, org_gen, space, db_id).encode(),
+    VALKEY_META_TAG,
+  )
+}
+
+/// Builds the exclusive metadata end `v{org}{gen}{space}{database}N` on the stack.
+#[inline]
+pub const fn valkey_meta_end_arr(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+) -> [u8; VALKEY_META_PREFIX_LEN] {
+  append_byte::<VALKEY_DB_HEAD_LEN, VALKEY_META_PREFIX_LEN>(
+    ValkeyDbHead::new(org_id, org_gen, space, db_id).encode(),
+    VALKEY_META_END_TAG,
+  )
 }
 
 /// Builds the inclusive metadata prefix `v{org}{gen}{space}{database}M`.
 pub fn valkey_meta_prefix(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_META_PREFIX_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
-  out.push(VALKEY_META_TAG);
-  out
+  valkey_meta_prefix_arr(org_id, org_gen, space, db_id).to_vec()
 }
 
 /// Builds the exclusive metadata end `v{org}{gen}{space}{database}N`.
 pub fn valkey_meta_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_META_PREFIX_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
-  out.push(VALKEY_META_END_TAG);
-  out
+  valkey_meta_end_arr(org_id, org_gen, space, db_id).to_vec()
 }
 
 /// Builds one metadata key `v{org}{gen}{space}{database}M{hash8}{key}`.
@@ -281,6 +444,51 @@ pub fn valkey_meta_key(head: ValkeyDbHead, hash8: [u8; 8], key: &[u8]) -> Vec<u8
   out
 }
 
+/// Builds the fixed `v{org}{gen}{space}{database}V{biject64(version)}` start on the stack.
+#[inline]
+pub const fn valkey_version_start_arr(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+  version: u64,
+) -> [u8; VALKEY_VERSION_START_LEN] {
+  let head = ValkeyDbHead::new(org_id, org_gen, space, db_id).encode();
+  let out = append_byte::<VALKEY_DB_HEAD_LEN, VALKEY_VERSION_START_LEN>(head, VALKEY_VERSION_TAG);
+  put_be_u64(out, VALKEY_DB_HEAD_LEN + 1, biject64(version))
+}
+
+/// Builds the strict exclusive end of one container version interval on the stack.
+#[inline]
+pub const fn valkey_version_end_stack(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+  version: u64,
+) -> ValkeyKeyBuf<VALKEY_VERSION_START_LEN> {
+  valkey_prefix_end(valkey_version_start_arr(
+    org_id, org_gen, space, db_id, version,
+  ))
+}
+
+/// Builds the half-open interval covering every row of one container version on the stack.
+#[inline]
+pub const fn valkey_version_bounds_stack(
+  org_id: OrgId,
+  org_gen: u64,
+  space: u8,
+  db_id: u64,
+  version: u64,
+) -> (
+  [u8; VALKEY_VERSION_START_LEN],
+  ValkeyKeyBuf<VALKEY_VERSION_START_LEN>,
+) {
+  let start = valkey_version_start_arr(org_id, org_gen, space, db_id, version);
+  let end = valkey_prefix_end(start);
+  (start, end)
+}
+
 /// Builds the inclusive start `v{org}{gen}{space}{database}V{biject64(version)}`.
 pub fn valkey_version_start(
   org_id: OrgId,
@@ -289,12 +497,7 @@ pub fn valkey_version_start(
   db_id: u64,
   version: u64,
 ) -> Vec<u8> {
-  let key = biject64(version);
-  let mut out = Vec::with_capacity(VALKEY_VERSION_START_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
-  out.push(VALKEY_VERSION_TAG);
-  out.extend_from_slice(&key.to_be_bytes());
-  out
+  valkey_version_start_arr(org_id, org_gen, space, db_id, version).to_vec()
 }
 
 /// Builds the strict exclusive end of one container version interval.
@@ -305,9 +508,7 @@ pub fn valkey_version_end(
   db_id: u64,
   version: u64,
 ) -> Vec<u8> {
-  let mut out = valkey_version_start(org_id, org_gen, space, db_id, version);
-  prefix_end_in_place(&mut out);
-  out
+  valkey_version_end_stack(org_id, org_gen, space, db_id, version).to_vec()
 }
 
 /// Builds the half-open interval covering every row of one container version.
@@ -322,36 +523,47 @@ pub fn valkey_version_bounds(
   db_id: u64,
   version: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_version_start(org_id, org_gen, space, db_id, version);
-  let mut end = start.clone();
-  prefix_end_in_place(&mut end);
-  (start, end)
+  let (start, end) = valkey_version_bounds_stack(org_id, org_gen, space, db_id, version);
+  (start.to_vec(), end.to_vec())
+}
+
+/// Builds the fixed `v{org}{gen}{space}{database}V{biject64(version)}{sub_tag}` prefix on the stack.
+#[inline]
+pub const fn valkey_sub_prefix_arr(
+  head: ValkeyDbHead,
+  version: u64,
+  sub_tag: u8,
+) -> [u8; VALKEY_SUB_PREFIX_LEN] {
+  append_byte::<VALKEY_VERSION_START_LEN, VALKEY_SUB_PREFIX_LEN>(
+    valkey_version_start_arr(head.org_id, head.org_gen, head.space, head.db_id, version),
+    sub_tag,
+  )
+}
+
+/// Builds the strict exclusive end of one sub-key family prefix on the stack.
+#[inline]
+pub const fn valkey_sub_end_stack(
+  head: ValkeyDbHead,
+  version: u64,
+  sub_tag: u8,
+) -> ValkeyKeyBuf<VALKEY_SUB_PREFIX_LEN> {
+  valkey_prefix_end(valkey_sub_prefix_arr(head, version, sub_tag))
 }
 
 /// Builds the prefix `v{org}{gen}{space}{database}V{biject64(version)}{sub_tag}`.
 pub fn valkey_sub_prefix(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_SUB_PREFIX_LEN);
-  out.extend_from_slice(&head.encode());
-  out.push(VALKEY_VERSION_TAG);
-  out.extend_from_slice(&biject64(version).to_be_bytes());
-  out.push(sub_tag);
-  out
+  valkey_sub_prefix_arr(head, version, sub_tag).to_vec()
 }
 
 /// Builds the strict exclusive end of one sub-key family prefix.
 pub fn valkey_sub_end(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> {
-  let mut out = valkey_sub_prefix(head, version, sub_tag);
-  prefix_end_in_place(&mut out);
-  out
+  valkey_sub_end_stack(head, version, sub_tag).to_vec()
 }
 
 /// Builds `v{org}{gen}{space}{database}V{biject64(version)}{sub_tag}{entry}`.
 pub fn valkey_sub_key(head: ValkeyDbHead, version: u64, sub_tag: u8, entry: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_SUB_PREFIX_LEN + entry.len());
-  out.extend_from_slice(&head.encode());
-  out.push(VALKEY_VERSION_TAG);
-  out.extend_from_slice(&biject64(version).to_be_bytes());
-  out.push(sub_tag);
+  out.extend_from_slice(&valkey_sub_prefix_arr(head, version, sub_tag));
   out.extend_from_slice(entry);
   out
 }
@@ -440,6 +652,19 @@ fn parse_destroy_db_head(start: &[u8]) -> Result<(ValkeyDbHead, &[u8])> {
   Ok((head, rest))
 }
 
+/// Computes the strict prefix successor of `prefix` in a caller-owned stack buffer.
+#[inline]
+fn stack_prefix_end_into<'a>(
+  prefix: &[u8],
+  buf: &'a mut [u8; VALKEY_VERSION_START_LEN],
+) -> Option<&'a [u8]> {
+  let dst = buf.get_mut(..prefix.len())?;
+  dst.copy_from_slice(prefix);
+  let pos = dst.iter().rposition(|&b| b != u8::MAX)?;
+  dst[pos] += 1;
+  Some(&dst[..=pos])
+}
+
 /// Validates and parses one half-open Valkey range authorized for `delete_range`.
 ///
 /// Only four exact half-open intervals are legal:
@@ -451,7 +676,7 @@ fn parse_destroy_db_head(start: &[u8]) -> Result<(ValkeyDbHead, &[u8])> {
 /// Rejecting `Control` keys, org `0`, the admin org generation and space,
 /// non-business spaces, metadata prefixes (`M`/`S`), sub-family prefixes, and
 /// any end key not equal to the strict prefix successor prevents range
-/// destruction from ever touching a `SYS_VALKEY_*` table, admin metadata, or an
+/// destruction from ever touching a control-plane key, admin metadata, or an
 /// adjacent org, generation, database, or version.
 pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDestroyScope> {
   if valkey_key_domain(start) != Some(ValkeyDomain::Data) {
@@ -459,8 +684,18 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
       "valkey destroy range does not target data domain",
     ));
   }
-  let want_end = prefix_end(start).ok_or(Error::Scope("valkey destroy prefix has no successor"))?;
-  if end != want_end.as_slice() {
+  if !matches!(
+    start.len(),
+    VALKEY_ORG_PREFIX_LEN | VALKEY_GEN_PREFIX_LEN | VALKEY_DB_HEAD_LEN | VALKEY_VERSION_START_LEN
+  ) {
+    return Err(Error::Scope(
+      "valkey range does not name an org, generation, database, or version",
+    ));
+  }
+  let mut end_buf = [0_u8; VALKEY_VERSION_START_LEN];
+  let want_end = stack_prefix_end_into(start, &mut end_buf)
+    .ok_or(Error::Scope("valkey destroy prefix has no successor"))?;
+  if end != want_end {
     return Err(Error::Scope(
       "valkey range is not the exact half-open interval",
     ));

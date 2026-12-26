@@ -29,7 +29,6 @@ clippy: exit 0（零 warning、零 `#[allow]`）
 
 | 操作 | 分配次数 |
 | --- | --- |
-| Region 路由查找（`LocalRegionCache::find`） | 0 |
 | Keyspace 前缀剥离（`strip_key`） | 0 |
 | MemComparable 编码到预热 `Vec` | 0 |
 | 物理 key 打包（新建 `Vec`） | 1 |

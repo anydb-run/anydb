@@ -26,7 +26,7 @@ pub struct AggSpec {
   /// Direction of the `WITHIN GROUP (ORDER BY ...)` key of an ordered-set
   /// aggregate.
   pub within_group_dir: Option<SortDir>,
-  /// Pushed-down partial state, when TiKV already aggregated the input.
+  /// Pre-aggregated partial state when an upstream stage already aggregated the input.
   pub partial: Option<PartialStateCol>,
 }
 

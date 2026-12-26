@@ -7,7 +7,7 @@ use crate::{Result, diagnostic::Diagnostic, expr::HostOp};
 
 /// Forward-only row stream opened by [`RoutineHostSpi`].
 ///
-/// The method is `!Send` RPITIT so a TiKV scan can stay on the owning `hio`
+/// The method is `!Send` RPITIT so a storage scan can stay on the owning `hio`
 /// reactor instead of blocking it or buffering the whole result set.
 pub trait RoutineCursorSpi {
   /// Column names of the result set, in order.

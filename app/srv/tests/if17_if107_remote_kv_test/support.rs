@@ -89,6 +89,7 @@ impl ConsensusDriver for SharedConsensusDriver {
     self.seq += 1;
     let key = ValueKey {
       origin: self.node,
+      incarnation: 1,
       seq: self.seq,
     };
     let mut log = self.log.borrow_mut();

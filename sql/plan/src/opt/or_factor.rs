@@ -19,8 +19,8 @@ use crate::{
   Result,
   ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
   opt::{
+    expr_util::{binary_leakproof, conjunct_li, unary_leakproof},
     keyrange::{is_lossless_widening_cast, is_text_cast_type},
-    splitter::{binary_leakproof, conjunct_li, unary_leakproof},
   },
 };
 

@@ -497,3 +497,106 @@ fn rv58_04_folder_cycle_guard_sync_modseq_thread_merge_and_bounded_isolation() {
     ));
   });
 }
+
+#[test]
+fn ml28_folded_references_header_threads_through_shared_mime_stream_parser() {
+  // Folded References must expand to the same chain shape as the single-line form.
+  let folded_raw = b"From: s@ext.example\r\nSubject: Re: Folded Design\r\nMessage-ID: <msg-3@ext.example>\r\nReferences: <msg-1@ext.example>\r\n\t<msg-2@ext.example>\r\n <msg-4@ext.example>\r\nDate: Wed, 25 Dec 2024 10:10:00 +0000\r\n\r\nfolded";
+  let single_raw = b"From: s@ext.example\r\nSubject: Re: Folded Design\r\nMessage-ID: <msg-3@ext.example>\r\nReferences: <msg-1@ext.example> <msg-2@ext.example> <msg-4@ext.example>\r\nDate: Wed, 25 Dec 2024 10:10:00 +0000\r\n\r\nfolded";
+
+  let folded_hdr = parse_thread_headers(folded_raw, "", "", 999);
+  let single_hdr = parse_thread_headers(single_raw, "", "", 999);
+  assert_eq!(folded_hdr, single_hdr);
+  assert_eq!(folded_hdr.message_id_norm, "msg-3@ext.example");
+  assert_eq!(
+    folded_hdr.references_li,
+    vec![
+      "msg-1@ext.example",
+      "msg-2@ext.example",
+      "msg-4@ext.example"
+    ]
+  );
+  assert_eq!(folded_hdr.sent_at_ms, 1_735_121_400_000);
+
+  let res: Result<(), Error> = block_on(async {
+    let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new())?;
+    let tid = tenant(13);
+    let pool = plane
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await?;
+    let (dom, _) = plane
+      .create_domain(tid, "fold.example", 1, pool.pool_id, 1)
+      .await?;
+    let acct = plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tid,
+        domain_id: dom.domain_id,
+        local_part: "dave",
+        password: b"pw",
+        principal_id: None,
+        storage_quota_byte: 4 * 1024 * 1024,
+        now_ms: 10,
+      })
+      .await?;
+    let rcpts = vec!["dave@fold.example".to_owned()];
+
+    let root_raw = b"From: s@ext.example\r\nSubject: Folded Design\r\nMessage-ID: <msg-1@ext.example>\r\nDate: Wed, 25 Dec 2024 10:00:00 +0000\r\n\r\nroot";
+    let root = plane
+      .store_inbound_message(
+        tid,
+        acct.account_id,
+        &InboundMessageInput {
+          bucket_resource_id: 1,
+          envelope_from: "s@ext.example",
+          envelope_to_li: &rcpts,
+          rfc_message_id: "<msg-1@ext.example>",
+          subject: "Folded Design",
+          snippet: "root",
+          auth_result_mask: 0,
+          raw_eml: root_raw,
+          now_ms: 100,
+        },
+        &[],
+      )
+      .await?;
+
+    // Inbound delivery reuses ParsedMail.references, so the folded child joins the root thread.
+    let child = plane
+      .store_inbound_message(
+        tid,
+        acct.account_id,
+        &InboundMessageInput {
+          bucket_resource_id: 1,
+          envelope_from: "t@ext.example",
+          envelope_to_li: &rcpts,
+          rfc_message_id: "<msg-3@ext.example>",
+          subject: "Re: Folded Design",
+          snippet: "folded",
+          auth_result_mask: 0,
+          raw_eml: folded_raw,
+          now_ms: 200,
+        },
+        &[],
+      )
+      .await?;
+    assert_eq!(child.thread_id, root.thread_id);
+
+    let Some(meta) = plane
+      .get_message_meta(tid, acct.account_id, child.message_id)
+      .await?
+    else {
+      return Err(Error::NotFound);
+    };
+    assert_eq!(meta.thread_id, root.thread_id);
+    assert_eq!(
+      meta.references_li()?,
+      vec![
+        "msg-1@ext.example",
+        "msg-2@ext.example",
+        "msg-4@ext.example"
+      ]
+    );
+    Ok(())
+  });
+  assert!(res.is_ok(), "folded references flow failed: {:?}", res);
+}

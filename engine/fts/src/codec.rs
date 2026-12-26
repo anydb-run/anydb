@@ -5,9 +5,9 @@
 //! therefore never has to guess how a row was produced and can reject an
 //! unknown encoding instead of mis-decoding it.
 
-use anydb_fts_core::TsVector;
 use anydb_index::Handle;
 use eliasfano::{EliasFano, EliasFanoRef};
+use fts_kernel::TsVector;
 use roaring::RoaringBitmap;
 
 use crate::{

@@ -387,7 +387,8 @@ async fn r2l5_04_orphan_stage_on_healthy_drive_is_cleaned_without_rewrite() {
       .unwrap();
   }
   let orphan_key =
-    ObjKey::parse("sys/heal/stage/000000000000002b/0/r2l5_04/orphan/s0/0000000000000000").unwrap();
+    ObjKey::parse("sys/heal/stage/000000000000002b/obj/r2l5_04/orphan/s0/0/0000000000000000")
+      .unwrap();
   drives[0]
     .put(&orphan_key, &shards[0][..256], PutCond::overwrite())
     .await

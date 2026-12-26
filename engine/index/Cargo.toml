@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 hipstr.workspace = true
+icode.workspace = true
 ihash.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true

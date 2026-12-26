@@ -9,6 +9,7 @@ use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, Proto
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder};
 use anydb_spi_tenant::{
   AncestorPath, DEFAULT_MAX_DEPTH, EventInput, EventScope, HARD_MAX_DEPTH, TriggerCtx,
+  match_event_pattern,
 };
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_store::KvRelTable;
@@ -107,12 +108,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         );
         let target_module = rule.target_path.clone();
         let envelope = OutboxEnvelope {
-          origin_tenant_id: origin.get(),
           runner_tenant_id: owner.get(),
           engine_id: env.engine_id.get(),
           source_path: env.source_path,
           event_kind: env.event_kind,
-          commit_ts: env.commit_ts,
           trace_id: env.trace_id,
           inline_payload: env.inline_payload,
           locator: env.locator.unwrap_or_default(),
@@ -254,27 +253,7 @@ fn rule_applies(
   if !path.allows_event_scope(scope, owner, is_sys) {
     return false;
   }
-  pattern_matches(&rule.source_prefix, &input.source_path, &input.event_kind)
-}
-
-fn pattern_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
-  let (path_pat, kind_pat) = match pattern.split_once('#') {
-    Some((path, kind)) => (path, Some(kind)),
-    None => (pattern, None),
-  };
-  if let Some(kind) = kind_pat
-    && kind != "*"
-    && !kind.eq_ignore_ascii_case(event_kind)
-  {
-    return false;
-  }
-  if path_pat == "*" || path_pat == source_path {
-    return true;
-  }
-  match path_pat.strip_suffix('*') {
-    Some(prefix) => source_path.starts_with(prefix),
-    None => false,
-  }
+  match_event_pattern(&rule.source_prefix, &input.source_path, &input.event_kind)
 }
 
 fn rule_depth(rule: &TriggerRuleRecord) -> u8 {

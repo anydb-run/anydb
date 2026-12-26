@@ -75,3 +75,5 @@ fn exact_degraded_emitter(tenant_id: TenantId, prefix: &'static str) -> MockEven
 mod part1;
 #[path = "dns_verify/part2.rs"]
 mod part2;
+#[path = "dns_verify/rl10_05_verify_txn_boundary.rs"]
+mod rl10_05_verify_txn_boundary;

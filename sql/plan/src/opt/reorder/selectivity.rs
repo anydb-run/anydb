@@ -20,14 +20,14 @@ use crate::{
   catalog::StatsCatalogSpi,
   ir::{PlanId, PlanNode, PlanRef, Slot, SubqueryKind, SubqueryRef},
   opt::{
+    expr_util::{conjunct_li, visit_expr},
     keyrange::{commute_comparison, key_successor, literal_text},
     pipeline::DEFAULT_POINT_SELECTIVITY,
-    splitter::{conjunct_li, visit_expr},
     stat::{ColumnStat, DEFAULT_MATCH_SELECTIVITY},
   },
 };
 
-/// Maximum number of conjuncts weighted by TiDB-style exponential backoff.
+/// Maximum number of conjuncts weighted by exponential backoff.
 const MAX_EXP_BACKOFF_COLS: usize = 4;
 
 /// Fallback selectivity for a closed two-sided range `[lo, hi]` without histograms.
@@ -283,7 +283,7 @@ fn estimate_closed_range_sel(
   (DEFAULT_CLOSED_RANGE_SELECTIVITY * non_null).clamp(1e-9, 1.0)
 }
 
-/// Combines conjunct selectivities with TiDB's exponential backoff:
+/// Combines conjunct selectivities with exponential backoff:
 /// `s_0 * s_1^(1/2) * s_2^(1/4) * s_3^(1/8)` after sorting ascending.
 fn exponential_backoff(mut sel_li: Vec<f64>) -> f64 {
   if sel_li.is_empty() {

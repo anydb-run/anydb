@@ -21,7 +21,7 @@ pub use pipeline::{
   PipelineCfg,
 };
 pub use safepoint::{
-  GcBarrier, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, service_id_wide,
+  GcBarrier, GcSafePoint, SAFE_POINT_TTL_S, SafePointRegistration, validate_keyspace_range,
 };
 pub use watch::{
   ChangeWatcher, DEFAULT_PENDING_BYTE_CAP, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent,

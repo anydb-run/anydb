@@ -54,7 +54,7 @@ impl BoundValue {
     })
   }
 
-  /// Renders the literal as the text the TiKV codec compares.
+  /// Renders the literal as canonical text.
   pub fn text(&self) -> String {
     match self {
       Self::Text(text) | Self::Numeric(text) => text.clone(),

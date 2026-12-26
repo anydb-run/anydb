@@ -131,7 +131,7 @@ runner.after_row(Event::Update, Some(&old), Some(&new), &target_col_li, Some(&mu
 
 The engine passes the complete `TransitionTable` to the host via the `transition` parameter of `invoke_row`.
 
-Per the Issue 37 policy, `INSERT ... ON CONFLICT DO UPDATE` carries no transition table. At planning time it calls:
+Transition tables cannot be attached to `INSERT ... ON CONFLICT DO UPDATE`. At planning time it calls:
 
 ```rust
 set.check_on_conflict_update()?; // SQLSTATE 0A000

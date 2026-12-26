@@ -234,11 +234,16 @@ pub struct TriggerErrorRecord {
 /// Static schema constant for `trigger_error` (id 8).
 pub const TRIGGER_ERROR_SCHEMA: TableSchema = TriggerErrorRecord::SCHEMA;
 
+/// Fixed magic and single-byte version header (`OBX` v1) for [`OutboxEnvelope`].
+const OUTBOX_ENV_HEADER_V1: &[u8; 4] = b"OBX\x01";
+
 /// Structured trigger delivery envelope encoded inside [`OutboxEntry::payload`].
+///
+/// Originating shard tenant and producer commit timestamp live on [`OutboxEntry::tenant_id`]
+/// and [`OutboxEntry::enqueued_ms`] to avoid duplicating 16 bytes per outbox row.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct OutboxEnvelope {
-  /// Tenant that produced the event.
-  pub origin_tenant_id: u64,
   /// Tenant context the subscriber executes under.
   pub runner_tenant_id: u64,
   /// Originating engine identifier.
@@ -247,8 +252,6 @@ pub struct OutboxEnvelope {
   pub source_path: String,
   /// Event kind or routing key label.
   pub event_kind: String,
-  /// Producer commit timestamp (epoch ms).
-  pub commit_ts: u64,
   /// Causal trace identifier.
   pub trace_id: u64,
   /// Inline event payload bytes.
@@ -307,15 +310,24 @@ pub struct OutboxEntry {
 }
 
 impl OutboxEntry {
-  /// Encodes `envelope` into [`Self::payload`].
+  /// Encodes `envelope` with its versioned magic header into [`Self::payload`].
   pub fn with_envelope(mut self, envelope: &OutboxEnvelope) -> Self {
-    self.payload = icode::encode(envelope);
+    let body = icode::encode(envelope);
+    let mut out = Vec::with_capacity(OUTBOX_ENV_HEADER_V1.len() + body.len());
+    out.extend_from_slice(OUTBOX_ENV_HEADER_V1);
+    out.extend_from_slice(&body);
+    self.payload = out;
     self
   }
 
-  /// Decodes [`Self::payload`] as an [`OutboxEnvelope`].
+  /// Decodes [`Self::payload`] as an [`OutboxEnvelope`], validating its magic/version header.
   pub fn decode_envelope(&self) -> RelResult<OutboxEnvelope> {
-    icode::decode(&self.payload)
+    let Some(body) = self.payload.strip_prefix(OUTBOX_ENV_HEADER_V1) else {
+      return Err(RelErr::TypeMismatch(Box::from(
+        "invalid outbox envelope magic or version",
+      )));
+    };
+    icode::decode(body)
       .map_err(|_| RelErr::TypeMismatch(Box::from("invalid outbox envelope payload")))
   }
 }
@@ -380,35 +392,57 @@ pub const CRON_JOB_IDX_DUE: IndexId = IndexId::new(2);
 /// Active lease `(tenant_id, state, lease_until_ms)` index identifier on `cron_run`.
 pub const CRON_RUN_IDX_STATE_LEASE: IndexId = IndexId::new(1);
 
+/// Fixed magic and single-byte version header (`CRA` v1) for [`CronWireAction`].
+const CRON_ACTION_HEADER_V1: &[u8; 4] = b"CRA\x01";
+
+/// Database SQL command payload for [`CronWireAction::DbCmd`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct CronDbCmdPayload {
+  /// Target database name.
+  pub db_name: String,
+  /// SQL command text.
+  pub cmd: String,
+}
+
+/// Worker handler invocation payload for [`CronWireAction::WorkerFn`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct CronWorkerFnPayload {
+  /// Target worker handler path.
+  pub target: String,
+  /// Raw payload bytes.
+  pub payload: Vec<u8>,
+}
+
 /// Wire payload layout for [`CronJobRow::action`] shared by `cron_sched` and SQL `cron.*`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub enum CronWireAction {
   /// Execute a SQL command against a target database.
-  DbCmd {
-    /// Target database name.
-    db_name: String,
-    /// SQL command text.
-    cmd: String,
-  },
+  DbCmd(CronDbCmdPayload),
   /// Dispatch a registered worker handler with opaque payload bytes.
-  WorkerFn {
-    /// Target worker handler path.
-    target: String,
-    /// Raw payload bytes.
-    payload: Vec<u8>,
-  },
+  WorkerFn(CronWorkerFnPayload),
 }
 
 impl CronWireAction {
-  /// Encodes this action into [`CronJobRow::action`] bytes.
+  /// Encodes this action with its versioned magic header into [`CronJobRow::action`] bytes.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    icode::encode(self)
+    let body = icode::encode(self);
+    let mut out = Vec::with_capacity(CRON_ACTION_HEADER_V1.len() + body.len());
+    out.extend_from_slice(CRON_ACTION_HEADER_V1);
+    out.extend_from_slice(&body);
+    out
   }
 
-  /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`].
+  /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`], rejecting missing or mismatched headers.
   pub fn decode(raw: &[u8]) -> RelResult<Self> {
-    icode::decode(raw)
+    let Some(body) = raw.strip_prefix(CRON_ACTION_HEADER_V1) else {
+      return Err(RelErr::TypeMismatch(Box::from(
+        "invalid cron action magic or version",
+      )));
+    };
+    icode::decode(body)
       .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action: {err}").into()))
   }
 }
@@ -419,6 +453,8 @@ pub const CRON_RUN_RUNNING: u8 = 0;
 pub const CRON_RUN_SUCCEEDED: u8 = 1;
 /// Cron run state: execution failed.
 pub const CRON_RUN_FAILED: u8 = 2;
+/// Cron run state: owning job was removed while this run lease existed.
+pub const CRON_RUN_ORPHANED: u8 = 3;
 
 /// `cron_run` static table row (id 21).
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
@@ -444,7 +480,7 @@ pub struct CronRunRow {
   pub tenant_id: u64,
   /// Executing compute node identifier.
   pub node_id: u64,
-  /// Execution state (`CRON_RUN_RUNNING`, `CRON_RUN_SUCCEEDED`, `CRON_RUN_FAILED`).
+  /// Execution state (`CRON_RUN_RUNNING`, `CRON_RUN_SUCCEEDED`, `CRON_RUN_FAILED`, `CRON_RUN_ORPHANED`).
   pub state: u8,
   /// Monotonic claim generation fenced on takeover and completion.
   pub claim_gen: u64,
@@ -454,8 +490,6 @@ pub struct CronRunRow {
   pub attempt: u32,
   /// Completion timestamp in Unix seconds (`0` while running).
   pub finished_sec: i64,
-  /// Whether execution succeeded.
-  pub ok: bool,
   /// Optional failure diagnostic.
   pub err_msg: Option<String>,
 }

@@ -17,9 +17,10 @@ mod row;
 mod spec;
 mod spec_layout;
 
+pub use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 pub use error::{Error, Result};
 pub use expr::{ExprPlan, compile_expr};
-pub use expr_codec::{EXPR_MAGIC, EXPR_VERSION, encode_expr, encode_expr_with_params};
+pub use expr_codec::{encode_expr, encode_expr_with_params, is_binary_expr};
 pub use expr_sql::{deparse_expr, remap_expr_slots};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
@@ -37,6 +38,4 @@ pub use online::{
   KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch, write_reorg_batch_txn,
 };
 pub use row::{Row, RowView};
-pub use spec::{
-  DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
-};
+pub use spec::{DecodedIndexEntry, IndexSpec};

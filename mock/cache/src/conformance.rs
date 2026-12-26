@@ -437,3 +437,58 @@ pub async fn verify_corrupt_fallback<C: BlockCache, L: BlockLoader>(
   check(&*cached == expected, "healed cached entry bytes mismatch")?;
   Ok(())
 }
+
+/// Write policy semantics tested by [`verify_write_policy_put_contract`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConformanceWritePolicy {
+  /// First-time `Normal` `put` matches `get_or_load` by admitting into memory before eviction checks.
+  WriteOnEviction,
+  /// Entry admission rejects `Normal` synchronously before queueing onto disk.
+  WriteThrough,
+}
+
+/// Verifies `BlockCache::put` vs `get_or_load` admission contract parameterized by write policy.
+pub async fn verify_write_policy_put_contract<C: BlockCache, L: BlockLoader>(
+  cache: &C,
+  loader: &L,
+  policy: ConformanceWritePolicy,
+  k_put: BlockKey,
+  k_load: BlockKey,
+  data: &[u8],
+) -> CoreResult<(), Box<str>> {
+  verify_low_bypass_over_backpressure(cache, k_put, data)?;
+  let put_decision = cache
+    .put(k_put, AlignedBuf::from_slice(data), CacheHint::Normal)
+    .map_err(|err| format!("policy put failed: {err}"))?;
+  let loaded = cache
+    .get_or_load(k_load, loader, CacheHint::Normal)
+    .await
+    .map_err(|err| format!("policy get_or_load failed: {err}"))?;
+  check(&*loaded == data, "policy get_or_load bytes mismatch")?;
+  match policy {
+    ConformanceWritePolicy::WriteOnEviction => {
+      check(
+        put_decision == AdmitDecision::Admit,
+        "WriteOnEviction must admit fresh Normal put into memory like get_or_load",
+      )?;
+      let got_put = cache
+        .get(k_put)
+        .await
+        .map_err(|err| format!("WriteOnEviction get_put failed: {err}"))?;
+      check(
+        got_put.as_deref() == Some(data),
+        "WriteOnEviction Normal put must reside in memory immediately",
+      )?;
+    }
+    ConformanceWritePolicy::WriteThrough => {
+      check(
+        matches!(
+          put_decision,
+          AdmitDecision::Admit | AdmitDecision::Reject | AdmitDecision::Throttled { .. }
+        ),
+        "WriteThrough put returned invalid AdmitDecision",
+      )?;
+    }
+  }
+  Ok(())
+}

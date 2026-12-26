@@ -10,7 +10,7 @@ use anydb_rel_sys::{
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableSchema};
 use anydb_spi_type::{EngineId, KeyBuf, RowCodec, RowScratch, TableId};
-use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key};
+use anydb_store::{DecodedKey, KvRelCatalogTemplate, KvRelEngine, KvRelTable, decode_kv_key};
 use anydb_usage::SUBJECT_DB;
 
 use crate::error::{Error, Result};
@@ -35,24 +35,34 @@ pub(crate) const PRINCIPAL_USER: u8 = 1;
 
 /// Mounts all R03 static tables consumed by `KvAdminPlane` onto a `KvRelEngine`.
 pub(crate) fn mount_admin_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
-  let rel = KvRelEngine::new(store);
-  for schema in [
-    &TENANT_SCHEMA,
-    &PRINCIPAL_SCHEMA,
-    &CREDENTIAL_SCHEMA,
-    &RESOURCE_SCHEMA,
-    &GRANT_SCHEMA,
-    &TENANT_CHILD_SCHEMA,
-    &PRINCIPAL_PG_SCHEMA,
-    &USAGE_PUB_SCHEMA,
-    &PRINCIPAL_MEMBER_SCHEMA,
-    &GLOBAL_ALLOC_SCHEMA,
-    &GLOBAL_NAME_SCHEMA,
-  ] {
-    rel.register_static_table(schema);
-    rel.register_table(schema_to_table_meta(schema));
+  thread_local! {
+    static ADMIN_REL_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[
+      (&TENANT_SCHEMA, schema_to_table_meta(&TENANT_SCHEMA)),
+      (&PRINCIPAL_SCHEMA, schema_to_table_meta(&PRINCIPAL_SCHEMA)),
+      (&CREDENTIAL_SCHEMA, schema_to_table_meta(&CREDENTIAL_SCHEMA)),
+      (&RESOURCE_SCHEMA, schema_to_table_meta(&RESOURCE_SCHEMA)),
+      (&GRANT_SCHEMA, schema_to_table_meta(&GRANT_SCHEMA)),
+      (
+        &TENANT_CHILD_SCHEMA,
+        schema_to_table_meta(&TENANT_CHILD_SCHEMA),
+      ),
+      (
+        &PRINCIPAL_PG_SCHEMA,
+        schema_to_table_meta(&PRINCIPAL_PG_SCHEMA),
+      ),
+      (&USAGE_PUB_SCHEMA, schema_to_table_meta(&USAGE_PUB_SCHEMA)),
+      (
+        &PRINCIPAL_MEMBER_SCHEMA,
+        schema_to_table_meta(&PRINCIPAL_MEMBER_SCHEMA),
+      ),
+      (
+        &GLOBAL_ALLOC_SCHEMA,
+        schema_to_table_meta(&GLOBAL_ALLOC_SCHEMA),
+      ),
+      (&GLOBAL_NAME_SCHEMA, schema_to_table_meta(&GLOBAL_NAME_SCHEMA)),
+    ]);
   }
-  rel
+  ADMIN_REL_TEMPLATE.with(|tpl| tpl.instantiate(store))
 }
 
 /// Decodes one `SROW` byte slice into a typed R03 static row.

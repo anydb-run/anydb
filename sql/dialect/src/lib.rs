@@ -21,7 +21,7 @@ pub use oracle::OracleDialect;
 pub use pg::PgDialect;
 pub use policy::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
-  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, SessionMode, TriggerOrder, TxnDdlMode,
+  NamespaceModel, OverflowMode, QuoteStyle, TriggerOrder, TxnDdlMode,
 };
 pub use session::{
   SQL_MODE_VAR, SessionVarStore, TXN_SETTING_VAR, TxnIsolation, TxnSetting, UnknownSqlMode,

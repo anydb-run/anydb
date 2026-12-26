@@ -1,4 +1,4 @@
-//! `PushdownSplitter` lowering and local scan execution parity tests.
+//! Local scan runtime statistics tests.
 
 use core::num::NonZeroU32;
 use std::{cell::RefCell, error, rc::Rc};
@@ -12,33 +12,16 @@ use anydb_catalog::{
   TableMeta,
 };
 use anydb_exec::{
-  DataRow, ExecContext, LeafBuilder, PhysExec, PointGetExec, Predicate, ScanExec, TableScanExec,
+  DataRow, ExecContext, PhysExec, PointGetExec, Predicate, ScanExec, ScanStat, TableScanExec,
 };
-use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_plan::{
-  ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
-  opt::{PushdownSplitter, ScanPushdown, ScanRuntimeStat, SplitterCtx},
-};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-struct NoLeaf;
-
-impl LeafBuilder<ScopedMemKvStore> for NoLeaf {
-  fn build_leaf(
-    &mut self,
-    _plan: &PlanRef<'_>,
-    _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
-    Ok(None)
-  }
-}
 
 fn table_meta() -> TableMeta {
   let mut meta = TableMeta {
@@ -81,102 +64,6 @@ fn table_meta() -> TableMeta {
   meta
 }
 
-fn scan_filter_limit_plan() -> PlanIr {
-  let scan = ScanNode {
-    table_id: TableId::new(4),
-    schema_sig: 0,
-    col_li: 0..2,
-    key_slot: Some(0),
-    sys_col_li: Vec::new(),
-    filter: None,
-    tier_policy: TierPolicy::HOT_ONLY,
-    order_li: Vec::new(),
-  };
-  let mut plan = PlanIr::new();
-  let scan_id = plan.node_li.len() as u32;
-  plan.node_li.push(PlanNode::Scan(Box::new(scan)));
-  plan.col_ref_li = vec![ColId::new(1), ColId::new(2)];
-  plan.expr_node_li = vec![
-    ExprNode::Column(0),
-    ExprNode::Column(1),
-    ExprNode::Binary {
-      op: BinaryOp::Gt,
-      left: ExprId(0),
-      right: ExprId(3),
-    },
-    ExprNode::Int8(1),
-    ExprNode::Int8(10),
-  ];
-  plan.expr_ty_li = vec![
-    ExprTy {
-      sql_type: SqlType::Int8,
-      nullable: false,
-    },
-    ExprTy {
-      sql_type: SqlType::Text,
-      nullable: true,
-    },
-    ExprTy {
-      sql_type: SqlType::Bool,
-      nullable: true,
-    },
-    ExprTy {
-      sql_type: SqlType::Int8,
-      nullable: false,
-    },
-    ExprTy {
-      sql_type: SqlType::Int8,
-      nullable: false,
-    },
-  ];
-  let filter_id = plan.node_li.len() as u32;
-  plan.node_li.push(PlanNode::Filter {
-    input: PlanId(scan_id),
-    pred: ExprId(2),
-  });
-  let limit_id = plan.node_li.len() as u32;
-  plan.node_li.push(PlanNode::Limit {
-    input: PlanId(filter_id),
-    limit: Some(ExprId(4)),
-    offset: None,
-    ties: None,
-  });
-  plan.root = PlanId(limit_id);
-  plan
-}
-
-#[test]
-fn splitter_pushes_scan_selection_and_limit() -> TestResult {
-  let plan = scan_filter_limit_plan();
-  let ctx = SplitterCtx {
-    col_hint_li: vec![
-      ColumnHint::new(SqlType::Int8),
-      ColumnHint::new(SqlType::Text),
-    ],
-    ..SplitterCtx::default()
-  };
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
-  assert!(
-    split
-      .exec_li
-      .iter()
-      .any(|op| matches!(op, ScanPushdown::TableScan { .. }))
-  );
-  assert!(
-    split
-      .exec_li
-      .iter()
-      .any(|op| matches!(op, ScanPushdown::Selection { pred_li } if pred_li == &[ExprId(2)]))
-  );
-  assert!(
-    split
-      .exec_li
-      .iter()
-      .any(|op| matches!(op, ScanPushdown::Limit { limit: 10, .. }))
-  );
-  Ok(())
-}
-
 #[test]
 fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -214,7 +101,7 @@ fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
       anydb_exec::ScalarExpr::Const(OwnedDatum::Int8(2)),
     ));
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(scan)));
-    let stat = Rc::new(RefCell::new(ScanRuntimeStat::default()));
+    let stat = Rc::new(RefCell::new(ScanStat::default()));
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_scan_stat(Rc::clone(&stat));
@@ -237,7 +124,7 @@ fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
     );
     let mut point_exec = PhysExec::Scan(Box::new(ScanExec::Point(point)));
-    let point_stat = Rc::new(RefCell::new(ScanRuntimeStat::default()));
+    let point_stat = Rc::new(RefCell::new(ScanStat::default()));
     let mut point_ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_scan_stat(Rc::clone(&point_stat));
@@ -251,11 +138,7 @@ fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
     );
     assert_eq!(point_stat.borrow().request_cnt, 1);
 
-    let _no_leaf = NoLeaf;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
-
-#[path = "dag_pushdown/layout.rs"]
-mod layout;

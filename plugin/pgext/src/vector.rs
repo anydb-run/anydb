@@ -1,5 +1,5 @@
 //! PostgreSQL `vector` type: pgvector-compatible text and binary wire formats
-//! with TiKV `VectorFloat32` distance semantics.
+//! with `vec_dist` / `VectorFloat32` distance semantics.
 //!
 //! The SQL type is a varlena with text I/O and explicit binary I/O. The binary
 //! image follows pgvector's `vector_send`: a big-endian `i16` dimension, a
@@ -8,9 +8,9 @@
 //! (`pgoutput`) therefore round-trip against pgvector unchanged.
 //!
 //! Values hold between [MIN_DIM] and [MAX_DIM] finite elements. Every
-//! distance accumulates in `f32` and widens before the final root, exactly
-//! like `anydb_tuple::VectorFloat32`; `-0.0` is normalized to `0.0` so
-//! equality, hashing and text output agree.
+//! distance accumulates in `f32` and widens before the final root, matching
+//! `anydb_tuple::VectorFloat32` (`vec_dist` SIMD kernels) and pgvector; `-0.0`
+//! is normalized to `0.0` so equality, hashing and text output agree.
 
 use core::{
   cmp::Ordering,
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error;
 
-/// Minimum accepted element count; pgvector and TiKV reject empty vectors.
+/// Minimum accepted element count; pgvector rejects empty vectors.
 const MIN_DIM: usize = 1;
 /// Maximum accepted element count, matching pgvector's `vector` limit.
 pub(crate) const MAX_DIM: usize = 16_000;
@@ -103,7 +103,7 @@ impl Vector {
       .zip(&other.value_li)
       .map(|(left, right)| left.total_cmp(right))
       .find(|order| order.is_ne())
-      .unwrap_or_else(|| self.dim().cmp(&other.dim()))
+      .map_or_else(|| self.dim().cmp(&other.dim()), |order| order)
   }
 
   /// Raises when the two vectors have different element counts.
@@ -113,7 +113,7 @@ impl Vector {
     }
   }
 
-  /// Manhattan distance, accumulated in `f32` like TiKV.
+  /// Manhattan distance, accumulated in `f32` matching pgvector and `vec_dist`.
   fn l1_distance(&self, other: &Self) -> f64 {
     self.check_dim(other);
     let distance = self
@@ -124,8 +124,8 @@ impl Vector {
     f64::from(distance)
   }
 
-  /// Euclidean distance: `f32` accumulation, `f64` root, like TiKV and
-  /// pgvector.
+  /// Euclidean distance: `f32` accumulation, `f64` root, matching pgvector and
+  /// `vec_dist`.
   fn l2_distance(&self, other: &Self) -> f64 {
     self.check_dim(other);
     let squared = self
@@ -139,7 +139,7 @@ impl Vector {
     f64::from(squared).sqrt()
   }
 
-  /// Dot product, accumulated in `f32` like TiKV.
+  /// Dot product, accumulated in `f32` matching pgvector and `vec_dist`.
   fn inner_product(&self, other: &Self) -> f64 {
     self.check_dim(other);
     let product = self
@@ -150,7 +150,7 @@ impl Vector {
     f64::from(product)
   }
 
-  /// Cosine distance `1 - cos(a, b)`, accumulated in `f32` like TiKV.
+  /// Cosine distance `1 - cos(a, b)`, accumulated in `f32` matching pgvector and `vec_dist`.
   ///
   /// A zero vector makes the similarity undefined, so the result is `NaN`
   /// exactly as pgvector returns it.

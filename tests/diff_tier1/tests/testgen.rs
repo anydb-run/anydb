@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::pg_regress_case::{PG_REGRESS_CASE_LI, PgRegressCase};
-use anydb_pg_engine::{AnyDbConfig, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -106,7 +106,10 @@ async fn new_session() -> Result<test_support::MockSession, TestError> {
   let (org, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok(test_support::MockSession::new(engine, auth))
 }
 

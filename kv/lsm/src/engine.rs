@@ -6,13 +6,11 @@ use std::{
   marker::PhantomData,
   mem,
   rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cache_hybrid::HybridCache;
-use anydb_kv_format::{
-  Manifest, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit_indexed,
-  validate_edit_against_indexed,
-};
+use anydb_kv_format::{Manifest, ManifestCheckpoint, SstMeta, VersionEdit, WalOp, WalRecord};
 use anydb_spi_cache::{BlockCache, CacheStat};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
@@ -31,17 +29,17 @@ use crate::{
     wait_sync_wal_io_idle, wait_wal_io_idle,
   },
   keys::map_obj_err,
-  level_view::LevelView,
+  level_view::{LevelView, LevelViewStats, ManifestHead, validate_edit_against_state},
   persist::{
     LoadedManifest, load_manifest, prune_obsolete_edits, publish_version_edit, write_sst_once,
   },
-  replay::{ReplayOut, replay_wal_cursor, replay_wal_paginated},
-  wal_read::WalSegCache,
+  replay::{ReplayOut, replay_wal},
+  retrying_obj::RetryingObj,
 };
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
 pub struct LsmEngine<O, D, C = HybridCache<O, D>> {
-  pub(crate) inner: Rc<Inner<O, C>>,
+  pub(crate) inner: Rc<Inner<RetryingObj<O>, C>>,
   _marker: PhantomData<D>,
 }
 
@@ -55,14 +53,9 @@ impl<O, D, C> Clone for LsmEngine<O, D, C> {
 }
 
 impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
-  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
+  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL segments.
   pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
     Self::open_with_cache(cfg, obj, cache).await
-  }
-
-  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
-  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
-    Self::open_paginated_with_cache(cfg, obj, cache).await
   }
 
   /// Returns a snapshot of hybrid cache hit and object fetch counters.
@@ -73,34 +66,22 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
 }
 
 impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
-  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
+  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL segments.
   pub async fn open_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
     cfg.validate()?;
+    let obj = RetryingObj::new(obj);
     obj
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
     let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch, cfg.manifest_limits).await?;
-    let replayed = replay_wal_cursor(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
-    Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
-  }
-
-  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
-  pub async fn open_paginated_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
-    cfg.validate()?;
-    obj
-      .fence_epoch(&cfg.scope, cfg.epoch)
-      .await
-      .map_err(map_obj_err)?;
-    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch, cfg.manifest_limits).await?;
-    let replayed =
-      replay_wal_paginated(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
+    let replayed = replay_wal(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
     Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
   }
 
   fn from_parts(
     cfg: LsmCfg,
-    obj: O,
+    obj: RetryingObj<O>,
     cache: C,
     loaded: LoadedManifest,
     replayed: ReplayOut,
@@ -123,7 +104,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       live_sst_ids.insert(meta.sst_id);
     }
 
-    let level_view = Rc::new(LevelView::from_manifest(&manifest));
+    let manifest_head = ManifestHead::from_manifest(&manifest);
+    let level_view = Rc::new(LevelView::from_sst_li(manifest.sst_li));
+    let wal_seg_cache = cfg.wal_seg_cache.clone().unwrap_or_default();
     Self {
       inner: Rc::new(Inner {
         cfg,
@@ -157,7 +140,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           closed: false,
           next_seq,
           durable_wal_seq,
-          manifest: Rc::new(manifest),
+          manifest_head,
           level_view,
           live_sst_ids,
           manifest_ckpt_ver: loaded.ckpt_ver,
@@ -165,7 +148,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           manifest_pub_ver,
           in_flight_flush: None,
           bg_wal_handle: None,
-          wal_seg_cache: WalSegCache::new(),
+          wal_seg_cache,
           wal_write_gen: 0,
           sealed_wal_index: BTreeMap::new(),
           sealed_wal_seeded: false,
@@ -236,7 +219,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
   /// Returns a cloned snapshot of the current committed Manifest.
   pub fn manifest_snapshot(&self) -> Manifest {
-    (*self.inner.state.borrow().manifest).clone()
+    let st = self.inner.state.borrow();
+    st.manifest_head.to_manifest(st.level_view.export_sst_li())
+  }
+
+  /// Returns a diagnostic snapshot of level-view COW slice pointers and edit comparisons.
+  pub fn level_view_stats(&self) -> LevelViewStats {
+    self.inner.state.borrow().level_view.stats()
   }
 
   /// Returns the latest monotonic published Manifest edit/checkpoint sequence, if persisted.
@@ -280,39 +269,80 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         max_out_id = max_out_id.max(out.sst_id);
       }
 
-      let next_sst_id = if max_out_id > 0 {
-        st.manifest.next_sst_id.max(max_out_id.saturating_add(1))
+      let mut edit = st.manifest_head.new_edit(self.inner.cfg.epoch.0);
+      edit.next_sst_id = if max_out_id > 0 {
+        st.manifest_head
+          .next_sst_id
+          .max(max_out_id.saturating_add(1))
       } else {
-        st.manifest.next_sst_id
+        st.manifest_head.next_sst_id
       };
-      VersionEdit {
-        shard_id: st.manifest.shard_id,
-        edit_seq: st.manifest.edit_seq.saturating_add(1),
-        epoch: self.inner.cfg.epoch.0,
-        next_sst_id,
-        wal_flushed_seq: st.manifest.wal_flushed_seq,
-        low_watermark_seq: st.manifest.low_watermark_seq,
-        add_sst_li: output_sst_li,
-        del_sst_id_li: input_sst_id_li.to_vec(),
-      }
+      edit.add_sst_li = output_sst_li;
+      edit.del_sst_id_li = input_sst_id_li.to_vec();
+      edit
     };
 
     self.commit_version_edit_locked(edit).await
+  }
+
+  /// Registers a bounded read-view checkpoint pinning live SST IDs until `now_wall_ms + ttl_ms`.
+  pub async fn register_checkpoint(
+    &self,
+    ttl_ms: u64,
+    now_wall_ms: u64,
+  ) -> LsmResult<ManifestCheckpoint> {
+    let _flush_guard = self.inner.flush_gate.lock().await;
+    let (edit, ckpt) = {
+      let st = self.inner.state.borrow();
+      if st.closed {
+        return Err(LsmErr::Closed);
+      }
+      st.manifest_head.build_register_checkpoint_edit(
+        self.inner.cfg.epoch.0,
+        &st.live_sst_ids,
+        ttl_ms,
+        now_wall_ms,
+      )
+    };
+    let _ = self.commit_version_edit_locked(edit).await?;
+    Ok(ckpt)
+  }
+
+  /// Releases an active read-view checkpoint so unreferenced SSTs can be reclaimed after grace.
+  pub async fn release_checkpoint(&self, checkpoint_id: u64) -> LsmResult<()> {
+    let _flush_guard = self.inner.flush_gate.lock().await;
+    let edit = {
+      let st = self.inner.state.borrow();
+      if !st
+        .manifest_head
+        .checkpoints
+        .iter()
+        .any(|cp| cp.id == checkpoint_id)
+      {
+        return Ok(());
+      }
+      let mut edit = st.manifest_head.new_edit(self.inner.cfg.epoch.0);
+      edit.del_checkpoint_id_li = vec![checkpoint_id];
+      edit
+    };
+    let _ = self.commit_version_edit_locked(edit).await?;
+    Ok(())
   }
 }
 
 impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   pub(crate) async fn commit_version_edit_locked(&self, edit: VersionEdit) -> LsmResult<u64> {
-    let (manifest_snap, ckpt_ver, edits_since_ckpt) = {
+    let (head_snap, level_view_snap, ckpt_ver, edits_since_ckpt) = {
       let st = self.inner.state.borrow();
-      validate_edit_against_indexed(
-        &st.manifest,
-        &edit,
+      validate_edit_against_state(
+        &st.manifest_head,
         &st.live_sst_ids,
+        &edit,
         self.inner.cfg.manifest_limits,
       )?;
       (
-        Rc::clone(&st.manifest),
+        st.manifest_head.clone(),
+        Rc::clone(&st.level_view),
         st.manifest_ckpt_ver,
         st.manifest_edits_since_ckpt,
       )
@@ -320,27 +350,37 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let (new_ckpt_ver, new_edits_since_ckpt) = publish_version_edit(
       &self.inner.obj,
       &self.inner.cfg,
-      &manifest_snap,
+      head_snap,
+      &level_view_snap,
       &edit,
-      ckpt_ver,
-      edits_since_ckpt,
+      (ckpt_ver, edits_since_ckpt),
     )
     .await?;
+    drop(level_view_snap);
 
     let mut st = self.inner.state.borrow_mut();
     let LsmState {
-      ref mut manifest,
+      ref mut manifest_head,
       ref mut level_view,
       ref mut live_sst_ids,
       ..
     } = *st;
-    apply_version_edit_indexed(
-      Rc::make_mut(manifest),
-      &edit,
+    validate_edit_against_state(
+      manifest_head,
       live_sst_ids,
+      &edit,
       self.inner.cfg.manifest_limits,
     )?;
-    Rc::make_mut(level_view).apply_edit(&edit);
+    for &del_id in &edit.del_sst_id_li {
+      live_sst_ids.remove(&del_id);
+    }
+    let mut max_added = 0_u64;
+    for meta in &edit.add_sst_li {
+      live_sst_ids.insert(meta.sst_id);
+      max_added = max_added.max(meta.sst_id);
+    }
+    manifest_head.apply_edit_tail(&edit, max_added);
+    Rc::make_mut(level_view).apply_edit_owned(edit.add_sst_li, &edit.del_sst_id_li);
     st.manifest_ckpt_ver = new_ckpt_ver;
     st.manifest_edits_since_ckpt = new_edits_since_ckpt;
     let next_ver = st
@@ -355,7 +395,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// Returns the persisted low-watermark WAL sequence protected from GC.
   #[inline]
   pub fn low_watermark_seq(&self) -> u64 {
-    self.inner.state.borrow().manifest.low_watermark_seq
+    self.inner.state.borrow().manifest_head.low_watermark_seq
   }
 
   /// Registers an in-flight commit `(physical_ms, logical)` until the returned guard drops.
@@ -402,17 +442,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     // Wait only for in-flight SyncWal I/O so AsyncBatch never overtakes uncommitted SyncWal seqs.
     wait_sync_wal_io_idle(&self.inner).await;
-    let should_inline_drain = {
-      let st = self.inner.state.borrow();
-      self.inner.bg_wal_spawn.get().is_none()
-        && !st.wal_io_busy
-        && !st.leader_active
-        && st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes
-    };
-    if should_inline_drain {
-      let _ = flush_wal_inner(&self.inner).await?;
-      wait_sync_wal_io_idle(&self.inner).await;
-    }
 
     let bg_spawn = {
       let mut st = self.inner.state.borrow_mut();
@@ -442,17 +471,33 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     flush_wal_inner(&self.inner).await
   }
 
-  /// Deletes sealed Manifest VersionEdit objects covered by the latest persisted checkpoint.
+  /// Deletes sealed Manifest VersionEdit objects covered by the latest persisted checkpoint
+  /// and not pinned by unexpired read-view checkpoints.
   pub async fn gc_manifest_edits(&self) -> LsmResult<usize> {
     let _flush_guard = self.inner.flush_gate.lock().await;
+    let now_wall_ms = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let up_to_seq = {
       let st = self.inner.state.borrow();
       if st.manifest_ckpt_ver.is_none() {
         return Ok(0);
       }
-      st.manifest
+      let ckpt_seq = st
+        .manifest_head
         .edit_seq
-        .saturating_sub(st.manifest_edits_since_ckpt)
+        .saturating_sub(st.manifest_edits_since_ckpt);
+      let min_pinned = st
+        .manifest_head
+        .checkpoints
+        .iter()
+        .filter(|cp| now_wall_ms < cp.expire_wall_ms)
+        .map(|cp| cp.manifest_seq)
+        .min();
+      match min_pinned {
+        Some(pinned_seq) => ckpt_seq.min(pinned_seq),
+        None => ckpt_seq,
+      }
     };
     if up_to_seq == 0 {
       return Ok(0);
@@ -486,7 +531,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           .iter()
           .take(layer_cnt)
           .fold(0_u64, |acc, l| acc.max(l.max_seq));
-        let gen_id = st.manifest.next_sst_id;
+        let gen_id = st.manifest_head.next_sst_id;
         st.in_flight_flush = Some(InFlightFlush {
           gen_id,
           layer_cnt,
@@ -543,16 +588,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let edit = {
       let st = self.inner.state.borrow();
-      VersionEdit {
-        shard_id: st.manifest.shard_id,
-        edit_seq: st.manifest.edit_seq.saturating_add(1),
-        epoch: self.inner.cfg.epoch.0,
-        next_sst_id: inflight.gen_id.saturating_add(1),
-        wal_flushed_seq: st.manifest.wal_flushed_seq.max(inflight.flushed_seq),
-        low_watermark_seq: st.manifest.low_watermark_seq,
-        add_sst_li: vec![meta.clone()],
-        del_sst_id_li: Vec::new(),
-      }
+      let mut edit = st.manifest_head.new_edit(self.inner.cfg.epoch.0);
+      edit.next_sst_id = inflight.gen_id.saturating_add(1);
+      edit.wal_flushed_seq = st.manifest_head.wal_flushed_seq.max(inflight.flushed_seq);
+      edit.add_sst_li = vec![meta.clone()];
+      edit
     };
     let _ = self.commit_version_edit_locked(edit).await?;
 
@@ -566,6 +606,36 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
     self.inner.bp_notify.notify_waiter_li();
     Ok(Some(meta))
+  }
+
+  /// Immediately marks this engine closed, aborts any queued background WAL flusher handle,
+  /// evicts shard-scoped WAL cache entries, and wakes queued waiters without remote GC I/O.
+  pub fn mark_closed(&self) {
+    let bg_handle = {
+      let mut st = self.inner.state.borrow_mut();
+      st.closed = true;
+      st.force_flush_now = true;
+      st.bg_wal_active = false;
+      st.wal_seg_cache.evict_shard(self.inner.cfg.shard_id);
+      st.bg_wal_handle.take()
+    };
+    if let Some(handle) = bg_handle {
+      handle.abort();
+    }
+    self.inner.bp_notify.notify_waiter_li();
+    self.inner.leader_notify.notify_waiter_li();
+  }
+
+  /// Returns `true` when this engine has been marked closed.
+  #[inline]
+  pub fn is_closed(&self) -> bool {
+    self.inner.state.borrow().closed
+  }
+
+  /// Returns `true` when a background WAL flusher task handle is currently retained.
+  #[inline]
+  pub fn has_bg_wal_handle(&self) -> bool {
+    self.inner.state.borrow().bg_wal_handle.is_some()
   }
 
   /// Stops accepting new writes and drains queued sync writes, WAL, and all MemTable layers.
@@ -607,7 +677,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     while self.flush().await?.is_some() {}
     let _ = self.flush_wal().await?;
-    let _ = self.gc_manifest_edits().await?;
+    self
+      .inner
+      .state
+      .borrow()
+      .wal_seg_cache
+      .evict_shard(self.inner.cfg.shard_id);
     Ok(())
   }
 

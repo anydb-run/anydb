@@ -31,7 +31,7 @@ use super::{
   index::cleanup_budget,
   index_build::{BackfillCtx, BackfillRun},
   is_retryable_write,
-  safepoint::BackfillBarrier,
+  safepoint::KvBackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -76,9 +76,9 @@ struct PageReq {
   limit: u32,
 }
 
-/// Mutable progress of one import pass: the safe-point barrier.
-struct ImportState<'a, 'b, P: SafePointPlane> {
-  barrier: Option<&'a mut BackfillBarrier<'b, P>>,
+/// Mutable progress of one import pass: the durable safe-point barrier.
+struct ImportState<'a, 'b, B: KvStore, P: SafePointPlane> {
+  barrier: Option<&'a mut KvBackfillBarrier<'b, B, P>>,
 }
 
 /// Entries and progress of one scanned main-table page.
@@ -108,7 +108,7 @@ struct GroupReq<'a, 'b, 'c, 'd, B: KvStore, P: SafePointPlane> {
   lease: &'a TableLease<'c, B>,
   lease_cadence: &'a mut CheckpointCadence,
   sorter: &'a mut BackfillSorter,
-  barrier: Option<&'a mut BackfillBarrier<'d, P>>,
+  barrier: Option<&'a mut KvBackfillBarrier<'d, B, P>>,
 }
 
 /// Rows scanned by one completed group.
@@ -149,12 +149,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = match safe_point {
       Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(
-          safe_point,
-          self.keyspace(),
-          read_ts,
-          nonce,
-        )?)
+        Some(
+          KvBackfillBarrier::arm(
+            self.backend(),
+            safe_point,
+            self.keyspace(),
+            (read_ts, nonce),
+            budget,
+          )
+          .await?,
+        )
       }
       None => None,
     };
@@ -181,7 +185,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           return Err(Error::Timeout(kind));
         }
         if let Some(barrier) = barrier.as_mut() {
-          barrier.renew_if_due()?;
+          barrier.renew_if_due(budget).await?;
         }
         let mut sorter = BackfillSorter::new(sort_byte);
         let group_scan = match self
@@ -248,7 +252,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     .await;
     let released = match barrier {
-      Some(barrier) => barrier.release(),
+      Some(barrier) => barrier.release().await,
       None => Ok(()),
     };
     if result.is_err()
@@ -299,7 +303,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         return Err(Error::Timeout(kind));
       }
       if let Some(barrier) = barrier.as_mut() {
-        barrier.renew_if_due()?;
+        barrier.renew_if_due(budget).await?;
       }
       if lease_cadence.due() {
         lease.renew(budget).await?;
@@ -402,7 +406,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     stream: &mut SortedEntryStream,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
-    mut state: ImportState<'_, '_, P>,
+    mut state: ImportState<'_, '_, B, P>,
   ) -> Result<u64> {
     let DdlCall { budget, abort } = call;
     let mut chunk = Vec::new();
@@ -416,7 +420,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         return Err(Error::Timeout(kind));
       }
       if let Some(barrier) = state.barrier.as_deref_mut() {
-        barrier.renew_if_due()?;
+        barrier.renew_if_due(budget).await?;
       }
       let Some((key, value)) = stream
         .next_entry()
@@ -464,7 +468,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     chunk: &[KvMutation],
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
-    state: &mut ImportState<'_, '_, P>,
+    state: &mut ImportState<'_, '_, B, P>,
   ) -> Result<u64> {
     let DdlCall { budget, abort } = call;
     let mut retry = 0_u8;
@@ -475,7 +479,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       }
       let deadline = budget.effective_deadline_checked()?;
       if let Some(barrier) = state.barrier.as_deref_mut() {
-        barrier.renew_if_due()?;
+        barrier.renew_if_due(budget).await?;
       }
       lease.renew(budget).await?;
       let txn = self.backend().begin(deadline).await?;

@@ -46,6 +46,7 @@ const VAL_LEN_SHIFT: u32 = 42;
 const NIBBLE_MASK: u64 = 0x0f;
 const RID_MASK: u64 = 0x0fff;
 const LEN22_MASK: u64 = (1_u64 << 22) - 1;
+pub(crate) const MAX_KEY_LEN: usize = LEN22_MASK as usize;
 
 const _: () = assert!(size_of::<RegionHdr>() == REGION_HDR_LEN);
 const _: () = assert!(size_of::<BatchHdr>() == BATCH_HDR_LEN);
@@ -58,6 +59,13 @@ const _: () = assert!(ENTRY_HDR_LEN <= 24);
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
   crc32c(data)
+}
+
+/// Extends an existing CRC32C accumulator over `data`.
+#[inline]
+#[must_use]
+pub(crate) fn crc32_append(seed: u32, data: &[u8]) -> u32 {
+  crc32c_append(seed, data)
 }
 
 /// Zero-copy v3 `ACRG` sector-0 superblock (`32` bytes).
@@ -159,19 +167,68 @@ pub struct BatchTail {
   pub epoch: U64,
 }
 
-fn fold_batch_crc(
-  hdr_prefix: &[u8],
+fn build_batch_hdr_tail(
+  rid: u16,
+  epoch: u64,
+  prev_batch_crc: u32,
+  entry_cnt: u32,
+  payload_len: u32,
+  batch_crc: u32,
+) -> (BatchHdr, BatchTail) {
+  let mut hdr = BatchHdr {
+    magic: BATCH_MAGIC,
+    ver: U16::new(BATCH_VER),
+    region_id: U16::new(rid),
+    entry_cnt: U32::new(entry_cnt),
+    epoch: U64::new(epoch),
+    prev_batch_crc: U32::new(prev_batch_crc),
+    payload_len: U32::new(payload_len),
+    batch_crc: U32::new(batch_crc),
+    hdr_crc: U32::new(0),
+  };
+  let hdr_crc = crc32(&hdr.as_bytes()[..BATCH_HDR_LEN - 4]);
+  hdr.hdr_crc = U32::new(hdr_crc);
+  let tail = BatchTail {
+    magic: BATCH_TAIL_MAGIC,
+    ver: U16::new(BATCH_VER),
+    region_id: U16::new(rid),
+    batch_crc: U32::new(batch_crc),
+    epoch: U64::new(epoch),
+  };
+  (hdr, tail)
+}
+
+/// Computes `(BatchHdr, BatchTail, batch_crc)` for a pre-encoded `payload`, folding only
+/// `BatchHdr` prefix and each entry's `frame_crc` so payload bytes are hashed once.
+pub(crate) fn seal_batch_parts(
+  region_id: u32,
+  epoch: u64,
+  prev_batch_crc: u32,
+  entry_cnt: u32,
   payload: &[u8],
-  expected_region_id: u32,
-  expected_epoch: u64,
-  expected_entry_cnt: u32,
-) -> Option<u32> {
-  let mut acc = crc32(hdr_prefix);
+) -> Option<(BatchHdr, BatchTail, u32)> {
+  let rid = u16::try_from(region_id).ok()?;
+  let payload_len = u32::try_from(payload.len()).ok()?;
+  if epoch == 0 || entry_cnt == 0 || payload.is_empty() {
+    return None;
+  }
+  let prefix = BatchHdr {
+    magic: BATCH_MAGIC,
+    ver: U16::new(BATCH_VER),
+    region_id: U16::new(rid),
+    entry_cnt: U32::new(entry_cnt),
+    epoch: U64::new(epoch),
+    prev_batch_crc: U32::new(prev_batch_crc),
+    payload_len: U32::new(payload_len),
+    batch_crc: U32::new(0),
+    hdr_crc: U32::new(0),
+  };
+  let mut acc = crc32(&prefix.as_bytes()[..BATCH_HDR_LEN - 8]);
   let mut cursor = 0_usize;
   let mut count = 0_u32;
   while cursor < payload.len() {
     let ehdr = decode_entry_hdr(&payload[cursor..])?;
-    if ehdr.region_id() != expected_region_id || ehdr.epoch() != expected_epoch {
+    if ehdr.region_id() != region_id || ehdr.epoch() != epoch {
       return None;
     }
     let flen = ehdr.frame_len()?;
@@ -183,61 +240,57 @@ fn fold_batch_crc(
     cursor = next;
     count = count.checked_add(1)?;
   }
-  if count != expected_entry_cnt {
+  if count != entry_cnt {
     return None;
   }
-  Some(acc)
+  let (hdr, tail) = build_batch_hdr_tail(rid, epoch, prev_batch_crc, entry_cnt, payload_len, acc);
+  Some((hdr, tail, acc))
 }
 
-/// Encodes `BatchHdr` into `batch[0..BATCH_HDR_LEN]` and `BatchTail` right after `payload_len`,
-/// folding only `BatchHdr` and each entry's `frame_crc` so payload bytes are hashed only once.
-pub fn seal_batch(
-  batch: &mut [u8],
+pub(crate) struct SingleEntryParts {
+  pub(crate) batch_hdr: BatchHdr,
+  pub(crate) entry_hdr: EntryHdr,
+  pub(crate) batch_tail: BatchTail,
+  pub(crate) frame_len: usize,
+  pub(crate) batch_crc: u32,
+}
+
+/// Computes `(BatchHdr, EntryHdr, BatchTail, frame_len, batch_crc)` for one direct entry
+/// without touching destination buffers, hashing key and value exactly once.
+pub(crate) fn encode_single_entry_parts(
   region_id: u32,
   epoch: u64,
   prev_batch_crc: u32,
-  entry_cnt: u32,
-  payload_len: u32,
-) -> Option<u32> {
+  key: &[u8],
+  val: &[u8],
+) -> Option<SingleEntryParts> {
   let rid = u16::try_from(region_id).ok()?;
-  let plen = payload_len as usize;
-  let tail_off = BATCH_HDR_LEN.checked_add(plen)?;
-  let total = tail_off.checked_add(BATCH_TAIL_LEN)?;
-  if batch.len() < total || epoch == 0 || entry_cnt == 0 || plen == 0 {
-    return None;
-  }
-  let mut hdr = BatchHdr {
+  let (entry_hdr, frame_len) = build_entry_hdr(region_id, epoch, ENTRY_FLAG_DATA, key, val)?;
+  let payload_len = u32::try_from(frame_len).ok()?;
+  let prefix = BatchHdr {
     magic: BATCH_MAGIC,
     ver: U16::new(BATCH_VER),
     region_id: U16::new(rid),
-    entry_cnt: U32::new(entry_cnt),
+    entry_cnt: U32::new(1),
     epoch: U64::new(epoch),
     prev_batch_crc: U32::new(prev_batch_crc),
     payload_len: U32::new(payload_len),
     batch_crc: U32::new(0),
     hdr_crc: U32::new(0),
   };
-  let batch_crc = fold_batch_crc(
-    &hdr.as_bytes()[..BATCH_HDR_LEN - 8],
-    &batch[BATCH_HDR_LEN..tail_off],
-    region_id,
-    epoch,
-    entry_cnt,
-  )?;
-  hdr.batch_crc = U32::new(batch_crc);
-  let hdr_crc = crc32(&hdr.as_bytes()[..BATCH_HDR_LEN - 4]);
-  hdr.hdr_crc = U32::new(hdr_crc);
-  batch[..BATCH_HDR_LEN].copy_from_slice(hdr.as_bytes());
-
-  let tail = BatchTail {
-    magic: BATCH_TAIL_MAGIC,
-    ver: U16::new(BATCH_VER),
-    region_id: U16::new(rid),
-    batch_crc: U32::new(batch_crc),
-    epoch: U64::new(epoch),
-  };
-  batch[tail_off..total].copy_from_slice(tail.as_bytes());
-  Some(batch_crc)
+  let batch_crc = crc32c_append(
+    crc32(&prefix.as_bytes()[..BATCH_HDR_LEN - 8]),
+    entry_hdr.frame_crc.as_bytes(),
+  );
+  let (batch_hdr, batch_tail) =
+    build_batch_hdr_tail(rid, epoch, prev_batch_crc, 1, payload_len, batch_crc);
+  Some(SingleEntryParts {
+    batch_hdr,
+    entry_hdr,
+    batch_tail,
+    frame_len,
+    batch_crc,
+  })
 }
 
 /// Decodes and validates a 36-byte `BatchHdr`.
@@ -268,23 +321,6 @@ pub fn validate_batch_tail(raw: &[u8], hdr: &BatchHdr) -> bool {
     && tail.region_id == hdr.region_id
     && tail.batch_crc == hdr.batch_crc
     && tail.epoch == hdr.epoch
-}
-
-/// Verifies `batch_crc` across `BatchHdr` and each entry's `frame_crc` in O(`entry_cnt`).
-#[inline]
-#[must_use]
-pub fn verify_batch_crc(batch: &[u8], hdr: &BatchHdr) -> bool {
-  let plen = hdr.payload_len.get() as usize;
-  let Some(payload) = batch.get(BATCH_HDR_LEN..BATCH_HDR_LEN + plen) else {
-    return false;
-  };
-  fold_batch_crc(
-    &batch[..BATCH_HDR_LEN - 8],
-    payload,
-    u32::from(hdr.region_id.get()),
-    hdr.epoch.get(),
-    hdr.entry_cnt.get(),
-  ) == Some(hdr.batch_crc.get())
 }
 
 /// Zero-copy compact header for one `ACCH` v3 entry frame (`24` bytes).
@@ -415,22 +451,6 @@ fn build_entry_hdr(
   );
   hdr.frame_crc = U32::new(crc);
   Some((hdr, frame_len))
-}
-
-pub(crate) fn encode_entry_to_slice(
-  region_id: u32,
-  epoch: u64,
-  key: &[u8],
-  val: &[u8],
-  dst: &mut [u8],
-) -> Option<usize> {
-  let (hdr, frame_len) = build_entry_hdr(region_id, epoch, ENTRY_FLAG_DATA, key, val)?;
-  let dst = dst.get_mut(..frame_len)?;
-  dst[..ENTRY_HDR_LEN].copy_from_slice(hdr.as_bytes());
-  let k_end = ENTRY_HDR_LEN + key.len();
-  dst[ENTRY_HDR_LEN..k_end].copy_from_slice(key);
-  dst[k_end..frame_len].copy_from_slice(val);
-  Some(frame_len)
 }
 
 fn encode_entry_with_flags(

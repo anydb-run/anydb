@@ -1,11 +1,8 @@
-//! r10k14 regressions: type-modifier casts stay local, float casts range-check
-//! and float-to-integer uses banker's rounding.
+//! r10k14 regressions: float casts range-check and float-to-integer uses
+//! banker's rounding.
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
-use anydb_expr::{
-  ColumnHint, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint, TiKvPushdownPolicy,
-  eval_row, is_tikv_pushable,
-};
+use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, eval_row};
 
 fn cast_node(arg: u32, to: SqlType, type_mod: i32) -> ExprNode {
   ExprNode::Cast {
@@ -32,36 +29,6 @@ fn eval_text_chain(raw: &'static str, steps: &[(SqlType, i32)]) -> Result<OwnedD
   let ir = ExprIr::from_node_li(&node_li);
   let ctx = EvalCtx::new(&[], &[]);
   eval_row(&ir, root, &ctx).map(Datum::into_owned)
-}
-
-fn pushdown_policy(child_kind: SqlType, to: SqlType, type_mod: i32) -> TiKvPushdownPolicy {
-  let hint_li = [ColumnHint::new(child_kind)];
-  let hint = SchemaHint::new(&hint_li, &[]);
-  let node_li = [ExprNode::Column(0), cast_node(0, to, type_mod)];
-  let ir = ExprIr::from_node_li(&node_li);
-  is_tikv_pushable(&ir, ExprId(1), &hint, EvalPolicy::PG)
-}
-
-#[test]
-fn r10k14_type_mod_casts_stay_local_but_plain_text_casts_push() {
-  for to in [
-    SqlType::Varchar,
-    SqlType::Char,
-    SqlType::Bpchar,
-    SqlType::Bit,
-    SqlType::VarBit,
-    SqlType::Numeric,
-  ] {
-    assert!(
-      pushdown_policy(SqlType::Text, to, 6).is_local(),
-      "typed cast to {to:?} must stay local"
-    );
-  }
-  // An identity cast must still honour the modifier.
-  assert!(pushdown_policy(SqlType::Varchar, SqlType::Varchar, 6).is_local());
-  // Without a modifier, varchar and numeric casts keep their existing rules.
-  assert!(!pushdown_policy(SqlType::Text, SqlType::Varchar, -1).is_local());
-  assert!(!pushdown_policy(SqlType::Int4, SqlType::Numeric, -1).is_local());
 }
 
 #[test]

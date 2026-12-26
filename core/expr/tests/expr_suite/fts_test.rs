@@ -2,7 +2,7 @@
 
 use anydb_base::{Datum, OwnedDatum};
 use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
-use anydb_fts_core::{
+use fts_kernel::{
   TsConfig, TsQuery, TsVector, eval_tsvector_match, phraseto_tsquery, plainto_tsquery, to_tsquery,
   to_tsvector, ts_rank, ts_rank_cd, websearch_to_tsquery,
 };

@@ -20,7 +20,9 @@ where
         SampleMethod::Bernoulli(self.sample_percent(sample.rate)? / 100.0)
       }
       TableSampleMethod::System => SampleMethod::System(self.sample_percent(sample.rate)? / 100.0),
-      TableSampleMethod::Regions => SampleMethod::Regions,
+      // `REGIONS()` is the dialect spelling; storage exposes physical key
+      // ranges, so the executor reads one row per range.
+      TableSampleMethod::Regions => SampleMethod::Ranges,
     };
     let seed = match sample.repeatable {
       Some(expr) => Some(self.sample_scalar(expr, false)?.to_bits()),

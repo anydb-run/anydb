@@ -10,9 +10,12 @@ use hio::{
   ErrorKind,
   fs::{File, open_opt},
 };
-use hio_buf::{ALIGN_4K, ALIGN_16K, AlignedBuf, Slice};
+use hio_buf::{ALIGN_4K, ALIGN_16K, AlignedBuf};
 
-use crate::vol::map_vol_io;
+use crate::vol::{
+  AlignedVolStore, map_vol_io, read_file_aligned_exact, validate_aligned_buf,
+  validate_aligned_range, write_file_aligned_all,
+};
 
 const POOL_SLOT_CNT: usize = 4;
 const POOL_SLOT_BYTES: usize = 64 * 1024;
@@ -37,14 +40,14 @@ impl RawBlockVol {
   pub async fn open(path: impl AsRef<Path>) -> VolResult<Self> {
     let path_buf = path.as_ref().to_path_buf();
 
-    let (file, direct_io) = match open_opt()
+    let (file, direct_io, direct_err) = match open_opt()
       .read(true)
       .write(true)
       .direct(true)
       .open(&path_buf)
       .await
     {
-      Ok(f) => (f, true),
+      Ok(f) => (f, true, None),
       Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
         match open_opt()
           .read(true)
@@ -53,7 +56,7 @@ impl RawBlockVol {
           .open(&path_buf)
           .await
         {
-          Ok(f) => (f, false),
+          Ok(f) => (f, false, Some(err)),
           Err(err2)
             if matches!(
               err2.kind(),
@@ -66,7 +69,7 @@ impl RawBlockVol {
               .open(&path_buf)
               .await
               .map_err(map_vol_io)?;
-            (f, false)
+            (f, false, Some(err))
           }
           Err(e) => return Err(map_vol_io(e)),
         }
@@ -74,12 +77,26 @@ impl RawBlockVol {
       Err(e) => return Err(map_vol_io(e)),
     };
 
-    let (cap, is_block_dev) = probe_capacity(&file).await?;
+    let (cap, is_block_dev) = match probe_capacity(&file).await {
+      Ok(v) => v,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
+    if !direct_io && is_block_dev {
+      let _ = file.close().await;
+      return Err(match direct_err {
+        Some(err) => map_vol_io(err),
+        None => VolErr::Unsupported(Box::from("block device requires O_DIRECT")),
+      });
+    }
     let sector = probe_sector_align(&file).await;
     let align = sector.max(ALIGN_4K as u32);
     let align_u64 = u64::from(align);
     let usable_cap = (cap / align_u64) * align_u64;
     if usable_cap < align_u64.saturating_mul(2) {
+      let _ = file.close().await;
       return Err(VolErr::OutOfBounds {
         end: align_u64.saturating_mul(2),
         capacity: usable_cap,
@@ -175,72 +192,68 @@ impl RawBlockVol {
     ALIGN_16K.max(self.align as usize)
   }
 
-  async fn read_into_aligned(
+  /// Reads `len` bytes at `offset` directly into `abuf` without bounce `copy_from_slice`.
+  pub async fn read_aligned(
     &self,
     offset: u64,
     abuf: AlignedBuf,
     len: usize,
   ) -> (VolResult<usize>, AlignedBuf) {
-    let view = match Slice::new_mut_keep(abuf, 0, len) {
-      Ok(view) => view,
-      Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
-    };
-    let (res, slice) = self.file.read_exact_at(view, offset).await;
-    let inner = slice.into_inner();
-    match res {
-      Ok(()) => (Ok(len), inner),
-      Err(err) => (Err(map_vol_io(err)), inner),
+    if let Err(err) = validate_aligned_range(offset, len as u64, self.align, self.cap.get()) {
+      return (Err(err), abuf);
     }
+    if len == 0 {
+      return (Ok(0), abuf);
+    }
+    if let Err(err) = validate_aligned_buf(offset, &abuf, len, self.req_align_byte()) {
+      return (Err(err), abuf);
+    }
+    read_file_aligned_exact(&self.file, abuf, len, offset).await
   }
 
-  async fn write_from_aligned(
+  /// Writes `len` bytes from `abuf` at `offset` directly without bounce `copy_from_slice`.
+  pub async fn write_aligned(
     &self,
     offset: u64,
     abuf: AlignedBuf,
     len: usize,
   ) -> (VolResult<usize>, AlignedBuf) {
-    let view = match Slice::new_keep(abuf, 0, len) {
-      Ok(view) => view,
-      Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
-    };
-    let (res, ret) = self.file.write_all_at(view, offset).await;
-    match res {
-      Ok(()) => (Ok(len), ret.into_inner()),
-      Err(err) => (Err(map_vol_io(err)), ret.into_inner()),
+    if let Err(err) = validate_aligned_range(offset, len as u64, self.align, self.cap.get()) {
+      return (Err(err), abuf);
     }
+    if len == 0 {
+      return (Ok(0), abuf);
+    }
+    if let Err(err) = validate_aligned_buf(offset, &abuf, len, self.req_align_byte()) {
+      return (Err(err), abuf);
+    }
+    write_file_aligned_all(&self.file, abuf, len, offset).await
+  }
+}
+
+impl AlignedVolStore for RawBlockVol {
+  async fn read_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    RawBlockVol::read_aligned(self, offset, abuf, len).await
   }
 
-  fn validate_range(&self, offset: u64, len: u64) -> VolResult<()> {
-    let align_u64 = u64::from(self.align);
-    if !offset.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset,
-        align: self.align,
-      });
-    }
-    if !len.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset: len,
-        align: self.align,
-      });
-    }
-    let end = offset.checked_add(len).ok_or(VolErr::OutOfBounds {
-      end: u64::MAX,
-      capacity: self.cap.get(),
-    })?;
-    if end > self.cap.get() {
-      return Err(VolErr::OutOfBounds {
-        end,
-        capacity: self.cap.get(),
-      });
-    }
-    Ok(())
+  async fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    RawBlockVol::write_aligned(self, offset, abuf, len).await
   }
 }
 
 impl VolStore for RawBlockVol {
   async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
-    self.validate_range(offset, buf.len() as u64)?;
+    validate_aligned_range(offset, buf.len() as u64, self.align, self.cap.get())?;
     if buf.is_empty() {
       return Ok(0);
     }
@@ -250,7 +263,7 @@ impl VolStore for RawBlockVol {
     let Some(abuf) = guard.take() else {
       return Err(VolErr::Backend(Box::from("missing pooled read buffer")));
     };
-    let (res, inner) = self.read_into_aligned(offset, abuf, buf.len()).await;
+    let (res, inner) = read_file_aligned_exact(&self.file, abuf, buf.len(), offset).await;
     if res.is_ok() {
       let Some(src) = inner.as_slice().get(..buf.len()) else {
         guard.restore(inner);
@@ -265,7 +278,7 @@ impl VolStore for RawBlockVol {
   }
 
   async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
-    self.validate_range(offset, data.len() as u64)?;
+    validate_aligned_range(offset, data.len() as u64, self.align, self.cap.get())?;
     if data.is_empty() {
       return Ok(0);
     }
@@ -286,7 +299,7 @@ impl VolStore for RawBlockVol {
     let Some(abuf) = guard.take() else {
       return Err(VolErr::Backend(Box::from("missing pooled write buffer")));
     };
-    let (res, inner) = self.write_from_aligned(offset, abuf, data.len()).await;
+    let (res, inner) = write_file_aligned_all(&self.file, abuf, data.len(), offset).await;
     guard.restore(inner);
     res
   }
@@ -296,7 +309,7 @@ impl VolStore for RawBlockVol {
   }
 
   async fn discard(&self, offset: u64, len: u64) -> VolResult<()> {
-    self.validate_range(offset, len)?;
+    validate_aligned_range(offset, len, self.align, self.cap.get())?;
     if len == 0 {
       return Ok(());
     }

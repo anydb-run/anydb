@@ -12,37 +12,12 @@
 ))]
 use core::result::Result as CoreResult;
 
-use anydb_cluster_topo::TopoDelta;
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use anydb_cluster_topo::TopoSnapshot;
+use anydb_cluster_topo::{TopoDelta, TopoSnapshot};
 use hio::PlatDriver;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{MsgKind, RpcFrame, RpcResult, write_frame};
 
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use super::node_topo::WireSyncResp;
-use super::node_topo::{
-  SVC_TOPO, SYNC_STATUS_DELTAS, SYNC_STATUS_ERR, SYNC_STATUS_SNAPSHOT, SYNC_STATUS_UNCHANGED,
-  TopoSyncPayload,
-};
+use super::node_topo::{SVC_TOPO, TopoSyncPayload, WireSyncResp};
 use crate::error::Result;
 
 #[cfg(any(
@@ -113,50 +88,32 @@ pub use {
   },
 };
 
-pub(super) fn sync_payload_to_wire(
-  payload: Result<TopoSyncPayload>,
-) -> super::node_topo::WireSyncResp {
+pub(super) fn sync_payload_to_wire(payload: Result<TopoSyncPayload>) -> WireSyncResp {
   match payload {
-    Ok(TopoSyncPayload::Unchanged { ver, shard_count }) => (
-      SYNC_STATUS_UNCHANGED,
-      ver,
-      shard_count,
-      Vec::new(),
-      Vec::new(),
-      String::new(),
-    ),
+    Ok(TopoSyncPayload::Unchanged { ver, shard_count }) => {
+      WireSyncResp::Unchanged { ver, shard_count }
+    }
     Ok(TopoSyncPayload::Deltas {
       ver,
       shard_count,
       delta_li,
-    }) => (
-      SYNC_STATUS_DELTAS,
+    }) => WireSyncResp::Deltas {
       ver,
       shard_count,
-      delta_li.iter().map(TopoDelta::encode).collect(),
-      Vec::new(),
-      String::new(),
-    ),
+      delta_li: delta_li.iter().map(TopoDelta::to_wire).collect(),
+    },
     Ok(TopoSyncPayload::Snapshot {
       ver,
       shard_count,
       snap,
-    }) => (
-      SYNC_STATUS_SNAPSHOT,
+    }) => WireSyncResp::Snapshot {
       ver,
       shard_count,
-      Vec::new(),
-      snap.encode(),
-      String::new(),
-    ),
-    Err(err) => (
-      SYNC_STATUS_ERR,
-      0,
-      0,
-      Vec::new(),
-      Vec::new(),
-      err.to_string(),
-    ),
+      snap: snap.to_wire(),
+    },
+    Err(err) => WireSyncResp::Err {
+      message: err.to_string(),
+    },
   }
 }
 
@@ -184,13 +141,18 @@ pub(super) async fn write_topo_frame(
   feature = "mail_send"
 ))]
 fn wire_to_sync_payload(resp: WireSyncResp) -> CoreResult<TopoSyncPayload, String> {
-  let (status, ver, shard_count, delta_byte_li, snap_bytes, err) = resp;
-  match status {
-    SYNC_STATUS_UNCHANGED => Ok(TopoSyncPayload::Unchanged { ver, shard_count }),
-    SYNC_STATUS_DELTAS => {
-      let mut delta_li = Vec::with_capacity(delta_byte_li.len());
-      for raw in delta_byte_li {
-        delta_li.push(TopoDelta::decode(&raw).map_err(|e| e.to_string())?);
+  match resp {
+    WireSyncResp::Unchanged { ver, shard_count } => {
+      Ok(TopoSyncPayload::Unchanged { ver, shard_count })
+    }
+    WireSyncResp::Deltas {
+      ver,
+      shard_count,
+      delta_li: wire_li,
+    } => {
+      let mut delta_li = Vec::with_capacity(wire_li.len());
+      for w in wire_li {
+        delta_li.push(TopoDelta::from_wire(w).map_err(|e| e.to_string())?);
       }
       Ok(TopoSyncPayload::Deltas {
         ver,
@@ -198,15 +160,19 @@ fn wire_to_sync_payload(resp: WireSyncResp) -> CoreResult<TopoSyncPayload, Strin
         delta_li,
       })
     }
-    SYNC_STATUS_SNAPSHOT => Ok(TopoSyncPayload::Snapshot {
+    WireSyncResp::Snapshot {
       ver,
       shard_count,
-      snap: TopoSnapshot::decode(&snap_bytes).map_err(|e| e.to_string())?,
+      snap,
+    } => Ok(TopoSyncPayload::Snapshot {
+      ver,
+      shard_count,
+      snap: TopoSnapshot::from_wire(snap).map_err(|e| e.to_string())?,
     }),
-    _ => Err(if err.is_empty() {
+    WireSyncResp::Err { message } => Err(if message.is_empty() {
       String::from("topology error")
     } else {
-      err
+      message
     }),
   }
 }

@@ -281,34 +281,34 @@ pub(super) struct RelayTopoSink {
 
 #[cfg(feature = "role-consensus")]
 impl WitnessTopoSink for RelayTopoSink {
-  fn on_snapshot(&self, through: SpiSlot, state_byte: Vec<u8>) {
+  fn on_snapshot(&self, through: SpiSlot, state_byte: Vec<u8>) -> SpiDriverResult<()> {
     self.hooks.apply_sync_event(WitnessTopoSync::Snapshot {
       through,
       state_byte,
-    });
+    })
   }
 
   fn on_config_changed(&self, slot: SpiSlot) {
-    self
+    let _ = self
       .hooks
       .apply_sync_event(WitnessTopoSync::ConfigChanged { slot });
   }
 
-  fn on_commit(&self, slot: SpiSlot, payload: Vec<u8>) {
+  fn on_commit(&self, slot: SpiSlot, payload: Vec<u8>) -> SpiDriverResult<()> {
     self
       .hooks
-      .apply_sync_event(WitnessTopoSync::Commit { slot, payload });
+      .apply_sync_event(WitnessTopoSync::Commit { slot, payload })
   }
 
   fn on_state(&self, committed_slot: Option<SpiSlot>, fenced: bool) {
-    self.hooks.apply_sync_event(WitnessTopoSync::State {
+    let _ = self.hooks.apply_sync_event(WitnessTopoSync::State {
       committed_slot,
       fenced,
     });
   }
 
   fn on_proposal_dropped(&self, key: SpiValueKey, reason: DropReason) {
-    self
+    let _ = self
       .hooks
       .apply_sync_event(WitnessTopoSync::ProposalDropped { key, reason });
   }

@@ -7,15 +7,21 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
+use std::collections::BTreeMap;
 
 use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, FilterKeyDomain, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
 
-use super::{DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult, StreamHeapItem};
+use super::{
+  DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult, StreamHeapItem,
+  coalesce::{
+    COALESCE_LOOKAHEAD_BLOCKS, DataWindowReq, fetch_coalesced_data_window, fetch_coalesced_meta,
+  },
+};
 use crate::{
   engine::LsmEngine,
-  error::LsmResult,
+  error::{LsmErr, LsmResult},
   keys::sst_obj_key,
   read::{BlockSlice, decode_filter_slice, decode_index_slice},
 };
@@ -40,6 +46,7 @@ enum SstCursorState<C: BlockCache> {
     next_prefetch_idx: usize,
     ready_slots: ReadySlots<C>,
     in_flight_cnt: usize,
+    coalesced_buf: BTreeMap<usize, BlockSlice<C::Block>>,
     cur_entries: Vec<DecodedEntry>,
     cur_pos: usize,
   },
@@ -53,6 +60,7 @@ pub(super) struct StreamQuery<'a> {
   pub(super) prefix_hint: Option<&'a [u8]>,
   pub(super) point_prefix: Option<(&'a [u8], u64)>,
   pub(super) opts: ScanOpts,
+  pub(super) coalesce: bool,
 }
 
 pub(super) struct SstStream<'a, O: ObjStore, D, C: BlockCache> {
@@ -63,6 +71,7 @@ pub(super) struct SstStream<'a, O: ObjStore, D, C: BlockCache> {
   prefix_hint: Option<&'a [u8]>,
   point_prefix: Option<(&'a [u8], u64)>,
   opts: ScanOpts,
+  coalesce: bool,
   state: SstCursorState<C>,
 }
 
@@ -80,6 +89,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       prefix_hint: query.prefix_hint,
       point_prefix: query.point_prefix,
       opts: query.opts,
+      coalesce: query.coalesce,
       state: SstCursorState::Unopened,
     }
   }
@@ -114,22 +124,32 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
   }
 
   async fn open_stream(&mut self, obj_key_cell: &OnceCell<ObjKey>) -> LsmResult<()> {
-    let obj_key = sst_obj_key(self.engine.shard_id(), self.meta)?;
-    let _ = obj_key_cell.set(obj_key);
-    let obj_key = obj_key_cell
-      .get()
-      .expect("obj_key OnceCell initialized right before read");
+    let parsed_key = sst_obj_key(self.engine.shard_id(), self.meta)?;
+    let obj_key = obj_key_cell.get_or_init(|| parsed_key);
     let footer = self.engine.fetch_footer(obj_key, self.meta).await?;
-    let filter_raw = self
-      .engine
-      .fetch_block(
-        obj_key,
-        self.meta.sst_id,
-        footer.filter_off,
-        footer.filter_len,
+    let meta_reqs = [
+      (
+        0_usize,
+        BlockHandle {
+          off: footer.filter_off,
+          len: footer.filter_len,
+        },
         BlockKind::Filter,
-      )
-      .await?;
+      ),
+      (
+        1_usize,
+        BlockHandle {
+          off: footer.index_off,
+          len: footer.index_len,
+        },
+        BlockKind::Index,
+      ),
+    ];
+    let mut meta_blocks =
+      fetch_coalesced_meta(self.engine, obj_key, self.meta.sst_id, &meta_reqs).await?;
+    let filter_raw = meta_blocks
+      .remove(&0)
+      .ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST filter block")))?;
     let filter = decode_filter_slice(&filter_raw)?;
     if let Some((pfx, pfx_hash)) = self.point_prefix
       && filter.key_domain() == FilterKeyDomain::UserKeyPrefix
@@ -155,16 +175,9 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       return Ok(());
     }
 
-    let index_raw = self
-      .engine
-      .fetch_block(
-        obj_key,
-        self.meta.sst_id,
-        footer.index_off,
-        footer.index_len,
-        BlockKind::Index,
-      )
-      .await?;
+    let index_raw = meta_blocks
+      .remove(&1)
+      .ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST index block")))?;
     let mut part_handles = Vec::new();
     let mut flat_blocks = Vec::new();
     let is_partitioned = {
@@ -179,18 +192,18 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     };
 
     let leaf_entries = if is_partitioned {
+      let part_reqs: Vec<(usize, BlockHandle, BlockKind)> = part_handles
+        .iter()
+        .enumerate()
+        .map(|(idx, &(part_handle, ..))| (idx, part_handle, BlockKind::Index))
+        .collect();
+      let mut part_blocks =
+        fetch_coalesced_meta(self.engine, obj_key, self.meta.sst_id, &part_reqs).await?;
       let mut out = Vec::new();
-      for (part_handle, ..) in part_handles {
-        let part_raw = self
-          .engine
-          .fetch_block(
-            obj_key,
-            self.meta.sst_id,
-            part_handle.off,
-            part_handle.len,
-            BlockKind::Index,
-          )
-          .await?;
+      for idx in 0..part_handles.len() {
+        let part_raw = part_blocks
+          .remove(&idx)
+          .ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST index partition")))?;
         let part_idx = decode_index_slice(&part_raw)?;
         collect_leaf_entries(&part_idx, self.start, self.end, &mut out)?;
       }
@@ -230,10 +243,47 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       next_prefetch_idx: 0,
       ready_slots: array::from_fn(|_| None),
       in_flight_cnt: 0,
+      coalesced_buf: BTreeMap::new(),
       cur_entries: Vec::new(),
       cur_pos: 0,
     };
     Ok(())
+  }
+
+  async fn next_coalesced_block(&mut self, obj_key: &ObjKey) -> LsmResult<BlockSlice<C::Block>> {
+    let SstCursorState::Streaming {
+      blocks,
+      next_decode_idx,
+      coalesced_buf,
+      ..
+    } = &mut self.state
+    else {
+      return Err(LsmErr::Obj(Box::from("invalid SST stream state")));
+    };
+    let cur_idx = *next_decode_idx;
+    if let Some(blk) = coalesced_buf.remove(&cur_idx) {
+      *next_decode_idx += 1;
+      return Ok(blk);
+    }
+    let lookahead = self.opts.limit.clamp(1, COALESCE_LOOKAHEAD_BLOCKS);
+    let mut fetched = fetch_coalesced_data_window(
+      self.engine,
+      obj_key,
+      self.meta.sst_id,
+      blocks,
+      DataWindowReq {
+        head_idx: cur_idx,
+        lookahead,
+        hint: self.opts.data_cache_hint,
+      },
+    )
+    .await?;
+    let head = fetched
+      .remove(&cur_idx)
+      .ok_or_else(|| LsmErr::Obj(Box::from("missing head SST coalesced block")))?;
+    coalesced_buf.extend(fetched);
+    *next_decode_idx += 1;
+    Ok(head)
   }
 }
 
@@ -486,7 +536,16 @@ where
           sst_streams[stream_idx].state = SstCursorState::Exhausted;
           return Ok(StepResult::Exhausted);
         }
-        let block_raw = window.next_block(sst_streams, stream_idx).await?;
+        let block_raw = if sst_streams[stream_idx].coalesce {
+          let Some(obj_key) = obj_keys.get(stream_idx).and_then(OnceCell::get) else {
+            return Err(LsmErr::Obj(Box::from("missing initialized SST obj_key")));
+          };
+          sst_streams[stream_idx]
+            .next_coalesced_block(obj_key)
+            .await?
+        } else {
+          window.next_block(sst_streams, stream_idx).await?
+        };
         let entries = {
           let stream = &sst_streams[stream_idx];
           decode_filtered_block(&block_raw, stream.start, stream.end, stream.opts.reverse)?

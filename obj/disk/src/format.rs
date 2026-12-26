@@ -1,6 +1,6 @@
 //! Segment disk store constants and metadata bit-packing helpers.
 
-use anydb_spi_obj::{CodecKind, ObjErr, ObjResult, StreamClass};
+use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjResult, StreamClass};
 use crc32c_simd::crc32c;
 use tier_codec::{CodecKind as TierCodecKind, TierProfile};
 
@@ -13,7 +13,6 @@ pub(crate) struct PreparedFrame {
   pub(crate) hdr: FrameHeader,
   pub(crate) trailer: Vec<u8>,
   pub(crate) stored_len: u32,
-  pub(crate) key_len: u16,
 }
 
 /// Validates raw/stored bounds and builds the 32-byte frame header plus optional 128 KiB CRC trailer.
@@ -63,7 +62,6 @@ pub(crate) fn prepare_frame_write(
     hdr,
     trailer,
     stored_len,
-    key_len,
   })
 }
 
@@ -129,27 +127,40 @@ pub const DEFAULT_BLOCK_BYTE: u32 = 64 * 1024;
 /// Sector alignment constant (4 KiB).
 pub const SECTOR_ALIGN: usize = 4096;
 
-/// Packs `(codec, stream_class, high_entropy_hint)` into a single catalog byte.
+/// Packs `(checksum_alg, codec, stream_class, high_entropy_hint)` into a single catalog byte.
 #[inline]
 pub(crate) const fn pack_meta_flags(
+  alg: ChecksumAlg,
   codec: CodecKind,
   stream_class: StreamClass,
   high_entropy_hint: bool,
 ) -> u8 {
-  (codec.tag() & 0x0f) | ((stream_class.tag() & 0x07) << 4) | ((high_entropy_hint as u8) << 7)
+  (alg.tag() & 0x03)
+    | ((codec.tag() & 0x03) << 2)
+    | ((stream_class.tag() & 0x03) << 4)
+    | ((high_entropy_hint as u8) << 6)
 }
 
-/// Unpacks `(codec, stream_class, high_entropy_hint)` from a catalog byte.
+/// Unpacks `(checksum_alg, codec, stream_class, high_entropy_hint)` from a catalog byte.
 #[inline]
-pub(crate) fn unpack_meta_flags(byte: u8) -> ObjResult<(CodecKind, StreamClass, bool)> {
-  let codec = CodecKind::from_tag(byte & 0x0f).ok_or(ObjErr::Corrupt {
+pub(crate) fn unpack_meta_flags(
+  byte: u8,
+) -> ObjResult<(ChecksumAlg, CodecKind, StreamClass, bool)> {
+  if (byte & 0x80) != 0 {
+    return Err(ObjErr::Corrupt {
+      expected: 0,
+      actual: u32::from(byte),
+    });
+  }
+  let alg = ChecksumAlg::from_tag(byte & 0x03)?;
+  let codec = CodecKind::from_tag((byte >> 2) & 0x03).ok_or(ObjErr::Corrupt {
     expected: 0,
     actual: u32::from(byte),
   })?;
-  let stream_class = StreamClass::from_tag((byte >> 4) & 0x07).ok_or(ObjErr::Corrupt {
+  let stream_class = StreamClass::from_tag((byte >> 4) & 0x03).ok_or(ObjErr::Corrupt {
     expected: 0,
     actual: u32::from(byte),
   })?;
-  let high_entropy_hint = (byte & 0x80) != 0;
-  Ok((codec, stream_class, high_entropy_hint))
+  let high_entropy_hint = (byte & 0x40) != 0;
+  Ok((alg, codec, stream_class, high_entropy_hint))
 }

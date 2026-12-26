@@ -4,8 +4,8 @@
 use core::cmp::Ordering;
 use std::error;
 
-use anydb_base::{ColId, Datum, HandleKind, IndexId, OrgId, OwnedDatum, SqlType};
-use anydb_index::{Error, Handle, IndexSpec, Row, ScalarValue, is_tikv_index_wire, key_datum};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, OrgId, OwnedDatum};
+use anydb_index::{Error, Handle, IndexSpec, Row, ScalarValue, key_datum};
 use anydb_tuple::{KeyDatum, VectorFloat32Ref, encode_key};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -189,9 +189,4 @@ fn r8p2_index_vector_include_keeps_raw_sign_bits() -> TestResult {
   assert!(raw[0] == 0.0 && raw[0].is_sign_negative(), "raw sign lost");
   assert_eq!(raw[1], 1.0);
   Ok(())
-}
-
-#[test]
-fn r8p2_vector_index_is_not_tikv_wire_pushable() {
-  assert!(!is_tikv_index_wire(SqlType::Vector));
 }

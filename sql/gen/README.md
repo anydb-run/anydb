@@ -42,7 +42,7 @@ Definitions for catalogs, constraints, and similar objects are generated from ca
 
 `ON CONFLICT` nodes emit the actual `"Conflict Resolution"` value (`NOTHING`, `UPDATE`, `SELECT`, or `SELECT FOR ...`); when a lock strength is specified, `"Conflict Lock Strength"` is included as well.
 
-`MEMORY` reports node memory and planner memory; `SERIALIZE` reports serialization overhead; `TIKV` attaches a `TiKvCoprocessorDAG` to plan nodes: operator chain, Mode A clamped KeyRange, Region/Bucket counts, `CopCache`, `ReplicaRead`, `RcCheckTs`, `Paging`, `ScanDetailV2`, `LockResolver`, and `ExecDetailsV2`.
+`MEMORY` reports node memory and planner memory; `SERIALIZE` reports serialization overhead; `SCAN` appends one whole-plan `ScanStats` summary at the plan root, printed as `request_cnt`, `key_scanned`, `byte_read`, and `cache_hit` in text output and as `RequestCount`, `KeyScanned`, `BytesRead`, and `CacheHit` in JSON.
 
 Unsupported combinations return SQLSTATE `0A000` rather than being silently ignored; `FORMAT XML` and `FORMAT YAML` likewise return `0A000` for now.
 

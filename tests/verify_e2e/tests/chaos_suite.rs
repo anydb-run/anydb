@@ -15,7 +15,8 @@ use anydb_base::{OrgId, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCe
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, OwnedMutation, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup, cdc_feed::BackgroundCdcFeed,
+  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::try_auth_lookup,
+  cdc_feed::BackgroundCdcFeed,
 };
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
@@ -393,7 +394,8 @@ fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role.clone())
+    let auth = try_auth_lookup(org.clone(), database.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

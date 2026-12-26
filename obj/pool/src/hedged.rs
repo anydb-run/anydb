@@ -383,6 +383,56 @@ where
   results
 }
 
+pub(crate) fn next_k_subset(idx_li: &mut [usize], n: usize) -> bool {
+  let k = idx_li.len();
+  for pos in (0..k).rev() {
+    if idx_li[pos] < n - k + pos {
+      idx_li[pos] += 1;
+      for next in (pos + 1)..k {
+        idx_li[next] = idx_li[next - 1] + 1;
+      }
+      return true;
+    }
+  }
+  false
+}
+
+pub(crate) fn merge_shard_slots(dst_li: &mut [Option<Vec<u8>>], src_li: &mut [Option<Vec<u8>>]) {
+  for (dst, src) in dst_li.iter_mut().zip(src_li.iter_mut()) {
+    if dst.is_none() {
+      *dst = src.take();
+    }
+  }
+}
+
+pub(crate) fn find_valid_k_subset<T, E>(
+  present: &[usize],
+  quorum: usize,
+  max_trials: usize,
+  init_err: E,
+  mut try_fn: impl FnMut(&[usize]) -> Result<T, E>,
+) -> Result<(T, Vec<usize>), E> {
+  let mut last_err = init_err;
+  if present.len() < quorum {
+    return Err(last_err);
+  }
+  let mut combo: Vec<usize> = (0..quorum).collect();
+  let mut subset = vec![0_usize; quorum];
+  for _ in 0..max_trials {
+    for (dst, &pos) in subset.iter_mut().zip(&combo) {
+      *dst = present[pos];
+    }
+    match try_fn(&subset) {
+      Ok(val) => return Ok((val, subset)),
+      Err(err) => last_err = err,
+    }
+    if !next_k_subset(&mut combo, present.len()) {
+      break;
+    }
+  }
+  Err(last_err)
+}
+
 pub(crate) const CONCURRENT_BATCH_MAX: usize = INLINE_SLOTS;
 
 async fn poll_overflow_list<Fut, Out>(mut futs: OverflowFutList<Fut>) -> Vec<Out>
@@ -502,7 +552,7 @@ where
 }
 
 pub(crate) enum WriteQuorumOutcome {
-  QuorumReached,
+  QuorumReached { complete: bool },
   Fatal(ObjErr),
   QuorumImpossible { succeeded: usize },
 }
@@ -521,7 +571,7 @@ where
   Fut: Future<Output = ObjResult<ObjMeta>>,
 {
   if needed == 0 {
-    return WriteQuorumOutcome::QuorumReached;
+    return WriteQuorumOutcome::QuorumReached { complete: true };
   }
 
   pin_inline_16!(inline_futs);
@@ -623,7 +673,9 @@ where
 
     if remaining == 0 {
       return if ok_cnt >= needed {
-        Poll::Ready(WriteQuorumOutcome::QuorumReached)
+        Poll::Ready(WriteQuorumOutcome::QuorumReached {
+          complete: ok_cnt == total,
+        })
       } else {
         Poll::Ready(WriteQuorumOutcome::QuorumImpossible { succeeded: ok_cnt })
       };
@@ -669,7 +721,9 @@ where
           }
         }
         return Poll::Ready(if ok_cnt >= needed {
-          WriteQuorumOutcome::QuorumReached
+          WriteQuorumOutcome::QuorumReached {
+            complete: ok_cnt == total,
+          }
         } else {
           WriteQuorumOutcome::QuorumImpossible { succeeded: ok_cnt }
         });

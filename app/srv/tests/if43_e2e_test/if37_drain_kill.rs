@@ -13,7 +13,8 @@ use std::{
 
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{
-  OverrideReason, OwnerOverride, TopoSnapshot, TopoView, encode_endpoint_set, single_endpoint_set,
+  OverrideReason, OwnerOverride, TopoSnapshot, TopoView, single_endpoint_set, to_wire_endpoint_li,
+  to_wire_locality,
 };
 use anydb_kv_rpc::{KvGetReq, KvGetResp, KvRpcClient, M_GET, SVC_KV};
 use anydb_kv_shard::lease_rpc::{
@@ -29,7 +30,8 @@ use anydb_srv::{
     kv_adapter::{NodeKvBackend, NodeLocalKv, RemoteKvStore},
     node_topo::{
       M_SHARD_ACQUIRE, M_SHARD_DRAIN, M_TOPO_ANNOUNCE, M_TOPO_SNAPSHOT, SVC_TOPO, ShardCtrlResp,
-      ShardDrainReq, TopoSyncArgs, build_remote_kv_client, spawn_topo_sync_loops,
+      ShardDrainReq, TopoSyncArgs, WireAnnounceReq, WireShardGrant, WireSnapReq, WireSyncResp,
+      build_remote_kv_client, spawn_topo_sync_loops,
     },
     run_generic_topology_until_unpinned,
   },
@@ -40,9 +42,9 @@ use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 use hio_rpc::{CallOpts, RpcClient, RpcErr};
 
 use crate::common::{
-  RoleCfgOpts, WireSyncTuple, admin_token, assert_witness_members_unchanged, free_peer_block,
-  http_req, peer_off, role_cfg, send_uds_init_single, shard_ctrl_rpc, unique_dir,
-  wait_healthz_status, wait_shard_fence_retry, with_admin_token_env,
+  RoleCfgOpts, admin_token, assert_witness_members_unchanged, free_peer_block, http_req, peer_off,
+  role_cfg, send_uds_init_single, shard_ctrl_rpc, unique_dir, wait_healthz_status,
+  wait_shard_fence_retry, with_admin_token_env,
 };
 
 struct If37Ready {
@@ -320,10 +322,34 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
       // 3. Delayed old M_TOPO_ANNOUNCE with old_inc_11 must be rejected by witness.
       let w_ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 14))).expect("w ep");
       let w_rpc = RpcClient::new(w_ep.connect(w1).await.expect("conn w1"));
-      let ep_wire = encode_endpoint_set(&single_endpoint_set(p11, NetClass::Private, PlaneMask::ALL).unwrap());
-      let stale_ann = (11_u64, old_inc_11, Locality::default().to_raw_parts(), ep_wire, NodeRoleMask::DATA.raw(), NodeRoleMask::DATA.raw(), true, vec![(target_sid, 11_u64, old_epoch)]);
-      let ann_resp: WireSyncTuple = w_rpc.unary_with_opts(SVC_TOPO, M_TOPO_ANNOUNCE, &stale_ann, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("stale ann rpc");
-      assert!(ann_resp.0 == 0 && !ann_resp.5.is_empty(), "delayed old announce must be rejected: {ann_resp:?}");
+      let ep_wire = to_wire_endpoint_li(&single_endpoint_set(p11, NetClass::Private, PlaneMask::ALL).unwrap());
+      let stale_ann = WireAnnounceReq {
+        id: 11,
+        incarnation: old_inc_11,
+        locality: to_wire_locality(Locality::default()),
+        endpoint_li: ep_wire,
+        roles: NodeRoleMask::DATA.raw(),
+        ready_roles: NodeRoleMask::DATA.raw(),
+        active: true,
+        grant_li: vec![WireShardGrant {
+          shard_id: target_sid,
+          owner: 11,
+          epoch: old_epoch,
+        }],
+      };
+      let ann_resp: WireSyncResp = w_rpc
+        .unary_with_opts(
+          SVC_TOPO,
+          M_TOPO_ANNOUNCE,
+          &stale_ann,
+          CallOpts::default().with_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("stale ann rpc");
+      assert!(
+        matches!(ann_resp, WireSyncResp::Err { ref message } if !message.is_empty()),
+        "delayed old announce must be rejected: {ann_resp:?}"
+      );
 
       // 4. Delayed stale routing hint must be ignored.
       let mut check_router = ClusterRouter::new(NodeId(97), 8, TopoView::default()).unwrap();
@@ -391,12 +417,6 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
   assert_witness_members_unchanged(&aw_li);
   if !kill_mode {
     for &sid in &info.shards_11 {
-      let raw = sonic_rs::to_vec(&ShardDrainReq {
-        shard_id: sid,
-        expected_owner: Some(11),
-        expected_epoch: None,
-      })
-      .unwrap();
       let ep: ShardCtrlResp = hio::Runtime::new().unwrap().block_on(async {
         let e = PlainEndpoint::bind(
           current_net_core(),
@@ -404,16 +424,19 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
           PlainCfg::new(DcidRoute::new(0, 15)),
         )
         .unwrap();
-        let resp_raw: Vec<u8> = RpcClient::new(e.connect(p11).await.unwrap())
+        RpcClient::new(e.connect(p11).await.unwrap())
           .unary_with_opts(
             SVC_TOPO,
             M_SHARD_DRAIN,
-            &raw,
+            &ShardDrainReq {
+              shard_id: sid,
+              expected_owner: Some(11),
+              expected_epoch: None,
+            },
             CallOpts::default().with_timeout(Duration::from_secs(5)),
           )
           .await
-          .unwrap();
-        sonic_rs::from_slice(&resp_raw).unwrap()
+          .unwrap()
       });
       assert!(ep.ok, "drain shard {sid} failed: {ep:?}");
     }
@@ -436,24 +459,42 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
       }
       std_sleep(Duration::from_millis(50));
     }
-    let (_, _, _, _, snap_bytes, _): WireSyncTuple = hio::Runtime::new().unwrap().block_on(async {
+    let snap: TopoSnapshot = hio::Runtime::new().unwrap().block_on(async {
       let e = PlainEndpoint::bind(
         current_net_core(),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         PlainCfg::new(DcidRoute::new(0, 15)),
       )
       .unwrap();
-      RpcClient::new(e.connect(w1).await.unwrap())
-        .unary_with_opts(
-          SVC_TOPO,
-          M_TOPO_SNAPSHOT,
-          &(0_u64, 0_u64),
-          CallOpts::default().with_timeout(Duration::from_secs(3)),
-        )
-        .await
-        .unwrap()
+      let wrpc = RpcClient::new(e.connect(w1).await.unwrap());
+      let down_deadline = Instant::now() + Duration::from_secs(12);
+      loop {
+        let resp: WireSyncResp = wrpc
+          .unary_with_opts(
+            SVC_TOPO,
+            M_TOPO_SNAPSHOT,
+            &WireSnapReq::default(),
+            CallOpts::default().with_timeout(Duration::from_secs(3)),
+          )
+          .await
+          .unwrap();
+        let snap = match resp {
+          WireSyncResp::Snapshot { snap, .. } => {
+            TopoSnapshot::from_wire(snap).expect("decode w1 snap")
+          }
+          other => panic!("unexpected w1 snap response: {other:?}"),
+        };
+        if snap
+          .member_li
+          .iter()
+          .any(|m| m.id == NodeId(11) && m.state == MemberState::Down)
+          || Instant::now() >= down_deadline
+        {
+          break snap;
+        }
+        sleep(Duration::from_millis(100)).await;
+      }
     });
-    let snap = TopoSnapshot::decode(&snap_bytes).expect("decode w1 snap");
     assert!(
       took_over,
       "target shard {} not taken over within 45s; snap={:?}",

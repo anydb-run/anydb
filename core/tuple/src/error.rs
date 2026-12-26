@@ -7,14 +7,14 @@ use thiserror::Error;
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
-/// A violation of a TiKV wire format or a vector kernel contract.
+/// A violation of a tuple wire format or a vector kernel contract.
 #[derive(Debug, Error)]
 pub enum Error {
   /// The input ended before the announced field was complete.
   #[error("unexpected end of input while decoding {0}")]
   UnexpectedEof(&'static str),
 
-  /// A datum tag is not part of the TiKV comparable datum format.
+  /// A datum tag is not part of the comparable datum format.
   #[error("invalid datum tag {0:#04x}")]
   InvalidTag(u8),
 

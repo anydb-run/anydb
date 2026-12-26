@@ -1,7 +1,7 @@
 mod support;
 
-use core::{future::poll_fn, task::Poll, time::Duration};
-use std::{fs, net::SocketAddr, path::Path, pin::pin, rc::Rc, time::Instant};
+use core::{fmt::Write as _, future::poll_fn, task::Poll, time::Duration};
+use std::{error::Error, fs, net::SocketAddr, path::Path, pin::pin, rc::Rc, time::Instant};
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::sst_obj_key;
@@ -14,9 +14,11 @@ use hio::{
   current_driver, current_net_core,
   proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, StdioMode},
   spawn_local,
+  sync::Notify,
   time::sleep,
   watch::{ProcExitStatus, WatchDriver, wait_proc_exit},
 };
+use hio_exec::select;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_trait::PathView;
 use support::{
@@ -476,4 +478,255 @@ async fn explicit_bin_path_symlink_reexecs_on_sighup_and_missing_arg_fails() {
 
   srv.begin_drain();
   let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_multi_seed_conf(
+  dir: &Path,
+  node_id: &str,
+  peer_listen: SocketAddr,
+  seed_li: &[SocketAddr],
+  work_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+  let mut node_nt = format!(
+    "\
+node_id: {node_id}
+peer_listen: {peer_listen}
+shutdown_grace_ms: 1000
+consensus:
+  seed_li:
+"
+  );
+  for seed in seed_li {
+    writeln!(node_nt, "    - {seed}")?;
+  }
+  let compact_nt = format!(
+    "\
+enabled: true
+work_dir: {}
+poll_ms: 15
+heartbeat_ms: 100
+lease_timeout_ms: 1000
+gc_grace_ms: 30000
+max_job_cnt: 4
+bottommost_level: 6
+",
+    work_dir.display()
+  );
+  fs::write(dir.join("node.nt"), node_nt)?;
+  fs::write(dir.join("compact.nt"), compact_nt)?;
+  Ok(())
+}
+
+async fn run_dual_seed_failover_impl() -> Result<(), Box<dyn Error>> {
+  let obj = MemObjStore::new();
+  let ep1 = PlainEndpoint::bind(
+    current_net_core(),
+    "127.0.0.1:0".parse()?,
+    PlainCfg::new(DcidRoute::new(0, 81))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(100_000),
+  )?;
+  let srv1_addr = ep1.local_addr()?;
+  let srv1 = Rc::new(ObjRpcServer::new(ep1, obj.clone()));
+  let srv1_c = Rc::clone(&srv1);
+  let stop_srv1 = Rc::new(Notify::new());
+  let stop_srv1_c = Rc::clone(&stop_srv1);
+  let _srv1_task = spawn_local(async move {
+    let _ = select(srv1_c.serve(), stop_srv1_c.notified()).await;
+    drop(srv1_c);
+  });
+
+  let ep2 = PlainEndpoint::bind(
+    current_net_core(),
+    "127.0.0.1:0".parse()?,
+    PlainCfg::new(DcidRoute::new(0, 82))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(100_000),
+  )?;
+  let srv2_addr = ep2.local_addr()?;
+  let srv2 = Rc::new(ObjRpcServer::new(ep2, obj.clone()));
+  let srv2_c = Rc::clone(&srv2);
+  let _srv2_task = spawn_local(async move {
+    let _ = srv2_c.serve().await;
+  });
+
+  let exp_pre = seed_jobs(&obj, "scope-pre", 1, 1, 0).await;
+  let dir = temp_dir("dual-seed");
+  let work_dir = dir.join("uncreated/work");
+  let ready_file = dir.join("ready.txt");
+  write_multi_seed_conf(
+    &dir,
+    "compact-failover",
+    free_udp_addr(),
+    &[srv1_addr, srv2_addr],
+    &work_dir,
+  )?;
+
+  let (pid, mut guard) = spawn_compactd(&dir, &ready_file);
+  let ready_deadline = Instant::now() + Duration::from_secs(10);
+  while ready_cnt(&ready_file) < 1 {
+    if Instant::now() >= ready_deadline {
+      return Err("timed out waiting for initial dual-seed readiness".into());
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+  let ready_line = fs::read_to_string(&ready_file)?;
+  assert!(
+    ready_line.contains(&format!("seed={srv1_addr}")),
+    "expected initial connection to seed-1 ({srv1_addr}), got: {ready_line}"
+  );
+  assert!(!dir.join("uncreated").exists());
+
+  let store_pre = CompactionsStore::new(obj.clone(), "scope-pre");
+  let pre_deadline = Instant::now() + Duration::from_secs(10);
+  loop {
+    let st = store_pre.load_state().await?;
+    if st.job_li[0].state == CompactionJobState::Compacted {
+      break;
+    }
+    if Instant::now() >= pre_deadline {
+      return Err("timed out waiting for pre-failover compaction job".into());
+    }
+    sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(exp_pre.len(), 1);
+
+  // Shut down seed-1 completely before publishing a new job.
+  srv1.begin_drain();
+  drop(srv1);
+  stop_srv1.notify_one();
+  sleep(Duration::from_millis(20)).await;
+
+  let exp_post = seed_jobs(&obj, "scope-failover", 1, 100, 10).await;
+  let store_post = CompactionsStore::new(obj.clone(), "scope-failover");
+  let post_deadline = Instant::now() + Duration::from_secs(15);
+  loop {
+    let st = store_post.load_state().await?;
+    if st.job_li[0].state == CompactionJobState::Compacted {
+      assert_eq!(st.job_li[0].id, exp_post[0].0);
+      assert_eq!(st.job_li[0].output_sst_li.len(), 1);
+      let out_raw = obj
+        .get(&sst_obj_key(
+          "scope-failover",
+          st.job_li[0].output_sst_li[0],
+        )?)
+        .await?;
+      let entries = decode_sst(&out_raw.data).await;
+      assert_eq!(entries.len(), 1);
+      assert_eq!(entries[0].key, exp_post[0].1);
+      assert_eq!(entries[0].value.as_deref(), Some(exp_post[0].2.as_slice()));
+      break;
+    }
+    if Instant::now() >= post_deadline {
+      return Err(
+        format!(
+          "timed out waiting for seed-2 failover compaction, state={:?}",
+          st.job_li[0].state
+        )
+        .into(),
+      );
+    }
+    sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(
+    ready_cnt(&ready_file),
+    1,
+    "failover must keep serving without process restart or SIGHUP"
+  );
+
+  let drv = current_driver();
+  let exit_fut = drv.proc_wait_exit(pid);
+  let mut exit_pin = pin!(exit_fut);
+  let _ = poll_fn(|cx| Poll::Ready(exit_pin.as_mut().poll(cx))).await;
+  drv.proc_kill(pid, ProcSignal::Terminate)?;
+  let exit = exit_pin.await?;
+  guard.0.take();
+  assert!(matches!(exit, ProcExitStatus::Exited(0)));
+
+  srv2.begin_drain();
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[hio::test]
+async fn dual_seed_failover_switches_to_seed2_and_completes_job_without_restart() {
+  assert_eq!(
+    run_dual_seed_failover_impl()
+      .await
+      .map_err(|err| err.to_string()),
+    Ok(())
+  );
+}
+
+#[cfg(unix)]
+async fn run_stateless_work_dir_impl() -> Result<(), Box<dyn Error>> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let obj = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    "127.0.0.1:0".parse()?,
+    PlainCfg::new(DcidRoute::new(0, 83))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(100_000),
+  )?;
+  let srv_addr = ep.local_addr()?;
+  let srv = Rc::new(ObjRpcServer::new(ep, obj));
+  let srv_c = Rc::clone(&srv);
+  let _srv_task = spawn_local(async move {
+    let _ = srv_c.serve().await;
+  });
+
+  let dir = temp_dir("ro-workdir");
+  let ro_parent = dir.join("readonly_parent");
+  fs::create_dir_all(&ro_parent)?;
+  fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555))?;
+  let work_dir = ro_parent.join("uncreatable/work");
+  let ready_file = dir.join("ready.txt");
+  write_multi_seed_conf(
+    &dir,
+    "compact-ro-work",
+    free_udp_addr(),
+    &[srv_addr],
+    &work_dir,
+  )?;
+
+  let (pid, mut guard) = spawn_compactd(&dir, &ready_file);
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while ready_cnt(&ready_file) < 1 {
+    if Instant::now() >= deadline {
+      let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755));
+      return Err("timed out waiting for readiness with read-only work_dir parent".into());
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+  assert!(
+    !ro_parent.join("uncreatable").exists(),
+    "stateless compactd must not create local work_dir"
+  );
+
+  let drv = current_driver();
+  let exit_fut = drv.proc_wait_exit(pid);
+  let mut exit_pin = pin!(exit_fut);
+  let _ = poll_fn(|cx| Poll::Ready(exit_pin.as_mut().poll(cx))).await;
+  drv.proc_kill(pid, ProcSignal::Terminate)?;
+  let exit = exit_pin.await?;
+  guard.0.take();
+  assert!(matches!(exit, ProcExitStatus::Exited(0)));
+
+  srv.begin_drain();
+  let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755));
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[cfg(unix)]
+#[hio::test]
+async fn stateless_startup_ignores_missing_and_readonly_work_dir() {
+  assert_eq!(
+    run_stateless_work_dir_impl()
+      .await
+      .map_err(|err| err.to_string()),
+    Ok(())
+  );
 }

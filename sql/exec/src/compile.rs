@@ -14,19 +14,15 @@ use std::{
 };
 
 use anydb_base::{ColId, OwnedDatum, SqlType};
-use anydb_expr::{BinaryOp, ColumnHint, EvalEffect, ExprId, ExprNode, FuncId};
+use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
   WindowFrame, WindowFunc, WindowItem, WindowNode,
   ir::ScanOrder,
   opt::{
-    ReorderReport, ScanRuntimeStat, decorrelate_subqueries,
+    ReorderReport, conjunct_li, decorrelate_subqueries,
     order::{GroupOrderContract, SortContract, resolve_group_order, resolve_sort},
-    splitter::{
-      ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
-      conjunct_li,
-    },
   },
 };
 use anydb_spi_kv::KvStore;
@@ -37,9 +33,9 @@ use hio_sync::Mutex;
 use ihash::{HashMap, HashSet};
 
 use crate::{
-  aggregate::{AggOrderKey, AggSpec, AggregateExec, PartialAggLayout, stream_agg_key_ty_safe},
+  aggregate::{AggOrderKey, AggSpec, AggregateExec, stream_agg_key_ty_safe},
   chunk::DataRow,
-  context::dialect_policy,
+  context::{ScanStat, dialect_policy},
   error::{Error, Result},
   eval::{
     EvalEnv, EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, SysViewHostSpi,
@@ -50,11 +46,11 @@ use crate::{
   operator::{
     CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
     CorrelatedSubquerySpec, CteExec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
-    DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExistsPartialAgg, FilterExec, HashJoinExec,
-    JoinKind, LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PhysExec, PkExistsProbe,
-    PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec,
-    SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec,
-    default_null_order, direct_col_slot, exists_ne_outer_col_ty,
+    DecorrelatedScalarAgg, DeltaExec, DistinctExec, FilterExec, HashJoinExec, JoinKind,
+    LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PhysExec, PkExistsProbe, PkKeySource,
+    PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec,
+    SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, default_null_order,
+    direct_col_slot,
   },
   scan::{IndexMergeExec, ScanExec, TableScanExec, datum_to_i64, pk_col_li},
   sequence::{SequenceExec, SequenceMeta, SequenceState},
@@ -74,8 +70,6 @@ include!("compile/lower/sample.rs");
 
 include!("compile/aggregate.rs");
 
-include!("compile/aggregate_util.rs");
-
 include!("compile/oracle.rs");
 
 include!("compile/join/mod.rs");
@@ -89,8 +83,6 @@ include!("compile/expr/core.rs");
 include!("compile/expr/correlated.rs");
 
 include!("compile/expr/correlated_in.rs");
-
-include!("compile/expr/exists_partial.rs");
 
 include!("compile/expr/decorrelate.rs");
 

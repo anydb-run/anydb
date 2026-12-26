@@ -275,8 +275,8 @@ impl<L: DurableLog> WitnessDriver<L> {
           }
           out.installed_snapshots.push(snap);
         }
-        Action::ConfigChanged(vc) => {
-          out.config_changes.push(vc);
+        Action::ConfigChanged { cfg, .. } => {
+          out.config_changes.push(cfg);
         }
         Action::Dropped { key, slot, reason } => {
           out.dropped.push((key, slot, reason));
@@ -414,7 +414,7 @@ fn build_recovered_out(
     if let Some(cmd) = ConfigCmd::decode(&prop.payload) {
       out
         .config_changes
-        .push(cmd.into_voter_config(Slot(slot.0.saturating_add(1))));
+        .push(cmd.into_voter_config(Slot(slot.0.saturating_add(quepaxa_io::CFG_LAG))));
     } else if ConfigCmd::is_noop_payload(&prop.payload) {
       out.skipped_slots.push(slot);
     } else {
@@ -448,9 +448,12 @@ pub(crate) fn collect_recovered_events(
   let mut si = 0;
   loop {
     let next_commit = commits.get(ci).map(|c| c.slot);
-    let next_cfg = config_changes
-      .get(gi)
-      .and_then(|vc| vc.effective_slot.0.checked_sub(1).map(Slot));
+    let next_cfg = config_changes.get(gi).and_then(|vc| {
+      vc.effective_slot
+        .0
+        .checked_sub(quepaxa_io::CFG_LAG)
+        .map(Slot)
+    });
     let next_skip = skipped_slots.get(si).copied();
 
     enum Pick {
@@ -485,6 +488,7 @@ pub(crate) fn collect_recovered_events(
           slot: SpiSlot(entry.slot.0),
           key: SpiValueKey {
             origin: SpiNodeId(entry.key.origin.0),
+            incarnation: entry.key.incarnation,
             seq: entry.key.seq,
           },
           payload: entry.payload.clone(),

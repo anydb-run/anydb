@@ -21,10 +21,11 @@ use anydb_kv_rpc::{
   map_kv_to_rpc_err,
 };
 use anydb_kv_txn::{
-  CdcPollErr, IntentReadAction, PrepareReq, TxnDecision, TxnStatus, check_intent_for_read,
-  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_mvcc_val_with_source, encode_user_end,
-  encode_user_prefix, is_meta_key, participant_abort, participant_commit, participant_prepare,
-  participant_status, participant_unlock, poll_shard_cdc_raw,
+  CdcPollErr, IntentReadAction, KeyGateMgr, PrepareReq, TxnDecision, TxnStatus, UnlockGateReq,
+  check_intent_for_read, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key,
+  encode_mvcc_val_with_source, encode_user_end, encode_user_prefix, is_meta_key,
+  participant_abort_with_gate, participant_commit_with_gate, participant_prepare_with_gate,
+  participant_status, participant_unlock_with_gate, poll_shard_cdc_raw,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvErr;
@@ -47,6 +48,7 @@ pub struct TestLsmStore {
   clock: Rc<HlcClock<MockWallClock>>,
   pub shards: LsmShardMap,
   pub locks: TestLockMap,
+  pub key_gates: KeyGateMgr,
 }
 
 impl TestLsmStore {
@@ -58,6 +60,7 @@ impl TestLsmStore {
       clock,
       shards: Rc::new(RefCell::new(BTreeMap::new())),
       locks: Rc::new(RefCell::new(BTreeMap::new())),
+      key_gates: KeyGateMgr::new(),
     }
   }
 
@@ -228,7 +231,7 @@ impl KvLocalStore for TestLsmStore {
       }
       items.push(item);
     }
-    let observed = participant_prepare(
+    let observed = participant_prepare_with_gate(
       &eng,
       &self.clock,
       PrepareReq {
@@ -239,6 +242,7 @@ impl KvLocalStore for TestLsmStore {
         lock_ttl_ms: req.lock_ttl_ms,
         item_li: items,
       },
+      &self.key_gates,
     )
     .await
     .map_err(map_kv_err_rpc)?;
@@ -255,12 +259,13 @@ impl KvLocalStore for TestLsmStore {
     req: KvTxnCommitReq,
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
     let eng = self.engine_checked(shard, epoch)?;
-    let res = participant_commit(
+    let res = participant_commit_with_gate(
       &eng,
       &self.clock,
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       HlcTs::new(req.commit_ms, req.commit_log),
+      &self.key_gates,
     )
     .await
     .map_err(map_kv_err_rpc)?;
@@ -277,11 +282,12 @@ impl KvLocalStore for TestLsmStore {
     req: KvTxnAbortReq,
   ) -> Result<(), KvRpcErr> {
     let eng = self.engine_checked(shard, epoch)?;
-    participant_abort(
+    participant_abort_with_gate(
       &eng,
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       &req.primary_key,
+      &self.key_gates,
     )
     .await
     .map_err(map_kv_err_rpc)
@@ -351,13 +357,16 @@ impl KvLocalStore for TestLsmStore {
       TXN_DECISION_ABORTED => Some(TxnDecision::Aborted),
       _ => None,
     };
-    participant_unlock(
+    participant_unlock_with_gate(
       &eng,
       &self.clock,
-      req.txn_id,
-      HlcTs::new(req.start_ms, req.start_log),
-      &req.key_li,
-      hint,
+      UnlockGateReq {
+        txn_id: req.txn_id,
+        start_ts: HlcTs::new(req.start_ms, req.start_log),
+        key_li: &req.key_li,
+        decision_hint: hint,
+      },
+      &self.key_gates,
     )
     .await
     .map_err(map_kv_err_rpc)

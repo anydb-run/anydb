@@ -10,8 +10,9 @@ use core::{
 use std::{fs, io, rc::Rc};
 
 use anydb_kv_txn::{
-  LsmKvStore, PrepareItem, PrepareReq, TxnStatus, participant_abort, participant_commit,
-  participant_prepare, participant_status, scan_intents_in_range,
+  KeyGateMgr, LsmKvStore, PrepareItem, PrepareReq, TxnStatus, participant_abort_with_gate,
+  participant_commit_with_gate, participant_prepare_with_gate, participant_status,
+  scan_intents_in_range,
 };
 use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
@@ -168,6 +169,7 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
   let dir = next_dir("race-ca");
   let obj = CtrlObjStore::new();
   let clock = Rc::new(HlcClock::new(MockWallClock::new(30_000), 500).unwrap());
+  let gates = KeyGateMgr::new();
   let mut epoch = 1_u64;
   let mut eng = open_lsm(&dir, 0, epoch, obj.clone()).await;
 
@@ -178,7 +180,7 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
       let key = format!("ca-{commit_first}-{round:03}").into_bytes();
       let val = format!("val-{commit_first}-{round:03}").into_bytes();
       let start_ts = clock.now().unwrap();
-      participant_prepare(
+      participant_prepare_with_gate(
         &eng,
         &clock,
         PrepareReq {
@@ -195,6 +197,7 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
             conflict_ts: start_ts,
           }],
         },
+        &gates,
       )
       .await
       .unwrap();
@@ -204,16 +207,18 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
       let (h1, h2) = if commit_first {
         let e1 = eng.clone();
         let c1 = Rc::clone(&clock);
+        let g1 = gates.clone();
         let f1 = spawn_local(async move {
-          participant_commit(&e1, &c1, txn_id, start_ts, commit_ts)
+          participant_commit_with_gate(&e1, &c1, txn_id, start_ts, commit_ts, &g1)
             .await
             .map(|r| r.commit_ts)
         });
         obj.wait_wal_paused().await;
         let e2 = eng.clone();
         let k2 = key.clone();
+        let g2 = gates.clone();
         let f2 = spawn_local(async move {
-          participant_abort(&e2, txn_id, start_ts, &k2)
+          participant_abort_with_gate(&e2, txn_id, start_ts, &k2, &g2)
             .await
             .map(|()| HlcTs::ZERO)
         });
@@ -221,16 +226,18 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
       } else {
         let e1 = eng.clone();
         let k1 = key.clone();
+        let g1 = gates.clone();
         let f1 = spawn_local(async move {
-          participant_abort(&e1, txn_id, start_ts, &k1)
+          participant_abort_with_gate(&e1, txn_id, start_ts, &k1, &g1)
             .await
             .map(|()| HlcTs::ZERO)
         });
         obj.wait_wal_paused().await;
         let e2 = eng.clone();
         let c2 = Rc::clone(&clock);
+        let g2 = gates.clone();
         let f2 = spawn_local(async move {
-          participant_commit(&e2, &c2, txn_id, start_ts, commit_ts)
+          participant_commit_with_gate(&e2, &c2, txn_id, start_ts, commit_ts, &g2)
             .await
             .map(|r| r.commit_ts)
         });
@@ -254,11 +261,11 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
         assert_eq!(r2, Err(KvErr::Conflict));
         for _ in 0..3 {
           assert_eq!(
-            participant_commit(&eng, &clock, txn_id, start_ts, commit_ts).await,
+            participant_commit_with_gate(&eng, &clock, txn_id, start_ts, commit_ts, &gates).await,
             Ok(anydb_spi_kv::CommitRes { commit_ts })
           );
           assert_eq!(
-            participant_abort(&eng, txn_id, start_ts, &key).await,
+            participant_abort_with_gate(&eng, txn_id, start_ts, &key, &gates).await,
             Err(KvErr::Conflict)
           );
         }
@@ -267,11 +274,11 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
         assert_eq!(r2, Err(KvErr::Conflict));
         for _ in 0..3 {
           assert_eq!(
-            participant_abort(&eng, txn_id, start_ts, &key).await,
+            participant_abort_with_gate(&eng, txn_id, start_ts, &key, &gates).await,
             Ok(())
           );
           assert_eq!(
-            participant_commit(&eng, &clock, txn_id, start_ts, commit_ts).await,
+            participant_commit_with_gate(&eng, &clock, txn_id, start_ts, commit_ts, &gates).await,
             Err(KvErr::Conflict)
           );
         }
@@ -314,6 +321,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
   let dir = next_dir("race-prep");
   let obj = CtrlObjStore::new();
   let clock = Rc::new(HlcClock::new(MockWallClock::new(40_000), 500).unwrap());
+  let gates = KeyGateMgr::new();
   let eng = open_lsm(&dir, 0, 1, obj.clone()).await;
   let store = LsmKvStore::new(
     HlcClock::new(MockWallClock::new(45_000), 500).unwrap(),
@@ -328,9 +336,9 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     let s1 = clock.now().unwrap();
     let s2 = clock.now().unwrap();
     obj.arm_wal_pause();
-    let (e1, c1, k1) = (eng.clone(), Rc::clone(&clock), key.clone());
+    let (e1, c1, k1, g1) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
     let h1 = spawn_local(async move {
-      participant_prepare(
+      participant_prepare_with_gate(
         &e1,
         &c1,
         PrepareReq {
@@ -347,13 +355,14 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
             conflict_ts: s1,
           }],
         },
+        &g1,
       )
       .await
     });
     obj.wait_wal_paused().await;
-    let (e2, c2, k2) = (eng.clone(), Rc::clone(&clock), key.clone());
+    let (e2, c2, k2, g2) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
     let h2 = spawn_local(async move {
-      participant_prepare(
+      participant_prepare_with_gate(
         &e2,
         &c2,
         PrepareReq {
@@ -370,6 +379,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
             conflict_ts: s2,
           }],
         },
+        &g2,
       )
       .await
     });
@@ -384,7 +394,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     );
     assert_eq!(h2.await.unwrap(), Err(KvErr::KeyLocked));
     let commit_ts = clock.now().unwrap();
-    participant_commit(&eng, &clock, 100 + round * 2, s1, commit_ts)
+    participant_commit_with_gate(&eng, &clock, 100 + round * 2, s1, commit_ts, &gates)
       .await
       .unwrap();
     assert_eq!(
@@ -400,9 +410,9 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     let start_ts = clock.now().unwrap();
     obj.arm_wal_pause();
     let (h1, h2) = if prep_first {
-      let (e1, c1, k1) = (eng.clone(), Rc::clone(&clock), key.clone());
+      let (e1, c1, k1, g1) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
       let f1 = spawn_local(async move {
-        participant_prepare(
+        participant_prepare_with_gate(
           &e1,
           &c1,
           PrepareReq {
@@ -419,21 +429,28 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
               conflict_ts: start_ts,
             }],
           },
+          &g1,
         )
         .await
         .map(|_| ())
       });
       obj.wait_wal_paused().await;
-      let (e2, k2) = (eng.clone(), key.clone());
-      let f2 = spawn_local(async move { participant_abort(&e2, txn_id, start_ts, &k2).await });
+      let (e2, k2, g2) = (eng.clone(), key.clone(), gates.clone());
+      let f2 =
+        spawn_local(
+          async move { participant_abort_with_gate(&e2, txn_id, start_ts, &k2, &g2).await },
+        );
       (f1, f2)
     } else {
-      let (e1, k1) = (eng.clone(), key.clone());
-      let f1 = spawn_local(async move { participant_abort(&e1, txn_id, start_ts, &k1).await });
+      let (e1, k1, g1) = (eng.clone(), key.clone(), gates.clone());
+      let f1 =
+        spawn_local(
+          async move { participant_abort_with_gate(&e1, txn_id, start_ts, &k1, &g1).await },
+        );
       obj.wait_wal_paused().await;
-      let (e2, c2, k2) = (eng.clone(), Rc::clone(&clock), key.clone());
+      let (e2, c2, k2, g2) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
       let f2 = spawn_local(async move {
-        participant_prepare(
+        participant_prepare_with_gate(
           &e2,
           &c2,
           PrepareReq {
@@ -450,6 +467,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
               conflict_ts: start_ts,
             }],
           },
+          &g2,
         )
         .await
         .map(|_| ())
@@ -489,9 +507,9 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     let s2 = clock.now().unwrap();
     let c2_ts = clock.now().unwrap();
     obj.arm_wal_pause();
-    let (e1, clk1, k1) = (eng.clone(), Rc::clone(&clock), key.clone());
+    let (e1, clk1, k1, g1) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
     let h1 = spawn_local(async move {
-      PrepareReq::single_commit(
+      PrepareReq::single_commit_with_gate(
         &e1,
         &clk1,
         s1,
@@ -503,13 +521,14 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           txn_source: 0,
           conflict_ts: s1,
         }],
+        &g1,
       )
       .await
     });
     obj.wait_wal_paused().await;
-    let (e2, clk2, k2) = (eng.clone(), Rc::clone(&clock), key.clone());
+    let (e2, clk2, k2, g2) = (eng.clone(), Rc::clone(&clock), key.clone(), gates.clone());
     let h2 = spawn_local(async move {
-      PrepareReq::single_commit(
+      PrepareReq::single_commit_with_gate(
         &e2,
         &clk2,
         s2,
@@ -521,6 +540,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           txn_source: 0,
           conflict_ts: s2,
         }],
+        &g2,
       )
       .await
     });
@@ -545,9 +565,14 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
     let sc_s = clock.now().unwrap();
     let sc_c = clock.now().unwrap();
     obj.arm_wal_pause();
-    let (ep, cp, kp) = (eng.clone(), Rc::clone(&clock), key_ps.clone());
+    let (ep, cp, kp, gp) = (
+      eng.clone(),
+      Rc::clone(&clock),
+      key_ps.clone(),
+      gates.clone(),
+    );
     let hp = spawn_local(async move {
-      participant_prepare(
+      participant_prepare_with_gate(
         &ep,
         &cp,
         PrepareReq {
@@ -564,13 +589,19 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
             conflict_ts: sp,
           }],
         },
+        &gp,
       )
       .await
     });
     obj.wait_wal_paused().await;
-    let (es, cs, ks) = (eng.clone(), Rc::clone(&clock), key_ps.clone());
+    let (es, cs, ks, gs) = (
+      eng.clone(),
+      Rc::clone(&clock),
+      key_ps.clone(),
+      gates.clone(),
+    );
     let hs = spawn_local(async move {
-      PrepareReq::single_commit(
+      PrepareReq::single_commit_with_gate(
         &es,
         &cs,
         sc_s,
@@ -582,6 +613,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           txn_source: 0,
           conflict_ts: sc_s,
         }],
+        &gs,
       )
       .await
     });

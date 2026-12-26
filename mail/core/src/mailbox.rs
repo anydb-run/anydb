@@ -15,6 +15,7 @@ use crate::{
     MailDomainRecordKey, OUTBOX_PENDING, ObjBlobRef, OutboxRecord, OutboxRecordKey,
     QUOTA_SCOPE_ACCOUNT, QUOTA_SCOPE_DOMAIN, RouteRuleRecord,
   },
+  model_infra::MailAllocCategory,
   platform::{MailPlane, RelTxnRawWriter},
   quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
   sync::load_or_init_sync_state_in_txn,
@@ -113,7 +114,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     {
       return Err(Error::Conflict);
     }
-    let account_id = self.alloc_id("mail_account_id").await?;
+    let account_id = self.alloc_id(MailAllocCategory::Account).await?;
     let pw_hash = drs_kdf::hash(req.password)?;
     let record = AccountRecord {
       account_id,
@@ -244,7 +245,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
   /// Creates one priority-ordered route rule inside `domain_id`.
   pub async fn create_route_rule(&self, req: &RouteRuleReq<'_>) -> Result<RouteRuleRecord> {
-    let rule_id = self.alloc_id("mail_route_rule_id").await?;
+    let rule_id = self.alloc_id(MailAllocCategory::RouteRule).await?;
     let record = RouteRuleRecord {
       domain_id: req.domain_id,
       priority: req.priority,
@@ -322,7 +323,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
       return Err(Error::LoopDepthExceeded);
     }
-    let outbox_id = self.alloc_id("mail_outbox_id").await?;
+    let outbox_id = self.alloc_id(MailAllocCategory::Outbox).await?;
     Ok(Self::build_outbox_record(outbox_id, req))
   }
 
@@ -345,7 +346,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let outbox_id = match explicit_id {
       Some(0) => return Err(Error::InvalidArgument("zero outbox_id").into()),
       Some(id) => id,
-      None => self.alloc_id("mail_outbox_id").await?,
+      None => self.alloc_id(MailAllocCategory::Outbox).await?,
     };
     let record = Self::build_outbox_record(outbox_id, req);
     let mut txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;

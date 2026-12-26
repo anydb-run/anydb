@@ -2,17 +2,18 @@
 
 mod support;
 
-use core::time::Duration;
+use core::{cell::RefCell, time::Duration};
 use std::{
   env, error, fs, io,
   net::{TcpListener, TcpStream as StdTcpStream},
-  os::unix::fs::PermissionsExt,
+  os::unix::fs::{FileTypeExt, PermissionsExt},
   path::{Path, PathBuf},
   process,
   rc::Rc,
   time::Instant,
 };
 
+use anydb_base::admin_uds::sign_recover_request;
 use anydb_net::Shutdown;
 use anydb_rel_sys::{CredentialRow, CredentialRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -31,18 +32,28 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream, uds::UnixStream};
+use hio_buf::WriteRentExt;
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn temp_dir(tag: &str) -> PathBuf {
-  let dir = env::temp_dir().join(format!("anydb_srv_admin_uds_{tag}_{}", process::id()));
+const READY_DEADLINE: Duration = Duration::from_secs(15);
+
+fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn error::Error>> {
+  let pid = process::id();
+  let mut root = env::temp_dir();
+  let candidate = root.join(format!("au_{tag}_{pid}"));
+  // Keep `uds_path` comfortably inside Unix `sun_path` bounds even under deep `$TMPDIR`.
+  let dir = if candidate.join("admin_no_obj.sock").as_os_str().len() > 96 {
+    root = PathBuf::from("/tmp");
+    root.join(format!("au_{tag}_{pid}"))
+  } else {
+    candidate
+  };
   let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(&dir).expect("create temp dir");
-  dir
+  fs::create_dir_all(&dir)?;
+  Ok(dir)
 }
 
 fn free_addr() -> Result<String, Box<dyn error::Error>> {
@@ -50,28 +61,11 @@ fn free_addr() -> Result<String, Box<dyn error::Error>> {
   Ok(listener.local_addr()?.to_string())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
-fn sign_recover(
-  node_key: &[u8],
-  nonce_hex: &str,
-  ts_ms: u64,
-  admin_user: &str,
-  new_password: &str,
-) -> String {
-  let key_digest = Sha256::digest(node_key);
-  let mut mac = Hmac::<Sha256>::new_from_slice(&key_digest).expect("hmac key");
-  let msg = format!("recover-root:{nonce_hex}:{ts_ms}:{admin_user}:{new_password}");
-  mac.update(msg.as_bytes());
-  encode_hex(&mac.finalize().into_bytes())
+fn is_0600_unix_socket(path: &Path) -> bool {
+  let Ok(meta) = fs::symlink_metadata(path) else {
+    return false;
+  };
+  meta.file_type().is_socket() && (meta.permissions().mode() & 0o777) == 0o600
 }
 
 async fn read_line_uds(stream: &mut UnixStream) -> Result<String, Box<dyn error::Error>> {
@@ -92,23 +86,18 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String, Box<dyn error:
   Ok(String::from_utf8(collected)?)
 }
 
-async fn write_all_uds(stream: &mut UnixStream, data: &[u8]) -> Result<(), Box<dyn error::Error>> {
-  let mut offset = 0usize;
-  while offset < data.len() {
-    let chunk = data[offset..].to_vec();
-    let (res, _) = stream.write(chunk).await;
-    let wrote = res.map_err(|err| err.to_string())?;
-    if wrote == 0 {
-      return Err(Box::from("uds stream closed while writing"));
-    }
-    offset = offset.saturating_add(wrote);
-  }
+async fn write_all_uds(
+  stream: &mut UnixStream,
+  data: Vec<u8>,
+) -> Result<(), Box<dyn error::Error>> {
+  let (res, _) = stream.write_all(data).await;
+  res.map_err(|err| err.to_string())?;
   Ok(())
 }
 
 async fn send_uds_req_async(
   sock: &Path,
-  build: impl FnOnce(AdminUdsChallenge) -> AdminUdsRequest,
+  build: impl FnOnce(AdminUdsChallenge) -> Result<AdminUdsRequest, Box<dyn error::Error>>,
 ) -> Result<AdminUdsResponse, Box<dyn error::Error>> {
   let meta = fs::symlink_metadata(sock)?;
   if meta.permissions().mode() & 0o777 != 0o600 {
@@ -122,10 +111,10 @@ async fn send_uds_req_async(
     .map_err(|err| err.to_string())?;
   let challenge_line = read_line_uds(&mut stream).await?;
   let challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
-  let req = build(challenge);
+  let req = build(challenge)?;
   let mut payload = sonic_rs::to_string(&req)?;
   payload.push('\n');
-  write_all_uds(&mut stream, payload.as_bytes()).await?;
+  write_all_uds(&mut stream, payload.into_bytes()).await?;
   stream.flush().await.map_err(|err| err.to_string())?;
   let resp_line = read_line_uds(&mut stream).await?;
   Ok(sonic_rs::from_str(resp_line.trim())?)
@@ -136,21 +125,14 @@ async fn http_get(port: u16, path: &str) -> Result<String, Box<dyn error::Error>
     .await
     .map_err(|err| err.to_string())?;
   let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-  let req_bytes = req.into_bytes();
-  let mut offset = 0usize;
-  while offset < req_bytes.len() {
-    let chunk = req_bytes[offset..].to_vec();
-    let (res, _) = stream.write(chunk).await;
-    let wrote = res.map_err(|err| err.to_string())?;
-    if wrote == 0 {
-      break;
-    }
-    offset = offset.saturating_add(wrote);
-  }
+  let (res, _) = stream.write_all(req.into_bytes()).await;
+  res.map_err(|err| err.to_string())?;
   stream.flush().await.map_err(|err| err.to_string())?;
   let mut body = Vec::new();
+  let mut buf = vec![0u8; 1024];
   loop {
-    let (res, buf) = stream.read(vec![0u8; 1024]).await;
+    let (res, returned) = stream.read(buf).await;
+    buf = returned;
     let n = res.map_err(|err| err.to_string())?;
     if n == 0 {
       break;
@@ -162,7 +144,8 @@ async fn http_get(port: u16, path: &str) -> Result<String, Box<dyn error::Error>
 
 async fn http_get_eventually(port: u16, path: &str) -> Result<String, Box<dyn error::Error>> {
   let mut last_err = None;
-  for _ in 0..50 {
+  let deadline = Instant::now() + READY_DEADLINE;
+  while Instant::now() < deadline {
     match http_get(port, path).await {
       Ok(resp) => return Ok(resp),
       Err(err) => {
@@ -176,7 +159,7 @@ async fn http_get_eventually(port: u16, path: &str) -> Result<String, Box<dyn er
 
 #[test]
 fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResult {
-  let dir = temp_dir("gate");
+  let dir = temp_dir("gate")?;
   let uds_path = dir.join("admin.sock");
   let key_path = dir.join("node.key");
   let node_key = b"node-secret-material-for-admin-uds-test";
@@ -241,42 +224,50 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
       Ok::<(), io::Error>(())
     });
 
-    for _ in 0..50 {
-      if uds_path.exists() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    assert!(uds_path.exists(), "0600 admin UDS listener did not bind");
+    assert!(
+      is_0600_unix_socket(&uds_path),
+      "0600 admin UDS listener did not bind"
+    );
 
     let health_before = http_get_eventually(admin_port, "/healthz").await?;
     assert!(
       health_before.contains("503") && health_before.contains("uninitialized"),
       "expected 503 uninitialized before init, got: {health_before}"
     );
-    let err = StdTcpStream::connect(("127.0.0.1", pg_port))
-      .expect_err("public PG listener must not bind before bootstrap_completed");
+    let err = match StdTcpStream::connect(("127.0.0.1", pg_port)) {
+      Ok(_) => {
+        return Err(Box::from(
+          "public PG listener must not bind before bootstrap_completed",
+        ));
+      }
+      Err(err) => err,
+    };
     assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
 
-    let init_resp = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("init-pass-1"),
-      engine_mask: u64::MAX,
+    let init_resp = send_uds_req_async(&uds_path, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-pass-1"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(init_resp.ok, "init failed: {}", init_resp.message);
 
     // Second init must fail idempotently without rotating password or failing server.
-    let second_init = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("other-pass"),
-      engine_mask: u64::MAX,
+    let second_init = send_uds_req_async(&uds_path, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("other-pass"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(!second_init.ok);
     assert!(second_init.message.contains("bootstrap_completed"));
 
-    for _ in 0..50 {
+    let deadline = Instant::now() + READY_DEADLINE;
+    while Instant::now() < deadline {
       let health = http_get_eventually(admin_port, "/healthz").await?;
       if health.contains("200") {
         break;
@@ -287,7 +278,8 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
     assert!(health_after.contains("200") && health_after.contains("ok"));
 
     let mut listener_open = false;
-    for _ in 0..50 {
+    let listener_deadline = Instant::now() + READY_DEADLINE;
+    while Instant::now() < listener_deadline {
       if StdTcpStream::connect(("127.0.0.1", pg_port)).is_ok() {
         listener_open = true;
         break;
@@ -300,32 +292,34 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
     );
 
     // Invalid signature must be rejected.
-    let bad_recover = send_uds_req_async(&uds_path, |ch| AdminUdsRequest::RecoverRoot {
-      nonce_hex: ch.nonce_hex,
-      ts_ms: ch.ts_ms,
-      admin_user: String::from("root"),
-      new_password: String::from("recovered-pass-2"),
-      signature_hex: String::from("deadbeef"),
+    let bad_recover = send_uds_req_async(&uds_path, |ch| {
+      Ok(AdminUdsRequest::RecoverRoot {
+        nonce_hex: ch.nonce_hex,
+        ts_ms: ch.ts_ms,
+        admin_user: String::from("root"),
+        new_password: String::from("recovered-pass-2"),
+        signature_hex: String::from("deadbeef"),
+      })
     })
     .await?;
     assert!(!bad_recover.ok);
 
     // Valid node-key HMAC-SHA256 signature must rotate root credential.
     let ok_recover = send_uds_req_async(&uds_path, |ch| {
-      let signature_hex = sign_recover(
+      let signature_hex = sign_recover_request(
         node_key,
         &ch.nonce_hex,
         ch.ts_ms,
         "root",
         "recovered-pass-2",
-      );
-      AdminUdsRequest::RecoverRoot {
+      )?;
+      Ok(AdminUdsRequest::RecoverRoot {
         nonce_hex: ch.nonce_hex,
         ts_ms: ch.ts_ms,
         admin_user: String::from("root"),
         new_password: String::from("recovered-pass-2"),
         signature_hex,
-      }
+      })
     })
     .await?;
     assert!(ok_recover.ok, "recover failed: {}", ok_recover.message);
@@ -366,7 +360,7 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
 
 #[test]
 fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
-  let dir = temp_dir("serve_instance");
+  let dir = temp_dir("serve_instance")?;
   let uds_path = dir.join("admin.sock");
   let key_path = dir.join("node.key");
   let node_key = b"node-secret-material-for-serve-instance-test";
@@ -391,14 +385,18 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
       uds_path.to_str().ok_or("utf8 sock")?,
       "--node-key",
       key_path.to_str().ok_or("utf8 key")?,
+      "--worker-core-cnt",
+      "1",
     ])?;
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
     let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
     let engine = instance.engine_handle();
     let stop = Shutdown::new();
     let trigger = stop.clone();
+    let serve_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let serve_err_slot = Rc::clone(&serve_err);
     let serve = spawn_local(async move {
-      serve_instance(
+      let res = serve_instance(
         cfg,
         instance,
         trigger,
@@ -406,16 +404,35 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
         support::hook,
         support::NoModuleListener,
       )
-      .await
+      .await;
+      if let Err(ref err) = res {
+        *serve_err_slot.borrow_mut() = Some(err.to_string());
+      }
+      res
     });
 
-    for _ in 0..50 {
-      if uds_path.exists() {
+    let deadline = Instant::now() + READY_DEADLINE;
+    while Instant::now() < deadline {
+      if is_0600_unix_socket(&uds_path) {
         break;
+      }
+      if serve.is_finished() {
+        let msg = serve_err
+          .borrow()
+          .clone()
+          .unwrap_or_else(|| String::from("exited Ok(()) unexpectedly"));
+        return Err(Box::from(format!(
+          "serve_instance exited before binding admin uds: {msg}"
+        )));
       }
       sleep(Duration::from_millis(10)).await;
     }
-    assert!(uds_path.exists(), "0600 admin UDS listener did not bind");
+    assert!(
+      is_0600_unix_socket(&uds_path),
+      "0600 admin UDS listener did not bind (serve_finished={}, serve_err={:?})",
+      serve.is_finished(),
+      serve_err.borrow()
+    );
 
     let health = http_get_eventually(admin_port, "/healthz").await?;
     assert!(
@@ -423,30 +440,32 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
       "expected 200 ok for initialized instance, got: {health}"
     );
 
-    let second_init = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("other-pass"),
-      engine_mask: u64::MAX,
+    let second_init = send_uds_req_async(&uds_path, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("other-pass"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(!second_init.ok);
     assert!(second_init.message.contains("bootstrap_completed"));
 
     let ok_recover = send_uds_req_async(&uds_path, |ch| {
-      let signature_hex = sign_recover(
+      let signature_hex = sign_recover_request(
         node_key,
         &ch.nonce_hex,
         ch.ts_ms,
         "root",
         "recovered-pass-3",
-      );
-      AdminUdsRequest::RecoverRoot {
+      )?;
+      Ok(AdminUdsRequest::RecoverRoot {
         nonce_hex: ch.nonce_hex,
         ts_ms: ch.ts_ms,
         admin_user: String::from("root"),
         new_password: String::from("recovered-pass-3"),
         signature_hex,
-      }
+      })
     })
     .await?;
     assert!(ok_recover.ok, "recover failed: {}", ok_recover.message);
@@ -485,7 +504,7 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
 
 #[test]
 fn admin_uds_slow_client_does_not_block_concurrent_admin_requests() -> TestResult {
-  let dir = temp_dir("slow_client");
+  let dir = temp_dir("slow_client")?;
   let uds_path = dir.join("admin.sock");
   let key_path = dir.join("node.key");
   let node_key = b"node-secret-material-for-concurrent-uds-test";
@@ -536,10 +555,12 @@ fn admin_uds_slow_client_does_not_block_concurrent_admin_requests() -> TestResul
     let t0 = Instant::now();
     let init_resp = timeout(
       Duration::from_secs(1),
-      send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
-        admin_user: String::from("root"),
-        password: String::from("init-pass-concurrent"),
-        engine_mask: u64::MAX,
+      send_uds_req_async(&uds_path, |_| {
+        Ok(AdminUdsRequest::Init {
+          admin_user: String::from("root"),
+          password: String::from("init-pass-concurrent"),
+          engine_mask: u64::MAX,
+        })
       }),
     )
     .await
@@ -553,7 +574,8 @@ fn admin_uds_slow_client_does_not_block_concurrent_admin_requests() -> TestResul
 
     drop(slow_client);
     stop.trigger();
-    for _ in 0..50 {
+    let cleanup_deadline = Instant::now() + READY_DEADLINE;
+    while Instant::now() < cleanup_deadline {
       if !uds_path.exists() {
         break;
       }
@@ -575,7 +597,7 @@ fn admin_uds_init_seeds_root_mail_cname_base_idempotently() -> TestResult {
     service::init_root_mail_base,
   };
 
-  let dir = temp_dir("mail_init");
+  let dir = temp_dir("mail_init")?;
   let uds_fresh = dir.join("admin_fresh.sock");
   let uds_pre = dir.join("admin_pre.sock");
   let uds_no_obj = dir.join("admin_no_obj.sock");
@@ -618,17 +640,14 @@ fn admin_uds_init_seeds_root_mail_cname_base_idempotently() -> TestResult {
       },
     )
     .await?;
-    for _ in 0..50 {
-      if uds_fresh.exists() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
+    assert!(is_0600_unix_socket(&uds_fresh));
 
-    let init_ok = send_uds_req_async(&uds_fresh, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("init-mail-pass-1"),
-      engine_mask: u64::MAX,
+    let init_ok = send_uds_req_async(&uds_fresh, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-mail-pass-1"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(init_ok.ok, "init failed: {}", init_ok.message);
@@ -644,10 +663,12 @@ fn admin_uds_init_seeds_root_mail_cname_base_idempotently() -> TestResult {
     assert!(base1.is_root_ptr_base);
     assert!(base1.ns_verified);
 
-    let second_init = send_uds_req_async(&uds_fresh, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("init-mail-pass-2"),
-      engine_mask: u64::MAX,
+    let second_init = send_uds_req_async(&uds_fresh, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-mail-pass-2"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(!second_init.ok);
@@ -698,16 +719,13 @@ fn admin_uds_init_seeds_root_mail_cname_base_idempotently() -> TestResult {
       },
     )
     .await?;
-    for _ in 0..50 {
-      if uds_pre.exists() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    let pre_resp = send_uds_req_async(&uds_pre, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("init-mail-pass-3"),
-      engine_mask: u64::MAX,
+    assert!(is_0600_unix_socket(&uds_pre));
+    let pre_resp = send_uds_req_async(&uds_pre, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-mail-pass-3"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(pre_resp.ok, "preseeded init failed: {}", pre_resp.message);
@@ -737,16 +755,13 @@ fn admin_uds_init_seeds_root_mail_cname_base_idempotently() -> TestResult {
       },
     )
     .await?;
-    for _ in 0..50 {
-      if uds_no_obj.exists() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    let err_resp = send_uds_req_async(&uds_no_obj, |_| AdminUdsRequest::Init {
-      admin_user: String::from("root"),
-      password: String::from("init-mail-pass-4"),
-      engine_mask: u64::MAX,
+    assert!(is_0600_unix_socket(&uds_no_obj));
+    let err_resp = send_uds_req_async(&uds_no_obj, |_| {
+      Ok(AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-mail-pass-4"),
+        engine_mask: u64::MAX,
+      })
     })
     .await?;
     assert!(!err_resp.ok);

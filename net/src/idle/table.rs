@@ -11,7 +11,6 @@ use hio_conn::{
   IdleSlotObserver as HioIdleSlotObserver, Result as HioResult,
 };
 use hio_slab::SlabKey;
-use hio_sync::AbortToken;
 use ihash::HashMap;
 
 /// Transparent adapter exposing [`IdleSessionSpi`] to [`hio_conn`].
@@ -238,42 +237,5 @@ impl<S: IdleSessionSpi> IdleSlotHandle<S> {
         out.push(meta);
       }
     });
-  }
-
-  /// Creates an empty handle with no socket set, for table-level tests.
-  #[doc(hidden)]
-  #[must_use]
-  pub fn new_test() -> Self
-  where
-    S: 'static,
-  {
-    Self::default()
-  }
-
-  /// Inserts one test slot into the shared table.
-  #[doc(hidden)]
-  pub fn test_insert(&self, id: u64, session: S, abort_token: AbortToken) {
-    let _ = self
-      .inner
-      .test_insert(id, IdleSessionBridge(session), abort_token);
-  }
-
-  /// Removes the parked slot of `pid` from the shared table.
-  #[doc(hidden)]
-  pub fn test_remove_pid(&self, pid: u32) -> bool {
-    let Some(slot_key) = self.live_key_for_pid(pid) else {
-      return false;
-    };
-    self.inner.test_remove(slot_key)
-  }
-
-  /// Reports whether the parked slot of `pid` carries the abort mark.
-  #[doc(hidden)]
-  #[must_use]
-  pub fn test_is_aborted(&self, pid: u32) -> bool {
-    let Some(slot_key) = self.live_key_for_pid(pid) else {
-      return false;
-    };
-    self.inner.test_is_aborted(slot_key)
   }
 }

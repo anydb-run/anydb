@@ -3,6 +3,8 @@
 
 #[path = "common/lease_fixture.rs"]
 mod fixture;
+#[path = "common/noop_sink.rs"]
+mod noop_sink;
 #[path = "support/sim_net.rs"]
 mod sim_net;
 
@@ -25,7 +27,7 @@ use anydb_cluster_consensus::{
 };
 use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot};
 use anydb_spi_type::ShardId;
-use fixture::{NoopTopoSink, loopback, new_mock_runtime, start_single_witness};
+use fixture::{loopback, new_mock_runtime, start_single_witness};
 use hio::{Either, JoinHandle, mock::MockDriver, select, spawn_local, time::sleep};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
@@ -35,6 +37,7 @@ use hio_rpc::{
 };
 use hio_sync::{AbortSource, Notify};
 use memento_hash::NodeId;
+use noop_sink::NoopTopoSink;
 use quepaxa_io::{
   ConfigCmd, ConsensusErr, Envelope, LEADER_PRIORITY, Msg, Proposal, Slot, ValueKey,
 };
@@ -225,7 +228,11 @@ fn barrier_proposal(origin: NodeId, seq: u64) -> Proposal {
   payload.extend_from_slice(&encode_cmd(LeaseCmd::Barrier));
   Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin, seq },
+    key: ValueKey {
+      origin,
+      incarnation: 0,
+      seq,
+    },
     payload,
   }
 }

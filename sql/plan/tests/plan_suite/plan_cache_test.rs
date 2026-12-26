@@ -2,19 +2,13 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
-use anydb_expr::ExprNode;
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType, TableId};
 use anydb_plan::{
-  ParamInfo, PlanCache, PlanId, PlanIr, PlanKey, PlanNode, PlanScope, ScanNode, Slot,
-  normalize_sql, normalize_sql_key,
-  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
-  plan_cache::plan_ir_heap_bytes,
-  shared_plan_cache,
+  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, normalize_sql_key,
+  plan_cache::plan_ir_heap_bytes, shared_plan_cache,
 };
 use anydb_spi_type::EngineId;
-use anydb_sql_dialect::{MariaDbSqlMode, PgDialect};
-
-use crate::support::expr;
+use anydb_sql_dialect::MariaDbSqlMode;
 
 fn key() -> PlanKey {
   PlanKey::new(
@@ -386,52 +380,6 @@ fn shared_key_parameterizes_numeric_value_contexts_and_protects_positions() {
     "select a from t where k = $1 fetch first 5 rows only"
   );
   assert_eq!(fetch.param_text_li, vec!["7"]);
-}
-
-#[test]
-fn splitter_pushes_down_parameterized_limit() {
-  let mut plan = PlanIr::new();
-  plan.param_li.push(ParamInfo {
-    id: 0,
-    name_id: None,
-    sql_type: SqlType::Int8,
-    nullable: false,
-  });
-  let slot_idx = plan.slot_li.len() as u32;
-  plan.slot_li.push(Slot::Param(0));
-  let limit_expr = expr(&mut plan, ExprNode::Param(slot_idx), SqlType::Int8).expect("limit expr");
-  let scan = plan
-    .push_node(PlanNode::Scan(Box::new(ScanNode {
-      table_id: TableId::new(1),
-      schema_sig: 1,
-      col_li: 0..1,
-      key_slot: Some(0),
-      sys_col_li: Vec::new(),
-      filter: None,
-      tier_policy: TierPolicy::HOT_ONLY,
-      order_li: Vec::new(),
-    })))
-    .expect("scan");
-  let limit = plan
-    .push_node(PlanNode::Limit {
-      input: scan,
-      limit: Some(limit_expr),
-      offset: None,
-      ties: None,
-    })
-    .expect("limit");
-  let plan = plan.with_root(limit);
-  let ctx = SplitterCtx {
-    param_value_li: vec![OwnedDatum::Int8(10)],
-    ..SplitterCtx::default()
-  };
-  let pushed = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx)
-    .split(plan.root())
-    .expect("split parameterized limit");
-  assert!(
-    pushed.has_exec(|exec| matches!(exec, ScanPushdown::Limit { limit: 10, .. })),
-    "LIMIT $1 with bound parameter 10 must push down to TiKV"
-  );
 }
 
 #[test]

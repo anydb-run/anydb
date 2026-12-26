@@ -335,7 +335,7 @@ impl<B: KvStore> Catalog<B> {
     self.lease_get(&gc_lease_key(keyspace_id), budget).await
   }
 
-  /// Acquires or takes over one GC lease using the PD TSO physical clock.
+  /// Acquires or takes over one GC lease using the TSO physical clock.
   ///
   /// A live lease owned by another process-unique nonce is never stolen; an
   /// expired lease is taken over with a strictly higher generation.

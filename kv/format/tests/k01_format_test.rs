@@ -54,37 +54,43 @@ fn compression_threshold_and_saving_boundaries() {
   ] {
     let (actual, bytes) = encode_payload(req, &tiny).unwrap();
     assert_eq!(actual, CompressionKind::Raw);
-    assert_eq!(bytes, tiny);
+    assert_eq!(bytes.as_ref(), tiny.as_slice());
   }
 
   let compressible = vec![b'x'; 2048];
   let (lz4_kind, lz4_bytes) = encode_payload(CompressionKind::Lz4Frame, &compressible).unwrap();
   assert_eq!(lz4_kind, CompressionKind::Lz4Frame);
   assert_eq!(
-    decode_payload(lz4_kind, &lz4_bytes, compressible.len(), 4096).unwrap(),
-    compressible
+    decode_payload(lz4_kind, &lz4_bytes, compressible.len(), 4096)
+      .unwrap()
+      .as_ref(),
+    compressible.as_slice()
   );
 
   let (zstd_kind, zstd_bytes) = encode_payload(CompressionKind::Mzstd, &compressible).unwrap();
   assert_eq!(zstd_kind, CompressionKind::Mzstd);
   assert_eq!(
-    decode_payload(zstd_kind, &zstd_bytes, compressible.len(), 4096).unwrap(),
-    compressible
+    decode_payload(zstd_kind, &zstd_bytes, compressible.len(), 4096)
+      .unwrap()
+      .as_ref(),
+    compressible.as_slice()
   );
 
   let small_zstd = vec![b'z'; COMPRESS_MIN_BYTES];
   let (sk, sb) = encode_payload(CompressionKind::Mzstd, &small_zstd).unwrap();
   assert_eq!(sk, CompressionKind::Mzstd);
   assert_eq!(
-    decode_payload(sk, &sb, small_zstd.len(), 1024).unwrap(),
-    small_zstd
+    decode_payload(sk, &sb, small_zstd.len(), 1024)
+      .unwrap()
+      .as_ref(),
+    small_zstd.as_slice()
   );
 
   let noise = pseudo_random(4096);
   for req in [CompressionKind::Lz4Frame, CompressionKind::Mzstd] {
     let (actual, bytes) = encode_payload(req, &noise).unwrap();
     assert_eq!(actual, CompressionKind::Raw);
-    assert_eq!(bytes, noise);
+    assert_eq!(bytes.as_ref(), noise.as_slice());
   }
 
   assert_eq!(
@@ -429,7 +435,6 @@ fn sst_stream_matches_builder_and_manifest_limits() {
   }
   streamed.extend_from_slice(&tail.filter_bytes);
   streamed.extend_from_slice(&tail.index_bytes);
-  streamed.extend_from_slice(&tail.metaindex_bytes);
   streamed.extend_from_slice(&tail.footer_bytes);
 
   let built = b.finish().unwrap();
@@ -470,6 +475,7 @@ fn sst_stream_matches_builder_and_manifest_limits() {
       built.bytes.len() as u64,
       600,
     )],
+    checkpoints: Vec::new(),
   };
   let m_raw = encode_manifest(&m).unwrap();
   assert_eq!(&m_raw[0..4], &MANIFEST_MAGIC);

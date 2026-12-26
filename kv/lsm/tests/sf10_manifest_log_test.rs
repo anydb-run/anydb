@@ -134,6 +134,7 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
     wal_flushed_seq: 0,
     low_watermark_seq: 0,
     sst_li,
+    checkpoints: Vec::new(),
   })
   .unwrap();
   obj
@@ -153,9 +154,7 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   cfg.durability = DurabilityMode::AsyncBatch;
   cfg.manifest_checkpoint_interval = 8;
   let cache1 = HybridCache::new(512 * 1024, disk1, obj.clone());
-  let e1 = LsmEngine::open_paginated(cfg, obj.clone(), cache1)
-    .await
-    .unwrap();
+  let e1 = LsmEngine::open(cfg, obj.clone(), cache1).await.unwrap();
 
   // Virtual SST backing read resolves cleanly without `obj_key: String`.
   assert_eq!(
@@ -201,7 +200,7 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   let mut cfg2 = LsmCfg::new(shard_id, Epoch(2));
   cfg2.manifest_checkpoint_interval = 8;
   let cache2 = HybridCache::new(512 * 1024, disk2, obj.clone());
-  let e2 = LsmEngine::open_paginated(cfg2, obj, cache2).await.unwrap();
+  let e2 = LsmEngine::open(cfg2, obj, cache2).await.unwrap();
 
   let snap_reopen = e2.manifest_snapshot();
   let reopen_ids: BTreeSet<u64> = snap_reopen.sst_li.iter().map(|m| m.sst_id).collect();

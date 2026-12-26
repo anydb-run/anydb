@@ -1,12 +1,11 @@
-//! TiKV-compatible index keys, clustered-index values and handle decoding.
+//! Index keys, clustered-index values and handle decoding.
 //!
 //! Keys are `t{phys_id}_i{index_id}{key columns}{handle?}`. Unique
 //! common-handle values always carry the versioned
 //! `IndexValueForClusteredIndexVersion1` header, even when the handle is short.
 //!
-//! TiKV 9 `IndexScanExecutor` reads a unique integer handle value as a raw
-//! big-endian `i64` and a non-unique integer handle key tail as
-//! `[INT_TAG, encode_i64(v)]`; both forms are reproduced exactly here.
+//! A unique integer handle value is written as a raw big-endian `i64` and a
+//! non-unique integer handle key tail as `[INT_TAG, encode_i64(v)]`.
 //!
 //! Hot key construction writes into a reusable `SmallVec<[u8; 96]>`, so the
 //! intermediate column and handle bytes never allocate.
@@ -95,8 +94,8 @@ impl Handle {
 
   /// Bytes appended to a base-table row key.
   ///
-  /// TiKV row keys use the bare comparable `i64` for an integer handle, so
-  /// this form must not carry the index key tail tag.
+  /// Base-table row keys use the bare comparable `i64` for an integer handle,
+  /// so this form must not carry the index key tail tag.
   pub fn encode_handle(&self) -> Vec<u8> {
     match self {
       Self::Int(value) => encode_i64_arr(*value).to_vec(),
@@ -115,8 +114,8 @@ impl Handle {
 
   /// Writes the non-unique index key tail into a key or value buffer.
   ///
-  /// TiKV 9 `IndexScanExecutor::decode_int_handle_from_key` requires the
-  /// leading `INT_TAG`; a common handle stays in its memcomparable form.
+  /// Decoding an integer handle key tail requires the leading `INT_TAG`; a
+  /// common handle stays in its memcomparable form.
   pub fn write_index_tail<B: TupleBuf>(&self, out: &mut B) {
     match self {
       Self::Int(value) => {
@@ -205,8 +204,8 @@ pub fn decode_index_tail(tail: &[u8], kind: HandleKind) -> Result<Handle> {
 /// Encodes the value of a unique clustered index entry.
 ///
 /// An `IntHandle` stays at its native eight-byte big-endian width; a
-/// `CommonHandle` always gets the versioned header so TiKV never mistakes a
-/// short handle for the legacy `IntHandle` layout.
+/// `CommonHandle` always gets the versioned header so a short handle is never
+/// mistaken for the legacy `IntHandle` layout.
 pub fn encode_unique_value(handle: &Handle) -> Result<Vec<u8>> {
   match handle {
     Handle::Int(value) => Ok(value.to_be_bytes().to_vec()),
@@ -214,7 +213,7 @@ pub fn encode_unique_value(handle: &Handle) -> Result<Vec<u8>> {
   }
 }
 
-/// Decodes a TiKV unique-index value without allocating.
+/// Decodes a unique-index value without allocating.
 pub(crate) fn decode_unique_value_ref(value: &[u8], kind: HandleKind) -> Result<HandleRef<'_>> {
   match kind {
     HandleKind::IntHandle => {
@@ -233,7 +232,7 @@ pub(crate) fn decode_unique_value_ref(value: &[u8], kind: HandleKind) -> Result<
   }
 }
 
-/// Decodes a TiKV unique-index value back into its handle.
+/// Decodes a unique-index value back into its handle.
 ///
 /// [`HandleKind::IntHandle`] expects the bare eight-byte big-endian value and
 /// [`HandleKind::CommonHandle`] expects the versioned clustered header.
@@ -273,7 +272,7 @@ fn common_datum(value: Datum<'_>) -> Option<Result<KeyDatum<'_>>> {
   }))
 }
 
-/// Converts one SQL value into TiKV comparable key form.
+/// Converts one SQL value into comparable key form.
 pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
   if let Some(res) = common_datum(value) {
     return res;
@@ -403,7 +402,7 @@ impl ScalarValue {
   ///
   /// Normalized keys (`float`, `numeric`, `jsonb`, `inet`) and collation-sensitive
   /// text keys stay on the base-table lookup path; integer keys keep their exact
-  /// value in both local index keys and TiKV coprocessor responses.
+  /// value in both local index keys and covered index decode results.
   #[inline]
   pub const fn is_covering_key_type(ty: SqlType) -> bool {
     matches!(
@@ -670,7 +669,7 @@ pub fn validate_layout(phys_table_id: i64, index_id: IndexId) -> Result<()> {
   Ok(())
 }
 
-/// Index identifier as the signed width TiKV stores.
+/// Index identifier as the signed width used in the key layout.
 #[inline]
 pub(crate) fn index_id_of(index_id: IndexId) -> Result<i64> {
   i64::try_from(index_id.get()).map_err(|_| Error::IdOverflow)

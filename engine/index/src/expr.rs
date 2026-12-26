@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
-  expr_codec::{EXPR_MAGIC, EXPR_VERSION, Reader, encode_expr_impl},
+  expr_codec::{decode_expr_impl, encode_expr_impl},
   row::RowView,
 };
 
@@ -333,32 +333,7 @@ fn remap_column(node_li: &mut [ExprNode], col_id_li: &[ColId]) -> Result<Vec<Col
 
 /// Compiles serialized expression bytes into an evaluation plan.
 pub fn compile_expr(raw: &[u8], col_id_li: Vec<ColId>) -> Result<ExprPlan> {
-  let mut r = Reader::new(raw);
-  if r.u16()? != EXPR_MAGIC || r.u8()? != EXPR_VERSION {
-    return Err(Error::BadExprRaw);
-  }
-  let node_n = r.u32()? as usize;
-  // Every node consumes at least one tag byte.
-  if node_n > r.remain() {
-    return Err(Error::BadExprRaw);
-  }
-  let arg_n = r.u32()? as usize;
-  if arg_n > r.remain() / 4 {
-    return Err(Error::BadExprRaw);
-  }
-  let mut node_li = Vec::with_capacity(node_n);
-  let mut param_li = Vec::new();
-  for _ in 0..node_n {
-    node_li.push(r.node(&mut param_li)?);
-  }
-  let mut arg_li = Vec::with_capacity(arg_n);
-  for _ in 0..arg_n {
-    arg_li.push(ExprId(r.u32()?));
-  }
-  let root = ExprId(r.u32()?);
-  if !r.is_empty() {
-    return Err(Error::BadExprRaw);
-  }
+  let (mut node_li, arg_li, root, param_li) = decode_expr_impl(raw)?;
   let slot_col_li = remap_column(&mut node_li, &col_id_li)?;
   let plan = ExprPlan {
     node_li,

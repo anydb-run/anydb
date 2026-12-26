@@ -33,11 +33,7 @@ fn daemon_arg_li() -> Vec<Arg> {
     Arg::new("keyspace-prefix")
       .long("keyspace-prefix")
       .num_args(1)
-      .help("API v2 keyspace prefix shared by every engine"),
-    text_arg(
-      "auto-create-keyspace",
-      "register missing keyspaces on startup (true or false)",
-    ),
+      .help("logical keyspace prefix shared by every engine"),
     text_arg("data-dir", "local storage directory path"),
     text_arg(
       "peer-endpoint-li",
@@ -69,14 +65,6 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
     text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
     text_arg("autoid-ttl-ms", "auto-increment window lifetime"),
-    text_arg(
-      "resource-group-external",
-      "QoS resource group of user traffic",
-    ),
-    text_arg(
-      "resource-group-internal",
-      "QoS resource group of internal maintenance traffic",
-    ),
     text_arg(
       "roles",
       "comma separated active node roles (sql,kv,obj,s3,consensus,worker,cron,compact,dns,mail)",

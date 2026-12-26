@@ -1,9 +1,10 @@
-//! Fixed `#[repr(C)]` binary encoding and decoding for durable 2PC intent and txn records.
+//! Fixed `#[repr(C, packed)]` binary encoding and decoding for durable 2PC intent and txn records.
 
-use core::mem::size_of;
+use core::mem::{size_of, transmute};
 
 use anydb_spi_kv::{KvErr, KvResult, WriteOp};
 use hlc_clock::HlcTs;
+use icode::varint::{decode_var_u64, push_var_u64, varint_len};
 
 use crate::participant::{IntentOp, IntentRecord, TxnDecision, TxnRecord};
 
@@ -21,53 +22,124 @@ const DEC_COMMITTED: u8 = 1;
 const DEC_ABORTED: u8 = 2;
 
 const INTENT_HDR_LEN: usize = 40;
-const TXN_HDR_LEN: usize = 48;
+const TXN_HDR_LEN: usize = 44;
 
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IntentWireHdr {
-  txn_id: u64,
-  start_ms: u64,
-  expire_ms: u64,
-  start_log: u32,
-  pk_len: u32,
-  val_len: u32,
   magic: [u8; 2],
   op_flags: u8,
   txn_source: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TxnWireHdr {
+  start_log: u32,
+  pk_len: u32,
+  val_len: u32,
   txn_id: u64,
   start_ms: u64,
-  commit_ms: u64,
+  expire_ms: u64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct TxnWireHdr {
+  magic: [u8; 2],
+  is_primary: u8,
+  dec_tag: u8,
   start_log: u32,
   commit_log: u32,
   pk_len: u32,
   key_cnt: u32,
-  magic: [u8; 2],
-  is_primary: u8,
-  dec_tag: u8,
-  _reserved: u32,
+  txn_id: u64,
+  start_ms: u64,
+  commit_ms: u64,
 }
 
 const _: () = assert!(size_of::<IntentWireHdr>() == INTENT_HDR_LEN);
 const _: () = assert!(size_of::<TxnWireHdr>() == TXN_HDR_LEN);
 
-#[inline]
-fn read_u32_le(src: &[u8]) -> u32 {
-  let mut buf = [0_u8; 4];
-  buf.copy_from_slice(src);
-  u32::from_le_bytes(buf)
+impl IntentWireHdr {
+  #[inline]
+  fn write_prefix<'a>(&self, buf: &'a mut [u8]) -> KvResult<&'a mut [u8]> {
+    let le = Self {
+      start_log: self.start_log.to_le(),
+      pk_len: self.pk_len.to_le(),
+      val_len: self.val_len.to_le(),
+      txn_id: self.txn_id.to_le(),
+      start_ms: self.start_ms.to_le(),
+      expire_ms: self.expire_ms.to_le(),
+      ..*self
+    };
+    let (head, tail) = buf
+      .split_first_chunk_mut::<INTENT_HDR_LEN>()
+      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc intent header buffer")))?;
+    // SAFETY: `IntentWireHdr` is `#[repr(C, packed)]` of size `INTENT_HDR_LEN` with no padding.
+    *head = unsafe { transmute::<Self, [u8; INTENT_HDR_LEN]>(le) };
+    Ok(tail)
+  }
+
+  #[inline]
+  fn parse_prefix(raw: &[u8]) -> KvResult<(Self, &[u8])> {
+    let (head, tail) = raw
+      .split_first_chunk::<INTENT_HDR_LEN>()
+      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc intent record")))?;
+    // SAFETY: `IntentWireHdr` is `#[repr(C, packed)]` of size `INTENT_HDR_LEN` with all bit patterns valid.
+    let raw_hdr = unsafe { transmute::<[u8; INTENT_HDR_LEN], Self>(*head) };
+    Ok((
+      Self {
+        start_log: u32::from_le(raw_hdr.start_log),
+        pk_len: u32::from_le(raw_hdr.pk_len),
+        val_len: u32::from_le(raw_hdr.val_len),
+        txn_id: u64::from_le(raw_hdr.txn_id),
+        start_ms: u64::from_le(raw_hdr.start_ms),
+        expire_ms: u64::from_le(raw_hdr.expire_ms),
+        ..raw_hdr
+      },
+      tail,
+    ))
+  }
 }
 
-#[inline]
-fn read_u64_le(src: &[u8]) -> u64 {
-  let mut buf = [0_u8; 8];
-  buf.copy_from_slice(src);
-  u64::from_le_bytes(buf)
+impl TxnWireHdr {
+  #[inline]
+  fn write_prefix<'a>(&self, buf: &'a mut [u8]) -> KvResult<&'a mut [u8]> {
+    let le = Self {
+      start_log: self.start_log.to_le(),
+      commit_log: self.commit_log.to_le(),
+      pk_len: self.pk_len.to_le(),
+      key_cnt: self.key_cnt.to_le(),
+      txn_id: self.txn_id.to_le(),
+      start_ms: self.start_ms.to_le(),
+      commit_ms: self.commit_ms.to_le(),
+      ..*self
+    };
+    let (head, tail) = buf
+      .split_first_chunk_mut::<TXN_HDR_LEN>()
+      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn header buffer")))?;
+    // SAFETY: `TxnWireHdr` is `#[repr(C, packed)]` of size `TXN_HDR_LEN` with no padding.
+    *head = unsafe { transmute::<Self, [u8; TXN_HDR_LEN]>(le) };
+    Ok(tail)
+  }
+
+  #[inline]
+  fn parse_prefix(raw: &[u8]) -> KvResult<(Self, &[u8])> {
+    let (head, tail) = raw
+      .split_first_chunk::<TXN_HDR_LEN>()
+      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn record")))?;
+    // SAFETY: `TxnWireHdr` is `#[repr(C, packed)]` of size `TXN_HDR_LEN` with all bit patterns valid.
+    let raw_hdr = unsafe { transmute::<[u8; TXN_HDR_LEN], Self>(*head) };
+    Ok((
+      Self {
+        start_log: u32::from_le(raw_hdr.start_log),
+        commit_log: u32::from_le(raw_hdr.commit_log),
+        pk_len: u32::from_le(raw_hdr.pk_len),
+        key_cnt: u32::from_le(raw_hdr.key_cnt),
+        txn_id: u64::from_le(raw_hdr.txn_id),
+        start_ms: u64::from_le(raw_hdr.start_ms),
+        commit_ms: u64::from_le(raw_hdr.commit_ms),
+        ..raw_hdr
+      },
+      tail,
+    ))
+  }
 }
 
 #[inline]
@@ -75,32 +147,21 @@ fn checked_u32(len: usize, label: &str) -> KvResult<u32> {
   u32::try_from(len).map_err(|_| KvErr::Internal(format!("{label} exceeds u32::MAX").into()))
 }
 
-#[inline]
-fn push_intent_hdr(out: &mut Vec<u8>, hdr: &IntentWireHdr) {
-  out.extend_from_slice(&hdr.txn_id.to_le_bytes());
-  out.extend_from_slice(&hdr.start_ms.to_le_bytes());
-  out.extend_from_slice(&hdr.expire_ms.to_le_bytes());
-  out.extend_from_slice(&hdr.start_log.to_le_bytes());
-  out.extend_from_slice(&hdr.pk_len.to_le_bytes());
-  out.extend_from_slice(&hdr.val_len.to_le_bytes());
-  out.extend_from_slice(&hdr.magic);
-  out.push(hdr.op_flags);
-  out.push(hdr.txn_source);
-}
-
-#[inline]
-fn push_txn_hdr(out: &mut Vec<u8>, hdr: &TxnWireHdr) {
-  out.extend_from_slice(&hdr.txn_id.to_le_bytes());
-  out.extend_from_slice(&hdr.start_ms.to_le_bytes());
-  out.extend_from_slice(&hdr.commit_ms.to_le_bytes());
-  out.extend_from_slice(&hdr.start_log.to_le_bytes());
-  out.extend_from_slice(&hdr.commit_log.to_le_bytes());
-  out.extend_from_slice(&hdr.pk_len.to_le_bytes());
-  out.extend_from_slice(&hdr.key_cnt.to_le_bytes());
-  out.extend_from_slice(&hdr.magic);
-  out.push(hdr.is_primary);
-  out.push(hdr.dec_tag);
-  out.extend_from_slice(&hdr._reserved.to_le_bytes());
+fn encode_intent_bytes(
+  hdr: &IntentWireHdr,
+  primary_key: &[u8],
+  op_val: &[u8],
+) -> KvResult<Vec<u8>> {
+  let total = INTENT_HDR_LEN
+    .checked_add(primary_key.len())
+    .and_then(|n| n.checked_add(op_val.len()))
+    .ok_or_else(|| KvErr::Internal(Box::from("intent record exceeds usize::MAX")))?;
+  let mut out = vec![0_u8; total];
+  let tail = hdr.write_prefix(&mut out)?;
+  let (pk_dst, val_dst) = tail.split_at_mut(primary_key.len());
+  pk_dst.copy_from_slice(primary_key);
+  val_dst.copy_from_slice(op_val);
+  Ok(out)
 }
 
 pub(crate) fn encode_intent_from_write_op(
@@ -116,20 +177,17 @@ pub(crate) fn encode_intent_from_write_op(
   };
   let val_len = checked_u32(op_val.len(), "intent val")?;
   let hdr = IntentWireHdr {
-    txn_id,
-    start_ms: start_ts.physical_ms,
-    expire_ms,
-    start_log: start_ts.logical,
-    pk_len: 0,
-    val_len,
     magic: INTENT_MAGIC,
     op_flags: op_tag | FLAG_PK_IN_TXN,
     txn_source,
+    start_log: start_ts.logical,
+    pk_len: 0,
+    val_len,
+    txn_id,
+    start_ms: start_ts.physical_ms,
+    expire_ms,
   };
-  let mut out = Vec::with_capacity(INTENT_HDR_LEN + op_val.len());
-  push_intent_hdr(&mut out, &hdr);
-  out.extend_from_slice(op_val);
-  Ok(out)
+  encode_intent_bytes(&hdr, &[], op_val)
 }
 
 /// Encodes an [`IntentRecord`] into a deterministic fixed-header layout for WAL/LSM storage.
@@ -142,41 +200,24 @@ pub fn encode_intent_record(rec: &IntentRecord) -> KvResult<Vec<u8>> {
   let pk_len = checked_u32(rec.primary_key.len(), "intent primary_key")?;
   let val_len = checked_u32(op_val.len(), "intent val")?;
   let hdr = IntentWireHdr {
-    txn_id: rec.txn_id,
-    start_ms: rec.start_ts.physical_ms,
-    expire_ms: rec.expire_ms,
-    start_log: rec.start_ts.logical,
-    pk_len,
-    val_len,
     magic: INTENT_MAGIC,
     op_flags: op_tag,
     txn_source: rec.txn_source,
+    start_log: rec.start_ts.logical,
+    pk_len,
+    val_len,
+    txn_id: rec.txn_id,
+    start_ms: rec.start_ts.physical_ms,
+    expire_ms: rec.expire_ms,
   };
-  let mut out = Vec::with_capacity(INTENT_HDR_LEN + rec.primary_key.len() + op_val.len());
-  push_intent_hdr(&mut out, &hdr);
-  out.extend_from_slice(&rec.primary_key);
-  out.extend_from_slice(op_val);
-  Ok(out)
+  encode_intent_bytes(&hdr, &rec.primary_key, op_val)
 }
 
 pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentRecord, bool)> {
-  if raw.len() < INTENT_HDR_LEN {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc intent record")));
-  }
-  if raw[36..38] != INTENT_MAGIC {
+  let (hdr, rest) = IntentWireHdr::parse_prefix(raw)?;
+  if hdr.magic != INTENT_MAGIC {
     return Err(KvErr::Internal(Box::from("corrupt 2pc intent magic")));
   }
-  let hdr = IntentWireHdr {
-    txn_id: read_u64_le(&raw[0..8]),
-    start_ms: read_u64_le(&raw[8..16]),
-    expire_ms: read_u64_le(&raw[16..24]),
-    start_log: read_u32_le(&raw[24..28]),
-    pk_len: read_u32_le(&raw[28..32]),
-    val_len: read_u32_le(&raw[32..36]),
-    magic: INTENT_MAGIC,
-    op_flags: raw[38],
-    txn_source: raw[39],
-  };
   let op_tag = hdr.op_flags & OP_MASK;
   let pk_in_txn = (hdr.op_flags & FLAG_PK_IN_TXN) != 0;
   if (hdr.op_flags & !(OP_MASK | FLAG_PK_IN_TXN)) != 0 || (pk_in_txn && hdr.pk_len != 0) {
@@ -184,16 +225,13 @@ pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentReco
   }
   let pk_len = hdr.pk_len as usize;
   let val_len = hdr.val_len as usize;
-  let expected_len = INTENT_HDR_LEN
-    .checked_add(pk_len)
-    .and_then(|n| n.checked_add(val_len))
+  let expected_tail = pk_len
+    .checked_add(val_len)
     .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc intent length")))?;
-  if raw.len() != expected_len {
+  if rest.len() != expected_tail {
     return Err(KvErr::Internal(Box::from("corrupt 2pc intent record")));
   }
-  let pk_end = INTENT_HDR_LEN + pk_len;
-  let primary_key = raw[INTENT_HDR_LEN..pk_end].to_vec();
-  let val_slice = &raw[pk_end..];
+  let (pk_slice, val_slice) = rest.split_at(pk_len);
   let op = match op_tag {
     OP_LOCK_ONLY if val_slice.is_empty() => IntentOp::LockOnly,
     OP_PUT => IntentOp::Put(val_slice.to_vec()),
@@ -204,7 +242,7 @@ pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentReco
     IntentRecord {
       txn_id: hdr.txn_id,
       start_ts: HlcTs::new(hdr.start_ms, hdr.start_log),
-      primary_key,
+      primary_key: pk_slice.to_vec(),
       op,
       txn_source: hdr.txn_source,
       expire_ms: hdr.expire_ms,
@@ -229,26 +267,31 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
   };
   let pk_len = checked_u32(rec.primary_key.len(), "txn primary_key")?;
   let key_cnt = checked_u32(rec.key_li.len(), "txn key_cnt")?;
-  let keys_bytes: usize = rec.key_li.iter().map(|k| 4 + k.len()).sum();
+  let mut keys_bytes = 0_usize;
+  for k in &rec.key_li {
+    let k_len = checked_u32(k.len(), "txn key entry")?;
+    keys_bytes = keys_bytes.saturating_add(varint_len(u64::from(k_len)) + k.len());
+  }
+  let hdr_plus_pk = TXN_HDR_LEN + rec.primary_key.len();
+  let mut out = Vec::with_capacity(hdr_plus_pk + keys_bytes);
+  out.resize(hdr_plus_pk, 0);
   let hdr = TxnWireHdr {
-    txn_id: rec.txn_id,
-    start_ms: rec.start_ts.physical_ms,
-    commit_ms,
+    magic: TXN_MAGIC,
+    is_primary: u8::from(rec.is_primary),
+    dec_tag,
     start_log: rec.start_ts.logical,
     commit_log,
     pk_len,
     key_cnt,
-    magic: TXN_MAGIC,
-    is_primary: u8::from(rec.is_primary),
-    dec_tag,
-    _reserved: 0,
+    txn_id: rec.txn_id,
+    start_ms: rec.start_ts.physical_ms,
+    commit_ms,
   };
-  let mut out = Vec::with_capacity(TXN_HDR_LEN + rec.primary_key.len() + keys_bytes);
-  push_txn_hdr(&mut out, &hdr);
-  out.extend_from_slice(&rec.primary_key);
+  let pk_dst = hdr.write_prefix(&mut out)?;
+  pk_dst.copy_from_slice(&rec.primary_key);
   for k in &rec.key_li {
     let k_len = checked_u32(k.len(), "txn key entry")?;
-    out.extend_from_slice(&k_len.to_le_bytes());
+    push_var_u64(&mut out, u64::from(k_len));
     out.extend_from_slice(k);
   }
   Ok(out)
@@ -256,25 +299,10 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
 
 /// Decodes a [`TxnRecord`] from fixed-header WAL/LSM storage bytes.
 pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
-  if raw.len() < TXN_HDR_LEN {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc txn record")));
-  }
-  if raw[40..42] != TXN_MAGIC {
+  let (hdr, rest) = TxnWireHdr::parse_prefix(raw)?;
+  if hdr.magic != TXN_MAGIC {
     return Err(KvErr::Internal(Box::from("corrupt 2pc txn magic")));
   }
-  let hdr = TxnWireHdr {
-    txn_id: read_u64_le(&raw[0..8]),
-    start_ms: read_u64_le(&raw[8..16]),
-    commit_ms: read_u64_le(&raw[16..24]),
-    start_log: read_u32_le(&raw[24..28]),
-    commit_log: read_u32_le(&raw[28..32]),
-    pk_len: read_u32_le(&raw[32..36]),
-    key_cnt: read_u32_le(&raw[36..40]),
-    magic: TXN_MAGIC,
-    is_primary: raw[42],
-    dec_tag: raw[43],
-    _reserved: read_u32_le(&raw[44..48]),
-  };
   let is_primary = match hdr.is_primary {
     0 => false,
     1 => true,
@@ -289,27 +317,27 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn decision"))),
   };
   let pk_len = hdr.pk_len as usize;
-  let mut pos = TXN_HDR_LEN
-    .checked_add(pk_len)
-    .filter(|&end| end <= raw.len())
+  let (primary_bytes, mut rem) = rest
+    .split_at_checked(pk_len)
     .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn primary_key length")))?;
-  let primary_key = raw[TXN_HDR_LEN..pos].to_vec();
+  let primary_key = primary_bytes.to_vec();
   let key_cnt = hdr.key_cnt as usize;
   let mut key_li = Vec::with_capacity(key_cnt.min(1024));
   for _ in 0..key_cnt {
-    if pos + 4 > raw.len() {
-      return Err(KvErr::Internal(Box::from("corrupt 2pc txn key len")));
-    }
-    let k_len = read_u32_le(&raw[pos..pos + 4]) as usize;
-    pos += 4;
-    let end = pos
-      .checked_add(k_len)
-      .filter(|&end| end <= raw.len())
+    let (k_len_u64, used) =
+      decode_var_u64(rem).map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn key len")))?;
+    let k_len = u32::try_from(k_len_u64)
+      .ok()
+      .and_then(|v| usize::try_from(v).ok())
+      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn key len")))?;
+    rem = &rem[used..];
+    let (k_bytes, tail) = rem
+      .split_at_checked(k_len)
       .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn key payload")))?;
-    key_li.push(raw[pos..end].to_vec());
-    pos = end;
+    key_li.push(k_bytes.to_vec());
+    rem = tail;
   }
-  if pos != raw.len() {
+  if !rem.is_empty() {
     return Err(KvErr::Internal(Box::from("corrupt 2pc txn trailing bytes")));
   }
   Ok(TxnRecord {

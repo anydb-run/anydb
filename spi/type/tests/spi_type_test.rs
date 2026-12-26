@@ -343,14 +343,11 @@ fn keyspace_id_layout_and_codec_contracts() {
 
   let ks = KeyspaceId::new(0x0012_3456).expect("valid 24-bit id");
   assert_eq!(ks.get(), 0x0012_3456);
-  assert_eq!(ks.api_v2_prefix(), [b'x', 0x12, 0x34, 0x56]);
-  assert_eq!(
-    ks.api_v2_upper_bound().as_slice(),
-    &[b'x', 0x12, 0x34, 0x57]
-  );
+  assert_eq!(ks.prefix_bytes(), [b'x', 0x12, 0x34, 0x56]);
+  assert_eq!(ks.upper_bound().as_slice(), &[b'x', 0x12, 0x34, 0x57]);
 
   let last = KeyspaceId::new(MAX_KEYSPACE_ID).expect("max 24-bit id");
-  assert_eq!(last.api_v2_upper_bound().as_slice(), b"y");
+  assert_eq!(last.upper_bound().as_slice(), b"y");
   assert!(matches!(
     KeyspaceId::new(MAX_KEYSPACE_ID + 1),
     Err(TypeErr::InvalidId(_))

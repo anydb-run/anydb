@@ -7,12 +7,44 @@
 //! compilation latency predictable.
 
 use anydb_base::SqlType;
-
-use crate::opt::splitter::{RuntimeFilterHint, RuntimeFilterKind};
+use xor_filter::FastLocalBloom;
 
 mod greedy;
 
 use greedy::greedy;
+
+/// Origin of a runtime filter hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeFilterKind {
+  /// Static `IN (...)` list.
+  StaticIn,
+  /// Hash-join build keys.
+  HashJoinBuild,
+}
+
+/// A runtime Bloom filter hint handed to the storage layer.
+#[derive(Debug, Clone)]
+pub struct RuntimeFilterHint {
+  /// Hint origin.
+  pub kind: RuntimeFilterKind,
+  /// Canonical key type.
+  pub sql_type: SqlType,
+  /// Whether the SQL predicate admits `NULL`.
+  pub has_null: bool,
+  /// Whether collation is binary and therefore hashable.
+  pub collation_is_binary: bool,
+  /// Estimated build-side cardinality.
+  pub build_row_cnt: u64,
+  /// Built filter; `None` for a metadata-only hash-join hint.
+  pub filter: Option<FastLocalBloom>,
+}
+
+impl RuntimeFilterHint {
+  /// Whether the hint may cross into the scan stage.
+  pub fn is_enabled(&self) -> bool {
+    !self.has_null && self.collation_is_binary && self.filter.is_some()
+  }
+}
 
 /// Physical join algorithm chosen by the enumerator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

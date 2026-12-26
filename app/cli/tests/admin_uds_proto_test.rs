@@ -77,7 +77,7 @@ fn recover_signature_roundtrip_case_whitespace_and_tamper_resistance() {
 
   assert_eq!(
     recover_signing_message(nonce, ts, user, pass),
-    "recover-root:deadbeefcafe00112233445566778899:1735000000000:root:new-strong-password"
+    b"recover-root:deadbeefcafe00112233445566778899:1735000000000:root:new-strong-password"
   );
 
   let sig = sign_recover_request(key, nonce, ts, user, pass).expect("sign");
@@ -156,7 +156,7 @@ fn recover_signature_matches_canonical_message_at_timestamp_bounds() {
     );
     assert!(
       recover_signing_message(nonce, ts, user, pass)
-        .starts_with(&format!("recover-root:{nonce}:{ts}:"))
+        .starts_with(format!("recover-root:{nonce}:{ts}:").as_bytes())
     );
   }
 }

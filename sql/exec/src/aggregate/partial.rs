@@ -1,4 +1,4 @@
-/// Columns carrying one pushed-down partial aggregate state.
+/// Columns carrying one partial aggregate state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartialStateCol {
   /// `COUNT` column.
@@ -7,26 +7,6 @@ pub struct PartialStateCol {
   pub sum: usize,
   /// Running `VARIANCE` column, required by `var_pop`/`var_samp`.
   pub variance: Option<usize>,
-}
-
-/// Column layout of one pushed partial aggregate result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartialAggLayout {
-  /// Wire output types: every `avg` occupies a `(count, sum)` pair before the
-  /// group columns.
-  pub out_ty: Vec<SqlType>,
-  /// Per-aggregate input columns in the original aggregate item order.
-  pub agg_state_li: Vec<PartialStateCol>,
-  /// Positions of the group columns in the wire row.
-  pub group_col_li: Vec<usize>,
-  /// Pushed grouping expressions aligned with `group_col_li`, in wire order.
-  ///
-  /// Populated directly by the DAG compiler so final aggregate lowering never
-  /// has to reconstruct functional-dependency key reduction. Empty for
-  /// synthetic layouts constructed without expression ids.
-  pub group_expr_li: Vec<anydb_expr::ExprId>,
-  /// Whether the upstream partial aggregate emits groups in sorted key order.
-  pub streamed: bool,
 }
 
 /// Partial variance state following the parallel Chan/Welford formulation.

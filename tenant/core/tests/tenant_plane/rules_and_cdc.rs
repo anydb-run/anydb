@@ -98,7 +98,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       outbox_row_key,
       &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id).expect("outbox_key")
     );
-    assert_eq!(env.origin_tenant_id, child.get());
+    assert_eq!(entry.tenant_id, child.get());
     assert_eq!(env.runner_tenant_id, child.get());
     assert_eq!(entry.hop_depth, 1);
     assert_eq!(env.trace_id, 77);
@@ -189,7 +189,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     let sys_entries = outbox_entries(&sys_sink);
     assert_eq!(sys_entries.len(), 1);
     assert_eq!(sys_entries[0].2.runner_tenant_id, TenantId::ROOT.get());
-    assert_eq!(sys_entries[0].2.origin_tenant_id, child.get());
+    assert_eq!(sys_entries[0].1.tenant_id, child.get());
     let loop_rule = plane
       .register_rule(&RuleArgs {
         caller: &session(child, 1, EngineId::SYS, CapMask::ALL),

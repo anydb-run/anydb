@@ -1,0 +1,19 @@
+# 3-node symmetric storage + quepaxa witness consensus cluster defaults.
+# Per-node --node-id, --admin-listen, --peer-listen, and --pg-plain-listen
+# are supplied via docker-compose.yml command flags.
+# Witness ports correspond to ANYDB{1,2,3}_PEER_PORT + 2 in docker/.env.
+
+worker_core_cnt: 2
+keyspace_prefix: anydb
+data_dir: /var/lib/anydb
+
+consensus:
+  seed_li:
+    - 127.0.0.1:19200
+    - 127.0.0.1:29200
+    - 127.0.0.1:39200
+  witness_li:
+    - 1@127.0.0.1:19202
+    - 2@127.0.0.1:29202
+    - 3@127.0.0.1:39202
+  shard_count: 16

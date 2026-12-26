@@ -218,9 +218,23 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     .await
     .expect("put d1");
     assert!(dir.join("obj-core-0").exists() && dir.join("obj-core-0-d1").exists());
+    let payload = icode::encode(&vec![[0xA1_u8; 16], [0xB2_u8; 16]]);
+    let mut tampered = Vec::with_capacity(8 + payload.len() + 4);
+    tampered.extend_from_slice(b"PECL");
+    tampered.extend_from_slice(&[1, 1, 1, 0]);
+    tampered.extend_from_slice(&payload);
+    let mut crc = !0_u32;
+    for &byte in &tampered {
+      crc ^= u32::from(byte);
+      for _ in 0..8 {
+        let mask = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+      }
+    }
+    tampered.extend_from_slice(&(!crc).to_le_bytes());
     c0.put(
       &ObjKey::parse("sys/node/pool_layout").expect("lk"),
-      br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#,
+      &tampered,
       PutCond::overwrite(),
     )
     .await

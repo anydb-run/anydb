@@ -7,11 +7,10 @@ use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey as SpiBlockKey, BlockKind as SpiBlockKind, BlockLoader,
   CacheErr, CacheHint as SpiCacheHint, CacheResult, CacheStat,
 };
-use anydb_spi_obj::ObjStore;
 use hio_buf::AlignedBuf;
 use hio_cache::{
   AdmissionPicker, BlockKey as HioBlockKey, BlockKind as HioBlockKind, CacheBytes,
-  CacheHint as HioCacheHint, DiskCacheErr, HybridLoadErr,
+  CacheHint as HioCacheHint, DiskCacheErr, HybridLoadErr, PutOutcome,
 };
 use hio_trait::FsExtDriver;
 
@@ -43,6 +42,9 @@ const _: () = {
   assert!(HioBlockKind::Index as u8 == SpiBlockKind::Index as u8);
   assert!(HioBlockKind::Filter as u8 == SpiBlockKind::Filter as u8);
   assert!(HioBlockKind::Meta as u8 == SpiBlockKind::Meta as u8);
+  assert!(HioCacheHint::LowBypass as u8 == SpiCacheHint::LowBypass as u8);
+  assert!(HioCacheHint::Normal as u8 == SpiCacheHint::Normal as u8);
+  assert!(HioCacheHint::MetaHigh as u8 == SpiCacheHint::MetaHigh as u8);
 };
 
 #[inline]
@@ -103,7 +105,7 @@ fn from_load_err(err: HybridLoadErr) -> CacheErr {
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache<O, D, A> {
+impl<O, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache<O, D, A> {
   type Block = HybridBlock;
 
   async fn get(&self, key: SpiBlockKey) -> CacheResult<Option<Self::Block>> {
@@ -145,24 +147,15 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache
     hint: SpiCacheHint,
   ) -> CacheResult<AdmitDecision> {
     key.validate_payload_len(data.len())?;
-    let hio_key = to_hio_key(key);
-    let hio_hint = to_hio_hint(hint);
-
-    if hint == SpiCacheHint::LowBypass {
-      self.inner.record_admit_reject();
-      return Ok(AdmitDecision::Reject);
-    }
-    if !self.inner.admit_for_put(hio_key, data.len(), hio_hint) {
-      self.inner.record_admit_reject();
-      return Ok(AdmitDecision::Reject);
-    }
-    if let Some(retry_ms) = self.inner.try_throttle_for_put(data.len()) {
-      return Ok(AdmitDecision::Throttled { retry_ms });
-    }
-
     let bytes = CacheBytes::Aligned(Rc::new(data));
-    self.inner.replace_admitted_bytes(hio_key, bytes, hio_hint);
-    Ok(AdmitDecision::Admit)
+    match self
+      .inner
+      .put_bytes(to_hio_key(key), bytes, to_hio_hint(hint))
+    {
+      PutOutcome::Admit => Ok(AdmitDecision::Admit),
+      PutOutcome::Reject => Ok(AdmitDecision::Reject),
+      PutOutcome::Throttled { retry_ms } => Ok(AdmitDecision::Throttled { retry_ms }),
+    }
   }
 
   fn invalidate(&self, key: SpiBlockKey) -> CacheResult<bool> {

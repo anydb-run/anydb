@@ -1,5 +1,6 @@
 //! Streaming bidirectional k-way heap scan over bounded MemTable cursors and SST block prefetchers.
 
+mod coalesce;
 mod sst;
 
 use core::{cell::OnceCell, cmp::Ordering, future::Future, pin::pin};
@@ -25,6 +26,9 @@ type DecodedEntry = (Vec<u8>, Option<Vec<u8>>);
 
 const DEFAULT_PREFETCH_BLOCKS: usize = 2;
 const MAX_PREFETCH_BLOCKS: usize = 4;
+const MEM_STREAM_PAGE_CAP: usize = 512;
+/// Range-scan `limit` threshold above which SST data blocks bypass `S3Fifo` admission.
+pub const LOW_BYPASS_SCAN_LIMIT: usize = 64;
 
 /// Streaming scan controls for bounded prefetch and cache admission hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,20 +63,29 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     reverse: bool,
     limit: usize,
   ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
+    let data_cache_hint = if limit > LOW_BYPASS_SCAN_LIMIT {
+      CacheHint::LowBypass
+    } else {
+      CacheHint::Normal
+    };
+    let (rows, _) = self
       .scan_inner(
         start,
         end,
-        None,
-        None,
-        ScanOpts {
-          reverse,
-          limit,
-          prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
-          data_cache_hint: CacheHint::Normal,
+        ScanPlanCfg {
+          prefix_hint: None,
+          point_prefix: None,
+          opts: ScanOpts {
+            reverse,
+            limit,
+            prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
+            data_cache_hint,
+          },
+          coalesce: limit > 1,
         },
       )
-      .await
+      .await?;
+    Ok(rows)
   }
 
   /// Bounded forward or reverse scan using explicit prefetch window and cache admission hint.
@@ -82,7 +95,63 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     end: &[u8],
     opts: ScanOpts,
   ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.scan_inner(start, end, None, None, opts).await
+    let (rows, _) = self
+      .scan_inner(
+        start,
+        end,
+        ScanPlanCfg {
+          prefix_hint: None,
+          point_prefix: None,
+          opts,
+          coalesce: false,
+        },
+      )
+      .await?;
+    Ok(rows)
+  }
+
+  /// Bounded forward or reverse scan with explicit options and coalesced uncached data-block reads.
+  pub async fn scan_coalesced(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    opts: ScanOpts,
+  ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let coalesce = opts.limit > 1 && opts.prefetch_blocks > 0;
+    let (rows, _) = self
+      .scan_inner(
+        start,
+        end,
+        ScanPlanCfg {
+          prefix_hint: None,
+          point_prefix: None,
+          opts,
+          coalesce,
+        },
+      )
+      .await?;
+    Ok(rows)
+  }
+
+  /// Executes a scan and also returns the peak MemTable preload entry count (for tombstone-bound tests).
+  pub async fn scan_with_preload_peak(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    opts: ScanOpts,
+  ) -> LsmResult<(Vec<(Vec<u8>, Vec<u8>)>, usize)> {
+    self
+      .scan_inner(
+        start,
+        end,
+        ScanPlanCfg {
+          prefix_hint: None,
+          point_prefix: None,
+          opts,
+          coalesce: false,
+        },
+      )
+      .await
   }
 
   /// Bounded forward or reverse prefix scan using explicit `prefix_end` upper bounds.
@@ -97,16 +166,49 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     } else {
       Some(prefix)
     };
+    let data_cache_hint = if limit > LOW_BYPASS_SCAN_LIMIT {
+      CacheHint::LowBypass
+    } else {
+      CacheHint::Normal
+    };
     let opts = ScanOpts {
       reverse,
       limit,
       prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
-      data_cache_hint: CacheHint::Normal,
+      data_cache_hint,
     };
-    match prefix_end(prefix) {
-      Some(end) => self.scan_inner(prefix, &end, prefix_hint, None, opts).await,
-      None => self.scan_inner(prefix, &[], prefix_hint, None, opts).await,
-    }
+    let coalesce = limit > 1;
+    let (rows, _) = match prefix_end(prefix) {
+      Some(end) => {
+        self
+          .scan_inner(
+            prefix,
+            &end,
+            ScanPlanCfg {
+              prefix_hint,
+              point_prefix: None,
+              opts,
+              coalesce,
+            },
+          )
+          .await?
+      }
+      None => {
+        self
+          .scan_inner(
+            prefix,
+            &[],
+            ScanPlanCfg {
+              prefix_hint,
+              point_prefix: None,
+              opts,
+              coalesce,
+            },
+          )
+          .await?
+      }
+    };
+    Ok(rows)
   }
 
   /// Point-filtered forward lookup returning the first live `(key, val)` in `[seek_start, range_end)`.
@@ -130,37 +232,102 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       && domain == FilterKeyDomain::UserKeyPrefix
       && (seek_start.is_empty() || domain.split_key(seek_start) == prefix))
       .then(|| (prefix, hash64(prefix)));
-    let rows = self
-      .scan_inner(seek_start, range_end, None, point_prefix, opts)
+    let (rows, _) = self
+      .scan_inner(
+        seek_start,
+        range_end,
+        ScanPlanCfg {
+          prefix_hint: None,
+          point_prefix,
+          opts,
+          coalesce: false,
+        },
+      )
       .await?;
     Ok(rows.into_iter().next())
+  }
+
+  fn refill_mem_page(&self, entries: &mut Vec<DecodedEntry>, cursor: &mut MemCursorState) {
+    entries.clear();
+    let Some(resume) = cursor.next_cursor.take() else {
+      cursor.exhausted = true;
+      return;
+    };
+    let remaining_live = cursor.live_limit.saturating_sub(cursor.live_emitted);
+    if remaining_live == 0 {
+      cursor.exhausted = true;
+      return;
+    }
+    let st = self.inner.state.borrow();
+    let mut tables: Vec<&MemTable> = Vec::with_capacity(1 + st.imm_li.len());
+    tables.push(&st.active);
+    for imm in st.imm_li.iter().rev() {
+      tables.push(&imm.table);
+    }
+    let (page_start, page_end) = if cursor.reverse {
+      (cursor.start.as_slice(), resume.as_slice())
+    } else {
+      (resume.as_slice(), cursor.end.as_slice())
+    };
+    let page = collect_mem_stream_page(
+      &tables,
+      page_start,
+      page_end,
+      MemPageCfg {
+        reverse: cursor.reverse,
+        limit: remaining_live,
+        entry_cap: MEM_STREAM_PAGE_CAP,
+        keep_tombstones: cursor.keep_tombstones,
+      },
+    );
+    *entries = page.entries;
+    cursor.next_cursor = page.next_cursor;
+    cursor.exhausted = cursor.next_cursor.is_none();
+    cursor.peak_preload = cursor.peak_preload.max(entries.len());
   }
 
   async fn scan_inner(
     &self,
     start: &[u8],
     end: &[u8],
-    prefix_hint: Option<&[u8]>,
-    point_prefix: Option<(&[u8], u64)>,
-    opts: ScanOpts,
-  ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    cfg: ScanPlanCfg<'_>,
+  ) -> LsmResult<(Vec<(Vec<u8>, Vec<u8>)>, usize)> {
+    let ScanPlanCfg {
+      prefix_hint,
+      point_prefix,
+      opts,
+      coalesce,
+    } = cfg;
     if !end.is_empty() && start > end {
       return Err(LsmErr::InvalidRange);
     }
     if opts.limit == 0 || (!end.is_empty() && start == end) {
-      return Ok(Vec::new());
+      return Ok((Vec::new(), 0));
     }
 
-    let (mem_entries, mem_cutoff, level_view) = {
+    let level_view = Rc::clone(&self.inner.state.borrow().level_view);
+    let mut candidates = Vec::new();
+    level_view.collect_scan_candidates(start, end, None, &mut candidates);
+    let keep_tombstones = !candidates.is_empty();
+    let (mut mem_entries, mem_cutoff, mem_next_cursor) = {
       let st = self.inner.state.borrow();
       let mut tables: Vec<&MemTable> = Vec::with_capacity(1 + st.imm_li.len());
       tables.push(&st.active);
       for imm in st.imm_li.iter().rev() {
         tables.push(&imm.table);
       }
-      let (entries, cutoff) =
-        collect_mem_stream_prefix(&tables, start, end, opts.reverse, opts.limit);
-      (entries, cutoff, Rc::clone(&st.level_view))
+      let page = collect_mem_stream_page(
+        &tables,
+        start,
+        end,
+        MemPageCfg {
+          reverse: opts.reverse,
+          limit: opts.limit,
+          entry_cap: MEM_STREAM_PAGE_CAP,
+          keep_tombstones,
+        },
+      );
+      (page.entries, page.cutoff, page.next_cursor)
     };
 
     let (eff_start, eff_end, skip_eq_cutoff) = match (&mem_cutoff, opts.reverse) {
@@ -180,7 +347,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::new();
     let mut heap: BinaryHeap<StreamHeapItem> = BinaryHeap::new();
-    let mut candidates = Vec::new();
 
     if let Some((first_k, _)) = mem_entries.first() {
       heap.push(StreamHeapItem {
@@ -191,13 +357,17 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       });
     }
 
-    if !sst_disabled {
+    if sst_disabled {
+      candidates.clear();
+    } else if !candidates.is_empty() {
       let cut_opt = if skip_eq_cutoff && opts.reverse {
         mem_cutoff.as_deref()
       } else {
         None
       };
-      level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
+      if mem_cutoff.is_some() {
+        level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
+      }
       for (rank_idx, &meta) in candidates.iter().enumerate() {
         let init_key = if opts.reverse {
           if eff_end.is_empty() {
@@ -219,6 +389,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
             prefix_hint,
             point_prefix,
             opts,
+            coalesce,
           },
         ));
         heap.push(StreamHeapItem {
@@ -232,38 +403,72 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let obj_keys: Vec<OnceCell<ObjKey>> = (0..candidates.len()).map(|_| OnceCell::new()).collect();
     let make_fetch = |stream_idx: usize, handle: BlockHandle, hint: CacheHint| {
-      let obj_key = obj_keys[stream_idx]
-        .get()
-        .expect("opened SST stream must initialize obj_key");
+      let key_res = obj_keys
+        .get(stream_idx)
+        .and_then(OnceCell::get)
+        .ok_or_else(|| LsmErr::Obj(Box::from("missing initialized SST obj_key")));
       let sst_id = candidates[stream_idx].sst_id;
-      self.fetch_block_with_hint(
-        obj_key,
-        BlockReq {
-          sst_id,
-          off: handle.off,
-          len: handle.len,
-          kind: BlockKind::Data,
-        },
-        hint,
-      )
+      async move {
+        let obj_key = key_res?;
+        self
+          .fetch_block_with_hint(
+            obj_key,
+            BlockReq {
+              sst_id,
+              off: handle.off,
+              len: handle.len,
+              kind: BlockKind::Data,
+            },
+            hint,
+          )
+          .await
+      }
     };
+    let initial_peak = mem_entries.len();
     let mut merge = ScanMergeState {
+      engine: self,
       obj_keys: &obj_keys,
       sst_streams: &mut sst_streams,
-      mem_entries: &mem_entries,
+      mem_entries: &mut mem_entries,
       mem_pos: 0,
+      mem_cursor: MemCursorState {
+        start: start.to_vec(),
+        end: end.to_vec(),
+        reverse: opts.reverse,
+        live_limit: opts.limit,
+        live_emitted: 0,
+        keep_tombstones,
+        exhausted: mem_next_cursor.is_none(),
+        next_cursor: mem_next_cursor,
+        peak_preload: initial_peak,
+      },
       heap: &mut heap,
       opts,
     };
-    scan_drive_window(&mut merge, make_fetch).await
+    let rows = scan_drive_window(&mut merge, make_fetch).await?;
+    Ok((rows, merge.mem_cursor.peak_preload))
   }
 }
 
+struct MemCursorState {
+  start: Vec<u8>,
+  end: Vec<u8>,
+  reverse: bool,
+  live_limit: usize,
+  live_emitted: usize,
+  keep_tombstones: bool,
+  next_cursor: Option<Vec<u8>>,
+  exhausted: bool,
+  peak_preload: usize,
+}
+
 struct ScanMergeState<'m, 'a, O: ObjStore, D, C: BlockCache> {
+  engine: &'a LsmEngine<O, D, C>,
   obj_keys: &'m [OnceCell<ObjKey>],
   sst_streams: &'m mut [SstStream<'a, O, D, C>],
-  mem_entries: &'m [DecodedEntry],
+  mem_entries: &'m mut Vec<DecodedEntry>,
   mem_pos: usize,
+  mem_cursor: MemCursorState,
   heap: &'m mut BinaryHeap<StreamHeapItem>,
   opts: ScanOpts,
 }
@@ -299,13 +504,23 @@ where
   );
 
   let mut out = Vec::with_capacity(merge.opts.limit.min(256));
-  let mut last_emitted: Option<Vec<u8>> = None;
+  let mut last_emitted: Vec<u8> = Vec::new();
+  let mut has_last_emitted = false;
 
   while let Some(top) = merge.heap.pop() {
     if top.src_idx == 0 {
       let key = top.key;
-      let val_opt = &merge.mem_entries[merge.mem_pos].1;
+      let val_opt = merge.mem_entries[merge.mem_pos].1.take();
       merge.mem_pos += 1;
+      if val_opt.is_some() {
+        merge.mem_cursor.live_emitted = merge.mem_cursor.live_emitted.saturating_add(1);
+      }
+      if merge.mem_pos >= merge.mem_entries.len() && !merge.mem_cursor.exhausted {
+        merge
+          .engine
+          .refill_mem_page(merge.mem_entries, &mut merge.mem_cursor);
+        merge.mem_pos = 0;
+      }
       if let Some((next_k, _)) = merge.mem_entries.get(merge.mem_pos) {
         merge.heap.push(StreamHeapItem {
           key: next_k.clone(),
@@ -314,12 +529,14 @@ where
           reverse: merge.opts.reverse,
         });
       }
-      if last_emitted.as_deref() == Some(key.as_slice()) {
+      if has_last_emitted && last_emitted.as_slice() == key.as_slice() {
         continue;
       }
-      last_emitted = Some(key.clone());
+      last_emitted.clear();
+      last_emitted.extend_from_slice(&key);
+      has_last_emitted = true;
       if let Some(val) = val_opt {
-        out.push((key, val.clone()));
+        out.push((key, val));
         if out.len() >= merge.opts.limit {
           break;
         }
@@ -335,10 +552,12 @@ where
         {
           merge.heap.push(next_item);
         }
-        if last_emitted.as_deref() == Some(key.as_slice()) {
+        if has_last_emitted && last_emitted.as_slice() == key.as_slice() {
           continue;
         }
-        last_emitted = Some(key.clone());
+        last_emitted.clear();
+        last_emitted.extend_from_slice(&key);
+        has_last_emitted = true;
         if let Some(v) = val {
           out.push((key, v));
           if out.len() >= merge.opts.limit {
@@ -360,7 +579,25 @@ where
   Ok(out)
 }
 
-type MemStreamEntries = (Vec<(Vec<u8>, Option<Vec<u8>>)>, Option<Vec<u8>>);
+struct ScanPlanCfg<'a> {
+  prefix_hint: Option<&'a [u8]>,
+  point_prefix: Option<(&'a [u8], u64)>,
+  opts: ScanOpts,
+  coalesce: bool,
+}
+
+struct MemPageCfg {
+  reverse: bool,
+  limit: usize,
+  entry_cap: usize,
+  keep_tombstones: bool,
+}
+
+struct MemPageOut {
+  entries: Vec<DecodedEntry>,
+  cutoff: Option<Vec<u8>>,
+  next_cursor: Option<Vec<u8>>,
+}
 
 #[derive(Eq, PartialEq)]
 struct MemHeapItem<'a> {
@@ -388,13 +625,18 @@ impl PartialOrd for MemHeapItem<'_> {
   }
 }
 
-fn collect_mem_stream_prefix(
+fn collect_mem_stream_page(
   tables: &[&MemTable],
   start: &[u8],
   end: &[u8],
-  reverse: bool,
-  limit: usize,
-) -> MemStreamEntries {
+  cfg: MemPageCfg,
+) -> MemPageOut {
+  let MemPageCfg {
+    reverse,
+    limit,
+    entry_cap,
+    keep_tombstones,
+  } = cfg;
   let mut iters: Vec<MemRangeIter<'_>> = Vec::with_capacity(tables.len());
   let mut heap: BinaryHeap<MemHeapItem<'_>> = BinaryHeap::new();
 
@@ -417,6 +659,7 @@ fn collect_mem_stream_prefix(
   let mut last_key: Option<&[u8]> = None;
   let mut live_cnt = 0_usize;
   let mut cutoff = None;
+  let mut next_cursor = None;
 
   while let Some(top) = heap.pop() {
     if let Some((nk, nv)) = iters[top.iter_idx].next() {
@@ -439,12 +682,30 @@ fn collect_mem_stream_prefix(
         cutoff = Some(top.key.to_vec());
         break;
       }
-    } else {
+    } else if keep_tombstones {
       out.push((top.key.to_vec(), None));
+    }
+    if out.len() >= entry_cap && !heap.is_empty() {
+      next_cursor = if reverse {
+        (!top.key.is_empty() && top.key > start).then(|| top.key.to_vec())
+      } else {
+        let mut next = top.key.to_vec();
+        next.push(0);
+        if !end.is_empty() && next.as_slice() >= end {
+          None
+        } else {
+          Some(next)
+        }
+      };
+      break;
     }
   }
 
-  (out, cutoff)
+  MemPageOut {
+    entries: out,
+    cutoff,
+    next_cursor,
+  }
 }
 
 #[derive(Eq, PartialEq)]

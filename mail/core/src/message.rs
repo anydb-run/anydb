@@ -19,6 +19,7 @@ use crate::{
     QUOTA_SCOPE_DOMAIN, placement_for_size,
   },
   model_folder::{BLOB_KIND_MAILBOX, FOLDER_INBOX, FOLDER_SENT, MSG_FLAG_SEEN, MailFolderRecord},
+  model_infra::MailAllocCategory,
   model_sync::MailSyncStateRecord,
   platform::{MailPlane, RelTxnRawWriter},
   quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
@@ -174,7 +175,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::QuotaExceeded.into());
     }
 
-    let message_id = self.alloc_id("mail_message_id").await?;
+    let message_id = self.alloc_id(MailAllocCategory::Message).await?;
     let _publish_guard = ActivePublishGuard::enter(&self.active_publish_set, message_id);
     self
       .put_reclaim_entry(&MailObjReclaimEntry {
@@ -428,7 +429,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::QuotaExceeded.into());
     }
 
-    let message_id = self.alloc_id("mail_message_id").await?;
+    let message_id = self.alloc_id(MailAllocCategory::Message).await?;
     let _publish_guard = ActivePublishGuard::enter(&self.active_publish_set, message_id);
     self
       .put_reclaim_entry(&MailObjReclaimEntry {

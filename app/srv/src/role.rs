@@ -2,13 +2,13 @@
 
 use core::fmt;
 use std::{
+  collections::BTreeMap,
   fs,
   net::SocketAddr,
   path::{Path, PathBuf},
 };
 
 use anydb_spi_type::EngineId;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
   config::DaemonCfg,
@@ -19,6 +19,20 @@ use crate::{
 pub const DEFAULT_NVME_IO_BUDGET_COST: u64 = 4096;
 /// Default worker compaction/GC poll interval in milliseconds.
 pub const DEFAULT_COMPACT_POLL_MS: u64 = 1000;
+/// Default worker compaction lease heartbeat cadence in milliseconds.
+pub const DEFAULT_COMPACT_HEARTBEAT_MS: u64 = 2000;
+/// Default worker compaction lease timeout in milliseconds.
+pub const DEFAULT_COMPACT_LEASE_TIMEOUT_MS: u64 = 10_000;
+/// Default orphan SST safe-GC grace window in milliseconds.
+pub const DEFAULT_COMPACT_GC_GRACE_MS: u64 = 60_000;
+/// Default maximum concurrent compaction jobs per worker loop.
+pub const DEFAULT_COMPACT_MAX_JOB_CNT: usize = 4;
+/// Default bottommost LSM level targeted by compaction worker loops.
+pub const DEFAULT_COMPACT_BOTTOMMOST_LEVEL: u8 = 6;
+/// Default standalone cron scheduler tick interval in milliseconds.
+pub const DEFAULT_CRON_TICK_MS: u64 = 1000;
+/// Default standalone cron concurrent execution ceiling.
+pub const DEFAULT_CRON_MAX_CONCURRENT: usize = 16;
 
 /// Logical node capability/service role selectable via `.nt` or CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,7 +205,7 @@ impl CompiledRoleMask {
 /// Preloaded immutable raw-device path probe cache populated on the boot thread.
 #[derive(Debug, Clone, Default)]
 pub struct RawDevCache {
-  entry_li: HashMap<PathBuf, bool>,
+  entry_li: BTreeMap<PathBuf, bool>,
 }
 
 impl RawDevCache {
@@ -201,7 +215,7 @@ impl RawDevCache {
     if nvme_li.is_empty() {
       return Self::default();
     }
-    let mut entry_li = HashMap::with_capacity(nvme_li.len().min(RAW_DEV_CACHE_CAP));
+    let mut entry_li = BTreeMap::new();
     for nvme in nvme_li {
       if nvme.path.starts_with("/dev/") || entry_li.contains_key(&nvme.path) {
         continue;
@@ -390,7 +404,7 @@ pub fn validate_node_roles(
     if !compiled.supports_engine(engine) {
       return Err(Error::Invalid(format!(
         "registered module `{}` is not compiled into this binary",
-        engine.as_str().unwrap_or("custom")
+        engine.as_str().map_or("custom", |name| name)
       )));
     }
   }
@@ -587,5 +601,133 @@ pub fn validate_node_roles(
     )));
   }
 
+  validate_dir_services(cfg)?;
   Ok(roles)
+}
+
+/// Validates `cfg.dir_services` and related polling intervals, rejecting unimplemented fields
+/// instead of silently ignoring them (`SY1_42`).
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when an unsupported `dir_services` option is set or when timing
+/// or concurrency bounds are invalid.
+pub fn validate_dir_services(cfg: &DaemonCfg) -> Result<()> {
+  let svc = &cfg.dir_services;
+  if !svc.pool_li.is_empty() {
+    return Err(Error::Invalid(String::from(
+      "obj.nt pool_li is not yet supported by node_obj storage pools",
+    )));
+  }
+  if svc.worker.is_some() {
+    return Err(Error::Invalid(String::from(
+      "worker.nt max_workers, mem_limit_mb, and timeout_ms are not yet supported by the embedded workerd runtime",
+    )));
+  }
+  if svc.election_timeout_ms.is_some() {
+    return Err(Error::Invalid(String::from(
+      "consensus.election_timeout_ms is not supported by leaderless witness consensus",
+    )));
+  }
+  if svc.lease_ttl_ms == Some(0) {
+    return Err(Error::Invalid(String::from(
+      "consensus.lease_ttl_ms must be greater than zero",
+    )));
+  }
+  if svc.heartbeat_ms == Some(0) {
+    return Err(Error::Invalid(String::from(
+      "consensus.heartbeat_ms must be greater than zero",
+    )));
+  }
+  if let Some(ref s3) = svc.s3 {
+    if s3.tls_listen.is_some() {
+      return Err(Error::Invalid(String::from(
+        "s3.nt tls_listen is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if s3.tls != svc.node_tls {
+      return Err(Error::Invalid(String::from(
+        "s3.nt tls override is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if s3.region.is_some() {
+      return Err(Error::Invalid(String::from(
+        "s3.nt region is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if s3.inline_max_byte.is_some() {
+      return Err(Error::Invalid(String::from(
+        "s3.nt inline_max_byte is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if s3.pack_volume_byte.is_some() {
+      return Err(Error::Invalid(String::from(
+        "s3.nt pack_volume_byte is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if !s3.storage_class_li.is_empty() {
+      return Err(Error::Invalid(String::from(
+        "s3.nt storage_class_li is not yet supported by the embedded S3 gateway",
+      )));
+    }
+    if s3.virtual_host_domain_li.len() > 1 {
+      return Err(Error::Invalid(String::from(
+        "s3.nt supports at most one virtual_host_domain_li entry",
+      )));
+    }
+    if s3
+      .virtual_host_domain_li
+      .iter()
+      .any(|domain| domain.trim().is_empty())
+    {
+      return Err(Error::Invalid(String::from(
+        "s3.nt virtual_host_domain_li entries must not be empty",
+      )));
+    }
+  }
+  if let Some(ref compact) = svc.compact {
+    if compact
+      .work_dir
+      .as_ref()
+      .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+    {
+      return Err(Error::Invalid(String::from(
+        "compact.nt work_dir must not be empty",
+      )));
+    }
+    if compact.poll_ms == 0
+      || compact.heartbeat_ms == 0
+      || compact.gc_grace_ms == 0
+      || compact.max_job_cnt == 0
+      || compact.bottommost_level == 0
+    {
+      return Err(Error::Invalid(String::from(
+        "compact.nt poll_ms, heartbeat_ms, gc_grace_ms, max_job_cnt, and bottommost_level must be > 0",
+      )));
+    }
+    if compact.lease_timeout_ms <= compact.heartbeat_ms {
+      return Err(Error::Invalid(String::from(
+        "compact.nt lease_timeout_ms must exceed heartbeat_ms",
+      )));
+    }
+    if cfg.node.compact_poll_ms != DEFAULT_COMPACT_POLL_MS
+      && cfg.node.compact_poll_ms != compact.poll_ms
+    {
+      return Err(Error::Invalid(String::from(
+        "compact.nt poll_ms conflicts with node.compact_poll_ms",
+      )));
+    }
+  } else if cfg.node.compact_poll_ms == 0 {
+    return Err(Error::Invalid(String::from(
+      "compact_poll_ms must be greater than zero",
+    )));
+  }
+  if let Some(ref cron) = svc.cron
+    && (cron.tick_ms == 0 || cron.max_concurrent == 0)
+  {
+    return Err(Error::Invalid(String::from(
+      "cron.nt tick_ms and max_concurrent must be > 0",
+    )));
+  }
+  Ok(())
 }

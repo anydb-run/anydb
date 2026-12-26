@@ -15,12 +15,12 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinStore, KvGinStore, SCAN_PAGE},
 };
-use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::WriteCond;
 use anydb_store::SqlTxn;
 use eliasfano::EliasFano;
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 use roaring::RoaringBitmap;
 

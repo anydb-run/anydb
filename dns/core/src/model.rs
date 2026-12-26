@@ -91,8 +91,36 @@ pub struct RecordRecord {
 /// Static schema constant for `dns_record` (id 17).
 pub const DNS_RECORD_SCHEMA: TableSchema = RecordRecord::SCHEMA;
 
+/// Closed category discriminants for monotonic DNS ID allocation (`dns_alloc`, id 248).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DnsAllocCategory {
+  /// Authoritative zone identifier (`dns_zone_id`).
+  Zone = 1,
+  /// DNS resource record identifier (`dns_record_id`).
+  Record = 2,
+}
+
+impl DnsAllocCategory {
+  /// Returns the single-byte persisted primary-key discriminant.
+  #[inline]
+  pub const fn code(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a persisted single-byte discriminant.
+  #[inline]
+  pub const fn from_code(raw: u8) -> Option<Self> {
+    match raw {
+      1 => Some(Self::Zone),
+      2 => Some(Self::Record),
+      _ => None,
+    }
+  }
+}
+
 /// `dns_alloc` static table row (id 248).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, RelTable)]
 #[rel_table(
   id = 248,
   name = "dns_alloc",
@@ -101,8 +129,8 @@ pub const DNS_RECORD_SCHEMA: TableSchema = RecordRecord::SCHEMA;
   write_policy = "read_only"
 )]
 pub struct DnsAllocRow {
-  /// Allocator category name.
-  pub category: String,
+  /// Single-byte allocator category discriminant ([`DnsAllocCategory`]).
+  pub category: u8,
   /// Next sequence identifier.
   pub next_id: u64,
 }

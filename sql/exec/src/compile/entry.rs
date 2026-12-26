@@ -23,7 +23,7 @@ pub(crate) struct SpillCfg {
   /// Spill threshold; zero falls back to the executor `work_mem`.
   pub work_mem: usize,
   /// Shared scan runtime counter sink.
-  pub scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  pub scan_stat: Option<Rc<RefCell<ScanStat>>>,
 }
 
 /// Session state shared by a compiler and every subplan it rebuilds.
@@ -57,9 +57,6 @@ pub struct LeafBuildCtx<'a, B: KvStore> {
   /// Correlated subqueries to re-evaluate per locked row.
   pub dml_correlated: Option<DmlCorrelatedSubquery<B>>,
 }
-
-/// Pre-aggregated inner scan and its wire partial-aggregate layout.
-pub type ExistsPartialAggLeaf<B> = (Box<PhysExec<B>>, PartialAggLayout);
 
 /// Raw parts of one base-table scan eligible for batched primary-key probing.
 pub struct PkScanPart<B: KvStore> {
@@ -129,30 +126,6 @@ pub trait LeafBuilder<B: KvStore> {
   /// evaluates residual predicates eagerly keeps the latest plan so newly
   /// appended expression nodes remain addressable.
   fn sync_plan(&mut self, _plan: &Rc<PlanIr>) {}
-
-  /// Returns the partial aggregate layout when the TiKV leaf for `scan_id`
-  /// already aggregated its input.
-  ///
-  /// The compiler consumes this to lower the local `Aggregate` above the scan
-  /// as a merge of partial states instead of a raw aggregate over partial rows.
-  fn partial_agg_layout(&self, _scan_id: PlanId) -> Option<PartialAggLayout> {
-    None
-  }
-
-  /// Builds a pre-aggregated base-table scan for a decorrelated `EXISTS` subquery.
-  ///
-  /// `plan` carries only inner-local filter predicates on `scan_id`. Returning
-  /// `Some((exec, layout))` replaces the raw inner scan with `GROUP BY` keys
-  /// (for residual-free `EXISTS`) or `GROUP BY` keys plus `MIN`/`MAX` of the
-  /// `<>`-compared column (for single-column `inner_col <> outer_col`).
-  fn build_exists_partial_agg_leaf(
-    &mut self,
-    _plan: &PlanRef<'_>,
-    _scan_id: PlanId,
-    _spec: &ExistsPartialAggSpec,
-  ) -> Result<Option<ExistsPartialAggLeaf<B>>> {
-    Ok(None)
-  }
 }
 
 impl<F, B: KvStore> LeafBuilder<B> for F
@@ -245,7 +218,7 @@ where
   /// Spill threshold; zero falls back to the executor `work_mem`.
   spill_work_mem: usize,
   /// Shared scan runtime counter sink.
-  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanStat>>>,
   /// Session sequence state shared across statements and subplans.
   sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
   /// Leaf executors pre-built during compile-time property checks (such as

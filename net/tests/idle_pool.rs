@@ -3,9 +3,14 @@
 use core::mem::size_of;
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
-use anydb_net::{IdleConnPool, IdleParkReq, IdleSlotHandle, IdleTake, NetConn, NetListener};
+use anydb_net::{IdleConnPool, IdleParkReq, IdleTake, NetConn, NetListener};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
-use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
+use hio::{
+  current_net_core,
+  net::AsyncReadable,
+  slab::{PAGE_SLOT_CNT, PagedGenSlab},
+  tcp::TcpStream,
+};
 use hio_buf::{WriteRentExt, page_byte};
 use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
 use hio_exec::{sleep, timeout};
@@ -67,22 +72,13 @@ fn million_parked_slots_anchor_the_page_table() {
   // One million parked slots are held in the paged table without a second
   // per-connection heap object; the fixed metadata ceiling bounds the payload.
   const CNT: usize = 1_000_000;
-  let handle: IdleSlotHandle<MockSession> = IdleSlotHandle::new_test();
-  let abort = AbortSource::new();
-  let token = abort.token();
-  for idx in 0..CNT {
-    handle.test_insert(
-      idx as u64 + 1,
-      MockSession {
-        idle_timeout_ms: 0,
-        overlay: None,
-        rehydrated: None,
-      },
-      token.clone(),
-    );
+  let mut slab: PagedGenSlab<[u8; IDLE_SLOT_META_BYTE]> = PagedGenSlab::new();
+  for _ in 0..CNT {
+    let _ = slab.insert([0_u8; IDLE_SLOT_META_BYTE]);
   }
-  assert_eq!(handle.live_cnt(), CNT);
-  assert_eq!(handle.page_cnt(), CNT.div_ceil(64));
+  assert_eq!(slab.len(), CNT);
+  assert_eq!(PAGE_SLOT_CNT, 64);
+  assert_eq!(slab.page_cnt(), CNT.div_ceil(PAGE_SLOT_CNT));
   const {
     assert!(
       IDLE_SLOT_META_BYTE.saturating_mul(1_000_000) <= 112_000_000,
@@ -377,14 +373,13 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
 
     let c2 = listener.accept_plain().await.map_err(io::Error::other)?;
     let t2 = c2.into_idle_transport().map_err(io::Error::other)?;
-    let abort2 = AbortSource::new();
     idle_pool
       .park(
         2,
         IdleParkReq {
           io: t2.io,
           tls: t2.tls,
-          abort: abort2.token(),
+          abort: AbortSource::new().token(),
           session: MockSession::with_overlay(0, b"abt".to_vec()),
           idle_timeout_ms: 0,
           deep_delay_ms: 0,
@@ -394,7 +389,12 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
       )
       .map_err(io::Error::other)?;
 
-    abort2.abort();
+    assert_eq!(
+      idle_pool
+        .slot_handle()
+        .abort_where(|slot| slot.idle_timeout_ms == 0),
+      1
+    );
     sleep(Duration::from_millis(60)).await;
     let sweep = idle_pool.sweep();
     assert!(sweep.first_err.is_none());

@@ -22,12 +22,12 @@ pub fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
   }
 }
 
-/// Whether a primary-key column uses TiKV's native signed-integer handle.
+/// Whether a primary-key column uses a signed-integer handle.
 pub(crate) fn is_int_handle_ty(ty: SqlType) -> bool {
   anydb_catalog::is_int_handle_type(ty)
 }
 
-/// Converts one value into the signed integer a native `IntHandle` carries.
+/// Converts one value into the signed integer an `IntHandle` carries.
 fn pk_signed(val: &OwnedDatum) -> Option<i64> {
   match val {
     OwnedDatum::Bool(v) => Some(i64::from(u8::from(*v))),
@@ -175,7 +175,7 @@ fn coerce_pk_datum(val: &OwnedDatum, col_ty: SqlType) -> Option<Datum<'_>> {
 ///
 /// Every executor funnels primary keys through this helper so an inserted or
 /// copied row is always addressable by point lookups and lookup joins. A
-/// signed-integer column keeps TiKV's native `IntHandle`; every other column
+/// signed-integer column keeps an `IntHandle`; every other column
 /// uses its memcomparable encoding, so unsigned values above `i64::MAX` keep
 /// their order instead of sharing the signed handle space.
 pub fn pk_handle_of_value(value: &OwnedDatum, col_ty: SqlType) -> Result<Handle> {
@@ -211,7 +211,7 @@ pub fn encode_pk_col_bytes(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKey
 ///
 /// The caller supplies the key columns, so a data-modification statement that
 /// carries its own `pk_col_li` never depends on the catalog constraint list.
-/// A single component keeps TiKV's native `IntHandle` for signed integers;
+/// A single component keeps an `IntHandle` for signed integers;
 /// every multi-column key and every non-signed component is memcomparable.
 /// Empty column lists, missing or dropped columns, NULL components and
 /// unsupported types are errors rather than a missing handle.
@@ -245,7 +245,9 @@ pub fn encode_pk_handle_for_col_li(
 fn pk_col_type(meta: &TableMeta, col_id: ColId) -> Result<SqlType> {
   match meta.column(col_id) {
     Some(column) if !column.dropped => Ok(column.pg_type),
-    _ => Err(Error::Invalid("primary key column is missing from the table")),
+    _ => Err(Error::Invalid(
+      "primary key column is missing from the table",
+    )),
   }
 }
 
@@ -284,9 +286,7 @@ pub fn encode_pk_handle_row(
   let mut val_li = Vec::with_capacity(pk_li.len());
   for &cid in pk_li {
     let Some((_, value)) = row.iter().find(|(id, _)| *id == cid) else {
-      return Err(Error::Invalid(
-        "primary key column is missing from the row",
-      ));
+      return Err(Error::Invalid("primary key column is missing from the row"));
     };
     val_li.push(value);
   }
@@ -298,8 +298,8 @@ pub fn encode_pk_handle_row(
 ///
 /// The caller supplies values aligned with the leading columns of
 /// `pk_col_li(meta)`. A full tuple is encoded by [`encode_pk_handle_ordered`]
-/// instead, because a single signed-integer primary key uses the native
-/// `IntHandle` representation rather than the memcomparable encoding.
+/// instead, because a single signed-integer primary key uses the `IntHandle`
+/// representation rather than the memcomparable encoding.
 pub(crate) fn encode_pk_prefix_ordered(
   meta: &TableMeta,
   val_li: &[&OwnedDatum],

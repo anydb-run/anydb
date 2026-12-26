@@ -176,8 +176,6 @@ fn shared_node_nt_fields_from_anydbd_parse_cleanly_while_unknowns_fail() {
 node_id: 7
 peer_listen: 127.0.0.1:19200
 worker_core_cnt: 4
-keyspace_prefix: prod
-auto_create_keyspace: true
 tls_mode: allow
 kv_enabled: true
 consensus_enabled: true
@@ -197,12 +195,19 @@ consensus:
   assert_eq!(cfg.node_id, "7");
   assert_eq!(cfg.seed_li[0].to_string(), "127.0.0.1:19201");
 
-  let secret_node = format!("{shared_node}root_password: leaked\n");
-  assert!(matches!(
-    parse_conf_pair(Path::new("/etc/anydb"), &secret_node, valid_compact_nt()),
-    Err(ConfigErr::Parse {
-      file: "node.nt",
-      ..
-    })
-  ));
+  for extra in [
+    "root_password: leaked\n",
+    "keyspace_prefix: prod\n",
+    "auto_create_keyspace: true\n",
+    "storage:\n  enable_rc_check_ts: false\n",
+  ] {
+    let invalid_node = format!("{shared_node}{extra}");
+    assert!(matches!(
+      parse_conf_pair(Path::new("/etc/anydb"), &invalid_node, valid_compact_nt()),
+      Err(ConfigErr::Parse {
+        file: "node.nt",
+        ..
+      })
+    ));
+  }
 }

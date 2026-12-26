@@ -82,12 +82,12 @@ async fn state_entry(kv: &ScopedMemKvStore, spec: &KvHnsw) -> Result<Option<u64>
   let Some(raw) = kv.get(&spec.state_key()?, None, None).await? else {
     return Ok(None);
   };
-  let flags = raw.get(1).copied().unwrap_or(0);
+  let flags = raw.first().copied().unwrap_or(0);
   if (flags & 0x01) == 0 {
     return Ok(None);
   }
   let bytes: [u8; 8] = raw
-    .get(6..14)
+    .get(5..13)
     .and_then(|slice| slice.try_into().ok())
     .ok_or(Error::CorruptEntry("state row entry width"))?;
   Ok(Some(u64::from_le_bytes(bytes)))
@@ -95,7 +95,7 @@ async fn state_entry(kv: &ScopedMemKvStore, spec: &KvHnsw) -> Result<Option<u64>
 
 /// Writes one state row that names `entry` at level zero.
 fn state_row(entry: u64) -> Vec<u8> {
-  let mut state = vec![4_u8, 1_u8];
+  let mut state = vec![1_u8];
   state.extend_from_slice(&0_u32.to_le_bytes());
   state.extend_from_slice(&entry.to_le_bytes());
   state.extend_from_slice(&0_u64.to_le_bytes());

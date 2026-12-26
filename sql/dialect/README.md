@@ -14,7 +14,7 @@ A zero-cost, compile-time SQL dialect strategy trait foundation for PostgreSQL, 
 - Identifier case sensitivity and quoting rules: `PgDialect` (unquoted identifiers fold to lowercase), `MariaDbDialect` (preserves case / case-sensitivity policy), `OracleDialect` (unquoted identifiers fold to uppercase).
 - Null value and concatenation semantics: distinguishes Oracle's `'' == NULL` behavior, `CONCAT('a', NULL)`, and default null ordering (`NULLS FIRST` / `NULLS LAST`).
 - Namespace and DDL transaction behavior: distinguishes three-level (`Db.Schema.Table`), two-level (`Db.Table`), and user-as-schema (`User.Table`) models, as well as DDL transaction rollback vs. implicit commit policies.
-- TiKV pushdown safety guard and error code mapping: validates operator pushdown semantic consistency per dialect and maps internal `anydb_base::Error` to native error codes for each protocol.
+- Error code mapping and reserved keywords: `map_error` maps the engine-neutral `anydb_base::Error` into each dialect's wire diagnostic (`DialectDiag`), and `is_reserved_keyword` decides which bare identifiers must be quoted. Division-by-zero and numeric overflow policies, literal escaping, and aggregate result types are also carried by the trait.
 
 ## Session Variables
 

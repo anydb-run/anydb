@@ -1,6 +1,9 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
-use core::str::from_utf8;
+use core::{
+  mem::{size_of, take},
+  str::from_utf8,
+};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass,
@@ -10,15 +13,29 @@ use anydb_spi_type::Epoch;
 /// Compact 1-byte header: bit flags for present slots (no redundant WREP shell or outer CRC).
 const SLOT_HEADER_LEN: usize = 1;
 /// Fixed encoded byte length of one [`StateEntry`].
-const ENTRY_LEN: usize = 55;
+const ENTRY_LEN: usize = 53;
 /// Maximum stack buffer size needed to encode any [`SlotState`].
 pub(crate) const MAX_SLOT_BYTES: usize = SLOT_HEADER_LEN + ENTRY_LEN * 2;
 
 const FLAG_COMMITTED: u8 = 1 << 0;
 const FLAG_PREPARED: u8 = 1 << 1;
+const FLAG_KIND_TOMBSTONE: u8 = 1 << 5;
 
 const META_PREFIX: &str = "m/";
-const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+// Order-preserving ASCII-sorted URL-safe 64-symbol alphabet (`'-' < '0'..='9' < 'A'..='Z' < '_' < 'a'..='z'`).
+const B64_ORD: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+
+const _: () = {
+  let mut idx = 0_usize;
+  while idx < B64_ORD.len() {
+    let ch = B64_ORD[idx];
+    assert!(ch != b'/' && ch != b'\\' && ch != b'.' && ch != 0);
+    if idx > 0 {
+      assert!(B64_ORD[idx - 1] < ch);
+    }
+    idx += 1;
+  }
+};
 
 /// Totally ordered unique version stamp assigned to each logical write or delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -35,22 +52,92 @@ pub struct WriteVer {
 
 /// Entry state stored inside a quorum slot record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub(crate) enum RecordKind {
-  Live = 1,
-  Tombstone = 2,
+  Live,
+  Tombstone,
 }
 
-impl RecordKind {
-  fn from_tag(tag: u8) -> ObjResult<Self> {
-    match tag {
-      1 => Ok(Self::Live),
-      2 => Ok(Self::Tombstone),
-      other => Err(ObjErr::Protocol(
-        format!("unknown wal_rep record kind tag {other}").into(),
-      )),
+#[repr(C, packed)]
+struct StateEntryWire {
+  epoch: [u8; 8],
+  seq: [u8; 8],
+  writer_id: [u8; 8],
+  attempt_seq: [u8; 8],
+  size_byte: [u8; 8],
+  etag: [u8; 8],
+  checksum_val: [u8; 4],
+  packed_flags: u8,
+}
+
+const _: () = assert!(size_of::<StateEntryWire>() == ENTRY_LEN && ENTRY_LEN <= 53);
+
+impl StateEntryWire {
+  fn from_entry(entry: StateEntry) -> Self {
+    Self {
+      epoch: entry.ver.epoch.0.to_le_bytes(),
+      seq: entry.ver.seq.to_le_bytes(),
+      writer_id: entry.ver.writer_id.to_le_bytes(),
+      attempt_seq: entry.ver.attempt_seq.to_le_bytes(),
+      size_byte: entry.size_byte.to_le_bytes(),
+      etag: entry.etag.to_le_bytes(),
+      checksum_val: entry.checksum.value.to_le_bytes(),
+      packed_flags: entry.pack_flags(),
     }
   }
+
+  fn write_to(&self, mut dst: &mut [u8]) {
+    put_chunk(&mut dst, self.epoch);
+    put_chunk(&mut dst, self.seq);
+    put_chunk(&mut dst, self.writer_id);
+    put_chunk(&mut dst, self.attempt_seq);
+    put_chunk(&mut dst, self.size_byte);
+    put_chunk(&mut dst, self.etag);
+    put_chunk(&mut dst, self.checksum_val);
+    put_chunk(&mut dst, [self.packed_flags]);
+  }
+}
+
+#[inline]
+fn put_chunk<const N: usize>(dst: &mut &mut [u8], val: [u8; N]) {
+  if let Some((head, tail)) = take(dst).split_first_chunk_mut::<N>() {
+    *head = val;
+    *dst = tail;
+  }
+}
+
+#[inline]
+fn len_u32(len: usize) -> u32 {
+  u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn take_u64_le(src: &mut &[u8]) -> ObjResult<u64> {
+  let (head, tail) = src.split_first_chunk::<8>().ok_or(ObjErr::Corrupt {
+    expected: 8,
+    actual: len_u32(src.len()),
+  })?;
+  *src = tail;
+  Ok(u64::from_le_bytes(*head))
+}
+
+#[inline]
+fn take_u32_le(src: &mut &[u8]) -> ObjResult<u32> {
+  let (head, tail) = src.split_first_chunk::<4>().ok_or(ObjErr::Corrupt {
+    expected: 4,
+    actual: len_u32(src.len()),
+  })?;
+  *src = tail;
+  Ok(u32::from_le_bytes(*head))
+}
+
+#[inline]
+fn take_u8(src: &mut &[u8]) -> ObjResult<u8> {
+  let (head, tail) = src.split_first().ok_or(ObjErr::Corrupt {
+    expected: 1,
+    actual: 0,
+  })?;
+  *src = tail;
+  Ok(*head)
 }
 
 /// Committed or prepared version descriptor persisted in `m/{key}`.
@@ -81,50 +168,35 @@ impl StateEntry {
     }
   }
 
-  fn encode_into(self, dst: &mut [u8]) {
-    dst[0..8].copy_from_slice(&self.ver.epoch.0.to_le_bytes());
-    dst[8..16].copy_from_slice(&self.ver.seq.to_le_bytes());
-    dst[16..24].copy_from_slice(&self.ver.writer_id.to_le_bytes());
-    dst[24..32].copy_from_slice(&self.ver.attempt_seq.to_le_bytes());
-    dst[32] = self.kind as u8;
-    dst[33] = self.checksum.alg.tag();
-    dst[34..38].copy_from_slice(&self.checksum.value.to_le_bytes());
-    dst[38..46].copy_from_slice(&self.size_byte.to_le_bytes());
-    dst[46..54].copy_from_slice(&self.etag.to_le_bytes());
-    dst[54] = (self.codec.tag() & 0x03)
+  #[inline]
+  fn pack_flags(self) -> u8 {
+    (self.codec.tag() & 0x03)
       | ((self.stream_class.tag() & 0x03) << 2)
-      | (u8::from(self.high_entropy_hint) << 4);
+      | (u8::from(self.high_entropy_hint) << 4)
+      | (u8::from(self.kind == RecordKind::Tombstone) << 5)
+      | ((self.checksum.alg.tag() & 0x03) << 6)
+  }
+
+  fn encode_into(self, dst: &mut [u8]) {
+    StateEntryWire::from_entry(self).write_to(dst);
   }
 
   fn decode(bytes: &[u8]) -> ObjResult<Self> {
     if bytes.len() != ENTRY_LEN {
       return Err(ObjErr::Corrupt {
         expected: ENTRY_LEN as u32,
-        actual: bytes.len() as u32,
+        actual: len_u32(bytes.len()),
       });
     }
-    let epoch = Epoch(u64::from_le_bytes([
-      bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]));
-    let seq = u64::from_le_bytes([
-      bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    let writer_id = u64::from_le_bytes([
-      bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-    ]);
-    let attempt_seq = u64::from_le_bytes([
-      bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-    ]);
-    let kind = RecordKind::from_tag(bytes[32])?;
-    let alg = ChecksumAlg::from_tag(bytes[33])?;
-    let checksum_val = u32::from_le_bytes([bytes[34], bytes[35], bytes[36], bytes[37]]);
-    let size_byte = u64::from_le_bytes([
-      bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45],
-    ]);
-    let etag = u64::from_le_bytes([
-      bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53],
-    ]);
-    let flags = bytes[54];
+    let mut cur = bytes;
+    let epoch = Epoch(take_u64_le(&mut cur)?);
+    let seq = take_u64_le(&mut cur)?;
+    let writer_id = take_u64_le(&mut cur)?;
+    let attempt_seq = take_u64_le(&mut cur)?;
+    let size_byte = take_u64_le(&mut cur)?;
+    let etag = take_u64_le(&mut cur)?;
+    let checksum_val = take_u32_le(&mut cur)?;
+    let flags = take_u8(&mut cur)?;
     let codec = CodecKind::from_tag(flags & 0x03).ok_or(ObjErr::Corrupt {
       expected: 0,
       actual: u32::from(flags),
@@ -134,6 +206,12 @@ impl StateEntry {
       actual: u32::from(flags),
     })?;
     let high_entropy_hint = (flags & 0x10) != 0;
+    let kind = if (flags & FLAG_KIND_TOMBSTONE) != 0 {
+      RecordKind::Tombstone
+    } else {
+      RecordKind::Live
+    };
+    let alg = ChecksumAlg::from_tag((flags >> 6) & 0x03)?;
     Ok(Self {
       ver: WriteVer {
         epoch,
@@ -278,54 +356,66 @@ pub(crate) fn strip_meta_key(raw: &str) -> Option<&str> {
   raw.strip_prefix(META_PREFIX)
 }
 
+// Prefix-free order-preserving big-endian varint encoding (`0..=u64::MAX` -> 1..=9 bytes).
 #[inline]
-fn min_le_len(v: u64) -> usize {
-  (64_u32.saturating_sub(v.leading_zeros()) as usize).div_ceil(8)
+fn push_ord_u64(v: u64, dst: &mut [u8; 36], pos: &mut usize) {
+  if v <= 240 {
+    dst[*pos] = v as u8;
+    *pos += 1;
+  } else if v <= 2288 {
+    let d = v - 241;
+    dst[*pos] = 241 + (d >> 8) as u8;
+    dst[*pos + 1] = (d & 0xFF) as u8;
+    *pos += 2;
+  } else if v <= 67_824 {
+    let d = v - 2289;
+    dst[*pos] = 249;
+    dst[*pos + 1] = (d >> 8) as u8;
+    dst[*pos + 2] = (d & 0xFF) as u8;
+    *pos += 3;
+  } else {
+    let len = (64_usize.saturating_sub(v.leading_zeros() as usize)).div_ceil(8);
+    dst[*pos] = 247 + len as u8;
+    let be = v.to_be_bytes();
+    dst[*pos + 1..*pos + 1 + len].copy_from_slice(&be[8 - len..]);
+    *pos += 1 + len;
+  }
 }
 
-fn encode_compact_ver(ver: WriteVer) -> ([u8; 46], usize) {
-  let vals = [ver.epoch.0, ver.seq, ver.writer_id, ver.attempt_seq];
-  let w0 = min_le_len(vals[0]);
-  let w1 = min_le_len(vals[1]);
-  let w2 = min_le_len(vals[2]);
-  let w3 = min_le_len(vals[3]);
+fn encode_compact_ver(ver: WriteVer) -> ([u8; 48], usize) {
+  let mut raw = [0_u8; 36];
+  let mut pos = 0_usize;
+  push_ord_u64(ver.epoch.0, &mut raw, &mut pos);
+  push_ord_u64(ver.seq, &mut raw, &mut pos);
+  push_ord_u64(ver.writer_id, &mut raw, &mut pos);
+  push_ord_u64(ver.attempt_seq, &mut raw, &mut pos);
 
-  let mut raw = [0_u8; 34];
-  raw[0] = (w0 as u8) | ((w1 as u8) << 4);
-  raw[1] = (w2 as u8) | ((w3 as u8) << 4);
-  let mut pos = 2_usize;
-  for (val, w) in vals.into_iter().zip([w0, w1, w2, w3]) {
-    let le = val.to_le_bytes();
-    raw[pos..pos + w].copy_from_slice(&le[..w]);
-    pos += w;
-  }
-
-  let mut out = [0_u8; 46];
+  let mut out = [0_u8; 48];
   let mut oi = 0_usize;
   let mut ri = 0_usize;
   while ri + 3 <= pos {
     let b0 = raw[ri];
     let b1 = raw[ri + 1];
     let b2 = raw[ri + 2];
-    out[oi] = B64_URL[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_URL[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-    out[oi + 2] = B64_URL[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))];
-    out[oi + 3] = B64_URL[usize::from(b2 & 0x3F)];
+    out[oi] = B64_ORD[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_ORD[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+    out[oi + 2] = B64_ORD[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))];
+    out[oi + 3] = B64_ORD[usize::from(b2 & 0x3F)];
     ri += 3;
     oi += 4;
   }
   let rem = pos - ri;
   if rem == 1 {
     let b0 = raw[ri];
-    out[oi] = B64_URL[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_URL[usize::from((b0 & 0x03) << 4)];
+    out[oi] = B64_ORD[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_ORD[usize::from((b0 & 0x03) << 4)];
     oi += 2;
   } else if rem == 2 {
     let b0 = raw[ri];
     let b1 = raw[ri + 1];
-    out[oi] = B64_URL[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_URL[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-    out[oi + 2] = B64_URL[usize::from((b1 & 0x0F) << 2)];
+    out[oi] = B64_ORD[usize::from(b0 >> 2)];
+    out[oi + 1] = B64_ORD[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+    out[oi + 2] = B64_ORD[usize::from((b1 & 0x0F) << 2)];
     oi += 3;
   }
   (out, oi)

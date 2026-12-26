@@ -331,6 +331,7 @@ where
       handle_li.push(spawn_generic_cron_loop(
         &engine.backend,
         engine.node_id_wire(),
+        cfg.dir_services.cron.as_ref(),
         &stop,
       )?);
     }
@@ -342,6 +343,7 @@ where
       handle_li.push(spawn_generic_cron_loop(
         &engine.backend,
         engine.node_id_wire(),
+        cfg.dir_services.cron.as_ref(),
         &stop,
       )?);
     }

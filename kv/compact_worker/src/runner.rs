@@ -18,12 +18,16 @@ use hio::{
   time::{sleep, try_now_ms},
 };
 use hio_sync::Notify;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use sd_reload::DrainGate;
 
 use crate::{
-  gc::{ScopeGcTracker, sweep_discovered_scopes},
-  runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_wall_ms},
+  gc::{ScopeGcTracker, next_list_cursor, sweep_discovered_scopes},
+  manifest_gc::{ManifestGcTracker, sweep_periodic_meta_gc_scopes},
+  runner_exec::{
+    CAS_RETRY_LIMIT, JobExecOpts, ObjRef, WorkerRetryingObj, backoff_cas_sleep, execute_one_job,
+    now_wall_ms,
+  },
 };
 
 const PROBE_PREFIX: &str = "compactions/";
@@ -154,16 +158,16 @@ pub struct LoopCfg {
   pub bottommost_level: u8,
 }
 
-struct ScopeTrack {
-  epoch: Epoch,
+struct ScopeTrack<O> {
+  store: CompactionsStore<WorkerRetryingObj<O>>,
   backoff_ms: u64,
   next_retry_ms: u64,
 }
 
-impl Default for ScopeTrack {
-  fn default() -> Self {
+impl<O: ObjStore + Clone> ScopeTrack<O> {
+  fn new(obj: &O, scope: &str) -> Self {
     Self {
-      epoch: Epoch(1),
+      store: CompactionsStore::new(WorkerRetryingObj::new(obj.clone()), scope).with_epoch(Epoch(1)),
       backoff_ms: 0,
       next_retry_ms: 0,
     }
@@ -174,9 +178,8 @@ type JobErrEntry = (Box<str>, JobId, CompactErr);
 type JobErrQueue = Rc<RefCell<Vec<JobErrEntry>>>;
 
 struct ExecTask<O> {
-  obj: O,
+  store: CompactionsStore<WorkerRetryingObj<O>>,
   scope: Box<str>,
-  compactor_epoch: Epoch,
   job: CompactionJob,
   ext: Option<JobExtMeta>,
   worker_id: Box<str>,
@@ -201,10 +204,11 @@ async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
 
 /// Discovers active compaction scopes from `compactions/<scope>/head.acmp` keys.
 pub async fn discover_scope_li<O: ObjStore>(obj: &O) -> CompactResult<Vec<String>> {
+  let retry_obj = WorkerRetryingObj::new(ObjRef(obj));
   let mut scope_set = BTreeSet::new();
   let mut cursor: Option<ListCursor> = None;
   loop {
-    let page = obj
+    let page = retry_obj
       .list_page(&ListPageReq {
         prefix: Box::from(PROBE_PREFIX),
         start_after: cursor.clone(),
@@ -214,19 +218,16 @@ pub async fn discover_scope_li<O: ObjStore>(obj: &O) -> CompactResult<Vec<String
       .map_err(map_obj_err)?;
     for meta in &page.item_li {
       if let Some(rest) = meta.key.as_str().strip_prefix(PROBE_PREFIX)
-        && let Some((scope, _)) = rest.split_once('/')
+        && let Some(scope) = rest.strip_suffix("/head.acmp")
         && !scope.is_empty()
       {
         scope_set.insert(scope.to_string());
       }
     }
-    if !page.truncated {
-      break;
+    match next_list_cursor(page.truncated, page.next_cursor, PROBE_PREFIX)? {
+      Some(next) => cursor = Some(next),
+      None => break,
     }
-    let Some(next) = page.next_cursor else {
-      break;
-    };
-    cursor = Some(next);
   }
   Ok(scope_set.into_iter().collect())
 }
@@ -235,8 +236,6 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
   if task.released.get() {
     return;
   }
-  let store =
-    CompactionsStore::new(task.obj.clone(), task.scope.as_ref()).with_epoch(task.compactor_epoch);
   let opts = JobExecOpts {
     bottommost_level: task.bottommost_level,
     heartbeat_ms: task.heartbeat_ms,
@@ -246,7 +245,7 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
     retry_cas: true,
     ext: task.ext,
   };
-  if let Err(err) = execute_one_job(&store, &task.job, &task.worker_id, &opts).await {
+  if let Err(err) = execute_one_job(&task.store, &task.job, &task.worker_id, &opts).await {
     task
       .err_scope_li
       .borrow_mut()
@@ -274,7 +273,7 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
   }
   let mut released_cnt = 0_usize;
   for scope in all_scope_li {
-    let mut store = CompactionsStore::new(obj.clone(), scope.as_str());
+    let mut store = CompactionsStore::new(WorkerRetryingObj::new(obj.clone()), scope.as_str());
     if let Err(err) = store.sync_epoch().await {
       if first_err.is_none() {
         first_err = Some(err);
@@ -288,7 +287,7 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
           break;
         }
         Err(CompactErr::CasConflict) if attempt + 1 < CAS_RETRY_LIMIT => {
-          sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
+          backoff_cas_sleep(attempt).await;
         }
         Err(CompactErr::StaleEpoch { expected, actual })
           if attempt + 1 < CAS_RETRY_LIMIT && expected > actual =>
@@ -371,13 +370,7 @@ async fn reclaim_and_claim_once<O: ObjStore>(
   }
 }
 
-fn record_scope_failure(
-  track_map: &mut HashMap<String, ScopeTrack>,
-  scope: &str,
-  base_poll_ms: u64,
-  now_mono: u64,
-) {
-  let track = track_map.entry(scope.to_owned()).or_default();
+fn apply_track_failure<O>(track: &mut ScopeTrack<O>, base_poll_ms: u64, now_mono: u64) {
   let next_backoff = if track.backoff_ms == 0 {
     base_poll_ms
   } else {
@@ -390,9 +383,23 @@ fn record_scope_failure(
   track.next_retry_ms = now_mono.saturating_add(next_backoff);
 }
 
-fn clear_scope_backoff(track_map: &mut HashMap<String, ScopeTrack>, scope: &str, epoch: Epoch) {
-  let track = track_map.entry(scope.to_owned()).or_default();
-  track.epoch = epoch;
+fn record_scope_failure<O: ObjStore + Clone>(
+  obj: &O,
+  track_map: &mut HashMap<String, ScopeTrack<O>>,
+  scope: &str,
+  base_poll_ms: u64,
+  now_mono: u64,
+) {
+  let track = match track_map.get_mut(scope) {
+    Some(existing) => existing,
+    None => track_map
+      .entry(scope.to_owned())
+      .or_insert_with(|| ScopeTrack::new(obj, scope)),
+  };
+  apply_track_failure(track, base_poll_ms, now_mono);
+}
+
+fn clear_track_backoff<O>(track: &mut ScopeTrack<O>) {
   track.backoff_ms = 0;
   track.next_retry_ms = 0;
 }
@@ -430,12 +437,13 @@ where
   let shared_event = Rc::new(RefCell::new(on_event));
   let gc_stopped = Rc::new(Cell::new(false));
   let gc_wake = Rc::new(Notify::new());
-  let gc_obj = obj.clone();
+  let gc_obj = WorkerRetryingObj::new(obj.clone());
   let stopped_c = Rc::clone(&gc_stopped);
   let wake_c = Rc::clone(&gc_wake);
   let event_c = Rc::clone(&shared_event);
   let gc_handle = spawn_local(async move {
     let mut tracker = ScopeGcTracker::default();
+    let mut manifest_tracker = ManifestGcTracker::default();
     let mut gc_backoff_ms = sweep_ms;
     loop {
       if stopped_c.get() {
@@ -457,13 +465,44 @@ where
       if stopped_c.get() {
         break;
       }
-      match sweep_discovered_scopes(&gc_obj, now_mono_ms(), gc_cfg.grace_ms, &mut tracker).await {
+      let now_ms = match now_wall_ms() {
+        Ok(ms) => ms,
+        Err(err) => {
+          (event_c.borrow_mut())(WorkerLoopEvent::GcBatchFailed { err: &err });
+          gc_backoff_ms = gc_backoff_ms.saturating_mul(2).min(max_backoff_ms);
+          continue;
+        }
+      };
+      match sweep_discovered_scopes(&gc_obj, now_ms, gc_cfg.grace_ms, &mut tracker).await {
         Ok(batch) => {
+          let mut failed_sst_scopes = HashSet::with_capacity(batch.failed_scope_li.len());
           for (scope, err) in &batch.failed_scope_li {
+            failed_sst_scopes.insert(scope.clone());
             (event_c.borrow_mut())(WorkerLoopEvent::GcScopeFailed {
               scope: scope.as_ref(),
               err,
             });
+          }
+          match sweep_periodic_meta_gc_scopes(
+            &gc_obj,
+            &failed_sst_scopes,
+            now_ms,
+            gc_cfg.grace_ms,
+            &mut manifest_tracker,
+          )
+          .await
+          {
+            Ok(meta_failures) => {
+              for (scope, err) in &meta_failures {
+                (event_c.borrow_mut())(WorkerLoopEvent::GcScopeFailed {
+                  scope: scope.as_ref(),
+                  err,
+                });
+              }
+            }
+            Err(err) => {
+              (event_c.borrow_mut())(WorkerLoopEvent::GcBatchFailed { err: &err });
+            }
           }
           if !batch.failed_scope_li.is_empty()
             && batch.deleted_cnt == 0
@@ -532,7 +571,7 @@ where
   let err_scope_li: JobErrQueue = Rc::new(RefCell::new(Vec::new()));
   let mut known_scope_set = BTreeSet::new();
   let mut known_scope_li: Vec<String> = Vec::new();
-  let mut scope_track_map: HashMap<String, ScopeTrack> = HashMap::new();
+  let mut scope_track_map: HashMap<String, ScopeTrack<O>> = HashMap::new();
   let mut handle_li: Vec<JoinHandle<()>> = Vec::new();
   let base_poll_ms = cfg.poll_ms.max(1);
   let discover_refresh_ms = base_poll_ms
@@ -554,7 +593,13 @@ where
       let failed_scopes: Vec<JobErrEntry> = err_scope_li.borrow_mut().drain(..).collect();
       for (scope, job_id, err) in failed_scopes {
         discovery.on_job_error(scope.as_ref(), job_id, &err);
-        record_scope_failure(&mut scope_track_map, scope.as_ref(), base_poll_ms, now_mono);
+        record_scope_failure(
+          &obj,
+          &mut scope_track_map,
+          scope.as_ref(),
+          base_poll_ms,
+          now_mono,
+        );
       }
     }
 
@@ -616,14 +661,16 @@ where
       scope_offset = scope_offset.wrapping_add(1);
       for step in 0..scope_cnt {
         let scope = &known_scope_li[(start_idx + step) % scope_cnt];
-        let (track_epoch, retry_at) = scope_track_map
-          .get(scope.as_str())
-          .map_or((Epoch(1), 0), |t| (t.epoch, t.next_retry_ms));
-        if retry_at > now_mono {
+        let track = match scope_track_map.get_mut(scope.as_str()) {
+          Some(existing) => existing,
+          None => scope_track_map
+            .entry(scope.clone())
+            .or_insert_with(|| ScopeTrack::new(&obj, scope.as_str())),
+        };
+        if track.next_retry_ms > now_mono {
           continue;
         }
 
-        let mut store = CompactionsStore::new(obj.clone(), scope.as_str()).with_epoch(track_epoch);
         let mut synced_epoch = false;
         let mut cas_retries = 0_u32;
 
@@ -640,12 +687,12 @@ where
             Err(err) => {
               drop(guard);
               discovery.on_scope_error(scope.as_str(), &err);
-              record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
+              apply_track_failure(track, base_poll_ms, now_mono);
               break;
             }
           };
           match reclaim_and_claim_once(
-            &mut store,
+            &mut track.store,
             &cfg.worker_id,
             claim_ms,
             cfg.lease_timeout_ms,
@@ -655,11 +702,10 @@ where
           {
             Ok(Some(claimed)) => {
               cas_retries = 0;
-              clear_scope_backoff(&mut scope_track_map, scope.as_str(), store.epoch());
+              clear_track_backoff(track);
               let task = ExecTask {
-                obj: obj.clone(),
+                store: track.store.clone(),
                 scope: Box::from(scope.as_str()),
-                compactor_epoch: store.epoch(),
                 job: claimed.job,
                 ext: claimed.ext,
                 worker_id: cfg.worker_id.clone(),
@@ -678,22 +724,22 @@ where
             }
             Ok(None) => {
               drop(guard);
-              clear_scope_backoff(&mut scope_track_map, scope.as_str(), store.epoch());
+              clear_track_backoff(track);
               break;
             }
             Err(CompactErr::CasConflict) => {
               drop(guard);
               cas_retries = cas_retries.saturating_add(1);
               if cas_retries > CLAIM_CAS_RETRY_LIMIT {
-                record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
+                apply_track_failure(track, base_poll_ms, now_mono);
                 break;
               }
-              sleep(Duration::from_millis(2_u64 << (cas_retries - 1).min(4))).await;
+              backoff_cas_sleep(cas_retries.saturating_sub(1)).await;
             }
             Err(err) => {
               drop(guard);
               discovery.on_scope_error(scope.as_str(), &err);
-              record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
+              apply_track_failure(track, base_poll_ms, now_mono);
               break;
             }
           }

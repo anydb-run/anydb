@@ -3,8 +3,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_rel_sys::{
-  CRON_JOB_SCHEMA, CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
-  CronJobRow, CronRunRow, CronWireAction, schema_to_table_meta,
+  CRON_JOB_SCHEMA, CRON_RUN_FAILED, CRON_RUN_ORPHANED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA,
+  CRON_RUN_SUCCEEDED, CronDbCmdPayload, CronJobRow, CronRunRow, CronWireAction,
+  CronWorkerFnPayload, schema_to_table_meta,
 };
 use anydb_spi_cron::{
   CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
@@ -26,24 +27,24 @@ pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
 
 fn wire_from_action(action: &CronAction) -> CronWireAction {
   match action {
-    CronAction::DbCmd { db_name, cmd } => CronWireAction::DbCmd {
+    CronAction::DbCmd { db_name, cmd } => CronWireAction::DbCmd(CronDbCmdPayload {
       db_name: db_name.as_ref().to_owned(),
       cmd: cmd.as_ref().to_owned(),
-    },
-    CronAction::WorkerFn { target, payload } => CronWireAction::WorkerFn {
+    }),
+    CronAction::WorkerFn { target, payload } => CronWireAction::WorkerFn(CronWorkerFnPayload {
       target: target.as_ref().to_owned(),
       payload: payload.clone(),
-    },
+    }),
   }
 }
 
 fn action_from_wire(wire: CronWireAction) -> CronAction {
   match wire {
-    CronWireAction::DbCmd { db_name, cmd } => CronAction::DbCmd {
+    CronWireAction::DbCmd(CronDbCmdPayload { db_name, cmd }) => CronAction::DbCmd {
       db_name: db_name.into_boxed_str(),
       cmd: cmd.into_boxed_str(),
     },
-    CronWireAction::WorkerFn { target, payload } => CronAction::WorkerFn {
+    CronWireAction::WorkerFn(CronWorkerFnPayload { target, payload }) => CronAction::WorkerFn {
       target: target.into_boxed_str(),
       payload,
     },
@@ -113,9 +114,12 @@ pub(crate) fn row_to_run(row: CronRunRow) -> CronResult<CronRunRecord> {
   let status = match row.state {
     CRON_RUN_RUNNING => CronRunStatus::Running,
     CRON_RUN_SUCCEEDED => CronRunStatus::Succeeded,
-    CRON_RUN_FAILED => CronRunStatus::Failed,
-    _ if row.ok => CronRunStatus::Succeeded,
-    _ => CronRunStatus::Failed,
+    CRON_RUN_FAILED | CRON_RUN_ORPHANED => CronRunStatus::Failed,
+    other => {
+      return Err(CronErr::Store(
+        format!("unknown cron_run state {other}").into(),
+      ));
+    }
   };
   Ok(CronRunRecord {
     job_id,
@@ -186,9 +190,7 @@ pub(crate) fn next_claim_run_row(
   lease_until_ms: u64,
 ) -> Option<(u64, u32, CronRunRow)> {
   if let Some(mut run_row) = existing_run {
-    let is_orphan = (run_row.state == CRON_RUN_RUNNING && run_row.ok)
-      || (run_row.state == CRON_RUN_FAILED && run_row.err_msg.as_deref() == Some("job removed"));
-    if is_orphan {
+    if run_row.state == CRON_RUN_ORPHANED {
       if !job_row.enabled || job_row.next_fire_sec != req.fire_sec {
         return None;
       }
@@ -200,7 +202,6 @@ pub(crate) fn next_claim_run_row(
       run_row.lease_until_ms = lease_until_ms;
       run_row.attempt = 1;
       run_row.finished_sec = 0;
-      run_row.ok = false;
       run_row.err_msg = None;
       return Some((next_gen, 1, run_row));
     }
@@ -215,7 +216,6 @@ pub(crate) fn next_claim_run_row(
     run_row.lease_until_ms = lease_until_ms;
     run_row.attempt = next_attempt;
     run_row.finished_sec = 0;
-    run_row.ok = false;
     run_row.err_msg = None;
     if job_row.enabled && job_row.next_fire_sec == req.fire_sec {
       job_row.next_fire_sec = req.next_fire_sec;
@@ -236,7 +236,6 @@ pub(crate) fn next_claim_run_row(
     lease_until_ms,
     attempt: 1,
     finished_sec: 0,
-    ok: false,
     err_msg: None,
   };
   Some((1, 1, run_row))

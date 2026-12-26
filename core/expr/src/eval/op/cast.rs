@@ -10,8 +10,8 @@ use anydb_base::{
   Datum, JsonbDoc, OwnedDatum, SqlArrayBuilder, SqlDecimal, SqlType, VectorBracket,
   parse_array_text, parse_vector_text,
 };
-use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
+use fts_kernel::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use ipnet::IpNet;
 use jiff::tz::TimeZone;
 use uuid::Uuid;

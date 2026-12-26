@@ -8,13 +8,13 @@
 
 It targets scenarios where multi-organization PostgreSQL-compatible services must run on a single host or inside a container. Each worker core binds its own `SO_REUSEPORT` listener; there is no central scheduler, and each session belongs to a single core.
 
-A real cluster startup goes through `server::run_topology`: `anydb::run_topology` establishes an `N + 1` bind topology (Infra core + worker cores), where each worker core binds its own listener and the first worker core also hosts the management endpoint.
+A real cluster startup goes through `server::run_topology`: it establishes an `N + 1` bind topology (Infra core + worker cores), where each worker core binds its own listener and the first worker core also hosts the management endpoint.
 
-When multiple engine features are enabled simultaneously, a worker core binds default ports for the remaining engines (MariaDB `3306`, Oracle `1521`, Valkey `6379`) in addition to the PostgreSQL listener, per the `EngineModuleSpi` descriptors. All protocols share the same `hio` event loop. Protocol handling for non-PostgreSQL engines is wired in by their respective service crates later; the current assembly is responsible for listening, worker core count, and graceful shutdown.
+When multiple engine roles are enabled simultaneously, a worker core binds default ports for the remaining engines in addition to the PostgreSQL listener, per the compiled `EngineModuleDesc` descriptors from `anydb::module_li()`. All protocols share the same `hio` event loop.
 
-The `pg` feature enables both the Wire service and the management endpoint; when only `mariadb`, `oracle`, or `valkey` is enabled, `serve` binds only the corresponding engine's default port and the management endpoint is unavailable. Each single feature can be compiled independently without pulling in unrelated protocol stacks.
+The `role-sql` feature enables both the Wire service and the management endpoint; `role-kv`, `role-obj`, `role-s3`, `role-consensus`, `role-worker`, `role-cron`, and `role-compact` assemble the symmetric storage, `HybridCache`, `quepaxa` witness consensus, S3 gateway, and background worker planes on the same per-core runtime.
 
-- [Cross-Engine Compute Groups](#cross-engine-compute-groups)
+- [Resource Groups](#resource-groups)
 - [Custom Plugins](#custom-plugins)
 - [Build and Run](#build-and-run)
   - [Debug Builds](#debug-builds)
@@ -23,13 +23,11 @@ The `pg` feature enables both the Wire service and the management endpoint; when
 - [Management endpoints](#management-endpoints)
 - [Network and kernel](#network-and-kernel)
 
-## Cross-Engine Compute Groups
+## Resource Groups
 
-Set both `ANYDB_POLICY_SOCKET` and `ANYDB_POLICY_PASSWORD` so that PostgreSQL and Valkey worker cores can read the management database over a local socket. First, provision a service read-only account with `anydb-admin policy-password`. An error is raised if either variable is missing or empty. When neither is set, the local default group is used with a 100 millisecond budget per request.
+`AnyDbConfig` carries six resource group names: `resource_group_external`, `resource_group_oltp_high`, `resource_group_olap_batch`, `resource_group_throttled`, `resource_group_internal`, and `resource_group_internal_bg`. `ResourceGroupPolicy` validates them before any listener serves a connection: an empty name, the reserved `default` name, or two layers sharing one name is rejected as a configuration error.
 
-Each worker core caches time limits per organization and per bound user. Unbound users are placed in the read-only free group. The first read coalesces concurrent requests; on a cache hit, no wait on the management database is incurred. Active users trigger a background refresh once the cache entry is 2.5 seconds old, and a new value is mandatory after 5 seconds. Idle users do not trigger polling.
-
-A group read includes a queue wait of up to 2 seconds; this wait is not charged to business CPU. When no valid policy exists, execution is refused and PostgreSQL rolls back any open transaction. In-flight requests retain their original budget. Configuring a group does not alter database permissions or historical usage.
+The policy is built only from server configuration and exposes no setter, so a client protocol parameter cannot override the group of a request. `group_for(TrafficClass)` maps each traffic class to its configured group name.
 
 ## Custom Plugins
 
@@ -69,7 +67,7 @@ See the full example in `examples/custom_plugin.rs`.
 Unwanted built-in extensions can be trimmed in `Cargo.toml` while retaining required engine features:
 
 ```toml
-anydb_srv = { default-features = false, features = ["pg", "pg_trgm", "hstore"] }
+anydb_srv = { default-features = false, features = ["role-sql", "role-kv", "role-obj", "pg_trgm", "hstore"] }
 ```
 
 Whichever of `pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`, `fuzzystrmatch`, `pgvector`, `hstore` are enabled, only those are compiled in; disabled extensions and their dependencies are excluded from the binary.
@@ -78,10 +76,10 @@ Whichever of `pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`, `fuzzystr
 
 ```bash
 cargo build -p anydb_srv --bin anydbd
-target/debug/anydbd --pd-endpoint-li 127.0.0.1:2379 --auto-create-keyspace true --worker-core-cnt 2
+target/debug/anydbd --conf-dir /etc/anydb --data-dir /var/lib/anydb --worker-core-cnt 2
 ```
 
-Start PD and TiKV first. Set the PD endpoints with `--pd-endpoint-li` or a configuration file. Enable `--auto-create-keyspace` to provision a new keyspace.
+A single node runs hyperconverged (`sql` + `kv` + `obj`) directly on `data_dir` (or `node.nt` + `obj.nt` + `pg.nt` inside `--conf-dir`), with no external coordinator required. Multi-node clusters connect over QUIC `peer_listen` (`N` for KV RPC, `N+1` for Obj RPC, `N+2` for `quepaxa` consensus) using `consensus.witness_li` and `consensus.seed_li` in `node.nt`.
 
 Stop the process with `SIGTERM` or `SIGINT`: the service stops accepting new connections, idle connections receive `FATAL 57P01` and close; active sessions wait at most `--shutdown-grace-ms` before being rolled back via abort tokens and reclaimed on timeout.
 
@@ -95,43 +93,55 @@ Build the server with `cargo build -p anydb_srv --all-features --bin anydbd`, th
 
 ## CLI
 
-- `--config <PATH>`: Load a `.nt` configuration file.
-- `--keyspace <NAME>`: API v2 keyspace name, defaults to `anydb`.
-- `--auto-create-keyspace <true|false>`: Create the keyspace via PD API v2 when missing, enabled by default; an explicit `false` overrides the default.
-- `--worker-core-cnt <N>`: Number of SQL worker cores; plus 1 Infra core.
+- `--conf-dir <PATH>` (alias `--config-dir`): Directory containing `node.nt` and optional role `.nt` configs (defaults to `ANYDB_CONF_DIR` or `/etc/anydb`).
+- `--keyspace-prefix <NAME>`: Logical keyspace prefix shared by every engine, defaults to `anydb`.
+- `--data-dir <PATH>`: Local storage directory path for `DiskObjStore`, KV WAL/SST, and `quepaxa` consensus logs.
+- `--node-id <N>`: Globally unique node identifier.
+- `--worker-core-cnt <N>`: Number of SQL/KV worker cores; plus 1 Infra core.
 - `--pin-cpu-li <0,2,4>`: Explicit CPU affinity list.
-- `--default-org-timeout <MS>`: creation-time template for `CREATE ORG`; the default `0` means no limit.
+- `--roles <LIST>`: Comma-separated active node roles (`sql`, `kv`, `obj`, `s3`, `consensus`, `worker`, `cron`, `compact`, `dns`, `mail`).
+- `--peer-listen <ADDR>`: Internal QUIC peer RPC listener base address (KV on `N`, Obj on `N+1`, consensus on `N+2`).
+- `--peer-endpoint-li <A,B>`: Comma-separated cluster peer node endpoints.
+- `--kv-peer-li <A,B>` / `--obj-peer-li <A,B>`: Comma-separated remote KV or Object RPC peer endpoints.
+- `--default-org-timeout <MS>`: Creation-time template for `CREATE ORG`; default `0` means no limit.
 - `--tls-mode <disabled|allow|require>`: Transport security mode; an explicit `disabled` is not overridden to `allow` by a certificate pair.
 - `--tls-cert <PATH>` / `--tls-key <PATH>`: Server certificate and private key.
-- `--plain-listen <ADDR>` / `--tls-listen <ADDR>`: Plaintext and dedicated TLS listen addresses; both take effect simultaneously.
-- `--admin-listen <ADDR>`: Management endpoint address, defaults to `127.0.0.1:9187`.
-- `--pg-port <PORT>`: Port embedded in the local socket filename.
-- `--uds-dir <DIR>`: Local socket directory; when set, additionally listens on `.s.PGSQL.<port>`.
+- `--pg-enabled <true|false>`, `--pg-plain-listen <ADDR>`, `--pg-tls-listen <ADDR>`: PostgreSQL listener controls (matching `--valkey-*`, `--mariadb-*`, `--oracle-*` flags exist per engine).
+- `--s3-enabled <true|false>`, `--s3-listen <ADDR>`, `--dns-enabled <true|false>`, `--mail-enabled <true|false>`: Gateway and auxiliary service toggles.
+- `--admin-listen <ADDR>`: Management endpoint address, defaults to `127.0.0.1:9100`.
+- `--uds-dir <DIR>`: Local socket directory; when set, additionally listens on `.s.PGSQL.<port>` using the configured PostgreSQL port.
+- `--admin-uds <PATH>` / `--node-key <PATH>`: Local `0600` admin UDS socket path (`init` / `recover-root`) and node private key for HMAC verification.
 - `--shutdown-grace-ms <MS>`: Grace period for shutdown, defaults to `30000`.
-- `--grpc-compression <none|gzip>` and `--grpc-gzip-level`, `--grpc-compress-min-byte`, `--grpc-max-decode-byte`: TiKV gRPC compression.
-- `--autoid-max-entries`, `--autoid-min-step`, `--autoid-max-step`, `--autoid-max-step-i32`, `--autoid-ttl-ms`: AutoID cache.
-- `--pd-endpoint-li <A,B>`: Comma-separated PD addresses.
+- `--autoid-max-entry`, `--autoid-min-step`, `--autoid-max-step`, `--autoid-max-step-i32`, `--autoid-ttl-ms`: AutoID cache tuning.
 
 Priority is fixed as: command line > `.nt` file > built-in defaults.
 
 ## Configuration file
 
+Configuration is loaded from `--conf-dir` (`node.nt` is required; `pg.nt`, `obj.nt`, `valkey.nt`, `s3.nt`, `compact.nt`, `worker.nt`, `cron.nt`, `dns.nt`, `mail.nt` are optional):
+
 ```nt
-keyspace: anydb
+# node.nt
+node_id: 1
+keyspace_prefix: anydb
 worker_core_cnt: 2
 pin_cpu_li: 0, 2
-plain_listen: 0.0.0.0:5432
-admin_listen: 127.0.0.1:9187
-default_org_timeout: 0
+data_dir: /var/lib/anydb
+admin_listen: 127.0.0.1:9100
+peer_listen: 127.0.0.1:19200
 tls_mode: disabled
-tikv:
-  pd_endpoint_li:
-  grpc_compression: none
-  grpc_gzip_level: 2
-  grpc_compress_min_byte: 1024
-  grpc_max_decode_byte: 67108864
+consensus:
+  seed_li:
+    - 127.0.0.1:19200
+    - 127.0.0.1:29200
+    - 127.0.0.1:39200
+  witness_li:
+    - 1@127.0.0.1:19202
+    - 2@127.0.0.1:29202
+    - 3@127.0.0.1:39202
+  shard_count: 16
 autoid:
-  max_entries: 65536
+  max_entry: 65536
   min_step: 8
   max_step: 32768
   max_step_i32: 4096
@@ -142,15 +152,25 @@ usage:
   daily_retention_month: 24
 ```
 
-Both `autoid.max_entries` and `autoid.max_entry` are available and equivalent.
+```nt
+# pg.nt
+enabled: true
+plain_listen: 0.0.0.0:5432
+default_org_timeout: 0
+```
+
+```nt
+# obj.nt
+enabled: true
+```
 
 `default_org_timeout` only affects the creation-time template for `CREATE ORG` when no explicit quota is specified; it is not a runtime hard limit.
 
 ## Management endpoints
 
-- `GET /healthz`: Readiness check, returns `ok`.
-- `GET /livez`: Liveness check, returns `ok`.
-- `GET /metrics`: Prometheus text format, including connection count, TSO latency, TiKV `slow_score`, CDC latency, billing flushes, paging/bucket fallbacks, lock resolution, Region retries, and replication latency. Connection and request counts come from real-time counters on worker threads and change immediately after the query.
+- `GET /healthz`: Readiness check; returns `200 ok` once initialized and serving, or `503 uninitialized` / `503 draining`.
+- `GET /livez`: Liveness check, returns `200 ok`.
+- `GET /metrics`: Prometheus text format, including `anydb_up`, `anydb_node_info`, `anydb_core_cnt`, `anydb_conn`, `anydb_billing_flush_total`, `anydb_billing_request_total`, and `anydb_uptime_seconds`. Connection and request counts come from real-time counters on worker threads and change immediately after the query.
 
 Each management endpoint connection is handled in an independent task. Read request headers have timeouts, and concurrency is capped. Slow clients will not block `/metrics`, `/healthz`, or `/livez`.
 

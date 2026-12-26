@@ -1,8 +1,8 @@
 //! Boolean posting-set evaluation and handle resolution.
 
 use anydb_base::{PrefixRange, TimeoutBudget};
-use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
+use fts_kernel::TsQuery;
 
 use super::ShardedGin;
 use crate::{

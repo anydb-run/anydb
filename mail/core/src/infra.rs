@@ -9,8 +9,8 @@ use crate::{
   error::{Error, Result},
   model_infra::{
     HostHealthRecord, HostHealthRecordKey, HostIpRecord, HostIpRecordKey, IpPoolMemberRecord,
-    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6_ACTIVE, V6LeaseRecord,
-    V6LeaseRecordKey,
+    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, MailAllocCategory, V6_ACTIVE,
+    V6LeaseRecord, V6LeaseRecordKey,
   },
   platform::MailPlane,
 };
@@ -147,7 +147,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     if self.ip_pool_by_name(tenant_id, pool_name).await?.is_some() {
       return Err(Error::Conflict);
     }
-    let pool_id = self.alloc_id("mail_ip_pool_id").await?;
+    let pool_id = self.alloc_id(MailAllocCategory::IpPool).await?;
     let record = IpPoolRecord {
       pool_id,
       tenant_id: tenant_id.get(),

@@ -150,23 +150,7 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   let eng2 = mgr2.engine(shard, 1_700).unwrap();
   assert_eq!(eng2.get(b"k").await.unwrap(), Some(b"v1".to_vec()));
 
-  // Healed Node 1 is fenced at StaleEpoch, and expired grant2 cannot renew.
-  cluster.heal();
-  assert_eq!(
-    c1.renew(renewed).await,
-    Err(DriverErr::StaleEpoch {
-      expected: Epoch(2),
-      actual: Epoch(1),
-    })
-  );
-  clock_ms.set(grant2.expire_ms.0);
-  assert_eq!(c2.renew(grant2).await, Err(DriverErr::LeaseExpired));
-  assert!(
-    mgr2.lease(shard).is_none(),
-    "expired lease must be evicted from ShardMgr"
-  );
-
-  // Old owner write rejected by atomic EpochFence.
+  // Old owner write rejected by atomic EpochFence even before c1 detects lease revocation.
   let err = eng1
     .write_batch(
       vec![anydb_kv_format::WalOp::put(
@@ -184,6 +168,23 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
       actual: Epoch(1),
     }
   ));
+
+  // Healed Node 1 is fenced at StaleEpoch (closing eng1), and expired grant2 cannot renew.
+  cluster.heal();
+  assert_eq!(
+    c1.renew(renewed).await,
+    Err(DriverErr::StaleEpoch {
+      expected: Epoch(2),
+      actual: Epoch(1),
+    })
+  );
+  assert!(eng1.is_closed());
+  clock_ms.set(grant2.expire_ms.0);
+  assert_eq!(c2.renew(grant2).await, Err(DriverErr::LeaseExpired));
+  assert!(
+    mgr2.lease(shard).is_none(),
+    "expired lease must be evicted from ShardMgr"
+  );
 
   // Re-acquire fresh epoch before graceful drain, then flush SST and remove shard locally.
   clock_ms.set(grant2.expire_ms.0 + 100);

@@ -22,7 +22,6 @@ use {
   hio::{Either, select, time::sleep},
   hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc},
   hio_exec::{Deadline, timeout_at},
-  ihash::{HashMap, HashMapExt},
   std::{net::SocketAddr, rc::Rc, time::Instant},
 };
 
@@ -40,10 +39,24 @@ use super::node_witness::WitnessRelayMesh;
 ))]
 use super::obj_adapter::NodeObjStore;
 #[cfg(feature = "role-kv")]
-use crate::error::{Error, Result};
+use crate::{
+  config::DaemonCfg,
+  error::{Error, Result},
+};
 
 #[cfg(feature = "role-kv")]
 pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 15_000;
+
+#[cfg(feature = "role-kv")]
+pub(super) fn resolve_lease_ttl_ms(cfg: &DaemonCfg) -> Result<u64> {
+  match cfg.dir_services.lease_ttl_ms {
+    Some(0) => Err(Error::Invalid(String::from(
+      "consensus.lease_ttl_ms must be greater than zero",
+    ))),
+    Some(ms) => Ok(ms),
+    None => Ok(DEFAULT_LEASE_TTL_MS),
+  }
+}
 #[cfg(feature = "role-kv")]
 const ACQUIRE_RETRY_INIT: Duration = Duration::from_millis(25);
 #[cfg(feature = "role-kv")]
@@ -192,10 +205,13 @@ where
 
   loop {
     if stop.hit() {
-      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
-        shard_id: shard.0,
-        detail: String::from("shard lease acquisition interrupted by shutdown"),
-      }));
+      return Err(match last_err {
+        Some(err) => err,
+        None => AcquireErr::Unavailable {
+          shard_id: shard.0,
+          detail: String::from("shard lease acquisition interrupted by shutdown"),
+        },
+      });
     }
 
     let attempt = select(
@@ -205,16 +221,22 @@ where
     .await;
     let (err, is_quorum_err, not_leader_hint) = match attempt {
       Either::Left(()) => {
-        return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
-          shard_id: shard.0,
-          detail: String::from("shard lease acquisition interrupted by shutdown"),
-        }));
+        return Err(match last_err {
+          Some(err) => err,
+          None => AcquireErr::Unavailable {
+            shard_id: shard.0,
+            detail: String::from("shard lease acquisition interrupted by shutdown"),
+          },
+        });
       }
       Either::Right(Err(_elapsed)) => {
-        return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
-          shard_id: shard.0,
-          detail: format!("shard `{}` witness lease acquire timed out", shard.0),
-        }));
+        return Err(match last_err {
+          Some(err) => err,
+          None => AcquireErr::Unavailable {
+            shard_id: shard.0,
+            detail: format!("shard `{}` witness lease acquire timed out", shard.0),
+          },
+        });
       }
       Either::Right(Ok(Ok(grant))) => return Ok(grant),
       Either::Right(Ok(Err(driver_err))) => {
@@ -270,17 +292,23 @@ where
 
     let rem = deadline_at.saturating_duration_since(Instant::now());
     if rem.is_zero() {
-      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
-        shard_id: shard.0,
-        detail: format!("shard `{}` witness lease acquire timed out", shard.0),
-      }));
+      return Err(match last_err {
+        Some(err) => err,
+        None => AcquireErr::Unavailable {
+          shard_id: shard.0,
+          detail: format!("shard `{}` witness lease acquire timed out", shard.0),
+        },
+      });
     }
     let step = backoff.min(rem);
     if matches!(select(stop.wait(), sleep(step)).await, Either::Left(())) {
-      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
-        shard_id: shard.0,
-        detail: String::from("shard lease acquisition interrupted by shutdown"),
-      }));
+      return Err(match last_err {
+        Some(err) => err,
+        None => AcquireErr::Unavailable {
+          shard_id: shard.0,
+          detail: String::from("shard lease acquisition interrupted by shutdown"),
+        },
+      });
     }
     backoff = backoff.saturating_mul(2).min(ACQUIRE_RETRY_MAX);
   }
@@ -376,6 +404,10 @@ pub struct KvNodeMesh {
   #[cfg(feature = "role-kv")]
   announced_rx_li: Vec<MAsyncRx<mpmc::One<bool>>>,
   #[cfg(feature = "role-kv")]
+  cache_ctrl_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreCacheCtrlCmd>>>,
+  #[cfg(feature = "role-kv")]
+  pub(super) cache_ctrl_rx_li: Vec<MAsyncRx<mpmc::Ring<CoreCacheCtrlCmd>>>,
+  #[cfg(feature = "role-kv")]
   cache_budget: CoreResult<CacheBudgetPlan, String>,
 }
 
@@ -417,7 +449,11 @@ impl KvNodeMesh {
       mut kv_rel_rx_li,
       mut ctrl_tx_li,
       mut ctrl_rx_li,
+      mut cache_ctrl_tx_li,
+      mut cache_ctrl_rx_li,
     ) = (
+      Vec::with_capacity(cores),
+      Vec::with_capacity(cores),
       Vec::with_capacity(cores),
       Vec::with_capacity(cores),
       Vec::with_capacity(cores),
@@ -429,10 +465,11 @@ impl KvNodeMesh {
     );
     #[cfg(feature = "role-kv")]
     for _ in 0..cores {
-      let ((ktx, krx), (ltx, lrx), (rtx, rrx), (ctx, crx)) = (
+      let ((ktx, krx), (ltx, lrx), (rtx, rrx), (ctx, crx), (cctx, ccrx)) = (
         mpmc::bounded_async(128),
         mpmc::bounded_async(128),
         mpmc::bounded_async(64),
+        mpmc::bounded_async(16),
         mpmc::bounded_async(16),
       );
       kv_tx_li.push(ktx);
@@ -443,6 +480,8 @@ impl KvNodeMesh {
       kv_rel_rx_li.push(rrx);
       ctrl_tx_li.push(ctx);
       ctrl_rx_li.push(crx);
+      cache_ctrl_tx_li.push(cctx);
+      cache_ctrl_rx_li.push(ccrx);
     }
     #[cfg(feature = "role-kv")]
     let sib = cores.saturating_sub(1);
@@ -528,6 +567,10 @@ impl KvNodeMesh {
       #[cfg(feature = "role-kv")]
       announced_rx_li,
       #[cfg(feature = "role-kv")]
+      cache_ctrl_tx_li,
+      #[cfg(feature = "role-kv")]
+      cache_ctrl_rx_li,
+      #[cfg(feature = "role-kv")]
       cache_budget,
     }
   }
@@ -536,6 +579,35 @@ impl KvNodeMesh {
   #[cfg(feature = "role-kv")]
   pub fn cache_budget(&self) -> Result<CacheBudgetPlan> {
     self.cache_budget.clone().map_err(Error::Invalid)
+  }
+
+  /// Returns the cross-core cache metrics and live-resize handle (`SY1_33`).
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub fn cache_ctrl(&self) -> NodeCacheCtrl {
+    NodeCacheCtrl::new(self.cache_ctrl_tx_li.clone())
+  }
+
+  /// Returns the per-core cache control receiver for `core_idx` (`SY1_33`).
+  #[cfg(feature = "role-kv")]
+  #[must_use]
+  pub fn core_cache_ctrl_rx(
+    &self,
+    core_idx: usize,
+  ) -> Option<MAsyncRx<mpmc::Ring<CoreCacheCtrlCmd>>> {
+    self.cache_ctrl_rx_li.get(core_idx).cloned()
+  }
+
+  /// Queries aggregated live hybrid cache metrics across all worker cores (`SY1_33`).
+  #[cfg(feature = "role-kv")]
+  pub async fn cache_stats(&self) -> Result<NodeCacheStats> {
+    self.cache_ctrl().cache_stats().await
+  }
+
+  /// Dynamically resizes each worker core's `S3Fifo` memory limit (`SY1_33`).
+  #[cfg(feature = "role-kv")]
+  pub async fn set_cache_mem_max_byte(&self, max_byte: usize) -> Result<NodeCacheStats> {
+    self.cache_ctrl().set_mem_max_byte(max_byte).await
   }
 
   /// Returns the witness control channel sender for wiring into [`crate::admin::http::AdminState`].
@@ -609,7 +681,7 @@ impl KvNodeMesh {
       kv_lock_tx_li: self.kv_lock_tx_li.clone(),
       kv_rel_tx_li: self.kv_rel_tx_li.clone(),
       ctrl_tx_li: self.ctrl_tx_li.clone(),
-      remote_core_cache: Rc::new(RefCell::new(HashMap::new())),
+      remote_core_cache: Rc::default(),
     })
   }
 
@@ -715,4 +787,8 @@ mod boot;
 mod cache_budget;
 pub use boot::{boot_node_kv, boot_node_kv_with_mesh};
 #[cfg(feature = "role-kv")]
-pub use cache_budget::{CacheBudgetPlan, plan_cache_budget};
+pub use cache_budget::{
+  CacheBudgetPlan, CoreCacheCtrlCmd, CoreCacheSnapshot, DEFAULT_CACHE_REGION_CNT, NodeCacheCtrl,
+  NodeCacheStats, clamp_budget_for_dir, clamp_budget_with_avail_disk, plan_cache_budget,
+  plan_cache_budget_with_regions, probe_dir_avail_bytes, spawn_core_cache_ctrl_loop,
+};

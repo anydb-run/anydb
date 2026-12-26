@@ -1,20 +1,17 @@
-//! `TABLESAMPLE` keeps its scan local during pushdown splitting.
+//! `TABLESAMPLE` scan node preservation.
 
 use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::ExprNode;
 use anydb_plan::{
   ExprTy, PlanIr, PlanNode, ScanNode,
   ir::{TableSampleMethod, TableSamplePlan},
-  opt::{PushdownSplitter, SplitterCtx},
 };
-use anydb_sql_dialect::PgDialect;
 
 use crate::support::build_scan;
 
 #[test]
-fn tablesample_scan_is_a_pushdown_barrier() -> Result<(), anydb_plan::Error> {
+fn tablesample_scan_records_sample_metadata() -> Result<(), anydb_plan::Error> {
   let mut plan = PlanIr::new();
-  // `build_scan` assigns column slots without the column-reference pool.
   for id in 1..=2 {
     plan.push_col_ref(ColId::new(id))?;
   }
@@ -35,10 +32,6 @@ fn tablesample_scan_is_a_pushdown_barrier() -> Result<(), anydb_plan::Error> {
     },
   );
   plan.root = scan_id;
-  let pushdown =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
-  assert!(!pushdown.has_pushdown());
-  assert_eq!(pushdown.scan_plan_id, Some(scan_id));
   assert!(plan.sample_of(scan_id).is_some());
   Ok(())
 }
@@ -66,9 +59,6 @@ fn tablesample_scan_node_shape_unchanged() -> Result<(), anydb_plan::Error> {
     },
   );
   plan.root = scan_id;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
-  assert!(split.exec_li.is_empty());
   assert!(plan.sample_of(scan_id).is_some());
   Ok(())
 }

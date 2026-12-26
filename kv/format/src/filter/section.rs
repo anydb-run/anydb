@@ -1,11 +1,13 @@
 //! Binary section codecs shared by borrowed and owned chunked SST filters.
 
+use core::mem::size_of;
+
 use xor_filter::{
   Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigest, RangeDigestRef, Ribbon, RibbonRef,
 };
 
 use crate::{
-  codec::{checked_u32, read_u32_le, read_u64_le},
+  codec::checked_u32,
   error::{FormatErr, FormatResult},
 };
 
@@ -160,90 +162,184 @@ struct RangeDigestParts<'a> {
   data: &'a [u8],
 }
 
-fn parse_section_parts<'a>(buf: &'a [u8], pos: &mut usize) -> FormatResult<SectionParts<'a>> {
-  let &tag = buf.get(*pos).ok_or(FormatErr::Truncated)?;
-  let sec_len = read_u32_le(buf, pos.checked_add(1).ok_or(FormatErr::Truncated)?)? as usize;
-  let start = pos.checked_add(5).ok_or(FormatErr::Truncated)?;
-  let end = start.checked_add(sec_len).ok_or(FormatErr::Truncated)?;
-  let sec = buf.get(start..end).ok_or(FormatErr::Truncated)?;
-  *pos = end;
+#[repr(C, packed)]
+struct BloomSecHdr {
+  seed: [u8; 8],
+  block_n: [u8; 4],
+  byte_len: [u8; 4],
+}
 
-  match tag {
-    0 => {
-      if !sec.is_empty() {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "empty filter has trailing bytes",
-        )));
-      }
-      Ok(SectionParts::Empty)
-    }
+#[repr(C, packed)]
+struct Bf8SecHdr {
+  n: [u8; 4],
+  seed: [u8; 8],
+  seg_len: [u8; 4],
+  seg_count_len: [u8; 4],
+  fp_len: [u8; 4],
+}
+
+#[repr(C, packed)]
+struct RibbonSecHdr {
+  slot_n: [u8; 4],
+  seed: [u8; 8],
+  bits: u8,
+  byte_len: [u8; 4],
+}
+
+#[repr(C, packed)]
+struct RangeDigestSecHdr {
+  max_len: u8,
+  seed: [u8; 8],
+  block_n: [u8; 4],
+  byte_len: [u8; 4],
+}
+
+const _: () = {
+  assert!(size_of::<BloomSecHdr>() == 16);
+  assert!(size_of::<Bf8SecHdr>() == 24);
+  assert!(size_of::<RibbonSecHdr>() == 17);
+  assert!(size_of::<RangeDigestSecHdr>() == 17);
+};
+
+#[inline]
+fn take_bytes<const N: usize>(src: &mut &[u8]) -> FormatResult<[u8; N]> {
+  let (head, tail) = src.split_first_chunk::<N>().ok_or(FormatErr::Truncated)?;
+  *src = tail;
+  Ok(*head)
+}
+
+#[inline]
+fn take_u8(src: &mut &[u8]) -> FormatResult<u8> {
+  let (head, tail) = src.split_first().ok_or(FormatErr::Truncated)?;
+  *src = tail;
+  Ok(*head)
+}
+
+#[inline]
+fn take_slice<'a>(src: &mut &'a [u8], len: usize) -> FormatResult<&'a [u8]> {
+  let (head, tail) = src.split_at_checked(len).ok_or(FormatErr::Truncated)?;
+  *src = tail;
+  Ok(head)
+}
+
+impl BloomSecHdr {
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.extend_from_slice(&self.seed);
+    out.extend_from_slice(&self.block_n);
+    out.extend_from_slice(&self.byte_len);
+  }
+
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      seed: take_bytes::<8>(src)?,
+      block_n: take_bytes::<4>(src)?,
+      byte_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
+impl Bf8SecHdr {
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.extend_from_slice(&self.n);
+    out.extend_from_slice(&self.seed);
+    out.extend_from_slice(&self.seg_len);
+    out.extend_from_slice(&self.seg_count_len);
+    out.extend_from_slice(&self.fp_len);
+  }
+
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      n: take_bytes::<4>(src)?,
+      seed: take_bytes::<8>(src)?,
+      seg_len: take_bytes::<4>(src)?,
+      seg_count_len: take_bytes::<4>(src)?,
+      fp_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
+impl RibbonSecHdr {
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.extend_from_slice(&self.slot_n);
+    out.extend_from_slice(&self.seed);
+    out.push(self.bits);
+    out.extend_from_slice(&self.byte_len);
+  }
+
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      slot_n: take_bytes::<4>(src)?,
+      seed: take_bytes::<8>(src)?,
+      bits: take_u8(src)?,
+      byte_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
+impl RangeDigestSecHdr {
+  fn write_to(&self, out: &mut Vec<u8>) {
+    out.push(self.max_len);
+    out.extend_from_slice(&self.seed);
+    out.extend_from_slice(&self.block_n);
+    out.extend_from_slice(&self.byte_len);
+  }
+
+  fn read_from(src: &mut &[u8]) -> FormatResult<Self> {
+    Ok(Self {
+      max_len: take_u8(src)?,
+      seed: take_bytes::<8>(src)?,
+      block_n: take_bytes::<4>(src)?,
+      byte_len: take_bytes::<4>(src)?,
+    })
+  }
+}
+
+fn parse_section_parts<'a>(buf: &'a [u8], pos: &mut usize) -> FormatResult<SectionParts<'a>> {
+  let mut cur = buf.get(*pos..).ok_or(FormatErr::Truncated)?;
+  let tag = take_u8(&mut cur)?;
+  let parts = match tag {
+    0 => SectionParts::Empty,
     1 => {
-      if sec.len() < 16 {
-        return Err(FormatErr::Truncated);
-      }
-      let seed = read_u64_le(sec, 0)?;
-      let block_n = read_u32_le(sec, 8)?;
-      let byte_len = read_u32_le(sec, 12)? as usize;
-      let payload = &sec[16..];
-      if payload.len() != byte_len {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "bloom filter byte length mismatch",
-        )));
-      }
-      Ok(SectionParts::Bloom {
-        seed,
-        block_n,
+      let hdr = BloomSecHdr::read_from(&mut cur)?;
+      let byte_len = u32::from_le_bytes(hdr.byte_len) as usize;
+      let payload = take_slice(&mut cur, byte_len)?;
+      SectionParts::Bloom {
+        seed: u64::from_le_bytes(hdr.seed),
+        block_n: u32::from_le_bytes(hdr.block_n),
         payload,
-      })
+      }
     }
     2 => {
-      if sec.len() < 24 {
-        return Err(FormatErr::Truncated);
-      }
-      let n = read_u32_le(sec, 0)?;
-      let seed = read_u64_le(sec, 4)?;
-      let seg_len = read_u32_le(sec, 12)?;
-      let seg_count_len = read_u32_le(sec, 16)?;
-      let fp_len = read_u32_le(sec, 20)? as usize;
-      let payload = &sec[24..];
-      if payload.len() != fp_len {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "bf8 fingerprint length mismatch",
-        )));
-      }
-      Ok(SectionParts::Bf8 {
-        n,
-        seed,
-        seg_len,
-        seg_count_len,
+      let hdr = Bf8SecHdr::read_from(&mut cur)?;
+      let fp_len = u32::from_le_bytes(hdr.fp_len) as usize;
+      let payload = take_slice(&mut cur, fp_len)?;
+      SectionParts::Bf8 {
+        n: u32::from_le_bytes(hdr.n),
+        seed: u64::from_le_bytes(hdr.seed),
+        seg_len: u32::from_le_bytes(hdr.seg_len),
+        seg_count_len: u32::from_le_bytes(hdr.seg_count_len),
         payload,
-      })
+      }
     }
     3 => {
-      if sec.len() < 17 {
-        return Err(FormatErr::Truncated);
-      }
-      let slot_n = read_u32_le(sec, 0)?;
-      let seed = read_u64_le(sec, 4)?;
-      let bits = sec[12];
-      let byte_len = read_u32_le(sec, 13)? as usize;
-      let payload = &sec[17..];
-      if payload.len() != byte_len {
-        return Err(FormatErr::InvalidBlock(Box::from(
-          "ribbon byte length mismatch",
-        )));
-      }
-      Ok(SectionParts::Ribbon {
-        seed,
-        slot_n,
-        bits,
+      let hdr = RibbonSecHdr::read_from(&mut cur)?;
+      let byte_len = u32::from_le_bytes(hdr.byte_len) as usize;
+      let payload = take_slice(&mut cur, byte_len)?;
+      SectionParts::Ribbon {
+        seed: u64::from_le_bytes(hdr.seed),
+        slot_n: u32::from_le_bytes(hdr.slot_n),
+        bits: hdr.bits,
         payload,
-      })
+      }
     }
-    other => Err(FormatErr::InvalidBlock(
-      format!("unknown filter kind {other}").into(),
-    )),
-  }
+    other => {
+      return Err(FormatErr::InvalidBlock(
+        format!("unknown filter kind {other}").into(),
+      ));
+    }
+  };
+  *pos = buf.len() - cur.len();
+  Ok(parts)
 }
 
 pub(crate) fn decode_filter_section<'a>(
@@ -316,28 +412,22 @@ fn parse_range_digest_parts<'a>(
   buf: &'a [u8],
   pos: &mut usize,
 ) -> FormatResult<Option<RangeDigestParts<'a>>> {
-  let &present = buf.get(*pos).ok_or(FormatErr::Truncated)?;
-  *pos = pos.checked_add(1).ok_or(FormatErr::Truncated)?;
+  let mut cur = buf.get(*pos..).ok_or(FormatErr::Truncated)?;
+  let present = take_u8(&mut cur)?;
   match present {
-    0 => Ok(None),
+    0 => {
+      *pos = buf.len() - cur.len();
+      Ok(None)
+    }
     1 => {
-      let header_end = pos.checked_add(17).ok_or(FormatErr::Truncated)?;
-      if header_end > buf.len() {
-        return Err(FormatErr::Truncated);
-      }
-      let max_len = buf[*pos];
-      let seed = read_u64_le(buf, *pos + 1)?;
-      let block_n = read_u32_le(buf, *pos + 9)?;
-      let byte_len = read_u32_le(buf, *pos + 13)? as usize;
-      let data_end = header_end
-        .checked_add(byte_len)
-        .ok_or(FormatErr::Truncated)?;
-      let data = buf.get(header_end..data_end).ok_or(FormatErr::Truncated)?;
-      *pos = data_end;
+      let hdr = RangeDigestSecHdr::read_from(&mut cur)?;
+      let byte_len = u32::from_le_bytes(hdr.byte_len) as usize;
+      let data = take_slice(&mut cur, byte_len)?;
+      *pos = buf.len() - cur.len();
       Ok(Some(RangeDigestParts {
-        seed,
-        block_n,
-        max_len,
+        seed: u64::from_le_bytes(hdr.seed),
+        block_n: u32::from_le_bytes(hdr.block_n),
+        max_len: hdr.max_len,
         data,
       }))
     }
@@ -379,10 +469,13 @@ pub(crate) fn encode_range_digest(
   };
   let byte_len = checked_u32(d.data.len())?;
   out.push(1);
-  out.push(d.max_len);
-  out.extend_from_slice(&d.seed.to_le_bytes());
-  out.extend_from_slice(&d.block_n.to_le_bytes());
-  out.extend_from_slice(&byte_len.to_le_bytes());
+  RangeDigestSecHdr {
+    max_len: d.max_len,
+    seed: d.seed.to_le_bytes(),
+    block_n: d.block_n.to_le_bytes(),
+    byte_len: byte_len.to_le_bytes(),
+  }
+  .write_to(out);
   out.extend_from_slice(&d.data);
   Ok(())
 }
@@ -391,22 +484,18 @@ pub(crate) fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> F
   match inner {
     FilterInner::Empty => {
       out.push(FilterKind::Empty as u8);
-      out.extend_from_slice(&0_u32.to_le_bytes());
     }
     FilterInner::Bloom(f) => {
       let desc = f.desc();
       let data = f.as_bytes();
       let data_len = checked_u32(data.len())?;
-      let sec_len = checked_u32(
-        16_usize
-          .checked_add(data.len())
-          .ok_or(FormatErr::InvalidBlock(Box::from("bloom section overflow")))?,
-      )?;
       out.push(FilterKind::FastLocalBloom as u8);
-      out.extend_from_slice(&sec_len.to_le_bytes());
-      out.extend_from_slice(&desc.seed.to_le_bytes());
-      out.extend_from_slice(&desc.block_n.to_le_bytes());
-      out.extend_from_slice(&data_len.to_le_bytes());
+      BloomSecHdr {
+        seed: desc.seed.to_le_bytes(),
+        block_n: desc.block_n.to_le_bytes(),
+        byte_len: data_len.to_le_bytes(),
+      }
+      .write_to(out);
       out.extend_from_slice(data);
     }
     FilterInner::Bf8(f) => {
@@ -414,33 +503,29 @@ pub(crate) fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> F
       let fp = f.fingerprint_li();
       let n = checked_u32(f.len())?;
       let fp_len = checked_u32(fp.len())?;
-      let sec_len = checked_u32(
-        24_usize
-          .checked_add(fp.len())
-          .ok_or(FormatErr::InvalidBlock(Box::from("bf8 section overflow")))?,
-      )?;
       out.push(FilterKind::Bf8 as u8);
-      out.extend_from_slice(&sec_len.to_le_bytes());
-      out.extend_from_slice(&n.to_le_bytes());
-      out.extend_from_slice(&desc.seed.to_le_bytes());
-      out.extend_from_slice(&desc.seg_len.to_le_bytes());
-      out.extend_from_slice(&desc.seg_count_len.to_le_bytes());
-      out.extend_from_slice(&fp_len.to_le_bytes());
+      Bf8SecHdr {
+        n: n.to_le_bytes(),
+        seed: desc.seed.to_le_bytes(),
+        seg_len: desc.seg_len.to_le_bytes(),
+        seg_count_len: desc.seg_count_len.to_le_bytes(),
+        fp_len: fp_len.to_le_bytes(),
+      }
+      .write_to(out);
       out.extend_from_slice(fp);
     }
     FilterInner::Ribbon(f) => {
       let desc = f.desc();
       let data = f.as_bytes();
       let data_len = checked_u32(data.len())?;
-      let sec_len = checked_u32(17_usize.checked_add(data.len()).ok_or(
-        FormatErr::InvalidBlock(Box::from("ribbon section overflow")),
-      )?)?;
       out.push(FilterKind::Ribbon as u8);
-      out.extend_from_slice(&sec_len.to_le_bytes());
-      out.extend_from_slice(&desc.slot_n.to_le_bytes());
-      out.extend_from_slice(&desc.seed.to_le_bytes());
-      out.push(desc.bits);
-      out.extend_from_slice(&data_len.to_le_bytes());
+      RibbonSecHdr {
+        slot_n: desc.slot_n.to_le_bytes(),
+        seed: desc.seed.to_le_bytes(),
+        bits: desc.bits,
+        byte_len: data_len.to_le_bytes(),
+      }
+      .write_to(out);
       out.extend_from_slice(data);
     }
   }

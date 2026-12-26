@@ -62,7 +62,7 @@ pub(super) struct CacheStamp {
 pub(super) struct TableLockCache {
   /// Scopes verified to have neither guard nor holder rows.
   empty_scopes: BoundedLru<TableLockScopeKey, ()>,
-  /// Scopes with a known guard mode mask maintained by CDC or TiKV reads.
+  /// Scopes with a known guard mode mask maintained by CDC or store reads.
   guard_mask_map: BoundedLru<TableLockScopeKey, u16>,
   /// Secondary index mapping `org_id` to resident scope keys for O(k) org invalidation.
   org_scopes: RefCell<HashMap<u64, HashSet<TableLockScopeKey>>>,
@@ -327,7 +327,7 @@ pub(super) fn decode_guard(current: Option<&[u8]>) -> Result<Option<GuardState>>
 
 /// Decodes only the active mode mask from one raw table-lock guard payload.
 ///
-/// Returns `None` for malformed payloads so CDC consumers fall back to TiKV.
+/// Returns `None` for malformed payloads so CDC consumers fall back to the store.
 #[must_use]
 pub fn decode_table_lock_guard_mask(raw: &[u8]) -> Option<u16> {
   decode_guard(Some(raw)).ok().flatten().map(|(_, mask)| mask)

@@ -16,7 +16,7 @@ use std::{
 use anydb_base::{EffectiveTimeout, OrgId, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
-use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgRoleRecord, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgRoleRecord, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::TenantId;
@@ -34,7 +34,10 @@ fn session_for(
   database: DatabaseMeta,
   role: PgRoleRecord,
 ) -> test_support::MockSession {
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   test_support::MockSession::new(Rc::clone(engine), auth)
 }
 

@@ -43,7 +43,7 @@ impl FaultStageDrive {
 
 impl ObjStore for FaultStageDrive {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if key.as_str().starts_with("sys/heal/stage/") && !key.as_str().contains("/state/") {
+    if key.as_str().starts_with("sys/heal/stage/") && !key.as_str().ends_with("/state") {
       self
         .stage_put_attempts
         .set(self.stage_put_attempts.get() + 1);
@@ -300,7 +300,8 @@ async fn r3l5_02_mixed_healthy_and_bad_drives_cleans_healthy_orphans_immediately
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/mixed", orig_len).await;
 
   let orphan_key =
-    ObjKey::parse("sys/heal/stage/000000000000012f/0/r3l5_02/mixed/s0/0000000000000000").unwrap();
+    ObjKey::parse("sys/heal/stage/000000000000012f/obj/r3l5_02/mixed/s0/0/0000000000000000")
+      .unwrap();
   drives[0]
     .inner
     .put(&orphan_key, &shards[0][..512], PutCond::overwrite())
@@ -352,7 +353,7 @@ async fn r3l5_02_stage_range_read_propagates_non_corrupt_errors_and_recovers_cor
 
   drives[0].delete(&keys[0]).await.unwrap();
   let staged_key =
-    ObjKey::parse("sys/heal/stage/0000000000000195/0/r3l5_02/stage_err/s0/0000000000000000")
+    ObjKey::parse("sys/heal/stage/0000000000000195/obj/r3l5_02/stage_err/s0/0/0000000000000000")
       .unwrap();
   drives[2]
     .inner
@@ -406,7 +407,7 @@ async fn r3l5_02_stage_cleanup_error_preserves_remaining_bad_drive_progress() {
   drives[0].delete(&keys[0]).await.unwrap();
   drives[1].delete(&keys[1]).await.unwrap();
   let staged_0 =
-    ObjKey::parse("sys/heal/stage/00000000000001f4/0/r3l5_02/cleanup_err/s0/0000000000000000")
+    ObjKey::parse("sys/heal/stage/00000000000001f4/obj/r3l5_02/cleanup_err/s0/0/0000000000000000")
       .unwrap();
   drives[2]
     .inner

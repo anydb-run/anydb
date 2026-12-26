@@ -1,8 +1,8 @@
 //! Forward (`SRS` + `ARC`), Worker object staging (`ML18`/`ML19`/`ML21`) and batched Submit persistence (`ML13`).
 
 use anydb_mail_core::{
-  MAX_MAIL_HOP_DEPTH, MailPlane, OutboxRecord, OutboxReq, blob_ref, forward_object_key,
-  placement_for_size, worker_object_key,
+  MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailPlane, OutboxRecord, OutboxReq, blob_ref,
+  forward_object_key, placement_for_size, worker_object_key,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
@@ -91,7 +91,7 @@ where
   let sealed_raw = maybe_seal_arc(plane, req).await?;
   let payload_bytes = sealed_raw.as_deref().unwrap_or(req.raw_eml);
 
-  let outbox_id = plane.alloc_id("mail_outbox_id").await?;
+  let outbox_id = plane.alloc_id(MailAllocCategory::Outbox).await?;
   let canon_key_text = forward_object_key(req.tenant_id.get(), outbox_id);
   let canon_key = ObjKey::parse(&canon_key_text)?;
   let _ = plane
@@ -244,7 +244,7 @@ where
   if next_hop >= MAX_MAIL_HOP_DEPTH {
     return Err(Error::LoopDepthExceeded);
   }
-  let message_id = plane.alloc_id("mail_message_id").await?;
+  let message_id = plane.alloc_id(MailAllocCategory::Message).await?;
   let key_text = worker_object_key(req.tenant_id.get(), message_id);
   let obj_key = ObjKey::parse(&key_text)?;
   let _ = plane
@@ -332,7 +332,7 @@ where
   O: ObjStore,
   E: EventEmitSpi,
 {
-  let outbox_id = plane.alloc_id("mail_outbox_id").await?;
+  let outbox_id = plane.alloc_id(MailAllocCategory::Outbox).await?;
   plane
     .create_outbox_with_id(
       outbox_id,

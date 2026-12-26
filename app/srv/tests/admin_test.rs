@@ -15,15 +15,8 @@ fn snapshot() -> MetricsSnapshot {
     worker_core_cnt: 3,
     idle_conn: 11,
     active_conn: 2,
-    tso_us: 42,
-    cdc_lag_ms: 9,
     usage_flush_cnt: 5,
     billing_request_cnt: 6,
-    paging_split_cnt: 3,
-    skip_bucket_cnt: 2,
-    lock_resolve_cnt: 1,
-    region_retry_cnt: 4,
-    replication_lag_ms: 8,
     default_org_timeout_ms: Some(500),
     uptime_s: 77,
   }
@@ -38,14 +31,8 @@ fn metrics_export_the_expected_family() {
     "anydb_core_cnt{role=\"worker\"} 3",
     "anydb_conn{state=\"idle\"} 11",
     "anydb_conn{state=\"active\"} 2",
-    "anydb_tso_rtt_us 42",
     "anydb_billing_request_total 6",
     "anydb_billing_flush_total 5",
-    "anydb_paging_split_total 3",
-    "anydb_skip_bucket_total 2",
-    "anydb_lock_resolve_total 1",
-    "anydb_region_retry_total 4",
-    "anydb_replication_lag_ms 8",
     "anydb_default_org_timeout_ms 500",
     "anydb_uptime_seconds 77",
   ] {
@@ -132,13 +119,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
       idle_conn: 5,
       billing_request_cnt: 10,
       usage_flush_cnt: 2,
-      tso_us: 30,
-      cdc_lag_ms: 4,
-      paging_split_cnt: 1,
-      skip_bucket_cnt: 2,
-      lock_resolve_cnt: 1,
-      region_retry_cnt: 3,
-      replication_lag_ms: 6,
       uptime_s: 50,
     },
     CoreStatReport {
@@ -148,13 +128,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
       idle_conn: 7,
       billing_request_cnt: 15,
       usage_flush_cnt: 3,
-      tso_us: 80,
-      cdc_lag_ms: 12,
-      paging_split_cnt: 4,
-      skip_bucket_cnt: 5,
-      lock_resolve_cnt: 2,
-      region_retry_cnt: 1,
-      replication_lag_ms: 11,
       uptime_s: 65,
     },
   ];
@@ -163,13 +136,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
   assert_eq!(snap.idle_conn, 12);
   assert_eq!(snap.billing_request_cnt, 25);
   assert_eq!(snap.usage_flush_cnt, 5);
-  assert_eq!(snap.paging_split_cnt, 5);
-  assert_eq!(snap.skip_bucket_cnt, 7);
-  assert_eq!(snap.lock_resolve_cnt, 3);
-  assert_eq!(snap.region_retry_cnt, 4);
-  assert_eq!(snap.tso_us, 80);
-  assert_eq!(snap.cdc_lag_ms, 12);
-  assert_eq!(snap.replication_lag_ms, 11);
   assert_eq!(snap.uptime_s, 65);
 
   let ok = route_with_health("/healthz", &snap, true);

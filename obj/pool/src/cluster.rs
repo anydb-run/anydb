@@ -11,6 +11,7 @@ use tier_codec::LocalTierCodec;
 use crate::{
   catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
   error::{PoolErr, PoolResult},
+  heal_signal::RepairQueue,
   health::{DriveHealth, DriveHealthTracker, HealthCfg},
   stats::{KeyLock, StatsDelta},
   types::{
@@ -60,6 +61,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) aux_dirty: bool,
   pub(crate) stats_dirty_ops: u32,
   pub(crate) key_locks: KeyLock,
+  pub(crate) repair_queue: RepairQueue,
 }
 
 /// Single-threaded erasure-coded storage pool cluster with persistent version catalog.
@@ -92,6 +94,7 @@ impl<B, M> PoolCluster<B, M> {
         aux_dirty: false,
         stats_dirty_ops: 0,
         key_locks: KeyLock::default(),
+        repair_queue: RepairQueue::default(),
       })),
     }
   }
@@ -212,17 +215,28 @@ impl<B, M> PoolCluster<B, M> {
   /// Toggles the online flag of a specific drive endpoint across active pools.
   pub fn set_drive_online(&self, endpoint: &str, online: bool) -> bool {
     let mut state = self.state.borrow_mut();
+    let mut toggled = false;
+    let mut recovered = false;
     for pool in &mut state.pool_li {
       for set in &mut pool.set_li {
         for drive in &mut set.drive_li {
           if drive.endpoint.as_ref() == endpoint {
+            if !drive.online && online {
+              recovered = true;
+            }
             drive.online = online;
-            return true;
+            toggled = true;
           }
         }
       }
+      if toggled {
+        break;
+      }
     }
-    false
+    if recovered {
+      state.repair_queue.notify_sweep();
+    }
+    toggled
   }
 
   /// Step 1 of online expansion: validates candidate pool without altering routing.

@@ -15,7 +15,6 @@ fn build_raw_index_frame(sep_key: &[u8], raw_handle_val: &[u8]) -> Vec<u8> {
   out.extend_from_slice(&INDEX_MAGIC);
   out.extend_from_slice(&FORMAT_VER.to_le_bytes());
   out.push(0);
-  out.push(0);
   out.extend_from_slice(&1_u32.to_le_bytes());
   out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
   out.extend_from_slice(&payload);

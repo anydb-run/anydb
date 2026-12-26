@@ -17,10 +17,10 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
 };
-use anydb_fts_core::{TsQuery, TsVector};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
+use fts_kernel::{TsQuery, TsVector};
 use hio::MockRuntime;
 
 pub type TestError = Box<dyn StdError>;

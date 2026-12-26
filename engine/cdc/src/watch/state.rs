@@ -56,7 +56,7 @@ impl DirtyMeta {
         ..
       } = key
       {
-        // A coalesced table-lock burst forces TiKV verification instead of
+        // A coalesced table-lock burst forces durable verification instead of
         // risking a dropped conflicting mode bit.
         *pending = InvalidationKey::TableLock {
           org_id,

@@ -22,7 +22,7 @@ use mail_auth_core::DkimKeyring;
 use crate::{
   error::{Error, Result},
   model::MAIL_SCHEMA_LI,
-  model_infra::{MailAllocRow, MailAllocRowKey},
+  model_infra::{MailAllocCategory, MailAllocRow, MailAllocRowKey},
 };
 
 const DEFAULT_DB_ID: DatabaseId = DatabaseId::new(1);
@@ -175,20 +175,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   }
 
   /// Allocates one monotonic identifier under `category` in `mail_alloc` (249).
-  pub async fn alloc_id(&self, category: &str) -> Result<u64> {
-    if category.is_empty() {
-      return Err(Error::InvalidArgument("empty allocator category"));
-    }
+  pub async fn alloc_id(&self, category: MailAllocCategory) -> Result<u64> {
     let mut txn = self.begin_for(TenantId::ROOT, MailAllocRow::TABLE).await?;
-    let key = MailAllocRowKey {
-      category: category.to_owned(),
-    };
+    let code = category.code();
+    let key = MailAllocRowKey { category: code };
     let next = match MailAllocRow::get(&txn, &key).await? {
       Some(row) => row.next_id.max(1),
       None => 1,
     };
     let updated = MailAllocRow {
-      category: category.to_owned(),
+      category: code,
       next_id: next.saturating_add(1),
     };
     MailAllocRow::put(&mut txn, &updated).await?;

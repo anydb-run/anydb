@@ -87,7 +87,7 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       &out_raw,
       placement_for_size(out_raw.len()),
     );
-    let ev_payload = MailEventPayloadMirror {
+    let ev_payload = MailEventPayload {
       message_id: out_msg.message_id,
       outbox_id: outbox.outbox_id,
       account_id: acct.account_id,
@@ -95,6 +95,8 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       total_size_byte: out_raw.len() as u64,
       trace_id: 55,
       hop_depth: 1,
+      auth_result_mask: 0,
+      arc_status: 0,
     };
     let ev_entry = OutboxEntry {
       next_attempt_ms: 10,
@@ -110,14 +112,12 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       claim_gen: 0,
     }
     .with_envelope(&OutboxEnvelope {
-      origin_tenant_id: tid.get(),
       runner_tenant_id: tid.get(),
       engine_id: EngineId::MAIL.get(),
       source_path: String::from("mail/ref.example/bob"),
       event_kind: String::from("send"),
-      commit_ts: 10,
       trace_id: 55,
-      inline_payload: icode::encode(&ev_payload),
+      inline_payload: ev_payload.encode(),
       locator: Vec::new(),
       target_module: String::from("ops"),
       target_sub_path: String::from("/"),
@@ -352,8 +352,14 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
     // 1. Two distinct forward tasks produce distinct unique object keys (even for identical bytes).
     let raw_a = raw_mail("fwd-a", b"shared-payload");
     let raw_b = raw_mail("fwd-b", b"shared-payload");
-    let outbox_a_id = plane.alloc_id("mail_outbox_id").await.expect("id a");
-    let outbox_b_id = plane.alloc_id("mail_outbox_id").await.expect("id b");
+    let outbox_a_id = plane
+      .alloc_id(MailAllocCategory::Outbox)
+      .await
+      .expect("id a");
+    let outbox_b_id = plane
+      .alloc_id(MailAllocCategory::Outbox)
+      .await
+      .expect("id b");
     let key_a_text = forward_object_key(tid.get(), outbox_a_id);
     let key_b_text = forward_object_key(tid.get(), outbox_b_id);
     assert_ne!(key_a_text, key_b_text);
@@ -452,7 +458,10 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
 
     // 2. Worker action body (`account_id = 0`) uses worker_object_key, read_referenced_raw,
     //    defers while Table 99 event references it, and reclaims cleanly afterward.
-    let worker_msg_id = plane.alloc_id("mail_message_id").await.expect("worker id");
+    let worker_msg_id = plane
+      .alloc_id(MailAllocCategory::Message)
+      .await
+      .expect("worker id");
     let worker_raw = raw_mail("worker", b"worker-body-bytes");
     let worker_key_text = worker_object_key(tid.get(), worker_msg_id);
     let worker_key = ObjKey::parse(&worker_key_text).expect("worker key");
@@ -467,7 +476,7 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       &worker_raw,
       placement_for_size(worker_raw.len()),
     );
-    let worker_ev_payload = MailEventPayloadMirror {
+    let worker_ev_payload = MailEventPayload {
       message_id: worker_msg_id,
       outbox_id: 0,
       account_id: 0,
@@ -475,6 +484,8 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       total_size_byte: worker_raw.len() as u64,
       trace_id: 77,
       hop_depth: 1,
+      auth_result_mask: 0,
+      arc_status: 0,
     };
     let worker_ev = OutboxEntry {
       next_attempt_ms: 10,
@@ -490,14 +501,12 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       claim_gen: 0,
     }
     .with_envelope(&OutboxEnvelope {
-      origin_tenant_id: tid.get(),
       runner_tenant_id: tid.get(),
       engine_id: EngineId::MAIL.get(),
       source_path: String::from("mail/fwd.example"),
       event_kind: String::from("inbound"),
-      commit_ts: 10,
       trace_id: 77,
-      inline_payload: icode::encode(&worker_ev_payload),
+      inline_payload: worker_ev_payload.encode(),
       locator: Vec::new(),
       target_module: String::from("ops"),
       target_sub_path: String::from("/"),
@@ -574,5 +583,192 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       .expect("reclaim worker after event release");
     assert_eq!(rep_worker_done.deleted_obj_cnt, 1);
     assert!(matches!(obj.get(&worker_key).await, Err(ObjErr::NotFound)));
+  });
+}
+
+#[test]
+fn mail_event_payload_rejects_corrupt_magic_version_and_bytes() {
+  let payload = MailEventPayload {
+    message_id: 11,
+    outbox_id: 22,
+    account_id: 33,
+    raw_blob_ref: ObjBlobRef {
+      bucket_resource_id: 1,
+      obj_key_hash: 0x1234,
+      size_byte: 512,
+      content_hash: [0xAB; 32],
+      placement: Placement::Inline,
+    },
+    total_size_byte: 512,
+    trace_id: 44,
+    hop_depth: 2,
+    auth_result_mask: 0x05,
+    arc_status: 1,
+  };
+  let encoded = payload.encode();
+  assert_eq!(&encoded[..4], &MAIL_EVENT_PAYLOAD_MAGIC);
+  assert_eq!(encoded[4], MAIL_EVENT_PAYLOAD_VERSION);
+  assert_eq!(
+    MailEventPayload::decode(&encoded).expect("decode valid"),
+    payload
+  );
+
+  let mut bad_magic = encoded.clone();
+  bad_magic[0] ^= 0xFF;
+  assert!(matches!(
+    MailEventPayload::decode(&bad_magic),
+    Err(Error::InvalidRow(_))
+  ));
+
+  let mut bad_version = encoded.clone();
+  bad_version[4] = MAIL_EVENT_PAYLOAD_VERSION + 1;
+  assert!(matches!(
+    MailEventPayload::decode(&bad_version),
+    Err(Error::InvalidRow(_))
+  ));
+
+  assert!(matches!(
+    MailEventPayload::decode(&MAIL_EVENT_PAYLOAD_MAGIC),
+    Err(Error::InvalidRow(_))
+  ));
+
+  // Legacy unframed icode payload without magic/version must be rejected directly.
+  let unframed = icode::encode(&payload);
+  assert!(matches!(
+    MailEventPayload::decode(&unframed),
+    Err(Error::InvalidRow(_))
+  ));
+
+  let truncated = &encoded[..encoded.len() - 2];
+  assert!(matches!(
+    MailEventPayload::decode(truncated),
+    Err(Error::InvalidRow(_))
+  ));
+}
+
+#[test]
+fn mail_reclaim_rejects_corrupt_event_payload_without_fallback() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let plane = MailPlane::new(kv.clone(), obj).expect("plane");
+    let tid = tenant(71);
+
+    let msg_id = plane
+      .alloc_id(MailAllocCategory::Message)
+      .await
+      .expect("alloc msg");
+    plane
+      .register_worker_reclaim(tid, msg_id, 5)
+      .await
+      .expect("register reclaim");
+
+    let rel = KvRelEngine::new(kv);
+    rel.register_static_table(&OUTBOX_SCHEMA);
+    rel.register_table(anydb_mail_core::schema_to_table_meta(&OUTBOX_SCHEMA));
+    let mut legacy_payload = MailEventPayload::default().encode();
+    legacy_payload[4] = 99;
+    let ev_entry = OutboxEntry {
+      next_attempt_ms: 10,
+      event_id: 7701,
+      tenant_id: tid.get(),
+      rule_id: 1,
+      hop_depth: 1,
+      attempt: 1,
+      payload: Vec::new(),
+      truncated: false,
+      enqueued_ms: 10,
+      claim_owner: 0,
+      claim_gen: 0,
+    }
+    .with_envelope(&OutboxEnvelope {
+      runner_tenant_id: tid.get(),
+      engine_id: EngineId::MAIL.get(),
+      source_path: String::from("mail/corrupt.example"),
+      event_kind: String::from("receive"),
+      trace_id: 1,
+      inline_payload: legacy_payload,
+      locator: Vec::new(),
+      target_module: String::from("ops"),
+      target_sub_path: String::from("/"),
+      target_version: None,
+      max_depth: 3,
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      is_alert_rule: false,
+    });
+    let mut txn = rel
+      .begin(
+        tid,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        sys_table_id::OUTBOX,
+      )
+      .await
+      .expect("begin outbox");
+    OutboxEntry::put(&mut txn, &ev_entry)
+      .await
+      .expect("put outbox");
+    txn.commit().await.expect("commit outbox");
+
+    assert!(matches!(
+      plane.reclaim_unreferenced_objects(tid).await,
+      Err(Error::InvalidRow(_))
+    ));
+  });
+}
+
+#[test]
+fn mail_alloc_uses_single_byte_u8_primary_key() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let plane = MailPlane::new(kv, obj).expect("plane");
+
+    assert_eq!(MailAllocRow::SCHEMA.col_li[0].ty, SqlType::Uint1);
+    for (idx, category) in [
+      MailAllocCategory::Domain,
+      MailAllocCategory::Account,
+      MailAllocCategory::RouteRule,
+      MailAllocCategory::Outbox,
+      MailAllocCategory::Message,
+      MailAllocCategory::IpPool,
+      MailAllocCategory::CnameBase,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      assert_eq!(category.code() as usize, idx + 1);
+      assert_eq!(
+        MailAllocCategory::from_code(category.code()),
+        Some(category)
+      );
+      let id1 = plane.alloc_id(category).await.expect("first alloc");
+      let id2 = plane.alloc_id(category).await.expect("second alloc");
+      assert_eq!(id1, 1);
+      assert_eq!(id2, 2);
+
+      let txn = plane
+        .rel()
+        .begin(
+          TenantId::ROOT,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          MailAllocRow::TABLE,
+        )
+        .await
+        .expect("begin alloc read");
+      let key = MailAllocRowKey {
+        category: category.code(),
+      };
+      let row = MailAllocRow::get(&txn, &key)
+        .await
+        .expect("get alloc row")
+        .expect("alloc row exists");
+      assert_eq!(row.category, category.code());
+      assert_eq!(row.next_id, 3);
+    }
+    assert_eq!(MailAllocCategory::from_code(0), None);
+    assert_eq!(MailAllocCategory::from_code(8), None);
   });
 }

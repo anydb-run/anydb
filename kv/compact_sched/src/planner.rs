@@ -94,6 +94,8 @@ pub struct CompactionPlan {
   pub target_level: u8,
   /// Whether tombstones may be dropped (proven free of deeper overlapping SSTs).
   pub can_drop_tombstones: bool,
+  /// Persisted MVCC safe-point timestamp eligible for version folding (`None` when deeper levels overlap or unset).
+  pub gc_safe_point_ts: Option<u64>,
   /// Authoritative `(level, sst_id)` entries matching `input_sst_li`.
   pub input_level_li: Vec<(u8, SstId)>,
 }
@@ -102,12 +104,37 @@ pub struct CompactionPlan {
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionPlanner {
   policy: SchedPolicy,
+  gc_safe_point_ts: Option<u64>,
 }
 
 impl CompactionPlanner {
   /// Creates a planner configured with `policy`.
   pub fn new(policy: SchedPolicy) -> Self {
-    Self { policy }
+    Self {
+      policy,
+      gc_safe_point_ts: None,
+    }
+  }
+
+  /// Attaches an authoritative MVCC `gc_safe_point` TSO watermark for bottommost folding.
+  #[must_use]
+  pub const fn with_gc_safe_point(mut self, gc_safe_point_ts: u64) -> Self {
+    self.set_gc_safe_point(Some(gc_safe_point_ts));
+    self
+  }
+
+  /// Updates the configured MVCC `gc_safe_point` TSO watermark (`None` or `0` clears it).
+  pub const fn set_gc_safe_point(&mut self, gc_safe_point_ts: Option<u64>) {
+    self.gc_safe_point_ts = match gc_safe_point_ts {
+      Some(ts) if ts != 0 => Some(ts),
+      _ => None,
+    };
+  }
+
+  /// Returns the currently configured MVCC `gc_safe_point` TSO watermark.
+  #[must_use]
+  pub const fn gc_safe_point(&self) -> Option<u64> {
+    self.gc_safe_point_ts
   }
 
   /// Selects the next compaction plan without external in-flight exclusions.
@@ -122,6 +149,17 @@ impl CompactionPlanner {
     snap: &LevelSnapshot,
     in_flight: &BTreeSet<SstId>,
   ) -> Option<CompactionPlan> {
+    self.plan_with_gc_safe_point(snap, in_flight, self.gc_safe_point_ts)
+  }
+
+  /// Selects the next compaction plan carrying an explicit MVCC `gc_safe_point_ts` watermark.
+  pub fn plan_with_gc_safe_point(
+    &self,
+    snap: &LevelSnapshot,
+    in_flight: &BTreeSet<SstId>,
+    gc_safe_point_ts: Option<u64>,
+  ) -> Option<CompactionPlan> {
+    let safe_point = gc_safe_point_ts.filter(|&ts| ts != 0);
     if !snap.sst_li.iter().all(SstMeta::has_valid_bounds) {
       return None;
     }
@@ -135,7 +173,9 @@ impl CompactionPlanner {
       .collect();
     if l0_seeds.len() >= self.policy.l0_trigger_cnt {
       let target = 1.min(self.policy.max_level);
-      if let Some(plan) = self.build_overlap_plan(snap, l0_seeds, 0, target, in_flight) {
+      if let Some(plan) =
+        self.build_overlap_plan(snap, l0_seeds, (0, target), in_flight, safe_point)
+      {
         return Some(plan);
       }
     }
@@ -171,9 +211,13 @@ impl CompactionPlanner {
             .then_with(|| a.3.cmp(&b.3))
         });
         for (seed_idx, ..) in level_candidates {
-          if let Some(plan) =
-            self.build_overlap_plan(snap, vec![seed_idx], level, level + 1, in_flight)
-          {
+          if let Some(plan) = self.build_overlap_plan(
+            snap,
+            vec![seed_idx],
+            (level, level + 1),
+            in_flight,
+            safe_point,
+          ) {
             return Some(plan);
           }
         }
@@ -181,11 +225,21 @@ impl CompactionPlanner {
     }
 
     for (idx, sst) in snap.sst_li.iter().enumerate() {
+      let level_eligible = if safe_point.is_some() {
+        sst.level <= self.policy.max_level
+      } else {
+        sst.level < self.policy.max_level
+      };
       if sst.tombstone_ratio_pct() >= self.policy.tombstone_pct
-        && sst.level < self.policy.max_level
+        && level_eligible
         && !in_flight.contains(&sst.id)
-        && let Some(plan) =
-          self.build_overlap_plan(snap, vec![idx], sst.level, sst.level + 1, in_flight)
+        && let Some(plan) = self.build_overlap_plan(
+          snap,
+          vec![idx],
+          (sst.level, (sst.level + 1).min(self.policy.max_level)),
+          in_flight,
+          safe_point,
+        )
       {
         return Some(plan);
       }
@@ -220,9 +274,9 @@ impl CompactionPlanner {
     &self,
     snap: &LevelSnapshot,
     seed_indices: Vec<usize>,
-    src_level: u8,
-    target_level: u8,
+    (src_level, target_level): (u8, u8),
     in_flight: &BTreeSet<SstId>,
+    gc_safe_point_ts: Option<u64>,
   ) -> Option<CompactionPlan> {
     if seed_indices.is_empty() {
       return None;
@@ -292,6 +346,11 @@ impl CompactionPlanner {
       input_sst_li,
       target_level,
       can_drop_tombstones,
+      gc_safe_point_ts: if can_drop_tombstones {
+        gc_safe_point_ts
+      } else {
+        None
+      },
       input_level_li,
     })
   }

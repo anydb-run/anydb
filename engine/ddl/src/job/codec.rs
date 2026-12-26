@@ -1,11 +1,9 @@
-//! Forward-compatible `SYS_DDL_JOB` value codecs.
+//! `icode`-backed `SYS_DDL_JOB` codecs.
 //!
-//! Every persisted value is one [`EnvelopeWriter`] value: a fixed core body
-//! followed by an optional TLV trailer. A newer writer may append core bytes or
-//! non-critical trailer items; an older reader stops at its known core prefix
-//! and skips the rest, so a rolling upgrade never has to rewrite a job row.
+//! Every persisted job, checkpoint, and `ADD COLUMN` descriptor uses single-pass
+//! `icode` columnar encoding with trailing `#[icode(default)]` extension slots.
 
-use anydb_base::{ColId, EnvelopeReader, EnvelopeWriter};
+use anydb_base::ColId;
 use anydb_catalog::{
   ColumnMeta, IndexMeta, decode_column, decode_index, encode_column, encode_index,
   wire::{Reader as CatalogReader, Writer as CatalogWriter},
@@ -13,17 +11,8 @@ use anydb_catalog::{
 
 use crate::error::{Error, Result};
 
-/// Envelope version of one persisted [`DdlJob`].
-const JOB_ENVELOPE_VER: u8 = 2;
-/// Envelope version of one persisted [`JobCheckpoint`].
-const CHECKPOINT_ENVELOPE_VER: u8 = 3;
-/// Envelope version of one persisted [`AddColumnJobSpec`].
-const ADD_COLUMN_ENVELOPE_VER: u8 = 1;
-/// Non-critical trailer item carrying the opaque job payload.
-const JOB_PAYLOAD_TLV: u16 = 1;
-
 /// Operation requested by one DDL job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 #[repr(u8)]
 pub enum DdlKind {
   /// Create a table and publish its descriptor.
@@ -45,25 +34,8 @@ pub enum DdlKind {
   AddColumn = 7,
 }
 
-impl DdlKind {
-  /// Decodes the on-disk discriminant.
-  pub fn from_u8(raw: u8) -> Result<Self> {
-    Ok(match raw {
-      0 => Self::CreateTable,
-      1 => Self::AlterTable,
-      2 => Self::TruncateTable,
-      3 => Self::DropTable,
-      4 => Self::CreateIndex,
-      5 => Self::DropIndex,
-      6 => Self::FlashbackTable,
-      7 => Self::AddColumn,
-      _ => return Err(Error::InvalidJob("unknown DDL kind")),
-    })
-  }
-}
-
 /// Execution mode persisted with one durable `ADD COLUMN` job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 #[repr(u8)]
 pub enum AddColumnMode {
   /// Proven constant/stable missing value or nullable column; zero row writes.
@@ -79,17 +51,6 @@ pub enum AddColumnMode {
 }
 
 impl AddColumnMode {
-  /// Decodes the on-disk discriminant.
-  pub fn from_u8(raw: u8) -> Result<Self> {
-    Ok(match raw {
-      0 => Self::MetadataOnly,
-      1 => Self::VolatileBackfill,
-      2 => Self::GeneratedBackfill,
-      3 => Self::ValidateNotNull,
-      _ => return Err(Error::InvalidJob("unknown add-column mode")),
-    })
-  }
-
   /// Whether this mode must stop at `WriteReorg` before publishing `Public`.
   #[inline]
   pub const fn needs_barrier(self) -> bool {
@@ -123,83 +84,75 @@ pub struct AddColumnJobSpec {
   pub applied_n: u64,
 }
 
+#[derive(icode::Encode)]
+struct WireAddColumnSpecEnc<'a> {
+  job_id: u64,
+  table_version: u64,
+  mode: AddColumnMode,
+  handle_col: u32,
+  applied_n: u64,
+  cursor: &'a [u8],
+  column_raw: &'a [u8],
+  enum_type_oid: Option<u32>,
+  has_non_finite_numeric: bool,
+  #[icode(default)]
+  reserved: Option<&'a [u8]>,
+}
+
+#[derive(icode::Decode)]
+struct WireAddColumnSpecDec {
+  job_id: u64,
+  table_version: u64,
+  mode: AddColumnMode,
+  handle_col: u32,
+  applied_n: u64,
+  cursor: Vec<u8>,
+  column_raw: Vec<u8>,
+  enum_type_oid: Option<u32>,
+  has_non_finite_numeric: bool,
+  #[icode(default)]
+  reserved: Option<Vec<u8>>,
+}
+
 impl AddColumnJobSpec {
   /// Encodes the full add-column job specification.
   pub fn encode(&self) -> Result<Vec<u8>> {
-    let mut out = EnvelopeWriter::new(ADD_COLUMN_ENVELOPE_VER, 0);
-    {
-      let core = out.core()?;
-      core.u64(self.job_id);
-      core.u64(self.table_version);
-      core.u8(self.mode as u8);
-      core.u32(self.handle_col.get());
-      core.u64(self.applied_n);
-      core.raw(&self.cursor)?;
-      let mut writer = CatalogWriter::with_capacity(64);
-      encode_column(&mut writer, &self.column)?;
-      match self.column.enum_type_oid {
-        Some(oid) => {
-          writer.u8(1);
-          writer.u32(oid);
-        }
-        None => writer.u8(0),
-      }
-      writer.u8(u8::from(self.column.has_non_finite_numeric));
-      core.raw(&writer.buf)?;
-    }
-    Ok(out.finish()?)
+    let mut writer = CatalogWriter::with_capacity(64);
+    encode_column(&mut writer, &self.column)?;
+    Ok(icode::encode(&WireAddColumnSpecEnc {
+      job_id: self.job_id,
+      table_version: self.table_version,
+      mode: self.mode,
+      handle_col: self.handle_col.get(),
+      applied_n: self.applied_n,
+      cursor: &self.cursor,
+      column_raw: &writer.buf,
+      enum_type_oid: self.column.enum_type_oid,
+      has_non_finite_numeric: self.column.has_non_finite_numeric,
+      reserved: None,
+    }))
   }
 
   /// Decodes a persisted add-column job specification.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let mut envelope = EnvelopeReader::parse(raw)?;
-    if envelope.version() != ADD_COLUMN_ENVELOPE_VER {
-      return Err(Error::InvalidJob("unknown add-column job version"));
+    let wire: WireAddColumnSpecDec =
+      icode::decode(raw).map_err(|_| Error::InvalidJob("invalid add-column job payload"))?;
+    let _ = wire.reserved;
+    let mut reader = CatalogReader::new(&wire.column_raw);
+    let mut column = decode_column(&mut reader)?;
+    if !reader.is_empty() {
+      return Err(Error::InvalidJob("trailing bytes in add-column column"));
     }
-    let (job_id, table_version, mode, handle_col, applied_n, cursor, column) = {
-      let core = envelope.core();
-      let job_id = core.u64()?;
-      let table_version = core.u64()?;
-      let mode = AddColumnMode::from_u8(core.u8()?)?;
-      let handle_col = ColId::new(core.u32()?);
-      let applied_n = core.u64()?;
-      let cursor = core.raw()?.to_vec();
-      let col_raw = core.raw()?;
-      let mut reader = CatalogReader::new(col_raw);
-      let mut column = decode_column(&mut reader)?;
-      column.enum_type_oid = match reader.u8()? {
-        0 => None,
-        1 => Some(reader.u32()?),
-        _ => return Err(Error::InvalidJob("invalid enum oid flag in add-column job")),
-      };
-      column.has_non_finite_numeric = match reader.u8()? {
-        0 => false,
-        1 => true,
-        _ => {
-          return Err(Error::InvalidJob(
-            "invalid non-finite flag in add-column job",
-          ));
-        }
-      };
-      (
-        job_id,
-        table_version,
-        mode,
-        handle_col,
-        applied_n,
-        cursor,
-        column,
-      )
-    };
-    skip_trailer(&mut envelope)?;
+    column.enum_type_oid = wire.enum_type_oid;
+    column.has_non_finite_numeric = wire.has_non_finite_numeric;
     Ok(Self {
-      job_id,
-      table_version,
+      job_id: wire.job_id,
+      table_version: wire.table_version,
       column,
-      mode,
-      handle_col,
-      cursor,
-      applied_n,
+      mode: wire.mode,
+      handle_col: ColId::new(wire.handle_col),
+      cursor: wire.cursor,
+      applied_n: wire.applied_n,
     })
   }
 
@@ -220,7 +173,7 @@ impl AddColumnJobSpec {
 }
 
 /// Lifecycle of one queued job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 #[repr(u8)]
 pub enum DdlJobState {
   /// Waiting for its shard worker.
@@ -235,17 +188,6 @@ pub enum DdlJobState {
 }
 
 impl DdlJobState {
-  /// Decodes the on-disk discriminant.
-  pub fn from_u8(raw: u8) -> Result<Self> {
-    Ok(match raw {
-      0 => Self::Pending,
-      1 => Self::Running,
-      2 => Self::Done,
-      3 => Self::Failed,
-      _ => return Err(Error::InvalidJob("unknown DDL state")),
-    })
-  }
-
   /// Whether the job no longer occupies the active queue.
   #[inline]
   pub const fn is_terminal(self) -> bool {
@@ -266,56 +208,69 @@ pub struct JobCheckpoint {
   /// Rows applied before `cursor`.
   pub applied_n: u64,
   /// Index definition this job was created for.
-  ///
-  /// Persisting the definition with the job makes the first submitted state
-  /// self-describing: a fresh worker can rebuild the descriptor even when a
-  /// crash landed between the job commit and the first descriptor commit.
   pub index: Option<IndexMeta>,
+}
+
+#[derive(icode::Encode)]
+struct WireCheckpointEnc<'a> {
+  object_id: u64,
+  applied_n: u64,
+  cursor: &'a [u8],
+  index_raw: Option<&'a [u8]>,
+  #[icode(default)]
+  reserved: Option<&'a [u8]>,
+}
+
+#[derive(icode::Decode)]
+struct WireCheckpointDec {
+  object_id: u64,
+  applied_n: u64,
+  cursor: Vec<u8>,
+  index_raw: Option<Vec<u8>>,
+  #[icode(default)]
+  reserved: Option<Vec<u8>>,
 }
 
 impl JobCheckpoint {
   /// Encodes the checkpoint into a job payload.
   pub fn encode(&self) -> Result<Vec<u8>> {
-    let mut out = EnvelopeWriter::new(CHECKPOINT_ENVELOPE_VER, 0);
-    {
-      let core = out.core()?;
-      core.u64(self.object_id);
-      core.u64(self.applied_n);
-      core.raw(&self.cursor)?;
-      core.bool(self.index.is_some());
-      if let Some(index) = &self.index {
-        encode_index(core, index)?;
+    let index_buf = match &self.index {
+      Some(index) => {
+        let mut writer = CatalogWriter::with_capacity(64);
+        encode_index(&mut writer, index)?;
+        Some(writer.buf)
       }
-    }
-    Ok(out.finish()?)
+      None => None,
+    };
+    Ok(icode::encode(&WireCheckpointEnc {
+      object_id: self.object_id,
+      applied_n: self.applied_n,
+      cursor: &self.cursor,
+      index_raw: index_buf.as_deref(),
+      reserved: None,
+    }))
   }
 
   /// Decodes a job payload into a checkpoint.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let mut envelope = EnvelopeReader::parse(raw)?;
-    if envelope.version() != CHECKPOINT_ENVELOPE_VER {
-      return Err(Error::InvalidJob("unknown DDL checkpoint version"));
-    }
-    let (object_id, applied_n, cursor, index) = {
-      let core = envelope.core();
-      let object_id = core.u64()?;
-      let applied_n = core.u64()?;
-      let cursor = core.raw()?.to_vec();
-      let index = if core.bool()? {
-        let mut reader = CatalogReader::from_wire(*core);
-        let index = decode_index(&mut reader)?;
-        *core = *reader;
-        Some(index)
-      } else {
-        None
-      };
-      (object_id, applied_n, cursor, index)
+    let wire: WireCheckpointDec =
+      icode::decode(raw).map_err(|_| Error::InvalidJob("invalid DDL checkpoint payload"))?;
+    let _ = wire.reserved;
+    let index = match wire.index_raw.as_deref() {
+      Some(buf) => {
+        let mut reader = CatalogReader::new(buf);
+        let decoded = decode_index(&mut reader)?;
+        if !reader.is_empty() {
+          return Err(Error::InvalidJob("trailing bytes in DDL checkpoint index"));
+        }
+        Some(decoded)
+      }
+      None => None,
     };
-    skip_trailer(&mut envelope)?;
     Ok(Self {
-      object_id,
-      applied_n,
-      cursor,
+      object_id: wire.object_id,
+      applied_n: wire.applied_n,
+      cursor: wire.cursor,
       index,
     })
   }
@@ -338,8 +293,36 @@ pub struct DdlJob {
   pub kind: DdlKind,
   /// Lifecycle state.
   pub state: DdlJobState,
-  /// Opaque operation payload, normally one [`JobCheckpoint`].
+  /// Operation payload, normally one encoded [`JobCheckpoint`] or [`AddColumnJobSpec`].
   pub payload: Vec<u8>,
+}
+
+#[derive(icode::Encode)]
+struct WireDdlJobEnc<'a> {
+  job_id: u64,
+  org_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  table_id: u64,
+  kind: DdlKind,
+  state: DdlJobState,
+  payload: &'a [u8],
+  #[icode(default)]
+  reserved: Option<&'a [u8]>,
+}
+
+#[derive(icode::Decode)]
+struct WireDdlJobDec {
+  job_id: u64,
+  org_id: u64,
+  db_id: u64,
+  schema_id: u64,
+  table_id: u64,
+  kind: DdlKind,
+  state: DdlJobState,
+  payload: Vec<u8>,
+  #[icode(default)]
+  reserved: Option<Vec<u8>>,
 }
 
 impl DdlJob {
@@ -366,55 +349,33 @@ impl DdlJob {
 
   /// Encodes the job value.
   pub fn encode(&self) -> Result<Vec<u8>> {
-    let mut out = EnvelopeWriter::new(JOB_ENVELOPE_VER, 0);
-    {
-      let core = out.core()?;
-      core.u64(self.job_id);
-      core.u64(self.org_id);
-      core.u64(self.db_id);
-      core.u64(self.schema_id);
-      core.u64(self.table_id);
-      core.u8(self.kind as u8);
-      core.u8(self.state as u8);
-    }
-    if !self.payload.is_empty() {
-      out.tlv(JOB_PAYLOAD_TLV, &self.payload)?;
-    }
-    Ok(out.finish()?)
+    Ok(icode::encode(&WireDdlJobEnc {
+      job_id: self.job_id,
+      org_id: self.org_id,
+      db_id: self.db_id,
+      schema_id: self.schema_id,
+      table_id: self.table_id,
+      kind: self.kind,
+      state: self.state,
+      payload: &self.payload,
+      reserved: None,
+    }))
   }
 
   /// Decodes a job value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let mut envelope = EnvelopeReader::parse(raw)?;
-    if envelope.version() != JOB_ENVELOPE_VER {
-      return Err(Error::InvalidJob("unknown DDL job version"));
-    }
-    let (job_id, org_id, db_id, schema_id, table_id, kind, state) = {
-      let core = envelope.core();
-      let job_id = core.u64()?;
-      let org_id = core.u64()?;
-      let db_id = core.u64()?;
-      let schema_id = core.u64()?;
-      let table_id = core.u64()?;
-      let kind = DdlKind::from_u8(core.u8()?)?;
-      let state = DdlJobState::from_u8(core.u8()?)?;
-      (job_id, org_id, db_id, schema_id, table_id, kind, state)
-    };
-    let mut payload = Vec::new();
-    while let Some(item) = envelope.next_tlv(&[JOB_PAYLOAD_TLV])? {
-      if item.id() == JOB_PAYLOAD_TLV {
-        payload = item.payload().to_vec();
-      }
-    }
+    let wire: WireDdlJobDec =
+      icode::decode(raw).map_err(|_| Error::InvalidJob("invalid DDL job payload"))?;
+    let _ = wire.reserved;
     Ok(Self {
-      job_id,
-      org_id,
-      db_id,
-      schema_id,
-      table_id,
-      kind,
-      state,
-      payload,
+      job_id: wire.job_id,
+      org_id: wire.org_id,
+      db_id: wire.db_id,
+      schema_id: wire.schema_id,
+      table_id: wire.table_id,
+      kind: wire.kind,
+      state: wire.state,
+      payload: wire.payload,
     })
   }
 
@@ -439,10 +400,4 @@ impl DdlJob {
     self.payload = spec.encode()?;
     Ok(())
   }
-}
-
-/// Skips every trailer item, rejecting an unknown critical tag.
-fn skip_trailer(envelope: &mut EnvelopeReader<'_>) -> Result<()> {
-  while envelope.next_tlv(&[])?.is_some() {}
-  Ok(())
 }

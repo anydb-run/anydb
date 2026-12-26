@@ -102,94 +102,160 @@ pub struct TopoDelta {
   pub op_li: Vec<TopoOp>,
 }
 
-const DELTA_WIRE_VERSION: u8 = 2;
-
-#[derive(Encode, Decode)]
-pub(crate) struct WireOverride {
-  pub(crate) owner: u64,
-  pub(crate) epoch: u64,
-  pub(crate) expire_ms: Option<u64>,
-  pub(crate) reason: u8,
+/// Wire representation of [`OwnerOverride`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
+pub struct WireOverride {
+  /// Target owning node id.
+  pub owner: u64,
+  /// Lease or fencing epoch.
+  pub epoch: u64,
+  /// Optional expiration timestamp in milliseconds.
+  pub expire_ms: Option<u64>,
+  /// Encoded [`OverrideReason`] tag.
+  pub reason: u8,
 }
 
-#[derive(Encode, Decode)]
-pub(crate) enum WireIp {
+/// Wire representation of an IP socket endpoint address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub enum WireIp {
+  /// IPv4 socket address.
   V4 {
+    /// Four IPv4 octets.
     ip: [u8; 4],
+    /// TCP/UDP port.
     port: u16,
   },
+  /// IPv6 socket address.
   V6 {
+    /// Sixteen IPv6 octets.
     ip: [u8; 16],
+    /// TCP/UDP port.
     port: u16,
+    /// IPv6 flow label.
     flowinfo: u32,
+    /// IPv6 scope identifier.
     scope_id: u32,
   },
 }
 
-#[derive(Encode, Decode)]
-pub(crate) struct WireEndpoint {
-  addr: WireIp,
-  net_class: u8,
-  plane: u8,
-  nic_group: u8,
-  weight: u16,
+impl Default for WireIp {
+  #[inline]
+  fn default() -> Self {
+    Self::V4 {
+      ip: [0; 4],
+      port: 0,
+    }
+  }
 }
 
-#[derive(Encode, Decode)]
-pub(crate) struct WireLocality {
-  region: u16,
-  dc: u16,
-  rack: u16,
-  jurisdiction_tag: u8,
-  jurisdiction_custom: u8,
+/// Wire representation of [`NodeEndpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
+pub struct WireEndpoint {
+  /// Socket address.
+  pub addr: WireIp,
+  /// Network class tag.
+  pub net_class: u8,
+  /// Traffic plane mask.
+  pub plane: u8,
+  /// NIC hardware group id.
+  pub nic_group: u8,
+  /// Relative routing weight.
+  pub weight: u16,
 }
 
-#[derive(Encode, Decode)]
-struct WireEndpointVec {
-  ep_li: Vec<WireEndpoint>,
+/// Wire representation of [`Locality`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
+pub struct WireLocality {
+  /// Region identifier.
+  pub region: u16,
+  /// Data center identifier.
+  pub dc: u16,
+  /// Rack identifier.
+  pub rack: u16,
+  /// Built-in jurisdiction tag.
+  pub jurisdiction_tag: u8,
+  /// Custom jurisdiction tag.
+  pub jurisdiction_custom: u8,
 }
 
-#[derive(Encode, Decode)]
-pub(crate) struct WireMember {
-  pub(crate) id: u64,
-  pub(crate) incarnation: u64,
-  pub(crate) locality: WireLocality,
-  pub(crate) endpoint_li: Vec<WireEndpoint>,
-  pub(crate) state: u8,
-  pub(crate) roles: u16,
-  pub(crate) ready_roles: u16,
-  pub(crate) last_seen_ms: u64,
+/// Wire representation of [`MemberInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
+pub struct WireMember {
+  /// Target node id.
+  pub id: u64,
+  /// Monotonic process incarnation.
+  pub incarnation: u64,
+  /// Fault-domain and compliance locality.
+  pub locality: WireLocality,
+  /// Reachable network endpoints.
+  pub endpoint_li: Vec<WireEndpoint>,
+  /// Encoded [`MemberState`] tag.
+  pub state: u8,
+  /// Enabled startup roles mask.
+  pub roles: u16,
+  /// Caught-up ready roles mask.
+  pub ready_roles: u16,
+  /// Last seen timestamp in milliseconds.
+  pub last_seen_ms: u64,
 }
 
-#[derive(Encode, Decode)]
-enum WireTopoOp {
+/// Wire representation of [`TopoOp`].
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum WireTopoOp {
+  /// Creates or updates a member record.
   UpsertMember(WireMember),
+  /// Installs or replaces a shard override.
   SetShardOverride {
+    /// Target shard id.
     shard: u64,
+    /// Override entry.
     entry: WireOverride,
   },
+  /// Clears a shard override.
   ClearShardOverride {
+    /// Target shard id.
     shard: u64,
   },
+  /// Installs or replaces a prefix override.
   SetPrefixOverride {
+    /// Raw key prefix bytes.
     prefix: Vec<u8>,
+    /// Target isolated shard id.
     target_shard: u64,
+    /// Override entry.
     entry: WireOverride,
   },
+  /// Clears a prefix override.
   ClearPrefixOverride {
+    /// Raw key prefix bytes.
     prefix: Vec<u8>,
   },
 }
 
-#[derive(Encode, Decode)]
-struct WireTopoDelta {
-  version: u8,
-  ver: u64,
-  op_li: Vec<WireTopoOp>,
+impl Default for WireTopoOp {
+  #[inline]
+  fn default() -> Self {
+    Self::ClearShardOverride { shard: 0 }
+  }
 }
 
+/// Wire representation of [`TopoDelta`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
+pub struct WireTopoDelta {
+  /// Monotonic contiguous topology commit version.
+  pub ver: u64,
+  /// Ordered mutations applied in this commit version.
+  pub op_li: Vec<WireTopoOp>,
+}
+
+/// Converts a domain [`Locality`] into its typed [`WireLocality`].
 #[inline]
-pub(crate) fn to_wire_locality(loc: Locality) -> WireLocality {
+pub fn to_wire_locality(loc: Locality) -> WireLocality {
   let (region, dc, rack, jurisdiction_tag, jurisdiction_custom) = loc.to_raw_parts();
   WireLocality {
     region,
@@ -200,8 +266,9 @@ pub(crate) fn to_wire_locality(loc: Locality) -> WireLocality {
   }
 }
 
+/// Validates and restores a domain [`Locality`] from [`WireLocality`].
 #[inline]
-pub(crate) fn from_wire_locality(wire: WireLocality) -> TopoResult<Locality> {
+pub fn from_wire_locality(wire: WireLocality) -> TopoResult<Locality> {
   Locality::from_raw_parts(
     wire.region,
     wire.dc,
@@ -212,8 +279,9 @@ pub(crate) fn from_wire_locality(wire: WireLocality) -> TopoResult<Locality> {
   .map_err(|_| TopoErr::Codec("invalid locality"))
 }
 
+/// Converts a [`NodeEndpointSet`] into a `Vec<WireEndpoint>`.
 #[inline]
-pub(crate) fn to_wire_endpoint_li(set: &NodeEndpointSet) -> Vec<WireEndpoint> {
+pub fn to_wire_endpoint_li(set: &NodeEndpointSet) -> Vec<WireEndpoint> {
   set
     .as_slice()
     .iter()
@@ -238,8 +306,9 @@ pub(crate) fn to_wire_endpoint_li(set: &NodeEndpointSet) -> Vec<WireEndpoint> {
     .collect()
 }
 
+/// Validates and restores a [`NodeEndpointSet`] from `Vec<WireEndpoint>`.
 #[inline]
-pub(crate) fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<NodeEndpointSet> {
+pub fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<NodeEndpointSet> {
   let mut ep_li = Vec::with_capacity(raw_li.len());
   for item in raw_li {
     let addr = match item.addr {
@@ -269,16 +338,14 @@ pub(crate) fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<Nod
 
 /// Encodes a validated [`NodeEndpointSet`] deterministically with `icode`.
 pub fn encode_endpoint_set(set: &NodeEndpointSet) -> Vec<u8> {
-  icode::encode(&WireEndpointVec {
-    ep_li: to_wire_endpoint_li(set),
-  })
+  icode::encode(&to_wire_endpoint_li(set))
 }
 
 /// Decodes and validates a [`NodeEndpointSet`] from `icode` bytes.
 pub fn decode_endpoint_set(bytes: &[u8]) -> TopoResult<NodeEndpointSet> {
-  let wire: WireEndpointVec =
+  let raw_li: Vec<WireEndpoint> =
     icode::decode(bytes).map_err(|_| TopoErr::Codec("endpoint decode failed"))?;
-  from_wire_endpoint_li(wire.ep_li)
+  from_wire_endpoint_li(raw_li)
 }
 
 /// Convenience helper for wrapping a single `SocketAddr` into a `NodeEndpointSet` on `PlaneMask::ALL`.
@@ -381,8 +448,8 @@ pub(crate) fn member_from_wire(wire: WireMember, ver: TopoVer) -> TopoResult<Mem
 }
 
 impl TopoDelta {
-  /// Encodes this topology delta into a deterministic `icode` binary payload.
-  pub fn encode(&self) -> Vec<u8> {
+  /// Converts this delta into its typed `icode` wire representation.
+  pub fn to_wire(&self) -> WireTopoDelta {
     let op_li = self
       .op_li
       .iter()
@@ -425,19 +492,14 @@ impl TopoDelta {
         },
       })
       .collect();
-    icode::encode(&WireTopoDelta {
-      version: DELTA_WIRE_VERSION,
+    WireTopoDelta {
       ver: self.ver.0,
       op_li,
-    })
+    }
   }
 
-  /// Decodes a [`TopoDelta`] from an `icode` binary payload.
-  pub fn decode(bytes: &[u8]) -> TopoResult<Self> {
-    let wire: WireTopoDelta = icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
-    if wire.version != DELTA_WIRE_VERSION {
-      return Err(TopoErr::Codec("unsupported delta version"));
-    }
+  /// Validates and restores a [`TopoDelta`] from its typed `icode` wire representation.
+  pub fn from_wire(wire: WireTopoDelta) -> TopoResult<Self> {
     let mut op_li = Vec::with_capacity(wire.op_li.len());
     for op in wire.op_li {
       op_li.push(match op {
@@ -474,5 +536,16 @@ impl TopoDelta {
       ver: TopoVer(wire.ver),
       op_li,
     })
+  }
+
+  /// Encodes this topology delta into a deterministic `icode` binary payload.
+  pub fn encode(&self) -> Vec<u8> {
+    icode::encode(&self.to_wire())
+  }
+
+  /// Decodes a [`TopoDelta`] from an `icode` binary payload.
+  pub fn decode(bytes: &[u8]) -> TopoResult<Self> {
+    let wire: WireTopoDelta = icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
+    Self::from_wire(wire)
   }
 }

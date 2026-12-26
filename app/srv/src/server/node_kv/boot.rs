@@ -5,21 +5,20 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use {
-  anydb_cache_hybrid::{HybridAdmit, HybridCache, TinyLfuAdmission, open_region_cache},
   anydb_cluster_route::ClusterRouter,
   anydb_cluster_topo::{TopoSnapshot, TopoView},
+  anydb_kv_format::DEFAULT_BLOCK_SIZE,
+  anydb_kv_lsm::DEFAULT_MEMTABLE_MAX_BYTE,
   anydb_kv_rpc::KvRpcClient,
   anydb_kv_shard::{HotCfg, RemoteLeaseClient, ShardMgr},
   anydb_spi_cluster::{LeaseGrant, NodeRoleMask},
   anydb_spi_type::{Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId},
   core::{cell::OnceCell, time::Duration},
-  hio::{Either, select, try_spawn_local_in},
-  hio_cache::{HybridCfg, RegionCfg},
+  hio::{Either, select},
   hio_chan::mpmc,
   hio_sync::Notify,
-  ihash::{HashSet, HashSetExt},
   std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Instant,
   },
@@ -50,7 +49,6 @@ use super::super::{
     allocate_incarnation_from_seeds, announce_to_seeds, bind_client_ep_for, sync_peer_pool,
     target_for_kv_client,
   },
-  sched::BACKGROUND_GROUP,
 };
 use super::{
   super::{
@@ -66,15 +64,6 @@ use crate::{
   error::{Error, Result},
   role::ResolvedRoles,
 };
-
-#[cfg(feature = "role-kv")]
-const DEFAULT_CACHE_WRITE_BPS: u64 = 128 * 1024 * 1024;
-#[cfg(feature = "role-kv")]
-const DEFAULT_CACHE_WRITE_BURST_BYTE: u64 = 16 * 1024 * 1024;
-#[cfg(feature = "role-kv")]
-const TYPICAL_SST_BLOCK_BYTE: u64 = 8 * 1024;
-#[cfg(feature = "role-kv")]
-const MIN_EXPECTED_BLOCKS: u64 = 256;
 
 #[cfg(feature = "role-kv")]
 fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> {
@@ -111,7 +100,7 @@ fn resolve_authoritative_startup_shards(
   if cfg.node.consensus_learner {
     return Vec::new();
   }
-  let (mut seen, mut out_li) = (HashSet::new(), Vec::new());
+  let (mut seen, mut out_li) = (BTreeSet::new(), Vec::new());
   for &(shard, ov, _) in &snap.shard_override_li {
     if ov.owner == spi_node && shard.0 < u64::from(shard_count) && seen.insert(shard.0) {
       out_li.push(shard.0);
@@ -224,17 +213,17 @@ async fn build_core_boot_plan(
   );
   let self_ep_li = NodeEndpointSet::from_addr(self_kv_sock, NetClass::Private, PlaneMask::ALL)
     .map_err(|err| Error::Invalid(format!("invalid self kv endpoint: {err}")))?;
-  let mut shard_count = cfg
-    .node
-    .shard_count
-    .unwrap_or_else(|| {
+  let mut shard_count = match cfg.node.shard_count {
+    Some(cnt) => cnt,
+    None => {
       if topo_seed_li.is_empty() {
         u32::try_from(mesh.total_cores).unwrap_or(1).max(1)
       } else {
         DEFAULT_VIRTUAL_SHARD_CNT
       }
-    })
-    .max(1);
+    }
+  }
+  .max(1);
   let (incarnation, snap) = if !topo_seed_li.is_empty() {
     let (inc, sc, remote_snap) = allocate_incarnation_from_seeds(
       &topo_seed_li,
@@ -454,10 +443,7 @@ pub async fn boot_node_kv_with_mesh(
           KvNodeMesh::new(1, 1)
         }
       };
-      let CacheBudgetPlan {
-        dram_cap,
-        zone_bytes,
-      } = mesh.cache_budget()?;
+      let budget_plan = mesh.cache_budget()?;
       if core_idx == 0 {
         handles.push(mesh.topo.spawn_actor(stop)?);
         handles.push(mesh.spawn_mesh_actor(stop)?);
@@ -474,47 +460,32 @@ pub async fn boot_node_kv_with_mesh(
       let base_dir = cfg.engine.data_dir.as_ref().ok_or_else(|| {
         Error::Invalid(String::from("role-kv requires data_dir for region cache"))
       })?;
-      let mut region_cfg = RegionCfg::new(
-        base_dir.join(format!("cache-core-{core_idx}")),
-        4,
-        zone_bytes,
-      );
-      region_cfg.direct = true;
-      region_cfg.fixed_buf_slots = 64;
-      let region = open_region_cache(hio::current_driver(), region_cfg)
-        .await
-        .map_err(|err| Error::Server(format!("region cache open failed: {err}")))?;
-      let expected_blocks =
-        usize::try_from((zone_bytes / TYPICAL_SST_BLOCK_BYTE).max(MIN_EXPECTED_BLOCKS))
-          .unwrap_or(usize::MAX);
-      let cache = HybridCache::with_cfg(
-        HybridCfg::new(dram_cap)
-          .with_write_throttle(DEFAULT_CACHE_WRITE_BPS, DEFAULT_CACHE_WRITE_BURST_BYTE),
-        region,
+      let clamped_plan =
+        cache_budget::clamp_budget_for_dir(budget_plan, mesh.total_cores, base_dir)
+          .map_err(Error::Invalid)?;
+      let admin_ctrl = (core_idx == 0).then(|| mesh.cache_ctrl());
+      let (cache, cache_ctrl_h) = cache_budget::open_core_hybrid_cache(
+        cache_budget::HybridCacheOpenCfg {
+          base_dir,
+          core_idx,
+          plan: clamped_plan,
+          admin_ctrl,
+        },
         obj_store.clone(),
-        HybridAdmit::from(TinyLfuAdmission::new(expected_blocks)),
-      );
-      let close_cache = cache.clone();
-      let close_stop = stop.clone();
-      handles.push(
-        try_spawn_local_in(BACKGROUND_GROUP, async move {
-          close_stop.wait().await;
-          if let Err(err) = close_cache.close().await {
-            log::warn!("hybrid cache shutdown close failed: {err}");
-          }
-          Ok(())
-        })
-        .map_err(|err| Error::Server(format!("failed to spawn cache shutdown drain: {err}")))?,
-      );
+        mesh.cache_ctrl_rx_li[core_idx].clone(),
+        stop,
+      )
+      .await?;
+      let cache_for_close = cache.clone();
+      let lease_ttl_ms = super::resolve_lease_ttl_ms(cfg)?;
       let mgr = Rc::new(
-        ShardMgr::new(
-          spi_node,
-          DEFAULT_LEASE_TTL_MS,
-          obj_store,
-          cache,
-          HotCfg::default(),
-        )
-        .map_err(|err| Error::Server(format!("ShardMgr init failed: {err}")))?,
+        ShardMgr::new(spi_node, lease_ttl_ms, obj_store, cache, HotCfg::default())
+          .map(|mgr| {
+            mgr
+              .with_lsm_limits(DEFAULT_MEMTABLE_MAX_BYTE, DEFAULT_BLOCK_SIZE)
+              .with_wal_cache_budget(clamped_plan.dram_cap)
+          })
+          .map_err(|err| Error::Server(format!("ShardMgr init failed: {err}")))?,
       );
 
       let lease_auth = {
@@ -572,7 +543,7 @@ pub async fn boot_node_kv_with_mesh(
           AcquireLeaseOpts {
             shard: ShardId::new(sid),
             self_node: spi_node,
-            budget: Duration::from_millis(DEFAULT_LEASE_TTL_MS + 5_000),
+            budget: Duration::from_millis(lease_ttl_ms.saturating_add(5_000)),
             retry_quorum: true,
           },
           stop,
@@ -608,22 +579,25 @@ pub async fn boot_node_kv_with_mesh(
 
       let dispatch = mesh.dispatch_for_core(core_idx, spi_node, Rc::clone(&mgr))?;
 
-      if mesh.total_cores > 1 {
-        handles.push(spawn_core_kv_mailbox_loop(
+      let mailbox_h = if mesh.total_cores > 1 {
+        Some(spawn_core_kv_mailbox_loop(
           Rc::clone(&dispatch.local_store),
           mesh.kv_rx_li[core_idx].clone(),
           mesh.kv_lock_rx_li[core_idx].clone(),
           mesh.kv_rel_rx_li[core_idx].clone(),
           stop,
-        )?);
-      }
+        )?)
+      } else {
+        None
+      };
 
       let kv_store_cell = Rc::new(OnceCell::new());
       let kv_store_ready = Rc::new(Notify::new());
-      handles.push(spawn_lease_renew_loop(
+      let lease_h = spawn_lease_renew_loop(
         LeaseRenewArgs {
           core_idx,
           spi_node,
+          lease_ttl_ms,
           mesh: mesh.clone(),
           mgr: Rc::clone(&mgr),
           grant_li: grant_li.clone(),
@@ -633,7 +607,7 @@ pub async fn boot_node_kv_with_mesh(
           kv_store_ready: Rc::clone(&kv_store_ready),
         },
         stop,
-      )?);
+      )?;
 
       mesh.mark_core_ready().await;
 
@@ -642,6 +616,13 @@ pub async fn boot_node_kv_with_mesh(
           mesh.wait_all_cores_ready(stop).await;
         }
         if stop.hit() {
+          handles.push(cache_budget::spawn_cache_shutdown_drain(
+            cache_for_close,
+            cache_ctrl_h,
+            mailbox_h,
+            lease_h,
+            None,
+          )?);
           return Ok((None, handles));
         }
         let mut all_grant_li: Vec<WireShardGrant> = grant_li
@@ -659,15 +640,24 @@ pub async fn boot_node_kv_with_mesh(
           }
         }
         handles.push(spawn_shard_ctrl_router(&mesh, stop)?);
-        if let Some(peer_base) = cfg.node.peer_listen {
-          handles.push(spawn_kv_rpc_server(
+        let rpc_h = if let Some(peer_base) = cfg.node.peer_listen {
+          Some(spawn_kv_rpc_server(
             core_idx,
             peer_base,
             dispatch.clone(),
             &mesh,
             stop,
-          )?);
-        }
+          )?)
+        } else {
+          None
+        };
+        handles.push(cache_budget::spawn_cache_shutdown_drain(
+          cache_for_close,
+          cache_ctrl_h,
+          mailbox_h,
+          lease_h,
+          rpc_h,
+        )?);
         if let Err(err) =
           announce_core0_ready(cfg, (core_idx, spi_node), &plan, &mesh, &all_grant_li, stop).await
         {
@@ -684,18 +674,27 @@ pub async fn boot_node_kv_with_mesh(
         for tx in &mesh.announced_tx_li {
           let _ = tx.try_send(true);
         }
-      } else if let Some(rx) = mesh.announced_rx_li.get(core_idx - 1) {
-        let ann = select(stop.wait(), rx.recv()).await;
-        if core_idx == 1 {
-          log::info!(
-            "kv boot announced_rx: node_id={node_id} core_idx=1 elapsed_ms={} ok={}",
-            boot_start.elapsed().as_millis(),
-            matches!(ann, Either::Right(Ok(true)))
-          );
-        }
-        match ann {
-          Either::Right(Ok(true)) => {}
-          _ => return Ok((None, handles)),
+      } else {
+        handles.push(cache_budget::spawn_cache_shutdown_drain(
+          cache_for_close,
+          cache_ctrl_h,
+          mailbox_h,
+          lease_h,
+          None,
+        )?);
+        if let Some(rx) = mesh.announced_rx_li.get(core_idx - 1) {
+          let ann = select(stop.wait(), rx.recv()).await;
+          if core_idx == 1 {
+            log::info!(
+              "kv boot announced_rx: node_id={node_id} core_idx=1 elapsed_ms={} ok={}",
+              boot_start.elapsed().as_millis(),
+              matches!(ann, Either::Right(Ok(true)))
+            );
+          }
+          match ann {
+            Either::Right(Ok(true)) => {}
+            _ => return Ok((None, handles)),
+          }
         }
       }
 

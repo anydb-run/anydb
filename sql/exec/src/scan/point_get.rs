@@ -179,11 +179,7 @@ impl<B: KvStore> PointGetExec<B> {
           Some(raw) => Some(
             self
               .store
-              .decode_projected_with_xmin(
-                &raw,
-                &self.projection,
-                RowKeyAad::new(keyspace_id, key),
-              )
+              .decode_projected_with_xmin(&raw, &self.projection, RowKeyAad::new(keyspace_id, key))
               .map_err(Error::from)?,
           ),
           None => None,
@@ -275,20 +271,20 @@ pub fn project_row(value_li: &[(ColId, OwnedDatum)], projection: &[ColId]) -> Da
 /// Sampling mode of [`TableSampleExec`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SampleMethod {
-  /// One row per storage region.
-  Regions,
+  /// One row per sampled physical key range.
+  Ranges,
   /// Per-row Bernoulli sampling at the given rate.
   Bernoulli(f64),
-  /// Whole-region sampling at the given rate.
+  /// Whole-range sampling at the given rate; a rejected range issues no scan.
   System(f64),
 }
 
 /// `TABLESAMPLE` executor.
 ///
-/// TiKV 9 has no `TypeTableSample` DAG operator, so the executor pages through
-/// each table store range. `REGIONS()` reads one row per store partition;
-/// `BERNOULLI` filters individual rows and `SYSTEM` approximates block
-/// sampling per row deterministically from the key.
+/// `TABLESAMPLE` pages through the physical key ranges of each table store.
+/// `BERNOULLI` filters individual rows by key, `SYSTEM` hashes the start of a
+/// whole range and skips rejected ranges without scanning them, and the
+/// `REGIONS()` clause reads one row per range.
 pub struct TableSampleExec<B: KvStore> {
   store_li: Vec<TableStore>,
   store_idx: usize,
@@ -300,7 +296,10 @@ pub struct TableSampleExec<B: KvStore> {
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
   seed: u64,
+  /// Physical key ranges of the current store.
   range_li: Vec<KeyPair>,
+  /// Caller-injected physical key ranges; empty means one whole-store range.
+  inject_range_li: Vec<KeyPair>,
   range_index: usize,
   page_start: Vec<u8>,
   initialized: bool,
@@ -317,4 +316,6 @@ pub(crate) struct TableSamplePart<B: KvStore> {
   pub(crate) projection: Vec<ColId>,
   pub(crate) out_ty: Vec<SqlType>,
   pub(crate) sys_col_li: Vec<SystemColumn>,
+  /// Physical key ranges injected by the leaf that built the scan.
+  pub(crate) range_li: Vec<KeyPair>,
 }

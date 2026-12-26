@@ -2,7 +2,6 @@
 
 use core::{future::Future, pin::Pin};
 
-use anydb_kv_lsm::LsmErr;
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_type::DeadlineMs;
 
@@ -34,13 +33,6 @@ pub(super) fn deadline_to_ns(deadline: Option<DeadlineMs>) -> KvResult<Option<u6
     return Err(KvErr::LockTimeout);
   }
   Ok(Some(limit_ns))
-}
-
-pub(super) fn map_lsm_err(err: LsmErr) -> KvErr {
-  match err {
-    LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch { expected, actual },
-    other => KvErr::Internal(other.to_string().into()),
-  }
 }
 
 /// Boxes a heavy future onto the heap in debug builds so callers keep shallow poll frames.

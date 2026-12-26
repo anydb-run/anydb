@@ -3,7 +3,7 @@ use std::{path::Path, rc::Rc};
 use hio_buf::AlignedBuf;
 use hio_cache::{
   AlwaysAdmit, BlockKey, BlockKind, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg,
-  RecoverMode, RegionCache, RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
+  PutOutcome, RecoverMode, RegionCache, RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 use hio_mock::MockDriver;
@@ -30,7 +30,7 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
     let cfg = HybridCfg::new(4096)
       .with_write_policy(WritePolicy::WriteOnEviction)
       .with_write_queue_bounds(8, 128 * 1024);
-    let cache = HybridCache::with_cfg(cfg, disk.clone(), loader.clone(), AlwaysAdmit);
+    let cache = HybridCache::with_cfg(cfg, disk.clone(), AlwaysAdmit);
 
     let k1 = BlockKey {
       shard_id: 1,
@@ -42,15 +42,17 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
     let k2 = mk_key(9, 4096, 4096);
     let k_bypass = mk_key(9, 8192, 4096);
 
-    // Concurrent singleflight coalescing onto one RangeLoader call.
+    // Concurrent singleflight coalescing onto one origin load.
     let c1 = cache.clone();
     let c2 = cache.clone();
+    let l1 = loader.clone();
+    let l2 = loader.clone();
     let f1 = spawn_local(async move {
-      c1.fetch_block_rc_with(b"sst/1", k1, CacheHint::MetaHigh)
+      l1.fetch_block_rc_with(&c1, b"sst/1", k1, CacheHint::MetaHigh)
         .await
     });
     let f2 = spawn_local(async move {
-      c2.fetch_block_rc_with(b"sst/1", k1, CacheHint::MetaHigh)
+      l2.fetch_block_rc_with(&c2, b"sst/1", k1, CacheHint::MetaHigh)
         .await
     });
     yield_now().await;
@@ -70,34 +72,43 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
     assert!(disk.is_empty());
 
     // Zero-copy S3Fifo memory hit returns exact same Rc allocation.
-    let hit = cache.fetch_block_rc(b"sst/1", k1).await.expect("mem hit");
+    let hit = loader
+      .fetch_block_rc(&cache, b"sst/1", k1)
+      .await
+      .expect("mem hit");
     assert!(CacheBytes::ptr_eq(&b1, &hit));
     assert_eq!(cache.stats().mem_hit, 1);
 
     // LowBypass skips both memory and disk tiers without evicting MetaHigh k1.
-    let bypass = cache
-      .fetch_block_rc_with(b"sst/1", k_bypass, CacheHint::LowBypass)
+    let bypass = loader
+      .fetch_block_rc_with(&cache, b"sst/1", k_bypass, CacheHint::LowBypass)
       .await
       .expect("bypass");
     assert_eq!(&*bypass, &payload[8192..12_288]);
     assert_eq!(cache.stats().bypass_cnt, 1);
-    let _hit_after_bypass = cache
-      .fetch_block_rc(b"sst/1", k1)
+    let _hit_after_bypass = loader
+      .fetch_block_rc(&cache, b"sst/1", k1)
       .await
       .expect("still in mem");
     assert_eq!(cache.stats().mem_hit, 2);
 
     // Evicting k1 queues it onto bounded async write queue -> try_drain_writes flushes to disk.
-    let b_k2 = cache.fetch_block_rc(b"sst/1", k2).await.expect("k2");
+    let b_k2 = loader
+      .fetch_block_rc(&cache, b"sst/1", k2)
+      .await
+      .expect("k2");
     assert_eq!(&*b_k2, &payload[4096..8192]);
     let _flushed = cache.try_drain_writes().await.expect("drain_writes");
     assert!(cache.stats().write_flushed >= 1);
     assert!(!disk.is_empty());
 
-    // Shrink memory to 0 and fetch k1: must serve from disk without touching RangeLoader!
+    // Shrink memory to 0 and fetch k1: must serve from disk without touching origin loader!
     cache.set_mem_max_byte(0);
     let calls_before = loader.calls.borrow().len();
-    let disk_hit = cache.fetch_block_rc(b"sst/1", k1).await.expect("disk hit");
+    let disk_hit = loader
+      .fetch_block_rc(&cache, b"sst/1", k1)
+      .await
+      .expect("disk hit");
     assert_eq!(&*disk_hit, &payload[0..4096]);
     assert_eq!(loader.calls.borrow().len(), calls_before);
     assert!(cache.stats().disk_hit >= 1);
@@ -122,7 +133,6 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
     let reject_cache = HybridCache::with_cfg(
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk.clone(),
-      loader.clone(),
       RejectAllAdmit,
     );
     let k_data = BlockKey {
@@ -132,8 +142,8 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
       block_len: 4096,
       block_kind: BlockKind::Data,
     };
-    let _ = reject_cache
-      .fetch_block_rc(b"sst", k_data)
+    let _ = loader
+      .fetch_block_rc(&reject_cache, b"sst", k_data)
       .await
       .expect("fetch");
     assert_eq!(reject_cache.stats().write_rejected, 1);
@@ -145,7 +155,6 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
         .with_write_policy(WritePolicy::WriteThrough)
         .with_write_throttle(1000, 4096),
       disk,
-      loader,
       AlwaysAdmit,
     );
     let k2 = BlockKey {
@@ -155,12 +164,12 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
       block_len: 4096,
       block_kind: BlockKind::Data,
     };
-    let _ = throttled
-      .fetch_block_rc(b"sst", k_data)
+    let _ = loader
+      .fetch_block_rc(&throttled, b"sst", k_data)
       .await
       .expect("first burst");
-    let _ = throttled
-      .fetch_block_rc(b"sst", k2)
+    let _ = loader
+      .fetch_block_rc(&throttled, b"sst", k2)
       .await
       .expect("second exceeds burst");
     assert_eq!(throttled.stats().write_queued, 1);
@@ -411,15 +420,27 @@ fn r2l6_05_throttle_allows_bounded_debt_at_zero_ns_and_computes_retry_ms() {
     .await
     .expect("open")
   });
-  let loader = MemLoader::new(vec![0_u8; 4096], false);
   let cfg = HybridCfg::new(4096)
     .with_write_policy(WritePolicy::WriteThrough)
     .with_write_throttle(32 * 1024, 0);
-  let cache = HybridCache::with_cfg(cfg, disk, loader, AlwaysAdmit);
-  assert_eq!(cache.try_throttle_for_put(64 * 1024), None);
-  let retry_ms = cache
-    .try_throttle_for_put(64 * 1024)
-    .expect("oversized debt must throttle second immediate put");
+  let cache = HybridCache::with_cfg(cfg, disk, AlwaysAdmit);
+  let k_big1 = mk_key(77, 0, 64 * 1024);
+  let k_big2 = mk_key(77, 64 * 1024, 64 * 1024);
+  assert_eq!(
+    cache.put_bytes(
+      k_big1,
+      CacheBytes::Slice(Rc::from(vec![0_u8; 64 * 1024])),
+      CacheHint::Normal,
+    ),
+    PutOutcome::Admit
+  );
+  let PutOutcome::Throttled { retry_ms } = cache.put_bytes(
+    k_big2,
+    CacheBytes::Slice(Rc::from(vec![0_u8; 64 * 1024])),
+    CacheHint::Normal,
+  ) else {
+    panic!("oversized debt must throttle second immediate put");
+  };
   assert!(
     retry_ms >= 900,
     "expected ~1000ms debt payback wait, got {retry_ms}"
@@ -440,14 +461,17 @@ fn os4_04_aligned_cache_bytes_fetch_is_zero_copy() {
     .await
     .expect("open");
     let loader = MemLoader::new(vec![0_u8; 4096], false);
-    let cache = HybridCache::new(16 * 1024, disk, loader);
+    let cache = HybridCache::new(16 * 1024, disk);
     let key = mk_key(404, 0, 4096);
     let abuf = Rc::new(AlignedBuf::from_slice(&vec![0xab_u8; 4096]));
     let expected_ptr = abuf.as_ptr();
     let expected_handle = CacheBytes::Aligned(Rc::clone(&abuf));
     cache.insert_admitted_bytes(key, CacheBytes::Aligned(abuf), CacheHint::Normal);
 
-    let got = cache.fetch_block_rc(b"obj", key).await.expect("mem hit");
+    let got = loader
+      .fetch_block_rc(&cache, b"obj", key)
+      .await
+      .expect("mem hit");
     assert!(CacheBytes::ptr_eq(&expected_handle, &got));
     assert_eq!(got.as_ptr(), expected_ptr);
     assert_eq!(&*got, &[0xab_u8; 4096]);

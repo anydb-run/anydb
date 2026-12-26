@@ -4,10 +4,15 @@ use anydb_base::{
   VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, VALKEY_SUB_PREFIX_LEN, VALKEY_VERSION_START_LEN,
   ValkeyDbHead, ValkeyDestroyScope, ValkeyDomain, ValkeyKeyKind, parse_valkey_data_key,
   parse_valkey_db_head, parse_valkey_destroy_scope, unbiject64, validate_valkey_destroy_range,
-  valkey_db_bounds, valkey_db_end, valkey_db_head, valkey_gen_end, valkey_gen_prefix,
-  valkey_gen_range, valkey_key_domain, valkey_meta_end, valkey_meta_key, valkey_meta_prefix,
-  valkey_org_bounds, valkey_org_end, valkey_org_prefix, valkey_sub_end, valkey_sub_key,
-  valkey_sub_prefix, valkey_version_bounds, valkey_version_end, valkey_version_start,
+  valkey_db_bounds, valkey_db_bounds_stack, valkey_db_end, valkey_db_end_stack, valkey_db_head,
+  valkey_db_head_arr, valkey_gen_end, valkey_gen_end_stack, valkey_gen_prefix,
+  valkey_gen_prefix_arr, valkey_gen_range, valkey_gen_range_stack, valkey_key_domain,
+  valkey_meta_end, valkey_meta_end_arr, valkey_meta_key, valkey_meta_prefix,
+  valkey_meta_prefix_arr, valkey_org_bounds, valkey_org_bounds_stack, valkey_org_end,
+  valkey_org_end_stack, valkey_org_prefix, valkey_org_prefix_arr, valkey_sub_end,
+  valkey_sub_end_stack, valkey_sub_key, valkey_sub_prefix, valkey_sub_prefix_arr,
+  valkey_version_bounds, valkey_version_bounds_stack, valkey_version_end, valkey_version_end_stack,
+  valkey_version_start, valkey_version_start_arr,
 };
 
 fn next_rand(state: &mut u64) -> u64 {
@@ -24,6 +29,79 @@ fn rand_byte_li(state: &mut u64, len: usize) -> Vec<u8> {
     out.push(val);
   }
   out
+}
+
+#[test]
+fn stack_encoders_match_vec_wrappers() {
+  let max_biject = unbiject64(u64::MAX);
+  for org in [1_u64, u64::MAX] {
+    let oid = OrgId::new(org);
+    let (os, oe) = valkey_org_bounds_stack(oid);
+    assert_eq!(os.as_slice(), valkey_org_prefix_arr(oid).as_slice());
+    assert_eq!(oe.as_slice(), valkey_org_end_stack(oid).as_slice());
+    assert_eq!((os.to_vec(), oe.to_vec()), valkey_org_bounds(oid));
+
+    for org_gen in [0_u64, 1, u64::MAX] {
+      let (gs, ge) = valkey_gen_range_stack(oid, org_gen);
+      assert_eq!(
+        gs.as_slice(),
+        valkey_gen_prefix_arr(oid, org_gen).as_slice()
+      );
+      assert_eq!(ge.as_slice(), valkey_gen_end_stack(oid, org_gen).as_slice());
+      assert_eq!((gs.to_vec(), ge.to_vec()), valkey_gen_range(oid, org_gen));
+
+      for space in [VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, u8::MAX] {
+        for db_id in [0_u64, 42, u64::MAX] {
+          let (ds, de) = valkey_db_bounds_stack(oid, org_gen, space, db_id);
+          assert_eq!(
+            ds.as_slice(),
+            valkey_db_head_arr(oid, org_gen, space, db_id).as_slice()
+          );
+          assert_eq!(
+            de.as_slice(),
+            valkey_db_end_stack(oid, org_gen, space, db_id).as_slice()
+          );
+          assert_eq!(
+            (ds.to_vec(), de.to_vec()),
+            valkey_db_bounds(oid, org_gen, space, db_id)
+          );
+          assert_eq!(
+            valkey_meta_prefix_arr(oid, org_gen, space, db_id).as_slice(),
+            valkey_meta_prefix(oid, org_gen, space, db_id).as_slice()
+          );
+          assert_eq!(
+            valkey_meta_end_arr(oid, org_gen, space, db_id).as_slice(),
+            valkey_meta_end(oid, org_gen, space, db_id).as_slice()
+          );
+
+          let head = ValkeyDbHead::new(oid, org_gen, space, db_id);
+          for version in [0_u64, 7, u64::MAX, max_biject] {
+            let (vs, ve) = valkey_version_bounds_stack(oid, org_gen, space, db_id, version);
+            assert_eq!(
+              vs.as_slice(),
+              valkey_version_start_arr(oid, org_gen, space, db_id, version).as_slice()
+            );
+            assert_eq!(
+              ve.as_slice(),
+              valkey_version_end_stack(oid, org_gen, space, db_id, version).as_slice()
+            );
+            assert_eq!(
+              (vs.to_vec(), ve.to_vec()),
+              valkey_version_bounds(oid, org_gen, space, db_id, version)
+            );
+            assert_eq!(
+              valkey_sub_prefix_arr(head, version, b'f').as_slice(),
+              valkey_sub_prefix(head, version, b'f').as_slice()
+            );
+            assert_eq!(
+              valkey_sub_end_stack(head, version, b'f').as_slice(),
+              valkey_sub_end(head, version, b'f').as_slice()
+            );
+          }
+        }
+      }
+    }
+  }
 }
 
 #[test]
@@ -200,6 +278,10 @@ fn generations_spaces_dbs_versions_and_subtags_are_mutually_exclusive() {
 
 #[test]
 fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
+  assert!(SYS_VALKEY_DOMAIN_PREFIX.len() <= 2);
+  assert_ne!(SYS_VALKEY_DOMAIN_PREFIX[0], VALKEY_PREFIX);
+  assert_eq!(valkey_key_domain(b"SYS_VALKEY_LEGACY"), None);
+
   let mut control = SYS_VALKEY_DOMAIN_PREFIX.to_vec();
   control.extend_from_slice(b"DROP_TS");
   assert_eq!(valkey_key_domain(&control), Some(ValkeyDomain::Control));
@@ -207,8 +289,10 @@ fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
   let (max_o_start, max_o_end) = valkey_org_bounds(OrgId::new(u64::MAX));
   assert_eq!(valkey_key_domain(&max_o_start), Some(ValkeyDomain::Data));
   assert!(!(control >= max_o_start && control < max_o_end));
+  let mut control_end = SYS_VALKEY_DOMAIN_PREFIX.to_vec();
+  control_end.extend_from_slice(b"DROP_TT");
   assert!(matches!(
-    validate_valkey_destroy_range(&control, b"SYS_VALKEY_DROP_TT"),
+    validate_valkey_destroy_range(&control, &control_end),
     Err(Error::Scope(
       "valkey destroy range does not target data domain"
     ))

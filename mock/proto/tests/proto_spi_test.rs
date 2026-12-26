@@ -124,7 +124,7 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
     tenant,
     EngineId::MAIL,
     false,
-    MockTriggerRule::new(runner, 2).with_source_prefix("mail/example.com/"),
+    MockTriggerRule::new(runner, 2).with_source_prefix("mail/example.com/*"),
   );
   assert!(emitter.has_rules(tenant, EngineId::MAIL, false));
   assert!(!emitter.has_rules(tenant, EngineId::MAIL, true));

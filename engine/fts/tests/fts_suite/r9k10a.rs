@@ -11,10 +11,10 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinStore, KvGinStore},
 };
-use anydb_fts_core::TsQuery;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::WriteCond;
 use anydb_store::SqlTxn;
+use fts_kernel::TsQuery;
 
 use crate::support::{
   TestError, allocator, begin, compact, handle, insert_text, run, search, write,

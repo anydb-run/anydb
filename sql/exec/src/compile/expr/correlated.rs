@@ -135,11 +135,7 @@ where
   /// conjunct remains, a fresh conjunction is appended to a cloned plan and
   /// the leaf is told to resolve residuals against that clone.
   /// Builds a cloned plan whose scan node keeps only the inner-local conjuncts.
-  fn build_clean_scan_plan(
-    &self,
-    scan_id: PlanId,
-    local_pred_li: &[ExprId],
-  ) -> Result<Rc<PlanIr>> {
+  fn build_clean_scan_plan(&self, scan_id: PlanId, local_pred_li: &[ExprId]) -> Result<Rc<PlanIr>> {
     let mut clean_plan = self.plan.as_ref().clone();
     let filter = match local_pred_li {
       [] => None,
@@ -251,7 +247,7 @@ where
         out_ty.push(plan_ref.expr_ty(item.expr).sql_type);
       }
       let Some((
-        (base_exec, base_inner_key_li, outer_key_li, corr_ty_li, residual, base_probe, base_partial),
+        (base_exec, base_inner_key_li, outer_key_li, corr_ty_li, residual, base_probe),
         outer_corr_ty_li,
       )) = self.build_decorrelated_inner_full(*input, outer, allow_residual, want_pk_part)?
       else {
@@ -264,20 +260,6 @@ where
         });
       if residual.is_some() && !identity {
         return Ok(None);
-      }
-      if base_partial.is_some() {
-        return Ok(Some((
-          (
-            base_exec,
-            base_inner_key_li,
-            outer_key_li,
-            corr_ty_li,
-            residual,
-            identity.then_some(base_probe).flatten(),
-            base_partial,
-          ),
-          outer_corr_ty_li,
-        )));
       }
       let inner_key_li: Vec<ScalarExpr> = (0..base_inner_key_li.len())
         .map(|idx| ScalarExpr::Col(base_width + idx))
@@ -293,7 +275,6 @@ where
           corr_ty_li,
           residual,
           identity.then_some(base_probe).flatten(),
-          None,
         ),
         outer_corr_ty_li,
       )));
@@ -400,17 +381,9 @@ where
       _ => false,
     };
     let mut pk_part = None;
-    let clean_scan_rc: Option<Rc<PlanIr>> = if clean_scan
-      || (want_pk_part && matches!(plan_ref.node(cur), Some(PlanNode::Scan(_))))
-    {
-      Some(self.build_clean_scan_plan(cur, &local_pred_li)?)
-    } else {
-      None
-    };
-    let inner_exec = if clean_scan
-      && let Some(clean_rc) = clean_scan_rc.as_ref()
-    {
-      let (inner_exec, part) = self.build_clean_scan_with_filter(clean_rc, cur, want_pk_part)?;
+    let inner_exec = if clean_scan {
+      let clean_rc = self.build_clean_scan_plan(cur, &local_pred_li)?;
+      let (inner_exec, part) = self.build_clean_scan_with_filter(&clean_rc, cur, want_pk_part)?;
       pk_part = part.filter(|part| {
         let width = part.projection.len();
         !local_pred_li
@@ -462,22 +435,7 @@ where
       };
       Some(residual)
     };
-    let mut inner_box = Box::new(inner_exec);
-    let mut partial_agg = None;
-    if want_pk_part
-      && matches!(plan_ref.node(cur), Some(PlanNode::Scan(_)))
-      && let Some(clean_rc) = clean_scan_rc.as_ref()
-      && let Some((partial_exec, partial_meta)) = self.try_build_exists_partial_agg(
-        clean_rc,
-        cur,
-        inner_box.schema(),
-        &inner_key_li,
-        residual.as_ref(),
-      )?
-    {
-      inner_box = partial_exec;
-      partial_agg = Some(partial_meta);
-    }
+    let inner_box = Box::new(inner_exec);
     let prefix_probe = if want_pk_part {
       pk_part.and_then(|part| {
         let width = part.projection.len();
@@ -511,7 +469,6 @@ where
         corr_ty_li,
         residual,
         prefix_probe,
-        partial_agg,
       ),
       outer_corr_ty_li,
     )))

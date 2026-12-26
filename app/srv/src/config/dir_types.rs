@@ -179,8 +179,6 @@ pub struct NodeDirCfg {
   pub data_dir: Option<String>,
   /// Logical keyspace prefix.
   pub keyspace_prefix: Option<String>,
-  /// Whether missing keyspace prefixes are auto-created on first connect.
-  pub auto_create_keyspace: Option<bool>,
   /// Admin HTTP listener address.
   pub admin_listen: Option<String>,
   /// Local admin Unix socket path (`init` / `recover-root`).
@@ -203,7 +201,7 @@ pub struct NodeDirCfg {
   pub tls_key: Option<String>,
   /// Embedded consensus and shard bootstrap settings.
   pub consensus: Option<ConsensusDirCfg>,
-  /// Storage runtime and QoS settings.
+  /// Storage runtime settings.
   pub storage: Option<StorageFileCfg>,
   /// Auto-increment cache tuning.
   pub autoid: Option<AutoIdFileCfg>,

@@ -1,11 +1,11 @@
 //! Thin AnyDB adapter over `hio_cache::HybridCache` and `RegionCache`.
 
-use std::{rc::Rc, str::from_utf8};
+use core::marker::PhantomData;
+use std::rc::Rc;
 
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
 use hio_cache::{
   AdmissionPicker, AlwaysAdmit, CacheStats, DiskCacheResult, HybridCache as HioHybridCache,
-  HybridCfg, RangeLoader, RegionCache, RegionCfg,
+  HybridCfg, RegionCache, RegionCfg,
 };
 use hio_trait::FsExtDriver;
 
@@ -19,25 +19,14 @@ pub async fn open_region_cache<D: FsExtDriver>(
   RegionCache::open(driver, cfg).await
 }
 
-/// [`RangeLoader`] adapter bridging [`anydb_spi_obj::ObjStore`] to `hio_cache`.
-#[derive(Clone)]
-pub(crate) struct ObjRangeLoader<O>(pub(crate) O);
-
-impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
-  type Err = ObjErr;
-
-  async fn range_read(&self, key: &[u8], off: u64, len: usize) -> Result<Vec<u8>, Self::Err> {
-    let raw = from_utf8(key).map_err(|_| ObjErr::InvalidKey)?;
-    let obj_key = ObjKey::parse(raw)?;
-    let len = u32::try_from(len).map_err(|_| ObjErr::InvalidRange)?;
-    self.0.range_read(&obj_key, RangeSpec { off, len }).await
-  }
-}
-
-/// Per-core `!Send` two-tier cache over `ObjStore` with zero-copy `AlignedBuf`
-/// ownership and unified [`anydb_spi_cache::BlockCache`] singleflight support.
+/// Per-core `!Send` two-tier cache backed by `hio_cache::HybridCache` with zero-copy
+/// `AlignedBuf` ownership and unified [`anydb_spi_cache::BlockCache`] singleflight support.
+///
+/// The `O` type parameter and constructor `_obj` argument are zero-size compatibility shims
+/// retained without storing any `ObjStore` handle until Stage C Cargo cleanup removes this shell crate.
 pub struct HybridCache<O, D: FsExtDriver, A: AdmissionPicker = HybridAdmit> {
-  pub(crate) inner: HioHybridCache<ObjRangeLoader<O>, D, A>,
+  pub(crate) inner: HioHybridCache<D, A>,
+  _obj: PhantomData<fn() -> O>,
 }
 
 impl<O, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<O, D, A> {
@@ -45,28 +34,30 @@ impl<O, D: FsExtDriver, A: AdmissionPicker> Clone for HybridCache<O, D, A> {
   fn clone(&self) -> Self {
     Self {
       inner: self.inner.clone(),
+      _obj: PhantomData,
     }
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D, HybridAdmit> {
-  /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`
+impl<O, D: FsExtDriver> HybridCache<O, D, HybridAdmit> {
+  /// Constructs a hybrid cache combining memory `S3Fifo` and disk `RegionCache`
   /// with static zero-vtable [`HybridAdmit::Always`] default admission.
-  pub fn new(mem_max_byte: usize, disk: RegionCache<D>, obj: O) -> Self {
+  pub fn new(mem_max_byte: usize, disk: RegionCache<D>, _obj: O) -> Self {
     Self::with_cfg(
       HybridCfg::new(mem_max_byte),
       disk,
-      obj,
+      _obj,
       HybridAdmit::Always(AlwaysAdmit),
     )
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D, A> {
+impl<O, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D, A> {
   /// Constructs a hybrid cache with explicit Foyer-aligned configuration and static admission picker.
-  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, obj: O, admission: A) -> Self {
+  pub fn with_cfg(cfg: HybridCfg, disk: RegionCache<D>, _obj: O, admission: A) -> Self {
     Self {
-      inner: HioHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
+      inner: HioHybridCache::with_cfg(cfg, disk, admission),
+      _obj: PhantomData,
     }
   }
 
@@ -74,11 +65,12 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D
   pub fn try_with_cfg(
     cfg: HybridCfg,
     disk: RegionCache<D>,
-    obj: O,
+    _obj: O,
     admission: A,
   ) -> DiskCacheResult<Self> {
     Ok(Self {
-      inner: HioHybridCache::try_with_cfg(cfg, disk, ObjRangeLoader(obj), admission)?,
+      inner: HioHybridCache::try_with_cfg(cfg, disk, admission)?,
+      _obj: PhantomData,
     })
   }
 

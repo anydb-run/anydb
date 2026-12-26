@@ -4,7 +4,7 @@
 
 # AnyDB
 
-AnyDB is a distributed, multi-protocol database written entirely in Rust. Built on the [TiKV](https://github.com/tikv/tikv) key-value store and lock-free per-core scheduling, it currently delivers PostgreSQL (PG) and Valkey (Redis) as the main line, while continuously hardening the shared org, catalog, transaction, index, and garbage-collection foundation. MariaDB (MySQL) and Oracle (IvorySQL) keep their implementations and tests but are disabled by default and moved to the roadmap.
+AnyDB is a distributed, multi-protocol database written entirely in Rust. Built on self-developed symmetric storage (`obj` + `kv` + `HybridCache` + `quepaxa` witness consensus) and lock-free per-core scheduling, it currently delivers PostgreSQL (PG) and Valkey (Redis) as the main line, while continuously hardening the shared org, catalog, transaction, index, and garbage-collection foundation. MariaDB (MySQL) and Oracle (IvorySQL) keep their implementations and tests but are disabled by default and moved to the roadmap.
 
 It consolidates multiple protocols onto a single distributed storage, multi-tenancy, and metering foundation, eliminating the need to maintain separate clusters for different engines. It also supports smooth horizontal scaling up to the tens-of-millions scale and can host millions of idle connections.
 
@@ -21,7 +21,7 @@ In addition to running as a standalone primary database, AnyDB can be attached d
 
 ## Protocol Support
 
-PostgreSQL and Valkey are enabled on the server by default and can be selectively trimmed using Cargo feature flags. MariaDB and Oracle are not part of the default feature set and require an explicit opt-in. Each protocol listens on a separate port and isolates its own Keyspace using a configurable prefix, allowing a single TiKV cluster to host multiple AnyDB instances without interference.
+PostgreSQL and Valkey are enabled on the server by default and can be selectively trimmed using Cargo feature flags. MariaDB and Oracle are not part of the default feature set and require an explicit opt-in. Each protocol listens on a separate port and isolates its own Keyspace using a configurable prefix, allowing a single AnyDB symmetric storage cluster to host multiple instances without interference.
 
 | Protocol | Default Port | Feature Flag | Default State | Compatibility and Replication Scope |
 | --- | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ End-to-end regression tests covering core workflow compatibility with open-sourc
 
 By ingesting each protocol's native replication stream, AnyDB can synchronize data as a replica without modifying existing primary databases or application code:
 
-- Offsite disaster recovery backup: subscribe to changes from an upstream primary across data centers and persist them centrally in the same TiKV cluster.
+- Offsite disaster recovery backup: subscribe to changes from an upstream primary across data centers and persist them centrally in the same AnyDB symmetric storage cluster.
 - Read-only and reporting offloading: handle read-only business queries, statistical exports, and backup pulls to reduce load on the source primary.
 - Bidirectional loop prevention and phased cutover: use transaction origin identifiers to prevent replication loops, with support for dual-write comparisons and cutover drills during migration.
 
@@ -49,7 +49,7 @@ By ingesting each protocol's native replication stream, AnyDB can synchronize da
 
 ## Massive-Scale Containers and Chinese Word Segmentation
 
-- Storage for hundreds of millions of containers: Hash, Set, ZSet, List, Stream, and Bitmap containers in Valkey (Redis) are split into versioned subkeys and stored in TiKV. Large containers are deleted through version switching combined with asynchronous background cleanup, while wakeups for blocking queues are driven by change streams and inter-core notifications.
+- Storage for hundreds of millions of containers: Hash, Set, ZSet, List, Stream, and Bitmap containers in Valkey (Redis) are split into versioned subkeys and stored in the sharded KV LSM engine. Large containers are deleted through version switching combined with asynchronous background cleanup, while wakeups for blocking queues are driven by change streams and inter-core notifications.
 - Chinese word segmentation and full-text search: SQL full-text search and Valkey Search both use [mcut](https://crates.io/crates/mcut) for Chinese word segmentation and [lexf](https://crates.io/crates/lexf) for word-form normalization to build inverted indexes.
 
 ## Roadmap: MariaDB and Oracle
@@ -67,14 +67,15 @@ Re-enabling them requires draining the P0/P1 backlog of PostgreSQL, Valkey, and 
 
 | Directory | Responsibilities |
 | --- | --- |
-| `core/` | Protocol-agnostic types, arithmetic coding, tuple serialization, and vectorized expression evaluation |
-| `codec/` | Binary encoding and code generation tools |
-| `kv/` | TiKV gRPC transport layer, flow control, Keyspace handles, and transaction coordination |
-| `engine/` | Catalog metadata, AutoID, indexes, transactional storage, online DDL, partitioning, and full-text search |
-| `pg/` | PostgreSQL wire protocol, network ingress, SPI, logical replication, and server |
-| `sql/` | SQL parsing, optimizer, execution plan generation, system views, procedural languages, and triggers |
+| `core/` | Protocol-agnostic types, base utilities, full-text tokenization, tuple serialization, and vectorized expression evaluation |
+| `obj/` | Local NVMe object store, erasure-coded pools, WAL replication, S3 storage, and QUIC object RPC server |
+| `kv/` | Sharded KV LSM engine, MVCC transaction coordination, format encoding, QUIC KV RPC, and stateless compaction workers |
+| `cache/` | Unified `HybridCache` memory and NVMe caching tier |
+| `cluster/` | `quepaxa` witness consensus, topology coordination, and shard routing |
+| `engine/` | Catalog metadata, AutoID, indexes, transactional storage, online DDL, partitioning, CDC, usage metering, and full-text search |
+| `sql/` | SQL dialect parsing, IR, optimizer, execution plan generation, VM, and triggers |
 | `plugin/` | Built-in extension plugins and PG C ABI compatibility adapters |
-| `app/` | Embedded runtime, service daemon, and command-line tools |
+| `app/` | Embedded runtime, service daemon (`anydbd`), compaction runner, and command-line tools |
 | `tests/` | Core compatibility evaluations and end-to-end validation test cases |
 
 ## Quick Start with Containers
@@ -85,7 +86,7 @@ Clone the standalone [AnyDB container deployment repository](https://github.com/
 git clone --depth 1 https://github.com/anydb-run/docker.git anydb-docker
 cd anydb-docker
 
-# Minimal core cluster (data persistence mounted at ./data/pd and ./data/tikv)
+# Minimal core node or symmetric cluster (data persistence mounted at ./data/anydb)
 ./up.js
 
 # Or launch the one-click local dev environment with passwordless pgAdmin 4 and phpMyAdmin console
@@ -99,35 +100,33 @@ For networks in mainland China, you can use the AtomGit URL `https://atomgit.com
 ```bash
 ./init.sh
 cargo build -p anydb_srv
-cargo build -p anydb_srv --no-default-features --features pg
-target/debug/anydbd --pd-endpoint-li 127.0.0.1:2379 --auto-create-keyspace true --worker-core-cnt 2
-target/debug/anydbd --config anydb.nt
+cargo build -p anydb_srv --no-default-features --features role-sql,role-kv,role-obj
+target/debug/anydbd --conf-dir ./conf --data-dir /var/lib/anydb --worker-core-cnt 2
 ./sh/clippy.sh
 ./test.sh
 ```
 
-Configuration files use the [NestedText](https://nestedtext.org/) format and are parsed by [serde_nt](https://crates.io/crates/serde_nt):
+Configuration directories passed via `--conf-dir` (default `/etc/anydb`) use [NestedText](https://nestedtext.org/) files (`node.nt`, `pg.nt`, `obj.nt`, `valkey.nt`) parsed by [serde_nt](https://crates.io/crates/serde_nt):
 
 ```nt
-keyspace: anydb
-auto_create_keyspace: true
+# node.nt
+node_id: 1
+keyspace_prefix: anydb
 worker_core_cnt: 4
-plain_listen: 127.0.0.1:5432
-admin_listen: 127.0.0.1:9187
-default_org_timeout: 0
+data_dir: /var/lib/anydb
+admin_listen: 127.0.0.1:9100
+peer_listen: 127.0.0.1:9200
 tls_mode: allow
-tikv:
-  pd_endpoint_li: 127.0.0.1:2379
 ```
 
-- `keyspace`: API v2 Keyspace name.
-- `auto_create_keyspace`: whether to automatically create the Keyspace through PD if it is missing.
-- `worker_core_cnt`: number of worker cores. One additional infrastructure core is automatically allocated for CDC and GC.
-- `plain_listen`: listening address for plaintext services.
-- `admin_listen`: listening address for the administration interface and monitoring metrics.
-- `default_org_timeout`: default timeout template for newly created orgs, in milliseconds (`0` means no limit).
+- `node_id`: globally unique numeric cluster node identifier.
+- `keyspace_prefix`: logical keyspace prefix shared by every engine.
+- `worker_core_cnt`: number of worker cores. One additional infrastructure core is automatically allocated for catalog CDC, billing, and GC.
+- `data_dir`: local storage path for `DiskObjStore`, KV WAL/SST, and `quepaxa` consensus logs.
+- `admin_listen`: listening address for the administration interface (`/healthz`, `/livez`, `/metrics`).
+- `peer_listen`: internal QUIC peer RPC base address (KV on `N`, Obj on `N+1`, witness consensus on `N+2`).
 - `tls_mode`: transport security mode; supports `disabled`, `allow`, and `require`.
-- `tikv.pd_endpoint_li`: comma-separated list of PD node addresses.
+
+Protocol listeners and local NVMe object storage devices are configured in companion files such as `pg.nt` (`plain_listen`, `default_org_timeout`) and `obj.nt` (`nvme_li`).
 
 See [bench](https://atomgit.com/anydb/bench) for performance stress tests and comparative results.
-

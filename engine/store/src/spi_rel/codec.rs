@@ -3,7 +3,7 @@
 use anydb_spi_rel::{
   RelResult, decode_spi_row as spi_decode_row, encode_spi_row as spi_encode_row,
 };
-pub(crate) use anydb_spi_rel::{extract_key_li, has_null_datum, has_null_owned, tokenize_text};
+pub(crate) use anydb_spi_rel::{has_null_datum, tokenize_text};
 use anydb_spi_type::{ColId, OwnedDatum};
 
 /// Encodes `(ColId, OwnedDatum)` pairs into a canonical `SROW` payload.

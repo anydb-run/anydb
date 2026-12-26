@@ -18,7 +18,7 @@ use crate::{
     decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
     encode_txn_record,
   },
-  store::{KeyGateMgr, acquire_key_gate_li_in, acquire_txn_gate, cold_stack},
+  store::{KeyGateMgr, cold_stack},
 };
 
 /// Operation stored inside a durable 2PC [`IntentRecord`].
@@ -435,24 +435,17 @@ pub async fn scan_intents_in_range<O: ObjStore, D: FsExtDriver>(
   Ok(out)
 }
 
-pub(crate) struct SingleCommitSpec {
-  pub(crate) start_ts: HlcTs,
-  pub(crate) commit_ts: HlcTs,
-  pub(crate) item_li: Vec<PrepareItem>,
+/// Input batch and timestamps for a single-shard atomic MVCC commit.
+pub struct SingleCommitSpec {
+  /// Transaction start timestamp used to validate write preconditions.
+  pub start_ts: HlcTs,
+  /// Assigned commit timestamp written to MVCC keys.
+  pub commit_ts: HlcTs,
+  /// Write items staged for atomic commit.
+  pub item_li: Vec<PrepareItem>,
 }
 
 impl PrepareReq {
-  /// Atomically commits a single-shard fast-path batch under per-`(shard, key)` serialization.
-  pub async fn single_commit<O: ObjStore, D: FsExtDriver, W: WallClock>(
-    engine: &LsmEngine<O, D>,
-    clock: &HlcClock<W>,
-    start_ts: HlcTs,
-    commit_ts: HlcTs,
-    item_li: Vec<PrepareItem>,
-  ) -> KvResult<CommitRes> {
-    Self::single_commit_with_guard(engine, clock, start_ts, commit_ts, item_li, |_| Ok(())).await
-  }
-
   /// Atomically commits a single-shard batch under an explicit [`KeyGateMgr`].
   pub async fn single_commit_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
     engine: &LsmEngine<O, D>,
@@ -467,17 +460,16 @@ impl PrepareReq {
       commit_ts,
       item_li,
     };
-    Self::single_commit_with_observer(engine, clock, Some(gate), spec, |_| Ok(()), |_, _, _| {})
-      .await
+    Self::single_commit_with_observer(engine, clock, gate, spec, |_| Ok(()), |_, _, _| {}).await
   }
 
-  /// Atomically commits a single-shard batch, running `pre_write_check` inside the key gate.
+  /// Atomically commits a single-shard batch under an explicit [`KeyGateMgr`],
+  /// running `pre_write_check` inside the key gate.
   pub async fn single_commit_with_guard<O, D, W, F>(
     engine: &LsmEngine<O, D>,
     clock: &HlcClock<W>,
-    start_ts: HlcTs,
-    commit_ts: HlcTs,
-    item_li: Vec<PrepareItem>,
+    gate: &KeyGateMgr,
+    spec: SingleCommitSpec,
     pre_write_check: F,
   ) -> KvResult<CommitRes>
   where
@@ -486,19 +478,14 @@ impl PrepareReq {
     W: WallClock,
     F: FnMut(&[PrepareItem]) -> KvResult<()>,
   {
-    let spec = SingleCommitSpec {
-      start_ts,
-      commit_ts,
-      item_li,
-    };
-    Self::single_commit_with_observer(engine, clock, None, spec, pre_write_check, |_, _, _| {})
+    Self::single_commit_with_observer(engine, clock, gate, spec, pre_write_check, |_, _, _| {})
       .await
   }
 
   pub(crate) async fn single_commit_with_observer<O, D, W, F, M>(
     engine: &LsmEngine<O, D>,
     clock: &HlcClock<W>,
-    gate: Option<&KeyGateMgr>,
+    gate: &KeyGateMgr,
     spec: SingleCommitSpec,
     mut pre_write_check: F,
     mut on_checked_item: M,
@@ -530,7 +517,7 @@ impl PrepareReq {
       }
     }
     let key_li: Vec<Vec<u8>> = item_li.iter().map(|i| i.key.clone()).collect();
-    let _key_guard_li = acquire_key_gate_li_in(gate, engine.shard_id(), &key_li).await;
+    let _key_guard_li = gate.acquire_key_gate_li(engine.shard_id(), &key_li).await;
     pre_write_check(&item_li)?;
 
     let mut wal_op_li = Vec::with_capacity(item_li.len());
@@ -563,32 +550,25 @@ impl PrepareReq {
   }
 }
 
-/// Atomically prewrites intents, primary key refs, and `Pending` txn record in the shard WAL/LSM.
+/// Atomically prewrites intents, primary key refs, and `Pending` txn record under an explicit [`KeyGateMgr`].
 ///
 /// Idempotent across retries and restarts; merges `req.start_ts` into `clock` and returns a
 /// strictly larger observed timestamp.
-pub async fn participant_prepare<O: ObjStore, D: FsExtDriver, W: WallClock>(
-  engine: &LsmEngine<O, D>,
-  clock: &HlcClock<W>,
-  req: PrepareReq,
-) -> KvResult<HlcTs> {
-  participant_prepare_inner(engine, clock, None, req, |_| Ok(())).await
-}
-
-/// Atomically prewrites intents under an explicit [`KeyGateMgr`].
 pub async fn participant_prepare_with_gate<O: ObjStore, D: FsExtDriver, W: WallClock>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
   req: PrepareReq,
   gate: &KeyGateMgr,
 ) -> KvResult<HlcTs> {
-  participant_prepare_inner(engine, clock, Some(gate), req, |_| Ok(())).await
+  participant_prepare_inner(engine, clock, gate, req, |_| Ok(())).await
 }
 
-/// Atomically prewrites intents, running `pre_write_check` inside the txn and key gates.
+/// Atomically prewrites intents under an explicit [`KeyGateMgr`], running `pre_write_check`
+/// inside the txn and key gates.
 pub async fn participant_prepare_with_guard<O, D, W, F>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
+  gate: &KeyGateMgr,
   req: PrepareReq,
   pre_write_check: F,
 ) -> KvResult<HlcTs>
@@ -598,13 +578,13 @@ where
   W: WallClock,
   F: FnMut(&[PrepareItem]) -> KvResult<()>,
 {
-  participant_prepare_inner(engine, clock, None, req, pre_write_check).await
+  participant_prepare_inner(engine, clock, gate, req, pre_write_check).await
 }
 
 async fn participant_prepare_inner<O, D, W, F>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
-  gate: Option<&KeyGateMgr>,
+  gate: &KeyGateMgr,
   mut req: PrepareReq,
   mut pre_write_check: F,
 ) -> KvResult<HlcTs>
@@ -627,8 +607,10 @@ where
 
   let shard_id = engine.shard_id();
   let key_li: Vec<Vec<u8>> = req.item_li.iter().map(|i| i.key.clone()).collect();
-  let _txn_guard = acquire_txn_gate(gate, shard_id, req.txn_id, req.start_ts).await;
-  let _key_guard_li = acquire_key_gate_li_in(gate, shard_id, &key_li).await;
+  let _txn_guard = gate
+    .acquire_txn_gate(shard_id, req.txn_id, req.start_ts)
+    .await;
+  let _key_guard_li = gate.acquire_key_gate_li(shard_id, &key_li).await;
   pre_write_check(&req.item_li)?;
 
   if let Some(existing) = read_txn_raw(engine, req.start_ts, req.txn_id).await? {

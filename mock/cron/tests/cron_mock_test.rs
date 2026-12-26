@@ -361,7 +361,7 @@ fn rv23_03_removed_running_job_recreated_same_id_does_not_resurrect_orphan() {
       runs[0]
         .err_msg
         .as_deref()
-        .is_some_and(|msg| msg.contains("job removed"))
+        .is_some_and(|msg| msg.contains("orphaned"))
     );
 
     // The recreated job still fires cleanly at its new schedule.

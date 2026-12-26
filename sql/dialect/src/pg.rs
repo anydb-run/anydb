@@ -7,7 +7,7 @@ use crate::{
   keyword::is_pg_reserved,
   policy::{
     CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, LiteralEscape, NamespaceModel,
-    OverflowMode, PushdownFeature, QuoteStyle, SessionMode, TriggerOrder, TxnDdlMode,
+    OverflowMode, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -43,23 +43,6 @@ impl SqlDialect for PgDialect {
   #[inline]
   fn is_reserved_keyword(word: &str) -> bool {
     is_pg_reserved(word)
-  }
-
-  #[inline]
-  fn tikv_pushdown_safe(feature: PushdownFeature, _mode: SessionMode) -> bool {
-    match feature {
-      // Concatenation and empty-string semantics match TiKV: `''` is not NULL
-      // and `||` propagates NULL. Division, case-insensitive LIKE and unsigned
-      // widths stay host-evaluated until they align exactly.
-      PushdownFeature::ConcatExpr
-      | PushdownFeature::EmptyStringNull
-      | PushdownFeature::FloatOrderNaN
-      | PushdownFeature::IntDiv => true,
-      PushdownFeature::DivExpr
-      | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::UnsignedInt
-      | PushdownFeature::NonBinaryCollation => false,
-    }
   }
 
   fn map_error(err: &Error) -> DialectDiag {

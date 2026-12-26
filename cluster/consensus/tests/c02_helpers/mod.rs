@@ -74,9 +74,12 @@ pub async fn wait_single_cfg(
     }
     assert!(
       Instant::now() < deadline,
-      "timed out waiting for {want:?} on {:?}, current: {:?}",
+      "timed out waiting for {want:?} on {:?}, committed={:?}, peers={:?}, current: {:?}, stats={:?}",
       node.self_id(),
-      cfg
+      node.committed_slot(),
+      node.comm_peer_li(),
+      cfg,
+      node.stats()
     );
     sleep(Duration::from_millis(20)).await;
   }

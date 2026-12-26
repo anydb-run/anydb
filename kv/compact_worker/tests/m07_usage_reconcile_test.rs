@@ -284,9 +284,9 @@ fn m07_bottommost_single_pass_piggyback_zero_extra_io_reconciles_drifted_usage()
     }
     assert_eq!(drifted_store, expected_spaces);
 
-    // Also verify KeyspacePrefixClassifier extracts api_v2_prefix keys accurately.
+    // Also verify KeyspacePrefixClassifier extracts prefix_bytes keys accurately.
     let ks = KeyspaceId::new(42).unwrap();
-    let mut phys = ks.api_v2_prefix().to_vec();
+    let mut phys = ks.prefix_bytes().to_vec();
     phys.extend_from_slice(b"row:1");
     let (decoded_ks, kind) = KeyspacePrefixClassifier.classify(&phys, b"v").unwrap();
     assert_eq!(

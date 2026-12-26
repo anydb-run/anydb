@@ -231,12 +231,55 @@ impl V6LeaseRecord {
   }
 }
 
+/// Closed category discriminants for monotonic mail ID allocation (`mail_alloc`, id 249).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MailAllocCategory {
+  /// Domain identifier (`mail_domain_id`).
+  Domain = 1,
+  /// Mailbox account identifier (`mail_account_id`).
+  Account = 2,
+  /// Route rule identifier (`mail_route_rule_id`).
+  RouteRule = 3,
+  /// Outbox entry identifier (`mail_outbox_id`).
+  Outbox = 4,
+  /// Stored message identifier (`mail_message_id`).
+  Message = 5,
+  /// Dedicated IP pool identifier (`mail_ip_pool_id`).
+  IpPool = 6,
+  /// CNAME base identifier (`mail_cname_base_id`).
+  CnameBase = 7,
+}
+
+impl MailAllocCategory {
+  /// Returns the single-byte persisted primary-key discriminant.
+  #[inline]
+  pub const fn code(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a persisted single-byte discriminant.
+  #[inline]
+  pub const fn from_code(raw: u8) -> Option<Self> {
+    match raw {
+      1 => Some(Self::Domain),
+      2 => Some(Self::Account),
+      3 => Some(Self::RouteRule),
+      4 => Some(Self::Outbox),
+      5 => Some(Self::Message),
+      6 => Some(Self::IpPool),
+      7 => Some(Self::CnameBase),
+      _ => None,
+    }
+  }
+}
+
 /// Monotonic ID allocator row for mail control-plane categories (`mail_alloc`, id 249).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, RelTable)]
 #[rel_table(id = 249, name = "mail_alloc", pk = "category", cdc = "none")]
 pub struct MailAllocRow {
-  /// Allocator category name.
-  pub category: String,
+  /// Single-byte allocator category discriminant ([`MailAllocCategory`]).
+  pub category: u8,
   /// Next unallocated identifier (`>= 1`).
   pub next_id: u64,
 }

@@ -3,7 +3,9 @@ mod t06_env;
 
 use std::{collections::BTreeMap, fs};
 
-use anydb_kv_txn::{PrepareItem, PrepareReq, participant_abort, participant_prepare};
+use anydb_kv_txn::{
+  PrepareItem, PrepareReq, participant_abort_with_gate, participant_prepare_with_gate,
+};
 use anydb_mock_kv::{MockWallClock, conformance::verify_cdc_source_with_writes};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
@@ -94,7 +96,7 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
   let s0 = store1.shard(0).unwrap();
   let p_clock = HlcClock::new(MockWallClock::new(25_000), 500).unwrap();
   let p_ts = p_clock.now().unwrap();
-  participant_prepare(
+  participant_prepare_with_gate(
     s0,
     &p_clock,
     PrepareReq {
@@ -111,10 +113,13 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
         conflict_ts: p_ts,
       }],
     },
+    store1.key_gates(),
   )
   .await
   .unwrap();
-  participant_abort(s0, 909, p_ts, b"abort:pk").await.unwrap();
+  participant_abort_with_gate(s0, 909, p_ts, b"abort:pk", store1.key_gates())
+    .await
+    .unwrap();
 
   // delete_range on 3 keys.
   let del_cnt = store1
@@ -224,7 +229,7 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
   let s0 = store.shard(0).unwrap();
   let p_clock = HlcClock::new(MockWallClock::new(39_900), 500).unwrap();
   let intent_start = p_clock.now().unwrap();
-  participant_prepare(
+  participant_prepare_with_gate(
     s0,
     &p_clock,
     PrepareReq {
@@ -241,6 +246,7 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
         conflict_ts: intent_start,
       }],
     },
+    store.key_gates(),
   )
   .await
   .unwrap();
@@ -264,7 +270,7 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
     .unwrap();
   assert!(gated.event_li.is_empty());
 
-  participant_abort(s0, 77, intent_start, b"k_intent")
+  participant_abort_with_gate(s0, 77, intent_start, b"k_intent", store.key_gates())
     .await
     .unwrap();
   let released = store

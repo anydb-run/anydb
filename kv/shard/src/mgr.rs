@@ -8,7 +8,9 @@ use std::{
 use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
 use anydb_kv_format::DEFAULT_BLOCK_SIZE;
-use anydb_kv_lsm::{LsmCfg, LsmEngine, LsmErr};
+use anydb_kv_lsm::{
+  DEFAULT_MEMTABLE_MAX_BYTE, LsmCfg, LsmEngine, LsmErr, SharedWalSegCache, WalSegCacheStats,
+};
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
@@ -74,8 +76,10 @@ pub struct ShardMgr<O, D, C = HybridCache<O, D>> {
   block_size_byte: usize,
   pub(crate) obj: O,
   cache: C,
+  wal_cache: SharedWalSegCache,
   pub(crate) held_map: RefCell<HeldShardMap<O, D, C>>,
-  hot: RefCell<HotTracker>,
+  hot_cfg: HotCfg,
+  hot: RefCell<Option<HotTracker>>,
   clock_ms: Option<Rc<Cell<u64>>>,
 }
 
@@ -104,15 +108,18 @@ impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static> ShardMgr
     if lease_ttl_ms == 0 {
       return Err(ShardErr::InvalidCfg(Box::from("lease_ttl_ms must be > 0")));
     }
+    hot_cfg.validate()?;
     Ok(Self {
       self_node,
       lease_ttl_ms,
-      memtable_max_byte: 256 * 1024,
+      memtable_max_byte: DEFAULT_MEMTABLE_MAX_BYTE,
       block_size_byte: DEFAULT_BLOCK_SIZE,
       obj,
       cache,
+      wal_cache: SharedWalSegCache::default(),
       held_map: RefCell::new(HashMap::new()),
-      hot: RefCell::new(HotTracker::try_new(hot_cfg)?),
+      hot_cfg,
+      hot: RefCell::new(None),
       clock_ms: None,
     })
   }
@@ -125,6 +132,7 @@ impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static> ShardMgr
     let mut cfg = LsmCfg::new(shard_id.0, epoch);
     cfg.memtable_max_byte = self.memtable_max_byte;
     cfg.block_size_byte = self.block_size_byte;
+    cfg.wal_seg_cache = Some(self.wal_cache.clone());
     let engine = LsmEngine::open_with_cache(cfg, self.obj.clone(), self.cache.clone())
       .await
       .map_err(|e| match e {
@@ -146,6 +154,40 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   pub fn with_clock_ms(mut self, clock_ms: Rc<Cell<u64>>) -> Self {
     self.clock_ms = Some(clock_ms);
     self
+  }
+
+  /// Configures the `memtable_max_byte` and `block_size_byte` passed to opened shard engines.
+  #[must_use]
+  pub fn with_lsm_limits(mut self, memtable_max_byte: usize, block_size_byte: usize) -> Self {
+    self.memtable_max_byte = memtable_max_byte;
+    self.block_size_byte = block_size_byte;
+    self
+  }
+
+  /// Returns the configured `(memtable_max_byte, block_size_byte)` used for newly opened shards.
+  #[must_use]
+  pub fn lsm_limits(&self) -> (usize, usize) {
+    (self.memtable_max_byte, self.block_size_byte)
+  }
+
+  /// Configures the shared per-core WAL segment cache budget from a core DRAM budget (`<= dram / 8`).
+  #[must_use]
+  pub fn with_wal_cache_budget(mut self, dram_budget_bytes: usize) -> Self {
+    self.wal_cache = SharedWalSegCache::from_dram_budget(dram_budget_bytes);
+    self
+  }
+
+  /// Configures an explicit byte cap for the shared per-core WAL segment cache.
+  #[must_use]
+  pub fn with_wal_cache_max_bytes(mut self, max_bytes: usize) -> Self {
+    self.wal_cache = SharedWalSegCache::new(max_bytes);
+    self
+  }
+
+  /// Returns live byte occupancy and eviction statistics for the shared WAL segment cache.
+  #[must_use]
+  pub fn wal_cache_stats(&self) -> WalSegCacheStats {
+    self.wal_cache.stats()
   }
 
   /// Returns the live millisecond timestamp in the local monotonic clock domain, or an error
@@ -181,14 +223,16 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       epoch,
       expire_ms,
     };
-    map.insert(
+    if let Some(removed) = map.insert(
       shard_id,
       HeldShard {
         lease,
         draining: false,
         engine,
       },
-    );
+    ) {
+      removed.engine.mark_closed();
+    }
     Ok(lease)
   }
 
@@ -196,8 +240,9 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     let mut map = self.held_map.borrow_mut();
     if let Some(held) = map.get(&shard_id)
       && held.lease.epoch < newer_epoch
+      && let Some(removed) = map.remove(&shard_id)
     {
-      map.remove(&shard_id);
+      removed.engine.mark_closed();
     }
   }
 
@@ -207,8 +252,9 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     if let Some(held) = map.get(&shard_id)
       && held.lease.epoch <= epoch
       && !held.draining
+      && let Some(removed) = map.remove(&shard_id)
     {
-      map.remove(&shard_id);
+      removed.engine.mark_closed();
     }
   }
 
@@ -277,15 +323,31 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       held.draining = true;
       held.engine.clone()
     };
-    let _ = engine.flush_wal().await?;
-    let _ = engine.flush().await?;
+    engine.close().await?;
     self.held_map.borrow_mut().remove(&shard_id);
     Ok(())
   }
 
   /// Records one key access inside the sliding-window hotspot tracker.
+  ///
+  /// The tracker is allocated lazily on the first recorded access, so a manager
+  /// that never enables hot-prefix splitting pays no `HotTracker` heap footprint.
   pub fn record_access(&self, key: &[u8], byte_len: u64, now_ms: u64) {
-    self.hot.borrow_mut().record(key, byte_len, now_ms);
+    let mut hot = self.hot.borrow_mut();
+    if hot.is_none()
+      && let Ok(tracker) = HotTracker::try_new(self.hot_cfg)
+    {
+      *hot = Some(tracker);
+    }
+    if let Some(tracker) = hot.as_mut() {
+      tracker.record(key, byte_len, now_ms);
+    }
+  }
+
+  /// Whether a [`HotTracker`] has been lazily allocated on this manager.
+  #[must_use]
+  pub fn hot_tracker_allocated(&self) -> bool {
+    self.hot.borrow().is_some()
   }
 
   /// Produces a hot-prefix isolation plan and `TopoOp::SetPrefixOverride` when a hotspot exists.
@@ -297,7 +359,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     epoch: Epoch,
     now_ms: u64,
   ) -> Option<SplitPlan> {
-    let prefix = self.hot.borrow().hottest(now_ms)?.to_vec();
+    let prefix = {
+      let hot = self.hot.borrow();
+      hot.as_ref()?.hottest(now_ms)?.to_vec()
+    };
     let topo_op = TopoOp::SetPrefixOverride {
       prefix: prefix.clone(),
       target_shard,

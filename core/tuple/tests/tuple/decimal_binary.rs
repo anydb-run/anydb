@@ -9,7 +9,7 @@ use anydb_tuple::{
 use super::TestResult;
 
 #[test]
-fn finite_bytes_stay_tikv_compatible() -> TestResult {
+fn finite_bytes_use_compact_wire_layout() -> TestResult {
   let value: SqlDecimal = "-123.4500".parse().expect("decimal");
   let mut binary = Vec::new();
   encode_decimal_value(&value, &mut binary)?;
@@ -102,7 +102,7 @@ fn r9k17_extended_numeric_survives_and_stays_out_of_the_compact_path() -> TestRe
     );
   }
 
-  // Values inside the TiKV MyDecimal domain keep the exact compact bytes.
+  // Values inside the compact nine-word domain keep the exact compact bytes.
   let compact_text = format!("{}.123", "1234567890".repeat(7));
   let compact_value: SqlDecimal = compact_text.parse().expect("decimal");
   let mut value_raw = Vec::new();
@@ -111,5 +111,39 @@ fn r9k17_extended_numeric_survives_and_stays_out_of_the_compact_path() -> TestRe
   encode_decimal(compact_text.as_bytes(), &mut expected)?;
   assert_eq!(value_raw, expected);
   assert_eq!(decode_numeric(&value_raw)?, compact_value);
+  Ok(())
+}
+
+#[test]
+fn inline_small_binary_matches_canonical_compact_bytes() -> TestResult {
+  for (coef, scale) in [
+    (0_i128, 0_i16),
+    (0, 2),
+    (0, 10),
+    (5, 1),
+    (-1, 3),
+    (1_234_500, 4),
+    (-1_234_567_890_123_456_789, 1),
+    (1, 30),
+    (i128::MAX, 0),
+    (i128::MIN, 0),
+    (i128::MIN, 30),
+    (i128::MAX, 30),
+    (123_456_789, 31),
+    (-1, 38),
+    (0, 35),
+  ] {
+    let value = SqlDecimal::small(coef, scale);
+    let mut binary = Vec::new();
+    encode_decimal_value(&value, &mut binary)?;
+    assert_eq!(decode_decimal(&binary)?, value, "coef={coef} scale={scale}");
+    if scale <= 30 {
+      let mut text_encoded = Vec::new();
+      encode_decimal(value.to_string().as_bytes(), &mut text_encoded)?;
+      assert_eq!(binary, text_encoded, "coef={coef} scale={scale}");
+    } else {
+      assert_eq!(binary[0], 82, "coef={coef} scale={scale}");
+    }
+  }
   Ok(())
 }

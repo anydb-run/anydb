@@ -1,12 +1,14 @@
 //! Dynamic cluster topology RPC (`SVC_TOPO`), consensus-backed `TopoView`, and shard control (`IF143` + `IF189` + `IF144`).
 
-use anydb_cluster_topo::decode_endpoint_set;
+use anydb_cluster_topo::{
+  WireEndpoint, WireLocality, WireTopoDelta, WireTopoSnapshot, from_wire_endpoint_li,
+  from_wire_locality,
+};
 #[cfg(feature = "role-consensus")]
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Locality, NodeEndpointSet, NodeId};
 use hio_chan::{MAsyncTx, mpmc};
-use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "role-consensus")]
 use super::bootstrap::ListenerHandle;
@@ -41,6 +43,8 @@ mod state;
 mod witness;
 #[cfg(feature = "role-consensus")]
 pub(super) use witness::WitnessTopoHooks;
+#[cfg(feature = "role-consensus")]
+pub use witness::{WireIncarnationHwm, WireTopoSnapshotBlob};
 #[cfg(feature = "role-consensus")]
 mod witness_rpc;
 
@@ -77,49 +81,230 @@ pub(super) const ERR_TOPO_BAD_REQ: u16 = 400;
 pub(super) const ERR_TOPO_UNAVAILABLE: u16 = 503;
 pub(super) const MAX_TOPO_WAITERS: usize = 256;
 pub(super) const MAX_WIRE_DELTA_BYTES: usize = 512 * 1024;
-pub(super) const SYNC_STATUS_ERR: u8 = 0;
-pub(super) const SYNC_STATUS_UNCHANGED: u8 = 1;
-pub(super) const SYNC_STATUS_DELTAS: u8 = 2;
-pub(super) const SYNC_STATUS_SNAPSHOT: u8 = 3;
-pub(super) const LIFECYCLE_BEGIN_DRAIN: u8 = 1;
-pub(super) const LIFECYCLE_MARK_DOWN: u8 = 2;
-pub(super) const LIFECYCLE_UPSERT_GRANT: u8 = 3;
-pub(super) const LIFECYCLE_REMOVE_GRANT: u8 = 4;
-pub(super) const LIFECYCLE_SET_SHARD_COUNT: u8 = 5;
 
-pub(super) type WireLoc = (u16, u16, u16, u8, u8);
-pub(super) type WireSnapReq = (u64, u64);
-pub(super) type WireSyncResp = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);
-pub(super) type WireAnnounceReq = (
-  u64,
-  u64,
-  WireLoc,
-  Vec<u8>,
-  u16,
-  u16,
-  bool,
-  Vec<(u64, u64, u64)>,
-);
-pub(super) type WireAllocIncReq = (u64, WireLoc, Vec<u8>, u16, u16, bool, u64);
-pub(super) type WireAllocIncResp = (bool, u64, u64, u32, Vec<u8>, String);
-pub(super) type WireHeartbeatReq = (u64, u64);
-pub(super) type WireHeartbeatResp = (bool, String);
-pub(super) type WireLifecycleReq = (u8, u64, u64, u64, u64, u32);
-pub(super) type WireShardOpReq = (u64, u64, u64, bool);
-pub(super) type WireUpdateEndpointsReq = (u64, u64, Vec<u8>, u64, u64);
+/// Request payload for `M_TOPO_SNAPSHOT` and `M_TOPO_WAIT_UPDATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireSnapReq {
+  /// Minimum already-observed topology version (`0` for unconditional snapshot).
+  pub min_ver: u64,
+  /// Long-poll wait timeout in milliseconds (`0` for immediate reply).
+  pub wait_ms: u64,
+}
 
-pub(super) fn decode_wire_net(
-  loc: WireLoc,
-  ep_bytes: &[u8],
+/// Typed `SVC_TOPO` state-sync response carrying deltas or snapshot without secondary byte streams.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub enum WireSyncResp {
+  /// Operation rejected or failed.
+  Err {
+    /// Human-readable error message.
+    message: String,
+  },
+  /// No topology change beyond `ver`.
+  Unchanged {
+    /// Current topology commit version.
+    ver: u64,
+    /// Current virtual shard count.
+    shard_count: u32,
+  },
+  /// Contiguous ordered deltas advancing the caller to `ver`.
+  Deltas {
+    /// Latest topology commit version included.
+    ver: u64,
+    /// Current virtual shard count.
+    shard_count: u32,
+    /// Ordered topology deltas.
+    delta_li: Vec<WireTopoDelta>,
+  },
+  /// Full topology snapshot at `ver`.
+  Snapshot {
+    /// Snapshot topology commit version.
+    ver: u64,
+    /// Current virtual shard count.
+    shard_count: u32,
+    /// Typed wire topology snapshot.
+    snap: WireTopoSnapshot,
+  },
+}
+
+/// Request payload for `M_TOPO_ANNOUNCE`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireAnnounceReq {
+  /// Target node id.
+  pub id: u64,
+  /// Monotonic member incarnation.
+  pub incarnation: u64,
+  /// Fault-domain locality.
+  pub locality: WireLocality,
+  /// Reachable network endpoints.
+  pub endpoint_li: Vec<WireEndpoint>,
+  /// Enabled startup roles mask.
+  pub roles: u16,
+  /// Ready roles mask.
+  pub ready_roles: u16,
+  /// Whether the member is transitioning to active serving state.
+  pub active: bool,
+  /// Initial shard lease grants held by the announcing node.
+  pub grant_li: Vec<WireShardGrant>,
+}
+
+/// Request payload for `M_TOPO_ALLOC_INC`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireAllocIncReq {
+  /// Target node id.
+  pub id: u64,
+  /// Fault-domain locality.
+  pub locality: WireLocality,
+  /// Reachable network endpoints.
+  pub endpoint_li: Vec<WireEndpoint>,
+  /// Enabled startup roles mask.
+  pub roles: u16,
+  /// Ready roles mask.
+  pub ready_roles: u16,
+  /// Initial active flag.
+  pub active: bool,
+  /// Caller wall-clock timestamp in milliseconds.
+  pub now_ms: u64,
+}
+
+/// Response payload for `M_TOPO_ALLOC_INC`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireAllocIncResp {
+  /// Whether incarnation allocation succeeded.
+  pub ok: bool,
+  /// Newly allocated monotonic incarnation when `ok == true`.
+  pub incarnation: u64,
+  /// Resulting topology version.
+  pub ver: u64,
+  /// Current virtual shard count.
+  pub shard_count: u32,
+  /// Latest topology snapshot when `ok == true`.
+  pub snap: Option<WireTopoSnapshot>,
+  /// Error description when `ok == false`.
+  pub err: String,
+}
+
+/// Request payload for `M_TOPO_HEARTBEAT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireHeartbeatReq {
+  /// Sender node id.
+  pub node_id: u64,
+  /// Sender process incarnation.
+  pub incarnation: u64,
+}
+
+/// Fixed-size rejection reason returned by witness heartbeat checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+pub enum WireHeartbeatReject {
+  /// Heartbeat accepted.
+  #[default]
+  None,
+  /// Member is missing, marked `Down`, or has a newer incarnation.
+  StaleOrDownMember,
+  /// Target witness is fenced and no longer authoritative.
+  WitnessFenced,
+}
+
+/// Response payload for `M_TOPO_HEARTBEAT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireHeartbeatResp {
+  /// Whether the witness accepted this heartbeat.
+  pub ok: bool,
+  /// Structured rejection reason when `ok == false`.
+  pub reason: WireHeartbeatReject,
+}
+
+/// Typed lifecycle mutation request for `M_TOPO_LIFECYCLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub enum WireLifecycleReq {
+  /// Transitions a member to draining state.
+  BeginDrain {
+    /// Target node id.
+    node_id: u64,
+    /// Target member incarnation.
+    incarnation: u64,
+    /// Caller timestamp in milliseconds.
+    now_ms: u64,
+  },
+  /// Marks a member down.
+  MarkDown {
+    /// Target node id.
+    node_id: u64,
+    /// Target member incarnation.
+    incarnation: u64,
+    /// Caller timestamp in milliseconds.
+    now_ms: u64,
+  },
+  /// Upserts an authoritative shard owner grant.
+  UpsertGrant {
+    /// Target shard id.
+    shard_id: u64,
+    /// Target owner node id.
+    owner: u64,
+    /// Fencing epoch.
+    epoch: u64,
+  },
+  /// Removes a shard owner grant if currently owned by `owner`.
+  RemoveGrant {
+    /// Target shard id.
+    shard_id: u64,
+    /// Expected owner node id.
+    owner: u64,
+  },
+  /// Updates cluster virtual shard count.
+  SetShardCount {
+    /// New virtual shard count.
+    shard_count: u32,
+  },
+}
+
+/// Request payload for `M_TOPO_SHARD_OP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireShardOpReq {
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Owner node id.
+  pub owner: u64,
+  /// Fencing epoch (ignored when `remove == true`).
+  pub epoch: u64,
+  /// `true` clears the shard grant; `false` upserts it.
+  pub remove: bool,
+}
+
+/// Request payload for `M_TOPO_UPDATE_ENDPOINTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireUpdateEndpointsReq {
+  /// Target node id.
+  pub id: u64,
+  /// Member incarnation.
+  pub incarnation: u64,
+  /// Updated network endpoints.
+  pub endpoint_li: Vec<WireEndpoint>,
+  /// Expected prior topology version for optimistic compare-and-set.
+  pub expected_ver: u64,
+  /// Caller timestamp in milliseconds.
+  pub now_ms: u64,
+}
+
+pub(super) fn wire_net_to_domain(
+  locality: WireLocality,
+  endpoint_li: Vec<WireEndpoint>,
 ) -> Result<(Locality, NodeEndpointSet)> {
-  let l = Locality::from_raw_parts(loc.0, loc.1, loc.2, loc.3, loc.4)
-    .map_err(|e| Error::Invalid(e.to_string()))?;
-  let ep = decode_endpoint_set(ep_bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+  let l = from_wire_locality(locality).map_err(|e| Error::Invalid(e.to_string()))?;
+  let ep = from_wire_endpoint_li(endpoint_li).map_err(|e| Error::Invalid(e.to_string()))?;
   Ok((l, ep))
 }
 
 /// Wire lease grant record carried in `M_TOPO_ANNOUNCE`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct WireShardGrant {
   pub shard_id: u64,
   pub owner: u64,
@@ -140,23 +325,24 @@ pub(super) struct TopoAnnounceReq {
 }
 
 /// Wire request for `M_SHARD_DRAIN` / `M_SHARD_ACQUIRE`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct ShardCtrlReq {
   pub shard_id: u64,
 }
 
 /// Fenced drain wire request carrying expected owner and epoch (`IF158`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct ShardDrainReq {
   pub shard_id: u64,
-  #[serde(default)]
   pub expected_owner: Option<u64>,
-  #[serde(default)]
   pub expected_epoch: Option<u64>,
 }
 
 /// Wire response for `M_SHARD_DRAIN` / `M_SHARD_ACQUIRE`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct ShardCtrlResp {
   pub ok: bool,
   pub epoch: u64,

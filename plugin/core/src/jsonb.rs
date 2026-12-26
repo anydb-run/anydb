@@ -221,12 +221,6 @@ fn write_container_entries(
 }
 
 fn encode_json_val(val: &JsonVal, out: &mut Vec<u8>, depth: usize) -> PluginResult<()> {
-  if depth >= MAX_JSONB_DEPTH && matches!(val, JsonVal::Array(_) | JsonVal::Object(_)) {
-    return Err(jsonb_err("JSONB maximum nesting depth exceeded"));
-  }
-  if depth > MAX_JSONB_DEPTH {
-    return Err(jsonb_err("JSONB maximum nesting depth exceeded"));
-  }
   match val {
     JsonVal::Array(items) => {
       let vals: Vec<&JsonVal> = items.iter().collect();
@@ -248,9 +242,6 @@ fn encode_json_val(val: &JsonVal, out: &mut Vec<u8>, depth: usize) -> PluginResu
 }
 
 fn write_val_payload(val: &JsonVal, out: &mut Vec<u8>, depth: usize) -> PluginResult<u32> {
-  if depth > MAX_JSONB_DEPTH {
-    return Err(jsonb_err("JSONB maximum nesting depth exceeded"));
-  }
   match val {
     JsonVal::Null => Ok(TAG_NULL),
     JsonVal::Bool(false) => Ok(TAG_FALSE),
@@ -550,9 +541,6 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
 }
 
 fn parse_json_val(bytes: &[u8], pos: &mut usize, depth: usize) -> PluginResult<JsonVal> {
-  if depth > MAX_JSONB_DEPTH {
-    return Err(jsonb_err("JSONB maximum nesting depth exceeded"));
-  }
   skip_ws(bytes, pos);
   match bytes.get(*pos) {
     Some(b'n') if bytes[*pos..].starts_with(b"null") => {

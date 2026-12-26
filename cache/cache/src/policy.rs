@@ -1,6 +1,9 @@
 //! Hybrid cache hints, write policies, NVMe admission pickers, and bandwidth throttling.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  fmt,
+};
 use std::rc::Rc;
 
 use ihash::hash64;
@@ -10,18 +13,19 @@ use crate::key::{BlockKey, BlockKind};
 
 /// Per-request caching priority hint aligned with `foyer` hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum CacheHint {
+  /// Bypass cache insertion on miss (e.g. cold range scans) without polluting hot entries.
+  LowBypass = 0,
   /// Default caching behavior across both memory and NVMe tiers.
   #[default]
-  Normal,
-  /// Bypass cache insertion on miss (e.g. cold range scans) without polluting hot entries.
-  LowBypass,
+  Normal = 1,
   /// High-priority metadata/index/filter block: promoted immediately in S3-FIFO and
   /// prioritized during NVMe admission.
-  MetaHigh,
+  MetaHigh = 2,
 }
 
-/// Strategy controlling when blocks loaded from `RangeLoader` reach NVMe `RegionCache`.
+/// Strategy controlling when blocks loaded on cache misses reach NVMe `RegionCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WritePolicy {
   /// Queue entries evicted from `S3Fifo` onto the bounded async NVMe write queue (Foyer default).
@@ -242,6 +246,15 @@ impl TinyLfuAdmit {
   /// Clears all recorded frequencies and doorkeeper bits.
   pub fn clear(&self) {
     self.inner.borrow_mut().clear();
+  }
+}
+
+impl fmt::Debug for TinyLfuAdmit {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TinyLfuAdmit")
+      .field("min_freq", &self.min_freq)
+      .field("memory_bytes", &self.memory_bytes())
+      .finish()
   }
 }
 

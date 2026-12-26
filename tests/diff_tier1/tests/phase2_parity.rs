@@ -12,7 +12,7 @@ use anydb_base::{OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, auth::try_auth_lookup};
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use anydb_plan::rls::{RlsExpr, SecurityBarrier};
 use anydb_spi_tenant::{CapMask, SessionIdentity};
@@ -36,7 +36,8 @@ async fn new_seed() -> Result<
   let (org, database, role) = engine
     .seed("phase2", "phase2_db", "alice", TimeoutCeiling::default())
     .await?;
-  let lookup = auth_lookup(org.clone(), database.clone(), role);
+  let lookup = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids");
   let auth = lookup.identity.clone();
   Ok((Rc::clone(&engine), auth, lookup, org, database))
 }
@@ -262,7 +263,8 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
       ))
       .await?;
     exec_ok(&mut owner_session, "GRANT SELECT ON rls_doc TO bob").await?;
-    let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);
+    let bob_lookup = try_auth_lookup(org.clone(), database.clone(), bob_role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let mut bob_session =
       test_support::MockSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
 

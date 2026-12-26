@@ -10,8 +10,10 @@ use hio_mock::MockDriver;
 use hio_trait::{DriverCfg, ErrorKind, FsDriver, PathView};
 
 use crate::{
-  common::{GateState, GateWait, mk_key},
-  harness::{FixedMockDriver, GatedLoader, IoGate},
+  common::mk_key,
+  gate::{GateState, GateWait},
+  gated::GatedLoader,
+  harness::{FixedMockDriver, IoGate},
 };
 
 #[test]
@@ -35,7 +37,6 @@ fn hybrid_single_block_aba_borrow_safety_drain_watermark_and_error() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(8, 64 * 1024),
       disk,
-      loader,
       AlwaysAdmit,
     );
     let ka = mk_key(1, 0, 4096);
@@ -43,9 +44,9 @@ fn hybrid_single_block_aba_borrow_safety_drain_watermark_and_error() {
     let kc = mk_key(1, 8192, 4096);
 
     // A -> B (evicts A to pending queue) -> A (hits pending queue and promotes, evicting B).
-    let _ = cache.fetch_block_rc(b"obj", ka).await.expect("A1");
-    let _ = cache.fetch_block_rc(b"obj", kb).await.expect("B1");
-    let _ = cache.fetch_block_rc(b"obj", ka).await.expect("A2");
+    let _ = loader.fetch_block_rc(&cache, b"obj", ka).await.expect("A1");
+    let _ = loader.fetch_block_rc(&cache, b"obj", kb).await.expect("B1");
+    let _ = loader.fetch_block_rc(&cache, b"obj", ka).await.expect("A2");
     assert!(cache.stats().queue_hit >= 1);
 
     let _ = cache.try_drain_writes().await.expect("drain");
@@ -53,9 +54,9 @@ fn hybrid_single_block_aba_borrow_safety_drain_watermark_and_error() {
 
     // Inject disk write failure and verify `try_drain_writes` surfaces it on a fresh evicted block.
     let kd = mk_key(1, 12288, 4096);
-    let _ = cache.fetch_block_rc(b"obj", kc).await.expect("C1");
+    let _ = loader.fetch_block_rc(&cache, b"obj", kc).await.expect("C1");
     driver.write_fault.set(1);
-    let _ = cache.fetch_block_rc(b"obj", kd).await.expect("D1");
+    let _ = loader.fetch_block_rc(&cache, b"obj", kd).await.expect("D1");
     let err = cache.try_drain_writes().await;
     assert!(
       matches!(err, Err(DiskCacheErr::Io(_))),
@@ -80,11 +81,12 @@ fn singleflight_leader_cancel_100_waiters_at_most_one_replacement() {
     .await
     .expect("disk");
     let loader = GatedLoader::new(false, 256);
-    let cache = HybridCache::new(4096, disk, loader.clone());
+    let cache = HybridCache::new(4096, disk);
     let key = mk_key(42, 0, 256);
 
     let c_lead = cache.clone();
-    let lead = spawn_local(async move { c_lead.fetch_block_rc(b"sf", key).await });
+    let l_lead = loader.clone();
+    let lead = spawn_local(async move { l_lead.fetch_block_rc(&c_lead, b"sf", key).await });
     for _ in 0..4 {
       yield_now().await;
       if loader.calls.get() >= 1 {
@@ -96,9 +98,10 @@ fn singleflight_leader_cancel_100_waiters_at_most_one_replacement() {
     let mut waiters = Vec::with_capacity(100);
     for _ in 0..100 {
       let c = cache.clone();
-      waiters.push(spawn_local(
-        async move { c.fetch_block_rc(b"sf", key).await },
-      ));
+      let l = loader.clone();
+      waiters.push(spawn_local(async move {
+        l.fetch_block_rc(&c, b"sf", key).await
+      }));
     }
     yield_now().await;
     drop(lead);
@@ -128,7 +131,7 @@ fn singleflight_follower_returns_replaced_new_val_after_midflight_replace() {
     let disk = RegionCache::open(Rc::clone(&driver), cfg)
       .await
       .expect("open");
-    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let cache = HybridCache::new(64 * 1024, disk);
     let key = mk_key(9, 0, 128);
     let old_val = vec![0x11_u8; 128];
     let new_val = vec![0x99_u8; 128];
@@ -200,7 +203,7 @@ fn singleflight_follower_reloads_fresh_val_after_midflight_invalidate() {
     let disk = RegionCache::open(Rc::clone(&driver), cfg)
       .await
       .expect("open");
-    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let cache = HybridCache::new(64 * 1024, disk);
     let key = mk_key(10, 0, 128);
     let old_val = vec![0x22_u8; 128];
     let fresh_val = vec![0x77_u8; 128];
@@ -268,7 +271,7 @@ fn singleflight_leader_invalidated_during_secondary_lookup_skips_load() {
     let disk = RegionCache::open(Rc::clone(&driver), cfg)
       .await
       .expect("open");
-    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let cache = HybridCache::new(64 * 1024, disk);
     let key = mk_key(51, 0, 128);
     let disk_v0 = vec![0x11_u8; 128];
     let new_val = vec![0x99_u8; 128];
@@ -350,12 +353,7 @@ fn r2l6_03_cancelled_drain_and_tombstone_only_flush_and_persistent_spawn_err() {
     .await
     .expect("open")
   });
-  let no_exec_cache = HybridCache::with_cfg(
-    HybridCfg::new(4096),
-    disk_no_exec,
-    GatedLoader::new(true, 1024),
-    AlwaysAdmit,
-  );
+  let no_exec_cache = HybridCache::with_cfg(HybridCfg::new(4096), disk_no_exec, AlwaysAdmit);
   exec.block_on(async {
     assert!(matches!(
       no_exec_cache.try_drain_writes().await,
@@ -369,7 +367,7 @@ fn r2l6_03_cancelled_drain_and_tombstone_only_flush_and_persistent_spawn_err() {
 
   let dir = Path::new("/r2l6_03_cancel_tomb");
   exec.block_on(async {
-    let reg_cfg = RegionCfg::new(dir, 2, 64 * 1024)
+    let reg_cfg = RegionCfg::new(dir, 2, 128 * 1024)
       .with_direct(false)
       .with_write_buf_byte(64 * 1024);
     let disk = RegionCache::open(
@@ -381,7 +379,6 @@ fn r2l6_03_cancelled_drain_and_tombstone_only_flush_and_persistent_spawn_err() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      GatedLoader::new(true, 1024),
       AlwaysAdmit,
     );
 
@@ -403,10 +400,11 @@ fn r2l6_03_cancelled_drain_and_tombstone_only_flush_and_persistent_spawn_err() {
         "expected drain to suspend inside gated disk flush"
       );
     }
-    assert!(cache.disk().has_unflushed());
+    assert!(!cache.disk().contains(&k1.encode()));
 
     IoGate::set_permits(&driver.write_gate, None);
     let _ = cache.try_drain_writes().await.expect("resume flush");
+    assert!(cache.disk().contains(&k1.encode()));
     assert!(!cache.disk().has_unflushed());
 
     assert!(cache.invalidate(k1));
@@ -548,7 +546,6 @@ fn r3l6_01_batch_tombstone_io_error_settles_without_requeue_livelock() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(1024).with_write_policy(WritePolicy::WriteOnEviction),
       disk,
-      GatedLoader::new(true, 1024),
       AlwaysAdmit,
     );
 

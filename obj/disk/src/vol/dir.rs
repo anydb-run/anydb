@@ -2,20 +2,24 @@
 
 use std::{
   cell::{Cell, RefCell},
-  mem::take,
   path::{Path, PathBuf},
   rc::Rc,
 };
 
 use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
 use hio::{
-  ErrorKind,
-  fs::{File, create_dir_all, metadata, open_opt, read_dir, remove_file, sync_dir},
+  ErrorKind, IoResult,
+  fs::{File, create_dir_all, remove_file, sync_dir},
 };
-use hio_buf::{ALIGN_4K, Slice};
-use ihash::HashMap;
+use hio_buf::{ALIGN_4K, AlignedBuf, io_align};
 
-use crate::vol::{CachedSeg, FdCache, map_vol_io};
+pub use crate::vol::DirFlushStats;
+use crate::vol::{
+  AlignedVolStore, CachedSeg, DirCacheMode, DirtyState, FdCache, SegReadScratchReq,
+  close_evicted_files, map_vol_io, open_seg_io_with_mode, read_file_aligned_exact,
+  read_seg_with_scratch, scan_max_seg_cap_async, seg_file_path, validate_aligned_buf,
+  validate_aligned_range, write_file_aligned_all, write_seg_with_scratch, zero_fill_discard_range,
+};
 
 /// Default uniform segment size for `DirSegVol` (4 MiB).
 pub const DEFAULT_DIR_SEG_BYTES: u64 = 4 * 1024 * 1024;
@@ -25,36 +29,18 @@ pub const DEFAULT_DIR_INIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_FD_CACHE_CAP: usize = 64;
 const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
 
-/// Flush observability counters for [`DirSegVol`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DirFlushStats {
-  /// Number of `flush()` calls invoked.
-  pub flush_cnt: u64,
-  /// Number of segment `sync_data()` calls issued during `flush()`.
-  pub sync_data_cnt: u64,
-  /// Number of `sync_dir()` calls issued during `flush()`.
-  pub sync_dir_cnt: u64,
-  /// Number of `read_dir()` calls issued during `flush()` (always `0`).
-  pub read_dir_cnt: u64,
-}
-
-#[derive(Default)]
-struct DirtyState {
-  write_seq: u64,
-  seg_map: HashMap<u64, u64>,
-  dir_dirty_seq: Option<u64>,
-}
-
 /// Directory-backed volume composed of sparse/preallocated fixed-stride `seg_XXXXXX.dat` files.
 pub struct DirSegVol {
   dir: PathBuf,
   align: u32,
   seg_bytes: u64,
   cap: Cell<u64>,
+  cache_mode: DirCacheMode,
+  direct_io: Cell<bool>,
   dirty: RefCell<DirtyState>,
   fd_cache: RefCell<FdCache>,
-  read_scratch: RefCell<Vec<u8>>,
-  write_scratch: RefCell<Vec<u8>>,
+  read_scratch: RefCell<Option<AlignedBuf>>,
+  write_scratch: RefCell<Option<AlignedBuf>>,
   open_cnt: Cell<u64>,
   flush_cnt: Cell<u64>,
   sync_data_cnt: Cell<u64>,
@@ -62,12 +48,30 @@ pub struct DirSegVol {
 }
 
 impl DirSegVol {
-  /// Opens or creates a directory segment volume at `dir`.
+  /// Opens or creates a directory segment volume at `dir` using [`DirCacheMode::DirectPreferred`].
   pub async fn open(
     dir: impl AsRef<Path>,
     align: u32,
     seg_bytes: u64,
     min_cap_bytes: u64,
+  ) -> VolResult<Self> {
+    Self::open_with_cache_mode(
+      dir,
+      align,
+      seg_bytes,
+      min_cap_bytes,
+      DirCacheMode::DirectPreferred,
+    )
+    .await
+  }
+
+  /// Opens or creates a directory segment volume at `dir` with an explicit page-cache policy.
+  pub async fn open_with_cache_mode(
+    dir: impl AsRef<Path>,
+    align: u32,
+    seg_bytes: u64,
+    min_cap_bytes: u64,
+    cache_mode: DirCacheMode,
   ) -> VolResult<Self> {
     let align = if align == 0 || !align.is_power_of_two() {
       ALIGN_4K as u32
@@ -88,6 +92,20 @@ impl DirSegVol {
       });
     }
 
+    let host_align = io_align();
+    let align_ok_for_direct =
+      (align as usize) >= host_align && (align as usize).is_multiple_of(host_align);
+    if cache_mode == DirCacheMode::StrictDirect && !align_ok_for_direct {
+      return Err(VolErr::Unaligned {
+        offset: align_u64,
+        align: host_align as u32,
+      });
+    }
+    let direct_io = matches!(
+      cache_mode,
+      DirCacheMode::StrictDirect | DirCacheMode::DirectPreferred
+    ) && align_ok_for_direct;
+
     let dir_path = dir.as_ref().to_path_buf();
     create_dir_all(&dir_path).await.map_err(map_vol_io)?;
 
@@ -98,15 +116,33 @@ impl DirSegVol {
       align,
       seg_bytes,
       cap: Cell::new(init_cap),
+      cache_mode,
+      direct_io: Cell::new(direct_io),
       dirty: RefCell::new(DirtyState::default()),
       fd_cache: RefCell::new(FdCache::default()),
-      read_scratch: RefCell::new(Vec::new()),
-      write_scratch: RefCell::new(Vec::new()),
+      read_scratch: RefCell::new(None),
+      write_scratch: RefCell::new(None),
       open_cnt: Cell::new(0),
       flush_cnt: Cell::new(0),
       sync_data_cnt: Cell::new(0),
       sync_dir_cnt: Cell::new(0),
     })
+  }
+
+  /// Configured page-cache bypass policy.
+  #[must_use]
+  pub const fn cache_mode(&self) -> DirCacheMode {
+    self.cache_mode
+  }
+
+  /// Returns `true` when segment opens currently use `O_DIRECT`.
+  #[must_use]
+  pub fn is_direct_io(&self) -> bool {
+    self.direct_io.get()
+  }
+
+  async fn open_seg_io(&self, path: &Path, write: bool, create: bool) -> IoResult<File> {
+    open_seg_io_with_mode(path, write, create, self.cache_mode, &self.direct_io).await
   }
 
   /// Path to the backing segment directory.
@@ -156,14 +192,6 @@ impl DirSegVol {
     self.dirty.borrow().dir_dirty_seq.is_some()
   }
 
-  async fn close_evicted(&self, files: Vec<Rc<File>>) {
-    for rc in files {
-      if let Ok(file) = Rc::try_unwrap(rc) {
-        let _ = file.close().await;
-      }
-    }
-  }
-
   async fn evict_seg_fd(&self, seg_idx: u64) -> VolResult<()> {
     let taken = self.fd_cache.borrow_mut().take(seg_idx);
     if let Some(rc) = taken
@@ -179,11 +207,11 @@ impl DirSegVol {
       return Ok(Some(hit));
     }
     let path = seg_file_path(&self.dir, seg_idx);
-    let (file, writable) = match open_opt().read(true).write(true).open(&path).await {
+    let (file, writable) = match self.open_seg_io(&path, true, false).await {
       Ok(f) => (f, true),
       Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
       Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-        match open_opt().read(true).open(&path).await {
+        match self.open_seg_io(&path, false, false).await {
           Ok(f) => (f, false),
           Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
           Err(err) => return Err(map_vol_io(err)),
@@ -209,7 +237,7 @@ impl DirSegVol {
       },
       DEFAULT_FD_CACHE_CAP,
     );
-    self.close_evicted(evicted).await;
+    close_evicted_files(evicted).await;
     Ok(Some((rc, st.size)))
   }
 
@@ -219,14 +247,11 @@ impl DirSegVol {
     }
     self.evict_seg_fd(seg_idx).await?;
     let path = seg_file_path(&self.dir, seg_idx);
-    let (file, created) = match open_opt().read(true).write(true).open(&path).await {
+    let (file, created) = match self.open_seg_io(&path, true, false).await {
       Ok(f) => (f, false),
       Err(e) if e.kind() == ErrorKind::NotFound => {
-        let f = open_opt()
-          .read(true)
-          .write(true)
-          .create(true)
-          .open(&path)
+        let f = self
+          .open_seg_io(&path, true, true)
           .await
           .map_err(map_vol_io)?;
         (f, true)
@@ -255,7 +280,7 @@ impl DirSegVol {
       },
       DEFAULT_FD_CACHE_CAP,
     );
-    self.close_evicted(evicted).await;
+    close_evicted_files(evicted).await;
     Ok((rc, size_hint, created))
   }
 
@@ -297,11 +322,8 @@ impl DirSegVol {
     let needed_len = (last_off % self.seg_bytes) + 1;
     self.evict_seg_fd(last_idx).await?;
     let seg_path = seg_file_path(&self.dir, last_idx);
-    let f = open_opt()
-      .read(true)
-      .write(true)
-      .create(true)
-      .open(&seg_path)
+    let f = self
+      .open_seg_io(&seg_path, true, true)
       .await
       .map_err(map_vol_io)?;
     f.preallocate(needed_len.min(self.seg_bytes))
@@ -347,7 +369,7 @@ impl DirSegVol {
       let last_idx = keep_segs - 1;
       self.evict_seg_fd(last_idx).await?;
       let last_path = seg_file_path(&self.dir, last_idx);
-      match open_opt().read(true).write(true).open(&last_path).await {
+      match self.open_seg_io(&last_path, true, false).await {
         Ok(f) => {
           let len_res = f.set_len(rem).await;
           let sync_res = if len_res.is_ok() {
@@ -383,37 +405,127 @@ impl DirSegVol {
     Ok(())
   }
 
-  fn validate_range(&self, offset: u64, len: u64) -> VolResult<()> {
-    let align_u64 = u64::from(self.align);
-    if !offset.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset,
-        align: self.align,
-      });
+  /// Reads `len` bytes at `offset` directly into `abuf` without bounce copying on aligned hits.
+  pub async fn read_aligned(
+    &self,
+    offset: u64,
+    mut abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    if let Err(err) = validate_aligned_range(offset, len as u64, self.align, self.cap.get()) {
+      return (Err(err), abuf);
     }
-    if !len.is_multiple_of(align_u64) {
-      return Err(VolErr::Unaligned {
-        offset: len,
-        align: self.align,
-      });
+    if len == 0 {
+      return (Ok(0), abuf);
     }
-    let end = offset.checked_add(len).ok_or(VolErr::OutOfBounds {
-      end: u64::MAX,
-      capacity: self.cap.get(),
-    })?;
-    if end > self.cap.get() {
-      return Err(VolErr::OutOfBounds {
-        end,
-        capacity: self.cap.get(),
-      });
+    let req_align = (self.align as usize).max(io_align());
+    if let Err(err) = validate_aligned_buf(offset, &abuf, len, req_align) {
+      return (Err(err), abuf);
     }
-    Ok(())
+    let seg_idx = offset / self.seg_bytes;
+    let end_seg_idx = (offset + len as u64 - 1) / self.seg_bytes;
+    if seg_idx == end_seg_idx {
+      let local_off = offset % self.seg_bytes;
+      match self.acquire_seg_for_read(seg_idx).await {
+        Ok(None) => {
+          abuf.as_mut_slice()[..len].fill(0);
+          return (Ok(len), abuf);
+        }
+        Ok(Some((file, mut known_size))) => {
+          if local_off.saturating_add(len as u64) > known_size {
+            match file.stat().await {
+              Ok(st) => {
+                known_size = st.size;
+                self
+                  .fd_cache
+                  .borrow_mut()
+                  .set_size_hint(seg_idx, known_size);
+              }
+              Err(err) => return (Err(map_vol_io(err)), abuf),
+            }
+          }
+          if local_off.saturating_add(len as u64) <= known_size {
+            return read_file_aligned_exact(&file, abuf, len, local_off).await;
+          }
+        }
+        Err(err) => return (Err(err), abuf),
+      }
+    }
+    let res = self.read_at(offset, &mut abuf.as_mut_slice()[..len]).await;
+    (res, abuf)
+  }
+
+  /// Writes `len` bytes from `abuf` at `offset` directly without bounce `copy_from_slice`.
+  pub async fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    if let Err(err) = validate_aligned_range(offset, len as u64, self.align, self.cap.get()) {
+      return (Err(err), abuf);
+    }
+    if len == 0 {
+      return (Ok(0), abuf);
+    }
+    let req_align = (self.align as usize).max(io_align());
+    if let Err(err) = validate_aligned_buf(offset, &abuf, len, req_align) {
+      return (Err(err), abuf);
+    }
+    let seg_idx = offset / self.seg_bytes;
+    let end_seg_idx = (offset + len as u64 - 1) / self.seg_bytes;
+    if seg_idx == end_seg_idx {
+      let local_off = offset % self.seg_bytes;
+      let (file, size_hint, created) = match self.acquire_seg_for_write(seg_idx).await {
+        Ok(v) => v,
+        Err(err) => return (Err(err), abuf),
+      };
+      if created {
+        self.mark_dir_dirty();
+      }
+      self.mark_seg_dirty(seg_idx);
+      let target_file_len = (local_off + len as u64).min(self.seg_bytes);
+      if target_file_len > size_hint {
+        if let Err(err) = file.preallocate(target_file_len).await {
+          return (Err(map_vol_io(err)), abuf);
+        }
+        self
+          .fd_cache
+          .borrow_mut()
+          .update_size_hint(seg_idx, target_file_len);
+      }
+      let (res, ret) = write_file_aligned_all(&file, abuf, len, local_off).await;
+      self.mark_seg_dirty(seg_idx);
+      return (res, ret);
+    }
+    let res = self.write_at(offset, &abuf.as_slice()[..len]).await;
+    (res, abuf)
+  }
+}
+
+impl AlignedVolStore for DirSegVol {
+  async fn read_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    DirSegVol::read_aligned(self, offset, abuf, len).await
+  }
+
+  async fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    DirSegVol::write_aligned(self, offset, abuf, len).await
   }
 }
 
 impl VolStore for DirSegVol {
   async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
-    self.validate_range(offset, buf.len() as u64)?;
+    validate_aligned_range(offset, buf.len() as u64, self.align, self.cap.get())?;
     if buf.is_empty() {
       return Ok(0);
     }
@@ -443,76 +555,35 @@ impl VolStore for DirSegVol {
         done += take_len;
         continue;
       }
-      let avail = ((known_size - local_off) as usize).min(take_len);
-      let mut scratch = take(&mut *self.read_scratch.borrow_mut());
-      scratch.resize(avail, 0);
-      let view = match Slice::new_mut_keep(scratch, 0, avail) {
-        Ok(v) => v,
-        Err((e, buf_back)) => {
-          if buf_back.capacity() <= SCRATCH_RETAIN_BYTES {
-            *self.read_scratch.borrow_mut() = buf_back;
-          }
-          return Err(VolErr::Backend(Box::from(e.to_string())));
-        }
-      };
-      let (res, filled_view) = file.read_exact_at(view, local_off).await;
-      let filled = filled_view.into_inner();
-      let read_res = match res {
-        Ok(()) => Ok((avail, filled)),
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-          let st = file.stat().await.map_err(map_vol_io)?;
-          self.fd_cache.borrow_mut().set_size_hint(seg_idx, st.size);
-          if local_off >= st.size {
-            Ok((0, filled))
-          } else {
-            let short_avail = ((st.size - local_off) as usize).min(take_len);
-            let mut retry_buf = filled;
-            retry_buf.resize(short_avail, 0);
-            let retry_view = match Slice::new_mut_keep(retry_buf, 0, short_avail) {
-              Ok(v) => v,
-              Err((err, buf_back)) => {
-                if buf_back.capacity() <= SCRATCH_RETAIN_BYTES {
-                  *self.read_scratch.borrow_mut() = buf_back;
-                }
-                return Err(VolErr::Backend(Box::from(err.to_string())));
-              }
-            };
-            let (r2, f2) = file.read_exact_at(retry_view, local_off).await;
-            let f2_buf = f2.into_inner();
-            r2.map_err(map_vol_io)?;
-            Ok((short_avail, f2_buf))
-          }
-        }
-        Err(e) => {
-          if filled.capacity() <= SCRATCH_RETAIN_BYTES {
-            *self.read_scratch.borrow_mut() = filled;
-          }
-          Err(map_vol_io(e))
-        }
-      };
-      match read_res {
-        Ok((got, filled_buf)) => {
-          buf[done..done + got].copy_from_slice(&filled_buf[..got]);
-          if got < take_len {
-            buf[done + got..done + take_len].fill(0);
-          }
-          if filled_buf.capacity() <= SCRATCH_RETAIN_BYTES {
-            *self.read_scratch.borrow_mut() = filled_buf;
-          }
-        }
-        Err(err) => return Err(err),
-      }
+      let req_align = (self.align as usize).max(io_align());
+      read_seg_with_scratch(
+        SegReadScratchReq {
+          file: &file,
+          fd_cache: &self.fd_cache,
+          seg_idx,
+          local_off,
+          known_size,
+          take_len,
+          align: self.align as usize,
+          req_align,
+          scratch: &self.read_scratch,
+          retain_bytes: SCRATCH_RETAIN_BYTES,
+        },
+        &mut buf[done..done + take_len],
+      )
+      .await?;
       done += take_len;
     }
     Ok(done)
   }
 
   async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
-    self.validate_range(offset, data.len() as u64)?;
+    validate_aligned_range(offset, data.len() as u64, self.align, self.cap.get())?;
     if data.is_empty() {
       return Ok(0);
     }
 
+    let req_align = (self.align as usize).max(io_align());
     let mut done = 0usize;
     let total = data.len();
     while done < total {
@@ -537,14 +608,15 @@ impl VolStore for DirSegVol {
           .update_size_hint(seg_idx, target_file_len);
       }
 
-      let mut own = take(&mut *self.write_scratch.borrow_mut());
-      own.clear();
-      own.extend_from_slice(&data[done..done + take_len]);
-      let (res, ret_buf) = file.write_all_at(own, local_off).await;
-      if ret_buf.capacity() <= SCRATCH_RETAIN_BYTES {
-        *self.write_scratch.borrow_mut() = ret_buf;
-      }
-      res.map_err(map_vol_io)?;
+      write_seg_with_scratch(
+        &file,
+        local_off,
+        &data[done..done + take_len],
+        req_align,
+        &self.write_scratch,
+        SCRATCH_RETAIN_BYTES,
+      )
+      .await?;
       self.mark_seg_dirty(seg_idx);
       done += take_len;
     }
@@ -584,7 +656,7 @@ impl VolStore for DirSegVol {
         sync_res.map_err(map_vol_io)?;
       } else {
         let path = seg_file_path(&self.dir, seg_idx);
-        let file = match open_opt().read(true).write(true).open(&path).await {
+        let file = match self.open_seg_io(&path, true, false).await {
           Ok(f) => f,
           Err(e) if e.kind() == ErrorKind::NotFound => {
             if !self.dirty.borrow().seg_map.contains_key(&seg_idx) {
@@ -629,7 +701,7 @@ impl VolStore for DirSegVol {
   }
 
   async fn discard(&self, offset: u64, len: u64) -> VolResult<()> {
-    self.validate_range(offset, len)?;
+    validate_aligned_range(offset, len, self.align, self.cap.get())?;
     if len == 0 {
       return Ok(());
     }
@@ -655,7 +727,7 @@ impl VolStore for DirSegVol {
       }
 
       self.evict_seg_fd(seg_idx).await?;
-      let file = match open_opt().read(true).write(true).open(&path).await {
+      let file = match self.open_seg_io(&path, true, false).await {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
           done += take;
@@ -670,24 +742,10 @@ impl VolStore for DirSegVol {
           file.close().await.map_err(map_vol_io)?;
         }
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-          const DISCARD_ZERO_CHUNK: usize = 64 * 1024;
-          let chunk_len = (take as usize).min(DISCARD_ZERO_CHUNK);
-          let mut zeros = vec![0_u8; chunk_len];
-          let (mut rem, mut cur_off, mut w_res) = (take, local_off, Ok(()));
-          while rem > 0 {
-            let step = (rem as usize).min(DISCARD_ZERO_CHUNK);
-            zeros.truncate(step);
-            let (res, buf) = file.write_all_at(zeros, cur_off).await;
-            zeros = buf;
-            if let Err(err) = res {
-              w_res = Err(err);
-              break;
-            }
-            cur_off += step as u64;
-            rem -= step as u64;
-          }
+          let req_align = (self.align as usize).max(io_align());
+          let z_res = zero_fill_discard_range(&file, local_off, take, req_align).await;
           let close_res = file.close().await;
-          w_res.map_err(map_vol_io)?;
+          z_res?;
           close_res.map_err(map_vol_io)?;
         }
         Err(e) => {
@@ -737,52 +795,4 @@ impl DirSegVol {
     }
     Some((seg_file_path(&self.dir, seg_idx), offset % self.seg_bytes))
   }
-}
-
-fn seg_file_path(dir: &Path, idx: u64) -> PathBuf {
-  dir.join(format!("seg_{idx:06}.dat"))
-}
-
-fn parse_seg_name(name: &str) -> Option<u64> {
-  let rest = name.strip_prefix("seg_")?.strip_suffix(".dat")?;
-  rest.parse::<u64>().ok()
-}
-
-async fn scan_max_seg_cap_async(dir: &Path, seg_bytes: u64) -> VolResult<u64> {
-  let entries = read_dir(dir).await.map_err(map_vol_io)?;
-  let mut top1: Option<u64> = None;
-  let mut top2: Option<u64> = None;
-  for entry in entries {
-    if entry.is_dir {
-      continue;
-    }
-    if let Some(name) = entry.name_str()
-      && let Some(idx) = parse_seg_name(name)
-    {
-      match top1 {
-        None => top1 = Some(idx),
-        Some(m1) if idx > m1 => {
-          top2 = Some(m1);
-          top1 = Some(idx);
-        }
-        Some(m1) if idx < m1 && top2.is_none_or(|m2| idx > m2) => {
-          top2 = Some(idx);
-        }
-        _ => {}
-      }
-    }
-  }
-  let mut max_end = 0u64;
-  for idx in [top1, top2].into_iter().flatten() {
-    let path = seg_file_path(dir, idx);
-    match metadata(&path).await {
-      Ok(st) => {
-        let end = idx.saturating_mul(seg_bytes).saturating_add(st.size);
-        max_end = max_end.max(end);
-      }
-      Err(e) if e.kind() == ErrorKind::NotFound => {}
-      Err(e) => return Err(map_vol_io(e)),
-    }
-  }
-  Ok(max_end)
 }

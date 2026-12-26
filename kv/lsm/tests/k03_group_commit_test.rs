@@ -202,7 +202,7 @@ async fn open_with_cfg(
     .unwrap();
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());
   cfg.block_size_byte = MIN_BLOCK_SIZE;
-  let engine = LsmEngine::open_paginated(cfg, obj, cache).await.unwrap();
+  let engine = LsmEngine::open(cfg, obj, cache).await.unwrap();
   (dir, engine)
 }
 

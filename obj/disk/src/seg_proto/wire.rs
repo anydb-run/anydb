@@ -16,7 +16,10 @@ use crate::seg_proto::error::SegProtoErr;
 pub const SUPERBLOCK_GUARD_SIZE: usize = 512 * 1024;
 /// Number of independent 64 KiB superblock replica slots.
 pub const SUPERBLOCK_SLOT_COUNT: usize = 4;
-/// Physical stride and direct-write size of each superblock slot (64 KiB).
+/// Physical stride of each superblock replica slot (64 KiB).
+///
+/// Actual writes write `vol.align_byte().max(4096)` bytes at each offset in
+/// [`SUPERBLOCK_SLOT_OFFSETS`] rather than zero-padding the full 64 KiB stride.
 pub const SUPERBLOCK_SLOT_SIZE: usize = 64 * 1024;
 /// Byte offsets of the 4 independent 64 KiB superblock slots (`0x20000..0x50000`).
 pub const SUPERBLOCK_SLOT_OFFSETS: [u64; SUPERBLOCK_SLOT_COUNT] =
@@ -44,19 +47,10 @@ pub const SEAL_MAGIC: [u8; 8] = *b"ANYDBSL1";
 pub const FRAME_FLAG_TOMBSTONE: u32 = 1 << 0;
 /// Frame flag preserving caller/probed high-entropy status across layers.
 pub const FRAME_FLAG_HIGH_ENTROPY: u32 = 1 << 1;
-/// Reserved frame flag for Phase-2 envelope encryption (`G06`, written as 0 in Phase 1).
-pub const FRAME_FLAG_ENCRYPTED: u32 = 1 << 2;
 /// Frame flag indicating a trailing 128 KiB block CRC32C bitrot index appended after raw payload.
 pub const FRAME_FLAG_BLOCK_CRC32C: u32 = 1 << 3;
 /// Block stride (128 KiB) protected by each 4-byte CRC32C trailer entry when [`FRAME_FLAG_BLOCK_CRC32C`] is set.
 pub const BITROT_BLOCK_BYTES: usize = 128 * 1024;
-
-/// Reserved superblock incompatible flag for Phase-2 envelope encryption (`G06`).
-pub const SB_INCOMPAT_ENVELOPE_ENC: u32 = 1 << 0;
-/// Reserved superblock incompatible flag for Phase-2 multi-region placement/replication (`G07`).
-pub const SB_INCOMPAT_MULTI_REGION: u32 = 1 << 1;
-/// Reserved superblock compatible flag for inline geo-locality tuple in `reserved[0..8]`.
-pub const SB_COMPAT_GEO_LOCALITY: u32 = 1 << 0;
 
 /// No volume shrink in progress.
 pub const SHRINK_STATE_NONE: u32 = 0;
@@ -79,6 +73,10 @@ const _: [(); 1] = [(); (size_of::<Bf8Header>() == 20) as usize];
 const _: [(); 1] = [(); (size_of::<SealSlot>() == 16) as usize];
 
 /// Fixed 256-byte 4-slot volume superblock (`0x20000`, `0x30000`, `0x40000`, `0x50000`).
+///
+/// Retains 128-bit `ihash::hash128` (unlike `crc32c_simd` on segments/frames/footers)
+/// because [`Superblock::parent_checksum`] chains commits against partial-quorum
+/// rollback and requires cryptographic-strength collision resistance across generations.
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
@@ -433,7 +431,7 @@ pub struct FrameHeader {
   pub stream_class: u8,
   /// Reserved `TierProfile` identifier.
   pub tier_id: U16,
-  /// Bitflags (`FRAME_FLAG_TOMBSTONE`, `FRAME_FLAG_HIGH_ENTROPY`, reserved `FRAME_FLAG_ENCRYPTED`).
+  /// Bitflags (`FRAME_FLAG_TOMBSTONE`, `FRAME_FLAG_HIGH_ENTROPY`, `FRAME_FLAG_BLOCK_CRC32C`).
   pub flags: U32,
   /// Uncompressed payload length in bytes.
   pub raw_len: U32,
@@ -702,59 +700,34 @@ impl SealFooter {
 
 /// Optional `icode`-encoded variable metadata extension at the tail of the seal metadata body.
 ///
-/// Unknown TLV tags are ignored cleanly by forward-compatible readers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Uses native `#[icode(default)]` trailing-field evolution so older readers ignore
+/// appended tail columns without manual TLV tag-length-value wrapping.
+#[derive(Debug, Clone, Default, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct SealMetaExt {
-  /// Reserved `TierProfile` tag (`Tag = 1`).
+  /// Optional `TierProfile` identifier (`None` if unassigned).
+  #[icode(default)]
   pub tier_id: Option<u16>,
-  /// Reserved Zstd shared dictionary ID (`Tag = 2`).
+  /// Optional shared Zstd dictionary identifier (`None` if unassigned).
+  #[icode(default)]
   pub dict_id: Option<u32>,
-  /// Unknown forward-compatible TLV records preserved as `(tag, payload)`.
-  pub unknown_tlvs: Vec<(u16, Vec<u8>)>,
 }
 
-const EXT_TAG_TIER_ID: u16 = 1;
-const EXT_TAG_DICT_ID: u16 = 2;
-
 impl SealMetaExt {
-  /// Encodes all metadata fields into an `icode` columnar TLV byte stream.
+  /// Encodes all metadata fields with `icode`, returning zero bytes when all fields are `None`.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    let mut tlvs: Vec<(u16, Vec<u8>)> = Vec::with_capacity(2 + self.unknown_tlvs.len());
-    if let Some(tid) = self.tier_id {
-      tlvs.push((EXT_TAG_TIER_ID, tid.to_le_bytes().to_vec()));
+    if self.tier_id.is_none() && self.dict_id.is_none() {
+      Vec::new()
+    } else {
+      icode::encode(self)
     }
-    if let Some(did) = self.dict_id {
-      tlvs.push((EXT_TAG_DICT_ID, did.to_le_bytes().to_vec()));
-    }
-    tlvs.extend(self.unknown_tlvs.iter().cloned());
-    icode::encode(&tlvs)
   }
 
-  /// Decodes an `icode` TLV metadata extension, skipping unknown tags cleanly.
+  /// Decodes a native `icode` metadata extension, treating an empty slice as [`Self::default`].
   pub fn decode(buf: &[u8]) -> Result<Self, SegProtoErr> {
-    let tlvs: Vec<(u16, Vec<u8>)> = icode::decode(buf).map_err(|_| SegProtoErr::CorruptExtTlv)?;
-    if tlvs.len() > 4096 {
-      return Err(SegProtoErr::CorruptExtTlv);
+    if buf.is_empty() {
+      return Ok(Self::default());
     }
-    let mut out = Self::default();
-    for (tag, val) in tlvs {
-      match tag {
-        EXT_TAG_TIER_ID => {
-          if val.len() != 2 {
-            return Err(SegProtoErr::CorruptExtTlv);
-          }
-          out.tier_id = Some(u16::from_le_bytes([val[0], val[1]]));
-        }
-        EXT_TAG_DICT_ID => {
-          if val.len() != 4 {
-            return Err(SegProtoErr::CorruptExtTlv);
-          }
-          out.dict_id = Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]));
-        }
-        _ => out.unknown_tlvs.push((tag, val)),
-      }
-    }
-    Ok(out)
+    icode::decode(buf).map_err(|_| SegProtoErr::CorruptExtTlv)
   }
 }

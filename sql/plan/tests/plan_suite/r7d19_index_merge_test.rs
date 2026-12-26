@@ -12,10 +12,9 @@ use anydb_plan::{
   TableSnapshot,
   opt::{
     AccessPath, ColumnStat, IndexMergeBranchChoice, IndexPredicate, OptimizerPipeline,
-    OrBranchProbe, PushdownSplitter, SplitterCtx, TableStat, select_index_merge_path,
+    OrBranchProbe, TableStat, select_index_merge_path,
   },
 };
-use anydb_sql_dialect::PgDialect;
 use ordkey::encode_i64_arr;
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};
@@ -249,12 +248,9 @@ fn plan_index_merge_attaches_plan_when_cheaper_than_seq_scan() -> Result<(), Err
   assert_eq!(merge.branch_li[0].range_li.len(), 1);
   assert_eq!(merge.branch_li[1].range_li.len(), 1);
 
-  // Cost estimator and pushdown splitter observe the attached IndexMerge plan.
+  // Cost estimator observes the attached IndexMerge plan.
   let cost_map = OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, None);
   assert!(cost_map[&scan_id].row_cnt < 1_000.0);
-  let push =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
-  assert!(push.exec_li.is_empty());
 
   // High selectivity (NDV=2 -> 0.5 per branch) falls back to SeqScan.
   let (mut wide_plan, wide_scan_id) = build_or_scan_plan(&table, 1, 7, 2, 42, BinaryOp::Eq)?;

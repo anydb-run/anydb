@@ -3,7 +3,7 @@
 
 use core::iter;
 
-use anydb_plan::opt::splitter::supports_probe_runtime_filter;
+use anydb_plan::opt::supports_probe_runtime_filter;
 use anydb_tuple::encode_date_wire;
 
 use crate::{

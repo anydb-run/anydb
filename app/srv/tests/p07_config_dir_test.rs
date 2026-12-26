@@ -10,8 +10,8 @@ use std::{
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{
-    self, DEFAULT_CONF_DIR, DEFAULT_POOL_TIER, build_cfg_from_dir_with_mask, load_dir_cfg,
-    parse_ec_km, resolve_conf_dir, resolve_conf_dir_from,
+    self, DEFAULT_CONF_DIR, build_cfg_from_dir_with_mask, load_dir_cfg, parse_ec_km,
+    resolve_conf_dir, resolve_conf_dir_from,
   },
   error::Error,
   role::{CompiledRoleMask, NodeRole},
@@ -139,6 +139,11 @@ fn unknown_keys_and_static_credentials_are_rejected_in_every_module() {
   for (name, body) in [
     ("node.nt", "node_id: 1\nroot_password: secret\n"),
     ("node.nt", "node_id: 1\nrecovery_token: static\n"),
+    ("node.nt", "node_id: 1\nauto_create_keyspace: true\n"),
+    (
+      "node.nt",
+      "node_id: 1\nstorage:\n  enable_rc_check_ts: true\n",
+    ),
     (
       "node.nt",
       "node_id: 1\nconsensus:\n  unknown_consensus_key: 1\n",
@@ -243,13 +248,8 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
         "nvme_li:\n",
         "  - path: {}\n",
         "    io_budget_cost: 8192\n",
-        "pool_li:\n",
-        "  - name: hot\n",
-        "    ec: 1+2\n",
-        "    stripe_byte: 131072\n",
-        "    weight: 200\n",
-        "  - name: local\n",
-        "    ec: 1+0\n",
+        "    ec_k: 1\n",
+        "    ec_m: 2\n",
       ),
       dir.join("nvme0").display(),
     ),
@@ -276,15 +276,8 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
     "s3.nt",
     concat!(
       "listen: 127.0.0.1:19000\n",
-      "tls_listen: 127.0.0.1:19443\n",
-      "region: ap-east-1\n",
       "virtual_host_domain_li:\n",
       "  - s3.example.internal\n",
-      "inline_max_byte: 4096\n",
-      "pack_volume_byte: 67108864\n",
-      "storage_class_li:\n",
-      "  - name: STANDARD\n",
-      "    pool: hot\n",
     ),
   );
   write_nt(
@@ -308,11 +301,7 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
     "valkey.nt",
     "enabled: false\ninline_value_max_byte: 512\n",
   );
-  write_nt(
-    dir,
-    "worker.nt",
-    "max_workers: 128\nmem_limit_mb: 256\ntimeout_ms: 15000\n",
-  );
+  write_nt(dir, "worker.nt", "enabled: true\n");
   write_nt(dir, "cron.nt", "tick_ms: 500\nmax_concurrent: 32\n");
 
   let cfg = build_cfg_from_dir_with_mask(&empty_matches(), dir, full_mask())
@@ -325,6 +314,8 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
   assert_eq!(cfg.node.shard_count, Some(64));
   assert_eq!(cfg.node.consensus_peer_li.len(), 2);
   assert_eq!(cfg.node.compact_poll_ms, 250);
+  assert_eq!(cfg.dir_services.lease_ttl_ms, Some(5000));
+  assert_eq!(cfg.dir_services.heartbeat_ms, Some(1000));
 
   for role in [
     NodeRole::Sql,
@@ -357,23 +348,21 @@ fn full_multi_file_dir_composes_roles_ec_pools_and_module_configs() {
   assert_eq!(s3.tls.mode, TlsMode::Allow);
   assert_eq!(s3.tls.cert.as_deref(), Some(cert.as_path()));
   assert_eq!(s3.tls.key.as_deref(), Some(key.as_path()));
-  assert_eq!(s3.region.as_deref(), Some("ap-east-1"));
-  assert_eq!(s3.inline_max_byte, Some(4096));
-  assert_eq!(s3.pack_volume_byte, Some(67_108_864));
-
-  assert_eq!(cfg.dir_services.pool_li.len(), 2);
-  assert_eq!(cfg.dir_services.pool_li[0].ec_k, 1);
-  assert_eq!(cfg.dir_services.pool_li[0].ec_m, 2);
-  assert_eq!(cfg.dir_services.pool_li[0].stripe_byte, 131_072);
-  assert_eq!(cfg.dir_services.pool_li[0].tier, DEFAULT_POOL_TIER);
+  assert_eq!(
+    s3.virtual_host_domain_li,
+    vec![String::from("s3.example.internal")]
+  );
+  assert!(cfg.dir_services.pool_li.is_empty());
   assert_eq!(cfg.node.nvme_li[0].ec_k, 1);
   assert_eq!(cfg.node.nvme_li[0].ec_m, 2);
 
   let compact = cfg.dir_services.compact.as_ref().expect("compact cfg");
   assert_eq!(compact.max_job_cnt, 8);
   assert_eq!(compact.bottommost_level, 5);
-  assert_eq!(cfg.dir_services.worker.as_ref().unwrap().max_workers, 128);
+  assert_eq!(compact.gc_grace_ms, 30_000);
+  assert!(cfg.dir_services.worker.is_none());
   assert_eq!(cfg.dir_services.cron.as_ref().unwrap().tick_ms, 500);
+  assert_eq!(cfg.dir_services.cron.as_ref().unwrap().max_concurrent, 32);
 }
 
 #[test]
@@ -419,15 +408,11 @@ fn uncompiled_role_port_conflict_and_missing_tls_override_are_rejected() {
     "unexpected uncompiled role error: {err:?}"
   );
 
-  // Conflict between s3.tls_listen and pg.plain_listen must fail.
+  // Conflict between s3.listen and pg.plain_listen must fail.
   write_nt(dir, "pg.nt", "plain_listen: 127.0.0.1:19443\n");
-  write_nt(
-    dir,
-    "s3.nt",
-    "listen: 127.0.0.1:19001\ntls_listen: 127.0.0.1:19443\ntls:\n  mode: allow\n  cert: /tmp/a.crt\n  key: /tmp/a.key\n",
-  );
+  write_nt(dir, "s3.nt", "listen: 127.0.0.1:19443\n");
   let conflict_err = build_cfg_from_dir_with_mask(&empty_matches(), dir, full_mask())
-    .expect_err("port conflict across pg and s3-tls must fail");
+    .expect_err("port conflict across pg and s3 must fail");
   assert!(
     matches!(conflict_err, Error::Invalid(ref msg) if msg.contains("19443") && msg.contains("conflicts")),
     "unexpected port conflict error: {conflict_err:?}"
@@ -479,12 +464,12 @@ fn conflicting_s3_listen_empty_compact_work_dir_and_empty_pool_tier_are_rejected
   write_nt(
     dir,
     "obj.nt",
-    "pool_li:\n  - name: cold\n    ec: 1+2\n    tier:   \n",
+    "pool_li:\n  - name: cold\n    ec: 1+2\n    tier: standard\n",
   );
   let pool_err = build_cfg_from_dir_with_mask(&empty_matches(), dir, full_mask())
-    .expect_err("empty obj.nt pool tier must fail");
+    .expect_err("unsupported obj.nt pool_li must fail");
   assert!(
-    matches!(pool_err, Error::Invalid(ref msg) if msg.contains("obj.nt") && msg.contains("tier")),
-    "unexpected obj pool tier error: {pool_err:?}"
+    matches!(pool_err, Error::Invalid(ref msg) if msg.contains("pool_li")),
+    "unexpected obj pool_li error: {pool_err:?}"
   );
 }

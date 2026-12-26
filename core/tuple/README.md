@@ -76,6 +76,6 @@ fn main() -> Result<(), anydb_tuple::Error> {
 - Table numbers and index numbers are encoded directly by `ordkey::encode_i64_arr`, which flips the sign bit and writes the value as big-endian bytes. `decode_i64` reads the first eight bytes of the input and reconstructs the number.
 - `record_prefix_arr` builds the row prefix on the stack. A row key is composed, in order, of `b't'`, the table number, `b"_r"`, and the row handle.
 - An index key is composed, in order, of `b't'`, the table number, `b"_i"`, the index number, the column value, and an optional row handle.
-- `encode_common_handle_index_value`: `IndexValueForClusteredIndexVersion1`, encoded as `tail_len | 125 | 1 | 127 | u16_be(length) | handle`; when the length is 9 bytes or fewer, TiKV may misread it as the legacy encoding, so overly short handles are rejected.
-- `encode_memcmp` / `decode_memcmp`: TiKV memory-comparable strings, chunked in 8-byte units with zero padding for the remainder, followed by a `0xFF - pad_bytes` marker.
+- `encode_common_handle_index_value`: `IndexValueForClusteredIndexVersion1`, encoded as `tail_len | 125 | 1 | 127 | u16_be(length) | handle`; when the length is 9 bytes or fewer, it could collide with legacy short payloads, so overly short handles are rejected.
+- `encode_memcmp` / `decode_memcmp`: memory-comparable strings, chunked in 8-byte units with zero padding for the remainder, followed by a `0xFF - pad_bytes` marker.
 

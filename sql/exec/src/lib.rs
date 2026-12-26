@@ -40,8 +40,7 @@ pub(crate) mod table_func;
 pub(crate) mod window;
 
 pub use aggregate::{
-  AggOrderKey, AggSpec, AggregateExec, PartialAggLayout, PartialStateCol, PartialVar, cube_set_li,
-  rollup_set_li,
+  AggOrderKey, AggSpec, AggregateExec, PartialStateCol, PartialVar, cube_set_li, rollup_set_li,
 };
 pub use analyze::{
   AnalyzeExec, TABLE_STAT_COL, delete_stats_table, merge_analyze_responses, stats_key,
@@ -50,12 +49,11 @@ pub use builtin::eval_builtin;
 pub use checkpoint::{SyncCheckpoint, checkpoint_tick};
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
-  Compiler, CteStateMap, ExistsPartialAggLeaf, LeafBuildCtx, LeafBuilder, PkScanPart, compile,
-  compile_as, compile_rc, compile_rc_as, dml_correlated_subquery_li, expr_subquery_li,
-  plan_uses_outer,
+  Compiler, CteStateMap, LeafBuildCtx, LeafBuilder, PkScanPart, compile, compile_as, compile_rc,
+  compile_rc_as, dml_correlated_subquery_li, expr_subquery_li, plan_uses_outer,
 };
 pub use context::{
-  ExecBackend, ExecContext, UsageAccumulator, UsageDelta, dialect_policy,
+  ExecBackend, ExecContext, ScanStat, UsageAccumulator, UsageDelta, dialect_policy,
   is_internal_request_source,
 };
 pub use copy::{
@@ -83,11 +81,11 @@ pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
-  DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, ExistsPartialAgg, FilterExec,
-  HashJoinExec, JoinKind, LateralJoinCfg, LateralJoinExec, LimitExec, MAX_MERGE_FANIN,
-  OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
-  ProjectExec, RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec,
-  SubqueryPlan, ValuesExec, cmp_row, default_null_order, unnest_item_li,
+  DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, FilterExec, HashJoinExec, JoinKind,
+  LateralJoinCfg, LateralJoinExec, LimitExec, MAX_MERGE_FANIN, OuterKeyExpr,
+  PREFIX_EXISTS_KEY_LIMIT, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
+  RecursiveCteExec, SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan,
+  ValuesExec, cmp_row, default_null_order, unnest_item_li,
 };
 #[doc(hidden)]
 pub use operator::{

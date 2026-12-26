@@ -15,13 +15,15 @@ use anydb_spi_worker::{
 use anydb_store::KvRelEngine;
 use ihash::{HashSet, HashSetExt};
 
-/// Legacy prefix constant retained so tests can assert zero unescaped raw `sys/err/` writes.
-pub const ERROR_KEY_PREFIX: &str = "sys/err/";
 /// Internal key prefix storing R2 HTTP/custom metadata sidecars (`content_type` and `custom_meta`).
 const R2_META_PREFIX: &str = "~r2meta/";
+/// Fixed magic and format version header prefixing every persisted R2 sidecar value.
+const R2_META_MAGIC_VER: [u8; 4] = *b"R2M\x01";
 
 /// Key/value custom metadata pair stored alongside an object.
 pub type ObjMetaPair = (Box<str>, Box<str>);
+/// Ordered list of key/value custom metadata pairs stored alongside an object.
+pub type ObjMetaPairList = Vec<ObjMetaPair>;
 
 /// R2 HTTP and user-defined custom metadata persisted alongside an object.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -29,13 +31,20 @@ pub struct ObjR2Meta {
   /// MIME content type supplied on `put`, if any.
   pub content_type: Option<Box<str>>,
   /// Custom key/value metadata pairs supplied on `put`.
-  pub custom_meta: Vec<ObjMetaPair>,
+  pub custom_meta: ObjMetaPairList,
 }
 
-#[derive(icode::Encode, icode::Decode)]
+#[derive(icode::Encode)]
+struct WireR2MetaRef<'a> {
+  content_type: Option<&'a str>,
+  custom_meta: Vec<(&'a str, &'a str)>,
+}
+
+#[derive(icode::Decode)]
+#[icode(default)]
 struct WireR2Meta {
-  content_type: Option<String>,
-  custom_meta: Vec<(String, String)>,
+  content_type: Option<Box<str>>,
+  custom_meta: ObjMetaPairList,
 }
 
 impl ObjR2Meta {
@@ -44,20 +53,24 @@ impl ObjR2Meta {
   }
 
   fn encode(&self) -> WorkerResult<Vec<u8>> {
-    let wire = WireR2Meta {
-      content_type: self.content_type.as_deref().map(str::to_owned),
+    let wire = WireR2MetaRef {
+      content_type: self.content_type.as_deref(),
       custom_meta: self
         .custom_meta
         .iter()
-        .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
         .collect(),
     };
-    let buf = icode::encode(&wire);
-    if buf.len() > MAX_SMALL_OBJ_BYTE {
+    let body = icode::encode(&wire);
+    let total = R2_META_MAGIC_VER.len().saturating_add(body.len());
+    if total > MAX_SMALL_OBJ_BYTE {
       return Err(WorkerErr::Obj(Box::from(
         "r2 metadata exceeds max object size",
       )));
     }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&R2_META_MAGIC_VER);
+    buf.extend_from_slice(&body);
     Ok(buf)
   }
 
@@ -67,15 +80,16 @@ impl ObjR2Meta {
         "r2 metadata exceeds max object size",
       )));
     }
-    let wire: WireR2Meta =
-      icode::decode(raw).map_err(|e| WorkerErr::Obj(format!("corrupt r2 metadata: {e}").into()))?;
+    let Some(body) = raw.strip_prefix(&R2_META_MAGIC_VER) else {
+      return Err(WorkerErr::Obj(Box::from(
+        "corrupt r2 metadata: invalid magic or version header",
+      )));
+    };
+    let wire: WireR2Meta = icode::decode(body)
+      .map_err(|e| WorkerErr::Obj(format!("corrupt r2 metadata: {e}").into()))?;
     Ok(Self {
-      content_type: wire.content_type.map(String::into_boxed_str),
-      custom_meta: wire
-        .custom_meta
-        .into_iter()
-        .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
-        .collect(),
+      content_type: wire.content_type,
+      custom_meta: wire.custom_meta,
     })
   }
 }
@@ -463,6 +477,9 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   }
 }
 
+/// Deterministic fallback numeric code for unmapped worker error labels.
+const ERR_CODE_UNKNOWN: u16 = 1999;
+
 fn deterministic_err_code(code: &str) -> u16 {
   match code {
     "LOOP_DEPTH_EXCEEDED" => 1001,
@@ -478,7 +495,7 @@ fn deterministic_err_code(code: &str) -> u16 {
     "CRON_EXEC_TIMEOUT" => 1011,
     "BATCH_SHORT_REPLY" => 1012,
     "RETRY_EXHAUSTED" => 1013,
-    other => 2000 + (ihash::hash64(other.as_bytes()) % u64::from(u16::MAX - 2000)) as u16,
+    _ => ERR_CODE_UNKNOWN,
   }
 }
 

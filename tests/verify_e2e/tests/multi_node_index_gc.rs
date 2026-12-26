@@ -8,9 +8,27 @@ use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget};
 use anydb_catalog::{GcLease, gc_lease_key};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{SafePointPlane, SafePointSet};
+use anydb_pg_engine::QueryOutcome;
 use anydb_spi_type::{EngineId, KeyspaceSlot};
-use anydb_verify_e2e::{TestResult, message, mock_runtime};
-use support::{NodeSet, exec, on_test_stack, scalar};
+use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
+use support::{MockSession, NodeSet, exec, on_test_stack, scalar};
+
+async fn step_exec(
+  stage: &str,
+  session: &mut MockSession,
+  sql: &str,
+) -> Result<QueryOutcome, VerifyError> {
+  exec(session, sql)
+    .await
+    .map_err(|err| message(format!("[{stage}] `{sql}` failed: {err}")))
+}
+
+async fn step_reload(stage: &str, set: &NodeSet) -> TestResult {
+  set
+    .reload_all()
+    .await
+    .map_err(|err| message(format!("[{stage}] reload_all failed: {err}")))
+}
 
 #[test]
 fn gin_queries_agree_after_writes_from_both_nodes() -> TestResult {
@@ -63,23 +81,26 @@ fn hnsw_definition_and_vector_rows_converge_across_nodes() -> TestResult {
       let set = NodeSet::new(2).await?;
       let mut left = set.session(0);
       let mut right = set.session(1);
-      exec(&mut left, "CREATE EXTENSION vector").await?;
-      exec(
+      step_exec("create_extension", &mut left, "CREATE EXTENSION vector").await?;
+      step_exec(
+        "create_table",
         &mut left,
         "CREATE TABLE vec_docs (id int4 PRIMARY KEY, emb vector(3))",
       )
       .await?;
-      exec(
+      step_exec(
+        "left_insert_initial",
         &mut left,
         "INSERT INTO vec_docs VALUES (1, '[1,0,0]'), (2, '[0,1,0]')",
       )
       .await?;
-      exec(
+      step_exec(
+        "create_hnsw_index",
         &mut left,
         "CREATE INDEX vec_docs_hnsw ON vec_docs USING hnsw (emb vector_l2_ops)",
       )
       .await?;
-      set.reload_all().await?;
+      step_reload("reload_after_create_index", &set).await?;
 
       let table_id = set
         .node(0)
@@ -92,7 +113,7 @@ fn hnsw_definition_and_vector_rows_converge_across_nodes() -> TestResult {
           "vec_docs",
         )
         .map(|table| table.meta.table_id.get())
-        .ok_or_else(|| message("vec_docs descriptor missing"))?;
+        .ok_or_else(|| message("[lookup_table] vec_docs descriptor missing"))?;
       for index in 0..set.node_li.len() {
         assert!(
           set.node(index).tier2.has_hnsw(table_id),
@@ -100,30 +121,119 @@ fn hnsw_definition_and_vector_rows_converge_across_nodes() -> TestResult {
         );
       }
 
+      // Verify right node sees committed table rows and HNSW nearest-neighbor results.
+      let right_rows = step_exec(
+        "right_query_rows",
+        &mut right,
+        "SELECT id FROM vec_docs ORDER BY id",
+      )
+      .await?;
+      assert_eq!(
+        right_rows.row_li,
+        vec![vec![Some(b"1".to_vec())], vec![Some(b"2".to_vec())]]
+      );
       assert_eq!(
         scalar(
-          &exec(
+          &step_exec(
+            "right_query_hnsw_nn_1",
             &mut right,
-            "SELECT l2_distance('[0,0,0]'::vector, '[3,4,0]'::vector)",
+            "SELECT id::text FROM vec_docs ORDER BY emb <-> '[1,0,0]' LIMIT 1",
           )
           .await?
         ),
-        "5.0"
+        "1"
       );
-      exec(&mut right, "INSERT INTO vec_docs VALUES (3, '[1,1,1]')").await?;
       assert_eq!(
-        scalar(&exec(&mut left, "SELECT count(*) FROM vec_docs").await?),
+        scalar(
+          &step_exec(
+            "right_query_hnsw_nn_2",
+            &mut right,
+            "SELECT id::text FROM vec_docs ORDER BY emb <-> '[0,1,0]' LIMIT 1",
+          )
+          .await?
+        ),
+        "2"
+      );
+
+      // Write from right node and verify bilateral convergence across both sessions.
+      step_exec(
+        "right_insert_row3",
+        &mut right,
+        "INSERT INTO vec_docs VALUES (3, '[1,1,1]')",
+      )
+      .await?;
+      let left_rows = step_exec(
+        "left_query_rows_after_right_insert",
+        &mut left,
+        "SELECT id FROM vec_docs ORDER BY id",
+      )
+      .await?;
+      assert_eq!(
+        left_rows.row_li,
+        vec![
+          vec![Some(b"1".to_vec())],
+          vec![Some(b"2".to_vec())],
+          vec![Some(b"3".to_vec())],
+        ]
+      );
+      assert_eq!(
+        scalar(
+          &step_exec(
+            "left_query_hnsw_nn_3",
+            &mut left,
+            "SELECT id::text FROM vec_docs ORDER BY emb <-> '[1,1,1]' LIMIT 1",
+          )
+          .await?
+        ),
+        "3"
+      );
+      assert_eq!(
+        scalar(
+          &step_exec(
+            "right_query_hnsw_nn_3",
+            &mut right,
+            "SELECT id::text FROM vec_docs ORDER BY emb <-> '[1,1,1]' LIMIT 1",
+          )
+          .await?
+        ),
         "3"
       );
 
-      exec(&mut right, "DROP INDEX vec_docs_hnsw").await?;
-      set.reload_all().await?;
+      step_exec(
+        "right_drop_hnsw_index",
+        &mut right,
+        "DROP INDEX vec_docs_hnsw",
+      )
+      .await?;
+      step_reload("reload_after_drop_index", &set).await?;
       for index in 0..set.node_li.len() {
         assert!(
           !set.node(index).tier2.has_hnsw(table_id),
           "node {index} kept a dropped HNSW definition"
         );
       }
+      assert_eq!(
+        scalar(
+          &step_exec(
+            "left_count_after_drop",
+            &mut left,
+            "SELECT count(*) FROM vec_docs",
+          )
+          .await?
+        ),
+        "3"
+      );
+      assert_eq!(
+        scalar(
+          &step_exec(
+            "right_count_after_drop",
+            &mut right,
+            "SELECT count(*) FROM vec_docs",
+          )
+          .await?
+        ),
+        "3"
+      );
       Ok(())
     }))
   })

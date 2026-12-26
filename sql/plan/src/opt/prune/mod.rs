@@ -17,7 +17,7 @@ use expr::{collect_subquery_roots, mark_expr_col, or_bit, range_len, range_usize
 use rewrite::rewrite_pruned;
 
 use super::{
-  reorder::outer_remap::remap_outer_ref_in_plan_opt, splitter::collect_reachable_subquery_li,
+  expr_util::collect_reachable_subquery_li, reorder::outer_remap::remap_outer_ref_in_plan_opt,
 };
 
 /// Prunes unused columns top-down across `plan`, shrinking reachable scan projections.

@@ -10,8 +10,11 @@ use anydb_kv_rpc::{
 use anydb_net::Shutdown;
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use anydb_srv::server::{
-  node_kv::plan_cache_budget,
-  node_topo::{M_TOPO_HEARTBEAT, M_TOPO_WAIT_UPDATE, NodePeerRpcHandler, NodeTopoCoord, SVC_TOPO},
+  node_kv::{DEFAULT_CACHE_REGION_CNT, plan_cache_budget},
+  node_topo::{
+    M_TOPO_HEARTBEAT, M_TOPO_WAIT_UPDATE, NodePeerRpcHandler, NodeTopoCoord, SVC_TOPO,
+    WireHeartbeatReq, WireHeartbeatResp, WireSnapReq, WireSyncResp,
+  },
 };
 use hio::{Runtime, current_net_core, select, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
@@ -272,10 +275,13 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
     ));
 
     let hb_err = rpc
-      .unary_with_opts::<(u64, u64), (bool, String)>(
+      .unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
         SVC_TOPO,
         M_TOPO_HEARTBEAT,
-        &(1_u64, 1_u64),
+        &WireHeartbeatReq {
+          node_id: 1,
+          incarnation: 1,
+        },
         CallOpts::default().with_timeout(Duration::from_secs(2)),
       )
       .await
@@ -293,10 +299,13 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
       let c = Rc::clone(&rpc);
       waiters.push(spawn_local(async move {
         let _ = c
-          .unary_with_opts::<(u64, u64), (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String)>(
+          .unary_with_opts::<WireSnapReq, WireSyncResp>(
             SVC_TOPO,
             M_TOPO_WAIT_UPDATE,
-            &(999_u64, 2_000_u64),
+            &WireSnapReq {
+              min_ver: 999,
+              wait_ms: 2_000,
+            },
             CallOpts::default().with_timeout(Duration::from_secs(3)),
           )
           .await;
@@ -311,10 +320,13 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
     assert_eq!(coord.pending_waiter_count().await.expect("cnt"), 256);
 
     let over_err = rpc
-      .unary_with_opts::<(u64, u64), (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String)>(
+      .unary_with_opts::<WireSnapReq, WireSyncResp>(
         SVC_TOPO,
         M_TOPO_WAIT_UPDATE,
-        &(999_u64, 2_000_u64),
+        &WireSnapReq {
+          min_ver: 999,
+          wait_ms: 2_000,
+        },
         CallOpts::default().with_timeout(Duration::from_secs(2)),
       )
       .await
@@ -339,8 +351,8 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
 #[test]
 fn sf07_plan_cache_budget_aligns_zone_bytes_for_odd_cores_and_mem() {
   const ALIGN: u64 = 64 * 1024;
-  const MIN_ZONE: u64 = 4 * 1024 * 1024;
-  const MAX_ZONE: u64 = 512 * 1024 * 1024;
+  const MIN_DISK: u64 = 4 * 1024 * 1024;
+  const MAX_DISK: u64 = 512 * 1024 * 1024;
 
   let cases = [
     (3_usize, 1_000_003_u64 * 1024),
@@ -351,16 +363,21 @@ fn sf07_plan_cache_budget_aligns_zone_bytes_for_odd_cores_and_mem() {
   ];
   for (cores, avail_bytes) in cases {
     let plan = plan_cache_budget(cores, Some(avail_bytes)).expect("odd cache budget valid");
+    assert_eq!(plan.region_cnt, DEFAULT_CACHE_REGION_CNT);
     assert_eq!(
-      plan.zone_bytes % ALIGN,
+      plan.region_byte % ALIGN,
       0,
-      "zone_bytes={} must be 64 KiB aligned for cores={cores} avail={avail_bytes}",
-      plan.zone_bytes
+      "region_byte={} must be 64 KiB aligned for cores={cores} avail={avail_bytes}",
+      plan.region_byte
+    );
+    let total = plan.disk_total_cap();
+    assert_eq!(
+      total,
+      plan.region_byte * u64::try_from(plan.region_cnt).expect("region_cnt fits u64")
     );
     assert!(
-      (MIN_ZONE..=MAX_ZONE).contains(&plan.zone_bytes),
-      "zone_bytes={} outside [4 MiB, 512 MiB] for cores={cores} avail={avail_bytes}",
-      plan.zone_bytes
+      (MIN_DISK..=MAX_DISK).contains(&total),
+      "disk_total_cap={total} outside [4 MiB, 512 MiB] for cores={cores} avail={avail_bytes}",
     );
   }
 }

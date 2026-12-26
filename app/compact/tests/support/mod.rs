@@ -243,9 +243,8 @@ pub fn encode_sst(entry_li: &[SstEntry]) -> Vec<u8> {
   let last_key = pairs.last().expect("non-empty test SST").0;
   let pblk = build_pblk(&pairs);
 
-  let mut data_blk = Vec::with_capacity(8 + pblk.len() + 4);
+  let mut data_blk = Vec::with_capacity(7 + pblk.len() + 4);
   data_blk.extend_from_slice(&FORMAT_VER.to_le_bytes());
-  data_blk.push(0);
   data_blk.push(0);
   data_blk.extend_from_slice(&(pblk.len() as u32).to_le_bytes());
   data_blk.extend_from_slice(&pblk);
@@ -256,10 +255,9 @@ pub fn encode_sst(entry_li: &[SstEntry]) -> Vec<u8> {
   push_var_u64(&mut handle_val, data_blk.len() as u64);
   let idx_pblk = build_pblk(&[(last_key, &handle_val)]);
 
-  let mut idx_frame = Vec::with_capacity(16 + idx_pblk.len() + 4);
+  let mut idx_frame = Vec::with_capacity(15 + idx_pblk.len() + 4);
   idx_frame.extend_from_slice(&AIDX_MAGIC);
   idx_frame.extend_from_slice(&FORMAT_VER.to_le_bytes());
-  idx_frame.push(0);
   idx_frame.push(0);
   idx_frame.extend_from_slice(&1_u32.to_le_bytes());
   idx_frame.extend_from_slice(&(idx_pblk.len() as u32).to_le_bytes());
@@ -347,8 +345,8 @@ pub async fn decode_sst(raw: &[u8]) -> Vec<DecodedSstEntry> {
   let mut off = 0_usize;
   while off < data_end {
     assert_eq!(raw_sst[off + 2], 0, "expected uncompressed raw data block");
-    let raw_len = u32::from_le_bytes(raw_sst[off + 4..off + 8].try_into().unwrap()) as usize;
-    let pblk = &raw_sst[off + 8..off + 8 + raw_len];
+    let raw_len = u32::from_le_bytes(raw_sst[off + 3..off + 7].try_into().unwrap()) as usize;
+    let pblk = &raw_sst[off + 7..off + 7 + raw_len];
     let pblk_ftr = &pblk[pblk.len() - 24..];
     assert_eq!(&pblk_ftr[0..4], &PBLK_MAGIC);
     let data_bytes_len = u32::from_le_bytes(pblk_ftr[12..16].try_into().unwrap()) as usize;
@@ -371,7 +369,7 @@ pub async fn decode_sst(raw: &[u8]) -> Vec<DecodedSstEntry> {
       prev_key = key.clone();
       entries.push(DecodedSstEntry { key, value });
     }
-    off += 8 + raw_len + 4;
+    off += 7 + raw_len + 4;
   }
   assert_eq!(entries.len(), report.entry_cnt);
   entries

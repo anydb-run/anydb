@@ -18,8 +18,9 @@ mod txn;
 pub use cap::{IdRange, RelAutoId, RelCdc, RelIndex};
 pub use cdc::{CdcBatch, CdcBuf, IndexChange, RowChange, RowOp};
 pub use codec::{
-  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, decode_spi_row, decode_u64_array,
-  encode_spi_row, encode_u64_array, extract_key_li, has_null_datum, has_null_owned,
+  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, decode_row_ref_with, decode_spi_row,
+  decode_u64_array, encode_spi_row, encode_u64_array, extract_key_li, get_bool, get_bytes,
+  get_opt_bytes, get_str, get_u8, get_u16, get_u32, get_u64, has_null_datum, has_null_owned,
   project_spi_row, tokenize_text,
 };
 pub use error::{RelErr, RelResult};

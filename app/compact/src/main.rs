@@ -16,49 +16,9 @@ use anydb_compact::{
 };
 use hio::Runtime;
 use log::{error, warn};
-use sd_reload::{GracefulReload, platform};
+use sd_reload::{GracefulReload, platform, resolve_reexec_bin};
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
-
-fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
-  #[cfg(unix)]
-  {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-    path
-      .as_os_str()
-      .as_bytes()
-      .strip_suffix(b" (deleted)")
-      .map(|trimmed| PathBuf::from(OsString::from_vec(trimmed.to_vec())))
-  }
-  #[cfg(not(unix))]
-  {
-    path
-      .to_str()
-      .and_then(|s| s.strip_suffix(" (deleted)"))
-      .map(PathBuf::from)
-  }
-}
-
-fn usable_bin_path(path: PathBuf) -> Option<PathBuf> {
-  if path.is_file() {
-    return Some(path);
-  }
-  strip_deleted_suffix(&path).filter(|candidate| candidate.is_file())
-}
-
-fn resolve_reexec_bin(cli_bin_path: Option<PathBuf>) -> PathBuf {
-  cli_bin_path
-    .and_then(usable_bin_path)
-    .or_else(|| {
-      env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-    })
-    .or_else(|| env::current_exe().ok().and_then(usable_bin_path))
-    .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_PATH))
-}
 
 fn main() -> ExitCode {
   run()
@@ -258,7 +218,7 @@ fn run() -> ExitCode {
         if let Err(err) = reload.notify_reloading() {
           warn!("systemd notify_reloading failed: {err}");
         }
-        let bin_path = resolve_reexec_bin(cli.bin_path.clone());
+        let bin_path = resolve_reexec_bin(cli.bin_path.clone(), Path::new(DEFAULT_BIN_PATH));
         let reexec_args = vec![
           OsString::from("--conf-dir"),
           conf_dir.as_os_str().to_os_string(),

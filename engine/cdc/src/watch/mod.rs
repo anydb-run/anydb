@@ -177,7 +177,7 @@ pub enum InvalidationKey {
     /// Logical table identifier.
     table_id: u64,
     /// Exact active mode mask from the guard row, or `None` when a holder row
-    /// changed without a decoded guard value (forces TiKV verification).
+    /// changed without a decoded guard value (forces durable verification).
     guard_mask: Option<u16>,
   },
   /// One `SYS_NODE_LEASE` row changed; wakes cross-core DDL convergence barriers.

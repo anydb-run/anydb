@@ -8,14 +8,14 @@ use core::{
 use std::net::Ipv6Addr;
 
 use anydb_dns_core::{
-  DNS_ALLOC_TABLE, DNS_SCHEMA_LI, DnsEngineAdapter, DnsPlane, Error, RecordRecord, RecordReq,
-  SynthRecord, ZONE_SYSTEM, ZoneRecord, cname_slug, explicit_first, parse_cname_slug,
-  synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
+  DNS_ALLOC_TABLE, DNS_SCHEMA_LI, DnsAllocCategory, DnsAllocRow, DnsAllocRowKey, DnsEngineAdapter,
+  DnsPlane, Error, RecordRecord, RecordReq, SynthRecord, ZONE_SYSTEM, ZoneRecord, cname_slug,
+  explicit_first, parse_cname_slug, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_rel::{RelCatalog, StaticTable};
+use anydb_spi_rel::{RelCatalog, RelStaticTable, StaticTable};
 use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, sys_table_id};
-use anydb_spi_type::{EngineId, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, SqlType, TableId, TenantId};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -357,4 +357,99 @@ fn dns_engine_adapter_validates_and_registers() {
   let hub = EngineHub::new(DnsEngineAdapter);
   assert!(hub.is_registered(EngineId::DNS));
   let _ = plane();
+}
+
+#[test]
+fn dns_alloc_uses_single_byte_u8_primary_key() {
+  block_on(async {
+    let plane = plane();
+    assert_eq!(DnsAllocRow::SCHEMA.col_li[0].ty, SqlType::Uint1);
+    for (idx, category) in [DnsAllocCategory::Zone, DnsAllocCategory::Record]
+      .into_iter()
+      .enumerate()
+    {
+      assert_eq!(category.code() as usize, idx + 1);
+      assert_eq!(DnsAllocCategory::from_code(category.code()), Some(category));
+      let id1 = plane.alloc_id(category).await.expect("first dns alloc");
+      let id2 = plane.alloc_id(category).await.expect("second dns alloc");
+      assert_eq!(id1, 1);
+      assert_eq!(id2, 2);
+
+      let txn = plane
+        .rel()
+        .begin(
+          TenantId::ROOT,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          DNS_ALLOC_TABLE,
+        )
+        .await
+        .expect("begin dns alloc read");
+      let key = DnsAllocRowKey {
+        category: category.code(),
+      };
+      let row = DnsAllocRow::get(&txn, &key)
+        .await
+        .expect("get dns alloc row")
+        .expect("dns alloc row exists");
+      assert_eq!(row.category, category.code());
+      assert_eq!(row.next_id, 2);
+    }
+    assert_eq!(DnsAllocCategory::from_code(0), None);
+    assert_eq!(DnsAllocCategory::from_code(3), None);
+  });
+}
+
+#[test]
+fn dkim_txt_encodes_rfc6376_base64_spki_and_padding_cases() {
+  assert_eq!(parse_cname_slug("c0"), Some(0));
+  assert_eq!(parse_cname_slug("c"), None);
+  assert_eq!(parse_cname_slug("d1"), None);
+
+  type DkimCase<'a> = (u8, u64, &'a [u8], &'a str, &'a [u8]);
+  let cases: [DkimCase<'_>; 3] = [
+    (
+      1,
+      0,
+      &[0x01],
+      "s1.c0.dkim.base.example",
+      b"v=DKIM1; k=rsa; p=AQ==",
+    ),
+    (
+      2,
+      15,
+      &[0x01, 0x02],
+      "s2.cf.dkim.base.example",
+      b"v=DKIM1; k=rsa; p=AQI=",
+    ),
+    (
+      1,
+      42,
+      &[0x30, 0x82, 0x01, 0x22, 0x30, 0x0d],
+      "s1.c2a.dkim.base.example",
+      b"v=DKIM1; k=rsa; p=MIIBIjAN",
+    ),
+  ];
+
+  for (slot, domain_id, key_bytes, expected_owner, expected_txt) in cases {
+    let slug = cname_slug(domain_id);
+    let rec = match synth_dkim_txt("base.example", &slug, slot, key_bytes) {
+      Ok(rec) => rec,
+      Err(err) => {
+        assert_eq!(format!("{err:?}"), "");
+        return;
+      }
+    };
+    assert_eq!(rec.owner_norm, expected_owner);
+    assert_eq!(rec.rtype, 16);
+    assert_eq!(
+      dns_wire::decode_txt(&rec.rdata_wire).as_deref(),
+      Ok(expected_txt)
+    );
+  }
+
+  assert!(matches!(
+    synth_dkim_txt("base.example", "c2a", 3, &[0x30]),
+    Err(Error::InvalidArgument(_))
+  ));
 }

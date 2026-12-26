@@ -6,7 +6,7 @@ use std::{
   path::Path,
 };
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult, VolStore};
+use anydb_spi_obj::{Checksum, ObjErr, ObjResult, VolStore};
 use anydb_spi_type::Epoch;
 use hio::fs::metadata as hio_metadata;
 use ihash::HashMap;
@@ -69,9 +69,9 @@ fn merge_seg_end(
 
 fn record_max_publish(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, op: &CommitOp) {
   if let CommitOp::Publish {
+    key,
     vol_id,
     offset,
-    key_len,
     stored_len,
     ..
   } = op
@@ -80,7 +80,7 @@ fn record_max_publish(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, op: 
     let seg_id = vol_id - 1;
     let frame_end = offset
       .saturating_add(FRAME_HEADER_LEN)
-      .saturating_add(u64::from(*key_len))
+      .saturating_add(key.len() as u64)
       .saturating_add(u64::from(*stored_len));
     merge_seg_end(max_seg, max_end, seg_id, frame_end);
   }
@@ -125,10 +125,10 @@ pub(crate) fn apply_wal_record(
   mut fence_cache: Option<&mut HashMap<String, Epoch>>,
 ) -> ObjResult<()> {
   state.next_lsn = state.next_lsn.max(rec.lsn);
-  if let (Some(scope), Some(cache)) = (&rec.fence_scope, fence_cache.as_deref_mut()) {
+  if let (Some((scope, fence_epoch)), Some(cache)) = (&rec.fence, fence_cache.as_deref_mut()) {
     let entry = cache.entry(scope.clone()).or_insert(Epoch(0));
-    if rec.fence_epoch > entry.0 {
-      *entry = Epoch(rec.fence_epoch);
+    if *fence_epoch > entry.0 {
+      *entry = Epoch(*fence_epoch);
     }
   }
   match rec.op {
@@ -138,16 +138,17 @@ pub(crate) fn apply_wal_record(
       offset,
       size_byte,
       stored_len,
-      key_len,
       obj_gen,
       etag,
-      checksum_alg,
       checksum_val,
       epoch,
       meta_flags,
     } => {
-      let alg = ChecksumAlg::from_tag(checksum_alg)?;
-      let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(meta_flags)?;
+      let key_len = u16::try_from(key.len()).map_err(|_| ObjErr::Corrupt {
+        expected: u32::from(u16::MAX),
+        actual: key.len().min(u32::MAX as usize) as u32,
+      })?;
+      let (alg, codec, stream_class, high_entropy_hint) = unpack_meta_flags(meta_flags)?;
       state.max_version = state.max_version.max(obj_gen);
       if let Some(seg_id) = state.active_seg_id {
         if vol_id == seg_id + 1 {
@@ -257,8 +258,7 @@ async fn write_superblock_and_build_sync<V: VolStore>(
   write_superblock_quorum(vol, &mut vm.sb).await?;
   Ok(CommitRecord {
     lsn: next_lsn,
-    fence_scope: None,
-    fence_epoch: 0,
+    fence: None,
     op: CommitOp::SuperblockSync {
       seq: vm.sb.seq.get(),
     },

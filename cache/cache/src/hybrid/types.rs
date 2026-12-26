@@ -1,6 +1,6 @@
 //! Public types, zero-copy buffer wrapper, statistics, and configuration for [`super::HybridCache`].
 
-use core::{fmt, future::Future, ops::Deref};
+use core::{fmt, ops::Deref};
 use std::rc::Rc;
 
 use hio_buf::AlignedBuf;
@@ -10,20 +10,6 @@ use crate::{policy::WritePolicy, region::DiskCacheErr};
 
 const DEFAULT_QUEUE_MAX_ITEMS: usize = 256;
 const DEFAULT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// Asynchronous exact byte-range loader backing [`super::HybridCache`] on cache misses.
-pub trait RangeLoader {
-  /// Error surfaced by the loader.
-  type Err: fmt::Display;
-
-  /// Reads `len` bytes starting at `off` from object `key`.
-  fn range_read(
-    &self,
-    key: &[u8],
-    off: u64,
-    len: usize,
-  ) -> impl Future<Output = Result<Vec<u8>, Self::Err>>;
-}
 
 /// Zero-copy shared byte handle stored in [`super::HybridCache`].
 #[derive(Clone)]
@@ -93,16 +79,19 @@ impl Deref for CacheBytes {
   }
 }
 
-/// Errors returned by [`super::HybridCache`] lookups.
-#[derive(Debug, Clone, Error)]
-pub enum HybridErr {
-  /// Underlying loader returned an error.
-  #[error("range loader error: {0}")]
-  Loader(Box<str>),
+/// Result of a unified [`super::HybridCache::put_bytes`] admission and throttling decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+  /// Block was accepted into memory (and queued to disk immediately under `WriteThrough`).
+  Admit,
+  /// Block was rejected by `LowBypass` or by entry admission under `WriteThrough`.
+  Reject,
+  /// Direct `WriteThrough` write exceeded token-bucket bandwidth and was throttled.
+  Throttled {
+    /// Recommended retry delay in milliseconds computed from token deficit.
+    retry_ms: u64,
+  },
 }
-
-/// Convenience result alias for hybrid cache calls.
-pub type HybridResult<T> = Result<T, HybridErr>;
 
 /// Static load or storage error shared across coalesced singleflight waiters.
 #[derive(Debug, Error)]
@@ -166,7 +155,7 @@ pub struct CacheStats {
   pub misses: u64,
   /// Direct `put` or bypass rejections across admission and policy layers.
   pub admit_reject_cnt: u64,
-  /// Exact byte-range fetches sent to `RangeLoader`.
+  /// Exact byte-range fetches sent to miss loaders via `get_or_load_with`.
   pub obj_fetch: u64,
   /// Concurrent same-key misses coalesced onto an active fetch.
   pub coalesced_hit: u64,
@@ -174,7 +163,7 @@ pub struct CacheStats {
   pub bypass_cnt: u64,
   /// Blocks queued onto the bounded async NVMe write queue.
   pub write_queued: u64,
-  /// Queued blocks successfully flushed to `RegionCache`.
+  /// Queued blocks flushed to NVMe `RegionCache` disk batches.
   pub write_flushed: u64,
   /// Total payload bytes written to `RegionCache`.
   pub disk_write_bytes: u64,

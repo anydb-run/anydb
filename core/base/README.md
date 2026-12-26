@@ -81,10 +81,9 @@ fn main() -> Result<(), Error> {
 
 ### Version and keyspace
 
-- `Tso`: the 64-bit monotonically increasing timestamp oracle assigned by TiKV PD (46-bit high physical milliseconds + 18-bit low logical counter); provides `compose`, `physical_ms`, `logical`, `to_be_bytes` / `from_be_bytes`.
-- `KeyspaceId`: validates the 24-bit cluster keyspace ID for TiKV API v2 (upper bound `MAX_KEYSPACE_ID = 0x00FF_FFFF`); `api_v2_prefix` emits the 4-byte `[b'x', b2, b1, b0]`; `api_v2_upper_bound` returns the exclusive upper bound — the last keyspace returns `[b'y']` to satisfy TiKV's non-empty `end_key` rule.
+- `Tso`: a 64-bit monotonic timestamp oracle that packs 46 bits of physical milliseconds in the high bits and an 18-bit logical counter in the low bits; provides `new`, `get`, `compose`, `physical_ms`, `to_be_bytes` / `from_be_bytes`, and the `tso_to_hlc` / `hlc_to_tso` / `hlc_to_tso_u64` conversions.
+- `KeyspaceId`: validates a 24-bit keyspace ID for AnyDB's native symmetric storage (upper bound `MAX_KEYSPACE_ID = 0x00FF_FFFF`), defined in `anydb_spi_type`; `prefix_bytes` emits the 4-byte `[b'x', b2, b1, b0]`; `upper_bound` returns the exclusive upper bound, and the last keyspace returns `[b'y']` so every keyspace stays a non-empty half-open `[x<id>, next_prefix)` byte range.
 - `KeyPrefix`: a stack-inlined physical key prefix (`SmallVec<[u8; KEYSPACE_PREFIX_LEN]>`); provides `from_keyspace`, `from_slice`, `pack` / `strip`, `pack_range`, and `range`.
-- `RootScope`: the TiKV cluster-level root isolation scope, containing `Default` (`"anydb"`), `Named` (constructed via `named`; validated as non-empty and not containing `'/'`), and `Id(KeyspaceId)`.
 
 ### Numeric and types
 
@@ -122,4 +121,3 @@ Text encoding and decoding for binary fields is provided by [pg_bytea](https://c
 - `pg_err`: 269 SQLSTATE constants and 3,603 error-message templates generated from PostgreSQL 19 by `tool/pgErrSync.js`; `lookup_errmsg_sqlstate` matches messages by literal fragment and returns the corresponding SQLSTATE.
 - `Result<T>`: a result alias that always uses `Error`.
 - `crc32`, `now_us`: record checksums and a coarse-grained clock with microsecond precision.
-

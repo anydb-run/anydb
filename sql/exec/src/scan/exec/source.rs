@@ -13,7 +13,7 @@ pub enum ScanExec<B: KvStore> {
   IndexLookUp(IndexLookUpExec<B>),
   /// Disjunctive multi-index union scan followed by handle dedup and lookup.
   IndexMerge(IndexMergeExec<B>),
-  /// `TABLESAMPLE` over one table or selected regions.
+  /// `TABLESAMPLE` over one table or selected key ranges.
   Sample(TableSampleExec<B>),
   /// Virtual `pg_catalog` / billing relation.
   Virtual(SysScanExec),

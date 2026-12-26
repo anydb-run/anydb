@@ -48,12 +48,15 @@ async fn send_one_heartbeat(
       rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
         SVC_TOPO,
         M_TOPO_HEARTBEAT,
-        &(node_id, inc),
+        &WireHeartbeatReq {
+          node_id,
+          incarnation: inc,
+        },
         CallOpts::default().with_timeout(HEARTBEAT_RPC_TIMEOUT),
       )
     )
     .await,
-    Ok(Ok(_))
+    Ok(Ok(resp)) if resp.ok
   );
   (addr, ok.then_some(rpc), ok)
 }

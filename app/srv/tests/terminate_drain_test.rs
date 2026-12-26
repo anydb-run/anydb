@@ -19,8 +19,8 @@ use std::{
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::{
-  CancelRegistry, CoreHook, CoreServer, IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream,
-  Shutdown,
+  CancelRegistry, CoreHook, CoreServer, IdleConnPool, IdleParkReq, NetListener, NetTcpStream,
+  NetUdsStream, Shutdown,
 };
 use anydb_pg_engine::{AnyDbConfig, cluster::LocalAbortHook};
 use anydb_pg_proto::PROTOCOL_VERSION_3;
@@ -31,7 +31,7 @@ use anydb_spi_net::{
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use anydb_srv::server::pg::wait_local_db_sessions_zero;
-use hio::{Runtime, current_net_core, spawn_local};
+use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream};
 use hio_conn::{CoreCfg, ListenerCfg};
 use hio_exec::{sleep, timeout};
 use hio_sync::{AbortSource, AbortToken};
@@ -90,12 +90,12 @@ impl ProtocolServerSpi for StubHandler {
   }
 }
 
-type AttachedListenerSlots = (
+type AttachedListener = (
   CoreServer<StubHandler, StubHook>,
-  IdleSlotHandle<PgIdleSession>,
+  IdleConnPool<PgIdleSession>,
 );
 
-fn attach_listener_slots(idle: &IdlePoolGroup) -> Result<AttachedListenerSlots, TestError> {
+fn attach_listener_slots(idle: &IdlePoolGroup) -> Result<AttachedListener, TestError> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
@@ -108,20 +108,30 @@ fn attach_listener_slots(idle: &IdlePoolGroup) -> Result<AttachedListenerSlots, 
     CoreCfg::default(),
     Shutdown::new(),
   )?;
-  let slots = core.idle_slot_handle();
-  idle.attach(slots.clone(), core.idle_sweep_waker());
-  Ok((core, slots))
+  let idle_pool = IdleConnPool::new(Duration::from_secs(60), 16)?;
+  idle.attach(idle_pool.slot_handle(), core.idle_sweep_waker());
+  Ok((core, idle_pool))
 }
 
-/// Fabricates parked sessions of one database in the shared parked-slot handle.
-fn attach_idle_sessions(
-  slots: &IdleSlotHandle<PgIdleSession>,
+/// Fabricates parked sessions of one database in the public idle pool.
+async fn park_idle_sessions(
+  pool: &mut IdleConnPool<PgIdleSession>,
   org_id: OrgId,
   db_id: DatabaseId,
   pid_li: impl IntoIterator<Item = u32>,
-) {
+) -> Result<Vec<TcpStream>, TestError> {
   const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )?;
+  let addr = listener.tcp_addr()?;
+  let mut clients = Vec::new();
   for pid in pid_li {
+    let client = TcpStream::connect(current_net_core(), addr).await?;
+    let server = listener.accept_plain().await?;
+    let transport = server.into_idle_transport()?;
     let auth = Rc::new(SessionIdentity {
       engine_id: EngineId::PG,
       tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
@@ -149,22 +159,38 @@ fn attach_idle_sessions(
       idle_timeout_ms: 0,
       admitted: Tso::ZERO,
     };
-    let token = AbortSource::new().token();
-    slots.test_insert(u64::from(pid), session, token);
+    pool.park(
+      u64::from(pid),
+      IdleParkReq {
+        io: transport.io,
+        tls: transport.tls,
+        abort: AbortSource::new().token(),
+        session,
+        idle_timeout_ms: 0,
+        deep_delay_ms: 0,
+        tenant_id: None,
+        deadline_ms: None,
+      },
+    )?;
+    clients.push(client);
   }
+  Ok(clients)
 }
 
-/// Removes one fabricated session, mirroring a session task finishing its close.
-fn detach_idle_session(slots: &IdleSlotHandle<PgIdleSession>, pid: u32) {
-  slots.test_remove_pid(pid);
+/// Removes one fabricated session through the public abort + sweep path.
+fn detach_idle_session(pool: &mut IdleConnPool<PgIdleSession>, pid: u32) {
+  assert!(pool.slot_handle().abort_pid(pid));
+  let swept = pool.sweep();
+  assert!(swept.first_err.is_none());
+  assert_eq!(swept.resumed_len(), 1);
 }
 
 /// Closes the fabricated sessions one by one, slower than any fixed poll.
-async fn close_sessions(slots: IdleSlotHandle<PgIdleSession>) {
+async fn close_sessions(mut pool: IdleConnPool<PgIdleSession>, _clients: Vec<TcpStream>) {
   sleep(Duration::from_millis(30)).await;
-  detach_idle_session(&slots, 1);
+  detach_idle_session(&mut pool, 1);
   sleep(SECOND_CLOSE_DELAY.saturating_sub(Duration::from_millis(30))).await;
-  detach_idle_session(&slots, 2);
+  detach_idle_session(&mut pool, 2);
 }
 
 /// The drain resolves exactly when the last session closes, not on a fixed poll.
@@ -176,16 +202,16 @@ fn terminate_drain_resolves_on_session_close_events() -> TestResult {
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let registry = CancelRegistry::new().map_err(|err| format!("cancel registry: {err}"))?;
     let idle = IdlePoolGroup::default();
-    let (_core, slots) = attach_listener_slots(&idle)?;
+    let (_core, mut idle_pool) = attach_listener_slots(&idle)?;
     engine.register_local_abort_hook(0, LocalAbortHook::new(registry, idle.clone()));
     let org_id = OrgId::new(11);
     let db_id = DatabaseId::new(7);
     // Each test owns a distinct pid range or a parallel test's close removes its
     // sessions from the shared fixture table.
-    attach_idle_sessions(&slots, org_id, db_id, [1, 2]);
+    let clients = park_idle_sessions(&mut idle_pool, org_id, db_id, [1, 2]).await?;
     let _stop = Shutdown::new();
 
-    let closer = spawn_local(close_sessions(slots));
+    let closer = spawn_local(close_sessions(idle_pool, clients));
     let started = Instant::now();
     timeout(
       Duration::from_millis(5_000),
@@ -216,11 +242,11 @@ fn terminate_drain_bounded_by_one_deadline() -> TestResult {
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let registry = CancelRegistry::new().map_err(|err| format!("cancel registry: {err}"))?;
     let idle = IdlePoolGroup::default();
-    let (_core, slots) = attach_listener_slots(&idle)?;
+    let (_core, mut idle_pool) = attach_listener_slots(&idle)?;
     engine.register_local_abort_hook(0, LocalAbortHook::new(registry, idle.clone()));
     let org_id = OrgId::new(12);
     let db_id = DatabaseId::new(9);
-    attach_idle_sessions(&slots, org_id, db_id, [3]);
+    let _clients = park_idle_sessions(&mut idle_pool, org_id, db_id, [3]).await?;
     let started = Instant::now();
     timeout(
       Duration::from_millis(5_000),

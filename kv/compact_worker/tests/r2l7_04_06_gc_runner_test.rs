@@ -131,19 +131,21 @@ fn r2l7_04_safe_gc_takes_min_cutoff_across_live_and_rec_next_sst_id() {
       .await
       .unwrap();
     let claimed = store.claim_job("w-min", 20).await.unwrap().unwrap();
-    // Advance rec.next_sst_id to 80 while live.next_sst_id will report 100.
+    // Advance the decoupled next_sst_id counter to 80 while live.next_sst_id will report 100.
     let alloc = store.alloc_output_sst_id(79).await.unwrap();
     assert_eq!(alloc, 79);
+    assert_eq!(store.alloc_output_sst_id(0).await.unwrap(), 80);
     let rec = store.load_record().await.unwrap();
-    assert_eq!(rec.next_sst_id, 80);
+    assert_eq!(rec.next_sst_id, 2);
     store
       .mark_compacted(claimed.id, "w-min", claimed.epoch, vec![SstId(1)], 30)
       .await
       .unwrap();
     assert_eq!(job.id, claimed.id);
 
-    // Seed orphan sst/70 (< min 80) and in-flight-space sst/85 (>= rec.next_sst_id 80, < live 100).
-    for id in [70_u64, 85] {
+    // Seed orphans sst/70 and sst/85 (< live.next_sst_id 100, despite rec.next_sst_id = 80),
+    // plus un-committed in-flight flush sst/105 (>= live.next_sst_id 100).
+    for id in [70_u64, 85, 105] {
       obj
         .put(
           &sst_obj_key(scope, SstId(id)).unwrap(),
@@ -157,7 +159,7 @@ fn r2l7_04_safe_gc_takes_min_cutoff_across_live_and_rec_next_sst_id() {
     let gc = SafeGc::new(store);
     let report = gc
       .sweep_sst(
-        &[(SstId(70), 100), (SstId(85), 100)],
+        &[(SstId(70), 100), (SstId(85), 100), (SstId(105), 100)],
         || async {
           Ok(LiveSstSnapshot {
             live_sst_li: vec![SstId(1)],
@@ -170,20 +172,22 @@ fn r2l7_04_safe_gc_takes_min_cutoff_across_live_and_rec_next_sst_id() {
       )
       .await
       .unwrap();
-    assert_eq!(report.deleted_sst_li, vec![SstId(70)]);
+    assert_eq!(report.deleted_sst_li, vec![SstId(70), SstId(85)]);
     assert_eq!(report.kept_cnt, 1);
     assert_eq!(
       obj
-        .head(&sst_obj_key(scope, SstId(85)).unwrap())
+        .head(&sst_obj_key(scope, SstId(105)).unwrap())
         .await
         .unwrap()
         .size_byte,
-      sample_sst(b"k", 85).len() as u64
+      sample_sst(b"k", 105).len() as u64
     );
-    assert!(matches!(
-      obj.head(&sst_obj_key(scope, SstId(70)).unwrap()).await,
-      Err(ObjErr::NotFound)
-    ));
+    for deleted in [70_u64, 85] {
+      assert!(matches!(
+        obj.head(&sst_obj_key(scope, SstId(deleted)).unwrap()).await,
+        Err(ObjErr::NotFound)
+      ));
+    }
   });
 }
 

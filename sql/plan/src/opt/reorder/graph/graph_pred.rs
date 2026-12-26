@@ -6,7 +6,7 @@ use ihash::{HashSet, HashSetExt};
 use super::LeafInfo;
 use crate::{
   ir::{PlanRef, Slot},
-  opt::splitter::visit_expr,
+  opt::expr_util::visit_expr,
 };
 
 pub(super) fn expr_has_subquery(plan: &PlanRef<'_>, root: ExprId) -> bool {

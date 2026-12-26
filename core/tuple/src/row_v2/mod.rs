@@ -29,12 +29,12 @@ use zerocopy::{
 
 /// Canonical row identity authenticated as AAD by a persistent row v2 frame.
 ///
-/// Binds the API v2 keyspace and full relative logical row key
+/// Binds the keyspace and full relative logical row key
 /// (`t<phys_table_id>_r[scope]<handle>`) into the trailer CRC32 without
 /// widening the nine-byte wire trailer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowKeyAad<'a> {
-  /// API v2 keyspace identifier owning the row.
+  /// Keyspace identifier owning the row.
   pub keyspace_id: KeyspaceId,
   /// Full relative logical row key (`t<phys_table_id>_r[scope]<handle>`).
   pub row_key: &'a [u8],

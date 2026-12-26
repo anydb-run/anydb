@@ -1,11 +1,11 @@
-use super::*;
-use super::in_probe::probe_decorrelated_in_sync;
-use super::key::{encode_outer_col_key_into, encode_outer_key_into};
-use super::plan::{
-  CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, ScalarAggKey,
+use super::{
+  in_probe::probe_decorrelated_in_sync,
+  key::{encode_outer_col_key_into, encode_outer_key_into},
+  plan::{CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, ScalarAggKey},
+  prefix::fill_outer_stack,
+  scalar_agg_result::{scalar_agg_full_done, scalar_agg_key_entry_byte, scalar_agg_map_contains},
+  *,
 };
-use super::prefix::fill_outer_stack;
-use super::scalar_agg_result::{scalar_agg_full_done, scalar_agg_key_entry_byte, scalar_agg_map_contains};
 
 /// Deduplicated outer correlation keys collected for one bounded batch.
 pub(super) struct CollectedScalarAggKeys {

@@ -19,7 +19,8 @@ use anydb_srv::{
     kv_adapter::NodeLocalKv,
     node_topo::{
       M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SNAPSHOT, M_TOPO_WAIT_UPDATE, MemberUpdate,
-      NodePeerRpcHandler, NodeTopoCoord, SVC_TOPO, TopoSyncArgs, TrackedPeers, WireShardGrant,
+      NodePeerRpcHandler, NodeTopoCoord, SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq,
+      WireAllocIncResp, WireAnnounceReq, WireShardGrant, WireSnapReq, WireSyncResp,
       bind_client_ep_for, build_remote_kv_client, spawn_topo_sync_loops, sync_peer_pool,
     },
   },
@@ -27,9 +28,7 @@ use anydb_srv::{
 use hio::{select, spawn_local, time::sleep};
 use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
 
-use super::support::{
-  MockKvStore, WireAllocResp, WireSyncResp, ep_str, ep_wire, loc_w, loopback_ep, net_sock, net_str,
-};
+use super::support::{MockKvStore, ep_str, ep_wire, loc_w, loopback_ep, net_sock, net_str};
 
 #[test]
 fn if143_ordered_topo_history_prefix_tombstone_and_atomic_announce() {
@@ -277,16 +276,16 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
 
     let mut prev = 0_u64;
     for idx in 0..4_u64 {
-      let req = (
-        1_u64,
-        loc_w(),
-        ep_wire(&format!("127.0.0.1:{}", 19200 + idx)),
-        NodeRoleMask::DATA.raw(),
-        NodeRoleMask::DATA.raw(),
-        true,
-        1_u64,
-      );
-      let (ok, inc, _ver, _sc, _snap, err): WireAllocResp = rpc
+      let req = WireAllocIncReq {
+        id: 1,
+        locality: loc_w(),
+        endpoint_li: ep_wire(&format!("127.0.0.1:{}", 19200 + idx)),
+        roles: NodeRoleMask::DATA.raw(),
+        ready_roles: NodeRoleMask::DATA.raw(),
+        active: true,
+        now_ms: 1,
+      };
+      let resp: WireAllocIncResp = rpc
         .unary_with_opts(
           SVC_TOPO,
           M_TOPO_ALLOC_INC,
@@ -295,7 +294,8 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
         )
         .await
         .expect("alloc inc rpc");
-      assert!(ok, "{err}");
+      assert!(resp.ok, "{}", resp.err);
+      let inc = resp.incarnation;
       assert!(
         inc > prev,
         "incarnation must strictly increase: {inc} vs {prev}"
@@ -358,17 +358,17 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
     let _r_actor = restarted.spawn_actor(&stop).expect("spawn restarted");
     restarted.merge_snapshot(8, snap).await;
     let (ver_before, ..) = restarted.build_snapshot().await.expect("ver");
-    let replay_req = (
-      2_u64,
-      stale_inc,
-      loc_w(),
-      ep_wire("127.0.0.1:19301"),
-      NodeRoleMask::DATA.raw(),
-      NodeRoleMask::DATA.raw(),
-      true,
-      Vec::<(u64, u64, u64)>::new(),
-    );
-    let (_, _, _, _, _, err_msg): WireSyncResp = rpc
+    let replay_req = WireAnnounceReq {
+      id: 2,
+      incarnation: stale_inc,
+      locality: loc_w(),
+      endpoint_li: ep_wire("127.0.0.1:19301"),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      grant_li: Vec::new(),
+    };
+    let replay_resp: WireSyncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_ANNOUNCE,
@@ -377,7 +377,10 @@ fn if189_monotonic_incarnation_independent_of_wall_clock_and_concurrent_admissio
       )
       .await
       .expect("replay rpc");
-    assert!(!err_msg.is_empty(), "stale replay must fail");
+    assert!(
+      matches!(replay_resp, WireSyncResp::Err { ref message } if !message.is_empty()),
+      "stale replay must fail: {replay_resp:?}"
+    );
     let (ver_after, ..) = restarted.build_snapshot().await.expect("ver after");
     assert_eq!(ver_before, ver_after);
     let next_inc = restarted
@@ -457,7 +460,10 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_WAIT_UPDATE,
-        &(ver, 5_000_u64),
+        &WireSnapReq {
+          min_ver: ver,
+          wait_ms: 5_000,
+        },
         CallOpts::default().with_timeout(Duration::from_secs(2)),
       )
       .await;
@@ -487,13 +493,18 @@ fn if144_waiter_cleanup_after_timeouts_cancellations_and_cap() {
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_WAIT_UPDATE,
-        &(ver, 5_000_u64),
+        &WireSnapReq {
+          min_ver: ver,
+          wait_ms: 5_000,
+        },
         CallOpts::default().with_timeout(Duration::from_secs(2)),
       )
       .await
       .expect("immediate delta");
-    assert_eq!(resp.0, 2, "must return Deltas immediately without waiting");
-    assert_eq!(resp.1, new_ver);
+    assert!(
+      matches!(resp, WireSyncResp::Deltas { ver: rver, .. } if rver == new_ver),
+      "must return Deltas immediately without waiting: {resp:?}"
+    );
 
     stop.trigger();
     let _ = srv_task.await;
@@ -536,34 +547,43 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     let cli_ep = loopback_ep(6);
     let conn = cli_ep.connect(srv_addr).await.expect("conn");
     let rpc = RpcClient::new(conn);
-    let (status0, ver0, _, _, snap0, _): WireSyncResp = rpc
+    let snap_resp: WireSyncResp = rpc
       .unary_with_opts(
         SVC_TOPO,
         M_TOPO_SNAPSHOT,
-        &(0_u64, 0_u64),
+        &WireSnapReq::default(),
         CallOpts::default().with_timeout(Duration::from_secs(2)),
       )
       .await
       .expect("init snap");
-    assert_eq!(status0, 3);
-    assert_eq!(ver0, v1);
-    assert!(!snap0.is_empty());
+    let WireSyncResp::Snapshot {
+      ver, snap: snap0, ..
+    } = snap_resp
+    else {
+      panic!("expected Snapshot at v1={v1}, got {snap_resp:?}");
+    };
+    assert_eq!(ver, v1);
 
     for _ in 0..100 {
-      let (st, ver, _, deltas, snap, _): WireSyncResp = rpc
+      let wait_resp: WireSyncResp = rpc
         .unary_with_opts(
           SVC_TOPO,
           M_TOPO_WAIT_UPDATE,
-          &(v1, 10_u64),
+          &WireSnapReq {
+            min_ver: v1,
+            wait_ms: 10,
+          },
           CallOpts::default().with_timeout(Duration::from_secs(2)),
         )
         .await
         .expect("unchanged wait");
-      assert_eq!(st, 1, "timeout must return Unchanged");
-      assert_eq!(ver, v1);
-      assert!(
-        deltas.is_empty() && snap.is_empty(),
-        "unchanged must carry 0 bytes"
+      assert_eq!(
+        wait_resp,
+        WireSyncResp::Unchanged {
+          ver: v1,
+          shard_count: 8,
+        },
+        "timeout must return Unchanged without deltas or snapshot"
       );
     }
 
@@ -607,7 +627,7 @@ fn if186_long_poll_reuses_conn_skips_redundant_snapshots_and_bounds_backoff() {
     let dead_stop = Shutdown::new();
     let mut dead_router =
       ClusterRouter::new(NodeId(98), 8, TopoView::default()).expect("dead router");
-    let _ = dead_router.install_snapshot(&TopoSnapshot::decode(&snap0).expect("dec"));
+    let _ = dead_router.install_snapshot(&TopoSnapshot::from_wire(snap0).expect("dec"));
     let dead_client = Rc::new(
       KvRpcClient::new(
         dead_router,

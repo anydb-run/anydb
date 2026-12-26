@@ -1,7 +1,8 @@
 //! Oracle-mode plan and executor semantics over the generic binder.
 //!
 //! The fixtures materialize a table scan from literal rows, so every test
-//! exercises the real binder, compiler and operators without touching TiKV.
+//! exercises the real binder, compiler and operators without touching a KV
+//! store.
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
 
 use anydb_base::{

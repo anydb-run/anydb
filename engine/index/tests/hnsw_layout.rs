@@ -106,7 +106,7 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
 }
 
 #[test]
-fn config_v4_and_state_v4_are_persisted() -> TestResult {
+fn config_and_state_are_persisted_in_fixed_layout() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
@@ -123,15 +123,14 @@ fn config_v4_and_state_v4_are_persisted() -> TestResult {
       .get(&spec.meta_key()?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing config row"))?;
-    assert_eq!(meta.first(), Some(&4), "config row must be version 4");
-    assert_eq!(meta.len(), 18, "config row without quant tag is 18 bytes");
+    assert_eq!(meta.first(), Some(&0), "config byte 0 must be L2 metric");
+    assert_eq!(meta.len(), 17, "config row must be fixed 17 bytes");
 
     let state = kv
       .get(&spec.state_key()?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
-    assert_eq!(state.first(), Some(&4), "state row must be version 4");
-    assert_eq!(state.len(), 30, "state row must be fixed 30 bytes");
+    assert_eq!(state.len(), 29, "state row must be fixed 29 bytes");
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -206,7 +205,7 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
       .ok_or(Error::CorruptEntry("missing state row"))?;
     let before_epoch = u64::from_le_bytes(
       before
-        .get(14..22)
+        .get(13..21)
         .and_then(|chunk| chunk.try_into().ok())
         .ok_or(Error::CorruptEntry("short state row"))?,
     );
@@ -220,7 +219,7 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
       .ok_or(Error::CorruptEntry("missing state row"))?;
     let after_epoch = u64::from_le_bytes(
       after
-        .get(14..22)
+        .get(13..21)
         .and_then(|chunk| chunk.try_into().ok())
         .ok_or(Error::CorruptEntry("short state row"))?,
     );

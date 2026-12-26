@@ -1,18 +1,34 @@
 //! Startup bootstrap gate and structured-error cold-start retry loop.
 
-use core::{cell::Cell, result::Result as CoreResult, time::Duration};
-use std::{env, rc::Rc, time::Instant};
+#[cfg(feature = "role-kv")]
+use core::cell::RefCell;
+use core::{cell::Cell, result::Result as CoreResult, str, time::Duration};
+use std::{env, path::Path, rc::Rc, time::Instant};
+#[cfg(unix)]
+use std::{
+  fs,
+  io::ErrorKind,
+  os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+};
 
+use anydb_base::admin_uds::clean_node_private_key;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_tenant::Error as SpiError;
 use anydb_spi_type::EngineMask;
 use anydb_tenant::{Error as TenantError, TenantPlane};
-use hio::{Either, select, time::sleep, try_spawn_local_in};
+#[cfg(unix)]
+use hio::uds::UnixStream;
+use hio::{
+  Either, IoError, current_net_core, fs as hio_fs, select, spawn_blocking, time::sleep,
+  try_spawn_local_in, uds::UnixListener,
+};
 use hio_exec::{Deadline, timeout_at};
 use hio_sync::Notify;
 
-use super::BACKGROUND_GROUP;
+#[cfg(feature = "role-kv")]
+use super::super::node_kv::NodeCacheCtrl;
+use super::{AdminUdsResponse, BACKGROUND_GROUP};
 use crate::error::{Error, Result};
 
 const BOOTSTRAP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -370,5 +386,284 @@ pub async fn ensure_startup_bootstrap_wait_with<B: KvStore + Clone>(
       );
     }
     backoff = backoff.saturating_mul(2).min(BOOTSTRAP_RETRY_MAX);
+  }
+}
+
+#[cfg(unix)]
+pub(super) fn check_socket_mode_sync(path: &Path) -> Result<()> {
+  let meta = fs::symlink_metadata(path).map_err(|err| {
+    Error::Server(format!(
+      "admin socket `{}` is unavailable: {err}",
+      path.display()
+    ))
+  })?;
+  if !meta.file_type().is_socket() {
+    return Err(Error::Server(format!(
+      "admin endpoint `{}` is not a unix socket",
+      path.display()
+    )));
+  }
+  let mode = meta.mode() & 0o777;
+  if mode != 0o600 {
+    return Err(Error::Server(format!(
+      "admin socket `{}` must keep 0600 permissions, got {:04o}",
+      path.display(),
+      mode
+    )));
+  }
+  Ok(())
+}
+
+#[cfg(unix)]
+pub(super) async fn is_existing_unix_socket(path: &Path) -> Result<bool> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || match fs::symlink_metadata(&owned) {
+    Ok(meta) => Ok(meta.file_type().is_socket()),
+    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+    Err(err) => Err(Error::Server(format!(
+      "failed to stat admin socket `{}`: {err}",
+      owned.display()
+    ))),
+  })
+  .await
+  .map_err(|err| Error::Server(format!("admin socket probe task failed: {err}")))?
+}
+
+#[cfg(unix)]
+pub(super) async fn enforce_socket_mode_async(path: &Path) -> Result<()> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || check_socket_mode_sync(&owned))
+    .await
+    .map_err(|err| Error::Server(format!("admin socket mode check failed: {err}")))?
+}
+
+#[cfg(not(unix))]
+pub(super) async fn enforce_socket_mode_async(_path: &Path) -> Result<()> {
+  Err(Error::Server(String::from(
+    "local unix domain socket admin protocol requires a unix host",
+  )))
+}
+
+#[cfg(unix)]
+pub(super) async fn set_socket_mode_0600_async(path: &Path) -> Result<()> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || {
+    fs::set_permissions(&owned, fs::Permissions::from_mode(0o600)).map_err(|err| {
+      Error::Server(format!(
+        "failed to chmod 0600 admin uds `{}`: {err}",
+        owned.display()
+      ))
+    })?;
+    check_socket_mode_sync(&owned)
+  })
+  .await
+  .map_err(|err| Error::Server(format!("admin socket chmod task failed: {err}")))?
+}
+
+#[cfg(target_os = "linux")]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+#[cfg(all(unix, not(target_os = "linux")))]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+
+pub(super) async fn bind_0600_admin_uds(socket_path: &Path) -> Result<UnixListener> {
+  #[cfg(unix)]
+  {
+    let raw_len = socket_path.as_os_str().as_encoded_bytes().len();
+    if raw_len > MAX_UNIX_SOCKET_PATH_BYTES {
+      return Err(Error::Invalid(format!(
+        "admin uds path `{}` length {raw_len} exceeds sun_path limit {MAX_UNIX_SOCKET_PATH_BYTES}",
+        socket_path.display()
+      )));
+    }
+  }
+  if let Some(parent) = socket_path.parent()
+    && !parent.as_os_str().is_empty()
+  {
+    hio_fs::create_dir_all(parent).await.map_err(|err| {
+      Error::Server(format!(
+        "failed to create admin socket dir `{}`: {err}",
+        parent.display()
+      ))
+    })?;
+  }
+  let bind_err = |err: IoError| {
+    Error::Server(format!(
+      "failed to bind admin uds `{}`: {err}",
+      socket_path.display()
+    ))
+  };
+  let listener = match UnixListener::bind(current_net_core(), socket_path) {
+    Ok(listener) => listener,
+    Err(err) => {
+      #[cfg(unix)]
+      if err.kind() == ErrorKind::AddrInUse && is_existing_unix_socket(socket_path).await? {
+        match UnixStream::connect(current_net_core(), socket_path).await {
+          Ok(probe) => {
+            let _ = probe.close().await;
+            return Err(bind_err(err));
+          }
+          Err(_) => {
+            let _ = hio_fs::remove_file(socket_path).await;
+            UnixListener::bind(current_net_core(), socket_path).map_err(bind_err)?
+          }
+        }
+      } else {
+        return Err(bind_err(err));
+      }
+      #[cfg(not(unix))]
+      return Err(bind_err(err));
+    }
+  };
+  #[cfg(unix)]
+  if let Err(err) = set_socket_mode_0600_async(socket_path).await {
+    let _ = hio_fs::remove_file(socket_path).await;
+    return Err(err);
+  }
+  Ok(listener)
+}
+
+pub(super) async fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
+  #[cfg(unix)]
+  {
+    let stat = hio_fs::metadata(path).await.map_err(|err| {
+      Error::Invalid(format!(
+        "node private key `{}` is unreadable: {err}",
+        path.display()
+      ))
+    })?;
+    let mode = stat.mode & 0o077;
+    if mode != 0 {
+      return Err(Error::Invalid(format!(
+        "node private key `{}` must not be group/world accessible (got {:04o})",
+        path.display(),
+        stat.mode & 0o777
+      )));
+    }
+  }
+  let raw = hio_fs::read(path).await.map_err(|err| {
+    Error::Invalid(format!(
+      "node private key `{}` read failed: {err}",
+      path.display()
+    ))
+  })?;
+  let Some(cleaned) = clean_node_private_key(raw) else {
+    return Err(Error::Invalid(format!(
+      "node private key `{}` is empty",
+      path.display()
+    )));
+  };
+  Ok(cleaned)
+}
+
+#[cfg(feature = "role-kv")]
+thread_local! {
+  static LOCAL_CACHE_CTRL: RefCell<Option<(u64, NodeCacheCtrl)>> = const { RefCell::new(None) };
+  static LOCAL_CACHE_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drop guard unregistering the core-0 local cache control handle on shutdown (`SY1_33`).
+#[cfg(feature = "role-kv")]
+pub(crate) struct CacheCtrlRegGuard {
+  gen_id: u64,
+}
+
+#[cfg(feature = "role-kv")]
+impl Drop for CacheCtrlRegGuard {
+  fn drop(&mut self) {
+    LOCAL_CACHE_CTRL.with(|slot| {
+      let mut guard = slot.borrow_mut();
+      if matches!(guard.as_ref(), Some((id, _)) if *id == self.gen_id) {
+        *guard = None;
+      }
+    });
+  }
+}
+
+#[cfg(feature = "role-kv")]
+pub(crate) fn register_local_cache_ctrl(ctrl: NodeCacheCtrl) -> CacheCtrlRegGuard {
+  let gen_id = LOCAL_CACHE_GEN.with(|counter| {
+    let next = counter.get().saturating_add(1);
+    counter.set(next);
+    next
+  });
+  LOCAL_CACHE_CTRL.with(|slot| {
+    *slot.borrow_mut() = Some((gen_id, ctrl));
+  });
+  CacheCtrlRegGuard { gen_id }
+}
+
+#[cfg(feature = "role-kv")]
+fn current_local_cache_ctrl() -> Option<NodeCacheCtrl> {
+  LOCAL_CACHE_CTRL.with(|slot| slot.borrow().as_ref().map(|(_, ctrl)| ctrl.clone()))
+}
+
+#[cfg(feature = "role-kv")]
+pub(super) async fn handle_cache_stats_req(cache_ctrl: Option<&NodeCacheCtrl>) -> AdminUdsResponse {
+  let Some(ctrl) = cache_ctrl.cloned().or_else(current_local_cache_ctrl) else {
+    return AdminUdsResponse {
+      ok: false,
+      message: String::from("kv cache control handle is unavailable on this node"),
+    };
+  };
+  match ctrl.cache_stats().await {
+    Ok(stats) => match sonic_rs::to_string(&stats) {
+      Ok(message) => AdminUdsResponse { ok: true, message },
+      Err(err) => AdminUdsResponse {
+        ok: false,
+        message: format!("cache stats encode failed: {err}"),
+      },
+    },
+    Err(err) => AdminUdsResponse {
+      ok: false,
+      message: format!("cache stats failed: {err}"),
+    },
+  }
+}
+
+#[cfg(not(feature = "role-kv"))]
+pub(super) async fn handle_cache_stats_req() -> AdminUdsResponse {
+  AdminUdsResponse {
+    ok: false,
+    message: String::from("role-kv cache control is not enabled in this build"),
+  }
+}
+
+#[cfg(feature = "role-kv")]
+pub(super) async fn handle_cache_resize_req(
+  cache_ctrl: Option<&NodeCacheCtrl>,
+  mem_max_byte: u64,
+) -> AdminUdsResponse {
+  let Ok(limit) = usize::try_from(mem_max_byte) else {
+    return AdminUdsResponse {
+      ok: false,
+      message: format!("mem_max_byte `{mem_max_byte}` overflows usize"),
+    };
+  };
+  let Some(ctrl) = cache_ctrl.cloned().or_else(current_local_cache_ctrl) else {
+    return AdminUdsResponse {
+      ok: false,
+      message: String::from("kv cache control handle is unavailable on this node"),
+    };
+  };
+  match ctrl.set_mem_max_byte(limit).await {
+    Ok(stats) => match sonic_rs::to_string(&stats) {
+      Ok(message) => AdminUdsResponse { ok: true, message },
+      Err(err) => AdminUdsResponse {
+        ok: false,
+        message: format!("cache stats encode failed: {err}"),
+      },
+    },
+    Err(err) => AdminUdsResponse {
+      ok: false,
+      message: format!("cache resize failed: {err}"),
+    },
+  }
+}
+
+#[cfg(not(feature = "role-kv"))]
+pub(super) async fn handle_cache_resize_req(_mem_max_byte: u64) -> AdminUdsResponse {
+  AdminUdsResponse {
+    ok: false,
+    message: String::from("role-kv cache control is not enabled in this build"),
   }
 }

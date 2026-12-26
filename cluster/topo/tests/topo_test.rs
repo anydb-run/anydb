@@ -627,3 +627,163 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
     "updating endpoints on a down member must fail with InvalidInput, got {update_res:?}"
   );
 }
+
+#[test]
+fn df1_44_wire_icode_default_compat_and_direct_codec() {
+  use anydb_cluster_topo::{
+    TopoOp, WireEndpoint, WireLocality, WireMember, WireOverride, WirePrefixOverride,
+    WirePrefixTombstone, WireShardMaxEpoch, WireShardOverride, WireShardTombstone,
+    WireSnapshotMember, WireTopoDelta, WireTopoOp, WireTopoSnapshot, to_wire_endpoint_li,
+    to_wire_locality,
+  };
+  use anydb_spi_cluster::{MemberCmd, TopoMutationSpi};
+  use icode::{Decode, Encode};
+  use memento_hash::NodeRingSnapshot;
+
+  // Build non-empty snapshot & delta through TopoView so ring + named entries are populated.
+  let mut view = TopoView::default();
+  let v1 = view
+    .apply_member_cmd(MemberCmd::Join {
+      node_id: NodeId(7),
+      incarnation: 3,
+      locality: anydb_spi_type::Locality::default(),
+      endpoint_li: ep(7, 9100),
+      roles: NodeRoleMask::DATA,
+      now_ms: DeadlineMs(10),
+    })
+    .unwrap();
+  let _ = view
+    .apply_member_cmd(MemberCmd::Activate {
+      node_id: NodeId(7),
+      incarnation: 3,
+      ready_roles: NodeRoleMask::DATA,
+      now_ms: DeadlineMs(20),
+    })
+    .unwrap();
+  let snap_v1 = view.snapshot();
+  assert_eq!(TopoSnapshot::decode(&snap_v1.encode()).unwrap(), snap_v1);
+  let wire_snap = snap_v1.to_wire();
+  assert_eq!(TopoSnapshot::from_wire(wire_snap.clone()).unwrap(), snap_v1);
+
+  let delta = TopoDelta {
+    ver: v1,
+    op_li: vec![TopoOp::SetShardOverride {
+      shard: ShardId(3),
+      entry: OwnerOverride {
+        owner: NodeId(7),
+        epoch: Epoch(5),
+        expire_ms: Some(DeadlineMs(999)),
+        reason: OverrideReason::Failover,
+      },
+    }],
+  };
+  assert_eq!(TopoDelta::decode(&delta.encode()).unwrap(), delta);
+  assert_eq!(TopoDelta::from_wire(delta.to_wire()).unwrap(), delta);
+
+  // Direct Vec<WireEndpoint> encoding without outer WireEndpointVec wrapper.
+  let direct_ep_bytes = icode::encode(&to_wire_endpoint_li(&ep(7, 9100)));
+  assert_eq!(encode_endpoint_set(&ep(7, 9100)), direct_ep_bytes);
+
+  // Future schema appends trailing fields to Wire* structs: current Wire* must still decode it.
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct WireShardOverrideVNext {
+    shard: u64,
+    entry: WireOverride,
+    ver: u64,
+    tag: u32,
+  }
+
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct WireTopoSnapshotVNext {
+    ver: u64,
+    tombstone_gc_ver: u64,
+    ring: Option<NodeRingSnapshot>,
+    member_li: Vec<WireSnapshotMember>,
+    shard_override_li: Vec<WireShardOverrideVNext>,
+    shard_tombstone_li: Vec<WireShardTombstone>,
+    prefix_override_li: Vec<WirePrefixOverride>,
+    prefix_tombstone_li: Vec<WirePrefixTombstone>,
+    shard_max_epoch_li: Vec<WireShardMaxEpoch>,
+    schema_note: String,
+  }
+
+  let future_snap = WireTopoSnapshotVNext {
+    ver: wire_snap.ver,
+    tombstone_gc_ver: wire_snap.tombstone_gc_ver,
+    ring: wire_snap.ring.clone(),
+    member_li: wire_snap.member_li.clone(),
+    shard_override_li: vec![WireShardOverrideVNext {
+      shard: 3,
+      entry: WireOverride {
+        owner: 7,
+        epoch: 5,
+        expire_ms: None,
+        reason: 0,
+      },
+      ver: 2,
+      tag: 42,
+    }],
+    shard_tombstone_li: vec![WireShardTombstone {
+      shard: 4,
+      epoch: 1,
+      ver: 2,
+    }],
+    prefix_override_li: Vec::new(),
+    prefix_tombstone_li: Vec::new(),
+    shard_max_epoch_li: vec![WireShardMaxEpoch { shard: 3, epoch: 5 }],
+    schema_note: String::from("future-field"),
+  };
+  let cur_from_future: WireTopoSnapshot = icode::decode(&icode::encode(&future_snap)).unwrap();
+  assert_eq!(cur_from_future.ver, wire_snap.ver);
+  assert_eq!(
+    cur_from_future.shard_override_li,
+    vec![WireShardOverride {
+      shard: 3,
+      entry: WireOverride {
+        owner: 7,
+        epoch: 5,
+        expire_ms: None,
+        reason: 0,
+      },
+      ver: 2,
+    }]
+  );
+  assert_eq!(cur_from_future.shard_tombstone_li.len(), 1);
+  assert_eq!(cur_from_future.shard_max_epoch_li.len(), 1);
+
+  // Older minimal payload (truncated prefix fields): current #[icode(default)] structs fill missing fields.
+  #[derive(Encode, Decode)]
+  struct WireMemberVPrev {
+    id: u64,
+    incarnation: u64,
+    locality: WireLocality,
+    endpoint_li: Vec<WireEndpoint>,
+  }
+
+  #[derive(Encode, Decode)]
+  struct WireTopoDeltaVPrev {
+    ver: u64,
+  }
+
+  let old_delta_raw = icode::encode(&WireTopoDeltaVPrev { ver: 9 });
+  let cur_delta: WireTopoDelta = icode::decode(&old_delta_raw).unwrap();
+  assert_eq!(cur_delta.ver, 9);
+  assert!(cur_delta.op_li.is_empty());
+
+  let old_member_raw = icode::encode(&WireMemberVPrev {
+    id: 12,
+    incarnation: 4,
+    locality: to_wire_locality(anydb_spi_type::Locality::default()),
+    endpoint_li: to_wire_endpoint_li(&ep(12, 9200)),
+  });
+  let cur_member: WireMember = icode::decode(&old_member_raw).unwrap();
+  assert_eq!(cur_member.id, 12);
+  assert_eq!(cur_member.incarnation, 4);
+  assert_eq!(cur_member.state, 0);
+  assert_eq!(cur_member.roles, 0);
+  assert_eq!(cur_member.endpoint_li.len(), 1);
+
+  let _ = WireTopoOp::default();
+}

@@ -15,9 +15,7 @@ use anydb_spi_worker::{
   ObjOnlyIf, ObjPutOpt, WorkerErr, WorkerMethod, WorkerReq,
 };
 use anydb_store::KvRelEngine;
-use anydb_worker_host::{
-  ERROR_KEY_PREFIX, EgressPolicy, HioFetchHost, KvErrorSink, ObjHostAdapter,
-};
+use anydb_worker_host::{EgressPolicy, HioFetchHost, KvErrorSink, ObjHostAdapter};
 use hio::tcp;
 use hio_buf::WriteRentExt;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
@@ -174,11 +172,7 @@ async fn obj_db_and_error_sink_adapters() {
     .await
     .unwrap();
   let raw_err_rows = kv
-    .scan(
-      &KeyRange::forward(ERROR_KEY_PREFIX.as_bytes(), b"sys/erz", 10),
-      None,
-      None,
-    )
+    .scan(&KeyRange::forward(b"sys/err/", b"sys/erz", 10), None, None)
     .await
     .unwrap();
   assert!(
@@ -214,6 +208,47 @@ async fn obj_db_and_error_sink_adapters() {
   assert_eq!(row.occurred_ms, 1234);
   assert!(row.message.contains("TIMEOUT"));
   assert!(row.message.contains("attempt=3"));
+
+  // Unmapped error labels converge deterministically to ERR_CODE_UNKNOWN (1999) without hashing.
+  for (eid, label) in [
+    (100_u64, "CUSTOM_UNMAPPED_A"),
+    (101_u64, "CUSTOM_UNMAPPED_B"),
+  ] {
+    assert!(
+      sink
+        .record_error(ErrorRecord {
+          event_id: eid,
+          tenant_id: t7,
+          target_path: Box::from("/ops/cert/unknown"),
+          err_code: Box::from(label),
+          err_msg: Box::from("unmapped"),
+          ts: HlcTs::new(2000 + eid, 0),
+          attempt: 1,
+        })
+        .await
+        .is_ok()
+    );
+    let rtxn = rel
+      .begin(
+        t7,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::TRIGGER_ERROR,
+      )
+      .await
+      .unwrap();
+    let unknown_row = TriggerErrorRecord::get(
+      &rtxn,
+      &TriggerErrorRecordKey {
+        tenant_id: t7.get(),
+        error_id: eid,
+      },
+    )
+    .await
+    .unwrap();
+    rtxn.rollback().await.unwrap();
+    assert!(matches!(unknown_row, Some(ref r) if r.code == 1999));
+  }
 }
 
 #[hio::test]

@@ -307,6 +307,7 @@ impl DynamicZoneSpi for CountingDynamic {
     SynthOutcome {
       records: Vec::new(),
       has_other_types: owner_norm == self.nodata_owner,
+      err: None,
     }
   }
 }

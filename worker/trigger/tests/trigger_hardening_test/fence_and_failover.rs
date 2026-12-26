@@ -134,7 +134,7 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
   let mut scratch = RowScratch::new();
   let entry = decode_static_row_with::<OutboxEntry>(&rows[0].val, &mut scratch).unwrap();
   let env = entry.decode_envelope().unwrap();
-  assert_eq!(env.origin_tenant_id, 7);
+  assert_eq!(entry.tenant_id, 7);
   assert_eq!(env.runner_tenant_id, 7);
   assert_eq!(env.target_module, "ops/cert/dispatch");
   assert_eq!(env.target_sub_path, "/");

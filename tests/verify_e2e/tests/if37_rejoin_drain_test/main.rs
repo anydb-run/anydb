@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig as PgAnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig as PgAnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_spi_kv::{KvErr, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use anydb_verify_e2e::{TestResult, message, mock_runtime};
@@ -175,7 +175,9 @@ async fn setup_sql_cluster() -> Result<
   let (org, db, role) = n1
     .seed("if37_t", "if37_db", "if37_u", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+  let auth = try_auth_lookup(org.clone(), db.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let n2 = Rc::new(clone_engine(&n1, &cfg)?);
   n2.ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
     .await?;

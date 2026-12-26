@@ -171,7 +171,8 @@ pub(super) async fn drive_sql_worker(
         } else {
           (None, None)
         };
-        let worker_core_id = u32::try_from(local).unwrap_or(0);
+        let worker_core_id = u32::try_from(local)
+          .map_err(|_| Error::Server(String::from("worker core index overflows u32")))?;
         let auth = auth_of(&engine);
         spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
 
@@ -228,6 +229,8 @@ pub(super) async fn drive_sql_worker(
             cfg: cfg.clone(),
             #[cfg(any(feature = "role-compact", feature = "role-s3"))]
             roles: flags.roles,
+            #[cfg(any(feature = "role-compact", feature = "role-s3"))]
+            worker_core_idx: idx,
             expected_pg_stat_cnt,
             boot_gate: boot_gate.clone(),
             stop: stop.clone(),
@@ -328,25 +331,11 @@ pub(super) async fn drive_sql_worker(
           })
         })
         .await;
-        let result = match (worker_res, handoff.extra_watch_rx) {
-          (Err(err), Some(watch_rx)) => {
-            stop.trigger();
-            let _ = watch_rx.recv().await;
-            Err(err)
-          }
-          (Err(err), None) => Err(err),
-          (Ok(()), Some(watch_rx)) => watch_rx.recv().await.unwrap_or_else(|_| {
-            Err(Error::Server(String::from(
-              "backend listener watcher dropped",
-            )))
-          }),
-          (Ok(()), None) => Ok(()),
-        };
         stop_engine.stop_all_subscription();
         if local == 0 {
           boot.drain_under_grace(Vec::new()).await;
         }
-        finalize_core_outcome(&boot, result, &core_stop_tx_li)
+        finalize_core_outcome(&boot, worker_res, &core_stop_tx_li)
       })
       .await
     }

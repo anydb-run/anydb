@@ -1,6 +1,8 @@
-use super::*;
-use super::exists::{ExistsKey, ExistsRowMap};
-use super::exists_int::{ExistsIntKey, ExistsIntTable};
+use super::{
+  exists::{ExistsKey, ExistsRowMap},
+  exists_int::{ExistsIntKey, ExistsIntTable},
+  *,
+};
 
 /// Outer-row key extractor used by hash-decorrelated correlated subqueries.
 #[derive(Clone)]
@@ -9,22 +11,6 @@ pub enum OuterKeyExpr {
   Col(usize),
   /// General expression evaluated while `outer` holds the enclosing row.
   Expr(ScalarExpr),
-}
-
-/// Layout of a pre-aggregated inner stream feeding a `HashExists` table.
-///
-/// Each input row is already grouped by inner correlation key:
-/// - `Dedupe` mode (`min_col` / `max_col` are `None`): correlation keys only.
-/// - `MinMax` mode (`min_col` / `max_col` are `Some`): correlation keys plus
-///   `MIN(inner_col)` and `MAX(inner_col)` for exact `<>` 3VL probing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExistsPartialAgg {
-  /// Output column indices holding the inner correlation keys.
-  pub key_col_li: Vec<usize>,
-  /// Output column index holding `MIN(inner_col)` in `MinMax` mode.
-  pub min_col: Option<usize>,
-  /// Output column index holding `MAX(inner_col)` in `MinMax` mode.
-  pub max_col: Option<usize>,
 }
 
 /// Single-pass hash set state for a decorrelated `EXISTS` subquery.
@@ -43,8 +29,6 @@ pub struct DecorrelatedExists<B: KvStore> {
   pub residual: Option<Predicate>,
   /// Deduplicated compact inner rows keyed by encoded correlation key.
   pub row_map: Option<ExistsRowMap>,
-  /// Pre-aggregated inner stream layout when `PartialAgg` was pushed into the inner scan.
-  pub partial_agg: Option<ExistsPartialAgg>,
   /// Outer-driven primary-key prefix probe when the inner scan is a base table
   /// whose correlation keys cover a leading primary-key prefix.
   pub(crate) prefix_probe: Option<Box<PkExistsProbe<B>>>,
@@ -103,8 +87,6 @@ pub struct DecorrelatedScalarAgg<B: KvStore> {
   /// Whether probing only compares direct outer key columns and never reads
   /// the enclosing-row stack, so it can run without async key evaluation.
   pub fast_probe: bool,
-  /// Region-side partial aggregate layout returned by the inner scan leaf.
-  pub partial_layout: Option<PartialAggLayout>,
 }
 
 /// Group summary for ordered `ANY` / `ALL` comparisons (`<`, `<=`, `>`, `>=`).

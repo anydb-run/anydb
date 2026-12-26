@@ -12,10 +12,10 @@ mod effect;
 mod error;
 mod eval;
 mod func;
+mod hint;
 mod ir;
 #[cfg(feature = "mariadb")]
 mod mariadb;
-mod pushdown;
 mod scratch;
 mod text;
 
@@ -31,10 +31,6 @@ pub use eval::{
   row_cmp_step,
 };
 pub use func::{FuncId, FuncPurity, FuncSig, RoutineId, SQL_UDF_TAG};
+pub use hint::{ColumnHint, ParamValue};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
-pub use pushdown::{
-  CollationHint, ColumnHint, CompareClass, ParamValue, PushdownGuard, SchemaHint,
-  TiKvPushdownPolicy, class_compatible, comparison_class, date_trunc_ts_unit_micro,
-  extract_ts_unit_spec, is_tikv_pushable, scalar_supported,
-};
 pub use text::datum_to_text;

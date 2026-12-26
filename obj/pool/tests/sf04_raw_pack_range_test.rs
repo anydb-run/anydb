@@ -10,8 +10,7 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PackIndexCache, PoolCfg,
-  PoolCluster,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster,
 };
 use anydb_spi_obj::{
   CodecKind, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
@@ -253,11 +252,7 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
   for d in &drives {
     d.clear();
   }
-  let mut cache = PackIndexCache::new(4 * 1024 * 1024);
-  let needle_17 = cluster
-    .get_ec_packed_needle_cached(&mut cache, &pack_key, 1017)
-    .await
-    .unwrap();
+  let needle_17 = cluster.get_ec_packed_needle(&pack_key, 1017).await.unwrap();
   assert_eq!(needle_17, payloads[17]);
   let total_gets: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
   assert_eq!(

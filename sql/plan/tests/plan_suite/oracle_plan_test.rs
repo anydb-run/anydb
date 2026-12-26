@@ -4,9 +4,8 @@ use anydb_base::{RoleId, SqlType};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, BindContext, BoundValue, CatalogSnapshotView, Error as PlanError, IrBinder,
-  MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext,
-  Slot, StmtKind, TableSnapshot,
-  opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
+  MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanId, PlanIr, PlanNode,
+  RoleContext, Slot, StmtKind, TableSnapshot,
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
@@ -334,7 +333,7 @@ fn merge_update_delete_where_is_one_post_update_side_entry() {
 }
 
 #[test]
-fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
+fn hierarchy_and_sequence_carriers_block_pushdown() {
   let table_li = [table(
     "T",
     8,
@@ -370,13 +369,10 @@ fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
   )));
   for stmt in [hierarchy, sequence] {
     let plan = bind_stmt(&table_li, &stmt);
-    let split = PushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
-      .split(plan.root())
-      .expect("split");
-    assert!(
-      !split.has_pushdown(),
-      "a hierarchy or sequence carrier must keep the plan on the host"
-    );
+    assert!((0..plan.node_li.len()).any(|idx| {
+      let id = PlanId(idx as u32);
+      plan.hierarchy_of(id).is_some() || plan.sequence_of(id).is_some()
+    }));
   }
 }
 
@@ -641,25 +637,6 @@ fn sys_context_folds_to_the_session_user() {
     slot,
     Slot::Literal(BoundValue::Text(value)) if value.as_str() == "ALICE"
   )));
-}
-
-#[test]
-fn oracle_only_functions_stay_out_of_tikv_selection() {
-  let table_li = [table("T", 22, &[("X", SqlType::Text)])];
-  let stmt = IrStmt::Select(Box::new(query(
-    vec![item(col("X"))],
-    vec![table_from("T")],
-    Some(call("CONTAINS", vec![col("X"), text("foo")])),
-  )));
-  let plan = bind_stmt(&table_li, &stmt);
-  let split = PushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())
-    .expect("split");
-  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
-  assert!(
-    split
-      .has_local(|exec| matches!(exec, LocalExec::LocalFilter { pred_li } if !pred_li.is_empty()))
-  );
 }
 
 #[test]

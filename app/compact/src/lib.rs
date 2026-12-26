@@ -11,6 +11,6 @@ pub use config::{
   load_conf_dir, parse_conf_pair, resolve_conf_dir, validate_config,
 };
 pub use worker::{
-  ObjClientHandle, RunExit, SharedObj, WorkerErr, connect_and_probe_obj, discover_scopes,
-  local_bind_for_seed, run_service_loop,
+  FailoverObjClient, ObjClientHandle, RunExit, SharedObj, WorkerErr, connect_and_probe_obj,
+  discover_scopes, local_bind_for_seed, run_service_loop,
 };

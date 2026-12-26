@@ -13,8 +13,10 @@ use std::{
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
-use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp, WalRecord, decode_wal_stream};
-use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, WalWindowMeta, wal_key_str};
+use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp, WalRecord, decode_wal_stream, encode_wal_frame_ref};
+use anydb_kv_lsm::{
+  DurabilityMode, LsmCfg, LsmEngine, SharedWalSegCache, WalWindowMeta, wal_key_str,
+};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
@@ -264,7 +266,25 @@ impl ObjStore for CountingObjStore {
 #[hio::test]
 async fn t06_wal_seg_cache_eviction_and_incremental_meta_listing() {
   let obj = CountingObjStore::new();
-  let (dir, e) = open_lsm("segcache", 4, 1, DurabilityMode::SyncWal, obj.clone()).await;
+  let seg_len = encode_wal_frame_ref(1, &[WalOp::put(b"k:0001".to_vec(), b"v:0001".to_vec())])
+    .unwrap()
+    .len();
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-lsm-t06-segcache-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))
+    .await
+    .unwrap();
+  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+  let mut cfg = LsmCfg::new(4, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.durability = DurabilityMode::SyncWal;
+  cfg.wal_seg_cache = Some(SharedWalSegCache::new(64 * seg_len));
+  let e = LsmEngine::open(cfg, obj.clone(), cache).await.unwrap();
 
   for seq in 1..=68_u64 {
     e.put(

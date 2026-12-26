@@ -35,7 +35,7 @@ pub(super) struct BufferedWrite {
 }
 
 /// Active `!Send` MVCC transaction supporting single-shard fast path and 2PC.
-pub struct LsmKvTxn<O, C: WallClock, D: FsExtDriver> {
+pub struct LsmKvTxn<O: ObjStore, C: WallClock, D: FsExtDriver> {
   store: LsmKvStore<O, C, D>,
   txn_id: u64,
   start_ts: HlcTs,
@@ -44,18 +44,14 @@ pub struct LsmKvTxn<O, C: WallClock, D: FsExtDriver> {
   lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
 }
 
-impl<O, C: WallClock, D: FsExtDriver> Drop for LsmKvTxn<O, C, D> {
+impl<O: ObjStore, C: WallClock, D: FsExtDriver> Drop for LsmKvTxn<O, C, D> {
   fn drop(&mut self) {
-    self
-      .store
-      .shared
-      .lock_mgr
-      .release_txn_shard(ShardId(0), self.txn_id);
+    self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
   }
 }
 
-impl<O, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
+impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
   pub(super) fn new(store: LsmKvStore<O, C, D>, txn_id: u64, start_ts: HlcTs) -> Self {
     Self {
       store,
@@ -103,30 +99,33 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     self.store.verify_fence_li(empty::<usize>(), fence_li)?;
     let buf = mem::take(&mut self.buf);
     if buf.is_empty() {
-      self
-        .store
-        .shared
-        .lock_mgr
-        .release_txn_shard(ShardId(0), self.txn_id);
+      self.store.release_txn_locks(self.txn_id);
       self.lock_ts_map.clear();
       return Ok(CommitRes {
         commit_ts: self.start_ts,
       });
     }
 
-    // Reserve exclusive write locks synchronously in sorted key order BEFORE any async read.
-    let sorted_keys: Vec<Vec<u8>> = buf.keys().cloned().collect();
-    let primary_key = sorted_keys[0].clone();
-    if let Err(err) = self.store.shared.lock_mgr.try_reserve_exclusive_sorted(
+    // Reserve exclusive write locks synchronously in sorted `(shard, key)` order BEFORE any async read.
+    let mut sharded_keys: Vec<(ShardId, Vec<u8>)> = Vec::with_capacity(buf.len());
+    for key in buf.keys() {
+      let shard = match self.store.lock_shard_for(key) {
+        Ok(s) => s,
+        Err(err) => {
+          self.store.release_txn_locks(self.txn_id);
+          self.lock_ts_map.clear();
+          return Err(err);
+        }
+      };
+      sharded_keys.push((shard, key.clone()));
+    }
+    let primary_key = sharded_keys[0].1.clone();
+    if let Err(err) = self.store.shared.lock_mgr.try_reserve_exclusive_sharded(
       self.txn_id,
-      &sorted_keys,
+      &sharded_keys,
       &primary_key,
     ) {
-      self
-        .store
-        .shared
-        .lock_mgr
-        .release_txn_shard(ShardId(0), self.txn_id);
+      self.store.release_txn_locks(self.txn_id);
       self.lock_ts_map.clear();
       return Err(err);
     }
@@ -174,7 +173,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       let res = PrepareReq::single_commit_with_observer(
         shard,
         &self.store.shared.clock,
-        Some(&self.store.shared.key_gates),
+        &self.store.shared.key_gates,
         SingleCommitSpec {
           start_ts: self.start_ts,
           commit_ts,
@@ -191,11 +190,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       if let Some(meter) = meter_opt {
         meter.record_commit(self.txn_id, commit_delta);
       }
-      self
-        .store
-        .shared
-        .lock_mgr
-        .release_txn_shard(ShardId(0), self.txn_id);
+      self.store.release_txn_locks(self.txn_id);
       self.lock_ts_map.clear();
       return Ok(res);
     }
@@ -355,22 +350,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
                 {
                   final_commit_ts = actual;
                 } else {
-                  self
-                    .store
-                    .shared
-                    .lock_mgr
-                    .release_txn_shard(ShardId(0), self.txn_id);
+                  self.store.release_txn_locks(self.txn_id);
                   self.lock_ts_map.clear();
                   return Err(err);
                 }
               }
               Err(_) => {
                 // Primary outcome remains uncertain; avoid tearing secondaries.
-                self
-                  .store
-                  .shared
-                  .lock_mgr
-                  .release_txn_shard(ShardId(0), self.txn_id);
+                self.store.release_txn_locks(self.txn_id);
                 self.lock_ts_map.clear();
                 return Err(err);
               }
@@ -378,11 +365,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           }
           Err(_) => {
             // Primary outcome remains uncertain; avoid tearing secondaries.
-            self
-              .store
-              .shared
-              .lock_mgr
-              .release_txn_shard(ShardId(0), self.txn_id);
+            self.store.release_txn_locks(self.txn_id);
             self.lock_ts_map.clear();
             return Err(err);
           }
@@ -422,11 +405,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     }
     let _sec_res_li = join_concurrent(sec_fut_li).await;
 
-    self
-      .store
-      .shared
-      .lock_mgr
-      .release_txn_shard(ShardId(0), self.txn_id);
+    self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
 
     Ok(CommitRes {
@@ -455,11 +434,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           .await;
       }
       Err(KvErr::Conflict) => {
-        self
-          .store
-          .shared
-          .lock_mgr
-          .release_txn_shard(ShardId(0), self.txn_id);
+        self.store.release_txn_locks(self.txn_id);
         self.lock_ts_map.clear();
       }
       Err(_) if !prepared_li.contains(&primary_shard) => {
@@ -469,11 +444,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           .await;
       }
       Err(_) => {
-        self
-          .store
-          .shared
-          .lock_mgr
-          .release_txn_shard(ShardId(0), self.txn_id);
+        self.store.release_txn_locks(self.txn_id);
         self.lock_ts_map.clear();
       }
     }
@@ -502,11 +473,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     if !abort_fut_li.is_empty() {
       let _ = join_concurrent(abort_fut_li).await;
     }
-    self
-      .store
-      .shared
-      .lock_mgr
-      .release_txn_shard(ShardId(0), self.txn_id);
+    self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
   }
 }
@@ -610,10 +577,13 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
     wait: LockWaitPolicy,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
-    for key in key_li {
+    let mut shard_keys: Vec<(ShardId, &[u8])> = Vec::with_capacity(key_li.len());
+    for &key in key_li {
       self.store.validate_key(key)?;
+      let shard = self.store.lock_shard_for(key)?;
+      shard_keys.push((shard, key));
     }
-    if key_li.is_empty() {
+    if shard_keys.is_empty() {
       return Ok(());
     }
     let Some(primary) = key_li
@@ -635,7 +605,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
       .store
       .shared
       .lock_mgr
-      .lock_batch_sorted(&req, key_li)
+      .lock_batch_sharded(&req, &shard_keys)
       .await?;
     if mode == LockMode::Exclusive {
       let lock_ts = self.store.shared.clock.last();
@@ -647,13 +617,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
-    self
-      .store
-      .shared
-      .lock_mgr
-      .unlock_keys(ShardId(0), self.txn_id, key_li);
-    for key in key_li {
-      self.lock_ts_map.remove(*key);
+    for &key in key_li {
+      let shard = self.store.lock_shard_for(key)?;
+      self
+        .store
+        .shared
+        .lock_mgr
+        .unlock_keys(shard, self.txn_id, &[key]);
+      self.lock_ts_map.remove(key);
     }
     Ok(())
   }
@@ -667,11 +638,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   async fn rollback(mut self) -> KvResult<()> {
-    self
-      .store
-      .shared
-      .lock_mgr
-      .release_txn_shard(ShardId(0), self.txn_id);
+    self.store.release_txn_locks(self.txn_id);
     self.lock_ts_map.clear();
     Ok(())
   }

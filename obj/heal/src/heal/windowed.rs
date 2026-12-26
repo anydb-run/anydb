@@ -13,9 +13,9 @@ use super::{
   BitrotHealer, HealDeduplicator, HealStats, WindowHealCfg, WindowHealReq, join_bounded_window,
   merge_bad, obj_err,
   state::{
-    StagedPart, clear_resume_state, delete_key_pairs, delete_staged_parts, list_drive_stage,
-    load_resume_state, partition_staged_parts, persist_resume_state, put_isolated_stage_chunk,
-    stage_key,
+    ResumeWrite, StagedPart, clear_resume_state, delete_key_pairs, delete_staged_parts,
+    list_drive_stage, load_resume_state, partition_staged_parts, persist_resume_state,
+    put_isolated_stage_chunk, stage_key,
   },
 };
 use crate::{
@@ -175,7 +175,9 @@ impl BitrotHealer {
     }
 
     let mut bad_snapshot = bad_set.borrow().clone();
-    let persisted_off = load_resume_state(drive_li, &state_keys, &mut bad_snapshot).await?;
+    let (persisted_off, resume_seq) =
+      load_resume_state(drive_li, &state_keys, &mut bad_snapshot).await?;
+    let next_seq = resume_seq.saturating_add(1);
     merge_bad(&mut bad_set.borrow_mut(), &bad_snapshot);
     let mut off = req.resume_shard_off.max(persisted_off).min(total_shard_len);
     if bad_set.borrow().iter().filter(|&&b| !b).count() < data_cnt {
@@ -246,7 +248,17 @@ impl BitrotHealer {
     let min_unit = unit.min(total_shard_len);
     if total_shard_len > 0 && window_cfg.max_byte_per_pass < min_unit {
       req.resume_shard_off = off;
-      let _ = persist_resume_state(drive_li, generation, &key_li[0], off, &observed_bad).await;
+      let _ = persist_resume_state(
+        drive_li,
+        ResumeWrite {
+          generation,
+          key0: &key_li[0],
+          seq: next_seq,
+          scan_off: off,
+          bad_mask: &observed_bad,
+        },
+      )
+      .await;
       return Err(HealErr::BudgetExceeded {
         limit: window_cfg.max_byte_per_pass,
         actual: min_unit,
@@ -276,7 +288,17 @@ impl BitrotHealer {
         if let Err(err) = res {
           req.resume_shard_off = off;
           let cur_bad = bad_set.borrow().clone();
-          let _ = persist_resume_state(drive_li, generation, &key_li[0], off, &cur_bad).await;
+          let _ = persist_resume_state(
+            drive_li,
+            ResumeWrite {
+              generation,
+              key0: &key_li[0],
+              seq: next_seq,
+              scan_off: off,
+              bad_mask: &cur_bad,
+            },
+          )
+          .await;
           return Err(err);
         }
         let del_res = delete_staged_parts(drive_li, staged_parts).await;
@@ -306,16 +328,21 @@ impl BitrotHealer {
             Err(err) => {
               req.resume_shard_off = off;
               let cur_bad = bad_set.borrow().clone();
-              let _ = persist_resume_state(drive_li, generation, &key_li[0], off, &cur_bad).await;
+              let _ = persist_resume_state(
+                drive_li,
+                ResumeWrite {
+                  generation,
+                  key0: &key_li[0],
+                  seq: next_seq,
+                  scan_off: off,
+                  bad_mask: &cur_bad,
+                },
+              )
+              .await;
               return Err(err);
             }
           };
-          let key = stage_key(
-            req.generation,
-            target_idx,
-            &req.shard_key_li[target_idx],
-            cur_off,
-          )?;
+          let key = stage_key(req.generation, target_idx, &req.shard_key_li[0], cur_off)?;
           let cur_bad = bad_set.borrow().clone();
           match put_isolated_stage_chunk(
             req.drive_li,
@@ -330,7 +357,17 @@ impl BitrotHealer {
             Ok(used_spare) => preferred_spare = Some(used_spare),
             Err(err) => {
               req.resume_shard_off = off;
-              let _ = persist_resume_state(drive_li, generation, &key_li[0], off, &cur_bad).await;
+              let _ = persist_resume_state(
+                drive_li,
+                ResumeWrite {
+                  generation,
+                  key0: &key_li[0],
+                  seq: next_seq,
+                  scan_off: off,
+                  bad_mask: &cur_bad,
+                },
+              )
+              .await;
               return Err(err);
             }
           }
@@ -347,9 +384,18 @@ impl BitrotHealer {
     let remaining_bad = bad_set.borrow().clone();
     if remaining_bad.iter().any(|&b| b) {
       stats.paused_for_budget = true;
-      let persist_err = persist_resume_state(drive_li, generation, &key_li[0], off, &remaining_bad)
-        .await
-        .err();
+      let persist_err = persist_resume_state(
+        drive_li,
+        ResumeWrite {
+          generation,
+          key0: &key_li[0],
+          seq: next_seq,
+          scan_off: off,
+          bad_mask: &remaining_bad,
+        },
+      )
+      .await
+      .err();
       if let Some(err) = stage_cleanup_err.or(persist_err) {
         return Err(err);
       }

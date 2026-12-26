@@ -83,11 +83,12 @@ pub struct RegionCfg {
 impl RegionCfg {
   /// Builds a configuration with Foyer-aligned defaults checked on [`super::RegionCache::open`].
   pub fn new(root: impl Into<PathBuf>, region_cnt: usize, region_byte: u64) -> Self {
+    let default_write_buf = DEFAULT_WRITE_BUF_BYTE.min(region_byte.saturating_sub(4096) as usize);
     Self {
       root: root.into(),
       region_cnt,
       region_byte,
-      write_buf_byte: DEFAULT_WRITE_BUF_BYTE,
+      write_buf_byte: default_write_buf,
       recover_window_byte: DEFAULT_RECOVER_WINDOW_BYTE,
       direct: true,
       fixed_buf_slots: DEFAULT_FIXED_SLOTS,

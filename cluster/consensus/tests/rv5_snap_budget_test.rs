@@ -646,6 +646,7 @@ fn rl4_04_fetch_snap_stream_budget_wait_timeout_resets_pull_and_allows_smaller_p
           priority: 1,
           key: quepaxa_io::ValueKey {
             origin: NodeId(2),
+            incarnation: 0,
             seq: 1,
           },
           payload: b"seed".to_vec(),

@@ -12,7 +12,7 @@ use anydb_spi_type::{DeadlineMs, ShardId};
 use super::{PessLockMgr, deadlock::can_acquire_now};
 use crate::store::check_deadline;
 
-type UndoEntry = (Vec<u8>, Option<LockMode>);
+type UndoEntry = (ShardId, Vec<u8>, Option<LockMode>);
 
 pub(super) fn wake_all(waker_li: Vec<Waker>) {
   for waker in waker_li {
@@ -42,7 +42,17 @@ impl PessBatchGuard {
 
   /// Records a granted key lock and its prior mode for reverse rollback on early drop.
   pub fn push(&mut self, key: Vec<u8>, prev_mode: Option<LockMode>) {
-    self.undo_li.push((key, prev_mode));
+    self.undo_li.push((self.shard, key, prev_mode));
+  }
+
+  /// Records a granted key lock on an explicit `shard` for cross-shard batch rollback.
+  pub(in crate::store) fn push_on(
+    &mut self,
+    shard: ShardId,
+    key: Vec<u8>,
+    prev_mode: Option<LockMode>,
+  ) {
+    self.undo_li.push((shard, key, prev_mode));
   }
 
   /// Disarms rollback so all recorded key locks remain held.
@@ -59,8 +69,8 @@ impl Drop for PessBatchGuard {
     let wakers = {
       let mut inner = self.mgr.inner.borrow_mut();
       let mut out = Vec::new();
-      for (key, prev_mode) in self.undo_li.drain(..).rev() {
-        out.extend(inner.revert_change(self.shard, self.txn_id, &key, prev_mode));
+      for (shard, key, prev_mode) in self.undo_li.drain(..).rev() {
+        out.extend(inner.revert_change(shard, self.txn_id, &key, prev_mode));
       }
       out
     };

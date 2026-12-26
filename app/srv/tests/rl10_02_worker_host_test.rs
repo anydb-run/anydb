@@ -16,16 +16,28 @@ use anydb_spi_worker::{
   OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost,
   WorkerQuota,
 };
-use anydb_srv::worker_host::ServerWorkerHost;
+use anydb_srv::worker_host::{
+  S3_EVENT_PAYLOAD_MAGIC, S3_EVENT_PAYLOAD_VERSION, S3EventKind, S3EventPayload, ServerWorkerHost,
+};
 use anydb_tenant::{RuleArgs, TenantPlane};
 use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
-use serde::Deserialize;
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-struct PutEventJson {
-  bucket: String,
-  key: String,
-  size: usize,
+#[derive(Debug, PartialEq, Eq, icode::Encode, icode::Decode)]
+struct LegacyS3EventV1 {
+  kind: u8,
+  size: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, icode::Encode, icode::Decode)]
+struct ExtendedS3EventV1 {
+  kind: u8,
+  size: Option<u64>,
+  #[icode(default)]
+  etag: Option<String>,
+  #[icode(default)]
+  content_type: Option<String>,
+  #[icode(default)]
+  extra_flag: bool,
 }
 
 fn runtime() -> hio::Runtime {
@@ -56,7 +68,7 @@ fn bundle_with(
 }
 
 #[test]
-fn rl10_02_sql_lexing_identity_readonly_and_s3_json() {
+fn rl10_02_sql_lexing_identity_readonly_and_s3_icode() {
   runtime().block_on(async {
     let kv = MemKvStore::new();
     let admin = TenantPlane::new(kv.clone()).expect("admin");
@@ -208,7 +220,7 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_json() {
     ));
     let _ = ro_tx.rollback().await;
 
-    // S3 put event JSON serialization with quotes, backslashes, and newlines in key.
+    // S3 put event compact icode serialization with quotes, backslashes, newlines, and NUL/UTF-8 in key.
     let s1 = AuthSession {
       tenant_id: t1,
       principal_id: PrincipalId::new(1).expect("p"),
@@ -233,7 +245,7 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_json() {
       .expect("register s3 rule");
     engine.tenant_plane().sync_gate_cdc().await.expect("sync");
 
-    let weird_key = "a\"b\\c\nd";
+    let weird_key = "a\"b\\c\nd\0\u{1f680}";
     host
       .obj_binding("ASSETS")
       .expect("assets")
@@ -244,17 +256,139 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_json() {
     outbox.notify_tenant_committed(t1);
     let item_li = outbox.poll_ready(u64::MAX, 8).await.expect("poll outbox");
     assert_eq!(item_li.len(), 1);
-    let decoded: PutEventJson =
-      sonic_rs::from_slice(&item_li[0].event.payload).expect("valid JSON event payload");
     assert_eq!(
-      decoded,
-      PutEventJson {
-        bucket: String::from("ASSETS"),
-        key: weird_key.to_owned(),
-        size: 5,
-      }
+      item_li[0].event.source_path.as_ref(),
+      format!("s3/ASSETS/{weird_key}")
+    );
+    assert_eq!(item_li[0].event.event_kind.as_ref(), "put");
+    let decoded = S3EventPayload::decode(&item_li[0].event.payload)
+      .expect("valid compact icode event payload");
+    assert_eq!(decoded, S3EventPayload::put(5));
+    assert_eq!(decoded.event_kind(), Ok(S3EventKind::Put));
+    assert!(
+      item_li[0].event.payload.len() < 20,
+      "compact icode payload should stay under 20 bytes, got {}",
+      item_li[0].event.payload.len()
     );
   });
+}
+
+#[test]
+fn rl10_02_s3_event_payload_icode_compat_rejection_and_size_budget() {
+  let put_payload = S3EventPayload::put(1024);
+  let put_raw = put_payload.encode().expect("encode put");
+  assert_eq!(&put_raw[..3], &S3_EVENT_PAYLOAD_MAGIC);
+  assert_eq!(put_raw[3], S3_EVENT_PAYLOAD_VERSION);
+  assert_eq!(
+    S3EventPayload::decode(&put_raw).expect("decode put"),
+    put_payload
+  );
+
+  let del_payload = S3EventPayload::delete();
+  let del_raw = del_payload.encode().expect("encode delete");
+  assert_eq!(&del_raw[..3], &S3_EVENT_PAYLOAD_MAGIC);
+  assert_eq!(del_raw[3], S3_EVENT_PAYLOAD_VERSION);
+  assert_eq!(
+    S3EventPayload::decode(&del_raw).expect("decode delete"),
+    del_payload
+  );
+  assert_eq!(del_payload.event_kind(), Ok(S3EventKind::Delete));
+
+  // Payload size comparison against legacy JSON `{"bucket":"ASSETS","key":"path/to/object.bin","size":1024}`.
+  let json_sample_len = r#"{"bucket":"ASSETS","key":"path/to/object.bin","size":1024}"#.len();
+  assert!(
+    put_raw.len() <= 20 && put_raw.len() * 2 < json_sample_len,
+    "put_raw len {} vs json {}",
+    put_raw.len(),
+    json_sample_len
+  );
+  assert!(del_raw.len() <= 12, "del_raw len {}", del_raw.len());
+
+  // Forward compat: 2-field legacy V1 decodes into S3EventPayload with #[icode(default)] None fields.
+  let legacy_body = icode::encode(&LegacyS3EventV1 {
+    kind: S3EventKind::Put.code(),
+    size: Some(99),
+  });
+  let mut legacy_framed = Vec::with_capacity(4 + legacy_body.len());
+  legacy_framed.extend_from_slice(&S3_EVENT_PAYLOAD_MAGIC);
+  legacy_framed.push(S3_EVENT_PAYLOAD_VERSION);
+  legacy_framed.extend_from_slice(&legacy_body);
+  assert_eq!(
+    S3EventPayload::decode(&legacy_framed).expect("forward compat"),
+    S3EventPayload::put(99)
+  );
+
+  // Backward compat: S3EventPayload bytes decode into 2-field LegacyS3EventV1, and extended V1 decodes into S3EventPayload.
+  let legacy_decoded: LegacyS3EventV1 =
+    icode::decode(&put_raw[4..]).expect("decode into legacy mirror");
+  assert_eq!(
+    legacy_decoded,
+    LegacyS3EventV1 {
+      kind: S3EventKind::Put.code(),
+      size: Some(1024),
+    }
+  );
+  let extended_body = icode::encode(&ExtendedS3EventV1 {
+    kind: S3EventKind::Put.code(),
+    size: Some(2048),
+    etag: Some(String::from("\"abc\"")),
+    content_type: Some(String::from("application/octet-stream")),
+    extra_flag: true,
+  });
+  let mut extended_framed = Vec::with_capacity(4 + extended_body.len());
+  extended_framed.extend_from_slice(&S3_EVENT_PAYLOAD_MAGIC);
+  extended_framed.push(S3_EVENT_PAYLOAD_VERSION);
+  extended_framed.extend_from_slice(&extended_body);
+  assert_eq!(
+    S3EventPayload::decode(&extended_framed).expect("backward compat"),
+    S3EventPayload {
+      kind: S3EventKind::Put.code(),
+      size: Some(2048),
+      etag: Some(String::from("\"abc\"")),
+      content_type: Some(String::from("application/octet-stream")),
+    }
+  );
+
+  // Reject wrong magic, unsupported version, truncated header, unknown kind, and truncated body.
+  let mut bad_magic = put_raw.clone();
+  bad_magic[0] = b'X';
+  assert!(matches!(
+    S3EventPayload::decode(&bad_magic),
+    Err(WorkerErr::Obj(_))
+  ));
+
+  let mut bad_version = put_raw.clone();
+  bad_version[3] = S3_EVENT_PAYLOAD_VERSION + 1;
+  assert!(matches!(
+    S3EventPayload::decode(&bad_version),
+    Err(WorkerErr::Obj(_))
+  ));
+
+  assert!(matches!(
+    S3EventPayload::decode(&S3_EVENT_PAYLOAD_MAGIC),
+    Err(WorkerErr::Obj(_))
+  ));
+  assert!(matches!(
+    S3EventPayload::decode(&put_raw[..put_raw.len() - 2]),
+    Err(WorkerErr::Obj(_))
+  ));
+
+  let invalid_kind = S3EventPayload {
+    kind: 99,
+    size: None,
+    etag: None,
+    content_type: None,
+  };
+  assert!(matches!(invalid_kind.encode(), Err(WorkerErr::Obj(_))));
+  let invalid_body = icode::encode(&invalid_kind);
+  let mut invalid_framed = Vec::with_capacity(4 + invalid_body.len());
+  invalid_framed.extend_from_slice(&S3_EVENT_PAYLOAD_MAGIC);
+  invalid_framed.push(S3_EVENT_PAYLOAD_VERSION);
+  invalid_framed.extend_from_slice(&invalid_body);
+  assert!(matches!(
+    S3EventPayload::decode(&invalid_framed),
+    Err(WorkerErr::Obj(_))
+  ));
 }
 
 #[cfg(feature = "mail_send")]

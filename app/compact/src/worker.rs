@@ -1,11 +1,16 @@
-//! Asynchronous `hio` compaction worker loop, `ObjStore` RPC client, and drain lifecycle.
+//! Asynchronous `hio` compaction worker loop, multi-seed failover `ObjStore` RPC client, and drain lifecycle.
 
-use core::{hash::BuildHasher, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  hash::BuildHasher,
+  time::Duration,
+};
 use std::{
-  io,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   process,
   rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_kv_compact_worker::{
@@ -14,13 +19,13 @@ use anydb_kv_compact_worker::{
 use anydb_obj_server::PeerObjClient;
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::{
   PlatDriver, current_net_core,
-  fs::create_dir_all,
   signal::{ControlEvent, open_control},
+  sync::Mutex,
   time::timeout,
 };
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainMode};
@@ -45,14 +50,6 @@ pub enum RunExit {
 /// Runtime errors returned during startup or service execution.
 #[derive(Debug, Error)]
 pub enum WorkerErr {
-  /// Local work directory creation failed.
-  #[error("failed to prepare work_dir {path}: {source}")]
-  WorkDir {
-    /// Target work directory path.
-    path: String,
-    /// Underlying filesystem error.
-    source: io::Error,
-  },
   /// No configured cluster seed accepted QUIC RPC connection or answered `ObjStore` probe.
   #[error("object store unreachable across all configured seeds: {0}")]
   ObjUnreachable(Box<str>),
@@ -107,23 +104,389 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
   }
 }
 
-/// Connected QUIC object-storage client plus live endpoint guard.
-pub struct ObjClientHandle {
-  _ep: PlainEndpoint<PlatDriver>,
-  _conn: PlainConn<PlatDriver>,
-  client: SharedObj<PeerObjClient<PlatDriver>>,
+struct ActiveSeedConn {
+  gen_id: u64,
+  seed_idx: usize,
   seed: SocketAddr,
+  _conn: PlainConn<PlatDriver>,
+  rpc: RpcClient<PlatDriver>,
+  client: Rc<PeerObjClient<PlatDriver>>,
+}
+
+type EndpointCache = Vec<(SocketAddr, Rc<PlainEndpoint<PlatDriver>>)>;
+
+struct FailoverInner {
+  node_id: Box<str>,
+  peer_listen: SocketAddr,
+  seed_li: Box<[SocketAddr]>,
+  probe_dur: Duration,
+  rpc_timeout: Duration,
+  idem_salt: u64,
+  next_idem: Cell<u64>,
+  reconnect_lock: Mutex<()>,
+  ep_cache: RefCell<EndpointCache>,
+  active: RefCell<Option<ActiveSeedConn>>,
+  last_seed_idx: Cell<usize>,
+  next_gen: Cell<u64>,
+}
+
+/// Failover-capable `ObjStore` client that rotates across configured seeds on disconnect or RPC timeout.
+pub struct FailoverObjClient {
+  inner: FailoverInner,
+}
+
+impl ObjStore for FailoverObjClient {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    let idem_key = self.inner.alloc_idem_key();
+    self
+      .inner
+      .run_op(|client| {
+        let cond = cond.clone();
+        async move { client.put_with_idem(key, data, cond, idem_key).await }
+      })
+      .await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self
+      .inner
+      .run_op(|client| async move { client.get(key).await })
+      .await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self
+      .inner
+      .run_op(|client| async move { client.range_read(key, range).await })
+      .await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self
+      .inner
+      .run_op(|client| async move { client.head(key).await })
+      .await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self
+      .inner
+      .run_op(|client| async move { client.delete(key).await })
+      .await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self
+      .inner
+      .run_op(|client| async move { client.delete_if_version(key, expected_version).await })
+      .await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self
+      .inner
+      .run_op(|client| async move { client.list_page(req).await })
+      .await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self
+      .inner
+      .run_op(|client| async move { client.fence_epoch(scope, epoch).await })
+      .await
+  }
+}
+
+/// Connected QUIC object-storage handle backed by a multi-seed failover client.
+pub struct ObjClientHandle {
+  client: SharedObj<FailoverObjClient>,
 }
 
 impl ObjClientHandle {
-  /// Clones the lightweight `ObjStore` handle sharing the underlying QUIC RPC connection.
-  pub fn store(&self) -> SharedObj<PeerObjClient<PlatDriver>> {
+  /// Clones the lightweight `ObjStore` handle sharing the failover-capable QUIC RPC pool.
+  pub fn store(&self) -> SharedObj<FailoverObjClient> {
     self.client.clone()
   }
 
-  /// Returns the cluster seed address that answered the startup readiness probe.
-  pub const fn connected_seed(&self) -> SocketAddr {
-    self.seed
+  /// Returns the currently active cluster seed address (or the most recently connected seed).
+  pub fn connected_seed(&self) -> SocketAddr {
+    self.client.0.inner.connected_seed()
+  }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+  x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  x ^ (x >> 31)
+}
+
+fn is_failover_err(rpc: &RpcClient<PlatDriver>, err: &ObjErr) -> bool {
+  if rpc.is_closed() || rpc.is_peer_draining() {
+    return true;
+  }
+  matches!(
+    err,
+    ObjErr::Backend(msg)
+      if msg.starts_with("rpc timeout")
+        || msg.starts_with("rpc peer draining")
+        || msg.starts_with("rpc closed")
+        || msg.starts_with("rpc transport error")
+        || msg.starts_with("rpc overloaded")
+  )
+}
+
+impl FailoverInner {
+  fn new(cfg: &CompactCfg) -> Result<Self, WorkerErr> {
+    if cfg.seed_li.is_empty() {
+      return Err(WorkerErr::ObjUnreachable(Box::from("no seeds configured")));
+    }
+    let probe_dur = Duration::from_millis(cfg.lease_timeout_ms.clamp(1_000, 3_000));
+    let rpc_timeout = Duration::from_millis(cfg.lease_timeout_ms.max(2_000));
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0_u64, |dur| {
+        u64::try_from(dur.as_nanos()).unwrap_or_else(|_| dur.as_secs().wrapping_mul(1_000_000_007))
+      });
+    let salt_hash = IBuildHasher::default().hash_one((&cfg.node_id, process::id(), nanos));
+    Ok(Self {
+      node_id: Box::from(cfg.node_id.as_str()),
+      peer_listen: cfg.peer_listen,
+      seed_li: cfg.seed_li.clone().into_boxed_slice(),
+      probe_dur,
+      rpc_timeout,
+      idem_salt: splitmix64(salt_hash).max(1),
+      next_idem: Cell::new(0),
+      reconnect_lock: Mutex::new(()),
+      ep_cache: RefCell::new(Vec::new()),
+      active: RefCell::new(None),
+      last_seed_idx: Cell::new(0),
+      next_gen: Cell::new(0),
+    })
+  }
+
+  fn alloc_idem_key(&self) -> u64 {
+    let seq = self.next_idem.get();
+    self.next_idem.set(seq.wrapping_add(1));
+    splitmix64(self.idem_salt ^ seq).max(1)
+  }
+
+  fn connected_seed(&self) -> SocketAddr {
+    if let Some(conn) = self.active.borrow().as_ref() {
+      return conn.seed;
+    }
+    self.seed_li[self.last_seed_idx.get() % self.seed_li.len()]
+  }
+
+  fn get_or_bind_ep(&self, bind_addr: SocketAddr) -> Result<Rc<PlainEndpoint<PlatDriver>>, String> {
+    {
+      let cache = self.ep_cache.borrow();
+      if let Some((_, ep)) = cache.iter().find(|(addr, _)| *addr == bind_addr) {
+        return Ok(Rc::clone(ep));
+      }
+    }
+    let ep_idx = self.ep_cache.borrow().len();
+    let tag = client_route_tag(&self.node_id, ep_idx);
+    let plain_cfg = PlainCfg::new(DcidRoute::new(0, tag))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(100_000);
+    let ep = PlainEndpoint::bind(current_net_core(), bind_addr, plain_cfg)
+      .map_err(|err| format!("bind {bind_addr} failed: {err}"))?;
+    let ep = Rc::new(ep);
+    self.ep_cache.borrow_mut().push((bind_addr, Rc::clone(&ep)));
+    Ok(ep)
+  }
+
+  async fn probe_seed(&self, seed_idx: usize) -> Result<ActiveSeedConn, String> {
+    let seed = self.seed_li[seed_idx];
+    let bind_addr = local_bind_for_seed(self.peer_listen, seed);
+    let ep = self.get_or_bind_ep(bind_addr)?;
+    let conn = match timeout(self.probe_dur, ep.connect(seed)).await {
+      Ok(Ok(conn)) => conn,
+      Ok(Err(err)) => return Err(format!("connect {seed} failed: {err}")),
+      Err(_) => {
+        return Err(format!(
+          "connect {seed} timed out after {:?}",
+          self.probe_dur
+        ));
+      }
+    };
+    let rpc = RpcClient::new(conn.clone());
+    let client = Rc::new(PeerObjClient::remote(rpc.clone(), self.rpc_timeout));
+    match timeout(
+      self.probe_dur,
+      client.list_page(&ListPageReq::prefix(PROBE_PREFIX, 1)),
+    )
+    .await
+    {
+      Ok(Ok(_)) => {
+        let gen_id = self.next_gen.get().wrapping_add(1).max(1);
+        self.next_gen.set(gen_id);
+        Ok(ActiveSeedConn {
+          gen_id,
+          seed_idx,
+          seed,
+          _conn: conn,
+          rpc,
+          client,
+        })
+      }
+      Ok(Err(err)) => Err(format!("probe list_page on {seed} failed: {err}")),
+      Err(_) => Err(format!(
+        "probe list_page on {seed} timed out after {:?}",
+        self.probe_dur
+      )),
+    }
+  }
+
+  async fn connect_rotation(
+    &self,
+    start_idx: usize,
+    prev_seed: Option<SocketAddr>,
+  ) -> Result<
+    (
+      u64,
+      usize,
+      RpcClient<PlatDriver>,
+      Rc<PeerObjClient<PlatDriver>>,
+    ),
+    String,
+  > {
+    let len = self.seed_li.len();
+    let mut last_err = String::from("no seeds configured");
+    for offset in 0..len {
+      let idx = (start_idx + offset) % len;
+      match self.probe_seed(idx).await {
+        Ok(conn) => {
+          if let Some(prev) = prev_seed {
+            if prev == conn.seed {
+              info!("reconnected object store client to seed {}", conn.seed);
+            } else {
+              warn!("object store failed over from seed {prev} to {}", conn.seed);
+            }
+          }
+          let out = (
+            conn.gen_id,
+            conn.seed_idx,
+            conn.rpc.clone(),
+            Rc::clone(&conn.client),
+          );
+          self.last_seed_idx.set(idx);
+          *self.active.borrow_mut() = Some(conn);
+          return Ok(out);
+        }
+        Err(err) => {
+          last_err = err;
+        }
+      }
+    }
+    Err(last_err)
+  }
+
+  async fn active_or_reconnect(
+    &self,
+  ) -> ObjResult<(
+    u64,
+    usize,
+    RpcClient<PlatDriver>,
+    Rc<PeerObjClient<PlatDriver>>,
+  )> {
+    let dead_state = {
+      let active = self.active.borrow();
+      if let Some(conn) = active.as_ref() {
+        if !conn.rpc.is_closed() && !conn.rpc.is_peer_draining() {
+          return Ok((
+            conn.gen_id,
+            conn.seed_idx,
+            conn.rpc.clone(),
+            Rc::clone(&conn.client),
+          ));
+        }
+        (Some(conn.gen_id), Some(conn.seed_idx))
+      } else {
+        (None, None)
+      }
+    };
+    self.failover_from(dead_state.0, dead_state.1).await
+  }
+
+  async fn failover_from(
+    &self,
+    failed_gen: Option<u64>,
+    failed_seed_idx: Option<usize>,
+  ) -> ObjResult<(
+    u64,
+    usize,
+    RpcClient<PlatDriver>,
+    Rc<PeerObjClient<PlatDriver>>,
+  )> {
+    let _guard = self.reconnect_lock.lock().await;
+    {
+      let active = self.active.borrow();
+      if let Some(conn) = active.as_ref()
+        && !conn.rpc.is_closed()
+        && !conn.rpc.is_peer_draining()
+        && failed_gen.is_none_or(|g| conn.gen_id != g)
+      {
+        return Ok((
+          conn.gen_id,
+          conn.seed_idx,
+          conn.rpc.clone(),
+          Rc::clone(&conn.client),
+        ));
+      }
+    }
+    {
+      let mut active = self.active.borrow_mut();
+      if active.as_ref().is_some_and(|conn| {
+        failed_gen.is_none_or(|g| conn.gen_id == g)
+          || conn.rpc.is_closed()
+          || conn.rpc.is_peer_draining()
+      }) {
+        *active = None;
+      }
+    }
+
+    let len = self.seed_li.len();
+    let prev_idx = failed_seed_idx.unwrap_or_else(|| self.last_seed_idx.get() % len);
+    let prev_seed = self.seed_li[prev_idx];
+    let start_idx = if len > 1 { (prev_idx + 1) % len } else { 0 };
+    self
+      .connect_rotation(start_idx, Some(prev_seed))
+      .await
+      .map_err(|err| {
+        ObjErr::Backend(
+          format!("object store failover failed across {len} seed(s): {err}").into_boxed_str(),
+        )
+      })
+  }
+
+  async fn run_op<'a, T, F, Fut>(&'a self, mut op: F) -> ObjResult<T>
+  where
+    F: FnMut(Rc<PeerObjClient<PlatDriver>>) -> Fut,
+    Fut: Future<Output = ObjResult<T>> + 'a,
+  {
+    let max_attempts = self.seed_li.len().max(1) + 1;
+    let mut next_target = self.active_or_reconnect().await?;
+    for attempt in 0..max_attempts {
+      let (gen_id, seed_idx, rpc, client) = next_target;
+      match op(client).await {
+        Ok(val) => return Ok(val),
+        Err(err) if attempt + 1 < max_attempts && is_failover_err(&rpc, &err) => {
+          warn!(
+            "object store RPC failed on seed {} (attempt {}/{}): {err}",
+            self.seed_li[seed_idx],
+            attempt + 1,
+            max_attempts
+          );
+          next_target = self.failover_from(Some(gen_id), Some(seed_idx)).await?;
+        }
+        Err(err) => return Err(err),
+      }
+    }
+    Err(ObjErr::Backend(Box::from(
+      "object store failover attempts exhausted",
+    )))
   }
 }
 
@@ -146,71 +509,13 @@ pub fn local_bind_for_seed(peer_listen: SocketAddr, seed: SocketAddr) -> SocketA
 
 /// Connects to the first reachable `ObjRpcServer` in `cfg.seed_li` and verifies readiness with a real RPC probe.
 pub async fn connect_and_probe_obj(cfg: &CompactCfg) -> Result<ObjClientHandle, WorkerErr> {
-  let net = current_net_core();
-  let probe_dur = Duration::from_millis(cfg.lease_timeout_ms.clamp(1_000, 3_000));
-  let rpc_timeout = Duration::from_millis(cfg.lease_timeout_ms.max(2_000));
-  let mut last_err = String::from("no seeds configured");
-  let mut ep_cache: Vec<(SocketAddr, PlainEndpoint<PlatDriver>)> = Vec::new();
-
-  for seed in &cfg.seed_li {
-    let bind_addr = local_bind_for_seed(cfg.peer_listen, *seed);
-    let ep_pos = if let Some(pos) = ep_cache.iter().position(|(addr, _)| *addr == bind_addr) {
-      pos
-    } else {
-      let tag = client_route_tag(&cfg.node_id, ep_cache.len());
-      let plain_cfg = PlainCfg::new(DcidRoute::new(0, tag))
-        .with_mode(PlainMode::Crc32c)
-        .with_max_streams_bidi(100_000);
-      let ep = match PlainEndpoint::bind(net.clone(), bind_addr, plain_cfg) {
-        Ok(ep) => ep,
-        Err(err) => {
-          last_err = format!("bind {bind_addr} failed: {err}");
-          continue;
-        }
-      };
-      ep_cache.push((bind_addr, ep));
-      ep_cache.len() - 1
-    };
-    let conn = match timeout(probe_dur, ep_cache[ep_pos].1.connect(*seed)).await {
-      Ok(Ok(conn)) => conn,
-      Ok(Err(err)) => {
-        last_err = format!("connect {seed} failed: {err}");
-        continue;
-      }
-      Err(_) => {
-        last_err = format!("connect {seed} timed out after {probe_dur:?}");
-        continue;
-      }
-    };
-    let client = SharedObj(Rc::new(PeerObjClient::remote(
-      RpcClient::new(conn.clone()),
-      rpc_timeout,
-    )));
-    match timeout(
-      probe_dur,
-      client.list_page(&ListPageReq::prefix(PROBE_PREFIX, 1)),
-    )
-    .await
-    {
-      Ok(Ok(_)) => {
-        let (_, ep) = ep_cache.swap_remove(ep_pos);
-        return Ok(ObjClientHandle {
-          _ep: ep,
-          _conn: conn,
-          client,
-          seed: *seed,
-        });
-      }
-      Ok(Err(err)) => {
-        last_err = format!("probe list_page on {seed} failed: {err}");
-      }
-      Err(_) => {
-        last_err = format!("probe list_page on {seed} timed out after {probe_dur:?}");
-      }
-    }
+  let inner = FailoverInner::new(cfg)?;
+  if let Err(err) = inner.connect_rotation(0, None).await {
+    return Err(WorkerErr::ObjUnreachable(err.into_boxed_str()));
   }
-
-  Err(WorkerErr::ObjUnreachable(last_err.into_boxed_str()))
+  Ok(ObjClientHandle {
+    client: SharedObj(Rc::new(FailoverObjClient { inner })),
+  })
 }
 
 /// Discovers active compaction scopes from `compactions/<scope>/<ver>.acmp` keys.
@@ -220,7 +525,7 @@ pub async fn discover_scopes<O: ObjStore>(obj: &O) -> CompactResult<Vec<String>>
 
 /// Runs the async compaction worker loop on the active `hio` runtime until shutdown or reload.
 ///
-/// Signals `on_ready` ONLY after `work_dir` creation and OS signal registration succeed.
+/// Signals `on_ready` ONLY after OS signal registration succeeds.
 pub async fn run_service_loop<O, F>(
   obj: O,
   cfg: &CompactCfg,
@@ -230,13 +535,6 @@ where
   O: ObjStore + Clone + 'static,
   F: FnOnce(),
 {
-  create_dir_all(&cfg.work_dir)
-    .await
-    .map_err(|err| WorkerErr::WorkDir {
-      path: cfg.work_dir.display().to_string(),
-      source: io::Error::other(err),
-    })?;
-
   let mut ctrl = open_control()?;
   let stop_fut = async move {
     let exit_kind = match ctrl.recv().await {

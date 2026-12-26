@@ -3,7 +3,7 @@
 use core::ops::{BitAnd, BitOr, Not};
 
 use anydb_fts::{doc_set::DocSet, key::CHUNK_DOC_CNT};
-use anydb_fts_core::{TsConfig, TsError, TsQuery, TsVector, ts_rank};
+use fts_kernel::{TsConfig, TsError, TsQuery, TsVector, ts_rank};
 
 #[test]
 fn english_tokenizer_keeps_position_gaps_over_stopwords() {

@@ -22,8 +22,8 @@ use crate::{
   catalog::StatsCatalogSpi,
   ir::{JoinNode, PlanId, PlanIr, PlanNode, PlanRef},
   opt::{
+    expr_util::conjunct_li,
     join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, reorder},
-    splitter::conjunct_li,
   },
 };
 

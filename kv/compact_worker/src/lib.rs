@@ -1,11 +1,14 @@
 //! Stateless remote compaction execution, `anydb_kv_format` SST streaming merge, and safe GC.
 
 mod gc;
+mod gc_tracker;
+mod manifest_gc;
 mod runner;
 mod runner_exec;
 mod sst;
 mod tier;
 mod usage_acc;
+mod wal_gc;
 mod worker;
 
 /// Single-core `!Send` wakeup signal re-exported from [`hio_sync::Notify`].
@@ -15,6 +18,7 @@ pub use gc::{
   GcReport, LiveSstSnapshot, SafeGc, ScopeGcTracker, SweepBatchReport,
   load_live_sst_snapshot_from_obj, sweep_discovered_scopes,
 };
+pub use manifest_gc::{ManifestGcTracker, sweep_manifest_edits};
 pub use runner::{
   GcLoopCfg, LoopCfg, ScopeBatch, ScopeDiscovery, WorkerLoopEvent, discover_scope_li,
   release_worker_scope_li, run_worker_and_gc_loop, run_worker_loop, run_worker_loop_with,
@@ -29,4 +33,5 @@ pub use usage_acc::{
   SpaceEntryKind, SpaceKey, SpaceKeyClassifier, SpaceUsageDelta, decode_ord_space_key,
   encode_ord_space_key,
 };
+pub use wal_gc::sweep_wal_segments;
 pub use worker::{CompactionWorker, WorkerCfg, WorkerOutcome};

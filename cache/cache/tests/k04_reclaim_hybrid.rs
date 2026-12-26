@@ -5,6 +5,10 @@
 mod common;
 #[path = "k04_reclaim_hybrid/drain_tests.rs"]
 mod drain_tests;
+#[path = "common/gate.rs"]
+mod gate;
+#[path = "k04_reclaim_hybrid/gated.rs"]
+mod gated;
 #[path = "k04_reclaim_hybrid/harness.rs"]
 mod harness;
 #[path = "k04_reclaim_hybrid/rl6_tests.rs"]
@@ -16,7 +20,8 @@ use core::task::{Context, Waker};
 use std::{path::Path, rc::Rc};
 
 use common::mk_key;
-use harness::{FixedMockDriver, GatedLoader, IoGate};
+use gated::GatedLoader;
+use harness::{FixedMockDriver, IoGate};
 use hio_cache::{
   CacheHint, HybridCache, HybridCfg, RecoverMode, RegionCache, RegionCfg, TinyLfuAdmit, WritePolicy,
 };
@@ -163,7 +168,6 @@ fn tinylfu_scan_interception_and_bounded_memory() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(512).with_write_policy(WritePolicy::WriteThrough),
       disk,
-      loader,
       admit.clone(),
     );
 
@@ -171,14 +175,14 @@ fn tinylfu_scan_interception_and_bounded_memory() {
     for _ in 0..4 {
       for i in 0_u64..16 {
         let k = mk_key(1, i * 128, 128);
-        let _ = cache.fetch_block_rc(b"hot", k).await.expect("hot");
+        let _ = loader.fetch_block_rc(&cache, b"hot", k).await.expect("hot");
       }
     }
     // One-hit sequential scan of 1,000 cold keys.
     for i in 1000_u64..2000 {
       let k = mk_key(2, i * 128, 128);
-      let _ = cache
-        .fetch_block_rc_with(b"scan", k, CacheHint::Normal)
+      let _ = loader
+        .fetch_block_rc_with(&cache, b"scan", k, CacheHint::Normal)
         .await
         .expect("scan");
     }

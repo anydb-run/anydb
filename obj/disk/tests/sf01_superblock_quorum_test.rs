@@ -303,3 +303,59 @@ fn cross_cluster_raw_disk_mount_is_rejected() {
     );
   });
 }
+
+#[test]
+fn superblock_quorum_writes_4k_sector_on_4k_aligned_volume() {
+  let dir = CleanDir(temp_root("quorum-4k"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let seg_bytes = 64 * 1024_u64;
+    let mem = MemVolStore::new(SUPERBLOCK_GUARD_SIZE as u64 + 4 * seg_bytes, 4096).unwrap();
+    let vol = FaultVol::new(mem.clone());
+    let cluster_a = [0xCC_u8; 16];
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+
+    let store = DiskObjStore::open_with_cluster_vol(cfg.clone(), vol.clone(), seg_bytes, cluster_a)
+      .await
+      .unwrap();
+    let key = ObjKey::parse("sf01/4k-key").unwrap();
+    store
+      .put(&key, b"payload-4k", PutCond::if_absent())
+      .await
+      .unwrap();
+
+    vol.reset_io();
+    let _ = store.seal_active_segment().await.unwrap();
+    let sb_reads = vol
+      .read_offsets
+      .borrow()
+      .iter()
+      .filter(|off| **off < SUPERBLOCK_GUARD_SIZE as u64)
+      .count();
+    assert_eq!(sb_reads, 0);
+
+    let sb_writes: Vec<(u64, usize)> = vol
+      .write_spans
+      .borrow()
+      .iter()
+      .copied()
+      .filter(|(off, _)| SUPERBLOCK_SLOT_OFFSETS.contains(off))
+      .collect();
+    assert_eq!(sb_writes.len(), 4);
+    for (off, len) in sb_writes {
+      assert_eq!(len, 4096);
+      assert_eq!(off % 4096, 0);
+    }
+    drop(store);
+
+    let reopened = DiskObjStore::open_with_cluster_vol(cfg, vol, seg_bytes, cluster_a)
+      .await
+      .unwrap();
+    assert_eq!(reopened.get(&key).await.unwrap().data, b"payload-4k");
+  });
+}

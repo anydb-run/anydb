@@ -20,10 +20,17 @@ const STATS_VERSION: u16 = 2;
 const KNOWN_STRIPE_FLAGS: u8 = 0;
 const CHUNK_FLAG_HIGH_ENTROPY: u8 = 1 << 2;
 const CHUNK_FLAG_MASK: u8 = 0x07;
+const OBJ_FLAG_MASK: u8 = 0x1F;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
 const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
+pub(crate) const OBJ_LIST_PREFIX: &str = "sys/pool/list/";
+const OBJ_LIST_SEP: char = '\x01';
+pub(crate) const OBJ_LIST_CURSOR_SEP: char = '\x02';
+const LIST_SUMMARY_VERSION: u8 = 1;
+const LIST_SUMMARY_RAW_LEN: usize = 39;
+const LIST_SUMMARY_B64_LEN: usize = 52;
 
 const COMPACT_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const COMPACT_B64: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
@@ -72,6 +79,111 @@ pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
   ))?)
 }
 
+/// Compact fixed-width logical object summary decoded directly from a `sys/pool/list/` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObjListSummary {
+  pub(crate) orig_len: u64,
+  pub(crate) etag: u64,
+  pub(crate) checksum: Checksum,
+  pub(crate) epoch: Epoch,
+  pub(crate) version: u64,
+  pub(crate) codec: CodecKind,
+  pub(crate) high_entropy_hint: bool,
+  pub(crate) stream_class: StreamClass,
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+  match b {
+    b'-' => Some(0),
+    b'0'..=b'9' => Some(u32::from(b - b'0') + 1),
+    b'A'..=b'Z' => Some(u32::from(b - b'A') + 11),
+    b'_' => Some(37),
+    b'a'..=b'z' => Some(u32::from(b - b'a') + 38),
+    _ => None,
+  }
+}
+
+pub(crate) fn obj_list_key(key: &ObjKey, loc: &ObjLocator) -> PoolResult<ObjKey> {
+  let flags = (loc.codec.tag() & 0x03)
+    | ((loc.stream_class.tag() & 0x03) << 2)
+    | (u8::from(loc.high_entropy_hint) << 4);
+  let mut raw = [0_u8; LIST_SUMMARY_RAW_LEN];
+  raw[0] = LIST_SUMMARY_VERSION;
+  raw[1] = flags;
+  raw[2] = loc.checksum.alg.tag();
+  raw[3..7].copy_from_slice(&loc.checksum.value.to_le_bytes());
+  raw[7..15].copy_from_slice(&loc.orig_len.to_le_bytes());
+  raw[15..23].copy_from_slice(&loc.etag.to_le_bytes());
+  raw[23..31].copy_from_slice(&loc.epoch.0.to_le_bytes());
+  raw[31..39].copy_from_slice(&loc.version.to_le_bytes());
+
+  let mut key_str =
+    String::with_capacity(OBJ_LIST_PREFIX.len() + key.as_str().len() + 1 + LIST_SUMMARY_B64_LEN);
+  key_str.push_str(OBJ_LIST_PREFIX);
+  key_str.push_str(key.as_str());
+  key_str.push(OBJ_LIST_SEP);
+  for chunk in raw.as_chunks::<3>().0 {
+    let v = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+    key_str.push(char::from(COMPACT_B64[((v >> 18) & 63) as usize]));
+    key_str.push(char::from(COMPACT_B64[((v >> 12) & 63) as usize]));
+    key_str.push(char::from(COMPACT_B64[((v >> 6) & 63) as usize]));
+    key_str.push(char::from(COMPACT_B64[(v & 63) as usize]));
+  }
+  Ok(ObjKey::parse(&key_str)?)
+}
+
+fn decode_list_summary(encoded: &str) -> Option<ObjListSummary> {
+  let bytes = encoded.as_bytes();
+  if bytes.len() != LIST_SUMMARY_B64_LEN {
+    return None;
+  }
+  let mut raw = [0_u8; LIST_SUMMARY_RAW_LEN];
+  for (chunk_idx, src) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    let v = (b64_val(src[0])? << 18)
+      | (b64_val(src[1])? << 12)
+      | (b64_val(src[2])? << 6)
+      | b64_val(src[3])?;
+    let dst = chunk_idx * 3;
+    raw[dst] = (v >> 16) as u8;
+    raw[dst + 1] = (v >> 8) as u8;
+    raw[dst + 2] = v as u8;
+  }
+  if raw[0] != LIST_SUMMARY_VERSION || (raw[1] & !OBJ_FLAG_MASK) != 0 {
+    return None;
+  }
+  let alg = ChecksumAlg::from_tag(raw[2]).ok()?;
+  let codec = CodecKind::from_tag(raw[1] & 0x03)?;
+  let stream_class = StreamClass::from_tag((raw[1] >> 2) & 0x03)?;
+  let high_entropy_hint = (raw[1] & 0x10) != 0;
+  let checksum_val = u32::from_le_bytes([raw[3], raw[4], raw[5], raw[6]]);
+  let orig_len = u64::from_le_bytes(raw[7..15].try_into().ok()?);
+  let etag = u64::from_le_bytes(raw[15..23].try_into().ok()?);
+  let epoch = u64::from_le_bytes(raw[23..31].try_into().ok()?);
+  let version = u64::from_le_bytes(raw[31..39].try_into().ok()?);
+  Some(ObjListSummary {
+    orig_len,
+    etag,
+    checksum: Checksum::new(alg, checksum_val),
+    epoch: Epoch(epoch),
+    version,
+    codec,
+    high_entropy_hint,
+    stream_class,
+  })
+}
+
+pub(crate) fn parse_obj_list_key(raw_key: &str) -> Option<(&str, Option<ObjListSummary>)> {
+  let rest = raw_key.strip_prefix(OBJ_LIST_PREFIX)?;
+  let rb = rest.as_bytes();
+  if rb.len() > LIST_SUMMARY_B64_LEN + 1 && rb[rb.len() - LIST_SUMMARY_B64_LEN - 1] == b'\x01' {
+    let split = rest.len() - LIST_SUMMARY_B64_LEN - 1;
+    return Some((&rest[..split], decode_list_summary(&rest[split + 1..])));
+  }
+  rest
+    .rsplit_once(OBJ_LIST_SEP)
+    .map(|(logical, _)| (logical, None))
+}
+
 pub(crate) fn make_chunk_shard_key(
   pool_id: PoolId,
   set_id: SetId,
@@ -85,6 +197,8 @@ pub(crate) fn make_chunk_shard_key(
   push_compact_u64(&mut raw, u64::from(pool_id.0));
   push_compact_u64(&mut raw, u64::from(set_id.0));
   push_compact_u64(&mut raw, version);
+  // Chunk 0 omits the chunk index with `'o'` (while chunks >= 1 use `'c'` + compact index);
+  // existing tests lock this `'o'`/`'c'` marker layout and `(pool, set, version)` order.
   if chunk_idx == 0 {
     raw.push('o');
   } else {
@@ -98,13 +212,13 @@ pub(crate) fn make_chunk_shard_key(
   Ok(ObjKey::parse(&raw)?)
 }
 
-fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
+pub(crate) fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
   let crc = crc32c(&body);
   body.extend_from_slice(&crc.to_le_bytes());
   body
 }
 
-fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
+pub(crate) fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
   if raw.len() < 10 {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: 10,
@@ -499,6 +613,12 @@ impl PersistedObjEntry {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
         expected: wire.chunks.len() as u32,
         actual: tiers.len() as u32,
+      }));
+    }
+    if (wire.flags & !OBJ_FLAG_MASK) != 0 {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(wire.flags),
       }));
     }
     let kind = EntryKind::from_tag(wire.kind)?;

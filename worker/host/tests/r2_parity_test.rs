@@ -390,3 +390,54 @@ async fn put_honors_content_type_and_custom_meta_round_trip() {
     "failed sidecar write must compensate and delete orphan main object"
   );
 }
+
+#[hio::test]
+async fn df1_54_r2_meta_header_version_and_corrupt_rejection() {
+  let mem = MemObjStore::new();
+  let adapter = ObjHostAdapter::scoped(mem.clone(), "tenant/7", false).ok();
+  assert!(adapter.is_some());
+  let Some(adapter) = adapter else {
+    return;
+  };
+
+  let opt = ObjPutOpt {
+    cond: PutCond::if_absent(),
+    content_type: Some(Box::from("application/json")),
+    custom_meta: vec![(Box::from("author"), Box::from("alice"))],
+  };
+  let put_res = adapter.put("df1_54/hdr.json", b"{}", opt).await;
+  assert!(matches!(put_res, Ok(Some(_))));
+
+  let sidecar_key = ObjKey::parse("~r2meta/tenant/7/df1_54/hdr.json");
+  assert!(sidecar_key.is_ok());
+  let Ok(sidecar_key) = sidecar_key else {
+    return;
+  };
+  let raw_obj = mem.get(&sidecar_key).await;
+  assert!(raw_obj.is_ok());
+  let Ok(raw_obj) = raw_obj else {
+    return;
+  };
+  assert!(raw_obj.data.len() > 4);
+  assert_eq!(&raw_obj.data[..4], b"R2M\x01");
+
+  // Corrupting any magic or version header byte must return WorkerErr::Obj.
+  for byte_idx in 0..4_usize {
+    let mut bad = raw_obj.data.clone();
+    bad[byte_idx] ^= 0x01;
+    let overwrite = mem.put(&sidecar_key, &bad, PutCond::overwrite()).await;
+    assert!(overwrite.is_ok());
+    let res = adapter.r2_meta("df1_54/hdr.json").await;
+    assert!(
+      matches!(res, Err(WorkerErr::Obj(_))),
+      "corrupt header byte {byte_idx} must return WorkerErr::Obj"
+    );
+  }
+
+  // Legacy headless payload without `R2M\x01` prefix must also be rejected cleanly.
+  let headless = raw_obj.data[4..].to_vec();
+  let overwrite = mem.put(&sidecar_key, &headless, PutCond::overwrite()).await;
+  assert!(overwrite.is_ok());
+  let res = adapter.r2_meta("df1_54/hdr.json").await;
+  assert!(matches!(res, Err(WorkerErr::Obj(_))));
+}

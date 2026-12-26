@@ -21,8 +21,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
-pub use intent::{GatePermit, KeyGateMgr, acquire_key_gate_li, join_concurrent};
-pub(crate) use intent::{acquire_key_gate_li_in, acquire_txn_gate};
+pub use intent::{GatePermit, KeyGateMgr, join_concurrent};
 pub use lock_mgr::{
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
   PessWaiterGuard,
@@ -32,7 +31,7 @@ pub use meter::{CommitUsageMeter, KvNamespace, NamespaceUsageDelta};
 pub use scan::scan_shard_mvcc_page;
 pub use txn::{LsmKvTxn, merge_write_cond};
 pub(crate) use util::cold_stack;
-use util::{check_deadline, deadline_to_ns, map_lsm_err};
+use util::{check_deadline, deadline_to_ns};
 
 const BATCH_CONCURRENCY: usize = 32;
 type MvccEntry = (HlcTs, Option<Vec<u8>>);
@@ -45,7 +44,7 @@ use crate::{
     poll_shard_cdc_cached,
   },
   mvcc::{decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix},
-  participant::{IntentReadAction, check_intent_for_read, scan_intents_in_range},
+  participant::{IntentReadAction, check_intent_for_read, map_lsm_err, scan_intents_in_range},
 };
 
 /// Default maximum encoded key length enforced by [`LsmKvStore`].
@@ -239,6 +238,20 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     Ok(idx as usize)
   }
 
+  pub(super) fn lock_shard_for(&self, key: &[u8]) -> KvResult<ShardId> {
+    let idx = self.shard_for(key)?;
+    Ok(ShardId::new(self.shared.shard_li[idx].shard_id()))
+  }
+
+  pub(super) fn release_txn_locks(&self, txn_id: u64) {
+    for eng in &self.shared.shard_li {
+      self
+        .shared
+        .lock_mgr
+        .release_txn_shard(ShardId::new(eng.shard_id()), txn_id);
+    }
+  }
+
   /// Exposes this store's isolated per-core serialization gate manager.
   pub fn key_gates(&self) -> &KeyGateMgr {
     &self.shared.key_gates
@@ -261,12 +274,16 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
   /// Returns the number of queued lock waiters blocked specifically on `key`.
   pub fn waiter_cnt_on(&self, key: &[u8]) -> usize {
-    self.shared.lock_mgr.waiter_cnt_on(ShardId(0), key)
+    let Ok(shard) = self.lock_shard_for(key) else {
+      return 0;
+    };
+    self.shared.lock_mgr.waiter_cnt_on(shard, key)
   }
 
   /// Returns the primary key recorded on an active 2PC or pessimistic lock, if any.
   pub fn lock_primary(&self, key: &[u8]) -> Option<Vec<u8>> {
-    self.shared.lock_mgr.lock_primary(ShardId(0), key)
+    let shard = self.lock_shard_for(key).ok()?;
+    self.shared.lock_mgr.lock_primary(shard, key)
   }
 
   /// Returns how many committed transactions entered cross-shard coordination.
@@ -386,12 +403,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if !end.is_empty() && start == end {
       return Ok(0);
     }
-    if self
-      .shared
-      .lock_mgr
-      .has_lock_in_range(ShardId(0), start, end, None)
-    {
-      return Err(KvErr::KeyLocked);
+    for eng in &self.shared.shard_li {
+      if self
+        .shared
+        .lock_mgr
+        .has_lock_in_range(ShardId::new(eng.shard_id()), start, end, None)
+      {
+        return Err(KvErr::KeyLocked);
+      }
     }
 
     let read_ts = self

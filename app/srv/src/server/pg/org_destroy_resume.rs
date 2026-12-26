@@ -136,6 +136,12 @@ fn duration_backoff(min: Duration, max: Duration) -> BackoffState {
   ExpBackoff::new(base_us, cap_us, 63).state()
 }
 
+/// Draws the next backoff delay clamped into `[min.min(max), max]`.
+fn next_bounded_delay(backoff: &mut BackoffState, min: Duration, max: Duration) -> Duration {
+  let floor = min.min(max);
+  backoff.next_delay().min(max).max(floor)
+}
+
 /// Drives recovery only while this compute node owns the live GC lease.
 async fn gc_recovery_loop<B>(engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
@@ -159,7 +165,11 @@ where
         idle_backoff.reset();
         GC_RECOVERY_IDLE_MIN
       } else {
-        idle_backoff.next_delay().min(GC_RECOVERY_IDLE_MAX)
+        next_bounded_delay(
+          &mut idle_backoff,
+          GC_RECOVERY_IDLE_MIN,
+          GC_RECOVERY_IDLE_MAX,
+        )
       };
       if wait_backoff(stop, delay).await {
         return;
@@ -169,7 +179,11 @@ where
       let delay = if summary.is_some() {
         GC_LEASE_SUMMARY_POLL
       } else {
-        local_backoff.next_delay().min(GC_RECOVERY_IDLE_MAX)
+        next_bounded_delay(
+          &mut local_backoff,
+          GC_RECOVERY_IDLE_MIN,
+          GC_RECOVERY_IDLE_MAX,
+        )
       };
       if wait_backoff(stop, delay).await {
         return;
@@ -352,7 +366,7 @@ pub async fn resume_org_destroy_loop<B>(
       Ok(task_li) => task_li,
       Err(err) => {
         log::warn!("tenant retire resume could not list pending tasks: {err}");
-        let delay = backoff.next_delay().min(backoff_max);
+        let delay = next_bounded_delay(&mut backoff, backoff_min, backoff_max);
         if wait_backoff(stop, delay).await {
           return;
         }
@@ -391,7 +405,7 @@ pub async fn resume_org_destroy_loop<B>(
     } else {
       log::warn!("tenant retire resume left {pending} pending task(s)");
     }
-    let delay = backoff.next_delay().min(backoff_max);
+    let delay = next_bounded_delay(&mut backoff, backoff_min, backoff_max);
     if wait_backoff(stop, delay).await {
       return;
     }

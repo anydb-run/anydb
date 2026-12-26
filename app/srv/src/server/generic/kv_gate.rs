@@ -436,7 +436,7 @@ mod kv_imp {
       handle_li: &mut Vec<ListenerHandle>,
     ) -> Result<()> {
       #[cfg(feature = "role-s3")]
-      if ctx.roles.s3 && ctx.core_idx == 0 {
+      if ctx.roles.s3 {
         handle_li.extend(node::spawn_s3_gateway(
           ctx.cfg,
           ctx.roles,
@@ -549,6 +549,7 @@ mod kv_imp {
       handle_li.push(node::spawn_generic_cron_loop(
         kv_backend,
         boot.node_id,
+        boot.cfg.dir_services.cron.as_ref(),
         boot.stop,
       )?);
     }

@@ -8,15 +8,15 @@ The online DDL and materialized-view refresh layer of anydb.
 
 `DdlJob` is distributed across multiple shards of `SYS_DDL_JOB` via `hash64(org_id)`; `CREATE`, `ALTER`, and `DROP` from different organizations each use their own keys, with no global lock and no hot rows.
 
-`TRUNCATE` and `DROP TABLE` only swap the physical table ID or scope and detach the table description within a single catalog transaction, then write the old row ranges and all index ranges into the GC queue. Range destruction is driven by each Keyspace's `GcCoordinator`: `KvStore::delete_range` is invoked only after the GC safe point has passed `drop_ts`, so the foreground cost is independent of the table size.
+`TRUNCATE` allocates a replacement physical table ID and `DROP TABLE` detaches the table description, both within a single catalog transaction; the retired physical range (rows and all secondary index entries) is written into the GC queue. Range destruction is driven by `GcQueue::drain` and `GcQueue::advance_and_drain` (also exposed through `anydb_runtime::runtime::advance_gc`): `KvStore::delete_range` is invoked only after the GC safe point has passed `drop_ts`, so the foreground cost is independent of the table size.
 
 `CREATE INDEX` advances through four stages: `Absent -> DeleteOnly -> WriteOnly -> WriteReorg -> Public`. From `WriteOnly` onward, new writes maintain the index; during `WriteReorg`, existing rows are backfilled in bounded transactions; only the `Public` state is visible to the optimizer, and the progress of each stage is recorded in `SYS_DDL_JOB`.
 
 `ADD COLUMN DEFAULT <constant>` only updates `ColumnMeta::default_val` and increments `table_version`; the read side fills in the column with the default value without requiring a scan. Volatile defaults such as `random()` and sequences are backfilled in bounded batches instead.
 
-`ALTER TABLE` only rewrites the catalog descriptor and OID mapping; changing the physical table ID or scope is prohibited. To change the physical identity, `TRUNCATE` must be used.
+`ALTER TABLE` only rewrites the catalog descriptor and OID mapping; changing the physical table ID is prohibited. To change the physical identity, `TRUNCATE` must be used.
 
-Mode A tables that share Regions use `StaleRead(target_ts)` with transactional delta write-back, without freezing the Region; only exclusively owned physical tables invoke Region-level flashback, and only when authorized by an administrator and `target_ts >= gc_safe_point`.
+Table flashback (`DdlExecutor::flashback_shared`) fences concurrent DML with an exclusive durable table lock and pins the GC safe point at `target_ts` through a unique GC barrier in both the data and control-plane keyspaces; the barrier is re-read to prove it took effect, and rows plus all secondary indexes are restored in bounded diff transactions. `target_ts` must be in the past and not below the GC safe point.
 
 Materialized views support atomic table-swap full refresh and concurrent refresh based on unique-key outer joins. The concurrent refresh reads snapshots on both sides paged by unique key and commits the minimal delta in bounded transactions, without loading either snapshot into memory in its entirety. CDC incremental maintenance accepts only algebraically maintainable queries and uses the `SYS_IVM_LEASE` single-writer lease to fence multi-node refreshes.
 
@@ -61,7 +61,7 @@ async fn demo(
 
 ### Table Rebuild and Reclamation
 
-- `DdlExecutor::truncate_table`: In Mode B, allocates a new physical table ID; in Mode A, advances the scope. Returns the GC task corresponding to the old ranges.
+- `DdlExecutor::truncate_table`: Allocates a replacement physical table ID, increments `table_version`, and returns the GC task covering the retired physical range.
 - `DdlExecutor::drop_table`: Detaches the table descriptor and OID mapping, and registers all ranges.
 - `DdlExecutor::alter_table`: Increments the table version and atomically rewrites the descriptor and OID mapping; changes to the physical identity are rejected.
 - `DdlExecutor::create_index`: Creates an index online; returns the final descriptor, backfilled row count, `job_id`, and shard. On failure, the job is marked `Failed`, and already-committed stages can be resumed from that point.
@@ -74,9 +74,8 @@ async fn demo(
 
 - `DdlExecutor::add_column`: Constant defaults are written directly to the catalog; volatile defaults return a `BackfillJob`.
 - Index backfilling uses `loser_tree` to merge ordered segments by key and value. Each segment only needs to retain its current candidate item, and identical entries are emitted in segment order.
-- `DdlExecutor::run_backfill`: Splits scan tasks along the local Region cache and rewrites existing rows in batches. Requests carry `not_fill_cache` and `internal_ddl` provenance; on write conflicts the batch is shrunk and retried. The loop cooperatively yields between iterations, and the whole operation is bounded by a `TimeoutBudget`.
-- `DdlExecutor::flashback_shared`: `StaleRead` scan with delta write-back; rows and all secondary indexes are restored in the same transaction without freezing the Region.
-- `DdlExecutor::flashback_isolated`: Validates administrator authorization and the safe point, then invokes `RegionFlashbackHook`.
+- `DdlExecutor::run_backfill`: Rewrites existing rows in batches over the table range. Requests carry `not_fill_cache` and `internal_ddl` provenance; on write conflicts the batch is shrunk and retried. The loop cooperatively yields between iterations, and the whole operation is bounded by a `TimeoutBudget`.
+- `DdlExecutor::flashback_shared`: Fences concurrent DML with an exclusive durable table lock, pins the GC safe point at `target_ts` with a unique GC barrier, and restores rows and all secondary indexes in bounded diff transactions.
 - `load_table`: Reads the latest table descriptor by catalog object key.
 
 ### Materialized Views and Incremental Maintenance

@@ -8,7 +8,6 @@
 //! positions that take part in DML and the exact column projections each write
 //! path decodes are precomputed, so a row loop never re-walks the catalog.
 
-use anydb_index::Error as AnydbIndexError;
 mod read;
 mod write;
 
@@ -16,7 +15,7 @@ use std::borrow::Cow;
 
 use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, IndexState, TableMeta};
-use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
+use anydb_index::{Handle, IndexSpec, compile_expr, index_range};
 use anydb_tuple::RowKeyAad;
 use smallvec::SmallVec;
 
@@ -350,8 +349,8 @@ fn push_unique(out: &mut Vec<ColId>, col_id: ColId) {
 
 /// Compiles the binary `ExprPlan` payloads of one index.
 ///
-/// A payload that is not `EXPR_MAGIC`-prefixed cannot be interpreted, so it is
-/// rejected instead of silently dropping the index from DML maintenance.
+/// Any malformed or non-binary payload is rejected by `compile_expr` instead
+/// of silently dropping the index from DML maintenance.
 fn compile_index_spec(
   meta: &TableMeta,
   index: &IndexMeta,
@@ -360,11 +359,6 @@ fn compile_index_spec(
 ) -> Result<Option<IndexSpec>> {
   if !index.is_btree() {
     return Ok(None);
-  }
-  let magic = EXPR_MAGIC.to_le_bytes();
-  let is_binary = |raw: Option<&[u8]>| raw.is_none_or(|byte_li| byte_li.starts_with(&magic));
-  if !is_binary(index.pred_raw.as_deref()) || !is_binary(index.expr_raw.as_deref()) {
-    return Err(AnydbIndexError::BadExprRaw.into());
   }
   let pred = index
     .pred_raw

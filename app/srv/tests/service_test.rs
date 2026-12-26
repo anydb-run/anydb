@@ -1,7 +1,7 @@
 //! Compile-time DNS and mail service wiring tests.
 #![cfg(any(feature = "dns", feature = "mail_send"))]
 
-use std::{env, fs, path::PathBuf, process};
+use std::{env, error::Error as StdError, fs, path::PathBuf, process};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_type::EngineId;
@@ -11,69 +11,69 @@ use anydb_srv::service::{PreloadedServices, service_engine_hub, validate_startup
 #[cfg(feature = "mail_send")]
 use hio::MockRuntime;
 
-fn temp_dir(tag: &str) -> PathBuf {
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
+
+fn temp_dir(tag: &str) -> TestResult<PathBuf> {
   let dir = env::temp_dir().join(format!("anydb_srv_{tag}_{}", process::id()));
   let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(dir.join("mail")).expect("temp dir");
-  dir
+  fs::create_dir_all(dir.join("mail"))?;
+  Ok(dir)
 }
 
 #[test]
-fn service_config_loads_dns_mail_and_local_send_gate() {
-  let dir = temp_dir("cfg");
-  #[cfg(feature = "dns")]
-  {
+fn service_config_loads_dns_mail_and_local_send_gate() -> TestResult {
+  let dir = temp_dir("cfg")?;
+  let res: TestResult = (|| {
+    #[cfg(feature = "dns")]
+    {
+      fs::write(
+        dir.join("dns.nt"),
+        "listen_addr: [::]:5300\nlisten_port: 5300\nroot_base: base.example\n",
+      )?;
+      fs::write(
+        dir.join("dns-verify.nt"),
+        "max_fail_cnt: 4\ngrace_ms: 120000\n",
+      )?;
+    }
+    #[cfg(feature = "mail_send")]
     fs::write(
-      dir.join("dns.nt"),
-      "listen_addr: [::]:5300\nlisten_port: 5300\nroot_base: base.example\n",
-    )
-    .expect("dns.nt");
+      dir.join("mail.nt"),
+      "hostname: mx1.example.test\nports: 2525\nbucket_resource_id: 7\n",
+    )?;
+    #[cfg(any(feature = "dns", feature = "mail_send"))]
     fs::write(
-      dir.join("dns-verify.nt"),
-      "max_fail_cnt: 4\ngrace_ms: 120000\n",
-    )
-    .expect("dns-verify.nt");
-  }
-  #[cfg(feature = "mail_send")]
-  fs::write(
-    dir.join("mail.nt"),
-    "hostname: mx1.example.test\nports: 2525\nbucket_resource_id: 7\n",
-  )
-  .expect("mail.nt");
-  #[cfg(any(feature = "dns", feature = "mail_send"))]
-  fs::write(
-    dir.join("dkim.nt"),
-    "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
-  )
-  .expect("dkim.nt");
-  let cfg = PreloadedServices::load(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))
-    .expect("load config");
-  assert!(!cfg.is_empty());
-  validate_startup_for(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))
-    .expect("validate_startup_for");
-  #[cfg(feature = "dns")]
-  {
-    let dns = cfg.dns.as_ref().expect("dns preloaded");
-    let verify = cfg.verify.as_ref().expect("verify preloaded");
-    assert_eq!(dns.listen_port, 5300);
-    assert_eq!(dns.listen_addr, "[::]:5300");
-    assert_eq!(verify.max_fail_cnt, 4);
-  }
-  #[cfg(feature = "mail_send")]
-  {
-    let mail = cfg.mail.as_ref().expect("mail preloaded");
-    assert_eq!(mail.hostname, "mx1.example.test");
-    assert_eq!(mail.port_li, vec![2525]);
-  }
-  assert!(!cfg.local_send_enabled);
-  fs::write(dir.join("mail").join("ip.nt"), "prefer_v6: true\n").expect("ip.nt");
-  let reloaded = PreloadedServices::load(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))
-    .expect("reload");
-  #[cfg(feature = "mail_send")]
-  assert!(reloaded.local_send_enabled);
-  #[cfg(not(feature = "mail_send"))]
-  assert!(!reloaded.local_send_enabled);
+      dir.join("dkim.nt"),
+      "v1: 1111111111111111111111111111111111111111111111111111111111111111\n",
+    )?;
+    let cfg = PreloadedServices::load(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))?;
+    assert!(!cfg.is_empty());
+    validate_startup_for(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))?;
+    #[cfg(feature = "dns")]
+    {
+      let dns = cfg.dns.as_ref().ok_or("dns preloaded")?;
+      let verify = cfg.verify.as_ref().ok_or("verify preloaded")?;
+      assert_eq!(dns.listen_port, 5300);
+      assert_eq!(dns.listen_addr, "[::]:5300");
+      assert_eq!(verify.max_fail_cnt, 4);
+    }
+    #[cfg(feature = "mail_send")]
+    {
+      let mail = cfg.mail.as_ref().ok_or("mail preloaded")?;
+      assert_eq!(mail.hostname, "mx1.example.test");
+      assert_eq!(mail.port_li, vec![2525]);
+    }
+    assert!(!cfg.local_send_enabled);
+    fs::write(dir.join("mail").join("ip.nt"), "prefer_v6: true\n")?;
+    let reloaded =
+      PreloadedServices::load(&dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))?;
+    #[cfg(feature = "mail_send")]
+    assert!(reloaded.local_send_enabled);
+    #[cfg(not(feature = "mail_send"))]
+    assert!(!reloaded.local_send_enabled);
+    Ok(())
+  })();
   let _ = fs::remove_dir_all(&dir);
+  res
 }
 
 #[test]
@@ -107,35 +107,31 @@ fn service_engine_hub_registers_enabled_services() {
 
 #[cfg(feature = "mail_send")]
 #[test]
-fn init_root_mail_base_is_idempotent() {
+fn init_root_mail_base_is_idempotent() -> TestResult {
   use anydb_mail_core::MailPlane;
   use anydb_mock_obj::MemObjStore;
   use anydb_srv::service::init_root_mail_base;
 
-  let rt = MockRuntime::new().expect("runtime");
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let store = MemKvStore::new();
     let obj = MemObjStore::new();
-    init_root_mail_base(store.clone(), obj.clone(), "base.example", 1)
-      .await
-      .expect("init base");
-    init_root_mail_base(store.clone(), obj.clone(), "base.example", 2)
-      .await
-      .expect("idempotent base");
-    let mail_plane = MailPlane::new(store, obj).expect("mail plane");
+    init_root_mail_base(store.clone(), obj.clone(), "base.example", 1).await?;
+    init_root_mail_base(store.clone(), obj.clone(), "base.example", 2).await?;
+    let mail_plane = MailPlane::new(store, obj)?;
     let base = mail_plane
       .get_cname_base(TenantId::ROOT, 1)
-      .await
-      .expect("read")
-      .expect("root base");
+      .await?
+      .ok_or("root base")?;
     assert_eq!(base.base_domain_norm, "base.example");
     assert!(base.ns_verified);
-  });
+    Ok(())
+  })
 }
 
 #[cfg(feature = "dns")]
 #[test]
-fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
+fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() -> TestResult {
   use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 
   use anydb_dns_server::DnsServerConfig;
@@ -143,8 +139,8 @@ fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
   use anydb_srv::service::spawn_dns_listeners;
   use hio::rt::run_each_unpinned_with;
 
-  let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe ephemeral port");
-  let port = probe.local_addr().expect("probe addr").port();
+  let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+  let port = probe.local_addr()?.port();
   drop(probe);
 
   let outcome_li = run_each_unpinned_with(
@@ -158,33 +154,39 @@ fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
         ..DnsServerConfig::default()
       };
       let handle_li =
-        spawn_dns_listeners(MemKvStore::new(), &stop, dns_cfg).expect("reuseport dns bind");
+        spawn_dns_listeners(MemKvStore::new(), &stop, dns_cfg).map_err(|err| err.to_string())?;
       stop.trigger();
       for handle in handle_li {
-        handle.await.expect("join").expect("dns listener exit");
+        handle
+          .await
+          .map_err(|err| err.to_string())?
+          .map_err(|err| err.to_string())?;
       }
       Ok::<(), String>(())
     },
-  )
-  .expect("run_each_unpinned_with");
+  )?;
   for outcome in outcome_li {
-    outcome.expect("worker succeeded");
+    outcome?;
   }
+  Ok(())
 }
 
 #[cfg(feature = "mail_send")]
 #[test]
-fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
+fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() -> TestResult {
   use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 
   use anydb_mail_server::MailServerConfig;
   use anydb_mock_obj::MemObjStore;
   use anydb_net::Shutdown;
-  use anydb_srv::service::spawn_mail_listeners_with_gate;
+  use anydb_srv::service::{MAX_ACTIVE_MAIL_SESSIONS, spawn_mail_listeners_with_gate};
   use hio::rt::run_each_unpinned_with;
 
-  let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe ephemeral port");
-  let port = probe.local_addr().expect("probe addr").port();
+  const {
+    assert!(MAX_ACTIVE_MAIL_SESSIONS >= 4096);
+  }
+  let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+  let port = probe.local_addr()?.port();
   drop(probe);
 
   let outcome_li = run_each_unpinned_with(
@@ -206,49 +208,53 @@ fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
         None,
         anydb_mail_core::DkimKeyring::with_key(1, [0x11_u8; 32]),
       )
-      .expect("reuseport smtp bind");
+      .map_err(|err| err.to_string())?;
       assert_eq!(handle_li.len(), 1);
       stop.trigger();
       for handle in handle_li {
-        handle.await.expect("join").expect("smtp listener exit");
+        handle
+          .await
+          .map_err(|err| err.to_string())?
+          .map_err(|err| err.to_string())?;
       }
       Ok::<(), String>(())
     },
-  )
-  .expect("run_each_unpinned_with");
+  )?;
   for outcome in outcome_li {
-    outcome.expect("worker succeeded");
+    outcome?;
   }
+  Ok(())
 }
 
 #[cfg(feature = "dns")]
 #[test]
-fn dns_listener_rejects_unqualified_address_without_implicit_port_fallback() {
+fn dns_listener_rejects_unqualified_address_without_implicit_port_fallback() -> TestResult {
   use anydb_dns_server::DnsServerConfig;
   use anydb_net::Shutdown;
   use anydb_srv::{error::Error as SrvError, service::spawn_dns_listeners};
   use hio::Runtime;
 
-  Runtime::new().expect("rt").block_on(async {
+  Runtime::new()?.block_on(async {
     let stop = Shutdown::new();
     let bad_cfg = DnsServerConfig {
       listen_addr: String::from("127.0.0.1"),
       listen_port: 5300,
       ..DnsServerConfig::default()
     };
-    let err = spawn_dns_listeners(MemKvStore::new(), &stop, bad_cfg)
-      .err()
-      .expect("bare host without port must fail instead of falling back");
+    let Some(err) = spawn_dns_listeners(MemKvStore::new(), &stop, bad_cfg).err() else {
+      return Err("bare host without port must fail instead of falling back".into());
+    };
     assert!(matches!(
       err,
       SrvError::Invalid(ref msg) if msg.contains("invalid dns listen address")
     ));
-  });
+    Ok(())
+  })
 }
 
 #[cfg(feature = "mail_send")]
 #[test]
-fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
+fn inbound_five_recipients_same_tenant_prepares_tenant_once() -> TestResult {
   use core::{cell::RefCell, time::Duration};
   use std::{
     io::{BufRead, BufReader, Write},
@@ -273,14 +279,12 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
     }
   }
 
-  let rt = hio::Runtime::new().expect("rt");
+  let rt = hio::Runtime::new()?;
   rt.block_on(async {
-    let t1 = TenantId::new(1001).expect("t1");
-    let t2 = TenantId::new(1002).expect("t2");
+    let t1 = TenantId::new(1001).ok_or("t1")?;
+    let t2 = TenantId::new(1002).ok_or("t2")?;
     let spy = CountingPrep(RefCell::new(Vec::new()));
-    prepare_inbound_tenants(&spy, [t1, t1, t1, t1, t1])
-      .await
-      .expect("5 same-tenant recipients");
+    prepare_inbound_tenants(&spy, [t1, t1, t1, t1, t1]).await?;
     assert_eq!(
       *spy.0.borrow(),
       vec![t1],
@@ -288,37 +292,30 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
     );
 
     spy.0.borrow_mut().clear();
-    prepare_inbound_tenants(&spy, [t1, t2, t1, t2, t1])
-      .await
-      .expect("mixed-tenant recipients");
+    prepare_inbound_tenants(&spy, [t1, t2, t1, t2, t1]).await?;
     assert_eq!(*spy.0.borrow(), vec![t1, t2]);
 
     // Real single inbound SMTP transaction targeting 5 recipients in one tenant over dual-stack bind.
-    let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe smtp port");
-    let smtp_port = probe.local_addr().expect("probe addr").port();
+    let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let smtp_port = probe.local_addr()?.port();
     drop(probe);
 
     let kv = MemKvStore::new();
     let obj = MemObjStore::new();
-    let tp = TenantPlane::new(kv.clone()).expect("tenant plane");
-    tp.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let tp = TenantPlane::new(kv.clone())?;
+    tp.bootstrap_root(EngineMask::ALL).await?;
     let tenant = tp
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "multi-rcpt", None)
-      .await
-      .expect("create tenant");
-    let tid = TenantId::new(tenant.tenant_id).expect("tid");
-    let mp = MailPlane::new(kv.clone(), obj.clone()).expect("mail plane");
+      .await?;
+    let tid = TenantId::new(tenant.tenant_id).ok_or("tid")?;
+    let mp = MailPlane::new(kv.clone(), obj.clone())?;
     let pool = mp
       .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
-      .await
-      .expect("create ip pool");
+      .await?;
     let (dom, _) = mp
       .create_domain(tid, "multi.example", 1, pool.pool_id, 1)
-      .await
-      .expect("create domain");
-    mp.verify_domain(tid, dom.domain_id, 2)
-      .await
-      .expect("verify domain");
+      .await?;
+    mp.verify_domain(tid, dom.domain_id, 2).await?;
     for user in ["u1", "u2", "u3", "u4", "u5"] {
       mp.create_account(&CreateAccountReq {
         tenant_id: tid,
@@ -329,8 +326,7 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
         storage_quota_byte: 1024 * 1024,
         now_ms: 3,
       })
-      .await
-      .expect("create account");
+      .await?;
     }
 
     let stop = Shutdown::new();
@@ -346,10 +342,9 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
       &stop,
       mail_cfg,
       anydb_mail_core::DkimKeyring::with_key(1, [0x22_u8; 32]),
-    )
-    .expect("spawn smtp");
+    )?;
 
-    let send_res = hio::spawn_blocking(move || -> Result<(), String> {
+    hio::spawn_blocking(move || -> Result<(), String> {
       let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
       let mut stream = None;
       for _ in 0..50 {
@@ -405,27 +400,26 @@ fn inbound_five_recipients_same_tenant_prepares_tenant_once() {
       let _ = w.write_all(b"QUIT\r\n");
       Ok(())
     })
-    .await
-    .expect("join blocking smtp client");
-    send_res.expect("5-recipient SMTP delivery succeeded");
+    .await??;
 
     stop.trigger();
     for h in handles {
-      h.await.expect("join").expect("smtp stop ok");
+      h.await??;
     }
-  });
+    Ok(())
+  })
 }
 
 #[cfg(feature = "mail_send")]
 #[test]
-fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
+fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() -> TestResult {
   use anydb_mail_core::DkimKeyring;
   use anydb_mail_server::MailServerConfig;
   use anydb_mock_obj::MemObjStore;
   use anydb_net::Shutdown;
   use anydb_srv::{error::Error as SrvError, service::spawn_mail_listeners_with_gate};
 
-  hio::Runtime::new().expect("rt").block_on(async {
+  hio::Runtime::new()?.block_on(async {
     let stop = Shutdown::new();
     let keyring = DkimKeyring::with_key(1, [0x33_u8; 32]);
     for port in [465_u16, 587_u16] {
@@ -437,7 +431,7 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
         bucket_resource_id: Some(1),
         ..MailServerConfig::default()
       };
-      let err = spawn_mail_listeners_with_gate(
+      let Some(err) = spawn_mail_listeners_with_gate(
         MemKvStore::new(),
         MemObjStore::new(),
         &stop,
@@ -445,8 +439,9 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
         None,
         keyring.clone(),
       )
-      .err()
-      .expect("submission port without TLS cert/key must fail before binding");
+      .err() else {
+        return Err("submission port without TLS cert/key must fail before binding".into());
+      };
       assert!(matches!(
         err,
         SrvError::Invalid(ref msg)
@@ -462,7 +457,7 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
       bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
-    let err = spawn_mail_listeners_with_gate(
+    let Some(err) = spawn_mail_listeners_with_gate(
       MemKvStore::new(),
       MemObjStore::new(),
       &stop,
@@ -470,11 +465,13 @@ fn submission_ports_465_and_587_reject_plaintext_startup_without_tls_certs() {
       None,
       keyring,
     )
-    .err()
-    .expect("missing PEM files must fail fast before binding");
+    .err() else {
+      return Err("missing PEM files must fail fast before binding".into());
+    };
     assert!(matches!(
       err,
       SrvError::Invalid(ref msg) if msg.contains("tls load failed")
     ));
-  });
+    Ok(())
+  })
 }

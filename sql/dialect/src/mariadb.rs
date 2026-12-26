@@ -5,11 +5,9 @@ use anydb_spi_type::EngineId;
 
 use crate::{
   keyword::is_mariadb_reserved,
-  mariadb_mode::MariaDbSqlMode,
   policy::{
     CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
-    NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, SessionMode, TriggerOrder,
-    TxnDdlMode,
+    NamespaceModel, OverflowMode, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -17,18 +15,6 @@ use crate::{
 /// Zero-sized marker selecting MariaDB / MySQL dialect semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MariaDbDialect;
-
-impl MariaDbDialect {
-  /// TiKV pushdown safety under an explicit session `sql_mode`.
-  ///
-  /// [`SqlDialect::tikv_pushdown_safe`] keeps the same table for the default
-  /// mode, while a session that changes `PIPES_AS_CONCAT` or strictness may
-  /// enable or disable a feature through this entry point.
-  #[inline]
-  pub const fn pushdown_safe(mode: MariaDbSqlMode, feature: PushdownFeature) -> bool {
-    mode.pushdown_safe(feature)
-  }
-}
 
 impl SqlDialect for MariaDbDialect {
   const KIND: EngineId = EngineId::MARIADB;
@@ -58,15 +44,6 @@ impl SqlDialect for MariaDbDialect {
   #[inline]
   fn is_reserved_keyword(word: &str) -> bool {
     is_mariadb_reserved(word)
-  }
-
-  #[inline]
-  fn tikv_pushdown_safe(feature: PushdownFeature, mode: SessionMode) -> bool {
-    // MariaDB `/` performs DECIMAL division on integers, but the TiKV
-    // Coprocessor lowers integer `/` to `IntDivideInt`; `||` is logical `OR`
-    // unless `PIPES_AS_CONCAT` is set. Both stay on the host by default and
-    // follow the session's live `sql_mode`.
-    Self::pushdown_safe(mode.maria_sql, feature)
   }
 
   fn map_error(err: &Error) -> DialectDiag {

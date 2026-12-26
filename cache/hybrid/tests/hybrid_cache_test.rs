@@ -235,10 +235,10 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
 
 #[test]
 fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
-  use anydb_cache_hybrid::TinyLfuAdmission;
+  use anydb_cache_hybrid::TinyLfuAdmit;
   use hio_cache::AdmissionPicker;
 
-  let picker = TinyLfuAdmission::new(256);
+  let picker = TinyLfuAdmit::new(256);
   let base_key = |obj_id: u64| hio_cache::BlockKey {
     shard_id: 1,
     obj_id,
@@ -273,4 +273,29 @@ fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
     hio_cache::CacheHint::Normal
   ));
   assert!(picker.memory_bytes() > 0);
+}
+
+#[test]
+fn hybrid_cache_does_not_retain_unused_obj_handle() {
+  let rt = hio::Runtime::new().unwrap();
+  let dir = temp_dir("anydb-hybrid-cache", "no-obj-retain");
+  rt.block_on(async {
+    let driver = hio::try_current_driver().expect("active hio driver");
+    let disk = open_region_cache(
+      driver,
+      RegionCfg::new(&dir, 2, 16_384)
+        .with_write_buf_byte(0)
+        .with_direct(false),
+    )
+    .await
+    .unwrap();
+    let tracker = Rc::new(MemObjStore::new());
+    let _cache = HybridCache::new(4096, disk, Rc::clone(&tracker));
+    assert_eq!(
+      Rc::strong_count(&tracker),
+      1,
+      "HybridCache must not retain an extra ObjStore clone"
+    );
+  });
+  let _ = fs::remove_dir_all(&dir);
 }

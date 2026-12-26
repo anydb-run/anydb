@@ -17,11 +17,11 @@ use crate::{
 
 type RingSignalTx = MAsyncTx<mpmc::Ring<()>>;
 type RingSignalRx = MAsyncRx<mpmc::Ring<()>>;
+pub(super) type BackendBootPair = (MAsyncRx<mpmc::One<()>>, MAsyncTx<mpmc::One<Result<()>>>);
+pub(super) type BackendStopPair = (MAsyncTx<mpmc::One<()>>, MAsyncRx<mpmc::One<Result<()>>>);
 
 /// Explicit per-SQL-core lifecycle handoff from `TopologyRuntime::boot` to `worker_fn`.
 pub(super) struct CoreBootHandoff {
-  /// Completion channel for backend listener tasks spawned during core boot.
-  pub(super) extra_watch_rx: Option<MAsyncRx<mpmc::One<Result<()>>>>,
   /// Exit signal sent to core 0 coordinator when this worker finishes.
   pub(super) w_exit_tx: Option<RingSignalTx>,
   /// Fires if `boot`-side `core_stop` triggers before or during worker execution.
@@ -65,6 +65,10 @@ pub(super) struct CoreBuses {
   pub(super) worker_exit_rx_slot: SlotRx<RingSignalRx>,
   pub(super) core_boot_tx_slots: Vec<MAsyncTx<mpmc::One<CoreBootHandoff>>>,
   pub(super) core_boot_rx_slots: Vec<SlotRx<CoreBootHandoff>>,
+  pub(super) backend_boot_slots: Vec<SlotRx<BackendBootPair>>,
+  pub(super) backend_stop_slots: Vec<SlotRx<BackendStopPair>>,
+  pub(super) backend_booted_tx_li: Vec<MAsyncTx<mpmc::One<()>>>,
+  pub(super) backend_booted_rx_li: Vec<MAsyncRx<mpmc::One<()>>>,
 }
 
 impl CoreBuses {
@@ -112,6 +116,20 @@ impl CoreBuses {
     }
     drop(worker_exit_tx);
 
+    let mut backend_boot_slots = Vec::with_capacity(total_cores);
+    let mut backend_stop_slots = Vec::with_capacity(total_cores);
+    let mut backend_booted_tx_li = Vec::with_capacity(total_cores);
+    let mut backend_booted_rx_li = Vec::with_capacity(total_cores);
+    for _ in 0..total_cores {
+      let (b_stop_tx, b_stop_rx) = mpmc::one_async::<()>();
+      let (b_done_tx, b_done_rx) = mpmc::one_async::<Result<()>>();
+      let (booted_tx, booted_rx) = mpmc::one_async::<()>();
+      backend_boot_slots.push(slot_one((b_stop_rx, b_done_tx))?);
+      backend_stop_slots.push(slot_one((b_stop_tx, b_done_rx))?);
+      backend_booted_tx_li.push(booted_tx);
+      backend_booted_rx_li.push(booted_rx);
+    }
+
     Ok((
       Self {
         coord,
@@ -127,6 +145,10 @@ impl CoreBuses {
         worker_exit_rx_slot: slot_one(worker_exit_rx)?,
         core_boot_tx_slots,
         core_boot_rx_slots,
+        backend_boot_slots,
+        backend_stop_slots,
+        backend_booted_tx_li,
+        backend_booted_rx_li,
       },
       reexec_guard,
     ))

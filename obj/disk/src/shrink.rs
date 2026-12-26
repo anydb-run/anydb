@@ -16,13 +16,106 @@ use crate::{
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, FrameWriteParts, SEGMENT_HEADER_LEN,
-    append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf, usable_seg_count,
+    TailPageBuf, append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf,
+    usable_seg_count,
   },
   seg_proto::{
     SHRINK_STATE_DISCARDING, SHRINK_STATE_EVACUATING, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
   },
-  store::{DiskObjStore, map_io},
+  store::{DiskObjStore, map_io, restore_scratch},
 };
+
+struct ShrinkBufGuard<'a, V: VolStore> {
+  store: &'a DiskObjStore<V>,
+  tail: Option<TailPageBuf>,
+  read_buf: Vec<u8>,
+  write_buf: Vec<u8>,
+  invalidate_tail_on_drop: bool,
+}
+
+impl<'a, V: VolStore> ShrinkBufGuard<'a, V> {
+  fn take(store: &'a DiskObjStore<V>) -> Self {
+    Self {
+      store,
+      tail: store.tail_page.borrow_mut().take(),
+      read_buf: take(&mut *store.read_scratch.borrow_mut()),
+      write_buf: take(&mut *store.write_scratch.borrow_mut()),
+      invalidate_tail_on_drop: true,
+    }
+  }
+
+  fn finish_active(&mut self, active_id: u64, active_off: u64) {
+    if let Some(tp) = self.tail.as_mut()
+      && (tp.seg_id != active_id || tp.valid_end != active_off)
+    {
+      tp.invalidate();
+    }
+    self.invalidate_tail_on_drop = false;
+  }
+}
+
+impl<V: VolStore> Drop for ShrinkBufGuard<'_, V> {
+  fn drop(&mut self) {
+    if self.invalidate_tail_on_drop
+      && let Some(tp) = self.tail.as_mut()
+    {
+      tp.invalidate();
+    }
+    *self.store.tail_page.borrow_mut() = self.tail.take();
+    restore_scratch(&self.store.read_scratch, take(&mut self.read_buf));
+    restore_scratch(&self.store.write_scratch, take(&mut self.write_buf));
+  }
+}
+
+struct ShrinkEvacPlan {
+  tail_entries: Vec<(String, CatalogEntry)>,
+  head_live_cnt: Vec<usize>,
+  dest_seg: Option<(u64, u64)>,
+  free_head_segs: Vec<u64>,
+}
+
+fn plan_shrink_evacuation(plan: &ShrinkEvacPlan, seg_bytes: u64) -> ObjResult<()> {
+  if plan.tail_entries.is_empty() {
+    return Ok(());
+  }
+  let mut sim_live = plan.head_live_cnt.clone();
+  let mut sim_free = plan.free_head_segs.clone();
+  let mut sim_dest = match plan.dest_seg {
+    Some(pos) => pos,
+    None => {
+      let Some(sid) = sim_free.pop() else {
+        return Err(ObjErr::Backend(
+          "no head segments available to evacuate tail objects during shrink_to".into(),
+        ));
+      };
+      (sid, SEGMENT_HEADER_LEN)
+    }
+  };
+
+  for (_, entry) in &plan.tail_entries {
+    let needed = FRAME_HEADER_LEN + u64::from(entry.key_len) + u64::from(entry.stored_len);
+    let (mut cur_seg, mut cur_off) = sim_dest;
+    let reserve = estimate_seal_reserve(sim_live[cur_seg as usize] + 1) as u64;
+    if cur_off.saturating_add(needed).saturating_add(reserve) > seg_bytes {
+      let Some(next_head) = sim_free.pop() else {
+        return Err(ObjErr::Backend(
+          "insufficient space in head segments during shrink_to evacuation".into(),
+        ));
+      };
+      cur_seg = next_head;
+      cur_off = SEGMENT_HEADER_LEN;
+      let fresh_reserve = estimate_seal_reserve(sim_live[cur_seg as usize] + 1) as u64;
+      if cur_off.saturating_add(needed).saturating_add(fresh_reserve) > seg_bytes {
+        return Err(ObjErr::Backend(
+          "tail object exceeds single head segment capacity during shrink_to".into(),
+        ));
+      }
+    }
+    sim_live[cur_seg as usize] += 1;
+    sim_dest = (cur_seg, cur_off + needed);
+  }
+  Ok(())
+}
 
 pub(crate) struct CatalogLockGuard<'a> {
   // Drop order matters: release cross-handle file lock before the intra-instance gate.
@@ -63,6 +156,193 @@ impl<V: VolStore> DiskObjStore<V> {
     })
   }
 
+  pub(crate) async fn rollback_evacuating_superblock_locked(&self) -> ObjResult<()> {
+    let mut vm = *self.vol_meta.borrow();
+    vm.sb.shrink_state.set(SHRINK_STATE_NONE);
+    vm.sb.shrink_target_seg.set(u64::MAX);
+    self.persist_superblock_state(&mut vm).await?;
+    *self.vol_meta.borrow_mut() = vm;
+    Ok(())
+  }
+
+  pub(crate) async fn rollback_evacuating_state(&self) -> ObjResult<()> {
+    let _guard = self.acquire_write_lock_and_refresh().await?;
+    self.rollback_evacuating_superblock_locked().await
+  }
+
+  pub(crate) async fn resume_pending_shrink_on_open(
+    &self,
+    shrink_state: u32,
+    target_seg: u64,
+    seg_bytes: u64,
+  ) -> ObjResult<()> {
+    match shrink_state {
+      SHRINK_STATE_NONE => Ok(()),
+      SHRINK_STATE_EVACUATING => {
+        if target_seg == u64::MAX {
+          return self.rollback_evacuating_state().await;
+        }
+        let Some(target_bytes) = target_seg
+          .checked_mul(seg_bytes)
+          .and_then(|b| (SUPERBLOCK_GUARD_SIZE as u64).checked_add(b))
+        else {
+          return self.rollback_evacuating_state().await;
+        };
+        match self.shrink_to_generic(target_bytes).await {
+          Ok(()) => Ok(()),
+          Err(ObjErr::Backend(_) | ObjErr::InvalidArg(_)) => self.rollback_evacuating_state().await,
+          Err(err) => Err(err),
+        }
+      }
+      _ => {
+        if let Some(target_bytes) = (target_seg != u64::MAX)
+          .then(|| {
+            target_seg
+              .checked_mul(seg_bytes)
+              .and_then(|b| (SUPERBLOCK_GUARD_SIZE as u64).checked_add(b))
+          })
+          .flatten()
+        {
+          self.shrink_to_generic(target_bytes).await?;
+        }
+        Ok(())
+      }
+    }
+  }
+
+  async fn evacuate_tail_entries_locked(
+    &self,
+    plan: ShrinkEvacPlan,
+    seg_bytes: u64,
+  ) -> ObjResult<(u64, u64)> {
+    let ShrinkEvacPlan {
+      tail_entries,
+      mut head_live_cnt,
+      mut dest_seg,
+      mut free_head_segs,
+    } = plan;
+    let mut bufs = ShrinkBufGuard::take(self);
+    if !tail_entries.is_empty() && dest_seg.is_none() {
+      let Some(sid) = free_head_segs.pop() else {
+        return Err(ObjErr::Backend(
+          "no head segments available to evacuate tail objects during shrink_to".into(),
+        ));
+      };
+      let lsn = self.catalog.borrow().next_lsn;
+      open_fresh_segment(&self.vol, sid, seg_bytes, lsn, &mut bufs.tail).await?;
+      dest_seg = Some((sid, SEGMENT_HEADER_LEN));
+    }
+
+    for (k_str, entry) in tail_entries {
+      let old_seg = entry.vol_id - 1;
+      let (hdr, key_start, payload_start) = read_frame_into_buf(
+        &self.vol,
+        FrameSpan {
+          seg_id: old_seg,
+          seg_bytes,
+          frame_off: entry.offset,
+          key_len: entry.key_len,
+          stored_len: entry.stored_len,
+        },
+        &mut bufs.read_buf,
+      )
+      .await?;
+      let key_slice = &bufs.read_buf[key_start..payload_start];
+      let stored_slice = &bufs.read_buf[payload_start..payload_start + entry.stored_len as usize];
+      let needed = FRAME_HEADER_LEN + key_slice.len() as u64 + stored_slice.len() as u64;
+
+      let (mut cur_seg, mut cur_off) = dest_seg
+        .ok_or_else(|| ObjErr::Backend("shrink_to destination segment unavailable".into()))?;
+      let reserve = estimate_seal_reserve(head_live_cnt[cur_seg as usize] + 1) as u64;
+      if cur_off + needed + reserve > seg_bytes {
+        let Some(next_head) = free_head_segs.pop() else {
+          return Err(ObjErr::Backend(
+            "insufficient space in head segments during shrink_to evacuation".into(),
+          ));
+        };
+        let lsn = self.catalog.borrow().next_lsn;
+        open_fresh_segment(&self.vol, next_head, seg_bytes, lsn, &mut bufs.tail).await?;
+        cur_seg = next_head;
+        cur_off = SEGMENT_HEADER_LEN;
+      }
+
+      let new_end = append_frame_at(
+        &self.vol,
+        FrameWriteLoc {
+          seg_id: cur_seg,
+          seg_bytes,
+          frame_off: cur_off,
+        },
+        FrameWriteParts {
+          hdr: &hdr,
+          key_bytes: key_slice,
+          stored_payload: stored_slice,
+          trailer: &[],
+        },
+        AppendTailCtx {
+          tail: &mut bufs.tail,
+          write_scratch: &mut bufs.write_buf,
+        },
+      )
+      .await?;
+      self.vol.flush().await.map_err(map_vol_err)?;
+      head_live_cnt[cur_seg as usize] += 1;
+      dest_seg = Some((cur_seg, new_end));
+
+      let (next_lsn, cur_wal_len) = {
+        let s = self.catalog.borrow();
+        (s.next_lsn.saturating_add(1), s.synced_wal_len)
+      };
+      let rec = CommitRecord {
+        lsn: next_lsn,
+        fence: None,
+        op: CommitOp::Publish {
+          key: k_str,
+          vol_id: cur_seg + 1,
+          offset: cur_off,
+          size_byte: entry.size_byte,
+          stored_len: entry.stored_len,
+          obj_gen: entry.obj_gen,
+          etag: entry.etag,
+          checksum_val: entry.checksum.value,
+          epoch: entry.epoch.0,
+          meta_flags: pack_meta_flags(
+            entry.checksum.alg,
+            entry.codec,
+            entry.stream_class,
+            entry.high_entropy_hint,
+          ),
+        },
+      };
+      let new_wal_len = self
+        .wal_writer
+        .lock()
+        .await
+        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
+        .await?;
+      let mut state = self.catalog.borrow_mut();
+      apply_wal_record(&mut state, rec, None)?;
+      state.synced_wal_len = new_wal_len;
+      drop(state);
+      let mut vm = self.vol_meta.borrow_mut();
+      if cur_seg == vm.active_seg_id {
+        vm.active_seg_off = new_end;
+      }
+    }
+
+    let (new_active_id, new_active_off) = if let Some((sid, off)) = dest_seg {
+      (sid, off)
+    } else if let Some(sid) = free_head_segs.pop() {
+      let lsn = self.catalog.borrow().next_lsn;
+      open_fresh_segment(&self.vol, sid, seg_bytes, lsn, &mut bufs.tail).await?;
+      (sid, SEGMENT_HEADER_LEN)
+    } else {
+      (0, self.vol_meta.borrow().active_seg_off)
+    };
+    bufs.finish_active(new_active_id, new_active_off);
+    Ok((new_active_id, new_active_off))
+  }
+
   /// Generic shrink entrypoint on any `VolStore` (evacuating tail segments + calling `vol.discard`).
   pub async fn shrink_to_generic(&self, target_bytes: u64) -> ObjResult<()> {
     let _guard = self.acquire_write_lock_and_refresh().await?;
@@ -73,23 +353,20 @@ impl<V: VolStore> DiskObjStore<V> {
       || !(target_bytes - SUPERBLOCK_GUARD_SIZE as u64).is_multiple_of(seg_bytes)
     {
       return Err(ObjErr::InvalidArg(
-        format!("shrink_to target {target_bytes} must equal 256KiB + N * {seg_bytes} (N >= 1)")
-          .into(),
+        format!(
+          "shrink_to target {target_bytes} must equal {SUPERBLOCK_GUARD_SIZE} + N * {seg_bytes} (N >= 1)"
+        )
+        .into(),
       ));
     }
     let old_cap = self.vol.capacity_byte();
     if target_bytes >= old_cap {
+      if self.vol_meta.borrow().sb.shrink_state.get() != SHRINK_STATE_NONE {
+        self.rollback_evacuating_superblock_locked().await?;
+      }
       return Ok(());
     }
     let target_seg_count = usable_seg_count(target_bytes, seg_bytes);
-
-    {
-      let mut vm = *self.vol_meta.borrow();
-      vm.sb.shrink_target_seg.set(target_seg_count);
-      vm.sb.shrink_state.set(SHRINK_STATE_EVACUATING);
-      self.persist_superblock_state(&mut vm).await?;
-      *self.vol_meta.borrow_mut() = vm;
-    }
 
     let mut head_live_cnt = vec![0usize; target_seg_count as usize];
     let mut tail_entries: Vec<(String, CatalogEntry)> = Vec::new();
@@ -112,7 +389,7 @@ impl<V: VolStore> DiskObjStore<V> {
       }
     }
 
-    let mut dest_seg: Option<(u64, u64)> = {
+    let dest_seg: Option<(u64, u64)> = {
       let vm = self.vol_meta.borrow();
       if vm.active_seg_id < target_seg_count {
         Some((vm.active_seg_id, vm.active_seg_off))
@@ -120,142 +397,42 @@ impl<V: VolStore> DiskObjStore<V> {
         None
       }
     };
-    let mut free_head_segs: Vec<u64> = (0..target_seg_count)
+    let free_head_segs: Vec<u64> = (0..target_seg_count)
       .filter(|&sid| head_live_cnt[sid as usize] == 0 && dest_seg.is_none_or(|(d, _)| d != sid))
       .collect();
 
-    let mut tail = self.tail_page.borrow_mut().take();
-    if !tail_entries.is_empty() && dest_seg.is_none() {
-      if let Some(sid) = free_head_segs.pop() {
-        let lsn = self.catalog.borrow().next_lsn;
-        open_fresh_segment(&self.vol, sid, seg_bytes, lsn, &mut tail).await?;
-        dest_seg = Some((sid, SEGMENT_HEADER_LEN));
-      } else {
-        *self.tail_page.borrow_mut() = tail;
-        let mut vm = *self.vol_meta.borrow();
-        vm.sb.shrink_state.set(SHRINK_STATE_NONE);
-        vm.sb.shrink_target_seg.set(u64::MAX);
-        self.persist_superblock_state(&mut vm).await?;
-        *self.vol_meta.borrow_mut() = vm;
-        return Err(ObjErr::Backend(
-          "no head segments available to evacuate tail objects during shrink_to".into(),
-        ));
-      }
-    }
-
-    let mut read_buf = take(&mut *self.read_scratch.borrow_mut());
-    let mut write_buf = take(&mut *self.write_scratch.borrow_mut());
-    for (k_str, entry) in tail_entries {
-      let old_seg = entry.vol_id - 1;
-      let (hdr, key_start, payload_start) = read_frame_into_buf(
-        &self.vol,
-        FrameSpan {
-          seg_id: old_seg,
-          seg_bytes,
-          frame_off: entry.offset,
-          key_len: entry.key_len,
-          stored_len: entry.stored_len,
-        },
-        &mut read_buf,
-      )
-      .await?;
-      let key_slice = &read_buf[key_start..payload_start];
-      let stored_slice = &read_buf[payload_start..payload_start + entry.stored_len as usize];
-      let needed = FRAME_HEADER_LEN + key_slice.len() as u64 + stored_slice.len() as u64;
-
-      let (mut cur_seg, mut cur_off) = dest_seg
-        .ok_or_else(|| ObjErr::Backend("shrink_to destination segment unavailable".into()))?;
-      let reserve = estimate_seal_reserve(head_live_cnt[cur_seg as usize] + 1) as u64;
-      if cur_off + needed + reserve > seg_bytes {
-        let Some(next_head) = free_head_segs.pop() else {
-          return Err(ObjErr::Backend(
-            "insufficient space in head segments during shrink_to evacuation".into(),
-          ));
-        };
-        let lsn = self.catalog.borrow().next_lsn;
-        open_fresh_segment(&self.vol, next_head, seg_bytes, lsn, &mut tail).await?;
-        cur_seg = next_head;
-        cur_off = SEGMENT_HEADER_LEN;
-      }
-
-      let new_end = append_frame_at(
-        &self.vol,
-        FrameWriteLoc {
-          seg_id: cur_seg,
-          seg_bytes,
-          frame_off: cur_off,
-        },
-        FrameWriteParts {
-          hdr: &hdr,
-          key_bytes: key_slice,
-          stored_payload: stored_slice,
-          trailer: &[],
-        },
-        AppendTailCtx {
-          tail: &mut tail,
-          write_scratch: &mut write_buf,
-        },
-      )
-      .await?;
-      self.vol.flush().await.map_err(map_vol_err)?;
-      head_live_cnt[cur_seg as usize] += 1;
-      dest_seg = Some((cur_seg, new_end));
-
-      let (next_lsn, cur_wal_len) = {
-        let s = self.catalog.borrow();
-        (s.next_lsn.saturating_add(1), s.synced_wal_len)
-      };
-      let rec = CommitRecord {
-        lsn: next_lsn,
-        fence_scope: None,
-        fence_epoch: 0,
-        op: CommitOp::Publish {
-          key: k_str,
-          vol_id: cur_seg + 1,
-          offset: cur_off,
-          size_byte: entry.size_byte,
-          stored_len: entry.stored_len,
-          key_len: entry.key_len,
-          obj_gen: entry.obj_gen,
-          etag: entry.etag,
-          checksum_alg: entry.checksum.alg.tag(),
-          checksum_val: entry.checksum.value,
-          epoch: entry.epoch.0,
-          meta_flags: pack_meta_flags(entry.codec, entry.stream_class, entry.high_entropy_hint),
-        },
-      };
-      let new_wal_len = self
-        .wal_writer
-        .lock()
-        .await
-        .append_record(cur_wal_len, &rec, self.cfg.sync_policy)
-        .await?;
-      let mut state = self.catalog.borrow_mut();
-      apply_wal_record(&mut state, rec, None)?;
-      state.synced_wal_len = new_wal_len;
-    }
-
-    let (new_active_id, new_active_off) = if let Some((sid, off)) = dest_seg {
-      (sid, off)
-    } else if let Some(sid) = free_head_segs.pop() {
-      let lsn = self.catalog.borrow().next_lsn;
-      open_fresh_segment(&self.vol, sid, seg_bytes, lsn, &mut tail).await?;
-      (sid, SEGMENT_HEADER_LEN)
-    } else {
-      (0, self.vol_meta.borrow().active_seg_off)
+    let plan = ShrinkEvacPlan {
+      tail_entries,
+      head_live_cnt,
+      dest_seg,
+      free_head_segs,
     };
-    if let Some(tp) = tail.as_mut()
-      && (tp.seg_id != new_active_id || tp.valid_end != new_active_off)
+
+    // Preflight total head capacity before persisting SHRINK_STATE_EVACUATING so an infeasible
+    // shrink request never bricks future opens.
+    plan_shrink_evacuation(&plan, seg_bytes)?;
+
     {
-      tp.invalidate();
+      let mut vm = *self.vol_meta.borrow();
+      vm.sb.shrink_target_seg.set(target_seg_count);
+      vm.sb.shrink_state.set(SHRINK_STATE_EVACUATING);
+      self.persist_superblock_state(&mut vm).await?;
+      *self.vol_meta.borrow_mut() = vm;
     }
-    *self.tail_page.borrow_mut() = tail;
-    if read_buf.capacity() <= 1024 * 1024 {
-      *self.read_scratch.borrow_mut() = read_buf;
-    }
-    if write_buf.capacity() <= 1024 * 1024 {
-      *self.write_scratch.borrow_mut() = write_buf;
-    }
+
+    let (new_active_id, new_active_off) =
+      match self.evacuate_tail_entries_locked(plan, seg_bytes).await {
+        Ok(pos) => pos,
+        Err(err) => {
+          if let Err(rb_err) = self.rollback_evacuating_superblock_locked().await {
+            return Err(ObjErr::Backend(
+              format!("shrink_to evacuation failed ({err}); superblock rollback failed ({rb_err})")
+                .into(),
+            ));
+          }
+          return Err(err);
+        }
+      };
 
     {
       let mut vm = *self.vol_meta.borrow();

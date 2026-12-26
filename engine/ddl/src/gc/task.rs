@@ -1,31 +1,15 @@
-//! Durable `SYS_GC_TASK` row codec.
+//! Durable `SYS_GC_TASK` row codec backed by `icode`.
 //!
-//! Version 7 is one big-endian envelope value with a TLV trailer carrying the
-//! owning keyspace, slot, and Valkey org generation. A newer writer may append
-//! fields without rewriting every task, and a drain pass never guesses the
-//! backend from the keyspace it happened to scan.
+//! Encodes the task metadata, keyspace slot, verified namespace prefix, and
+//! ranges with a trailing `#[icode(default)]` slot for forward compatibility.
 
 use anydb_base::{
-  EnvelopeReader, EnvelopeWriter, OrgId, VALKEY_SPACE_ROTATION, WireReader, WireWriter,
-  valkey_gen_range, valkey_version_bounds,
+  OrgId, VALKEY_SPACE_ROTATION, valkey_gen_range_stack, valkey_version_bounds_stack,
 };
 use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot};
 
 use super::GcRange;
 use crate::error::{Error, Result};
-
-/// Current big-endian envelope version of one task.
-const GC_TASK_VERSION: u8 = 8;
-/// Prefix tag of a verified SQL physical table.
-const PREFIX_SQL: u8 = 0;
-/// Prefix tag of a Valkey container version interval.
-const PREFIX_VALKEY: u8 = 1;
-/// Prefix tag of a Valkey org generation interval.
-const PREFIX_VALKEY_GEN: u8 = 2;
-/// Prefix tag of a SQL usage-accounting task for one physical table.
-const PREFIX_USAGE_SQL: u8 = 3;
-/// Prefix tag of a verified SQL contiguous physical extent.
-const PREFIX_SQL_EXTENT: u8 = 4;
 
 /// Verified safe prefix that owns every range of one GC task.
 ///
@@ -122,8 +106,15 @@ impl GcPrefix {
         space,
         db_id,
         version,
-      } => valkey_version_bounds(OrgId::new(org_id), org_gen, space, db_id, version),
-      Self::ValkeyGen { org_gen } => valkey_gen_range(OrgId::new(org_id), org_gen),
+      } => {
+        let (start, end) =
+          valkey_version_bounds_stack(OrgId::new(org_id), org_gen, space, db_id, version);
+        (start.to_vec(), end.to_vec())
+      }
+      Self::ValkeyGen { org_gen } => {
+        let (start, end) = valkey_gen_range_stack(OrgId::new(org_id), org_gen);
+        (start.to_vec(), end.to_vec())
+      }
       Self::SqlUsage { phys_table_id, .. } => super::table_range(phys_table_id),
     }
   }
@@ -309,183 +300,200 @@ impl GcTask {
     {
       return Err(Error::InvalidJob("invalid Valkey physical space"));
     }
-    let mut out = EnvelopeWriter::new(GC_TASK_VERSION, 0);
-    {
-      let core = out.core()?;
-      core.u64(self.task_id);
-      core.u64(self.org_id);
-      core.u32(self.keyspace_id);
-      core.u8(slot_tag(self.slot)?);
-      core.u64(self.drop_ts);
-      core.u64(self.drop_start_ts);
-      encode_prefix(core, self.prefix);
-      let range_cnt =
-        u32::try_from(self.range_li.len()).map_err(|_| Error::InvalidJob("too many GC ranges"))?;
-      core.u32(range_cnt);
-      for (start, end) in &self.range_li {
-        core.raw(start)?;
-        core.raw(end)?;
-      }
-    }
-    Ok(out.finish()?)
+    let _ =
+      u32::try_from(self.range_li.len()).map_err(|_| Error::InvalidJob("too many GC ranges"))?;
+    Ok(icode::encode(&WireGcTaskEnc {
+      task_id: self.task_id,
+      org_id: self.org_id,
+      keyspace_id: self.keyspace_id,
+      slot: WireSlot::from(self.slot),
+      drop_ts: self.drop_ts,
+      drop_start_ts: self.drop_start_ts,
+      prefix: WirePrefix::from(self.prefix),
+      range_li: &self.range_li,
+      reserved: None,
+    }))
   }
 
   /// Decodes one persisted `SYS_GC_TASK` row.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let mut envelope = EnvelopeReader::parse(raw)?;
-    if envelope.version() != GC_TASK_VERSION {
-      return Err(Error::InvalidJob("unknown GC task version"));
-    }
-    let task = Self::decode_body(&mut envelope)?;
-    while envelope.next_tlv(&[])?.is_some() {}
-    Ok(task)
-  }
-
-  /// Decodes the current envelope core.
-  fn decode_body(envelope: &mut EnvelopeReader<'_>) -> Result<Self> {
-    let (task_id, org_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, range_li) = {
-      let core = envelope.core();
-      let task_id = core.u64()?;
-      let org_id = core.u64()?;
-      let (keyspace_id, slot) = (core.u32()?, decode_slot(core.u8()?)?);
-      let drop_ts = core.u64()?;
-      let drop_start_ts = core.u64()?;
-      let prefix = decode_prefix(core)?;
-      let range_cnt = core.u32()? as usize;
-      let mut range_li = Vec::with_capacity(range_cnt.min(64));
-      for _ in 0..range_cnt {
-        let start = core.raw()?.to_vec();
-        let end = core.raw()?.to_vec();
-        range_li.push((start, end));
-      }
-      (
-        task_id,
-        org_id,
-        keyspace_id,
-        slot,
-        drop_ts,
-        drop_start_ts,
-        prefix,
-        range_li,
-      )
-    };
+    let wire: WireGcTaskDec =
+      icode::decode(raw).map_err(|_| Error::InvalidJob("invalid GC task payload"))?;
+    let _ = wire.reserved;
+    let prefix = GcPrefix::try_from(wire.prefix)?;
     Ok(Self {
-      task_id,
-      org_id,
-      keyspace_id,
-      slot,
-      drop_ts,
-      drop_start_ts,
+      task_id: wire.task_id,
+      org_id: wire.org_id,
+      keyspace_id: wire.keyspace_id,
+      slot: wire.slot.into(),
+      drop_ts: wire.drop_ts,
+      drop_start_ts: wire.drop_start_ts,
       prefix,
-      range_li,
+      range_li: wire.range_li,
     })
   }
 }
 
-/// Encodes the verified safe prefix of one task.
-fn encode_prefix(core: &mut WireWriter, prefix: GcPrefix) {
-  match prefix {
-    GcPrefix::Sql(phys_table_id) => {
-      core.u8(PREFIX_SQL);
-      core.i64(phys_table_id);
-    }
-    GcPrefix::SqlExtent {
-      start_phys_id,
-      end_phys_id,
-    } => {
-      core.u8(PREFIX_SQL_EXTENT);
-      core.i64(start_phys_id);
-      core.i64(end_phys_id);
-    }
-    GcPrefix::Valkey {
-      org_gen,
-      space,
-      db_id,
-      version,
-    } => {
-      core.u8(PREFIX_VALKEY);
-      core.u64(org_gen);
-      core.u8(space);
-      core.u64(db_id);
-      core.u64(version);
-    }
-    GcPrefix::ValkeyGen { org_gen } => {
-      core.u8(PREFIX_VALKEY_GEN);
-      core.u64(org_gen);
-    }
-    GcPrefix::SqlUsage {
-      phys_table_id,
-      db_id,
-      at_hour,
-      sign,
-    } => {
-      core.u8(PREFIX_USAGE_SQL);
-      core.i64(phys_table_id);
-      core.u64(db_id);
-      core.u64(at_hour);
-      core.i8(sign);
+#[derive(Clone, Copy, icode::Encode, icode::Decode)]
+enum WireSlot {
+  Sys,
+  Engine(u16),
+}
+
+impl From<KeyspaceSlot> for WireSlot {
+  fn from(slot: KeyspaceSlot) -> Self {
+    match slot {
+      KeyspaceSlot::Sys => Self::Sys,
+      KeyspaceSlot::Engine(engine) => Self::Engine(engine.get()),
     }
   }
 }
 
-/// Encodes one keyspace slot: control plane is zero, an engine is its id plus one.
-fn slot_tag(slot: KeyspaceSlot) -> Result<u8> {
-  match slot {
-    KeyspaceSlot::Sys => Ok(0),
-    KeyspaceSlot::Engine(engine) => u8::try_from(engine.get())
-      .ok()
-      .and_then(|v| v.checked_add(1))
-      .ok_or(Error::InvalidJob("GC task engine slot exceeds u8 tag")),
+impl From<WireSlot> for KeyspaceSlot {
+  fn from(slot: WireSlot) -> Self {
+    match slot {
+      WireSlot::Sys => Self::Sys,
+      WireSlot::Engine(id) => Self::Engine(EngineId::new(id)),
+    }
   }
 }
 
-/// Decodes one keyspace slot tag.
-fn decode_slot(tag: u8) -> Result<KeyspaceSlot> {
-  match tag {
-    0 => Ok(KeyspaceSlot::Sys),
-    tag => Ok(KeyspaceSlot::Engine(EngineId::new(u16::from(tag - 1)))),
-  }
+#[derive(Clone, Copy, icode::Encode, icode::Decode)]
+enum WirePrefix {
+  Sql(i64),
+  SqlExtent {
+    start_phys_id: i64,
+    end_phys_id: i64,
+  },
+  Valkey {
+    org_gen: u64,
+    space: u8,
+    db_id: u64,
+    version: u64,
+  },
+  ValkeyGen {
+    org_gen: u64,
+  },
+  SqlUsage {
+    phys_table_id: i64,
+    db_id: u64,
+    at_hour: u64,
+    sign: i8,
+  },
 }
 
-/// Decodes the verified safe prefix of one task.
-fn decode_prefix(core: &mut WireReader<'_>) -> Result<GcPrefix> {
-  match core.u8()? {
-    PREFIX_SQL => Ok(GcPrefix::Sql(core.i64()?)),
-    PREFIX_SQL_EXTENT => Ok(GcPrefix::SqlExtent {
-      start_phys_id: core.i64()?,
-      end_phys_id: core.i64()?,
-    }),
-    PREFIX_VALKEY => {
-      let org_gen = core.u64()?;
-      let space = core.u8()?;
-      if space > VALKEY_SPACE_ROTATION {
-        return Err(Error::InvalidJob("invalid Valkey physical space"));
-      }
-      Ok(GcPrefix::Valkey {
+impl From<GcPrefix> for WirePrefix {
+  fn from(prefix: GcPrefix) -> Self {
+    match prefix {
+      GcPrefix::Sql(phys_table_id) => Self::Sql(phys_table_id),
+      GcPrefix::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      } => Self::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      },
+      GcPrefix::Valkey {
         org_gen,
         space,
-        db_id: core.u64()?,
-        version: core.u64()?,
-      })
-    }
-    PREFIX_VALKEY_GEN => Ok(GcPrefix::ValkeyGen {
-      org_gen: core.u64()?,
-    }),
-    PREFIX_USAGE_SQL => {
-      let phys_table_id = core.i64()?;
-      let db_id = core.u64()?;
-      let at_hour = core.u64()?;
-      let sign = core.i8()?;
-      if sign != 1 && sign != -1 {
-        return Err(Error::InvalidJob("invalid GC usage task sign"));
-      }
-      Ok(GcPrefix::SqlUsage {
+        db_id,
+        version,
+      } => Self::Valkey {
+        org_gen,
+        space,
+        db_id,
+        version,
+      },
+      GcPrefix::ValkeyGen { org_gen } => Self::ValkeyGen { org_gen },
+      GcPrefix::SqlUsage {
         phys_table_id,
         db_id,
         at_hour,
         sign,
-      })
+      } => Self::SqlUsage {
+        phys_table_id,
+        db_id,
+        at_hour,
+        sign,
+      },
     }
-    _ => Err(Error::InvalidJob("invalid GC task prefix tag")),
   }
+}
+
+impl TryFrom<WirePrefix> for GcPrefix {
+  type Error = Error;
+
+  fn try_from(prefix: WirePrefix) -> Result<Self> {
+    Ok(match prefix {
+      WirePrefix::Sql(phys_table_id) => Self::Sql(phys_table_id),
+      WirePrefix::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      } => Self::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      },
+      WirePrefix::Valkey {
+        org_gen,
+        space,
+        db_id,
+        version,
+      } => {
+        if space > VALKEY_SPACE_ROTATION {
+          return Err(Error::InvalidJob("invalid Valkey physical space"));
+        }
+        Self::Valkey {
+          org_gen,
+          space,
+          db_id,
+          version,
+        }
+      }
+      WirePrefix::ValkeyGen { org_gen } => Self::ValkeyGen { org_gen },
+      WirePrefix::SqlUsage {
+        phys_table_id,
+        db_id,
+        at_hour,
+        sign,
+      } => {
+        if sign != 1 && sign != -1 {
+          return Err(Error::InvalidJob("invalid GC usage task sign"));
+        }
+        Self::SqlUsage {
+          phys_table_id,
+          db_id,
+          at_hour,
+          sign,
+        }
+      }
+    })
+  }
+}
+
+#[derive(icode::Encode)]
+struct WireGcTaskEnc<'a> {
+  task_id: u64,
+  org_id: u64,
+  keyspace_id: u32,
+  slot: WireSlot,
+  drop_ts: u64,
+  drop_start_ts: u64,
+  prefix: WirePrefix,
+  range_li: &'a [GcRange],
+  #[icode(default)]
+  reserved: Option<&'a [u8]>,
+}
+
+#[derive(icode::Decode)]
+struct WireGcTaskDec {
+  task_id: u64,
+  org_id: u64,
+  keyspace_id: u32,
+  slot: WireSlot,
+  drop_ts: u64,
+  drop_start_ts: u64,
+  prefix: WirePrefix,
+  range_li: Vec<GcRange>,
+  #[icode(default)]
+  reserved: Option<Vec<u8>>,
 }

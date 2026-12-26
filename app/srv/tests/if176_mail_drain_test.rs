@@ -21,9 +21,18 @@ use anydb_srv::service::{
   MailPortOpt, spawn_mail_listener_for_role, spawn_mail_listeners, spawn_mail_listeners_with_gate,
 };
 use anydb_tenant::TenantPlane;
-use hio::time::timeout;
+use hio::time::{sleep, timeout};
 use hio_smtp::ServerRole;
 use sd_reload::DrainGate;
+
+async fn wait_in_flight(gate: &DrainGate, expected: usize) {
+  for _ in 0..400 {
+    if gate.in_flight() == expected {
+      return;
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+}
 
 fn free_tcp_port() -> u16 {
   TcpListener::bind("127.0.0.1:0")
@@ -241,6 +250,7 @@ fn if176_gated_inbound_allows_concurrent_delivery_and_drains_cleanly() {
     .await
     .expect("spawn second client")
     .expect("second session must deliver while first session is hung");
+    wait_in_flight(&gate, 1).await;
     assert_eq!(gate.in_flight(), 1);
 
     // 3. Ungated coexisting listener also serves deliveries normally.
@@ -394,6 +404,7 @@ fn if176_submit_port_concurrent_session_drain_and_cancel_zeroes_guards() {
     .await
     .expect("spawn submit session 2")
     .expect("submit session 2 must succeed while session 1 is hung");
+    wait_in_flight(&gate, 1).await;
     assert_eq!(gate.in_flight(), 1);
 
     // 3. Drain gate blocks new sessions, and completes cleanly when Session 1 finishes.

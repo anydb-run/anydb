@@ -99,7 +99,7 @@ where
   }
 
   /// Attaches the shared scan runtime counter sink.
-  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanRuntimeStat>>) -> Self {
+  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanStat>>) -> Self {
     self.scan_stat = Some(scan_stat);
     self
   }
@@ -130,7 +130,7 @@ where
 
   /// Shared scan runtime counter sink.
   #[inline]
-  pub fn scan_stat(&self) -> Option<&Rc<RefCell<ScanRuntimeStat>>> {
+  pub fn scan_stat(&self) -> Option<&Rc<RefCell<ScanStat>>> {
     self.scan_stat.as_ref()
   }
 
@@ -351,8 +351,8 @@ where
   }
 
   /// Physical output order of a built scan leaf, when it is one of the
-  /// ordered scan shapes. Partition unions, DAG rewrites, point lookups and
-  /// materialized chunks expose no guaranteed order.
+  /// ordered scan shapes. Partition unions, point lookups and materialized
+  /// chunks expose no guaranteed order.
   fn exec_scan_order(exec: &PhysExec<B>) -> Option<ScanOrder> {
     let PhysExec::Scan(scan) = exec else {
       return None;

@@ -12,7 +12,7 @@ use super::{
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot},
-  opt::splitter::visit_expr,
+  opt::expr_util::visit_expr,
 };
 
 /// Maximum ratio of the smaller side to the larger side that still triggers

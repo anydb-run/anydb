@@ -1,16 +1,13 @@
-//! Pure `HlcTs` GC safe-point barriers, `Tso` mapping, and `delete_range` barrier checks.
+//! Pure `HlcTs` GC safe-point barriers, `Tso` mapping, and keyspace range validation checks.
 
 use std::{error, time::Instant};
 
 use anydb_base::Tso;
 use anydb_cdc::{
-  Error, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, hlc_to_tso,
-  service_id_wide, tso_to_hlc,
+  Error, GcSafePoint, SAFE_POINT_TTL_S, SafePointRegistration, hlc_to_tso, tso_to_hlc,
+  validate_keyspace_range,
 };
-use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceId, KeyspaceSlot};
-use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -52,12 +49,6 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
       ));
     }
   }
-  let wide = service_id_wide(keyspace.id().get(), EngineId::PG, 42);
-  assert_eq!(wide, format!("anydb_ks{}_pg_slot_42", keyspace.id().get()));
-  assert!(SafePointRegistration::is_namespaced(
-    keyspace.id().get(),
-    &wide
-  ));
   Ok(())
 }
 
@@ -134,67 +125,23 @@ fn safe_point_floor_clamps_advance_and_rejects_behind_floor() -> TestResult {
     Err(Error::SafePointBehindFloor { .. })
   ));
 
-  let mut lease = SafePointLease::new(reg.clone(), t200, SAFE_POINT_TTL_S, 0);
-  lease.renew_if_due(&mut gc)?;
-  assert_eq!(gc.barrier_floor(Instant::now()), Some(tso_to_hlc(t200)));
   assert_eq!(reg.release(&mut gc)?, Tso::ZERO);
   Ok(())
 }
 
 #[test]
-fn delete_range_respects_keyspace_bounds() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockKvCluster::new();
-    let ks1 = cluster.register_keyspace("ks1")?;
-    let ks2 = cluster.register_keyspace("ks2")?;
-    let store = cluster.store();
+fn validate_keyspace_range_accepts_non_empty_and_rejects_inverted_bounds() -> TestResult {
+  let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
+  validate_keyspace_range(&keyspace, b"a", b"c")?;
+  validate_keyspace_range(&keyspace, b"", b"")?;
 
-    let k1a = ks1.pack_key(b"a");
-    let k1b = ks1.pack_key(b"b");
-    let k2a = ks2.pack_key(b"a");
-    let fence_li = [
-      store.shard_fence(&k1a)?,
-      store.shard_fence(&k1b)?,
-      store.shard_fence(&k2a)?,
-    ];
-    store
-      .write_batch(
-        &fence_li,
-        &[
-          WriteItem {
-            key: k1a,
-            op: WriteOp::Put(b"1".to_vec()),
-            cond: WriteCond::IfAbsent,
-          },
-          WriteItem {
-            key: k1b,
-            op: WriteOp::Put(b"2".to_vec()),
-            cond: WriteCond::IfAbsent,
-          },
-          WriteItem {
-            key: k2a,
-            op: WriteOp::Put(b"keep".to_vec()),
-            cond: WriteCond::IfAbsent,
-          },
-        ],
-        None,
-      )
-      .await?;
-
-    let gc = GcSafePoint::new(ks1.id().get());
-    assert!(matches!(
-      gc.delete_range(&store, &ks2, b"", b"", None).await,
-      Err(Error::SafePointMismatch)
-    ));
-    let removed = gc.delete_range(&store, &ks1, b"a", b"c", None).await?;
-    assert_eq!(removed, 2);
-    assert_eq!(store.get(&ks1.pack_key(b"a"), None, None).await?, None);
-    assert_eq!(
-      store.get(&ks2.pack_key(b"a"), None, None).await?,
-      Some(b"keep".to_vec())
-    );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
+  assert!(matches!(
+    validate_keyspace_range(&keyspace, b"a", b"a"),
+    Err(Error::Type(_))
+  ));
+  assert!(matches!(
+    validate_keyspace_range(&keyspace, b"c", b"a"),
+    Err(Error::Type(_))
+  ));
   Ok(())
 }

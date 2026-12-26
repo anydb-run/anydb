@@ -1,13 +1,8 @@
-use anydb_base::{LockStrength, PrivFlag, SqlType, TableId, TierPolicy};
+use anydb_base::{LockStrength, PrivFlag, TableId, TierPolicy};
 use anydb_gen::{
-  ExecStat, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
-  ReplicaReadMode, RuntimeExplain, ScanCache, ScanDetail, ScanExplain, ScanOperator, explain,
+  ExplainOption, NamedExplain, NodeStat, RelationName, RuntimeExplain, ScanExplain, explain,
 };
-use anydb_plan::{
-  ConflictAction, JoinNode, PlanId, PlanIr, PlanNode, ScanNode,
-  opt::{PlanCost, PushdownSplitter, SplitterCtx},
-};
-use anydb_sql_dialect::PgDialect;
+use anydb_plan::{ConflictAction, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, opt::PlanCost};
 use anydb_sql_ir::JoinKind;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
@@ -164,52 +159,14 @@ fn explain_without_analyze_has_no_actual_field() {
 }
 
 #[test]
-fn scan_pushdown_is_attached_and_rendered() {
+fn scan_stats_are_attached_and_rendered() {
   let plan = sample_plan();
   let plan_ref = plan.as_ref();
-  let mut scan = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
-    .split(plan_ref.root)
-    .map_or_else(
-      |_| ScanExplain::default(),
-      |push| ScanExplain::from_pushdown(&push, None),
-    );
-  scan
-    .operator_li
-    .push(ScanOperator::new("TypeTopN").with_detail("partition_by", "org_id"));
-  scan.region_cnt = 3;
-  scan.bucket_cnt = 12;
-  scan.bucket_ver = 9;
-  scan.scan_cache = ScanCache {
-    hit: 5,
-    miss: 1,
-    ..ScanCache::default()
-  };
-  scan.replica_read = ReplicaRead {
-    mode: ReplicaReadMode::Mixed,
-    busy_threshold_ms: 2,
-    follower_read: 4,
-    leader_read: 4,
-  };
-  scan.rc_check_ts = 4_200;
-  scan.paging = Paging {
-    round: 2,
-    first_batch_row: 1024,
-    max_batch_row: 4096,
-  };
-  scan.scan_detail = ScanDetail {
-    block_cache_hit_cnt: 8,
-    processed_version_cnt: 64,
-    ..ScanDetail::default()
-  };
-  scan.lock_resolver = LockResolver {
-    resolve_lock_ms: 3,
-    resolved_lock_cnt: 1,
-  };
-  scan.exec = ExecStat {
+  let scan = ScanExplain {
     request_cnt: 2,
-    total_ms: 5,
-    process_ms: 4,
-    cpu_us: 9,
+    key_scanned: 64,
+    byte_read: 4096,
+    cache_hit: 8,
   };
   let text = explain(
     &plan_ref,
@@ -225,25 +182,30 @@ fn scan_pushdown_is_attached_and_rendered() {
     .and_then(|entry_li| entry_li.first())
     .and_then(|entry| entry.get("Plan"))
     .expect("plan");
-  let scan_json = plan_json.get("ScanPushdown").expect("scan pushdown");
-  let operators = scan_json
-    .get("Operators")
-    .and_then(|v| v.as_array())
-    .expect("Operators array");
+  let scan_json = plan_json.get("ScanStats").expect("scan stats");
   assert_eq!(
-    operators
-      .first()
-      .and_then(|op| op.get("Operator"))
-      .and_then(|v| v.as_str()),
-    Some("TableScan")
+    scan_json.get("RequestCount").and_then(|v| v.as_u64()),
+    Some(2)
   );
-  assert!(text.contains("ScanPushdown"));
-  assert!(text.contains("TableScan"));
-  assert!(text.contains("partition_by"));
-  assert!(text.contains("block_cache_hit_cnt"));
-  assert!(text.contains("processed_versions"));
-  assert!(text.contains("LockResolver"));
-  assert!(text.contains("ExecStats"));
+  assert_eq!(
+    scan_json.get("KeyScanned").and_then(|v| v.as_u64()),
+    Some(64)
+  );
+  assert_eq!(
+    scan_json.get("BytesRead").and_then(|v| v.as_u64()),
+    Some(4096)
+  );
+  assert_eq!(scan_json.get("CacheHit").and_then(|v| v.as_u64()), Some(8));
+
+  let plain_text = explain(
+    &plan_ref,
+    &explain_option(&[("analyze", "true"), ("scan", "true"), ("format", "text")]),
+    &(),
+    &(),
+    Some(&scan),
+  )
+  .expect("text scan explain");
+  assert!(plain_text.contains("ScanStats request_cnt=2 key_scanned=64 byte_read=4096 cache_hit=8"));
 }
 
 #[test]
@@ -349,66 +311,4 @@ fn summary_off_suppresses_planning_and_execution_time() {
   .expect("json");
   assert!(!text.contains("Planning Time"));
   assert!(!text.contains("Execution Time"));
-}
-
-#[test]
-fn scan_pushdown_is_bottom_up_and_range_is_real() {
-  use anydb_expr::{BinaryOp, ExprNode};
-  use anydb_plan::ExprTy;
-  let mut plan = PlanIr::new();
-  let col = plan
-    .push_expr(
-      ExprNode::Column(0),
-      ExprTy {
-        sql_type: SqlType::Int8,
-        nullable: false,
-      },
-    )
-    .expect("column");
-  let lit = plan
-    .push_expr(
-      ExprNode::Int4(7),
-      ExprTy {
-        sql_type: SqlType::Int4,
-        nullable: false,
-      },
-    )
-    .expect("literal");
-  let pred = plan
-    .push_expr(
-      ExprNode::Binary {
-        op: BinaryOp::Eq,
-        left: col,
-        right: lit,
-      },
-      ExprTy {
-        sql_type: SqlType::Bool,
-        nullable: true,
-      },
-    )
-    .expect("expr");
-  let scan = plan
-    .push_node(PlanNode::Scan(Box::new(ScanNode {
-      table_id: TableId::new(1),
-      schema_sig: 1,
-      col_li: 0..0,
-      key_slot: Some(0),
-      sys_col_li: Vec::new(),
-      filter: Some(pred),
-      tier_policy: TierPolicy::HOT_ONLY,
-      order_li: Vec::new(),
-    })))
-    .expect("scan");
-  let plan = plan.with_root(scan);
-  let plan_ref = plan.as_ref();
-  let push = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
-    .split(plan.root())
-    .expect("split");
-  let scan = ScanExplain::from_pushdown(&push, None);
-  let op_li: Vec<&str> = scan.operator_li.iter().map(|op| op.op.as_str()).collect();
-  assert_eq!(op_li, ["TableScan", "Selection"]);
-  let range = scan.range_li.first().expect("range");
-  assert_ne!(range.start_key, "00");
-  assert_ne!(range.end_key, "ff");
-  assert_ne!(range.start_key, range.end_key);
 }

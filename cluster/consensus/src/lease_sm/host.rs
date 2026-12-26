@@ -34,41 +34,20 @@ pub const TAG_LEASE: u8 = 0x01;
 /// Multiplexed consensus proposal tag for topology commands.
 pub const TAG_TOPO: u8 = 0x02;
 
-const JOINT_SNAP_MAGIC: [u8; 2] = *b"WS";
 pub(super) const LEASE_PROPOSE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const MAX_IN_FLIGHT_PROPOSE: usize = 4096;
 const MAX_EARLY_OUTCOMES: usize = 256;
 const COMPACT_SLOT_STRIDE: u64 = 64;
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Packs lease and topology snapshots into `[b'W', b'S', lease_len_u32_le, lease_bytes, topo_bytes]`.
-pub fn pack_joint_snapshot(lease_bytes: &[u8], topo_bytes: &[u8]) -> SpiDriverResult<Vec<u8>> {
-  let lease_len = u32::try_from(lease_bytes.len())
-    .map_err(|_| SpiDriverErr::Internal("joint lease snapshot exceeds u32::MAX bytes".into()))?;
-  let mut out = Vec::with_capacity(6 + lease_bytes.len() + topo_bytes.len());
-  out.extend_from_slice(&JOINT_SNAP_MAGIC);
-  out.extend_from_slice(&lease_len.to_le_bytes());
-  out.extend_from_slice(lease_bytes);
-  out.extend_from_slice(topo_bytes);
-  Ok(out)
-}
-
-/// Borrowed `(lease_bytes, topo_bytes)` slices unpacked from a joint snapshot container.
-pub type JointSnapPair<'a> = (&'a [u8], &'a [u8]);
-
-/// Unpacks `[b'W', b'S', lease_len_u32_le, lease_bytes, topo_bytes]` into `(lease_bytes, topo_bytes)`.
-pub fn unpack_joint_snapshot(raw: &[u8]) -> SpiDriverResult<JointSnapPair<'_>> {
-  if raw.len() < 6 || raw[..2] != JOINT_SNAP_MAGIC {
-    return Err(SpiDriverErr::TornLog { offset: 0 });
-  }
-  let lease_len = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
-  let split_at = 6_usize
-    .checked_add(lease_len)
-    .ok_or(SpiDriverErr::TornLog { offset: 0 })?;
-  if split_at > raw.len() {
-    return Err(SpiDriverErr::TornLog { offset: 0 });
-  }
-  Ok((&raw[6..split_at], &raw[split_at..]))
+/// Typed `icode` joint snapshot container unifying lease and topology state machines.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct WireJointSnapshot<B = Vec<u8>> {
+  /// Encoded lease state machine snapshot payload.
+  pub lease_bytes: B,
+  /// Encoded witness topology snapshot payload.
+  pub topo_bytes: B,
 }
 
 /// Lease operations routed from `SVC_LEASE` RPC or local cores to core 0's [`LeaseStateMachine`].
@@ -198,11 +177,11 @@ pub fn decode_lease_op(method_id: u32, payload: &[u8]) -> RpcResult<Option<Witne
 /// Sink receiving topology-tagged consensus events stripped of the multiplexing header.
 pub trait WitnessTopoSink {
   /// Delivers a topology snapshot image extracted from the joint snapshot container.
-  fn on_snapshot(&self, through: SpiSlot, state_byte: Vec<u8>);
+  fn on_snapshot(&self, through: SpiSlot, state_byte: Vec<u8>) -> SpiDriverResult<()>;
   /// Delivers a committed configuration change slot.
   fn on_config_changed(&self, slot: SpiSlot);
   /// Delivers a `TAG_TOPO` committed payload (with `TAG_TOPO` stripped).
-  fn on_commit(&self, slot: SpiSlot, payload: Vec<u8>);
+  fn on_commit(&self, slot: SpiSlot, payload: Vec<u8>) -> SpiDriverResult<()>;
   /// Delivers latest witness committed frontier and fencing state.
   fn on_state(&self, committed_slot: Option<SpiSlot>, fenced: bool);
   /// Delivers a dropped `TAG_TOPO` proposal key and reason for immediate rejection.
@@ -343,14 +322,21 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
           through,
           state_byte,
         } => {
-          let (lease_bytes, topo_bytes) = match unpack_joint_snapshot(&state_byte) {
-            Ok(p) => p,
-            Err(err) => {
-              self.corrupt_err = Some(err);
+          let joint: WireJointSnapshot = match icode::decode(&state_byte) {
+            Ok(j) => j,
+            Err(_) => {
+              self.corrupt_err = Some(SpiDriverErr::TornLog { offset: 0 });
               break;
             }
           };
-          if let Err(err) = self.lease_sm.apply_snapshot(through, lease_bytes, now) {
+          if let Err(err) = self
+            .lease_sm
+            .apply_snapshot(through, &joint.lease_bytes, now)
+          {
+            self.corrupt_err = Some(err);
+            break;
+          }
+          if let Err(err) = self.topo_sink.on_snapshot(through, joint.topo_bytes) {
             self.corrupt_err = Some(err);
             break;
           }
@@ -359,7 +345,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
               .last_compacted_slot
               .map_or(through.0, |p| p.max(through.0)),
           );
-          self.topo_sink.on_snapshot(through, topo_bytes.to_vec());
         }
         ConsensusEvent::ConfigChanged { slot } => {
           if let Err(err) = self.lease_sm.apply_config_slot(slot) {
@@ -377,6 +362,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
         ConsensusEvent::Commit(entry) => {
           let key = SpiValueKey {
             origin: entry.key.origin,
+            incarnation: entry.key.incarnation,
             seq: entry.key.seq,
           };
           match entry.payload.first().copied() {
@@ -390,10 +376,14 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
                 self.corrupt_err = Some(err);
                 break;
               }
-              self.seen_topo_commit = true;
-              self
+              if let Err(err) = self
                 .topo_sink
-                .on_commit(entry.slot, entry.payload[1..].to_vec());
+                .on_commit(entry.slot, entry.payload[1..].to_vec())
+              {
+                self.corrupt_err = Some(err);
+                break;
+              }
+              self.seen_topo_commit = true;
             }
             _ => {
               self.corrupt_err = Some(SpiDriverErr::TornLog { offset: 0 });
@@ -408,10 +398,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
         }
       }
     }
-    self.topo_sink.on_state(
-      self.witness.committed_slot().map(|s| SpiSlot(s.0)),
-      self.witness.is_fenced(),
-    );
+    let fenced = self.witness.is_fenced() || self.corrupt_err.is_some();
+    let committed_slot = if fenced {
+      None
+    } else {
+      self.witness.committed_slot().map(|s| SpiSlot(s.0))
+    };
+    self.topo_sink.on_state(committed_slot, fenced);
     for w in wake_li {
       w.wake();
     }
@@ -488,13 +481,10 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
           }
         };
         let topo_bytes = get_topo_snap();
-        let packed = match pack_joint_snapshot(&lease_bytes, &topo_bytes) {
-          Ok(p) => p,
-          Err(err) => {
-            h.corrupt_err = Some(err);
-            return;
-          }
-        };
+        let packed = icode::encode(&WireJointSnapshot {
+          lease_bytes: lease_bytes.as_slice(),
+          topo_bytes: topo_bytes.as_slice(),
+        });
         (through, packed)
       };
       let comp_fut = timeout(

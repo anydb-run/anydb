@@ -105,11 +105,10 @@ impl StealBackend {
     for part in [self.table.0, self.table.1, self.table.2] {
       key.extend_from_slice(&part.to_be_bytes());
     }
-    let mut raw = Vec::with_capacity(4 + 32);
-    raw.extend_from_slice(&[2, 0, 0, 32]);
+    let mut raw = Vec::with_capacity(32);
     raw.extend_from_slice(&OWNER_B);
-    raw.extend_from_slice(&2_u64.to_be_bytes());
-    raw.extend_from_slice(&u64::MAX.to_be_bytes());
+    raw.extend_from_slice(&2_u64.to_le_bytes());
+    raw.extend_from_slice(&u64::MAX.to_le_bytes());
     let res = commit_mutation_li(
       &self.inner,
       vec![CatalogMutation::put(&key, &raw)],

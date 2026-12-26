@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 
-use anydb_base::{EnvelopeReader, EnvelopeWriter, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::CatalogMutation;
 use anydb_spi_kv::KvStore;
 use ihash::HashSet;
@@ -20,8 +20,8 @@ use super::{
 };
 use crate::error::{Error, Result};
 
-/// Envelope version of one durable table lock.
-const TABLE_LOCK_VER: u8 = 2;
+/// Fixed byte length of one durable table lock (`owner_id(16B) + epoch(8B) + expire_ts_ms(8B)`).
+const TABLE_LOCK_LEN: usize = 32;
 
 /// Table-level lock codec and strict-liveness specification (`SYS_DDL_JOB`).
 struct TableSpec;
@@ -39,32 +39,34 @@ impl<B: KvStore> LeaseSpec<B> for TableSpec {
   }
 
   fn decode(raw: &[u8]) -> Result<LeaseRecord> {
-    let mut envelope = EnvelopeReader::parse(raw)?;
-    if envelope.version() != TABLE_LOCK_VER {
-      return Err(Error::InvalidJob("unknown table lock version"));
+    if raw.len() != TABLE_LOCK_LEN {
+      return Err(Error::InvalidJob("invalid table lock length"));
     }
-    let (owner, epoch, expire_ts_ms) = {
-      let core = envelope.core();
-      let owner = core.u128()?.to_be_bytes();
-      (owner, core.u64()?, core.u64()?)
-    };
-    while envelope.next_tlv(&[])?.is_some() {}
+    let (owner_raw, tail) = raw
+      .split_at_checked(16)
+      .ok_or(Error::InvalidJob("invalid table lock owner"))?;
+    let owner: [u8; 16] = owner_raw
+      .try_into()
+      .map_err(|_| Error::InvalidJob("invalid table lock owner"))?;
+    let (chunks, rem) = tail.as_chunks::<8>();
+    if !rem.is_empty() || chunks.len() != 2 {
+      return Err(Error::InvalidJob("invalid table lock timestamps"));
+    }
     Ok(LeaseRecord {
       owner_id: LeaseOwnerId::new(owner),
-      epoch,
-      expire_ts_ms,
+      epoch: u64::from_le_bytes(chunks[0]),
+      expire_ts_ms: u64::from_le_bytes(chunks[1]),
     })
   }
 
   fn encode(record: LeaseRecord) -> Result<Vec<u8>> {
-    let mut out = EnvelopeWriter::new(TABLE_LOCK_VER, 0);
-    {
-      let core = out.core()?;
-      core.u128(u128::from_be_bytes(record.owner_id.get()));
-      core.u64(record.epoch);
-      core.u64(record.expire_ts_ms);
-    }
-    Ok(out.finish()?)
+    let mut out = [0_u8; TABLE_LOCK_LEN];
+    let (owner_dst, tail) = out.split_at_mut(16);
+    owner_dst.copy_from_slice(&record.owner_id.get());
+    let (chunks, _) = tail.as_chunks_mut::<8>();
+    chunks[0] = record.epoch.to_le_bytes();
+    chunks[1] = record.expire_ts_ms.to_le_bytes();
+    Ok(out.to_vec())
   }
 }
 

@@ -170,13 +170,6 @@ fn validate_envelope<D: UdpDriver + 'static, S: SnapSpoolStore>(
     Msg::RecordReq { step, .. } if !(FIRST_STEP..=MAX_STEP).contains(step) => {
       Err("record request step out of bounds")
     }
-    Msg::HigherSlotReject {
-      rejected_slot,
-      higher_slot,
-      ..
-    } if *higher_slot <= *rejected_slot => {
-      Err("higher slot reject must reference higher_slot > rejected_slot")
-    }
     _ => Ok(()),
   }
 }

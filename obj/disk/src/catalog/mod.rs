@@ -1,7 +1,7 @@
 //! Persistent tiered immutable LSM object catalog built on `prefix_block`, `eliasfano`, and `zerocopy`.
 
 mod cursor;
-mod format;
+pub(crate) mod format;
 mod index;
 mod lsm;
 mod wal;
@@ -15,7 +15,7 @@ pub use index::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogIndex, CheckpointMeta,
 };
-pub(crate) use lsm::{CATALOG_MAN_FILE, CATALOG_MAN_TMP_FILE, CatalogLsm, FlushReq};
+pub(crate) use lsm::{CATALOG_MAN_FILE, CatalogLsm, FlushReq, clean_catalog_leftovers};
 pub(crate) use wal::{WalWriter, read_wal_tail_streaming};
 
 /// Unassigned volume identifier (`0` reserved; active packed segment volumes use `seg_id + 1`).
@@ -111,10 +111,8 @@ pub(crate) enum CommitOp {
     offset: u64,
     size_byte: u64,
     stored_len: u32,
-    key_len: u16,
     obj_gen: u64,
     etag: u64,
-    checksum_alg: u8,
     checksum_val: u32,
     epoch: u64,
     meta_flags: u8,
@@ -131,8 +129,7 @@ pub(crate) enum CommitOp {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub(crate) struct CommitRecord {
   pub(crate) lsn: u64,
-  pub(crate) fence_scope: Option<String>,
-  pub(crate) fence_epoch: u64,
+  pub(crate) fence: Option<(String, u64)>,
   pub(crate) op: CommitOp,
 }
 

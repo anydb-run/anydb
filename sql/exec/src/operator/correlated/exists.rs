@@ -1,12 +1,14 @@
-use super::*;
-use super::exists_generic::{ExistsGeneric, insert_exists_generic};
-use super::exists_int::init_decorrelated_exists_int;
-use super::key::{
-  direct_col_slot, encode_inner_key_into_agg, encode_inner_key_slot_li, encode_inner_key_sync,
-  eval_key_expr_sync, expr_has_column, expr_summary_deterministic, is_inner_payload_col,
-  scalar_expr_may_signal,
+use super::{
+  exists_generic::{ExistsGeneric, insert_exists_generic},
+  exists_int::init_decorrelated_exists_int,
+  key::{
+    direct_col_slot, encode_inner_key_into_agg, encode_inner_key_slot_li, encode_inner_key_sync,
+    eval_key_expr_sync, expr_has_column, expr_summary_deterministic, is_inner_payload_col,
+    scalar_expr_may_signal,
+  },
+  plan::{DecorrelatedExists, ScalarAggKey},
+  *,
 };
-use super::plan::{DecorrelatedExists, ScalarAggKey};
 
 /// Deduplicated compact inner payload rows keyed by encoded correlation key.
 pub(super) type ExistsRowMap = ExistsTable;
@@ -335,10 +337,23 @@ fn insert_two_distinct_owned(
 fn binary_ne_safe(ty: SqlType) -> bool {
   matches!(
     ty,
-    SqlType::Bool | SqlType::Int1 | SqlType::Uint1 | SqlType::Int2 | SqlType::Uint2
-      | SqlType::Int4 | SqlType::Uint4 | SqlType::Int8 | SqlType::Uint8
-      | SqlType::Int128 | SqlType::Uint128 | SqlType::Date | SqlType::Time
-      | SqlType::Timestamp | SqlType::Oid | SqlType::Uuid | SqlType::Bytea
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::Oid
+      | SqlType::Uuid
+      | SqlType::Bytea
       | SqlType::Numeric
   )
 }
@@ -517,9 +532,6 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if exists.int_table.is_some() || exists.set.is_some() || exists.row_map.is_some() {
-    return Ok(());
-  }
-  if super::exists_partial::init_decorrelated_exists_partial(exists, ctx).await? {
     return Ok(());
   }
   if init_decorrelated_exists_int(exists, ctx).await? {
@@ -716,7 +728,7 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   }
   if payload_mode {
     exists.row_map = match (two_distinct, generic, summary) {
-      (Some(table), _, _) => Some(ExistsTable::TwoDistinct(table)),
+      (Some(table), ..) => Some(ExistsTable::TwoDistinct(table)),
       (_, Some(table), _) => Some(ExistsTable::Generic(table)),
       (_, _, Some(table)) => Some(ExistsTable::Summary(table)),
       _ => None,

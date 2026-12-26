@@ -1,9 +1,9 @@
 //! Stateless KV-backed HNSW vector index.
 //!
 //! The module separates the distance kernel, the wire/key codec, the
-//! deterministic level layout and the TiKV interaction so each can be reviewed
-//! on its own. The authoritative state of an index lives in TiKV; the graph is
-//! hydrated, merged and searched from a single snapshot.
+//! deterministic level layout and the KV interaction so each can be reviewed
+//! on its own. The authoritative state of an index lives in the KV store; the
+//! graph is hydrated, merged and searched from a single snapshot.
 
 mod codec;
 mod graph;

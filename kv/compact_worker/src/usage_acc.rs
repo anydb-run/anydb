@@ -4,8 +4,16 @@
 //! org_id, space_id)` arrive contiguously in the merge stream. Accounting therefore uses constant
 //! `O(1)` stack registers, zero hash maps, and zero extra disk I/O.
 
+use anydb_kv_compact_spi::map_obj_err;
+use anydb_spi_compact::CompactResult;
+use anydb_spi_obj::ObjKey;
+use anydb_spi_type::JobId;
+use crc32c_simd::crc32c;
+
 /// Encoded header length for canonical `(space_kind, org_id, space_id, kind_tag)` keys.
 pub const ORD_SPACE_HEADER_LEN: usize = 18;
+const USAGE_REPORT_MAGIC: [u8; 4] = *b"AUSG";
+const USAGE_REPORT_VER: u16 = 1;
 
 /// Logical kind discriminator for a tenant space entry (`data` vs `meta`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,4 +210,61 @@ const fn add_entry(acc: &mut SpaceUsageDelta, kind: SpaceEntryKind, bytes: u64) 
       acc.meta_byte = acc.meta_byte.saturating_add(bytes);
     }
   }
+}
+
+/// Composite production classifier routing `b'x'` keyspace keys through [`KeyspacePrefixClassifier`]
+/// and 18-byte clustered tenant keys through [`OrdSpaceClassifier`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProdSpaceClassifier;
+
+impl SpaceKeyClassifier for ProdSpaceClassifier {
+  #[inline]
+  fn classify(&self, key: &[u8], val: &[u8]) -> Option<(SpaceKey, SpaceEntryKind)> {
+    if key.first() == Some(&b'x') {
+      KeyspacePrefixClassifier.classify(key, val)
+    } else {
+      OrdSpaceClassifier.classify(key, val)
+    }
+  }
+}
+
+pub(crate) fn push_or_merge_space_delta(out: &mut Vec<SpaceUsageDelta>, delta: SpaceUsageDelta) {
+  if let Some(last) = out.last_mut()
+    && last.space == delta.space
+  {
+    last.data_byte = last.data_byte.saturating_add(delta.data_byte);
+    last.meta_byte = last.meta_byte.saturating_add(delta.meta_byte);
+    last.obj_cnt = last.obj_cnt.saturating_add(delta.obj_cnt);
+    return;
+  }
+  out.push(delta);
+}
+
+pub(crate) fn bottommost_usage_key(scope: &str, job_id: JobId) -> CompactResult<ObjKey> {
+  ObjKey::parse(&format!(
+    "compactions/{scope}/usage/{:020}.ausg",
+    job_id.get()
+  ))
+  .map_err(map_obj_err)
+}
+
+pub(crate) fn encode_bottommost_usage_report(job_id: JobId, deltas: &[SpaceUsageDelta]) -> Vec<u8> {
+  let cnt = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
+  let mut out = Vec::with_capacity(20 + (cnt as usize) * 41 + 4);
+  out.extend_from_slice(&USAGE_REPORT_MAGIC);
+  out.extend_from_slice(&USAGE_REPORT_VER.to_le_bytes());
+  out.extend_from_slice(&0_u16.to_le_bytes());
+  out.extend_from_slice(&job_id.get().to_le_bytes());
+  out.extend_from_slice(&cnt.to_le_bytes());
+  for d in deltas.iter().take(cnt as usize) {
+    out.push(d.space.space_kind);
+    out.extend_from_slice(&d.space.org_id.to_le_bytes());
+    out.extend_from_slice(&d.space.space_id.to_le_bytes());
+    out.extend_from_slice(&d.data_byte.to_le_bytes());
+    out.extend_from_slice(&d.meta_byte.to_le_bytes());
+    out.extend_from_slice(&d.obj_cnt.to_le_bytes());
+  }
+  let sum = crc32c(&out);
+  out.extend_from_slice(&sum.to_le_bytes());
+  out
 }

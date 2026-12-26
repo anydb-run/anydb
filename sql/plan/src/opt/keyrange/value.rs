@@ -57,7 +57,7 @@ fn param_range_value(value: &ParamValue<'_>) -> Option<RangeValue> {
     ParamValue::Uint(value) => Some(RangeValue::Uint(u128::from(*value))),
     ParamValue::Float(bits) => Some(RangeValue::Float(f64::from_bits(*bits))),
     ParamValue::Bool(value) => Some(RangeValue::Bool(*value)),
-    // Decimal and temporal key bounds need their TiKV payload, so an
+    // Decimal and temporal key bounds require exact typed range encoding, so an
     // unpruned predicate is safer than an approximate range.
     ParamValue::Numeric(_)
     | ParamValue::NumericDecimal(_)
@@ -109,7 +109,7 @@ pub(super) fn literal_value(
     ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
       Slot::Literal(BoundValue::Text(text)) => Some(RangeValue::Raw(Vec::from(text.as_bytes()))),
       Slot::Literal(BoundValue::Bytea(raw)) => Some(RangeValue::Raw(raw.clone())),
-      // `numeric` and temporal bounds need their TiKV payload, so they are
+      // `numeric` and temporal bounds require exact typed encoding, so they are
       // not pruned rather than encoded incorrectly.
       Slot::Literal(BoundValue::Numeric(_))
       | Slot::Literal(BoundValue::Date(_))

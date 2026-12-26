@@ -15,7 +15,7 @@ use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
-  StreamGetReq, VolKind, VolResult, VolStore,
+  StreamGetReq, StreamPutInit, VolKind, VolResult, VolStore,
 };
 use hio::Runtime;
 
@@ -308,6 +308,142 @@ fn rv54_03_stream_get_range_verifies_block_bitrot_before_delivering_bytes() {
       delivered.get(),
       0,
       "stream_get must not emit unverified corrupted bytes"
+    );
+  });
+}
+
+#[test]
+fn os5_03_full_raw_get_stream_verifies_bitrot_before_delivering_and_single_lock_put() {
+  let dir = CleanDir(temp_root("os5-03-full-bitrot"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let seg_bytes = 4 * 1024 * 1024_u64;
+    let mem = MemVolStore::new(SUPERBLOCK_GUARD_SIZE as u64 + 4 * seg_bytes, 4096).unwrap();
+    let vol = CountingVol::new(mem.clone());
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol, seg_bytes)
+      .await
+      .unwrap();
+
+    // Verify put_stream acquires the write lock only once instead of pre-checking under a second lock.
+    let total_len = 512 * 1024_usize;
+    let payload: Vec<u8> = (0..total_len)
+      .map(|i| ((i * 23 + 5) & 0xff) as u8)
+      .collect();
+    let key0 = ObjKey::parse("os5_03/full-blk0").unwrap();
+    let (locks_before, _) = store.lock_and_probe_stats();
+    let mut part_idx = 0_usize;
+    let chunk_sz = 128 * 1024_usize;
+    store
+      .put_stream(
+        StreamPutInit {
+          chunk_byte: chunk_sz,
+          ..StreamPutInit::new(
+            key0.clone(),
+            PutCond::if_absent().with_codec(CodecKind::Raw),
+          )
+          .with_checksum_alg(ChecksumAlg::Crc32c)
+        },
+        || {
+          let slice = if part_idx * chunk_sz < total_len {
+            let start = part_idx * chunk_sz;
+            let end = (start + chunk_sz).min(total_len);
+            part_idx += 1;
+            Some(payload[start..end].to_vec())
+          } else {
+            None
+          };
+          async move { Ok(slice) }
+        },
+      )
+      .await
+      .unwrap();
+    let (locks_after, _) = store.lock_and_probe_stats();
+    assert_eq!(
+      locks_after - locks_before,
+      1,
+      "put_stream must acquire the file write lock exactly once"
+    );
+
+    // Flip 1 bit in block #0 (offset 100): full raw get_stream must deliver 0 bytes before Corrupt.
+    let entry0 = store.catalog_entry(&key0).await.unwrap().unwrap();
+    let frame_abs0 = SUPERBLOCK_GUARD_SIZE as u64 + (entry0.vol_id - 1) * seg_bytes + entry0.offset;
+    let bit_abs0 = frame_abs0 + 32 + u64::from(entry0.key_len) + 100;
+    let page_off0 = (bit_abs0 / 4096) * 4096;
+    let mut page0 = vec![0_u8; 4096];
+    mem.read_at(page_off0, &mut page0).await.unwrap();
+    page0[(bit_abs0 - page_off0) as usize] ^= 0x01;
+    mem.write_at(page_off0, &page0).await.unwrap();
+
+    let delivered0 = Rc::new(Cell::new(0_usize));
+    let delivered0_ref = Rc::clone(&delivered0);
+    let err0 = store
+      .get_stream(
+        StreamGetReq {
+          range: None,
+          chunk_byte: 16 * 1024,
+          ..StreamGetReq::new(key0)
+        },
+        |chunk| {
+          delivered0_ref.set(delivered0_ref.get() + chunk.len());
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap_err();
+    assert!(matches!(err0, ObjErr::Corrupt { .. }), "got {err0:?}");
+    assert_eq!(
+      delivered0.get(),
+      0,
+      "full raw get_stream must deliver 0 bytes when block 0 fails bitrot verification"
+    );
+
+    // Write a second 512 KiB Raw object and flip 1 bit in block #2: blocks 0..2 (256 KiB) are
+    // verified and delivered, while 0 bytes of corrupt block #2 are delivered.
+    let key2 = ObjKey::parse("os5_03/full-blk2").unwrap();
+    store
+      .put(
+        &key2,
+        &payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
+      .await
+      .unwrap();
+    let entry2 = store.catalog_entry(&key2).await.unwrap().unwrap();
+    let frame_abs2 = SUPERBLOCK_GUARD_SIZE as u64 + (entry2.vol_id - 1) * seg_bytes + entry2.offset;
+    let bit_abs2 = frame_abs2 + 32 + u64::from(entry2.key_len) + (2 * 128 * 1024 + 100);
+    let page_off2 = (bit_abs2 / 4096) * 4096;
+    let mut page2 = vec![0_u8; 4096];
+    mem.read_at(page_off2, &mut page2).await.unwrap();
+    page2[(bit_abs2 - page_off2) as usize] ^= 0x02;
+    mem.write_at(page_off2, &page2).await.unwrap();
+
+    let delivered2 = Rc::new(Cell::new(0_usize));
+    let delivered2_ref = Rc::clone(&delivered2);
+    let err2 = store
+      .get_stream(
+        StreamGetReq {
+          range: None,
+          chunk_byte: 16 * 1024,
+          ..StreamGetReq::new(key2)
+        },
+        |chunk| {
+          delivered2_ref.set(delivered2_ref.get() + chunk.len());
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap_err();
+    assert!(matches!(err2, ObjErr::Corrupt { .. }), "got {err2:?}");
+    assert_eq!(
+      delivered2.get(),
+      2 * 128 * 1024,
+      "full raw get_stream must stop before delivering any byte of corrupt block 2"
     );
   });
 }

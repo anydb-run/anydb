@@ -109,7 +109,7 @@ const _: [(); CANCEL_SIGNAL_LEN] = [(); size_of::<CancelSignalWire>()];
 
 /// Per-keyspace GC coordinator lease.
 ///
-/// The holder is a process-unique 128-bit nonce and expiry is a PD TSO physical
+/// The holder is a process-unique 128-bit nonce and expiry is a TSO physical
 /// millisecond, so two stateless compute nodes can never both believe they own
 /// the same lease because of a reused core number or local clock drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,7 +118,7 @@ pub struct GcLease {
   pub owner_id: LeaseOwnerId,
   /// Monotonic lease generation used to fence stale owners.
   pub lease_epoch: u64,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
 }
 
@@ -183,7 +183,7 @@ impl GcLease {
     })
   }
 
-  /// Whether the lease is still valid at a PD TSO physical millisecond.
+  /// Whether the lease is still valid at a TSO physical millisecond.
   #[inline]
   pub const fn is_live(&self, now_ms: u64) -> bool {
     self.expire_ts_ms > now_ms
@@ -197,9 +197,9 @@ pub struct NodeLease {
   pub node_id: NodeId,
   /// Process-unique owner nonce.
   pub owner_id: LeaseOwnerId,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
-  /// Control-plane CDC watermark this node has applied, as a PD TSO.
+  /// Control-plane CDC watermark this node has applied, as a TSO.
   ///
   /// A DDL convergence barrier waits until every live node reports a value at
   /// least the commit timestamp of the change, which is globally comparable
@@ -247,7 +247,7 @@ pub struct DdlLease {
   pub owner_id: LeaseOwnerId,
   /// Monotonic lease generation used to fence stale owners.
   pub lease_epoch: u64,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Job currently scheduled by the owner.
   pub job_id: u64,
@@ -356,7 +356,7 @@ pub struct AdvisoryLock {
   pub owner_id: LeaseOwnerId,
   /// Explicit tag describing whether `owner_id` embeds a node identifier.
   pub owner_kind: LeaseOwnerKind,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Key space of `lock_id`.
   pub kind: AdvisoryKind,
@@ -445,7 +445,7 @@ impl AdvisoryLock {
 pub struct SubLease {
   /// Process-unique lease owner.
   pub owner_id: LeaseOwnerId,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Subscription slot identifier.
   pub slot_id: u64,
@@ -576,7 +576,7 @@ impl CancelAuth {
 pub struct CancelSignal {
   /// Process-unique origin nonce.
   pub origin_id: LeaseOwnerId,
-  /// PD TSO physical expiry in milliseconds.
+  /// TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Target process identifier.
   pub pid: u32,

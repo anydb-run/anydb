@@ -1,7 +1,5 @@
 //! RFC 5256 base-subject normalization, header thread linkage (`mail_thread`), and lazy message metadata (`ML28`).
 
-use core::str::from_utf8;
-
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
@@ -54,56 +52,6 @@ pub(crate) struct ThreadAssignReq<'a> {
   pub rfc_message_id: &'a str,
   pub subject: &'a str,
   pub internal_date_ms: u64,
-}
-
-fn parse_references_only(raw_eml: &[u8]) -> Vec<String> {
-  let mut references_li: Vec<String> = Vec::new();
-  let mut idx = 0usize;
-  let mut start = 0usize;
-  let mut in_refs = false;
-  while idx < raw_eml.len() {
-    if raw_eml[idx] == b'\n' {
-      let end = if idx > start && raw_eml[idx - 1] == b'\r' {
-        idx - 1
-      } else {
-        idx
-      };
-      if end == start {
-        break;
-      }
-      if let Ok(line) = from_utf8(&raw_eml[start..end]) {
-        if line.starts_with(' ') || line.starts_with('\t') {
-          if in_refs {
-            for norm in extract_msg_id_li(line.trim()) {
-              if !references_li.iter().any(|existing| existing == &norm)
-                && references_li.len() < MAX_THREAD_REFS
-              {
-                references_li.push(norm);
-              }
-            }
-          }
-        } else if let Some((name, val)) = line.split_once(':') {
-          in_refs = name.trim().eq_ignore_ascii_case("references");
-          if in_refs {
-            for norm in extract_msg_id_li(val.trim()) {
-              if !references_li.iter().any(|existing| existing == &norm)
-                && references_li.len() < MAX_THREAD_REFS
-              {
-                references_li.push(norm);
-              }
-            }
-          }
-        } else {
-          in_refs = false;
-        }
-      } else {
-        in_refs = false;
-      }
-      start = idx + 1;
-    }
-    idx += 1;
-  }
-  references_li
 }
 
 /// Normalizes one RFC `Message-ID` token (extracts `<...>` content and lowercases).
@@ -214,78 +162,48 @@ pub fn parse_thread_headers(
   fallback_msg_id: &str,
   now_ms: u64,
 ) -> ParsedThreadMeta {
-  let mut hdr_lines: Vec<String> = Vec::new();
-  let mut idx = 0usize;
-  let mut start = 0usize;
-  while idx < raw_eml.len() {
-    if raw_eml[idx] == b'\n' {
-      let end = if idx > start && raw_eml[idx - 1] == b'\r' {
-        idx - 1
-      } else {
-        idx
-      };
-      if end == start {
-        break;
-      }
-      if let Ok(line) = from_utf8(&raw_eml[start..end]) {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !hdr_lines.is_empty() {
-          if let Some(last) = hdr_lines.last_mut() {
-            last.push(' ');
-            last.push_str(line.trim());
-          }
-        } else {
-          hdr_lines.push(line.to_owned());
-        }
-      }
-      start = idx + 1;
-    }
-    idx += 1;
-  }
+  let parsed = parse_header_hints(raw_eml);
 
-  let mut message_id_norm = normalize_msg_id(fallback_msg_id).unwrap_or_default();
-  let mut in_reply_to_norm = String::new();
-  let mut references_li: Vec<String> = Vec::new();
-  let mut subject_raw = fallback_subject.to_owned();
-  let mut date_ms = now_ms;
-
-  for line in hdr_lines {
-    let Some((name, val)) = line.split_once(':') else {
-      continue;
-    };
-    let name = name.trim();
-    let val = val.trim();
-    if name.eq_ignore_ascii_case("message-id") && message_id_norm.is_empty() {
-      if let Some(norm) = normalize_msg_id(val) {
-        message_id_norm = norm;
-      }
-    } else if name.eq_ignore_ascii_case("in-reply-to") && in_reply_to_norm.is_empty() {
-      if let Some(norm) = extract_msg_id_li(val).into_iter().next() {
-        in_reply_to_norm = norm;
-      }
-    } else if name.eq_ignore_ascii_case("references") {
-      for norm in extract_msg_id_li(val) {
-        if !references_li.iter().any(|existing| existing == &norm)
-          && references_li.len() < MAX_THREAD_REFS
-        {
-          references_li.push(norm);
-        }
-      }
-    } else if name.eq_ignore_ascii_case("subject") && subject_raw.is_empty() {
-      subject_raw = val.to_owned();
-    } else if name.eq_ignore_ascii_case("date")
-      && let Some(parsed_ms) = parse_rfc2822_date_ms(val)
-    {
-      date_ms = parsed_ms;
-    }
-  }
+  let message_id_norm = normalize_msg_id(fallback_msg_id)
+    .or_else(|| parsed.message_id.as_deref().and_then(normalize_msg_id))
+    .unwrap_or_default();
+  let in_reply_to_norm = parsed
+    .in_reply_to
+    .as_deref()
+    .and_then(|raw| extract_msg_id_li(raw).into_iter().next())
+    .unwrap_or_default();
+  let references_li = parsed
+    .references
+    .as_deref()
+    .map(extract_msg_id_li)
+    .unwrap_or_default();
+  let subject_raw = if fallback_subject.is_empty() {
+    parsed.subject.as_deref().unwrap_or("")
+  } else {
+    fallback_subject
+  };
+  let sent_at_ms = parsed
+    .date
+    .as_deref()
+    .and_then(parse_rfc2822_date_ms)
+    .unwrap_or(now_ms);
 
   ParsedThreadMeta {
     message_id_norm,
     in_reply_to_norm,
     references_li,
-    subject_base: normalize_subject_base(&subject_raw),
-    sent_at_ms: date_ms,
+    subject_base: normalize_subject_base(subject_raw),
+    sent_at_ms,
   }
+}
+
+/// Parses top-level headers through the shared streaming parser, degrading to empty hints on malformed input.
+fn parse_header_hints(raw_eml: &[u8]) -> mime_stream::ParsedMail {
+  let mut parser = mime_stream::MimeParser::new(mime_stream::ParserCfg::default());
+  if parser.feed(raw_eml).is_err() {
+    return mime_stream::ParsedMail::default();
+  }
+  parser.finish().unwrap_or_default()
 }
 
 fn parse_rfc2822_date_ms(raw: &str) -> Option<u64> {
@@ -374,10 +292,15 @@ fn thread_meta_from_req(req: &ThreadAssignReq<'_>) -> ParsedThreadMeta {
       .as_deref()
       .and_then(parse_rfc2822_date_ms)
       .unwrap_or(req.internal_date_ms);
+    let references_li = parsed
+      .references
+      .as_deref()
+      .map(extract_msg_id_li)
+      .unwrap_or_default();
     return ParsedThreadMeta {
       message_id_norm: normalize_msg_id(fallback_mid).unwrap_or_default(),
       in_reply_to_norm,
-      references_li: parse_references_only(req.raw_eml),
+      references_li,
       subject_base: normalize_subject_base(subject_raw),
       sent_at_ms,
     };

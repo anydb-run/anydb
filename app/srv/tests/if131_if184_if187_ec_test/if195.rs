@@ -179,7 +179,7 @@ fn if195_primary_drive0_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
         .expect("connect node A");
       let drive0_a: PeerObjClient<PlatDriver> =
         PeerObjClient::remote_drive(RpcClient::new(conn_a), 0, Duration::from_secs(3));
-      for pfx in ["m/", "p/"] {
+      for pfx in ["m/", "p"] {
         let page = drive0_a
           .list_page(&ListPageReq::prefix(pfx, 512))
           .await

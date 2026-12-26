@@ -6,25 +6,12 @@ use std::{
   time::Duration,
 };
 
-use anydb_cluster_consensus::{
-  CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode, lease_sm::host::WitnessTopoSink,
-};
-use anydb_spi_cluster::{DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_cluster_consensus::{CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode};
 use hio::{MockRuntime, mock::MockDriver};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use memento_hash::NodeId;
 use quepaxa_io::ConsensusCfg;
-
-pub struct NoopTopoSink;
-
-impl WitnessTopoSink for NoopTopoSink {
-  fn on_snapshot(&self, _through: SpiSlot, _state_byte: Vec<u8>) {}
-  fn on_config_changed(&self, _slot: SpiSlot) {}
-  fn on_commit(&self, _slot: SpiSlot, _payload: Vec<u8>) {}
-  fn on_state(&self, _committed_slot: Option<SpiSlot>, _fenced: bool) {}
-  fn on_proposal_dropped(&self, _key: SpiValueKey, _reason: DropReason) {}
-}
 
 pub fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

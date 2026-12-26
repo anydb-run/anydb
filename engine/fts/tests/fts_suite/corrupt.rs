@@ -6,8 +6,8 @@ use anydb_fts::{
   gin::ShardedGin,
   store::{GinStore, KvGinStore},
 };
-use anydb_fts_core::TsQuery;
 use anydb_mock_kv::spi::MockKvCluster;
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 
 use crate::support::{TestError, allocator, begin, gin, handle, write};

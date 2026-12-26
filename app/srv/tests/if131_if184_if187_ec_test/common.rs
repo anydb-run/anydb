@@ -17,7 +17,10 @@ use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, ResolvedRoles, validate_node_roles},
-  server::obj_adapter::LocalDiskObj,
+  server::{
+    node_obj::{EcPoolLayout, decode_ec_pool_layout},
+    obj_adapter::LocalDiskObj,
+  },
 };
 use clap_args::clap::Command;
 use hio::{PlatDriver, current_net_core};
@@ -164,7 +167,7 @@ pub(super) fn bind_client_ep(core_id: u8) -> PlainEndpoint<PlatDriver> {
   .expect("ep")
 }
 
-pub(super) fn read_replicated_layout_json(dirs: [&Path; 3]) -> String {
+pub(super) fn read_replicated_layout(dirs: [&Path; 3]) -> EcPoolLayout {
   let runtime = hio::Runtime::new().expect("rt layout");
   runtime.block_on(async {
     let raw_key = ObjKey::parse("sys/node/pool_layout").expect("lk");
@@ -196,9 +199,9 @@ pub(super) fn read_replicated_layout_json(dirs: [&Path; 3]) -> String {
       meta_present >= 2,
       "replicated pool_layout must exist on quorum (>=2) drives, got {meta_present}"
     );
-    let wal = WalRepStore::new(replicas).expect("wal");
+    let wal = WalRepStore::with_writer_id(replicas, 1).expect("wal");
     let data = wal.get(&raw_key).await.expect("get replicated layout").data;
-    String::from_utf8(data).expect("utf8 layout")
+    decode_ec_pool_layout(&data).expect("decode replicated PECL layout")
   })
 }
 

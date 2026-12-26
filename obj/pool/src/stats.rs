@@ -469,11 +469,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
   /// Merges local storage telemetry deltas and monotonic version watermark via CAS on `meta_store`.
   pub async fn flush_storage_stats(&self) -> PoolResult<()> {
-    let (meta, key_locks) = {
-      let st = self.state.borrow();
-      (st.meta_store.clone(), st.key_locks.clone())
-    };
+    let key_locks = self.state.borrow().key_locks.clone();
     let _flush_guard = key_locks.acquire(STATS_FLUSH_LOCK_KEY).await;
+    self.flush_storage_stats_locked().await
+  }
+
+  async fn flush_storage_stats_locked(&self) -> PoolResult<()> {
+    let meta = self.state.borrow().meta_store.clone();
     let key = stats_aux_key()?;
     let (snap_delta, snap_dirty_ops, snap_max_ver) = {
       let st = self.state.borrow();
@@ -637,6 +639,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       (st.meta_store.clone(), st.key_locks.clone())
     };
     let _flush_guard = key_locks.acquire(STATS_FLUSH_LOCK_KEY).await;
+    // Persist pre-scan deltas first so scan-window deltas remain isolated in `st.stats_delta`.
+    self.flush_storage_stats_locked().await?;
     let limit = page_limit.clamp(1, 256);
     let mut cursor = None;
     let mut live_obj_cnt = 0_u64;
@@ -698,13 +702,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
     }
 
-    let (snap_delta, snap_max_ver) = {
+    let (snap_delta, snap_dirty_ops, snap_max_ver) = {
       let mut st = self.state.borrow_mut();
       if (max_ver >> VER_SEQ_BITS) == st.node_epoch {
         st.local_seq = st.local_seq.max((max_ver & VER_SEQ_MASK).saturating_add(1));
       }
       st.max_allocated_ver = st.max_allocated_ver.max(max_ver);
-      (st.stats_delta, st.max_allocated_ver)
+      (st.stats_delta, st.stats_dirty_ops, st.max_allocated_ver)
     };
     let key = stats_aux_key()?;
     for _ in 0..64 {
@@ -744,12 +748,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       match meta.put(&key, &reconciled_aux.encode(), cond).await {
         Ok(_) => {
-          let mut st = self.state.borrow_mut();
-          st.stats_delta = StatsDelta::default();
-          st.aux_dirty = false;
-          st.stats_dirty_ops = 0;
-          st.apply_merged_snapshot(reconciled_aux, StatsDelta::default());
-          return Ok(st.storage_stats);
+          let need_tail_flush = {
+            let mut st = self.state.borrow_mut();
+            st.stats_delta.sub_assign(snap_delta);
+            st.stats_dirty_ops = st.stats_dirty_ops.saturating_sub(snap_dirty_ops);
+            let rem = st.stats_delta;
+            st.aux_dirty = !rem.is_zero();
+            st.apply_merged_snapshot(reconciled_aux, rem);
+            st.aux_dirty
+          };
+          if need_tail_flush {
+            self.flush_storage_stats_locked().await?;
+          }
+          return Ok(self.state.borrow().storage_stats);
         }
         Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
         Err(err) => return Err(err.into()),

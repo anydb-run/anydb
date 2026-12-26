@@ -11,7 +11,8 @@ use hio_trait::DriverCfg;
 
 use crate::{
   common::mk_key,
-  harness::{FixedMockDriver, GatedLoader, IoGate},
+  gated::GatedLoader,
+  harness::{FixedMockDriver, IoGate},
 };
 
 #[test]
@@ -31,15 +32,14 @@ fn lazy_tombstone_remove_skips_invalidated_queued_writes() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(4096, 8 * 1024 * 1024),
       disk,
-      loader,
       AlwaysAdmit,
     );
 
     // Queue 4096 items, then invalidate 1000 of them in O(1) before draining.
     for i in 0_u64..4096 {
       let k = mk_key(7, i * 128, 128);
-      let _ = cache
-        .fetch_block_rc(b"queue-tombstone", k)
+      let _ = loader
+        .fetch_block_rc(&cache, b"queue-tombstone", k)
         .await
         .expect("fetch");
     }
@@ -83,7 +83,6 @@ fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(16, 1024 * 1024),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -200,7 +199,6 @@ fn remove_during_inflight_preserves_queued_bytes_budget() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(8, 8192),
       disk,
-      GatedLoader::new(true, 4096),
       AlwaysAdmit,
     );
 
@@ -295,7 +293,6 @@ fn inflight_items_are_not_double_counted_against_max_items() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(4, 64 * 1024),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -406,7 +403,6 @@ fn os4_01_inflight_invalidate_fence_prevents_old_value_resurrection() {
         .with_write_policy(WritePolicy::WriteOnEviction)
         .with_write_queue_bounds(16, 1024 * 1024),
       disk,
-      GatedLoader::new(true, 128),
       AlwaysAdmit,
     );
 
@@ -504,7 +500,6 @@ fn os4_03_bg_drain_batches_evictions_without_per_item_flush() {
     let cache = HybridCache::with_cfg(
       HybridCfg::new(0).with_write_policy(WritePolicy::WriteOnEviction),
       disk,
-      GatedLoader::new(true, 4096),
       AlwaysAdmit,
     );
 
@@ -549,13 +544,8 @@ fn os4_03_try_with_cfg_outside_executor_returns_err() {
       .await
       .expect("open")
   });
-  let err = HybridCache::try_with_cfg(
-    HybridCfg::new(4096),
-    disk,
-    GatedLoader::new(true, 128),
-    AlwaysAdmit,
-  )
-  .err()
-  .expect("try_with_cfg outside executor must return error");
+  let err = HybridCache::try_with_cfg(HybridCfg::new(4096), disk, AlwaysAdmit)
+    .err()
+    .expect("try_with_cfg outside executor must return error");
   assert!(err.to_string().contains("executor"));
 }

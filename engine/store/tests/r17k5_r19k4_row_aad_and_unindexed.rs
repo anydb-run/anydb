@@ -173,7 +173,7 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     );
     r.rollback().await?;
 
-    // Same table_id and handle across different API v2 keyspaces.
+    // Same table_id and handle across different keyspaces.
     let s1 = TableStore::new(table_with_phys_id(5120), ColId::new(1))?;
     let k_s1 = s1.row_key(&h1);
     let ks0 = scoped.codec().id();

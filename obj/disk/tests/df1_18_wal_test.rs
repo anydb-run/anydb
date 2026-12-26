@@ -10,8 +10,11 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_disk::{CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy};
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_obj_disk::{
+  CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SECTOR_ALIGN, SyncPolicy,
+};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::Epoch;
 use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -23,8 +26,7 @@ const WAL_MAX_FRAME: usize = 16 * 1024 * 1024;
 fn temp_root(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .map(|d| d.as_nanos())
-    .unwrap_or_default();
+    .map_or(0, |d| d.as_nanos());
   temp_dir().join(format!("anydb-df1-18-{tag}-{}-{nanos}", process::id()))
 }
 
@@ -220,6 +222,166 @@ fn df1_18_eof_corrupt_header_prefix_never_truncates() -> TestResult {
       "corrupt trailing magic at EOF must fail with ObjErr::Corrupt, got {err2:?}"
     );
     assert_eq!(fs::read(&wal_path)?, expected_bad_magic);
+    Ok(())
+  })
+}
+
+#[test]
+fn r5l5_02_multi_sector_eof_tail_tear_recovers_and_truncates() -> TestResult {
+  let dir = CleanDir(temp_root("multi-sec-tear"));
+  let cfg = DiskCfg {
+    root: dir.0.clone(),
+    block_byte: 4096,
+    sync_policy: SyncPolicy::Buffered,
+    checksum_alg: ChecksumAlg::Crc32c,
+  };
+  let wal_path = dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let store = DiskObjStore::open(cfg.clone()).await?;
+    for i in 0..80_u32 {
+      let key = ObjKey::parse(&format!("r5l5_02/ms/{i:03}"))?;
+      let val = format!("ms-payload-{i:03}").into_bytes();
+      store.put(&key, &val, PutCond::if_absent()).await?;
+    }
+    drop(store);
+
+    let orig_wal = fs::read(&wal_path)?;
+    assert!(orig_wal.len() > SECTOR_ALIGN);
+    let rem_in_sec = SECTOR_ALIGN - (orig_wal.len() % SECTOR_ALIGN);
+    let payload_len = (rem_in_sec + SECTOR_ALIGN + 512) as u32;
+    let frame_len = WAL_HEAD_LEN + payload_len as usize + WAL_TAIL_CRC_LEN;
+
+    // Build a frame spanning 3 sectors where the first two sectors contain non-zero
+    // bytes and only the third (last) 4 KiB sector is zeroed by power loss.
+    let mut torn = vec![0_u8; frame_len];
+    torn[..WAL_HEAD_LEN].copy_from_slice(&orig_wal[..WAL_HEAD_LEN]);
+    torn[8..12].copy_from_slice(&payload_len.to_le_bytes());
+    let hdr_crc = Checksum::crc32c(&torn[..12]).value;
+    torn[12..WAL_HEAD_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
+    let zero_start = rem_in_sec + SECTOR_ALIGN;
+    torn[WAL_HEAD_LEN..zero_start].fill(0xAB);
+
+    {
+      let mut f = OpenOptions::new().append(true).open(&wal_path)?;
+      f.write_all(&torn)?;
+      f.sync_all()?;
+    }
+
+    let reopened = DiskObjStore::open(cfg).await?;
+    assert_eq!(fs::read(&wal_path)?, orig_wal);
+    for i in 0..80_u32 {
+      let key = ObjKey::parse(&format!("r5l5_02/ms/{i:03}"))?;
+      assert_eq!(
+        reopened.get(&key).await?.data,
+        format!("ms-payload-{i:03}").into_bytes()
+      );
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn r5l5_02_header_sector_split_12_oversized_len_rejects_corrupt() -> TestResult {
+  let dir = CleanDir(temp_root("split-12"));
+  let cfg = DiskCfg {
+    root: dir.0.clone(),
+    block_byte: 4096,
+    sync_policy: SyncPolicy::Buffered,
+    checksum_alg: ChecksumAlg::Crc32c,
+  };
+  let wal_path = dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let store = DiskObjStore::open(cfg.clone()).await?;
+    let before_probe = fs::metadata(&wal_path)?.len() as usize;
+    let probe_key = ObjKey::parse(&format!("r5l5_02/probe/{}", "a".repeat(128)))?;
+    store.put(&probe_key, b"p", PutCond::if_absent()).await?;
+    let after_probe = fs::metadata(&wal_path)?.len() as usize;
+    let f128 = after_probe - before_probe;
+
+    let target_mod = SECTOR_ALIGN - 12;
+    let mut cur_len = after_probe;
+    let mut rem = (target_mod + SECTOR_ALIGN - (cur_len % SECTOR_ALIGN)) % SECTOR_ALIGN;
+    let mut idx = 0_u32;
+    while rem < f128 || rem >= f128 + 100 {
+      let key = ObjKey::parse(&format!("r5l5_02/pad/{idx:03}"))?;
+      store.put(&key, b"x", PutCond::if_absent()).await?;
+      cur_len = fs::metadata(&wal_path)?.len() as usize;
+      rem = (target_mod + SECTOR_ALIGN - (cur_len % SECTOR_ALIGN)) % SECTOR_ALIGN;
+      idx += 1;
+      assert!(idx < 100, "failed to reach alignment window");
+    }
+
+    let pad_bytes = 128 + (rem - f128);
+    let final_key = ObjKey::parse(&format!("r5l5_02/final/{}", "b".repeat(pad_bytes)))?;
+    store.put(&final_key, b"z", PutCond::if_absent()).await?;
+    drop(store);
+
+    let aligned_len = fs::metadata(&wal_path)?.len() as usize;
+    assert_eq!(
+      aligned_len % SECTOR_ALIGN,
+      target_mod,
+      "WAL must end 12 bytes before next 4 KiB sector boundary"
+    );
+
+    // Append 16B header straddling the sector boundary at split = 12 with oversized `len`
+    // (`u32::MAX`) in the written sector and zeroed `hdr_crc32c` in the next sector.
+    {
+      let mut f = OpenOptions::new().append(true).open(&wal_path)?;
+      let mut bad_hdr = [0_u8; WAL_HEAD_LEN];
+      bad_hdr[..4].copy_from_slice(b"CWAL");
+      bad_hdr[4] = 4;
+      bad_hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+      f.write_all(&bad_hdr)?;
+      f.sync_all()?;
+    }
+    let expected_wal = fs::read(&wal_path)?;
+
+    let err = DiskObjStore::open(cfg).await.err();
+    assert!(
+      matches!(err, Some(ObjErr::Corrupt { .. })),
+      "split=12 header with oversized len must fail with ObjErr::Corrupt, got {err:?}"
+    );
+    assert_eq!(fs::read(&wal_path)?, expected_wal);
+    Ok(())
+  })
+}
+
+#[test]
+fn r5l5_02_oversized_frame_above_64k_recovers_cleanly() -> TestResult {
+  let dir = CleanDir(temp_root("oversized-1m"));
+  let cfg = DiskCfg {
+    root: dir.0.clone(),
+    block_byte: 4096,
+    sync_policy: SyncPolicy::Buffered,
+    checksum_alg: ChecksumAlg::Crc32c,
+  };
+  let wal_path = dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let store = DiskObjStore::open(cfg.clone()).await?;
+    let big_scope = "s".repeat(1024 * 1024);
+    assert_eq!(store.fence_epoch(&big_scope, Epoch(2)).await?, Epoch(2));
+    let k = ObjKey::parse("r5l5_02/after-big-fence")?;
+    store.put(&k, b"ok-after-1m", PutCond::if_absent()).await?;
+    drop(store);
+
+    let wal_len = fs::metadata(&wal_path)?.len() as usize;
+    assert!(wal_len > 1024 * 1024);
+
+    let reopened = DiskObjStore::open(cfg).await?;
+    assert_eq!(reopened.get(&k).await?.data, b"ok-after-1m");
+    assert!(matches!(
+      reopened.fence_epoch(&big_scope, Epoch(1)).await,
+      Err(ObjErr::StaleEpoch {
+        expected: Epoch(3),
+        actual: Epoch(1),
+      })
+    ));
     Ok(())
   })
 }

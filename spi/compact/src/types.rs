@@ -179,3 +179,67 @@ pub struct CompactState {
   /// Current GC safety low-watermark.
   pub watermark: GcWatermark,
 }
+
+/// Inputs for validating a compaction job's manifest publish fence and catch-up bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestPublishFenceReq {
+  /// Active manifest version recorded on the coordinator.
+  pub cur_manifest_ver: u64,
+  /// Active GC watermark manifest version floor.
+  pub min_wm_ver: u64,
+  /// Manifest version snapshotted when the job was planned.
+  pub job_manifest_ver: u64,
+  /// Base manifest version carried by the commit proof.
+  pub base_manifest_ver: u64,
+  /// Target manifest version published by the commit proof.
+  pub published_manifest_ver: u64,
+  /// Whether another retained committed job already claimed `base_manifest_ver` or `published_manifest_ver`.
+  pub version_claimed: bool,
+}
+
+/// Returns whether any retained committed job outside `exclude_ids` already claims
+/// `base_ver` or `pub_ver`.
+#[inline]
+pub fn is_publish_version_claimed<'a>(
+  jobs: impl IntoIterator<Item = &'a CompactionJob>,
+  exclude_ids: &[JobId],
+  base_ver: u64,
+  pub_ver: u64,
+) -> bool {
+  jobs.into_iter().any(|j| {
+    !exclude_ids.contains(&j.id)
+      && j.state == CompactionJobState::Committed
+      && (j.published_manifest_ver == Some(pub_ver) || j.manifest_ver == base_ver)
+  })
+}
+
+/// Validates manifest version equality, strict forward advance, and catch-up watermark fences.
+#[inline]
+pub fn validate_manifest_publish_fence(req: ManifestPublishFenceReq) -> CompactResult<()> {
+  if req.base_manifest_ver != req.job_manifest_ver {
+    let (expected, actual) = if req.base_manifest_ver == req.cur_manifest_ver {
+      (req.cur_manifest_ver, req.job_manifest_ver)
+    } else {
+      (req.job_manifest_ver, req.base_manifest_ver)
+    };
+    return Err(CompactErr::ManifestVersionMismatch { expected, actual });
+  }
+  if req.published_manifest_ver <= req.base_manifest_ver {
+    return Err(CompactErr::InvalidInput(
+      "published_manifest_ver must advance beyond base_manifest_ver".into(),
+    ));
+  }
+  let is_fresh_publish = req.job_manifest_ver == req.cur_manifest_ver;
+  let is_catchup_publish = req.job_manifest_ver < req.cur_manifest_ver
+    && req.published_manifest_ver <= req.cur_manifest_ver
+    && req.published_manifest_ver > req.min_wm_ver
+    && req.base_manifest_ver >= req.min_wm_ver
+    && !req.version_claimed;
+  if !is_fresh_publish && !is_catchup_publish {
+    return Err(CompactErr::ManifestVersionMismatch {
+      expected: req.cur_manifest_ver,
+      actual: req.job_manifest_ver,
+    });
+  }
+  Ok(())
+}

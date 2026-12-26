@@ -10,7 +10,11 @@
 
 use std::time::Instant;
 
-use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget, hlc_to_tso_u64, is_valid_phys_extent_range};
+use anydb_base::{
+  OrgId, TSO_LOGICAL_BIT, TimeoutBudget, ValkeyDestroyScope, hlc_to_tso_u64,
+  is_valid_phys_extent_range, parse_valkey_destroy_scope, valkey_gen_range_stack,
+  valkey_version_bounds_stack,
+};
 use anydb_catalog::{
   CatalogMutation, FIRST_USER_PHYS_TABLE_ID, gc_task_done_key, gc_task_final_prefix, gc_task_key,
   gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
@@ -36,7 +40,10 @@ pub use task::{GcPrefix, GcTask, GcTaskCtx, ValkeyGcTarget};
 /// the table prefix domain when `prefix_end` overflows.
 #[inline]
 pub(super) fn gc_prefix_upper(begin: &[u8]) -> Vec<u8> {
-  prefix_end(begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1])
+  match prefix_end(begin) {
+    Some(end) => end,
+    None => vec![TABLE_PREFIX + 1],
+  }
 }
 
 /// One half-open logical range.
@@ -182,36 +189,101 @@ pub(super) const GC_TASK_PAGE: u32 = 256;
 /// Payload of one GC task completion marker row.
 const GC_TASK_DONE_VALUE: u8 = 1;
 
+/// Validates every Valkey GC range against the expected stack-encoded bounds and
+/// `anydb_base::parse_valkey_destroy_scope` without heap allocation.
+fn validate_valkey_task_ranges(
+  range_li: &[GcRange],
+  prefix_start: &[u8],
+  prefix_end: &[u8],
+  want_scope: ValkeyDestroyScope,
+) -> Result<()> {
+  if prefix_start >= prefix_end {
+    return Err(Error::UnsafeRange("empty GC safe prefix"));
+  }
+  for (start, end) in range_li {
+    if start.is_empty() || end.is_empty() || start >= end {
+      return Err(Error::UnsafeRange("range must be a non-empty interval"));
+    }
+    if start.as_slice() < prefix_start || end.as_slice() > prefix_end {
+      return Err(Error::UnsafeRange(
+        "range escapes the safe prefix that owns the task",
+      ));
+    }
+    if start.as_slice() != prefix_start || end.as_slice() != prefix_end {
+      return Err(Error::UnsafeRange(
+        "valkey task must destroy its exact version interval",
+      ));
+    }
+    let scope = parse_valkey_destroy_scope(start, end)
+      .map_err(|_| Error::UnsafeRange("valkey task violates destroy scope"))?;
+    if scope != want_scope {
+      return Err(Error::UnsafeRange("valkey task scope mismatch"));
+    }
+  }
+  Ok(())
+}
+
 /// Rejects a task whose ranges escape its verified safe prefix.
 ///
 /// A SQL task may destroy sub-ranges of its own physical table. A Valkey task
-/// must cover exactly one container version interval.
+/// must cover exactly one container version or org generation interval.
 fn validate_task(task: &GcTask) -> Result<()> {
   if task.keyspace_id == 0 {
     return Err(Error::InvalidJob("GC task has no keyspace identity"));
   }
-  // A zero org owns no Valkey keyspace, so such a task would hand the
-  // storage layer a reserved prefix it always rejects.
-  if matches!(
-    task.prefix,
-    GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. }
-  ) && task.org_id == 0
-  {
-    return Err(Error::UnsafeRange("valkey GC task uses the reserved org"));
-  }
-  if let GcPrefix::SqlExtent {
-    start_phys_id,
-    end_phys_id,
-  } = task.prefix
-    && !is_valid_phys_extent_range(start_phys_id, end_phys_id, FIRST_USER_PHYS_TABLE_ID)
-  {
-    return Err(Error::UnsafeRange("invalid physical extent GC range"));
+  match task.prefix {
+    GcPrefix::Valkey {
+      org_gen,
+      space,
+      db_id,
+      version,
+    } => {
+      if task.org_id == 0 {
+        return Err(Error::UnsafeRange("valkey GC task uses the reserved org"));
+      }
+      let org_id = OrgId::new(task.org_id);
+      let (prefix_start, prefix_end) =
+        valkey_version_bounds_stack(org_id, org_gen, space, db_id, version);
+      return validate_valkey_task_ranges(
+        &task.range_li,
+        &prefix_start,
+        &prefix_end,
+        ValkeyDestroyScope::Version {
+          org_id,
+          org_gen,
+          space,
+          db_id,
+          version,
+        },
+      );
+    }
+    GcPrefix::ValkeyGen { org_gen } => {
+      if task.org_id == 0 {
+        return Err(Error::UnsafeRange("valkey GC task uses the reserved org"));
+      }
+      let org_id = OrgId::new(task.org_id);
+      let (prefix_start, prefix_end) = valkey_gen_range_stack(org_id, org_gen);
+      return validate_valkey_task_ranges(
+        &task.range_li,
+        &prefix_start,
+        &prefix_end,
+        ValkeyDestroyScope::OrgGen { org_id, org_gen },
+      );
+    }
+    GcPrefix::SqlExtent {
+      start_phys_id,
+      end_phys_id,
+    } => {
+      if !is_valid_phys_extent_range(start_phys_id, end_phys_id, FIRST_USER_PHYS_TABLE_ID) {
+        return Err(Error::UnsafeRange("invalid physical extent GC range"));
+      }
+    }
+    GcPrefix::Sql(_) | GcPrefix::SqlUsage { .. } => {}
   }
   let (prefix_start, prefix_end) = task.prefix.bounds(task.org_id);
   if prefix_start >= prefix_end {
     return Err(Error::UnsafeRange("empty GC safe prefix"));
   }
-  let range_upper = prefix_end.clone();
   for (start, end) in &task.range_li {
     if start.is_empty() || end.is_empty() || start >= end {
       return Err(Error::UnsafeRange("range must be a non-empty interval"));
@@ -219,25 +291,15 @@ fn validate_task(task: &GcTask) -> Result<()> {
     let start_ok = match task.prefix {
       GcPrefix::Sql(_) | GcPrefix::SqlUsage { .. } => start >= &prefix_start && end <= &prefix_end,
       GcPrefix::SqlExtent { .. } => start == &prefix_start && end == &prefix_end,
-      GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => start >= &prefix_start,
+      GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => false,
     };
-    if !start_ok || end > &range_upper {
+    if !start_ok || end > &prefix_end {
       return Err(Error::UnsafeRange(
         "range escapes the safe prefix that owns the task",
       ));
     }
-    match task.prefix {
-      GcPrefix::Sql(_) | GcPrefix::SqlExtent { .. } => {
-        validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?;
-      }
-      GcPrefix::SqlUsage { .. } => {}
-      GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => {
-        if start != &prefix_start || end != &prefix_end {
-          return Err(Error::UnsafeRange(
-            "valkey task must destroy its exact version interval",
-          ));
-        }
-      }
+    if matches!(task.prefix, GcPrefix::Sql(_) | GcPrefix::SqlExtent { .. }) {
+      validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?;
     }
   }
   Ok(())
@@ -543,18 +605,15 @@ pub fn valkey_version_range(
   db_id: u64,
   version: u64,
 ) -> GcRange {
-  GcPrefix::Valkey {
-    org_gen,
-    space,
-    db_id,
-    version,
-  }
-  .bounds(org_id)
+  let (start, end) =
+    valkey_version_bounds_stack(OrgId::new(org_id), org_gen, space, db_id, version);
+  (start.to_vec(), end.to_vec())
 }
 
 /// Half-open range of one whole Valkey org generation.
 pub fn valkey_gen_range(org_id: u64, org_gen: u64) -> GcRange {
-  GcPrefix::ValkeyGen { org_gen }.bounds(org_id)
+  let (start, end) = valkey_gen_range_stack(OrgId::new(org_id), org_gen);
+  (start.to_vec(), end.to_vec())
 }
 
 /// Default `gc_life_time` in milliseconds: history is kept for ten minutes.

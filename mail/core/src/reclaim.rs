@@ -52,37 +52,61 @@ pub(crate) struct MailObjReclaimEntry {
   pub(crate) created_ms: u64,
 }
 
+/// Magic header identifying serialized [`MailEventPayload`] frames.
+pub const MAIL_EVENT_PAYLOAD_MAGIC: [u8; 4] = *b"MLEP";
+
+/// Current wire format version for [`MailEventPayload`].
+pub const MAIL_EVENT_PAYLOAD_VERSION: u8 = 1;
+
+/// Compact binary event payload attached to mail path triggers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-struct MailEventPayloadView {
-  message_id: u64,
-  outbox_id: u64,
-  account_id: u64,
-  raw_blob_ref: ObjBlobRef,
-  total_size_byte: u64,
-  trace_id: u64,
-  hop_depth: u8,
+pub struct MailEventPayload {
+  /// Message identifier when one was stored.
+  pub message_id: u64,
+  /// Outbox identifier when one was queued.
+  pub outbox_id: u64,
+  /// Account identifier when known.
+  pub account_id: u64,
+  /// Raw message blob locator.
+  pub raw_blob_ref: ObjBlobRef,
+  /// Message byte size.
+  pub total_size_byte: u64,
+  /// Causal trace identifier.
+  pub trace_id: u64,
+  /// Causal hop depth.
+  pub hop_depth: u8,
+  /// Inbound SPF/DKIM/DMARC/ARC pass bitmask (`ML21`).
+  #[icode(default)]
+  pub auth_result_mask: u16,
+  /// Encoded RFC 8617 ARC validation status (`ARC_STATUS_*`, `ML21`).
+  #[icode(default)]
+  pub arc_status: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-struct MailEventPayloadAuthView {
-  message_id: u64,
-  outbox_id: u64,
-  account_id: u64,
-  raw_blob_ref: ObjBlobRef,
-  total_size_byte: u64,
-  trace_id: u64,
-  hop_depth: u8,
-  auth_result_mask: u16,
-  arc_status: u8,
-}
-
-fn decode_event_payload_ref(bytes: &[u8]) -> Option<(u64, u64, ObjBlobRef)> {
-  if let Ok(ev) = icode::decode::<MailEventPayloadAuthView>(bytes) {
-    return Some((ev.account_id, ev.message_id, ev.raw_blob_ref));
+impl MailEventPayload {
+  /// Encodes this event payload with a fixed magic and version frame header.
+  pub fn encode(&self) -> Vec<u8> {
+    let body = icode::encode(self);
+    let mut out = Vec::with_capacity(MAIL_EVENT_PAYLOAD_MAGIC.len() + 1 + body.len());
+    out.extend_from_slice(&MAIL_EVENT_PAYLOAD_MAGIC);
+    out.push(MAIL_EVENT_PAYLOAD_VERSION);
+    out.extend_from_slice(&body);
+    out
   }
-  icode::decode::<MailEventPayloadView>(bytes)
-    .ok()
-    .map(|ev| (ev.account_id, ev.message_id, ev.raw_blob_ref))
+
+  /// Decodes one framed [`MailEventPayload`], rejecting invalid magic, version, or corrupt bytes.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let Some(rest) = raw.strip_prefix(&MAIL_EVENT_PAYLOAD_MAGIC) else {
+      return Err(Error::InvalidRow("invalid mail event payload magic"));
+    };
+    let Some((&version, body)) = rest.split_first() else {
+      return Err(Error::InvalidRow("truncated mail event payload version"));
+    };
+    if version != MAIL_EVENT_PAYLOAD_VERSION {
+      return Err(Error::InvalidRow("unsupported mail event payload version"));
+    }
+    icode::decode(body).map_err(|_| Error::InvalidRow("corrupt mail event payload"))
+  }
 }
 
 /// Non-blocking in-memory guard marking `message_id` as actively publishing on this plane.
@@ -422,23 +446,17 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           continue;
         };
         if let Ok(env) = entry.decode_envelope() {
-          if env.engine_id == EngineId::MAIL.get() {
-            if let Some((account_id, message_id, b_ref)) =
-              decode_event_payload_ref(&env.inline_payload)
-            {
-              let hash = (b_ref.size_byte > 0).then_some(b_ref.content_hash);
-              ref_set.record_msg(account_id, message_id, hash);
-              ref_set.record_blob(&b_ref);
-            } else if let Ok(b_ref) = icode::decode::<ObjBlobRef>(&env.inline_payload) {
-              ref_set.record_blob(&b_ref);
-            }
+          if env.engine_id == EngineId::MAIL.get() && !env.inline_payload.is_empty() {
+            let ev = MailEventPayload::decode(&env.inline_payload)?;
+            let hash = (ev.raw_blob_ref.size_byte > 0).then_some(ev.raw_blob_ref.content_hash);
+            ref_set.record_msg(ev.account_id, ev.message_id, hash);
+            ref_set.record_blob(&ev.raw_blob_ref);
           }
-        } else if let Some((account_id, message_id, b_ref)) =
-          decode_event_payload_ref(&entry.payload)
-        {
-          let hash = (b_ref.size_byte > 0).then_some(b_ref.content_hash);
-          ref_set.record_msg(account_id, message_id, hash);
-          ref_set.record_blob(&b_ref);
+        } else if !entry.payload.is_empty() {
+          let ev = MailEventPayload::decode(&entry.payload)?;
+          let hash = (ev.raw_blob_ref.size_byte > 0).then_some(ev.raw_blob_ref.content_hash);
+          ref_set.record_msg(ev.account_id, ev.message_id, hash);
+          ref_set.record_blob(&ev.raw_blob_ref);
         }
       }
       if fetched < RECLAIM_SCAN_BATCH {

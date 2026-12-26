@@ -18,7 +18,7 @@ pub struct EngineModuleDesc {
   pub engine: EngineId,
   /// Default listener port derived from [`ServerModule::DEFAULT_PORT`].
   pub default_port: u16,
-  /// API v2 keyspace suffix.
+  /// Logical keyspace suffix.
   pub keyspace_suffix: &'static str,
 }
 

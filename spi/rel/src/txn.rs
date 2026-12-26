@@ -4,13 +4,12 @@ use core::future::Future;
 
 use anydb_spi_kv::{CommitRes, KeyRange};
 use anydb_spi_type::{
-  ColId, DatabaseId, Datum, DecodedRow, IndexId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaVer,
-  TableId, Tso,
+  ColId, DatabaseId, Datum, DecodedRow, IndexId, KeyBuf, OrgId, RowScratch, SchemaVer, TableId, Tso,
 };
 
 use crate::{
-  codec::SpiRowCodec,
-  error::{RelErr, RelResult},
+  codec::decode_row_ref_with,
+  error::RelResult,
   meta::{DatabaseMeta, SchemaFence, TableMeta, TableSchema},
   row::{Handle, KeyBuilder, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey},
 };
@@ -77,9 +76,9 @@ pub trait RelScan {
 /// Write precondition for [`RelTxn::put`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PutMode {
-  /// Fail with [`RelErr::AlreadyExists`] when the row handle already exists.
+  /// Fail with [`crate::RelErr::AlreadyExists`] when the row handle already exists.
   Insert,
-  /// Fail with [`RelErr::NotFound`] when the row handle does not exist.
+  /// Fail with [`crate::RelErr::NotFound`] when the row handle does not exist.
   Update,
   /// Insert when absent, or replace and re-index when present.
   #[default]
@@ -195,10 +194,7 @@ pub trait RelStaticTable: RelRow {
 
 /// Decodes one canonical `SROW` payload into typed row `R` using caller-reused `scratch`.
 pub fn decode_static_row_with<R: RelRow>(raw: &[u8], scratch: &mut RowScratch) -> RelResult<R> {
-  let decoded = SpiRowCodec
-    .decode_row(&[], raw, &[], scratch)
-    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
-  R::decode(&decoded)
+  decode_row_ref_with(raw, scratch, R::decode)
 }
 
 /// Generic typed point read reusing caller-supplied `scratch`.

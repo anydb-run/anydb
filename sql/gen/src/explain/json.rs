@@ -219,7 +219,7 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
     && let Some(scan) = view.scan
     && !scan.is_empty()
   {
-    out.push_str(", \"ScanPushdown\": ");
+    out.push_str(", \"ScanStats\": ");
     write_scan(scan, out);
   }
   let mut child_li = child_iter(view.plan, id).peekable();
@@ -241,96 +241,13 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
 }
 
 fn write_scan(scan: &ScanExplain, out: &mut String) {
-  out.push_str("{ \"Operators\": [");
-  for (index, op) in scan.operator_li.iter().enumerate() {
-    if index != 0 {
-      out.push_str(", ");
-    }
-    out.push_str("{ \"Operator\": ");
-    write_json_string(&op.op, out);
-    for (key, value) in &op.detail_li {
-      out.push_str(", ");
-      write_json_string(key, out);
-      out.push_str(": ");
-      write_json_string(value, out);
-    }
-    out.push('}');
-  }
-  out.push_str("], ");
   let _ = write!(
     out,
-    "\"Region Count\": {}, \"Bucket Count\": {}, \"Buckets Version\": {}, ",
-    IntText(scan.region_cnt),
-    IntText(scan.bucket_cnt),
-    IntText(scan.bucket_ver)
-  );
-  out.push_str("\"KeyRanges\": [");
-  for (index, range) in scan.range_li.iter().enumerate() {
-    if index != 0 {
-      out.push_str(", ");
-    }
-    let _ = write!(
-      out,
-      "{{ \"TableId\": {}, \"StartKey\": ",
-      IntText(range.table_id)
-    );
-    write_json_string(&range.start_key, out);
-    out.push_str(", \"EndKey\": ");
-    write_json_string(&range.end_key, out);
-    out.push_str(" }");
-  }
-  out.push_str("], ");
-  let _ = write!(
-    out,
-    "\"ScanCache\": {{ \"Hit\": {}, \"Miss\": {}, \"Evict\": {}, \"ReadBytes\": {}, \"WriteBytes\": {} }}, ",
-    IntText(scan.scan_cache.hit),
-    IntText(scan.scan_cache.miss),
-    IntText(scan.scan_cache.evict),
-    IntText(scan.scan_cache.read_byte),
-    IntText(scan.scan_cache.write_byte)
-  );
-  let _ = write!(
-    out,
-    "\"ReplicaRead\": {{ \"Mode\": \"{}\", \"BusyThresholdMs\": {}, \"Follower read\": {}, \"Leader read\": {} }}, ",
-    scan.replica_read.mode.keyword(),
-    IntText(scan.replica_read.busy_threshold_ms),
-    IntText(scan.replica_read.follower_read),
-    IntText(scan.replica_read.leader_read)
-  );
-  let _ = write!(
-    out,
-    "\"RcCheckTs\": {{ \"ReadTs\": {} }}, ",
-    IntText(scan.rc_check_ts)
-  );
-  let _ = write!(
-    out,
-    "\"Paging\": {{ \"Round\": {}, \"FirstBatchRows\": {}, \"MaxBatchRows\": {} }}, ",
-    IntText(scan.paging.round),
-    IntText(scan.paging.first_batch_row),
-    IntText(scan.paging.max_batch_row)
-  );
-  let _ = write!(
-    out,
-    "\"ScanDetail\": {{ \"block_cache_hit_cnt\": {}, \"processed_versions\": {}, \"processed_delete_versions\": {}, \"bytes_read\": {}, \"key_scanned\": {} }}, ",
-    IntText(scan.scan_detail.block_cache_hit_cnt),
-    IntText(scan.scan_detail.processed_version_cnt),
-    IntText(scan.scan_detail.processed_delete_version_cnt),
-    IntText(scan.scan_detail.byte_read),
-    IntText(scan.scan_detail.key_scanned)
-  );
-  let _ = write!(
-    out,
-    "\"LockResolver\": {{ \"ResolveLockMs\": {}, \"ResolvedLockCount\": {} }}, ",
-    IntText(scan.lock_resolver.resolve_lock_ms),
-    IntText(scan.lock_resolver.resolved_lock_cnt)
-  );
-  let _ = write!(
-    out,
-    "\"ExecStats\": {{ \"RequestCount\": {}, \"TotalMs\": {}, \"ProcessMs\": {}, \"CpuUs\": {} }} }}",
-    IntText(scan.exec.request_cnt),
-    IntText(scan.exec.total_ms),
-    IntText(scan.exec.process_ms),
-    IntText(scan.exec.cpu_us)
+    "{{ \"RequestCount\": {}, \"KeyScanned\": {}, \"BytesRead\": {}, \"CacheHit\": {} }}",
+    IntText(scan.request_cnt),
+    IntText(scan.key_scanned),
+    IntText(scan.byte_read),
+    IntText(scan.cache_hit)
   );
 }
 

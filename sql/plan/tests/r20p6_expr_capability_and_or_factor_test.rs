@@ -1,21 +1,15 @@
 //! r20p6 tests: `or_factor` range extraction, pure-function factoring via
-//! `anydb_expr`, canonical `O(k log k)` branch equivalence, unified temporal
-//! pushdown capability, and cost-aware static `IN` Bloom vs range pruning.
+//! `anydb_expr`, and canonical `O(k log k)` branch equivalence.
 
 use core::result::Result as StdResult;
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, SqlType, TableId, TierPolicy};
-use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId, UnaryOp};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_plan::{
-  ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
-  ir::BoundValue,
-  opt::{
-    PushdownPlan, PushdownSplitter, RuntimeFilterKind, ScanPushdown, SplitterCtx,
-    factor_or_predicates,
-  },
+  ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, Slot, ir::BoundValue,
+  opt::factor_or_predicates,
 };
-use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
 
 type TestResult<T = ()> = StdResult<T, Box<dyn StdError>>;
@@ -28,16 +22,8 @@ const INT4_TY: ExprTy = ExprTy {
   sql_type: SqlType::Int4,
   nullable: true,
 };
-const INT8_TY: ExprTy = ExprTy {
-  sql_type: SqlType::Int8,
-  nullable: true,
-};
 const TEXT_TY: ExprTy = ExprTy {
   sql_type: SqlType::Text,
-  nullable: true,
-};
-const TS_TY: ExprTy = ExprTy {
-  sql_type: SqlType::Timestamp,
   nullable: true,
 };
 
@@ -145,49 +131,6 @@ fn call_func(plan: &mut PlanIr, id: FuncId, arg_li: &[ExprId], ty: ExprTy) -> Te
 fn text_lit(plan: &mut PlanIr, value: &str) -> TestResult<ExprId> {
   let slot = plan.push_slot(Slot::Literal(BoundValue::Text(String::from(value))))?;
   Ok(plan.push_expr(ExprNode::Param(slot), TEXT_TY)?)
-}
-
-fn build_in_list(
-  plan: &mut PlanIr,
-  slot: u32,
-  count: i64,
-  include_null: bool,
-) -> TestResult<ExprId> {
-  let mut acc: Option<ExprId> = None;
-  for i in 0..count {
-    let col = plan.push_expr(ExprNode::Column(slot), INT8_TY)?;
-    let val = if include_null && i == count - 1 {
-      plan.push_expr(ExprNode::Null, INT8_TY)?
-    } else {
-      plan.push_expr(ExprNode::Int8(i * 10), INT8_TY)?
-    };
-    let eq = plan.push_expr(
-      ExprNode::Binary {
-        op: BinaryOp::Eq,
-        left: col,
-        right: val,
-      },
-      BOOL_TY,
-    )?;
-    acc = Some(match acc {
-      None => eq,
-      Some(prev) => or(plan, prev, eq)?,
-    });
-  }
-  acc.ok_or_else(|| "empty IN list".into())
-}
-
-fn split_plan(
-  plan: &PlanIr,
-  col_hint_li: Vec<ColumnHint>,
-  est_row_cnt: Option<u64>,
-) -> TestResult<PushdownPlan> {
-  let ctx = SplitterCtx {
-    col_hint_li,
-    est_row_cnt,
-    ..SplitterCtx::default()
-  };
-  Ok(PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?)
 }
 
 #[test]
@@ -331,102 +274,5 @@ fn or_factor_deduplicates_large_permuted_conjunctions_via_canonical_keys() -> Te
   );
   // Second pass confirms canonical-key matching recognizes the implied ORs.
   assert!(!factor_or_predicates(&mut plan));
-  Ok(())
-}
-
-#[test]
-fn splitter_pushes_temporal_ts_projection_and_rejects_bad_unit_via_anydb_expr() -> TestResult {
-  let mut plan = PlanIr::new();
-  let scan = push_scan(&mut plan, 1, 1, None, None)?;
-  let unit = plan.push_expr(ExprNode::Text("hour"), TEXT_TY)?;
-  let col = plan.push_expr(ExprNode::Column(0), TS_TY)?;
-  let trunc = call_func(&mut plan, FuncId::DateTruncTs, &[unit, col], TS_TY)?;
-  plan.project_item_li.push(ProjectItem {
-    expr: trunc,
-    name_id: 0,
-  });
-  let proj = plan.push_node(PlanNode::Project {
-    input: scan,
-    item_li: 0..1,
-  })?;
-  plan.root = proj;
-
-  let ok = split_plan(&plan, vec![ColumnHint::new(SqlType::Timestamp)], None)?;
-  assert!(ok.has_exec(|e| matches!(e, ScanPushdown::Projection { .. })));
-
-  let mut bad = PlanIr::new();
-  let scan = push_scan(&mut bad, 1, 1, None, None)?;
-  let unit = bad.push_expr(ExprNode::Text("month"), TEXT_TY)?;
-  let col = bad.push_expr(ExprNode::Column(0), TS_TY)?;
-  let trunc = call_func(&mut bad, FuncId::DateTruncTs, &[unit, col], TS_TY)?;
-  bad.project_item_li.push(ProjectItem {
-    expr: trunc,
-    name_id: 0,
-  });
-  let proj = bad.push_node(PlanNode::Project {
-    input: scan,
-    item_li: 0..1,
-  })?;
-  bad.root = proj;
-
-  let rejected = split_plan(&bad, vec![ColumnHint::new(SqlType::Timestamp)], None)?;
-  assert!(!rejected.has_exec(|e| matches!(e, ScanPushdown::Projection { .. })));
-  Ok(())
-}
-
-#[test]
-fn static_in_hint_follows_or_chain_limit_and_estimated_cardinality() -> TestResult {
-  let hint_li = vec![
-    ColumnHint::new(SqlType::Int8),
-    ColumnHint::new(SqlType::Int8),
-  ];
-
-  // Non-key IN list: 127 stays without Bloom; 128 crosses OR_CHAIN_LIMIT -> Bloom.
-  let mut p127 = PlanIr::new();
-  let f127 = build_in_list(&mut p127, 1, 127, false)?;
-  p127.root = push_scan(&mut p127, 1, 2, Some(0), Some(f127))?;
-  let res127 = split_plan(&p127, hint_li.clone(), None)?;
-  assert!(res127.runtime_filter.is_none());
-
-  let mut p128 = PlanIr::new();
-  let f128 = build_in_list(&mut p128, 1, 128, false)?;
-  p128.root = push_scan(&mut p128, 1, 2, Some(0), Some(f128))?;
-  let res128 = split_plan(&p128, hint_li.clone(), None)?;
-  let rf128 = res128
-    .runtime_filter
-    .as_ref()
-    .expect("128-item IN list must push runtime filter");
-  assert_eq!(rf128.kind, RuntimeFilterKind::StaticIn);
-  assert_eq!(rf128.build_row_cnt, 128);
-  assert!(rf128.filter.is_some());
-
-  // PK IN list with 64 ranges: large table keeps discrete range pruning,
-  // small estimated cardinality switches to Bloom pushdown.
-  let mut p64 = PlanIr::new();
-  let f64 = build_in_list(&mut p64, 0, 64, false)?;
-  p64.root = push_scan(&mut p64, 1, 2, Some(0), Some(f64))?;
-  let big = split_plan(&p64, hint_li.clone(), Some(1_000_000))?;
-  assert_eq!(big.range_li.len(), 64);
-  assert!(big.runtime_filter.is_none());
-
-  let small = split_plan(&p64, hint_li.clone(), Some(100))?;
-  let rf_small = small
-    .runtime_filter
-    .as_ref()
-    .expect("small table PK IN list switches to Bloom pushdown");
-  assert_eq!(rf_small.kind, RuntimeFilterKind::StaticIn);
-  assert_eq!(rf_small.build_row_cnt, 64);
-  assert!(rf_small.filter.is_some());
-
-  let unknown = split_plan(&p64, hint_li.clone(), None)?;
-  assert_eq!(unknown.range_li.len(), 64);
-  assert!(unknown.runtime_filter.is_none());
-
-  // IN list containing NULL never emits a Bloom hint.
-  let mut pnull = PlanIr::new();
-  let fnull = build_in_list(&mut pnull, 1, 128, true)?;
-  pnull.root = push_scan(&mut pnull, 1, 2, Some(0), Some(fnull))?;
-  let res_null = split_plan(&pnull, hint_li, None)?;
-  assert!(res_null.runtime_filter.is_none());
   Ok(())
 }

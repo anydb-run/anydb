@@ -37,7 +37,7 @@ use crate::{
     BoundValue, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, Slot, SubqueryKind,
     SubqueryRef,
   },
-  opt::splitter::{conjunct_li, visit_expr},
+  opt::expr_util::{conjunct_li, visit_expr},
 };
 
 /// Single-pass `O(V + E)` logical subquery decorrelation solver.

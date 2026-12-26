@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcPage};
 use hlc_clock::HlcTs;
 
-use super::{MvccGroupedMap, ShardCdcPage};
+use super::{CachedDecodedSeg, MvccGroupedMap, ShardCdcPage};
 
 pub(super) type SameTsSlice = (HlcTs, Rc<[CdcEvent]>);
 
@@ -15,14 +15,15 @@ pub(super) struct CdcPollFilter {
   pub(super) include_same_ts: bool,
   pub(super) resolved_ts: HlcTs,
   pub(super) strict_lt_ts: Option<HlcTs>,
+  pub(super) after_ts_seq_base: u32,
 }
 
-pub(super) fn has_enough_ordered_events(
+pub(super) fn count_ordered_events_before(
   grouped: &MvccGroupedMap,
   filter: &CdcPollFilter,
   target_cnt: usize,
   next_min_ts: HlcTs,
-) -> bool {
+) -> usize {
   let mut cnt = 0_usize;
   for (&commit_ts, key_map) in grouped {
     if commit_ts > filter.resolved_ts || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b) {
@@ -34,8 +35,13 @@ pub(super) fn has_enough_ordered_events(
     if commit_ts < filter.after.commit_ts {
       continue;
     }
+    let seq_base = if commit_ts == filter.after.commit_ts {
+      filter.after_ts_seq_base
+    } else {
+      0
+    };
     for idx in 0..key_map.len() {
-      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+      let seq = seq_base.saturating_add(u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX));
       let include = if filter.include_same_ts {
         commit_ts >= filter.after.commit_ts
       } else {
@@ -44,10 +50,79 @@ pub(super) fn has_enough_ordered_events(
       if include {
         cnt += 1;
         if cnt >= target_cnt {
-          return true;
+          return cnt;
         }
       }
     }
+  }
+  cnt
+}
+
+pub(super) fn merge_decoded_seg_into_grouped(
+  decoded: &CachedDecodedSeg,
+  grouped: &mut MvccGroupedMap,
+  filter: &mut CdcPollFilter,
+  needed_plus_one: usize,
+  next_seg_min_ts: Option<HlcTs>,
+) -> bool {
+  let mut pos = decoded
+    .entries
+    .partition_point(|e| e.commit_ts < filter.after.commit_ts);
+  while pos < decoded.entries.len() {
+    let commit_ts = decoded.entries[pos].commit_ts;
+    if commit_ts > filter.resolved_ts || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b) {
+      break;
+    }
+    let run_len = decoded.entries[pos..].partition_point(|e| e.commit_ts == commit_ts);
+    let run_end = pos + run_len;
+
+    if next_seg_min_ts.is_none_or(|nm| nm >= commit_ts)
+      && count_ordered_events_before(grouped, filter, needed_plus_one, commit_ts) >= needed_plus_one
+    {
+      return true;
+    }
+
+    let exclusive_ts =
+      !grouped.contains_key(&commit_ts) && next_seg_min_ts.is_none_or(|nm| nm > commit_ts);
+    let keep_full_same_ts = filter.include_same_ts && commit_ts == filter.after.commit_ts;
+    let (slice_start, slice_end, hit_limit_at_ts) = if exclusive_ts && !keep_full_same_ts {
+      let prior_cnt = count_ordered_events_before(grouped, filter, needed_plus_one, commit_ts);
+      let remaining_needed = needed_plus_one.saturating_sub(prior_cnt);
+      if remaining_needed == 0 {
+        return true;
+      }
+      let slice_start = if commit_ts == filter.after.commit_ts {
+        let skip = (filter.after.seq as usize).min(run_len);
+        if skip >= run_len {
+          pos = run_end;
+          continue;
+        }
+        filter.after_ts_seq_base = u32::try_from(skip).unwrap_or(u32::MAX);
+        pos + skip
+      } else {
+        pos
+      };
+      let take = (run_end - slice_start).min(remaining_needed);
+      (slice_start, slice_start + take, take == remaining_needed)
+    } else {
+      (pos, run_end, false)
+    };
+
+    let key_map = grouped.entry(commit_ts).or_default();
+    for entry in &decoded.entries[slice_start..slice_end] {
+      key_map.insert(
+        decoded.key_bytes(entry).to_vec(),
+        (
+          entry.txn_source,
+          entry.op,
+          decoded.val_bytes(entry).map(<[u8]>::to_vec),
+        ),
+      );
+    }
+    if hit_limit_at_ts {
+      return true;
+    }
+    pos = run_end;
   }
   false
 }
@@ -66,8 +141,13 @@ pub(super) fn drain_ordered_events(
     if commit_ts < filter.after.commit_ts {
       continue;
     }
+    let seq_base = if commit_ts == filter.after.commit_ts {
+      filter.after_ts_seq_base
+    } else {
+      0
+    };
     for (idx, (key, (txn_source, op, val))) in key_map.into_iter().enumerate() {
-      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+      let seq = seq_base.saturating_add(u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX));
       let include = if filter.include_same_ts {
         commit_ts >= filter.after.commit_ts
       } else {
@@ -227,6 +307,7 @@ pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
       include_same_ts: false,
       resolved_ts: effective_resolved,
       strict_lt_ts,
+      after_ts_seq_base: 0,
     },
     limit,
   );

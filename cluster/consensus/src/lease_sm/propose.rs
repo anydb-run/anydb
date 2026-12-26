@@ -130,11 +130,13 @@ pub(super) async fn propose_cmd_and_wait<
       Either::Left(()) => return Err(SpiDriverErr::Fenced),
       Either::Right(Ok(ProposeOutcome::Persisted { key, .. })) => SpiValueKey {
         origin: SpiNodeId(key.origin.0),
+        incarnation: key.incarnation,
         seq: key.seq,
       },
       Either::Right(Ok(ProposeOutcome::PersistTimedOut { key, .. })) => {
         let spi_key = SpiValueKey {
           origin: SpiNodeId(key.origin.0),
+          incarnation: key.incarnation,
           seq: key.seq,
         };
         let settled = {

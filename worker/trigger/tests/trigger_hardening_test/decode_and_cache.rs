@@ -28,12 +28,10 @@ async fn if67_rejects_invalid_origin_runner_and_target_at_outbox_decode_boundary
   let parent = TenantId::new(10).unwrap();
   let child = TenantId::new(20).unwrap();
   let valid_env = OutboxEnvelope {
-    origin_tenant_id: child.get(),
     runner_tenant_id: parent.get(),
     engine_id: EngineId::SYS.get(),
     source_path: String::from("sys/tenant"),
     event_kind: String::from("create"),
-    commit_ts: 100,
     trace_id: 1,
     inline_payload: b"{}".to_vec(),
     locator: Vec::new(),
@@ -47,24 +45,10 @@ async fn if67_rejects_invalid_origin_runner_and_target_at_outbox_decode_boundary
   };
 
   let cases = [
-    // 1. origin == 0
-    (
-      9001_u64,
-      child.get(),
-      OutboxEnvelope {
-        origin_tenant_id: 0,
-        ..valid_env.clone()
-      },
-    ),
+    // 1. origin == 0 (persisted in OutboxEntry::tenant_id)
+    (9001_u64, 0_u64, valid_env.clone()),
     // 2. origin conflicts with shard_tenant
-    (
-      9002_u64,
-      child.get(),
-      OutboxEnvelope {
-        origin_tenant_id: parent.get(),
-        ..valid_env.clone()
-      },
-    ),
+    (9002_u64, parent.get(), valid_env.clone()),
     // 3. runner == 0
     (
       9003_u64,
@@ -543,12 +527,10 @@ async fn rv28_03_poll_ready_uses_cache_and_discovers_external_tenant_without_ful
   // 3. Explicit refresh_tenants discovers a raw-written tenant without enqueue_in_txn.
   let t_raw = TenantId::new(7_003).unwrap();
   let raw_env = OutboxEnvelope {
-    origin_tenant_id: t_raw.get(),
     runner_tenant_id: t_raw.get(),
     engine_id: EngineId::SYS.get(),
     source_path: String::from("sys/tenant"),
     event_kind: String::from("create"),
-    commit_ts: 100,
     trace_id: 1,
     inline_payload: b"{}".to_vec(),
     locator: Vec::new(),

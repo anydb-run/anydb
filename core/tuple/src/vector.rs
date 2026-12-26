@@ -1,9 +1,10 @@
-//! `VectorFloat32`: TiKV's dense `float4` vector and its distance kernels.
+//! `VectorFloat32`: dense `float4` vector wire codec and distance kernels.
 //!
 //! The wire layout is a little-endian `u32` dimension followed by that many
 //! little-endian `f32` elements. An empty vector is four zero bytes. `NaN` and
-//! infinity are rejected on every constructor and decoder; the kernels follow
-//! the SQL coprocessor's accumulation widths and reduction order.
+//! infinity are rejected on every constructor and decoder; the distance kernels
+//! delegate to `vec_dist` SIMD kernels with pgvector-compatible accumulation
+//! widths and reduction semantics.
 
 use ordkey::encode_f32_arr;
 use vec_dist::{
@@ -134,7 +135,7 @@ impl<'a> VectorFloat32Ref<'a> {
   /// # Errors
   ///
   /// Returns [`Error::LittleEndianOnly`] on a big-endian host, where the native
-  /// representation is not the TiKV wire layout.
+  /// representation does not match the little-endian wire layout.
   pub fn from_f32(value: &'a [f32]) -> Result<Self> {
     #[cfg(target_endian = "little")]
     {

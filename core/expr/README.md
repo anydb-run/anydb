@@ -14,7 +14,6 @@ It has no dependency on a parser, catalog, or storage engine, and can run offlin
 - [Features](#features)
 - [Interfaces](#interfaces)
 - [Built-in functions](#built-in-functions)
-- [TiKV pushdown](#tikv-pushdown)
 - [Semantics](#semantics)
 
 ## Usage
@@ -134,7 +133,6 @@ See `examples/expr.rs` for a complete example.
 
 By default, no dialect features are enabled; only the dialect-agnostic scalar kernel and PostgreSQL semantics are compiled.
 
-- `pg`: PostgreSQL semantics and pushdown determination.
 - `mariadb`: MariaDB arithmetic, `ENUM`/`SET`, `YEAR`, vector text conversion, JSON, and the `MATCH AGAINST` module.
 - `oracle`: Oracle-specific functions, including `NVL`, `DECODE`, `TO_CHAR`, date and regular-expression branches.
 
@@ -147,8 +145,7 @@ Each upstream crate enables only the dialects it actually evaluates; Valkey and 
 - `eval_batch_mask`, `eval_batch_project_into`: columnar micro-batch evaluation over any read-only `ColumnView`; filtering and narrow arithmetic projections use SIMD and produce results consistent with single-row evaluation.
 - `can_cast`, `type_class`: a compile-time cast matrix distinguishing implicit, assignment, and explicit casts.
 - `FuncId`, `FUNC_BY_NAME`: a built-in function registry using `phf` perfect hashing.
-- `is_tikv_pushable`, `TiKvPushdownPolicy`, `PushdownGuard`: TiKV pushdown semantics determination, memoized over common subexpressions in `ExprIr` with `O(V + E)` complexity.
-- `SchemaHint`, `ColumnHint`: static type, `numeric` precision, and text collation for columns and parameters.
+- `ColumnHint`, `ParamValue`: static type, `numeric` precision, and already bound literal value of columns and parameter slots.
 
 ## Built-in functions
 
@@ -157,14 +154,8 @@ Each upstream crate enables only the dialects it actually evaluates; Valkey and 
 - Time and UUID: `now`, `date_trunc`, `extract`, `age`, `timezone`, as well as `uuidv4` and `uuidv7`.
 - JSONB: functions corresponding to `->`, `->>`, `#>`, `#>>`, `@>`, and `?`, backed by `sonic-rs`.
 - Math and hashing: `abs`, `ceil`, `floor`, `round`, `sqrt`, `power`, `crc32`, and more.
-- Vectors: `vec_l1_distance`, `vec_l2_distance`, `vec_cosine_distance`, `vec_negative_inner_product`, `vec_l2_norm`, `vec_dims`; the micro-kernel is consistent with TiKV's `VectorFloat32`.
+- Vectors: `vec_l1_distance`, `vec_l2_distance`, `vec_cosine_distance`, `vec_negative_inner_product`, `vec_l2_norm`, `vec_dims`; delegates to `anydb_tuple::VectorFloat32Ref` (`vec_dist` SIMD kernels) with pgvector semantics.
 - Overflow and division-by-zero checks for extended integers (`i8` through `u128`) are delegated to `anydb_int`.
-
-## TiKV pushdown
-
-- `ExactPushable`: operators whose semantics are fully equivalent to TiKV, including three-valued logic, `IS NULL`, integer and fixed-length binary comparisons, `vec_l2_norm`, and `vec_dims`.
-- `GuardPushable`: pushable only after the execution layer proves the required conditions. Floating-point operators require operands and results to be finite; integer division requires a non-zero divisor and a quotient that does not overflow; vector-distance operators require that `f32` accumulation does not overflow; cosine distance additionally requires non-zero vectors; `numeric` requires precision not exceeding 38 digits.
-- `LocalOnly`: operators that cannot be kept consistent with TiKV, such as float-to-integer conversion, unbounded or >38-digit `numeric` values, regex `~`/`~*`, non-C collations, `JSONB`, and `INET`, as well as `Int128`/`Uint128`/`Uuid` literals and unreplaced parameters that the TiPB compiler cannot emit.
 
 ## Semantics
 

@@ -16,7 +16,7 @@ PostgreSQL lacks single-byte integers and unsigned integers. This extension adds
 
 The first five types are passed by value; `i128` and `u128` are 16-byte fixed-width types passed by reference. All operations are delegated to `anydb_int`, sharing the same arithmetic checking, decimal parsing, and big-endian byte implementation as the anydb engine.
 
-The `vector` type provides dense vectors compatible with pgvector and TiKV's `VectorFloat32`, with full support for text and binary I/O, distance operators, comparison operators, and indexing.
+The `vector` type provides dense vectors compatible with pgvector and `anydb_tuple::VectorFloat32`, with full support for text and binary I/O, distance operators, comparison operators, and indexing.
 
 - [Installation](#installation)
 - [Usage](#usage)
@@ -89,7 +89,7 @@ FROM embedding ORDER BY d LIMIT 10;
 - `l1_distance`: Manhattan distance.
 - `vector_dims`: Vector dimension.
 
-Distances are accumulated in `float4` and square roots are computed in `float8`, consistent with TiKV's `VectorFloat32`. Vectors with different dimensions raise `22000`.
+Distances are accumulated in `float4` and square roots are computed in `float8`, matching pgvector and `vec_dist` SIMD kernels. Vectors with different dimensions raise `22000`.
 
 Comparison operators `=`, `<>`, `<`, `<=`, `>`, and `>=` compare elements first and then dimensions lexicographically, consistent with PostgreSQL arrays. Default `btree` and `hash` operator classes are provided. Primary keys, unique constraints, `ORDER BY`, hash joins, and merge joins can all be used directly.
 

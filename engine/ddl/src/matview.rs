@@ -232,7 +232,7 @@ pub trait MatViewHost {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
-  /// Allocates one PD TSO both snapshot scans share.
+  /// Allocates one TSO both snapshot scans share.
   fn read_ts(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
 
   /// Reads one page of a snapshot in unique-key order at `req.read_ts`.

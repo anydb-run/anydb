@@ -48,6 +48,7 @@ pub struct BucketRecord {
   /// Creation timestamp.
   pub created_ms: u64,
   /// Last update timestamp.
+  #[icode(default)]
   pub updated_ms: u64,
 }
 
@@ -63,57 +64,58 @@ pub struct BlobRef {
   /// Byte length.
   pub len: u64,
   /// Whether bytes live in a packed volume rather than striped extents.
+  #[icode(default)]
   pub packed: bool,
 }
 
-/// Current object metadata pointer row.
+/// Current object metadata pointer row (`bucket_id` and `key` reside exclusively in the KV key).
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 pub struct ObjectCurrentRecord {
-  /// Owning bucket id.
-  pub bucket_id: u64,
-  /// Logical object key.
-  pub key: String,
   /// Latest committed version sequence.
   pub version_seq: u64,
   /// Payload length.
   pub size_byte: u64,
-  /// Deterministic content tag.
-  pub etag: u64,
+  /// Full 128-bit deterministic content tag.
+  pub etag: [u8; 16],
+  /// Non-zero multipart part count suffix for S3 multipart ETags.
+  pub multipart_parts: u32,
   /// Selected placement tier.
   pub placement: Placement,
-  /// Inline payload when `Placement::Inline`.
-  pub inline_data: Vec<u8>,
-  /// Pack or strip reference for non-inline payloads.
-  pub blob_ref: Option<BlobRef>,
   /// Last update timestamp.
   pub updated_ms: u64,
+  /// Inline payload when `Placement::Inline`.
+  #[icode(default)]
+  pub inline_data: Vec<u8>,
+  /// Pack or strip reference for non-inline payloads.
+  #[icode(default)]
+  pub blob_ref: Option<BlobRef>,
+  /// Forward-compatible optional trailing flags.
+  #[icode(default)]
+  pub ext_flags: u32,
 }
 
-/// Immutable object version row stored latest-first.
+/// Immutable object version row stored latest-first (`bucket_id`, `key`, `hlc`, and `seq` reside in the KV key).
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 pub struct ObjectVersionRecord {
-  /// Owning bucket id.
-  pub bucket_id: u64,
-  /// Logical object key.
-  pub key: String,
-  /// HLC physical milliseconds.
-  pub hlc_physical_ms: u64,
-  /// HLC logical counter.
-  pub hlc_logical: u32,
-  /// Monotonic per-object sequence.
-  pub seq: u64,
   /// Payload length.
   pub size_byte: u64,
-  /// Deterministic content tag.
-  pub etag: u64,
+  /// Full 128-bit deterministic content tag.
+  pub etag: [u8; 16],
+  /// Non-zero multipart part count suffix for S3 multipart ETags.
+  pub multipart_parts: u32,
   /// Whether this version is the current pointer.
   pub is_current: bool,
   /// Placement tier.
   pub placement: Placement,
   /// Inline payload for inline versions.
+  #[icode(default)]
   pub inline_data: Vec<u8>,
   /// Pack or strip reference.
+  #[icode(default)]
   pub blob_ref: Option<BlobRef>,
+  /// Forward-compatible optional trailing flags.
+  #[icode(default)]
+  pub ext_flags: u32,
 }
 
 /// Pack volume catalogue row tracking live bytes.
@@ -128,6 +130,7 @@ pub struct PackCatalogRecord {
   /// Live referenced bytes.
   pub live_byte: u64,
   /// Sealed flag.
+  #[icode(default)]
   pub sealed: bool,
 }
 
@@ -143,5 +146,6 @@ pub struct PackBackRefRecord {
   /// Object key referencing the blob.
   pub object_key: String,
   /// Object version sequence referencing the blob.
+  #[icode(default)]
   pub version_seq: u64,
 }

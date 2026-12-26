@@ -1,8 +1,6 @@
-//! `MariaDbSqlMode` parsing, policy projection and pushdown guard tests.
+//! `MariaDbSqlMode` parsing and policy projection tests.
 
-use anydb_sql_dialect::{
-  DivByZeroMode, MariaDbDialect, MariaDbSqlMode, PushdownFeature, SessionMode, SqlDialect,
-};
+use anydb_sql_dialect::{DivByZeroMode, MariaDbSqlMode};
 
 #[test]
 fn parse_recognises_every_modelled_flag_and_reports_unknown_names() {
@@ -59,108 +57,4 @@ fn division_by_zero_escalates_only_under_strict_and_error_flag() {
   let strict_error =
     MariaDbSqlMode::STRICT_TRANS_TABLES | MariaDbSqlMode::ERROR_FOR_DIVISION_BY_ZERO;
   assert_eq!(strict_error.div_by_zero_mode(), DivByZeroMode::Error);
-}
-
-#[test]
-fn default_mode_matches_the_static_pushdown_table() {
-  for feature in [
-    PushdownFeature::DivExpr,
-    PushdownFeature::ConcatExpr,
-    PushdownFeature::EmptyStringNull,
-    PushdownFeature::CaseInsensitiveLike,
-    PushdownFeature::UnsignedInt,
-    PushdownFeature::FloatOrderNaN,
-    PushdownFeature::NonBinaryCollation,
-    PushdownFeature::IntDiv,
-  ] {
-    assert_eq!(
-      MariaDbDialect::tikv_pushdown_safe(feature, SessionMode::default()),
-      MariaDbDialect::pushdown_safe(MariaDbSqlMode::DEFAULT, feature),
-      "default mode must project the static answer for {feature:?}"
-    );
-  }
-}
-
-#[test]
-fn the_dialect_entry_point_follows_the_session_mode() {
-  // A session that enables `PIPES_AS_CONCAT` makes `||` concatenation
-  // equivalent, so TiKV may evaluate it.
-  let pipes = SessionMode::from(MariaDbSqlMode::DEFAULT | MariaDbSqlMode::PIPES_AS_CONCAT);
-  assert!(MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::ConcatExpr,
-    pipes
-  ));
-
-  // A session that drops every strictness flag no longer raises
-  // `ER_DIVISION_BY_ZERO`, so TiKV's NULL-on-zero-division matches.
-  let relaxed = SessionMode::from(MariaDbSqlMode::EMPTY);
-  assert!(MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::DivExpr,
-    relaxed
-  ));
-  assert!(!MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::ConcatExpr,
-    relaxed
-  ));
-}
-
-#[test]
-fn pipes_as_concat_controls_concat_pushdown() {
-  assert!(!MariaDbDialect::pushdown_safe(
-    MariaDbSqlMode::DEFAULT,
-    PushdownFeature::ConcatExpr
-  ));
-  assert!(MariaDbDialect::pushdown_safe(
-    MariaDbSqlMode::DEFAULT | MariaDbSqlMode::PIPES_AS_CONCAT,
-    PushdownFeature::ConcatExpr
-  ));
-  // `||` is logical `OR` unless the flag is set, so TiKV concatenation is not
-  // equivalent under the default mode.
-  assert!(!MariaDbSqlMode::DEFAULT.pipes_as_concat());
-  assert!(!MariaDbDialect::tikv_pushdown_safe(
-    PushdownFeature::ConcatExpr,
-    SessionMode::default()
-  ));
-}
-
-#[test]
-fn strict_error_division_is_not_pushable_but_permissive_division_is() {
-  assert!(!MariaDbDialect::pushdown_safe(
-    MariaDbSqlMode::DEFAULT,
-    PushdownFeature::DivExpr
-  ));
-  assert!(MariaDbDialect::pushdown_safe(
-    MariaDbSqlMode::PIPES_AS_CONCAT,
-    PushdownFeature::DivExpr
-  ));
-  assert!(!MariaDbDialect::pushdown_safe(
-    MariaDbSqlMode::STRICT_ALL_TABLES,
-    PushdownFeature::IntDiv
-  ));
-}
-
-#[test]
-fn non_binary_collation_and_nan_order_stay_local_for_every_mode() {
-  for mode in [
-    MariaDbSqlMode::EMPTY,
-    MariaDbSqlMode::DEFAULT,
-    MariaDbSqlMode::DEFAULT | MariaDbSqlMode::PIPES_AS_CONCAT,
-  ] {
-    assert!(!MariaDbDialect::pushdown_safe(
-      mode,
-      PushdownFeature::NonBinaryCollation
-    ));
-    assert!(!MariaDbDialect::pushdown_safe(
-      mode,
-      PushdownFeature::FloatOrderNaN
-    ));
-    assert!(MariaDbDialect::pushdown_safe(
-      mode,
-      PushdownFeature::UnsignedInt
-    ));
-    assert!(MariaDbDialect::pushdown_safe(
-      mode,
-      PushdownFeature::EmptyStringNull
-    ));
-  }
 }

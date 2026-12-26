@@ -1,8 +1,8 @@
 //! Integration tests for S10 metadata keys, placement boundaries, listing, and pack refs.
 
 use anydb_obj_s3::{
-  BucketRecord, ObjectCurrentRecord, PackBackRefRecord, PackCatalogRecord, Placement,
-  is_valid_bucket_name,
+  BucketRecord, ObjectCurrentRecord, ObjectVersionRecord, PackBackRefRecord, PackCatalogRecord,
+  Placement, is_valid_bucket_name,
   key::{
     OBJ_PREFIX, ObjKey, decode_obj_key, object_current_key, object_prefix_bounds,
     object_version_key, pack_backref_key,
@@ -73,17 +73,33 @@ fn key_roundtrip_and_placement_boundaries() {
   let raw = icode::encode(&record);
   assert_eq!(icode::decode::<BucketRecord>(&raw).expect("decode"), record);
   let current = ObjectCurrentRecord {
-    bucket_id: 42,
-    key: "a".to_owned(),
+    version_seq: 3,
     size_byte: 8,
+    etag: [0xaa; 16],
+    multipart_parts: 2,
     placement: Placement::Inline,
     inline_data: b"inline!!".to_vec(),
+    updated_ms: 1_700_000_000_000,
     ..ObjectCurrentRecord::default()
   };
   let raw = icode::encode(&current);
   assert_eq!(
     icode::decode::<ObjectCurrentRecord>(&raw).expect("decode"),
     current
+  );
+  let version = ObjectVersionRecord {
+    size_byte: 8,
+    etag: [0xbb; 16],
+    multipart_parts: 0,
+    is_current: true,
+    placement: Placement::Inline,
+    inline_data: b"inline!!".to_vec(),
+    ..ObjectVersionRecord::default()
+  };
+  let raw_ver = icode::encode(&version);
+  assert_eq!(
+    icode::decode::<ObjectVersionRecord>(&raw_ver).expect("decode ver"),
+    version
   );
 }
 

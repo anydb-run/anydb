@@ -6,8 +6,8 @@ use std::{error, rc::Rc};
 use anydb_base::{SqlDiag, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig as PgConfig, EngineCtx, KvOpener, SessionHandle,
-  cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed, session_identity,
+  AnyDbConfig as PgConfig, EngineCtx, KvOpener, SessionHandle, auth::try_session_identity,
+  cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed,
 };
 use hio::MockRuntime;
 
@@ -28,7 +28,8 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "appdb", "root", TimeoutCeiling::default())
       .await?;
-    let identity = session_identity(&org, &database, &role);
+    let identity = try_session_identity(&org, &database, &role)
+      .expect("session identity requires non-zero tenant and role ids");
     let engine = Rc::new(engine);
 
     let mut session =

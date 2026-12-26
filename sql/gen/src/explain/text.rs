@@ -229,69 +229,10 @@ fn write_scan(scan: &ScanExplain, out: &mut String) {
   }
   let _ = writeln!(
     out,
-    "ScanPushdown (regions={} buckets={} buckets_ver={})",
-    IntText(scan.region_cnt),
-    IntText(scan.bucket_cnt),
-    IntText(scan.bucket_ver)
-  );
-  for op in &scan.operator_li {
-    out.push_str("  -> ");
-    out.push_str(&op.op);
-    for (key, value) in &op.detail_li {
-      let _ = write!(out, " {key}={value}");
-    }
-    out.push('\n');
-  }
-  for range in &scan.range_li {
-    let _ = writeln!(
-      out,
-      "  KeyRange table_id={} [{}, {})",
-      IntText(range.table_id),
-      range.start_key,
-      range.end_key
-    );
-  }
-  let _ = writeln!(
-    out,
-    "  ScanCache hit={} miss={} read_bytes={} write_bytes={}",
-    IntText(scan.scan_cache.hit),
-    IntText(scan.scan_cache.miss),
-    IntText(scan.scan_cache.read_byte),
-    IntText(scan.scan_cache.write_byte)
-  );
-  let _ = writeln!(
-    out,
-    "  ReplicaRead mode={} busy_threshold_ms={} follower_read={}",
-    scan.replica_read.mode.keyword(),
-    IntText(scan.replica_read.busy_threshold_ms),
-    IntText(scan.replica_read.follower_read)
-  );
-  let _ = writeln!(out, "  RcCheckTs read_ts={}", IntText(scan.rc_check_ts));
-  let _ = writeln!(
-    out,
-    "  Paging round={} first_batch_rows={} max_batch_rows={}",
-    IntText(scan.paging.round),
-    IntText(scan.paging.first_batch_row),
-    IntText(scan.paging.max_batch_row)
-  );
-  let _ = writeln!(
-    out,
-    "  ScanDetail block_cache_hit_cnt={} processed_versions={}",
-    IntText(scan.scan_detail.block_cache_hit_cnt),
-    IntText(scan.scan_detail.processed_version_cnt)
-  );
-  let _ = writeln!(
-    out,
-    "  LockResolver resolve_lock_ms={} resolved_lock_cnt={}",
-    IntText(scan.lock_resolver.resolve_lock_ms),
-    IntText(scan.lock_resolver.resolved_lock_cnt)
-  );
-  let _ = writeln!(
-    out,
-    "  ExecStats request_cnt={} total_ms={} process_ms={} cpu_us={}",
-    IntText(scan.exec.request_cnt),
-    IntText(scan.exec.total_ms),
-    IntText(scan.exec.process_ms),
-    IntText(scan.exec.cpu_us)
+    "ScanStats request_cnt={} key_scanned={} byte_read={} cache_hit={}",
+    IntText(scan.request_cnt),
+    IntText(scan.key_scanned),
+    IntText(scan.byte_read),
+    IntText(scan.cache_hit)
   );
 }

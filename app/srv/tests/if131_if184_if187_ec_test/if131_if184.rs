@@ -19,7 +19,7 @@ use hio_rpc::RpcClient;
 
 use crate::common::{
   base_obj_cfg, bind_client_ep, connect_pool_cli, free_peer_block, free_tcp_addr, is_healthz_ready,
-  make_3node_ec_cfgs, obj_addr, read_replicated_layout_json, unique_dir, wait_all_ready,
+  make_3node_ec_cfgs, obj_addr, read_replicated_layout, unique_dir, wait_all_ready,
 };
 
 #[test]
@@ -63,13 +63,13 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
       .expect("put via pool");
     assert_eq!(pool_cli.get(&k).await.expect("get via pool").data, payload);
 
-    // Check node 2 and node 3 physical drives contain shards under `p/1/s/1/`.
+    // Check node 2 and node 3 physical drives contain shards under pool 1 set 1 (`p00`).
     for &p in &[peers[1], peers[2]] {
       let c = ep.connect(obj_addr(p)).await.expect("connect peer");
       let d0: PeerObjClient<PlatDriver> =
         PeerObjClient::remote_drive(RpcClient::new(c), 0, Duration::from_secs(3));
       let page = d0
-        .list_page(&ListPageReq::prefix("p/1/s/1/", 16))
+        .list_page(&ListPageReq::prefix("p00", 16))
         .await
         .expect("list shards");
       assert!(
@@ -84,11 +84,9 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   h2.join().unwrap().unwrap();
   h3.join().unwrap().unwrap();
 
-  let layout_a = read_replicated_layout_json([&d1, &d2, &d3]);
-  assert!(
-    layout_a.contains("\"ec_k\":3") && layout_a.contains("\"ec_m\":3"),
-    "{layout_a}"
-  );
+  let layout_a = read_replicated_layout([&d1, &d2, &d3]);
+  assert_eq!((layout_a.ec_k, layout_a.ec_m), (3, 3));
+  assert_eq!(layout_a.slots.len(), 6);
   for d in [d1, d2, d3] {
     let _ = fs::remove_dir_all(&d);
   }
@@ -131,11 +129,9 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   sh2.join().unwrap().unwrap();
   sh3.join().unwrap().unwrap();
 
-  let layout_b = read_replicated_layout_json([&s1, &s2, &s3]);
-  assert!(
-    layout_b.contains("\"ec_k\":3") && layout_b.contains("\"ec_m\":3"),
-    "{layout_b}"
-  );
+  let layout_b = read_replicated_layout([&s1, &s2, &s3]);
+  assert_eq!((layout_b.ec_k, layout_b.ec_m), (3, 3));
+  assert_eq!(layout_b.slots.len(), 6);
   for d in [s1, s2, s3] {
     let _ = fs::remove_dir_all(&d);
   }
@@ -204,13 +200,18 @@ fn if184_missing_peer_fails_bounded_and_stop_mid_connect_releases_ports() {
   std_sleep(Duration::from_millis(200));
   let abort_t0 = Instant::now();
   drop(tx_abort);
-  let _ = h_abort
+  let abort_err = h_abort
     .join()
-    .expect("mid-connect stop thread must join without panic");
+    .expect("mid-connect stop thread must join without panic")
+    .expect_err("mid-connect stop must abort startup while peers are missing");
   assert!(
-    abort_t0.elapsed() < Duration::from_secs(2),
-    "stop mid-connect took {:?}",
-    abort_t0.elapsed()
+    abort_err.to_string().contains("aborted on stop"),
+    "mid-connect stop must surface the stop abort, got: {abort_err}"
+  );
+  let stop_elapsed = abort_t0.elapsed();
+  assert!(
+    stop_elapsed < Duration::from_secs(2),
+    "stop mid-connect took {stop_elapsed:?}"
   );
 
   let rebind_udp =
@@ -287,26 +288,18 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
       let rc = rem_cfg_mc.clone();
       let (k0, k1, kr) = (k0c.clone(), k1c.clone(), krc.clone());
       let (v0, v1, vr) = (v0c.clone(), v1c.clone(), vrc.clone());
-      let c1_tx = if ctx.core_idx == 1 {
-        Some(c1_done_tx.clone())
-      } else {
-        None
-      };
-      let c1_rx = if ctx.core_idx == 0 {
-        Some(c1_done_rx.clone())
-      } else {
-        None
-      };
-      let ad_tx = if ctx.core_idx == 0 {
-        Some(all_done_tx.clone())
-      } else {
-        None
-      };
-      let ad_rx = if ctx.core_idx == 1 {
-        Some(all_done_rx.clone())
-      } else {
-        None
-      };
+      let c1_tx = (ctx.core_idx == 1).then(|| c1_done_tx.clone());
+      let c1_rx = (ctx.core_idx == 0).then(|| c1_done_rx.clone());
+      let ad_tx = (ctx.core_idx == 0).then(|| all_done_tx.clone());
+      let ad_rx = (ctx.core_idx == 1).then(|| all_done_rx.clone());
+      struct DoneGuard(Option<hio_chan::MAsyncTx<mpmc::One<()>>>);
+      impl Drop for DoneGuard {
+        fn drop(&mut self) {
+          if let Some(tx) = self.0.take() {
+            let _ = tx.try_send(());
+          }
+        }
+      }
       async move {
         let stop = Shutdown::new();
         let (obj_opt, handles) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
@@ -315,17 +308,17 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
         let obj = obj_opt.ok_or_else(|| String::from("missing obj store"))?;
 
         if ctx.core_idx == 1 {
+          let _c1_guard = DoneGuard(c1_tx);
           obj
             .put(&k1, &v1, PutCond::if_absent())
             .await
             .map_err(|e| e.to_string())?;
-          if let Some(tx) = c1_tx {
-            let _ = tx.try_send(());
-          }
+          drop(_c1_guard);
           if let Some(rx) = ad_rx {
             let _ = rx.recv().await;
           }
         } else {
+          let _ad_guard = DoneGuard(ad_tx);
           if let Some(rx) = c1_rx {
             let _ = rx.recv().await;
           }
@@ -388,7 +381,7 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
             let dcli: PeerObjClient<PlatDriver> =
               PeerObjClient::remote_drive(rpc.clone(), did, Duration::from_secs(3));
             let shards = dcli
-              .list_page(&ListPageReq::prefix("p/1/s/1/", 32))
+              .list_page(&ListPageReq::prefix("p00", 32))
               .await
               .map_err(|e| e.to_string())?;
             assert!(
@@ -410,9 +403,6 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
             assert!(d2.delete(&skey).await.map_err(|e| e.to_string())?);
             assert_eq!(obj.get(&k0).await.map_err(|e| e.to_string())?.data, v0);
             assert_eq!(rem.get(&k0).await.map_err(|e| e.to_string())?.data, v0);
-          }
-          if let Some(tx) = ad_tx {
-            let _ = tx.try_send(());
           }
         }
         stop.trigger();

@@ -1,6 +1,6 @@
 //! Persistent multi-level `prefix_block` B+ tree (`catalog.idx` / LSM segment) with 4 KiB blocks.
 
-use core::mem::size_of;
+use core::{cmp::Ordering, mem::size_of};
 use std::{
   mem::take,
   path::{Path, PathBuf},
@@ -75,18 +75,11 @@ impl LoadedLeaf {
     })
   }
 
-  pub(crate) fn slot_from_val(&self, val_bytes: &[u8], key_len: usize) -> ObjResult<CatalogSlot> {
-    if val_bytes.len() != 2 {
-      return Err(ObjErr::Corrupt {
-        expected: 2,
-        actual: val_bytes.len() as u32,
-      });
-    }
-    let idx = u16::from_le_bytes([val_bytes[0], val_bytes[1]]) as usize;
+  pub(crate) fn slot_at(&self, row_idx: usize, key_len: usize) -> ObjResult<CatalogSlot> {
     let rows = self.rows()?;
-    let row = rows.get(idx).ok_or(ObjErr::Corrupt {
+    let row = rows.get(row_idx).ok_or(ObjErr::Corrupt {
       expected: rows.len() as u32,
-      actual: idx as u32,
+      actual: row_idx.min(u32::MAX as usize) as u32,
     })?;
     row.to_slot(key_len)
   }
@@ -263,10 +256,9 @@ impl SortedSegmentWriter {
     if self.leaf_first_key.is_none() {
       self.leaf_first_key = Some(key.to_vec());
     }
-    let row_idx = self.leaf_rows.len() as u16;
     self
       .leaf_builder
-      .push(key, &row_idx.to_le_bytes())
+      .push(key, &[])
       .map_err(|e| ObjErr::Backend(format!("prefix_block push failed: {e:?}").into()))?;
     self.leaf_rows.push(LeafRow::from_slot(slot)?);
     self.total_entries = self.total_entries.saturating_add(1);
@@ -722,10 +714,25 @@ impl CatalogIndex {
     };
     let leaf = self.load_leaf(leaf_id, stats).await?;
     let block = leaf.block_ref()?;
-    let Some(val) = block.get(key) else {
+    if block.get(key).is_none() {
       return Ok(None);
-    };
-    Ok(Some(leaf.slot_from_val(val, key.len())?))
+    }
+    let mut c = block.iter();
+    let mut row_idx = 0_usize;
+    while c.valid() {
+      if let Some(k) = c.key() {
+        match k.cmp(key) {
+          Ordering::Equal => return Ok(Some(leaf.slot_at(row_idx, key.len())?)),
+          Ordering::Greater => break,
+          Ordering::Less => {}
+        }
+      }
+      row_idx += 1;
+      if !c.advance() {
+        break;
+      }
+    }
+    Ok(None)
   }
 
   /// Point-looks up `key` in the B+ tree, touching `tree_height` nodes.

@@ -605,9 +605,9 @@ fn queue_claim_stale_reclaim_and_committed_version_conflict_stay_consistent_afte
       )
       .await
       .unwrap();
-    // Advance manifest_ver so `conflict_base` becomes catchup, and commit using an already-occupied pub ver.
+    // Advance manifest_ver so `conflict_base` becomes catchup; first verify non-advancing check runs first.
     sched.advance_manifest_ver(2_005).unwrap();
-    let err_pub = sched
+    let err_non_adv = sched
       .commit_job(
         PublishedManifestProof {
           shard: ShardId::new(2),
@@ -620,6 +620,58 @@ fn queue_claim_stale_reclaim_and_committed_version_conflict_stay_consistent_afte
         200_004,
       )
       .await;
+    assert!(matches!(err_non_adv, Err(CompactErr::InvalidInput(_))));
+
+    // Commit another job claiming published version 2_006, advance manifest, then catchup onto 2_006 must fail.
+    let occ = sched
+      .plan_jobs(
+        ShardId::new(2),
+        vec![SstId(800_003)],
+        1,
+        fence(1, 2_005, 20_005),
+        200_005,
+      )
+      .await
+      .unwrap();
+    let occ_claimed = sched.claim_job("w-occ", 200_006).await.unwrap().unwrap();
+    sched
+      .mark_compacted(
+        occ_claimed.id,
+        "w-occ",
+        occ_claimed.epoch,
+        vec![SstId(800_004)],
+        200_007,
+      )
+      .await
+      .unwrap();
+    sched
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(2),
+          job_id: occ.id,
+          job_epoch: occ_claimed.epoch,
+          base_manifest_ver: 2_005,
+          published_manifest_ver: 2_006,
+          output_sst_li: vec![SstId(800_004)],
+        },
+        200_008,
+      )
+      .await
+      .unwrap();
+    sched.advance_manifest_ver(2_008).unwrap();
+    let err_pub = sched
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(2),
+          job_id: conflict_base.id,
+          job_epoch: claimed_conflict.epoch,
+          base_manifest_ver: 2_001,
+          published_manifest_ver: 2_006,
+          output_sst_li: vec![SstId(800_002)],
+        },
+        200_009,
+      )
+      .await;
     assert!(matches!(
       err_pub,
       Err(CompactErr::ManifestVersionMismatch { .. })
@@ -630,7 +682,7 @@ fn queue_claim_stale_reclaim_and_committed_version_conflict_stay_consistent_afte
         ShardId::new(2),
         vec![SstId(900_001)],
         1,
-        fence(1, 2_005, 20_010),
+        fence(1, 2_008, 20_010),
         200_010,
       )
       .await
@@ -644,5 +696,70 @@ fn queue_claim_stale_reclaim_and_committed_version_conflict_stay_consistent_afte
     let reclaimed_claim = sched.claim_job("w-new-2", 201_010).await.unwrap().unwrap();
     assert_eq!(reclaimed_claim.id, fresh.id);
     assert!(reclaimed_claim.epoch > claimed_fresh.epoch);
+  });
+}
+
+#[test]
+fn r5l3_01_catchup_below_gc_watermark_and_validation_order() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 1, 0);
+    let job_a = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence(1, 1, 10), 10)
+      .await
+      .unwrap();
+    let ca = sched.claim_job("w-a", 20).await.unwrap().unwrap();
+    assert_eq!(ca.id, job_a.id);
+    sched
+      .mark_compacted(ca.id, "w-a", ca.epoch, vec![SstId(2)], 30)
+      .await
+      .unwrap();
+
+    sched.advance_manifest_ver(10).unwrap();
+    sched
+      .update_gc_watermark(GcWatermark {
+        min_wal_seq: 100,
+        min_manifest_ver: 5,
+      })
+      .await
+      .unwrap();
+
+    // Exact R5L3_01 minimal counterexample: base=1, pub=2 < min_manifest_ver=5 must fail with ManifestVersionMismatch { expected: 10, actual: 1 }.
+    assert!(matches!(
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: ca.id,
+            job_epoch: ca.epoch,
+            base_manifest_ver: 1,
+            published_manifest_ver: 2,
+            output_sst_li: vec![SstId(2)],
+          },
+          40,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 10,
+        actual: 1,
+      })
+    ));
+
+    // Stale base=1 with non-advancing pub=1 must return InvalidInput before catch-up checks.
+    assert!(matches!(
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: ca.id,
+            job_epoch: ca.epoch,
+            base_manifest_ver: 1,
+            published_manifest_ver: 1,
+            output_sst_li: vec![SstId(2)],
+          },
+          41,
+        )
+        .await,
+      Err(CompactErr::InvalidInput(_))
+    ));
   });
 }

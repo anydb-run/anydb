@@ -14,7 +14,7 @@ use anydb_kv_compact_worker::{
   CompactionWorker, LiveSstSnapshot, LocalNotify, LoopCfg, SafeGc, WorkerCfg, run_worker_loop,
   sst_obj_key,
 };
-use anydb_kv_format::{FOOTER_LEN, SstFooter};
+use anydb_kv_format::{FOOTER_LEN, SstFooter, SstIndex};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactErr, CompactScheduler, CompactionJobState, CompactionManifestFence,
@@ -445,8 +445,8 @@ fn rv55_04_short_index_range_read_returns_corrupt_format_and_cursor_merges() {
     let obj = TrackingObj::default();
     let scope = "shard:rv55";
 
-    // Build a valid SST then insert 70 KiB metaindex padding so footer.index_off precedes the
-    // 64 KiB tail prefetch window and forces StreamCursor::open onto range_read.
+    // Build a valid SST then expand its AIDX index frame past 70 KiB so footer.index_off precedes
+    // the 64 KiB tail prefetch window and forces StreamCursor::open onto range_read.
     let raw = encode_sst(&[
       SstEntry {
         key: b"k1".to_vec(),
@@ -461,11 +461,17 @@ fn rv55_04_short_index_range_read_returns_corrupt_format_and_cursor_merges() {
     ])
     .unwrap();
     let mut footer = SstFooter::decode(&raw[raw.len() - FOOTER_LEN..]).unwrap();
-    let pad_len = 70_000_usize;
-    let mut padded = Vec::with_capacity(raw.len() + pad_len);
-    padded.extend_from_slice(&raw[..raw.len() - FOOTER_LEN]);
-    padded.resize(raw.len() - FOOTER_LEN + pad_len, 0);
-    footer.metaindex_len = u32::try_from(pad_len).unwrap();
+    let idx_start = footer.index_off as usize;
+    let idx_end = idx_start + footer.index_len as usize;
+    let mut idx = SstIndex::decode_checked(&raw[idx_start..idx_end]).unwrap();
+    if let Some(last) = idx.entry_li.last_mut() {
+      last.sep_key = vec![b'z'; 70_000];
+    }
+    let padded_idx = idx.encode_checked().unwrap();
+    let mut padded = Vec::with_capacity(idx_start + padded_idx.len() + FOOTER_LEN);
+    padded.extend_from_slice(&raw[..idx_start]);
+    padded.extend_from_slice(&padded_idx);
+    footer.index_len = u32::try_from(padded_idx.len()).unwrap();
     padded.extend_from_slice(&footer.encode());
 
     obj

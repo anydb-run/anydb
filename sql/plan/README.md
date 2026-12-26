@@ -6,14 +6,12 @@
 
 PostgreSQL 19 semantic binding and cost optimizer.
 
-It binds the AST output by the parser into a type-complete logical plan, then splits the logical plan into storage scans and local operators, and guarantees that Mode A organizational boundaries cannot be bypassed.
+It binds the AST output by the parser into a type-complete logical plan and applies cost-based optimization, guaranteeing that Mode A organizational boundaries cannot be bypassed.
 
 - [Usage](#usage)
 - [Name resolution](#name-resolution)
 - [DML conflicts](#dml-conflicts)
 - [Types and overloading](#types-and-overloading)
-- [Pushdown rules](#pushdown-rules)
-- [Read Strategy](#read-strategy)
 - [Statistics and Join Reordering](#statistics-and-join-reordering)
 - [Plan Cache](#plan-cache)
 - [Interface](#interface)
@@ -73,26 +71,6 @@ All built-in calls are recorded in the plan as `pg_catalog.<function>` to preven
 
 Overloading resolution order is exact match, binary compatibility, implicit-conversion preference, then `UNKNOWN` literal inference; failures return `42702`, `42703`, `42804`, or `42883`.
 
-## Pushdown rules
-
-- Scan layer: `TableScan` and `IndexScan`; when an index contains non-key `INCLUDE` columns, the scan falls back to a local `KvScan`.
-- Filter layer: only `ExactPushable` predicates are pushed down; `GuardPushable` predicates are retained for local re-verification, and the rest stay in `LocalFilter`.
-- Aggregation layer: `AVG` partial output is `(count, sum)`; `VAR_POP`/`VAR_SAMP` output is `(count, sum, variance)`. The local `FinalAgg` handles `count <= 1 => NULL`.
-- Blacklist: `DISTINCT`, `FILTER`, `STRING_AGG`/`ARRAY_AGG` with `ORDER BY`, unbounded or precision > 38 `NUMERIC`, and unverified floating-point grouping aggregations.
-- Partition TopN: generates a `TopN` with a non-null `partition_by`, disables pagination, and retains the local second-stage `WindowAgg`/`PartitionTopN`.
-- Vector TopN: When no HNSW index is available, push down the distance function and `TopN(k)`, and use `paging_size = 0`.
-- Red line: `Join`, `SetOp`, `Values`, table functions, full windows, sorting without `LIMIT`, `Exchange`, batch coprocessors, and MPP all stay local; operators spanning across them are no longer pushed down.
-- `GuardPushable` pushes down only when the type and precision proof guards hold; floating-point expressions that may yield `NaN` are kept local for rechecking.
-- Large static `IN` lists (at least 128 items) and hash-join build keys generate a `RuntimeFilterHint`, pruned with `xor_filter::FastLocalBloom`; disabled when `NULL`, `NOT IN`, or non-binary sort rules are involved.
-
-## Read Strategy
-
-`CopCache` and `StoreBatchTask` are mutually exclusive: enabling the cache forces a single-Region unary coprocessor. Read-only statements may carry `ReplicaRead`, `StaleRead`, `busy_threshold_ms`, and `RcCheckTs` routing hints.
-
-`PushdownPlan` records projected column types, index handle columns, scan nodes, and storage routing. When there is no projection, the scan node describes the read range.
-
-`ScanNode` and `IndexScanNode` read `tier_policy` from the catalog, and the splitter selects hot storage, cold segments, or hybrid scans.
-
 ## Statistics and Join Reordering
 
 `AnalyzePlan` specifies the physical table, sampled columns, optional index prefix, and a non-zero row limit. The executor and planner share the binary encoding of `stats`. Equality probes and column sampling use the same keys, and fixed-length characters ignore trailing spaces. When reading the catalog, skip the cardinality sample area directly to avoid rebuilding the hash table for each column.
@@ -113,8 +91,6 @@ Join enumeration selects dynamic programming or a greedy algorithm based on the 
 
 - `SchemaSnapshot`: Builds an offline catalog from DDL, using the same `anydb_catalog` row model as the online catalog.
 - `Binder` and `bind_sql`: Bind a SQL statement into a `PlanIr`.
-- `TiKvPushdownSplitter` and `split_per_leaf`: Split a logical plan into `TiKvExec` and `LocalExec`, maintaining separate index and range contexts for each leaf according to join barriers.
-- `analyze_aggregate`, `detect_partition_top_n`, and `detect_vector_top_n`: Pushdown validity checks.
 - `OptimizerPipeline`: The statistics-driven entry point that reads `SYS_STATS`, responsible for cardinality estimation, join reordering, and point selectivity.
 - `select_index`, `IndexProbe`, and `IndexPredicate`: Score and select secondary indexes based on equality prefixes, ranges, coverage, and sort order; completely unrelated indexes return `None`.
 - `ColumnStat` and `TableStat` estimate row counts for join ordering and index selection. Numeric samples are sorted and grouped by equal value, then the entire group's frequencies are written to [freq_sketch](https://crates.io/crates/freq_sketch) at once. Byte keys are sorted once via [ord_histogram](https://crates.io/crates/ord_histogram) to compute frequencies, correlation coefficients, and bucket boundaries; range estimation distinguishes open and closed endpoints.

@@ -303,8 +303,8 @@ pub fn resolve_role_member(
 /// Parses PostgreSQL `numeric(precision, scale)` bounds from a type modifier.
 ///
 /// A modifier below four is an unconstrained `numeric`, and PostgreSQL 15+
-/// stores a signed scale in the low 16 bits; a negative scale has no
-/// `MyDecimal` representation and is rejected.
+/// stores a signed scale in the low 16 bits; a negative scale is rejected
+/// because `numeric` scale bounds are unsigned.
 pub fn numeric_bounds(typmod: i32) -> Option<(u16, u16)> {
   if typmod < 4 {
     return None;

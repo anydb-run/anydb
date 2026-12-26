@@ -16,7 +16,7 @@ use super::{
   CheckpointCadence, DdlExecutor, HnswBuildTarget,
   family::FamilyBuild,
   index_build::{BackfillRun, HnswUsageLog},
-  safepoint::BackfillBarrier,
+  safepoint::KvBackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -82,12 +82,16 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut barrier = match safe_point {
       Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(
-          safe_point,
-          self.keyspace(),
-          read_ts,
-          nonce,
-        )?)
+        Some(
+          KvBackfillBarrier::arm(
+            self.backend(),
+            safe_point,
+            self.keyspace(),
+            (read_ts, nonce),
+            budget,
+          )
+          .await?,
+        )
       }
       None => None,
     };
@@ -133,7 +137,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           // the lease before every page and again before merging the delta.
           lease.renew(budget).await?;
           if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due()?;
+            barrier.renew_if_due(budget).await?;
           }
           let keyspace_id = self.keyspace().id();
           let mut row_li = Vec::with_capacity(pair_li.len());
@@ -242,7 +246,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         }
         lease.renew(budget).await?;
         if let Some(barrier) = barrier.as_mut() {
-          barrier.renew_if_due()?;
+          barrier.renew_if_due(budget).await?;
         }
         if vector_index.flush_delta(HNSW_FLUSH_BATCH, budget).await? == 0 {
           break;
@@ -253,7 +257,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
     .await;
     let released = match barrier {
-      Some(barrier) => barrier.release(),
+      Some(barrier) => barrier.release().await,
       None => Ok(()),
     };
     let (usage_delta, usage_commit_ts) = vector_index.take_usage_delta();

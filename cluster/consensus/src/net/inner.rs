@@ -57,6 +57,7 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) local_addr: SocketAddr,
   pub(super) cfg: WitnessNetCfg,
   pub(super) replica: RefCell<Replica>,
+  pub(super) last_cfg_epoch: Cell<u64>,
   pub(super) last_snapshot: RefCell<Option<Snapshot>>,
   pub(super) events: RefCell<VecDeque<ConsensusEvent>>,
   pub(super) event_notify: Rc<Notify>,
@@ -409,6 +410,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
               slot: SpiSlot(slot.0),
               key: SpiValueKey {
                 origin: SpiNodeId(key.origin.0),
+                incarnation: key.incarnation,
                 seq: key.seq,
               },
               payload,
@@ -440,14 +442,14 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
             });
           pushed_event = true;
         }
-        Action::ConfigChanged(vc) => {
+        Action::ConfigChanged { decided_slot, .. } => {
           cfg_changed = true;
-          if !has_snap_installed && let Some(cfg_slot) = vc.effective_slot.0.checked_sub(1) {
+          if !has_snap_installed && let Some(cfg_slot) = decided_slot {
             self
               .events
               .borrow_mut()
               .push_back(ConsensusEvent::ConfigChanged {
-                slot: SpiSlot(cfg_slot),
+                slot: SpiSlot(cfg_slot.0),
               });
             pushed_event = true;
           }
@@ -459,6 +461,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
             .push_back(ConsensusEvent::ProposalDropped {
               key: SpiValueKey {
                 origin: SpiNodeId(key.origin.0),
+                incarnation: key.incarnation,
                 seq: key.seq,
               },
               slot: slot.map(|s| SpiSlot(s.0)),
@@ -472,6 +475,11 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
       }
     }
 
+    let cur_cfg_epoch = self.replica.borrow().committed_cfg().cfg_epoch;
+    if cur_cfg_epoch != self.last_cfg_epoch.get() {
+      self.last_cfg_epoch.set(cur_cfg_epoch);
+      cfg_changed = true;
+    }
     if cfg_changed {
       self.sync_peers();
     }
@@ -609,8 +617,11 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
         return;
       };
       let waiter = {
-        let mut rep = inner.replica.borrow_mut();
-        match rep.step(Input::InstallSnapshot(snap)) {
+        let step_res = {
+          let mut rep = inner.replica.borrow_mut();
+          rep.step(Input::InstallSnapshot(snap))
+        };
+        match step_res {
           Ok(acts) => inner.apply_actions(acts, vec![permit]),
           Err(ConsensusErr::StaleSnapshot { .. }) => {
             let _ = inner.snap_backoff.borrow_mut().remove(&peer);

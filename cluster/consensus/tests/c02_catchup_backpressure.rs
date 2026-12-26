@@ -12,8 +12,8 @@ use std::{
 
 use anydb_cluster_consensus::{
   CrashPoint, CrashableMemLog, DriverErr, ERR_BAD_REQUEST, ERR_WITNESS_INTERNAL, EnvelopeAck,
-  M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg, WitnessNode, decode_checkpoint,
-  encode_frame, envelope_from_wire, envelope_to_wire, slice_catchup_envelope,
+  EnvelopeMsg, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg, WitnessNode,
+  decode_checkpoint, encode_frame, envelope_from_wire, envelope_to_wire, slice_catchup_envelope,
 };
 use anydb_spi_cluster::{ConsensusEvent, ValueKey as SpiValueKey};
 use c02_helpers::{
@@ -23,8 +23,8 @@ use c02_helpers::{
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
-  CallCtx, CallOpts, ERR_OVERLOADED, MsgKind, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult,
-  RpcServer, decode_msg, encode_msg, send_err, write_frame,
+  CallCtx, CallOpts, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, MsgKind, RpcClient, RpcErr, RpcFrame,
+  RpcHandler, RpcResult, RpcServer, decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
@@ -57,6 +57,26 @@ async fn start_mem_witness(
   WitnessNode::start(driver, bind_ep(), bind_ep(), cfg).unwrap()
 }
 
+/// Builds a `Msg::Decided` wire frame sent by voter 2 to witness 1.
+fn decided_env_wire(slot: u64, seq: u64, payload: &[u8]) -> EnvelopeMsg {
+  envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::Decided {
+      slot: Slot(slot),
+      proposal: Proposal {
+        priority: 1,
+        key: ValueKey {
+          origin: NodeId(2),
+          incarnation: 0,
+          seq,
+        },
+        payload: payload.to_vec(),
+      },
+    },
+  })
+}
+
 #[hio::test]
 async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
   let entry_li: Vec<(Slot, Proposal)> = (0..20_u64)
@@ -67,6 +87,7 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
           priority: 1,
           key: ValueKey {
             origin: NodeId(1),
+            incarnation: 0,
             seq: i,
           },
           payload: vec![(i & 0xFF) as u8; 1024],
@@ -91,8 +112,6 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
   for batch in batches {
     if let Msg::CatchUpReply { entry_li: part, .. } = batch.msg {
       flattened.extend(part);
-    } else {
-      panic!("unexpected msg variant after slice");
     }
   }
   assert_eq!(flattened.len(), entry_li.len());
@@ -540,21 +559,7 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
 
   // 1. Paused persistence: unpersisted Decided does not pre-record semantic dedup.
   log.pause_persist();
-  let decided_wire = envelope_to_wire(&Envelope {
-    from: NodeId(2),
-    to: NodeId(1),
-    msg: Msg::Decided {
-      slot: Slot(0),
-      proposal: Proposal {
-        priority: 1,
-        key: ValueKey {
-          origin: NodeId(2),
-          seq: 1,
-        },
-        payload: b"paused-decided".to_vec(),
-      },
-    },
-  });
+  let decided_wire = decided_env_wire(0, 1, b"paused-decided");
   let cli1 = cli.clone();
   let w1 = decided_wire.clone();
   let t1 = spawn_local(async move {
@@ -600,27 +605,54 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   assert!(started.elapsed() < Duration::from_millis(60));
   assert_eq!(n1.stats().rpc_dedup_hits, 0);
 
+  // 3. Non-fencing failure (persist permit canceled by deadline) must NOT poison semantic dedup.
+  let non_fencing_wire = decided_env_wire(1, 2, b"retry-after-cancel");
+  let recv_before_cancel = n1.stats().recv_envelopes;
+  let canceled_res: Result<EnvelopeAck, RpcErr> = cli
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &non_fencing_wire,
+      CallOpts::default().with_timeout(Duration::from_millis(20)),
+    )
+    .await;
+  let failed_by_deadline = match &canceled_res {
+    Err(RpcErr::Timeout) => true,
+    Err(RpcErr::Status { code, .. }) => *code == ERR_DEADLINE_EXCEEDED,
+    _ => false,
+  };
+  assert!(
+    failed_by_deadline,
+    "saturated persist permit must fail by deadline without fencing, got {canceled_res:?}"
+  );
+  assert!(!n1.is_fenced());
+  assert_eq!(n1.stats().recv_envelopes, recv_before_cancel);
+  assert_eq!(n1.stats().semantic_dedup_hits, 0);
+  assert_eq!(n1.stats().rpc_dedup_hits, 0);
+
+  // Let the server-side deadline cancel the queued request before releasing the permit.
+  sleep(Duration::from_millis(50)).await;
+
   log.resume_persist();
   let res1 = t1.await.unwrap().unwrap();
   assert!(res1.ok && !res1.deduplicated);
 
-  // 3. Failed persistence (BeforeWalWrite) must NOT poison semantic dedup.
+  // Retry the identical Msg::Decided: it must run fresh, not hit a poisoned dedup window.
+  let retry_ack: EnvelopeAck = cli
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &non_fencing_wire,
+      CallOpts::default().with_timeout(Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+  assert!(retry_ack.ok && !retry_ack.deduplicated);
+  assert_eq!(n1.stats().semantic_dedup_hits, 0);
+
+  // 4. Failed persistence (BeforeWalWrite) must NOT poison semantic dedup.
   log.arm_crash(CrashPoint::BeforeWalWrite);
-  let fail_wire = envelope_to_wire(&Envelope {
-    from: NodeId(2),
-    to: NodeId(1),
-    msg: Msg::Decided {
-      slot: Slot(1),
-      proposal: Proposal {
-        priority: 1,
-        key: ValueKey {
-          origin: NodeId(2),
-          seq: 2,
-        },
-        payload: b"fail-decided".to_vec(),
-      },
-    },
-  });
+  let fail_wire = decided_env_wire(2, 3, b"fail-decided");
   let err_res: Result<EnvelopeAck, RpcErr> = cli
     .unary_with_opts(
       SVC_WITNESS,
@@ -629,10 +661,10 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
       CallOpts::default().with_timeout(Duration::from_secs(1)),
     )
     .await;
-  assert!(matches!(
-    err_res,
-    Err(RpcErr::Status { code, .. }) if code == ERR_WITNESS_INTERNAL
-  ));
+  assert!(
+    matches!(&err_res, Err(RpcErr::Status { code, .. }) if *code == ERR_WITNESS_INTERNAL),
+    "expected witness internal persist failure, got {err_res:?}"
+  );
   assert_eq!(n1.stats().rpc_dedup_hits, 0);
   assert_eq!(n1.stats().semantic_dedup_hits, 0);
   assert!(n1.is_fenced());
@@ -659,55 +691,29 @@ impl RpcHandler<PlatDriver> for ModePeerHandler {
       return Ok(());
     }
     self.hits.set(self.hits.get() + 1);
-    match self.mode.get() {
-      0 => {
-        send_err(
-          &mut stream,
-          SVC_WITNESS,
-          first.method_id,
-          ERR_OVERLOADED,
-          "busy",
-        )
-        .await
-      }
-      1 => {
-        let ack = encode_msg(&EnvelopeAck {
-          ok: false,
-          deduplicated: false,
-        })?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
-          true,
-        )
-        .await
-      }
-      2 => {
-        sleep(Duration::from_millis(self.delay_ms)).await;
-        let ack = encode_msg(&EnvelopeAck {
-          ok: true,
-          deduplicated: false,
-        })?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
-          true,
-        )
-        .await
-      }
-      _ => {
-        let ack = encode_msg(&EnvelopeAck {
-          ok: true,
-          deduplicated: false,
-        })?;
-        write_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
-          true,
-        )
-        .await
-      }
+    if self.mode.get() == 0 {
+      return send_err(
+        &mut stream,
+        SVC_WITNESS,
+        first.method_id,
+        ERR_OVERLOADED,
+        "busy",
+      )
+      .await;
     }
+    if self.mode.get() == 2 {
+      sleep(Duration::from_millis(self.delay_ms)).await;
+    }
+    let ack = encode_msg(&EnvelopeAck {
+      ok: self.mode.get() != 1,
+      deduplicated: false,
+    })?;
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
+      true,
+    )
+    .await
   }
 }
 

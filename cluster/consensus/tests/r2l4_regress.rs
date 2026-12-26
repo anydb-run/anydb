@@ -117,6 +117,7 @@ async fn seed_decided_slots(
           priority: 1,
           key: ValueKey {
             origin: from,
+            incarnation: 0,
             seq: s + 1,
           },
           payload: format!("seed-{s}").into_bytes(),
@@ -561,10 +562,12 @@ fn r2l4_05_validate_envelope_rejects_step_below_first_step() {
           slot: Slot(0),
           step: bad_step,
           cfg_epoch: 1,
+          req_incarnation: 1,
           proposal: Proposal {
             priority: 1,
             key: ValueKey {
               origin: NodeId(2),
+              incarnation: 0,
               seq: 1,
             },
             payload: b"bad-step".to_vec(),
@@ -629,6 +632,7 @@ fn r2l4_07_non_fencing_deliver_failure_does_not_poison_semantic_dedup() {
           priority: 1,
           key: ValueKey {
             origin: NodeId(2),
+            incarnation: 0,
             seq: 1,
           },
           payload: b"hold".to_vec(),
@@ -658,6 +662,7 @@ fn r2l4_07_non_fencing_deliver_failure_does_not_poison_semantic_dedup() {
           priority: 1,
           key: ValueKey {
             origin: NodeId(2),
+            incarnation: 0,
             seq: 2,
           },
           payload: b"retry-after-cancel".to_vec(),

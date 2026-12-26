@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use std::{fs, rc::Rc};
 
-use anydb_cache_hybrid::{HybridCache, TinyLfuAdmission, open_region_cache};
+use anydb_cache_hybrid::{HybridCache, TinyLfuAdmit, open_region_cache};
 use anydb_mock_cache::conformance::verify_corrupt_fallback;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{
@@ -125,7 +125,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     // Drain background WriteThrough task before dropping disk/FixedBufPool.
     cache.try_drain_writes().await.unwrap();
 
-    // 2. Real admission rejection via RejectAllAdmit and TinyLfuAdmission.
+    // 2. Real WriteThrough entry admission rejection via RejectAllAdmit and TinyLfuAdmit.
     let dir_rej = temp_dir("anydb-hybrid-spi", "if138-reject");
     let disk_rej = open_region_cache(
       hio::try_current_driver().expect("active hio driver"),
@@ -134,7 +134,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     .await
     .unwrap();
     let reject_cache = HybridCache::with_cfg(
-      HybridCfg::new(8192),
+      HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough),
       disk_rej,
       MemObjStore::new(),
       RejectAllAdmit,
@@ -161,10 +161,10 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     .await
     .unwrap();
     let tlfu_cache = HybridCache::with_cfg(
-      HybridCfg::new(8192),
+      HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough),
       disk_tlfu,
       MemObjStore::new(),
-      Rc::new(TinyLfuAdmission::new(256)),
+      Rc::new(TinyLfuAdmit::new(256)),
     );
     let k_hot = make_key(3, 0, 4096);
     assert_eq!(
@@ -312,12 +312,12 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
       Some([0x77_u8; 4096].as_slice())
     );
 
-    // 2. RejectAllAdmit rejection during suspended get_or_load must not fence fill.
+    // 2. WriteThrough RejectAllAdmit rejection during suspended get_or_load must not fence fill.
     let disk_rej = open_region_cache(Rc::clone(&driver), region_cfg(&dir_rej, 16_384))
       .await
       .unwrap();
     let reject_cache = Rc::new(HybridCache::with_cfg(
-      HybridCfg::new(8192),
+      HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough),
       disk_rej,
       MemObjStore::new(),
       RejectAllAdmit,

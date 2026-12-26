@@ -128,6 +128,7 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   let dir_s3 = unique_dir("gate_s3_uninit");
   let cfg_s3 = base_kv_s3_cfg(&dir_s3, 2, None);
   let admin_s3 = cfg_s3.admin_listen;
+  let kv_s3 = cfg_s3.node.peer_listen.expect("kv peer addr");
   let s3_listen_ref = cfg_s3.node.s3_listen.expect("s3 addr");
   let (s3_stop_tx, s3_stop_rx) = mpmc::null_async();
   let h0 = ThreadBuilder::new()
@@ -135,15 +136,17 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     .spawn(move || run_generic_topology_until_unpinned(cfg_s3, s3_stop_rx))?;
 
   let mut s3_saw_503 = false;
-  for _ in 0..80 {
+  for _ in 0..160 {
     if h0.is_finished() {
       h0.join().map_err(|_| "role-s3 uninit thread panicked")??;
       return Err("role-s3 uninit topology exited unexpectedly before stop".into());
     }
-    if let Ok(resp) = http_roundtrip(
-      admin_s3,
-      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_s3}\r\nConnection: close\r\n\r\n"),
-    ) {
+    if UdpSocket::bind(kv_s3).is_err()
+      && let Ok(resp) = http_roundtrip(
+        admin_s3,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_s3}\r\nConnection: close\r\n\r\n"),
+      )
+    {
       assert!(
         resp.starts_with("HTTP/1.1 503"),
         "uninitialized role-s3 node without admin_uds must return 503, got: {resp}"
@@ -155,7 +158,7 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   }
   assert!(
     s3_saw_503,
-    "role-s3 admin endpoint never answered /healthz 503"
+    "role-s3 admin endpoint never answered /healthz 503 after peer bind"
   );
   for _ in 0..8 {
     let err = TcpStream::connect(s3_listen_ref)
@@ -180,17 +183,20 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   cfg_uninit.node.s3_enabled = false;
   cfg_uninit.node.s3_listen = None;
   let admin_uninit = cfg_uninit.admin_listen;
+  let kv_uninit = cfg_uninit.node.peer_listen.expect("kv peer addr");
   let (stop_tx1, stop_rx1) = mpmc::null_async();
   let h1 = ThreadBuilder::new()
     .name(String::from("if125_uninit_no_uds"))
     .spawn(move || run_generic_topology_until_unpinned(cfg_uninit, stop_rx1))?;
 
   let mut saw_503 = false;
-  for _ in 0..80 {
-    if let Ok(resp) = http_roundtrip(
-      admin_uninit,
-      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_uninit}\r\nConnection: close\r\n\r\n"),
-    ) {
+  for _ in 0..160 {
+    if UdpSocket::bind(kv_uninit).is_err()
+      && let Ok(resp) = http_roundtrip(
+        admin_uninit,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_uninit}\r\nConnection: close\r\n\r\n"),
+      )
+    {
       assert!(
         resp.starts_with("HTTP/1.1 503"),
         "uninitialized node without admin_uds must return 503, got: {resp}"

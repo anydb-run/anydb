@@ -18,8 +18,8 @@ use super::{
 use crate::{
   ir::{AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef},
   opt::{
+    expr_util::{binary_leakproof, unary_leakproof, visit_expr},
     keyrange::is_lossless_widening_cast,
-    splitter::{binary_leakproof, unary_leakproof, visit_expr},
   },
 };
 

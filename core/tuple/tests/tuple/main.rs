@@ -9,9 +9,8 @@ mod key_codec;
 mod layout;
 mod r8k9_row_structure;
 mod r8p2_vector_key;
+mod row_int;
 mod row_v2;
-mod time;
-mod varint;
 mod vector;
 
 use anydb_spi_type::KeyspaceId;

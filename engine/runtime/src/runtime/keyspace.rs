@@ -1,4 +1,4 @@
-//! Five-view API v2 keyspace set shared by the cluster runtime.
+//! Keyspace set shared by the cluster runtime.
 //!
 //! Every deployment owns one `<prefix>_sys` control plane and up to four
 //! `<prefix>_<engine>` data planes. The set resolves only the slots the build
@@ -12,7 +12,7 @@ use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceId, KeyspaceLayout, Keyspa
 
 use crate::error::{Error, Result};
 
-/// Number of engines the API v2 slot grid addresses.
+/// Number of engines the keyspace slot grid addresses.
 const ENGINE_CNT: usize = EngineId::CORE.len();
 /// Slot count: the control plane plus every engine data plane.
 const SLOT_CNT: usize = ENGINE_CNT + 1;

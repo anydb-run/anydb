@@ -265,6 +265,77 @@ fn r2l10_08_timeout_propagates_error_sink_failure() {
 }
 
 #[test]
+fn r2l10_08_concurrent_batch_timeout_propagates_error_sink_failure() {
+  struct HangFirstTarget {
+    completed: Rc<RefCell<Vec<u64>>>,
+  }
+
+  impl CronTarget for HangFirstTarget {
+    async fn execute(&self, job: &CronJobMeta, _fire_sec: i64) -> CronResult<()> {
+      if job.job_id.get() == 1 {
+        pending::<()>().await;
+        Ok(())
+      } else {
+        self.completed.borrow_mut().push(job.job_id.get());
+        Ok(())
+      }
+    }
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(1);
+    let store = KvCronStore::new(kv);
+    let tenant = TenantId::new(2).unwrap();
+    for id in 1..=2_u64 {
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(id).unwrap(),
+          tenant_id: tenant,
+          name: Box::from(format!("hang_batch_{id}")),
+          expr: Box::from("*/1 * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 300,
+        })
+        .await
+        .unwrap();
+    }
+
+    let completed = Rc::new(RefCell::new(Vec::new()));
+    let err_sink = RecordingErrorSink {
+      fail: Rc::new(Cell::new(true)),
+      ..RecordingErrorSink::default()
+    };
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      HangFirstTarget {
+        completed: Rc::clone(&completed),
+      },
+      err_sink,
+    )
+    .with_lease_ms(30)
+    .with_max_concurrency(2);
+
+    let err = sched
+      .tick_with_timeout(300, 8, hio_exec::sleep)
+      .await
+      .expect_err("concurrent batch timeout error sink failure must propagate");
+    assert!(
+      err.to_string().contains("cron error sink failed"),
+      "unexpected err: {err}"
+    );
+    assert_eq!(completed.borrow().as_slice(), &[2]);
+  });
+}
+
+#[test]
 fn rv18_03_cold_restart_avoids_rescan_and_key_locked_isolates_tenant() {
   #[derive(Clone)]
   struct TenantLockKvStore {

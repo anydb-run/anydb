@@ -10,6 +10,7 @@ enum DedupKey {
   Decided {
     slot: u64,
     origin: u64,
+    incarnation: u64,
     seq: u64,
   },
   RecordReply {
@@ -17,14 +18,15 @@ enum DedupKey {
     slot: u64,
     req_step: u32,
     cfg_epoch: u64,
+    req_incarnation: u64,
     step: u32,
-    first: Option<(u64, u64)>,
-    prev_agg: Option<(u64, u64)>,
+    first: Option<(u64, u64, u64)>,
+    prev_agg: Option<(u64, u64, u64)>,
   },
 }
 
-fn opt_key(p: Option<&ValueKey>) -> Option<(u64, u64)> {
-  p.map(|k| (k.origin.0, k.seq))
+fn opt_key(p: Option<&ValueKey>) -> Option<(u64, u64, u64)> {
+  p.map(|k| (k.origin.0, k.incarnation, k.seq))
 }
 
 enum DupCheck {
@@ -35,9 +37,8 @@ enum DupCheck {
 
 /// Bounded FIFO deduplication window dropping only provably safe duplicate messages.
 ///
-/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, `Heartbeat`, and `HigherSlotReject` are never
-/// semantically dropped because retransmissions or slot rejections are required for liveness
-/// and reconfiguration convergence.
+/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, and `Heartbeat` are never semantically dropped
+/// because retransmissions are required for liveness and reconfiguration convergence.
 pub(crate) struct EnvelopeDedup {
   cap: usize,
   set: HashSet<DedupKey>,
@@ -63,6 +64,7 @@ impl EnvelopeDedup {
         DupCheck::Check(DedupKey::Decided {
           slot: slot.0,
           origin: proposal.key.origin.0,
+          incarnation: proposal.key.incarnation,
           seq: proposal.key.seq,
         })
       }
@@ -70,12 +72,14 @@ impl EnvelopeDedup {
         slot,
         req_step,
         cfg_epoch,
+        req_incarnation,
         summary,
       } => DupCheck::Check(DedupKey::RecordReply {
         from: env.from.0,
         slot: slot.0,
         req_step: *req_step,
         cfg_epoch: *cfg_epoch,
+        req_incarnation: *req_incarnation,
         step: summary.step,
         first: opt_key(summary.first.as_ref().map(|p| &p.key)),
         prev_agg: opt_key(summary.prev_agg.as_ref().map(|p| &p.key)),
@@ -83,8 +87,7 @@ impl EnvelopeDedup {
       Msg::RecordReq { .. }
       | Msg::CatchUpReq { .. }
       | Msg::CatchUpReply { .. }
-      | Msg::Heartbeat { .. }
-      | Msg::HigherSlotReject { .. } => DupCheck::Never,
+      | Msg::Heartbeat { .. } => DupCheck::Never,
     }
   }
 

@@ -6,7 +6,13 @@ use anydb_kv_format::{
 };
 use anydb_spi_type::Epoch;
 
-use crate::error::{LsmErr, LsmResult};
+use crate::{
+  error::{LsmErr, LsmResult},
+  wal_read::SharedWalSegCache,
+};
+
+/// Default MemTable flush threshold (16 MiB) aligned with object-store SST sizing.
+pub const DEFAULT_MEMTABLE_MAX_BYTE: usize = 16 * 1024 * 1024;
 
 /// Per-tier I/O counters recording operation count, byte volume, and accumulated latency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,6 +112,8 @@ pub struct LsmCfg {
   pub manifest_checkpoint_interval: u64,
   /// Structural bounds enforced on Manifest checkpoints and `VersionEdit` mutations.
   pub manifest_limits: ManifestLimits,
+  /// Optional per-core shared decoded WAL segment cache (`None` allocates a standalone instance).
+  pub wal_seg_cache: Option<SharedWalSegCache>,
 }
 
 impl LsmCfg {
@@ -115,7 +123,7 @@ impl LsmCfg {
       shard_id,
       scope: Box::from(format!("shard:{shard_id}")),
       epoch,
-      memtable_max_byte: 16 * 1024 * 1024,
+      memtable_max_byte: DEFAULT_MEMTABLE_MAX_BYTE,
       block_size_byte: DEFAULT_BLOCK_SIZE,
       durability: DurabilityMode::AsyncBatch,
       wal_group_max_bytes: 64 * 1024,
@@ -127,6 +135,7 @@ impl LsmCfg {
       filter_key_domain: FilterKeyDomain::FullKey,
       manifest_checkpoint_interval: 64,
       manifest_limits: ManifestLimits::default(),
+      wal_seg_cache: None,
     }
   }
 

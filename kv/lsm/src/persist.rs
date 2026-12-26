@@ -1,6 +1,11 @@
 //! Durable WAL segment encoding, write-once SST publication, and CAS Manifest commit helpers.
 
-use core::cmp::Ordering;
+use core::{
+  cmp::Ordering,
+  future::{Future, poll_fn},
+  pin::Pin,
+  task::Poll,
+};
 use std::{
   cell::RefCell,
   collections::{BinaryHeap, VecDeque},
@@ -8,13 +13,13 @@ use std::{
 };
 
 use anydb_kv_format::{
-  CompressionKind, EntryKind, FormatErr, Manifest, ManifestLimits, SstBuilder, SstMeta,
-  VersionEdit, WalOp, WalRecord, apply_version_edit, decode_manifest_with_limits,
-  decode_version_edit_with_limits, encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref,
-  try_encode_manifest,
+  CompressionKind, EntryKind, FormatErr, Manifest, ManifestLimits, ManifestLoadErr, SstBuilder,
+  SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit, decode_wal_stream,
+  encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref, join_bounded,
+  load_manifest_with_edits, try_encode_manifest,
 };
 use anydb_spi_obj::{
-  CodecKind, ListCursor, ListPageReq, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch,
+  CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
 };
 use anydb_spi_type::Epoch;
 use hio_exec::try_now_ns;
@@ -25,19 +30,30 @@ use crate::{
   group::SyncWaiter,
   keys::{
     WAL_LIST_PAGE_SIZE, manifest_edit_key, manifest_edit_key_str, manifest_edit_prefix,
-    manifest_key, map_obj_err, parse_key, parse_manifest_edit_seq, sst_key_str,
+    manifest_key, map_obj_err, next_list_cursor, parse_key, parse_manifest_edit_seq, sst_key_str,
+    wal_key,
   },
+  level_view::{LevelView, ManifestHead},
   memtable::MemRangeIter,
   replay::MemTable,
 };
 
 pub(crate) type WalSegment = (u64, u64, Vec<u8>);
+type PreparedWalSeg = Option<(u64, u64, ObjKey, Vec<u8>)>;
+type WalUploadItem = (u64, u64, ObjKey);
+type WalUploadDone = Option<LsmResult<WalUploadItem>>;
+type WalUploadSlot<'a> = (
+  usize,
+  Pin<Box<dyn Future<Output = LsmResult<WalUploadItem>> + 'a>>,
+);
 
 pub(crate) struct LoadedManifest {
   pub(crate) manifest: Manifest,
   pub(crate) ckpt_ver: Option<u64>,
   pub(crate) edits_since_ckpt: u64,
 }
+
+const EDIT_DELETE_CONCURRENCY: usize = 16;
 
 pub(crate) async fn load_manifest<O: ObjStore>(
   obj: &O,
@@ -46,67 +62,83 @@ pub(crate) async fn load_manifest<O: ObjStore>(
   limits: ManifestLimits,
 ) -> LsmResult<LoadedManifest> {
   let m_key = manifest_key(shard_id)?;
-  let (mut manifest, ckpt_ver) = match obj.get(&m_key).await {
-    Ok(obj_data) => {
-      let manifest = decode_manifest_with_limits(&obj_data.data, limits)?;
-      (manifest, Some(obj_data.meta.version))
-    }
-    Err(ObjErr::NotFound) => (
-      Manifest {
+  let prefix = manifest_edit_prefix(shard_id);
+
+  let loaded = load_manifest_with_edits(
+    shard_id,
+    limits,
+    || async {
+      match obj.get(&m_key).await {
+        Ok(obj_data) => Ok(Some((obj_data.meta.version, obj_data.data))),
+        Err(ObjErr::NotFound) => Ok(None),
+        Err(err) => Err(map_obj_err(err)),
+      }
+    },
+    |after_seq| {
+      let prefix_c = prefix.clone();
+      async move {
+        let mut cursor = if after_seq > 0 {
+          Some(ListCursor::new(manifest_edit_key_str(shard_id, after_seq)))
+        } else {
+          None
+        };
+        let mut edits = Vec::new();
+        loop {
+          let page = obj
+            .list_page(&ListPageReq {
+              prefix: prefix_c.clone().into_boxed_str(),
+              start_after: cursor.take(),
+              limit: WAL_LIST_PAGE_SIZE,
+            })
+            .await
+            .map_err(map_obj_err)?;
+          for entry in page.item_li {
+            if let Some(seq) = parse_manifest_edit_seq(&prefix_c, entry.key.as_str()) {
+              edits.push((seq, entry.key));
+            }
+          }
+          match next_list_cursor(page.truncated, page.next_cursor, &prefix_c)? {
+            Some(next) => cursor = Some(next),
+            None => break,
+          }
+        }
+        Ok(edits)
+      }
+    },
+    |key| {
+      let key = key.clone();
+      async move {
+        match obj.get(&key).await {
+          Ok(raw) => Ok(Some(raw.data)),
+          Err(ObjErr::NotFound) => Ok(None),
+          Err(err) => Err(map_obj_err(err)),
+        }
+      }
+    },
+  )
+  .await
+  .map_err(|err| match err {
+    ManifestLoadErr::Format(fmt) => LsmErr::Format(fmt),
+    ManifestLoadErr::Storage(storage) => storage,
+  })?;
+
+  let Some(state) = loaded else {
+    return Ok(LoadedManifest {
+      manifest: Manifest {
         shard_id,
-        epoch: 0,
+        epoch: epoch.0,
         edit_seq: 0,
         next_sst_id: 1,
         wal_flushed_seq: 0,
         low_watermark_seq: 0,
         sst_li: Vec::new(),
+        checkpoints: Vec::new(),
       },
-      None,
-    ),
-    Err(e) => return Err(map_obj_err(e)),
+      ckpt_ver: None,
+      edits_since_ckpt: 0,
+    });
   };
-
-  let prefix = manifest_edit_prefix(shard_id);
-  let mut cursor = Some(ListCursor::new(manifest_edit_key_str(
-    shard_id,
-    manifest.edit_seq,
-  )));
-  let mut edits_since_ckpt = 0_u64;
-  loop {
-    let page = obj
-      .list_page(&ListPageReq {
-        prefix: prefix.clone().into_boxed_str(),
-        start_after: cursor.take(),
-        limit: WAL_LIST_PAGE_SIZE,
-      })
-      .await
-      .map_err(map_obj_err)?;
-    for entry in &page.item_li {
-      let Some(seq) = parse_manifest_edit_seq(&prefix, entry.key.as_str()) else {
-        continue;
-      };
-      if seq <= manifest.edit_seq {
-        continue;
-      }
-      let expected = manifest.edit_seq.saturating_add(1);
-      if seq != expected {
-        return Err(LsmErr::Format(FormatErr::InvalidBlock(
-          format!("manifest edit gap: expected seq {expected}, got {seq}").into(),
-        )));
-      }
-      let raw = obj.get(&entry.key).await.map_err(map_obj_err)?;
-      let edit = decode_version_edit_with_limits(&raw.data, limits)?;
-      apply_version_edit(&mut manifest, &edit, limits)?;
-      edits_since_ckpt = edits_since_ckpt.saturating_add(1);
-    }
-    if !page.truncated {
-      break;
-    }
-    let Some(next) = page.next_cursor else {
-      break;
-    };
-    cursor = Some(next);
-  }
+  let mut manifest = state.manifest;
   if epoch.0 < manifest.epoch {
     return Err(LsmErr::Fenced {
       expected: Epoch(manifest.epoch),
@@ -116,20 +148,20 @@ pub(crate) async fn load_manifest<O: ObjStore>(
   manifest.epoch = epoch.0;
   Ok(LoadedManifest {
     manifest,
-    ckpt_ver,
-    edits_since_ckpt,
+    ckpt_ver: state.ckpt_ver,
+    edits_since_ckpt: state.edits_since_ckpt,
   })
 }
 
-fn verify_existing_sst(
+fn verify_existing_immutable(
   existing: &ObjMeta,
   epoch: Epoch,
-  gen_id: u64,
-  sst_bytes: &[u8],
+  conflict_id: u64,
+  payload: &[u8],
 ) -> LsmResult<()> {
   let same_owner = existing.epoch == epoch;
-  let same_len = existing.size_byte == sst_bytes.len() as u64;
-  if same_owner && same_len && existing.checksum.verify(sst_bytes).is_ok() {
+  let same_len = existing.size_byte == payload.len() as u64;
+  if same_owner && same_len && existing.checksum.verify(payload).is_ok() {
     return Ok(());
   }
   if existing.epoch > epoch {
@@ -138,7 +170,161 @@ fn verify_existing_sst(
       actual: epoch,
     });
   }
-  Err(LsmErr::ManifestConflict { version: gen_id })
+  Err(LsmErr::ManifestConflict {
+    version: conflict_id,
+  })
+}
+
+/// Writes an immutable SST or sealed WAL segment using `PutMatch::IfAbsent`, confirming
+/// idempotent retries against existing remote `epoch`, `size_byte`, and `checksum` via `head`.
+pub(crate) async fn write_immutable_once<O: ObjStore>(
+  obj: &O,
+  key: &ObjKey,
+  payload: &[u8],
+  scope: &str,
+  epoch: Epoch,
+  conflict_id: u64,
+) -> LsmResult<ObjMeta> {
+  let cond = PutCond::fence(scope, epoch)
+    .with_match(PutMatch::IfAbsent)
+    .with_codec(CodecKind::Raw);
+  match obj.put(key, payload, cond).await {
+    Ok(meta) => Ok(meta),
+    Err(ObjErr::AlreadyExists) => {
+      let existing = obj.head(key).await.map_err(map_obj_err)?;
+      verify_existing_immutable(&existing, epoch, conflict_id, payload)?;
+      Ok(existing)
+    }
+    Err(err) => Err(map_obj_err(err)),
+  }
+}
+
+const WAL_UPLOAD_CONCURRENCY: usize = 4;
+
+/// Uploads sealed WAL segments with bounded 4-way concurrency while invoking `on_prefix_commit`
+/// strictly in contiguous segment order so cancellations or mid-batch errors never skip sequences.
+pub(crate) async fn upload_wal_segments<O: ObjStore>(
+  obj: &O,
+  cfg: &LsmCfg,
+  segments: Vec<WalSegment>,
+  mut on_launch: impl FnMut(u64),
+  mut on_prefix_commit: impl FnMut(u64, u64, ObjKey),
+) -> LsmResult<()> {
+  if segments.is_empty() {
+    return Ok(());
+  }
+  let mut prepared: Vec<PreparedWalSeg> = Vec::with_capacity(segments.len());
+  for (first_seq, last_seq, payload) in segments {
+    let key = wal_key(cfg.shard_id, first_seq)?;
+    prepared.push(Some((first_seq, last_seq, key, payload)));
+  }
+
+  let total = prepared.len();
+  let mut done_slots: Vec<WalUploadDone> = (0..total).map(|_| None).collect();
+  let mut active: Vec<WalUploadSlot<'_>> = Vec::with_capacity(WAL_UPLOAD_CONCURRENCY);
+  let mut next_launch = 0_usize;
+  let mut next_commit = 0_usize;
+
+  poll_fn(|cx| {
+    loop {
+      while active.len() < WAL_UPLOAD_CONCURRENCY && next_launch < total {
+        if let Some((first_seq, last_seq, key, payload)) = prepared[next_launch].take() {
+          on_launch(first_seq);
+          let fut = Box::pin(async move {
+            let _ = write_wal_segment_once(obj, cfg, &key, &payload, first_seq).await?;
+            Ok((first_seq, last_seq, key))
+          });
+          active.push((next_launch, fut));
+        }
+        next_launch += 1;
+      }
+
+      let mut progressed = false;
+      let mut idx = 0_usize;
+      while idx < active.len() {
+        match active[idx].1.as_mut().poll(cx) {
+          Poll::Ready(res) => {
+            let (slot_idx, _) = active.swap_remove(idx);
+            done_slots[slot_idx] = Some(res);
+            progressed = true;
+          }
+          Poll::Pending => idx += 1,
+        }
+      }
+
+      while next_commit < total {
+        let Some(res) = done_slots[next_commit].take() else {
+          break;
+        };
+        match res {
+          Ok((first_seq, last_seq, key)) => {
+            on_prefix_commit(first_seq, last_seq, key);
+            next_commit += 1;
+          }
+          Err(err) => {
+            active.clear();
+            return Poll::Ready(Err(err));
+          }
+        }
+      }
+
+      if next_commit == total {
+        return Poll::Ready(Ok(()));
+      }
+      if !progressed || active.len() == WAL_UPLOAD_CONCURRENCY || next_launch == total {
+        return Poll::Pending;
+      }
+    }
+  })
+  .await
+}
+
+/// Publishes a sealed WAL segment with `PutMatch::IfAbsent`, allowing only verified strictly-longer
+/// prefix extensions after a cancelled flush via explicit `PutMatch::IfVersion` CAS.
+pub(crate) async fn write_wal_segment_once<O: ObjStore>(
+  obj: &O,
+  cfg: &LsmCfg,
+  key: &ObjKey,
+  payload: &[u8],
+  first_seq: u64,
+) -> LsmResult<ObjMeta> {
+  match write_immutable_once(obj, key, payload, &cfg.scope, cfg.epoch, first_seq).await {
+    Ok(meta) => Ok(meta),
+    Err(LsmErr::ManifestConflict { .. }) => {
+      let remote = obj.get(key).await.map_err(map_obj_err)?;
+      if remote.meta.epoch > cfg.epoch {
+        return Err(LsmErr::Fenced {
+          expected: remote.meta.epoch,
+          actual: cfg.epoch,
+        });
+      }
+      if remote.data.len() >= payload.len() {
+        return Err(LsmErr::ManifestConflict { version: first_seq });
+      }
+      let remote_wal = decode_wal_stream(&remote.data)?;
+      let local_wal = decode_wal_stream(payload)?;
+      let valid_prefix = !remote_wal.truncated_tail
+        && !remote_wal.record_li.is_empty()
+        && remote_wal.record_li.len() < local_wal.record_li.len()
+        && remote_wal.record_li == local_wal.record_li[..remote_wal.record_li.len()];
+      if !valid_prefix {
+        return Err(LsmErr::ManifestConflict { version: first_seq });
+      }
+      let cas_cond = PutCond::fence(cfg.scope.clone(), cfg.epoch)
+        .with_match(PutMatch::IfVersion(remote.meta.version))
+        .with_codec(CodecKind::Raw);
+      match obj.put(key, payload, cas_cond).await {
+        Ok(meta) => Ok(meta),
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => {
+          let existing = obj.head(key).await.map_err(map_obj_err)?;
+          verify_existing_immutable(&existing, cfg.epoch, first_seq, payload)?;
+          Ok(existing)
+        }
+        Err(err) => Err(map_obj_err(err)),
+      }
+    }
+    Err(err) => Err(err),
+  }
 }
 
 struct LayerHeapItem<'a> {
@@ -181,9 +367,6 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
   let shard_id = cfg.shard_id;
   let epoch = cfg.epoch;
   let t0 = try_now_ns().unwrap_or(0);
-  let fence_cond = PutCond::fence(cfg.scope.clone(), epoch)
-    .with_match(PutMatch::IfAbsent)
-    .with_codec(CodecKind::Raw);
   let mut builder = SstBuilder::new(cfg.block_size_byte)
     .with_level(0)?
     .with_key_domain(cfg.filter_key_domain);
@@ -244,14 +427,7 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
   let obj_key_str = sst_key_str(shard_id, gen_id);
   let obj_key = parse_key(&obj_key_str)?;
 
-  match obj.put(&obj_key, &built.bytes, fence_cond).await {
-    Ok(_) => {}
-    Err(ObjErr::AlreadyExists) => {
-      let existing = obj.head(&obj_key).await.map_err(map_obj_err)?;
-      verify_existing_sst(&existing, epoch, gen_id, &built.bytes)?;
-    }
-    Err(e) => return Err(map_obj_err(e)),
-  }
+  let _ = write_immutable_once(obj, &obj_key, &built.bytes, &cfg.scope, epoch, gen_id).await?;
 
   let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
   let size = built.bytes.len() as u64;
@@ -279,14 +455,15 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
 pub(crate) async fn publish_version_edit<O: ObjStore>(
   obj: &O,
   cfg: &LsmCfg,
-  manifest: &Manifest,
+  head: ManifestHead,
+  level_view: &LevelView,
   edit: &VersionEdit,
-  expected_ckpt_ver: Option<u64>,
-  edits_since_ckpt: u64,
+  ckpt_state: (Option<u64>, u64),
 ) -> LsmResult<(Option<u64>, u64)> {
+  let (expected_ckpt_ver, edits_since_ckpt) = ckpt_state;
   let next_edits = edits_since_ckpt.saturating_add(1);
   if next_edits >= cfg.manifest_checkpoint_interval {
-    let mut folded = manifest.clone();
+    let mut folded = head.to_manifest(level_view.export_sst_li());
     apply_version_edit(&mut folded, edit, cfg.manifest_limits)?;
     let ckpt_bytes = try_encode_manifest(&folded)?;
     let new_ver = publish_cas_object(
@@ -360,24 +537,31 @@ pub(crate) async fn prune_obsolete_edits<O: ObjStore>(
       .await
       .map_err(map_obj_err)?;
     let mut stop = false;
-    for entry in &page.item_li {
+    let mut delete_batch = Vec::new();
+    for entry in page.item_li {
       if let Some(seq) = parse_manifest_edit_seq(&prefix, entry.key.as_str()) {
         if seq > up_to_seq {
           stop = true;
           break;
         }
-        if obj.delete(&entry.key).await.map_err(map_obj_err)? {
-          deleted_cnt = deleted_cnt.saturating_add(1);
-        }
+        delete_batch.push(entry.key);
       }
     }
-    if stop || !page.truncated {
+    if !delete_batch.is_empty() {
+      let outcomes = join_bounded(&delete_batch, EDIT_DELETE_CONCURRENCY, |key| {
+        let key = key.clone();
+        async move { obj.delete(&key).await.map_err(map_obj_err) }
+      })
+      .await?;
+      deleted_cnt = deleted_cnt.saturating_add(outcomes.into_iter().filter(|&ok| ok).count());
+    }
+    if stop {
       break;
     }
-    let Some(next) = page.next_cursor else {
-      break;
-    };
-    cursor = Some(next);
+    match next_list_cursor(page.truncated, page.next_cursor, &prefix)? {
+      Some(next) => cursor = Some(next),
+      None => break,
+    }
   }
   Ok(deleted_cnt)
 }

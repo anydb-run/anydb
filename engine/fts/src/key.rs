@@ -28,8 +28,8 @@
 //! `(lexeme, chunk)` group back into the compressed shard.
 
 use anydb_base::{HandleKind, IndexId};
-use anydb_fts_core::TsConfig;
 use anydb_index::{Error as AnydbIndexError, Handle};
+use fts_kernel::TsConfig;
 use ordkey::{decode_bytes, encode_bytes, encode_bytes_prefix, prefix_end};
 
 use crate::error::{Error, Result};

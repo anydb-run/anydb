@@ -3,17 +3,433 @@
 pub mod dir;
 pub mod raw;
 
+use core::future::Future;
 use std::{
+  cell::{Cell, RefCell},
   collections::VecDeque,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
+  path::{Path, PathBuf},
   rc::Rc,
 };
 
 use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
-pub use dir::{DEFAULT_FD_CACHE_CAP, DirFlushStats, DirSegVol};
-use hio::fs::File;
+pub use dir::{DEFAULT_FD_CACHE_CAP, DirSegVol};
+use hio::{
+  ErrorKind, IoResult,
+  fs::{File, metadata, open_opt, read_dir},
+};
+use hio_buf::{AlignedBuf, Slice};
 use ihash::HashMap;
 pub use raw::RawBlockVol;
+
+/// Flush observability counters for [`DirSegVol`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirFlushStats {
+  /// Number of `flush()` calls invoked.
+  pub flush_cnt: u64,
+  /// Number of segment `sync_data()` calls issued during `flush()`.
+  pub sync_data_cnt: u64,
+  /// Number of `sync_dir()` calls issued during `flush()`.
+  pub sync_dir_cnt: u64,
+  /// Number of `read_dir()` calls issued during `flush()` (always `0`).
+  pub read_dir_cnt: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct DirtyState {
+  pub(crate) write_seq: u64,
+  pub(crate) seg_map: HashMap<u64, u64>,
+  pub(crate) dir_dirty_seq: Option<u64>,
+}
+
+/// Page-cache bypass policy applied when opening segment files in [`DirSegVol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirCacheMode {
+  /// Enable `no_cache(true)` and use `O_DIRECT` when the filesystem supports it and volume
+  /// alignment satisfies host I/O alignment; falls back cleanly on test filesystems such as `tmpfs`.
+  #[default]
+  DirectPreferred,
+  /// Require `O_DIRECT` (`direct(true)` + `no_cache(true)`) strictly without buffered fallback.
+  StrictDirect,
+  /// Apply `no_cache(true)` without requiring `O_DIRECT`.
+  NoCache,
+  /// Use ordinary OS page-cached I/O (explicit opt-in for non-aligned tests).
+  Buffered,
+}
+
+pub(crate) fn take_aligned_buf_from(
+  existing: AlignedBuf,
+  len: usize,
+  align: usize,
+) -> VolResult<AlignedBuf> {
+  if existing.cap() >= len && existing.align() >= align {
+    return Ok(existing);
+  }
+  AlignedBuf::try_with_zeroed_align(len, align)
+    .map_err(|err| VolErr::Backend(Box::from(err.to_string())))
+}
+
+pub(crate) fn take_aligned_buf(
+  slot: &RefCell<Option<AlignedBuf>>,
+  len: usize,
+  align: usize,
+) -> VolResult<AlignedBuf> {
+  if let Some(buf) = slot.borrow_mut().take() {
+    return take_aligned_buf_from(buf, len, align);
+  }
+  AlignedBuf::try_with_zeroed_align(len, align)
+    .map_err(|err| VolErr::Backend(Box::from(err.to_string())))
+}
+
+pub(crate) fn restore_aligned_buf(
+  slot: &RefCell<Option<AlignedBuf>>,
+  buf: AlignedBuf,
+  retain_cap: usize,
+) {
+  if buf.cap() <= retain_cap {
+    *slot.borrow_mut() = Some(buf);
+  }
+}
+
+pub(crate) fn validate_aligned_range(offset: u64, len: u64, align: u32, cap: u64) -> VolResult<()> {
+  let align_u64 = u64::from(align);
+  if !offset.is_multiple_of(align_u64) {
+    return Err(VolErr::Unaligned { offset, align });
+  }
+  if !len.is_multiple_of(align_u64) {
+    return Err(VolErr::Unaligned { offset: len, align });
+  }
+  let end = offset.checked_add(len).ok_or(VolErr::OutOfBounds {
+    end: u64::MAX,
+    capacity: cap,
+  })?;
+  if end > cap {
+    return Err(VolErr::OutOfBounds { end, capacity: cap });
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_aligned_buf(
+  offset: u64,
+  abuf: &AlignedBuf,
+  len: usize,
+  req_align: usize,
+) -> VolResult<()> {
+  if abuf.align() < req_align {
+    return Err(VolErr::Unaligned {
+      offset,
+      align: req_align as u32,
+    });
+  }
+  if abuf.cap() < len {
+    return Err(VolErr::Backend(Box::from(
+      "aligned buffer smaller than transfer length",
+    )));
+  }
+  Ok(())
+}
+
+pub(crate) async fn read_file_aligned_exact(
+  file: &File,
+  abuf: AlignedBuf,
+  len: usize,
+  offset: u64,
+) -> (VolResult<usize>, AlignedBuf) {
+  let view = match Slice::new_mut_keep(abuf, 0, len) {
+    Ok(view) => view,
+    Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
+  };
+  let (res, slice) = file.read_exact_at(view, offset).await;
+  let inner = slice.into_inner();
+  match res {
+    Ok(()) => (Ok(len), inner),
+    Err(err) => (Err(map_vol_io(err)), inner),
+  }
+}
+
+pub(crate) async fn write_file_aligned_all(
+  file: &File,
+  abuf: AlignedBuf,
+  len: usize,
+  offset: u64,
+) -> (VolResult<usize>, AlignedBuf) {
+  let view = match Slice::new_keep(abuf, 0, len) {
+    Ok(view) => view,
+    Err((err, abuf)) => return (Err(VolErr::Backend(Box::from(err.to_string()))), abuf),
+  };
+  let (res, ret) = file.write_all_at(view, offset).await;
+  match res {
+    Ok(()) => (Ok(len), ret.into_inner()),
+    Err(err) => (Err(map_vol_io(err)), ret.into_inner()),
+  }
+}
+
+pub(crate) async fn close_evicted_files(files: Vec<Rc<File>>) {
+  for rc in files {
+    if let Ok(file) = Rc::try_unwrap(rc) {
+      let _ = file.close().await;
+    }
+  }
+}
+
+pub(crate) struct SegReadScratchReq<'a> {
+  pub(crate) file: &'a File,
+  pub(crate) fd_cache: &'a RefCell<FdCache>,
+  pub(crate) seg_idx: u64,
+  pub(crate) local_off: u64,
+  pub(crate) known_size: u64,
+  pub(crate) take_len: usize,
+  pub(crate) align: usize,
+  pub(crate) req_align: usize,
+  pub(crate) scratch: &'a RefCell<Option<AlignedBuf>>,
+  pub(crate) retain_bytes: usize,
+}
+
+pub(crate) async fn read_seg_with_scratch(
+  req: SegReadScratchReq<'_>,
+  dst: &mut [u8],
+) -> VolResult<()> {
+  let avail = ((req.known_size - req.local_off) as usize).min(req.take_len);
+  let aligned_io = avail.is_multiple_of(req.align);
+  let io_len = if aligned_io {
+    avail
+  } else {
+    avail.next_multiple_of(req.align).min(req.take_len)
+  };
+  let abuf = take_aligned_buf(req.scratch, io_len, req.req_align)?;
+  let view = match Slice::new_mut_keep(abuf, 0, io_len) {
+    Ok(v) => v,
+    Err((e, buf_back)) => {
+      restore_aligned_buf(req.scratch, buf_back, req.retain_bytes);
+      return Err(VolErr::Backend(Box::from(e.to_string())));
+    }
+  };
+  let (got, filled_buf) = if aligned_io {
+    let (res, filled_view) = req.file.read_exact_at(view, req.local_off).await;
+    let filled = filled_view.into_inner();
+    match res {
+      Ok(()) => (avail, filled),
+      Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+        let st = req.file.stat().await.map_err(map_vol_io)?;
+        req
+          .fd_cache
+          .borrow_mut()
+          .set_size_hint(req.seg_idx, st.size);
+        if req.local_off >= st.size {
+          (0, filled)
+        } else {
+          let short_avail = ((st.size - req.local_off) as usize).min(req.take_len);
+          let retry_len = short_avail.next_multiple_of(req.align).min(req.take_len);
+          let retry_buf = take_aligned_buf_from(filled, retry_len, req.req_align)?;
+          let retry_view = match Slice::new_mut_keep(retry_buf, 0, retry_len) {
+            Ok(v) => v,
+            Err((err, buf_back)) => {
+              restore_aligned_buf(req.scratch, buf_back, req.retain_bytes);
+              return Err(VolErr::Backend(Box::from(err.to_string())));
+            }
+          };
+          let (r2, f2) = req.file.read_at(retry_view, req.local_off).await;
+          let f2_buf = f2.into_inner();
+          match r2 {
+            Ok(n) => (n.min(short_avail), f2_buf),
+            Err(err) => {
+              restore_aligned_buf(req.scratch, f2_buf, req.retain_bytes);
+              return Err(map_vol_io(err));
+            }
+          }
+        }
+      }
+      Err(e) => {
+        restore_aligned_buf(req.scratch, filled, req.retain_bytes);
+        return Err(map_vol_io(e));
+      }
+    }
+  } else {
+    let (res, filled_view) = req.file.read_at(view, req.local_off).await;
+    let filled = filled_view.into_inner();
+    match res {
+      Ok(n) => (n.min(avail), filled),
+      Err(e) => {
+        restore_aligned_buf(req.scratch, filled, req.retain_bytes);
+        return Err(map_vol_io(e));
+      }
+    }
+  };
+  if got > 0 {
+    dst[..got].copy_from_slice(&filled_buf.as_slice()[..got]);
+  }
+  if got < req.take_len {
+    dst[got..req.take_len].fill(0);
+  }
+  restore_aligned_buf(req.scratch, filled_buf, req.retain_bytes);
+  Ok(())
+}
+
+pub(crate) async fn write_seg_with_scratch(
+  file: &File,
+  local_off: u64,
+  data: &[u8],
+  req_align: usize,
+  scratch: &RefCell<Option<AlignedBuf>>,
+  retain_bytes: usize,
+) -> VolResult<()> {
+  let mut own = take_aligned_buf(scratch, data.len(), req_align)?;
+  own.as_mut_slice()[..data.len()].copy_from_slice(data);
+  let view = match Slice::new_keep(own, 0, data.len()) {
+    Ok(v) => v,
+    Err((e, buf_back)) => {
+      restore_aligned_buf(scratch, buf_back, retain_bytes);
+      return Err(VolErr::Backend(Box::from(e.to_string())));
+    }
+  };
+  let (res, ret_view) = file.write_all_at(view, local_off).await;
+  restore_aligned_buf(scratch, ret_view.into_inner(), retain_bytes);
+  res.map_err(map_vol_io)
+}
+
+pub(crate) fn seg_file_path(dir: &Path, idx: u64) -> PathBuf {
+  dir.join(format!("seg_{idx:06}.dat"))
+}
+
+fn parse_seg_name(name: &str) -> Option<u64> {
+  let rest = name.strip_prefix("seg_")?.strip_suffix(".dat")?;
+  rest.parse::<u64>().ok()
+}
+
+pub(crate) async fn open_seg_io_with_mode(
+  path: &Path,
+  write: bool,
+  create: bool,
+  cache_mode: DirCacheMode,
+  direct_io: &Cell<bool>,
+) -> IoResult<File> {
+  let opt = open_opt().read(true).write(write).create(create);
+  match cache_mode {
+    DirCacheMode::Buffered => opt.open(path).await,
+    DirCacheMode::NoCache => opt.no_cache(true).open(path).await,
+    DirCacheMode::StrictDirect => opt.direct(true).no_cache(true).open(path).await,
+    DirCacheMode::DirectPreferred => {
+      if direct_io.get() {
+        match opt.direct(true).no_cache(true).open(path).await {
+          Ok(file) => return Ok(file),
+          Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
+            direct_io.set(false);
+          }
+          Err(err) => return Err(err),
+        }
+      }
+      match open_opt()
+        .read(true)
+        .write(write)
+        .create(create)
+        .no_cache(true)
+        .open(path)
+        .await
+      {
+        Ok(file) => Ok(file),
+        Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
+          open_opt()
+            .read(true)
+            .write(write)
+            .create(create)
+            .open(path)
+            .await
+        }
+        Err(err) => Err(err),
+      }
+    }
+  }
+}
+
+pub(crate) async fn zero_fill_discard_range(
+  file: &File,
+  local_off: u64,
+  take: u64,
+  req_align: usize,
+) -> VolResult<()> {
+  const DISCARD_ZERO_CHUNK: usize = 64 * 1024;
+  let chunk_len = (take as usize).min(DISCARD_ZERO_CHUNK);
+  let mut zeros = AlignedBuf::try_with_zeroed_align(chunk_len, req_align)
+    .map_err(|err| VolErr::Backend(Box::from(err.to_string())))?;
+  let (mut rem, mut cur_off, mut w_res) = (take, local_off, Ok(()));
+  while rem > 0 {
+    let step = (rem as usize).min(DISCARD_ZERO_CHUNK);
+    let view = match Slice::new_keep(zeros, 0, step) {
+      Ok(v) => v,
+      Err((err, back)) => {
+        let _ = back;
+        return Err(VolErr::Backend(Box::from(err.to_string())));
+      }
+    };
+    let (res, ret) = file.write_all_at(view, cur_off).await;
+    zeros = ret.into_inner();
+    if let Err(err) = res {
+      w_res = Err(err);
+      break;
+    }
+    cur_off += step as u64;
+    rem -= step as u64;
+  }
+  w_res.map_err(map_vol_io)
+}
+
+pub(crate) async fn scan_max_seg_cap_async(dir: &Path, seg_bytes: u64) -> VolResult<u64> {
+  let entries = read_dir(dir).await.map_err(map_vol_io)?;
+  let mut top1: Option<u64> = None;
+  let mut top2: Option<u64> = None;
+  for entry in entries {
+    if entry.is_dir {
+      continue;
+    }
+    if let Some(name) = entry.name_str()
+      && let Some(idx) = parse_seg_name(name)
+    {
+      match top1 {
+        None => top1 = Some(idx),
+        Some(m1) if idx > m1 => {
+          top2 = Some(m1);
+          top1 = Some(idx);
+        }
+        Some(m1) if idx < m1 && top2.is_none_or(|m2| idx > m2) => {
+          top2 = Some(idx);
+        }
+        _ => {}
+      }
+    }
+  }
+  let mut max_end = 0u64;
+  for idx in [top1, top2].into_iter().flatten() {
+    let path = seg_file_path(dir, idx);
+    match metadata(&path).await {
+      Ok(st) => {
+        let end = idx.saturating_mul(seg_bytes).saturating_add(st.size);
+        max_end = max_end.max(end);
+      }
+      Err(e) if e.kind() == ErrorKind::NotFound => {}
+      Err(e) => return Err(map_vol_io(e)),
+    }
+  }
+  Ok(max_end)
+}
+
+/// Zero-copy borrowed [`AlignedBuf`] extension over [`VolStore`] avoiding bounce copies.
+pub trait AlignedVolStore: VolStore {
+  /// Reads `len` bytes at `offset` directly into `abuf` and returns `(result, abuf)`.
+  fn read_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> impl Future<Output = (VolResult<usize>, AlignedBuf)>;
+
+  /// Writes `len` bytes from `abuf` at `offset` directly and returns `(result, abuf)`.
+  fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> impl Future<Output = (VolResult<usize>, AlignedBuf)>;
+}
 
 /// Unified single-core volume backend dispatching between raw block devices and directory segments.
 pub enum VolBackend {
@@ -30,6 +446,52 @@ impl VolBackend {
       Self::Raw(r) => r.discard_tail(target_bytes).await,
       Self::Dir(d) => d.shrink_capacity(target_bytes).await,
     }
+  }
+
+  /// Reads `len` bytes at `offset` directly into `abuf` without bounce copying on aligned paths.
+  pub async fn read_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    match self {
+      Self::Raw(r) => r.read_aligned(offset, abuf, len).await,
+      Self::Dir(d) => d.read_aligned(offset, abuf, len).await,
+    }
+  }
+
+  /// Writes `len` bytes from `abuf` at `offset` directly without bounce copying on aligned paths.
+  pub async fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    match self {
+      Self::Raw(r) => r.write_aligned(offset, abuf, len).await,
+      Self::Dir(d) => d.write_aligned(offset, abuf, len).await,
+    }
+  }
+}
+
+impl AlignedVolStore for VolBackend {
+  async fn read_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    VolBackend::read_aligned(self, offset, abuf, len).await
+  }
+
+  async fn write_aligned(
+    &self,
+    offset: u64,
+    abuf: AlignedBuf,
+    len: usize,
+  ) -> (VolResult<usize>, AlignedBuf) {
+    VolBackend::write_aligned(self, offset, abuf, len).await
   }
 }
 

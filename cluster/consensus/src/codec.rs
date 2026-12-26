@@ -11,25 +11,27 @@ use crate::error::{DriverErr, DriverResult};
 /// Magic prefix identifying a witness durable log frame.
 const FRAME_MAGIC: [u8; 4] = *b"QPXW";
 /// Wire format version byte.
-const FRAME_VER: u8 = 1;
-/// Reserved flags byte.
-const FRAME_FLAGS: u8 = 0;
-/// Fixed frame header byte length (`magic + ver + flags + epoch + len + crc32`).
-const FRAME_HEAD_LEN: usize = 4 + 1 + 1 + 8 + 4 + 4;
+const FRAME_VER: u8 = 2;
+/// Fixed frame header byte length (`magic + ver + epoch + len + crc32`).
+const FRAME_HEAD_LEN: usize = 4 + 1 + 8 + 4 + 4;
 /// Upper bound rejecting corrupt oversized frame payloads before allocation.
 const MAX_FRAME_BYTE: usize = 64 * 1024 * 1024;
 
 /// Wire representation of a globally unique consensus value identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct WireValueKey {
   /// Origin replica identifier.
   pub origin: u64,
+  /// Monotonically increasing instance incarnation at `origin`.
+  pub incarnation: u64,
   /// Sequence number assigned by the origin replica.
   pub seq: u64,
 }
 
 /// Wire representation of a priority-ordered consensus proposal.
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub struct WireProposal {
   /// Priority assigned for the current consensus step.
   pub priority: u64,
@@ -39,7 +41,8 @@ pub struct WireProposal {
   pub payload: Vec<u8>,
 }
 
-#[derive(icode::Encode, icode::Decode)]
+#[derive(Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 struct WireRegister {
   step: u32,
   first: Option<WireProposal>,
@@ -53,7 +56,17 @@ pub(crate) enum WireVoterPhase {
   Joint { old_li: Vec<u64>, new_li: Vec<u64> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+impl Default for WireVoterPhase {
+  #[inline]
+  fn default() -> Self {
+    Self::Single {
+      voter_li: Vec::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 pub(crate) struct WireVoterConfig {
   cfg_epoch: u64,
   effective_slot: u64,
@@ -97,18 +110,22 @@ pub(crate) fn from_wire_voter_cfg(w: WireVoterConfig) -> DriverResult<VoterConfi
   Ok(vc)
 }
 
-#[derive(icode::Encode, icode::Decode)]
+#[derive(Default, icode::Encode, icode::Decode)]
+#[icode(default)]
 struct WireSnapshot {
   through_slot: u64,
   state_byte: Vec<u8>,
   crc32: u32,
   voter_cfg: Option<WireVoterConfig>,
+  pending_cfg: Option<WireVoterConfig>,
+  origin_watermarks: Vec<(u64, u64, u64)>,
 }
 
 #[derive(icode::Encode, icode::Decode)]
 enum WireRecord {
   Register {
     slot: u64,
+    cfg_epoch: u64,
     register: WireRegister,
   },
   Decided {
@@ -120,6 +137,9 @@ enum WireRecord {
   },
   Seq {
     next_seq: u64,
+  },
+  Incarnation {
+    incarnation: u64,
   },
   Snapshot(WireSnapshot),
   Meta {
@@ -137,6 +157,7 @@ pub(crate) fn to_wire_proposal(p: &Proposal) -> WireProposal {
     priority: p.priority,
     key: WireValueKey {
       origin: p.key.origin.0,
+      incarnation: p.key.incarnation,
       seq: p.key.seq,
     },
     payload: p.payload.clone(),
@@ -148,6 +169,7 @@ pub(crate) fn from_wire_proposal(w: WireProposal) -> Proposal {
     priority: w.priority,
     key: ValueKey {
       origin: NodeId(w.key.origin),
+      incarnation: w.key.incarnation,
       seq: w.key.seq,
     },
     payload: w.payload,
@@ -156,8 +178,13 @@ pub(crate) fn from_wire_proposal(w: WireProposal) -> Proposal {
 
 fn to_wire_record(rec: &PersistRecord) -> WireRecord {
   match rec {
-    PersistRecord::Register { slot, register } => WireRecord::Register {
+    PersistRecord::Register {
+      slot,
+      cfg_epoch,
+      register,
+    } => WireRecord::Register {
       slot: slot.0,
+      cfg_epoch: *cfg_epoch,
       register: WireRegister {
         step: register.step,
         first: register.first.as_ref().map(to_wire_proposal),
@@ -175,11 +202,20 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
     PersistRecord::Seq { next_seq } => WireRecord::Seq {
       next_seq: *next_seq,
     },
+    PersistRecord::Incarnation(incarnation) => WireRecord::Incarnation {
+      incarnation: *incarnation,
+    },
     PersistRecord::Snapshot(snap) => WireRecord::Snapshot(WireSnapshot {
       through_slot: snap.through_slot.0,
       state_byte: snap.state_byte.clone(),
       crc32: snap.crc32,
       voter_cfg: snap.voter_cfg.as_ref().map(to_wire_voter_cfg),
+      pending_cfg: snap.pending_cfg.as_ref().map(to_wire_voter_cfg),
+      origin_watermarks: snap
+        .origin_watermarks
+        .iter()
+        .map(|&(origin, inc, seq)| (origin.0, inc, seq))
+        .collect(),
     }),
     PersistRecord::Meta {
       member_li,
@@ -201,8 +237,13 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
 
 fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
   match w {
-    WireRecord::Register { slot, register } => Ok(PersistRecord::Register {
+    WireRecord::Register {
+      slot,
+      cfg_epoch,
+      register,
+    } => Ok(PersistRecord::Register {
       slot: Slot(slot),
+      cfg_epoch,
       register: Register {
         step: register.step,
         first: register.first.map(from_wire_proposal),
@@ -218,13 +259,22 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
       Ok(PersistRecord::CommitFrontier { next_commit_slot })
     }
     WireRecord::Seq { next_seq } => Ok(PersistRecord::Seq { next_seq }),
+    WireRecord::Incarnation { incarnation } => Ok(PersistRecord::Incarnation(incarnation)),
     WireRecord::Snapshot(s) => {
       let voter_cfg = s.voter_cfg.map(from_wire_voter_cfg).transpose()?;
+      let pending_cfg = s.pending_cfg.map(from_wire_voter_cfg).transpose()?;
+      let origin_watermarks = s
+        .origin_watermarks
+        .into_iter()
+        .map(|(origin, inc, seq)| (NodeId(origin), inc, seq))
+        .collect();
       let snap = Snapshot {
         through_slot: Slot(s.through_slot),
         state_byte: s.state_byte,
         crc32: s.crc32,
         voter_cfg,
+        pending_cfg,
+        origin_watermarks,
       };
       if !snap.verify() {
         return Err(DriverErr::CorruptSnapshot);
@@ -250,11 +300,10 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
 }
 
 fn compute_frame_crc(epoch: u64, len: u32, payload: &[u8]) -> u32 {
-  let mut head = [0_u8; 14];
+  let mut head = [0_u8; 13];
   head[0] = FRAME_VER;
-  head[1] = FRAME_FLAGS;
-  head[2..10].copy_from_slice(&epoch.to_le_bytes());
-  head[10..14].copy_from_slice(&len.to_le_bytes());
+  head[1..9].copy_from_slice(&epoch.to_le_bytes());
+  head[9..13].copy_from_slice(&len.to_le_bytes());
   crc32_slices(&[&head, payload])
 }
 
@@ -272,7 +321,6 @@ pub fn encode_frame(epoch: u64, records: &[PersistRecord]) -> DriverResult<Vec<u
   let mut out = Vec::with_capacity(FRAME_HEAD_LEN + payload.len());
   out.extend_from_slice(&FRAME_MAGIC);
   out.push(FRAME_VER);
-  out.push(FRAME_FLAGS);
   out.extend_from_slice(&epoch.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out.extend_from_slice(&checksum.to_le_bytes());
@@ -307,21 +355,16 @@ fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
       format!("unsupported frame version {}", bytes[4]).into(),
     ));
   }
-  if bytes[5] != FRAME_FLAGS {
-    return Err(DriverErr::CorruptRecord(
-      format!("unexpected frame flags 0x{:02x}", bytes[5]).into(),
-    ));
-  }
   let epoch = u64::from_le_bytes([
-    bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
+    bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
   ]);
-  let len = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+  let len = u32::from_le_bytes([bytes[13], bytes[14], bytes[15], bytes[16]]) as usize;
   if len > MAX_FRAME_BYTE {
     return Err(DriverErr::CorruptRecord(
       "frame payload exceeds limit".into(),
     ));
   }
-  let want_crc = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+  let want_crc = u32::from_le_bytes([bytes[17], bytes[18], bytes[19], bytes[20]]);
   let end = FRAME_HEAD_LEN
     .checked_add(len)
     .ok_or_else(|| DriverErr::CorruptRecord("frame length overflow".into()))?;
@@ -329,7 +372,7 @@ fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
     return Ok(DecodeFrameOut::Truncated);
   }
   let payload = &bytes[FRAME_HEAD_LEN..end];
-  let got_crc = crc32_slices(&[&bytes[4..18], payload]);
+  let got_crc = crc32_slices(&[&bytes[4..17], payload]);
   if got_crc != want_crc {
     return Err(DriverErr::CorruptRecord(
       format!("frame crc mismatch: expected 0x{want_crc:08x}, got 0x{got_crc:08x}").into(),

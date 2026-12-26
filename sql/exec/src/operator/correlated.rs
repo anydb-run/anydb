@@ -6,8 +6,6 @@ mod exists;
 mod exists_generic;
 #[path = "correlated/exists_int.rs"]
 mod exists_int;
-#[path = "correlated/exists_partial.rs"]
-mod exists_partial;
 #[path = "correlated/in_plan.rs"]
 mod in_plan;
 #[path = "correlated/in_probe.rs"]
@@ -30,24 +28,19 @@ mod schedule;
 mod util;
 
 pub use exec::CorrelatedSubqueryExec;
-pub use plan::{
-  CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
-  DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified, DecorrelatedScalarAgg,
-  ExistsPartialAgg, OuterKeyExpr,
-};
-pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
-pub(crate) use exists::exists_ne_outer_col_ty;
-pub(crate) use exists_int::exists_int_key_kind;
-pub(crate) use key::direct_col_slot;
-pub(crate) use prefix::PkExistsProbe;
-
 use exists::{exists_ne_outer_col, exists_residual_match, init_decorrelated_exists};
+pub(crate) use exists_int::exists_int_key_kind;
 use exists_int::{probe_exists_int_chunk, probe_exists_int_row};
-use in_probe::{
-  in_probe_async, init_decorrelated_in, probe_decorrelated_in, row_in_probe_async,
-};
+use in_probe::{in_probe_async, init_decorrelated_in, probe_decorrelated_in, row_in_probe_async};
+pub(crate) use key::direct_col_slot;
 use key::{encode_outer_col_key_into, encode_outer_key_into};
 use plan::ScalarAggKey;
+pub use plan::{
+  CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
+  DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified, DecorrelatedScalarAgg, OuterKeyExpr,
+};
+pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
+pub(crate) use prefix::PkExistsProbe;
 use prefix::fill_outer_stack;
 use quantified::{
   init_decorrelated_quantified, probe_decorrelated_quantified, quantified_probe_async,
@@ -179,7 +172,8 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStor
       }
       CorrelatedExecMode::HashExists(exists) => {
         init_decorrelated_exists(exists, ctx).await?;
-        let hit = probe_exists_hash_row(exists, row, &mut scalar_key_buf, &mut key_buf, ctx).await?;
+        let hit =
+          probe_exists_hash_row(exists, row, &mut scalar_key_buf, &mut key_buf, ctx).await?;
         OwnedDatum::Bool(hit)
       }
       CorrelatedExecMode::HashScalarAgg(agg) => {
@@ -203,8 +197,7 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStor
               .unwrap_or_else(|| agg.empty_value.clone())
           } else {
             let budget = limit.saturating_sub(*used_byte);
-            let added =
-              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            let added = ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
             *used_byte = used_byte.saturating_add(added);
             agg.empty_value.clone()
           }
@@ -212,19 +205,13 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStor
           let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
           if key_ready {
             let budget = limit.saturating_sub(*used_byte);
-            let added = ensure_decorrelated_scalar_agg_keys(
-              agg,
-              &[key_buf.as_slice()],
-              false,
-              budget,
-              ctx,
-            )
-            .await?;
+            let added =
+              ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], false, budget, ctx)
+                .await?;
             *used_byte = used_byte.saturating_add(added);
           } else {
             let budget = limit.saturating_sub(*used_byte);
-            let added =
-              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            let added = ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
             *used_byte = used_byte.saturating_add(added);
           }
           let row_opt = if key_ready {
@@ -252,14 +239,9 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStor
           let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
           if key_ready {
             let budget = limit.saturating_sub(*used_byte);
-            let added = ensure_decorrelated_scalar_agg_keys(
-              agg,
-              &[key_buf.as_slice()],
-              false,
-              budget,
-              ctx,
-            )
-            .await?;
+            let added =
+              ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], false, budget, ctx)
+                .await?;
             *used_byte = used_byte.saturating_add(added);
             agg
               .result_map
@@ -269,8 +251,7 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStor
               .unwrap_or_else(|| agg.empty_value.clone())
           } else {
             let budget = limit.saturating_sub(*used_byte);
-            let added =
-              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            let added = ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
             *used_byte = used_byte.saturating_add(added);
             agg.empty_value.clone()
           }

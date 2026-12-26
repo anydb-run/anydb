@@ -57,6 +57,7 @@ impl<L: DurableLog> SimNet<L> {
             slot: SpiSlot(entry.slot.0),
             key: SpiValueKey {
               origin: SpiNodeId(entry.key.origin.0),
+              incarnation: entry.key.incarnation,
               seq: entry.key.seq,
             },
             payload: entry.payload.clone(),
