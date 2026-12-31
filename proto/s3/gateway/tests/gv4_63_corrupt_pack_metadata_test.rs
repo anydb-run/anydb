@@ -214,7 +214,7 @@ async fn gv4_63_corrupt_pack_catalog_record_aborts_copy_object() {
   });
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv463copy", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv463copy", creds, &[], b"")
       .await
       .status,
     200
@@ -227,9 +227,16 @@ async fn gv4_63_corrupt_pack_catalog_record_aborts_copy_object() {
     .resource_id;
   let body = vec![0x5A_u8; 20 * 1024];
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv463copy/src.bin", creds, &[], &body,)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/gv463copy/src.bin",
+      creds,
+      &[],
+      &body,
+    )
+    .await
+    .status,
     200
   );
 
@@ -244,8 +251,7 @@ async fn gv4_63_corrupt_pack_catalog_record_aborts_copy_object() {
 
   let copy_hdrs: &[(&str, &str)] = &[("x-amz-copy-source", "/gv463copy/src.bin")];
   let resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/gv463copy/dst.bin",
     creds,
@@ -282,8 +288,7 @@ async fn gv4_63_corrupt_pack_catalog_record_aborts_copy_object() {
 
   write_raw_key(&kv, pack_catalog_key(pack_id), good_cat).await;
   let resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/gv463copy/dst.bin",
     creds,
@@ -297,7 +302,7 @@ async fn gv4_63_corrupt_pack_catalog_record_aborts_copy_object() {
     "restored PackCatalogRecord must allow CopyObject: {}",
     resp.body_str()
   );
-  let got = send_signed(addr, &host, "GET", "/gv463copy/dst.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv463copy/dst.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200, "GET copied object: {}", got.body_str());
   assert_eq!(
     got.body, body,
@@ -314,7 +319,7 @@ async fn put_packed_obj(
   path: &str,
   body: &[u8],
 ) {
-  let resp = send_signed(addr, host, "PUT", path, creds, &[], body).await;
+  let resp = send_signed((addr, host), "PUT", path, creds, &[], body).await;
   assert_eq!(resp.status, 200, "PUT {path}: {}", resp.body_str());
 }
 
@@ -391,7 +396,15 @@ impl InterruptedCompact {
     );
     for (key, body) in &self.expected {
       let path = format!("/{}/{key}", self.bucket);
-      let resp = send_signed(self.addr, &self.host, "GET", &path, self.creds(), &[], b"").await;
+      let resp = send_signed(
+        (self.addr, &self.host),
+        "GET",
+        &path,
+        self.creds(),
+        &[],
+        b"",
+      )
+      .await;
       assert_eq!(resp.status, 200, "GET {path}: {}", resp.body_str());
       assert_eq!(&resp.body, body, "body of {key} must stay byte-identical");
     }
@@ -435,7 +448,7 @@ async fn start_interrupted_compaction(bucket: &'static str) -> InterruptedCompac
   });
   let creds = (ak.as_str(), sk.as_slice());
   let bucket_path = format!("/{bucket}");
-  let resp = send_signed(addr, &host, "PUT", &bucket_path, creds, &[], b"").await;
+  let resp = send_signed((addr, &host), "PUT", &bucket_path, creds, &[], b"").await;
   assert_eq!(resp.status, 200, "create bucket: {}", resp.body_str());
 
   let mut expected = Vec::with_capacity(BATCH_OBJ_CNT);

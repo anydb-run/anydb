@@ -131,15 +131,14 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
 
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/sw-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/sw-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sw-bkt/logs/2026-a.txt",
       creds,
@@ -152,8 +151,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sw-bkt/logs/2026-b.txt",
       creds,
@@ -168,8 +166,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
   // Reject duplicate JSON keys, deep nesting (>32), and oversized (>20 KiB) documents.
   let dup_key_pol = br#"{"Version":"2012-10-17","Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::sw-bkt/*"}]}"#;
   let dup_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sw-bkt?policy",
     creds,
@@ -185,8 +182,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
     r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":{nested_open}"s3:GetObject"{nested_close},"Resource":"arn:aws:s3:::sw-bkt/*"}}]}}"#
   );
   let deep_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sw-bkt?policy",
     creds,
@@ -201,8 +197,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
     r#"{{"Id":"{pad}","Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::sw-bkt/*"}}]}}"#
   );
   let big_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sw-bkt?policy",
     creds,
@@ -225,8 +220,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sw-bkt?policy",
       creds,
@@ -239,8 +233,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/sw-bkt/logs/2026-a.txt",
       reader_creds,
@@ -253,8 +246,7 @@ async fn ex2_14_aws_sigv4_chunked_and_iam_policy_limits() {
   );
   assert_s3_err(
     &send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/sw-bkt/logs/2026-b.txt",
       reader_creds,

@@ -351,10 +351,8 @@ async fn stage_bucket_aborted_uploads(
   kv: &MemKvStore,
   obj: &FailDeleteObjStore,
   creds: (&str, &[u8]),
-  bkt: &str,
-  pfx: &str,
-  cnt: usize,
-  parts: u32,
+  (bkt, pfx): (&str, &str),
+  (cnt, parts): (usize, u32),
 ) {
   let stop = Shutdown::new();
   let bound = bind_test(kv.clone(), obj.clone(), None, stop.clone());
@@ -366,7 +364,7 @@ async fn stage_bucket_aborted_uploads(
 
   macro_rules! req {
     ($m:expr, $p:expr, $b:expr) => {
-      send_signed(addr, &host, $m, $p, creds, &[], $b).await
+      send_signed((addr, &host), $m, $p, creds, &[], $b).await
     };
   }
   assert_eq!(req!("PUT", &format!("/{bkt}"), b"").status, 200);

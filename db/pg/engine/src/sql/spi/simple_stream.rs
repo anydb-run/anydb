@@ -215,12 +215,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     sql: &str,
     timeout: TimeoutBudget,
     abort: &AbortToken,
+    flat: bool,
   ) -> PgResult<SimpleStreamStart<'s>> {
     Box::pin(async move {
       self.reap_simple_stream().await;
       if self.txn.state == TransactionStatus::FailedTransaction {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
@@ -230,13 +231,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         || self.output.copy_in_state.is_some()
       {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
       let Some(&first_stmt) = stmt_li.first() else {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       };
@@ -244,19 +245,19 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let text = stripped.trim().trim_end_matches(';').trim();
       if text.is_empty() {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
       let Ok(parsed) = parse(text) else {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       };
       let Some(&stmt_id) = parsed.stmt_li.first() else {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       };
@@ -266,7 +267,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         || self.check_read_only_ast(&parsed, stmt_id).is_err()
       {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
@@ -288,25 +289,25 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .is_err()
       {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
       let Ok(catalog) = pinned(|| self.catalog_snapshot(budget)).await else {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       };
       let Ok((entry, literal_li)) = self.bind_planned(&catalog, text, &[]) else {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       };
       if !self.is_simple_stream_candidate(&entry) {
         return self
-          .execute_simple(sql, timeout, abort)
+          .execute_simple_mode(sql, timeout, abort, flat)
           .await
           .map(SimpleStreamStart::Buffered);
       }
@@ -370,7 +371,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Self::finish_execution(&engine, session_pid, budget).await;
           if stale {
             return self
-              .execute_simple(sql, timeout, abort)
+              .execute_simple_mode(sql, timeout, abort, flat)
               .await
               .map(SimpleStreamStart::Buffered);
           }
@@ -395,7 +396,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           self.reset_output();
           if stale {
             return self
-              .execute_simple(sql, timeout, abort)
+              .execute_simple_mode(sql, timeout, abort, flat)
               .await
               .map(SimpleStreamStart::Buffered);
           }
@@ -432,7 +433,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           .output
           .multi_out
           .iter()
-          .map(|item| item.to_output(0, item.row_cnt(), false))
+          .map(|item| {
+            if flat {
+              item.to_flat_output(0, item.row_cnt(), false)
+            } else {
+              item.to_output(0, item.row_cnt(), false)
+            }
+          })
           .collect();
         return Ok(SimpleStreamStart::Buffered(rendered));
       }

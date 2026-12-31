@@ -20,6 +20,7 @@ use super::{
   cursor::ScanBinding,
 };
 use crate::{
+  client::route_err_to_kv,
   proto::{
     KvRpcErr, KvTxnAbortReq, KvTxnGetResp, KvTxnUnlockReq, TXN_DECISION_ABORTED,
     TXN_DECISION_COMMITTED, TXN_GET_LOCKED, TXN_GET_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED,
@@ -28,8 +29,8 @@ use crate::{
   server::KvLocalStore,
 };
 
-pub(super) const LOCK_BACKOFF_RETRY_MAX: u32 = 3;
-pub(super) const LOCK_BACKOFF_POLICY: ExpBackoff = ExpBackoff::new(1_000, 4_000, 2);
+pub(super) const LOCK_BACKOFF_RETRY_MAX: u32 = 6;
+pub(super) const LOCK_BACKOFF_POLICY: ExpBackoff = ExpBackoff::new(2_000, 32_000, 2);
 pub(super) const LOCK_BACKOFF_GUARD: Duration = Duration::from_micros(LOCK_BACKOFF_POLICY.cap_us());
 
 /// Sleeps with bounded exponential jitter after a transient `KeyLocked` response.
@@ -233,7 +234,7 @@ impl<
     self
       .client
       .scan_targets(&range.start, &range.end, self.now_ms.get())
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+      .map_err(route_err_to_kv)
   }
 }
 

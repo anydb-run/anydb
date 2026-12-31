@@ -262,7 +262,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let raced = timeout::race(
-      self.session.execute_simple_stream(sql, budget, &abort),
+      self.session.execute_simple_stream_flat(sql, budget, &abort),
       budget,
       &abort,
     )
@@ -283,7 +283,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               return Ok(Control::StopBatch);
             }
             ExecOutput::CopyOut(_) => copy_out = true,
-            ExecOutput::RowSet(_) | ExecOutput::Command { .. } => {}
+            ExecOutput::RowSet(_) | ExecOutput::FlatRowSet(_) | ExecOutput::Command { .. } => {}
           }
         }
         drop(out_li);

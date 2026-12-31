@@ -261,15 +261,6 @@ impl SlowPutObjStore {
       stream_entered: Rc::new(Cell::new(false)),
     }
   }
-  fn set_delay_ms(&self, delay_ms: u64) {
-    self.delay_ms.set(delay_ms);
-  }
-  fn reset_stream_entered(&self) {
-    self.stream_entered.set(false);
-  }
-  fn stream_entered(&self) -> bool {
-    self.stream_entered.get()
-  }
 }
 
 macro_rules! fwd_obj {
@@ -385,8 +376,7 @@ impl Harness {
 
   async fn request(&self, method: &str, target: &str, body: &[u8]) -> HttpResp {
     send_signed(
-      self.addr,
-      &self.host,
+      (self.addr, &self.host),
       method,
       target,
       self.creds(),
@@ -431,6 +421,16 @@ impl Harness {
       .await
       .expect("mutate tenant");
   }
+  async fn mutate_wait<F: FnOnce(&mut TenantMeta)>(&self, mutate: F) {
+    self.mutate(mutate).await;
+    self.wait_stale().await;
+  }
+  async fn get_ok(&self, bucket: &str, key: &str) {
+    assert_eq!(self.get_object(bucket, key).await.status, 200);
+  }
+  async fn put_ok(&self, bucket: &str, key: &str, body: &[u8]) {
+    assert_eq!(self.put_object(bucket, key, body).await.status, 200);
+  }
   async fn blob_count(&self) -> usize {
     self
       .obj
@@ -440,8 +440,18 @@ impl Harness {
       .item_li
       .len()
   }
+  async fn begin_slow_stream(&self) {
+    self.counting.reset_counts();
+    self.obj.stream_entered.set(false);
+    self.obj.delay_ms.set(STREAM_DELAY_MS);
+  }
+
+  async fn wait_stale(&self) {
+    sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  }
+
   async fn shutdown(self) {
-    self.obj.set_delay_ms(0);
+    self.obj.delay_ms.set(0);
     self.stop.trigger();
     let _ = self.srv.await;
     sleep(Duration::from_millis(10)).await;
@@ -467,7 +477,7 @@ fn spawn_signed_put(
     h.ak.clone(),
     h.sk.clone(),
   );
-  spawn_local(async move { send_signed(addr, &host, "PUT", &path, (&ak, &sk), &[], &body).await })
+  spawn_local(async move { send_signed((addr, &host), "PUT", &path, (&ak, &sk), &[], &body).await })
 }
 
 fn spawn_chunked_presigned_put(
@@ -519,12 +529,9 @@ async fn steady_state_get_skips_cdc_sync_and_duplicate_prepare() {
   )
   .await;
   h.create_bucket("steady-bkt").await;
-  assert_eq!(
-    h.put_object("steady-bkt", "seed.txt", b"seed").await.status,
-    200
-  );
+  h.put_ok("steady-bkt", "seed.txt", b"seed").await;
   // Warm the per-core gate and credential caches before measuring one steady-state GET.
-  assert_eq!(h.get_object("steady-bkt", "seed.txt").await.status, 200);
+  h.get_ok("steady-bkt", "seed.txt").await;
   h.counting.reset_counts();
   let resp = h.get_object("steady-bkt", "seed.txt").await;
   assert_eq!(resp.status, 200, "{}", resp.body_str());
@@ -550,14 +557,11 @@ async fn steady_state_get_skips_cdc_sync_and_duplicate_prepare() {
 async fn stale_window_get_syncs_gate_once() {
   let h = Harness::start("ur721-stale", "ur721t", b"ur721-stale").await;
   h.create_bucket("stale-bkt").await;
-  assert_eq!(
-    h.put_object("stale-bkt", "seed.txt", b"seed").await.status,
-    200
-  );
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await; // drain initial cross-tenant CDC rows
-  assert_eq!(h.get_object("stale-bkt", "seed.txt").await.status, 200);
+  h.put_ok("stale-bkt", "seed.txt", b"seed").await;
+  h.wait_stale().await; // drain initial cross-tenant CDC rows
+  h.get_ok("stale-bkt", "seed.txt").await;
   h.counting.reset_counts();
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  h.wait_stale().await;
   let resp = h.get_object("stale-bkt", "seed.txt").await;
   assert_eq!(resp.status, 200, "{}", resp.body_str());
   assert_eq!(
@@ -583,10 +587,7 @@ async fn steady_state_put_skips_cdc_sync_and_duplicate_prepare() {
   )
   .await;
   h.create_bucket("put-bkt").await;
-  assert_eq!(
-    h.put_object("put-bkt", "warm.txt", b"warm").await.status,
-    200
-  );
+  h.put_ok("put-bkt", "warm.txt", b"warm").await;
   h.counting.reset_counts();
   let resp = h.put_object("put-bkt", "small.txt", b"small-body").await;
   assert_eq!(resp.status, 200, "{}", resp.body_str());
@@ -652,15 +653,11 @@ async fn cold_head_bucket_lazy_loads_then_reuses_tenant_state() {
 async fn tenant_gate_mutations_reject_and_recover_after_stale_window() {
   let h = Harness::start("ur721-gate", "ur721g", b"ur721-gate").await;
   h.create_bucket("gate-bkt").await;
-  assert_eq!(
-    h.put_object("gate-bkt", "seed.txt", b"seed").await.status,
-    200
-  );
-  assert_eq!(h.get_object("gate-bkt", "seed.txt").await.status, 200);
+  h.put_ok("gate-bkt", "seed.txt", b"seed").await;
+  h.get_ok("gate-bkt", "seed.txt").await;
 
   // Suspension rejects reads and writes once the staleness window elapses.
-  h.mutate(|m| m.suspended = true).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  h.mutate_wait(|m| m.suspended = true).await;
   h.counting.reset_counts();
   let blocked_get = h.get_object("gate-bkt", "seed.txt").await;
   assert_s3_code(&blocked_get, 403, "AccessDenied");
@@ -671,36 +668,29 @@ async fn tenant_gate_mutations_reject_and_recover_after_stale_window() {
   );
   let blocked_put = h.put_object("gate-bkt", "blocked.txt", b"x").await;
   assert_s3_code(&blocked_put, 403, "AccessDenied");
-  h.mutate(|m| m.suspended = false).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
-  assert_eq!(h.get_object("gate-bkt", "seed.txt").await.status, 200);
+  h.mutate_wait(|m| m.suspended = false).await;
+  h.get_ok("gate-bkt", "seed.txt").await;
 
   // Disabling the S3 engine bit rejects the same way and restores cleanly.
-  h.mutate(|m| m.engine_mask &= !EngineMask::one(EngineId::S3).expect("s3 bit").raw())
+  h.mutate_wait(|m| m.engine_mask &= !EngineMask::one(EngineId::S3).expect("s3 bit").raw())
     .await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
   let masked_get = h.get_object("gate-bkt", "seed.txt").await;
   assert_s3_code(&masked_get, 403, "AccessDenied");
   let masked_put = h.put_object("gate-bkt", "masked.txt", b"y").await;
   assert_s3_code(&masked_put, 403, "AccessDenied");
-  h.mutate(|m| m.engine_mask = EngineMask::ALL.raw()).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
-  assert_eq!(h.get_object("gate-bkt", "seed.txt").await.status, 200);
+  h.mutate_wait(|m| m.engine_mask = EngineMask::ALL.raw())
+    .await;
+  h.get_ok("gate-bkt", "seed.txt").await;
 
   // Tenant quota exhaustion rejects writes with 507 and reads with 403.
-  h.mutate(|m| m.quota_exceeded = true).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  h.mutate_wait(|m| m.quota_exceeded = true).await;
   let quota_put = h.put_object("gate-bkt", "quota.txt", b"z").await;
   assert_s3_code(&quota_put, 507, "QuotaExceeded");
   let quota_get = h.get_object("gate-bkt", "seed.txt").await;
   assert_s3_code(&quota_get, 403, "AccessDenied");
-  h.mutate(|m| m.quota_exceeded = false).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
-  assert_eq!(h.get_object("gate-bkt", "seed.txt").await.status, 200);
-  assert_eq!(
-    h.put_object("gate-bkt", "quota.txt", b"z").await.status,
-    200
-  );
+  h.mutate_wait(|m| m.quota_exceeded = false).await;
+  h.get_ok("gate-bkt", "seed.txt").await;
+  h.put_ok("gate-bkt", "quota.txt", b"z").await;
   h.shutdown().await;
 }
 
@@ -709,28 +699,24 @@ async fn long_streaming_put_publishes_after_post_stream_refresh() {
   let h = Harness::start("ur721-long", "ur721l", b"ur721-long").await;
   h.create_bucket("long-bkt").await;
   h.put_bucket_quota("long-bkt", 3_000_000, 8).await;
-  h.counting.reset_counts();
-  h.obj.reset_stream_entered();
-  h.obj.set_delay_ms(STREAM_DELAY_MS);
+  h.begin_slow_stream().await;
   let body = vec![b'A'; STREAM_PAYLOAD_BYTE];
   let cl_resp = h.put_object("long-bkt", "cl.bin", &body).await;
-  h.obj.set_delay_ms(0);
+  h.obj.delay_ms.set(0);
   assert_eq!(cl_resp.status, 200, "{}", cl_resp.body_str());
-  assert!(h.obj.stream_entered(), "Content-Length put must stream");
+  assert!(h.obj.stream_entered.get(), "Content-Length put must stream");
   assert!(
     h.counting.poll_cdc_calls() >= 1,
     "post-stream refresh syncs the gate that outlived the freshness window"
   );
 
-  h.counting.reset_counts();
-  h.obj.reset_stream_entered();
-  h.obj.set_delay_ms(STREAM_DELAY_MS);
+  h.begin_slow_stream().await;
   let chunked_body = vec![b'B'; STREAM_PAYLOAD_BYTE];
   let task = spawn_chunked_presigned_put(&h, "long-bkt", "chunked.bin", chunked_body.clone());
   let chunked_resp = task.await.expect("chunked put task");
-  h.obj.set_delay_ms(0);
+  h.obj.delay_ms.set(0);
   assert_eq!(chunked_resp.status, 200, "{}", chunked_resp.body_str());
-  assert!(h.obj.stream_entered(), "unknown-length put must stream");
+  assert!(h.obj.stream_entered.get(), "unknown-length put must stream");
   assert!(
     h.counting.poll_cdc_calls() >= 1,
     "post-stream quota refresh syncs the stale gate"
@@ -743,8 +729,8 @@ async fn long_streaming_put_publishes_after_post_stream_refresh() {
 
 async fn check_mid_stream_quota_reject(h: &Harness, client: hio::JoinHandle<HttpResp>) {
   let resp = client.await.expect("put task");
-  h.obj.set_delay_ms(0);
-  assert!(h.obj.stream_entered(), "long put must reach put_stream");
+  h.obj.delay_ms.set(0);
+  assert!(h.obj.stream_entered.get(), "long put must reach put_stream");
   assert!(h.counting.poll_cdc_calls() >= 1);
   assert_s3_code(&resp, 507, "QuotaExceeded");
   assert_eq!(
@@ -760,34 +746,26 @@ async fn long_streaming_put_rejects_quota_exceeded_mutated_mid_stream() {
   h.create_bucket("midq-bkt").await;
 
   // Content-Length path without bucket quota: post-stream refresh reads the mutated gate.
-  h.counting.reset_counts();
-  h.obj.reset_stream_entered();
-  h.obj.set_delay_ms(STREAM_DELAY_MS);
+  h.begin_slow_stream().await;
   let client = spawn_signed_put(&h, "midq-bkt", "cl.bin", vec![b'C'; STREAM_PAYLOAD_BYTE]);
   sleep(Duration::from_millis(MUTATE_DELAY_MS)).await;
   h.mutate(|m| m.quota_exceeded = true).await;
   check_mid_stream_quota_reject(&h, client).await;
-  h.mutate(|m| m.quota_exceeded = false).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  h.mutate_wait(|m| m.quota_exceeded = false).await;
   assert_eq!(h.get_object("midq-bkt", "cl.bin").await.status, 404);
 
   // Unknown-length presigned chunked path: tenant flag and shrunk bucket quota both reject.
   h.put_bucket_quota("midq-bkt", 2_000_000, 8).await;
-  h.counting.reset_counts();
-  h.obj.reset_stream_entered();
-  h.obj.set_delay_ms(STREAM_DELAY_MS);
+  h.begin_slow_stream().await;
   let payload = vec![b'D'; STREAM_PAYLOAD_BYTE];
   let client = spawn_chunked_presigned_put(&h, "midq-bkt", "chunked.bin", payload.clone());
   sleep(Duration::from_millis(MUTATE_DELAY_MS)).await;
   h.mutate(|m| m.quota_exceeded = true).await;
   check_mid_stream_quota_reject(&h, client).await;
-  h.mutate(|m| m.quota_exceeded = false).await;
-  sleep(Duration::from_millis(STALE_WAIT_MS)).await;
+  h.mutate_wait(|m| m.quota_exceeded = false).await;
   assert_eq!(h.get_object("midq-bkt", "chunked.bin").await.status, 404);
 
-  h.counting.reset_counts();
-  h.obj.reset_stream_entered();
-  h.obj.set_delay_ms(STREAM_DELAY_MS);
+  h.begin_slow_stream().await;
   let client = spawn_chunked_presigned_put(&h, "midq-bkt", "chunked-bktq.bin", payload);
   sleep(Duration::from_millis(MUTATE_DELAY_MS)).await;
   h.put_bucket_quota("midq-bkt", 16, 8).await;

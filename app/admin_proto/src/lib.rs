@@ -80,6 +80,20 @@ pub enum AdminUdsRequest {
     /// Candidate node identifier and socket address string pairs.
     candidates: Vec<(u32, String)>,
   },
+  /// Adds a catch-up witness candidate with ordered reachable peer addresses (`G11`).
+  WitnessAddCandidateEndpoints {
+    /// Cluster node identifier of the candidate witness.
+    node_id: u32,
+    /// Ordered socket address strings (`ip:port`) of the candidate witness.
+    addr_li: Vec<String>,
+  },
+  /// Starts a catch-up-gated witness reconfiguration with ordered candidate endpoint lists (`G11`).
+  WitnessBeginReconfigEndpoints {
+    /// Target voting member node identifiers.
+    voter_li: Vec<u32>,
+    /// Candidate node identifier and ordered socket address string list pairs.
+    candidate_li: Vec<(u32, Vec<String>)>,
+  },
 }
 
 /// Response returned by `anydbd` over the local `0600` admin UDS socket.

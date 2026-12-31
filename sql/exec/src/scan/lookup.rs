@@ -10,9 +10,11 @@ struct IndexSide {
   origin_stop: Vec<u8>,
   reverse: bool,
   dedupe: bool,
-  /// Exact set of handles already emitted by this index side.
-  seen: HashSet<Handle>,
-  /// Tracked byte footprint of `seen` handles enforced against `work_mem`.
+  /// Exact set of integer handles already emitted by this index side.
+  seen_int: HashSet<i64>,
+  /// Exact set of common handles already emitted by this index side.
+  seen_common: HashSet<Box<[u8]>>,
+  /// Tracked byte footprint of seen handles enforced against `work_mem`.
   seen_bytes: usize,
   page_size: usize,
   max_page_size: usize,
@@ -20,37 +22,32 @@ struct IndexSide {
 }
 
 impl IndexSide {
-  /// Records `handle` into `seen` for non-unique index deduplication under `budget`.
-  fn record_seen(&mut self, handle: Handle, budget: usize) -> Result<bool> {
+  /// Records `handle` into the seen set for non-unique index deduplication
+  /// without allocating on duplicate hits or probing twice on inserts.
+  fn record_seen_ref(&mut self, handle: HandleRef<'_>, budget: usize) -> Result<bool> {
     if !self.dedupe {
       return Ok(true);
     }
-    let handle_bytes = handle_mem_bytes(&handle);
-    if !self.seen.insert(handle) {
-      return Ok(false);
-    }
-    self.seen_bytes = self.seen_bytes.saturating_add(handle_bytes);
-    if self.seen_bytes > budget {
-      return Err(Error::WorkMemExceeded);
-    }
-    Ok(true)
-  }
-
-  /// Records `&handle` into `seen` for non-unique index deduplication without
-  /// cloning on duplicate hits or probing twice on inserts.
-  fn record_seen_ref(&mut self, handle: &Handle, budget: usize) -> Result<bool> {
-    if !self.dedupe {
-      return Ok(true);
-    }
-    let mut inserted = false;
-    let stored = self.seen.get_or_insert_with(handle, |h| {
-      inserted = true;
-      h.clone()
-    });
-    if !inserted {
-      return Ok(false);
-    }
-    self.seen_bytes = self.seen_bytes.saturating_add(handle_mem_bytes(stored));
+    let bytes = match handle {
+      HandleRef::Int(val) => {
+        if !self.seen_int.insert(val) {
+          return Ok(false);
+        }
+        size_of::<i64>()
+      }
+      HandleRef::Common(raw) => {
+        let mut inserted = false;
+        let stored = self.seen_common.get_or_insert_with(raw, |slice| {
+          inserted = true;
+          Box::from(slice)
+        });
+        if !inserted {
+          return Ok(false);
+        }
+        size_of::<Box<[u8]>>().saturating_add(stored.len())
+      }
+    };
+    self.seen_bytes = self.seen_bytes.saturating_add(bytes);
     if self.seen_bytes > budget {
       return Err(Error::WorkMemExceeded);
     }
@@ -95,7 +92,7 @@ pub struct IndexLookUpExec<B: KvStore> {
   txn: SqlTxnHandle<B>,
   handle_li: Vec<Handle>,
   projection: Vec<ColId>,
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   residual: Option<Predicate>,
   batch_size: usize,
   limit: Option<u32>,
@@ -121,7 +118,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
       txn,
       handle_li,
       projection,
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       residual: None,
       batch_size: 256,
       limit: None,
@@ -145,13 +142,19 @@ impl<B: KvStore> IndexLookUpExec<B> {
     let meta = store.meta();
     let (pred, expr) = match (index.pred_raw.as_deref(), index.expr_raw.as_deref()) {
       (None, None) => (None, None),
-      (Some(raw), None) => (Some(compile_expr(raw, store.full_projection())?), None),
-      (None, Some(raw)) => (None, Some(compile_expr(raw, store.full_projection())?)),
+      (Some(raw), None) => (
+        Some(compile_expr_slice(raw, &store.full_projection())?),
+        None,
+      ),
+      (None, Some(raw)) => (
+        None,
+        Some(compile_expr_slice(raw, &store.full_projection())?),
+      ),
       (Some(pred_raw), Some(expr_raw)) => {
         let slot_col_li = store.full_projection();
         (
-          Some(compile_expr(pred_raw, slot_col_li.clone())?),
-          Some(compile_expr(expr_raw, slot_col_li)?),
+          Some(compile_expr_slice(pred_raw, &slot_col_li)?),
+          Some(compile_expr_slice(expr_raw, &slot_col_li)?),
         )
       }
     };
@@ -168,7 +171,8 @@ impl<B: KvStore> IndexLookUpExec<B> {
       stop,
       reverse: false,
       dedupe,
-      seen: HashSet::default(),
+      seen_int: HashSet::default(),
+      seen_common: HashSet::default(),
       seen_bytes: 0,
       page_size: 64,
       max_page_size: 1024,
@@ -179,7 +183,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
       txn,
       handle_li: Vec::new(),
       projection,
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       residual: None,
       batch_size: 256,
       limit: None,
@@ -264,7 +268,8 @@ impl<B: KvStore> IndexLookUpExec<B> {
       index.start.clone_from(&index.origin_start);
       index.stop.clone_from(&index.origin_stop);
       index.done = index.range_is_empty();
-      index.seen.clear();
+      index.seen_int.clear();
+      index.seen_common.clear();
       index.seen_bytes = 0;
     }
     if let Some(cov) = &mut self.covering {
@@ -329,7 +334,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
           continue;
         }
         let target = chunk.get_or_insert_with(|| {
-          DataChunk::with_lane_capacity(self.out_ty.clone(), value_len - idx)
+          DataChunk::with_lane_capacity_shared(&self.out_ty, value_len - idx)
         });
         target.push_owned_li(&row)?;
         row_cnt = row_cnt.saturating_add(1);
@@ -401,14 +406,12 @@ impl<B: KvStore> IndexLookUpExec<B> {
       let last_idx = pair_li.len() - 1;
       let mut last_key = None;
       for (idx, (key, value)) in pair_li.into_iter().enumerate() {
-        let entry = IndexEntry { key, value };
-        let decoded = index.spec.decode(&entry)?;
-        let handle = decoded.handle;
-        if !index.dedupe || index.record_seen_ref(&handle, budget)? {
-          self.pending.push(handle);
+        let handle = index.spec.decode_handle_ref(&key, &value)?;
+        if !index.dedupe || index.record_seen_ref(handle, budget)? {
+          self.pending.push(handle.to_owned_handle());
         }
         if idx == last_idx {
-          last_key = Some(entry.key);
+          last_key = Some(key);
         }
       }
       if let Some(last_key) = last_key {

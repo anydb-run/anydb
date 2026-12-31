@@ -8,6 +8,8 @@ use std::{
   process,
 };
 
+#[cfg(not(feature = "quic-mtls"))]
+use anydb_compact::validate_config;
 use anydb_compact::{
   ConfigErr, DEFAULT_CONF_DIR, load_conf_dir, parse_conf_pair, resolve_conf_dir,
 };
@@ -177,24 +179,15 @@ fn g12_rejects_legacy_endpoint_li_alias() {
 
 #[test]
 fn g12_endpoint_defaults_and_label_parsing() -> Result<(), Box<dyn Error>> {
-  let node_nt = "\
-node_id: srv-02
-peer_listen_li:
-  - 10.20.0.1:19101
-advertise_endpoint_li:
-  - addr: 10.20.0.1:19101
-  - addr: 172.16.0.1:19101
-    weight: 400
-  - addr: 8.8.8.8:19101
-    net_class: PUBLIC
-    planes:
-      - Control
-      - BULK
-consensus:
-  seed_li:
-    - 10.20.0.1:19001
-";
-  let cfg = parse_conf_pair(Path::new("/etc/anydb"), node_nt, valid_compact_nt())?;
+  let pub_ep = if cfg!(feature = "quic-mtls") {
+    "  - addr: 8.8.8.8:19101\n    net_class: PUBLIC\n    planes:\n      - Control\n      - BULK\n"
+  } else {
+    ""
+  };
+  let node_nt = format!(
+    "node_id: srv-02\npeer_listen_li:\n  - 10.20.0.1:19101\nadvertise_endpoint_li:\n  - addr: 10.20.0.1:19101\n  - addr: 172.16.0.1:19101\n    weight: 400\n{pub_ep}consensus:\n  seed_li:\n    - 10.20.0.1:19001\n"
+  );
+  let cfg = parse_conf_pair(Path::new("/etc/anydb"), &node_nt, valid_compact_nt())?;
   // `peer_listen` may be omitted when `peer_listen_li` declares the listeners.
   assert_eq!(cfg.peer_listen.to_string(), "10.20.0.1:19101");
   assert_eq!(cfg.peer_listen_li.len(), 1);
@@ -213,9 +206,12 @@ consensus:
   assert_eq!(cgnat.net_class, NetClass::Private);
   assert_eq!(cgnat.nic_group, 0);
   assert_eq!(cgnat.weight, 400);
-  let tuned = endpoint_at(set, "8.8.8.8:19101").ok_or("missing 8.8.8.8:19101 endpoint")?;
-  assert_eq!(tuned.net_class, NetClass::Public);
-  assert_eq!(tuned.plane, PlaneMask::CONTROL.union(PlaneMask::BULK));
+  #[cfg(feature = "quic-mtls")]
+  {
+    let tuned = endpoint_at(set, "8.8.8.8:19101").ok_or("missing 8.8.8.8:19101 endpoint")?;
+    assert_eq!(tuned.net_class, NetClass::Public);
+    assert_eq!(tuned.plane, PlaneMask::CONTROL.union(PlaneMask::BULK));
+  }
   Ok(())
 }
 
@@ -223,97 +219,44 @@ consensus:
 fn g12_invalid_multi_channel_node_nt_is_rejected() {
   // NestedText has no bare empty list, so an empty list is written as an indented inline `[]`.
   let cases = [
-    (
-      "empty peer_listen_li",
-      "peer_listen_li:\n  []\n".to_string(),
-    ),
+    ("empty peer_listen_li", "peer_listen_li:\n  []\n"),
     (
       "duplicate peer_listen_li",
-      "\
-peer_listen: 10.30.0.1:19101
-peer_listen_li:
-  - 10.30.0.2:19101
-  - 10.30.0.2:19101
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\npeer_listen_li:\n  - 10.30.0.2:19101\n  - 10.30.0.2:19101\n",
     ),
-    ("missing peer_listen and peer_listen_li", String::new()),
+    ("missing peer_listen and peer_listen_li", ""),
     (
       "empty advertise_endpoint_li",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  []
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  []\n",
     ),
     (
       "unknown plane",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  -
-    addr: 10.30.0.1:19101
-    planes:
-      - audit
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  -\n    addr: 10.30.0.1:19101\n    planes:\n      - audit\n",
     ),
     (
       "empty plane list",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  -
-    addr: 10.30.0.1:19101
-    planes:
-      []
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  -\n    addr: 10.30.0.1:19101\n    planes:\n      []\n",
     ),
     (
       "unknown net_class",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  -
-    addr: 10.30.0.1:19101
-    net_class: wan
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  -\n    addr: 10.30.0.1:19101\n    net_class: wan\n",
     ),
-    (
-      "invalid peer_listen",
-      "peer_listen: 10.30.0.1\n".to_string(),
-    ),
+    ("invalid peer_listen", "peer_listen: 10.30.0.1\n"),
     (
       "invalid endpoint addr",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  -
-    addr: 10.30.0.1
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  -\n    addr: 10.30.0.1\n",
     ),
     (
       "zero endpoint weight",
-      "\
-peer_listen: 10.30.0.1:19101
-advertise_endpoint_li:
-  -
-    addr: 10.30.0.1:19101
-    weight: 0
-"
-      .to_string(),
+      "peer_listen: 10.30.0.1:19101\nadvertise_endpoint_li:\n  -\n    addr: 10.30.0.1:19101\n    weight: 0\n",
     ),
     (
       "empty obj_peer_li",
-      "peer_listen: 10.30.0.1:19101\nobj_peer_li:\n  []\n".to_string(),
+      "peer_listen: 10.30.0.1:19101\nobj_peer_li:\n  []\n",
     ),
     (
       "invalid obj_peer_li addr",
-      "peer_listen: 10.30.0.1:19101\nobj_peer_li:\n  - 10.30.0.1\n".to_string(),
+      "peer_listen: 10.30.0.1:19101\nobj_peer_li:\n  - 10.30.0.1\n",
     ),
   ];
   for (label, body) in cases {
@@ -773,5 +716,35 @@ bottommost_level: 6
       "expected {expected_field}, got {err:?}"
     );
   }
+  Ok(())
+}
+
+#[cfg(not(feature = "quic-mtls"))]
+#[test]
+fn non_mtls_rejects_public_advertise_endpoints() -> Result<(), Box<dyn Error>> {
+  for ep in [
+    "  - addr: 127.0.0.1:19100\n    net_class: public\n",
+    "  - addr: 8.8.8.8:19101\n",
+  ] {
+    let node_nt = format!(
+      "node_id: srv-pub\npeer_listen: 127.0.0.1:19101\nadvertise_endpoint_li:\n{ep}consensus:\n  seed_li:\n    - 127.0.0.1:19001\n"
+    );
+    assert!(matches!(
+      parse_conf_pair(Path::new("/etc/anydb"), &node_nt, valid_compact_nt()),
+      Err(ConfigErr::Invalid(msg)) if msg.contains("quic-mtls")
+    ));
+  }
+  let mut cfg = parse_conf_pair(Path::new("/etc/anydb"), valid_node_nt(), valid_compact_nt())?;
+  let pub_ep = NodeEndpoint::new(
+    "127.0.0.1:19100".parse()?,
+    NetClass::Public,
+    PlaneMask::ALL,
+    0,
+    100,
+  )?;
+  cfg.advertise_endpoint_li = Some(NodeEndpointSet::single(pub_ep)?);
+  assert!(
+    matches!(validate_config(&cfg), Err(ConfigErr::Invalid(msg)) if msg.contains("quic-mtls"))
+  );
   Ok(())
 }

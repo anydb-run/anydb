@@ -22,6 +22,15 @@ use crate::{
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
+pub(crate) struct ReencryptSourceReq<'a> {
+  pub(crate) src_bucket_id: u64,
+  pub(crate) src_key: &'a str,
+  pub(crate) src_cur: &'a ObjectCurrentRecord,
+  pub(crate) src_ex: Option<&'a ObjectExtraMeta>,
+  pub(crate) src_cipher: Option<([u8; 32], Vec<u8>)>,
+  pub(crate) range_bounds: Option<(u64, u64)>,
+}
+
 pub(crate) enum CopyPlainSource {
   Inline(Vec<u8>),
   PlainObj {
@@ -282,19 +291,29 @@ impl<
     src_cipher: Option<([u8; 32], Vec<u8>)>,
   ) -> S3Result<CopyPlainSource> {
     self
-      .prepare_reencrypt_source_range(src_bucket_id, src_key, src_cur, src_ex, src_cipher, None)
+      .prepare_reencrypt_source_range(ReencryptSourceReq {
+        src_bucket_id,
+        src_key,
+        src_cur,
+        src_ex,
+        src_cipher,
+        range_bounds: None,
+      })
       .await
   }
 
   pub(crate) async fn prepare_reencrypt_source_range(
     &self,
-    src_bucket_id: u64,
-    src_key: &str,
-    src_cur: &ObjectCurrentRecord,
-    src_ex: Option<&ObjectExtraMeta>,
-    src_cipher: Option<([u8; 32], Vec<u8>)>,
-    range_bounds: Option<(u64, u64)>,
+    req: ReencryptSourceReq<'_>,
   ) -> S3Result<CopyPlainSource> {
+    let ReencryptSourceReq {
+      src_bucket_id,
+      src_key,
+      src_cur,
+      src_ex,
+      src_cipher,
+      range_bounds,
+    } = req;
     let sse_alg = src_ex.map_or(SseAlg::None, |e| e.sse.sse_alg());
     let kms_key_id = src_ex.map_or("", |e| e.sse.kms_key_id()).to_owned();
     if src_cur.placement == Placement::Inline {

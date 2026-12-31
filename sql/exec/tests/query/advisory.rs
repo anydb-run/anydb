@@ -361,7 +361,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       Predicate::IsNull(expr.clone()),
       vec![SqlType::Int8],
     ));
-    let deadline = Instant::now() + Duration::from_millis(15);
+    let deadline = now_instant() + Duration::from_millis(15);
     let mut timeout_ctx = ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(deadline), None, None),
     )

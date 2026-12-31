@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use anydb_base::{Datum, EffectiveTimeout, Oid, OidMap, now_instant};
 use anydb_pg_proto::{
-  BindReq, CopyOutStep, DecodeBuf, ExecOutput, FormatCode, PgResult, SqlSessionSpi,
-  TransactionStatus, pg_error,
+  BindReq, CopyOutStep, DecodeBuf, ExecOutput, FLAT_NULL_START, FormatCode, PgResult,
+  SqlSessionSpi, TransactionStatus, pg_error,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
@@ -85,6 +85,36 @@ fn typed_output(out: ExecOutput<'_>, keep_row: bool) -> TypedQueryOutcome {
       result.suspended = batch.suspended;
       batch.cmd_tag.into_owned()
     }
+    ExecOutput::FlatRowSet(batch) => {
+      if keep_row {
+        (result.col_li, result.col_oid_li) = batch
+          .col_li
+          .iter()
+          .map(|col| (col.name.to_owned(), col.type_oid))
+          .unzip();
+        result.row_li = (0..batch.row_cnt)
+          .filter_map(|idx| batch.row_spans(idx))
+          .map(|spans| {
+            spans
+              .iter()
+              .map(|&(pos, len)| {
+                (pos != FLAT_NULL_START)
+                  .then(|| {
+                    let start = pos as usize;
+                    batch
+                      .flat_buf
+                      .get(start..start.saturating_add(len as usize))
+                      .map(<[u8]>::to_vec)
+                  })
+                  .flatten()
+              })
+              .collect()
+          })
+          .collect();
+      }
+      result.suspended = batch.suspended;
+      batch.cmd_tag.into_owned()
+    }
     ExecOutput::CopyIn { .. } | ExecOutput::CopyOut(_) => {
       if keep_row {
         let binary = matches!(out, ExecOutput::CopyOut(start) if start.binary);
@@ -116,6 +146,30 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
         .row_li
         .iter()
         .map(|row| row.iter().map(|value| value.map(<[u8]>::to_vec)).collect())
+        .collect(),
+      tag: batch.cmd_tag.into_owned(),
+      suspended: batch.suspended,
+    },
+    ExecOutput::FlatRowSet(batch) => QueryOutcome {
+      col_li: batch.col_li.iter().map(|col| col.name.to_owned()).collect(),
+      row_li: (0..batch.row_cnt)
+        .filter_map(|idx| batch.row_spans(idx))
+        .map(|spans| {
+          spans
+            .iter()
+            .map(|&(pos, len)| {
+              (pos != FLAT_NULL_START)
+                .then(|| {
+                  let start = pos as usize;
+                  batch
+                    .flat_buf
+                    .get(start..start.saturating_add(len as usize))
+                    .map(<[u8]>::to_vec)
+                })
+                .flatten()
+            })
+            .collect()
+        })
         .collect(),
       tag: batch.cmd_tag.into_owned(),
       suspended: batch.suspended,

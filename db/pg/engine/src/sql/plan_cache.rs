@@ -650,62 +650,110 @@ fn literal_param_li(normalized: &NormalizedSql, plan: &PlanIr) -> Option<Vec<Own
     return None;
   }
   let mut out = Vec::with_capacity(normalized.param_text_li.len());
+  let mut buf = DecodeBuf::new();
   for (index, raw) in normalized.param_text_li.iter().enumerate() {
     let ty = plan.param_li().get(index)?.sql_type;
-    if !matches!(
-      ty,
-      SqlType::Bool
-        | SqlType::Int1
-        | SqlType::Uint1
-        | SqlType::Int2
-        | SqlType::Uint2
-        | SqlType::Int4
-        | SqlType::Uint4
-        | SqlType::Int8
-        | SqlType::Uint8
-        | SqlType::Float4
-        | SqlType::Float8
-        | SqlType::Numeric
-        | SqlType::Text
-        | SqlType::Oid
-        | SqlType::Date
-        | SqlType::Timestamp
-        | SqlType::TimestampTz
-        | SqlType::Time
-        | SqlType::TimeTz
-        | SqlType::Uuid
-    ) {
-      return None;
-    }
     let literal_ty = normalized
       .param_type_li
       .get(index)
       .copied()
       .unwrap_or(SqlType::Unknown);
-    if matches!(literal_ty, SqlType::Int8 | SqlType::Float8)
-      && matches!(
-        ty,
-        SqlType::Numeric
-          | SqlType::Text
-          | SqlType::Varchar
-          | SqlType::Bpchar
-          | SqlType::Char
-          | SqlType::Name
-          | SqlType::Json
-          | SqlType::Jsonb
-          | SqlType::Xml
-      )
-    {
-      // A numeric literal bound to a parameter whose inferred type is
-      // `numeric` (for example inside `1 + 2` or a numeric column) changes
-      // downstream overload and arithmetic typing, so bind the original SQL.
+    if !literal_param_type_allowed(literal_ty, ty) || !literal_float_in_range(ty, literal_ty, raw) {
       return None;
     }
-    let mut buf = DecodeBuf::new();
     let datum = buf.decode_text(ty, raw.as_bytes()).ok()?;
     out.push(OwnedDatum::from(datum));
   }
   Some(out)
+}
+
+fn literal_float_in_range(ty: SqlType, literal_ty: SqlType, raw: &str) -> bool {
+  let nz = |s: &str| {
+    s.split_once(['e', 'E'])
+      .map_or(s, |(head, _)| head)
+      .bytes()
+      .any(|b| matches!(b, b'1'..=b'9'))
+  };
+  let f64_ok = |s: &str| {
+    s.parse::<f64>()
+      .is_ok_and(|v| v.is_finite() && (v != 0.0 || !nz(s)))
+  };
+  let f32_ok = |s: &str| {
+    s.parse::<f32>()
+      .is_ok_and(|v| v.is_finite() && (v != 0.0 || !nz(s)))
+  };
+  match (ty, literal_ty) {
+    (SqlType::Float8, SqlType::Int8 | SqlType::Float8) => f64_ok(raw),
+    (SqlType::Float4, SqlType::Int8 | SqlType::Float8) => f32_ok(raw),
+    (SqlType::Float8Array, SqlType::Int8Array | SqlType::Float8Array) => raw
+      .strip_prefix('{')
+      .and_then(|s| s.strip_suffix('}'))
+      .is_some_and(|inner| inner.split(',').all(f64_ok)),
+    _ => true,
+  }
+}
+
+/// Whether `literal_ty` produced by `normalize_sql_key` can be safely decoded
+/// as `inferred_ty` without changing comparison or overload semantics.
+fn literal_param_type_allowed(literal_ty: SqlType, inferred_ty: SqlType) -> bool {
+  const INT_COMPAT: &[SqlType] = &[
+    SqlType::Int1,
+    SqlType::Uint1,
+    SqlType::Int2,
+    SqlType::Uint2,
+    SqlType::Int4,
+    SqlType::Uint4,
+    SqlType::Int8,
+    SqlType::Uint8,
+    SqlType::Oid,
+    SqlType::Float8,
+    SqlType::Numeric,
+  ];
+  if inferred_ty.is_array() {
+    let (Some(lit_elem), Some(elem_ty)) = (literal_ty.array_element(), inferred_ty.array_element())
+    else {
+      return false;
+    };
+    return match lit_elem {
+      SqlType::Int8 => INT_COMPAT.contains(&elem_ty),
+      SqlType::Float8 => matches!(elem_ty, SqlType::Float8 | SqlType::Numeric),
+      SqlType::Text => elem_ty == SqlType::Varchar || is_supported_literal_scalar(elem_ty),
+      _ => false,
+    };
+  }
+  if literal_ty.is_array() || !is_supported_literal_scalar(inferred_ty) {
+    return false;
+  }
+  // A numeric literal bound to a `numeric` or `text` slot changes overload or
+  // arithmetic typing, so fall back to binding the original SQL.
+  !(matches!(literal_ty, SqlType::Int8 | SqlType::Float8)
+    && matches!(inferred_ty, SqlType::Numeric | SqlType::Text))
+}
+
+fn is_supported_literal_scalar(ty: SqlType) -> bool {
+  const SCALARS: &[SqlType] = &[
+    SqlType::Bool,
+    SqlType::Int1,
+    SqlType::Uint1,
+    SqlType::Int2,
+    SqlType::Uint2,
+    SqlType::Int4,
+    SqlType::Uint4,
+    SqlType::Int8,
+    SqlType::Uint8,
+    SqlType::Float4,
+    SqlType::Float8,
+    SqlType::Numeric,
+    SqlType::Text,
+    SqlType::Oid,
+    SqlType::Date,
+    SqlType::Timestamp,
+    SqlType::TimestampTz,
+    SqlType::Time,
+    SqlType::TimeTz,
+    SqlType::Uuid,
+  ];
+  SCALARS.contains(&ty)
 }
 
 /// Whether the live table layout adds, drops, renames or moves a table.

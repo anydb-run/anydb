@@ -64,7 +64,7 @@ async fn setup_retired_bucket(
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/retire-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/retire-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -72,8 +72,7 @@ async fn setup_retired_bucket(
   let payload = vec![b'P'; LARGE_BLOB_LEN];
   for idx in 0..object_cnt {
     let res = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/retire-bkt/obj-{idx:03}.bin"),
       creds,

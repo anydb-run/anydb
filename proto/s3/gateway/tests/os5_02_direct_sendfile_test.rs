@@ -401,15 +401,14 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         let (addr, host, stop, srv) = start_gateway_with_obj(kv, obj.clone(), None).await;
 
         assert_eq!(
-          send_signed(addr, &host, "PUT", "/os502-bkt", creds, &[], b"")
+          send_signed((addr, &host), "PUT", "/os502-bkt", creds, &[], b"")
             .await
             .status,
           200
         );
         assert_eq!(
           send_signed(
-            addr,
-            &host,
+            (addr, &host),
             "PUT",
             "/os502-bkt/direct-96k.bin",
             creds,
@@ -424,8 +423,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
 
         assert_eq!(
           send_signed(
-            addr,
-            &host,
+            (addr, &host),
             "PUT",
             "/os502-bkt/fallback-lz4.txt",
             creds,
@@ -439,8 +437,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
 
         assert_eq!(
           send_signed(
-            addr,
-            &host,
+            (addr, &host),
             "PUT",
             "/os502-bkt/fallback-bitrot.bin",
             creds,
@@ -455,8 +452,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
 
         assert_eq!(
           send_signed(
-            addr,
-            &host,
+            (addr, &host),
             "PUT",
             "/os502-bkt/direct-24m.bin",
             creds,
@@ -551,8 +547,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         // 1. Compare real file bytes sent on direct vs fallback (Lz4 + bitrot).
         obj.reset_counters();
         let got_direct = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/os502-bkt/direct-96k.bin",
           creds,
@@ -572,8 +567,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         .await;
 
         let got_lz4 = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/os502-bkt/fallback-lz4.txt",
           creds,
@@ -585,8 +579,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         assert_eq!(got_lz4.body, small_lz4);
 
         let got_bitrot = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/os502-bkt/fallback-bitrot.bin",
           creds,
@@ -672,8 +665,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         drop(disk_reopen);
 
         let full_24m = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/os502-bkt/direct-24m.bin",
           creds,
@@ -695,8 +687,7 @@ fn os5_02_loopback_sendfile_bytes_cancel_release_and_reopen_across_rounds() {
         .await;
 
         let missing = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/os502-bkt/missing.bin",
           creds,

@@ -2,14 +2,17 @@
 
 use std::net::SocketAddr;
 
+use dns_wire::Message;
 use hio_trait::{Clock, TcpDriver, UdpDriver};
 
-use super::{FastLookup, Lookup, Resolver, needs_stream, one_addr, reply_to_lookup};
+use super::{
+  FastLookup, Lookup, ReplyOutcome, Resolver, is_truncated, one_addr, reply_outcome_from_msg,
+};
 use crate::{
   AddrList,
   cache::{Leg, QueryKey},
-  codec::{AddrQType, decode_reply},
-  error::Result,
+  codec::{AddrQType, validate_msg_question},
+  error::{DnsError, Result},
   tcp_frame,
 };
 
@@ -42,7 +45,7 @@ impl<D: UdpDriver + TcpDriver, C: Clock + 'static> Resolver<D, C> {
       FastLookup::Miss(key) => key,
     };
     match self.lookup_udp_key(key.clone()).await {
-      Err(err) if needs_stream(&err) => self.lookup_tcp_key(key).await,
+      Err(err) if is_truncated(&err) => self.lookup_tcp_key(key).await,
       other => other,
     }
   }
@@ -58,33 +61,43 @@ impl<D: UdpDriver + TcpDriver, C: Clock + 'static> Resolver<D, C> {
       .await
   }
 
-  /// Tries every name server over a length-prefixed TCP stream.
+  /// Tries every name server over a length-prefixed TCP stream, following CNAME referrals.
   async fn query_tcp(&self, key: &QueryKey) -> Result<Lookup> {
+    let qtype = key.qtype();
     self
-      .retry_nameserver(|nameserver| self.query_tcp_once(key, nameserver))
+      .resolve_hops(key.host(), qtype, |host| async move {
+        self
+          .retry_nameserver_until(
+            |_| false,
+            |nameserver| self.query_tcp_once(&host, qtype, nameserver),
+          )
+          .await
+      })
       .await
   }
 
   /// Opens one stream, sends the framed question and reads the framed reply.
-  async fn query_tcp_once(&self, key: &QueryKey, nameserver: SocketAddr) -> Result<Lookup> {
+  async fn query_tcp_once(
+    &self,
+    host: &str,
+    qtype: AddrQType,
+    nameserver: SocketAddr,
+  ) -> Result<ReplyOutcome> {
     let id = self.next_id();
-    let (msg, msg_len) = tcp_frame::exchange(
+    let (raw, msg_len) = tcp_frame::exchange(
       self.inner.core.clone(),
       tcp_frame::TcpQuery {
         server: nameserver,
         timeout_dur: self.inner.cfg.timeout,
         id,
-        host: key.host(),
-        qtype_code: key.qtype().code(),
+        host,
+        qtype_code: qtype.code(),
         dnssec: false,
       },
     )
     .await?;
-    reply_to_lookup(decode_reply(
-      &msg.as_slice()[..msg_len],
-      id,
-      key.host(),
-      key.qtype(),
-    )?)
+    let msg = Message::decode(&raw.as_slice()[..msg_len]).map_err(|_| DnsError::MalformedPkt)?;
+    validate_msg_question(&msg, id, host, qtype.code())?;
+    reply_outcome_from_msg(&msg, qtype)
   }
 }

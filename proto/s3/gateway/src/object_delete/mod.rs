@@ -20,9 +20,9 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
-    FenceSet, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob,
-    S3Store, VersionListEntry, bucket_lifecycle_lock_key, eval_auth_decision, extra_meta_key,
-    format_version_id, format_version_id_for, version_list_key, version_meta_key,
+    FenceSet, GatewayTxnSink, ObjStatDelta, ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta,
+    OrphanBlob, S3Store, VersionListEntry, bucket_lifecycle_lock_key, eval_auth_decision,
+    extra_meta_key, format_version_id, format_version_id_for, version_list_key, version_meta_key,
   },
   object::{build_event_payload, validate_object_key},
   object_version::{enforce_delete_lock, next_version_coords},
@@ -499,11 +499,13 @@ impl<
     let res = self
       .authorize_object_actions(
         session,
-        bucket,
-        key,
-        action,
-        bypass_governance.then_some("s3:BypassGovernanceRetention"),
-        CapMask::from_raw(CAP_S3_DELETE),
+        ObjectActionsReq {
+          bucket,
+          key,
+          action,
+          extra_action: bypass_governance.then_some("s3:BypassGovernanceRetention"),
+          cap: CapMask::from_raw(CAP_S3_DELETE),
+        },
       )
       .await?;
     let versioning = self.load_versioning_state(res.resource_id).await?;

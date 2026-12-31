@@ -65,8 +65,7 @@ pub async fn setup_user(
 /// Sends a signed `PUT /{bucket}` request.
 pub async fn put_bucket(addr: SocketAddr, host: &str, bucket: &str, user: &TenantUser) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "PUT",
     &format!("/{bucket}"),
     user.creds(),
@@ -85,8 +84,7 @@ pub async fn put_notify(
   xml: &str,
 ) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "PUT",
     &format!("/{bucket}?notification"),
     user.creds(),
@@ -99,8 +97,7 @@ pub async fn put_notify(
 /// Sends a signed `GET /{bucket}?notification` request.
 pub async fn get_notify(addr: SocketAddr, host: &str, bucket: &str, user: &TenantUser) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "GET",
     &format!("/{bucket}?notification"),
     user.creds(),
@@ -139,8 +136,7 @@ pub async fn put_object(
   body: &[u8],
 ) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "PUT",
     &format!("/{bucket}/{key}"),
     user.creds(),
@@ -159,8 +155,7 @@ pub async fn delete_object(
   user: &TenantUser,
 ) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "DELETE",
     &format!("/{bucket}/{key}"),
     user.creds(),
@@ -178,8 +173,7 @@ pub async fn delete_bucket(
   user: &TenantUser,
 ) -> HttpResp {
   send_signed(
-    addr,
-    host,
+    (addr, host),
     "DELETE",
     &format!("/{bucket}"),
     user.creds(),

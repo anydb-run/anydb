@@ -63,20 +63,19 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ver-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ver-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
-  let v_init = send_signed(addr, &host, "GET", "/ver-bkt?versioning", creds, &[], b"").await;
+  let v_init = send_signed((addr, &host), "GET", "/ver-bkt?versioning", creds, &[], b"").await;
   assert_eq!(v_init.status, 200);
   assert!(!v_init.body_str().contains("Enabled"));
 
   let enable_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ver-bkt?versioning",
       creds,
@@ -88,7 +87,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     200
   );
   assert!(
-    send_signed(addr, &host, "GET", "/ver-bkt?versioning", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/ver-bkt?versioning", creds, &[], b"")
       .await
       .body_str()
       .contains("<Status>Enabled</Status>")
@@ -96,8 +95,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   // Two versions of same key + readable individually by versionId.
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ver-bkt/doc.txt",
     creds,
@@ -109,8 +107,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let v1 = p1.header("x-amz-version-id").expect("v1").to_owned();
 
   let p2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ver-bkt/doc.txt",
     creds,
@@ -124,8 +121,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/ver-bkt/doc.txt?versionId={v1}"),
       creds,
@@ -137,7 +133,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     b"version-one-bytes-0123456789"
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/ver-bkt/doc.txt", creds, &[], b"")
       .await
       .body,
     b"version-two"
@@ -145,18 +141,17 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   // Unversioned DELETE creates a delete marker; current GET returns 404 + x-amz-delete-marker: true;
   // direct GET on delete marker versionId returns 405 MethodNotAllowed.
-  let dm = send_signed(addr, &host, "DELETE", "/ver-bkt/doc.txt", creds, &[], b"").await;
+  let dm = send_signed((addr, &host), "DELETE", "/ver-bkt/doc.txt", creds, &[], b"").await;
   assert_eq!(dm.status, 204);
   assert_eq!(dm.header("x-amz-delete-marker"), Some("true"));
   let dm_id = dm.header("x-amz-version-id").expect("dm_id").to_owned();
 
-  let missing_cur = send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"").await;
+  let missing_cur = send_signed((addr, &host), "GET", "/ver-bkt/doc.txt", creds, &[], b"").await;
   assert_eq!(missing_cur.status, 404);
   assert_eq!(missing_cur.header("x-amz-delete-marker"), Some("true"));
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/ver-bkt/doc.txt?versionId={dm_id}"),
       creds,
@@ -169,7 +164,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   );
 
   // ListObjectVersions shows DeleteMarker + both Versions; BucketNotEmpty still rejects DeleteBucket.
-  let vers = send_signed(addr, &host, "GET", "/ver-bkt?versions", creds, &[], b"").await;
+  let vers = send_signed((addr, &host), "GET", "/ver-bkt?versions", creds, &[], b"").await;
   assert_eq!(vers.status, 200);
   assert!(vers.body_str().contains("<DeleteMarker>"));
   assert!(
@@ -183,7 +178,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
       .contains(&format!("<VersionId>{v2}</VersionId>"))
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/ver-bkt", creds, &[], b"")
       .await
       .status,
     409
@@ -191,8 +186,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   // Copy historical v1 + UploadPartCopy slice from v1 + UploadPartCopy OOB -> 400.
   let cp_v1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ver-bkt/restored-v1.txt",
     creds,
@@ -210,8 +204,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/ver-bkt/restored-v1.txt",
       creds,
@@ -225,8 +218,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   // Deleting the delete marker permanently promotes v2 back to current!
   let del_dm = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/ver-bkt/doc.txt?versionId={dm_id}"),
     creds,
@@ -237,7 +229,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   assert_eq!(del_dm.status, 204);
   assert_eq!(del_dm.header("x-amz-delete-marker"), Some("true"));
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/ver-bkt/doc.txt", creds, &[], b"")
       .await
       .body,
     b"version-two"
@@ -245,8 +237,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
 
   // Multipart UploadPartCopy + ListMultipartUploads pagination + ListParts marker.
   let u1_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ver-bkt/dir/u1.bin?uploads",
     creds,
@@ -256,8 +247,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   .await;
   let u1 = xml_tag(u1_resp.body_str(), "UploadId").expect("u1");
   let u2_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ver-bkt/dir/u2.bin?uploads",
     creds,
@@ -268,8 +258,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let u2 = xml_tag(u2_resp.body_str(), "UploadId").expect("u2");
 
   let lmu1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1",
     creds,
@@ -280,8 +269,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   assert!(lmu1.body_str().contains("<IsTruncated>true</IsTruncated>"));
   assert!(lmu1.body_str().contains("dir/u1.bin"));
   let lmu2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1&key-marker=dir%2Fu1.bin",
     creds,
@@ -292,8 +280,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   assert!(lmu2.body_str().contains("dir/u2.bin"));
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/ver-bkt/dir/u2.bin?uploadId={u2}"),
       creds,
@@ -308,8 +295,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   // OOB copy range -> 400 InvalidArgument.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ver-bkt/dir/u1.bin?partNumber=1&uploadId={u1}"),
       creds,
@@ -324,8 +310,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     400
   );
   let p_copy1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ver-bkt/dir/u1.bin?partNumber=1&uploadId={u1}"),
     creds,
@@ -344,8 +329,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     .expect("et1")
     .replace("&quot;", "\"");
   let p_up2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ver-bkt/dir/u1.bin?partNumber=2&uploadId={u1}"),
     creds,
@@ -356,8 +340,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let et2 = p_up2.header("etag").expect("et2").to_owned();
 
   let lp_page = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/ver-bkt/dir/u1.bin?uploadId={u1}&part-number-marker=1&max-parts=1"),
     creds,
@@ -378,8 +361,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ver-bkt/dir/u1.bin?uploadId={u1}"),
       creds,
@@ -391,14 +373,14 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/dir/u1.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/ver-bkt/dir/u1.bin", creds, &[], b"")
       .await
       .body,
     b"version-one-TAIL"
   );
 
   // Delete all versions cleanly and delete bucket.
-  let vers_all = send_signed(addr, &host, "GET", "/ver-bkt?versions", creds, &[], b"").await;
+  let vers_all = send_signed((addr, &host), "GET", "/ver-bkt?versions", creds, &[], b"").await;
   let mut cursor = vers_all.body_str();
   while let Some(pos) = cursor.find("<Version>") {
     let block = &cursor[pos..];
@@ -406,8 +388,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     let vid = xml_tag(block, "VersionId").expect("vid");
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/ver-bkt/{k}?versionId={vid}"),
         creds,
@@ -421,7 +402,7 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     cursor = &block["<Version>".len()..];
   }
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/ver-bkt", creds, &[], b"")
       .await
       .status,
     204
@@ -604,8 +585,7 @@ async fn delete_across_50ms_stale_cdc_boundary_succeeds_and_enforces_suspension(
   });
   let bucket = "stale-boundary-bkt";
   let mk = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/{bucket}"),
     (&ak, &sk),
@@ -620,10 +600,10 @@ async fn delete_across_50ms_stale_cdc_boundary_succeeds_and_enforces_suspension(
   for delay_ms in [47_u64, 48, 49, 50, 51, 52] {
     let key = format!("obj-{delay_ms}");
     let path = format!("/{bucket}/{key}");
-    let put = send_signed(addr, &host, "PUT", &path, (&ak, &sk), &[], b"v").await;
+    let put = send_signed((addr, &host), "PUT", &path, (&ak, &sk), &[], b"v").await;
     assert_eq!(put.status, 200, "put delay={delay_ms}: {}", put.body_str());
     sleep(Duration::from_millis(delay_ms)).await;
-    let del = send_signed(addr, &host, "DELETE", &path, (&ak, &sk), &[], b"").await;
+    let del = send_signed((addr, &host), "DELETE", &path, (&ak, &sk), &[], b"").await;
     assert_eq!(del.status, 204, "del delay={delay_ms}: {}", del.body_str());
   }
 
@@ -634,8 +614,7 @@ async fn delete_across_50ms_stale_cdc_boundary_succeeds_and_enforces_suspension(
     .expect("suspend tenant");
   sleep(Duration::from_millis(60)).await;
   let blocked = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/{bucket}/obj-50"),
     (&ak, &sk),

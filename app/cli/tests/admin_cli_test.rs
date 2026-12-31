@@ -332,6 +332,34 @@ mod unix_tests {
       Some("127.0.0.1:19000")
     );
 
+    let multi = parse_match(&[
+      "witness",
+      "add-candidate",
+      "--node-id",
+      "2",
+      "--addr",
+      "127.0.0.1:19000",
+      "--addr",
+      "127.0.0.1:19001",
+      "--addr-li",
+      "127.0.0.1:19002",
+    ]);
+    let multi_leaf = leaf(&multi);
+    assert_eq!(
+      multi_leaf
+        .get_many::<String>("addr")
+        .expect("addrs")
+        .count(),
+      2
+    );
+    assert_eq!(
+      multi_leaf
+        .get_many::<String>("addr-li")
+        .expect("addr-li")
+        .count(),
+      1
+    );
+
     let parsed = parse_match(&[
       "witness",
       "begin-reconfig",
@@ -636,7 +664,7 @@ mod unix_tests {
   async fn witness_status_renders_live_state() -> io::Result<()> {
     let dir = temp_dir("witness");
     let token_file = write_token(&dir, "token", TOKEN);
-    let reply = r#"{"self_id":1,"local_addr":"127.0.0.1:19000","member_li":[1,2],"comm_peer_li":[1,2,3],"fenced":false,"committed_slot":42,"term":1,"member_epoch":0}"#;
+    let reply = r#"{"self_id":1,"local_addr":"127.0.0.1:19000","local_addr_li":["127.0.0.1:19000","127.0.0.1:19001"],"member_li":[1,2],"comm_peer_li":[1,2,3],"fenced":false,"committed_slot":42,"term":5,"member_epoch":3}"#;
     let outcome = run_with_mock(
       |port| base_args(port, &["witness", "status"], &token_file),
       200,
@@ -645,12 +673,18 @@ mod unix_tests {
     .await?;
     outcome.result.expect("witness status succeeds");
     assert!(
-      outcome.output.contains("127.0.0.1:19000"),
+      outcome.output.contains("127.0.0.1:19000,127.0.0.1:19001"),
       "{}",
       outcome.output
     );
     assert!(outcome.output.contains("1,2,3"), "{}", outcome.output);
     assert!(outcome.output.contains("42"), "{}", outcome.output);
+    assert!(outcome.output.contains("term"), "{}", outcome.output);
+    assert!(
+      outcome.output.contains("member_epoch"),
+      "{}",
+      outcome.output
+    );
     assert!(!outcome.output.contains(TOKEN));
     let request = outcome.request.expect("captured witness request");
     assert_eq!(request.method, "GET");

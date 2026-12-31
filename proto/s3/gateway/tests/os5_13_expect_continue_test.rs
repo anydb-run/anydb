@@ -49,8 +49,7 @@ fn build_expect_head(
   method: &str,
   target: &str,
   creds: (&str, &[u8]),
-  content_len: u64,
-  payload_sha256: &str,
+  (content_len, payload_sha256): (u64, &str),
   extra: &[(&str, &str)],
 ) -> Vec<u8> {
   let (path, raw_query) = match target.split_once('?') {
@@ -246,8 +245,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
 
     let (addr, host, stop, srv) = start_gateway(kv.clone(), None).await;
     let mk_bkt = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/bkt13",
       (&owner_ak, &owner_sk),
@@ -259,8 +257,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
 
     // Seed an existing object to test If-None-Match: * precondition conflict (412).
     let put_seed = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/bkt13/existing.bin",
       (&owner_ak, &owner_sk),
@@ -276,8 +273,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/bkt13/big.bin",
       (&owner_ak, b"wrong-secret-key"),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[],
     );
     send_expect_head_and_assert_rejected(
@@ -295,8 +291,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/no-such-bkt/big.bin",
       (&owner_ak, &owner_sk),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[],
     );
     send_expect_head_and_assert_rejected(
@@ -314,8 +309,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/bkt13/big.bin",
       (&reader_ak, b"reader-secret"),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[],
     );
     send_expect_head_and_assert_rejected(addr, &no_perm_head, 403, "AccessDenied", "no write perm")
@@ -327,8 +321,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/bkt13/existing.bin",
       (&owner_ak, &owner_sk),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[("If-None-Match", "*")],
     );
     send_expect_head_and_assert_rejected(
@@ -344,8 +337,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
     let quota_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
       <QuotaConfiguration><MaxLogicalBytes>1024</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
     let put_quota = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/bkt13?quota",
       (&owner_ak, &owner_sk),
@@ -359,8 +351,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/bkt13/big.bin",
       (&owner_ak, &owner_sk),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[],
     );
     send_expect_head_and_assert_rejected(
@@ -382,8 +373,7 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "PUT",
       "/bkt13/big.bin",
       (&owner_ak, &owner_sk),
-      BIG_CONTENT_LEN,
-      UNSIGNED_PAYLOAD,
+      (BIG_CONTENT_LEN, UNSIGNED_PAYLOAD),
       &[],
     );
     let mut stream = ok_or_fail(
@@ -413,12 +403,11 @@ fn os5_13_expect_100_put_and_upload_part_keepalive_reuse() {
       setup_tenant_owner(&plane, "os513-ok", "os513-ok", b"secret-ok-13").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
-    let mk_bkt = send_signed(addr, &host, "PUT", "/okbkt", (&ak, &sk), &[], b"").await;
+    let mk_bkt = send_signed((addr, &host), "PUT", "/okbkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk_bkt.status, 200);
 
     let init_mp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/okbkt/mp.bin?uploads",
       (&ak, &sk),
@@ -452,8 +441,7 @@ fn os5_13_expect_100_put_and_upload_part_keepalive_reuse() {
       "PUT",
       "/okbkt/stream-put.bin",
       (&ak, &sk),
-      put_payload.len() as u64,
-      &put_sha,
+      (put_payload.len() as u64, &put_sha),
       &[],
     );
     write_all(&mut stream, &put_head).await;
@@ -471,8 +459,7 @@ fn os5_13_expect_100_put_and_upload_part_keepalive_reuse() {
       "PUT",
       &part_target,
       (&ak, &sk),
-      part_payload.len() as u64,
-      UNSIGNED_PAYLOAD,
+      (part_payload.len() as u64, UNSIGNED_PAYLOAD),
       &[],
     );
     write_all(&mut stream, &part_head).await;
@@ -521,7 +508,7 @@ fn os5_13_expect_100_zero_byte_put_skips_continue_and_closes() {
       setup_tenant_owner(&plane, "os513-z", "os513-z", b"secret-zero-13").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
-    let mk_bkt = send_signed(addr, &host, "PUT", "/zbkt", (&ak, &sk), &[], b"").await;
+    let mk_bkt = send_signed((addr, &host), "PUT", "/zbkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk_bkt.status, 200);
 
     let empty_sha = sha256_hex(b"");
@@ -530,8 +517,7 @@ fn os5_13_expect_100_zero_byte_put_skips_continue_and_closes() {
       "PUT",
       "/zbkt/empty.bin",
       (&ak, &sk),
-      0,
-      &empty_sha,
+      (0, &empty_sha),
       &[],
     );
     let mut stream = ok_or_fail(
@@ -599,7 +585,7 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
   let bucket = "/late-body";
   let path = "/late-body/obj";
   assert_eq!(
-    send_signed(addr, &host, "PUT", bucket, creds, &[], b"")
+    send_signed((addr, &host), "PUT", bucket, creds, &[], b"")
       .await
       .status,
     200
@@ -607,7 +593,7 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
   let wide = b"<QuotaConfiguration><MaxLogicalBytes>100000</MaxLogicalBytes><MaxObjectCount>2</MaxObjectCount></QuotaConfiguration>";
   if matches!(change, BucketChange::Tighten | BucketChange::Restore) {
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/late-body?quota", creds, &[], wide)
+      send_signed((addr, &host), "PUT", "/late-body?quota", creds, &[], wide)
         .await
         .status,
       200
@@ -628,8 +614,7 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
     "PUT",
     path,
     creds,
-    body.len() as u64,
-    &sha256_hex(&body),
+    (body.len() as u64, &sha256_hex(&body)),
     &[],
   );
   write_all(&mut stream, &head).await;
@@ -639,13 +624,13 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
   );
   if matches!(change, BucketChange::Recreate) {
     assert_eq!(
-      send_signed(addr, &host, "DELETE", bucket, creds, &[], b"")
+      send_signed((addr, &host), "DELETE", bucket, creds, &[], b"")
         .await
         .status,
       204
     );
     assert_eq!(
-      send_signed(addr, &host, "PUT", bucket, creds, &[], b"")
+      send_signed((addr, &host), "PUT", bucket, creds, &[], b"")
         .await
         .status,
       200
@@ -658,7 +643,7 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
       ("/late-body?quota", wide.as_slice()),
     ] {
       assert_eq!(
-        send_signed(addr, &host, "PUT", target, creds, &[], payload)
+        send_signed((addr, &host), "PUT", target, creds, &[], payload)
           .await
           .status,
         200
@@ -667,7 +652,7 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
   } else {
     let limit = b"<QuotaConfiguration><MaxLogicalBytes>10</MaxLogicalBytes><MaxObjectCount>1</MaxObjectCount></QuotaConfiguration>";
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/late-body?quota", creds, &[], limit)
+      send_signed((addr, &host), "PUT", "/late-body?quota", creds, &[], limit)
         .await
         .status,
       200
@@ -696,14 +681,14 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
         .expect("old row")
         .is_none()
     );
-    let get = send_signed(addr, &host, "GET", path, creds, &[], b"").await;
+    let get = send_signed((addr, &host), "GET", path, creds, &[], b"").await;
     assert_s3_err(&get, 404, "NoSuchKey", "unpublished object");
     get.status
   };
   let get_status = assert_unpublished().await;
   if matches!(change, BucketChange::Restore) {
     // A fresh reservation sees 40,000 bytes in use and only 60,000 available.
-    let retry = send_signed(addr, &host, "PUT", path, creds, &[], &body).await;
+    let retry = send_signed((addr, &host), "PUT", path, creds, &[], &body).await;
     assert_s3_err(&retry, 507, "QuotaExceeded", "retry under restored quota");
     assert_unpublished().await;
   }

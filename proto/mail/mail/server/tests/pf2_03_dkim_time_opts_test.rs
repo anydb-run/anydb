@@ -409,7 +409,7 @@ fn pf2_03_with_dkim_opts_reject_body_truncation_enforced() -> TestResult {
       ],
     };
 
-    // Default `reject_body_truncation = false` permits valid `l=` prefix.
+    // Default `DnsAuthVerifier::new` enables `reject_body_truncation = true` to reject `l=10 < body.len()`.
     let default_verifier = DnsAuthVerifier::new(dns.clone());
     let rep_default = default_verifier
       .verify_report_at(
@@ -422,14 +422,14 @@ fn pf2_03_with_dkim_opts_reject_body_truncation_enforced() -> TestResult {
         BASE_SEC,
       )
       .await;
-    assert_ne!(rep_default.mask & AUTH_MASK_DKIM_PASS, 0);
+    assert_dkim_fail_reason(&rep_default, TRUNC_REASON)?;
 
-    // `with_dkim_opts` with `reject_body_truncation = true` rejects `l=10 < body.len()`.
-    let strict_verifier = DnsAuthVerifier::new(dns).with_dkim_opts(DkimVerifyOpts {
-      reject_body_truncation: true,
+    // Explicit `with_dkim_opts` with `reject_body_truncation = false` permits valid `l=` prefix.
+    let permissive_verifier = DnsAuthVerifier::new(dns.clone()).with_dkim_opts(DkimVerifyOpts {
+      reject_body_truncation: false,
       ..DkimVerifyOpts::default()
     });
-    let rep_strict = strict_verifier
+    let rep_permissive = permissive_verifier
       .verify_report_at(
         &InboundAuthInput {
           peer: peer_v6(),
@@ -440,12 +440,12 @@ fn pf2_03_with_dkim_opts_reject_body_truncation_enforced() -> TestResult {
         BASE_SEC,
       )
       .await;
-    assert_dkim_fail_reason(&rep_strict, TRUNC_REASON)?;
+    assert_ne!(rep_permissive.mask & AUTH_MASK_DKIM_PASS, 0);
 
     // End-to-end inbound delivery enforces `reject_body_truncation = true` while passing full-body signatures.
     let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), NoopEmitter)?
       .with_bucket_resource_id(1)
-      .with_verifier(strict_verifier);
+      .with_verifier(DnsAuthVerifier::new(dns));
     let route = accept_route(&server, "alice@example.com", BASE_MS).await?;
     let ids = (h.tenant_id, h.alice_id);
 

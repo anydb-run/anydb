@@ -16,10 +16,14 @@ use zerocopy::{
 };
 
 use super::{DatasetIdentity, DiskCacheErr, DiskCacheResult, map_io, round_up};
-use crate::format::{
-  BATCH_HDR_LEN, BATCH_TAIL_LEN, EntryHdr, EntryVerify, REGION_HDR_LEN, crc32,
-  decode_region_sector, encode_region_sector, encode_single_entry_parts, seal_batch_parts,
-  seal_entry_hdrs, verify_entry_frame,
+use crate::{
+  CacheBytes,
+  format::{
+    BATCH_HDR_LEN, BATCH_TAIL_LEN, EntryHdr, EntryVerify, REGION_HDR_LEN, crc32,
+    decode_region_sector, encode_region_sector, encode_single_entry_parts, seal_batch_parts,
+    seal_entry_hdrs, verify_entry_frame,
+  },
+  key::BLOCK_KEY_LEN,
 };
 
 const REGION_ID_MAGIC: [u8; 4] = *b"ACID";
@@ -160,6 +164,7 @@ pub(super) async fn open_region_file<D: FsExtDriver>(
   opt.open(path).await.map_err(map_io)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct InitRegionReq<'a> {
   pub(super) root: &'a Path,
   pub(super) region_id: u32,
@@ -170,28 +175,7 @@ pub(super) struct InitRegionReq<'a> {
   pub(super) dataset_id: Option<&'a DatasetIdentity>,
 }
 
-pub(super) async fn init_region<D: FsExtDriver>(
-  driver: &Rc<D>,
-  req: InitRegionReq<'_>,
-) -> DiskCacheResult<File<D>> {
-  let path = region_path(req.root, req.region_id as usize);
-  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
-  match init_region_via_tmp(driver, &tmp_path, &path, req).await {
-    Ok(file) => Ok(file),
-    Err(err) => {
-      unlink_if_exists(driver, &tmp_path).await?;
-      Err(err)
-    }
-  }
-}
-
-async fn populate_tmp_region<D: FsExtDriver>(
-  driver: &Rc<D>,
-  tmp_path: &Path,
-  path: &Path,
-  file: &File<D>,
-  req: InitRegionReq<'_>,
-) -> DiskCacheResult<()> {
+fn build_region_sector(req: InitRegionReq<'_>) -> DiskCacheResult<AlignedBuf> {
   let mut aligned = AlignedBuf::with_zeroed(req.align);
   if !encode_region_sector(
     req.region_id,
@@ -207,6 +191,94 @@ async fn populate_tmp_region<D: FsExtDriver>(
   {
     return Err(DiskCacheErr::InvalidCfg);
   }
+  Ok(aligned)
+}
+
+pub(super) async fn reclaim_region_in_place<D: FsExtDriver>(
+  file: &File<D>,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<()> {
+  let aligned = build_region_sector(req)?;
+  let payload_len = req
+    .region_byte
+    .checked_sub(req.align as u64)
+    .ok_or(DiskCacheErr::InvalidCfg)?;
+  if payload_len > 0 {
+    // Barrier 1: durably clear prior payload before advancing sector 0's epoch so a
+    // crash never exposes old-epoch frames behind a newer superblock.
+    match file.discard_range(req.align as u64, payload_len).await {
+      Ok(()) => {}
+      Err(err) if err.kind() == ErrorKind::Unsupported => {
+        file.set_len(req.align as u64).await.map_err(map_io)?;
+        file.set_len(req.region_byte).await.map_err(map_io)?;
+      }
+      Err(err) => return Err(map_io(err)),
+    }
+    file.sync_data().await.map_err(map_io)?;
+  }
+  // Barrier 2: write new sector-0 header and flush it durably.
+  let view = Slice::new(aligned, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
+  let (res, _) = file.write_all_at(view, 0).await;
+  res.map_err(map_io)?;
+  file.sync_data().await.map_err(map_io)
+}
+
+pub(super) async fn init_region_fresh<D: FsExtDriver>(
+  driver: &Rc<D>,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<File<D>> {
+  let path = region_path(req.root, req.region_id as usize);
+  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
+  match init_region_via_tmp(driver, &tmp_path, &path, req).await {
+    Ok(file) => Ok(file),
+    Err(err) => {
+      unlink_if_exists(driver, &tmp_path).await?;
+      Err(err)
+    }
+  }
+}
+
+pub(super) async fn init_region<D: FsExtDriver>(
+  driver: &Rc<D>,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<File<D>> {
+  let path = region_path(req.root, req.region_id as usize);
+  match open_region_file(driver, &path, false, req.direct).await {
+    Ok(file) => {
+      let stat = match file.stat().await {
+        Ok(stat) => stat,
+        Err(io_err) => {
+          let _ = file.close().await;
+          return Err(map_io(io_err));
+        }
+      };
+      if stat.size == req.region_byte {
+        match reclaim_region_in_place(&file, req).await {
+          Ok(()) => return Ok(file),
+          Err(err) => {
+            let _ = file.close().await;
+            return Err(err);
+          }
+        }
+      }
+      let _ = file.close().await;
+      init_region_fresh(driver, req).await
+    }
+    Err(DiskCacheErr::Io(err)) if err.kind() == ErrorKind::NotFound => {
+      init_region_fresh(driver, req).await
+    }
+    Err(err) => Err(err),
+  }
+}
+
+async fn populate_tmp_region<D: FsExtDriver>(
+  driver: &Rc<D>,
+  tmp_path: &Path,
+  path: &Path,
+  file: &File<D>,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<()> {
+  let aligned = build_region_sector(req)?;
   let view = Slice::new(aligned, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   let (res, _) = file.write_all_at(view, 0).await;
   res.map_err(map_io)?;
@@ -437,34 +509,42 @@ pub(super) fn prepare_batch_write_buf<D: FsExtDriver>(
   })
 }
 
+pub(super) struct DirectBatchData<'a> {
+  pub(super) keys: &'a [[u8; BLOCK_KEY_LEN]],
+  pub(super) collected: &'a [(usize, CacheBytes)],
+  pub(super) hdr_li: &'a [EntryHdr],
+  pub(super) payload_len: usize,
+}
+
 pub(super) fn prepare_direct_entries_write_buf<D: FsExtDriver>(
   pool: Option<&FixedBufPool<D>>,
-  entries: &[(&[u8], &[u8], EntryHdr)],
+  data: DirectBatchData<'_>,
   req: BatchWriteReq,
-  payload_len: usize,
 ) -> DiskCacheResult<PreparedBatch<D>> {
   let sealed_len = BATCH_HDR_LEN
-    .checked_add(payload_len)
+    .checked_add(data.payload_len)
     .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
     .ok_or(DiskCacheErr::EntryTooLarge)?;
-  if sealed_len > req.write_len || req.entry_cnt as usize != entries.len() {
+  if sealed_len > req.write_len
+    || req.entry_cnt as usize != data.collected.len()
+    || data.hdr_li.len() != data.collected.len()
+  {
     return Err(DiskCacheErr::EntryTooLarge);
   }
-  let hdr_li: Vec<EntryHdr> = entries.iter().map(|&(_, _, hdr)| hdr).collect();
   let (batch_hdr, batch_tail, batch_crc) = seal_entry_hdrs(
     req.region_id,
     req.epoch,
     req.prev_batch_crc,
-    &hdr_li,
-    payload_len,
+    data.hdr_li,
+    data.payload_len,
   )
   .ok_or(DiskCacheErr::EntryTooLarge)?;
   prepare_with_fill(pool, req.write_len, batch_crc, |cursor| {
     cursor.put(batch_hdr.as_bytes())?;
-    for &(key, val, hdr) in entries {
+    for (&(key_idx, ref val), &hdr) in data.collected.iter().zip(data.hdr_li.iter()) {
       cursor.put(hdr.as_bytes())?;
-      cursor.put(key)?;
-      cursor.put(val)?;
+      cursor.put(&data.keys[key_idx])?;
+      cursor.put(val.as_slice())?;
     }
     cursor.put(batch_tail.as_bytes())?;
     Ok(())

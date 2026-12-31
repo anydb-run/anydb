@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, TableMeta};
 #[cfg(feature = "expr-index")]
-use anydb_index::compile_expr;
+use anydb_index::compile_expr_slice;
 use anydb_index::{Handle, IndexSpec, index_range};
 use anydb_spi_rel::IndexState;
 use anydb_tuple::{RowKeyAad, RowSchema};
@@ -176,10 +176,9 @@ impl TableStore {
 
   /// Exact row key of one handle.
   pub fn row_key(&self, handle: &Handle) -> Vec<u8> {
-    let encoded = handle.encode_handle();
-    let mut key = Vec::with_capacity(self.cached_row_prefix.len() + encoded.len());
+    let mut key = Vec::with_capacity(self.cached_row_prefix.len() + handle.encoded_len());
     key.extend_from_slice(&self.cached_row_prefix);
-    key.extend_from_slice(&encoded);
+    handle.write_handle(&mut key);
     key
   }
 
@@ -378,12 +377,12 @@ fn compile_index_spec(
     let pred = index
       .pred_raw
       .as_deref()
-      .map(|raw| compile_expr(raw, live_col_id_li.to_vec()))
+      .map(|raw| compile_expr_slice(raw, live_col_id_li))
       .transpose()?;
     let expr = index
       .expr_raw
       .as_deref()
-      .map(|raw| compile_expr(raw, live_col_id_li.to_vec()))
+      .map(|raw| compile_expr_slice(raw, live_col_id_li))
       .transpose()?;
     if index.key_col_li.is_empty() && expr.is_none() {
       return Ok(None);

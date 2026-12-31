@@ -133,24 +133,7 @@ where
   /// Appends one dot-unstuffed chunk and spills asynchronously via `ObjStore` once above 256 KiB (`RV38_01`).
   pub async fn append_chunk_async(&self, tx: &mut DeliverTx, chunk: &[u8]) -> Result<()> {
     self.drain_orphan_spool().await;
-    let next_total = tx
-      .total_len
-      .checked_add(chunk.len())
-      .ok_or(Error::TooLarge)?;
-    if next_total > self.cfg.max_msg_byte {
-      return Err(Error::TooLarge);
-    }
-    if let Some(parser) = tx.parser.as_mut() {
-      parser
-        .feed(chunk)
-        .map_err(|_| Error::Config("malformed mime payload"))?;
-    }
-    let mem_res = tx
-      .mem_res
-      .get_or_insert_with(|| MemReservation::empty(&self.mem_budget));
-    mem_res.grow(chunk.len(), self.cfg.mem_budget_byte)?;
-    tx.buf.extend_from_slice(chunk);
-    tx.total_len = next_total;
+    self.append_chunk(tx, chunk)?;
 
     if tx.total_len > INLINE_SPOOL_CAP_BYTE && !tx.buf.is_empty() {
       if tx.spool.is_none() {
@@ -161,7 +144,9 @@ where
           let flush_len = tx.buf.len().min(INLINE_SPOOL_CAP_BYTE);
           let chunk_bytes: Vec<u8> = tx.buf.drain(..flush_len).collect();
           spool.put_chunk(self.plane.obj(), &chunk_bytes).await?;
-          mem_res.release_bytes(flush_len);
+          if let Some(mem_res) = tx.mem_res.as_mut() {
+            mem_res.release_bytes(flush_len);
+          }
         }
       }
     }
@@ -448,14 +433,32 @@ where
     }
 
     let mut recipients = Vec::new();
-    if unique_routes.iter().any(|(_, r)| {
-      matches!(
-        r.action,
-        RouteAction::Mailbox { .. } | RouteAction::Worker { .. }
-      )
-    }) {
+    if is_quarantined
+      || unique_routes.iter().any(|(_, r)| {
+        matches!(
+          r.action,
+          RouteAction::Mailbox { .. } | RouteAction::Worker { .. }
+        )
+      })
+    {
       recipients = unique_routes.iter().map(|(r, _)| r.clone()).collect();
     }
+    let mbox_req = MailboxStoreReq {
+      sender: ctx.sender,
+      delivered_to: "",
+      recipients: &recipients,
+      rfc_message_id,
+      subject,
+      snippet,
+      auth_report: &auth_report,
+      auth_raw: &auth_raw,
+      parsed,
+      attachments: &attachments,
+      is_quarantined,
+      raw_len: raw.len() as u64,
+      hop_depth: ctx.hop_depth,
+      now_ms: ctx.now_ms,
+    };
     let mut seen_mailboxes: IHashSet<(u64, u64)> = IHashSet::new();
     let mut last_id = 0_u64;
     for (recipient, route) in unique_routes {
@@ -470,29 +473,19 @@ where
             continue;
           }
           last_id = self
-            .store_mailbox_inbound(
-              route,
-              *account_id,
-              &MailboxStoreReq {
-                sender: ctx.sender,
-                delivered_to: &route.recipient,
-                recipients: &recipients,
-                rfc_message_id,
-                subject,
-                snippet,
-                auth_report: &auth_report,
-                auth_raw: &auth_raw,
-                parsed,
-                attachments: &attachments,
-                is_quarantined,
-                raw_len: raw.len() as u64,
-                hop_depth: ctx.hop_depth,
-                now_ms: ctx.now_ms,
-              },
-            )
+            .store_mailbox_inbound(route, *account_id, &mbox_req)
             .await?;
         }
         RouteAction::Forward { target, rule_id } => {
+          if is_quarantined {
+            let msg_id = self
+              .quarantine_local_or_reject(route, &mbox_req, &mut seen_mailboxes)
+              .await?;
+            if msg_id > 0 {
+              last_id = msg_id;
+            }
+            continue;
+          }
           let bucket_resource_id = self.require_bucket_resource_id()?;
           let next_hop = self.check_forward_loop(&ForwardLoopCheckReq {
             tenant_id: route.tenant_id,
@@ -620,10 +613,7 @@ where
     self
       .verify_submit_sender_addr(ctx.principal, ctx.sender)
       .await?;
-    let from_addrs = extract_from_header_addresses(raw);
-    if from_addrs.is_empty() {
-      return Err(Error::PermissionDenied);
-    }
+    let from_addrs = extract_from_header_addresses(raw)?;
     for addr in &from_addrs {
       self.verify_submit_sender_addr(ctx.principal, addr).await?;
     }

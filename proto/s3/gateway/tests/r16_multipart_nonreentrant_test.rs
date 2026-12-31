@@ -145,7 +145,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
 
   let (addr, host, stop, srv) = start_gateway(kv, obj);
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -153,8 +153,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
 
   // Case A: compat/s3/multipart.js shape (5 MiB part 1 + 14 B part 2) via non-reentrant ObjStore.
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-bkt/small.bin?uploads",
     creds,
@@ -168,8 +167,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   let part1 = vec![b'A'; 5 * 1024 * 1024];
   let part2 = b"tail-part-data".to_vec();
   let r1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/small.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -181,8 +179,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   let etag1 = r1.header("etag").expect("etag1").to_owned();
 
   let r2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/small.bin?partNumber=2&uploadId={uid}"),
     creds,
@@ -197,8 +194,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part></CompleteMultipartUpload>"
   );
   let done = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-bkt/small.bin?uploadId={uid}"),
     creds,
@@ -215,7 +211,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   assert!(done_etag_unescaped.ends_with("-2\"") || done_etag_unescaped.ends_with("-2"));
 
   let expected_len = part1.len() + part2.len();
-  let head = send_signed(addr, &host, "HEAD", "/mp-bkt/small.bin", creds, &[], b"").await;
+  let head = send_signed((addr, &host), "HEAD", "/mp-bkt/small.bin", creds, &[], b"").await;
   assert_eq!(head.status, 200);
   assert_eq!(
     head.header("content-length"),
@@ -223,8 +219,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   );
 
   let range_req = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/mp-bkt/small.bin",
     creds,
@@ -240,8 +235,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
 
   // Case B: >8 MiB multipart (5 MiB + 4 MiB = 9 MiB) exercises StagedChunkStream temp-file spill.
   let init_big = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-bkt/big.bin?uploads",
     creds,
@@ -255,8 +249,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   let big_p1 = vec![0x3C_u8; 5 * 1024 * 1024];
   let big_p2 = vec![0x5A_u8; 4 * 1024 * 1024];
   let br1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/big.bin?partNumber=1&uploadId={uid_big}"),
     creds,
@@ -268,8 +261,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   let be1 = br1.header("etag").expect("be1").to_owned();
 
   let br2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/big.bin?partNumber=2&uploadId={uid_big}"),
     creds,
@@ -284,8 +276,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{be1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{be2}</ETag></Part></CompleteMultipartUpload>"
   );
   let big_done = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-bkt/big.bin?uploadId={uid_big}"),
     creds,
@@ -295,7 +286,7 @@ async fn r16_complete_multipart_5mib_plus_14b_non_reentrant_and_spill() {
   .await;
   assert_eq!(big_done.status, 200);
 
-  let got_big = send_signed(addr, &host, "GET", "/mp-bkt/big.bin", creds, &[], b"").await;
+  let got_big = send_signed((addr, &host), "GET", "/mp-bkt/big.bin", creds, &[], b"").await;
   assert_eq!(got_big.status, 200);
   assert_eq!(got_big.body.len(), big_p1.len() + big_p2.len());
   assert!(got_big.body[..big_p1.len()].iter().all(|&b| b == 0x3C));

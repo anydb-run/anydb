@@ -27,8 +27,8 @@ use crate::{
   meta::S3Store,
   object::{check_write_preconditions, validate_object_key},
   object_version::{
-    AttrSource, ExtractedHeaders, PutWriteSpec, apply_put_write_headers, extract_object_attrs,
-    push_user_meta,
+    AttrSource, ExtractedHeaders, ObjectAttrCfg, PutWriteSpec, apply_put_write_headers,
+    extract_object_attrs, push_user_meta,
   },
   post_policy::{MAX_POST_POLICY_BYTES, evaluate_post_policy, parse_post_policy},
   sigv4::map_sigv4_err,
@@ -243,12 +243,14 @@ fn extract_post_headers(
   }
   extract_object_attrs(
     &PostAttrSource(fields),
-    file_content_type,
-    false,
-    None,
-    lock_cfg,
-    enc_cfg,
-    now,
+    ObjectAttrCfg {
+      content_type_fallback: file_content_type,
+      filter_aws_chunked: false,
+      sse_c: None,
+      lock_cfg,
+      enc_cfg,
+      now,
+    },
   )
 }
 

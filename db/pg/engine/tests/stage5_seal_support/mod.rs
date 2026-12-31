@@ -330,6 +330,18 @@ async fn session_exec(
           tag = batch.cmd_tag.into_owned();
         }
       }
+      ExecOutput::FlatRowSet(flat) => {
+        let batch = flat.to_row_batch();
+        row_li.extend(
+          batch
+            .row_li
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect()),
+        );
+        if !batch.cmd_tag.is_empty() {
+          tag = batch.cmd_tag.into_owned();
+        }
+      }
       ExecOutput::Command { cmd_tag } => tag = cmd_tag.into_owned(),
       ExecOutput::CopyIn { .. } | ExecOutput::CopyOut(_) => {}
     }

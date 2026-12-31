@@ -190,6 +190,31 @@ Hello world payload.\r\n";
       }
       other => panic!("unexpected outcome: {other:?}"),
     }
+
+    // Invalid local DMARC record stops immediately without falling back to parent domain.
+    let mut invalid_eval = DmarcEval::new("sub.example.com", &[], None);
+    let mut invalid_queries = Vec::new();
+    let invalid_out = loop {
+      match invalid_eval.step() {
+        DmarcStep::NeedDns { name } => {
+          invalid_queries.push(name.clone());
+          let ans = match name.as_str() {
+            "_dmarc.sub.example.com" => {
+              DmarcDnsAnswer::Txt(vec!["v=DMARC1; p=invalid_action".to_owned()])
+            }
+            "_dmarc.example.com" => DmarcDnsAnswer::Txt(vec!["v=DMARC1; p=reject".to_owned()]),
+            _ => DmarcDnsAnswer::NotFound,
+          };
+          invalid_eval.feed_dns(ans);
+        }
+        DmarcStep::Done(out) => break out,
+      }
+    };
+    assert_eq!(invalid_queries, vec!["_dmarc.sub.example.com"]);
+    assert_eq!(
+      invalid_out,
+      DmarcEvalOutcome::InvalidRecord(Error::DmarcInvalidValue)
+    );
   }
 
   #[test]
@@ -237,7 +262,21 @@ Hello world payload.\r\n";
       }
     });
     assert_eq!(checks.len(), 2);
-    assert!(checks.iter().all(|c| c.result.is_ok()));
+    assert!(checks.iter().all(|c| c.result.is_ok() && !c.testing));
+
+    // Public key TXT record with `t=y` surfaces `testing == true` on DkimSigCheck.
+    let testing_checks = verify_dkim_all(&dual_msg, &opts, |dom, sel| {
+      assert_eq!(dom, "example.com");
+      match sel {
+        "rsa1" => Ok(format!("{rsa_txt}; t=y")),
+        "ed1" => Ok(ed_txt.clone()),
+        _ => Err(Error::InvalidPublicKey),
+      }
+    });
+    assert_eq!(testing_checks.len(), 2);
+    assert!(testing_checks.iter().all(|c| c.result.is_ok()));
+    assert!(!testing_checks[0].testing);
+    assert!(testing_checks[1].testing);
 
     // Oversigning From: injecting a second From: header breaks verification.
     let mut injected_from = format!("{ed_sig_hdr}\r\nFrom: attacker@evil.com\r\n").into_bytes();

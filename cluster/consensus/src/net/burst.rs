@@ -137,11 +137,13 @@ fn handle_send_outcome<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcCo
         let timeouts = link.consec_timeouts.get().saturating_add(1);
         link.consec_timeouts.set(timeouts);
         if timeouts >= 2
-          && link.candidate_count() > 1
+          && link.has_endpoints()
           && !inner.closed.get()
           && !link.is_removed()
           && !inner.is_blocked(link.peer)
         {
+          // Evict stale half-open connections after consecutive timeouts even for single-endpoint
+          // peers (e.g. a peer restarted on the same address without sending CONNECTION_CLOSE).
           let _ = link.invalidate_and_rotate_gen(spec.conn_gen);
           if spec.allow_retry {
             state.retry_items.push(item);

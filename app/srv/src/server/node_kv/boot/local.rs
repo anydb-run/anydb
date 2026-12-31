@@ -60,7 +60,9 @@ use super::super::compact_sched::spawn_shard_compact_loop;
 ))]
 use super::super::compact_sched::spawn_shard_compact_loop_with_usage;
 #[cfg(feature = "role-kv")]
-use super::super::safepoint::spawn_safepoint_loop_with_remote;
+use super::super::safepoint::{
+  SafepointFloorMode, SafepointRemoteSpec, spawn_safepoint_loop_with_remote,
+};
 use super::{
   super::{
     super::{
@@ -86,6 +88,7 @@ use super::{
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
+  role::ResolvedRoles,
   server::stat::spawn_kv_commit_reporter,
 };
 
@@ -170,6 +173,7 @@ pub(super) async fn close_aborted_cache(tasks: &mut LocalKvTasks, stop: &Shutdow
 
 pub(super) struct LocalKvCtx<'a> {
   pub(super) cfg: &'a DaemonCfg,
+  pub(super) roles: ResolvedRoles,
   pub(super) node_id: u32,
   pub(super) core_idx: usize,
   pub(super) spi_node: NodeId,
@@ -191,6 +195,7 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
 ) -> Result<Option<NodeKvBackend>> {
   let LocalKvCtx {
     cfg,
+    roles,
     node_id,
     core_idx,
     spi_node,
@@ -657,12 +662,16 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
   {
     let safepoint_backend = NodeKvBackend::remote(store.clone());
     let role = mesh.safepoint_role(core_idx)?;
+    let mode = SafepointFloorMode::from_sql_enabled(roles.sql);
     safepoint_slot.install(spawn_safepoint_loop_with_remote(
       cfg,
       Rc::clone(&mgr),
-      safepoint_backend,
-      store.clone(),
-      role,
+      SafepointRemoteSpec {
+        backend: safepoint_backend,
+        remote: store.clone(),
+        role,
+        mode,
+      },
       stop,
     )?);
   }

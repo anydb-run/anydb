@@ -166,8 +166,7 @@ async fn gv4_28_expired_permanent_s3_credential_is_rejected() {
 
   // The SigV4 header flow resolves credentials through `resolve_s3_auth_credential`.
   let signed = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/",
     (expired_key, expired_secret),
@@ -192,7 +191,7 @@ async fn gv4_28_expired_permanent_s3_credential_is_rejected() {
   );
 
   // A still-valid permanent credential keeps authenticating.
-  let live = send_signed(addr, &host, "GET", "/", (live_key, live_secret), &[], b"").await;
+  let live = send_signed((addr, &host), "GET", "/", (live_key, live_secret), &[], b"").await;
   assert_eq!(live.status, 200, "live credential body={}", live.body_str());
 
   stop.trigger();

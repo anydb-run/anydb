@@ -225,12 +225,28 @@ fn non_coordinator_core_id_prefixes_request_ids_without_collision() {
       let _ = bound5.serve().await;
     });
 
-    let r0 = send_signed(addr0, &host0, "GET", "/missing-bkt", (&ak0, &sk0), &[], b"").await;
+    let r0 = send_signed(
+      (addr0, &host0),
+      "GET",
+      "/missing-bkt",
+      (&ak0, &sk0),
+      &[],
+      b"",
+    )
+    .await;
     assert_s3_err(&r0, 404, "NoSuchBucket", "core 0 missing bucket");
     let id0 = resp_req_id(&r0);
     assert!(id0.starts_with("req-0000-"), "unexpected core 0 id: {id0}");
 
-    let r5 = send_signed(addr5, &host5, "GET", "/missing-bkt", (&ak5, &sk5), &[], b"").await;
+    let r5 = send_signed(
+      (addr5, &host5),
+      "GET",
+      "/missing-bkt",
+      (&ak5, &sk5),
+      &[],
+      b"",
+    )
+    .await;
     assert_s3_err(&r5, 404, "NoSuchBucket", "core 5 missing bucket");
     let id5 = resp_req_id(&r5);
     assert!(id5.starts_with("req-0005-"), "unexpected core 5 id: {id5}");

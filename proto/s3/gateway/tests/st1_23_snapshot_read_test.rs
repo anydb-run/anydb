@@ -279,8 +279,7 @@ impl Harness {
 
   async fn call(&self, m: &str, path: &str, extra: &[(&str, &str)], body: &[u8]) -> HttpResp {
     send_signed(
-      self.addr,
-      &self.host,
+      (self.addr, &self.host),
       m,
       path,
       (&self.ak, self.sk.as_slice()),
@@ -308,7 +307,15 @@ impl Harness {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-      send_signed(addr, &host, m, &target, (&ak, sk.as_slice()), &refs, &body).await
+      send_signed(
+        (addr, &host),
+        m,
+        &target,
+        (&ak, sk.as_slice()),
+        &refs,
+        &body,
+      )
+      .await
     })
   }
 

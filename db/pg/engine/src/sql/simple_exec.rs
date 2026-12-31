@@ -12,6 +12,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     sql: &str,
     timeout: TimeoutBudget,
     abort: &AbortToken,
+    flat: bool,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
       let stmt_li = split_statement(sql);
@@ -69,7 +70,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           .output
           .multi_out
           .iter()
-          .map(|out| out.to_output(0, out.row_cnt(), false))
+          .map(|out| {
+            if flat {
+              out.to_flat_output(0, out.row_cnt(), false)
+            } else {
+              out.to_output(0, out.row_cnt(), false)
+            }
+          })
           .collect(),
       )
     })

@@ -311,7 +311,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/stream-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/stream-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -351,8 +351,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
 
   // 2. HEAD on 128 MiB object uses without_body_content_length: exact Content-Length, no Transfer-Encoding, 0 body bytes.
   let head_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "HEAD",
     "/stream-bkt/huge-128m.bin",
     creds,
@@ -366,8 +365,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
   assert!(head_resp.body.is_empty());
 
   let head_range = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "HEAD",
     "/stream-bkt/huge-128m.bin",
     creds,
@@ -389,8 +387,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
   let big_5m = vec![0x3au8; 5 * 1024 * 1024];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/stream-bkt/plain-5m.bin",
       creds,
@@ -469,8 +466,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
   ];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/stream-bkt/ssec-5m.bin",
       creds,
@@ -482,8 +478,7 @@ async fn os2_03_128mib_streaming_put_head_without_body_and_midstream_abort() {
     200
   );
   let ok_ssec = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/stream-bkt/ssec-5m.bin",
     creds,

@@ -1,13 +1,12 @@
 use core::{future::Future, time::Duration};
 use std::{
   collections::BTreeMap,
-  fs,
   io::{Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
   path::{Path, PathBuf},
   result::Result as StdResult,
-  thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
+  thread::sleep as std_sleep,
 };
 
 use anydb_admin_proto::{
@@ -23,7 +22,6 @@ use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
-  error::Error as SrvError,
   role::NodeRole,
   server::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
@@ -32,18 +30,19 @@ use anydb_srv::{
       M_SHARD_ACQUIRE, M_SHARD_DRAIN, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
       fetch_snapshot_from_seeds,
     },
-    run_generic_topology_until_unpinned,
   },
 };
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, time::sleep};
-use hio_chan::{CloseHandle, mpmc};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 use hio_rpc::{CallOpts, RpcClient, RpcErr};
 use memento_hash::{NodeId as RingNodeId, NodeRing, ShardId as RingShardId};
 
+#[path = "cluster_ops.rs"]
+mod cluster_ops;
 #[path = "../support/socket_dir.rs"]
 mod socket_dir;
+pub(super) use cluster_ops::{TestCluster, spawn_8m, spawn_node};
 pub(super) use socket_dir::unique_dir;
 
 pub(super) fn free_tcp_addr() -> SocketAddr {
@@ -382,118 +381,6 @@ pub(super) async fn view_lease(
   {
     LeaseRpcResp::View(v) => v,
     other => panic!("unexpected lease view resp: {other:?}"),
-  }
-}
-
-/// Handle to a node running [`anydb_srv::server::run_generic_topology_until_unpinned`] on a thread.
-pub(super) struct RunningNode {
-  stop: CloseHandle<mpmc::Null>,
-  handle: JoinHandle<StdResult<(), SrvError>>,
-}
-
-impl RunningNode {
-  /// Closes the stop channel and waits for the node thread to finish.
-  pub(super) fn shutdown(self) {
-    drop(self.stop);
-    self.handle.join().expect("join node").expect("node run");
-  }
-}
-
-pub(super) fn spawn_8m<F, T>(f: F) -> JoinHandle<T>
-where
-  F: FnOnce() -> T + Send + 'static,
-  T: Send + 'static,
-{
-  ThreadBuilder::new()
-    .stack_size(8 * 1024 * 1024)
-    .spawn(f)
-    .expect("spawn 8m thread")
-}
-
-pub(super) fn spawn_node(cfg: DaemonCfg) -> RunningNode {
-  let (stop, stop_rx) = mpmc::null_async();
-  let handle = ThreadBuilder::new()
-    .stack_size(8 * 1024 * 1024)
-    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
-    .expect("spawn node");
-  RunningNode { stop, handle }
-}
-
-/// Owns the nodes and temporary directories of one in-process test cluster.
-pub(super) struct TestCluster {
-  nodes: Vec<RunningNode>,
-  dirs: Vec<PathBuf>,
-}
-
-impl TestCluster {
-  pub(super) fn new() -> Self {
-    Self {
-      nodes: Vec::new(),
-      dirs: Vec::new(),
-    }
-  }
-
-  pub(super) fn add(&mut self, cfg: DaemonCfg, dir: PathBuf) {
-    self.nodes.push(spawn_node(cfg));
-    self.dirs.push(dir);
-  }
-
-  pub(super) fn add_witness(
-    &mut self,
-    id: u32,
-    tag: &str,
-    peer_base: SocketAddr,
-    spec: WitnessSpec,
-  ) {
-    let dir = unique_dir(tag);
-    let sock = dir.join("admin.sock");
-    let cfg = witness_cfg(
-      id,
-      &dir,
-      peer_base,
-      spec.peers,
-      spec.learner,
-      spec.shard_count,
-    );
-    self.add(cfg, dir);
-    wait_witness_ready(&sock);
-  }
-
-  pub(super) fn add_data(&mut self, tag: &str, id: u32, peer_base: SocketAddr, spec: DataNodeSpec) {
-    let dir = unique_dir(tag);
-    self.add(data_cfg(id, &dir, peer_base, spec), dir);
-  }
-
-  /// Spawns a node built from `spec` and returns its admin listen address.
-  pub(super) fn add_roles(
-    &mut self,
-    tag: &str,
-    spec: &NodeRoleSpec,
-    id: u32,
-    peer_base: SocketAddr,
-    node: DataNodeSpec,
-  ) -> SocketAddr {
-    let dir = unique_dir(tag);
-    let cfg = spec.build(id, &dir, peer_base, node);
-    let admin = cfg.admin_listen;
-    self.add(cfg, dir);
-    admin
-  }
-
-  /// Drops every stop channel first so consensus shutdown overlaps instead of serializing.
-  pub(super) fn shutdown(self) {
-    let mut handle_li = Vec::with_capacity(self.nodes.len());
-    for node in self.nodes {
-      let RunningNode { stop, handle } = node;
-      drop(stop);
-      handle_li.push(handle);
-    }
-    for h in handle_li {
-      h.join().expect("join node").expect("node run");
-    }
-    for d in self.dirs {
-      let _ = fs::remove_dir_all(d);
-    }
   }
 }
 

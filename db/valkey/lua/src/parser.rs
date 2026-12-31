@@ -92,7 +92,7 @@ impl<'a> Parser<'a> {
     Ok(false)
   }
 
-  fn expect(&mut self, want: &Token) -> Result<()> {
+  fn expect_tok(&mut self, want: &Token) -> Result<()> {
     if self.eat(want)? {
       return Ok(());
     }
@@ -177,7 +177,7 @@ impl<'a> Parser<'a> {
       Token::Do => {
         self.bump()?;
         let body = self.block()?;
-        self.expect(&Token::End)?;
+        self.expect_tok(&Token::End)?;
         Ok(Stmt::Do(body))
       }
       Token::While => self.while_stmt(),
@@ -194,16 +194,16 @@ impl<'a> Parser<'a> {
   fn while_stmt(&mut self) -> Result<Stmt> {
     self.bump()?;
     let cond = self.expr()?;
-    self.expect(&Token::Do)?;
+    self.expect_tok(&Token::Do)?;
     let body = self.block()?;
-    self.expect(&Token::End)?;
+    self.expect_tok(&Token::End)?;
     Ok(Stmt::While(Box::new(WhileStmt { cond, body })))
   }
 
   fn repeat_stmt(&mut self) -> Result<Stmt> {
     self.bump()?;
     let body = self.block()?;
-    self.expect(&Token::Until)?;
+    self.expect_tok(&Token::Until)?;
     let cond = self.expr()?;
     Ok(Stmt::Repeat(Box::new(RepeatStmt { body, cond })))
   }
@@ -212,11 +212,11 @@ impl<'a> Parser<'a> {
     self.bump()?;
     let mut branch_li = Vec::new();
     let cond = self.expr()?;
-    self.expect(&Token::Then)?;
+    self.expect_tok(&Token::Then)?;
     branch_li.push((cond, self.block()?));
     while self.eat(&Token::Elseif)? {
       let cond = self.expr()?;
-      self.expect(&Token::Then)?;
+      self.expect_tok(&Token::Then)?;
       branch_li.push((cond, self.block()?));
     }
     let else_body = if self.eat(&Token::Else)? {
@@ -224,7 +224,7 @@ impl<'a> Parser<'a> {
     } else {
       None
     };
-    self.expect(&Token::End)?;
+    self.expect_tok(&Token::End)?;
     Ok(Stmt::If(Box::new(IfStmt {
       branch_li,
       else_body,
@@ -236,16 +236,16 @@ impl<'a> Parser<'a> {
     let first = self.expect_name()?;
     if self.eat(&Token::Assign)? {
       let start = self.expr()?;
-      self.expect(&Token::Comma)?;
+      self.expect_tok(&Token::Comma)?;
       let stop = self.expr()?;
       let step = if self.eat(&Token::Comma)? {
         Some(self.expr()?)
       } else {
         None
       };
-      self.expect(&Token::Do)?;
+      self.expect_tok(&Token::Do)?;
       let body = self.block()?;
-      self.expect(&Token::End)?;
+      self.expect_tok(&Token::End)?;
       return Ok(Stmt::NumFor(Box::new(NumForStmt {
         name: first,
         start,
@@ -258,11 +258,11 @@ impl<'a> Parser<'a> {
     while self.eat(&Token::Comma)? {
       name_li.push(self.expect_name()?);
     }
-    self.expect(&Token::In)?;
+    self.expect_tok(&Token::In)?;
     let expr_li = self.expr_list()?;
-    self.expect(&Token::Do)?;
+    self.expect_tok(&Token::Do)?;
     let body = self.block()?;
-    self.expect(&Token::End)?;
+    self.expect_tok(&Token::End)?;
     Ok(Stmt::GenFor(Box::new(GenForStmt {
       name_li,
       expr_li,
@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
       while self.eat(&Token::Comma)? {
         target_li.push(self.suffixed_exp()?);
       }
-      self.expect(&Token::Assign)?;
+      self.expect_tok(&Token::Assign)?;
       for target in &target_li {
         if !matches!(target, Expr::Name(_) | Expr::Index(_, _)) {
           return Err(self.err("assignment target must be a name or an index".to_owned()));
@@ -457,7 +457,7 @@ impl<'a> Parser<'a> {
       Token::Name(name) => Expr::Name(name),
       Token::LParen => {
         let inner = self.expr()?;
-        self.expect(&Token::RParen)?;
+        self.expect_tok(&Token::RParen)?;
         Expr::Paren(Box::new(inner))
       }
       other => {
@@ -479,7 +479,7 @@ impl<'a> Parser<'a> {
         Token::LBracket => {
           self.bump()?;
           let key = self.expr()?;
-          self.expect(&Token::RBracket)?;
+          self.expect_tok(&Token::RBracket)?;
           expr = Expr::Index(Box::new(expr), Box::new(key));
         }
         Token::Colon => {
@@ -506,7 +506,7 @@ impl<'a> Parser<'a> {
           return Ok(Vec::new());
         }
         let arg_li = self.expr_list()?;
-        self.expect(&Token::RParen)?;
+        self.expect_tok(&Token::RParen)?;
         Ok(arg_li)
       }
       Token::LBrace => Ok(vec![self.table()?]),
@@ -520,20 +520,20 @@ impl<'a> Parser<'a> {
   }
 
   fn table(&mut self) -> Result<Expr> {
-    self.expect(&Token::LBrace)?;
+    self.expect_tok(&Token::LBrace)?;
     let mut field_li = Vec::new();
     while self.peek()? != Token::RBrace {
       let field = match self.peek()? {
         Token::LBracket => {
           self.bump()?;
           let key = self.expr()?;
-          self.expect(&Token::RBracket)?;
-          self.expect(&Token::Assign)?;
+          self.expect_tok(&Token::RBracket)?;
+          self.expect_tok(&Token::Assign)?;
           Field::Keyed(key, self.expr()?)
         }
         Token::Name(name) if self.ahead_name_is_field()? => {
           self.bump()?;
-          self.expect(&Token::Assign)?;
+          self.expect_tok(&Token::Assign)?;
           Field::Named(name, self.expr()?)
         }
         _ => Field::Pos(self.expr()?),
@@ -544,7 +544,7 @@ impl<'a> Parser<'a> {
       }
       break;
     }
-    self.expect(&Token::RBrace)?;
+    self.expect_tok(&Token::RBrace)?;
     Ok(Expr::Table(field_li))
   }
 
@@ -562,7 +562,7 @@ impl<'a> Parser<'a> {
   }
 
   fn func_body(&mut self, method: bool) -> Result<FuncBody> {
-    self.expect(&Token::LParen)?;
+    self.expect_tok(&Token::LParen)?;
     let mut param_li = Vec::new();
     if method {
       param_li.push(Box::from("self"));
@@ -587,9 +587,9 @@ impl<'a> Parser<'a> {
         }
       }
     }
-    self.expect(&Token::RParen)?;
+    self.expect_tok(&Token::RParen)?;
     let body = self.block()?;
-    self.expect(&Token::End)?;
+    self.expect_tok(&Token::End)?;
     Ok(FuncBody {
       param_li,
       is_vararg,

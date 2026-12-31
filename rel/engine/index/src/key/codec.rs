@@ -278,6 +278,21 @@ pub(crate) fn validate_include_value(raw: &[u8], expected_len: usize) -> Result<
   decode_covering_value_into(raw, expected_len, &[], &mut Vec::new())
 }
 
+/// Skips `count` encoded key columns without allocating, returning whether any
+/// column was `NULL` and the remaining handle tail slice.
+pub(crate) fn skip_key_cols(raw: &[u8], count: usize) -> Result<(bool, &[u8])> {
+  let mut data = raw;
+  let mut any_null = false;
+  for _ in 0..count {
+    any_null |= data.first() == Some(&0x00);
+    let len = key_datum_len(data)?;
+    data = data
+      .get(len..)
+      .ok_or(Error::CorruptEntry("truncated datum in an index entry"))?;
+  }
+  Ok((any_null, data))
+}
+
 /// Decodes only the sorted `need_pos_li` key columns from `raw` into `out`.
 ///
 /// Unrequested columns are skipped without allocating and the unconsumed handle

@@ -4,8 +4,8 @@ use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, DeleteMatch, FenceReq, MAX_SMALL_OBJ_BYTE, ObjErr,
+  ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
 use ec_stripe::EcProfile;
@@ -13,11 +13,11 @@ use hio_exec::now_instant;
 use ihash::hash64;
 
 use crate::{
-  catalog::make_chunk_shard_key,
+  catalog::{make_chunk_shard_key, obj_entry_key},
   cluster::PoolCluster,
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
-  hedged::{WriteQuorumOutcome, join_writes_quorum_with_tail},
+  hedged::{WriteQuorumCfg, WriteQuorumOutcome, join_writes_quorum_with_tail},
   io::{CasCommitInput, ChunkWriteOut, ChunkWriteReq, PreparedCasWrite, PutEcOpts},
   types::{
     ChunkMeta, MAX_INLINE_ITEM_BYTES, PoolCodec, WriteDurabilityPlan, chunk_limit_for_profile,
@@ -26,6 +26,12 @@ use crate::{
 };
 
 pub(super) const WRITE_TAIL_WINDOW: Duration = Duration::from_millis(800);
+
+pub(super) struct ShardDispatchBatch {
+  pub(super) chunk_idx: usize,
+  pub(super) shard_li: Vec<Vec<u8>>,
+  pub(super) shard_cond: PutCond,
+}
 
 pub(crate) fn shard_len_within_small_limit(codec: &PoolCodec, len: usize) -> bool {
   let profile = codec.profile();
@@ -172,13 +178,35 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await
   }
 
+  async fn verify_fence_precheck(&self, key: &ObjKey, fence: &FenceReq) -> PoolResult<()> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    // Probe `meta_store` with `IfVersion(0)` so stale epochs fail before writing EC shards,
+    // without mutating existing catalog entries or advancing the stored fence epoch.
+    let _ = meta
+      .delete(
+        &ekey,
+        DeleteCond {
+          fence: Some(fence.clone()),
+          match_cond: DeleteMatch::IfVersion(0),
+        },
+      )
+      .await?;
+    Ok(())
+  }
+
   pub(crate) async fn prepare_cas_write(
     &self,
     key: &ObjKey,
     cond: &PutCond,
     tier: Option<&str>,
   ) -> PoolResult<PreparedCasWrite<B>> {
-    let epoch = cond.fence.as_ref().map_or(Epoch(0), |fence| fence.epoch);
+    let epoch = if let Some(fence) = cond.fence.as_ref() {
+      self.verify_fence_precheck(key, fence).await?;
+      fence.epoch
+    } else {
+      Epoch(0)
+    };
 
     // Register before the first read, without holding the lock during shard I/O.
     let slot = self
@@ -285,11 +313,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     &self,
     key: &ObjKey,
     prep: &PreparedCasWrite<B>,
-    chunk_idx: usize,
-    shard_li: Vec<Vec<u8>>,
-    shard_cond: PutCond,
+    batch: ShardDispatchBatch,
     put: fn(B, ObjKey, Vec<u8>, PutCond) -> Fut,
   ) -> Result<(bool, u8, bool), (PoolErr, bool)> {
+    let ShardDispatchBatch {
+      chunk_idx,
+      shard_li,
+      shard_cond,
+    } = batch;
     let mut put_jobs = Vec::with_capacity(prep.drive_li.len());
     for (shard_idx, ((ep, drive_opt), shard_buf)) in prep.drive_li.iter().zip(shard_li).enumerate()
     {
@@ -321,8 +352,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let durability = &prep.durability;
     let saw_cancelled = Cell::new(false);
     let outcome = join_writes_quorum_with_tail(
-      durability.needed,
-      WRITE_TAIL_WINDOW,
+      WriteQuorumCfg {
+        needed: durability.needed,
+        tail_window: WRITE_TAIL_WINDOW,
+      },
       put_jobs
         .into_iter()
         .map(|(shard_idx, ep, drive, shard_key, shard_buf, shard_cond)| {
@@ -383,7 +416,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .with_high_entropy_hint(chunk_high_entropy)
       .with_stream_class(cond.stream_class);
     let (all_written, margin, abandoned_inflight) = self
-      .dispatch_shard_bufs(key, prep, chunk_idx, shard_li, shard_cond, put)
+      .dispatch_shard_bufs(
+        key,
+        prep,
+        ShardDispatchBatch {
+          chunk_idx,
+          shard_li,
+          shard_cond,
+        },
+        put,
+      )
       .await?;
 
     Ok(ChunkWriteOut {

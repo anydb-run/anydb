@@ -91,6 +91,12 @@ impl Drop for ConnGuard {
 
 /// Pooled block size used while reading SMTP commands and message payloads.
 const READ_CLASS: SizeClass = SizeClass::K16;
+/// Maximum number of lines permitted in a single multi-line SMTP reply.
+#[cfg(feature = "send")]
+const MAX_REPLY_LINES: usize = 64;
+/// Maximum total accumulated text bytes in a single multi-line SMTP reply.
+#[cfg(feature = "send")]
+const MAX_REPLY_TOTAL_BYTE: usize = 64 * 1024;
 
 /// Active transport variant for one SMTP connection.
 pub(crate) enum SmtpStream<D: TcpDriver>
@@ -418,9 +424,16 @@ where
     let mut text = String::new();
     let mut line = String::with_capacity(128);
     let mut first_code = None;
+    let mut line_cnt = 0usize;
     loop {
       if !self.read_line_into(MAX_REPLY_LINE_BYTE, &mut line).await? {
         return Err(SmtpError::Closed);
+      }
+      line_cnt += 1;
+      if line_cnt > MAX_REPLY_LINES {
+        return Err(SmtpError::Protocol(
+          "SMTP multi-line reply exceeds line limit".to_owned(),
+        ));
       }
       let Some((code, has_more, msg)) = parse_reply_code(&line) else {
         return Err(SmtpError::Protocol(format!(
@@ -436,6 +449,12 @@ where
         }
       } else {
         first_code = Some(code);
+      }
+      let add_len = msg.len() + usize::from(!text.is_empty());
+      if text.len().saturating_add(add_len) > MAX_REPLY_TOTAL_BYTE {
+        return Err(SmtpError::Protocol(
+          "SMTP multi-line reply exceeds byte limit".to_owned(),
+        ));
       }
       if !text.is_empty() {
         text.push('\n');

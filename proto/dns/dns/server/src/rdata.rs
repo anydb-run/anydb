@@ -10,6 +10,7 @@ use crate::{
 
 fn decode_wire_name(raw: &[u8], mut pos: usize) -> Result<(String, usize)> {
   let mut label_li = Vec::new();
+  let mut wire_len = 1usize;
   loop {
     let Some(&len) = raw.get(pos) else {
       return Err(Error::Config("truncated wire name"));
@@ -28,6 +29,15 @@ fn decode_wire_name(raw: &[u8], mut pos: usize) -> Result<(String, usize)> {
     let label = raw
       .get(pos..end)
       .ok_or(Error::Config("truncated wire label"))?;
+    if label.contains(&0) {
+      return Err(Error::Config("nul byte in wire label"));
+    }
+    wire_len = wire_len
+      .checked_add(1 + len)
+      .ok_or(Error::Config("wire name overflow"))?;
+    if wire_len > dns_wire::MAX_NAME_LEN {
+      return Err(Error::Config("wire name too long"));
+    }
     label_li
       .push(String::from_utf8(label.to_vec()).map_err(|_| Error::Config("non-utf8 wire label"))?);
     pos = end;
@@ -64,15 +74,36 @@ pub fn decode_rdata(rtype: u16, raw: &[u8]) -> Result<RData> {
         .map_err(|_| Error::Config("invalid AAAA rdata"))?;
       Ok(RData::Aaaa(addr))
     }
-    2 => Ok(RData::Ns(decode_wire_name(raw, 0)?.0)),
-    5 => Ok(RData::Cname(decode_wire_name(raw, 0)?.0)),
-    12 => Ok(RData::Ptr(decode_wire_name(raw, 0)?.0)),
+    2 => {
+      let (name, end) = decode_wire_name(raw, 0)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing NS rdata bytes"));
+      }
+      Ok(RData::Ns(name))
+    }
+    5 => {
+      let (name, end) = decode_wire_name(raw, 0)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing CNAME rdata bytes"));
+      }
+      Ok(RData::Cname(name))
+    }
+    12 => {
+      let (name, end) = decode_wire_name(raw, 0)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing PTR rdata bytes"));
+      }
+      Ok(RData::Ptr(name))
+    }
     15 => {
       if raw.len() < 3 {
         return Err(Error::Config("truncated MX rdata"));
       }
       let pref = u16::from_be_bytes([raw[0], raw[1]]);
-      let exchange = decode_wire_name(raw, 2)?.0;
+      let (exchange, end) = decode_wire_name(raw, 2)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing MX rdata bytes"));
+      }
       Ok(RData::Mx { pref, exchange })
     }
     16 => Ok(RData::Txt(dns_wire::decode_txt(raw)?)),
@@ -100,7 +131,10 @@ pub fn decode_rdata(rtype: u16, raw: &[u8]) -> Result<RData> {
       let prio = u16::from_be_bytes([raw[0], raw[1]]);
       let weight = u16::from_be_bytes([raw[2], raw[3]]);
       let port = u16::from_be_bytes([raw[4], raw[5]]);
-      let target = decode_wire_name(raw, 6)?.0;
+      let (target, end) = decode_wire_name(raw, 6)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing SRV rdata bytes"));
+      }
       Ok(RData::Srv {
         prio,
         weight,
@@ -120,7 +154,7 @@ pub fn decode_rdata(rtype: u16, raw: &[u8]) -> Result<RData> {
       })
     }
     257 => {
-      if raw.len() < 2 {
+      if raw.len() < 3 {
         return Err(Error::Config("truncated CAA rdata"));
       }
       let flags = raw[0];
@@ -128,18 +162,27 @@ pub fn decode_rdata(rtype: u16, raw: &[u8]) -> Result<RData> {
       let tag_end = 2usize
         .checked_add(tag_len)
         .ok_or(Error::Config("CAA tag overflow"))?;
-      let tag = raw
-        .get(2..tag_end)
-        .ok_or(Error::Config("truncated CAA tag"))?;
+      if tag_len == 0 || tag_end > raw.len() {
+        return Err(Error::Config("invalid CAA tag"));
+      }
+      let tag = &raw[2..tag_end];
+      if !tag.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::Config("invalid CAA tag"));
+      }
+      let tag_str =
+        String::from_utf8(tag.to_vec()).map_err(|_| Error::Config("invalid CAA tag"))?;
       Ok(RData::Caa {
         flags,
-        tag: String::from_utf8_lossy(tag).into_owned(),
+        tag: tag_str,
         value: raw[tag_end..].to_vec(),
       })
     }
     13 => {
       let (cpu, pos) = decode_char_str(raw, 0)?;
-      let (os, _) = decode_char_str(raw, pos)?;
+      let (os, end) = decode_char_str(raw, pos)?;
+      if end != raw.len() {
+        return Err(Error::Config("trailing HINFO rdata bytes"));
+      }
       Ok(RData::Hinfo {
         cpu: cpu.to_vec(),
         os: os.to_vec(),

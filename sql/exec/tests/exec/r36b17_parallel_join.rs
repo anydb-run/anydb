@@ -1,6 +1,8 @@
 //! r36b17: short hash joins stay local and broadcast probes keep runtime
 //! filter pushdown before fan-out.
 
+use std::time::Instant;
+
 use anydb_exec::{
   HashJoinExec, JoinKind, PhysExec, ScalarExpr,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},

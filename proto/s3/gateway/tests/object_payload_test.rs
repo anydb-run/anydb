@@ -49,7 +49,7 @@ async fn event_payload_escapes_json_special_chars_end_to_end() {
 
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -57,8 +57,7 @@ async fn event_payload_escapes_json_special_chars_end_to_end() {
   let notify_xml = br#"<NotificationConfiguration><CloudFunctionConfiguration><Id>n1</Id><Event>s3:ObjectCreated:*</Event><CloudFunction>/ops/handle</CloudFunction></CloudFunctionConfiguration></NotificationConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/bkt?notification",
       creds,
@@ -70,8 +69,7 @@ async fn event_payload_escapes_json_special_chars_end_to_end() {
     200
   );
   let put_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/bkt/dir%2Fa%22b%5Cc%0Ad.txt",
     creds,

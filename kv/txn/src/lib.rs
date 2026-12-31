@@ -5,6 +5,7 @@ mod mvcc;
 mod participant;
 mod participant_cleanup;
 mod participant_codec;
+mod participant_read;
 mod participant_resolve;
 mod single_commit;
 mod store;

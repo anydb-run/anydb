@@ -153,7 +153,11 @@ where
     req: &MailboxStoreReq<'_>,
   ) -> Result<u64> {
     let bucket_resource_id = self.require_bucket_resource_id()?;
-    let delivered_to = sanitize_header_value(req.delivered_to);
+    let delivered_to = if req.delivered_to.is_empty() {
+      sanitize_header_value(&route.recipient)
+    } else {
+      sanitize_header_value(req.delivered_to)
+    };
     let prefix = format!("Delivered-To: {delivered_to}\r\n");
     let mut raw_eml = Vec::with_capacity(prefix.len() + req.auth_raw.len());
     raw_eml.extend_from_slice(prefix.as_bytes());
@@ -219,6 +223,52 @@ where
       .emit_inbound_accept(route, Some(account_id), req.raw_len, req.now_ms)
       .await;
     Ok(record.message_id)
+  }
+
+  async fn reject_quarantined_route(
+    &self,
+    route: &MailRouteCtx,
+    raw_len: u64,
+    now_ms: u64,
+  ) -> Result<u64> {
+    self
+      .emit_usage(MailUsageEmitReq {
+        tenant_id: route.tenant_id,
+        domain_id: route.domain_id,
+        account_id: None,
+        quota_group_id: 0,
+        point: MailUsagePoint::InboundReject,
+        msg_cnt: 1,
+        byte_len: raw_len,
+        now_ms,
+      })
+      .await;
+    Err(Error::DmarcRejected)
+  }
+
+  pub(crate) async fn quarantine_local_or_reject(
+    &self,
+    route: &MailRouteCtx,
+    req: &MailboxStoreReq<'_>,
+    seen_mailboxes: &mut IHashSet<(u64, u64)>,
+  ) -> Result<u64> {
+    if let Some(account) = self
+      .plane
+      .account_by_local(route.tenant_id, route.domain_id, &route.local_norm)
+      .await?
+      && account.enabled
+      && account.recv_enabled
+    {
+      if !seen_mailboxes.insert((route.tenant_id.get(), account.account_id)) {
+        return Ok(0);
+      }
+      return self
+        .store_mailbox_inbound(route, account.account_id, req)
+        .await;
+    }
+    self
+      .reject_quarantined_route(route, req.raw_len, req.now_ms)
+      .await
   }
 
   fn can_forward_worker_event(&self, route: &MailRouteCtx, raw_eml: &[u8]) -> bool {
@@ -363,7 +413,7 @@ where
     req: &WorkerRouteExecReq<'_>,
     seen_mailboxes: &mut IHashSet<(u64, u64)>,
   ) -> Result<u64> {
-    let can_forward = self.can_forward_worker_event(req.route, req.raw_eml);
+    let can_forward = !req.is_quarantined && self.can_forward_worker_event(req.route, req.raw_eml);
     let event = InboundEmailEvent {
       tenant_id: req.route.tenant_id,
       message_id: req.trace_id,
@@ -414,6 +464,27 @@ where
 
     match verdict {
       None | Some(InboundEmailAction::Accept) => {
+        if req.is_quarantined {
+          let mbox_req = MailboxStoreReq {
+            sender: req.sender,
+            delivered_to: &req.route.recipient,
+            recipients: req.recipients,
+            rfc_message_id: req.rfc_message_id,
+            subject: req.subject,
+            snippet: req.snippet,
+            auth_report: req.auth_report,
+            auth_raw: req.auth_raw,
+            parsed: req.parsed,
+            attachments: req.attachments,
+            is_quarantined: true,
+            raw_len: req.raw_eml.len() as u64,
+            hop_depth: req.hop_depth,
+            now_ms: req.now_ms,
+          };
+          return self
+            .quarantine_local_or_reject(req.route, &mbox_req, seen_mailboxes)
+            .await;
+        }
         let bucket_resource_id = self.require_bucket_resource_id()?;
         let msg_id = dispatch_worker(
           &self.plane,
@@ -453,6 +524,11 @@ where
         Err(Error::WorkerRejected(reason.into_string()))
       }
       Some(InboundEmailAction::Forward { to, header_li }) => {
+        if req.is_quarantined {
+          return self
+            .reject_quarantined_route(req.route, req.raw_eml.len() as u64, req.now_ms)
+            .await;
+        }
         if !can_forward {
           return Err(Error::LoopDepthExceeded);
         }
@@ -567,7 +643,14 @@ where
           )
           .await
       }
-      Some(InboundEmailAction::Reply { body }) => self.handle_worker_reply(req, body).await,
+      Some(InboundEmailAction::Reply { body }) => {
+        if req.is_quarantined {
+          return self
+            .reject_quarantined_route(req.route, req.raw_eml.len() as u64, req.now_ms)
+            .await;
+        }
+        self.handle_worker_reply(req, body).await
+      }
     }
   }
 }

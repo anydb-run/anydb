@@ -10,6 +10,10 @@ use crate::planner::SstMeta;
 
 const MVCC_TRAILER_LEN: usize = 13;
 
+/// Safe non-zero default per-output SST byte quota (`8 MiB`), fitting within default 16 MiB
+/// object segments while avoiding small-SST fragmentation.
+pub const DEFAULT_MAX_OUTPUT_SST_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Configuration controlling parallel key-range partitioning and incremental SST checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubcompactCfg {
@@ -17,7 +21,8 @@ pub struct SubcompactCfg {
   pub target_subjob_cnt: usize,
   /// Minimum total input bytes required before splitting into multiple subcompactions.
   pub min_subcompaction_bytes: u64,
-  /// Per-output SST byte quota triggering incremental checkpoint persistence (`0` = single SST).
+  /// Per-output SST byte quota triggering incremental checkpoint persistence (`0` resolves to
+  /// [`DEFAULT_MAX_OUTPUT_SST_BYTES`]).
   pub max_output_sst_bytes: u64,
 }
 
@@ -26,8 +31,30 @@ impl Default for SubcompactCfg {
     Self {
       target_subjob_cnt: 4,
       min_subcompaction_bytes: 64 * 1024,
-      max_output_sst_bytes: 0,
+      max_output_sst_bytes: DEFAULT_MAX_OUTPUT_SST_BYTES,
     }
+  }
+}
+
+impl SubcompactCfg {
+  /// Resolves `max_output_sst_bytes`, substituting [`DEFAULT_MAX_OUTPUT_SST_BYTES`] when `0`
+  /// and clamping to `stream_cap` when bounded.
+  #[must_use]
+  pub const fn resolved_max_output_bytes(&self, stream_cap: Option<u64>) -> u64 {
+    clamp_output_bytes(self.max_output_sst_bytes, stream_cap)
+  }
+}
+
+#[inline]
+pub(crate) const fn clamp_output_bytes(requested: u64, stream_cap: Option<u64>) -> u64 {
+  let base = if requested == 0 {
+    DEFAULT_MAX_OUTPUT_SST_BYTES
+  } else {
+    requested
+  };
+  match stream_cap {
+    Some(cap) if base > cap => cap,
+    _ => base,
   }
 }
 
@@ -134,6 +161,7 @@ pub fn split_subcompactions(
     return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
+  let max_output_bytes = cfg.resolved_max_output_bytes(None);
   let part_cnt = u32::try_from(merged.len()).unwrap_or(u32::MAX);
   merged
     .into_iter()
@@ -147,7 +175,7 @@ pub fn split_subcompactions(
         part_cnt,
         key_range,
         tier_spec,
-        max_output_bytes: cfg.max_output_sst_bytes,
+        max_output_bytes,
         can_drop_tombstones: false,
         input_level_li,
       }
@@ -180,7 +208,7 @@ fn single_full_spec(
     part_cnt: 1,
     key_range: CompactionRange::full(),
     tier_spec,
-    max_output_bytes: cfg.max_output_sst_bytes,
+    max_output_bytes: cfg.resolved_max_output_bytes(None),
     can_drop_tombstones: false,
     input_level_li: ordered.iter().map(|s| (s.level, s.id)).collect(),
   }

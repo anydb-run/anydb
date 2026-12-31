@@ -104,34 +104,47 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
   let (addr, host, stop, srv) = start_gateway(kv.clone(), None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod", owner, &[], b"")
+    send_signed((addr, &host), "PUT", "/prod", owner, &[], b"")
       .await
       .status,
     200
   );
   let ver_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod?versioning", owner, &[], ver_xml)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/prod?versioning",
+      owner,
+      &[],
+      ver_xml
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod/tmp/ok.txt", owner, &[], b"ok1")
-      .await
-      .status,
-    200
-  );
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod/tmp/ok2.txt", owner, &[], b"ok2")
+    send_signed((addr, &host), "PUT", "/prod/tmp/ok.txt", owner, &[], b"ok1")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
+      "PUT",
+      "/prod/tmp/ok2.txt",
+      owner,
+      &[],
+      b"ok2"
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      (addr, &host),
       "PUT",
       "/prod/secret/deny.txt",
       owner,
@@ -142,7 +155,7 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
     .status,
     200
   );
-  let put_ver = send_signed(addr, &host, "PUT", "/prod/tmp/ver.txt", owner, &[], b"v1").await;
+  let put_ver = send_signed((addr, &host), "PUT", "/prod/tmp/ver.txt", owner, &[], b"v1").await;
   assert_eq!(put_ver.status, 200);
   let ver_id = ok_or_fail(
     put_ver.header("x-amz-version-id").ok_or("missing vid"),
@@ -158,7 +171,7 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
     ]
   }"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod?policy", owner, &[], pol1)
+    send_signed((addr, &host), "PUT", "/prod?policy", owner, &[], pol1)
       .await
       .status,
     204
@@ -181,8 +194,7 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
     "<Delete><Object><Key>tmp/ok.txt</Key></Object><Object><Key>secret/deny.txt</Key></Object><Object><Key>tmp/ver.txt</Key><VersionId>{ver_id}</VersionId></Object></Delete>"
   );
   let del_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/prod?delete",
     bob_creds,
@@ -202,17 +214,24 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
   assert!(xml.contains("<Error><Key>tmp/ver.txt</Key><Code>AccessDenied</Code>"));
 
   assert_eq!(
-    send_signed(addr, &host, "GET", "/prod/tmp/ok.txt", owner, &[], b"")
+    send_signed((addr, &host), "GET", "/prod/tmp/ok.txt", owner, &[], b"")
       .await
       .status,
     404
   );
-  let get_sec = send_signed(addr, &host, "GET", "/prod/secret/deny.txt", owner, &[], b"").await;
+  let get_sec = send_signed(
+    (addr, &host),
+    "GET",
+    "/prod/secret/deny.txt",
+    owner,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(get_sec.status, 200);
   assert_eq!(get_sec.body, b"keep-secret");
   let get_ver = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/prod/tmp/ver.txt?versionId={ver_id}"),
     owner,
@@ -226,13 +245,21 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
   // Policy allowing only prod/* (without bucket ARN prod) must allow DeleteObjects on tmp/ok2.txt.
   let pol2 = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::prod/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod?policy", owner, &[], pol2)
+    send_signed((addr, &host), "PUT", "/prod?policy", owner, &[], pol2)
       .await
       .status,
     204
   );
   let ok2_xml = b"<Delete><Object><Key>tmp/ok2.txt</Key></Object></Delete>";
-  let del_ok2 = send_signed(addr, &host, "POST", "/prod?delete", bob_creds, &[], ok2_xml).await;
+  let del_ok2 = send_signed(
+    (addr, &host),
+    "POST",
+    "/prod?delete",
+    bob_creds,
+    &[],
+    ok2_xml,
+  )
+  .await;
   assert_eq!(del_ok2.status, 200);
   assert!(
     del_ok2
@@ -240,7 +267,7 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
       .contains("<Deleted><Key>tmp/ok2.txt</Key>")
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/prod/tmp/ok2.txt", owner, &[], b"")
+    send_signed((addr, &host), "GET", "/prod/tmp/ok2.txt", owner, &[], b"")
       .await
       .status,
     404
@@ -261,8 +288,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt",
       creds,
@@ -273,14 +299,13 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     .status,
     200
   );
-  let p1 = send_signed(addr, &host, "PUT", "/act-bkt/k1", creds, &[], b"v1-data").await;
+  let p1 = send_signed((addr, &host), "PUT", "/act-bkt/k1", creds, &[], b"v1-data").await;
   let vid1 = ok_or_fail(p1.header("x-amz-version-id").ok_or("missing vid1"), "vid1").to_owned();
-  let p2 = send_signed(addr, &host, "PUT", "/act-bkt/k1", creds, &[], b"v2-data").await;
+  let p2 = send_signed((addr, &host), "PUT", "/act-bkt/k1", creds, &[], b"v2-data").await;
   assert_eq!(p2.status, 200);
 
   let p_lock = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/act-bkt/locked.txt",
     creds,
@@ -303,15 +328,14 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   // 1. Deny s3:GetObjectVersion blocks versioned GET/HEAD/Copy/UploadPartCopy, allows current GET/Copy.
   let pol_ver = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::act-bkt/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/act-bkt?policy", creds, &[], pol_ver)
+    send_signed((addr, &host), "PUT", "/act-bkt?policy", creds, &[], pol_ver)
       .await
       .status,
     204
   );
 
   let r_get_v = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/act-bkt/k1?versionId={vid1}"),
     creds,
@@ -322,8 +346,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   assert_s3_err(&r_get_v, 403, "AccessDenied", "GetObjectVersion");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "HEAD",
       &format!("/act-bkt/k1?versionId={vid1}"),
       creds,
@@ -337,8 +360,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   let copy_src_v = format!("/act-bkt/k1?versionId={vid1}");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt/dst-v",
       creds,
@@ -349,15 +371,22 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     .status,
     403
   );
-  let init_mp = send_signed(addr, &host, "POST", "/act-bkt/mp?uploads", creds, &[], b"").await;
+  let init_mp = send_signed(
+    (addr, &host),
+    "POST",
+    "/act-bkt/mp?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   let uid = ok_or_fail(
     xml_tag(init_mp.body_str(), "UploadId").ok_or("missing uid"),
     "uid",
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/act-bkt/mp?partNumber=1&uploadId={uid}"),
       creds,
@@ -369,13 +398,12 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     403
   );
 
-  let get_cur = send_signed(addr, &host, "GET", "/act-bkt/k1", creds, &[], b"").await;
+  let get_cur = send_signed((addr, &host), "GET", "/act-bkt/k1", creds, &[], b"").await;
   assert_eq!(get_cur.status, 200);
   assert_eq!(get_cur.body, b"v2-data");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt/dst-cur",
       creds,
@@ -407,16 +435,22 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     ]
   }"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/act-bkt?policy", creds, &[], pol_exact)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/act-bkt?policy",
+      creds,
+      &[],
+      pol_exact
+    )
+    .await
+    .status,
     204
   );
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/act-bkt/k1?attributes",
       creds,
@@ -429,8 +463,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/act-bkt/k1?attributes&versionId={vid1}"),
       creds,
@@ -444,8 +477,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   let tag_xml = b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/act-bkt/k1?tagging&versionId={vid1}"),
       creds,
@@ -458,8 +490,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/act-bkt/k1?tagging&versionId={vid1}"),
       creds,
@@ -472,8 +503,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/act-bkt/k1?tagging&versionId={vid1}"),
       creds,
@@ -487,8 +517,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   // Non-versioned tagging remains allowed.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt/k1?tagging",
       creds,
@@ -503,8 +532,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   // Governance bypass blocked on DELETE, PUT ?retention, and POST ?delete.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/act-bkt/locked.txt?versionId={lock_vid}"),
       creds,
@@ -519,8 +547,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2090-01-01T00:00:00Z</RetainUntilDate></Retention>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt/locked.txt?retention",
       creds,
@@ -532,8 +559,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     403
   );
   let ret_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/act-bkt/locked.txt?retention",
     creds,
@@ -551,8 +577,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     "<Delete><Object><Key>locked.txt</Key><VersionId>{lock_vid}</VersionId></Object></Delete>"
   );
   let batch_bypass_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/act-bkt?delete",
     creds,
@@ -571,8 +596,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
   let long_src = format!("/act-bkt/{}", "a".repeat(1025));
   for bad_src in ["/act-bkt/", "/act-bkt/a%00b", long_src.as_str()] {
     let r = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/act-bkt/dst-bad",
       creds,

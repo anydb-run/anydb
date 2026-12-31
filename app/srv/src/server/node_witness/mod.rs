@@ -18,12 +18,12 @@ use hio::current_net_core;
 pub(in crate::server) use relay::WitnessLeaseOp;
 #[cfg(feature = "role-consensus")]
 pub(in crate::server) use relay::WitnessTopoSync;
-#[cfg(feature = "role-consensus")]
-pub use relay::cluster_memento_node_id;
 pub use relay::{
   WitnessCtrlCmd, WitnessCtrlRx, WitnessCtrlTx, WitnessRelayMesh, WitnessStatus,
   cluster_spi_node_id, witness_ctrl_channel,
 };
+#[cfg(feature = "role-consensus")]
+pub use relay::{cluster_memento_node_id, witness_peer_endpoint_sets};
 #[cfg(feature = "role-consensus")]
 use {
   anydb_cluster_consensus::{
@@ -39,17 +39,14 @@ use {
     DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, ProposalTicket, Slot as SpiSlot,
     ValueKey as SpiValueKey,
   },
-  anydb_spi_type::{
-    MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, NodeId as SpiNodeId, PlaneMask,
-  },
+  anydb_spi_type::{NodeEndpointSet, NodeId as SpiNodeId},
   hio::PlatDriver,
   hio_chan::{MAsyncTx, mpmc},
   hio_ctrl::ExpBackoff,
   hio_exec::{Either, select, sleep, timeout, try_spawn_local_in},
   hio_sync::AbortSource,
-  ihash::{HashMap, HashMapExt, hash64},
+  ihash::hash64,
   quepaxa_io::{ConsensusCfg, ConsensusErr},
-  transport::resolve_net_class,
 };
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use {
@@ -60,7 +57,10 @@ use {
 use {hio_rpc::PeerRpcConn, transport::PeerWitnessTransport};
 
 #[cfg(feature = "role-consensus")]
-use self::relay::{RelayTopoSink, WitnessCoreExtHandler};
+use self::relay::{
+  RelayTopoSink, WitnessCoreExtHandler, build_control_endpoint_set,
+  witness_peer_endpoint_sets_with_endpoints,
+};
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use super::node::plain_cfg;
 #[cfg(feature = "role-consensus")]
@@ -111,6 +111,11 @@ async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
         committed_slot: witness.committed_slot().map(|s| s.0),
         term: witness.incarnation(),
         member_epoch: witness.cfg_epoch(),
+        local_addr_li: witness
+          .local_addr_li()
+          .iter()
+          .map(ToString::to_string)
+          .collect(),
       };
       send_ctrl_reply("status", reply, Ok(st));
     }
@@ -126,6 +131,22 @@ async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
       });
       send_ctrl_reply("add_candidate", reply, res);
     }
+    WitnessCtrlCmd::AddCandidateEndpoints {
+      peer_id,
+      addr_li,
+      reply,
+    } => {
+      let res = (|| -> Result<()> {
+        let mid = cluster_memento_node_id(peer_id)?;
+        let ep_set = build_control_endpoint_set(addr_li, None)?;
+        witness.add_candidate_endpoints(mid, ep_set).map_err(|err| {
+          Error::Server(format!(
+            "witness add_candidate_endpoints `{peer_id}` failed: {err}"
+          ))
+        })
+      })();
+      send_ctrl_reply("add_candidate_endpoints", reply, res);
+    }
     WitnessCtrlCmd::TrySetPeerAddr {
       peer_id,
       addr,
@@ -139,6 +160,22 @@ async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
         })
       });
       send_ctrl_reply("try_set_peer_addr", reply, res);
+    }
+    WitnessCtrlCmd::TrySetPeerEndpoints {
+      peer_id,
+      addr_li,
+      reply,
+    } => {
+      let res = (|| -> Result<()> {
+        let mid = cluster_memento_node_id(peer_id)?;
+        let ep_set = build_control_endpoint_set(addr_li, None)?;
+        witness.try_set_peer_endpoints(mid, ep_set).map_err(|err| {
+          Error::Server(format!(
+            "witness try_set_peer_endpoints `{peer_id}` failed: {err}"
+          ))
+        })
+      })();
+      send_ctrl_reply("try_set_peer_endpoints", reply, res);
     }
     WitnessCtrlCmd::BeginReconfig {
       target_voters,
@@ -164,6 +201,36 @@ async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
         Err(err) => Err(err),
       };
       send_ctrl_reply("begin_reconfig", reply, outcome);
+    }
+    WitnessCtrlCmd::BeginReconfigEndpoints {
+      target_voter_li,
+      candidate_li,
+      reply,
+    } => {
+      let res = (|| -> Result<_> {
+        let voters = target_voter_li
+          .into_iter()
+          .map(cluster_memento_node_id)
+          .collect::<Result<Vec<_>>>()?;
+        let cands = candidate_li
+          .into_iter()
+          .map(|(id, addr_li)| {
+            Ok((
+              cluster_memento_node_id(id)?,
+              build_control_endpoint_set(addr_li, None)?,
+            ))
+          })
+          .collect::<Result<Vec<_>>>()?;
+        Ok((voters, cands))
+      })();
+      let outcome = match res {
+        Ok((voters, cands)) => witness
+          .begin_reconfig_endpoints(voters, cands)
+          .await
+          .map_err(|err| Error::Server(format!("witness begin_reconfig_endpoints failed: {err}"))),
+        Err(err) => Err(err),
+      };
+      send_ctrl_reply("begin_reconfig_endpoints", reply, outcome);
     }
     WitnessCtrlCmd::RemoveCandidate { peer_id, reply } => {
       let res = cluster_memento_node_id(peer_id).and_then(|mid| {
@@ -210,71 +277,6 @@ fn local_witness_cluster_id(cluster_identity: Option<[u8; 16]>) -> Result<u64> {
     )));
   }
   Ok(id)
-}
-
-#[cfg(feature = "role-consensus")]
-pub fn witness_peer_endpoint_sets(
-  node_id: u32,
-  peer_li: &[(u32, SocketAddr)],
-) -> Result<Vec<(u32, NodeEndpointSet)>> {
-  witness_peer_endpoint_sets_with_endpoints(node_id, peer_li, None)
-}
-
-#[cfg(feature = "role-consensus")]
-fn witness_peer_endpoint_sets_with_endpoints(
-  node_id: u32,
-  peer_li: &[(u32, SocketAddr)],
-  endpoints: Option<&NodeEndpointSet>,
-) -> Result<Vec<(u32, NodeEndpointSet)>> {
-  let mut by_peer: HashMap<u32, Vec<SocketAddr>> = HashMap::new();
-  let mut order = Vec::new();
-  for &(peer_id, addr) in peer_li {
-    if peer_id == 0 {
-      return Err(Error::Invalid(String::from(
-        "cluster node_id must be non-zero",
-      )));
-    }
-    if peer_id == node_id {
-      continue;
-    }
-    let addrs = by_peer.entry(peer_id).or_insert_with(|| {
-      order.push(peer_id);
-      Vec::new()
-    });
-    if !addrs.contains(&addr) {
-      if addrs.len() >= MAX_NODE_ENDPOINTS {
-        return Err(Error::Invalid(format!(
-          "witness peer `{peer_id}` exceeds MAX_NODE_ENDPOINTS ({MAX_NODE_ENDPOINTS})"
-        )));
-      }
-      addrs.push(addr);
-    }
-  }
-  let mut out = Vec::with_capacity(order.len());
-  for peer_id in order {
-    let Some(addrs) = by_peer.remove(&peer_id) else {
-      continue;
-    };
-    let eps = addrs
-      .into_iter()
-      .enumerate()
-      .map(|(idx, addr)| {
-        let weight = 1000_u16.saturating_sub(idx as u16).max(1);
-        NodeEndpoint::new(
-          addr,
-          resolve_net_class(addr, endpoints, 2),
-          PlaneMask::CONTROL,
-          idx as u8,
-          weight,
-        )
-        .map_err(|err| Error::Invalid(format!("invalid witness endpoint `{addr}`: {err}")))
-      })
-      .collect::<Result<Vec<_>>>()?;
-    let set = NodeEndpointSet::new(eps)
-      .map_err(|err| Error::Invalid(format!("invalid witness endpoint set: {err}")))?;
-    out.push((peer_id, set));
-  }
-  Ok(out)
 }
 
 #[cfg(feature = "role-consensus")]

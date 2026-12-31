@@ -4,9 +4,13 @@ use anydb_spi_cron::{
   CronAction, CronAlterReq, CronClaimReq, CronEngineKind, CronErr, CronJobMeta, CronPruneReq,
   CronResult, CronRunStatus, CronScheduleReq, CronService, CronStore, CronTarget,
 };
+use anydb_spi_kv::KvErr;
 use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 
-use super::common::{RecordingErrorSink, block_on, box_fut};
+use super::{
+  commit_faults::CommitFaultKvStore,
+  common::{RecordingErrorSink, block_on, box_fut},
+};
 
 #[derive(Clone, Copy, Default)]
 struct NoopTarget;
@@ -499,5 +503,69 @@ fn prune_runs_skips_unexpired_orphaned_runs() {
       .await
       .unwrap();
     assert_eq!(kept, 0);
+  }));
+}
+
+#[test]
+fn prune_runs_propagates_rollback_error_on_empty_and_unmutated_pages() {
+  block_on(box_fut(async {
+    let kv = CommitFaultKvStore::new(1);
+    let store = KvCronStore::new(kv.clone());
+    let tenant = TenantId::new(46).unwrap();
+
+    kv.inject_next_rollback_err(KvErr::KeyLocked);
+    let empty_err = store
+      .prune_runs(CronPruneReq {
+        tenant_id: tenant,
+        job_id: None,
+        before_fire_sec: None,
+      })
+      .await
+      .unwrap_err();
+    assert_eq!(empty_err, CronErr::KeyLocked);
+
+    let job_id = store
+      .schedule(CronScheduleReq {
+        tenant_id: tenant,
+        username: Box::from("alice"),
+        name: Some(Box::from("rollback-prune")),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: engine_action("alice", "SELECT 1"),
+        active: true,
+        now_sec: 0,
+      })
+      .await
+      .unwrap();
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      NoopTarget,
+      RecordingErrorSink::default(),
+    );
+    assert_eq!(sched.tick(60, 4).await.unwrap().succeeded, 1);
+
+    kv.inject_next_rollback_err(KvErr::StaleEpoch {
+      expected: Epoch::new(2),
+      actual: Epoch::new(1),
+    });
+    let unmutated_err = store
+      .prune_runs(CronPruneReq {
+        tenant_id: tenant,
+        job_id: Some(job_id),
+        before_fire_sec: Some(60),
+      })
+      .await
+      .unwrap_err();
+    assert_eq!(unmutated_err, CronErr::EpochFenced);
+    assert_eq!(
+      store
+        .list_runs(tenant, job_id, None, 10)
+        .await
+        .unwrap()
+        .len(),
+      1
+    );
   }));
 }

@@ -133,7 +133,9 @@ fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 1);
 
-    let past = Instant::now() - Duration::from_millis(1);
+    // Align the expired deadline with `now_instant()`, which `ExecContext`
+    // checks inside `MockRuntime` instead of raw `Instant::now()`.
+    let past = now_instant() - Duration::from_millis(1);
     let mut timed = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::new(
       Some(past),
       None,

@@ -384,7 +384,7 @@ pub(crate) async fn send(
   body: &[u8],
 ) -> HttpResp {
   let host = addr.to_string();
-  send_signed(addr, &host, method, path, creds, hdrs, body).await
+  send_signed((addr, &host), method, path, creds, hdrs, body).await
 }
 
 pub(crate) async fn put(

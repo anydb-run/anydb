@@ -2,14 +2,9 @@
 
 //! Aggregation, grouping sets, windows and recursive CTEs.
 
-use std::{
-  cell::RefCell,
-  error,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, error, rc::Rc, time::Duration};
 
-use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlDecimal, TimeoutBudget};
+use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlDecimal, TimeoutBudget, now_instant};
 use anydb_exec::{
   AggSpec, AggregateExec, BoundScalar, DataRow, DeltaExec, Error, ExecContext, FilterExec,
   FrameBound, FrameSpec, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec,

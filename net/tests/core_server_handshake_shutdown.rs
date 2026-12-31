@@ -23,6 +23,52 @@ use hio_sync::AbortToken;
 
 const FAST_LIMIT: Duration = Duration::from_millis(500);
 
+/// Raises the soft open-file limit so the handshake cap test can hold all sockets.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn raise_nofile() {
+  // `RLIMIT_NOFILE` selector from `<sys/resource.h>` (8 on macOS, 7 on Linux).
+  let rlimit_nofile = if cfg!(target_os = "macos") { 8 } else { 7 };
+  /// Soft limit covering `CoreCfg::MAX_HANDSHAKE_CNT` server + client sockets and runtime descriptors.
+  const NOFILE_MIN: u64 = 8192;
+
+  /// Mirror of the C `struct rlimit` on 64-bit Linux and macOS.
+  #[repr(C)]
+  struct Rlimit {
+    /// Current soft limit.
+    rlim_cur: u64,
+    /// Ceiling the soft limit may be raised to.
+    rlim_max: u64,
+  }
+
+  unsafe extern "C" {
+    fn getrlimit(resource: i32, lim: *mut Rlimit) -> i32;
+    fn setrlimit(resource: i32, lim: *const Rlimit) -> i32;
+  }
+
+  let mut lim = Rlimit {
+    rlim_cur: 0,
+    rlim_max: 0,
+  };
+  // SAFETY: `rlimit_nofile` selects `RLIMIT_NOFILE` and `lim` is a live,
+  // aligned `struct rlimit`; `Rlimit` mirrors that layout (two `rlim_t`,
+  // `u64` on 64-bit Linux/macOS), so the kernel writes only those two fields.
+  if unsafe { getrlimit(rlimit_nofile, &raw mut lim) } != 0 {
+    return;
+  }
+  let target = NOFILE_MIN.min(lim.rlim_max);
+  if lim.rlim_cur >= target {
+    return;
+  }
+  lim.rlim_cur = target;
+  // SAFETY: `rlimit_nofile` selects `RLIMIT_NOFILE` and `lim` is a live,
+  // aligned `struct rlimit` in that same layout; `rlim_cur` was clamped to
+  // `rlim_max`, so the new soft limit is valid.
+  let _ = unsafe { setrlimit(rlimit_nofile, &raw const lim) };
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn raise_nofile() {}
+
 #[ctor::ctor(unsafe)]
 fn init() {
   log_init::init();
@@ -107,6 +153,7 @@ impl ProtocolServerSpi for SlowHandler {
 
 #[hio::test]
 async fn accept_boundary_caps_pending_handshake() -> io::Result<()> {
+  raise_nofile();
   let cap = CoreCfg::MAX_HANDSHAKE_CNT;
   let stop = Shutdown::new();
   let listener = NetListener::bind_tcp(

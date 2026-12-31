@@ -16,6 +16,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  health::{DriveHealth, DriveHealthTracker},
   hedged::{
     CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
   },
@@ -179,16 +180,35 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
+    // Prioritize Healthy drives ahead of Degraded (and any fallback CircuitOpen) drives
+    // while preserving original shard order within each health tier.
     let mut candidates = Vec::with_capacity(total_slots);
-    for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
-      if let Some(ctx) = drive_opt.as_ref() {
-        candidates.push(HedgeCandidate {
+    let mut degraded = Vec::new();
+    let mut circuit_open = Vec::new();
+    {
+      let st = self.state.borrow();
+      for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
+        let Some(ctx) = drive_opt.as_ref() else {
+          continue;
+        };
+        let cand = HedgeCandidate {
           shard_idx,
           endpoint: ep.as_ref(),
           ctx,
-        });
+        };
+        match st
+          .health_map
+          .get(ep.as_ref())
+          .map_or(DriveHealth::Healthy, DriveHealthTracker::health)
+        {
+          DriveHealth::Healthy => candidates.push(cand),
+          DriveHealth::Degraded => degraded.push(cand),
+          DriveHealth::CircuitOpen => circuit_open.push(cand),
+        }
       }
     }
+    candidates.extend(degraded);
+    candidates.extend(circuit_open);
 
     let req = ShardReadReq {
       key,

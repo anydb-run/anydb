@@ -277,12 +277,16 @@ mod admin_http_auth_matrix {
               committed_slot: Some(1),
               term: 1,
               member_epoch: 0,
+              local_addr_li: vec![String::from("127.0.0.1:19000")],
             }))
             .await;
         }
         WitnessCtrlCmd::AddCandidate { reply, .. }
+        | WitnessCtrlCmd::AddCandidateEndpoints { reply, .. }
         | WitnessCtrlCmd::TrySetPeerAddr { reply, .. }
+        | WitnessCtrlCmd::TrySetPeerEndpoints { reply, .. }
         | WitnessCtrlCmd::BeginReconfig { reply, .. }
+        | WitnessCtrlCmd::BeginReconfigEndpoints { reply, .. }
         | WitnessCtrlCmd::RemoveCandidate { reply, .. } => {
           let _ = reply.send(Ok(())).await;
         }

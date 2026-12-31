@@ -14,6 +14,8 @@ use crate::notify_support::{
   put_notify_ok, put_object_ok, register_generic_put_rule, setup_user, start_gateway,
 };
 
+const CDC_STALE_WAIT: Duration = Duration::from_millis(60);
+
 /// Runs the full delete/recreate, multi-core, generic-rule, and restart scenario.
 pub async fn run_binding_isolation_scenario() {
   let kv = MemKvStore::new();
@@ -54,6 +56,8 @@ pub async fn run_binding_isolation_scenario() {
     "ops/t1-prefix",
   )
   .await;
+  // Let existing gateways cross the 50ms CDC staleness window before reading/staging rules.
+  sleep(CDC_STALE_WAIT).await;
   check_notify(
     NotifyEndpoint {
       addr: addr1,
@@ -144,6 +148,8 @@ pub async fn run_binding_isolation_scenario() {
   ));
   put_bucket_ok(addr1, &host1, bkt, &t1).await;
   assert_ne!(old_id, bucket_id(&plane, t1.tenant_id, bkt).await);
+  // Let peer gateway core (gw2) sync the bucket-deletion rule removal via CDC.
+  sleep(CDC_STALE_WAIT).await;
   let gateways = [
     (addr1, host1.as_str(), "gw1"),
     (addr2, host2.as_str(), "gw2"),
@@ -207,6 +213,8 @@ pub async fn run_binding_isolation_scenario() {
     &notify_xml(&[("/ops/new-b", "events/")]),
   )
   .await;
+  // Let peer gateway core (gw1) sync the newly registered rule via CDC.
+  sleep(CDC_STALE_WAIT).await;
   for (addr, host, label) in gateways {
     let got = get_notify(addr, host, bkt, &t1).await;
     assert_notify_xml(

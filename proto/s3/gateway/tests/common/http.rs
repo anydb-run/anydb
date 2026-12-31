@@ -47,8 +47,7 @@ pub async fn send_req(req: SignedHttpReq<'_>) -> HttpResp {
 }
 
 pub async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
+  (addr, host): (SocketAddr, &str),
   method: &str,
   target: &str,
   creds: (&str, &[u8]),

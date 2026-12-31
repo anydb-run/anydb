@@ -83,6 +83,7 @@ async fn exec_ok(session: &mut MockSession, sql: &str) -> Result<String, Box<dyn
     Some(ExecOutput::CopyOut(_)) => Ok(String::new()),
     Some(ExecOutput::CopyIn { .. }) => Ok(String::from("COPY")),
     Some(ExecOutput::RowSet(batch)) => Ok(batch.cmd_tag.into_owned()),
+    Some(ExecOutput::FlatRowSet(batch)) => Ok(batch.cmd_tag.into_owned()),
     None => Ok(String::new()),
   }
 }

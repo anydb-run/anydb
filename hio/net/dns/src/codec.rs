@@ -17,6 +17,7 @@ use dns_wire::{
 use hio_buf::LocalBufMut;
 use hio_exec::salt::splitmix64;
 use ihash::IBuildHasher;
+use smallvec::SmallVec;
 
 use crate::{
   AddrList,
@@ -41,6 +42,8 @@ pub(crate) const MAX_LABEL_LEN: usize = WIRE_MAX_LABEL_LEN;
 pub(crate) const MAX_NAME_LEN: usize = WIRE_MAX_NAME_LEN;
 /// Maximum compression-pointer hops accepted while reading one name.
 pub const MAX_PTR_JUMP: u16 = WIRE_MAX_PTR_JUMP as u16;
+/// Maximum CNAME indirection depth followed per DNS lookup.
+pub const MAX_CNAME_DEPTH: usize = 8;
 /// Upper bound enforced on cached positive and negative DNS record TTLs (24 hours).
 pub const MAX_CACHE_TTL_SEC: u32 = 86_400;
 /// Response code meaning the queried domain does not exist.
@@ -255,15 +258,28 @@ pub(crate) fn encode_query_raw(
   qtype_code: u16,
   dnssec: bool,
 ) -> Result<usize> {
-  let name = match host.strip_suffix('.') {
-    Some(stripped) => stripped,
-    None => host,
-  };
+  let name = strip_trailing_dot(host);
   // The validated wire form fits the advertised datagram.
   const _: () = assert!(
     HEADER_LEN + MAX_NAME_LEN + QTAIL_LEN + EDNS_OPT_LEN <= MAX_PKT_LEN,
     "a validated query always fits the advertised EDNS0 datagram"
   );
+  let mut wire_len = 1usize; // Terminating root octet.
+  for label in name.split('.') {
+    let len = label.len();
+    if len == 0
+      || len > MAX_LABEL_LEN
+      || label
+        .bytes()
+        .any(|b| !b.is_ascii() || b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+      return Err(DnsError::InvalidName);
+    }
+    wire_len += 1 + len;
+    if wire_len > MAX_NAME_LEN {
+      return Err(DnsError::InvalidName);
+    }
+  }
   // The question starts at the current length, so a caller may keep a prefix.
   let start = buf.len();
   let header = Header {
@@ -278,17 +294,8 @@ pub(crate) fn encode_query_raw(
   let mut head = [0u8; HEADER_LEN];
   header.encode(&mut head);
   buf.put_slice(&head);
-  let mut wire_len = 1usize; // Terminating root octet.
   for label in name.split('.') {
-    let len = label.len();
-    if len == 0 || len > MAX_LABEL_LEN || label.bytes().any(|byte| byte == 0) {
-      return Err(DnsError::InvalidName);
-    }
-    wire_len += 1 + len;
-    if wire_len > MAX_NAME_LEN {
-      return Err(DnsError::InvalidName);
-    }
-    buf.put_u8(len as u8);
+    buf.put_u8(label.len() as u8);
     buf.put_slice(label.as_bytes());
   }
   buf.put_u8(0);
@@ -302,6 +309,51 @@ pub(crate) fn encode_query_raw(
   buf.put_slice(&edns_ttl.to_be_bytes());
   buf.put_slice(&0u16.to_be_bytes());
   Ok(buf.len() - start)
+}
+
+/// Strips at most one trailing root dot from a domain name.
+#[inline]
+pub(crate) fn strip_trailing_dot(name: &str) -> &str {
+  name.strip_suffix('.').unwrap_or(name)
+}
+
+/// Compares two domain names case-insensitively while ignoring a trailing dot.
+#[inline]
+fn owner_eq(a: &str, b: &str) -> bool {
+  strip_trailing_dot(a).eq_ignore_ascii_case(strip_trailing_dot(b))
+}
+
+/// Validates the uncompressed question prefix of a truncated (`TC=1`) UDP reply.
+pub(crate) fn validate_truncated_question(
+  pkt: &[u8],
+  expected_name: &str,
+  qtype_code: u16,
+) -> Result<()> {
+  let mut pos = HEADER_LEN;
+  for exp_label in strip_trailing_dot(expected_name)
+    .as_bytes()
+    .split(|&b| b == b'.')
+  {
+    let &len_byte = pkt.get(pos).ok_or(DnsError::MalformedPkt)?;
+    let label_len = usize::from(len_byte);
+    if len_byte == 0 || (len_byte & 0xc0) != 0 || label_len > MAX_LABEL_LEN {
+      return Err(DnsError::MalformedPkt);
+    }
+    let end = pos + 1 + label_len;
+    let label = pkt.get(pos + 1..end).ok_or(DnsError::MalformedPkt)?;
+    if !label.eq_ignore_ascii_case(exp_label) {
+      return Err(DnsError::MalformedPkt);
+    }
+    pos = end;
+  }
+  let tail = pkt.get(pos..pos + 5).ok_or(DnsError::MalformedPkt)?;
+  if tail[0] != 0
+    || u16::from_be_bytes([tail[1], tail[2]]) != qtype_code
+    || u16::from_be_bytes([tail[3], tail[4]]) != CLASS_IN
+  {
+    return Err(DnsError::MalformedPkt);
+  }
+  Ok(())
 }
 
 /// Header fields and timings shared by the reply decoders.
@@ -318,6 +370,8 @@ struct ReplyHead {
   min_ttl: u32,
   /// RFC 2308 negative TTL from the authority SOA, capped at [`MAX_CACHE_TTL_SEC`].
   neg_ttl: Option<u32>,
+  /// Terminal CNAME target when the reply carried a CNAME referral without target RRs.
+  cname_target: Option<String>,
 }
 
 /// Combines the 4-bit header RCODE with the upper 8-bit extended RCODE from the
@@ -377,10 +431,11 @@ pub(crate) fn validate_msg_question(
 
 /// Extracts the cacheable TTL from a validated reply message, capped at [`MAX_CACHE_TTL_SEC`].
 pub(crate) fn msg_cache_ttl(msg: &Message) -> u32 {
-  let Ok(head) = extract_msg_answers(msg, 0, |_| Ok(())) else {
+  let qtype_code = msg.question_li.first().map_or(0, |q| q.qtype);
+  let Ok(head) = extract_msg_answers(msg, qtype_code, |_| Ok(())) else {
     return 0;
   };
-  if head.truncated {
+  if head.truncated || head.cname_target.is_some() {
     return 0;
   }
   if head.answer_seen {
@@ -409,18 +464,71 @@ fn extract_msg_answers(
       answer_seen: false,
       min_ttl: 0,
       neg_ttl: None,
+      cname_target: None,
     });
   }
   let mut min_ttl = MAX_CACHE_TTL_SEC;
   let mut answer_seen = false;
-  for rr in &msg.answer_li {
-    let rtype = rr.rtype();
-    if rtype != QType::Opt.code() {
-      answer_seen = true;
-      min_ttl = min_ttl.min(rr.ttl.min(MAX_CACHE_TTL_SEC));
+  let mut cname_target: Option<String> = None;
+  let qname = msg
+    .question_li
+    .first()
+    .map_or("", |q| strip_trailing_dot(&q.name));
+  if qname.is_empty() {
+    for rr in &msg.answer_li {
+      let rtype = rr.rtype();
+      if rtype != QType::Opt.code() {
+        answer_seen = true;
+        min_ttl = min_ttl.min(rr.ttl.min(MAX_CACHE_TTL_SEC));
+      }
+      if rr.rclass == CLASS_IN && rtype == qtype_code {
+        on_record(&rr.rdata)?;
+      }
     }
-    if rr.rclass == CLASS_IN && rtype == qtype_code {
-      on_record(&rr.rdata)?;
+  } else {
+    let mut cur_owner = qname;
+    let mut visited: SmallVec<[&str; MAX_CNAME_DEPTH + 1]> = SmallVec::new();
+    visited.push(cur_owner);
+    for depth in 0..=MAX_CNAME_DEPTH {
+      let mut matched = false;
+      for rr in &msg.answer_li {
+        if rr.rclass == CLASS_IN && rr.rtype() == qtype_code && owner_eq(&rr.name, cur_owner) {
+          matched = true;
+          answer_seen = true;
+          min_ttl = min_ttl.min(rr.ttl.min(MAX_CACHE_TTL_SEC));
+          on_record(&rr.rdata)?;
+        }
+      }
+      if matched {
+        cname_target = None;
+        break;
+      }
+      let next_cname = msg.answer_li.iter().find_map(|rr| {
+        if rr.rclass == CLASS_IN
+          && owner_eq(&rr.name, cur_owner)
+          && let RData::Cname(target) = &rr.rdata
+        {
+          return Some((rr.ttl, target.as_str()));
+        }
+        None
+      });
+      let Some((cname_ttl, target)) = next_cname else {
+        break;
+      };
+      let next_owner = strip_trailing_dot(target);
+      if next_owner.is_empty()
+        || visited.iter().any(|v| v.eq_ignore_ascii_case(next_owner))
+        || depth == MAX_CNAME_DEPTH
+      {
+        return Err(DnsError::MalformedPkt);
+      }
+      answer_seen = true;
+      min_ttl = min_ttl.min(cname_ttl.min(MAX_CACHE_TTL_SEC));
+      visited.push(next_owner);
+      cur_owner = next_owner;
+      if rcode == RCode::NoError.code() {
+        cname_target = Some(next_owner.to_owned());
+      }
     }
   }
   // RFC 2308 section 5: the authority SOA bounds how long a negative answer is
@@ -441,6 +549,7 @@ fn extract_msg_answers(
     answer_seen,
     min_ttl: if answer_seen { min_ttl } else { 0 },
     neg_ttl,
+    cname_target,
   })
 }
 
@@ -462,13 +571,27 @@ fn parse_header_answer(
   }
   if header.is_tc() {
     // Reject syntactically complete truncated replies that carry an extended
-    // error RCODE or duplicate OPT record instead of misclassifying them as TC.
+    // error RCODE, duplicate OPT record, or mismatched question.
     if let Ok(msg) = Message::decode(pkt) {
+      validate_msg_question(&msg, expected_id, expected_name, qtype_code)?;
       let full = full_rcode(&msg)?;
       if full != u16::from(RCode::NoError.code()) && full != u16::from(RCode::NxDomain.code()) {
         return Err(DnsError::ServerFail);
       }
+      return Ok(ReplyHead {
+        truncated: true,
+        ad: header.is_ad(),
+        rcode: full as u8,
+        answer_seen: false,
+        min_ttl: 0,
+        neg_ttl: None,
+        cname_target: None,
+      });
     }
+    if header.qdcount != 1 {
+      return Err(DnsError::MalformedPkt);
+    }
+    validate_truncated_question(pkt, expected_name, qtype_code)?;
     return Ok(ReplyHead {
       truncated: true,
       ad: header.is_ad(),
@@ -476,11 +599,42 @@ fn parse_header_answer(
       answer_seen: false,
       min_ttl: 0,
       neg_ttl: None,
+      cname_target: None,
     });
   }
   let msg = Message::decode(pkt).map_err(|_| DnsError::MalformedPkt)?;
   validate_msg_question(&msg, expected_id, expected_name, qtype_code)?;
   extract_msg_answers(&msg, qtype_code, on_record)
+}
+
+/// Decodes address records and any unresolved CNAME target from an already-validated [`Message`].
+pub(crate) fn decode_reply_msg_with_cname(
+  msg: &Message,
+  expected_qtype: AddrQType,
+) -> Result<(DnsReply, Option<String>)> {
+  let mut addr_li = AddrList::new();
+  let head = extract_msg_answers(msg, expected_qtype.code(), |rdata| {
+    let addr = match rdata {
+      RData::A(octet) => IpAddr::V4(Ipv4Addr::from(*octet)),
+      RData::Aaaa(octet) => IpAddr::V6(Ipv6Addr::from(*octet)),
+      // Only an address record of the requested family reaches this closure.
+      _ => return Err(DnsError::MalformedPkt),
+    };
+    if !addr_li.contains(&addr) {
+      addr_li.push(addr);
+    }
+    Ok(())
+  })?;
+  Ok((
+    DnsReply {
+      truncated: head.truncated,
+      rcode: head.rcode,
+      min_ttl: head.min_ttl,
+      neg_ttl: head.neg_ttl,
+      addr_li,
+    },
+    head.cname_target,
+  ))
 }
 
 /// Parses one reply datagram into its address records.

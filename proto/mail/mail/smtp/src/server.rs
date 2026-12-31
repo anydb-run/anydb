@@ -260,6 +260,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
                 }
               } else {
                 bad_cmd_cnt = 0;
+                state.reset_tx();
                 state.ehlo = Some(arg.to_owned());
                 let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
                 reply_buf.extend_from_slice(&reply);
@@ -274,6 +275,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
                 }
               } else {
                 bad_cmd_cnt = 0;
+                state.reset_tx();
                 state.ehlo = Some(arg.to_owned());
                 let reply = format_reply_line(250, &self.cfg.hostname);
                 reply_buf.extend_from_slice(&reply);
@@ -516,6 +518,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
                 }
               } else {
                 bad_cmd_cnt = 0;
+                state.reset_tx();
                 state.ehlo = Some(arg.to_owned());
                 let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
                 reply_buf.extend_from_slice(&reply);
@@ -530,6 +533,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
                 }
               } else {
                 bad_cmd_cnt = 0;
+                state.reset_tx();
                 state.ehlo = Some(arg.to_owned());
                 let reply = format_reply_line(250, &self.cfg.hostname);
                 reply_buf.extend_from_slice(&reply);

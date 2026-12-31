@@ -136,7 +136,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ar32-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ar32-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -164,8 +164,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
     .collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar32-bkt/ssec-1m.bin",
       creds,
@@ -178,8 +177,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   );
 
   let init_single = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar32-bkt/dst-single.bin?uploads",
     creds,
@@ -192,8 +190,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
 
   obj.reset_counters();
   let copy_single = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar32-bkt/dst-single.bin?partNumber=1&uploadId={uid_single}"),
     creds,
@@ -241,8 +238,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar32-bkt/dst-single.bin?uploadId={uid_single}"),
       creds,
@@ -254,8 +250,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
     200
   );
   let got_single = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ar32-bkt/dst-single.bin",
     creds,
@@ -268,8 +263,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
 
   // 2. Multi-part SSECMP01 source (8 x 128 KiB = 1 MiB): copy bytes=65536-131071.
   let init_mp_src = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar32-bkt/ssec-mp.bin?uploads",
     creds,
@@ -289,8 +283,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
       .collect();
     src_full.extend_from_slice(&part_data);
     let up = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar32-bkt/ssec-mp.bin?partNumber={pn}&uploadId={uid_mp_src}"),
       creds,
@@ -307,8 +300,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   comp_mp_src.push_str("</CompleteMultipartUpload>");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar32-bkt/ssec-mp.bin?uploadId={uid_mp_src}"),
       creds,
@@ -321,8 +313,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   );
 
   let init_mp_dst = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar32-bkt/dst-mp.bin?uploads",
     creds,
@@ -335,8 +326,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
 
   obj.reset_counters();
   let copy_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar32-bkt/dst-mp.bin?partNumber=1&uploadId={uid_mp_dst}"),
     creds,
@@ -384,8 +374,7 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar32-bkt/dst-mp.bin?uploadId={uid_mp_dst}"),
       creds,
@@ -396,7 +385,15 @@ async fn ar32_02_upload_part_copy_ssec_chunked_and_mp_read_only_target_chunks() 
     .status,
     200
   );
-  let got_mp = send_signed(addr, &host, "GET", "/ar32-bkt/dst-mp.bin", creds, &[], b"").await;
+  let got_mp = send_signed(
+    (addr, &host),
+    "GET",
+    "/ar32-bkt/dst-mp.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_mp.status, 200);
   assert_eq!(got_mp.body, want_slice_mp);
 
@@ -433,7 +430,7 @@ async fn ar32_02_plaintext_upload_part_copy_rejects_short_read_without_committin
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/plain-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/plain-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -441,8 +438,7 @@ async fn ar32_02_plaintext_upload_part_copy_rejects_short_read_without_committin
   let payload = vec![0x5c_u8; 128 * 1024];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/plain-bkt/src.bin",
       creds,
@@ -455,8 +451,7 @@ async fn ar32_02_plaintext_upload_part_copy_rejects_short_read_without_committin
   );
 
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/plain-bkt/dst.bin?uploads",
     creds,
@@ -469,8 +464,7 @@ async fn ar32_02_plaintext_upload_part_copy_rejects_short_read_without_committin
 
   obj.short_read_by_one.set(true);
   let failed_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/plain-bkt/dst.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -492,8 +486,7 @@ async fn ar32_02_plaintext_upload_part_copy_rejects_short_read_without_committin
   );
 
   let list_parts = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/plain-bkt/dst.bin?uploadId={uid}"),
     creds,

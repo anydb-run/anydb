@@ -6,7 +6,8 @@ impl<B: KvStore> TableScanExec<B> {
     projection: Vec<ColId>,
     out_ty: Vec<SqlType>,
   ) -> Self {
-    let pending = DataChunk::new(out_ty.clone());
+    let out_ty = SharedColTy::from_vec(out_ty);
+    let pending = DataChunk::new_shared(&out_ty);
     Self {
       store_li: vec![store],
       store_idx: 0,
@@ -199,7 +200,13 @@ impl<B: KvStore> TableScanExec<B> {
       return None;
     }
     let store = self.store_li.into_iter().next()?;
-    Some((store, self.txn, self.projection, self.residual, self.out_ty))
+    Some((
+      store,
+      self.txn,
+      self.projection,
+      self.residual,
+      self.out_ty.to_vec(),
+    ))
   }
 
   /// Releases internal parts for upgrading a carrier `TableScanExec` to `IndexMergeExec`.
@@ -212,7 +219,13 @@ impl<B: KvStore> TableScanExec<B> {
       return None;
     }
     let store = self.store_li.into_iter().next()?;
-    Some((store, self.txn, self.projection, self.residual, self.out_ty))
+    Some((
+      store,
+      self.txn,
+      self.projection,
+      self.residual,
+      self.out_ty.to_vec(),
+    ))
   }
 
   fn advance_cursor(&mut self) {
@@ -284,7 +297,7 @@ impl<B: KvStore> TableScanExec<B> {
       0
     };
     self.emitted = 0;
-    self.pending = DataChunk::new(self.out_ty.clone());
+    self.pending = DataChunk::new_shared(&self.out_ty);
     self.page_cursor = None;
     self.row_seq = 0;
     self.done = false;

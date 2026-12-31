@@ -14,7 +14,7 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
   let body = vec![b'x'; 64 * 1024];
   let src = "/publish/src";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/publish", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/publish", creds, &[], b"")
       .await
       .status,
     200
@@ -22,7 +22,7 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
 
   // The same HTTP status for a definite abort must still clean up the rejected body.
   kv.fault.set(Some(PublishFault::Reject));
-  let rejected = send_signed(addr, &host, "PUT", src, creds, &[], &body).await;
+  let rejected = send_signed((addr, &host), "PUT", src, creds, &[], &body).await;
   assert_s3_err(&rejected, 500, "InternalError", "rejected PUT");
   assert!(kv.fault.take().is_none());
   assert!(
@@ -35,10 +35,10 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
   );
 
   kv.fault.set(Some(PublishFault::Lost));
-  let put = send_signed(addr, &host, "PUT", src, creds, &[], &body).await;
+  let put = send_signed((addr, &host), "PUT", src, creds, &[], &body).await;
   assert_s3_err(&put, 500, "InternalError", "PUT");
   assert!(kv.fault.take().is_none());
-  let read = send_signed(addr, &host, "GET", src, creds, &[], b"").await;
+  let read = send_signed((addr, &host), "GET", src, creds, &[], b"").await;
   assert_eq!(read.status, 200);
   assert_eq!(read.body, body);
 
@@ -56,10 +56,18 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
     ),
   ];
   kv.fault.set(Some(PublishFault::Lost));
-  let copied = send_signed(addr, &host, "PUT", "/publish/copy", creds, &copy, b"").await;
+  let copied = send_signed((addr, &host), "PUT", "/publish/copy", creds, &copy, b"").await;
   assert_s3_err(&copied, 500, "InternalError", "CopyObject");
   assert!(kv.fault.take().is_none());
-  let read = send_signed(addr, &host, "GET", "/publish/copy", creds, &copy[1..], b"").await;
+  let read = send_signed(
+    (addr, &host),
+    "GET",
+    "/publish/copy",
+    creds,
+    &copy[1..],
+    b"",
+  )
+  .await;
   assert_eq!(read.status, 200);
   assert_eq!(read.body, body);
 
@@ -69,8 +77,7 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
     ("/publish/copied", &copy[..1], b"".as_slice()),
   ] {
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("{path}?uploads"),
       creds,
@@ -82,8 +89,7 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
     let target = format!("{path}?uploadId={uid}");
     kv.fault.set(Some(PublishFault::Lost));
     let part = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("{path}?partNumber=1&uploadId={uid}"),
       creds,
@@ -93,7 +99,7 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
     .await;
     assert_s3_err(&part, 500, "InternalError", "part publication");
     assert!(kv.fault.take().is_none());
-    let list = send_signed(addr, &host, "GET", &target, creds, &[], b"").await;
+    let list = send_signed((addr, &host), "GET", &target, creds, &[], b"").await;
     let etag = xml_tag(list.body_str(), "ETag")
       .expect("part etag")
       .replace("&quot;", "");
@@ -101,10 +107,10 @@ async fn object_and_part_publication_survive_lost_commit_reply() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
     kv.fault.set(Some(PublishFault::Lost));
-    let complete = send_signed(addr, &host, "POST", &target, creds, &[], xml.as_bytes()).await;
+    let complete = send_signed((addr, &host), "POST", &target, creds, &[], xml.as_bytes()).await;
     assert_s3_err(&complete, 500, "InternalError", "CompleteMultipartUpload");
     assert!(kv.fault.take().is_none());
-    let read = send_signed(addr, &host, "GET", path, creds, &[], b"").await;
+    let read = send_signed((addr, &host), "GET", path, creds, &[], b"").await;
     assert_eq!(read.status, 200);
     assert_eq!(read.body, body);
   }
@@ -123,45 +129,53 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
   let creds = (ak.as_str(), sk.as_slice());
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), MemObjStore::new(), None).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/single", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/single", creds, &[], b"")
       .await
       .status,
     200
   );
   let limit = b"<QuotaConfiguration><MaxLogicalBytes>1000</MaxLogicalBytes><MaxObjectCount>1</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/single?quota", creds, &[], limit)
+    send_signed((addr, &host), "PUT", "/single?quota", creds, &[], limit)
       .await
       .status,
     200
   );
   kv.fault.set(Some(PublishFault::Reject));
-  let rejected = send_signed(addr, &host, "PUT", "/single/rejected", creds, &[], b"none").await;
+  let rejected = send_signed(
+    (addr, &host),
+    "PUT",
+    "/single/rejected",
+    creds,
+    &[],
+    b"none",
+  )
+  .await;
   assert_s3_err(&rejected, 500, "InternalError", "aborted PUT");
   kv.fault.set(Some(PublishFault::Lost));
-  let lost = send_signed(addr, &host, "PUT", "/single/a", creds, &[], b"held").await;
+  let lost = send_signed((addr, &host), "PUT", "/single/a", creds, &[], b"held").await;
   assert_s3_err(&lost, 500, "InternalError", "first PUT");
   assert_eq!(
-    send_signed(addr, &host, "GET", "/single/a", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/single/a", creds, &[], b"")
       .await
       .body,
     b"held"
   );
-  let second = send_signed(addr, &host, "PUT", "/single/b", creds, &[], b"more").await;
+  let second = send_signed((addr, &host), "PUT", "/single/b", creds, &[], b"more").await;
   assert_s3_err(&second, 507, "QuotaExceeded", "second PUT");
-  let usage = send_signed(addr, &host, "GET", "/single?usage", creds, &[], b"").await;
+  let usage = send_signed((addr, &host), "GET", "/single?usage", creds, &[], b"").await;
   assert_eq!(
     xml_tag(usage.body_str(), "ObjectCount").as_deref(),
     Some("1")
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/single/a", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/single/a", creds, &[], b"")
       .await
       .status,
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/single/b", creds, &[], b"more")
+    send_signed((addr, &host), "PUT", "/single/b", creds, &[], b"more")
       .await
       .status,
     200
@@ -173,17 +187,17 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
     Rc::clone(&ready),
     Rc::clone(&resume),
   )));
-  let overwrite = send_signed(addr, &host, "PUT", "/single/b", creds, &[], b"next");
+  let overwrite = send_signed((addr, &host), "PUT", "/single/b", creds, &[], b"next");
   let replace = async {
     ready.notified().await;
     assert_eq!(
-      send_signed(addr, &host, "DELETE", "/single/b", creds, &[], b"")
+      send_signed((addr, &host), "DELETE", "/single/b", creds, &[], b"")
         .await
         .status,
       204
     );
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/single/c", creds, &[], b"held")
+      send_signed((addr, &host), "PUT", "/single/c", creds, &[], b"held")
         .await
         .status,
       200
@@ -193,7 +207,7 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
   let (retried, ()) = hio::join(overwrite, replace).await;
   assert_s3_err(&retried, 507, "QuotaExceeded", "retry after replacement");
   assert_eq!(
-    send_signed(addr, &host, "GET", "/single/b", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/single/b", creds, &[], b"")
       .await
       .status,
     404
@@ -205,18 +219,18 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
     Rc::clone(&ready),
     Rc::clone(&resume),
   )));
-  let overwrite = send_signed(addr, &host, "PUT", "/single/c", creds, &[], b"next");
+  let overwrite = send_signed((addr, &host), "PUT", "/single/c", creds, &[], b"next");
   let clear = async {
     ready.notified().await;
     for path in ["/single/c", "/single?quota"] {
-      let response = send_signed(addr, &host, "DELETE", path, creds, &[], b"").await;
+      let response = send_signed((addr, &host), "DELETE", path, creds, &[], b"").await;
       assert_eq!(response.status, 204);
     }
     resume.notify_one();
   };
   let (stale, ()) = hio::join(overwrite, clear).await;
   assert_s3_err(&stale, 503, "ServiceUnavailable", "stale quota reservation");
-  let fresh = send_signed(addr, &host, "PUT", "/single/c", creds, &[], b"next").await;
+  let fresh = send_signed((addr, &host), "PUT", "/single/c", creds, &[], b"next").await;
   assert_eq!(fresh.status, 200);
   // Both policy changes must wait for the existing publication lock.
   let bucket = plane
@@ -231,7 +245,7 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
       .lock_keys(&[&key], LockMode::Shared, LockWaitPolicy::Block, None)
       .await
       .expect("publication lock");
-    let change = send_signed(addr, &host, method, "/single?quota", creds, &[], body);
+    let change = send_signed((addr, &host), method, "/single?quota", creds, &[], body);
     let release = async {
       timeout(Duration::from_secs(2), async {
         while kv.inner.waiter_cnt_on(&key) == 0 {
@@ -248,20 +262,20 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
   // A lost policy-update reply skips the local notification, but subsequent
   // requests must use the stored policy even on a previously seeded bucket.
   let wide = b"<QuotaConfiguration><MaxLogicalBytes>1000</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
-  let cfg = send_signed(addr, &host, "PUT", "/single?quota", creds, &[], wide).await;
+  let cfg = send_signed((addr, &host), "PUT", "/single?quota", creds, &[], wide).await;
   assert_eq!(cfg.status, 200);
-  let seed = send_signed(addr, &host, "PUT", "/single/c", creds, &[], b"next").await;
+  let seed = send_signed((addr, &host), "PUT", "/single/c", creds, &[], b"next").await;
   assert_eq!(seed.status, 200);
   kv.fault.set(Some(PublishFault::Lost));
-  let lost = send_signed(addr, &host, "PUT", "/single?quota", creds, &[], limit).await;
+  let lost = send_signed((addr, &host), "PUT", "/single?quota", creds, &[], limit).await;
   assert_s3_err(&lost, 500, "InternalError", "lost policy update");
   assert!(kv.fault.take().is_none());
-  let stored = send_signed(addr, &host, "GET", "/single?quota", creds, &[], b"").await;
+  let stored = send_signed((addr, &host), "GET", "/single?quota", creds, &[], b"").await;
   assert_eq!(
     xml_tag(stored.body_str(), "MaxObjectCount").as_deref(),
     Some("1")
   );
-  let denied = send_signed(addr, &host, "PUT", "/single/d", creds, &[], b"oops").await;
+  let denied = send_signed((addr, &host), "PUT", "/single/d", creds, &[], b"oops").await;
   assert_s3_err(&denied, 507, "QuotaExceeded", "persisted policy");
 
   // Both the policy deletion and the following unmetered write lose replies.
@@ -271,20 +285,20 @@ async fn lost_publication_does_not_return_possibly_spent_quota() {
     ("PUT", "/single/unmetered", b"unmetered".as_slice()),
   ] {
     kv.fault.set(Some(PublishFault::Lost));
-    let lost = send_signed(addr, &host, method, path, creds, &[], payload).await;
+    let lost = send_signed((addr, &host), method, path, creds, &[], payload).await;
     assert_s3_err(&lost, 500, "InternalError", path);
     assert!(kv.fault.take().is_none());
   }
-  let got = send_signed(addr, &host, "GET", "/single/unmetered", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/single/unmetered", creds, &[], b"").await;
   assert_eq!(got.body, b"unmetered");
   let two = b"<QuotaConfiguration><MaxLogicalBytes>1000</MaxLogicalBytes><MaxObjectCount>2</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/single?quota", creds, &[], two)
+    send_signed((addr, &host), "PUT", "/single?quota", creds, &[], two)
       .await
       .status,
     200
   );
-  let denied = send_signed(addr, &host, "PUT", "/single/d", creds, &[], b"oops").await;
+  let denied = send_signed((addr, &host), "PUT", "/single/d", creds, &[], b"oops").await;
   assert_s3_err(
     &denied,
     507,
@@ -312,7 +326,7 @@ async fn requests_waiting_for_lifecycle_lock_cannot_target_a_recreated_bucket() 
       b""
     };
     assert_eq!(
-      send_signed(addr, &host, "PUT", path, creds, &[], body)
+      send_signed((addr, &host), "PUT", path, creds, &[], body)
         .await
         .status,
       200
@@ -320,12 +334,11 @@ async fn requests_waiting_for_lifecycle_lock_cannot_target_a_recreated_bucket() 
   }
   let limit = b"<QuotaConfiguration><MaxLogicalBytes>10</MaxLogicalBytes><MaxObjectCount>1</MaxObjectCount></QuotaConfiguration>";
   let copy = [("x-amz-copy-source", "/source/original")];
-  let init = send_signed(addr, &host, "POST", "/renew/new?uploads", creds, &[], b"").await;
+  let init = send_signed((addr, &host), "POST", "/renew/new?uploads", creds, &[], b"").await;
   let uid = xml_tag(init.body_str(), "UploadId").expect("upload id");
   let target = format!("/renew/new?uploadId={uid}");
   let part = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("{target}&partNumber=1"),
     creds,
@@ -401,19 +414,19 @@ async fn requests_waiting_for_lifecycle_lock_cannot_target_a_recreated_bucket() 
       Rc::clone(&ready),
       Rc::clone(&resume),
     )));
-    let stale = send_signed(addr, &host, method, path, creds, headers, body);
+    let stale = send_signed((addr, &host), method, path, creds, headers, body);
     let replace = async {
       timeout(Duration::from_secs(3), ready.notified())
         .await
         .expect("reach lifecycle lock");
       assert_eq!(
-        send_signed(addr, &host, "DELETE", "/renew", creds, &[], b"")
+        send_signed((addr, &host), "DELETE", "/renew", creds, &[], b"")
           .await
           .status,
         204
       );
       assert_eq!(
-        send_signed(addr, &host, "PUT", "/renew", creds, &[], b"")
+        send_signed((addr, &host), "PUT", "/renew", creds, &[], b"")
           .await
           .status,
         200
@@ -438,7 +451,7 @@ async fn requests_waiting_for_lifecycle_lock_cannot_target_a_recreated_bucket() 
       "stale config from {method} {path}"
     );
     assert_eq!(
-      send_signed(addr, &host, "GET", "/renew/new", creds, &[], b"")
+      send_signed((addr, &host), "GET", "/renew/new", creds, &[], b"")
         .await
         .status,
       404
@@ -471,13 +484,13 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
   let creds = (ak.as_str(), sk.as_slice());
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), MemObjStore::new(), None).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/src", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/src", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/src/original", creds, &[], b"source")
+    send_signed((addr, &host), "PUT", "/src/original", creds, &[], b"source")
       .await
       .status,
     200
@@ -498,7 +511,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
   for (idx, (op, label)) in case_li.into_iter().enumerate() {
     let bucket = format!("gaps-{idx}");
     assert_eq!(
-      send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"")
+      send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"")
         .await
         .status,
       200
@@ -510,8 +523,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
     );
     if matches!(op, StaleOp::Part | StaleOp::PartCopy | StaleOp::Abort) {
       let init = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "POST",
         &format!("/{bucket}/upload?uploads"),
         creds,
@@ -525,8 +537,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
     if needs_object {
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           &format!("/{bucket}/obj"),
           creds,
@@ -607,14 +618,14 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
         body = notify_xml;
       }
     }
-    let stale = send_signed(addr, &host, method, target, creds, headers, body);
+    let stale = send_signed((addr, &host), method, target, creds, headers, body);
     let replace = async {
       timeout(Duration::from_secs(3), ready.notified())
         .await
         .expect("stale request reached lifecycle lock");
       if needs_object {
         assert_eq!(
-          send_signed(addr, &host, "DELETE", &del_obj, creds, &[], b"")
+          send_signed((addr, &host), "DELETE", &del_obj, creds, &[], b"")
             .await
             .status,
           204,
@@ -623,8 +634,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
       }
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "DELETE",
           &format!("/{bucket}"),
           creds,
@@ -637,7 +647,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
         "{label}: retire old bucket"
       );
       assert_eq!(
-        send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"")
+        send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"")
           .await
           .status,
         200,
@@ -648,7 +658,7 @@ async fn part_metadata_and_delete_wait_for_lifecycle_instance() {
     let (answer, ()) = hio::join(stale, replace).await;
     assert_s3_err(&answer, 404, "NoSuchBucket", label);
     assert_eq!(
-      send_signed(addr, &host, "GET", &fresh_path, creds, &[], b"")
+      send_signed((addr, &host), "GET", &fresh_path, creds, &[], b"")
         .await
         .status,
       404,

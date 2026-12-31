@@ -47,18 +47,21 @@ async fn init_store() -> (
   (plane, store, tid, owner_sess, reader_sess)
 }
 
-fn build_padded_policy(
+struct PaddedPolicy<'a> {
   pad_len: usize,
-  id_suffix: &str,
-  effect: &str,
+  id_suffix: &'a str,
+  effect: &'a str,
   tid: u64,
   principal_id: u64,
-  action: &str,
-  resource: &str,
-) -> String {
-  let pad = "a".repeat(pad_len);
+  action: &'a str,
+  resource: &'a str,
+}
+
+fn build_padded_policy(spec: &PaddedPolicy<'_>) -> String {
+  let pad = "a".repeat(spec.pad_len);
   format!(
-    r#"{{"Id":"{pad}{id_suffix}","Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Principal":{{"AWS":"arn:aws:iam::{tid}:user/{principal_id}"}},"Action":"{action}","Resource":"{resource}"}}]}}"#
+    r#"{{"Id":"{pad}{}","Version":"2012-10-17","Statement":[{{"Effect":"{}","Principal":{{"AWS":"arn:aws:iam::{}:user/{}"}},"Action":"{}","Resource":"{}"}}]}}"#,
+    spec.id_suffix, spec.effect, spec.tid, spec.principal_id, spec.action, spec.resource
   )
 }
 
@@ -93,15 +96,15 @@ async fn ar92_05_128_active_buckets_round_robin_enforced_without_thrashing() {
       "Deny"
     };
     let pad_len = if idx < 4 { 18_600 } else { 512 };
-    let pol = build_padded_policy(
+    let pol = build_padded_policy(&PaddedPolicy {
       pad_len,
-      "",
+      id_suffix: "",
       effect,
-      tid.get(),
-      reader_pid,
-      "s3:ListBucket",
-      &format!("arn:aws:s3:::{bucket}"),
-    );
+      tid: tid.get(),
+      principal_id: reader_pid,
+      action: "s3:ListBucket",
+      resource: &format!("arn:aws:s3:::{bucket}"),
+    });
 
     ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
@@ -150,15 +153,15 @@ async fn ar92_05_lru_hotset_survives_cold_bucket_scan_above_capacity() {
     } else {
       "Deny"
     };
-    let pol = build_padded_policy(
-      1_024,
-      "",
+    let pol = build_padded_policy(&PaddedPolicy {
+      pad_len: 1_024,
+      id_suffix: "",
       effect,
-      tid.get(),
-      reader_pid,
-      "s3:ListBucket",
-      &format!("arn:aws:s3:::{bucket}"),
-    );
+      tid: tid.get(),
+      principal_id: reader_pid,
+      action: "s3:ListBucket",
+      resource: &format!("arn:aws:s3:::{bucket}"),
+    });
     ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
       "create hot bucket",
@@ -178,15 +181,15 @@ async fn ar92_05_lru_hotset_survives_cold_bucket_scan_above_capacity() {
     } else {
       "Deny"
     };
-    let pol = build_padded_policy(
-      64,
-      "",
+    let pol = build_padded_policy(&PaddedPolicy {
+      pad_len: 64,
+      id_suffix: "",
       effect,
-      tid.get(),
-      reader_pid,
-      "s3:ListBucket",
-      &format!("arn:aws:s3:::{bucket}"),
-    );
+      tid: tid.get(),
+      principal_id: reader_pid,
+      action: "s3:ListBucket",
+      resource: &format!("arn:aws:s3:::{bucket}"),
+    });
     ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
       "create cold bucket",
@@ -258,15 +261,14 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mut-bkt", owner_creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mut-bkt", owner_creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt/obj",
       owner_creds,
@@ -280,24 +282,24 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
 
   // `id_suffix` ("0" + "Deny" = 5B vs "" + "Allow" = 5B) keeps exact byte length identical
   // so only the SHA-256 fingerprint distinguishes the 19 KiB policy mutation at the tail.
-  let p_deny = build_padded_policy(
-    18_600,
-    "0",
-    "Deny",
-    tid.get(),
-    owner_pid,
-    "s3:GetObject",
-    "arn:aws:s3:::mut-bkt/*",
-  );
-  let p_allow = build_padded_policy(
-    18_600,
-    "",
-    "Allow",
-    tid.get(),
-    owner_pid,
-    "s3:GetObject",
-    "arn:aws:s3:::mut-bkt/*",
-  );
+  let p_deny = build_padded_policy(&PaddedPolicy {
+    pad_len: 18_600,
+    id_suffix: "0",
+    effect: "Deny",
+    tid: tid.get(),
+    principal_id: owner_pid,
+    action: "s3:GetObject",
+    resource: "arn:aws:s3:::mut-bkt/*",
+  });
+  let p_allow = build_padded_policy(&PaddedPolicy {
+    pad_len: 18_600,
+    id_suffix: "",
+    effect: "Allow",
+    tid: tid.get(),
+    principal_id: owner_pid,
+    action: "s3:GetObject",
+    resource: "arn:aws:s3:::mut-bkt/*",
+  });
   assert!(
     p_deny.len() > 18 * 1024 && p_deny.len() <= 20 * 1024,
     "expected ~19 KiB policy, got {} bytes",
@@ -307,8 +309,7 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt?policy",
       owner_creds,
@@ -320,7 +321,7 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     204
   );
   assert_s3_err(
-    &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    &send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
     403,
     "AccessDenied",
     "initial equal-len deny",
@@ -328,8 +329,7 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt?policy",
       owner_creds,
@@ -340,14 +340,13 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     .status,
     204
   );
-  let allow_resp = send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
+  let allow_resp = send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
   assert_eq!(allow_resp.status, 200);
   assert_eq!(allow_resp.body, b"payload");
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt?policy",
       owner_creds,
@@ -359,7 +358,7 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     204
   );
   assert_s3_err(
-    &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    &send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
     403,
     "AccessDenied",
     "re-applied equal-len deny",
@@ -367,8 +366,7 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/mut-bkt?policy",
       owner_creds,
@@ -380,15 +378,14 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     204
   );
   let after_delete_pol =
-    send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
+    send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
   assert_eq!(after_delete_pol.status, 200);
   assert_eq!(after_delete_pol.body, b"payload");
 
   // Re-deny, delete object + bucket, recreate bucket, and verify policy never resurrects.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt?policy",
       owner_creds,
@@ -400,33 +397,39 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     204
   );
   assert_s3_err(
-    &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    &send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
     403,
     "AccessDenied",
     "deny before bucket delete",
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/mut-bkt/obj", owner_creds, &[], b"")
+    send_signed(
+      (addr, &host),
+      "DELETE",
+      "/mut-bkt/obj",
+      owner_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    204
+  );
+  assert_eq!(
+    send_signed((addr, &host), "DELETE", "/mut-bkt", owner_creds, &[], b"")
       .await
       .status,
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/mut-bkt", owner_creds, &[], b"")
-      .await
-      .status,
-    204
-  );
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/mut-bkt", owner_creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mut-bkt", owner_creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mut-bkt/obj",
       owner_creds,
@@ -437,7 +440,8 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     .status,
     200
   );
-  let after_recreate = send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
+  let after_recreate =
+    send_signed((addr, &host), "GET", "/mut-bkt/obj", owner_creds, &[], b"").await;
   assert_eq!(after_recreate.status, 200);
   assert_eq!(after_recreate.body, b"recreated");
 

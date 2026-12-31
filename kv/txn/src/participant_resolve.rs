@@ -16,10 +16,13 @@ use crate::{
   },
   participant::{
     IntentOp, IntentRecord, TxnDecision, TxnRecord, TxnStatus, map_hlc_err, map_lsm_err,
-    read_intent_and_latest, read_intent_raw_only, read_txn_raw,
+    read_intent_raw_only, read_txn_raw,
   },
   participant_cleanup::{read_txn_cleanup_floor, read_txn_track_raw},
   participant_codec::{encode_txn_record, encode_txn_track},
+  participant_read::{
+    batch_scan_intent_and_latest_raw, decode_intent_and_latest_rows, read_intent_and_latest,
+  },
   store::{KeyGateMgr, KvNamespace, NamespaceUsageDelta},
 };
 
@@ -254,10 +257,37 @@ async fn resolve_txn_serialized<O: ObjStore + ObjStreamStore, D: FsExtDriver, W:
   let mut wal_op_li = Vec::with_capacity(sorted_key_li.len() * 2 + usize::from(plan.write_rec));
   let mut own_intent_found = false;
   let track_delta = delta_out.is_some() && plan.write_rec && plan.commit_ts.is_some();
+  let metered_cnt = if track_delta && sorted_key_li.len() > 1 {
+    sorted_key_li
+      .iter()
+      .filter(|key| KvNamespace::from_key(key).is_some())
+      .count()
+  } else {
+    0
+  };
+  let mut batch_rows = if metered_cnt > 1 {
+    let metered_keys: Vec<&[u8]> = sorted_key_li
+      .iter()
+      .filter(|key| KvNamespace::from_key(key).is_some())
+      .map(Vec::as_slice)
+      .collect();
+    batch_scan_intent_and_latest_raw(engine, &metered_keys)
+      .await?
+      .into_iter()
+  } else {
+    Vec::new().into_iter()
+  };
   let mut local_delta = NamespaceUsageDelta::default();
   for key in sorted_key_li.iter() {
     let (intent_opt, latest_opt) = if track_delta && KvNamespace::from_key(key).is_some() {
-      read_intent_and_latest(engine, key).await?
+      if metered_cnt > 1 {
+        let rows = batch_rows
+          .next()
+          .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
+        decode_intent_and_latest_rows(engine, key, rows).await?
+      } else {
+        read_intent_and_latest(engine, key).await?
+      }
     } else {
       (read_intent_raw_only(engine, key).await?, None)
     };

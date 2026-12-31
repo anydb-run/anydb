@@ -357,8 +357,7 @@ impl Harness {
 
   async fn request(&self, method: &str, target: &str, body: &[u8]) -> HttpResp {
     send_signed(
-      self.addr,
-      &self.host,
+      (self.addr, &self.host),
       method,
       target,
       (&self.ak, &self.sk),

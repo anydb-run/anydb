@@ -127,6 +127,30 @@ fn validate_entry_for_stream(
   })
 }
 
+const MVCC_TRAILER_LEN: usize = 13;
+const MVCC_KIND_DATA: u8 = 0x01;
+const MVCC_VAL_DELETE: u8 = 0x00;
+const MVCC_VAL_DELETE_SOURCED: u8 = 0x02;
+
+#[inline]
+fn is_mvcc_logical_tombstone(
+  domain: FilterKeyDomain,
+  key: &[u8],
+  kind: EntryKind,
+  val: &[u8],
+) -> bool {
+  if domain != FilterKeyDomain::UserKeyPrefix || kind != EntryKind::Put {
+    return false;
+  }
+  let Some(user_len) = key.len().checked_sub(MVCC_TRAILER_LEN) else {
+    return false;
+  };
+  if key[user_len + MVCC_TRAILER_LEN - 1] != MVCC_KIND_DATA {
+    return false;
+  }
+  matches!(val, &[MVCC_VAL_DELETE] | &[_, MVCC_VAL_DELETE_SOURCED])
+}
+
 #[inline]
 fn entry_kind_val(val: Option<&[u8]>) -> (EntryKind, &[u8]) {
   match val {
@@ -180,7 +204,7 @@ enum MemFeedSrc<'a> {
 }
 
 impl<'a> MemFeedSrc<'a> {
-  fn new(layers: &'a [Rc<MemTable>], domain: FilterKeyDomain, after_key: Option<&[u8]>) -> Self {
+  fn new(layers: &'a [Rc<MemTable>], domain: FilterKeyDomain, after_key: Option<&'a [u8]>) -> Self {
     if layers.len() == 1 {
       let mut iter = match after_key {
         Some(cut) => layers[0].range_iter(cut, &[], false),
@@ -272,7 +296,7 @@ impl<'a> MemSstFeeder<'a> {
   fn new(
     cfg: &LsmCfg,
     layers: &'a [Rc<MemTable>],
-    after_key: Option<&[u8]>,
+    after_key: Option<&'a [u8]>,
     chunk_byte: usize,
     alg: ChecksumAlg,
   ) -> LsmResult<Self> {
@@ -401,12 +425,12 @@ impl<'a> MemSstFeeder<'a> {
         if let Some(block) = pre_block {
           self.chunks.push_piece(block);
         }
-        if v.is_none() {
-          self.tombstone_cnt = self.tombstone_cnt.saturating_add(1);
-        }
         let block_opt = builder
           .push(k, kind, val)
           .map_err(|e| ObjErr::Backend(e.to_string().into()))?;
+        if v.is_none() || is_mvcc_logical_tombstone(self.domain, k, kind, val) {
+          self.tombstone_cnt = self.tombstone_cnt.saturating_add(1);
+        }
         self.has_entries = true;
         if let Some(block) = block_opt {
           self.chunks.push_piece(block);

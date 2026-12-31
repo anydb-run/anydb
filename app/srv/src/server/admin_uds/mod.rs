@@ -486,7 +486,9 @@ mod tenant_uds {
       }
       other @ (AdminUdsRequest::WitnessStatus
       | AdminUdsRequest::WitnessAddCandidate { .. }
-      | AdminUdsRequest::WitnessBeginReconfig { .. }) => (
+      | AdminUdsRequest::WitnessBeginReconfig { .. }
+      | AdminUdsRequest::WitnessAddCandidateEndpoints { .. }
+      | AdminUdsRequest::WitnessBeginReconfigEndpoints { .. }) => (
         super::witness::handle_witness_request(witness_tx, other).await,
         false,
       ),

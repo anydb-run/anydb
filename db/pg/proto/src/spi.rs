@@ -137,6 +137,9 @@ pub struct NotificationItem {
   pub payload: LocalHipStr<'static>,
 }
 
+/// Null cell marker inside [`FlatRowBatch::flat_span_li`].
+pub const FLAT_NULL_START: u32 = u32::MAX;
+
 /// One row set plus its completion tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowBatch<'a> {
@@ -148,6 +151,73 @@ pub struct RowBatch<'a> {
   pub cmd_tag: Cow<'a, str>,
   /// Whether a portal still holds unread rows.
   pub suspended: bool,
+}
+
+/// Zero-copy flat-encoded row set borrowed straight from session flat buffers.
+///
+/// Each `(pos, len)` entry in `flat_span_li` indexes into `flat_buf`, with
+/// `pos == FLAT_NULL_START` denoting SQL `NULL`. Rows are stored densely as
+/// `row_cnt` contiguous slices of `col_cnt` spans, eliminating per-row
+/// `Vec<Option<&[u8]>>` heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatRowBatch<'a> {
+  /// Column descriptions in result order.
+  pub col_li: Vec<crate::FieldDescription<'a>>,
+  /// Contiguous wire-encoded cell payloads.
+  pub flat_buf: &'a [u8],
+  /// Cell `(offset, len)` spans in row-major order (`row_cnt * col_cnt` entries).
+  pub flat_span_li: &'a [(u32, u32)],
+  /// Number of rows in this batch.
+  pub row_cnt: usize,
+  /// Number of columns per row.
+  pub col_cnt: usize,
+  /// Completion tag, for example `SELECT 3`.
+  pub cmd_tag: Cow<'a, str>,
+  /// Whether a portal still holds unread rows.
+  pub suspended: bool,
+}
+
+impl<'a> FlatRowBatch<'a> {
+  /// Returns the `(offset, len)` spans for `row_idx`, or `None` when out of bounds.
+  #[inline]
+  #[must_use]
+  pub fn row_spans(&self, row_idx: usize) -> Option<&'a [(u32, u32)]> {
+    if row_idx >= self.row_cnt {
+      return None;
+    }
+    let base = row_idx.checked_mul(self.col_cnt)?;
+    let end = base.checked_add(self.col_cnt)?;
+    self.flat_span_li.get(base..end)
+  }
+
+  /// Materializes this flat batch into an owned-row [`RowBatch`].
+  #[must_use]
+  pub fn to_row_batch(&self) -> RowBatch<'a> {
+    let mut row_li = Vec::with_capacity(self.row_cnt);
+    for row_idx in 0..self.row_cnt {
+      let Some(spans) = self.row_spans(row_idx) else {
+        break;
+      };
+      let field_li: Vec<Option<&'a [u8]>> = spans
+        .iter()
+        .map(|&(pos, len)| {
+          if pos == FLAT_NULL_START {
+            None
+          } else {
+            let start = pos as usize;
+            self.flat_buf.get(start..start.saturating_add(len as usize))
+          }
+        })
+        .collect();
+      row_li.push(Cow::Owned(field_li));
+    }
+    RowBatch {
+      col_li: self.col_li.clone(),
+      row_li,
+      cmd_tag: self.cmd_tag.clone(),
+      suspended: self.suspended,
+    }
+  }
 }
 
 /// Header of one `COPY ... TO STDOUT` stream.
@@ -179,6 +249,8 @@ pub enum CopyOutStep {
 pub enum ExecOutput<'a> {
   /// A row set, possibly suspended on a portal.
   RowSet(RowBatch<'a>),
+  /// A zero-copy flat-encoded row set, possibly suspended on a portal.
+  FlatRowSet(FlatRowBatch<'a>),
   /// A statement that produced no row set.
   Command {
     /// Completion tag, for example `INSERT 0 1`.
@@ -291,6 +363,15 @@ pub trait SqlSessionSpi {
         .map(SimpleStreamStart::Buffered)
     }
   }
+  /// Runs one simple-query fragment preferring zero-copy [`ExecOutput::FlatRowSet`].
+  fn execute_simple_stream_flat<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = PgResult<SimpleStreamStart<'s>>> {
+    self.execute_simple_stream(sql, timeout, abort)
+  }
   /// Pulls the next bounded chunk from an active simple-query stream.
   fn next_simple_chunk<'s>(
     &'s mut self,
@@ -364,6 +445,17 @@ pub trait SqlSessionSpi {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> impl Future<Output = PgResult<ExecOutput<'s>>>;
+
+  /// Executes a portal preferring zero-copy [`ExecOutput::FlatRowSet`].
+  fn execute_portal_flat<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = PgResult<ExecOutput<'s>>> {
+    self.execute_portal(portal, max_row, timeout, abort)
+  }
 
   /// Pulls the next bounded step of the active `COPY TO STDOUT`.
   ///

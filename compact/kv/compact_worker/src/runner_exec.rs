@@ -172,6 +172,23 @@ async fn checkpoint_cas<O: ObjStore>(
   .await
 }
 
+async fn save_output_sst_stats_cas<O: ObjStore>(
+  store: &CompactionsStore<O>,
+  out_id: SstId,
+  report: &TierSstReport,
+  retry_cas: bool,
+) -> CompactResult<()> {
+  let entry_cnt = report.entry_cnt as u64;
+  let tombstone_cnt = report.tombstone_cnt;
+  let mvcc_tombstone_cnt = report.mvcc_tombstone_cnt;
+  retry_cas_op(retry_cas, CAS_RETRY_LIMIT, || async move {
+    store
+      .save_output_sst_stats(out_id, entry_cnt, tombstone_cnt, mvcc_tombstone_cnt)
+      .await
+  })
+  .await
+}
+
 async fn fail_job<O: ObjStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
@@ -202,15 +219,26 @@ enum PartUploadOutcome {
   },
 }
 
+struct UploadSstPartReq<'a, 'b, F> {
+  ctx: &'a StreamCtx<'b>,
+  build_opts: PartBuildOpts<'b>,
+  on_live: Option<&'a mut F>,
+  explicit_id: Option<u64>,
+  staging_dir: Option<&'a StagingDir>,
+}
+
 async fn upload_sst_part<O: ObjStore + ObjStreamStore, F: FnMut(&[u8], &[u8])>(
   store: &CompactionsStore<O>,
   stream: &mut MergeStream,
-  ctx: &StreamCtx<'_>,
-  build_opts: PartBuildOpts<'_>,
-  mut on_live: Option<&mut F>,
-  explicit_id: Option<u64>,
-  staging_dir: Option<&StagingDir>,
+  req: UploadSstPartReq<'_, '_, F>,
 ) -> CompactResult<PartUploadOutcome> {
+  let UploadSstPartReq {
+    ctx,
+    build_opts,
+    mut on_live,
+    explicit_id,
+    staging_dir,
+  } = req;
   let prep = stream
     .prepare_next_part(
       store,
@@ -357,7 +385,13 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
   let ext = opts.ext.as_ref();
   let key_range = ext.map(|e| &e.key_range);
   let tier_spec = ext.and_then(|e| e.tier_spec);
-  let max_output_bytes = ext.map_or(0, |e| e.max_output_bytes);
+  let hard_max_bytes = store.inner().max_stream_obj_bytes();
+  let mut max_output_bytes = ext.map_or(0, |e| e.max_output_bytes);
+  if let Some(cap) = hard_max_bytes
+    && (max_output_bytes == 0 || max_output_bytes > cap)
+  {
+    max_output_bytes = cap;
+  }
   let can_drop_tombstones = ext.is_some_and(|e| e.can_drop_tombstones);
   let input_level_li = ext.map(|e| e.input_level_li.as_slice()).unwrap_or(&[]);
   let ckpt = ext.and_then(|e| e.checkpoint.clone()).unwrap_or_default();
@@ -442,15 +476,18 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
       upload_sst_part(
         store,
         &mut stream,
-        &stream_ctx,
-        PartBuildOpts {
-          tier_spec: tier_spec.as_ref(),
-          tier_cfg: None,
-          max_output_bytes,
+        UploadSstPartReq {
+          ctx: &stream_ctx,
+          build_opts: PartBuildOpts {
+            tier_spec: tier_spec.as_ref(),
+            tier_cfg: None,
+            max_output_bytes,
+            hard_max_bytes,
+          },
+          on_live: record_usage.then_some(&mut observe),
+          explicit_id: part_explicit,
+          staging_dir: opts.staging_dir,
         },
-        record_usage.then_some(&mut observe),
-        part_explicit,
-        opts.staging_dir,
       )
       .await
     };
@@ -466,6 +503,13 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
       }) => (out_id, last_key, report, encoded_bytes, done),
       Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
     };
+
+    if is_released(opts.released) {
+      return Ok(None);
+    }
+    if let Err(err) = save_output_sst_stats_cas(store, out_id, &report, opts.retry_cas).await {
+      return Err(abort_with_fail(store, job, worker_id, err, opts).await);
+    }
 
     flushed_li.push(out_id);
     total_entries = total_entries.saturating_add(report.entry_cnt);

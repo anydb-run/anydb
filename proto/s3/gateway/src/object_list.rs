@@ -1,6 +1,8 @@
 //! S3 object listing (`ListObjects`, `ListObjectsV2`, `ListObjectVersions`) with `O(K log N)` delimiter skip-scan.
 
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore};
+use core::mem::take;
+
+use anydb_spi_kv::{CdcSource, KeyRange, KvBatch, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Response, StatusCode};
@@ -22,7 +24,15 @@ use crate::{
 };
 
 const MAX_LIST_KEYS: usize = 1_000;
-const SCAN_BATCH_CAP: usize = 128;
+const SCAN_BATCH_CAP: usize = MAX_LIST_KEYS;
+const MIN_SCAN_BATCH: usize = 16;
+const VERSION_LIST_TRAILER_BYTES: usize = 20;
+
+#[derive(Clone, Copy)]
+enum LastListCursor {
+  Item,
+  Common,
+}
 
 /// Encodes a listing cursor as an opaque continuation token.
 ///
@@ -127,7 +137,7 @@ impl<
     let mut item_li: Vec<ObjectXmlEntry> = Vec::new();
     let mut common_li: Vec<String> = Vec::new();
     let mut common_seen: HashSet<String> = HashSet::new();
-    let mut last_cursor: Option<String> = None;
+    let mut last_cursor_kind: Option<LastListCursor> = None;
     let mut is_truncated = false;
 
     if max_keys > 0 {
@@ -142,7 +152,10 @@ impl<
           .flatten(),
         cursor_lower,
       );
-      let mut prev_obj_key: Option<String> = None;
+      let mut prev_obj_key = String::new();
+      let mut prev_obj_prefix = Vec::new();
+      let mut has_prev_obj = false;
+      let mut scan_batch = KvBatch::new();
 
       'outer: loop {
         if lower >= upper {
@@ -151,31 +164,50 @@ impl<
         let need = max_keys
           .saturating_sub(item_li.len() + common_li.len())
           .saturating_add(1)
-          .clamp(16, SCAN_BATCH_CAP);
-        let batch = kv
-          .scan(
-            &KeyRange::forward(lower.clone(), upper.clone(), need),
+          .clamp(MIN_SCAN_BATCH, SCAN_BATCH_CAP);
+        scan_batch.clear();
+        let status = kv
+          .scan_into(
+            &KeyRange::forward(take(&mut lower), upper.clone(), need),
             None,
+            &mut scan_batch,
             None,
           )
           .await?;
-        if batch.is_empty() {
+        let Some((batch_last_key, _)) = scan_batch.iter().next_back() else {
           break;
-        }
-        let batch_len = batch.len();
-        let batch_last_key = batch.last().map(|p| p.key.clone()).unwrap_or_default();
+        };
         let mut advanced_by_skip = false;
-        let mut last_raw_key = Vec::new();
         let mut skip_floor: Option<Vec<u8>> = None;
-        for pair in batch {
-          last_raw_key = pair.key.clone();
-          if let Some(floor) = skip_floor.as_ref() {
-            if &pair.key < floor {
+
+        for (raw_key, raw_val) in scan_batch.iter() {
+          if let Some(floor) = skip_floor.as_deref() {
+            if raw_key < floor {
               continue;
             }
             skip_floor = None;
           }
-          let Some((row_bid, key, hlc_ms, ..)) = decode_version_list_parts(&pair.key) else {
+          if has_prev_obj
+            && raw_key.len() > VERSION_LIST_TRAILER_BYTES
+            && &raw_key[..raw_key.len() - VERSION_LIST_TRAILER_BYTES] == prev_obj_prefix.as_slice()
+          {
+            let skip = version_list_object_range(bucket_id, &prev_obj_key).1;
+            if skip >= upper {
+              break 'outer;
+            }
+            if batch_last_key >= skip.as_slice() {
+              skip_floor = Some(skip);
+              continue;
+            }
+            if !status.has_more() {
+              break 'outer;
+            }
+            lower = skip;
+            advanced_by_skip = true;
+            break;
+          }
+
+          let Some((row_bid, key, hlc_ms, ..)) = decode_version_list_parts(raw_key) else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
               "corrupt VersionList key",
@@ -184,31 +216,28 @@ impl<
           if row_bid != bucket_id || !key.starts_with(prefix) {
             break 'outer;
           }
-          if prev_obj_key.as_deref() == Some(key.as_str()) {
-            let skip = version_list_object_range(bucket_id, &key).1;
-            if skip >= upper {
-              break 'outer;
-            }
-            if batch_last_key >= skip {
-              skip_floor = Some(skip);
-              continue;
-            }
-            lower = skip;
-            advanced_by_skip = true;
-            break;
+          prev_obj_key.clear();
+          prev_obj_key.push_str(&key);
+          prev_obj_prefix.clear();
+          if raw_key.len() > VERSION_LIST_TRAILER_BYTES {
+            prev_obj_prefix
+              .extend_from_slice(&raw_key[..raw_key.len() - VERSION_LIST_TRAILER_BYTES]);
           }
-          prev_obj_key = Some(key.clone());
+          has_prev_obj = true;
 
-          let entry: VersionListEntry = icode::decode(&pair.val)
+          let entry: VersionListEntry = icode::decode(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
           if entry.is_delete_marker() {
             let skip = version_list_object_range(bucket_id, &key).1;
             if skip >= upper {
               break 'outer;
             }
-            if batch_last_key >= skip {
+            if batch_last_key >= skip.as_slice() {
               skip_floor = Some(skip);
               continue;
+            }
+            if !status.has_more() {
+              break 'outer;
             }
             lower = skip;
             advanced_by_skip = true;
@@ -222,35 +251,29 @@ impl<
               common.push_str(prefix);
               common.push_str(&rest[..pos]);
               common.push_str(delim);
+              let skip = version_list_prefix_bounds(bucket_id, &common)
+                .map_or_else(Vec::new, |(_, end)| end);
               let past_cursor = common_prefix_past_cursor(&common, cursor_decoded.as_deref());
-              if past_cursor && common_seen.insert(common.clone()) {
+              if past_cursor && !common_seen.contains(common.as_str()) {
                 if item_li.len() + common_li.len() >= max_keys {
                   is_truncated = true;
                   break 'outer;
                 }
-                common_li.push(common.clone());
-                last_cursor = Some(common.clone());
+                common_seen.insert(common.clone());
+                common_li.push(common);
+                last_cursor_kind = Some(LastListCursor::Common);
               }
-              let skip = version_list_prefix_bounds(bucket_id, &common)
-                .map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= upper {
                 break 'outer;
               }
-              if past_cursor && item_li.len() + common_li.len() >= max_keys {
-                let probe = kv
-                  .scan(&KeyRange::forward(skip, upper.clone(), 1), None, None)
-                  .await?;
-                is_truncated = probe.into_iter().any(|p| {
-                  matches!(
-                    decode_version_list_key(&p.key),
-                    Some((b, k)) if b == bucket_id && k.starts_with(prefix)
-                  )
-                });
-                break 'outer;
-              }
-              if batch_last_key >= skip {
+              // Continue scanning past the collapsed prefix instead of probing 1 raw key so
+              // trailing delete markers (and their older versions) do not set IsTruncated.
+              if batch_last_key >= skip.as_slice() {
                 skip_floor = Some(skip);
                 continue;
+              }
+              if !status.has_more() {
+                break 'outer;
               }
               lower = skip;
               advanced_by_skip = true;
@@ -262,7 +285,7 @@ impl<
             break 'outer;
           }
           let etag = format_etag_bytes(&entry.etag, entry.multipart_parts);
-          last_cursor = Some(key.clone());
+          last_cursor_kind = Some(LastListCursor::Item);
           item_li.push(ObjectXmlEntry {
             key,
             updated_ms: hlc_ms,
@@ -271,21 +294,27 @@ impl<
           });
         }
         if !advanced_by_skip {
-          if batch_len < need {
+          if !status.has_more() {
             break;
           }
-          last_raw_key.push(0);
-          lower = last_raw_key;
+          lower.clear();
+          lower.extend_from_slice(batch_last_key);
+          lower.push(0);
         }
       }
     }
 
     let next_tok = if is_truncated {
-      last_cursor.map(|cursor| {
+      let cursor = match last_cursor_kind {
+        Some(LastListCursor::Item) => item_li.last().map(|item| item.key.as_str()),
+        Some(LastListCursor::Common) => common_li.last().map(String::as_str),
+        None => None,
+      };
+      cursor.map(|c| {
         if is_v2 {
-          encode_list_token(&cursor)
+          encode_list_token(c)
         } else {
-          cursor
+          c.to_owned()
         }
       })
     } else {
@@ -352,8 +381,7 @@ impl<
     let mut item_li: Vec<VersionXmlEntry> = Vec::new();
     let mut common_li: Vec<String> = Vec::new();
     let mut common_seen: HashSet<String> = HashSet::new();
-    let mut next_key_marker: Option<String> = None;
-    let mut next_vid_marker: Option<String> = None;
+    let mut last_cursor_kind: Option<LastListCursor> = None;
     let mut is_truncated = false;
 
     if max_keys > 0 {
@@ -408,8 +436,10 @@ impl<
         cursor_lower,
       );
 
-      let mut cur_key: Option<String> = None;
+      let mut cur_key = String::new();
+      let mut has_cur_key = false;
       let mut checked_resume_latest = !(key_marker.is_some() && version_id_marker.is_some());
+      let mut scan_batch = KvBatch::new();
 
       'outer: loop {
         if lower >= upper {
@@ -418,31 +448,30 @@ impl<
         let need = max_keys
           .saturating_sub(item_li.len() + common_li.len())
           .saturating_add(1)
-          .clamp(16, SCAN_BATCH_CAP);
-        let batch = kv
-          .scan(
-            &KeyRange::forward(lower.clone(), upper.clone(), need),
+          .clamp(MIN_SCAN_BATCH, SCAN_BATCH_CAP);
+        scan_batch.clear();
+        let status = kv
+          .scan_into(
+            &KeyRange::forward(take(&mut lower), upper.clone(), need),
             None,
+            &mut scan_batch,
             None,
           )
           .await?;
-        if batch.is_empty() {
+        let Some((batch_last_key, _)) = scan_batch.iter().next_back() else {
           break;
-        }
-        let batch_len = batch.len();
-        let batch_last_key = batch.last().map(|p| p.key.clone()).unwrap_or_default();
+        };
         let mut advanced_by_skip = false;
-        let mut last_raw_key = Vec::new();
         let mut skip_floor: Option<Vec<u8>> = None;
-        for pair in batch {
-          last_raw_key = pair.key.clone();
-          if let Some(floor) = skip_floor.as_ref() {
-            if &pair.key < floor {
+
+        for (raw_key, raw_val) in scan_batch.iter() {
+          if let Some(floor) = skip_floor.as_deref() {
+            if raw_key < floor {
               continue;
             }
             skip_floor = None;
           }
-          let Some((row_bid, key, hlc_ms, hlc_logical, seq)) = decode_version_list_parts(&pair.key)
+          let Some((row_bid, key, hlc_ms, hlc_logical, seq)) = decode_version_list_parts(raw_key)
           else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
@@ -453,7 +482,7 @@ impl<
             break 'outer;
           }
 
-          let entry: VersionListEntry = icode::decode(&pair.val)
+          let entry: VersionListEntry = icode::decode(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
           let vid_str = entry.version_id_str(hlc_ms, hlc_logical, seq);
 
@@ -464,18 +493,18 @@ impl<
               common.push_str(prefix);
               common.push_str(&rest[..pos]);
               common.push_str(delim);
+              let skip = version_list_prefix_bounds(bucket_id, &common)
+                .map_or_else(Vec::new, |(_, end)| end);
               let past_cursor = common_prefix_past_cursor(&common, key_marker);
-              if past_cursor && common_seen.insert(common.clone()) {
+              if past_cursor && !common_seen.contains(common.as_str()) {
                 if item_li.len() + common_li.len() >= max_keys {
                   is_truncated = true;
                   break 'outer;
                 }
-                common_li.push(common.clone());
-                next_key_marker = Some(common.clone());
-                next_vid_marker = None;
+                common_seen.insert(common.clone());
+                common_li.push(common);
+                last_cursor_kind = Some(LastListCursor::Common);
               }
-              let skip = version_list_prefix_bounds(bucket_id, &common)
-                .map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= upper {
                 break 'outer;
               }
@@ -491,7 +520,7 @@ impl<
                 });
                 break 'outer;
               }
-              if batch_last_key >= skip {
+              if batch_last_key >= skip.as_slice() {
                 skip_floor = Some(skip);
                 continue;
               }
@@ -505,9 +534,11 @@ impl<
             is_truncated = true;
             break 'outer;
           }
-          let mut is_latest = cur_key.as_deref() != Some(key.as_str());
+          let mut is_latest = !has_cur_key || cur_key.as_str() != key.as_str();
           if is_latest {
-            cur_key = Some(key.clone());
+            cur_key.clear();
+            cur_key.push_str(&key);
+            has_cur_key = true;
             if !checked_resume_latest {
               checked_resume_latest = true;
               if key_marker == Some(key.as_str()) {
@@ -515,7 +546,7 @@ impl<
                   .scan(
                     &KeyRange::forward(
                       version_list_object_range(bucket_id, &key).0,
-                      pair.key.clone(),
+                      raw_key.to_vec(),
                       1,
                     ),
                     None,
@@ -531,8 +562,7 @@ impl<
           } else {
             entry.etag_str()
           };
-          next_key_marker = Some(key.clone());
-          next_vid_marker = Some(vid_str.clone());
+          last_cursor_kind = Some(LastListCursor::Item);
           item_li.push(VersionXmlEntry {
             key,
             version_id: vid_str,
@@ -544,14 +574,28 @@ impl<
           });
         }
         if !advanced_by_skip {
-          if batch_len < need {
+          if !status.has_more() {
             break;
           }
-          last_raw_key.push(0);
-          lower = last_raw_key;
+          lower.clear();
+          lower.extend_from_slice(batch_last_key);
+          lower.push(0);
         }
       }
     }
+
+    let (next_key_marker, next_vid_marker) = if is_truncated {
+      match last_cursor_kind {
+        Some(LastListCursor::Item) => (
+          item_li.last().map(|item| item.key.as_str()),
+          item_li.last().map(|item| item.version_id.as_str()),
+        ),
+        Some(LastListCursor::Common) => (common_li.last().map(String::as_str), None),
+        None => (None, None),
+      }
+    } else {
+      (None, None)
+    };
 
     let xml = render_list_object_versions(&ListVersionsXml {
       bucket,
@@ -559,16 +603,8 @@ impl<
       delimiter,
       key_marker,
       version_id_marker,
-      next_key_marker: if is_truncated {
-        next_key_marker.as_deref()
-      } else {
-        None
-      },
-      next_version_id_marker: if is_truncated {
-        next_vid_marker.as_deref()
-      } else {
-        None
-      },
+      next_key_marker,
+      next_version_id_marker: next_vid_marker,
       max_keys,
       is_truncated,
       url_encode,

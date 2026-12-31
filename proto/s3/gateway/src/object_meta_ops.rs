@@ -14,9 +14,9 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
   meta::{
-    ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE,
-    S3Store, bucket_lifecycle_lock_key, extra_meta_key, format_etag_bytes, push_unique_fence,
-    version_meta_key,
+    ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE,
+    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, bucket_lifecycle_lock_key, extra_meta_key,
+    format_etag_bytes, push_unique_fence, version_meta_key,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -27,6 +27,14 @@ use crate::{
   },
   xml_version::render_object_attributes,
 };
+
+/// Target coordinates and request body for `PutObjectTagging` / `PutObjectRetention`.
+pub struct ObjectMetaWriteReq<'a> {
+  pub bucket: &'a str,
+  pub key: &'a str,
+  pub query: &'a QueryParams,
+  pub body: &'a [u8],
+}
 
 struct TargetVersion {
   cur: ObjectCurrentRecord,
@@ -265,11 +273,14 @@ impl<
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    query: &QueryParams,
-    body: &[u8],
+    req: ObjectMetaWriteReq<'_>,
   ) -> S3Result<Response> {
+    let ObjectMetaWriteReq {
+      bucket,
+      key,
+      query,
+      body,
+    } = req;
     validate_object_key(key)?;
     verify_content_md5(ctx.header("content-md5"), body)?;
     let version_id = query.get("versionId");
@@ -382,11 +393,14 @@ impl<
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    query: &QueryParams,
-    body: &[u8],
+    req: ObjectMetaWriteReq<'_>,
   ) -> S3Result<Response> {
+    let ObjectMetaWriteReq {
+      bucket,
+      key,
+      query,
+      body,
+    } = req;
     validate_object_key(key)?;
     let bypass = ctx
       .header("x-amz-bypass-governance-retention")
@@ -394,11 +408,13 @@ impl<
     let res = self
       .authorize_object_actions(
         session,
-        bucket,
-        key,
-        "s3:PutObjectRetention",
-        bypass.then_some("s3:BypassGovernanceRetention"),
-        CapMask::from_raw(CAP_S3_WRITE),
+        ObjectActionsReq {
+          bucket,
+          key,
+          action: "s3:PutObjectRetention",
+          extra_action: bypass.then_some("s3:BypassGovernanceRetention"),
+          cap: CapMask::from_raw(CAP_S3_WRITE),
+        },
       )
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;

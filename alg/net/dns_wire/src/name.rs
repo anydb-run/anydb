@@ -102,11 +102,7 @@ pub(crate) fn strip_and_validate(name: &str) -> Result<&str> {
 /// The root domain (`""` or `"."`) normalizes to `""`.
 pub fn normalize_name(name: &str) -> Result<String> {
   let trimmed = strip_and_validate(name)?;
-  let mut out = String::with_capacity(trimmed.len());
-  for b in trimmed.bytes() {
-    out.push(b.to_ascii_lowercase() as char);
-  }
-  Ok(out)
+  Ok(trimmed.to_ascii_lowercase())
 }
 
 /// Encodes a domain name into reversed lowercase labels separated and terminated by `\0`.

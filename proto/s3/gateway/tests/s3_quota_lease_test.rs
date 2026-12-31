@@ -345,7 +345,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/quota-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/quota-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -353,15 +353,14 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
 
   let q_xml = b"<QuotaConfiguration><MaxLogicalBytes>1000</MaxLogicalBytes><MaxObjectCount>4</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/quota-bkt?quota", creds, &[], q_xml)
+    send_signed((addr, &host), "PUT", "/quota-bkt?quota", creds, &[], q_xml)
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/quota-bkt/seed.bin",
       creds,
@@ -381,8 +380,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     tasks.push(spawn_local(async move {
       let body = vec![0x22u8; 250];
       send_signed(
-        addr,
-        &h,
+        (addr, &h),
         "PUT",
         &format!("/quota-bkt/race-{i}.bin"),
         (&ak_c, &sk_c),
@@ -408,7 +406,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   assert_eq!(ok_cnt, 3);
   assert_eq!(quota_err_cnt, 5);
 
-  let usage = send_signed(addr, &host, "GET", "/quota-bkt?usage", creds, &[], b"").await;
+  let usage = send_signed((addr, &host), "GET", "/quota-bkt?usage", creds, &[], b"").await;
   assert_eq!(usage.header("content-type"), Some("application/xml"));
   assert_eq!(
     xml_tag(usage.body_str(), "LogicalBytes").as_deref(),
@@ -421,15 +419,14 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
 
   // Cold-bucket concurrent PUT + DELETE ?quota interleave: deleted quota must NOT be resurrected.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/fence-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/fence-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/fence-bkt/pre.bin",
       creds,
@@ -442,7 +439,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   );
   let fq_xml = b"<QuotaConfiguration><MaxLogicalBytes>500</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/fence-bkt?quota", creds, &[], fq_xml)
+    send_signed((addr, &host), "PUT", "/fence-bkt?quota", creds, &[], fq_xml)
       .await
       .status,
     200
@@ -456,8 +453,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   let sk2 = sk.clone();
   let put_t = spawn_local(async move {
     send_signed(
-      addr,
-      &h1,
+      (addr, &h1),
       "PUT",
       "/fence-bkt/post.bin",
       (&ak1, &sk1),
@@ -468,8 +464,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   });
   let del_q = spawn_local(async move {
     send_signed(
-      addr,
-      &h2,
+      (addr, &h2),
       "DELETE",
       "/fence-bkt?quota",
       (&ak2, &sk2),
@@ -483,8 +478,7 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   // After DELETE ?quota, large write (> 500 bytes) MUST succeed without being blocked by resurrected quota!
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/fence-bkt/huge.bin",
       creds,
@@ -496,17 +490,17 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     200
   );
 
-  // TenantGate.quota_exceeded rejects PUT with 507 and clears cleanly.
+  // TenantGate.quota_exceeded rejects PUT with 507 and clears cleanly after the CDC stale window.
   plane
     .mutate_tenant(TenantId::ROOT, tid, |m| {
       m.quota_exceeded = true;
     })
     .await
     .expect("mutate");
+  sleep(Duration::from_millis(60)).await;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/quota-bkt/blocked.bin",
       creds,
@@ -518,13 +512,13 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     507
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/quota-bkt/seed.bin", creds, &[], b"")
       .await
       .status,
     403
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/", creds, &[], b"")
       .await
       .status,
     403
@@ -535,8 +529,9 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     })
     .await
     .expect("unmutate");
+  sleep(Duration::from_millis(60)).await;
   assert_eq!(
-    send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/quota-bkt/seed.bin", creds, &[], b"")
       .await
       .status,
     200
@@ -589,7 +584,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
   let host_a = addr_a.to_string();
   let host_b = addr_b.to_string();
   assert_eq!(
-    send_signed(addr_a, &host_a, "PUT", "/split-bkt", creds, &[], b"")
+    send_signed((addr_a, &host_a), "PUT", "/split-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -597,8 +592,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
   let q_xml = b"<QuotaConfiguration><MaxLogicalBytes>500</MaxLogicalBytes><MaxObjectCount>20</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
     send_signed(
-      addr_a,
-      &host_a,
+      (addr_a, &host_a),
       "PUT",
       "/split-bkt?quota",
       creds,
@@ -612,8 +606,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
 
   assert_eq!(
     send_signed(
-      addr_a,
-      &host_a,
+      (addr_a, &host_a),
       "PUT",
       "/split-bkt/a1.bin",
       creds,
@@ -632,8 +625,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
 
   assert_eq!(
     send_signed(
-      addr_b,
-      &host_b,
+      (addr_b, &host_b),
       "PUT",
       "/split-bkt/b1.bin",
       creds,
@@ -646,8 +638,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
   );
   assert_eq!(
     send_signed(
-      addr_b,
-      &host_b,
+      (addr_b, &host_b),
       "PUT",
       "/split-bkt/b2.bin",
       creds,
@@ -660,16 +651,22 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
   );
 
   let inc1 = xml_tag(
-    send_signed(addr_b, &host_b, "GET", "/split-bkt?usage", creds, &[], b"")
-      .await
-      .body_str(),
+    send_signed(
+      (addr_b, &host_b),
+      "GET",
+      "/split-bkt?usage",
+      creds,
+      &[],
+      b"",
+    )
+    .await
+    .body_str(),
     "Incarnation",
   )
   .expect("inc1");
   assert_eq!(
     send_signed(
-      addr_b,
-      &host_b,
+      (addr_b, &host_b),
       "DELETE",
       "/split-bkt/a1.bin",
       creds,
@@ -682,8 +679,7 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
   );
   assert_eq!(
     send_signed(
-      addr_b,
-      &host_b,
+      (addr_b, &host_b),
       "DELETE",
       "/split-bkt/b1.bin",
       creds,
@@ -695,20 +691,36 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
     204
   );
   assert_eq!(
-    send_signed(addr_b, &host_b, "DELETE", "/split-bkt", creds, &[], b"")
+    send_signed((addr_b, &host_b), "DELETE", "/split-bkt", creds, &[], b"")
       .await
       .status,
     204
   );
 
   assert_eq!(
-    send_signed(addr_b, &host_b, "PUT", "/split-bkt", creds, &[], b"")
+    send_signed((addr_b, &host_b), "PUT", "/split-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
-  let q_recreated = send_signed(addr_b, &host_b, "GET", "/split-bkt?quota", creds, &[], b"").await;
-  let u_recreated = send_signed(addr_b, &host_b, "GET", "/split-bkt?usage", creds, &[], b"").await;
+  let q_recreated = send_signed(
+    (addr_b, &host_b),
+    "GET",
+    "/split-bkt?quota",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  let u_recreated = send_signed(
+    (addr_b, &host_b),
+    "GET",
+    "/split-bkt?usage",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   let inc2 = xml_tag(u_recreated.body_str(), "Incarnation").expect("inc2");
   assert_ne!(inc1, inc2);
   assert_eq!(

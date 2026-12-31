@@ -419,18 +419,19 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
       }
     }));
 
+    // Stop data nodes and non-seed witness 4 before voting seed witnesses [1,2,3].
     drop(sd1_tx);
     drop(sd2b_tx);
+    hd1.join().unwrap().unwrap();
+    hd2b.join().unwrap().unwrap();
+    drop(sw4_tx);
+    hw4.join().unwrap().unwrap();
     drop(sw1_tx);
     drop(sw2_tx);
     drop(sw3_tx);
-    drop(sw4_tx);
-    hd1.join().unwrap().unwrap();
-    hd2b.join().unwrap().unwrap();
     hw1.join().unwrap().unwrap();
     hw2.join().unwrap().unwrap();
     hw3.join().unwrap().unwrap();
-    hw4.join().unwrap().unwrap();
     for d in [dw1, dw2, dw3, dw4, dd1, dd2, dc, dc_rw, dc2] {
       let _ = fs::remove_dir_all(d);
     }

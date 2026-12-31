@@ -13,6 +13,217 @@ pub const OUTPUT_HIGH_WATER_BYTES: usize = 64 * 1024;
 /// Mutable list of pre-rendered text rows accepted by [`set_flat_text_rows`].
 type FlatTextRowLi = Vec<Vec<Option<Vec<u8>>>>;
 
+/// Materialized output of one portal or multi-statement execution.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PortalCache {
+  pub(super) col_name_li: Option<Rc<Vec<String>>>,
+  pub(super) col_ty_li: Option<Rc<Vec<SqlType>>>,
+  pub(super) col_tymod_li: Option<Rc<Vec<i32>>>,
+  pub(super) col_fmt_li: Vec<FormatCode>,
+  pub(super) flat_buf: Vec<u8>,
+  pub(super) flat_span_li: Vec<(u32, u32)>,
+  pub(super) flat_row_cnt: usize,
+  pub(super) flat_col_cnt: usize,
+  pub(super) tag: String,
+  pub(super) copy_out: Option<CopyOutPayload>,
+  pub(super) copy_in: Option<CopyInPayload>,
+}
+
+/// Slice rendering options for [`render_output_slice`].
+#[derive(Clone, Copy)]
+struct OutputSliceSpec {
+  start: usize,
+  end: usize,
+  suspended: bool,
+  include_col_desc: bool,
+  flat: bool,
+}
+
+impl PortalCache {
+  #[inline]
+  pub(super) fn row_cnt(&self) -> usize {
+    self.flat_row_cnt
+  }
+
+  pub(super) fn clear_keep_cap(&mut self) {
+    self.col_name_li = None;
+    self.col_ty_li = None;
+    self.col_tymod_li = None;
+    self.col_fmt_li.clear();
+    shrink_flat_buf(&mut self.flat_buf);
+    shrink_flat_span_li(&mut self.flat_span_li);
+    self.flat_row_cnt = 0;
+    self.flat_col_cnt = 0;
+    self.tag.clear();
+    self.copy_out = None;
+    self.copy_in = None;
+  }
+
+  pub(super) fn to_output<'a>(
+    &'a self,
+    start: usize,
+    end: usize,
+    suspended: bool,
+  ) -> ExecOutput<'a> {
+    render_output_slice(
+      self,
+      OutputSliceSpec {
+        start,
+        end,
+        suspended,
+        include_col_desc: true,
+        flat: false,
+      },
+    )
+  }
+
+  pub(super) fn to_output_no_col_desc<'a>(
+    &'a self,
+    start: usize,
+    end: usize,
+    suspended: bool,
+  ) -> ExecOutput<'a> {
+    render_output_slice(
+      self,
+      OutputSliceSpec {
+        start,
+        end,
+        suspended,
+        include_col_desc: false,
+        flat: false,
+      },
+    )
+  }
+
+  pub(super) fn to_flat_output<'a>(
+    &'a self,
+    start: usize,
+    end: usize,
+    suspended: bool,
+  ) -> ExecOutput<'a> {
+    render_output_slice(
+      self,
+      OutputSliceSpec {
+        start,
+        end,
+        suspended,
+        include_col_desc: true,
+        flat: true,
+      },
+    )
+  }
+
+  pub(super) fn to_flat_output_no_col_desc<'a>(
+    &'a self,
+    start: usize,
+    end: usize,
+    suspended: bool,
+  ) -> ExecOutput<'a> {
+    render_output_slice(
+      self,
+      OutputSliceSpec {
+        start,
+        end,
+        suspended,
+        include_col_desc: false,
+        flat: true,
+      },
+    )
+  }
+}
+
+/// Shared row-batch renderer used by [`PortalCache`] and [`MultiOut`].
+fn render_output_slice<'a>(out: &'a PortalCache, spec: OutputSliceSpec) -> ExecOutput<'a> {
+  if let Some(copy) = &out.copy_out {
+    return ExecOutput::CopyOut(CopyOutStart {
+      binary: copy.binary,
+      col_format_li: Cow::Borrowed(copy.col_format_li.as_slice()),
+    });
+  }
+  if let Some(copy) = &out.copy_in {
+    let col_format_li = vec![
+      if copy.binary {
+        FormatCode::Binary
+      } else {
+        FormatCode::Text
+      };
+      copy.col_cnt
+    ];
+    return ExecOutput::CopyIn {
+      binary: copy.binary,
+      col_format_li: Cow::Owned(col_format_li),
+    };
+  }
+  let total = out.row_cnt();
+  let col_name_li = out.col_name_li.as_deref().map_or(&[][..], Vec::as_slice);
+  let col_ty_li = out.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice);
+  let col_tymod_li = out.col_tymod_li.as_deref().map_or(&[][..], Vec::as_slice);
+  if col_name_li.is_empty() && total == 0 {
+    return ExecOutput::Command {
+      cmd_tag: Cow::Borrowed(out.tag.as_str()),
+    };
+  }
+  let col_li = if spec.include_col_desc {
+    col_name_li
+      .iter()
+      .zip(col_ty_li)
+      .enumerate()
+      .map(|(i, (name, ty))| {
+        let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+        FieldDescription::new(name, *ty, fmt)
+          .with_type_mod(col_tymod_li.get(i).copied().unwrap_or(-1))
+      })
+      .collect()
+  } else {
+    Vec::new()
+  };
+  let start = spec.start.min(total);
+  let end = spec.end.min(total).max(start);
+  let col_cnt = out.flat_col_cnt;
+  let buf = out.flat_buf.as_slice();
+  if spec.flat {
+    let row_cnt = end - start;
+    let base = start.saturating_mul(col_cnt);
+    let tail = end.saturating_mul(col_cnt);
+    let flat_span_li = out.flat_span_li.get(base..tail).unwrap_or(&[]);
+    return ExecOutput::FlatRowSet(FlatRowBatch {
+      col_li,
+      flat_buf: buf,
+      flat_span_li,
+      row_cnt,
+      col_cnt,
+      cmd_tag: Cow::Borrowed(out.tag.as_str()),
+      suspended: spec.suspended,
+    });
+  }
+  let row_li = (start..end)
+    .map(|row_idx| {
+      let base = row_idx.saturating_mul(col_cnt);
+      let field_li: Vec<Option<&[u8]>> = out
+        .flat_span_li
+        .get(base..base.saturating_add(col_cnt))
+        .unwrap_or(&[])
+        .iter()
+        .map(|&(pos, len)| {
+          if pos == FLAT_NULL_START {
+            None
+          } else {
+            let start = pos as usize;
+            buf.get(start..start.saturating_add(len as usize))
+          }
+        })
+        .collect();
+      Cow::Owned(field_li)
+    })
+    .collect();
+  ExecOutput::RowSet(RowBatch {
+    col_li,
+    row_li,
+    cmd_tag: Cow::Borrowed(out.tag.as_str()),
+    suspended: spec.suspended,
+  })
+}
+
 /// Shrinks `buf` down to [`OUTPUT_HIGH_WATER_BYTES`] when its capacity exceeds it.
 #[inline]
 pub fn shrink_flat_buf(buf: &mut Vec<u8>) {

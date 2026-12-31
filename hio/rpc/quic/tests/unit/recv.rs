@@ -483,3 +483,21 @@ fn r2l2_02_burst_pings_bound_recv_pn_and_ack_ranges() {
   );
   assert_eq!(range_li.len(), MAX_ACK_RANGES);
 }
+
+#[test]
+fn key_phase_flip_without_next_secret_is_dropped_silently() {
+  let now = Instant::now();
+  let mut conn = established();
+  let cid = conn.local_cid.clone();
+  conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client).expect("client 1-rtt keys"));
+  let mut sender_keys = initial_key_set(&cid, Side::Server).expect("server 1-rtt keys");
+  sender_keys.phase = true;
+
+  let mut payload = Vec::new();
+  Frame::Ping.encode(&mut payload);
+  let pkt = encode_short_data_pkt(&sender_keys, &cid, 0, &payload);
+  conn
+    .on_datagram(now, &pkt, addr())
+    .expect("packet claiming unavailable key phase must be dropped silently");
+  assert!(conn.largest_recv[SPACE_DATA].is_none());
+}

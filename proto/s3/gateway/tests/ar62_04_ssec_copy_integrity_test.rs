@@ -99,7 +99,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/ar62-copy-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/ar62-copy-bkt", creds, &[], b"")
         .await
         .status,
       200
@@ -113,8 +113,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     let payload = vec![0x33_u8; 512];
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/ar62-copy-bkt/inline.bin",
         creds,
@@ -141,8 +140,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     };
 
     let init_dst = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/ar62-copy-bkt/dst-mp.bin?uploads",
       creds,
@@ -171,8 +169,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
 
     let copy_hdrs = ssec_copy_hdrs("/ar62-copy-bkt/inline.bin", &key_b64, &key_md5);
     let copy_plain_dst = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar62-copy-bkt/reenc-plain.bin",
       creds,
@@ -190,8 +187,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     let mut copy_ssec_dst_hdrs = Vec::from(copy_hdrs);
     copy_ssec_dst_hdrs.extend_from_slice(&ssec_hdrs);
     let part_copy_mismatch = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-copy-bkt/dst-mp.bin?partNumber=1&uploadId={dst_uid}"),
       creds,
@@ -213,8 +209,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     commit_kv_record(&kv, cur_key, icode_encode(&bad_hdr_cur)).await;
 
     let copy_bad_hdr = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar62-copy-bkt/reenc-plain-2.bin",
       creds,
@@ -230,8 +225,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     );
 
     let part_copy_bad_hdr = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-copy-bkt/dst-mp.bin?partNumber=1&uploadId={dst_uid}"),
       creds,
@@ -248,8 +242,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
 
     // 3. Inline SSECMP01 multipart object with ObjectCurrentRecord.size_byte mutated (512 -> 256).
     let init_src_mp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/ar62-copy-bkt/inline-mp.bin?uploads",
       creds,
@@ -261,8 +254,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     let src_uid = extract_xml_tag(init_src_mp.body_str(), "UploadId");
     let p_half = vec![0x77_u8; 256];
     let p1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-copy-bkt/inline-mp.bin?partNumber=1&uploadId={src_uid}"),
       creds,
@@ -273,8 +265,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     assert_eq!(p1.status, 200);
     let etag1 = extract_header_tag(&p1, "etag");
     let p2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-copy-bkt/inline-mp.bin?partNumber=2&uploadId={src_uid}"),
       creds,
@@ -292,8 +283,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "POST",
         &format!("/ar62-copy-bkt/inline-mp.bin?uploadId={src_uid}"),
         creds,
@@ -321,8 +311,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
 
     let mp_copy_hdrs = ssec_copy_hdrs("/ar62-copy-bkt/inline-mp.bin", &key_b64, &key_md5);
     let mp_copy_resp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar62-copy-bkt/reenc-mp.bin",
       creds,
@@ -340,8 +329,7 @@ fn ar62_04_copy_paths_verify_inline_ssec_plain_len() {
     let mut mp_part_copy_hdrs = Vec::from(mp_copy_hdrs);
     mp_part_copy_hdrs.extend_from_slice(&ssec_hdrs);
     let mp_part_copy_resp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-copy-bkt/dst-mp.bin?partNumber=2&uploadId={dst_uid}"),
       creds,
@@ -388,7 +376,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/ar62-comp-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/ar62-comp-bkt", creds, &[], b"")
         .await
         .status,
       200
@@ -414,8 +402,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
 
     // Case 1: Inline SSECCK01 part with exact default chunked stored_len, header plain_len tampered.
     let init1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/ar62-comp-bkt/inline-corrupt.bin?uploads",
       creds,
@@ -426,8 +413,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     assert_eq!(init1.status, 200);
     let uid1 = extract_xml_tag(init1.body_str(), "UploadId");
     let up1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-comp-bkt/inline-corrupt.bin?partNumber=1&uploadId={uid1}"),
       creds,
@@ -455,8 +441,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part></CompleteMultipartUpload>"
     );
     let comp_resp1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar62-comp-bkt/inline-corrupt.bin?uploadId={uid1}"),
       creds,
@@ -471,8 +456,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
       "CompleteMultipartUpload must decode inline SSECCK01 header even when stored_len matches default stride",
     );
     let check_not_committed1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/ar62-comp-bkt/inline-corrupt.bin",
       creds,
@@ -489,8 +473,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
 
     // Case 2: Out-of-line SSECCK01 part with exact default chunked stored_len, header plain_len tampered.
     let init2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/ar62-comp-bkt/ool-corrupt.bin?uploads",
       creds,
@@ -501,8 +484,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     assert_eq!(init2.status, 200);
     let uid2 = extract_xml_tag(init2.body_str(), "UploadId");
     let up2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar62-comp-bkt/ool-corrupt.bin?partNumber=1&uploadId={uid2}"),
       creds,
@@ -542,8 +524,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag2}</ETag></Part></CompleteMultipartUpload>"
     );
     let comp_resp2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar62-comp-bkt/ool-corrupt.bin?uploadId={uid2}"),
       creds,
@@ -558,8 +539,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
       "CompleteMultipartUpload must decode out-of-line SSECCK01 header even when stored_len matches default stride",
     );
     let check_not_committed2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/ar62-comp-bkt/ool-corrupt.bin",
       creds,

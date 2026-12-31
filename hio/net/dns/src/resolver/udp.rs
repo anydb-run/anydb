@@ -5,15 +5,19 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
+use dns_wire::{Header, Message, RCode};
 use hio_buf::{LocalBuf, LocalBufMut};
 use hio_exec::timeout;
 use hio_trait::{Clock, UdpDriver};
 use hio_udp::UdpSock;
 
-use super::{Lookup, Resolver, reply_to_lookup};
+use super::{Lookup, ReplyOutcome, Resolver, is_truncated, reply_outcome_from_msg};
 use crate::{
   cache::QueryKey,
-  codec::{MAX_PKT_LEN, decode_reply, encode_query},
+  codec::{
+    AddrQType, MAX_PKT_LEN, encode_query, full_rcode, validate_msg_question,
+    validate_truncated_question,
+  },
   error::{DnsError, Result},
 };
 
@@ -55,10 +59,18 @@ impl<D: UdpDriver> UdpSlot<D> {
 }
 
 impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
-  /// Runs one query against every configured name server and retry round.
+  /// Runs one query against every configured name server and retry round,
+  /// following CNAME referrals up to [`crate::codec::MAX_CNAME_DEPTH`].
   pub(super) async fn query_udp(&self, key: &QueryKey) -> Result<Lookup> {
+    let qtype = key.qtype();
     self
-      .retry_nameserver(|nameserver| self.query_udp_once(key, nameserver))
+      .resolve_hops(key.host(), qtype, |host| async move {
+        self
+          .retry_nameserver_until(is_truncated, |nameserver| {
+            self.query_udp_once(&host, qtype, nameserver)
+          })
+          .await
+      })
       .await
   }
 
@@ -118,7 +130,7 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
     // duplicate of this exchange fits the window exactly; a larger stray is
     // reported as a hard error, which drops the socket instead of parking it.
     let mut fallback;
-    let scratch = if slot.rx.is_empty() {
+    let scratch = if slot.rx.len() < MAX_PKT_LEN {
       fallback = [0u8; MAX_PKT_LEN];
       &mut fallback[..]
     } else {
@@ -145,13 +157,18 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
   /// The question is encoded straight into the pooled send window and the reply
   /// lands in the pooled receive window, so a warm lookup allocates nothing
   /// until the decoded answer list itself.
-  async fn query_udp_once(&self, key: &QueryKey, nameserver: SocketAddr) -> Result<Lookup> {
+  async fn query_udp_once(
+    &self,
+    host: &str,
+    qtype: AddrQType,
+    nameserver: SocketAddr,
+  ) -> Result<ReplyOutcome> {
     let id = self.next_id();
     // The slot closes the socket and releases both windows if an error or a
     // cancelled attempt keeps it out of the pool.
     let mut slot = self.lease_udp(nameserver)?;
     slot.tx.clear();
-    encode_query(&mut slot.tx, id, key.host(), key.qtype())?;
+    encode_query(&mut slot.tx, id, host, qtype)?;
     // The driver takes the whole block and hands it back, so the send window
     // keeps its allocation instead of being reallocated per query.
     let pkt = mem::take(&mut slot.tx).freeze();
@@ -175,21 +192,46 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
         if src != nameserver {
           continue;
         }
-        match decode_reply(pkt, id, key.host(), key.qtype()) {
-          Ok(reply) => return Ok(reply),
-          Err(DnsError::MalformedPkt) => continue,
-          Err(err) => return Err(err),
+        let Ok(header) = Header::decode(pkt) else {
+          continue;
+        };
+        if header.id != id || !header.is_response() {
+          continue;
         }
+        if header.is_tc() {
+          if let Ok(msg) = Message::decode(pkt) {
+            if validate_msg_question(&msg, id, host, qtype.code()).is_err() {
+              continue;
+            }
+            let full = full_rcode(&msg)?;
+            if full != u16::from(RCode::NoError.code()) && full != u16::from(RCode::NxDomain.code())
+            {
+              return Err(DnsError::ServerFail);
+            }
+            return Err(DnsError::Truncated);
+          }
+          if header.qdcount != 1 || validate_truncated_question(pkt, host, qtype.code()).is_err() {
+            continue;
+          }
+          let rcode = header.rcode_raw();
+          if rcode != RCode::NoError.code() && rcode != RCode::NxDomain.code() {
+            return Err(DnsError::ServerFail);
+          }
+          return Err(DnsError::Truncated);
+        }
+        let Ok(msg) = Message::decode(pkt) else {
+          continue;
+        };
+        if validate_msg_question(&msg, id, host, qtype.code()).is_err() {
+          continue;
+        }
+        return reply_outcome_from_msg(&msg, qtype);
       }
     };
     match timeout(self.inner.cfg.timeout, exchange).await {
-      Ok(Ok(reply)) => {
+      Ok(out) => {
         self.release_udp(nameserver, slot);
-        reply_to_lookup(reply)
-      }
-      Ok(Err(err)) => {
-        self.release_udp(nameserver, slot);
-        Err(err)
+        out
       }
       Err(_elapsed) => {
         self.release_udp(nameserver, slot);

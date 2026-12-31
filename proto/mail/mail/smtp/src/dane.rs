@@ -40,6 +40,9 @@ pub async fn resolve_dane_policy<D: UdpDriver + TcpDriver>(
     }
   };
 
+  if reply.truncated {
+    return DanePolicy::Bogus(format!("TLSA DNS query truncated for {owner}"));
+  }
   if !reply.ad {
     return DanePolicy::None;
   }

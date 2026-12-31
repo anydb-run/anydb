@@ -329,10 +329,13 @@ fn shared_key_parameterizes_numeric_value_contexts_and_protects_positions() {
   );
   assert_eq!(
     normalized.text,
-    "select sum(w + 1), sum(w + 2), (1 - l_discount) * (1 + l_tax) from t where id = $1 and k in (-$2, $3, $4) group by 1 order by 2 limit 10 offset 5"
+    "select sum(w + 1), sum(w + 2), (1 - l_discount) * (1 + l_tax) from t where id = $1 and k = ANY($2) group by 1 order by 2 limit 10 offset 5"
   );
-  assert_eq!(normalized.param_type_li, vec![SqlType::Int8; 4]);
-  assert_eq!(normalized.param_text_li, vec!["7", "1", "10", "20"]);
+  assert_eq!(
+    normalized.param_type_li,
+    vec![SqlType::Int8, SqlType::Int8Array]
+  );
+  assert_eq!(normalized.param_text_li, vec!["7", "{-1,10,20}"]);
 
   let proj_const = normalize_sql_key("select 1, url from hits group by 1, url");
   assert_eq!(proj_const.text, "select 1, url from hits group by 1, url");

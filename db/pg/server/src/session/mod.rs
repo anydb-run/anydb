@@ -20,9 +20,9 @@ use anydb_pg_err::{
 use anydb_pg_net::{Conn, IdleState};
 use anydb_pg_proto::{
   AuthKind, BeMessage, BindMessage, BindReq, CopyResponse, DataRowFieldList, ExecOutput, FeMessage,
-  FieldDescription, FormatCode, PROTOCOL_VERSION_3, ParseMessage, PgResult, ReplFrame,
-  ReplHandlerSpi, ReplOutcome, ReplStreamSpi, Severity, SqlSessionSpi, StatementOrPortal,
-  TransactionStatus,
+  FieldDescription, FlatRowBatch, FormatCode, PROTOCOL_VERSION_3, ParseMessage, PgResult,
+  ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, Severity, SqlSessionSpi,
+  StatementOrPortal, TransactionStatus,
   point_stat::{PointStage, elapsed_micros, record_point_stage},
 };
 use anydb_spi_net::{IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls};

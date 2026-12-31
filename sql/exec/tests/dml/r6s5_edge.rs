@@ -1,7 +1,7 @@
 mod r6s5_edge_test {
-  use std::time::{Duration, Instant};
+  use std::time::Duration;
 
-  use anydb_base::LockWait;
+  use anydb_base::{LockWait, now_instant};
   use hio_sync::AbortSource;
 
   use super::*;
@@ -296,7 +296,7 @@ mod r6s5_edge_test {
         three_col_cfg(),
       )?;
       let mut ctx_lock = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
-        TimeoutBudget::new(None, None, Some(Instant::now() + Duration::from_millis(5))),
+        TimeoutBudget::new(None, None, Some(now_instant() + Duration::from_millis(5))),
       );
       let lock_err = exec_lock
         .next_chunk_with_host(&mut ctx_lock, &mut host)

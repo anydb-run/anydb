@@ -639,8 +639,14 @@ fn s14_init_password_file_and_restart_ignores_lingering_env() -> TestResult {
       e1.ensure_database(OrgId::new(TenantId::ROOT.get()), "postgres", RoleId::new(1))
         .await
         .map_err(es)?;
-      let r1 = a1.resolve_auth(&login_req, None, &tok).await.map_err(es)?;
-      assert_eq!(r1.scram_verifier(), Some(b"init-pass-1".as_slice()));
+      let v1 = super::assert_root_pg_scram(
+        &e1,
+        &login_req,
+        &tok,
+        "init-pass-1",
+        &["literal-ignored-pass", "wrong-password"],
+      )
+      .await?;
 
       fs::write(&pass_path, b"restart-overwrite-pass\n").map_err(es)?;
       let e2 = open_ctx()?;
@@ -649,9 +655,15 @@ fn s14_init_password_file_and_restart_ignores_lingering_env() -> TestResult {
           .await
           .map_err(es)?
       );
-      let a2 = PgOrgAuth::new(e2, None);
-      let r2 = a2.resolve_auth(&login_req, None, &tok).await.map_err(es)?;
-      assert_eq!(r2.scram_verifier(), Some(b"init-pass-1".as_slice()));
+      let v2 = super::assert_root_pg_scram(
+        &e2,
+        &login_req,
+        &tok,
+        "init-pass-1",
+        &["restart-overwrite-pass", "literal-ignored-pass"],
+      )
+      .await?;
+      assert_eq!(v2, v1);
       Ok::<(), String>(())
     }))
   })

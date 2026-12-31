@@ -1,5 +1,6 @@
 //! Read-only discovery precedes construction of the repairing quorum store.
 
+use core::time::Duration;
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_net::Shutdown;
@@ -7,19 +8,25 @@ use anydb_obj_pool::{DriveLocator, DriveSpec, PoolCluster};
 use anydb_obj_server::{FreshGroup, ObjPeerConn, PeerObjClient};
 use anydb_obj_wal_rep::{ReplicaNode, ReplicaProbe, WriteVer, probe_replica};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
+use anydb_spi_type::{
+  MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, offset_peer_addr,
+};
 use hio::PlatDriver;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
 
 use super::{
   super::{
     init_intent::MPOOL_INIT_INTENT_KEY,
-    rpc::{PeerObjRpcConn, peer_security},
+    rpc::{PeerObjRpcConn, peer_security, wait::sleep_stop},
     vol_owner::{find_local_init_intent, local_ec_claim, local_foreign_claim, verify_local_li},
   },
   EcPoolLayout, LocalDiskObj, NodeObjDrive, NodePoolMetaStore, POOL_LAYOUT_KEY, SlotStore,
   build_initial_ec_sets, cold_start_backoff, decode_ec_pool_layout,
   layout::{format_vol_endpoint, slot_groups_by_host},
-  topo_resolver::{EC_DRIVE_RPC_TIMEOUT, make_disconnected_peer_conn, wrap_remote_drive},
+  topo_resolver::{
+    EC_DRIVE_RPC_TIMEOUT, make_disconnected_peer_conn, make_disconnected_peer_conn_from_endpoints,
+    wrap_remote_drive,
+  },
 };
 use crate::{
   config::DaemonCfg,
@@ -325,6 +332,118 @@ pub(super) struct DegradedResolveCtx<'a> {
   pub(super) config: &'a FreshGroup,
   pub(super) writer: u64,
   pub(super) offline_peer_addrs: &'a HashSet<SocketAddr>,
+  pub(super) peer_endpoints: &'a [(NodeId, NodeEndpointSet)],
+}
+
+fn endpoint_set_matches_bulk(set: &NodeEndpointSet, addr: SocketAddr) -> bool {
+  set.for_plane(PlaneMask::BULK).any(|ep| {
+    ep.addr == addr
+      || (ep.plane.intersects(PlaneMask::DATA | PlaneMask::CONTROL)
+        && offset_peer_addr(ep.addr, 1) == addr)
+  })
+}
+
+pub(super) fn mapped_bulk_endpoint_set(
+  set: &NodeEndpointSet,
+  raw_addr: Option<SocketAddr>,
+) -> Option<NodeEndpointSet> {
+  // Colocated endpoints (`DATA | CONTROL` + `BULK`) listen for obj RPC at `port + 1`
+  // unless `raw_addr` explicitly matched an unshifted colocated endpoint.
+  let shift_colocated = !raw_addr.is_some_and(|addr| {
+    set
+      .for_plane(PlaneMask::BULK)
+      .any(|ep| ep.plane.intersects(PlaneMask::DATA | PlaneMask::CONTROL) && ep.addr == addr)
+  });
+  let mut eps = Vec::new();
+  for ep in set.for_plane(PlaneMask::BULK) {
+    let addr = if shift_colocated && ep.plane.intersects(PlaneMask::DATA | PlaneMask::CONTROL) {
+      offset_peer_addr(ep.addr, 1)
+    } else {
+      ep.addr
+    };
+    if !eps.iter().any(|seen: &NodeEndpoint| seen.addr == addr)
+      && let Ok(mapped) =
+        NodeEndpoint::new(addr, ep.net_class, PlaneMask::BULK, ep.nic_group, ep.weight)
+    {
+      eps.push(mapped);
+    }
+    if eps.len() >= MAX_NODE_ENDPOINTS {
+      break;
+    }
+  }
+  (!eps.is_empty())
+    .then(|| NodeEndpointSet::new(eps).ok())
+    .flatten()
+}
+
+pub(super) fn find_peer_endpoint_set<'a>(
+  peer_endpoints: &'a [(NodeId, NodeEndpointSet)],
+  node_id: &str,
+  raw_addr: Option<SocketAddr>,
+) -> Option<(NodeId, &'a NodeEndpointSet)> {
+  if !node_id.is_empty()
+    && let Ok(raw_id) = node_id.parse::<u64>()
+    && let Some((nid, set)) = peer_endpoints.iter().find(|(nid, _)| nid.0 == raw_id)
+  {
+    return Some((*nid, set));
+  }
+  raw_addr.and_then(|addr| {
+    peer_endpoints
+      .iter()
+      .find(|(_, set)| endpoint_set_matches_bulk(set, addr))
+      .map(|(nid, set)| (*nid, set))
+  })
+}
+
+pub(super) async fn stagger_degraded_cold_start(
+  host_drive_li: &[Host],
+  degraded_endpoints: &[Box<str>],
+  offline_peer_addrs: &HashSet<SocketAddr>,
+  writer_id: u64,
+  stop: &Shutdown,
+) -> Result<()> {
+  const STAGGER_STEP_US: u64 = 75_000;
+  const STAGGER_MAX_SLOTS: usize = 16;
+  const STAGGER_JITTER_US: u64 = 15_000;
+  let degraded_set: HashSet<&str> = degraded_endpoints.iter().map(Box::as_ref).collect();
+  let mut online_rank = 0_usize;
+  let mut self_rank = None;
+  for host in host_drive_li {
+    if host
+      .iter()
+      .any(|d| matches!(d.store.store, NodeObjDrive::Local(_)))
+    {
+      self_rank = Some(online_rank);
+      break;
+    }
+    if host.iter().any(|d| {
+      !degraded_set.contains(d.endpoint.as_ref())
+        && d
+          .store
+          .locator
+          .remote_addr
+          .parse::<SocketAddr>()
+          .is_ok_and(|addr| !offline_peer_addrs.contains(&addr))
+    }) {
+      online_rank += 1;
+    }
+  }
+  let rank = self_rank.unwrap_or_else(|| (hash64(&writer_id) as usize) % STAGGER_MAX_SLOTS);
+  let slot = u64::try_from(rank % STAGGER_MAX_SLOTS).unwrap_or(0);
+  let wrap = u64::try_from((rank / STAGGER_MAX_SLOTS) % 4)
+    .unwrap_or(0)
+    .saturating_mul(18_000);
+  let delay_us = slot
+    .saturating_mul(STAGGER_STEP_US)
+    .saturating_add(wrap)
+    .saturating_add(hash64(&writer_id) % STAGGER_JITTER_US);
+  if stop.hit() {
+    return Err(Error::Stopped);
+  }
+  if delay_us > 0 && sleep_stop(Some(stop), Duration::from_micros(delay_us)).await {
+    return Err(Error::Stopped);
+  }
+  Ok(())
 }
 
 async fn inspect_degraded(
@@ -435,6 +554,7 @@ fn fill_degraded_hosts(
     .iter()
     .map(|(a, c)| (*a, Rc::clone(c)))
     .collect();
+  let mut conn_by_node: HashMap<u64, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>> = HashMap::new();
   let mut full_hosts = Vec::with_capacity(host_slot_groups.len());
   let mut degraded_endpoints = Vec::new();
   for group in host_slot_groups {
@@ -451,20 +571,69 @@ fn fill_degraded_hosts(
           format_vol_endpoint(uuid)
         ))
       })?;
-      let addr: SocketAddr = loc.remote_addr.parse().map_err(|err| {
-        invalid(&format!(
-          "invalid PTOP remote_addr `{}` for offline drive `{}`: {err}",
-          loc.remote_addr,
-          format_vol_endpoint(uuid)
-        ))
-      })?;
-      let peer_conn = match conn_by_addr.get(&addr) {
-        Some(existing) => Rc::clone(existing),
-        None => {
-          let conn = make_disconnected_peer_conn(addr, ctx.core_idx, sec)?;
+      let raw_addr = if loc.remote_addr.is_empty() {
+        None
+      } else {
+        Some(loc.remote_addr.parse::<SocketAddr>().map_err(|err| {
+          invalid(&format!(
+            "invalid PTOP remote_addr `{}` for offline drive `{}`: {err}",
+            loc.remote_addr,
+            format_vol_endpoint(uuid)
+          ))
+        })?)
+      };
+      let peer_conn = if let Some((nid, set)) =
+        find_peer_endpoint_set(ctx.peer_endpoints, loc.node_id.as_ref(), raw_addr)
+        && let Some(bulk_set) = mapped_bulk_endpoint_set(set, raw_addr)
+      {
+        let existing = conn_by_node
+          .get(&nid.0)
+          .cloned()
+          .or_else(|| {
+            bulk_set
+              .iter()
+              .find_map(|ep| conn_by_addr.get(&ep.addr).cloned())
+          })
+          .or_else(|| raw_addr.and_then(|addr| conn_by_addr.get(&addr).cloned()));
+        let conn = match existing {
+          Some(conn) => conn,
+          None => {
+            let conn =
+              make_disconnected_peer_conn_from_endpoints(&bulk_set, ctx.core_idx, sec.peer_mtls)?;
+            for ep in bulk_set.iter() {
+              ctx.peer_conns.push((ep.addr, Rc::clone(&conn)));
+            }
+            if let Some(addr) = raw_addr
+              && !bulk_set.iter().any(|ep| ep.addr == addr)
+            {
+              ctx.peer_conns.push((addr, Rc::clone(&conn)));
+            }
+            conn
+          }
+        };
+        conn_by_node.insert(nid.0, Rc::clone(&conn));
+        for ep in bulk_set.iter() {
+          conn_by_addr.insert(ep.addr, Rc::clone(&conn));
+        }
+        if let Some(addr) = raw_addr {
           conn_by_addr.insert(addr, Rc::clone(&conn));
-          ctx.peer_conns.push((addr, Rc::clone(&conn)));
-          conn
+        }
+        conn
+      } else {
+        let addr = raw_addr.ok_or_else(|| {
+          invalid(&format!(
+            "missing PTOP remote_addr for offline drive `{}`",
+            format_vol_endpoint(uuid)
+          ))
+        })?;
+        match conn_by_addr.get(&addr) {
+          Some(existing) => Rc::clone(existing),
+          None => {
+            let conn = make_disconnected_peer_conn(addr, ctx.core_idx, sec)?;
+            conn_by_addr.insert(addr, Rc::clone(&conn));
+            ctx.peer_conns.push((addr, Rc::clone(&conn)));
+            conn
+          }
         }
       };
       let cli = Rc::new(PeerObjClient::remote_conn_reconnect(

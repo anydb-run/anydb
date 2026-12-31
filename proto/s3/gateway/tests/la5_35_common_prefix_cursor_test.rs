@@ -120,15 +120,14 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
   let bucket = "la5-35-bkt";
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"")
+    send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/{bucket}?versioning"),
       creds,
@@ -141,11 +140,10 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
   );
   for key in ["a/1", "a/2", "b"] {
     let target = format!("/{bucket}/{}", uri_encode(key, true));
-    let put = send_signed(addr, &host, "PUT", &target, creds, &[], b"payload").await;
+    let put = send_signed((addr, &host), "PUT", &target, creds, &[], b"payload").await;
     assert_eq!(put.status, 200, "put {key}: {}", put.body_str());
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("{target}?uploads"),
       creds,
@@ -159,7 +157,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
   for cursor in ["a/", "a/1", "a/1/x"] {
     let enc = uri_encode(cursor, true);
     let v1_target = format!("/{bucket}?delimiter=%2F&max-keys=1&marker={enc}");
-    let v1 = send_signed(addr, &host, "GET", &v1_target, creds, &[], b"").await;
+    let v1 = send_signed((addr, &host), "GET", &v1_target, creds, &[], b"").await;
     assert_eq!(v1.status, 200, "v1 {cursor}: {}", v1.body_str());
     let v1_body = v1.body_str();
     assert_eq!(
@@ -175,7 +173,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
     assert!(xml_tag(v1_body, "NextMarker").is_none());
 
     let v2_target = format!("/{bucket}?list-type=2&delimiter=%2F&max-keys=1&start-after={enc}");
-    let v2 = send_signed(addr, &host, "GET", &v2_target, creds, &[], b"").await;
+    let v2 = send_signed((addr, &host), "GET", &v2_target, creds, &[], b"").await;
     assert_eq!(v2.status, 200, "v2 {cursor}: {}", v2.body_str());
     let v2_body = v2.body_str();
     assert_eq!(
@@ -191,7 +189,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
     assert!(xml_tag(v2_body, "NextContinuationToken").is_none());
 
     let ver_target = format!("/{bucket}?versions&delimiter=%2F&max-keys=1&key-marker={enc}");
-    let ver = send_signed(addr, &host, "GET", &ver_target, creds, &[], b"").await;
+    let ver = send_signed((addr, &host), "GET", &ver_target, creds, &[], b"").await;
     assert_eq!(ver.status, 200, "versions {cursor}: {}", ver.body_str());
     let ver_body = ver.body_str();
     assert_eq!(
@@ -207,7 +205,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
     assert!(xml_tag(ver_body, "NextKeyMarker").is_none());
 
     let upload_target = format!("/{bucket}?uploads&delimiter=%2F&max-uploads=1&key-marker={enc}");
-    let upload = send_signed(addr, &host, "GET", &upload_target, creds, &[], b"").await;
+    let upload = send_signed((addr, &host), "GET", &upload_target, creds, &[], b"").await;
     assert_eq!(
       upload.status,
       200,
@@ -237,7 +235,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
     format!("/{bucket}?delimiter=%2F&max-keys=10&marker={enc}"),
     format!("/{bucket}?list-type=2&delimiter=%2F&max-keys=10&start-after={enc}"),
   ] {
-    let resp = send_signed(addr, &host, "GET", &target, creds, &[], b"").await;
+    let resp = send_signed((addr, &host), "GET", &target, creds, &[], b"").await;
     assert_eq!(
       resp.status,
       200,
@@ -249,8 +247,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
     assert_eq!(common_prefixes(body), vec!["a/"]);
   }
   let ver = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?versions&delimiter=%2F&max-keys=10&key-marker={enc}"),
     creds,
@@ -265,8 +262,7 @@ async fn la5_35_common_prefix_not_greater_than_cursor_is_filtered() {
   );
   assert_eq!(common_prefixes(ver.body_str()), vec!["a/"]);
   let upload = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?uploads&delimiter=%2F&max-uploads=10&key-marker={enc}"),
     creds,
@@ -323,7 +319,7 @@ async fn la5_35_large_group_scan_count_stays_bounded() {
   let bucket = "la5-35-scan";
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"")
+    send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"")
       .await
       .status,
     200
@@ -352,8 +348,7 @@ async fn la5_35_large_group_scan_count_stays_bounded() {
 
   let before = kv.scan_call_cnt();
   let v2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?list-type=2&delimiter=%2F&max-keys=1&start-after=a%2F"),
     creds,
@@ -371,8 +366,7 @@ async fn la5_35_large_group_scan_count_stays_bounded() {
 
   let before = kv.scan_call_cnt();
   let ver = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?versions&delimiter=%2F&max-keys=1&key-marker=a%2F"),
     creds,
@@ -390,8 +384,7 @@ async fn la5_35_large_group_scan_count_stays_bounded() {
 
   let before = kv.scan_call_cnt();
   let upload = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?uploads&delimiter=%2F&max-uploads=1&key-marker=a%2F"),
     creds,

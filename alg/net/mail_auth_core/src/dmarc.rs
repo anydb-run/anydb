@@ -304,6 +304,8 @@ pub enum DmarcStep {
 pub enum DmarcEvalOutcome {
   /// No DMARC policy discovered along the tree walk.
   NoPolicy,
+  /// A single `v=DMARC1` TXT record found at a queried domain failed syntax validation.
+  InvalidRecord(Error),
   /// Multiple `v=DMARC1` TXT records found at a domain in the walk.
   MultipleRecords,
   /// Transient DNS lookup failure aborted policy discovery.
@@ -402,11 +404,19 @@ impl DmarcEval {
       DmarcDnsAnswer::Txt(records) => {
         let refs: Vec<&str> = records.iter().map(String::as_str).collect();
         match select_dmarc_txt_inner(&refs) {
-          DmarcTxtMatch::Single(raw) => {
-            if let Ok(pol) = DmarcPolicy::parse(raw) {
-              self.found_li.push((self.idx, pol));
+          DmarcTxtMatch::Single(raw) => match DmarcPolicy::parse(raw) {
+            Ok(pol) => self.found_li.push((self.idx, pol)),
+            Err(err) => {
+              if self.found_li.is_empty() {
+                // RFC 7489 section 6.6.3: a syntactically invalid record at the queried
+                // domain stops discovery without falling back to parent domains.
+                self.done = Some(DmarcEvalOutcome::InvalidRecord(err));
+              } else {
+                self.finalize_walk();
+              }
+              return;
             }
-          }
+          },
           DmarcTxtMatch::None => {}
           DmarcTxtMatch::Multiple => {
             self.done = Some(DmarcEvalOutcome::MultipleRecords);

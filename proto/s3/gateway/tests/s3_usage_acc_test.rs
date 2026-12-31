@@ -136,8 +136,7 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
   for i in 0..40 {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/cold-{i:03}"),
         creds,
@@ -153,7 +152,7 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
   assert_eq!(usage_acc.flushed_batches(), 0);
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/hot-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/hot-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -171,8 +170,7 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
     total_ingress += body.len() as u64;
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/hot-bkt/hot.txt",
         creds,
@@ -664,15 +662,14 @@ async fn cold_seed_snapshot_excludes_pre_snapshot_untracked_commit_no_double_cou
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/snap-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/snap-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/snap-bkt/pre.bin",
       creds,
@@ -685,15 +682,14 @@ async fn cold_seed_snapshot_excludes_pre_snapshot_untracked_commit_no_double_cou
   );
   let q90 = b"<QuotaConfiguration><MaxLogicalBytes>90</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/snap-bkt?quota", creds, &[], q90)
+    send_signed((addr, &host), "PUT", "/snap-bkt?quota", creds, &[], q90)
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/snap-bkt/after.bin",
       creds,
@@ -705,12 +701,12 @@ async fn cold_seed_snapshot_excludes_pre_snapshot_untracked_commit_no_double_cou
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/snap-bkt/over.bin", creds, &[], b"x")
+    send_signed((addr, &host), "PUT", "/snap-bkt/over.bin", creds, &[], b"x")
       .await
       .status,
     507
   );
-  let u = send_signed(addr, &host, "GET", "/snap-bkt?usage", creds, &[], b"").await;
+  let u = send_signed((addr, &host), "GET", "/snap-bkt?usage", creds, &[], b"").await;
   assert_eq!(u.header("content-type"), Some("application/xml"));
   assert_eq!(xml_tag(u.body_str(), "LogicalBytes").as_deref(), Some("90"));
   assert_eq!(xml_tag(u.body_str(), "ObjectCount").as_deref(), Some("2"));

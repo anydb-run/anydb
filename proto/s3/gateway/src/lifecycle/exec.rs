@@ -39,6 +39,24 @@ fn delete_usage_delta(key: &str, size_byte: u64) -> UsageDeltaSummary {
   }
 }
 
+pub(super) struct ExpireSoleDmReq<'a> {
+  pub(super) bucket_id: u64,
+  pub(super) key: &'a str,
+  pub(super) hlc_ms: u64,
+  pub(super) hlc_logical: u32,
+  pub(super) seq: u64,
+  pub(super) is_null: bool,
+}
+
+struct CommitExpiredDeleteReq<'a> {
+  owner: Option<&'a (TenantId, ResourceRecord)>,
+  commit_ts: HlcTs,
+  usage_delta: UsageDeltaSummary,
+  stat_delta: ObjStatDelta,
+  retired_orphans: Vec<RetiredOrphan>,
+  eval_now_ms: u64,
+}
+
 pub(super) struct ExpireCurrentReq<'a> {
   pub(super) bucket_id: u64,
   pub(super) owner: Option<&'a (TenantId, ResourceRecord)>,
@@ -102,15 +120,15 @@ impl<
     Ok(out)
   }
 
-  async fn commit_expired_delete(
-    &self,
-    owner: Option<&(TenantId, ResourceRecord)>,
-    commit_ts: HlcTs,
-    usage_delta: UsageDeltaSummary,
-    stat_delta: ObjStatDelta,
-    retired_orphans: Vec<RetiredOrphan>,
-    eval_now_ms: u64,
-  ) -> S3Result<()> {
+  async fn commit_expired_delete(&self, req: CommitExpiredDeleteReq<'_>) -> S3Result<()> {
+    let CommitExpiredDeleteReq {
+      owner,
+      commit_ts,
+      usage_delta,
+      stat_delta,
+      retired_orphans,
+      eval_now_ms,
+    } = req;
     if let Some((tenant_id, res)) = owner {
       self.record_delete_usage(
         *tenant_id,
@@ -211,14 +229,14 @@ impl<
       match txn.commit(&fence_li, None).await {
         Ok(commit) => {
           self
-            .commit_expired_delete(
+            .commit_expired_delete(CommitExpiredDeleteReq {
               owner,
-              commit.commit_ts,
+              commit_ts: commit.commit_ts,
               usage_delta,
               stat_delta,
               retired_orphans,
               eval_now_ms,
-            )
+            })
             .await?;
           return Ok(true);
         }
@@ -237,15 +255,15 @@ impl<
     Ok(false)
   }
 
-  pub(super) async fn expire_sole_delete_marker(
-    &self,
-    bucket_id: u64,
-    key: &str,
-    hlc_ms: u64,
-    hlc_logical: u32,
-    seq: u64,
-    is_null: bool,
-  ) -> S3Result<bool> {
+  pub(super) async fn expire_sole_delete_marker(&self, req: ExpireSoleDmReq<'_>) -> S3Result<bool> {
+    let ExpireSoleDmReq {
+      bucket_id,
+      key,
+      hlc_ms,
+      hlc_logical,
+      seq,
+      is_null,
+    } = req;
     let kv = self.plane.store();
     let (vs, ve) = version_list_object_range(bucket_id, key);
     let vid = format_version_id_for(is_null, hlc_ms, hlc_logical, seq);
@@ -460,14 +478,14 @@ impl<
       match txn.commit(&fence_li, None).await {
         Ok(commit) => {
           self
-            .commit_expired_delete(
+            .commit_expired_delete(CommitExpiredDeleteReq {
               owner,
-              commit.commit_ts,
+              commit_ts: commit.commit_ts,
               usage_delta,
               stat_delta,
               retired_orphans,
               eval_now_ms,
-            )
+            })
             .await?;
           return Ok(true);
         }
@@ -587,14 +605,14 @@ impl<
       match txn.commit(&fence_li, None).await {
         Ok(commit) => {
           self
-            .commit_expired_delete(
+            .commit_expired_delete(CommitExpiredDeleteReq {
               owner,
-              commit.commit_ts,
+              commit_ts: commit.commit_ts,
               usage_delta,
               stat_delta,
               retired_orphans,
               eval_now_ms,
-            )
+            })
             .await?;
           return Ok(true);
         }

@@ -39,6 +39,23 @@ async fn send_row_tail(
   Ok(())
 }
 
+/// Streams remaining flat-encoded rows after a mid-batch flush threshold crossing.
+#[cold]
+async fn send_flat_row_tail(
+  conn: &mut Conn,
+  batch: &FlatRowBatch<'_>,
+  start_row: usize,
+) -> Result<()> {
+  conn.flush().await?;
+  encode::send_flat_row_stream(conn, batch, start_row).await?;
+  if batch.suspended {
+    encode::send_be(conn, &BeMessage::PortalSuspended)?;
+  } else {
+    encode::send_command(conn, &batch.cmd_tag)?;
+  }
+  Ok(())
+}
+
 /// Tracks portal-to-statement bindings, keeping the unnamed portal out of the map.
 #[derive(Default)]
 pub(super) struct PortalTable {
@@ -109,6 +126,11 @@ impl PortalTable {
   }
 
   #[inline]
+  fn is_empty(&self) -> bool {
+    self.unnamed.is_none() && self.named.is_empty()
+  }
+
+  #[inline]
   fn clear(&mut self) {
     self.unnamed = None;
     if !self.named.is_empty() {
@@ -118,11 +140,9 @@ impl PortalTable {
 }
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
-  /// Opens the implicit transaction of a new extended-query pipeline.
-  ///
-  /// PostgreSQL wraps one extended-query series ending in `Sync` in a single
-  /// implicit transaction. The first command of the series opens it; `Sync`
-  /// commits or rolls it back. An explicit transaction block is left alone.
+  /// Enters an extended-query pipeline without eagerly opening an implicit
+  /// transaction; `do_execute` opens the batch when multi-statement or GUC
+  /// semantics require one.
   pub(super) async fn begin_pipeline(&mut self) -> Result<Control> {
     if self.txn != TransactionStatus::Idle
       || self.mode.skip_until_sync()
@@ -131,8 +151,19 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     {
       return Ok(Control::Continue);
     }
-    // The series starts even when the implicit transaction fails to open, so
-    // later frames stay inside the extended protocol until `Sync`.
+    self.mode.enter_pipeline();
+    Ok(Control::Continue)
+  }
+
+  /// Opens the implicit transaction of an extended-query pipeline.
+  async fn open_pipeline_batch(&mut self) -> Result<Control> {
+    if self.txn != TransactionStatus::Idle
+      || self.mode.skip_until_sync()
+      || self.mode.batch_open()
+      || matches!(self.mode, WireMode::CopyIn(_))
+    {
+      return Ok(Control::Continue);
+    }
     self.mode.enter_pipeline();
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
@@ -414,6 +445,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .map_or((false, false), |entry| {
         (entry.syncs_guc, entry.is_set_local)
       });
+    if self.txn == TransactionStatus::Idle && !self.mode.batch_open() {
+      let single_sync_next = self.conn.stream.peek_buffered_tag() == Some(b'S');
+      if !single_sync_next || maybe_guc || set_local || max_row != 0 {
+        if let Control::Close = self.open_pipeline_batch().await? {
+          return Ok(Control::Close);
+        }
+        if self.mode.skip_until_sync() {
+          return Ok(Control::Continue);
+        }
+      }
+    }
     if set_local && self.session.txn_status() == TransactionStatus::Idle {
       encode::send_diag(
         &mut self.conn,
@@ -425,7 +467,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       )?;
     }
     let raced = timeout::race(
-      self.session.execute_portal(portal, max_row, budget, &abort),
+      self
+        .session
+        .execute_portal_flat(portal, max_row, budget, &abort),
       budget,
       &abort,
     )
@@ -433,6 +477,30 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match raced {
       timeout::Race::Done(Ok(out)) => {
         match &out {
+          ExecOutput::FlatRowSet(batch)
+            if self.conn.stream.pending_out() < self.conn.stream.cfg().flush_threshold =>
+          {
+            let threshold = self.conn.stream.cfg().flush_threshold;
+            let mut flushed = false;
+            for row_idx in 0..batch.row_cnt {
+              let Some(spans) = batch.row_spans(row_idx) else {
+                break;
+              };
+              encode::send_flat_data_row(&mut self.conn, batch.flat_buf, spans)?;
+              if self.conn.stream.pending_out() >= threshold {
+                pinned(|| send_flat_row_tail(&mut self.conn, batch, row_idx + 1)).await?;
+                flushed = true;
+                break;
+              }
+            }
+            if !flushed {
+              if batch.suspended {
+                encode::send_be(&mut self.conn, &BeMessage::PortalSuspended)?;
+              } else {
+                encode::send_command(&mut self.conn, &batch.cmd_tag)?;
+              }
+            }
+          }
           ExecOutput::RowSet(batch)
             if self.conn.stream.pending_out() < self.conn.stream.cfg().flush_threshold =>
           {
@@ -625,8 +693,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// A series that ends cleanly commits its implicit transaction; a series that
   /// reported an error rolls it back before the next `ReadyForQuery`.
   pub(super) async fn do_sync(&mut self) -> Result<Control> {
+    let had_portals = !self.portals.is_empty();
     let sync = self.mode.take_sync();
     self.finish_sync_batch(sync).await?;
+    if !sync.batch
+      && had_portals
+      && self.txn == TransactionStatus::Idle
+      && let Err(diag) = self.session.sync(sync.commit).await
+    {
+      encode::send_error(&mut self.conn, &diag)?;
+    }
     if self.txn == TransactionStatus::Idle {
       // Named portals end with their transaction, so the binding hints go too.
       self.portals.clear();

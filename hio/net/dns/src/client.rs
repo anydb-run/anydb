@@ -23,7 +23,7 @@ use std::{
   time::Duration,
 };
 
-use dns_wire::{HEADER_LEN, Header, Message, QType, RCode};
+use dns_wire::{CLASS_IN, HEADER_LEN, Header, Message, QType, Question, RCode};
 use fastrand::Rng;
 use hio_buf::LocalBufMut;
 use hio_exec::{timeout, try_now_ns};
@@ -39,7 +39,7 @@ use crate::{
   cache::{Singleflight, TtlLruMap},
   codec::{
     MAX_PKT_LEN, TlsaReply, encode_query_raw, full_rcode, msg_cache_ttl, tlsa_reply_from_msg,
-    txid_rng_seed, validate_msg_question,
+    txid_rng_seed, validate_msg_question, validate_truncated_question,
   },
   conf::normalize_name_into,
   error::{DnsError, Result},
@@ -369,13 +369,36 @@ impl<D: UdpDriver> DnsClient<D> {
         if header.id != id || !header.is_response() {
           continue;
         }
-        let Ok(msg) = Message::decode(raw) else {
-          continue;
+        let msg = match Message::decode(raw) {
+          Ok(msg) => {
+            if validate_msg_question(&msg, id, norm_name, qtype.code()).is_err() {
+              continue;
+            }
+            let _ = full_rcode(&msg)?;
+            msg
+          }
+          Err(_) if header.is_tc() => {
+            if header.qdcount != 1
+              || validate_truncated_question(raw, norm_name, qtype.code()).is_err()
+            {
+              continue;
+            }
+            let rcode = header.rcode_raw();
+            if rcode != RCode::NoError.code() && rcode != RCode::NxDomain.code() {
+              return Err(DnsError::ServerFail);
+            }
+            Message {
+              header,
+              question_li: vec![Question {
+                name: norm_name.to_owned(),
+                qtype: qtype.code(),
+                qclass: CLASS_IN,
+              }],
+              ..Message::default()
+            }
+          }
+          Err(_) => continue,
         };
-        if validate_msg_question(&msg, id, norm_name, qtype.code()).is_err() {
-          continue;
-        }
-        let _ = full_rcode(&msg)?;
         return Ok(msg);
       }
     };

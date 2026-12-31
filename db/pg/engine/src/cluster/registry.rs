@@ -41,12 +41,37 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     self.cluster.session_drop_wake.notify_one();
   }
 
-  /// Updates backend state and query text by reusing a shared string handle.
+  /// Updates backend state and query text without redundant string or `Rc` writes.
   pub(crate) fn mark_session_rc(&self, pid: u32, state: &str, query: Option<Rc<str>>) {
     if let Some(activity) = self.cluster.activity_map.borrow_mut().get_mut(&pid) {
-      activity.state.clear();
-      activity.state.push_str(state);
-      activity.query = query;
+      if activity.state != state {
+        activity.state.clear();
+        activity.state.push_str(state);
+      }
+      match (&activity.query, &query) {
+        (None, None) => {}
+        (Some(prev), Some(next)) if Rc::ptr_eq(prev, next) => {}
+        _ => activity.query = query,
+      }
+    }
+  }
+
+  /// Syncs `application_name` into the activity entry only when it differs.
+  pub(crate) fn sync_session_app_name(&self, pid: u32, app: &str) {
+    let unchanged = self
+      .cluster
+      .activity_map
+      .borrow()
+      .get(&pid)
+      .is_none_or(|activity| activity.application_name == app);
+    if unchanged {
+      return;
+    }
+    if let Some(activity) = self.cluster.activity_map.borrow_mut().get_mut(&pid)
+      && activity.application_name != app
+    {
+      activity.application_name.clear();
+      activity.application_name.push_str(app);
     }
   }
 

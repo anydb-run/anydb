@@ -174,6 +174,15 @@ impl<L: S3QuotaLeaseSpi + 'static> Drop for QuotaReservation<L> {
   }
 }
 
+struct EpochReleaseSpec {
+  key: QuotaScopeKey,
+  bytes: u64,
+  bytes_epoch: Option<u64>,
+  objs: u64,
+  objs_epoch: Option<u64>,
+  committed_free: bool,
+}
+
 pub(crate) fn release_two_epochs<L: S3QuotaLeaseSpi + 'static>(
   lease_spi: &L,
   key: QuotaScopeKey,
@@ -182,7 +191,17 @@ pub(crate) fn release_two_epochs<L: S3QuotaLeaseSpi + 'static>(
   objs: u64,
   objs_epoch: Option<u64>,
 ) {
-  release_epochs(lease_spi, key, bytes, bytes_epoch, objs, objs_epoch, false);
+  release_epochs(
+    lease_spi,
+    EpochReleaseSpec {
+      key,
+      bytes,
+      bytes_epoch,
+      objs,
+      objs_epoch,
+      committed_free: false,
+    },
+  );
 }
 
 pub(crate) fn release_two_epochs_committed_free<L: S3QuotaLeaseSpi + 'static>(
@@ -193,18 +212,28 @@ pub(crate) fn release_two_epochs_committed_free<L: S3QuotaLeaseSpi + 'static>(
   objs: u64,
   objs_epoch: Option<u64>,
 ) {
-  release_epochs(lease_spi, key, bytes, bytes_epoch, objs, objs_epoch, true);
+  release_epochs(
+    lease_spi,
+    EpochReleaseSpec {
+      key,
+      bytes,
+      bytes_epoch,
+      objs,
+      objs_epoch,
+      committed_free: true,
+    },
+  );
 }
 
-fn release_epochs<L: S3QuotaLeaseSpi + 'static>(
-  lease_spi: &L,
-  key: QuotaScopeKey,
-  bytes: u64,
-  bytes_epoch: Option<u64>,
-  objs: u64,
-  objs_epoch: Option<u64>,
-  committed_free: bool,
-) {
+fn release_epochs<L: S3QuotaLeaseSpi + 'static>(lease_spi: &L, spec: EpochReleaseSpec) {
+  let EpochReleaseSpec {
+    key,
+    bytes,
+    bytes_epoch,
+    objs,
+    objs_epoch,
+    committed_free,
+  } = spec;
   let release = |bytes: u64, objs: u64, epoch: u64| {
     if committed_free {
       lease_spi.release_committed_free(key, bytes, objs, epoch);

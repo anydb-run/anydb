@@ -6,7 +6,7 @@ use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use super::{
   LIFECYCLE_SCAN_PAGE, UnversionedExpireReq, VersionedExpireReq,
   cursor::LifecycleScanCursor,
-  exec::{DeleteNoncurrentReq, ExpireCurrentReq},
+  exec::{DeleteNoncurrentReq, ExpireCurrentReq, ExpireSoleDmReq},
   is_current_expired, is_noncurrent_expired, wants_expired_dm_cleanup,
 };
 use crate::{
@@ -221,14 +221,14 @@ impl<
           if vlist.is_delete_marker() {
             if wants_expired_dm_cleanup(rules, &key)
               && self
-                .expire_sole_delete_marker(
+                .expire_sole_delete_marker(ExpireSoleDmReq {
                   bucket_id,
-                  &key,
+                  key: &key,
                   hlc_ms,
                   hlc_logical,
                   seq,
-                  vlist.is_null_version(),
-                )
+                  is_null: vlist.is_null_version(),
+                })
                 .await?
             {
               actions += 1;

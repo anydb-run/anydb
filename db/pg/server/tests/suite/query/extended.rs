@@ -1,6 +1,6 @@
 //! Extended-query pipelines, portal suspension, GUC syncing and sync boundaries.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, net::SocketAddr, rc::Rc};
 
 use anydb_net::Shutdown;
 use anydb_pg_proto::{BeMessage, FeMessage, StatementOrPortal};
@@ -22,6 +22,26 @@ use crate::support::{
 
 mod sync_budget;
 
+async fn dial_logged_in(addr: SocketAddr) -> Client {
+  let mut client = Client::dial(addr).await.expect("dial");
+  client
+    .login(USER, PASSWORD, 0x0003_0000)
+    .await
+    .expect("login");
+  client
+}
+
+async fn expect_show_guc(client: &mut Client, val: &str) {
+  client
+    .query("SHOW anydb.on_conflict_defer_autoid")
+    .await
+    .expect("show");
+  assert_eq!(expect_tag(client, b'T').await.tag(), b'T');
+  assert_eq!(expect_value(client).await, val);
+  assert_eq!(expect_command(client).await, "SHOW");
+  assert_eq!(expect_ready(client).await, b'I');
+}
+
 #[hio::test]
 async fn extended_pipeline_completes_in_order() {
   let config = cfg(false);
@@ -30,11 +50,7 @@ async fn extended_pipeline_completes_in_order() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
@@ -65,11 +81,7 @@ async fn extended_error_skips_until_sync() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "this is bad", &[]));
@@ -108,11 +120,7 @@ async fn portal_suspends_at_max_row() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT many", &[]));
@@ -148,20 +156,9 @@ async fn close_and_guc_command() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "on");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "on").await;
 
     client
       .query("SET anydb.on_conflict_defer_autoid = off")
@@ -170,14 +167,7 @@ async fn close_and_guc_command() {
     assert_eq!(expect_command(&mut client).await, "SET");
     assert_eq!(expect_ready(&mut client).await, b'I');
 
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "off");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "off").await;
 
     client
       .query("RESET anydb.on_conflict_defer_autoid")
@@ -187,14 +177,7 @@ async fn close_and_guc_command() {
     assert_eq!(expect_ready(&mut client).await, b'I');
 
     // `RESET` drops the session override, so `SHOW` must report the default.
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show after reset");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "on");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "on").await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
@@ -218,11 +201,7 @@ async fn set_transaction_snapshot_requires_a_transaction() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     client
       .query("SET TRANSACTION SNAPSHOT '00000003-0000001B-1'")
@@ -260,11 +239,7 @@ async fn empty_query_response() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
     client.query("  ;;  ").await.expect("empty");
     assert_eq!(expect_tag(&mut client, b'I').await.tag(), b'I');
     assert_eq!(expect_ready(&mut client).await, b'I');
@@ -281,11 +256,7 @@ async fn comment_only_query_emits_empty_response() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     // A comment is trivia: no fragment, so PostgreSQL answers `I`.
     client.query("-- only a comment").await.expect("comment");
@@ -315,11 +286,7 @@ async fn failed_transaction_rejects_server_guc_with_25p02() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     client.query("BEGIN").await.expect("begin");
     assert_eq!(expect_command(&mut client).await, "BEGIN");
@@ -373,11 +340,7 @@ async fn extended_set_syncs_the_server_guc_state() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame(
@@ -394,14 +357,7 @@ async fn extended_set_syncs_the_server_guc_state() {
 
     // `SHOW` is served by the front end, so it proves the extended `SET` was
     // mirrored back from the executor.
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show off");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "off");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "off").await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame(
@@ -416,14 +372,7 @@ async fn extended_set_syncs_the_server_guc_state() {
     let frame_li = client.until_ready().await.expect("extended reset result");
     assert_eq!(frame_li.last().map(|frame| frame.tag()), Some(b'Z'));
 
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show on");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "on");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "on").await;
 
     // A PostgreSQL boolean spelling other than `off` must also reach the wire
     // store through the extended protocol.
@@ -440,14 +389,7 @@ async fn extended_set_syncs_the_server_guc_state() {
     let frame_li = client.until_ready().await.expect("extended false result");
     assert_eq!(frame_li.last().map(|frame| frame.tag()), Some(b'Z'));
 
-    client
-      .query("SHOW anydb.on_conflict_defer_autoid")
-      .await
-      .expect("show false");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "off");
-    assert_eq!(expect_command(&mut client).await, "SHOW");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    expect_show_guc(&mut client, "off").await;
 
     client.send(&FeMessage::Terminate).await.expect("terminate");
   };
@@ -462,11 +404,7 @@ async fn extended_copy_in_defers_guc_parameter_status_until_sync() {
   let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SET application_name = 'pipe'", &[]));
     batch.extend_from_slice(&bind_frame("p", "s"));
@@ -532,11 +470,7 @@ async fn explicit_begin_sync_and_rollback_leaves_reconnected_session_clean() {
   };
   let client_stop = stop.clone();
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
     client.query("BEGIN").await.expect("begin");
     assert_eq!(expect_command(&mut client).await, "BEGIN");
     assert_eq!(expect_ready(&mut client).await, b'T');
@@ -557,11 +491,7 @@ async fn explicit_begin_sync_and_rollback_leaves_reconnected_session_clean() {
     client.send(&FeMessage::Terminate).await.expect("terminate");
 
     // A fresh connection must not inherit the closed explicit block.
-    let mut client2 = Client::dial(addr).await.expect("dial");
-    client2
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client2 = dial_logged_in(addr).await;
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("u", "SELECT 1", &[]));
     batch.extend_from_slice(&bind_frame("q", "u"));
@@ -614,11 +544,7 @@ async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
   };
   let client_stop = stop.clone();
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
@@ -672,11 +598,7 @@ async fn pipeline_error_marks_an_explicit_block_failed() {
   };
   let client_stop = stop.clone();
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     client.query("BEGIN").await.expect("begin");
     assert_eq!(expect_command(&mut client).await, "BEGIN");
@@ -718,11 +640,7 @@ async fn unexpected_frame_marks_an_explicit_block_failed() {
   };
   let client_stop = stop.clone();
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     client.query("BEGIN").await.expect("begin");
     assert_eq!(expect_command(&mut client).await, "BEGIN");
@@ -752,11 +670,7 @@ async fn guc_cmd_handles_nested_block_comments() {
   let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
   let client = async move {
-    let mut client = Client::dial(addr).await.expect("dial");
-    client
-      .login(USER, PASSWORD, 0x0003_0000)
-      .await
-      .expect("login");
+    let mut client = dial_logged_in(addr).await;
 
     client
       .query("/* outer /* inner */ still outer */ SET anydb.on_conflict_defer_autoid = off")

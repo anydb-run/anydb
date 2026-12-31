@@ -324,7 +324,7 @@ async fn gv3_59_create_bucket_retries_transient_kv_contention() {
   {
     kv.inject_contention(&err, false);
     let bucket = format!("gv3-59-plain-{idx}");
-    let resp = send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"").await;
+    let resp = send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"").await;
     assert_eq!(
       resp.status,
       200,
@@ -334,7 +334,7 @@ async fn gv3_59_create_bucket_retries_transient_kv_contention() {
     kv.assert_drained("plain create bucket");
 
     // The retried bucket really exists, and a repeat create still reports a hard conflict.
-    let again = send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"").await;
+    let again = send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"").await;
     assert_eq!(
       again.status,
       409,
@@ -363,8 +363,7 @@ async fn gv3_59_create_object_lock_bucket_retries_transient_kv_contention() {
     kv.inject_contention(&err, true);
     let bucket = format!("gv3-59-lock-{idx}");
     let resp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/{bucket}"),
       creds,
@@ -398,7 +397,7 @@ async fn gv3_59_delete_bucket_retries_transient_kv_contention() {
     .enumerate()
   {
     let bucket = format!("gv3-59-del-{idx}");
-    let created = send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"").await;
+    let created = send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"").await;
     assert_eq!(
       created.status,
       200,
@@ -409,8 +408,7 @@ async fn gv3_59_delete_bucket_retries_transient_kv_contention() {
 
     kv.inject_contention(&err, true);
     let deleted = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/{bucket}"),
       creds,

@@ -18,10 +18,13 @@ use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 use crate::error::{Error, Result};
 
 pub(crate) mod column;
+mod schema;
 mod view;
 use anydb_spi_type::SqlType;
 pub(crate) use column::ColumnVec;
 use column::WORD_BIT;
+use schema::ColTyBuf;
+pub(crate) use schema::SharedColTy;
 pub(crate) use view::{row_work_mem_byte, take_row_slice};
 
 /// Physical lanes, physical row count and sparse selection of one batch.
@@ -53,7 +56,7 @@ pub type DataRow = Vec<OwnedDatum>;
 #[derive(Debug, Clone, Default)]
 pub struct DataChunk {
   /// Declared output types, one per column.
-  col_ty: Vec<SqlType>,
+  col_ty: ColTyBuf,
   /// One typed lane per column.
   col_li: Vec<ColumnVec>,
   /// Physical rows stored in every lane.
@@ -65,28 +68,12 @@ pub struct DataChunk {
 impl DataChunk {
   /// Creates an empty batch with the given schema.
   pub fn new(col_ty: Vec<SqlType>) -> Self {
-    let col_li = col_ty.iter().copied().map(ColumnVec::new).collect();
-    Self {
-      col_ty,
-      col_li,
-      row_cnt: 0,
-      sel_row_li: None,
-    }
+    Self::new_buf(ColTyBuf::from_vec(col_ty))
   }
 
   /// Creates an empty batch whose lanes reserve `row_cnt` slots each.
   pub(crate) fn with_lane_capacity(col_ty: Vec<SqlType>, row_cnt: usize) -> Self {
-    let col_li = col_ty
-      .iter()
-      .copied()
-      .map(|ty| ColumnVec::with_capacity(ty, row_cnt))
-      .collect();
-    Self {
-      col_ty,
-      col_li,
-      row_cnt: 0,
-      sel_row_li: None,
-    }
+    Self::with_lane_capacity_buf(ColTyBuf::from_vec(col_ty), row_cnt)
   }
 
   /// Creates a zero-width batch that still counts `row_cnt` rows.
@@ -97,7 +84,7 @@ impl DataChunk {
       ));
     }
     Ok(Self {
-      col_ty,
+      col_ty: ColTyBuf::Empty,
       col_li: Vec::new(),
       row_cnt,
       sel_row_li: None,
@@ -157,7 +144,7 @@ impl DataChunk {
       return Err(Error::Invalid("chunk selection index is out of range"));
     }
     Ok(Self {
-      col_ty,
+      col_ty: ColTyBuf::from_vec(col_ty),
       col_li,
       row_cnt,
       sel_row_li,
@@ -186,7 +173,12 @@ impl DataChunk {
   /// Consumes the batch into its declared schema, physical lanes, physical row
   /// count and sparse selection.
   pub(crate) fn into_parts(self) -> ChunkParts {
-    (self.col_ty, self.col_li, self.row_cnt, self.sel_row_li)
+    (
+      self.col_ty.into_vec(),
+      self.col_li,
+      self.row_cnt,
+      self.sel_row_li,
+    )
   }
 
   /// Creates a batch by appending already owned rows directly into their lanes.
@@ -194,15 +186,7 @@ impl DataChunk {
   /// Decoders that inherently produce one owning row at a time use this; it
   /// avoids a row-major intermediate batch before the values reach the lanes.
   pub(crate) fn from_owned_row_li(col_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Result<Self> {
-    if col_ty.is_empty() {
-      return Self::with_row_cnt(col_ty, row_li.len());
-    }
-    let mut chunk = Self::with_lane_capacity(col_ty, row_li.len());
-    for row in &row_li {
-      // `push_owned_li` publishes each row, so the batch row count is exact.
-      chunk.push_owned_li(row)?;
-    }
-    Ok(chunk)
+    Self::from_owned_row_li_buf(ColTyBuf::from_vec(col_ty), row_li)
   }
 
   /// Creates a batch from record-oriented rows.
@@ -223,34 +207,12 @@ impl DataChunk {
   /// Declared output types, one per column.
   #[inline]
   pub fn col_ty(&self) -> &[SqlType] {
-    &self.col_ty
+    self.col_ty.as_slice()
   }
 
   /// Replaces the declared schema after checking every lane keeps its type.
   pub fn set_col_ty(&mut self, col_ty: Vec<SqlType>) -> Result<()> {
-    if col_ty.len() != self.col_li.len() {
-      return Err(Error::RowWidth);
-    }
-    if let Some((col_idx, (lane, ty))) = self
-      .col_li
-      .iter()
-      .zip(&col_ty)
-      .enumerate()
-      .find(|(_, (lane, ty))| lane.ty() != **ty)
-    {
-      let sel_len = self.sel_row_li.as_ref().map(Vec::len);
-      return Err(Error::ChunkSchemaMismatch(
-        format!(
-          "set_col_ty: col={col_idx}, declared={ty:?}, actual={:?}, lane_len={}, row_cnt={}, sel={sel_len:?}",
-          lane.ty(),
-          lane.len(),
-          self.row_cnt
-        )
-        .into_boxed_str(),
-      ));
-    }
-    self.col_ty = col_ty;
-    Ok(())
+    self.set_col_ty_buf(ColTyBuf::from_vec(col_ty))
   }
 
   /// Number of physical rows stored in every lane.
@@ -392,7 +354,7 @@ impl DataChunk {
           .ok_or(Error::Invalid("chunk select index is out of range"))?,
       );
     }
-    let mut out = Self::with_lane_capacity(self.col_ty.clone(), row_li.len());
+    let mut out = Self::with_lane_capacity_buf(self.col_ty.clone(), row_li.len());
     if let Ok(phys_u32_li) = physical_li
       .iter()
       .map(|&idx| u32::try_from(idx))
@@ -619,7 +581,7 @@ impl DataChunk {
       return Ok(None);
     }
     let take_cnt = row_cnt.min(live);
-    let mut head = Self::new(self.col_ty.clone());
+    let mut head = Self::new_buf(self.col_ty.clone());
     if self.sel_row_li.is_none() {
       for (target, lane) in head.col_li.iter_mut().zip(&mut self.col_li) {
         *target = lane.split_off_front(take_cnt)?;

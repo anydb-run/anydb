@@ -224,7 +224,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ar42-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ar42-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -237,8 +237,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let ssec_hdrs = ssec_dst_hdrs(&ssec_b64, &ssec_md5);
 
   let init_ssec = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar42-bkt/ssec-mp.bin?uploads",
     creds,
@@ -250,8 +249,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let uid_ssec = xml_tag(init_ssec.body_str(), "UploadId").expect("uid");
   let part_payload = vec![0x6a_u8; 256 * 1024];
   let up_ssec_part = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-bkt/ssec-mp.bin?partNumber=1&uploadId={uid_ssec}"),
     creds,
@@ -316,8 +314,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
   obj.short_peek_4_bytes.set(true);
   let short_peek_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}"),
     creds,
@@ -334,8 +331,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   );
 
   let get_uncommitted = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ar42-bkt/ssec-mp.bin",
     creds,
@@ -350,7 +346,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let u_ssec = format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}");
   macro_rules! req_a {
     ($m:expr, $p:expr, $h:expr, $b:expr) => {
-      send_signed(addr, &host, $m, $p, creds, $h, $b).await
+      send_signed((addr, &host), $m, $p, creds, $h, $b).await
     };
   }
   let bad_hdr = req_a!("POST", &u_ssec, &[], comp_ssec_xml.as_bytes());
@@ -368,8 +364,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
   // (b) 1-byte short read in `assemble_multipart_stream` returns 500 InternalError.
   let init_plain = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar42-bkt/plain-mp.bin?uploads",
     creds,
@@ -381,8 +376,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let uid_plain = xml_tag(init_plain.body_str(), "UploadId").expect("uid");
   let plain_part = vec![0x4d_u8; 200 * 1024];
   let up_p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-bkt/plain-mp.bin?partNumber=1&uploadId={uid_plain}"),
     creds,
@@ -393,8 +387,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   assert_eq!(up_p1.status, 200);
   let etag1 = up_p1.header("etag").expect("etag1").to_owned();
   let up_p2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-bkt/plain-mp.bin?partNumber=2&uploadId={uid_plain}"),
     creds,
@@ -413,8 +406,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
   obj.short_read_by_one.set(true);
   let short_stream_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/ar42-bkt/plain-mp.bin?uploadId={uid_plain}"),
     creds,
@@ -434,8 +426,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let ssec_single = vec![0x91_u8; 256 * 1024];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar42-bkt/tampered.bin",
       creds,
@@ -447,8 +438,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     200
   );
   let init_dst = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar42-bkt/tampered-copy.bin?uploads",
     creds,
@@ -462,8 +452,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
   obj.tamper_ssec_plain_len.set(Some(64 * 1024));
   let get_tampered = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ar42-bkt/tampered.bin",
     creds,
@@ -473,8 +462,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   .await;
   assert_eq!(get_tampered.status, 500);
   let copy_tampered = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-bkt/tampered-copy.bin?partNumber=1&uploadId={uid_dst}"),
     creds,
@@ -506,7 +494,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ar42-hdr", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ar42-hdr", creds, &[], b"")
       .await
       .status,
     200
@@ -514,8 +502,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar42-hdr/plain.txt",
       creds,
@@ -533,8 +520,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
   let ssec_dst = ssec_dst_hdrs(&k1_b64, &k1_md5);
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar42-hdr/enc.txt",
       creds,
@@ -552,8 +538,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 
   // Plaintext CopyObject with unexpected copy-source SSE-C headers -> 400 InvalidRequest.
   let plain_copy_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ar42-hdr/plain-dst.txt",
     creds,
@@ -570,8 +555,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 
   // Plaintext UploadPartCopy with unexpected copy-source SSE-C headers -> 400 InvalidRequest.
   let init_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar42-hdr/mp-dst.txt?uploads",
     creds,
@@ -582,8 +566,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
   assert_eq!(init_mp.status, 200);
   let uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
   let plain_part_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-hdr/mp-dst.txt?partNumber=1&uploadId={uid}"),
     creds,
@@ -600,8 +583,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 
   // Encrypted UploadPartCopy with mismatched customer key MD5 -> 403 AccessDenied.
   let wrong_md5_part_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ar42-hdr/mp-dst.txt?partNumber=1&uploadId={uid}"),
     creds,
@@ -674,7 +656,7 @@ async fn ar52_02_coalescer_bounded_4mib_and_stream_reencrypt_coalesced() {
 
   macro_rules! req {
     ($m:expr, $p:expr, $h:expr, $b:expr) => {
-      send_signed(addr, &host, $m, $p, creds, $h, $b).await
+      send_signed((addr, &host), $m, $p, creds, $h, $b).await
     };
   }
 

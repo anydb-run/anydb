@@ -16,8 +16,8 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_kv::{CommitRes, ShardFence, WriteItem};
-use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
+use anydb_spi_kv::{CommitRes, ShardFence, WriteCond, WriteItem, WriteOp};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_ctrl::ExpBackoff;
 use hio_exec::{
   join_all,
@@ -36,7 +36,7 @@ pub use self::{
   reader::{LeasedScanCursor, ReaderLeaseSnapshot, SnapshotReader},
 };
 use crate::{
-  client::KvRpcClient,
+  client::{KvRpcClient, route_err_to_kv},
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvTxnCleanupReq, KvTxnCleanupResp, KvTxnCommitReq,
     KvTxnConfirmShardsReq, KvTxnPrepareItem, KvTxnPrepareReq, KvTxnRegisterShardsReq,
@@ -49,6 +49,29 @@ type ShardPrepareGroup = (bool, ShardFence, Vec<KvTxnPrepareItem>);
 type PendingConfirmKey = (u64, HlcTs);
 
 const PENDING_CONFIRM_CAP: usize = 4096;
+
+fn verify_fence_route(
+  fence: ShardFence,
+  owner: NodeId,
+  shard_epoch: Option<Epoch>,
+) -> Result<(), KvRpcErr> {
+  if fence.owner != owner {
+    return Err(KvRpcErr::NotOwner {
+      expected: owner,
+      actual: fence.owner,
+    });
+  }
+  if let Some(expected_ep) = shard_epoch
+    && fence.epoch != expected_ep
+  {
+    return Err(KvRpcErr::StaleEpoch {
+      shard: fence.shard,
+      expected: expected_ep,
+      hint_owner: Some(owner),
+    });
+  }
+  Ok(())
+}
 
 struct PendingConfirmEntry {
   primary_key: Vec<u8>,
@@ -320,26 +343,12 @@ impl<
     }
 
     if ctx.item_li.is_empty() {
-      for fence in fence_map.values() {
+      for &fence in fence_map.values() {
         let target = self
           .client
           .route_shard(fence.shard, now_ms)
-          .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-        if fence.owner != target.owner {
-          return Err(KvRpcErr::NotOwner {
-            expected: target.owner,
-            actual: fence.owner,
-          });
-        }
-        if let Some(expected_ep) = target.shard_epoch
-          && fence.epoch != expected_ep
-        {
-          return Err(KvRpcErr::StaleEpoch {
-            shard: fence.shard,
-            expected: expected_ep,
-            hint_owner: Some(target.owner),
-          });
-        }
+          .map_err(route_err_to_kv)?;
+        verify_fence_route(fence, target.owner, target.shard_epoch)?;
       }
       return Ok(CommitRes {
         commit_ts: ctx.start_ts,
@@ -347,26 +356,28 @@ impl<
     }
 
     // Merge duplicate keys preserving preconditions (`WriteCond::merge`) before prepare.
-    let mut merged: BTreeMap<Vec<u8>, WriteItem> = BTreeMap::new();
-    for item in ctx.item_li {
-      if let Some(prev) = merged.get_mut(&item.key) {
-        let next_cond = prev.cond.merge(item.cond).map_err(|_| KvRpcErr::Conflict)?;
-        prev.op = item.op;
-        prev.cond = next_cond;
-      } else {
-        merged.insert(item.key.clone(), item);
+    let (mut shard_groups, mut primary_key, mut primary_fence_opt) =
+      (BTreeMap::<ShardId, ShardPrepareGroup>::new(), None, None);
+    let mut item_li = ctx.item_li;
+    let mut merged: BTreeMap<Vec<u8>, (WriteOp, WriteCond)> = BTreeMap::new();
+    let single = (item_li.len() == 1).then(|| item_li.pop()).flatten();
+    if single.is_none() {
+      for item in item_li {
+        if let Some((prev_op, prev_cond)) = merged.get_mut(&item.key) {
+          *prev_cond = prev_cond.merge(item.cond).map_err(|_| KvRpcErr::Conflict)?;
+          *prev_op = item.op;
+        } else {
+          merged.insert(item.key, (item.op, item.cond));
+        }
       }
     }
 
-    let mut shard_groups: BTreeMap<ShardId, ShardPrepareGroup> = BTreeMap::new();
-    let mut primary_key: Option<Vec<u8>> = None;
-    let mut primary_fence_opt: Option<ShardFence> = None;
-
-    for (k, item) in merged {
-      let target = self
-        .client
-        .route_key(&k, now_ms)
-        .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
+    for (k, (op, cond)) in single
+      .map(|i| (i.key, (i.op, i.cond)))
+      .into_iter()
+      .chain(merged)
+    {
+      let target = self.client.route_key(&k, now_ms).map_err(route_err_to_kv)?;
       let Some(&fence) = fence_map.get(&target.shard) else {
         return Err(KvRpcErr::StaleEpoch {
           shard: target.shard,
@@ -374,28 +385,14 @@ impl<
           hint_owner: Some(target.owner),
         });
       };
-      if fence.owner != target.owner {
-        return Err(KvRpcErr::NotOwner {
-          expected: target.owner,
-          actual: fence.owner,
-        });
-      }
-      if let Some(expected_ep) = target.shard_epoch
-        && fence.epoch != expected_ep
-      {
-        return Err(KvRpcErr::StaleEpoch {
-          shard: target.shard,
-          expected: expected_ep,
-          hint_owner: Some(target.owner),
-        });
-      }
+      verify_fence_route(fence, target.owner, target.shard_epoch)?;
 
       if primary_key.is_none() {
         primary_key = Some(k.clone());
         primary_fence_opt = Some(fence);
       }
       let conflict_ts = ctx.lock_ts_map.get(&k).copied().unwrap_or(ctx.start_ts);
-      let prep = KvTxnPrepareItem::from_parts(k, item.op, item.cond, ctx.txn_source, conflict_ts);
+      let prep = KvTxnPrepareItem::from_parts(k, op, cond, ctx.txn_source, conflict_ts);
       shard_groups
         .entry(target.shard)
         .or_insert((target.is_local, fence, Vec::new()))
@@ -416,7 +413,10 @@ impl<
 
     // Fast path: single local bucket executes directly with zero remote RPCs.
     if shard_groups.len() == 1
-      && let Some((shard, (true, fence, items))) = shard_groups.iter().next()
+      && shard_groups
+        .first_key_value()
+        .is_some_and(|(_, (is_local, ..))| *is_local)
+      && let Some((shard, (_, fence, items))) = shard_groups.pop_first()
     {
       if budget.is_expired() {
         return Err(KvRpcErr::Timeout);
@@ -424,7 +424,7 @@ impl<
       let floor = self
         .client
         .local_store()
-        .local_commit_floor(*shard, fence.epoch)?;
+        .local_commit_floor(shard, fence.epoch)?;
       if floor > self.clock.last() {
         self
           .clock
@@ -447,12 +447,12 @@ impl<
         primary_key,
         is_primary: true,
         lock_ttl_ms: self.lock_ttl_ms,
-        item_li: items.clone(),
+        item_li: items,
       };
       let resp = self
         .client
         .local_store()
-        .txn_single_commit(*shard, Some(fence.epoch), req, commit_ts)
+        .txn_single_commit(shard, Some(fence.epoch), req, commit_ts)
         .await?;
       let actual = HlcTs::new(resp.commit_ms, resp.commit_log);
       self.observe_decision(txn_id, actual);
@@ -754,7 +754,7 @@ impl<
     let target = self
       .client
       .route_shard(shard, now_ms)
-      .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
+      .map_err(route_err_to_kv)?;
     let req = KvTxnCleanupReq {
       wire_ver: KV_WIRE_VERSION,
       shard_id: shard.0,

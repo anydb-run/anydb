@@ -18,6 +18,7 @@ const module_li = [
     'alg/codec',
     'app',
     'db/pg',
+    'db/valkey',
     'hio',
     'hio/net',
     'proto/dns',
@@ -226,8 +227,15 @@ test('default runs contracts and protocols without workerd or Git metadata', asy
   const run = await runner(),
     [code, dir_li, token_li] = run()
   expect(code).toBe(0)
-  expect(dir_li).toEqual(['.', 'db/pg', 'proto/s3', 'proto/dns', 'proto/mail'])
-  expect(token_li.filter((t) => t === '--workspace')).toHaveLength(5)
+  expect(dir_li).toEqual([
+    '.',
+    'db/pg',
+    'db/valkey',
+    'proto/s3',
+    'proto/dns',
+    'proto/mail'
+  ])
+  expect(token_li.filter((t) => t === '--workspace')).toHaveLength(6)
   expect(token_li.filter((t) => t === '--all-features')).toHaveLength(2)
 })
 

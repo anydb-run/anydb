@@ -238,9 +238,10 @@ impl<
     let mut prev_hlc = prev_cur.map_or(0, |c| c.updated_ms);
     let mut prev_logical = 0u32;
 
-    // Inspect latest VersionListEntry without pulling 16 KiB inline_data.
+    // Inspect latest committed VersionListEntry at LATEST without pulling 16 KiB inline_data
+    // or triggering a txn-leased scan across shards; `txn` has no prior VersionList writes here.
     let (vs, ve) = version_list_object_range(bucket_id, key);
-    let latest_pairs = txn.scan(&KeyRange::forward(vs, ve, 1), None).await?;
+    let latest_pairs = kv.scan(&KeyRange::forward(vs, ve, 1), None, None).await?;
     if let Some(first) = latest_pairs.first() {
       let Some((_, _, hlc_physical_ms, hlc_logical, _)) = decode_version_list_parts(&first.key)
       else {

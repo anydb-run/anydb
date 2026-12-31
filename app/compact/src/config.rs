@@ -15,6 +15,8 @@ pub use anydb_runtime_meta::{
   DEFAULT_COMPACT_HEARTBEAT_MS, DEFAULT_COMPACT_LEASE_TIMEOUT_MS, DEFAULT_COMPACT_MAX_JOB_CNT,
   DEFAULT_COMPACT_POLL_MS, DEFAULT_CONF_DIR, ENV_CONF_DIR, ResolvedPeerMtlsCfg,
 };
+#[cfg(not(feature = "quic-mtls"))]
+use anydb_spi_type::NetClass;
 use anydb_spi_type::NodeEndpointSet;
 use thiserror::Error;
 
@@ -331,6 +333,16 @@ pub fn validate_config(cfg: &CompactCfg) -> Result<(), ConfigErr> {
   {
     return Err(ConfigErr::Invalid(
       "node.nt advertise_endpoint_li is invalid",
+    ));
+  }
+  #[cfg(not(feature = "quic-mtls"))]
+  if cfg
+    .advertise_endpoint_li
+    .as_ref()
+    .is_some_and(|set| set.iter().any(|ep| ep.net_class == NetClass::Public))
+  {
+    return Err(ConfigErr::Invalid(
+      "NetClass::Public peer endpoints require the `quic-mtls` feature",
     ));
   }
   if cfg.work_dir.to_string_lossy().trim().is_empty() {

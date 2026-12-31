@@ -179,7 +179,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -204,8 +204,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
     .collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cp-bkt/plain-1m.bin",
       creds,
@@ -219,8 +218,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
   obj.state.range_read_calls.set(0);
   obj.state.put_stream_chunk_lens.borrow_mut().clear();
   let plain_to_ssec = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/ssec-1m.bin",
     creds,
@@ -247,8 +245,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
     write_chunks
   );
   let ssec_1m_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cp-bkt/ssec-1m.bin",
     creds,
@@ -262,8 +259,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
   // 2. Upload SSE-C multipart object (SSECMP01) and verify part_cnt == MAX_PART_NUMBER + 1
   //    is rejected right after trailer decode before reading any index bytes.
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/cp-bkt/mp.bin?uploads",
     creds,
@@ -277,8 +273,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
     .map(|i| ((i.wrapping_mul(13) + 5) & 0xFF) as u8)
     .collect();
   let up = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/cp-bkt/mp.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -293,8 +288,7 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/cp-bkt/mp.bin?uploadId={uid}"),
       creds,
@@ -308,8 +302,15 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
 
   obj.state.range_read_calls.set(0);
   obj.state.inject_oversized_ssecidx_part_cnt.set(true);
-  let oversized_idx =
-    send_signed(addr, &host, "GET", "/cp-bkt/mp.bin", creds, &ssec_hdrs, b"").await;
+  let oversized_idx = send_signed(
+    (addr, &host),
+    "GET",
+    "/cp-bkt/mp.bin",
+    creds,
+    &ssec_hdrs,
+    b"",
+  )
+  .await;
   obj.state.inject_oversized_ssecidx_part_cnt.set(false);
   assert_eq!(oversized_idx.status, 500);
   assert!(

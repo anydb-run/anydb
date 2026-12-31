@@ -14,8 +14,14 @@ use hio::{
 };
 use hio_trait::IoResult;
 
-use super::{BoundS3Server, S3Gateway, S3QuotaLeaseSpi, S3UsageSink};
-use crate::direct_file::{DirectFileBody, DirectFileDuplicate};
+use super::{
+  BoundS3Server, NoopQuotaLease, NoopUsageSink, S3Gateway, S3GatewayCfg, S3GatewayHooks,
+  S3QuotaLeaseSpi, S3UsageSink,
+};
+use crate::{
+  direct_file::{DirectFileBody, DirectFileDuplicate},
+  error::{S3ErrCode, S3Error, S3Result},
+};
 
 struct S3Layer;
 
@@ -127,4 +133,56 @@ where
     shutdown_store.obj.flush_stat_deltas().await;
     res
   }
+}
+
+/// Synchronously binds the S3 HTTP/1.1 gateway on `addr` inside the active `hio` runtime.
+pub fn bind_s3_gateway<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+>(
+  addr: SocketAddr,
+  kv: B,
+  obj: O,
+  cfg: S3GatewayCfg,
+  stop: Shutdown,
+) -> S3Result<BoundS3Server<B, O, NoopUsageSink, NoopQuotaLease>> {
+  S3Gateway::new(kv, obj, cfg)?.bind(addr, stop)
+}
+
+/// Synchronously binds the S3 HTTP/1.1 gateway with explicit static usage and quota hooks.
+pub fn bind_s3_gateway_with_hooks<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+>(
+  addr: SocketAddr,
+  kv: B,
+  obj: O,
+  cfg: S3GatewayCfg,
+  stop: Shutdown,
+  hooks: S3GatewayHooks<S, L>,
+) -> S3Result<BoundS3Server<B, O, S, L>> {
+  S3Gateway::new_with_hooks(kv, obj, cfg, hooks)?.bind(addr, stop)
+}
+
+/// Binds and serves the S3 HTTP/1.1 gateway on `addr` until `stop` triggers.
+pub async fn serve_s3<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+>(
+  addr: SocketAddr,
+  kv: B,
+  obj: O,
+  cfg: S3GatewayCfg,
+  stop: Shutdown,
+) -> S3Result<()>
+where
+  DirectFileDuplicate<O>: DirectFileBody,
+{
+  let bound = bind_s3_gateway(addr, kv, obj, cfg, stop)?;
+  bound
+    .serve()
+    .await
+    .map_err(|err| S3Error::new(S3ErrCode::InternalError, err.to_string()))
 }

@@ -56,15 +56,14 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
 
   // 1. Scheduled background lifecycle execution in `BoundS3Server::serve` for unversioned `<Date>`.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lc-bg", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/lc-bg", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-bg/logs/old.txt",
       creds,
@@ -77,8 +76,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-bg/keep/live.txt",
       creds,
@@ -99,8 +97,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-bg?lifecycle",
       creds,
@@ -114,7 +111,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   let mut expired_in_bg = false;
   for _ in 0..40 {
     sleep(Duration::from_millis(20)).await;
-    let probe = send_signed(addr, &host, "GET", "/lc-bg/logs/old.txt", creds, &[], b"").await;
+    let probe = send_signed((addr, &host), "GET", "/lc-bg/logs/old.txt", creds, &[], b"").await;
     if probe.status == 404 {
       assert!(probe.body_str().contains("<Code>NoSuchKey</Code>"));
       expired_in_bg = true;
@@ -125,7 +122,15 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     expired_in_bg,
     "background lifecycle task must expire logs/old.txt"
   );
-  let keep = send_signed(addr, &host, "GET", "/lc-bg/keep/live.txt", creds, &[], b"").await;
+  let keep = send_signed(
+    (addr, &host),
+    "GET",
+    "/lc-bg/keep/live.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(
     (keep.status, keep.body.as_slice()),
     (200, b"keep-me".as_slice())
@@ -169,8 +174,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   // 2. NoncurrentVersionExpiration + current-version protection + AbortIncompleteMultipartUpload + ObjectLock.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-ver",
       creds,
@@ -183,17 +187,32 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   );
 
   // Versioned object `ver/doc.txt`: v1 (noncurrent) + v2 (current).
-  let p_v1 = send_signed(addr, &host, "PUT", "/lc-ver/ver/doc.txt", creds, &[], b"v1").await;
+  let p_v1 = send_signed(
+    (addr, &host),
+    "PUT",
+    "/lc-ver/ver/doc.txt",
+    creds,
+    &[],
+    b"v1",
+  )
+  .await;
   assert_eq!(p_v1.status, 200);
   let v1 = p_v1.header("x-amz-version-id").expect("v1").to_owned();
-  let p_v2 = send_signed(addr, &host, "PUT", "/lc-ver/ver/doc.txt", creds, &[], b"v2").await;
+  let p_v2 = send_signed(
+    (addr, &host),
+    "PUT",
+    "/lc-ver/ver/doc.txt",
+    creds,
+    &[],
+    b"v2",
+  )
+  .await;
   assert_eq!(p_v2.status, 200);
   let v2 = p_v2.header("x-amz-version-id").expect("v2").to_owned();
 
   // ObjectLock-protected objects (COMPLIANCE retention & Legal Hold ON) plus an unlocked sibling.
   let p_comp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lc-ver/lock/comp.txt",
     creds,
@@ -209,8 +228,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   .await;
   assert_eq!(p_comp.status, 200);
   let p_hold = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lc-ver/lock/hold.txt",
     creds,
@@ -220,8 +238,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   .await;
   assert_eq!(p_hold.status, 200);
   let p_free = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lc-ver/lock/free.txt",
     creds,
@@ -233,8 +250,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
 
   // Also add a COMPLIANCE-locked noncurrent version under `lock/nc.txt` + unlocked current v2.
   let p_nc_lock = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lc-ver/lock/nc.txt",
     creds,
@@ -255,8 +271,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     .to_owned();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-ver/lock/nc.txt",
       creds,
@@ -270,8 +285,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
 
   // Incomplete multipart upload under `mp/` with an out-of-line 20 KiB part blob.
   let init_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/lc-ver/mp/stale.bin?uploads",
     creds,
@@ -284,8 +298,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   let part_body = vec![0x77_u8; 20 * 1024];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/lc-ver/mp/stale.bin?partNumber=1&uploadId={uid}"),
       creds,
@@ -329,9 +342,16 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     </Rule>
   </LifecycleConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lc-ver?lifecycle", creds, &[], ver_lc)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/lc-ver?lifecycle",
+      creds,
+      &[],
+      ver_lc
+    )
+    .await
+    .status,
     200
   );
 
@@ -351,8 +371,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
 
   // Noncurrent v1 expired; current v2 protected!
   let get_v1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/lc-ver/ver/doc.txt?versionId={v1}"),
     creds,
@@ -362,8 +381,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   .await;
   assert_eq!(get_v1.status, 404);
   let get_v2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/lc-ver/ver/doc.txt?versionId={v2}"),
     creds,
@@ -378,8 +396,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
 
   // Incomplete multipart upload aborted and part blob reclaimed!
   let list_parts = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/lc-ver/mp/stale.bin?uploadId={uid}"),
     creds,
@@ -401,19 +418,34 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
   );
 
   // ObjectLock compliance retention & legal-hold entries remain intact while unlocked free.txt expires!
-  let get_comp = send_signed(addr, &host, "GET", "/lc-ver/lock/comp.txt", creds, &[], b"").await;
+  let get_comp = send_signed(
+    (addr, &host),
+    "GET",
+    "/lc-ver/lock/comp.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(
     (get_comp.status, get_comp.body.as_slice()),
     (200, b"compliance-locked".as_slice())
   );
-  let get_hold = send_signed(addr, &host, "GET", "/lc-ver/lock/hold.txt", creds, &[], b"").await;
+  let get_hold = send_signed(
+    (addr, &host),
+    "GET",
+    "/lc-ver/lock/hold.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(
     (get_hold.status, get_hold.body.as_slice()),
     (200, b"legal-hold-locked".as_slice())
   );
   let get_nc_lock = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/lc-ver/lock/nc.txt?versionId={locked_nc_vid}"),
     creds,
@@ -425,7 +457,15 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     (get_nc_lock.status, get_nc_lock.body.as_slice()),
     (200, b"locked-noncurrent".as_slice())
   );
-  let get_free = send_signed(addr, &host, "GET", "/lc-ver/lock/free.txt", creds, &[], b"").await;
+  let get_free = send_signed(
+    (addr, &host),
+    "GET",
+    "/lc-ver/lock/free.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(get_free.status, 404);
 
   stop.trigger();
@@ -465,15 +505,14 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   let srv = spawn_local(async move { bound.serve().await });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lc-filter-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/lc-filter-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-filter-bkt?versioning",
       creds,
@@ -485,8 +524,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     200
   );
   let put_keep = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lc-filter-bkt/untagged/keep.txt",
     creds,
@@ -501,8 +539,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     .to_owned();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-filter-bkt/logs/old.txt",
       creds,
@@ -526,8 +563,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   for doc in &invalid_docs {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/lc-filter-bkt?lifecycle",
         creds,
@@ -540,8 +576,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/lc-filter-bkt?lifecycle",
         creds,
@@ -564,8 +599,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-filter-bkt?lifecycle",
       creds,
@@ -577,8 +611,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     200
   );
   let saved_lc = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/lc-filter-bkt?lifecycle",
     creds,
@@ -592,8 +625,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   for doc in &invalid_docs {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/lc-filter-bkt?lifecycle",
         creds,
@@ -606,8 +638,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/lc-filter-bkt?lifecycle",
         creds,
@@ -628,8 +659,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   assert_eq!(store.sweep_lifecycle_at(day2).await.expect("sweep"), 1);
 
   let get_old = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/lc-filter-bkt/logs/old.txt",
     creds,
@@ -639,8 +669,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   .await;
   assert_eq!(get_old.status, 404);
   let get_keep = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/lc-filter-bkt/untagged/keep.txt",
     creds,
@@ -653,8 +682,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
     (200, b"keep-v1".as_slice())
   );
   let get_keep_v = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/lc-filter-bkt/untagged/keep.txt?versionId={keep_vid}"),
     creds,
@@ -669,15 +697,14 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
 
   // Explicit empty `<Filter/>` still applies to the whole bucket.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lc-empty-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/lc-empty-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-empty-bkt/all.txt",
       creds,
@@ -698,8 +725,7 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lc-empty-bkt?lifecycle",
       creds,
@@ -712,9 +738,16 @@ async fn gv1_22_lifecycle_rejects_unknown_filters_and_keeps_unmatched_objects() 
   );
   assert_eq!(store.sweep_lifecycle_at(day2).await.expect("sweep"), 1);
   assert_eq!(
-    send_signed(addr, &host, "GET", "/lc-empty-bkt/all.txt", creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/lc-empty-bkt/all.txt",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
 

@@ -19,7 +19,7 @@ use crate::{
     ZoneRecordKey,
   },
   platform::DnsPlane,
-  validate::is_allowed_rtype,
+  validate::{DnsRowOp, validate_record_row, validate_zone_row},
 };
 
 const GLOBAL_NAME_KIND_ZONE: u8 = 1;
@@ -103,6 +103,16 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     if zone_norm.is_empty() {
       return Err(Error::InvalidArgument("empty zone name"));
     }
+    let zone_kind = if is_system { ZONE_SYSTEM } else { ZONE_TENANT };
+    let candidate = ZoneRecord {
+      zone_id: 1,
+      tenant_id: tenant_id.get(),
+      zone_norm: zone_norm.clone(),
+      zone_kind,
+      created_ms: now_ms,
+      updated_ms: now_ms,
+    };
+    validate_zone_row(&candidate, DnsRowOp::Insert, false)?;
     let zone_id = self.alloc_id(DnsAllocCategory::Zone).await?;
     let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
     let global_row = GlobalNameRow {
@@ -126,7 +136,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       zone_id,
       tenant_id: tenant_id.get(),
       zone_norm,
-      zone_kind: if is_system { ZONE_SYSTEM } else { ZONE_TENANT },
+      zone_kind,
       created_ms: now_ms,
       updated_ms: now_ms,
     };
@@ -331,22 +341,12 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     let Some(zone) = self.get_zone(req.tenant_id, req.zone_id).await? else {
       return Err(Error::NotFound);
     };
-    if zone.zone_kind == ZONE_SYSTEM && !req.tenant_id.is_root() {
-      return Err(Error::PermissionDenied);
-    }
-    if !is_allowed_rtype(req.rtype) {
-      return Err(Error::InvalidArgument("unsupported record type"));
-    }
-    if req.rdata_wire.is_empty() {
-      return Err(Error::InvalidArgument("empty record rdata"));
-    }
     let owner_norm = dns_wire::normalize_name(req.owner_name)?;
     if owner_norm.is_empty() {
       return Err(Error::InvalidArgument("empty owner name"));
     }
-    let record_id = self.alloc_id(DnsAllocCategory::Record).await?;
-    let record = RecordRecord {
-      record_id,
+    let mut record = RecordRecord {
+      record_id: 1,
       tenant_id: req.tenant_id.get(),
       zone_id: req.zone_id,
       owner_norm,
@@ -356,6 +356,8 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       created_ms: req.now_ms,
       updated_ms: req.now_ms,
     };
+    validate_record_row(&record, DnsRowOp::Insert, Some(&zone))?;
+    record.record_id = self.alloc_id(DnsAllocCategory::Record).await?;
     let mut txn = self.begin_for(req.tenant_id, RecordRecord::TABLE).await?;
     let (handle, val) = encode_row_bytes(&record)?;
     txn

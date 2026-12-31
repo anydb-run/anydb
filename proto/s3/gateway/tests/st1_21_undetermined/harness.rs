@@ -375,8 +375,7 @@ impl Env {
     body: &[u8],
   ) -> HttpResp {
     send_signed(
-      self.addr,
-      &self.host,
+      (self.addr, &self.host),
       method,
       target,
       self.creds(),

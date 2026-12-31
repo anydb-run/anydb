@@ -83,7 +83,7 @@ async fn list_one_per_page(
   let mut seen_tokens: Vec<String> = Vec::new();
   for _page in 0..KEYS.len() + 4 {
     let target = format!("/{bucket}?{}", case.query(1, token.as_deref()));
-    let page = send_signed(addr, host, "GET", &target, creds, &[], b"").await;
+    let page = send_signed((addr, host), "GET", &target, creds, &[], b"").await;
     assert_eq!(page.status, 200, "page {target}: {}", page.body_str());
     let body = page.body_str().to_owned();
     if let Some(sent) = token.as_deref() {
@@ -142,14 +142,14 @@ async fn la5_34_continuation_token_round_trip_matches_full_listing() {
   let bucket = "la5-34-bkt";
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"")
+    send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"")
       .await
       .status,
     200
   );
   for key in KEYS {
     let target = format!("/{bucket}/{}", uri_encode(key, true));
-    let put = send_signed(addr, &host, "PUT", &target, creds, &[], b"payload").await;
+    let put = send_signed((addr, &host), "PUT", &target, creds, &[], b"payload").await;
     assert_eq!(put.status, 200, "put {key}: {}", put.body_str());
   }
 
@@ -166,8 +166,7 @@ async fn la5_34_continuation_token_round_trip_matches_full_listing() {
         url_encode,
       };
       let full = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         &format!("/{bucket}?{}", case.query(1_000, None)),
         creds,
@@ -206,8 +205,7 @@ async fn la5_34_continuation_token_round_trip_matches_full_listing() {
         query.push_str(&uri_encode(m, true));
       }
       let page = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         &format!("/{bucket}?{query}"),
         creds,
@@ -227,8 +225,7 @@ async fn la5_34_continuation_token_round_trip_matches_full_listing() {
       marker = Some(xml_tag(&body, "NextMarker").expect("next marker"));
     }
     let full = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/{bucket}?max-keys=1000{encoding}"),
       creds,
@@ -278,15 +275,14 @@ async fn la5_34_invalid_continuation_token_is_rejected() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/invalid-tok", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/invalid-tok", creds, &[], b"")
       .await
       .status,
     200
   );
   // A token is an opaque base64url cursor: an unencoded key is not a valid token.
   let bad = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/invalid-tok?list-type=2&continuation-token=a%252F",
     creds,

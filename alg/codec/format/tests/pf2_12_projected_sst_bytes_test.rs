@@ -243,7 +243,7 @@ fn pf2_12_codecs_and_filters_never_underestimate_high_entropy() -> TestResult {
 
 #[test]
 fn pf2_12_flat_vs_partitioned_index_and_mvcc_domain() -> TestResult {
-  let entries = make_incompressible_entries(0x9988_7766_5544_3322, 160, 40, 320, true);
+  let entries = make_incompressible_entries(0x9988_7766_5544_3322, 400, 40, 640, true);
   let index_modes = [(usize::MAX, 4096, false), (512, 256, true), (0, 256, true)];
 
   for (inline_threshold, partition_bytes, expect_partitioned) in index_modes {
@@ -297,7 +297,7 @@ fn pf2_12_u16_elias_fano_transition_and_multi_sst_split() -> TestResult {
   // even when prefix sharing keeps actual data_len <= u16::MAX while worst-case > u16::MAX.
   let mut bb = BlockBuilder::new();
   let mut shared_entries = Vec::new();
-  for i in 0_u32..4200 {
+  for i in 0_u32..6400 {
     let mut k = vec![b'p'; 20];
     k.extend_from_slice(&i.to_be_bytes());
     let v = vec![b'v'; 4];

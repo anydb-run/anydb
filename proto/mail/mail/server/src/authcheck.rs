@@ -16,7 +16,7 @@ use mail_auth_core::{
   SpfQueryKind, SpfStep, format_auth_results_header, verify_arc, verify_dkim_all,
 };
 
-pub(crate) use crate::authcheck_hdr::extract_mailbox_addresses;
+pub(crate) use crate::authcheck_hdr::{extract_mailbox_addresses, parse_mailbox_addresses};
 use crate::{
   authcheck_hdr::{
     FromHeaderEval, KeyQueryPlan, cap_dkim_signatures, collect_dkim_and_arc_key_queries,
@@ -205,7 +205,10 @@ impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
   pub fn new(dns: D) -> Self {
     Self {
       dns,
-      dkim_opts: DkimVerifyOpts::default(),
+      dkim_opts: DkimVerifyOpts {
+        reject_body_truncation: true,
+        ..DkimVerifyOpts::default()
+      },
     }
   }
 
@@ -317,6 +320,18 @@ impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
     });
     for check in dkim_checks {
       match (&check.sig, &check.result) {
+        (Ok(sig), Ok(())) if check.testing => {
+          // RFC 6376 section 3.6.1 / 6.3: keys marked `t=y` are in testing mode and
+          // must never grant production DKIM pass or DMARC alignment.
+          let dom_norm = normalize_key_part(sig.domain);
+          let sel_norm = normalize_key_part(sig.selector);
+          report.entries.push(
+            AuthResEntry::new(AuthResMethod::Dkim, AuthResStatus::Policy)
+              .with_reason("DKIM key in testing mode (t=y)")
+              .with_prop("header", "d", dom_norm)
+              .with_prop("header", "s", sel_norm),
+          );
+        }
         (Ok(sig), Ok(())) => {
           let dom_norm = normalize_key_part(sig.domain);
           if passed_set.insert(dom_norm.clone()) {
@@ -478,6 +493,13 @@ impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
                 "from",
                 from_domain,
               ),
+            );
+          }
+          DmarcEvalOutcome::InvalidRecord(err) => {
+            report.entries.push(
+              AuthResEntry::new(AuthResMethod::Dmarc, AuthResStatus::PermError)
+                .with_reason(err.to_string())
+                .with_prop("header", "from", from_domain),
             );
           }
           DmarcEvalOutcome::MultipleRecords => {

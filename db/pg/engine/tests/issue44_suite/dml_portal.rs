@@ -120,6 +120,12 @@ fn dml_from_using_pk_returning_constraints_and_binary_portal() -> TestResult {
         assert_eq!(batch.row_li[0][0], Some(99_i64.to_be_bytes().as_slice()));
         assert_eq!(batch.row_li[0][1], Some(b"t2".as_slice()));
       }
+      ExecOutput::FlatRowSet(batch) => {
+        let batch = batch.to_row_batch();
+        assert_eq!(batch.row_li.len(), 1);
+        assert_eq!(batch.row_li[0][0], Some(99_i64.to_be_bytes().as_slice()));
+        assert_eq!(batch.row_li[0][1], Some(b"t2".as_slice()));
+      }
       ExecOutput::Command { .. }
       | ExecOutput::CopyIn { .. }
       | ExecOutput::CopyOut { .. } => {

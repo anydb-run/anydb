@@ -3,15 +3,26 @@
 use core::time::Duration;
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+use anydb_cluster_topo::TopoSnapshot;
 use anydb_net::Shutdown;
 use anydb_obj_pool::{
-  ClusterCfg, DriveLocator, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DriveLocator, DriveSpec, HealthCfg, PoolCfg, PoolCluster, PoolErr,
   single_drive_profile,
 };
 use anydb_obj_server::{ObjPeerConn, PeerObjClient};
-use anydb_obj_wal_rep::{ReplicaProbe, probe_replica};
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_spi_type::{PoolId, offset_peer_addr};
+use anydb_spi_obj::{ObjErr, ObjKey};
+use anydb_spi_type::{NodeEndpointSet, NodeId, PoolId, offset_peer_addr};
 use hio::PlatDriver;
 use hio_ctrl::equal_jitter_us;
 use hio_exec::{Either, select, spawn_local, timeout};
@@ -25,18 +36,17 @@ use super::{
       read_meta_raw, verify_intent_slots_match_drives, verify_layout_matches_intent,
     },
     rpc::{
-      PeerObjRpcConn, PeerRpcSecurity, connect_and_describe_peer,
+      PeerObjRpcConn, PeerRpcSecurity,
       wait::{mount_deadline, sleep_stop},
     },
-    vol_owner::VOL_OWNER_KEY,
   },
   cluster_expand::RemoteExpandCfg,
+  collect_peer_endpoint_sets, connect_and_describe_peer_multi, has_local_ec_marker,
   layout::{
-    EcPoolLayout, SlotStore, build_initial_ec_sets, decode_ec_pool_layout, encode_ec_layout,
-    format_vol_endpoint, fresh_group, peer_addresses, register_drive_uuid, restore_ec_sets,
-    self_obj_addrs,
+    EcPoolLayout, SlotStore, build_initial_ec_sets, decode_ec_pool_layout, format_vol_endpoint,
+    fresh_group, peer_addresses, register_drive_uuid, restore_ec_sets, self_obj_addrs,
   },
-  replicas,
+  replicas, resolve_or_persist_ec_layout,
   topo_resolver::{
     EC_DRIVE_RPC_TIMEOUT, PoolDriveResolver, node_id_label, self_advertised_obj_addr,
     spawn_core0_topo_sync_loop,
@@ -60,34 +70,11 @@ type GatheredEcDrives = (
   Option<Error>,
 );
 
-async fn has_local_ec_marker(local_drives: &[LocalDiskObj]) -> bool {
-  let layout_key = ObjKey::parse(POOL_LAYOUT_KEY).ok();
-  let owner_key = ObjKey::parse(VOL_OWNER_KEY).ok();
-  for drive in local_drives {
-    if let Some(ref key) = layout_key {
-      if matches!(
-        probe_replica(drive, key).await,
-        Ok(ReplicaProbe::Committed { .. })
-      ) {
-        return true;
-      }
-      if drive.get(key).await.is_ok() {
-        return true;
-      }
-    }
-    if let Some(ref key) = owner_key
-      && drive.get(key).await.is_ok()
-    {
-      return true;
-    }
-  }
-  false
-}
-
 async fn gather_cluster_ec_drives(
   cfg: &DaemonCfg,
   core_idx: usize,
   local_drives: &[LocalDiskObj],
+  peer_sets: &[(NodeId, NodeEndpointSet)],
   stop: &Shutdown,
   allow_degraded: bool,
 ) -> Result<GatheredEcDrives> {
@@ -143,18 +130,22 @@ async fn gather_cluster_ec_drives(
   };
   let peer_mtls = cfg.dir_services.peer_mtls.clone();
   let endpoints = cfg.dir_services.advertise_endpoint_li.clone();
+  let shared_sets: Rc<[(NodeId, NodeEndpointSet)]> = Rc::from(peer_sets.to_vec());
   let peer_tasks: Vec<_> = remote_addrs
     .iter()
     .map(|&addr| {
       let task_stop = connect_stop.clone();
       let task_mtls = peer_mtls.clone();
       let task_eps = endpoints.clone();
+      let task_sets = Rc::clone(&shared_sets);
       spawn_local(async move {
         let sec = PeerRpcSecurity {
           endpoints: task_eps.as_ref(),
           peer_mtls: task_mtls.as_ref(),
         };
-        let res = connect_and_describe_peer(addr, core_idx, sec, &task_stop, deadline).await;
+        let res =
+          connect_and_describe_peer_multi(addr, core_idx, sec, &task_sets, &task_stop, deadline)
+            .await;
         if res.is_err() && !allow_degraded {
           task_stop.trigger();
         }
@@ -207,6 +198,10 @@ async fn gather_cluster_ec_drives(
       )));
     }
     remote_peer_conns.push((peer_addr, Rc::clone(&peer_conn)));
+    let peer_node_id: Box<str> = replicas::find_peer_endpoint_set(peer_sets, "", Some(peer_addr))
+      .map(|(nid, _)| nid.0.to_string())
+      .filter(|id| id.as_str() != self_node_id.as_ref())
+      .map_or_else(|| Box::from(""), Box::from);
     let mut remote_specs = Vec::with_capacity(desc.drive_li.len());
     for info in desc.drive_li {
       let uuid = register_drive_uuid(
@@ -230,7 +225,7 @@ async fn gather_cluster_ec_drives(
           store,
           locator: DriveLocator {
             vol_uuid: uuid,
-            node_id: Box::from(""),
+            node_id: peer_node_id.clone(),
             local_path: Box::from(""),
             remote_addr: Box::from(peer_addr.to_string()),
           },
@@ -281,58 +276,6 @@ pub(in super::super) async fn cold_start_backoff(
   Ok(())
 }
 
-async fn stagger_degraded_cold_start(
-  host_drive_li: &[Vec<DriveSpec<SlotStore>>],
-  degraded_endpoints: &[Box<str>],
-  offline_peer_addrs: &HashSet<SocketAddr>,
-  writer_id: u64,
-  stop: &Shutdown,
-) -> Result<()> {
-  const STAGGER_STEP_US: u64 = 75_000;
-  const STAGGER_MAX_SLOTS: usize = 16;
-  const STAGGER_JITTER_US: u64 = 15_000;
-  let degraded_set: HashSet<&str> = degraded_endpoints.iter().map(Box::as_ref).collect();
-  let mut online_rank = 0_usize;
-  let mut self_rank = None;
-  for host in host_drive_li {
-    let is_self = host
-      .iter()
-      .any(|d| matches!(d.store.store, NodeObjDrive::Local(_)));
-    if is_self {
-      self_rank = Some(online_rank);
-      break;
-    }
-    let is_online = host.iter().any(|d| {
-      !degraded_set.contains(d.endpoint.as_ref())
-        && d
-          .store
-          .locator
-          .remote_addr
-          .parse::<SocketAddr>()
-          .is_ok_and(|addr| !offline_peer_addrs.contains(&addr))
-    });
-    if is_online {
-      online_rank += 1;
-    }
-  }
-  let rank = self_rank.unwrap_or_else(|| (hash64(&writer_id) as usize) % STAGGER_MAX_SLOTS);
-  let slot = u64::try_from(rank % STAGGER_MAX_SLOTS).unwrap_or(0);
-  let wrap_offset = u64::try_from((rank / STAGGER_MAX_SLOTS) % 4)
-    .unwrap_or(0)
-    .saturating_mul(18_000);
-  let jitter_us = wrap_offset.saturating_add(hash64(&writer_id) % STAGGER_JITTER_US);
-  let delay_us = slot
-    .saturating_mul(STAGGER_STEP_US)
-    .saturating_add(jitter_us);
-  if stop.hit() {
-    return Err(Error::Stopped);
-  }
-  if delay_us > 0 && sleep_stop(Some(stop), Duration::from_micros(delay_us)).await {
-    return Err(Error::Stopped);
-  }
-  Ok(())
-}
-
 async fn sync_meta_key_all(
   meta_store: &NodePoolMetaStore,
   raw_key: &str,
@@ -363,83 +306,6 @@ async fn sync_meta_key_all(
   )))
 }
 
-type ResolvedEcLayout = (
-  EcPoolLayout,
-  Vec<ErasureSetCfg<NodeObjDrive>>,
-  Vec<(Box<str>, DriveLocator)>,
-);
-
-async fn resolve_or_persist_ec_layout(
-  meta_store: &NodePoolMetaStore,
-  host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
-  ec: (u8, u8),
-  writer_id: u64,
-  stop: &Shutdown,
-  intent: &PoolInitIntent,
-) -> Result<ResolvedEcLayout> {
-  let (ec_k, ec_m) = ec;
-  if (intent.ec_k, intent.ec_m) != ec {
-    return Err(Error::Invalid(String::from(
-      "EC init intent profile differs from configuration",
-    )));
-  }
-  let intended_layout = intent.layout();
-  verify_layout_matches_intent(&intended_layout, intent)?;
-  let layout_key = ObjKey::parse(POOL_LAYOUT_KEY)
-    .map_err(|err| Error::Server(format!("invalid pool_layout key: {err}")))?;
-  const MAX_LAYOUT_ATTEMPTS: usize = 12;
-
-  for attempt in 0..MAX_LAYOUT_ATTEMPTS {
-    if stop.hit() {
-      return Err(Error::Stopped);
-    }
-    match meta_store.get(&layout_key).await {
-      Ok(obj) => {
-        let stored = decode_ec_pool_layout(&obj.data)?;
-        verify_layout_matches_intent(&stored, intent)?;
-        let (sets, locators) = restore_ec_sets(&stored, host_drive_li, ec_k, ec_m)?;
-        return Ok((stored, sets, locators));
-      }
-      Err(ObjErr::NotFound) => {
-        let (sets, locators) =
-          restore_ec_sets(&intended_layout, host_drive_li.clone(), ec_k, ec_m)?;
-        let encoded = encode_ec_layout(&intended_layout);
-        match meta_store
-          .put(&layout_key, &encoded, PutCond::if_absent())
-          .await
-        {
-          Ok(_) => return Ok((intended_layout, sets, locators)),
-          Err(ref err) if is_transient_cold_start_err(err) => {
-            match meta_store.get(&layout_key).await {
-              Ok(obj) => {
-                let stored = decode_ec_pool_layout(&obj.data)?;
-                verify_layout_matches_intent(&stored, intent)?;
-                let (sets, locators) = restore_ec_sets(&stored, host_drive_li, ec_k, ec_m)?;
-                return Ok((stored, sets, locators));
-              }
-              Err(ref rerr)
-                if (matches!(rerr, ObjErr::NotFound) || is_transient_cold_start_err(rerr))
-                  && attempt + 1 < MAX_LAYOUT_ATTEMPTS =>
-              {
-                cold_start_backoff(writer_id, attempt, stop).await?
-              }
-              Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
-            }
-          }
-          Err(err) => return Err(Error::Server(format!("persist pool_layout failed: {err}"))),
-        }
-      }
-      Err(ref err) if is_transient_cold_start_err(err) && attempt + 1 < MAX_LAYOUT_ATTEMPTS => {
-        cold_start_backoff(writer_id, attempt, stop).await?;
-      }
-      Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
-    }
-  }
-  Err(Error::Server(String::from(
-    "persist pool_layout failed after concurrent retries",
-  )))
-}
-
 /// Opened EC pool together with its metadata store, validated layout, active init intent, and remote peer handles.
 pub(in super::super) struct OpenedEcPool {
   pub(in super::super) pool: PoolCluster<NodeObjDrive, NodePoolMetaStore>,
@@ -447,6 +313,7 @@ pub(in super::super) struct OpenedEcPool {
   pub(in super::super) layout: EcPoolLayout,
   pub(in super::super) intent: Option<PoolInitIntent>,
   pub(in super::super) peer_conns: Vec<(SocketAddr, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>)>,
+  pub(in super::super) peer_sets: Vec<(NodeId, NodeEndpointSet)>,
   pub(in super::super) remote_cfg: RemoteExpandCfg,
 }
 
@@ -456,6 +323,48 @@ pub(in super::super) struct EcPoolOpenSpec<'a> {
   pub(in super::super) local_drives: &'a [LocalDiskObj],
   pub(in super::super) ec_k: u8,
   pub(in super::super) ec_m: u8,
+  pub(in super::super) peer_endpoint_sets: Vec<(NodeId, NodeEndpointSet)>,
+  #[cfg(any(
+    feature = "role-consensus",
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  pub(in super::super) topo_snapshot: Option<TopoSnapshot>,
+}
+
+impl<'a> EcPoolOpenSpec<'a> {
+  pub(in super::super) fn new(
+    core_idx: usize,
+    local_drives: &'a [LocalDiskObj],
+    ec_k: u8,
+    ec_m: u8,
+  ) -> Self {
+    Self {
+      core_idx,
+      local_drives,
+      ec_k,
+      ec_m,
+      peer_endpoint_sets: Vec::new(),
+      #[cfg(any(
+        feature = "role-consensus",
+        feature = "role-kv",
+        feature = "role-sql",
+        feature = "role-s3",
+        feature = "role-compact",
+        feature = "role-cron",
+        feature = "role-worker",
+        feature = "dns",
+        feature = "mail_send"
+      ))]
+      topo_snapshot: None,
+    }
+  }
 }
 
 pub(in super::super) async fn open_persisted_ec_pool(
@@ -469,14 +378,65 @@ pub(in super::super) async fn open_persisted_ec_pool(
     local_drives,
     ec_k,
     ec_m,
+    peer_endpoint_sets,
+    #[cfg(any(
+      feature = "role-consensus",
+      feature = "role-kv",
+      feature = "role-sql",
+      feature = "role-s3",
+      feature = "role-compact",
+      feature = "role-cron",
+      feature = "role-worker",
+      feature = "dns",
+      feature = "mail_send"
+    ))]
+    topo_snapshot,
   } = spec;
   let primary = local_drives
     .first()
     .cloned()
     .ok_or_else(|| Error::Invalid(String::from("EC pool requires at least one primary drive")))?;
+  #[cfg(any(
+    feature = "role-consensus",
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  let topo_snapshot = match topo_snapshot {
+    Some(snap) => Some(snap),
+    None => super::probe_initial_topo_snapshot(cfg, core_idx, stop).await?,
+  };
+  let peer_sets = collect_peer_endpoint_sets(
+    cfg,
+    peer_endpoint_sets,
+    #[cfg(any(
+      feature = "role-consensus",
+      feature = "role-kv",
+      feature = "role-sql",
+      feature = "role-s3",
+      feature = "role-compact",
+      feature = "role-cron",
+      feature = "role-worker",
+      feature = "dns",
+      feature = "mail_send"
+    ))]
+    topo_snapshot.as_ref(),
+  );
   let allow_degraded = cfg.node.raw_init.is_none() && has_local_ec_marker(local_drives).await;
-  let (mut host_drive_li, mut peer_conns, peer_connect_err) =
-    gather_cluster_ec_drives(cfg, core_idx, local_drives, stop, allow_degraded).await?;
+  let (mut host_drive_li, mut peer_conns, peer_connect_err) = gather_cluster_ec_drives(
+    cfg,
+    core_idx,
+    local_drives,
+    &peer_sets,
+    stop,
+    allow_degraded,
+  )
+  .await?;
   // Snapshot only live connected remote drives before `resolve_degraded` injects
   // disconnected placeholders for offline peers.
   let connected_remote_drives: Vec<([u8; 16], NodeObjDrive)> = host_drive_li
@@ -517,6 +477,7 @@ pub(in super::super) async fn open_persisted_ec_pool(
         config: &group,
         writer: writer_id,
         offline_peer_addrs: &offline_peer_addrs,
+        peer_endpoints: &peer_sets,
       };
       replicas::resolve_degraded(&mut dctx)
         .await
@@ -643,17 +604,33 @@ pub(in super::super) async fn open_persisted_ec_pool(
   profile.data_cnt = ec_k;
   profile.parity_cnt = ec_m;
   let initial_pool_cfg = PoolCfg::new(PoolId(1), profile, 100, sets);
-  let resolver = Rc::new(
-    PoolDriveResolver::new(cfg, core_idx, local_drives, &peer_conns, stop)
-      .with_remote_drives(connected_remote_drives),
-  );
+  let mut resolver_builder = PoolDriveResolver::new(cfg, core_idx, local_drives, &peer_conns, stop)
+    .with_remote_drives(connected_remote_drives);
+  if !peer_sets.is_empty() {
+    resolver_builder = resolver_builder.with_peer_endpoint_sets(peer_sets.iter().cloned());
+  }
+  #[cfg(any(
+    feature = "role-consensus",
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  if !is_degraded && let Some(ref snap) = topo_snapshot {
+    resolver_builder = resolver_builder.with_topo_snapshot(snap);
+  }
+  let resolver = Rc::new(resolver_builder);
 
   const MAX_OPEN_ATTEMPTS: usize = 12;
   const DEGRADED_BACKOFF_START_ATTEMPT: usize = 2;
   if is_degraded {
     // Stagger surviving nodes leaving the degraded connect barrier by deterministic online rank
     // so they do not collide simultaneously on `sys/pool/ver/epoch`.
-    stagger_degraded_cold_start(
+    replicas::stagger_degraded_cold_start(
       &host_drive_li,
       &degraded_endpoints,
       &offline_peer_addrs,
@@ -768,6 +745,7 @@ pub(in super::super) async fn open_persisted_ec_pool(
           layout,
           intent,
           peer_conns,
+          peer_sets,
           remote_cfg,
         });
       }

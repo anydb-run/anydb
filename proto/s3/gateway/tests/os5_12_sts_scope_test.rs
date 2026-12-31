@@ -53,8 +53,7 @@ async fn setup_scoped_env() -> ScopedEnv {
     setup_tenant_owner(&plane, SCOPED_TENANT, SCOPED_TENANT, b"owner-secret").await;
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
   let mk = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/{SCOPED_BUCKET}"),
     (owner_ak.as_str(), owner_sk.as_slice()),
@@ -94,8 +93,7 @@ impl ScopedEnv {
 
   async fn owner_get(&self, key: &str) -> HttpResp {
     send_signed(
-      self.addr,
-      &self.host,
+      (self.addr, &self.host),
       "GET",
       &format!("/{SCOPED_BUCKET}/{key}"),
       (self.owner_ak.as_str(), self.owner_sk.as_slice()),
@@ -133,8 +131,7 @@ fn sign_req<'a>(
 
 /// Sends a header-signed request carrying `tokens.0` in the signature and `tokens.1` on the wire.
 async fn send_scoped(
-  addr: SocketAddr,
-  host: &str,
+  (addr, host): (SocketAddr, &str),
   method: &str,
   target: &str,
   cred: &S3ScopedCred,
@@ -211,8 +208,7 @@ fn sts_scoped_upload_scope_and_rejections() {
     // 1. Header-signed scoped PUT inside the allowed prefix, then owner read-back.
     let ok_target = format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}ok.bin");
     let put_ok = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &ok_target,
       &cred,
@@ -262,8 +258,7 @@ fn sts_scoped_upload_scope_and_rejections() {
 
     // 3. Requests outside the scoped bucket are rejected.
     let wrong_bucket = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       "/other-bkt/uploads/x.bin",
       &cred,
@@ -275,8 +270,7 @@ fn sts_scoped_upload_scope_and_rejections() {
 
     // 4. Requests outside the scoped key prefix are rejected.
     let wrong_prefix = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/private/x.bin"),
       &cred,
@@ -288,8 +282,7 @@ fn sts_scoped_upload_scope_and_rejections() {
 
     // 5. Missing session token is rejected.
     let missing_token = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}no-token.bin"),
       &cred,
@@ -302,8 +295,7 @@ fn sts_scoped_upload_scope_and_rejections() {
     // 6. Tampered session token is rejected.
     let tampered_token = format!("{}-tampered", cred.security_token);
     let tampered = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}tampered.bin"),
       &cred,
@@ -325,8 +317,7 @@ fn sts_scoped_upload_scope_and_rejections() {
 
     // 7. A write-only scoped credential cannot read or delete.
     let denied_get = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "GET",
       &ok_target,
       &cred,
@@ -336,8 +327,7 @@ fn sts_scoped_upload_scope_and_rejections() {
     .await;
     assert_s3_err(&denied_get, 403, "AccessDenied", "write-only scoped GET");
     let denied_delete = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "DELETE",
       &ok_target,
       &cred,
@@ -354,8 +344,7 @@ fn sts_scoped_upload_scope_and_rejections() {
 
     // 8. Inline payload above `max_object_bytes` is rejected.
     let oversized_inline = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}inline-big.bin"),
       &cred,
@@ -373,8 +362,7 @@ fn sts_scoped_upload_scope_and_rejections() {
     // 9. Streamed payload above `max_object_bytes` is rejected without buffering.
     let stream_cred = env.provision(CAP_S3_WRITE, 70_000, 60).await;
     let oversized_stream = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}stream-big.bin"),
       &stream_cred,
@@ -399,8 +387,7 @@ fn sts_scoped_upload_scope_and_rejections() {
     );
     assert!(revoked);
     let after_revoke = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}revoked.bin"),
       &cred,
@@ -427,8 +414,7 @@ fn sts_scoped_multipart_upload_enforces_part_limits() {
     let cred = env.provision(CAP_S3_WRITE, 2048, 60).await;
 
     let init = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}multi.bin?uploads"),
       &cred,
@@ -443,8 +429,7 @@ fn sts_scoped_multipart_upload_enforces_part_limits() {
     );
 
     let part = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}multi.bin?partNumber=1&uploadId={upload_id}"),
       &cred,
@@ -459,8 +444,7 @@ fn sts_scoped_multipart_upload_enforces_part_limits() {
     );
 
     let oversized_part = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}multi.bin?partNumber=2&uploadId={upload_id}"),
       &cred,
@@ -479,8 +463,7 @@ fn sts_scoped_multipart_upload_enforces_part_limits() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
     let complete = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}multi.bin?uploadId={upload_id}"),
       &cred,
@@ -505,8 +488,7 @@ fn sts_scoped_credential_expires_after_ttl() {
     let env = setup_scoped_env().await;
     let cred = env.provision(CAP_S3_WRITE, 2048, 1).await;
     let fresh = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}fresh.bin"),
       &cred,
@@ -518,8 +500,7 @@ fn sts_scoped_credential_expires_after_ttl() {
 
     sleep(Duration::from_millis(1_100)).await;
     let expired = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}expired.bin"),
       &cred,
@@ -557,8 +538,7 @@ fn sts_scoped_vhost_bucket_bypass_rejected() {
     );
 
     let bypass = send_scoped(
-      addr,
-      "victim.s3.example.com",
+      (addr, "victim.s3.example.com"),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}x.bin"),
       &cred,

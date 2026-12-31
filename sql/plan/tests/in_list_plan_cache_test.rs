@@ -115,6 +115,13 @@ fn in_list_string_quoting_and_float_lists_round_trip() {
   assert_eq!(flt.text, "SELECT * FROM t WHERE p = ANY($1)");
   assert_eq!(flt.param_type_li, vec![SqlType::Float8Array]);
   assert_eq!(flt.param_text_li, vec!["{1.5,-2.25,3.5}"]);
+
+  // Preserve exact scientific literal spelling so downstream execution can
+  // detect f64 overflow/underflow (`1e500` / `1e-500`) and fall back safely.
+  let extreme_flt = normalize_sql_key("SELECT * FROM t WHERE p IN (1e500, 1e-500)");
+  assert_eq!(extreme_flt.text, "SELECT * FROM t WHERE p = ANY($1)");
+  assert_eq!(extreme_flt.param_type_li, vec![SqlType::Float8Array]);
+  assert_eq!(extreme_flt.param_text_li, vec!["{1e500,1e-500}"]);
 }
 
 #[test]
@@ -210,6 +217,9 @@ fn in_list_negative_boundaries_do_not_fold() {
     "SELECT t.in(1, 2)",
     "SELECT in(1, 2)",
     "SELECT * FROM t WHERE id IN (1, )",
+    "SELECT * FROM t WHERE flag = CASE WHEN x = 1 THEN 1 ELSE 2 END IN (1, 2)",
+    "SELECT * FROM t WHERE flag BETWEEN false AND 2 IN (1, 2)",
+    "SELECT * FROM t WHERE flag BETWEEN CASE WHEN x = 1 THEN false ELSE true END AND 2 IN (1, 2)",
   ];
   for sql in no_fold_cases {
     let norm = normalize_sql_key(sql);
@@ -219,6 +229,36 @@ fn in_list_negative_boundaries_do_not_fold() {
       norm.text
     );
   }
+
+  // `CASE` without an outer comparison prefix and `BETWEEN ... AND` followed by
+  // a boolean `AND` restore normal expression folding afterwards.
+  let case_standalone =
+    normalize_sql_key("SELECT * FROM t WHERE CASE WHEN x IN (1, 2) THEN 1 ELSE 2 END IN (1, 2)");
+  assert_eq!(
+    case_standalone.text,
+    "SELECT * FROM t WHERE CASE WHEN x = ANY($1) THEN $2 ELSE $3 END = ANY($4)"
+  );
+  assert_eq!(
+    case_standalone.param_type_li,
+    vec![
+      SqlType::Int8Array,
+      SqlType::Int8,
+      SqlType::Int8,
+      SqlType::Int8Array,
+    ]
+  );
+
+  let between_then_and =
+    normalize_sql_key("SELECT * FROM t WHERE x BETWEEN 1 AND 5 AND y IN (1, 2)");
+  assert_eq!(
+    between_then_and.text,
+    "SELECT * FROM t WHERE x BETWEEN $1 AND $2 AND y = ANY($3)"
+  );
+  assert_eq!(
+    between_then_and.param_type_li,
+    vec![SqlType::Int8, SqlType::Int8, SqlType::Int8Array]
+  );
+  assert_eq!(between_then_and.param_text_li, vec!["1", "5", "{1,2}"]);
 
   // Outer subquery stays unfolded while inner constant IN-list folds safely.
   let nested =

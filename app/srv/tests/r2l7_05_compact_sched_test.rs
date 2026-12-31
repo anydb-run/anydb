@@ -730,3 +730,6 @@ mod gv1_47;
 
 #[path = "r2l7_05_compact_sched_test/gv3_41.rs"]
 mod gv3_41;
+
+#[path = "r2l7_05_compact_sched_test/sy1_11_tombstone_accounting.rs"]
+mod sy1_11_tombstone_accounting;

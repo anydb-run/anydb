@@ -212,6 +212,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 
   /// Coerces SQL `EXECUTE` argument datums against expected parameter SQL types.
   fn coerce_param_types(
+    catalog: &EmbedCatalog,
     expected_li: &[SqlType],
     datum_li: Vec<OwnedDatum>,
   ) -> PgResult<Vec<OwnedDatum>> {
@@ -227,7 +228,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         out.push(value);
         continue;
       }
-      let casted = Self::cast_param_datum(&value, expected).ok_or_else(|| {
+      let casted = Self::cast_param_datum(catalog, &value, expected)?.ok_or_else(|| {
         Box::new(
           PgDiag::new(
             SQLSTATE_DATATYPE_MISMATCH,
@@ -247,9 +248,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   /// Coerces SQL `EXECUTE` argument datums to the plan parameter types.
-  fn coerce_execute_params(plan: &PlanIr, datum_li: Vec<OwnedDatum>) -> PgResult<Vec<OwnedDatum>> {
+  fn coerce_execute_params(
+    catalog: &EmbedCatalog,
+    plan: &PlanIr,
+    datum_li: Vec<OwnedDatum>,
+  ) -> PgResult<Vec<OwnedDatum>> {
     let expected_li: Vec<SqlType> = plan.param_li().iter().map(|info| info.sql_type).collect();
-    Self::coerce_param_types(&expected_li, datum_li)
+    Self::coerce_param_types(catalog, &expected_li, datum_li)
   }
 
   /// Runs one SQL `EXECUTE` statement with evaluated arguments.
@@ -342,7 +347,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
     if let Some((trimmed_sql, param_oid_li)) = view_dml_sql {
       let expected_li = param_type_li_from_oid_li(&param_oid_li);
-      let param_li = Self::coerce_param_types(&expected_li, arg_datum_li)?;
+      let param_li = Self::coerce_param_types(&catalog, &expected_li, arg_datum_li)?;
       return Box::pin(self.dispatch(DispatchReq {
         sql: &trimmed_sql,
         budget,
@@ -362,7 +367,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       Err(diag) => return Err(diag),
     };
     self.check_read_only_plan(&entry.plan)?;
-    let param_li = Self::coerce_execute_params(&entry.plan, arg_datum_li)?;
+    let param_li = Self::coerce_execute_params(&catalog, &entry.plan, arg_datum_li)?;
     if let Err(diag) = pinned(|| self.acquire_sql_table_locks(&entry.trimmed_sql, budget)).await {
       if self.txn.state == TransactionStatus::InTransaction {
         let _ = pinned(|| self.abort_statement()).await;
@@ -428,7 +433,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
     let entry = self.prepared_entry(name, &catalog)?;
     self.check_read_only_plan(&entry.plan)?;
-    let param_li = Self::coerce_execute_params(&entry.plan, retry_param_li)?;
+    let param_li = Self::coerce_execute_params(&catalog, &entry.plan, retry_param_li)?;
     self.reset_output();
     pinned(|| self.guard_statement_table_locks(budget)).await?;
     Ok((catalog, entry, param_li))

@@ -280,6 +280,11 @@ name = "custom_plugin"
 path = "examples/custom_plugin.rs"
 required-features = ["role-sql"]
 
+[[example]]
+name = "kv_amp"
+path = "examples/kv_amp.rs"
+required-features = ["role-kv", "role-obj", "role-compact"]
+
 [dependencies]
 clap_args.workspace = true
 log.workspace = true

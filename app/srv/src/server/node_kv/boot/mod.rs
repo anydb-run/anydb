@@ -328,6 +328,7 @@ pub fn boot_node_kv_with_net<'a, D: UdpDriver + 'static>(
         };
         let ctx = LocalKvCtx {
           cfg,
+          roles,
           node_id,
           core_idx,
           spi_node,
@@ -454,7 +455,7 @@ pub fn boot_node_kv_with_net<'a, D: UdpDriver + 'static>(
         return Ok((None, handles));
       }
       if core_idx == 0 {
-        handles.push(spawn_query_gateway_safepoint(cfg, &remote, stop)?);
+        handles.push(spawn_query_gateway_safepoint(cfg, roles, &remote, stop)?);
       }
       let backend = NodeKvBackend::remote(remote);
       #[cfg(any(feature = "role-sql", feature = "worker_workerd"))]

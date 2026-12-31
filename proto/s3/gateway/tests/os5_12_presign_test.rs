@@ -22,8 +22,7 @@ use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 use hio::Runtime;
 
 async fn send_presigned(
-  addr: SocketAddr,
-  host: &str,
+  (addr, host): (SocketAddr, &str),
   method: &str,
   path: &str,
   query: &str,
@@ -77,6 +76,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
     let (_tid, _session, ak, sk) =
       setup_tenant_owner(&plane, "presign-ov", "presign-ov", b"secret-ov").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
+    let gw = (addr, host.as_str());
 
     let zero_err = match presign_sigv4_query(
       &sign_req("GET", &host, "/ov-bkt/report.bin", "", &ak, &sk),
@@ -99,11 +99,10 @@ fn presign_expires_bounds_and_response_header_overrides() {
       format!("{:?}", S3ErrCode::AuthorizationHeaderMalformed)
     );
 
-    let mk_bkt = send_signed(addr, &host, "PUT", "/ov-bkt", (&ak, &sk), &[], b"").await;
+    let mk_bkt = send_signed((addr, &host), "PUT", "/ov-bkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk_bkt.status, 200);
     let put_obj = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ov-bkt/report.bin",
       (&ak, &sk),
@@ -114,8 +113,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
     assert_eq!(put_obj.status, 200);
 
     let anon_ov = send_presigned(
-      addr,
-      &host,
+      gw,
       "GET",
       "/ov-bkt/report.bin",
       "response-content-type=text/html",
@@ -134,8 +132,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
       "presign GET overrides",
     );
     for _ in 0..3 {
-      let get_resp =
-        send_presigned(addr, &host, "GET", "/ov-bkt/report.bin", &presigned_get, &[], b"").await;
+      let get_resp = send_presigned(gw, "GET", "/ov-bkt/report.bin", &presigned_get, &[], b"").await;
       assert_eq!(get_resp.status, 200);
       assert_eq!(get_resp.body, b"hello-presign");
       assert_eq!(get_resp.header("content-type"), Some("application/pdf"));
@@ -168,8 +165,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
     );
     for _ in 0..3 {
       let head_resp =
-        send_presigned(addr, &host, "HEAD", "/ov-bkt/report.bin", &presigned_head, &[], b"")
-          .await;
+        send_presigned(gw, "HEAD", "/ov-bkt/report.bin", &presigned_head, &[], b"").await;
       assert_eq!(head_resp.status, 200);
       assert_eq!(
         head_resp.header("content-type"),
@@ -180,7 +176,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
 
     let tampered_qs = presigned_get.replacen("application%2Fpdf", "text%2Fhtml", 1);
     let tampered_resp =
-      send_presigned(addr, &host, "GET", "/ov-bkt/report.bin", &tampered_qs, &[], b"").await;
+      send_presigned(gw, "GET", "/ov-bkt/report.bin", &tampered_qs, &[], b"").await;
     assert_s3_err(
       &tampered_resp,
       403,
@@ -191,7 +187,7 @@ fn presign_expires_bounds_and_response_header_overrides() {
     for bad_exp in ["X-Amz-Expires=0", "X-Amz-Expires=604801"] {
       let bad_exp_qs = presigned_get.replacen("X-Amz-Expires=300", bad_exp, 1);
       let bad_exp_resp =
-        send_presigned(addr, &host, "GET", "/ov-bkt/report.bin", &bad_exp_qs, &[], b"").await;
+        send_presigned(gw, "GET", "/ov-bkt/report.bin", &bad_exp_qs, &[], b"").await;
       assert_s3_err(
         &bad_exp_resp,
         400,
@@ -214,13 +210,13 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     let (_tid, _session, ak, sk) =
       setup_tenant_owner(&plane, "presign-mp", "presign-mp", b"secret-mp").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
+    let gw = (addr, host.as_str());
 
-    let mk = send_signed(addr, &host, "PUT", "/mp-bkt", (&ak, &sk), &[], b"").await;
+    let mk = send_signed((addr, &host), "PUT", "/mp-bkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk.status, 200);
 
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/mp-bkt/parted.bin?uploads",
       (&ak, &sk),
@@ -261,8 +257,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     );
 
     let missing_hdr = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/parted.bin",
       &part_qs,
@@ -279,8 +274,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
 
     let bad_part = part_qs.replacen("partNumber=1", "partNumber=2", 1);
     let tampered_part = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/parted.bin",
       &bad_part,
@@ -299,8 +293,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     );
 
     let tampered_ct = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/parted.bin",
       &part_qs,
@@ -318,8 +311,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     let mut part_etag: Option<String> = None;
     for _ in 0..3 {
       let ok_part = send_presigned(
-        addr,
-        &host,
+        gw,
         "PUT",
         "/mp-bkt/parted.bin",
         &part_qs,
@@ -341,8 +333,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     }
 
     let put_existing = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mp-bkt/cond.txt",
       (&ak, &sk),
@@ -364,16 +355,8 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
       ),
       "presign cond put",
     );
-    let cond_missing = send_presigned(
-      addr,
-      &host,
-      "PUT",
-      "/mp-bkt/cond.txt",
-      &cond_qs,
-      &[],
-      b"overwrite",
-    )
-    .await;
+    let cond_missing =
+      send_presigned(gw, "PUT", "/mp-bkt/cond.txt", &cond_qs, &[], b"overwrite").await;
     assert_s3_err(
       &cond_missing,
       403,
@@ -381,8 +364,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
       "missing signed if-none-match header",
     );
     let cond_tampered = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/cond.txt",
       &cond_qs,
@@ -397,8 +379,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
       "tampered signed if-none-match header",
     );
     let cond_fail = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/cond.txt",
       &cond_qs,
@@ -426,8 +407,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
       "presign cond fresh put",
     );
     let cond_ok = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/cond-fresh.txt",
       &cond_fresh_qs,
@@ -437,8 +417,7 @@ fn presign_binds_multipart_subresources_and_extra_headers() {
     .await;
     assert_eq!(cond_ok.status, 200);
     let cond_replay = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/mp-bkt/cond-fresh.txt",
       &cond_fresh_qs,
@@ -467,8 +446,9 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
     let (_tid, _session, ak, sk) =
       setup_tenant_owner(&plane, "presign-sha", "presign-sha", b"secret-sha").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
+    let gw = (addr, host.as_str());
 
-    let mk = send_signed(addr, &host, "PUT", "/sha-bkt", (&ak, &sk), &[], b"").await;
+    let mk = send_signed((addr, &host), "PUT", "/sha-bkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk.status, 200);
 
     let small_body = vec![b'A'; 1024];
@@ -488,8 +468,7 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
     let mut small_tampered = small_body.clone();
     small_tampered[512] ^= 0xff;
     let bad_small = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/sha-bkt/small.bin",
       &small_qs,
@@ -505,8 +484,7 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
     );
 
     let ok_small = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/sha-bkt/small.bin",
       &small_qs,
@@ -533,8 +511,7 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
     let mut stream_tampered = stream_body.clone();
     stream_tampered[70 * 1024] ^= 0x55;
     let bad_stream = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/sha-bkt/stream.bin",
       &stream_qs,
@@ -550,8 +527,7 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
     );
 
     let ok_stream = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/sha-bkt/stream.bin",
       &stream_qs,
@@ -569,8 +545,7 @@ fn presign_content_sha256_inline_and_streaming_digest_verification() {
       "presign without content-sha256 header",
     );
     let rejected_hdr = send_presigned(
-      addr,
-      &host,
+      gw,
       "PUT",
       "/sha-bkt/unsigned.bin",
       &unsigned_sha_url,
@@ -599,8 +574,9 @@ fn presign_special_keys_and_security_token_canonical_rules() {
     let (_tid, _session, ak, sk) =
       setup_tenant_owner(&plane, "presign-tok", "presign-tok", b"secret-tok").await;
     let (addr, host, stop, srv) = start_gateway(kv, None).await;
+    let gw = (addr, host.as_str());
 
-    let mk = send_signed(addr, &host, "PUT", "/tok-bkt", (&ak, &sk), &[], b"").await;
+    let mk = send_signed((addr, &host), "PUT", "/tok-bkt", (&ak, &sk), &[], b"").await;
     assert_eq!(mk.status, 200);
 
     let encoded_key = format!(
@@ -609,8 +585,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       uri_encode("中文测试", true)
     );
     let put_special = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &encoded_key,
       (&ak, &sk),
@@ -624,14 +599,12 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       presign_sigv4_query(&sign_req("GET", &host, &encoded_key, "", &ak, &sk), 120),
       "presign special encoded key",
     );
-    let get_special =
-      send_presigned(addr, &host, "GET", &encoded_key, &get_special_qs, &[], b"").await;
+    let get_special = send_presigned(gw, "GET", &encoded_key, &get_special_qs, &[], b"").await;
     assert_eq!(get_special.status, 200);
     assert_eq!(get_special.body, b"utf8-percent-2f-payload");
 
     let enable_ver = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/tok-bkt?versioning",
       (&ak, &sk),
@@ -643,8 +616,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
 
     let double_pct2f_path = format!("/tok-bkt/{}", uri_encode("x%2Fy", true));
     let put_pct2f = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &double_pct2f_path,
       (&ak, &sk),
@@ -660,8 +632,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       ),
       "presign double-encoded %252F key",
     );
-    let get_pct2f =
-      send_presigned(addr, &host, "GET", &double_pct2f_path, &pct2f_qs, &[], b"").await;
+    let get_pct2f = send_presigned(gw, "GET", &double_pct2f_path, &pct2f_qs, &[], b"").await;
     assert_eq!(get_pct2f.status, 200);
     assert_eq!(get_pct2f.body, b"literal-pct2f");
 
@@ -686,13 +657,11 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       ),
       "presign versionId query",
     );
-    let get_ver =
-      send_presigned(addr, &host, "GET", &double_pct2f_path, &ver_qs, &[], b"").await;
+    let get_ver = send_presigned(gw, "GET", &double_pct2f_path, &ver_qs, &[], b"").await;
     assert_eq!(get_ver.status, 200);
     assert_eq!(get_ver.body, b"literal-pct2f");
     let bad_ver_qs = ver_qs.replacen(&format!("versionId={ver_id}"), "versionId=tampered", 1);
-    let bad_ver =
-      send_presigned(addr, &host, "GET", &double_pct2f_path, &bad_ver_qs, &[], b"").await;
+    let bad_ver = send_presigned(gw, "GET", &double_pct2f_path, &bad_ver_qs, &[], b"").await;
     assert_s3_err(
       &bad_ver,
       403,
@@ -701,8 +670,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
     );
 
     let unsigned_hdr_tok = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &encoded_key,
       (&ak, &sk),
@@ -731,16 +699,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
     );
 
     let tampered_tok_qs = tok_qs.replacen("sts-token-1", "sts-token-2", 1);
-    let bad_tok_sig = send_presigned(
-      addr,
-      &host,
-      "GET",
-      &encoded_key,
-      &tampered_tok_qs,
-      &[],
-      b"",
-    )
-    .await;
+    let bad_tok_sig = send_presigned(gw, "GET", &encoded_key, &tampered_tok_qs, &[], b"").await;
     assert_s3_err(
       &bad_tok_sig,
       403,
@@ -749,8 +708,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
     );
 
     let conflict_tok = send_presigned(
-      addr,
-      &host,
+      gw,
       "GET",
       &encoded_key,
       &tok_qs,
@@ -765,8 +723,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       "conflicting query and header security token",
     );
 
-    let unissued_tok =
-      send_presigned(addr, &host, "GET", &encoded_key, &tok_qs, &[], b"").await;
+    let unissued_tok = send_presigned(gw, "GET", &encoded_key, &tok_qs, &[], b"").await;
     assert_s3_err(
       &unissued_tok,
       403,
@@ -778,8 +735,7 @@ fn presign_special_keys_and_security_token_canonical_rules() {
       "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}%2F20000101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20000101T000000Z&X-Amz-Expires=60&X-Amz-Security-Token=sts-old&X-Amz-SignedHeaders=host&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
       ak
     );
-    let expired_resp =
-      send_presigned(addr, &host, "GET", &encoded_key, &expired_qs, &[], b"").await;
+    let expired_resp = send_presigned(gw, "GET", &encoded_key, &expired_qs, &[], b"").await;
     assert_s3_err(&expired_resp, 403, "AccessDenied", "expired presigned URL");
 
     stop.trigger();

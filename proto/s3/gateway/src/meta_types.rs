@@ -1,6 +1,25 @@
 //! Post-commit storage statistics deltas and orphan blob descriptors for `meta`.
 
 use anydb_spi_obj::ObjKey;
+use anydb_spi_tenant::CapMask;
+
+/// Target coordinates and required capability for bucket- or object-scoped authorization.
+pub(crate) struct BucketAuthTarget<'a> {
+  pub(crate) bucket: &'a str,
+  pub(crate) key: Option<&'a str>,
+  pub(crate) prefix: Option<&'a str>,
+  pub(crate) actions: &'a [&'a str],
+  pub(crate) cap: CapMask,
+}
+
+/// Primary and optional secondary object action authorization parameters.
+pub(crate) struct ObjectActionsReq<'a> {
+  pub(crate) bucket: &'a str,
+  pub(crate) key: &'a str,
+  pub(crate) action: &'a str,
+  pub(crate) extra_action: Option<&'a str>,
+  pub(crate) cap: CapMask,
+}
 
 /// Signed storage stat deltas accumulated in a KV transaction and applied only after commit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

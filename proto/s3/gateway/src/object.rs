@@ -1,6 +1,9 @@
 //! S3 object operations (`PutObject`, `GetObject`, `HeadObject`).
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  mem::take,
+};
 
 use anydb_obj_s3::{BlobRef, ObjectCurrentRecord, key::object_current_key};
 use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
@@ -19,8 +22,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
     HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, RETENTION_COMPLIANCE,
-    RETENTION_NONE, S3Store, SseCAlg, SseMeta, bucket_lifecycle_lock_key, etag_header_matches,
-    extra_meta_key, format_etag_bytes, publication_error,
+    RETENTION_NONE, S3Store, SseAlg, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
+    etag_header_matches, extra_meta_key, format_etag_bytes, publication_error,
   },
   multipart::apply_sse_headers,
   object_stream::{IngestStreamReq, StreamBlobTarget, StreamQuotaCtx, put_cond_for_payload},
@@ -34,6 +37,12 @@ use crate::{
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
 };
+
+/// Target coordinates for streaming an S3 object upload (`PutObject`).
+pub(crate) struct PutStreamTarget<'a> {
+  pub(crate) bucket: &'a str,
+  pub(crate) key: &'a str,
+}
 
 pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
   if key.is_empty() || key.len() > 1024 || key.as_bytes().contains(&0) {
@@ -149,15 +158,10 @@ impl<
     key: &str,
     data: &[u8],
   ) -> S3Result<Response> {
+    let payload = ReqPayloadStream::from_slice(data.to_vec());
+    let target = PutStreamTarget { bucket, key };
     self
-      .put_object_stream(
-        ctx,
-        session,
-        bucket,
-        key,
-        None,
-        ReqPayloadStream::from_slice(data.to_vec()),
-      )
+      .put_object_stream(ctx, session, target, None, payload)
       .await
   }
 
@@ -166,11 +170,11 @@ impl<
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
+    target: PutStreamTarget<'_>,
     max_body_len: Option<u64>,
     payload: ReqPayloadStream,
   ) -> S3Result<Response> {
+    let PutStreamTarget { bucket, key } = target;
     validate_object_key(key)?;
     let res = retry_s3_kv(8, || async {
       self
@@ -355,6 +359,56 @@ impl<
     let cur_key = object_current_key(bucket_id, key);
     let ex_key = extra_meta_key(bucket_id, key);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
+    let sse_alg = hdrs.sse_alg;
+    // Build retry-invariant metadata and blob reference templates once outside the retry loop.
+    let base_extra_rec = ObjectExtraMeta {
+      crc32c: crc,
+      blob_coord: new_coord,
+      content_type: hdrs.content_type,
+      opt: ObjectExtraMeta::build_opt(
+        ObjectUserAttrs {
+          user_meta: hdrs.user_meta,
+          tags: hdrs.tags,
+        },
+        HttpStdHeaders {
+          cache_control: hdrs.cache_control,
+          content_disposition: hdrs.content_disposition,
+          content_encoding: hdrs.content_encoding,
+          content_language: hdrs.content_language,
+          expires: hdrs.expires,
+        },
+        ObjectLockMeta {
+          retention_mode: hdrs.retention_mode,
+          retain_until_ms: hdrs.retain_until_ms,
+          legal_hold: hdrs.legal_hold,
+        },
+      ),
+      checksum,
+      sse: SseMeta::from_parts_with_env(
+        sse_alg,
+        if sse_c_alg.is_none() && sse_alg == SseAlg::AwsKms {
+          eff_kms_key_id.clone()
+        } else {
+          String::new()
+        },
+        Vec::new(),
+        sse_c_alg,
+        sse_c_key_md5,
+      ),
+      ext_flags: 0,
+      hlc_logical: 0,
+    };
+    let base_blob_ref = packed_ref.or_else(|| {
+      blob_entry.as_ref().map(|entry| BlobRef {
+        blob_id: entry.blob_id,
+        pack_id: 0,
+        offset: 0,
+        len: entry.size_byte,
+        packed: false,
+        pool_id: 0,
+      })
+    });
+    let mut tpl = (inline_data, base_blob_ref, blob_entry, base_extra_rec);
 
     const PUT_RETRY_LIMIT: usize = 32;
     let commit_undetermined = Cell::new(false);
@@ -402,76 +456,38 @@ impl<
           }
         };
         let mut prev_vals = batch_res.into_iter();
-        let prev_cur = match prev_vals.next().flatten() {
-          Some(raw) => Some(
+        let prev_cur = prev_vals
+          .next()
+          .flatten()
+          .map(|raw| {
             icode::decode::<ObjectCurrentRecord>(&raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?,
-          ),
-          None => None,
-        };
-        let prev_ex = match prev_vals.next().flatten() {
-          Some(raw) => Some(
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))
+          })
+          .transpose()?;
+        let prev_ex = prev_vals
+          .next()
+          .flatten()
+          .map(|raw| {
             icode::decode::<ObjectExtraMeta>(&raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-          ),
-          None => None,
-        };
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))
+          })
+          .transpose()?;
         let prev_pair = prev_cur.as_ref().map(|c| (c.clone(), prev_ex));
         if let Err(err) = check_write_preconditions(prev_pair.as_ref(), if_match, if_none_match) {
           let _ = txn.rollback().await;
           return Err(err);
         }
 
-        let extra_rec = ObjectExtraMeta {
-          crc32c: crc,
-          blob_coord: blob_entry.as_ref().map(|e| e.blob_coord),
-          content_type: hdrs.content_type.clone(),
-          opt: ObjectExtraMeta::build_opt(
-            ObjectUserAttrs {
-              user_meta: hdrs.user_meta.clone(),
-              tags: hdrs.tags.clone(),
-            },
-            HttpStdHeaders {
-              cache_control: hdrs.cache_control.clone(),
-              content_disposition: hdrs.content_disposition.clone(),
-              content_encoding: hdrs.content_encoding.clone(),
-              content_language: hdrs.content_language.clone(),
-              expires: hdrs.expires.clone(),
-            },
-            ObjectLockMeta {
-              retention_mode: hdrs.retention_mode,
-              retain_until_ms: hdrs.retain_until_ms,
-              legal_hold: hdrs.legal_hold,
-            },
-          ),
-          checksum,
-          sse: SseMeta::from_parts_with_env(
-            hdrs.sse_alg,
-            eff_kms_key_id.clone(),
-            Vec::new(),
-            sse_c_alg,
-            sse_c_key_md5,
-          ),
-          ext_flags: 0,
-          hlc_logical: 0,
-        };
-
         let cond = if if_none_match.is_some_and(|v| v.trim() == "*") && prev_pair.is_none() {
           WriteCond::IfAbsent
         } else {
           WriteCond::None
         };
-
-        let blob_ref = packed_ref.clone().or_else(|| {
-          blob_entry.as_ref().map(|entry| BlobRef {
-            blob_id: entry.blob_id,
-            pack_id: 0,
-            offset: 0,
-            len: entry.size_byte,
-            packed: false,
-            pool_id: 0,
-          })
-        });
+        let (inline_data, blob_ref, new_blob_entry, extra_rec) = if attempt + 1 == PUT_RETRY_LIMIT {
+          take(&mut tpl)
+        } else {
+          tpl.clone()
+        };
 
         let out = match self
           .write_object_records_in_txn(
@@ -487,9 +503,9 @@ impl<
               etag,
               multipart_parts: 0,
               placement,
-              inline_data: inline_data.clone(),
+              inline_data,
               blob_ref,
-              new_blob_entry: blob_entry.clone(),
+              new_blob_entry,
               extra_rec,
               sse_dek,
               prev_cur: prev_cur.as_ref(),
@@ -549,33 +565,8 @@ impl<
     }
     .await;
 
-    match commit_res {
-      Ok((outcome, commit_ts, commit_now)) => {
-        let had_quota_guard = quota_guard.is_some();
-        drop(quota_guard);
-        self.record_write_usage(WriteUsageCommit {
-          tenant_id: session.tenant_id,
-          res,
-          commit_ts,
-          delta: outcome.delta,
-          ingress_bytes: size_byte,
-          now_ms: commit_now,
-          had_quota_guard,
-        });
-        self.apply_obj_stat_delta(outcome.stat_delta).await;
-        if !outcome.orphan_blobs.is_empty() {
-          self.delete_orphan_blobs(outcome.orphan_blobs).await;
-        }
-        Ok(PutWriteOutcome {
-          etag_str,
-          version_id: outcome.version_id,
-          sse_alg: hdrs.sse_alg,
-          eff_kms_key_id,
-          sse_c_alg,
-          sse_c_key_md5,
-          checksum,
-        })
-      }
+    let (outcome, commit_ts, commit_now) = match commit_res {
+      Ok(ok) => ok,
       Err(err) => {
         self.reclaim_aborted_blob(new_coord, new_obj_key).await;
         if !commit_undetermined.get() {
@@ -583,9 +574,33 @@ impl<
             .reclaim_aborted_packed_publication(new_coord, packed_release)
             .await;
         }
-        Err(err)
+        return Err(err);
       }
+    };
+    let had_quota_guard = quota_guard.is_some();
+    drop(quota_guard);
+    self.record_write_usage(WriteUsageCommit {
+      tenant_id: session.tenant_id,
+      res,
+      commit_ts,
+      delta: outcome.delta,
+      ingress_bytes: size_byte,
+      now_ms: commit_now,
+      had_quota_guard,
+    });
+    self.apply_obj_stat_delta(outcome.stat_delta).await;
+    if !outcome.orphan_blobs.is_empty() {
+      self.delete_orphan_blobs(outcome.orphan_blobs).await;
     }
+    Ok(PutWriteOutcome {
+      etag_str,
+      version_id: outcome.version_id,
+      sse_alg,
+      eff_kms_key_id,
+      sse_c_alg,
+      sse_c_key_md5,
+      checksum,
+    })
   }
 }
 
@@ -678,37 +693,26 @@ pub(crate) fn apply_object_headers(
     resp = apply_checksum_header(resp, ex.checksum);
   }
 
-  let opt_hdr = |q_name: &str, stored: Option<&str>| -> Option<String> {
+  use ObjectExtraMeta as Ex;
+  let opt_hdr = |q: &str, f: fn(&Ex) -> &str| -> Option<String> {
     query
-      .get(q_name)
-      .or_else(|| stored.filter(|s| !s.is_empty()))
+      .get(q)
+      .or_else(|| extra.map(f).filter(|s| !s.is_empty()))
       .map(str::to_owned)
   };
-  if let Some(v) = opt_hdr(
-    "response-cache-control",
-    extra.map(ObjectExtraMeta::cache_control),
-  ) {
+  if let Some(v) = opt_hdr("response-cache-control", Ex::cache_control) {
     resp = resp.header("cache-control", v);
   }
-  if let Some(v) = opt_hdr(
-    "response-content-disposition",
-    extra.map(ObjectExtraMeta::content_disposition),
-  ) {
+  if let Some(v) = opt_hdr("response-content-disposition", Ex::content_disposition) {
     resp = resp.header("content-disposition", v);
   }
-  if let Some(v) = opt_hdr(
-    "response-content-encoding",
-    extra.map(ObjectExtraMeta::content_encoding),
-  ) {
+  if let Some(v) = opt_hdr("response-content-encoding", Ex::content_encoding) {
     resp = resp.header("content-encoding", v);
   }
-  if let Some(v) = opt_hdr(
-    "response-content-language",
-    extra.map(ObjectExtraMeta::content_language),
-  ) {
+  if let Some(v) = opt_hdr("response-content-language", Ex::content_language) {
     resp = resp.header("content-language", v);
   }
-  if let Some(v) = opt_hdr("response-expires", extra.map(ObjectExtraMeta::expires)) {
+  if let Some(v) = opt_hdr("response-expires", Ex::expires) {
     resp = resp.header("expires", v);
   }
   resp

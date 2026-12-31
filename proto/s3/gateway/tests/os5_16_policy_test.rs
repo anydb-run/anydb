@@ -37,15 +37,14 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/prod", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/prod/protected/a.txt",
       creds,
@@ -58,8 +57,7 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/prod/writable/b.txt",
       creds,
@@ -79,7 +77,7 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
     ]
   }"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod?policy", creds, &[], pol)
+    send_signed((addr, &host), "PUT", "/prod?policy", creds, &[], pol)
       .await
       .status,
     204
@@ -87,8 +85,7 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
 
   // Even owner with CAP_S3_ALL cannot delete protected/a.txt.
   let del_denied = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     "/prod/protected/a.txt",
     creds,
@@ -101,7 +98,15 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
     xml_tag(del_denied.body_str(), "Code").as_deref(),
     Some("AccessDenied")
   );
-  let get_a = send_signed(addr, &host, "GET", "/prod/protected/a.txt", creds, &[], b"").await;
+  let get_a = send_signed(
+    (addr, &host),
+    "GET",
+    "/prod/protected/a.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(get_a.status, 200);
   assert_eq!(get_a.body, b"keep-me");
   assert!(get_a.header("etag").is_some());
@@ -109,29 +114,42 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   // Batch DeleteObjects must deny protected/a.txt while deleting writable/b.txt.
   let batch_xml =
     b"<Delete><Object><Key>protected/a.txt</Key></Object><Object><Key>writable/b.txt</Key></Object></Delete>";
-  let batch_resp = send_signed(addr, &host, "POST", "/prod?delete", creds, &[], batch_xml).await;
+  let batch_resp = send_signed((addr, &host), "POST", "/prod?delete", creds, &[], batch_xml).await;
   assert_eq!(batch_resp.status, 200);
   let body = batch_resp.body_str();
   assert!(body.contains("<Deleted><Key>writable/b.txt</Key>"));
   assert!(body.contains("<Error><Key>protected/a.txt</Key><Code>AccessDenied</Code>"));
 
   assert_eq!(
-    send_signed(addr, &host, "GET", "/prod/protected/a.txt", creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/prod/protected/a.txt",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/prod/writable/b.txt", creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/prod/writable/b.txt",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
 
   // Prefix Deny on PutObject blocks readonly/* while allowing writable/*.
   let put_ro = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/prod/readonly/c.txt",
     creds,
@@ -141,15 +159,21 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   .await;
   assert_eq!(put_ro.status, 403);
   assert_eq!(
-    send_signed(addr, &host, "GET", "/prod/readonly/c.txt", creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/prod/readonly/c.txt",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/prod/writable/d.txt",
       creds,
@@ -164,15 +188,14 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   // Removing Deny immediately allows deletion (zero stale policy cache).
   let allow_pol = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:*","Resource":"arn:aws:s3:::prod/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/prod?policy", creds, &[], allow_pol)
+    send_signed((addr, &host), "PUT", "/prod?policy", creds, &[], allow_pol)
       .await
       .status,
     204
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/prod/protected/a.txt",
       creds,
@@ -226,15 +249,14 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pub-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pub-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pub-bkt/doc.txt",
       creds,
@@ -253,8 +275,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:ListBucket","Resource":"arn:aws:s3:::pub-bkt","Condition":{"NumericLessThan":{"s3:max-keys":10}}}]}"#.as_slice(),
   ] {
     let r = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pub-bkt?policy",
       creds,
@@ -272,14 +293,13 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   // Public Allow grants same-tenant ungranted principal with CAP_S3_READ read access.
   let pub_pol = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pub-bkt/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pub-bkt?policy", creds, &[], pub_pol)
+    send_signed((addr, &host), "PUT", "/pub-bkt?policy", creds, &[], pub_pol)
       .await
       .status,
     204
   );
   let r_ok = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/pub-bkt/doc.txt",
     reader_creds,
@@ -294,8 +314,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   let pab_restrict = b"<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pub-bkt?publicAccessBlock",
       creds,
@@ -307,8 +326,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
     200
   );
   let r_blocked = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/pub-bkt/doc.txt",
     reader_creds,
@@ -322,7 +340,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
     Some("AccessDenied")
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/pub-bkt/doc.txt", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/pub-bkt/doc.txt", creds, &[], b"")
       .await
       .status,
     200
@@ -331,8 +349,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   // Removing PAB RestrictPublicBuckets and deleting policy immediately updates evaluation.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/pub-bkt?publicAccessBlock",
       creds,
@@ -345,8 +362,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/pub-bkt/doc.txt",
       reader_creds,
@@ -358,15 +374,14 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/pub-bkt?policy", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/pub-bkt?policy", creds, &[], b"")
       .await
       .status,
     204
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/pub-bkt/doc.txt",
       reader_creds,

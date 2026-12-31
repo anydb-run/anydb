@@ -56,7 +56,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       let (addr, host, stop, srv) = start_gateway_with_obj(kv, obj.clone(), None).await;
       assert_eq!(
-        send_signed(addr, &host, "PUT", "/zc-bkt", creds, &[], b"")
+        send_signed((addr, &host), "PUT", "/zc-bkt", creds, &[], b"")
           .await
           .status,
         200
@@ -68,8 +68,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         .collect();
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/photo.png",
           creds,
@@ -86,8 +85,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/clip.mp4",
           creds,
@@ -104,8 +102,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/archive.zip",
           creds,
@@ -122,8 +119,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/notes.txt",
           creds,
@@ -156,8 +152,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       let ssec_200k: Vec<u8> = (0..200_000usize).map(|i| ((i * 11) & 0xff) as u8).collect();
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/secret-200k.bin",
           creds,
@@ -178,8 +173,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         .collect();
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/big.mp4",
           creds,
@@ -246,18 +240,17 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       let probes_before = obj.direct_probes.get();
       let stream_calls_before = obj.get_stream_calls.get();
 
-      let full_clip = send_signed(addr, &host, "GET", "/zc-bkt/clip.mp4", creds, &[], b"").await;
+      let full_clip = send_signed((addr, &host), "GET", "/zc-bkt/clip.mp4", creds, &[], b"").await;
       assert_eq!(full_clip.status, 200);
       assert_eq!(full_clip.body, sample_40k);
 
-      let full_big = send_signed(addr, &host, "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
+      let full_big = send_signed((addr, &host), "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
       assert_eq!(full_big.status, 200);
       assert_eq!(full_big.body.len(), BIG_DIRECT_LEN);
       assert_eq!(full_big.body, big_payload);
 
       let range_big = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/zc-bkt/big.mp4",
         creds,
@@ -273,7 +266,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       assert_eq!(range_big.body.len(), 131_072);
       assert_eq!(range_big.body, big_payload[1024..132_096]);
 
-      let head_big = send_signed(addr, &host, "HEAD", "/zc-bkt/big.mp4", creds, &[], b"").await;
+      let head_big = send_signed((addr, &host), "HEAD", "/zc-bkt/big.mp4", creds, &[], b"").await;
       assert_eq!(head_big.status, 200);
       assert_eq!(head_big.header("content-length"), Some("4500000"));
       assert!(head_big.body.is_empty());
@@ -284,8 +277,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       // 2b. UR6_21: Direct { bitrot: Some(_) } must bypass direct send_file and reject bit flips.
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/bitrot.mp4",
           creds,
@@ -317,14 +309,13 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       });
       let gs_before_bitrot = obj.get_stream_calls.get();
       let bitrot_full_ok =
-        send_signed(addr, &host, "GET", "/zc-bkt/bitrot.mp4", creds, &[], b"").await;
+        send_signed((addr, &host), "GET", "/zc-bkt/bitrot.mp4", creds, &[], b"").await;
       assert_eq!(bitrot_full_ok.status, 200);
       assert_eq!(bitrot_full_ok.body, big_payload);
       assert_eq!(obj.get_stream_calls.get() - gs_before_bitrot, 1);
 
       let bitrot_range_ok = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/zc-bkt/bitrot.mp4",
         creds,
@@ -361,8 +352,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         ok_or_fail(f.flush(), "flush flipped bit");
       }
       let bad_small_range = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/zc-bkt/bitrot.mp4",
         creds,
@@ -389,8 +379,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       // 2c. UR6_21: Direct.checksum mismatch vs extra.crc32c must return 500 InternalError.
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/badcrc.mp4",
           creds,
@@ -414,11 +403,10 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
       });
       let gs_before_badcrc = obj.get_stream_calls.get();
       let badcrc_full =
-        send_signed(addr, &host, "GET", "/zc-bkt/badcrc.mp4", creds, &[], b"").await;
+        send_signed((addr, &host), "GET", "/zc-bkt/badcrc.mp4", creds, &[], b"").await;
       assert_s3_err(&badcrc_full, 500, "InternalError", "direct crc mismatch");
       let badcrc_range = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/zc-bkt/badcrc.mp4",
         creds,
@@ -441,8 +429,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         .collect();
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "PUT",
           "/zc-bkt/cancel.mp4",
           creds,
@@ -495,7 +482,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         let dis_stream_before = obj.get_stream_calls.get();
         let dis_bytes_before = obj.stream_bytes.get();
 
-        let dis_full = send_signed(addr, &host, "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
+        let dis_full = send_signed((addr, &host), "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
         assert_eq!(dis_full.status, 200);
         assert_eq!(dis_full.body, big_payload);
         assert_eq!(
@@ -504,8 +491,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         );
 
         let dis_range = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/zc-bkt/big.mp4",
           creds,
@@ -525,12 +511,11 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
         let en_stream_before = obj.get_stream_calls.get();
         let en_bytes_before = obj.stream_bytes.get();
 
-        let en_full = send_signed(addr, &host, "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
+        let en_full = send_signed((addr, &host), "GET", "/zc-bkt/big.mp4", creds, &[], b"").await;
         assert_eq!(en_full.status, 200);
         assert_eq!(en_full.body, big_payload);
         let en_range = send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "GET",
           "/zc-bkt/big.mp4",
           creds,
@@ -570,15 +555,14 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       // 3. Bypass falls back smoothly (notes.txt), and multi-chunk SSE-C uses ObjReadSession (SF04).
       let fallback_txt =
-        send_signed(addr, &host, "GET", "/zc-bkt/notes.txt", creds, &[], b"").await;
+        send_signed((addr, &host), "GET", "/zc-bkt/notes.txt", creds, &[], b"").await;
       assert_eq!(fallback_txt.status, 200);
       assert_eq!(fallback_txt.body, sample_40k);
 
       let sessions_before = obj.open_session_calls.get();
       let session_ranges_before = obj.session_range_calls.get();
       let ssec_get = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/zc-bkt/secret-200k.bin",
         creds,

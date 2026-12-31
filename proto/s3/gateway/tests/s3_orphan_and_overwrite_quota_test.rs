@@ -120,13 +120,13 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   // 1a. CopyObject SSE-C exceeding destination bucket hard quota -> 507 & ZERO ObjStore writes!
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/src-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/src-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/dst-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/dst-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -134,8 +134,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   let large_20k = vec![0x61u8; 1_100_000];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/src-bkt/large.bin",
       creds,
@@ -156,7 +155,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   let q_small = b"<QuotaConfiguration><MaxLogicalBytes>1024</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/dst-bkt?quota", creds, &[], q_small)
+    send_signed((addr, &host), "PUT", "/dst-bkt?quota", creds, &[], q_small)
       .await
       .status,
     200
@@ -166,8 +165,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   let md1 = "SaaDheEjzuynJH8eW6AEpQ==";
   let puts_before_quota_cp = obj.put_calls.get();
   let cp_reject = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/dst-bkt/large-ssec.bin",
     creds,
@@ -196,8 +194,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   // 1b. CopyObject SSE-C failing If-Match AFTER store_large_payload -> 412 & ZERO orphan blobs left!
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/dst-bkt/existing.bin",
       creds,
@@ -210,15 +207,14 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   );
   let q_big = b"<QuotaConfiguration><MaxLogicalBytes>2097152</MaxLogicalBytes><MaxObjectCount>100</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/dst-bkt?quota", creds, &[], q_big)
+    send_signed((addr, &host), "PUT", "/dst-bkt?quota", creds, &[], q_big)
       .await
       .status,
     200
   );
   let stream_puts_before_precond_cp = obj.stream_put_calls.get();
   let cp_precond = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/dst-bkt/existing.bin",
     creds,
@@ -246,14 +242,13 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   // 2. CompleteMultipartUpload failing right after ObjStore::put_stream cleans up assembled >16 KiB blob!
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mp-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-bkt/fail-mp.bin?uploads",
     creds,
@@ -263,8 +258,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   .await;
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
   let up1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/fail-mp.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -287,8 +281,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp_fail = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-bkt/fail-mp.bin?uploadId={uid}"),
     creds,
@@ -311,22 +304,21 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   // 3. Unversioned bucket (quota=100B, existing 80B object): shrinking overwrite to 50B via
   // PutObject, CopyObject, and CompleteMultipartUpload ALL succeed (200 OK)!
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ow-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ow-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   let q_100 = b"<QuotaConfiguration><MaxLogicalBytes>100</MaxLogicalBytes><MaxObjectCount>5</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ow-bkt?quota", creds, &[], q_100)
+    send_signed((addr, &host), "PUT", "/ow-bkt?quota", creds, &[], q_100)
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ow-bkt/target.bin",
       creds,
@@ -341,8 +333,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   // Prepare a 50B source object in src-bkt for CopyObject overwrite test.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/src-bkt/fifty.bin",
       creds,
@@ -355,14 +346,13 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   );
 
   // (a) PutObject overwrite 80B -> 50B with If-Match.
-  let et_target = send_signed(addr, &host, "HEAD", "/ow-bkt/target.bin", creds, &[], b"")
+  let et_target = send_signed((addr, &host), "HEAD", "/ow-bkt/target.bin", creds, &[], b"")
     .await
     .header("etag")
     .expect("etag")
     .to_owned();
   let put_ow = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ow-bkt/target.bin",
     creds,
@@ -375,8 +365,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   // Grow back to 80B before CopyObject test.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ow-bkt/target.bin",
       creds,
@@ -390,8 +379,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   // (b) CopyObject overwrite 80B -> 50B succeeds (200 OK).
   let copy_ow = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/ow-bkt/target.bin",
     creds,
@@ -404,8 +392,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   // Grow back to 80B before CompleteMultipartUpload test.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ow-bkt/target.bin",
       creds,
@@ -419,8 +406,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   // (c) CompleteMultipartUpload overwrite 80B -> 50B succeeds (200 OK).
   let mp_init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ow-bkt/target.bin?uploads",
     creds,
@@ -430,8 +416,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   .await;
   let mp_uid = xml_tag(mp_init.body_str(), "UploadId").expect("mp_uid");
   let mp_p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/ow-bkt/target.bin?partNumber=1&uploadId={mp_uid}"),
     creds,
@@ -444,8 +429,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{mp_et1}</ETag></Part></CompleteMultipartUpload>"
   );
   let mp_done = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/ow-bkt/target.bin?uploadId={mp_uid}"),
     creds,
@@ -455,7 +439,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   .await;
   assert_eq!(mp_done.status, 200);
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ow-bkt/target.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/ow-bkt/target.bin", creds, &[], b"")
       .await
       .body,
     &[0x66u8; 50]

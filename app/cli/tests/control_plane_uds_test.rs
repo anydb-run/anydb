@@ -221,6 +221,209 @@ mod unix_tests {
       "{reconfig_out}"
     );
 
+    let multi_status = r#"{"self_id":1,"local_addr":"127.0.0.1:9200","local_addr_li":["127.0.0.1:9200","127.0.0.1:9201"],"member_li":[1,2,3],"comm_peer_li":[1,2,3,4],"fenced":false,"committed_slot":45,"term":7,"member_epoch":2}"#;
+    let srv = spawn_uds_once(&sock, move |req| {
+      assert_eq!(req, AdminUdsRequest::WitnessStatus);
+      AdminUdsResponse {
+        ok: true,
+        message: String::from(multi_status),
+        api_token: None,
+      }
+    });
+    let status_out = run_cli(&[
+      "--format", "json", "witness", "status", "--socket", &sock_str,
+    ])
+    .await;
+    srv.join().expect("join multi status server");
+    assert!(
+      status_out.contains("127.0.0.1:9200,127.0.0.1:9201"),
+      "{status_out}"
+    );
+    assert!(status_out.contains("\"term\":\"7\""), "{status_out}");
+    assert!(
+      status_out.contains("\"member_epoch\":\"2\""),
+      "{status_out}"
+    );
+
+    let srv = spawn_uds_once(&sock, |req| {
+      assert_eq!(
+        req,
+        AdminUdsRequest::WitnessAddCandidateEndpoints {
+          node_id: 4,
+          addr_li: vec![
+            String::from("127.0.0.1:9204"),
+            String::from("127.0.0.1:9205"),
+          ],
+        }
+      );
+      AdminUdsResponse {
+        ok: true,
+        message: String::from("candidate added"),
+        api_token: None,
+      }
+    });
+    let add_multi = run_cli(&[
+      "witness",
+      "add-candidate",
+      "--node-id",
+      "4",
+      "--addr",
+      "127.0.0.1:9204",
+      "--addr",
+      "127.0.0.1:9205",
+      "--socket",
+      &sock_str,
+    ])
+    .await;
+    srv.join().expect("join multi add-candidate server");
+    assert!(add_multi.contains("witness add-candidate"), "{add_multi}");
+
+    let req_json = dir.join("add_candidate.json");
+    fs::write(
+      &req_json,
+      r#"{"node_id":4,"addr":"127.0.0.1:9204","addr_li":["127.0.0.1:9205","127.0.0.1:9204"]}"#,
+    )
+    .expect("write add candidate json");
+    let req_path = req_json.display().to_string();
+    let srv = spawn_uds_once(&sock, |req| {
+      assert_eq!(
+        req,
+        AdminUdsRequest::WitnessAddCandidateEndpoints {
+          node_id: 4,
+          addr_li: vec![
+            String::from("127.0.0.1:9204"),
+            String::from("127.0.0.1:9205"),
+          ],
+        }
+      );
+      AdminUdsResponse {
+        ok: true,
+        message: String::from("candidate added"),
+        api_token: None,
+      }
+    });
+    let add_json = run_cli(&[
+      "witness",
+      "add-candidate",
+      "--request",
+      &req_path,
+      "--socket",
+      &sock_str,
+    ])
+    .await;
+    srv.join().expect("join json add-candidate server");
+    assert!(add_json.contains("witness add-candidate"), "{add_json}");
+
+    let srv = spawn_uds_once(&sock, |req| {
+      assert_eq!(
+        req,
+        AdminUdsRequest::WitnessBeginReconfigEndpoints {
+          voter_li: vec![1, 2, 4],
+          candidate_li: vec![(
+            4,
+            vec![
+              String::from("127.0.0.1:9204"),
+              String::from("127.0.0.1:9205"),
+            ],
+          )],
+        }
+      );
+      AdminUdsResponse {
+        ok: true,
+        message: String::from("reconfiguration started"),
+        api_token: None,
+      }
+    });
+    let reconfig_multi = run_cli(&[
+      "witness",
+      "begin-reconfig",
+      "--voter",
+      "1,2,4",
+      "--candidate",
+      "4:127.0.0.1:9204;127.0.0.1:9205",
+      "--socket",
+      &sock_str,
+    ])
+    .await;
+    srv.join().expect("join multi begin-reconfig server");
+    assert!(
+      reconfig_multi.contains("witness begin-reconfig"),
+      "{reconfig_multi}"
+    );
+
+    let reconf_json = dir.join("reconfig.json");
+    fs::write(
+      &reconf_json,
+      r#"{"voters":[1,2,4],"candidates":[{"node_id":4,"addr_li":["127.0.0.1:9204","127.0.0.1:9205"]}]}"#,
+    )
+    .expect("write reconfig json");
+    let reconf_path = reconf_json.display().to_string();
+    let srv = spawn_uds_once(&sock, |req| {
+      assert_eq!(
+        req,
+        AdminUdsRequest::WitnessBeginReconfigEndpoints {
+          voter_li: vec![1, 2, 4],
+          candidate_li: vec![(
+            4,
+            vec![
+              String::from("127.0.0.1:9204"),
+              String::from("127.0.0.1:9205"),
+            ],
+          )],
+        }
+      );
+      AdminUdsResponse {
+        ok: true,
+        message: String::from("reconfiguration started"),
+        api_token: None,
+      }
+    });
+    let reconfig_json_out = run_cli(&[
+      "witness",
+      "begin-reconfig",
+      "--request",
+      &reconf_path,
+      "--socket",
+      &sock_str,
+    ])
+    .await;
+    srv.join().expect("join json begin-reconfig server");
+    assert!(
+      reconfig_json_out.contains("witness begin-reconfig"),
+      "{reconfig_json_out}"
+    );
+
+    let srv = spawn_uds_once(&sock, |req| {
+      assert_eq!(
+        req,
+        AdminUdsRequest::WitnessAddCandidateEndpoints {
+          node_id: 4,
+          addr_li: vec![
+            String::from("127.0.0.1:9204"),
+            String::from("127.0.0.1:9205"),
+          ],
+        }
+      );
+      AdminUdsResponse {
+        ok: true,
+        message: String::from("candidate added"),
+        api_token: None,
+      }
+    });
+    let add_li_out = run_cli(&[
+      "witness",
+      "add-candidate",
+      "--node-id",
+      "4",
+      "--addr-li",
+      "127.0.0.1:9204,127.0.0.1:9205",
+      "--socket",
+      &sock_str,
+    ])
+    .await;
+    srv.join().expect("join addr-li add-candidate server");
+    assert!(add_li_out.contains("witness add-candidate"), "{add_li_out}");
+
     let _ = fs::remove_dir_all(&dir);
   }
 

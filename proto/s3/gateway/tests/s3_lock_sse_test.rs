@@ -69,8 +69,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   // Object-lock enabled bucket auto-enables versioning.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sec-bkt",
       creds,
@@ -82,44 +81,71 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
     200
   );
   assert!(
-    send_signed(addr, &host, "GET", "/sec-bkt?object-lock", creds, &[], b"")
-      .await
-      .body_str()
-      .contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>")
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/sec-bkt?object-lock",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .body_str()
+    .contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>")
   );
 
   // Lifecycle validation (Days: 0 -> 400 InvalidArgument) + CRUD.
   let bad_lc = b"<LifecycleConfiguration><Rule><ID>r0</ID><Status>Enabled</Status><Expiration><Days>0</Days></Expiration></Rule></LifecycleConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], bad_lc)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/sec-bkt?lifecycle",
+      creds,
+      &[],
+      bad_lc
+    )
+    .await
+    .status,
     400
   );
   let ok_lc = b"<LifecycleConfiguration><Rule><ID>expire-logs</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], ok_lc)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/sec-bkt?lifecycle",
+      creds,
+      &[],
+      ok_lc
+    )
+    .await
+    .status,
     200
   );
   assert!(
-    send_signed(addr, &host, "GET", "/sec-bkt?lifecycle", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/sec-bkt?lifecycle", creds, &[], b"")
       .await
       .body_str()
       .contains("<Days>30</Days>")
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/sec-bkt?lifecycle", creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "DELETE",
+      "/sec-bkt?lifecycle",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     204
   );
 
   // Retention GOVERNANCE + Legal Hold delete protection + bypass + DeleteObjects partial error.
   let p_gov = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sec-bkt/locked.txt",
     creds,
@@ -142,8 +168,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
 
   // Put unlocked object too.
   let p_free = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sec-bkt/free.txt",
     creds,
@@ -159,8 +184,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   // Direct version delete blocked by Legal Hold even with bypass; batch DeleteObjects returns partial Error + Deleted.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
       creds,
@@ -175,8 +199,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
     "<Delete><Object><Key>locked.txt</Key><VersionId>{vid_gov}</VersionId></Object><Object><Key>free.txt</Key><VersionId>{vid_free}</VersionId></Object></Delete>"
   );
   let batch_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/sec-bkt?delete",
     creds,
@@ -200,8 +223,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   let lh_off = b"<LegalHold><Status>OFF</Status></LegalHold>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/sec-bkt/locked.txt?legal-hold&versionId={vid_gov}"),
       creds,
@@ -214,8 +236,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
       creds,
@@ -228,8 +249,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
       creds,
@@ -245,8 +265,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   let enc_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sec-bkt?encryption",
       creds,
@@ -258,8 +277,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
     200
   );
   let p_sse = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sec-bkt/default-sse.txt",
     creds,
@@ -278,8 +296,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   // Mismatched MD5 rejected on PUT (400); valid SSE-C PUT hides plaintext in KV/ObjStore!
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sec-bkt/ssec.bin",
       creds,
@@ -296,8 +313,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sec-bkt/ssec.bin",
       creds,
@@ -332,15 +348,14 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
 
   // Missing key on GET -> 400; wrong key -> 403; right key + Range -> 206; GetObjectAttributes -> ObjectSize.
   assert_eq!(
-    send_signed(addr, &host, "GET", "/sec-bkt/ssec.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/sec-bkt/ssec.bin", creds, &[], b"")
       .await
       .status,
     400
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/sec-bkt/ssec.bin",
       creds,
@@ -356,8 +371,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
     403
   );
   let r_ssec = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/sec-bkt/ssec.bin",
     creds,
@@ -374,8 +388,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   assert_eq!(r_ssec.body, b"SECRET");
 
   let attrs = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/sec-bkt/ssec.bin?attributes",
     creds,
@@ -392,8 +405,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
 
   // Large SSE-C MultipartUpload (> 16KiB out-of-line in ObjStore) without resending key on Complete!
   let init_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/sec-bkt/mp-ssec.bin?uploads",
     creds,
@@ -409,8 +421,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   let uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
   let part1 = vec![0x7au8; 20 * 1024];
   let up1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/sec-bkt/mp-ssec.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -429,8 +440,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/sec-bkt/mp-ssec.bin?uploadId={uid}"),
       creds,
@@ -451,8 +461,7 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
   }
 
   let get_mp_ssec = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/sec-bkt/mp-ssec.bin",
     creds,
@@ -480,12 +489,12 @@ async fn batch_delete_rolls_back_staged_deletes_on_corrupt_version() {
   });
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
-  let put = send_signed(addr, &host, "PUT", "/atomic", creds, &[], b"").await;
+  let put = send_signed((addr, &host), "PUT", "/atomic", creds, &[], b"").await;
   assert_eq!(put.status, 200);
   let paths = ["/atomic/a", "/atomic/b"];
   let bodies = [vec![1; 65536], vec![2; 65536]];
   for (path, body) in paths.iter().zip(&bodies) {
-    let put = send_signed(addr, &host, "PUT", path, creds, &[], body).await;
+    let put = send_signed((addr, &host), "PUT", path, creds, &[], body).await;
     assert_eq!(put.status, 200);
   }
   let bucket = plane
@@ -502,9 +511,9 @@ async fn batch_delete_rolls_back_staged_deletes_on_corrupt_version() {
   txn.commit(&[fence], None).await.expect("commit");
 
   let xml = b"<Delete><Object><Key>a</Key></Object><Object><Key>b</Key></Object></Delete>";
-  let batch = send_signed(addr, &host, "POST", "/atomic?delete", creds, &[], xml).await;
+  let batch = send_signed((addr, &host), "POST", "/atomic?delete", creds, &[], xml).await;
   for (path, body) in paths.iter().zip(bodies).rev() {
-    let read = send_signed(addr, &host, "GET", path, creds, &[], b"").await;
+    let read = send_signed((addr, &host), "GET", path, creds, &[], b"").await;
     assert_eq!(
       read.status,
       200,
@@ -515,7 +524,7 @@ async fn batch_delete_rolls_back_staged_deletes_on_corrupt_version() {
   }
   assert_eq!(batch.status, 500);
   assert!(batch.body_str().contains("<Code>InternalError</Code>"));
-  let usage = send_signed(addr, &host, "GET", "/atomic?usage", creds, &[], b"").await;
+  let usage = send_signed((addr, &host), "GET", "/atomic?usage", creds, &[], b"").await;
   assert_eq!(
     xml_tag(usage.body_str(), "ObjectCount").as_deref(),
     Some("2")
@@ -533,7 +542,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/promote-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/promote-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -541,8 +550,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   let versioning = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/promote-bkt?versioning",
       creds,
@@ -559,8 +567,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
     .expect("lookup")
     .expect("bucket");
   let other = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/promote-bkt/other",
     creds,
@@ -570,8 +577,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   .await;
   assert_eq!(other.status, 200);
   let put_a = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/promote-bkt/promote",
     creds,
@@ -585,8 +591,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
     .expect("older version id")
     .to_owned();
   let put_b = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/promote-bkt/promote",
     creds,
@@ -600,7 +605,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
     .expect("newer version id")
     .to_owned();
   assert_ne!(a_vid, b_vid);
-  let usage_before = send_signed(addr, &host, "GET", "/promote-bkt?usage", creds, &[], b"").await;
+  let usage_before = send_signed((addr, &host), "GET", "/promote-bkt?usage", creds, &[], b"").await;
   assert_eq!(usage_before.status, 200);
 
   let (vs, ve) = version_list_object_range(bucket.resource_id, "promote");
@@ -623,8 +628,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
     "<Delete><Object><Key>other</Key></Object><Object><Key>promote</Key><VersionId>{b_vid}</VersionId></Object></Delete>"
   );
   let batch = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/promote-bkt?delete",
     creds,
@@ -635,15 +639,22 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   assert_eq!(batch.status, 500, "batch delete: {}", batch.body_str());
   assert!(batch.body_str().contains("<Code>InternalError</Code>"));
 
-  let other = send_signed(addr, &host, "GET", "/promote-bkt/other", creds, &[], b"").await;
+  let other = send_signed((addr, &host), "GET", "/promote-bkt/other", creds, &[], b"").await;
   assert_eq!(other.status, 200, "staged sibling delete must roll back");
   assert_eq!(other.body.as_slice(), b"other".as_slice());
-  let current = send_signed(addr, &host, "GET", "/promote-bkt/promote", creds, &[], b"").await;
+  let current = send_signed(
+    (addr, &host),
+    "GET",
+    "/promote-bkt/promote",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(current.status, 200);
   assert_eq!(current.body.as_slice(), b"newer-body".as_slice());
   let get_b = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/promote-bkt/promote?versionId={b_vid}"),
     creds,
@@ -654,8 +665,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   assert_eq!(get_b.status, 200);
   assert_eq!(get_b.body.as_slice(), b"newer-body".as_slice());
   let versions = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/promote-bkt?versions&prefix=promote",
     creds,
@@ -666,7 +676,7 @@ async fn batch_delete_rolls_back_when_promotion_scan_fails() {
   assert_eq!(versions.status, 200);
   assert!(versions.body_str().contains(&a_vid));
   assert!(versions.body_str().contains(&b_vid));
-  let usage_after = send_signed(addr, &host, "GET", "/promote-bkt?usage", creds, &[], b"").await;
+  let usage_after = send_signed((addr, &host), "GET", "/promote-bkt?usage", creds, &[], b"").await;
   assert_eq!(
     xml_tag(usage_after.body_str(), "ObjectCount"),
     xml_tag(usage_before.body_str(), "ObjectCount")

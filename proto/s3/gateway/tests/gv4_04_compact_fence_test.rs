@@ -71,8 +71,7 @@ async fn gv4_17_two_instances_compact_same_pack_100_rounds() -> Result<(), Box<d
     let old_pack_id = created[0];
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv417a/{}", names[2]),
         creds,
@@ -111,8 +110,7 @@ async fn gv4_17_two_instances_compact_same_pack_100_rounds() -> Result<(), Box<d
 
     for (name, body) in names.iter().take(2).zip(bodies.iter().take(2)) {
       let got = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         &format!("/gv417a/{name}"),
         creds,
@@ -184,7 +182,7 @@ async fn gv4_17_clock_advance_peer_sweep_abandons_writer_and_preserves_old_pack(
     "/gv417b/cp-00.bin",
     "/gv417b/cp-63.bin",
   ] {
-    let got = send_signed(addr, &host, "GET", path, creds, &[], b"").await;
+    let got = send_signed((addr, &host), "GET", path, creds, &[], b"").await;
     assert_eq!(got.status, 200);
     assert_eq!(got.body, shared);
   }
@@ -345,7 +343,7 @@ async fn gv4_17_5000_refs_long_batch_phase_single_writer_zero_takeovers()
     "/gv417c/cp-0000.bin",
     "/gv417c/cp-4998.bin",
   ] {
-    let got = send_signed(addr, &host, "GET", path, creds, &[], b"").await;
+    let got = send_signed((addr, &host), "GET", path, creds, &[], b"").await;
     assert_eq!(got.status, 200);
     assert_eq!(got.body, shared);
   }

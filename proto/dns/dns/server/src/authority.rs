@@ -10,13 +10,13 @@ use anydb_spi_rel::decode_static_row_at;
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{RowScratch, TenantId};
 use anydb_store::{DecodedKey, KvRelTxn, decode_kv_key};
-use dns_wire::{RCode, RData, ResourceRecord};
+use dns_wire::{QType, RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
 use s3fifo::S3Fifo;
 
 use crate::{
-  cache::{BoundedGen, CacheDep, CacheEntry, CacheKey, CacheStats, SuffixDep},
-  config::DnsServerConfig,
+  cache::{BoundedGen, CacheDep, CacheEntry, CacheKey, CacheStats, SuffixDep, rr_weight_byte},
+  config::{DnsServerConfig, validate_dns_config},
   dynamic::{DynamicZoneSpi, NoDynamic},
   error::{Error, Result},
   rdata::{default_soa_rr, record_to_rr, synth_to_rr},
@@ -112,10 +112,8 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
   }
 
   /// Hot-reloads runtime parameters after a validated SIGHUP reload.
-  pub fn reload_config(&self, cfg: DnsServerConfig) -> Result<()> {
-    if cfg.max_udp_payload < 512 {
-      return Err(Error::Config("max_udp_payload below 512"));
-    }
+  pub fn reload_config(&self, mut cfg: DnsServerConfig) -> Result<()> {
+    validate_dns_config(&mut cfg)?;
     *self.cfg.borrow_mut() = cfg;
     self.clear_cache();
     Ok(())
@@ -468,6 +466,7 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       out.extend(matched);
       if let Some(target) = cname_target
         && qtype_code != 5
+        && qtype_code != 255
       {
         return Ok(ExplicitHopOutcome::FollowCname(target));
       }
@@ -510,6 +509,7 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     let mut cur_qname = seed.qname.to_owned();
     let qtype_code = seed.qtype_code;
     let mut depth = 0_u8;
+    let mut visited = vec![cur_qname.clone()];
 
     loop {
       self.record_dep(deps, cur_tenant.get(), cur_zone.zone_id, &cur_qname);
@@ -560,6 +560,10 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
           ExplicitHopOutcome::Done(status) => return Ok(status),
           ExplicitHopOutcome::FollowCname(target) => {
             let next_target = dns_wire::normalize_name(&target)?;
+            if visited.iter().any(|seen| seen == &next_target) {
+              return Ok(CollectStatus::Hit);
+            }
+            visited.push(next_target.clone());
             let next_selection = self.owner_zone.borrow_mut().get(&next_target).cloned();
             let (next_found, next_suffix_deps) =
               self.resolve_zone(&next_target, next_selection).await?;
@@ -654,6 +658,9 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
   }
 
   async fn lookup_impl(&self, req: &DnsQuery<'_>) -> Result<DnsZoneReply> {
+    if req.qtype == QType::Opt {
+      return Ok(empty_reply(RCode::FormErr));
+    }
     let qname = dns_wire::normalize_name(req.name_norm)?;
     let qtype_code = req.qtype.code();
     let now_ms = current_ms();
@@ -675,13 +682,7 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     }
     let (found, suffix_deps) = self.resolve_zone(&qname, cached_selection).await?;
     let Some((tenant_id, zone)) = found else {
-      return Ok(DnsZoneReply {
-        rcode: RCode::Refused,
-        authoritative: false,
-        answer_li: Vec::new(),
-        authority_li: Vec::new(),
-        additional_li: Vec::new(),
-      });
+      return Ok(empty_reply(RCode::Refused));
     };
     let key = CacheKey {
       zone_id: zone.zone_id,
@@ -726,26 +727,14 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
 }
 
 #[inline]
-fn rdata_weight_byte(rdata: &RData) -> usize {
-  match rdata {
-    RData::A(_) => 4,
-    RData::Aaaa(_) => 16,
-    RData::Ns(name) | RData::Cname(name) | RData::Ptr(name) => name.len(),
-    RData::Mx { exchange, .. } => 2 + exchange.len(),
-    RData::Txt(data) => data.len(),
-    RData::Soa { mname, rname, .. } => mname.len() + rname.len() + 20,
-    RData::Srv { target, .. } => 6 + target.len(),
-    RData::Tlsa { data, .. } => 3 + data.len(),
-    RData::Caa { tag, value, .. } => 2 + tag.len() + value.len(),
-    RData::Hinfo { cpu, os } => cpu.len() + os.len(),
-    RData::Opt { opt_li, .. } => opt_li.iter().map(|opt| 4 + opt.data.len()).sum(),
-    RData::Raw { data, .. } => data.len(),
+fn empty_reply(rcode: RCode) -> DnsZoneReply {
+  DnsZoneReply {
+    rcode,
+    authoritative: false,
+    answer_li: Vec::new(),
+    authority_li: Vec::new(),
+    additional_li: Vec::new(),
   }
-}
-
-#[inline]
-fn rr_weight_byte(rr: &ResourceRecord) -> usize {
-  rr.name.len() + 32 + rdata_weight_byte(&rr.rdata)
 }
 
 #[inline]

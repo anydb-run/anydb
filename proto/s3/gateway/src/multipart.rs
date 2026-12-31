@@ -26,6 +26,7 @@ use crate::{
     format_etag_bytes, format_upload_id, mp_part_key, mp_upload_index_key, mp_upload_key,
     parse_upload_id, push_unique_fence, write_intent_key,
   },
+  multipart_complete::CompleteMultipartMaxBytesReq,
   multipart_copy::InflightBlobGuard,
   object::validate_object_key,
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
@@ -289,12 +290,15 @@ impl<
   pub(crate) async fn check_complete_multipart_max_bytes(
     &self,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    upload_id_raw: &str,
-    body: &[u8],
-    max_object_bytes: u64,
+    req: CompleteMultipartMaxBytesReq<'_>,
   ) -> S3Result<()> {
+    let CompleteMultipartMaxBytesReq {
+      bucket,
+      key,
+      upload_id_raw,
+      body,
+      max_object_bytes,
+    } = req;
     validate_object_key(key)?;
     let upload_id = parse_upload_id(upload_id_raw)?;
     let res = self

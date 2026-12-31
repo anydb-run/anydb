@@ -51,7 +51,7 @@ pub struct IndexMergeExec<B: KvStore> {
   txn: SqlTxnHandle<B>,
   branch_li: Vec<IndexMergeBranchExec>,
   projection: Vec<ColId>,
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   residual: Option<Predicate>,
   batch_size: usize,
   limit: Option<usize>,
@@ -76,7 +76,7 @@ impl<B: KvStore> IndexMergeExec<B> {
       txn,
       branch_li: Vec::new(),
       projection,
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       residual: None,
       batch_size: 256,
       limit: None,
@@ -130,16 +130,19 @@ impl<B: KvStore> IndexMergeExec<B> {
       return Ok(self);
     }
     let meta = self.store.meta();
-    let slot_col_li = self.store.full_projection();
+    let slot_col_li =
+      (index.pred_raw.is_some() || index.expr_raw.is_some()).then(|| self.store.full_projection());
     let pred = index
       .pred_raw
       .as_deref()
-      .map(|raw| compile_expr(raw, slot_col_li.clone()))
+      .zip(slot_col_li.as_deref())
+      .map(|(raw, cols)| compile_expr_slice(raw, cols))
       .transpose()?;
     let expr = index
       .expr_raw
       .as_deref()
-      .map(|raw| compile_expr(raw, slot_col_li))
+      .zip(slot_col_li.as_deref())
+      .map(|(raw, cols)| compile_expr_slice(raw, cols))
       .transpose()?;
     let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &index, pred, expr)?
       .with_handle_kind(self.store.handle_layout().handle_kind());
@@ -251,14 +254,14 @@ impl<B: KvStore> IndexMergeExec<B> {
             let page_cnt = pair_li.len();
             for (step, (key, value)) in pair_li.into_iter().enumerate() {
               ctx.tick(step)?;
-              let decoded = match self.branch_li.get(branch_idx) {
+              let handle = match self.branch_li.get(branch_idx) {
                 Some(IndexMergeBranchExec::Secondary { spec, .. }) => {
-                  spec.decode(&IndexEntry { key, value })?
+                  spec.decode_handle_ref(&key, &value)?.to_owned_handle()
                 }
                 _ => break,
               };
-              used_bytes = used_bytes.saturating_add(handle_mem_bytes(&decoded.handle));
-              self.handle_li.push(decoded.handle);
+              used_bytes = used_bytes.saturating_add(handle_mem_bytes(&handle));
+              self.handle_li.push(handle);
               if used_bytes > budget {
                 self.dedup_and_check_budget(budget, &mut used_bytes)?;
               }
@@ -389,7 +392,7 @@ impl<B: KvStore> IndexMergeExec<B> {
           .map_err(Error::from)?
       };
 
-      let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), value_li.len());
+      let mut chunk = DataChunk::with_lane_capacity_shared(&self.out_ty, value_li.len());
       let mut row_cnt = 0usize;
       for (step, row) in value_li.into_iter().flatten().enumerate() {
         ctx.tick(step)?;

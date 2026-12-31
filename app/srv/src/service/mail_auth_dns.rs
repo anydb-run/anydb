@@ -5,6 +5,7 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
+  num::NonZeroU8,
   pin::{Pin, pin},
   result::Result as CoreResult,
   str::from_utf8,
@@ -35,9 +36,9 @@ use hio_cert::{
 };
 use hio_ctrl::ExpBackoff;
 use hio_dns::{
-  AddrQType, DEFAULT_TIMEOUT, DnsCfg, DnsClient, DnsError, FALLBACK_NAMESERVER, QueryMode,
-  Resolver,
-  dns_wire::{Message, QType, RCode, RData},
+  AddrQType, DEFAULT_TIMEOUT, DnsCfg, DnsClient, DnsError, FALLBACK_NAMESERVER, MAX_CNAME_DEPTH,
+  QueryMode, Resolver,
+  dns_wire::{CLASS_IN, Message, QType, RCode, RData},
   load_system_cfg,
 };
 use hio_exec::{Either, select, sleep, spawn_local, timeout, try_now_ns};
@@ -94,10 +95,15 @@ impl HioAuthDnsSpi {
       .max(1);
     let per_server_cap = (MAX_AUTH_DNS_TIMEOUT / server_cnt)
       .max(MIN_AUTH_DNS_SERVER_TIMEOUT.min(MAX_AUTH_DNS_TIMEOUT));
-    let timeout = cfg.timeout.min(per_server_cap);
-    cfg.timeout = timeout;
+    let client_timeout = cfg.timeout.min(per_server_cap);
+    // Bound each resolver leg (UDP and potential TCP fallback) so a blackholed
+    // primary nameserver cannot exhaust MAX_AUTH_DNS_TIMEOUT before backups run.
+    let resolver_cap = (MAX_AUTH_DNS_TIMEOUT / server_cnt.saturating_mul(2).max(1))
+      .max(MIN_AUTH_DNS_SERVER_TIMEOUT.min(MAX_AUTH_DNS_TIMEOUT));
+    cfg.timeout = client_timeout.min(resolver_cap);
+    cfg.attempt_cnt = NonZeroU8::MIN;
     let resolver = Resolver::new(core.clone(), cfg);
-    let client = DnsClient::new(core, timeout);
+    let client = DnsClient::new(core, client_timeout);
     Self {
       resolver,
       client,
@@ -139,7 +145,7 @@ impl HioAuthDnsSpi {
       )
       .await;
       match outcome {
-        Ok(Ok(msg)) => match msg.header.rcode() {
+        Ok(Ok(msg)) => match message_rcode(&msg) {
           Some(RCode::NxDomain) => return Err(AuthDnsErr::NotFound),
           Some(RCode::NoError) => return Ok(msg),
           Some(RCode::ServFail | RCode::Refused | RCode::NotImp | RCode::FormErr) | None => {
@@ -159,6 +165,98 @@ impl HioAuthDnsSpi {
     }
     Err(last_err)
   }
+
+  async fn query_cname_resolved(
+    &self,
+    name: &str,
+    qtype: QType,
+  ) -> CoreResult<(String, Message), AuthDnsErr> {
+    let mut cur_name = name.to_owned();
+    let mut visited: Vec<String> = Vec::with_capacity(MAX_CNAME_DEPTH + 1);
+    let mut hop: usize = 0;
+
+    loop {
+      let msg = self.query_qtype(&cur_name, qtype).await?;
+      let q_owner = msg
+        .question_li
+        .first()
+        .map_or_else(|| strip_dot_ci(&cur_name), |q| strip_dot_ci(&q.name))
+        .to_ascii_lowercase();
+      if visited.is_empty() {
+        visited.push(q_owner.clone());
+      } else if visited.last().is_some_and(|last| last != &q_owner) {
+        if visited.iter().any(|v| v == &q_owner) {
+          return Err(AuthDnsErr::NotFound);
+        }
+        visited.push(q_owner.clone());
+      }
+
+      let mut cur_owner = q_owner;
+      let mut follow_next = false;
+      loop {
+        let has_target = msg.answer_li.iter().any(|rr| {
+          rr.rclass == CLASS_IN && rr.rtype() == qtype.code() && owner_matches(&rr.name, &cur_owner)
+        });
+        if has_target {
+          return Ok((cur_owner, msg));
+        }
+        let next_target = msg.answer_li.iter().find_map(|rr| {
+          if rr.rclass == CLASS_IN
+            && owner_matches(&rr.name, &cur_owner)
+            && let RData::Cname(target) = &rr.rdata
+          {
+            return Some(target.as_str());
+          }
+          None
+        });
+        let Some(target) = next_target else {
+          break;
+        };
+        let next = strip_dot_ci(target).to_ascii_lowercase();
+        if next.is_empty() || visited.iter().any(|v| v == &next) || hop >= MAX_CNAME_DEPTH {
+          return Err(AuthDnsErr::NotFound);
+        }
+        hop += 1;
+        visited.push(next.clone());
+        cur_owner = next;
+        follow_next = true;
+      }
+
+      if !follow_next {
+        return Err(AuthDnsErr::NotFound);
+      }
+      cur_name = cur_owner;
+    }
+  }
+}
+
+fn message_rcode(msg: &Message) -> Option<RCode> {
+  if msg.header.opcode() != 0 {
+    return None;
+  }
+  let mut opt_seen = false;
+  for rr in &msg.additional_li {
+    if let RData::Opt {
+      ext_rcode_flags, ..
+    } = rr.rdata
+    {
+      if opt_seen || (ext_rcode_flags >> 24) != 0 {
+        return None;
+      }
+      opt_seen = true;
+    }
+  }
+  msg.header.rcode()
+}
+
+#[inline]
+fn strip_dot_ci(name: &str) -> &str {
+  name.strip_suffix('.').unwrap_or(name)
+}
+
+#[inline]
+fn owner_matches(rr_name: &str, expected: &str) -> bool {
+  strip_dot_ci(rr_name).eq_ignore_ascii_case(strip_dot_ci(expected))
 }
 
 fn map_dns_err(err: DnsError) -> AuthDnsErr {
@@ -176,10 +274,12 @@ fn map_dns_err(err: DnsError) -> AuthDnsErr {
 
 impl AuthDnsSpi for HioAuthDnsSpi {
   async fn lookup_txt(&self, name: &str) -> CoreResult<Vec<String>, AuthDnsErr> {
-    let msg = self.query_qtype(name, QType::Txt).await?;
+    let (owner, msg) = self.query_cname_resolved(name, QType::Txt).await?;
     let mut out = Vec::new();
     for rr in msg.answer_li {
-      if let RData::Txt(bytes) = rr.rdata
+      if rr.rclass == CLASS_IN
+        && owner_matches(&rr.name, &owner)
+        && let RData::Txt(bytes) = rr.rdata
         && !bytes.is_empty()
         && let Ok(text) = from_utf8(&bytes)
       {
@@ -242,10 +342,13 @@ impl AuthDnsSpi for HioAuthDnsSpi {
   }
 
   async fn lookup_mx(&self, name: &str) -> CoreResult<Vec<String>, AuthDnsErr> {
-    let msg = self.query_qtype(name, QType::Mx).await?;
+    let (owner, msg) = self.query_cname_resolved(name, QType::Mx).await?;
     let mut mx_li: Vec<(u16, String)> = Vec::new();
     for rr in msg.answer_li {
-      if let RData::Mx { pref, exchange } = rr.rdata {
+      if rr.rclass == CLASS_IN
+        && owner_matches(&rr.name, &owner)
+        && let RData::Mx { pref, exchange } = rr.rdata
+      {
         let trimmed = exchange.trim_end_matches('.');
         if !trimmed.is_empty() {
           mx_li.push((pref, trimmed.to_owned()));

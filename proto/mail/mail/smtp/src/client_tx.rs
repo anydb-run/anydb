@@ -13,7 +13,7 @@ use crate::{
   error::{Result, SmtpError},
   io::BufferedConn,
   pool::{ClientPool, PoolKey, PoolTlsMode, PooledConn},
-  proto::{EhloCaps, parse_ehlo_caps, sanitize_reply_msg},
+  proto::{EhloCaps, is_valid_mailbox, parse_ehlo_caps, sanitize_reply_msg},
   spi::SmtpOutboundSpi,
 };
 
@@ -133,7 +133,9 @@ where
   }
   let next_cnt = pooled.delivery_cnt.saturating_add(1);
   match deliver_transaction(ctx, pooled.conn, pooled.caps, next_cnt, req).await? {
-    StreamAttempt::RetryNextMx(info) if info.stage == FailStage::MailFrom && info.transport_err => {
+    StreamAttempt::RetryNextMx(info)
+      if info.stage != FailStage::DataDot && (info.transport_err || info.code == 421) =>
+    {
       Ok(PooledOutcome::Stale)
     }
     other => Ok(PooledOutcome::Done(other)),
@@ -184,7 +186,18 @@ where
       )));
     }
   };
-  let clean_helo = sanitize_reply_msg(&helo);
+  let sanitized_helo = sanitize_reply_msg(&helo);
+  let clean_helo = sanitized_helo.trim();
+  if clean_helo.is_empty() || clean_helo.chars().any(char::is_whitespace) {
+    return Ok(StreamAttempt::Final(fill_temp_fail_stage(
+      req.rcpt_li,
+      req.mx_host,
+      req.src_ip,
+      451,
+      "invalid local EHLO hostname".to_owned(),
+      FailStage::Ehlo,
+    )));
+  }
   let ehlo_cmd = format!("EHLO {clean_helo}\r\n");
 
   conn.set_io_timeout(ctx.cfg.timeouts.ehlo);
@@ -341,6 +354,14 @@ async fn deliver_transaction<D: TcpDriver, O: SmtpOutboundSpi>(
 where
   D::Sock: AsKtlsFd,
 {
+  if !req.sender.is_empty() && !is_valid_mailbox(req.sender) {
+    return Err(SmtpError::InvalidAddr(req.sender.to_owned()));
+  }
+  for rcpt in req.rcpt_li {
+    if !rcpt.eq_ignore_ascii_case("postmaster") && !is_valid_mailbox(rcpt) {
+      return Err(SmtpError::InvalidAddr(rcpt.clone()));
+    }
+  }
   conn.set_io_timeout(ctx.cfg.timeouts.command);
   let total_len = req.payload.total_len();
   if let Some(limit) = caps.size_limit
@@ -525,6 +546,7 @@ where
     && ctx.cfg.max_deliveries_per_conn > 1
     && delivery_cnt < ctx.cfg.max_deliveries_per_conn
     && !ctx.cfg.timeouts.idle.is_zero()
+    && (conn.is_tls() || !caps.starttls)
   {
     let key = PoolKey::new(req.mx_host, req.port, req.pool_src_ip, req.tls_mode);
     let entry = PooledConn {

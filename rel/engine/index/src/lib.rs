@@ -24,7 +24,7 @@ mod spec_layout;
 pub use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 pub use error::{Error, Result};
 #[cfg(feature = "expr-index")]
-pub use expr::{ExprPlan, compile_expr};
+pub use expr::{ExprPlan, compile_expr, compile_expr_slice};
 #[cfg(feature = "expr-index")]
 pub use expr_codec::{encode_expr, encode_expr_with_params, is_binary_expr};
 #[cfg(feature = "expr-index")]
@@ -37,11 +37,11 @@ pub use hnsw::{
   decode_node_layers, decode_vector, encode_hnsw_kind_raw, encode_node_layers, encode_vector,
 };
 pub use key::{
-  Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
-  LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_unique_value,
-  encode_key_col_into, encode_unique_value, encode_value_datum, hnsw_node_id, include_datum,
-  index_key_order_preserving, index_prefix, index_prefix_into, index_range, key_datum,
-  validate_layout,
+  Handle, HandleRef, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
+  LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_index_tail_ref,
+  decode_unique_value, encode_key_col_into, encode_unique_value, encode_value_datum, hnsw_node_id,
+  include_datum, index_key_order_preserving, index_prefix, index_prefix_into, index_range,
+  key_datum, validate_layout,
 };
 pub use online::{
   KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch, write_reorg_batch_txn,

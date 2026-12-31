@@ -279,37 +279,198 @@ pub(crate) fn normalize_name_into(host: &str) -> Option<NormName<'_>> {
   if name.is_empty() {
     return None;
   }
-  // One pass rejects an empty or oversized label, bounds the wire form and
-  // records both the folding need and the literal hint.
-  let mut wire = 1;
+  // One pass rejects an empty, control-byte or oversized label, bounds the
+  // ASCII wire form and detects uppercase folding, IP literal hints and IDNA.
+  let mut wire = 1usize;
   let mut upper = false;
   let mut colon = false;
+  let mut non_ascii = false;
   for label in name.split('.') {
     let len = label.len();
-    if len == 0 || len > MAX_LABEL_LEN {
+    if len == 0 {
       return None;
     }
-    wire += 1 + len;
+    let mut label_non_ascii = false;
     for &byte in label.as_bytes() {
+      if byte < 0x20 || byte == 0x7f || byte.is_ascii_whitespace() {
+        return None;
+      }
       upper |= byte.is_ascii_uppercase();
       colon |= byte == b':';
+      label_non_ascii |= byte >= 0x80;
+    }
+    non_ascii |= label_non_ascii;
+    if !label_non_ascii {
+      if len > MAX_LABEL_LEN {
+        return None;
+      }
+      wire += 1 + len;
     }
   }
-  if wire > MAX_NAME_LEN {
-    return None;
-  }
-  let first_is_digit = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
-  let literal = first_is_digit || colon;
-  if !upper {
+  if !non_ascii {
+    if wire > MAX_NAME_LEN {
+      return None;
+    }
+    let first_is_digit = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let literal = first_is_digit || colon;
+    if !upper {
+      return Some(NormName {
+        name: Cow::Borrowed(name),
+        literal,
+      });
+    }
     return Some(NormName {
-      name: Cow::Borrowed(name),
+      name: Cow::Owned(name.to_ascii_lowercase()),
       literal,
     });
   }
+  let ascii_name = normalize_idna_name(name)?;
+  let first_is_digit = ascii_name
+    .as_bytes()
+    .first()
+    .is_some_and(u8::is_ascii_digit);
   Some(NormName {
-    name: Cow::Owned(name.to_ascii_lowercase()),
-    literal,
+    name: Cow::Owned(ascii_name),
+    literal: first_is_digit || colon,
   })
+}
+
+/// Converts a validated domain name containing non-ASCII labels into lowercase
+/// RFC 3492 Punycode (`xn--...`) A-labels while keeping ASCII labels intact.
+fn normalize_idna_name(name: &str) -> Option<String> {
+  let mut out = String::with_capacity(name.len() + 16);
+  for (idx, label) in name.split('.').enumerate() {
+    if idx > 0 {
+      out.push('.');
+    }
+    if label.is_ascii() {
+      if label.len() > MAX_LABEL_LEN {
+        return None;
+      }
+      for byte in label.bytes() {
+        out.push(byte.to_ascii_lowercase() as char);
+      }
+    } else {
+      if label.len() >= 4 && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--") {
+        return None;
+      }
+      encode_punycode_label(label, &mut out)?;
+    }
+  }
+  let wire_len = out.len().checked_add(2)?;
+  if wire_len > MAX_NAME_LEN {
+    return None;
+  }
+  Some(out)
+}
+
+/// Encodes one non-ASCII domain label into `xn--<punycode>` per RFC 3492.
+fn encode_punycode_label(label: &str, out: &mut String) -> Option<()> {
+  const BASE: u32 = 36;
+  const TMIN: u32 = 1;
+  const TMAX: u32 = 26;
+  const SKEW: u32 = 38;
+  const DAMP: u32 = 700;
+  const INITIAL_BIAS: u32 = 72;
+  const INITIAL_N: u32 = 0x80;
+
+  let mut codes: Vec<u32> = Vec::with_capacity(label.chars().count());
+  for ch in label.chars().flat_map(char::to_lowercase) {
+    if ch == '.' || ch < ' ' || ch == '\x7f' || ch.is_ascii_whitespace() {
+      return None;
+    }
+    codes.push(ch as u32);
+  }
+  if codes.is_empty() {
+    return None;
+  }
+  let start = out.len();
+  out.push_str("xn--");
+  let mut basic_cnt = 0usize;
+  for &code in &codes {
+    if code < INITIAL_N {
+      out.push(code as u8 as char);
+      basic_cnt += 1;
+    }
+  }
+  let mut handled = basic_cnt;
+  if basic_cnt > 0 {
+    out.push('-');
+  }
+  let mut n = INITIAL_N;
+  let mut delta = 0u64;
+  let mut bias = INITIAL_BIAS;
+  let len = codes.len();
+  while handled < len {
+    let m = codes.iter().copied().filter(|&c| c >= n).min()?;
+    let diff = u64::from(m - n);
+    delta = delta.checked_add(diff.checked_mul((handled + 1) as u64)?)?;
+    n = m;
+    for &code in &codes {
+      if code < n {
+        delta = delta.checked_add(1)?;
+      } else if code == n {
+        let mut q = delta;
+        let mut k = BASE;
+        loop {
+          let t = if k <= bias {
+            TMIN
+          } else if k >= bias + TMAX {
+            TMAX
+          } else {
+            k - bias
+          };
+          let t64 = u64::from(t);
+          if q < t64 {
+            break;
+          }
+          let step = u64::from(BASE - t);
+          let digit = t + ((q - t64) % step) as u32;
+          out.push(punycode_digit(digit)?);
+          q = (q - t64) / step;
+          k += BASE;
+        }
+        out.push(punycode_digit(u32::try_from(q).ok()?)?);
+        bias = adapt_punycode_bias(delta, handled + 1, handled == basic_cnt);
+        delta = 0;
+        handled += 1;
+      }
+    }
+    delta = delta.checked_add(1)?;
+    n = n.checked_add(1)?;
+  }
+  if out.len() - start > MAX_LABEL_LEN {
+    return None;
+  }
+  Some(())
+}
+
+#[inline]
+const fn punycode_digit(digit: u32) -> Option<char> {
+  match digit {
+    0..=25 => Some((b'a' + digit as u8) as char),
+    26..=35 => Some((b'0' + (digit - 26) as u8) as char),
+    _ => None,
+  }
+}
+
+#[inline]
+const fn adapt_punycode_bias(delta: u64, numpoints: usize, first_time: bool) -> u32 {
+  const BASE: u64 = 36;
+  const TMIN: u64 = 1;
+  const TMAX: u64 = 26;
+  const SKEW: u64 = 38;
+  const DAMP: u64 = 700;
+
+  let mut d = if first_time { delta / DAMP } else { delta / 2 };
+  d += d / (numpoints as u64);
+  let mut k = 0u32;
+  let limit = ((BASE - TMIN) * TMAX) / 2;
+  while d > limit {
+    d /= BASE - TMIN;
+    k += BASE as u32;
+  }
+  k + (((BASE - TMIN + 1) * d) / (d + SKEW)) as u32
 }
 
 /// Parses the `nameserver` lines of a `resolv.conf` document.

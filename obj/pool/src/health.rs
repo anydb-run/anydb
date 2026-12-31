@@ -14,6 +14,9 @@ pub enum DriveHealth {
   CircuitOpen,
 }
 
+/// Default per-drive latency threshold above which a completed or hedged I/O counts as slow.
+pub(crate) const DEFAULT_SLOW_THRESHOLD: Duration = Duration::from_millis(25);
+
 /// Tuning knobs for per-drive health evaluation and circuit breaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HealthCfg {
@@ -30,7 +33,7 @@ pub struct HealthCfg {
 impl Default for HealthCfg {
   fn default() -> Self {
     Self {
-      slow_threshold: Duration::from_millis(250),
+      slow_threshold: DEFAULT_SLOW_THRESHOLD,
       degraded_threshold: 3,
       trip_threshold: 6,
       cooldown: Duration::from_secs(5),

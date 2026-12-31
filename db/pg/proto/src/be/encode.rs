@@ -173,3 +173,46 @@ fn encode_auth_data<W: WireBuf + ?Sized>(out: &mut W, code: i32, data: &[u8]) ->
   out.extend_from_slice(data);
   write::end(out, pos)
 }
+
+/// Encodes one flat-buffered `DataRow` frame directly into `out`.
+///
+/// Each `(pos, len)` entry in `span_li` indexes into `buf`, except
+/// `FLAT_NULL_START` which encodes SQL `NULL` (`-1`).
+pub fn encode_flat_data_row<W: WireBuf + ?Sized>(
+  out: &mut W,
+  buf: &[u8],
+  span_li: &[(u32, u32)],
+) -> Result<()> {
+  let start = out.len();
+  let res = encode_flat_data_row_inner(out, buf, span_li);
+  if res.is_err() {
+    out.truncate(start);
+  }
+  res
+}
+
+fn encode_flat_data_row_inner<W: WireBuf + ?Sized>(
+  out: &mut W,
+  buf: &[u8],
+  span_li: &[(u32, u32)],
+) -> Result<()> {
+  let pos = write::begin(out, Some(b'D'));
+  write::i16(out, write::count_i16(span_li.len())?);
+  for &(cell_pos, cell_len) in span_li {
+    if cell_pos == crate::FLAT_NULL_START {
+      write::i32(out, -1);
+    } else {
+      let start = cell_pos as usize;
+      let end = start
+        .checked_add(cell_len as usize)
+        .ok_or(ProtoError::TooLarge)?;
+      let raw = buf.get(start..end).ok_or(ProtoError::TooLarge)?;
+      write::i32(
+        out,
+        i32::try_from(raw.len()).map_err(|_| ProtoError::TooLarge)?,
+      );
+      out.extend_from_slice(raw);
+    }
+  }
+  write::end(out, pos)
+}

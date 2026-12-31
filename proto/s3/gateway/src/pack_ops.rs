@@ -84,6 +84,34 @@ pub(crate) struct PackedCopyReq<'a> {
   pub(crate) source: CopyPlainSource,
 }
 
+/// Request inputs for checking `UploadPartCopy` source size against `max_object_bytes`.
+pub(crate) struct UploadPartCopyMaxBytesReq<'a> {
+  pub(crate) dst_bucket: &'a str,
+  pub(crate) dst_key: &'a str,
+  pub(crate) upload_id_raw: &'a str,
+  pub(crate) copy_source: &'a str,
+  pub(crate) max_object_bytes: u64,
+}
+
+struct PackedReloadReq<'a> {
+  bucket_id: u64,
+  key: &'a str,
+  version_id: Option<&'a str>,
+  version_seq: u64,
+  old_pack_id: u64,
+  fallback_crc: u32,
+}
+
+struct PackedCopyWriteReq<'a> {
+  session: &'a AuthSession,
+  dst_bucket_id: u64,
+  dst_key: &'a str,
+  stored: Vec<u8>,
+  etag: [u8; 16],
+  already_encrypted: bool,
+  content_type: &'a str,
+}
+
 /// Destination facts of one re-encrypting copy into `Placement::Pack`.
 pub(crate) struct PackedCopyDst {
   pub(crate) blob_ref: BlobRef,
@@ -140,14 +168,14 @@ where
         }
         Err(ObjErr::NotFound) if attempt == 0 => {
           let (next, next_crc) = self
-            .reload_packed_bref(
-              req.bucket_id,
-              req.key,
-              req.version_id,
-              req.version_seq,
-              bref.pack_id,
-              expected_crc,
-            )
+            .reload_packed_bref(PackedReloadReq {
+              bucket_id: req.bucket_id,
+              key: req.key,
+              version_id: req.version_id,
+              version_seq: req.version_seq,
+              old_pack_id: bref.pack_id,
+              fallback_crc: expected_crc,
+            })
             .await?;
           expected_crc = next_crc;
           bref = next;
@@ -208,15 +236,15 @@ where
     Ok(Response::from_vec(req.status, payload))
   }
 
-  async fn reload_packed_bref(
-    &self,
-    bucket_id: u64,
-    key: &str,
-    version_id: Option<&str>,
-    version_seq: u64,
-    old_pack_id: u64,
-    fallback_crc: u32,
-  ) -> S3Result<(BlobRef, u32)> {
+  async fn reload_packed_bref(&self, req: PackedReloadReq<'_>) -> S3Result<(BlobRef, u32)> {
+    let PackedReloadReq {
+      bucket_id,
+      key,
+      version_id,
+      version_seq,
+      old_pack_id,
+      fallback_crc,
+    } = req;
     let loaded = match version_id {
       Some(vid) => {
         let Some((cur, ex, is_dm)) = self
@@ -244,14 +272,14 @@ where
 
   async fn reload_packed_ciphertext(&self, req: &PackedEncServe<'_>) -> S3Result<Vec<u8>> {
     let (bref, _) = self
-      .reload_packed_bref(
-        req.bucket_id,
-        req.key,
-        req.version_id,
-        req.version_seq,
-        req.bref.pack_id,
-        req.crc32c,
-      )
+      .reload_packed_bref(PackedReloadReq {
+        bucket_id: req.bucket_id,
+        key: req.key,
+        version_id: req.version_id,
+        version_seq: req.version_seq,
+        old_pack_id: req.bref.pack_id,
+        fallback_crc: req.crc32c,
+      })
       .await?;
     let pack_key = pack_obj_key(bref.pack_id)?;
     let _lease = self.acquire_pack_read_lease(bref.pack_id);
@@ -289,14 +317,14 @@ where
         Err(ObjErr::NotFound) => {
           drop(_lease);
           let (next_bref, _) = self
-            .reload_packed_bref(
-              src_bucket_id,
-              src_key,
-              None,
-              cur.version_seq,
-              bref.pack_id,
-              ex_opt.map_or(0, |e| e.crc32c),
-            )
+            .reload_packed_bref(PackedReloadReq {
+              bucket_id: src_bucket_id,
+              key: src_key,
+              version_id: None,
+              version_seq: cur.version_seq,
+              old_pack_id: bref.pack_id,
+              fallback_crc: ex_opt.map_or(0, |e| e.crc32c),
+            })
             .await?;
           let next_lease = self.acquire_pack_read_lease(next_bref.pack_id);
           let next_key = pack_obj_key(next_bref.pack_id)?;
@@ -338,15 +366,16 @@ where
   }
 
   /// Seals one stored payload into a pack volume, falling back to a striped object on `Unsupported`.
-  async fn write_packed_for_copy(
-    &self,
-    session: &AuthSession,
-    dst_bucket_id: u64,
-    dst_key: &str,
-    stored: Vec<u8>,
-    etag: [u8; 16],
-    (already_encrypted, content_type): (bool, &str),
-  ) -> S3Result<PackedCopyDst> {
+  async fn write_packed_for_copy(&self, req: PackedCopyWriteReq<'_>) -> S3Result<PackedCopyDst> {
+    let PackedCopyWriteReq {
+      session,
+      dst_bucket_id,
+      dst_key,
+      stored,
+      etag,
+      already_encrypted,
+      content_type,
+    } = req;
     let crc = crc32c(&stored);
     let stored_size = stored.len() as u64;
     let blob_id = self.alloc_blob_id().await?;
@@ -475,14 +504,15 @@ where
       None => plain,
     };
     self
-      .write_packed_for_copy(
+      .write_packed_for_copy(PackedCopyWriteReq {
         session,
         dst_bucket_id,
         dst_key,
         stored,
         etag,
-        (dst_cipher.is_some(), dst_content_type),
-      )
+        already_encrypted: dst_cipher.is_some(),
+        content_type: dst_content_type,
+      })
       .await
   }
 
@@ -490,12 +520,15 @@ where
   pub(crate) async fn check_upload_part_copy_max_bytes(
     &self,
     session: &AuthSession,
-    dst_bucket: &str,
-    dst_key: &str,
-    upload_id_raw: &str,
-    copy_source: &str,
-    max_object_bytes: u64,
+    req: UploadPartCopyMaxBytesReq<'_>,
   ) -> S3Result<()> {
+    let UploadPartCopyMaxBytesReq {
+      dst_bucket,
+      dst_key,
+      upload_id_raw,
+      copy_source,
+      max_object_bytes,
+    } = req;
     validate_object_key(dst_key)?;
     let upload_id = parse_upload_id(upload_id_raw)?;
     let (src_bucket, src_key, src_vid) = parse_copy_source(copy_source)?;

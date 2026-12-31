@@ -233,8 +233,20 @@ impl<S: KvStore + Clone> CronService for KvCronStore<S> {
         }
       };
       if let Some(expr_str) = &req.expr {
-        let parsed = CronExpr::parse(expr_str)?;
-        let next_fire_sec = parsed.next_fire_sec(req.now_sec, meta.tz_offset_sec)?;
+        let parsed = match CronExpr::parse(expr_str) {
+          Ok(parsed) => parsed,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err.into());
+          }
+        };
+        let next_fire_sec = match parsed.next_fire_sec(req.now_sec, meta.tz_offset_sec) {
+          Ok(next_fire_sec) => next_fire_sec,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err.into());
+          }
+        };
         meta.expr = expr_str.clone();
         meta.next_fire_sec = next_fire_sec;
       }
@@ -337,7 +349,7 @@ impl<S: KvStore + Clone> CronService for KvCronStore<S> {
         }
       };
       if rows.is_empty() {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(map_rel_err)?;
         break;
       }
       let page_len = rows.len();
@@ -377,7 +389,7 @@ impl<S: KvStore + Clone> CronService for KvCronStore<S> {
           Err(err) => return Err(map_rel_err(err)),
         }
       } else {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(map_rel_err)?;
       }
       if passed_target || page_len < PRUNE_BATCH {
         break;

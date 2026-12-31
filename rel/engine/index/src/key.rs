@@ -26,7 +26,7 @@ mod codec;
 
 pub(crate) use codec::{
   decode_covering_key_into, decode_covering_value_into, decode_key_datum_li, parse_entry_value,
-  validate_include_value,
+  skip_key_cols, validate_include_value,
 };
 pub use codec::{
   decode_value_datum_li, encode_key_col_into, encode_value_datum, include_datum, key_datum,
@@ -113,6 +113,24 @@ impl Handle {
     }
   }
 
+  /// Byte length [`Self::write_handle`] writes.
+  #[inline]
+  pub fn encoded_len(&self) -> usize {
+    match self {
+      Self::Int(_) => INT_HANDLE_LEN,
+      Self::Common(raw) => raw.len(),
+    }
+  }
+
+  /// Writes the base-table row-key handle suffix into `out` without allocating.
+  #[inline]
+  pub fn write_handle(&self, out: &mut Vec<u8>) {
+    match self {
+      Self::Int(value) => out.extend_from_slice(&encode_i64_arr(*value)),
+      Self::Common(raw) => out.extend_from_slice(raw),
+    }
+  }
+
   /// Number of bytes [`Self::write_index_tail`] appends.
   #[inline]
   pub fn index_tail_len(&self) -> usize {
@@ -152,13 +170,13 @@ impl Handle {
 pub fn hnsw_node_id(handle: &Handle) -> u64 {
   match handle {
     Handle::Int(value) => *value as u64,
-    Handle::Common(_) => ihash::hash64(&handle.encode_handle()),
+    Handle::Common(raw) => ihash::hash64(raw),
   }
 }
 
-/// Borrowed handle extracted from a persisted index value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandleRef<'a> {
+/// Borrowed handle extracted from a persisted index entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandleRef<'a> {
   /// Sixty-four-bit signed integer handle.
   Int(i64),
   /// Memcomparable common handle bytes.
@@ -168,7 +186,7 @@ pub(crate) enum HandleRef<'a> {
 impl HandleRef<'_> {
   /// Materializes this borrowed handle into an owned [`Handle`].
   #[inline]
-  pub(crate) fn to_owned_handle(self) -> Handle {
+  pub fn to_owned_handle(self) -> Handle {
     match self {
       Self::Int(value) => Handle::Int(value),
       Self::Common(raw) => Handle::Common(raw.to_vec()),
@@ -194,22 +212,31 @@ pub(crate) fn validate_index_tail(tail: &[u8], kind: HandleKind) -> Result<()> {
   }
 }
 
-/// Decodes the handle tail of a non-unique index key.
+/// Decodes the handle tail of a non-unique index key without allocating.
 ///
 /// The persisted [`HandleKind`] selects the layout: an integer handle must be
 /// the tagged nine-byte tail, while a common handle keeps its memcomparable
 /// bytes verbatim. The width alone never decides the kind.
-pub fn decode_index_tail(tail: &[u8], kind: HandleKind) -> Result<Handle> {
+pub fn decode_index_tail_ref(tail: &[u8], kind: HandleKind) -> Result<HandleRef<'_>> {
   validate_index_tail(tail, kind)?;
   match kind {
     HandleKind::IntHandle => {
       let raw: [u8; INT_HANDLE_LEN] = tail[1..]
         .try_into()
         .map_err(|_| Error::CorruptEntry("integer index handle suffix width"))?;
-      Ok(Handle::Int(decode_i64_arr(raw)))
+      Ok(HandleRef::Int(decode_i64_arr(raw)))
     }
-    HandleKind::CommonHandle => Ok(Handle::Common(tail.to_vec())),
+    HandleKind::CommonHandle => Ok(HandleRef::Common(tail)),
   }
+}
+
+/// Decodes the handle tail of a non-unique index key.
+///
+/// The persisted [`HandleKind`] selects the layout: an integer handle must be
+/// the tagged nine-byte tail, while a common handle keeps its memcomparable
+/// bytes verbatim. The width alone never decides the kind.
+pub fn decode_index_tail(tail: &[u8], kind: HandleKind) -> Result<Handle> {
+  decode_index_tail_ref(tail, kind).map(HandleRef::to_owned_handle)
 }
 
 /// Encodes the value of a unique clustered index entry.

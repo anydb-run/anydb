@@ -1,8 +1,21 @@
 //! Extended job metadata for tiered SST policies, bounded subcompactions, and checkpoints.
 
+use core::mem::size_of;
+
 use anydb_kv_format::{CodecKind, FilterKeyDomain, FilterPolicy};
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
+use anydb_spi_obj::{
+  CodecKind as ObjCodecKind, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch,
+};
 use anydb_spi_type::{Epoch, JobId};
+use crc32c_simd::Crc32cHasher;
+use icode::{Decode, Encode};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::little_endian::{U16, U32, U64},
+};
+
+use crate::store::{CompactionsStore, map_obj_err};
 
 const MVCC_KEY_TRAILER_LEN: usize = 13;
 
@@ -262,4 +275,212 @@ pub struct SubcompactionPlanSpec {
   pub can_drop_tombstones: bool,
   /// Authoritative `(level, sst_id)` metadata for inputs.
   pub input_level_li: Vec<(u8, SstId)>,
+}
+
+const OUT_META_LIST_LIMIT: usize = 256;
+const OUTPUT_SST_STATS_MAGIC: [u8; 4] = *b"AOST";
+const OUTPUT_SST_STATS_VER: u16 = 1;
+const AOST_HEADER_LEN: usize = 18;
+const AOST_HEADER_CRC_COVER: usize = 14;
+
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+struct AostHeader {
+  magic: [u8; 4],
+  ver: U16,
+  sst_id: U64,
+  crc32c: U32,
+}
+
+const _: () = assert!(size_of::<AostHeader>() == AOST_HEADER_LEN);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+struct OutputSstStatsWire {
+  entry_cnt: u64,
+  tombstone_cnt: u64,
+  #[icode(default)]
+  mvcc_tombstone_cnt: u64,
+}
+
+/// Entry and tombstone counts persisted for one compacted output SST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct OutputSstStats {
+  sst_id: SstId,
+  entry_cnt: u64,
+  tombstone_cnt: u64,
+  mvcc_tombstone_cnt: u64,
+}
+
+fn encode_output_sst_stats(stats: OutputSstStats) -> Vec<u8> {
+  let body = icode::encode(&OutputSstStatsWire {
+    entry_cnt: stats.entry_cnt,
+    tombstone_cnt: stats.tombstone_cnt,
+    mvcc_tombstone_cnt: stats.mvcc_tombstone_cnt,
+  });
+  let mut hdr = AostHeader {
+    magic: OUTPUT_SST_STATS_MAGIC,
+    ver: U16::new(OUTPUT_SST_STATS_VER),
+    sst_id: U64::new(stats.sst_id.0),
+    crc32c: U32::ZERO,
+  };
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&hdr.as_bytes()[..AOST_HEADER_CRC_COVER]);
+  hasher.update(&body);
+  hdr.crc32c = U32::new(hasher.finalize());
+  let mut out = Vec::with_capacity(AOST_HEADER_LEN + body.len());
+  out.extend_from_slice(hdr.as_bytes());
+  out.extend_from_slice(&body);
+  out
+}
+
+fn decode_output_sst_stats(raw: &[u8]) -> CompactResult<OutputSstStats> {
+  let Ok((hdr, body)) = AostHeader::ref_from_prefix(raw) else {
+    return Err(CompactErr::CorruptFormat);
+  };
+  if hdr.magic != OUTPUT_SST_STATS_MAGIC {
+    return Err(CompactErr::CorruptFormat);
+  }
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&hdr.as_bytes()[..AOST_HEADER_CRC_COVER]);
+  hasher.update(body);
+  if hasher.finalize() != hdr.crc32c.get() || hdr.ver.get() != OUTPUT_SST_STATS_VER {
+    return Err(CompactErr::CorruptFormat);
+  }
+  let wire = icode::decode::<OutputSstStatsWire>(body).map_err(|_| CompactErr::CorruptFormat)?;
+  if wire.tombstone_cnt > wire.entry_cnt || wire.mvcc_tombstone_cnt > wire.tombstone_cnt {
+    return Err(CompactErr::CorruptFormat);
+  }
+  Ok(OutputSstStats {
+    sst_id: SstId(hdr.sst_id.get()),
+    entry_cnt: wire.entry_cnt,
+    tombstone_cnt: wire.tombstone_cnt,
+    mvcc_tombstone_cnt: wire.mvcc_tombstone_cnt,
+  })
+}
+
+fn parse_out_meta_sst_id(prefix: &str, key: &str) -> Option<SstId> {
+  let stem = key.strip_prefix(prefix)?.strip_suffix(".aost")?;
+  if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  stem.parse::<u64>().ok().map(SstId)
+}
+
+impl<B: ObjStore> CompactionsStore<B> {
+  /// Returns the dedicated object key storing entry and tombstone counts for output `sst_id`.
+  pub fn output_sst_stats_key(&self, sst_id: SstId) -> CompactResult<ObjKey> {
+    ObjKey::parse(&format!(
+      "compactions/{}/out_meta/{:020}.aost",
+      self.scope(),
+      sst_id.0
+    ))
+    .map_err(map_obj_err)
+  }
+
+  /// Persists entry and tombstone counts for compacted output `sst_id` under compactor fencing.
+  pub async fn save_output_sst_stats(
+    &self,
+    sst_id: SstId,
+    entry_cnt: u64,
+    tombstone_cnt: u64,
+    mvcc_tombstone_cnt: u64,
+  ) -> CompactResult<()> {
+    if tombstone_cnt > entry_cnt || mvcc_tombstone_cnt > tombstone_cnt {
+      return Err(CompactErr::InvalidInput(
+        "output SST tombstone counts exceed entry count".into(),
+      ));
+    }
+    let key = self.output_sst_stats_key(sst_id)?;
+    let payload = encode_output_sst_stats(OutputSstStats {
+      sst_id,
+      entry_cnt,
+      tombstone_cnt,
+      mvcc_tombstone_cnt,
+    });
+    let cond = PutCond::fence(self.fence_scope(), self.epoch())
+      .with_match(PutMatch::Overwrite)
+      .with_codec(ObjCodecKind::Raw);
+    self
+      .inner()
+      .put(&key, &payload, cond)
+      .await
+      .map_err(map_obj_err)?;
+    Ok(())
+  }
+
+  /// Loads persisted `(entry_cnt, tombstone_cnt, mvcc_tombstone_cnt)` for output `sst_id`, if present.
+  pub async fn load_output_sst_stats(
+    &self,
+    sst_id: SstId,
+  ) -> CompactResult<Option<(u64, u64, u64)>> {
+    let key = self.output_sst_stats_key(sst_id)?;
+    match self.inner().get(&key).await {
+      Ok(raw) => {
+        let stats = decode_output_sst_stats(&raw.data)?;
+        if stats.sst_id != sst_id {
+          return Err(CompactErr::CorruptFormat);
+        }
+        Ok(Some((
+          stats.entry_cnt,
+          stats.tombstone_cnt,
+          stats.mvcc_tombstone_cnt,
+        )))
+      }
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(map_obj_err(err)),
+    }
+  }
+
+  /// Deletes persisted output tombstone stats for `sst_id` under compactor fencing.
+  pub async fn delete_output_sst_stats(&self, sst_id: SstId) -> CompactResult<bool> {
+    let key = self.output_sst_stats_key(sst_id)?;
+    let cond = DeleteCond::fence(self.fence_scope(), self.epoch());
+    self.inner().delete(&key, cond).await.map_err(map_obj_err)
+  }
+
+  /// Sweeps stale `out_meta/*.aost` objects whose `SstId` is not in `retain_sst_li`.
+  pub async fn sweep_output_sst_stats(&self, retain_sst_li: &[SstId]) -> CompactResult<usize> {
+    let mut retain_ids: Vec<u64> = retain_sst_li.iter().map(|id| id.0).collect();
+    retain_ids.sort_unstable();
+    retain_ids.dedup();
+    let prefix = format!("compactions/{}/out_meta/", self.scope());
+    let mut req = ListPageReq::prefix(&prefix, OUT_META_LIST_LIMIT);
+    let mut deleted = 0_usize;
+    loop {
+      let page = self.inner().list_page(&req).await.map_err(map_obj_err)?;
+      if page.truncated && page.next_cursor.is_none() {
+        return Err(CompactErr::Unavailable(
+          "truncated out_meta list_page missing next_cursor".into(),
+        ));
+      }
+      if !page.valid_for(&req) {
+        return Err(CompactErr::CorruptFormat);
+      }
+      for item in page.item_li {
+        let Some(sst_id) = parse_out_meta_sst_id(&prefix, item.key.as_str()) else {
+          continue;
+        };
+        if retain_ids.binary_search(&sst_id.0).is_ok() {
+          continue;
+        }
+        let cond =
+          DeleteCond::if_version(item.version).with_fence(self.fence_scope(), self.epoch());
+        if self
+          .inner()
+          .delete(&item.key, cond)
+          .await
+          .map_err(map_obj_err)?
+        {
+          deleted = deleted.saturating_add(1);
+        }
+      }
+      if !page.truncated {
+        break;
+      }
+      req.start_after = page.next_cursor;
+    }
+    Ok(deleted)
+  }
 }

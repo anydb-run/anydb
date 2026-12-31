@@ -29,6 +29,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     &'s mut self,
     portal: &str,
     result: PgResult<(usize, usize, bool)>,
+    flat: bool,
   ) -> PgResult<ExecOutput<'s>> {
     self.note_statement_done();
     let (offset, end, suspended) = match result {
@@ -46,7 +47,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .and_then(|p| p.cache.as_ref())
       .ok_or_else(|| internal("portal cache is missing"))?;
     self.plan.active_portal.replace(None);
-    Ok(cache.to_output_no_col_desc(offset, end, suspended))
+    if flat {
+      Ok(cache.to_flat_output_no_col_desc(offset, end, suspended))
+    } else {
+      Ok(cache.to_output_no_col_desc(offset, end, suspended))
+    }
   }
 
   #[cold]

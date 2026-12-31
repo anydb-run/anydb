@@ -9,7 +9,7 @@ pub(crate) use smtp_codec::{
   parse_cmd_line_with_limit, parse_mail_params,
 };
 #[cfg(feature = "send")]
-pub(crate) use smtp_codec::{decode_b64_raw, parse_ehlo_caps};
+pub(crate) use smtp_codec::{decode_b64_raw, is_valid_mailbox, parse_ehlo_caps};
 pub use smtp_codec::{
   extract_size_param, parse_cmd_line, parse_envelope_addr, parse_reply_code, sanitize_reply_msg,
   split_email_domain,

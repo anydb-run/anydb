@@ -8,7 +8,7 @@ use smtp_codec::split_mailbox_norm;
 
 use crate::{
   auth::MailPrincipal,
-  authcheck::extract_mailbox_addresses,
+  authcheck::{extract_mailbox_addresses, parse_mailbox_addresses},
   error::{Error, Result},
   util::{format_rfc2822_utc, header_value_str, sanitize_header_value, split_header_lines},
 };
@@ -174,19 +174,28 @@ pub fn verify_submit_envelope_sender(principal: &MailPrincipal, envelope_from: &
   Ok(())
 }
 
-/// Extracts all RFC 5322 `From:` header mailbox addresses (`ML12`).
-#[must_use]
-pub fn extract_from_header_addresses(raw_eml: &[u8]) -> Vec<String> {
+/// Extracts RFC 5322 `From:` header mailbox addresses strictly for submission (`ML12`).
+///
+/// Fails closed with [`Error::PermissionDenied`] when no `From:` header is present,
+/// multiple `From:` headers exist, or any `From:` header is non-UTF-8 or malformed.
+pub fn extract_from_header_addresses(raw_eml: &[u8]) -> Result<Vec<String>> {
   let (hdrs, ..) = split_header_lines(raw_eml);
-  let mut from_addrs = Vec::new();
+  let mut from_addrs: Option<Vec<String>> = None;
   for hdr in hdrs {
-    if hdr.name.eq_ignore_ascii_case(b"from")
-      && let Some(val) = header_value_str(&hdr)
-    {
-      from_addrs.extend(extract_mailbox_addresses(val));
+    if !hdr.name.eq_ignore_ascii_case(b"from") {
+      continue;
     }
+    if from_addrs.is_some() {
+      return Err(Error::PermissionDenied);
+    }
+    let val = header_value_str(&hdr).ok_or(Error::PermissionDenied)?;
+    let addrs = parse_mailbox_addresses(val).ok_or(Error::PermissionDenied)?;
+    if addrs.is_empty() {
+      return Err(Error::PermissionDenied);
+    }
+    from_addrs = Some(addrs);
   }
-  from_addrs
+  from_addrs.ok_or(Error::PermissionDenied)
 }
 
 /// Normalizes an authenticated submission message (`ML22`):

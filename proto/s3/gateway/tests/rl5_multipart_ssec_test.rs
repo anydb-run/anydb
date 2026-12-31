@@ -166,7 +166,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
 
   // 1. Overwrite quota check + KMS key forwarding + post-commit cleanup fault tolerance.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -183,7 +183,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   // Tight quota: 100 KiB logical bytes, 4 objects. Seed 80 KiB target + 8 KiB copy source = 88 KiB.
   let quota_xml = b"<QuotaConfiguration><MaxLogicalBytes>102400</MaxLogicalBytes><MaxObjectCount>4</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mp-bkt?quota", creds, &[], quota_xml)
+    send_signed((addr, &host), "PUT", "/mp-bkt?quota", creds, &[], quota_xml)
       .await
       .status,
     200
@@ -193,8 +193,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   let payload_8k = vec![0x11u8; 8 * 1024];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mp-bkt/target.bin",
       creds,
@@ -207,8 +206,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mp-bkt/src80k.bin",
       creds,
@@ -221,8 +219,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mp-bkt/small.bin",
       creds,
@@ -237,8 +234,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   // Overwriting existing 80 KiB target.bin with 80 KiB via CopyObject must fit (net delta = 0).
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/mp-bkt/target.bin",
       creds,
@@ -254,8 +250,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   // forward x-amz-server-side-encryption-aws-kms-key-id, AND tolerate post-commit delete failures!
   let kms_key = "arn:aws:kms:us-east-1:123456789012:key/test-kms-id";
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-bkt/target.bin?uploads",
     creds,
@@ -269,8 +264,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/target.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -286,8 +280,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   let et1 = p1.header("etag").expect("et1").to_owned();
 
   let p2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-bkt/target.bin?partNumber=2&uploadId={uid}"),
     creds,
@@ -308,8 +301,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-bkt/target.bin?uploadId={uid}"),
     creds,
@@ -329,7 +321,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   );
 
   // Assembled payload must already be readable.
-  let got = send_signed(addr, &host, "GET", "/mp-bkt/target.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/mp-bkt/target.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body.len(), 80 * 1024);
 
@@ -360,8 +352,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
 
   // 2. 100-part validation uses bounded kv.scan instead of 100 point kv.get calls.
   let init_100 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-bkt/hundred.bin?uploads",
     creds,
@@ -375,8 +366,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   for pn in 1..=100u32 {
     let body = format!("part-{pn:03}");
     let up = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/mp-bkt/hundred.bin?partNumber={pn}&uploadId={uid_100}"),
       creds,
@@ -394,8 +384,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
 
   let scans_before = kv.scan_call_cnt();
   let c100 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-bkt/hundred.bin?uploadId={uid_100}"),
     creds,
@@ -422,7 +411,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ssec-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ssec-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -453,8 +442,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
 
   // Upload 100 SSE-C parts of 64 KiB each (= 6.4 MiB > 4 MiB chunk threshold).
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ssec-bkt/big-ssec.bin?uploads",
     creds,
@@ -470,8 +458,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   for pn in 1..=part_cnt {
     let part_data = vec![(pn & 0xff) as u8; part_size];
     let up = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ssec-bkt/big-ssec.bin?partNumber={pn}&uploadId={uid}"),
       creds,
@@ -488,8 +475,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   comp_xml.push_str("</CompleteMultipartUpload>");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ssec-bkt/big-ssec.bin?uploadId={uid}"),
       creds,
@@ -505,8 +491,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   // NOT O(P) (~100) sequential scans, and zero full-blob ObjStore::get.
   obj.reset_reads();
   let r0 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ssec-bkt/big-ssec.bin",
     creds,
@@ -534,8 +519,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   let off_cross_end = 99 * part_size + 3;
   let range_hdr = format!("bytes={off_cross_start}-{off_cross_end}");
   let r_end = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ssec-bkt/big-ssec.bin",
     creds,
@@ -593,8 +577,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     .expect("put bad crc");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/ssec-bkt/big-ssec.bin",
       creds,
@@ -615,8 +598,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     .expect("put short");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/ssec-bkt/big-ssec.bin",
       creds,

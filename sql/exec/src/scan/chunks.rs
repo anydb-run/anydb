@@ -272,7 +272,7 @@ enum ChunkSource {
 
 /// Scan leaf backed by a restartable, bounded row source.
 pub struct ChunkRowsExec {
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   source: ChunkSource,
 }
 
@@ -281,7 +281,7 @@ impl ChunkRowsExec {
   #[must_use]
   pub fn new(out_ty: Vec<SqlType>, source: Box<dyn RowChunkSource>) -> Self {
     Self {
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       source: ChunkSource::Sync(source),
     }
   }
@@ -296,7 +296,7 @@ impl ChunkRowsExec {
     reset: fn(&mut S),
   ) -> Self {
     Self {
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       source: ChunkSource::Async(Box::new(AsyncCursor::new(state, pull, reset))),
     }
   }
@@ -322,7 +322,7 @@ impl ChunkRowsExec {
         None => return Ok(None),
         Some(row_li) if row_li.is_empty() => {}
         Some(row_li) => {
-          return DataChunk::from_owned_row_li(self.out_ty.clone(), row_li).map(Some);
+          return DataChunk::from_owned_row_li_shared(&self.out_ty, row_li).map(Some);
         }
       }
     }
@@ -343,7 +343,7 @@ impl ExecutorMeta for ChunkRowsExec {
   }
 
   fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
+    self.out_ty.as_slice()
   }
 }
 
@@ -387,7 +387,7 @@ impl<B: KvStore> ExecutorMeta for NestedExec<B> {
   }
 
   fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
+    self.out_ty.as_slice()
   }
 }
 
@@ -431,12 +431,12 @@ impl<B: KvStore> ExecutorMeta for ScanExec<B> {
 
   fn out_ty(&self) -> &[SqlType] {
     match self {
-      Self::Table(exec) => &exec.out_ty,
-      Self::Point(exec) => &exec.out_ty,
-      Self::IndexLookUp(exec) => &exec.out_ty,
-      Self::IndexMerge(exec) => &exec.out_ty,
-      Self::Sample(exec) => &exec.out_ty,
-      Self::Virtual(exec) => &exec.out_ty,
+      Self::Table(exec) => exec.out_ty.as_slice(),
+      Self::Point(exec) => exec.out_ty.as_slice(),
+      Self::IndexLookUp(exec) => exec.out_ty.as_slice(),
+      Self::IndexMerge(exec) => exec.out_ty.as_slice(),
+      Self::Sample(exec) => exec.out_ty.as_slice(),
+      Self::Virtual(exec) => exec.out_ty.as_slice(),
       Self::Chunk(exec) => exec.out_ty(),
       Self::Nested(exec) => exec.out_ty(),
     }

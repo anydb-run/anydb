@@ -111,28 +111,20 @@ async fn load_cur(kv: &MemKvStore, bucket_id: u64, key: &str) -> ObjectCurrentRe
   icode::decode(&raw).expect("decode ObjectCurrentRecord")
 }
 
-async fn put_and_verify_get(
-  addr: SocketAddr,
-  host: &str,
-  bucket: &str,
-  key: &str,
-  creds: (&str, &[u8]),
-  hdrs: &[(&str, &str)],
-  body: &[u8],
-) {
-  let path = format!("/{bucket}/{key}");
-  let put = send_signed(addr, host, "PUT", &path, creds, hdrs, body).await;
-  assert_eq!(put.status, 200, "PUT {path} failed: {}", put.body_str());
-  let got = send_signed(addr, host, "GET", &path, creds, &[], b"").await;
-  assert_eq!(got.status, 200, "GET {path} failed: {}", got.body_str());
-  assert_eq!(got.body, body, "round-trip payload mismatch for {path}");
-}
-
 struct BktConn<'a> {
   addr: SocketAddr,
   host: &'a str,
   bucket: &'a str,
   creds: (&'a str, &'a [u8]),
+}
+
+async fn put_and_verify_get(conn: &BktConn<'_>, key: &str, hdrs: &[(&str, &str)], body: &[u8]) {
+  let path = format!("/{}/{key}", conn.bucket);
+  let put = send_signed((conn.addr, conn.host), "PUT", &path, conn.creds, hdrs, body).await;
+  assert_eq!(put.status, 200, "PUT {path} failed: {}", put.body_str());
+  let got = send_signed((conn.addr, conn.host), "GET", &path, conn.creds, &[], b"").await;
+  assert_eq!(got.status, 200, "GET {path} failed: {}", got.body_str());
+  assert_eq!(got.body, body, "round-trip payload mismatch for {path}");
 }
 
 async fn complete_two_part_upload(
@@ -144,8 +136,7 @@ async fn complete_two_part_upload(
 ) {
   let path = format!("/{}/{key}", conn.bucket);
   let init = send_signed(
-    conn.addr,
-    conn.host,
+    (conn.addr, conn.host),
     "POST",
     &format!("{path}?uploads"),
     conn.creds,
@@ -158,8 +149,7 @@ async fn complete_two_part_upload(
 
   obj.reset_writes();
   let r1 = send_signed(
-    conn.addr,
-    conn.host,
+    (conn.addr, conn.host),
     "PUT",
     &format!("{path}?partNumber=1&uploadId={uid}"),
     conn.creds,
@@ -169,8 +159,7 @@ async fn complete_two_part_upload(
   .await;
   assert_eq!(r1.status, 200);
   let r2 = send_signed(
-    conn.addr,
-    conn.host,
+    (conn.addr, conn.host),
     "PUT",
     &format!("{path}?partNumber=2&uploadId={uid}"),
     conn.creds,
@@ -191,8 +180,7 @@ async fn complete_two_part_upload(
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{e1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{e2}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp = send_signed(
-    conn.addr,
-    conn.host,
+    (conn.addr, conn.host),
     "POST",
     &format!("{path}?uploadId={uid}"),
     conn.creds,
@@ -202,7 +190,7 @@ async fn complete_two_part_upload(
   .await;
   assert_eq!(comp.status, 200, "complete failed: {}", comp.body_str());
 
-  let got = send_signed(conn.addr, conn.host, "GET", &path, conn.creds, &[], b"").await;
+  let got = send_signed((conn.addr, conn.host), "GET", &path, conn.creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body.len(), part1.len() + part2.len());
   assert_eq!(&got.body[..part1.len()], part1);
@@ -247,7 +235,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/b-tier", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/b-tier", creds, &[], b"")
       .await
       .status,
     200
@@ -259,13 +247,19 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
     .expect("bkt")
     .resource_id;
 
+  let conn = BktConn {
+    addr,
+    host: &host,
+    bucket: "b-tier",
+    creds,
+  };
   let inline_max = INLINE_MAX_BYTE as usize;
   let pack_max = PACK_MAX_BYTE as usize;
 
   // 1. Exact 16384 B (Inline, 0 ObjStore writes) vs 16385 B (Pack tier label, 1 ObjStore write, packed=false).
   obj.reset_writes();
   let p_16k = vec![0x1au8; inline_max];
-  put_and_verify_get(addr, &host, "b-tier", "exact-16k.bin", creds, &[], &p_16k).await;
+  put_and_verify_get(&conn, "exact-16k.bin", &[], &p_16k).await;
   assert_eq!(obj.writes(), 0);
   let c_16k = load_cur(&kv, bid, "exact-16k.bin").await;
   assert_eq!(c_16k.placement, Placement::Inline);
@@ -274,16 +268,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
 
   obj.reset_writes();
   let p_16k_plus1 = vec![0x1bu8; inline_max + 1];
-  put_and_verify_get(
-    addr,
-    &host,
-    "b-tier",
-    "over-16k.bin",
-    creds,
-    &[],
-    &p_16k_plus1,
-  )
-  .await;
+  put_and_verify_get(&conn, "over-16k.bin", &[], &p_16k_plus1).await;
   assert_eq!(obj.writes(), 1);
   let c_16k_plus1 = load_cur(&kv, bid, "over-16k.bin").await;
   assert_eq!(c_16k_plus1.placement, Placement::Pack);
@@ -296,7 +281,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
   // 2. Exact 1048576 B (Pack) vs 1048577 B (Strip), both keeping packed == false.
   obj.reset_writes();
   let p_1m = vec![0x2au8; pack_max];
-  put_and_verify_get(addr, &host, "b-tier", "exact-1m.bin", creds, &[], &p_1m).await;
+  put_and_verify_get(&conn, "exact-1m.bin", &[], &p_1m).await;
   assert_eq!(obj.writes(), 1);
   let c_1m = load_cur(&kv, bid, "exact-1m.bin").await;
   assert_eq!(c_1m.placement, Placement::Pack);
@@ -306,16 +291,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
 
   obj.reset_writes();
   let p_1m_plus1 = vec![0x2bu8; pack_max + 1];
-  put_and_verify_get(
-    addr,
-    &host,
-    "b-tier",
-    "over-1m.bin",
-    creds,
-    &[],
-    &p_1m_plus1,
-  )
-  .await;
+  put_and_verify_get(&conn, "over-1m.bin", &[], &p_1m_plus1).await;
   assert_eq!(obj.writes(), 1);
   let c_1m_plus1 = load_cur(&kv, bid, "over-1m.bin").await;
   assert_eq!(c_1m_plus1.placement, Placement::Strip);
@@ -328,16 +304,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
   let sse_s3_hdrs = [("x-amz-server-side-encryption", "AES256")];
   obj.reset_writes();
   let p_sse_fit = vec![0x3au8; sse_fit_len];
-  put_and_verify_get(
-    addr,
-    &host,
-    "b-tier",
-    "sse-inline.bin",
-    creds,
-    &sse_s3_hdrs,
-    &p_sse_fit,
-  )
-  .await;
+  put_and_verify_get(&conn, "sse-inline.bin", &sse_s3_hdrs, &p_sse_fit).await;
   assert_eq!(obj.writes(), 0);
   let c_sse_fit = load_cur(&kv, bid, "sse-inline.bin").await;
   assert_eq!(c_sse_fit.placement, Placement::Inline);
@@ -346,16 +313,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
 
   obj.reset_writes();
   let p_sse_spill = vec![0x3bu8; sse_fit_len + 1];
-  put_and_verify_get(
-    addr,
-    &host,
-    "b-tier",
-    "sse-s3-spill.bin",
-    creds,
-    &sse_s3_hdrs,
-    &p_sse_spill,
-  )
-  .await;
+  put_and_verify_get(&conn, "sse-s3-spill.bin", &sse_s3_hdrs, &p_sse_spill).await;
   assert_eq!(obj.writes(), 1);
   let c_sse_spill = load_cur(&kv, bid, "sse-s3-spill.bin").await;
   assert_eq!(c_sse_spill.placement, Placement::Pack);
@@ -368,16 +326,7 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
     ("x-amz-server-side-encryption-aws-kms-key-id", kms_key),
   ];
   obj.reset_writes();
-  put_and_verify_get(
-    addr,
-    &host,
-    "b-tier",
-    "sse-kms-16k.bin",
-    creds,
-    &sse_kms_hdrs,
-    &p_16k,
-  )
-  .await;
+  put_and_verify_get(&conn, "sse-kms-16k.bin", &sse_kms_hdrs, &p_16k).await;
   assert_eq!(obj.writes(), 1);
   let c_kms_16k = load_cur(&kv, bid, "sse-kms-16k.bin").await;
   assert_eq!(c_kms_16k.placement, Placement::Pack);
@@ -389,12 +338,6 @@ async fn os2_02_exact_placement_boundaries_sse_and_multipart_inline() {
   let half = inline_max / 2;
   let mp_p1 = vec![0x4au8; half];
   let mp_p2_fit = vec![0x4bu8; half];
-  let conn = BktConn {
-    addr,
-    host: &host,
-    bucket: "b-tier",
-    creds,
-  };
   complete_two_part_upload(&conn, "mp-inline.bin", &mp_p1, &mp_p2_fit, &obj).await;
   assert_eq!(obj.writes(), 0);
   let c_mp_inline = load_cur(&kv, bid, "mp-inline.bin").await;

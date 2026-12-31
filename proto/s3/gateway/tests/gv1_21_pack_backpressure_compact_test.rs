@@ -379,7 +379,7 @@ async fn gv1_21_concurrent_read_lease_and_background_compaction_schedule()
   let srv = spawn_local(async move { bound.serve().await });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pack-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pack-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -396,8 +396,7 @@ async fn gv1_21_concurrent_read_lease_and_background_compaction_schedule()
     let (ak_c, sk_c, host_c) = (ak.clone(), sk.clone(), host.clone());
     put_tasks.push(spawn_local(async move {
       send_signed(
-        addr,
-        &host_c,
+        (addr, &host_c),
         "PUT",
         &format!("/pack-bkt/{k}"),
         (&ak_c, &sk_c),
@@ -428,8 +427,7 @@ async fn gv1_21_concurrent_read_lease_and_background_compaction_schedule()
   let (ak_g, sk_g, host_g) = (ak.clone(), sk.clone(), host.clone());
   let get_task = spawn_local(async move {
     send_signed(
-      addr,
-      &host_g,
+      (addr, &host_g),
       "GET",
       "/pack-bkt/a.bin",
       (&ak_g, &sk_g),
@@ -441,13 +439,13 @@ async fn gv1_21_concurrent_read_lease_and_background_compaction_schedule()
   get_entered.wait().await;
 
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/pack-bkt/b.bin", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/pack-bkt/b.bin", creds, &[], b"")
       .await
       .status,
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/pack-bkt/c.bin", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/pack-bkt/c.bin", creds, &[], b"")
       .await
       .status,
     204

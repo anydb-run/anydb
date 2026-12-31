@@ -106,14 +106,9 @@ pub(super) fn build_peer_client(
   conns: Vec<(SocketAddr, CompactConn)>,
   rpc_timeout: Duration,
 ) -> ObjResult<CompactPeerClient> {
-  #[cfg(feature = "quic-mtls")]
-  {
-    PeerObjClient::remote_conn_multipath(rpc, conns, rpc_timeout)
-  }
-  #[cfg(not(feature = "quic-mtls"))]
-  {
-    PeerObjClient::remote_multipath(rpc, conns, rpc_timeout)
-  }
+  // Target `POOL_DRIVE_ID` so multi-drive/EC `anydbd` servers route to `PoolCluster`
+  // rather than raw physical drive 0 (single-drive test servers also resolve it to drive 0).
+  PeerObjClient::remote_conn_pool_multipath(rpc, conns, rpc_timeout)
 }
 
 fn client_route_tag(node_id: &str, ep_idx: usize) -> u8 {

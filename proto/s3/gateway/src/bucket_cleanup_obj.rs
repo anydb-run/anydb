@@ -43,6 +43,14 @@ pub(crate) struct RetiredLockCheck {
   stage: RetiredLockStage,
 }
 
+struct LockScanSpec<'a, SFn> {
+  end: Vec<u8>,
+  should_stop: &'a SFn,
+  rem_pages: &'a Cell<Option<usize>>,
+  is_version_meta: bool,
+  now: u64,
+}
+
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -53,12 +61,15 @@ impl<
   async fn scan_lock_range<SFn: Fn() -> bool>(
     &self,
     mut start: Vec<u8>,
-    end: Vec<u8>,
-    should_stop: &SFn,
-    rem_pages: &Cell<Option<usize>>,
-    is_version_meta: bool,
-    now: u64,
+    spec: LockScanSpec<'_, SFn>,
   ) -> S3Result<Option<Vec<u8>>> {
+    let LockScanSpec {
+      end,
+      should_stop,
+      rem_pages,
+      is_version_meta,
+      now,
+    } = spec;
     let kv = self.plane.store();
     while start < end {
       if should_stop() || !has_page_budget(rem_pages) {
@@ -122,7 +133,16 @@ impl<
       RetiredLockStage::Verified => return Ok(true),
       RetiredLockStage::ExtraMeta(start) => {
         if let Some(next) = self
-          .scan_lock_range(start, ex_end, should_stop, rem_pages, false, now)
+          .scan_lock_range(
+            start,
+            LockScanSpec {
+              end: ex_end,
+              should_stop,
+              rem_pages,
+              is_version_meta: false,
+              now,
+            },
+          )
           .await?
         {
           *self.retired_lock_state.borrow_mut() = Some(RetiredLockCheck {
@@ -136,7 +156,16 @@ impl<
       RetiredLockStage::VersionMeta(start) => start,
     };
     if let Some(next) = self
-      .scan_lock_range(vm_start, vm_end, should_stop, rem_pages, true, now)
+      .scan_lock_range(
+        vm_start,
+        LockScanSpec {
+          end: vm_end,
+          should_stop,
+          rem_pages,
+          is_version_meta: true,
+          now,
+        },
+      )
       .await?
     {
       *self.retired_lock_state.borrow_mut() = Some(RetiredLockCheck {

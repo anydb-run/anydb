@@ -29,17 +29,18 @@ struct CommitLock {
 }
 
 #[derive(Clone)]
-struct CommitFaultKvStore {
+pub(super) struct CommitFaultKvStore {
   inner: MemKvStore,
   epoch_li: Rc<[Epoch]>,
   full_probe: Rc<Cell<usize>>,
   fence_cnt: Rc<Cell<usize>>,
   next_commit_err: Rc<RefCell<Option<KvErr>>>,
+  next_rollback_err: Rc<RefCell<Option<KvErr>>>,
   lock: Option<Rc<CommitLock>>,
 }
 
 impl CommitFaultKvStore {
-  fn new(epoch: u64) -> Self {
+  pub(super) fn new(epoch: u64) -> Self {
     let inner = MemKvStore::new();
     inner.set_epoch(epoch);
     Self {
@@ -48,6 +49,7 @@ impl CommitFaultKvStore {
       full_probe: Rc::default(),
       fence_cnt: Rc::default(),
       next_commit_err: Rc::new(RefCell::new(None)),
+      next_rollback_err: Rc::new(RefCell::new(None)),
       lock: None,
     }
   }
@@ -55,11 +57,16 @@ impl CommitFaultKvStore {
   fn inject_next_commit_err(&self, err: KvErr) {
     *self.next_commit_err.borrow_mut() = Some(err);
   }
+
+  pub(super) fn inject_next_rollback_err(&self, err: KvErr) {
+    *self.next_rollback_err.borrow_mut() = Some(err);
+  }
 }
 
-struct CommitFaultKvTxn<T> {
+pub(super) struct CommitFaultKvTxn<T> {
   inner: T,
   next_commit_err: Rc<RefCell<Option<KvErr>>>,
+  next_rollback_err: Rc<RefCell<Option<KvErr>>>,
   lock: Option<Rc<CommitLock>>,
   writes_locked_row: bool,
 }
@@ -152,7 +159,12 @@ impl<T: KvTxn> KvTxn for CommitFaultKvTxn<T> {
   }
 
   async fn rollback(self) -> KvResult<()> {
-    self.inner.rollback().await
+    let injected = self.next_rollback_err.borrow_mut().take();
+    self.inner.rollback().await?;
+    if let Some(err) = injected {
+      return Err(err);
+    }
+    Ok(())
   }
 }
 
@@ -246,6 +258,7 @@ impl KvStore for CommitFaultKvStore {
     Ok(CommitFaultKvTxn {
       inner: self.inner.begin(deadline).await?,
       next_commit_err: Rc::clone(&self.next_commit_err),
+      next_rollback_err: Rc::clone(&self.next_rollback_err),
       lock: self.lock.clone(),
       writes_locked_row: false,
     })

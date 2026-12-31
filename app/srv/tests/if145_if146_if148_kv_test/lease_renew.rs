@@ -286,9 +286,9 @@ fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
     );
 
     drop(sd1_tx);
+    hd1.join().unwrap().unwrap();
     drop(sw2_tx);
     drop(sw3_tx);
-    hd1.join().unwrap().unwrap();
     hw2.join().unwrap().unwrap();
     hw3.join().unwrap().unwrap();
     for d in [dw1, dw2, dw3, dd1] {
@@ -765,9 +765,9 @@ fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
       }));
 
     drop(sd1_tx);
+    hd1.join().unwrap().unwrap();
     drop(sw2_tx);
     drop(sw3_tx);
-    hd1.join().unwrap().unwrap();
     hw2.join().unwrap().unwrap();
     hw3.join().unwrap().unwrap();
     for d in [dw1, dw2, dw3, dd1] {

@@ -200,11 +200,11 @@ fn reclaim_idle_after_burst_and_staged_cancel() {
     0,
     "a cancelled staged job must never run"
   );
-  let order = Arc::clone(&order);
+  let order_c = Arc::clone(&order);
   let tail_arg = hold_cnt + 1;
   survivor_li.push(pool.submit(
     FsOp::task(move || {
-      order.lock().expect("lock the order log").push(tail_arg);
+      order_c.lock().expect("lock the order log").push(tail_arg);
       scale_cb(tail_arg)
     }),
     tail_arg,

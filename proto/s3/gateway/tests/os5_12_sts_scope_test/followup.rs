@@ -33,8 +33,7 @@ async fn provision_scoped(
 
 /// Sends a header-signed scoped request carrying additional signed headers.
 async fn send_scoped_extra(
-  addr: SocketAddr,
-  host: &str,
+  (addr, host): (SocketAddr, &str),
   method: &str,
   target: &str,
   cred: &S3ScopedCred,
@@ -91,8 +90,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
     let owner_creds = (owner_ak.as_str(), owner_sk.as_slice());
     for bucket in [SCOPED_BUCKET, VICTIM_BUCKET] {
       let mk = send_signed(
-        addr,
-        &local_host,
+        (addr, &local_host),
         "PUT",
         &format!("/{bucket}"),
         owner_creds,
@@ -107,8 +105,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
     // 1. Virtual-hosted scoped PUT to `<bucket>.<base_domain>`.
     let vhost_host = format!("{SCOPED_BUCKET}.{VHOST_BASE}");
     let vhost = send_scoped(
-      addr,
-      &vhost_host,
+      (addr, &vhost_host),
       "PUT",
       &format!("/{SCOPED_PREFIX}vhost.bin"),
       &cred,
@@ -120,8 +117,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
 
     // 2. Path-style scoped PUT with the bare service endpoint as Host.
     let path_style = send_scoped(
-      addr,
-      VHOST_BASE,
+      (addr, VHOST_BASE),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}path.bin"),
       &cred,
@@ -141,8 +137,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
       ("uploads/path.bin", b"scoped-path-body".as_slice()),
     ] {
       let got = send_signed(
-        addr,
-        &local_host,
+        (addr, &local_host),
         "GET",
         &format!("/{SCOPED_BUCKET}/{key}"),
         owner_creds,
@@ -158,8 +153,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
     // request must fall back to path-style routing and be rejected before touching a bucket.
     let impostor_host = format!("{SCOPED_BUCKET}.localhost");
     let prefixed_bypass = send_scoped(
-      addr,
-      &impostor_host,
+      (addr, &impostor_host),
       "PUT",
       &format!("/{VICTIM_BUCKET}/{SCOPED_PREFIX}evil.bin"),
       &cred,
@@ -176,8 +170,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
 
     let open_cred = provision_scoped(&plane, &owner_session, "", CAP_S3_WRITE, 2048).await;
     let open_bypass = send_scoped(
-      addr,
-      &impostor_host,
+      (addr, &impostor_host),
       "PUT",
       &format!("/{VICTIM_BUCKET}/evil.bin"),
       &open_cred,
@@ -197,8 +190,7 @@ fn scoped_vhost_and_path_style_hosts_enforce_bucket_scope() {
 
     for key in [format!("{SCOPED_PREFIX}evil.bin"), String::from("evil.bin")] {
       let probe = send_signed(
-        addr,
-        &local_host,
+        (addr, &local_host),
         "GET",
         &format!("/{VICTIM_BUCKET}/{key}"),
         owner_creds,
@@ -226,8 +218,7 @@ fn scoped_complete_multipart_enforces_total_max_object_bytes() {
     let env = setup_scoped_env().await;
     let cred = env.provision(CAP_S3_WRITE, 2048, 60).await;
     let init = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}sum.bin?uploads"),
       &cred,
@@ -246,8 +237,7 @@ fn scoped_complete_multipart_enforces_total_max_object_bytes() {
     for part_number in 1..=2u8 {
       let payload = vec![b'a' + part_number; 1500];
       let part = send_scoped(
-        env.addr,
-        &env.host,
+        (env.addr, &env.host),
         "PUT",
         &format!(
           "/{SCOPED_BUCKET}/{SCOPED_PREFIX}sum.bin?partNumber={part_number}&uploadId={upload_id}"
@@ -274,8 +264,7 @@ fn scoped_complete_multipart_enforces_total_max_object_bytes() {
       etags[0], etags[1]
     );
     let over_limit = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}sum.bin?uploadId={upload_id}"),
       &cred,
@@ -296,8 +285,7 @@ fn scoped_complete_multipart_enforces_total_max_object_bytes() {
       etags[0]
     );
     let complete = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}sum.bin?uploadId={upload_id}"),
       &cred,
@@ -322,8 +310,7 @@ fn scoped_copy_object_enforces_source_max_object_bytes() {
     let cred = env.provision(CAP_S3_WRITE | CAP_S3_READ, 1024, 60).await;
     for (key, len) in [("uploads/big.bin", 1500_usize), ("uploads/small.bin", 128)] {
       let put = send_signed(
-        env.addr,
-        &env.host,
+        (env.addr, &env.host),
         "PUT",
         &format!("/{SCOPED_BUCKET}/{key}"),
         (env.owner_ak.as_str(), env.owner_sk.as_slice()),
@@ -336,8 +323,7 @@ fn scoped_copy_object_enforces_source_max_object_bytes() {
 
     let big_src = format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}big.bin");
     let copy_big = send_scoped_extra(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}copy-big.bin"),
       &cred,
@@ -354,8 +340,7 @@ fn scoped_copy_object_enforces_source_max_object_bytes() {
 
     let small_src = format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}small.bin");
     let copy_small = send_scoped_extra(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}copy-small.bin"),
       &cred,
@@ -393,8 +378,7 @@ fn scoped_upload_part_copy_enforces_source_max_object_bytes() {
       ("uploads/src-small.bin", 128),
     ] {
       let put = send_signed(
-        env.addr,
-        &env.host,
+        (env.addr, &env.host),
         "PUT",
         &format!("/{SCOPED_BUCKET}/{key}"),
         (env.owner_ak.as_str(), env.owner_sk.as_slice()),
@@ -405,8 +389,7 @@ fn scoped_upload_part_copy_enforces_source_max_object_bytes() {
       assert_eq!(put.status, 200, "owner put {key}: {}", put.body_str());
     }
     let init = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}partcopy.bin?uploads"),
       &cred,
@@ -422,8 +405,7 @@ fn scoped_upload_part_copy_enforces_source_max_object_bytes() {
 
     let big_src = format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}src-big.bin");
     let copy_big = send_scoped_extra(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!(
         "/{SCOPED_BUCKET}/{SCOPED_PREFIX}partcopy.bin?partNumber=1&uploadId={upload_id}"
@@ -442,8 +424,7 @@ fn scoped_upload_part_copy_enforces_source_max_object_bytes() {
 
     let small_src = format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}src-small.bin");
     let copy_small = send_scoped_extra(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "PUT",
       &format!(
         "/{SCOPED_BUCKET}/{SCOPED_PREFIX}partcopy.bin?partNumber=1&uploadId={upload_id}"
@@ -468,8 +449,7 @@ fn scoped_upload_part_copy_enforces_source_max_object_bytes() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
     let complete = send_scoped(
-      env.addr,
-      &env.host,
+      (env.addr, &env.host),
       "POST",
       &format!("/{SCOPED_BUCKET}/{SCOPED_PREFIX}partcopy.bin?uploadId={upload_id}"),
       &cred,

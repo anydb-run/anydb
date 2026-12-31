@@ -189,7 +189,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
 
   let (addr, host, stop, srv) = start_gateway_with_sse(kv, obj.clone(), sse_test_provider()).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/sse-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/sse-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -197,8 +197,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
   let enc_aes_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/sse-bkt?encryption",
       creds,
@@ -264,7 +263,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
     );
 
     let get_path = format!("/sse-bkt/{key}");
-    let full = send_signed(addr, &host, "GET", &get_path, creds, &[], b"").await;
+    let full = send_signed((addr, &host), "GET", &get_path, creds, &[], b"").await;
     assert_eq!(full.status, 200);
     assert_eq!(full.body.len(), size);
     assert_eq!(
@@ -275,8 +274,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
 
     let range_hdr = format!("bytes={r_start}-{r_end}");
     let partial = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &get_path,
       creds,
@@ -291,8 +289,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
   // Verify the second CHKMP001 part boundary inside the 10 MiB object (8 MiB boundary).
   let part2_range = format!("bytes={}-{}", 8 * 1024 * 1024 - 96, 8 * 1024 * 1024 + 95);
   let p2_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/sse-bkt/aes-10m.bin",
     creds,
@@ -351,7 +348,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
     kms_put.header("x-amz-server-side-encryption"),
     Some("aws:kms")
   );
-  let kms_get = send_signed(addr, &host, "GET", "/sse-bkt/kms-5m.bin", creds, &[], b"").await;
+  let kms_get = send_signed((addr, &host), "GET", "/sse-bkt/kms-5m.bin", creds, &[], b"").await;
   assert_eq!(kms_get.status, 200);
   assert_eq!(sha256(&kms_get.body), kms_sha);
 
@@ -359,8 +356,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
   let ssec_key_b64 = base64_encode(&[0x5A_u8; 32]);
   let ssec_md5_b64 = base64_encode(&md5(&[0x5A_u8; 32]));
   let copy_res = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/sse-bkt/copy-ssec.bin",
     creds,
@@ -378,8 +374,7 @@ async fn ur2_11_post_policy_aes256_and_kms_over_16kib_roundtrip_and_range() {
   .await;
   assert_eq!(copy_res.status, 200, "copy: {}", copy_res.body_str());
   let ssec_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/sse-bkt/copy-ssec.bin",
     creds,
@@ -413,7 +408,7 @@ async fn ur2_11_post_policy_sse_abort_cleanup_and_fail_closed() {
 
   let (addr, host, stop, srv) = start_gateway_with_sse(kv, obj.clone(), sse_test_provider()).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/abort-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/abort-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -421,8 +416,7 @@ async fn ur2_11_post_policy_sse_abort_cleanup_and_fail_closed() {
   let enc_aes_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/abort-bkt?encryption",
       creds,
@@ -473,7 +467,7 @@ async fn ur2_11_post_policy_sse_abort_cleanup_and_fail_closed() {
   let creds2 = (ak2.as_str(), sk2.as_slice());
   let (addr2, host2, stop2, srv2) = start_gateway(kv2, None).await;
   assert_eq!(
-    send_signed(addr2, &host2, "PUT", "/fc-post", creds2, &[], b"")
+    send_signed((addr2, &host2), "PUT", "/fc-post", creds2, &[], b"")
       .await
       .status,
     200

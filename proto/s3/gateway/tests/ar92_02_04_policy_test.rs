@@ -41,7 +41,7 @@ async fn ar92_02_and_ar111_03_reject_invalid_principals_and_empty_exclusions() {
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pab-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pab-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -49,8 +49,7 @@ async fn ar92_02_and_ar111_03_reject_invalid_principals_and_empty_exclusions() {
   let pab_block = b"<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pab-bkt?publicAccessBlock",
       creds,
@@ -146,7 +145,7 @@ async fn ar92_02_and_ar111_03_reject_invalid_principals_and_empty_exclusions() {
   ];
 
   for (name, body) in bad_policies {
-    let resp = send_signed(addr, &host, "PUT", "/pab-bkt?policy", creds, &[], body).await;
+    let resp = send_signed((addr, &host), "PUT", "/pab-bkt?policy", creds, &[], body).await;
     assert_s3_err(&resp, 400, "MalformedPolicy", name);
   }
 
@@ -187,15 +186,22 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/iso-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/iso-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/iso-bkt/obj.txt", creds, &[], b"data")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/iso-bkt/obj.txt",
+      creds,
+      &[],
+      b"data"
+    )
+    .await
+    .status,
     200
   );
 
@@ -205,8 +211,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -218,15 +223,21 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/iso-bkt/obj.txt",
+      same_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       other_creds,
@@ -239,8 +250,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       named_creds,
@@ -258,8 +268,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -271,9 +280,16 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/iso-bkt/obj.txt",
+      same_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     403
   );
 
@@ -283,8 +299,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -297,8 +312,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       other_creds,
@@ -310,9 +324,16 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/iso-bkt/obj.txt",
+      same_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     403
   );
 
@@ -322,8 +343,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -336,8 +356,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       other_creds,
@@ -356,8 +375,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -370,8 +388,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       other_creds,
@@ -388,8 +405,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/iso-bkt?policy",
       creds,
@@ -402,8 +418,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/iso-bkt/obj.txt",
       other_creds,
@@ -415,9 +430,16 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "GET",
+      "/iso-bkt/obj.txt",
+      same_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     403
   );
 
@@ -428,21 +450,21 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotPrincipal":{"AWS":"arn:aws:iam::999999:user/none"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::iso-bkt/*"}]}"#.as_slice(),
   ] {
     assert_eq!(
-      send_signed(addr, &host, "DELETE", "/iso-bkt?publicAccessBlock", creds, &[], b"")
+      send_signed((addr, &host), "DELETE", "/iso-bkt?publicAccessBlock", creds, &[], b"")
         .await
         .status,
       204
     );
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/iso-bkt?policy", creds, &[], pub_pol)
+      send_signed((addr, &host), "PUT", "/iso-bkt?policy", creds, &[], pub_pol)
         .await
         .status,
       204
     );
-    let st_open = send_signed(addr, &host, "GET", "/iso-bkt?policyStatus", creds, &[], b"").await;
+    let st_open = send_signed((addr, &host), "GET", "/iso-bkt?policyStatus", creds, &[], b"").await;
     assert!(st_open.body_str().contains("<IsPublic>true</IsPublic>"));
     assert_eq!(
-      send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", other_creds, &[], b"")
+      send_signed((addr, &host), "GET", "/iso-bkt/obj.txt", other_creds, &[], b"")
         .await
         .status,
       200
@@ -450,8 +472,7 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
 
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/iso-bkt?publicAccessBlock",
         creds,
@@ -463,10 +484,10 @@ async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_
       200
     );
     let st_blocked =
-      send_signed(addr, &host, "GET", "/iso-bkt?policyStatus", creds, &[], b"").await;
+      send_signed((addr, &host), "GET", "/iso-bkt?policyStatus", creds, &[], b"").await;
     assert!(st_blocked.body_str().contains("<IsPublic>false</IsPublic>"));
     assert_eq!(
-      send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", other_creds, &[], b"")
+      send_signed((addr, &host), "GET", "/iso-bkt/obj.txt", other_creds, &[], b"")
         .await
         .status,
       403
@@ -489,15 +510,14 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cond-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cond-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cond-bkt/secret/%F0%9F%94%92.txt",
       creds,
@@ -510,8 +530,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cond-bkt/public/open.txt",
       creds,
@@ -530,7 +549,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/*","Condition":{"StringEquals":{"aws:PrincipalArn":"arn:aws:iam::1:root"}}}]}"#.as_slice(),
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/env":"prod"}}}]}"#.as_slice(),
   ] {
-    let r = send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], bad_key_pol).await;
+    let r = send_signed((addr, &host), "PUT", "/cond-bkt?policy", creds, &[], bad_key_pol).await;
     assert_s3_err(&r, 400, "MalformedPolicy", "unsupported condition key");
   }
 
@@ -548,8 +567,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cond-bkt?policy",
       creds,
@@ -561,8 +579,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     204
   );
   let denied_obj = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cond-bkt/public/open.txt",
     reader_creds,
@@ -573,8 +590,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   assert_s3_err(&denied_obj, 403, "AccessDenied", "mixed-case condition");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cond-bkt/public/open.txt",
       creds,
@@ -587,8 +603,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cond-bkt?list-type=2&prefix=secret%2F",
       reader_creds,
@@ -601,8 +616,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cond-bkt?list-type=2&prefix=public%2F",
       reader_creds,
@@ -618,8 +632,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   let surrogate_deny = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/\uD83D\uDD12.txt"}]}"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cond-bkt?policy",
       creds,
@@ -631,8 +644,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     204
   );
   let locked_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cond-bkt/secret/%F0%9F%94%92.txt",
     creds,
@@ -648,22 +660,21 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/\uD800\uD800.txt"}]}"#.as_slice(),
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/\uDC00.txt"}]}"#.as_slice(),
   ] {
-    let r = send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], bad_surrogate).await;
+    let r = send_signed((addr, &host), "PUT", "/cond-bkt?policy", creds, &[], bad_surrogate).await;
     assert_s3_err(&r, 400, "MalformedPolicy", "lone/invalid surrogate");
   }
 
   // 4. Single-char '?' wildcard matches 1 Unicode char (not 4 UTF-8 bytes).
   let q_one = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/?.txt"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], q_one)
+    send_signed((addr, &host), "PUT", "/cond-bkt?policy", creds, &[], q_one)
       .await
       .status,
     204
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cond-bkt/secret/%F0%9F%94%92.txt",
       creds,
@@ -676,15 +687,14 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
   );
   let q_four = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/????.txt"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], q_four)
+    send_signed((addr, &host), "PUT", "/cond-bkt?policy", creds, &[], q_four)
       .await
       .status,
     204
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cond-bkt/secret/%F0%9F%94%92.txt",
       creds,

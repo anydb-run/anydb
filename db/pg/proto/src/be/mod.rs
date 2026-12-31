@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use anydb_base::{Oid, OidMap};
 use anydb_spi_type::SqlType;
 use decode::{decode_data_row, decode_parameter_description, decode_row_description};
+pub use encode::encode_flat_data_row;
 use itoa::Buffer;
 use phf::{Map, phf_map};
 use smallvec::SmallVec;

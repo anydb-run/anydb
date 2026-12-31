@@ -411,16 +411,33 @@ impl CacheInner {
   /// Looks `(host, qtype)` up and shares the stored answer.
   #[inline]
   fn get_rc_str<C: Clock>(&mut self, host: &str, qtype: AddrQType, clock: &C) -> Option<Answer> {
+    self.get_rc_str_ttl(host, qtype, clock).map(|(ans, _)| ans)
+  }
+
+  /// Looks `(host, qtype)` up and returns both the shared answer and remaining TTL in seconds.
+  #[inline]
+  fn get_rc_str_ttl<C: Clock>(
+    &mut self,
+    host: &str,
+    qtype: AddrQType,
+    clock: &C,
+  ) -> Option<(Answer, u32)> {
     let idx = self.key_map.get(host)?[qtype_idx(qtype)];
     if idx == NIL {
       return None;
     }
     // The key lookup comes first, so a miss never reads the clock at all.
-    if self.lru.is_expired(idx, clock.now_ns()) {
+    let now_ns = clock.now_ns();
+    if self.lru.is_expired(idx, now_ns) {
       self.remove_slot(idx);
       return None;
     }
-    self.lru.touch_get(idx).cloned()
+    let expire_ns = self.lru.node(idx)?.expire_ns;
+    let rem_sec = u32::try_from(expire_ns.saturating_sub(now_ns) / NS_PER_SEC)
+      .unwrap_or(MAX_CACHE_TTL_SEC)
+      .min(MAX_CACHE_TTL_SEC);
+    let ans = self.lru.touch_get(idx).cloned()?;
+    Some((ans, rem_sec))
   }
 
   /// Inserts or refreshes `key` and evicts the least recently used entries.
@@ -556,6 +573,14 @@ impl<C: Clock + 'static> DnsCache<C> {
       .inner
       .borrow_mut()
       .get_rc_str(host, qtype, &*self.clock)
+  }
+
+  /// Reads a normalized host name together with its remaining TTL in seconds.
+  pub(crate) fn get_with_rem_ttl_sec(&self, host: &str, qtype: AddrQType) -> Option<(Answer, u32)> {
+    self
+      .inner
+      .borrow_mut()
+      .get_rc_str_ttl(host, qtype, &*self.clock)
   }
 
   /// Reads `key`, refreshing its LRU position.

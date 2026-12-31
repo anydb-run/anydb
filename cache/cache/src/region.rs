@@ -3,6 +3,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  mem::take,
   num::NonZeroU64,
 };
 use std::{io::Error as StdIoError, rc::Rc};
@@ -16,7 +17,8 @@ use hio_trait::FsExtDriver;
 use crate::{
   CacheBytes,
   format::{
-    BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, MAX_KEY_LEN, verify_entry_frame,
+    BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryHdr, EntryVerify, MAX_KEY_LEN,
+    verify_entry_frame,
   },
   key::BLOCK_KEY_LEN,
 };
@@ -31,10 +33,36 @@ pub use cfg::{DatasetIdentity, DiskCacheErr, DiskCacheResult, RecoverMode, Regio
 use index::{CacheState, KeyHash, MAX_REGION_CNT};
 
 const MIN_REGION_CNT: usize = 2;
+pub(super) const REGION_SCRATCH_HIGH_WATER_CAP: usize = 128;
 const DEFAULT_SCHED_COST: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_INFLIGHT_COST) {
   Some(val) => val,
   None => NonZeroU64::MIN,
 };
+
+#[inline]
+pub(super) fn trim_vec_cap<T>(buf: &mut Vec<T>, high_water: usize) {
+  if buf.capacity() > high_water {
+    buf.shrink_to(high_water);
+  }
+}
+
+#[derive(Default)]
+struct RegionBatchScratch {
+  collected: Vec<(usize, CacheBytes)>,
+  guard_li: Vec<write::DirectGuardSlot>,
+  hdr_li: Vec<EntryHdr>,
+}
+
+impl RegionBatchScratch {
+  fn reset_and_trim(&mut self) {
+    self.collected.clear();
+    self.guard_li.clear();
+    self.hdr_li.clear();
+    trim_vec_cap(&mut self.collected, REGION_SCRATCH_HIGH_WATER_CAP);
+    trim_vec_cap(&mut self.guard_li, REGION_SCRATCH_HIGH_WATER_CAP);
+    trim_vec_cap(&mut self.hdr_li, REGION_SCRATCH_HIGH_WATER_CAP);
+  }
+}
 
 /// Single-threaded append-only region cache with resident handles, single-read
 /// indexed lookups, O(1) epoch-based reclamation, and `IoSched` prioritization.
@@ -51,6 +79,7 @@ pub struct RegionCache<D: FsExtDriver> {
   direct_write_cnt: Rc<Cell<u64>>,
   corrupt_cnt: Rc<Cell<u64>>,
   state: Rc<RefCell<CacheState<D>>>,
+  batch_scratch: Rc<RefCell<Option<RegionBatchScratch>>>,
 }
 
 impl<D: FsExtDriver> Clone for RegionCache<D> {
@@ -69,6 +98,7 @@ impl<D: FsExtDriver> Clone for RegionCache<D> {
       direct_write_cnt: Rc::clone(&self.direct_write_cnt),
       corrupt_cnt: Rc::clone(&self.corrupt_cnt),
       state: Rc::clone(&self.state),
+      batch_scratch: Rc::clone(&self.batch_scratch),
     }
   }
 }
@@ -142,6 +172,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       direct_write_cnt: Rc::new(Cell::new(0)),
       corrupt_cnt: Rc::new(Cell::new(0)),
       state: Rc::new(RefCell::new(state)),
+      batch_scratch: Rc::new(RefCell::new(None)),
     })
   }
 
@@ -407,14 +438,38 @@ impl<D: FsExtDriver> RegionCache<D> {
   pub(crate) async fn put_batch_if_live(
     &self,
     keys: &[[u8; BLOCK_KEY_LEN]],
+    out: &mut Vec<DiskCacheResult<bool>>,
     mut get_live_val: impl FnMut(usize, &[u8]) -> Option<CacheBytes>,
-  ) -> DiskCacheResult<Vec<DiskCacheResult<bool>>> {
+  ) -> DiskCacheResult<()> {
+    struct RegionScratchGuard<'a> {
+      slot: &'a RefCell<Option<RegionBatchScratch>>,
+      scratch: RegionBatchScratch,
+    }
+
+    impl Drop for RegionScratchGuard<'_> {
+      fn drop(&mut self) {
+        self.scratch.reset_and_trim();
+        if let Ok(mut slot) = self.slot.try_borrow_mut()
+          && slot.is_none()
+        {
+          *slot = Some(take(&mut self.scratch));
+        }
+      }
+    }
+
+    out.clear();
     let _guard = self.write_queue.lock().await;
     if keys.is_empty() {
       self.drain_pending_tombstones_locked().await?;
-      return Ok(Vec::new());
+      return Ok(());
     }
-    let mut out = Vec::with_capacity(keys.len());
+    out.reserve(keys.len());
+    let mut scratch_guard = RegionScratchGuard {
+      slot: &self.batch_scratch,
+      scratch: self.batch_scratch.borrow_mut().take().unwrap_or_default(),
+    };
+    scratch_guard.scratch.reset_and_trim();
+
     let mut idx = 0_usize;
     while idx < keys.len() {
       self.drain_pending_tombstones_locked().await?;
@@ -447,7 +502,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         continue;
       };
 
-      let mut collected: Vec<(usize, CacheBytes)> = Vec::new();
+      scratch_guard.scratch.collected.clear();
       let mut payload_sum = 0_usize;
       let mut probe: Option<(usize, CacheBytes)> = None;
       let mut dead_idx: Option<usize> = None;
@@ -456,7 +511,9 @@ impl<D: FsExtDriver> RegionCache<D> {
         let raw_total = BATCH_HDR_LEN
           .checked_add(payload_sum)
           .and_then(|n| n.checked_add(BATCH_TAIL_LEN));
-        if !collected.is_empty() && raw_total.is_some_and(|raw| raw >= self.cfg.write_buf_byte) {
+        if !scratch_guard.scratch.collected.is_empty()
+          && raw_total.is_some_and(|raw| raw >= self.cfg.write_buf_byte)
+        {
           break;
         }
         let Some(val) = get_live_val(cursor_idx, raw_key) else {
@@ -483,22 +540,35 @@ impl<D: FsExtDriver> RegionCache<D> {
           break;
         }
         payload_sum += frame_len;
-        collected.push((cursor_idx, val));
+        scratch_guard.scratch.collected.push((cursor_idx, val));
         cursor_idx += 1;
       }
 
-      let reached = !collected.is_empty()
+      let reached = !scratch_guard.scratch.collected.is_empty()
         && BATCH_HDR_LEN
           .checked_add(payload_sum)
           .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
           .is_some_and(|raw| raw >= self.cfg.write_buf_byte);
       if reached {
-        let direct_li: Vec<(&[u8], &[u8])> = collected
-          .iter()
-          .map(|(item_idx, val)| (&keys[*item_idx][..], val.as_slice()))
-          .collect();
-        let res = self.write_direct_entries_locked(&direct_li).await;
-        for _ in 0..collected.len() {
+        let cnt = scratch_guard.scratch.collected.len();
+        let res = if cnt == 1 {
+          let (item_idx, ref val) = scratch_guard.scratch.collected[0];
+          self
+            .write_direct_single_locked(&keys[item_idx], val.as_slice())
+            .await
+        } else {
+          let scratch = &mut scratch_guard.scratch;
+          self
+            .write_direct_batch_locked(
+              keys,
+              &scratch.collected,
+              &mut scratch.guard_li,
+              &mut scratch.hdr_li,
+            )
+            .await
+        };
+        scratch_guard.scratch.collected.clear();
+        for _ in 0..cnt {
           out.push(match &res {
             Ok(()) => Ok(true),
             Err(err) => Err(err.clone_err()),
@@ -508,8 +578,8 @@ impl<D: FsExtDriver> RegionCache<D> {
         continue;
       }
 
-      for (item_idx, val) in &collected {
-        let raw_key = &keys[*item_idx];
+      for (item_idx, val) in scratch_guard.scratch.collected.drain(..) {
+        let raw_key = &keys[item_idx];
         match self.put_one_locked(raw_key, val.as_slice()).await {
           Ok(()) => out.push(Ok(true)),
           Err(err) => out.push(Err(err)),
@@ -528,7 +598,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         idx = dead_idx + 1;
       }
     }
-    Ok(out)
+    Ok(())
   }
 
   /// Reads `key`, returning a zero-copy `Rc<[u8]>` on hit or `Ok(None)` on miss/corruption.

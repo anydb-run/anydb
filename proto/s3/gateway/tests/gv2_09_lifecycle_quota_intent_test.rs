@@ -183,7 +183,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
 
   // 1. Unversioned bucket: PUT strip object (> PACK_MAX_BYTE) and verify Expiration zeroes usage.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv209-exp", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv209-exp", creds, &[], b"")
       .await
       .status,
     200
@@ -195,9 +195,16 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   let payload_len = (PACK_MAX_BYTE as usize) + 1024;
   let body_a = vec![0x31_u8; payload_len];
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv209-exp/a.bin", creds, &[], &body_a)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/gv209-exp/a.bin",
+      creds,
+      &[],
+      &body_a
+    )
+    .await
+    .status,
     200
   );
   let expected_meta = ("a.bin".len() + 64) as i64;
@@ -212,8 +219,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-exp?quota",
       creds,
@@ -225,9 +231,16 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
     200
   );
   assert_ne!(
-    send_signed(addr, &host, "PUT", "/gv209-exp/b.bin", creds, &[], &body_a)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/gv209-exp/b.bin",
+      creds,
+      &[],
+      &body_a
+    )
+    .await
+    .status,
     200
   );
 
@@ -241,8 +254,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-exp?lifecycle",
       creds,
@@ -262,9 +274,16 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   );
   // Quota must now allow writing a new object up to the limit.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv209-exp/b.bin", creds, &[], &body_a)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/gv209-exp/b.bin",
+      creds,
+      &[],
+      &body_a
+    )
+    .await
+    .status,
     200
   );
   // Arm obj.delete failure for b.bin on the next Expiration sweep to verify RetiredBlob recovery.
@@ -326,7 +345,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   // 2. Versioned bucket: Expiration -> DeleteMarker (0 deduction), NoncurrentVersionExpiration -> 0,
   //    then ExpiredObjectDeleteMarker -> remains 0 (DeleteMarker never over-deducts).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv209-ver", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv209-ver", creds, &[], b"")
       .await
       .status,
     200
@@ -337,8 +356,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
     .ok_or("missing gv209-ver resource")?;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-ver?versioning",
       creds,
@@ -353,8 +371,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   let ver_body = vec![0x42_u8; ver_len];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-ver/v.bin",
       creds,
@@ -382,8 +399,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-ver?lifecycle",
       creds,
@@ -414,8 +430,7 @@ async fn lifecycle_expiration_deducts_quota_and_recovers_failed_obj_delete() -> 
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-ver?lifecycle",
       creds,
@@ -496,7 +511,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
   )?;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv209-filter", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv209-filter", creds, &[], b"")
       .await
       .status,
     200
@@ -507,8 +522,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     .ok_or("missing gv209-filter resource")?;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-filter?versioning",
       creds,
@@ -520,8 +534,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     200
   );
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/gv209-filter/untagged/keep.bin",
     creds,
@@ -535,8 +548,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     .ok_or("missing v1 version id")?
     .to_owned();
   let p2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/gv209-filter/untagged/keep.bin",
     creds,
@@ -562,8 +574,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
   for doc in invalid_docs {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/gv209-filter?lifecycle",
         creds,
@@ -576,8 +587,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/gv209-filter?lifecycle",
         creds,
@@ -601,8 +611,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv209-filter?lifecycle",
       creds,
@@ -614,8 +623,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     200
   );
   let saved_lc = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/gv209-filter?lifecycle",
     creds,
@@ -629,8 +637,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
   for doc in invalid_docs {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/gv209-filter?lifecycle",
         creds,
@@ -643,8 +650,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         "/gv209-filter?lifecycle",
         creds,
@@ -667,8 +673,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     "unmatched objects and versions must keep usage unchanged"
   );
   let current = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/gv209-filter/untagged/keep.bin",
     creds,
@@ -681,8 +686,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     (200, b"keep-v2".as_slice())
   );
   let get_v1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/gv209-filter/untagged/keep.bin?versionId={v1}"),
     creds,
@@ -695,8 +699,7 @@ async fn lifecycle_unknown_filter_rejected_and_unmatched_usage_unchanged() -> Te
     (200, b"keep-v1".as_slice())
   );
   let get_v2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/gv209-filter/untagged/keep.bin?versionId={v2}"),
     creds,

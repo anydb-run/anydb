@@ -118,7 +118,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   for round in 0..25 {
     let bkt = format!("race-lock-{round}");
     assert_eq!(
-      send_signed(addr, &host, "PUT", &format!("/{bkt}"), creds, &[], b"")
+      send_signed((addr, &host), "PUT", &format!("/{bkt}"), creds, &[], b"")
         .await
         .status,
       200
@@ -126,8 +126,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     let enable_ver = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/{bkt}?versioning"),
         creds,
@@ -151,8 +150,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     let b2 = bkt.clone();
     let t_ver = spawn_local(async move {
       send_signed(
-        addr,
-        &h1,
+        (addr, &h1),
         "PUT",
         &format!("/{b1}?versioning"),
         (ak1.as_str(), &sk1),
@@ -163,8 +161,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     });
     let t_lock = spawn_local(async move {
       send_signed(
-        addr,
-        &h2,
+        (addr, &h2),
         "PUT",
         &format!("/{b2}?object-lock"),
         (ak2.as_str(), &sk2),
@@ -187,8 +184,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     );
 
     let g_ver = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/{bkt}?versioning"),
       creds,
@@ -197,8 +193,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     )
     .await;
     let g_lock = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/{bkt}?object-lock"),
       creds,
@@ -218,8 +213,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   //    both DELETE and overwrite PUT!
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt",
       creds,
@@ -231,15 +225,14 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/tmp-susp", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/tmp-susp", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/tmp-susp?versioning",
       creds,
@@ -273,8 +266,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   force_object_lock_with_suspended_versioning(&kv, susp_res.resource_id, susp_raw).await;
 
   let put_locked = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/susp-bkt/locked.bin",
     creds,
@@ -286,8 +278,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   let lh_xml = b"<LegalHold><Status>ON</Status></LegalHold>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt/locked.bin?legal-hold",
       creds,
@@ -301,8 +292,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   let ret_xml = b"<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>2099-01-01T00:00:00Z</RetainUntilDate></Retention>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt/locked.bin?retention",
       creds,
@@ -315,8 +305,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   );
 
   let del_locked = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     "/susp-bkt/locked.bin",
     creds,
@@ -326,8 +315,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   .await;
   assert_eq!(del_locked.status, 403);
   let overwrite_locked = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/susp-bkt/locked.bin",
     creds,
@@ -337,13 +325,12 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   .await;
   assert_eq!(overwrite_locked.status, 403);
   // A rejected null-version deletion must leave current and extra rows intact.
-  let free = send_signed(addr, &host, "PUT", "/susp-bkt/free", creds, &[], b"free").await;
+  let free = send_signed((addr, &host), "PUT", "/susp-bkt/free", creds, &[], b"free").await;
   assert_eq!(free.status, 200);
   let batch_xml =
     b"<Delete><Object><Key>locked.bin</Key></Object><Object><Key>free</Key></Object></Delete>";
   let batch = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/susp-bkt?delete",
     creds,
@@ -355,17 +342,24 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   assert!(batch.body_str().contains("<Error><Key>locked.bin</Key>"));
   assert!(batch.body_str().contains("<Code>AccessDenied</Code>"));
   assert!(batch.body_str().contains("<Deleted><Key>free</Key>"));
-  let deleted = send_signed(addr, &host, "GET", "/susp-bkt/free", creds, &[], b"").await;
+  let deleted = send_signed((addr, &host), "GET", "/susp-bkt/free", creds, &[], b"").await;
   assert_eq!(deleted.status, 404);
-  let still_intact = send_signed(addr, &host, "GET", "/susp-bkt/locked.bin", creds, &[], b"").await;
+  let still_intact = send_signed(
+    (addr, &host),
+    "GET",
+    "/susp-bkt/locked.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(still_intact.status, 200);
   assert_eq!(still_intact.body, b"protected-null-payload");
 
   // Legal hold toggle allows delete after OFF.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt/lh-only.bin",
       creds,
@@ -378,8 +372,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt/lh-only.bin?legal-hold",
       creds,
@@ -392,8 +385,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/susp-bkt/lh-only.bin",
       creds,
@@ -406,8 +398,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/susp-bkt/lh-only.bin?legal-hold",
       creds,
@@ -420,8 +411,7 @@ async fn rl5_02_versioning_lock_race_and_suspended_lock_guard() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/susp-bkt/lh-only.bin",
       creds,
@@ -446,7 +436,7 @@ async fn policy_waiting_for_bucket_lock_must_observe_new_public_access_block() {
   });
   let host = format!("127.0.0.1:{}", addr.port());
   let creds = (ak.as_str(), sk.as_slice());
-  let create = send_signed(addr, &host, "PUT", "/guard-bkt", creds, &[], b"").await;
+  let create = send_signed((addr, &host), "PUT", "/guard-bkt", creds, &[], b"").await;
   assert_eq!(create.status, 200);
   let bucket = plane
     .resource_by_name(tid, "default", EngineId::S3.get(), "guard-bkt")
@@ -460,7 +450,7 @@ async fn policy_waiting_for_bucket_lock_must_observe_new_public_access_block() {
       .lock_keys(&[&lock], LockMode::Exclusive, LockWaitPolicy::Block, None)
       .await
       .expect("lock");
-    let put = send_signed(addr, &host, "PUT", path, creds, &[], body);
+    let put = send_signed((addr, &host), "PUT", path, creds, &[], body);
     let enable = async {
       timeout(Duration::from_secs(3), async {
         while kv.waiter_cnt_on(&lock) == 0 {
@@ -481,14 +471,14 @@ async fn policy_waiting_for_bucket_lock_must_observe_new_public_access_block() {
   let policy = br#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::guard-bkt/*"}}"#;
   let response = put_waiting("/guard-bkt?policy", policy).await;
   assert_eq!(response.status, 403, "{}", response.body_str());
-  let current = send_signed(addr, &host, "GET", "/guard-bkt?policy", creds, &[], b"").await;
+  let current = send_signed((addr, &host), "GET", "/guard-bkt?policy", creds, &[], b"").await;
   assert_eq!(current.status, 404);
 
   let pab = "/guard-bkt?publicAccessBlock";
   let disable = b"<PublicAccessBlockConfiguration><BlockPublicPolicy>false</BlockPublicPolicy></PublicAccessBlockConfiguration>";
   let response = put_waiting(pab, disable).await;
   assert_eq!(response.status, 200, "{}", response.body_str());
-  let current = send_signed(addr, &host, "GET", pab, creds, &[], b"").await;
+  let current = send_signed((addr, &host), "GET", pab, creds, &[], b"").await;
   assert_eq!(current.status, 200);
   assert!(
     current
@@ -509,7 +499,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pol-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pol-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -519,8 +509,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
   let pab_block = b"<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pol-bkt?publicAccessBlock",
       creds,
@@ -546,7 +535,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
     br#"{"Statement":[{"Effect":"Allow","Principal":{"AWS":["*"]},"Action":"s3:*"}]}"#,
   ];
   for body in public_variants {
-    let r = send_signed(addr, &host, "PUT", "/pol-bkt?policy", creds, &[], body).await;
+    let r = send_signed((addr, &host), "PUT", "/pol-bkt?policy", creds, &[], body).await;
     assert_eq!(
       r.status,
       403,
@@ -561,7 +550,15 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
     br#"{"Statement":[]}trailing"#.as_slice(),
     br#"{"Statement":123}"#.as_slice(),
   ] {
-    let r = send_signed(addr, &host, "PUT", "/pol-bkt?policy", creds, &[], bad_json).await;
+    let r = send_signed(
+      (addr, &host),
+      "PUT",
+      "/pol-bkt?policy",
+      creds,
+      &[],
+      bad_json,
+    )
+    .await;
     assert_eq!(
       r.status,
       400,
@@ -575,8 +572,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
     br#"{"Statement":[{"Effect":"Deny","Principal":{"AWS":"*"},"Action":"s3:*"}]}"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pol-bkt?policy",
       creds,
@@ -680,7 +676,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
   let ok_st = send_raw_http(addr, &make_st_wire(&crc_b64, &tr_sig, true), false).await;
   assert_eq!(ok_st.status, 200);
   assert!(ok_st.header("etag").is_some());
-  let got_st = send_signed(addr, &host, "GET", "/pol-bkt/st.bin", creds, &[], b"").await;
+  let got_st = send_signed((addr, &host), "GET", "/pol-bkt/st.bin", creds, &[], b"").await;
   assert_eq!(got_st.status, 200);
   assert_eq!(got_st.body, data);
 

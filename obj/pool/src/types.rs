@@ -41,6 +41,8 @@ pub const DEFAULT_POOL_TIER: &str = "standard";
 pub const DEFAULT_MAX_EC_WIDTH: u16 = 32;
 /// Protocol hard ceiling on `data_cnt + parity_cnt` (GF(2^8) limit).
 pub const HARD_MAX_EC_WIDTH: u16 = 255;
+/// Default delay before launching hedged parity reads on tail-latency stragglers.
+pub(crate) const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(25);
 
 /// Storage placement tier across the 3-tier object size boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +141,7 @@ pub struct ClusterCfg {
   pub health: HealthCfg,
   /// Per-drive hard read timeout before aborting stalled I/O and recording a fault.
   pub read_timeout: Duration,
-  /// Optional delay before launching hedged parity reads (`None` uses `health.slow_threshold`).
+  /// Optional delay before launching hedged parity reads (`None` falls back to `health.slow_threshold`).
   pub hedge_delay: Option<Duration>,
   /// Grace window keeping deleted/overwritten EC shards until in-flight readers drain.
   pub gc_grace: Duration,
@@ -156,7 +158,7 @@ impl Default for ClusterCfg {
       max_ec_width: DEFAULT_MAX_EC_WIDTH,
       health: HealthCfg::default(),
       read_timeout: Duration::from_secs(2),
-      hedge_delay: None,
+      hedge_delay: Some(DEFAULT_HEDGE_DELAY),
       gc_grace: Duration::from_secs(30),
       fault_domain_budget: 0,
       meta_fault_tolerance: None,

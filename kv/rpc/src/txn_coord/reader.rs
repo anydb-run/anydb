@@ -15,13 +15,14 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY,
-  batch::{BatchKeyGroup, BatchShardRead, dedup_batch_keys, fill_batch_slots},
+  batch::{BatchKeyGroup, BatchShardRead, dedup_batch_keys, expand_batch_slots, fill_batch_slots},
   cursor::{ScanBinding, advance_scan_range, check_cursor_deadline},
   read_scan::{ScanPageCtx, backoff_key_locked},
   scan_merge::{SCAN_CONCURRENT_BATCH_MAX, ShardMergeState, join_bounded},
 };
 use crate::{
   KvLocalStore, KvRpcErr,
+  client::route_err_to_kv,
   proto::KV_WIRE_VERSION,
   proto_reader::{
     KvCoverageMember, KvReaderLease, KvReaderRegReq, KvReaderReleaseReq, KvReaderRenewReq,
@@ -151,7 +152,7 @@ impl<
       .coord
       .client
       .route_key(key, now_ms)
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
+      .map_err(route_err_to_kv)?;
     let (_, lease) = self.ensure_target(target, budget, now_ms).await?;
     Ok(lease)
   }
@@ -250,7 +251,7 @@ impl<
       .coord
       .client
       .route_key(key, now_ms)
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
+      .map_err(route_err_to_kv)?;
     let (bound_target, lease) = self.ensure_target(target, budget, now_ms).await?;
     self
       .get_leased_raw(bound_target, lease, key, budget)
@@ -285,12 +286,30 @@ impl<
         .coord
         .client
         .route_key(key, now_ms)
-        .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
+        .map_err(route_err_to_kv)?;
       routed_li.push(target);
     }
     self
       .ensure_targets(routed_li.iter().copied(), budget, now_ms)
       .await?;
+
+    let first_shard = routed_li[0].shard;
+    if routed_li.iter().all(|target| target.shard == first_shard) {
+      let (target, lease) = self.bound_lease(first_shard)?;
+      let mode = BatchShardRead::Leased { target, lease };
+      let vals = self
+        .coord
+        .run_batch_group(&mode, &unique_key_li, budget, now_ms)
+        .await
+        .inspect_err(|_| self.invalidated = true)?;
+      if vals.len() != unique_key_li.len() {
+        self.invalidated = true;
+        return Err(KvRpcErr::Internal(Box::from(
+          "batch_get shard result count mismatch",
+        )));
+      }
+      return expand_batch_slots(&slot_uid, vals);
+    }
 
     let mut group_map: BTreeMap<(NodeId, ShardId), BatchLeasedGroup<'_>> = BTreeMap::new();
     for (uid, (&key, target)) in unique_key_li.iter().zip(routed_li).enumerate() {
@@ -302,6 +321,23 @@ impl<
         .push((uid, key));
     }
 
+    Box::pin(self.batch_get_leased_multi(
+      group_map,
+      &slot_uid,
+      unique_key_li.len(),
+      (budget, now_ms),
+    ))
+    .await
+  }
+
+  async fn batch_get_leased_multi(
+    &mut self,
+    group_map: BTreeMap<(NodeId, ShardId), BatchLeasedGroup<'_>>,
+    slot_uid: &[usize],
+    unique_len: usize,
+    ctx: (CallBudget, u64),
+  ) -> Result<Vec<Option<Vec<u8>>>, KvRpcErr> {
+    let (budget, now_ms) = ctx;
     let coord = self.coord;
     let fut_li: Vec<_> = group_map
       .into_values()
@@ -314,35 +350,32 @@ impl<
             "batch_get shard result count mismatch",
           )));
         }
-        let out: Vec<(usize, Option<Vec<u8>>)> = key_group
-          .into_iter()
-          .zip(vals)
-          .map(|((uid, _), val)| (uid, val))
-          .collect();
+        let mut out = Vec::with_capacity(key_group.len());
+        for ((uid, _), val) in key_group.into_iter().zip(vals) {
+          out.push((uid, val));
+        }
         Ok(out)
       })
       .collect();
     let res_li = join_all(fut_li).await;
-    let mut unique_val_li: Vec<Option<Option<Vec<u8>>>> = vec![None; unique_key_li.len()];
+    let mut unique_val_li: Vec<Option<Option<Vec<u8>>>> = vec![None; unique_len];
     for res in res_li {
       let pairs = res.inspect_err(|_| self.invalidated = true)?;
       for (uid, val) in pairs {
-        match unique_val_li.get_mut(uid) {
-          Some(slot) if slot.is_none() => *slot = Some(val),
-          Some(_) => {
-            self.invalidated = true;
-            return Err(KvRpcErr::Internal("batch_get duplicate slot result".into()));
-          }
-          None => {
-            self.invalidated = true;
-            return Err(KvRpcErr::Internal(
-              "batch_get slot index out of range".into(),
-            ));
-          }
+        let Some(slot) = unique_val_li.get_mut(uid) else {
+          self.invalidated = true;
+          return Err(KvRpcErr::Internal(
+            "batch_get slot index out of range".into(),
+          ));
+        };
+        if slot.is_some() {
+          self.invalidated = true;
+          return Err(KvRpcErr::Internal("batch_get duplicate slot result".into()));
         }
+        *slot = Some(val);
       }
     }
-    fill_batch_slots(&slot_uid, &unique_val_li)
+    fill_batch_slots(slot_uid, unique_val_li)
   }
 
   /// Single-page logical scan across shards under per-shard reader leases.
@@ -376,7 +409,7 @@ impl<
       .into_iter()
       .map(|target| self.bound_lease(target.shard))
       .collect::<Result<Vec<_>, _>>()?;
-    self.scan_bound_targets(range, &bound_li, budget).await
+    Box::pin(self.scan_bound_targets(range, &bound_li, budget)).await
   }
 
   /// Opens a sequential forward/reverse cursor bound to this reader's per-shard leases.
@@ -459,18 +492,14 @@ impl<
       };
       client.reader_release_with_budget(target, req, budget).await
     };
-    if entries.len() == 1
-      && let Some(&entry) = entries.first()
-    {
-      return release_one(entry).await;
+    if let [entry] = entries.as_slice() {
+      return release_one(*entry).await;
     }
     let res_li = join_all(entries.into_iter().map(release_one)).await;
     let mut first_err = None;
     for res in res_li {
-      if let Err(err) = res
-        && first_err.is_none()
-      {
-        first_err = Some(err);
+      if let Err(err) = res {
+        first_err = first_err.or(Some(err));
       }
     }
     first_err.map_or(Ok(()), Err)
@@ -526,11 +555,11 @@ impl<
         continue;
       }
       if let Some(prev) = pending_map.get_mut(&target.shard) {
-        if prev.owner != target.owner
+        let mismatch = prev.owner != target.owner
           || (prev.shard_epoch.is_some()
             && target.shard_epoch.is_some()
-            && prev.shard_epoch != target.shard_epoch)
-        {
+            && prev.shard_epoch != target.shard_epoch);
+        if mismatch {
           self.invalidated = true;
           return Err(bound_route_mismatch_err(*prev, target));
         }
@@ -583,11 +612,7 @@ impl<
     for res in res_li {
       match res {
         Ok((served, lease)) => self.record_lease(served, lease, now_ms),
-        Err(err) => {
-          if first_err.is_none() {
-            first_err = Some(err);
-          }
-        }
+        Err(err) => first_err = first_err.or(Some(err)),
       }
     }
     if let Some(err) = first_err {
@@ -714,6 +739,10 @@ impl<
   /// Returns the next page and whether another page is available.
   /// Any failure, cancellation, or lease/floor invalidation terminates the cursor.
   pub async fn next_page(&mut self) -> Result<(Vec<KvPair>, bool), KvRpcErr> {
+    Box::pin(self.next_page_inner()).await
+  }
+
+  async fn next_page_inner(&mut self) -> Result<(Vec<KvPair>, bool), KvRpcErr> {
     if self.reader.invalidated {
       self.state = CursorState::Lost;
       return Err(KvRpcErr::SnapshotTooOld);
@@ -727,25 +756,24 @@ impl<
     let budget = self.reader.coord.client.call_budget(self.deadline)?;
     self.check_scope()?;
     let (page, more) = if self.reader.read_ts == LATEST {
+      let ctx = ScanPageCtx {
+        range: &self.remaining,
+        read_ts: self.reader.read_ts,
+        binding: self.binding,
+        key_only: self.key_only,
+      };
       let out = self
         .reader
         .coord
-        .scan_target_page(
-          ScanPageCtx {
-            range: &self.remaining,
-            read_ts: self.reader.read_ts,
-            binding: self.binding,
-            key_only: self.key_only,
-          },
-          budget,
-          &mut self.bound_li,
-        )
+        .scan_target_page(ctx, budget, &mut self.bound_li)
         .await?;
       self.binding = ScanBinding::Bound;
       out
     } else {
-      let res = self.next_leased_page(budget).await;
-      res.inspect_err(|_| self.reader.invalidated = true)?
+      self
+        .next_leased_page(budget)
+        .await
+        .inspect_err(|_| self.reader.invalidated = true)?
     };
     self.check_scope()?;
     check_cursor_deadline(budget, self.deadline)?;

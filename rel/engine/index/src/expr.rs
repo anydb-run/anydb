@@ -325,10 +325,10 @@ fn remap_column(node_li: &mut [ExprNode], col_id_li: &[ColId]) -> Result<Vec<Col
   Ok(slot_col_li)
 }
 
-/// Compiles serialized expression bytes into an evaluation plan.
-pub fn compile_expr(raw: &[u8], col_id_li: Vec<ColId>) -> Result<ExprPlan> {
+/// Compiles serialized expression bytes against a borrowed column list.
+pub fn compile_expr_slice(raw: &[u8], col_id_li: &[ColId]) -> Result<ExprPlan> {
   let (mut node_li, arg_li, root, param_li) = decode_expr_impl(raw)?;
-  let slot_col_li = remap_column(&mut node_li, &col_id_li)?;
+  let slot_col_li = remap_column(&mut node_li, col_id_li)?;
   let plan = ExprPlan {
     node_li,
     arg_li,
@@ -339,4 +339,9 @@ pub fn compile_expr(raw: &[u8], col_id_li: Vec<ColId>) -> Result<ExprPlan> {
   };
   plan.validate()?;
   Ok(plan)
+}
+
+/// Compiles serialized expression bytes into an evaluation plan.
+pub fn compile_expr(raw: &[u8], col_id_li: Vec<ColId>) -> Result<ExprPlan> {
+  compile_expr_slice(raw, &col_id_li)
 }

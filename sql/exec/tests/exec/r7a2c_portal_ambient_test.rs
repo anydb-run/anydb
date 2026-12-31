@@ -13,7 +13,7 @@ use std::{
   vec::IntoIter,
 };
 
-use anydb_base::{OwnedDatum, SchemaId, TimeoutBudget};
+use anydb_base::{OwnedDatum, SchemaId, TimeoutBudget, now_instant};
 use anydb_exec::{
   BoundScalar, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, Error as ExecError, ExecContext,
   PhysExec, ProjectExec, ScalarExpr, SlotValue, SortKeySpec, SortedExec, SyncCheckpoint,
@@ -301,7 +301,7 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
 
     let host = Rc::new(SysEvalHost::new(AmbientHost).with_plugin_reg(probe_registry()));
     let initial_source = AbortSource::new();
-    let initial_deadline = Instant::now() + Duration::from_secs(30);
+    let initial_deadline = now_instant() + Duration::from_secs(30);
     let mut ctx = ExecContext::<PgDialect, AmbientHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(initial_deadline), None, None),
     )
@@ -330,7 +330,7 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
     );
 
     let resume_source = AbortSource::new();
-    let resume_deadline = Instant::now() + Duration::from_secs(60);
+    let resume_deadline = now_instant() + Duration::from_secs(60);
     ctx.budget = TimeoutBudget::new(Some(resume_deadline), None, None);
     ctx.abort = Some(resume_source.token());
     ctx.resume(Some(DEFAULT_CHUNK_ROW_CNT));
@@ -392,8 +392,8 @@ fn active_contexts_alternating_polls_keep_own_ambient_across_yield() -> TestResu
     let host_b = Rc::new(SysEvalHost::new(AmbientHost).with_plugin_reg(probe_registry()));
     let source_a = AbortSource::new();
     let source_b = AbortSource::new();
-    let deadline_a = Instant::now() + Duration::from_secs(30);
-    let deadline_b = Instant::now() + Duration::from_secs(60);
+    let deadline_a = now_instant() + Duration::from_secs(30);
+    let deadline_b = now_instant() + Duration::from_secs(60);
     let mut ctx_a = ExecContext::<PgDialect, AmbientHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(deadline_a), None, None),
     )

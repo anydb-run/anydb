@@ -10,7 +10,7 @@ use hio_exec::join_wave;
 
 use crate::{
   bucket_cleanup::DELETE_BATCH_LIMIT,
-  error::{S3Error, S3Result},
+  error::{S3ErrCode, S3Error, S3Result},
   keys::pack_obj_key,
   meta::{
     BLOB_KIND_OBJECT, FenceSet, OrphanBlob, S3Store, ScopedBlobCoord, WriteIntentRecord,
@@ -146,16 +146,27 @@ where
       || now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
   }
 
-  pub(crate) async fn reclaim_empty_pack(&self, pack_id: u64, pack_key: &ObjKey) -> S3Result<()> {
+  /// Reclaims an empty retired pack volume once its read leases and grace window clear.
+  #[doc(hidden)]
+  pub async fn reclaim_empty_pack(&self, pack_id: u64, pack_key: &ObjKey) -> S3Result<()> {
     self.defer_retired_pack_gc(pack_id).await?;
     let kv = self.plane.store();
     let intent_key = retired_pack_intent_key(pack_id);
     let Some(raw) = kv.get(&intent_key, None, None).await? else {
       return Ok(());
     };
-    let Ok(rec) = icode::decode::<WriteIntentRecord>(&raw) else {
-      return Ok(());
-    };
+    let rec: WriteIntentRecord = icode::decode(&raw).map_err(|_| {
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt retired pack intent record",
+      )
+    })?;
+    if rec.target != WriteIntentTarget::RetiredBlob {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "invalid retired pack intent target",
+      ));
+    }
     if !self.retired_pack_reclaimable(&rec, pack_id) {
       return Ok(());
     }
@@ -258,11 +269,23 @@ where
       for pair in pairs {
         let rec = match icode::decode::<WriteIntentRecord>(&pair.val) {
           Ok(rec) if rec.target == WriteIntentTarget::RetiredBlob => rec,
-          _ => {
-            if let Err(err) = self.delete_cleanup_key(&pair.key).await
-              && first_err.is_none()
-            {
-              first_err = Some(err);
+          Ok(_) => {
+            // Preserve mismatched intent keys so unexpected targets stay inspectable.
+            if first_err.is_none() {
+              first_err = Some(S3Error::new(
+                S3ErrCode::InternalError,
+                "invalid retired pack intent target",
+              ));
+            }
+            continue;
+          }
+          Err(_) => {
+            // Preserve corrupt intent keys for diagnosis instead of deleting them.
+            if first_err.is_none() {
+              first_err = Some(S3Error::new(
+                S3ErrCode::InternalError,
+                "corrupt retired pack intent record",
+              ));
             }
             continue;
           }
@@ -301,10 +324,10 @@ where
       };
       cursor = next;
     }
-    let orphan_deleted = self.sweep_orphan_pack_targets().await?;
+    let orphan_res = self.sweep_orphan_pack_targets().await;
     if let Some(err) = first_err {
       return Err(err);
     }
-    Ok(deleted + orphan_deleted)
+    Ok(deleted + orphan_res?)
   }
 }

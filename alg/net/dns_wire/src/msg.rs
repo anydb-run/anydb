@@ -71,6 +71,14 @@ impl Message {
   }
 
   fn encode_inner(&self, limit: Option<usize>, out: &mut Vec<u8>) -> Result<()> {
+    let res = self.encode_inner_raw(limit, out);
+    if res.is_err() {
+      out.clear();
+    }
+    res
+  }
+
+  fn encode_inner_raw(&self, limit: Option<usize>, out: &mut Vec<u8>) -> Result<()> {
     out.clear();
     let cap = limit.map_or(64, |n| n.min(512));
     if out.capacity() < cap {
@@ -446,7 +454,7 @@ fn decode_rdata(
     QType::Soa => {
       let (mname, pos) = decode_name(raw, rd_start)?;
       let (rname, pos) = decode_name(raw, pos)?;
-      if pos + SOA_FIXED_LEN != rd_end {
+      if rd_end.checked_sub(pos) != Some(SOA_FIXED_LEN) {
         return Err(Error::InvalidRData);
       }
       let fixed = &raw[pos..rd_end];

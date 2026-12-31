@@ -15,7 +15,7 @@ impl<B: KvStore> PointGetExec<B> {
       txn,
       handle_li,
       projection,
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       sys_col_li: Vec::new(),
       residual: None,
       lock: None,
@@ -78,8 +78,8 @@ impl<B: KvStore> PointGetExec<B> {
       self.fetch(ctx).await?;
     }
     if let Some(row_li) = take_row_slice(&mut self.pending_row_li, &mut self.cursor) {
-      return Ok(Some(DataChunk::from_owned_row_li(
-        self.out_ty.clone(),
+      return Ok(Some(DataChunk::from_owned_row_li_shared(
+        &self.out_ty,
         row_li,
       )?));
     }
@@ -294,7 +294,7 @@ pub struct TableSampleExec<B: KvStore> {
   txn: SqlTxnHandle<B>,
   method: SampleMethod,
   projection: Vec<ColId>,
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
   seed: u64,
@@ -316,7 +316,7 @@ pub(crate) struct TableSamplePart<B: KvStore> {
   pub(crate) parent_meta: Option<TableMeta>,
   pub(crate) txn: SqlTxnHandle<B>,
   pub(crate) projection: Vec<ColId>,
-  pub(crate) out_ty: Vec<SqlType>,
+  pub(crate) out_ty: SharedColTy,
   pub(crate) sys_col_li: Vec<SystemColumn>,
   /// Physical key ranges injected by the leaf that built the scan.
   pub(crate) range_li: Vec<KeyPair>,

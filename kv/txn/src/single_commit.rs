@@ -10,8 +10,10 @@ use hlc_clock::{HlcClock, HlcTs, WallClock};
 use crate::{
   mvcc::{encode_mvcc_key, encode_mvcc_val_owned},
   participant::{
-    PrepareItem, PrepareReq, check_write_cond, map_hlc_err, map_lsm_err, read_intent_and_latest,
-    validate_wal_entry_bounds,
+    PrepareItem, PrepareReq, check_write_cond, map_hlc_err, map_lsm_err, validate_wal_entry_bounds,
+  },
+  participant_read::{
+    batch_scan_intent_and_latest_raw, decode_intent_and_latest_rows, read_intent_and_latest,
   },
   store::{KeyGateMgr, check_mvcc_domain},
 };
@@ -117,8 +119,24 @@ impl PrepareReq {
     let key_guard_li = gate.acquire_key_gate_li(engine.shard_id(), &key_li).await;
     pre_write_check(&item_li)?;
 
+    let use_batch = item_li.len() > 1;
+    let mut batch_rows = if use_batch {
+      let keys: Vec<&[u8]> = item_li.iter().map(|item| item.key.as_slice()).collect();
+      batch_scan_intent_and_latest_raw(engine, &keys)
+        .await?
+        .into_iter()
+    } else {
+      Vec::new().into_iter()
+    };
     for item in &item_li {
-      let (intent_opt, latest) = read_intent_and_latest(engine, &item.key).await?;
+      let (intent_opt, latest) = if use_batch {
+        let rows = batch_rows
+          .next()
+          .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
+        decode_intent_and_latest_rows(engine, &item.key, rows).await?
+      } else {
+        read_intent_and_latest(engine, &item.key).await?
+      };
       if intent_opt.is_some() {
         return Err(KvErr::KeyLocked);
       }

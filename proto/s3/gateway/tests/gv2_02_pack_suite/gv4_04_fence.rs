@@ -107,8 +107,7 @@ async fn gv4_04_same_instance_reentry_rejected() -> Result<(), Box<dyn Error>> {
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv404c/{name}"),
         creds,
@@ -141,7 +140,7 @@ async fn gv4_04_same_instance_reentry_rejected() -> Result<(), Box<dyn Error>> {
     .await???
     .ok_or("first compaction must produce new pack")?;
   assert_ne!(new_pack_id, old_pack_id);
-  let got = send_signed(addr, &host, "GET", "/gv404c/a.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv404c/a.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, body_a);
 
@@ -185,8 +184,7 @@ async fn gv4_04_renewal_blocks_txn_takeover() -> Result<(), Box<dyn Error>> {
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv404d/{name}"),
         creds,
@@ -237,7 +235,7 @@ async fn gv4_04_renewal_blocks_txn_takeover() -> Result<(), Box<dyn Error>> {
     .await
     .ok_or("new pack catalog must exist")?;
   assert!(new_cat.sealed);
-  let got = send_signed(addr, &host, "GET", "/gv404d/a.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv404d/a.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, body_a);
 
@@ -278,8 +276,7 @@ async fn mismatch_case(
   for file in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/{name}/{file}"),
         creds,

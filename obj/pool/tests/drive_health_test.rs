@@ -63,4 +63,5 @@ fn corrupt_slow_and_ok_transitions_recover_cleanly() {
   tracker.mark_circuit_open(t0);
   assert_eq!(tracker.health(), DriveHealth::CircuitOpen);
   assert!(tracker.is_circuit_open(t0 + Duration::from_secs(1), &cfg));
+  assert!(HealthCfg::default().slow_threshold <= Duration::from_millis(30));
 }

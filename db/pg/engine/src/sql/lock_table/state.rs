@@ -457,20 +457,29 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> super::TableLock
   /// Releases every held table lock durably at a transaction boundary.
   pub(crate) async fn release(&self, budget: TimeoutBudget) -> PgResult<()> {
     let session = self.session;
-    {
+    let has_durable = {
       let mut guard = self.engine.cluster.table_locks.borrow_mut();
       guard.disconnect_tasks.retain(|h| !h.is_finished());
-      if let Some(state) = guard.sessions.get_mut(&session) {
-        state.held.clear();
-        state.savepoints.clear();
-        state.weak_guard_li.clear();
-        state.orphan = false;
+      let Some(state) = guard.sessions.get_mut(&session) else {
+        return self.flush_pending_only(budget).await;
+      };
+      state.held.clear();
+      state.savepoints.clear();
+      state.weak_guard_li.clear();
+      state.orphan = false;
+      let durable = !state.durable.is_empty();
+      if !durable && state.epoch.is_empty() {
+        guard.sessions.remove(&session);
       }
-    }
+      durable
+    };
     let owner = self.engine.cluster.advisory.owner_id();
     let kv = self.engine.catalog.kv.as_ref();
-    let (mut touched, first_err) =
-      reconcile_session(kv, &self.engine.cluster.table_locks, session, owner, budget).await;
+    let (mut touched, first_err) = if has_durable {
+      reconcile_session(kv, &self.engine.cluster.table_locks, session, owner, budget).await
+    } else {
+      (false, None)
+    };
     match kv.flush_table_lock_pending(budget).await {
       Ok(true) => touched = true,
       Ok(false) => {}
@@ -481,32 +490,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> super::TableLock
     }
     first_err.map_or(Ok(()), Err)
   }
-}
 
-impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
-  /// Flushes durable table-lock transitions of this session before a
-  /// statement, retrying detached sessions best-effort without blocking it.
-  pub(in crate::sql) async fn flush_table_lock_releases(
-    &self,
-    budget: TimeoutBudget,
-  ) -> PgResult<()> {
-    self
-      .engine
-      .cluster
-      .table_locks
-      .borrow_mut()
-      .disconnect_tasks
-      .retain(|h| !h.is_finished());
-    let session = self.advisory_session();
-    let owner = self.engine.cluster.advisory.owner_id();
-    let (mut touched, first_err) = reconcile_session(
-      self.engine.catalog.kv.as_ref(),
-      &self.engine.cluster.table_locks,
-      session,
-      owner,
-      budget,
-    )
-    .await;
+  async fn flush_pending_only(&self, budget: TimeoutBudget) -> PgResult<()> {
     match self
       .engine
       .catalog
@@ -514,33 +499,77 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .flush_table_lock_pending(budget)
       .await
     {
+      Ok(true) => self.engine.cluster.lock_wake.signal(),
+      Ok(false) => {}
+      Err(err) => log::warn!("table lock pending cleanup failed: {err}"),
+    }
+    Ok(())
+  }
+}
+
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
+  /// Whether this session holds any table lock state or pending core cleanup.
+  pub(in crate::sql) fn has_table_lock_work(&self) -> bool {
+    let guard = self.engine.cluster.table_locks.borrow();
+    if !guard.disconnect_tasks.is_empty() {
+      return true;
+    }
+    if guard.sessions.is_empty() {
+      return false;
+    }
+    guard.sessions.contains_key(&self.advisory_session())
+      || guard
+        .sessions
+        .values()
+        .any(|s| s.orphan && !s.durable.is_empty())
+  }
+
+  /// Whether this session currently has an active entry in `table_locks`.
+  pub(in crate::sql) fn has_session_table_locks(&self) -> bool {
+    let guard = self.engine.cluster.table_locks.borrow();
+    !guard.sessions.is_empty() && guard.sessions.contains_key(&self.advisory_session())
+  }
+
+  /// Flushes durable table-lock transitions of this session before a
+  /// statement, retrying detached sessions best-effort without blocking it.
+  pub(in crate::sql) async fn flush_table_lock_releases(
+    &self,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let session = self.advisory_session();
+    let (need_session, orphan_li) = {
+      let mut guard = self.engine.cluster.table_locks.borrow_mut();
+      guard.disconnect_tasks.retain(|h| !h.is_finished());
+      let need_session = guard.sessions.contains_key(&session);
+      let orphan_li: Vec<u64> = if guard.sessions.len() > usize::from(need_session) {
+        guard
+          .sessions
+          .iter()
+          .filter_map(|(&s, st)| (s != session && st.orphan && !st.durable.is_empty()).then_some(s))
+          .collect()
+      } else {
+        Vec::new()
+      };
+      (need_session, orphan_li)
+    };
+    let owner = self.engine.cluster.advisory.owner_id();
+    let kv = self.engine.catalog.kv.as_ref();
+    let (mut touched, first_err) = if need_session {
+      reconcile_session(kv, &self.engine.cluster.table_locks, session, owner, budget).await
+    } else {
+      (false, None)
+    };
+    match kv.flush_table_lock_pending(budget).await {
       Ok(true) => touched = true,
       Ok(false) => {}
-      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+      Err(err) => log::warn!("table lock pending cleanup failed: {err}"),
     }
     if touched {
       self.engine.cluster.lock_wake.signal();
     }
-    let orphan_li: Vec<u64> = self
-      .engine
-      .cluster
-      .table_locks
-      .borrow()
-      .sessions
-      .iter()
-      .filter_map(|(&sess, state)| {
-        (sess != session && state.orphan && !state.durable.is_empty()).then_some(sess)
-      })
-      .collect();
     for orphan in orphan_li {
-      let (orphan_touched, orphan_err) = reconcile_session(
-        self.engine.catalog.kv.as_ref(),
-        &self.engine.cluster.table_locks,
-        orphan,
-        owner,
-        budget,
-      )
-      .await;
+      let (orphan_touched, orphan_err) =
+        reconcile_session(kv, &self.engine.cluster.table_locks, orphan, owner, budget).await;
       if let Some(err) = orphan_err {
         log::warn!("orphan table lock release failed: {}", err.message);
       }
@@ -548,10 +577,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         self.engine.cluster.lock_wake.signal();
       }
     }
-    match first_err {
-      Some(err) => Err(err),
-      None => Ok(()),
-    }
+    first_err.map_or(Ok(()), Err)
   }
 
   /// Validates every held table-lock holder row live before executing a

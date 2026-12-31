@@ -14,11 +14,10 @@ use std::{
 };
 
 use anydb_kv_compact_sched::{
-  CompactionPlanner, CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta as SchedSstMeta,
-  TierPolicy,
+  CompactionPlanner, CompactionScheduler, LevelSnapshot, SchedPolicy, TierPolicy,
 };
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts, map_obj_err};
-use anydb_kv_format::{FilterKeyDomain, Manifest};
+use anydb_kv_format::FilterKeyDomain;
 use anydb_kv_lsm::{LsmEngine, LsmErr};
 use anydb_kv_shard::ShardMgr;
 use anydb_net::Shutdown;
@@ -32,7 +31,10 @@ use anydb_spi_type::{Epoch, ShardId, hlc_to_tso_u64};
 use hio_ctrl::ExpBackoff;
 use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 
-use self::sst_meta::inspect_output_sst_meta;
+use self::sst_meta::{
+  cleanup_committed_output_stats, ensure_compaction_sst_floor, inspect_output_sst_meta,
+  level_snapshot_from_manifest, sweep_stale_output_stats,
+};
 #[cfg(all(
   feature = "role-compact",
   any(feature = "role-sql", feature = "role-s3")
@@ -102,21 +104,6 @@ fn now_wall_ms() -> u64 {
       .duration_since(UNIX_EPOCH)
       .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
   })
-}
-fn level_snapshot_from_manifest(manifest: &Manifest) -> LevelSnapshot {
-  let mut sst_li = Vec::with_capacity(manifest.sst_li.len());
-  for sst in &manifest.sst_li {
-    sst_li.push(SchedSstMeta {
-      id: SstId(sst.sst_id),
-      level: sst.level,
-      size_byte: sst.size_byte,
-      entry_cnt: sst.entry_cnt,
-      tombstone_cnt: sst.tombstone_cnt,
-      min_key: sst.min_key.clone(),
-      max_key: sst.max_key.clone(),
-    });
-  }
-  LevelSnapshot { sst_li }
 }
 fn map_compact_err(shard_id: ShardId, stage: &str, err: CompactErr) -> Error {
   Error::Server(format!(
@@ -201,34 +188,6 @@ pub async fn sweep_expired_usage_reports<O: ObjStore>(
     req.start_after = page.next_cursor;
   }
   Ok(deleted)
-}
-async fn ensure_compaction_sst_floor<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  min_next_sst_id: u64,
-) -> CompactResult<()> {
-  if min_next_sst_id <= 1 {
-    return Ok(());
-  }
-  let key = store.next_sst_id_key()?;
-  let needs_bump = match store.inner().get(&key).await {
-    Ok(raw) => match <[u8; 8]>::try_from(raw.data.as_slice()) {
-      Ok(bytes) => u64::from_be_bytes(bytes) < min_next_sst_id,
-      Err(_) => {
-        log::warn!(
-          "anydbd: corrupt next_sst_id length {} at key={}",
-          raw.data.len(),
-          key.as_str()
-        );
-        return Err(CompactErr::CorruptFormat);
-      }
-    },
-    Err(ObjErr::NotFound) => true,
-    Err(err) => return Err(CompactErr::Unavailable(err.to_string().into())),
-  };
-  if needs_bump {
-    let _ = store.alloc_output_sst_id(min_next_sst_id).await?;
-  }
-  Ok(())
 }
 async fn publish_compacted_job_to_engine<O, D, C>(
   obj: &O,
@@ -436,6 +395,11 @@ where
       .await
       .map_err(|e| cerr("commit_ready", e))?;
     report.committed_jobs = committed.len();
+    if !committed.is_empty() {
+      cleanup_committed_output_stats(sched.store(), &committed)
+        .await
+        .map_err(|e| cerr("cleanup_output_stats", e))?;
+    }
   }
   let post_state = if report.reclaimed_jobs > 0 || report.committed_jobs > 0 {
     sched
@@ -503,6 +467,9 @@ where
         sweep_expired_usage_reports(sched.store(), &post_state.job_li, USAGE_REPORT_RETAIN_CNT)
           .await
           .map_err(|e| cerr("sweep_usage_reports", e))?;
+      sweep_stale_output_stats(sched.store(), &post_state.job_li)
+        .await
+        .map_err(|e| cerr("sweep_output_stats", e))?;
       gc_swept = true;
     }
   }

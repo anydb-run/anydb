@@ -6,7 +6,7 @@ pub struct PointGetExec<B: KvStore> {
   txn: SqlTxnHandle<B>,
   handle_li: Vec<Handle>,
   projection: Vec<ColId>,
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
   lock: Option<(LockStrength, LockWait)>,

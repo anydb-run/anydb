@@ -35,6 +35,16 @@ pub(super) async fn run_row_li(
         .map(|row| row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect())
         .collect(),
     ),
+    ExecOutput::FlatRowSet(flat) => {
+      let batch = flat.to_row_batch();
+      Ok(
+        batch
+          .row_li
+          .iter()
+          .map(|row| row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect())
+          .collect(),
+      )
+    }
     ExecOutput::Command { .. } | ExecOutput::CopyIn { .. } | ExecOutput::CopyOut { .. } => {
       Ok(Vec::new())
     }

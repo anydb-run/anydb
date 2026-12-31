@@ -95,6 +95,13 @@ pub(crate) struct IngestStreamReq<'a> {
   pub quota: Option<StreamQuotaCtx<'a>>,
 }
 
+struct PlainStreamWriteReq<'a> {
+  ok: &'a ObjKey,
+  declared_len: Option<u64>,
+  content_type: &'a str,
+  head_buf: Vec<u8>,
+}
+
 struct SsecStreamWriteReq<'a> {
   ok: &'a ObjKey,
   key: &'a [u8; 32],
@@ -436,10 +443,12 @@ impl<
     } else {
       self
         .stream_plain_into_obj(
-          &ok,
-          declared_len,
-          content_type,
-          head_buf,
+          PlainStreamWriteReq {
+            ok: &ok,
+            declared_len,
+            content_type,
+            head_buf,
+          },
           payload,
           digest_acc,
         )
@@ -488,13 +497,16 @@ impl<
 
   async fn stream_plain_into_obj(
     &self,
-    ok: &ObjKey,
-    declared_len: Option<u64>,
-    content_type: &str,
-    head_buf: Vec<u8>,
+    req: PlainStreamWriteReq<'_>,
     payload: ReqPayloadStream,
     digest_acc: PayloadDigestAcc,
   ) -> S3Result<StreamWriteParts> {
+    let PlainStreamWriteReq {
+      ok,
+      declared_len,
+      content_type,
+      head_buf,
+    } = req;
     let cond = put_cond_for_payload(false, content_type);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let payload_cell = RefCell::new(Some(payload));

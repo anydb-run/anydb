@@ -452,6 +452,19 @@ pub(super) async fn serve(listener: Listener, shared: Rc<BridgeShared>) -> io::R
                 .await
                 .map_err(io_other)?;
             }
+            Some(ExecOutput::FlatRowSet(flat)) => {
+              let batch = flat.to_row_batch();
+              let desc = row_description(&batch.col_li);
+              conn.write_frame(b'T', &desc).await.map_err(io_other)?;
+              for row in &batch.row_li {
+                let body = data_row(row.as_ref());
+                conn.write_frame(b'D', &body).await.map_err(io_other)?;
+              }
+              conn
+                .write_frame(b'C', &command_complete(&batch.cmd_tag))
+                .await
+                .map_err(io_other)?;
+            }
             Some(ExecOutput::Command { cmd_tag }) => {
               if cmd_tag.is_empty() {
                 conn.write_frame(b'I', &[]).await.map_err(io_other)?;

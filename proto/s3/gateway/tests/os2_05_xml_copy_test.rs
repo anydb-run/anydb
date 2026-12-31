@@ -155,15 +155,14 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cp-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cp-bkt/dir/hello%20world.txt",
       creds,
@@ -177,8 +176,7 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
 
   // CopyObject and UploadPartCopy share object_copy::parse_copy_source (percent-decoding & validation).
   let copy_res = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/dst-copy.txt",
     creds,
@@ -187,13 +185,20 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
   )
   .await;
   assert_eq!(copy_res.status, 200);
-  let dst_get = send_signed(addr, &host, "GET", "/cp-bkt/dst-copy.txt", creds, &[], b"").await;
+  let dst_get = send_signed(
+    (addr, &host),
+    "GET",
+    "/cp-bkt/dst-copy.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(dst_get.status, 200);
   assert_eq!(dst_get.body, b"copy-v1");
 
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/cp-bkt/mp-copy.txt?uploads",
     creds,
@@ -206,8 +211,7 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
 
   let part_path = format!("/cp-bkt/mp-copy.txt?partNumber=1&uploadId={upload_id}");
   let bad_part = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &part_path,
     creds,
@@ -219,8 +223,7 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
   assert!(bad_part.body_str().contains("<Code>InvalidArgument</Code>"));
 
   let up_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &part_path,
     creds,
@@ -235,8 +238,7 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/cp-bkt/mp-copy.txt?uploadId={upload_id}"),
     creds,
@@ -245,13 +247,12 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
   )
   .await;
   assert_eq!(comp.status, 200);
-  let mp_get = send_signed(addr, &host, "GET", "/cp-bkt/mp-copy.txt", creds, &[], b"").await;
+  let mp_get = send_signed((addr, &host), "GET", "/cp-bkt/mp-copy.txt", creds, &[], b"").await;
   assert_eq!(mp_get.status, 200);
   assert_eq!(mp_get.body, b"copy-v1");
 
   let bad_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/bad.txt",
     creds,
@@ -264,8 +265,7 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
 
   // HTTP DeleteObjects and CompleteMultipartUpload also reject DOCTYPE/ENTITY with 400 MalformedXML.
   let bad_xml_init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/cp-bkt/mp-badxml.txt?uploads",
     creds,
@@ -285,13 +285,12 @@ async fn os2_05_gateway_copy_source_and_upload_part_copy_unified_parser() {
       b"<!ENTITY xxe \"v\"><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag></Part></CompleteMultipartUpload>".as_slice(),
     ),
   ] {
-    let bad_xml_resp = send_signed(addr, &host, "POST", target, creds, &[], xml_payload).await;
+    let bad_xml_resp = send_signed((addr, &host), "POST", target, creds, &[], xml_payload).await;
     assert_eq!(bad_xml_resp.status, 400);
     assert!(bad_xml_resp.body_str().contains("<Code>MalformedXML</Code>"));
   }
   let abort_bad_xml = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/cp-bkt/mp-badxml.txt?uploadId={bad_xml_upload_id}"),
     creds,

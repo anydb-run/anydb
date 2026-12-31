@@ -119,19 +119,15 @@ impl<B: KvStore> IndexLookUpExec<B> {
       let mut row_cnt = 0usize;
       for (idx, (key, value)) in pair_li.into_iter().enumerate() {
         let is_last = idx == last_idx;
-        let (key, value) = if index.dedupe {
-          let entry = IndexEntry { key, value };
-          let decoded = index.spec.decode(&entry)?;
-          if !index.record_seen(decoded.handle, budget)? {
+        if index.dedupe {
+          let handle = index.spec.decode_handle_ref(&key, &value)?;
+          if !index.record_seen_ref(handle, budget)? {
             if is_last {
-              last_key = Some(entry.key);
+              last_key = Some(key);
             }
             continue;
           }
-          (entry.key, entry.value)
-        } else {
-          (key, value)
-        };
+        }
         index.spec.decode_covering_bytes_into(
           &key,
           &value,
@@ -156,7 +152,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
           }
           if !self.out_ty.is_empty() {
             let target = chunk.get_or_insert_with(|| {
-              DataChunk::with_lane_capacity(self.out_ty.clone(), pair_len - idx)
+              DataChunk::with_lane_capacity_shared(&self.out_ty, pair_len - idx)
             });
             target.push_owned_li(&cov.row_buf)?;
           }
@@ -181,7 +177,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
         return Ok(Some(DataChunk::with_row_cnt(Vec::new(), row_cnt)?));
       }
       let Some(chunk) = chunk else {
-        return Ok(Some(DataChunk::new(self.out_ty.clone())));
+        return Ok(Some(DataChunk::new_shared(&self.out_ty)));
       };
       return Ok(Some(chunk));
     }

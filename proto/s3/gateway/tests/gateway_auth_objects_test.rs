@@ -94,7 +94,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   assert_eq!(anon.status, 403);
   assert!(anon.body_str().contains("<Code>AccessDenied</Code>"));
 
-  let bad_sig = send_signed(addr1, &host1, "GET", "/", (&t1.ak, b"wrong"), &[], b"").await;
+  let bad_sig = send_signed((addr1, &host1), "GET", "/", (&t1.ak, b"wrong"), &[], b"").await;
   assert_eq!(bad_sig.status, 403);
   assert!(
     bad_sig
@@ -103,8 +103,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
 
   let bad_ak = send_signed(
-    addr1,
-    &host1,
+    (addr1, &host1),
     "GET",
     "/",
     ("AK00000000000000000000000000000000", b"x"),
@@ -148,12 +147,12 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
 
   // 2. Bucket CRUD & cross-tenant isolation for identical bucket names.
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/shared", t1.creds(), &[], b"")
+    send_signed((addr1, &host1), "PUT", "/shared", t1.creds(), &[], b"")
       .await
       .status,
     200
   );
-  let dup = send_signed(addr1, &host1, "PUT", "/shared", t1.creds(), &[], b"").await;
+  let dup = send_signed((addr1, &host1), "PUT", "/shared", t1.creds(), &[], b"").await;
   assert_eq!(dup.status, 409);
   assert!(
     dup
@@ -161,13 +160,13 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
       .contains("<Code>BucketAlreadyOwnedByYou</Code>")
   );
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/shared", t2.creds(), &[], b"")
+    send_signed((addr1, &host1), "PUT", "/shared", t2.creds(), &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/Bad_Bucket", t1.creds(), &[], b"")
+    send_signed((addr1, &host1), "PUT", "/Bad_Bucket", t1.creds(), &[], b"")
       .await
       .status,
     400
@@ -175,8 +174,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
 
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/secret.txt",
       t1.creds(),
@@ -189,8 +187,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/secret.txt",
       t2.creds(),
@@ -203,8 +200,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/secret.txt",
       t1.creds(),
@@ -217,8 +213,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/secret.txt",
       t2.creds(),
@@ -231,15 +226,14 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
 
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/t1-only", t1.creds(), &[], b"")
+    send_signed((addr1, &host1), "PUT", "/t1-only", t1.creds(), &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/t1-only/doc.txt",
       t1.creds(),
@@ -251,15 +245,14 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     200
   );
   assert_eq!(
-    send_signed(addr1, &host1, "HEAD", "/t1-only", t2.creds(), &[], b"")
+    send_signed((addr1, &host1), "HEAD", "/t1-only", t2.creds(), &[], b"")
       .await
       .status,
     404
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/stolen.txt",
       t2.creds(),
@@ -271,16 +264,23 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     404
   );
 
-  let lb2 = send_signed(addr1, &host1, "GET", "/", t2.creds(), &[], b"").await;
+  let lb2 = send_signed((addr1, &host1), "GET", "/", t2.creds(), &[], b"").await;
   assert_eq!(lb2.status, 200);
   assert!(lb2.body_str().contains("<Name>shared</Name>"));
   assert!(!lb2.body_str().contains("t1-only"));
 
   // RBAC: ro-user denied before grant, read allowed after grant, write denied.
   assert_eq!(
-    send_signed(addr1, &host1, "GET", "/t1-only/doc.txt", ro_creds, &[], b"")
-      .await
-      .status,
+    send_signed(
+      (addr1, &host1),
+      "GET",
+      "/t1-only/doc.txt",
+      ro_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     403
   );
   let t1_res = plane
@@ -298,15 +298,29 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     .await
     .unwrap();
   assert_eq!(
-    send_signed(addr1, &host1, "GET", "/t1-only/doc.txt", ro_creds, &[], b"")
-      .await
-      .body,
+    send_signed(
+      (addr1, &host1),
+      "GET",
+      "/t1-only/doc.txt",
+      ro_creds,
+      &[],
+      b""
+    )
+    .await
+    .body,
     b"only-t1"
   );
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/t1-only/w.txt", ro_creds, &[], b"no")
-      .await
-      .status,
+    send_signed(
+      (addr1, &host1),
+      "PUT",
+      "/t1-only/w.txt",
+      ro_creds,
+      &[],
+      b"no"
+    )
+    .await
+    .status,
     403
   );
 
@@ -314,8 +328,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   let vhost = format!("shared.s3.example.test:{}", addr1.port());
   assert_eq!(
     send_signed(
-      addr1,
-      &vhost,
+      (addr1, &vhost),
       "PUT",
       "/folder/hello%20world%2B1.txt",
       t1.creds(),
@@ -328,8 +341,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/folder/hello%20world%2B1.txt",
       t1.creds(),
@@ -371,8 +383,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   let exact_16k = vec![0x41u8; 16 * 1024];
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/exact16k.bin",
       t1.creds(),
@@ -424,8 +435,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     412
   );
   let etag_16k = send_signed(
-    addr1,
-    &host1,
+    (addr1, &host1),
     "HEAD",
     "/shared/exact16k.bin",
     t1.creds(),
@@ -438,8 +448,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   .to_owned();
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/exact16k.bin",
       t1.creds(),
@@ -469,8 +478,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   let large_64k: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/large.bin",
       t1.creds(),
@@ -495,8 +503,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   assert_eq!(obj_page.item_li.len(), 1);
 
   let range_resp = send_signed(
-    addr1,
-    &host1,
+    (addr1, &host1),
     "GET",
     "/shared/large.bin",
     t1.creds(),
@@ -512,8 +519,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/large.bin",
       t1.creds(),
@@ -531,8 +537,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     .collect();
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/big5m.bin",
       t1.creds(),
@@ -544,8 +549,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
     200
   );
   let big_get = send_signed(
-    addr1,
-    &host1,
+    (addr1, &host1),
     "GET",
     "/shared/big5m.bin",
     t1.creds(),
@@ -557,8 +561,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   assert_eq!(big_get.body, big_5m);
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "DELETE",
       "/shared/big5m.bin",
       t1.creds(),
@@ -573,8 +576,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   // Zero-copy CopyObject shares ObjStore blob; deleting original keeps copy readable!
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "PUT",
       "/shared/large-copy.bin",
       t1.creds(),
@@ -596,8 +598,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "DELETE",
       "/shared/large.bin",
       t1.creds(),
@@ -610,8 +611,7 @@ async fn s3_gateway_auth_isolation_buckets_objects_range_and_copy() {
   );
   assert_eq!(
     send_signed(
-      addr1,
-      &host1,
+      (addr1, &host1),
       "GET",
       "/shared/large-copy.bin",
       t1.creds(),

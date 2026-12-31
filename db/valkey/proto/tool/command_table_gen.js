@@ -90,6 +90,7 @@ const ACL_CATEGORY_LI = [
   DB_ID_POSITION = 0,
   DB_ID_KEYWORD = 1,
   MAX_FILE_LINE = 800,
+  MAX_CHUNK_SPEC = 65,
   // Channel rules are absent from the JSON catalogue: `CHANNEL_SPEC_MAP`
   // mirrors the `CMD_CHANNEL_*` entries registered in
   // ref/protocol/valkey/src/db.c.
@@ -566,10 +567,10 @@ const ACL_CATEGORY_LI = [
       '  },'
     ].join('\n')
   },
-  chunkText = (letter, spec_li, version) =>
+  chunkText = (chunk_name, spec_li, version) =>
     [
       '//! Generated command metadata for normalized names starting with `' +
-        letter.toUpperCase() +
+        chunk_name[0].toUpperCase() +
         '`.',
       '//!',
       '//! Metadata version: ' +
@@ -674,12 +675,23 @@ const ACL_CATEGORY_LI = [
     }
   },
   chunkGroup = (spec_li) => {
-    const group = new Map()
+    const by_letter = new Map()
     for (const spec of spec_li) {
       const letter = spec[0][0].toLowerCase(),
-        item_li = group.get(letter) ?? []
+        item_li = by_letter.get(letter) ?? []
       item_li.push(spec)
-      group.set(letter, item_li)
+      by_letter.set(letter, item_li)
+    }
+    const group = new Map()
+    for (const [letter, item_li] of by_letter) {
+      if (item_li.length <= MAX_CHUNK_SPEC) {
+        group.set(letter, item_li)
+        continue
+      }
+      let part = 1
+      for (let idx = 0; idx < item_li.length; idx += MAX_CHUNK_SPEC) {
+        group.set(letter + '_' + part++, item_li.slice(idx, idx + MAX_CHUNK_SPEC))
+      }
     }
     return group
   },
@@ -698,7 +710,7 @@ const ACL_CATEGORY_LI = [
     const core_cnt = spec_li.filter(([, , source]) => source === 'core').length,
       module_cnt = spec_li.length - core_cnt,
       chunk_map = chunkGroup(spec_li),
-      letter_li = [...chunk_map.keys()].sort(),
+      letter_li = [...chunk_map.keys()],
       text_map = new Map()
     for (const letter of letter_li) {
       const file = letter + '.rs',

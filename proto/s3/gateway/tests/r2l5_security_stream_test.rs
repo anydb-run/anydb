@@ -214,10 +214,8 @@ fn presign_at_unix_sec(
   method: &str,
   host: &str,
   path: &str,
-  ak: &str,
-  sk: &[u8],
-  unix_sec: i64,
-  expires_sec: u64,
+  (ak, sk): (&str, &[u8]),
+  (unix_sec, expires_sec): (i64, u64),
 ) -> String {
   let (year, month, day, hour, minute, second, _) = utc_components_from_secs(unix_sec);
   let date = format!("{year:04}{month:02}{day:02}");
@@ -316,7 +314,15 @@ struct Gw<'a> {
 
 impl<'a> Gw<'a> {
   async fn req(&self, method: &str, path: &str, hdrs: &[(&str, &str)], body: &[u8]) -> HttpResp {
-    send_signed(self.addr, &self.host, method, path, self.creds, hdrs, body).await
+    send_signed(
+      (self.addr, &self.host),
+      method,
+      path,
+      self.creds,
+      hdrs,
+      body,
+    )
+    .await
   }
 }
 
@@ -433,10 +439,8 @@ async fn r2l5_05_future_presign_missing_hash_header_and_policy_not_principal() {
     "GET",
     &host,
     "/sec-bkt/secret.txt",
-    &ak,
-    &sk,
-    now + 3600,
-    604_800,
+    (&ak, &sk),
+    (now + 3600, 604_800),
   );
   let future_resp = send_raw_http(
     addr,

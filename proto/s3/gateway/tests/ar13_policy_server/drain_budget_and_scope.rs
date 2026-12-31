@@ -313,16 +313,23 @@ async fn gateway_cleanup_scope_preserves_live_object_across_restart() {
   let (addr, host, stop, srv) = gw::start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
 
-  let mk_bkt = send_signed(addr, &host, "PUT", "/sc-bkt", creds, &[], b"").await;
+  let mk_bkt = send_signed((addr, &host), "PUT", "/sc-bkt", creds, &[], b"").await;
   assert_eq!(mk_bkt.status, 200);
-  let put = send_signed(addr, &host, "PUT", "/sc-bkt/keep.txt", creds, &[], b"live").await;
+  let put = send_signed(
+    (addr, &host),
+    "PUT",
+    "/sc-bkt/keep.txt",
+    creds,
+    &[],
+    b"live",
+  )
+  .await;
   assert_eq!(put.status, 200);
-  let miss = send_signed(addr, &host, "GET", "/sc-bkt/missing.txt", creds, &[], b"").await;
+  let miss = send_signed((addr, &host), "GET", "/sc-bkt/missing.txt", creds, &[], b"").await;
   assert_s3_err(&miss, 404, "NoSuchKey", "missing object");
 
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/sc-bkt/aborted?uploads",
     creds,
@@ -333,8 +340,7 @@ async fn gateway_cleanup_scope_preserves_live_object_across_restart() {
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("upload id");
   let part = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/sc-bkt/aborted?partNumber=1&uploadId={uid}"),
     creds,
@@ -344,8 +350,7 @@ async fn gateway_cleanup_scope_preserves_live_object_across_restart() {
   .await;
   assert_eq!(part.status, 200);
   let abort = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/sc-bkt/aborted?uploadId={uid}"),
     creds,
@@ -357,7 +362,7 @@ async fn gateway_cleanup_scope_preserves_live_object_across_restart() {
 
   let store = S3Store::new(kv, obj).expect("store");
   let _ = sweep_ok!(store);
-  let got = send_signed(addr, &host, "GET", "/sc-bkt/keep.txt", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/sc-bkt/keep.txt", creds, &[], b"").await;
   assert_eq!((got.status, got.body.as_slice()), (200, b"live".as_slice()));
 
   stop.trigger();
@@ -397,20 +402,20 @@ async fn gv1_24_partial_cleanup_error_not_swallowed_and_retired_obj_committed_be
   let (addr, host, stop, srv) = gw::start_gateway_with_obj(kv2.clone(), obj2.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ret-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ret-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   let big = vec![0x5a_u8; 300 * 1024];
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ret-bkt/big1.bin", creds, &[], &big)
+    send_signed((addr, &host), "PUT", "/ret-bkt/big1.bin", creds, &[], &big)
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ret-bkt/big2.bin", creds, &[], &big)
+    send_signed((addr, &host), "PUT", "/ret-bkt/big2.bin", creds, &[], &big)
       .await
       .status,
     200

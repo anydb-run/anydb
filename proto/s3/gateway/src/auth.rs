@@ -18,6 +18,7 @@ use hio_http_base::grammar::split_port;
 pub use crate::sigv4::{provision_s3_scoped_credential, revoke_s3_credential};
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
+  policy_cache::cache_principal_name,
   sigv4::{decode_scoped_cred, map_sigv4_err},
 };
 
@@ -121,6 +122,26 @@ fn decode_vhost_key(raw_path: &str) -> S3Result<Option<String>> {
   }
 }
 
+fn strip_vhost_suffix<'a>(host: &'a str, base_domain: Option<&str>) -> Option<&'a str> {
+  let base = base_domain
+    .map(|b| b.trim_matches('.'))
+    .filter(|b| !b.is_empty())
+    .unwrap_or("localhost");
+  let host_bytes = host.as_bytes();
+  let base_bytes = base.as_bytes();
+  let split = host_bytes.len().checked_sub(base_bytes.len() + 1)?;
+  if split == 0 || host_bytes.get(split) != Some(&b'.') {
+    return None;
+  }
+  if !host_bytes
+    .get(split + 1..)?
+    .eq_ignore_ascii_case(base_bytes)
+  {
+    return None;
+  }
+  host.get(..split)
+}
+
 /// Extracts optional vhost tenant slug and `(bucket, key)` using `<bucket>.<base_domain>` or
 /// `<bucket>.<tenant>.<base_domain>` (or `.localhost`), falling back to path-style `/{bucket}/{key}`.
 pub(crate) fn parse_s3_route(
@@ -133,40 +154,36 @@ pub(crate) fn parse_s3_route(
       .map(|(host, _)| host)
       .map_err(|err| S3Error::new(S3ErrCode::InvalidUri, err.text()))?;
     let host_clean = host.trim_matches(['[', ']']);
-    if host_clean.parse::<IpAddr>().is_err() {
-      let host_lower = host.to_ascii_lowercase();
-      let base_lower = base_domain
-        .map(|b| b.trim_matches('.').to_ascii_lowercase())
-        .filter(|b| !b.is_empty());
-      let suffix = match base_lower {
-        Some(base) => format!(".{base}"),
-        None => String::from(".localhost"),
-      };
-      if let Some(prefix) = host_lower.strip_suffix(&suffix)
-        && !prefix.is_empty()
+    if host_clean.parse::<IpAddr>().is_err()
+      && let Some(prefix) = strip_vhost_suffix(host, base_domain)
+    {
+      if !prefix.contains('.') {
+        let mut bucket = percent_decode(prefix)?;
+        bucket.make_ascii_lowercase();
+        return Ok(S3Route {
+          tenant_slug: None,
+          target: S3Target {
+            bucket: Some(bucket),
+            key: decode_vhost_key(raw_path)?,
+          },
+        });
+      }
+      if let Some((bucket_raw, slug_raw)) = prefix.rsplit_once('.')
+        && !bucket_raw.is_empty()
+        && !bucket_raw.contains('.')
+        && !slug_raw.is_empty()
       {
-        if !prefix.contains('.') {
-          return Ok(S3Route {
-            tenant_slug: None,
-            target: S3Target {
-              bucket: Some(percent_decode(prefix)?),
-              key: decode_vhost_key(raw_path)?,
-            },
-          });
-        }
-        if let Some((bucket_raw, slug_raw)) = prefix.rsplit_once('.')
-          && !bucket_raw.is_empty()
-          && !bucket_raw.contains('.')
-          && !slug_raw.is_empty()
-        {
-          return Ok(S3Route {
-            tenant_slug: Some(percent_decode(slug_raw)?),
-            target: S3Target {
-              bucket: Some(percent_decode(bucket_raw)?),
-              key: decode_vhost_key(raw_path)?,
-            },
-          });
-        }
+        let mut slug = percent_decode(slug_raw)?;
+        slug.make_ascii_lowercase();
+        let mut bucket = percent_decode(bucket_raw)?;
+        bucket.make_ascii_lowercase();
+        return Ok(S3Route {
+          tenant_slug: Some(slug),
+          target: S3Target {
+            bucket: Some(bucket),
+            key: decode_vhost_key(raw_path)?,
+          },
+        });
       }
     }
   }
@@ -313,50 +330,28 @@ pub(crate) fn now_secs() -> i64 {
   now_us() / 1_000_000
 }
 
-/// Synchronizes CDC on demand until `check_gate_fresh` observes an unexpired gate snapshot.
+/// Synchronizes CDC once when stale and verifies that `tenant_id` has a fresh gate snapshot.
 pub(crate) async fn check_gate_fresh_synced<S: KvStore + CdcSource + Clone>(
   plane: &TenantPlane<S>,
   tenant_id: TenantId,
 ) -> S3Result<TenantGate> {
-  for _ in 0..4 {
-    if plane.gate_is_stale() {
-      plane.sync_gate_cdc().await?;
-    }
-    match plane.check_gate_fresh(tenant_id) {
-      Ok(gate) => return Ok(gate),
-      Err(TenantError::GateBlocked) if plane.gate_is_stale() => continue,
-      Err(err) => return Err(err.into()),
-    }
+  if plane.gate_is_stale() {
+    plane.sync_gate_cdc().await?;
   }
-  plane.sync_gate_cdc().await?;
   Ok(plane.check_gate_fresh(tenant_id)?)
 }
 
-/// Ensures `plane`'s per-core gate and rule caches reflect the latest KV state for `tenant_id`.
-pub(crate) async fn refresh_tenant_state<S: KvStore + CdcSource + Clone>(
+async fn refresh_tenant_state_raw<S: KvStore + CdcSource + Clone>(
   plane: &TenantPlane<S>,
   tenant_id: TenantId,
-) -> S3Result<()> {
-  refresh_tenant_state_inner(plane, tenant_id).await
-}
-
-async fn refresh_tenant_state_inner<S: KvStore + CdcSource + Clone>(
-  plane: &TenantPlane<S>,
-  tenant_id: TenantId,
-) -> S3Result<()> {
+) -> Result<(), TenantError> {
   if plane.gate_is_stale() {
     plane.sync_gate_cdc().await?;
   }
   if plane.cached_gate_if_present(tenant_id).is_none()
-    || plane.cached_tenant(tenant_id).is_none()
+    || !plane.has_cached_tenant(tenant_id)
     || !plane.has_prepared_rules(tenant_id)
   {
-    plane.prepare_tenant(tenant_id).await?;
-  }
-  if plane.gate_is_stale() {
-    plane.sync_gate_cdc().await?;
-  }
-  if !plane.has_prepared_rules(tenant_id) {
     plane.prepare_tenant(tenant_id).await?;
   }
   if let Some(meta) = plane.cached_tenant(tenant_id) {
@@ -375,6 +370,16 @@ async fn refresh_tenant_state_inner<S: KvStore + CdcSource + Clone>(
     }
   }
   Ok(())
+}
+
+/// Ensures `plane`'s per-core gate and rule caches reflect the latest KV state for `tenant_id`.
+pub(crate) async fn refresh_tenant_state<S: KvStore + CdcSource + Clone>(
+  plane: &TenantPlane<S>,
+  tenant_id: TenantId,
+) -> S3Result<()> {
+  refresh_tenant_state_raw(plane, tenant_id)
+    .await
+    .map_err(S3Error::from)
 }
 
 const CRED_KIND_PERMANENT: u8 = 1;
@@ -462,9 +467,6 @@ async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
   plane: &TenantPlane<S>,
   access_key: &str,
 ) -> S3Result<CredentialLookup> {
-  if plane.gate_is_stale() {
-    plane.sync_gate_cdc().await?;
-  }
   let (tenant_id, lookup_key) = if let Some(ak) = decode_s3_access_key(access_key) {
     let tid = ak.tenant_id().ok_or_else(|| {
       S3Error::new(
@@ -500,14 +502,21 @@ async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
     (tid, access_key)
   };
 
-  if plane.load_tenant(tenant_id).await?.is_none() {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidAccessKeyId,
-      "access key tenant does not exist",
-    ));
+  // Preserve InvalidAccessKeyId on missing/retired tenants without paying an
+  // uncached load_tenant KV round-trip on warm cached requests.
+  if let Err(err) = refresh_tenant_state_raw(plane, tenant_id).await {
+    return Err(match err {
+      TenantError::NotFound => S3Error::new(
+        S3ErrCode::InvalidAccessKeyId,
+        "access key tenant does not exist",
+      ),
+      other => S3Error::from(other),
+    });
   }
-  refresh_tenant_state_inner(plane, tenant_id).await?;
-  let gate = check_gate_fresh_synced(plane, tenant_id).await?;
+  let gate = match plane.check_gate_fresh(tenant_id) {
+    Ok(gate) => gate,
+    Err(_) => check_gate_fresh_synced(plane, tenant_id).await?,
+  };
   if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
@@ -556,6 +565,7 @@ async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
   if !principal.enabled {
     return Err(denied("S3 principal is disabled"));
   }
+  cache_principal_name(plane, tenant_id, principal_id, &principal.name);
   Ok(CredentialLookup {
     tenant_id,
     principal,
@@ -665,9 +675,69 @@ pub(crate) fn anonymous_session_for_target(
   })
 }
 
-const BUCKET_SUBRESOURCES: &str = "notification,uploads,delete,location,cors,tagging,policy,policyStatus,publicAccessBlock,versioning,versions,lifecycle,encryption,object-lock,quota,usage";
-const BUCKET_LIST_PARAMS: &str = "list-type,prefix,delimiter,max-keys,continuation-token,start-after,marker,encoding-type,fetch-owner,key-marker,version-id-marker,max-uploads,upload-id-marker";
-const OBJECT_PARAMS: &str = "versionId,uploadId,partNumber,uploads,tagging,retention,legal-hold,attributes,max-parts,part-number-marker,encoding-type,response-content-type,response-content-language,response-expires,response-cache-control,response-content-disposition,response-content-encoding";
+fn is_allowed_object_param(key: &str) -> bool {
+  matches!(
+    key,
+    "versionId"
+      | "uploadId"
+      | "partNumber"
+      | "uploads"
+      | "tagging"
+      | "retention"
+      | "legal-hold"
+      | "attributes"
+      | "max-parts"
+      | "part-number-marker"
+      | "encoding-type"
+      | "response-content-type"
+      | "response-content-language"
+      | "response-expires"
+      | "response-cache-control"
+      | "response-content-disposition"
+      | "response-content-encoding"
+  )
+}
+
+fn is_allowed_bucket_subresource(key: &str) -> bool {
+  matches!(
+    key,
+    "notification"
+      | "uploads"
+      | "delete"
+      | "location"
+      | "cors"
+      | "tagging"
+      | "policy"
+      | "policyStatus"
+      | "publicAccessBlock"
+      | "versioning"
+      | "versions"
+      | "lifecycle"
+      | "encryption"
+      | "object-lock"
+      | "quota"
+      | "usage"
+  )
+}
+
+fn is_allowed_bucket_list_param(key: &str) -> bool {
+  matches!(
+    key,
+    "list-type"
+      | "prefix"
+      | "delimiter"
+      | "max-keys"
+      | "continuation-token"
+      | "start-after"
+      | "marker"
+      | "encoding-type"
+      | "fetch-owner"
+      | "key-marker"
+      | "version-id-marker"
+      | "max-uploads"
+      | "upload-id-marker"
+  )
+}
 
 fn is_passthrough_param(key: &str) -> bool {
   key == "x-id"
@@ -687,10 +757,9 @@ pub(crate) fn validate_query_params(
       continue;
     }
     let allowed = if has_key {
-      OBJECT_PARAMS.split(',').any(|p| p == k)
+      is_allowed_object_param(k)
     } else {
-      BUCKET_SUBRESOURCES.split(',').any(|p| p == k)
-        || (method == Method::Get && BUCKET_LIST_PARAMS.split(',').any(|p| p == k))
+      is_allowed_bucket_subresource(k) || (method == Method::Get && is_allowed_bucket_list_param(k))
     };
     if !allowed {
       return Err(S3Error::new(

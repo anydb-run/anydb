@@ -306,6 +306,8 @@ impl DkimPublicKey {
 #[derive(Debug)]
 pub struct DkimSigCheck<'a> {
   pub sig: Result<DkimSignature<'a>>,
+  /// Whether the resolved DKIM DNS TXT key record had `t=y` testing mode enabled.
+  pub testing: bool,
   pub result: Result<()>,
 }
 
@@ -385,6 +387,7 @@ pub fn verify_dkim_all<'a>(
     let Ok(sig_str) = str::from_utf8(hdr.line) else {
       outcomes.push(DkimSigCheck {
         sig: Err(Error::InvalidDkimTag),
+        testing: false,
         result: Err(Error::InvalidDkimTag),
       });
       continue;
@@ -394,20 +397,24 @@ pub fn verify_dkim_all<'a>(
       Err(err) => {
         outcomes.push(DkimSigCheck {
           sig: Err(err.clone()),
+          testing: false,
           result: Err(err),
         });
         continue;
       }
     };
     let buckets = bucket_map.get_or_insert_with(|| build_header_buckets(&header_li, false));
+    let mut testing = false;
     let res = resolve_txt(parsed.domain, parsed.selector)
       .and_then(|txt| DkimTxtRecord::parse_txt(&txt))
       .and_then(|rec| {
+        testing = rec.testing;
         verify_sig_constraints(&parsed, rec.strict_domain, opts)?;
         verify_dkim_parsed(buckets, body, &parsed, &rec.pub_key, opts)
       });
     outcomes.push(DkimSigCheck {
       sig: Ok(parsed),
+      testing,
       result: res,
     });
   }

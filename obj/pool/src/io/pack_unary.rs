@@ -6,7 +6,10 @@ use anydb_spi_obj::{
 };
 use crc32c_simd::Crc32cHasher;
 
-use super::{CasCommitInput, ChunkWriteReq, PreparedCasWrite, write::unary_pack_chunk_limit};
+use super::{
+  CasCommitInput, ChunkWriteReq, PreparedCasWrite,
+  write::{ShardDispatchBatch, unary_pack_chunk_limit},
+};
 use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
@@ -295,7 +298,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
     gc_guard.record_chunk(1);
     let (all_written, _margin, abandoned_inflight) = match self
-      .dispatch_shard_bufs(key, &prep, 0, pack.shard_li, shard_cond, Self::put_shard)
+      .dispatch_shard_bufs(
+        key,
+        &prep,
+        ShardDispatchBatch {
+          chunk_idx: 0,
+          shard_li: pack.shard_li,
+          shard_cond,
+        },
+        Self::put_shard,
+      )
       .await
     {
       Ok(res) => res,

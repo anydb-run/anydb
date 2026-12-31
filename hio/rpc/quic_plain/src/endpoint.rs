@@ -629,6 +629,18 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
     self.inner.cfg.max_udp
   }
 
+  /// Returns the shared `NetCore` driving this endpoint's UDP socket.
+  #[must_use]
+  pub fn net_core(&self) -> &NetCore<D> {
+    self.inner.sock.net_core()
+  }
+
+  /// Returns a copy of this endpoint's plaintext QUIC configuration.
+  #[must_use]
+  pub fn cfg(&self) -> PlainCfg {
+    self.inner.cfg
+  }
+
   /// Returns the probed runtime capabilities of this endpoint.
   pub fn caps(&self) -> EndpointCaps {
     self.inner.caps

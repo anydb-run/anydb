@@ -50,7 +50,15 @@ struct GwClient<'a> {
 
 impl<'a> GwClient<'a> {
   async fn call(&self, method: &str, target: &str, body: &[u8], expect: u16) -> HttpResp {
-    let resp = send_signed(self.addr, self.host, method, target, self.creds, &[], body).await;
+    let resp = send_signed(
+      (self.addr, self.host),
+      method,
+      target,
+      self.creds,
+      &[],
+      body,
+    )
+    .await;
     assert_eq!(
       resp.status,
       expect,
@@ -320,8 +328,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
   let host2 = addr2.to_string();
 
   let mp_get = send_signed(
-    addr2,
-    &host2,
+    (addr2, &host2),
     "GET",
     "/shared/events/mp.bin",
     t1.creds(),
@@ -335,8 +342,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
   assert_eq!(&mp_get.body[20 * 1024..], p2_data.as_slice());
   assert_eq!(
     send_signed(
-      addr2,
-      &host2,
+      (addr2, &host2),
       "GET",
       "/shared/secret.txt",
       t2.creds(),
@@ -348,16 +354,16 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     b"tenant2-secret"
   );
 
-  // Disabling S3 engine on Tenant 2 immediately blocks requests.
+  // Disabling S3 engine on Tenant 2 blocks requests once the CDC stale window elapses.
   plane
     .mutate_tenant(TenantId::ROOT, t2.tenant_id, |m| {
       m.engine_mask &= !EngineMask::one(EngineId::S3).expect("s3").raw();
     })
     .await
     .unwrap();
+  sleep(Duration::from_millis(60)).await;
   let t2_blocked = send_signed(
-    addr2,
-    &host2,
+    (addr2, &host2),
     "GET",
     "/shared/secret.txt",
     t2.creds(),
@@ -701,8 +707,7 @@ async fn fd1_19_20_notification_roundtrip_and_literal_key_filter() {
   let hdrs = [("if-none-match", "*")];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/nbkt/x.jpg",
       user.creds(),

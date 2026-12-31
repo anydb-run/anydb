@@ -16,6 +16,7 @@ use anydb_spi_tenant::{AuthSession, CapMask};
 use chunk_aead::{CHUNK_HDR_LEN, CHUNK_MAGIC, PartSpan, encode_mp_header, encode_mp_index_trailer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Response, StatusCode};
+use hio_exec::join_wave;
 
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
@@ -41,6 +42,15 @@ use crate::{
 };
 
 const PART_SCAN_BATCH: usize = 256;
+const PART_HEAD_CONCURRENCY: usize = 16;
+
+pub(crate) struct CompleteMultipartMaxBytesReq<'a> {
+  pub(crate) bucket: &'a str,
+  pub(crate) key: &'a str,
+  pub(crate) upload_id_raw: &'a str,
+  pub(crate) body: &'a [u8],
+  pub(crate) max_object_bytes: u64,
+}
 
 struct MultipartStreamSpec<'a> {
   final_ok: &'a ObjKey,
@@ -59,17 +69,6 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  async fn resolve_part_stored_len(&self, p: &MultipartPartRecord) -> S3Result<u64> {
-    if p.stored_byte > 0 {
-      return Ok(p.stored_byte);
-    }
-    let Some(coord) = p.blob_coord else {
-      return Ok(p.inline_data.len() as u64);
-    };
-    let ok = coord.to_obj_key()?;
-    Ok(self.obj.head(&ok).await?.size_byte)
-  }
-
   async fn verify_encrypted_part_header(
     &self,
     p: &MultipartPartRecord,
@@ -132,6 +131,7 @@ impl<
     let mut lower = mp_part_key(bucket_id, upload_id, req_parts[0].part_number);
     let mut req_idx = 0usize;
     let mut selected = Vec::with_capacity(req_parts.len());
+    let mut head_targets: Vec<(usize, ObjKey)> = Vec::new();
 
     while req_idx < req_parts.len() {
       let pairs = kv
@@ -173,8 +173,18 @@ impl<
             format!("part {} ETag mismatch", target.part_number),
           ));
         }
-        let stored_len = self.resolve_part_stored_len(&rec).await?;
-        selected.push((rec, stored_len));
+        if rec.stored_byte > 0 {
+          let stored_len = rec.stored_byte;
+          selected.push((rec, stored_len));
+        } else if let Some(coord) = rec.blob_coord {
+          let ok = coord.to_obj_key()?;
+          let idx = selected.len();
+          selected.push((rec, 0));
+          head_targets.push((idx, ok));
+        } else {
+          let inline_len = rec.inline_data.len() as u64;
+          selected.push((rec, inline_len));
+        }
         req_idx += 1;
       }
       if req_idx >= req_parts.len() {
@@ -188,6 +198,25 @@ impl<
       }
       last_key.push(0);
       lower = last_key;
+    }
+
+    if head_targets.len() == 1 {
+      if let Some((idx, ok)) = head_targets.pop() {
+        selected[idx].1 = self.obj.head(&ok).await?.size_byte;
+      }
+    } else if head_targets.len() > 1 {
+      let head_results = join_wave(
+        head_targets.into_iter().map(|(idx, ok)| async move {
+          let meta = self.obj.head(&ok).await?;
+          Ok::<_, S3Error>((idx, meta.size_byte))
+        }),
+        PART_HEAD_CONCURRENCY,
+      )
+      .await;
+      for res in head_results {
+        let (idx, size_byte) = res?;
+        selected[idx].1 = size_byte;
+      }
     }
     Ok(selected)
   }

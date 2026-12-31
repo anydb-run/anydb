@@ -1,5 +1,7 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
+use core::future::Future;
+
 use anydb_base::DatabaseId;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart, point_stat::PointKind};
 use anydb_spi_kv::KvStore;
@@ -19,6 +21,24 @@ mod pl_select;
 mod prepare;
 mod simple_stream;
 
+macro_rules! run_keyed {
+  ($sess:expr, $fut:expr) => {{
+    let mail_key = $sess.mail_key();
+    #[cfg(feature = "cron")]
+    let cron_key = $sess.cron_key();
+    let fut = $fut;
+    #[cfg(feature = "cron")]
+    {
+      keyed_mail_future(mail_key, keyed_cron_future(cron_key, fut)).await
+    }
+    #[cfg(not(feature = "cron"))]
+    {
+      keyed_mail_future(mail_key, fut).await
+    }
+  }};
+}
+
+// Session keys and future wrappers for asynchronous mail/cron replay.
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
   async fn abort_simple_batch(&mut self) -> PgResult<()> {
     let reset = self
@@ -46,6 +66,76 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       log::warn!("simple batch table lock release failed: {lock_err:?}");
     }
     Err(err)
+  }
+
+  #[inline]
+  fn can_skip_clean_sync(&self) -> bool {
+    self.txn.shared.is_none()
+      && self.txn.after_trigger.borrow().is_clean()
+      && self.txn.notify_buf.is_empty()
+      && self.txn.index_overlay.borrow().is_empty()
+      && self.txn.pending_routine_li.is_empty()
+      && self.txn.plugin_txn.is_none()
+      && self.engine.cluster.advisory.held_cnt() == 0
+      && self.guc.undo_li.is_empty()
+      && self.plan.cursor.is_empty()
+      && !self.has_table_lock_work()
+  }
+
+  #[inline]
+  fn recycle_named_portals(&mut self) {
+    if self.plan.portal.len() <= usize::from(self.plan.portal.contains_key("")) {
+      return;
+    }
+    let unnamed = self.plan.portal.remove("");
+    let mut drained = take(&mut self.plan.portal);
+    for (_, mut portal) in drained.drain() {
+      if let Some(cache) = portal.clear_keep_cap() {
+        self.recycle_output_cache(cache);
+      }
+    }
+    self.plan.portal = drained;
+    if let Some(portal) = unnamed {
+      self.plan.portal.insert(String::new(), portal);
+    }
+  }
+
+  pub(super) async fn execute_simple_mode<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+    flat: bool,
+  ) -> PgResult<Vec<ExecOutput<'s>>> {
+    run_keyed!(
+      self,
+      Box::pin(async move {
+        self.env.stmt_now_micro = now_us();
+        let metric = Rc::clone(&self.env.metric);
+        let _active = metric.enter_active();
+        let engine = Rc::clone(&self.engine);
+        let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+        // A new statement supersedes any `COPY TO STDOUT` cursor the client
+        // left unread, whose scan and autocommit transaction must end first.
+        self.reap_copy_out(timeout).await;
+        let prep = self
+          .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
+          .await;
+        if let Err(diag) = prep {
+          let _ = pinned(|| self.abort_statement()).await;
+          Self::finish_execution(&engine, session_pid, timeout).await;
+          return Err(diag);
+        }
+        if abort.is_aborted() {
+          let _ = pinned(|| self.abort_statement()).await;
+          Self::finish_execution(&engine, session_pid, timeout).await;
+          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+        }
+        let result = Box::pin(self.execute_simple_inner(sql, timeout, abort, flat)).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        result
+      })
+    )
   }
 }
 
@@ -121,43 +211,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
-    #[cfg(feature = "cron")]
-    let cron_key = self.cron_key();
-    let mail_key = self.mail_key();
-    let fut = Box::pin(async move {
-      self.env.stmt_now_micro = now_us();
-      let metric = Rc::clone(&self.env.metric);
-      let _active = metric.enter_active();
-      let engine = Rc::clone(&self.engine);
-      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      // A new statement supersedes any `COPY TO STDOUT` cursor the client
-      // left unread, whose scan and autocommit transaction must end first.
-      self.reap_copy_out(timeout).await;
-      let prep = self
-        .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
-        .await;
-      if let Err(diag) = prep {
-        let _ = pinned(|| self.abort_statement()).await;
-        Self::finish_execution(&engine, session_pid, timeout).await;
-        return Err(diag);
-      }
-      if abort.is_aborted() {
-        let _ = pinned(|| self.abort_statement()).await;
-        Self::finish_execution(&engine, session_pid, timeout).await;
-        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
-      }
-      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort)).await;
-      Self::finish_execution(&engine, session_pid, timeout).await;
-      result
-    });
-    #[cfg(feature = "cron")]
-    {
-      keyed_mail_future(mail_key, keyed_cron_future(cron_key, fut)).await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(mail_key, fut).await
-    }
+    self.execute_simple_mode(sql, timeout, abort, false).await
   }
 
   async fn execute_simple_stream<'s>(
@@ -166,24 +220,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<SimpleStreamStart<'s>> {
-    let mail_key = self.mail_key();
-    #[cfg(feature = "cron")]
-    {
-      let key = self.cron_key();
-      keyed_mail_future(
-        mail_key,
-        keyed_cron_future(key, self.execute_simple_stream_inner(sql, timeout, abort)),
-      )
-      .await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(
-        mail_key,
-        self.execute_simple_stream_inner(sql, timeout, abort),
-      )
-      .await
-    }
+    run_keyed!(
+      self,
+      self.execute_simple_stream_inner(sql, timeout, abort, false)
+    )
+  }
+
+  async fn execute_simple_stream_flat<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<SimpleStreamStart<'s>> {
+    run_keyed!(
+      self,
+      self.execute_simple_stream_inner(sql, timeout, abort, true)
+    )
   }
 
   async fn next_simple_chunk<'s>(
@@ -191,20 +243,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<SimpleStreamChunk<'s>> {
-    let mail_key = self.mail_key();
-    #[cfg(feature = "cron")]
-    {
-      let key = self.cron_key();
-      keyed_mail_future(
-        mail_key,
-        keyed_cron_future(key, self.next_simple_chunk_inner(timeout, abort)),
-      )
-      .await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(mail_key, self.next_simple_chunk_inner(timeout, abort)).await
-    }
+    run_keyed!(self, self.next_simple_chunk_inner(timeout, abort))
   }
 
   async fn abort_simple_stream(&mut self) {
@@ -232,7 +271,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     // An implicit pipeline owns the transaction opened by its first statement.
     // Keep the unnamed portal slot so its flat/param buffers are reused across
     // statements, while clearing its active binding and recycling its cache.
-    self.plan.portal.retain(|name, _| name.is_empty());
+    self.recycle_named_portals();
     let recycled = self
       .plan
       .portal
@@ -247,6 +286,16 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
   }
 
   async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
+    if (commit || self.txn.state == TransactionStatus::Idle)
+      && self.txn.state != TransactionStatus::FailedTransaction
+      && self.can_skip_clean_sync()
+    {
+      self.txn.read_only = false;
+      self.txn.explicit = false;
+      self.txn.start = None;
+      self.txn.state = TransactionStatus::Idle;
+      return Ok(());
+    }
     if commit {
       if self.txn.shared.is_some() && self.txn.after_trigger.borrow().has_pending_deferred() {
         let abort_source = AbortSource::new();
@@ -410,24 +459,23 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
-    let mail_key = self.mail_key();
-    #[cfg(feature = "cron")]
-    {
-      let key = self.cron_key();
-      keyed_mail_future(
-        mail_key,
-        keyed_cron_future(key, self.execute_portal(portal, max_row, timeout, abort)),
-      )
-      .await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(
-        mail_key,
-        self.execute_portal(portal, max_row, timeout, abort),
-      )
-      .await
-    }
+    run_keyed!(
+      self,
+      self.execute_portal(portal, max_row, timeout, abort, false)
+    )
+  }
+
+  async fn execute_portal_flat<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    run_keyed!(
+      self,
+      self.execute_portal(portal, max_row, timeout, abort, true)
+    )
   }
 
   async fn wait_notification(&mut self, abort: &AbortToken) {
@@ -485,13 +533,16 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       .map(|(name, _)| name.clone())
       .collect();
     for key in portal_key_li {
-      if let Some(mut removed) = self.plan.portal.remove(&key)
-        && let Some(stream) = removed.stream.take()
-      {
-        if !stream.explicit {
-          drop_budget = Some(stream.budget);
+      if let Some(mut removed) = self.plan.portal.remove(&key) {
+        if let Some(cache) = removed.cache.take() {
+          self.recycle_output_cache(cache);
         }
-        drop(stream);
+        if let Some(stream) = removed.stream.take() {
+          if !stream.explicit {
+            drop_budget = Some(stream.budget);
+          }
+          drop(stream);
+        }
       }
     }
     if let Some(budget) = drop_budget
@@ -504,14 +555,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
   }
 
   async fn close_portal(&mut self, portal: &str) -> PgResult<()> {
-    if let Some(mut removed) = self.plan.portal.remove(portal)
-      && let Some(stream) = removed.stream.take()
-    {
-      let explicit = stream.explicit;
-      let budget = stream.budget;
-      drop(stream);
-      if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-        pinned(|| self.discard_idle_txn(budget)).await;
+    if let Some(mut removed) = self.plan.portal.remove(portal) {
+      if let Some(cache) = removed.cache.take() {
+        self.recycle_output_cache(cache);
+      }
+      if let Some(stream) = removed.stream.take() {
+        let explicit = stream.explicit;
+        let budget = stream.budget;
+        drop(stream);
+        if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
+          pinned(|| self.discard_idle_txn(budget)).await;
+        }
       }
     }
     Ok(())
@@ -589,10 +643,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    #[cfg(feature = "cron")]
-    let cron_key = self.cron_key();
-    let mail_key = self.mail_key();
-    let fut = async {
+    run_keyed!(self, async {
       if abort.is_aborted() {
         if let Some(mut state) = self.output.copy_in_state.take() {
           self.copy_in_discard(&mut state.decoder).await;
@@ -621,15 +672,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
           Err(diag)
         }
       }
-    };
-    #[cfg(feature = "cron")]
-    {
-      keyed_mail_future(mail_key, keyed_cron_future(cron_key, fut)).await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(mail_key, fut).await
-    }
+    })
   }
 
   async fn next_copy_out(
@@ -637,10 +680,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<CopyOutStep> {
-    #[cfg(feature = "cron")]
-    let cron_key = self.cron_key();
-    let mail_key = self.mail_key();
-    let fut = async {
+    run_keyed!(self, async {
       if abort.is_aborted() {
         self.discard_copy_out(timeout).await;
         return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
@@ -668,49 +708,33 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
           Err(diag)
         }
       }
-    };
-    #[cfg(feature = "cron")]
-    {
-      keyed_mail_future(mail_key, keyed_cron_future(cron_key, fut)).await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(mail_key, fut).await
-    }
+    })
   }
 
   async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
-    #[cfg(feature = "cron")]
-    let cron_key = self.cron_key();
-    let mail_key = self.mail_key();
-    let fut = Box::pin(async move {
-      let Some(mut state) = self.output.copy_in_state.take() else {
-        return Err(pg_error(
-          SQLSTATE_PROTOCOL_VIOLATION,
-          "COPY FROM STDIN is not active",
-        ));
-      };
-      let outcome = self
-        .copy_in_finish_stream(&state.payload, &mut state.decoder, timeout, abort)
-        .await;
-      // Discard the remaining COPY stream state before marking the transaction
-      // failed so a failed `mark_failed` never leaks the decoder.
-      if outcome.is_err() {
-        self.copy_in_discard(&mut state.decoder).await;
-        if self.txn.state == TransactionStatus::InTransaction {
-          self.mark_failed().await?;
+    run_keyed!(
+      self,
+      Box::pin(async move {
+        let Some(mut state) = self.output.copy_in_state.take() else {
+          return Err(pg_error(
+            SQLSTATE_PROTOCOL_VIOLATION,
+            "COPY FROM STDIN is not active",
+          ));
+        };
+        let outcome = self
+          .copy_in_finish_stream(&state.payload, &mut state.decoder, timeout, abort)
+          .await;
+        // Discard the remaining COPY stream state before marking the transaction
+        // failed so a failed `mark_failed` never leaks the decoder.
+        if outcome.is_err() {
+          self.copy_in_discard(&mut state.decoder).await;
+          if self.txn.state == TransactionStatus::InTransaction {
+            self.mark_failed().await?;
+          }
         }
-      }
-      outcome
-    });
-    #[cfg(feature = "cron")]
-    {
-      keyed_mail_future(mail_key, keyed_cron_future(cron_key, fut)).await
-    }
-    #[cfg(not(feature = "cron"))]
-    {
-      keyed_mail_future(mail_key, fut).await
-    }
+        outcome
+      })
+    )
   }
 
   async fn copy_in_abort(&mut self) -> PgResult<()> {

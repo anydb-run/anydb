@@ -446,7 +446,8 @@ fn r2l6_04_init_region_fault_preserves_old_region_and_cleans_tmp() {
   let dir = Path::new("/r2l6_04_atomic_init");
 
   exec.block_on(hio_exec::cold_pin(|| async {
-    let cfg = RegionCfg::new(dir, 2, 4 * hio_buf::io_align() as u64)
+    let align = hio_buf::io_align();
+    let cfg = RegionCfg::new(dir, 2, 5 * align as u64)
       .with_direct(false)
       .with_write_buf_byte(0);
     let cache = RegionCache::open(
@@ -463,10 +464,9 @@ fn r2l6_04_init_region_fault_preserves_old_region_and_cleans_tmp() {
         .await
         .expect("fill r0");
     }
-    cache
-      .put(b"r1-start", &[0x44_u8; 3072])
-      .await
-      .expect("rotate r1");
+    // Leave r0 at 4*align (< 5*align) so rotating onto a 2*align entry exercises fresh .tmp reclaim.
+    let r1_start = vec![0x44_u8; align + 128];
+    cache.put(b"r1-start", &r1_start).await.expect("rotate r1");
     for i in 0_u8..2 {
       cache
         .put(&[b'b', i], &[0x55_u8; 3072])

@@ -1,12 +1,85 @@
 //! Read-only and mutating `ObjStore` trait surface for `DiskObjStore`.
 
 use anydb_spi_obj::{
-  Checksum, DeleteCond, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq, VolStore,
+  Checksum, DeleteCond, DeleteMatch, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr,
+  ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq, VolStore,
 };
 use anydb_spi_type::Epoch;
 
-use crate::{cfg::SyncPolicy, seg_io::read_frame_header_at, store::DiskObjStore};
+use crate::{
+  cfg::{SyncPolicy, acquire_cached_lock_file},
+  seal::SEAL_RESERVE_BYTES,
+  seg_io::{FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, read_frame_header_at},
+  seg_proto::BITROT_BLOCK_BYTES,
+  store::{DiskObjStore, map_io},
+};
+
+/// Conservative upper bound reserved for object key bytes in a single segment frame (`u16::MAX`).
+const MAX_STREAM_KEY_RESERVE: u64 = u16::MAX as u64;
+
+/// Computes the exact maximum raw payload bytes that fit in one segment of `seg_bytes`
+/// after reserving segment header, frame header, max key length, bitrot trailer, and seal footer.
+#[must_use]
+pub(crate) fn calc_max_stream_obj_bytes(seg_bytes: u64) -> u64 {
+  let fixed_overhead = SEGMENT_HEADER_LEN
+    .saturating_add(FRAME_HEADER_LEN)
+    .saturating_add(MAX_STREAM_KEY_RESERVE)
+    .saturating_add(SEAL_RESERVE_BYTES as u64);
+  let stored_budget = seg_bytes
+    .saturating_sub(fixed_overhead)
+    .min(u64::from(u32::MAX));
+  let blk = BITROT_BLOCK_BYTES as u64;
+  if stored_budget <= blk {
+    return stored_budget;
+  }
+  // Payloads above `BITROT_BLOCK_BYTES` always append at least 2 block CRCs (8 bytes).
+  if stored_budget < blk.saturating_add(9) {
+    return blk;
+  }
+  let blk_stride = blk.saturating_add(4);
+  let full_blks = stored_budget / blk_stride;
+  let rem = stored_budget % blk_stride;
+  if rem <= 4 {
+    full_blks.saturating_mul(blk)
+  } else {
+    full_blks.saturating_mul(blk).saturating_add(rem - 4)
+  }
+}
+
+impl<V: VolStore> DiskObjStore<V> {
+  fn should_refresh_shared_fence_cache(&self) -> bool {
+    self.handle_lease.is_shared() && !self.sync_group.staged.borrow().active
+  }
+
+  async fn refresh_shared_fence_cache(&self) -> ObjResult<()> {
+    let _reload = self.reload_gate.lock().await;
+    self
+      .lock_acquire_cnt
+      .set(self.lock_acquire_cnt.get().saturating_add(1));
+    let _file = acquire_cached_lock_file(&self.lock_file, map_io).await?;
+    let _ = self.reload_catalog_state_only().await?;
+    Ok(())
+  }
+
+  // `obj_gen` starts at 1, so `DeleteMatch::IfVersion(0)` is a read-only fence probe that can
+  // never match or delete a live entry and must bypass the write queue, WAL repair, and flushes.
+  async fn verify_fence_probe(&self, cond: &DeleteCond) -> ObjResult<bool> {
+    let Some(fence) = cond.fence.as_ref() else {
+      return Ok(false);
+    };
+    if self.should_refresh_shared_fence_cache() {
+      Box::pin(self.refresh_shared_fence_cache()).await?;
+    }
+    let cur_fence = self.current_fence_locked(&fence.scope);
+    if fence.epoch < cur_fence {
+      return Err(ObjErr::StaleEpoch {
+        expected: cur_fence,
+        actual: fence.epoch,
+      });
+    }
+    Ok(false)
+  }
+}
 
 impl<V: VolStore> ObjStore for DiskObjStore<V> {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
@@ -84,6 +157,9 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
   }
 
   async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    if cond.match_cond == DeleteMatch::IfVersion(0) {
+      return self.verify_fence_probe(&cond).await;
+    }
     if self.cfg.sync_policy == SyncPolicy::Buffered {
       Box::pin(self.delete_inner(key, cond)).await
     } else {
@@ -110,5 +186,10 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
     } else {
       Box::pin(self.fence_sync_group(scope, epoch)).await
     }
+  }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    let seg_bytes = self.vol_meta.borrow().seg_bytes;
+    Some(calc_max_stream_obj_bytes(seg_bytes))
   }
 }

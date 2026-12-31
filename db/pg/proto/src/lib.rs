@@ -40,7 +40,7 @@ mod value;
 pub use auth::{MD5_PASSWORD_LEN, Md5Password, md5_password};
 pub use be::{
   BeMessage, CopyResponse, DataRowFieldList, ErrorResponse, FieldDescription, Severity,
-  TransactionStatus,
+  TransactionStatus, encode_flat_data_row,
 };
 pub use buf::WireBuf;
 pub use error::{ProtoError, Result};
@@ -68,11 +68,11 @@ pub use scram_sha256::{
   ServerSecret, random_nonce, random_salt,
 };
 pub use spi::{
-  AuthLookup, BindReq, CopyOutStart, CopyOutStep, ExecOutput, GucDelta, GucSetting,
-  NotificationItem, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, RowBatch,
-  SessionCopySpi, SessionExecSpi, SessionGucSpi, SessionLifecycleSpi, SessionNotifySpi,
-  SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi, StmtDescription, conn_limit_exceeded,
-  is_repl_cmd, pg_error,
+  AuthLookup, BindReq, CopyOutStart, CopyOutStep, ExecOutput, FLAT_NULL_START, FlatRowBatch,
+  GucDelta, GucSetting, NotificationItem, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome,
+  ReplStreamSpi, RowBatch, SessionCopySpi, SessionExecSpi, SessionGucSpi, SessionLifecycleSpi,
+  SessionNotifySpi, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi, StmtDescription,
+  conn_limit_exceeded, is_repl_cmd, pg_error,
 };
 pub use sqlstate::SqlState;
 pub use startup::{

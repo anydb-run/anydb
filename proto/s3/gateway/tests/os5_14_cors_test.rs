@@ -90,26 +90,36 @@ impl CdcSource for CorsScanCountKvStore {
   }
 }
 
-async fn send_preflight(
-  addr: SocketAddr,
-  host: &str,
-  path: &str,
-  origin: &str,
-  req_method: &str,
-  req_headers: Option<&str>,
-  extra_headers: &[(&str, &str)],
-) -> HttpResp {
+struct PreflightReq<'a> {
+  path: &'a str,
+  origin: &'a str,
+  method: &'a str,
+  req_headers: Option<&'a str>,
+  extra_headers: &'a [(&'a str, &'a str)],
+}
+
+async fn send_preflight(addr: SocketAddr, host: &str, p: PreflightReq<'_>) -> HttpResp {
   let mut req = format!(
-    "OPTIONS {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: {req_method}\r\n"
+    "OPTIONS {} HTTP/1.1\r\nHost: {host}\r\nOrigin: {}\r\nAccess-Control-Request-Method: {}\r\n",
+    p.path, p.origin, p.method
   );
-  if let Some(hdrs) = req_headers {
+  if let Some(hdrs) = p.req_headers {
     req.push_str(&format!("Access-Control-Request-Headers: {hdrs}\r\n"));
   }
-  for (k, v) in extra_headers {
+  for (k, v) in p.extra_headers {
     req.push_str(&format!("{k}: {v}\r\n"));
   }
   req.push_str("Connection: close\r\n\r\n");
   send_raw_http(addr, req.as_bytes(), false).await
+}
+
+async fn put_ok(addr: SocketAddr, host: &str, path: &str, creds: (&str, &[u8]), body: &[u8]) {
+  assert_eq!(
+    send_signed((addr, host), "PUT", path, creds, &[], body)
+      .await
+      .status,
+    200
+  );
 }
 
 fn assert_cors_actual_headers(resp: &HttpResp, expected_origin: &str, expected_expose: &str) {
@@ -153,12 +163,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   let reader_creds = (r_ak.as_str(), b"sec-ro".as_slice());
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/web-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/web-bkt", creds, b"").await;
 
   let cors_xml = br#"<CORSConfiguration>
     <CORSRule>
@@ -174,12 +179,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
       <MaxAgeSeconds>600</MaxAgeSeconds>
     </CORSRule>
   </CORSConfiguration>"#;
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/web-bkt?cors", creds, &[], cors_xml)
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/web-bkt?cors", creds, cors_xml).await;
 
   let origin = "https://sdk.example";
   let expose = "ETag, x-amz-version-id";
@@ -190,11 +190,13 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   let pre_init = send_preflight(
     addr,
     &host,
-    &format!("{target_path}?uploads"),
-    origin,
-    "POST",
-    Some(req_hdrs),
-    &[],
+    PreflightReq {
+      path: &format!("{target_path}?uploads"),
+      origin,
+      method: "POST",
+      req_headers: Some(req_hdrs),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(pre_init.status, 200);
@@ -211,11 +213,13 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   let pre_evil = send_preflight(
     addr,
     &host,
-    target_path,
-    origin,
-    "PUT",
-    Some("x-amz-date, x-evil-header"),
-    &[],
+    PreflightReq {
+      path: target_path,
+      origin,
+      method: "PUT",
+      req_headers: Some("x-amz-date, x-evil-header"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_s3_err(&pre_evil, 403, "AccessDenied", "evil header preflight");
@@ -223,8 +227,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
 
   // 2. Full browser multipart upload sequence on the exact same Host and path.
   let init_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("{target_path}?uploads"),
     creds,
@@ -246,19 +249,20 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   let pre_part = send_preflight(
     addr,
     &host,
-    &part_target,
-    origin,
-    "PUT",
-    Some("x-amz-date, x-amz-content-sha256, authorization"),
-    &[],
+    PreflightReq {
+      path: &part_target,
+      origin,
+      method: "PUT",
+      req_headers: Some("x-amz-date, x-amz-content-sha256, authorization"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(pre_part.status, 200);
   assert_eq!(pre_part.header("access-control-allow-origin"), Some(origin));
 
   let part_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &part_target,
     creds,
@@ -278,8 +282,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
   );
   let complete_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("{target_path}?uploadId={upload_id}"),
     creds,
@@ -292,8 +295,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
 
   // 3. Error responses (404 NoSuchKey, 403 AccessDenied, 412 PreconditionFailed) carry CORS headers.
   let err_404 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/web-bkt/missing.txt",
     creds,
@@ -305,8 +307,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   assert_cors_actual_headers(&err_404, origin, expose);
 
   let err_403_rbac = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     target_path,
     reader_creds,
@@ -318,8 +319,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   assert_cors_actual_headers(&err_403_rbac, origin, expose);
 
   let err_403_sig = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     target_path,
     (ak.as_str(), b"wrong-secret".as_slice()),
@@ -331,8 +331,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   assert_cors_actual_headers(&err_403_sig, origin, expose);
 
   let err_412 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     target_path,
     creds,
@@ -352,20 +351,17 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
       <ExposeHeader>ETag</ExposeHeader>
     </CORSRule>
   </CORSConfiguration>"#;
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/web-bkt?cors", creds, &[], wild_cors)
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/web-bkt?cors", creds, wild_cors).await;
   let anon_pre = send_preflight(
     addr,
     &host,
-    target_path,
-    "https://evil.com",
-    "GET",
-    Some("x-amz-date"),
-    &[],
+    PreflightReq {
+      path: target_path,
+      origin: "https://evil.com",
+      method: "GET",
+      req_headers: Some("x-amz-date"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(anon_pre.status, 200);
@@ -377,8 +373,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   );
 
   let cred_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     target_path,
     creds,
@@ -400,8 +395,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
   );
 
   let star_err = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/web-bkt/missing.txt",
     creds,
@@ -429,12 +423,7 @@ async fn ar111_01_origin_pattern_boundaries_and_xml_validation() {
   let creds = (ak.as_str(), sk.as_slice());
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/pat-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/pat-bkt", creds, b"").await;
 
   // Reject malformed AllowedOrigin patterns at PUT ?cors with 400 MalformedXML.
   for bad_origin in [
@@ -450,8 +439,7 @@ async fn ar111_01_origin_pattern_boundaries_and_xml_validation() {
       "<CORSConfiguration><CORSRule><AllowedOrigin>{bad_origin}</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"
     );
     let r = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pat-bkt?cors",
       creds,
@@ -470,12 +458,7 @@ async fn ar111_01_origin_pattern_boundaries_and_xml_validation() {
       <ExposeHeader>ETag</ExposeHeader>
     </CORSRule>
   </CORSConfiguration>"#;
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/pat-bkt?cors", creds, &[], sub_cors)
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/pat-bkt?cors", creds, sub_cors).await;
 
   for bypass_origin in [
     "https://evil.com/?x=.example.com",
@@ -487,17 +470,18 @@ async fn ar111_01_origin_pattern_boundaries_and_xml_validation() {
     let pre = send_preflight(
       addr,
       &host,
-      "/pat-bkt/k",
-      bypass_origin,
-      "GET",
-      Some("x-amz-date"),
-      &[],
+      PreflightReq {
+        path: "/pat-bkt/k",
+        origin: bypass_origin,
+        method: "GET",
+        req_headers: Some("x-amz-date"),
+        extra_headers: &[],
+      },
     )
     .await;
     assert_s3_err(&pre, 403, "AccessDenied", bypass_origin);
     let actual = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/pat-bkt/k",
       creds,
@@ -511,11 +495,13 @@ async fn ar111_01_origin_pattern_boundaries_and_xml_validation() {
   let ok_pre = send_preflight(
     addr,
     &host,
-    "/pat-bkt/k",
-    "https://app.example.com",
-    "GET",
-    Some("x-amz-date"),
-    &[],
+    PreflightReq {
+      path: "/pat-bkt/k",
+      origin: "https://app.example.com",
+      method: "GET",
+      req_headers: Some("x-amz-date"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(ok_pre.status, 200);
@@ -539,12 +525,7 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   let creds_b = (ak_b.as_str(), sk_b.as_slice());
   let (addr, host, stop, srv) = start_gateway(kv.clone(), Some("s3.local")).await;
 
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/vh-bkt", creds_a, &[], b"")
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/vh-bkt", creds_a, b"").await;
   let cors_xml = br#"<CORSConfiguration>
     <CORSRule>
       <AllowedOrigin>https://app.example</AllowedOrigin>
@@ -555,12 +536,7 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
       <ExposeHeader>ETag</ExposeHeader>
     </CORSRule>
   </CORSConfiguration>"#;
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/vh-bkt?cors", creds_a, &[], cors_xml)
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/vh-bkt?cors", creds_a, cors_xml).await;
 
   let origin = "https://app.example";
   let double_host = format!("vh-bkt.acme.s3.local:{}", addr.port());
@@ -570,11 +546,13 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   let pre_double = send_preflight(
     addr,
     &double_host,
-    "/obj.txt",
-    origin,
-    "PUT",
-    Some("x-amz-date, x-amz-content-sha256, authorization"),
-    &[],
+    PreflightReq {
+      path: "/obj.txt",
+      origin,
+      method: "PUT",
+      req_headers: Some("x-amz-date, x-amz-content-sha256, authorization"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(pre_double.status, 200);
@@ -584,8 +562,7 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   );
 
   let put_double = send_signed(
-    addr,
-    &double_host,
+    (addr, &double_host),
     "PUT",
     "/obj.txt",
     creds_a,
@@ -599,17 +576,18 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   let pre_single = send_preflight(
     addr,
     &single_host,
-    "/obj.txt",
-    origin,
-    "GET",
-    Some("x-amz-date, authorization"),
-    &[],
+    PreflightReq {
+      path: "/obj.txt",
+      origin,
+      method: "GET",
+      req_headers: Some("x-amz-date, authorization"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(pre_single.status, 200);
   let get_single = send_signed(
-    addr,
-    &single_host,
+    (addr, &single_host),
     "GET",
     "/obj.txt",
     creds_a,
@@ -625,19 +603,20 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   let pre_conflict = send_preflight(
     addr,
     &double_host,
-    "/obj.txt",
-    origin,
-    "GET",
-    None,
-    &[("x-anydb-tenant", "beta")],
+    PreflightReq {
+      path: "/obj.txt",
+      origin,
+      method: "GET",
+      req_headers: None,
+      extra_headers: &[("x-anydb-tenant", "beta")],
+    },
   )
   .await;
   assert_s3_err(&pre_conflict, 403, "AccessDenied", "conflicting tenant");
 
   // 3. AR111_02: vhost mismatch (tenant B creds on tenant A vhost) must NOT leak tenant A CORS headers.
   let mismatch_resp = send_signed(
-    addr,
-    &double_host,
+    (addr, &double_host),
     "GET",
     "/obj.txt",
     creds_b,
@@ -653,15 +632,9 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   );
 
   // 4. AR111_02: tenant B (no CORS) receiving 404/403 on same-named bucket never gets tenant A CORS.
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/vh-bkt", creds_b, &[], b"")
-      .await
-      .status,
-    200
-  );
+  put_ok(addr, &host, "/vh-bkt", creds_b, b"").await;
   let b_404 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/vh-bkt/missing",
     creds_b,
@@ -687,26 +660,8 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
 
   // 6. AR111_02: DELETE /{bucket} purges OBJ_CORS_ROUTE keys; 20 tenants with 19 deleted lets remaining bucket pass.
   let (rs, re) = cors_route_bucket_range("del-route-bkt");
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/del-route-bkt", creds_a, &[], b"")
-      .await
-      .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "PUT",
-      "/del-route-bkt?cors",
-      creds_a,
-      &[],
-      cors_xml
-    )
-    .await
-    .status,
-    200
-  );
+  put_ok(addr, &host, "/del-route-bkt", creds_a, b"").await;
+  put_ok(addr, &host, "/del-route-bkt?cors", creds_a, cors_xml).await;
   let before_del = ok_or_fail(
     raw_kv
       .scan(&KeyRange::forward(rs.clone(), re.clone(), 16), None, None)
@@ -715,7 +670,7 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   );
   assert_eq!(before_del.len(), 1);
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/del-route-bkt", creds_a, &[], b"")
+    send_signed((addr, &host), "DELETE", "/del-route-bkt", creds_a, &[], b"")
       .await
       .status,
     204
@@ -746,21 +701,11 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   }
   for (idx, (ak, sk)) in tenants_creds.iter().enumerate() {
     let c = (ak.as_str(), sk.as_slice());
-    assert_eq!(
-      send_signed(addr, &host, "PUT", "/shared-20", c, &[], b"")
-        .await
-        .status,
-      200
-    );
-    assert_eq!(
-      send_signed(addr, &host, "PUT", "/shared-20?cors", c, &[], cors_xml)
-        .await
-        .status,
-      200
-    );
+    put_ok(addr, &host, "/shared-20", c, b"").await;
+    put_ok(addr, &host, "/shared-20?cors", c, cors_xml).await;
     if idx != 16 {
       assert_eq!(
-        send_signed(addr, &host, "DELETE", "/shared-20", c, &[], b"")
+        send_signed((addr, &host), "DELETE", "/shared-20", c, &[], b"")
           .await
           .status,
         204
@@ -780,11 +725,13 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   let pre_17 = send_preflight(
     addr,
     &host,
-    "/shared-20/item",
-    origin,
-    "GET",
-    Some("x-amz-date"),
-    &[],
+    PreflightReq {
+      path: "/shared-20/item",
+      origin,
+      method: "GET",
+      req_headers: Some("x-amz-date"),
+      extra_headers: &[],
+    },
   )
   .await;
   assert_eq!(pre_17.status, 200);

@@ -32,6 +32,12 @@ const LIFECYCLE_SCAN_PAGE: usize = 128;
 const LIFECYCLE_PAGES_PER_ROUND: usize = 32;
 const LIFECYCLE_CONFLICT_RETRIES: u8 = 8;
 
+struct LifecycleEvalCtx<'a, SFn> {
+  eval_now_ms: u64,
+  should_stop: &'a SFn,
+  rem_pages: &'a Cell<Option<usize>>,
+}
+
 struct VersionedExpireReq<'a, SFn> {
   bucket_id: u64,
   owner: Option<&'a (TenantId, ResourceRecord)>,
@@ -168,8 +174,14 @@ impl<
   ) -> S3Result<usize> {
     let kv = self.plane.store();
     let rem_pages = Cell::new(Some(LIFECYCLE_PAGES_PER_ROUND));
+    let ctx = LifecycleEvalCtx {
+      eval_now_ms,
+      should_stop,
+      rem_pages: &rem_pages,
+    };
     let mut actions = 0usize;
-    let mut cursor = self.load_lifecycle_cursor().await?;
+    let initial_cursor = self.load_lifecycle_cursor().await?;
+    let mut cursor = initial_cursor.clone();
 
     if cursor.is_paused() {
       let bucket_id = cursor.last_bucket_id;
@@ -184,24 +196,21 @@ impl<
         && let Ok(cfg) = icode::decode::<LifecycleConfig>(&raw)
       {
         actions += self
-          .apply_bucket_lifecycle(
-            bucket_id,
-            &cfg,
-            eval_now_ms,
-            should_stop,
-            &rem_pages,
-            &mut cursor,
-          )
+          .apply_bucket_lifecycle(bucket_id, &cfg, &ctx, &mut cursor)
           .await?;
         if cursor.is_paused() {
-          self.save_lifecycle_cursor(&cursor).await?;
+          self
+            .save_lifecycle_cursor_if_changed(&initial_cursor, &cursor)
+            .await?;
           return Ok(actions);
         }
       } else {
         cursor.finish_bucket(bucket_id);
       }
       if should_stop() || !has_page_budget(&rem_pages) {
-        self.save_lifecycle_cursor(&cursor).await?;
+        self
+          .save_lifecycle_cursor_if_changed(&initial_cursor, &cursor)
+          .await?;
         return Ok(actions);
       }
     }
@@ -270,18 +279,13 @@ impl<
             continue;
           };
           actions += self
-            .apply_bucket_lifecycle(
-              bucket_id,
-              &cfg,
-              eval_now_ms,
-              should_stop,
-              &rem_pages,
-              &mut cursor,
-            )
+            .apply_bucket_lifecycle(bucket_id, &cfg, &ctx, &mut cursor)
             .await?;
           handled_bucket = Some(bucket_id);
           if cursor.is_paused() {
-            self.save_lifecycle_cursor(&cursor).await?;
+            self
+              .save_lifecycle_cursor_if_changed(&initial_cursor, &cursor)
+              .await?;
             return Ok(actions);
           }
         }
@@ -289,7 +293,9 @@ impl<
           if let Some(bucket_id) = handled_bucket {
             cursor.finish_bucket(bucket_id);
           }
-          self.save_lifecycle_cursor(&cursor).await?;
+          self
+            .save_lifecycle_cursor_if_changed(&initial_cursor, &cursor)
+            .await?;
           return Ok(actions);
         }
         if let Some(bucket_id) = handled_bucket {
@@ -312,14 +318,26 @@ impl<
         scan_start = next_start;
       }
     }
-    if wrapped {
-      self
-        .save_lifecycle_cursor(&LifecycleScanCursor::default())
-        .await?;
+    let next_cursor = if wrapped {
+      LifecycleScanCursor::default()
     } else {
-      self.save_lifecycle_cursor(&cursor).await?;
-    }
+      cursor
+    };
+    self
+      .save_lifecycle_cursor_if_changed(&initial_cursor, &next_cursor)
+      .await?;
     Ok(actions)
+  }
+
+  async fn save_lifecycle_cursor_if_changed(
+    &self,
+    initial: &LifecycleScanCursor,
+    next: &LifecycleScanCursor,
+  ) -> S3Result<()> {
+    if next != initial {
+      self.save_lifecycle_cursor(next).await?;
+    }
+    Ok(())
   }
 
   async fn resolve_bucket_resource(
@@ -357,11 +375,14 @@ impl<
     &self,
     bucket_id: u64,
     cfg: &LifecycleConfig,
-    eval_now_ms: u64,
-    should_stop: &SFn,
-    rem_pages: &Cell<Option<usize>>,
+    ctx: &LifecycleEvalCtx<'_, SFn>,
     cursor: &mut LifecycleScanCursor,
   ) -> S3Result<usize> {
+    let LifecycleEvalCtx {
+      eval_now_ms,
+      should_stop,
+      rem_pages,
+    } = *ctx;
     let resuming = cursor.last_bucket_id == bucket_id && cursor.is_paused();
     let active_rules: Vec<&LifecycleRule> = cfg
       .rules

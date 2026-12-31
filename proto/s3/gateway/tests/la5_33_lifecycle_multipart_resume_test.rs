@@ -180,7 +180,7 @@ async fn create_bucket(
   versioning: bool,
 ) {
   assert_eq!(
-    send_signed(addr, host, "PUT", &format!("/{name}"), creds, &[], b"")
+    send_signed((addr, host), "PUT", &format!("/{name}"), creds, &[], b"")
       .await
       .status,
     200
@@ -188,8 +188,7 @@ async fn create_bucket(
   if versioning {
     assert_eq!(
       send_signed(
-        addr,
-        host,
+        (addr, host),
         "PUT",
         &format!("/{name}?versioning"),
         creds,
@@ -203,8 +202,7 @@ async fn create_bucket(
   }
   assert_eq!(
     send_signed(
-      addr,
-      host,
+      (addr, host),
       "PUT",
       &format!("/{name}?lifecycle"),
       creds,
@@ -409,6 +407,43 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
   let creds = (ak.as_str(), sk.as_slice());
   let srv = spawn_local(async move { bound.serve().await });
 
+  assert_eq!(
+    send_signed((addr, &host), "PUT", "/la533-0", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+  assert_eq!(
+    send_signed((addr, &host), "PUT", "/la533-1", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  let r0 = plane
+    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "la533-0")
+    .await
+    .expect("lookup bucket 0")
+    .expect("bucket 0");
+  let r1 = plane
+    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "la533-1")
+    .await
+    .expect("lookup bucket 1")
+    .expect("bucket 1");
+  assert_ne!(
+    r0.resource_id, r1.resource_id,
+    "test buckets must have distinct resource ids"
+  );
+  let (first_name, first_bucket, later_name, later_bucket) = if r0.resource_id < r1.resource_id {
+    ("la533-0", r0, "la533-1", r1)
+  } else {
+    ("la533-1", r1, "la533-0", r0)
+  };
+  assert!(
+    first_bucket.resource_id < later_bucket.resource_id,
+    "first bucket must sort before later bucket"
+  );
+
   let mixed_xml = br#"<LifecycleConfiguration>
     <Rule>
       <ID>abort-tmp</ID>
@@ -424,7 +459,32 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
       <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>
     </Rule>
   </LifecycleConfiguration>"#;
-  create_bucket(addr, &host, creds, "la533-a", mixed_xml, true).await;
+  assert_eq!(
+    send_signed(
+      (addr, &host),
+      "PUT",
+      &format!("/{first_name}?versioning"),
+      creds,
+      &[],
+      br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#,
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      (addr, &host),
+      "PUT",
+      &format!("/{first_name}?lifecycle"),
+      creds,
+      &[],
+      mixed_xml
+    )
+    .await
+    .status,
+    200
+  );
   let later_xml = br#"<LifecycleConfiguration>
     <Rule>
       <ID>expire-exp</ID>
@@ -433,29 +493,25 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
       <Expiration><Days>1</Days></Expiration>
     </Rule>
   </LifecycleConfiguration>"#;
-  create_bucket(addr, &host, creds, "la533-b", later_xml, false).await;
-
-  let bucket_a = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "la533-a")
+  assert_eq!(
+    send_signed(
+      (addr, &host),
+      "PUT",
+      &format!("/{later_name}?lifecycle"),
+      creds,
+      &[],
+      later_xml
+    )
     .await
-    .expect("lookup a")
-    .expect("bucket a");
-  let bucket_b = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "la533-b")
-    .await
-    .expect("lookup b")
-    .expect("bucket b");
-  assert!(
-    bucket_a.resource_id < bucket_b.resource_id,
-    "bucket a must sort before later bucket b"
+    .status,
+    200
   );
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
-      "/la533-a/obj/old.txt",
+      &format!("/{first_name}/obj/old.txt"),
       creds,
       &[],
       b"old"
@@ -466,10 +522,9 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
-      "/la533-b/exp/old.txt",
+      &format!("/{later_name}/exp/old.txt"),
       creds,
       &[],
       b"old"
@@ -484,7 +539,7 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
     uploads.push((idx + 1, format!("other/{idx:05}.dat")));
   }
   uploads.push((3969, String::from("tmp/tail.bin")));
-  seed_uploads(&base, bucket_a.resource_id, &uploads).await;
+  seed_uploads(&base, first_bucket.resource_id, &uploads).await;
 
   let eval_now_ms = SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -496,7 +551,10 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
     .sweep_lifecycle_at(eval_now_ms)
     .await
     .expect("round one sweep");
-  assert_eq!(actions, 0, "round one stalls inside bucket a upload scan");
+  assert_eq!(
+    actions, 0,
+    "round one stalls inside first bucket upload scan"
+  );
   assert!(
     kv.scan_count() <= 32,
     "round one must stay within 32 pages, used {}",
@@ -505,24 +563,24 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
   assert!(
     base
       .get(
-        &object_current_key(bucket_a.resource_id, "obj/old.txt"),
+        &object_current_key(first_bucket.resource_id, "obj/old.txt"),
         None,
         None,
       )
       .await
-      .expect("probe a object")
+      .expect("probe first object")
       .is_some(),
     "version stage must not run before upload scan completes"
   );
   assert!(
     base
       .get(
-        &object_current_key(bucket_b.resource_id, "exp/old.txt"),
+        &object_current_key(later_bucket.resource_id, "exp/old.txt"),
         None,
         None,
       )
       .await
-      .expect("probe b object")
+      .expect("probe later object")
       .is_some(),
     "later bucket must not be reached in round one"
   );
@@ -544,20 +602,36 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
   );
   assert!(
     base
-      .get(&mp_upload_key(bucket_a.resource_id, 3969), None, None)
+      .get(&mp_upload_key(first_bucket.resource_id, 3969), None, None)
       .await
-      .expect("probe a tail")
+      .expect("probe first tail")
       .is_none(),
-    "bucket a tail upload must be aborted in round two"
+    "first bucket tail upload must be aborted in round two"
   );
-  let get_a = send_signed(addr, &host, "GET", "/la533-a/obj/old.txt", creds, &[], b"").await;
+  let get_first = send_signed(
+    (addr, &host),
+    "GET",
+    &format!("/{first_name}/obj/old.txt"),
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(
-    get_a.status, 404,
+    get_first.status, 404,
     "version stage must run after resumed upload scan completes"
   );
-  let get_b = send_signed(addr, &host, "GET", "/la533-b/exp/old.txt", creds, &[], b"").await;
+  let get_later = send_signed(
+    (addr, &host),
+    "GET",
+    &format!("/{later_name}/exp/old.txt"),
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(
-    get_b.status, 404,
+    get_later.status, 404,
     "later bucket must be reachable in round two"
   );
 
@@ -565,7 +639,7 @@ async fn la5_33_mixed_rules_transition_to_version_stage_and_reach_later_buckets(
   // the bucket is not parked as retired and later bucket scans stay possible.
   assert!(
     base
-      .get(&cleanup_bucket_key(bucket_b.resource_id), None, None)
+      .get(&cleanup_bucket_key(later_bucket.resource_id), None, None)
       .await
       .expect("probe retired")
       .is_none()

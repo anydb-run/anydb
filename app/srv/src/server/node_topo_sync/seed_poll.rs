@@ -9,6 +9,8 @@ use hio_exec::try_now_ns;
 
 use super::wire_to_sync_payload;
 #[cfg(any(
+  feature = "role-obj",
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -27,6 +29,8 @@ use crate::server::node_topo::{
 pub(in crate::server) enum SeedRpcCallErr {
   /// Abort polling immediately and surface this error.
   #[cfg(any(
+    feature = "role-obj",
+    feature = "role-consensus",
     feature = "role-kv",
     feature = "role-sql",
     feature = "role-s3",
@@ -223,6 +227,8 @@ pub(in crate::server) async fn poll_topo_seed_once<S: TopoSeedPollSource>(
         }
       },
       #[cfg(any(
+        feature = "role-obj",
+        feature = "role-consensus",
         feature = "role-kv",
         feature = "role-sql",
         feature = "role-s3",

@@ -58,15 +58,14 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/df1-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/df1-bkt", creds, &[], b"")
         .await
         .status,
       200
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/df1-bkt?versioning",
         creds,
@@ -87,8 +86,7 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
     let csum_b64 = S3ChecksumAlg::Sha256.compute_b64(&payload);
 
     let put_resp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/df1-bkt/{key_name}"),
       creds,
@@ -267,15 +265,14 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/etag-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/etag-bkt", creds, &[], b"")
         .await
         .status,
       200
     );
 
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/etag-bkt/mp.bin?uploads",
       creds,
@@ -292,8 +289,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       }
     };
     let p1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/etag-bkt/mp.bin?partNumber=1&uploadId={uid}"),
       creds,
@@ -310,8 +306,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part></CompleteMultipartUpload>"
     );
     let comp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/etag-bkt/mp.bin?uploadId={uid}"),
       creds,
@@ -355,7 +350,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     ok_or_fail(txn.delete(ex_key), "delete ex");
     ok_or_fail(txn.commit(&fences, None).await, "commit del ex");
 
-    let head = send_signed(addr, &host, "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
+    let head = send_signed((addr, &host), "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
     assert_eq!(head.status, 200);
     assert_eq!(
       head.header("etag"),
@@ -363,8 +358,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     );
 
     let attrs = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/etag-bkt/mp.bin?attributes",
       creds,
@@ -379,8 +373,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     );
 
     let bad_attr = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/etag-bkt/missing.bin?attributes",
       creds,

@@ -34,6 +34,14 @@ use crate::{
   xml_config::parse_tagging_header,
 };
 
+/// Request inputs of one `CopyObject` operation with optional size cap.
+pub(crate) struct CopyObjectReq<'a> {
+  pub(crate) dst_bucket: &'a str,
+  pub(crate) dst_key: &'a str,
+  pub(crate) copy_source: &'a str,
+  pub(crate) max_object_bytes: Option<u64>,
+}
+
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -46,11 +54,14 @@ impl<
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
-    dst_bucket: &str,
-    dst_key: &str,
-    copy_source: &str,
-    max_object_bytes: Option<u64>,
+    req: CopyObjectReq<'_>,
   ) -> S3Result<Response> {
+    let CopyObjectReq {
+      dst_bucket,
+      dst_key,
+      copy_source,
+      max_object_bytes,
+    } = req;
     validate_object_key(dst_key)?;
     let (src_bucket, src_key, src_ver) = parse_copy_source(copy_source)?;
     validate_object_key(&src_key)?;

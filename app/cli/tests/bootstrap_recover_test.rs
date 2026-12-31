@@ -200,7 +200,9 @@ mod unix_tests {
       | AdminUdsRequest::CacheResize { .. }
       | AdminUdsRequest::WitnessStatus
       | AdminUdsRequest::WitnessAddCandidate { .. }
-      | AdminUdsRequest::WitnessBeginReconfig { .. } => AdminUdsResponse {
+      | AdminUdsRequest::WitnessBeginReconfig { .. }
+      | AdminUdsRequest::WitnessAddCandidateEndpoints { .. }
+      | AdminUdsRequest::WitnessBeginReconfigEndpoints { .. } => AdminUdsResponse {
         ok: false,
         message: String::from("unsupported admin operation in test mock"),
         api_token: None,

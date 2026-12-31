@@ -132,6 +132,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> PgCronSqlSession
     let return_message = match outputs.last() {
       Some(ExecOutput::Command { cmd_tag }) => Box::from(cmd_tag.as_ref()),
       Some(ExecOutput::RowSet(batch)) => format!("SELECT {}", batch.row_li.len()).into(),
+      Some(ExecOutput::FlatRowSet(batch)) => format!("SELECT {}", batch.row_cnt).into(),
       _ => Box::from(""),
     };
     Ok(CronExecOutcome {

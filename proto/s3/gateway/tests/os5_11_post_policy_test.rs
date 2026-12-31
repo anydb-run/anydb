@@ -110,9 +110,7 @@ async fn send_streaming_32mib_post(
   host: &str,
   target: &str,
   fields: &[(&str, &str)],
-  filename: &str,
-  file_ct: &str,
-  total_bytes: usize,
+  (filename, file_ct, total_bytes): (&str, &str, usize),
 ) -> (HttpResp, [u8; 32]) {
   let mut prefix = Vec::new();
   for &(name, val) in fields {
@@ -173,7 +171,7 @@ async fn os5_11_post_policy_32mib_streaming_and_vhost_location() {
 
   let (addr, host, stop, srv) = start_gateway_with_obj(kv, obj.clone(), Some("s3.local")).await;
 
-  let mk = send_signed(addr, &host, "PUT", "/post-bkt", creds, &[], b"").await;
+  let mk = send_signed((addr, &host), "PUT", "/post-bkt", creds, &[], b"").await;
   assert_eq!(mk.status, 200);
 
   let (date, amz_date) = amz_date_now();
@@ -210,9 +208,7 @@ async fn os5_11_post_policy_32mib_streaming_and_vhost_location() {
     &host,
     "/post-bkt",
     &fields,
-    "big file.bin",
-    "application/octet-stream",
-    total_32m,
+    ("big file.bin", "application/octet-stream", total_32m),
   )
   .await;
   assert_eq!(resp.status, 201, "32MiB POST body={}", resp.body_str());
@@ -235,8 +231,7 @@ async fn os5_11_post_policy_32mib_streaming_and_vhost_location() {
 
   // Verify 32 MiB GET roundtrip SHA-256 and metadata match.
   let get_32m = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/post-bkt/uploads/big%20file.bin",
     creds,
@@ -300,7 +295,7 @@ async fn os5_11_post_policy_rejects_expired_tampered_bounds_extra_duplicates_and
 
   let (addr, host, stop, srv) = start_gateway_with_obj(kv, obj.clone(), None).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/rej-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/rej-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -579,7 +574,7 @@ async fn os5_11_post_policy_status_codes_redirect_cors_and_no_regression() {
 
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mode-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mode-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -593,7 +588,7 @@ async fn os5_11_post_policy_status_codes_redirect_cors_and_no_regression() {
     <ExposeHeader>Location</ExposeHeader>
   </CORSRule></CORSConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mode-bkt?cors", creds, &[], cors_xml)
+    send_signed((addr, &host), "PUT", "/mode-bkt?cors", creds, &[], cors_xml)
       .await
       .status,
     200
@@ -721,8 +716,7 @@ async fn os5_11_post_policy_status_codes_redirect_cors_and_no_regression() {
 
   // 4. Verify PUT and POST ?delete have zero regressions.
   let put_ok = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/mode-bkt/put-keep.txt",
     creds,
@@ -733,7 +727,15 @@ async fn os5_11_post_policy_status_codes_redirect_cors_and_no_regression() {
   assert_eq!(put_ok.status, 200);
   let del_xml =
     b"<Delete><Object><Key>st200.txt</Key></Object><Object><Key>st204.txt</Key></Object></Delete>";
-  let del_ok = send_signed(addr, &host, "POST", "/mode-bkt?delete", creds, &[], del_xml).await;
+  let del_ok = send_signed(
+    (addr, &host),
+    "POST",
+    "/mode-bkt?delete",
+    creds,
+    &[],
+    del_xml,
+  )
+  .await;
   assert_eq!(del_ok.status, 200);
   assert!(xml_tag(del_ok.body_str(), "Deleted").is_some());
 

@@ -157,7 +157,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ar32-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/ar32-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -185,8 +185,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   obj.state.put_stream_chunk_lens.borrow_mut().clear();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar32-bkt/ssec-1m.bin",
       creds,
@@ -205,8 +204,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
     write_chunks
   );
   let got_1m = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ar32-bkt/ssec-1m.bin",
     creds,
@@ -223,8 +221,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
     .collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ar32-bkt/ssec-5m.bin",
       creds,
@@ -237,8 +234,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   );
   obj.state.range_read_calls.set(0);
   let got_5m = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/ar32-bkt/ssec-5m.bin",
     creds,
@@ -256,8 +252,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
 
   // 3. 8-part SSECMP01 (> 4 MiB total, 12 chunks per part) stops range_read after dropping on chunk #1.
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/ar32-bkt/mp8.bin?uploads",
     creds,
@@ -274,8 +269,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
       .map(|i| ((i.wrapping_mul(part_num as usize + 5) + part_num as usize) & 0xFF) as u8)
       .collect();
     let up = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/ar32-bkt/mp8.bin?partNumber={part_num}&uploadId={uid}"),
       creds,
@@ -292,8 +286,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   comp_xml.push_str("</CompleteMultipartUpload>");
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/ar32-bkt/mp8.bin?uploadId={uid}"),
       creds,

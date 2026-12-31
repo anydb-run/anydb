@@ -69,7 +69,7 @@ async fn init_upload(
   creds: (&str, &[u8]),
 ) -> String {
   let target = format!("/{bucket}/{}?uploads", uri_encode(key, false));
-  let resp = send_signed(addr, host, "POST", &target, creds, &[], b"").await;
+  let resp = send_signed((addr, host), "POST", &target, creds, &[], b"").await;
   assert_eq!(resp.status, 200, "init upload {key}: {}", resp.body_str());
   xml_tag(resp.body_str(), "UploadId").expect("UploadId")
 }
@@ -82,7 +82,7 @@ async fn list_uploads_ok(
   creds: (&str, &[u8]),
 ) -> HttpResp {
   let target = format!("/{bucket}?{query}");
-  let resp = send_signed(addr, host, "GET", &target, creds, &[], b"").await;
+  let resp = send_signed((addr, host), "GET", &target, creds, &[], b"").await;
   assert_eq!(resp.status, 200, "GET {target}: {}", resp.body_str());
   resp
 }
@@ -192,7 +192,7 @@ pub(crate) async fn run() {
   let creds = (ak.as_str(), sk.as_slice());
 
   let bucket = "fd1-uploads";
-  let create = send_signed(addr, &host, "PUT", &format!("/{bucket}"), creds, &[], b"").await;
+  let create = send_signed((addr, &host), "PUT", &format!("/{bucket}"), creds, &[], b"").await;
   assert_eq!(create.status, 200, "create bucket");
 
   let _u_a = init_upload(addr, &host, bucket, "a", creds).await;
@@ -352,8 +352,7 @@ pub(crate) async fn run() {
   );
 
   let missing_key = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{bucket}?uploads&prefix=z&upload-id-marker={u_z_1}"),
     creds,

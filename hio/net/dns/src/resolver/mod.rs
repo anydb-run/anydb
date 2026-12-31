@@ -27,27 +27,38 @@ use std::{
   rc::Rc,
 };
 
+use dns_wire::Message;
 use fastrand::Rng;
 use hio_exec::SystemClock;
 use hio_net::NetCore;
 use hio_trait::{Clock, UdpDriver};
 use ihash::{HashMap, HashMapExt};
+use smallvec::SmallVec;
 
 use self::future::ResolveFuture;
 use crate::{
   AddrList,
   cache::{Answer, DnsCache, Leg, NegKind, QueryKey},
-  codec::{AddrQType, DnsReply, RCODE_NXDOMAIN, txid_rng_seed},
+  codec::{
+    AddrQType, DnsReply, MAX_CACHE_TTL_SEC, MAX_CNAME_DEPTH, RCODE_NXDOMAIN,
+    decode_reply_msg_with_cname, txid_rng_seed,
+  },
   conf::{DEFAULT_CACHE_ENTRY, DnsCfg, NormName, normalize_name_into},
   error::{DnsError, Result},
 };
 
 /// One answer plus its TTL.
-struct Lookup {
+pub(super) struct Lookup {
   /// Address records or cached negative answer.
   answer: Answer,
   /// Smallest TTL of the answer records or RFC 2308 negative TTL, in seconds.
   ttl: u32,
+}
+
+/// Decoded single-hop reply before resolving any CNAME referral.
+pub(super) enum ReplyOutcome {
+  Lookup(Lookup),
+  Cname { target: String, ttl: u32 },
 }
 
 /// Outcome of the host-table and cache fast path.
@@ -62,11 +73,10 @@ enum FastLookup {
   Miss(QueryKey),
 }
 
-/// Whether the reply on this leg is unusable and only the stream transport can
-/// answer the question.
+/// Whether the reply on this leg was truncated and requires stream fallback.
 #[inline]
-pub(super) fn needs_stream(err: &DnsError) -> bool {
-  matches!(err, DnsError::Truncated | DnsError::MalformedPkt)
+pub(super) fn is_truncated(err: &DnsError) -> bool {
+  matches!(err, DnsError::Truncated)
 }
 
 /// Builds a one-address answer inline.
@@ -81,7 +91,7 @@ fn one_addr(addr: IpAddr) -> AddrList {
 /// [`RCODE_NXDOMAIN`] maps to [`NegKind::NxDomain`], and an empty `NOERROR`
 /// answer maps to [`NegKind::NoRecord`]. Without an SOA the TTL is zero, which
 /// RFC 2308 makes uncacheable while the caller still sees the error.
-fn reply_to_lookup(reply: DnsReply) -> Result<Lookup> {
+pub(super) fn reply_to_lookup(reply: DnsReply) -> Result<Lookup> {
   if reply.truncated {
     return Err(DnsError::Truncated);
   }
@@ -100,6 +110,24 @@ fn reply_to_lookup(reply: DnsReply) -> Result<Lookup> {
     answer: Answer::Addr(Rc::new(reply.addr_li)),
     ttl: reply.min_ttl,
   })
+}
+
+/// Extracts either a final [`Lookup`] or an unresolved CNAME referral from a validated [`Message`].
+pub(super) fn reply_outcome_from_msg(msg: &Message, qtype: AddrQType) -> Result<ReplyOutcome> {
+  let (reply, cname_target) = decode_reply_msg_with_cname(msg, qtype)?;
+  if reply.truncated {
+    return Err(DnsError::Truncated);
+  }
+  if reply.rcode != RCODE_NXDOMAIN
+    && reply.addr_li.is_empty()
+    && let Some(target) = cname_target
+  {
+    return Ok(ReplyOutcome::Cname {
+      target,
+      ttl: reply.min_ttl,
+    });
+  }
+  Ok(ReplyOutcome::Lookup(reply_to_lookup(reply)?))
 }
 
 /// Idle datagram slots keyed by the name server they were bound for.
@@ -377,11 +405,79 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
     (!out.is_empty()).then_some(Ok(out))
   }
 
-  /// Runs `send` against every configured name server and retry round.
-  ///
-  /// A truncated reply ends the rotation at once: only the stream transport can
-  /// carry the full answer, so another datagram or server cannot fix it.
-  async fn retry_nameserver<F, Fut, T>(&self, mut send: F) -> Result<T>
+  /// Resolves a query across up to [`MAX_CNAME_DEPTH`] CNAME referrals with cycle detection.
+  pub(super) async fn resolve_hops<F, Fut>(
+    &self,
+    initial_host: &str,
+    qtype: AddrQType,
+    mut query_hop: F,
+  ) -> Result<Lookup>
+  where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<ReplyOutcome>>,
+  {
+    let mut cur_host = initial_host.to_owned();
+    let mut visited: SmallVec<[String; MAX_CNAME_DEPTH + 1]> = SmallVec::new();
+    visited.push(cur_host.clone());
+    let mut min_cname_ttl = MAX_CACHE_TTL_SEC;
+    let mut saw_cname = false;
+
+    for hop in 0..=MAX_CNAME_DEPTH {
+      if hop > 0 {
+        if let Some(norm) = normalize_name_into(&cur_host)
+          && let Some(local_res) = self.local_lookup(&norm, qtype)
+        {
+          return match local_res {
+            Ok(addr_li) => Ok(Lookup {
+              answer: Answer::Addr(Rc::new(addr_li)),
+              ttl: min_cname_ttl,
+            }),
+            Err(err) => Err(err),
+          };
+        }
+        if let Some((answer, rem_ttl)) = self.inner.cache.get_with_rem_ttl_sec(&cur_host, qtype) {
+          return Ok(Lookup {
+            answer,
+            ttl: min_cname_ttl.min(rem_ttl),
+          });
+        }
+      }
+
+      match query_hop(cur_host).await? {
+        ReplyOutcome::Lookup(mut lookup) => {
+          if saw_cname {
+            lookup.ttl = lookup.ttl.min(min_cname_ttl);
+          }
+          return Ok(lookup);
+        }
+        ReplyOutcome::Cname { target, ttl } => {
+          saw_cname = true;
+          min_cname_ttl = min_cname_ttl.min(ttl);
+          let Some(norm) = normalize_name_into(&target) else {
+            return Err(DnsError::MalformedPkt);
+          };
+          if norm.literal && norm.name.parse::<IpAddr>().is_ok() {
+            return Err(DnsError::MalformedPkt);
+          }
+          let next = norm.name.into_owned();
+          if visited.iter().any(|v| v == &next) || hop == MAX_CNAME_DEPTH {
+            return Err(DnsError::MalformedPkt);
+          }
+          visited.push(next.clone());
+          cur_host = next;
+        }
+      }
+    }
+    Err(DnsError::MalformedPkt)
+  }
+
+  /// Runs `send` against every configured name server and retry round,
+  /// stopping early only when `stop_early` matches.
+  pub(super) async fn retry_nameserver_until<F, Fut, T>(
+    &self,
+    stop_early: fn(&DnsError) -> bool,
+    mut send: F,
+  ) -> Result<T>
   where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -395,7 +491,7 @@ impl<D: UdpDriver, C: Clock + 'static> Resolver<D, C> {
       for nameserver in &self.inner.cfg.nameserver_li {
         match send(*nameserver).await {
           Ok(value) => return Ok(value),
-          Err(err) if needs_stream(&err) => return Err(err),
+          Err(err) if stop_early(&err) => return Err(err),
           Err(err) => last_err = Some(err),
         }
       }

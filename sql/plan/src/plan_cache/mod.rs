@@ -25,6 +25,7 @@ use wsieve::WSieve;
 
 mod cache;
 mod heap;
+mod in_fold;
 mod normalize;
 
 pub use heap::plan_ir_heap_bytes;

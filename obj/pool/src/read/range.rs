@@ -12,8 +12,8 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::{
-    CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, read_quorum_hedged,
-    read_with_timeout,
+    CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, ReadQuorumOpts,
+    read_quorum_hedged_opts, read_with_timeout,
   },
   io::{ReadTarget, copy_plan_slices, merge_shard_spans},
   types::{ChunkMeta, PoolCodec},
@@ -197,6 +197,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     } else {
       read_timeout
     };
+    let is_hedge_slice =
+      avail_drives > quorum && !hedge_delay.is_zero() && slice_timeout < read_timeout;
     let mut out = vec![0_u8; range.len as usize];
     let mut chunk_failed = vec![false; total_slots];
     let spans = merge_shard_spans(&plan_li);
@@ -223,13 +225,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     // Read each intersected data shard frame once, then distribute its bytes to stripes.
-    let merged = read_quorum_hedged(
-      HedgeOpts {
-        quorum: span_candidates.len(),
-        total_slots,
-        read_timeout: slice_timeout,
-        hedge_delay: Duration::ZERO,
-        slow_threshold,
+    let merged = read_quorum_hedged_opts(
+      ReadQuorumOpts {
+        hedge: HedgeOpts {
+          quorum: span_candidates.len(),
+          total_slots,
+          read_timeout: slice_timeout,
+          hedge_delay: Duration::ZERO,
+          slow_threshold,
+        },
+        is_hedge_slice,
       },
       &span_candidates,
       |(drive, req, expected_len), shard_idx| async move {

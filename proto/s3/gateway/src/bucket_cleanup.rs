@@ -15,7 +15,8 @@ use anydb_obj_s3::{
 };
 use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{
-  CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond, WriteItem, WriteOp,
+  CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem, WriteOp,
 };
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 use anydb_spi_rel::{RelErr, RelRow, RelTxn};
@@ -28,8 +29,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BucketNotificationBinding, MultipartPartRecord, S3Store, bucket_cfg_key, bucket_cfg_range,
-    cors_route_key, extra_meta_bucket_range, mp_part_bucket_range, mp_part_range,
-    mp_upload_bucket_range, mp_upload_index_bucket_range, notify_route_key,
+    bucket_lifecycle_lock_key, cors_route_key, extra_meta_bucket_range, mp_part_bucket_range,
+    mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, notify_route_key,
     pack_backref_bucket_range, push_unique_fence, quota_lease_bucket_range,
     version_list_bucket_range, version_meta_bucket_range,
   },
@@ -169,18 +170,48 @@ impl<
     Ok(true)
   }
 
-  pub(crate) async fn cleanup_retired_bucket_with_stop<SFn: Fn() -> bool>(
+  pub(crate) async fn clean_bucket_cfg_pairs<SFn: Fn() -> bool>(
     &self,
     bucket_id: u64,
+    cfg_pairs: Vec<KvPair>,
     should_stop: &SFn,
     rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {
-    Ok(
-      self
-        .cleanup_retired_bucket_with_policy(bucket_id, should_stop, rem_pages, false)
-        .await?
-        == RetiredBucketSweep::Drained,
-    )
+    if cfg_pairs.is_empty() {
+      return Ok(true);
+    }
+    let full_page = cfg_pairs.len() >= DELETE_BATCH_LIMIT;
+    let cors_key = bucket_cfg_key(bucket_id, CFG_CORS_ROUTE);
+    let notify_key = bucket_cfg_key(bucket_id, CFG_NOTIFICATION);
+    let (mut saw_cors, mut saw_notify) = (false, false);
+    let mut del_keys = Vec::with_capacity(cfg_pairs.len());
+    for pair in cfg_pairs {
+      if pair.key == cors_key {
+        saw_cors = true;
+        self.cleanup_cors_route_raw(&pair.val, bucket_id).await?;
+      }
+      if pair.key == notify_key {
+        saw_notify = true;
+        self.cleanup_notifications_for_bucket(bucket_id).await?;
+      } else {
+        del_keys.push(pair.key);
+      }
+    }
+    if full_page {
+      if !saw_cors {
+        self.cleanup_cors_route_for_bucket(bucket_id).await?;
+      }
+      if !saw_notify {
+        self.cleanup_notifications_for_bucket(bucket_id).await?;
+      }
+      return self
+        .delete_range_in_batches_with_stop(bucket_cfg_range(bucket_id), should_stop, rem_pages)
+        .await;
+    }
+    if !del_keys.is_empty() {
+      commit_delete_keys(self.plane.store(), del_keys).await?;
+    }
+    Ok(true)
   }
 
   async fn cleanup_retired_bucket_with_policy<SFn: Fn() -> bool>(
@@ -233,8 +264,26 @@ impl<
       }
       Err(err) => return Err(err),
     }
-    self.cleanup_cors_route_for_bucket(bucket_id).await?;
-    self.cleanup_notifications_for_bucket(bucket_id).await?;
+    if should_stop() || !has_page_budget(rem_pages) {
+      return Ok(RetiredBucketSweep::Paused);
+    }
+    let (cfg_s, cfg_e) = bucket_cfg_range(bucket_id);
+    let cfg_pairs = self
+      .plane
+      .store()
+      .scan(
+        &KeyRange::forward(cfg_s, cfg_e, DELETE_BATCH_LIMIT),
+        None,
+        None,
+      )
+      .await?;
+    consume_page_budget(rem_pages);
+    if !self
+      .clean_bucket_cfg_pairs(bucket_id, cfg_pairs, should_stop, rem_pages)
+      .await?
+    {
+      return Ok(RetiredBucketSweep::Paused);
+    }
     // UploadPart and UploadPartCopy rewrite the header with IfPresent.
     // Close every upload before draining the bucket prefix. The bucket
     // marker remains sufficient to resume after any interrupted page.
@@ -256,7 +305,6 @@ impl<
       version_meta_bucket_range(bucket_id),
       version_list_bucket_range(bucket_id),
       mp_upload_index_bucket_range(bucket_id),
-      bucket_cfg_range(bucket_id),
       quota_lease_bucket_range(bucket_id),
       cleanup_upload_bucket_range(bucket_id),
     ] {
@@ -274,6 +322,43 @@ impl<
       .delete_cleanup_marker(&cleanup_bucket_key(bucket_id))
       .await?;
     Ok(RetiredBucketSweep::Drained)
+  }
+
+  async fn try_sweep_retired_bucket<SFn: Fn() -> bool>(
+    &self,
+    bid: u64,
+    should_stop: &SFn,
+    bkt_rem: &Cell<Option<usize>>,
+  ) -> S3Result<RetiredBucketSweep> {
+    let kv = self.plane.store();
+    let lock_key = bucket_lifecycle_lock_key(bid);
+    let mut lock_txn = kv.begin(None).await?;
+    if let Err(err) = lock_txn
+      .lock_keys(
+        &[lock_key.as_slice()],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
+      .await
+    {
+      let _ = lock_txn.rollback().await;
+      if err == KvErr::KeyLocked {
+        return Ok(RetiredBucketSweep::SkippedLocked);
+      }
+      return Err(err.into());
+    }
+    let res = match kv.get(&cleanup_bucket_key(bid), None, None).await {
+      Ok(Some(_)) => {
+        self
+          .cleanup_retired_bucket_with_policy(bid, should_stop, bkt_rem, true)
+          .await
+      }
+      Ok(None) => Ok(RetiredBucketSweep::SkippedLocked),
+      Err(err) => Err(err.into()),
+    };
+    let _ = lock_txn.rollback().await;
+    res
   }
 
   /// Re-runs idempotent post-commit part and retired-bucket cleanups recorded in KV markers.
@@ -399,7 +484,7 @@ impl<
                 async move {
                   match decode_cleanup_bucket_key(&pair.key) {
                     Some(bid) => match self
-                      .cleanup_retired_bucket_with_policy(bid, should_stop, bkt_rem, true)
+                      .try_sweep_retired_bucket(bid, should_stop, bkt_rem)
                       .await
                     {
                       Ok(RetiredBucketSweep::Drained) => swept.set(swept.get() + 1),
@@ -450,7 +535,7 @@ impl<
     Ok(())
   }
 
-  async fn drain_parts<SFn: Fn() -> bool>(
+  pub(crate) async fn drain_parts<SFn: Fn() -> bool>(
     &self,
     bucket_id: u64,
     upload_id: Option<u64>,
@@ -510,25 +595,30 @@ impl<
     }
   }
 
-  async fn cleanup_cors_route_for_bucket(&self, bucket_id: u64) -> S3Result<()> {
+  async fn cleanup_cors_route_raw(&self, raw: &[u8], bucket_id: u64) -> S3Result<()> {
     let kv = self.plane.store();
+    let (tid, bucket_name) = icode::decode::<(u64, String)>(raw)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt CORS reverse route"))?;
+    // The route is keyed by name, which a replacement may already own.
+    let key = cors_route_key(&bucket_name, tid);
+    if let Some(current) = kv.get_versioned(&key, None, None).await?
+      && current.val == bucket_id.to_be_bytes()
+    {
+      let fence = kv.shard_fence(&key)?;
+      let delete = WriteItem {
+        key,
+        op: WriteOp::Delete,
+        cond: WriteCond::IfVersion(current.version),
+      };
+      kv.write_batch(&[fence], &[delete], None).await?;
+    }
+    Ok(())
+  }
+
+  async fn cleanup_cors_route_for_bucket(&self, bucket_id: u64) -> S3Result<()> {
     let cfg_key = bucket_cfg_key(bucket_id, CFG_CORS_ROUTE);
-    if let Some(raw) = kv.get(&cfg_key, None, None).await? {
-      let (tid, bucket_name) = icode::decode::<(u64, String)>(&raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt CORS reverse route"))?;
-      // The route is keyed by name, which a replacement may already own.
-      let key = cors_route_key(&bucket_name, tid);
-      if let Some(current) = kv.get_versioned(&key, None, None).await?
-        && current.val == bucket_id.to_be_bytes()
-      {
-        let fence = kv.shard_fence(&key)?;
-        let delete = WriteItem {
-          key,
-          op: WriteOp::Delete,
-          cond: WriteCond::IfVersion(current.version),
-        };
-        kv.write_batch(&[fence], &[delete], None).await?;
-      }
+    if let Some(raw) = self.plane.store().get(&cfg_key, None, None).await? {
+      self.cleanup_cors_route_raw(&raw, bucket_id).await?;
     }
     Ok(())
   }
@@ -633,7 +723,7 @@ impl<
     }
   }
 
-  async fn delete_range_in_batches_with_stop<SFn: Fn() -> bool>(
+  pub(crate) async fn delete_range_in_batches_with_stop<SFn: Fn() -> bool>(
     &self,
     (start, end): (Vec<u8>, Vec<u8>),
     should_stop: &SFn,

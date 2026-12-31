@@ -83,15 +83,22 @@ async fn ur2_14_post_policy_guards_and_strict_iso8601() {
   let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/guard-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/guard-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/guard-bkt/item.txt", creds, &[], b"v1")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/guard-bkt/item.txt",
+      creds,
+      &[],
+      b"v1"
+    )
+    .await
+    .status,
     200
   );
 

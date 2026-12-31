@@ -3,6 +3,7 @@
 use core::hash::Hash;
 use std::collections::VecDeque;
 
+use dns_wire::{RData, ResourceRecord};
 use hio_dns::DnsZoneReply;
 use ihash::{HashMap, HashMapExt};
 
@@ -154,4 +155,27 @@ impl<K: Clone + Eq + Hash> BoundedGen<K> {
     self.map.insert(id.clone(), next);
     self.order.push_back(id);
   }
+}
+
+#[inline]
+pub(crate) fn rdata_weight_byte(rdata: &RData) -> usize {
+  match rdata {
+    RData::A(_) => 4,
+    RData::Aaaa(_) => 16,
+    RData::Ns(name) | RData::Cname(name) | RData::Ptr(name) => name.len(),
+    RData::Mx { exchange, .. } => 2 + exchange.len(),
+    RData::Txt(data) => data.len(),
+    RData::Soa { mname, rname, .. } => mname.len() + rname.len() + 20,
+    RData::Srv { target, .. } => 6 + target.len(),
+    RData::Tlsa { data, .. } => 3 + data.len(),
+    RData::Caa { tag, value, .. } => 2 + tag.len() + value.len(),
+    RData::Hinfo { cpu, os } => cpu.len() + os.len(),
+    RData::Opt { opt_li, .. } => opt_li.iter().map(|opt| 4 + opt.data.len()).sum(),
+    RData::Raw { data, .. } => data.len(),
+  }
+}
+
+#[inline]
+pub(crate) fn rr_weight_byte(rr: &ResourceRecord) -> usize {
+  rr.name.len() + 32 + rdata_weight_byte(&rr.rdata)
 }

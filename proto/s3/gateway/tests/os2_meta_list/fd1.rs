@@ -35,7 +35,7 @@ fn pin_ms(ms: u64) {
 }
 
 async fn bucket_put(addr: SocketAddr, host: &str, bucket: &str, creds: (&str, &[u8])) {
-  let resp = send_signed(addr, host, "PUT", &format!("/{bucket}"), creds, &[], b"").await;
+  let resp = send_signed((addr, host), "PUT", &format!("/{bucket}"), creds, &[], b"").await;
   assert_eq!(resp.status, 200, "create bucket {bucket}");
 }
 
@@ -49,8 +49,7 @@ async fn versioning_put(
   let body =
     format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>");
   let resp = send_signed(
-    addr,
-    host,
+    (addr, host),
     "PUT",
     &format!("/{bucket}?versioning"),
     creds,
@@ -69,7 +68,7 @@ async fn get_ok(
   creds: (&str, &[u8]),
 ) -> HttpResp {
   let target = format!("/{bucket}?{query}");
-  let resp = send_signed(addr, host, "GET", &target, creds, &[], b"").await;
+  let resp = send_signed((addr, host), "GET", &target, creds, &[], b"").await;
   assert_eq!(resp.status, 200, "GET {target}: {}", resp.body_str());
   resp
 }
@@ -83,7 +82,7 @@ async fn put_object_ok(
   body: &[u8],
 ) -> HttpResp {
   let target = format!("/{bucket}/{}", uri_encode(key, false));
-  let resp = send_signed(addr, host, "PUT", &target, creds, &[], body).await;
+  let resp = send_signed((addr, host), "PUT", &target, creds, &[], body).await;
   assert_eq!(resp.status, 200, "PUT {target}");
   resp
 }
@@ -288,7 +287,7 @@ async fn fd1_01_list_v2_v1_versions_prefix_cursor_intersection() {
         uri_encode(tok, true)
       ),
     };
-    let page = send_signed(addr, &host, "GET", &target, creds, &[], b"").await;
+    let page = send_signed((addr, &host), "GET", &target, creds, &[], b"").await;
     assert_eq!(page.status, 200, "page {target}: {}", page.body_str());
     token_li.extend(
       parse_content_key(page.body_str())
@@ -465,8 +464,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
     pin_ms(hot_ms + 10 + u64::from(step) * 10);
     if step == 49 {
       let resp = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/{bucket}/hot.txt"),
         creds,
@@ -616,8 +614,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   assert_eq!(page1.version_id, v4);
   assert!(page1.is_latest);
   let del4 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/{mbucket}/mut.txt?versionId={v4}"),
     creds,
@@ -647,8 +644,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   assert_eq!(page3.version_id, v2);
   assert!(!page3.is_latest);
   let del2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/{mbucket}/mut.txt?versionId={v2}"),
     creds,
@@ -676,8 +672,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   let null_put = put_object_ok(addr, &host, nbucket, "nulltest.txt", creds, b"null").await;
   assert_eq!(null_put.header("x-amz-version-id"), None);
   let null_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/{nbucket}/nullcopy.txt"),
     creds,
@@ -720,8 +715,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   assert_eq!(page_null.version_id, "null");
   assert!(!page_null.is_latest);
   let del_null = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/{nbucket}/nulltest.txt?versionId=null"),
     creds,
@@ -731,8 +725,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   .await;
   assert_eq!(del_null.status, 204);
   let missing_null = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!(
       "/{nbucket}?versions&prefix=nulltest.txt&key-marker=nulltest.txt&version-id-marker=null"
@@ -744,8 +737,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   .await;
   assert_invalid_argument(&missing_null, "deleted null marker");
   let malformed = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!(
       "/{nbucket}?versions&prefix=nulltest.txt&key-marker=nulltest.txt&version-id-marker=bad"
@@ -757,8 +749,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   .await;
   assert_invalid_argument(&malformed, "malformed version-id-marker");
   let no_key_marker = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/{nbucket}?versions&prefix=nulltest.txt&version-id-marker={v_en}"),
     creds,

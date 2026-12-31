@@ -52,24 +52,22 @@ async fn wait3<F: Future>(msg: &str, f: F) -> F::Output {
 }
 
 #[derive(Clone, Default)]
-struct AsyncGate(Rc<RefCell<GateState>>);
-
-#[derive(Default)]
-struct GateState {
-  open: bool,
-  wakers: Vec<Waker>,
-}
+struct AsyncGate(Rc<RefCell<(bool, Vec<Waker>)>>);
 
 impl AsyncGate {
   fn new() -> Self {
     Self::default()
   }
 
+  fn pair() -> (Self, Self) {
+    (Self::new(), Self::new())
+  }
+
   fn open(&self) {
     let wake_li = {
       let mut st = self.0.borrow_mut();
-      st.open = true;
-      take(&mut st.wakers)
+      st.0 = true;
+      take(&mut st.1)
     };
     for waker in wake_li {
       waker.wake();
@@ -79,10 +77,10 @@ impl AsyncGate {
   async fn wait(&self) {
     poll_fn(|cx| {
       let mut st = self.0.borrow_mut();
-      if st.open {
+      if st.0 {
         return Poll::Ready(());
       }
-      st.wakers.push(cx.waker().clone());
+      st.1.push(cx.waker().clone());
       Poll::Pending
     })
     .await;
@@ -205,33 +203,21 @@ impl PackRaceObjStore {
   }
 }
 
+macro_rules! fwd_obj {
+  ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    $(async fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*).await })*
+  };
+}
+
 impl ObjStore for PackRaceObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.inner.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.inner.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
+  fwd_obj! {
+    put(key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta>;
+    get(key: &ObjKey) -> ObjResult<ObjData>;
+    range_read(key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>>;
+    head(key: &ObjKey) -> ObjResult<ObjMeta>;
+    delete(key: &ObjKey, cond: DeleteCond) -> ObjResult<bool>;
+    list_page(req: &ListPageReq) -> ObjResult<ListPage>;
+    fence_epoch(scope: &str, epoch: Epoch) -> ObjResult<Epoch>;
   }
 
   async fn put_packed_batch(
@@ -482,18 +468,49 @@ impl Harness {
   }
 }
 
-#[hio::test]
-async fn os2_02_pack_waiter_cancel_after_drain_releases_live_bytes() -> Result<(), Box<dyn StdError>>
-{
+async fn setup_pack_store(
+  target_bytes: usize,
+  window_ms: u64,
+) -> (
+  MemKvStore,
+  PackRaceObjStore,
+  Rc<S3Store<MemKvStore, PackRaceObjStore>>,
+) {
   let kv = MemKvStore::new();
   let obj = PackRaceObjStore::default();
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
   let store = Rc::new(S3Store::new(kv.clone(), obj.clone()).expect("store"));
-  store.set_pack_batch_cfg(64 * 1024, 500);
+  store.set_pack_batch_cfg(target_bytes, window_ms);
+  (kv, obj, store)
+}
 
-  let entered = AsyncGate::new();
-  let release = AsyncGate::new();
+fn spawn_cancelable(
+  store: &Rc<S3Store<MemKvStore, PackRaceObjStore>>,
+  blob_id: u64,
+  data: Vec<u8>,
+) -> (
+  AsyncGate,
+  hio::JoinHandle<Option<anydb_s3_gateway::S3Result<PackSubmitResult>>>,
+) {
+  let gate = AsyncGate::default();
+  let s = store.clone();
+  let g = gate.clone();
+  let task = spawn_local(async move {
+    match select(s.submit_packed_needle(blob_id, data), g.wait()).await {
+      Either::Left(res) => Some(res),
+      Either::Right(()) => None,
+    }
+  });
+  (gate, task)
+}
+
+#[hio::test]
+async fn os2_02_pack_waiter_cancel_after_drain_releases_live_bytes() -> Result<(), Box<dyn StdError>>
+{
+  let (kv, obj, store) = setup_pack_store(64 * 1024, 500).await;
+
+  let (entered, release) = AsyncGate::pair();
   *obj.pause_batch_put.borrow_mut() = Some((2, entered.clone(), release.clone()));
 
   let needle_len = 24 * 1024_usize;
@@ -504,17 +521,7 @@ async fn os2_02_pack_waiter_cancel_after_drain_releases_live_bytes() -> Result<(
   let task_a = spawn_local(async move { s1.submit_packed_needle(101, data_a).await });
   yield_now().await;
 
-  let cancel_b = AsyncGate::new();
-  let s2 = store.clone();
-  let cb = cancel_b.clone();
-  let task_b = spawn_local(async move {
-    let fut = s2.submit_packed_needle(102, data_b);
-    let cancel = cb.wait();
-    match select(fut, cancel).await {
-      Either::Left(res) => Some(res),
-      Either::Right(()) => None,
-    }
-  });
+  let (cancel_b, task_b) = spawn_cancelable(&store, 102, data_b);
 
   // Both needles were drained into put_packed_batch; drop waiter B mid-seal.
   wait3("drain entered", entered.wait()).await;
@@ -561,31 +568,13 @@ async fn os2_02_pack_waiter_cancel_after_drain_releases_live_bytes() -> Result<(
 
 #[hio::test]
 async fn os2_02_pack_leader_cancel_after_drain_does_not_hang_waiters() {
-  let kv = MemKvStore::new();
-  let obj = PackRaceObjStore::default();
-  let plane = TenantPlane::new(kv.clone()).expect("plane");
-  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let store = Rc::new(S3Store::new(kv.clone(), obj.clone()).expect("store"));
-  store.set_pack_batch_cfg(64 * 1024, 20);
+  let (_kv, obj, store) = setup_pack_store(64 * 1024, 20).await;
 
-  let entered = AsyncGate::new();
-  let release = AsyncGate::new();
+  let (entered, release) = AsyncGate::pair();
   *obj.pause_batch_put.borrow_mut() = Some((2, entered.clone(), release.clone()));
 
   let needle_len = 24 * 1024_usize;
-  let cancel_leader = AsyncGate::new();
-
-  let s1 = store.clone();
-  let cl = cancel_leader.clone();
-  let d1 = make_payload(1, needle_len);
-  let task_leader = spawn_local(async move {
-    let fut = s1.submit_packed_needle(201, d1);
-    let cancel = cl.wait();
-    match select(fut, cancel).await {
-      Either::Left(res) => Some(res),
-      Either::Right(()) => None,
-    }
-  });
+  let (cancel_leader, task_leader) = spawn_cancelable(&store, 201, make_payload(1, needle_len));
   yield_now().await;
 
   let s2 = store.clone();
@@ -652,8 +641,7 @@ async fn os2_02_pack_copy_object_vs_compaction_race() {
     .pack_id;
   assert_eq!(del(addr, "/race-src/drop.bin", creds).await.status, 204);
 
-  let entered = AsyncGate::new();
-  let release = AsyncGate::new();
+  let (entered, release) = AsyncGate::pair();
   *h.obj.pause_compact.borrow_mut() = Some((entered.clone(), release.clone()));
 
   let compactor = S3Store::new(h.kv.clone(), h.obj.clone()).expect("compactor");
@@ -730,12 +718,12 @@ async fn os2_02_pack_historical_version_get_retries_after_compaction() {
   const SSE_HDR: &[(&str, &str)] = &[("x-amz-server-side-encryption", "AES256")];
   let t2 = h.spawn_put("/ver-bkt/enc.bin", SSE_HDR, enc_v1.clone());
   let t3 = h.spawn_put("/ver-bkt/trash.bin", &[], trash);
-  let r1 = t1.await.expect("t1");
-  let r2 = t2.await.expect("t2");
-  let r3 = t3.await.expect("t3");
-  assert_eq!(r1.status, 200);
-  assert_eq!(r2.status, 200);
-  assert_eq!(r3.status, 200);
+  let (r1, r2, r3) = (
+    t1.await.expect("t1"),
+    t2.await.expect("t2"),
+    t3.await.expect("t3"),
+  );
+  assert_eq!((r1.status, r2.status, r3.status), (200, 200, 200));
 
   let plain_vid1 = r1
     .header("x-amz-version-id")

@@ -28,7 +28,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  hedged::join_writes_quorum_with_tail,
+  hedged::{WriteQuorumCfg, join_writes_quorum_with_tail},
   types::{ChunkMeta, verify_confirmed_fault_domain_budget},
 };
 
@@ -319,8 +319,10 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
           let profile = prep_ref.target.codec.profile();
           let saw_cancelled = Cell::new(false);
           let outcome = join_writes_quorum_with_tail(
-            prep_ref.durability.needed,
-            WRITE_TAIL_WINDOW,
+            WriteQuorumCfg {
+              needed: prep_ref.durability.needed,
+              tail_window: WRITE_TAIL_WINDOW,
+            },
             jobs.iter().map(|job| {
               let drive = job.drive.clone();
               let skey = job.shard_key.clone();

@@ -508,7 +508,7 @@ impl ExecutorMeta for ValuesExec {
 
 /// Row filter with SQL three-valued logic.
 pub struct FilterExec<B: KvStore> {
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   input: Box<PhysExec<B>>,
   pred: Box<Predicate>,
   scratch: anydb_expr::BatchScratch,
@@ -518,7 +518,7 @@ impl<B: KvStore> FilterExec<B> {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec<B>>, pred: Predicate, out_ty: Vec<SqlType>) -> Self {
     Self {
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       input,
       pred: Box::new(pred),
       scratch: BatchScratch::new(),
@@ -551,7 +551,7 @@ impl<B: KvStore> FilterExec<B> {
         // The predicate only narrows the selection, so no column is copied.
         let mut out = chunk;
         out.select_mask(&mask)?;
-        out.set_col_ty(self.out_ty.clone())?;
+        out.set_col_ty_shared(&self.out_ty)?;
         return Ok(Some(out));
       }
     }
@@ -759,6 +759,6 @@ impl<B: KvStore> ExecutorMeta for FilterExec<B> {
     "Filter"
   }
   fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
+    self.out_ty.as_slice()
   }
 }

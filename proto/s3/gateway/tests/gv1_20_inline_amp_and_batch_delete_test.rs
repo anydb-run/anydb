@@ -286,7 +286,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   let srv = spawn_local(async move { bound.serve().await });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/amp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/amp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -301,8 +301,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   // Enable versioning and store 32 inline 8 KiB objects spanning delimiter subdirs + flat files.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/amp-bkt?versioning",
       creds,
@@ -317,8 +316,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   let mut vid_map = Vec::new();
   for i in 0..16_u32 {
     let r1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/amp-bkt/d{i:02}/item.bin"),
       creds,
@@ -328,8 +326,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
     .await;
     assert_eq!(r1.status, 200);
     let r2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/amp-bkt/f{i:02}.bin"),
       creds,
@@ -364,8 +361,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   );
   // Yet explicit ?versionId read returns the full 8 KiB payload transparently.
   let get_vid = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/amp-bkt/f00.bin?versionId={}", vid_map[0]),
     creds,
@@ -378,8 +374,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   // ListObjectsV2 with delimiter="/" reads zero 8 KiB payloads and reuses scanned batch rows.
   kv.reset_metrics();
   let list = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/amp-bkt?list-type=2&delimiter=/&max-keys=100",
     creds,
@@ -401,8 +396,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   for seq in 0..200_u32 {
     let body = format!("v-{seq:03}-{}", "x".repeat(4096));
     let put = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/amp-bkt/same.txt",
       creds,
@@ -422,8 +416,7 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   del_xml.push_str("</Delete>");
   kv.reset_metrics();
   let del_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/amp-bkt?delete",
     creds,
@@ -446,9 +439,16 @@ async fn gv1_20_zero_inline_list_amp_single_inline_put_and_linear_batch_delete()
   // Quota lease acquire_lease under 3x CAS failure scans the bucket at most once and zero inline_data.
   let quota_xml = b"<QuotaConfiguration><MaxLogicalBytes>104857600</MaxLogicalBytes><MaxObjectCount>1000</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/amp-bkt?quota", creds, &[], quota_xml)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/amp-bkt?quota",
+      creds,
+      &[],
+      quota_xml
+    )
+    .await
+    .status,
     200
   );
   let lease = KvQuotaLease::new(kv.clone());

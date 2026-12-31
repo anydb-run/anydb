@@ -2,17 +2,11 @@
 
 //! End-to-end executor behaviour over the deterministic mock cluster.
 
-use std::{
-  cell::RefCell,
-  cmp::Ordering,
-  env, error, fs, process,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, cmp::Ordering, env, error, fs, process, rc::Rc, time::Duration};
 
 use anydb_base::{
   ColId, DatabaseId, Datum, IndexId, JsonbDoc, LockStrength, LockWait, OrgId, OwnedDatum, RoleId,
-  SchemaId, SqlArray, SqlDecimal, TableId, TierPolicy, TimeoutBudget,
+  SchemaId, SqlArray, SqlDecimal, TableId, TierPolicy, TimeoutBudget, now_instant,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,

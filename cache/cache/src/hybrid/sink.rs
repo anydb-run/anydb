@@ -19,6 +19,9 @@ use crate::{
 };
 
 const FLUSH_BATCH_LIMIT: usize = 32;
+const SCRATCH_HIGH_WATER_CAP: usize = FLUSH_BATCH_LIMIT * 2;
+
+type RequeueEntry = (u64, [u8; BLOCK_KEY_LEN], CacheBytes);
 
 pub(super) struct WriteItem {
   pub(super) seq: u64,
@@ -157,55 +160,114 @@ struct DrainEntry {
   len: usize,
 }
 
+#[derive(Default)]
+struct SinkBatchScratch {
+  batch: Vec<DrainEntry>,
+  keys: Vec<[u8; BLOCK_KEY_LEN]>,
+  results: Vec<DiskCacheResult<bool>>,
+  stale_key_li: Vec<[u8; BLOCK_KEY_LEN]>,
+  requeue_li: Vec<RequeueEntry>,
+}
+
+impl SinkBatchScratch {
+  fn reset_and_trim(&mut self) {
+    self.batch.clear();
+    self.keys.clear();
+    self.results.clear();
+    self.stale_key_li.clear();
+    self.requeue_li.clear();
+    if self.batch.capacity() > SCRATCH_HIGH_WATER_CAP {
+      self.batch.shrink_to(SCRATCH_HIGH_WATER_CAP);
+    }
+    if self.keys.capacity() > SCRATCH_HIGH_WATER_CAP {
+      self.keys.shrink_to(SCRATCH_HIGH_WATER_CAP);
+    }
+    if self.results.capacity() > SCRATCH_HIGH_WATER_CAP {
+      self.results.shrink_to(SCRATCH_HIGH_WATER_CAP);
+    }
+    if self.stale_key_li.capacity() > SCRATCH_HIGH_WATER_CAP {
+      self.stale_key_li.shrink_to(SCRATCH_HIGH_WATER_CAP);
+    }
+    if self.requeue_li.capacity() > SCRATCH_HIGH_WATER_CAP {
+      self.requeue_li.shrink_to(SCRATCH_HIGH_WATER_CAP);
+    }
+  }
+}
+
+thread_local! {
+  static SINK_BATCH_SCRATCH: RefCell<Option<SinkBatchScratch>> = const { RefCell::new(None) };
+}
+
+fn take_sink_scratch() -> SinkBatchScratch {
+  let mut scratch = SINK_BATCH_SCRATCH
+    .with(|slot| slot.borrow_mut().take())
+    .unwrap_or_default();
+  scratch.reset_and_trim();
+  scratch
+}
+
+fn return_sink_scratch(mut scratch: SinkBatchScratch) {
+  scratch.reset_and_trim();
+  let _ = SINK_BATCH_SCRATCH.try_with(|slot| {
+    if let Ok(mut guard) = slot.try_borrow_mut()
+      && guard.is_none()
+    {
+      *guard = Some(scratch);
+    }
+  });
+}
+
 struct DrainGuard<'a, D: FsExtDriver, A: AdmissionPicker> {
   sink: &'a WriteSink<D, A>,
-  batch: VecDeque<DrainEntry>,
+  scratch: SinkBatchScratch,
   active: bool,
 }
 
 impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
   fn drop(&mut self) {
-    if !self.active {
-      return;
-    }
-    type RequeueEntry = (u64, [u8; BLOCK_KEY_LEN], CacheBytes);
-    let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
-    let mut requeue_li: Vec<RequeueEntry> = Vec::new();
-    let has_pending = {
-      let mut q = self.sink.queue.borrow_mut();
-      while let Some(item) = self.batch.pop_front() {
-        let entry = q.inflight.remove(&item.raw_key);
-        q.inflight_bytes = q.inflight_bytes.saturating_sub(item.len);
-        let still_current = entry
-          .as_ref()
-          .is_some_and(|e| !e.invalidated && e.seq == item.seq);
-        if !still_current {
-          stale_key_li.push(item.raw_key);
-        } else if let Some(entry) = entry
-          && !self.sink.disk.is_all_quarantined()
-          && !self.sink.disk.contains(&item.raw_key)
-        {
-          requeue_li.push((item.seq, item.raw_key, entry.val));
+    if self.active {
+      self.scratch.stale_key_li.clear();
+      self.scratch.requeue_li.clear();
+      let has_pending = {
+        let mut q = self.sink.queue.borrow_mut();
+        for item in self.scratch.batch.drain(..) {
+          let entry = q.inflight.remove(&item.raw_key);
+          q.inflight_bytes = q.inflight_bytes.saturating_sub(item.len);
+          let still_current = entry
+            .as_ref()
+            .is_some_and(|e| !e.invalidated && e.seq == item.seq);
+          if !still_current {
+            self.scratch.stale_key_li.push(item.raw_key);
+          } else if let Some(entry) = entry
+            && !self.sink.disk.is_all_quarantined()
+            && !self.sink.disk.contains(&item.raw_key)
+          {
+            self
+              .scratch
+              .requeue_li
+              .push((item.seq, item.raw_key, entry.val));
+          }
         }
-      }
-      for (seq, raw_key, val) in requeue_li.into_iter().rev() {
-        if !q.pending.contains_key(&raw_key) {
-          let len = val.len();
-          q.pending.insert(raw_key, PendingItem { seq, val });
-          q.fifo.push_front(WriteItem { seq, raw_key });
-          q.queued_bytes = q.queued_bytes.saturating_add(len);
+        for (seq, raw_key, val) in self.scratch.requeue_li.drain(..).rev() {
+          if !q.pending.contains_key(&raw_key) {
+            let len = val.len();
+            q.pending.insert(raw_key, PendingItem { seq, val });
+            q.fifo.push_front(WriteItem { seq, raw_key });
+            q.queued_bytes = q.queued_bytes.saturating_add(len);
+          }
         }
+        q.draining = false;
+        !q.fifo.is_empty()
+      };
+      for raw_key in self.scratch.stale_key_li.drain(..) {
+        self.sink.disk.remove(&raw_key);
       }
-      q.draining = false;
-      !q.fifo.is_empty()
-    };
-    for raw_key in stale_key_li {
-      self.sink.disk.remove(&raw_key);
+      if has_pending {
+        self.sink.notify.notify_waiter_li();
+      }
+      self.sink.drain_done.notify_waiter_li();
     }
-    if has_pending {
-      self.sink.notify.notify_waiter_li();
-    }
-    self.sink.drain_done.notify_waiter_li();
+    return_sink_scratch(take(&mut self.scratch));
   }
 }
 
@@ -281,21 +343,17 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     let was_pending = removed.is_some();
     if let Some(item) = removed {
       q.queued_bytes = q.queued_bytes.saturating_sub(item.val.len());
-      // Compact FIFO only when dead tombstones exceed half of an oversized queue
+      // Compact FIFO in-place only when dead tombstones exceed half of an oversized queue
       // so individual invalidations stay O(1) while tombstone floods stay bounded.
       let compact_floor = self.max_items.max(256);
       if q.fifo.len() > compact_floor && q.pending.len().saturating_mul(2) < q.fifo.len() {
-        let mut live_fifo = VecDeque::with_capacity(q.pending.len());
-        while let Some(entry) = q.fifo.pop_front() {
-          if q
-            .pending
+        let q_ref = &mut *q;
+        let pending = &q_ref.pending;
+        q_ref.fifo.retain(|entry| {
+          pending
             .get(&entry.raw_key)
             .is_some_and(|p| p.seq == entry.seq)
-          {
-            live_fifo.push_back(entry);
-          }
-        }
-        q.fifo = live_fifo;
+        });
       }
     }
     let was_inflight = q
@@ -312,14 +370,16 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       self.clear_queued_on_quarantine();
       return Ok(0);
     }
+    let mut scratch = take_sink_scratch();
     let mut flush_only = false;
-    let batch = {
+    {
       let mut q = self.queue.borrow_mut();
       if q.draining {
+        drop(q);
+        return_sink_scratch(scratch);
         return Ok(0);
       }
-      let mut batch = VecDeque::with_capacity(FLUSH_BATCH_LIMIT);
-      while batch.len() < FLUSH_BATCH_LIMIT
+      while scratch.batch.len() < FLUSH_BATCH_LIMIT
         && let Some(item) = q.fifo.pop_front()
       {
         let live = q
@@ -343,20 +403,21 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
           },
         );
         q.inflight_bytes = q.inflight_bytes.saturating_add(len);
-        batch.push_back(DrainEntry {
+        scratch.batch.push(DrainEntry {
           seq: item.seq,
           raw_key: item.raw_key,
           len,
         });
+        scratch.keys.push(item.raw_key);
       }
-      if batch.is_empty() {
+      if scratch.batch.is_empty() {
         flush_only = flush_disk && !self.disk.is_all_quarantined() && self.disk.has_unflushed();
       } else {
         q.draining = true;
       }
-      batch
-    };
-    if batch.is_empty() {
+    }
+    if scratch.batch.is_empty() {
+      return_sink_scratch(scratch);
       if flush_only {
         if let Err(err) = self.disk.flush().await {
           self.stats.borrow_mut().write_failed += 1;
@@ -369,16 +430,19 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
 
     let mut guard = DrainGuard {
       sink: self,
-      batch,
+      scratch,
       active: true,
     };
 
     let outcome = {
-      let keys: Vec<[u8; BLOCK_KEY_LEN]> = guard.batch.iter().map(|e| e.raw_key).collect();
+      let scratch = &mut guard.scratch;
+      let batch = &scratch.batch;
+      let keys = &scratch.keys;
+      let results = &mut scratch.results;
       self
         .disk
-        .put_batch_if_live(&keys, |idx, raw_key| {
-          let seq = guard.batch[idx].seq;
+        .put_batch_if_live(keys, results, |idx, raw_key| {
+          let seq = batch[idx].seq;
           self
             .queue
             .borrow()
@@ -398,7 +462,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     {
       flush_err = Some(err);
     }
-    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.batch, outcome);
+    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.scratch, outcome);
 
     if let Some(err) = flush_err {
       let mut q = self.queue.borrow_mut();
@@ -432,26 +496,26 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
 
   fn settle_drain_batch(
     &self,
-    batch: &mut VecDeque<DrainEntry>,
-    outcome: DiskCacheResult<Vec<DiskCacheResult<bool>>>,
+    scratch: &mut SinkBatchScratch,
+    outcome: DiskCacheResult<()>,
   ) -> (usize, u64, Option<DiskCacheErr>) {
     let mut wrote = 0_usize;
     let mut max_seq = 0_u64;
     let mut first_err: Option<DiskCacheErr> = None;
-    let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
+    scratch.stale_key_li.clear();
     {
       let mut q = self.queue.borrow_mut();
       let mut st = self.stats.borrow_mut();
       match outcome {
-        Ok(res_li) => {
-          for (entry, res) in batch.drain(..).zip(res_li) {
+        Ok(()) => {
+          for (entry, res) in scratch.batch.drain(..).zip(scratch.results.drain(..)) {
             max_seq = max_seq.max(entry.seq);
             if !settle_inflight(
               &mut q,
               entry.raw_key,
               entry.seq,
               entry.len,
-              &mut stale_key_li,
+              &mut scratch.stale_key_li,
             ) {
               continue;
             }
@@ -475,15 +539,16 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         Err(err) => {
           // Batch aborted before writing any entry (e.g. pending tombstone drain failed);
           // settle all inflight items without requeueing so failed writes never livelock.
+          scratch.results.clear();
           let mut failed_cnt = 0_u64;
-          for entry in batch.drain(..) {
+          for entry in scratch.batch.drain(..) {
             max_seq = max_seq.max(entry.seq);
             if settle_inflight(
               &mut q,
               entry.raw_key,
               entry.seq,
               entry.len,
-              &mut stale_key_li,
+              &mut scratch.stale_key_li,
             ) {
               failed_cnt += 1;
             }
@@ -494,7 +559,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         }
       }
     }
-    for raw_key in stale_key_li {
+    for raw_key in scratch.stale_key_li.drain(..) {
       self.disk.remove(&raw_key);
     }
     (wrote, max_seq, first_err)

@@ -308,7 +308,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
 
   let (addr, host, stop, srv) = start_gateway(kv.clone(), obj);
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lock-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/lock-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -335,8 +335,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
     .extend([KvErr::KeyLocked, KvErr::Conflict]);
 
   let put_res = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lock-bkt/src.txt",
     creds,
@@ -362,8 +361,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
   kv.lock_fail_li.borrow_mut().push_back(KvErr::KeyLocked);
   kv.commit_fail_li.borrow_mut().push_back(KvErr::LockTimeout);
   let cp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lock-bkt/dst.txt",
     creds,
@@ -377,8 +375,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
 
   // CompleteMultipartUpload uses Shared lifecycle lock and retries KeyLocked.
   let init_ok = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/lock-bkt/mp.bin?uploads",
     creds,
@@ -389,8 +386,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
   assert_eq!(init_ok.status, 200);
   let uid = xml_tag(init_ok.body_str(), "UploadId").expect("upload id");
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/lock-bkt/mp.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -406,8 +402,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
   kv.lock_fail_li.borrow_mut().push_back(KvErr::KeyLocked);
   kv.commit_fail_li.borrow_mut().push_back(KvErr::KeyLocked);
   let done = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/lock-bkt/mp.bin?uploadId={uid}"),
     creds,
@@ -425,8 +420,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
 
   // AbortMultipartUpload also uses Shared lifecycle lock and retries KeyLocked.
   let init_ab = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/lock-bkt/ab.bin?uploads",
     creds,
@@ -439,8 +433,7 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
   kv.lock_fail_li.borrow_mut().push_back(KvErr::KeyLocked);
   kv.commit_fail_li.borrow_mut().push_back(KvErr::Conflict);
   let ab = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/lock-bkt/ab.bin?uploadId={ab_uid}"),
     creds,
@@ -461,7 +454,15 @@ async fn r16_put_copy_multipart_delete_retry_all_lock_and_kv_hotspots() {
     .borrow_mut()
     .push_back(KvErr::KeyLocked);
   kv.lock_fail_li.borrow_mut().push_back(KvErr::LockTimeout);
-  let del = send_signed(addr, &host, "DELETE", "/lock-bkt/dst.txt", creds, &[], b"").await;
+  let del = send_signed(
+    (addr, &host),
+    "DELETE",
+    "/lock-bkt/dst.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(del.status, 204);
   assert!(kv.txn_batch_get_fail_li.borrow().is_empty());
   assert!(kv.lock_fail_li.borrow().is_empty());
@@ -496,14 +497,13 @@ async fn r16_anonymous_public_bucket_policy_read_and_hardening() {
 
   let (addr, host, stop, srv) = start_gateway(kv, obj);
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pub-r16", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pub-r16", creds, &[], b"")
       .await
       .status,
     200
   );
   let put_obj = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/pub-r16/hello.txt",
     creds,
@@ -525,9 +525,16 @@ async fn r16_anonymous_public_bucket_policy_read_and_hardening() {
   // User-specific principal (user/1) must NEVER match an anonymous caller.
   let user1_pol = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::tenant:user/1"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pub-r16/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pub-r16?policy", creds, &[], user1_pol)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/pub-r16?policy",
+      creds,
+      &[],
+      user1_pol
+    )
+    .await
+    .status,
     204
   );
   assert_eq!(
@@ -540,7 +547,7 @@ async fn r16_anonymous_public_bucket_policy_read_and_hardening() {
   // Wildcard Principal: "*" allows anonymous GET/HEAD matching compat/s3/policy.js:50.
   let pub_pol = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pub-r16/*"}]}"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pub-r16?policy", creds, &[], pub_pol)
+    send_signed((addr, &host), "PUT", "/pub-r16?policy", creds, &[], pub_pol)
       .await
       .status,
     204
@@ -594,8 +601,7 @@ async fn r16_anonymous_public_bucket_policy_read_and_hardening() {
   let pab_xml = b"<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pub-r16?publicAccessBlock",
       creds,
@@ -614,8 +620,7 @@ async fn r16_anonymous_public_bucket_policy_read_and_hardening() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/pub-r16?publicAccessBlock",
       creds,

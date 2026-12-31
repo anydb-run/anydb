@@ -169,14 +169,6 @@ impl<C: RpcConn + 'static> PeerLink<C> {
       .is_some_and(|st| !st.cand_li.is_empty())
   }
 
-  pub(super) fn candidate_count(&self) -> usize {
-    self
-      .endpoints
-      .borrow()
-      .as_ref()
-      .map_or(0, |st| st.cand_li.len())
-  }
-
   pub(super) fn active_addr(&self) -> Option<SocketAddr> {
     self
       .endpoints

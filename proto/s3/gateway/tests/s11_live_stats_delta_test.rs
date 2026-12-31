@@ -219,7 +219,7 @@ async fn req(
   body: &[u8],
 ) -> HttpResp {
   let host = addr.to_string();
-  send_signed(addr, &host, method, path, creds, hdrs, body).await
+  send_signed((addr, &host), method, path, creds, hdrs, body).await
 }
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

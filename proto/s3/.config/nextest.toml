@@ -1,8 +1,20 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1 }
 
+# 100,000 live HTTP SigV4+KV ops in debug mode exceed 60s under 8-way contention.
+[[profile.default.overrides]]
+filter = 'binary(s3_versioning_test) & test(=st1_20_hundred_thousand_versions_unique_without_global_alloc)'
+threads-required = 2
+slow-timeout = { period = "180s", terminate-after = 1 }
+
 [profile.ci]
 # `slow-timeout` is looked up as one setting, so `terminate-after` from
 # `default` is not inherited here. Without it a hung test would only stop at
 # the CI job timeout; 4 periods = 20 minutes per test.
+slow-timeout = { period = "300s", terminate-after = 4 }
+
+# Keep the CI slow-timeout budget instead of letting `profile.default.overrides`
+# narrow it to 180s * 1.
+[[profile.ci.overrides]]
+filter = 'binary(s3_versioning_test) & test(=st1_20_hundred_thousand_versions_unique_without_global_alloc)'
 slow-timeout = { period = "300s", terminate-after = 4 }

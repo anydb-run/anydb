@@ -16,7 +16,7 @@ async fn policy_enforces_20kib_limit_before_parsing_and_handles_many_keys_linear
   );
   let (host, creds) = (addr.to_string(), (ak.as_str(), sk.as_slice()));
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pol-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pol-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -24,7 +24,7 @@ async fn policy_enforces_20kib_limit_before_parsing_and_handles_many_keys_linear
 
   macro_rules! put_pol {
     ($b:expr) => {
-      send_signed(addr, &host, "PUT", "/pol-bkt?policy", creds, &[], $b).await
+      send_signed((addr, &host), "PUT", "/pol-bkt?policy", creds, &[], $b).await
     };
   }
   let over = format!(
@@ -86,7 +86,7 @@ async fn bound_server_early_exit_without_stop_trigger_wakes_sweep_task() {
 #[hio::test]
 async fn sweep_pending_cleanups_paginates_past_256_and_isolates_item_failure() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar13-swp", "ar13swp", b"secret-ar13-sweep").await;
-  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "sweep-bkt", "u", 260, 1).await;
+  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), ("sweep-bkt", "u"), (260, 1)).await;
   assert_eq!(blob_count(&obj, 512).await, 260);
   sleep(Duration::from_millis(10)).await;
 
@@ -123,7 +123,7 @@ async fn sweep_pending_cleanups_paginates_past_256_and_isolates_item_failure() {
 #[hio::test]
 async fn ar22_01_inflight_sweep_cancels_on_stop_without_next_page_or_item() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar22-stop", "ar22stp", b"secret-ar22-stop").await;
-  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "cancel-bkt", "k", 260, 1).await;
+  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), ("cancel-bkt", "k"), (260, 1)).await;
   let scans_at_pause = run_paused_sweep_and_stop(&kv, &obj).await;
   assert!(obj.delete_calls.get() == 1 && kv.scan_call_cnt() == scans_at_pause);
   assert_eq!(blob_count(&obj, 512).await, 259);
@@ -132,7 +132,7 @@ async fn ar22_01_inflight_sweep_cancels_on_stop_without_next_page_or_item() {
 #[hio::test]
 async fn ar22_01_sweep_corrupt_markers_discarded_and_some_bucket_uses_point_lookup() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar22-cor", "ar22cor", b"secret-ar22-corrupt").await;
-  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "cor-bkt", "u1", 1, 1).await;
+  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), ("cor-bkt", "u1"), (1, 1)).await;
 
   let (mut bad_up, mut bad_bkt, other_mk) = (
     cleanup_upload_all_range().0,
@@ -164,7 +164,7 @@ async fn ar22_01_sweep_corrupt_markers_discarded_and_some_bucket_uses_point_look
 #[hio::test]
 async fn ar32_01_single_upload_300_parts_cancels_after_first_delete_and_preserves_marker() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar32-300", "ar32300", b"secret-ar32-300parts").await;
-  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "big-bkt", "obj300", 1, 300).await;
+  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), ("big-bkt", "obj300"), (1, 300)).await;
 
   let mk = kv_scan(&kv, cleanup_upload_all_range()).await[0]
     .key
@@ -181,7 +181,7 @@ async fn ar32_01_single_upload_300_parts_cancels_after_first_delete_and_preserve
 #[hio::test]
 async fn ar32_01_rolling_cursor_advances_past_8192_failing_prefix_and_reclaims_tail() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar32-cur", "ar32cur", b"secret-ar32-cursor").await;
-  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "tail-bkt", "valid-tail", 1, 1).await;
+  stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), ("tail-bkt", "valid-tail"), (1, 1)).await;
 
   let tail_mk = kv_scan(&kv, cleanup_upload_all_range()).await[0]
     .key

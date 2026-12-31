@@ -49,7 +49,6 @@ use anydb_net::Shutdown;
 use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EngineCtx, PgEngineAdapter, PgOrgAuth, SharedEngineCfg,
 };
-use anydb_pg_proto::ServerSecret;
 use anydb_spi_kv::{CdcCursor, CdcSource};
 use anydb_spi_tenant::{
   AuthSession, CapMask, EngineAuthSpi, EngineHub, EngineLoginReq, TenantErr, TriggerCtx,
@@ -66,15 +65,34 @@ const NODE_KEY_BYTES: &[u8] = b"s14-e2e-node-private-key-material-012345";
 const TEST_STACK_BYTE: usize = 16 * 1024 * 1024;
 
 fn assert_pg_scram_secret(secret: &[u8], raw_pass: &[u8]) -> Result<(), VerifyError> {
-  assert_ne!(secret, raw_pass);
-  let verifier = from_utf8(secret).map_err(|err| message(format!("PG verifier utf8: {err}")))?;
-  assert!(
-    verifier.starts_with("SCRAM-SHA-256$"),
-    "expected SCRAM-SHA-256$ verifier, got {verifier}"
-  );
-  let parsed = ServerSecret::parse(verifier).map_err(|err| message(err.to_string()))?;
-  assert_eq!(parsed.encode(), verifier);
-  Ok(())
+  let pass = from_utf8(raw_pass).map_err(|err| message(format!("raw pass utf8: {err}")))?;
+  pg_wire::assert_scram_verifier(secret, "root", pass, &["wrong-password"]).map_err(message)
+}
+
+async fn assert_root_pg_scram(
+  engine: &Rc<support::MockEngine>,
+  req: &EngineLoginReq<'_>,
+  tok: &hio_sync::AbortToken,
+  good_pass: &str,
+  bad_passes: &[&str],
+) -> Result<Vec<u8>, String> {
+  let creds = engine
+    .tenant_plane()
+    .credentials_of(TenantId::ROOT, 1, EngineId::PG)
+    .await
+    .map_err(|err| err.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(engine), None);
+  let lookup = auth
+    .resolve_auth(req, None, tok)
+    .await
+    .map_err(|err| err.to_string())?;
+  let verifier = lookup
+    .scram_verifier()
+    .ok_or_else(|| String::from("missing PG scram verifier"))?
+    .to_vec();
+  assert!(creds.len() == 1 && creds[0].secret == verifier);
+  pg_wire::assert_scram_verifier(&verifier, "root", good_pass, bad_passes)?;
+  Ok(verifier)
 }
 
 fn run_with_stack<F>(name: &str, f: F) -> TestResult

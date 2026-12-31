@@ -1,6 +1,7 @@
 //! Single-core `!Send` per-drive read timeout and hedged quorum reconstruction helpers.
 
 use core::{
+  cell::RefCell,
   future::{Future, poll_fn},
   mem,
   pin::{Pin, pin},
@@ -13,6 +14,79 @@ use anydb_spi_obj::{ObjErr, ObjMeta, ObjResult};
 use hio_exec::{Sleep, sleep, timeout, try_now_ns};
 
 const INLINE_SLOTS: usize = 16;
+const ADAPTIVE_WINDOW_LEN: usize = 64;
+const MIN_ADAPTIVE_SAMPLES: usize = 8;
+const MIN_ADAPTIVE_HEDGE: Duration = Duration::from_millis(8);
+const ADAPTIVE_DEFAULT_CEIL: Duration = Duration::from_millis(25);
+const MIN_HEDGE_STAGGER: Duration = Duration::from_millis(2);
+
+/// Bounded per-core latency tracker computing a P95-derived adaptive hedge delay.
+pub(crate) struct AdaptiveHedgeWindow {
+  samples_ns: [u64; ADAPTIVE_WINDOW_LEN],
+  cursor: usize,
+  len: usize,
+}
+
+impl AdaptiveHedgeWindow {
+  pub(crate) const fn new() -> Self {
+    Self {
+      samples_ns: [0; ADAPTIVE_WINDOW_LEN],
+      cursor: 0,
+      len: 0,
+    }
+  }
+
+  pub(crate) fn record_ok(&mut self, elapsed: Duration) {
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    self.samples_ns[self.cursor] = ns;
+    self.cursor = (self.cursor + 1) % ADAPTIVE_WINDOW_LEN;
+    if self.len < ADAPTIVE_WINDOW_LEN {
+      self.len += 1;
+    }
+  }
+
+  pub(crate) fn p95_ns(&self) -> Option<u64> {
+    if self.len < MIN_ADAPTIVE_SAMPLES {
+      return None;
+    }
+    let mut scratch = self.samples_ns;
+    let valid = &mut scratch[..self.len];
+    let idx = (valid.len() * 95) / 100;
+    let pos = idx.min(valid.len() - 1);
+    let (_, val, _) = valid.select_nth_unstable(pos);
+    Some(*val)
+  }
+
+  pub(crate) fn resolve_delay(&self, opts: HedgeOpts) -> Duration {
+    if opts.hedge_delay.is_zero() {
+      return Duration::ZERO;
+    }
+    let Some(p95_ns) = self.p95_ns() else {
+      return opts.hedge_delay;
+    };
+    let target = Duration::from_nanos(p95_ns.saturating_mul(2));
+    if opts.hedge_delay >= opts.slow_threshold {
+      target.max(opts.slow_threshold).min(opts.hedge_delay)
+    } else if opts.hedge_delay == ADAPTIVE_DEFAULT_CEIL {
+      let floor = MIN_ADAPTIVE_HEDGE.min(opts.hedge_delay);
+      target.max(floor).min(opts.hedge_delay)
+    } else {
+      opts.hedge_delay
+    }
+  }
+}
+
+thread_local! {
+  static CORE_HEDGE_WINDOW: RefCell<AdaptiveHedgeWindow> = const { RefCell::new(AdaptiveHedgeWindow::new()) };
+}
+
+fn record_adaptive_sample(elapsed: Duration) {
+  CORE_HEDGE_WINDOW.with(|win| win.borrow_mut().record_ok(elapsed));
+}
+
+fn resolve_adaptive_hedge(opts: HedgeOpts) -> Duration {
+  CORE_HEDGE_WINDOW.with(|win| win.borrow().resolve_delay(opts))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ClockMark {
@@ -50,6 +124,12 @@ pub(crate) struct HedgeOpts {
   pub(crate) read_timeout: Duration,
   pub(crate) hedge_delay: Duration,
   pub(crate) slow_threshold: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadQuorumOpts {
+  pub(crate) hedge: HedgeOpts,
+  pub(crate) is_hedge_slice: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +199,32 @@ fn alloc_slot<'a, F>(
 pub(crate) async fn read_quorum_hedged<'a, C, Fut>(
   opts: HedgeOpts,
   candidates: &[HedgeCandidate<'a, C>],
+  make_fut: impl FnMut(C, usize) -> Fut,
+  on_ok: impl FnMut(&str, Duration),
+  on_slow: impl FnMut(&str),
+  on_err: impl FnMut(&str),
+) -> Vec<Option<Vec<u8>>>
+where
+  C: Copy,
+  Fut: Future<Output = ObjResult<Vec<u8>>>,
+{
+  read_quorum_hedged_opts(
+    ReadQuorumOpts {
+      hedge: opts,
+      is_hedge_slice: false,
+    },
+    candidates,
+    make_fut,
+    on_ok,
+    on_slow,
+    on_err,
+  )
+  .await
+}
+
+pub(crate) async fn read_quorum_hedged_opts<'a, C, Fut>(
+  quorum_opts: ReadQuorumOpts,
+  candidates: &[HedgeCandidate<'a, C>],
   mut make_fut: impl FnMut(C, usize) -> Fut,
   mut on_ok: impl FnMut(&str, Duration),
   mut on_slow: impl FnMut(&str),
@@ -128,6 +234,7 @@ where
   C: Copy,
   Fut: Future<Output = ObjResult<Vec<u8>>>,
 {
+  let opts = quorum_opts.hedge;
   let mut results = vec![None; opts.total_slots];
   if opts.quorum == 0 || candidates.is_empty() {
     return results;
@@ -164,13 +271,14 @@ where
     launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt);
   }
 
+  let effective_hedge = resolve_adaptive_hedge(opts);
   let timer_ready = try_now_ns().is_ok();
   let mut hedge_sleep = pin!(None::<Sleep>);
   if next_cand < candidates.len() && timer_ready {
-    if opts.hedge_delay.is_zero() {
+    if effective_hedge.is_zero() {
       while launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt) {}
     } else {
-      hedge_sleep.as_mut().set(Some(sleep(opts.hedge_delay)));
+      hedge_sleep.as_mut().set(Some(sleep(effective_hedge)));
     }
   }
 
@@ -198,6 +306,9 @@ where
         let elapsed = meta.started.elapsed(now);
         match out {
           DriveOut::Ok(buf) => {
+            if timer_ready && !opts.hedge_delay.is_zero() {
+              record_adaptive_sample(elapsed);
+            }
             on_ok(meta.endpoint, elapsed);
             if results[meta.shard_idx].is_none() {
               results[meta.shard_idx] = Some(buf);
@@ -207,13 +318,16 @@ where
           DriveOut::TimedOut => {
             if opts.read_timeout >= opts.slow_threshold || elapsed >= opts.slow_threshold {
               on_slow(meta.endpoint);
-            } else {
+            } else if !quorum_opts.is_hedge_slice {
               on_err(meta.endpoint);
             }
             if ok_cnt < opts.quorum
               && launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt)
             {
               launched = true;
+              if next_cand >= candidates.len() {
+                hedge_sleep.as_mut().set(None);
+              }
             }
           }
           DriveOut::Err => {
@@ -226,6 +340,9 @@ where
               && launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt)
             {
               launched = true;
+              if next_cand >= candidates.len() {
+                hedge_sleep.as_mut().set(None);
+              }
             }
           }
         }
@@ -252,8 +369,17 @@ where
         && hs.poll(cx).is_ready()
       {
         hedge_sleep.as_mut().set(None);
-        while launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt) {
+        let missing = opts.quorum.saturating_sub(ok_cnt).max(1);
+        let mut launched_now = 0_usize;
+        while launched_now < missing
+          && launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt)
+        {
           launched = true;
+          launched_now += 1;
+        }
+        if next_cand < candidates.len() {
+          let stagger = (effective_hedge / 2).max(MIN_HEDGE_STAGGER);
+          hedge_sleep.as_mut().set(Some(sleep(stagger)));
         }
       }
 
@@ -322,11 +448,16 @@ pub(crate) enum WriteQuorumOutcome {
   },
 }
 
-/// Concurrently executes shard writes, finishing after `tail_window` once `needed`
+#[derive(Clone, Copy)]
+pub(crate) struct WriteQuorumCfg {
+  pub(crate) needed: usize,
+  pub(crate) tail_window: Duration,
+}
+
+/// Concurrently executes shard writes, finishing after `cfg.tail_window` once `cfg.needed`
 /// succeed (or immediately on fatal error / impossible quorum) without hanging on stalled drives.
 pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
-  needed: usize,
-  tail_window: Duration,
+  cfg: WriteQuorumCfg,
   jobs: impl IntoIterator<Item = (usize, &'a str, Fut)>,
   mut is_durable: impl FnMut(&[usize]) -> bool,
   mut on_ok: impl FnMut(&str, Duration),
@@ -336,6 +467,10 @@ pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
 where
   Fut: Future<Output = ObjResult<ObjMeta>>,
 {
+  let WriteQuorumCfg {
+    needed,
+    tail_window,
+  } = cfg;
   if needed == 0 {
     return WriteQuorumOutcome::Confirmed {
       confirmed_slots: Vec::new(),

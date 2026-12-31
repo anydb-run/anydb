@@ -62,7 +62,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   // 3. Concurrent If-None-Match: * and If-Match race (inline <=16KiB AND out-of-line >16KiB).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/race-bkt", t1.creds(), &[], b"")
+    send_signed((addr, &host), "PUT", "/race-bkt", t1.creds(), &[], b"")
       .await
       .status,
     200
@@ -173,8 +173,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   // 3c. Concurrent If-Match: <etag> race on existing >16KiB object -> 1 winner, 1 412, 1 live blob!
   let etag_large = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "HEAD",
     "/race-bkt/inm-large.bin",
     t1.creds(),
@@ -248,8 +247,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     1
   );
   let cur_large = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/race-bkt/inm-large.bin",
     t1.creds(),
@@ -263,8 +261,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
   // 4. Out-of-bounds Range 416 cases (0-byte object, start==len, start>end, -0, malformed).
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/race-bkt/empty.bin",
       t1.creds(),
@@ -276,8 +273,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     200
   );
   let r_empty = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/race-bkt/empty.bin",
     t1.creds(),
@@ -290,8 +286,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/race-bkt/small.bin",
       t1.creds(),
@@ -304,8 +299,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
   );
   for bad_range in ["bytes=10-", "bytes=8-3", "bytes=-0", "bytes=abc-def"] {
     let r = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/race-bkt/small.bin",
       t1.creds(),
@@ -317,8 +311,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     assert_eq!(r.header("content-range"), Some("bytes */10"));
   }
   let r_big_oob = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/race-bkt/inm-large.bin",
     t1.creds(),
@@ -337,8 +330,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     .item_li
     .len();
   let init_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/race-bkt/abort-release.bin?uploads",
     t1.creds(),
@@ -351,8 +343,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   let part_20k = vec![0x77u8; 20 * 1024];
   let up1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/race-bkt/abort-release.bin?partNumber=1&uploadId={abort_uid}"),
     t1.creds(),
@@ -362,8 +353,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
   .await;
   assert_eq!(up1.status, 200);
   let up2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/race-bkt/abort-release.bin?partNumber=2&uploadId={abort_uid}"),
     t1.creds(),
@@ -386,8 +376,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"),
       t1.creds(),
@@ -430,8 +419,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"),
       t1.creds(),
@@ -444,8 +432,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/race-bkt/abort-release.bin?partNumber=3&uploadId={abort_uid}"),
       t1.creds(),

@@ -678,16 +678,29 @@ fn pf2_03_auth_results_helo_spf_dmarc_sp_dkim_l_revoked_and_arc_fail() -> TestRe
     assert!(raw.contains("spf=fail"));
     assert!(raw.contains("dmarc=fail reason=\"p=quarantine\" header.from=sub.strict.example"));
 
-    // 4. DKIM `l=10` passes when bytes are appended, fails when body is shorter than `l=10`.
+    // 4. DKIM `l=10` passes when matching exact body length, and fails when body is truncated/extended or shorter.
     let lim_env = (peer_v6(), "mx.lim.example", "u@lim.example");
     let base_ok = b"From: <u@lim.example>\r\nSubject: lim\r\n\r\nhello body";
     let hdr_ok = lim_signer.sign(base_ok)?;
-    let mut extended = format!("{hdr_ok}\r\n").into_bytes();
-    extended.extend_from_slice(base_ok);
-    extended.extend_from_slice(b"\r\nfooter\r\n");
-    let (_, rec, _) =
-      send_mbox(&server, ids, lim_env, route.clone(), &extended, BASE_MS + 4).await?;
+    let mut exact_len = format!("{hdr_ok}\r\n").into_bytes();
+    exact_len.extend_from_slice(base_ok);
+    let (_, rec, _) = send_mbox(
+      &server,
+      ids,
+      lim_env,
+      route.clone(),
+      &exact_len,
+      BASE_MS + 4,
+    )
+    .await?;
     assert_ne!(rec.auth_result_mask & AUTH_MASK_DKIM_PASS, 0);
+
+    let mut extended = exact_len;
+    extended.extend_from_slice(b"\r\nfooter\r\n");
+    let (_, rec, raw) =
+      send_mbox(&server, ids, lim_env, route.clone(), &extended, BASE_MS + 5).await?;
+    assert_eq!(rec.auth_result_mask & AUTH_MASK_DKIM_PASS, 0);
+    assert!(raw.contains("dkim=fail"));
 
     let mut short_body = format!("{hdr_ok}\r\n").into_bytes();
     short_body.extend_from_slice(b"From: <u@lim.example>\r\nSubject: lim\r\n\r\nshort");
@@ -697,7 +710,7 @@ fn pf2_03_auth_results_helo_spf_dmarc_sp_dkim_l_revoked_and_arc_fail() -> TestRe
       lim_env,
       route.clone(),
       &short_body,
-      BASE_MS + 5,
+      BASE_MS + 6,
     )
     .await?;
     assert_eq!(rec.auth_result_mask & AUTH_MASK_DKIM_PASS, 0);

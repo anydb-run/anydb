@@ -4,7 +4,7 @@
 //! block and patches each length field in place, so an outbound response is
 //! never staged in a scratch vector first.
 
-use anydb_pg_proto::{BeMessage, WireBuf};
+use anydb_pg_proto::{BeMessage, WireBuf, encode_flat_data_row};
 use hio_conn::{ManagedFrameRead, RecvBuf};
 use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
@@ -90,12 +90,13 @@ enum SegmentWrite {
   Overflow(usize),
 }
 
-/// Encodes `message` into `buf` without promoting a pooled block when `allow_grow` is false.
-fn encode_into_segment(
+/// Encodes one frame into `buf` without promoting a pooled block when `allow_grow` is false.
+fn write_segment_with(
   buf: &mut RecvBuf,
-  message: &BeMessage<'_>,
   max: usize,
   allow_grow: bool,
+  check_auth_ok: bool,
+  encode: impl FnOnce(&mut FrameSink<'_>) -> anydb_pg_proto::Result<()>,
 ) -> Result<SegmentWrite> {
   let start = buf.len();
   let mut sink = FrameSink {
@@ -104,7 +105,7 @@ fn encode_into_segment(
     buf,
     overflow: false,
   };
-  if let Err(err) = message.encode(&mut sink) {
+  if let Err(err) = encode(&mut sink) {
     sink.truncate(start);
     return Err(Error::Proto(err));
   }
@@ -120,7 +121,7 @@ fn encode_into_segment(
   // Every authentication request shares tag `R`; only an exact 9-byte
   // `AuthenticationOk` (`'R'`, len=8, code=0) ends the password exchange.
   let raw = &sink.buf.as_slice()[start..];
-  let auth_ok = total == 9 && raw == [AUTH_TAG, 0, 0, 0, 8, 0, 0, 0, 0];
+  let auth_ok = check_auth_ok && total == 9 && raw == [AUTH_TAG, 0, 0, 0, 8, 0, 0, 0, 0];
   Ok(SegmentWrite::Done(auth_ok))
 }
 
@@ -147,10 +148,14 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   pub fn push_message(&mut self, message: &BeMessage<'_>) -> Result<()> {
     let max = self.cfg().max_frame;
-    let auth_ok = match self.tail_mut(0, |buf| encode_into_segment(buf, message, max, false))?? {
+    let auth_ok = match self.tail_mut(0, |buf| {
+      write_segment_with(buf, max, false, true, |sink| message.encode(sink))
+    })?? {
       SegmentWrite::Done(auth_ok) => auth_ok,
       SegmentWrite::Overflow(need) => {
-        match self.tail_mut(need, |buf| encode_into_segment(buf, message, max, true))?? {
+        match self.tail_mut(need, |buf| {
+          write_segment_with(buf, max, true, true, |sink| message.encode(sink))
+        })?? {
           SegmentWrite::Done(auth_ok) => auth_ok,
           SegmentWrite::Overflow(actual) => return Err(Error::FrameTooLarge(actual, max)),
         }
@@ -160,5 +165,32 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
       self.mark_authenticated();
     }
     Ok(())
+  }
+
+  /// Encodes one flat-buffered `DataRow` frame directly into the pending write segment.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::FrameTooLarge`] when the encoded frame exceeds the
+  /// configured ceiling, and [`Error::Proto`] when any cell span is invalid.
+  pub fn push_flat_data_row(&mut self, flat_buf: &[u8], row_spans: &[(u32, u32)]) -> Result<()> {
+    let max = self.cfg().max_frame;
+    match self.tail_mut(0, |buf| {
+      write_segment_with(buf, max, false, false, |sink| {
+        encode_flat_data_row(sink, flat_buf, row_spans)
+      })
+    })?? {
+      SegmentWrite::Done(_) => Ok(()),
+      SegmentWrite::Overflow(need) => {
+        match self.tail_mut(need, |buf| {
+          write_segment_with(buf, max, true, false, |sink| {
+            encode_flat_data_row(sink, flat_buf, row_spans)
+          })
+        })?? {
+          SegmentWrite::Done(_) => Ok(()),
+          SegmentWrite::Overflow(actual) => Err(Error::FrameTooLarge(actual, max)),
+        }
+      }
+    }
   }
 }

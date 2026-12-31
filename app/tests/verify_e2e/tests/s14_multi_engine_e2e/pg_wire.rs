@@ -10,7 +10,8 @@ use std::{
 
 use anydb_pg_proto::{
   BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, ProtocolVersion,
-  SCRAM_SHA_256, SaslInitialResponse, SaslResponse, StartupParamBuilder,
+  SCRAM_SHA_256, SaslInitialResponse, SaslResponse, ScramError, ServerExchange, ServerSecret,
+  StartupParamBuilder,
 };
 
 /// Budget for dialing a freshly booted node listener.
@@ -197,4 +198,47 @@ impl Drop for PgConn {
   fn drop(&mut self) {
     let _ = self.send_terminate();
   }
+}
+
+fn scram_roundtrip(parsed: &ServerSecret, user: &str, pass: &str) -> Result<(), ScramError> {
+  let mut srv = ServerExchange::random(parsed)?;
+  let mut cli = ClientExchange::new(user, pass)?;
+  let s1 = srv.client_first(&cli.first())?;
+  let c2 = cli.final_message(&s1)?;
+  let s2 = srv.client_final(&c2)?;
+  cli.verify_server_final(&s2)
+}
+
+/// Validates a stored `SCRAM-SHA-256` verifier against `good_pass` and rejected candidates.
+pub(crate) fn assert_scram_verifier(
+  secret: &[u8],
+  user: &str,
+  good_pass: &str,
+  bad_passes: &[&str],
+) -> Result<(), String> {
+  if secret == good_pass.as_bytes() {
+    return Err(String::from(
+      "SCRAM verifier must not store plaintext password",
+    ));
+  }
+  let verifier = from_utf8(secret).map_err(|err| format!("PG verifier utf8: {err}"))?;
+  if !verifier.starts_with("SCRAM-SHA-256$") {
+    return Err(format!("expected SCRAM-SHA-256$ verifier, got {verifier}"));
+  }
+  let parsed = ServerSecret::parse(verifier).map_err(err_str)?;
+  if parsed.encode() != verifier {
+    return Err(format!("non-canonical SCRAM-SHA-256 verifier: {verifier}"));
+  }
+  scram_roundtrip(&parsed, user, good_pass).map_err(err_str)?;
+  for bad in bad_passes {
+    match scram_roundtrip(&parsed, user, bad) {
+      Err(ScramError::AuthFailed) => {}
+      other => {
+        return Err(format!(
+          "expected AuthFailed for rejected password, got {other:?}"
+        ));
+      }
+    }
+  }
+  Ok(())
 }

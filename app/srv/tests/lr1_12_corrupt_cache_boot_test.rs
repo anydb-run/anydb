@@ -6,7 +6,7 @@
 use core::cell::Cell;
 use std::{
   env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
   path::{Path, PathBuf},
   process,
   rc::Rc,
@@ -38,6 +38,11 @@ use hio_cache::{
   DatasetIdentity, DiskCacheErr, ENTRY_HDR_LEN, HybridCache, HybridCfg, REGION_HDR_LEN,
   RecoverMode, RegionCfg, WritePolicy,
 };
+
+#[path = "support/port_window.rs"]
+mod port_window;
+
+use port_window::{cursor_for, port_free};
 
 type TestResult = Result<(), String>;
 
@@ -74,29 +79,38 @@ fn unique_dir(tag: &str) -> Result<CleanDir, String> {
   Ok(CleanDir(dir))
 }
 
+fn alloc_port_block(width: u16) -> Result<SocketAddr, String> {
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  for _ in 0..48 {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| format!("bind tcp: {err}"))?;
+    let base = listener
+      .local_addr()
+      .map_err(|err| format!("tcp local_addr: {err}"))?
+      .port();
+    drop(listener);
+    if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  Err(format!(
+    "failed to allocate {width} consecutive loopback ports"
+  ))
+}
+
 fn free_tcp_addr() -> Result<SocketAddr, String> {
-  let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| format!("bind tcp: {err}"))?;
-  listener
-    .local_addr()
-    .map_err(|err| format!("tcp local_addr: {err}"))
+  alloc_port_block(1)
 }
 
 fn free_peer_block() -> Result<SocketAddr, String> {
-  for _ in 0..64 {
-    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
-      let base = u0
-        .local_addr()
-        .map_err(|err| format!("u0 addr: {err}"))?
-        .port();
-      if base < 65_000
-        && UdpSocket::bind(("127.0.0.1", base + 1)).is_ok()
-        && UdpSocket::bind(("127.0.0.1", base + 2)).is_ok()
-      {
-        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
-      }
-    }
-  }
-  Err(String::from("failed to allocate 3 consecutive UDP ports"))
+  alloc_port_block(3)
 }
 
 fn base_cfg(dir: &Path) -> Result<DaemonCfg, String> {
@@ -244,6 +258,13 @@ async fn seed_three_batches_and_corrupt_mid(
   Ok((batch2_off, entries))
 }
 
+async fn shutdown_handles(stop: &Shutdown, handles: Vec<ListenerHandle>) {
+  stop.trigger();
+  for h in handles {
+    let _ = h.await;
+  }
+}
+
 async fn boot_single_kv_node(
   cfg: &DaemonCfg,
   mesh: KvNodeMesh,
@@ -256,12 +277,13 @@ async fn boot_single_kv_node(
     .await
     .map_err(|err| format!("boot_node_obj: {err}"))?;
   handles.extend(obj_hs);
-  if let Some(wh) =
-    boot_node_witness_with_relay(cfg, roles, 1, 0, Some(mesh.witness().clone()), stop)
-      .await
-      .map_err(|err| format!("boot_node_witness_with_relay: {err}"))?
-  {
-    handles.push(wh);
+  match boot_node_witness_with_relay(cfg, roles, 1, 0, Some(mesh.witness().clone()), stop).await {
+    Ok(Some(wh)) => handles.push(wh),
+    Ok(None) => {}
+    Err(err) => {
+      shutdown_handles(stop, handles).await;
+      return Err(format!("boot_node_witness_with_relay: {err}"));
+    }
   }
   let opts = NodeKvBootOpts {
     node_id: 1,
@@ -269,18 +291,59 @@ async fn boot_single_kv_node(
     obj: obj_opt,
     mesh: Some(mesh),
   };
-  let (kv_opt, kv_hs) = boot_node_kv_with_mesh(cfg, roles, opts, stop)
-    .await
-    .map_err(|err| format!("boot_node_kv_with_mesh: {err}"))?;
-  handles.extend(kv_hs);
-  let kv = kv_opt.ok_or_else(|| String::from("expected local KV backend"))?;
-  Ok((kv, handles))
+  match boot_node_kv_with_mesh(cfg, roles, opts, stop).await {
+    Ok((kv_opt, kv_hs)) => {
+      handles.extend(kv_hs);
+      let kv = match kv_opt {
+        Some(kv) => kv,
+        None => {
+          shutdown_handles(stop, handles).await;
+          return Err(String::from("expected local KV backend"));
+        }
+      };
+      Ok((kv, handles))
+    }
+    Err(err) => {
+      shutdown_handles(stop, handles).await;
+      Err(format!("boot_node_kv_with_mesh: {err}"))
+    }
+  }
+}
+
+fn is_addr_in_use(err: &str) -> bool {
+  err.contains("Address already in use") || err.contains("os error 98")
+}
+
+async fn boot_kv_node_with_port_retry(
+  cfg: &mut DaemonCfg,
+) -> Result<
+  (
+    NodeKvBackend,
+    Vec<ListenerHandle>,
+    Shutdown,
+    CacheBudgetPlan,
+  ),
+  String,
+> {
+  for attempt in 0..4 {
+    let (mesh, budget) = preplanned_mesh(cfg)?;
+    let stop = Shutdown::new();
+    match boot_single_kv_node(cfg, mesh, &stop).await {
+      Ok((kv, handles)) => return Ok((kv, handles, stop, budget)),
+      Err(err) if is_addr_in_use(&err) && attempt < 3 => {
+        cfg.admin_listen = free_tcp_addr()?;
+        cfg.node.peer_listen = Some(free_peer_block()?);
+      }
+      Err(err) => return Err(err),
+    }
+  }
+  Err(String::from("exhausted peer port allocation retries"))
 }
 
 #[test]
 fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestResult {
   let root = unique_dir("kv-restart")?;
-  let cfg = base_cfg(&root.0)?;
+  let mut cfg = base_cfg(&root.0)?;
   let key_a = b"k/lr1_12/origin_a".to_vec();
   let key_b = b"k/lr1_12/origin_b".to_vec();
   let val_a = vec![0xA1_u8; 4096];
@@ -289,12 +352,10 @@ fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestR
   let r0 = cache_dir.join("region_0000.acache");
 
   let rt = Runtime::new().map_err(|err| format!("runtime init: {err}"))?;
-  let (mesh1, budget) = preplanned_mesh(&cfg)?;
 
   // Phase 1: Boot real KV node, commit two origin entries, and shut down cleanly.
-  rt.block_on(Box::pin(async {
-    let stop = Shutdown::new();
-    let (kv, handles) = boot_single_kv_node(&cfg, mesh1, &stop).await?;
+  let budget = rt.block_on(Box::pin(async {
+    let (kv, handles, stop, budget) = boot_kv_node_with_port_retry(&mut cfg).await?;
     let res = async {
       let fence_a = [kv
         .shard_fence(&key_a)
@@ -324,14 +385,11 @@ fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestR
       )
       .await
       .map_err(|err| format!("write key_b: {err}"))?;
-      Ok::<(), String>(())
+      Ok::<CacheBudgetPlan, String>(budget)
     }
     .await;
     drop(kv);
-    stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
+    shutdown_handles(&stop, handles).await;
     res
   }))?;
 
@@ -344,10 +402,8 @@ fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestR
   }))?;
 
   // Phase 3: Restart real KV node (open_core_hybrid_cache pins RecoverMode::Safe).
-  let (mesh2, _) = preplanned_mesh(&cfg)?;
   rt.block_on(Box::pin(async {
-    let stop = Shutdown::new();
-    let (kv, handles) = boot_single_kv_node(&cfg, mesh2, &stop).await?;
+    let (kv, handles, stop, _) = boot_kv_node_with_port_retry(&mut cfg).await?;
     let res = async {
       let len_after_boot = fs::metadata(&r0)
         .map_err(|err| format!("stat region_0000 after restart: {err}"))?
@@ -374,10 +430,7 @@ fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestR
     }
     .await;
     drop(kv);
-    stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
+    shutdown_handles(&stop, handles).await;
     res
   }))
 }
@@ -385,22 +438,17 @@ fn lr1_12_kv_node_restarts_after_mid_region_corrupt_and_serves_origin() -> TestR
 #[test]
 fn lr1_12_safe_reopen_hits_prefix_misses_suffix_and_counts_corrupt_region() -> TestResult {
   let root = unique_dir("safe-reopen")?;
-  let cfg = base_cfg(&root.0)?;
+  let mut cfg = base_cfg(&root.0)?;
   let cache_dir = root.0.join("cache-core-0");
   let r0 = cache_dir.join("region_0000.acache");
-  let (mesh, budget) = preplanned_mesh(&cfg)?;
   let rt = Runtime::new().map_err(|err| format!("runtime init: {err}"))?;
 
   // Initialize region 0 with a real DatasetIdentity via a minimal node boot and shutdown.
-  rt.block_on(Box::pin(async {
-    let stop = Shutdown::new();
-    let (kv, handles) = boot_single_kv_node(&cfg, mesh, &stop).await?;
+  let budget = rt.block_on(Box::pin(async {
+    let (kv, handles, stop, budget) = boot_kv_node_with_port_retry(&mut cfg).await?;
     drop(kv);
-    stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
-    Ok::<(), String>(())
+    shutdown_handles(&stop, handles).await;
+    Ok::<CacheBudgetPlan, String>(budget)
   }))?;
 
   let dataset_id = read_region_dataset_id(&cache_dir)?;

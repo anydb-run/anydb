@@ -138,15 +138,27 @@ impl<G> AttrSource for CtxAttrSource<'_, G> {
   }
 }
 
+pub(crate) struct ObjectAttrCfg<'a> {
+  pub content_type_fallback: Option<&'a str>,
+  pub filter_aws_chunked: bool,
+  pub sse_c: Option<SseCustomerKey>,
+  pub lock_cfg: Option<&'a ObjectLockConfig>,
+  pub enc_cfg: Option<&'a BucketEncryptionConfig>,
+  pub now: u64,
+}
+
 pub(crate) fn extract_object_attrs<A: AttrSource>(
   src: &A,
-  content_type_fallback: Option<&str>,
-  filter_aws_chunked: bool,
-  sse_c: Option<SseCustomerKey>,
-  lock_cfg: Option<&ObjectLockConfig>,
-  enc_cfg: Option<&BucketEncryptionConfig>,
-  now: u64,
+  cfg: ObjectAttrCfg<'_>,
 ) -> S3Result<ExtractedHeaders> {
+  let ObjectAttrCfg {
+    content_type_fallback,
+    filter_aws_chunked,
+    sse_c,
+    lock_cfg,
+    enc_cfg,
+    now,
+  } = cfg;
   let content_type = src
     .attr("content-type")
     .or(content_type_fallback)
@@ -277,12 +289,14 @@ pub(crate) fn extract_put_headers<G>(
   let sse_c = parse_sse_c_headers(ctx, false)?;
   extract_object_attrs(
     &CtxAttrSource(ctx),
-    None,
-    true,
-    sse_c,
-    lock_cfg,
-    enc_cfg,
-    now,
+    ObjectAttrCfg {
+      content_type_fallback: None,
+      filter_aws_chunked: true,
+      sse_c,
+      lock_cfg,
+      enc_cfg,
+      now,
+    },
   )
 }
 

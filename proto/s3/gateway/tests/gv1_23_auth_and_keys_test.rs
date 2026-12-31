@@ -6,7 +6,7 @@
 
 mod common;
 
-use core::slice::from_ref;
+use core::{slice::from_ref, time::Duration};
 
 use anydb_base::{MetaUsageDelta, RawUsageDelta};
 use anydb_mock_kv::MemKvStore;
@@ -26,7 +26,7 @@ use anydb_spi_type::{DatabaseId, EngineId, EngineMask, SchemaId, TenantId};
 use anydb_store::KvRelTable;
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
-use hio::{MockRuntime, spawn_local};
+use hio::{MockRuntime, spawn_local, time::sleep};
 
 #[hio::test]
 async fn gv1_23_unknown_ak_never_falls_back_to_root_and_explicit_route_works() {
@@ -143,8 +143,7 @@ async fn gv1_23_unknown_ak_never_falls_back_to_root_and_explicit_route_works() {
 
   // Unrouted credential on ROOT must NOT authenticate via fallback to TenantId::ROOT.
   let unrouted_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/",
     (root_custom_ak, root_custom_sk),
@@ -160,8 +159,7 @@ async fn gv1_23_unknown_ak_never_falls_back_to_root_and_explicit_route_works() {
 
   // Completely unknown non-AK key must fail with InvalidAccessKeyId.
   let unknown_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/",
     ("unknown-ak-must-reject", b"x"),
@@ -176,18 +174,18 @@ async fn gv1_23_unknown_ak_never_falls_back_to_root_and_explicit_route_works() {
   );
 
   // Explicitly routed custom key resolves to t1 and succeeds.
-  let routed_resp = send_signed(addr, &host, "GET", "/", (routed_ak, routed_sk), &[], b"").await;
+  let routed_resp = send_signed((addr, &host), "GET", "/", (routed_ak, routed_sk), &[], b"").await;
   assert_eq!(routed_resp.status, 200);
 
-  // Suspending t1 from another plane updates gateway gate via refresh_gate without fake CDC.
+  // Suspending t1 from another plane updates gateway gate via CDC once the stale window elapses.
   let plane2 = TenantPlane::new(kv).expect("plane2");
   plane2
     .set_suspended(TenantId::ROOT, t1_tid, true)
     .await
     .expect("suspend t1");
+  sleep(Duration::from_millis(60)).await;
   let suspended_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/",
     (t1_ak.as_str(), t1_sk.as_slice()),
@@ -205,9 +203,9 @@ async fn gv1_23_unknown_ak_never_falls_back_to_root_and_explicit_route_works() {
     .set_suspended(TenantId::ROOT, t1_tid, false)
     .await
     .expect("unsuspend t1");
+  sleep(Duration::from_millis(60)).await;
   let resumed_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/",
     (t1_ak.as_str(), t1_sk.as_slice()),

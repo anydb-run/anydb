@@ -94,7 +94,9 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     let error = exec.next_chunk(&mut context).await.expect_err("canceled");
     assert_eq!(error.sqlstate(), "57014");
 
-    let past = Instant::now() - Duration::from_millis(1);
+    // Align the expired deadline with `now_instant()`, which `ExecContext`
+    // checks inside `MockRuntime` instead of raw `Instant::now()`.
+    let past = now_instant() - Duration::from_millis(1);
     let mut context = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(past), None, None),
     );

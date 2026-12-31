@@ -56,7 +56,9 @@ pub(crate) fn evaluate_header_from_domain(hdrs: &[HeaderSlice<'_>]) -> FromHeade
     let Some(val) = header_value_str(hdr) else {
       return FromHeaderEval::AmbiguousOrMalformed;
     };
-    let addrs = extract_mailbox_addresses(val);
+    let Some(addrs) = parse_mailbox_addresses(val) else {
+      return FromHeaderEval::AmbiguousOrMalformed;
+    };
     if addrs.len() != 1 {
       return FromHeaderEval::AmbiguousOrMalformed;
     }
@@ -231,7 +233,20 @@ pub(crate) fn collect_dkim_and_arc_key_queries(
 }
 
 /// Extracts normalized `local@domain` email addresses from an RFC 5322 address header value.
+///
+/// Fails closed (returns an empty vector) when any comma-separated segment is empty or
+/// malformed, quotes/brackets are unbalanced, or multiple `<...>` pairs appear in one segment.
 pub(crate) fn extract_mailbox_addresses(val: &str) -> Vec<String> {
+  parse_mailbox_addresses(val).unwrap_or_default()
+}
+
+pub(crate) fn parse_mailbox_addresses(val: &str) -> Option<Vec<String>> {
+  if val
+    .bytes()
+    .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
+  {
+    return None;
+  }
   let mut out = Vec::new();
   let mut in_quote = false;
   let mut escape = false;
@@ -255,25 +270,108 @@ pub(crate) fn extract_mailbox_addresses(val: &str) -> Vec<String> {
       start = idx + 1;
     }
   }
+  if in_quote || escape {
+    return None;
+  }
   parts.push(&val[start..]);
 
   for raw in parts {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    out.push(parse_single_mailbox(raw)?);
+  }
+  if out.is_empty() {
+    return None;
+  }
+  Some(out)
+}
+
+fn parse_single_mailbox(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let mut in_quote = false;
+  let mut escape = false;
+  let mut lt_pos: Option<usize> = None;
+  let mut gt_pos: Option<usize> = None;
+  for (idx, ch) in trimmed.char_indices() {
+    if escape {
+      escape = false;
       continue;
     }
-    let candidate = if let Some(lt) = trimmed.rfind('<')
-      && let Some(rel_gt) = trimmed[lt + 1..].find('>')
-    {
-      &trimmed[lt + 1..lt + 1 + rel_gt]
-    } else {
-      trimmed
-    };
-    if let Some((local, dom)) = split_mailbox_norm(candidate) {
-      out.push(format!("{local}@{dom}"));
+    if ch == '\\' && in_quote {
+      escape = true;
+      continue;
+    }
+    if ch == '"' {
+      in_quote = !in_quote;
+      continue;
+    }
+    if in_quote {
+      continue;
+    }
+    if ch == '<' {
+      if lt_pos.is_some() || gt_pos.is_some() {
+        return None;
+      }
+      lt_pos = Some(idx);
+    } else if ch == '>' {
+      if lt_pos.is_none() || gt_pos.is_some() {
+        return None;
+      }
+      gt_pos = Some(idx);
     }
   }
-  out
+  if in_quote || escape {
+    return None;
+  }
+  let addr_candidate = match (lt_pos, gt_pos) {
+    (Some(lt), Some(gt)) => {
+      let prefix = trimmed[..lt].trim();
+      let suffix = trimmed[gt + 1..].trim();
+      if !suffix.is_empty() || !is_valid_display_prefix(prefix) {
+        return None;
+      }
+      trimmed[lt + 1..gt].trim()
+    }
+    (None, None) => trimmed,
+    _ => return None,
+  };
+  let (local, dom) = split_mailbox_norm(addr_candidate)?;
+  Some(format!("{local}@{dom}"))
+}
+
+fn is_valid_display_prefix(prefix: &str) -> bool {
+  let mut in_quote = false;
+  let mut escape = false;
+  let mut paren_depth = 0usize;
+  for ch in prefix.chars() {
+    if escape {
+      escape = false;
+      continue;
+    }
+    if ch == '\\' && in_quote {
+      escape = true;
+      continue;
+    }
+    if ch == '"' {
+      in_quote = !in_quote;
+      continue;
+    }
+    if in_quote {
+      continue;
+    }
+    if ch == '(' {
+      paren_depth += 1;
+    } else if ch == ')' {
+      if paren_depth == 0 {
+        return false;
+      }
+      paren_depth -= 1;
+    } else if matches!(ch, '@' | '<' | '>' | ',' | ';' | ':' | '[' | ']' | '\\') {
+      return false;
+    }
+  }
+  !in_quote && !escape && paren_depth == 0
 }
 
 /// Strips incoming `Authentication-Results` headers claiming our local `authserv_id`,

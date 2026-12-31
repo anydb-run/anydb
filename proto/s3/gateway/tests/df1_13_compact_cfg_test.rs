@@ -93,15 +93,14 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   let (addr, host, stop, srv) = start_gateway(kv.clone(), None).await;
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/mp-compact", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/mp-compact", creds, &[], b"")
       .await
       .status,
     200
   );
 
   let bad_put = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/mp-compact/a.bin?partNumber=1&uploadId=bad-uid",
     creds,
@@ -117,8 +116,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   );
 
   let bad_list = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/mp-compact/a.bin?uploadId=0000",
     creds,
@@ -134,8 +132,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   );
 
   let bad_marker = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/mp-compact?uploads&key-marker=a&upload-id-marker=bad",
     creds,
@@ -151,8 +148,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   );
 
   let missing = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/mp-compact/a.bin?uploadId=0123456789abcdef",
     creds,
@@ -169,8 +165,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
 
   // Full multipart roundtrip verifying KV row uses u64 key + slim record.
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/mp-compact/item.bin?uploads",
     creds,
@@ -212,8 +207,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   assert!(up_rec.opt.is_some());
 
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/mp-compact/item.bin?partNumber=1&uploadId={uid_hex}"),
     creds,
@@ -227,8 +221,7 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/mp-compact/item.bin?uploadId={uid_hex}"),
     creds,
@@ -237,7 +230,15 @@ async fn df1_13_upload_id_u64_keys_hex_boundaries_and_slim_record() {
   )
   .await;
   assert_eq!(comp.status, 200);
-  let got = send_signed(addr, &host, "GET", "/mp-compact/item.bin", creds, &[], b"").await;
+  let got = send_signed(
+    (addr, &host),
+    "GET",
+    "/mp-compact/item.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, b"hello-df1-13");
   assert_eq!(got.header("x-amz-meta-tag"), Some("compact"));
@@ -272,7 +273,7 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
   let (addr, host, stop, srv) = start_gateway(kv.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cfg-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -292,12 +293,12 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
     <MaxAgeSeconds>600</MaxAgeSeconds>
   </CORSRule></CORSConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt?cors", creds, &[], cors_xml)
+    send_signed((addr, &host), "PUT", "/cfg-bkt?cors", creds, &[], cors_xml)
       .await
       .status,
     200
   );
-  let got_cors = send_signed(addr, &host, "GET", "/cfg-bkt?cors", creds, &[], b"").await;
+  let got_cors = send_signed((addr, &host), "GET", "/cfg-bkt?cors", creds, &[], b"").await;
   assert_eq!(got_cors.status, 200);
   let cors_body = got_cors.body_str();
   for m in ["GET", "PUT", "POST", "DELETE", "HEAD"] {
@@ -312,12 +313,19 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
     <Expiration><Date>2030-01-15T00:00:00Z</Date></Expiration>
   </Rule></LifecycleConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt?lifecycle", creds, &[], lc_xml)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/cfg-bkt?lifecycle",
+      creds,
+      &[],
+      lc_xml
+    )
+    .await
+    .status,
     200
   );
-  let got_lc = send_signed(addr, &host, "GET", "/cfg-bkt?lifecycle", creds, &[], b"").await;
+  let got_lc = send_signed((addr, &host), "GET", "/cfg-bkt?lifecycle", creds, &[], b"").await;
   assert_eq!(got_lc.status, 200);
   let lc_body = got_lc.body_str();
   assert!(
@@ -334,7 +342,7 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
 
   // 4. BucketPolicyRecord::policy_hash + O(1) policy_cache hit & invalidation.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/pol-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/pol-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -346,8 +354,7 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pol-bkt?policy",
       creds,
@@ -377,8 +384,7 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/pol-bkt?policy",
       creds,

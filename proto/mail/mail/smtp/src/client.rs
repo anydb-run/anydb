@@ -12,8 +12,8 @@ use hio_cert::SharedCfg;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi, connect_tcp_with_picker};
 use hio_ctrl::{SPLITMIX_GAMMA, splitmix64};
 use hio_dns::{
-  DnsClient, QueryMode,
-  dns_wire::{QType, RCode, RData},
+  DnsClient, DnsError, QueryMode,
+  dns_wire::{Message, QType, RCode, RData},
 };
 use hio_exec::timeout;
 use hio_net::NetCore;
@@ -33,9 +33,14 @@ use crate::{
   error::{Result, SmtpError},
   io::BufferedConn,
   pool::{ClientPool, PoolKey, PoolTlsMode},
-  proto::{EhloCaps, split_email_domain},
+  proto::{DEFAULT_MAX_RCPT_CNT, EhloCaps, is_valid_mailbox, split_email_domain},
   spi::SmtpOutboundSpi,
 };
+
+/// Maximum number of MX hosts attempted per domain delivery.
+const MAX_MX_HOSTS: usize = 32;
+/// Maximum number of IP addresses attempted per MX host.
+const MAX_ADDR_PER_MX: usize = 16;
 
 /// Resolved MX candidate sorted by RFC 5321 preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,12 +149,17 @@ where
     if rcpt_li.is_empty() {
       return Ok(Vec::new());
     }
+    if !sender.is_empty() && !is_valid_mailbox(sender) {
+      return Err(SmtpError::InvalidAddr(sender.to_owned()));
+    }
 
-    let payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
     let mut seen_rcpt: HashSet<&str> = HashSet::with_capacity(rcpt_li.len());
     let mut group_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut domain_order: Vec<String> = Vec::new();
     for rcpt in rcpt_li {
+      if !is_valid_mailbox(rcpt) {
+        return Err(SmtpError::InvalidAddr(rcpt.clone()));
+      }
       let Some(domain) = split_email_domain(rcpt) else {
         return Err(SmtpError::InvalidAddr(rcpt.clone()));
       };
@@ -163,16 +173,20 @@ where
       group_map.entry(key).or_default().push(rcpt.clone());
     }
 
+    let payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
+
     let mut result_map: HashMap<String, SendOutcome> = HashMap::new();
     for domain in domain_order {
       let Some(batch) = group_map.remove(&domain) else {
         continue;
       };
-      let batch_res = self
-        .deliver_domain(&domain, sender, sender_domain, &batch, &payload)
-        .await?;
-      for item in batch_res {
-        result_map.insert(item.rcpt, item.outcome);
+      for chunk in batch.chunks(DEFAULT_MAX_RCPT_CNT) {
+        let batch_res = self
+          .deliver_domain(&domain, sender, sender_domain, chunk, &payload)
+          .await?;
+        for item in batch_res {
+          result_map.insert(item.rcpt, item.outcome);
+        }
       }
     }
 
@@ -206,6 +220,14 @@ where
   ) -> Result<Vec<RcptSendResult>> {
     if rcpt_li.is_empty() {
       return Ok(Vec::new());
+    }
+    if !sender.is_empty() && !is_valid_mailbox(sender) {
+      return Err(SmtpError::InvalidAddr(sender.to_owned()));
+    }
+    for rcpt in rcpt_li {
+      if !rcpt.eq_ignore_ascii_case("postmaster") && !is_valid_mailbox(rcpt) {
+        return Err(SmtpError::InvalidAddr(rcpt.clone()));
+      }
     }
     let payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
     let dial = connect_tcp_with_picker(
@@ -550,7 +572,8 @@ where
       .dns
       .query_at(self.cfg.dns_server, domain, QType::Mx, QueryMode::Cached)
       .await?;
-    if msg.header.rcode() == Some(RCode::NxDomain) {
+    let rcode = checked_dns_rcode(&msg)?;
+    if rcode == RCode::NxDomain {
       return Err(SmtpError::Rejected {
         code: 550,
         msg: format!("domain {domain} does not exist"),
@@ -558,8 +581,10 @@ where
     }
 
     let mut mx_li = Vec::new();
+    let mut saw_mx = false;
     for rr in msg.answer_li {
       if let RData::Mx { pref, exchange } = rr.rdata {
+        saw_mx = true;
         let trimmed = exchange.trim_end_matches('.');
         if pref == 0 && trimmed.is_empty() {
           return Err(SmtpError::Rejected {
@@ -576,6 +601,11 @@ where
       }
     }
     if mx_li.is_empty() {
+      if saw_mx {
+        return Err(SmtpError::Protocol(format!(
+          "domain {domain} returned only empty MX exchange"
+        )));
+      }
       mx_li.push(MxTarget {
         pref: 0,
         host: domain.trim_end_matches('.').to_owned(),
@@ -585,6 +615,7 @@ where
       for group in mx_li.chunk_by_mut(|a, b| a.pref == b.pref) {
         self.shuffle_slice(group)?;
       }
+      mx_li.truncate(MAX_MX_HOSTS);
     }
     Ok(mx_li)
   }
@@ -597,45 +628,61 @@ where
       .dns
       .query_at(self.cfg.dns_server, host, QType::Aaaa, QueryMode::Cached)
       .await;
-    if let Ok(ref msg) = v6_res {
-      for rr in &msg.answer_li {
-        if let RData::Aaaa(octet) = rr.rdata {
-          let ip = IpAddr::V6(Ipv6Addr::from(octet));
-          if !v6_li.contains(&ip) {
-            v6_li.push(ip);
+    let v6_err = match v6_res {
+      Ok(ref msg) => match checked_dns_rcode(msg) {
+        Ok(_) => {
+          for rr in &msg.answer_li {
+            if let RData::Aaaa(octet) = rr.rdata {
+              let ip = IpAddr::V6(Ipv6Addr::from(octet));
+              if !v6_li.contains(&ip) {
+                v6_li.push(ip);
+              }
+            }
           }
+          None
         }
-      }
-    }
+        Err(err) => Some(err),
+      },
+      Err(err) => Some(err.into()),
+    };
     let v4_res = self
       .dns
       .query_at(self.cfg.dns_server, host, QType::A, QueryMode::Cached)
       .await;
-    if let Ok(ref msg) = v4_res {
-      for rr in &msg.answer_li {
-        if let RData::A(octet) = rr.rdata {
-          let ip = IpAddr::V4(Ipv4Addr::from(octet));
-          if !v4_li.contains(&ip) {
-            v4_li.push(ip);
+    let v4_err = match v4_res {
+      Ok(ref msg) => match checked_dns_rcode(msg) {
+        Ok(_) => {
+          for rr in &msg.answer_li {
+            if let RData::A(octet) = rr.rdata {
+              let ip = IpAddr::V4(Ipv4Addr::from(octet));
+              if !v4_li.contains(&ip) {
+                v4_li.push(ip);
+              }
+            }
           }
+          None
         }
-      }
-    }
+        Err(err) => Some(err),
+      },
+      Err(err) => Some(err.into()),
+    };
 
     if v6_li.is_empty() && v4_li.is_empty() {
-      match (v6_res, v4_res) {
-        (Err(err), _) | (_, Err(err)) => return Err(err.into()),
-        (Ok(_), Ok(_)) => return Ok(Vec::new()),
+      if let Some(err) = v6_err.or(v4_err) {
+        return Err(err);
       }
+      return Ok(Vec::new());
     }
 
     self.shuffle_slice(&mut v6_li)?;
     self.shuffle_slice(&mut v4_li)?;
-    if self.cfg.prefer_v6 {
-      Ok([v6_li, v4_li].concat())
+    let mut ordered = if self.cfg.prefer_v6 {
+      [v6_li, v4_li].concat()
     } else {
-      Ok([v4_li, v6_li].concat())
-    }
+      [v4_li, v6_li].concat()
+    };
+    ordered.truncate(MAX_ADDR_PER_MX);
+    Ok(ordered)
   }
 
   fn next_rand_u64(&self) -> Result<u64> {
@@ -691,6 +738,32 @@ where
       header,
       body: raw_rfc5322,
     })
+  }
+}
+
+fn checked_dns_rcode(msg: &Message) -> Result<RCode> {
+  if msg.header.opcode() != 0 {
+    return Err(SmtpError::Dns(DnsError::MalformedPkt));
+  }
+  let mut opt_seen = false;
+  for rr in &msg.additional_li {
+    if let RData::Opt {
+      ext_rcode_flags, ..
+    } = rr.rdata
+    {
+      if opt_seen {
+        return Err(SmtpError::Dns(DnsError::MalformedPkt));
+      }
+      if (ext_rcode_flags >> 24) != 0 {
+        return Err(SmtpError::Dns(DnsError::ServerFail));
+      }
+      opt_seen = true;
+    }
+  }
+  match msg.header.rcode() {
+    Some(RCode::NoError) => Ok(RCode::NoError),
+    Some(RCode::NxDomain) => Ok(RCode::NxDomain),
+    _ => Err(SmtpError::Dns(DnsError::ServerFail)),
   }
 }
 

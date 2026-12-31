@@ -1,6 +1,6 @@
 //! AWS SigV4 header and presigned query verification backed by `aws_sigv4`.
 
-use core::net::IpAddr;
+use core::{net::IpAddr, str::from_utf8};
 
 use anydb_base::crypto::sha256;
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -10,9 +10,9 @@ use anydb_tenant::{CAP_TENANT_ADMIN, CredentialRecord, TenantPlane};
 use aws_sigv4::{
   CanonicalInput, EMPTY_SHA256_HEX, HeaderLookup, STREAMING_SIGNED, STREAMING_SIGNED_TRAILER,
   STREAMING_UNSIGNED_TRAILER, UNSIGNED_PAYLOAD, ct_eq, derive_signing_key, parse_request,
-  parse_sha256_hex, sha256_hex as sigv4_sha256_hex, verify_request,
+  parse_sha256_hex, verify_request,
 };
-use byte_hex::encode_hex;
+use byte_hex::{encode_hex, encode_hex_32};
 use hio::srv::{Ctx, Method};
 use hio_http_base::grammar::split_port;
 use icode::{Decode, Encode};
@@ -24,9 +24,8 @@ pub use crate::sigv4_sign::{
 use crate::{
   auth::{
     CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, CRED_KIND_SCOPED,
-    QueryParams, ResolvedS3Credential, S3ScopedCred, S3ScopedCredReq, ScopedS3Cred,
-    check_gate_fresh_synced, denied, encode_s3_access_key_u64, now_ms, now_secs, parse_s3_route,
-    percent_decode, resolve_s3_auth_credential,
+    QueryParams, ResolvedS3Credential, S3Route, S3ScopedCred, S3ScopedCredReq, ScopedS3Cred,
+    denied, encode_s3_access_key_u64, now_ms, now_secs, percent_decode, resolve_s3_auth_credential,
   },
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   sigv4_chunked::{AwsChunkedCfg, ReqPayloadStream, StreamingKind},
@@ -273,6 +272,7 @@ fn enforce_scope_max_object_bytes<G>(
 struct ScopedCheckReq<'a> {
   principal_caps: u64,
   base_domain: Option<&'a str>,
+  route: &'a S3Route,
   scope: &'a ScopedS3Cred,
   token: Option<&'a str>,
   streaming: Option<StreamingKind>,
@@ -288,6 +288,7 @@ fn enforce_scoped_request<G>(
   let ScopedCheckReq {
     principal_caps,
     base_domain,
+    route,
     scope,
     token,
     streaming,
@@ -296,7 +297,6 @@ fn enforce_scoped_request<G>(
   verify_scoped_token(scope, token)?;
   let caps = principal_caps & scope.cap_mask;
   enforce_host_scope(ctx.header("host"), ctx.head().path(), base_domain, scope)?;
-  let route = parse_s3_route(ctx.header("host"), ctx.head().path(), base_domain)?;
   if route.target.bucket.as_deref() != Some(scope.bucket.as_str()) {
     return Err(denied("scoped credential bucket mismatch"));
   }
@@ -313,16 +313,45 @@ fn enforce_scoped_request<G>(
   }
 }
 
+enum PayloadSha256 {
+  Static(&'static str),
+  Hex([u8; 64]),
+}
+
+impl PayloadSha256 {
+  fn as_str(&self) -> S3Result<&str> {
+    match self {
+      Self::Static(s) => Ok(s),
+      Self::Hex(buf) => {
+        from_utf8(buf).map_err(|_| S3Error::new(S3ErrCode::InternalError, "non-utf8 sha256 hex"))
+      }
+    }
+  }
+}
+
+/// Constant-time comparison of `hdr_hash` against a 64-byte lowercase SHA-256 hex digest.
+fn hdr_sha256_eq(hdr_hash: &str, expected_lower: &[u8]) -> bool {
+  let raw = hdr_hash.as_bytes();
+  if raw.len() != expected_lower.len() || raw.len() > 64 {
+    return false;
+  }
+  let mut norm = [0_u8; 64];
+  for (dst, &src) in norm[..raw.len()].iter_mut().zip(raw) {
+    *dst = src.to_ascii_lowercase();
+  }
+  ct_eq(&norm[..raw.len()], expected_lower)
+}
+
 async fn verify_hdr_payload_sha256<G>(
   ctx: &Ctx<G>,
   hdr_hash: &str,
   streaming: &mut Option<StreamingKind>,
   stream_sha256: &mut Option<[u8; 32]>,
   prebuffered_body: &mut Option<Vec<u8>>,
-) -> S3Result<String> {
+) -> S3Result<PayloadSha256> {
   let hdr_hash = hdr_hash.trim();
   if hdr_hash.eq_ignore_ascii_case(UNSIGNED_PAYLOAD) {
-    return Ok(String::from(UNSIGNED_PAYLOAD));
+    return Ok(PayloadSha256::Static(UNSIGNED_PAYLOAD));
   }
   for (marker, kind) in [
     (STREAMING_SIGNED, StreamingKind::Signed),
@@ -331,7 +360,7 @@ async fn verify_hdr_payload_sha256<G>(
   ] {
     if hdr_hash == marker {
       *streaming = Some(kind);
-      return Ok(String::from(marker));
+      return Ok(PayloadSha256::Static(marker));
     }
   }
   if ctx.has_stream_body() {
@@ -346,42 +375,48 @@ async fn verify_hdr_payload_sha256<G>(
           format!("failed reading request payload: {err}"),
         )
       })?;
-      let computed = sigv4_sha256_hex(buf.as_slice());
-      if !ct_eq(
-        hdr_hash.to_ascii_lowercase().as_bytes(),
-        computed.as_bytes(),
-      ) {
+      let computed = encode_hex_32(&sha256(buf.as_slice()));
+      if !hdr_sha256_eq(hdr_hash, &computed) {
         return Err(S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH));
       }
       *prebuffered_body = Some(buf.as_slice().to_vec());
-      return Ok(computed);
+      return Ok(PayloadSha256::Hex(computed));
     }
     let parsed = parse_sha256_hex(hdr_hash)
       .ok_or_else(|| S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH))?;
     *stream_sha256 = Some(parsed);
-    return Ok(hdr_hash.to_ascii_lowercase());
+    return Ok(PayloadSha256::Hex(encode_hex_32(&parsed)));
   }
-  let computed = sigv4_sha256_hex(ctx.body());
-  if !ct_eq(
-    hdr_hash.to_ascii_lowercase().as_bytes(),
-    computed.as_bytes(),
-  ) {
+  if ctx.body().is_empty() {
+    if !hdr_sha256_eq(hdr_hash, EMPTY_SHA256_HEX.as_bytes()) {
+      return Err(S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH));
+    }
+    return Ok(PayloadSha256::Static(EMPTY_SHA256_HEX));
+  }
+  let computed = encode_hex_32(&sha256(ctx.body()));
+  if !hdr_sha256_eq(hdr_hash, &computed) {
     return Err(S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH));
   }
-  Ok(computed)
+  Ok(PayloadSha256::Hex(computed))
 }
 
 /// Payload digest mismatch message shared by header-signed verification paths.
 const SHA_MISMATCH: &str = "x-amz-content-sha256 does not match body digest";
+
+/// Per-request routing and timing inputs for [`authenticate_sigv4_stream_or_anon`].
+pub(crate) struct SigV4AuthOpts<'a> {
+  pub(crate) max_skew_secs: Option<u64>,
+  pub(crate) trace_id: u64,
+  pub(crate) base_domain: Option<&'a str>,
+  pub(crate) route: &'a S3Route,
+}
 
 /// Authenticates `ctx` and yields a streaming [`ReqPayloadStream`], returning `Ok(None)` only for anonymous requests.
 pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource + Clone>(
   ctx: &Ctx<G>,
   query: &QueryParams,
   plane: &TenantPlane<S>,
-  max_skew_secs: Option<u64>,
-  trace_id: u64,
-  base_domain: Option<&str>,
+  opts: SigV4AuthOpts<'_>,
 ) -> S3Result<Option<(AuthSession, ReqPayloadStream, Option<u64>)>> {
   let hdr_lookup = CtxHeaderLookup(ctx);
   let parsed = match parse_request(query.raw_pairs(), &hdr_lookup) {
@@ -401,8 +436,10 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
   let mut prebuffered_body: Option<Vec<u8>> = None;
   let payload_hash = if parsed.presigned() {
     match ctx.header("x-amz-content-sha256") {
-      None => String::from(UNSIGNED_PAYLOAD),
-      Some(h) if h.trim().eq_ignore_ascii_case(UNSIGNED_PAYLOAD) => String::from(UNSIGNED_PAYLOAD),
+      None => PayloadSha256::Static(UNSIGNED_PAYLOAD),
+      Some(h) if h.trim().eq_ignore_ascii_case(UNSIGNED_PAYLOAD) => {
+        PayloadSha256::Static(UNSIGNED_PAYLOAD)
+      }
       Some(hdr_hash) => {
         verify_hdr_payload_sha256(
           ctx,
@@ -429,9 +466,9 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
       "x-amz-content-sha256 header is required for header-signed streaming requests",
     ));
   } else if ctx.body().is_empty() {
-    String::from(EMPTY_SHA256_HEX)
+    PayloadSha256::Static(EMPTY_SHA256_HEX)
   } else {
-    sigv4_sha256_hex(ctx.body())
+    PayloadSha256::Hex(encode_hex_32(&sha256(ctx.body())))
   };
 
   let method_str = match ctx.method() {
@@ -443,7 +480,7 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
     raw_path: ctx.head().path(),
     query_pairs: query.raw_pairs(),
     headers: &hdr_lookup,
-    payload_sha256: &payload_hash,
+    payload_sha256: payload_hash.as_str()?,
   };
 
   let access_key = parsed.access_key();
@@ -463,8 +500,14 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
       scope,
     } => (*tenant_id, principal, scope.secret.as_slice(), Some(scope)),
   };
-  let seed_sig = verify_request(&parsed, &canon_input, secret, now_secs(), max_skew_secs)
-    .map_err(map_sigv4_err)?;
+  let seed_sig = verify_request(
+    &parsed,
+    &canon_input,
+    secret,
+    now_secs(),
+    opts.max_skew_secs,
+  )
+  .map_err(map_sigv4_err)?;
 
   match scope {
     None => {
@@ -477,7 +520,8 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
       query,
       ScopedCheckReq {
         principal_caps: principal.cap_mask,
-        base_domain,
+        base_domain: opts.base_domain,
+        route: opts.route,
         scope,
         token: parsed.security_token(),
         streaming,
@@ -510,13 +554,6 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
   let Some(principal_id) = PrincipalId::new(principal.principal_id) else {
     return Err(denied("zero principal id is invalid"));
   };
-  let gate = retry_s3_kv(8, || async {
-    check_gate_fresh_synced(plane, tenant_id).await
-  })
-  .await?;
-  if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
-    return Err(denied("S3 engine disabled or tenant suspended"));
-  }
   Ok(Some((
     AuthSession {
       tenant_id,
@@ -526,7 +563,7 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
         Some(scope) => principal.cap_mask & scope.cap_mask,
         None => principal.cap_mask,
       }),
-      trigger_ctx: TriggerCtx::new(trace_id),
+      trigger_ctx: TriggerCtx::new(opts.trace_id),
       is_system: false,
     },
     payload_stream,

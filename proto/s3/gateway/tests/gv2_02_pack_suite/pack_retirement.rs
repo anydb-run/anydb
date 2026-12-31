@@ -32,7 +32,7 @@ pub(super) async fn put_obj(
   body: &[u8],
 ) {
   assert_eq!(
-    send_signed(addr, host, "PUT", path, creds, &[], body)
+    send_signed((addr, host), "PUT", path, creds, &[], body)
       .await
       .status,
     200
@@ -122,8 +122,7 @@ async fn gv3_03_cross_node_reader_respects_grace_then_reclaims() -> Result<(), B
   let (ak_g, sk_g, host_g) = (ak.clone(), sk.clone(), host.clone());
   let get_task = spawn_local(async move {
     send_signed(
-      addr,
-      &host_g,
+      (addr, &host_g),
       "GET",
       "/gv303a/a.bin",
       (&ak_g, &sk_g),
@@ -137,8 +136,7 @@ async fn gv3_03_cross_node_reader_respects_grace_then_reclaims() -> Result<(), B
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv303a/{name}"),
         creds,
@@ -182,7 +180,7 @@ async fn gv3_03_cross_node_reader_respects_grace_then_reclaims() -> Result<(), B
     Err(ObjErr::NotFound)
   ));
   assert!(list_retired_pack_intents(&kv).await.is_empty());
-  let reread = send_signed(addr, &host, "GET", "/gv303a/a.bin", creds, &[], b"").await;
+  let reread = send_signed((addr, &host), "GET", "/gv303a/a.bin", creds, &[], b"").await;
   assert_eq!(reread.status, 200);
   assert_eq!(reread.body, body_a);
 
@@ -306,8 +304,7 @@ async fn gv4_04_concurrent_compaction_single_owner_100_rounds() -> Result<(), Bo
     for name in &names[1..] {
       assert_eq!(
         send_signed(
-          addr,
-          &host,
+          (addr, &host),
           "DELETE",
           &format!("/gv404a/{name}"),
           creds,
@@ -346,8 +343,7 @@ async fn gv4_04_concurrent_compaction_single_owner_100_rounds() -> Result<(), Bo
     assert_eq!(list_catalogs_wide(&kv).await?.len(), round + 1);
 
     let got = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/gv404a/{}", names[0]),
       creds,
@@ -399,8 +395,7 @@ async fn gv4_04_expired_claim_fences_batch_commit_and_preserves_old_pack()
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv404b/{name}"),
         creds,
@@ -435,7 +430,7 @@ async fn gv4_04_expired_claim_fences_batch_commit_and_preserves_old_pack()
     .ok_or("old catalog must remain after abandoned compaction")?;
   assert!(old_cat.sealed);
   assert!(obj.head(&pack_vol_key(old_pack_id)).await.is_ok());
-  let got = send_signed(addr, &host, "GET", "/gv404b/a.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv404b/a.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, body_a);
 
@@ -479,8 +474,7 @@ async fn gv3_03_crashed_unsealed_target_is_reaped_by_sweep() -> Result<(), Box<d
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv303d/{name}"),
         creds,
@@ -520,7 +514,7 @@ async fn gv3_03_crashed_unsealed_target_is_reaped_by_sweep() -> Result<(), Box<d
   assert!(matches!(obj.head(&orphan_key).await, Err(ObjErr::NotFound)));
   assert!(load_catalog(&kv, old_pack_id).await.is_some());
   assert!(obj.head(&old_key).await.is_ok());
-  let got = send_signed(addr, &host, "GET", "/gv303d/a.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv303d/a.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, body_a);
 
@@ -566,8 +560,7 @@ async fn gv3_03_final_commit_crash_recovery_reclaims_persisted_old_pack()
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/gv303b/{name}"),
         creds,
@@ -597,7 +590,7 @@ async fn gv3_03_final_commit_crash_recovery_reclaims_persisted_old_pack()
     Err(ObjErr::NotFound)
   ));
   assert!(list_retired_pack_intents(&kv).await.is_empty());
-  let got = send_signed(addr, &host, "GET", "/gv303b/a.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv303b/a.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, body_a);
 
@@ -668,7 +661,7 @@ async fn gv3_03_multibatch_failure_retry_reuses_target_without_unsealed_orphan()
   assert!(cats[0].sealed);
   assert!(load_catalog(&kv, old_pack_id).await.is_none());
   assert_eq!(list_pack_ref_keys(&kv, new_pack_id).await.len(), 80);
-  let got = send_signed(addr, &host, "GET", "/gv303c/obj-79.bin", creds, &[], b"").await;
+  let got = send_signed((addr, &host), "GET", "/gv303c/obj-79.bin", creds, &[], b"").await;
   assert_eq!(got.status, 200);
   assert_eq!(got.body, make_payload(79, 20 * 1024));
 

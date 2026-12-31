@@ -227,6 +227,35 @@ impl ObjStreamStore for ProbeObjStore {
 fn ssec_headers(key: &[u8; 32]) -> (String, String) {
   (base64_encode(key), base64_encode(&md5(key)))
 }
+
+fn ssec_hdrs<'a>(k: &'a str, m: &'a str) -> [(&'static str, &'a str); 3] {
+  [
+    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+    ("x-amz-server-side-encryption-customer-key", k),
+    ("x-amz-server-side-encryption-customer-key-md5", m),
+  ]
+}
+
+fn ssec_copy_hdrs<'a>(src: &'a str, k: &'a str, m: &'a str) -> [(&'static str, &'a str); 4] {
+  [
+    ("x-amz-copy-source", src),
+    (
+      "x-amz-copy-source-server-side-encryption-customer-algorithm",
+      "AES256",
+    ),
+    ("x-amz-copy-source-server-side-encryption-customer-key", k),
+    (
+      "x-amz-copy-source-server-side-encryption-customer-key-md5",
+      m,
+    ),
+  ]
+}
+
+fn assert_no_non_stream_reads(st: &ProbeState) {
+  assert_eq!(st.get_calls.get(), 0);
+  assert_eq!(st.head_calls.get(), 0);
+  assert_eq!(st.range_read_calls.get(), 0);
+}
 async fn raw_signed_get_until_eof(
   addr: SocketAddr,
   host: &str,
@@ -355,7 +384,7 @@ async fn ar13_02_streaming_range_short_read_aborts_and_small_range_returns_500()
   let host = format!("127.0.0.1:{}", addr.port());
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/rng-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/rng-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -365,9 +394,16 @@ async fn ar13_02_streaming_range_short_read_aborts_and_small_range_returns_500()
     .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
     .collect();
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/rng-bkt/big.bin", creds, &[], &payload)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/rng-bkt/big.bin",
+      creds,
+      &[],
+      &payload
+    )
+    .await
+    .status,
     200
   );
   // 1. Range > MAX_SMALL_OBJ_BYTE (4 MiB) uses stream_obj_range_windows.
@@ -393,9 +429,7 @@ async fn ar13_02_streaming_range_short_read_aborts_and_small_range_returns_500()
     2,
     "must stop calling get_stream after window #2 short read"
   );
-  assert_eq!(obj.state.get_calls.get(), 0);
-  assert_eq!(obj.state.head_calls.get(), 0);
-  assert_eq!(obj.state.range_read_calls.get(), 0);
+  assert_no_non_stream_reads(&obj.state);
   assert_eq!(
     obj.state.take_stream_ranges(),
     vec![(0, 1_500_000), (1_500_000, 1_500_000)]
@@ -404,8 +438,7 @@ async fn ar13_02_streaming_range_short_read_aborts_and_small_range_returns_500()
   obj.state.range_mode.set(RangeMode::Normal);
   obj.state.inject_short_range_read.set(true);
   let small_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/rng-bkt/big.bin",
     creds,
@@ -432,7 +465,7 @@ async fn ur7_23_range_window_verifies_fragment_count_and_backend_total_before_se
     .collect();
   for (target, body) in [("/window-bkt", &[][..]), (path, payload.as_slice())] {
     assert_eq!(
-      send_signed(addr, &host, "PUT", target, creds, &[], body)
+      send_signed((addr, &host), "PUT", target, creds, &[], body)
         .await
         .status,
       200
@@ -449,13 +482,11 @@ async fn ur7_23_range_window_verifies_fragment_count_and_backend_total_before_se
   ];
   obj.state.range_mode.set(RangeMode::Fragmented);
   obj.state.reset_range_trace();
-  let resp = send_signed(addr, &host, "GET", path, creds, &header, b"").await;
+  let resp = send_signed((addr, &host), "GET", path, creds, &header, b"").await;
   assert_eq!(resp.status, 206);
   assert!(resp.body == expected);
   assert_eq!(obj.state.get_stream_calls.get(), 2);
-  assert_eq!(obj.state.get_calls.get(), 0);
-  assert_eq!(obj.state.head_calls.get(), 0);
-  assert_eq!(obj.state.range_read_calls.get(), 0);
+  assert_no_non_stream_reads(&obj.state);
   assert_eq!(obj.state.take_stream_ranges(), expected_windows);
   for mode in [
     RangeMode::ShortData,
@@ -474,9 +505,7 @@ async fn ur7_23_range_window_verifies_fragment_count_and_backend_total_before_se
     // One verified window exceeds channel capacity, so valid data had to drain.
     assert!(decoded > 0);
     assert_eq!(obj.state.get_stream_calls.get(), 2);
-    assert_eq!(obj.state.get_calls.get(), 0);
-    assert_eq!(obj.state.head_calls.get(), 0);
-    assert_eq!(obj.state.range_read_calls.get(), 0);
+    assert_no_non_stream_reads(&obj.state);
     assert_eq!(obj.state.take_stream_ranges(), expected_windows);
   }
   stop.trigger();
@@ -491,7 +520,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   let host = format!("127.0.0.1:{}", addr.port());
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -502,46 +531,27 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   let single_payload: Vec<u8> = (0..1_100_000_usize)
     .map(|i| ((i.wrapping_mul(17) + 5) & 0xFF) as u8)
     .collect();
+  let ssec_put_hdrs = ssec_hdrs(&k1_b64, &k1_md5);
+  let k2_put_hdrs = ssec_hdrs(&k2_b64, &k2_md5);
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cp-bkt/single.bin",
       creds,
-      &[
-        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-        ("x-amz-server-side-encryption-customer-key", &k1_b64),
-        ("x-amz-server-side-encryption-customer-key-md5", &k1_md5),
-      ],
+      &ssec_put_hdrs,
       &single_payload,
     )
     .await
     .status,
     200
   );
-  let reenc_hdrs = [
-    ("x-amz-copy-source", "/cp-bkt/single.bin"),
-    (
-      "x-amz-copy-source-server-side-encryption-customer-algorithm",
-      "AES256",
-    ),
-    (
-      "x-amz-copy-source-server-side-encryption-customer-key",
-      &k1_b64,
-    ),
-    (
-      "x-amz-copy-source-server-side-encryption-customer-key-md5",
-      &k1_md5,
-    ),
-    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-    ("x-amz-server-side-encryption-customer-key", &k2_b64),
-    ("x-amz-server-side-encryption-customer-key-md5", &k2_md5),
-  ];
+  let mut reenc_hdrs = Vec::new();
+  reenc_hdrs.extend_from_slice(&ssec_copy_hdrs("/cp-bkt/single.bin", &k1_b64, &k1_md5));
+  reenc_hdrs.extend_from_slice(&k2_put_hdrs);
   obj.state.inject_not_found_chunk_read.set(true);
   let not_found_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/fail-nf.bin",
     creds,
@@ -558,8 +568,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   obj.state.inject_not_found_chunk_read.set(false);
   obj.state.inject_corrupt_chunk_read.set(true);
   let corrupt_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/fail-corrupt.bin",
     creds,
@@ -580,26 +589,11 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   obj.state.get_calls.set(0);
   obj.state.put_stream_calls.set(0);
   let plain_single_copy = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/single-plain.bin",
     creds,
-    &[
-      ("x-amz-copy-source", "/cp-bkt/single.bin"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        &k1_b64,
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        &k1_md5,
-      ),
-    ],
+    &ssec_copy_hdrs("/cp-bkt/single.bin", &k1_b64, &k1_md5),
     b"",
   )
   .await;
@@ -607,8 +601,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   assert_eq!(obj.state.get_calls.get(), 0);
   assert_eq!(obj.state.put_stream_calls.get(), 1);
   let plain_single_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cp-bkt/single-plain.bin",
     creds,
@@ -619,14 +612,8 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   assert_eq!(plain_single_get.status, 200);
   assert_eq!(plain_single_get.body, single_payload);
   // 2. Upload 2-part SSE-C multipart object (SSECMP01: 200 KiB + 150 KiB = 350 KiB).
-  let ssec_put_hdrs = [
-    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-    ("x-amz-server-side-encryption-customer-key", &k1_b64),
-    ("x-amz-server-side-encryption-customer-key-md5", &k1_md5),
-  ];
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/cp-bkt/multi.bin?uploads",
     creds,
@@ -646,8 +633,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   full_mp.extend_from_slice(&part1);
   full_mp.extend_from_slice(&part2);
   let up1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/cp-bkt/multi.bin?partNumber=1&uploadId={uid}"),
     creds,
@@ -658,8 +644,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   assert_eq!(up1.status, 200);
   let et1 = up1.header("etag").expect("et1").to_owned();
   let up2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/cp-bkt/multi.bin?partNumber=2&uploadId={uid}"),
     creds,
@@ -674,8 +659,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/cp-bkt/multi.bin?uploadId={uid}"),
       creds,
@@ -687,18 +671,14 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
     200
   );
   // Cross-part Range GET exercises shared load_ssec_mp_manifest in object_get.rs.
+  let mut range_hdrs = ssec_put_hdrs.to_vec();
+  range_hdrs.push(("range", "bytes=599990-600019"));
   let range_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cp-bkt/multi.bin",
     creds,
-    &[
-      ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-      ("x-amz-server-side-encryption-customer-key", &k1_b64),
-      ("x-amz-server-side-encryption-customer-key-md5", &k1_md5),
-      ("range", "bytes=599990-600019"),
-    ],
+    &range_hdrs,
     b"",
   )
   .await;
@@ -707,30 +687,15 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   // Streaming CopyObject SSE-C multipart (k1 -> k2) exercises ssec_copy.rs + load_ssec_mp_manifest.
   obj.state.get_calls.set(0);
   obj.state.put_stream_calls.set(0);
+  let mut mp_reenc_hdrs = Vec::new();
+  mp_reenc_hdrs.extend_from_slice(&ssec_copy_hdrs("/cp-bkt/multi.bin", &k1_b64, &k1_md5));
+  mp_reenc_hdrs.extend_from_slice(&k2_put_hdrs);
   let mp_reenc = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/multi-reenc.bin",
     creds,
-    &[
-      ("x-amz-copy-source", "/cp-bkt/multi.bin"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        &k1_b64,
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        &k1_md5,
-      ),
-      ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-      ("x-amz-server-side-encryption-customer-key", &k2_b64),
-      ("x-amz-server-side-encryption-customer-key-md5", &k2_md5),
-    ],
+    &mp_reenc_hdrs,
     b"",
   )
   .await;
@@ -738,16 +703,11 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   assert_eq!(obj.state.get_calls.get(), 0);
   assert!(obj.state.put_stream_calls.get() >= 1);
   let mp_reenc_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cp-bkt/multi-reenc.bin",
     creds,
-    &[
-      ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-      ("x-amz-server-side-encryption-customer-key", &k2_b64),
-      ("x-amz-server-side-encryption-customer-key-md5", &k2_md5),
-    ],
+    &k2_put_hdrs,
     b"",
   )
   .await;
@@ -757,26 +717,11 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   obj.state.get_calls.set(0);
   obj.state.put_stream_calls.set(0);
   let mp_plain = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cp-bkt/multi-plain.bin",
     creds,
-    &[
-      ("x-amz-copy-source", "/cp-bkt/multi.bin"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        &k1_b64,
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        &k1_md5,
-      ),
-    ],
+    &ssec_copy_hdrs("/cp-bkt/multi.bin", &k1_b64, &k1_md5),
     b"",
   )
   .await;
@@ -784,8 +729,7 @@ async fn ar13_04_stream_reencrypt_preserves_error_codes_and_streams_multipart() 
   assert_eq!(obj.state.get_calls.get(), 0);
   assert!(obj.state.put_stream_calls.get() >= 1);
   let mp_plain_get = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cp-bkt/multi-plain.bin",
     creds,

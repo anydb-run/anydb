@@ -25,7 +25,7 @@ use super::{
 
 async fn put_obj(addr: SocketAddr, host: &str, creds: (&str, &[u8]), path: &str, body: &[u8]) {
   assert_eq!(
-    send_signed(addr, host, "PUT", path, creds, &[], body)
+    send_signed((addr, host), "PUT", path, creds, &[], body)
       .await
       .status,
     200
@@ -109,8 +109,7 @@ async fn gv2_02_multibatch_batch_gap_delete_all_batch1_preserves_survivors()
   for k in &batch1_keys {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/mbkt/{k}"),
         creds,
@@ -147,7 +146,7 @@ async fn gv2_02_multibatch_batch_gap_delete_all_batch1_preserves_survivors()
   let batch2_keys = list_pack_ref_keys(&kv, new_pack_id).await;
   assert_eq!(batch2_keys.len(), 16);
   for k in &batch2_keys {
-    let resp = send_signed(addr, &host, "GET", &format!("/mbkt/{k}"), creds, &[], b"").await;
+    let resp = send_signed((addr, &host), "GET", &format!("/mbkt/{k}"), creds, &[], b"").await;
     assert_eq!(resp.status, 200);
     let expect_hash = expected
       .iter()
@@ -157,8 +156,7 @@ async fn gv2_02_multibatch_batch_gap_delete_all_batch1_preserves_survivors()
     assert_eq!(sha256(&resp.body), expect_hash);
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/mbkt/{k}"),
         creds,
@@ -229,8 +227,7 @@ async fn gv2_02_cross_batch_copy_object_no_double_live_byte_and_zero_cleanup()
   // Create 70 zero-copy CopyObjects of shared.bin -> 71 PackObjRef rows sharing 1 blob_id (>64).
   for i in 0..70_usize {
     let resp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/cpkt/cp-{i:02}.bin"),
       creds,
@@ -265,8 +262,7 @@ async fn gv2_02_cross_batch_copy_object_no_double_live_byte_and_zero_cleanup()
   for k in b1_keys.iter().take(10) {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/cpkt/{k}"),
         creds,
@@ -295,8 +291,7 @@ async fn gv2_02_cross_batch_copy_object_no_double_live_byte_and_zero_cleanup()
   for k in &remaining {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/cpkt/{k}"),
         creds,
@@ -351,8 +346,7 @@ async fn gv2_02_cross_batch_copy_object_no_double_live_byte_and_zero_cleanup()
   for i in 0..70_usize {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "DELETE",
         &format!("/cpkt/all-{i:02}.bin"),
         creds,
@@ -450,8 +444,7 @@ async fn gv2_02_retired_pack_persists_across_restart_under_active_read_lease()
   let (ak_g, sk_g, host_g) = (ak.clone(), sk.clone(), host1.clone());
   let get_task = spawn_local(async move {
     send_signed(
-      addr1,
-      &host_g,
+      (addr1, &host_g),
       "GET",
       "/rbkt/a.bin",
       (&ak_g, &sk_g),
@@ -465,8 +458,7 @@ async fn gv2_02_retired_pack_persists_across_restart_under_active_read_lease()
   for name in ["b.bin", "c.bin"] {
     assert_eq!(
       send_signed(
-        addr1,
-        &host1,
+        (addr1, &host1),
         "DELETE",
         &format!("/rbkt/{name}"),
         creds,
@@ -543,7 +535,7 @@ async fn gv2_02_retired_pack_persists_across_restart_under_active_read_lease()
   ));
   assert!(list_retired_pack_intents(&kv).await.is_empty());
 
-  let get2 = send_signed(addr2, &host2, "GET", "/rbkt/a.bin", creds, &[], b"").await;
+  let get2 = send_signed((addr2, &host2), "GET", "/rbkt/a.bin", creds, &[], b"").await;
   assert_eq!(get2.status, 200);
   assert_eq!(get2.body, body_a);
 

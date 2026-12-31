@@ -216,6 +216,15 @@ impl KvTxn for ProbeTxn {
   }
 }
 
+macro_rules! fwd_probe_store {
+  ($($name:ident($first:ident: $fty:ty $(, $arg:ident: $ty:ty)*) -> $ret:ty: $slice:expr;)*) => {
+    $(async fn $name(&self, $first: $fty $(, $arg: $ty)*) -> $ret {
+      note_key_alloc(&self.alloc_ops, $slice);
+      self.inner.$name($first $(, $arg)*).await
+    })*
+  };
+}
+
 impl KvStore for ProbeKvStore {
   type Txn = ProbeTxn;
 
@@ -227,24 +236,12 @@ impl KvStore for ProbeKvStore {
     self.inner.shard_fence(key)
   }
 
-  async fn get(
-    &self,
-    key: &[u8],
-    read_ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Option<Vec<u8>>> {
-    note_key_alloc(&self.alloc_ops, key);
-    self.inner.get(key, read_ts, deadline).await
-  }
-
-  async fn get_versioned(
-    &self,
-    key: &[u8],
-    read_ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Option<VersionedVal>> {
-    note_key_alloc(&self.alloc_ops, key);
-    self.inner.get_versioned(key, read_ts, deadline).await
+  fwd_probe_store! {
+    get(key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>>: key;
+    get_versioned(key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>>: key;
+    scan(range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>: &range.start;
+    scan_into(range: &KeyRange, read_ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus>: &range.start;
+    delete_range(fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64>: start;
   }
 
   async fn batch_get(
@@ -259,27 +256,6 @@ impl KvStore for ProbeKvStore {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn scan(
-    &self,
-    range: &KeyRange,
-    read_ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Vec<KvPair>> {
-    note_key_alloc(&self.alloc_ops, &range.start);
-    self.inner.scan(range, read_ts, deadline).await
-  }
-
-  async fn scan_into(
-    &self,
-    range: &KeyRange,
-    read_ts: Option<HlcTs>,
-    out: &mut KvBatch,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<ScanStatus> {
-    note_key_alloc(&self.alloc_ops, &range.start);
-    self.inner.scan_into(range, read_ts, out, deadline).await
-  }
-
   async fn write_batch(
     &self,
     fence_li: &[ShardFence],
@@ -290,20 +266,6 @@ impl KvStore for ProbeKvStore {
       .iter()
       .for_each(|item| note_key_alloc(&self.alloc_ops, &item.key));
     self.inner.write_batch(fence_li, item_li, deadline).await
-  }
-
-  async fn delete_range(
-    &self,
-    fence_li: &[ShardFence],
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    note_key_alloc(&self.alloc_ops, start);
-    self
-      .inner
-      .delete_range(fence_li, start, end, deadline)
-      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -472,8 +434,7 @@ impl Harness {
     body: &[u8],
   ) -> HttpResp {
     send_signed(
-      self.server.addr,
-      &self.server.host,
+      (self.server.addr, &self.server.host),
       method,
       target,
       self.creds(),
@@ -593,7 +554,7 @@ pub async fn req(
   creds: (&str, &[u8]),
   body: &[u8],
 ) -> HttpResp {
-  send_signed(addr, host, method, target, creds, &[], body).await
+  send_signed((addr, host), method, target, creds, &[], body).await
 }
 
 /// Scans all outbox rows of `tid` and returns `(source_path, event_kind, inline_payload)`.

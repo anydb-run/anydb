@@ -14,7 +14,9 @@ use anydb_spi_type::{Epoch, JobId};
 
 use crate::{
   planner::{CompactionPlan, CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta},
-  subcompact::{SubcompactCfg, split_subcompactions},
+  subcompact::{
+    DEFAULT_MAX_OUTPUT_SST_BYTES, SubcompactCfg, clamp_output_bytes, split_subcompactions,
+  },
   tier::TierPolicy,
 };
 
@@ -22,15 +24,42 @@ use crate::{
 pub struct CompactionScheduler<B> {
   store: CompactionsStore<B>,
   planner: CompactionPlanner,
+  max_output_bytes: u64,
 }
 
 impl<B: ObjStore> CompactionScheduler<B> {
   /// Constructs a scheduler bound to `store`, `policy`, and the shard's verified key `domain`.
   pub fn new(store: CompactionsStore<B>, policy: SchedPolicy, domain: FilterKeyDomain) -> Self {
+    let max_output_bytes = clamp_output_bytes(
+      DEFAULT_MAX_OUTPUT_SST_BYTES,
+      store.inner().max_stream_obj_bytes(),
+    );
     Self {
       store,
       planner: CompactionPlanner::new(policy, domain),
+      max_output_bytes,
     }
+  }
+
+  /// Overrides the per-output SST byte limit (`0` restores [`DEFAULT_MAX_OUTPUT_SST_BYTES`]),
+  /// clamped to the backing store's `max_stream_obj_bytes` ceiling when bounded.
+  #[must_use]
+  pub fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
+    self.set_max_output_bytes(max_output_bytes);
+    self
+  }
+
+  /// Updates the per-output SST byte limit (`0` restores [`DEFAULT_MAX_OUTPUT_SST_BYTES`]),
+  /// clamped to the backing store's `max_stream_obj_bytes` ceiling when bounded.
+  pub fn set_max_output_bytes(&mut self, max_output_bytes: u64) {
+    self.max_output_bytes =
+      clamp_output_bytes(max_output_bytes, self.store.inner().max_stream_obj_bytes());
+  }
+
+  /// Returns the effective per-output SST byte limit applied to newly scheduled jobs.
+  #[must_use]
+  pub const fn max_output_bytes(&self) -> u64 {
+    self.max_output_bytes
   }
 
   /// Uses the same physical key order as the shard engine.
@@ -64,6 +93,10 @@ impl<B: ObjStore> CompactionScheduler<B> {
     fence: CompactionManifestFence,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
+    let max_output_bytes = clamp_output_bytes(
+      self.max_output_bytes,
+      self.store.inner().max_stream_obj_bytes(),
+    );
     self
       .store
       .plan_job_at_safe_point(
@@ -74,7 +107,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
           fence,
           tier_spec: tier_spec.or_else(|| self.planner.job_tier(plan.target_level, None)),
           key_range: CompactionRange::full(),
-          max_output_bytes: 0,
+          max_output_bytes,
           can_drop_tombstones: plan.can_drop_tombstones,
           input_level_li: plan.input_level_li,
           now_ms,
@@ -285,9 +318,28 @@ impl<B: ObjStore> CompactionScheduler<B> {
       plan.target_level,
       tier.map(|t| t.resolve(plan.target_level)),
     );
-    let mut specs = split_subcompactions(&chosen_meta, plan.target_level, sub_cfg, tier_spec);
+    let stream_cap = self.store.inner().max_stream_obj_bytes();
+    let effective_sub_cfg = SubcompactCfg {
+      max_output_sst_bytes: if sub_cfg.max_output_sst_bytes == 0 {
+        self.max_output_bytes
+      } else {
+        clamp_output_bytes(sub_cfg.max_output_sst_bytes, stream_cap)
+      },
+      ..sub_cfg
+    };
+    let mut specs = split_subcompactions(
+      &chosen_meta,
+      plan.target_level,
+      effective_sub_cfg,
+      tier_spec,
+    );
     if specs.is_empty() {
       return Ok(None);
+    }
+    if let Some(cap) = stream_cap {
+      for spec in &mut specs {
+        spec.max_output_bytes = spec.max_output_bytes.min(cap);
+      }
     }
     for spec in &mut specs {
       spec.can_drop_tombstones = !snap.iter().any(|s| {

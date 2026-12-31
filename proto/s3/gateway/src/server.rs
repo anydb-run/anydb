@@ -18,16 +18,23 @@ use hio_trait::IoResult;
 
 pub use crate::checksum::SseKeyProvider;
 use crate::{
-  auth::{QueryParams, anonymous_session_for_target, parse_s3_route, validate_query_params},
+  auth::{
+    QueryParams, S3Route, anonymous_session_for_target, parse_s3_route, validate_query_params,
+  },
   bucket_cors::CorsRespHint,
   direct_file::{DirectFileBody, DirectFileDuplicate},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
   multipart::PartTarget,
+  multipart_complete::CompleteMultipartMaxBytesReq,
+  object::PutStreamTarget,
+  object_copy::CopyObjectReq,
   object_get::ObjectGetReq,
+  object_meta_ops::ObjectMetaWriteReq,
+  pack_ops::UploadPartCopyMaxBytesReq,
   policy_eval::CallerSession,
   post_object::{PostObjectReq, parse_single_multipart_content_type},
-  sigv4::authenticate_sigv4_stream_or_anon,
+  sigv4::{SigV4AuthOpts, authenticate_sigv4_stream_or_anon},
   sigv4_chunked::ReqPayloadStream,
   usage_quota::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
@@ -262,6 +269,7 @@ impl<
     }
 
     let query = QueryParams::parse(ctx.query())?;
+    let mut route_opt: Option<S3Route> = None;
     if ctx.method() == Method::Post
       && !query.has("delete")
       && ctx.header("authorization").is_none()
@@ -302,22 +310,29 @@ impl<
           )
           .await;
       }
+      route_opt = Some(route);
     }
 
+    let route = match route_opt {
+      Some(route) => route,
+      None => parse_s3_route(
+        ctx.header("host"),
+        ctx.head().path(),
+        self.cfg.base_domain.as_deref(),
+      )?,
+    };
     let auth_opt = authenticate_sigv4_stream_or_anon(
       ctx,
       &query,
       self.store.plane(),
-      self.cfg.max_skew_secs,
-      trace_id,
-      self.cfg.base_domain.as_deref(),
+      SigV4AuthOpts {
+        max_skew_secs: self.cfg.max_skew_secs,
+        trace_id,
+        base_domain: self.cfg.base_domain.as_deref(),
+        route: &route,
+      },
     )
     .await?;
-    let route = parse_s3_route(
-      ctx.header("host"),
-      ctx.head().path(),
-      self.cfg.base_domain.as_deref(),
-    )?;
     let explicit_tid = match self
       .store
       .resolve_explicit_cors_tenant(ctx, route.tenant_slug.as_deref())
@@ -531,7 +546,16 @@ impl<
       (Method::Put, Some(b), Some(k)) if query.has("tagging") => {
         self
           .store
-          .put_object_tagging(ctx, &session, b, k, &query, body_slice)
+          .put_object_tagging(
+            ctx,
+            &session,
+            ObjectMetaWriteReq {
+              bucket: b,
+              key: k,
+              query: &query,
+              body: body_slice,
+            },
+          )
           .await
       }
       (Method::Delete, Some(b), Some(k)) if query.has("tagging") => {
@@ -549,7 +573,16 @@ impl<
       (Method::Put, Some(b), Some(k)) if query.has("retention") => {
         self
           .store
-          .put_object_retention(ctx, &session, b, k, &query, body_slice)
+          .put_object_retention(
+            ctx,
+            &session,
+            ObjectMetaWriteReq {
+              bucket: b,
+              key: k,
+              query: &query,
+              body: body_slice,
+            },
+          )
           .await
       }
       (Method::Get, Some(b), Some(k)) if query.has("legal-hold") => {
@@ -580,7 +613,16 @@ impl<
         if let Some(max_bytes) = scoped_max_bytes {
           self
             .store
-            .check_complete_multipart_max_bytes(&session, b, k, upload_id, body_slice, max_bytes)
+            .check_complete_multipart_max_bytes(
+              &session,
+              CompleteMultipartMaxBytesReq {
+                bucket: b,
+                key: k,
+                upload_id_raw: upload_id,
+                body: body_slice,
+                max_object_bytes: max_bytes,
+              },
+            )
             .await?;
         }
         self
@@ -610,7 +652,16 @@ impl<
         if let Some(copy_src) = ctx.header("x-amz-copy-source") {
           if let Some(max_bytes) = scoped_max_bytes {
             store
-              .check_upload_part_copy_max_bytes(&session, b, k, upload_id, copy_src, max_bytes)
+              .check_upload_part_copy_max_bytes(
+                &session,
+                UploadPartCopyMaxBytesReq {
+                  dst_bucket: b,
+                  dst_key: k,
+                  upload_id_raw: upload_id,
+                  copy_source: copy_src,
+                  max_object_bytes: max_bytes,
+                },
+              )
               .await?;
           }
           store
@@ -635,7 +686,16 @@ impl<
       }
       (Method::Put, Some(b), Some(k)) if let Some(copy_src) = ctx.header("x-amz-copy-source") => {
         store
-          .copy_object_with_limit(ctx, &session, b, k, copy_src, scoped_max_bytes)
+          .copy_object_with_limit(
+            ctx,
+            &session,
+            CopyObjectReq {
+              dst_bucket: b,
+              dst_key: k,
+              copy_source: copy_src,
+              max_object_bytes: scoped_max_bytes,
+            },
+          )
           .await
       }
       (Method::Put, Some(b), Some(k)) => {
@@ -643,7 +703,13 @@ impl<
           .take()
           .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing streaming upload body"))?;
         store
-          .put_object_stream(ctx, &session, b, k, max_body, stream)
+          .put_object_stream(
+            ctx,
+            &session,
+            PutStreamTarget { bucket: b, key: k },
+            max_body,
+            stream,
+          )
           .await
       }
       (Method::Get, Some(b), Some(k)) => {
@@ -715,54 +781,4 @@ impl<
   }
 }
 
-/// Synchronously binds the S3 HTTP/1.1 gateway on `addr` inside the active `hio` runtime.
-pub fn bind_s3_gateway<
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
->(
-  addr: SocketAddr,
-  kv: B,
-  obj: O,
-  cfg: S3GatewayCfg,
-  stop: Shutdown,
-) -> S3Result<BoundS3Server<B, O, NoopUsageSink, NoopQuotaLease>> {
-  S3Gateway::new(kv, obj, cfg)?.bind(addr, stop)
-}
-
-/// Synchronously binds the S3 HTTP/1.1 gateway with explicit static usage and quota hooks.
-pub fn bind_s3_gateway_with_hooks<
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
-  S: S3UsageSink + 'static,
-  L: S3QuotaLeaseSpi + 'static,
->(
-  addr: SocketAddr,
-  kv: B,
-  obj: O,
-  cfg: S3GatewayCfg,
-  stop: Shutdown,
-  hooks: S3GatewayHooks<S, L>,
-) -> S3Result<BoundS3Server<B, O, S, L>> {
-  S3Gateway::new_with_hooks(kv, obj, cfg, hooks)?.bind(addr, stop)
-}
-
-/// Binds and serves the S3 HTTP/1.1 gateway on `addr` until `stop` triggers.
-pub async fn serve_s3<
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
->(
-  addr: SocketAddr,
-  kv: B,
-  obj: O,
-  cfg: S3GatewayCfg,
-  stop: Shutdown,
-) -> S3Result<()>
-where
-  DirectFileDuplicate<O>: DirectFileBody,
-{
-  let bound = bind_s3_gateway(addr, kv, obj, cfg, stop)?;
-  bound
-    .serve()
-    .await
-    .map_err(|err| S3Error::new(S3ErrCode::InternalError, err.to_string()))
-}
+pub use serve::{bind_s3_gateway, bind_s3_gateway_with_hooks, serve_s3};

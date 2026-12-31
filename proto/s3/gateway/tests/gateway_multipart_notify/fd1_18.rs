@@ -344,8 +344,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   );
 
   let copy_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt/data/copied.bin",
     user.creds(),
@@ -385,8 +384,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   baseline = outbox_key_set(&rows);
 
   let copy_ignored = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt/data/copy-ignored.bin",
     user.creds(),
@@ -405,8 +403,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   //    overlapping wildcard deduplication, pre-commit abort zero events, and rule reload.
   let ver_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   let ver_resp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt?versioning",
     user.creds(),
@@ -475,8 +472,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
 
   // 3b. CompleteMultipartUpload triggers only mp-only + all-created with kind "complete_multipart".
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/evt-bkt/data/mp.bin?uploads",
     user.creds(),
@@ -487,8 +483,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   assert_eq!(init.status, 200);
   let upload_id = xml_tag(init.body_str(), "UploadId");
   let p1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/evt-bkt/data/mp.bin?partNumber=1&uploadId={upload_id}"),
     user.creds(),
@@ -503,8 +498,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
     .trim_matches('"')
     .to_owned();
   let p2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     &format!("/evt-bkt/data/mp.bin?partNumber=2&uploadId={upload_id}"),
     user.creds(),
@@ -522,8 +516,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>"
   );
   let comp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/evt-bkt/data/mp.bin?uploadId={upload_id}"),
     user.creds(),
@@ -543,8 +536,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
 
   // 3c. Versioned DELETE without versionId emits DeleteMarkerCreated, not Delete.
   let put_ver = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt/data/ver.bin",
     user.creds(),
@@ -562,8 +554,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   baseline = outbox_key_set(&rows);
 
   let dm_del = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     "/evt-bkt/data/ver.bin",
     user.creds(),
@@ -588,8 +579,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
 
   // 3d. Explicit versionId DELETE emits Delete, not DeleteMarkerCreated.
   let ver_del = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/evt-bkt/data/ver.bin?versionId={ver_id}"),
     user.creds(),
@@ -610,8 +600,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   // 4. Pre-commit rollback and aborted multipart leave zero events; retry commits once.
   kv.arm_abort_next_commit();
   let aborted_put = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt/data/abort.bin",
     user.creds(),
@@ -635,8 +624,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   baseline = outbox_key_set(&rows);
 
   let mp_abort = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/evt-bkt/data/aborted-mp.bin?uploads",
     user.creds(),
@@ -647,8 +635,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   assert_eq!(mp_abort.status, 200);
   let ab_id = xml_tag(mp_abort.body_str(), "UploadId");
   let ab_del = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     &format!("/evt-bkt/data/aborted-mp.bin?uploadId={ab_id}"),
     user.creds(),
@@ -686,8 +673,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   assert!(new_rows(&rows, &baseline).is_empty());
 
   let cp2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/evt-bkt/data/after-copy.bin",
     user.creds(),
@@ -697,8 +683,7 @@ async fn fd1_18_distinguishes_all_s3_operations_wildcards_and_rollbacks() {
   .await;
   assert_eq!(cp2.status, 200);
   let dm2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "DELETE",
     "/evt-bkt/data/after-copy.bin",
     user.creds(),

@@ -1,6 +1,13 @@
 //! Bounded-memory stripe/chunk streaming (`ObjStreamStore`) for `PoolCluster` (`O06`).
 
-use core::{future::Future, time::Duration};
+use core::{
+  future::{Future, poll_fn},
+  mem,
+  ops::Range,
+  pin::{Pin, pin},
+  task::{Context, Poll},
+  time::Duration,
+};
 use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
@@ -13,12 +20,163 @@ use hio_exec::now_instant;
 use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
-  error::PoolErr,
+  error::{PoolErr, PoolResult},
   io::{CasCommitInput, ChunkWriteReq, ReadTarget},
   types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, PoolCodec, chunk_limit_for_profile},
 };
 
 const MAX_RANGE_WINDOW_BYTES: usize = DEFAULT_HOT_CHUNK_BYTE;
+/// Maximum number of chunks or range windows prefetched ahead of stream delivery.
+const STREAM_PREFETCH_WINDOW: usize = 3;
+
+enum PrefetchSlot<Fut, T> {
+  Empty,
+  InFlight { seq: usize, fut: Pin<Box<Fut>> },
+  Ready { seq: usize, res: PoolResult<T> },
+}
+
+struct PrefetchRing<Fut, T> {
+  slots: [PrefetchSlot<Fut, T>; STREAM_PREFETCH_WINDOW],
+  next_fetch: usize,
+  next_deliver: usize,
+  end_seq: usize,
+}
+
+impl<Fut, T> PrefetchRing<Fut, T>
+where
+  Fut: Future<Output = PoolResult<T>>,
+{
+  fn new(start_seq: usize, end_seq: usize) -> Self {
+    Self {
+      slots: [
+        PrefetchSlot::Empty,
+        PrefetchSlot::Empty,
+        PrefetchSlot::Empty,
+      ],
+      next_fetch: start_seq,
+      next_deliver: start_seq,
+      end_seq,
+    }
+  }
+
+  fn refill(&mut self, make_fut: &mut impl FnMut(usize) -> Fut) {
+    while self.next_fetch < self.end_seq
+      && self.next_fetch.saturating_sub(self.next_deliver) < STREAM_PREFETCH_WINDOW
+    {
+      let seq = self.next_fetch;
+      let idx = seq % STREAM_PREFETCH_WINDOW;
+      if !matches!(self.slots[idx], PrefetchSlot::Empty) {
+        break;
+      }
+      self.slots[idx] = PrefetchSlot::InFlight {
+        seq,
+        fut: Box::pin(make_fut(seq)),
+      };
+      self.next_fetch += 1;
+    }
+  }
+
+  fn poll_inflight(&mut self, cx: &mut Context<'_>) {
+    for slot in &mut self.slots {
+      if let PrefetchSlot::InFlight { seq, fut } = slot
+        && let Poll::Ready(res) = fut.as_mut().poll(cx)
+      {
+        let seq = *seq;
+        *slot = PrefetchSlot::Ready { seq, res };
+      }
+    }
+  }
+
+  async fn next_item(&mut self, make_fut: &mut impl FnMut(usize) -> Fut) -> Option<PoolResult<T>> {
+    if self.next_deliver >= self.end_seq {
+      return None;
+    }
+    self.refill(make_fut);
+    let target_seq = self.next_deliver;
+    let target_idx = target_seq % STREAM_PREFETCH_WINDOW;
+    poll_fn(|cx| {
+      self.poll_inflight(cx);
+      if matches!(
+        self.slots[target_idx],
+        PrefetchSlot::Ready { seq, .. } if seq == target_seq
+      ) {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+    let slot = mem::replace(&mut self.slots[target_idx], PrefetchSlot::Empty);
+    self.next_deliver += 1;
+    self.refill(make_fut);
+    match slot {
+      PrefetchSlot::Ready { res, .. } => Some(res),
+      PrefetchSlot::Empty | PrefetchSlot::InFlight { .. } => None,
+    }
+  }
+}
+
+async fn call_on_chunk_with_ring<OFut, PFut, T>(
+  ring: &mut PrefetchRing<PFut, T>,
+  fut: OFut,
+) -> ObjResult<()>
+where
+  OFut: Future<Output = ObjResult<()>>,
+  PFut: Future<Output = PoolResult<T>>,
+{
+  let mut pinned = pin!(fut);
+  poll_fn(|cx| {
+    ring.poll_inflight(cx);
+    pinned.as_mut().poll(cx)
+  })
+  .await
+}
+
+async fn deliver_buf_with_ring<F, OFut, PFut, T>(
+  ring: &mut PrefetchRing<PFut, T>,
+  mut buf: Vec<u8>,
+  slice: Range<usize>,
+  chunk_byte: usize,
+  on_chunk: &mut F,
+) -> ObjResult<u64>
+where
+  F: FnMut(Vec<u8>) -> OFut,
+  OFut: Future<Output = ObjResult<()>>,
+  PFut: Future<Output = PoolResult<T>>,
+{
+  let slice_len = slice.end - slice.start;
+  if slice.start == 0 && slice_len <= chunk_byte {
+    buf.truncate(slice.end);
+    call_on_chunk_with_ring(ring, on_chunk(buf)).await?;
+    return Ok(slice_len as u64);
+  }
+  let mut sent = 0_u64;
+  for part in buf[slice].chunks(chunk_byte) {
+    sent = sent.saturating_add(part.len() as u64);
+    call_on_chunk_with_ring(ring, on_chunk(part.to_vec())).await?;
+  }
+  Ok(sent)
+}
+
+struct StreamReadCtx<'a, B> {
+  key: &'a ObjKey,
+  target: &'a ReadTarget<B>,
+  req_start: u64,
+  req_end: u64,
+  chunk_byte: usize,
+  revalidate_every: Option<Duration>,
+  last_verified_at: Instant,
+}
+
+fn verify_plain_chunk_len(plain: &[u8], expected: u32) -> ObjResult<()> {
+  if plain.len() != expected as usize {
+    return Err(ObjErr::Corrupt {
+      expected,
+      actual: plain.len() as u32,
+    });
+  }
+  Ok(())
+}
 
 fn read_revalidate_interval(gc_grace: Duration) -> Option<Duration> {
   if gc_grace.is_zero() {
@@ -290,39 +448,18 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       }
       raw_only
     };
+    let ctx = StreamReadCtx {
+      key: &req.key,
+      target: &target,
+      req_start,
+      req_end,
+      chunk_byte: req.chunk_byte,
+      revalidate_every,
+      last_verified_at,
+    };
+
     if all_hits_raw {
-      let stripe_unit = u64::from(target.codec.profile().stripe_byte.max(1));
-      let win_size = (req.chunk_byte as u64)
-        .max(stripe_unit)
-        .min(MAX_RANGE_WINDOW_BYTES as u64);
-      let mut pos = req_start;
-      let mut total = 0_u64;
-      while pos < req_end {
-        revalidate_read_extent(
-          self,
-          &req.key,
-          &target,
-          revalidate_every,
-          &mut last_verified_at,
-        )
-        .await?;
-        let len = (req_end - pos).min(win_size) as u32;
-        let window = self
-          .range_read_pinned(&req.key, &target, RangeSpec { off: pos, len })
-          .await
-          .map_err(ObjErr::from)?;
-        if window.len() <= req.chunk_byte {
-          total = total.saturating_add(window.len() as u64);
-          on_chunk(window).await?;
-        } else {
-          for slice in window.chunks(req.chunk_byte) {
-            total = total.saturating_add(slice.len() as u64);
-            on_chunk(slice.to_vec()).await?;
-          }
-        }
-        pos = pos.saturating_add(u64::from(len));
-      }
-      return Ok(total);
+      return self.stream_raw_range(ctx, on_chunk).await;
     }
 
     let total_raw: u64 = target.chunks.iter().map(|c| u64::from(c.raw_len)).sum();
@@ -333,70 +470,9 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       });
     }
 
-    let is_full = req.range.is_none();
-    let mut hasher = is_full.then(|| ChecksumHasher::new(target.loc.checksum.alg));
-    let mut cursor = 0_u64;
-    let mut total_sent = 0_u64;
-
-    for (chunk_idx, &chunk) in target.chunks.iter().enumerate() {
-      let chunk_end = cursor + u64::from(chunk.raw_len);
-      if chunk_end <= req_start {
-        cursor = chunk_end;
-        continue;
-      }
-      if cursor >= req_end {
-        break;
-      }
-      revalidate_read_extent(
-        self,
-        &req.key,
-        &target,
-        revalidate_every,
-        &mut last_verified_at,
-      )
-      .await?;
-
-      let mut plain = self
-        .read_chunk_verified(&req.key, &target, chunk_idx, chunk)
-        .await
-        .map_err(ObjErr::from)?;
-      if plain.len() != chunk.raw_len as usize {
-        return Err(ObjErr::Corrupt {
-          expected: chunk.raw_len,
-          actual: plain.len() as u32,
-        });
-      }
-      if let Some(h) = hasher.as_mut() {
-        h.update(&plain);
-      }
-
-      let slice_start = req_start.saturating_sub(cursor) as usize;
-      let slice_end = (req_end.min(chunk_end) - cursor) as usize;
-      if slice_start == 0 && slice_end <= req.chunk_byte {
-        let out_len = slice_end as u64;
-        plain.truncate(slice_end);
-        total_sent = total_sent.saturating_add(out_len);
-        on_chunk(plain).await?;
-      } else {
-        for out_slice in plain[slice_start..slice_end].chunks(req.chunk_byte) {
-          total_sent = total_sent.saturating_add(out_slice.len() as u64);
-          on_chunk(out_slice.to_vec()).await?;
-        }
-      }
-      cursor = chunk_end;
-    }
-
-    if let Some(h) = hasher {
-      let actual = h.finalize();
-      if actual != target.loc.checksum {
-        return Err(ObjErr::Corrupt {
-          expected: target.loc.checksum.value,
-          actual: actual.value,
-        });
-      }
-    }
-
-    Ok(total_sent)
+    self
+      .stream_ec_chunks(ctx, req.range.is_none(), on_chunk)
+      .await
   }
 
   async fn probe_direct_transfer(
@@ -419,6 +495,146 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
 }
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  async fn stream_raw_range<F, Fut>(
+    &self,
+    mut ctx: StreamReadCtx<'_, B>,
+    mut on_chunk: F,
+  ) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    let stripe_unit = u64::from(ctx.target.codec.profile().stripe_byte.max(1));
+    let win_size = (ctx.chunk_byte as u64)
+      .max(stripe_unit)
+      .min(MAX_RANGE_WINDOW_BYTES as u64);
+    let total_windows = (ctx.req_end - ctx.req_start).div_ceil(win_size) as usize;
+    let mut total = 0_u64;
+
+    let (key, target, req_start, req_end) = (ctx.key, ctx.target, ctx.req_start, ctx.req_end);
+    let mut make_win = |w_idx: usize| {
+      let off = req_start + (w_idx as u64) * win_size;
+      let len = (req_end - off).min(win_size) as u32;
+      self.range_read_pinned(key, target, RangeSpec { off, len })
+    };
+    // Fetch and deliver window 0 first so early client abort avoids speculative reads.
+    let mut ring = PrefetchRing::new(1, total_windows);
+    for w_idx in 0..total_windows {
+      revalidate_read_extent(
+        self,
+        key,
+        target,
+        ctx.revalidate_every,
+        &mut ctx.last_verified_at,
+      )
+      .await?;
+      let window = if w_idx == 0 {
+        make_win(0).await.map_err(ObjErr::from)?
+      } else {
+        ring
+          .next_item(&mut make_win)
+          .await
+          .ok_or_else(|| ObjErr::Backend("missing prefetched range window".into()))?
+          .map_err(ObjErr::from)?
+      };
+      let wlen = window.len();
+      total = total.saturating_add(
+        deliver_buf_with_ring(&mut ring, window, 0..wlen, ctx.chunk_byte, &mut on_chunk).await?,
+      );
+    }
+    Ok(total)
+  }
+
+  async fn stream_ec_chunks<F, Fut>(
+    &self,
+    mut ctx: StreamReadCtx<'_, B>,
+    is_full: bool,
+    mut on_chunk: F,
+  ) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    let mut first_idx = None;
+    let mut first_cursor = 0_u64;
+    let mut end_idx = ctx.target.chunks.len();
+    let mut scan = 0_u64;
+    for (idx, &chunk) in ctx.target.chunks.iter().enumerate() {
+      let chunk_end = scan + u64::from(chunk.raw_len);
+      if chunk_end > ctx.req_start && scan < ctx.req_end && first_idx.is_none() {
+        first_idx = Some(idx);
+        first_cursor = scan;
+      }
+      if scan >= ctx.req_end {
+        end_idx = idx;
+        break;
+      }
+      scan = chunk_end;
+    }
+    let Some(first) = first_idx else {
+      return Ok(0);
+    };
+
+    let mut hasher = is_full.then(|| ChecksumHasher::new(ctx.target.loc.checksum.alg));
+    let mut cursor = first_cursor;
+    let mut total_sent = 0_u64;
+    let (key, target) = (ctx.key, ctx.target);
+    let mut make_chunk =
+      |idx: usize| self.read_chunk_verified(key, target, idx, target.chunks[idx]);
+    // Fetch and deliver the first intersecting chunk before launching bounded prefetch.
+    let mut ring = PrefetchRing::new(first + 1, end_idx);
+
+    for chunk_idx in first..end_idx {
+      revalidate_read_extent(
+        self,
+        key,
+        target,
+        ctx.revalidate_every,
+        &mut ctx.last_verified_at,
+      )
+      .await?;
+      let chunk = target.chunks[chunk_idx];
+      let plain = if chunk_idx == first {
+        make_chunk(first).await.map_err(ObjErr::from)?
+      } else {
+        ring
+          .next_item(&mut make_chunk)
+          .await
+          .ok_or_else(|| ObjErr::Backend("missing prefetched chunk".into()))?
+          .map_err(ObjErr::from)?
+      };
+      verify_plain_chunk_len(&plain, chunk.raw_len)?;
+      if let Some(h) = hasher.as_mut() {
+        h.update(&plain);
+      }
+      let chunk_end = cursor + u64::from(chunk.raw_len);
+      let slice_start = ctx.req_start.saturating_sub(cursor) as usize;
+      let slice_end = (ctx.req_end.min(chunk_end) - cursor) as usize;
+      total_sent = total_sent.saturating_add(
+        deliver_buf_with_ring(
+          &mut ring,
+          plain,
+          slice_start..slice_end,
+          ctx.chunk_byte,
+          &mut on_chunk,
+        )
+        .await?,
+      );
+      cursor = chunk_end;
+    }
+
+    if let Some(h) = hasher {
+      let actual = h.finalize();
+      if actual != ctx.target.loc.checksum {
+        return Err(ObjErr::Corrupt {
+          expected: ctx.target.loc.checksum.value,
+          actual: actual.value,
+        });
+      }
+    }
+    Ok(total_sent)
+  }
+
   async fn prepare_direct_target<P: PinnedSource>(
     &self,
     key: &ObjKey,

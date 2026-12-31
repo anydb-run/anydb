@@ -62,8 +62,9 @@ mod vol_owner;
 pub use ec_pool::{
   ClusterDriveSpec, ClusterPoolSpec, ClusterSetSpec, EcGcObs, EcGcSchedStats, EcPoolLayout,
   GcClusterCoord, LocalDriveSpec, LocalPoolSpec, LocalSetSpec, ObjGcLoopCfg, PoolControlPlane,
-  PreparedClusterExpand, RemoteExpandCfg, decode_ec_pool_layout, sort_peer_addr_li,
-  spawn_ec_gc_loop_with_cfg, spawn_ec_gc_loop_with_coord,
+  PoolDriveResolver, PreparedClusterExpand, RemoteExpandCfg, decode_ec_pool_layout,
+  make_disconnected_peer_conn_from_endpoints, sort_peer_addr_li, spawn_ec_gc_loop_with_cfg,
+  spawn_ec_gc_loop_with_coord,
 };
 #[cfg(feature = "role-obj")]
 pub(crate) use heal::io_budget::{enter_foreground_io, read_io_cost, write_io_cost};
@@ -511,15 +512,10 @@ async fn boot_node_obj_inner(
               &srv_stop,
             )?);
           }
-          let (pool, meta_store, layout, intent, peer_conns, remote_cfg) =
+          let (pool, meta_store, layout, intent, peer_conns, peer_sets, remote_cfg) =
             match ec_pool::open_persisted_ec_pool(
               cfg,
-              ec_pool::EcPoolOpenSpec {
-                core_idx,
-                local_drives: &drive_li,
-                ec_k,
-                ec_m,
-              },
+              ec_pool::EcPoolOpenSpec::new(core_idx, &drive_li, ec_k, ec_m),
               stop,
               hook.as_ref(),
             )
@@ -531,6 +527,7 @@ async fn boot_node_obj_inner(
                 opened.layout,
                 opened.intent,
                 opened.peer_conns,
+                opened.peer_sets,
                 opened.remote_cfg,
               ),
               Ok(_) => {
@@ -616,10 +613,7 @@ async fn boot_node_obj_inner(
             feature = "mail_send"
           ))]
           if !peer_conns.is_empty() {
-            let tracked = peer_conns
-              .into_iter()
-              .map(|(addr, conn)| (vec![addr], conn))
-              .collect();
+            let tracked = ec_pool::group_tracked_peer_conns(peer_conns, &peer_sets);
             if let Err(err) = hot_refresh::maybe_spawn_obj_hot_refresh(
               cfg,
               roles,
@@ -643,7 +637,7 @@ async fn boot_node_obj_inner(
             feature = "dns",
             feature = "mail_send"
           )))]
-          let _ = peer_conns;
+          let _ = (peer_conns, peer_sets);
           return Ok((Some(NodeObjStore::Pool(pool, Some(io_budget))), handles));
         }
 

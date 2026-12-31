@@ -710,7 +710,8 @@ fn ul1_19_checkpoint_resume_keeps_the_user_key_group_across_the_part_boundary() 
     let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 100);
     assert_eq!(store.publish_mvcc_safe_point(ts_ms(500)).await?, ts_ms(500));
     let mut opts = plan_opts(SstId(1), 1, true);
-    opts.max_output_bytes = 4_380;
+    // Projected SST bytes: 4,824 at `z_anchor@400`, 4,866 at `zz_tail@700`.
+    opts.max_output_bytes = 4_845;
     let job = store.plan_job_at_safe_point(opts, Some(ts_ms(100))).await?;
 
     // Worker 1 checkpoints part 1 after the whole z_anchor group then fails on part 2.

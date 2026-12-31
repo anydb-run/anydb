@@ -4,6 +4,7 @@ use std::{cell::RefCell, mem::take};
 
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, VolStore};
 use crc32c_simd::crc32c;
+use hio_exec::try_join;
 use tier_codec::LocalTierCodec;
 
 use crate::{
@@ -27,7 +28,14 @@ pub(crate) async fn fetch_bitrot_crcs<V: VolStore>(
   first_blk: usize,
   blk_cnt: usize,
 ) -> ObjResult<Vec<u8>> {
-  read_vol_exact(vol, trailer_base + (first_blk * 4) as u64, blk_cnt * 4).await
+  let off = first_blk
+    .checked_mul(4)
+    .and_then(|delta| trailer_base.checked_add(delta as u64))
+    .ok_or_else(|| ObjErr::Backend("bitrot CRC offset overflow".into()))?;
+  let len = blk_cnt
+    .checked_mul(4)
+    .ok_or_else(|| ObjErr::Backend("bitrot CRC length overflow".into()))?;
+  read_vol_exact(vol, off, len).await
 }
 
 pub(crate) fn verify_bitrot_block(block: &[u8], crc_le: &[u8]) -> ObjResult<()> {
@@ -183,13 +191,23 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
     .checked_add(raw_len as u64)
     .ok_or_else(|| ObjErr::Backend("trailer offset overflow".into()))?;
 
-  let blocks_buf = read_vol_exact(
-    ctx.vol,
-    payload_base + blk_start as u64,
-    blk_end - blk_start,
+  let data_off = payload_base
+    .checked_add(blk_start as u64)
+    .ok_or_else(|| ObjErr::Backend("block payload offset overflow".into()))?;
+  let data_len = blk_end - blk_start;
+  // Issue block payload and CRC32C trailer reads concurrently to eliminate one disk RTT.
+  let (blocks_buf, crc_buf) = try_join(
+    read_vol_exact(ctx.vol, data_off, data_len),
+    fetch_bitrot_crcs(ctx.vol, trailer_base, first_blk, blk_cnt),
   )
   .await?;
-  let crc_buf = fetch_bitrot_crcs(ctx.vol, trailer_base, first_blk, blk_cnt).await?;
+  let expected_crc_len = blk_cnt * 4;
+  if blocks_buf.len() != data_len || crc_buf.len() != expected_crc_len {
+    return Err(ObjErr::Corrupt {
+      expected: data_len.saturating_add(expected_crc_len) as u32,
+      actual: blocks_buf.len().saturating_add(crc_buf.len()) as u32,
+    });
+  }
 
   for b_idx in 0..blk_cnt {
     let local_off = b_idx * BITROT_BLOCK_BYTES;

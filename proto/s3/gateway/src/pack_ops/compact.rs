@@ -18,7 +18,7 @@ use ihash::{HashMap, HashMapExt};
 
 mod scan;
 
-use self::scan::{catalog_label, catalog_of, decode_pack_ref_hlc};
+use self::scan::{CompactCopyReq, catalog_label, catalog_of, decode_pack_ref_hlc};
 use super::{
   retired::{PACK_SCAN_PAGE, next_scan_cursor},
   target::{COMPACT_TARGET_RENEW_MS, PackCompactTargetRecord, compact_target_key},
@@ -182,18 +182,14 @@ where
 
   async fn copy_compact_volume_owned(
     &self,
-    old_key: &ObjKey,
-    new_key: &ObjKey,
-    new_pack_id: u64,
-    live_ids: &[u64],
-    old_pack_id: u64,
+    req: CompactCopyReq<'_>,
     target: &mut PackCompactTargetRecord,
   ) -> S3Result<CompactCopyOutcome> {
     let mut copy = pin!(self.obj.compact_packed_volume(
-      old_key,
-      new_key,
-      new_pack_id,
-      live_ids,
+      req.old_key,
+      req.new_key,
+      req.new_pack_id,
+      req.live_ids,
       PutCond::if_absent(),
     ));
     let renew = Duration::from_millis(COMPACT_TARGET_RENEW_MS.max(1));
@@ -201,7 +197,7 @@ where
       match select(copy.as_mut(), sleep(renew)).await {
         Either::Left(res) => return Ok(CompactCopyOutcome::Done(res?)),
         Either::Right(()) => {
-          if !self.renew_compact_target(old_pack_id, target).await? {
+          if !self.renew_compact_target(req.old_pack_id, target).await? {
             return Ok(CompactCopyOutcome::Lost);
           }
         }
@@ -418,11 +414,13 @@ where
       }
       let seal = match self
         .copy_compact_volume_owned(
-          &old_key,
-          &new_key,
-          new_pack_id,
-          &live_ids,
-          old_pack_id,
+          CompactCopyReq {
+            old_key: &old_key,
+            new_key: &new_key,
+            new_pack_id,
+            live_ids: &live_ids,
+            old_pack_id,
+          },
           &mut target,
         )
         .await?

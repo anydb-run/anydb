@@ -43,9 +43,9 @@ pub use active::{
 pub use cache::{DnsCache, Inflight, JoinRole, QueryKey, Singleflight};
 pub use client::{ClientQuery, DEFAULT_CLIENT_CACHE_ENTRY, DnsClient, QueryMode};
 pub use codec::{
-  AddrQType, DnsReply, EDNS_FLAG_DO, EDNS_OPT_LEN, MAX_CACHE_TTL_SEC, MAX_PKT_LEN, MAX_PTR_JUMP,
-  RCODE_NXDOMAIN, TlsaRecord, TlsaReply, TxtReply, decode_reply, decode_tlsa_li, decode_txt_li,
-  encode_dnssec_query, encode_query, encode_txt_query, tlsa_reply_from_msg,
+  AddrQType, DnsReply, EDNS_FLAG_DO, EDNS_OPT_LEN, MAX_CACHE_TTL_SEC, MAX_CNAME_DEPTH, MAX_PKT_LEN,
+  MAX_PTR_JUMP, RCODE_NXDOMAIN, TlsaRecord, TlsaReply, TxtReply, decode_reply, decode_tlsa_li,
+  decode_txt_li, encode_dnssec_query, encode_query, encode_txt_query, tlsa_reply_from_msg,
 };
 pub use conf::{
   AAAA_HEAD_START, CONNECT_DELAY, DEFAULT_ATTEMPT_CNT, DEFAULT_CACHE_ENTRY, DEFAULT_TIMEOUT,

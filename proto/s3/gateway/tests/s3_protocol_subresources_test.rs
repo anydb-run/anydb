@@ -53,7 +53,7 @@ async fn expect_100_continue_and_501_unmapped_subresources() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/proto-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/proto-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -68,17 +68,17 @@ async fn expect_100_continue_and_501_unmapped_subresources() {
     ("GET", "/proto-bkt/obj?acl"),
     ("POST", "/proto-bkt/obj?restore"),
   ] {
-    let r = send_signed(addr, &host, method, target, creds, &[], b"").await;
+    let r = send_signed((addr, &host), method, target, creds, &[], b"").await;
     assert_s3_err(&r, 501, "NotImplemented", target);
   }
   assert_eq!(
-    send_signed(addr, &host, "HEAD", "/ghost-bkt", creds, &[], b"")
+    send_signed((addr, &host), "HEAD", "/ghost-bkt", creds, &[], b"")
       .await
       .status,
     404
   );
   assert_eq!(
-    send_signed(addr, &host, "HEAD", "/proto-bkt", creds, &[], b"")
+    send_signed((addr, &host), "HEAD", "/proto-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -86,8 +86,7 @@ async fn expect_100_continue_and_501_unmapped_subresources() {
 
   // AWS SDK v2 `x-id=PutObject` passthrough must still succeed.
   let pass = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/proto-bkt/sdk.txt?x-id=PutObject",
     creds,
@@ -140,8 +139,7 @@ async fn expect_100_continue_and_501_unmapped_subresources() {
   let _ = stream.close().await;
   assert_eq!(final_resp.status, 200);
   let got = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/proto-bkt/continue.txt",
     creds,
@@ -163,7 +161,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/csum-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/csum-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -171,8 +169,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
 
   // Content-MD5 verification against known RFC1321 digest of "hello": `XUFAKrxLKna5cZ2REBfFkg==`.
   let bad_b64 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/csum-bkt/bad-b64",
     creds,
@@ -183,8 +180,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   assert_eq!(bad_b64.status, 400);
   assert!(bad_b64.body_str().contains("<Code>InvalidDigest</Code>"));
   let bad_md5 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/csum-bkt/bad-digest",
     creds,
@@ -195,8 +191,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   assert_eq!(bad_md5.status, 400);
   assert!(bad_md5.body_str().contains("<Code>BadDigest</Code>"));
   let ok_md5 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/csum-bkt/ok-md5",
     creds,
@@ -229,8 +224,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
     ),
   ] {
     let bad = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/csum-bkt/{key}"),
       creds,
@@ -241,8 +235,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
     assert_eq!(bad.status, 400);
     assert!(bad.body_str().contains("<Code>BadDigest</Code>"));
     let ok = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/csum-bkt/{key}"),
       creds,
@@ -253,8 +246,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
     assert_eq!(ok.status, 200);
     assert_eq!(ok.header(hdr), Some(valid_b64));
     let got = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/csum-bkt/{key}"),
       creds,
@@ -320,7 +312,15 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   .concat();
   let chunk_resp = send_raw(addr, &wire, false).await;
   assert_eq!(chunk_resp.status, 200);
-  let got_chunk = send_signed(addr, &host, "GET", "/csum-bkt/chunked.bin", creds, &[], b"").await;
+  let got_chunk = send_signed(
+    (addr, &host),
+    "GET",
+    "/csum-bkt/chunked.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_chunk.body, b"hello world");
 
   // Tamper one chunk byte -> must fail signature verification (403).
@@ -371,7 +371,15 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   .concat();
   let u_resp = send_raw(addr, &u_wire, false).await;
   assert_eq!(u_resp.status, 200);
-  let got_u = send_signed(addr, &host, "GET", "/csum-bkt/uchunk.bin", creds, &[], b"").await;
+  let got_u = send_signed(
+    (addr, &host),
+    "GET",
+    "/csum-bkt/uchunk.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_u.body, b"hello");
 
   stop.trigger();
@@ -386,7 +394,7 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/etag-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/etag-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -395,8 +403,7 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
   // Single-part PUT with `Content-MD5`: ETag is the lowercase hex MD5 of the body.
   let body = b"hello";
   let put = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/etag-bkt/single.txt",
     creds,
@@ -407,14 +414,21 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
   assert_eq!(put.status, 200);
   let want_single_etag = format!("\"{}\"", hex_lower(&md5(body)));
   assert_eq!(put.header("etag"), Some(want_single_etag.as_str()));
-  let got_single = send_signed(addr, &host, "GET", "/etag-bkt/single.txt", creds, &[], b"").await;
+  let got_single = send_signed(
+    (addr, &host),
+    "GET",
+    "/etag-bkt/single.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_single.status, 200);
   assert_eq!(got_single.header("etag"), Some(want_single_etag.as_str()));
 
   // Multipart ETag is `md5(concat(part_raw_md5_1..N))-N`.
   let init = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/etag-bkt/mp.bin?uploads",
     creds,
@@ -436,8 +450,7 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
   for (idx, part_body) in part_bodies.iter().enumerate() {
     let part_no = idx + 1;
     let up = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/etag-bkt/mp.bin?partNumber={part_no}&uploadId={uid}"),
       creds,
@@ -456,8 +469,7 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
   }
   complete_xml.push_str("</CompleteMultipartUpload>");
   let comp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     &format!("/etag-bkt/mp.bin?uploadId={uid}"),
     creds,
@@ -473,7 +485,7 @@ async fn etag_is_md5_for_single_and_multipart_objects() {
       .as_deref(),
     Some(want_mp_etag.as_str())
   );
-  let head = send_signed(addr, &host, "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
+  let head = send_signed((addr, &host), "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
   assert_eq!(head.status, 200);
   assert_eq!(head.header("etag"), Some(want_mp_etag.as_str()));
 
@@ -489,38 +501,45 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/cfg-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
 
   // Location & Bucket Tagging.
-  let loc = send_signed(addr, &host, "GET", "/cfg-bkt?location", creds, &[], b"").await;
+  let loc = send_signed((addr, &host), "GET", "/cfg-bkt?location", creds, &[], b"").await;
   assert_eq!(loc.status, 200);
   assert!(loc.body_str().contains("<LocationConstraint"));
 
   let btag_xml =
     b"<Tagging><TagSet><Tag><Key>team</Key><Value>storage</Value></Tag></TagSet></Tagging>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt?tagging", creds, &[], btag_xml)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/cfg-bkt?tagging",
+      creds,
+      &[],
+      btag_xml
+    )
+    .await
+    .status,
     204
   );
-  let got_btag = send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
+  let got_btag = send_signed((addr, &host), "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
   assert!(
     got_btag
       .body_str()
       .contains("<Key>team</Key><Value>storage</Value>")
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/cfg-bkt?tagging", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/cfg-bkt?tagging", creds, &[], b"")
       .await
       .status,
     204
   );
-  let missing_tag = send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
+  let missing_tag = send_signed((addr, &host), "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
   assert_eq!(missing_tag.status, 404);
   assert!(missing_tag.body_str().contains("<Code>NoSuchTagSet</Code>"));
 
@@ -528,8 +547,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   let pab_xml = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cfg-bkt?publicAccessBlock",
       creds,
@@ -542,8 +560,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   );
   let public_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cfg-bkt/*"}]}"#;
   let blocked_pol = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cfg-bkt?policy",
     creds,
@@ -555,8 +572,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   assert!(blocked_pol.body_str().contains("<Code>AccessDenied</Code>"));
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/cfg-bkt?publicAccessBlock",
       creds,
@@ -569,8 +585,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cfg-bkt?policy",
       creds,
@@ -581,10 +596,18 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     .status,
     204
   );
-  let pstatus = send_signed(addr, &host, "GET", "/cfg-bkt?policyStatus", creds, &[], b"").await;
+  let pstatus = send_signed(
+    (addr, &host),
+    "GET",
+    "/cfg-bkt?policyStatus",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert!(pstatus.body_str().contains("<IsPublic>true</IsPublic>"));
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/cfg-bkt?policy", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/cfg-bkt?policy", creds, &[], b"")
       .await
       .status,
     204
@@ -593,7 +616,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   // CORS XML + OPTIONS preflight (x-anydb-tenant & vhost) + Origin response headers.
   let cors_xml = b"<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>Authorization</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>";
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/cfg-bkt?cors", creds, &[], cors_xml)
+    send_signed((addr, &host), "PUT", "/cfg-bkt?cors", creds, &[], cors_xml)
       .await
       .status,
     200
@@ -633,8 +656,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   // Standard object headers, x-amz-meta 2KiB limit, object tagging, conditionals, response-* overrides.
   let huge_meta = "x".repeat(2100);
   let too_big_meta = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/cfg-bkt/too-big",
     creds,
@@ -650,8 +672,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cfg-bkt/a%20b%2Bc.txt",
       creds,
@@ -668,8 +689,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     200
   );
   let got_obj = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cfg-bkt/a%20b%2Bc.txt?response-content-type=application/json&response-cache-control=no-store",
     creds,
@@ -690,8 +710,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   // Time conditionals: If-Modified-Since future -> 304; If-Unmodified-Since past -> 412.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/cfg-bkt/a%20b%2Bc.txt",
       creds,
@@ -703,8 +722,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     304
   );
   let precond = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cfg-bkt/a%20b%2Bc.txt",
     creds,
@@ -717,8 +735,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   // CopyObject with x-amz-tagging-directive=REPLACE & ListObjectsV2 encoding-type=url + fetch-owner.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/cfg-bkt/copied.txt",
       creds,
@@ -734,8 +751,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     200
   );
   let copy_tags = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cfg-bkt/copied.txt?tagging",
     creds,
@@ -751,8 +767,7 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
   assert!(!copy_tags.body_str().contains("env"));
 
   let lv2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/cfg-bkt?list-type=2&encoding-type=url&fetch-owner=true",
     creds,

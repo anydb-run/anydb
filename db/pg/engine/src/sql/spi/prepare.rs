@@ -2,9 +2,56 @@
 
 use anydb_base::{DatabaseId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_sql_dialect::SQL_MODE_VAR;
 
 use super::{super::plan_cache::param_type_li_from_oid_li, *};
 use crate::{engine::OrgId, sql::dml_host::view_dml_describe_sql};
+
+/// Stack capacity for raw parameter OID conversion without heap allocation.
+const STACK_OID_CAP: usize = 16;
+
+/// Copies `param_oid_li` into a stack buffer for typical parameter counts.
+fn copy_raw_oid_li<'a>(
+  param_oid_li: &[Oid],
+  stack: &'a mut [u32; STACK_OID_CAP],
+  heap: &'a mut Vec<u32>,
+) -> &'a [u32] {
+  if param_oid_li.is_empty() {
+    return &[];
+  }
+  if param_oid_li.len() <= stack.len() {
+    for (dst, oid) in stack.iter_mut().zip(param_oid_li) {
+      *dst = oid.get();
+    }
+    return &stack[..param_oid_li.len()];
+  }
+  heap.reserve(param_oid_li.len());
+  heap.extend(param_oid_li.iter().map(|oid| oid.get()));
+  heap.as_slice()
+}
+
+/// Whether `slot` matches `param_oid_li` without allocating or mutating session state.
+fn prepared_params_match(slot: &Prepared, param_oid_li: &[Oid]) -> bool {
+  if param_oid_li.is_empty() {
+    return slot.cache_param_type_li.is_empty()
+      && (slot.param_oid_li.is_empty()
+        || slot.cached_plan.as_ref().is_some_and(|cached| {
+          cached.entry.inferred_param_li.as_ref() == slot.param_oid_li.as_ref()
+        }));
+  }
+  if slot.cache_param_type_li.len() != param_oid_li.len() {
+    return false;
+  }
+  param_oid_li
+    .iter()
+    .zip(slot.cache_param_type_li.iter())
+    .enumerate()
+    .all(|(idx, (oid, &cached_ty))| {
+      let raw = oid.get();
+      let ty = OidMap::from_oid(*oid).unwrap_or(SqlType::Unknown);
+      ty == cached_ty && (raw == 0 || slot.param_oid_li.get(idx).copied() == Some(raw))
+    })
+}
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
   pub(super) async fn parse_inner(
@@ -25,29 +72,46 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       ));
     }
     self.sync_plugin_scope();
-    let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
-    let param_oid_li = raw_oid_li.as_slice();
     let stripped = strip_comment(sql);
     let text = stripped.trim().trim_end_matches(';').trim();
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
+    self
+      .engine
+      .ensure_db_loaded(org_id, db_id, timeout)
+      .await
+      .map_err(engine_diag)?;
+    diag::check_deadline(timeout)?;
+    if !self.txn.host_batch
+      && self.txn.state != TransactionStatus::FailedTransaction
+      && self.guc.map.get(SQL_MODE_VAR).is_none()
+      && self.plan.cached_catalog.is_some()
+      && self.plan.cached_epoch == self.engine.db_epoch(org_id, db_id)
+      && self.plan.cached_org_epoch == self.engine.sys_org_epoch()
+      && self.plan.prepared.get(name).is_some_and(|slot| {
+        slot.trimmed_sql.as_ref() == text
+          && prepared_params_match(slot, param_oid_li)
+          && self.cached_plan_entry(slot).is_some()
+      })
+    {
+      if let Some(slot) = self.plan.prepared.get_mut(name) {
+        slot.from_sql = false;
+      }
+      return Ok(());
+    }
+    let mut stack_oid_li = [0_u32; STACK_OID_CAP];
+    let mut heap_oid_li = Vec::new();
+    let param_oid_li = copy_raw_oid_li(param_oid_li, &mut stack_oid_li, &mut heap_oid_li);
     // Decide once, at prepare time, whether execution must refresh the cluster
     // view; every later `Execute` reuses the flag instead of rescanning the SQL.
     let needs_cluster_view = Self::needs_cluster_view(text);
-    self
-      .engine
-      .ensure_db_loaded(
-        OrgId::new(self.identity.auth.tenant_id.get()),
-        DatabaseId::new(self.identity.auth.db_id.get()),
-        timeout,
-      )
-      .await
-      .map_err(engine_diag)?;
-    let normalized = normalize_sql(text);
-    let (key_sql, param_type_li) = if normalized.text == text {
+    let (key_sql, param_type_li) = if param_oid_li.is_empty() {
+      (text, Vec::new())
+    } else if normalize_sql(text).text == text {
       (text, param_type_li_from_oid_li(param_oid_li))
     } else {
       (text, Vec::new())
     };
-    diag::check_deadline(timeout)?;
     let cached = self.lookup_plan_cache(key_sql, &param_type_li);
     // Cached portals may execute directly without simple-statement dispatch.
     let parsed_stmt = if text.is_empty() || (cached.is_some() && !self.txn.host_batch) {

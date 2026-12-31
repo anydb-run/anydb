@@ -19,6 +19,15 @@ use crate::{
 /// Maximum rows drained from one `PackObjRef` scan page.
 const PACK_REF_SCAN_PAGE: usize = 4096;
 
+/// Inputs for copying live needles from an old pack volume into a new one.
+pub(super) struct CompactCopyReq<'a> {
+  pub(super) old_key: &'a ObjKey,
+  pub(super) new_key: &'a ObjKey,
+  pub(super) new_pack_id: u64,
+  pub(super) live_ids: &'a [u64],
+  pub(super) old_pack_id: u64,
+}
+
 /// Decodes the 12-byte `(hlc_ms, hlc_logical)` value stored by a `PackObjRef` row.
 pub(super) fn decode_pack_ref_hlc(raw: &[u8]) -> Option<(u64, u32)> {
   let ms: [u8; 8] = raw.get(..8)?.try_into().ok()?;

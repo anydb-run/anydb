@@ -8,8 +8,12 @@ use std::net::SocketAddr;
 pub(in crate::server) use anydb_cluster_consensus::lease_sm::host::WitnessLeaseOp;
 use anydb_spi_type::NodeId as SpiNodeId;
 #[cfg(feature = "role-consensus")]
+use anydb_spi_type::{MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, PlaneMask};
+#[cfg(feature = "role-consensus")]
 use hio_chan::CloseHandle;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+#[cfg(feature = "role-consensus")]
+use ihash::{HashMap, HashMapExt};
 #[cfg(feature = "role-consensus")]
 use {
   anydb_cluster_consensus::{
@@ -33,7 +37,7 @@ use {
 
 use crate::error::{Error, Result};
 #[cfg(feature = "role-consensus")]
-use crate::server::node_topo::WitnessTopoHooks;
+use crate::server::{node::resolve_net_class, node_topo::WitnessTopoHooks};
 
 /// Live witness membership and endpoint status exposed over admin HTTP (`IF51`).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -54,6 +58,8 @@ pub struct WitnessStatus {
   pub term: u64,
   /// Monotonically increasing committed voter configuration epoch (`cfg_epoch`).
   pub member_epoch: u64,
+  /// All bound local UDP witness endpoint addresses in binding order.
+  pub local_addr_li: Vec<String>,
 }
 
 /// Control request sent to the core-0 witness task (`IF51`).
@@ -68,16 +74,34 @@ pub enum WitnessCtrlCmd {
     addr: SocketAddr,
     reply: MAsyncTx<mpmc::One<Result<()>>>,
   },
+  /// Adds a catch-up candidate learner with ordered multi-endpoint failover addresses (`G11`).
+  AddCandidateEndpoints {
+    peer_id: u32,
+    addr_li: Vec<SocketAddr>,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
   /// Updates a known peer address with explicit error reporting (`try_set_peer_addr`).
   TrySetPeerAddr {
     peer_id: u32,
     addr: SocketAddr,
     reply: MAsyncTx<mpmc::One<Result<()>>>,
   },
+  /// Updates a known peer's ordered control endpoints (`try_set_peer_endpoints`).
+  TrySetPeerEndpoints {
+    peer_id: u32,
+    addr_li: Vec<SocketAddr>,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
   /// Initiates catch-up-gated reconfiguration to `target_voters` (`IF51`).
   BeginReconfig {
     target_voters: Vec<u32>,
     candidate_addrs: Vec<(u32, SocketAddr)>,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
+  /// Initiates catch-up-gated reconfiguration with ordered candidate endpoint lists (`G11`).
+  BeginReconfigEndpoints {
+    target_voter_li: Vec<u32>,
+    candidate_li: Vec<(u32, Vec<SocketAddr>)>,
     reply: MAsyncTx<mpmc::One<Result<()>>>,
   },
   /// Removes a non-voting catch-up candidate.
@@ -117,6 +141,97 @@ pub fn cluster_memento_node_id(node_id: u32) -> Result<memento_hash::NodeId> {
     )));
   }
   Ok(memento_hash::NodeId(u64::from(node_id)))
+}
+
+/// Validates, deduplicates, and builds an ordered `PlaneMask::CONTROL` [`NodeEndpointSet`].
+#[cfg(feature = "role-consensus")]
+pub(super) fn build_control_endpoint_set(
+  addr_li: Vec<SocketAddr>,
+  endpoints: Option<&NodeEndpointSet>,
+) -> Result<NodeEndpointSet> {
+  if addr_li.is_empty() {
+    return Err(Error::Invalid(String::from(
+      "witness endpoint list must not be empty",
+    )));
+  }
+  let mut unique = Vec::with_capacity(addr_li.len());
+  for addr in addr_li {
+    if !unique.contains(&addr) {
+      if unique.len() >= MAX_NODE_ENDPOINTS {
+        return Err(Error::Invalid(format!(
+          "witness endpoints exceed MAX_NODE_ENDPOINTS ({MAX_NODE_ENDPOINTS})"
+        )));
+      }
+      unique.push(addr);
+    }
+  }
+  let eps = unique
+    .into_iter()
+    .enumerate()
+    .map(|(idx, addr)| {
+      let weight = 1000_u16.saturating_sub(idx as u16).max(1);
+      NodeEndpoint::new(
+        addr,
+        resolve_net_class(addr, endpoints, 2),
+        PlaneMask::CONTROL,
+        idx as u8,
+        weight,
+      )
+      .map_err(|err| Error::Invalid(format!("invalid witness endpoint `{addr}`: {err}")))
+    })
+    .collect::<Result<Vec<_>>>()?;
+  NodeEndpointSet::new(eps)
+    .map_err(|err| Error::Invalid(format!("invalid witness endpoint set: {err}")))
+}
+
+/// Groups static `consensus_peer_li` entries by peer ID into validated control endpoint sets.
+#[cfg(feature = "role-consensus")]
+pub fn witness_peer_endpoint_sets(
+  node_id: u32,
+  peer_li: &[(u32, SocketAddr)],
+) -> Result<Vec<(u32, NodeEndpointSet)>> {
+  witness_peer_endpoint_sets_with_endpoints(node_id, peer_li, None)
+}
+
+#[cfg(feature = "role-consensus")]
+pub(super) fn witness_peer_endpoint_sets_with_endpoints(
+  node_id: u32,
+  peer_li: &[(u32, SocketAddr)],
+  endpoints: Option<&NodeEndpointSet>,
+) -> Result<Vec<(u32, NodeEndpointSet)>> {
+  let mut by_peer: HashMap<u32, Vec<SocketAddr>> = HashMap::new();
+  let mut order = Vec::new();
+  for &(peer_id, addr) in peer_li {
+    if peer_id == 0 {
+      return Err(Error::Invalid(String::from(
+        "cluster node_id must be non-zero",
+      )));
+    }
+    if peer_id == node_id {
+      continue;
+    }
+    let addrs = by_peer.entry(peer_id).or_insert_with(|| {
+      order.push(peer_id);
+      Vec::new()
+    });
+    if !addrs.contains(&addr) {
+      if addrs.len() >= MAX_NODE_ENDPOINTS {
+        return Err(Error::Invalid(format!(
+          "witness peer `{peer_id}` exceeds MAX_NODE_ENDPOINTS ({MAX_NODE_ENDPOINTS})"
+        )));
+      }
+      addrs.push(addr);
+    }
+  }
+  let mut out = Vec::with_capacity(order.len());
+  for peer_id in order {
+    let Some(addrs) = by_peer.remove(&peer_id) else {
+      continue;
+    };
+    let set = build_control_endpoint_set(addrs, endpoints)?;
+    out.push((peer_id, set));
+  }
+  Ok(out)
 }
 
 /// Topology event stream pushed synchronously from core 0's single [`WitnessNode`] consumer to `node_topo`.

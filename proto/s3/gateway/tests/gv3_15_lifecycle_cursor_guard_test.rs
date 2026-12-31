@@ -66,15 +66,14 @@ async fn gv3_15_large_bucket_cursor_cleans_expired_bucket_within_two_rounds() {
     </Rule>
   </LifecycleConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv315-a", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv315-a", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv315-a?lifecycle",
       creds,
@@ -86,15 +85,14 @@ async fn gv3_15_large_bucket_cursor_cleans_expired_bucket_within_two_rounds() {
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv315-b", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv315-b", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv315-b?lifecycle",
       creds,
@@ -128,9 +126,16 @@ async fn gv3_15_large_bucket_cursor_cleans_expired_bucket_within_two_rounds() {
 
   let expired_path = format!("/{expired_bucket_name}/expired.txt");
   assert_eq!(
-    send_signed(addr, &host, "PUT", &expired_path, creds, &[], b"expire-me")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      &expired_path,
+      creds,
+      &[],
+      b"expire-me"
+    )
+    .await
+    .status,
     200
   );
 
@@ -215,15 +220,14 @@ async fn gv3_15_noncurrent_delete_guard_keeps_current_version_record() {
   let srv = spawn_local(async move { bound.serve().await });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/gv315-guard", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/gv315-guard", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv315-guard?versioning",
       creds,
@@ -236,8 +240,7 @@ async fn gv3_15_noncurrent_delete_guard_keeps_current_version_record() {
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv315-guard/doc.txt",
       creds,
@@ -284,8 +287,7 @@ async fn gv3_15_noncurrent_delete_guard_keeps_current_version_record() {
   </LifecycleConfiguration>"#;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gv315-guard?lifecycle",
       creds,

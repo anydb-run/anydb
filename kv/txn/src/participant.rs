@@ -12,14 +12,17 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   mvcc::{
-    MVCC_TRAILER_LEN, decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val,
-    encode_intent_key, encode_txn_key, encode_txn_track_key, encode_user_end, encode_user_prefix,
-    is_meta_key, next_raw_key,
+    MVCC_TRAILER_LEN, decode_intent_key_slice, encode_intent_key, encode_txn_key,
+    encode_txn_track_key, encode_user_end, encode_user_prefix,
   },
   participant_cleanup::read_txn_cleanup_floor,
   participant_codec::{
     TxnTrackRecord, decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
     encode_txn_record, encode_txn_track,
+  },
+  participant_read::{
+    LatestMvccEntry, batch_scan_intent_and_latest_raw, decode_intent_and_latest_rows,
+    read_intent_and_latest,
   },
   store::{KeyGateMgr, check_mvcc_domain},
 };
@@ -251,56 +254,6 @@ pub(crate) async fn read_txn_raw<O: ObjStore, D: FsExtDriver>(
     return Ok(None);
   };
   decode_txn_record(&raw).map(Some)
-}
-
-pub(crate) type LatestMvccEntry = (HlcTs, Option<Vec<u8>>);
-pub(crate) type IntentAndLatest = (Option<(IntentRecord, bool)>, Option<LatestMvccEntry>);
-
-pub(crate) async fn read_intent_and_latest<O: ObjStore, D: FsExtDriver>(
-  engine: &LsmEngine<O, D>,
-  key: &[u8],
-) -> KvResult<IntentAndLatest> {
-  let start = encode_user_prefix(key);
-  let end = encode_user_end(key);
-  let mut cursor = start;
-  let mut intent_opt: Option<(IntentRecord, bool)> = None;
-  loop {
-    let rows = cold_stack(engine.scan(&cursor, &end, false, 2))
-      .await
-      .map_err(map_lsm_err)?;
-    let row_cnt = rows.len();
-    if row_cnt == 0 {
-      return Ok((intent_opt, None));
-    }
-    let mut last_raw = Vec::new();
-    for (raw_k, raw_v) in rows {
-      last_raw = raw_k;
-      if is_meta_key(&last_raw) {
-        if decode_intent_key_slice(&last_raw) == Some(key) {
-          intent_opt = Some(decode_intent_record_with_flag(&raw_v)?);
-        }
-        continue;
-      }
-      if let Some((uk, ts)) = decode_mvcc_key_slice(&last_raw)
-        && uk == key
-      {
-        let val = decode_mvcc_val(&raw_v)
-          .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
-          .map(<[u8]>::to_vec);
-        return Ok((intent_opt, Some((ts, val))));
-      }
-    }
-    if row_cnt < 2 {
-      return Ok((intent_opt, None));
-    }
-    let Some(next) = next_raw_key(last_raw) else {
-      return Ok((intent_opt, None));
-    };
-    if !engine.key_domain().cmp_keys(&next, &end).is_lt() {
-      return Ok((intent_opt, None));
-    }
-    cursor = next;
-  }
 }
 
 pub(crate) fn check_write_cond(cond: WriteCond, latest: Option<&LatestMvccEntry>) -> KvResult<()> {
@@ -680,8 +633,24 @@ where
 
   let mut wal_op_li = Vec::with_capacity(req.item_li.len() + 2);
   let expire_ms = observed_ts.physical_ms.saturating_add(req.lock_ttl_ms);
+  let use_batch = req.item_li.len() > 1;
+  let mut batch_rows = if use_batch {
+    let keys: Vec<&[u8]> = req.item_li.iter().map(|item| item.key.as_slice()).collect();
+    batch_scan_intent_and_latest_raw(engine, &keys)
+      .await?
+      .into_iter()
+  } else {
+    Vec::new().into_iter()
+  };
   for item in &req.item_li {
-    let (intent_opt, latest) = read_intent_and_latest(engine, &item.key).await?;
+    let (intent_opt, latest) = if use_batch {
+      let rows = batch_rows
+        .next()
+        .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
+      decode_intent_and_latest_rows(engine, &item.key, rows).await?
+    } else {
+      read_intent_and_latest(engine, &item.key).await?
+    };
     if let Some((intent, _)) = intent_opt
       && (intent.txn_id != req.txn_id || intent.start_ts != req.start_ts)
     {

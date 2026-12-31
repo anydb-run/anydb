@@ -45,8 +45,8 @@ use crate::{
   },
   checkpoint::{sort_index_byte, try_sort_by, try_sort_by_fallback, try_sort_by_in_place},
   chunk::{
-    ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, row_work_mem_byte,
-    take_row_slice,
+    ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, SharedColTy, ensure_work_mem,
+    row_work_mem_byte, take_row_slice,
   },
   context::{AmbientFuture, ExecBackend, ExecContext},
   copy::CopyToExec,

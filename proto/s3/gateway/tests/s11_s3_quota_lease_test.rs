@@ -64,7 +64,7 @@ impl Client {
   async fn call(&self, method: &str, target: &str, extra: Extra<'_>, body: &[u8]) -> HttpResp {
     let host = &self.host;
     let auth = (self.ak.as_str(), self.sk.as_slice());
-    send_signed(self.addr, host, method, target, auth, extra, body).await
+    send_signed((self.addr, host), method, target, auth, extra, body).await
   }
 
   async fn ok(&self, method: &str, target: &str, body: &[u8]) -> HttpResp {
@@ -109,9 +109,7 @@ impl Client {
 
   async fn assert_midflight_rejected(
     &self,
-    kv: &FaultStore,
-    plane: &Plane,
-    tid: TenantId,
+    (kv, plane, tid): (&FaultStore, &Plane, TenantId),
     (bucket, target_obj, msg, expected_usage): (&str, &str, &str, (u64, u64)),
     quota: &[u8],
     inflight: impl Future<Output = HttpResp>,
@@ -536,7 +534,7 @@ async fn in_flight_unquoted_writes_are_rejected_across_quota_enable_boundary() {
     "in-flight PUT rejected",
     (180, 2),
   );
-  c.assert_midflight_rejected(&kv, &plane, tid, put_exp, &quota_10k, put_fut)
+  c.assert_midflight_rejected((&kv, &plane, tid), put_exp, &quota_10k, put_fut)
     .await;
 
   c.put("/crosscopy", b"").await;
@@ -544,7 +542,7 @@ async fn in_flight_unquoted_writes_are_rejected_across_quota_enable_boundary() {
   let copy_hdr = [("x-amz-copy-source", "/crosscopy/src.bin")];
   let copy_fut = c.call("PUT", "/crosscopy/dst.bin", &copy_hdr, b"");
   let copy_exp = ("crosscopy", "dst.bin", "in-flight copy rejected", (180, 2));
-  c.assert_midflight_rejected(&kv, &plane, tid, copy_exp, &quota_10k, copy_fut)
+  c.assert_midflight_rejected((&kv, &plane, tid), copy_exp, &quota_10k, copy_fut)
     .await;
 
   c.put("/crossmp", b"").await;
@@ -566,7 +564,7 @@ async fn in_flight_unquoted_writes_are_rejected_across_quota_enable_boundary() {
     "in-flight completion rejected",
     (160, 2),
   );
-  c.assert_midflight_rejected(&kv, &plane, tid, mp_exp, &quota_10k, mp_fut)
+  c.assert_midflight_rejected((&kv, &plane, tid), mp_exp, &quota_10k, mp_fut)
     .await;
   stop_srv(stop, srv).await;
 }

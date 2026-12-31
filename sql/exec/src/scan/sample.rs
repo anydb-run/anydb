@@ -15,7 +15,7 @@ impl<B: KvStore> TableSampleExec<B> {
         parent_meta: None,
         txn,
         projection,
-        out_ty,
+        out_ty: SharedColTy::from_vec(out_ty),
         sys_col_li: Vec::new(),
         range_li: Vec::new(),
       },
@@ -184,7 +184,7 @@ impl<B: KvStore> TableSampleExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     self.initialize()?;
-    let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), DEFAULT_CHUNK_ROW_CNT);
+    let mut chunk = DataChunk::with_lane_capacity_shared(&self.out_ty, DEFAULT_CHUNK_ROW_CNT);
     let mut row_cnt = 0usize;
     while row_cnt < DEFAULT_CHUNK_ROW_CNT && self.store_idx < self.store_li.len() {
       if !self.store_ready {
@@ -342,7 +342,7 @@ impl<B: KvStore> ExecutorMeta for TableSampleExec<B> {
     "TableSample"
   }
   fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
+    self.out_ty.as_slice()
   }
 }
 
@@ -382,7 +382,7 @@ fn keep(rate: f64, key: &[u8], seed: u64) -> bool {
 /// relation resolution belong to the linked [`SysViewProviderSpi`]. The
 /// executor only owns the open handle and pulls one bounded batch at a time.
 pub struct SysScanExec {
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   view_id: u32,
   /// Optional point-lookup key pushed into the provider, such as `attrelid`.
   attrelid: Option<u32>,
@@ -399,7 +399,7 @@ impl SysScanExec {
   /// Opens a scan over one virtual relation.
   pub fn new(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
     Ok(Self {
-      out_ty,
+      out_ty: SharedColTy::from_vec(out_ty),
       view_id,
       attrelid: None,
       handle: None,
@@ -443,8 +443,8 @@ impl SysScanExec {
         return Ok(None);
       }
     };
-    Ok(Some(DataChunk::from_owned_row_li(
-      self.out_ty.clone(),
+    Ok(Some(DataChunk::from_owned_row_li_shared(
+      &self.out_ty,
       row_li,
     )?))
   }
@@ -477,7 +477,7 @@ pub struct TableScanExec<B: KvStore> {
   projection: Vec<ColId>,
   decode_slot_li: Option<Vec<usize>>,
   filter_slot_li: Vec<usize>,
-  out_ty: Vec<SqlType>,
+  out_ty: SharedColTy,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
   runtime_filter_li: Vec<ProbeFilterPred>,

@@ -21,11 +21,12 @@ use crate::expr::ExprPlan;
 use crate::{
   error::{Error, Result},
   key::{
-    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_COMMON_HEAD_LEN,
-    LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
-    decode_covering_key_into, decode_covering_value_into, decode_index_tail, decode_key_datum_li,
-    decode_value_datum_li, encode_key_col_into, encode_unique_value, encode_value_datum,
-    parse_entry_value, validate_include_value, validate_index_tail,
+    Handle, HandleRef, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
+    LOCAL_UNIQUE_INCLUDE_COMMON_HEAD_LEN, LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN,
+    LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_covering_key_into, decode_covering_value_into,
+    decode_index_tail, decode_index_tail_ref, decode_key_datum_li, decode_value_datum_li,
+    encode_key_col_into, encode_unique_value, encode_value_datum, parse_entry_value, skip_key_cols,
+    validate_include_value, validate_index_tail,
   },
   row::RowView,
   spec_layout::{IndexLayoutState, opt_datum_same_repr},
@@ -669,6 +670,35 @@ impl IndexSpec {
       include_li,
       handle,
     })
+  }
+
+  /// Extracts the handle from raw index entry bytes without allocating.
+  pub fn decode_handle_ref<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<HandleRef<'a>> {
+    let body = self.entry_body(key)?;
+    let (any_null, tail) = skip_key_cols(body, self.key_column_cnt())?;
+    let layout = self.entry_layout(any_null);
+    let has_tail = !tail.is_empty();
+    if has_tail != layout.append_handle {
+      return Err(Error::CorruptEntry(if has_tail {
+        "unique entry carries an unexpected handle tail"
+      } else {
+        "entry is missing expected handle tail"
+      }));
+    }
+    let tail_handle = has_tail
+      .then(|| decode_index_tail_ref(tail, self.handle_kind))
+      .transpose()?;
+    let (value_handle, _) = parse_entry_value(
+      self.unique,
+      !self.include_col_li.is_empty(),
+      self.handle_kind,
+      value,
+      has_tail,
+    )?;
+    match (tail_handle, value_handle) {
+      (Some(handle), None) | (None, Some(handle)) => Ok(handle),
+      _ => Err(Error::CorruptEntry("entry handle layout mismatch")),
+    }
   }
 
   /// Decodes only requested `(key_pos_li, include_pos_li)` from raw KV bytes.

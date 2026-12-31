@@ -593,3 +593,67 @@ fn dkim_txt_encodes_rfc6376_base64_spki_and_padding_cases() {
     Err(Error::InvalidArgument(_))
   ));
 }
+
+#[test]
+fn create_zone_and_put_record_enforce_row_validation() {
+  block_on(Box::pin(async {
+    let plane = plane();
+    let tid = tenant(9);
+    for bad_zone in ["*.bad.example", "_dmarc.bad.example", "-bad.example"] {
+      assert!(
+        matches!(
+          plane.create_zone(tid, bad_zone, false, 1).await,
+          Err(Error::InvalidRow(_))
+        ),
+        "bad zone {bad_zone} must be rejected"
+      );
+    }
+
+    let zone = plane
+      .create_zone(tid, "valid.example", false, 2)
+      .await
+      .expect("valid zone");
+    assert!(matches!(
+      plane
+        .put_record(&RecordReq {
+          tenant_id: tid,
+          zone_id: zone.zone_id,
+          owner_name: "outside.other.example",
+          rtype: 1,
+          ttl: 60,
+          rdata_wire: &[198, 51, 100, 1],
+          now_ms: 3,
+        })
+        .await,
+      Err(Error::InvalidRow(_))
+    ));
+    assert!(matches!(
+      plane
+        .put_record(&RecordReq {
+          tenant_id: tid,
+          zone_id: zone.zone_id,
+          owner_name: "www.valid.example",
+          rtype: 1,
+          ttl: (i32::MAX as u32).saturating_add(1),
+          rdata_wire: &[198, 51, 100, 1],
+          now_ms: 4,
+        })
+        .await,
+      Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+      plane
+        .put_record(&RecordReq {
+          tenant_id: tid,
+          zone_id: zone.zone_id,
+          owner_name: "www.valid.example",
+          rtype: 1,
+          ttl: 60,
+          rdata_wire: &[198, 51, 100],
+          now_ms: 5,
+        })
+        .await,
+      Err(Error::InvalidArgument(_))
+    ));
+  }));
+}

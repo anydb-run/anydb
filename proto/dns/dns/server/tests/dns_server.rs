@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use anydb_dns_core::{DNS_SCHEMA_LI, DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
   AuthorityService, DkimKeyring, DnsServerConfig, DnsServerModule, MailDynamic, NoDynamic,
-  parse_dns_config, soa_rdata,
+  decode_rdata, parse_dns_config, soa_rdata,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcEvent, CdcOp};
@@ -633,5 +633,112 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
       .await
       .expect("fcrdns aaaa");
     assert_eq!(aaaa.answer_li[0].rdata, RData::Aaaa(addr.octets()));
+  }));
+}
+
+#[test]
+fn config_hardening_rdata_strictness_and_cname_cycle_bounds() {
+  for bad_cfg in [
+    "listen_addr: \"\"\n",
+    "listen_addr: 127.0.0.1\n",
+    "listen_addr: 127.0.0.1:5301\nlisten_port: 5302\n",
+    "max_udp_payload: 511\n",
+    "max_udp_payload: 65535\n",
+    "cache_max_byte: 0\n",
+    "cache_max_byte: 512\n",
+    "soa_mname: \"\"\n",
+    "soa_rname: bad..name\n",
+    "soa_minimum: 2147483648\n",
+    "root_base: \"\"\n",
+    "root_base: \" . \"\n",
+    "root_base: \"*.bad.example\"\n",
+  ] {
+    assert!(
+      parse_dns_config(bad_cfg).is_err(),
+      "expected config error for {bad_cfg:?}"
+    );
+  }
+
+  let normalized =
+    parse_dns_config("listen_addr: 127.0.0.1:5353\nroot_base:\n  >   My-Base.Example.  \n")
+      .expect("normalized config");
+  assert_eq!(normalized.root_base.as_deref(), Some("my-base.example"));
+
+  for (rtype, wire) in [
+    (2_u16, vec![3, b'n', b's', b'1', 0, 99]),
+    (5, vec![3, b'w', b'w', b'w', 0, 1]),
+    (12, vec![3, b'p', b't', b'r', 0, 1]),
+    (15, vec![0, 10, 2, b'm', b'x', 0, 7]),
+    (13, vec![2, b'x', b'8', 2, b'o', b's', 0]),
+    (33, vec![0, 1, 0, 2, 0, 80, 3, b's', b'r', b'v', 0, 1]),
+    (257, vec![0, 0]),
+    (257, vec![0, 2, 0xFF, b'a']),
+  ] {
+    assert!(
+      decode_rdata(rtype, &wire).is_err(),
+      "expected rdata decode error for rtype={rtype}"
+    );
+  }
+
+  block_on(Box::pin(async {
+    let plane = DnsPlane::new(MemKvStore::new()).expect("plane");
+    let t = tenant(4);
+    let zone = plane
+      .create_zone(t, "loop.example", false, 1)
+      .await
+      .expect("zone");
+    plane
+      .put_record(&RecordReq {
+        tenant_id: t,
+        zone_id: zone.zone_id,
+        owner_name: "a.loop.example",
+        rtype: 5,
+        ttl: 60,
+        rdata_wire: &encode_name_wire("b.loop.example").expect("cname b"),
+        now_ms: 2,
+      })
+      .await
+      .expect("put a");
+    plane
+      .put_record(&RecordReq {
+        tenant_id: t,
+        zone_id: zone.zone_id,
+        owner_name: "b.loop.example",
+        rtype: 5,
+        ttl: 60,
+        rdata_wire: &encode_name_wire("a.loop.example").expect("cname a"),
+        now_ms: 3,
+      })
+      .await
+      .expect("put b");
+
+    let service = AuthorityService::new(plane, NoDynamic, DnsServerConfig::default());
+    assert!(
+      service
+        .reload_config(DnsServerConfig {
+          root_base: Some(String::new()),
+          ..DnsServerConfig::default()
+        })
+        .is_err()
+    );
+
+    let looped = service
+      .lookup(&query("a.loop.example", QType::A))
+      .await
+      .expect("loop lookup");
+    assert_eq!(looped.rcode, RCode::NoError);
+    assert_eq!(looped.answer_li.len(), 2);
+
+    let any = service
+      .lookup(&query("a.loop.example", QType::Any))
+      .await
+      .expect("any lookup");
+    assert_eq!(any.answer_li.len(), 1);
+
+    let opt = service
+      .lookup(&query("a.loop.example", QType::Opt))
+      .await
+      .expect("opt lookup");
+    assert_eq!(opt.rcode, RCode::FormErr);
   }));
 }

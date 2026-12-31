@@ -1,24 +1,69 @@
 //! Locked region write staging, direct-batch cancellation guards, flushing, and reclamation.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, slice::from_ref};
 use std::{io::Error as StdIoError, rc::Rc};
 
-use hio_fs::{IoClass, IoOpKind};
+use hio_fs::{File, IoClass, IoOpKind};
 use hio_trait::FsExtDriver;
 
 use super::{
-  DiskCacheErr, DiskCacheResult, RegionCache,
+  DiskCacheErr, DiskCacheResult, REGION_SCRATCH_HIGH_WATER_CAP, RegionCache,
   index::{CacheState, InflightDirect, KeyHash, MAX_FRAME_LEN, RegionMeta, Slot},
-  io, round_up,
+  io, map_io, round_up, trim_vec_cap,
 };
-use crate::format::{
-  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryHdr, decode_entry_hdr, encode_data_entry_hdr,
-  encode_entry_into, encode_tombstone_into,
+use crate::{
+  CacheBytes,
+  format::{
+    BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryHdr, decode_entry_hdr,
+    encode_data_entry_hdr, encode_entry_into, encode_tombstone_into,
+  },
+  key::BLOCK_KEY_LEN,
 };
 
-struct DirectBatchGuard<'a, 'b, 'c, D: FsExtDriver> {
+#[derive(Clone, Copy)]
+pub(super) struct DirectGuardSlot {
+  pub(super) key_idx: usize,
+  pub(super) kh: KeyHash,
+  pub(super) slot: Slot,
+}
+
+#[inline]
+fn clear_stage_buf<D: FsExtDriver>(state: &mut CacheState<D>, write_buf_byte: usize, align: usize) {
+  state.stage_buf.clear();
+  trim_vec_cap(
+    &mut state.stage_buf,
+    write_buf_byte.max(align).saturating_mul(2),
+  );
+  state.stage_entry_cnt = 0;
+  state.dirty_stage = false;
+}
+
+enum DirectKeySrc<'a> {
+  Single(&'a [u8], DirectGuardSlot),
+  Batch(&'a [[u8; BLOCK_KEY_LEN]], &'a [DirectGuardSlot]),
+}
+
+impl DirectKeySrc<'_> {
+  #[inline]
+  fn entries(&self) -> &[DirectGuardSlot] {
+    match self {
+      Self::Single(_, slot) => from_ref(slot),
+      Self::Batch(_, slots) => slots,
+    }
+  }
+
+  #[inline]
+  fn key_at(&self, slot: DirectGuardSlot) -> &[u8] {
+    match self {
+      Self::Single(key, _) => key,
+      Self::Batch(keys, _) => &keys[slot.key_idx],
+    }
+  }
+}
+
+struct DirectBatchGuard<'a, D: FsExtDriver> {
   state: &'a RefCell<CacheState<D>>,
-  entries: &'b [(&'c [u8], KeyHash, Slot)],
+  src: DirectKeySrc<'a>,
   active_id: usize,
   epoch: u64,
   base_off: u64,
@@ -40,7 +85,19 @@ fn take_inflight_removed<D: FsExtDriver>(
   pos.is_some_and(|pos| state.inflight_direct.swap_remove(pos).removed)
 }
 
-impl<D: FsExtDriver> Drop for DirectBatchGuard<'_, '_, '_, D> {
+fn mark_cancel_tainted<D: FsExtDriver>(
+  state: &mut CacheState<D>,
+  active_id: usize,
+  base_off: u64,
+  write_len: usize,
+) {
+  let next_off = base_off.saturating_add(write_len as u64);
+  state.stage_base_off = state.stage_base_off.max(next_off);
+  state.region_li[active_id].write_off = state.stage_base_off;
+  state.active_tainted = true;
+}
+
+impl<D: FsExtDriver> Drop for DirectBatchGuard<'_, D> {
   fn drop(&mut self) {
     if self.completed {
       return;
@@ -49,21 +106,20 @@ impl<D: FsExtDriver> Drop for DirectBatchGuard<'_, '_, '_, D> {
     let active_ok =
       state.active_id == self.active_id && state.region_li[self.active_id].epoch == self.epoch;
     if self.submitted && active_ok {
-      let next_off = self.base_off.saturating_add(self.write_len as u64);
-      state.stage_base_off = state.stage_base_off.max(next_off);
-      state.region_li[self.active_id].write_off = state.stage_base_off;
-      state.active_tainted = true;
-      for &(key, kh, _slot) in self.entries {
-        if take_inflight_removed(&mut state, kh, self.active_id, self.epoch) {
+      mark_cancel_tainted(&mut state, self.active_id, self.base_off, self.write_len);
+      for &slot in self.src.entries() {
+        let key = self.src.key_at(slot);
+        if take_inflight_removed(&mut state, slot.kh, self.active_id, self.epoch) {
           state.pending_tombstones.push_back(Box::from(key));
         } else {
           state
             .unconfirmed_direct
-            .push((kh, self.active_id, self.epoch));
+            .push((slot.kh, self.active_id, self.epoch));
         }
       }
     }
     state.inflight_direct.clear();
+    trim_vec_cap(&mut state.inflight_direct, REGION_SCRATCH_HIGH_WATER_CAP);
   }
 }
 
@@ -88,10 +144,7 @@ impl<D: FsExtDriver> Drop for FlushFlagGuard<'_, D> {
     {
       return;
     }
-    let next_off = self.base_off.saturating_add(self.write_len as u64);
-    state.stage_base_off = state.stage_base_off.max(next_off);
-    state.region_li[self.active_id].write_off = state.stage_base_off;
-    state.active_tainted = true;
+    mark_cancel_tainted(&mut state, self.active_id, self.base_off, self.write_len);
     let hdr_len = BATCH_HDR_LEN.min(state.stage_buf.len());
     let payload = state.stage_buf.split_off(hdr_len);
     state.stage_buf.clear();
@@ -135,24 +188,136 @@ fn all_quarantined_err() -> DiskCacheErr {
   DiskCacheErr::Io(Box::new(StdIoError::other("all cache regions quarantined")))
 }
 
+fn invalidate_region_for_reclaim<D: FsExtDriver>(
+  state: &mut CacheState<D>,
+  region_id: usize,
+  new_gen: u64,
+  align: usize,
+) {
+  let meta = &mut state.region_li[region_id];
+  if meta.epoch > 0 {
+    state.total_live_bytes = state.total_live_bytes.saturating_sub(meta.live_bytes);
+    state.total_live_entries = state.total_live_entries.saturating_sub(meta.live_entries);
+    state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(meta.live_entries);
+    state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);
+  }
+  let quarantined = meta.quarantined;
+  let existing = meta.file.take();
+  *meta = RegionMeta {
+    file: existing,
+    quarantined,
+    ..RegionMeta::empty(align as u64)
+  };
+  if region_id == state.active_id {
+    state.active_tainted = true;
+    state.stage_base_off = align as u64;
+    state.stage_buf.clear();
+    state.stage_entry_cnt = 0;
+    state.dirty_stage = false;
+  }
+  state.purge_before_epoch_wrap(region_id, new_gen);
+  state
+    .unconfirmed_direct
+    .retain(|&(_, rid, _)| rid != region_id);
+}
+
+fn checked_entry_frame_len(key: &[u8], val: &[u8]) -> DiskCacheResult<usize> {
+  if key.is_empty() || val.is_empty() {
+    return Err(DiskCacheErr::InvalidCfg);
+  }
+  ENTRY_HDR_LEN
+    .checked_add(key.len())
+    .and_then(|n| n.checked_add(val.len()))
+    .filter(|&len| len <= MAX_FRAME_LEN)
+    .ok_or(DiskCacheErr::EntryTooLarge)
+}
+
+fn build_direct_entry_meta(
+  active_id: usize,
+  epoch: u64,
+  entry_off: u64,
+  key: &[u8],
+  val: &[u8],
+) -> DiskCacheResult<(usize, Slot)> {
+  let frame_len = checked_entry_frame_len(key, val)?;
+  let off_u32 = u32::try_from(entry_off).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+  let slot =
+    Slot::new(off_u32, frame_len, active_id as u32, epoch).ok_or(DiskCacheErr::EntryTooLarge)?;
+  Ok((frame_len, slot))
+}
+
+struct ActiveWriteCtx<D: FsExtDriver> {
+  active_id: usize,
+  epoch: u64,
+  prev_batch_crc: u32,
+  base_off: u64,
+  file: Rc<File<D>>,
+}
+
+impl<D: FsExtDriver> ActiveWriteCtx<D> {
+  #[inline]
+  fn batch_req(&self, entry_cnt: u32, write_len: usize) -> io::BatchWriteReq {
+    io::BatchWriteReq {
+      region_id: self.active_id as u32,
+      epoch: self.epoch,
+      prev_batch_crc: self.prev_batch_crc,
+      entry_cnt,
+      write_len,
+    }
+  }
+}
+
 impl<D: FsExtDriver> RegionCache<D> {
+  fn active_write_ctx(&self) -> DiskCacheResult<ActiveWriteCtx<D>> {
+    let state = self.state.borrow();
+    let active_id = state.active_id;
+    let meta = &state.region_li[active_id];
+    let Some(file) = meta.file.as_ref().map(Rc::clone) else {
+      return Err(DiskCacheErr::InvalidCfg);
+    };
+    Ok(ActiveWriteCtx {
+      active_id,
+      epoch: meta.epoch,
+      prev_batch_crc: meta.last_batch_crc,
+      base_off: state.stage_base_off,
+      file,
+    })
+  }
+
+  fn direct_write_len(&self, base_off: u64, payload_len: usize) -> DiskCacheResult<usize> {
+    let raw_len = BATCH_HDR_LEN
+      .checked_add(payload_len)
+      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
+      .ok_or(DiskCacheErr::EntryTooLarge)?;
+    let write_len = round_up(raw_len, self.align);
+    if base_off.saturating_add(write_len as u64) > self.effective_region_byte {
+      return Err(DiskCacheErr::EntryTooLarge);
+    }
+    Ok(write_len)
+  }
+
+  fn next_reclaim_target(&self) -> DiskCacheResult<(usize, u64)> {
+    let state = self.state.borrow();
+    let next_id = state
+      .next_writable_region()
+      .ok_or_else(all_quarantined_err)?;
+    Ok((next_id, state.next_gen))
+  }
+
   pub(super) async fn reclaim_if_tainted_locked(&self) -> DiskCacheResult<()> {
     loop {
-      let target = {
+      let needs_reclaim = {
         let state = self.state.borrow();
         let active = &state.region_li[state.active_id];
-        if state.active_tainted || active.quarantined || active.recover_quarantined {
-          let next_id = state
-            .next_writable_region()
-            .ok_or_else(all_quarantined_err)?;
-          Some((next_id, state.next_gen))
-        } else {
-          None
-        }
+        state.active_tainted
+          || active.epoch == 0
+          || active.quarantined
+          || active.recover_quarantined
       };
-      let Some((next_id, next_gen)) = target else {
+      if !needs_reclaim {
         return Ok(());
-      };
+      }
+      let (next_id, next_gen) = self.next_reclaim_target()?;
       self.reclaim_region_locked(next_id, next_gen).await?;
     }
   }
@@ -196,11 +361,10 @@ impl<D: FsExtDriver> RegionCache<D> {
           } else if state.stage_base_off.saturating_add(needed_aligned as u64)
             > self.effective_region_byte
           {
-            if state.next_writable_region().is_some() {
-              Ok(TombstoneStep::FlushAndReclaim)
-            } else {
-              Err(all_quarantined_err())
-            }
+            state
+              .next_writable_region()
+              .map(|_| TombstoneStep::FlushAndReclaim)
+              .ok_or_else(all_quarantined_err)
           } else {
             Ok(TombstoneStep::Append)
           }
@@ -209,21 +373,11 @@ impl<D: FsExtDriver> RegionCache<D> {
         }
       };
       match step? {
-        TombstoneStep::DropFront => {
-          drop(self.state.borrow_mut().pending_tombstones.pop_front());
-        }
-        TombstoneStep::FlushOnly => {
-          self.flush_stage_locked().await?;
-        }
+        TombstoneStep::DropFront => drop(self.state.borrow_mut().pending_tombstones.pop_front()),
+        TombstoneStep::FlushOnly => self.flush_stage_locked().await?,
         TombstoneStep::FlushAndReclaim => {
           self.flush_stage_locked().await?;
-          let (next_id, next_gen) = {
-            let state = self.state.borrow();
-            let next_id = state
-              .next_writable_region()
-              .ok_or_else(all_quarantined_err)?;
-            (next_id, state.next_gen)
-          };
+          let (next_id, next_gen) = self.next_reclaim_target()?;
           self.reclaim_region_locked(next_id, next_gen).await?;
         }
         TombstoneStep::Append => {
@@ -257,119 +411,31 @@ impl<D: FsExtDriver> RegionCache<D> {
     }
   }
 
-  pub(super) async fn write_direct_entries_locked(
+  async fn submit_direct_batch_locked(
     &self,
-    entries: &[(&[u8], &[u8])],
+    ctx: &ActiveWriteCtx<D>,
+    src: DirectKeySrc<'_>,
+    batch: io::PreparedBatch<D>,
+    write_len: usize,
   ) -> DiskCacheResult<()> {
-    let Some((&(first_key, first_val), rest)) = entries.split_first() else {
-      return Ok(());
-    };
-    let (active_id, epoch, prev_batch_crc, base_off, file) = {
-      let state = self.state.borrow();
-      let active_id = state.active_id;
-      let meta = &state.region_li[active_id];
-      let Some(file) = meta.file.as_ref().map(Rc::clone) else {
-        return Err(DiskCacheErr::InvalidCfg);
-      };
-      (
-        active_id,
-        meta.epoch,
-        meta.last_batch_crc,
-        state.stage_base_off,
-        file,
-      )
-    };
-    let single = rest.is_empty();
-    let mut guard_li: Vec<(&[u8], KeyHash, Slot)> = Vec::with_capacity(entries.len());
-    let mut prepared_li: Vec<(&[u8], &[u8], EntryHdr)> = Vec::new();
-    if !single {
-      prepared_li.reserve(entries.len());
-    }
-    let mut payload_len = 0_usize;
-    let mut cursor = 0_usize;
-    for &(key, val) in entries {
-      if key.is_empty() || val.is_empty() {
-        return Err(DiskCacheErr::InvalidCfg);
-      }
-      let frame_len = ENTRY_HDR_LEN
-        .checked_add(key.len())
-        .and_then(|n| n.checked_add(val.len()))
-        .ok_or(DiskCacheErr::EntryTooLarge)?;
-      if frame_len > MAX_FRAME_LEN {
-        return Err(DiskCacheErr::EntryTooLarge);
-      }
-      let off = base_off
-        .checked_add(BATCH_HDR_LEN as u64)
-        .and_then(|n| n.checked_add(cursor as u64))
-        .ok_or(DiskCacheErr::EntryTooLarge)?;
-      let off_u32 = u32::try_from(off).map_err(|_| DiskCacheErr::EntryTooLarge)?;
-      let slot = Slot::new(off_u32, frame_len, active_id as u32, epoch)
-        .ok_or(DiskCacheErr::EntryTooLarge)?;
-      guard_li.push((key, KeyHash::from_bytes(key), slot));
-      if !single {
-        let (hdr, hdr_len) = encode_data_entry_hdr(active_id as u32, epoch, key, val)
-          .ok_or(DiskCacheErr::EntryTooLarge)?;
-        if hdr_len != frame_len {
-          return Err(DiskCacheErr::EntryTooLarge);
-        }
-        prepared_li.push((key, val, hdr));
-      }
-      payload_len = payload_len
-        .checked_add(frame_len)
-        .ok_or(DiskCacheErr::EntryTooLarge)?;
-      cursor = cursor
-        .checked_add(frame_len)
-        .ok_or(DiskCacheErr::EntryTooLarge)?;
-    }
-    let raw_len = BATCH_HDR_LEN
-      .checked_add(payload_len)
-      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
-      .ok_or(DiskCacheErr::EntryTooLarge)?;
-    let write_len = round_up(raw_len, self.align);
-    if base_off.saturating_add(write_len as u64) > self.effective_region_byte {
-      return Err(DiskCacheErr::EntryTooLarge);
-    }
-    let req = io::BatchWriteReq {
-      region_id: active_id as u32,
-      epoch,
-      prev_batch_crc,
-      entry_cnt: u32::try_from(entries.len()).map_err(|_| DiskCacheErr::EntryTooLarge)?,
-      write_len,
-    };
-    let batch = if single {
-      io::prepare_single_entry_write_buf(
-        self.fixed_pool.as_ref(),
-        first_key,
-        first_val,
-        payload_len,
-        req,
-      )?
-    } else {
-      io::prepare_direct_entries_write_buf(
-        self.fixed_pool.as_ref(),
-        &prepared_li,
-        req,
-        payload_len,
-      )?
-    };
     {
       let mut state = self.state.borrow_mut();
       state.inflight_direct.clear();
-      for &(_, kh, _) in &guard_li {
+      for &slot in src.entries() {
         state.inflight_direct.push(InflightDirect {
-          kh,
-          region_id: active_id,
-          epoch,
+          kh: slot.kh,
+          region_id: ctx.active_id,
+          epoch: ctx.epoch,
           removed: false,
         });
       }
     }
     let mut guard = DirectBatchGuard {
       state: &self.state,
-      entries: &guard_li,
-      active_id,
-      epoch,
-      base_off,
+      src,
+      active_id: ctx.active_id,
+      epoch: ctx.epoch,
+      base_off: ctx.base_off,
       write_len,
       submitted: false,
       completed: false,
@@ -379,58 +445,129 @@ impl<D: FsExtDriver> RegionCache<D> {
       .acquire(IoClass::BACKGROUND, IoOpKind::Write, write_len)
       .await;
     guard.submitted = true;
-    io::submit_prepared_write(&file, base_off, batch.write).await?;
-    if batch.used_fixed {
-      self.fixed_write_cnt.set(self.fixed_write_cnt.get() + 1);
-    }
+    io::submit_prepared_write(&ctx.file, ctx.base_off, batch.write).await?;
+    self
+      .fixed_write_cnt
+      .set(self.fixed_write_cnt.get() + u64::from(batch.used_fixed));
     self.direct_write_cnt.set(self.direct_write_cnt.get() + 1);
     guard.completed = true;
     let mut state = self.state.borrow_mut();
-    let active_ok = state.active_id == active_id && state.region_li[active_id].epoch == epoch;
+    let active_ok =
+      state.active_id == ctx.active_id && state.region_li[ctx.active_id].epoch == ctx.epoch;
     if active_ok {
-      state.stage_base_off = base_off.saturating_add(write_len as u64);
-      state.region_li[active_id].write_off = state.stage_base_off;
-      state.region_li[active_id].last_batch_crc = batch.batch_crc;
+      state.stage_base_off = ctx.base_off.saturating_add(write_len as u64);
+      state.region_li[ctx.active_id].write_off = state.stage_base_off;
+      state.region_li[ctx.active_id].last_batch_crc = batch.batch_crc;
     }
-    for &(key, kh, slot) in &guard_li {
-      let removed = take_inflight_removed(&mut state, kh, active_id, epoch);
+    for &item in guard.src.entries() {
+      let removed = take_inflight_removed(&mut state, item.kh, ctx.active_id, ctx.epoch);
       if !active_ok {
         continue;
       }
       if removed {
         state.stage_tombstone(
-          key,
+          guard.src.key_at(item),
           self.align,
           self.effective_region_byte,
           self.cfg.write_buf_byte,
         );
       } else {
-        state.insert_slot(kh, slot);
+        state.insert_slot(item.kh, item.slot);
       }
     }
     state.inflight_direct.clear();
+    trim_vec_cap(&mut state.inflight_direct, REGION_SCRATCH_HIGH_WATER_CAP);
     Ok(())
   }
 
+  pub(super) async fn write_direct_single_locked(
+    &self,
+    key: &[u8],
+    val: &[u8],
+  ) -> DiskCacheResult<()> {
+    let ctx = self.active_write_ctx()?;
+    let entry_off = ctx
+      .base_off
+      .checked_add(BATCH_HDR_LEN as u64)
+      .ok_or(DiskCacheErr::EntryTooLarge)?;
+    let (frame_len, slot) = build_direct_entry_meta(ctx.active_id, ctx.epoch, entry_off, key, val)?;
+    let write_len = self.direct_write_len(ctx.base_off, frame_len)?;
+    let batch = io::prepare_single_entry_write_buf(
+      self.fixed_pool.as_ref(),
+      key,
+      val,
+      frame_len,
+      ctx.batch_req(1, write_len),
+    )?;
+    let slot = DirectGuardSlot {
+      key_idx: 0,
+      kh: KeyHash::from_bytes(key),
+      slot,
+    };
+    self
+      .submit_direct_batch_locked(&ctx, DirectKeySrc::Single(key, slot), batch, write_len)
+      .await
+  }
+
+  pub(super) async fn write_direct_batch_locked(
+    &self,
+    keys: &[[u8; BLOCK_KEY_LEN]],
+    collected: &[(usize, CacheBytes)],
+    guard_li: &mut Vec<DirectGuardSlot>,
+    hdr_li: &mut Vec<EntryHdr>,
+  ) -> DiskCacheResult<()> {
+    if collected.is_empty() {
+      return Ok(());
+    }
+    let ctx = self.active_write_ctx()?;
+    guard_li.clear();
+    hdr_li.clear();
+    let mut payload_len = 0_usize;
+    for &(key_idx, ref val) in collected {
+      let key = &keys[key_idx];
+      let val_slice = val.as_slice();
+      let entry_off = ctx
+        .base_off
+        .checked_add(BATCH_HDR_LEN as u64)
+        .and_then(|n| n.checked_add(payload_len as u64))
+        .ok_or(DiskCacheErr::EntryTooLarge)?;
+      let (frame_len, slot) =
+        build_direct_entry_meta(ctx.active_id, ctx.epoch, entry_off, key, val_slice)?;
+      let (hdr, hdr_len) = encode_data_entry_hdr(ctx.active_id as u32, ctx.epoch, key, val_slice)
+        .ok_or(DiskCacheErr::EntryTooLarge)?;
+      if hdr_len != frame_len {
+        return Err(DiskCacheErr::EntryTooLarge);
+      }
+      guard_li.push(DirectGuardSlot {
+        key_idx,
+        kh: KeyHash::from_bytes(key),
+        slot,
+      });
+      hdr_li.push(hdr);
+      payload_len = payload_len
+        .checked_add(frame_len)
+        .ok_or(DiskCacheErr::EntryTooLarge)?;
+    }
+    let write_len = self.direct_write_len(ctx.base_off, payload_len)?;
+    let entry_cnt = u32::try_from(collected.len()).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+    let batch = io::prepare_direct_entries_write_buf(
+      self.fixed_pool.as_ref(),
+      io::DirectBatchData {
+        keys,
+        collected,
+        hdr_li,
+        payload_len,
+      },
+      ctx.batch_req(entry_cnt, write_len),
+    )?;
+    self
+      .submit_direct_batch_locked(&ctx, DirectKeySrc::Batch(keys, guard_li), batch, write_len)
+      .await
+  }
+
   pub(super) async fn put_one_locked(&self, key: &[u8], val: &[u8]) -> DiskCacheResult<()> {
-    if key.is_empty() || val.is_empty() {
-      return Err(DiskCacheErr::InvalidCfg);
-    }
-    let frame_len = ENTRY_HDR_LEN
-      .checked_add(key.len())
-      .and_then(|n| n.checked_add(val.len()))
-      .ok_or(DiskCacheErr::EntryTooLarge)?;
-    if frame_len > MAX_FRAME_LEN {
-      return Err(DiskCacheErr::EntryTooLarge);
-    }
-    let min_batch_raw = BATCH_HDR_LEN
-      .checked_add(frame_len)
-      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
-      .ok_or(DiskCacheErr::EntryTooLarge)?;
-    let min_batch_aligned = round_up(min_batch_raw, self.align);
-    if (self.align as u64).saturating_add(min_batch_aligned as u64) > self.effective_region_byte {
-      return Err(DiskCacheErr::EntryTooLarge);
-    }
+    let frame_len = checked_entry_frame_len(key, val)?;
+    let _ = self.direct_write_len(self.align as u64, frame_len)?;
 
     self.reclaim_if_tainted_locked().await?;
 
@@ -442,28 +579,14 @@ impl<D: FsExtDriver> RegionCache<D> {
         state.stage_buf.len()
       };
       let needed_aligned = round_up(cur_prefix + frame_len + BATCH_TAIL_LEN, self.align);
-      if state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte {
-        if state.next_writable_region().is_none() {
-          return Err(all_quarantined_err());
-        }
-        true
-      } else {
-        false
-      }
+      state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte
     };
 
     if need_reclaim {
+      let _ = self.next_reclaim_target()?;
       self.flush_stage_locked().await?;
-      let (next_id, next_gen) = {
-        let state = self.state.borrow();
-        let next_id = state
-          .next_writable_region()
-          .ok_or_else(all_quarantined_err)?;
-        (next_id, state.next_gen)
-      };
+      let (next_id, next_gen) = self.next_reclaim_target()?;
       self.reclaim_region_locked(next_id, next_gen).await?;
-    } else {
-      self.reclaim_if_tainted_locked().await?;
     }
 
     let direct_batch = {
@@ -475,8 +598,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         && state.region_li[active_id].file.is_some()
     };
     if direct_batch {
-      self.write_direct_entries_locked(&[(key, val)]).await?;
-      return Ok(());
+      return self.write_direct_single_locked(key, val).await;
     }
 
     let should_flush = {
@@ -505,50 +627,40 @@ impl<D: FsExtDriver> RegionCache<D> {
   }
 
   pub(super) async fn flush_stage_locked(&self) -> DiskCacheResult<()> {
-    let (file, base_off, write_len, batch, active_id, epoch) = {
+    let (ctx, write_len, batch) = {
       let mut state = self.state.borrow_mut();
       if !state.dirty_stage || state.stage_entry_cnt == 0 {
         return Ok(());
       }
       let active_id = state.active_id;
       if state.region_li[active_id].quarantined || state.region_li[active_id].recover_quarantined {
-        state.stage_buf.clear();
-        state.stage_entry_cnt = 0;
-        state.dirty_stage = false;
+        clear_stage_buf(&mut state, self.cfg.write_buf_byte, self.align);
         return Ok(());
       }
       let Some(file) = state.region_li[active_id].file.as_ref().map(Rc::clone) else {
         return Ok(());
       };
-      let epoch = state.region_li[active_id].epoch;
-      let prev_batch_crc = state.region_li[active_id].last_batch_crc;
+      let ctx = ActiveWriteCtx {
+        active_id,
+        epoch: state.region_li[active_id].epoch,
+        prev_batch_crc: state.region_li[active_id].last_batch_crc,
+        base_off: state.stage_base_off,
+        file,
+      };
       let write_len = round_up(state.stage_buf.len() + BATCH_TAIL_LEN, self.align);
       let batch = io::prepare_batch_write_buf(
         self.fixed_pool.as_ref(),
         &state.stage_buf,
-        io::BatchWriteReq {
-          region_id: active_id as u32,
-          epoch,
-          prev_batch_crc,
-          entry_cnt: state.stage_entry_cnt,
-          write_len,
-        },
+        ctx.batch_req(state.stage_entry_cnt, write_len),
       )?;
       state.flushing_stage = true;
-      (
-        file,
-        state.stage_base_off,
-        write_len,
-        batch,
-        active_id,
-        epoch,
-      )
+      (ctx, write_len, batch)
     };
     let mut flush_guard = FlushFlagGuard {
       state: &self.state,
-      active_id,
-      epoch,
-      base_off,
+      active_id: ctx.active_id,
+      epoch: ctx.epoch,
+      base_off: ctx.base_off,
       write_len,
       submitted: false,
       completed: false,
@@ -559,20 +671,18 @@ impl<D: FsExtDriver> RegionCache<D> {
       .acquire(IoClass::BACKGROUND, IoOpKind::Write, write_len)
       .await;
     flush_guard.submitted = true;
-    io::submit_prepared_write(&file, base_off, batch.write).await?;
-    if batch.used_fixed {
-      self.fixed_write_cnt.set(self.fixed_write_cnt.get() + 1);
-    }
+    io::submit_prepared_write(&ctx.file, ctx.base_off, batch.write).await?;
+    self
+      .fixed_write_cnt
+      .set(self.fixed_write_cnt.get() + u64::from(batch.used_fixed));
     flush_guard.completed = true;
 
     let mut state = self.state.borrow_mut();
-    if state.active_id == active_id && state.region_li[active_id].epoch == epoch {
-      state.stage_buf.clear();
-      state.stage_entry_cnt = 0;
+    if state.active_id == ctx.active_id && state.region_li[ctx.active_id].epoch == ctx.epoch {
+      clear_stage_buf(&mut state, self.cfg.write_buf_byte, self.align);
       state.stage_base_off = state.stage_base_off.saturating_add(write_len as u64);
-      state.region_li[active_id].write_off = state.stage_base_off;
-      state.region_li[active_id].last_batch_crc = batch.batch_crc;
-      state.dirty_stage = false;
+      state.region_li[ctx.active_id].write_off = state.stage_base_off;
+      state.region_li[ctx.active_id].last_batch_crc = batch.batch_crc;
     }
     Ok(())
   }
@@ -581,64 +691,60 @@ impl<D: FsExtDriver> RegionCache<D> {
     if new_gen == 0 {
       return Err(DiskCacheErr::InvalidCfg);
     }
-    let direct_req = {
+    let (direct_req, existing_file) = {
       let state = self.state.borrow();
       if state.region_li[region_id].quarantined {
         return Err(all_quarantined_err());
       }
-      state.direct_active
+      (
+        state.direct_active,
+        state.region_li[region_id].file.as_ref().map(Rc::clone),
+      )
     };
     let next_gen = new_gen.checked_add(1).ok_or(DiskCacheErr::InvalidCfg)?;
-    let file = io::init_region(
-      &self.driver,
-      io::InitRegionReq {
-        root: &self.cfg.root,
-        region_id: region_id as u32,
-        epoch: new_gen,
-        region_byte: self.effective_region_byte,
-        direct: direct_req,
-        align: self.align,
-        dataset_id: self.cfg.dataset_id.as_ref(),
-      },
-    )
-    .await?;
+    let req = io::InitRegionReq {
+      root: &self.cfg.root,
+      region_id: region_id as u32,
+      epoch: new_gen,
+      region_byte: self.effective_region_byte,
+      direct: direct_req,
+      align: self.align,
+      dataset_id: self.cfg.dataset_id.as_ref(),
+    };
+    let new_file = if let Some(file) = existing_file {
+      if file.stat().await.map_err(map_io)?.size == self.effective_region_byte {
+        {
+          let mut state = self.state.borrow_mut();
+          if state.region_li[region_id].quarantined {
+            return Err(all_quarantined_err());
+          }
+          invalidate_region_for_reclaim(&mut state, region_id, new_gen, self.align);
+        }
+        io::reclaim_region_in_place(&file, req).await?;
+        None
+      } else {
+        Some(io::init_region_fresh(&self.driver, req).await?)
+      }
+    } else {
+      Some(io::init_region(&self.driver, req).await?)
+    };
 
     let rejected_file = {
       let mut state = self.state.borrow_mut();
       if state.region_li[region_id].quarantined {
-        Some(file)
+        new_file
       } else {
-        state.next_gen = next_gen;
-        let old_epoch = state.region_li[region_id].epoch;
-        if old_epoch > 0 {
-          let evicted_bytes = state.region_li[region_id].live_bytes;
-          let evicted_cnt = state.region_li[region_id].live_entries;
-          state.total_live_bytes = state.total_live_bytes.saturating_sub(evicted_bytes);
-          state.total_live_entries = state.total_live_entries.saturating_sub(evicted_cnt);
-          state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(evicted_cnt);
-          state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);
+        if let Some(file) = new_file {
+          invalidate_region_for_reclaim(&mut state, region_id, new_gen, self.align);
+          state.region_li[region_id].file = Some(Rc::new(file));
         }
-        state.purge_before_epoch_wrap(region_id, new_gen);
+        state.next_gen = next_gen;
+        state.region_li[region_id].epoch = new_gen;
         state.active_id = region_id;
         state.active_tainted = false;
-        state
-          .unconfirmed_direct
-          .retain(|&(_, rid, _)| rid != region_id);
-        state.region_li[region_id] = RegionMeta {
-          epoch: new_gen,
-          write_off: self.align as u64,
-          last_batch_crc: 0,
-          live_bytes: 0,
-          live_entries: 0,
-          file: Some(Rc::new(file)),
-          quarantined: false,
-          recover_quarantined: false,
-        };
         state.compact_if_oversized();
         state.stage_base_off = self.align as u64;
-        state.stage_buf.clear();
-        state.stage_entry_cnt = 0;
-        state.dirty_stage = false;
+        clear_stage_buf(&mut state, self.cfg.write_buf_byte, self.align);
         None
       }
     };

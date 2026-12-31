@@ -1,18 +1,180 @@
 //! Bind parameter decoding and OID merging.
 
 use anydb_pg_proto::ProtoError;
+use anydb_plugin_core::LocalPluginCallCtx;
 use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::PluginErr;
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::Datum as SpiDatum;
+use hipstr::LocalHipByt;
 
 use super::*;
+use crate::static_rel::spi_to_base_datum;
+
+/// Maximum byte length of PostgreSQL `name` (`NAMEDATALEN - 1`).
+const PG_NAME_MAX_BYTES: usize = 63;
+
+/// Wire parameter payload slices passed to [`EmbedSqlSession::decode_param_li_into`].
+#[derive(Clone, Copy)]
+pub(super) struct ParamWire<'a> {
+  pub(super) buf: &'a [u8],
+  pub(super) span_li: &'a [Option<(u32, u32)>],
+}
+
+/// Decoded parameter kept borrowed until optional type coercion finishes.
+enum DecodedParam<'a> {
+  Borrowed(Datum<'a>),
+  Owned(OwnedDatum),
+}
+
+impl DecodedParam<'_> {
+  #[inline]
+  fn as_datum(&self) -> Datum<'_> {
+    match self {
+      Self::Borrowed(datum) => *datum,
+      Self::Owned(owned) => owned.as_datum(),
+    }
+  }
+
+  #[inline]
+  fn into_owned(self) -> OwnedDatum {
+    match self {
+      Self::Borrowed(datum) => OwnedDatum::from(datum),
+      Self::Owned(owned) => owned,
+    }
+  }
+}
+
+/// Whether `ty` decodes as raw UTF-8 text and casts across the family as a no-op.
+#[inline]
+const fn is_plain_text_ty(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Text | SqlType::Varchar)
+}
+
+/// Whether `ty` is unpacked via `SqlArray` rather than scalar opaque handling.
+#[inline]
+const fn is_unpacked_array_ty(ty: SqlType) -> bool {
+  ty == SqlType::AnyArray
+    || (ty.is_array()
+      && !matches!(
+        ty,
+        SqlType::RecordArray | SqlType::Int2Vector | SqlType::OidVector
+      ))
+}
+
+/// Truncates a PostgreSQL `name` value to `NAMEDATALEN - 1` bytes on a UTF-8 boundary.
+#[inline]
+fn truncate_pg_name(text: &str) -> &str {
+  if text.len() <= PG_NAME_MAX_BYTES {
+    return text;
+  }
+  let mut end = PG_NAME_MAX_BYTES;
+  while end > 0 && !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  &text[..end]
+}
+
+/// Rejects embedded NUL bytes in a PostgreSQL `cstring` parameter.
+#[inline]
+fn ensure_cstring_no_nul(text: &str) -> PgResult<()> {
+  if text.as_bytes().contains(&0) {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "C string contains a NUL byte",
+    ));
+  }
+  Ok(())
+}
+
+fn plugin_err_to_pg(err: PluginErr) -> Box<PgDiag> {
+  match err {
+    PluginErr::Diag(diag) => pg_error(diag.sqlstate, diag.msg.as_ref()),
+    other => pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, other.to_string()),
+  }
+}
+
+/// Validates and canonicalizes an `hstore` parameter through the installed input routine.
+fn invoke_hstore_in(catalog: &EmbedCatalog, raw_text: &str) -> PgResult<Option<OwnedDatum>> {
+  let Some(reg_rc) = catalog.plugin_reg.as_ref() else {
+    return Ok(None);
+  };
+  let (func_name, handler) = {
+    let reg = reg_rc.borrow();
+    let Some(input_name) = reg
+      .resolve_type("hstore")
+      .and_then(|ty| ty.input_func.as_deref())
+    else {
+      return Ok(None);
+    };
+    let Some(func) = reg.resolve_func_typed(input_name, &[SqlType::Text]) else {
+      return Ok(None);
+    };
+    (func.meta.name.clone(), func.handler.clone())
+  };
+  let mut host = LocalPluginCallCtx::default();
+  handler
+    .call_scalar(&func_name, &[SpiDatum::Text(raw_text)], &mut host)
+    .map(spi_to_base_datum)
+    .map(Some)
+    .map_err(plugin_err_to_pg)
+}
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
   /// Casts one owned parameter datum to the binder-inferred slot type.
-  pub(super) fn cast_param_datum(value: &OwnedDatum, to: SqlType) -> Option<OwnedDatum> {
+  pub(super) fn cast_param_datum(
+    catalog: &EmbedCatalog,
+    value: &OwnedDatum,
+    to: SqlType,
+  ) -> PgResult<Option<OwnedDatum>> {
+    match value {
+      OwnedDatum::Null => return Ok(Some(OwnedDatum::Null)),
+      OwnedDatum::Text(text) if to == SqlType::Name => {
+        let truncated = truncate_pg_name(text.as_str());
+        return Ok(Some(if truncated.len() == text.len() {
+          value.clone()
+        } else {
+          OwnedDatum::Text(LocalHipStr::from(truncated))
+        }));
+      }
+      OwnedDatum::Text(text) if to == SqlType::Cstring => {
+        return Ok((!text.as_bytes().contains(&0)).then(|| value.clone()));
+      }
+      OwnedDatum::Text(text) if to == SqlType::Hstore => {
+        if let Some(canonical) = invoke_hstore_in(catalog, text.as_str())? {
+          return Ok(Some(canonical));
+        }
+        return Ok(Some(value.clone()));
+      }
+      OwnedDatum::Text(_) if is_plain_text_ty(to) => return Ok(Some(value.clone())),
+      OwnedDatum::Array(arr) => {
+        if arr.as_ref().elem_type().array_of() == to {
+          return Ok(Some(value.clone()));
+        }
+      }
+      _ if value.sql_type() == Some(to) => return Ok(Some(value.clone())),
+      _ => {}
+    }
     let ctx = EvalCtx::new(&[], &[]);
-    cast_datum(value.as_datum(), to, &ctx)
-      .ok()
-      .map(OwnedDatum::from)
+    let Ok(casted) = cast_datum(value.as_datum(), to, &ctx) else {
+      return Ok(None);
+    };
+    match (to, casted) {
+      (SqlType::Name, Datum::Text(text)) => Ok(Some(OwnedDatum::Text(LocalHipStr::from(
+        truncate_pg_name(text),
+      )))),
+      (SqlType::Cstring, Datum::Text(text)) => {
+        Ok((!text.as_bytes().contains(&0)).then(|| OwnedDatum::Text(LocalHipStr::from(text))))
+      }
+      (SqlType::Hstore, Datum::Text(text)) => {
+        if let Some(canonical) = invoke_hstore_in(catalog, text)? {
+          Ok(Some(canonical))
+        } else {
+          Ok(Some(OwnedDatum::Text(LocalHipStr::from(text))))
+        }
+      }
+      (_, other) => Ok(Some(OwnedDatum::from(other))),
+    }
   }
 
   /// Whether `oid` names a user-defined enum array type.
@@ -41,14 +203,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     param_buf: &[u8],
     param_span_li: &[Option<(u32, u32)>],
   ) -> PgResult<Vec<OwnedDatum>> {
-    Self::decode_param_inner(
+    if param_span_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(param_span_li.len());
+    Self::decode_param_li_into(
       catalog,
       Some(plan),
       param_oid_li,
       param_fmt_li,
-      param_buf,
-      param_span_li,
-    )
+      ParamWire {
+        buf: param_buf,
+        span_li: param_span_li,
+      },
+      &mut out,
+    )?;
+    Ok(out)
   }
 
   /// Decodes parameters from their declared OIDs when no plan is available.
@@ -59,93 +229,191 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     param_buf: &[u8],
     param_span_li: &[Option<(u32, u32)>],
   ) -> PgResult<Vec<OwnedDatum>> {
-    Self::decode_param_inner(
+    if param_span_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(param_span_li.len());
+    Self::decode_param_li_into(
       catalog,
       None,
       param_oid_li,
       param_fmt_li,
-      param_buf,
-      param_span_li,
-    )
+      ParamWire {
+        buf: param_buf,
+        span_li: param_span_li,
+      },
+      &mut out,
+    )?;
+    Ok(out)
   }
 
-  fn decode_param_inner(
+  /// Decodes wire bind parameters into a reusable caller-owned output buffer.
+  pub(super) fn decode_param_li_into(
     catalog: &EmbedCatalog,
     plan: Option<&PlanIr>,
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
-    param_buf: &[u8],
-    param_span_li: &[Option<(u32, u32)>],
-  ) -> PgResult<Vec<OwnedDatum>> {
+    wire: ParamWire<'_>,
+    out: &mut Vec<OwnedDatum>,
+  ) -> PgResult<()> {
+    out.clear();
+    if wire.span_li.is_empty() {
+      return Ok(());
+    }
+    out.reserve(wire.span_li.len());
     let mut numeric = NumericBudget::default();
-    let mut out = Vec::with_capacity(param_span_li.len());
     let mut decode_buf = DecodeBuf::new();
-    for (index, span) in param_span_li.iter().enumerate() {
+    let plan_param_li = plan.map(PlanIr::param_li);
+    for (index, span) in wire.span_li.iter().enumerate() {
       let Some((start, end)) = *span else {
         out.push(OwnedDatum::Null);
         continue;
       };
-      let raw = &param_buf[start as usize..end as usize];
+      let raw = &wire.buf[start as usize..end as usize];
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
-      let plan_ty = plan
-        .and_then(|p| p.param_li().get(index))
+      let plan_ty = plan_param_li
+        .and_then(|li| li.get(index))
         .map(|info| info.sql_type);
-      let direct_ty = OidMap::from_oid(Oid::new(raw_oid));
-      // A `_record` payload is an array of composite frames, not a packed
-      // `SqlArray`, so it stays on the opaque scalar path.
-      let array_elem = if matches!(direct_ty, Some(SqlType::RecordArray)) {
-        None
+      let direct_ty = (raw_oid != 0)
+        .then(|| OidMap::from_oid(Oid::new(raw_oid)))
+        .flatten();
+      let enum_array_elem = if raw_oid != 0 && direct_ty.is_none() {
+        Self::enum_array_elem(catalog, raw_oid)
       } else {
-        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid))
+        None
       };
-      let raw_ty = if array_elem.is_some() {
+      // Keep known built-in array types (`direct_ty`) intact so binary element
+      // checks remain active instead of collapsing into `AnyArray`.
+      let raw_ty = if enum_array_elem.is_some() {
         SqlType::AnyArray
       } else {
         direct_ty
-          .or_else(|| Self::enum_scalar_ty(catalog, raw_oid))
+          .or_else(|| {
+            (raw_oid != 0)
+              .then(|| Self::enum_scalar_ty(catalog, raw_oid))
+              .flatten()
+          })
           .or(plan_ty)
           .unwrap_or(SqlType::Text)
       };
+      let text_array_elem = enum_array_elem.or_else(|| {
+        is_unpacked_array_ty(raw_ty)
+          .then(|| raw_ty.array_element())
+          .flatten()
+      });
       let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
-      let decoded = match (fmt, array_elem) {
+      let decoded = match (fmt, text_array_elem) {
         (FormatCode::Binary, _) => {
-          binary_param(&mut decode_buf, &mut numeric, raw_ty, array_elem, raw).map_err(|err| {
-            let code = if matches!(err, ProtoError::LengthLimit { .. }) {
-              err.sqlstate()
-            } else {
-              SQLSTATE_INVALID_PARAMETER_VALUE
-            };
-            pg_error(code, err.to_string())
-          })?
+          decode_binary_param(&mut decode_buf, &mut numeric, raw_ty, enum_array_elem, raw)
+            .map_err(binary_param_err)?
         }
-        (FormatCode::Text, Some(elem_ty)) => decode_pg_array_text(elem_ty, raw)
-          .map(OwnedDatum::Array)
-          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
-        (FormatCode::Text, None) => OwnedDatum::from(
+        (FormatCode::Text, Some(elem_ty)) => DecodedParam::Owned(OwnedDatum::Array(
+          decode_pg_array_text(elem_ty, raw)
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?,
+        )),
+        (FormatCode::Text, None) => DecodedParam::Borrowed(
           decode_buf
             .decode_text(raw_ty, raw)
             .map_err(|err| text_param_error(raw_ty, raw, err))?,
         ),
       };
+      let decoded = normalize_decoded_param(catalog, raw_ty, decoded)?;
       // A client-declared parameter type may differ from the type the binder
       // inferred for the same slot (psycopg declares `%s::int4` as `int2` when
-      // the value is small). Apply the plan cast so the executor never sees a
-      // datum of the wrong type.
-      let decoded = match plan_ty {
-        Some(to) if to != raw_ty && !matches!(to, SqlType::AnyArray | SqlType::Unknown) => {
-          Self::cast_param_datum(&decoded, to).ok_or_else(|| {
-            PgDiag::new(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              format!("cannot cast parameter {} to {}", index + 1, to.name()),
-            )
-          })?
+      // the value is small). Cast borrowed scalars before owning them so
+      // mismatched `Text`/`Varchar` or scalar inputs avoid an extra heap copy.
+      let value = match plan_ty {
+        Some(to) if needs_param_cast(&decoded, raw_ty, to) => {
+          cast_decoded_param(catalog, &decoded, to, index)?
         }
-        _ => decoded,
+        _ => decoded.into_owned(),
       };
-      out.push(decoded);
+      out.push(value);
     }
-    Ok(out)
+    Ok(())
   }
+}
+
+/// Applies per-type PostgreSQL parameter normalization/validation on decode.
+fn normalize_decoded_param<'a>(
+  catalog: &EmbedCatalog,
+  raw_ty: SqlType,
+  decoded: DecodedParam<'a>,
+) -> PgResult<DecodedParam<'a>> {
+  match (raw_ty, decoded) {
+    (SqlType::Name, DecodedParam::Borrowed(Datum::Text(text))) => {
+      Ok(DecodedParam::Borrowed(Datum::Text(truncate_pg_name(text))))
+    }
+    (SqlType::Cstring, DecodedParam::Borrowed(Datum::Text(text))) => {
+      ensure_cstring_no_nul(text)?;
+      Ok(DecodedParam::Borrowed(Datum::Text(text)))
+    }
+    (SqlType::Hstore, DecodedParam::Borrowed(Datum::Text(text))) => {
+      if let Some(canonical) = invoke_hstore_in(catalog, text)? {
+        Ok(DecodedParam::Owned(canonical))
+      } else {
+        Ok(DecodedParam::Borrowed(Datum::Text(text)))
+      }
+    }
+    (_, other) => Ok(other),
+  }
+}
+
+#[inline]
+fn needs_param_cast(decoded: &DecodedParam<'_>, raw_ty: SqlType, to: SqlType) -> bool {
+  if to == raw_ty || matches!(to, SqlType::AnyArray | SqlType::Unknown) {
+    return false;
+  }
+  match decoded {
+    DecodedParam::Borrowed(Datum::Text(_)) if is_plain_text_ty(raw_ty) && is_plain_text_ty(to) => {
+      false
+    }
+    DecodedParam::Owned(OwnedDatum::Array(arr)) if arr.as_ref().elem_type().array_of() == to => {
+      false
+    }
+    _ => true,
+  }
+}
+
+fn cast_decoded_param(
+  catalog: &EmbedCatalog,
+  decoded: &DecodedParam<'_>,
+  to: SqlType,
+  index: usize,
+) -> PgResult<OwnedDatum> {
+  let ctx = EvalCtx::new(&[], &[]);
+  let casted = cast_datum(decoded.as_datum(), to, &ctx).map_err(|_| {
+    PgDiag::new(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("cannot cast parameter {} to {}", index + 1, to.name()),
+    )
+  })?;
+  match (to, casted) {
+    (SqlType::Name, Datum::Text(text)) => {
+      Ok(OwnedDatum::Text(LocalHipStr::from(truncate_pg_name(text))))
+    }
+    (SqlType::Cstring, Datum::Text(text)) => {
+      ensure_cstring_no_nul(text)?;
+      Ok(OwnedDatum::Text(LocalHipStr::from(text)))
+    }
+    (SqlType::Hstore, Datum::Text(text)) => {
+      if let Some(canonical) = invoke_hstore_in(catalog, text)? {
+        Ok(canonical)
+      } else {
+        Ok(OwnedDatum::Text(LocalHipStr::from(text)))
+      }
+    }
+    (_, other) => Ok(OwnedDatum::from(other)),
+  }
+}
+
+fn binary_param_err(err: ProtoError) -> Box<PgDiag> {
+  let code = if matches!(err, ProtoError::LengthLimit { .. }) {
+    err.sqlstate()
+  } else {
+    SQLSTATE_INVALID_PARAMETER_VALUE
+  };
+  pg_error(code, err.to_string())
 }
 
 /// Maps one text-format parameter decode failure to a database diagnostic.
@@ -182,30 +450,42 @@ const fn param_type_name(ty: SqlType) -> &'static str {
   }
 }
 
-fn binary_param(
-  buf: &mut DecodeBuf,
+fn decode_binary_param<'a>(
+  buf: &'a mut DecodeBuf,
   numeric: &mut NumericBudget,
   ty: SqlType,
-  array_elem: Option<SqlType>,
-  raw: &[u8],
-) -> Result<OwnedDatum, ProtoError> {
+  enum_array_elem: Option<SqlType>,
+  raw: &'a [u8],
+) -> Result<DecodedParam<'a>, ProtoError> {
   if ty == SqlType::Numeric {
-    return numeric.decode_scalar(raw).map(OwnedDatum::Numeric);
+    return numeric
+      .decode_scalar(raw)
+      .map(OwnedDatum::Numeric)
+      .map(DecodedParam::Owned);
   }
-  if ty == SqlType::AnyArray || (ty != SqlType::RecordArray && ty.is_array()) {
-    let arr = numeric.decode_array(raw, |oid| OidMap::from_oid(Oid::new(oid)).or(array_elem))?;
+  if is_unpacked_array_ty(ty) {
+    // Only fall back to `enum_array_elem` for catalog-resolved enum arrays;
+    // built-in arrays must resolve their wire header element OID via `OidMap`.
+    let arr = numeric.decode_array(raw, |oid| {
+      OidMap::from_oid(Oid::new(oid)).or(enum_array_elem)
+    })?;
     if let Some(expected) = ty.array_element()
       && arr.as_ref().elem_type() != expected
     {
       return Err(ProtoError::BadValue("array element type"));
     }
-    return Ok(OwnedDatum::Array(arr));
+    return Ok(DecodedParam::Owned(OwnedDatum::Array(arr)));
   }
-  buf.decode_binary(ty, raw).map(OwnedDatum::from)
+  buf.decode_binary(ty, raw).map(DecodedParam::Borrowed)
 }
 
 pub(super) fn merge_param_oid_li(client_oid_li: &[u32], inferred: &Rc<Vec<u32>>) -> Rc<Vec<u32>> {
-  if client_oid_li.iter().all(|oid| *oid == 0) && client_oid_li.len() <= inferred.len() {
+  if client_oid_li.len() <= inferred.len()
+    && client_oid_li
+      .iter()
+      .zip(inferred.iter())
+      .all(|(&client, &inf)| client == 0 || client == inf)
+  {
     return Rc::clone(inferred);
   }
   let merged_len = client_oid_li.len().max(inferred.len());
@@ -226,12 +506,24 @@ pub(super) fn merge_param_oid_li(client_oid_li: &[u32], inferred: &Rc<Vec<u32>>)
 }
 
 pub(super) fn datum_from_text(ty: SqlType, raw: &[u8]) -> OwnedDatum {
-  let mut buf = DecodeBuf::new();
-  if let Ok(datum) = buf.decode_text(ty, raw) {
-    return OwnedDatum::from(datum);
+  if !is_plain_text_ty(ty)
+    && !matches!(
+      ty,
+      SqlType::Unknown | SqlType::Record | SqlType::RecordArray
+    )
+  {
+    let mut buf = DecodeBuf::new();
+    if let Ok(datum) = buf.decode_text(ty, raw) {
+      return match (ty, datum) {
+        (SqlType::Name, Datum::Text(text)) => {
+          OwnedDatum::Text(LocalHipStr::from(truncate_pg_name(text)))
+        }
+        (_, other) => OwnedDatum::from(other),
+      };
+    }
   }
   from_utf8(raw).map_or_else(
-    |_| OwnedDatum::Bytea(raw.to_vec().into()),
+    |_| OwnedDatum::Bytea(LocalHipByt::from(raw)),
     |text| OwnedDatum::Text(LocalHipStr::from(text)),
   )
 }

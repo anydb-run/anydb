@@ -2,7 +2,7 @@
 
 use core::future::Future;
 
-use anydb_cluster_route::{RouteRetryErr, RouteTarget};
+use anydb_cluster_route::{RetrySelector, RouteRetryErr, RouteTarget};
 use anydb_spi_type::{Epoch, ShardId};
 use hio_rpc::{CallBudget, CallOpts, RpcConn};
 use hio_trait::UdpDriver;
@@ -75,43 +75,160 @@ impl_shard_fence_req!(
   KvTxnUnlockReq,
 );
 
+trait RefReadReq: Encode + ShardFenceReq {
+  type Resp: for<'a> Decode<'a>;
+  const METHOD_ID: u32;
+  fn call_local_ref<S: KvLocalStore>(
+    &self,
+    store: &S,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>>;
+}
+
+impl RefReadReq for KvTxnGetReq {
+  type Resp = KvTxnGetResp;
+  const METHOD_ID: u32 = M_TXN_GET;
+  fn call_local_ref<S: KvLocalStore>(
+    &self,
+    store: &S,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
+    store.txn_get_ref(shard, epoch, self)
+  }
+}
+
+impl RefReadReq for KvTxnBatchGetReq {
+  type Resp = KvTxnBatchGetResp;
+  const METHOD_ID: u32 = M_TXN_BATCH_GET;
+  fn call_local_ref<S: KvLocalStore>(
+    &self,
+    store: &S,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
+    store.txn_batch_get_ref(shard, epoch, self)
+  }
+}
+
+impl RefReadReq for KvTxnScanReq {
+  type Resp = KvTxnScanResp;
+  const METHOD_ID: u32 = M_TXN_SCAN;
+  fn call_local_ref<S: KvLocalStore>(
+    &self,
+    store: &S,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
+    store.txn_scan_ref(shard, epoch, self)
+  }
+}
+
 impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<D, S, C> {
-  async fn dispatch_target<Req, Resp, L, Fut>(
+  async fn dispatch_remote<Req, Resp>(
     &self,
     target: RouteTarget,
     budget: CallBudget,
-    op: TxnOp<Req>,
-    local: L,
+    meta: (u32, TxnCall),
+    req: &Req,
   ) -> Result<Resp, ClientErr>
   where
     Req: Encode,
     Resp: for<'a> Decode<'a>,
-    L: FnOnce(ShardId, Option<Epoch>, Req) -> Fut,
-    Fut: Future<Output = Result<Resp, KvRpcErr>>,
   {
-    check_budget(budget)?;
-    if target.is_local {
-      self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
-      return local(target.shard, target.shard_epoch, op.base)
-        .await
-        .map_err(RouteRetryErr::App);
-    }
+    let (method_id, call) = meta;
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
     let mut opts = CallOpts::default().with_budget(budget);
-    if let TxnCall::Idempotent(key) = op.call {
+    if let TxnCall::Idempotent(key) = call {
       opts = opts.with_idem_key(key);
     }
     self
       .call_peer_with_mode(
         target.owner,
-        (SVC_KV, op.method_id, matches!(op.call, TxnCall::Read)),
-        &op.base,
+        (SVC_KV, method_id, matches!(call, TxnCall::Read)),
+        req,
         opts,
       )
       .await
   }
 
-  /// Clones and stamps `op.base` with the current target shard, then dispatches with retry.
+  // Moves `slot` directly without cloning for remote hops and no-retry local calls.
+  async fn dispatch_slot<Req, Resp, L, Fut>(
+    &self,
+    mut slot: Option<Req>,
+    target: RouteTarget,
+    budget: CallBudget,
+    meta: (u32, TxnCall),
+    local: L,
+  ) -> (Option<Req>, Result<Resp, ClientErr>)
+  where
+    Req: Encode + Clone + ShardFenceReq,
+    Resp: for<'a> Decode<'a>,
+    L: FnOnce(ShardId, Option<Epoch>, Req) -> Fut,
+    Fut: Future<Output = Result<Resp, KvRpcErr>>,
+  {
+    if let Err(err) = check_budget(budget) {
+      return (slot, Err(err));
+    }
+    let Some(mut req) = slot.take() else {
+      return (
+        None,
+        Err(RouteRetryErr::App(KvRpcErr::Internal(
+          "request payload missing".into(),
+        ))),
+      );
+    };
+    req.set_shard_fence(target.shard, target.shard_epoch);
+    if target.is_local {
+      self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+      // Retain a backup only when retries are enabled because `KvLocalStore` consumes `Req`.
+      let backup = (self.max_retry > 0).then(|| req.clone());
+      let res = local(target.shard, target.shard_epoch, req)
+        .await
+        .map_err(RouteRetryErr::App);
+      return (backup, res);
+    }
+    let res = self.dispatch_remote(target, budget, meta, &req).await;
+    (Some(req), res)
+  }
+
+  // Borrows `&Req` on both local hits and remote hops without cloning or `RefCell`.
+  async fn dispatch_slot_ref<Req: RefReadReq>(
+    &self,
+    mut req: Req,
+    target: RouteTarget,
+    budget: CallBudget,
+  ) -> (Req, Result<Req::Resp, ClientErr>) {
+    if let Err(err) = check_budget(budget) {
+      return (req, Err(err));
+    }
+    req.set_shard_fence(target.shard, target.shard_epoch);
+    let res = if target.is_local {
+      self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+      req
+        .call_local_ref(&self.local_store, target.shard, target.shard_epoch)
+        .await
+        .map_err(RouteRetryErr::App)
+    } else {
+      self
+        .dispatch_remote(target, budget, (Req::METHOD_ID, TxnCall::Read), &req)
+        .await
+    };
+    (req, res)
+  }
+
+  async fn dispatch_slot_ref_with_target<Req: RefReadReq>(
+    &self,
+    req: Req,
+    target: RouteTarget,
+    budget: CallBudget,
+  ) -> (Req, Result<(RouteTarget, Req::Resp), ClientErr>) {
+    let (req, res) = self.dispatch_slot_ref(req, target, budget).await;
+    (req, res.map(|resp| (target, resp)))
+  }
+
+  /// Stamps `op.base` with the current target shard and dispatches with retry.
   async fn dispatch_routed<Req, Resp, L, Fut>(
     &self,
     route_key: &[u8],
@@ -132,25 +249,18 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
       call,
     } = op;
     let res = self
-      .exec_routed_with_retry(route_key, now_ms, budget, |target| {
-        let mut r = base.clone();
-        r.set_shard_fence(target.shard, target.shard_epoch);
-        self.dispatch_target(
-          target,
-          budget,
-          TxnOp {
-            method_id,
-            base: r,
-            call,
-          },
-          &local,
-        )
-      })
+      .exec_with_state(
+        RetrySelector::Key(route_key),
+        now_ms,
+        budget,
+        Some(base),
+        |target, slot| self.dispatch_slot(slot, target, budget, (method_id, call), &local),
+      )
       .await;
     res.map_err(client_err_to_kv)
   }
 
-  /// Clones and stamps `op.base` with the explicit target shard, then dispatches with retry.
+  /// Stamps `op.base` with the explicit target shard and dispatches with retry.
   async fn dispatch_shard<Req, Resp, L, Fut>(
     &self,
     target: RouteTarget,
@@ -170,20 +280,13 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
       base,
       call,
     } = op;
+    let sel = RetrySelector::Shard {
+      initial: Some(target),
+      shard: target.shard,
+    };
     let res = self
-      .exec_shard_with_retry(target, budget, now_ms, |t| {
-        let mut r = base.clone();
-        r.set_shard_fence(t.shard, t.shard_epoch);
-        self.dispatch_target(
-          t,
-          budget,
-          TxnOp {
-            method_id,
-            base: r,
-            call,
-          },
-          &local,
-        )
+      .exec_with_state(sel, now_ms, budget, Some(base), |t, slot| {
+        self.dispatch_slot(slot, t, budget, (method_id, call), &local)
       })
       .await;
     res.map_err(client_err_to_kv)
@@ -425,19 +528,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
       read_ms,
       read_log,
     };
-    self
-      .dispatch_routed(
-        key,
-        now_ms,
-        budget,
-        TxnOp {
-          method_id: M_TXN_GET,
-          base,
-          call: TxnCall::Read,
-        },
-        |shard, epoch, r| self.local_store.txn_get(shard, epoch, r),
-      )
-      .await
+    let res = self
+      .exec_with_state(RetrySelector::Key(key), now_ms, budget, base, |t, r| {
+        self.dispatch_slot_ref(r, t, budget)
+      })
+      .await;
+    res.map_err(client_err_to_kv)
   }
 
   /// Snapshot MVCC batch point read targeting an explicit shard with `StaleEpoch` retry under `budget`.
@@ -449,19 +545,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
     now_ms: u64,
   ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
     req.wire_ver = KV_WIRE_VERSION;
-    self
-      .dispatch_shard(
-        target,
-        budget,
-        now_ms,
-        TxnOp {
-          method_id: M_TXN_BATCH_GET,
-          base: req,
-          call: TxnCall::Read,
-        },
-        |shard, epoch, r| self.local_store.txn_batch_get(shard, epoch, r),
-      )
-      .await
+    let sel = RetrySelector::Shard {
+      initial: Some(target),
+      shard: target.shard,
+    };
+    let res = self
+      .exec_with_state(sel, now_ms, budget, req, |t, r| {
+        self.dispatch_slot_ref(r, t, budget)
+      })
+      .await;
+    res.map_err(client_err_to_kv)
   }
 
   /// Snapshot MVCC `M_TXN_BATCH_GET_LEASED` bound directly to the registered reader lease's epoch.
@@ -483,7 +576,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
         budget,
         self
           .local_store
-          .txn_batch_get_leased(shard, Some(epoch), req),
+          .txn_batch_get_leased_ref(shard, Some(epoch), &req),
       )
       .await
       .map_err(RouteRetryErr::App)
@@ -527,25 +620,13 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
     now_ms: u64,
   ) -> Result<(RouteTarget, KvTxnScanResp), KvRpcErr> {
     req.wire_ver = KV_WIRE_VERSION;
+    let sel = RetrySelector::Shard {
+      initial: Some(target),
+      shard: target.shard,
+    };
     let res = self
-      .exec_shard_with_retry(target, budget, now_ms, |t| {
-        let mut r = req.clone();
-        r.set_shard_fence(t.shard, t.shard_epoch);
-        async move {
-          let resp = self
-            .dispatch_target(
-              t,
-              budget,
-              TxnOp {
-                method_id: M_TXN_SCAN,
-                base: r,
-                call: TxnCall::Read,
-              },
-              |shard, epoch, r| self.local_store.txn_scan(shard, epoch, r),
-            )
-            .await?;
-          Ok((t, resp))
-        }
+      .exec_with_state(sel, now_ms, budget, req, |t, r| {
+        self.dispatch_slot_ref_with_target(r, t, budget)
       })
       .await;
     res.map_err(client_err_to_kv)

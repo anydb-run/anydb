@@ -157,6 +157,7 @@ fn hi1_06_admin_preauth_max_body_rejects_oversized_with_413_before_auth() -> Tes
               committed_slot: Some(1),
               term: 1,
               member_epoch: 0,
+              local_addr_li: vec![String::from("127.0.0.1:19000")],
             }))
             .await;
         }
@@ -253,6 +254,7 @@ async fn run_dual_token_scenario() -> TestResult {
             committed_slot: Some(1),
             term: 1,
             member_epoch: 0,
+            local_addr_li: vec![String::from("127.0.0.1:19000")],
           }))
           .await;
       }

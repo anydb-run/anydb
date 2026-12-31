@@ -2,7 +2,8 @@
 
 use anydb_kv_compact_spi::JobTierSpec;
 use anydb_kv_format::{
-  CodecKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, FilterPolicy, FormatErr, SstStreamBuilder,
+  CodecKind, DEFAULT_BLOCK_SIZE, EntryKind, FilterKeyDomain, FilterPolicy, FormatErr,
+  SstStreamBuilder,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 
@@ -58,8 +59,77 @@ pub struct TierSstReport {
   pub block_cnt: usize,
   /// Number of live entries written.
   pub entry_cnt: usize,
+  /// Total tombstones written (physical `EntryKind::Delete` plus MVCC `0x00`/`0x02`).
+  pub tombstone_cnt: u64,
+  /// Logical MVCC `0x00`/`0x02` tombstones written (`UserKeyPrefix` domain only).
+  pub mvcc_tombstone_cnt: u64,
   /// Retained `Scratch` capacity inside the filter builder (bytes).
   pub scratch_bytes: usize,
+}
+
+const MVCC_TRAILER_LEN: usize = 13;
+const MVCC_KIND_DATA: u8 = 0x01;
+const MVCC_VAL_DELETE: u8 = 0x00;
+const MVCC_VAL_DELETE_SOURCED: u8 = 0x02;
+
+pub(crate) type MvccKeyParts<'a> = (&'a [u8], u64, u32);
+
+pub(crate) fn parse_mvcc_key_parts(key: &[u8]) -> Option<MvccKeyParts<'_>> {
+  let user_len = key.len().checked_sub(MVCC_TRAILER_LEN)?;
+  let (user_prefix, trailer) = key.split_at(user_len);
+  if trailer[12] != MVCC_KIND_DATA {
+    return None;
+  }
+  let ms_arr = <[u8; 8]>::try_from(trailer.get(..8)?).ok()?;
+  let log_arr = <[u8; 4]>::try_from(trailer.get(8..12)?).ok()?;
+  Some((
+    user_prefix,
+    !u64::from_be_bytes(ms_arr),
+    !u32::from_be_bytes(log_arr),
+  ))
+}
+
+pub(crate) fn is_mvcc_delete_val(val: &[u8]) -> Option<bool> {
+  match val.split_last()? {
+    (&MVCC_VAL_DELETE, []) => Some(true),
+    (&MVCC_VAL_DELETE_SOURCED, [_]) => Some(true),
+    (&1, _) => Some(false),
+    (&3, [_, ..]) => Some(false),
+    _ => None,
+  }
+}
+
+#[inline]
+pub(crate) fn is_mvcc_logical_tombstone(
+  domain: FilterKeyDomain,
+  key: &[u8],
+  kind: EntryKind,
+  val: &[u8],
+) -> bool {
+  if domain != FilterKeyDomain::UserKeyPrefix || kind != EntryKind::Put {
+    return false;
+  }
+  parse_mvcc_key_parts(key).is_some() && is_mvcc_delete_val(val) == Some(true)
+}
+
+#[inline]
+pub(crate) fn record_output_entry(
+  report: &mut TierSstReport,
+  domain: FilterKeyDomain,
+  key: &[u8],
+  kind: EntryKind,
+  val: &[u8],
+) {
+  report.entry_cnt += 1;
+  report.raw_kv_bytes = report
+    .raw_kv_bytes
+    .saturating_add((key.len() + val.len()) as u64);
+  if kind == EntryKind::Delete {
+    report.tombstone_cnt = report.tombstone_cnt.saturating_add(1);
+  } else if is_mvcc_logical_tombstone(domain, key, kind, val) {
+    report.tombstone_cnt = report.tombstone_cnt.saturating_add(1);
+    report.mvcc_tombstone_cnt = report.mvcc_tombstone_cnt.saturating_add(1);
+  }
 }
 
 fn map_fmt_err(err: FormatErr) -> CompactErr {

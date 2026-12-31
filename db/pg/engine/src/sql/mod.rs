@@ -90,10 +90,11 @@ use anydb_pg_parser::{CopyDirection, Expr, Parsed, Stmt, StmtId, parse};
 use anydb_pg_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
 use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, CopyOutStep, DATE_STYLE, DecodeBuf, ExecOutput,
-  FieldDescription, FormatCode, GucDelta, GucSetting, INTEGER_DATETIMES, NotificationItem,
-  NumericBudget, PgResult, RowBatch, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM,
-  STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription, TIME_ZONE, TimeZoneSpec,
-  TransactionStatus, decode_pg_array_text, encode_datum_text, encode_datum_typed_tz,
+  FLAT_NULL_START, FieldDescription, FlatRowBatch, FormatCode, GucDelta, GucSetting,
+  INTEGER_DATETIMES, NotificationItem, NumericBudget, PgResult, RowBatch, SERVER_ENCODING,
+  SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, SqlSessionSpi, StmtDescription,
+  TIME_ZONE, TimeZoneSpec, TransactionStatus, decode_pg_array_text, encode_datum_text,
+  encode_datum_typed_tz,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
 use anydb_pg_server::notify::{Notification, NotifyBuffer, NotifySender};
@@ -249,139 +250,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Default for Port
       cache: None,
     }
   }
-}
-
-/// Null cell marker inside [`PortalCache::flat_span_li`].
-const FLAT_NULL_START: u32 = u32::MAX;
-
-/// Materialized output of one portal or multi-statement execution.
-#[derive(Debug, Clone, Default)]
-struct PortalCache {
-  col_name_li: Option<Rc<Vec<String>>>,
-  col_ty_li: Option<Rc<Vec<SqlType>>>,
-  col_tymod_li: Option<Rc<Vec<i32>>>,
-  col_fmt_li: Vec<FormatCode>,
-  flat_buf: Vec<u8>,
-  flat_span_li: Vec<(u32, u32)>,
-  flat_row_cnt: usize,
-  flat_col_cnt: usize,
-  tag: String,
-  copy_out: Option<CopyOutPayload>,
-  copy_in: Option<CopyInPayload>,
-}
-
-impl PortalCache {
-  #[inline]
-  fn row_cnt(&self) -> usize {
-    self.flat_row_cnt
-  }
-
-  fn clear_keep_cap(&mut self) {
-    self.col_name_li = None;
-    self.col_ty_li = None;
-    self.col_tymod_li = None;
-    self.col_fmt_li.clear();
-    shrink_flat_buf(&mut self.flat_buf);
-    shrink_flat_span_li(&mut self.flat_span_li);
-    self.flat_row_cnt = 0;
-    self.flat_col_cnt = 0;
-    self.tag.clear();
-    self.copy_out = None;
-    self.copy_in = None;
-  }
-
-  fn to_output<'a>(&'a self, start: usize, end: usize, suspended: bool) -> ExecOutput<'a> {
-    render_output_slice(self, start, end, suspended, true)
-  }
-
-  fn to_output_no_col_desc<'a>(
-    &'a self,
-    start: usize,
-    end: usize,
-    suspended: bool,
-  ) -> ExecOutput<'a> {
-    render_output_slice(self, start, end, suspended, false)
-  }
-}
-
-/// Shared row-batch renderer used by [`PortalCache`] and [`MultiOut`].
-fn render_output_slice<'a>(
-  out: &'a PortalCache,
-  start: usize,
-  end: usize,
-  suspended: bool,
-  include_col_desc: bool,
-) -> ExecOutput<'a> {
-  if let Some(copy) = &out.copy_out {
-    return ExecOutput::CopyOut(CopyOutStart {
-      binary: copy.binary,
-      col_format_li: Cow::Borrowed(copy.col_format_li.as_slice()),
-    });
-  }
-  if let Some(copy) = &out.copy_in {
-    let col_format_li = vec![
-      if copy.binary {
-        FormatCode::Binary
-      } else {
-        FormatCode::Text
-      };
-      copy.col_cnt
-    ];
-    return ExecOutput::CopyIn {
-      binary: copy.binary,
-      col_format_li: Cow::Owned(col_format_li),
-    };
-  }
-  let total = out.row_cnt();
-  let col_name_li = out.col_name_li.as_deref().map_or(&[][..], Vec::as_slice);
-  let col_ty_li = out.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice);
-  let col_tymod_li = out.col_tymod_li.as_deref().map_or(&[][..], Vec::as_slice);
-  if col_name_li.is_empty() && total == 0 {
-    return ExecOutput::Command {
-      cmd_tag: Cow::Borrowed(out.tag.as_str()),
-    };
-  }
-  let col_li = if include_col_desc {
-    col_name_li
-      .iter()
-      .zip(col_ty_li)
-      .enumerate()
-      .map(|(i, (name, ty))| {
-        let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
-        FieldDescription::new(name, *ty, fmt)
-          .with_type_mod(col_tymod_li.get(i).copied().unwrap_or(-1))
-      })
-      .collect()
-  } else {
-    Vec::new()
-  };
-  let start = start.min(total);
-  let end = end.min(total);
-  let col_cnt = out.flat_col_cnt;
-  let buf = out.flat_buf.as_slice();
-  let row_li = (start..end)
-    .map(|row_idx| {
-      let base = row_idx * col_cnt;
-      let field_li: Vec<Option<&[u8]>> = out.flat_span_li[base..base + col_cnt]
-        .iter()
-        .map(|&(pos, len)| {
-          if pos == FLAT_NULL_START {
-            None
-          } else {
-            let start = pos as usize;
-            Some(&buf[start..start + len as usize])
-          }
-        })
-        .collect();
-      Cow::Owned(field_li)
-    })
-    .collect();
-  ExecOutput::RowSet(RowBatch {
-    col_li,
-    row_li,
-    cmd_tag: Cow::Borrowed(out.tag.as_str()),
-    suspended,
-  })
 }
 
 struct PlanRunReq<'a> {
@@ -713,6 +581,7 @@ pub(crate) use lock_table::flush_engine_table_locks;
 mod maintenance;
 mod notify;
 mod output;
+use output::PortalCache;
 pub use output::{OUTPUT_HIGH_WATER_BYTES, shrink_flat_buf, shrink_flat_span_li};
 mod param;
 mod plan_cache;

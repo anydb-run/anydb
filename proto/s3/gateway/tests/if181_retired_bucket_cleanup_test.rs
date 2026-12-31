@@ -89,13 +89,13 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/retire-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/retire-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/keep-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/keep-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -103,8 +103,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   let ver_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/retire-bkt?versioning",
       creds,
@@ -119,8 +118,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   // Seed >256 inline objects to span multiple 256-row cleanup batches.
   for idx in 0..260_usize {
     let r = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/retire-bkt/small-{idx:03}"),
       creds,
@@ -138,8 +136,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   let keep_body = vec![b'K'; LARGE_BLOB_LEN];
 
   let r_v1 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/retire-bkt/large-a",
     creds,
@@ -151,8 +148,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   assert!(r_v1.header("x-amz-version-id").is_some());
 
   let r_v2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/retire-bkt/large-a",
     creds,
@@ -163,8 +159,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   assert_eq!(r_v2.status, 200);
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/retire-bkt/large-b",
       creds,
@@ -177,8 +172,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/retire-bkt/del-target",
       creds,
@@ -191,8 +185,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       "/retire-bkt/del-target",
       creds,
@@ -207,8 +200,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   // Zero-copy CopyObject into keep-bkt shares large-a v2's BlobEntry (ref_cnt = 2).
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/keep-bkt/copied-a",
       creds,
@@ -221,8 +213,7 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/keep-bkt/own.bin",
       creds,
@@ -258,7 +249,8 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
       .is_some()
   );
 
-  let after_retire = send_signed(addr, &host, "GET", "/retire-bkt/large-a", creds, &[], b"").await;
+  let after_retire =
+    send_signed((addr, &host), "GET", "/retire-bkt/large-a", creds, &[], b"").await;
   assert_s3_err(&after_retire, 404, "NoSuchBucket", "retired bucket get");
 
   let store = S3Store::new(kv.clone(), obj.clone()).unwrap();
@@ -283,10 +275,10 @@ async fn if181_non_empty_bucket_cleans_inline_blobs_and_versions_across_bounded_
   let after_blobs = obj.list_page(&ListPageReq::prefix("", 64)).await.unwrap();
   assert_eq!(after_blobs.item_li.len(), 2);
 
-  let got_copied = send_signed(addr, &host, "GET", "/keep-bkt/copied-a", creds, &[], b"").await;
+  let got_copied = send_signed((addr, &host), "GET", "/keep-bkt/copied-a", creds, &[], b"").await;
   assert_eq!(got_copied.status, 200);
   assert_eq!(got_copied.body, v2_body);
-  let got_own = send_signed(addr, &host, "GET", "/keep-bkt/own.bin", creds, &[], b"").await;
+  let got_own = send_signed((addr, &host), "GET", "/keep-bkt/own.bin", creds, &[], b"").await;
   assert_eq!(got_own.status, 200);
   assert_eq!(got_own.body, keep_body);
 
@@ -308,8 +300,7 @@ async fn if181_fail_closed_on_legal_hold_and_unexpired_retention_then_retries_on
   for name in ["lh-bkt", "ret-bkt"] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/{name}"),
         creds,
@@ -326,8 +317,7 @@ async fn if181_fail_closed_on_legal_hold_and_unexpired_retention_then_retries_on
   // Put v1 with Legal Hold ON, then overwrite with an unlocked v2 so lock lives only on non-current version.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lh-bkt/doc.bin",
       creds,
@@ -339,15 +329,21 @@ async fn if181_fail_closed_on_legal_hold_and_unexpired_retention_then_retries_on
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/lh-bkt/doc.bin", creds, &[], &payload)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/lh-bkt/doc.bin",
+      creds,
+      &[],
+      &payload
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lh-bkt/unlocked.bin",
       creds,
@@ -362,8 +358,7 @@ async fn if181_fail_closed_on_legal_hold_and_unexpired_retention_then_retries_on
   // Put COMPLIANCE-locked object in ret-bkt expiring at LOCK_BASE_SEC + 300s.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/ret-bkt/comp.bin",
       creds,
@@ -378,9 +373,16 @@ async fn if181_fail_closed_on_legal_hold_and_unexpired_retention_then_retries_on
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/ret-bkt/plain.txt", creds, &[], b"ok")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/ret-bkt/plain.txt",
+      creds,
+      &[],
+      b"ok"
+    )
+    .await
+    .status,
     200
   );
 
@@ -482,8 +484,7 @@ async fn if181_global_sweep_skips_governance_locked_bucket_and_retries_after_exp
 
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gov-bkt",
       creds,
@@ -495,7 +496,7 @@ async fn if181_global_sweep_skips_governance_locked_bucket_and_retries_after_exp
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/free-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/free-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -504,8 +505,7 @@ async fn if181_global_sweep_skips_governance_locked_bucket_and_retries_after_exp
   let payload = vec![b'G'; LARGE_BLOB_LEN];
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/gov-bkt/item.bin",
       creds,
@@ -521,8 +521,7 @@ async fn if181_global_sweep_skips_governance_locked_bucket_and_retries_after_exp
   );
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/free-bkt/item.bin",
       creds,

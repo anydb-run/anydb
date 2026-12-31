@@ -666,7 +666,7 @@ pub(super) async fn put_obj(
   body: &[u8],
 ) {
   assert_eq!(
-    send_signed(addr, host, "PUT", path, creds, &[], body)
+    send_signed((addr, host), "PUT", path, creds, &[], body)
       .await
       .status,
     200
@@ -681,8 +681,7 @@ pub(super) async fn copy_obj(
   source: &str,
 ) {
   let resp = send_signed(
-    addr,
-    host,
+    (addr, host),
     "PUT",
     dest,
     creds,

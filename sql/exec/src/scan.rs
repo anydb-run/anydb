@@ -22,7 +22,9 @@ use anydb_base::{
   OwnedDatum, OwnedTsQuery, OwnedTsVector, SqlDecimal, TableId, splitmix64,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
+use anydb_index::{
+  Handle, HandleRef, IndexKeyBuf, IndexSpec, compile_expr_slice, encode_key_col_into,
+};
 use anydb_plan::{
   IndexMergePlan, SystemColumn,
   ir::ScanOrder,
@@ -41,7 +43,7 @@ use ordkey::prefix_end;
 use uuid::Uuid;
 
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_row_slice},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, SharedColTy, take_row_slice},
   context::ExecContext,
   error::{Error, Result},
   eval::{SysViewHostSpi, eval_row_async},

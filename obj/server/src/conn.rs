@@ -3,7 +3,12 @@
 mod bulk;
 
 use core::{cmp::Reverse, future::Future, pin::Pin};
-use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Duration};
+use std::{
+  cell::RefCell,
+  net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+  rc::Rc,
+  time::Duration,
+};
 
 use anydb_spi_obj::{ObjErr, ObjResult};
 use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, PlaneMask as SpiPlaneMask};
@@ -101,6 +106,40 @@ pub trait PeerDialer<C: RpcConn> {
   ) -> Pin<Box<dyn Future<Output = ObjResult<C>> + '_>>;
 }
 
+fn ephemeral_bind_for(addr: SocketAddr) -> SocketAddr {
+  match addr {
+    SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+    SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+  }
+}
+
+fn build_bulk_conns<C: RpcConn + 'static>(
+  conns: Vec<(PathMeta, C)>,
+) -> ObjResult<(Vec<PathMeta>, BulkClient<C>)> {
+  if conns.is_empty() {
+    return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
+  }
+  let path_metas: Vec<PathMeta> = conns
+    .iter()
+    .take(MAX_PATHS)
+    .map(|(meta, _)| meta.with_planes(PlaneMask::BULK))
+    .collect();
+  Ok((path_metas, assemble_bulk(conns)?))
+}
+
+fn normalize_bulk_metas(path_metas: Vec<PathMeta>) -> ObjResult<Vec<PathMeta>> {
+  if path_metas.is_empty() {
+    return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
+  }
+  Ok(
+    path_metas
+      .into_iter()
+      .take(MAX_PATHS)
+      .map(|m| m.with_planes(PlaneMask::BULK))
+      .collect(),
+  )
+}
+
 /// Shared optional alternate IP-family plaintext endpoint slot.
 pub type PlainAltEndpoint<D> = Rc<RefCell<Option<Rc<PlainEndpoint<D>>>>>;
 
@@ -120,22 +159,36 @@ impl<D: UdpDriver + 'static> PlainDualDialer<D> {
     }
   }
 
-  fn endpoint_for(&self, addr: SocketAddr) -> Rc<PlainEndpoint<D>> {
-    if self
+  /// Returns the endpoint matching `addr`'s IP family, lazily binding an alternate client
+  /// endpoint when initialized single-family.
+  pub fn endpoint_for(&self, addr: SocketAddr) -> ObjResult<Rc<PlainEndpoint<D>>> {
+    let primary_is_v6 = self
       .endpoint
       .local_addr()
-      .is_ok_and(|local| local.is_ipv6() == addr.is_ipv6())
-    {
-      return Rc::clone(&self.endpoint);
+      .map_err(|e| ObjErr::Backend(format!("obj peer {addr} local_addr failed: {e}").into()))?
+      .is_ipv6();
+    if primary_is_v6 == addr.is_ipv6() {
+      return Ok(Rc::clone(&self.endpoint));
     }
-    if let Some(alt) = self.alt_endpoint.borrow().as_ref()
-      && alt
-        .local_addr()
-        .is_ok_and(|local| local.is_ipv6() == addr.is_ipv6())
     {
-      return Rc::clone(alt);
+      let cached = self.alt_endpoint.borrow();
+      if let Some(alt) = cached.as_ref()
+        && alt
+          .local_addr()
+          .is_ok_and(|l| l.is_ipv6() == addr.is_ipv6())
+      {
+        return Ok(Rc::clone(alt));
+      }
     }
-    Rc::clone(&self.endpoint)
+    let bind_addr = ephemeral_bind_for(addr);
+    let cfg = self.endpoint.cfg().with_accept_enabled(false);
+    let ep =
+      PlainEndpoint::bind(self.endpoint.net_core().clone(), bind_addr, cfg).map_err(|e| {
+        ObjErr::Backend(format!("obj peer {addr} alt bind {bind_addr} failed: {e}").into())
+      })?;
+    let bound = Rc::new(ep);
+    *self.alt_endpoint.borrow_mut() = Some(Rc::clone(&bound));
+    Ok(bound)
   }
 }
 
@@ -146,9 +199,8 @@ impl<D: UdpDriver + 'static> PeerDialer<PlainConn<D>> for PlainDualDialer<D> {
     _net_class: NetClass,
   ) -> Pin<Box<dyn Future<Output = ObjResult<PlainConn<D>>> + '_>> {
     Box::pin(async move {
-      self
-        .endpoint_for(addr)
-        .connect(addr)
+      let ep = self.endpoint_for(addr)?;
+      ep.connect(addr)
         .await
         .map_err(|err| ObjErr::Backend(format!("obj peer {addr} reconnect failed: {err}").into()))
     })
@@ -178,6 +230,48 @@ impl<C: RpcConn> PeerConnState<C> {
     self.retry_after_ns = None;
     self.last_err = None;
   }
+
+  fn finish_establish(
+    &mut self,
+    res: Result<Option<(BulkClient<C>, Option<DriveTable>, bool)>, EstablishErr>,
+    start_ep_gen: u64,
+  ) -> Option<ObjResult<(u64, BulkClient<C>)>> {
+    self.connecting = false;
+    if self.endpoint_gen != start_ep_gen {
+      self.clear_retry();
+      return None;
+    }
+    match res {
+      Ok(None) => {
+        self.clear_retry();
+        None
+      }
+      Ok(Some((client, drives, reused))) => {
+        if !reused {
+          self.drives = drives;
+          self.gen_id = self.gen_id.wrapping_add(1).max(1);
+        }
+        self.client = Some(client.clone());
+        self.paths_dirty = false;
+        self.clear_retry();
+        Some(Ok((self.gen_id, client)))
+      }
+      Err(establish_err) => {
+        let err = establish_err.err;
+        self.paths_dirty &= self.client.is_some();
+        if establish_err.handshake_failed {
+          self.fail_streak = self.fail_streak.saturating_add(1);
+          if let Ok(now_ns) = try_now_ns() {
+            let delay_ns = u64::try_from(reconnect_backoff_delay(self.fail_streak).as_nanos())
+              .unwrap_or(u64::MAX);
+            self.retry_after_ns = Some(now_ns.saturating_add(delay_ns));
+          }
+        }
+        self.last_err = Some(err.to_string().into());
+        Some(Err(err))
+      }
+    }
+  }
 }
 
 /// Shared single-flight reconnectable multi-path RPC connection to one remote object peer.
@@ -188,27 +282,22 @@ pub struct ObjPeerConn<D: UdpDriver, C: RpcConn = PlainConn<D>> {
   connect_notify: Notify,
 }
 
-struct ConnectFlightGuard<'a, D: UdpDriver, C: RpcConn> {
-  conn: &'a ObjPeerConn<D, C>,
-  active: bool,
-}
+struct ConnectFlightGuard<'a, D: UdpDriver, C: RpcConn>(&'a ObjPeerConn<D, C>, bool);
 
 impl<D: UdpDriver, C: RpcConn> Drop for ConnectFlightGuard<'_, D, C> {
   fn drop(&mut self) {
-    if !self.active {
-      return;
-    }
-    {
-      let mut st = self.conn.inner.borrow_mut();
+    if self.1 {
+      let mut st = self.0.inner.borrow_mut();
       st.connecting = false;
       st.clear_retry();
+      drop(st);
+      self.0.connect_notify.notify_waiter_li();
     }
-    self.conn.connect_notify.notify_waiter_li();
   }
 }
 
 impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
-  fn assemble(
+  fn from_plain(
     endpoint: Rc<PlainEndpoint<D>>,
     alt_endpoint: Option<Rc<PlainEndpoint<D>>>,
     path_metas: Vec<PathMeta>,
@@ -218,7 +307,7 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
     let plain_alt = Rc::new(RefCell::new(alt_endpoint));
     let dialer: Rc<dyn PeerDialer<PlainConn<D>>> =
       Rc::new(PlainDualDialer::new(endpoint, Rc::clone(&plain_alt)));
-    Self::assemble_with_dialer(dialer, Some(plain_alt), path_metas, client, gen_id)
+    Self::from_parts(dialer, Some(plain_alt), path_metas, client, gen_id)
   }
 
   /// Attaches an opposite-IP-family client endpoint for dual-stack IPv4/IPv6 dialing.
@@ -240,13 +329,13 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
   pub fn new(endpoint: Rc<PlainEndpoint<D>>, addr: SocketAddr, client: RpcClient<D>) -> Self {
     let conn = client.as_conn_client().conn().clone();
     let bulk = BulkClient::from_single(addr, conn);
-    Self::assemble(endpoint, None, vec![bulk_meta(addr)], Some(bulk), 1)
+    Self::from_plain(endpoint, None, vec![bulk_meta(addr)], Some(bulk), 1)
   }
 
   /// Creates an initially disconnected handle that connects lazily on first use.
   #[must_use]
   pub fn disconnected(endpoint: Rc<PlainEndpoint<D>>, addr: SocketAddr) -> Self {
-    Self::assemble(endpoint, None, vec![bulk_meta(addr)], None, 0)
+    Self::from_plain(endpoint, None, vec![bulk_meta(addr)], None, 0)
   }
 
   /// Maps validated cluster endpoints to `BULK` path metadata, capping at [`MAX_PATHS`].
@@ -270,13 +359,7 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
         "endpoint set exposes no BULK plane paths".into(),
       ));
     }
-    metas.sort_unstable_by_key(|meta| {
-      (
-        meta.net_class == NetClass::Public,
-        Reverse(meta.weight),
-        meta.addr,
-      )
-    });
+    metas.sort_unstable_by_key(|m| (m.net_class == NetClass::Public, Reverse(m.weight), m.addr));
     metas.truncate(MAX_PATHS);
     Ok(metas)
   }
@@ -296,7 +379,13 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
     endpoints: &NodeEndpointSet,
   ) -> ObjResult<Self> {
     let path_metas = Self::path_metas_from_endpoint_set(endpoints)?;
-    Ok(Self::assemble(endpoint, alt_endpoint, path_metas, None, 0))
+    Ok(Self::from_plain(
+      endpoint,
+      alt_endpoint,
+      path_metas,
+      None,
+      0,
+    ))
   }
 
   /// Creates a connected handle from pre-established `BULK` path connections.
@@ -304,21 +393,13 @@ impl<D: UdpDriver + 'static> ObjPeerConn<D, PlainConn<D>> {
     endpoint: Rc<PlainEndpoint<D>>,
     conns: Vec<(PathMeta, PlainConn<D>)>,
   ) -> ObjResult<Self> {
-    if conns.is_empty() {
-      return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
-    }
-    let path_metas = conns
-      .iter()
-      .take(MAX_PATHS)
-      .map(|(meta, _)| meta.with_planes(PlaneMask::BULK))
-      .collect::<Vec<_>>();
-    let bulk = assemble_bulk(conns)?;
-    Ok(Self::assemble(endpoint, None, path_metas, Some(bulk), 1))
+    let (path_metas, bulk) = build_bulk_conns(conns)?;
+    Ok(Self::from_plain(endpoint, None, path_metas, Some(bulk), 1))
   }
 }
 
 impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
-  fn assemble_with_dialer(
+  fn from_parts(
     dialer: Rc<dyn PeerDialer<C>>,
     plain_alt: Option<PlainAltEndpoint<D>>,
     path_metas: Vec<PathMeta>,
@@ -353,15 +434,8 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
     dialer: Rc<dyn PeerDialer<C>>,
     path_metas: Vec<PathMeta>,
   ) -> ObjResult<Self> {
-    if path_metas.is_empty() {
-      return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
-    }
-    let metas: Vec<PathMeta> = path_metas
-      .into_iter()
-      .take(MAX_PATHS)
-      .map(|m| m.with_planes(PlaneMask::BULK))
-      .collect();
-    Ok(Self::assemble_with_dialer(dialer, None, metas, None, 0))
+    let metas = normalize_bulk_metas(path_metas)?;
+    Ok(Self::from_parts(dialer, None, metas, None, 0))
   }
 
   /// Creates a connected handle from pre-established `BULK` path connections and `dialer`.
@@ -369,22 +443,8 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
     dialer: Rc<dyn PeerDialer<C>>,
     conns: Vec<(PathMeta, C)>,
   ) -> ObjResult<Self> {
-    if conns.is_empty() {
-      return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
-    }
-    let path_metas: Vec<PathMeta> = conns
-      .iter()
-      .take(MAX_PATHS)
-      .map(|(meta, _)| meta.with_planes(PlaneMask::BULK))
-      .collect();
-    let bulk = assemble_bulk(conns)?;
-    Ok(Self::assemble_with_dialer(
-      dialer,
-      None,
-      path_metas,
-      Some(bulk),
-      1,
-    ))
+    let (path_metas, bulk) = build_bulk_conns(conns)?;
+    Ok(Self::from_parts(dialer, None, path_metas, Some(bulk), 1))
   }
 
   /// Replaces the desired `BULK` path set, hot-updating healthy overlapping slots in place.
@@ -395,14 +455,7 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
 
   /// Replaces the desired `BULK` path metadata, keeping healthy overlapping connections in place.
   pub fn set_path_metas(&self, path_metas: Vec<PathMeta>) -> ObjResult<()> {
-    if path_metas.is_empty() {
-      return Err(ObjErr::InvalidArg("bulk path list cannot be empty".into()));
-    }
-    let path_metas: Vec<PathMeta> = path_metas
-      .into_iter()
-      .take(MAX_PATHS)
-      .map(|m| m.with_planes(PlaneMask::BULK))
-      .collect();
+    let path_metas = normalize_bulk_metas(path_metas)?;
     let mut st = self.inner.borrow_mut();
     if st.path_metas == path_metas {
       return Ok(());
@@ -433,21 +486,15 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
   /// Number of registered `BULK` path slots in the active multi-path client (`0` if disconnected).
   #[must_use]
   pub fn bulk_path_count(&self) -> usize {
-    self
-      .inner
-      .borrow()
-      .client
-      .as_ref()
-      .map_or(0, BulkClient::path_count)
+    let st = self.inner.borrow();
+    st.client.as_ref().map_or(0, BulkClient::path_count)
   }
 
   /// Live views of the active `BULK` path slots (`empty` if disconnected).
   #[must_use]
   pub fn bulk_slot_views(&self) -> Vec<PathSlotView> {
-    self
-      .inner
-      .borrow()
-      .client
+    let st = self.inner.borrow();
+    st.client
       .as_ref()
       .map_or_else(Vec::new, BulkClient::slot_views)
   }
@@ -541,7 +588,7 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
     for meta in path_metas.into_iter().take(MAX_PATHS) {
       if paths
         .iter()
-        .any(|(seen, _): &(PathMeta, C)| seen.addr == meta.addr)
+        .any(|(s, _): &(PathMeta, C)| s.addr == meta.addr)
       {
         continue;
       }
@@ -632,54 +679,10 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
       };
 
       let Some(observed_seq) = wait_seq else {
-        let mut guard = ConnectFlightGuard {
-          conn: self,
-          active: true,
-        };
+        let mut guard = ConnectFlightGuard(self, true);
         let res = self.establish(current, need_describe, start_ep_gen).await;
-        let out = {
-          let mut st = self.inner.borrow_mut();
-          st.connecting = false;
-          if st.endpoint_gen != start_ep_gen {
-            st.clear_retry();
-            None
-          } else {
-            match res {
-              Ok(None) => {
-                st.clear_retry();
-                None
-              }
-              Ok(Some((client, drives, reused))) => {
-                if !reused {
-                  st.drives = drives;
-                  st.gen_id = st.gen_id.wrapping_add(1).max(1);
-                }
-                st.client = Some(client.clone());
-                st.paths_dirty = false;
-                st.clear_retry();
-                Some(Ok((st.gen_id, client)))
-              }
-              Err(establish_err) => {
-                let err = establish_err.err;
-                let msg: Box<str> = err.to_string().into();
-                // Preserve `paths_dirty` when `keep_live` kept an incomplete client alive.
-                st.paths_dirty &= st.client.is_some();
-                if establish_err.handshake_failed {
-                  st.fail_streak = st.fail_streak.saturating_add(1);
-                  if let Ok(now_ns) = try_now_ns() {
-                    let delay_ns =
-                      u64::try_from(reconnect_backoff_delay(st.fail_streak).as_nanos())
-                        .unwrap_or(u64::MAX);
-                    st.retry_after_ns = Some(now_ns.saturating_add(delay_ns));
-                  }
-                }
-                st.last_err = Some(msg);
-                Some(Err(err))
-              }
-            }
-          }
-        };
-        guard.active = false;
+        let out = self.inner.borrow_mut().finish_establish(res, start_ep_gen);
+        guard.1 = false;
         self.connect_notify.notify_waiter_li();
         if let Some(res) = out {
           return res;
@@ -687,13 +690,10 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
         continue;
       };
 
-      loop {
-        {
-          let st = self.inner.borrow();
-          if !st.connecting || st.connect_seq != observed_seq {
-            break;
-          }
-        }
+      while {
+        let st = self.inner.borrow();
+        st.connecting && st.connect_seq == observed_seq
+      } {
         self.connect_notify.notified().await;
       }
 
@@ -768,10 +768,9 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> RemoteEndpoint<D, C> {
   }
 
   pub(crate) fn should_evict_stream_limit(&self, gen_id: u64) -> bool {
-    if let Self::Pool(conn) | Self::Volume(conn, ..) = self {
-      conn.should_evict_stream_limit(gen_id)
-    } else {
-      false
+    match self {
+      Self::Pool(conn) | Self::Volume(conn, ..) => conn.should_evict_stream_limit(gen_id),
+      Self::Static(..) => false,
     }
   }
 }

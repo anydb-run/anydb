@@ -103,7 +103,7 @@ impl Conn {
       let packet = &data[off..end];
       meta.rebase(off);
       let opened = if space == SPACE_DATA && meta.kind == PacketKind::Short {
-        self.open_data(packet, &meta)?
+        self.open_data(packet, &meta)
       } else {
         let Some(key_set) = self.key_li[space].as_ref() else {
           // A packet of a space whose keys are gone (or not yet installed) is
@@ -252,18 +252,14 @@ impl Conn {
   /// the current or previous generation. The next generation is derived only
   /// when a packet claims a phase this endpoint has not installed yet.
   /// `scratch` holds the plaintext on success.
-  fn open_data(&mut self, packet: &[u8], meta: &PacketMeta) -> Result<Option<(u64, usize)>> {
+  fn open_data(&mut self, packet: &[u8], meta: &PacketMeta) -> Option<(u64, usize)> {
     let largest = self.largest_recv[SPACE_DATA];
     let phase = {
-      let Some(key_set) = self.key_li[SPACE_DATA].as_ref() else {
-        return Ok(None);
-      };
+      let key_set = self.key_li[SPACE_DATA].as_ref()?;
       self.scratch.clear();
       self.scratch.extend_from_slice(packet);
-      let Ok(pn) = packet::unprotect(key_set.remote_hp.as_ref(), &mut self.scratch, meta, largest)
-      else {
-        return Ok(None);
-      };
+      let pn =
+        packet::unprotect(key_set.remote_hp.as_ref(), &mut self.scratch, meta, largest).ok()?;
       let phase = packet::key_phase(self.scratch[0]);
       let header_len = packet::payload_off(meta, &self.scratch);
       // A packet matching the current phase uses the current key; any other
@@ -277,23 +273,20 @@ impl Conn {
       if let Some(pkt) = pkt
         && let Ok(plain) = packet::decrypt(pkt, &mut self.scratch, header_len, pn)
       {
-        return Ok(Some((pn, plain.len())));
+        return Some((pn, plain.len()));
       }
       phase
     };
-    let Some(current) = self.key_li[SPACE_DATA].as_ref() else {
-      return Ok(None);
-    };
+    let current = self.key_li[SPACE_DATA].as_ref()?;
     if phase == current.phase {
       // The current generation rejected the packet and the phase says no other
       // generation owns it, so it is noise.
-      return Ok(None);
+      return None;
     }
-    let next = self.next_key_set()?;
-    let hp = self.key_li[SPACE_DATA]
-      .as_ref()
-      .map(|key_set| key_set.remote_hp.as_ref())
-      .ok_or(Error::NoKey)?;
+    // If no next 1-RTT key can be derived, the packet cannot be authenticated
+    // and must be dropped silently as noise (RFC 9000 §5.2).
+    let next = self.next_key_set().ok()?;
+    let hp = self.key_li[SPACE_DATA].as_ref()?.remote_hp.as_ref();
     let hit = try_decrypt(
       &mut self.scratch,
       packet,
@@ -304,13 +297,13 @@ impl Conn {
     );
     if let Some((pn, plain_len)) = hit {
       self.install_next_key(next);
-      return Ok(Some((pn, plain_len)));
+      return Some((pn, plain_len));
     }
     // The packet was not authentic under the next generation either; keep the
     // derived keys so the next valid packet reuses them instead of advancing the
     // traffic secret again.
     self.next_key = Some(next);
-    Ok(None)
+    None
   }
 
   /// Handles a Retry packet by re-deriving Initial keys and replaying the

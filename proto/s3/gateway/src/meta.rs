@@ -15,6 +15,7 @@ use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{EngineId, ResourceId};
 use anydb_tenant::{TenantPlane, is_grant_active};
+use hio_exec::try_join;
 use icode::{Decode, Encode};
 
 use crate::{
@@ -28,7 +29,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   multipart_copy::{inflight_register_writer, inflight_unregister_writer},
   pack::{PackBatchState, pack_register_writer, pack_unregister_writer},
-  policy_cache::PolicyCache,
+  policy_cache::{PolicyCache, evict_principal_names_for_plane},
   policy_eval::{
     CallerSession, CompiledPolicy, PolicyDecision, PolicyEvalReq, evaluate_bucket_policy,
   },
@@ -443,20 +444,14 @@ impl<
     if !session.cap_mask.contains(cap) {
       return Ok(false);
     }
-    Ok(
-      self
-        .plane
-        .get_grant(
-          session.tenant_id,
-          Some(rid.get()),
-          session.principal_id.get(),
-        )
-        .await?
-        .is_some_and(|grant| {
-          is_grant_active(grant.expires_ms, now_ms())
-            && CapMask::from_raw(grant.cap_mask).contains(cap)
-        }),
-    )
+    let tid = session.tenant_id;
+    let grant = self
+      .plane
+      .get_grant(tid, Some(rid.get()), session.principal_id.get())
+      .await?;
+    Ok(grant.is_some_and(|g| {
+      is_grant_active(g.expires_ms, now_ms()) && CapMask::from_raw(g.cap_mask).contains(cap)
+    }))
   }
 
   /// Resolves an active bucket, checks tenant gate/quota, and snapshots RBAC and bucket policy once.
@@ -489,7 +484,7 @@ impl<
       .plane
       .cached_gate_if_present(session.tenant_id)
       .is_none()
-      || self.plane.cached_tenant(session.tenant_id).is_none()
+      || !self.plane.has_cached_tenant(session.tenant_id)
     {
       refresh_tenant_state(&self.plane, session.tenant_id).await?;
     }
@@ -514,7 +509,10 @@ impl<
         "zero bucket resource id",
       ));
     };
-    let gate = check_gate_fresh_synced(&self.plane, session.tenant_id).await?;
+    let gate = match self.plane.check_gate_fresh(session.tenant_id) {
+      Ok(gate) => gate,
+      Err(_) => check_gate_fresh_synced(&self.plane, session.tenant_id).await?,
+    };
     if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
@@ -533,14 +531,18 @@ impl<
         "tenant quota exceeded",
       ));
     }
-    let rbac_ok = if caller.is_anonymous {
-      false
+    let (rbac_ok, policy_ctx) = if caller.is_anonymous {
+      (
+        false,
+        self.load_policy_ctx(session, res.resource_id, true).await?,
+      )
     } else {
-      self.has_bucket_grant(session, rid, cap).await?
+      try_join(
+        self.has_bucket_grant(session, rid, cap),
+        self.load_policy_ctx(session, res.resource_id, false),
+      )
+      .await?
     };
-    let policy_ctx = self
-      .load_policy_ctx(session, res.resource_id, caller.is_anonymous)
-      .await?;
     Ok(PreparedBucketAuth {
       res,
       rbac_ok,
@@ -551,22 +553,20 @@ impl<
   async fn authorize_bucket_target_actions(
     &self,
     caller: CallerSession<'_>,
-    bucket: &str,
-    key: Option<&str>,
-    prefix: Option<&str>,
-    actions: &[&str],
-    cap: CapMask,
+    target: BucketAuthTarget<'_>,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let auth = self.prepare_bucket_auth(caller, bucket, cap).await?;
-    let session_has_cap = caller.session.cap_mask.contains(cap);
-    for &action in actions {
+    let auth = self
+      .prepare_bucket_auth(caller, target.bucket, target.cap)
+      .await?;
+    let session_has_cap = caller.session.cap_mask.contains(target.cap);
+    for &action in target.actions {
       let decision = Self::evaluate_loaded_policy(
         auth.policy_ctx.as_ref(),
         caller,
-        bucket,
+        target.bucket,
         action,
-        key,
-        prefix,
+        target.key,
+        target.prefix,
       );
       if !eval_auth_decision(decision, auth.rbac_ok, session_has_cap) {
         return Err(S3Error::new(
@@ -582,14 +582,10 @@ impl<
   pub(crate) async fn authorize_object_actions(
     &self,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    action: &str,
-    extra_action: Option<&str>,
-    cap: CapMask,
+    req: ObjectActionsReq<'_>,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let pair = [action, extra_action.unwrap_or(action)];
-    let slice = if extra_action.is_some() {
+    let pair = [req.action, req.extra_action.unwrap_or(req.action)];
+    let slice = if req.extra_action.is_some() {
       &pair[..]
     } else {
       &pair[..1]
@@ -597,11 +593,13 @@ impl<
     self
       .authorize_bucket_target_actions(
         CallerSession::signed(session),
-        bucket,
-        Some(key),
-        None,
-        slice,
-        cap,
+        BucketAuthTarget {
+          bucket: req.bucket,
+          key: Some(req.key),
+          prefix: None,
+          actions: slice,
+          cap: req.cap,
+        },
       )
       .await
   }
@@ -614,7 +612,16 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target_actions(caller, bucket, None, None, &[action], cap)
+      .authorize_bucket_target_actions(
+        caller,
+        BucketAuthTarget {
+          bucket,
+          key: None,
+          prefix: None,
+          actions: &[action],
+          cap,
+        },
+      )
       .await
   }
 
@@ -639,7 +646,16 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target_actions(caller, bucket, None, prefix, &[action], cap)
+      .authorize_bucket_target_actions(
+        caller,
+        BucketAuthTarget {
+          bucket,
+          key: None,
+          prefix,
+          actions: &[action],
+          cap,
+        },
+      )
       .await
   }
 
@@ -665,7 +681,16 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target_actions(caller, bucket, Some(key), None, &[action], cap)
+      .authorize_bucket_target_actions(
+        caller,
+        BucketAuthTarget {
+          bucket,
+          key: Some(key),
+          prefix: None,
+          actions: &[action],
+          cap,
+        },
+      )
       .await
   }
 
@@ -745,10 +770,12 @@ impl<
 }
 
 pub use crate::checksum::{etag_header_matches, parse_byte_range};
-pub(crate) use crate::meta_types::{ObjStatDelta, OrphanBlob};
+pub(crate) use crate::meta_types::{BucketAuthTarget, ObjStatDelta, ObjectActionsReq, OrphanBlob};
 
 impl<B: KvStore, O, S, L> Drop for S3Store<B, O, S, L> {
   fn drop(&mut self) {
+    evict_principal_names_for_plane(&self.plane);
+    self.plane.evict_auth_caches();
     inflight_unregister_writer(self.writer_id);
     pack_unregister_writer(self.writer_id);
   }

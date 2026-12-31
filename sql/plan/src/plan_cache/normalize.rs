@@ -1,7 +1,9 @@
 //! SQL text auto-parameterization for the non-prepared plan cache.
 
 use anydb_spi_type::SqlType;
-use pg_sql_lex::{ErrorKind, Lexer, NumKind, StrKind, TokenKind, word};
+use pg_sql_lex::{ErrorKind, KeywordInfo, Lexer, NumKind, StrKind, Token, TokenKind, word};
+
+use super::in_fold::try_fold_in_list;
 
 /// SQL text with safe literals replaced by positional placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +52,7 @@ enum PrevTok {
 }
 
 /// Tracks parenthesis-scoped type modifiers, `ORDER BY` / `GROUP BY` clauses,
-/// and `LIMIT` / `OFFSET` / `FETCH` clauses.
+/// `LIMIT` / `OFFSET` / `FETCH` clauses, and expression boundaries for `IN` folding.
 struct KeyLexState {
   prev: PrevTok,
   paren_depth: usize,
@@ -58,6 +60,12 @@ struct KeyLexState {
   type_mod_depth: Option<usize>,
   pos_clause_depth: Option<usize>,
   limit_clause_depth: Option<usize>,
+  can_end_expr: bool,
+  after_typecast: bool,
+  /// Per-parenthesis `(cmp_prefix, pending_between_and)` flags.
+  depth_state_li: Vec<(bool, bool)>,
+  /// Saved `(paren_depth, cmp_prefix, pending_between_and)` for open `CASE` blocks.
+  case_stack: Vec<(usize, bool, bool)>,
 }
 
 impl KeyLexState {
@@ -69,10 +77,78 @@ impl KeyLexState {
       type_mod_depth: None,
       pos_clause_depth: None,
       limit_clause_depth: None,
+      can_end_expr: false,
+      after_typecast: false,
+      depth_state_li: Vec::new(),
+      case_stack: Vec::new(),
+    }
+  }
+
+  fn depth_state(&self) -> (bool, bool) {
+    self
+      .depth_state_li
+      .get(self.paren_depth)
+      .copied()
+      .unwrap_or((false, false))
+  }
+
+  fn cmp_prefix_at_depth(&self) -> bool {
+    self.depth_state().0
+  }
+
+  fn set_depth_state(&mut self, cmp_prefix: bool, pending_between: bool) {
+    if self.depth_state_li.len() <= self.paren_depth {
+      self
+        .depth_state_li
+        .resize(self.paren_depth + 1, (false, false));
+    }
+    if let Some(slot) = self.depth_state_li.get_mut(self.paren_depth) {
+      *slot = (cmp_prefix, pending_between);
     }
   }
 
   fn on_word(&mut self, token: &str) {
+    self.on_keyword_or_ident(token, None);
+  }
+
+  fn on_keyword_or_ident(&mut self, token: &str, kw_info: Option<KeywordInfo>) {
+    let prev_after_typecast = self.after_typecast;
+    self.after_typecast = prev_after_typecast && is_typecast_cont_kw(token, kw_info);
+    if kw_info.is_some() && token.eq_ignore_ascii_case("CASE") {
+      let (cmp, between) = self.depth_state();
+      self.case_stack.push((self.paren_depth, cmp, between));
+      self.set_depth_state(false, false);
+    } else if kw_info.is_some() && token.eq_ignore_ascii_case("END") {
+      if let Some(&(depth, cmp, between)) = self.case_stack.last()
+        && depth == self.paren_depth
+      {
+        self.case_stack.pop();
+        self.set_depth_state(cmp, between);
+      }
+    } else if kw_info.is_some() && token.eq_ignore_ascii_case("BETWEEN") {
+      self.set_depth_state(true, true);
+    } else if is_cmp_kw(token) {
+      self.set_depth_state(true, false);
+    } else if kw_info.is_some() && token.eq_ignore_ascii_case("AND") {
+      let (_, between) = self.depth_state();
+      self.set_depth_state(between, false);
+    } else if is_clause_reset_kw(token) {
+      self.set_depth_state(false, false);
+    }
+    let can_end = match kw_info {
+      None => true,
+      Some(info) => {
+        !is_cmp_kw(token)
+          && !is_clause_reset_kw(token)
+          && !token.eq_ignore_ascii_case("CASE")
+          && !token.eq_ignore_ascii_case("BETWEEN")
+          && !token.eq_ignore_ascii_case("AND")
+          && !token.eq_ignore_ascii_case("NOT")
+          && (info.is_col_id() || prev_after_typecast || is_expr_end_kw(token))
+      }
+    };
+    self.can_end_expr = can_end;
+
     if is_limit_clause_kw(token) {
       if self.pos_clause_depth == Some(self.paren_depth) {
         self.pos_clause_depth = None;
@@ -116,13 +192,16 @@ impl KeyLexState {
   }
 
   fn on_punct(&mut self, ch: char) {
+    self.after_typecast = false;
     match ch {
       '(' => {
         self.paren_depth = self.paren_depth.saturating_add(1);
+        self.set_depth_state(false, false);
         if self.pending_type_mod && self.type_mod_depth.is_none() {
           self.type_mod_depth = Some(self.paren_depth);
         }
         self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = PrevTok::OpenParen;
       }
       ')' => {
@@ -135,12 +214,27 @@ impl KeyLexState {
         if self.limit_clause_depth == Some(self.paren_depth) {
           self.limit_clause_depth = None;
         }
+        while self
+          .case_stack
+          .last()
+          .is_some_and(|&(depth, ..)| depth >= self.paren_depth)
+        {
+          self.case_stack.pop();
+        }
         self.paren_depth = self.paren_depth.saturating_sub(1);
         self.pending_type_mod = false;
+        self.can_end_expr = true;
+        self.prev = PrevTok::IdentOrLiteral;
+      }
+      ']' => {
+        self.pending_type_mod = false;
+        self.can_end_expr = true;
         self.prev = PrevTok::IdentOrLiteral;
       }
       ',' => {
+        self.set_depth_state(false, false);
         self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = PrevTok::Comma;
       }
       ';' => {
@@ -148,16 +242,27 @@ impl KeyLexState {
         self.limit_clause_depth = None;
         self.type_mod_depth = None;
         self.pending_type_mod = false;
+        self.can_end_expr = false;
+        self.depth_state_li.clear();
+        self.case_stack.clear();
         self.prev = PrevTok::None;
       }
-      '=' | '<' | '>' | '!' | '~' | '[' | '?' => {
+      '=' | '<' | '>' => {
+        self.set_depth_state(true, false);
         self.pending_type_mod = false;
+        self.can_end_expr = false;
+        self.prev = PrevTok::ValueOp;
+      }
+      '!' | '~' | '[' | '?' => {
+        self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = PrevTok::ValueOp;
       }
       '+' | '-' => {
         // Unary signs keep `ValueOp` (e.g. `id = -1`, `IN (-1, 6)`), while
         // binary addition/subtraction preserves literal operand types.
         self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = if self.prev == PrevTok::IdentOrLiteral {
           PrevTok::IdentOrLiteral
         } else {
@@ -166,10 +271,12 @@ impl KeyLexState {
       }
       '*' | '/' | '%' | '^' | '&' | '|' => {
         self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = PrevTok::IdentOrLiteral;
       }
       _ => {
         self.pending_type_mod = false;
+        self.can_end_expr = false;
         self.prev = PrevTok::IdentOrLiteral;
       }
     }
@@ -264,6 +371,69 @@ fn is_type_mod_name(token: &str) -> bool {
   )
 }
 
+fn is_cmp_kw(token: &str) -> bool {
+  matches_kw(token, &["IN", "LIKE", "ILIKE", "SIMILAR", "OVERLAPS"])
+}
+
+fn is_clause_reset_kw(token: &str) -> bool {
+  const RESET_KW_LI: &[&str] = &[
+    "OR",
+    "IS",
+    "WHERE",
+    "ON",
+    "HAVING",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "SET",
+    "SELECT",
+    "VALUES",
+    "RETURN",
+    "RETURNING",
+    "FROM",
+    "INTO",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+  ];
+  matches_kw(token, RESET_KW_LI)
+}
+
+fn is_expr_end_kw(token: &str) -> bool {
+  matches_kw(
+    token,
+    &[
+      "TRUE",
+      "FALSE",
+      "NULL",
+      "END",
+      "USER",
+      "CURRENT_DATE",
+      "CURRENT_TIME",
+      "CURRENT_TIMESTAMP",
+      "LOCALTIME",
+      "LOCALTIMESTAMP",
+      "CURRENT_USER",
+      "CURRENT_ROLE",
+      "CURRENT_SCHEMA",
+      "CURRENT_CATALOG",
+      "SESSION_USER",
+    ],
+  )
+}
+
+fn is_typecast_cont_kw(token: &str, kw_info: Option<KeywordInfo>) -> bool {
+  matches_kw(
+    token,
+    &["WITH", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING"],
+  ) || kw_info.is_some_and(KeywordInfo::is_col_id)
+}
+
 fn is_value_kw(token: &str) -> bool {
   matches_kw(
     token,
@@ -315,7 +485,7 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
   let mut lexer = Lexer::new(sql);
   let mut copied = 0usize;
   loop {
-    let token = match lexer.next_token() {
+    let token: Token<'_> = match lexer.next_token() {
       Ok(token) => token,
       Err(err) => {
         let pos = err.pos as usize;
@@ -379,6 +549,8 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
           param_text_li.push(value.as_str().to_owned());
         }
         state.pending_type_mod = false;
+        state.after_typecast = false;
+        state.can_end_expr = true;
         state.prev = PrevTok::IdentOrLiteral;
       }
       TokenKind::Number { kind, .. } => {
@@ -396,20 +568,64 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
           out.push_str(&sql[start..end]);
         }
         state.pending_type_mod = false;
+        state.after_typecast = false;
+        state.can_end_expr = true;
         state.prev = PrevTok::IdentOrLiteral;
       }
-      TokenKind::Keyword { .. } => {
+      TokenKind::Keyword { text, info } => {
+        if numeric_key
+          && state.can_end_expr
+          && !state.cmp_prefix_at_depth()
+          && let Some(folded) = try_fold_in_list(sql, text, end)
+        {
+          out.push_str(if folded.negated {
+            "<> ALL($"
+          } else {
+            "= ANY($"
+          });
+          push_param_number(&mut out, param_type_li.len() + 1);
+          out.push(')');
+          param_type_li.push(folded.array_ty);
+          param_text_li.push(folded.array_text);
+          copied = folded.close_end;
+          lexer = Lexer::at(sql, folded.close_end);
+          state.pending_type_mod = false;
+          state.after_typecast = false;
+          state.can_end_expr = true;
+          state.set_depth_state(true, false);
+          state.prev = PrevTok::IdentOrLiteral;
+          continue;
+        }
         out.push_str(&sql[start..end]);
-        state.on_word(&sql[start..end]);
+        state.on_keyword_or_ident(&sql[start..end], Some(info));
       }
       TokenKind::Ident { quoted, .. } => {
         out.push_str(&sql[start..end]);
         if quoted {
           state.pending_type_mod = false;
+          state.after_typecast = false;
+          state.can_end_expr = true;
           state.prev = PrevTok::IdentOrLiteral;
         } else {
           state.on_word(&sql[start..end]);
         }
+      }
+      TokenKind::Typecast => {
+        out.push_str(&sql[start..end]);
+        state.pending_type_mod = false;
+        state.after_typecast = true;
+        state.can_end_expr = false;
+        state.prev = PrevTok::IdentOrLiteral;
+      }
+      TokenKind::Operator(_) => {
+        out.push_str(&sql[start..end]);
+        let (prev_cmp, prev_between) = state.depth_state();
+        for ch in sql[start..end].chars() {
+          if !ch.is_whitespace() {
+            state.on_punct(ch);
+          }
+        }
+        state.set_depth_state(prev_cmp, prev_between);
       }
       _ => {
         out.push_str(&sql[start..end]);

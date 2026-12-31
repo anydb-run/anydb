@@ -379,7 +379,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
 
   for bkt in ["c-bkt-0", "c-bkt-1"] {
     assert_eq!(
-      send_signed(addr, &host, "PUT", &format!("/{bkt}"), creds, &[], b"")
+      send_signed((addr, &host), "PUT", &format!("/{bkt}"), creds, &[], b"")
         .await
         .status,
       200
@@ -409,7 +409,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
     let payload = pack_body.clone();
     tasks.push(spawn_local(async move {
       let c = (a.as_str(), s.as_slice());
-      send_signed(addr, &h, "PUT", &path, c, &[], &payload)
+      send_signed((addr, &h), "PUT", &path, c, &[], &payload)
         .await
         .status
     }));
@@ -422,7 +422,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
     let payload = direct_body.clone();
     tasks.push(spawn_local(async move {
       let c = (a.as_str(), s.as_slice());
-      send_signed(addr, &h, "PUT", &path, c, &[], &payload)
+      send_signed((addr, &h), "PUT", &path, c, &[], &payload)
         .await
         .status
     }));
@@ -434,7 +434,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
     let s = sk.clone();
     tasks.push(spawn_local(async move {
       let c = (a.as_str(), s.as_slice());
-      send_signed(addr, &h, "POST", &path, c, &[], b"")
+      send_signed((addr, &h), "POST", &path, c, &[], b"")
         .await
         .status
     }));
@@ -451,7 +451,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
   for i in 10..18_usize {
     let path = format!("/c-bkt-0/steady-{i}.bin");
     assert_eq!(
-      send_signed(addr, &host, "PUT", &path, creds, &[], &pack_body)
+      send_signed((addr, &host), "PUT", &path, creds, &[], &pack_body)
         .await
         .status,
       200
@@ -460,7 +460,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
   for i in 4..8_usize {
     let path = format!("/c-bkt-1/mp-steady-{i}.bin?uploads");
     assert_eq!(
-      send_signed(addr, &host, "POST", &path, creds, &[], b"")
+      send_signed((addr, &host), "POST", &path, creds, &[], b"")
         .await
         .status,
       200
@@ -513,8 +513,7 @@ async fn gv1_25_error_mapping_and_concurrent_epoch_alloc_with_lock_retries() {
   let tag_xml = b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/c-bkt-0/pack-0.bin?tagging",
       creds,
@@ -559,14 +558,14 @@ async fn gv1_25_request_timeout_guards_stalled_dispatch() {
   let srv = spawn_local(async move { bound.serve().await });
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/to-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/to-bkt", creds, &[], b"")
       .await
       .status,
     200
   );
 
   kv.stall_kv_gets_ms.set(220);
-  let resp = send_signed(addr, &host, "GET", "/to-bkt/missing", creds, &[], b"").await;
+  let resp = send_signed((addr, &host), "GET", "/to-bkt/missing", creds, &[], b"").await;
   kv.stall_kv_gets_ms.set(0);
   assert_eq!(resp.status, 408);
   assert!(resp.body_str().contains("<Code>RequestTimeout</Code>"));

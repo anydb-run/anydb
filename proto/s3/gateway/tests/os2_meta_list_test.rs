@@ -67,8 +67,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   // 1. OS2_01: Concurrent tagging + legal-hold + retention must merge without erasing each other.
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/lock-bkt",
       creds,
@@ -83,8 +82,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     let k = format!("doc-{i}.txt");
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/lock-bkt/{k}"),
         creds,
@@ -98,8 +96,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     let (h1, k1, sk1, key1) = (host.clone(), ak.clone(), sk.clone(), k.clone());
     let f1 = spawn_local(async move {
       send_signed(
-        addr,
-        &h1,
+        (addr, &h1),
         "PUT",
         &format!("/lock-bkt/{key1}?tagging"),
         (&k1, &sk1),
@@ -111,8 +108,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     let (h2, k2, sk2, key2) = (host.clone(), ak.clone(), sk.clone(), k.clone());
     let f2 = spawn_local(async move {
       send_signed(
-        addr,
-        &h2,
+        (addr, &h2),
         "PUT",
         &format!("/lock-bkt/{key2}?legal-hold"),
         (&k2, &sk2),
@@ -124,8 +120,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     let (h3, k3, sk3, key3) = (host.clone(), ak.clone(), sk.clone(), k.clone());
     let f3 = spawn_local(async move {
       send_signed(
-        addr,
-        &h3,
+        (addr, &h3),
         "PUT",
         &format!("/lock-bkt/{key3}?retention"),
         (&k3, &sk3),
@@ -139,8 +134,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     assert_eq!(f3.await.expect("join3").status, 200);
 
     let got_tag = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/lock-bkt/{k}?tagging"),
       creds,
@@ -156,8 +150,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     );
 
     let got_lh = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/lock-bkt/{k}?legal-hold"),
       creds,
@@ -169,8 +162,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     assert!(got_lh.body_str().contains("<Status>ON</Status>"));
 
     let got_ret = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/lock-bkt/{k}?retention"),
       creds,
@@ -182,8 +174,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     assert!(got_ret.body_str().contains("<Mode>COMPLIANCE</Mode>"));
 
     let del = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/lock-bkt/{k}"),
       creds,
@@ -193,8 +184,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     .await;
     let vid = del.header("x-amz-version-id").expect("dm vid").to_owned();
     let del_dm = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/lock-bkt/{k}?versionId={vid}"),
       creds,
@@ -204,8 +194,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     .await;
     assert_eq!(del_dm.status, 204);
     let versions = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       &format!("/lock-bkt?versions&prefix={k}"),
       creds,
@@ -215,8 +204,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     .await;
     let v_obj = xml_tag(versions.body_str(), "VersionId").expect("v_obj");
     let del_v = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "DELETE",
       &format!("/lock-bkt/{k}?versionId={v_obj}"),
       creds,
@@ -229,7 +217,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   }
 
   // 2. OS2_01: Corrupt ObjectVersionMeta propagates 500 InternalError without overwriting extra metadata.
-  let p_bad = send_signed(addr, &host, "PUT", "/lock-bkt/bad.txt", creds, &[], b"ok").await;
+  let p_bad = send_signed((addr, &host), "PUT", "/lock-bkt/bad.txt", creds, &[], b"ok").await;
   assert_eq!(p_bad.status, 200);
   let bad_vid = p_bad
     .header("x-amz-version-id")
@@ -246,8 +234,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   txn.put(vmk, b"corrupt-version-meta".to_vec()).expect("put");
   txn.commit(&[fence], None).await.expect("commit");
   let bad_tag = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "PUT",
     "/lock-bkt/bad.txt?tagging",
     creds,
@@ -258,8 +245,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   assert_eq!(bad_tag.status, 500);
   assert!(bad_tag.body_str().contains("<Code>InternalError</Code>"));
   let read_bad_tag = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/lock-bkt/bad.txt?tagging",
     creds,
@@ -276,8 +262,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     tasks.push(spawn_local(async move {
       let body = format!("payload-{i}");
       send_signed(
-        addr,
-        &h,
+        (addr, &h),
         "PUT",
         "/lock-bkt/mono.txt",
         (&k, &s),
@@ -291,8 +276,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
     assert_eq!(t.await.expect("join").status, 200);
   }
   let mono_vers = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/lock-bkt?versions&prefix=mono.txt",
     creds,
@@ -313,7 +297,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
 
   // 4. OS2_02: Honest placement flags (`16 KiB` inline = 0 ObjStore writes, `>16 KiB` has `packed: false`).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/tier-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/tier-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -326,8 +310,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   let tier_prefix = format!("tenant/{}/bucket/{}/", tid.get(), tier_res.resource_id);
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/tier-bkt/inline16k.bin",
       creds,
@@ -353,8 +336,7 @@ async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_plac
   ] {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/tier-bkt/{name}"),
         creds,
@@ -410,7 +392,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
 
   // 1. ListObjectsV2 across 1000 objects executes 0 extra_meta_key reads (seed ObjectCurrent ONLY for k0010..k0999).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/list-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/list-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -424,8 +406,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   for i in 0..10_u32 {
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &format!("/list-bkt/k{i:04}"),
         creds,
@@ -463,8 +444,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   }
   let scans_before = kv.scan_call_cnt();
   let l2 = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/list-bkt?list-type=2&max-keys=1000",
     creds,
@@ -482,7 +462,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
 
   // 2. ListObjectVersions IsLatest paging with object_version_key & version_meta_key absent (proves 0 N+1 gets).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/vp-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/vp-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -495,8 +475,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     .resource_id;
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/vp-bkt?versioning",
       creds,
@@ -509,11 +488,11 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   );
   let mut vids = Vec::new();
   for payload in [b"v1".as_slice(), b"v2", b"v3"] {
-    let p = send_signed(addr, &host, "PUT", "/vp-bkt/a.txt", creds, &[], payload).await;
+    let p = send_signed((addr, &host), "PUT", "/vp-bkt/a.txt", creds, &[], payload).await;
     assert_eq!(p.status, 200);
     vids.push(p.header("x-amz-version-id").expect("vid").to_owned());
   }
-  let pb = send_signed(addr, &host, "PUT", "/vp-bkt/b.txt", creds, &[], b"b1").await;
+  let pb = send_signed((addr, &host), "PUT", "/vp-bkt/b.txt", creds, &[], b"b1").await;
   assert_eq!(pb.status, 200);
   let b_vid = pb.header("x-amz-version-id").expect("bvid").to_owned();
 
@@ -554,7 +533,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     } else {
       format!("/vp-bkt?versions&max-keys=1&key-marker={km}&version-id-marker={vim}")
     };
-    let r = send_signed(addr, &host, "GET", &target, creds, &[], b"").await;
+    let r = send_signed((addr, &host), "GET", &target, creds, &[], b"").await;
     assert_eq!(r.status, 200);
     pages.push((
       xml_tag(r.body_str(), "Key").expect("k"),
@@ -599,8 +578,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
 
   // 3. ListParts pushdown (1200 parts -> max-parts=10&part-number-marker=500 passes limit=11 to KV scan).
   let init_mp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/list-bkt/big.bin?uploads",
     creds,
@@ -630,8 +608,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   }
   let scan_idx_before = kv.scan_limit_li().len();
   let lp = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     &format!("/list-bkt/big.bin?uploadId={uid}&max-parts=10&part-number-marker=500"),
     creds,
@@ -648,7 +625,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
 
   // 4. DeleteBucket drains > 1000 uploads cleanly and prevents concurrent PUT TOCTOU zombies.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/drain-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/drain-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -688,7 +665,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     }
   }
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/drain-bkt", creds, &[], b"")
+    send_signed((addr, &host), "DELETE", "/drain-bkt", creds, &[], b"")
       .await
       .status,
     204
@@ -727,7 +704,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   for round in 0..15_u32 {
     let bkt = format!("race-del-{round}");
     assert_eq!(
-      send_signed(addr, &host, "PUT", &format!("/{bkt}"), creds, &[], b"")
+      send_signed((addr, &host), "PUT", &format!("/{bkt}"), creds, &[], b"")
         .await
         .status,
       200
@@ -735,15 +712,31 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     let (h1, k1, s1, b1) = (host.clone(), ak.clone(), sk.clone(), bkt.clone());
     let (h2, k2, s2, b2) = (host.clone(), ak.clone(), sk.clone(), bkt.clone());
     let put_t = spawn_local(async move {
-      send_signed(addr, &h1, "PUT", &format!("/{b1}/k"), (&k1, &s1), &[], b"z").await
+      send_signed(
+        (addr, &h1),
+        "PUT",
+        &format!("/{b1}/k"),
+        (&k1, &s1),
+        &[],
+        b"z",
+      )
+      .await
     });
     let del_t = spawn_local(async move {
-      send_signed(addr, &h2, "DELETE", &format!("/{b2}"), (&k2, &s2), &[], b"").await
+      send_signed(
+        (addr, &h2),
+        "DELETE",
+        &format!("/{b2}"),
+        (&k2, &s2),
+        &[],
+        b"",
+      )
+      .await
     });
     let _put_r = put_t.await.expect("join put");
     let del_r = del_t.await.expect("join del");
     if del_r.status == 204 {
-      let get_r = send_signed(addr, &host, "GET", &format!("/{bkt}/k"), creds, &[], b"").await;
+      let get_r = send_signed((addr, &host), "GET", &format!("/{bkt}/k"), creds, &[], b"").await;
       assert_eq!(get_r.status, 404);
       assert!(get_r.body_str().contains("<Code>NoSuchBucket</Code>"));
     }

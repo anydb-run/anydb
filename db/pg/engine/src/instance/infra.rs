@@ -83,11 +83,11 @@ pub(crate) async fn advance_engine_gc<B: KvStore + Clone + 'static, P: TenantPla
   let safe_point = engine.runtime.safe_point.as_ref();
   let (ks, sys_ks) = (&engine.store.keyspace, &engine.store.sys_keyspace);
   if sys_ks.id() == ks.id() {
-    return advance_gc(engine.gc_queue(), ks, safe_point, &backend, run).await;
+    return Ok(advance_gc(engine.gc_queue(), ks, safe_point, &backend, run).await?);
   }
   let sys_kv = engine.sys_kv_backend();
   let t = [GcTarget::new(KeyspaceSlot::Sys, sys_ks.clone(), &sys_kv)];
-  advance_gc_routed(engine.gc_queue(), &t, ks, safe_point, &backend, run).await
+  Ok(advance_gc_routed(engine.gc_queue(), &t, ks, safe_point, &backend, run).await?)
 }
 
 /// Finishes local table-lock cleanup and then deletes the node lease.

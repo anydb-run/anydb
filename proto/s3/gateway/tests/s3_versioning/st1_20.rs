@@ -5,10 +5,10 @@ use anydb_mock_obj::MemObjStore;
 use anydb_s3_gateway::checksum::SseKeyProvider;
 
 use crate::{
-  common::xml_tag,
+  common::{HttpResp, xml_tag},
   probe::{
-    Harness, KvFault, ProbeKvStore, assert_vid_ms, expect_status, outbox_payloads, parse_vid_ms,
-    pin_ms, req, setup_tenant, start_expect_upload, start_server, vid,
+    Harness, KvFault, ProbeKvStore, ServerHandle, assert_vid_ms, expect_status, outbox_payloads,
+    parse_vid_ms, pin_ms, req, setup_tenant, start_expect_upload, start_server, vid,
   },
 };
 
@@ -17,6 +17,30 @@ async fn purge_versions(h: &Harness, bucket: &str, key: &str, version_ids: &[&st
     let target = format!("/{bucket}/{key}?versionId={version_id}");
     expect_status(&h.call("DELETE", &target, b"").await, 204, "purge version");
   }
+}
+
+async fn assert_gone(h: &Harness, bucket: &str, key: &str, version_id: &str) {
+  let target = format!("/{bucket}/{key}?versionId={version_id}");
+  expect_status(
+    &h.call("GET", &target, b"").await,
+    404,
+    "deleted version gone",
+  );
+  expect_status(
+    &h.call("DELETE", &target, b"").await,
+    204,
+    "retry delete no-op",
+  );
+}
+
+async fn srv_call(
+  srv: &ServerHandle,
+  creds: (&str, &[u8]),
+  method: &str,
+  target: &str,
+  body: &[u8],
+) -> HttpResp {
+  req(srv.addr, &srv.host, method, target, creds, body).await
 }
 
 #[hio::test]
@@ -62,14 +86,7 @@ async fn st1_20_paused_expect_body_does_not_reuse_deleted_version() {
     let b = vid(&put_b);
     assert_vid_ms(&b, MS);
     assert_ne!(a, b);
-    let old_get = h
-      .call("GET", &format!("/{bucket}/{key}?versionId={a}"), b"")
-      .await;
-    expect_status(&old_get, 404, "deleted A must not resolve");
-    let old_del = h
-      .call("DELETE", &format!("/{bucket}/{key}?versionId={a}"), b"")
-      .await;
-    expect_status(&old_del, 204, "retry delete A is a no-op");
+    assert_gone(&h, &bucket, key, &a).await;
     let cur = h.call("GET", &target, b"").await;
     expect_status(&cur, 200, "current must be B");
     assert_eq!(cur.header("x-amz-version-id"), Some(b.as_str()));
@@ -529,18 +546,7 @@ async fn st1_20_lost_reply_and_conflict_retry_never_reuse_version_ids() {
     committed_get.header("x-amz-version-id"),
     Some(committed_id.as_str())
   );
-  expect_status(
-    &h.call("GET", &format!("/{bucket}/{key}?versionId={a}"), b"")
-      .await,
-    404,
-    "old A absent",
-  );
-  expect_status(
-    &h.call("DELETE", &format!("/{bucket}/{key}?versionId={a}"), b"")
-      .await,
-    204,
-    "old A delete no-op",
-  );
+  assert_gone(&h, bucket, key, &a).await;
   let cur = h.call("GET", &target, b"").await;
   expect_status(&cur, 200, "current retry");
   assert_eq!(cur.header("x-amz-version-id"), Some(retry_id.as_str()));
@@ -581,60 +587,34 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   let tenant = setup_tenant(kv.clone(), "st120x", b"st120-restart-secret").await;
   let creds = tenant.creds();
   let srv1 = start_server(kv.clone(), obj.clone(), None).await;
-  let host1 = srv1.host.clone();
   expect_status(
-    &req(srv1.addr, &host1, "PUT", "/st120x-bkt", creds, b"").await,
+    &srv_call(&srv1, creds, "PUT", "/st120x-bkt", b"").await,
     200,
     "create bucket",
   );
   let config = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
   expect_status(
-    &req(
-      srv1.addr,
-      &host1,
-      "PUT",
-      "/st120x-bkt?versioning",
-      creds,
-      config,
-    )
-    .await,
+    &srv_call(&srv1, creds, "PUT", "/st120x-bkt?versioning", config).await,
     200,
     "enable versioning",
   );
   pin_ms(MS);
-  let retained_resp = req(
-    srv1.addr,
-    &host1,
-    "PUT",
-    "/st120x-bkt/shared",
-    creds,
-    b"retained",
-  )
-  .await;
+  let retained_resp = srv_call(&srv1, creds, "PUT", "/st120x-bkt/shared", b"retained").await;
   expect_status(&retained_resp, 200, "retained put");
   let retained = vid(&retained_resp);
   assert_vid_ms(&retained, MS);
   pin_ms(MS);
-  let a_resp = req(
-    srv1.addr,
-    &host1,
-    "PUT",
-    "/st120x-bkt/shared",
-    creds,
-    b"deleted-A",
-  )
-  .await;
+  let a_resp = srv_call(&srv1, creds, "PUT", "/st120x-bkt/shared", b"deleted-A").await;
   expect_status(&a_resp, 200, "A put");
   let a = vid(&a_resp);
   assert_vid_ms(&a, MS);
   assert_ne!(a, retained);
   expect_status(
-    &req(
-      srv1.addr,
-      &host1,
+    &srv_call(
+      &srv1,
+      creds,
       "DELETE",
       &format!("/st120x-bkt/shared?versionId={a}"),
-      creds,
       b"",
     )
     .await,
@@ -642,25 +622,16 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
     "delete A",
   );
   pin_ms(MS);
-  let purged_a_resp = req(
-    srv1.addr,
-    &host1,
-    "PUT",
-    "/st120x-bkt/purged",
-    creds,
-    b"purged-A",
-  )
-  .await;
+  let purged_a_resp = srv_call(&srv1, creds, "PUT", "/st120x-bkt/purged", b"purged-A").await;
   expect_status(&purged_a_resp, 200, "purged A put");
   let purged_a = vid(&purged_a_resp);
   assert_vid_ms(&purged_a, MS);
   expect_status(
-    &req(
-      srv1.addr,
-      &host1,
+    &srv_call(
+      &srv1,
+      creds,
       "DELETE",
       &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      creds,
       b"",
     )
     .await,
@@ -670,28 +641,18 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   srv1.stop().await;
 
   let srv2 = start_server(kv.clone(), obj.clone(), None).await;
-  let host2 = srv2.host.clone();
   pin_ms(MS);
-  let purged_b_resp = req(
-    srv2.addr,
-    &host2,
-    "PUT",
-    "/st120x-bkt/purged",
-    creds,
-    b"reborn-B",
-  )
-  .await;
+  let purged_b_resp = srv_call(&srv2, creds, "PUT", "/st120x-bkt/purged", b"reborn-B").await;
   expect_status(&purged_b_resp, 200, "purged B put after restart");
   let purged_b = vid(&purged_b_resp);
   assert_vid_ms(&purged_b, MS);
   assert_ne!(purged_b, purged_a);
   expect_status(
-    &req(
-      srv2.addr,
-      &host2,
+    &srv_call(
+      &srv2,
+      creds,
       "GET",
       &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      creds,
       b"",
     )
     .await,
@@ -699,19 +660,18 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
     "purged A gone after restart",
   );
   expect_status(
-    &req(
-      srv2.addr,
-      &host2,
+    &srv_call(
+      &srv2,
+      creds,
       "DELETE",
       &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      creds,
       b"",
     )
     .await,
     204,
     "purged A delete no-op after restart",
   );
-  let purged_cur = req(srv2.addr, &host2, "GET", "/st120x-bkt/purged", creds, b"").await;
+  let purged_cur = srv_call(&srv2, creds, "GET", "/st120x-bkt/purged", b"").await;
   expect_status(&purged_cur, 200, "purged current reborn-B");
   assert_eq!(
     purged_cur.header("x-amz-version-id"),
@@ -719,31 +679,22 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   );
   assert_eq!(purged_cur.body, b"reborn-B");
   pin_ms(MS);
-  let b_resp = req(
-    srv2.addr,
-    &host2,
-    "PUT",
-    "/st120x-bkt/shared",
-    creds,
-    b"restart-B",
-  )
-  .await;
+  let b_resp = srv_call(&srv2, creds, "PUT", "/st120x-bkt/shared", b"restart-B").await;
   expect_status(&b_resp, 200, "B put after restart");
   let b = vid(&b_resp);
   assert_vid_ms(&b, MS);
   assert_ne!(b, a);
   assert_ne!(b, retained);
-  let cur = req(srv2.addr, &host2, "GET", "/st120x-bkt/shared", creds, b"").await;
+  let cur = srv_call(&srv2, creds, "GET", "/st120x-bkt/shared", b"").await;
   expect_status(&cur, 200, "current B");
   assert_eq!(cur.header("x-amz-version-id"), Some(b.as_str()));
   assert_eq!(cur.body, b"restart-B");
   expect_status(
-    &req(
-      srv2.addr,
-      &host2,
+    &srv_call(
+      &srv2,
+      creds,
       "GET",
       &format!("/st120x-bkt/shared?versionId={a}"),
-      creds,
       b"",
     )
     .await,
@@ -751,36 +702,33 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
     "A gone after restart",
   );
   expect_status(
-    &req(
-      srv2.addr,
-      &host2,
+    &srv_call(
+      &srv2,
+      creds,
       "DELETE",
       &format!("/st120x-bkt/shared?versionId={a}"),
-      creds,
       b"",
     )
     .await,
     204,
     "A delete no-op after restart",
   );
-  let keep = req(
-    srv2.addr,
-    &host2,
+  let keep = srv_call(
+    &srv2,
+    creds,
     "GET",
     &format!("/st120x-bkt/shared?versionId={retained}"),
-    creds,
     b"",
   )
   .await;
   expect_status(&keep, 200, "retained readable after restart");
   assert_eq!(keep.header("x-amz-version-id"), Some(retained.as_str()));
   assert_eq!(keep.body, b"retained");
-  let vers = req(
-    srv2.addr,
-    &host2,
+  let vers = srv_call(
+    &srv2,
+    creds,
     "GET",
     "/st120x-bkt?versions&prefix=shared",
-    creds,
     b"",
   )
   .await;

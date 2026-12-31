@@ -102,8 +102,7 @@ async fn swap_v1_into_v2_and_assert_rejected(req: &SwapVerCheck<'_>) {
 
   for method in ["GET", "HEAD"] {
     let resp = send_signed(
-      addr,
-      host,
+      (addr, host),
       method,
       &format!("/ver-bkt/{key}?versionId={vid2}"),
       creds,
@@ -151,7 +150,7 @@ fn os5_17_fail_closed_when_unconfigured() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/fc-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/fc-bkt", creds, &[], b"")
         .await
         .status,
       200
@@ -161,32 +160,32 @@ fn os5_17_fail_closed_when_unconfigured() {
     let enc_kms_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>k1</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/fc-bkt?encryption", creds, &[], enc_aes_xml)
+      send_signed((addr, &host), "PUT", "/fc-bkt?encryption", creds, &[], enc_aes_xml)
         .await
         .status,
       200,
       "PUT ?encryption AES256 should persist default config even without server master key",
     );
-    let get_enc = send_signed(addr, &host, "GET", "/fc-bkt?encryption", creds, &[], b"").await;
+    let get_enc = send_signed((addr, &host), "GET", "/fc-bkt?encryption", creds, &[], b"").await;
     assert_eq!(get_enc.status, 200);
     assert!(
       String::from_utf8_lossy(&get_enc.body).contains("<SSEAlgorithm>AES256</SSEAlgorithm>")
     );
     assert_s3_err(
-      &send_signed(addr, &host, "PUT", "/fc-bkt/bucket-default.csv", creds, &[], b"SECRET-DEFAULT-ROW")
+      &send_signed((addr, &host), "PUT", "/fc-bkt/bucket-default.csv", creds, &[], b"SECRET-DEFAULT-ROW")
         .await,
       501,
       "NotImplemented",
       "PUT inheriting bucket default AES256 without provider must fail closed",
     );
     assert_eq!(
-      send_signed(addr, &host, "DELETE", "/fc-bkt?encryption", creds, &[], b"")
+      send_signed((addr, &host), "DELETE", "/fc-bkt?encryption", creds, &[], b"")
         .await
         .status,
       204
     );
     assert_s3_err(
-      &send_signed(addr, &host, "PUT", "/fc-bkt?encryption", creds, &[], enc_kms_xml).await,
+      &send_signed((addr, &host), "PUT", "/fc-bkt?encryption", creds, &[], enc_kms_xml).await,
       501,
       "NotImplemented",
       "PUT ?encryption aws:kms must fail closed",
@@ -194,8 +193,7 @@ fn os5_17_fail_closed_when_unconfigured() {
 
     assert_s3_err(
       &send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/fc-bkt/payroll.csv",
         creds,
@@ -209,8 +207,7 @@ fn os5_17_fail_closed_when_unconfigured() {
     );
     assert_s3_err(
       &send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/fc-bkt/payroll-kms.csv",
         creds,
@@ -227,8 +224,7 @@ fn os5_17_fail_closed_when_unconfigured() {
     );
     assert_s3_err(
       &send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "POST",
         "/fc-bkt/mp.csv?uploads",
         creds,
@@ -278,12 +274,12 @@ fn os5_17_fail_closed_when_unconfigured() {
 
     // Ordinary plaintext PUT remains unaffected when no SSE headers or bucket defaults exist.
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/fc-bkt/plain.txt", creds, &[], b"hello-plain")
+      send_signed((addr, &host), "PUT", "/fc-bkt/plain.txt", creds, &[], b"hello-plain")
         .await
         .status,
       200
     );
-    let got_plain = send_signed(addr, &host, "GET", "/fc-bkt/plain.txt", creds, &[], b"").await;
+    let got_plain = send_signed((addr, &host), "GET", "/fc-bkt/plain.txt", creds, &[], b"").await;
     assert_eq!(got_plain.status, 200);
     assert_eq!(got_plain.body, b"hello-plain");
 
@@ -320,14 +316,14 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     let creds = (ak.as_str(), sk.as_slice());
 
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/enc-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/enc-bkt", creds, &[], b"")
         .await
         .status,
       200
     );
     let enc_aes_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/enc-bkt?encryption", creds, &[], enc_aes_xml)
+      send_signed((addr, &host), "PUT", "/enc-bkt?encryption", creds, &[], enc_aes_xml)
         .await
         .status,
       200
@@ -340,8 +336,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       *b = ((i * 13 + 5) & 0xff) as u8;
     }
     let put_inline = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/enc-bkt/inline-1k.csv",
       creds,
@@ -380,7 +375,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     );
 
     let get_inline =
-      send_signed(addr, &host, "GET", "/enc-bkt/inline-1k.csv", creds, &[], b"").await;
+      send_signed((addr, &host), "GET", "/enc-bkt/inline-1k.csv", creds, &[], b"").await;
     assert_eq!(get_inline.status, 200);
     assert_eq!(
       get_inline.header("x-amz-server-side-encryption"),
@@ -389,8 +384,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     assert_eq!(sha256(&get_inline.body), sha256(&inline_plain));
 
     let get_inline_range = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/enc-bkt/inline-1k.csv",
       creds,
@@ -411,8 +405,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       }
       let path = format!("/enc-bkt/big-{sz}.bin");
       let put_big = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         &path,
         creds,
@@ -452,13 +445,12 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
           .any(|w| w == secret_marker)
       );
 
-      let got_big = send_signed(addr, &host, "GET", &path, creds, &[], b"").await;
+      let got_big = send_signed((addr, &host), "GET", &path, creds, &[], b"").await;
       assert_eq!(got_big.status, 200);
       assert_eq!(sha256(&got_big.body), sha256(&big));
 
       let got_range = send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "GET",
         &path,
         creds,
@@ -472,8 +464,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
 
     // 3. Multipart upload encrypted via SSE-KMS (`CHKMP001`).
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/enc-bkt/mp-kms.bin?uploads",
       creds,
@@ -494,8 +485,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     mp_p2[..20].copy_from_slice(b"MP-SECRET-PART-TWO!!");
 
     let r1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/enc-bkt/mp-kms.bin?partNumber=1&uploadId={uid}"),
       creds,
@@ -506,8 +496,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     assert_eq!(r1.status, 200);
     let et1 = r1.header("etag").unwrap_or_default().to_owned();
     let r2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("/enc-bkt/mp-kms.bin?partNumber=2&uploadId={uid}"),
       creds,
@@ -522,8 +511,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>"
     );
     let comp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("/enc-bkt/mp-kms.bin?uploadId={uid}"),
       creds,
@@ -552,13 +540,12 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
 
     let mut mp_expected = mp_p1.clone();
     mp_expected.extend_from_slice(&mp_p2);
-    let got_mp = send_signed(addr, &host, "GET", "/enc-bkt/mp-kms.bin", creds, &[], b"").await;
+    let got_mp = send_signed((addr, &host), "GET", "/enc-bkt/mp-kms.bin", creds, &[], b"").await;
     assert_eq!(got_mp.status, 200);
     assert_eq!(sha256(&got_mp.body), sha256(&mp_expected));
 
     let got_mp_range = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/enc-bkt/mp-kms.bin",
       creds,
@@ -580,7 +567,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     ok_or_fail(txn1.put(cur_key.clone(), icode_encode(&bad_ct_cur)), "put bad ct");
     ok_or_fail(txn1.commit(&f1, None).await, "commit bad ct");
     let fail_ct =
-      send_signed(addr, &host, "GET", "/enc-bkt/inline-1k.csv", creds, &[], b"").await;
+      send_signed((addr, &host), "GET", "/enc-bkt/inline-1k.csv", creds, &[], b"").await;
     assert!(fail_ct.status >= 400);
 
     // 4b) Tamper wrapped_dek byte in ObjectExtraMeta of 512 KiB KMS object.
@@ -602,8 +589,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     );
     ok_or_fail(txn2.commit(&f2, None).await, "commit bad dek");
     let fail_dek = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/enc-bkt/big-524288.bin",
       creds,
@@ -626,8 +612,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     );
     ok_or_fail(txn3.commit(&f2, None).await, "commit bad kms id");
     let fail_kms = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "GET",
       "/enc-bkt/big-524288.bin",
       creds,
@@ -646,7 +631,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       obj.put(&mp_ok, &bad_mp, PutCond::if_absent()).await,
       "put bad mp blob",
     );
-    let fail_mp_ct = send_signed(addr, &host, "GET", "/enc-bkt/mp-kms.bin", creds, &[], b"").await;
+    let fail_mp_ct = send_signed((addr, &host), "GET", "/enc-bkt/mp-kms.bin", creds, &[], b"").await;
     assert!(fail_mp_ct.status >= 400);
 
     let list_res = ok_or_fail(obj.list_page(&ListPageReq::prefix("", 64)).await, "list obj");
@@ -654,15 +639,14 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
 
     // 5. UR2_12: Cross-version ciphertext + envelope swap must fail GET and HEAD (>= 400).
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/ver-bkt", creds, &[], b"")
+      send_signed((addr, &host), "PUT", "/ver-bkt", creds, &[], b"")
         .await
         .status,
       200
     );
     assert_eq!(
       send_signed(
-        addr,
-        &host,
+        (addr, &host),
         "PUT",
         "/ver-bkt?versioning",
         creds,
@@ -687,7 +671,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     let v1_aes_plain = b"aes-v1-secret-payload";
     let mut aes_vids = Vec::new();
     for body in [v1_aes_plain.as_slice(), b"aes-v2-secret-payload".as_slice()] {
-      let r = send_signed(addr, &host, "PUT", "/ver-bkt/aes.bin", creds, &sse_aes, body).await;
+      let r = send_signed((addr, &host), "PUT", "/ver-bkt/aes.bin", creds, &sse_aes, body).await;
       assert_eq!(r.status, 200);
       aes_vids.push(r.header("x-amz-version-id").unwrap_or("").to_owned());
     }
@@ -703,7 +687,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       vid2: &aes_vids[1],
     })
     .await;
-    let get_aes_v1 = send_signed(addr, &host, "GET", &format!("/ver-bkt/aes.bin?versionId={}", aes_vids[0]), creds, &[], b"").await;
+    let get_aes_v1 = send_signed((addr, &host), "GET", &format!("/ver-bkt/aes.bin?versionId={}", aes_vids[0]), creds, &[], b"").await;
     assert_eq!(get_aes_v1.status, 200);
     assert_eq!(get_aes_v1.body, v1_aes_plain);
 
@@ -714,7 +698,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     ];
     let mut kms_vids = Vec::new();
     for fill in [0x31_u8, 0x42_u8] {
-      let r = send_signed(addr, &host, "PUT", "/ver-bkt/kms.bin", creds, &sse_kms, &vec![fill; 192 * 1024]).await;
+      let r = send_signed((addr, &host), "PUT", "/ver-bkt/kms.bin", creds, &sse_kms, &vec![fill; 192 * 1024]).await;
       assert_eq!(r.status, 200);
       kms_vids.push(r.header("x-amz-version-id").unwrap_or("").to_owned());
     }
@@ -733,14 +717,14 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     // 5c) Versioned SSE-KMS multipart (`CHKMP001`) cross-version swap rejected on GET & HEAD.
     let mut mp_vids = Vec::new();
     for fill in [0x51_u8, 0x62_u8] {
-      let mp_init = send_signed(addr, &host, "POST", "/ver-bkt/mp.bin?uploads", creds, &sse_kms, b"").await;
+      let mp_init = send_signed((addr, &host), "POST", "/ver-bkt/mp.bin?uploads", creds, &sse_kms, b"").await;
       assert_eq!(mp_init.status, 200);
       let mp_uid = xml_tag(mp_init.body_str(), "UploadId").unwrap_or_default();
-      let part_resp = send_signed(addr, &host, "PUT", &format!("/ver-bkt/mp.bin?partNumber=1&uploadId={mp_uid}"), creds, &[], &vec![fill; 64 * 1024]).await;
+      let part_resp = send_signed((addr, &host), "PUT", &format!("/ver-bkt/mp.bin?partNumber=1&uploadId={mp_uid}"), creds, &[], &vec![fill; 64 * 1024]).await;
       assert_eq!(part_resp.status, 200);
       let part_et = part_resp.header("etag").unwrap_or_default().to_owned();
       let comp_body = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_et}</ETag></Part></CompleteMultipartUpload>");
-      let mp_comp = send_signed(addr, &host, "POST", &format!("/ver-bkt/mp.bin?uploadId={mp_uid}"), creds, &[], comp_body.as_bytes()).await;
+      let mp_comp = send_signed((addr, &host), "POST", &format!("/ver-bkt/mp.bin?uploadId={mp_uid}"), creds, &[], comp_body.as_bytes()).await;
       assert_eq!(mp_comp.status, 200);
       mp_vids.push(mp_comp.header("x-amz-version-id").unwrap_or("").to_owned());
     }

@@ -417,6 +417,28 @@ mod unix_tests {
       "{}",
       request.body
     );
+
+    for (cmd_str, expected_body) in [
+      (
+        "witness add-candidate --node-id 2 --addr 127.0.0.1:19000 --addr 127.0.0.1:19001",
+        r#"{"node_id":2,"addr_li":["127.0.0.1:19000","127.0.0.1:19001"]}"#,
+      ),
+      (
+        "witness begin-reconfig --voter 1,2,4 --candidate 4:127.0.0.1:19001 --candidate 4:127.0.0.1:19002",
+        r#"{"voters":[1,2,4],"candidates":[{"node_id":4,"addr_li":["127.0.0.1:19001","127.0.0.1:19002"]}]}"#,
+      ),
+    ] {
+      let leaf_li: Vec<&str> = cmd_str.split(' ').collect();
+      let outcome = run_with_mock(
+        |port| base_args(port, &leaf_li, &token_file),
+        200,
+        r#"{"ok":true}"#,
+        Encoding::Plain,
+      )
+      .await?;
+      outcome.result.expect("multi-endpoint witness route ok");
+      assert_eq!(outcome.request.expect("req").body, expected_body);
+    }
     Ok(())
   }
 

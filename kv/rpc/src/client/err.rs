@@ -44,29 +44,34 @@ pub(super) fn deadline_from_budget(budget: CallBudget) -> Result<DeadlineMs, KvR
   deadline_ms_from_remaining(rem)
 }
 
+/// Maps a routing error into the corresponding [`KvRpcErr`].
+pub(crate) fn route_err_to_kv(err: RouteErr) -> KvRpcErr {
+  match err {
+    RouteErr::StaleEpoch {
+      shard,
+      expected,
+      hint_owner,
+    } => KvRpcErr::StaleEpoch {
+      shard,
+      expected,
+      hint_owner,
+    },
+    RouteErr::Transport {
+      kind: TransportKind::Timeout,
+      ..
+    } => KvRpcErr::Timeout,
+    RouteErr::NotRoutable(_)
+    | RouteErr::NoActiveNode
+    | RouteErr::RetryExhausted { .. }
+    | RouteErr::Transport { .. } => KvRpcErr::Unavailable(err.to_string().into()),
+    other => KvRpcErr::Internal(other.to_string().into()),
+  }
+}
+
 pub(super) fn client_err_to_kv(err: ClientErr) -> KvRpcErr {
   match err {
     RouteRetryErr::App(e) => e,
-    RouteRetryErr::Route(RouteErr::StaleEpoch {
-      shard,
-      expected,
-      hint_owner,
-    }) => KvRpcErr::StaleEpoch {
-      shard,
-      expected,
-      hint_owner,
-    },
-    RouteRetryErr::Route(RouteErr::Transport {
-      kind: TransportKind::Timeout,
-      ..
-    }) => KvRpcErr::Timeout,
-    RouteRetryErr::Route(ref other) => match other {
-      RouteErr::NotRoutable(_)
-      | RouteErr::NoActiveNode
-      | RouteErr::RetryExhausted { .. }
-      | RouteErr::Transport { .. } => KvRpcErr::Unavailable(other.to_string().into()),
-      _ => KvRpcErr::Internal(other.to_string().into()),
-    },
+    RouteRetryErr::Route(route_err) => route_err_to_kv(route_err),
   }
 }
 

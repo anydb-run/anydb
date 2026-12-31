@@ -179,7 +179,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/s-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/s-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -195,8 +195,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   let data_4m: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/s-bkt/four_m.bin",
       creds,
@@ -207,14 +206,13 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .status,
     200
   );
-  let h_4m = send_signed(addr, &host, "HEAD", "/s-bkt/four_m.bin", creds, &[], b"").await;
+  let h_4m = send_signed((addr, &host), "HEAD", "/s-bkt/four_m.bin", creds, &[], b"").await;
   assert_eq!(h_4m.status, 200);
   assert_eq!(h_4m.header("content-length"), Some("4194304"));
   assert!(h_4m.body.is_empty());
 
   let h_rng = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "HEAD",
     "/s-bkt/four_m.bin",
     creds,
@@ -247,8 +245,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/s-bkt/big-ssec.bin",
       creds,
@@ -263,8 +260,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   let mut rng_hdrs = ssec_hdrs.to_vec();
   rng_hdrs.push(("Range", "bytes=1048576-1114111"));
   let got_slice = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/s-bkt/big-ssec.bin",
     creds,
@@ -285,8 +281,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     obj.range_read_bytes.get()
   );
   let got_full = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "GET",
     "/s-bkt/big-ssec.bin",
     creds,
@@ -301,8 +296,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   for (key_name, use_ssec) in [("/s-bkt/mp-plain.bin", false), ("/s-bkt/mp-ssec.bin", true)] {
     let hdrs: &[(&str, &str)] = if use_ssec { &ssec_hdrs } else { &[] };
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("{key_name}?uploads"),
       creds,
@@ -315,8 +309,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     let p1 = vec![0x61u8; 3 * 1024 * 1024];
     let p2 = vec![0x62u8; 3 * 1024 * 1024];
     let r1 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("{key_name}?partNumber=1&uploadId={uid}"),
       creds,
@@ -326,8 +319,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .await;
     assert_eq!(r1.status, 200);
     let r2 = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       &format!("{key_name}?partNumber=2&uploadId={uid}"),
       creds,
@@ -343,8 +335,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     );
     obj.reset();
     let comp = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       &format!("{key_name}?uploadId={uid}"),
       creds,
@@ -358,7 +349,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
       0,
       "CompleteMultipartUpload must stream via range_read"
     );
-    let got_mp = send_signed(addr, &host, "GET", key_name, creds, hdrs, b"").await;
+    let got_mp = send_signed((addr, &host), "GET", key_name, creds, hdrs, b"").await;
     assert_eq!(got_mp.status, 200);
     assert_eq!(got_mp.body.len(), 6 * 1024 * 1024);
     assert!(got_mp.body[..3 * 1024 * 1024].iter().all(|&b| b == 0x61));
@@ -366,7 +357,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     if use_ssec {
       let mut mp_rng = hdrs.to_vec();
       mp_rng.push(("Range", "bytes=3145720-3145740"));
-      let slice = send_signed(addr, &host, "GET", key_name, creds, &mp_rng, b"").await;
+      let slice = send_signed((addr, &host), "GET", key_name, creds, &mp_rng, b"").await;
       assert_eq!(slice.status, 206);
       assert_eq!(&slice.body[..8], &[0x61u8; 8]);
       assert_eq!(&slice.body[8..], &[0x62u8; 13]);
@@ -377,8 +368,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   let big_5m: Vec<u8> = (0..(5 * 1024 * 1024)).map(|i| (i % 131) as u8).collect();
   assert_eq!(
     send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "PUT",
       "/s-bkt/corrupt5m.bin",
       creds,
@@ -405,13 +395,21 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .put(&ok, b"truncated", PutCond::if_absent())
     .await
     .expect("put short");
-  let bad_get = send_signed(addr, &host, "GET", "/s-bkt/corrupt5m.bin", creds, &[], b"").await;
+  let bad_get = send_signed(
+    (addr, &host),
+    "GET",
+    "/s-bkt/corrupt5m.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(bad_get.status, 500);
   assert!(bad_get.body_str().contains("<Code>InternalError</Code>"));
 
   // 5. Concurrent upload_part vs abort_multipart_upload leaves zero orphan parts or blobs.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/abort-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/abort-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -425,8 +423,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
   let part_20k = vec![0x77u8; 20 * 1024];
   for _ in 0..30_u32 {
     let init = send_signed(
-      addr,
-      &host,
+      (addr, &host),
       "POST",
       "/abort-bkt/k.bin?uploads",
       creds,
@@ -445,8 +442,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     let (h2, k2, s2, u2) = (host.clone(), ak.clone(), sk.clone(), uid.clone());
     let up_t = spawn_local(async move {
       send_signed(
-        addr,
-        &h1,
+        (addr, &h1),
         "PUT",
         &format!("/abort-bkt/k.bin?partNumber=1&uploadId={u1}"),
         (&k1, &s1),
@@ -457,8 +453,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     });
     let ab_t = spawn_local(async move {
       send_signed(
-        addr,
-        &h2,
+        (addr, &h2),
         "DELETE",
         &format!("/abort-bkt/k.bin?uploadId={u2}"),
         (&k2, &s2),
@@ -526,7 +521,7 @@ async fn os2_05_sigv4_signed_headers_and_xml_security_hardening() {
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/xml-bkt", creds, &[], b"")
+    send_signed((addr, &host), "PUT", "/xml-bkt", creds, &[], b"")
       .await
       .status,
     200
@@ -594,27 +589,34 @@ async fn os2_05_sigv4_signed_headers_and_xml_security_hardening() {
     b"<?xml version=\"1.0\"?><!ENTITY xxe \"v\"><Delete><Object><Key>a</Key></Object></Delete>"
       .as_slice(),
   ] {
-    let r = send_signed(addr, &host, "POST", "/xml-bkt?delete", creds, &[], bad_xml).await;
+    let r = send_signed(
+      (addr, &host),
+      "POST",
+      "/xml-bkt?delete",
+      creds,
+      &[],
+      bad_xml,
+    )
+    .await;
     assert_eq!(r.status, 400);
     assert!(r.body_str().contains("<Code>MalformedXML</Code>"));
   }
 
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/xml-bkt/keep.txt", creds, &[], b"k")
+    send_signed((addr, &host), "PUT", "/xml-bkt/keep.txt", creds, &[], b"k")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/xml-bkt/real.txt", creds, &[], b"r")
+    send_signed((addr, &host), "PUT", "/xml-bkt/real.txt", creds, &[], b"r")
       .await
       .status,
     200
   );
   let comment_del = b"<Delete><!-- <Object><Key>keep.txt</Key></Object> --><Object><Key>real.txt</Key></Object></Delete>";
   let del_ok = send_signed(
-    addr,
-    &host,
+    (addr, &host),
     "POST",
     "/xml-bkt?delete",
     creds,
@@ -626,13 +628,13 @@ async fn os2_05_sigv4_signed_headers_and_xml_security_hardening() {
   assert!(del_ok.body_str().contains("<Key>real.txt</Key>"));
   assert!(!del_ok.body_str().contains("<Key>keep.txt</Key>"));
   assert_eq!(
-    send_signed(addr, &host, "GET", "/xml-bkt/keep.txt", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/xml-bkt/keep.txt", creds, &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/xml-bkt/real.txt", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/xml-bkt/real.txt", creds, &[], b"")
       .await
       .status,
     404

@@ -64,6 +64,8 @@ use hio_rpc::RpcClient;
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
+mod pure_kv;
+
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 type HeldMgr = ShardMgr<MemObjStore, PlatDriver, PassThroughCache>;
 type GrantRes = DriverResult<LeaseGrant>;

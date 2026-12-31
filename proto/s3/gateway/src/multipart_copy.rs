@@ -35,6 +35,7 @@ use crate::{
   object::{check_read_preconditions, validate_object_key},
   object_copy::parse_copy_source,
   pack_ops::decode_packed_intent_pair,
+  ssec_copy::ReencryptSourceReq,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   writer_lifecycle::WriterLifecycleTracker,
   xml_version::render_copy_part_result,
@@ -452,14 +453,14 @@ impl<
     };
 
     let mut source = self
-      .prepare_reencrypt_source_range(
-        src_res.resource_id,
-        &src_key,
-        &src_cur,
-        src_ex_opt.as_ref(),
+      .prepare_reencrypt_source_range(ReencryptSourceReq {
+        src_bucket_id: src_res.resource_id,
+        src_key: &src_key,
+        src_cur: &src_cur,
+        src_ex: src_ex_opt.as_ref(),
         src_cipher,
         range_bounds,
-      )
+      })
       .await?;
 
     let (inline_data, blob_coord, new_ok, _intent_guard, crc, stored_byte, etag) =

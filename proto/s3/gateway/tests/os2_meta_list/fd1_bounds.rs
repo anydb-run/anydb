@@ -76,15 +76,14 @@ async fn setup_owner<S: KvStore + Clone + 'static>(
 }
 
 async fn req_ok(
-  addr: SocketAddr,
-  host: &str,
+  (addr, host): (SocketAddr, &str),
   method: &str,
   target: &str,
   creds: (&str, &[u8]),
   body: &[u8],
   expected_status: u16,
 ) -> HttpResp {
-  let resp = send_signed(addr, host, method, target, creds, &[], body).await;
+  let resp = send_signed((addr, host), method, target, creds, &[], body).await;
   assert_eq!(
     resp.status,
     expected_status,
@@ -95,8 +94,7 @@ async fn req_ok(
 }
 
 async fn page_v2_from_start_after(
-  addr: SocketAddr,
-  host: &str,
+  gw: (SocketAddr, &str),
   bucket: &str,
   prefix: &str,
   start_after: &str,
@@ -121,16 +119,7 @@ async fn page_v2_from_start_after(
         query.push_str(&uri_encode(tok, true));
       }
     }
-    let page = req_ok(
-      addr,
-      host,
-      "GET",
-      &format!("/{bucket}?{query}"),
-      creds,
-      b"",
-      200,
-    )
-    .await;
+    let page = req_ok(gw, "GET", &format!("/{bucket}?{query}"), creds, b"", 200).await;
     let body = page.body_str();
     out.extend(parse_content_key(body).into_iter().map(ListToken::Key));
     out.extend(parse_common_prefix(body).into_iter().map(ListToken::Common));
@@ -173,15 +162,15 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     let _ = bound.serve().await;
   });
   let host = addr.to_string();
+  let gw = (addr, host.as_str());
   let creds = (ak.as_str(), sk.as_slice());
 
   // 1. Minimal isolated counterexample: {b, z, z1}, baseline without cursor, then add `a`.
   let bkt = "fd1-sa";
-  req_ok(addr, &host, "PUT", &format!("/{bkt}"), creds, b"", 200).await;
+  req_ok(gw, "PUT", &format!("/{bkt}"), creds, b"", 200).await;
   for k in ["b", "z", "z1"] {
     req_ok(
-      addr,
-      &host,
+      gw,
       "PUT",
       &format!("/{bkt}/{}", uri_encode(k, false)),
       creds,
@@ -191,8 +180,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     .await;
   }
   let base = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{bkt}?list-type=2&prefix=z"),
     creds,
@@ -208,8 +196,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
   for k in ["a", "z/sub/c", "zz"] {
     req_ok(
-      addr,
-      &host,
+      gw,
       "PUT",
       &format!("/{bkt}/{}", uri_encode(k, false)),
       creds,
@@ -219,8 +206,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     .await;
   }
   let with_a = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{bkt}?list-type=2&prefix=z&start-after=a"),
     creds,
@@ -239,7 +225,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
   // start-after = z / z1 / zz with max-keys = 1 full pagination.
   assert_eq!(
-    page_v2_from_start_after(addr, &host, bkt, "z", "z", None, creds).await,
+    page_v2_from_start_after(gw, bkt, "z", "z", None, creds).await,
     vec![
       ListToken::Key("z/sub/c".into()),
       ListToken::Key("z1".into()),
@@ -247,19 +233,18 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     ]
   );
   assert_eq!(
-    page_v2_from_start_after(addr, &host, bkt, "z", "z1", None, creds).await,
+    page_v2_from_start_after(gw, bkt, "z", "z1", None, creds).await,
     vec![ListToken::Key("zz".into())]
   );
   assert!(
-    page_v2_from_start_after(addr, &host, bkt, "z", "zz", None, creds)
+    page_v2_from_start_after(gw, bkt, "z", "zz", None, creds)
       .await
       .is_empty()
   );
 
   let scans_before = kv.scan_call_cnt();
   let out_of_range = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{bkt}?list-type=2&prefix=z&start-after=%7B"),
     creds,
@@ -272,10 +257,9 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
   // 2. Same-key multiple versions with key-marker, version-id-marker, and delimiter=/ skip-scan.
   let vbkt = "fd1-vers-multi";
-  req_ok(addr, &host, "PUT", &format!("/{vbkt}"), creds, b"", 200).await;
+  req_ok(gw, "PUT", &format!("/{vbkt}"), creds, b"", 200).await;
   req_ok(
-    addr,
-    &host,
+    gw,
     "PUT",
     &format!("/{vbkt}?versioning"),
     creds,
@@ -286,10 +270,9 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   let mut cleanup_vers: Vec<(String, String)> = Vec::new();
   let put_ver = |offset_ms: u64, key: &'static str| {
     let target = format!("/{vbkt}/{}", uri_encode(key, false));
-    let host_ref = host.as_str();
     async move {
       set_wall_clock_us((BASE_MS + offset_ms) * 1_000);
-      let resp = req_ok(addr, host_ref, "PUT", &target, creds, b"v", 200).await;
+      let resp = req_ok(gw, "PUT", &target, creds, b"v", 200).await;
       let vid = resp
         .header("x-amz-version-id")
         .expect("version id")
@@ -343,8 +326,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     },
   ];
   let vers_a = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{vbkt}?versions&prefix=z&key-marker=a"),
     creds,
@@ -355,8 +337,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   assert_eq!(parse_version_list(vers_a.body_str()), expected_ver_rows);
 
   let vers_mid = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{vbkt}?versions&prefix=z&key-marker=z&version-id-marker={v_z_new}"),
     creds,
@@ -370,8 +351,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   );
 
   let vers_skip_z = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{vbkt}?versions&prefix=z&key-marker=z"),
     creds,
@@ -385,8 +365,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   );
 
   let vers_delim = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{vbkt}?versions&prefix=z&delimiter=%2F&key-marker=a"),
     creds,
@@ -410,13 +389,12 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
   // 3. Same-key multiple multipart uploads + delimiter skip-scan + 3-round interrupted replay.
   let mbkt = "fd1-mp-multi";
-  req_ok(addr, &host, "PUT", &format!("/{mbkt}"), creds, b"", 200).await;
+  req_ok(gw, "PUT", &format!("/{mbkt}"), creds, b"", 200).await;
   let mut cleanup_mp: Vec<(String, String)> = Vec::new();
   let init_mp = |key: &'static str| {
     let target = format!("/{mbkt}/{}?uploads", uri_encode(key, false));
-    let host_ref = host.as_str();
     async move {
-      let resp = req_ok(addr, host_ref, "POST", &target, creds, b"", 200).await;
+      let resp = req_ok(gw, "POST", &target, creds, b"", 200).await;
       let uid = xml_tag(resp.body_str(), "UploadId").expect("UploadId");
       (key.to_owned(), uid)
     }
@@ -435,8 +413,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   cleanup_mp.push(("zz".into(), u_zz.clone()));
 
   let mp_all = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{mbkt}?uploads&prefix=z&key-marker=a"),
     creds,
@@ -470,8 +447,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     ]
   );
   let mp_mid = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{mbkt}?uploads&prefix=z&key-marker=z&upload-id-marker={u_z_1}"),
     creds,
@@ -501,8 +477,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     ]
   );
   let mp_skip_z = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{mbkt}?uploads&prefix=z&key-marker=z"),
     creds,
@@ -529,8 +504,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   );
   let mp_scans_before = kv.scan_call_cnt();
   let mp_empty = req_ok(
-    addr,
-    &host,
+    gw,
     "GET",
     &format!("/{mbkt}?uploads&prefix=z&key-marker=%7B"),
     creds,
@@ -546,8 +520,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   for _round in 0..3_usize {
     // (a) ListObjectsV2 interrupted replay with delimiter.
     let p1 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!("/{bkt}?list-type=2&prefix=z&delimiter=%2F&max-keys=1&start-after=a"),
       creds,
@@ -558,8 +531,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     assert_eq!(parse_content_key(p1.body_str()), vec!["z"]);
     let tok1 = xml_tag(p1.body_str(), "NextContinuationToken").expect("tok1");
     let _aborted_p2 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!(
         "/{bkt}?list-type=2&prefix=z&delimiter=%2F&max-keys=1&continuation-token={}",
@@ -574,8 +546,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     let mut cur_tok = Some(tok1);
     while let Some(tok) = cur_tok {
       let page = req_ok(
-        addr,
-        &host,
+        gw,
         "GET",
         &format!(
           "/{bkt}?list-type=2&prefix=z&delimiter=%2F&max-keys=1&continuation-token={}",
@@ -604,8 +575,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
     // (b) ListObjectVersions interrupted replay across same-key versions.
     let vp1 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!("/{vbkt}?versions&prefix=z&max-keys=1&key-marker=a"),
       creds,
@@ -617,8 +587,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     let vkm1 = xml_tag(vp1.body_str(), "NextKeyMarker").expect("vkm1");
     let vvm1 = xml_tag(vp1.body_str(), "NextVersionIdMarker").expect("vvm1");
     let _aborted_vp2 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!(
         "/{vbkt}?versions&prefix=z&max-keys=1&key-marker={}&version-id-marker={}",
@@ -633,8 +602,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     let mut cur_v = Some((vkm1, vvm1));
     while let Some((km, vm)) = cur_v {
       let page = req_ok(
-        addr,
-        &host,
+        gw,
         "GET",
         &format!(
           "/{vbkt}?versions&prefix=z&max-keys=1&key-marker={}&version-id-marker={}",
@@ -659,8 +627,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
     // (c) ListMultipartUploads interrupted replay with delimiter and same-key uploads.
     let mp1 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!("/{mbkt}?uploads&prefix=z&delimiter=%2F&max-uploads=1&key-marker=a"),
       creds,
@@ -679,8 +646,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
     let mkm1 = xml_tag(mp1.body_str(), "NextKeyMarker").expect("mkm1");
     let mum1 = xml_tag(mp1.body_str(), "NextUploadIdMarker").expect("mum1");
     let _aborted_mp2 = req_ok(
-      addr,
-      &host,
+      gw,
       "GET",
       &format!(
         "/{mbkt}?uploads&prefix=z&delimiter=%2F&max-uploads=1&key-marker={}&upload-id-marker={}",
@@ -703,7 +669,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
         q.push_str("&upload-id-marker=");
         q.push_str(&uri_encode(&u, true));
       }
-      let page = req_ok(addr, &host, "GET", &q, creds, b"", 200).await;
+      let page = req_ok(gw, "GET", &q, creds, b"", 200).await;
       let body = page.body_str();
       mp_collected.extend(
         parse_upload_list(body)
@@ -732,8 +698,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
 
   for (k, uid) in cleanup_mp {
     req_ok(
-      addr,
-      &host,
+      gw,
       "DELETE",
       &format!(
         "/{mbkt}/{}?uploadId={}",
@@ -748,8 +713,7 @@ async fn fd1_01_isolated_bounds_start_after_paging_and_three_round_replay() {
   }
   for (k, vid) in cleanup_vers {
     req_ok(
-      addr,
-      &host,
+      gw,
       "DELETE",
       &format!(
         "/{vbkt}/{}?versionId={}",

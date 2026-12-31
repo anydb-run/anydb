@@ -30,6 +30,7 @@ use anydb_net::Shutdown;
   feature = "mail_send"
 ))]
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::MAX_NODE_ENDPOINTS;
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -161,8 +162,32 @@ async fn send_witness_cmd<T: Send>(
 
 fn parse_addr(addr: &str) -> CoreResult<SocketAddr, String> {
   addr
+    .trim()
     .parse::<SocketAddr>()
     .map_err(|err| format!("invalid witness addr `{addr}`: {err}"))
+}
+
+fn parse_addr_li(addr_li: Vec<String>) -> CoreResult<Vec<SocketAddr>, String> {
+  if addr_li.is_empty() {
+    return Err(String::from("witness endpoint list must not be empty"));
+  }
+  let mut out = Vec::with_capacity(addr_li.len());
+  for raw in addr_li {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return Err(String::from("witness addr must not be empty"));
+    }
+    let addr = parse_addr(trimmed)?;
+    if !out.contains(&addr) {
+      if out.len() >= MAX_NODE_ENDPOINTS {
+        return Err(format!(
+          "witness endpoints exceed MAX_NODE_ENDPOINTS ({MAX_NODE_ENDPOINTS})"
+        ));
+      }
+      out.push(addr);
+    }
+  }
+  Ok(out)
 }
 
 /// Handles witness UDS control commands, returning disabled when no channel is attached.
@@ -207,6 +232,29 @@ pub(super) async fn handle_witness_request(
         Err(err) => witness_disabled(&err),
       }
     }
+    AdminUdsRequest::WitnessAddCandidateEndpoints { node_id, addr_li } => {
+      if node_id == 0 {
+        return witness_disabled("cluster node_id must be non-zero");
+      }
+      let parsed = match parse_addr_li(addr_li) {
+        Ok(list) => list,
+        Err(err) => return witness_disabled(&err),
+      };
+      match send_witness_cmd(tx, |reply| WitnessCtrlCmd::AddCandidateEndpoints {
+        peer_id: node_id,
+        addr_li: parsed,
+        reply,
+      })
+      .await
+      {
+        Ok(()) => AdminUdsResponse {
+          ok: true,
+          message: String::from("candidate added"),
+          api_token: None,
+        },
+        Err(err) => witness_disabled(&err),
+      }
+    }
     AdminUdsRequest::WitnessBeginReconfig { voters, candidates } => {
       let mut candidate_addrs = Vec::with_capacity(candidates.len());
       for (node_id, addr) in candidates {
@@ -219,6 +267,55 @@ pub(super) async fn handle_witness_request(
       match send_witness_cmd(tx, |reply| WitnessCtrlCmd::BeginReconfig {
         target_voters: voters,
         candidate_addrs,
+        reply,
+      })
+      .await
+      {
+        Ok(()) => AdminUdsResponse {
+          ok: true,
+          message: String::from("reconfiguration started"),
+          api_token: None,
+        },
+        Err(err) => witness_disabled(&err),
+      }
+    }
+    AdminUdsRequest::WitnessBeginReconfigEndpoints {
+      voter_li,
+      candidate_li,
+    } => {
+      if voter_li.is_empty() {
+        return witness_disabled("voters must not be empty");
+      }
+      if voter_li.contains(&0) {
+        return witness_disabled("cluster node_id must be non-zero");
+      }
+      let mut parsed_li: Vec<(u32, Vec<SocketAddr>)> = Vec::with_capacity(candidate_li.len());
+      for (node_id, addr_li) in candidate_li {
+        if node_id == 0 {
+          return witness_disabled("cluster node_id must be non-zero");
+        }
+        let addrs = match parse_addr_li(addr_li) {
+          Ok(list) => list,
+          Err(err) => return witness_disabled(&err),
+        };
+        if let Some((_, existing)) = parsed_li.iter_mut().find(|(id, _)| *id == node_id) {
+          for addr in addrs {
+            if !existing.contains(&addr) {
+              if existing.len() >= MAX_NODE_ENDPOINTS {
+                return witness_disabled(&format!(
+                  "witness endpoints exceed MAX_NODE_ENDPOINTS ({MAX_NODE_ENDPOINTS})"
+                ));
+              }
+              existing.push(addr);
+            }
+          }
+        } else {
+          parsed_li.push((node_id, addrs));
+        }
+      }
+      match send_witness_cmd(tx, |reply| WitnessCtrlCmd::BeginReconfigEndpoints {
+        target_voter_li: voter_li,
+        candidate_li: parsed_li,
         reply,
       })
       .await
